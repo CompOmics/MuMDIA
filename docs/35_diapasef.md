@@ -124,10 +124,10 @@ native reader.
   frames and one spectrum per slot for MS2 frames.
 
 The reader settings are provisional. `tdf_im_gap_scans` 30 rests on a peak census of one run and
-the seed plateau. `tdf_min_points` 1 (2 in 0.14.0 and 0.15.1) keeps every centroid, including
-those of a single ion event, which at low load is most of the real fragment signal; it is the
-default with the support gate kept, and with `extract.gate_support_min` 0 as well it is the
-low-input opt-in (section 11, "Low input"). The valley
+the seed plateau. `tdf_min_points` defaults to `"auto"`, which chooses 1 or 2 per search (below).
+1 keeps every centroid, including those of a single ion event, which at low load is most of the
+real fragment signal; with `extract.gate_support_min` 0 as well it is the low-input opt-in
+(section 11, "Low input"). 2 was the default in 0.14.0 and 0.15.1. The valley
 fractions stay at 0 until they are measured
 as one package with the seed's count-once matching on the six-run HYE set with three `nn_torch`
 seeds: on its own, the mobility split cut the seed anchors from 5,200 to 3,331. The smoothing
@@ -140,8 +140,8 @@ searched end to end; a timsTOF Pro run has only been converted.
 
 ### Automatic centroid floor
 
-`convert.tdf_min_points = "auto"` (also written `0`) is an opt-in that chooses the floor per
-search: 1, which keeps single ion events, on low-load runs, where they are most of the fragment
+`convert.tdf_min_points = "auto"` (also written `0`) is the default since 0.16.0. It chooses the
+floor per search: 1, which keeps single ion events, on low-load runs, where they are most of the fragment
 signal, and 2, which drops them, on high-load runs, where they mostly cost memory and wall. `run`
 and `run-experiment` decide before the configuration is hashed. They decode 256 MS2 frames of
 each diaPASEF run, spread evenly over the run and centroided with the run's settings
@@ -187,7 +187,15 @@ centroids per spectrum or the summed intensity per spectrum; the last two overla
 250 pg Ultra runs and the HLA-I pool. The threshold sits closer to the bulk side because the
 two errors do not cost the same: 2 on a low-input run lost 18-74% of the precursors per run
 (section 11, "Low input"), 1 on a bulk run costs memory and wall. The single-cell plates resolve
-to 1, so `"auto"` does not address their memory. Not yet measured end to end with seeds and entrapment, so it stays opt-in.
+to 1, so `"auto"` does not address their memory.
+
+Measured against 1 everywhere (the 0.16.0 release candidates), fleet, precursors per run at
+`run_psm_q` 1%: the sets that resolve to 1 (200 pg, 1 ng, 250 pg, 13 single cells) are the same
+search, byte for byte where the two arms ran on the same CPU model. On the sets that resolve to 2:
+ProteoBench HYE 98,502 against 95,063 (two NN seeds each, -3.5%, process-tree peak 78 against
+52 GB), 50 ng Ultra 2 45,877 against 44,805 (one seed, -2.3%, 238 against 187 GB), E. coli
+entrapment 16,303 against 16,335 real precursors at an FDP of 0.40% against 0.38% (three seeds).
+Open: the HLA-I sets end to end, and a second entrapment acquisition.
 
 ### Artifacts and provenance
 

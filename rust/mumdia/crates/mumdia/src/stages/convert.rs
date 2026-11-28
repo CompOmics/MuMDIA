@@ -2055,8 +2055,9 @@ fn large_search_space(
 /// (`tdf::auto_min_points`, `large_search_space`; `lib_precursors` is the imported
 /// library, `None` for a FASTA search), logged with the measure, the threshold and the
 /// choice. Returns the manifest record, or `None` when the key is not
-/// `"auto"`. Without a diaPASEF input the key resolves to the default 1, which no other
-/// reader reads, so such a search hashes and runs as without the key.
+/// `"auto"` or no input is a diaPASEF run. Without a diaPASEF input the key resolves to 1,
+/// which no other reader reads and the canonical configuration omits, so such a search
+/// hashes, runs and records its manifest as without the key.
 pub fn resolve_tdf_min_points(
     cfg: &mut mumdia_core::config::Config,
     paths: &[String],
@@ -2083,31 +2084,31 @@ pub fn resolve_tdf_min_points(
             "{caller}: MS2 load of a diaPASEF run (convert.tdf_min_points = \"auto\")"
         );
     }
+    if runs.is_empty() {
+        // The default: a search without diaPASEF input keeps its manifest byte for byte.
+        cfg.convert.tdf_min_points = 1;
+        return Ok(None);
+    }
     let loads: Vec<TdfLoad> = runs.iter().map(|r| r.1).collect();
     let d = tdf::auto_min_points(&loads, large_search_space(cfg, lib_precursors)?);
     cfg.convert.tdf_min_points = d.min_points;
-    if runs.is_empty() {
-        info!("{caller}: convert.tdf_min_points = \"auto\" is 1: no input is a diaPASEF run");
-    } else {
-        let why = match (&d.large_search_space, d.min_points) {
-            (Some(why), _) => format!(
-                "{why}, a search space in which single ion events add noise faster than \
-                 signal: they are dropped"
-            ),
-            (None, 2) => "high load: single ion events are dropped, for memory and wall".into(),
-            _ => "low load: single ion events are kept, they carry much of the fragment signal"
-                .into(),
-        };
-        info!(
-            "{caller}: convert.tdf_min_points = \"auto\" is {} for all {} diaPASEF runs: the \
-             median share of MS2 intensity in single ion events is {:.3} (threshold {}); {why} \
-             (docs/35_diapasef.md, \"Automatic centroid floor\")",
-            d.min_points,
-            runs.len(),
-            d.measure,
-            d.threshold,
-        );
-    }
+    let why = match (&d.large_search_space, d.min_points) {
+        (Some(why), _) => format!(
+            "{why}, a search space in which single ion events add noise faster than \
+             signal: they are dropped"
+        ),
+        (None, 2) => "high load: single ion events are dropped, for memory and wall".into(),
+        _ => "low load: single ion events are kept, they carry much of the fragment signal".into(),
+    };
+    info!(
+        "{caller}: convert.tdf_min_points = \"auto\" is {} for all {} diaPASEF runs: the \
+         median share of MS2 intensity in single ion events is {:.3} (threshold {}); {why} \
+         (docs/35_diapasef.md, \"Automatic centroid floor\")",
+        d.min_points,
+        runs.len(),
+        d.measure,
+        d.threshold,
+    );
     Ok(Some(tdf_min_points_record(&d, &runs)))
 }
 

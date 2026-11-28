@@ -443,11 +443,12 @@ pub struct ConvertConfig {
     #[serde(skip_serializing_if = "is_default_tdf_im_gap_scans")]
     pub tdf_im_gap_scans: u32,
     /// Native diaPASEF reader: a centroid built from fewer raw TOF x scan points than this
-    /// is dropped. Default 1 (2 in 0.14.0 and 0.15.1): every centroid, including those of a
-    /// single ion event, which at low load is most of the real fragment signal.
+    /// is dropped. Default `"auto"` (below): 1 or 2 per search. 1 keeps every centroid,
+    /// including those of a single ion event, which at low load is most of the real fragment
+    /// signal (the default of the 0.16.0 release candidates; 2 in 0.14.0 and 0.15.1).
     ///
-    /// The default keeps the support gate (`extract.gate_support_min` 0.845 on 1/K0 spectra).
-    /// Measured against 2 with the gate kept, three NN seeds, precursors per run at
+    /// With the support gate kept (`extract.gate_support_min` 0.845 on 1/K0 spectra),
+    /// 1 measured against 2, three NN seeds, precursors per run at
     /// `run_psm_q` 1%: 200 pg HeLa 1,847 -> 5,418, 250 pg 5-min Ultra 4,775 -> 8,828, 1 ng
     /// 7,154 -> 16,279, ProteoBench HYE 90,702 -> 91,826; E. coli entrapment 16,139 -> 16,333
     /// real precursors at an FDP of 0.43-0.47% against 0.41-0.42%; process-tree peaks within
@@ -464,7 +465,7 @@ pub struct ConvertConfig {
     /// section 12) was measured under the 0.845 support gate and without the recipe's presence
     /// rule.
     ///
-    /// `"auto"` (also written `0`; opt-in, not measured for a default) chooses 1 or 2 per
+    /// `"auto"` (the default, also written `0`) chooses 1 or 2 per
     /// search from the MS2 load of its runs ([`TDF_MIN_POINTS_AUTO`]): `run` and
     /// `run-experiment` decode a sample of each diaPASEF run's MS2 frames before the
     /// configuration is hashed and keep single ion events (1) on low-load runs, where they are
@@ -561,7 +562,7 @@ impl Default for ConvertConfig {
             parallel_conversions: 4,
             tdf_mz_ppm: 10.0,
             tdf_im_gap_scans: 30,
-            tdf_min_points: 1,
+            tdf_min_points: 0, // TDF_MIN_POINTS_AUTO; a literal for the config reference
             tdf_mz_valley: 0.0,
             tdf_mz_smooth_ppm: 8.0,
             tdf_im_valley: 0.0,
@@ -697,8 +698,10 @@ fn is_default_tdf_mz_ppm(v: &f64) -> bool {
 fn is_default_tdf_im_gap_scans(v: &u32) -> bool {
     *v == ConvertConfig::default().tdf_im_gap_scans
 }
+// The default is `"auto"`, which a search resolves before hashing; resolved to 1 it hashes as
+// 1 did when 1 was the default, so a search that keeps single ion events keeps its hash.
 fn is_default_tdf_min_points(v: &u32) -> bool {
-    *v == ConvertConfig::default().tdf_min_points
+    *v == TDF_MIN_POINTS_AUTO || *v == 1
 }
 
 /// `convert.tdf_min_points = "auto"`, as stored: chosen per search from the MS2 load of its
@@ -8848,11 +8851,15 @@ mod tests {
         assert!(Config::from_json(r#"{"convert":{"bruker_reader":"native"}}"#).is_err());
     }
 
-    /// `convert.tdf_min_points = "auto"` is stored as 0 (also accepted as written) and is part
-    /// of the configuration's identity until a search resolves it; resolved to 1 it hashes as
+    /// `convert.tdf_min_points = "auto"` is the default, stored as 0 (also accepted as
+    /// written) and left out of the canonical configuration, as 1 is; resolved to 1 it hashes as
     /// the default, resolved to 2 as an explicit 2.
     #[test]
     fn tdf_min_points_auto_is_stored_as_zero_and_resolves_to_a_plain_value() {
+        assert_eq!(
+            Config::default().convert.tdf_min_points,
+            TDF_MIN_POINTS_AUTO
+        );
         for json in [
             r#"{"convert":{"tdf_min_points":"auto"}}"#,
             r#"{"convert":{"tdf_min_points":" AUTO "}}"#,
@@ -8860,8 +8867,9 @@ mod tests {
         ] {
             let c = Config::from_json(json).unwrap();
             assert_eq!(c.convert.tdf_min_points, TDF_MIN_POINTS_AUTO, "{json}");
-            assert!(
-                c.canonical_json().contains(r#""tdf_min_points":0"#),
+            assert_eq!(
+                c.canonical_json(),
+                Config::default().canonical_json(),
                 "{json}"
             );
         }

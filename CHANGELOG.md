@@ -8,8 +8,9 @@ All notable changes to MuMDIA are recorded here. The format follows
 Python implementation remains available at the tag `legacy-python-v1`.
 
 `0.16.0` is a minor release: it changes the defaults of a timsTOF diaPASEF search read natively
-from a Bruker `.d`. The native reader keeps single-ion centroids again, with the support gate
-kept in the first pass; a run whose seed finds no anchors is searched in windows taken from the
+from a Bruker `.d`. The native reader keeps single-ion centroids again on low-load runs and
+drops them on high-load runs and in very large search spaces such as immunopeptidomics, with the
+support gate kept in the first pass; a run whose seed finds no anchors is searched in windows taken from the
 library instead of over the whole gradient; the second pass between runs searches without the
 support gate; and MS1 is read without the noise filter, at a wider precursor tolerance. A
 diaPASEF search therefore finds more precursors, most at low load, quantifies differently, and
@@ -254,7 +255,7 @@ than a number. Both are recorded in every run's `manifest.json`.
 ### Added
 
 - **`convert.tdf_min_points = "auto"`: the diaPASEF centroid floor chosen from the MS2 load
-  (opt-in; docs/35_diapasef.md, "Automatic centroid floor").** `run` and `run-experiment`
+  (#397, the default, see "Changed"; docs/35_diapasef.md, "Automatic centroid floor").** `run` and `run-experiment`
   decode 256 MS2 frames of each diaPASEF run before the configuration is hashed and keep single
   ion events (1) when the median share of MS2 intensity in them is at least 0.5, and drop them
   (2) below it, and choose 2 whatever the load for a library of more than 100 M precursors or a
@@ -265,8 +266,8 @@ than a number. Both are recorded in every run's `manifest.json`.
   single-cell plates, 0.15-0.41 on ProteoBench HYE, 50 ng Ultra 2, the E. coli entrapment run,
   60-min A549/K562 and HLA-I runs on an Ultra and a timsTOF SCP (A375); 0.55-0.64 on HLA-I of
   HeLa (timsTOF SCP), which the 309 M-precursor library sends to 2. `mumdia peak-census` reports the load of a `.d`.
-  Integer values and the default (1) are unchanged. Identifications, memory and FDR under
-  `"auto"` are not yet measured with seeds and entrapment.
+  Integer values are unchanged, and a search that resolves to 1 is the search of 1, config hash
+  included.
 - **`rt_im_train.fallback_windows`: bounded windows for a run whose seed found no anchors
   (#383, #393, docs/08 section 4i, docs/17 "Seed: no confident targets").** `unbounded` keeps every
   artifact byte for byte as before the key; the default is `auto` (see "Changed"). `library`
@@ -312,7 +313,7 @@ than a number. Both are recorded in every run's `manifest.json`.
 - **The diaPASEF default: single-ion centroids, library windows for a run without anchors, no
   support gate in the second pass, no MS1 noise filter and a 10 ppm MS1 tolerance (#393, docs/35
   section 11, "The diaPASEF default").** Five settings change together, each only on spectra
-  that carry per-peak 1/K0: `convert.tdf_min_points` 1 and `rt_im_train.fallback_windows`
+  that carry per-peak 1/K0: `convert.tdf_min_points` `"auto"` and `rt_im_train.fallback_windows`
   `auto` (both below), `mbr.second_pass_gate_support_min` unset is 0 (see "Added"),
   `convert.tdf_ms1_denoise` false and `extract.prec_tol_ppm` unset is 10 ppm (both below). A
   search without 1/K0 keeps every artifact, report and config hash. Fleet, precursors per run
@@ -373,13 +374,22 @@ than a number. Both are recorded in every run's `manifest.json`.
   cells found no identification (no training signal), so the second pass did not run. On whole
   plates the halving alone does not bound the peak, which sits in the pooled rescore (see the
   prefilter under "Fixed").
-- **diaPASEF: `convert.tdf_min_points` defaults to 1, with `extract.gate_support_min` kept at
-  0.845 on spectra that carry 1/K0 in the first pass (#388, #393, docs/35 sections 2, 11 "Low
-  input" and 16).** The native
-  Bruker reader keeps single-ion centroids again; the support gate stays on. Fleet, 0.15.1
+- **diaPASEF: `convert.tdf_min_points` defaults to `"auto"`, with `extract.gate_support_min` kept
+  at 0.845 on spectra that carry 1/K0 in the first pass (#388, #393, #397, docs/35 sections 2, 11
+  "Low input" and 16).** The native Bruker reader keeps single-ion centroids again (1) on
+  low-load runs and drops them (2) on high-load runs and in a search space of more than 100 M
+  library precursors or a non-specific digest; the support gate stays on. `"auto"` against 1
+  everywhere, fleet, precursors per run at `run_psm_q` 1%: the sets that resolve to 1 (200 pg,
+  1 ng, 250 pg, 13 single cells) are the same search; ProteoBench diaPASEF HYE 98,502 against
+  95,063 (two NN seeds, -3.5%, process-tree peak 78 against 52 GB), 50 ng 5-min Ultra 2 45,877
+  against 44,805 (one seed, -2.3%, 238 against 187 GB), E. coli Ultra 2 entrapment 16,303
+  against 16,335 real precursors at an FDP of 0.40% against 0.38% (three seeds). On a synthetic
+  HLA-I pool with a 379 M-precursor library, 1 cut one run's confident seed anchors from 203 to
+  0 and was stopped at 407 GB; 0.13.0 (2) found 1,368 peptides per run at 195 GB; the HLA-I
+  sets under `"auto"` are not yet measured end to end. 1 and 2, each on every run: fleet, 0.15.1
   engine with configuration patches, precursors per run at `run_psm_q` 1%, mean of three NN
-  seeds (spread at most 1%), process-tree peak, 0.15.1 against this default against 0.15.0
-  (gate off as well): 200 pg HeLa on a timsTOF Pro 1,847 / 5,418 / 7,744 (11 / 10 / 10 GB),
+  seeds (spread at most 1%), process-tree peak, 0.15.1 (2) against 1 against 0.15.0 (1, gate
+  off as well): 200 pg HeLa on a timsTOF Pro 1,847 / 5,418 / 7,744 (11 / 10 / 10 GB),
   250 pg HYE 5-min Ultra 4,775 / 8,828 / 10,146 (12 / 19 / 87 GB), 1 ng HeLa/E. coli Pro 2
   7,154 / 16,279 / 21,128 (12 / 18 / 70 GB), ProteoBench diaPASEF HYE 90,702 / 91,826 / 96,966
   (36 / 66 / 107 GB); E. coli Ultra 2 entrapment 16,139 / 16,333 / 16,553 real precursors at
@@ -387,7 +397,8 @@ than a number. Both are recorded in every run's `manifest.json`.
   0.15.1 on the low-input sets. The gate, not the reader, carried the memory growth of 0.15.0;
   `extract.gate_support_min: 0` remains the low-input opt-in and `convert.tdf_min_points: 2`
   restores 0.15.1. No low-input set has an entrapment null yet. A search without 1/K0 is
-  unaffected, and the config hash of a configuration that does not set the key is unchanged.
+  unaffected, and a configuration that does not set the key keeps its config hash when the search
+  resolves to 1.
 - **`rt_im_train.fallback_windows` defaults to `auto`: `library` on spectra that carry per-peak
   1/K0, `unbounded` otherwise (#388, #393, docs/08 section 4i).** A diaPASEF run whose seed leaves it
   without an RT or 1/K0 calibration is searched in the library's windows instead of over the
