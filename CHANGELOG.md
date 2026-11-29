@@ -455,6 +455,18 @@ than a number. Both are recorded in every run's `manifest.json`.
   (present, u32, no NULL) without being held. On the 203 M-precursor HLA immuno library the
   loaded precursor columns are 9.90 GiB against 9.14 GiB, and the largest process of a
   `search-seed` 58.4-58.8 GiB against 57.6-57.7 GiB (two runs each).
+- **`features` does less repeated work per chunk and per PSM, with a byte-identical features
+  table.** The chromatogram loaders read `frag_name` through its parquet dictionary and rebuild a
+  v2 trace's zero margins straight into the chunk store instead of through a second copy; the
+  `psms_extracted` string columns are read interned; the interference family's remove_ifs prune
+  takes both leave-one-out means from the values its rounds already computed; the f32 narrowing
+  of a chunk's columns runs on the pool; and a few families drop repeated vectors. Every value,
+  its order and its f64/f32 conversion point are unchanged: `features.parquet`, the competed and
+  scored tables, the quantities and the three report TSVs have the same SHA-256 on a 15-min
+  Astral run and a 15-min Ultra 2 diaPASEF run, and every table of the 3D smoke is the same.
+  The wall time does not measurably change: interleaved arms on one shared host, median of
+  three, 16 / 32 threads, Astral 4.2 / 3.9 s against 4.9 / 4.1 s, diaPASEF 20.3 / 15.1 s
+  against 19.0 / 16.1 s, process CPU and peak unchanged (diaPASEF 292 s, 4.8-5.0 GiB).
 
 ### Fixed
 
