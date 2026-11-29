@@ -410,6 +410,19 @@ than a number. Both are recorded in every run's `manifest.json`.
   GB. `cal.json` `rt_fallback.fallback_windows` records the setting that resolved to the
   library window. A run without 1/K0 is byte-identical, and the key stays out of the canonical
   configuration at `auto`; the explicit `unbounded`, `library` and `refuse` behave as before.
+- **The DeepLC multi-head step's parent process holds less (#404, `scripts/deeplc_finetune.py`,
+  `scripts/_deeplc_common.py`).** The unique sequence set is one hash pass over the library
+  column rather than a per-chunk pass that, on a library sorted by m/z, found nearly every row
+  unique and held two more copies of the column; that step was the worker's memory peak. The
+  final rewrite streams the library one row group at a time instead of reading the whole table,
+  each row's position in the unique set is kept as int32 in place of the row sequences, and the
+  seed PSMs and, on a sharded projection-cache miss, the parent's base model are released before
+  the prediction. The written library is byte-identical (SHA-256) in every configuration
+  measured. One host, `--multihead 80`, 8 processes of 8 threads, parent peak before against
+  after: 10.9M-row library 2.60-2.65 against 1.95 GiB (projection-cache miss) and 2.63-2.65
+  against 1.88 GiB (no cache); 4.87M rows 1.70-1.71 against 1.41 GiB. The process-tree peak,
+  set by the prediction processes, moved from 9.5-9.8 to 9.1 GiB and from 8.6-9.0 to 8.4 GiB,
+  and the wall time was unchanged within the host's run-to-run spread.
 
 ### Fixed
 
@@ -447,6 +460,14 @@ than a number. Both are recorded in every run's `manifest.json`.
   refuses it before the search starts, names the files it does not recognise as ZT Scan runs,
   and points to another preset: the engine runs the ZT Scan analysis by itself for ZT Scan
   files under any preset.
+- **`deeplc_finetune.py --device` says what it moves (#404, docs/13).** It sets the fine-tune's
+  training device only: the multi-head fit and the whole-library prediction run where DeepLC puts
+  the model, on the GPU whenever torch sees one. With a CUDA build of torch, `--device cpu` (the
+  default, and all the engine passes) predicted on the GPU; the predictions were at most 1.2e-3
+  from the CPU's, so a GPU host and a CPU host write libraries that differ in the last bits. The
+  one-process shard plan on a GPU host was already right for that reason and is unchanged. The
+  worker now logs `prediction device=` and records `shards.device` in `<lib_out>.summary.json`.
+  A CPU build of torch, as in the desktop application's managed environment, never used the GPU.
 
 ## [0.15.1] - 2026-11-26
 
