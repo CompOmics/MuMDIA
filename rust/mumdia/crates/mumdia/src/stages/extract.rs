@@ -2406,6 +2406,11 @@ struct ProbeTask<'a> {
     bins: &'a LogBins,
     lo: u32,
     hi: u32,
+    /// Collect each peak's claimants before handing them out: needed by a per-peak claim
+    /// only. Without one every match is pushed as the probe reports it, which reorders hits
+    /// of DIFFERENT candidates within a peak only, and the stable grouping by candidate
+    /// undoes that: a candidate is inside or in the pad for all its postings at one peak.
+    per_peak: bool,
 }
 
 impl ProbeTask<'_> {
@@ -2424,6 +2429,7 @@ impl ProbeTask<'_> {
             bins,
             lo,
             hi,
+            per_peak,
         } = *self;
         // Flat `(cid, hit)` pairs in probe order, grouped by candidate at the end of
         // the task with a stable counting sort. The task-local `HashMap<u32,
@@ -2474,6 +2480,27 @@ impl ProbeTask<'_> {
                 let him = peak_hit_im(sim, j);
                 let inten = peak.intensity;
                 let obs_mz = peak.mz;
+                if !per_peak {
+                    // What `apply_claim` hands out without a claim, pushed as it is found.
+                    ix.probe_binned(q_mz, bin, |cid, _pmz, _pint, frag| {
+                        let c = cid as usize;
+                        if !guard.admits(c, rt, pim) && !guard.pads(c, rt, pim) {
+                            return;
+                        }
+                        if restrict.is_some_and(|s| !s.contains(cid)) {
+                            return;
+                        }
+                        flat_cid.push(cid);
+                        flat_hit.push(Hit {
+                            scan: hs,
+                            frag,
+                            inten,
+                            obs_mz,
+                            im: him,
+                        });
+                    });
+                    continue;
+                }
                 claimants.clear();
                 trace_only.clear();
                 ix.probe_binned(q_mz, bin, |cid, _pmz, pint, frag| {
@@ -2651,10 +2678,11 @@ fn accumulate_groups(
     // A per-peak claim compares all of a peak's claimants, so under one each window is one
     // task: cut into sub-ranges, each would take its own winner or normalise its own shares,
     // and the hits would follow the thread count.
-    let width = if matches!(
+    let per_peak = matches!(
         cfg.peak_claim,
         PeakClaim::WinnerPredictedIntensity | PeakClaim::Proportional
-    ) {
+    );
+    let width = if per_peak {
         (g_hi - g_lo).max(1) as u64
     } else {
         mean_span
@@ -2738,6 +2766,7 @@ fn accumulate_groups(
                 bins: probe.bins(),
                 lo,
                 hi,
+                per_peak,
             };
             match probe {
                 // The task indexes its own sub-range: the postings the narrowed global
@@ -2748,9 +2777,9 @@ fn accumulate_groups(
                     tol_ppm,
                     stats,
                 } => {
-                    let mut ix = LocalIndex::build(lib, bins, tol_ppm, lo, hi);
+                    let ix = LocalIndex::build(lib, bins, tol_ppm, lo, hi, per_peak);
                     stats.record(&ix);
-                    let store = task.run(&mut ix);
+                    let store = task.run(&mut &ix);
                     stats.hits.fetch_add(
                         store.hits.len() as u64,
                         std::sync::atomic::Ordering::Relaxed,
@@ -7976,7 +8005,7 @@ mod accumulate_tests {
                 for k in 0..pieces {
                     let lo = g.lo_cid + span * k / pieces;
                     let hi = g.lo_cid + span * (k + 1) / pieces;
-                    let mut li = LocalIndex::build(&lib, &bins, 20.0, lo, hi);
+                    let li = LocalIndex::build(&lib, &bins, 20.0, lo, hi, true);
                     let mut np = NarrowedProbe {
                         idx: &idx,
                         nw: idx.window_narrow(lo, hi),
@@ -7988,7 +8017,7 @@ mod accumulate_tests {
                             let bin = bins.bin(q) as u32;
                             assert_eq!(bin, idx.bin_of(q), "one geometry");
                             let (mut a, mut b) = (Vec::new(), Vec::new());
-                            li.probe_binned(q, bin, |c, m, it, f| {
+                            (&li).probe_binned(q, bin, |c, m, it, f| {
                                 a.push((c, m.to_bits(), it.to_bits(), f))
                             });
                             np.probe_binned(q, bin, |c, m, it, f| {
@@ -8085,6 +8114,77 @@ mod accumulate_tests {
                     "{threads} threads: flushed candidate {cid} hits differ"
                 );
             }
+        }
+    }
+
+    /// Without a per-peak claim a task pushes each match as the probe reports it instead of
+    /// collecting a peak's claimants and trace-pad matches first. The candidates' hits, and
+    /// their order within each candidate, are the same, with a trace pad that puts some
+    /// candidates' matches in the pad and others' in the window at the same peak.
+    #[test]
+    fn pushing_matches_directly_groups_to_the_same_hits() {
+        let n = 50;
+        let lib = lib(n);
+        let bins = FragIndex::geometry(&lib, 20.0);
+        let w = IsolationWindow {
+            target_mz: 400.0,
+            lower_mz: 400.0 - 1e-9,
+            upper_mz: 400.0 + (n - 1) as f64 * 1e-3 + 1e-9,
+            im_lower: None,
+            im_upper: None,
+        };
+        let sc = scans(4, w, 0);
+        // Even candidates admit scan 1 only (RT 101), odd ones every scan, so with a 1.5 s pad
+        // the even candidates take scans 0 and 2 from the pad.
+        let rt_lo: Vec<f64> = (0..n)
+            .map(|c| if c % 2 == 0 { 100.5 } else { 0.0 })
+            .collect();
+        let rt_hi: Vec<f64> = (0..n)
+            .map(|c| if c % 2 == 0 { 101.5 } else { 1e9 })
+            .collect();
+        let win = rt_windows(rt_lo, rt_hi);
+        let guard = Guard {
+            win: &win,
+            im_gate: false,
+            pad: 1.5,
+        };
+        let mass_off = MassOffset {
+            scalar_ppm: 0.0,
+            grid_mz: Vec::new(),
+            grid_ppm: Vec::new(),
+        };
+        let cfg = ExtractConfig::default();
+        let mut restrict = CandMask::new(n);
+        for c in (0..n as u32).filter(|c| c % 5 != 3) {
+            restrict.insert(c);
+        }
+        let ids: Vec<usize> = (0..sc.len()).collect();
+        for allow in [None, Some(&restrict)] {
+            let ix = LocalIndex::build(&lib, &bins, 20.0, 0, n as u32, true);
+            let task = |per_peak: bool| ProbeTask {
+                ids: &ids,
+                scans: &sc,
+                guard,
+                mass_off: &mass_off,
+                cfg: &cfg,
+                restrict: allow,
+                bins: &bins,
+                lo: 0,
+                hi: n as u32,
+                per_peak,
+            };
+            let buffered = task(true).run(&mut &ix);
+            let direct = task(false).run(&mut &ix);
+            assert_eq!(direct.cids, buffered.cids);
+            assert_eq!(direct.offs, buffered.offs);
+            assert_eq!(direct.hits, buffered.hits);
+            assert!(buffered.cids.len() > 10 && buffered.hits.len() > 100);
+            // The pad is in play: an even candidate holds hits of scans its window excludes.
+            assert!(buffered
+                .cids
+                .iter()
+                .enumerate()
+                .any(|(i, &c)| c % 2 == 0 && buffered.slice(i).iter().any(|h| h.scan != 1)));
         }
     }
 
