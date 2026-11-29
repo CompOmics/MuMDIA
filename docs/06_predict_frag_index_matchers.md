@@ -588,13 +588,17 @@ probe m/z.
 
 A task's local index holds 14 bytes per posting of its sub-range plus 4 bytes per bin
 between its first and last occupied bin, which is less than the 8 bytes per bin of
-the `WindowNarrow` it replaces. Extract then builds the global index only when a path
+the `WindowNarrow` it replaces. Without a per-peak claim it is built without the
+predicted intensities (`LocalIndex::build(.., with_intensity = false)`, 10 bytes per
+posting; the probe then reports 0.0, which nothing reads), and the tasks of windows
+that select the same candidate range share one index. Extract then builds the global index only when a path
 needs arbitrary candidate windows (the two-pass arbitration, `emit_demix_features`),
 so the default run skips the global build and its 14 bytes per library fragment
 (about 1.9 GB on the HYE library, 34 GB on a monolithic 203M-precursor library).
-Extract logs `extract: task-local fragment indexes` with the task count, the postings
-indexed across tasks (a candidate in overlapping windows is indexed once per window),
-the library's fragment count and the largest task index in bytes.
+Extract logs `extract: task-local fragment indexes` with the task count, the indexes
+built (`index_builds`, fewer than the tasks where windows share a candidate range), the
+postings indexed across those builds (a candidate in windows of different m/z ranges is
+indexed once per range), the library's fragment count and the largest index in bytes.
 
 Sharing one fill between several tasks is a different thing and was tried and
 reverted: see `docs/09_extract.md`. `bin` is clamped into range, so a stale one

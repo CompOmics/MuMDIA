@@ -668,7 +668,15 @@ There are three accumulation paths:
   allowlist. Scans are grouped by isolation window, a batch of
   `extract.windows_in_flight` windows is probed at a time, and each window is cut
   on a shared grid of candidate sub-ranges; one task probes one (sub-range, window)
-  pair through its own `LocalIndex`. A sub-range is flushed to the per-candidate
+  pair through a `LocalIndex` of its candidate range. Windows that select the same
+  candidate range (the mobility slots of a diaPASEF window group share one m/z range)
+  share one index: the first of their tasks builds it, the others probe it, and the
+  last to finish drops it. Without a per-peak claim (`extract.peak_claim = none`, the
+  default) the index holds no predicted intensities and a task pushes each match as
+  the probe reports it rather than collecting a peak's claimants first; the stable
+  grouping by candidate makes that the same hit sequence per candidate
+  (`pushing_matches_directly_groups_to_the_same_hits`,
+  `windows_over_one_candidate_range_share_an_index`). A sub-range is flushed to the per-candidate
   pass as soon as every window of the batch has reported, so the accumulator holds
   the windows in flight rather than the run. A flush hands the pass at most
   `CAND_CHUNK` candidates. When every candidate of a flush sits in one window's

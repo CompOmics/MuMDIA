@@ -523,12 +523,23 @@ fn group_hits_by_candidate(
         *c = cum[b];
         cum[b] += 1;
     }
+    // Each cycle of the permutation is rotated once: the displaced hit is carried to its slot
+    // and the one it displaces picked up, one read and one write per hit where pairwise swaps
+    // took two of each. The same permutation, so the same order.
     for i in 0..n {
-        while cid[i] as usize != i {
-            let j = cid[i] as usize;
-            hits.swap(i, j);
-            cid.swap(i, j);
+        if cid[i] as usize == i {
+            continue;
         }
+        let mut carry = hits[i];
+        let mut j = cid[i] as usize;
+        while j != i {
+            std::mem::swap(&mut hits[j], &mut carry);
+            let next = cid[j] as usize;
+            cid[j] = j as u32;
+            j = next;
+        }
+        hits[i] = carry;
+        cid[i] = i as u32;
     }
     // `cum[c]` now holds the cumulative count through candidate `c`, so a candidate is
     // occupied exactly where that count grew.
@@ -2709,6 +2720,11 @@ struct ProbeTask<'a> {
     bins: &'a LogBins,
     lo: u32,
     hi: u32,
+    /// Collect each peak's claimants before handing them out: needed by a per-peak claim
+    /// only. Without one every match is pushed as the probe reports it, which reorders hits
+    /// of DIFFERENT candidates within a peak only, and the stable grouping by candidate
+    /// undoes that: a candidate is inside or in the pad for all its postings at one peak.
+    per_peak: bool,
 }
 
 impl ProbeTask<'_> {
@@ -2727,6 +2743,7 @@ impl ProbeTask<'_> {
             bins,
             lo,
             hi,
+            per_peak,
         } = *self;
         // Flat `(cid, hit)` pairs in probe order, grouped by candidate at the end of
         // the task with a stable counting sort. The task-local `HashMap<u32,
@@ -2777,6 +2794,27 @@ impl ProbeTask<'_> {
                 let him = peak_hit_im(sim, j);
                 let inten = peak.intensity;
                 let obs_mz = peak.mz;
+                if !per_peak {
+                    // What `apply_claim` hands out without a claim, pushed as it is found.
+                    ix.probe_binned(q_mz, bin, |cid, _pmz, _pint, frag| {
+                        let c = cid as usize;
+                        if !guard.admits(c, rt, pim) && !guard.pads(c, rt, pim) {
+                            return;
+                        }
+                        if restrict.is_some_and(|s| !s.contains(cid)) {
+                            return;
+                        }
+                        flat_cid.push(cid);
+                        flat_hit.push(Hit {
+                            scan: hs,
+                            frag,
+                            inten,
+                            obs_mz,
+                            im: him,
+                        });
+                    });
+                    continue;
+                }
                 claimants.clear();
                 trace_only.clear();
                 ix.probe_binned(q_mz, bin, |cid, _pmz, pint, frag| {
@@ -2872,6 +2910,8 @@ impl TaskProbe<'_> {
 #[derive(Default)]
 struct LocalIndexStats {
     tasks: std::sync::atomic::AtomicU64,
+    /// Indexes built: fewer than `tasks` where windows share a candidate range.
+    builds: std::sync::atomic::AtomicU64,
     postings: std::sync::atomic::AtomicU64,
     largest_bytes: std::sync::atomic::AtomicUsize,
     /// Fragment-peak matches the tasks returned, which the footprint estimate predicts.
@@ -2881,7 +2921,7 @@ struct LocalIndexStats {
 impl LocalIndexStats {
     fn record(&self, ix: &LocalIndex) {
         use std::sync::atomic::Ordering::Relaxed;
-        self.tasks.fetch_add(1, Relaxed);
+        self.builds.fetch_add(1, Relaxed);
         self.postings.fetch_add(ix.len() as u64, Relaxed);
         self.largest_bytes.fetch_max(ix.heap_bytes(), Relaxed);
     }
@@ -2969,11 +3009,11 @@ fn accumulate_groups(
     // A per-peak claim compares all of a peak's claimants, so under one each window is one
     // task: cut into sub-ranges, each would take its own winner or normalise its own shares,
     // and the hits would follow the thread count.
-    let per_peak_claim = matches!(
+    let per_peak = matches!(
         cfg.peak_claim,
         PeakClaim::WinnerPredictedIntensity | PeakClaim::Proportional
     );
-    let width = if per_peak_claim {
+    let width = if per_peak {
         (g_hi - g_lo).max(1) as u64
     } else {
         mean_span
@@ -3005,7 +3045,7 @@ fn accumulate_groups(
     for k in 0..n_sub {
         let (s, e) = sub_bounds(k);
         let pieces = match piece_hits {
-            Some(ph) if !per_peak_claim => {
+            Some(ph) if !per_peak => {
                 let sub_est: f64 = (0..groups.len())
                     .map(|gi| {
                         let g = &groups[gi];
@@ -3029,15 +3069,36 @@ fn accumulate_groups(
     // One task per (unit, window) pair that actually intersects, unit-major so the pool
     // starts on the units that will be flushed first. `expected[u]` is how many windows
     // must report before unit `u` is final.
-    let mut tasks: Vec<(usize, usize, u32, u32)> = Vec::new();
+    //
+    // A task's index is a function of its candidate range alone, and the mobility slots of a
+    // diaPASEF window group share one m/z range, so 2-4 tasks would build the same index and
+    // hold it at once. Each distinct range of a unit gets one slot instead (the last element
+    // of a task): the first task to reach it builds the index, the others probe the same one,
+    // and the last to finish drops it, in whichever wave that is.
+    let mut tasks: Vec<(usize, usize, u32, u32, usize)> = Vec::new();
     let mut task_est: Vec<f64> = Vec::new();
+    let mut slot_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut slot_users: Vec<usize> = Vec::new();
     let mut expected: Vec<usize> = vec![0; units.len()];
     for (u, exp) in expected.iter_mut().enumerate() {
         let (s, e, _) = units[u];
+        let first_slot = slot_ranges.len();
         for (gi, g) in groups.iter().enumerate() {
             let (lo, hi) = (g.lo_cid.max(s), g.hi_cid.min(e));
             if hi > lo {
-                tasks.push((u, gi, lo, hi));
+                let slot = match slot_ranges[first_slot..]
+                    .iter()
+                    .position(|&r| r == (lo, hi))
+                {
+                    Some(i) => first_slot + i,
+                    None => {
+                        slot_ranges.push((lo, hi));
+                        slot_users.push(0);
+                        slot_ranges.len() - 1
+                    }
+                };
+                slot_users[slot] += 1;
+                tasks.push((u, gi, lo, hi, slot));
                 task_est.push(est(gi, lo, hi));
                 *exp += 1;
             }
@@ -3068,6 +3129,12 @@ fn accumulate_groups(
             );
         }
     }
+    // (index, tasks still to probe it)
+    type Slot = std::sync::Mutex<(Option<std::sync::Arc<LocalIndex>>, usize)>;
+    let slots: Vec<Slot> = slot_users
+        .into_iter()
+        .map(|n| std::sync::Mutex::new((None, n)))
+        .collect();
     // Note on the per-peak setup `(peak.mz / mass_off.factor_at(peak.mz), bin_of(q_mz))`:
     // the tasks of one window each recompute it for every peak of the window, so a window
     // split into `t` tasks computes it `t` times. Hoisting it into a PER-WINDOW buffer,
@@ -3111,7 +3178,7 @@ fn accumulate_groups(
     // into the peaks band g01 reads. The borrow checker stops it today, because `scans` arrives as
     // a shared slice; do not reach for `&mut` to get around that.
     {
-        let probe_range = |gi: usize, lo: u32, hi: u32| -> HitStore {
+        let probe_range = |gi: usize, lo: u32, hi: u32, slot: usize| -> HitStore {
             let task = ProbeTask {
                 ids: &groups[gi].scans,
                 scans,
@@ -3122,6 +3189,7 @@ fn accumulate_groups(
                 bins: probe.bins(),
                 lo,
                 hi,
+                per_peak,
             };
             match probe {
                 // The task indexes its own sub-range: the postings the narrowed global
@@ -3132,9 +3200,31 @@ fn accumulate_groups(
                     tol_ppm,
                     stats,
                 } => {
-                    let mut ix = LocalIndex::build(lib, bins, tol_ppm, lo, hi);
-                    stats.record(&ix);
-                    let store = task.run(&mut ix);
+                    let ix = {
+                        let mut s = slots[slot].lock().expect("index slot");
+                        match &s.0 {
+                            Some(ix) => ix.clone(),
+                            None => {
+                                let ix = std::sync::Arc::new(LocalIndex::build(
+                                    lib, bins, tol_ppm, lo, hi, per_peak,
+                                ));
+                                stats.record(&ix);
+                                s.0 = Some(ix.clone());
+                                ix
+                            }
+                        }
+                    };
+                    stats
+                        .tasks
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let store = task.run(&mut &*ix);
+                    {
+                        let mut s = slots[slot].lock().expect("index slot");
+                        s.1 -= 1;
+                        if s.1 == 0 {
+                            s.0 = None;
+                        }
+                    }
                     stats.hits.fetch_add(
                         store.hits.len() as u64,
                         std::sync::atomic::Ordering::Relaxed,
@@ -3177,9 +3267,9 @@ fn accumulate_groups(
                 sc.spawn(move |_| {
                     wave_tasks
                         .par_iter()
-                        .for_each_with(tx, |tx, &(u, gi, lo, hi)| {
+                        .for_each_with(tx, |tx, &(u, gi, lo, hi, slot)| {
                             // A closed receiver only happens if the consumer panicked.
-                            let _ = tx.send((u, gi, probe_range(gi, lo, hi)));
+                            let _ = tx.send((u, gi, probe_range(gi, lo, hi, slot)));
                         });
                 });
                 for _ in 0..n {
@@ -6241,8 +6331,26 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             let frag = fi as u16;
             let (sm, sw) = wsum[fi];
             let obs_mz = if sw > 0.0 { sm / sw } else { fmzs[fi] as f64 };
+            // A grid row retrace rebuilds from the raw events keeps its axis and gets zeros:
+            // decided first, so its values are never read. The decision reads the row's
+            // identity only (its grid axis is never empty), so the row is the one reading
+            // then zeroing wrote. Sparse rows take the check below.
+            let skeleton_grid = observed.contains(frag)
+                && !t_grid.is_empty()
+                && p.retrace_skeleton.is_some_and(|k| {
+                    k.zeroes(
+                        true,
+                        c.precursor_mz,
+                        skel_centre,
+                        fmzs[fi] as f64,
+                        lib.frag_name_str(fnames[fi]),
+                        fints[fi],
+                    )
+                });
             let (rts, mut ints): (Vec<f32>, Vec<f32>) = if !observed.contains(frag) {
                 (Vec::new(), Vec::new()) // absent predicted transition
+            } else if skeleton_grid {
+                (grid_rt.clone(), vec![0.0; t_groups.len()])
             } else if !t_grid.is_empty() {
                 (
                     grid_rt.clone(),
@@ -6271,6 +6379,8 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             // Empty for a never-observed fragment, as its trace is, and without `chrom_im`.
             let mut ims: Vec<f32> = if !chrom_im || !observed.contains(frag) {
                 Vec::new()
+            } else if skeleton_grid {
+                vec![0.0; t_groups.len()]
             } else {
                 let im_of = |gi: usize, v: f32| -> f32 {
                     if v.to_bits() == 0 {
@@ -6291,7 +6401,9 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             };
             // A row retrace rebuilds from the raw events keeps its axis and gets zeros: the
             // centroid values would be decoded only to be replaced.
-            if let Some(k) = p.retrace_skeleton {
+            if skeleton_grid {
+                skel_rows += 1;
+            } else if let Some(k) = p.retrace_skeleton {
                 let name = lib.frag_name_str(fnames[fi]);
                 if k.zeroes(
                     !rts.is_empty(),
@@ -6977,6 +7089,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 use std::sync::atomic::Ordering::Relaxed;
                 info!(
                     tasks = local_stats.tasks.load(Relaxed),
+                    index_builds = local_stats.builds.load(Relaxed),
                     hits = local_stats.hits.load(Relaxed),
                     largest_batch_hits = batch_hits_max,
                     postings = local_stats.postings.load(Relaxed),
@@ -8431,7 +8544,7 @@ mod accumulate_tests {
                 for k in 0..pieces {
                     let lo = g.lo_cid + span * k / pieces;
                     let hi = g.lo_cid + span * (k + 1) / pieces;
-                    let mut li = LocalIndex::build(&lib, &bins, 20.0, lo, hi);
+                    let li = LocalIndex::build(&lib, &bins, 20.0, lo, hi, true);
                     let mut np = NarrowedProbe {
                         idx: &idx,
                         nw: idx.window_narrow(lo, hi),
@@ -8443,7 +8556,7 @@ mod accumulate_tests {
                             let bin = bins.bin(q) as u32;
                             assert_eq!(bin, idx.bin_of(q), "one geometry");
                             let (mut a, mut b) = (Vec::new(), Vec::new());
-                            li.probe_binned(q, bin, |c, m, it, f| {
+                            (&li).probe_binned(q, bin, |c, m, it, f| {
                                 a.push((c, m.to_bits(), it.to_bits(), f))
                             });
                             np.probe_binned(q, bin, |c, m, it, f| {
@@ -8801,6 +8914,180 @@ mod accumulate_tests {
             "{err}"
         );
         assert!(check_footprint(&fp(Some((2.0 * GIB, true))), &c, 1).is_ok());
+    }
+
+    /// diaPASEF slots share an m/z range, so several windows cover one candidate range and
+    /// their tasks share one index. The hits must be those of the global reference, which
+    /// narrows per task, at every pool size, and fewer indexes are built than tasks run.
+    #[test]
+    fn windows_over_one_candidate_range_share_an_index() {
+        let (lib, sc, four) = four_windows();
+        // Each window split into two slots of the same m/z range, scans 1 and 2 apart.
+        let groups: Vec<WinGroup> = four
+            .iter()
+            .flat_map(|g| {
+                [
+                    WinGroup {
+                        lo_cid: g.lo_cid,
+                        hi_cid: g.hi_cid,
+                        scans: vec![g.scans[0]],
+                    },
+                    WinGroup {
+                        lo_cid: g.lo_cid,
+                        hi_cid: g.hi_cid,
+                        scans: g.scans[1..].to_vec(),
+                    },
+                ]
+            })
+            .collect();
+        let n = lib.n_candidates();
+        let idx = FragIndex::build(&lib, 20.0);
+        let bins = FragIndex::geometry(&lib, 20.0);
+        let win = rt_windows(vec![0.0; n], vec![1e9; n]);
+        let guard = Guard {
+            win: &win,
+            im_gate: false,
+            pad: 0.0,
+        };
+        let mass_off = MassOffset {
+            scalar_ppm: 0.0,
+            grid_mz: Vec::new(),
+            grid_ppm: Vec::new(),
+        };
+        let cfg = ExtractConfig::default();
+        // One estimated match per candidate, so a budget below the batch cuts it into waves.
+        let loads: Vec<f64> = groups
+            .iter()
+            .map(|g| (g.hi_cid - g.lo_cid) as f64)
+            .collect();
+        let run = |probe: TaskProbe<'_>, threads: usize, budget: Option<f64>| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("thread pool");
+            let mut acc = HitAcc::default();
+            let mut chunk = HitStore::default();
+            pool.install(|| {
+                let mut sink = |_: Vec<(u32, &mut [Hit])>| -> bool { true };
+                accumulate_groups(
+                    probe,
+                    1,
+                    &groups,
+                    &sc,
+                    guard,
+                    &mass_off,
+                    &cfg,
+                    None,
+                    0,
+                    budget.map(|hits| HitBudget {
+                        loads: &loads,
+                        hits,
+                    }),
+                    &mut acc,
+                    &mut chunk,
+                    &mut sink,
+                );
+            });
+            materialize(acc)
+        };
+        let want = run(TaskProbe::Global(&idx), 2, None);
+        assert!(want.values().any(|v| v.len() > 1));
+        // Unbudgeted, and under a hit budget that cuts the batch into pieces and waves: a
+        // slot's tasks can then straddle two waves.
+        for budget in [None, Some(777.0), Some(5_000.0)] {
+            for threads in [2, 8, 16] {
+                let stats = LocalIndexStats::default();
+                let local = TaskProbe::Local {
+                    lib: &lib,
+                    bins: &bins,
+                    tol_ppm: 20.0,
+                    stats: &stats,
+                };
+                assert_eq!(
+                    run(local, threads, budget),
+                    want,
+                    "{threads} threads, budget {budget:?}"
+                );
+                use std::sync::atomic::Ordering::Relaxed;
+                let (tasks, builds) = (stats.tasks.load(Relaxed), stats.builds.load(Relaxed));
+                assert_eq!(
+                    tasks,
+                    2 * builds,
+                    "{threads} threads, budget {budget:?}: two slots per index"
+                );
+            }
+        }
+    }
+
+    /// Without a per-peak claim a task pushes each match as the probe reports it instead of
+    /// collecting a peak's claimants and trace-pad matches first. The candidates' hits, and
+    /// their order within each candidate, are the same, with a trace pad that puts some
+    /// candidates' matches in the pad and others' in the window at the same peak.
+    #[test]
+    fn pushing_matches_directly_groups_to_the_same_hits() {
+        let n = 50;
+        let lib = lib(n);
+        let bins = FragIndex::geometry(&lib, 20.0);
+        let w = IsolationWindow {
+            target_mz: 400.0,
+            lower_mz: 400.0 - 1e-9,
+            upper_mz: 400.0 + (n - 1) as f64 * 1e-3 + 1e-9,
+            im_lower: None,
+            im_upper: None,
+        };
+        let sc = scans(4, w, 0);
+        // Even candidates admit scan 1 only (RT 101), odd ones every scan, so with a 1.5 s pad
+        // the even candidates take scans 0 and 2 from the pad.
+        let rt_lo: Vec<f64> = (0..n)
+            .map(|c| if c % 2 == 0 { 100.5 } else { 0.0 })
+            .collect();
+        let rt_hi: Vec<f64> = (0..n)
+            .map(|c| if c % 2 == 0 { 101.5 } else { 1e9 })
+            .collect();
+        let win = rt_windows(rt_lo, rt_hi);
+        let guard = Guard {
+            win: &win,
+            im_gate: false,
+            pad: 1.5,
+        };
+        let mass_off = MassOffset {
+            scalar_ppm: 0.0,
+            grid_mz: Vec::new(),
+            grid_ppm: Vec::new(),
+        };
+        let cfg = ExtractConfig::default();
+        let mut restrict = CandMask::new(n);
+        for c in (0..n as u32).filter(|c| c % 5 != 3) {
+            restrict.insert(c);
+        }
+        let ids: Vec<usize> = (0..sc.len()).collect();
+        for allow in [None, Some(&restrict)] {
+            let ix = LocalIndex::build(&lib, &bins, 20.0, 0, n as u32, true);
+            let task = |per_peak: bool| ProbeTask {
+                ids: &ids,
+                scans: &sc,
+                guard,
+                mass_off: &mass_off,
+                cfg: &cfg,
+                restrict: allow,
+                bins: &bins,
+                lo: 0,
+                hi: n as u32,
+                per_peak,
+            };
+            let buffered = task(true).run(&mut &ix);
+            let direct = task(false).run(&mut &ix);
+            assert_eq!(direct.cids, buffered.cids);
+            assert_eq!(direct.offs, buffered.offs);
+            assert_eq!(direct.hits, buffered.hits);
+            assert!(buffered.cids.len() > 10 && buffered.hits.len() > 100);
+            // The pad is in play: an even candidate holds hits of scans its window excludes.
+            assert!(buffered
+                .cids
+                .iter()
+                .enumerate()
+                .any(|(i, &c)| c % 2 == 0 && buffered.slice(i).iter().any(|h| h.scan != 1)));
+        }
     }
 
     /// Flush the whole accumulator through the chunked gather the driver uses, and read the

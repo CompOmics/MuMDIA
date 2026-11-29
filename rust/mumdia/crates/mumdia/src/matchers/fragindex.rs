@@ -778,7 +778,8 @@ impl BinnedProbe for NarrowedProbe<'_> {
 ///
 /// The global index is then not needed for this path at all, which removes its build and
 /// its 14 bytes per library fragment. What a task holds instead is 14 bytes per posting of
-/// its own sub-range plus 4 bytes per bin between the first and the last occupied one, less
+/// its own sub-range (10 without the predicted intensities, which only a per-peak claim
+/// reads) plus 4 bytes per bin between the first and the last occupied one, less
 /// than the 8 bytes per bin of the narrowing cache it replaces.
 pub struct LocalIndex {
     /// Bins of the whole-library geometry (the probe clamps into `0..n_bins`).
@@ -789,6 +790,7 @@ pub struct LocalIndex {
     start: Vec<u32>,
     post_cand: Vec<u32>,
     post_mz: Vec<f32>,
+    /// Empty when built without intensities: the probe then reports 0.0 for each posting.
     post_int: Vec<f32>,
     post_frag: Vec<u16>,
     tol_ppm: f64,
@@ -796,13 +798,16 @@ pub struct LocalIndex {
 
 impl LocalIndex {
     /// Index the fragments of candidates `cand_lo..cand_hi` of `lib`, binned by `bins`
-    /// (which must be [`FragIndex::geometry`] of `lib` at `tol_ppm`).
+    /// (which must be [`FragIndex::geometry`] of `lib` at `tol_ppm`). `with_intensity`
+    /// false leaves out the predicted intensities (4 of the 14 bytes a posting costs): the
+    /// probe then reports 0.0 for each, which only a per-peak claim would read.
     pub fn build(
         lib: &Library,
         bins: &LogBins,
         tol_ppm: f64,
         cand_lo: u32,
         cand_hi: u32,
+        with_intensity: bool,
     ) -> LocalIndex {
         assert!(
             !lib.fragment_payload_released(),
@@ -851,7 +856,7 @@ impl LocalIndex {
         let mut cursor: Vec<u32> = start[..span].to_vec();
         let mut post_cand = vec![0u32; n];
         let mut post_mz = vec![0f32; n];
-        let mut post_int = vec![0f32; n];
+        let mut post_int = vec![0f32; if with_intensity { n } else { 0 }];
         let mut post_frag = vec![0u16; n];
         for c in cand_lo..cand_hi {
             for (k, gi) in lib.frag_range(c).enumerate() {
@@ -860,7 +865,9 @@ impl LocalIndex {
                 cursor[b] += 1;
                 post_cand[slot] = c;
                 post_mz[slot] = lib.frag_mz[gi];
-                post_int[slot] = lib.frag_int[gi];
+                if with_intensity {
+                    post_int[slot] = lib.frag_int[gi];
+                }
                 post_frag[slot] = k as u16;
             }
         }
@@ -884,11 +891,13 @@ impl LocalIndex {
 
     /// Bytes this index holds, for the memory accounting of its callers.
     pub fn heap_bytes(&self) -> usize {
-        self.start.len() * 4 + self.post_mz.len() * (4 + 4 + 4 + 2)
+        self.start.len() * 4 + self.post_mz.len() * (4 + 4 + 2) + self.post_int.len() * 4
     }
 }
 
-impl BinnedProbe for LocalIndex {
+/// Implemented on a shared reference: the probe reads the index only, so the tasks of
+/// several windows over one candidate range can probe one index at once.
+impl BinnedProbe for &LocalIndex {
     /// [`FragIndex::probe_peak_win_binned`] over the sub-range: bins `bin - 1 ..= bin + 1`
     /// clamped to the whole-library geometry, each bin's postings in index order, every
     /// posting verified with the same exact f64 predicate.
@@ -914,8 +923,17 @@ impl BinnedProbe for LocalIndex {
         }
         let mzs = &self.post_mz[a..z];
         let cands = &self.post_cand[a..z];
-        let ints = &self.post_int[a..z];
         let frags = &self.post_frag[a..z];
+        if self.post_int.is_empty() {
+            for ((&mz, &cid), &pfrag) in mzs.iter().zip(cands).zip(frags) {
+                let pmz = mz as f64;
+                if within_ppm(pmz, peak_mz, self.tol_ppm) {
+                    f(cid, pmz, 0.0, pfrag);
+                }
+            }
+            return;
+        }
+        let ints = &self.post_int[a..z];
         for (((&mz, &cid), &pint), &pfrag) in mzs.iter().zip(cands).zip(ints).zip(frags) {
             let pmz = mz as f64;
             if within_ppm(pmz, peak_mz, self.tol_ppm) {
@@ -1622,10 +1640,18 @@ mod tests {
                 probes.extend([0.0, -1.0, 1.0, 50.0, 1e6, f64::NAN, f64::INFINITY]);
                 let mut n_emitted = 0usize;
                 for &(lo, hi) in &ranges {
-                    let mut local = LocalIndex::build(lib, &bins, tol, lo, hi);
+                    let local = LocalIndex::build(lib, &bins, tol, lo, hi, true);
+                    // Without intensities: the same postings, each reported with 0.0.
+                    let bare = LocalIndex::build(lib, &bins, tol, lo, hi, false);
                     let want_len = lib.frag_offsets.get(hi.max(lo) as usize)
                         - lib.frag_offsets.get(lo as usize);
                     assert_eq!(local.len(), want_len, "postings of {lo}..{hi}");
+                    assert_eq!(bare.len(), want_len, "bare postings of {lo}..{hi}");
+                    assert_eq!(
+                        bare.heap_bytes() + 4 * want_len,
+                        local.heap_bytes(),
+                        "{lo}..{hi}: 4 bytes a posting fewer"
+                    );
                     let mut narrowed = NarrowedProbe {
                         idx: &idx,
                         nw: idx.window_narrow(lo, hi),
@@ -1634,13 +1660,22 @@ mod tests {
                         let bin = idx.bin_of(q);
                         assert_eq!(bin as usize, bins.bin(q));
                         let (mut a, mut b) = (Vec::new(), Vec::new());
-                        local.probe_binned(q, bin, |c, m, it, f| {
+                        (&local).probe_binned(q, bin, |c, m, it, f| {
                             a.push((c, m.to_bits(), it.to_bits(), f))
                         });
                         narrowed.probe_binned(q, bin, |c, m, it, f| {
                             b.push((c, m.to_bits(), it.to_bits(), f))
                         });
                         assert_eq!(a, b, "tol {tol} range {lo}..{hi} q {q}");
+                        let mut c = Vec::new();
+                        (&bare).probe_binned(q, bin, |cid, m, it, f| {
+                            c.push((cid, m.to_bits(), it.to_bits(), f))
+                        });
+                        let zeroed: Vec<_> = a
+                            .iter()
+                            .map(|&(cid, m, _, f)| (cid, m, 0f32.to_bits(), f))
+                            .collect();
+                        assert_eq!(c, zeroed, "bare: tol {tol} range {lo}..{hi} q {q}");
                         n_emitted += a.len();
                     }
                 }
