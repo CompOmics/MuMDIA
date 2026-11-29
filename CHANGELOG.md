@@ -504,10 +504,12 @@ than a number. Both are recorded in every run's `manifest.json`.
   Extract probes each batch of isolation windows as tasks over a grid of candidate sub-ranges and
   merges their hit stores in sub-range order, and a finished store waits until every sub-range
   below it has merged. Every task of a batch started at once, so on single-cell diaPASEF the whole
-  batch's stores were held together. A task now starts only once its sub-range is fewer than the
-  pool's thread count past the lowest one not yet merged; the tasks, the merge order and the
-  flushes are unchanged. Extract logs that hand-off backlog per batch and records its maximum and
-  the largest store in its reports (`stats.hit_backlog`). Separately, under `parallel_runs =
+  batch's stores were held together. A task now starts only once its sub-range (or, under
+  `extract.memory_budget_gib`, its piece of one, within its wave) is fewer than the pool's thread
+  count past the lowest one not yet merged; the tasks, the shared indexes, the merge order and the
+  flushes are unchanged. Extract logs the largest hand-off backlog of the run (per batch at debug)
+  and, on spectra that carry 1/K0, records it and the largest store in its reports
+  (`stats.hit_backlog`); a 3D report keeps its keys. Separately, under `parallel_runs =
   "auto"` with `retrace.enabled`, when the plan sized on the RT bootstrap search (which does not
   retrace) would not fit chains of twice that search's peak, one whole chain runs alone and the
   smaller of the two plans is kept. Eight cells of a HeLa diaPASEF plate, 32 threads, one host,
