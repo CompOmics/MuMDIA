@@ -349,10 +349,19 @@ def fit_multihead(args, ref_psms, model=None):
     from the setups that actually resemble the run. It never fits more head weights than
     half the reference, so a small anchor set degrades to fewer heads rather than
     overfitting.
+
+    DeepLC 4.5.1 replaces the combination with a straight line on the best head below
+    `min_distinct` (default 200) distinct reference peptidoforms. On held-out anchors of a bulk
+    seed that line was 2.5-4x worse in median error than the combination at every size from 15
+    to 199, so the combination is kept down to 10; the engine never calibrates on fewer than 50.
     """
+    import inspect
+
     from deeplc.calibration import MultiHeadRidgeCalibration
 
-    cal = MultiHeadRidgeCalibration(n_heads=args.multihead)
+    kw = ({"min_distinct": 10}
+          if "min_distinct" in inspect.signature(MultiHeadRidgeCalibration).parameters else {})
+    cal = MultiHeadRidgeCalibration(n_heads=args.multihead, **kw)
     print(f"multi-head calibration: fitting up to {args.multihead} heads against "
           f"{len(ref_psms)} anchors", flush=True)
     t0 = time.time()

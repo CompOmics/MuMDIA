@@ -27,7 +27,7 @@ use mumdia_io::table::{
     write_table, write_table_hashed, Col, TableFile, TableWriter, WRITE_TABLE_CHUNK_ROWS,
 };
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use mumdia_core::constants::{ppm_bounds, ISOTOPE_SPACING};
 
@@ -416,6 +416,13 @@ impl HitStore {
 
     fn is_empty(&self) -> bool {
         self.cids.is_empty()
+    }
+
+    /// Heap bytes the store holds: the capacities, not the lengths, of its three vectors.
+    fn capacity_bytes(&self) -> usize {
+        self.cids.capacity() * std::mem::size_of::<u32>()
+            + self.offs.capacity() * std::mem::size_of::<usize>()
+            + self.hits.capacity() * std::mem::size_of::<Hit>()
     }
 
     fn clear(&mut self) {
@@ -2918,6 +2925,26 @@ struct LocalIndexStats {
     hits: std::sync::atomic::AtomicU64,
 }
 
+/// The finished stores of one [`accumulate_groups`] call that were handed off but not yet
+/// merged: queued in the channel, or parked in the consumer's map until their sub-range
+/// completes. Measurement only; it changes nothing the stage does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HitBacklog {
+    /// Most capacity bytes waiting at once.
+    high_water_bytes: usize,
+    /// Capacity bytes of the largest single store.
+    largest_store_bytes: usize,
+}
+
+impl HitBacklog {
+    fn max(self, o: Self) -> Self {
+        HitBacklog {
+            high_water_bytes: self.high_water_bytes.max(o.high_water_bytes),
+            largest_store_bytes: self.largest_store_bytes.max(o.largest_store_bytes),
+        }
+    }
+}
+
 impl LocalIndexStats {
     fn record(&self, ix: &LocalIndex) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2966,7 +2993,8 @@ struct HitBudget<'a> {
 /// batches of [`CAND_CHUNK`] only, so the flush calls, and with them every byte of every
 /// table, are those of the uncut batch (docs/09_extract.md, "Bounded hit memory").
 ///
-/// Returns true when `flush` asked to stop (the chromatogram writer went away).
+/// Returns true when `flush` asked to stop (the chromatogram writer went away), and the
+/// call's [`HitBacklog`].
 #[allow(clippy::too_many_arguments)]
 fn accumulate_groups(
     probe: TaskProbe<'_>,
@@ -2984,9 +3012,9 @@ fn accumulate_groups(
     acc: &mut HitAcc,
     chunk: &mut HitStore,
     flush: &mut FlushFn<'_>,
-) -> bool {
+) -> (bool, HitBacklog) {
     if groups.is_empty() {
-        return false;
+        return (false, HitBacklog::default());
     }
     // `current_num_threads()` is the whole pool, and under `groups.parallel` every band in
     // flight computes this independently: 24 bands each fanning out to twice the pool gave
@@ -3177,7 +3205,13 @@ fn accumulate_groups(
     // (as the removed `groups.calibration = per_group` did) would bake band g00's factor
     // into the peaks band g01 reads. The borrow checker stops it today, because `scans` arrives as
     // a shared slice; do not reach for `&mut` to get around that.
-    {
+    // Capacity bytes handed off and not yet merged (`HitBacklog`): added by the worker before
+    // it sends, taken off when the consumer moves the store into the accumulator.
+    let waiting = std::sync::atomic::AtomicUsize::new(0);
+    let waiting_max = std::sync::atomic::AtomicUsize::new(0);
+    let largest_store = std::sync::atomic::AtomicUsize::new(0);
+    let (waiting, waiting_max, largest_store) = (&waiting, &waiting_max, &largest_store);
+    let stopped = {
         let probe_range = |gi: usize, lo: u32, hi: u32, slot: usize| -> HitStore {
             let task = ProbeTask {
                 ids: &groups[gi].scans,
@@ -3253,7 +3287,8 @@ fn accumulate_groups(
             }
             let wave_tasks = &tasks[wave];
             let n = wave_tasks.len();
-            let (tx, rx) = std::sync::mpsc::channel::<(usize, usize, HitStore)>();
+            // `None` from a task that panicked.
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, usize, Option<HitStore>)>();
             let (pending, arrived, next_u, stopped) =
                 (&mut pending, &mut arrived, &mut next_u, &mut stopped);
             let (acc, chunk, flush) = (&mut *acc, &mut *chunk, &mut *flush);
@@ -3261,19 +3296,56 @@ fn accumulate_groups(
             // `move`: the receiver is Send but not Sync, so it has to be owned by the scope
             // closure (the consumer) rather than borrowed into it.
             rayon::scope(move |sc| {
-                // The workers run under rayon; this thread is the single consumer. `spawn`
-                // so the scope does not block the consumer loop below until every task of
-                // the wave is done.
-                sc.spawn(move |_| {
-                    wave_tasks
-                        .par_iter()
-                        .for_each_with(tx, |tx, &(u, gi, lo, hi, slot)| {
+                // The workers run under rayon; this thread is the single consumer. A task is
+                // released only once its unit is fewer than `lookahead` past the lowest one
+                // not yet merged (`release`), because a store waits for every unit below it:
+                // released all at once, a diaPASEF batch held every store of the batch at the
+                // same time (`HitBacklog`). The tasks, their stores and the merge below are
+                // what they were; only when a task starts moves.
+                let lookahead = threads;
+                let mut tx = Some(tx);
+                let mut cursor = 0usize;
+                // `received`: stores taken so far. With none outstanding the next task goes
+                // whatever its unit, so a run of units no window reaches cannot stall.
+                let mut release = |upto: usize, received: usize| {
+                    let upto = match wave_tasks.get(cursor) {
+                        Some(t) if cursor == received => upto.max(t.0 + lookahead),
+                        _ => upto,
+                    };
+                    while cursor < n && wave_tasks[cursor].0 < upto {
+                        let (u, gi, lo, hi, slot) = wave_tasks[cursor];
+                        let tx = tx.clone().expect("the sender lives until the last release");
+                        sc.spawn(move |_| {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                probe_range(gi, lo, hi, slot)
+                            }));
                             // A closed receiver only happens if the consumer panicked.
-                            let _ = tx.send((u, gi, probe_range(gi, lo, hi, slot)));
+                            match r {
+                                Ok(store) => {
+                                    let b = store.capacity_bytes();
+                                    largest_store.fetch_max(b, Relaxed);
+                                    waiting_max
+                                        .fetch_max(waiting.fetch_add(b, Relaxed) + b, Relaxed);
+                                    let _ = tx.send((u, gi, Some(store)));
+                                }
+                                // Tell the consumer, which would otherwise wait forever.
+                                Err(e) => {
+                                    let _ = tx.send((u, gi, None));
+                                    std::panic::resume_unwind(e);
+                                }
+                            }
                         });
-                });
-                for _ in 0..n {
+                        cursor += 1;
+                    }
+                    if cursor == n {
+                        tx = None;
+                    }
+                };
+                release(*next_u + lookahead, 0);
+                for received in 1..=n {
                     let (u, gi, store) = recv_participating(&rx);
+                    let store = store.expect("a probing task panicked");
                     arrived[u] += 1;
                     pending.insert((u, gi), store);
                     while *next_u < units.len() && arrived[*next_u] == expected[*next_u] {
@@ -3282,6 +3354,10 @@ fn accumulate_groups(
                             let key = *pending.keys().next().expect("the unit is complete");
                             debug_assert_eq!(key.0, *next_u);
                             let store = pending.remove(&key).expect("key came from the map");
+                            waiting.fetch_sub(
+                                store.capacity_bytes(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             // One run per window, appended in window order, after whatever
                             // earlier windows already left in the accumulator.
                             runs.push(HitRun::new(vec![store]));
@@ -3307,12 +3383,22 @@ fn accumulate_groups(
                         acc.compact();
                         *next_u += 1;
                     }
+                    release(*next_u + lookahead, received);
                 }
             });
         }
         debug_assert!(stopped || (pending.is_empty() && next_u == units.len()));
         stopped
-    }
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+    debug_assert_eq!(waiting.load(Relaxed), 0, "every store was merged");
+    (
+        stopped,
+        HitBacklog {
+            high_water_bytes: waiting_max.load(Relaxed),
+            largest_store_bytes: largest_store.load(Relaxed),
+        },
+    )
 }
 
 /// Isolation windows probed before the driver flushes the candidates that are now final.
@@ -6790,6 +6876,8 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
     // the stage means the serial encoder bounds extract; a small one means it does not.
     let mut chrom_send_blocked = std::time::Duration::ZERO;
     let mut chrom_chunks_sent = 0u64;
+    // The streamed path's largest hand-off backlog over every batch (`HitBacklog`).
+    let mut hit_backlog: Option<HitBacklog> = None;
     let (chrom_w, q1t_w) = std::thread::scope(|sc| -> Result<_> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Col>>(2);
         // `extract.q1_traces`: the cycle-trace table's writer, on a thread of its own.
@@ -6996,7 +7084,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 // so the accumulator holds a sub-range of the band rather than the band.
                 let bound = groups.get(upto).map(|g| g.lo_cid).unwrap_or(u32::MAX);
                 let hits_before = local_stats.hits.load(std::sync::atomic::Ordering::Relaxed);
-                let mut stopped = accumulate_groups(
+                let (mut stopped, backlog) = accumulate_groups(
                     TaskProbe::Local {
                         lib: &lib,
                         bins: stream_bins
@@ -7048,6 +7136,14 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                         "extract: batch probed"
                     );
                 }
+                // Per batch at debug; the run's largest goes to the info line below.
+                debug!(
+                    windows = %format!("{gi}..{upto}"),
+                    backlog_high_water_bytes = backlog.high_water_bytes,
+                    largest_store_bytes = backlog.largest_store_bytes,
+                    "extract: finished hit stores waiting to be merged, this batch"
+                );
+                hit_backlog = Some(hit_backlog.unwrap_or_default().max(backlog));
                 gi = upto;
                 open_hits_max = open_hits_max.max(acc_stream.n_hits());
                 batch_hits_max = batch_hits_max.max(batch_hits);
@@ -7074,10 +7170,16 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             }
             crate::memlog::report(
                 "extract hit accumulator (streamed)",
-                &[(
-                    "largest_open_payload",
-                    open_hits_max * std::mem::size_of::<Hit>(),
-                )],
+                &[
+                    (
+                        "largest_open_payload",
+                        open_hits_max * std::mem::size_of::<Hit>(),
+                    ),
+                    (
+                        "largest_handoff_backlog",
+                        hit_backlog.unwrap_or_default().high_water_bytes,
+                    ),
+                ],
             );
             info!(
                 materialized = n_materialized,
@@ -7272,6 +7374,17 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
     let mut stats = std::collections::BTreeMap::new();
     stats.insert("accepted".to_string(), json!(n_accepted));
     stats.insert("scan_window".to_string(), json!(scan_window));
+    // Timing-dependent, like `elapsed_ms`; absent on the eager paths, which hand nothing off,
+    // and on spectra without 1/K0, whose reports keep their keys (the log line has it).
+    if let (Some(b), true) = (hit_backlog, has_im) {
+        stats.insert(
+            "hit_backlog".to_string(),
+            json!({
+                "high_water_bytes": b.high_water_bytes,
+                "largest_store_bytes": b.largest_store_bytes,
+            }),
+        );
+    }
     if q1f_ctx.is_some() {
         stats.insert(
             "q1_fragments".to_string(),
@@ -8590,10 +8703,16 @@ mod accumulate_tests {
                         }
                         true
                     };
-                    accumulate_groups(
+                    let (_, backlog) = accumulate_groups(
                         // One band in this test, so the probing fan-out is the whole pool.
                         probe, 1, &groups, &sc, guard, &mass_off, &cfg, None, bound, None, &mut acc,
                         &mut chunk, &mut sink,
+                    );
+                    // Every store waits at least from its send to its merge.
+                    assert!(backlog.largest_store_bytes > 0, "{backlog:?}");
+                    assert!(
+                        backlog.high_water_bytes >= backlog.largest_store_bytes,
+                        "{backlog:?}"
                     );
                 });
                 (acc, flushed)
@@ -8609,7 +8728,9 @@ mod accumulate_tests {
             "candidates must collect several hits, or hit order proves nothing"
         );
         for (probe, what) in [(global, "global"), (local, "local")] {
-            for threads in [2, 8, 16] {
+            // Up to 2 x threads sub-ranges against a release window of `threads`, so every
+            // count but 2 starts most tasks only after earlier sub-ranges merged.
+            for threads in [1, 2, 3, 8, 16] {
                 let split = materialize(run(probe, threads, 0).0);
                 assert_eq!(
                     split.len(),

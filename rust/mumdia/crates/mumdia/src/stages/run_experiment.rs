@@ -1834,6 +1834,8 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     let mut first_window: Option<crate::sched::PeakWindow> = None;
     // What that window measured, for the log.
     let mut first_step = "the first run's chain";
+    // Whether that step left out a retrace the chains will run (the RT bootstrap search).
+    let mut first_without_retrace = false;
     // The run whose adaptation the others reuse under `first_run_only` (`adapting_run`).
     let mut adapting = 0;
     // The automatic plan from before the chains were cut to one at a time for their DeepLC
@@ -2166,6 +2168,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 first_window = Some(window);
                 if adapted.searched {
                     first_step = "the adapting run's retention-time adaptation (a search of it)";
+                    first_without_retrace = cfg.retrace.enabled;
                 } else {
                     // Nothing of a search ran in this process yet, so the finish runs
                     // alone and is measured, as before; its tables take their place in run
@@ -2227,6 +2230,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         // reading to take, the first one runs alone now so the rest are sized on its
         // measured peak. Without a reading that would only cost concurrency.
         let mut queue: &[usize] = &rest;
+        let mut measure_first_chain = false;
         if adapts_rt_library && shared_ft.is_none() {
             uncut = Some(plan);
             plan = crate::sched::one_at_a_time_for_sidecars(plan, threads_budget, "run-experiment");
@@ -2238,11 +2242,29 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 first_step,
                 w,
             );
-        } else if first == 0
-            && plan.par > 1
-            && rest.len() > 1
-            && crate::sched::memory_reading().is_some()
-        {
+            // The bootstrap search did not retrace, and retrace runs beside the next chain's
+            // extract. When the plan has little room above that search's peak, a whole
+            // chain runs alone and sizes the rest as well (`bound_by_measured_peak` only
+            // lowers, so the plan is the smaller of the two); with ample room it stands.
+            if first_without_retrace
+                && plan.par > 1
+                && crate::sched::memory_reading()
+                    .is_some_and(|m| !crate::sched::fits_unmeasured_part(plan, m))
+            {
+                info!(
+                    parallel_runs = plan.par,
+                    margin = crate::sched::UNMEASURED_MARGIN,
+                    "run-experiment: the retention-time bootstrap search did not retrace, and \
+                     the plan sized on it would not fit a chain {}x its peak; running one whole \
+                     chain alone to size the rest",
+                    crate::sched::UNMEASURED_MARGIN
+                );
+                measure_first_chain = true;
+            }
+        } else {
+            measure_first_chain = first == 0 && crate::sched::memory_reading().is_some();
+        }
+        if measure_first_chain && plan.par > 1 && rest.len() > 1 {
             let i = rest[0];
             info!(run = %names[i], i = i + 1, n = n_runs, "run-experiment: per-run chain, alone to size the rest (parallel_runs = auto)");
             // On the engine's whole pool, exactly as the sequential loop runs it, from a

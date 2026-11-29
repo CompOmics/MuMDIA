@@ -499,9 +499,33 @@ than a number. Both are recorded in every run's `manifest.json`.
   GiB process-tree peak in every arm. On the full 379 M-precursor HLA-I library, whose largest
   task index was 83 MB beside a hit store of up to 5.6 billion matches, the saving is bounded by
   the indexes in flight, a few GB of a peak near 195 GB; it is not measured there.
+- **Extract holds at most a pool width of probed sub-ranges ahead of the merge, and the
+  automatic run concurrency sizes plates on a chain that retraces when room is tight (#399).**
+  Extract probes each batch of isolation windows as tasks over a grid of candidate sub-ranges and
+  merges their hit stores in sub-range order, and a finished store waits until every sub-range
+  below it has merged. Every task of a batch started at once, so on single-cell diaPASEF the whole
+  batch's stores were held together. A task now starts only once its sub-range is fewer than the
+  pool's thread count past the lowest one not yet merged; the tasks, the merge order and the
+  flushes are unchanged. Extract logs that hand-off backlog per batch and records its maximum and
+  the largest store in its reports (`stats.hit_backlog`). Separately, under `parallel_runs =
+  "auto"` with `retrace.enabled`, when the plan sized on the RT bootstrap search (which does not
+  retrace) would not fit chains of twice that search's peak, one whole chain runs alone and the
+  smaller of the two plans is kept. Eight cells of a HeLa diaPASEF plate, 32 threads, one host,
+  run in a 240 GB memory cgroup one arm after the other, process-tree PSS peak / wall: 151.0 GB /
+  97.2 min before, 96.2 GB / 89.2 min after; the largest backlog of one extract fell from 119 to
+  56 GiB. Every per-run parquet and experiment TSV (201 files) and every parquet and TSV of the 3D
+  smoke are byte-identical.
 
 ### Fixed
 
+- **The multi-head retention-time calibration keeps combining heads under DeepLC 4.5.1
+  (`scripts/deeplc_finetune.py`).** DeepLC 4.5.1 fits a straight line on the best head when the
+  reference holds fewer than 200 distinct peptidoforms, which is every single-cell or low-input
+  run with 50 to 199 anchors. Scored on held-out anchors of a bulk seed, five draws per size, the
+  line's median error was 49-64 s against 14-22 s for the head combination from 15 to 199
+  anchors. The worker now passes `min_distinct = 10` when the installed DeepLC accepts it, which
+  reproduces the 4.5.0 fits (same head counts, error within 2.5 s); under 4.5.0, which the
+  shipped environments pin, nothing changes.
 - **The configuration reference keeps the documentation of a key whose `#[serde(...)]`
   attribute spans several lines (#393, `ci/gen_config_reference.py`).** `convert.isolation_half_width`,
   `quant.q1_cycle_halfwidth` and `extract.prec_tol_ppm` had an empty description in docs/24
