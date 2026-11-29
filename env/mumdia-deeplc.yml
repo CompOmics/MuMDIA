@@ -55,7 +55,7 @@ dependencies:
       # >= 83 closes PYSEC-2026-3447; torch 2.12.1 capped setuptools below 82 and
       # would have forced the affected version back in.
       - setuptools>=83
-      - deeplc==4.5.0
+      - deeplc==4.5.1
       # The version behind the FASTA-mode measurements in docs/28 section 22 (HCDch2).
       - ms2pip==4.2.0
       - im2deep>=2.0.0
