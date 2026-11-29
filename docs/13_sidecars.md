@@ -505,7 +505,15 @@ machine crash: numpy's OpenBLAS (GNU OpenMP) and torch's Intel OpenMP coexist
 under `KMP_DUPLICATE_LIB_OK=TRUE`, and without pinning `OMP/MKL/OPENBLAS` to 1
 thread and bounding torch's pool, the two full thread pools oversubscribe the CPU
 during the backward pass (`deeplc_finetune.py:6-28, 82-91`). `--device cuda`
-sidesteps this entirely by moving compute off the CPU pools.
+sidesteps this entirely by moving compute off the CPU pools. `--device` is the fine-tune's
+training device only: the worker hands DeepLC no device for the multi-head fit or the
+whole-library prediction, and DeepLC 4.5.0 then places the model on the GPU whenever torch
+sees one (`deeplc._model_ops.load_model`). With a CUDA build of torch the default
+`--device cpu` predicted on the GPU (an RTX 4090: the model on `cuda:0`, predictions within
+1.2 ms of the CPU's but not bit-identical); with a CPU build of torch, which the desktop
+application's managed environment carries, everything runs on the CPU.
+The log line `prediction device=` and `shards.device` in `<lib_out>.summary.json` record
+which it was.
 
 **Sharded prediction** (`rt_im_train.deeplc_predict_shards`, `--shards K`). The
 whole-library prediction of `deeplc_finetune.py` can run in `K` child processes of the
@@ -1352,8 +1360,9 @@ model as `mokapot-<MUMDIA_RESCORE_MODEL or logreg>`.
   (`:97-108`).
 - **Sidecar device selection.** `nn_rescore_worker.py` uses CUDA automatically when
   `torch.cuda.is_available()`, else CPU (`nn_rescore_worker.py:112`); it is not a
-  config knob. The DeepLC fine-tune stays on CPU unless `--device cuda` is passed
-  (which `run` never does). `mokapot_worker.py` and `entrapment_worker.py` are
+  config knob. The DeepLC fine-tune trains on CPU unless `--device cuda` is passed
+  (which `run` never does); DeepLC's prediction and the multi-head fit run on the GPU
+  whenever torch sees one, whatever `--device` says (see "deeplc_finetune.py" above). `mokapot_worker.py` and `entrapment_worker.py` are
   scikit-learn/CPU only.
 - **mokapot uses OOF scores only, with no fallback.** `_oof_scores`
   (`mokapot_worker.py:136-163`) merges mokapot's held-out target and decoy

@@ -250,7 +250,8 @@ def test_the_physical_core_count_is_plausible():
 # ------------------------------------------------ the Arrow unique set and rewrite
 
 ARROW_NAMES = ["STD", "strip_mods", "base_pf"]
-ARROW_FUNCS = ["is_std", "rewrite_irt", "rewrite_positions", "union_positions"]
+ARROW_FUNCS = ["is_std", "rewrite_irt", "row_positions", "rewrite_positions",
+               "union_positions"]
 # What `deeplc_finetune.py` imports from `_deeplc_common.py`.
 ARROW_SHARED = ["MOD_RE", "DECOY_PREFIX_RE", "STD_FULL_RE", "library_bases",
                 "unique_standard_bases"]
@@ -518,6 +519,48 @@ def test_only_a_leading_decoy_marker_is_stripped():
     pa = h["pa"]
     col = pa.chunked_array([pa.array(["DECOY_PEPTIDEK", "PEP_DECOY_TIDEK", "DECOY_DECOY_K"])])
     assert h["library_bases"](col).to_pylist() == ["PEPTIDEK", "PEP_DECOY_TIDEK", "DECOY_K"]
+
+
+def test_the_streamed_library_write_is_byte_identical_to_the_whole_table_write(tmp_path):
+    """`write_library` streams the library through one row group at a time; its file must be
+    the one `pq.write_table` wrote from the whole table read by `pq.read_table`, byte for
+    byte, or every library hash downstream moves. Row groups of the input, the scanner's
+    128Ki-row batches and the output's row groups are deliberately misaligned here, and the
+    output row group is shrunk so the fixture spans several."""
+    import hashlib
+
+    np = pytest.importorskip("numpy")
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+
+    text = (SCRIPTS / "deeplc_finetune.py").read_text(encoding="utf-8")
+    namespace = {"np": np, "pa": pa, "pq": pq}
+    for node in ast.parse(text).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "write_library":
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "deeplc_finetune.py", "exec"),
+                 namespace)  # noqa: S102
+    rows, group = 300_001, 70_000
+    namespace["WRITE_ROW_GROUP"] = group
+    rng = np.random.default_rng(5)
+    src = tmp_path / "lib.parquet"
+    pq.write_table(pa.table({
+        "candidate_id": pa.array(np.arange(rows, dtype=np.uint32)),
+        "peptidoform": pa.array(["PEP%dK" % (i % 997) for i in range(rows)], pa.string()),
+        "predicted_irt": pa.array(rng.uniform(0, 100, rows).astype(np.float32)),
+        "label": pa.array(["target", "decoy"] * (rows // 2) + ["target"], pa.string()),
+    }), str(src), row_group_size=100_000)
+    new = rng.uniform(-50, 3000, rows).astype(np.float32)
+
+    whole = pq.read_table(str(src))
+    idx = whole.schema.get_field_index("predicted_irt")
+    whole = whole.set_column(idx, "predicted_irt", pa.array(new, pa.float32()))
+    pq.write_table(whole, str(tmp_path / "whole.parquet"), row_group_size=group)
+    namespace["write_library"](str(src), str(tmp_path / "stream.parquet"), new)
+
+    digest = lambda p: hashlib.sha256((tmp_path / p).read_bytes()).hexdigest()
+    assert digest("stream.parquet") == digest("whole.parquet")
+    with pytest.raises(SystemExit):
+        namespace["write_library"](str(src), str(tmp_path / "short.parquet"), new[:-1])
 
 
 # ------------------------------------------------ sharded prediction (needs DeepLC)
@@ -1138,7 +1181,7 @@ def test_every_prediction_path_reaches_the_guard_and_the_summary_records_it():
     guard = main.index("apply_output_range_guard(")
     for path in ("predict_from_projections(", "predict_values(", "predict_sharded("):
         assert main.index(path) < guard, path
-    assert guard < main.index("write_bands(") and guard < main.index("rewrite_irt(")
+    assert guard < main.index("write_bands(") and guard < main.index("rewrite_positions(")
     assert '"output_range": output_range' in text and '"ridge_alpha"' in text
     recipe = (SCRIPTS / "mh_shard_predict.py").read_text(encoding="utf-8")
     assert "apply_output_range_guard(" in recipe and '".range.json"' in recipe
