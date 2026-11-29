@@ -87,17 +87,6 @@ fn entry_files() -> Vec<String> {
         .collect()
 }
 
-/// A stored file's size and content hash.
-fn stored_file(path: &Path) -> Result<StoredFile> {
-    let p = path.to_string_lossy();
-    Ok(StoredFile {
-        bytes: std::fs::metadata(path)
-            .with_context(|| format!("reading {p}"))?
-            .len(),
-        blake3: mumdia_io::hash::blake3_file(&p)?,
-    })
-}
-
 /// Remove the digest and peptidoform tables (and their reports) a previous build left in
 /// `out_dir`, after a cache hit published a library they did not produce. A missing file
 /// is the normal case; any other failure is a warning.
@@ -324,8 +313,8 @@ impl LibraryCache {
                 (format!("{table}.report.json"), out_report.clone()),
             ] {
                 let src = entry_dir.join(&name);
-                mumdia_io::table::publish_byte_copy(&src.to_string_lossy(), &dest)?;
-                let got = mumdia_io::hash::blake3_file(&dest)?;
+                let got =
+                    mumdia_io::table::publish_byte_copy_hashed(&src.to_string_lossy(), &dest)?;
                 anyhow::ensure!(
                     got == entry.files[&name].blake3,
                     "{name} no longer has the content it was stored with"
@@ -432,8 +421,12 @@ impl LibraryCache {
                     (format!("{table}.report.json"), format!("{src}.report.json")),
                 ] {
                     let to = tmp.join(&name);
-                    mumdia_io::table::publish_byte_copy(&from, &to.to_string_lossy())?;
-                    files.insert(name, stored_file(&to)?);
+                    let blake3 =
+                        mumdia_io::table::publish_byte_copy_hashed(&from, &to.to_string_lossy())?;
+                    let bytes = std::fs::metadata(&to)
+                        .with_context(|| format!("reading {}", to.display()))?
+                        .len();
+                    files.insert(name, StoredFile { bytes, blake3 });
                 }
             }
             let entry = Entry {
