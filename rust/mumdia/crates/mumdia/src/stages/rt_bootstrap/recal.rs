@@ -75,8 +75,26 @@ pub struct RecalSummary {
     pub mass_cal: bool,
 }
 
+/// The bootstrap directories whose pass wrote a recalibration in this process. The final
+/// pass takes one only from here ([`bootstrapped_here`]): a `recal.json` an earlier
+/// invocation left in the directory is never this run's, whatever its seed hash says.
+static WRITTEN: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
+fn written() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+    WRITTEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the run in `out` took the bootstrap pass in this process and it wrote a
+/// recalibration: the decision [`recalibration`] is handed.
+pub fn bootstrapped_here(out: &str) -> bool {
+    written().contains(&super::dir(out))
+}
+
 /// Remove an earlier pass's outputs from `dir`, so they cannot be taken for this one's.
 pub fn remove_stale(dir: &str) {
+    written().remove(dir);
     let psms = format!("{dir}/{RECAL_PSMS}");
     for f in [
         format!("{dir}/{RECAL_JSON}"),
@@ -105,11 +123,19 @@ fn calibrated_w_im(cal: &str) -> Option<f64> {
 }
 
 /// What the final pass of the run in `out` takes from its bootstrap search: `None` without
-/// 1/K0 (`has_im`), with `bootstrap_im_mass_anchors` off, on a run that took no bootstrap
-/// pass (no [`RECAL_JSON`] in `<out>/rt_bootstrap`), and, with a warning, when that record
-/// was written for another seed than `seed` (a reused output directory).
-pub fn recalibration(cfg: &Config, out: &str, seed: &str, has_im: bool) -> Option<Recal> {
-    if !(has_im && cfg.rt_im_train.bootstrap_im_mass_anchors) {
+/// 1/K0 (`has_im`), with `bootstrap_im_mass_anchors` off, when this invocation did not take
+/// the bootstrap pass for the run (`bootstrapped`, [`bootstrapped_here`]) or it wrote no
+/// [`RECAL_JSON`], and, with a warning, when that record was written for another seed than
+/// `seed` or its table or mass calibration cannot be read, so that a damaged file never
+/// fails the final pass.
+pub fn recalibration(
+    cfg: &Config,
+    out: &str,
+    seed: &str,
+    has_im: bool,
+    bootstrapped: bool,
+) -> Option<Recal> {
+    if !(has_im && cfg.rt_im_train.bootstrap_im_mass_anchors && bootstrapped) {
         return None;
     }
     let d = super::dir(out);
@@ -140,6 +166,16 @@ pub fn recalibration(cfg: &Config, out: &str, seed: &str, has_im: bool) -> Optio
     }
     let mass_cal =
         Some(crate::masscal::json_path(&psms)).filter(|m| std::path::Path::new(m).exists());
+    // Read here what the final pass reads, so that a damaged file costs the recalibration and
+    // not the run.
+    if let Err(e) = readable(&psms, mass_cal.as_deref(), cfg) {
+        warn!(
+            psms = %psms,
+            error = %format!("{e:#}"),
+            "rt-bootstrap: the recalibration cannot be read; the final pass keeps the seed's              ion-mobility and mass calibration"
+        );
+        return None;
+    }
     let cal = format!("{d}/cal.json");
     let w_im_floor = calibrated_w_im(&cal).map(|w| (w, cal));
     info!(
@@ -154,6 +190,23 @@ pub fn recalibration(cfg: &Config, out: &str, seed: &str, has_im: bool) -> Optio
         mass_cal,
         w_im_floor,
     })
+}
+
+/// Decode the columns rt-im-train reads from the recalibration table and parse its mass
+/// calibration as extract does. The table is small (the bootstrap PSMs up to the sizing q).
+fn readable(psms: &str, mass_cal: Option<&str>, cfg: &Config) -> Result<()> {
+    let t = TableFile::open(psms)?;
+    t.u32("candidate_id")?;
+    t.u32("base_peptide_id")?;
+    t.f64("spectrum_q")?;
+    t.str("label")?;
+    t.f64("precursor_mz")?;
+    t.i32("charge")?;
+    t.opt_f64("observed_im")?;
+    if let Some(m) = mass_cal {
+        crate::masscal::read_mass_cal(Some(m), cfg.extract.frag_tol_ppm)?;
+    }
+    Ok(())
 }
 
 /// The bootstrap rows [`write`] keeps: per candidate, its best-scoring scored row with a
@@ -341,18 +394,19 @@ impl ScanIndex {
     }
 
     /// The file row of the apex scan of a PSM at precursor `mz`, apex 1/K0 `im` and
-    /// retention time `apex_rt`: of the scans whose isolation window covers `mz` (and, when
-    /// both are known, whose 1/K0 range holds `im`), the one nearest `apex_rt`, the lower
-    /// `scan_index` on a tie.
+    /// retention time `apex_rt`: of the scans whose isolation window covers `mz` and, when the
+    /// window has 1/K0 bounds, whose 1/K0 range holds `im`, the one nearest `apex_rt`, the
+    /// lower `scan_index` on a tie. A PSM without `im` matches no window with 1/K0 bounds:
+    /// on diaPASEF slots that share an m/z range, the nearest scan could be another slot's.
     fn apex(&self, mz: f64, im: Option<f64>, apex_rt: f64) -> Option<usize> {
         let mut best: Option<(f64, u32, usize)> = None;
         for ((lo, hi, im_lo, im_hi), rows) in &self.groups {
             if !(mz >= f64::from_bits(*lo) && mz <= f64::from_bits(*hi)) {
                 continue;
             }
-            if let (Some(a), Some(b), Some(x)) = (im_lo, im_hi, im) {
+            if let (Some(a), Some(b)) = (im_lo, im_hi) {
                 let (a, b) = (f32::from_bits(*a) as f64, f32::from_bits(*b) as f64);
-                if !(x >= a && x <= b) {
+                if !im.is_some_and(|x| x >= a && x <= b) {
                     continue;
                 }
             }
@@ -550,6 +604,7 @@ pub fn write(p: &RecalParams) -> Result<RecalSummary> {
             "collect_ppm": collect_ppm,
         }),
     )?;
+    written().insert(p.dir.to_string());
     info!(
         rows = summary.rows,
         im_anchors,
@@ -590,9 +645,10 @@ mod tests {
         assert_eq!(idx.apex(410.0, Some(0.8), 101.8), Some(1));
         // The high-mobility slot.
         assert_eq!(idx.apex(410.0, Some(1.0), 100.4), Some(2));
-        // No apex 1/K0: every slot covering the m/z, nearest RT, lower scan on a tie (rows
-        // 0 and 2 are both at 100.0).
-        assert_eq!(idx.apex(410.0, None, 99.0), Some(0));
+        // No apex 1/K0: no slot with 1/K0 bounds is taken, since the nearest scan could be
+        // another slot's; a window without bounds still is.
+        assert_eq!(idx.apex(410.0, None, 99.0), None);
+        assert_eq!(idx.apex(430.0, None, 101.0), Some(4));
         // A window without 1/K0 bounds takes any 1/K0.
         assert_eq!(idx.apex(430.0, Some(5.0), 0.0), Some(4));
         // Nothing covers the m/z.
@@ -780,7 +836,7 @@ mod tests {
                 mass_cal: true
             }
         );
-        let r = recalibration(&c, &x.dir, &x.seed, true).expect("a recalibration");
+        let r = recalibration(&c, &x.dir, &x.seed, true, true).expect("a recalibration");
         let t = TableFile::open(&r.psms).unwrap();
         // The seed's column set, in its order (`seed_psms` v2).
         assert_eq!(
@@ -828,7 +884,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            recalibration(&c, &x.dir, &x.seed, true).unwrap().w_im_floor,
+            recalibration(&c, &x.dir, &x.seed, true, true)
+                .unwrap()
+                .w_im_floor,
             None
         );
         mumdia_io::json::write_json(
@@ -837,7 +895,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            recalibration(&c, &x.dir, &x.seed, true).unwrap().w_im_floor,
+            recalibration(&c, &x.dir, &x.seed, true, true)
+                .unwrap()
+                .w_im_floor,
             Some((0.02, cal))
         );
     }
@@ -848,25 +908,101 @@ mod tests {
         // Three anchors needed, two found: nothing is written, nothing is taken.
         let err = write_fixture(&x, &cfg(3)).unwrap_err();
         assert!(format!("{err:#}").contains("2 targets"), "{err:#}");
-        assert_eq!(recalibration(&cfg(3), &x.dir, &x.seed, true), None);
+        assert_eq!(recalibration(&cfg(3), &x.dir, &x.seed, true, true), None);
         // Written, then: not without 1/K0, not with the key off, not for another seed.
         let c = cfg(2);
         write_fixture(&x, &c).unwrap();
-        assert!(recalibration(&c, &x.dir, &x.seed, true).is_some());
-        assert_eq!(recalibration(&c, &x.dir, &x.seed, false), None);
+        assert!(recalibration(&c, &x.dir, &x.seed, true, true).is_some());
+        assert_eq!(recalibration(&c, &x.dir, &x.seed, false, true), None);
         let mut off = c.clone();
         off.rt_im_train.bootstrap_im_mass_anchors = false;
-        assert_eq!(recalibration(&off, &x.dir, &x.seed, true), None);
+        assert_eq!(recalibration(&off, &x.dir, &x.seed, true, true), None);
         mumdia_io::json::write_json(
             &format!("{}.report.json", x.seed),
             &json!({"content_hash": "another"}),
         )
         .unwrap();
-        assert_eq!(recalibration(&c, &x.dir, &x.seed, true), None);
+        assert_eq!(recalibration(&c, &x.dir, &x.seed, true, true), None);
         // A pass that starts removes an earlier pass's record.
         let bdir = super::super::dir(&x.dir);
         remove_stale(&bdir);
         assert!(!std::path::Path::new(&format!("{bdir}/{RECAL_JSON}")).exists());
+    }
+
+    /// Review fix: a recalibration is taken only from this invocation's bootstrap pass, and
+    /// a damaged table or mass calibration costs the recalibration, never the run.
+    #[test]
+    fn only_this_invocations_readable_recalibration_is_taken() {
+        let x = fixture("invocation");
+        let c = cfg(2);
+        write_fixture(&x, &c).unwrap();
+        assert!(bootstrapped_here(&x.dir));
+        let here =
+            |x: &Fixture| recalibration(&c, &x.dir, &x.seed, true, bootstrapped_here(&x.dir));
+        assert!(here(&x).is_some());
+        // The same files, as an earlier invocation would have left them: not taken.
+        let bdir = super::super::dir(&x.dir);
+        written().remove(&bdir);
+        assert!(!bootstrapped_here(&x.dir));
+        assert_eq!(here(&x), None);
+        // A pass that does not bootstrap clears them.
+        write_fixture(&x, &c).unwrap();
+        remove_stale(&bdir);
+        assert!(!bootstrapped_here(&x.dir));
+        assert!(!std::path::Path::new(&format!("{bdir}/{RECAL_PSMS}")).exists());
+
+        // A damaged mass calibration, then a damaged table: none, with a warning.
+        write_fixture(&x, &c).unwrap();
+        let psms = format!("{bdir}/{RECAL_PSMS}");
+        std::fs::write(crate::masscal::json_path(&psms), b"{ not json").unwrap();
+        assert_eq!(here(&x), None);
+        write_fixture(&x, &c).unwrap();
+        assert!(here(&x).is_some());
+        std::fs::write(&psms, b"not a parquet file").unwrap();
+        assert_eq!(here(&x), None);
+    }
+
+    /// Review fix: on 1/K0 spectra a PSM without an apex 1/K0 has no apex scan, so it is
+    /// neither a row nor a calibrant.
+    #[test]
+    fn a_psm_without_apex_1k0_is_no_calibrant() {
+        let x = fixture("noim");
+        // Give the 1/K0 window bounds to every scan, then drop cid 2's apex 1/K0.
+        let t = TableFile::open(&x.ms2).unwrap();
+        let n = t.nrows;
+        let mut cols = vec![
+            Col::U32("scan_index".into(), t.u32("scan_index").unwrap()),
+            Col::F64("rt_seconds".into(), t.f64("rt_seconds").unwrap()),
+            Col::F64("window_lower".into(), t.f64("window_lower").unwrap()),
+            Col::F64("window_upper".into(), t.f64("window_upper").unwrap()),
+            Col::F64("window_target".into(), t.f64("window_target").unwrap()),
+            Col::ListF32("mz".into(), t.list_f32("mz").unwrap()),
+            Col::ListF32("intensity".into(), t.list_f32("intensity").unwrap()),
+        ];
+        cols.push(Col::OptF32("window_im_lower".into(), vec![Some(0.6); n]));
+        cols.push(Col::OptF32("window_im_upper".into(), vec![Some(1.3); n]));
+        drop(t);
+        write_table(&x.ms2, cols).unwrap();
+        let e = TableFile::open(&x.ext).unwrap();
+        let mut im = e.opt_f64("apex_im").unwrap();
+        im[1] = None;
+        let cols = vec![
+            Col::U32("candidate_id".into(), e.u32("candidate_id").unwrap()),
+            Col::I32("peak_rank".into(), e.i32("peak_rank").unwrap()),
+            Col::F64("precursor_mz".into(), e.f64("precursor_mz").unwrap()),
+            Col::OptF64("apex_im".into(), im),
+            Col::F32("predicted_irt".into(), e.f32("predicted_irt").unwrap()),
+            Col::I32(
+                "n_matched_fragments".into(),
+                e.i32("n_matched_fragments").unwrap(),
+            ),
+        ];
+        drop(e);
+        write_table(&x.ext, cols).unwrap();
+        // cid 2 has no apex scan, so it is neither an IM anchor nor a calibrant: one anchor
+        // is left, short of the two needed.
+        let err = write_fixture(&x, &cfg(2)).unwrap_err();
+        assert!(format!("{err:#}").contains("has 1 targets"), "{err:#}");
     }
 
     #[test]
@@ -884,7 +1020,7 @@ mod tests {
         let c = cfg(2);
         let s = write_fixture(&x, &c).unwrap();
         assert_eq!((s.n_dev, s.mass_cal), (0, false));
-        let r = recalibration(&c, &x.dir, &x.seed, true).unwrap();
+        let r = recalibration(&c, &x.dir, &x.seed, true, true).unwrap();
         assert_eq!(r.mass_cal, None);
     }
 }

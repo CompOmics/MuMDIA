@@ -1186,7 +1186,9 @@ is a cliff for every calibration that keeps the seed's own cut:
   9.4 ppm tolerance on the same run.
 
 Under `relax_im_mass_anchors` (on spectra with 1/K0 only) both follow the relaxed cut, by
-the same rule and to the same rung:
+the same rule and to the same rung, when that rung reaches `min_seed_for_calibration`
+anchors. A seed still short at the last rung, whose anchored RT calibration is skipped,
+keeps the seed's cut for both:
 
 - rt-im-train's IM anchors are the targets below the relaxed `q_train`, as the RT anchors
   are (`rt_im_train::im_anchor_q` gives no extra cut when the plan relaxed);
@@ -1252,14 +1254,23 @@ found inside the bootstrap's RT windows; a `w_rt` sized on them would narrow for
 other than accuracy. It is also not the same plumbing: the IM anchors read a table of their
 own, while the RT anchors stay the seed's.
 
-Fewer than `min_seed_for_calibration` targets at `q_train` with an observed 1/K0, a failed
-bootstrap search or any error in the write keep the seed's calibrations, with a warning; a
-`recal.json` written for another seed (a reused output directory) is ignored with a warning.
+Only the bootstrap pass of the same invocation counts: `recal::write` registers the run in
+the process, `rt_bootstrap::recal::bootstrapped_here` hands that decision to
+`recalibration`, and a run that adapts the library without a bootstrap pass clears the
+recalibration files an earlier invocation left. `recalibration` reads the table's columns
+and parses the mass calibration before it hands them over. Fewer than
+`min_seed_for_calibration` targets at `q_train` with an observed 1/K0 (a PSM without an apex
+1/K0 has no apex scan on 1/K0 spectra, so it is neither a row nor a calibrant), a failed
+bootstrap search, any error in the write and an unreadable table or mass calibration keep the
+seed's calibrations, with a warning; a `recal.json` written for another seed is ignored with
+a warning.
 A failed multi-head refit does not stop the recalibration, which needs only the search. Runs
 that reuse an adapted library under `rt_library_scope = first_run_only` take no bootstrap
 pass and keep the seed's calibrations; for them section 4j is what applies. The MBR second
 pass floors its 1/K0 window at the first pass's `w_im`, so it inherits the bootstrap-derived
-window; `localise` and `mumdia mobilogram` still read the seed's `masscal.json`.
+window. `localise` reads the mass calibration extract matched with, under `run` and under
+`run-experiment` without the second pass; after a second pass it keeps the first-pass seed's,
+as before, and `mumdia mobilogram` reads the seed's.
 `bootstrap_im_mass_anchors = false` restores the previous behaviour exactly; without 1/K0
 nothing is written or read. Measurement pending.
 

@@ -63,6 +63,9 @@ pub struct ChainOutputs {
     pub psms_extracted: String,
     pub chromatograms: String,
     pub competed: String,
+    /// The fragment mass calibration extract matched with: the seed's, or the bootstrap
+    /// search's under `rt_im_train.bootstrap_im_mass_anchors`.
+    pub mass_cal: String,
 }
 
 /// Record `r` in the manifest when the caller passed one.
@@ -216,6 +219,10 @@ pub fn adapt_rt_library(p: AdaptParams) -> Result<Adapted> {
         // rewritten retention times, and this run fits its own LOESS on top either way.
         return Ok(as_is(shared, None));
     }
+    // This run adapts the library itself: an earlier invocation's recalibration in its
+    // bootstrap directory must not survive a path that takes no bootstrap pass
+    // (`rt_bootstrap::recal`); a bootstrap pass writes its own.
+    rt_bootstrap::recal::remove_stale(&rt_bootstrap::dir(out));
     let python = || {
         cfg.predict_frag
             .deeplc_python
@@ -370,11 +377,14 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
     // `bootstrap_im_mass_anchors`: on a run that took the bootstrap pass, its search's PSMs
     // replace the seed's for the 1/K0 calibration and the fragment mass calibration. `None`
     // without 1/K0, so a 3D run is unchanged.
+    // Only this invocation's bootstrap pass counts (`recal::bootstrapped_here`): a record an
+    // earlier invocation left in the directory is never this run's.
     let recal = rt_bootstrap::recalibration(
         cfg,
         out_dir,
         seed,
         crate::instrument::spectra_has_im(&co.ms2),
+        rt_bootstrap::recal::bootstrapped_here(out_dir),
     );
     // Its 1/K0 window is floored at the bootstrap pass's calibrated one, as the second pass
     // floors at the first pass's: that window bounded the 1/K0 the search could observe.
@@ -630,6 +640,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
     );
 
     Ok(ChainOutputs {
+        mass_cal,
         psms_extracted: psms,
         chromatograms: chrom,
         competed,

@@ -422,10 +422,11 @@ than a number. Both are recorded in every run's `manifest.json`.
   the targets at seed q 1% from 203 to 0 (204 at 2%), so the run kept no 1/K0 calibration and
   a mass calibration of 0 ppm at the 20 ppm search tolerance (the older engine had learned
   -5.75 ppm and 9.4 ppm), and extract accepted 18.0 M candidates against 10.9 M on run 1.
-  Now, when the RT cut relaxes, rt-im-train takes its 1/K0 anchors below the same relaxed
-  cut, and the seed, which applies the same anchor-count rule to its own rows, takes every
-  target below it as a mass calibrant (`masscal.json` `calibrant_q_relaxed`). A seed that
-  reaches the cut, a grouped band and a run without 1/K0 are unchanged; `false` restores the
+  Now, when the RT cut relaxes to a rung with enough anchors, rt-im-train takes its 1/K0
+  anchors below the same relaxed cut, and the seed, which applies the same anchor-count rule
+  to its own rows, takes every target below it as a mass calibrant (`masscal.json`
+  `calibrant_q_relaxed`). A seed that reaches the cut, a seed still short at the last rung, a
+  grouped band and a run without 1/K0 are unchanged; `false` restores the
   previous behaviour. Measurement pending.
 - **diaPASEF: the final pass takes its 1/K0 and fragment mass calibration from the bootstrap
   search (`rt_im_train.bootstrap_im_mass_anchors`, default on; docs/08 section 4k, docs/35
@@ -437,9 +438,11 @@ than a number. Both are recorded in every run's `manifest.json`.
   at each confident target's apex scan by the seed's rule. The final pass fits its 1/K0
   calibration and window on them (`cal.json` `im_anchor_source`), floored at the bootstrap
   pass's own calibrated window, and extract and retrace read that mass calibration. The
-  per-run RT LOESS keeps the seed anchors. Too few confident targets with a 1/K0, any failure,
-  or a record written for another seed keep the seed's calibrations with a warning; runs that
-  reuse an adapted library take no bootstrap pass and keep them too. `false` restores the
+  per-run RT LOESS keeps the seed anchors, and `localise` reads the mass calibration extract
+  used. Only the same invocation's bootstrap pass counts. Too few confident targets with a
+  1/K0, an unreadable table or mass calibration, any other failure, or a record written for
+  another seed keep the seed's calibrations with a warning; runs that reuse an adapted
+  library take no bootstrap pass and keep them too. `false` restores the
   previous behaviour; a search without 1/K0 writes and reads nothing new, and both keys stay
   out of the canonical configuration at their defaults. Measurement pending.
 

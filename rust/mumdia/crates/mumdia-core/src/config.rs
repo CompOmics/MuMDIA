@@ -1925,9 +1925,10 @@ pub struct RtImTrainConfig {
     pub multihead_search_below: usize,
     /// On spectra with 1/K0: when the seed search is short of anchors and the retention-time
     /// anchor cut is relaxed through `anchor_q_ladder` (fewer than
-    /// `min_seed_for_calibration` distinct target base peptides at `q_train`), the
-    /// ion-mobility anchors and the seed's fragment mass calibrants follow the same relaxed
-    /// cut, instead of staying at `search_seed.fdr_seed`. One extra high-scoring decoy can
+    /// `min_seed_for_calibration` distinct target base peptides at `q_train`, enough at a
+    /// relaxed rung), the ion-mobility anchors and the seed's fragment mass calibrants follow
+    /// the same relaxed cut, instead of staying at `search_seed.fdr_seed`. A seed still short
+    /// at the last rung keeps the seed's cut for both. One extra high-scoring decoy can
     /// move a hard run's seed q floor past 1% and leave it with no target at the seed cut, so
     /// the retention time is calibrated at the relaxed cut while ion mobility stays
     /// uncalibrated (no 1/K0 window) and the mass calibration keeps 0 ppm and the search
@@ -1944,9 +1945,11 @@ pub struct RtImTrainConfig {
     /// extraction's `apex_im`) with a `masscal.json` fitted on the fragment deviations at
     /// each confident target's apex scan, as the seed fits its own. The 1/K0 window is never
     /// narrower than the bootstrap pass's calibrated one, which bounded what that pass could
-    /// observe. The retention-time LOESS keeps the seed anchors. Fewer than
-    /// `min_seed_for_calibration` confident targets with a 1/K0, or any failure, keeps the
-    /// seed's calibrations with a warning. Default on (0.16.0, measurement pending;
+    /// observe. The retention-time LOESS keeps the seed anchors. Only the bootstrap pass of
+    /// the same invocation counts: a recalibration an earlier invocation left in the
+    /// directory is cleared and never read. Fewer than `min_seed_for_calibration` confident
+    /// targets with a 1/K0, an unreadable table or mass calibration, or any other failure,
+    /// keeps the seed's calibrations with a warning. Default on (0.16.0, measurement pending;
     /// docs/08_rt_im_train.md section 4k). Omitted from the canonical configuration at its
     /// default.
     #[serde(skip_serializing_if = "is_true")]

@@ -491,6 +491,10 @@ pub fn run(p: RunParams) -> Result<()> {
     // Grouped: everything from the seed to the competed table happens one isolation-window
     // group at a time, and the pooled artifacts come back under the same names the
     // ungrouped path writes, so rescore, quant and report below are shared.
+    // The fragment mass calibration the ungrouped extract matched with (the bootstrap
+    // search's under `rt_im_train.bootstrap_im_mass_anchors`), for localise; `None`: the
+    // seed's.
+    let mut extract_mass_cal: Option<String> = None;
     let (seed, lib_p, psms, chrom, competed, grouped_rt_model) = if cfg.groups.window_groups > 1 {
         let pooled = run_groups::run(run_groups::GroupRun {
             cfg,
@@ -639,6 +643,7 @@ pub fn run(p: RunParams) -> Result<()> {
             extras: Default::default(),
         })?;
         let chrom = vec![quant::ChromTable::whole(&out.chromatograms)];
+        extract_mass_cal = Some(out.mass_cal);
         (
             seed,
             lib_p,
@@ -724,7 +729,9 @@ pub fn run(p: RunParams) -> Result<()> {
     let localisation = if cfg.localise.enabled {
         info!(stage = %"localise", "run: stage start");
         let out = d("localisation.parquet");
-        let mass_cal = crate::masscal::json_path(&seed);
+        let mass_cal = extract_mass_cal
+            .clone()
+            .unwrap_or_else(|| crate::masscal::json_path(&seed));
         let s = crate::stages::localise::run(crate::stages::localise::LocaliseParams {
             scored: &scored,
             spectra_ms2: &co.ms2,

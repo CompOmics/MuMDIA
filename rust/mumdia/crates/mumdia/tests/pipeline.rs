@@ -1598,21 +1598,85 @@ fn the_seed_records_observed_im_for_every_psm_up_to_the_sizing_cut_only_when_ask
 #[test]
 fn the_seed_relaxes_its_mass_calibrants_with_the_anchor_cut_on_1k0_spectra_only() {
     let (prec, frag) = craft_library_decoy_mz([200.1, 400.3, 450.9], "_relax");
+    // The second candidate as a target of its own base peptide, so two target base peptides
+    // can reach `min_seed_for_calibration` = 2 at a relaxed rung, and a third, a decoy whose
+    // fragments match nothing, so the library has both labels.
+    let t = TableFile::open(&prec).unwrap();
+    let ext = |mut v: Vec<f32>| {
+        v.push(v[0]);
+        v
+    };
+    let cols = vec![
+        Col::U32("candidate_id".into(), vec![0, 1, 2]),
+        Col::U32("peptidoform_id".into(), vec![0, 1, 2]),
+        Col::U32("base_peptide_id".into(), vec![0, 1, 2]),
+        Col::Str(
+            "peptidoform".into(),
+            vec!["PEPTIDEK".into(), "EDITPEPK".into(), "KEDITPEP".into()],
+        ),
+        Col::I32("charge".into(), vec![2, 2, 2]),
+        Col::F64("precursor_mz".into(), vec![500.0, 500.0, 500.0]),
+        Col::F32("predicted_irt".into(), ext(t.f32("predicted_irt").unwrap())),
+        Col::Str(
+            "label".into(),
+            vec!["target".into(), "target".into(), "decoy".into()],
+        ),
+        Col::Str(
+            "protein".into(),
+            vec!["P1".into(), "P2".into(), "DECOY_P1".into()],
+        ),
+        Col::I32("n_fragments".into(), vec![3, 3, 3]),
+    ];
+    drop(t);
+    write_table(&prec, cols).unwrap();
+    let f = TableFile::open(&frag).unwrap();
+    let mut fcid = f.u32("candidate_id").unwrap();
+    let mut fmz = f.f64("mz").unwrap();
+    let mut fpi = f.f32("predicted_intensity").unwrap();
+    let mut fname = f.str("name").unwrap();
+    let mut fion = f.str("ion_type").unwrap();
+    let mut ford = f.i32("ordinal").unwrap();
+    let mut fz = f.i32("frag_charge").unwrap();
+    drop(f);
+    for (k, mz) in [777.7, 888.8, 999.9].into_iter().enumerate() {
+        fcid.push(2);
+        fmz.push(mz);
+        fpi.push([1.0, 0.8, 0.6][k]);
+        fname.push(["b2", "y3", "y4"][k].into());
+        fion.push(["b", "y", "y"][k].into());
+        ford.push([2, 3, 4][k]);
+        fz.push(1);
+    }
+    write_table(
+        &frag,
+        vec![
+            Col::U32("candidate_id".into(), fcid),
+            Col::F64("mz".into(), fmz),
+            Col::F32("predicted_intensity".into(), fpi),
+            Col::Str("name".into(), fname),
+            Col::Str("ion_type".into(), fion),
+            Col::I32("ordinal".into(), ford),
+            Col::I32("frag_charge".into(), fz),
+        ],
+    )
+    .unwrap();
     let mut cfg = Config::default();
     cfg.search_seed.min_matched_peaks = 2;
     // Nothing is confident at the seed's own cut.
     cfg.search_seed.fdr_seed = 0.0;
-    // One target base peptide never reaches `min_seed_for_calibration`, so the anchor cut
-    // relaxes to the last rung; the rung lies above the fixture's target q of 1.
-    let rt = mumdia_core::config::RtImTrainConfig {
+    // Two target base peptides, none at q_train: the anchor cut relaxes to the one rung,
+    // which lies above every q of the fixture (at most 1), and reaches 2 anchors there.
+    let ladder = |need: usize| mumdia_core::config::RtImTrainConfig {
         anchor_q_ladder: vec![1.5],
+        min_seed_for_calibration: need,
         ..Default::default()
     };
-    let seed = |ms2: &str, ladder: bool, tag: &str| {
+    let rt = ladder(2);
+    let seed = |ms2: &str, rt: Option<&mumdia_core::config::RtImTrainConfig>, tag: &str| {
         let out = tmp(&format!("seed_relax_{tag}.parquet"));
         stages::search_seed::run(stages::search_seed::SearchSeedParams {
             observed_im_q: None,
-            anchor_ladder: ladder.then_some(&rt),
+            anchor_ladder: rt,
             precursor_span: None,
             fragment_offset: None,
             ms2_scans: None,
@@ -1633,7 +1697,7 @@ fn the_seed_relaxes_its_mass_calibrants_with_the_anchor_cut_on_1k0_spectra_only(
     };
     let im = craft_ms2_im(true);
     let ((plain, plain_cal), (relaxed, relaxed_cal)) =
-        (seed(&im, false, "im_off"), seed(&im, true, "im_on"));
+        (seed(&im, None, "im_off"), seed(&im, Some(&rt), "im_on"));
     assert_eq!(plain_cal["n_dev"], 0);
     assert!(plain_cal.get("calibrant_q_relaxed").is_none());
     assert!(relaxed_cal["n_dev"].as_u64().unwrap() > 0, "{relaxed_cal}");
@@ -1642,12 +1706,13 @@ fn the_seed_relaxes_its_mass_calibrants_with_the_anchor_cut_on_1k0_spectra_only(
         TableFile::open(&plain).unwrap(),
         TableFile::open(&relaxed).unwrap(),
     );
-    let labels = tr.str("label").unwrap();
+    let cid = tr.u32("candidate_id").unwrap();
     let obs = tr.opt_f64("observed_im").unwrap();
-    for (i, l) in labels.iter().enumerate() {
-        // The target is a relaxed anchor; the decoy never is.
-        let want = (l == "target").then_some(0.92f32 as f64);
-        assert_eq!(obs[i], want, "row {i} ({l})");
+    assert_eq!(cid.len(), 2, "both candidates are seed rows");
+    for (i, c) in cid.iter().enumerate() {
+        // Both targets are relaxed anchors, each with its own matched peaks' 1/K0.
+        let want = if *c == 0 { 0.92f32 } else { 0.90f32 };
+        assert_eq!(obs[i], Some(want as f64), "row {i} (candidate {c})");
     }
     assert!(tp
         .opt_f64("observed_im")
@@ -1656,9 +1721,18 @@ fn the_seed_relaxes_its_mass_calibrants_with_the_anchor_cut_on_1k0_spectra_only(
         .all(Option::is_none));
     assert_eq!(tp.f64("spectrum_q").unwrap(), tr.f64("spectrum_q").unwrap());
 
+    // Short even at the last rung (3 needed, 2 there): nothing relaxes, the seed is the
+    // plain one.
+    let (short, short_cal) = seed(&im, Some(&ladder(3)), "im_short");
+    assert_eq!(short_cal, plain_cal);
+    assert_eq!(
+        std::fs::read(&short).unwrap(),
+        std::fs::read(&plain).unwrap()
+    );
+
     // 3D: the same configuration changes nothing.
     let flat = craft_ms2_im(false);
-    let ((a, a_cal), (b, b_cal)) = (seed(&flat, false, "3d_off"), seed(&flat, true, "3d_on"));
+    let ((a, a_cal), (b, b_cal)) = (seed(&flat, None, "3d_off"), seed(&flat, Some(&rt), "3d_on"));
     assert_eq!(a_cal, b_cal);
     assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
 }
@@ -3080,7 +3154,9 @@ fn the_chain_without_retrace_is_byte_identical_and_refuses_retrace_on_3d_input()
         v
     };
     let (d0, o0) = chain(&base, false, "off");
-    o0.unwrap();
+    // The mass calibration extract matched with, which localise reads: the seed's on a run
+    // without a bootstrap recalibration.
+    assert_eq!(o0.unwrap().mass_cal, format!("{seed}.masscal.json"));
     assert!(
         mumdia_io::table::nrows(&format!("{d0}/psms_extracted.parquet")).unwrap() > 0,
         "the chain extracted nothing, so the comparison is between empty tables"

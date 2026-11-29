@@ -985,10 +985,13 @@ pub(crate) fn plan_from_best_q(best_q: &HashMap<u32, f64>, cfg: &RtImTrainConfig
 }
 
 /// The relaxed anchor cut the ion-mobility anchors and the mass calibrants follow under
-/// `relax_im_mass_anchors`: `plan.q_train` when the key is on and `plan` relaxed `q_train`,
-/// else `None` (they keep the seed's own cut).
+/// `relax_im_mass_anchors`: `plan.q_train` when the key is on and `plan` relaxed `q_train`
+/// to a rung that reaches `min_seed_for_calibration`, else `None` (they keep the seed's own
+/// cut). A plan still short at the last rung skips the anchored RT calibration, and the
+/// other two do not widen on its behalf.
 pub fn relaxed_cut(cfg: &RtImTrainConfig, plan: &AnchorPlan) -> Option<f64> {
-    (cfg.relax_im_mass_anchors && plan.q_train > cfg.q_train).then_some(plan.q_train)
+    (cfg.relax_im_mass_anchors && plan.sufficient && plan.q_train > cfg.q_train)
+        .then_some(plan.q_train)
 }
 
 /// [`RtImTrainParams::im_anchor_q`] of a run calibrated with `plan`: the seed's own cut
@@ -3618,9 +3621,12 @@ mod tests {
         assert_eq!((relaxed.q_train, relaxed.n_anchors), (0.02, 35));
         assert_eq!(relaxed_cut(&cfg(30, true), &relaxed), Some(0.02));
         assert_eq!(im_anchor_q(&cfg(30, true), &relaxed, 0.01), None);
-        // Short even at the last rung: they follow the last rung, as the RT anchors do.
+        // Short even at the last rung: the anchored RT calibration is skipped, and the
+        // others keep the seed's cut rather than widen to that rung.
         let short = plan_from_best_q(&best_q, &cfg(100, true));
-        assert_eq!(relaxed_cut(&cfg(100, true), &short), Some(0.05));
+        assert_eq!((short.q_train, short.sufficient), (0.05, false));
+        assert_eq!(relaxed_cut(&cfg(100, true), &short), None);
+        assert_eq!(im_anchor_q(&cfg(100, true), &short, 0.01), Some(0.01));
         // The key off restores the seed's own cut.
         assert_eq!(relaxed_cut(&cfg(30, false), &relaxed), None);
         assert_eq!(im_anchor_q(&cfg(30, false), &relaxed, 0.01), Some(0.01));
