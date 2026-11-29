@@ -2742,7 +2742,8 @@ fn accumulate_groups(
     // (as the removed `groups.calibration = per_group` did) would bake band g00's factor
     // into the peaks band g01 reads. The borrow checker stops it today, because `scans` arrives as
     // a shared slice; do not reach for `&mut` to get around that.
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, usize, HitStore)>();
+    // `None` from a task that panicked.
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, usize, Option<HitStore>)>();
     // Capacity bytes handed off and not yet merged (`HitBacklog`): added by the worker before
     // it sends, taken off when the consumer moves the store into the accumulator.
     let waiting = std::sync::atomic::AtomicUsize::new(0);
@@ -2788,22 +2789,56 @@ fn accumulate_groups(
             }
         };
         let n = tasks.len();
+        let probe_range = &probe_range;
         // `move`: the receiver is Send but not Sync, so it has to be owned by the scope
         // closure (the consumer) rather than borrowed into it.
         rayon::scope(move |sc| {
-            // The workers run under rayon; this thread is the single consumer. `spawn` so
-            // the scope does not block the consumer loop below until every task is done.
-            sc.spawn(move |_| {
-                tasks.par_iter().for_each_with(tx, |tx, &(k, gi, lo, hi)| {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    let store = probe_range(gi, lo, hi);
-                    let b = store.capacity_bytes();
-                    largest_store.fetch_max(b, Relaxed);
-                    waiting_max.fetch_max(waiting.fetch_add(b, Relaxed) + b, Relaxed);
-                    // A closed receiver only happens if the consumer panicked.
-                    let _ = tx.send((k, gi, store));
-                });
-            });
+            // The workers run under rayon; this thread is the single consumer. A task is
+            // released only once its sub-range is fewer than `lookahead` past the lowest
+            // one not yet merged (`release`), because a store waits for every sub-range
+            // below it: released all at once, a diaPASEF batch held every store of the
+            // batch at the same time (`HitBacklog`). The tasks, their stores and the merge
+            // below are what they were; only when a task starts moves.
+            let lookahead = threads;
+            let mut tx = Some(tx);
+            let mut cursor = 0usize;
+            // `received`: stores taken so far. With none outstanding the next task goes
+            // whatever its sub-range, so a run of sub-ranges no window reaches cannot stall.
+            let mut release = |upto: usize, received: usize| {
+                let upto = match tasks.get(cursor) {
+                    Some(t) if cursor == received => upto.max(t.0 + lookahead),
+                    _ => upto,
+                };
+                while cursor < n && tasks[cursor].0 < upto {
+                    let (k, gi, lo, hi) = tasks[cursor];
+                    let tx = tx.clone().expect("the sender lives until the last release");
+                    sc.spawn(move |_| {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            probe_range(gi, lo, hi)
+                        }));
+                        // A closed receiver only happens if the consumer panicked.
+                        match r {
+                            Ok(store) => {
+                                let b = store.capacity_bytes();
+                                largest_store.fetch_max(b, Relaxed);
+                                waiting_max.fetch_max(waiting.fetch_add(b, Relaxed) + b, Relaxed);
+                                let _ = tx.send((k, gi, Some(store)));
+                            }
+                            // Tell the consumer, which would otherwise wait for it forever.
+                            Err(e) => {
+                                let _ = tx.send((k, gi, None));
+                                std::panic::resume_unwind(e);
+                            }
+                        }
+                    });
+                    cursor += 1;
+                }
+                if cursor == n {
+                    tx = None;
+                }
+            };
+            release(lookahead, 0);
             // Stores wait here, keyed by `(sub-range, window)`, until their whole
             // sub-range has reported. `next_k` is the lowest sub-range not yet flushed, so
             // the map's first keys are always that sub-range's.
@@ -2812,8 +2847,9 @@ fn accumulate_groups(
             let mut arrived: Vec<usize> = vec![0; n_sub];
             let mut next_k = 0usize;
             let mut stopped = false;
-            for _ in 0..n {
+            for received in 1..=n {
                 let (k, gi, store) = recv_participating(&rx);
+                let store = store.expect("a probing task panicked");
                 arrived[k] += 1;
                 pending.insert((k, gi), store);
                 while next_k < n_sub && arrived[next_k] == expected[next_k] {
@@ -2841,6 +2877,7 @@ fn accumulate_groups(
                     acc.compact();
                     next_k += 1;
                 }
+                release(next_k + lookahead, received);
             }
             debug_assert!(pending.is_empty() && next_k == n_sub);
             stopped
@@ -8091,7 +8128,9 @@ mod accumulate_tests {
             "candidates must collect several hits, or hit order proves nothing"
         );
         for (probe, what) in [(global, "global"), (local, "local")] {
-            for threads in [2, 8, 16] {
+            // Up to 2 x threads sub-ranges against a release window of `threads`, so every
+            // count but 2 starts most tasks only after earlier sub-ranges merged.
+            for threads in [1, 2, 3, 8, 16] {
                 let split = materialize(run(probe, threads, 0).0);
                 assert_eq!(
                     split.len(),
