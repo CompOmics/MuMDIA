@@ -528,9 +528,10 @@ than a number. Both are recorded in every run's `manifest.json`.
   retrace) would not fit chains of twice that search's peak, one whole chain runs alone and the
   smaller of the two plans is kept. Eight cells of a HeLa diaPASEF plate, 32 threads, one host,
   run in a 240 GB memory cgroup one arm after the other, process-tree PSS peak / wall: 151.0 GB /
-  97.2 min before, 96.2 GB / 89.2 min after; the largest backlog of one extract fell from 119 to
-  56 GiB. Every per-run parquet and experiment TSV (201 files) and every parquet and TSV of the 3D
-  smoke are byte-identical.
+  97.2 min before, 96.2 GB / 89.2 min after, and 89.9 GB / 89.0 min with every other change
+  of this release's performance work (largest backlog of one extract 119, 56 and 43 GiB). Every
+  per-run parquet and experiment TSV (201 files) and every parquet and TSV of the 3D smoke are
+  byte-identical, and a 3D report gains no key.
 
 ### Fixed
 
