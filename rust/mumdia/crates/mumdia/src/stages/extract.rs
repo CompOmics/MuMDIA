@@ -2596,6 +2596,8 @@ impl TaskProbe<'_> {
 #[derive(Default)]
 struct LocalIndexStats {
     tasks: std::sync::atomic::AtomicU64,
+    /// Indexes built: fewer than `tasks` where windows share a candidate range.
+    builds: std::sync::atomic::AtomicU64,
     postings: std::sync::atomic::AtomicU64,
     largest_bytes: std::sync::atomic::AtomicUsize,
     /// Fragment-peak matches the tasks returned, which the footprint estimate predicts.
@@ -2605,7 +2607,7 @@ struct LocalIndexStats {
 impl LocalIndexStats {
     fn record(&self, ix: &LocalIndex) {
         use std::sync::atomic::Ordering::Relaxed;
-        self.tasks.fetch_add(1, Relaxed);
+        self.builds.fetch_add(1, Relaxed);
         self.postings.fetch_add(ix.len() as u64, Relaxed);
         self.largest_bytes.fetch_max(ix.heap_bytes(), Relaxed);
     }
@@ -2699,18 +2701,45 @@ fn accumulate_groups(
     // One task per (sub-range, window) pair that actually intersects, k-major so the pool
     // starts on the sub-ranges that will be flushed first. `expected[k]` is how many
     // windows must report before sub-range `k` is final.
-    let mut tasks: Vec<(usize, usize, u32, u32)> = Vec::new();
+    //
+    // A task's index is a function of its candidate range alone, and the mobility slots of a
+    // diaPASEF window group share one m/z range, so 2-4 tasks would build the same index and
+    // hold it at once. Each distinct range gets one slot instead (the last element of a
+    // task): the first task to reach it builds the index, the others probe the same one, and
+    // the last to finish drops it.
+    let mut tasks: Vec<(usize, usize, u32, u32, usize)> = Vec::new();
+    let mut slot_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut slot_users: Vec<usize> = Vec::new();
     let mut expected: Vec<usize> = vec![0; n_sub];
     for (k, exp) in expected.iter_mut().enumerate() {
         let (s, e) = sub_bounds(k);
+        let first_slot = slot_ranges.len();
         for (gi, g) in groups.iter().enumerate() {
             let (lo, hi) = (g.lo_cid.max(s), g.hi_cid.min(e));
             if hi > lo {
-                tasks.push((k, gi, lo, hi));
+                let slot = match slot_ranges[first_slot..]
+                    .iter()
+                    .position(|&r| r == (lo, hi))
+                {
+                    Some(i) => first_slot + i,
+                    None => {
+                        slot_ranges.push((lo, hi));
+                        slot_users.push(0);
+                        slot_ranges.len() - 1
+                    }
+                };
+                slot_users[slot] += 1;
+                tasks.push((k, gi, lo, hi, slot));
                 *exp += 1;
             }
         }
     }
+    // (index, tasks still to probe it)
+    type Slot = std::sync::Mutex<(Option<std::sync::Arc<LocalIndex>>, usize)>;
+    let slots: Vec<Slot> = slot_users
+        .into_iter()
+        .map(|n| std::sync::Mutex::new((None, n)))
+        .collect();
     // Note on the per-peak setup `(peak.mz / mass_off.factor_at(peak.mz), bin_of(q_mz))`:
     // the tasks of one window each recompute it for every peak of the window, so a window
     // split into `t` tasks computes it `t` times. Hoisting it into a PER-WINDOW buffer,
@@ -2755,7 +2784,7 @@ fn accumulate_groups(
     // a shared slice; do not reach for `&mut` to get around that.
     let (tx, rx) = std::sync::mpsc::channel::<(usize, usize, HitStore)>();
     {
-        let probe_range = |gi: usize, lo: u32, hi: u32| -> HitStore {
+        let probe_range = |gi: usize, lo: u32, hi: u32, slot: usize| -> HitStore {
             let task = ProbeTask {
                 ids: &groups[gi].scans,
                 scans,
@@ -2777,9 +2806,31 @@ fn accumulate_groups(
                     tol_ppm,
                     stats,
                 } => {
-                    let ix = LocalIndex::build(lib, bins, tol_ppm, lo, hi, per_peak);
-                    stats.record(&ix);
-                    let store = task.run(&mut &ix);
+                    let ix = {
+                        let mut s = slots[slot].lock().expect("index slot");
+                        match &s.0 {
+                            Some(ix) => ix.clone(),
+                            None => {
+                                let ix = std::sync::Arc::new(LocalIndex::build(
+                                    lib, bins, tol_ppm, lo, hi, per_peak,
+                                ));
+                                stats.record(&ix);
+                                s.0 = Some(ix.clone());
+                                ix
+                            }
+                        }
+                    };
+                    stats
+                        .tasks
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let store = task.run(&mut &*ix);
+                    {
+                        let mut s = slots[slot].lock().expect("index slot");
+                        s.1 -= 1;
+                        if s.1 == 0 {
+                            s.0 = None;
+                        }
+                    }
                     stats.hits.fetch_add(
                         store.hits.len() as u64,
                         std::sync::atomic::Ordering::Relaxed,
@@ -2800,10 +2851,12 @@ fn accumulate_groups(
             // The workers run under rayon; this thread is the single consumer. `spawn` so
             // the scope does not block the consumer loop below until every task is done.
             sc.spawn(move |_| {
-                tasks.par_iter().for_each_with(tx, |tx, &(k, gi, lo, hi)| {
-                    // A closed receiver only happens if the consumer panicked.
-                    let _ = tx.send((k, gi, probe_range(gi, lo, hi)));
-                });
+                tasks
+                    .par_iter()
+                    .for_each_with(tx, |tx, &(k, gi, lo, hi, slot)| {
+                        // A closed receiver only happens if the consumer panicked.
+                        let _ = tx.send((k, gi, probe_range(gi, lo, hi, slot)));
+                    });
             });
             // Stores wait here, keyed by `(sub-range, window)`, until their whole
             // sub-range has reported. `next_k` is the lowest sub-range not yet flushed, so
@@ -6549,6 +6602,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 use std::sync::atomic::Ordering::Relaxed;
                 info!(
                     tasks = local_stats.tasks.load(Relaxed),
+                    index_builds = local_stats.builds.load(Relaxed),
                     hits = local_stats.hits.load(Relaxed),
                     largest_batch_hits = batch_hits_max,
                     postings = local_stats.postings.load(Relaxed),
@@ -8114,6 +8168,78 @@ mod accumulate_tests {
                     "{threads} threads: flushed candidate {cid} hits differ"
                 );
             }
+        }
+    }
+
+    /// diaPASEF slots share an m/z range, so several windows cover one candidate range and
+    /// their tasks share one index. The hits must be those of the global reference, which
+    /// narrows per task, at every pool size, and fewer indexes are built than tasks run.
+    #[test]
+    fn windows_over_one_candidate_range_share_an_index() {
+        let (lib, sc, four) = four_windows();
+        // Each window split into two slots of the same m/z range, scans 1 and 2 apart.
+        let groups: Vec<WinGroup> = four
+            .iter()
+            .flat_map(|g| {
+                [
+                    WinGroup {
+                        lo_cid: g.lo_cid,
+                        hi_cid: g.hi_cid,
+                        scans: vec![g.scans[0]],
+                    },
+                    WinGroup {
+                        lo_cid: g.lo_cid,
+                        hi_cid: g.hi_cid,
+                        scans: g.scans[1..].to_vec(),
+                    },
+                ]
+            })
+            .collect();
+        let n = lib.n_candidates();
+        let idx = FragIndex::build(&lib, 20.0);
+        let bins = FragIndex::geometry(&lib, 20.0);
+        let win = rt_windows(vec![0.0; n], vec![1e9; n]);
+        let guard = Guard {
+            win: &win,
+            im_gate: false,
+            pad: 0.0,
+        };
+        let mass_off = MassOffset {
+            scalar_ppm: 0.0,
+            grid_mz: Vec::new(),
+            grid_ppm: Vec::new(),
+        };
+        let cfg = ExtractConfig::default();
+        let run = |probe: TaskProbe<'_>, threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("thread pool");
+            let mut acc = HitAcc::default();
+            let mut chunk = HitStore::default();
+            pool.install(|| {
+                let mut sink = |_: Vec<(u32, &mut [Hit])>| -> bool { true };
+                accumulate_groups(
+                    probe, 1, &groups, &sc, guard, &mass_off, &cfg, None, 0, &mut acc, &mut chunk,
+                    &mut sink,
+                );
+            });
+            materialize(acc)
+        };
+        let want = run(TaskProbe::Global(&idx), 2);
+        assert!(want.values().any(|v| v.len() > 1));
+        for threads in [2, 8, 16] {
+            let stats = LocalIndexStats::default();
+            let local = TaskProbe::Local {
+                lib: &lib,
+                bins: &bins,
+                tol_ppm: 20.0,
+                stats: &stats,
+            };
+            assert_eq!(run(local, threads), want, "{threads} threads");
+            use std::sync::atomic::Ordering::Relaxed;
+            let (tasks, builds) = (stats.tasks.load(Relaxed), stats.builds.load(Relaxed));
+            assert_eq!(tasks, 2 * builds, "{threads} threads: two slots per index");
         }
     }
 
