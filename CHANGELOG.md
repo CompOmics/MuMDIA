@@ -410,6 +410,24 @@ than a number. Both are recorded in every run's `manifest.json`.
   GB. `cal.json` `rt_fallback.fallback_windows` records the setting that resolved to the
   library window. A run without 1/K0 is byte-identical, and the key stays out of the canonical
   configuration at `auto`; the explicit `unbounded`, `library` and `refuse` behave as before.
+- **Extract builds one task-local fragment index per candidate range and leaves out what the
+  default does not read (#400, docs/06 "Task-local indexes", docs/09 section 2).** Isolation
+  windows that select the same candidate range (two mobility slots per m/z range on the HLA-I
+  Pepyrus diaPASEF method) now share one index instead of building and holding one each; under
+  the default `extract.peak_claim = none` the index carries no predicted intensities (10 instead
+  of 14 bytes a posting) and a probing task pushes each match directly instead of collecting a
+  peak's claimants first; a grid row that retrace rebuilds is written as zeros without reading
+  its centroid values first; and the hits are grouped by rotating each permutation cycle once.
+  Every output is the same bytes: on an E. coli diaPASEF run (each change alone and all four), a
+  single-cell HeLa diaPASEF run and the first 15,000 frames of an HLA-I Pepyrus run, every
+  parquet and TSV of `mumdia run` was identical, and the JSON reports differed only in timings;
+  the 3D smoke wrote 2,129 identical binary artifacts. On the HLA layout the indexes built halved
+  (1,088 tasks, 544 builds, 26.3 M postings indexed against 52.6 M). The memory and wall effect
+  is below what one run resolves: the largest task index is 1-7 MB on these sets (2.2 to 1.8 MB
+  without intensities on E. coli), and end-to-end runs on one host took 442-510 s at a 13.9-14.2
+  GiB process-tree peak in every arm. On the full 379 M-precursor HLA-I library, whose largest
+  task index was 83 MB beside a hit store of up to 5.6 billion matches, the saving is bounded by
+  the indexes in flight, a few GB of a peak near 195 GB; it is not measured there.
 
 ### Fixed
 
