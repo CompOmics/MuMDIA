@@ -110,7 +110,7 @@ For the mapping from each conda environment to the config field that points at i
 | `rust/mumdia/crates/mumdia/src/stages/rescore.rs` | Call sites for mokapot/nn_torch (PIN) + entrapment (Parquet) sidecars |
 | `rust/mumdia/crates/mumdia/src/main.rs` | `doctor` env probe |
 | `env/docker-rescore.yml` | Docker env `rescore`: mokapot 0.10.0 + ms2pip 4.2.0 (py3.11) |
-| `env/docker-deeplc.yml` | Docker env `deeplc`: `deeplc==4.5.0` (PyPI; the engine's floor) + `im2deep>=2.0.0` + CPU torch (py3.11) |
+| `env/docker-deeplc.yml` | Docker env `deeplc`: `deeplc==4.5.1` (PyPI; the engine's floor is 4.5.0) + `im2deep>=2.0.0` + CPU torch (py3.11) |
 | `env/mumdia-rescore.yml` | Minimal portable env for the mokapot logreg rescore path (py3.12) |
 | `env/mumdia-deeplc.yml` | Portable local env for the DeepLC and IM2Deep sidecars: DeepLC 4.5.0 + IM2Deep >= 2.0.0 + CPU torch (py3.11); IM2Deep 2.0.2 resolves and imports next to DeepLC 4.5.0, MS2PIP 4.2.0 and torch 2.14.0 |
 | `env/mumdia-peptdeep.yml` | Portable local env for the AlphaPeptDeep sidecar: peptdeep 1.5.1 (py3.11), separate because it pins the alphabase stack. peptdeep requires `numpy<2`, and pyarrow 26 refuses NumPy 1.x at import, so the env pins `pyarrow<20` (19.0.1 verified) |
@@ -1420,7 +1420,7 @@ model as `mokapot-<MUMDIA_RESCORE_MODEL or logreg>`.
   `mumdia doctor` stays truthful.
 - **Conda envs.** The committed reproducible specs are `env/docker-rescore.yml`
   (env `rescore`: mokapot 0.10.0 + ms2pip 4.2.0, py3.11) and
-  `env/docker-deeplc.yml` (env `deeplc`: DeepLC 4.5.0 + CPU torch, py3.11); the
+  `env/docker-deeplc.yml` (env `deeplc`: DeepLC 4.5.1 + CPU torch, py3.11); the
   Docker configs point interpreters at `/opt/conda/envs/{rescore,deeplc}/bin/python`
   (`docker/config.dia.json`, `docker/config.diann-lib.json`). For a native install
   the portable equivalents are `env/mumdia-rescore.yml` (mokapot logreg path, no

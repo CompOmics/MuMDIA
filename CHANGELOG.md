@@ -334,6 +334,20 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
+- **The shipped environments pin DeepLC 4.5.1 (was 4.5.0; `env/console-requirements.txt`,
+  `env/docker-deeplc.yml`, `env/mumdia-deeplc.yml`, so the desktop offers the update).** 4.5.1
+  runs the CPU forward pass as parallel batches of 64, one torch thread each, so its predictions
+  no longer depend on the thread count. Measured through the engine on one host at 32 threads:
+  the multi-head calibration plus whole-library re-prediction 5:02 -> 3:38 on the ProteoBench
+  diaPASEF library (14.7 M rows) and 11:35 -> 8:46 on 21 M rows of an HLA-I library, the plain
+  library prediction 1:13 -> 0:57 for 1 M peptidoforms, a projection-cache hit unchanged; an
+  E. coli diaPASEF entrapment search 5:18 -> 4:41 end to end, 16,051 -> 16,080 real precursors at
+  a combined entrapment FDP of 1.10% -> 1.01% (one NN seed). The 80 heads selected are the same;
+  library retention times move by a median 0.17 s (99th percentile 1.7 s, at most 31 s), which
+  is the spread 4.5.0 already had between 8 and 32 threads (0.16 s, 1.8 s, 20 s) and which 4.5.1
+  removes. The difference comes from refitting the 80-head ridge on reference predictions that
+  differ in their last bits, not from the predictions themselves. 4.5.1's straight-line
+  calibration for small references is not used (see Fixed). `MIN_DEEPLC_VERSION` stays 4.5.0.
 - **The diaPASEF default: single-ion centroids, library windows for a run without anchors, no
   support gate in the second pass, no MS1 noise filter and a 10 ppm MS1 tolerance (#393, docs/35
   section 11, "The diaPASEF default").** Five settings change together, each only on spectra
