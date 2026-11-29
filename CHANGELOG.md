@@ -419,7 +419,8 @@ than a number. Both are recorded in every run's `manifest.json`.
   peak's claimants first; a grid row that retrace rebuilds is written as zeros without reading
   its centroid values first; and the hits are grouped by rotating each permutation cycle once.
   Every output is the same bytes: on an E. coli diaPASEF run (each change alone and all four), a
-  single-cell HeLa diaPASEF run and the first 15,000 frames of an HLA-I Pepyrus run, every
+  single-cell HeLa diaPASEF run and the first 15,000 frames of an HLA-I Pepyrus run (searched
+  against the E. coli library, for its window layout), every
   parquet and TSV of `mumdia run` was identical, and the JSON reports differed only in timings;
   the 3D smoke wrote 2,129 identical binary artifacts. On the HLA layout the indexes built halved
   (1,088 tasks, 544 builds, 26.3 M postings indexed against 52.6 M). The memory and wall effect
