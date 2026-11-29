@@ -2889,6 +2889,7 @@ fn extract_takes_the_handed_rt_windows_only_when_they_are_its_own() {
             config_hash: "test",
             im_window_floor: None,
             im_anchor_q: None,
+            im_psms: None,
             anchor_irt_from_seed: false,
         })
         .unwrap();

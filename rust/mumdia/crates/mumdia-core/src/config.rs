@@ -1936,6 +1936,21 @@ pub struct RtImTrainConfig {
     /// from the canonical configuration at its default.
     #[serde(skip_serializing_if = "is_true")]
     pub relax_im_mass_anchors: bool,
+    /// On spectra with 1/K0, on a run that took the bootstrap pass (`multihead_anchors`):
+    /// the final pass takes its ion-mobility calibration and 1/K0 window (anchors and the
+    /// `seed_decoy_corrected` sizing) and its fragment mass calibration from the bootstrap
+    /// search's PSMs at `q_train` (1%), not from the seed. The bootstrap pass writes them in
+    /// the seed's column shape (`rt_bootstrap/recal_psms.parquet`, observed 1/K0 = the
+    /// extraction's `apex_im`) with a `masscal.json` fitted on the fragment deviations at
+    /// each confident target's apex scan, as the seed fits its own. The 1/K0 window is never
+    /// narrower than the bootstrap pass's calibrated one, which bounded what that pass could
+    /// observe. The retention-time LOESS keeps the seed anchors. Fewer than
+    /// `min_seed_for_calibration` confident targets with a 1/K0, or any failure, keeps the
+    /// seed's calibrations with a warning. Default on (0.16.0, measurement pending;
+    /// docs/08_rt_im_train.md section 4k). Omitted from the canonical configuration at its
+    /// default.
+    #[serde(skip_serializing_if = "is_true")]
+    pub bootstrap_im_mass_anchors: bool,
     /// DeepLC fine-tune training epochs (passed to `deeplc_finetune.py --epochs`).
     /// Early stopping with `finetune_patience` usually halts before this cap, so it
     /// is an upper bound rather than a fixed count. Only used when `finetune_deeplc`.
@@ -2280,6 +2295,7 @@ impl Default for RtImTrainConfig {
             multihead_anchors: MultiheadAnchors::Auto,
             multihead_search_below: 2500,
             relax_im_mass_anchors: true,
+            bootstrap_im_mass_anchors: true,
             finetune_epochs: 25,   // deeplc_finetune.py default
             finetune_patience: 10, // deeplc_finetune.py default
             finetune_batch: 0,     // 0 = auto-scale to seed size

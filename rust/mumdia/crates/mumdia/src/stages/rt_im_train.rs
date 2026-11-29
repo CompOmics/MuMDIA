@@ -46,12 +46,20 @@ pub struct RtImTrainParams<'a> {
     /// `observed_im` for its window estimate, and this keeps them out of the calibration.
     /// `None`: `cfg.q_train` alone.
     pub im_anchor_q: Option<f64>,
+    /// Take the ion-mobility anchors and the 1/K0 window sizing from this seed-shaped table
+    /// instead of `seed_psms` (`rt_im_train.bootstrap_im_mass_anchors`: the bootstrap
+    /// search's PSMs, `rt_bootstrap::Recal`), with the same `cfg.q_train` and `im_anchor_q`
+    /// cuts. The retention-time anchors stay `seed_psms`'. Recorded in `cal.json` as
+    /// `im_anchor_source`. `None`: `seed_psms`.
+    pub im_psms: Option<&'a str>,
 }
 
 /// Where a run's 1/K0 window floor came from, when the second pass raised it
 /// (`run_experiment::search_second_pass`): the configured `im_window_min`, the first pass's
 /// `w_im` and the `cal.json` it was read from. The floor applied is the larger of the two,
-/// and it is what `cfg.im_window_min` already holds.
+/// and it is what `cfg.im_window_min` already holds. The final pass of a run recalibrated
+/// from its bootstrap search (`rt_bootstrap::Recal`) floors the same way at the bootstrap
+/// pass's `w_im`, recorded in the same field with `source` its `rt_bootstrap/cal.json`.
 #[derive(Clone, Copy, Debug)]
 pub struct ImWindowFloor<'a> {
     pub configured: f64,
@@ -737,6 +745,8 @@ pub struct ApplyParams<'a> {
     pub config_hash: &'a str,
     /// As [`RtImTrainParams::im_window_floor`].
     pub im_window_floor: Option<ImWindowFloor<'a>>,
+    /// As [`RtImTrainParams::im_psms`], for the `cal.json` record only.
+    pub im_psms: Option<&'a str>,
 }
 
 /// The keys' refusals are `Config::validate`'s, at load. Both windows size the window per
@@ -781,7 +791,9 @@ fn run_impl(p: RtImTrainParams, keep_windows: bool) -> Result<(Written, Option<R
     // a patched/updated library iRT is used for both training and application). The same
     // rows' `predicted_im` is decoded in the same open only when the seed has an observed
     // 1/K0 to calibrate it against, so a 3D run reads none of it.
-    let with_im = !p.anchor_irt_from_seed && seed_has_observed_im(p.seed_psms)?;
+    let with_im = !p.anchor_irt_from_seed
+        && (seed_has_observed_im(p.seed_psms)?
+            || p.im_psms.map(seed_has_observed_im).transpose()? == Some(true));
     let lib = library_irt(p.library_precursors, p.precursor_span, with_im)?;
     // The candidate_id -> library row join, built only when the anchors take their iRT from
     // the library, and without a hash table when the ids allow it (see `CidJoin`).
@@ -797,6 +809,7 @@ fn run_impl(p: RtImTrainParams, keep_windows: bool) -> Result<(Written, Option<R
         &lib.irt,
         lib.im.as_deref(),
         p.im_anchor_q,
+        p.im_psms,
     )?;
     // Its hash-map form has drop glue, so end it here explicitly.
     drop(join);
@@ -810,6 +823,7 @@ fn run_impl(p: RtImTrainParams, keep_windows: bool) -> Result<(Written, Option<R
             config_hash: p.config_hash,
             precursor_span: p.precursor_span,
             im_window_floor: p.im_window_floor,
+            im_psms: p.im_psms,
         },
         lib,
         t0,
@@ -1040,7 +1054,7 @@ pub fn with_anchor_cut(cfg: &RtImTrainConfig, plan: &AnchorPlan) -> RtImTrainCon
 /// `groups.calibration = global`. No library is read.
 pub fn fit_from_seed(seed_psms: &str, cfg: &RtImTrainConfig) -> Result<RtFit> {
     note_window_choice(cfg);
-    fit_anchors(seed_psms, cfg, &CidJoin::Unused, &[], None, None)
+    fit_anchors(seed_psms, cfg, &CidJoin::Unused, &[], None, None, None)
 }
 
 /// Write the windows of `p.library_precursors` and its `cal.json` from a fit made by
@@ -1075,6 +1089,7 @@ fn fit_anchors(
     lib_irt: &[f32],
     lib_im: Option<&[f64]>,
     im_anchor_q: Option<f64>,
+    im_psms: Option<&str>,
 ) -> Result<RtFit> {
     let holdout_frac = cfg.window_holdout_frac;
     // Training rows: confident seed PSMs, one apex (best score) per peptide;
@@ -1163,8 +1178,17 @@ fn fit_anchors(
     };
     let n_train = train_irt.len();
     info!(n_train, "rt-im-train: training points");
+    // The table the ion-mobility anchors come from: the seed, or the bootstrap search's
+    // seed-shaped PSMs (`im_psms`).
+    let im_table = match im_psms {
+        Some(path) => Some(TableFile::open(path)?),
+        None => None,
+    };
     // A seed with `observed_im` is a run whose spectra carry 1/K0.
-    let im_reported = seed.has_column("observed_im");
+    let im_reported = seed.has_column("observed_im")
+        || im_table
+            .as_ref()
+            .is_some_and(|t| t.has_column("observed_im"));
     // `fallback_windows`: a run that cannot define a mapping is refused, or mapped by the
     // library's iRT range onto its gradient. Without the library (anchors read from the seed)
     // there is nothing to map, and the windows stay unbounded. `auto` is `library` on a run
@@ -1193,7 +1217,23 @@ fn fit_anchors(
         }
     };
     // The ion-mobility calibration, on a seed with 1/K0 only.
-    let im = if im_reported {
+    let im = if let Some(t) = im_table.as_ref().filter(|t| t.has_column("observed_im")) {
+        info!(
+            table = im_psms.unwrap_or_default(),
+            "rt-im-train: ion-mobility anchors from the bootstrap search, not the seed"
+        );
+        im_from_seed(
+            t,
+            &t.u32("candidate_id")?,
+            &t.u32("base_peptide_id")?,
+            &t.f64("spectrum_q")?,
+            &t.str("label")?,
+            cfg,
+            join,
+            lib_im,
+            im_anchor_q,
+        )?
+    } else if im_reported {
         im_from_seed(
             &seed,
             &s_cid,
@@ -1811,6 +1851,10 @@ fn write_windows(
                 "applied": e.applied,
             });
         }
+        // Where the ion-mobility anchors came from, when not the seed.
+        if let Some(t) = p.im_psms {
+            cal_json["im_anchor_source"] = json!({"source": "bootstrap_search", "table": t});
+        }
         // The second pass's floor on `w_im` and where it came from.
         if let Some(f) = &p.im_window_floor {
             cal_json["im_window_floor"] = json!({
@@ -2393,6 +2437,7 @@ mod tests {
                 config_hash: "test",
                 im_window_floor: floor,
                 im_anchor_q: None,
+                im_psms: None,
                 anchor_irt_from_seed: false,
             })
             .unwrap();
@@ -2619,6 +2664,7 @@ mod tests {
                 config_hash: "test",
                 im_window_floor: None,
                 im_anchor_q,
+                im_psms: None,
                 anchor_irt_from_seed: false,
             })
             .unwrap();
@@ -2663,6 +2709,49 @@ mod tests {
         );
         assert_eq!(run("pinned", &relaxed, Some(0.01))["im_n_train"], n_anchor);
         assert_eq!(run("free", &relaxed, None)["im_n_train"], n - n_decoy);
+        assert!(sized.get("im_anchor_source").is_none(), "{sized}");
+
+        // `im_psms` (the bootstrap search's PSMs, `bootstrap_im_mass_anchors`): the IM
+        // anchors come from that table at the same cuts, the RT anchors from the seed, and
+        // cal.json records the source.
+        let t = TableFile::open(&seed).unwrap();
+        let boot = scratch("sdc_boot.parquet");
+        write_table(
+            &boot,
+            vec![
+                Col::U32("candidate_id".into(), t.u32("candidate_id").unwrap()),
+                Col::U32("base_peptide_id".into(), t.u32("base_peptide_id").unwrap()),
+                Col::F64(
+                    "spectrum_q".into(),
+                    (0..n).map(|i| if i < 200 { 0.001 } else { 0.5 }).collect(),
+                ),
+                Col::Str("label".into(), t.str("label").unwrap()),
+                Col::F64("precursor_mz".into(), t.f64("precursor_mz").unwrap()),
+                Col::I32("charge".into(), t.i32("charge").unwrap()),
+                Col::OptF64("observed_im".into(), t.opt_f64("observed_im").unwrap()),
+            ],
+        )
+        .unwrap();
+        let cal = scratch("sdc_cal_boot.json");
+        run_in_memory(RtImTrainParams {
+            precursor_span: None,
+            seed_psms: &seed,
+            library_precursors: &prec,
+            out_windows: &scratch("sdc_windows_boot.parquet"),
+            out_cal: &cal,
+            cfg: &cfg,
+            config_hash: "test",
+            im_window_floor: None,
+            im_anchor_q: Some(0.01),
+            im_psms: Some(&boot),
+            anchor_irt_from_seed: false,
+        })
+        .unwrap();
+        let v: serde_json::Value = mumdia_io::json::read_json(&cal).unwrap();
+        assert_eq!(v["im_n_train"], 200);
+        assert_eq!(v["n_train"], sized["n_train"]);
+        assert_eq!(v["im_anchor_source"]["source"], "bootstrap_search");
+        assert_eq!(v["im_anchor_source"]["table"], boot.as_str());
     }
 
     #[test]
@@ -2858,6 +2947,7 @@ mod tests {
                 config_hash: "test",
                 im_window_floor: None,
                 im_anchor_q: None,
+                im_psms: None,
                 anchor_irt_from_seed: false,
             };
             let (written, kept) = run_in_memory(params()).unwrap();
@@ -3178,6 +3268,7 @@ mod tests {
                 config_hash: "test",
                 im_window_floor: None,
                 im_anchor_q: None,
+                im_psms: None,
                 anchor_irt_from_seed: false,
             });
             out.map(|(_, kept)| {
@@ -3588,6 +3679,7 @@ mod tests {
                 config_hash: "h",
                 im_window_floor: None,
                 im_anchor_q: None,
+                im_psms: None,
                 anchor_irt_from_seed: true,
             })
             .unwrap();
@@ -3602,6 +3694,7 @@ mod tests {
                     cfg: &cfg,
                     config_hash: "h",
                     im_window_floor: None,
+                    im_psms: None,
                 },
             )
             .unwrap();
@@ -3700,6 +3793,7 @@ mod tests {
                 config_hash: "h",
                 im_window_floor: None,
                 im_anchor_q: None,
+                im_psms: None,
                 anchor_irt_from_seed: false,
             })
             .unwrap();
@@ -3802,6 +3896,7 @@ mod tests {
                 config_hash: "h",
                 im_window_floor: None,
                 im_anchor_q: None,
+                im_psms: None,
                 anchor_irt_from_seed: true,
             })
             .unwrap();

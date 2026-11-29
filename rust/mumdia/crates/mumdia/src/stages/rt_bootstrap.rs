@@ -24,6 +24,9 @@ use tracing::{info, warn};
 use crate::stages::rt_im_train::AnchorPlan;
 use crate::stages::{convert, rescore, run_experiment};
 
+pub mod recal;
+pub use recal::{recalibration, Recal};
+
 /// The bootstrap pass's directory under a run's output directory.
 pub const DIR: &str = "rt_bootstrap";
 /// The anchor table inside [`DIR`].
@@ -393,7 +396,8 @@ pub fn refit(p: &Refit) -> Result<Outcome> {
             &dir(p.out),
             crate::retain::Class::Intermediate,
             "rt_bootstrap after the refit",
-            |n| n.ends_with(".parquet") && n != ANCHORS,
+            // The recalibration PSMs are read by the final pass (`recal::recalibration`).
+            |n| n.ends_with(".parquet") && n != ANCHORS && n != recal::RECAL_PSMS,
         );
     }
     outcome
@@ -407,6 +411,7 @@ fn bootstrap_and_refit(p: &Refit, library: &str, anchors_path: &str) -> Result<A
     // A reused output directory may hold an earlier run's anchors; they must not be taken
     // for this run's when the pass fails before writing its own.
     std::fs::remove_file(anchors_path).ok();
+    recal::remove_stale(&bdir);
     info!(
         run = %p.out,
         "rt-bootstrap: searching the run on the seed-anchored library to collect search anchors"
@@ -440,6 +445,31 @@ fn bootstrap_and_refit(p: &Refit, library: &str, anchors_path: &str) -> Result<A
         ),
     })
     .context("the bootstrap single-run rescore failed")?;
+    // `bootstrap_im_mass_anchors`: the final pass's 1/K0 and mass calibration from this
+    // search, while its extracted table still exists. Independent of the refit below: a
+    // failure here keeps the seed's calibrations, never the seed-anchored library.
+    if cfg.rt_im_train.bootstrap_im_mass_anchors
+        && crate::instrument::spectra_has_im(&p.converted.ms2)
+    {
+        if let Err(e) = recal::write(&recal::RecalParams {
+            cfg,
+            scored: &scored,
+            psms_extracted: &format!("{bdir}/psms_extracted.parquet"),
+            ms2: &p.converted.ms2,
+            lib_f: p.lib_f,
+            seed: p.seed,
+            dir: &bdir,
+        }) {
+            recal::remove_stale(&bdir);
+            warn!(
+                run = %p.out,
+                reason = %format!("{e:#}"),
+                "rt-bootstrap: the final pass keeps the seed's ion-mobility and fragment mass \
+                 calibration (rt_im_train.bootstrap_im_mass_anchors could not use the bootstrap \
+                 search)"
+            );
+        }
+    }
     // The bootstrap's widest tables are only an input of the rescore that just read them.
     // The scored table, the windows and the anchors stay as the pass's record.
     for name in [

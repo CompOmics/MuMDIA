@@ -2130,6 +2130,7 @@ fn real_main() -> Result<()> {
                     &plan,
                     cfg.search_seed.fdr_seed,
                 ),
+                im_psms: None,
             })?;
         }
         Cmd::SubLibrary {

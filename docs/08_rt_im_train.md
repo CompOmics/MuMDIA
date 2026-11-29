@@ -1208,6 +1208,61 @@ diaPASEF refuses grouped runs anyway. `relax_im_mass_anchors = false` restores t
 behaviour exactly. Measurement pending: the arms are both keys on, this key alone, and
 neither.
 
+### 4k. The final pass's 1/K0 and mass calibration from the bootstrap search: `bootstrap_im_mass_anchors` (default on, 0.16.0)
+
+The bootstrap pass of section 4f (`multihead_anchors = auto` takes it on every run with 1/K0
+that adapts the library) finds far more confident targets than the seed: 1,364 accepted at
+1% on run 1 of the HLA-I experiment above, against 179 seed anchors. It refitted only the
+multi-head RT library, though: the final pass still took its IM anchors and 1/K0 window from
+the seed PSMs, and extract its mass calibration from the seed's `masscal.json`.
+
+Under `bootstrap_im_mass_anchors` (on spectra with 1/K0 only), right after the bootstrap
+rescore and while its extracted table still exists, `rt_bootstrap::recal::write` writes:
+
+- `rt_bootstrap/recal_psms.parquet`: the bootstrap search's PSMs in the seed's column shape
+  (`seed_psms` v2), one row per candidate (its best-scoring scored row), every target and
+  decoy at `q_value <= max(q_train, im_window_sizing_q)`. `spectrum_q` is the single-run PSM
+  `q_value`, `observed_rt` the `apex_rt`, `observed_im` the extraction's `apex_im` at the
+  selected peak (the seed's `observed_im` rule at the extraction apex); `precursor_mz`,
+  `predicted_irt` and `matched_peaks` come from the extracted row, and `scan_index` is the
+  apex scan: of the scans whose isolation window covers the precursor (and whose 1/K0 range
+  holds the apex 1/K0), the one nearest `apex_rt`. The decoys carry 1/K0 as well, which the
+  decoy-corrected window sizing needs.
+- `rt_bootstrap/recal_psms.parquet.masscal.json`: `MassCal::fit_from` on the fragment
+  deviations of the targets at `q_value <= q_train`, recomputed at each one's apex scan by the
+  seed's rule (the nearest peak to every library fragment, `spectra::nearest_peak`, within
+  50 ppm, or within the seed's offset plus tolerance when that is wider, because the bootstrap
+  extraction matched there). Only the row groups of the fragment table that can hold those
+  targets, and the MS2 parts that hold their apex scans, are decoded. Fewer than
+  `MIN_CALIBRANTS` deviations write none, and extract keeps the seed's.
+- `rt_bootstrap/recal.json`, last: the seed's content hash, the counts and the fit.
+
+The final pass (`chain::extract_to_compete`, through `rt_bootstrap::recalibration`) then fits
+its ion-mobility calibration and `seed_decoy_corrected` window on `recal_psms` at `q_train`
+(`RtImTrainParams::im_psms`; `cal.json` records `im_anchor_source`), and extract and retrace
+read the bootstrap `masscal.json`. Its 1/K0 window is floored at the bootstrap pass's own
+calibrated `w_im` (`cal.json` `im_window_floor`, with `source` the bootstrap `cal.json`), as
+the second pass floors at the first pass's: under `extract.im_gate` that window bounded the
+1/K0 the bootstrap search could observe, so the new residuals are truncated by it. A
+bootstrap window that was the library fallback (`library_uncalibrated`) is no floor.
+
+The per-run RT LOESS keeps the seed anchors. The refitted library was fitted on the search
+anchors themselves, so their residuals against it are in-sample (section 4), and they were
+found inside the bootstrap's RT windows; a `w_rt` sized on them would narrow for reasons
+other than accuracy. It is also not the same plumbing: the IM anchors read a table of their
+own, while the RT anchors stay the seed's.
+
+Fewer than `min_seed_for_calibration` targets at `q_train` with an observed 1/K0, a failed
+bootstrap search or any error in the write keep the seed's calibrations, with a warning; a
+`recal.json` written for another seed (a reused output directory) is ignored with a warning.
+A failed multi-head refit does not stop the recalibration, which needs only the search. Runs
+that reuse an adapted library under `rt_library_scope = first_run_only` take no bootstrap
+pass and keep the seed's calibrations; for them section 4j is what applies. The MBR second
+pass floors its 1/K0 window at the first pass's `w_im`, so it inherits the bootstrap-derived
+window; `localise` and `mumdia mobilogram` still read the seed's `masscal.json`.
+`bootstrap_im_mass_anchors = false` restores the previous behaviour exactly; without 1/K0
+nothing is written or read. Measurement pending.
+
 ### 5. Optional adaptive per-region window (default off)
 
 When `adaptive_rt_window` is set (and `n_train >= min_anchors`, which guarantees the

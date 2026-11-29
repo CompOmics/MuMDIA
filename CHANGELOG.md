@@ -15,7 +15,8 @@ library instead of over the whole gradient; the second pass between runs searche
 support gate; and MS1 is read without the noise filter, at a wider precursor tolerance. A
 diaPASEF search therefore finds more precursors, most at low load, quantifies differently, and
 needs more memory on bulk input than with `0.15.1`. A diaPASEF run whose seed is short of confident targets now
-calibrates 1/K0 and fragment masses at the relaxed anchor cut. The rescore prefilter now also fits on a
+calibrates 1/K0 and fragment masses at the relaxed anchor cut, and a run that takes the
+bootstrap search takes both calibrations from it. The rescore prefilter now also fits on a
 whole single-cell plate, so the pooled rescore of such a plate no longer receives every PSM. New
 opt-in keys judge the support gate at a candidate's best peaks and set the second pass's
 support gate on its own. The desktop application refuses the ZT Scan preset on files that are
@@ -426,6 +427,21 @@ than a number. Both are recorded in every run's `manifest.json`.
   target below it as a mass calibrant (`masscal.json` `calibrant_q_relaxed`). A seed that
   reaches the cut, a grouped band and a run without 1/K0 are unchanged; `false` restores the
   previous behaviour. Measurement pending.
+- **diaPASEF: the final pass takes its 1/K0 and fragment mass calibration from the bootstrap
+  search (`rt_im_train.bootstrap_im_mass_anchors`, default on; docs/08 section 4k, docs/35
+  section 4).** The bootstrap pass finds several times the seed's confident targets (1,364 at
+  1% against 179 seed anchors on run 1 of that experiment) but refitted only the multi-head
+  RT library. After its rescore it now writes its PSMs at 1%, and every PSM up to the 1/K0
+  window sizing's q, in the seed's column shape (`rt_bootstrap/recal_psms.parquet`, observed
+  1/K0 = the extraction's `apex_im`) with a `masscal.json` fitted on the fragment deviations
+  at each confident target's apex scan by the seed's rule. The final pass fits its 1/K0
+  calibration and window on them (`cal.json` `im_anchor_source`), floored at the bootstrap
+  pass's own calibrated window, and extract and retrace read that mass calibration. The
+  per-run RT LOESS keeps the seed anchors. Too few confident targets with a 1/K0, any failure,
+  or a record written for another seed keep the seed's calibrations with a warning; runs that
+  reuse an adapted library take no bootstrap pass and keep them too. `false` restores the
+  previous behaviour; a search without 1/K0 writes and reads nothing new, and both keys stay
+  out of the canonical configuration at their defaults. Measurement pending.
 
 ### Fixed
 

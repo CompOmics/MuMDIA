@@ -972,6 +972,7 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
                     cfg: &cfg.rt_im_train,
                     config_hash: ch,
                     im_window_floor: None,
+                    im_psms: None,
                 },
             )?;
             if keep_records {
