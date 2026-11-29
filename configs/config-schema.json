@@ -181,7 +181,7 @@
       "optional": false,
       "default": "drop",
       "default_text": "`drop`",
-      "help": "Native diaPASEF reader: what becomes of an MS2 centroid of fewer than `tdf_min_points` raw points (at the default 2, a single ion event). See `TdfSingleIon`. Default `drop`. `flagged` needs `tdf_min_points` of at least 2. Opt-in (docs/35_diapasef.md section 11, \"Single-ion peaks at match time\"); omitted from the canonical configuration at its default.",
+      "help": "Native diaPASEF reader: what becomes of an MS2 centroid of fewer than `tdf_min_points` raw points (at the default 2, a single ion event). See `TdfSingleIon`. Default `drop`. `flagged` is refused with an explicit `tdf_min_points` 1; under `\"auto\"` it acts when the search resolves the floor to 2 and is inert, with an INFO line, when it resolves to 1, because then nothing is below the floor. Opt-in (docs/35_diapasef.md section 11, \"Single-ion peaks at match time\"); omitted from the canonical configuration at its default.",
       "gates": [],
       "source_struct": "ConvertConfig",
       "choices": [

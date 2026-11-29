@@ -483,7 +483,9 @@ pub struct ConvertConfig {
     pub tdf_min_points: u32,
     /// Native diaPASEF reader: what becomes of an MS2 centroid of fewer than `tdf_min_points`
     /// raw points (at the default 2, a single ion event). See [`TdfSingleIon`]. Default
-    /// `drop`. `flagged` needs `tdf_min_points` of at least 2. Opt-in (docs/35_diapasef.md
+    /// `drop`. `flagged` is refused with an explicit `tdf_min_points` 1; under `"auto"` it acts
+    /// when the search resolves the floor to 2 and is inert, with an INFO line, when it resolves
+    /// to 1, because then nothing is below the floor. Opt-in (docs/35_diapasef.md
     /// section 11, "Single-ion peaks at match time"); omitted from the canonical configuration
     /// at its default.
     #[serde(skip_serializing_if = "TdfSingleIon::is_drop")]
@@ -6732,7 +6734,9 @@ impl Config {
                 "extract.single_ion_im_scale must be in (0, 1] (got {si})"
             )));
         }
-        if !cv.tdf_single_ion.is_drop() && cv.tdf_min_points < 2 {
+        // `"auto"` (0) passes: resolved to 1, the search makes `flagged` inert
+        // (`mumdia::stages::convert::resolve_tdf_min_points`); only an explicit 1 is refused.
+        if !cv.tdf_single_ion.is_drop() && cv.tdf_min_points == 1 {
             return Err(Invalid(
                 "convert.tdf_single_ion = flagged keeps the centroids below \
                  convert.tdf_min_points apart, and at 1 there are none; set tdf_min_points to 2"

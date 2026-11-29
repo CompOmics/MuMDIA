@@ -266,7 +266,9 @@ than a number. Both are recorded in every run's `manifest.json`.
   (`im_gate = fragments`): the compete pool and the process-tree peak are those of
   `tdf_min_points` 1, and on the bulk run the support gate, not the single-ion peaks, doubles the
   pool. Both keys are omitted from the canonical configuration at their defaults, so every other
-  search, 3D or diaPASEF, is byte-identical.
+  search, 3D or diaPASEF, is byte-identical. Under `tdf_min_points = "auto"`, the
+  default, it acts when a search resolves the floor to 2 and is inert, with an INFO line, when it
+  resolves to 1, which leaves nothing below the floor; with an explicit 1 it is refused.
 
 ## [0.16.0] - 2026-11-28
 

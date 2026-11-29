@@ -1726,6 +1726,14 @@ fn run_inner(mut p: ConvertParams, force_threads: Option<usize>) -> Result<Conve
             "convert: convert.tdf_min_points = \"auto\""
         );
         p.tdf.min_points = d.min_points;
+        if d.min_points == 1 && p.tdf.single_ion {
+            // As `set_resolved_min_points`: nothing is below a floor of 1.
+            p.tdf.single_ion = false;
+            info!(
+                "convert: convert.tdf_single_ion = flagged is inert: convert.tdf_min_points = \
+                 \"auto\" is 1, which keeps every single ion event in the spectra"
+            );
+        }
         min_points_auto = Some(tdf_min_points_record(&d, &[(p.mzml.to_string(), l)]));
     }
     // A Thermo `.raw` reaches this stage only under `convert.thermo_native`: otherwise
@@ -2123,12 +2131,12 @@ pub fn resolve_tdf_min_points(
     }
     if runs.is_empty() {
         // The default: a search without diaPASEF input keeps its manifest byte for byte.
-        cfg.convert.tdf_min_points = 1;
+        set_resolved_min_points(cfg, 1, caller);
         return Ok(None);
     }
     let loads: Vec<TdfLoad> = runs.iter().map(|r| r.1).collect();
     let d = tdf::auto_min_points(&loads, large_search_space(cfg, lib_precursors)?);
-    cfg.convert.tdf_min_points = d.min_points;
+    set_resolved_min_points(cfg, d.min_points, caller);
     let why = match (&d.large_search_space, d.min_points) {
         (Some(why), _) => format!(
             "{why}, a search space in which single ion events add noise faster than \
@@ -2147,6 +2155,21 @@ pub fn resolve_tdf_min_points(
         d.threshold,
     );
     Ok(Some(tdf_min_points_record(&d, &runs)))
+}
+
+/// Store the floor `"auto"` resolved to. At 1 every single ion event is kept in the spectra,
+/// so `convert.tdf_single_ion = flagged` has nothing below the floor to keep apart: it is
+/// made `drop`, which then hashes and runs as the same search without it.
+fn set_resolved_min_points(cfg: &mut mumdia_core::config::Config, n: u32, caller: &str) {
+    cfg.convert.tdf_min_points = n;
+    if n == 1 && !cfg.convert.tdf_single_ion.is_drop() {
+        cfg.convert.tdf_single_ion = mumdia_core::config::TdfSingleIon::Drop;
+        info!(
+            "{caller}: convert.tdf_single_ion = flagged is inert: convert.tdf_min_points = \
+             \"auto\" is 1, which keeps every single ion event in the spectra, so nothing is \
+             below the floor to keep apart"
+        );
+    }
 }
 
 /// Peaks per MS2 spectrum, and the MS1 spectrum count, of a timsTOF diaPASEF `.d` after
@@ -2200,6 +2223,46 @@ fn write_reports(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// `convert.tdf_single_ion = flagged` under `tdf_min_points = "auto"`: accepted, inert
+    /// (made `drop`, the default's hash) when the search resolves the floor to 1, active when it
+    /// resolves to 2; an explicit 1 stays refused.
+    #[test]
+    fn flagged_single_ion_follows_the_auto_floor() {
+        use mumdia_core::config::Config;
+        let flagged = Config::from_json(r#"{"convert":{"tdf_single_ion":"flagged"}}"#).unwrap();
+        assert_eq!(
+            flagged.convert.tdf_min_points,
+            mumdia_core::config::TDF_MIN_POINTS_AUTO
+        );
+        // No diaPASEF input: "auto" is 1.
+        let mut one = flagged.clone();
+        assert!(resolve_tdf_min_points(&mut one, &[], None, "test")
+            .unwrap()
+            .is_none());
+        assert_eq!(one.convert.tdf_min_points, 1);
+        assert!(one.convert.tdf_single_ion.is_drop());
+        assert!(!TdfParams::from_config(&one.convert).single_ion);
+        assert_eq!(one.canonical_json(), Config::default().canonical_json());
+        one.validate().unwrap();
+        // A floor of 2 leaves it on.
+        let mut two = flagged.clone();
+        set_resolved_min_points(&mut two, 2, "test");
+        assert!(!two.convert.tdf_single_ion.is_drop());
+        assert!(TdfParams::from_config(&two.convert).single_ion);
+        assert!(two
+            .canonical_json()
+            .contains(r#""tdf_single_ion":"flagged""#));
+        two.validate().unwrap();
+        // Without the key, resolving to 1 or 2 never turns it on.
+        let mut plain = Config::default();
+        set_resolved_min_points(&mut plain, 1, "test");
+        assert!(plain.convert.tdf_single_ion.is_drop());
+        assert!(Config::from_json(
+            r#"{"convert":{"tdf_min_points":1,"tdf_single_ion":"flagged"}}"#
+        )
+        .is_err());
+    }
 
     /// Base64, written out rather than pulled in as a dependency: the tests need
     /// a few hundred bytes of it and `mumdia` has no base64 crate.

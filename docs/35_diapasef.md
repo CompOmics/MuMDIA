@@ -102,13 +102,15 @@ native reader.
   (1) raw points is dropped, so by default every cluster is kept. A peak is the cluster's summed intensity at its intensity-weighted
   m/z and 1/K0. The result does not depend on the input order.
 - **Single-ion centroids (opt-in).** Under `convert.tdf_single_ion = flagged` the MS2 clusters
-  below `tdf_min_points` (at the default 2, a single ion event) are not dropped but written to
+  below `tdf_min_points` (at 2, a single ion event) are not dropped but written to
   three lists of their own in spectra_ms2 v4 (`single_ion_mz`, `single_ion_intensity`,
   `single_ion_im`). `mz`, `intensity` and `im` stay what the default writes, so the seed and every
   other reader see the default spectra; only extract merges the single-ion lists into its peaks,
   and matches such a peak to a candidate only when its 1/K0 lies inside the candidate's
   calibrated 1/K0 window (section 11, "Single-ion peaks at match time"). MS1 centroids are not
-  kept. Needs `tdf_min_points` of at least 2.
+  kept. Refused with an explicit `tdf_min_points` 1; under `"auto"` it acts when the search
+  resolves the floor to 2 and is inert when it resolves to 1 (section 11, "Single-ion peaks at
+  match time").
 - **Valley splits.** With `convert.tdf_mz_valley` above 0 a cluster is also cut at the valleys
   of its m/z profile, and with `convert.tdf_im_valley` above 0 each piece at the valleys of its
   mobility profile. One function (`valley_cuts`) serves both axes: the profile is smoothed with a
@@ -1119,6 +1121,13 @@ a real precursor shares its 1/K0, while single-ion noise is spread over the slot
 `extract.single_ion_im_scale` (default 1) narrows that window for these peaks only, to its central
 share. Every other reader sees the default spectra, so the seed, its anchors and the calibrations
 are those of `tdf_min_points` 2.
+
+Under `convert.tdf_min_points = "auto"` (the default, "Automatic centroid floor") flagged
+mode follows the floor the search resolves to. At 2 it acts as above. At 1 every single ion
+event is already in the spectra and nothing is below the floor, so `run` and `run-experiment`
+make it `drop` before the configuration is hashed and log an INFO line saying so; the search
+is then the same search without the key. A standalone `convert` does the same for its run.
+An explicit `tdf_min_points` 1 with `flagged` is refused at load.
 
 What it is not: a cure for the memory growth. The diaPASEF recipe sets `im_gate = fragments`, so
 under `tdf_min_points` 1 every single-ion peak was already matched inside the 1/K0 window; flagged
