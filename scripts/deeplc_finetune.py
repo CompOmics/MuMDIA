@@ -541,8 +541,8 @@ def main():
     # Nothing here hands DeepLC a device for the multi-head fit or the prediction, and
     # DeepLC 4.5.0 then places the model on the GPU whenever torch sees one
     # (`_model_ops.load_model`), so --device moves the fine-tune's training only. Measured on
-    # an RTX 4090 with a CUDA torch: `--device cpu` predicted on cuda:0, 1.2 ms from the CPU
-    # values at most. The shard plan follows where the prediction runs.
+    # an RTX 4090 with a CUDA torch: `--device cpu` predicted on cuda:0, at most 1.2e-3 from
+    # the CPU values, so not bit-identical. The shard plan follows where the prediction runs.
     predict_device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"prediction device={predict_device} (DeepLC's choice; --device sets the "
           f"fine-tune's training device only)", flush=True)

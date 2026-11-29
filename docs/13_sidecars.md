@@ -509,8 +509,8 @@ sidesteps this entirely by moving compute off the CPU pools. `--device` is the f
 training device only: the worker hands DeepLC no device for the multi-head fit or the
 whole-library prediction, and DeepLC 4.5.0 then places the model on the GPU whenever torch
 sees one (`deeplc._model_ops.load_model`). With a CUDA build of torch the default
-`--device cpu` predicted on the GPU (an RTX 4090: the model on `cuda:0`, predictions within
-1.2 ms of the CPU's but not bit-identical); with a CPU build of torch, which the desktop
+`--device cpu` predicted on the GPU (an RTX 4090: the model on `cuda:0`, predictions at most
+1.2e-3 from the CPU's, so not bit-identical); with a CPU build of torch, which the desktop
 application's managed environment carries, everything runs on the CPU.
 The log line `prediction device=` and `shards.device` in `<lib_out>.summary.json` record
 which it was.
