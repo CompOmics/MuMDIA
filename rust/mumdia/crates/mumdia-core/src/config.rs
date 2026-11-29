@@ -4636,7 +4636,9 @@ pub struct ExperimentConfig {
     /// smaller. When the first run adapts the library with a search of itself
     /// (`rt_im_train.multihead_anchors`, the bootstrap pass), only that adaptation runs
     /// alone: its peak sizes the chains, and the first run's own chain then runs among
-    /// them. The peak counts this process only, not its child processes, so chains that
+    /// them. That search does not retrace, so under `retrace.enabled`, when the plan
+    /// sized on it would not fit chains of twice its peak, one whole chain also runs alone
+    /// and the smaller of the two plans is kept. The peak counts this process only, not its child processes, so chains that
     /// each run their own DeepLC adaptation (`rt_library_scope = per_run`) run one at a
     /// time under `"auto"`; give a number to run such chains concurrently. Elsewhere (any
     /// platform but Linux) there is no memory reading, so `"auto"` runs the chains one at a
