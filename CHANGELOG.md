@@ -413,6 +413,14 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Fixed
 
+- **The multi-head retention-time calibration keeps combining heads under DeepLC 4.5.1
+  (`scripts/deeplc_finetune.py`).** DeepLC 4.5.1 fits a straight line on the best head when the
+  reference holds fewer than 200 distinct peptidoforms, which is every single-cell or low-input
+  run with 50 to 199 anchors. Scored on held-out anchors of a bulk seed, five draws per size, the
+  line's median error was 49-64 s against 14-22 s for the head combination from 15 to 199
+  anchors. The worker now passes `min_distinct = 10` when the installed DeepLC accepts it, which
+  reproduces the 4.5.0 fits (same head counts, error within 2.5 s); under 4.5.0, which the
+  shipped environments pin, nothing changes.
 - **The configuration reference keeps the documentation of a key whose `#[serde(...)]`
   attribute spans several lines (#393, `ci/gen_config_reference.py`).** `convert.isolation_half_width`,
   `quant.q1_cycle_halfwidth` and `extract.prec_tol_ppm` had an empty description in docs/24
