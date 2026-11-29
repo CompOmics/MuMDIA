@@ -443,11 +443,12 @@ pub struct ConvertConfig {
     #[serde(skip_serializing_if = "is_default_tdf_im_gap_scans")]
     pub tdf_im_gap_scans: u32,
     /// Native diaPASEF reader: a centroid built from fewer raw TOF x scan points than this
-    /// is dropped. Default 1 (2 in 0.14.0 and 0.15.1): every centroid, including those of a
-    /// single ion event, which at low load is most of the real fragment signal.
+    /// is dropped. Default `"auto"` (below): 1 or 2 per search. 1 keeps every centroid,
+    /// including those of a single ion event, which at low load is most of the real fragment
+    /// signal (the default of the 0.16.0 release candidates; 2 in 0.14.0 and 0.15.1).
     ///
-    /// The default keeps the support gate (`extract.gate_support_min` 0.845 on 1/K0 spectra).
-    /// Measured against 2 with the gate kept, three NN seeds, precursors per run at
+    /// With the support gate kept (`extract.gate_support_min` 0.845 on 1/K0 spectra),
+    /// 1 measured against 2, three NN seeds, precursors per run at
     /// `run_psm_q` 1%: 200 pg HeLa 1,847 -> 5,418, 250 pg 5-min Ultra 4,775 -> 8,828, 1 ng
     /// 7,154 -> 16,279, ProteoBench HYE 90,702 -> 91,826; E. coli entrapment 16,139 -> 16,333
     /// real precursors at an FDP of 0.43-0.47% against 0.41-0.42%; process-tree peaks within
@@ -463,7 +464,22 @@ pub struct ConvertConfig {
     /// Ultra set only (1.17% -> 1.40%) and fell elsewhere. The earlier -17% for 1 (docs/35
     /// section 12) was measured under the 0.845 support gate and without the recipe's presence
     /// rule.
-    #[serde(skip_serializing_if = "is_default_tdf_min_points")]
+    ///
+    /// `"auto"` (the default, also written `0`) chooses 1 or 2 per
+    /// search from the MS2 load of its runs ([`TDF_MIN_POINTS_AUTO`]): `run` and
+    /// `run-experiment` decode a sample of each diaPASEF run's MS2 frames before the
+    /// configuration is hashed and keep single ion events (1) on low-load runs, where they are
+    /// most of the fragment signal, and drop them (2) on high-load runs, where they cost
+    /// memory and wall for few identifications, and in a search space of more than 100 M
+    /// library precursors or a non-specific digest (immunopeptidomics), where they cost the
+    /// seed its anchors. One value for every run of an experiment;
+    /// the measure, threshold and choice are logged and recorded in the manifest
+    /// (`tdf_min_points_auto`), and the resolved value is what the configuration hashes and
+    /// the spectra reports record (docs/35_diapasef.md, "Automatic centroid floor").
+    #[serde(
+        deserialize_with = "de_tdf_min_points",
+        skip_serializing_if = "is_default_tdf_min_points"
+    )]
     pub tdf_min_points: u32,
     /// Native diaPASEF reader: split each m/z x mobility cluster at the valleys of its
     /// m/z profile. A local minimum of the smoothed profile is a cut when it is below this
@@ -546,7 +562,7 @@ impl Default for ConvertConfig {
             parallel_conversions: 4,
             tdf_mz_ppm: 10.0,
             tdf_im_gap_scans: 30,
-            tdf_min_points: 1,
+            tdf_min_points: 0, // TDF_MIN_POINTS_AUTO; a literal for the config reference
             tdf_mz_valley: 0.0,
             tdf_mz_smooth_ppm: 8.0,
             tdf_im_valley: 0.0,
@@ -682,8 +698,35 @@ fn is_default_tdf_mz_ppm(v: &f64) -> bool {
 fn is_default_tdf_im_gap_scans(v: &u32) -> bool {
     *v == ConvertConfig::default().tdf_im_gap_scans
 }
+// The default is `"auto"`, which a search resolves before hashing; resolved to 1 it hashes as
+// 1 did when 1 was the default, so a search that keeps single ion events keeps its hash.
 fn is_default_tdf_min_points(v: &u32) -> bool {
-    *v == ConvertConfig::default().tdf_min_points
+    *v == TDF_MIN_POINTS_AUTO || *v == 1
+}
+
+/// `convert.tdf_min_points = "auto"`, as stored: chosen per search from the MS2 load of its
+/// runs (`mumdia::stages::convert::resolve_tdf_min_points`).
+pub const TDF_MIN_POINTS_AUTO: u32 = 0;
+
+/// `convert.tdf_min_points`: a number of raw points, or `"auto"`, which is stored as `0`
+/// (as `extract.apex_count_window` is, so the canonical configuration stays numeric).
+fn de_tdf_min_points<'de, D>(d: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Points {
+        N(u32),
+        Word(String),
+    }
+    match Points::deserialize(d)? {
+        Points::N(n) => Ok(n),
+        Points::Word(w) if w.trim().eq_ignore_ascii_case("auto") => Ok(TDF_MIN_POINTS_AUTO),
+        Points::Word(w) => Err(serde::de::Error::custom(format!(
+            "convert.tdf_min_points must be a number of raw points or \"auto\" (got \"{w}\")"
+        ))),
+    }
 }
 fn is_default_tdf_mz_valley(v: &f64) -> bool {
     *v == ConvertConfig::default().tdf_mz_valley
@@ -6730,10 +6773,8 @@ impl Config {
         let cv = &self.convert;
         let frac = |v: f64| (0.0..1.0).contains(&v);
         let width = |v: f64| v.is_finite() && v >= 0.0;
-        if !(cv.tdf_mz_ppm.is_finite() && cv.tdf_mz_ppm > 0.0) || cv.tdf_min_points == 0 {
-            return Err(Invalid(
-                "convert.tdf_mz_ppm must be finite and > 0, and convert.tdf_min_points >= 1".into(),
-            ));
+        if !(cv.tdf_mz_ppm.is_finite() && cv.tdf_mz_ppm > 0.0) {
+            return Err(Invalid("convert.tdf_mz_ppm must be finite and > 0".into()));
         }
         // What each key of the ZT Scan analysis reads (`validate_ztscan`), checked again
         // once `"auto"` is resolved.
@@ -8898,11 +8939,41 @@ mod tests {
             r#"{"convert":{"tdf_im_valley":-0.1}}"#,
             r#"{"convert":{"tdf_mz_smooth_ppm":-1.0}}"#,
             r#"{"convert":{"tdf_mz_ppm":0.0}}"#,
-            r#"{"convert":{"tdf_min_points":0}}"#,
+            r#"{"convert":{"tdf_min_points":"two"}}"#,
         ] {
             assert!(Config::from_json(bad).is_err(), "{bad} must be refused");
         }
         assert!(Config::from_json(r#"{"convert":{"bruker_reader":"native"}}"#).is_err());
+    }
+
+    /// `convert.tdf_min_points = "auto"` is the default, stored as 0 (also accepted as
+    /// written) and left out of the canonical configuration, as 1 is; resolved to 1 it hashes as
+    /// the default, resolved to 2 as an explicit 2.
+    #[test]
+    fn tdf_min_points_auto_is_stored_as_zero_and_resolves_to_a_plain_value() {
+        assert_eq!(
+            Config::default().convert.tdf_min_points,
+            TDF_MIN_POINTS_AUTO
+        );
+        for json in [
+            r#"{"convert":{"tdf_min_points":"auto"}}"#,
+            r#"{"convert":{"tdf_min_points":" AUTO "}}"#,
+            r#"{"convert":{"tdf_min_points":0}}"#,
+        ] {
+            let c = Config::from_json(json).unwrap();
+            assert_eq!(c.convert.tdf_min_points, TDF_MIN_POINTS_AUTO, "{json}");
+            assert_eq!(
+                c.canonical_json(),
+                Config::default().canonical_json(),
+                "{json}"
+            );
+        }
+        let mut c = Config::from_json(r#"{"convert":{"tdf_min_points":"auto"}}"#).unwrap();
+        c.convert.tdf_min_points = 1;
+        assert_eq!(c.canonical_json(), Config::default().canonical_json());
+        c.convert.tdf_min_points = 2;
+        let two = Config::from_json(r#"{"convert":{"tdf_min_points":2}}"#).unwrap();
+        assert_eq!(c.canonical_json(), two.canonical_json());
     }
 
     /// `extract.ms1_calibrate` keeps `true` and `false` as they were spelled and hashed;
