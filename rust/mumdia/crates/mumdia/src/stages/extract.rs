@@ -5804,8 +5804,26 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             let frag = fi as u16;
             let (sm, sw) = wsum[fi];
             let obs_mz = if sw > 0.0 { sm / sw } else { fmzs[fi] as f64 };
+            // A grid row retrace rebuilds from the raw events keeps its axis and gets zeros:
+            // decided first, so its values are never read. The decision reads the row's
+            // identity only (its grid axis is never empty), so the row is the one reading
+            // then zeroing wrote. Sparse rows take the check below.
+            let skeleton_grid = observed.contains(frag)
+                && !t_grid.is_empty()
+                && p.retrace_skeleton.is_some_and(|k| {
+                    k.zeroes(
+                        true,
+                        c.precursor_mz,
+                        skel_centre,
+                        fmzs[fi] as f64,
+                        lib.frag_name_str(fnames[fi]),
+                        fints[fi],
+                    )
+                });
             let (rts, mut ints): (Vec<f32>, Vec<f32>) = if !observed.contains(frag) {
                 (Vec::new(), Vec::new()) // absent predicted transition
+            } else if skeleton_grid {
+                (grid_rt.clone(), vec![0.0; t_groups.len()])
             } else if !t_grid.is_empty() {
                 (
                     grid_rt.clone(),
@@ -5834,6 +5852,8 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             // Empty for a never-observed fragment, as its trace is, and without `chrom_im`.
             let mut ims: Vec<f32> = if !chrom_im || !observed.contains(frag) {
                 Vec::new()
+            } else if skeleton_grid {
+                vec![0.0; t_groups.len()]
             } else {
                 let im_of = |gi: usize, v: f32| -> f32 {
                     if v.to_bits() == 0 {
@@ -5854,7 +5874,9 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             };
             // A row retrace rebuilds from the raw events keeps its axis and gets zeros: the
             // centroid values would be decoded only to be replaced.
-            if let Some(k) = p.retrace_skeleton {
+            if skeleton_grid {
+                skel_rows += 1;
+            } else if let Some(k) = p.retrace_skeleton {
                 let name = lib.frag_name_str(fnames[fi]);
                 if k.zeroes(
                     !rts.is_empty(),
