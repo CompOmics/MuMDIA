@@ -410,6 +410,27 @@ than a number. Both are recorded in every run's `manifest.json`.
   GB. `cal.json` `rt_fallback.fallback_windows` records the setting that resolved to the
   library window. A run without 1/K0 is byte-identical, and the key stays out of the canonical
   configuration at `auto`; the explicit `unbounded`, `library` and `refuse` behave as before.
+- **Quant decodes only the chromatogram rows it keeps; the library cache hashes while it copies;
+  a loaded library no longer holds `peptidoform_id`.** Every artifact, report value and the
+  library cache contents are byte for byte as before. Quant read `candidate_id` together with
+  every trace column, so a row group holding one accepted candidate decoded all of its traces;
+  it now reads `candidate_id` first and the traces through a row selection over the offset
+  index, which skips the pages without a kept row (both chromatogram layouts; the v2 axis rule
+  holds, since a candidate is kept or dropped whole). Per fragment, the flank quantile is a
+  selection rather than a sort, the interference envelope works in place, the bounded-peak
+  window is found by binary search on a sorted axis and the cross-run export finds the apex
+  sample once. Standalone quant of the E. coli Ultra 2 diaPASEF run (3.6 GB v2 chromatograms,
+  118,652 of 9,525,828 rows kept), 32 threads, three runs each, one host: 16.7-17.1 s against
+  2.1-2.5 s wall, largest process 367-410 MB against 306-323 MB; a 3D AIF run's second-pass
+  table (50,540 rows) is too small to show a difference. A `--out-peak-bounds` quant keeps every
+  candidate and is unchanged (about 20 s). The library cache hashed each stored or restored
+  file by reading the copy back; it now hashes during the copy: store of a 1.7 GB native human
+  library 2.5 s against 1.6 s, restore 1.32 s against 1.22-1.24 s, both from the page cache.
+  `peptidoform_id` was decoded and kept for the whole run though no stage reads it from the
+  loaded library (sub-library and the second pass read the file); it is still checked
+  (present, u32, no NULL) without being held. On the 203 M-precursor HLA immuno library the
+  loaded precursor columns are 9.90 GiB against 9.14 GiB, and the largest process of a
+  `search-seed` 58.4-58.8 GiB against 57.6-57.7 GiB (two runs each).
 
 ### Fixed
 
