@@ -187,28 +187,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let corrected_vs_raw_ratio = if den5 > 0.0 { num5 / den5 } else { 0.0 };
 
     // ---- 6-10. remove_ifs iterative prune ----
-    let mut s_set = matched.clone();
-    let mut removed: Vec<usize> = Vec::new();
-    loop {
-        if s_set.len() <= 3 {
-            break;
-        }
-        let mut min_corr = f64::INFINITY;
-        let mut min_f = usize::MAX;
-        for &f in &s_set {
-            let c = loo_corr(e, &s_set, f, tp);
-            if c < min_corr {
-                min_corr = c;
-                min_f = f;
-            }
-        }
-        if min_f != usize::MAX && min_corr < IFS_MIN_CORR {
-            s_set.retain(|&x| x != min_f);
-            removed.push(min_f);
-        } else {
-            break;
-        }
-    }
+    let (s_set, removed, ifs_corr_gain) = ifs_prune(e, &matched, tp);
     let ifs_removed_count = removed.len() as f64;
 
     let matched_int_sum: f64 = matched.iter().map(|&f| e.obs_apex[f]).sum();
@@ -218,8 +197,6 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     } else {
         0.0
     };
-
-    let ifs_corr_gain = mean_loo(e, &s_set, tp) - mean_loo(e, &matched, tp);
 
     let ifs_retained_frac = if !matched.is_empty() {
         s_set.len() as f64 / matched.len() as f64
@@ -533,6 +510,61 @@ fn ss(a: &[f64]) -> f64 {
     a.iter().map(|x| x * x).sum()
 }
 
+/// The remove_ifs prune (features 6-10): drop the member with the lowest leave-one-out
+/// reference correlation while it is below [`IFS_MIN_CORR`] and more than three remain.
+/// Returns the kept set, the removed members in removal order, and the gain in mean
+/// leave-one-out correlation, `mean_loo(kept) - mean_loo(matched)`.
+///
+/// Each round computes `loo_corr` for every member of the current set, in set order, which
+/// is exactly the term list `mean_loo` sums for that set. The first round's set is
+/// `matched` and the round that stops on the threshold sees the final set, so both means
+/// are taken from those values ([`mean_of_loo`]) rather than computed again; `mean_loo` runs
+/// only for a set no round scored.
+pub(super) fn ifs_prune(
+    e: &Evidence,
+    matched: &[usize],
+    tp: usize,
+) -> (Vec<usize>, Vec<usize>, f64) {
+    let mut s_set = matched.to_vec();
+    let mut removed: Vec<usize> = Vec::new();
+    let mut loo_vals: Vec<f64> = Vec::new();
+    let mut first_round: Option<f64> = None;
+    let mut last_round: Option<f64> = None;
+    loop {
+        if s_set.len() <= 3 {
+            break;
+        }
+        let mut min_corr = f64::INFINITY;
+        let mut min_f = usize::MAX;
+        loo_vals.clear();
+        for &f in &s_set {
+            let c = loo_corr(e, &s_set, f, tp);
+            loo_vals.push(c);
+            if c < min_corr {
+                min_corr = c;
+                min_f = f;
+            }
+        }
+        let round_mean = mean_of_loo(&loo_vals);
+        first_round.get_or_insert(round_mean);
+        if min_f != usize::MAX && min_corr < IFS_MIN_CORR {
+            s_set.retain(|&x| x != min_f);
+            removed.push(min_f);
+        } else {
+            last_round = Some(round_mean);
+            break;
+        }
+    }
+    let mean_matched = first_round.unwrap_or_else(|| mean_loo(e, matched, tp));
+    let mean_kept = match last_round {
+        Some(m) => m,
+        // No round ran, so nothing was removed and the kept set is `matched`.
+        None if removed.is_empty() => mean_matched,
+        None => mean_loo(e, &s_set, tp),
+    };
+    (s_set, removed, mean_kept - mean_matched)
+}
+
 /// Leave-one-out reference correlation of fragment `f` against the
 /// predicted-intensity-weighted sum of the peak traces of every other fragment in `set`,
 /// `tp` points long (the shared kernel, `stats::loo_ref_corr`).
@@ -559,6 +591,18 @@ fn mean_loo(e: &Evidence, set: &[usize], tp: usize) -> f64 {
     } else {
         0.0
     }
+}
+
+/// [`mean_loo`] of a set from its members' `loo_corr` values, in set order: the same sum
+/// in the same order, divided by the same count. Only for sets of at least two members, all
+/// with a trace (the prune's sets are subsets of `matched`, which requires one).
+fn mean_of_loo(vals: &[f64]) -> f64 {
+    debug_assert!(vals.len() >= 2);
+    let mut s = 0.0;
+    for &v in vals {
+        s += v;
+    }
+    s / vals.len() as f64
 }
 
 /// Top eigenvalue and (normalized) eigenvector of a symmetric `m x m` matrix stored

@@ -286,23 +286,26 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     // Sum-normalized vectors.
     let on = normalize_sum(&o);
     let ln = normalize_sum(&l);
+    // The sqrt- and log-transformed vectors, each built once for every feature that reads it.
+    let (o_sqrt, l_sqrt) = (vsqrt(&o), vsqrt(&l));
+    let (o_log, l_log) = (vlog1p(&o), vlog1p(&l));
 
     // 1. spectrum_cosine_matched
     let f_cos_matched = fin(cosine(&om, &lm));
     // 2. spectrum_cosine_sqrt
-    let f_cos_sqrt = fin(cosine(&vsqrt(&o), &vsqrt(&l)));
+    let f_cos_sqrt = fin(cosine(&o_sqrt, &l_sqrt));
     // 3. spectrum_cosine_log
-    let f_cos_log = fin(cosine(&vlog1p(&o), &vlog1p(&l)));
+    let f_cos_log = fin(cosine(&o_log, &l_log));
     // 4. spectral_angle
     let f_sa = fin(spectral_angle(&o, &l));
     // 5. spectral_angle_sqrt
-    let f_sa_sqrt = fin(spectral_angle(&vsqrt(&o), &vsqrt(&l)));
+    let f_sa_sqrt = fin(spectral_angle(&o_sqrt, &l_sqrt));
     // 6. spectral_angle_matched
     let f_sa_matched = fin(spectral_angle(&om, &lm));
     // 7. pearson_intensity_matched
     let f_pear_matched = fin(pearson(&lm, &om));
     // 8. pearson_intensity_log
-    let f_pear_log = fin(pearson(&vlog1p(&l), &vlog1p(&o)));
+    let f_pear_log = fin(pearson(&l_log, &o_log));
     // 9. spearman_intensity
     let f_spearman = fin(pearson(&ranks(&o), &ranks(&l)));
     // 10. spearman_intensity_matched
@@ -330,8 +333,8 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let l1: f64 = abs_diff.iter().sum();
     let f_manhattan = fin(1.0 - 0.5 * l1);
     // 16. manhattan_sqrt: L1 distance of sqrt-then-renormalized vectors
-    let osn = normalize_sum(&vsqrt(&o));
-    let lsn = normalize_sum(&vsqrt(&l));
+    let osn = normalize_sum(&o_sqrt);
+    let lsn = normalize_sum(&l_sqrt);
     let f_manhattan_sqrt = {
         let mm = osn.len().min(lsn.len());
         fin((0..mm).map(|i| (osn[i] - lsn[i]).abs()).sum())
@@ -382,8 +385,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     };
     // 26. bray_curtis_sqrt (sqrt + max-normalized, min/max ratio)
     let f_bray_sqrt = {
-        let os = vsqrt(&o);
-        let ls = vsqrt(&l);
+        let (os, ls) = (&o_sqrt, &l_sqrt);
         let omax = os.iter().cloned().fold(0.0f64, f64::max);
         let lmax = ls.iter().cloned().fold(0.0f64, f64::max);
         if omax > 0.0 && lmax > 0.0 {
