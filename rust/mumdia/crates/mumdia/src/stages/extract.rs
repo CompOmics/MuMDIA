@@ -523,12 +523,23 @@ fn group_hits_by_candidate(
         *c = cum[b];
         cum[b] += 1;
     }
+    // Each cycle of the permutation is rotated once: the displaced hit is carried to its slot
+    // and the one it displaces picked up, one read and one write per hit where pairwise swaps
+    // took two of each. The same permutation, so the same order.
     for i in 0..n {
-        while cid[i] as usize != i {
-            let j = cid[i] as usize;
-            hits.swap(i, j);
-            cid.swap(i, j);
+        if cid[i] as usize == i {
+            continue;
         }
+        let mut carry = hits[i];
+        let mut j = cid[i] as usize;
+        while j != i {
+            std::mem::swap(&mut hits[j], &mut carry);
+            let next = cid[j] as usize;
+            cid[j] = j as u32;
+            j = next;
+        }
+        hits[i] = carry;
+        cid[i] = i as u32;
     }
     // `cum[c]` now holds the cumulative count through candidate `c`, so a candidate is
     // occupied exactly where that count grew.
