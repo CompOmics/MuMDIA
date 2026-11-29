@@ -101,6 +101,16 @@ native reader.
   `convert.tdf_im_gap_scans` (30) scans apart; a cluster of fewer than `convert.tdf_min_points`
   (1) raw points is dropped, so by default every cluster is kept. A peak is the cluster's summed intensity at its intensity-weighted
   m/z and 1/K0. The result does not depend on the input order.
+- **Single-ion centroids (opt-in).** Under `convert.tdf_single_ion = flagged` the MS2 clusters
+  below `tdf_min_points` (at 2, a single ion event) are not dropped but written to
+  three lists of their own in spectra_ms2 v4 (`single_ion_mz`, `single_ion_intensity`,
+  `single_ion_im`). `mz`, `intensity` and `im` stay what the default writes, so the seed and every
+  other reader see the default spectra; only extract merges the single-ion lists into its peaks,
+  and matches such a peak to a candidate only when its 1/K0 lies inside the candidate's
+  calibrated 1/K0 window (section 11, "Single-ion peaks at match time"). MS1 centroids are not
+  kept. Refused with an explicit `tdf_min_points` 1; under `"auto"` it acts when the search
+  resolves the floor to 2 and is inert when it resolves to 1 (section 11, "Single-ion peaks at
+  match time").
 - **Valley splits.** With `convert.tdf_mz_valley` above 0 a cluster is also cut at the valleys
   of its m/z profile, and with `convert.tdf_im_valley` above 0 each piece at the valleys of its
   mobility profile. One function (`valley_cuts`) serves both axes: the profile is smoothed with a
@@ -124,10 +134,10 @@ native reader.
   frames and one spectrum per slot for MS2 frames.
 
 The reader settings are provisional. `tdf_im_gap_scans` 30 rests on a peak census of one run and
-the seed plateau. `tdf_min_points` 1 (2 in 0.14.0 and 0.15.1) keeps every centroid, including
-those of a single ion event, which at low load is most of the real fragment signal; it is the
-default with the support gate kept, and with `extract.gate_support_min` 0 as well it is the
-low-input opt-in (section 11, "Low input"). The valley
+the seed plateau. `tdf_min_points` defaults to `"auto"`, which chooses 1 or 2 per search (below).
+1 keeps every centroid, including those of a single ion event, which at low load is most of the
+real fragment signal; with `extract.gate_support_min` 0 as well it is the low-input opt-in
+(section 11, "Low input"). 2 was the default in 0.14.0 and 0.15.1. The valley
 fractions stay at 0 until they are measured
 as one package with the seed's count-once matching on the six-run HYE set with three `nn_torch`
 seeds: on its own, the mobility split cut the seed anchors from 5,200 to 3,331. The smoothing
@@ -137,6 +147,65 @@ the fractions are 0.
 Reader scope: timsrust 0.4.2 classifies frames by `MsMsType` only. Synchro-PASEF, midiaPASEF and
 slice-PASEF, and older TDF compression, are untested. Only Ultra 2 E. coli and HYE runs have been
 searched end to end; a timsTOF Pro run has only been converted.
+
+### Automatic centroid floor
+
+`convert.tdf_min_points = "auto"` (also written `0`) is the default since 0.16.0. It chooses the
+floor per search: 1, which keeps single ion events, on low-load runs, where they are most of the fragment
+signal, and 2, which drops them, on high-load runs, where they mostly cost memory and wall. `run`
+and `run-experiment` decide before the configuration is hashed. They decode 256 MS2 frames of
+each diaPASEF run, spread evenly over the run and centroided with the run's settings
+(`tdf::load`, a few seconds per run), and take the share of the MS2 intensity that lies in
+single ion events (centroids of one raw point). When the median of that share over the runs is
+below 0.5, the floor is 2 for every run of the search; otherwise it is 1. An experiment gets one
+floor, because the median run decides rather than any single one, so a blank or a failed
+injection does not decide for the rest. The search space decides as well: an imported library of
+more than 100 M precursors (read from its parquet footer), or a library built from the FASTA with
+`digest.enzyme = "non_specific"`, gets 2 whatever the load. That is the immunopeptidomics case:
+non-specific libraries hold 309-379 M precursors against 14.7 M for the tryptic HYE library, and
+HLA-I runs can sit on the low-load side of the intensity share. On the synthetic HLA-I pool with a
+379 M-precursor library, 2 (0.13.0) gave 1,368 peptides per run at a 195 GB peak, while 1
+(0.16.0) raised the seed PSMs from 496k to 772k, cut the confident seed anchors of one run from
+203 to 0, and was stopped at 407 GB: in such a search space single ion events add noise faster
+than signal. The resolved value is what the configuration hashes and
+the spectra reports record, so a search that resolves to 1 is the default search byte for byte.
+The log names the measure, the threshold, the search-space reason when there is one, and the
+choice, and the manifest records them with every run's load under `tdf_min_points_auto`. A
+standalone `mumdia convert` decides on its one run's load alone, since it does not see the
+library. `mumdia peak-census` reports the load (`tdf_load`) and what `"auto"` would choose for the
+file (`tdf_min_points_auto`). Without 1/K0 the key resolves to 1, which nothing reads.
+
+The measure, on two runs per set (one for the entrapment run):
+
+| set | single-ion share of MS2 intensity | single-ion share of centroids | `"auto"` |
+|---|---:|---:|---:|
+| 200 pg HeLa, timsTOF Pro | 0.83-0.89 | 0.97-0.98 | 1 |
+| its blanks | 0.84-0.85 | 0.98 | 1 |
+| 1 ng HeLa/E. coli, timsTOF Pro 2 | 0.81-0.85 | 0.95 | 1 |
+| 250 pg HYE, 5-min Ultra | 0.80-0.81 | 0.92 | 1 |
+| single-cell HeLa, three plates (13, 52 and 71 cells) | 0.72-0.81 | 0.92-0.95 | 1 |
+| ProteoBench HYE | 0.39-0.41 | 0.82 | 2 |
+| 60-min A549/K562, timsTOF Pro | 0.31-0.32 | 0.79-0.81 | 2 |
+| E. coli entrapment, 15-min Ultra 2 | 0.35 | 0.79 | 2 |
+| 50 ng HYE, 5-min Ultra 2 | 0.24 | 0.73-0.74 | 2 |
+| synthetic HLA-I pool, 90-min Ultra (379 M-precursor library) | 0.15-0.16 | 0.73 | 2 |
+| HLA-I of A375, timsTOF SCP | 0.40 | 0.83 | 2 |
+| HLA-I of HeLa with and without Listeria, timsTOF SCP (309 M-precursor library) | 0.55-0.64 | 0.83-0.88 | 2, by the library |
+
+The intensity share separates the two groups more widely than the share of centroids, the MS2
+centroids per spectrum or the summed intensity per spectrum; the last two overlap between the
+250 pg Ultra runs and the HLA-I pool. The threshold sits closer to the bulk side because the
+two errors do not cost the same: 2 on a low-input run lost 18-74% of the precursors per run
+(section 11, "Low input"), 1 on a bulk run costs memory and wall. The single-cell plates resolve
+to 1, so `"auto"` does not address their memory.
+
+Measured against 1 everywhere (the 0.16.0 release candidates), fleet, precursors per run at
+`run_psm_q` 1%: the sets that resolve to 1 (200 pg, 1 ng, 250 pg, 13 single cells) are the same
+search, byte for byte where the two arms ran on the same CPU model. On the sets that resolve to 2:
+means of three NN seeds, ProteoBench HYE 98,462 against 95,167 (-3.3%, process-tree peak 78
+against 52 GB), 50 ng Ultra 2 45,597 against 44,936 (-1.4%, 238 against 187 GB), E. coli
+entrapment 16,303 against 16,335 real precursors at an FDP of 0.39-0.41% against 0.37-0.40%.
+Open: the HLA-I sets end to end, and a second entrapment acquisition.
 
 ### Artifacts and provenance
 
@@ -148,6 +217,7 @@ exact bytes.
 |---|---|
 | `spectra_ms1` | `im`: per-peak 1/K0 list, parallel to `mz` |
 | `spectra_ms2` | `window_im_lower`, `window_im_upper` (nullable f32, the slot's 1/K0 bounds); `im` per-peak list |
+| `spectra_ms2` v4 (`convert.tdf_single_ion = flagged` only) | v2 plus `single_ion_mz`, `single_ion_intensity`, `single_ion_im`: the centroids below `tdf_min_points`, m/z ascending |
 | `isolation_windows` | `im_lower`, `im_upper`: one row per slot, so slots that share an m/z range are separate rows. Provenance only; no stage reads them. |
 
 The spectra reports of a diaPASEF run add `params.reader = "timsrust"` and the seven
@@ -1041,6 +1111,62 @@ coli log2 A/B compressed from -1.19 to about -0.85 (expected -2); 200 pg HeLa pr
 -> 0.20 (0.10 on the shared precursors). The identification gain holds on the FDR checks above;
 gating the quantities of weak identifications is open work.
 
+### Single-ion peaks at match time (2026-11, opt-in)
+
+`convert.tdf_single_ion = flagged` keeps the MS2 centroids below `tdf_min_points` in lists of
+their own (spectra_ms2 v4, section 2), and extract matches such a peak to a candidate only when
+its 1/K0 lies inside the candidate's calibrated 1/K0 window (`RtWindows::admits_single_ion`),
+whatever `extract.im_gate` is, and never to a candidate without a window. The idea: a fragment of
+a real precursor shares its 1/K0, while single-ion noise is spread over the slot's mobility range.
+`extract.single_ion_im_scale` (default 1) narrows that window for these peaks only, to its central
+share. Every other reader sees the default spectra, so the seed, its anchors and the calibrations
+are those of `tdf_min_points` 2.
+
+Under `convert.tdf_min_points = "auto"` (the default, "Automatic centroid floor") flagged
+mode follows the floor the search resolves to. At 2 it acts as above. At 1 every single ion
+event is already in the spectra and nothing is below the floor, so `run` and `run-experiment`
+make it `drop` before the configuration is hashed and log an INFO line saying so; the search
+is then the same search without the key. A standalone `convert` does the same for its run.
+An explicit `tdf_min_points` 1 with `flagged` is refused at load.
+
+What it is not: a cure for the memory growth. The diaPASEF recipe sets `im_gate = fragments`, so
+under `tdf_min_points` 1 every single-ion peak was already matched inside the 1/K0 window; flagged
+mode changes the seed's input and the candidates without a window, not the matching. Measured with
+the sweep configuration (`admin/env/configs/tims_main.json`, the recipe without the library keys,
+imported PeptDeep/DeepLC/IM2Deep HYE library), one NN seed, engine 90cc1a9, on a shared host whose
+load stood at 2-2.5x its cores for most of the runs, so the wall times say little. Precursors per
+run at `run_psm_q` 1%, the decoy fraction of the accepted precursors, the summed compete pool of
+both passes and the process-tree peak:
+
+| arm | 200 pg HeLa, 6 runs: prec/run | decoys | pool | peak GB | 5-min 50 ng Ultra 2, 1 run: prec | decoys | pool | peak GB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A: default (`tdf_min_points` 2, support gate 0.845) | 1,854 | 0.15% | 30.0k | 11.1 | 30,873 | 0.99% | 5.84M | 10.9 |
+| A0: A with `gate_support_min` 0 | 2,347 | 0.18% | 59.3k | 9.6 | 32,106 | 1.00% | 12.28M | 18.5 |
+| B: `tdf_min_points` 1, `gate_support_min` 0 (0.15.0) | 7,713 | 0.98% | 2.85M | 10.2 | 32,029 | 1.00% | 14.41M | 20.9 |
+| C: `tdf_single_ion` flagged, `gate_support_min` 0 | 7,611 | 0.98% | 2.57M | 10.0 | 32,236 | 1.00% | 14.46M | 21.0 |
+| D: C with `single_ion_im_scale` 0.5 | 7,417 | 0.98% | 1.05M | 9.7 | 32,531 | 1.00% | 13.84M | 20.2 |
+| B2: `tdf_min_points` 1, support gate on | 5,351 | 0.97% | 218k | 10.2 | 30,200 | 1.00% | 7.59M | 15.4 |
+| E: `tdf_single_ion` flagged, support gate on | 5,202 | 0.89% | 186k | 9.6 | 30,355 | 0.99% | 7.67M | 15.5 |
+
+Read with one seed in mind:
+
+- At 200 pg flagged mode keeps the gain of `tdf_min_points` 1 (C 7,611 against B 7,713, -1.3%,
+  at the same decoy fraction), although its seed has the default's 462 confident peptides where B's
+  has 707. 98% of the MS2 centroids there are single ions (0.35M against 15M per run).
+- On the bulk run single-ion evidence adds nothing (C +0.4% and B -0.2% against A0); what moves the
+  count and the pool is the support gate (A0: +4.0% precursors at 2.1x the pool). The 5-min run
+  holds 180M single-ion centroids, and with the gate on they cost 1.7-2.2% (B2, E).
+- The pool, and with it the pooled rescore that ran the 0.15.0 sweep out of memory (128M PSMs for
+  18 such runs), grows mostly with the support gate: on the bulk run 2.1x from the gate (A0), a
+  further 1.18x from the single-ion peaks (C). At 200 pg the single-ion peaks dominate (A0 to C:
+  43x), but the pool is small there.
+- `single_ion_im_scale` 0.5 holds 41% of C's pool at 200 pg for -2.5% precursors (D); on the bulk
+  run it is +0.9% at 96% of C's pool, which one seed does not separate from C.
+- Flagged mode holds the merged scans in extract instead of the lent seed decode: on the bulk run
+  its largest process was 18.6 GB against B's 15.5 GB at the same tree peak.
+
+Not measured: entrapment, a second seed, the 1 ng and single-cell sets, a pooled bulk experiment.
+
 ## 12. Closed levers
 
 Measured and not kept. Commits are on the IM branch; seeds are `nn_torch` seeds on the E. coli
@@ -1205,6 +1331,11 @@ Measured on hippogriff (128 cores, 755 GB) on the six ProteoBench HYE diaPASEF r
 gradient, timsTOF SCP) at 120 threads, NN seed 0, with `MUMDIA_CACHE_DIR=off`, so both DeepLC
 calibrations of the first run start cold. Peaks are GNU `time` maximum RSS of the engine
 process unless named otherwise.
+
+Single-ion centroids (`tdf_min_points` 1 or `tdf_single_ion = flagged`) and the support gate set
+the size of the compete pool, which the pooled rescore pays for: on a 5-min 50 ng Ultra 2 run the
+gate off doubled it and the single-ion peaks added 18% on top (section 11, "Single-ion peaks at
+match time").
 
 ### Where it goes
 

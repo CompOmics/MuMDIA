@@ -9,7 +9,7 @@ pub(crate) mod ms1_denoise;
 mod tdf;
 pub(crate) mod tims_frames;
 pub(crate) use tdf::RawTdf;
-pub use tdf::TdfParams;
+pub use tdf::{auto_min_points, load as tdf_load, MinPointsAuto, TdfLoad, TdfParams};
 
 use std::io::SeekFrom;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -270,15 +270,16 @@ impl ConvertSchemas {
     /// The schemas a conversion writes: the v2 spectra and isolation windows when the
     /// source carries ion mobility, the v1 artifacts otherwise.
     pub fn for_source(has_im: bool) -> ConvertSchemas {
-        Self::for_conversion(has_im, false)
+        Self::for_conversion(has_im, false, false)
     }
 
     /// [`ConvertSchemas::for_source`], with spectra_ms2 v3 when the conversion recorded the
-    /// Q1 sweep of a scanning quadrupole (`q1`).
-    pub fn for_conversion(has_im: bool, q1: bool) -> ConvertSchemas {
+    /// Q1 sweep of a scanning quadrupole (`q1`), and v4 when the native diaPASEF reader kept
+    /// the single-ion centroids apart (`si`).
+    pub fn for_conversion(has_im: bool, q1: bool, si: bool) -> ConvertSchemas {
         ConvertSchemas {
             ms1: artifact::spectra_ms1(has_im),
-            ms2: artifact::spectra_ms2_q1(has_im, q1),
+            ms2: artifact::spectra_ms2_si(has_im, q1, si),
             isolation_windows: artifact::isolation_windows(has_im),
             ms2_to_ms1: artifact::MS2_TO_MS1,
         }
@@ -342,13 +343,18 @@ struct Ms2Chunk {
     /// The Q1 sweep of v3 ([`Q1Sweep`]), filled only while it is recorded.
     q1_cycle: Vec<u32>,
     q1_step: Vec<u32>,
+    /// `single_ion_mz`, `single_ion_intensity`, `single_ion_im` of v4, filled only under
+    /// `convert.tdf_single_ion = flagged`.
+    single: [Vec<Vec<f32>>; 3],
 }
 
 impl Ms2Chunk {
     /// The v1 columns, and for a source with ion mobility (`has_im`, fixed per run) the
     /// window 1/K0 bounds and the per-peak `im` list of v2, or under a recorded Q1 sweep
-    /// (`q1`, fixed per run) `q1_cycle` and `q1_step`, appended last (v3).
-    fn cols(&mut self, has_im: bool, q1: bool) -> Vec<Col> {
+    /// (`q1`, fixed per run) `q1_cycle` and `q1_step`, appended last (v3), or with the
+    /// single-ion centroids kept apart (`si`, fixed per run) their three lists, appended
+    /// last (v4).
+    fn cols(&mut self, has_im: bool, q1: bool, si: bool) -> Vec<Col> {
         let mut c = vec![
             Col::U32("scan_index".into(), std::mem::take(&mut self.idx)),
             Col::Str("id".into(), std::mem::take(&mut self.id)),
@@ -387,6 +393,11 @@ impl Ms2Chunk {
                 "q1_step".into(),
                 std::mem::take(&mut self.q1_step),
             ));
+        }
+        if si {
+            for (name, v) in crate::spectra::SINGLE_ION_COLS.iter().zip(&mut self.single) {
+                c.push(Col::LargeListF32((*name).into(), std::mem::take(v)));
+            }
         }
         c
     }
@@ -516,6 +527,9 @@ struct Ms2Row {
     pz: Option<i32>,
     /// Per-peak 1/K0 and the window's 1/K0 bounds; `None` for a 3D source.
     im: Option<Vec<f32>>,
+    /// `[mz, intensity, im]` of the centroids below `convert.tdf_min_points`, under
+    /// `convert.tdf_single_ion = flagged` only.
+    single: Option<[Vec<f32>; 3]>,
     im_lo: Option<f32>,
     im_hi: Option<f32>,
     /// The isolation window target of a spectrum that named one and no offsets, read
@@ -636,6 +650,7 @@ fn decode_one<S: SpectrumLike>(
                 pmz,
                 pz,
                 im: None,
+                single: None,
                 im_lo: None,
                 im_hi: None,
                 target_only,
@@ -974,6 +989,9 @@ struct Fold {
     /// The Q1 sweep of spectra_ms2 v3, recorded when the first MS2 spectrum was widened by
     /// `convert.isolation_half_width`.
     q1: Q1Sweep,
+    /// The single-ion lists of spectra_ms2 v4 are written (`convert.tdf_single_ion =
+    /// flagged` on a source with ion mobility); fixes the column set like `has_im`.
+    single_ion: bool,
 }
 
 impl Fold {
@@ -1001,7 +1019,14 @@ impl Fold {
             target_only: TargetOnly::default(),
             source: String::new(),
             q1: Q1Sweep::default(),
+            single_ion: false,
         }
+    }
+
+    /// Write the single-ion lists of spectra_ms2 v4; only a source with ion mobility has them.
+    fn with_single_ion(mut self, on: bool) -> Self {
+        self.single_ion = on && self.has_im;
+        self
     }
 
     /// The input path the refusal of a target-only file names.
@@ -1051,6 +1076,7 @@ impl Fold {
                     pmz,
                     pz,
                     im,
+                    single,
                     im_lo,
                     im_hi,
                     target_only,
@@ -1102,6 +1128,11 @@ impl Fold {
                     self.ms2.im_hi.push(im_hi);
                     self.ms2.im.push(im.unwrap_or_default());
                 }
+                if self.single_ion {
+                    for (col, v) in self.ms2.single.iter_mut().zip(single.unwrap_or_default()) {
+                        col.push(v);
+                    }
+                }
                 // The Q1 sweep (v3), on a source without 1/K0 whose first MS2 spectrum the
                 // half-width widened.
                 if !self.has_im && self.q1.decide(widened) {
@@ -1113,8 +1144,11 @@ impl Fold {
                 self.map_ms1
                     .push(self.last_ms1_index.map(|x| x as i32).unwrap_or(-1));
                 if self.ms2.idx.len() >= SPECTRA_CHUNK {
-                    self.ms2_w
-                        .write_cols(self.ms2.cols(self.has_im, self.q1.on()))?;
+                    self.ms2_w.write_cols(self.ms2.cols(
+                        self.has_im,
+                        self.q1.on(),
+                        self.single_ion,
+                    ))?;
                 }
             }
             Decoded::Other => {}
@@ -1671,12 +1705,37 @@ fn drive_mzml(
 /// `force_threads` exists so a test can run the same input down both decode paths
 /// and diff the artifacts, without an environment variable that every other test
 /// in the process would see.
-fn run_inner(p: ConvertParams, force_threads: Option<usize>) -> Result<ConvertOutputs> {
+fn run_inner(mut p: ConvertParams, force_threads: Option<usize>) -> Result<ConvertOutputs> {
     let t0 = Instant::now();
     std::fs::create_dir_all(p.out_dir).ok();
     // A diaPASEF `.d` is read natively and keeps its ion mobility; the routing decision is
     // the one `raw::ensure_mzml` made when it passed the path through unconverted.
     let native_tdf = crate::instrument::input_has_im(p.mzml);
+    // `convert.tdf_min_points = "auto"` reaches this stage only from a standalone `convert`
+    // (`run` and `run-experiment` resolve it first): decided on this run alone.
+    let mut min_points_auto = None;
+    if native_tdf && p.tdf.min_points == mumdia_core::config::TDF_MIN_POINTS_AUTO {
+        let l = tdf::load(p.mzml, &p.tdf)?;
+        // shortcut: a standalone convert does not see the library, so its load alone decides;
+        // `run` and `run-experiment` add the search space.
+        let d = tdf::auto_min_points(&[l], None);
+        info!(
+            single_ion_intensity_share = d.measure,
+            threshold = d.threshold,
+            min_points = d.min_points,
+            "convert: convert.tdf_min_points = \"auto\""
+        );
+        p.tdf.min_points = d.min_points;
+        if d.min_points == 1 && p.tdf.single_ion {
+            // As `set_resolved_min_points`: nothing is below a floor of 1.
+            p.tdf.single_ion = false;
+            info!(
+                "convert: convert.tdf_single_ion = flagged is inert: convert.tdf_min_points = \
+                 \"auto\" is 1, which keeps every single ion event in the spectra"
+            );
+        }
+        min_points_auto = Some(tdf_min_points_record(&d, &[(p.mzml.to_string(), l)]));
+    }
     // A Thermo `.raw` reaches this stage only under `convert.thermo_native`: otherwise
     // `raw::ensure_mzml` converted it to mzML first.
     let native_thermo = !native_tdf && crate::raw::detect(p.mzml) == crate::raw::Vendor::Thermo;
@@ -1759,7 +1818,9 @@ fn run_inner(p: ConvertParams, force_threads: Option<usize>) -> Result<ConvertOu
     // not a reason to refuse a run, and a spectrum with no retention time cannot be placed
     // in a chromatogram. The "no MS2 spectra" bail below is the backstop for a file whose
     // retention times are ALL unusable.
-    let mut fold = Fold::new(&ms1_path, &ms2_path, native_tdf).with_source(p.mzml);
+    let mut fold = Fold::new(&ms1_path, &ms2_path, native_tdf)
+        .with_source(p.mzml)
+        .with_single_ion(p.tdf.single_ion);
 
     let read = match source {
         Source::Mzml(reader) => drive_mzml(*reader, declared, &p, force_threads, &mut fold)?,
@@ -1792,6 +1853,7 @@ fn run_inner(p: ConvertParams, force_threads: Option<usize>) -> Result<ConvertOu
         first_bad_rt,
         target_only,
         q1,
+        single_ion,
         ..
     } = fold;
     // Target-only spectra (`Isolation::TargetOnly`) in a file shorter than the sample, or
@@ -1813,7 +1875,7 @@ fn run_inner(p: ConvertParams, force_threads: Option<usize>) -> Result<ConvertOu
         );
     }
     ms1_w.write_cols(ms1.cols(native_tdf))?;
-    ms2_w.write_cols(ms2.cols(native_tdf, q1.on()))?;
+    ms2_w.write_cols(ms2.cols(native_tdf, q1.on(), single_ion))?;
 
     // A short read means the file ended before the index said it would. `--max-spectra`
     // truncates deliberately, so it is excluded.
@@ -1906,7 +1968,7 @@ fn run_inner(p: ConvertParams, force_threads: Option<usize>) -> Result<ConvertOu
 
     let elapsed = t0.elapsed().as_millis();
     let n_iw = iw_written.rows;
-    let schemas = ConvertSchemas::for_conversion(native_tdf, q1.on());
+    let schemas = ConvertSchemas::for_conversion(native_tdf, q1.on(), single_ion);
     let mut params = json!({
         "mzml": p.mzml,
         "max_spectra": p.max_spectra,
@@ -1948,6 +2010,9 @@ fn run_inner(p: ConvertParams, force_threads: Option<usize>) -> Result<ConvertOu
         if let serde_json::Value::Object(tdf) = p.tdf.report_params() {
             obj.extend(tdf);
         }
+        if let Some(a) = min_points_auto {
+            obj.insert("tdf_min_points_auto".into(), a);
+        }
     }
     let mut hashes = write_reports(
         vec![
@@ -1985,6 +2050,126 @@ fn run_inner(p: ConvertParams, force_threads: Option<usize>) -> Result<ConvertOu
         },
         schemas,
     })
+}
+
+/// The manifest record of `convert.tdf_min_points = "auto"`: the decision, and every run's
+/// load in input order.
+pub fn tdf_min_points_record(d: &MinPointsAuto, runs: &[(String, TdfLoad)]) -> serde_json::Value {
+    json!({
+        "min_points": d.min_points,
+        "measure": "median single_ion_intensity_share",
+        "value": d.measure,
+        "threshold": d.threshold,
+        "large_search_space": d.large_search_space,
+        "runs": runs
+            .iter()
+            .map(|(path, l)| {
+                let mut v = l.report();
+                v["input"] = json!(path);
+                v
+            })
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Why the search space alone makes `convert.tdf_min_points = "auto"` choose 2, if it does:
+/// an imported library of more than `tdf::AUTO_LIBRARY_PRECURSORS` (100 M) precursors (read from its
+/// parquet footer), or a library built from the FASTA with a non-specific digest.
+fn large_search_space(
+    cfg: &mumdia_core::config::Config,
+    lib_precursors: Option<&str>,
+) -> Result<Option<String>> {
+    Ok(match lib_precursors {
+        Some(lib) => {
+            let n = mumdia_io::table::nrows(lib)?;
+            (n > tdf::AUTO_LIBRARY_PRECURSORS).then(|| {
+                format!(
+                    "the library holds {n} precursors, more than {}",
+                    tdf::AUTO_LIBRARY_PRECURSORS
+                )
+            })
+        }
+        None => (cfg.digest.enzyme == mumdia_core::config::Enzyme::NonSpecific)
+            .then(|| "the library is a non-specific digest".to_string()),
+    })
+}
+
+/// Resolve `convert.tdf_min_points = "auto"` for a search of `paths` (`run`,
+/// `run-experiment`), before the configuration is hashed: one value for every run, from the
+/// MS2 load of its diaPASEF runs and the size of the search space
+/// (`tdf::auto_min_points`, `large_search_space`; `lib_precursors` is the imported
+/// library, `None` for a FASTA search), logged with the measure, the threshold and the
+/// choice. Returns the manifest record, or `None` when the key is not
+/// `"auto"` or no input is a diaPASEF run. Without a diaPASEF input the key resolves to 1,
+/// which no other reader reads and the canonical configuration omits, so such a search
+/// hashes, runs and records its manifest as without the key.
+pub fn resolve_tdf_min_points(
+    cfg: &mut mumdia_core::config::Config,
+    paths: &[String],
+    lib_precursors: Option<&str>,
+    caller: &str,
+) -> Result<Option<serde_json::Value>> {
+    use rayon::prelude::*;
+    if cfg.convert.tdf_min_points != mumdia_core::config::TDF_MIN_POINTS_AUTO {
+        return Ok(None);
+    }
+    let p = TdfParams::from_config(&cfg.convert);
+    let runs: Vec<(String, TdfLoad)> = paths
+        .par_iter()
+        .filter(|x| crate::instrument::input_has_im(x))
+        .map(|x| Ok((x.clone(), tdf::load(x, &p)?)))
+        .collect::<Result<_>>()?;
+    for (path, l) in &runs {
+        info!(
+            input = %path,
+            single_ion_share = l.single_ion_share(),
+            single_ion_intensity_share = l.single_ion_intensity_share(),
+            multi_point_per_spectrum = l.multi_point_per_spectrum(),
+            sampled_frames = l.sampled_frames,
+            "{caller}: MS2 load of a diaPASEF run (convert.tdf_min_points = \"auto\")"
+        );
+    }
+    if runs.is_empty() {
+        // The default: a search without diaPASEF input keeps its manifest byte for byte.
+        set_resolved_min_points(cfg, 1, caller);
+        return Ok(None);
+    }
+    let loads: Vec<TdfLoad> = runs.iter().map(|r| r.1).collect();
+    let d = tdf::auto_min_points(&loads, large_search_space(cfg, lib_precursors)?);
+    set_resolved_min_points(cfg, d.min_points, caller);
+    let why = match (&d.large_search_space, d.min_points) {
+        (Some(why), _) => format!(
+            "{why}, a search space in which single ion events add noise faster than \
+             signal: they are dropped"
+        ),
+        (None, 2) => "high load: single ion events are dropped, for memory and wall".into(),
+        _ => "low load: single ion events are kept, they carry much of the fragment signal".into(),
+    };
+    info!(
+        "{caller}: convert.tdf_min_points = \"auto\" is {} for all {} diaPASEF runs: the \
+         median share of MS2 intensity in single ion events is {:.3} (threshold {}); {why} \
+         (docs/35_diapasef.md, \"Automatic centroid floor\")",
+        d.min_points,
+        runs.len(),
+        d.measure,
+        d.threshold,
+    );
+    Ok(Some(tdf_min_points_record(&d, &runs)))
+}
+
+/// Store the floor `"auto"` resolved to. At 1 every single ion event is kept in the spectra,
+/// so `convert.tdf_single_ion = flagged` has nothing below the floor to keep apart: it is
+/// made `drop`, which then hashes and runs as the same search without it.
+fn set_resolved_min_points(cfg: &mut mumdia_core::config::Config, n: u32, caller: &str) {
+    cfg.convert.tdf_min_points = n;
+    if n == 1 && !cfg.convert.tdf_single_ion.is_drop() {
+        cfg.convert.tdf_single_ion = mumdia_core::config::TdfSingleIon::Drop;
+        info!(
+            "{caller}: convert.tdf_single_ion = flagged is inert: convert.tdf_min_points = \
+             \"auto\" is 1, which keeps every single ion event in the spectra, so nothing is \
+             below the floor to keep apart"
+        );
+    }
 }
 
 /// Peaks per MS2 spectrum, and the MS1 spectrum count, of a timsTOF diaPASEF `.d` after
@@ -2038,6 +2223,46 @@ fn write_reports(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// `convert.tdf_single_ion = flagged` under `tdf_min_points = "auto"`: accepted, inert
+    /// (made `drop`, the default's hash) when the search resolves the floor to 1, active when it
+    /// resolves to 2; an explicit 1 stays refused.
+    #[test]
+    fn flagged_single_ion_follows_the_auto_floor() {
+        use mumdia_core::config::Config;
+        let flagged = Config::from_json(r#"{"convert":{"tdf_single_ion":"flagged"}}"#).unwrap();
+        assert_eq!(
+            flagged.convert.tdf_min_points,
+            mumdia_core::config::TDF_MIN_POINTS_AUTO
+        );
+        // No diaPASEF input: "auto" is 1.
+        let mut one = flagged.clone();
+        assert!(resolve_tdf_min_points(&mut one, &[], None, "test")
+            .unwrap()
+            .is_none());
+        assert_eq!(one.convert.tdf_min_points, 1);
+        assert!(one.convert.tdf_single_ion.is_drop());
+        assert!(!TdfParams::from_config(&one.convert).single_ion);
+        assert_eq!(one.canonical_json(), Config::default().canonical_json());
+        one.validate().unwrap();
+        // A floor of 2 leaves it on.
+        let mut two = flagged.clone();
+        set_resolved_min_points(&mut two, 2, "test");
+        assert!(!two.convert.tdf_single_ion.is_drop());
+        assert!(TdfParams::from_config(&two.convert).single_ion);
+        assert!(two
+            .canonical_json()
+            .contains(r#""tdf_single_ion":"flagged""#));
+        two.validate().unwrap();
+        // Without the key, resolving to 1 or 2 never turns it on.
+        let mut plain = Config::default();
+        set_resolved_min_points(&mut plain, 1, "test");
+        assert!(plain.convert.tdf_single_ion.is_drop());
+        assert!(Config::from_json(
+            r#"{"convert":{"tdf_min_points":1,"tdf_single_ion":"flagged"}}"#
+        )
+        .is_err());
+    }
 
     /// Base64, written out rather than pulled in as a dependency: the tests need
     /// a few hundred bytes of it and `mumdia` has no base64 crate.
@@ -2840,6 +3065,7 @@ mod tests {
                 pmz: Some(512.5),
                 pz: None,
                 im: Some(vec![lo, hi]),
+                single: None,
                 im_lo: Some(lo),
                 im_hi: Some(hi),
                 target_only: None,
@@ -2861,7 +3087,7 @@ mod tests {
             ..
         } = fold;
         ms1_w.write_cols(ms1.cols(true)).unwrap();
-        ms2_w.write_cols(ms2.cols(true, false)).unwrap();
+        ms2_w.write_cols(ms2.cols(true, false, false)).unwrap();
         ms1_w.close().unwrap();
         ms2_w.close().unwrap();
         let cols = mumdia_io::table::column_names(m2).unwrap();
@@ -2883,6 +3109,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// spectra_ms2 v4 (`convert.tdf_single_ion = flagged`): the single-ion centroids go to
+    /// their own three lists, which `load_ms2` does not read (it returns the v2 spectra) and
+    /// extract's `load_ms2_with` merges into the peaks in m/z order with a flag. A 3D source
+    /// never writes them.
+    #[test]
+    fn single_ion_centroids_round_trip_through_their_own_lists() {
+        let d = tmpdir("single_ion");
+        let (m1, m2) = (d.join("ms1.parquet"), d.join("ms2.parquet"));
+        let (m1, m2) = (m1.to_str().unwrap(), m2.to_str().unwrap());
+        let mut fold = Fold::new(m1, m2, true).with_single_ion(true);
+        assert!(!Fold::new(m1, m2, false).with_single_ion(true).single_ion);
+        let row = |single: Option<[Vec<f32>; 3]>| Ms2Row {
+            rt_s: 10.0,
+            id: "frame=2 slot=0".into(),
+            mz: vec![300.0, 400.0],
+            inten: vec![1.0, 2.0],
+            nonfinite_peaks: 0,
+            wt: 512.5,
+            wl: 500.0,
+            wu: 525.0,
+            pmz: Some(512.5),
+            pz: None,
+            im: Some(vec![0.7, 0.8]),
+            single,
+            im_lo: Some(0.6),
+            im_hi: Some(1.0),
+            target_only: None,
+            widened: false,
+        };
+        let single = [
+            vec![250.0, 350.0, 450.0],
+            vec![5.0, 6.0, 7.0],
+            vec![0.9, 0.95, 0.65],
+        ];
+        fold.absorb(0, Decoded::Ms2(Box::new(row(Some(single)))))
+            .unwrap();
+        fold.absorb(1, Decoded::Ms2(Box::new(row(None)))).unwrap();
+        let Fold {
+            mut ms1_w,
+            mut ms2_w,
+            mut ms1,
+            mut ms2,
+            ..
+        } = fold;
+        ms1_w.write_cols(ms1.cols(true)).unwrap();
+        ms2_w.write_cols(ms2.cols(true, false, true)).unwrap();
+        ms1_w.close().unwrap();
+        ms2_w.close().unwrap();
+        assert_eq!(
+            ConvertSchemas::for_conversion(true, false, true).ms2,
+            ("spectra_ms2", 4)
+        );
+        assert!(crate::spectra::has_single_ion(m2));
+        let plain = crate::spectra::load_ms2(m2).unwrap();
+        assert!(plain
+            .iter()
+            .all(|s| s.peaks.len() == 2 && s.single_ion.is_none()));
+        let merged = crate::spectra::load_ms2_with(m2, true).unwrap();
+        let s = &merged[0];
+        let mz: Vec<f32> = s.peaks.iter().map(|p| p.mz).collect();
+        assert_eq!(mz, vec![250.0, 300.0, 350.0, 400.0, 450.0]);
+        assert_eq!(s.im.as_deref(), Some(&[0.9, 0.7, 0.95, 0.8, 0.65][..]));
+        assert_eq!(
+            s.single_ion.as_deref(),
+            Some(&[true, false, true, false, true][..])
+        );
+        assert_eq!(s.peaks[4].intensity, 7.0);
+        // A spectrum without single-ion centroids is its v2 self, flagged nowhere.
+        assert_eq!(merged[1].peaks.len(), 2);
+        assert_eq!(merged[1].single_ion.as_deref(), Some(&[false, false][..]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A non-finite 1/K0 window bound cannot key a window, so it is refused.
     #[test]
     fn a_non_finite_window_mobility_is_refused() {
@@ -2901,6 +3200,7 @@ mod tests {
             pmz: None,
             pz: None,
             im: Some(vec![0.7]),
+            single: None,
             im_lo: Some(f32::NAN),
             im_hi: Some(1.0),
             target_only: None,
