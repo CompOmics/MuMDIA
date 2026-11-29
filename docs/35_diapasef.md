@@ -192,9 +192,9 @@ to 1, so `"auto"` does not address their memory.
 Measured against 1 everywhere (the 0.16.0 release candidates), fleet, precursors per run at
 `run_psm_q` 1%: the sets that resolve to 1 (200 pg, 1 ng, 250 pg, 13 single cells) are the same
 search, byte for byte where the two arms ran on the same CPU model. On the sets that resolve to 2:
-ProteoBench HYE 98,502 against 95,063 (two NN seeds each, -3.5%, process-tree peak 78 against
-52 GB), 50 ng Ultra 2 45,877 against 44,805 (one seed, -2.3%, 238 against 187 GB), E. coli
-entrapment 16,303 against 16,335 real precursors at an FDP of 0.40% against 0.38% (three seeds).
+means of three NN seeds, ProteoBench HYE 98,462 against 95,167 (-3.3%, process-tree peak 78
+against 52 GB), 50 ng Ultra 2 45,597 against 44,936 (-1.4%, 238 against 187 GB), E. coli
+entrapment 16,303 against 16,335 real precursors at an FDP of 0.39-0.41% against 0.37-0.40%.
 Open: the HLA-I sets end to end, and a second entrapment acquisition.
 
 ### Artifacts and provenance

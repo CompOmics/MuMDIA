@@ -380,13 +380,14 @@ than a number. Both are recorded in every run's `manifest.json`.
   low-load runs and drops them (2) on high-load runs and in a search space of more than 100 M
   library precursors or a non-specific digest; the support gate stays on. `"auto"` against 1
   everywhere, fleet, precursors per run at `run_psm_q` 1%: the sets that resolve to 1 (200 pg,
-  1 ng, 250 pg, 13 single cells) are the same search; ProteoBench diaPASEF HYE 98,502 against
-  95,063 (two NN seeds, -3.5%, process-tree peak 78 against 52 GB), 50 ng 5-min Ultra 2 45,877
-  against 44,805 (one seed, -2.3%, 238 against 187 GB), E. coli Ultra 2 entrapment 16,303
-  against 16,335 real precursors at an FDP of 0.40% against 0.38% (three seeds). On a synthetic
+  1 ng, 250 pg, 13 single cells) are the same search; means of three NN seeds, ProteoBench diaPASEF HYE
+  98,462 against 95,167 (-3.3%, process-tree peak 78 against 52 GB), 50 ng 5-min Ultra 2 45,597
+  against 44,936 (-1.4%, 238 against 187 GB), E. coli Ultra 2 entrapment 16,303 against 16,335
+  real precursors at an FDP of 0.39-0.41% against 0.37-0.40%. On a synthetic
   HLA-I pool with a 379 M-precursor library, 1 cut one run's confident seed anchors from 203 to
-  0 and was stopped at 407 GB; 0.13.0 (2) found 1,368 peptides per run at 195 GB; the HLA-I
-  sets under `"auto"` are not yet measured end to end. 1 and 2, each on every run: fleet, 0.15.1
+  0 and was stopped at 407 GB; 0.13.0 (2) found 1,368 peptides per run at 195 GB. Under `"auto"`
+  (2) that run still has 0 anchors at the seed's 1% cut: one extra high-scoring decoy moves its q
+  floor from 0.0099 to 0.0139 (#398); end to end it is not yet measured. 1 and 2, each on every run: fleet, 0.15.1
   engine with configuration patches, precursors per run at `run_psm_q` 1%, mean of three NN
   seeds (spread at most 1%), process-tree peak, 0.15.1 (2) against 1 against 0.15.0 (1, gate
   off as well): 200 pg HeLa on a timsTOF Pro 1,847 / 5,418 / 7,744 (11 / 10 / 10 GB),
