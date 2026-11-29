@@ -31,7 +31,9 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{ColumnPath, SchemaDescriptor};
 
 use crate::codec::{codec_pool, ColumnEncoder};
-pub use crate::publish::{publish_byte_copy, publish_copy_of, AtomicPath, FileCopy};
+pub use crate::publish::{
+    publish_byte_copy, publish_byte_copy_hashed, publish_copy_of, AtomicPath, FileCopy,
+};
 pub use crate::report::Written;
 
 /// The codec every artifact is written with. Snappy by default, which is what released

@@ -134,6 +134,40 @@ pub fn publish_byte_copy(src: &str, out: &str) -> Result<()> {
     publish_copy_of_with(src, out, false).map(|_| ())
 }
 
+/// [`publish_byte_copy`] that also returns the blake3 hex digest of the bytes it copied,
+/// hashed on the way rather than by reading `out` back ([`crate::hash::blake3_file`]),
+/// which on a stored library was a second pass over several GB.
+pub fn publish_byte_copy_hashed(src: &str, out: &str) -> Result<String> {
+    use std::io::{Read, Write};
+    let target = AtomicPath::new(out)?;
+    let tmp = target.tmp().to_path_buf();
+    // As in `publish_copy_of_with`: never write through a leftover temp name.
+    let _ = std::fs::remove_file(&tmp);
+    let copy = || -> std::io::Result<String> {
+        let mut from = std::fs::File::open(src)?;
+        let mut to = std::fs::File::create(&tmp)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = match from.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            hasher.update(&buf[..n]);
+            to.write_all(&buf[..n])?;
+        }
+        to.flush()?;
+        // `std::fs::copy` carries the permission bits over; so does this copy.
+        to.set_permissions(from.metadata()?.permissions())?;
+        Ok(hasher.finalize().to_hex().to_string())
+    };
+    let digest = copy().with_context(|| format!("copying {src} -> {}", tmp.display()))?;
+    target.publish()?;
+    Ok(digest)
+}
+
 fn publish_copy_of_with(src: &str, out: &str, allow_link: bool) -> Result<FileCopy> {
     let target = AtomicPath::new(out)?;
     let tmp = target.tmp().to_path_buf();
@@ -168,6 +202,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_hashed_byte_copy_returns_the_digest_of_the_file_it_published() {
+        let d = dir("hashed_copy");
+        // Empty, under one buffer, and several buffers with a partial last one.
+        for (i, n) in [0usize, 17, (3 << 20) + 12_345].into_iter().enumerate() {
+            let src = d.join(format!("src{i}")).to_str().unwrap().to_string();
+            let out = d.join(format!("out{i}")).to_str().unwrap().to_string();
+            let bytes: Vec<u8> = (0..n).map(|k| (k * 31 % 251) as u8).collect();
+            std::fs::write(&src, &bytes).unwrap();
+            std::fs::write(&out, b"previous").unwrap();
+            let digest = publish_byte_copy_hashed(&src, &out).unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), bytes);
+            assert_eq!(digest, crate::hash::blake3_file(&out).unwrap());
+        }
+        // A missing source leaves the destination as it was.
+        let out = d.join("out0").to_str().unwrap().to_string();
+        let missing = d.join("missing").to_str().unwrap().to_string();
+        assert!(publish_byte_copy_hashed(&missing, &out).is_err());
+        assert!(std::fs::read(&out).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
