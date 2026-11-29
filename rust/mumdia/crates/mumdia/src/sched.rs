@@ -489,6 +489,22 @@ pub fn chains_that_fit(peak: u64, resident: u64, available: u64) -> usize {
     ((room / peak as f64).floor() as usize).max(1)
 }
 
+/// How much larger than a measured step a whole chain may peak before a plan sized on that
+/// step stops fitting: the margin [`fits_unmeasured_part`] demands.
+pub const UNMEASURED_MARGIN: u64 = 2;
+
+/// Whether `plan`, sized on a step that left part of a chain out (the RT bootstrap search,
+/// which does not retrace), still fits if a whole chain peaks at [`UNMEASURED_MARGIN`] times
+/// that step. When it does, the part left out would have to more than double the peak to
+/// lower the plan, and measuring a whole chain alone would only cost time.
+pub fn fits_unmeasured_part(plan: RunConcurrency, m: MemoryReading) -> bool {
+    chains_that_fit(
+        m.peak.saturating_mul(UNMEASURED_MARGIN),
+        m.resident,
+        m.available,
+    ) >= plan.par
+}
+
 /// The start of a step whose peak memory sizes what runs after it.
 ///
 /// On Linux, opening a window resets the process's resident high-water mark to what it
@@ -863,6 +879,27 @@ mod tests {
             Some(2048 * 1024)
         );
         assert_eq!(kib_field("VmRSS: 1 kB\n", "VmHWM:"), None);
+    }
+
+    #[test]
+    fn a_plan_fits_the_unmeasured_part_only_with_room_for_twice_the_peak() {
+        const G: u64 = 1 << 30;
+        let m = |peak| MemoryReading {
+            peak: peak * G,
+            resident: 2 * G,
+            available: 98 * G,
+            cgroup_limited: false,
+        };
+        let plan = |par| RunConcurrency {
+            par,
+            pool_threads: Some(16),
+        };
+        // 0.7 x 100 GB room: a 10 GB step fits 7 chains, 3 at twice its peak.
+        assert!(fits_unmeasured_part(plan(3), m(10)));
+        assert!(!fits_unmeasured_part(plan(4), m(10)));
+        // A step that only just fits once leaves no room for anything it left out.
+        assert!(!fits_unmeasured_part(plan(2), m(40)));
+        assert!(fits_unmeasured_part(plan(1), m(40)));
     }
 
     #[test]
