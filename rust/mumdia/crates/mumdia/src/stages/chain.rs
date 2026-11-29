@@ -365,10 +365,8 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
 
     // The anchor cut every anchor consumer uses: `q_train`, relaxed through
     // `anchor_q_ladder` on a seed short of anchors (`rt_im_train::plan_anchors`).
-    let rt_cfg = rt_im_train::with_anchor_cut(
-        &cfg.rt_im_train,
-        &rt_im_train::plan_anchors(seed, &cfg.rt_im_train)?,
-    );
+    let plan = rt_im_train::plan_anchors(seed, &cfg.rt_im_train)?;
+    let rt_cfg = rt_im_train::with_anchor_cut(&cfg.rt_im_train, &plan);
     let windows = d("run_windows.parquet");
     info!(stage = %"rt-im-train", "run: stage start");
     // In memory as well as on disk: extract reads the same library, so it takes the fitted
@@ -384,7 +382,9 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
         cfg: &rt_cfg,
         config_hash: ch,
         im_window_floor: extras.im_window_floor,
-        im_anchor_q: Some(cfg.search_seed.fdr_seed),
+        // The seed's cut, or under `relax_im_mass_anchors` the relaxed anchor cut
+        // (`rt_im_train::im_anchor_q`).
+        im_anchor_q: rt_im_train::im_anchor_q(&cfg.rt_im_train, &plan, cfg.search_seed.fdr_seed),
     })?;
     keep(
         &mut manifest,

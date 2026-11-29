@@ -1401,6 +1401,7 @@ fn search_seed_from_a_shared_scan_buffer_is_byte_identical_and_read_only() {
         let out = tmp(&format!("seed_{tag}.parquet"));
         let rows = stages::search_seed::run(stages::search_seed::SearchSeedParams {
             observed_im_q: None,
+            anchor_ladder: None,
             precursor_span: None,
             fragment_offset: None,
             ms2_scans: shared,
@@ -1449,6 +1450,7 @@ fn search_seed_from_a_shared_scan_buffer_is_byte_identical_and_read_only() {
     let out = tmp("seed_uncapped.parquet");
     stages::search_seed::run(stages::search_seed::SearchSeedParams {
         observed_im_q: None,
+        anchor_ladder: None,
         precursor_span: None,
         fragment_offset: None,
         ms2_scans: None,
@@ -1543,6 +1545,7 @@ fn the_seed_records_observed_im_for_every_psm_up_to_the_sizing_cut_only_when_ask
         let out = tmp(&format!("seed_obsq_{tag}.parquet"));
         stages::search_seed::run(stages::search_seed::SearchSeedParams {
             observed_im_q: obs_q,
+            anchor_ladder: None,
             precursor_span: None,
             fragment_offset: None,
             ms2_scans: None,
@@ -1588,6 +1591,78 @@ fn the_seed_records_observed_im_for_every_psm_up_to_the_sizing_cut_only_when_ask
     );
 }
 
+/// `rt_im_train.relax_im_mass_anchors` (`SearchSeedParams::anchor_ladder`): on spectra with
+/// 1/K0, a seed whose retention-time anchor cut relaxes takes its mass calibrants and the
+/// anchors' observed 1/K0 at the relaxed cut, and says so in its masscal.json; on 3D spectra
+/// the same configuration writes the seed byte for byte as without it.
+#[test]
+fn the_seed_relaxes_its_mass_calibrants_with_the_anchor_cut_on_1k0_spectra_only() {
+    let (prec, frag) = craft_library_decoy_mz([200.1, 400.3, 450.9], "_relax");
+    let mut cfg = Config::default();
+    cfg.search_seed.min_matched_peaks = 2;
+    // Nothing is confident at the seed's own cut.
+    cfg.search_seed.fdr_seed = 0.0;
+    // One target base peptide never reaches `min_seed_for_calibration`, so the anchor cut
+    // relaxes to the last rung; the rung lies above the fixture's target q of 1.
+    let rt = mumdia_core::config::RtImTrainConfig {
+        anchor_q_ladder: vec![1.5],
+        ..Default::default()
+    };
+    let seed = |ms2: &str, ladder: bool, tag: &str| {
+        let out = tmp(&format!("seed_relax_{tag}.parquet"));
+        stages::search_seed::run(stages::search_seed::SearchSeedParams {
+            observed_im_q: None,
+            anchor_ladder: ladder.then_some(&rt),
+            precursor_span: None,
+            fragment_offset: None,
+            ms2_scans: None,
+            emit_calibrants: false,
+            library: None,
+            ms2,
+            library_precursors: &prec,
+            library_fragments: &frag,
+            out: &out,
+            cfg: &cfg.search_seed,
+            bucket_size: Config::default().extract.bucket_size,
+        })
+        .unwrap();
+        let cal: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(format!("{out}.masscal.json")).unwrap())
+                .unwrap();
+        (out, cal)
+    };
+    let im = craft_ms2_im(true);
+    let ((plain, plain_cal), (relaxed, relaxed_cal)) =
+        (seed(&im, false, "im_off"), seed(&im, true, "im_on"));
+    assert_eq!(plain_cal["n_dev"], 0);
+    assert!(plain_cal.get("calibrant_q_relaxed").is_none());
+    assert!(relaxed_cal["n_dev"].as_u64().unwrap() > 0, "{relaxed_cal}");
+    assert_eq!(relaxed_cal["calibrant_q_relaxed"], 1.5);
+    let (tp, tr) = (
+        TableFile::open(&plain).unwrap(),
+        TableFile::open(&relaxed).unwrap(),
+    );
+    let labels = tr.str("label").unwrap();
+    let obs = tr.opt_f64("observed_im").unwrap();
+    for (i, l) in labels.iter().enumerate() {
+        // The target is a relaxed anchor; the decoy never is.
+        let want = (l == "target").then_some(0.92f32 as f64);
+        assert_eq!(obs[i], want, "row {i} ({l})");
+    }
+    assert!(tp
+        .opt_f64("observed_im")
+        .unwrap()
+        .iter()
+        .all(Option::is_none));
+    assert_eq!(tp.f64("spectrum_q").unwrap(), tr.f64("spectrum_q").unwrap());
+
+    // 3D: the same configuration changes nothing.
+    let flat = craft_ms2_im(false);
+    let ((a, a_cal), (b, b_cal)) = (seed(&flat, false, "3d_off"), seed(&flat, true, "3d_on"));
+    assert_eq!(a_cal, b_cal);
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+}
+
 /// The seed writes `observed_im` and `seed_psms` v2 only when the searched spectra carry
 /// per-peak 1/K0, and then every other column, the mass calibration and the report fields
 /// are those of the same scans without it: a 3D seed keeps v1's exact column set and
@@ -1603,6 +1678,7 @@ fn the_seed_writes_observed_im_only_for_spectra_with_ion_mobility() {
         let out = tmp(&format!("seed_im_{tag}.parquet"));
         let rows = stages::search_seed::run(stages::search_seed::SearchSeedParams {
             observed_im_q: None,
+            anchor_ladder: None,
             precursor_span: None,
             fragment_offset: None,
             ms2_scans: None,
@@ -2383,6 +2459,7 @@ fn pooled_mass_calibration_equals_the_unbanded_fit(overlap: bool) {
         let out = tmp(&format!("two_band_seed_{arm}_{tag}.parquet"));
         stages::search_seed::run(stages::search_seed::SearchSeedParams {
             observed_im_q: None,
+            anchor_ladder: None,
             precursor_span: None,
             fragment_offset: offset,
             ms2_scans: None,
@@ -2512,6 +2589,7 @@ fn the_seed_hands_back_its_decode_and_extract_over_it_is_byte_identical() {
     let seed_params = |out: &str, shared: Option<&[Ms2Scan]>| {
         stages::search_seed::run_returning_scans(stages::search_seed::SearchSeedParams {
             observed_im_q: None,
+            anchor_ladder: None,
             precursor_span: None,
             fragment_offset: None,
             ms2_scans: shared,
@@ -2650,6 +2728,7 @@ fn a_lent_seed_library_gives_the_seed_it_would_have_loaded() {
         let seed = |out: &str, library: Option<&stages::search_seed::SeedLibrary>| {
             stages::search_seed::run(stages::search_seed::SearchSeedParams {
                 observed_im_q: None,
+                anchor_ladder: None,
                 precursor_span: None,
                 fragment_offset: None,
                 ms2_scans: None,
@@ -2939,6 +3018,7 @@ fn the_chain_without_retrace_is_byte_identical_and_refuses_retrace_on_3d_input()
     let seed = tmp("chain_seed.parquet");
     stages::search_seed::run(stages::search_seed::SearchSeedParams {
         observed_im_q: None,
+        anchor_ladder: None,
         precursor_span: None,
         fragment_offset: None,
         ms2_scans: None,

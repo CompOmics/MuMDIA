@@ -1165,6 +1165,49 @@ It holds the identifications and takes the memory of the plates whose cells had 
 to a quarter. Open: one seed, and no low-input entrapment set exists, so the FDP of the
 library-window cells is not measured.
 
+### 4j. 1/K0 anchors and mass calibrants follow a relaxed cut: `relax_im_mass_anchors` (default on, 0.16.0)
+
+The seed's q is `(decoys + 1) / targets`, so on a hard run one high-scoring decoy moves the q
+of every target below it. On run 2 of a two-run HLA-I diaPASEF experiment (timsTOF Ultra,
+non-specific digest, 379 M library precursors) the seed tables of an older engine and of
+0.16.0 are almost the same, but 0.16.0's holds one more high-scoring decoy; the q floor moved
+from 0.0099 to 0.0139, and the targets at seed q 1% fell from 203 to 0, with 204 at 2%. That
+is a cliff for every calibration that keeps the seed's own cut:
+
+- the retention time survived it, because `plan_anchors` relaxes the anchor cut through
+  `anchor_q_ladder` (200 anchors at 0.02);
+- the ion-mobility anchors did not: `im_from_seed` also required the seed's cut
+  (`search_seed.fdr_seed`), so the run had 0 IM anchors, no 1/K0 calibration and no
+  calibrated 1/K0 window; extract accepted 18.0 M candidates against 10.9 M on run 1, and its
+  hit store was estimated at 157 against 105 GiB;
+- the fragment mass calibration did not either: the seed collects calibrants from targets at
+  `q <= fdr_seed`, and `MassCal::fit_from` keeps offset 0 and the 20 ppm search tolerance
+  without calibrants (`cal_passes` 0), where the older engine had learned -5.75 ppm and a
+  9.4 ppm tolerance on the same run.
+
+Under `relax_im_mass_anchors` (on spectra with 1/K0 only) both follow the relaxed cut, by
+the same rule and to the same rung:
+
+- rt-im-train's IM anchors are the targets below the relaxed `q_train`, as the RT anchors
+  are (`rt_im_train::im_anchor_q` gives no extra cut when the plan relaxed);
+- the seed applies `plan_anchors`' rule to its own rows before it fits the mass calibration
+  (`rt_im_train::plan_from_best_q`, on the rows `plan_anchors` reads back from the written
+  table), and when the cut relaxes, every target below it is a mass calibrant and gets its
+  observed 1/K0 by the anchors' rule. `masscal.json` then records `calibrant_q_relaxed`.
+
+The trigger is the anchor count (`min_seed_for_calibration` distinct target base peptides at
+`q_train`), not `masscal::MIN_CALIBRANTS`. MIN_CALIBRANTS counts deviations, two or three
+PSMs' worth, and stays the estimator's own floor; the anchor count gives the three
+calibrations of a run one confident set and one decision. The weaker rows already carried an
+observed 1/K0 under `im_window_sizing = seed_decoy_corrected` (every PSM up to
+`im_window_sizing_q`), so for the IM anchors the change is the cut alone.
+
+A seed that reaches the cut writes the same tables as before, and so does every run without
+1/K0. A band of a grouped run, which writes calibrants for `seed-pool`, keeps its cut;
+diaPASEF refuses grouped runs anyway. `relax_im_mass_anchors = false` restores the previous
+behaviour exactly. Measurement pending: the arms are both keys on, this key alone, and
+neither.
+
 ### 5. Optional adaptive per-region window (default off)
 
 When `adaptive_rt_window` is set (and `n_train >= min_anchors`, which guarantees the

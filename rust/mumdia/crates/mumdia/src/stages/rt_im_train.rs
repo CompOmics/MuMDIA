@@ -915,28 +915,10 @@ pub struct AnchorPlan {
 /// curve at all. Counted as `fit_anchors` counts: finite target rows, one per base
 /// peptide.
 pub fn plan_anchors(seed_psms: &str, cfg: &RtImTrainConfig) -> Result<AnchorPlan> {
-    let best_q = best_target_q(seed_psms)?;
-    let count = |q: f64| best_q.values().filter(|&&v| v < q).count();
+    let plan = plan_from_best_q(&best_target_q(seed_psms)?, cfg);
     let need = cfg.min_seed_for_calibration.max(2);
-    let mut plan = AnchorPlan {
-        q_train: cfg.q_train,
-        n_anchors: count(cfg.q_train),
-        sufficient: false,
-    };
-    plan.sufficient = plan.n_anchors >= need;
-    if plan.sufficient {
+    if plan.q_train == cfg.q_train && plan.sufficient {
         return Ok(plan);
-    }
-    for &q in cfg.anchor_q_ladder.iter().filter(|&&q| q > cfg.q_train) {
-        plan = AnchorPlan {
-            q_train: q,
-            n_anchors: count(q),
-            sufficient: false,
-        };
-        plan.sufficient = plan.n_anchors >= need;
-        if plan.sufficient {
-            break;
-        }
     }
     if plan.sufficient {
         warn!(
@@ -957,6 +939,52 @@ pub fn plan_anchors(seed_psms: &str, cfg: &RtImTrainConfig) -> Result<AnchorPlan
         );
     }
     Ok(plan)
+}
+
+/// [`plan_anchors`] on the best `spectrum_q` per target base peptide, without its log lines:
+/// the one rule search-seed also applies to its in-memory rows, so that its mass calibrants
+/// relax exactly when rt-im-train relaxes the anchors (`relax_im_mass_anchors`).
+pub(crate) fn plan_from_best_q(best_q: &HashMap<u32, f64>, cfg: &RtImTrainConfig) -> AnchorPlan {
+    let count = |q: f64| best_q.values().filter(|&&v| v < q).count();
+    let need = cfg.min_seed_for_calibration.max(2);
+    let mut plan = AnchorPlan {
+        q_train: cfg.q_train,
+        n_anchors: count(cfg.q_train),
+        sufficient: false,
+    };
+    plan.sufficient = plan.n_anchors >= need;
+    if plan.sufficient {
+        return plan;
+    }
+    for &q in cfg.anchor_q_ladder.iter().filter(|&&q| q > cfg.q_train) {
+        plan = AnchorPlan {
+            q_train: q,
+            n_anchors: count(q),
+            sufficient: false,
+        };
+        plan.sufficient = plan.n_anchors >= need;
+        if plan.sufficient {
+            break;
+        }
+    }
+    plan
+}
+
+/// The relaxed anchor cut the ion-mobility anchors and the mass calibrants follow under
+/// `relax_im_mass_anchors`: `plan.q_train` when the key is on and `plan` relaxed `q_train`,
+/// else `None` (they keep the seed's own cut).
+pub fn relaxed_cut(cfg: &RtImTrainConfig, plan: &AnchorPlan) -> Option<f64> {
+    (cfg.relax_im_mass_anchors && plan.q_train > cfg.q_train).then_some(plan.q_train)
+}
+
+/// [`RtImTrainParams::im_anchor_q`] of a run calibrated with `plan`: the seed's own cut
+/// `fdr_seed`, or no extra cut when the anchors relaxed under `relax_im_mass_anchors`, so the
+/// ion-mobility anchors are the targets below the relaxed `q_train` as the RT anchors are.
+pub fn im_anchor_q(cfg: &RtImTrainConfig, plan: &AnchorPlan, fdr_seed: f64) -> Option<f64> {
+    match relaxed_cut(cfg, plan) {
+        Some(_) => None,
+        None => Some(fdr_seed),
+    }
 }
 
 /// Best (lowest) `spectrum_q` per target base peptide, over the seed rows with a finite q,
@@ -3473,6 +3501,38 @@ mod tests {
         assert_eq!((p.q_train, p.n_anchors, p.sufficient), (0.01, 10, false));
         let p = plan(30, vec![0.005, 0.02]);
         assert_eq!((p.q_train, p.n_anchors, p.sufficient), (0.02, 35, true));
+    }
+
+    /// `relax_im_mass_anchors`: the 1/K0 anchors and the mass calibrants follow the anchor
+    /// cut only when the retention-time cut relaxed, and only with the key on; the seed's
+    /// in-memory rule (`plan_from_best_q`) is `plan_anchors`' on the same rows.
+    #[test]
+    fn the_im_and_mass_anchors_relax_only_when_the_rt_cut_relaxes() {
+        // 10 target base peptides at q 0.005, 25 at 0.015.
+        let best_q: HashMap<u32, f64> = (0..35u32)
+            .map(|b| (b, if b < 10 { 0.005 } else { 0.015 }))
+            .collect();
+        let cfg = |need: usize, on: bool| RtImTrainConfig {
+            min_seed_for_calibration: need,
+            relax_im_mass_anchors: on,
+            ..Default::default()
+        };
+        // Enough anchors at q_train: nothing relaxes, the IM anchors keep the seed's cut.
+        let reached = plan_from_best_q(&best_q, &cfg(10, true));
+        assert_eq!((reached.q_train, reached.sufficient), (0.01, true));
+        assert_eq!(relaxed_cut(&cfg(10, true), &reached), None);
+        assert_eq!(im_anchor_q(&cfg(10, true), &reached, 0.01), Some(0.01));
+        // Short at q_train, enough at 0.02: the RT cut relaxes and the others follow.
+        let relaxed = plan_from_best_q(&best_q, &cfg(30, true));
+        assert_eq!((relaxed.q_train, relaxed.n_anchors), (0.02, 35));
+        assert_eq!(relaxed_cut(&cfg(30, true), &relaxed), Some(0.02));
+        assert_eq!(im_anchor_q(&cfg(30, true), &relaxed, 0.01), None);
+        // Short even at the last rung: they follow the last rung, as the RT anchors do.
+        let short = plan_from_best_q(&best_q, &cfg(100, true));
+        assert_eq!(relaxed_cut(&cfg(100, true), &short), Some(0.05));
+        // The key off restores the seed's own cut.
+        assert_eq!(relaxed_cut(&cfg(30, false), &relaxed), None);
+        assert_eq!(im_anchor_q(&cfg(30, false), &relaxed, 0.01), Some(0.01));
     }
 
     #[test]

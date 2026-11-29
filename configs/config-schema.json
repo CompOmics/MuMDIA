@@ -1586,6 +1586,19 @@
       "source_struct": "RtImTrainConfig"
     },
     {
+      "path": "rt_im_train.relax_im_mass_anchors",
+      "name": "relax_im_mass_anchors",
+      "section": "rt_im_train",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "On spectra with 1/K0: when the seed search is short of anchors and the retention-time anchor cut is relaxed through `anchor_q_ladder` (fewer than `min_seed_for_calibration` distinct target base peptides at `q_train`), the ion-mobility anchors and the seed's fragment mass calibrants follow the same relaxed cut, instead of staying at `search_seed.fdr_seed`. One extra high-scoring decoy can move a hard run's seed q floor past 1% and leave it with no target at the seed cut, so the retention time is calibrated at the relaxed cut while ion mobility stays uncalibrated (no 1/K0 window) and the mass calibration keeps 0 ppm and the search tolerance. A seed that reaches the cut is unchanged, and so is every run without 1/K0. Default on (0.16.0, measurement pending; docs/08_rt_im_train.md section 4j). Omitted from the canonical configuration at its default.",
+      "gates": [],
+      "source_struct": "RtImTrainConfig"
+    },
+    {
       "path": "rt_im_train.finetune_epochs",
       "name": "finetune_epochs",
       "section": "rt_im_train",

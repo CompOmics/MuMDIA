@@ -14,7 +14,8 @@ support gate kept in the first pass; a run whose seed finds no anchors is search
 library instead of over the whole gradient; the second pass between runs searches without the
 support gate; and MS1 is read without the noise filter, at a wider precursor tolerance. A
 diaPASEF search therefore finds more precursors, most at low load, quantifies differently, and
-needs more memory on bulk input than with `0.15.1`. The rescore prefilter now also fits on a
+needs more memory on bulk input than with `0.15.1`. A diaPASEF run whose seed is short of confident targets now
+calibrates 1/K0 and fragment masses at the relaxed anchor cut. The rescore prefilter now also fits on a
 whole single-cell plate, so the pooled rescore of such a plate no longer receives every PSM. New
 opt-in keys judge the support gate at a candidate's best peaks and set the second pass's
 support gate on its own. The desktop application refuses the ZT Scan preset on files that are
@@ -409,6 +410,22 @@ than a number. Both are recorded in every run's `manifest.json`.
   GB. `cal.json` `rt_fallback.fallback_windows` records the setting that resolved to the
   library window. A run without 1/K0 is byte-identical, and the key stays out of the canonical
   configuration at `auto`; the explicit `unbounded`, `library` and `refuse` behave as before.
+
+- **diaPASEF: the 1/K0 anchors and the fragment mass calibrants follow the relaxed anchor cut
+  (`rt_im_train.relax_im_mass_anchors`, default on; docs/08 section 4j, docs/35 section 4).**
+  The seed's q is `(decoys + 1) / targets`, so one extra high-scoring decoy can move a hard
+  run's q floor past 1% and leave it with no target at the seed's cut. The retention-time
+  anchors already relaxed through `anchor_q_ladder`, but the ion-mobility anchors and the
+  seed's mass calibrants stayed at `search_seed.fdr_seed`: on run 2 of an HLA-I diaPASEF
+  experiment with a 379 M-precursor library, one decoy more than an older engine found took
+  the targets at seed q 1% from 203 to 0 (204 at 2%), so the run kept no 1/K0 calibration and
+  a mass calibration of 0 ppm at the 20 ppm search tolerance (the older engine had learned
+  -5.75 ppm and 9.4 ppm), and extract accepted 18.0 M candidates against 10.9 M on run 1.
+  Now, when the RT cut relaxes, rt-im-train takes its 1/K0 anchors below the same relaxed
+  cut, and the seed, which applies the same anchor-count rule to its own rows, takes every
+  target below it as a mass calibrant (`masscal.json` `calibrant_q_relaxed`). A seed that
+  reaches the cut, a grouped band and a run without 1/K0 are unchanged; `false` restores the
+  previous behaviour. Measurement pending.
 
 ### Fixed
 

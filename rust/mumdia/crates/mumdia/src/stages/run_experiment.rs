@@ -616,6 +616,7 @@ fn seed_run(
     let seed = format!("{out}/seed_psms.parquet");
     search_seed::run(search_seed::SearchSeedParams {
         observed_im_q: cfg.rt_im_train.seed_observed_im_q(),
+        anchor_ladder: cfg.rt_im_train.seed_anchor_ladder(),
         precursor_span: None,
         fragment_offset: None,
         // One reader at a time, as in the ungrouped `run`.
