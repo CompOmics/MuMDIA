@@ -7471,7 +7471,6 @@ mod accumulate_tests {
             let pmz = 400.0 + i as f64 * 1e-3;
             cands.push(Candidate {
                 candidate_id: i as u32,
-                peptidoform_id: i as u32,
                 base_peptide_id: i as u32,
                 peptidoform: String::new(),
                 charge: 2,
@@ -7783,7 +7782,6 @@ mod accumulate_tests {
         let cands: Vec<Candidate> = (0..3u32)
             .map(|i| Candidate {
                 candidate_id: i,
-                peptidoform_id: i,
                 base_peptide_id: i,
                 peptidoform: String::new(),
                 charge: 2,
