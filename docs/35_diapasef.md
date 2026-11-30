@@ -1077,8 +1077,8 @@ The sixth was measured on top of the other five, `off` against `soft`, precursor
 ProteoBench HYE +2.1% (two seeds), 13 single cells +2.6% (one seed), the decoy fraction at
 0.98-1.00%, 0 identifications in the blanks, the largest process lower or equal on every set,
 and the foreign-species share 0.21% -> 0.25% at 200 pg. A 5-minute Astral run without 1/K0
-was neutral (-0.1%) at +37% wall, so it stays off there. These sets searched imported
-libraries; the entrapment check, on the FASTA-built E. coli set with the seed-row prediction,
+was neutral (-0.1%) at +37% wall, so it stays off there. These arms predate the seed-row
+prediction; the entrapment check, on the FASTA-built E. coli set with that prediction,
 is open.
 
 The last two were measured together, not apart. Arms: B0 is 0.15.1, B2 the first two settings,
