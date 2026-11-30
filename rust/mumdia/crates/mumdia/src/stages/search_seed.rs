@@ -382,6 +382,7 @@ pub fn run_returning_scans(p: SearchSeedParams) -> Result<(Written, Option<Vec<M
                 demoted_baseline_targets = %r["demoted_baseline_targets"],
                 reverted = %r["reverted"],
                 fits = r["iterations"].as_array().map_or(0, |a| a.len()),
+                kept_fit = %r["kept_fit"],
                 "search-seed: retention-time prior (search_seed.rt_prior)"
             );
         }
@@ -851,22 +852,24 @@ struct PriorFit {
     q: Vec<f64>,
     /// `soft`: the penalised score.
     score: Option<Vec<f64>>,
-    targets: usize,
+    /// Targets at q 1, 2 and 5% ([`RT_PRIOR_CUTS`]).
+    t: [usize; 3],
     /// Rows beyond `w` (`filter`: out of the pool; `soft`: penalised).
     off_targets: usize,
     off_decoys: usize,
 }
 
 impl PriorFit {
-    fn to_json(&self, adopted: bool) -> serde_json::Value {
+    fn to_json(&self) -> serde_json::Value {
         json!({
             "fit_rows": self.fit_rows,
             "s_s": self.s,
             "w_s": self.w,
-            "targets": self.targets,
+            "t1": self.t[0],
+            "t2": self.t[1],
+            "t5": self.t[2],
             "off_curve_targets": self.off_targets,
             "off_curve_decoys": self.off_decoys,
-            "adopted": adopted,
         })
     }
 }
@@ -940,7 +943,7 @@ fn prior_fit(
         fit_rows: fit.len(),
         s,
         w: edge * s,
-        targets: count_targets_at_q(&q, is_dec, cfg.fdr_seed),
+        t: cut_counts(&q, is_dec),
         off_targets: off_all - off_decoys,
         off_decoys,
         q,
@@ -948,15 +951,30 @@ fn prior_fit(
     })
 }
 
+/// The q cuts the prior is judged at: targets at q 1, 2 and 5%.
+const RT_PRIOR_CUTS: [f64; 3] = [0.01, 0.02, 0.05];
+
+/// The prior's safety net: its kept fit has fewer targets than the plain ranking at q 1%
+/// or at q 2% (`t` and `plain` as [`RT_PRIOR_CUTS`]).
+fn reverts(t: &[usize; 3], plain: &[usize; 3]) -> bool {
+    t[0] < plain[0] || t[1] < plain[1]
+}
+
+fn cut_counts(q: &[f64], is_dec: &[bool]) -> [usize; 3] {
+    RT_PRIOR_CUTS.map(|c| count_targets_at_q(q, is_dec, c))
+}
+
 /// `search_seed.rt_prior` (docs/07_search_seed.md, "Retention-time prior"): the seed's q,
 /// and under `soft` its penalised score, re-ranked by distance from a self-calibrated
 /// iRT-to-RT curve, and the report block. The first fit is over the `rt_prior_n_start`
-/// best-scoring rows, labels unseen (ties by row, the q kernel's order); each refit is over
-/// the targets at `rt_prior_q_fit` of the last kept fit, at most `rt_prior_max_iter` times,
-/// and is kept only while it raises the count at `fdr_seed`. When the kept fit ends below the
-/// plain ranking's count, the plain ranking is returned (`reverted`). Fewer usable rows than
-/// `rt_prior_n_start`, no decoy spread (`soft`) or a degenerate first fit return the plain
-/// ranking with a `skipped` reason.
+/// best-scoring rows, labels unseen (ties by row, the q kernel's order); each of up to
+/// `rt_prior_max_iter` refits is over the targets at `rt_prior_q_fit` under the previous
+/// fit's ranking, and the refits stop early only when that set is smaller than
+/// `rt_prior_n_start` (or its fit is degenerate). The fit with the largest `T1 + T2 + T5`
+/// (targets at q 1, 2 and 5%) is kept, the earliest on a tie. When the kept fit has fewer
+/// targets than the plain ranking at q 1% or at q 2%, the plain ranking is returned
+/// (`reverted`). Fewer usable rows than `rt_prior_n_start`, no decoy spread (`soft`) or a
+/// degenerate first fit return the plain ranking with a `skipped` reason.
 fn rt_prior(
     score: &[f64],
     is_dec: &[bool],
@@ -967,7 +985,7 @@ fn rt_prior(
 ) -> (Vec<f64>, Option<Vec<f64>>, serde_json::Value) {
     let n_start = cfg.rt_prior_n_start;
     let soft = cfg.rt_prior == SeedRtPrior::Soft;
-    let before = count_targets_at_q(&q0, is_dec, cfg.fdr_seed);
+    let plain = cut_counts(&q0, is_dec);
     let mut report = if soft {
         json!({ "mode": "soft", "lambda": cfg.rt_prior_lambda, "c": cfg.rt_prior_c })
     } else {
@@ -976,7 +994,8 @@ fn rt_prior(
     report["n_start"] = json!(n_start);
     report["q_fit"] = json!(cfg.rt_prior_q_fit);
     report["max_iter"] = json!(cfg.rt_prior_max_iter);
-    report["targets_before"] = json!(before);
+    report["targets_before"] = json!(count_targets_at_q(&q0, is_dec, cfg.fdr_seed));
+    report["plain_t1_t2_t5"] = json!(plain);
     let skip = |mut report: serde_json::Value, why: &str| {
         report["skipped"] = json!(why);
         (q0.clone(), None, report)
@@ -1010,28 +1029,29 @@ fn rt_prior(
     order.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
     order.truncate(n_start);
     let fit = |rows: &[usize]| prior_fit(rows, (score, is_dec, rt, irt), decoy_sd, cfg);
-    let mut best = match fit(&order) {
-        Ok(f) => f,
+    let mut fits = match fit(&order) {
+        Ok(f) => vec![f],
         Err(why) => return skip(report, why),
     };
-    let mut fits = vec![best.to_json(true)];
-    for _ in 0..cfg.rt_prior_max_iter {
+    while fits.len() <= cfg.rt_prior_max_iter {
+        let last = &fits[fits.len() - 1];
         let rows: Vec<usize> = (0..score.len())
-            .filter(|&i| !is_dec[i] && best.q[i] <= cfg.rt_prior_q_fit && usable(i))
+            .filter(|&i| !is_dec[i] && last.q[i] <= cfg.rt_prior_q_fit && usable(i))
             .collect();
         if rows.len() < n_start {
             break;
         }
         let Ok(next) = fit(&rows) else { break };
-        let better = next.targets > best.targets;
-        fits.push(next.to_json(better));
-        if !better {
-            break;
-        }
-        best = next;
+        fits.push(next);
     }
-    report["iterations"] = json!(fits);
-    report["targets_after"] = json!(best.targets);
+    // The largest T1 + T2 + T5, the earliest fit on a tie: one count alone sits on the cliff
+    // a single decoy can move.
+    let sum = |f: &PriorFit| f.t.iter().sum::<usize>();
+    let kept = (0..fits.len()).fold(0, |k, i| if sum(&fits[i]) > sum(&fits[k]) { i } else { k });
+    report["iterations"] = json!(fits.iter().map(PriorFit::to_json).collect::<Vec<_>>());
+    report["kept_fit"] = json!(kept);
+    let best = fits.swap_remove(kept);
+    report["targets_after"] = json!(count_targets_at_q(&best.q, is_dec, cfg.fdr_seed));
     report["w_s"] = json!(best.w);
     report["off_curve_targets"] = json!(best.off_targets);
     report["off_curve_decoys"] = json!(best.off_decoys);
@@ -1040,9 +1060,9 @@ fn rt_prior(
     report["demoted_baseline_targets"] = json!((0..score.len())
         .filter(|&i| !is_dec[i] && q0[i] <= cfg.fdr_seed && best.q[i] > cfg.fdr_seed)
         .count());
-    // The safety net: a prior that ends with fewer confident targets than the plain ranking
-    // is not used.
-    let reverted = best.targets < before;
+    // The safety net: a prior with fewer targets than the plain ranking at q 1% or 2% is not
+    // used.
+    let reverted = reverts(&best.t, &plain);
     report["reverted"] = json!(reverted);
     if reverted {
         return (q0, None, report);
@@ -2023,7 +2043,7 @@ mod widen_tests {
 
 #[cfg(test)]
 mod rt_prior_tests {
-    use super::{rt_prior, run_hashed, SearchSeedParams, SeedLibrary, SeedLibraryKey};
+    use super::{reverts, rt_prior, run_hashed, SearchSeedParams, SeedLibrary, SeedLibraryKey};
     use crate::fdr::{count_targets_at_q, target_decoy_q_split};
     use crate::index::{Candidate, Library};
     use crate::matchers::fragindex::FragIndex;
@@ -2096,6 +2116,20 @@ mod rt_prior_tests {
                 r["off_curve_decoys"].as_u64().unwrap() > 350,
                 "{mode:?}: {r}"
             );
+            // Every refit runs while the fit set holds n_start targets, whether or not it
+            // raises a count, and the kept fit is the earliest with the largest T1 + T2 + T5.
+            let fits = r["iterations"].as_array().unwrap();
+            assert_eq!(fits.len(), 4, "{mode:?}: {r}");
+            let sum = |f: &serde_json::Value| {
+                ["t1", "t2", "t5"]
+                    .iter()
+                    .map(|k| f[k].as_u64().unwrap())
+                    .sum::<u64>()
+            };
+            let top = fits.iter().map(sum).max().unwrap();
+            let kept = fits.iter().position(|f| sum(f) == top).unwrap();
+            assert_eq!(r["kept_fit"], kept, "{mode:?}: {r}");
+            assert_eq!(fits[kept]["t1"], after, "{mode:?}: {r}");
             match mode {
                 // Only `soft` rewrites the score, only downward, and q follows it.
                 SeedRtPrior::Soft => {
@@ -2173,6 +2207,19 @@ mod rt_prior_tests {
         assert!(r["demoted_baseline_targets"].as_u64().unwrap() > 0, "{r}");
         assert_eq!(r["reverted"], true);
         assert_eq!((q, s), (q0, None));
+    }
+
+    /// The safety net guards q 1% and q 2%, not q 5%.
+    #[test]
+    fn the_safety_net_reverts_on_a_loss_at_one_or_two_percent() {
+        let plain = [179, 308, 825];
+        assert!(reverts(&[141, 718, 952], &plain), "a loss at 1%");
+        assert!(
+            reverts(&[200, 300, 900], &plain),
+            "a gain at 1%, a loss at 2%"
+        );
+        assert!(!reverts(&[179, 308, 700], &plain), "a loss at 5% only");
+        assert!(!reverts(&[432, 670, 926], &[0, 204, 786]));
     }
 
     /// 60 candidates (every third a decoy) with six fragments, one scan each, all at iRT 0.
