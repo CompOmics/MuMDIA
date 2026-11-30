@@ -19,7 +19,7 @@ calibrates 1/K0 and fragment masses at the relaxed anchor cut, and a run that ta
 bootstrap search takes both calibrations from it. The rescore prefilter now also fits on a
 whole single-cell plate, so the pooled rescore of such a plate no longer receives every PSM. New
 opt-in keys judge the support gate at a candidate's best peaks and set the second pass's
-support gate on its own. The desktop application refuses the ZT Scan preset on files that are
+support gate on its own. An opt-in retention-time prior can re-rank the seed search of a run whose seed finds few confident targets. The desktop application refuses the ZT Scan preset on files that are
 not ZT Scan runs. A search without 1/K0 gives the same output as with `0.15.1`, unless its
 rescore prefilter used to stand aside for lack of confident targets.
 
@@ -252,6 +252,8 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-11-28
+
 ### Added
 
 - **`search_seed.rt_prior`: a retention-time prior on the seed's ranking (opt-in, default
@@ -272,11 +274,6 @@ than a number. Both are recorded in every run's `manifest.json`.
   0.84%, and `filter` was never below the plain ranking on nine sets without 1/K0. Not yet
   measured through the engine: anchors, windows, identifications and entrapment FDP. Off,
   every artifact and the configuration hash are unchanged.
-
-## [0.16.0] - 2026-11-28
-
-### Added
-
 - **`convert.tdf_min_points = "auto"`: the diaPASEF centroid floor chosen from the MS2 load
   (#397, the default, see "Changed"; docs/35_diapasef.md, "Automatic centroid floor").** `run` and `run-experiment`
   decode 256 MS2 frames of each diaPASEF run before the configuration is hashed and keep single
