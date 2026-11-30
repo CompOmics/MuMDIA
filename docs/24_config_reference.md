@@ -60,7 +60,7 @@ undocumented on purpose; those fields are counted under "Coverage".
 | [`digest.decoy`](#digestdecoy) | `DecoyConfig` | 1 | [docs/05_digest_peptidoforms.md](05_digest_peptidoforms.md) |
 | [`peptidoforms`](#peptidoforms) | `PeptidoformsConfig` | 9 | [docs/05_digest_peptidoforms.md](05_digest_peptidoforms.md) |
 | [`predict_frag`](#predict_frag) | `PredictFragConfig` | 20 | [docs/06_predict_frag_index_matchers.md](06_predict_frag_index_matchers.md) |
-| [`search_seed`](#search_seed) | `SearchSeedConfig` | 13 | [docs/07_search_seed.md](07_search_seed.md) |
+| [`search_seed`](#search_seed) | `SearchSeedConfig` | 20 | [docs/07_search_seed.md](07_search_seed.md) |
 | [`rt_im_train`](#rt_im_train) | `RtImTrainConfig` | 40 | [docs/08_rt_im_train.md](08_rt_im_train.md) |
 | [`extract`](#extract) | `ExtractConfig` | 51 | [docs/09_extract.md](09_extract.md) |
 | [`extract.claim_cues`](#extractclaim_cues) | `ClaimCues` | 7 | [docs/09_extract.md](09_extract.md) |
@@ -269,6 +269,13 @@ Database-free tag discovery used by the tag prefilter.
 | `frag_tol_mad_k` | `f64` | `0.0` | benchmark-gated | Size the learned fragment tolerance from the robust spread of the calibrant deviations, `frag_tol_mad_k x 1.4826 x MAD`, instead of `1.5 x p95`, where MAD is the median of `\|deviation - median\|`. Still floored at `frag_tol_floor_ppm`. Under `two_pass_mass_cal` the second pass refits only the offset on the deviations inside the first-pass window and keeps the first-pass width: a MAD re-estimated on inliers truncated at that width is narrower than the spread it was cut from. A p95 is set by the tail of the deviations, so a 10% shoulder of random matches can widen it several-fold, where the MAD follows the core. Default 0: the p95 estimator, bit-identical to before the key existed. Benchmark-gated (docs/07_search_seed.md). Omitted from the canonical configuration at its default. |
 | `widen_tol_below` | `usize` | unresolved |  | When fewer than this many targets pass `fdr_seed` at `fragment_tol_ppm`, search the run once more at `fragment_tol_ppm x widen_tol_factor` and keep that search when it finds more confident targets; its tolerance then also sets the mass calibration and the observed 1/K0. An acquisition whose fragment m/z are off by about the tolerance (+19.6 ppm on the timsTOF Pro HYE runs of PXD028735) otherwise matches nothing: 0 confident seed PSMs at 20 ppm against 3,937 at 40, so no retention-time anchors, unbounded windows and an extraction over every candidate. 50 is the anchor count the retention time fit needs. A run that reaches it at `fragment_tol_ppm` searches once, as before. Not applied to the bands of a grouped run, whose calibrants `seed-pool` pools at one tolerance. 0 turns the retry off. Omitted from the canonical configuration at its default. |
 | `widen_tol_factor` | `f64` | unresolved |  | The factor of the retry's fragment tolerance (`widen_tol_below`); must be > 1. Omitted from the canonical configuration at its default. |
+| `rt_prior` | `SeedRtPrior` | `off` | benchmark-gated | Retention-time prior on the seed's ranking (docs/07_search_seed.md, "Retention-time prior"). After the search, fit a robust LOESS of observed RT on the library's predicted iRT over the `rt_prior_n_start` best-scoring rows (labels unseen), with `s` the median absolute residual of the fit rows. `soft`: subtract `rt_prior_lambda x sd x max(0, \|residual\| / s - rt_prior_c)` from every PSM's score, `sd` being 1.4826 x the MAD of the decoys' scores, and recompute q; the written `score` is the penalised one. `filter`: take the PSMs with `\|residual\| > rt_prior_k x s` out of the q pool (`spectrum_q` 1) and recompute q over the rest. Both refit on the targets at `rt_prior_q_fit` up to `rt_prior_max_iter` times while the count at `fdr_seed` rises, and keep the plain ranking when the prior ends below it. Every reader of the seed's `score` and `spectrum_q` (mass calibration, 1/K0 and RT anchors, the tolerance retry's decision) then sees the prior. A no-op with a warning when the fit is degenerate or the library's iRT is the native model's. Refused with `groups.window_groups > 1`. Default `off`; benchmark-gated. Omitted from the canonical configuration at its default, like the five keys below. |
+| `rt_prior_k` | `f64` | unresolved |  | `filter`: the window half-width in median absolute residuals (> 0). |
+| `rt_prior_lambda` | `f64` | unresolved |  | `soft`: the penalty per median absolute residual beyond `rt_prior_c`, in robust standard deviations of the decoy scores (>= 0). |
+| `rt_prior_c` | `f64` | unresolved |  | `soft`: residuals up to this many median absolute residuals carry no penalty (>= 0). |
+| `rt_prior_n_start` | `usize` | unresolved |  | Rows of the first, label-blind fit, and the fewest targets a refit needs (>= 10). |
+| `rt_prior_q_fit` | `f64` | unresolved |  | The q at which targets enter a refit, in (0, 1]. |
+| `rt_prior_max_iter` | `usize` | unresolved |  | Refits after the label-blind fit (0 = that fit only). |
 
 ## rt_im_train
 
@@ -1144,6 +1151,18 @@ How `run-experiment` names its runs when `--run-names` is absent (`experiment.ru
 | `input` | yes | After the input file's name, sanitised to a portable directory name. |
 | `index` |  | `r0`, `r1`, ... in input order, the layout before 0.10. |
 
+### `SeedRtPrior`
+
+(rust/mumdia/crates/mumdia-core/src/config.rs)
+
+`search_seed.rt_prior`: what the seed does with retention time.
+
+| Value | Default | Description |
+|---|---|---|
+| `off` | yes | The seed never reads retention time (the behaviour before the key existed). |
+| `soft` |  | A score penalty that grows with the distance from a self-calibrated iRT-to-RT curve. |
+| `filter` |  | PSMs far off that curve leave the q pool. |
+
 ### `UnknownModPolicy`
 
 (rust/mumdia/crates/mumdia-core/src/config.rs)
@@ -1360,8 +1379,14 @@ one exception noted in its own help text: it sets `MUMDIA_NN_THREADS` and
 Listed rather than omitted, so a parsing gap is visible in the document
 instead of looking like an absent field.
 
-2 field default(s) could not be resolved:
+8 field default(s) could not be resolved:
 
+- `search_seed.rt_prior_c` (`f64`): unresolved expression `DEFAULT_RT_PRIOR_C`
+- `search_seed.rt_prior_k` (`f64`): unresolved expression `DEFAULT_RT_PRIOR_K`
+- `search_seed.rt_prior_lambda` (`f64`): unresolved expression `DEFAULT_RT_PRIOR_LAMBDA`
+- `search_seed.rt_prior_max_iter` (`usize`): unresolved expression `DEFAULT_RT_PRIOR_MAX_ITER`
+- `search_seed.rt_prior_n_start` (`usize`): unresolved expression `DEFAULT_RT_PRIOR_N_START`
+- `search_seed.rt_prior_q_fit` (`f64`): unresolved expression `DEFAULT_RT_PRIOR_Q_FIT`
 - `search_seed.widen_tol_below` (`usize`): unresolved expression `DEFAULT_WIDEN_TOL_BELOW`
 - `search_seed.widen_tol_factor` (`f64`): unresolved expression `DEFAULT_WIDEN_TOL_FACTOR`
 
@@ -1389,6 +1414,6 @@ instead of looking like an absent field.
 
 ## Coverage
 
-24 structs and 342 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 47 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
+24 structs and 349 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 48 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
 
-31 field(s) carry a gating marker in their doc comment. 50 field(s) carry no doc comment at all, so their description is empty above. 2 default(s) could not be resolved and 2 have none by design.
+32 field(s) carry a gating marker in their doc comment. 50 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.

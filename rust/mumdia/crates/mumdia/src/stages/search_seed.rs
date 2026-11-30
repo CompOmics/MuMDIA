@@ -10,14 +10,17 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use mumdia_core::config::{MatcherKind, SearchSeedConfig};
+use mumdia_core::config::{MatcherKind, SearchSeedConfig, SeedRtPrior};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
 use mumdia_io::table::{write_table_hashed, Col};
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::fdr::{count_targets_at_q, ln_factorial, target_decoy_q};
+use crate::calibrate::Loess;
+use crate::fdr::{
+    count_targets_at_q, ln_factorial, target_decoy_q, target_decoy_q_by, target_decoy_q_split,
+};
 use crate::index::Library;
 use crate::matchers::fragindex::{FragIndex, SeedScratch};
 use crate::spectra::load_ms2;
@@ -348,20 +351,42 @@ pub fn run_returning_scans(p: SearchSeedParams) -> Result<(Written, Option<Vec<M
     // one when that finds too few confident targets (`search_seed.widen_tol_below`). The
     // bands of a grouped run keep the configured tolerance: `seed-pool` pools their
     // calibrants at one tolerance.
+    // `search_seed.rt_prior`, when it can apply here; it then also decides the retry's count.
+    let prior_skip = rt_prior_skip(&p);
+    let prior = p.cfg.rt_prior != SeedRtPrior::Off && prior_skip.is_none();
     let (best, widened_cfg, widening) =
-        search_with_widening(lib, fidx, scans, p.cfg, !p.emit_calibrants);
+        search_with_widening(lib, fidx, scans, p.cfg, !p.emit_calibrants, prior);
     // The tolerance of the search that was kept, which the mass calibration, the observed
     // 1/K0 and the report below follow.
     let cfg: &SearchSeedConfig = widened_cfg.as_ref().unwrap_or(p.cfg);
 
     // Assemble PSM rows (best per candidate) and compute q-values.
-    let mut rows: Vec<(u32, &Best)> = best.iter().map(|(k, v)| (*k, v)).collect();
-    rows.sort_by_key(|(cid, _)| *cid);
-    let sd: Vec<(f64, bool)> = rows
-        .iter()
-        .map(|(cid, b)| (b.score, lib.is_decoy[*cid as usize]))
-        .collect();
-    let q = target_decoy_q(&sd);
+    let (rows, q, prior_score, mut prior_report) = seed_q(&best, lib, p.cfg, prior);
+    if let Some(why) = prior_skip {
+        prior_report = Some(json!({ "mode": p.cfg.rt_prior, "skipped": why }));
+    }
+    if let Some(r) = &prior_report {
+        if let Some(why) = r.get("skipped").and_then(|v| v.as_str()) {
+            warn!(
+                reason = why,
+                "search-seed: search_seed.rt_prior is a no-op on this run"
+            );
+        } else {
+            info!(
+                targets_before = %r["targets_before"],
+                targets_after = %r["targets_after"],
+                window_s = %r["w_s"],
+                mode = %r["mode"],
+                off_curve_targets = %r["off_curve_targets"],
+                off_curve_decoys = %r["off_curve_decoys"],
+                demoted_baseline_targets = %r["demoted_baseline_targets"],
+                plain_t1_t2_t5 = %r["plain_t1_t2_t5"],
+                fits = r["iterations"].as_array().map_or(0, |a| a.len()),
+                kept_fit = %r["kept_fit"],
+                "search-seed: retention-time prior (search_seed.rt_prior)"
+            );
+        }
+    }
 
     // One allocation per column instead of a growth sequence per column: the row count is
     // known, and these are the tables that make the seed's peak.
@@ -389,7 +414,8 @@ pub fn run_returning_scans(p: SearchSeedParams) -> Result<(Written, Option<Vec<M
         base_c.push(c.base_peptide_id);
         prot_c.push(c.protein.to_string());
         is_dec.push(c.is_decoy);
-        score_c.push(b.score);
+        // `soft`: the penalised score the q ranks by.
+        score_c.push(prior_score.as_ref().map_or(b.score, |s| s[i]));
         q_c.push(q[i]);
         rt_c.push(b.rt);
         matched_c.push(b.matched as i32);
@@ -636,6 +662,10 @@ pub fn run_returning_scans(p: SearchSeedParams) -> Result<(Written, Option<Vec<M
             if p.cfg.count_fragments_once {
                 v["count_fragments_once"] = json!(true);
             }
+            // Only when asked for, so a default report is unchanged.
+            if let Some(r) = &prior_report {
+                v["rt_prior"] = r.clone();
+            }
             // Only when the retry ran, so a seed that searched once reports as before.
             if let Some(w) = &widening {
                 v["widen_tol"] = json!({
@@ -723,18 +753,309 @@ fn search_best(
     best
 }
 
-/// The targets of `best` that pass `fdr` by the seed's own target-decoy q, computed as the
-/// stage computes it for its table (rows in candidate order).
-fn confident_targets(best: &HashMap<u32, Best>, lib: &Library, fdr: f64) -> usize {
-    let mut rows: Vec<(u32, f64)> = best.iter().map(|(c, b)| (*c, b.score)).collect();
-    rows.sort_by_key(|(c, _)| *c);
+/// The targets of `best` that pass `cfg.fdr_seed` by the seed's own q, computed as the stage
+/// computes it for its table ([`seed_q`], with the retention-time prior when `prior`).
+fn confident_targets(
+    best: &HashMap<u32, Best>,
+    lib: &Library,
+    cfg: &SearchSeedConfig,
+    prior: bool,
+) -> usize {
+    let (rows, q, _, _) = seed_q(best, lib, cfg, prior);
+    let is_dec: Vec<bool> = rows
+        .iter()
+        .map(|(c, _)| lib.is_decoy[*c as usize])
+        .collect();
+    count_targets_at_q(&q, &is_dec, cfg.fdr_seed)
+}
+
+/// The seed's rows (best PSM per candidate, in candidate order), their target-decoy q, the
+/// score to write when the retention-time prior changed it (`soft`), and the prior's report
+/// ([`rt_prior`]). Without the prior the q is exactly what the stage always wrote.
+type SeedRows<'b> = (
+    Vec<(u32, &'b Best)>,
+    Vec<f64>,
+    Option<Vec<f64>>,
+    Option<serde_json::Value>,
+);
+fn seed_q<'b>(
+    best: &'b HashMap<u32, Best>,
+    lib: &Library,
+    cfg: &SearchSeedConfig,
+    prior: bool,
+) -> SeedRows<'b> {
+    let mut rows: Vec<(u32, &Best)> = best.iter().map(|(k, v)| (*k, v)).collect();
+    rows.sort_by_key(|(cid, _)| *cid);
     let sd: Vec<(f64, bool)> = rows
         .iter()
-        .map(|(c, s)| (*s, lib.is_decoy[*c as usize]))
+        .map(|(cid, b)| (b.score, lib.is_decoy[*cid as usize]))
         .collect();
     let q = target_decoy_q(&sd);
-    let is_dec: Vec<bool> = sd.iter().map(|(_, d)| *d).collect();
-    count_targets_at_q(&q, &is_dec, fdr)
+    if !prior {
+        return (rows, q, None, None);
+    }
+    let (score, is_dec): (Vec<f64>, Vec<bool>) = sd.into_iter().unzip();
+    let rt: Vec<f64> = rows.iter().map(|(_, b)| b.rt).collect();
+    let irt: Vec<f64> = rows
+        .iter()
+        .map(|(c, _)| lib.cand(*c).predicted_irt as f64)
+        .collect();
+    let (q, score, report) = rt_prior(&score, &is_dec, &rt, &irt, q, cfg);
+    (rows, q, score, Some(report))
+}
+
+/// Why `search_seed.rt_prior` cannot apply to this seed (`None`: it applies, or it is off).
+fn rt_prior_skip(p: &SearchSeedParams) -> Option<&'static str> {
+    if p.cfg.rt_prior == SeedRtPrior::Off {
+        return None;
+    }
+    // Config validation refuses a grouped run; a band built in code is skipped here.
+    if p.emit_calibrants {
+        return Some("a band of a grouped run: seed-pool re-estimates q over the bands");
+    }
+    if library_irt_is_native(p.library_precursors) {
+        return Some(
+            "the library's iRT is the native model's (or its placeholder for a deferred DeepLC \
+             prediction), which orders peptides too loosely to judge a PSM by",
+        );
+    }
+    None
+}
+
+/// The library's `<precursors>.report.json` names the native retention-time model, which is
+/// also the placeholder a FASTA build writes when the multi-head calibration will re-predict
+/// every row (`predict_frag.defer_deeplc_to_multihead`). A library without a readable report
+/// (an imported one) is taken as usable.
+fn library_irt_is_native(precursors: &str) -> bool {
+    mumdia_io::json::read_json::<serde_json::Value>(&format!("{precursors}.report.json"))
+        .ok()
+        .and_then(|r| r["model_identity"].as_str().map(str::to_string))
+        .is_some_and(|m| m.starts_with(crate::predict::NATIVE_RT))
+}
+
+/// Span of the prior's LOESS: the retention-time calibration's default.
+const RT_PRIOR_SPAN: f64 = 0.3;
+/// Bisquare robustness passes of the prior's LOESS: its first fit set is label-blind and
+/// holds random matches.
+const RT_PRIOR_ROBUST_ITERS: usize = 2;
+/// Fit rows above this are subsampled by a fixed stride: the robust LOESS is quadratic in
+/// its rows, and a refit on a bulk run's confident targets would otherwise dominate the seed.
+const RT_PRIOR_MAX_FIT_ROWS: usize = 3000;
+
+/// One fit of the retention-time prior and the ranking it leads to.
+struct PriorFit {
+    fit_rows: usize,
+    /// Median absolute residual of the fit rows, seconds.
+    s: f64,
+    /// `filter`: the window half-width; `soft`: where the penalty starts. Seconds.
+    w: f64,
+    q: Vec<f64>,
+    /// `soft`: the penalised score.
+    score: Option<Vec<f64>>,
+    /// Targets at q 1, 2 and 5% ([`RT_PRIOR_CUTS`]).
+    t: [usize; 3],
+    /// Rows beyond `w` (`filter`: out of the pool; `soft`: penalised).
+    off_targets: usize,
+    off_decoys: usize,
+}
+
+impl PriorFit {
+    fn to_json(&self) -> serde_json::Value {
+        json!({
+            "fit_rows": self.fit_rows,
+            "s_s": self.s,
+            "w_s": self.w,
+            "t1": self.t[0],
+            "t2": self.t[1],
+            "t5": self.t[2],
+            "off_curve_targets": self.off_targets,
+            "off_curve_decoys": self.off_decoys,
+        })
+    }
+}
+
+/// The seed's columns the prior reads: score, decoy flag, observed RT, predicted iRT.
+type PriorCols<'a> = (&'a [f64], &'a [bool], &'a [f64], &'a [f64]);
+
+/// Fit observed RT on predicted iRT over the rows `fit` and re-rank every row by its
+/// residual: `soft` subtracts `lambda * decoy_sd * max(0, |res| / s - c)` from its score,
+/// `filter` takes it out of the q pool (q 1) when `|res| > k * s`; q is then recomputed with
+/// the seed's own kernel. A row without a finite residual (no predicted iRT) is left alone.
+/// `Err` names why the fit is degenerate.
+fn prior_fit(
+    fit: &[usize],
+    cols: PriorCols,
+    decoy_sd: f64,
+    cfg: &SearchSeedConfig,
+) -> Result<PriorFit, &'static str> {
+    let (score, is_dec, rt, irt) = cols;
+    let stride = fit.len().div_ceil(RT_PRIOR_MAX_FIT_ROWS).max(1);
+    let xs: Vec<f64> = fit.iter().step_by(stride).map(|&i| irt[i]).collect();
+    let ys: Vec<f64> = fit.iter().step_by(stride).map(|&i| rt[i]).collect();
+    let spread = |v: &[f64]| {
+        v.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - v.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    if !(spread(&xs) > 0.0 && spread(&ys) > 0.0) {
+        return Err("the fit rows have no spread in predicted iRT or observed RT");
+    }
+    let curve = Loess::fit_robust(&xs, &ys, RT_PRIOR_SPAN, 200, RT_PRIOR_ROBUST_ITERS);
+    let mut abs: Vec<f64> = xs
+        .iter()
+        .zip(&ys)
+        .map(|(x, y)| (y - curve.predict(*x)).abs())
+        .collect();
+    let s = crate::stats::median(&mut abs);
+    if !(s.is_finite() && s > 0.0) {
+        return Err("the median absolute residual of the fit is zero");
+    }
+    let n = score.len();
+    let res: Vec<f64> = (0..n)
+        .map(|i| (rt[i] - curve.predict(irt[i])).abs() / s)
+        .collect();
+    let soft = cfg.rt_prior == SeedRtPrior::Soft;
+    let edge = if soft { cfg.rt_prior_c } else { cfg.rt_prior_k };
+    // `x > edge` is false for a NaN residual, which is left alone.
+    let off = |i: usize| res[i] > edge;
+    let (q, new_score) = if soft {
+        let pen: Vec<f64> = (0..n)
+            .map(|i| {
+                if off(i) {
+                    score[i] - cfg.rt_prior_lambda * decoy_sd * (res[i] - edge)
+                } else {
+                    score[i]
+                }
+            })
+            .collect();
+        (target_decoy_q_split(&pen, is_dec), Some(pen))
+    } else {
+        let kept: Vec<usize> = (0..n).filter(|&i| !off(i)).collect();
+        let qk = target_decoy_q_by(kept.len(), |j| (score[kept[j]], is_dec[kept[j]]));
+        let mut q = vec![1.0; n];
+        for (j, &i) in kept.iter().enumerate() {
+            q[i] = qk[j];
+        }
+        (q, None)
+    };
+    let off_decoys = (0..n).filter(|&i| off(i) && is_dec[i]).count();
+    let off_all = (0..n).filter(|&i| off(i)).count();
+    Ok(PriorFit {
+        fit_rows: fit.len(),
+        s,
+        w: edge * s,
+        t: cut_counts(&q, is_dec),
+        off_targets: off_all - off_decoys,
+        off_decoys,
+        q,
+        score: new_score,
+    })
+}
+
+/// The q cuts the prior is judged at: targets at q 1, 2 and 5%.
+const RT_PRIOR_CUTS: [f64; 3] = [0.01, 0.02, 0.05];
+
+fn cut_counts(q: &[f64], is_dec: &[bool]) -> [usize; 3] {
+    RT_PRIOR_CUTS.map(|c| count_targets_at_q(q, is_dec, c))
+}
+
+/// `search_seed.rt_prior` (docs/07_search_seed.md, "Retention-time prior"): the seed's q,
+/// and under `soft` its penalised score, re-ranked by distance from a self-calibrated
+/// iRT-to-RT curve, and the report block. The first fit is over the `rt_prior_n_start`
+/// best-scoring rows, labels unseen (ties by row, the q kernel's order); each of up to
+/// `rt_prior_max_iter` refits is over the targets at `rt_prior_q_fit` under the previous
+/// fit's ranking, and the refits stop early only when that set is smaller than
+/// `rt_prior_n_start` (or its fit is degenerate). The fit with the largest `T1 + T2 + T5`
+/// (targets at q 1, 2 and 5%) is kept, the earliest on a tie, and written: there is no
+/// fallback to the plain ranking. Fewer usable rows than `rt_prior_n_start`, no decoy spread (`soft`) or a
+/// degenerate first fit return the plain ranking with a `skipped` reason.
+fn rt_prior(
+    score: &[f64],
+    is_dec: &[bool],
+    rt: &[f64],
+    irt: &[f64],
+    q0: Vec<f64>,
+    cfg: &SearchSeedConfig,
+) -> (Vec<f64>, Option<Vec<f64>>, serde_json::Value) {
+    let n_start = cfg.rt_prior_n_start;
+    let soft = cfg.rt_prior == SeedRtPrior::Soft;
+    let plain = cut_counts(&q0, is_dec);
+    let mut report = if soft {
+        json!({ "mode": "soft", "lambda": cfg.rt_prior_lambda, "c": cfg.rt_prior_c })
+    } else {
+        json!({ "mode": "filter", "k": cfg.rt_prior_k })
+    };
+    report["n_start"] = json!(n_start);
+    report["q_fit"] = json!(cfg.rt_prior_q_fit);
+    report["max_iter"] = json!(cfg.rt_prior_max_iter);
+    report["targets_before"] = json!(count_targets_at_q(&q0, is_dec, cfg.fdr_seed));
+    report["plain_t1_t2_t5"] = json!(plain);
+    let skip = |mut report: serde_json::Value, why: &str| {
+        report["skipped"] = json!(why);
+        (q0.clone(), None, report)
+    };
+    // The penalty's unit: the robust spread of the decoys' scores, which carries across runs
+    // where a fixed hyperscore unit does not.
+    let mut decoy_scores: Vec<f64> = (0..score.len())
+        .filter(|&i| is_dec[i] && score[i].is_finite())
+        .map(|i| score[i])
+        .collect();
+    let centre = crate::stats::median(&mut decoy_scores);
+    let mut dev: Vec<f64> = decoy_scores.iter().map(|v| (v - centre).abs()).collect();
+    let decoy_sd = 1.4826 * crate::stats::median(&mut dev);
+    if soft {
+        if !(decoy_sd.is_finite() && decoy_sd > 0.0) {
+            return skip(
+                report,
+                "the decoy scores have no spread to scale the penalty by",
+            );
+        }
+        report["decoy_sd"] = json!(decoy_sd);
+    }
+    let usable = |i: usize| score[i].is_finite() && rt[i].is_finite() && irt[i].is_finite();
+    let mut order: Vec<usize> = (0..score.len()).filter(|&i| usable(i)).collect();
+    if order.len() < n_start {
+        return skip(
+            report,
+            "fewer usable seed rows than search_seed.rt_prior_n_start",
+        );
+    }
+    order.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
+    order.truncate(n_start);
+    let fit = |rows: &[usize]| prior_fit(rows, (score, is_dec, rt, irt), decoy_sd, cfg);
+    let mut fits = match fit(&order) {
+        Ok(f) => vec![f],
+        Err(why) => return skip(report, why),
+    };
+    while fits.len() <= cfg.rt_prior_max_iter {
+        let last = &fits[fits.len() - 1];
+        let rows: Vec<usize> = (0..score.len())
+            .filter(|&i| !is_dec[i] && last.q[i] <= cfg.rt_prior_q_fit && usable(i))
+            .collect();
+        if rows.len() < n_start {
+            break;
+        }
+        let Ok(next) = fit(&rows) else { break };
+        fits.push(next);
+    }
+    // The largest T1 + T2 + T5, the earliest fit on a tie: one count alone sits on the cliff
+    // a single decoy can move.
+    let sum = |f: &PriorFit| f.t.iter().sum::<usize>();
+    let kept = (0..fits.len()).fold(0, |k, i| if sum(&fits[i]) > sum(&fits[k]) { i } else { k });
+    report["iterations"] = json!(fits.iter().map(PriorFit::to_json).collect::<Vec<_>>());
+    report["kept_fit"] = json!(kept);
+    let best = fits.swap_remove(kept);
+    report["targets_after"] = json!(count_targets_at_q(&best.q, is_dec, cfg.fdr_seed));
+    report["w_s"] = json!(best.w);
+    report["off_curve_targets"] = json!(best.off_targets);
+    report["off_curve_decoys"] = json!(best.off_decoys);
+    // The plain ranking's confident targets the prior demotes: where the library iRT
+    // disagrees with the observed RT, which the multi-head calibration downstream corrects.
+    report["demoted_baseline_targets"] = json!((0..score.len())
+        .filter(|&i| !is_dec[i] && q0[i] <= cfg.fdr_seed && best.q[i] > cfg.fdr_seed)
+        .count());
+    // No fallback: the kept fit is written even when it has fewer targets than the plain
+    // ranking, which `plain_t1_t2_t5` beside the fit's own counts makes visible.
+    (best.q, best.score, report)
 }
 
 /// What the tolerance retry did (`search_seed.widen_tol_below`).
@@ -760,6 +1081,7 @@ fn search_with_widening(
     scans: &[Ms2Scan],
     cfg: &SearchSeedConfig,
     allow: bool,
+    prior: bool,
 ) -> (
     HashMap<u32, Best>,
     Option<SearchSeedConfig>,
@@ -769,7 +1091,7 @@ fn search_with_widening(
     if !allow || cfg.widen_tol_below == 0 {
         return (best, None, None);
     }
-    let base_confident = confident_targets(&best, lib, cfg.fdr_seed);
+    let base_confident = confident_targets(&best, lib, cfg, prior);
     if base_confident >= cfg.widen_tol_below {
         return (best, None, None);
     }
@@ -785,7 +1107,7 @@ fn search_with_widening(
         });
         search_best(lib, wide_idx.as_ref(), scans, &wide_cfg)
     };
-    let wide_confident = confident_targets(&wide_best, lib, cfg.fdr_seed);
+    let wide_confident = confident_targets(&wide_best, lib, cfg, prior);
     let w = Widening {
         base_tol: cfg.fragment_tol_ppm,
         base_confident,
@@ -1649,7 +1971,7 @@ mod widen_tests {
         assert_eq!((cfg.widen_tol_below, cfg.widen_tol_factor), (50, 2.0));
         let idx = FragIndex::build_mz_only(&lib, cfg.fragment_tol_ppm);
         assert!(search_best(&lib, Some(&idx), &scans, &cfg).is_empty());
-        let (best, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &cfg, true);
+        let (best, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &cfg, true, false);
         assert_eq!(
             w,
             Some(Widening {
@@ -1672,7 +1994,7 @@ mod widen_tests {
         let cfg = SearchSeedConfig::default();
         let idx = FragIndex::build_mz_only(&lib, cfg.fragment_tol_ppm);
         let plain = search_best(&lib, Some(&idx), &scans, &cfg);
-        let (best, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &cfg, true);
+        let (best, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &cfg, true, false);
         assert_eq!((wide.is_none(), w), (true, None));
         assert_eq!(bits(&best), bits(&plain));
     }
@@ -1687,20 +2009,340 @@ mod widen_tests {
             ..Default::default()
         };
         let idx = FragIndex::build_mz_only(&lib, off.fragment_tol_ppm);
-        let (b, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &off, true);
+        let (b, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &off, true, false);
         assert!(b.is_empty() && wide.is_none() && w.is_none());
         let cfg = SearchSeedConfig::default();
-        let (b, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &cfg, false);
+        let (b, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &cfg, false, false);
         assert!(b.is_empty() && wide.is_none() && w.is_none());
         // 100 ppm off: neither 20 nor 40 ppm matches, so the configured search stands.
         let (lib, scans) = fixture(100.0);
         let (b, wide, w) =
-            search_with_widening(&lib, Some(&idx_for(&lib, &cfg)), &scans, &cfg, true);
+            search_with_widening(&lib, Some(&idx_for(&lib, &cfg)), &scans, &cfg, true, false);
         assert!(b.is_empty() && wide.is_none());
         assert_eq!(w.map(|w| (w.wide_confident, w.adopted)), Some((0, false)));
     }
 
     fn idx_for(lib: &Library, cfg: &SearchSeedConfig) -> FragIndex {
         FragIndex::build_mz_only(lib, cfg.fragment_tol_ppm)
+    }
+}
+
+#[cfg(test)]
+mod rt_prior_tests {
+    use super::{rt_prior, run_hashed, SearchSeedParams, SeedLibrary, SeedLibraryKey};
+    use crate::fdr::{count_targets_at_q, target_decoy_q_split};
+    use crate::index::{Candidate, Library};
+    use crate::matchers::fragindex::FragIndex;
+    use mumdia_core::config::{SearchSeedConfig, SeedRtPrior};
+    use mumdia_core::types::{IsolationWindow, Ms2Scan, Peak};
+    use mumdia_io::table::TableFile;
+
+    /// A deterministic uniform in [0, 1).
+    fn lcg(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// 400 real targets on `rt = 60 + 30 iRT` (noise +-10 s) scoring 11-17, and 400 decoys
+    /// plus 400 false targets at random retention times scoring 8-15.5: the plain q crosses
+    /// 1% where the random matches begin, near a score of 15.5.
+    fn table() -> (Vec<f64>, Vec<bool>, Vec<f64>, Vec<f64>) {
+        let mut st = 7u64;
+        let (mut score, mut dec, mut rt, mut irt) = (vec![], vec![], vec![], vec![]);
+        for i in 0..1200 {
+            let x = 100.0 * lcg(&mut st);
+            irt.push(x);
+            if i < 400 {
+                rt.push(60.0 + 30.0 * x + 20.0 * (lcg(&mut st) - 0.5));
+                score.push(11.0 + 6.0 * lcg(&mut st));
+            } else {
+                rt.push(3060.0 * lcg(&mut st));
+                score.push(8.0 + 7.5 * lcg(&mut st));
+            }
+            dec.push(i >= 800);
+        }
+        (score, dec, rt, irt)
+    }
+
+    fn cfg(mode: SeedRtPrior) -> SearchSeedConfig {
+        SearchSeedConfig {
+            rt_prior: mode,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn decoys_at_random_retention_times_lose_rank_and_q_recovers() {
+        let (score, dec, rt, irt) = table();
+        let q0 = target_decoy_q_split(&score, &dec);
+        let before = count_targets_at_q(&q0, &dec, 0.01);
+        assert!(
+            before < 200,
+            "the fixture must start on the cliff ({before})"
+        );
+        for mode in [SeedRtPrior::Filter, SeedRtPrior::Soft] {
+            let (q, s, r) = rt_prior(&score, &dec, &rt, &irt, q0.clone(), &cfg(mode));
+            let after = count_targets_at_q(&q, &dec, 0.01);
+            assert!(r.get("skipped").is_none(), "{mode:?}: {r}");
+            assert_eq!(r["targets_after"], after);
+            assert!(r.get("reverted").is_none());
+            assert!(
+                after >= 350 && after > 2 * before,
+                "{mode:?}: {before} -> {after}"
+            );
+            // What passes is the real targets, not the random ones.
+            let real = (0..400).filter(|&i| q[i] <= 0.01).count();
+            assert!(
+                real as f64 >= 0.97 * after as f64,
+                "{mode:?}: {real} of {after}"
+            );
+            assert!(
+                r["off_curve_decoys"].as_u64().unwrap() > 350,
+                "{mode:?}: {r}"
+            );
+            // Every refit runs while the fit set holds n_start targets, whether or not it
+            // raises a count, and the kept fit is the earliest with the largest T1 + T2 + T5.
+            let fits = r["iterations"].as_array().unwrap();
+            assert_eq!(fits.len(), 4, "{mode:?}: {r}");
+            let sum = |f: &serde_json::Value| {
+                ["t1", "t2", "t5"]
+                    .iter()
+                    .map(|k| f[k].as_u64().unwrap())
+                    .sum::<u64>()
+            };
+            let top = fits.iter().map(sum).max().unwrap();
+            let kept = fits.iter().position(|f| sum(f) == top).unwrap();
+            assert_eq!(r["kept_fit"], kept, "{mode:?}: {r}");
+            assert_eq!(fits[kept]["t1"], after, "{mode:?}: {r}");
+            match mode {
+                // Only `soft` rewrites the score, only downward, and q follows it.
+                SeedRtPrior::Soft => {
+                    let s = s.unwrap();
+                    assert!(s.iter().zip(&score).all(|(a, b)| a <= b));
+                    assert_eq!(q, target_decoy_q_split(&s, &dec));
+                }
+                _ => {
+                    assert!(s.is_none());
+                    assert!(q.iter().filter(|v| **v == 1.0).count() > 700);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_degenerate_fit_is_a_no_op_with_a_reason() {
+        let (score, dec, rt, irt) = table();
+        let q0 = target_decoy_q_split(&score, &dec);
+        for mode in [SeedRtPrior::Filter, SeedRtPrior::Soft] {
+            let c = cfg(mode);
+            // No spread in iRT (every row the same prediction).
+            let flat = vec![3.0; irt.len()];
+            let (q, s, r) = rt_prior(&score, &dec, &rt, &flat, q0.clone(), &c);
+            assert_eq!((q, s.is_none()), (q0.clone(), true));
+            assert!(r["skipped"].as_str().unwrap().contains("no spread"), "{r}");
+            // Fewer usable rows than n_start (iRT missing almost everywhere).
+            let sparse: Vec<f64> = (0..irt.len())
+                .map(|i| if i < 10 { irt[i] } else { f64::NAN })
+                .collect();
+            let (q, s, r) = rt_prior(&score, &dec, &rt, &sparse, q0.clone(), &c);
+            assert_eq!((q, s.is_none()), (q0.clone(), true));
+            assert!(r["skipped"].as_str().unwrap().contains("rt_prior_n_start"));
+        }
+        // `soft` without any spread in the decoy scores has no unit for its penalty.
+        let tied: Vec<f64> = (0..score.len())
+            .map(|i| if dec[i] { 9.0 } else { score[i] })
+            .collect();
+        let qt = target_decoy_q_split(&tied, &dec);
+        let (q, s, r) = rt_prior(&tied, &dec, &rt, &irt, qt.clone(), &cfg(SeedRtPrior::Soft));
+        assert_eq!((q, s.is_none()), (qt, true));
+        assert!(r["skipped"].as_str().unwrap().contains("decoy scores"));
+    }
+
+    /// The best-scoring targets elute off the curve the first fit learns, so the prior can
+    /// only lose here. There is no fallback: the losing ranking is written, and the report
+    /// shows the plain ranking's counts beside it.
+    #[test]
+    fn a_prior_that_ends_below_the_plain_ranking_is_still_written() {
+        let mut st = 11u64;
+        let (mut score, mut dec, mut rt, mut irt) = (vec![], vec![], vec![], vec![]);
+        for i in 0..600 {
+            let x = 100.0 * lcg(&mut st);
+            irt.push(x);
+            let d = i >= 40 && i % 20 == 0;
+            dec.push(d);
+            if i < 40 {
+                // The top 40: targets on a clean curve.
+                rt.push(30.0 * x + lcg(&mut st));
+                score.push(20.0 + lcg(&mut st));
+            } else if d {
+                rt.push(30.0 * x + lcg(&mut st));
+                score.push(5.0 + lcg(&mut st));
+            } else {
+                rt.push(3000.0 * lcg(&mut st));
+                score.push(10.0 + lcg(&mut st));
+            }
+        }
+        let q0 = target_decoy_q_split(&score, &dec);
+        let before = count_targets_at_q(&q0, &dec, 0.01);
+        assert!(before > 100, "{before}");
+        let mut c = cfg(SeedRtPrior::Filter);
+        c.rt_prior_max_iter = 0;
+        let (q, s, r) = rt_prior(&score, &dec, &rt, &irt, q0.clone(), &c);
+        let after = count_targets_at_q(&q, &dec, 0.01);
+        assert!(after < before, "{r}");
+        assert_eq!(r["targets_after"], after);
+        assert!(r["demoted_baseline_targets"].as_u64().unwrap() > 0, "{r}");
+        assert_eq!(r["plain_t1_t2_t5"][0], before, "{r}");
+        assert!(s.is_none() && q != q0);
+        assert!(r.get("reverted").is_none());
+    }
+
+    /// 60 candidates (every third a decoy) with six fragments, one scan each, all at iRT 0.
+    fn stage_fixture() -> (Library, Vec<Ms2Scan>) {
+        let (mut frag_mz, mut frag_int, mut frag_name_id, mut cs) =
+            (vec![], vec![], vec![], vec![]);
+        let frags =
+            |i: usize| -> Vec<f64> { (0..6).map(|k| 200.0 + (i * 6 + k) as f64 * 1.37).collect() };
+        for i in 0..60usize {
+            let start = frag_mz.len();
+            for mz in frags(i) {
+                frag_mz.push(mz as f32);
+                frag_int.push(1.0);
+                frag_name_id.push(0u16);
+            }
+            cs.push(Candidate {
+                candidate_id: i as u32,
+                base_peptide_id: i as u32,
+                peptidoform: format!("PEP{i}"),
+                charge: 2,
+                precursor_mz: 400.0 + i as f64 * 0.5,
+                predicted_irt: 0.0,
+                is_decoy: i % 3 == 0,
+                protein: "P".into(),
+                frag_start: start,
+                n_frag: 6,
+            });
+        }
+        let lib =
+            Library::from_candidates(cs, frag_mz, frag_int, frag_name_id, vec!["f".to_string()]);
+        let window = IsolationWindow {
+            target_mz: 415.0,
+            lower_mz: 390.0,
+            upper_mz: 440.0,
+            im_lower: None,
+            im_upper: None,
+        };
+        let scans = (0..60usize)
+            .map(|i| Ms2Scan {
+                scan_index: i as u32,
+                rt_seconds: 10.0 * i as f64,
+                window,
+                peaks: frags(i)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, mz)| Peak {
+                        mz: mz as f32,
+                        intensity: (100 + 37 * i + k) as f32,
+                    })
+                    .collect(),
+                im: None,
+            })
+            .collect();
+        (lib, scans)
+    }
+
+    /// The table path and report the stage writes for `cfg`, without the tolerance retry
+    /// (the fixture has fewer than 50 targets).
+    fn stage(cfg: &SearchSeedConfig, tag: &str) -> (String, serde_json::Value) {
+        let cfg = &SearchSeedConfig {
+            widen_tol_below: 0,
+            ..cfg.clone()
+        };
+        let (lib, scans) = stage_fixture();
+        let fidx = FragIndex::build_mz_only(&lib, cfg.fragment_tol_ppm);
+        let shared = SeedLibrary {
+            lib,
+            fidx: Some(fidx),
+            key: SeedLibraryKey {
+                precursors: "lib_p.parquet".into(),
+                fragments: "lib_f.parquet".into(),
+                fragment_offset: None,
+                precursor_span: None,
+                fragindex: true,
+                fragment_ordinals: false,
+                tol_bits: cfg.fragment_tol_ppm.to_bits(),
+                bucket_size: 64,
+            },
+        };
+        let dir =
+            std::env::temp_dir().join(format!("mumdia_seed_rt_prior_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("seed.parquet").to_string_lossy().to_string();
+        let w = run_hashed(SearchSeedParams {
+            ms2: "unused_ms2.parquet",
+            library_precursors: "lib_p.parquet",
+            library_fragments: "lib_f.parquet",
+            out: &out,
+            cfg,
+            bucket_size: 64,
+            fragment_offset: None,
+            precursor_span: None,
+            ms2_scans: Some(&scans),
+            emit_calibrants: false,
+            observed_im_q: None,
+            anchor_ladder: None,
+            library: Some(&shared),
+        })
+        .unwrap();
+        let report: serde_json::Value =
+            mumdia_io::json::read_json(&format!("{out}.report.json")).unwrap();
+        assert_eq!(report["content_hash"], w.content_hash);
+        (out, report)
+    }
+
+    /// Off, the stage writes what it wrote before the key existed: no report block, and the
+    /// q of the plain kernel. A prior that cannot fit (every iRT 0) is a no-op: the same
+    /// table bytes, and only the report block naming why.
+    #[test]
+    fn off_and_a_no_op_prior_write_the_plain_seed_table() {
+        let (off_path, off) = stage(&SearchSeedConfig::default(), "off");
+        let t = TableFile::open(&off_path).unwrap();
+        let score = t.f64("score").unwrap();
+        let dec: Vec<bool> = t
+            .str("label")
+            .unwrap()
+            .iter()
+            .map(|l| l == "decoy")
+            .collect();
+        assert!(score.len() >= 30, "the fixture must reach n_start");
+        assert_eq!(
+            t.f64("spectrum_q").unwrap(),
+            target_decoy_q_split(&score, &dec)
+        );
+        let mut keys: Vec<String> = off["params"].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "fdr_seed",
+                "fragment_tol_ppm",
+                "min_matched_peaks",
+                "report_psms",
+                "top_n_peaks"
+            ]
+        );
+        for mode in [SeedRtPrior::Filter, SeedRtPrior::Soft] {
+            let (_, on) = stage(&cfg(mode), &format!("{mode:?}"));
+            assert_eq!(on["content_hash"], off["content_hash"], "{mode:?}");
+            assert!(
+                on["params"]["rt_prior"]["skipped"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no spread"),
+                "{on}"
+            );
+        }
     }
 }

@@ -19,7 +19,7 @@ calibrates 1/K0 and fragment masses at the relaxed anchor cut, and a run that ta
 bootstrap search takes both calibrations from it. The rescore prefilter now also fits on a
 whole single-cell plate, so the pooled rescore of such a plate no longer receives every PSM. New
 opt-in keys judge the support gate at a candidate's best peaks and set the second pass's
-support gate on its own. The desktop application refuses the ZT Scan preset on files that are
+support gate on its own. An opt-in retention-time prior can re-rank the seed search of a run whose seed finds few confident targets. The desktop application refuses the ZT Scan preset on files that are
 not ZT Scan runs. A search without 1/K0 gives the same output as with `0.15.1`, unless its
 rescore prefilter used to stand aside for lack of confident targets.
 
@@ -256,6 +256,27 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Added
 
+- **`search_seed.rt_prior`: a retention-time prior on the seed's ranking (opt-in, default
+  `off`; docs/07_search_seed.md, "Retention-time prior").** The seed ranks candidates by
+  hyperscore alone, so on a hard run (immunopeptidomics, single cells, 200 pg) a few random
+  matches decide whether any target reaches seed q 1%, and the mass, 1/K0 and RT calibrations
+  starve together. With the key set, a robust LOESS of observed RT on the library's iRT is
+  fitted over the best-scoring rows (labels unseen), then refitted on the confident targets;
+  `soft` lowers each PSM's score by its distance from that curve in robust units of the decoy
+  scores, `filter` takes PSMs beyond `rt_prior_k` median residuals out of the q pool. Up to
+  three refits run on the targets at q 2%, and the fit with the most targets at q 1, 2 and 5%
+  together is written; there is no fallback to the plain ranking, whose counts the report keeps
+  beside the fit's. The prior stands down with a warning on a native or placeholder iRT or a
+  degenerate fit; a grouped run is refused.
+  Every reader of the seed's q, including the tolerance retry's decision, sees the result; the
+  seed report's `rt_prior` block records each fit and how many of the plain ranking's
+  confident targets were demoted. In an offline simulation on existing seed tables (seed q,
+  not identifications) `soft` raised the targets at seed q 1% by 18-156% across eight
+  diaPASEF sets and by 4.7% on an E. coli entrapment run, at an entrapment share of 0.80% ->
+  0.84%, and `filter` was never below the plain ranking on nine sets without 1/K0; through the
+  engine, `soft` took the seed of an HLA-I run with no confident target to 436 at seed q 1%. Not yet
+  measured through the engine: anchors, windows, identifications and entrapment FDP. Off,
+  every artifact and the configuration hash are unchanged.
 - **`extract.memory_budget_gib` and `extract.hit_budget_gib`: extract's memory bounded by a
   budget, with every table the same file (docs/09, "Memory budget" and "Bounded hit memory";
   supersedes the draft #385).** The streamed extraction probed a batch of `windows_in_flight`
