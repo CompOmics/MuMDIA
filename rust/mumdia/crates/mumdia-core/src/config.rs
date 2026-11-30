@@ -1532,7 +1532,94 @@ pub struct SearchSeedConfig {
     /// Omitted from the canonical configuration at its default.
     #[serde(skip_serializing_if = "is_default_widen_tol_factor")]
     pub widen_tol_factor: f64,
+    /// Retention-time prior on the seed's ranking (docs/07_search_seed.md, "Retention-time
+    /// prior"). After the search, fit a robust LOESS of observed RT on the library's
+    /// predicted iRT over the `rt_prior_n_start` best-scoring rows (labels unseen), with `s`
+    /// the median absolute residual of the fit rows. `soft`: subtract
+    /// `rt_prior_lambda x sd x max(0, |residual| / s - rt_prior_c)` from every PSM's score,
+    /// `sd` being 1.4826 x the MAD of the decoys' scores, and recompute q; the written
+    /// `score` is the penalised one. `filter`: take the PSMs with `|residual| > rt_prior_k x
+    /// s` out of the q pool (`spectrum_q` 1) and recompute q over the rest. Both refit on the
+    /// targets at `rt_prior_q_fit` up to `rt_prior_max_iter` times while the count at
+    /// `fdr_seed` rises, and keep the plain ranking when the prior ends below it. Every
+    /// reader of the seed's `score` and `spectrum_q` (mass calibration, 1/K0 and RT anchors,
+    /// the tolerance retry's decision) then sees the prior. A no-op with a warning when the
+    /// fit is degenerate or the library's iRT is the native model's. Refused with
+    /// `groups.window_groups > 1`. Default `off`; benchmark-gated. Omitted from the
+    /// canonical configuration at its default, like the five keys below.
+    #[serde(skip_serializing_if = "SeedRtPrior::is_off")]
+    pub rt_prior: SeedRtPrior,
+    /// `filter`: the window half-width in median absolute residuals (> 0).
+    #[serde(skip_serializing_if = "is_default_rt_prior_k")]
+    pub rt_prior_k: f64,
+    /// `soft`: the penalty per median absolute residual beyond `rt_prior_c`, in robust
+    /// standard deviations of the decoy scores (>= 0).
+    #[serde(skip_serializing_if = "is_default_rt_prior_lambda")]
+    pub rt_prior_lambda: f64,
+    /// `soft`: residuals up to this many median absolute residuals carry no penalty (>= 0).
+    #[serde(skip_serializing_if = "is_default_rt_prior_c")]
+    pub rt_prior_c: f64,
+    /// Rows of the first, label-blind fit, and the fewest targets a refit needs (>= 10).
+    #[serde(skip_serializing_if = "is_default_rt_prior_n_start")]
+    pub rt_prior_n_start: usize,
+    /// The q at which targets enter a refit, in (0, 1].
+    #[serde(skip_serializing_if = "is_default_rt_prior_q_fit")]
+    pub rt_prior_q_fit: f64,
+    /// Refits after the label-blind fit (0 = that fit only).
+    #[serde(skip_serializing_if = "is_default_rt_prior_max_iter")]
+    pub rt_prior_max_iter: usize,
 }
+
+/// `search_seed.rt_prior`: what the seed does with retention time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedRtPrior {
+    /// The seed never reads retention time (the behaviour before the key existed).
+    #[default]
+    Off,
+    /// A score penalty that grows with the distance from a self-calibrated iRT-to-RT curve.
+    Soft,
+    /// PSMs far off that curve leave the q pool.
+    Filter,
+}
+
+impl SeedRtPrior {
+    fn is_off(&self) -> bool {
+        *self == SeedRtPrior::Off
+    }
+}
+
+const DEFAULT_RT_PRIOR_K: f64 = 4.0;
+const DEFAULT_RT_PRIOR_LAMBDA: f64 = 0.5;
+const DEFAULT_RT_PRIOR_C: f64 = 2.0;
+const DEFAULT_RT_PRIOR_N_START: usize = 30;
+const DEFAULT_RT_PRIOR_Q_FIT: f64 = 0.02;
+const DEFAULT_RT_PRIOR_MAX_ITER: usize = 3;
+
+fn is_default_rt_prior_k(v: &f64) -> bool {
+    *v == DEFAULT_RT_PRIOR_K
+}
+
+fn is_default_rt_prior_lambda(v: &f64) -> bool {
+    *v == DEFAULT_RT_PRIOR_LAMBDA
+}
+
+fn is_default_rt_prior_c(v: &f64) -> bool {
+    *v == DEFAULT_RT_PRIOR_C
+}
+
+fn is_default_rt_prior_n_start(v: &usize) -> bool {
+    *v == DEFAULT_RT_PRIOR_N_START
+}
+
+fn is_default_rt_prior_q_fit(v: &f64) -> bool {
+    *v == DEFAULT_RT_PRIOR_Q_FIT
+}
+
+fn is_default_rt_prior_max_iter(v: &usize) -> bool {
+    *v == DEFAULT_RT_PRIOR_MAX_ITER
+}
+
 impl Default for SearchSeedConfig {
     fn default() -> Self {
         Self {
@@ -1549,6 +1636,13 @@ impl Default for SearchSeedConfig {
             frag_tol_mad_k: 0.0,
             widen_tol_below: DEFAULT_WIDEN_TOL_BELOW,
             widen_tol_factor: DEFAULT_WIDEN_TOL_FACTOR,
+            rt_prior: SeedRtPrior::Off,
+            rt_prior_k: DEFAULT_RT_PRIOR_K,
+            rt_prior_lambda: DEFAULT_RT_PRIOR_LAMBDA,
+            rt_prior_c: DEFAULT_RT_PRIOR_C,
+            rt_prior_n_start: DEFAULT_RT_PRIOR_N_START,
+            rt_prior_q_fit: DEFAULT_RT_PRIOR_Q_FIT,
+            rt_prior_max_iter: DEFAULT_RT_PRIOR_MAX_ITER,
         }
     }
 }
@@ -6524,6 +6618,45 @@ impl Config {
                 self.search_seed.widen_tol_factor
             )));
         }
+        let s = &self.search_seed;
+        if !(s.rt_prior_k.is_finite() && s.rt_prior_k > 0.0) {
+            return Err(Invalid(format!(
+                "search_seed.rt_prior_k must be finite and > 0 (got {})",
+                s.rt_prior_k
+            )));
+        }
+        for (key, v) in [
+            ("rt_prior_lambda", s.rt_prior_lambda),
+            ("rt_prior_c", s.rt_prior_c),
+        ] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(Invalid(format!(
+                    "search_seed.{key} must be finite and >= 0 (got {v})"
+                )));
+            }
+        }
+        if s.rt_prior_n_start < 10 {
+            return Err(Invalid(format!(
+                "search_seed.rt_prior_n_start must be at least 10 (got {})",
+                s.rt_prior_n_start
+            )));
+        }
+        if !(s.rt_prior_q_fit > 0.0 && s.rt_prior_q_fit <= 1.0) {
+            return Err(Invalid(format!(
+                "search_seed.rt_prior_q_fit must be in (0, 1] (got {})",
+                s.rt_prior_q_fit
+            )));
+        }
+        // seed-pool re-estimates every band's q over the union, so a band-local prior would
+        // be thrown away there.
+        if s.rt_prior != SeedRtPrior::Off && self.groups.window_groups > 1 {
+            return Err(Invalid(
+                "search_seed.rt_prior is not supported with groups.window_groups > 1: \
+                 seed-pool re-estimates the bands' q over their union. Use window_groups = 1 \
+                 or rt_prior = off."
+                    .into(),
+            ));
+        }
         if !(self.rescore.shadow_im_tolerance.is_finite()
             && self.rescore.shadow_im_tolerance >= 0.0)
         {
@@ -8236,6 +8369,52 @@ mod tests {
         off.search_seed.widen_tol_below = 0;
         assert!(off.validate().is_ok());
         assert!(off.canonical_json().contains(r#""widen_tol_below":0"#));
+    }
+
+    /// `search_seed.rt_prior` and its keys stay out of the canonical configuration at their
+    /// defaults, enter it when set, are range-checked, and are refused on a grouped run.
+    #[test]
+    fn the_seed_rt_prior_is_off_and_out_of_the_canonical_json_by_default() {
+        let c = Config::default();
+        assert_eq!(c.search_seed.rt_prior, SeedRtPrior::Off);
+        // `extract` has rt_prior keys of its own; this is the seed's section.
+        let seed_keys = |c: &Config| -> Vec<String> {
+            let v: serde_json::Value = serde_json::from_str(&c.canonical_json()).unwrap();
+            v["search_seed"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with("rt_prior"))
+                .cloned()
+                .collect()
+        };
+        assert!(seed_keys(&c).is_empty());
+        let mut on = Config::default();
+        on.search_seed.rt_prior = SeedRtPrior::Soft;
+        assert!(on.validate().is_ok());
+        assert_eq!(seed_keys(&on), ["rt_prior"]);
+        assert!(on.canonical_json().contains(r#""rt_prior":"soft""#));
+        let parsed: Config =
+            serde_json::from_str(r#"{"search_seed": {"rt_prior": "filter", "rt_prior_k": 5}}"#)
+                .unwrap();
+        assert_eq!(
+            (parsed.search_seed.rt_prior, parsed.search_seed.rt_prior_k),
+            (SeedRtPrior::Filter, 5.0)
+        );
+        let bad: [fn(&mut SearchSeedConfig); 5] = [
+            |s| s.rt_prior_k = 0.0,
+            |s| s.rt_prior_lambda = -1.0,
+            |s| s.rt_prior_c = f64::NAN,
+            |s| s.rt_prior_n_start = 5,
+            |s| s.rt_prior_q_fit = 0.0,
+        ];
+        for f in bad {
+            let mut c = Config::default();
+            f(&mut c.search_seed);
+            assert!(c.validate().is_err());
+        }
+        on.groups.window_groups = 4;
+        assert!(on.validate().is_err());
     }
 
     /// `digest.cleavage_rule` belongs to `enzyme = "custom"` only, a custom rule must

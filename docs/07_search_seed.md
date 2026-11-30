@@ -405,6 +405,108 @@ anchor count the retention-time fit needs (`rt_im_train`). The bands of a groupe
 retry, because `seed-pool` pools their calibrants and refits one calibration at one
 tolerance; a grouped run whose seed has too few anchors stops instead (docs/33 section 4c).
 
+### Retention-time prior (`rt_prior`, opt-in)
+
+The seed ranks each candidate by the hyperscore of its best scan and never reads retention
+time. On a hard run (an immunopeptidomics search of a 379 M-precursor non-specific library, a
+single cell, 200 pg) only a few hundred targets, or none, reach `fdr_seed`, and the q of
+`(decoys + 1) / targets` then sits on a cliff: one decoy at rank 145 turned 203 anchors into 0
+on one HLA-I run. The mass calibration, the 1/K0 calibration and the RT anchors all starve
+together (docs/08 section 4j). Relaxing the anchor cut to 5% widens what is calibrated (RT
+window p95 x2.1-2.4, 1/K0 holdout p95 +50-80%, measured) rather than finding more of it.
+
+Most of the random matches that close the cliff elute far from where the library's iRT puts
+them. `search_seed.rt_prior` uses that, after the search and before anything reads the seed's
+q (`rt_prior`, called from `seed_q`):
+
+1. The first fit is a robust LOESS of observed RT on the library's `predicted_irt` (span 0.3,
+   two bisquare passes, the engine's `calibrate::Loess`) over the `rt_prior_n_start`
+   best-scoring rows, labels unseen (ties by row, the q kernel's order). `s` is the median
+   absolute residual of the fit rows.
+2. Every row is re-ranked by its residual `r`:
+   - `soft`: `score' = score - rt_prior_lambda * sd * max(0, |r| / s - rt_prior_c)`, where
+     `sd` is 1.4826 times the MAD of every decoy row's score (a fixed hyperscore unit does not
+     carry across runs). q is recomputed over every row on `score'`.
+   - `filter`: a row with `|r| > rt_prior_k * s` leaves the q pool (`spectrum_q` 1.0, the row
+     stays in the table) and q is recomputed over the rest.
+
+   A row without a finite residual (no predicted iRT) is left alone. There is no window
+   floor: a 30 s floor cost most of the gain on 5-minute gradients.
+3. The fit is repeated on the targets at `rt_prior_q_fit` under the current ranking, while
+   there are at least `rt_prior_n_start` of them, at most `rt_prior_max_iter` times, and a
+   refit is kept only while it raises the count at `fdr_seed`. The iteration is needed: a
+   first fit over 30 rows makes `s` far too tight on bulk input (a 3 s window), and in the
+   simulation below the entrapment run lost 10% of its confident targets without it.
+4. When the kept ranking has fewer targets at `fdr_seed` than the plain one, the plain ranking
+   is written (`reverted`).
+
+What is written. Under `soft` the table's `score` column is the penalised `score'`, and
+`spectrum_q` its q; under `filter` `score` is the hyperscore, and `spectrum_q` is 1.0 for the
+rows outside the window. Everything that reads the seed table then sees the prior: the mass
+calibrants and the anchors' observed 1/K0 (selected on `spectrum_q` in this stage), the
+anchor plan of `rt_im_train.relax_im_mass_anchors` (`plan_from_best_q`, which relaxes less
+often once more targets pass), the decoy-corrected 1/K0 window sizing of `observed_im_q`
+(off-curve targets and decoys leave or sink in that pool alike), `rt-im-train`, the multi-head
+calibration's seed anchors, `ms1cal`, and the `seed_score` / `seed_identified` features. The
+tolerance retry (`widen_tol_below`) judges both of its searches by the q with the prior, so a
+run the prior lifts over 50 confident targets does not retry.
+
+The report gains an `rt_prior` block under `params`: the mode and its keys, `targets_before`
+and `targets_after` (at `fdr_seed`), each fit (`fit_rows`, `s_s`, `w_s` in seconds,
+`targets`, the rows beyond the edge as `off_curve_targets` / `off_curve_decoys`, whether it
+was kept), `demoted_baseline_targets` (the plain ranking's confident targets the prior pushes
+out: the PSMs where the library iRT and the observed RT disagree, which the multi-head
+calibration downstream corrects, so watch whether its fit and `w_rt` narrow) and `reverted`.
+One INFO line says the same.
+
+It is a no-op, with a warning and a `skipped` reason in the block, when:
+
+- the library's retention times are the native model's: its `<precursors>.report.json` names
+  `native-rt-v1`, which is also the placeholder a FASTA build writes under
+  `predict_frag.defer_deeplc_to_multihead` (the default) before the multi-head calibration
+  re-predicts every row. Native iRT residuals are 4-6x the library model's; the prior barely
+  acts there and at `k` 3 it lost 4-9% on bulk in simulation. A FASTA search reaches the
+  prior only when its library carries DeepLC's predictions (`rt_predictor = deeplc` with the
+  deferral off or not applicable). The decision reads the library's model identity, never the
+  instrument. A library without a report (an imported one) is taken as usable;
+- fewer than `rt_prior_n_start` rows have a finite score, RT and iRT;
+- the first fit rows have no spread in iRT or RT, or a zero median residual;
+- under `soft`, the decoy scores have no spread.
+
+Refused with `groups.window_groups > 1`, because `seed-pool` re-estimates the bands' q over
+their union; a band built in code skips it with a warning. Off (the default) the stage never
+reads retention time, and the seed table, its report and the configuration hash are
+byte-identical to before the key existed, with or without 1/K0.
+
+Offline seed-q simulation, not identifications: each number is targets at seed q 1% on an
+existing seed table, re-ranked in Python, so a candidate whose best scan the prior demotes
+cannot fall back to another scan as it could in the engine.
+
+- diaPASEF, 226 runs, `soft` with the defaults, summed over the runs of each set: 200 pg HeLa
+  +53%, 250 pg timsTOF Ultra +44%, 1 ng HeLa +79%, three single-cell sets +48%, +70% and
+  +156%, ProteoBench HYE +32%, 50 ng 5-minute gradients +18%, E. coli entrapment +4.7% with
+  the entrapment share of the confident targets 0.80% -> 0.84% (40 -> 44, within noise). One
+  of 226 runs ended lower; the safety net keeps its plain ranking (138 -> 179 targets).
+- diaPASEF, `filter`: the best setting was `n_start` 50, `k` 4, `q_fit` 0.02; `k` 3 lost 7% on
+  the entrapment run. An earlier pass on single runs (one fit, `k` 3, 100-400 fit rows): HLA-I
+  run 0 / 204 / 786 targets at q 1 / 2 / 5% -> about 405-440 / 660-810 / 835-980 with 11-16%
+  of the decoys kept; 200 pg HeLa 714 / 866 / 1085 -> 861-919 / 1017-1272 / 1512-1731; a
+  single cell 0 / 0 / 70 -> 128 / 133 / 144 at 100 fit rows only (more rows broke the first
+  fit, which is why the prior iterates); bulk E. coli entrapment 5007 at 1% lost at `k` 3
+  (4212-4587) and was neutral at `k` 5-8 (4921-5029).
+- Without 1/K0, on the library's iRT, `filter` with `n_start` 50 and `k` 5 was never below the
+  plain ranking at 1%: Astral HYE +22%, Orbitrap AIF +20%, Exploris +30%, Q Exactive HeLa
+  +22%, phospho +11%, immunopeptidomics about 3x, low input +50-69%, two single cells with no
+  anchors 0 -> 136 and 217, blanks still 0. The AIF entrapment share went 1.05% -> 1.02%
+  (1.21% at `k` 3). `k` 8 gave 0 at 1% on both single cells. The prior pushed 2-5% of the
+  plain ranking's confident targets out.
+
+Open: no measurement through the engine yet, of seed counts or of what follows (anchors, RT
+and 1/K0 windows, identifications, entrapment FDP); the LOESS differs from the simulation's
+(its grid is 200 points spaced evenly over the fit's iRT range, where the simulation used
+150 quantiles, and fit sets above 3,000 rows are thinned by a fixed stride in both); `soft`
+changes the `seed_score` feature the rescorer sees.
+
 ### How the outputs are consumed
 
 `run` writes the seed to `seed_psms.parquet` (`run.rs:218-235`) and passes
@@ -470,6 +572,13 @@ on load.
 | `frag_tol_mad_k` | `0.0` | `> 0`: the learned tolerance is `frag_tol_mad_k * 1.4826 * MAD` instead of `1.5 * P95`, and the second pass refits the offset only (step 6); omitted from the canonical configuration at the default; benchmark-gated |
 | `widen_tol_below` | `50` | fewer confident targets than this at `fragment_tol_ppm`: search once more at `fragment_tol_ppm * widen_tol_factor` and keep the wider search when it finds more ("Tolerance retry" above); not applied to the bands of a grouped run; `0` = off; omitted from the canonical configuration at the default |
 | `widen_tol_factor` | `2.0` | the retry's tolerance factor, `> 1`; omitted from the canonical configuration at the default |
+| `rt_prior` | `off` | `soft` (the recommended mode) or `filter`: re-rank the seed by distance from a self-calibrated iRT-to-RT curve before anything reads its q ("Retention-time prior" above); refused with `groups.window_groups > 1`; omitted from the canonical configuration at the default, as are the five keys below; benchmark-gated |
+| `rt_prior_lambda` | `0.5` | `soft`: penalty per median absolute residual beyond `rt_prior_c`, in robust SDs of the decoy scores, `>= 0` |
+| `rt_prior_c` | `2.0` | `soft`: residuals up to this many median absolute residuals carry no penalty, `>= 0` |
+| `rt_prior_k` | `4.0` | `filter`: window half-width in median absolute residuals, `> 0` |
+| `rt_prior_n_start` | `30` | rows of the first, label-blind fit, and the fewest targets a refit needs, `>= 10` (`filter` measured best at 50) |
+| `rt_prior_q_fit` | `0.02` | q at which targets enter a refit, in `(0, 1]` |
+| `rt_prior_max_iter` | `3` | refits after the first fit (`0` = that fit only) |
 
 `bucket_size` for the bucketed Library index is taken from `cfg.extract.bucket_size`,
 not from `SearchSeedConfig` (`run.rs:225`). The 50 ppm mass-calibration search

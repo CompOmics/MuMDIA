@@ -1336,6 +1336,104 @@
       "source_struct": "SearchSeedConfig"
     },
     {
+      "path": "search_seed.rt_prior",
+      "name": "rt_prior",
+      "section": "search_seed",
+      "rust_type": "SeedRtPrior",
+      "kind": "enum",
+      "optional": false,
+      "default": "off",
+      "default_text": "`off`",
+      "help": "Retention-time prior on the seed's ranking (docs/07_search_seed.md, \"Retention-time prior\"). After the search, fit a robust LOESS of observed RT on the library's predicted iRT over the `rt_prior_n_start` best-scoring rows (labels unseen), with `s` the median absolute residual of the fit rows. `soft`: subtract `rt_prior_lambda x sd x max(0, |residual| / s - rt_prior_c)` from every PSM's score, `sd` being 1.4826 x the MAD of the decoys' scores, and recompute q; the written `score` is the penalised one. `filter`: take the PSMs with `|residual| > rt_prior_k x s` out of the q pool (`spectrum_q` 1) and recompute q over the rest. Both refit on the targets at `rt_prior_q_fit` up to `rt_prior_max_iter` times while the count at `fdr_seed` rises, and keep the plain ranking when the prior ends below it. Every reader of the seed's `score` and `spectrum_q` (mass calibration, 1/K0 and RT anchors, the tolerance retry's decision) then sees the prior. A no-op with a warning when the fit is degenerate or the library's iRT is the native model's. Refused with `groups.window_groups > 1`. Default `off`; benchmark-gated. Omitted from the canonical configuration at its default, like the five keys below.",
+      "gates": [
+        "benchmark-gated"
+      ],
+      "source_struct": "SearchSeedConfig",
+      "choices": [
+        "off",
+        "soft",
+        "filter"
+      ]
+    },
+    {
+      "path": "search_seed.rt_prior_k",
+      "name": "rt_prior_k",
+      "section": "search_seed",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": null,
+      "default_text": null,
+      "help": "`filter`: the window half-width in median absolute residuals (> 0).",
+      "gates": [],
+      "source_struct": "SearchSeedConfig"
+    },
+    {
+      "path": "search_seed.rt_prior_lambda",
+      "name": "rt_prior_lambda",
+      "section": "search_seed",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": null,
+      "default_text": null,
+      "help": "`soft`: the penalty per median absolute residual beyond `rt_prior_c`, in robust standard deviations of the decoy scores (>= 0).",
+      "gates": [],
+      "source_struct": "SearchSeedConfig"
+    },
+    {
+      "path": "search_seed.rt_prior_c",
+      "name": "rt_prior_c",
+      "section": "search_seed",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": null,
+      "default_text": null,
+      "help": "`soft`: residuals up to this many median absolute residuals carry no penalty (>= 0).",
+      "gates": [],
+      "source_struct": "SearchSeedConfig"
+    },
+    {
+      "path": "search_seed.rt_prior_n_start",
+      "name": "rt_prior_n_start",
+      "section": "search_seed",
+      "rust_type": "usize",
+      "kind": "integer",
+      "optional": false,
+      "default": null,
+      "default_text": null,
+      "help": "Rows of the first, label-blind fit, and the fewest targets a refit needs (>= 10).",
+      "gates": [],
+      "source_struct": "SearchSeedConfig"
+    },
+    {
+      "path": "search_seed.rt_prior_q_fit",
+      "name": "rt_prior_q_fit",
+      "section": "search_seed",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": null,
+      "default_text": null,
+      "help": "The q at which targets enter a refit, in (0, 1].",
+      "gates": [],
+      "source_struct": "SearchSeedConfig"
+    },
+    {
+      "path": "search_seed.rt_prior_max_iter",
+      "name": "rt_prior_max_iter",
+      "section": "search_seed",
+      "rust_type": "usize",
+      "kind": "integer",
+      "optional": false,
+      "default": null,
+      "default_text": null,
+      "help": "Refits after the label-blind fit (0 = that fit only).",
+      "gates": [],
+      "source_struct": "SearchSeedConfig"
+    },
+    {
       "path": "rt_im_train.calibration_method",
       "name": "calibration_method",
       "section": "rt_im_train",
