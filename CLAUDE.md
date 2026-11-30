@@ -458,7 +458,7 @@ fine-tuning also is not guaranteed deterministic.
   `rt_im_train.anchor_x_filter`, `rescore.shadow_im_tolerance` and the cross-run quant
   selectors. Promote one only in its own change, with entrapment and a second acquisition
   (docs/35 section 14).
-- The diaPASEF default (since 0.16.0; docs/35 section 11, "The diaPASEF default"), five settings
+- The diaPASEF default (since 0.16.0; docs/35 section 11, "The diaPASEF default"), six settings
   that act only on spectra with per-peak 1/K0: `convert.tdf_min_points = "auto"` (1, keep
   single-ion centroids, when the runs' median share of MS2 intensity in single ion events is at
   least 0.5; 2 below it and for a library of more than 100 M precursors or a non-specific digest,
@@ -468,7 +468,17 @@ fine-tuning also is not guaranteed deterministic.
   default windows in flight on such a run; `mbr.second_pass_gate_support_min` unset = 0 (no
   support gate in the second pass); `convert.tdf_ms1_denoise` false; `extract.prec_tol_ppm`
   unset = 10 ppm (3 without 1/K0; resolved before hashing when every input is a diaPASEF `.d`,
-  written as 3 unset so 3D hashes stay). Fleet, three NN seeds, precursors per run at
+  written as 3 unset so 3D hashes stay); `search_seed.rt_prior` unset = `soft` (resolved before
+  hashing when every input is a diaPASEF `.d` and the runs are not grouped; `off` and absent from
+  the canonical config otherwise, so 3D hashes stay). The prior fits a label-free robust LOESS of
+  observed RT on predicted iRT over the top seed rows, penalises PSMs by their residual and refits
+  on the confident targets; on a FASTA library whose iRT is the deferred placeholder the seed
+  predicts DeepLC base-model iRT for its own rows only (`irt_source` in the seed report; 70k
+  peptidoforms about 8 s). On top of the other five, precursors per run at `run_psm_q` 1%, off ->
+  soft: 200 pg +7.1%, 250 pg Ultra +3.9%, 1 ng +3.2% (three seeds each), ProteoBench HYE +2.1%
+  (two seeds), decoy fraction unchanged, 0 IDs in blanks; one Astral 3D run neutral (-0.1%, one
+  seed), hence diaPASEF-only. TODO(entrapment): E. coli entrapment FDP with the prior on.
+  For the first five settings: fleet, three NN seeds, precursors per run at
   `run_psm_q` 1%, 0.15.1 -> default: 200 pg HeLa 1,847 -> 8,680, 1 ng 7,154 -> 23,512, 250 pg
   Ultra 4,775 -> 10,744, ProteoBench HYE 90,702 -> 98,306; E. coli entrapment 16,139 real
   precursors at FDP 0.41% -> 16,415 at 0.41%; 0 IDs in blanks; decoy fraction 0.98-0.99%.

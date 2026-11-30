@@ -521,7 +521,7 @@ default, precursors per run at `run_psm_q` 1%:
 | 1 ng HeLa | 3 | +3.2% |
 | ProteoBench diaPASEF HYE | 2 | +2.1% |
 | 13 single cells | 1 | +2.6% |
-| Astral HYE, 5-minute gradient (no 1/K0) | 1 | -0.1%, wall +37% |
+| Astral HYE, 5-minute gradient (no 1/K0) | 1 | -0.1% (wall not comparable: arms on different hosts) |
 
 The decoy fraction stayed at 0.98-1.00% in every arm, the blank runs gave 0 identifications,
 and the largest process was lower or equal on every diaPASEF set. The foreign-species share,

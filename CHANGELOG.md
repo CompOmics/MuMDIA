@@ -285,7 +285,7 @@ than a number. Both are recorded in every run's `manifest.json`.
   ProteoBench diaPASEF HYE +2.1% (two seeds), 13 single cells +2.6% (one seed), the decoy
   fraction unchanged at 0.98-1.00%, 0 identifications in the blanks, the largest process lower
   or equal on every set; the foreign-species share 0.73% -> 0.76% on a pure-human 250 pg set and
-  0.21% -> 0.25% at 200 pg. A 5-minute Astral run without 1/K0 measured -0.1% at +37% wall,
+  0.21% -> 0.25% at 200 pg. A 5-minute Astral run without 1/K0 measured -0.1% (one seed),
   which is why the default is diaPASEF-only. On a library whose iRT is the native model's or
   the placeholder of a deferred DeepLC pass (a FASTA search under
   `predict_frag.defer_deeplc_to_multihead`), the seed predicts DeepLC's iRT for the
