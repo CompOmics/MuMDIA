@@ -805,6 +805,8 @@ mod tests {
     fn cfg(min_seed: usize) -> Config {
         let mut c = Config::default();
         c.rt_im_train.min_seed_for_calibration = min_seed;
+        // Opt-in since 0.16.0; these tests exercise the key on.
+        c.rt_im_train.bootstrap_im_mass_anchors = true;
         c
     }
 

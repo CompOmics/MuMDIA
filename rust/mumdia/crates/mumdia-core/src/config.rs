@@ -1949,10 +1949,11 @@ pub struct RtImTrainConfig {
     /// the same invocation counts: a recalibration an earlier invocation left in the
     /// directory is cleared and never read. Fewer than `min_seed_for_calibration` confident
     /// targets with a 1/K0, an unreadable table or mass calibration, or any other failure,
-    /// keeps the seed's calibrations with a warning. Default on (0.16.0, measurement pending;
-    /// docs/08_rt_im_train.md section 4k). Omitted from the canonical configuration at its
-    /// default.
-    #[serde(skip_serializing_if = "is_true")]
+    /// keeps the seed's calibrations with a warning. Opt-in, default off (0.16.0): it fires on
+    /// every run that takes the bootstrap pass, including well-anchored bulk runs, where it
+    /// cost real entrapment precursors (docs/08_rt_im_train.md section 4k). Omitted from the
+    /// canonical configuration at its default.
+    #[serde(skip_serializing_if = "is_false")]
     pub bootstrap_im_mass_anchors: bool,
     /// DeepLC fine-tune training epochs (passed to `deeplc_finetune.py --epochs`).
     /// Early stopping with `finetune_patience` usually halts before this cap, so it
@@ -2298,7 +2299,7 @@ impl Default for RtImTrainConfig {
             multihead_anchors: MultiheadAnchors::Auto,
             multihead_search_below: 2500,
             relax_im_mass_anchors: true,
-            bootstrap_im_mass_anchors: true,
+            bootstrap_im_mass_anchors: false,
             finetune_epochs: 25,   // deeplc_finetune.py default
             finetune_patience: 10, // deeplc_finetune.py default
             finetune_batch: 0,     // 0 = auto-scale to seed size

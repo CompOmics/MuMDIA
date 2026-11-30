@@ -1210,7 +1210,7 @@ diaPASEF refuses grouped runs anyway. `relax_im_mass_anchors = false` restores t
 behaviour exactly. Measurement pending: the arms are both keys on, this key alone, and
 neither.
 
-### 4k. The final pass's 1/K0 and mass calibration from the bootstrap search: `bootstrap_im_mass_anchors` (default on, 0.16.0)
+### 4k. The final pass's 1/K0 and mass calibration from the bootstrap search: `bootstrap_im_mass_anchors` (opt-in, 0.16.0)
 
 The bootstrap pass of section 4f (`multihead_anchors = auto` takes it on every run with 1/K0
 that adapts the library) finds far more confident targets than the seed: 1,364 accepted at
@@ -1271,8 +1271,18 @@ pass floors its 1/K0 window at the first pass's `w_im`, so it inherits the boots
 window. `localise` reads the mass calibration extract matched with, under `run` and under
 `run-experiment` without the second pass; after a second pass it keeps the first-pass seed's,
 as before, and `mumdia mobilogram` reads the seed's.
-`bootstrap_im_mass_anchors = false` restores the previous behaviour exactly; without 1/K0
-nothing is written or read. Measurement pending.
+`bootstrap_im_mass_anchors = false`, the default, is the previous behaviour exactly; without
+1/K0 nothing is written or read.
+
+Measured with `relax_im_mass_anchors` on in both arms (gate campaign, process-tree peaks): the
+two-run HLA-I experiment 1,622 -> 1,687.5 precursors per run at `run_psm_q` 1% (one seed), but
+the E. coli entrapment run 16,317 real precursors (one seed) -> 15,912 (mean of three seeds),
+ProteoBench diaPASEF HYE 95,204 -> 94,678 precursors per run, and the 52-cell single-cell
+plate was stopped by the memory watchdog in rescore at 380 GB. The bootstrap pass runs on every
+run with 1/K0 that adapts the library, whatever its seed anchor count, so the key also
+recalibrates bulk runs that already had thousands of seed anchors (4,295 on the entrapment
+run). It is therefore opt-in; a variant limited to runs whose seed is short of anchors is not
+implemented.
 
 ### 5. Optional adaptive per-region window (default off)
 

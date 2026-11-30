@@ -429,7 +429,7 @@ than a number. Both are recorded in every run's `manifest.json`.
   grouped band and a run without 1/K0 are unchanged; `false` restores the
   previous behaviour. Measurement pending.
 - **diaPASEF: the final pass takes its 1/K0 and fragment mass calibration from the bootstrap
-  search (`rt_im_train.bootstrap_im_mass_anchors`, default on; docs/08 section 4k, docs/35
+  search (`rt_im_train.bootstrap_im_mass_anchors`, opt-in; docs/08 section 4k, docs/35
   section 4).** The bootstrap pass finds several times the seed's confident targets (1,364 at
   1% against 179 seed anchors on run 1 of that experiment) but refitted only the multi-head
   RT library. After its rescore it now writes its PSMs at 1%, and every PSM up to the 1/K0
@@ -442,9 +442,13 @@ than a number. Both are recorded in every run's `manifest.json`.
   used. Only the same invocation's bootstrap pass counts. Too few confident targets with a
   1/K0, an unreadable table or mass calibration, any other failure, or a record written for
   another seed keep the seed's calibrations with a warning; runs that reuse an adapted
-  library take no bootstrap pass and keep them too. `false` restores the
-  previous behaviour; a search without 1/K0 writes and reads nothing new, and both keys stay
-  out of the canonical configuration at their defaults. Measurement pending.
+  library take no bootstrap pass and keep them too. Off by default: the bootstrap pass runs
+  on every diaPASEF run that adapts the library, so the key also recalibrates well-anchored
+  bulk runs, where it cost real entrapment precursors (15,912 against 16,317 with the relaxed
+  cut alone), and the 52-cell single-cell plate ran out of memory with it; it gained on the
+  HLA-I experiment (1,687.5 against 1,622 precursors per run). A search without 1/K0 writes
+  and reads nothing new, and both keys stay out of the canonical configuration at their
+  defaults.
 
 ### Fixed
 

@@ -317,7 +317,7 @@ q 1% went from 203 to 0 for one decoy, with 204 at 2%. The RT anchors relax thro
 fragment mass calibrants now follow that relaxed cut instead of staying at
 `search_seed.fdr_seed`, where that run had kept no 1/K0 window and an uncalibrated 0 ppm,
 20 ppm mass calibration (docs/08 section 4j). On a run that took the bootstrap pass,
-`rt_im_train.bootstrap_im_mass_anchors` refits the final pass's ion-mobility calibration and
+`rt_im_train.bootstrap_im_mass_anchors` (opt-in) refits the final pass's ion-mobility calibration and
 window, and the fragment mass calibration extract and retrace use, on the bootstrap search's
 PSMs at 1% (`rt_bootstrap/recal_psms.parquet` with its `masscal.json`; observed 1/K0 = the
 extraction's `apex_im`), with the 1/K0 window floored at the bootstrap pass's own (docs/08
