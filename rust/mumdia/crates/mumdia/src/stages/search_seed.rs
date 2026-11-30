@@ -6,7 +6,8 @@
 //! Library-level decoys are the single source of truth (no separate engine
 //! decoy generation), so target-decoy counting is never mixed-method.
 
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -352,18 +353,55 @@ pub fn run_returning_scans(p: SearchSeedParams) -> Result<(Written, Option<Vec<M
     // bands of a grouped run keep the configured tolerance: `seed-pool` pools their
     // calibrants at one tolerance.
     // `search_seed.rt_prior`, when it can apply here; it then also decides the retry's count.
-    let prior_skip = rt_prior_skip(&p);
-    let prior = p.cfg.rt_prior != SeedRtPrior::Off && prior_skip.is_none();
+    let plan = rt_prior_plan(&p)?;
+    let seed_irt = match &plan {
+        PriorPlan::SeedRows(s) => Some(s),
+        _ => None,
+    };
+    let mut prior = matches!(plan, PriorPlan::Library | PriorPlan::SeedRows(_));
+    let mut prior_skip: Option<String> = match &plan {
+        PriorPlan::Skip(why) => Some(why.to_string()),
+        _ => None,
+    };
     let (best, widened_cfg, widening) =
-        search_with_widening(lib, fidx, scans, p.cfg, !p.emit_calibrants, prior);
+        search_with_widening(lib, fidx, scans, p.cfg, !p.emit_calibrants, prior, seed_irt);
+    // The kept search's rows (already predicted when the retry's decision read them).
+    if let Some(e) = seed_irt
+        .filter(|s| !s.fill(&best, lib))
+        .and_then(SeedRowIrt::failure)
+    {
+        // An explicit prior fails as any requested sidecar does; the diaPASEF default stands
+        // down to the plain ranking, as it does without an interpreter.
+        anyhow::ensure!(
+            p.cfg.rt_prior_from_default,
+            "search-seed: search_seed.rt_prior could not predict the seed rows' retention \
+             times with DeepLC (the library's iRT is the native model's or a placeholder): {e}"
+        );
+        prior = false;
+        prior_skip = Some(format!(
+            "DeepLC could not predict the seed rows' retention times: {e}"
+        ));
+    }
     // The tolerance of the search that was kept, which the mass calibration, the observed
     // 1/K0 and the report below follow.
     let cfg: &SearchSeedConfig = widened_cfg.as_ref().unwrap_or(p.cfg);
 
     // Assemble PSM rows (best per candidate) and compute q-values.
-    let (rows, q, prior_score, mut prior_report) = seed_q(&best, lib, p.cfg, prior);
+    let (rows, q, prior_score, mut prior_report) = seed_q(&best, lib, p.cfg, prior, seed_irt);
     if let Some(why) = prior_skip {
-        prior_report = Some(json!({ "mode": p.cfg.rt_prior, "skipped": why }));
+        prior_report =
+            Some(json!({ "mode": p.cfg.rt_prior, "skipped": why, "irt_source": "none" }));
+    } else if let Some(r) = prior_report.as_mut() {
+        // Where the fit's iRT came from: the library, or DeepLC on the seed's rows alone.
+        r["irt_source"] = json!(if seed_irt.is_some() {
+            "deeplc_seed_rows"
+        } else {
+            "library"
+        });
+        if let Some(s) = seed_irt {
+            r["deeplc_peptidoforms"] = json!(s.irt.borrow().len());
+            r["deeplc_s"] = json!(s.secs.get());
+        }
     }
     if let Some(r) = &prior_report {
         if let Some(why) = r.get("skipped").and_then(|v| v.as_str()) {
@@ -760,8 +798,9 @@ fn confident_targets(
     lib: &Library,
     cfg: &SearchSeedConfig,
     prior: bool,
+    seed_irt: Option<&SeedRowIrt>,
 ) -> usize {
-    let (rows, q, _, _) = seed_q(best, lib, cfg, prior);
+    let (rows, q, _, _) = seed_q(best, lib, cfg, prior, seed_irt);
     let is_dec: Vec<bool> = rows
         .iter()
         .map(|(c, _)| lib.is_decoy[*c as usize])
@@ -783,6 +822,7 @@ fn seed_q<'b>(
     lib: &Library,
     cfg: &SearchSeedConfig,
     prior: bool,
+    seed_irt: Option<&SeedRowIrt>,
 ) -> SeedRows<'b> {
     let mut rows: Vec<(u32, &Best)> = best.iter().map(|(k, v)| (*k, v)).collect();
     rows.sort_by_key(|(cid, _)| *cid);
@@ -791,35 +831,173 @@ fn seed_q<'b>(
         .map(|(cid, b)| (b.score, lib.is_decoy[*cid as usize]))
         .collect();
     let q = target_decoy_q(&sd);
-    if !prior {
+    // A failed DeepLC call leaves the plain ranking (the caller reports it).
+    if !prior || seed_irt.is_some_and(|s| !s.fill(best, lib)) {
         return (rows, q, None, None);
     }
     let (score, is_dec): (Vec<f64>, Vec<bool>) = sd.into_iter().unzip();
     let rt: Vec<f64> = rows.iter().map(|(_, b)| b.rt).collect();
     let irt: Vec<f64> = rows
         .iter()
-        .map(|(c, _)| lib.cand(*c).predicted_irt as f64)
+        .map(|(c, _)| match seed_irt {
+            Some(s) => s.of(lib.peptidoform(*c)),
+            None => lib.cand(*c).predicted_irt as f64,
+        })
         .collect();
     let (q, score, report) = rt_prior(&score, &is_dec, &rt, &irt, q, cfg);
     (rows, q, score, Some(report))
 }
 
-/// Why `search_seed.rt_prior` cannot apply to this seed (`None`: it applies, or it is off).
-fn rt_prior_skip(p: &SearchSeedParams) -> Option<&'static str> {
-    if p.cfg.rt_prior == SeedRtPrior::Off {
-        return None;
+/// What `search_seed.rt_prior` does on this seed.
+enum PriorPlan<'a> {
+    /// Off (or `auto` unresolved, in a standalone stage).
+    Off,
+    /// A no-op, for this reason.
+    Skip(&'static str),
+    /// The fit reads the library's iRT.
+    Library,
+    /// The fit reads DeepLC's iRT of the seed's rows ([`SeedRowIrt`]).
+    SeedRows(SeedRowIrt<'a>),
+}
+
+/// The plan for `search_seed.rt_prior` on this seed. A library whose iRT is the native
+/// model's or the placeholder of a deferred DeepLC pass (a FASTA build under
+/// `predict_frag.defer_deeplc_to_multihead`) orders peptides too loosely for the prior, so
+/// DeepLC predicts the seed's rows instead; without an interpreter an explicit prior is an
+/// error and the diaPASEF default a no-op.
+fn rt_prior_plan<'a>(p: &SearchSeedParams) -> Result<PriorPlan<'a>> {
+    // `auto` reaches a standalone stage unresolved and reads as `off`.
+    if p.cfg.rt_prior.is_off() {
+        return Ok(PriorPlan::Off);
     }
     // Config validation refuses a grouped run; a band built in code is skipped here.
     if p.emit_calibrants {
-        return Some("a band of a grouped run: seed-pool re-estimates q over the bands");
+        return Ok(PriorPlan::Skip(
+            "a band of a grouped run: seed-pool re-estimates q over the bands",
+        ));
     }
-    if library_irt_is_native(p.library_precursors) {
-        return Some(
-            "the library's iRT is the native model's (or its placeholder for a deferred DeepLC \
-             prediction), which orders peptides too loosely to judge a PSM by",
+    if !library_irt_is_native(p.library_precursors) {
+        return Ok(PriorPlan::Library);
+    }
+    match &p.cfg.rt_prior_deeplc {
+        Some((python, script_dir)) => {
+            let script = crate::sidecar::resolve_script(script_dir, "deeplc_worker.py");
+            let workdir = std::path::Path::new(p.out)
+                .parent()
+                .map(|d| d.to_string_lossy().into_owned())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| ".".to_string());
+            let python = python.clone();
+            Ok(PriorPlan::SeedRows(SeedRowIrt::new(Box::new(
+                move |peps: &[String]| {
+                    let ids: Vec<u32> = (0..peps.len() as u32).collect();
+                    let out = crate::sidecar::run_deeplc(&python, &script, &workdir, &ids, peps)?;
+                    Ok(ids
+                        .iter()
+                        .map(|i| out.get(i).copied().unwrap_or(f32::NAN))
+                        .collect())
+                },
+            ))))
+        }
+        None => {
+            anyhow::ensure!(
+                p.cfg.rt_prior_from_default,
+                "search-seed: search_seed.rt_prior = {:?} on a library whose iRT is the native \
+                 model's or a deferred DeepLC placeholder needs a DeepLC interpreter \
+                 (predict_frag.deeplc_python) to predict the seed rows' retention times; set \
+                 one, or search_seed.rt_prior = off",
+                p.cfg.rt_prior
+            );
+            Ok(PriorPlan::Skip(
+                "the library's iRT is the native model's (or its placeholder for a deferred \
+                 DeepLC prediction) and no DeepLC interpreter is configured to predict the seed \
+                 rows' (predict_frag.deeplc_python)",
+            ))
+        }
+    }
+}
+
+/// DeepLC's iRT for the seed's rows, standing in for a native or placeholder library iRT in
+/// the prior's fit only: the library table and the seed table's `predicted_irt` are not
+/// changed. One prediction per unique peptidoform of the rows searched, targets and decoys
+/// alike, requested in sorted order and kept across the tolerance retry, which asks only for
+/// the peptidoforms its wider search adds.
+/// Predicts the given peptidoforms' iRT, one value per input (NaN: none).
+type PredictIrt<'a> = Box<dyn Fn(&[String]) -> Result<Vec<f32>> + 'a>;
+
+struct SeedRowIrt<'a> {
+    /// Predicts the given peptidoforms, one value per input (NaN: none).
+    predict: PredictIrt<'a>,
+    irt: RefCell<HashMap<String, f32>>,
+    failed: RefCell<Option<String>>,
+    secs: Cell<f64>,
+}
+
+impl<'a> SeedRowIrt<'a> {
+    fn new(predict: PredictIrt<'a>) -> Self {
+        Self {
+            predict,
+            irt: RefCell::new(HashMap::new()),
+            failed: RefCell::new(None),
+            secs: Cell::new(0.0),
+        }
+    }
+
+    /// Predict the peptidoforms of `best`'s rows not predicted yet. False once a call failed.
+    fn fill(&self, best: &HashMap<u32, Best>, lib: &Library) -> bool {
+        if self.failed.borrow().is_some() {
+            return false;
+        }
+        let missing: Vec<String> = {
+            let have = self.irt.borrow();
+            let set: BTreeSet<&str> = best
+                .keys()
+                .map(|&c| lib.peptidoform(c))
+                .filter(|p| !have.contains_key(*p))
+                .collect();
+            set.into_iter().map(str::to_string).collect()
+        };
+        if missing.is_empty() {
+            return true;
+        }
+        let t = Instant::now();
+        info!(
+            peptidoforms = missing.len(),
+            "search-seed: predicting the seed rows' retention times with DeepLC for the \
+             retention-time prior (the library's iRT is the native model's or a placeholder)"
         );
+        match (self.predict)(&missing) {
+            Ok(v) if v.len() == missing.len() => {
+                self.irt.borrow_mut().extend(missing.into_iter().zip(v));
+                self.secs.set(self.secs.get() + t.elapsed().as_secs_f64());
+                true
+            }
+            Ok(v) => {
+                *self.failed.borrow_mut() = Some(format!(
+                    "{} predictions for {} peptidoforms",
+                    v.len(),
+                    missing.len()
+                ));
+                false
+            }
+            Err(e) => {
+                *self.failed.borrow_mut() = Some(format!("{e:#}"));
+                false
+            }
+        }
     }
-    None
+
+    /// The predicted iRT of `peptidoform`; NaN, which the prior leaves alone, without one.
+    fn of(&self, peptidoform: &str) -> f64 {
+        self.irt
+            .borrow()
+            .get(peptidoform)
+            .map_or(f64::NAN, |&v| v as f64)
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.failed.borrow().clone()
+    }
 }
 
 /// The library's `<precursors>.report.json` names the native retention-time model, which is
@@ -1082,6 +1260,7 @@ fn search_with_widening(
     cfg: &SearchSeedConfig,
     allow: bool,
     prior: bool,
+    seed_irt: Option<&SeedRowIrt>,
 ) -> (
     HashMap<u32, Best>,
     Option<SearchSeedConfig>,
@@ -1091,7 +1270,7 @@ fn search_with_widening(
     if !allow || cfg.widen_tol_below == 0 {
         return (best, None, None);
     }
-    let base_confident = confident_targets(&best, lib, cfg, prior);
+    let base_confident = confident_targets(&best, lib, cfg, prior, seed_irt);
     if base_confident >= cfg.widen_tol_below {
         return (best, None, None);
     }
@@ -1107,7 +1286,7 @@ fn search_with_widening(
         });
         search_best(lib, wide_idx.as_ref(), scans, &wide_cfg)
     };
-    let wide_confident = confident_targets(&wide_best, lib, cfg, prior);
+    let wide_confident = confident_targets(&wide_best, lib, cfg, prior, seed_irt);
     let w = Widening {
         base_tol: cfg.fragment_tol_ppm,
         base_confident,
@@ -1971,7 +2150,8 @@ mod widen_tests {
         assert_eq!((cfg.widen_tol_below, cfg.widen_tol_factor), (50, 2.0));
         let idx = FragIndex::build_mz_only(&lib, cfg.fragment_tol_ppm);
         assert!(search_best(&lib, Some(&idx), &scans, &cfg).is_empty());
-        let (best, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &cfg, true, false);
+        let (best, wide, w) =
+            search_with_widening(&lib, Some(&idx), &scans, &cfg, true, false, None);
         assert_eq!(
             w,
             Some(Widening {
@@ -1994,7 +2174,8 @@ mod widen_tests {
         let cfg = SearchSeedConfig::default();
         let idx = FragIndex::build_mz_only(&lib, cfg.fragment_tol_ppm);
         let plain = search_best(&lib, Some(&idx), &scans, &cfg);
-        let (best, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &cfg, true, false);
+        let (best, wide, w) =
+            search_with_widening(&lib, Some(&idx), &scans, &cfg, true, false, None);
         assert_eq!((wide.is_none(), w), (true, None));
         assert_eq!(bits(&best), bits(&plain));
     }
@@ -2009,15 +2190,22 @@ mod widen_tests {
             ..Default::default()
         };
         let idx = FragIndex::build_mz_only(&lib, off.fragment_tol_ppm);
-        let (b, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &off, true, false);
+        let (b, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &off, true, false, None);
         assert!(b.is_empty() && wide.is_none() && w.is_none());
         let cfg = SearchSeedConfig::default();
-        let (b, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &cfg, false, false);
+        let (b, wide, w) = search_with_widening(&lib, Some(&idx), &scans, &cfg, false, false, None);
         assert!(b.is_empty() && wide.is_none() && w.is_none());
         // 100 ppm off: neither 20 nor 40 ppm matches, so the configured search stands.
         let (lib, scans) = fixture(100.0);
-        let (b, wide, w) =
-            search_with_widening(&lib, Some(&idx_for(&lib, &cfg)), &scans, &cfg, true, false);
+        let (b, wide, w) = search_with_widening(
+            &lib,
+            Some(&idx_for(&lib, &cfg)),
+            &scans,
+            &cfg,
+            true,
+            false,
+            None,
+        );
         assert!(b.is_empty() && wide.is_none());
         assert_eq!(w.map(|w| (w.wide_confident, w.adopted)), Some((0, false)));
     }
@@ -2256,17 +2444,41 @@ mod rt_prior_tests {
     /// The table path and report the stage writes for `cfg`, without the tolerance retry
     /// (the fixture has fewer than 50 targets).
     fn stage(cfg: &SearchSeedConfig, tag: &str) -> (String, serde_json::Value) {
+        stage_on(cfg, tag, false).unwrap()
+    }
+
+    /// [`stage`], on a library whose report names the native model's iRT when `native`.
+    fn stage_on(
+        cfg: &SearchSeedConfig,
+        tag: &str,
+        native: bool,
+    ) -> anyhow::Result<(String, serde_json::Value)> {
         let cfg = &SearchSeedConfig {
             widen_tol_below: 0,
             ..cfg.clone()
         };
         let (lib, scans) = stage_fixture();
         let fidx = FragIndex::build_mz_only(&lib, cfg.fragment_tol_ppm);
+        let dir =
+            std::env::temp_dir().join(format!("mumdia_seed_rt_prior_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_p = if native {
+            let lib_p = dir.join("lib_p.parquet").to_string_lossy().to_string();
+            let identity = format!("{} (placeholder)", crate::predict::NATIVE_RT);
+            mumdia_io::json::write_json(
+                &format!("{lib_p}.report.json"),
+                &serde_json::json!({ "model_identity": identity }),
+            )
+            .unwrap();
+            lib_p
+        } else {
+            "lib_p.parquet".to_string()
+        };
         let shared = SeedLibrary {
             lib,
             fidx: Some(fidx),
             key: SeedLibraryKey {
-                precursors: "lib_p.parquet".into(),
+                precursors: lib_p.clone(),
                 fragments: "lib_f.parquet".into(),
                 fragment_offset: None,
                 precursor_span: None,
@@ -2276,13 +2488,10 @@ mod rt_prior_tests {
                 bucket_size: 64,
             },
         };
-        let dir =
-            std::env::temp_dir().join(format!("mumdia_seed_rt_prior_{tag}_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("seed.parquet").to_string_lossy().to_string();
         let w = run_hashed(SearchSeedParams {
             ms2: "unused_ms2.parquet",
-            library_precursors: "lib_p.parquet",
+            library_precursors: &lib_p,
             library_fragments: "lib_f.parquet",
             out: &out,
             cfg,
@@ -2294,12 +2503,111 @@ mod rt_prior_tests {
             observed_im_q: None,
             anchor_ladder: None,
             library: Some(&shared),
-        })
-        .unwrap();
+        })?;
         let report: serde_json::Value =
             mumdia_io::json::read_json(&format!("{out}.report.json")).unwrap();
         assert_eq!(report["content_hash"], w.content_hash);
-        (out, report)
+        Ok((out, report))
+    }
+
+    /// On a library with a native or placeholder iRT the prior needs DeepLC for the seed's
+    /// rows. Without an interpreter, or when the worker fails, an explicit prior is an error
+    /// and the diaPASEF default a no-op that writes the plain table and says why.
+    #[test]
+    fn a_placeholder_irt_without_deeplc_fails_an_explicit_prior_and_skips_the_default() {
+        let (_, off) = stage_on(&SearchSeedConfig::default(), "native_off", true).unwrap();
+        assert!(off["params"].get("rt_prior").is_none());
+        let explicit = cfg(SeedRtPrior::Soft);
+        let e = stage_on(&explicit, "native_explicit", true).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("predict_frag.deeplc_python"),
+            "{e:#}"
+        );
+        let default = SearchSeedConfig {
+            rt_prior_from_default: true,
+            ..explicit.clone()
+        };
+        let (_, r) = stage_on(&default, "native_default", true).unwrap();
+        assert_eq!(r["content_hash"], off["content_hash"]);
+        assert_eq!(r["params"]["rt_prior"]["irt_source"], "none", "{r}");
+        // An interpreter that cannot run: the worker call fails.
+        let broken = |from_default| SearchSeedConfig {
+            rt_prior_from_default: from_default,
+            rt_prior_deeplc: Some((
+                "/definitely/not/a/python".to_string(),
+                "scripts".to_string(),
+            )),
+            ..explicit.clone()
+        };
+        let e = stage_on(&broken(false), "native_broken_explicit", true).unwrap_err();
+        assert!(format!("{e:#}").contains("DeepLC"), "{e:#}");
+        let (_, r) = stage_on(&broken(true), "native_broken_default", true).unwrap();
+        assert_eq!(r["content_hash"], off["content_hash"]);
+        let block = &r["params"]["rt_prior"];
+        assert!(block["skipped"].as_str().unwrap().contains("DeepLC"), "{r}");
+        assert_eq!(block["irt_source"], "none");
+    }
+
+    /// The seed rows' peptidoforms go to DeepLC once each, sorted, targets and decoys alike;
+    /// a second set (the tolerance retry) asks only for the new ones; each row reads its
+    /// peptidoform's value; a failed call is kept and stops further calls.
+    #[test]
+    fn seed_row_irt_predicts_each_peptidoform_once_in_sorted_order() {
+        use super::{Best, SeedRowIrt};
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        let peps = ["PEPB", "PEPA", "PEPB", "PEPC", "PEPA"];
+        let cs: Vec<Candidate> = peps
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Candidate {
+                candidate_id: i as u32,
+                base_peptide_id: i as u32,
+                peptidoform: p.to_string(),
+                charge: 2 + (i % 2) as i32,
+                precursor_mz: 400.0 + i as f64,
+                predicted_irt: 0.0,
+                is_decoy: i == 1,
+                protein: "P".into(),
+                frag_start: 0,
+                n_frag: 0,
+            })
+            .collect();
+        let lib = Library::from_candidates(cs, vec![], vec![], vec![], vec!["f".to_string()]);
+        let best = |ids: &[u32]| -> HashMap<u32, Best> {
+            ids.iter()
+                .map(|&c| {
+                    let b = Best {
+                        score: 1.0,
+                        rt: 0.0,
+                        matched: 4,
+                        scan_index: 0,
+                    };
+                    (c, b)
+                })
+                .collect()
+        };
+        let calls: RefCell<Vec<Vec<String>>> = RefCell::new(vec![]);
+        let irt = SeedRowIrt::new(Box::new(|p: &[String]| {
+            calls.borrow_mut().push(p.to_vec());
+            Ok(p.iter()
+                .map(|s| s.len() as f32 + s.as_bytes()[3] as f32)
+                .collect())
+        }));
+        assert!(irt.fill(&best(&[0, 1, 2, 4]), &lib));
+        assert!(irt.fill(&best(&[0, 1, 2, 3, 4]), &lib));
+        assert_eq!(
+            *calls.borrow(),
+            [vec!["PEPA".to_string(), "PEPB".into()], vec!["PEPC".into()]]
+        );
+        assert_eq!(irt.of("PEPA"), 4.0 + b'A' as f64);
+        assert_eq!(irt.of("PEPC"), 4.0 + b'C' as f64);
+        assert!(irt.of("PEPZ").is_nan());
+        assert!(irt.failure().is_none());
+        let failing = SeedRowIrt::new(Box::new(|_: &[String]| anyhow::bail!("no worker")));
+        assert!(!failing.fill(&best(&[0]), &lib));
+        assert!(!failing.fill(&best(&[0]), &lib));
+        assert_eq!(failing.failure().as_deref(), Some("no worker"));
     }
 
     /// Off, the stage writes what it wrote before the key existed: no report block, and the

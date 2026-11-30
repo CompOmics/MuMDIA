@@ -405,7 +405,7 @@ anchor count the retention-time fit needs (`rt_im_train`). The bands of a groupe
 retry, because `seed-pool` pools their calibrants and refits one calibration at one
 tolerance; a grouped run whose seed has too few anchors stops instead (docs/33 section 4c).
 
-### Retention-time prior (`rt_prior`, opt-in)
+### Retention-time prior (`rt_prior`, `soft` by default on diaPASEF)
 
 The seed ranks each candidate by the hyperscore of its best scan and never reads retention
 time. On a hard run (an immunopeptidomics search of a 379 M-precursor non-specific library, a
@@ -466,24 +466,74 @@ the prior pushes out: the PSMs where the library iRT and the observed RT disagre
 multi-head calibration downstream corrects, so watch whether its fit and `w_rt` narrow).
 One INFO line says the same.
 
+Where the iRT comes from. The fit reads the library's `predicted_irt` unless the library's
+retention times are the native model's: its `<precursors>.report.json` names `native-rt-v1`,
+which is also the placeholder a FASTA build writes under
+`predict_frag.defer_deeplc_to_multihead` (the default) before the multi-head calibration
+re-predicts every row. Native iRT residuals are 4-6x the library model's; the prior barely
+acts on them and at `k` 3 it lost 4-9% on bulk in simulation. On such a library the stage
+predicts the iRT of its own rows instead (`SeedRowIrt`): every unique peptidoform of the seed
+table, targets and decoys alike, sorted, goes to the DeepLC worker (`deeplc_worker.py`, the
+base model, the call and thread policy of `predict-frag`), and the prior's fit and residuals
+read those values. That is one DeepLC call on the seed table's peptidoforms (63-77 thousand
+rows per run on the diaPASEF sets, against millions in the library), plus one for the
+peptidoforms the tolerance retry adds when it runs. The library table and the seed table's
+`predicted_irt` column are unchanged; the multi-head calibration still re-predicts the library
+afterwards. The interpreter is `predict_frag.deeplc_python`, the one the FASTA build and the
+multi-head calibration use. The report block's `irt_source` says which ran: `library`,
+`deeplc_seed_rows` (with `deeplc_peptidoforms` and `deeplc_s`, the call's wall time) or `none`.
+Without an interpreter, or when the worker fails, an explicit `soft` or `filter` is an error;
+the diaPASEF default (`auto`) stands down to the plain ranking with a warning and
+`irt_source: none`. The decision reads the library's model identity, never the instrument. A
+library without a report (an imported one, whose iRT the seed reads before any re-prediction)
+is taken as usable and keeps `irt_source: library`.
+
 It is a no-op, with a warning and a `skipped` reason in the block, when:
 
-- the library's retention times are the native model's: its `<precursors>.report.json` names
-  `native-rt-v1`, which is also the placeholder a FASTA build writes under
-  `predict_frag.defer_deeplc_to_multihead` (the default) before the multi-head calibration
-  re-predicts every row. Native iRT residuals are 4-6x the library model's; the prior barely
-  acts there and at `k` 3 it lost 4-9% on bulk in simulation. A FASTA search reaches the
-  prior only when its library carries DeepLC's predictions (`rt_predictor = deeplc` with the
-  deferral off or not applicable). The decision reads the library's model identity, never the
-  instrument. A library without a report (an imported one) is taken as usable;
+- the library's iRT is the native model's or a placeholder and the diaPASEF default finds no
+  DeepLC interpreter, or the worker fails (above);
 - fewer than `rt_prior_n_start` rows have a finite score, RT and iRT;
 - the first fit rows have no spread in iRT or RT, or a zero median residual;
 - under `soft`, the decoy scores have no spread.
 
 Refused with `groups.window_groups > 1`, because `seed-pool` re-estimates the bands' q over
-their union; a band built in code skips it with a warning. Off (the default) the stage never
-reads retention time, and the seed table, its report and the configuration hash are
-byte-identical to before the key existed, with or without 1/K0.
+their union; a band built in code skips it with a warning. Off, the stage never reads
+retention time, and the seed table, its report and the configuration hash are byte-identical
+to before the key existed, with or without 1/K0.
+
+The default is `auto`, part of the diaPASEF default (docs/35 section 11, "The diaPASEF
+default"). `run` and `run-experiment` resolve it before the configuration is hashed
+(`Config::resolve_seed_rt_prior`): `soft` when every input is a diaPASEF `.d` (the predicate
+of `extract.prec_tol_ppm`) and the run is not grouped, `off` otherwise, including an
+experiment that mixes diaPASEF and other runs. `off` is left out of the canonical
+configuration, so a search without 1/K0 keeps its config hash and every artifact; on
+diaPASEF the manifest records `"rt_prior": "soft"`. An explicit `off` (or `filter`) is kept
+on diaPASEF. A standalone `search-seed` does not resolve the key and reads `auto` as `off`;
+set `soft` there explicitly (it then resolves the DeepLC interpreter as `run` does).
+
+Measured through the engine, `off` against `soft` with every other setting at the diaPASEF
+default, precursors per run at `run_psm_q` 1%:
+
+| set | seeds | `off` -> `soft` |
+|---|---:|---:|
+| 200 pg HeLa / HYE, timsTOF | 3 | +7.1% |
+| 250 pg, timsTOF Ultra | 3 | +3.9% |
+| 1 ng HeLa | 3 | +3.2% |
+| ProteoBench diaPASEF HYE | 2 | +2.1% |
+| 13 single cells | 1 | +2.6% |
+| Astral HYE, 5-minute gradient (no 1/K0) | 1 | -0.1% (wall not comparable: arms on different hosts) |
+
+The decoy fraction stayed at 0.98-1.00% in every arm, the blank runs gave 0 identifications,
+and the largest process was lower or equal on every diaPASEF set. The foreign-species share,
+a species null, went 0.73% -> 0.76% on a pure-human 250 pg set and 0.21% -> 0.25% at 200 pg.
+The Astral arm is why the default is diaPASEF-only: without 1/K0 the prior did not gain and
+cost wall time. These arms predate the seed-row prediction (above). On the E. coli
+entrapment set, whose FASTA-built library carries the deferred placeholder (the prior was a
+no-op there before that prediction), the arms ran with the library's DeepLC pass undeferred,
+which gives the seed rows the same base-model iRT: three NN seeds, 16,335 -> 16,936 real
+precursors (+3.7%) at an entrapment FDP of 0.37-0.40% -> 0.41-0.49% at a reported 1%, the
+decoy fraction 0.99% in both. About 2.5% of the added precursors are false by that estimate,
+so the prior admits some false matches with its gain, and the reported 1% stays conservative.
 
 Offline seed-q simulation, not identifications: each number is targets at seed q 1% on an
 existing seed table, re-ranked in Python, so a candidate whose best scan the prior demotes
@@ -614,7 +664,7 @@ on load.
 | `frag_tol_mad_k` | `0.0` | `> 0`: the learned tolerance is `frag_tol_mad_k * 1.4826 * MAD` instead of `1.5 * P95`, and the second pass refits the offset only (step 6); omitted from the canonical configuration at the default; benchmark-gated |
 | `widen_tol_below` | `50` | fewer confident targets than this at `fragment_tol_ppm`: search once more at `fragment_tol_ppm * widen_tol_factor` and keep the wider search when it finds more ("Tolerance retry" above); not applied to the bands of a grouped run; `0` = off; omitted from the canonical configuration at the default |
 | `widen_tol_factor` | `2.0` | the retry's tolerance factor, `> 1`; omitted from the canonical configuration at the default |
-| `rt_prior` | `off` | `soft` (the recommended mode) or `filter`: re-rank the seed by distance from a self-calibrated iRT-to-RT curve before anything reads its q ("Retention-time prior" above); refused with `groups.window_groups > 1`; omitted from the canonical configuration at the default, as are the five keys below; benchmark-gated |
+| `rt_prior` | `auto` | `soft` when every input of `run` / `run-experiment` is a diaPASEF `.d`, `off` otherwise and in a standalone `search-seed`; `soft` (the recommended mode) or `filter` set explicitly: re-rank the seed by distance from a self-calibrated iRT-to-RT curve before anything reads its q ("Retention-time prior" above); refused with `groups.window_groups > 1`; omitted from the canonical configuration when `off` or `auto`, as are the five keys below at their defaults |
 | `rt_prior_lambda` | `0.5` | `soft`: penalty per median absolute residual beyond `rt_prior_c`, in robust SDs of the decoy scores, `>= 0` |
 | `rt_prior_c` | `2.0` | `soft`: residuals up to this many median absolute residuals carry no penalty, `>= 0` |
 | `rt_prior_k` | `4.0` | `filter`: window half-width in median absolute residuals, `> 0` |

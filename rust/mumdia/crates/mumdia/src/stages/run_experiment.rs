@@ -1295,6 +1295,9 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     // `extract.prec_tol_ppm` unset is 10 ppm when every run is a diaPASEF `.d`, recorded as
     // such; in an experiment that mixes the two, each run's extract resolves its own.
     resolved.resolve_prec_tol_ppm(p.mzmls.iter().all(|m| crate::instrument::input_has_im(m)));
+    // `search_seed.rt_prior = auto` is `soft` when every run is a diaPASEF `.d`, `off`
+    // otherwise, including an experiment that mixes the two.
+    resolved.resolve_seed_rt_prior(p.mzmls.iter().all(|m| crate::instrument::input_has_im(m)));
     // `convert.tdf_min_points = "auto"` resolves once for the experiment, on the median MS2
     // load of its diaPASEF runs, so every run is converted with one centroid floor.
     let tdf_min_points_auto = crate::stages::convert::resolve_tdf_min_points(

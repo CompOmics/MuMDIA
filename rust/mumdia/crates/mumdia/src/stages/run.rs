@@ -188,6 +188,8 @@ pub fn run(p: RunParams) -> Result<()> {
     resolved.resolve_im_features(crate::instrument::input_has_im(p.mzml));
     // `extract.prec_tol_ppm` unset is 10 ppm on a diaPASEF `.d`, recorded as such.
     resolved.resolve_prec_tol_ppm(crate::instrument::input_has_im(p.mzml));
+    // `search_seed.rt_prior = auto` is `soft` on a diaPASEF `.d`, `off` otherwise.
+    resolved.resolve_seed_rt_prior(crate::instrument::input_has_im(p.mzml));
     // `convert.tdf_min_points = "auto"` resolves on the run's MS2 load, before hashing.
     let tdf_min_points_auto = crate::stages::convert::resolve_tdf_min_points(
         &mut resolved,

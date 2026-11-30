@@ -2059,7 +2059,17 @@ fn real_main() -> Result<()> {
             out,
             config,
         } => {
-            let cfg = load_config(&config)?;
+            let mut cfg = load_config(&config)?;
+            // `rt_prior = auto` is off here (no input to decide on). An explicit prior gets the
+            // DeepLC interpreter it predicts the seed rows with on a placeholder library iRT.
+            if !cfg.search_seed.rt_prior.is_off() {
+                cfg.predict_frag.sidecar_script_dir = mumdia::python::resolve_script_dir(
+                    &cfg.predict_frag.sidecar_script_dir,
+                    config.as_deref(),
+                );
+                mumdia::python::resolve_with(&mut cfg, mumdia::python::Strictness::BestEffort)?;
+                cfg.resolve_seed_rt_prior(false);
+            }
             stages::search_seed::run(stages::search_seed::SearchSeedParams {
                 observed_im_q: cfg.rt_im_train.seed_observed_im_q(),
                 anchor_ladder: cfg.rt_im_train.seed_anchor_ladder(),
