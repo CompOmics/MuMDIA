@@ -7,7 +7,7 @@
 //! seed PSMs and extract its mass calibration from the seed's `masscal.json`. On a run whose
 //! seed found few or no confident targets those stay uncalibrated.
 //!
-//! After the bootstrap rescore, [`write`] writes the bootstrap search's PSMs at
+//! After the bootstrap rescore, [`write()`] writes the bootstrap search's PSMs at
 //! `spectrum_q <= max(q_train, im_window_sizing_q)` in the seed's column shape
 //! ([`RECAL_PSMS`]: observed 1/K0 = the extraction's `apex_im`, which is the seed's
 //! `observed_im` rule at the extraction apex, observed RT = `apex_rt`, `spectrum_q` = the
@@ -30,7 +30,7 @@ use tracing::{info, warn};
 
 /// The bootstrap search's PSMs in the seed's column shape, inside `rt_bootstrap/`.
 pub const RECAL_PSMS: &str = "recal_psms.parquet";
-/// What [`write`] wrote and for which seed, inside `rt_bootstrap/`; written last, so a pass
+/// What [`write()`] wrote and for which seed, inside `rt_bootstrap/`; written last, so a pass
 /// that stopped half-way leaves none.
 pub const RECAL_JSON: &str = "recal.json";
 
@@ -46,7 +46,7 @@ pub struct Recal {
     pub w_im_floor: Option<(f64, String)>,
 }
 
-/// The inputs of [`write`].
+/// The inputs of [`write()`].
 pub struct RecalParams<'a> {
     pub cfg: &'a Config,
     /// The bootstrap pass's single-run scored table.
@@ -64,7 +64,7 @@ pub struct RecalParams<'a> {
     pub dir: &'a str,
 }
 
-/// What [`write`] wrote.
+/// What [`write()`] wrote.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecalSummary {
     pub rows: usize,
@@ -209,7 +209,7 @@ fn readable(psms: &str, mass_cal: Option<&str>, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// The bootstrap rows [`write`] keeps: per candidate, its best-scoring scored row with a
+/// The bootstrap rows [`write()`] keeps: per candidate, its best-scoring scored row with a
 /// finite `q_value <= q_max`, score and `apex_rt`, in ascending candidate order.
 fn select(cid: &[u32], score: &[f64], q: &[f64], apex: &[f64], q_max: f64) -> BTreeMap<u32, usize> {
     let mut best: BTreeMap<u32, usize> = BTreeMap::new();
@@ -285,7 +285,7 @@ fn scored_rows(path: &str, q_max: f64) -> Result<ScoredRows> {
     Ok(o)
 }
 
-/// One extracted row's columns [`write`] needs.
+/// One extracted row's columns [`write()`] needs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Ext {
     mz: f64,
@@ -689,7 +689,7 @@ mod tests {
         assert_eq!(d, vec![want]);
     }
 
-    /// The inputs of [`write`]: two confident targets 5 ppm off in their apex scans, a
+    /// The inputs of [`write()`]: two confident targets 5 ppm off in their apex scans, a
     /// decoy at sizing q and a target above every cut; the seed's report and mass
     /// calibration beside an absent seed table.
     struct Fixture {
