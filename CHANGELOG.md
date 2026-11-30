@@ -254,7 +254,7 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
-## [0.16.0] - 2026-11-28
+## [0.16.0] - 2026-11-30
 
 ### Added
 
