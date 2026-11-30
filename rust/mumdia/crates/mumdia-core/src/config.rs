@@ -1543,10 +1543,17 @@ pub struct SearchSeedConfig {
     /// targets at `rt_prior_q_fit` up to `rt_prior_max_iter` times while the count at
     /// `fdr_seed` rises, and keep the plain ranking when the prior ends below it. Every
     /// reader of the seed's `score` and `spectrum_q` (mass calibration, 1/K0 and RT anchors,
-    /// the tolerance retry's decision) then sees the prior. A no-op with a warning when the
-    /// fit is degenerate or the library's iRT is the native model's. Refused with
-    /// `groups.window_groups > 1`. Default `off`; benchmark-gated. Omitted from the
-    /// canonical configuration at its default, like the five keys below.
+    /// the tolerance retry's decision) then sees the prior. On a library whose iRT is the native model's or the
+    /// deferred placeholder, DeepLC (`predict_frag.deeplc_python`) predicts the seed rows'
+    /// iRT for the fit; without it an explicit prior is an error and `auto` a no-op. A no-op
+    /// with a warning when the fit is degenerate. Refused with
+    /// `groups.window_groups > 1`. Default `auto`: `run` and `run-experiment` resolve it
+    /// before hashing to `soft` when every input is a diaPASEF `.d` (and the run is not
+    /// grouped) and to `off` otherwise ([`Config::resolve_seed_rt_prior`]); a standalone
+    /// `search-seed` reads `auto` as `off`. An explicit `off` is kept on diaPASEF. Part of
+    /// the diaPASEF default (docs/35_diapasef.md section 11). Omitted from the canonical
+    /// configuration when `off` or `auto`, like the five keys below at their defaults, so a
+    /// search without 1/K0 hashes as before.
     #[serde(skip_serializing_if = "SeedRtPrior::is_off")]
     pub rt_prior: SeedRtPrior,
     /// `filter`: the window half-width in median absolute residuals (> 0).
@@ -1568,14 +1575,28 @@ pub struct SearchSeedConfig {
     /// Refits after the label-blind fit (0 = that fit only).
     #[serde(skip_serializing_if = "is_default_rt_prior_max_iter")]
     pub rt_prior_max_iter: usize,
+    /// `rt_prior` was `auto` and resolved to `soft` ([`Config::resolve_seed_rt_prior`]),
+    /// not set: where the seed rows' iRT cannot be predicted (below) the prior then stands
+    /// down with a warning instead of failing. Never read from a configuration file.
+    #[serde(skip)]
+    pub rt_prior_from_default: bool,
+    /// The DeepLC interpreter and worker directory (`predict_frag.deeplc_python`,
+    /// `predict_frag.sidecar_script_dir`) with which the prior predicts the iRT of the seed's
+    /// rows when the library's iRT is the native model's or the placeholder of a deferred
+    /// DeepLC pass. Set by [`Config::resolve_seed_rt_prior`]. Never read from a
+    /// configuration file.
+    #[serde(skip)]
+    pub rt_prior_deeplc: Option<(String, String)>,
 }
 
 /// `search_seed.rt_prior`: what the seed does with retention time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeedRtPrior {
-    /// The seed never reads retention time (the behaviour before the key existed).
+    /// `soft` on diaPASEF input, `off` otherwise ([`Config::resolve_seed_rt_prior`]).
     #[default]
+    Auto,
+    /// The seed never reads retention time (the behaviour before the key existed).
     Off,
     /// A score penalty that grows with the distance from a self-calibrated iRT-to-RT curve.
     Soft,
@@ -1584,8 +1605,9 @@ pub enum SeedRtPrior {
 }
 
 impl SeedRtPrior {
-    fn is_off(&self) -> bool {
-        *self == SeedRtPrior::Off
+    /// `off`, or `auto` left unresolved (a standalone stage), which reads as `off`.
+    pub fn is_off(&self) -> bool {
+        matches!(self, SeedRtPrior::Off | SeedRtPrior::Auto)
     }
 }
 
@@ -1636,13 +1658,15 @@ impl Default for SearchSeedConfig {
             frag_tol_mad_k: 0.0,
             widen_tol_below: DEFAULT_WIDEN_TOL_BELOW,
             widen_tol_factor: DEFAULT_WIDEN_TOL_FACTOR,
-            rt_prior: SeedRtPrior::Off,
+            rt_prior: SeedRtPrior::Auto,
             rt_prior_k: DEFAULT_RT_PRIOR_K,
             rt_prior_lambda: DEFAULT_RT_PRIOR_LAMBDA,
             rt_prior_c: DEFAULT_RT_PRIOR_C,
             rt_prior_n_start: DEFAULT_RT_PRIOR_N_START,
             rt_prior_q_fit: DEFAULT_RT_PRIOR_Q_FIT,
             rt_prior_max_iter: DEFAULT_RT_PRIOR_MAX_ITER,
+            rt_prior_from_default: false,
+            rt_prior_deeplc: None,
         }
     }
 }
@@ -5722,6 +5746,31 @@ impl Config {
         }
     }
 
+    /// `search_seed.rt_prior = auto` becomes `soft` when every input carries per-peak 1/K0
+    /// (`all_im`) and the run is not grouped (the prior is refused there), `off` otherwise.
+    /// `off` is left out of the canonical configuration, so a search without 1/K0 hashes as
+    /// before; an explicit value is kept. An active prior is also handed the DeepLC
+    /// interpreter, which it needs on a library whose iRT is a placeholder; call this after
+    /// the interpreters are resolved.
+    pub fn resolve_seed_rt_prior(&mut self, all_im: bool) {
+        let s = &mut self.search_seed;
+        if s.rt_prior == SeedRtPrior::Auto {
+            s.rt_prior_from_default = all_im && self.groups.window_groups <= 1;
+            s.rt_prior = if s.rt_prior_from_default {
+                SeedRtPrior::Soft
+            } else {
+                SeedRtPrior::Off
+            };
+        }
+        if !s.rt_prior.is_off() {
+            let pf = &self.predict_frag;
+            s.rt_prior_deeplc = pf
+                .deeplc_python
+                .clone()
+                .map(|py| (py, pf.sidecar_script_dir.clone()));
+        }
+    }
+
     /// The keys that ask for the ZT Scan analysis explicitly: an automatic key set to `true`
     /// (a number above 0 for `quant.q1_cycle_halfwidth`, a count other than the default for
     /// `retrace.q1_repick_peaks`), and the opt-in key that reads the Q1 sweep as well
@@ -6742,7 +6791,7 @@ impl Config {
         }
         // seed-pool re-estimates every band's q over the union, so a band-local prior would
         // be thrown away there.
-        if s.rt_prior != SeedRtPrior::Off && self.groups.window_groups > 1 {
+        if !s.rt_prior.is_off() && self.groups.window_groups > 1 {
             return Err(Invalid(
                 "search_seed.rt_prior is not supported with groups.window_groups > 1: \
                  seed-pool re-estimates the bands' q over their union. Use window_groups = 1 \
@@ -8471,9 +8520,9 @@ mod tests {
     /// `search_seed.rt_prior` and its keys stay out of the canonical configuration at their
     /// defaults, enter it when set, are range-checked, and are refused on a grouped run.
     #[test]
-    fn the_seed_rt_prior_is_off_and_out_of_the_canonical_json_by_default() {
+    fn the_seed_rt_prior_is_auto_and_out_of_the_canonical_json_by_default() {
         let c = Config::default();
-        assert_eq!(c.search_seed.rt_prior, SeedRtPrior::Off);
+        assert_eq!(c.search_seed.rt_prior, SeedRtPrior::Auto);
         // `extract` has rt_prior keys of its own; this is the seed's section.
         let seed_keys = |c: &Config| -> Vec<String> {
             let v: serde_json::Value = serde_json::from_str(&c.canonical_json()).unwrap();
@@ -8512,6 +8561,55 @@ mod tests {
         }
         on.groups.window_groups = 4;
         assert!(on.validate().is_err());
+        // `auto` and `off` validate on a grouped run.
+        let mut grouped = Config::default();
+        grouped.groups.window_groups = 4;
+        assert!(grouped.validate().is_ok());
+        grouped.search_seed.rt_prior = SeedRtPrior::Off;
+        assert!(grouped.validate().is_ok());
+    }
+
+    /// `run` / `run-experiment`: `auto` resolves to `soft` before hashing when every input
+    /// carries 1/K0 and to `off` (absent, the hash unchanged) otherwise; an explicit value is
+    /// kept, and a grouped run resolves to `off` rather than to a refusal.
+    #[test]
+    fn the_seed_rt_prior_resolves_to_soft_on_diapasef_only() {
+        let c = Config::default();
+        let mut three_d = Config::default();
+        three_d.resolve_seed_rt_prior(false);
+        assert_eq!(three_d.search_seed.rt_prior, SeedRtPrior::Off);
+        assert_eq!(three_d.canonical_json(), c.canonical_json());
+        let mut im = Config::default();
+        im.predict_frag.deeplc_python = Some("py".into());
+        im.resolve_seed_rt_prior(true);
+        assert_eq!(im.search_seed.rt_prior, SeedRtPrior::Soft);
+        assert!(im.search_seed.rt_prior_from_default);
+        assert_eq!(
+            im.search_seed.rt_prior_deeplc,
+            Some(("py".to_string(), "scripts".to_string()))
+        );
+        // The interpreter is never part of the seed's canonical section.
+        assert!(!im.canonical_json().contains("rt_prior_deeplc"));
+        assert!(im.canonical_json().contains(r#""rt_prior":"soft""#));
+        assert!(im.validate().is_ok());
+        for explicit in [SeedRtPrior::Off, SeedRtPrior::Filter] {
+            let mut e = Config::default();
+            e.search_seed.rt_prior = explicit;
+            e.resolve_seed_rt_prior(true);
+            assert_eq!(e.search_seed.rt_prior, explicit);
+            assert!(!e.search_seed.rt_prior_from_default);
+        }
+        let parsed: Config =
+            serde_json::from_str(r#"{"search_seed": {"rt_prior": "off"}}"#).unwrap();
+        let mut parsed_im = parsed.clone();
+        parsed_im.resolve_seed_rt_prior(true);
+        assert_eq!(parsed_im.search_seed.rt_prior, SeedRtPrior::Off);
+        assert_eq!(parsed.canonical_json(), c.canonical_json());
+        let mut grouped = Config::default();
+        grouped.groups.window_groups = 4;
+        grouped.resolve_seed_rt_prior(true);
+        assert_eq!(grouped.search_seed.rt_prior, SeedRtPrior::Off);
+        assert!(grouped.validate().is_ok());
     }
 
     /// `digest.cleavage_rule` belongs to `enzyme = "custom"` only, a custom rule must

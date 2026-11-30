@@ -19,7 +19,9 @@ calibrates 1/K0 and fragment masses at the relaxed anchor cut, and a run that ta
 bootstrap search takes both calibrations from it. The rescore prefilter now also fits on a
 whole single-cell plate, so the pooled rescore of such a plate no longer receives every PSM. New
 opt-in keys judge the support gate at a candidate's best peaks and set the second pass's
-support gate on its own. An opt-in retention-time prior can re-rank the seed search of a run whose seed finds few confident targets. The desktop application refuses the ZT Scan preset on files that are
+support gate on its own. The seed search of a diaPASEF run now re-ranks its matches by their
+distance from a retention-time curve it calibrates itself, which gives the later calibrations
+more confident targets on low-input runs. The desktop application refuses the ZT Scan preset on files that are
 not ZT Scan runs. A search without 1/K0 gives the same output as with `0.15.1`, unless its
 rescore prefilter used to stand aside for lack of confident targets.
 
@@ -256,8 +258,8 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Added
 
-- **`search_seed.rt_prior`: a retention-time prior on the seed's ranking (opt-in, default
-  `off`; docs/07_search_seed.md, "Retention-time prior").** The seed ranks candidates by
+- **`search_seed.rt_prior`: a retention-time prior on the seed's ranking (default `auto`:
+  `soft` on diaPASEF, `off` otherwise; docs/07_search_seed.md, "Retention-time prior").** The seed ranks candidates by
   hyperscore alone, so on a hard run (immunopeptidomics, single cells, 200 pg) a few random
   matches decide whether any target reaches seed q 1%, and the mass, 1/K0 and RT calibrations
   starve together. With the key set, a robust LOESS of observed RT on the library's iRT is
@@ -274,9 +276,24 @@ than a number. Both are recorded in every run's `manifest.json`.
   not identifications) `soft` raised the targets at seed q 1% by 18-156% across eight
   diaPASEF sets and by 4.7% on an E. coli entrapment run, at an entrapment share of 0.80% ->
   0.84%, and `filter` was never below the plain ranking on nine sets without 1/K0; through the
-  engine, `soft` took the seed of an HLA-I run with no confident target to 436 at seed q 1%. Not yet
-  measured through the engine: anchors, windows, identifications and entrapment FDP. Off,
-  every artifact and the configuration hash are unchanged.
+  engine, `soft` took the seed of an HLA-I run with no confident target to 436 at seed q 1%.
+  `auto` is resolved by `run` and `run-experiment` before the configuration is hashed: `soft`
+  when every input is a diaPASEF `.d` and the run is not grouped, `off` otherwise; an explicit
+  `off` is kept, and a standalone `search-seed` reads `auto` as `off`. Measured end to end on
+  top of the rest of the diaPASEF default, precursors per run at `run_psm_q` 1%, `off` ->
+  `soft`: 200 pg +7.1%, 250 pg timsTOF Ultra +3.9%, 1 ng +3.2% (three NN seeds each),
+  ProteoBench diaPASEF HYE +2.1% (two seeds), 13 single cells +2.6% (one seed), the decoy
+  fraction unchanged at 0.98-1.00%, 0 identifications in the blanks, the largest process lower
+  or equal on every set; the foreign-species share 0.73% -> 0.76% on a pure-human 250 pg set and
+  0.21% -> 0.25% at 200 pg. A 5-minute Astral run without 1/K0 measured -0.1% at +37% wall,
+  which is why the default is diaPASEF-only. On a library whose iRT is the native model's or
+  the placeholder of a deferred DeepLC pass (a FASTA search under
+  `predict_frag.defer_deeplc_to_multihead`), the seed predicts DeepLC's iRT for the
+  peptidoforms of its own rows (tens of thousands per run, targets and decoys alike) and the
+  prior reads those; the library is not changed and the deferral stays. Without a DeepLC
+  interpreter an explicit prior is an error and the default stands down with a warning; the
+  seed report's `irt_source` says which ran. Not yet measured: entrapment FDP. Off, and on
+  every search without 1/K0, every artifact and the configuration hash are unchanged.
 - **`extract.memory_budget_gib` and `extract.hit_budget_gib`: extract's memory bounded by a
   budget, with every table the same file (docs/09, "Memory budget" and "Bounded hit memory";
   supersedes the draft #385).** The streamed extraction probed a batch of `windows_in_flight`

@@ -250,6 +250,11 @@ Ignored where the multi-head calibration does not run, with a log line, and by t
 library as `build-library` stores it, with DeepLC's retention times
 (`library_build::defers_deeplc`, decided once before the build): the search restores that
 library and runs as with the setting off, since its placeholder key would miss the entry.
+The seed's retention-time prior (`search_seed.rt_prior`, `soft` by default on diaPASEF) reads
+iRT before the calibration, so on a placeholder library the seed predicts DeepLC's iRT for its
+own rows alone (docs/07, "Retention-time prior"); the deferral and the library stay as they
+are. The same holds for a library built with `build-library` under the default and passed as
+`--lib-precursors`: it carries DeepLC's iRT, which the prior reads directly.
 Measured on the fixture with DeepLC 4.5.0 on CPU and the native fragment
 model: every output from the multi-head library on is byte-identical to a default run's,
 including `psms_scored.parquet` and `peptides.tsv`; only the library table and the seed's

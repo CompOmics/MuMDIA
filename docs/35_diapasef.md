@@ -1051,7 +1051,7 @@ whole-gradient search; `"refuse"` stops a cell without RT anchors at `rt-im-trai
 
 ### The diaPASEF default
 
-On spectra that carry per-peak 1/K0 the default is five settings together. A search without
+On spectra that carry per-peak 1/K0 the default is six settings together. A search without
 1/K0 does not read them or resolves them as before, so every 3D artifact, report and config
 hash is unchanged:
 
@@ -1064,7 +1064,22 @@ hash is unchanged:
 - `convert.tdf_ms1_denoise` false: the reader keeps every MS1 point (section 16, "MS1 noise");
 - `extract.prec_tol_ppm` unset is 10 ppm (3 without 1/K0). `run` and `run-experiment` resolve
   it before hashing when every input is a diaPASEF `.d`, so the manifest records 10; an
-  explicit value always wins.
+  explicit value always wins;
+- `search_seed.rt_prior` unset (`auto`) is `soft`: the seed re-ranks its PSMs by their distance
+  from a self-calibrated iRT-to-RT curve before anything reads its q (docs/07, "Retention-time
+  prior"). Resolved before hashing on the same predicate as `extract.prec_tol_ppm`, and `off`
+  (absent from the canonical configuration) for every other search; an explicit `off` is kept.
+  On a FASTA library whose iRT is the deferred placeholder, the seed predicts DeepLC's iRT for
+  its own rows (tens of thousands of peptidoforms) rather than the library.
+
+The sixth was measured on top of the other five, `off` against `soft`, precursors per run at
+`run_psm_q` 1%: 200 pg +7.1%, 250 pg Ultra +3.9%, 1 ng +3.2% (three NN seeds each),
+ProteoBench HYE +2.1% (two seeds), 13 single cells +2.6% (one seed), the decoy fraction at
+0.98-1.00%, 0 identifications in the blanks, the largest process lower or equal on every set,
+and the foreign-species share 0.21% -> 0.25% at 200 pg. A 5-minute Astral run without 1/K0
+was neutral (-0.1%) at +37% wall, so it stays off there. These sets searched imported
+libraries; the entrapment check, on the FASTA-built E. coli set with the seed-row prediction,
+is open.
 
 The last two were measured together, not apart. Arms: B0 is 0.15.1, B2 the first two settings,
 SPG0 B2 with the second pass ungated, SDM SPG0 with the noise filter off and 10 ppm (the
