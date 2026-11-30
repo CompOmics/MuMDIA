@@ -277,6 +277,30 @@ than a number. Both are recorded in every run's `manifest.json`.
   engine, `soft` took the seed of an HLA-I run with no confident target to 436 at seed q 1%. Not yet
   measured through the engine: anchors, windows, identifications and entrapment FDP. Off,
   every artifact and the configuration hash are unchanged.
+- **`extract.memory_budget_gib` and `extract.hit_budget_gib`: extract's memory bounded by a
+  budget, with every table the same file (docs/09, "Memory budget" and "Bounded hit memory";
+  supersedes the draft #385).** The streamed extraction probed a batch of `windows_in_flight`
+  windows as one set of tasks, and the stores of the later candidate sub-ranges waited for the
+  earlier ones, so it held about the whole batch: memory grew with the windows in flight times
+  their candidates times the peaks inside each candidate's RT window, which single-ion
+  centroids and seeds without anchors multiplied on diaPASEF. `hit_budget_gib` cuts a batch
+  estimated past it into pieces of its sub-ranges, probed in waves that fit; a piece flushes
+  full batches of candidates only, so the flush calls, and with them every table, are those of
+  the uncut batch. `memory_budget_gib` bounds the whole stage: once the library, the spectra
+  and the RT windows are loaded their bytes are known, and the rest of the budget becomes the
+  hit budget, read against twice the estimated matches until a batch has measured the ratio.
+  The footprint estimate missed exactly those two terms: on the 0.16.0 sweep's process-tree
+  traces the measured peak was 1.4-2.9 times the estimate, the loaded bytes were 6-91 GiB per
+  extraction (91 GiB for a 379-million-candidate HLA library) and the largest batch
+  collected 1.67-2.07 times the estimated matches on three diaPASEF experiments. The guard now
+  logs and compares the corrected estimate (loaded bytes plus twice the matches). `"auto"` is
+  0.7 of the memory the process can count on (cgroup aware), and a budget, explicit or not, is
+  shared among the run-experiment chains and `groups.parallel` bands in flight. Both keys are
+  off by default and outside the canonical configuration; under a budget every batch logs its
+  estimated and collected matches and the process's resident memory (`extract: batch probed`). Open:
+  `parallel_runs = "auto"` still sizes the chains from a measured step, not from extract's
+  estimate.
+
 - **`convert.tdf_min_points = "auto"`: the diaPASEF centroid floor chosen from the MS2 load
   (#397, the default, see "Changed"; docs/35_diapasef.md, "Automatic centroid floor").** `run` and `run-experiment`
   decode 256 MS2 frames of each diaPASEF run before the configuration is hashed and keep single
@@ -333,6 +357,20 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
+- **The shipped environments pin DeepLC 4.5.1 (was 4.5.0; `env/console-requirements.txt`,
+  `env/docker-deeplc.yml`, `env/mumdia-deeplc.yml`, so the desktop offers the update).** 4.5.1
+  runs the CPU forward pass as parallel batches of 64, one torch thread each, so its predictions
+  no longer depend on the thread count. Measured through the engine on one host at 32 threads:
+  the multi-head calibration plus whole-library re-prediction 5:02 -> 3:38 on the ProteoBench
+  diaPASEF library (14.7 M rows) and 11:35 -> 8:46 on 21 M rows of an HLA-I library, the plain
+  library prediction 1:13 -> 0:57 for 1 M peptidoforms, a projection-cache hit unchanged; an
+  E. coli diaPASEF entrapment search 5:18 -> 4:41 end to end, 16,051 -> 16,080 real precursors at
+  a combined entrapment FDP of 1.10% -> 1.01% (one NN seed). The 80 heads selected are the same;
+  library retention times move by a median 0.17 s (99th percentile 1.7 s, at most 31 s), which
+  is the spread 4.5.0 already had between 8 and 32 threads (0.16 s, 1.8 s, 20 s) and which 4.5.1
+  removes. The difference comes from refitting the 80-head ridge on reference predictions that
+  differ in their last bits, not from the predictions themselves. 4.5.1's straight-line
+  calibration for small references is not used (see Fixed). `MIN_DEEPLC_VERSION` stays 4.5.0.
 - **The diaPASEF default: single-ion centroids, library windows for a run without anchors, no
   support gate in the second pass, no MS1 noise filter and a 10 ppm MS1 tolerance (#393, docs/35
   section 11, "The diaPASEF default").** Five settings change together, each only on spectra
@@ -403,13 +441,14 @@ than a number. Both are recorded in every run's `manifest.json`.
   low-load runs and drops them (2) on high-load runs and in a search space of more than 100 M
   library precursors or a non-specific digest; the support gate stays on. `"auto"` against 1
   everywhere, fleet, precursors per run at `run_psm_q` 1%: the sets that resolve to 1 (200 pg,
-  1 ng, 250 pg, 13 single cells) are the same search; ProteoBench diaPASEF HYE 98,502 against
-  95,063 (two NN seeds, -3.5%, process-tree peak 78 against 52 GB), 50 ng 5-min Ultra 2 45,877
-  against 44,805 (one seed, -2.3%, 238 against 187 GB), E. coli Ultra 2 entrapment 16,303
-  against 16,335 real precursors at an FDP of 0.40% against 0.38% (three seeds). On a synthetic
+  1 ng, 250 pg, 13 single cells) are the same search; means of three NN seeds, ProteoBench diaPASEF HYE
+  98,462 against 95,167 (-3.3%, process-tree peak 78 against 52 GB), 50 ng 5-min Ultra 2 45,597
+  against 44,936 (-1.4%, 238 against 187 GB), E. coli Ultra 2 entrapment 16,303 against 16,335
+  real precursors at an FDP of 0.39-0.41% against 0.37-0.40%. On a synthetic
   HLA-I pool with a 379 M-precursor library, 1 cut one run's confident seed anchors from 203 to
-  0 and was stopped at 407 GB; 0.13.0 (2) found 1,368 peptides per run at 195 GB; the HLA-I
-  sets under `"auto"` are not yet measured end to end. 1 and 2, each on every run: fleet, 0.15.1
+  0 and was stopped at 407 GB; 0.13.0 (2) found 1,368 peptides per run at 195 GB. Under `"auto"`
+  (2) that run still has 0 anchors at the seed's 1% cut: one extra high-scoring decoy moves its q
+  floor from 0.0099 to 0.0139 (#398); end to end it is not yet measured. 1 and 2, each on every run: fleet, 0.15.1
   engine with configuration patches, precursors per run at `run_psm_q` 1%, mean of three NN
   seeds (spread at most 1%), process-tree peak, 0.15.1 (2) against 1 against 0.15.0 (1, gate
   off as well): 200 pg HeLa on a timsTOF Pro 1,847 / 5,418 / 7,744 (11 / 10 / 10 GB),
@@ -432,6 +471,90 @@ than a number. Both are recorded in every run's `manifest.json`.
   GB. `cal.json` `rt_fallback.fallback_windows` records the setting that resolved to the
   library window. A run without 1/K0 is byte-identical, and the key stays out of the canonical
   configuration at `auto`; the explicit `unbounded`, `library` and `refuse` behave as before.
+- **Quant decodes only the chromatogram rows it keeps; the library cache hashes while it copies;
+  a loaded library no longer holds `peptidoform_id`.** Every artifact, report value and the
+  library cache contents are byte for byte as before. Quant read `candidate_id` together with
+  every trace column, so a row group holding one accepted candidate decoded all of its traces;
+  it now reads `candidate_id` first and the traces through a row selection over the offset
+  index, which skips the pages without a kept row (both chromatogram layouts; the v2 axis rule
+  holds, since a candidate is kept or dropped whole). Per fragment, the flank quantile is a
+  selection rather than a sort, the interference envelope works in place, the bounded-peak
+  window is found by binary search on a sorted axis and the cross-run export finds the apex
+  sample once. Standalone quant of the E. coli Ultra 2 diaPASEF run (3.6 GB v2 chromatograms,
+  118,652 of 9,525,828 rows kept), 32 threads, three runs each, one host: 16.7-17.1 s against
+  2.1-2.5 s wall, largest process 367-410 MB against 306-323 MB; a 3D AIF run's second-pass
+  table (50,540 rows) is too small to show a difference. A `--out-peak-bounds` quant keeps every
+  candidate and is unchanged (about 20 s). The library cache hashed each stored or restored
+  file by reading the copy back; it now hashes during the copy: store of a 1.7 GB native human
+  library 2.5 s against 1.6 s, restore 1.32 s against 1.22-1.24 s, both from the page cache.
+  `peptidoform_id` was decoded and kept for the whole run though no stage reads it from the
+  loaded library (sub-library and the second pass read the file); it is still checked
+  (present, u32, no NULL) without being held. On the 203 M-precursor HLA immuno library the
+  loaded precursor columns are 9.90 GiB against 9.14 GiB, and the largest process of a
+  `search-seed` 58.4-58.8 GiB against 57.6-57.7 GiB (two runs each).
+- **`features` does less repeated work per chunk and per PSM, with a byte-identical features
+  table.** The chromatogram loaders read `frag_name` through its parquet dictionary and rebuild a
+  v2 trace's zero margins straight into the chunk store instead of through a second copy; the
+  `psms_extracted` string columns are read interned; the interference family's remove_ifs prune
+  takes both leave-one-out means from the values its rounds already computed; the f32 narrowing
+  of a chunk's columns runs on the pool; and a few families drop repeated vectors. Every value,
+  its order and its f64/f32 conversion point are unchanged: `features.parquet`, the competed and
+  scored tables, the quantities and the three report TSVs have the same SHA-256 on a 15-min
+  Astral run and a 15-min Ultra 2 diaPASEF run, and every table of the 3D smoke is the same.
+  The wall time does not measurably change: interleaved arms on one shared host, median of
+  three, 16 / 32 threads, Astral 4.2 / 3.9 s against 4.9 / 4.1 s, diaPASEF 20.3 / 15.1 s
+  against 19.0 / 16.1 s, process CPU and peak unchanged (diaPASEF 292 s, 4.8-5.0 GiB).
+- **The DeepLC multi-head step's parent process holds less (#404, `scripts/deeplc_finetune.py`,
+  `scripts/_deeplc_common.py`).** The unique sequence set is one hash pass over the library
+  column rather than a per-chunk pass that, on a library sorted by m/z, found nearly every row
+  unique and held two more copies of the column; that step was the worker's memory peak. The
+  final rewrite streams the library one row group at a time instead of reading the whole table,
+  each row's position in the unique set is kept as int32 in place of the row sequences, and the
+  seed PSMs and, on a sharded projection-cache miss, the parent's base model are released before
+  the prediction. The written library is byte-identical (SHA-256) in every configuration
+  measured. One host, `--multihead 80`, 8 processes of 8 threads, parent peak before against
+  after: 10.9M-row library 2.60-2.65 against 1.95 GiB (projection-cache miss) and 2.63-2.65
+  against 1.88 GiB (no cache); 4.87M rows 1.70-1.71 against 1.41 GiB. The process-tree peak,
+  set by the prediction processes, moved from 9.5-9.8 to 9.1 GiB and from 8.6-9.0 to 8.4 GiB,
+  and the wall time was unchanged within the host's run-to-run spread.
+- **Extract builds one task-local fragment index per candidate range and leaves out what the
+  default does not read (#400, docs/06 "Task-local indexes", docs/09 section 2).** Isolation
+  windows that select the same candidate range (two mobility slots per m/z range on the HLA-I
+  Pepyrus diaPASEF method) now share one index instead of building and holding one each; under
+  the default `extract.peak_claim = none` the index carries no predicted intensities (10 instead
+  of 14 bytes a posting) and a probing task pushes each match directly instead of collecting a
+  peak's claimants first; a grid row that retrace rebuilds is written as zeros without reading
+  its centroid values first; and the hits are grouped by rotating each permutation cycle once.
+  Every output is the same bytes: on an E. coli diaPASEF run (each change alone and all four), a
+  single-cell HeLa diaPASEF run and the first 15,000 frames of an HLA-I Pepyrus run (searched
+  against the E. coli library, for its window layout), every
+  parquet and TSV of `mumdia run` was identical, and the JSON reports differed only in timings;
+  the 3D smoke wrote 2,129 identical binary artifacts. On the HLA layout the indexes built halved
+  (1,088 tasks, 544 builds, 26.3 M postings indexed against 52.6 M). The memory and wall effect
+  is below what one run resolves: the largest task index is 1-7 MB on these sets (2.2 to 1.8 MB
+  without intensities on E. coli), and end-to-end runs on one host took 442-510 s at a 13.9-14.2
+  GiB process-tree peak in every arm. On the full 379 M-precursor HLA-I library, whose largest
+  task index was 83 MB beside a hit store of up to 5.6 billion matches, the saving is bounded by
+  the indexes in flight, a few GB of a peak near 195 GB; it is not measured there.
+- **Extract holds at most a pool width of probed sub-ranges ahead of the merge, and the
+  automatic run concurrency sizes plates on a chain that retraces when room is tight (#399).**
+  Extract probes each batch of isolation windows as tasks over a grid of candidate sub-ranges and
+  merges their hit stores in sub-range order, and a finished store waits until every sub-range
+  below it has merged. Every task of a batch started at once, so on single-cell diaPASEF the whole
+  batch's stores were held together. A task now starts only once its sub-range (or, under
+  `extract.memory_budget_gib`, its piece of one, within its wave) is fewer than the pool's thread
+  count past the lowest one not yet merged; the tasks, the shared indexes, the merge order and the
+  flushes are unchanged. Extract logs the largest hand-off backlog of the run (per batch at debug)
+  and, on spectra that carry 1/K0, records it and the largest store in its reports
+  (`stats.hit_backlog`); a 3D report keeps its keys. Separately, under `parallel_runs =
+  "auto"` with `retrace.enabled`, when the plan sized on the RT bootstrap search (which does not
+  retrace) would not fit chains of twice that search's peak, one whole chain runs alone and the
+  smaller of the two plans is kept. Eight cells of a HeLa diaPASEF plate, 32 threads, one host,
+  run in a 240 GB memory cgroup one arm after the other, process-tree PSS peak / wall: 151.0 GB /
+  97.2 min before, 96.2 GB / 89.2 min after, and 89.9 GB / 89.0 min with every other change
+  of this release's performance work (largest backlog of one extract 119, 56 and 43 GiB). Every
+  per-run parquet and experiment TSV (201 files) and every parquet and TSV of the 3D smoke are
+  byte-identical, and a 3D report gains no key.
 
 - **diaPASEF: the 1/K0 anchors and the fragment mass calibrants follow the relaxed anchor cut
   (`rt_im_train.relax_im_mass_anchors`, default on; docs/08 section 4j, docs/35 section 4).**
@@ -473,6 +596,14 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Fixed
 
+- **The multi-head retention-time calibration keeps combining heads under DeepLC 4.5.1
+  (`scripts/deeplc_finetune.py`).** DeepLC 4.5.1 fits a straight line on the best head when the
+  reference holds fewer than 200 distinct peptidoforms, which is every single-cell or low-input
+  run with 50 to 199 anchors. Scored on held-out anchors of a bulk seed, five draws per size, the
+  line's median error was 49-64 s against 14-22 s for the head combination from 15 to 199
+  anchors. The worker now passes `min_distinct = 10` when the installed DeepLC accepts it, which
+  reproduces the 4.5.0 fits (same head counts, error within 2.5 s); under 4.5.0, which the
+  shipped environments pin, nothing changes.
 - **The configuration reference keeps the documentation of a key whose `#[serde(...)]`
   attribute spans several lines (#393, `ci/gen_config_reference.py`).** `convert.isolation_half_width`,
   `quant.q1_cycle_halfwidth` and `extract.prec_tol_ppm` had an empty description in docs/24
@@ -507,6 +638,14 @@ than a number. Both are recorded in every run's `manifest.json`.
   refuses it before the search starts, names the files it does not recognise as ZT Scan runs,
   and points to another preset: the engine runs the ZT Scan analysis by itself for ZT Scan
   files under any preset.
+- **`deeplc_finetune.py --device` says what it moves (#404, docs/13).** It sets the fine-tune's
+  training device only: the multi-head fit and the whole-library prediction run where DeepLC puts
+  the model, on the GPU whenever torch sees one. With a CUDA build of torch, `--device cpu` (the
+  default, and all the engine passes) predicted on the GPU; the predictions were at most 1.2e-3
+  from the CPU's, so a GPU host and a CPU host write libraries that differ in the last bits. The
+  one-process shard plan on a GPU host was already right for that reason and is unchanged. The
+  worker now logs `prediction device=` and records `shards.device` in `<lib_out>.summary.json`.
+  A CPU build of torch, as in the desktop application's managed environment, never used the GPU.
 
 ## [0.15.1] - 2026-11-26
 

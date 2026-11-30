@@ -1777,7 +1777,6 @@ mod chunk_tests {
             }
             cs.push(Candidate {
                 candidate_id: i as u32,
-                peptidoform_id: i as u32,
                 base_peptide_id: i as u32,
                 peptidoform: String::new(),
                 charge: 2,
@@ -1910,7 +1909,6 @@ mod widen_tests {
             }
             cs.push(Candidate {
                 candidate_id: i as u32,
-                peptidoform_id: i as u32,
                 base_peptide_id: i as u32,
                 peptidoform: String::new(),
                 charge: 2,

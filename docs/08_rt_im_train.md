@@ -1533,8 +1533,9 @@ pools are capped at the physical cores available to the process
 (`MUMDIA_DEEPLC_THREAD_CAP`, 0 = no cap; docs/13, "DeepLC thread cap"), and the
 resolved numbers are recorded under `torch_threads` in `<lib_out>.summary.json`. The
 worker also accepts standalone-only flags the engine never sets, so they take their
-defaults: `--device {cpu,cuda}` (cuda sidesteps the CPU OpenMP crash entirely),
-`--threads` and `--max-ref`.
+defaults: `--device {cpu,cuda}` (the fine-tune's training device; cuda sidesteps the CPU
+OpenMP crash entirely. The prediction and the multi-head fit run on the GPU whenever torch
+sees one, whatever it says; docs/13), `--threads` and `--max-ref`.
 
 The fine-tune is seeded from `rng_seed` (`--seed`), but not bit-for-bit
 reproducible because of kernel nondeterminism, so it can differ across runs. Its main use is library-input mode, where the base iRT is

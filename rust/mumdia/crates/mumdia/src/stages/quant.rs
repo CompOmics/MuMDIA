@@ -401,6 +401,13 @@ impl CidSet {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        match self {
+            CidSet::Bits { bits, .. } => bits.iter().all(|&w| w == 0),
+            CidSet::Hashed(h) => h.is_empty(),
+        }
+    }
+
     /// Inclusive `(min, max)` of the ids in the set, or `None` when it is empty. A row
     /// group whose `candidate_id` statistics lie outside this range holds no wanted row;
     /// the read plan tests the sharper [`any_in_range`] instead, and this stays as the
@@ -940,25 +947,23 @@ fn trapezoid(rt: &[f32], inten: &[f32]) -> f64 {
 /// the trough between it and the true peak, so it no longer inflates the
 /// integrated area. Returns the corrected intensities aligned to the input.
 /// Behavior-preserving when there is no wing interference (a clean monotone peak
-/// is unchanged). Deterministic.
-fn center_envelope_1d(inten: &[f32]) -> Vec<f32> {
+/// is unchanged). Deterministic. In place: each sample is read before it is written.
+fn center_envelope_1d(inten: &mut [f32]) {
     let n = inten.len();
     if n < 3 {
-        return inten.to_vec();
+        return;
     }
     let apex = (0..n).fold(0usize, |b, i| if inten[i] > inten[b] { i } else { b });
-    let mut out = inten.to_vec();
     let mut m = inten[apex];
     for i in (0..apex).rev() {
         m = m.min(inten[i]);
-        out[i] = m;
+        inten[i] = m;
     }
     let mut m = inten[apex];
-    for i in (apex + 1)..n {
-        m = m.min(inten[i]);
-        out[i] = m;
+    for v in &mut inten[apex + 1..] {
+        m = m.min(*v);
+        *v = m;
     }
-    out
 }
 
 /// Trapezoidal integral of one fragment trace restricted to RT in `[lo, hi]`.
@@ -966,7 +971,31 @@ fn center_envelope_1d(inten: &[f32]) -> Vec<f32> {
 /// identical; an empty window integrates to 0. When `envelope` is set, the
 /// in-window intensities are passed through [`center_envelope_1d`] first to strip
 /// co-eluting interference in the peak wings before integration.
-fn trapezoid_window(rt: &[f32], inten: &[f32], lo: f64, hi: f64, envelope: bool) -> f64 {
+///
+/// `sorted` says `rt` is non-decreasing and NaN-free ([`ChromStore::rt_sorted`]): the
+/// in-window samples are then one run, found by binary search and integrated in place.
+fn trapezoid_window(
+    rt: &[f32],
+    inten: &[f32],
+    lo: f64,
+    hi: f64,
+    envelope: bool,
+    sorted: bool,
+) -> f64 {
+    // A NaN `lo` selects nothing in the scan but every sample up to `hi` in the search.
+    if sorted && !lo.is_nan() {
+        let a = rt.partition_point(|&r| (r as f64) < lo);
+        let b = a + rt[a..].partition_point(|&r| (r as f64) <= hi);
+        if a == b {
+            return 0.0;
+        }
+        if !envelope {
+            return trapezoid(&rt[a..b], &inten[a..b]);
+        }
+        let mut wi = inten[a..b].to_vec();
+        center_envelope_1d(&mut wi);
+        return trapezoid(&rt[a..b], &wi);
+    }
     let mut wr: Vec<f32> = Vec::new();
     let mut wi: Vec<f32> = Vec::new();
     for k in 0..rt.len() {
@@ -980,11 +1009,9 @@ fn trapezoid_window(rt: &[f32], inten: &[f32], lo: f64, hi: f64, envelope: bool)
         return 0.0;
     }
     if envelope {
-        let ev = center_envelope_1d(&wi);
-        trapezoid(&wr, &ev)
-    } else {
-        trapezoid(&wr, &wi)
+        center_envelope_1d(&mut wi);
     }
+    trapezoid(&wr, &wi)
 }
 
 /// Background level for a fixed-scan window `[lo, hi)`: the `quantile` quantile of
@@ -1001,9 +1028,12 @@ fn flank_baseline(inten: &[f32], lo: usize, hi: usize, flank: usize, quantile: f
     if v.is_empty() {
         return 0.0;
     }
-    v.sort_by(|a, b| a.total_cmp(b));
-    let pos = ((v.len() - 1) as f64 * quantile.clamp(0.0, 1.0)).round() as usize;
-    v[pos.min(v.len() - 1)]
+    let last = v.len() - 1;
+    let pos = (last as f64 * quantile.clamp(0.0, 1.0)).round() as usize;
+    // `total_cmp` is a total order whose equal values are equal bits, so the element at
+    // `pos` is the one a full sort puts there.
+    *v.select_nth_unstable_by(pos.min(last), |a, b| a.total_cmp(b))
+        .1
 }
 
 /// Sample index range `[lo, hi)` covered by a fixed window centred on the sample
@@ -1185,7 +1215,7 @@ fn baseline_window(
 /// optional apex-outward envelope.
 fn integrate_window(rt: &[f32], mut w: Vec<f32>, envelope: bool) -> f64 {
     if envelope {
-        w = center_envelope_1d(&w);
+        center_envelope_1d(&mut w);
     }
     trapezoid(rt, &w)
 }
@@ -1663,6 +1693,8 @@ fn load_chromatograms(
         drop,
         path,
     };
+    // Loaded once for every span: the row selection skips pages through it.
+    let ch = &ch.with_offset_index()?;
     let Some((spans, readers)) = chrom_spans(ch, keep_all, wanted, threads, path) else {
         return read.one_pass(ch);
     };
@@ -1973,21 +2005,77 @@ impl ChromRead<'_> {
         Ok((layout, cols))
     }
 
-    /// One pass over every row of `tf`, keeping the accepted candidates' rows.
+    /// `(rows, keep)` runs over `tf`'s rows, from its `candidate_id` column alone, or `None`
+    /// when every row is kept.
+    fn kept_runs(&self, tf: &TableFile) -> Result<Option<Vec<(usize, bool)>>> {
+        if self.keep_all && self.drop.is_empty() {
+            return Ok(None);
+        }
+        let mut runs: Vec<(usize, bool)> = Vec::new();
+        for b in tf.batches(Some(&["candidate_id"]), 1 << 16)? {
+            let b = b?;
+            let a = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| anyhow!("column 'candidate_id' is not u32"))?;
+            // The raw slots, as the row loop's `a_cid.value(k)` reads them.
+            for &c in a.values().iter() {
+                let keep = self.keeps(c);
+                match runs.last_mut() {
+                    Some(r) if r.1 == keep => r.0 += 1,
+                    _ => runs.push((1, keep)),
+                }
+            }
+        }
+        Ok((!runs.iter().all(|r| r.1)).then_some(runs))
+    }
+
+    /// One pass over the rows of `tf`, keeping the accepted candidates' rows.
     ///
     /// `tf` is the whole file or a span of whole row groups, so a v2 table decodes from the
     /// span's first row with a decoder of its own. Only kept rows reach the decoder, which
     /// is enough: a candidate is kept or dropped as a whole, and a kept candidate's rows in
     /// the span include the row that carries its axis there.
+    ///
+    /// The trace columns of the rows not kept are never decoded: `candidate_id` is read
+    /// first and the rest through a row selection of the kept runs, which hands this loop
+    /// the same kept rows in the same order.
     fn one_pass(&self, tf: &TableFile) -> Result<ChromStore> {
-        let mut store = ChromStore::new();
         let (layout, cols) = self.projection(tf)?;
+        match self.kept_runs(tf)? {
+            None => self.read_rows(tf, layout, &cols, None),
+            Some(runs) => self.read_rows(tf, layout, &cols, Some(&runs)),
+        }
+    }
+
+    /// [`ChromRead::one_pass`] over the rows `runs` selects (every row when `None`).
+    fn read_rows(
+        &self,
+        tf: &TableFile,
+        layout: Layout,
+        cols: &[&str],
+        runs: Option<&[(usize, bool)]>,
+    ) -> Result<ChromStore> {
+        let mut store = ChromStore::new();
         let mut dec = Decoder::new();
-        let reader = tf.batches(Some(&cols), 4096)?;
+        let reader = match runs {
+            None => tf.batches(Some(cols), 4096)?,
+            Some(runs) => tf.batches_selected(Some(cols), 4096, runs)?,
+        };
         let i_cid = reader
             .schema()
             .index_of("candidate_id")
             .map_err(|_| anyhow!("chromatogram table has no column 'candidate_id'"))?;
+        if runs.is_some() {
+            // A selection that keeps no row yields no batch, so the column types are checked
+            // on an empty one, as the unselected read checked them on its first batch.
+            let empty = RecordBatch::new_empty(reader.schema());
+            ChromCols::of(&empty, self.has_pred, layout)?;
+            if layout == Layout::V2 {
+                TraceCols::of(&empty)?;
+            }
+        }
         for b in reader {
             let b = b?;
             let a_cid = b
@@ -3026,20 +3114,17 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                             if export {
                                 let flank = p.cfg.baseline_flank_scans;
                                 fout[slot] = flank_mean(it, lo, hi, flank);
+                                // One nearest-sample search for every half-width:
+                                // `fixed_window_indices` with no seconds bound is the scan
+                                // window around it.
+                                let k = nearest_index(rt, integration_apex, store.rt_sorted);
                                 let hs = CROSS_RUN_HALFWIDTH_MIN..=CROSS_RUN_HALFWIDTH_MAX;
                                 for (j, h) in hs.enumerate() {
-                                    hout[slot][j] = fixed_window_indices(
-                                        rt,
-                                        integration_apex,
-                                        h,
-                                        0.0,
-                                        store.rt_sorted,
-                                    )
-                                    .map_or(f64::NAN, |(l, u)| flank_mean(it, l, u, flank));
+                                    hout[slot][j] = scan_window_at(rt.len(), k, h)
+                                        .map_or(f64::NAN, |(l, u)| flank_mean(it, l, u, flank));
                                 }
                                 // This run's summed trace around the apex, each fragment
                                 // less its flank mean, clipped at zero.
-                                let k = nearest_index(rt, integration_apex, store.rt_sorted);
                                 let b = if fout[slot].is_finite() {
                                     fout[slot]
                                 } else {
@@ -3090,7 +3175,14 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         }
                     }
                 } else if p.cfg.bound_peak {
-                    trapezoid_window(rt, it, lo_rt, hi_rt, p.cfg.interference_envelope)
+                    trapezoid_window(
+                        rt,
+                        it,
+                        lo_rt,
+                        hi_rt,
+                        p.cfg.interference_envelope,
+                        store.rt_sorted,
+                    )
                 } else {
                     trapezoid(rt, it)
                 };
@@ -4432,33 +4524,81 @@ mod tests {
         // Whole trace: symmetric triangle, area = 20.
         assert!((trapezoid(&rt, &it) - 20.0).abs() < 1e-9);
         // Restricted to [1,3]: samples (1,5),(2,10),(3,5) -> 7.5 + 7.5 = 15.
-        assert!((trapezoid_window(&rt, &it, 1.0, 3.0, false) - 15.0).abs() < 1e-9);
+        assert!((trapezoid_window(&rt, &it, 1.0, 3.0, false, true) - 15.0).abs() < 1e-9);
         // Window with a single in-range sample returns that raw intensity.
-        assert_eq!(trapezoid_window(&rt, &it, 2.0, 2.0, false), 10.0);
+        assert_eq!(trapezoid_window(&rt, &it, 2.0, 2.0, false, true), 10.0);
         // Empty window integrates to 0.
-        assert_eq!(trapezoid_window(&rt, &it, 10.0, 20.0, false), 0.0);
+        assert_eq!(trapezoid_window(&rt, &it, 10.0, 20.0, false, true), 0.0);
     }
 
     #[test]
     fn center_envelope_clips_wing_interference() {
         // A clean rise-then-fall peak is left unchanged.
         let clean = [1.0f32, 3.0, 6.0, 3.0, 1.0];
-        assert_eq!(center_envelope_1d(&clean), clean.to_vec());
+        let mut env = clean;
+        center_envelope_1d(&mut env);
+        assert_eq!(env, clean);
         // Interference bump in the right wing (idx4 rises back to 5.0 after the
         // trough at idx3=2.0): apex idx2, the outward running-min caps it to 2.0.
         let interf = [1.0f32, 4.0, 10.0, 2.0, 5.0, 1.0];
-        assert_eq!(
-            center_envelope_1d(&interf),
-            vec![1.0, 4.0, 10.0, 2.0, 2.0, 1.0]
-        );
+        let mut env = interf;
+        center_envelope_1d(&mut env);
+        assert_eq!(env, [1.0, 4.0, 10.0, 2.0, 2.0, 1.0]);
         // Enabling the envelope removes the bump, so the integrated area shrinks.
         let rt = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0];
-        let off = trapezoid_window(&rt, &interf, 0.0, 5.0, false);
-        let on = trapezoid_window(&rt, &interf, 0.0, 5.0, true);
+        let off = trapezoid_window(&rt, &interf, 0.0, 5.0, false, true);
+        let on = trapezoid_window(&rt, &interf, 0.0, 5.0, true, true);
         assert!(
             on < off,
             "envelope should not increase the area (on={on}, off={off})"
         );
+    }
+
+    #[test]
+    fn the_sorted_window_search_integrates_the_bits_of_the_scan() {
+        // Repeated retention times, windows on and between samples, empty, reversed,
+        // outside the trace and NaN bounds: the binary search must select exactly the
+        // samples the scan selects.
+        let rt = [0.0f32, 0.5, 0.5, 1.0, 2.0, 2.0, 2.0, 3.5, 4.0, 6.0];
+        let it = [1.0f32, 3.0, 2.0, 7.0, 9.0, 4.0, 8.0, 2.0, 5.0, 1.0];
+        let b = [-1.0, 0.0, 0.25, 0.5, 1.0, 2.0, 2.5, 4.0, 6.0, 7.0, f64::NAN];
+        for &lo in &b {
+            for &hi in &b {
+                for env in [false, true] {
+                    let scan = trapezoid_window(&rt, &it, lo, hi, env, false);
+                    let search = trapezoid_window(&rt, &it, lo, hi, env, true);
+                    assert_eq!(scan.to_bits(), search.to_bits(), "[{lo}, {hi}] env {env}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_flank_quantile_by_selection_is_the_sorted_one() {
+        let it = [
+            3.0f32, -0.0, 0.0, 9.0, 1.0, 1.0, 7.0, 2.0, 5.0, 4.0, 0.5, 8.0,
+        ];
+        let sorted_pick = |lo: usize, hi: usize, flank: usize, q: f64| -> f32 {
+            let mut v: Vec<f32> = it[lo.saturating_sub(flank)..lo].to_vec();
+            v.extend_from_slice(&it[hi..(hi + flank).min(it.len())]);
+            if v.is_empty() {
+                return 0.0;
+            }
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[(((v.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize).min(v.len() - 1)]
+        };
+        for lo in 0..it.len() {
+            for hi in lo..=it.len() {
+                for flank in [0, 1, 3, 6] {
+                    for q in [0.0, 0.2, 0.5, 0.75, 1.0] {
+                        assert_eq!(
+                            flank_baseline(&it, lo, hi, flank, q).to_bits(),
+                            sorted_pick(lo, hi, flank, q).to_bits()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -4483,7 +4623,10 @@ mod tests {
         assert_eq!(lo, 4.0);
         assert_eq!(hi, 8.0);
         // The interferent spike at rt=1 is outside [lo,hi], so its windowed area is 0.
-        assert_eq!(trapezoid_window(&ch_rt[1], &ch_int[1], lo, hi, false), 0.0);
+        assert_eq!(
+            trapezoid_window(&ch_rt[1], &ch_int[1], lo, hi, false, true),
+            0.0
+        );
     }
 
     #[test]
@@ -4899,7 +5042,7 @@ mod tests {
         let (lo, hi, apex) = peak_window_both(&[0], &ch_rt, &ch_int, 1.0 / 6.0, 1, None);
         assert_eq!(apex, 4.0, "apex should be the summed-XIC max rt");
         assert!(hi > lo, "window must have nonzero width: lo={lo} hi={hi}");
-        let a = trapezoid_window(&ch_rt[0], &ch_int[0], lo, hi, false);
+        let a = trapezoid_window(&ch_rt[0], &ch_int[0], lo, hi, false, true);
         assert!(
             (a - 20.0).abs() < 1e-9,
             "expected triangle area 20, not height 10, got {a}"
@@ -6625,16 +6768,16 @@ mod tests {
     /// The reference read: one pass over every row of `tf`, keeping `wanted`'s rows, with
     /// no row-group plan and no row selection.
     fn one_pass(tf: &TableFile, wanted: &CidSet, path: &str) -> ChromStore {
-        ChromRead {
+        let read = ChromRead {
             cols: &CHROM_COLS,
             has_pred: true,
             keep_all: false,
             wanted,
             drop: &CidSet::empty(),
             path,
-        }
-        .one_pass(tf)
-        .unwrap()
+        };
+        let (layout, cols) = read.projection(tf).unwrap();
+        read.read_rows(tf, layout, &cols, None).unwrap()
     }
 
     #[test]
@@ -7665,6 +7808,91 @@ mod tests {
                 "{rg} rows per group: a quant table differs from the v1 run's"
             );
         }
+    }
+
+    #[test]
+    fn the_row_selection_reads_the_kept_rows_of_both_layouts_across_pages_and_groups() {
+        // 900 candidates x 5 fragments of 512-point traces in row groups of 2,998 rows, so
+        // every list column holds several data pages per group and candidates straddle
+        // group seams. Every 7th candidate is accepted, so the selection skips whole pages
+        // and the rows between kept candidates. In v2 the second and later rows of a
+        // candidate in a group carry no axis, so a kept candidate whose rows continue into
+        // the next group must find its axis there, after skipped rows. Every intensity is
+        // distinct, so the writer cannot dictionary-encode a chunk into one page.
+        let grid: Vec<f32> = (0..512).map(|k| k as f32 * 0.25).collect();
+        let mut rows: Vec<ChromRow> = Vec::new();
+        for c in 0..900u32 {
+            for f in 0..5usize {
+                let row = (c as usize * 5 + f) * 512;
+                let it = (0..512).map(|k| (row + k + 1) as f32).collect();
+                rows.push((c, format!("y{f}"), grid.clone(), it));
+            }
+        }
+        let v1 = quant_test_path("rowsel_v1.parquet");
+        write_chrom_rows(&v1, &rows, 2998);
+        let v2 = as_v2(&v1, 2998);
+        let accepted: Vec<u32> = (0..900).filter(|c| c % 7 == 4).collect();
+        let wanted = CidSet::from_ids(&accepted);
+        let mut stores = Vec::new();
+        for path in [&v1, &v2] {
+            let plain = TableFile::open(path).unwrap();
+            let ch = plain.with_offset_index().unwrap();
+            let meta = parquet::arrow::arrow_reader::ArrowReaderMetadata::load(
+                &std::fs::File::open(path).unwrap(),
+                parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+                    .with_offset_index_policy(parquet::file::metadata::PageIndexPolicy::Optional),
+            )
+            .unwrap();
+            let pages = mumdia_io::table::offset_index_table(meta.metadata()).unwrap();
+            // The v1 traces are whole, so their chunks split into pages; v2 trims them.
+            assert!(
+                path != &v1
+                    || pages
+                        .iter()
+                        .any(|g| g.iter().any(|c| c.page_locations().len() > 2)),
+                "the fixture must put several pages in a column chunk"
+            );
+            let read = ChromRead {
+                cols: &CHROM_COLS,
+                has_pred: true,
+                keep_all: false,
+                wanted: &wanted,
+                drop: &CidSet::empty(),
+                path,
+            };
+            let runs = read.kept_runs(&ch).unwrap().expect("rows are skipped");
+            assert!(runs.iter().filter(|r| !r.1).count() > 10);
+            // Whole file, and group by group: the selected read is the full read.
+            let reference = one_pass(&plain, &wanted, path);
+            assert_eq!(snapshot(&read.one_pass(&ch).unwrap()), snapshot(&reference));
+            assert_eq!(
+                snapshot(&read.one_pass(&plain).unwrap()),
+                snapshot(&reference)
+            );
+            let mut by_group = ChromStore::new();
+            for g in ch.row_group_parts().unwrap() {
+                by_group.append(read.one_pass(&g).unwrap()).unwrap();
+            }
+            assert_eq!(snapshot(&by_group), snapshot(&reference));
+            for threads in [1, 4] {
+                let planned = load_chromatograms(
+                    &plain,
+                    true,
+                    false,
+                    &wanted,
+                    &CidSet::empty(),
+                    path,
+                    threads,
+                )
+                .unwrap();
+                assert_eq!(snapshot(&planned), snapshot(&reference));
+            }
+            // A kept candidate does straddle a seam: candidate 599 owns rows 2995..3000.
+            assert!(accepted.contains(&599));
+            stores.push(snapshot(&reference));
+            assert_eq!(reference.nrows(), accepted.len() * 5);
+        }
+        assert_eq!(stores[0], stores[1], "v2 must read as v1");
     }
 
     #[test]

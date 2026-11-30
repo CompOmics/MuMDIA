@@ -132,7 +132,6 @@ fn build_lib(n_cand: usize, n_frag: usize) -> Library {
         }
         cands.push(Candidate {
             candidate_id: c as u32,
-            peptidoform_id: c as u32,
             base_peptide_id: c as u32,
             peptidoform: String::new(),
             charge: 2,

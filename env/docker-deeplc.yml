@@ -1,4 +1,4 @@
-# Conda env "deeplc" for the MuMDIA Docker image: DeepLC 4.5.0 from PyPI plus a
+# Conda env "deeplc" for the MuMDIA Docker image: DeepLC 4.5.1 from PyPI plus a
 # CPU-only PyTorch. Both are pinned; DeepLC pulls its own scientific-Python
 # dependencies (numpy, pandas, scikit-learn, psm-utils) at compatible versions,
 # and its model weights ship inside the package, so nothing is downloaded at run
@@ -7,7 +7,7 @@
 #
 # IM2Deep (scripts/im2deep_worker.py) predicts a FASTA library's 1/K0 when
 # `predict_frag.im_predictor` asks for it. It is torch-backed and imports DeepLC itself,
-# so it shares this environment: im2deep 2.0.2 with deeplc 4.5.0, ms2pip 4.2.0, torch
+# so it shares this environment: im2deep 2.0.2 with deeplc 4.5.1, ms2pip 4.2.0, torch
 # 2.14.0+cpu, psm-utils and pyarrow resolve and import together on Python 3.11 (verified
 # 2026-10-13: numpy 2.4.6, pandas 2.3.3, pyarrow 26.0.0). 2.0.0 is the engine's floor
 # (`MIN_IM2DEEP_VERSION`): the `im2deep.predict` / `im2deep.ccs2im` API the worker calls.
@@ -34,5 +34,5 @@ dependencies:
       - torch==2.14.0+cpu
       - setuptools>=83
       - pyarrow
-      - deeplc==4.5.0
+      - deeplc==4.5.1
       - im2deep>=2.0.0

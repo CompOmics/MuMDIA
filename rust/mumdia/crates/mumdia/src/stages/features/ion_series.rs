@@ -14,7 +14,6 @@
 use super::Evidence;
 use crate::stats::{cosine, pearson, pearson_vs, spectral_angle, Centered};
 use mumdia_core::constants::PROTON;
-use std::collections::HashSet;
 
 pub const NAMES: &[&str] = &[
     "n_matched_b",
@@ -70,13 +69,19 @@ fn matched(e: &Evidence, i: usize) -> bool {
     e.obs_apex[i] > 0.0
 }
 
-/// Longest run of consecutive integers among a set of ordinals.
-fn longest_consecutive(ords: &HashSet<u32>) -> u32 {
-    if ords.is_empty() {
+/// Sort and deduplicate: the distinct ordinals of a series as a set. Every reader below
+/// counts, takes extremes or tests membership, so the order of a set never reaches a value.
+fn into_set<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Longest run of consecutive integers among a set of ordinals (sorted, distinct).
+fn longest_consecutive(sorted: &[u32]) -> u32 {
+    if sorted.is_empty() {
         return 0;
     }
-    let mut sorted: Vec<u32> = ords.iter().copied().collect();
-    sorted.sort_unstable();
     let mut best = 1u32;
     let mut cur = 1u32;
     for w in sorted.windows(2) {
@@ -234,18 +239,16 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     };
 
     // Matched ordinal sets per series (for runs, coverage, gaps).
-    let mut b_ord_matched: HashSet<u32> = HashSet::new();
-    let mut y_ord_matched: HashSet<u32> = HashSet::new();
-    for &i in &b_idx {
-        if matched(e, i) {
-            b_ord_matched.insert(e.ordinal[i]);
-        }
-    }
-    for &i in &y_idx {
-        if matched(e, i) {
-            y_ord_matched.insert(e.ordinal[i]);
-        }
-    }
+    let ords = |idx: &[usize]| -> Vec<u32> {
+        into_set(
+            idx.iter()
+                .filter(|&&i| matched(e, i))
+                .map(|&i| e.ordinal[i])
+                .collect(),
+        )
+    };
+    let b_ord_matched = ords(&b_idx);
+    let y_ord_matched = ords(&y_idx);
 
     let longest_b_run = longest_consecutive(&b_ord_matched) as f64;
     let longest_y_run = longest_consecutive(&y_ord_matched) as f64;
@@ -270,19 +273,20 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     // sequence_coverage: union of covered cleavage sites (b_k -> site k,
     // y_k -> site L-k), restricted to interior sites 1..=L-1.
     let sequence_coverage = {
-        let mut sites: HashSet<i64> = HashSet::new();
+        let mut sites: Vec<i64> = Vec::new();
         for &o in &b_ord_matched {
             let s = o as i64;
             if s >= 1 && s < l_i {
-                sites.insert(s);
+                sites.push(s);
             }
         }
         for &o in &y_ord_matched {
             let s = l_i - o as i64;
             if s >= 1 && s < l_i {
-                sites.insert(s);
+                sites.push(s);
             }
         }
+        let sites = into_set(sites);
         if lm1 > 0.0 {
             sites.len() as f64 / lm1
         } else {
@@ -293,9 +297,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     // series_gap_fraction: over the union of matched ordinals, fraction of
     // positions in [min,max] that are not matched.
     let series_gap_fraction = {
-        let mut all: HashSet<u32> = HashSet::new();
-        all.extend(b_ord_matched.iter().copied());
-        all.extend(y_ord_matched.iter().copied());
+        let all = into_set([&b_ord_matched[..], &y_ord_matched[..]].concat());
         if all.len() < 2 {
             0.0
         } else {
@@ -319,7 +321,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         if comp >= 1
             && comp < l_i
             && comp <= u32::MAX as i64
-            && y_ord_matched.contains(&(comp as u32))
+            && y_ord_matched.binary_search(&(comp as u32)).is_ok()
         {
             by_complement_count += 1.0;
         }
