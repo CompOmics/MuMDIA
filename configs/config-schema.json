@@ -1586,6 +1586,32 @@
       "source_struct": "RtImTrainConfig"
     },
     {
+      "path": "rt_im_train.relax_im_mass_anchors",
+      "name": "relax_im_mass_anchors",
+      "section": "rt_im_train",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "On spectra with 1/K0: when the seed search is short of anchors and the retention-time anchor cut is relaxed through `anchor_q_ladder` (fewer than `min_seed_for_calibration` distinct target base peptides at `q_train`, enough at a relaxed rung), the ion-mobility anchors and the seed's fragment mass calibrants follow the same relaxed cut, instead of staying at `search_seed.fdr_seed`. A seed still short at the last rung keeps the seed's cut for both. One extra high-scoring decoy can move a hard run's seed q floor past 1% and leave it with no target at the seed cut, so the retention time is calibrated at the relaxed cut while ion mobility stays uncalibrated (no 1/K0 window) and the mass calibration keeps 0 ppm and the search tolerance. A seed that reaches the cut is unchanged, and so is every run without 1/K0. Default on (0.16.0, measurement pending; docs/08_rt_im_train.md section 4j). Omitted from the canonical configuration at its default.",
+      "gates": [],
+      "source_struct": "RtImTrainConfig"
+    },
+    {
+      "path": "rt_im_train.bootstrap_im_mass_anchors",
+      "name": "bootstrap_im_mass_anchors",
+      "section": "rt_im_train",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": false,
+      "default_text": "false",
+      "help": "On spectra with 1/K0, on a run that took the bootstrap pass (`multihead_anchors`): the final pass takes its ion-mobility calibration and 1/K0 window (anchors and the `seed_decoy_corrected` sizing) and its fragment mass calibration from the bootstrap search's PSMs at `q_train` (1%), not from the seed. The bootstrap pass writes them in the seed's column shape (`rt_bootstrap/recal_psms.parquet`, observed 1/K0 = the extraction's `apex_im`) with a `masscal.json` fitted on the fragment deviations at each confident target's apex scan, as the seed fits its own. The 1/K0 window is never narrower than the bootstrap pass's calibrated one, which bounded what that pass could observe. The retention-time LOESS keeps the seed anchors. Only the bootstrap pass of the same invocation counts: a recalibration an earlier invocation left in the directory is cleared and never read. Fewer than `min_seed_for_calibration` confident targets with a 1/K0, an unreadable table or mass calibration, or any other failure, keeps the seed's calibrations with a warning. Opt-in, default off (0.16.0): it fires on every run that takes the bootstrap pass, including well-anchored bulk runs, where it cost real entrapment precursors (docs/08_rt_im_train.md section 4k). Omitted from the canonical configuration at its default.",
+      "gates": [],
+      "source_struct": "RtImTrainConfig"
+    },
+    {
       "path": "rt_im_train.finetune_epochs",
       "name": "finetune_epochs",
       "section": "rt_im_train",

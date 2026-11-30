@@ -616,6 +616,7 @@ fn seed_run(
     let seed = format!("{out}/seed_psms.parquet");
     search_seed::run(search_seed::SearchSeedParams {
         observed_im_q: cfg.rt_im_train.seed_observed_im_q(),
+        anchor_ladder: cfg.rt_im_train.seed_anchor_ladder(),
         precursor_span: None,
         fragment_offset: None,
         // One reader at a time, as in the ungrouped `run`.
@@ -2526,8 +2527,32 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             let spectra: Vec<String> = (0..n_runs)
                 .map(|i| format!("{}/spectra/spectra_ms2.parquet", d(&names[i])))
                 .collect();
+            // The mass calibration each run's first-pass extract matched with: the bootstrap
+            // search's on a run recalibrated from it (`rt_im_train.bootstrap_im_mass_anchors`),
+            // else the seed's. The second pass, when it ran, keeps the first-pass seed's, as
+            // before.
             let mass_cals: Vec<String> = (0..n_runs)
-                .map(|i| crate::masscal::json_path(&format!("{}/seed_psms.parquet", d(&names[i]))))
+                .map(|i| {
+                    let run = d(&names[i]);
+                    let seed = format!("{run}/seed_psms.parquet");
+                    let has_im = crate::instrument::spectra_has_im(&format!(
+                        "{run}/spectra/spectra_ms2.parquet"
+                    ));
+                    second
+                        .is_none()
+                        .then(|| {
+                            crate::stages::rt_bootstrap::recalibration(
+                                cfg,
+                                &run,
+                                &seed,
+                                has_im,
+                                crate::stages::rt_bootstrap::recal::bootstrapped_here(&run),
+                            )
+                        })
+                        .flatten()
+                        .and_then(|r| r.mass_cal)
+                        .unwrap_or_else(|| crate::masscal::json_path(&seed))
+                })
                 .collect();
             let extracted: Vec<Option<String>> = (0..n_runs)
                 .map(|i| match &second {
