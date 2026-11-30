@@ -501,8 +501,24 @@ cannot fall back to another scan as it could in the engine.
   (1.21% at `k` 3). `k` 8 gave 0 at 1% on both single cells. The prior pushed 2-5% of the
   plain ranking's confident targets out.
 
-Open: no measurement through the engine yet, of seed counts or of what follows (anchors, RT
-and 1/K0 windows, identifications, entrapment FDP); the LOESS differs from the simulation's
+Through the engine, the seed alone (standalone `search-seed`, `count_fragments_once`, the
+two HLA-I runs of a timsTOF Ultra against the 379 M-precursor non-specific library, one search
+each): targets at seed q 1 / 2 / 5%.
+
+| run | off | `soft` (defaults) | `filter` (`n_start` 50, `k` 4) |
+|---|---|---|---|
+| HLA-I run 1 | 179 / 308 / 825 | 141 at 1%: reverted, 179 / 308 / 825 written | 175 at 1%: reverted, 179 / 308 / 825 written |
+| HLA-I run 2 | 0 / 204 / 786 | 307 / 332 / 481 | 446 / 800 / 1012 |
+
+On run 2 the prior lifted the count over `widen_tol_below`, so neither arm ran the tolerance
+retry (the plain seed retries at 40 ppm and finds 0 there too); each arm took 35-42 minutes
+at 32 threads with a 97 GB peak. `soft` stopped after its first fit: the refit over the 332
+targets at q 2% gave 0 at 1%, the cliff again. `filter` refitted three times, its median
+residual growing 100 -> 140 s (window +-400 -> +-561 s on a 90-minute gradient). On run 1
+both arms ended below the plain ranking and the safety net kept it.
+
+Open: nothing after the seed is measured through the engine (anchors, RT and 1/K0 windows,
+identifications, entrapment FDP); the LOESS differs from the simulation's
 (its grid is 200 points spaced evenly over the fit's iRT range, where the simulation used
 150 quantiles, and fit sets above 3,000 rows are thinned by a fixed stride in both); `soft`
 changes the `seed_score` feature the rescorer sees.
