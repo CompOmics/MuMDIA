@@ -954,10 +954,11 @@ fn prior_fit(
 /// The q cuts the prior is judged at: targets at q 1, 2 and 5%.
 const RT_PRIOR_CUTS: [f64; 3] = [0.01, 0.02, 0.05];
 
-/// The prior's safety net: its kept fit has fewer targets than the plain ranking at q 1%
-/// or at q 2% (`t` and `plain` as [`RT_PRIOR_CUTS`]).
+/// The prior's safety net: its kept fit has fewer targets than the plain ranking summed over
+/// q 1, 2 and 5% (`t` and `plain` as [`RT_PRIOR_CUTS`]). A guard against a degenerate fit,
+/// not a per-cut test: a fit that trades targets at 1% for more at 2% and 5% is kept.
 fn reverts(t: &[usize; 3], plain: &[usize; 3]) -> bool {
-    t[0] < plain[0] || t[1] < plain[1]
+    t.iter().sum::<usize>() < plain.iter().sum::<usize>()
 }
 
 fn cut_counts(q: &[f64], is_dec: &[bool]) -> [usize; 3] {
@@ -971,9 +972,8 @@ fn cut_counts(q: &[f64], is_dec: &[bool]) -> [usize; 3] {
 /// `rt_prior_max_iter` refits is over the targets at `rt_prior_q_fit` under the previous
 /// fit's ranking, and the refits stop early only when that set is smaller than
 /// `rt_prior_n_start` (or its fit is degenerate). The fit with the largest `T1 + T2 + T5`
-/// (targets at q 1, 2 and 5%) is kept, the earliest on a tie. When the kept fit has fewer
-/// targets than the plain ranking at q 1% or at q 2%, the plain ranking is returned
-/// (`reverted`). Fewer usable rows than `rt_prior_n_start`, no decoy spread (`soft`) or a
+/// (targets at q 1, 2 and 5%) is kept, the earliest on a tie. When the kept fit's
+/// `T1 + T2 + T5` is below the plain ranking's, the plain ranking is returned (`reverted`). Fewer usable rows than `rt_prior_n_start`, no decoy spread (`soft`) or a
 /// degenerate first fit return the plain ranking with a `skipped` reason.
 fn rt_prior(
     score: &[f64],
@@ -1060,10 +1060,13 @@ fn rt_prior(
     report["demoted_baseline_targets"] = json!((0..score.len())
         .filter(|&i| !is_dec[i] && q0[i] <= cfg.fdr_seed && best.q[i] > cfg.fdr_seed)
         .count());
-    // The safety net: a prior with fewer targets than the plain ranking at q 1% or 2% is not
-    // used.
     let reverted = reverts(&best.t, &plain);
     report["reverted"] = json!(reverted);
+    report["safety_net"] = json!(format!(
+        "T1 + T2 + T5: kept fit {} against plain ranking {}",
+        best.t.iter().sum::<usize>(),
+        plain.iter().sum::<usize>()
+    ));
     if reverted {
         return (q0, None, report);
     }
@@ -2209,16 +2212,15 @@ mod rt_prior_tests {
         assert_eq!((q, s), (q0, None));
     }
 
-    /// The safety net guards q 1% and q 2%, not q 5%.
+    /// The safety net compares T1 + T2 + T5, not each cut: HLA-I run 1's prior (fewer at 1%,
+    /// far more at 2% and 5%) is kept.
     #[test]
-    fn the_safety_net_reverts_on_a_loss_at_one_or_two_percent() {
+    fn the_safety_net_reverts_only_on_a_loss_in_the_sum() {
         let plain = [179, 308, 825];
-        assert!(reverts(&[141, 718, 952], &plain), "a loss at 1%");
-        assert!(
-            reverts(&[200, 300, 900], &plain),
-            "a gain at 1%, a loss at 2%"
-        );
-        assert!(!reverts(&[179, 308, 700], &plain), "a loss at 5% only");
+        assert!(!reverts(&[137, 718, 952], &plain), "a loss at 1% only");
+        assert!(!reverts(&[179, 308, 825], &plain), "a tie");
+        assert!(reverts(&[179, 308, 824], &plain), "one fewer in the sum");
+        assert!(reverts(&[0, 0, 0], &plain), "a degenerate fit");
         assert!(!reverts(&[432, 670, 926], &[0, 204, 786]));
     }
 
