@@ -380,7 +380,7 @@ pub fn run_returning_scans(p: SearchSeedParams) -> Result<(Written, Option<Vec<M
                 off_curve_targets = %r["off_curve_targets"],
                 off_curve_decoys = %r["off_curve_decoys"],
                 demoted_baseline_targets = %r["demoted_baseline_targets"],
-                reverted = %r["reverted"],
+                plain_t1_t2_t5 = %r["plain_t1_t2_t5"],
                 fits = r["iterations"].as_array().map_or(0, |a| a.len()),
                 kept_fit = %r["kept_fit"],
                 "search-seed: retention-time prior (search_seed.rt_prior)"
@@ -954,13 +954,6 @@ fn prior_fit(
 /// The q cuts the prior is judged at: targets at q 1, 2 and 5%.
 const RT_PRIOR_CUTS: [f64; 3] = [0.01, 0.02, 0.05];
 
-/// The prior's safety net: its kept fit has fewer targets than the plain ranking summed over
-/// q 1, 2 and 5% (`t` and `plain` as [`RT_PRIOR_CUTS`]). A guard against a degenerate fit,
-/// not a per-cut test: a fit that trades targets at 1% for more at 2% and 5% is kept.
-fn reverts(t: &[usize; 3], plain: &[usize; 3]) -> bool {
-    t.iter().sum::<usize>() < plain.iter().sum::<usize>()
-}
-
 fn cut_counts(q: &[f64], is_dec: &[bool]) -> [usize; 3] {
     RT_PRIOR_CUTS.map(|c| count_targets_at_q(q, is_dec, c))
 }
@@ -972,8 +965,8 @@ fn cut_counts(q: &[f64], is_dec: &[bool]) -> [usize; 3] {
 /// `rt_prior_max_iter` refits is over the targets at `rt_prior_q_fit` under the previous
 /// fit's ranking, and the refits stop early only when that set is smaller than
 /// `rt_prior_n_start` (or its fit is degenerate). The fit with the largest `T1 + T2 + T5`
-/// (targets at q 1, 2 and 5%) is kept, the earliest on a tie. When the kept fit's
-/// `T1 + T2 + T5` is below the plain ranking's, the plain ranking is returned (`reverted`). Fewer usable rows than `rt_prior_n_start`, no decoy spread (`soft`) or a
+/// (targets at q 1, 2 and 5%) is kept, the earliest on a tie, and written: there is no
+/// fallback to the plain ranking. Fewer usable rows than `rt_prior_n_start`, no decoy spread (`soft`) or a
 /// degenerate first fit return the plain ranking with a `skipped` reason.
 fn rt_prior(
     score: &[f64],
@@ -1060,16 +1053,8 @@ fn rt_prior(
     report["demoted_baseline_targets"] = json!((0..score.len())
         .filter(|&i| !is_dec[i] && q0[i] <= cfg.fdr_seed && best.q[i] > cfg.fdr_seed)
         .count());
-    let reverted = reverts(&best.t, &plain);
-    report["reverted"] = json!(reverted);
-    report["safety_net"] = json!(format!(
-        "T1 + T2 + T5: kept fit {} against plain ranking {}",
-        best.t.iter().sum::<usize>(),
-        plain.iter().sum::<usize>()
-    ));
-    if reverted {
-        return (q0, None, report);
-    }
+    // No fallback: the kept fit is written even when it has fewer targets than the plain
+    // ranking, which `plain_t1_t2_t5` beside the fit's own counts makes visible.
     (best.q, best.score, report)
 }
 
@@ -2046,7 +2031,7 @@ mod widen_tests {
 
 #[cfg(test)]
 mod rt_prior_tests {
-    use super::{reverts, rt_prior, run_hashed, SearchSeedParams, SeedLibrary, SeedLibraryKey};
+    use super::{rt_prior, run_hashed, SearchSeedParams, SeedLibrary, SeedLibraryKey};
     use crate::fdr::{count_targets_at_q, target_decoy_q_split};
     use crate::index::{Candidate, Library};
     use crate::matchers::fragindex::FragIndex;
@@ -2104,7 +2089,7 @@ mod rt_prior_tests {
             let after = count_targets_at_q(&q, &dec, 0.01);
             assert!(r.get("skipped").is_none(), "{mode:?}: {r}");
             assert_eq!(r["targets_after"], after);
-            assert_eq!(r["reverted"], false);
+            assert!(r.get("reverted").is_none());
             assert!(
                 after >= 350 && after > 2 * before,
                 "{mode:?}: {before} -> {after}"
@@ -2178,9 +2163,10 @@ mod rt_prior_tests {
     }
 
     /// The best-scoring targets elute off the curve the first fit learns, so the prior can
-    /// only lose here: the plain ranking is kept and the report says so.
+    /// only lose here. There is no fallback: the losing ranking is written, and the report
+    /// shows the plain ranking's counts beside it.
     #[test]
-    fn a_prior_that_ends_below_the_plain_ranking_is_not_used() {
+    fn a_prior_that_ends_below_the_plain_ranking_is_still_written() {
         let mut st = 11u64;
         let (mut score, mut dec, mut rt, mut irt) = (vec![], vec![], vec![], vec![]);
         for i in 0..600 {
@@ -2206,22 +2192,13 @@ mod rt_prior_tests {
         let mut c = cfg(SeedRtPrior::Filter);
         c.rt_prior_max_iter = 0;
         let (q, s, r) = rt_prior(&score, &dec, &rt, &irt, q0.clone(), &c);
-        assert!(r["targets_after"].as_u64().unwrap() < before as u64, "{r}");
+        let after = count_targets_at_q(&q, &dec, 0.01);
+        assert!(after < before, "{r}");
+        assert_eq!(r["targets_after"], after);
         assert!(r["demoted_baseline_targets"].as_u64().unwrap() > 0, "{r}");
-        assert_eq!(r["reverted"], true);
-        assert_eq!((q, s), (q0, None));
-    }
-
-    /// The safety net compares T1 + T2 + T5, not each cut: HLA-I run 1's prior (fewer at 1%,
-    /// far more at 2% and 5%) is kept.
-    #[test]
-    fn the_safety_net_reverts_only_on_a_loss_in_the_sum() {
-        let plain = [179, 308, 825];
-        assert!(!reverts(&[137, 718, 952], &plain), "a loss at 1% only");
-        assert!(!reverts(&[179, 308, 825], &plain), "a tie");
-        assert!(reverts(&[179, 308, 824], &plain), "one fewer in the sum");
-        assert!(reverts(&[0, 0, 0], &plain), "a degenerate fit");
-        assert!(!reverts(&[432, 670, 926], &[0, 204, 786]));
+        assert_eq!(r["plain_t1_t2_t5"][0], before, "{r}");
+        assert!(s.is_none() && q != q0);
+        assert!(r.get("reverted").is_none());
     }
 
     /// 60 candidates (every third a decoy) with six fragments, one scan each, all at iRT 0.
