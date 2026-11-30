@@ -31,7 +31,9 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{ColumnPath, SchemaDescriptor};
 
 use crate::codec::{codec_pool, ColumnEncoder};
-pub use crate::publish::{publish_byte_copy, publish_copy_of, AtomicPath, FileCopy};
+pub use crate::publish::{
+    publish_byte_copy, publish_byte_copy_hashed, publish_copy_of, AtomicPath, FileCopy,
+};
 pub use crate::report::Written;
 
 /// The codec every artifact is written with. Snappy by default, which is what released
@@ -3132,24 +3134,18 @@ impl TableFile {
         Ok(Some(meta))
     }
 
-    /// Stream only the rows `runs` keeps, in file order: `runs` is `(rows, keep)` pairs
-    /// covering the whole file front to back. The footer is read again with its offset
-    /// index, so where the file carries one (the engine's writer writes it) the reader
-    /// skips the pages that hold no kept row instead of decoding and discarding them.
-    ///
-    /// Whole-file handles only: a span already is a selection.
+    /// Stream only the rows `runs` keeps, in row order: `runs` is `(rows, keep)` pairs
+    /// covering this handle's rows (the whole file, or a span's rows) front to back. The
+    /// reader uses the footer's offset index, so where the file carries one (the engine's
+    /// writer writes it) it skips the pages that hold no kept row instead of decoding and
+    /// discarding them. The footer is read again with that index unless this handle already
+    /// holds it ([`TableFile::with_offset_index`], and every span taken from such a handle).
     pub fn batches_selected(
         &self,
         columns: Option<&[&str]>,
         batch_size: usize,
         runs: &[(usize, bool)],
     ) -> Result<BatchReader> {
-        if self.selection.is_some() {
-            anyhow::bail!(
-                "TableFile::batches_selected: {} is a row span; select from the whole file",
-                self.path
-            );
-        }
         let covered: usize = runs.iter().map(|r| r.0).sum();
         if covered != self.nrows {
             anyhow::bail!(
@@ -3159,17 +3155,50 @@ impl TableFile {
                 self.nrows
             );
         }
-        let file =
-            std::fs::File::open(&self.path).with_context(|| format!("opening {}", self.path))?;
-        let meta = ArrowReaderMetadata::load(
-            &file,
-            ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional),
-        )
-        .with_context(|| format!("reading parquet offset index {}", self.path))?;
+        let indexed = self
+            .meta
+            .metadata()
+            .page_index()
+            .is_some_and(|p| p.has_offset_indexes());
+        let meta = if indexed {
+            self.meta.clone()
+        } else {
+            self.load_offset_index()?
+        };
         let mut spec = self.read_spec(columns, batch_size)?;
         spec.meta = meta;
         spec.runs = Some(runs.to_vec());
         self.scan_spec(spec, &ScanOptions::default())
+    }
+
+    /// The footer of this handle's file with its offset index loaded.
+    fn load_offset_index(&self) -> Result<ArrowReaderMetadata> {
+        let file =
+            std::fs::File::open(&self.path).with_context(|| format!("opening {}", self.path))?;
+        ArrowReaderMetadata::load(
+            &file,
+            ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional),
+        )
+        .with_context(|| format!("reading parquet offset index {}", self.path))
+    }
+
+    /// This whole-file handle with the footer's offset index loaded, read once: spans taken
+    /// from it share it, so [`TableFile::batches_selected`] on many spans does not read the
+    /// footer again for each. Reads the same rows and values as this handle.
+    pub fn with_offset_index(&self) -> Result<TableFile> {
+        if self.selection.is_some() {
+            anyhow::bail!(
+                "TableFile::with_offset_index: {} is a row span; take it from the whole file",
+                self.path
+            );
+        }
+        Ok(TableFile {
+            path: self.path.clone(),
+            schema: self.schema.clone(),
+            nrows: self.nrows,
+            meta: self.load_offset_index()?,
+            selection: None,
+        })
     }
 
     /// [`TableFile::batches`] under explicit read options. With [`ScanOptions::default`]

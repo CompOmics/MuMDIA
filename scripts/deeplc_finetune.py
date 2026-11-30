@@ -404,7 +404,10 @@ def main():
     ap.add_argument("seed_path")
     ap.add_argument("lib_out")
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"],
-                    help="cuda moves training/inference onto the GPU; sidesteps the CPU OpenMP crash entirely")
+                    help="where the fine-tune trains; cuda sidesteps the CPU OpenMP crash "
+                         "entirely. The multi-head fit and the whole-library prediction do not "
+                         "take it: DeepLC runs them on the GPU whenever torch sees one, and on "
+                         "the CPU otherwise, whatever this says")
     ap.add_argument("--threads", type=int, default=int(_THREADS),
                     help="torch CPU threads for training (bounded to avoid OpenMP oversubscription; cpu only). "
                          "Like --predict-threads it is capped at the physical cores available to the "
@@ -466,7 +469,8 @@ def main():
                          "threads were no faster than 1 process of 8 (docs/08). Each child "
                          "is a Python process with torch and DeepLC "
                          "loaded (about 0.57 GB; the model itself about 35 MB). One process "
-                         "when a GPU is available." % SHARD_AUTO_THREADS)
+                         "when torch sees a GPU, because the prediction then runs there "
+                         "whatever --device says." % SHARD_AUTO_THREADS)
     ap.add_argument("--bands", metavar="TSV", default=None,
                     help="predict several band tables in one process: one line "
                          "'lib_in<TAB>lib_out' per band, and the positional lib_in and "
@@ -543,6 +547,14 @@ def main():
         print(f"device=cuda gpu={torch.cuda.get_device_name(0)}; compute off the CPU OpenMP pools", flush=True)
     else:
         print(f"device=cpu torch threads={torch.get_num_threads()} interop=1; OMP/BLAS pinned to 1", flush=True)
+    # Nothing here hands DeepLC a device for the multi-head fit or the prediction, and
+    # DeepLC 4.5.0 then places the model on the GPU whenever torch sees one
+    # (`_model_ops.load_model`), so --device moves the fine-tune's training only. Measured on
+    # an RTX 4090 with a CUDA torch: `--device cpu` predicted on cuda:0, at most 1.2e-3 from
+    # the CPU values, so not bit-identical. The shard plan follows where the prediction runs.
+    predict_device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"prediction device={predict_device} (DeepLC's choice; --device sets the "
+          f"fine-tune's training device only)", flush=True)
     print(f"torch thread cap {cap if cap > 0 else 'none'} ({cap_why}): training "
           f"{train_threads} of {thread_record['requested_train']} asked, prediction "
           f"{predict_threads} of {thread_record['requested_predict']} asked", flush=True)
@@ -557,8 +569,8 @@ def main():
     band_pairs = read_band_pairs(args) if args.bands else None
     t_phase = time.perf_counter()
     if band_pairs is None:
-        # Only the two columns the prediction reads: the whole table is read again when it
-        # is written, so it is not held through the prediction.
+        # Only the two columns the prediction reads: the whole table is streamed through
+        # when it is written (`write_library`), so it is never held.
         lib = pq.read_table(args.lib_in, columns=["peptidoform", "predicted_irt"])
         orig = np.asarray(lib.column("predicted_irt"), dtype=np.float32)
     else:
@@ -593,6 +605,11 @@ def main():
         calibration = fit_multihead(args, ref_psms, model=base_model)
         timings["fit"] = round(time.perf_counter() - t_phase, 3)
         ft_model = None
+        # Only the anchors' observed RT (the output-range guard) and their count are read
+        # from here on, so the PSM objects go before the prediction.
+        ref_rts = [psm.retention_time for psm in ref_psms]
+        n_ref = len(ref_psms)
+        del ref_psms
     elif args.no_finetune:
         ft_model = None
         print("no-finetune: predicting with the DeepLC base model (seed ignored)", flush=True)
@@ -605,6 +622,7 @@ def main():
         t_phase = time.perf_counter()
         ft_model = build_finetuned_model(args, ref_psms, train_threads)
         timings["fit"] = round(time.perf_counter() - t_phase, 3)
+        del ref_psms
 
     # Deduplicate and predict on the DECOY_-stripped underlying sequence so decoys are
     # fine-tuned onto the same iRT scale as targets (shift-decoys reuse their target's
@@ -614,13 +632,16 @@ def main():
         bases = library_bases(lib.column("peptidoform"))
         lib = None
         uniq = unique_standard_bases(bases)
+        # Each row's position in `uniq` now, as --bands does, so the row sequences are not
+        # held through the prediction; the rewrite only needs the positions.
+        row_pos = row_positions(bases, uniq)
+        del bases
         band_pos = None
     else:
         # The union over the bands, in the order the bands list the sequences, and every
         # band row's position in it. A sequence shared by bands (charge states of one
         # peptidoform fall in different m/z bands; window overlaps put rows in two) is
         # predicted once instead of once per band.
-        bases = None
         uniq, band_pos = union_positions(band_bases)
         del band_bases
     timings["unique"] = round(time.perf_counter() - t_phase, 3)
@@ -628,7 +649,7 @@ def main():
         raise SystemExit(f"--predict-chunk must be >= 1, got {args.predict_chunk}")
     chunk = args.predict_chunk
     n_shards, shard_threads, shard_note = shard_plan(
-        args.shards, predict_threads, len(uniq), chunk, torch.cuda.is_available())
+        args.shards, predict_threads, len(uniq), chunk, predict_device == "cuda")
     which = (
         f"the base model calibrated over {args.multihead} heads"
         if calibration is not None
@@ -642,6 +663,7 @@ def main():
         "threads_per_shard": shard_threads,
         "chunk": chunk,
         "plan": shard_note,
+        "device": predict_device,
     }
     t_pred0 = time.time()
     cache_record = None
@@ -661,12 +683,17 @@ def main():
         # does only that, so it keeps the single-process budget.
         if predict_threads != torch.get_num_threads():
             torch.set_num_threads(predict_threads)
+        # Handed over in a holder, as `predict_sharded` takes the fine-tuned model, so a
+        # sharded miss can release this process's copy while the children project.
+        held = {"model": base_model}
+        base_model = None
         values, cache_record, timers = predict_from_projections(
-            uniq, base_model, calibration, chunk, args.projection_cache,
+            uniq, held, calibration, chunk, args.projection_cache,
             default_dir=args.projection_cache_default, shards=n_shards,
             shard_threads=shard_threads,
             scratch_base=os.path.dirname(os.path.abspath(
                 args.lib_out if band_pairs is None else band_pairs[0][1])))
+        base_model = held["model"]
         if values is not None:
             n_shards = max(1, cache_record.get("shards") or 1)
             shard_record["used"] = n_shards
@@ -720,8 +747,7 @@ def main():
     # the projection cache and the shards), before the library is rewritten.
     range_record = None
     if calibration is not None:
-        values, range_record = apply_output_range_guard(
-            values, [psm.retention_time for psm in ref_psms])
+        values, range_record = apply_output_range_guard(values, ref_rts)
     print(f"prediction phase: {time.time() - t_pred0:.1f}s total "
           f"(featurisation {_fmt_s(timings['featurisation'])}, "
           f"forward pass {_fmt_s(timings['forward'])}"
@@ -730,19 +756,16 @@ def main():
     if band_pairs is not None:
         write_bands(band_pairs, band_pos, uniq, values, which, thread_record, shard_record,
                     timings,
-                    multihead_record(calibration, args.multihead, len(ref_psms), range_record)
+                    multihead_record(calibration, args.multihead, n_ref, range_record)
                     if calibration is not None else None,
                     cache_record)
         return
 
     t_phase = time.perf_counter()
-    new, summary = rewrite_irt(bases, orig, uniq, values)
+    new, summary = rewrite_positions(orig, row_pos, values, len(uniq))
     timings["rewrite"] = round(time.perf_counter() - t_phase, 3)
     t_phase = time.perf_counter()
-    lib = pq.read_table(args.lib_in)
-    idx = lib.schema.get_field_index("predicted_irt")
-    lib = lib.set_column(idx, "predicted_irt", pa.array(new, pa.float32()))
-    pq.write_table(lib, args.lib_out)
+    write_library(args.lib_in, args.lib_out, new)
     timings["write"] = round(time.perf_counter() - t_phase, 3)
     summary["model"] = which
     summary["lib_in"] = args.lib_in
@@ -754,7 +777,7 @@ def main():
     if cache_record is not None:
         summary["projection_cache"] = cache_record
     if calibration is not None:
-        summary["multihead"] = multihead_record(calibration, args.multihead, len(ref_psms),
+        summary["multihead"] = multihead_record(calibration, args.multihead, n_ref,
                                                 range_record)
     with open(args.lib_out + ".summary.json", "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=2)
@@ -1158,7 +1181,7 @@ def evaluate_sharded(proj_path, n, shards, threads, chunk, head, calibration, de
     return values, per_shard
 
 
-def predict_from_projections(uniq, model, calibration, chunk, cache_dir, default_dir=False,
+def predict_from_projections(uniq, held, calibration, chunk, cache_dir, default_dir=False,
                              shards=1, shard_threads=None, scratch_base=None):
     """Predict `uniq` from the base model's cached trunk projection, computing it once.
 
@@ -1191,6 +1214,7 @@ def predict_from_projections(uniq, model, calibration, chunk, cache_dir, default
                "4.5.0): %s" % (getattr(deeplc, "__version__", "?"), exc))
         print("%s unavailable: %s; predicting as usual" % (notice, why), flush=True)
         return None, {"used": False, "why": why}, None
+    model = held["model"]
     if model is None or not _model_ops.supports_factored(model):
         print("%s: this model has no factored head; predicting as usual" % notice,
               flush=True)
@@ -1205,6 +1229,13 @@ def predict_from_projections(uniq, model, calibration, chunk, cache_dir, default
     scale = head.scale.detach().cpu().numpy()
     shift = head.shift.detach().cpu().numpy()
     rank = emb.shape[1]
+    default_head = None if calibration is not None else int(_default_task_idx(model))
+    del head
+    if shards > 1:
+        # The children project with their own model and the heads are evaluated from the
+        # parameters above, so this process's copy, and the holder's, go now.
+        held["model"] = model = None
+        gc.collect()
     timers = PredictTimers()
     hit = os.path.exists(path)
     t1 = time.perf_counter()
@@ -1286,7 +1317,6 @@ def predict_from_projections(uniq, model, calibration, chunk, cache_dir, default
             pass
         return unusable("%s holds %s, expected (%d, %d)" % (path, shape, len(uniq), rank))
     t2 = time.perf_counter()
-    default_head = None if calibration is not None else int(_default_task_idx(model))
     per_eval = None
     if shards > 1:
         del proj
@@ -1645,6 +1675,11 @@ def rewrite_irt(bases, orig, uniq, values):
     R6). The counts and the column are what the per-row dictionary lookup gave; only the
     lookup moved into Arrow (`index_in`), so a 1e7-row library is not walked in Python.
     """
+    return rewrite_positions(orig, row_positions(bases, uniq), values, len(uniq))
+
+
+def row_positions(bases, uniq):
+    """Each row's position in `uniq` (int32, -1 = not in it), from one Arrow `index_in`."""
     probe, value_set = bases, uniq
     try:
         # `index_in` needs one string type on both sides. The library column is usually
@@ -1654,8 +1689,50 @@ def rewrite_irt(bases, orig, uniq, values):
     except (pa.ArrowInvalid, pa.ArrowCapacityError, OverflowError):
         probe = bases.cast(pa.large_string())
     pos = pc.fill_null(pc.index_in(probe, value_set=value_set), -1)
-    pos = np.asarray(pos.to_numpy(), dtype=np.int64)
-    return rewrite_positions(orig, pos, values, len(uniq))
+    return np.asarray(pos.to_numpy(), dtype=np.int32)
+
+
+# The row group `pq.write_table` cuts a table into: pyarrow's default max_row_group_length
+# (1024 * 1024 rows since pyarrow 15), which `write_library` reproduces.
+WRITE_ROW_GROUP = 1 << 20
+
+
+def write_library(lib_in, lib_out, new):
+    """`lib_in` with its `predicted_irt` replaced by `new`, written without holding the table.
+
+    Byte-identical to `pq.write_table` of the whole table read by `pq.read_table` with the
+    column set: the dataset scanner `read_table` runs yields the same batches, which set
+    each column chunk's page boundaries, and they are written in the same 1Mi-row groups,
+    with the new column as one chunk per group, as `set_column` and `write_table`'s slicing
+    left it. Only a row group and the scanner's read-ahead are in memory at a time.
+    """
+    import pyarrow.dataset as ds
+
+    dset = ds.dataset(lib_in, format="parquet")
+    idx = dset.schema.get_field_index("predicted_irt")
+    if dset.count_rows() != len(new):
+        raise SystemExit(f"{lib_in} changed while it was being predicted: "
+                         f"{dset.count_rows()} rows now, {len(new)} when it was read")
+    buf, n_buf, start = [], 0, 0
+    with pq.ParquetWriter(lib_out, dset.schema.set(
+            idx, pa.field("predicted_irt", pa.float32()))) as writer:
+        def flush(rows):
+            nonlocal buf, n_buf, start
+            table = pa.Table.from_batches(buf, schema=dset.schema)
+            rest = table.slice(rows)
+            writer.write_table(table.slice(0, rows).set_column(
+                idx, "predicted_irt", pa.array(new[start:start + rows], pa.float32())))
+            start += rows
+            buf, n_buf = rest.to_batches(), rest.num_rows
+
+        for batch in dset.to_batches(batch_readahead=1, fragment_readahead=1,
+                                     use_threads=False):
+            buf.append(batch)
+            n_buf += batch.num_rows
+            while n_buf >= WRITE_ROW_GROUP:
+                flush(WRITE_ROW_GROUP)
+        if n_buf:
+            flush(n_buf)
 
 
 def rewrite_positions(orig, pos, values, n_uniq):

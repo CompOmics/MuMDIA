@@ -21,6 +21,33 @@ use tracing::{info, warn};
 /// for a debug build and costs nothing in a release one: only touched pages are committed.
 pub const WORKER_STACK_BYTES: usize = 64 << 20;
 
+/// Per-run chains this process runs at once ([`chains_in_flight`]).
+static CHAINS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// How many per-run chains this process runs at once, as the orchestrator last declared it
+/// ([`ChainsInFlight::declare`]); 1 outside `run-experiment`. An `"auto"`
+/// `extract.memory_budget_gib` takes this share of the process's memory.
+pub fn chains_in_flight() -> usize {
+    CHAINS_IN_FLIGHT
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(1)
+}
+
+/// Declares the chains in flight until dropped, then restores the previous count.
+pub struct ChainsInFlight(usize);
+
+impl ChainsInFlight {
+    pub fn declare(n: usize) -> Self {
+        Self(CHAINS_IN_FLIGHT.swap(n.max(1), std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for ChainsInFlight {
+    fn drop(&mut self) {
+        CHAINS_IN_FLIGHT.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Sets `failed` when dropped during a panic, so a panicking item stops the other workers
 /// from claiming more items just as a returned error does.
 struct SetOnPanic<'a>(&'a std::sync::atomic::AtomicBool);
@@ -169,6 +196,7 @@ impl RunConcurrency {
         if self.par <= 1 && width == rayon::current_num_threads() {
             return map_bounded(items, 1, f);
         }
+        let _chains = ChainsInFlight::declare(self.par.min(items.len()));
         map_bounded(items, self.par, |item| {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(width)
@@ -487,6 +515,22 @@ pub fn chains_that_fit(peak: u64, resident: u64, available: u64) -> usize {
     }
     let room = resident.saturating_add(available) as f64 * AUTO_MEMORY_FRACTION;
     ((room / peak as f64).floor() as usize).max(1)
+}
+
+/// How much larger than a measured step a whole chain may peak before a plan sized on that
+/// step stops fitting: the margin [`fits_unmeasured_part`] demands.
+pub const UNMEASURED_MARGIN: u64 = 2;
+
+/// Whether `plan`, sized on a step that left part of a chain out (the RT bootstrap search,
+/// which does not retrace), still fits if a whole chain peaks at [`UNMEASURED_MARGIN`] times
+/// that step. When it does, the part left out would have to more than double the peak to
+/// lower the plan, and measuring a whole chain alone would only cost time.
+pub fn fits_unmeasured_part(plan: RunConcurrency, m: MemoryReading) -> bool {
+    chains_that_fit(
+        m.peak.saturating_mul(UNMEASURED_MARGIN),
+        m.resident,
+        m.available,
+    ) >= plan.par
 }
 
 /// The start of a step whose peak memory sizes what runs after it.
@@ -863,6 +907,27 @@ mod tests {
             Some(2048 * 1024)
         );
         assert_eq!(kib_field("VmRSS: 1 kB\n", "VmHWM:"), None);
+    }
+
+    #[test]
+    fn a_plan_fits_the_unmeasured_part_only_with_room_for_twice_the_peak() {
+        const G: u64 = 1 << 30;
+        let m = |peak| MemoryReading {
+            peak: peak * G,
+            resident: 2 * G,
+            available: 98 * G,
+            cgroup_limited: false,
+        };
+        let plan = |par| RunConcurrency {
+            par,
+            pool_threads: Some(16),
+        };
+        // 0.7 x 100 GB room: a 10 GB step fits 7 chains, 3 at twice its peak.
+        assert!(fits_unmeasured_part(plan(3), m(10)));
+        assert!(!fits_unmeasured_part(plan(4), m(10)));
+        // A step that only just fits once leaves no room for anything it left out.
+        assert!(!fits_unmeasured_part(plan(2), m(40)));
+        assert!(fits_unmeasured_part(plan(1), m(40)));
     }
 
     #[test]

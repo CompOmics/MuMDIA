@@ -531,6 +531,24 @@ impl Decoder {
         Ok((rt, dense, dense_im))
     }
 
+    /// [`Decoder::row`] without the trace: the checks and the row's axis (empty for an
+    /// unobserved fragment). The caller rebuilds the trace into its own buffer with
+    /// [`append_dense`], which is the trace `row` returns, without the decoder's copy.
+    pub fn axis<'a>(
+        &'a mut self,
+        cid: u32,
+        rt: &'a [f32],
+        intensity: &[f32],
+        trace_offset: u32,
+        trace_len: u32,
+    ) -> Result<&'a [f32]> {
+        self.resolve(cid, rt, intensity, trace_offset, trace_len)?;
+        if trace_len == 0 {
+            return Ok(&[]);
+        }
+        Ok(if rt.is_empty() { &self.axis } else { rt })
+    }
+
     /// Check one stored row and follow its axis, without rebuilding its trace: for a row
     /// the caller does not keep.
     pub fn skip(
@@ -543,6 +561,17 @@ impl Decoder {
     ) -> Result<()> {
         self.resolve(cid, rt, intensity, trace_offset, trace_len)
     }
+}
+
+/// Append the v1 form of a stored run, `trace_len` values with `stored` at `trace_offset`
+/// and `+0.0` around it, to `out`: the values [`Decoder::row`] and [`Decoder::row_im`]
+/// rebuild, written where the caller keeps them. The run must lie inside the trace, which
+/// [`Decoder::axis`] checks.
+pub fn append_dense(stored: &[f32], trace_offset: u32, trace_len: u32, out: &mut Vec<f32>) {
+    let start = out.len();
+    out.resize(start + trace_offset as usize, 0.0);
+    out.extend_from_slice(stored);
+    out.resize(start + trace_len as usize, 0.0);
 }
 
 /// Which of the columns no reader requires a chromatogram table has.
@@ -912,6 +941,34 @@ fn rewrite_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_appended_trace_is_the_rebuilt_row_bit_for_bit() {
+        // Rows of one candidate: the axis row, an interior run, a run at each edge, the
+        // whole trace, a -0.0 inside the run, and an unobserved fragment.
+        let axis = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        let rows: [(&[f32], &[f32], u32, u32); 6] = [
+            (&axis, &[7.0, 8.0], 1, 5),
+            (&[], &[9.0], 0, 5),
+            (&[], &[6.0, -0.0], 3, 5),
+            (&[], &[1.0, 2.0, 3.0, 4.0, 5.0], 0, 5),
+            (&[], &[0.5, 0.25, 0.125], 2, 5),
+            (&[], &[], 0, 0),
+        ];
+        let (mut a, mut b) = (Decoder::new(), Decoder::new());
+        let mut out = vec![42.0f32];
+        for (rt, stored, off, len) in rows {
+            let (want_rt, want) = a.row(3, rt, stored, off, len).unwrap();
+            let (want_rt, want) = (want_rt.to_vec(), want.to_vec());
+            let got_rt = b.axis(3, rt, stored, off, len).unwrap().to_vec();
+            let start = out.len();
+            append_dense(stored, off, len, &mut out);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got_rt), bits(&want_rt));
+            assert_eq!(bits(&out[start..]), bits(&want));
+        }
+        assert_eq!(out[0], 42.0);
+    }
 
     /// A cycle-trace table (`extract.q1_traces`) records chromatograms v5 (layout 1) or v6
     /// (layout 2) by its `q1_class` column, and a rewrite into the other layout keeps every

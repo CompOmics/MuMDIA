@@ -603,7 +603,8 @@ fn gaussian_fit(x: &[f64], y: &[f64]) -> (Vec<f64>, f64) {
         0.0
     };
     let fit: Vec<f64> = g.iter().map(|gi| a * gi).collect();
-    (fit.clone(), r_squared(y, &fit))
+    let r2 = r_squared(y, &fit);
+    (fit, r2)
 }
 
 /// Complementary error function via Abramowitz-Stegun 7.1.26.
@@ -654,6 +655,8 @@ fn emg_improvement(x: &[f64], y: &[f64], gfit: &[f64]) -> f64 {
     let sigma = if s.is_finite() && s > floor { s } else { floor };
 
     let mut best = rmse_g;
+    // One fit buffer for the grid, refilled per time constant.
+    let mut fit: Vec<f64> = Vec::with_capacity(n);
     for &frac in &[0.1f64, 0.25, 0.5, 1.0, 2.0, 4.0] {
         let tau = frac * sigma;
         if tau <= EPS {
@@ -665,7 +668,8 @@ fn emg_improvement(x: &[f64], y: &[f64], gfit: &[f64]) -> f64 {
             continue;
         }
         let a = y.iter().zip(&shape).map(|(yi, si)| yi * si).sum::<f64>() / ss;
-        let fit: Vec<f64> = shape.iter().map(|si| a * si).collect();
+        fit.clear();
+        fit.extend(shape.iter().map(|si| a * si));
         let e = rmse(y, &fit);
         if e.is_finite() && e < best {
             best = e;
