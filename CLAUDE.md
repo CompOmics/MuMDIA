@@ -477,7 +477,7 @@ fine-tuning also is not guaranteed deterministic.
   peptidoforms about 8 s). On top of the other five, precursors per run at `run_psm_q` 1%, off ->
   soft: 200 pg +7.1%, 250 pg Ultra +3.9%, 1 ng +3.2% (three seeds each), ProteoBench HYE +2.1%
   (two seeds), decoy fraction unchanged, 0 IDs in blanks; one Astral 3D run neutral (-0.1%, one
-  seed), hence diaPASEF-only. TODO(entrapment): E. coli entrapment FDP with the prior on.
+  seed), hence diaPASEF-only. E. coli entrapment (FASTA library, three NN seeds, DeepLC base-model iRT in place of the deferred placeholder): 16,335 -> 16,936 real precursors (+3.7%) at an FDP of 0.37-0.40% -> 0.41-0.49% at a reported 1%, decoy fraction 0.99% in both; about 2.5% of the added precursors are false by that estimate.
   For the first five settings: fleet, three NN seeds, precursors per run at
   `run_psm_q` 1%, 0.15.1 -> default: 200 pg HeLa 1,847 -> 8,680, 1 ng 7,154 -> 23,512, 250 pg
   Ultra 4,775 -> 10,744, ProteoBench HYE 90,702 -> 98,306; E. coli entrapment 16,139 real

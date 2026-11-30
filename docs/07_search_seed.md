@@ -527,9 +527,13 @@ The decoy fraction stayed at 0.98-1.00% in every arm, the blank runs gave 0 iden
 and the largest process was lower or equal on every diaPASEF set. The foreign-species share,
 a species null, went 0.73% -> 0.76% on a pure-human 250 pg set and 0.21% -> 0.25% at 200 pg.
 The Astral arm is why the default is diaPASEF-only: without 1/K0 the prior did not gain and
-cost wall time. These arms predate the seed-row prediction (above). Open: the entrapment FDP
-on the E. coli entrapment set, whose FASTA-built library carries the deferred placeholder, on
-which the prior was a no-op before that prediction.
+cost wall time. These arms predate the seed-row prediction (above). On the E. coli
+entrapment set, whose FASTA-built library carries the deferred placeholder (the prior was a
+no-op there before that prediction), the arms ran with the library's DeepLC pass undeferred,
+which gives the seed rows the same base-model iRT: three NN seeds, 16,335 -> 16,936 real
+precursors (+3.7%) at an entrapment FDP of 0.37-0.40% -> 0.41-0.49% at a reported 1%, the
+decoy fraction 0.99% in both. About 2.5% of the added precursors are false by that estimate,
+so the prior admits some false matches with its gain, and the reported 1% stays conservative.
 
 Offline seed-q simulation, not identifications: each number is targets at seed q 1% on an
 existing seed table, re-ranked in Python, so a candidate whose best scan the prior demotes

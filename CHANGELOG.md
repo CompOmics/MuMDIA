@@ -292,7 +292,7 @@ than a number. Both are recorded in every run's `manifest.json`.
   peptidoforms of its own rows (tens of thousands per run, targets and decoys alike) and the
   prior reads those; the library is not changed and the deferral stays. Without a DeepLC
   interpreter an explicit prior is an error and the default stands down with a warning; the
-  seed report's `irt_source` says which ran. Not yet measured: entrapment FDP. Off, and on
+  seed report's `irt_source` says which ran. E. coli entrapment (FASTA library, three NN seeds, DeepLC base-model iRT in place of the deferred placeholder): 16,335 -> 16,936 real precursors (+3.7%) at an FDP of 0.37-0.40% -> 0.41-0.49% at a reported 1%, decoy fraction 0.99% in both; about 2.5% of the added precursors are false by that estimate. Off, and on
   every search without 1/K0, every artifact and the configuration hash are unchanged.
 - **`extract.memory_budget_gib` and `extract.hit_budget_gib`: extract's memory bounded by a
   budget, with every table the same file (docs/09, "Memory budget" and "Bounded hit memory";
