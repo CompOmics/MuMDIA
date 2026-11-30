@@ -263,15 +263,18 @@ than a number. Both are recorded in every run's `manifest.json`.
   starve together. With the key set, a robust LOESS of observed RT on the library's iRT is
   fitted over the best-scoring rows (labels unseen), then refitted on the confident targets;
   `soft` lowers each PSM's score by its distance from that curve in robust units of the decoy
-  scores, `filter` takes PSMs beyond `rt_prior_k` median residuals out of the q pool. The plain
-  ranking is kept when the prior ends with fewer confident targets, and the prior stands down
-  with a warning on a native or placeholder iRT or a degenerate fit; a grouped run is refused.
+  scores, `filter` takes PSMs beyond `rt_prior_k` median residuals out of the q pool. Up to
+  three refits run on the targets at q 2%, and the fit with the most targets at q 1, 2 and 5%
+  together is written; there is no fallback to the plain ranking, whose counts the report keeps
+  beside the fit's. The prior stands down with a warning on a native or placeholder iRT or a
+  degenerate fit; a grouped run is refused.
   Every reader of the seed's q, including the tolerance retry's decision, sees the result; the
   seed report's `rt_prior` block records each fit and how many of the plain ranking's
   confident targets were demoted. In an offline simulation on existing seed tables (seed q,
   not identifications) `soft` raised the targets at seed q 1% by 18-156% across eight
   diaPASEF sets and by 4.7% on an E. coli entrapment run, at an entrapment share of 0.80% ->
-  0.84%, and `filter` was never below the plain ranking on nine sets without 1/K0. Not yet
+  0.84%, and `filter` was never below the plain ranking on nine sets without 1/K0; through the
+  engine, `soft` took the seed of an HLA-I run with no confident target to 436 at seed q 1%. Not yet
   measured through the engine: anchors, windows, identifications and entrapment FDP. Off,
   every artifact and the configuration hash are unchanged.
 - **`convert.tdf_min_points = "auto"`: the diaPASEF centroid floor chosen from the MS2 load

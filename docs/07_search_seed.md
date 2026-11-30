@@ -432,13 +432,20 @@ q (`rt_prior`, called from `seed_q`):
 
    A row without a finite residual (no predicted iRT) is left alone. There is no window
    floor: a 30 s floor cost most of the gain on 5-minute gradients.
-3. The fit is repeated on the targets at `rt_prior_q_fit` under the current ranking, while
-   there are at least `rt_prior_n_start` of them, at most `rt_prior_max_iter` times, and a
-   refit is kept only while it raises the count at `fdr_seed`. The iteration is needed: a
-   first fit over 30 rows makes `s` far too tight on bulk input (a 3 s window), and in the
-   simulation below the entrapment run lost 10% of its confident targets without it.
-4. When the kept ranking has fewer targets at `fdr_seed` than the plain one, the plain ranking
-   is written (`reverted`).
+   Each fit records `T1`, `T2` and `T5`, its targets at q 1, 2 and 5%.
+3. Up to `rt_prior_max_iter` refits follow (at most four fits in all), each over the targets
+   at `rt_prior_q_fit` under the previous fit's ranking, with `s` the median residual over that
+   fit's own rows. The refits stop early only when that set holds fewer than
+   `rt_prior_n_start` rows (or its fit is degenerate), never because a count failed to rise:
+   a refit can land back on the q cliff (on HLA-I run 2 the soft prior's first refit gave 0 at
+   1%) and the next one climb off it again. The iteration is needed: a first fit over 30 rows
+   makes `s` far too tight on bulk input (a 3 s window), and in the simulation below the
+   entrapment run lost 10% of its confident targets without it.
+4. The fit with the largest `T1 + T2 + T5` is kept, the earliest on a tie (one count alone
+   sits on the cliff a single decoy moves), and written. There is no fallback to the plain
+   ranking: a run where the prior has fewer targets than without it keeps the prior, and the
+   report's `plain_t1_t2_t5` beside the fit's own counts shows it. Only the no-op cases below
+   leave the plain ranking.
 
 What is written. Under `soft` the table's `score` column is the penalised `score'`, and
 `spectrum_q` its q; under `filter` `score` is the hyperscore, and `spectrum_q` is 1.0 for the
@@ -452,11 +459,11 @@ tolerance retry (`widen_tol_below`) judges both of its searches by the q with th
 run the prior lifts over 50 confident targets does not retry.
 
 The report gains an `rt_prior` block under `params`: the mode and its keys, `targets_before`
-and `targets_after` (at `fdr_seed`), each fit (`fit_rows`, `s_s`, `w_s` in seconds,
-`targets`, the rows beyond the edge as `off_curve_targets` / `off_curve_decoys`, whether it
-was kept), `demoted_baseline_targets` (the plain ranking's confident targets the prior pushes
-out: the PSMs where the library iRT and the observed RT disagree, which the multi-head
-calibration downstream corrects, so watch whether its fit and `w_rt` narrow) and `reverted`.
+and `targets_after` (at `fdr_seed`), the plain ranking's `plain_t1_t2_t5`, each fit
+(`fit_rows`, `s_s`, `w_s` in seconds, `t1` / `t2` / `t5`, the rows beyond the edge as
+`off_curve_targets` / `off_curve_decoys`), `kept_fit` (its index) and `demoted_baseline_targets` (the plain ranking's confident targets
+the prior pushes out: the PSMs where the library iRT and the observed RT disagree, which the
+multi-head calibration downstream corrects, so watch whether its fit and `w_rt` narrow).
 One INFO line says the same.
 
 It is a no-op, with a warning and a `skipped` reason in the block, when:
@@ -482,11 +489,22 @@ Offline seed-q simulation, not identifications: each number is targets at seed q
 existing seed table, re-ranked in Python, so a candidate whose best scan the prior demotes
 cannot fall back to another scan as it could in the engine.
 
-- diaPASEF, 226 runs, `soft` with the defaults, summed over the runs of each set: 200 pg HeLa
+- diaPASEF, 226 runs, `soft` with the defaults and the iteration above,
+  re-simulated on the engine's LOESS (a 200-point uniform grid; it reproduces the engine's
+  `filter` seed on HLA-I run 2 exactly, 446 / 800 / 1012), targets at seed q 1 / 2 / 5%:
+  HLA-I run 2 0 / 204 / 786 -> 432 / 670 / 926 (fit trace `s` 42 -> 61 -> 82 -> 99 s, fit 3
+  kept); HLA-I run 1 179 / 308 / 825 -> 137 / 718 / 952 (fewer at 1%, kept: no fallback);
+  200 pg HeLa 1075 /
+  1338 / 1722, 1 ng HeLa 2393 / 2986 / 3886, ProteoBench HYE 10510 / 11428 / 13228, each within
+  about 1% of the earlier rule below; no run of the entrapment, ProteoBench or 50 ng sets
+  lost; the species-null FDP within 0.3 points of the earlier rule.
+- diaPASEF, 226 runs, the earlier rule (refits kept only while the count at 1% rose, and a
+  fallback to the plain ranking when the count at 1% fell), summed over the runs of each set:
+  200 pg HeLa
   +53%, 250 pg timsTOF Ultra +44%, 1 ng HeLa +79%, three single-cell sets +48%, +70% and
   +156%, ProteoBench HYE +32%, 50 ng 5-minute gradients +18%, E. coli entrapment +4.7% with
   the entrapment share of the confident targets 0.80% -> 0.84% (40 -> 44, within noise). One
-  of 226 runs ended lower; the safety net keeps its plain ranking (138 -> 179 targets).
+  of 226 runs ended lower at 1% (HLA-I run 1, 179 -> 138), which that rule's fallback reverted.
 - diaPASEF, `filter`: the best setting was `n_start` 50, `k` 4, `q_fit` 0.02; `k` 3 lost 7% on
   the entrapment run. An earlier pass on single runs (one fit, `k` 3, 100-400 fit rows): HLA-I
   run 0 / 204 / 786 targets at q 1 / 2 / 5% -> about 405-440 / 660-810 / 835-980 with 11-16%
@@ -507,15 +525,23 @@ each): targets at seed q 1 / 2 / 5%.
 
 | run | off | `soft` (defaults) | `filter` (`n_start` 50, `k` 4) |
 |---|---|---|---|
-| HLA-I run 1 | 179 / 308 / 825 | 141 at 1%: reverted, 179 / 308 / 825 written | 175 at 1%: reverted, 179 / 308 / 825 written |
-| HLA-I run 2 | 0 / 204 / 786 | 307 / 332 / 481 | 446 / 800 / 1012 |
+| HLA-I run 1 | 179 / 308 / 825 | 141 / 729 / 953 | 175 at 1% (an earlier build, which fell back to the plain ranking) |
+| HLA-I run 2 | 0 / 204 / 786 | 436 / 674 / 922 | 446 / 800 / 1012 |
 
-On run 2 the prior lifted the count over `widen_tol_below`, so neither arm ran the tolerance
-retry (the plain seed retries at 40 ppm and finds 0 there too); each arm took 35-42 minutes
-at 32 threads with a 97 GB peak. `soft` stopped after its first fit: the refit over the 332
-targets at q 2% gave 0 at 1%, the cliff again. `filter` refitted three times, its median
-residual growing 100 -> 140 s (window +-400 -> +-561 s on a 90-minute gradient). On run 1
-both arms ended below the plain ranking and the safety net kept it.
+`soft`'s four fits (`s` in seconds, targets at q 1 / 2 / 5%; the last one kept on both runs):
+
+| run | fit 0 (30 rows) | fit 1 | fit 2 | fit 3 |
+|---|---|---|---|---|
+| HLA-I run 1 | 78.6 s: 118 / 609 / 772 | 92.6 s: 127 / 669 / 884 | 107.9 s: 136 / 722 / 942 | 115.0 s: 141 / 729 / 953 |
+| HLA-I run 2 | 41.5 s: 307 / 332 / 481 | 60.6 s: 0 / 482 / 722 | 83.2 s: 329 / 600 / 885 | 100.1 s: 436 / 674 / 922 |
+
+Run 2's first refit fell back onto the q cliff (0 at 1%) and the next two climbed off it, which
+is why a refit no longer stops on a count that did not rise; an earlier build that stopped
+there wrote 307 / 332 / 481. The re-simulation above predicted 432 / 670 / 926 and 137 / 718 /
+952. On run 2 the prior lifted the count over `widen_tol_below`, so the tolerance retry did not
+run (the plain seed retries at 40 ppm and finds 0 there too). Each seed took 35-42 minutes at
+32 threads with a 97 GB peak, as without the prior. `filter` refitted three times on run 2,
+its median residual growing 100 -> 140 s (window +-400 -> +-561 s on a 90-minute gradient).
 
 Open: nothing after the seed is measured through the engine (anchors, RT and 1/K0 windows,
 identifications, entrapment FDP); the LOESS differs from the simulation's
