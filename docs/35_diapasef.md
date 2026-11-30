@@ -307,9 +307,23 @@ seed); the table is in docs/08 section 7. `anchors` with 1.0 restores the previo
 rt-im-train fills the existing `im_pred_cal`, `im_lo` and `im_hi` columns of `run_windows`
 (still v1) and writes the `im_*` block and `w_im_sizing` of `cal.json`, both only on a run
 whose seed carries `observed_im`. Extraction reads the IM windows for its
-1/K0 gate and its `im_pred_cal` column (section 5). The IM anchors stay at the seed's confident
-cut (`search_seed.fdr_seed`) when `anchor_q_ladder` relaxes the RT anchors' cut. There is no
-refit of the calibration on identifications.
+1/K0 gate and its `im_pred_cal` column (section 5).
+
+Relaxed and recalibrated anchors (0.16.0, both default on, measurement pending). The seed's q
+is `(decoys + 1) / targets`, so one extra high-scoring decoy can leave a hard run with no
+target at the seed's cut: on an HLA-I run with a 379 M-precursor library the targets at seed
+q 1% went from 203 to 0 for one decoy, with 204 at 2%. The RT anchors relax through
+`anchor_q_ladder`; under `rt_im_train.relax_im_mass_anchors` the IM anchors and the seed's
+fragment mass calibrants now follow that relaxed cut instead of staying at
+`search_seed.fdr_seed`, where that run had kept no 1/K0 window and an uncalibrated 0 ppm,
+20 ppm mass calibration (docs/08 section 4j). On a run that took the bootstrap pass,
+`rt_im_train.bootstrap_im_mass_anchors` (opt-in) refits the final pass's ion-mobility calibration and
+window, and the fragment mass calibration extract and retrace use, on the bootstrap search's
+PSMs at 1% (`rt_bootstrap/recal_psms.parquet` with its `masscal.json`; observed 1/K0 = the
+extraction's `apex_im`), with the 1/K0 window floored at the bootstrap pass's own (docs/08
+section 4k). The per-run RT LOESS keeps the seed anchors. A seed that reaches its cut, and a
+run that takes no bootstrap pass, keep the seed's calibrations; without 1/K0 both keys do
+nothing.
 
 ## 5. Extraction and features
 

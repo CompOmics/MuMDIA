@@ -87,6 +87,15 @@ pub struct SearchSeedParams<'a> {
     /// (`RtImTrainConfig::seed_observed_im_q`), which sizes the 1/K0 window from them. `None`
     /// keeps the seed table exactly as before.
     pub observed_im_q: Option<f64>,
+    /// `rt_im_train.relax_im_mass_anchors`
+    /// (`RtImTrainConfig::seed_anchor_ladder`): on spectra with 1/K0, when this seed leaves
+    /// rt-im-train too few retention-time anchors at `q_train` and the anchor cut relaxes
+    /// through `anchor_q_ladder` (`rt_im_train::plan_from_best_q`, the rule `plan_anchors`
+    /// applies to the written table), the mass calibrants and the observed 1/K0 of the
+    /// anchors take every target below that relaxed cut as well as those at `fdr_seed`.
+    /// `None`, a seed that reaches the cut, a run without 1/K0 and a band that writes
+    /// calibrants for `seed-pool` keep the calibrants at `fdr_seed`, byte for byte.
+    pub anchor_ladder: Option<&'a mumdia_core::config::RtImTrainConfig>,
     /// The library and index, already loaded ([`SeedLibrary::load`]) by a caller that
     /// seeds several runs against the same library (`run-experiment`), instead of each
     /// seed loading them again. It must be the one these params would load: same
@@ -421,12 +430,45 @@ pub fn run_returning_scans(p: SearchSeedParams) -> Result<(Written, Option<Vec<M
         Vec::new()
     };
     let mut im_pts: Vec<(f64, f64)> = Vec::new();
+    // The relaxed calibrant cut of `relax_im_mass_anchors`: the anchor count is the trigger,
+    // not `masscal::MIN_CALIBRANTS`, so the mass calibration relaxes exactly when (and to
+    // where) rt-im-train relaxes the RT and 1/K0 anchors, and a run's three calibrations
+    // share one confident set. MIN_CALIBRANTS counts deviations (two or three PSMs) and stays
+    // the estimator's own floor inside `MassCal::fit_from`.
+    let relaxed_cut = p
+        .anchor_ladder
+        .filter(|_| has_im && !p.emit_calibrants)
+        .and_then(|rt| {
+            let mut best_q: HashMap<u32, f64> = HashMap::new();
+            for i in 0..n_rows {
+                // The rows `rt_im_train::best_target_q` reads back from the table.
+                if is_dec[i] || !q[i].is_finite() || !score_c[i].is_finite() || !rt_c[i].is_finite()
+                {
+                    continue;
+                }
+                let e = best_q.entry(base_c[i]).or_insert(f64::INFINITY);
+                if q[i] < *e {
+                    *e = q[i];
+                }
+            }
+            let plan = crate::stages::rt_im_train::plan_from_best_q(&best_q, rt);
+            crate::stages::rt_im_train::relaxed_cut(rt, &plan)
+        });
+    if let Some(c) = relaxed_cut {
+        info!(
+            fdr_seed = p.cfg.fdr_seed,
+            relaxed_q = c,
+            "search-seed: too few retention-time anchors at q_train; the mass calibrants and the \
+             anchors' observed 1/K0 follow the relaxed anchor cut \
+             (rt_im_train.relax_im_mass_anchors)"
+        );
+    }
     for (i, (cid, b)) in rows.iter().enumerate() {
         if is_dec[i] {
             continue;
         }
         // This band's own calibrants, which are what its own `masscal.json` is fitted from.
-        let confident = q[i] <= p.cfg.fdr_seed;
+        let confident = q[i] <= p.cfg.fdr_seed || relaxed_cut.is_some_and(|c| q[i] < c);
         // With the sidecar, EVERY target is offered to the pool on top of them (and never
         // to this band's own fit): the pooled q decides, and no band-local rule can know
         // in advance which of its targets the pooled q will accept (see
@@ -505,7 +547,12 @@ pub fn run_returning_scans(p: SearchSeedParams) -> Result<(Written, Option<Vec<M
     // `crate::masscal` because `seed-pool` fits the very same one over the pooled
     // deviations of a grouped run.
     let cal = crate::masscal::MassCal::fit_from(&devs, &dev_mz, cfg);
-    mumdia_io::json::write_json(&crate::masscal::json_path(p.out), &cal.to_json())?;
+    let mut cal_json = cal.to_json();
+    // Only when relaxed, so every other masscal.json is unchanged.
+    if let Some(c) = relaxed_cut {
+        cal_json["calibrant_q_relaxed"] = json!(c);
+    }
+    mumdia_io::json::write_json(&crate::masscal::json_path(p.out), &cal_json)?;
     // `(deviations, in-memory bytes, target rows)` of the sidecar, for the artifact report:
     // every target row of the band is offered, so this is what an at-scale run needs to
     // see to size the grouped seed phase (`crate::masscal` has the bound).

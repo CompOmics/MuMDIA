@@ -63,6 +63,9 @@ pub struct ChainOutputs {
     pub psms_extracted: String,
     pub chromatograms: String,
     pub competed: String,
+    /// The fragment mass calibration extract matched with: the seed's, or the bootstrap
+    /// search's under `rt_im_train.bootstrap_im_mass_anchors`.
+    pub mass_cal: String,
 }
 
 /// Record `r` in the manifest when the caller passed one.
@@ -216,6 +219,10 @@ pub fn adapt_rt_library(p: AdaptParams) -> Result<Adapted> {
         // rewritten retention times, and this run fits its own LOESS on top either way.
         return Ok(as_is(shared, None));
     }
+    // This run adapts the library itself: an earlier invocation's recalibration in its
+    // bootstrap directory must not survive a path that takes no bootstrap pass
+    // (`rt_bootstrap::recal`); a bootstrap pass writes its own.
+    rt_bootstrap::recal::remove_stale(&rt_bootstrap::dir(out));
     let python = || {
         cfg.predict_frag
             .deeplc_python
@@ -365,10 +372,36 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
 
     // The anchor cut every anchor consumer uses: `q_train`, relaxed through
     // `anchor_q_ladder` on a seed short of anchors (`rt_im_train::plan_anchors`).
-    let rt_cfg = rt_im_train::with_anchor_cut(
-        &cfg.rt_im_train,
-        &rt_im_train::plan_anchors(seed, &cfg.rt_im_train)?,
+    let plan = rt_im_train::plan_anchors(seed, &cfg.rt_im_train)?;
+    let mut rt_cfg = rt_im_train::with_anchor_cut(&cfg.rt_im_train, &plan);
+    // `bootstrap_im_mass_anchors`: on a run that took the bootstrap pass, its search's PSMs
+    // replace the seed's for the 1/K0 calibration and the fragment mass calibration. `None`
+    // without 1/K0, so a 3D run is unchanged.
+    // Only this invocation's bootstrap pass counts (`recal::bootstrapped_here`): a record an
+    // earlier invocation left in the directory is never this run's.
+    let recal = rt_bootstrap::recalibration(
+        cfg,
+        out_dir,
+        seed,
+        crate::instrument::spectra_has_im(&co.ms2),
+        rt_bootstrap::recal::bootstrapped_here(out_dir),
     );
+    // Its 1/K0 window is floored at the bootstrap pass's calibrated one, as the second pass
+    // floors at the first pass's: that window bounded the 1/K0 the search could observe.
+    let mut im_window_floor = extras.im_window_floor;
+    if let Some((w, source)) = recal
+        .as_ref()
+        .and_then(|r| r.w_im_floor.as_ref())
+        .filter(|_| im_window_floor.is_none())
+    {
+        let configured = rt_cfg.im_window_min;
+        rt_cfg.im_window_min = configured.max(*w);
+        im_window_floor = Some(rt_im_train::ImWindowFloor {
+            configured,
+            first_pass_w_im: *w,
+            source,
+        });
+    }
     let windows = d("run_windows.parquet");
     info!(stage = %"rt-im-train", "run: stage start");
     // In memory as well as on disk: extract reads the same library, so it takes the fitted
@@ -383,8 +416,14 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
         out_cal: &d("cal.json"),
         cfg: &rt_cfg,
         config_hash: ch,
-        im_window_floor: extras.im_window_floor,
-        im_anchor_q: Some(cfg.search_seed.fdr_seed),
+        im_window_floor,
+        // The bootstrap search's PSMs at `q_train`; else the seed's cut, or under
+        // `relax_im_mass_anchors` the relaxed anchor cut (`rt_im_train::im_anchor_q`).
+        im_anchor_q: match &recal {
+            Some(_) => Some(cfg.rt_im_train.q_train),
+            None => rt_im_train::im_anchor_q(&cfg.rt_im_train, &plan, cfg.search_seed.fdr_seed),
+        },
+        im_psms: recal.as_ref().map(|r| r.psms.as_str()),
     })?;
     keep(
         &mut manifest,
@@ -437,7 +476,11 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
 
     let psms = d("psms_extracted.parquet");
     let chrom = d("chromatograms.parquet");
-    let mass_cal = format!("{seed}.masscal.json");
+    // The bootstrap search's mass calibration when it fitted one, else the seed's.
+    let mass_cal = recal
+        .as_ref()
+        .and_then(|r| r.mass_cal.clone())
+        .unwrap_or_else(|| format!("{seed}.masscal.json"));
     // Under `retrace.enabled`, extract writes its centroid traces aside, with their
     // per-point 1/K0, and retrace writes `chromatograms.parquet` from the raw events, so
     // every later stage reads the usual path.
@@ -597,6 +640,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
     );
 
     Ok(ChainOutputs {
+        mass_cal,
         psms_extracted: psms,
         chromatograms: chrom,
         competed,

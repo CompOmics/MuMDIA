@@ -243,6 +243,60 @@ fn decode_ms2(t: &TableFile) -> Result<Vec<Ms2Scan>> {
     Ok(out)
 }
 
+/// The full peak lists of the rows `rows` (file row positions, ascending, distinct) of the
+/// spectra table `ms2`, in that order. Cut and decoded in parallel as [`load_ms2`] cuts it;
+/// a part without one of the rows is not decoded.
+pub(crate) fn read_ms2_rows(ms2: &str, rows: &[u32]) -> Result<Vec<Vec<Peak>>> {
+    let t = TableFile::open(ms2)?;
+    let parts = t.row_parts(rayon::current_num_threads().min(DECODE_PARTS_MAX))?;
+    let mut first = Vec::with_capacity(parts.len());
+    let mut acc = 0usize;
+    for p in &parts {
+        first.push(acc);
+        acc += p.nrows;
+    }
+    let got: Vec<Result<Vec<Vec<Peak>>>> = parts
+        .par_iter()
+        .zip(first.par_iter())
+        .map(|(p, &f0)| {
+            let a = rows.partition_point(|&r| (r as usize) < f0);
+            let b = rows.partition_point(|&r| (r as usize) < f0 + p.nrows);
+            let mut out = Vec::with_capacity(b - a);
+            if a == b {
+                return Ok(out);
+            }
+            let mut k = a;
+            let mut row = f0;
+            p.for_each_batch(Some(&["mz", "intensity"]), 1024, |batch| {
+                let mza = list_col(batch, "mz")?;
+                let ina = list_col(batch, "intensity")?;
+                for i in 0..mza.len() {
+                    if k < b && rows[k] as usize == row {
+                        let (mz, inten) = (mza.row_slice(i, "mz")?, ina.row_slice(i, "intensity")?);
+                        let n = mz.len().min(inten.len());
+                        out.push(
+                            mz[..n]
+                                .iter()
+                                .zip(&inten[..n])
+                                .map(|(&mz, &intensity)| Peak { mz, intensity })
+                                .collect(),
+                        );
+                        k += 1;
+                    }
+                    row += 1;
+                }
+                Ok(())
+            })?;
+            Ok(out)
+        })
+        .collect();
+    let mut all = Vec::with_capacity(rows.len());
+    for g in got {
+        all.extend(g?);
+    }
+    Ok(all)
+}
+
 /// Index of the peak of `peaks` (m/z ascending) nearest `target` within `tol_ppm`, or `None`
 /// when no peak lies inside the window. A tie keeps the first, lower-m/z peak: only a
 /// strictly smaller distance replaces the current best.

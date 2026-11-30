@@ -1923,6 +1923,38 @@ pub struct RtImTrainConfig {
     /// Omitted from the canonical configuration at its default.
     #[serde(skip_serializing_if = "is_default_multihead_search_below")]
     pub multihead_search_below: usize,
+    /// On spectra with 1/K0: when the seed search is short of anchors and the retention-time
+    /// anchor cut is relaxed through `anchor_q_ladder` (fewer than
+    /// `min_seed_for_calibration` distinct target base peptides at `q_train`, enough at a
+    /// relaxed rung), the ion-mobility anchors and the seed's fragment mass calibrants follow
+    /// the same relaxed cut, instead of staying at `search_seed.fdr_seed`. A seed still short
+    /// at the last rung keeps the seed's cut for both. One extra high-scoring decoy can
+    /// move a hard run's seed q floor past 1% and leave it with no target at the seed cut, so
+    /// the retention time is calibrated at the relaxed cut while ion mobility stays
+    /// uncalibrated (no 1/K0 window) and the mass calibration keeps 0 ppm and the search
+    /// tolerance. A seed that reaches the cut is unchanged, and so is every run without 1/K0.
+    /// Default on (0.16.0, measurement pending; docs/08_rt_im_train.md section 4j). Omitted
+    /// from the canonical configuration at its default.
+    #[serde(skip_serializing_if = "is_true")]
+    pub relax_im_mass_anchors: bool,
+    /// On spectra with 1/K0, on a run that took the bootstrap pass (`multihead_anchors`):
+    /// the final pass takes its ion-mobility calibration and 1/K0 window (anchors and the
+    /// `seed_decoy_corrected` sizing) and its fragment mass calibration from the bootstrap
+    /// search's PSMs at `q_train` (1%), not from the seed. The bootstrap pass writes them in
+    /// the seed's column shape (`rt_bootstrap/recal_psms.parquet`, observed 1/K0 = the
+    /// extraction's `apex_im`) with a `masscal.json` fitted on the fragment deviations at
+    /// each confident target's apex scan, as the seed fits its own. The 1/K0 window is never
+    /// narrower than the bootstrap pass's calibrated one, which bounded what that pass could
+    /// observe. The retention-time LOESS keeps the seed anchors. Only the bootstrap pass of
+    /// the same invocation counts: a recalibration an earlier invocation left in the
+    /// directory is cleared and never read. Fewer than `min_seed_for_calibration` confident
+    /// targets with a 1/K0, an unreadable table or mass calibration, or any other failure,
+    /// keeps the seed's calibrations with a warning. Opt-in, default off (0.16.0): it fires on
+    /// every run that takes the bootstrap pass, including well-anchored bulk runs, where it
+    /// cost real entrapment precursors (docs/08_rt_im_train.md section 4k). Omitted from the
+    /// canonical configuration at its default.
+    #[serde(skip_serializing_if = "is_false")]
+    pub bootstrap_im_mass_anchors: bool,
     /// DeepLC fine-tune training epochs (passed to `deeplc_finetune.py --epochs`).
     /// Early stopping with `finetune_patience` usually halts before this cap, so it
     /// is an upper bound rather than a fixed count. Only used when `finetune_deeplc`.
@@ -2186,6 +2218,12 @@ impl RtImTrainConfig {
             .then_some(self.im_window_sizing_q)
     }
 
+    /// What search-seed needs to relax its mass calibrants with the retention-time anchor
+    /// cut (`relax_im_mass_anchors`): this configuration when the key is on, `None` when off.
+    pub fn seed_anchor_ladder(&self) -> Option<&RtImTrainConfig> {
+        self.relax_im_mass_anchors.then_some(self)
+    }
+
     /// How many LC-setup heads this run should calibrate over: 0 when it should not.
     ///
     /// The single place that turns the configured value into a decision, so the two
@@ -2260,6 +2298,8 @@ impl Default for RtImTrainConfig {
             multihead_calibration: None,
             multihead_anchors: MultiheadAnchors::Auto,
             multihead_search_below: 2500,
+            relax_im_mass_anchors: true,
+            bootstrap_im_mass_anchors: false,
             finetune_epochs: 25,   // deeplc_finetune.py default
             finetune_patience: 10, // deeplc_finetune.py default
             finetune_batch: 0,     // 0 = auto-scale to seed size

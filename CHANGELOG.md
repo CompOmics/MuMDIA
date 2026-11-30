@@ -14,7 +14,9 @@ support gate kept in the first pass; a run whose seed finds no anchors is search
 library instead of over the whole gradient; the second pass between runs searches without the
 support gate; and MS1 is read without the noise filter, at a wider precursor tolerance. A
 diaPASEF search therefore finds more precursors, most at low load, quantifies differently, and
-needs more memory on bulk input than with `0.15.1`. The rescore prefilter now also fits on a
+needs more memory on bulk input than with `0.15.1`. A diaPASEF run whose seed is short of confident targets now
+calibrates 1/K0 and fragment masses at the relaxed anchor cut, and a run that takes the
+bootstrap search takes both calibrations from it. The rescore prefilter now also fits on a
 whole single-cell plate, so the pooled rescore of such a plate no longer receives every PSM. New
 opt-in keys judge the support gate at a candidate's best peaks and set the second pass's
 support gate on its own. The desktop application refuses the ZT Scan preset on files that are
@@ -532,6 +534,44 @@ than a number. Both are recorded in every run's `manifest.json`.
   of this release's performance work (largest backlog of one extract 119, 56 and 43 GiB). Every
   per-run parquet and experiment TSV (201 files) and every parquet and TSV of the 3D smoke are
   byte-identical, and a 3D report gains no key.
+
+- **diaPASEF: the 1/K0 anchors and the fragment mass calibrants follow the relaxed anchor cut
+  (`rt_im_train.relax_im_mass_anchors`, default on; docs/08 section 4j, docs/35 section 4).**
+  The seed's q is `(decoys + 1) / targets`, so one extra high-scoring decoy can move a hard
+  run's q floor past 1% and leave it with no target at the seed's cut. The retention-time
+  anchors already relaxed through `anchor_q_ladder`, but the ion-mobility anchors and the
+  seed's mass calibrants stayed at `search_seed.fdr_seed`: on run 2 of an HLA-I diaPASEF
+  experiment with a 379 M-precursor library, one decoy more than an older engine found took
+  the targets at seed q 1% from 203 to 0 (204 at 2%), so the run kept no 1/K0 calibration and
+  a mass calibration of 0 ppm at the 20 ppm search tolerance (the older engine had learned
+  -5.75 ppm and 9.4 ppm), and extract accepted 18.0 M candidates against 10.9 M on run 1.
+  Now, when the RT cut relaxes to a rung with enough anchors, rt-im-train takes its 1/K0
+  anchors below the same relaxed cut, and the seed, which applies the same anchor-count rule
+  to its own rows, takes every target below it as a mass calibrant (`masscal.json`
+  `calibrant_q_relaxed`). A seed that reaches the cut, a seed still short at the last rung, a
+  grouped band and a run without 1/K0 are unchanged; `false` restores the
+  previous behaviour. Measurement pending.
+- **diaPASEF: the final pass takes its 1/K0 and fragment mass calibration from the bootstrap
+  search (`rt_im_train.bootstrap_im_mass_anchors`, opt-in; docs/08 section 4k, docs/35
+  section 4).** The bootstrap pass finds several times the seed's confident targets (1,364 at
+  1% against 179 seed anchors on run 1 of that experiment) but refitted only the multi-head
+  RT library. After its rescore it now writes its PSMs at 1%, and every PSM up to the 1/K0
+  window sizing's q, in the seed's column shape (`rt_bootstrap/recal_psms.parquet`, observed
+  1/K0 = the extraction's `apex_im`) with a `masscal.json` fitted on the fragment deviations
+  at each confident target's apex scan by the seed's rule. The final pass fits its 1/K0
+  calibration and window on them (`cal.json` `im_anchor_source`), floored at the bootstrap
+  pass's own calibrated window, and extract and retrace read that mass calibration. The
+  per-run RT LOESS keeps the seed anchors, and `localise` reads the mass calibration extract
+  used. Only the same invocation's bootstrap pass counts. Too few confident targets with a
+  1/K0, an unreadable table or mass calibration, any other failure, or a record written for
+  another seed keep the seed's calibrations with a warning; runs that reuse an adapted
+  library take no bootstrap pass and keep them too. Off by default: the bootstrap pass runs
+  on every diaPASEF run that adapts the library, so the key also recalibrates well-anchored
+  bulk runs, where it cost real entrapment precursors (15,912 against 16,317 with the relaxed
+  cut alone), and the 52-cell single-cell plate ran out of memory with it; it gained on the
+  HLA-I experiment (1,687.5 against 1,622 precursors per run). A search without 1/K0 writes
+  and reads nothing new, and both keys stay out of the canonical configuration at their
+  defaults.
 
 ### Fixed
 
