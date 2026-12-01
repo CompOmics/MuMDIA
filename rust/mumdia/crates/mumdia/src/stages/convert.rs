@@ -2029,7 +2029,9 @@ pub fn tdf_min_points_record(d: &MinPointsAuto, runs: &[(String, TdfLoad)]) -> s
 
 /// Why the search space alone makes `convert.tdf_min_points = "auto"` choose 2, if it does:
 /// an imported library of more than `tdf::AUTO_LIBRARY_PRECURSORS` (100 M) precursors (read from its
-/// parquet footer), or a library built from the FASTA with a non-specific digest.
+/// parquet footer), or a library built from the FASTA with a non-specific or semi-specific
+/// digest. A semi-specific human digest (Trypsin/P, one missed cleavage, 7-30 residues,
+/// charges 2-3, oxidised Met) is 119 M precursors against 7.0 M specific, past that threshold.
 fn large_search_space(
     cfg: &mumdia_core::config::Config,
     lib_precursors: Option<&str>,
@@ -2044,8 +2046,13 @@ fn large_search_space(
                 )
             })
         }
-        None => (cfg.digest.enzyme == mumdia_core::config::Enzyme::NonSpecific)
-            .then(|| "the library is a non-specific digest".to_string()),
+        None if cfg.digest.enzyme == mumdia_core::config::Enzyme::NonSpecific => {
+            Some("the library is a non-specific digest".to_string())
+        }
+        None => cfg
+            .digest
+            .semi_specific
+            .then(|| "the library is a semi-specific digest".to_string()),
     })
 }
 

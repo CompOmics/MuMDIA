@@ -471,7 +471,8 @@ pub struct ConvertConfig {
     /// configuration is hashed and keep single ion events (1) on low-load runs, where they are
     /// most of the fragment signal, and drop them (2) on high-load runs, where they cost
     /// memory and wall for few identifications, and in a search space of more than 100 M
-    /// library precursors or a non-specific digest (immunopeptidomics), where they cost the
+    /// library precursors, a non-specific digest (immunopeptidomics) or a semi-specific one,
+    /// where they cost the
     /// seed its anchors. One value for every run of an experiment;
     /// the measure, threshold and choice are logged and recorded in the manifest
     /// (`tdf_min_points_auto`), and the resolved value is what the configuration hashes and
@@ -1004,6 +1005,18 @@ pub struct DigestConfig {
     /// (including DIA-NN via `--met-excision`) enumerate both forms. Omitting it
     /// makes the search database structurally miss those excised peptides.
     pub n_term_met_excision: bool,
+    /// Semi-specific digestion: also emit every peptide that is specific at one terminus
+    /// only, i.e. starts at a cleavage site (or the protein N-terminus, or position 1 after
+    /// an initiator Met under `n_term_met_excision`) and ends anywhere, or ends at a
+    /// cleavage site (or the protein C-terminus) and starts anywhere. Missed cleavages count
+    /// the cleavage sites inside the peptide, as for a specific peptide, and the specific
+    /// peptides are kept. The search space grows about seventeenfold on a human FASTA (Trypsin/P,
+    /// one missed cleavage, 7-30 residues: 1.34 M -> 22.5 M target peptides), and
+    /// `convert.tdf_min_points = "auto"` counts it as a large search space. Refused with a rule
+    /// that cuts every bond, which is already non-specific. Omitted from the canonical
+    /// configuration when off.
+    #[serde(skip_serializing_if = "is_false")]
+    pub semi_specific: bool,
 }
 impl DigestConfig {
     /// The cleavage rule this digest applies: the preset of `enzyme`, or
@@ -1030,6 +1043,7 @@ impl Default for DigestConfig {
             max_len: 50,
             decoy: t(),
             n_term_met_excision: true,
+            semi_specific: false,
         }
     }
 }
@@ -6906,7 +6920,13 @@ impl Config {
                 self.digest.enzyme.name()
             )));
         }
-        self.digest.rule().map_err(Invalid)?;
+        if self.digest.rule().map_err(Invalid)?.is_non_specific() && self.digest.semi_specific {
+            return Err(Invalid(
+                "digest.semi_specific is set with a rule that cuts every bond, which is already \
+                 non-specific; remove one of the two"
+                    .to_string(),
+            ));
+        }
         if self.digest.min_len == 0 || self.digest.min_len > self.digest.max_len {
             return Err(Invalid(format!(
                 "digest.min_len must be >= 1 and <= digest.max_len (got {} and {})",
@@ -8644,6 +8664,16 @@ mod tests {
         }
         let json = serde_json::to_string(&DigestConfig::default()).unwrap();
         assert!(!json.contains("cleavage_rule"), "{json}");
+        // `semi_specific` likewise, and it is refused where every bond is already cut.
+        assert!(!json.contains("semi_specific"), "{json}");
+        let semi = |enzyme: Enzyme| {
+            let mut c = Config::default();
+            c.digest.enzyme = enzyme;
+            c.digest.semi_specific = true;
+            c.validate()
+        };
+        assert!(semi(Enzyme::TrypsinP).is_ok());
+        assert!(semi(Enzyme::NonSpecific).is_err());
         let parsed: DigestConfig =
             serde_json::from_str(r#"{"enzyme": "custom", "cleavage_rule": "E*,D*"}"#).unwrap();
         assert_eq!(

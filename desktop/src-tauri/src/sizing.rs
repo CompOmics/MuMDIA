@@ -144,6 +144,9 @@ pub struct SpaceRequest {
     pub cleavage_rule: Option<String>,
     #[serde(default = "one")]
     pub missed_cleavages: usize,
+    /// `digest.semi_specific`: also the peptides specific at one terminus only.
+    #[serde(default)]
+    pub semi_specific: bool,
     #[serde(default = "seven")]
     pub min_len: usize,
     #[serde(default = "thirty")]
@@ -437,6 +440,9 @@ fn digest(
         return;
     }
     let sites = rule.sites(seq);
+    if req.semi_specific {
+        return digest_semi(seq, req, &sites, emit);
+    }
     let mut starts: Vec<(usize, usize)> = (0..sites.len() - 1).map(|s| (s, sites[s])).collect();
     if seq.first() == Some(&b'M') && sites.len() > 1 && sites[1] > 1 {
         // The Met-excised forms of the N-terminal peptides start at residue 1.
@@ -447,6 +453,51 @@ fn digest(
             let len = sites[end] - from;
             if len >= req.min_len && len <= req.max_len {
                 emit(&seq[from..sites[end]], starts_protein(from));
+            }
+        }
+    }
+}
+
+/// The engine's semi-specific digest (`digest_semi` in its `stages/digest.rs`): every span of
+/// the length range with at most `missed_cleavages` sites inside that starts at a site (or at
+/// residue 1 after an initiator methionine) or ends at one; each span once.
+fn digest_semi(
+    seq: &[u8],
+    req: &SpaceRequest,
+    sites: &[usize],
+    emit: &mut impl FnMut(&[u8], bool),
+) {
+    let n = seq.len();
+    let mut is_site = vec![false; n + 1];
+    for &s in sites {
+        is_site[s] = true;
+    }
+    let mut n_specific = is_site.clone();
+    if n > 1 && seq[0] == b'M' {
+        n_specific[1] = true;
+    }
+    let starts_protein = |from: usize| from == 0 || (from == 1 && seq[0] == b'M');
+    for start in (0..n).filter(|&s| n_specific[s]) {
+        let mut missed = 0;
+        for end in (start + 1)..=n.min(start + req.max_len) {
+            if end - start >= req.min_len {
+                emit(&seq[start..end], starts_protein(start));
+            }
+            missed += is_site[end] as usize;
+            if missed > req.missed_cleavages {
+                break;
+            }
+        }
+    }
+    for end in (1..=n).filter(|&e| is_site[e]) {
+        let mut missed = 0;
+        for start in (end.saturating_sub(req.max_len)..end).rev() {
+            if end - start >= req.min_len && !n_specific[start] {
+                emit(&seq[start..end], false);
+            }
+            missed += is_site[start] as usize;
+            if missed > req.missed_cleavages {
+                break;
             }
         }
     }
@@ -595,6 +646,7 @@ mod tests {
             enzyme: default_enzyme(),
             cleavage_rule: None,
             missed_cleavages: 1,
+            semi_specific: false,
             min_len: 3,
             max_len: 30,
             min_charge: 2,
@@ -699,6 +751,25 @@ mod tests {
                 .filter(|p| p.len() >= 3)
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// Semi-specific: the engine's hand-derived list for ACKDER (sites 0, 3, 6) at no missed
+    /// cleavage, every span specific at one end at least.
+    #[test]
+    fn the_semi_specific_digest_counts_spans_specific_at_one_end() {
+        let mut r = req(&[], 1);
+        r.semi_specific = true;
+        r.missed_cleavages = 0;
+        r.min_len = 1;
+        let rule = crate::enzymes::Rule::parse("K*,R*").unwrap();
+        let mut got: Vec<String> = Vec::new();
+        digest(b"ACKDER", &r, &rule, &mut |p, _| {
+            got.push(String::from_utf8(p.to_vec()).unwrap())
+        });
+        got.sort();
+        let mut want = vec!["A", "AC", "ACK", "D", "DE", "DER", "K", "CK", "R", "ER"];
+        want.sort();
+        assert_eq!(got, want);
     }
 
     /// A non-specific rule counts every window of the length range (de-duplicated across
@@ -898,9 +969,15 @@ ACDEFGHIKL
         r.missed_cleavages = 2;
         r.min_len = 5;
         r.max_len = 50;
-        let t = std::time::Instant::now();
-        let (pep, prec) = fasta_space(Path::new(&f), &r).unwrap();
-        println!("peptides {pep} precursors {prec} in {:?}", t.elapsed());
+        for semi in [false, true] {
+            r.semi_specific = semi;
+            let t = std::time::Instant::now();
+            let (pep, prec) = fasta_space(Path::new(&f), &r).unwrap();
+            println!(
+                "semi {semi}: peptides {pep} precursors {prec} in {:?}",
+                t.elapsed()
+            );
+        }
     }
 
     #[test]

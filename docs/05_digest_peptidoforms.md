@@ -321,6 +321,7 @@ library_build.rs:141).
 | `max_len` | digest | `50` | Maximum peptide length (residues) |
 | `decoy.strategy` | digest | `reverse` | `reverse` / `scramble` realized; `diann_shift` and `none` produce no decoy (`diann_shift` rejected by `validate`) |
 | `n_term_met_excision` | digest | `true` | When a protein begins with `M`, also emit the initiator-Met-removed form of its N-terminal peptides (re-checked against `min_len`/`max_len` and the residue allowlist); mirrors DIA-NN `--met-excision`. Field config.rs:194, default config.rs:204 |
+| `semi_specific` | digest | `false` | Also every peptide specific at one terminus only ("Semi-specific digestion" below); omitted from the canonical configuration when off |
 | `fixed_mods` | peptidoforms | `[{C: Carbamidomethyl}]` | Applied to every matching residue, or to every peptide a terminal rule's `position` covers |
 | `variable_mods` | peptidoforms | `[{M: Oxidation}]` | Enumerated as optional subsets |
 | `*_mods[].position` | peptidoforms | `anywhere` (omitted) | `anywhere`, `peptide_n_term` or `protein_n_term`; a terminal rule takes residue `*`. See "Terminal modifications" |
@@ -590,13 +591,56 @@ The tryptic presets reproduce the former hard-coded trypsin cut exactly (test
 `trypsin_presets_reproduce_the_legacy_sites` on 4,000 random sequences), and a tryptic
 digest's `peptides.parquet` and report are byte-identical to those before the change.
 
+### Semi-specific digestion
+
+`digest.semi_specific = true` (default off) enumerates every peptide
+specific at one terminus at least: its N-terminus is a cleavage site, the protein
+N-terminus, or residue 1 after an initiator Met under `n_term_met_excision`, or its
+C-terminus is a cleavage site or the protein C-terminus (`digest_semi`). The specific
+peptides are among them. `missed_cleavages` counts the cleavage sites inside the peptide,
+as for a specific peptide, and `min_len`/`max_len` and the standard-residue rule apply as
+always. The enumeration extends each specific N-terminus to the right and each specific
+C-terminus to the left, stopping at the length bound, at the missed-cleavage limit or at a
+non-standard residue; a span from a specific N-terminus is not emitted again from the
+C-terminal side, so no span is enumerated twice
+(`semi_specific_equals_brute_force_and_contains_the_specific_digest` checks the set against
+a brute-force enumeration on random sequences for four rules).
+
+- Met excision: the excised start is a specific N-terminus, so a semi peptide from residue
+  1 of a protein that begins with `M` (SEQPE of MSEQPEPTIDEK) is in the library with
+  excision on and not with it off, and it carries `protein_n_term` as the excised specific
+  peptide does. Terminal-modification rules therefore apply to semi peptides that start a
+  protein exactly as to specific ones.
+- Decoys: semi peptides go through the same reversal, I/L-aware collision check and paired
+  drop as specific ones; nothing about the decoys depends on the specificity.
+- Size. On the human FASTA in `fasta/` (20,413 proteins; Trypsin/P, one missed cleavage,
+  7-30 residues) the specific digest gives 1.34 M target peptides and the semi-specific one
+  22.5 M (16.8x), or 7.0 M against 119 M precursors with charges 2-3 and oxidised Met
+  (targets and decoys). The digest stage took 2.4 s at a 1.3 GB peak against 59 s at 18.4 GB
+  on a desktop, and 5,506 pairs were dropped without a collision-free decoy against 42. The
+  predictors, the seed and extract scale with the library; a semi-specific search of a
+  whole proteome is a large search in the sense of `docs/32_large_libraries.md`. The desktop
+  application's library-size estimate counts semi peptides the same way.
+- Desktop: the Digest card's Specificity choice (Specific, Semi-specific) sets the key for a
+  library built with the built-in predictors. The external library builder the application
+  can call builds specific libraries only, so it is not offered while Semi-specific is
+  chosen, and Start refuses the combination.
+- `convert.tdf_min_points = "auto"` counts a semi-specific FASTA library as a large search
+  space, as it does a non-specific one, and chooses 2 on diaPASEF input (docs/35_diapasef.md,
+  "Automatic centroid floor"): the human figure above is past the 100 M precursors at which
+  an imported library gets 2, and the FASTA rule is decided before the library exists.
+- Refused with a rule that cuts every bond, which is non-specific already. The report
+  records `semi_specific: true` only when it is on, and the key is omitted from the
+  canonical configuration when off, so a specific search's configuration hash, library
+  cache key, `peptides.parquet` and report are unchanged.
+
 ## How to extend / modify
 
 - **New enzyme.** Add the preset to `mumdia-core/src/enzymes.json` and a variant to
   `Enzyme` with its `name()` (config.rs); `every_preset_parses_...` and the config
   round-trip test check that the two agree. A rule that the pair syntax cannot express
-  is a `custom` rule in most cases. Semi-specific digestion (one terminus enzymatic)
-  would need a different span enumeration in `digest_with`, not just a rule.
+  is a `custom` rule in most cases. Semi-specific digestion of any rule is
+  `digest.semi_specific` (above).
 - **New decoy scheme.** Add a `DecoyStrategy` variant (config.rs:17) and a match
   arm in `make_decoy` (digest.rs:107). Preserve the C-terminal residue and
   determinism (seed any PRNG from `rng_seed`, as scramble does, digest.rs:117).

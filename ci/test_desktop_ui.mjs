@@ -157,6 +157,9 @@ function load() {
     "ztscanOverrides",
     "initMods",
     "initCleavage",
+    "cleavageChanged",
+    "digestOverrides",
+    "refreshLibSrcNote",
     "loadSettings",
     "seedOverridesFromPreset",
     "saveSettings",
@@ -1031,7 +1034,7 @@ test("a setup saved on one profile gives a fresh profile the same engine configu
   assert.equal(JSON.stringify(st).includes("python.exe"), false, "no path of this machine");
   assert.equal(JSON.stringify(st).includes("windows_in_flight"), false, "no limit of this machine");
   assert.deepEqual(st.digest, {
-    enzyme: "custom", cleavage_rule: "K*,R*,!*P", missed_cleavages: 2, min_length: 8, max_length: 35,
+    enzyme: "custom", cleavage_rule: "K*,R*,!*P", specificity: "full", missed_cleavages: 2, min_length: 8, max_length: 35,
     min_charge: 2, max_charge: 4, precursor_mz_min: 400, precursor_mz_max: 1200.5,
     fragment_mz_min: null, fragment_mz_max: null,
   });
@@ -1340,6 +1343,31 @@ test("a setup's choices are the Search screen's choices", () => {
     assert.ok(paths.has(k), `${k} is not an engine setting`);
   }
   for (const k of api.INTERPRETER_SETTINGS) assert.ok(!api.LOCAL_SETTINGS.has(k), k);
+});
+
+// A semi-specific digest is a FASTA search on the built-in predictors: the configuration
+// carries `digest.semi_specific` only when it is chosen, DIA-NN is not offered for it (it
+// builds specific libraries), and a rule that cuts every bond leaves nothing to choose.
+test("a semi-specific digest reaches the configuration and the built-in predictors only", async () => {
+  const p = await profile();
+  p.api.setMode("fasta");
+  assert.equal("digest.semi_specific" in p.api.digestOverrides(), false, "off by default");
+  assert.equal(p.api.captureSearch().digest.specificity, "full");
+  p.el("d-specificity").value = "semi";
+  p.api.cleavageChanged();
+  assert.equal(p.api.digestOverrides()["digest.semi_specific"], true);
+  assert.equal(p.api.captureSearch().digest.specificity, "semi");
+  assert.ok(SCHEMA.fields.some((f) => f.path === "digest.semi_specific"), "an engine setting");
+  p.api.state.libSrc = "diann";
+  assert.ok(p.api.searchProblems().some((x) => /specific libraries only/.test(x)));
+  await p.api.refreshLibSrcNote();
+  assert.equal(p.api.state.libSrc, "builtin");
+  assert.equal(p.el("libsrc-diann").disabled, true);
+  assert.equal(p.api.searchProblems().some((x) => /specific libraries only/.test(x)), false);
+  p.el("d-enzyme").value = "non_specific";
+  p.api.cleavageChanged();
+  assert.equal(p.el("d-specificity").disabled, true);
+  assert.equal("digest.semi_specific" in p.api.digestOverrides(), false);
 });
 
 // A highest fragment m/z of 1 reached DIA-NN as `--max-fr-mz 1`: it generated 0 precursors

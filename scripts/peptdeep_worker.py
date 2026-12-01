@@ -276,6 +276,10 @@ def main():
     # the MS2PIP worker once reached 13 GB of Python objects.
     chunk = 200_000
     tbl = pq.read_table(in_path)
+    # 64-bit string offsets: `take` concatenates the chunks, and on a large library (93.9M
+    # semi-specific precursors) the peptidoform text passes the 2 GiB a `string` array holds.
+    i = tbl.schema.get_field_index("peptidoform")
+    tbl = tbl.set_column(i, "peptidoform", tbl.column(i).cast(pa.large_string()))
     # A first pass, chunk by chunk, finds the rows AlphaPeptDeep can express and the
     # modifications they name, so both checks below still run before any prediction; the
     # rows are parsed again per chunk in the prediction loop rather than held as a Python
