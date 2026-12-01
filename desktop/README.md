@@ -440,6 +440,15 @@ through `--engine` or `MUMDIA_BIN` and which needs the run's `.d` on disk. Witho
 engine that has the subcommand, or without the `.d`, the card shows the centroids and
 says why the raw source is unavailable.
 
+The Quant QC page's "CVs of your peptides" card (#374) takes a pasted or typed list:
+plain sequences (every peptidoform of the sequence), peptidoforms with their modifications,
+either with `/2` for one charge, protein accessions or entry names (every precursor of their
+groups), and `*`/`?` wildcards. Per condition it shows each matched precursor's CV with the
+number of runs that had a value, the list's median CV next to every precursor's, and the entries
+that matched nothing as not identified. It reuses the page's CVs: the same quantity (MaxLFQ by
+default, per-run quant on the toolbar), conditions, keys and rule. The conditions start from
+the ones given on the Search screen, which the manifest records.
+
 "Open in visDIA" sits on the Results screen, on each History entry with a scored table,
 and on each file of a separate-files batch. `viewer::open` starts
 `python -m mumdia_viewer <dir> --no-browser` from that environment, reads the
