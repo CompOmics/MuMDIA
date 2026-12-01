@@ -268,6 +268,20 @@ than a number. Both are recorded in every run's `manifest.json`.
   timsTOF Pro and a timsTOF Ultra 2 diaPASEF run (the reports differ only in `elapsed_ms`).
   `ci/cargo_audit.sh` drops the thirteen
   ignores; `RUSTSEC-2026-0595` (parquet) is still ignored.
+### Added
+
+- **visDIA shows the CV of the peptides you list (#374).** The desktop application pins visDIA
+  at 5dbe8d7 (CompOmics/visDIA#17), whose Quant QC page has a card "CVs of your peptides": paste or type peptides,
+  peptidoforms or protein accessions, and it shows, per condition, the CV of each matched
+  precursor (with the number of runs that had a value), the median CV and count of the list
+  next to those of every precursor, and the entries that matched no precursor as not
+  identified. The CVs are the page's own (the same quantity, conditions, keys and rule as the
+  "CVs within conditions" card: sample standard deviation over mean of the linear MaxLFQ, or
+  per-run quant, quantities of the runs of a condition). The viewer's conditions now start
+  from the ones the search was given (`experiment.conditions` of the manifest), and a run
+  without a recorded input file is suggested a condition from its run name
+  (env/console-visdia-requirements.txt). No engine output changes.
+
 ### Fixed
 
 - **diaPASEF: extract's memory refusals no longer suggest isolation-window groups (#350).** When
