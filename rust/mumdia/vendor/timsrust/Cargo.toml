@@ -24,11 +24,17 @@
 # 5. `[lints]` added, allowing `dead_code`. Cargo caps the lints of registry dependencies but
 #    not of path dependencies, so as a vendored copy the crate's one unused error enum
 #    (`IndexedTdfBlobReaderError`) printed a warning in every MuMDIA build.
+# 6. `zstd` 0.13.2 -> 0.14.3. zstd 0.13.3 / zstd-safe 7.3.0 carry RUSTSEC-2026-0391 and
+#    -0395 to -0406, fixed in zstd 0.14.3 / zstd-safe 8.2.0, the version parquet already
+#    uses. The reader calls only `zstd::decode_all` (`tdf_blob_reader.rs`), whose signature
+#    0.14 keeps, so no Rust source had to change. Both versions link the same `zstd-sys`
+#    (a `links = "zstd"` crate), so the same C libzstd decodes the frames, and the spectra
+#    of real diaPASEF runs were checked byte-identical across the change.
 #
 # Drop this directory and the `[patch.crates-io]` entry when the reader moves to a timsrust
-# release whose SQLite is fixed. 0.6.8 is not one: it no longer names rusqlite itself, but
-# its `filemanager` 0.6.8 requires rusqlite ^0.35 (`bundled`), whose libsqlite3-sys is
-# older than 0.39.
+# release whose SQLite and zstd are fixed. 0.6.8 is neither: it no longer names rusqlite
+# itself, but its `filemanager` 0.6.8 requires rusqlite ^0.35 (`bundled`), whose
+# libsqlite3-sys is older than 0.39, and its `timsrust-tdf` 0.6.8 requires zstd ^0.13.
 
 [package]
 name = "timsrust"
@@ -47,12 +53,13 @@ publish = false
 # Read by ci/gen_third_party_licenses.py and ci/gen_sbom.py, which record this crate as a
 # patched third-party component rather than as the crates.io package.
 [package.metadata.mumdia]
-patched = "Vendored copy of timsrust 0.4.2 from crates.io (upstream commit 50d5c5ce); MuMDIA changed only its Cargo.toml, raising rusqlite from 0.32 to 0.41 (with fallible_uint) so the bundled SQLite is fixed for RUSTSEC-2026-0459. The Rust sources are unmodified."
+patched = "Vendored copy of timsrust 0.4.2 from crates.io (upstream commit 50d5c5ce); MuMDIA changed only its Cargo.toml, raising rusqlite from 0.32 to 0.41 (with fallible_uint) so the bundled SQLite is fixed for RUSTSEC-2026-0459, and zstd from 0.13 to 0.14.3 for RUSTSEC-2026-0391 and -0395 to -0406. The Rust sources are unmodified."
 # The advisories the patch exists for, recorded in the SBOM as what the patch resolves.
-resolves = ["RUSTSEC-2026-0459"]
+resolves = ["RUSTSEC-2026-0459", "RUSTSEC-2026-0391", "RUSTSEC-2026-0395", "RUSTSEC-2026-0396", "RUSTSEC-2026-0397", "RUSTSEC-2026-0398", "RUSTSEC-2026-0399", "RUSTSEC-2026-0400", "RUSTSEC-2026-0401", "RUSTSEC-2026-0402", "RUSTSEC-2026-0403", "RUSTSEC-2026-0404", "RUSTSEC-2026-0405", "RUSTSEC-2026-0406"]
 
 [dependencies]
-zstd = "0.13.2"
+# MuMDIA: was `zstd = "0.13.2"`.
+zstd = "0.14.3"
 rayon = "1.10.0"
 linreg = "0.2.0"
 bytemuck = "1.18.0"
