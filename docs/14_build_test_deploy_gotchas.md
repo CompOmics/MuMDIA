@@ -896,7 +896,8 @@ still has to pass the full gate, and a dependency change must commit the updated
 patched copy instead of from crates.io, wired in through `[patch.crates-io]` and kept out
 of the workspace (`exclude = ["vendor"]`), so `--workspace` does not lint, test or
 document them. The one today is timsrust 0.4.2, whose manifest asks for `rusqlite` 0.41
-instead of 0.32 (RUSTSEC-2026-0459); the header of `vendor/timsrust/Cargo.toml` lists
+instead of 0.32 (RUSTSEC-2026-0459) and `zstd` 0.14.3 instead of 0.13 (RUSTSEC-2026-0391,
+-0395 to -0406); the header of `vendor/timsrust/Cargo.toml` lists
 every difference from the published crate, and its sources are unmodified. Dependabot
 does not update a path crate, and because `libsqlite3-sys` is a `links` crate a
 `rusqlite` bump in `[workspace.dependencies]` has to move the vendored manifest's
