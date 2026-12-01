@@ -250,6 +250,11 @@ Ignored where the multi-head calibration does not run, with a log line, and by t
 library as `build-library` stores it, with DeepLC's retention times
 (`library_build::defers_deeplc`, decided once before the build): the search restores that
 library and runs as with the setting off, since its placeholder key would miss the entry.
+The seed's retention-time prior (`search_seed.rt_prior`, `soft` by default on diaPASEF) reads
+iRT before the calibration, so on a placeholder library the seed predicts DeepLC's iRT for its
+own rows alone (docs/07, "Retention-time prior"); the deferral and the library stay as they
+are. The same holds for a library built with `build-library` under the default and passed as
+`--lib-precursors`: it carries DeepLC's iRT, which the prior reads directly.
 Measured on the fixture with DeepLC 4.5.0 on CPU and the native fragment
 model: every output from the multi-head library on is byte-identical to a default run's,
 including `psms_scored.parquet` and `peptides.tsv`; only the library table and the seed's
@@ -588,13 +593,17 @@ probe m/z.
 
 A task's local index holds 14 bytes per posting of its sub-range plus 4 bytes per bin
 between its first and last occupied bin, which is less than the 8 bytes per bin of
-the `WindowNarrow` it replaces. Extract then builds the global index only when a path
+the `WindowNarrow` it replaces. Without a per-peak claim it is built without the
+predicted intensities (`LocalIndex::build(.., with_intensity = false)`, 10 bytes per
+posting; the probe then reports 0.0, which nothing reads), and the tasks of windows
+that select the same candidate range share one index. Extract then builds the global index only when a path
 needs arbitrary candidate windows (the two-pass arbitration, `emit_demix_features`),
 so the default run skips the global build and its 14 bytes per library fragment
 (about 1.9 GB on the HYE library, 34 GB on a monolithic 203M-precursor library).
-Extract logs `extract: task-local fragment indexes` with the task count, the postings
-indexed across tasks (a candidate in overlapping windows is indexed once per window),
-the library's fragment count and the largest task index in bytes.
+Extract logs `extract: task-local fragment indexes` with the task count, the indexes
+built (`index_builds`, fewer than the tasks where windows share a candidate range), the
+postings indexed across those builds (a candidate in windows of different m/z ranges is
+indexed once per range), the library's fragment count and the largest index in bytes.
 
 Sharing one fill between several tasks is a different thing and was tried and
 reverted: see `docs/09_extract.md`. `bin` is clamped into range, so a stale one

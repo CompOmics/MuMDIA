@@ -124,10 +124,10 @@ native reader.
   frames and one spectrum per slot for MS2 frames.
 
 The reader settings are provisional. `tdf_im_gap_scans` 30 rests on a peak census of one run and
-the seed plateau. `tdf_min_points` 1 (2 in 0.14.0 and 0.15.1) keeps every centroid, including
-those of a single ion event, which at low load is most of the real fragment signal; it is the
-default with the support gate kept, and with `extract.gate_support_min` 0 as well it is the
-low-input opt-in (section 11, "Low input"). The valley
+the seed plateau. `tdf_min_points` defaults to `"auto"`, which chooses 1 or 2 per search (below).
+1 keeps every centroid, including those of a single ion event, which at low load is most of the
+real fragment signal; with `extract.gate_support_min` 0 as well it is the low-input opt-in
+(section 11, "Low input"). 2 was the default in 0.14.0 and 0.15.1. The valley
 fractions stay at 0 until they are measured
 as one package with the seed's count-once matching on the six-run HYE set with three `nn_torch`
 seeds: on its own, the mobility split cut the seed anchors from 5,200 to 3,331. The smoothing
@@ -137,6 +137,65 @@ the fractions are 0.
 Reader scope: timsrust 0.4.2 classifies frames by `MsMsType` only. Synchro-PASEF, midiaPASEF and
 slice-PASEF, and older TDF compression, are untested. Only Ultra 2 E. coli and HYE runs have been
 searched end to end; a timsTOF Pro run has only been converted.
+
+### Automatic centroid floor
+
+`convert.tdf_min_points = "auto"` (also written `0`) is the default since 0.16.0. It chooses the
+floor per search: 1, which keeps single ion events, on low-load runs, where they are most of the fragment
+signal, and 2, which drops them, on high-load runs, where they mostly cost memory and wall. `run`
+and `run-experiment` decide before the configuration is hashed. They decode 256 MS2 frames of
+each diaPASEF run, spread evenly over the run and centroided with the run's settings
+(`tdf::load`, a few seconds per run), and take the share of the MS2 intensity that lies in
+single ion events (centroids of one raw point). When the median of that share over the runs is
+below 0.5, the floor is 2 for every run of the search; otherwise it is 1. An experiment gets one
+floor, because the median run decides rather than any single one, so a blank or a failed
+injection does not decide for the rest. The search space decides as well: an imported library of
+more than 100 M precursors (read from its parquet footer), or a library built from the FASTA with
+`digest.enzyme = "non_specific"`, gets 2 whatever the load. That is the immunopeptidomics case:
+non-specific libraries hold 309-379 M precursors against 14.7 M for the tryptic HYE library, and
+HLA-I runs can sit on the low-load side of the intensity share. On the synthetic HLA-I pool with a
+379 M-precursor library, 2 (0.13.0) gave 1,368 peptides per run at a 195 GB peak, while 1
+(0.16.0) raised the seed PSMs from 496k to 772k, cut the confident seed anchors of one run from
+203 to 0, and was stopped at 407 GB: in such a search space single ion events add noise faster
+than signal. The resolved value is what the configuration hashes and
+the spectra reports record, so a search that resolves to 1 is the default search byte for byte.
+The log names the measure, the threshold, the search-space reason when there is one, and the
+choice, and the manifest records them with every run's load under `tdf_min_points_auto`. A
+standalone `mumdia convert` decides on its one run's load alone, since it does not see the
+library. `mumdia peak-census` reports the load (`tdf_load`) and what `"auto"` would choose for the
+file (`tdf_min_points_auto`). Without 1/K0 the key resolves to 1, which nothing reads.
+
+The measure, on two runs per set (one for the entrapment run):
+
+| set | single-ion share of MS2 intensity | single-ion share of centroids | `"auto"` |
+|---|---:|---:|---:|
+| 200 pg HeLa, timsTOF Pro | 0.83-0.89 | 0.97-0.98 | 1 |
+| its blanks | 0.84-0.85 | 0.98 | 1 |
+| 1 ng HeLa/E. coli, timsTOF Pro 2 | 0.81-0.85 | 0.95 | 1 |
+| 250 pg HYE, 5-min Ultra | 0.80-0.81 | 0.92 | 1 |
+| single-cell HeLa, three plates (13, 52 and 71 cells) | 0.72-0.81 | 0.92-0.95 | 1 |
+| ProteoBench HYE | 0.39-0.41 | 0.82 | 2 |
+| 60-min A549/K562, timsTOF Pro | 0.31-0.32 | 0.79-0.81 | 2 |
+| E. coli entrapment, 15-min Ultra 2 | 0.35 | 0.79 | 2 |
+| 50 ng HYE, 5-min Ultra 2 | 0.24 | 0.73-0.74 | 2 |
+| synthetic HLA-I pool, 90-min Ultra (379 M-precursor library) | 0.15-0.16 | 0.73 | 2 |
+| HLA-I of A375, timsTOF SCP | 0.40 | 0.83 | 2 |
+| HLA-I of HeLa with and without Listeria, timsTOF SCP (309 M-precursor library) | 0.55-0.64 | 0.83-0.88 | 2, by the library |
+
+The intensity share separates the two groups more widely than the share of centroids, the MS2
+centroids per spectrum or the summed intensity per spectrum; the last two overlap between the
+250 pg Ultra runs and the HLA-I pool. The threshold sits closer to the bulk side because the
+two errors do not cost the same: 2 on a low-input run lost 18-74% of the precursors per run
+(section 11, "Low input"), 1 on a bulk run costs memory and wall. The single-cell plates resolve
+to 1, so `"auto"` does not address their memory.
+
+Measured against 1 everywhere (the 0.16.0 release candidates), fleet, precursors per run at
+`run_psm_q` 1%: the sets that resolve to 1 (200 pg, 1 ng, 250 pg, 13 single cells) are the same
+search, byte for byte where the two arms ran on the same CPU model. On the sets that resolve to 2:
+means of three NN seeds, ProteoBench HYE 98,462 against 95,167 (-3.3%, process-tree peak 78
+against 52 GB), 50 ng Ultra 2 45,597 against 44,936 (-1.4%, 238 against 187 GB), E. coli
+entrapment 16,303 against 16,335 real precursors at an FDP of 0.39-0.41% against 0.37-0.40%.
+Open: the HLA-I sets end to end, and a second entrapment acquisition.
 
 ### Artifacts and provenance
 
@@ -248,9 +307,23 @@ seed); the table is in docs/08 section 7. `anchors` with 1.0 restores the previo
 rt-im-train fills the existing `im_pred_cal`, `im_lo` and `im_hi` columns of `run_windows`
 (still v1) and writes the `im_*` block and `w_im_sizing` of `cal.json`, both only on a run
 whose seed carries `observed_im`. Extraction reads the IM windows for its
-1/K0 gate and its `im_pred_cal` column (section 5). The IM anchors stay at the seed's confident
-cut (`search_seed.fdr_seed`) when `anchor_q_ladder` relaxes the RT anchors' cut. There is no
-refit of the calibration on identifications.
+1/K0 gate and its `im_pred_cal` column (section 5).
+
+Relaxed and recalibrated anchors (0.16.0, both default on, measurement pending). The seed's q
+is `(decoys + 1) / targets`, so one extra high-scoring decoy can leave a hard run with no
+target at the seed's cut: on an HLA-I run with a 379 M-precursor library the targets at seed
+q 1% went from 203 to 0 for one decoy, with 204 at 2%. The RT anchors relax through
+`anchor_q_ladder`; under `rt_im_train.relax_im_mass_anchors` the IM anchors and the seed's
+fragment mass calibrants now follow that relaxed cut instead of staying at
+`search_seed.fdr_seed`, where that run had kept no 1/K0 window and an uncalibrated 0 ppm,
+20 ppm mass calibration (docs/08 section 4j). On a run that took the bootstrap pass,
+`rt_im_train.bootstrap_im_mass_anchors` (opt-in) refits the final pass's ion-mobility calibration and
+window, and the fragment mass calibration extract and retrace use, on the bootstrap search's
+PSMs at 1% (`rt_bootstrap/recal_psms.parquet` with its `masscal.json`; observed 1/K0 = the
+extraction's `apex_im`), with the 1/K0 window floored at the bootstrap pass's own (docs/08
+section 4k). The per-run RT LOESS keeps the seed anchors. A seed that reaches its cut, and a
+run that takes no bootstrap pass, keep the seed's calibrations; without 1/K0 both keys do
+nothing.
 
 ## 5. Extraction and features
 
@@ -978,7 +1051,7 @@ whole-gradient search; `"refuse"` stops a cell without RT anchors at `rt-im-trai
 
 ### The diaPASEF default
 
-On spectra that carry per-peak 1/K0 the default is five settings together. A search without
+On spectra that carry per-peak 1/K0 the default is six settings together. A search without
 1/K0 does not read them or resolves them as before, so every 3D artifact, report and config
 hash is unchanged:
 
@@ -991,7 +1064,21 @@ hash is unchanged:
 - `convert.tdf_ms1_denoise` false: the reader keeps every MS1 point (section 16, "MS1 noise");
 - `extract.prec_tol_ppm` unset is 10 ppm (3 without 1/K0). `run` and `run-experiment` resolve
   it before hashing when every input is a diaPASEF `.d`, so the manifest records 10; an
-  explicit value always wins.
+  explicit value always wins;
+- `search_seed.rt_prior` unset (`auto`) is `soft`: the seed re-ranks its PSMs by their distance
+  from a self-calibrated iRT-to-RT curve before anything reads its q (docs/07, "Retention-time
+  prior"). Resolved before hashing on the same predicate as `extract.prec_tol_ppm`, and `off`
+  (absent from the canonical configuration) for every other search; an explicit `off` is kept.
+  On a FASTA library whose iRT is the deferred placeholder, the seed predicts DeepLC's iRT for
+  its own rows (tens of thousands of peptidoforms) rather than the library.
+
+The sixth was measured on top of the other five, `off` against `soft`, precursors per run at
+`run_psm_q` 1%: 200 pg +7.1%, 250 pg Ultra +3.9%, 1 ng +3.2% (three NN seeds each),
+ProteoBench HYE +2.1% (two seeds), 13 single cells +2.6% (one seed), the decoy fraction at
+0.98-1.00%, 0 identifications in the blanks, the largest process lower or equal on every set,
+and the foreign-species share 0.21% -> 0.25% at 200 pg. A 5-minute Astral run without 1/K0
+was neutral (-0.1%, one seed), so it stays off there. These arms predate the seed-row
+prediction. E. coli entrapment (FASTA library, three NN seeds, DeepLC base-model iRT in place of the deferred placeholder): 16,335 -> 16,936 real precursors (+3.7%) at an FDP of 0.37-0.40% -> 0.41-0.49% at a reported 1%, decoy fraction 0.99% in both; about 2.5% of the added precursors are false by that estimate.
 
 The last two were measured together, not apart. Arms: B0 is 0.15.1, B2 the first two settings,
 SPG0 B2 with the second pass ungated, SDM SPG0 with the noise filter off and 10 ppm (the

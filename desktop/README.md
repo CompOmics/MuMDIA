@@ -346,7 +346,7 @@ installation passes the property, then installs the components from an elevated 
 deployment tool running as SYSTEM:
 
 ```powershell
-msiexec /i MuMDIA_0.15.1_x64_en-US.msi COMPONENTS_SCOPE=machine /qn
+msiexec /i MuMDIA_0.16.0_x64_en-US.msi COMPONENTS_SCOPE=machine /qn
 $p = Start-Process "C:\Program Files\MuMDIA\mumdia-console.exe" `
        -ArgumentList "--install-components", "primary,thermo" -Wait -PassThru
 $p.ExitCode   # 0 done, 1 failed, 2 bad arguments, 3 not run as administrator
@@ -1143,7 +1143,7 @@ caches are or how much of the computer a search may take (`LOCAL_SETTINGS` in `a
 `rescore.features_file`, the two cache locations
 (`predict_frag.library_cache`, `rt_im_train.deeplc_projection_cache`), the parallelism and
 memory limits (`convert.parallel_conversions`, `extract.windows_in_flight`,
-`extract.max_footprint_gib`, `features.chrom_loaders`, `rescore.max_feature_matrix_gib`,
+`extract.max_footprint_gib`, `extract.hit_budget_gib`, `extract.memory_budget_gib`, `features.chrom_loaders`, `rescore.max_feature_matrix_gib`,
 `rt_im_train.deeplc_predict_shards`, `experiment.parallel_runs`,
 `experiment.overlap_front_threads`) and `experiment.conditions` (conditions by run name).
 
@@ -1170,7 +1170,7 @@ receiver's memory may not hold.
   "format": "mumdia-desktop-settings",
   "version": 1,
   "name": "Phospho",
-  "created_by": "MuMDIA 0.15.1",
+  "created_by": "MuMDIA 0.16.0",
   "created": "2026-11-12T09:30:00Z",
   "settings": {
     "engine": {

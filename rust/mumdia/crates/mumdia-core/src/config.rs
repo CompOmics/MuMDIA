@@ -443,11 +443,12 @@ pub struct ConvertConfig {
     #[serde(skip_serializing_if = "is_default_tdf_im_gap_scans")]
     pub tdf_im_gap_scans: u32,
     /// Native diaPASEF reader: a centroid built from fewer raw TOF x scan points than this
-    /// is dropped. Default 1 (2 in 0.14.0 and 0.15.1): every centroid, including those of a
-    /// single ion event, which at low load is most of the real fragment signal.
+    /// is dropped. Default `"auto"` (below): 1 or 2 per search. 1 keeps every centroid,
+    /// including those of a single ion event, which at low load is most of the real fragment
+    /// signal (the default of the 0.16.0 release candidates; 2 in 0.14.0 and 0.15.1).
     ///
-    /// The default keeps the support gate (`extract.gate_support_min` 0.845 on 1/K0 spectra).
-    /// Measured against 2 with the gate kept, three NN seeds, precursors per run at
+    /// With the support gate kept (`extract.gate_support_min` 0.845 on 1/K0 spectra),
+    /// 1 measured against 2, three NN seeds, precursors per run at
     /// `run_psm_q` 1%: 200 pg HeLa 1,847 -> 5,418, 250 pg 5-min Ultra 4,775 -> 8,828, 1 ng
     /// 7,154 -> 16,279, ProteoBench HYE 90,702 -> 91,826; E. coli entrapment 16,139 -> 16,333
     /// real precursors at an FDP of 0.43-0.47% against 0.41-0.42%; process-tree peaks within
@@ -463,7 +464,22 @@ pub struct ConvertConfig {
     /// Ultra set only (1.17% -> 1.40%) and fell elsewhere. The earlier -17% for 1 (docs/35
     /// section 12) was measured under the 0.845 support gate and without the recipe's presence
     /// rule.
-    #[serde(skip_serializing_if = "is_default_tdf_min_points")]
+    ///
+    /// `"auto"` (the default, also written `0`) chooses 1 or 2 per
+    /// search from the MS2 load of its runs ([`TDF_MIN_POINTS_AUTO`]): `run` and
+    /// `run-experiment` decode a sample of each diaPASEF run's MS2 frames before the
+    /// configuration is hashed and keep single ion events (1) on low-load runs, where they are
+    /// most of the fragment signal, and drop them (2) on high-load runs, where they cost
+    /// memory and wall for few identifications, and in a search space of more than 100 M
+    /// library precursors or a non-specific digest (immunopeptidomics), where they cost the
+    /// seed its anchors. One value for every run of an experiment;
+    /// the measure, threshold and choice are logged and recorded in the manifest
+    /// (`tdf_min_points_auto`), and the resolved value is what the configuration hashes and
+    /// the spectra reports record (docs/35_diapasef.md, "Automatic centroid floor").
+    #[serde(
+        deserialize_with = "de_tdf_min_points",
+        skip_serializing_if = "is_default_tdf_min_points"
+    )]
     pub tdf_min_points: u32,
     /// Native diaPASEF reader: split each m/z x mobility cluster at the valleys of its
     /// m/z profile. A local minimum of the smoothed profile is a cut when it is below this
@@ -546,7 +562,7 @@ impl Default for ConvertConfig {
             parallel_conversions: 4,
             tdf_mz_ppm: 10.0,
             tdf_im_gap_scans: 30,
-            tdf_min_points: 1,
+            tdf_min_points: 0, // TDF_MIN_POINTS_AUTO; a literal for the config reference
             tdf_mz_valley: 0.0,
             tdf_mz_smooth_ppm: 8.0,
             tdf_im_valley: 0.0,
@@ -682,8 +698,35 @@ fn is_default_tdf_mz_ppm(v: &f64) -> bool {
 fn is_default_tdf_im_gap_scans(v: &u32) -> bool {
     *v == ConvertConfig::default().tdf_im_gap_scans
 }
+// The default is `"auto"`, which a search resolves before hashing; resolved to 1 it hashes as
+// 1 did when 1 was the default, so a search that keeps single ion events keeps its hash.
 fn is_default_tdf_min_points(v: &u32) -> bool {
-    *v == ConvertConfig::default().tdf_min_points
+    *v == TDF_MIN_POINTS_AUTO || *v == 1
+}
+
+/// `convert.tdf_min_points = "auto"`, as stored: chosen per search from the MS2 load of its
+/// runs (`mumdia::stages::convert::resolve_tdf_min_points`).
+pub const TDF_MIN_POINTS_AUTO: u32 = 0;
+
+/// `convert.tdf_min_points`: a number of raw points, or `"auto"`, which is stored as `0`
+/// (as `extract.apex_count_window` is, so the canonical configuration stays numeric).
+fn de_tdf_min_points<'de, D>(d: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Points {
+        N(u32),
+        Word(String),
+    }
+    match Points::deserialize(d)? {
+        Points::N(n) => Ok(n),
+        Points::Word(w) if w.trim().eq_ignore_ascii_case("auto") => Ok(TDF_MIN_POINTS_AUTO),
+        Points::Word(w) => Err(serde::de::Error::custom(format!(
+            "convert.tdf_min_points must be a number of raw points or \"auto\" (got \"{w}\")"
+        ))),
+    }
 }
 fn is_default_tdf_mz_valley(v: &f64) -> bool {
     *v == ConvertConfig::default().tdf_mz_valley
@@ -1489,7 +1532,116 @@ pub struct SearchSeedConfig {
     /// Omitted from the canonical configuration at its default.
     #[serde(skip_serializing_if = "is_default_widen_tol_factor")]
     pub widen_tol_factor: f64,
+    /// Retention-time prior on the seed's ranking (docs/07_search_seed.md, "Retention-time
+    /// prior"). After the search, fit a robust LOESS of observed RT on the library's
+    /// predicted iRT over the `rt_prior_n_start` best-scoring rows (labels unseen), with `s`
+    /// the median absolute residual of the fit rows. `soft`: subtract
+    /// `rt_prior_lambda x sd x max(0, |residual| / s - rt_prior_c)` from every PSM's score,
+    /// `sd` being 1.4826 x the MAD of the decoys' scores, and recompute q; the written
+    /// `score` is the penalised one. `filter`: take the PSMs with `|residual| > rt_prior_k x
+    /// s` out of the q pool (`spectrum_q` 1) and recompute q over the rest. Both refit on the
+    /// targets at `rt_prior_q_fit` up to `rt_prior_max_iter` times while the count at
+    /// `fdr_seed` rises, and keep the plain ranking when the prior ends below it. Every
+    /// reader of the seed's `score` and `spectrum_q` (mass calibration, 1/K0 and RT anchors,
+    /// the tolerance retry's decision) then sees the prior. On a library whose iRT is the native model's or the
+    /// deferred placeholder, DeepLC (`predict_frag.deeplc_python`) predicts the seed rows'
+    /// iRT for the fit; without it an explicit prior is an error and `auto` a no-op. A no-op
+    /// with a warning when the fit is degenerate. Refused with
+    /// `groups.window_groups > 1`. Default `auto`: `run` and `run-experiment` resolve it
+    /// before hashing to `soft` when every input is a diaPASEF `.d` (and the run is not
+    /// grouped) and to `off` otherwise ([`Config::resolve_seed_rt_prior`]); a standalone
+    /// `search-seed` reads `auto` as `off`. An explicit `off` is kept on diaPASEF. Part of
+    /// the diaPASEF default (docs/35_diapasef.md section 11). Omitted from the canonical
+    /// configuration when `off` or `auto`, like the five keys below at their defaults, so a
+    /// search without 1/K0 hashes as before.
+    #[serde(skip_serializing_if = "SeedRtPrior::is_off")]
+    pub rt_prior: SeedRtPrior,
+    /// `filter`: the window half-width in median absolute residuals (> 0).
+    #[serde(skip_serializing_if = "is_default_rt_prior_k")]
+    pub rt_prior_k: f64,
+    /// `soft`: the penalty per median absolute residual beyond `rt_prior_c`, in robust
+    /// standard deviations of the decoy scores (>= 0).
+    #[serde(skip_serializing_if = "is_default_rt_prior_lambda")]
+    pub rt_prior_lambda: f64,
+    /// `soft`: residuals up to this many median absolute residuals carry no penalty (>= 0).
+    #[serde(skip_serializing_if = "is_default_rt_prior_c")]
+    pub rt_prior_c: f64,
+    /// Rows of the first, label-blind fit, and the fewest targets a refit needs (>= 10).
+    #[serde(skip_serializing_if = "is_default_rt_prior_n_start")]
+    pub rt_prior_n_start: usize,
+    /// The q at which targets enter a refit, in (0, 1].
+    #[serde(skip_serializing_if = "is_default_rt_prior_q_fit")]
+    pub rt_prior_q_fit: f64,
+    /// Refits after the label-blind fit (0 = that fit only).
+    #[serde(skip_serializing_if = "is_default_rt_prior_max_iter")]
+    pub rt_prior_max_iter: usize,
+    /// `rt_prior` was `auto` and resolved to `soft` ([`Config::resolve_seed_rt_prior`]),
+    /// not set: where the seed rows' iRT cannot be predicted (below) the prior then stands
+    /// down with a warning instead of failing. Never read from a configuration file.
+    #[serde(skip)]
+    pub rt_prior_from_default: bool,
+    /// The DeepLC interpreter and worker directory (`predict_frag.deeplc_python`,
+    /// `predict_frag.sidecar_script_dir`) with which the prior predicts the iRT of the seed's
+    /// rows when the library's iRT is the native model's or the placeholder of a deferred
+    /// DeepLC pass. Set by [`Config::resolve_seed_rt_prior`]. Never read from a
+    /// configuration file.
+    #[serde(skip)]
+    pub rt_prior_deeplc: Option<(String, String)>,
 }
+
+/// `search_seed.rt_prior`: what the seed does with retention time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedRtPrior {
+    /// `soft` on diaPASEF input, `off` otherwise ([`Config::resolve_seed_rt_prior`]).
+    #[default]
+    Auto,
+    /// The seed never reads retention time (the behaviour before the key existed).
+    Off,
+    /// A score penalty that grows with the distance from a self-calibrated iRT-to-RT curve.
+    Soft,
+    /// PSMs far off that curve leave the q pool.
+    Filter,
+}
+
+impl SeedRtPrior {
+    /// `off`, or `auto` left unresolved (a standalone stage), which reads as `off`.
+    pub fn is_off(&self) -> bool {
+        matches!(self, SeedRtPrior::Off | SeedRtPrior::Auto)
+    }
+}
+
+const DEFAULT_RT_PRIOR_K: f64 = 4.0;
+const DEFAULT_RT_PRIOR_LAMBDA: f64 = 0.5;
+const DEFAULT_RT_PRIOR_C: f64 = 2.0;
+const DEFAULT_RT_PRIOR_N_START: usize = 30;
+const DEFAULT_RT_PRIOR_Q_FIT: f64 = 0.02;
+const DEFAULT_RT_PRIOR_MAX_ITER: usize = 3;
+
+fn is_default_rt_prior_k(v: &f64) -> bool {
+    *v == DEFAULT_RT_PRIOR_K
+}
+
+fn is_default_rt_prior_lambda(v: &f64) -> bool {
+    *v == DEFAULT_RT_PRIOR_LAMBDA
+}
+
+fn is_default_rt_prior_c(v: &f64) -> bool {
+    *v == DEFAULT_RT_PRIOR_C
+}
+
+fn is_default_rt_prior_n_start(v: &usize) -> bool {
+    *v == DEFAULT_RT_PRIOR_N_START
+}
+
+fn is_default_rt_prior_q_fit(v: &f64) -> bool {
+    *v == DEFAULT_RT_PRIOR_Q_FIT
+}
+
+fn is_default_rt_prior_max_iter(v: &usize) -> bool {
+    *v == DEFAULT_RT_PRIOR_MAX_ITER
+}
+
 impl Default for SearchSeedConfig {
     fn default() -> Self {
         Self {
@@ -1506,6 +1658,15 @@ impl Default for SearchSeedConfig {
             frag_tol_mad_k: 0.0,
             widen_tol_below: DEFAULT_WIDEN_TOL_BELOW,
             widen_tol_factor: DEFAULT_WIDEN_TOL_FACTOR,
+            rt_prior: SeedRtPrior::Auto,
+            rt_prior_k: DEFAULT_RT_PRIOR_K,
+            rt_prior_lambda: DEFAULT_RT_PRIOR_LAMBDA,
+            rt_prior_c: DEFAULT_RT_PRIOR_C,
+            rt_prior_n_start: DEFAULT_RT_PRIOR_N_START,
+            rt_prior_q_fit: DEFAULT_RT_PRIOR_Q_FIT,
+            rt_prior_max_iter: DEFAULT_RT_PRIOR_MAX_ITER,
+            rt_prior_from_default: false,
+            rt_prior_deeplc: None,
         }
     }
 }
@@ -1880,6 +2041,38 @@ pub struct RtImTrainConfig {
     /// Omitted from the canonical configuration at its default.
     #[serde(skip_serializing_if = "is_default_multihead_search_below")]
     pub multihead_search_below: usize,
+    /// On spectra with 1/K0: when the seed search is short of anchors and the retention-time
+    /// anchor cut is relaxed through `anchor_q_ladder` (fewer than
+    /// `min_seed_for_calibration` distinct target base peptides at `q_train`, enough at a
+    /// relaxed rung), the ion-mobility anchors and the seed's fragment mass calibrants follow
+    /// the same relaxed cut, instead of staying at `search_seed.fdr_seed`. A seed still short
+    /// at the last rung keeps the seed's cut for both. One extra high-scoring decoy can
+    /// move a hard run's seed q floor past 1% and leave it with no target at the seed cut, so
+    /// the retention time is calibrated at the relaxed cut while ion mobility stays
+    /// uncalibrated (no 1/K0 window) and the mass calibration keeps 0 ppm and the search
+    /// tolerance. A seed that reaches the cut is unchanged, and so is every run without 1/K0.
+    /// Default on (0.16.0, measurement pending; docs/08_rt_im_train.md section 4j). Omitted
+    /// from the canonical configuration at its default.
+    #[serde(skip_serializing_if = "is_true")]
+    pub relax_im_mass_anchors: bool,
+    /// On spectra with 1/K0, on a run that took the bootstrap pass (`multihead_anchors`):
+    /// the final pass takes its ion-mobility calibration and 1/K0 window (anchors and the
+    /// `seed_decoy_corrected` sizing) and its fragment mass calibration from the bootstrap
+    /// search's PSMs at `q_train` (1%), not from the seed. The bootstrap pass writes them in
+    /// the seed's column shape (`rt_bootstrap/recal_psms.parquet`, observed 1/K0 = the
+    /// extraction's `apex_im`) with a `masscal.json` fitted on the fragment deviations at
+    /// each confident target's apex scan, as the seed fits its own. The 1/K0 window is never
+    /// narrower than the bootstrap pass's calibrated one, which bounded what that pass could
+    /// observe. The retention-time LOESS keeps the seed anchors. Only the bootstrap pass of
+    /// the same invocation counts: a recalibration an earlier invocation left in the
+    /// directory is cleared and never read. Fewer than `min_seed_for_calibration` confident
+    /// targets with a 1/K0, an unreadable table or mass calibration, or any other failure,
+    /// keeps the seed's calibrations with a warning. Opt-in, default off (0.16.0): it fires on
+    /// every run that takes the bootstrap pass, including well-anchored bulk runs, where it
+    /// cost real entrapment precursors (docs/08_rt_im_train.md section 4k). Omitted from the
+    /// canonical configuration at its default.
+    #[serde(skip_serializing_if = "is_false")]
+    pub bootstrap_im_mass_anchors: bool,
     /// DeepLC fine-tune training epochs (passed to `deeplc_finetune.py --epochs`).
     /// Early stopping with `finetune_patience` usually halts before this cap, so it
     /// is an upper bound rather than a fixed count. Only used when `finetune_deeplc`.
@@ -2143,6 +2336,12 @@ impl RtImTrainConfig {
             .then_some(self.im_window_sizing_q)
     }
 
+    /// What search-seed needs to relax its mass calibrants with the retention-time anchor
+    /// cut (`relax_im_mass_anchors`): this configuration when the key is on, `None` when off.
+    pub fn seed_anchor_ladder(&self) -> Option<&RtImTrainConfig> {
+        self.relax_im_mass_anchors.then_some(self)
+    }
+
     /// How many LC-setup heads this run should calibrate over: 0 when it should not.
     ///
     /// The single place that turns the configured value into a decision, so the two
@@ -2217,6 +2416,8 @@ impl Default for RtImTrainConfig {
             multihead_calibration: None,
             multihead_anchors: MultiheadAnchors::Auto,
             multihead_search_below: 2500,
+            relax_im_mass_anchors: true,
+            bootstrap_im_mass_anchors: false,
             finetune_epochs: 25,   // deeplc_finetune.py default
             finetune_patience: 10, // deeplc_finetune.py default
             finetune_batch: 0,     // 0 = auto-scale to seed size
@@ -2288,6 +2489,34 @@ pub struct ExtractConfig {
     /// changes whether the stage runs, not what it computes.
     #[serde(skip_serializing)]
     pub max_footprint_gib: Option<f64>,
+    /// Bound the fragment-peak matches the streamed extraction holds at once to about this
+    /// many GiB (docs/09_extract.md, "Bounded hit memory"). When a batch of
+    /// `windows_in_flight` is estimated (as for `max_footprint_gib`) to hold more, its
+    /// candidate sub-ranges are cut into smaller pieces and probed in waves that fit the
+    /// budget, each finished before the next starts. Every table is the same byte for byte at
+    /// any budget: the candidates are written in the same batches, so only the memory and
+    /// the wall clock change. Unset (the default) or `0`: no bound of its own, only the one
+    /// `memory_budget_gib` derives. Under `groups.parallel` each band in flight gets its
+    /// share. The floor is one candidate per piece, and under a per-peak `peak_claim`
+    /// (`winner_predicted_intensity`, `proportional`) one window, which is not cut. Not part
+    /// of the canonical configuration.
+    #[serde(skip_serializing)]
+    pub hit_budget_gib: Option<f64>,
+    /// Bound the whole extraction's resident memory, not only its hit store, to this many
+    /// GiB (docs/09_extract.md, "Memory budget"). Once the library, the spectra and the RT
+    /// windows are loaded their bytes are known, and the rest of the budget becomes the hit
+    /// budget (`hit_budget_gib`, the smaller of the two when both are set), read against
+    /// twice the estimated matches until a batch has measured how far the estimate reads
+    /// low. The footprint guard then compares the corrected estimate (what is loaded plus
+    /// the bounded hit store) with the budget. Every table is the same byte for byte: only
+    /// the memory and the wall clock change. The budget is the process's extractions
+    /// together: each takes its share of the run-experiment chains and the `groups.parallel`
+    /// bands in flight. `"auto"`: 0.7 of the memory the process can count on (what it holds
+    /// plus what the system or its cgroup still has). A corrected estimate past an `auto`
+    /// budget is a warning, past a number a refusal. Unset (the default) or `0`: off, as
+    /// before. Not part of the canonical configuration.
+    #[serde(skip_serializing)]
+    pub memory_budget_gib: MemoryBudget,
     /// Scanning-quadrupole spectra: decide for every library fragment of an accepted
     /// candidate whether its signal belongs to the candidate's precursor (`stages::q1frag`,
     /// psms_extracted v6). For each fragment the matched intensity is read in every Q1 step
@@ -2878,6 +3107,8 @@ impl Default for ExtractConfig {
         Self {
             windows_in_flight: None,
             max_footprint_gib: None,
+            hit_budget_gib: None,
+            memory_budget_gib: MemoryBudget::Off,
             q1_fragments: ZtSwitch::Auto,
             q1_traces: ZtSwitch::Auto,
             q1_model: None,
@@ -3650,6 +3881,67 @@ impl QuantResolved {
             "quant.{} = {} in place of the default {}: {}",
             self.key, self.value, self.default, self.reason
         )
+    }
+}
+
+/// `extract.memory_budget_gib`: unset or `0` (off), a number of GiB, or `"auto"`. See
+/// [`ExtractConfig::memory_budget_gib`].
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum MemoryBudget {
+    /// No budget (unset or `0`, the default): extract plans its batches as before.
+    #[default]
+    Off,
+    /// This process's share of the memory it can count on (`"auto"`).
+    Auto,
+    /// A budget of this many GiB.
+    Gib(f64),
+}
+
+impl Serialize for MemoryBudget {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => s.serialize_f64(0.0),
+            Self::Auto => s.serialize_str("auto"),
+            Self::Gib(v) => s.serialize_f64(*v),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MemoryBudget {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = MemoryBudget;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a number of GiB >= 0 or \"auto\"")
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(E::invalid_value(serde::de::Unexpected::Float(v), &self));
+                }
+                Ok(if v == 0.0 {
+                    MemoryBudget::Off
+                } else {
+                    MemoryBudget::Gib(v)
+                })
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                self.visit_f64(v as f64)
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                self.visit_f64(v as f64)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MemoryBudget::Off)
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v {
+                    "auto" => Ok(MemoryBudget::Auto),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)),
+                }
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
@@ -4593,7 +4885,9 @@ pub struct ExperimentConfig {
     /// smaller. When the first run adapts the library with a search of itself
     /// (`rt_im_train.multihead_anchors`, the bootstrap pass), only that adaptation runs
     /// alone: its peak sizes the chains, and the first run's own chain then runs among
-    /// them. The peak counts this process only, not its child processes, so chains that
+    /// them. That search does not retrace, so under `retrace.enabled`, when the plan
+    /// sized on it would not fit chains of twice its peak, one whole chain also runs alone
+    /// and the smaller of the two plans is kept. The peak counts this process only, not its child processes, so chains that
     /// each run their own DeepLC adaptation (`rt_library_scope = per_run`) run one at a
     /// time under `"auto"`; give a number to run such chains concurrently. Elsewhere (any
     /// platform but Linux) there is no memory reading, so `"auto"` runs the chains one at a
@@ -5449,6 +5743,31 @@ impl Config {
     pub fn resolve_prec_tol_ppm(&mut self, all_im: bool) {
         if all_im && self.extract.prec_tol_ppm.is_none() {
             self.extract.prec_tol_ppm = Some(PREC_TOL_PPM_IM);
+        }
+    }
+
+    /// `search_seed.rt_prior = auto` becomes `soft` when every input carries per-peak 1/K0
+    /// (`all_im`) and the run is not grouped (the prior is refused there), `off` otherwise.
+    /// `off` is left out of the canonical configuration, so a search without 1/K0 hashes as
+    /// before; an explicit value is kept. An active prior is also handed the DeepLC
+    /// interpreter, which it needs on a library whose iRT is a placeholder; call this after
+    /// the interpreters are resolved.
+    pub fn resolve_seed_rt_prior(&mut self, all_im: bool) {
+        let s = &mut self.search_seed;
+        if s.rt_prior == SeedRtPrior::Auto {
+            s.rt_prior_from_default = all_im && self.groups.window_groups <= 1;
+            s.rt_prior = if s.rt_prior_from_default {
+                SeedRtPrior::Soft
+            } else {
+                SeedRtPrior::Off
+            };
+        }
+        if !s.rt_prior.is_off() {
+            let pf = &self.predict_frag;
+            s.rt_prior_deeplc = pf
+                .deeplc_python
+                .clone()
+                .map(|py| (py, pf.sidecar_script_dir.clone()));
         }
     }
 
@@ -6441,6 +6760,45 @@ impl Config {
                 self.search_seed.widen_tol_factor
             )));
         }
+        let s = &self.search_seed;
+        if !(s.rt_prior_k.is_finite() && s.rt_prior_k > 0.0) {
+            return Err(Invalid(format!(
+                "search_seed.rt_prior_k must be finite and > 0 (got {})",
+                s.rt_prior_k
+            )));
+        }
+        for (key, v) in [
+            ("rt_prior_lambda", s.rt_prior_lambda),
+            ("rt_prior_c", s.rt_prior_c),
+        ] {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(Invalid(format!(
+                    "search_seed.{key} must be finite and >= 0 (got {v})"
+                )));
+            }
+        }
+        if s.rt_prior_n_start < 10 {
+            return Err(Invalid(format!(
+                "search_seed.rt_prior_n_start must be at least 10 (got {})",
+                s.rt_prior_n_start
+            )));
+        }
+        if !(s.rt_prior_q_fit > 0.0 && s.rt_prior_q_fit <= 1.0) {
+            return Err(Invalid(format!(
+                "search_seed.rt_prior_q_fit must be in (0, 1] (got {})",
+                s.rt_prior_q_fit
+            )));
+        }
+        // seed-pool re-estimates every band's q over the union, so a band-local prior would
+        // be thrown away there.
+        if !s.rt_prior.is_off() && self.groups.window_groups > 1 {
+            return Err(Invalid(
+                "search_seed.rt_prior is not supported with groups.window_groups > 1: \
+                 seed-pool re-estimates the bands' q over their union. Use window_groups = 1 \
+                 or rt_prior = off."
+                    .into(),
+            ));
+        }
         if !(self.rescore.shadow_im_tolerance.is_finite()
             && self.rescore.shadow_im_tolerance >= 0.0)
         {
@@ -6526,6 +6884,10 @@ impl Config {
             (
                 "extract.max_footprint_gib",
                 self.extract.max_footprint_gib.unwrap_or(0.0),
+            ),
+            (
+                "extract.hit_budget_gib",
+                self.extract.hit_budget_gib.unwrap_or(0.0),
             ),
             ("rescore.train_neg_ratio", self.rescore.train_neg_ratio),
             ("rescore.train_subsample", self.rescore.train_subsample),
@@ -6635,10 +6997,8 @@ impl Config {
         let cv = &self.convert;
         let frac = |v: f64| (0.0..1.0).contains(&v);
         let width = |v: f64| v.is_finite() && v >= 0.0;
-        if !(cv.tdf_mz_ppm.is_finite() && cv.tdf_mz_ppm > 0.0) || cv.tdf_min_points == 0 {
-            return Err(Invalid(
-                "convert.tdf_mz_ppm must be finite and > 0, and convert.tdf_min_points >= 1".into(),
-            ));
+        if !(cv.tdf_mz_ppm.is_finite() && cv.tdf_mz_ppm > 0.0) {
+            return Err(Invalid("convert.tdf_mz_ppm must be finite and > 0".into()));
         }
         // What each key of the ZT Scan analysis reads (`validate_ztscan`), checked again
         // once `"auto"` is resolved.
@@ -8157,6 +8517,101 @@ mod tests {
         assert!(off.canonical_json().contains(r#""widen_tol_below":0"#));
     }
 
+    /// `search_seed.rt_prior` and its keys stay out of the canonical configuration at their
+    /// defaults, enter it when set, are range-checked, and are refused on a grouped run.
+    #[test]
+    fn the_seed_rt_prior_is_auto_and_out_of_the_canonical_json_by_default() {
+        let c = Config::default();
+        assert_eq!(c.search_seed.rt_prior, SeedRtPrior::Auto);
+        // `extract` has rt_prior keys of its own; this is the seed's section.
+        let seed_keys = |c: &Config| -> Vec<String> {
+            let v: serde_json::Value = serde_json::from_str(&c.canonical_json()).unwrap();
+            v["search_seed"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with("rt_prior"))
+                .cloned()
+                .collect()
+        };
+        assert!(seed_keys(&c).is_empty());
+        let mut on = Config::default();
+        on.search_seed.rt_prior = SeedRtPrior::Soft;
+        assert!(on.validate().is_ok());
+        assert_eq!(seed_keys(&on), ["rt_prior"]);
+        assert!(on.canonical_json().contains(r#""rt_prior":"soft""#));
+        let parsed: Config =
+            serde_json::from_str(r#"{"search_seed": {"rt_prior": "filter", "rt_prior_k": 5}}"#)
+                .unwrap();
+        assert_eq!(
+            (parsed.search_seed.rt_prior, parsed.search_seed.rt_prior_k),
+            (SeedRtPrior::Filter, 5.0)
+        );
+        let bad: [fn(&mut SearchSeedConfig); 5] = [
+            |s| s.rt_prior_k = 0.0,
+            |s| s.rt_prior_lambda = -1.0,
+            |s| s.rt_prior_c = f64::NAN,
+            |s| s.rt_prior_n_start = 5,
+            |s| s.rt_prior_q_fit = 0.0,
+        ];
+        for f in bad {
+            let mut c = Config::default();
+            f(&mut c.search_seed);
+            assert!(c.validate().is_err());
+        }
+        on.groups.window_groups = 4;
+        assert!(on.validate().is_err());
+        // `auto` and `off` validate on a grouped run.
+        let mut grouped = Config::default();
+        grouped.groups.window_groups = 4;
+        assert!(grouped.validate().is_ok());
+        grouped.search_seed.rt_prior = SeedRtPrior::Off;
+        assert!(grouped.validate().is_ok());
+    }
+
+    /// `run` / `run-experiment`: `auto` resolves to `soft` before hashing when every input
+    /// carries 1/K0 and to `off` (absent, the hash unchanged) otherwise; an explicit value is
+    /// kept, and a grouped run resolves to `off` rather than to a refusal.
+    #[test]
+    fn the_seed_rt_prior_resolves_to_soft_on_diapasef_only() {
+        let c = Config::default();
+        let mut three_d = Config::default();
+        three_d.resolve_seed_rt_prior(false);
+        assert_eq!(three_d.search_seed.rt_prior, SeedRtPrior::Off);
+        assert_eq!(three_d.canonical_json(), c.canonical_json());
+        let mut im = Config::default();
+        im.predict_frag.deeplc_python = Some("py".into());
+        im.resolve_seed_rt_prior(true);
+        assert_eq!(im.search_seed.rt_prior, SeedRtPrior::Soft);
+        assert!(im.search_seed.rt_prior_from_default);
+        assert_eq!(
+            im.search_seed.rt_prior_deeplc,
+            Some(("py".to_string(), "scripts".to_string()))
+        );
+        // The interpreter is never part of the seed's canonical section.
+        assert!(!im.canonical_json().contains("rt_prior_deeplc"));
+        assert!(im.canonical_json().contains(r#""rt_prior":"soft""#));
+        assert!(im.validate().is_ok());
+        for explicit in [SeedRtPrior::Off, SeedRtPrior::Filter] {
+            let mut e = Config::default();
+            e.search_seed.rt_prior = explicit;
+            e.resolve_seed_rt_prior(true);
+            assert_eq!(e.search_seed.rt_prior, explicit);
+            assert!(!e.search_seed.rt_prior_from_default);
+        }
+        let parsed: Config =
+            serde_json::from_str(r#"{"search_seed": {"rt_prior": "off"}}"#).unwrap();
+        let mut parsed_im = parsed.clone();
+        parsed_im.resolve_seed_rt_prior(true);
+        assert_eq!(parsed_im.search_seed.rt_prior, SeedRtPrior::Off);
+        assert_eq!(parsed.canonical_json(), c.canonical_json());
+        let mut grouped = Config::default();
+        grouped.groups.window_groups = 4;
+        grouped.resolve_seed_rt_prior(true);
+        assert_eq!(grouped.search_seed.rt_prior, SeedRtPrior::Off);
+        assert!(grouped.validate().is_ok());
+    }
+
     /// `digest.cleavage_rule` belongs to `enzyme = "custom"` only, a custom rule must
     /// parse, every preset resolves to its rule, and an unset rule leaves the canonical
     /// configuration (and so every config hash and library cache key) as it was.
@@ -8803,11 +9258,41 @@ mod tests {
             r#"{"convert":{"tdf_im_valley":-0.1}}"#,
             r#"{"convert":{"tdf_mz_smooth_ppm":-1.0}}"#,
             r#"{"convert":{"tdf_mz_ppm":0.0}}"#,
-            r#"{"convert":{"tdf_min_points":0}}"#,
+            r#"{"convert":{"tdf_min_points":"two"}}"#,
         ] {
             assert!(Config::from_json(bad).is_err(), "{bad} must be refused");
         }
         assert!(Config::from_json(r#"{"convert":{"bruker_reader":"native"}}"#).is_err());
+    }
+
+    /// `convert.tdf_min_points = "auto"` is the default, stored as 0 (also accepted as
+    /// written) and left out of the canonical configuration, as 1 is; resolved to 1 it hashes as
+    /// the default, resolved to 2 as an explicit 2.
+    #[test]
+    fn tdf_min_points_auto_is_stored_as_zero_and_resolves_to_a_plain_value() {
+        assert_eq!(
+            Config::default().convert.tdf_min_points,
+            TDF_MIN_POINTS_AUTO
+        );
+        for json in [
+            r#"{"convert":{"tdf_min_points":"auto"}}"#,
+            r#"{"convert":{"tdf_min_points":" AUTO "}}"#,
+            r#"{"convert":{"tdf_min_points":0}}"#,
+        ] {
+            let c = Config::from_json(json).unwrap();
+            assert_eq!(c.convert.tdf_min_points, TDF_MIN_POINTS_AUTO, "{json}");
+            assert_eq!(
+                c.canonical_json(),
+                Config::default().canonical_json(),
+                "{json}"
+            );
+        }
+        let mut c = Config::from_json(r#"{"convert":{"tdf_min_points":"auto"}}"#).unwrap();
+        c.convert.tdf_min_points = 1;
+        assert_eq!(c.canonical_json(), Config::default().canonical_json());
+        c.convert.tdf_min_points = 2;
+        let two = Config::from_json(r#"{"convert":{"tdf_min_points":2}}"#).unwrap();
+        assert_eq!(c.canonical_json(), two.canonical_json());
     }
 
     /// `extract.ms1_calibrate` keeps `true` and `false` as they were spelled and hashed;
@@ -9046,7 +9531,44 @@ mod tests {
         assert_eq!(fp.extract.max_footprint_gib, Some(64.0));
         assert_eq!(fp.canonical_json(), canon);
         assert!(Config::from_json(r#"{"extract":{"max_footprint_gib":0}}"#).is_ok());
+        // `extract.hit_budget_gib` changes the memory and the wall clock, never a table.
+        // `extract.memory_budget_gib` likewise: off when unset, null or 0.
+        assert_eq!(d.extract.memory_budget_gib, MemoryBudget::Off);
+        for (json, want) in [
+            (
+                r#"{"extract":{"memory_budget_gib":"auto"}}"#,
+                MemoryBudget::Auto,
+            ),
+            (
+                r#"{"extract":{"memory_budget_gib":48}}"#,
+                MemoryBudget::Gib(48.0),
+            ),
+            (
+                r#"{"extract":{"memory_budget_gib":1.5}}"#,
+                MemoryBudget::Gib(1.5),
+            ),
+            (r#"{"extract":{"memory_budget_gib":0}}"#, MemoryBudget::Off),
+            (
+                r#"{"extract":{"memory_budget_gib":null}}"#,
+                MemoryBudget::Off,
+            ),
+        ] {
+            let c = Config::from_json(json).unwrap();
+            assert_eq!(c.extract.memory_budget_gib, want, "{json}");
+            assert_eq!(c.canonical_json(), canon, "{json}");
+        }
         for bad in [
+            r#"{"extract":{"memory_budget_gib":-1}}"#,
+            r#"{"extract":{"memory_budget_gib":"half"}}"#,
+        ] {
+            assert!(Config::from_json(bad).is_err(), "{bad}");
+        }
+        let hb = Config::from_json(r#"{"extract":{"hit_budget_gib":8}}"#).unwrap();
+        assert_eq!(hb.extract.hit_budget_gib, Some(8.0));
+        assert_eq!(hb.canonical_json(), canon);
+        assert!(Config::from_json(r#"{"extract":{"hit_budget_gib":0}}"#).is_ok());
+        for bad in [
+            r#"{"extract":{"hit_budget_gib":-1}}"#,
             r#"{"convert":{"isolation_half_width":0}}"#,
             r#"{"convert":{"isolation_half_width":-1.9}}"#,
             r#"{"extract":{"max_footprint_gib":-1}}"#,

@@ -10,13 +10,13 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
-use arrow::array::{Array, ArrayRef, Float32Array, Float64Array, StringArray, UInt32Array};
+use arrow::array::{Array, ArrayRef, Float32Array, Float64Array, UInt32Array};
 use arrow::record_batch::RecordBatch;
 use mumdia_core::config::{FeatureSet, FeaturesConfig, ImFeatures, Q1FragTolerances};
 use mumdia_core::constants::{ppm_diff, PROTON};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
-use mumdia_io::table::{Col, ListF32, TableFile, TableWriter};
+use mumdia_io::table::{Col, ListF32, StrBatch, TableFile, TableWriter};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{info, warn};
@@ -1450,6 +1450,32 @@ impl NameTab {
     }
 }
 
+/// One row's values as the chunk store receives them: a whole trace, or a v2 row's stored
+/// run, which [`crate::chromatograms::append_dense`] rebuilds with its `+0.0` margins
+/// straight into the store instead of through the decoder's buffer and a second copy.
+#[derive(Clone, Copy)]
+enum Trace<'a> {
+    Whole(&'a [f32]),
+    Run {
+        stored: &'a [f32],
+        offset: u32,
+        len: u32,
+    },
+}
+
+impl Trace<'_> {
+    fn append_to(self, out: &mut Vec<f32>) {
+        match self {
+            Trace::Whole(v) => out.extend_from_slice(v),
+            Trace::Run {
+                stored,
+                offset,
+                len,
+            } => crate::chromatograms::append_dense(stored, offset, len, out),
+        }
+    }
+}
+
 /// Marker for an empty trace: the row carries no RT axis at all (extract emits an empty
 /// trace, not a zero-filled one, for a predicted fragment that was never observed).
 const NO_AXIS: u32 = u32::MAX;
@@ -1564,8 +1590,8 @@ impl ChromChunk {
         frag_obs_mz: f64,
         pred_int: f32,
         rt: &[f32],
-        inten: &[f32],
-        im: Option<&[f32]>,
+        inten: Trace,
+        im: Option<Trace>,
     ) {
         let axis_id = self.axis_for(rt);
         let set = if is_ms1 {
@@ -1578,11 +1604,11 @@ impl ChromChunk {
         set.frag_obs_mz.push(frag_obs_mz);
         set.pred_int.push(pred_int);
         set.axis_id.push(axis_id);
-        set.int_vals.extend_from_slice(inten);
+        inten.append_to(&mut set.int_vals);
         if let Some(im) = im {
             // An absent fragment has an empty 1/K0 list beside its empty trace; any other is
             // parallel to the intensities, so the two share `int_off`.
-            set.im_vals.extend_from_slice(im);
+            im.append_to(&mut set.im_vals);
             set.im_vals.resize(set.int_vals.len(), 0.0);
         }
         set.int_off.push(set.int_vals.len());
@@ -1681,7 +1707,9 @@ impl ChromStream {
         if has_im {
             cols.push(layout.im_column());
         }
-        let reader = ch.batches(Some(&cols), CHROM_BATCH_ROWS)?;
+        // `frag_name` through its dictionary: a few dozen distinct names over tens of
+        // millions of rows, so a row is a key and each name is interned once per batch.
+        let reader = ch.batches_dict(Some(&cols), CHROM_BATCH_ROWS, &["frag_name"])?;
         Ok(ChromStream {
             inner: if prefetch {
                 Batches::prefetch(reader)?
@@ -1733,10 +1761,14 @@ impl ChromStream {
                 .as_any()
                 .downcast_ref::<UInt32Array>()
                 .ok_or_else(|| anyhow!("chromatograms column 'candidate_id' is not u32"))?;
-            let name = col("frag_name")?
-                .as_any()
-                .downcast_ref::<StringArray>()
+            let name_col = col("frag_name")?;
+            let name = StrBatch::of(name_col)
                 .ok_or_else(|| anyhow!("chromatograms column 'frag_name' is not utf8"))?;
+            // Dictionary key -> name id for this batch, `u32::MAX` until resolved.
+            let mut key_id: Vec<u32> = match &name {
+                StrBatch::Dict { values, .. } => vec![u32::MAX; values.len()],
+                StrBatch::Plain(_) => Vec::new(),
+            };
             let fmz = col("frag_mz")?
                 .as_any()
                 .downcast_ref::<Float64Array>()
@@ -1791,22 +1823,50 @@ impl ChromStream {
                     None => None,
                 };
                 // A v1 1/K0 list is parallel to its trace as stored; a v2 one is rebuilt with
-                // the trace, `+0.0` outside the stored run.
-                let (rt_row, int_row, im_row) = match (&trace, im_row) {
-                    (None, im_row) => (rt_row, int_row, im_row),
-                    (Some(t), None) => {
-                        let (r, i) = self.dec.row(c, rt_row, int_row, t.offset(k), t.len(k))?;
-                        (r, i, None)
-                    }
-                    (Some(t), Some(m)) => {
-                        let (r, i, m) =
-                            self.dec
-                                .row_im(c, rt_row, int_row, m, t.offset(k), t.len(k))?;
-                        (r, i, Some(m))
+                // the trace, `+0.0` outside the stored run, as `Decoder::row_im` rebuilds it.
+                let (rt_row, int_row, im_row) = match &trace {
+                    None => (rt_row, Trace::Whole(int_row), im_row.map(Trace::Whole)),
+                    Some(t) => {
+                        let (offset, len) = (t.offset(k), t.len(k));
+                        if let Some(m) = im_row {
+                            if m.len() != int_row.len() {
+                                anyhow::bail!(
+                                    "chromatogram row for candidate_id {c} stores {} mobility values beside {} intensity values",
+                                    m.len(),
+                                    int_row.len()
+                                );
+                            }
+                        }
+                        let axis = self.dec.axis(c, rt_row, int_row, offset, len)?;
+                        let run = |stored| Trace::Run {
+                            stored,
+                            offset,
+                            len,
+                        };
+                        (axis, run(int_row), im_row.map(run))
                     }
                 };
-                let nm = name.value(k);
-                let id = names.intern(nm);
+                // A NULL name reads as "", as `StringArray::value` read it.
+                let (nm, id) = match &name {
+                    StrBatch::Dict { keys, values } if !name_col.is_null(k) => {
+                        let key = keys[k] as usize;
+                        let nm = values.value(key);
+                        let id = match key_id[key] {
+                            u32::MAX => {
+                                let id = names.intern(nm);
+                                key_id[key] = id;
+                                id
+                            }
+                            id => id,
+                        };
+                        (nm, id)
+                    }
+                    StrBatch::Dict { .. } => ("", names.intern("")),
+                    StrBatch::Plain(a) => {
+                        let nm = a.value(k);
+                        (nm, names.intern(nm))
+                    }
+                };
                 chunk.push_row(
                     nm.starts_with("ms1_"),
                     id,
@@ -2854,10 +2914,21 @@ fn run_chunked(
         f64::NAN
     };
     let charge = ps.i32("charge")?;
-    let label = ps.str("label")?;
+    // The three string columns as one id per row and their distinct values (first-appearance
+    // order), read through the parquet dictionary: a `String` per distinct value instead of
+    // one per row. Each chunk rebuilds its rows' strings for the writer, as the per-row
+    // `to_vec` did.
+    let (label_id, label_val) = ps.str_interned("label")?;
     let base = ps.u32("base_peptide_id")?;
-    let pform = ps.str("peptidoform")?;
-    let protein = ps.str("protein")?;
+    let (pform_id, pform_val) = ps.str_interned("peptidoform")?;
+    let (protein_id, protein_val) = ps.str_interned("protein")?;
+    // Per distinct value: what the per-row features read off the strings.
+    let pform_len: Vec<i32> = pform_val.iter().map(|p| peptide_length(p)).collect();
+    let protein_n: Vec<usize> = protein_val
+        .iter()
+        .map(|p| p.matches(';').count() + 1)
+        .collect();
+    let seq_len = |i: usize| pform_len[pform_id[i] as usize];
     let mz = ps.f64("precursor_mz")?;
     // The optional families' psms_extracted columns, read by name in list order. The switch
     // comes from the configuration, as the schema id the orchestrator records does, so with
@@ -3052,19 +3123,15 @@ fn run_chunked(
     // does with `pform_id` -- and the two reductions become a `Vec<u32>` charge bitmask and
     // a `Vec<f64>` of sums, three allocations in total. The sums are accumulated in the same
     // row order as before, so the f64 addition order, and therefore the value, is unchanged.
-    let mut pf_ids: HashMap<&str, u32> = HashMap::with_capacity(n);
-    let mut pf_of_row: Vec<u32> = Vec::with_capacity(n);
-    for p in pform.iter().take(n) {
-        let next = pf_ids.len() as u32;
-        pf_of_row.push(*pf_ids.entry(p.as_str()).or_insert(next));
-    }
-    let n_pf = pf_ids.len();
-    drop(pf_ids);
+    // The peptidoform ids are the first-appearance ids of the interned column, which is
+    // the numbering the row-order map that built them here assigned.
+    let pf_of_row: &[u32] = &pform_id;
+    let n_pf = pform_val.len();
     let mut pf_int: Vec<f64> = vec![0.0; n_pf];
     for i in 0..n {
         pf_int[pf_of_row[i] as usize] += apex_int[i] as f64;
     }
-    let f_n_charge = charge_states_per_row(&pf_of_row, n_pf, &charge);
+    let f_n_charge = charge_states_per_row(pf_of_row, n_pf, &charge);
     let f_charge_multi: Vec<f64> = f_n_charge
         .iter()
         .map(|&c| if c >= 2.0 { 1.0 } else { 0.0 })
@@ -3074,7 +3141,7 @@ fn run_chunked(
     let f_cross_charge_int: Vec<f64> = (0..n)
         .map(|i| (1.0 + (pf_int[pf_of_row[i] as usize] - apex_int[i] as f64).max(0.0)).ln())
         .collect();
-    drop((pf_of_row, pf_int));
+    drop(pf_int);
 
     let extended = matches!(p.cfg.set, FeatureSet::Extended);
     let ext_names = extended_name_refs(im_fam);
@@ -3351,7 +3418,7 @@ fn run_chunked(
                     ev.gradient = gradient;
                     ev.precursor_mz = mz[i];
                     ev.charge = charge[i];
-                    ev.seq_len = peptide_length(&pform[i]);
+                    ev.seq_len = seq_len(i);
                     ev.n_matched = n_matched[i];
                     ev.n_predicted = n_pred[i];
                     ev.seed_score = *seed_score_map.get(&cid[i]).unwrap_or(&0.0);
@@ -3467,8 +3534,8 @@ fn run_chunked(
                         put(ix.coelution_best, ff.coelution_best);
                         put(ix.n_coelution_above, ff.n_coelution_above);
                         put(ix.charge, charge[i] as f64);
-                        put(ix.peptide_length, peptide_length(&pform[i]) as f64);
-                        put(ix.n_proteins, (protein[i].matches(';').count() + 1) as f64);
+                        put(ix.peptide_length, seq_len(i) as f64);
+                        put(ix.n_proteins, protein_n[protein_id[i] as usize] as f64);
                         put(ix.library_norm_manhattan, ff.norm_manhattan);
                         put(ix.library_rmsd, ff.rmsd);
                         put(ix.xcorr_coelution, ff.xcorr_coelution);
@@ -3557,15 +3624,26 @@ fn run_chunked(
             max_matrix_bytes = max_matrix_bytes.max(matrix_bytes);
             max_inflight_bytes = max_inflight_bytes.max(matrix_bytes + ext_bytes + in_writer);
 
+            let strings = |ids: &[u32], vals: &[String]| -> Vec<String> {
+                ids[lo..hi]
+                    .iter()
+                    .map(|&k| vals[k as usize].clone())
+                    .collect()
+            };
+            let (label, pform, protein) = (
+                strings(&label_id, &label_val),
+                strings(&pform_id, &pform_val),
+                strings(&protein_id, &protein_val),
+            );
             // PIN first: it reads the same values the columns below move into Arrow.
             if let Some(w) = pin.as_mut() {
                 w.write_chunk(
                     cols_active.len(),
                     &m,
                     &cid[lo..hi],
-                    &label[lo..hi],
-                    &pform[lo..hi],
-                    &protein[lo..hi],
+                    &label,
+                    &pform,
+                    &protein,
                     &mz[lo..hi],
                 )?;
             }
@@ -3573,35 +3651,51 @@ fn run_chunked(
             let mut cols: Vec<Col> = vec![
                 Col::U32("candidate_id".into(), cid[lo..hi].to_vec()),
                 Col::I32("peak_rank".into(), peak_rank[lo..hi].to_vec()),
-                Col::Str("label".into(), label[lo..hi].to_vec()),
+                Col::Str("label".into(), label),
                 Col::U32("base_peptide_id".into(), base[lo..hi].to_vec()),
-                Col::Str("peptidoform".into(), pform[lo..hi].to_vec()),
-                Col::Str("protein".into(), protein[lo..hi].to_vec()),
+                Col::Str("peptidoform".into(), pform),
+                Col::Str("protein".into(), protein),
                 Col::F64("apex_rt".into(), apex_rt[lo..hi].to_vec()),
                 Col::F64("elution_lo".into(), elu_lo),
                 Col::F64("elution_hi".into(), elu_hi),
                 Col::F64("precursor_mz".into(), mz[lo..hi].to_vec()),
                 Col::F64("prelim_score".into(), prelim),
             ];
-            // Moved, not copied: the matrix is dropped on the next line, and copying
-            // every column is what made the matrix exist twice at this point. A feature
-            // is stored narrowed, `v as f32`, the conversion every classifier applies when
-            // it reads the value (`feature_stored_as_f64` has the few that stay f64), so
+            // Moved, not copied: the matrix is dropped once its columns are taken, and
+            // copying every column is what made the matrix exist twice at this point. A
+            // feature is stored narrowed, `v as f32`, the conversion every classifier applies
+            // when it reads the value (`feature_stored_as_f64` has the few that stay f64), so
             // the column the writer receives is half the matrix column's bytes. The PIN
             // above was written from the f64 matrix, so its text does not change.
-            let mut sent_bytes = 0usize;
-            for (c, name) in cols_active.iter().enumerate() {
-                let v = m.take_column(c);
-                cols.push(if writes_as_f64(name) {
-                    sent_bytes += crate::memlog::bytes_of(&v);
-                    Col::F64(name.clone(), v)
-                } else {
-                    let v: Vec<f32> = v.into_iter().map(|x| x as f32).collect();
-                    sent_bytes += crate::memlog::bytes_of(&v);
-                    Col::F32(name.clone(), v)
-                });
-            }
+            //
+            // The columns are independent, so they are narrowed on the pool; `collect` keeps
+            // their order. Each column's width is decided here, on this thread, because a
+            // test's v1 layout is a thread-local switch the pool's threads do not see.
+            let taken: Vec<(Vec<f64>, bool)> = cols_active
+                .iter()
+                .enumerate()
+                .map(|(c, name)| (m.take_column(c), writes_as_f64(name)))
+                .collect();
             drop(m);
+            let narrowed: Vec<(Col, usize)> = taken
+                .into_par_iter()
+                .zip(cols_active.par_iter())
+                .map(|((v, wide), name)| {
+                    if wide {
+                        let b = crate::memlog::bytes_of(&v);
+                        (Col::F64(name.clone(), v), b)
+                    } else {
+                        let v: Vec<f32> = v.into_iter().map(|x| x as f32).collect();
+                        let b = crate::memlog::bytes_of(&v);
+                        (Col::F32(name.clone(), v), b)
+                    }
+                })
+                .collect();
+            let mut sent_bytes = 0usize;
+            for (col, b) in narrowed {
+                sent_bytes += b;
+                cols.push(col);
+            }
             timers.add(&timers.assemble_ns, assembling);
             // The parquet encode is single-threaded and ran here, between one chunk's
             // computation and the next chunk's: the writer thread below takes it off the
@@ -5025,6 +5119,134 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 400);
+    }
+
+    /// The interference family's remove_ifs prune as it stood before its two means were
+    /// taken from the rounds' own leave-one-out values: the loop, then `mean_loo` of the
+    /// kept set and of `matched`, each recomputed from scratch. A transcription kept as the
+    /// reference.
+    fn old_ifs_prune(e: &Evidence, matched: &[usize], tp: usize) -> (Vec<usize>, Vec<usize>, f64) {
+        let loo = |set: &[usize], f: usize| {
+            crate::stats::loo_ref_corr(
+                &e.traces,
+                &e.pred,
+                f,
+                crate::stats::LooRef::SumOthers { set, len: tp },
+            )
+        };
+        let mean_loo = |set: &[usize]| -> f64 {
+            if set.len() < 2 {
+                return 0.0;
+            }
+            let (mut s, mut c) = (0.0, 0usize);
+            for &f in set {
+                if f >= e.traces.len() {
+                    continue;
+                }
+                s += loo(set, f);
+                c += 1;
+            }
+            if c > 0 {
+                s / c as f64
+            } else {
+                0.0
+            }
+        };
+        let mut s_set = matched.to_vec();
+        let mut removed = Vec::new();
+        while s_set.len() > 3 {
+            let (mut min_corr, mut min_f) = (f64::INFINITY, usize::MAX);
+            for &f in &s_set {
+                let c = loo(&s_set, f);
+                if c < min_corr {
+                    min_corr = c;
+                    min_f = f;
+                }
+            }
+            if min_f != usize::MAX && min_corr < 0.6 {
+                s_set.retain(|&x| x != min_f);
+                removed.push(min_f);
+            } else {
+                break;
+            }
+        }
+        let gain = mean_loo(&s_set) - mean_loo(matched);
+        (s_set, removed, gain)
+    }
+
+    #[test]
+    fn the_remove_ifs_prune_reuses_its_rounds_bit_for_bit() {
+        // Random PSMs, 1-16 fragments with dropouts, so that some prunes stop at once, some
+        // remove a few members and stop on the threshold, and some run down to three.
+        let mut rng = Lcg(0x0bad_cafe_1357_2468);
+        let (mut removing, mut to_three, mut none_scored) = (0usize, 0usize, 0usize);
+        for case in 0..600u32 {
+            let k = 1 + rng.below(16) as usize;
+            let npts = 3 + rng.below(40) as usize;
+            let grid: Vec<f32> = (0..npts).map(|i| 300.0 + i as f32 * 1.25).collect();
+            let centre = rng.below(npts as u32) as f64;
+            let traces: Vec<Vec<f32>> = (0..k)
+                .map(|f| {
+                    let noisy = rng.below(3) == 0;
+                    let h = 10f64.powf(1.0 + 3.0 * rng.unit());
+                    (0..npts)
+                        .map(|i| {
+                            if rng.below(5) == 0 {
+                                return 0.0;
+                            }
+                            let x = (i as f64 - centre - (f % 4) as f64) / 2.5;
+                            let v = if noisy {
+                                h * rng.unit()
+                            } else {
+                                h * (-0.5 * x * x).exp() + h * 0.05 * rng.unit()
+                            };
+                            v as f32
+                        })
+                        .collect()
+                })
+                .collect();
+            let names: Vec<String> = (0..k).map(|f| format!("y{}", f + 1)).collect();
+            let preds: Vec<f32> = (0..k).map(|_| rng.unit() as f32).collect();
+            let rows: Vec<ChromRow> = (0..k)
+                .map(|f| ChromRow {
+                    frag_name: &names[f],
+                    frag_mz: 200.0 + f as f64 * 50.0,
+                    frag_obs_mz: 200.0 + f as f64 * 50.0,
+                    pred_int: preds[f],
+                    rt: &grid,
+                    inten: &traces[f],
+                    im: &[],
+                })
+                .collect();
+            let apex = grid[centre as usize] as f64;
+            let e = build_evidence(
+                &rows,
+                align_traces(&rows),
+                &[],
+                apex,
+                1.0 / 3.0,
+                case as usize % 2,
+            );
+            let tp = e.ref_profile.len();
+            let matched: Vec<usize> = (0..e.pred.len())
+                .filter(|&f| f < e.obs_apex.len() && e.obs_apex[f] > 0.0 && f < e.traces.len())
+                .collect();
+            let new = interference::ifs_prune(&e, &matched, tp);
+            let old = old_ifs_prune(&e, &matched, tp);
+            assert_eq!((&new.0, &new.1), (&old.0, &old.1), "sets, case {case}");
+            assert_eq!(new.2.to_bits(), old.2.to_bits(), "gain, case {case}");
+            if matched.len() <= 3 {
+                none_scored += 1;
+            } else if new.0.len() == 3 && !new.1.is_empty() {
+                to_three += 1;
+            } else if !new.1.is_empty() {
+                removing += 1;
+            }
+        }
+        assert!(
+            removing > 0 && to_three > 0 && none_scored > 0,
+            "{removing} {to_three} {none_scored}"
+        );
     }
 
     #[test]

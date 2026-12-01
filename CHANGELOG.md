@@ -7,6 +7,24 @@ All notable changes to MuMDIA are recorded here. The format follows
 `0.1.0` is the first tagged release of the Rust engine. The superseded
 Python implementation remains available at the tag `legacy-python-v1`.
 
+`0.16.0` is a minor release: it changes the defaults of a timsTOF diaPASEF search read natively
+from a Bruker `.d`. The native reader keeps single-ion centroids again on low-load runs and
+drops them on high-load runs and in very large search spaces such as immunopeptidomics, with the
+support gate kept in the first pass; a run whose seed finds no anchors is searched in windows taken from the
+library instead of over the whole gradient; the second pass between runs searches without the
+support gate; and MS1 is read without the noise filter, at a wider precursor tolerance. A
+diaPASEF search therefore finds more precursors, most at low load, quantifies differently, and
+needs more memory on bulk input than with `0.15.1`. A diaPASEF run whose seed is short of confident targets now
+calibrates 1/K0 and fragment masses at the relaxed anchor cut, and a run that takes the
+bootstrap search takes both calibrations from it. The rescore prefilter now also fits on a
+whole single-cell plate, so the pooled rescore of such a plate no longer receives every PSM. New
+opt-in keys judge the support gate at a candidate's best peaks and set the second pass's
+support gate on its own. The seed search of a diaPASEF run now re-ranks its matches by their
+distance from a retention-time curve it calibrates itself, which gives the later calibrations
+more confident targets on low-input runs. The desktop application refuses the ZT Scan preset on files that are
+not ZT Scan runs. A search without 1/K0 gives the same output as with `0.15.1`, unless its
+rescore prefilter used to stand aside for lack of confident targets.
+
 `0.15.1` is a patch release. A timsTOF diaPASEF search read natively from a Bruker `.d` is back
 on the extraction settings of `0.14.0`, because the settings `0.15.0` introduced made some
 searches grow past the memory of the machine; those settings remain available as a low-input
@@ -236,18 +254,86 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
-### Fixed
+## [0.16.0] - 2026-11-30
 
-- **Desktop: the "ztscan" preset on files that are not ZT Scan runs.** The preset sets the ZT
-  Scan keys explicitly, and the engine refuses them unless every input is a ZT Scan run, so such
-  a search stopped at the start with an "invalid config" error. The search screen now refuses it
-  before the search starts, names the files it does not recognise as ZT Scan runs, and points to
-  another preset: the engine runs the ZT Scan analysis by itself for ZT Scan files under any
-  preset.
 ### Added
 
+- **`search_seed.rt_prior`: a retention-time prior on the seed's ranking (default `auto`:
+  `soft` on diaPASEF, `off` otherwise; docs/07_search_seed.md, "Retention-time prior").** The seed ranks candidates by
+  hyperscore alone, so on a hard run (immunopeptidomics, single cells, 200 pg) a few random
+  matches decide whether any target reaches seed q 1%, and the mass, 1/K0 and RT calibrations
+  starve together. With the key set, a robust LOESS of observed RT on the library's iRT is
+  fitted over the best-scoring rows (labels unseen), then refitted on the confident targets;
+  `soft` lowers each PSM's score by its distance from that curve in robust units of the decoy
+  scores, `filter` takes PSMs beyond `rt_prior_k` median residuals out of the q pool. Up to
+  three refits run on the targets at q 2%, and the fit with the most targets at q 1, 2 and 5%
+  together is written; there is no fallback to the plain ranking, whose counts the report keeps
+  beside the fit's. The prior stands down with a warning on a native or placeholder iRT or a
+  degenerate fit; a grouped run is refused.
+  Every reader of the seed's q, including the tolerance retry's decision, sees the result; the
+  seed report's `rt_prior` block records each fit and how many of the plain ranking's
+  confident targets were demoted. In an offline simulation on existing seed tables (seed q,
+  not identifications) `soft` raised the targets at seed q 1% by 18-156% across eight
+  diaPASEF sets and by 4.7% on an E. coli entrapment run, at an entrapment share of 0.80% ->
+  0.84%, and `filter` was never below the plain ranking on nine sets without 1/K0; through the
+  engine, `soft` took the seed of an HLA-I run with no confident target to 436 at seed q 1%.
+  `auto` is resolved by `run` and `run-experiment` before the configuration is hashed: `soft`
+  when every input is a diaPASEF `.d` and the run is not grouped, `off` otherwise; an explicit
+  `off` is kept, and a standalone `search-seed` reads `auto` as `off`. Measured end to end on
+  top of the rest of the diaPASEF default, precursors per run at `run_psm_q` 1%, `off` ->
+  `soft`: 200 pg +7.1%, 250 pg timsTOF Ultra +3.9%, 1 ng +3.2% (three NN seeds each),
+  ProteoBench diaPASEF HYE +2.1% (two seeds), 13 single cells +2.6% (one seed), the decoy
+  fraction unchanged at 0.98-1.00%, 0 identifications in the blanks, the largest process lower
+  or equal on every set; the foreign-species share 0.73% -> 0.76% on a pure-human 250 pg set and
+  0.21% -> 0.25% at 200 pg. A 5-minute Astral run without 1/K0 measured -0.1% (one seed),
+  which is why the default is diaPASEF-only. On a library whose iRT is the native model's or
+  the placeholder of a deferred DeepLC pass (a FASTA search under
+  `predict_frag.defer_deeplc_to_multihead`), the seed predicts DeepLC's iRT for the
+  peptidoforms of its own rows (tens of thousands per run, targets and decoys alike) and the
+  prior reads those; the library is not changed and the deferral stays. Without a DeepLC
+  interpreter an explicit prior is an error and the default stands down with a warning; the
+  seed report's `irt_source` says which ran. E. coli entrapment (FASTA library, three NN seeds, DeepLC base-model iRT in place of the deferred placeholder): 16,335 -> 16,936 real precursors (+3.7%) at an FDP of 0.37-0.40% -> 0.41-0.49% at a reported 1%, decoy fraction 0.99% in both; about 2.5% of the added precursors are false by that estimate. Off, and on
+  every search without 1/K0, every artifact and the configuration hash are unchanged.
+- **`extract.memory_budget_gib` and `extract.hit_budget_gib`: extract's memory bounded by a
+  budget, with every table the same file (docs/09, "Memory budget" and "Bounded hit memory";
+  supersedes the draft #385).** The streamed extraction probed a batch of `windows_in_flight`
+  windows as one set of tasks, and the stores of the later candidate sub-ranges waited for the
+  earlier ones, so it held about the whole batch: memory grew with the windows in flight times
+  their candidates times the peaks inside each candidate's RT window, which single-ion
+  centroids and seeds without anchors multiplied on diaPASEF. `hit_budget_gib` cuts a batch
+  estimated past it into pieces of its sub-ranges, probed in waves that fit; a piece flushes
+  full batches of candidates only, so the flush calls, and with them every table, are those of
+  the uncut batch. `memory_budget_gib` bounds the whole stage: once the library, the spectra
+  and the RT windows are loaded their bytes are known, and the rest of the budget becomes the
+  hit budget, read against twice the estimated matches until a batch has measured the ratio.
+  The footprint estimate missed exactly those two terms: on the 0.16.0 sweep's process-tree
+  traces the measured peak was 1.4-2.9 times the estimate, the loaded bytes were 6-91 GiB per
+  extraction (91 GiB for a 379-million-candidate HLA library) and the largest batch
+  collected 1.67-2.07 times the estimated matches on three diaPASEF experiments. The guard now
+  logs and compares the corrected estimate (loaded bytes plus twice the matches). `"auto"` is
+  0.7 of the memory the process can count on (cgroup aware), and a budget, explicit or not, is
+  shared among the run-experiment chains and `groups.parallel` bands in flight. Both keys are
+  off by default and outside the canonical configuration; under a budget every batch logs its
+  estimated and collected matches and the process's resident memory (`extract: batch probed`). Open:
+  `parallel_runs = "auto"` still sizes the chains from a measured step, not from extract's
+  estimate.
+
+- **`convert.tdf_min_points = "auto"`: the diaPASEF centroid floor chosen from the MS2 load
+  (#397, the default, see "Changed"; docs/35_diapasef.md, "Automatic centroid floor").** `run` and `run-experiment`
+  decode 256 MS2 frames of each diaPASEF run before the configuration is hashed and keep single
+  ion events (1) when the median share of MS2 intensity in them is at least 0.5, and drop them
+  (2) below it, and choose 2 whatever the load for a library of more than 100 M precursors or a
+  non-specific FASTA digest (immunopeptidomics, where single ion events cost the seed its
+  anchors); one value for every run of an experiment, logged with the measure and recorded
+  in the manifest (`tdf_min_points_auto`) and, as the resolved value, in the config hash and the
+  spectra reports. Measured on two runs per set: 0.72-0.89 on 200 pg, 1 ng, 250 pg and three
+  single-cell plates, 0.15-0.41 on ProteoBench HYE, 50 ng Ultra 2, the E. coli entrapment run,
+  60-min A549/K562 and HLA-I runs on an Ultra and a timsTOF SCP (A375); 0.55-0.64 on HLA-I of
+  HeLa (timsTOF SCP), which the 309 M-precursor library sends to 2. `mumdia peak-census` reports the load of a `.d`.
+  Integer values are unchanged, and a search that resolves to 1 is the search of 1, config hash
+  included.
 - **`rt_im_train.fallback_windows`: bounded windows for a run whose seed found no anchors
-  (docs/08 section 4i, docs/17 "Seed: no confident targets").** `unbounded` keeps every
+  (#383, #393, docs/08 section 4i, docs/17 "Seed: no confident targets").** `unbounded` keeps every
   artifact byte for byte as before the key; the default is `auto` (see "Changed"). `library`
   gives a run with fewer than two RT
   anchors the library's iRT range (1st-99th percentile) mapped linearly onto the seed's
@@ -261,7 +347,7 @@ than a number. Both are recorded in every run's `manifest.json`.
   peptides per cell of those that worked most cells had 0 anchors (the rest 100-450), so they
   had no 1/K0 calibration and, below two anchors, no RT window.
 - **`extract.gate_support_peaks`: the support gate judges a candidate's K best peaks, not only
-  its selected apex (docs/09 section 5, docs/35 section 16).** The support gate
+  its selected apex (#390, #393, docs/09 section 5, docs/35 section 16).** The support gate
   (`extract.gate_support_min`) is read at the apex extract chose, before `retrace.repick` moves
   it, and on ProteoBench diaPASEF HYE most of the precursors it rejected that an independent
   search on the same library identified sat at another apex, with that apex among extract's
@@ -274,7 +360,7 @@ than a number. Both are recorded in every run's `manifest.json`.
   on six diaPASEF sets (three NN seeds on four) and 16,580 real entrapment precursors at an FDP
   of 0.48%, against 16,333 at 0.45% without it (docs/35 section 11, "The diaPASEF default").
 - **`mbr.second_pass_gate_support_min`: the extract support gate of the second pass alone
-  (docs/12 "Second pass", docs/35 section 16).** A value set is the second pass's support gate
+  (#389, #393, docs/12 "Second pass", docs/35 section 16).** A value set is the second pass's support gate
   on every run (0 = none). Unset, it is 0 when a run of the experiment carries per-peak 1/K0
   (part of the diaPASEF default, see "Changed") and `extract.gate_support_min` otherwise, so a
   search without 1/K0 keeps every artifact and its config hash. The gate's default (0.845 on
@@ -288,10 +374,24 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
+- **The shipped environments pin DeepLC 4.5.1 (was 4.5.0; `env/console-requirements.txt`,
+  `env/docker-deeplc.yml`, `env/mumdia-deeplc.yml`, so the desktop offers the update).** 4.5.1
+  runs the CPU forward pass as parallel batches of 64, one torch thread each, so its predictions
+  no longer depend on the thread count. Measured through the engine on one host at 32 threads:
+  the multi-head calibration plus whole-library re-prediction 5:02 -> 3:38 on the ProteoBench
+  diaPASEF library (14.7 M rows) and 11:35 -> 8:46 on 21 M rows of an HLA-I library, the plain
+  library prediction 1:13 -> 0:57 for 1 M peptidoforms, a projection-cache hit unchanged; an
+  E. coli diaPASEF entrapment search 5:18 -> 4:41 end to end, 16,051 -> 16,080 real precursors at
+  a combined entrapment FDP of 1.10% -> 1.01% (one NN seed). The 80 heads selected are the same;
+  library retention times move by a median 0.17 s (99th percentile 1.7 s, at most 31 s), which
+  is the spread 4.5.0 already had between 8 and 32 threads (0.16 s, 1.8 s, 20 s) and which 4.5.1
+  removes. The difference comes from refitting the 80-head ridge on reference predictions that
+  differ in their last bits, not from the predictions themselves. 4.5.1's straight-line
+  calibration for small references is not used (see Fixed). `MIN_DEEPLC_VERSION` stays 4.5.0.
 - **The diaPASEF default: single-ion centroids, library windows for a run without anchors, no
-  support gate in the second pass, no MS1 noise filter and a 10 ppm MS1 tolerance (docs/35
+  support gate in the second pass, no MS1 noise filter and a 10 ppm MS1 tolerance (#393, docs/35
   section 11, "The diaPASEF default").** Five settings change together, each only on spectra
-  that carry per-peak 1/K0: `convert.tdf_min_points` 1 and `rt_im_train.fallback_windows`
+  that carry per-peak 1/K0: `convert.tdf_min_points` `"auto"` and `rt_im_train.fallback_windows`
   `auto` (both below), `mbr.second_pass_gate_support_min` unset is 0 (see "Added"),
   `convert.tdf_ms1_denoise` false and `extract.prec_tol_ppm` unset is 10 ppm (both below). A
   search without 1/K0 keeps every artifact, report and config hash. Fleet, precursors per run
@@ -308,9 +408,11 @@ than a number. Both are recorded in every run's `manifest.json`.
   wall about x1.35 that of the first two settings (host-adjusted, about x1.2 of it fleet-load
   drift). Open: the entrapment set is one run, so it cannot test the second-pass change; bulk
   memory is about 2.4x that of 0.15.1, mostly from `tdf_min_points` 1 (+1.2% precursors on
-  ProteoBench HYE); single-cell plates whose cells have no seed anchors stay slow and heavy
-  (52 cells: 74 min at 53 GB with 0.15.1's reader and the fallback windows, 278 min at 258 GB
-  with the second pass ungated), and that plate on this default is pending; a second bulk
+  ProteoBench HYE); single-cell plates whose cells have no seed anchors stay slow and heavy:
+  on this default, one NN seed, 52 cells 2,112 precursors per run in 8.4 h at a 158 GB
+  process-tree peak (proportional set size; 74 min at 53 GB with 0.15.1's reader and the
+  fallback windows) and 71 cells 3,043 (2,545 with the first two settings) in 9.3 h at 294 GB;
+  a second bulk
   entrapment acquisition is owed. Quantification (three NN seeds, an older diaPASEF quant recipe
   with `cross_run` fragment selection in every arm): on the precursors every arm identified,
   ratio accuracy and CV are unchanged or slightly better than 0.15.1 on every set, but the
@@ -320,19 +422,20 @@ than a number. Both are recorded in every run's `manifest.json`.
   against an expected -2; 200 pg precursor CV 0.10 -> 0.20, 0.10 on the shared precursors).
   The identification gain holds on the FDR checks; gating the quantities of weak
   identifications is open work.
-- **diaPASEF: `convert.tdf_ms1_denoise` defaults to false (docs/35 section 16, "MS1 noise").**
+- **diaPASEF: `convert.tdf_ms1_denoise` defaults to false (#393, docs/35 section 16, "MS1
+  noise").**
   The native reader keeps every MS1 point again. Measured only with the 10 ppm tolerance below,
   as part of the diaPASEF default. `true` restores 0.15.1's filtered MS1; the key is read only
   by the native diaPASEF reader and is left out of the canonical configuration when false.
 - **diaPASEF: `extract.prec_tol_ppm` unset is 10 ppm on spectra that carry per-peak 1/K0, 3 ppm
-  otherwise (docs/09 section 11, docs/35 section 11).** The key now accepts `"auto"` or `null`
+  otherwise (#393, docs/09 section 11, docs/35 section 11).** The key now accepts `"auto"` or `null`
   (the default) as well as a number, and an explicit number applies to every run. `run` and
   `run-experiment` resolve it to 10 before hashing when every input is a diaPASEF `.d`, so the
   manifest records it; a standalone `extract` resolves it from the reader `convert` recorded
   and writes it into its report on 1/K0 spectra. Unset is written as 3 in the canonical
   configuration, so the config hash and every artifact of a search without 1/K0 are unchanged.
 - **Extract probes half its default windows in flight on a run whose RT windows are the
-  library fallback (docs/09 "The footprint guard", docs/08 section 4i).** A run without
+  library fallback (#391, #393, docs/09 "The footprint guard", docs/08 section 4i).** A run without
   anchors under `rt_im_train.fallback_windows = library` has RT windows of half the gradient,
   and extract holds the fragment-peak matches of a whole batch of isolation window groups at
   once; unset, `extract.windows_in_flight` is now halved there (4 to 2 on diaPASEF). The
@@ -346,15 +449,26 @@ than a number. Both are recorded in every run's `manifest.json`.
   experiment's peak (one process, which is also the process-tree peak) fell from 126.0 to
   74.4 GiB, with those extracts at 161-162 s against 162-172 s and the experiment at 24:43
   against 24:12. All 75 output tables and 59 recorded content hashes are identical. These
-  cells found no identification (no training signal), so the second pass did not run; a
-  whole plate is still to be measured.
-- **diaPASEF: `convert.tdf_min_points` defaults to 1, with `extract.gate_support_min` kept at
-  0.845 on spectra that carry 1/K0 in the first pass (docs/35 sections 2, 11 "Low input" and
-  16).** The native
-  Bruker reader keeps single-ion centroids again; the support gate stays on. Fleet, 0.15.1
+  cells found no identification (no training signal), so the second pass did not run. On whole
+  plates the halving alone does not bound the peak, which sits in the pooled rescore (see the
+  prefilter under "Fixed").
+- **diaPASEF: `convert.tdf_min_points` defaults to `"auto"`, with `extract.gate_support_min` kept
+  at 0.845 on spectra that carry 1/K0 in the first pass (#388, #393, #397, docs/35 sections 2, 11
+  "Low input" and 16).** The native Bruker reader keeps single-ion centroids again (1) on
+  low-load runs and drops them (2) on high-load runs and in a search space of more than 100 M
+  library precursors or a non-specific digest; the support gate stays on. `"auto"` against 1
+  everywhere, fleet, precursors per run at `run_psm_q` 1%: the sets that resolve to 1 (200 pg,
+  1 ng, 250 pg, 13 single cells) are the same search; means of three NN seeds, ProteoBench diaPASEF HYE
+  98,462 against 95,167 (-3.3%, process-tree peak 78 against 52 GB), 50 ng 5-min Ultra 2 45,597
+  against 44,936 (-1.4%, 238 against 187 GB), E. coli Ultra 2 entrapment 16,303 against 16,335
+  real precursors at an FDP of 0.39-0.41% against 0.37-0.40%. On a synthetic
+  HLA-I pool with a 379 M-precursor library, 1 cut one run's confident seed anchors from 203 to
+  0 and was stopped at 407 GB; 0.13.0 (2) found 1,368 peptides per run at 195 GB. Under `"auto"`
+  (2) that run still has 0 anchors at the seed's 1% cut: one extra high-scoring decoy moves its q
+  floor from 0.0099 to 0.0139 (#398); end to end it is not yet measured. 1 and 2, each on every run: fleet, 0.15.1
   engine with configuration patches, precursors per run at `run_psm_q` 1%, mean of three NN
-  seeds (spread at most 1%), process-tree peak, 0.15.1 against this default against 0.15.0
-  (gate off as well): 200 pg HeLa on a timsTOF Pro 1,847 / 5,418 / 7,744 (11 / 10 / 10 GB),
+  seeds (spread at most 1%), process-tree peak, 0.15.1 (2) against 1 against 0.15.0 (1, gate
+  off as well): 200 pg HeLa on a timsTOF Pro 1,847 / 5,418 / 7,744 (11 / 10 / 10 GB),
   250 pg HYE 5-min Ultra 4,775 / 8,828 / 10,146 (12 / 19 / 87 GB), 1 ng HeLa/E. coli Pro 2
   7,154 / 16,279 / 21,128 (12 / 18 / 70 GB), ProteoBench diaPASEF HYE 90,702 / 91,826 / 96,966
   (36 / 66 / 107 GB); E. coli Ultra 2 entrapment 16,139 / 16,333 / 16,553 real precursors at
@@ -362,9 +476,10 @@ than a number. Both are recorded in every run's `manifest.json`.
   0.15.1 on the low-input sets. The gate, not the reader, carried the memory growth of 0.15.0;
   `extract.gate_support_min: 0` remains the low-input opt-in and `convert.tdf_min_points: 2`
   restores 0.15.1. No low-input set has an entrapment null yet. A search without 1/K0 is
-  unaffected, and the config hash of a configuration that does not set the key is unchanged.
+  unaffected, and a configuration that does not set the key keeps its config hash when the search
+  resolves to 1.
 - **`rt_im_train.fallback_windows` defaults to `auto`: `library` on spectra that carry per-peak
-  1/K0, `unbounded` otherwise (docs/08 section 4i).** A diaPASEF run whose seed leaves it
+  1/K0, `unbounded` otherwise (#388, #393, docs/08 section 4i).** A diaPASEF run whose seed leaves it
   without an RT or 1/K0 calibration is searched in the library's windows instead of over the
   whole gradient. Whole single-cell HeLa diaPASEF plates on the 0.15.1 defaults, one NN seed,
   precursors per run at `run_psm_q` 1% / process-tree peak / wall, `unbounded` against
@@ -373,15 +488,145 @@ than a number. Both are recorded in every run's `manifest.json`.
   GB. `cal.json` `rt_fallback.fallback_windows` records the setting that resolved to the
   library window. A run without 1/K0 is byte-identical, and the key stays out of the canonical
   configuration at `auto`; the explicit `unbounded`, `library` and `refuse` behave as before.
+- **Quant decodes only the chromatogram rows it keeps; the library cache hashes while it copies;
+  a loaded library no longer holds `peptidoform_id`.** Every artifact, report value and the
+  library cache contents are byte for byte as before. Quant read `candidate_id` together with
+  every trace column, so a row group holding one accepted candidate decoded all of its traces;
+  it now reads `candidate_id` first and the traces through a row selection over the offset
+  index, which skips the pages without a kept row (both chromatogram layouts; the v2 axis rule
+  holds, since a candidate is kept or dropped whole). Per fragment, the flank quantile is a
+  selection rather than a sort, the interference envelope works in place, the bounded-peak
+  window is found by binary search on a sorted axis and the cross-run export finds the apex
+  sample once. Standalone quant of the E. coli Ultra 2 diaPASEF run (3.6 GB v2 chromatograms,
+  118,652 of 9,525,828 rows kept), 32 threads, three runs each, one host: 16.7-17.1 s against
+  2.1-2.5 s wall, largest process 367-410 MB against 306-323 MB; a 3D AIF run's second-pass
+  table (50,540 rows) is too small to show a difference. A `--out-peak-bounds` quant keeps every
+  candidate and is unchanged (about 20 s). The library cache hashed each stored or restored
+  file by reading the copy back; it now hashes during the copy: store of a 1.7 GB native human
+  library 2.5 s against 1.6 s, restore 1.32 s against 1.22-1.24 s, both from the page cache.
+  `peptidoform_id` was decoded and kept for the whole run though no stage reads it from the
+  loaded library (sub-library and the second pass read the file); it is still checked
+  (present, u32, no NULL) without being held. On the 203 M-precursor HLA immuno library the
+  loaded precursor columns are 9.90 GiB against 9.14 GiB, and the largest process of a
+  `search-seed` 58.4-58.8 GiB against 57.6-57.7 GiB (two runs each).
+- **`features` does less repeated work per chunk and per PSM, with a byte-identical features
+  table.** The chromatogram loaders read `frag_name` through its parquet dictionary and rebuild a
+  v2 trace's zero margins straight into the chunk store instead of through a second copy; the
+  `psms_extracted` string columns are read interned; the interference family's remove_ifs prune
+  takes both leave-one-out means from the values its rounds already computed; the f32 narrowing
+  of a chunk's columns runs on the pool; and a few families drop repeated vectors. Every value,
+  its order and its f64/f32 conversion point are unchanged: `features.parquet`, the competed and
+  scored tables, the quantities and the three report TSVs have the same SHA-256 on a 15-min
+  Astral run and a 15-min Ultra 2 diaPASEF run, and every table of the 3D smoke is the same.
+  The wall time does not measurably change: interleaved arms on one shared host, median of
+  three, 16 / 32 threads, Astral 4.2 / 3.9 s against 4.9 / 4.1 s, diaPASEF 20.3 / 15.1 s
+  against 19.0 / 16.1 s, process CPU and peak unchanged (diaPASEF 292 s, 4.8-5.0 GiB).
+- **The DeepLC multi-head step's parent process holds less (#404, `scripts/deeplc_finetune.py`,
+  `scripts/_deeplc_common.py`).** The unique sequence set is one hash pass over the library
+  column rather than a per-chunk pass that, on a library sorted by m/z, found nearly every row
+  unique and held two more copies of the column; that step was the worker's memory peak. The
+  final rewrite streams the library one row group at a time instead of reading the whole table,
+  each row's position in the unique set is kept as int32 in place of the row sequences, and the
+  seed PSMs and, on a sharded projection-cache miss, the parent's base model are released before
+  the prediction. The written library is byte-identical (SHA-256) in every configuration
+  measured. One host, `--multihead 80`, 8 processes of 8 threads, parent peak before against
+  after: 10.9M-row library 2.60-2.65 against 1.95 GiB (projection-cache miss) and 2.63-2.65
+  against 1.88 GiB (no cache); 4.87M rows 1.70-1.71 against 1.41 GiB. The process-tree peak,
+  set by the prediction processes, moved from 9.5-9.8 to 9.1 GiB and from 8.6-9.0 to 8.4 GiB,
+  and the wall time was unchanged within the host's run-to-run spread.
+- **Extract builds one task-local fragment index per candidate range and leaves out what the
+  default does not read (#400, docs/06 "Task-local indexes", docs/09 section 2).** Isolation
+  windows that select the same candidate range (two mobility slots per m/z range on the HLA-I
+  Pepyrus diaPASEF method) now share one index instead of building and holding one each; under
+  the default `extract.peak_claim = none` the index carries no predicted intensities (10 instead
+  of 14 bytes a posting) and a probing task pushes each match directly instead of collecting a
+  peak's claimants first; a grid row that retrace rebuilds is written as zeros without reading
+  its centroid values first; and the hits are grouped by rotating each permutation cycle once.
+  Every output is the same bytes: on an E. coli diaPASEF run (each change alone and all four), a
+  single-cell HeLa diaPASEF run and the first 15,000 frames of an HLA-I Pepyrus run (searched
+  against the E. coli library, for its window layout), every
+  parquet and TSV of `mumdia run` was identical, and the JSON reports differed only in timings;
+  the 3D smoke wrote 2,129 identical binary artifacts. On the HLA layout the indexes built halved
+  (1,088 tasks, 544 builds, 26.3 M postings indexed against 52.6 M). The memory and wall effect
+  is below what one run resolves: the largest task index is 1-7 MB on these sets (2.2 to 1.8 MB
+  without intensities on E. coli), and end-to-end runs on one host took 442-510 s at a 13.9-14.2
+  GiB process-tree peak in every arm. On the full 379 M-precursor HLA-I library, whose largest
+  task index was 83 MB beside a hit store of up to 5.6 billion matches, the saving is bounded by
+  the indexes in flight, a few GB of a peak near 195 GB; it is not measured there.
+- **Extract holds at most a pool width of probed sub-ranges ahead of the merge, and the
+  automatic run concurrency sizes plates on a chain that retraces when room is tight (#399).**
+  Extract probes each batch of isolation windows as tasks over a grid of candidate sub-ranges and
+  merges their hit stores in sub-range order, and a finished store waits until every sub-range
+  below it has merged. Every task of a batch started at once, so on single-cell diaPASEF the whole
+  batch's stores were held together. A task now starts only once its sub-range (or, under
+  `extract.memory_budget_gib`, its piece of one, within its wave) is fewer than the pool's thread
+  count past the lowest one not yet merged; the tasks, the shared indexes, the merge order and the
+  flushes are unchanged. Extract logs the largest hand-off backlog of the run (per batch at debug)
+  and, on spectra that carry 1/K0, records it and the largest store in its reports
+  (`stats.hit_backlog`); a 3D report keeps its keys. Separately, under `parallel_runs =
+  "auto"` with `retrace.enabled`, when the plan sized on the RT bootstrap search (which does not
+  retrace) would not fit chains of twice that search's peak, one whole chain runs alone and the
+  smaller of the two plans is kept. Eight cells of a HeLa diaPASEF plate, 32 threads, one host,
+  run in a 240 GB memory cgroup one arm after the other, process-tree PSS peak / wall: 151.0 GB /
+  97.2 min before, 96.2 GB / 89.2 min after, and 89.9 GB / 89.0 min with every other change
+  of this release's performance work (largest backlog of one extract 119, 56 and 43 GiB). Every
+  per-run parquet and experiment TSV (201 files) and every parquet and TSV of the 3D smoke are
+  byte-identical, and a 3D report gains no key.
+
+- **diaPASEF: the 1/K0 anchors and the fragment mass calibrants follow the relaxed anchor cut
+  (`rt_im_train.relax_im_mass_anchors`, default on; docs/08 section 4j, docs/35 section 4).**
+  The seed's q is `(decoys + 1) / targets`, so one extra high-scoring decoy can move a hard
+  run's q floor past 1% and leave it with no target at the seed's cut. The retention-time
+  anchors already relaxed through `anchor_q_ladder`, but the ion-mobility anchors and the
+  seed's mass calibrants stayed at `search_seed.fdr_seed`: on run 2 of an HLA-I diaPASEF
+  experiment with a 379 M-precursor library, one decoy more than an older engine found took
+  the targets at seed q 1% from 203 to 0 (204 at 2%), so the run kept no 1/K0 calibration and
+  a mass calibration of 0 ppm at the 20 ppm search tolerance (the older engine had learned
+  -5.75 ppm and 9.4 ppm), and extract accepted 18.0 M candidates against 10.9 M on run 1.
+  Now, when the RT cut relaxes to a rung with enough anchors, rt-im-train takes its 1/K0
+  anchors below the same relaxed cut, and the seed, which applies the same anchor-count rule
+  to its own rows, takes every target below it as a mass calibrant (`masscal.json`
+  `calibrant_q_relaxed`). A seed that reaches the cut, a seed still short at the last rung, a
+  grouped band and a run without 1/K0 are unchanged; `false` restores the
+  previous behaviour. Measurement pending.
+- **diaPASEF: the final pass takes its 1/K0 and fragment mass calibration from the bootstrap
+  search (`rt_im_train.bootstrap_im_mass_anchors`, opt-in; docs/08 section 4k, docs/35
+  section 4).** The bootstrap pass finds several times the seed's confident targets (1,364 at
+  1% against 179 seed anchors on run 1 of that experiment) but refitted only the multi-head
+  RT library. After its rescore it now writes its PSMs at 1%, and every PSM up to the 1/K0
+  window sizing's q, in the seed's column shape (`rt_bootstrap/recal_psms.parquet`, observed
+  1/K0 = the extraction's `apex_im`) with a `masscal.json` fitted on the fragment deviations
+  at each confident target's apex scan by the seed's rule. The final pass fits its 1/K0
+  calibration and window on them (`cal.json` `im_anchor_source`), floored at the bootstrap
+  pass's own calibrated window, and extract and retrace read that mass calibration. The
+  per-run RT LOESS keeps the seed anchors, and `localise` reads the mass calibration extract
+  used. Only the same invocation's bootstrap pass counts. Too few confident targets with a
+  1/K0, an unreadable table or mass calibration, any other failure, or a record written for
+  another seed keep the seed's calibrations with a warning; runs that reuse an adapted
+  library take no bootstrap pass and keep them too. Off by default: the bootstrap pass runs
+  on every diaPASEF run that adapts the library, so the key also recalibrates well-anchored
+  bulk runs, where it cost real entrapment precursors (15,912 against 16,317 with the relaxed
+  cut alone), and the 52-cell single-cell plate ran out of memory with it; it gained on the
+  HLA-I experiment (1,687.5 against 1,622 precursors per run). A search without 1/K0 writes
+  and reads nothing new, and both keys stay out of the canonical configuration at their
+  defaults.
 
 ### Fixed
 
+- **The multi-head retention-time calibration keeps combining heads under DeepLC 4.5.1
+  (`scripts/deeplc_finetune.py`).** DeepLC 4.5.1 fits a straight line on the best head when the
+  reference holds fewer than 200 distinct peptidoforms, which is every single-cell or low-input
+  run with 50 to 199 anchors. Scored on held-out anchors of a bulk seed, five draws per size, the
+  line's median error was 49-64 s against 14-22 s for the head combination from 15 to 199
+  anchors. The worker now passes `min_distinct = 10` when the installed DeepLC accepts it, which
+  reproduces the 4.5.0 fits (same head counts, error within 2.5 s); under 4.5.0, which the
+  shipped environments pin, nothing changes.
 - **The configuration reference keeps the documentation of a key whose `#[serde(...)]`
-  attribute spans several lines (`ci/gen_config_reference.py`).** `convert.isolation_half_width`,
+  attribute spans several lines (#393, `ci/gen_config_reference.py`).** `convert.isolation_half_width`,
   `quant.q1_cycle_halfwidth` and `extract.prec_tol_ppm` had an empty description in docs/24
   and `configs/config-schema.json`.
-- **The rescore prefilter no longer stands aside on a whole single-cell diaPASEF plate (docs/35
-  section 16, "A prefilter before the classifier").** Each fold's model is fitted on a
+- **The rescore prefilter no longer stands aside on a whole single-cell diaPASEF plate (#392,
+  #393, docs/35 section 16, "A prefilter before the classifier").** Each fold's model is fitted on a
   400,000-row stride sample of the other folds, from the targets `prelim_score` passes at q
   0.01 to 0.1. Under `convert.tdf_min_points` 1 a 52-cell plate pools about 52 M PSMs, the sample
   is 1 row in 88, and q's (decoys + 1) / targets needs 10 targets above the first decoy, so the
@@ -398,8 +643,26 @@ than a number. Both are recorded in every run's `manifest.json`.
   plate, first-pass rescore on the same competed tables, `nn_torch`, one seed: 35.1% of 52.38 M
   PSMs kept, 750 against 794 target precursors per run at `run_psm_q` 1% (-5.5%; peptides at
   `peptide_q_value` 1% 3,303 against 3,328), rescore 24.5 against 93 min, process-tree peak 60
-  against 151 GB proportional set size. Caveat: one seed of one plate, so the -5.5% is not yet
-  separated from seed noise; seeds, a second plate and the species-entrapment null are owed.
+  against 151 GB proportional set size. Through `run-experiment` on the diaPASEF default the
+  plates pool 115 M (52 cells) and 124 M PSMs (71 cells); the prefilter fitted on both, kept
+  35.0% and 35.1%, and both plates finished, where two of four runs of these plates without
+  the fix were stopped by the memory watchdog at 338-373 GB. Caveat: one seed per plate, so
+  the -5.5% is not yet separated from seed noise; seeds and the species-entrapment null are
+  owed.
+- **Desktop: the "ztscan" preset on files that are not ZT Scan runs (#394).** The preset sets
+  the ZT Scan keys explicitly, and the engine refuses them unless every input is a ZT Scan run,
+  so such a search stopped at the start with an "invalid config" error. The search screen now
+  refuses it before the search starts, names the files it does not recognise as ZT Scan runs,
+  and points to another preset: the engine runs the ZT Scan analysis by itself for ZT Scan
+  files under any preset.
+- **`deeplc_finetune.py --device` says what it moves (#404, docs/13).** It sets the fine-tune's
+  training device only: the multi-head fit and the whole-library prediction run where DeepLC puts
+  the model, on the GPU whenever torch sees one. With a CUDA build of torch, `--device cpu` (the
+  default, and all the engine passes) predicted on the GPU; the predictions were at most 1.2e-3
+  from the CPU's, so a GPU host and a CPU host write libraries that differ in the last bits. The
+  one-process shard plan on a GPU host was already right for that reason and is unchanged. The
+  worker now logs `prediction device=` and records `shards.device` in `<lib_out>.summary.json`.
+  A CPU build of torch, as in the desktop application's managed environment, never used the GPU.
 
 ## [0.15.1] - 2026-11-26
 

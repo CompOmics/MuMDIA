@@ -1162,6 +1162,12 @@ fn peak_census(
     if native {
         // Which reader counted, so a census of a `.d` is not read as an msconvert one.
         out["reader"] = serde_json::json!(mumdia::instrument::READER_TIMSRUST);
+        // What `convert.tdf_min_points = "auto"` decides on, from frames over the whole run.
+        let load = stages::convert::tdf_load(mzml, tdf)?;
+        out["tdf_load"] = load.report();
+        out["tdf_min_points_auto"] = stages::convert::auto_min_points(&[load], None)
+            .min_points
+            .into();
     } else {
         out["isolation"] = isolation.to_json();
     }
@@ -2053,9 +2059,20 @@ fn real_main() -> Result<()> {
             out,
             config,
         } => {
-            let cfg = load_config(&config)?;
+            let mut cfg = load_config(&config)?;
+            // `rt_prior = auto` is off here (no input to decide on). An explicit prior gets the
+            // DeepLC interpreter it predicts the seed rows with on a placeholder library iRT.
+            if !cfg.search_seed.rt_prior.is_off() {
+                cfg.predict_frag.sidecar_script_dir = mumdia::python::resolve_script_dir(
+                    &cfg.predict_frag.sidecar_script_dir,
+                    config.as_deref(),
+                );
+                mumdia::python::resolve_with(&mut cfg, mumdia::python::Strictness::BestEffort)?;
+                cfg.resolve_seed_rt_prior(false);
+            }
             stages::search_seed::run(stages::search_seed::SearchSeedParams {
                 observed_im_q: cfg.rt_im_train.seed_observed_im_q(),
+                anchor_ladder: cfg.rt_im_train.seed_anchor_ladder(),
                 precursor_span: None,
                 fragment_offset: None,
                 // Standalone: this invocation decodes the run itself.
@@ -2106,10 +2123,8 @@ fn real_main() -> Result<()> {
             let ch = mumdia_io::hash::blake3_str(&cfg.canonical_json());
             // The anchor cut `run` uses: `q_train`, relaxed through `anchor_q_ladder` on a
             // seed short of anchors.
-            let rt_cfg = stages::rt_im_train::with_anchor_cut(
-                &cfg.rt_im_train,
-                &stages::rt_im_train::plan_anchors(&seed_psms, &cfg.rt_im_train)?,
-            );
+            let plan = stages::rt_im_train::plan_anchors(&seed_psms, &cfg.rt_im_train)?;
+            let rt_cfg = stages::rt_im_train::with_anchor_cut(&cfg.rt_im_train, &plan);
             stages::rt_im_train::run(stages::rt_im_train::RtImTrainParams {
                 precursor_span: None,
                 anchor_irt_from_seed: false,
@@ -2120,7 +2135,12 @@ fn real_main() -> Result<()> {
                 cfg: &rt_cfg,
                 config_hash: &ch,
                 im_window_floor: None,
-                im_anchor_q: Some(cfg.search_seed.fdr_seed),
+                im_anchor_q: stages::rt_im_train::im_anchor_q(
+                    &cfg.rt_im_train,
+                    &plan,
+                    cfg.search_seed.fdr_seed,
+                ),
+                im_psms: None,
             })?;
         }
         Cmd::SubLibrary {

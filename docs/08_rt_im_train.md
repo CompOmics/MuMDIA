@@ -1165,6 +1165,125 @@ It holds the identifications and takes the memory of the plates whose cells had 
 to a quarter. Open: one seed, and no low-input entrapment set exists, so the FDP of the
 library-window cells is not measured.
 
+### 4j. 1/K0 anchors and mass calibrants follow a relaxed cut: `relax_im_mass_anchors` (default on, 0.16.0)
+
+The seed's q is `(decoys + 1) / targets`, so on a hard run one high-scoring decoy moves the q
+of every target below it. On run 2 of a two-run HLA-I diaPASEF experiment (timsTOF Ultra,
+non-specific digest, 379 M library precursors) the seed tables of an older engine and of
+0.16.0 are almost the same, but 0.16.0's holds one more high-scoring decoy; the q floor moved
+from 0.0099 to 0.0139, and the targets at seed q 1% fell from 203 to 0, with 204 at 2%. That
+is a cliff for every calibration that keeps the seed's own cut:
+
+- the retention time survived it, because `plan_anchors` relaxes the anchor cut through
+  `anchor_q_ladder` (200 anchors at 0.02);
+- the ion-mobility anchors did not: `im_from_seed` also required the seed's cut
+  (`search_seed.fdr_seed`), so the run had 0 IM anchors, no 1/K0 calibration and no
+  calibrated 1/K0 window; extract accepted 18.0 M candidates against 10.9 M on run 1, and its
+  hit store was estimated at 157 against 105 GiB;
+- the fragment mass calibration did not either: the seed collects calibrants from targets at
+  `q <= fdr_seed`, and `MassCal::fit_from` keeps offset 0 and the 20 ppm search tolerance
+  without calibrants (`cal_passes` 0), where the older engine had learned -5.75 ppm and a
+  9.4 ppm tolerance on the same run.
+
+Under `relax_im_mass_anchors` (on spectra with 1/K0 only) both follow the relaxed cut, by
+the same rule and to the same rung, when that rung reaches `min_seed_for_calibration`
+anchors. A seed still short at the last rung, whose anchored RT calibration is skipped,
+keeps the seed's cut for both:
+
+- rt-im-train's IM anchors are the targets below the relaxed `q_train`, as the RT anchors
+  are (`rt_im_train::im_anchor_q` gives no extra cut when the plan relaxed);
+- the seed applies `plan_anchors`' rule to its own rows before it fits the mass calibration
+  (`rt_im_train::plan_from_best_q`, on the rows `plan_anchors` reads back from the written
+  table), and when the cut relaxes, every target below it is a mass calibrant and gets its
+  observed 1/K0 by the anchors' rule. `masscal.json` then records `calibrant_q_relaxed`.
+
+The trigger is the anchor count (`min_seed_for_calibration` distinct target base peptides at
+`q_train`), not `masscal::MIN_CALIBRANTS`. MIN_CALIBRANTS counts deviations, two or three
+PSMs' worth, and stays the estimator's own floor; the anchor count gives the three
+calibrations of a run one confident set and one decision. The weaker rows already carried an
+observed 1/K0 under `im_window_sizing = seed_decoy_corrected` (every PSM up to
+`im_window_sizing_q`), so for the IM anchors the change is the cut alone.
+
+A seed that reaches the cut writes the same tables as before, and so does every run without
+1/K0. A band of a grouped run, which writes calibrants for `seed-pool`, keeps its cut;
+diaPASEF refuses grouped runs anyway. `relax_im_mass_anchors = false` restores the previous
+behaviour exactly. Measurement pending: the arms are both keys on, this key alone, and
+neither.
+
+### 4k. The final pass's 1/K0 and mass calibration from the bootstrap search: `bootstrap_im_mass_anchors` (opt-in, 0.16.0)
+
+The bootstrap pass of section 4f (`multihead_anchors = auto` takes it on every run with 1/K0
+that adapts the library) finds far more confident targets than the seed: 1,364 accepted at
+1% on run 1 of the HLA-I experiment above, against 179 seed anchors. It refitted only the
+multi-head RT library, though: the final pass still took its IM anchors and 1/K0 window from
+the seed PSMs, and extract its mass calibration from the seed's `masscal.json`.
+
+Under `bootstrap_im_mass_anchors` (on spectra with 1/K0 only), right after the bootstrap
+rescore and while its extracted table still exists, `rt_bootstrap::recal::write` writes:
+
+- `rt_bootstrap/recal_psms.parquet`: the bootstrap search's PSMs in the seed's column shape
+  (`seed_psms` v2), one row per candidate (its best-scoring scored row), every target and
+  decoy at `q_value <= max(q_train, im_window_sizing_q)`. `spectrum_q` is the single-run PSM
+  `q_value`, `observed_rt` the `apex_rt`, `observed_im` the extraction's `apex_im` at the
+  selected peak (the seed's `observed_im` rule at the extraction apex); `precursor_mz`,
+  `predicted_irt` and `matched_peaks` come from the extracted row, and `scan_index` is the
+  apex scan: of the scans whose isolation window covers the precursor (and whose 1/K0 range
+  holds the apex 1/K0), the one nearest `apex_rt`. The decoys carry 1/K0 as well, which the
+  decoy-corrected window sizing needs.
+- `rt_bootstrap/recal_psms.parquet.masscal.json`: `MassCal::fit_from` on the fragment
+  deviations of the targets at `q_value <= q_train`, recomputed at each one's apex scan by the
+  seed's rule (the nearest peak to every library fragment, `spectra::nearest_peak`, within
+  50 ppm, or within the seed's offset plus tolerance when that is wider, because the bootstrap
+  extraction matched there). Only the row groups of the fragment table that can hold those
+  targets, and the MS2 parts that hold their apex scans, are decoded. Fewer than
+  `MIN_CALIBRANTS` deviations write none, and extract keeps the seed's.
+- `rt_bootstrap/recal.json`, last: the seed's content hash, the counts and the fit.
+
+The final pass (`chain::extract_to_compete`, through `rt_bootstrap::recalibration`) then fits
+its ion-mobility calibration and `seed_decoy_corrected` window on `recal_psms` at `q_train`
+(`RtImTrainParams::im_psms`; `cal.json` records `im_anchor_source`), and extract and retrace
+read the bootstrap `masscal.json`. Its 1/K0 window is floored at the bootstrap pass's own
+calibrated `w_im` (`cal.json` `im_window_floor`, with `source` the bootstrap `cal.json`), as
+the second pass floors at the first pass's: under `extract.im_gate` that window bounded the
+1/K0 the bootstrap search could observe, so the new residuals are truncated by it. A
+bootstrap window that was the library fallback (`library_uncalibrated`) is no floor.
+
+The per-run RT LOESS keeps the seed anchors. The refitted library was fitted on the search
+anchors themselves, so their residuals against it are in-sample (section 4), and they were
+found inside the bootstrap's RT windows; a `w_rt` sized on them would narrow for reasons
+other than accuracy. It is also not the same plumbing: the IM anchors read a table of their
+own, while the RT anchors stay the seed's.
+
+Only the bootstrap pass of the same invocation counts: `recal::write` registers the run in
+the process, `rt_bootstrap::recal::bootstrapped_here` hands that decision to
+`recalibration`, and a run that adapts the library without a bootstrap pass clears the
+recalibration files an earlier invocation left. `recalibration` reads the table's columns
+and parses the mass calibration before it hands them over. Fewer than
+`min_seed_for_calibration` targets at `q_train` with an observed 1/K0 (a PSM without an apex
+1/K0 has no apex scan on 1/K0 spectra, so it is neither a row nor a calibrant), a failed
+bootstrap search, any error in the write and an unreadable table or mass calibration keep the
+seed's calibrations, with a warning; a `recal.json` written for another seed is ignored with
+a warning.
+A failed multi-head refit does not stop the recalibration, which needs only the search. Runs
+that reuse an adapted library under `rt_library_scope = first_run_only` take no bootstrap
+pass and keep the seed's calibrations; for them section 4j is what applies. The MBR second
+pass floors its 1/K0 window at the first pass's `w_im`, so it inherits the bootstrap-derived
+window. `localise` reads the mass calibration extract matched with, under `run` and under
+`run-experiment` without the second pass; after a second pass it keeps the first-pass seed's,
+as before, and `mumdia mobilogram` reads the seed's.
+`bootstrap_im_mass_anchors = false`, the default, is the previous behaviour exactly; without
+1/K0 nothing is written or read.
+
+Measured with `relax_im_mass_anchors` on in both arms (gate campaign, process-tree peaks): the
+two-run HLA-I experiment 1,622 -> 1,687.5 precursors per run at `run_psm_q` 1% (one seed), but
+the E. coli entrapment run 16,317 real precursors (one seed) -> 15,912 (mean of three seeds),
+ProteoBench diaPASEF HYE 95,204 -> 94,678 precursors per run, and the 52-cell single-cell
+plate was stopped by the memory watchdog in rescore at 380 GB. The bootstrap pass runs on every
+run with 1/K0 that adapts the library, whatever its seed anchor count, so the key also
+recalibrates bulk runs that already had thousands of seed anchors (4,295 on the entrapment
+run). It is therefore opt-in; a variant limited to runs whose seed is short of anchors is not
+implemented.
+
 ### 5. Optional adaptive per-region window (default off)
 
 When `adaptive_rt_window` is set (and `n_train >= min_anchors`, which guarantees the
@@ -1414,8 +1533,9 @@ pools are capped at the physical cores available to the process
 (`MUMDIA_DEEPLC_THREAD_CAP`, 0 = no cap; docs/13, "DeepLC thread cap"), and the
 resolved numbers are recorded under `torch_threads` in `<lib_out>.summary.json`. The
 worker also accepts standalone-only flags the engine never sets, so they take their
-defaults: `--device {cpu,cuda}` (cuda sidesteps the CPU OpenMP crash entirely),
-`--threads` and `--max-ref`.
+defaults: `--device {cpu,cuda}` (the fine-tune's training device; cuda sidesteps the CPU
+OpenMP crash entirely. The prediction and the multi-head fit run on the GPU whenever torch
+sees one, whatever it says; docs/13), `--threads` and `--max-ref`.
 
 The fine-tune is seeded from `rng_seed` (`--seed`), but not bit-for-bit
 reproducible because of kernel nondeterminism, so it can differ across runs. Its main use is library-input mode, where the base iRT is

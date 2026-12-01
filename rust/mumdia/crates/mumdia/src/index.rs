@@ -42,7 +42,6 @@ const PREC_BATCH_ROWS: usize = 1 << 16;
 #[derive(Clone, Debug)]
 pub struct Candidate {
     pub candidate_id: u32,
-    pub peptidoform_id: u32,
     pub base_peptide_id: u32,
     pub peptidoform: String,
     pub charge: i32,
@@ -57,7 +56,6 @@ pub struct Candidate {
 /// One candidate's precursor fields, borrowed from the library's columns.
 #[derive(Clone, Copy, Debug)]
 pub struct CandInfo<'a> {
-    pub peptidoform_id: u32,
     pub base_peptide_id: u32,
     pub peptidoform: &'a str,
     pub charge: i32,
@@ -80,7 +78,6 @@ pub struct CandInfo<'a> {
 /// [`Library::frag_offsets`]), and `prec_mz` is
 /// shared with the fragment index instead of copied into it.
 pub struct Library {
-    pub peptidoform_id: Vec<u32>,
     pub base_peptide_id: Vec<u32>,
     pub charge: Vec<i32>,
     pub predicted_irt: Vec<f32>,
@@ -246,9 +243,25 @@ fn check_candidate_ids(pt: &TableFile, path: &str, offset: usize, ncand: usize) 
     Ok(())
 }
 
+/// Check, streaming, that `name` is a u32 column without a NULL, as reading it would, without
+/// holding it.
+fn check_u32_column(pt: &TableFile, name: &str, path: &str) -> Result<()> {
+    let mut row = 0usize;
+    for b in pt.batches(Some(&[name]), PREC_BATCH_ROWS)? {
+        let b = b?;
+        let a = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| anyhow::anyhow!("column '{name}' is not u32"))?;
+        require_no_nulls(a, name, path, row)?;
+        row += a.len();
+    }
+    Ok(())
+}
+
 /// The per-candidate columns of a precursor table, validated.
 struct PrecursorColumns {
-    peptidoform_id: Vec<u32>,
     base_peptide_id: Vec<u32>,
     charge: Vec<i32>,
     precursor_mz: Vec<f64>,
@@ -283,7 +296,9 @@ fn load_precursors(
     {
         let pt = &pt;
         rayon::scope(|s| {
-            s.spawn(|_| r_pfid = Some(pt.u32("peptidoform_id")));
+            // Required and checked, but no stage reads it from the library (sub_library and
+            // second_pass read the column from the file), so it is not kept.
+            s.spawn(|_| r_pfid = Some(check_u32_column(pt, "peptidoform_id", precursors)));
             s.spawn(|_| r_base = Some(pt.u32("base_peptide_id")));
             // One arena for the peptidoform text instead of one `String` per precursor.
             s.spawn(|_| r_pform = Some(pt.str_flat("peptidoform")));
@@ -305,7 +320,7 @@ fn load_precursors(
         });
     }
     let taken = "the scope ran every read";
-    let peptidoform_id = r_pfid.expect(taken)?;
+    r_pfid.expect(taken)?;
     let base_peptide_id = r_base.expect(taken)?;
     let (pform_offsets, mut pform_data) = r_pform.expect(taken)?;
     let charge = r_charge.expect(taken)?;
@@ -387,7 +402,6 @@ fn load_precursors(
     }
     r_ids.expect(taken)?;
     Ok(PrecursorColumns {
-        peptidoform_id,
         base_peptide_id,
         charge,
         precursor_mz,
@@ -1301,7 +1315,6 @@ impl Library {
         }
 
         let lib = Library {
-            peptidoform_id: pc.peptidoform_id,
             base_peptide_id: pc.base_peptide_id,
             charge: pc.charge,
             predicted_irt: pc.predicted_irt,
@@ -1326,19 +1339,7 @@ impl Library {
             global_offset: u32::try_from(if span.is_some() { offset } else { frag_offset })
                 .map_err(|_| anyhow::anyhow!("candidate offset does not fit u32"))?,
         };
-        crate::memlog::report(
-            "library steady state",
-            &[
-                ("frag_mz", crate::memlog::bytes_of(&lib.frag_mz)),
-                ("frag_int", crate::memlog::bytes_of(&lib.frag_int)),
-                ("frag_name_id", crate::memlog::bytes_of(&lib.frag_name_id)),
-                ("idx_mz", crate::memlog::bytes_of(&lib.idx_mz)),
-                ("idx_cid", crate::memlog::bytes_of(&lib.idx_cid)),
-                ("idx_int", crate::memlog::bytes_of(&lib.idx_int)),
-                ("precursor_columns", lib.precursor_bytes()),
-                ("frag_offsets", lib.frag_offsets.bytes()),
-            ],
-        );
+        crate::memlog::report("library steady state", &lib.resident_parts());
         tracing::info!(
             library = precursors,
             candidates = ncand,
@@ -1371,8 +1372,7 @@ impl Library {
         let mut frag_offsets: Vec<u64> = Vec::with_capacity(n + 1);
         frag_offsets.push(0);
         let mut prec_mz = Vec::with_capacity(n);
-        let (mut pfid, mut base, mut charge, mut irt, mut dec) = (
-            Vec::with_capacity(n),
+        let (mut base, mut charge, mut irt, mut dec) = (
             Vec::with_capacity(n),
             Vec::with_capacity(n),
             Vec::with_capacity(n),
@@ -1389,7 +1389,6 @@ impl Library {
                 *frag_offsets.last().unwrap() as usize,
                 "from_candidates: fragments must tile the arrays in candidate order"
             );
-            pfid.push(cd.peptidoform_id);
             base.push(cd.base_peptide_id);
             charge.push(cd.charge);
             irt.push(cd.predicted_irt);
@@ -1406,7 +1405,6 @@ impl Library {
             "from_candidates: fragments must tile the arrays in candidate order"
         );
         Library {
-            peptidoform_id: pfid,
             base_peptide_id: base,
             charge,
             predicted_irt: irt,
@@ -1459,7 +1457,6 @@ impl Library {
     pub fn cand(&self, cid: u32) -> CandInfo<'_> {
         let c = cid as usize;
         CandInfo {
-            peptidoform_id: self.peptidoform_id[c],
             base_peptide_id: self.base_peptide_id[c],
             peptidoform: self.peptidoform(cid),
             charge: self.charge[c],
@@ -1470,10 +1467,28 @@ impl Library {
         }
     }
 
+    /// The library's buffers and their payload bytes (the `library steady state` memory log).
+    fn resident_parts(&self) -> [(&'static str, usize); 8] {
+        [
+            ("frag_mz", crate::memlog::bytes_of(&self.frag_mz)),
+            ("frag_int", crate::memlog::bytes_of(&self.frag_int)),
+            ("frag_name_id", crate::memlog::bytes_of(&self.frag_name_id)),
+            ("idx_mz", crate::memlog::bytes_of(&self.idx_mz)),
+            ("idx_cid", crate::memlog::bytes_of(&self.idx_cid)),
+            ("idx_int", crate::memlog::bytes_of(&self.idx_int)),
+            ("precursor_columns", self.precursor_bytes()),
+            ("frag_offsets", self.frag_offsets.bytes()),
+        ]
+    }
+
+    /// The payload bytes the library holds (the total of the `library steady state` log).
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.resident_parts().iter().map(|(_, b)| b).sum()
+    }
+
     /// Bytes held by the per-candidate columns (for the memory log).
     fn precursor_bytes(&self) -> usize {
-        crate::memlog::bytes_of(&self.peptidoform_id)
-            + crate::memlog::bytes_of(&self.base_peptide_id)
+        crate::memlog::bytes_of(&self.base_peptide_id)
             + crate::memlog::bytes_of(&self.charge)
             + crate::memlog::bytes_of(&self.predicted_irt)
             + crate::memlog::bytes_of(&self.is_decoy)
@@ -1783,7 +1798,6 @@ mod tests {
         for c in 0..3 {
             let (a, b) = (part.cand(c as u32), full.cand(c as u32 + 1));
             assert_eq!(a.peptidoform, b.peptidoform);
-            assert_eq!(a.peptidoform_id, b.peptidoform_id);
             assert_eq!(a.base_peptide_id, b.base_peptide_id);
             assert_eq!(a.precursor_mz, b.precursor_mz);
             assert_eq!(a.is_decoy, b.is_decoy);
@@ -1840,10 +1854,7 @@ mod tests {
         assert_eq!(by_span.frag_offsets, lib.frag_offsets);
         for c in 0..3u32 {
             let (a, b) = (by_span.cand(c), lib.cand(c));
-            assert_eq!(
-                (a.peptidoform_id, a.base_peptide_id, a.charge),
-                (b.peptidoform_id, b.base_peptide_id, b.charge)
-            );
+            assert_eq!((a.base_peptide_id, a.charge), (b.base_peptide_id, b.charge));
             assert_eq!(by_span.frag_range(c), lib.frag_range(c));
             assert_eq!((a.peptidoform, a.protein), (b.peptidoform, b.protein));
             assert_eq!(
@@ -2846,8 +2857,8 @@ mod tests {
         let part = load_range(&p, &f, 440.0, 530.0).unwrap();
         assert_eq!(part.n_candidates(), 3);
         // Local ids are positions, so what pins the span is that local 0..3 hold file rows
-        // 1..4: their peptidoform ids are 11, 12, 13, and the offset records row 1.
-        assert_eq!(part.peptidoform_id, vec![11, 12, 13]);
+        // 1..4: their base peptide ids are 21, 22, 23, and the offset records row 1.
+        assert_eq!(part.base_peptide_id, vec![21, 22, 23]);
         assert_eq!(part.global_offset, 1);
     }
 
@@ -3002,7 +3013,6 @@ mod tests {
                 prots[i]
             };
             assert_eq!(v.protein, want_prot);
-            assert_eq!(v.peptidoform_id, [7, 7, 8, 8, 9, 9][i]);
             assert_eq!(v.base_peptide_id, [3, 3, 4, 4, 5, 5][i]);
             assert_eq!(v.charge, [2, 3, 2, 4, 1, 2][i]);
             assert_eq!(
@@ -3095,10 +3105,7 @@ mod tests {
                             "{what}: candidate {c}"
                         );
                         assert_eq!(a.predicted_irt.to_bits(), b.predicted_irt.to_bits());
-                        assert_eq!(
-                            (a.peptidoform_id, a.base_peptide_id),
-                            (b.peptidoform_id, b.base_peptide_id)
-                        );
+                        assert_eq!(a.base_peptide_id, b.base_peptide_id);
                     }
                     assert!(mz.frag_int.is_empty() && mz.frag_name_id.is_empty());
                     assert!(mz.frag_name_dict.is_empty());

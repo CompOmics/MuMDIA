@@ -1034,58 +1034,6 @@ fn learn_decision(
     Ok(out)
 }
 
-/// The full peak lists of `rows` (ascending, distinct) of `ms2`, in that order.
-fn read_rows(ms2: &str, rows: &[u32]) -> Result<Vec<Vec<mumdia_core::types::Peak>>> {
-    let t = TableFile::open(ms2)?;
-    let parts = t.row_group_parts()?;
-    let mut first = Vec::with_capacity(parts.len());
-    let mut acc = 0usize;
-    for p in &parts {
-        first.push(acc);
-        acc += p.nrows;
-    }
-    let got: Vec<Result<Vec<Vec<mumdia_core::types::Peak>>>> = parts
-        .par_iter()
-        .zip(first.par_iter())
-        .map(|(p, &f0)| {
-            let a = rows.partition_point(|&r| (r as usize) < f0);
-            let b = rows.partition_point(|&r| (r as usize) < f0 + p.nrows);
-            let mut out = Vec::with_capacity(b - a);
-            if a == b {
-                return Ok(out);
-            }
-            let mut k = a;
-            let mut row = f0;
-            p.for_each_batch(Some(&["mz", "intensity"]), 1024, |batch| {
-                let mza = crate::spectra::list_col(batch, "mz")?;
-                let ina = crate::spectra::list_col(batch, "intensity")?;
-                for i in 0..mza.len() {
-                    if k < b && rows[k] as usize == row {
-                        let (mz, inten) = (mza.row_slice(i, "mz")?, ina.row_slice(i, "intensity")?);
-                        let n = mz.len().min(inten.len());
-                        out.push(
-                            mz[..n]
-                                .iter()
-                                .zip(&inten[..n])
-                                .map(|(&mz, &intensity)| mumdia_core::types::Peak { mz, intensity })
-                                .collect(),
-                        );
-                        k += 1;
-                    }
-                    row += 1;
-                }
-                Ok(())
-            })?;
-            Ok(out)
-        })
-        .collect();
-    let mut all = Vec::with_capacity(rows.len());
-    for g in got {
-        all.extend(g?);
-    }
-    Ok(all)
-}
-
 /// The centroid offsets (steps) of the Q1-deconvolved evidence for `psms` (at most
 /// [`q1dec::LEARN_ANCHORS`], every k-th): over the steps of each one's seed-scan cycle within
 /// the calibrated window's reach plus [`q1dec::LEARN_MARGIN_STEPS`] of its expected centre,
@@ -1134,7 +1082,7 @@ fn deconvolution_offsets(
     }
     rows.sort_unstable();
     rows.dedup();
-    let peaks = read_rows(ms2, &rows)?;
+    let peaks = crate::spectra::read_ms2_rows(ms2, &rows)?;
     let empty: Vec<mumdia_core::types::Peak> = Vec::new();
     let peaks_of = |r: u32| -> &[mumdia_core::types::Peak] {
         match rows.binary_search(&r) {

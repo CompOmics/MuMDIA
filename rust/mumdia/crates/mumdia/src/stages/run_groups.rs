@@ -583,6 +583,8 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
             info!(stage = %"search-seed", group = b.index, "run: stage start");
             let written = search_seed::run_hashed(search_seed::SearchSeedParams {
             observed_im_q: cfg.rt_im_train.seed_observed_im_q(),
+            // A band seeds for `seed-pool`, which pools its calibrants at the pooled q.
+            anchor_ladder: None,
                 precursor_span: Some((first, n)),
                 ms2: &g.converted.ms2,
                 library_precursors: g.lib_precursors,
@@ -970,6 +972,7 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
                     cfg: &cfg.rt_im_train,
                     config_hash: ch,
                     im_window_floor: None,
+                    im_psms: None,
                 },
             )?;
             if keep_records {

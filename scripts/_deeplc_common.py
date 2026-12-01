@@ -170,16 +170,22 @@ def unique_standard_bases(bases):
     """Unique stripped sequences in first-occurrence order, standard residues only.
 
     What the per-row loop `if b not in seen and is_std(pf)` produced, computed in Arrow so
-    a library of 1e7 to 1e8 rows does not become that many Python strings and a set. The
-    per-chunk uniques are widened to large_string before they are joined: at 1e8 rows they
-    can pass the 2 GiB offset limit of `string`.
+    a library of 1e7 to 1e8 rows does not become that many Python strings and a set. One
+    hash pass over the chunks in order gives the first-occurrence order the per-chunk pass
+    gave, without its copies: on a library sorted by m/z a chunk's uniques are nearly all its
+    rows, so that pass held the column twice more and was the worker's memory peak (10.9M
+    rows: 2.11 GiB against 1.61). Where the uniques could pass the 2 GiB offset limit of
+    `string`, which 1e8 rows can, the per-chunk pass widens to large_string before joining.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    parts = [pc.unique(chunk).cast(pa.large_string()) for chunk in bases.chunks]
-    if not parts:
+    if not bases.chunks:
         return pa.array([], pa.large_string())
-    uniq = parts[0] if len(parts) == 1 else pc.unique(pa.concat_arrays(parts))
+    if pa.types.is_large_string(bases.type) or bases.nbytes < 2**31 - 1:
+        uniq = pc.unique(bases).cast(pa.large_string())
+    else:
+        parts = [pc.unique(chunk).cast(pa.large_string()) for chunk in bases.chunks]
+        uniq = parts[0] if len(parts) == 1 else pc.unique(pa.concat_arrays(parts))
     stripped = pc.replace_substring_regex(uniq, pattern=MOD_RE, replacement="")
     return uniq.filter(pc.match_substring_regex(stripped, pattern=STD_FULL_RE))

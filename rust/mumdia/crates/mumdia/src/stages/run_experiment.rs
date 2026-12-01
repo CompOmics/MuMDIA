@@ -616,6 +616,7 @@ fn seed_run(
     let seed = format!("{out}/seed_psms.parquet");
     search_seed::run(search_seed::SearchSeedParams {
         observed_im_q: cfg.rt_im_train.seed_observed_im_q(),
+        anchor_ladder: cfg.rt_im_train.seed_anchor_ladder(),
         precursor_span: None,
         fragment_offset: None,
         // One reader at a time, as in the ungrouped `run`.
@@ -1294,6 +1295,17 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     // `extract.prec_tol_ppm` unset is 10 ppm when every run is a diaPASEF `.d`, recorded as
     // such; in an experiment that mixes the two, each run's extract resolves its own.
     resolved.resolve_prec_tol_ppm(p.mzmls.iter().all(|m| crate::instrument::input_has_im(m)));
+    // `search_seed.rt_prior = auto` is `soft` when every run is a diaPASEF `.d`, `off`
+    // otherwise, including an experiment that mixes the two.
+    resolved.resolve_seed_rt_prior(p.mzmls.iter().all(|m| crate::instrument::input_has_im(m)));
+    // `convert.tdf_min_points = "auto"` resolves once for the experiment, on the median MS2
+    // load of its diaPASEF runs, so every run is converted with one centroid floor.
+    let tdf_min_points_auto = crate::stages::convert::resolve_tdf_min_points(
+        &mut resolved,
+        p.mzmls,
+        p.lib_precursors,
+        "run-experiment",
+    )?;
     // The ZT Scan analysis resolves once for the experiment as well, so every run is scored
     // with one feature set: on when every run is a SCIEX ZT Scan DIA run, off otherwise, with a
     // warning when only some are (`ztscan`, docs/37_ztscan.md, "Automatic for ZT Scan files").
@@ -1580,6 +1592,11 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     let mut plan =
         crate::sched::resolve_for_host(cfg.experiment.parallel_runs, n_runs, threads_budget);
     let par = plan.par;
+    // An explicit count runs its chains in chunks of `par` (here and in the second pass), so
+    // an `"auto"` extract memory budget takes that share from here on. The automatic plan
+    // declares its own count per phase (`RunConcurrency::map_pooled`).
+    let _chains = (!plan.is_auto() && par > 1 && n_runs > 1)
+        .then(|| crate::sched::ChainsInFlight::declare(par.min(n_runs)));
     if plan.is_auto() {
         info!(
             parallel_runs = plan.par,
@@ -1821,6 +1838,8 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     let mut first_window: Option<crate::sched::PeakWindow> = None;
     // What that window measured, for the log.
     let mut first_step = "the first run's chain";
+    // Whether that step left out a retrace the chains will run (the RT bootstrap search).
+    let mut first_without_retrace = false;
     // The run whose adaptation the others reuse under `first_run_only` (`adapting_run`).
     let mut adapting = 0;
     // The automatic plan from before the chains were cut to one at a time for their DeepLC
@@ -2153,6 +2172,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 first_window = Some(window);
                 if adapted.searched {
                     first_step = "the adapting run's retention-time adaptation (a search of it)";
+                    first_without_retrace = cfg.retrace.enabled;
                 } else {
                     // Nothing of a search ran in this process yet, so the finish runs
                     // alone and is measured, as before; its tables take their place in run
@@ -2214,6 +2234,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         // reading to take, the first one runs alone now so the rest are sized on its
         // measured peak. Without a reading that would only cost concurrency.
         let mut queue: &[usize] = &rest;
+        let mut measure_first_chain = false;
         if adapts_rt_library && shared_ft.is_none() {
             uncut = Some(plan);
             plan = crate::sched::one_at_a_time_for_sidecars(plan, threads_budget, "run-experiment");
@@ -2225,11 +2246,29 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 first_step,
                 w,
             );
-        } else if first == 0
-            && plan.par > 1
-            && rest.len() > 1
-            && crate::sched::memory_reading().is_some()
-        {
+            // The bootstrap search did not retrace, and retrace runs beside the next chain's
+            // extract. When the plan has little room above that search's peak, a whole
+            // chain runs alone and sizes the rest as well (`bound_by_measured_peak` only
+            // lowers, so the plan is the smaller of the two); with ample room it stands.
+            if first_without_retrace
+                && plan.par > 1
+                && crate::sched::memory_reading()
+                    .is_some_and(|m| !crate::sched::fits_unmeasured_part(plan, m))
+            {
+                info!(
+                    parallel_runs = plan.par,
+                    margin = crate::sched::UNMEASURED_MARGIN,
+                    "run-experiment: the retention-time bootstrap search did not retrace, and \
+                     the plan sized on it would not fit a chain {}x its peak; running one whole \
+                     chain alone to size the rest",
+                    crate::sched::UNMEASURED_MARGIN
+                );
+                measure_first_chain = true;
+            }
+        } else {
+            measure_first_chain = first == 0 && crate::sched::memory_reading().is_some();
+        }
+        if measure_first_chain && plan.par > 1 && rest.len() > 1 {
             let i = rest[0];
             info!(run = %names[i], i = i + 1, n = n_runs, "run-experiment: per-run chain, alone to size the rest (parallel_runs = auto)");
             // On the engine's whole pool, exactly as the sequential loop runs it, from a
@@ -2518,8 +2557,32 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             let spectra: Vec<String> = (0..n_runs)
                 .map(|i| format!("{}/spectra/spectra_ms2.parquet", d(&names[i])))
                 .collect();
+            // The mass calibration each run's first-pass extract matched with: the bootstrap
+            // search's on a run recalibrated from it (`rt_im_train.bootstrap_im_mass_anchors`),
+            // else the seed's. The second pass, when it ran, keeps the first-pass seed's, as
+            // before.
             let mass_cals: Vec<String> = (0..n_runs)
-                .map(|i| crate::masscal::json_path(&format!("{}/seed_psms.parquet", d(&names[i]))))
+                .map(|i| {
+                    let run = d(&names[i]);
+                    let seed = format!("{run}/seed_psms.parquet");
+                    let has_im = crate::instrument::spectra_has_im(&format!(
+                        "{run}/spectra/spectra_ms2.parquet"
+                    ));
+                    second
+                        .is_none()
+                        .then(|| {
+                            crate::stages::rt_bootstrap::recalibration(
+                                cfg,
+                                &run,
+                                &seed,
+                                has_im,
+                                crate::stages::rt_bootstrap::recal::bootstrapped_here(&run),
+                            )
+                        })
+                        .flatten()
+                        .and_then(|r| r.mass_cal)
+                        .unwrap_or_else(|| crate::masscal::json_path(&seed))
+                })
                 .collect();
             let extracted: Vec<Option<String>> = (0..n_runs)
                 .map(|i| match &second {
@@ -2972,6 +3035,10 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             .filter_map(|(n, c)| c.as_ref().map(|c| (n.clone(), json!(c))))
             .collect();
         m.insert("conditions".to_string(), serde_json::Value::Object(map));
+    }
+    // `convert.tdf_min_points = "auto"`: the decision and every run's MS2 load, only then.
+    if let (Some(a), Some(m)) = (&tdf_min_points_auto, manifest.as_object_mut()) {
+        m.insert("tdf_min_points_auto".to_string(), a.clone());
     }
     // The input of each run, when the run names were derived from the inputs.
     if let (Some(ri), Some(m)) = (&run_inputs, manifest.as_object_mut()) {
