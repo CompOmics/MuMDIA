@@ -257,7 +257,7 @@ than a number. Both are recorded in every run's `manifest.json`.
 ### Added
 
 - **visDIA shows the CV of the peptides you list (#374).** The desktop application pins visDIA
-  at e0b4bf2 (CompOmics/visDIA#17), whose Quant QC page has a card "CVs of your peptides": paste or type peptides,
+  at 5dbe8d7 (CompOmics/visDIA#17), whose Quant QC page has a card "CVs of your peptides": paste or type peptides,
   peptidoforms or protein accessions, and it shows, per condition, the CV of each matched
   precursor (with the number of runs that had a value), the median CV and count of the list
   next to those of every precursor, and the entries that matched no precursor as not
