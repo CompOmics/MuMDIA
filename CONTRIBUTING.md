@@ -53,7 +53,7 @@ changes. `--check` also regenerates both from copies of every input with blank l
 inserted and fails if the result differs, which keeps a line dependency from coming
 back; `--self-test` runs that check alone.
 
-CI runs all of the above on Linux, the tests also on macOS and Windows, and the
+CI runs all of the above on Linux, the tests also on Windows (and on macOS weekly), and the
 release build also on Windows, where the smoke test runs it; a job skips its steps when
 the change touches nothing it checks (docs/14, "CI workflow"). A pull request that
 fails any of them will not be merged.
