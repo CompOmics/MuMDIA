@@ -3364,11 +3364,115 @@
                   "name": "RustSec",
                   "url": "https://rustsec.org/advisories/RUSTSEC-2026-0459"
                 }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0391",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0391"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0395",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0395"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0396",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0396"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0397",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0397"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0398",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0398"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0399",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0399"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0400",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0400"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0401",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0401"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0402",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0402"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0403",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0403"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0404",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0404"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0405",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0405"
+                }
+              },
+              {
+                "type": "security",
+                "id": "RUSTSEC-2026-0406",
+                "source": {
+                  "name": "RustSec",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2026-0406"
+                }
               }
             ]
           }
         ],
-        "notes": "Vendored copy of timsrust 0.4.2 from crates.io (upstream commit 50d5c5ce); MuMDIA changed only its Cargo.toml, raising rusqlite from 0.32 to 0.41 (with fallible_uint) so the bundled SQLite is fixed for RUSTSEC-2026-0459. The Rust sources are unmodified."
+        "notes": "Vendored copy of timsrust 0.4.2 from crates.io (upstream commit 50d5c5ce); MuMDIA changed only its Cargo.toml, raising rusqlite from 0.32 to 0.41 (with fallible_uint) so the bundled SQLite is fixed for RUSTSEC-2026-0459, and zstd from 0.13 to 0.14.3 for RUSTSEC-2026-0391 and -0395 to -0406. The Rust sources are unmodified."
       }
     },
     {
@@ -4055,49 +4159,11 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/zstd@0.13.3",
-      "name": "zstd",
-      "version": "0.13.3",
-      "purl": "pkg:cargo/zstd@0.13.3",
-      "description": "Binding for the zstd compression library.",
-      "licenses": [
-        {
-          "expression": "MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/gyscos/zstd-rs"
-        }
-      ]
-    },
-    {
-      "type": "library",
       "bom-ref": "pkg:cargo/zstd@0.14.3",
       "name": "zstd",
       "version": "0.14.3",
       "purl": "pkg:cargo/zstd@0.14.3",
       "description": "Binding for the zstd compression library.",
-      "licenses": [
-        {
-          "expression": "BSD-3-Clause"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/gyscos/zstd-rs"
-        }
-      ]
-    },
-    {
-      "type": "library",
-      "bom-ref": "pkg:cargo/zstd-safe@7.3.0",
-      "name": "zstd-safe",
-      "version": "7.3.0",
-      "purl": "pkg:cargo/zstd-safe@7.3.0",
-      "description": "Safe low-level bindings for the zstd compression library.",
       "licenses": [
         {
           "expression": "BSD-3-Clause"
@@ -5376,7 +5442,7 @@
         "pkg:cargo/rayon@1.12.0",
         "pkg:cargo/rusqlite@0.41.1",
         "pkg:cargo/thiserror@1.0.69",
-        "pkg:cargo/zstd@0.13.3"
+        "pkg:cargo/zstd@0.14.3"
       ]
     },
     {
@@ -5589,12 +5655,6 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/zstd-safe@7.3.0",
-      "dependsOn": [
-        "pkg:cargo/zstd-sys@2.1.2+zstd.1.5.7"
-      ]
-    },
-    {
       "ref": "pkg:cargo/zstd-safe@8.2.0",
       "dependsOn": [
         "pkg:cargo/zstd-sys@2.1.2+zstd.1.5.7"
@@ -5605,12 +5665,6 @@
       "dependsOn": [
         "pkg:cargo/cc@1.2.65",
         "pkg:cargo/pkg-config@0.3.34"
-      ]
-    },
-    {
-      "ref": "pkg:cargo/zstd@0.13.3",
-      "dependsOn": [
-        "pkg:cargo/zstd-safe@7.3.0"
       ]
     },
     {

@@ -254,6 +254,34 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Security
+
+- **The diaPASEF reader's zstd advisories (RUSTSEC-2026-0391, -0395 to -0406) are fixed by
+  patching the vendored timsrust instead of being ignored (#329).** timsrust 0.4.2 required
+  `zstd` 0.13, and the engine linked `zstd` 0.13.3 / `zstd-safe` 7.3.0 for it beside the
+  fixed 0.14.3 / 8.2.0 that parquet uses. timsrust 0.6.8 is no way out: its `timsrust-tdf`
+  still requires `zstd` ^0.13, and its `filemanager` requires a `rusqlite` whose SQLite
+  carries RUSTSEC-2026-0459. The vendored copy's manifest now asks for `zstd` 0.14.3, so the
+  graph holds one `zstd`; the reader calls only `zstd::decode_all`, whose signature 0.14
+  keeps, and its Rust sources are unmodified. Both versions linked the same `zstd-sys`, so
+  the same C library decodes the frames: `mumdia convert` writes byte-identical files from a
+  timsTOF Pro and a timsTOF Ultra 2 diaPASEF run (the reports differ only in `elapsed_ms`).
+  `ci/cargo_audit.sh` drops the thirteen
+  ignores; `RUSTSEC-2026-0595` (parquet) is still ignored.
+### Added
+
+- **visDIA shows the CV of the peptides you list (#374).** The desktop application pins visDIA
+  at 5dbe8d7 (CompOmics/visDIA#17), whose Quant QC page has a card "CVs of your peptides": paste or type peptides,
+  peptidoforms or protein accessions, and it shows, per condition, the CV of each matched
+  precursor (with the number of runs that had a value), the median CV and count of the list
+  next to those of every precursor, and the entries that matched no precursor as not
+  identified. The CVs are the page's own (the same quantity, conditions, keys and rule as the
+  "CVs within conditions" card: sample standard deviation over mean of the linear MaxLFQ, or
+  per-run quant, quantities of the runs of a condition). The viewer's conditions now start
+  from the ones the search was given (`experiment.conditions` of the manifest), and a run
+  without a recorded input file is suggested a condition from its run name
+  (env/console-visdia-requirements.txt). No engine output changes.
+
 ### Fixed
 
 - **diaPASEF: extract's memory refusals no longer suggest isolation-window groups (#350).** When
