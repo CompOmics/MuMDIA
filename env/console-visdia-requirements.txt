@@ -49,5 +49,13 @@
 # and the viewer read a ZT Scan run with chromatograms_q1.parquet v6 (200 of 200 sampled
 # targets drawn from it, values equal to the viewer's own collapse of the steps) and the
 # same run without it (the fallback).
+# 5dbe8d7 (the merge of CompOmics/visDIA#17; same tree as e0b4bf2) adds to 0ce3224 a card "CVs of your peptides" on the Quant QC page
+# (CompOmics/visDIA#17, CompOmics/MuMDIA#374): the CVs of a pasted list of peptides,
+# peptidoforms or proteins per condition, next to every precursor's, with the entries that
+# matched nothing listed as not identified; the conditions start from the manifest's
+# experiment.conditions, and a run without a recorded input is suggested from its name.
+# Checked on 2026-12-01: the viewer's test suite passed (1473 tests), a fresh install of
+# this file resolved duckdb 1.5.6 and dash 4.5.2, and the card served a local six-run HYE
+# experiment (82 precursors from 4 of 6 entries, conditions A and B from the run names).
 # Move the pin together with a check of that kind.
-mumdia-viewer @ https://github.com/CompOmics/visDIA/archive/0ce3224fe29ab0577d088918057c6fe636890b7c.zip
+mumdia-viewer @ https://github.com/CompOmics/visDIA/archive/5dbe8d7fdff39d264985da976fb327de52704294.zip

@@ -643,9 +643,10 @@ compiles, so no new toolchain is required. The graph keeps one `zstd-sys` and on
 `libsqlite3-sys` (both are `links` crates); `rusqlite` is pinned to timsrust's minor
 version for that reason. The timsrust that builds is a vendored copy,
 `rust/mumdia/vendor/timsrust`, wired in through `[patch.crates-io]`: the published 0.4.2
-requires `rusqlite` 0.32, whose bundled SQLite carries RUSTSEC-2026-0459, and the copy
-differs from it only in its manifest, which asks for `rusqlite` 0.41. The header of that
-manifest lists every change.
+requires `rusqlite` 0.32, whose bundled SQLite carries RUSTSEC-2026-0459, and `zstd`
+0.13, which carries RUSTSEC-2026-0391 and -0395 to -0406. The copy differs from it only in
+its manifest, which asks for `rusqlite` 0.41 and `zstd` 0.14.3. The header of that manifest
+lists every change.
 
 ### The native diaPASEF reader
 

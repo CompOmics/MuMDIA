@@ -9,7 +9,7 @@ accompanies it in every release archive and in the container image.
 
 ## Obligations
 
-208 third-party crates. Every one declares an SPDX expression; none is
+206 third-party crates. Every one declares an SPDX expression; none is
 unspecified.
 
 The following copyleft identifiers appear, in each case as one arm of a
@@ -24,9 +24,9 @@ Licence identifiers by crate count:
 
 | SPDX identifier | crates |
 |---|---|
-| `MIT` | 174 |
+| `MIT` | 173 |
 | `Apache-2.0` | 163 |
-| `BSD-3-Clause` | 6 |
+| `BSD-3-Clause` | 5 |
 | `Apache-2.0 WITH LLVM-exception` | 4 |
 | `Unlicense` | 4 |
 | `Zlib` | 4 |
@@ -245,9 +245,7 @@ Licence identifiers by crate count:
 | `zerocopy-derive` | 0.8.52 | BSD-2-Clause OR Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/google/zerocopy](https://github.com/google/zerocopy) |
 | `zlib-rs` | 0.6.8 | Zlib | - | [https://github.com/trifectatechfoundation/zlib-rs](https://github.com/trifectatechfoundation/zlib-rs) |
 | `zmij` | 1.0.21 | MIT | - | [https://github.com/dtolnay/zmij](https://github.com/dtolnay/zmij) |
-| `zstd` | 0.13.3 | MIT | - | [https://github.com/gyscos/zstd-rs](https://github.com/gyscos/zstd-rs) |
 | `zstd` | 0.14.3 | BSD-3-Clause | - | [https://github.com/gyscos/zstd-rs](https://github.com/gyscos/zstd-rs) |
-| `zstd-safe` | 7.3.0 | BSD-3-Clause | - | [https://github.com/gyscos/zstd-rs](https://github.com/gyscos/zstd-rs) |
 | `zstd-safe` | 8.2.0 | BSD-3-Clause | - | [https://github.com/gyscos/zstd-rs](https://github.com/gyscos/zstd-rs) |
 | `zstd-sys` | 2.1.2+zstd.1.5.7 | BSD-3-Clause | - | [https://github.com/gyscos/zstd-rs](https://github.com/gyscos/zstd-rs) |
 
@@ -258,7 +256,7 @@ published on crates.io. Each remains the upstream authors' work under the licenc
 listed above, and its notices below are read from that copy; the modification is
 MuMDIA's, and the modified files say so.
 
-- `timsrust` 0.4.2 (`rust/mumdia/vendor/timsrust`): Vendored copy of timsrust 0.4.2 from crates.io (upstream commit 50d5c5ce); MuMDIA changed only its Cargo.toml, raising rusqlite from 0.32 to 0.41 (with fallible_uint) so the bundled SQLite is fixed for RUSTSEC-2026-0459. The Rust sources are unmodified.
+- `timsrust` 0.4.2 (`rust/mumdia/vendor/timsrust`): Vendored copy of timsrust 0.4.2 from crates.io (upstream commit 50d5c5ce); MuMDIA changed only its Cargo.toml, raising rusqlite from 0.32 to 0.41 (with fallible_uint) so the bundled SQLite is fixed for RUSTSEC-2026-0459, and zstd from 0.13 to 0.14.3 for RUSTSEC-2026-0391 and -0395 to -0406. The Rust sources are unmodified.
 
 ## Licence texts
 
@@ -370,7 +368,7 @@ licence text alone does not discharge the obligation: MIT requires the copyright
 notice in all copies, BSD requires it retained, and Apache-2.0 section 4(d)
 requires the contents of a NOTICE file to be propagated.
 
-Notices recovered for 149 of 208 crates (the remainder ship no copyright line in a licence file; see their repositories, linked above).
+Notices recovered for 147 of 206 crates (the remainder ship no copyright line in a licence file; see their repositories, linked above).
 
 **adler2 2.0.1**
 
@@ -997,15 +995,7 @@ Notices recovered for 149 of 208 crates (the remainder ship no copyright line in
 - Copyright 2023 The Fuchsia Authors
 - Copyright 2019 The Fuchsia Authors.
 
-**zstd 0.13.3**
-
-- Copyright (c) 2016 Alexandre Bury
-
 **zstd 0.14.3**
-
-- Copyright (c) 2026, Alexandre Bury
-
-**zstd-safe 7.3.0**
 
 - Copyright (c) 2026, Alexandre Bury
 
