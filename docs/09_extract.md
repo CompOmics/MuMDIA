@@ -324,8 +324,10 @@ the check off. Under `groups.parallel` each band in flight gets its share. The r
 the estimate, the ceiling and, when one window holds more than 100,000 MS2 spectra or every
 spectrum of the run, the all-ion layout and the convert key that undoes the case it was
 written for; on a path that holds the whole run it names the setting that put it there
-instead of `windows_in_flight`, which does not bound that path. The key is not part of the
-canonical configuration.
+instead of `windows_in_flight`, which does not bound that path. It names isolation-window
+groups (`groups.window_groups`) as a remedy only on spectra without 1/K0: grouped runs are
+refused on diaPASEF input (docs/35_diapasef.md), so there it names the extract settings alone,
+with `extract.memory_budget_gib` ("Memory budget" below) in place of the groups. The key is not part of the canonical configuration.
 
 Every run logs the estimate (`extract: estimated hit store`, `resident_gib`, `run_gib`,
 `busiest_window_scans`) and, on the streamed path, the matches the tasks actually returned

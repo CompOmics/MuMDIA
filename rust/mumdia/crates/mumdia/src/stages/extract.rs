@@ -2533,9 +2533,25 @@ fn loaded_bytes(
     (lib.resident_bytes() + ms2 + ms1 + windows + mask) as f64
 }
 
+/// The isolation-window groups remedy, which the refusals below name only on spectra without
+/// 1/K0 (`has_im`): grouped runs are refused on diaPASEF input (`run::refuse_unsupported_on_4d`).
+fn band_remedy(has_im: bool) -> Option<&'static str> {
+    (!has_im).then_some(
+        "search the run in isolation-window groups (groups.window_groups), each of which holds \
+         a band of the library",
+    )
+}
+
 /// Log the estimate, and refuse when it passes the ceiling (divided among `sibling_bands`
-/// bands in flight).
-fn check_footprint(fp: &Footprint, cfg: &ExtractConfig, sibling_bands: usize) -> Result<()> {
+/// bands in flight). `has_im`: the spectra carry 1/K0, where the refusals do not suggest
+/// isolation-window groups ([`band_remedy`]).
+fn check_footprint(
+    fp: &Footprint,
+    cfg: &ExtractConfig,
+    sibling_bands: usize,
+    has_im: bool,
+) -> Result<()> {
+    let bands_hint = band_remedy(has_im);
     let busiest = fp.busiest();
     info!(
         resident_gib = format!("{:.2}", fp.resident_bytes() / GIB),
@@ -2588,10 +2604,9 @@ fn check_footprint(fp: &Footprint, cfg: &ExtractConfig, sibling_bands: usize) ->
                 warn!("{msg}; extracting with the smallest hit budget");
             } else {
                 anyhow::bail!(
-                    "{msg}. Raise the budget, search the run in isolation-window groups \
-                     (groups.window_groups), each of which holds a band of the library, or set \
-                     extract.memory_budget_gib to \"auto\" to run past it with a warning \
-                     (docs/09_extract.md, \"Memory budget\")."
+                    "{msg}. Raise the budget, {}or set extract.memory_budget_gib to \"auto\" to \
+                     run past it with a warning (docs/09_extract.md, \"Memory budget\").",
+                    bands_hint.map_or(String::new(), |b| format!("{b}, "))
                 );
             }
         }
@@ -2636,17 +2651,18 @@ fn check_footprint(fp: &Footprint, cfg: &ExtractConfig, sibling_bands: usize) ->
             .collect();
             format!(
                 "This extraction holds the whole run's matches at once ({}), which \
-                 extract.windows_in_flight does not bound: leave that off, or search the run in \
-                 isolation-window groups (groups.window_groups), each of which holds a band of \
-                 the library.",
-                causes.join(", ")
+                 extract.windows_in_flight does not bound: leave that off{}.",
+                causes.join(", "),
+                bands_hint.map_or(String::new(), |b| format!(", or {b}"))
             )
         }
         _ => format!(
-            "Lower extract.hit_budget_gib or extract.windows_in_flight (now {}), or search the \
-             run in isolation-window groups (groups.window_groups), each of which holds a band \
-             of the library.",
-            fp.in_flight
+            "Lower extract.hit_budget_gib or extract.windows_in_flight (now {}), or {}.",
+            fp.in_flight,
+            bands_hint.unwrap_or(
+                "set extract.memory_budget_gib, which bounds the whole extraction \
+                 (docs/09_extract.md, \"Memory budget\")"
+            )
         ),
     };
     let band_note = if sibling_bands > 1 {
@@ -5318,7 +5334,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             loaded,
             memory,
         );
-        check_footprint(&fp, p.cfg, p.sibling_bands)?;
+        check_footprint(&fp, p.cfg, p.sibling_bands, has_im)?;
         (budget_hits, load_hits)
     };
     if !streamed && !two_pass {
@@ -9008,7 +9024,7 @@ mod accumulate_tests {
             max_footprint_gib: Some(0.0),
             ..ExtractConfig::default()
         };
-        assert!(check_footprint(&fp(Some((8.0 * GIB, false))), &c, 1).is_ok());
+        assert!(check_footprint(&fp(Some((8.0 * GIB, false))), &c, 1, false).is_ok());
         // A hit budget derived from the budget beside the loaded bytes and the tail fits it.
         let big = WindowLoad {
             hits: 4e9,
@@ -9028,13 +9044,80 @@ mod accumulate_tests {
             Some((budget, false)),
         );
         assert!(fit.corrected_bytes() <= budget * (1.0 + 1e-9));
-        assert!(check_footprint(&fit, &c, 1).is_ok());
-        let err = check_footprint(&fp(Some((2.0 * GIB, false))), &c, 1).unwrap_err();
+        assert!(check_footprint(&fit, &c, 1, false).is_ok());
+        let err = check_footprint(&fp(Some((2.0 * GIB, false))), &c, 1, false).unwrap_err();
         assert!(
             err.to_string().contains("extract.memory_budget_gib"),
             "{err}"
         );
-        assert!(check_footprint(&fp(Some((2.0 * GIB, true))), &c, 1).is_ok());
+        assert!(check_footprint(&fp(Some((2.0 * GIB, true))), &c, 1, false).is_ok());
+    }
+
+    /// Every footprint refusal names isolation-window groups on spectra without 1/K0, with
+    /// the wording it always had, and never on spectra that carry 1/K0, where grouped runs are
+    /// refused (issue #350).
+    #[test]
+    fn footprint_refusals_name_bands_only_without_im() {
+        let load = WindowLoad {
+            lower_mz: 400.0,
+            upper_mz: 410.0,
+            scans: 100,
+            candidates: 100_000,
+            hits: 1e9,
+        };
+        let fp = |streamed, memory| {
+            Footprint::of(
+                vec![load.clone()],
+                streamed,
+                4,
+                1000,
+                None,
+                false,
+                4.0 * GIB,
+                memory,
+            )
+        };
+        const BANDS: &str = "search the run in isolation-window groups (groups.window_groups), \
+                             each of which holds a band of the library";
+        let err = |fp: &Footprint, c: &ExtractConfig, has_im| {
+            check_footprint(fp, c, 1, has_im).unwrap_err().to_string()
+        };
+        // Past an explicit memory budget.
+        let off = ExtractConfig {
+            max_footprint_gib: Some(0.0),
+            ..ExtractConfig::default()
+        };
+        let budget = fp(true, Some((2.0 * GIB, false)));
+        assert!(err(&budget, &off, false).contains(&format!(
+            "Raise the budget, {BANDS}, or set extract.memory_budget_gib to \"auto\""
+        )));
+        let e = err(&budget, &off, true);
+        assert!(!e.contains("window_groups"), "{e}");
+        assert!(
+            e.contains("Raise the budget, or set extract.memory_budget_gib to \"auto\""),
+            "{e}"
+        );
+        // Past the ceiling on the streamed path.
+        let ceiling = ExtractConfig {
+            max_footprint_gib: Some(1.0),
+            ..ExtractConfig::default()
+        };
+        assert!(err(&fp(true, None), &ceiling, false).contains(&format!(
+            "Lower extract.hit_budget_gib or extract.windows_in_flight (now 4), or {BANDS}."
+        )));
+        let e = err(&fp(true, None), &ceiling, true);
+        assert!(!e.contains("window_groups"), "{e}");
+        assert!(e.contains("or set extract.memory_budget_gib"), "{e}");
+        // Past the ceiling on a path that holds the whole run.
+        let whole = ExtractConfig {
+            emit_contested_features: true,
+            ..ceiling
+        };
+        assert!(err(&fp(false, None), &whole, false)
+            .contains(&format!("does not bound: leave that off, or {BANDS}.")));
+        let e = err(&fp(false, None), &whole, true);
+        assert!(!e.contains("window_groups"), "{e}");
+        assert!(e.contains("does not bound: leave that off."), "{e}");
     }
 
     /// diaPASEF slots share an m/z range, so several windows cover one candidate range and
