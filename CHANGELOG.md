@@ -254,7 +254,6 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
-<<<<<<< HEAD
 ### Added
 
 - **visDIA shows the CV of the peptides you list (#374).** The desktop application pins visDIA
@@ -269,8 +268,6 @@ than a number. Both are recorded in every run's `manifest.json`.
   without a recorded input file is suggested a condition from its run name
   (env/console-visdia-requirements.txt). No engine output changes.
 
-||||||| ea3b1f45
-=======
 ### Fixed
 
 - **diaPASEF: extract's memory refusals no longer suggest isolation-window groups (#350).** When
@@ -280,7 +277,6 @@ than a number. Both are recorded in every run's `manifest.json`.
   extract settings (`extract.windows_in_flight`, `extract.hit_budget_gib`,
   `extract.memory_budget_gib`); on input without 1/K0 the wording is unchanged.
 
->>>>>>> origin/main
 ## [0.16.0] - 2026-11-30
 
 ### Added
