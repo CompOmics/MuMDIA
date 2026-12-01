@@ -996,7 +996,7 @@ impl TdfLoad {
 pub const AUTO_SINGLE_ION_INTENSITY_SHARE: f64 = 0.5;
 
 /// `convert.tdf_min_points = "auto"` chooses 2, whatever the load, for a search whose library
-/// holds more precursors than this (or, built from the FASTA, digests non-specifically).
+/// holds more precursors than this (or, built from the FASTA, digests non- or semi-specifically).
 ///
 /// Immunopeptidomics searches are the case: non-specific libraries of 309-379 M precursors
 /// against 14.7 M for the tryptic HYE library, and runs that can sit on the low-load side of

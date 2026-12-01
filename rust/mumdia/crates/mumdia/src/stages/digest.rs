@@ -62,6 +62,9 @@ fn digest_with(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usiz
     if rule.is_non_specific() {
         return digest_non_specific(seq, cfg);
     }
+    if cfg.semi_specific {
+        return digest_semi(seq, cfg, rule);
+    }
     let sites = rule.sites(seq);
     let mut out = Vec::new();
     for i in 0..sites.len().saturating_sub(1) {
@@ -98,6 +101,71 @@ fn digest_with(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usiz
                     && ex.iter().all(|&c| is_standard_residue(c))
                 {
                     out.push((1, end, String::from_utf8_lossy(ex).to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Semi-specific enumeration (`digest.semi_specific`): every peptide of an allowed length
+/// with at most `missed_cleavages` cleavage sites inside it whose N-terminus is specific (a
+/// cleavage site, the protein N-terminus, or residue 1 after an initiator Met under
+/// `n_term_met_excision`) or whose C-terminus is a cleavage site or the protein C-terminus.
+/// The specific peptides, specific at both ends, are among them. First every peptide with a
+/// specific N-terminus, by start then end; then those specific at the C-terminus only, by
+/// end then decreasing start, so no span is emitted twice. A non-standard residue ends the
+/// extension in either direction.
+fn digest_semi(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usize, usize, String)> {
+    let n = seq.len();
+    let mut is_site = vec![false; n + 1];
+    for s in rule.sites(seq) {
+        is_site[s] = true;
+    }
+    let mut n_specific = is_site.clone();
+    if cfg.n_term_met_excision && n > 1 && seq[0] == b'M' {
+        n_specific[1] = true;
+    }
+    let max_missed = cfg.missed_cleavages as usize;
+    let mut out = Vec::new();
+    let mut push = |start: usize, end: usize| {
+        out.push((
+            start,
+            end,
+            String::from_utf8_lossy(&seq[start..end]).to_string(),
+        ))
+    };
+    for start in (0..n).filter(|&s| n_specific[s]) {
+        let mut missed = 0;
+        for end in (start + 1)..=n.min(start + cfg.max_len) {
+            if !is_standard_residue(seq[end - 1]) {
+                break;
+            }
+            if end - start >= cfg.min_len {
+                push(start, end);
+            }
+            // A site at `end` lies inside every longer peptide from `start`.
+            if is_site[end] {
+                missed += 1;
+                if missed > max_missed {
+                    break;
+                }
+            }
+        }
+    }
+    for end in (1..=n).filter(|&e| is_site[e]) {
+        let mut missed = 0;
+        for start in (end.saturating_sub(cfg.max_len)..end).rev() {
+            if !is_standard_residue(seq[start]) {
+                break;
+            }
+            if end - start >= cfg.min_len && !n_specific[start] {
+                push(start, end);
+            }
+            if is_site[start] {
+                missed += 1;
+                if missed > max_missed {
+                    break;
                 }
             }
         }
@@ -272,6 +340,15 @@ pub fn run_hashed(p: DigestParams) -> Result<Written> {
     let proteins = read_fasta(p.fasta)?;
     info!(proteins = proteins.len(), "digest: read fasta");
     let rule = p.cfg.rule().map_err(anyhow::Error::msg)?;
+    if p.cfg.semi_specific {
+        info!(
+            missed_cleavages = p.cfg.missed_cleavages,
+            min_len = p.cfg.min_len,
+            max_len = p.cfg.max_len,
+            "digest: semi-specific (peptides specific at one terminus or both); the search \
+             space is about seventeen times that of the specific digest on a human proteome"
+        );
+    }
     if rule.is_non_specific() {
         let bound = non_specific_upper_bound(&proteins, p.cfg);
         info!(
@@ -483,6 +560,10 @@ pub fn run_hashed(p: DigestParams) -> Result<Written> {
     if let Some(rule) = &p.cfg.cleavage_rule {
         // Recorded only for a custom rule, so a preset's report is what it always was.
         report.params["cleavage_rule"] = json!(rule);
+    }
+    if p.cfg.semi_specific {
+        // Recorded only when on, so a specific digest's report is what it always was.
+        report.params["semi_specific"] = json!(true);
     }
     report.write_for(p.out)?;
 
@@ -802,6 +883,202 @@ mod tests {
         .expect("a collision-free scramble exists");
         assert!(retries > 0);
         assert!(!targets.contains(&il_key(&decoy)));
+    }
+
+    fn semi(missed: u32, min_len: usize, max_len: usize, excision: bool) -> DigestConfig {
+        DigestConfig {
+            missed_cleavages: missed,
+            min_len,
+            max_len,
+            n_term_met_excision: excision,
+            semi_specific: true,
+            ..Default::default()
+        }
+    }
+
+    fn sorted_peptides(v: Vec<(usize, usize, String)>) -> Vec<String> {
+        let mut p: Vec<String> = v.into_iter().map(|x| x.2).collect();
+        p.sort();
+        p
+    }
+
+    /// ACKDER under Trypsin/P (sites 0, 3, 6), derived by hand: with no missed cleavage the
+    /// N-specific A, AC, ACK, D, DE, DER and the C-specific-only K, CK, R, ER; one missed
+    /// cleavage adds ACKD, ACKDE, ACKDER, KDER and CKDER. The six spans specific at neither
+    /// end (C, CKD, CKDE, KD, KDE, E) never appear.
+    #[test]
+    fn semi_specific_matches_a_hand_derived_list() {
+        let mut want0 = vec!["A", "AC", "ACK", "D", "DE", "DER", "K", "CK", "R", "ER"];
+        want0.sort();
+        assert_eq!(
+            sorted_peptides(digest_protein(b"ACKDER", &semi(0, 1, 50, true))),
+            want0
+        );
+        let mut want1 = want0.clone();
+        want1.extend(["ACKD", "ACKDE", "ACKDER", "KDER", "CKDER"]);
+        want1.sort();
+        assert_eq!(
+            sorted_peptides(digest_protein(b"ACKDER", &semi(1, 1, 50, true))),
+            want1
+        );
+        // Length bounds: 2..=3 residues of the missed-cleavage-0 list.
+        let mut want_len: Vec<&str> = want0
+            .iter()
+            .copied()
+            .filter(|p| (2..=3).contains(&p.len()))
+            .collect();
+        want_len.sort();
+        assert_eq!(
+            sorted_peptides(digest_protein(b"ACKDER", &semi(0, 2, 3, true))),
+            want_len
+        );
+    }
+
+    /// The initiator-Met-excised start is a specific N-terminus: MACKDER gives AC (from
+    /// residue 1) only with excision, and ACK both ways (it ends at a site).
+    #[test]
+    fn semi_specific_treats_the_met_excised_start_as_specific() {
+        let on = sorted_peptides(digest_protein(b"MACKDER", &semi(0, 2, 50, true)));
+        let off = sorted_peptides(digest_protein(b"MACKDER", &semi(0, 2, 50, false)));
+        assert!(on.contains(&"AC".to_string()), "{on:?}");
+        assert!(!off.contains(&"AC".to_string()), "{off:?}");
+        assert!(on.contains(&"ACK".to_string()) && off.contains(&"ACK".to_string()));
+        assert!(on.contains(&"MAC".to_string()) && off.contains(&"MAC".to_string()));
+    }
+
+    /// On random sequences the semi-specific digest is exactly the brute-force set (every
+    /// span of an allowed length, standard residues only, at most `missed` sites inside, a
+    /// specific start or a site at its end), emits no span twice, and contains the specific
+    /// digest.
+    #[test]
+    fn semi_specific_equals_brute_force_and_contains_the_specific_digest() {
+        let alphabet = b"KRPKRPMACDEFGHILMNQSTVWYX";
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        for enzyme in [
+            Enzyme::TrypsinP,
+            Enzyme::Trypsin,
+            Enzyme::LysN,
+            Enzyme::AspN,
+        ] {
+            for _ in 0..400 {
+                state = splitmix64(&mut state);
+                let n = 1 + (state % 40) as usize;
+                let seq: Vec<u8> = (0..n)
+                    .map(|_| alphabet[(splitmix64(&mut state) % alphabet.len() as u64) as usize])
+                    .collect();
+                let missed = (splitmix64(&mut state) % 3) as u32;
+                let excision = splitmix64(&mut state).is_multiple_of(2);
+                let (min_len, max_len) = (1 + (state % 4) as usize, 4 + (state % 20) as usize);
+                let cfg = DigestConfig {
+                    enzyme,
+                    ..semi(missed, min_len, max_len, excision)
+                };
+                let rule = cfg.rule().unwrap();
+                let sites = rule.sites(&seq);
+                let site = |i: usize| sites.contains(&i);
+                let n_spec = |i: usize| site(i) || (excision && i == 1 && seq[0] == b'M');
+                let mut brute = Vec::new();
+                for start in 0..n {
+                    for end in start + 1..=n {
+                        let len = end - start;
+                        let inside = (start + 1..end).filter(|&k| site(k)).count();
+                        if len >= min_len
+                            && len <= max_len
+                            && seq[start..end].iter().all(|&c| is_standard_residue(c))
+                            && inside <= missed as usize
+                            && (n_spec(start) || site(end))
+                        {
+                            brute.push((start, end));
+                        }
+                    }
+                }
+                let got: Vec<(usize, usize)> = digest_with(&seq, &cfg, &rule)
+                    .into_iter()
+                    .map(|(a, b, _)| (a, b))
+                    .collect();
+                let mut got_sorted = got.clone();
+                got_sorted.sort();
+                got_sorted.dedup();
+                assert_eq!(got_sorted.len(), got.len(), "a span twice: {got:?}");
+                brute.sort();
+                assert_eq!(
+                    got_sorted,
+                    brute,
+                    "{} {cfg:?}",
+                    String::from_utf8_lossy(&seq)
+                );
+                let specific = DigestConfig {
+                    semi_specific: false,
+                    ..cfg.clone()
+                };
+                for (a, b, _) in digest_with(&seq, &specific, &rule) {
+                    assert!(
+                        got_sorted.binary_search(&(a, b)).is_ok(),
+                        "({a}, {b}) missing"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Through the stage: every semi-specific target gets one paired decoy, no decoy equals a
+    /// target up to I/L, the protein-N-terminal flag covers the semi peptides from residue 1
+    /// after the initiator Met, and the report records the setting.
+    #[test]
+    fn semi_specific_digest_keeps_decoys_paired_and_flags_protein_starts() {
+        let dir = std::env::temp_dir().join(format!("mumdia_digest_semi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("p.fasta").to_string_lossy().into_owned();
+        let out = dir.join("peptides.parquet").to_string_lossy().into_owned();
+        std::fs::write(&fa, NTERM_FASTA).unwrap();
+        let count = |semi_specific: bool| {
+            let cfg = DigestConfig {
+                missed_cleavages: 1,
+                min_len: 5,
+                semi_specific,
+                ..Default::default()
+            };
+            run(DigestParams {
+                fasta: &fa,
+                out: &out,
+                cfg: &cfg,
+                rng_seed: 7,
+                protein_n_term: true,
+            })
+            .unwrap();
+            mumdia_io::table::TableFile::open(&out).unwrap()
+        };
+        let specific = count(false).nrows;
+        let t = count(true);
+        assert!(t.nrows > 3 * specific, "{} against {specific}", t.nrows);
+        let (pep, label, tid, flag) = (
+            t.str("peptide").unwrap(),
+            t.str("label").unwrap(),
+            t.i32("target_id").unwrap(),
+            t.bool("protein_n_term").unwrap(),
+        );
+        let targets: HashSet<String> = (0..t.nrows)
+            .filter(|&i| label[i] == "target")
+            .map(|i| il_key(&pep[i]))
+            .collect();
+        assert_eq!(2 * targets.len(), t.nrows, "one decoy per target");
+        for i in (0..t.nrows).filter(|&i| label[i] == "decoy") {
+            assert_eq!(label[i - 1], "target");
+            assert_eq!(tid[i], i as i32 - 1);
+            assert!(!targets.contains(&il_key(&pep[i])), "{}", pep[i]);
+            assert_eq!(flag[i], flag[i - 1]);
+        }
+        let flagged = |p: &str| (0..t.nrows).any(|i| pep[i] == p && flag[i]);
+        assert!(
+            flagged("SEQPE"),
+            "a semi peptide from residue 1 after the Met"
+        );
+        assert!(!flagged("EQPEP"));
+        let report: serde_json::Value =
+            mumdia_io::json::read_json(&format!("{out}.report.json")).unwrap();
+        assert_eq!(report["params"]["semi_specific"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Digest `fasta` into a scratch directory with `protein_n_term` set as given, and read

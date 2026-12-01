@@ -254,6 +254,25 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Added
+
+- **`digest.semi_specific`: semi-specific digestion (default off; docs/05_digest_peptidoforms.md,
+  "Semi-specific digestion"; #375).** A FASTA search can add every peptide that is specific at
+  one terminus only, for any cleavage rule: it starts at a cleavage site (or the protein
+  N-terminus, or residue 1 after an initiator Met under `digest.n_term_met_excision`) or ends at
+  one (or the protein C-terminus), with `missed_cleavages` counting the sites inside the
+  peptide. Decoys are made, collision-checked and paired as for specific peptides, and a semi
+  peptide that starts a protein carries `protein_n_term` for the terminal-modification rules.
+  The search space grows about seventeenfold: on a human FASTA (Trypsin/P, one missed cleavage,
+  7-30 residues) 1.34 M -> 22.5 M target peptides, 7.0 M -> 119 M precursors with charges 2-3
+  and oxidised Met, and the digest stage 1.3 -> 18.4 GB. `convert.tdf_min_points = "auto"`
+  counts such a library as a large search space and chooses 2 on diaPASEF input. Refused with
+  `digest.enzyme = "non_specific"`. The desktop application's Digest card has a Specificity
+  choice for libraries built with the built-in predictors, and its library-size estimate counts
+  semi peptides. Off, the key is left out of the canonical configuration, so every
+  configuration hash, library cache key and artifact is unchanged. No identification
+  benchmark yet.
+
 ## [0.16.0] - 2026-11-30
 
 ### Added

@@ -849,6 +849,8 @@ const SETUP_SPEC = [
     label: "Library for", select: "lib-for" },
   { path: "digest.enzyme", kind: "enzyme", label: "Cleavage", select: "d-enzyme" },
   { path: "digest.cleavage_rule", kind: "text", label: "Cleavage rule", id: "d-rule" },
+  { path: "digest.specificity", kind: "choice", values: ["full", "semi"], label: "Specificity",
+    select: "d-specificity" },
   { path: "digest.missed_cleavages", kind: "int", min: 0, label: "Missed cleavages", id: "d-missed" },
   { path: "digest.min_length", kind: "int", min: 1, label: "Shortest peptide", id: "d-minlen" },
   { path: "digest.max_length", kind: "int", min: 1, label: "Longest peptide", id: "d-maxlen" },
@@ -999,6 +1001,7 @@ function captureSearch() {
     digest: {
       enzyme: d.enzyme,
       cleavage_rule: d.enzyme === "custom" ? d.cleavage_rule || null : null,
+      specificity: d.semi_specific ? "semi" : "full",
       missed_cleavages: d.missed_cleavages,
       min_length: d.min_pep_len,
       max_length: d.max_pep_len,
@@ -1471,7 +1474,10 @@ async function applySearchSetup(s) {
   refreshMzNote();
   if (d.enzyme !== undefined) $("d-enzyme").value = d.enzyme;
   if (typeof d.cleavage_rule === "string") $("d-rule").value = d.cleavage_rule;
-  if (d.enzyme !== undefined || d.cleavage_rule !== undefined) cleavageChanged();
+  if (d.specificity !== undefined) $("d-specificity").value = d.specificity;
+  if (d.enzyme !== undefined || d.cleavage_rule !== undefined || d.specificity !== undefined) {
+    cleavageChanged();
+  }
 
   const m = s.modifications || {};
   for (const [key, kind] of [["fixed", "fix"], ["variable", "var"]]) {
@@ -3456,6 +3462,8 @@ function libraryParams(fasta, read = (id) => $(id)?.value) {
     out_dir: "",
     enzyme,
     cleavage_rule: enzyme === "custom" ? (read("d-rule") || "").trim() : null,
+    // Not under a rule that cuts every bond, which the engine refuses with it.
+    semi_specific: read("d-specificity") === "semi" && !nonSpecificCleavage(),
     missed_cleavages: n("d-missed", 1),
     min_pep_len: n("d-minlen", 7),
     max_pep_len: n("d-maxlen", 30),
@@ -3488,6 +3496,8 @@ function digestOverrides() {
   const d = libraryParams("");
   const cleavage = { "digest.enzyme": d.enzyme };
   if (d.enzyme === "custom") cleavage["digest.cleavage_rule"] = d.cleavage_rule;
+  // Only when on, so a specific digest's configuration (and hash) is what it always was.
+  if (d.semi_specific) cleavage["digest.semi_specific"] = true;
   return {
     ...cleavage,
     "digest.missed_cleavages": d.missed_cleavages,
@@ -3719,18 +3729,39 @@ function loadMods() {
 // enumerated by length, so the missed-cleavage count does not apply.
 let ENZYMES = [{ name: "trypsin_p", label: "Trypsin/P", note: "after K or R, also before P", rule: "K*,R*" }];
 
+// Whether the chosen cleavage cuts every bond (`non_specific`, or the custom rule `**`).
+function nonSpecificCleavage() {
+  const name = $("d-enzyme").value;
+  const p = ENZYMES.find((e) => e.name === name) || ENZYMES[0];
+  return p.rule === "**" || (name === "custom" && ($("d-rule").value || "").trim() === "**");
+}
+
 function cleavageChanged() {
   const name = $("d-enzyme").value;
   const p = ENZYMES.find((e) => e.name === name) || ENZYMES[0];
   show($("d-rule-row"), name === "custom");
-  const nonSpecific = p.rule === "**" || (name === "custom" && ($("d-rule").value || "").trim() === "**");
+  const nonSpecific = nonSpecificCleavage();
   $("d-missed").disabled = nonSpecific;
+  // A rule that cuts every bond is non-specific already.
+  $("d-specificity").disabled = nonSpecific;
+  const semi = $("d-specificity").value === "semi" && !nonSpecific;
   const rule = name === "custom" ? "pairs around the cut, * any residue, ! never cut" : p.rule;
   $("d-enzyme-note").textContent =
     `${p.label}: ${p.note}${rule ? ` (rule ${rule})` : ""}.` +
-    (nonSpecific ? " Missed cleavages do not apply; the search space grows with the length range." : "");
-  try { localStorage.setItem("mumdia.cleavage", JSON.stringify({ name, rule: $("d-rule").value })); } catch {}
-  if (state.libSrc === "diann") refreshLibSrcNote();
+    (nonSpecific ? " Missed cleavages do not apply; the search space grows with the length range." : "") +
+    (semi
+      ? " Semi-specific: also every peptide specific at one end only, about seventeen times " +
+        "the library of the specific digest on a human proteome. The built-in predictors build it; DIA-NN " +
+        "builds specific libraries only."
+      : "");
+  try {
+    localStorage.setItem(
+      "mumdia.cleavage",
+      JSON.stringify({ name, rule: $("d-rule").value, specificity: $("d-specificity").value })
+    );
+  } catch {}
+  // DIA-NN is offered again, or not, with the specificity.
+  refreshLibSrcNote();
   scheduleSpace();
 }
 
@@ -3753,9 +3784,11 @@ async function initCleavage() {
       sel.value = saved.name;
       $("d-rule").value = saved.rule || "";
     }
+    if (saved && saved.specificity === "semi") $("d-specificity").value = "semi";
   } catch {}
   sel.addEventListener("change", cleavageChanged);
   $("d-rule").addEventListener("change", cleavageChanged);
+  $("d-specificity").addEventListener("change", cleavageChanged);
   cleavageChanged();
 }
 
@@ -4026,6 +4059,7 @@ function spaceRequest(libPrecursors, diapasef = diapasefInputs().length > 0) {
     lib_precursors: library || null,
     enzyme: d.enzyme,
     cleavage_rule: d.cleavage_rule,
+    semi_specific: d.semi_specific,
     missed_cleavages: d.missed_cleavages,
     min_len: d.min_pep_len,
     max_len: d.max_pep_len,
@@ -4198,12 +4232,20 @@ function bandOverrides(b) {
   return {};
 }
 
+// A semi-specific digest reaches the built-in predictors only.
+function semiProblems() {
+  return state.libSrc === "diann" && libraryParams("").semi_specific
+    ? ["DIA-NN builds specific libraries only. Choose the built-in predictors for a semi-specific digest."]
+    : [];
+}
+
 // Choices the engine would refuse, found before anything is built or started.
 function searchProblems() {
   const out = [];
   if (state.mode === "fasta") {
     out.push(...modProblems());
     out.push(...mzProblems(mzFieldValues(), true));
+    out.push(...semiProblems());
   }
   const pre = $("prescreen").value;
   if ((pre === "before" || pre === "tags") && experimentWithSeveral()) {
@@ -4304,6 +4346,9 @@ async function refreshLibSrcNoteNow() {
     if (!state.libSrcChosen && state.libSrc !== "diann") selectLibSrc("diann");
   };
 
+  if (libraryParams("").semi_specific) {
+    return unavailable("DIA-NN builds specific libraries only; a semi-specific digest is built with the built-in predictors.");
+  }
   const fasta = state.picks.fasta;
   if (!fasta) {
     let d;
@@ -4802,7 +4847,7 @@ async function startLibraryBuild() {
     );
     return;
   }
-  const problems = [...modProblems(), ...mzProblems(mzFieldValues(), true)];
+  const problems = [...modProblems(), ...mzProblems(mzFieldValues(), true), ...semiProblems()];
   if (problems.length) {
     banner($("start-error"), problems.join("\n\n"));
     return;

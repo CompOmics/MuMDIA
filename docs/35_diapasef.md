@@ -151,7 +151,10 @@ below 0.5, the floor is 2 for every run of the search; otherwise it is 1. An exp
 floor, because the median run decides rather than any single one, so a blank or a failed
 injection does not decide for the rest. The search space decides as well: an imported library of
 more than 100 M precursors (read from its parquet footer), or a library built from the FASTA with
-`digest.enzyme = "non_specific"`, gets 2 whatever the load. That is the immunopeptidomics case:
+`digest.enzyme = "non_specific"` or `digest.semi_specific`, gets 2 whatever the load. A
+semi-specific human digest at common settings holds 119 M precursors (docs/05, "Semi-specific
+digestion"), past the threshold the imported-library rule uses, and the FASTA rule is decided
+before the library exists. The immunopeptidomics case is the measured one:
 non-specific libraries hold 309-379 M precursors against 14.7 M for the tryptic HYE library, and
 HLA-I runs can sit on the low-load side of the intensity share. On the synthetic HLA-I pool with a
 379 M-precursor library, 2 (0.13.0) gave 1,368 peptides per run at a 195 GB peak, while 1
