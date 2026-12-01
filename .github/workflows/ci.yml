@@ -202,13 +202,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS on pull requests, the weekly schedule and a dispatch, not on a push to
-        # main: when GitHub has no macOS arm64 runner the leg is cancelled unstarted, main
-        # goes red, and the release gate refuses the commit. Branch protection requires an
-        # up-to-date branch, so the pull request's macOS run already tested the merged
-        # tree; the weekly run covers admin-bypassed merges, and release.yml builds and
-        # smoke-tests the macOS archive before publishing it.
-        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
+        # macOS only on the weekly schedule and a dispatch: on pull requests it was the
+        # slowest leg and the one most often cancelled for want of a runner. release.yml
+        # still builds and smoke-tests the macOS archive before publishing it.
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     defaults:
       run:
         working-directory: rust/mumdia
