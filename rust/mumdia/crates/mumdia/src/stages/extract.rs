@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use anyhow::Result;
-use mumdia_core::config::{ExtractConfig, GateMode, MemoryBudget, PeakClaim};
+use mumdia_core::config::{ExtractConfig, GateMode, GridSlots, MemoryBudget, PeakClaim};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
 use mumdia_io::table::{
@@ -291,6 +291,38 @@ const _: () = assert!(std::mem::size_of::<Hit>() == 16);
 #[inline]
 fn hit_rt(scans: &[Ms2Scan], h: &Hit) -> f64 {
     scans[h.scan as usize].rt_seconds
+}
+
+/// `extract.grid_slots`: of the slots in `cover` (indices into `slot_im`, each slot's 1/K0
+/// bounds), those whose 1/K0 range overlaps `[lo, hi]`, or when none does, those at the
+/// smallest 1/K0 distance from it (ties all stay). A slot without 1/K0 bounds always stays,
+/// and `cover` comes back whole when none of its slots has bounds. Order is kept.
+fn im_matched_slots(
+    cover: &[usize],
+    slot_im: &[Option<(f32, f32)>],
+    lo: f32,
+    hi: f32,
+) -> Vec<usize> {
+    let gap = |k: usize| -> Option<f32> {
+        slot_im[k].map(|(a, b)| {
+            if b < lo {
+                lo - b
+            } else if a > hi {
+                a - hi
+            } else {
+                0.0
+            }
+        })
+    };
+    let best = cover
+        .iter()
+        .filter_map(|&k| gap(k))
+        .fold(f32::INFINITY, f32::min);
+    cover
+        .iter()
+        .copied()
+        .filter(|&k| gap(k).is_none_or(|g| g <= best))
+        .collect()
 }
 
 /// The run's cycle time: the median spacing, in seconds, of consecutive scans of one
@@ -5132,22 +5164,62 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
     // by lower then upper m/z (then by 1/K0 bounds for diaPASEF slots) with no hash order
     // left to break a tie: a 3D grid is the one the previous lower-bound sort produced,
     // and slots that share an m/z range keep a fixed order. The coverage test below is on
-    // m/z only, so every slot covering a precursor contributes its scan times.
+    // m/z, so every slot covering a precursor contributes its scan times, unless
+    // `extract.grid_slots` keeps only the slots that match the candidate's 1/K0
+    // (`grid_slot_im`, with each slot's 1/K0 bounds in `window_im`).
     //
     // [`IsolationWindow::key`]: mumdia_core::types::IsolationWindow::key
-    let windows: Vec<(f64, f64, Vec<f64>)> = if p.cfg.emit_window_grid {
-        let mut tmp: std::collections::BTreeMap<WindowKey, Vec<f64>> = Default::default();
-        for s in scans {
-            tmp.entry(s.window.key()).or_default().push(s.rt_seconds);
+    let (windows, window_im): (Vec<(f64, f64, Vec<f64>)>, Vec<Option<(f32, f32)>>) =
+        if p.cfg.emit_window_grid {
+            let mut tmp: std::collections::BTreeMap<WindowKey, Vec<f64>> = Default::default();
+            for s in scans {
+                tmp.entry(s.window.key()).or_default().push(s.rt_seconds);
+            }
+            tmp.into_iter()
+                .map(|((lb, ub, il, iu), mut v)| {
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    // `u32::MAX` is the key's "no 1/K0 bound" ([`IsolationWindow::key`]).
+                    let im = (il != u32::MAX && iu != u32::MAX)
+                        .then(|| (f32::from_bits(il), f32::from_bits(iu)));
+                    ((f64::from_bits(lb), f64::from_bits(ub), v), im)
+                })
+                .unzip()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+    // `extract.grid_slots`: the per-candidate 1/K0 interval the grid's slots are matched
+    // against, or `None` where every covering slot stays (the default, 3D data, windows
+    // without 1/K0).
+    let grid_slots = p.cfg.grid_slots;
+    let grid_slots_on =
+        !grid_slots.is_all() && has_im && win.has_im() && window_im.iter().any(|w| w.is_some());
+    if !grid_slots.is_all() {
+        if grid_slots_on {
+            info!(grid_slots = ?grid_slots, "extract: window grid from the 1/K0-matched slots");
+        } else {
+            warn!(
+                grid_slots = ?grid_slots,
+                "extract: extract.grid_slots has no effect here: the spectra, the isolation                  windows or run_windows carry no 1/K0, or the window grid is off"
+            );
         }
-        tmp.into_iter()
-            .map(|((lb, ub, _, _), mut v)| {
-                v.sort_by(|a, b| a.total_cmp(b));
-                (f64::from_bits(lb), f64::from_bits(ub), v)
-            })
-            .collect()
-    } else {
-        Vec::new()
+    }
+    let grid_slot_im = |cid: u32| -> Option<(f32, f32)> {
+        if !grid_slots_on {
+            return None;
+        }
+        let c = cid as usize;
+        let point = match grid_slots {
+            GridSlots::ImPoint => win
+                .im_cal
+                .as_ref()
+                .and_then(|v| v[c])
+                .map(|x| (x as f32, x as f32)),
+            _ => None,
+        };
+        point.or_else(|| {
+            let (lo, hi) = (win.im_lo.as_ref()?[c], win.im_hi.as_ref()?[c]);
+            (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+        })
     };
     // Widest isolation window, so the per-candidate scan over `windows` (sorted by lower
     // m/z) can binary-search the span that can possibly cover a precursor instead of
@@ -5661,8 +5733,18 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 let e = windows.partition_point(|w| w.0 <= pm);
                 let mut g: Vec<f64> = Vec::new();
                 let mut covering = 0usize;
-                for (wl, wu, rts) in &windows[s..e] {
-                    if *wl <= pm && pm <= *wu {
+                let slots = grid_slot_im(cid).map(|(ilo, ihi)| {
+                    let cover: Vec<usize> = (s..e)
+                        .filter(|&k| windows[k].0 <= pm && pm <= windows[k].1)
+                        .collect();
+                    im_matched_slots(&cover, &window_im, ilo, ihi)
+                });
+                for (k, (wl, wu, rts)) in windows[s..e].iter().enumerate() {
+                    let keep = match &slots {
+                        Some(keep) => keep.contains(&(s + k)),
+                        None => *wl <= pm && pm <= *wu,
+                    };
+                    if keep {
                         let a = rts.partition_point(|&r| r < lo);
                         let b = rts.partition_point(|&r| r <= hi);
                         g.extend_from_slice(&rts[a..b]);
@@ -7620,6 +7702,39 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
     let chrom = written.pop().expect("two reports written");
     let psms = written.pop().expect("two reports written");
     Ok((psms, chrom))
+}
+
+#[cfg(test)]
+mod grid_slot_tests {
+    use super::im_matched_slots;
+
+    /// Two slots of one m/z range at 1/K0 0.5-0.75 and 1.25-1.75 (a diaPASEF layout that
+    /// splits a range over two frames; bounds exact in f32), plus a slot without 1/K0 bounds.
+    const SLOTS: [Option<(f32, f32)>; 3] = [Some((0.5, 0.75)), Some((1.25, 1.75)), None];
+
+    #[test]
+    fn keeps_the_slots_the_1k0_interval_overlaps() {
+        assert_eq!(im_matched_slots(&[0, 1], &SLOTS, 0.6, 0.7), vec![0]);
+        assert_eq!(im_matched_slots(&[0, 1], &SLOTS, 1.5, 1.5), vec![1]);
+        // A window over both slots keeps both, in their order.
+        assert_eq!(im_matched_slots(&[0, 1], &SLOTS, 0.7, 1.3), vec![0, 1]);
+    }
+
+    #[test]
+    fn falls_back_to_the_nearest_slot() {
+        // Between the slots, nearer the first; exactly between them, both stay.
+        assert_eq!(im_matched_slots(&[0, 1], &SLOTS, 0.875, 0.875), vec![0]);
+        assert_eq!(im_matched_slots(&[0, 1], &SLOTS, 1.0, 1.0), vec![0, 1]);
+        // Above every slot.
+        assert_eq!(im_matched_slots(&[0, 1], &SLOTS, 1.875, 2.0), vec![1]);
+    }
+
+    #[test]
+    fn a_slot_without_bounds_always_stays() {
+        assert_eq!(im_matched_slots(&[0, 1, 2], &SLOTS, 0.6, 0.7), vec![0, 2]);
+        assert_eq!(im_matched_slots(&[2], &SLOTS, 0.6, 0.7), vec![2]);
+        assert!(im_matched_slots(&[], &SLOTS, 0.6, 0.7).is_empty());
+    }
 }
 
 #[cfg(test)]

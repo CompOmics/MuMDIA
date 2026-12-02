@@ -62,7 +62,7 @@ undocumented on purpose; those fields are counted under "Coverage".
 | [`predict_frag`](#predict_frag) | `PredictFragConfig` | 20 | [docs/06_predict_frag_index_matchers.md](06_predict_frag_index_matchers.md) |
 | [`search_seed`](#search_seed) | `SearchSeedConfig` | 20 | [docs/07_search_seed.md](07_search_seed.md) |
 | [`rt_im_train`](#rt_im_train) | `RtImTrainConfig` | 40 | [docs/08_rt_im_train.md](08_rt_im_train.md) |
-| [`extract`](#extract) | `ExtractConfig` | 51 | [docs/09_extract.md](09_extract.md) |
+| [`extract`](#extract) | `ExtractConfig` | 52 | [docs/09_extract.md](09_extract.md) |
 | [`extract.claim_cues`](#extractclaim_cues) | `ClaimCues` | 7 | [docs/09_extract.md](09_extract.md) |
 | [`features`](#features) | `FeaturesConfig` | 14 | [docs/10_features.md](10_features.md) |
 | [`compete`](#compete) | `CompeteConfig` | 6 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
@@ -351,6 +351,7 @@ Database-free tag discovery used by the tag prefilter.
 | `apex_count_window` | `usize` | `0` |  | Rolling-window width (in scan groups, centered, odd) for the distinct- fragment count that drives apex selection. Low-intensity fragments flicker in and out scan-to-scan; a single-scan count then spikes at noise scans and misplaces the apex. This sums the per-scan distinct-fragment count over a centered window so the apex lands in the region of *sustained* fragment presence, not an isolated flicker. A sum (not a mean) is used deliberately: edge truncation makes interior positions accumulate more, center-weighting the apex toward the RT-window centre (~= predicted RT) as a mild RT-prior; measured to beat a mean by ~+300 IDs on AIF. 1 = no smoothing (per-scan). `"auto"` (also written `0`, the default since 2026-10-11) chooses by the instrument `convert` recorded for the run (`crate::instrument` in the engine): 1 on an Orbitrap Astral, 5 on every other instrument and when none is recorded. Measured one setting at a time against the 0.6.0 defaults, window 1 against 5, mean of three NN seeds: Astral HYE +1.3% peptides, the ProteoBench Astral entrapment module +1.0% precursors (paired FDP 0.84% against 0.86%), an Astral single cell +2.4% precursors and an Astral HeLa entrapment run +3.6% human precursors at a measured FDP of 1% (FDP at the reported 1%: 0.71% against 0.89%); on the Orbitrap (one seed), AIF HYE -0.9% and the AIF entrapment run -0.8%. Astral scans are fast enough that a fragment rarely flickers out, so smoothing over five of them blurs the apex instead of steadying it. A number is used as given. |
 | `apex_gaussian_sigma_scans` | `f64` | `0.0` | benchmark-gated | Gaussian matched-filter smoothing of the per-scan fragment-count series before apex selection, as a sigma in scan units. 0.0 (default) keeps the `apex_count_window` rolling-sum smoother unchanged. When > 0, the count series is convolved with a Gaussian kernel (radius = 3*sigma) instead, which localizes the apex more robustly than a uniform window against scan-to-scan flicker. Opt-in and benchmark-gated: it changes apex selection and therefore identifications. |
 | `emit_window_grid` | `bool` | `true` |  | Emit per-fragment chromatograms on the FULL isolation-window scan grid with 0.0 where a fragment is absent (aggregating scans of the same isolation window), so the elution profile drops to zero between peaks and the features-stage boundary calling is not misled by interpolated gaps. |
+| `grid_slots` | `GridSlots` | `all` | benchmark-gated | Which isolation slots make up a candidate's window grid (`emit_window_grid`) on diaPASEF. `all` (the default) takes every slot whose m/z range covers the precursor, so on a method that acquires one m/z range in two 1/K0 slots of different frames, a precursor that only one slot isolates is absent at every other grid point and cannot reach `fixed_scan_window` consecutive scans. `im_window` keeps the covering slots whose 1/K0 range overlaps the candidate's 1/K0 window, `im_point` those that contain its calibrated 1/K0; when none does, both keep the slots nearest to it. Inert on 3D data and for a candidate without a 1/K0 window. See `GridSlots`. Benchmark-gated (docs/35_diapasef.md): it changes extraction and therefore identifications. Omitted from the canonical configuration at its default. |
 | `chromatogram_schema` | `u32` | `2` |  | On-disk layout of `chromatograms.parquet` (docs/15_data_dictionary.md). `2`, the default since 2026-09-27, stores the axis once per candidate per parquet row group (`rt_axis`) and each trace from its first to its last nonzero value (`intensity_trimmed`), with two extra columns (`trace_offset`, `trace_len`) that rebuild it. `1`, the previous default, stores every row's retention-time axis and its whole trace, zero-filled over the candidate's window in window-grid mode. Every reader (features, quant, the pool) accepts both layouts and rebuilds the same rows bit for bit, so every table downstream of extract is byte-identical; only the chromatogram table changes (smaller, with a different content hash). A reader outside the engine, or an engine binary from before v2, reads only `rt` and `intensity` and stops at their absence from a v2 table: set `1` for such a reader. The pool splices band tables of one layout only, so all bands of a grouped run share it. Measured before the default changed: on a six-run Astral experiment and a five-run Orbitrap AIF experiment (imported HYE library, multi-head calibration, `nn_torch`) every output after extract was byte-identical to v1, and the chromatogram tables went from 4.75 to 3.95 GB and from 21.7 to 15.4 GB. |
 | `bucket_size` | `usize` | `8192` |  | m/z bucket size (power of two). |
 | `peak_claim` | `PeakClaim` | `none` |  | How a shared observed peak's intensity is apportioned among co-isolated, co-eluting candidates that all match it (see `PeakClaim`). |
@@ -803,6 +804,18 @@ Spectral-agreement score the extraction acceptance gate (`gate_min_score`) thres
 | `combined` |  | Require BOTH: peak-integrated spectral Pearson >= `gate_min_score` AND the co-elution score >= `gate_coelution_min`. More specific (an interferent passing one axis is still rejected), for a cleaner FDR pool. |
 | `window_entropy` |  | Spectral-entropy similarity (sqrt) of the spectrum summed over the apex +-2 scans of the isolation window's acquisition grid, against the library. At near-single-ion intensities a fragment is present in one scan and absent in the next, so any single-scan score is noise; summed over five scans it is not. On the Astral HYE and Q Exactive AIF HYE runs a threshold of 0.6 kept 42% / 35% of the candidates with 99.99% / 99.90% of the gate-0 identifications, where the apex Pearson at 0.2 kept 32% and lost about 10%. |
 | `window_mean` | yes | Mean of three agreement scores of the spectrum summed over the apex +-2 scans of the acquisition grid (sqrt entropy similarity, the share of predicted intensity observed, sqrt cosine), minus `gate_rt_weight` times the apex RT error over the window half-width on its side. On the Astral and Q Exactive HYE runs the top 10% of candidates by this score held 99.4% / 99.6% of the gate-0 identifications, and the top 15% held 99.9%. The default since 2026-10-08, with `gate_min_score` 0.6. |
+
+### `GridSlots`
+
+(rust/mumdia/crates/mumdia-core/src/config.rs)
+
+`extract.grid_slots`: which of the isolation slots that cover a precursor's m/z make up its window grid on diaPASEF.
+
+| Value | Default | Description |
+|---|---|---|
+| `all` | yes | Every slot whose m/z range covers the precursor, whatever its 1/K0 range. |
+| `im_window` |  | The covering slots whose 1/K0 range overlaps the candidate's 1/K0 window (`run_windows.im_lo`/`im_hi`), or the nearest ones when none does. |
+| `im_point` |  | The covering slots whose 1/K0 range contains the candidate's calibrated 1/K0 (`run_windows.im_pred_cal`), or the nearest ones when none does; `im_window` for a candidate without a calibrated 1/K0. |
 
 ### `GroupBalance`
 
@@ -1416,6 +1429,6 @@ instead of looking like an absent field.
 
 ## Coverage
 
-24 structs and 350 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 48 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
+24 structs and 351 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 49 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
 
-31 field(s) carry a gating marker in their doc comment. 50 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.
+32 field(s) carry a gating marker in their doc comment. 50 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.
