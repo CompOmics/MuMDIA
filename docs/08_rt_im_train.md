@@ -617,7 +617,16 @@ Since 2026-09-14 it does not have to. `experiment.rt_library_scope` (default
 governed the fine-tune: the first run adapts the library, the rest reuse it and fit their
 own LOESS on top. When the first run's seed is short of the anchors the multi-head
 calibration needs (a blank, a failed injection), the first run whose seed has them adapts
-for every run instead, the first included. What a shared library fixes is elution ORDER, which replicate injections
+for every run instead, the first included. `experiment.adapting_run = best_seed` (opt-in, default
+`first`) does not stop at the first run with enough anchors: it waits for every run's seed
+and adapts on the one at the strictest anchor cut with the most anchors times the deciles of
+its retention-time range they cover (ties keep input order), and logs every candidate's
+numbers. It turns the overlap below off, so every run converts and seeds first, the shared
+seed library is released, and the adaptation runs alone: the peak is the larger of the seeds'
+and the adaptation's rather than their sum, for the wall time of the seeds the overlap would
+have hidden. It is inert under `per_run` and for grouped runs. Benchmark-gated: on a set
+whose first run seeds poorly (a weak first injection, single cells, a hard immunopeptidomics
+run) it decides which seed the library's elution order rests on. What a shared library fixes is elution ORDER, which replicate injections
 on one method share; a batch that genuinely reorders -- different gradients or columns, a
 method change part-way -- wants `per_run`, and so does a long batch where drift
 accumulates. The fine-tune's measured cost of sharing is the guide until the multi-head

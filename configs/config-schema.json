@@ -4140,6 +4140,25 @@
       "source_struct": "ExperimentConfig"
     },
     {
+      "path": "experiment.adapting_run",
+      "name": "adapting_run",
+      "section": "experiment",
+      "rust_type": "AdaptingRun",
+      "kind": "enum",
+      "optional": false,
+      "default": "first",
+      "default_text": "`first`",
+      "help": "Which run adapts the library's retention times for every run under `rt_library_scope = first_run_only`. `first` (the default) is the first run, in input order, whose seed has `rt_im_train.min_seed_for_calibration` anchors. `best_seed` waits for every run's seed and takes the one with the strictest anchor cut and, within it, the most anchors weighted by how much of the run's retention-time range they cover (the deciles of the seed's observed RT range that hold an anchor); ties keep input order. It turns off `overlap_front_threads`, so every run converts and seeds first and the shared seed library is released before the adaptation starts: the adaptation never runs beside the seeds, and the experiment's peak is the larger of the two rather than their sum, for the wall time of the seeds that no longer overlap it. Inert under `per_run` and for grouped runs, which seed inside their own chains. Benchmark-gated; omitted from the canonical configuration at its default.",
+      "gates": [
+        "benchmark-gated"
+      ],
+      "source_struct": "ExperimentConfig",
+      "choices": [
+        "first",
+        "best_seed"
+      ]
+    },
+    {
       "path": "experiment.run_naming",
       "name": "run_naming",
       "section": "experiment",

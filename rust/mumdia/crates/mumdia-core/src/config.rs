@@ -4973,6 +4973,20 @@ pub struct ExperimentConfig {
     /// where the experiment's peak can sit. Measured with `parallel_runs`: see there.
     #[serde(deserialize_with = "de_overlap_front_threads")]
     pub overlap_front_threads: Option<usize>,
+    /// Which run adapts the library's retention times for every run under
+    /// `rt_library_scope = first_run_only`. `first` (the default) is the first run, in input
+    /// order, whose seed has `rt_im_train.min_seed_for_calibration` anchors. `best_seed`
+    /// waits for every run's seed and takes the one with the strictest anchor cut and,
+    /// within it, the most anchors weighted by how much of the run's retention-time range
+    /// they cover (the deciles of the seed's observed RT range that hold an anchor); ties
+    /// keep input order. It turns off `overlap_front_threads`, so every run converts and
+    /// seeds first and the shared seed library is released before the adaptation starts:
+    /// the adaptation never runs beside the seeds, and the experiment's peak is the larger
+    /// of the two rather than their sum, for the wall time of the seeds that no longer
+    /// overlap it. Inert under `per_run` and for grouped runs, which seed inside their own
+    /// chains. Benchmark-gated; omitted from the canonical configuration at its default.
+    #[serde(skip_serializing_if = "AdaptingRun::is_first")]
+    pub adapting_run: AdaptingRun,
     /// What each run's output subdirectory and report columns are called when
     /// `--run-names` is not given: `"input"` (default since 0.10) names them after the
     /// input file, `"index"` restores `r0`, `r1`, ... in input order.
@@ -5039,12 +5053,31 @@ where
     }
 }
 
+/// `experiment.adapting_run`: which run's seed adapts the library's retention times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdaptingRun {
+    /// The first run, in input order, with enough seed anchors.
+    #[default]
+    First,
+    /// The run whose seed anchors are strictest, most numerous and best spread in RT.
+    BestSeed,
+}
+
+impl AdaptingRun {
+    /// Whether this is the default, which the canonical configuration omits.
+    pub fn is_first(&self) -> bool {
+        matches!(self, AdaptingRun::First)
+    }
+}
+
 impl Default for ExperimentConfig {
     fn default() -> Self {
         Self {
             parallel_runs: 0,
             rt_library_scope: RtLibraryScope::FirstRunOnly,
             overlap_front_threads: None,
+            adapting_run: AdaptingRun::First,
             run_naming: RunNaming::Input,
             conditions: BTreeMap::new(),
         }
