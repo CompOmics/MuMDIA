@@ -239,8 +239,17 @@ lower then upper m/z, so slots that share an m/z range keep a fixed order. Its c
 on m/z only: every slot whose m/z range holds a precursor contributes its scan times to that
 precursor's grid, whatever its 1/K0 range. That is exact while the slots of a scheme have
 disjoint m/z ranges, as in both benchmark schemes. A scheme that tiles one m/z range over
-several 1/K0 slots would need the slots' 1/K0 bounds in the coverage test, or the grid gains the
-scan times of slots that cannot hold the candidate; that is not done (section 5 notes the limit).
+several 1/K0 slots gains the scan times of slots that cannot hold the candidate: the timsTOF SCP
+HLA-I method of the Pepyrus benchmark acquires every 25-m/z range twice, in two 1/K0 slots of
+different frames, so a precursor that only one slot isolates is absent at every other grid
+point and never reaches `fixed_scan_window` consecutive scans.
+
+`extract.grid_slots` (opt-in, default `all`) puts the slots' 1/K0 bounds in the coverage test:
+`im_window` keeps the covering slots whose 1/K0 range overlaps the candidate's 1/K0 window,
+`im_point` those that contain its calibrated 1/K0, and both keep the nearest slots when none
+does. It is inert on 3D data and for a candidate without a 1/K0 window. Benchmark-gated: the
+search on the Pepyrus set, entrapment and a second acquisition are owed before it can be a
+default.
 
 Isolation-window groups (`groups.rs`, `run_groups.rs`) keep their costs on the m/z pair, because
 bands are cut in m/z.

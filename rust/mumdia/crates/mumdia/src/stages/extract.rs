@@ -293,6 +293,9 @@ fn hit_rt(scans: &[Ms2Scan], h: &Hit) -> f64 {
     scans[h.scan as usize].rt_seconds
 }
 
+/// One isolation window of the chromatogram grid: its m/z bounds and its sorted scan RTs.
+type GridWindow = (f64, f64, Vec<f64>);
+
 /// `extract.grid_slots`: of the slots in `cover` (indices into `slot_im`, each slot's 1/K0
 /// bounds), those whose 1/K0 range overlaps `[lo, hi]`, or when none does, those at the
 /// smallest 1/K0 distance from it (ties all stay). A slot without 1/K0 bounds always stays,
@@ -5169,24 +5172,24 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
     // (`grid_slot_im`, with each slot's 1/K0 bounds in `window_im`).
     //
     // [`IsolationWindow::key`]: mumdia_core::types::IsolationWindow::key
-    let (windows, window_im): (Vec<(f64, f64, Vec<f64>)>, Vec<Option<(f32, f32)>>) =
-        if p.cfg.emit_window_grid {
-            let mut tmp: std::collections::BTreeMap<WindowKey, Vec<f64>> = Default::default();
-            for s in scans {
-                tmp.entry(s.window.key()).or_default().push(s.rt_seconds);
-            }
-            tmp.into_iter()
-                .map(|((lb, ub, il, iu), mut v)| {
-                    v.sort_by(|a, b| a.total_cmp(b));
-                    // `u32::MAX` is the key's "no 1/K0 bound" ([`IsolationWindow::key`]).
-                    let im = (il != u32::MAX && iu != u32::MAX)
-                        .then(|| (f32::from_bits(il), f32::from_bits(iu)));
-                    ((f64::from_bits(lb), f64::from_bits(ub), v), im)
-                })
-                .unzip()
-        } else {
-            (Vec::new(), Vec::new())
-        };
+    let (windows, window_im): (Vec<GridWindow>, Vec<Option<(f32, f32)>>) = if p.cfg.emit_window_grid
+    {
+        let mut tmp: std::collections::BTreeMap<WindowKey, Vec<f64>> = Default::default();
+        for s in scans {
+            tmp.entry(s.window.key()).or_default().push(s.rt_seconds);
+        }
+        tmp.into_iter()
+            .map(|((lb, ub, il, iu), mut v)| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                // `u32::MAX` is the key's "no 1/K0 bound" ([`IsolationWindow::key`]).
+                let im = (il != u32::MAX && iu != u32::MAX)
+                    .then(|| (f32::from_bits(il), f32::from_bits(iu)));
+                ((f64::from_bits(lb), f64::from_bits(ub), v), im)
+            })
+            .unzip()
+    } else {
+        (Vec::new(), Vec::new())
+    };
     // `extract.grid_slots`: the per-candidate 1/K0 interval the grid's slots are matched
     // against, or `None` where every covering slot stays (the default, 3D data, windows
     // without 1/K0).
