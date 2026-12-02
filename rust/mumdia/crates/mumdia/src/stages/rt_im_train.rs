@@ -1045,6 +1045,54 @@ pub(crate) fn seed_anchor_bound(seed_psms: &str, q_train: f64) -> Result<usize> 
         .count())
 }
 
+/// The anchors of `seed_psms` at `spectrum_q < q_train`, counted as [`seed_anchor_bound`]
+/// counts them, and how many deciles of the seed's observed retention-time range (over every
+/// target and decoy row with a finite RT) hold at least one of them, each anchor at the RT of
+/// its best-q row. `(0, 0)` for a seed without rows. `experiment.adapting_run = best_seed`
+/// ranks the runs' seeds on it: anchors spread over the gradient constrain a calibration
+/// better than as many in one stretch of it.
+pub(crate) fn seed_anchor_coverage(seed_psms: &str, q_train: f64) -> Result<(usize, usize)> {
+    let seed = TableFile::open(seed_psms)?;
+    let s_base = seed.u32("base_peptide_id")?;
+    let s_q = seed.f64("spectrum_q")?;
+    let s_score = seed.f64("score")?;
+    let s_rt = seed.f64("observed_rt")?;
+    let s_label = seed.str("label")?;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    // Best q and the RT of that row, per target base peptide; ties keep the first row.
+    let mut best: HashMap<u32, (f64, f64)> = HashMap::new();
+    for i in 0..seed.nrows {
+        if !s_rt[i].is_finite() {
+            continue;
+        }
+        lo = lo.min(s_rt[i]);
+        hi = hi.max(s_rt[i]);
+        if !s_q[i].is_finite() || !s_score[i].is_finite() || s_label[i] != "target" {
+            continue;
+        }
+        let e = best.entry(s_base[i]).or_insert((f64::INFINITY, s_rt[i]));
+        if s_q[i] < e.0 {
+            *e = (s_q[i], s_rt[i]);
+        }
+    }
+    let span = hi - lo;
+    let mut deciles = [false; 10];
+    let mut n = 0usize;
+    for &(q, rt) in best.values() {
+        if q >= q_train {
+            continue;
+        }
+        n += 1;
+        let k = if span > 0.0 {
+            (((rt - lo) / span) * 10.0).floor().clamp(0.0, 9.0) as usize
+        } else {
+            0
+        };
+        deciles[k] = true;
+    }
+    Ok((n, deciles.iter().filter(|&&b| b).count()))
+}
+
 /// `cfg` with the anchor cut of `plan`.
 pub fn with_anchor_cut(cfg: &RtImTrainConfig, plan: &AnchorPlan) -> RtImTrainConfig {
     let mut c = cfg.clone();

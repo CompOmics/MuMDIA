@@ -20,7 +20,8 @@ use anyhow::{Context, Result};
 use arrow::array::{Array, BooleanArray, UInt32Array};
 use arrow::compute::filter_record_batch;
 use mumdia_core::config::{
-    Config, MultiheadAnchors, NormalisationScope, QuantQColumn, RtLibraryScope, RunNaming,
+    AdaptingRun, Config, MultiheadAnchors, NormalisationScope, QuantQColumn, RtLibraryScope,
+    RunNaming,
 };
 use mumdia_core::manifest::Manifest;
 use mumdia_core::schema::artifact;
@@ -554,17 +555,61 @@ fn process_grouped_run(
 /// which the multi-head calibration would not be skipped for want of anchors
 /// (`rt_im_train::plan_anchors`), so that a short first run (a blank, a failed injection)
 /// does not leave every run to adapt its own. `None` when no seed has the anchors.
+///
+/// Under `experiment.adapting_run = best_seed` (with the multi-head calibration on) every
+/// seed is ranked instead ([`best_seed`]), and the first-in-order rule applies only to the
+/// default `first`.
 fn adapting_run<'s>(
     cfg: &Config,
     mh_heads: usize,
     seeds: impl IntoIterator<Item = &'s str>,
 ) -> Result<Option<usize>> {
+    if mh_heads > 0 && cfg.experiment.adapting_run == AdaptingRun::BestSeed {
+        return best_seed(cfg, seeds);
+    }
     for (i, seed) in seeds.into_iter().enumerate() {
         if mh_heads == 0 || rt_im_train::plan_anchors(seed, &cfg.rt_im_train)?.sufficient {
             return Ok(Some(i));
         }
     }
     Ok(None)
+}
+
+/// `experiment.adapting_run = best_seed`: of the seeds with enough anchors
+/// (`rt_im_train::plan_anchors`), the one at the strictest anchor cut, then with the highest
+/// count of anchors times the deciles of its retention-time range they cover
+/// (`rt_im_train::seed_anchor_coverage`), then the first in input order. Every candidate is
+/// logged with its numbers. `None` when no seed has the anchors, as under `first`.
+fn best_seed<'s>(cfg: &Config, seeds: impl IntoIterator<Item = &'s str>) -> Result<Option<usize>> {
+    // (index, anchor cut, score): the smallest cut wins, then the largest score; a strict
+    // comparison keeps the earliest run on a tie.
+    let mut best: Option<(usize, f64, usize)> = None;
+    for (i, seed) in seeds.into_iter().enumerate() {
+        let plan = rt_im_train::plan_anchors(seed, &cfg.rt_im_train)?;
+        let (n, deciles) = rt_im_train::seed_anchor_coverage(seed, plan.q_train)?;
+        let score = n * deciles;
+        info!(
+            i = i + 1,
+            seed,
+            anchor_q = plan.q_train,
+            anchors = n,
+            rt_deciles = deciles,
+            score,
+            sufficient = plan.sufficient,
+            "run-experiment: adapting_run = best_seed, candidate"
+        );
+        if !plan.sufficient {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((_, q, s)) => plan.q_train < q || (plan.q_train == q && score > s),
+        };
+        if better {
+            best = Some((i, plan.q_train, score));
+        }
+    }
+    Ok(best.map(|(i, _, _)| i))
 }
 
 /// Convert one run's mzML (or vendor file) into `<out>/spectra`.
@@ -1684,7 +1729,19 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
              would share the threads of the overlapped fronts"
         );
     }
-    let overlapped = share_ft && overlap > 0 && !grouped_runs && !search_anchors;
+    // `experiment.adapting_run = best_seed` ranks every run's seed before any adapts, so run 1
+    // cannot adapt beside the fronts: the runs convert and seed first, the seed library is
+    // dropped, and the adaptation runs alone.
+    let best_seed_wait = share_ft && cfg.experiment.adapting_run == AdaptingRun::BestSeed;
+    if cfg.experiment.adapting_run == AdaptingRun::BestSeed && (!share_ft || grouped_runs) {
+        warn!(
+            "run-experiment: experiment.adapting_run = best_seed has no effect here: it chooses \
+             the run that adapts the library's retention times for the others, which happens \
+             only for ungrouped runs under rt_library_scope = first_run_only with an RT \
+             adaptation on and more than one run"
+        );
+    }
+    let overlapped = share_ft && overlap > 0 && !grouped_runs && !search_anchors && !best_seed_wait;
     if overlapped && cfg.experiment.overlap_front_threads.is_none() {
         info!(
             overlap_front_threads = overlap,
@@ -2129,7 +2186,13 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             prepared.iter().flatten().map(|(_, s)| s.as_str()),
         )?
         .unwrap_or(0);
-        if adapting > 0 {
+        if best_seed_wait {
+            info!(
+                run = %names[adapting],
+                "run-experiment: experiment.adapting_run = best_seed chose this run's seed to \
+                 adapt the library's retention times for every run"
+            );
+        } else if adapting > 0 {
             warn!(
                 run = %names[adapting],
                 "run-experiment: the first run's seed has too few anchors to adapt the \
@@ -3511,6 +3574,71 @@ mod tests {
         // Without the multi-head calibration nothing is skipped: the first run adapts.
         assert_eq!(pick(0, &[&short, &enough]), Some(0));
         assert_eq!(pick(80, &[]), None);
+    }
+
+    /// A seed of `n` target anchors at `spectrum_q` `q`, the i-th at retention time
+    /// `i * rt_step` seconds, plus one decoy at 1,000 s that fixes the seed's RT range at
+    /// 0-1,000 s.
+    fn seed_spread(n: u32, q: f64, rt_step: f64) -> String {
+        let path = tmp("seed_psms.parquet");
+        let k = n as usize;
+        let mut rt: Vec<f64> = (0..k).map(|i| i as f64 * rt_step).collect();
+        rt.push(1000.0);
+        let mut label = vec!["target".to_string(); k];
+        label.push("decoy".to_string());
+        write_table(
+            &path,
+            vec![
+                Col::U32("base_peptide_id".into(), (0..=n).collect()),
+                Col::F64("spectrum_q".into(), vec![q; k + 1]),
+                Col::F64("score".into(), vec![1.0; k + 1]),
+                Col::F64("observed_rt".into(), rt),
+                Col::Str("label".into(), label),
+            ],
+        )
+        .unwrap();
+        path
+    }
+
+    /// `adapting_run = best_seed` takes the seed with the strictest anchor cut, then the most
+    /// anchors times the RT deciles they cover, then the first in input order; a seed short of
+    /// anchors is never taken, and `first` keeps the first-in-order rule.
+    #[test]
+    fn best_seed_ranks_cut_then_spread_anchors_then_order() {
+        let mut cfg = Config::default();
+        let need = cfg.rt_im_train.min_seed_for_calibration as u32;
+        // `need` anchors bunched in the first decile, and 1.2x `need` spread over all ten.
+        let bunched = seed_spread(need, 0.001, 0.5);
+        let spread = seed_spread(need + need / 5, 0.001, 1000.0 / f64::from(need + need / 5));
+        let short = seed_spread(need - 1, 0.001, 10.0);
+        // Many more anchors over the whole gradient, but only at the ladder's relaxed 0.02.
+        let relaxed = seed_spread(4 * need, 0.015, 1000.0 / f64::from(4 * need));
+        assert_eq!(
+            rt_im_train::seed_anchor_coverage(&bunched, 0.01).unwrap(),
+            (need as usize, 1)
+        );
+        assert_eq!(
+            rt_im_train::seed_anchor_coverage(&spread, 0.01).unwrap(),
+            ((need + need / 5) as usize, 10)
+        );
+        let pick =
+            |cfg: &Config, seeds: &[&str]| adapting_run(cfg, 80, seeds.iter().copied()).unwrap();
+        // The default keeps the first run with enough anchors.
+        assert_eq!(pick(&cfg, &[&bunched, &spread]), Some(0));
+        cfg.experiment.adapting_run = AdaptingRun::BestSeed;
+        assert_eq!(pick(&cfg, &[&bunched, &spread]), Some(1));
+        assert_eq!(pick(&cfg, &[&short, &bunched, &short]), Some(1));
+        assert_eq!(pick(&cfg, &[&short, &short]), None);
+        // A stricter cut beats more anchors at a relaxed one.
+        assert_eq!(pick(&cfg, &[&relaxed, &bunched]), Some(1));
+        assert_eq!(pick(&cfg, &[&relaxed, &short]), Some(0));
+        // A tie keeps input order.
+        assert_eq!(pick(&cfg, &[&spread, &spread]), Some(0));
+        // Without the multi-head calibration nothing is ranked: the first run adapts.
+        assert_eq!(
+            adapting_run(&cfg, 0, [short.as_str(), spread.as_str()]).unwrap(),
+            Some(0)
+        );
     }
 
     fn names(xs: &[&str]) -> Vec<String> {
