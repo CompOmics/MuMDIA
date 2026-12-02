@@ -1697,6 +1697,7 @@ declutter" commit: `extract.scan_window_mode` (and the `ScanWindowMode` enum),
 | `apex_gaussian_sigma_scans` | 0.0 | Opt-in Gaussian apex smoother; 0 = off (`config.rs:572`) |
 | `apex_evidence_rank` | **true** | Breadth-of-evidence apex; `false` is refused since 0.15.0. The legacy signature-intensity apex silently fell back to the lowest-RT qualifying scan when none of the top-K predicted fragments is observed |
 | `emit_window_grid` | true | Zero-filled full-window-grid chromatograms |
+| `grid_slots` | `all` | Which m/z-covering isolation slots make up the grid on diaPASEF: `all`, or the 1/K0-matched ones (`im_window`, `im_point`; opt-in, docs/35 section 3) |
 | `bucket_size` | 8192 | m/z bucket size (power of two) |
 | `peak_claim` | `None` | Shared-peak apportionment strategy (`PeakClaim`, `config.rs:132`) |
 | `claim_cues` | all off | Composable cue weights for `CoelutionMultiCue` (`ClaimCues`, `config.rs:192`); `claim_cues.reassign` is what makes MultiCue destructive |
