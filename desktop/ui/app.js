@@ -131,6 +131,10 @@ const state = {
   // How many of the oldest remembered folders the cap has pushed out, so History can
   // say so instead of losing them silently (#282).
   knownDropped: readStored("mumdia.folders.dropped", 0),
+  // The FASTA that holds the protein sequences of a remembered folder's results, by
+  // folder (`folderFasta`). A search on a library records no FASTA in its results, so
+  // nothing in the folder could say which one belongs to it.
+  folderFasta: storedFolderFasta(),
   // SCIEX ZT Scan DIA files (`refreshZtscanNote`): the engine's isolation census of each
   // selected mzML by path (null when it could not be read), whether the user typed the
   // half-width, the overrides that turn the ZT Scan analysis off once read (`ztscan_off`),
@@ -180,7 +184,9 @@ function rememberFolder(dir) {
   state.known.unshift(dir);
   if (state.known.length > KNOWN_FOLDERS_MAX) {
     state.knownDropped += state.known.length - KNOWN_FOLDERS_MAX;
+    for (const d of state.known.slice(KNOWN_FOLDERS_MAX)) delete state.folderFasta[d];
     state.known = state.known.slice(0, KNOWN_FOLDERS_MAX);
+    saveFolderFasta();
   }
   saveKnownFolders();
 }
@@ -188,6 +194,36 @@ function rememberFolder(dir) {
 function forgetFolder(dir) {
   state.known = state.known.filter((d) => d !== dir);
   saveKnownFolders();
+}
+
+// The FASTA that goes with a results folder, for visDIA's sequence coverage. The viewer
+// finds the FASTA of a search made from one, because the engine recorded it. A search on
+// a spectral library records none (the engine never saw it), so the viewer has to be
+// given it: the FASTA a library was predicted from for the search, or the one chosen for
+// the folder on its History card.
+function storedFolderFasta() {
+  const m = readStored("mumdia.folders.fasta", {});
+  return m && !Array.isArray(m) ? m : {};
+}
+
+function saveFolderFasta() {
+  try {
+    localStorage.setItem("mumdia.folders.fasta", JSON.stringify(state.folderFasta));
+  } catch {
+    // As for the folders themselves: not worth failing a search over.
+  }
+}
+
+function folderFasta(dir) {
+  return state.folderFasta[dir] || "";
+}
+
+// An empty `fasta` forgets the folder's.
+function rememberFasta(dir, fasta) {
+  if (!dir) return;
+  if (fasta) state.folderFasta[dir] = fasta;
+  else delete state.folderFasta[dir];
+  saveFolderFasta();
 }
 
 // ── small helpers ───────────────────────────────────────────────────────────
@@ -367,7 +403,12 @@ async function init() {
   $("recheck-primary").addEventListener("click", () => recheckComponents("primary"));
   $("vcrt-install").addEventListener("click", installVcRuntime);
   $("open-visdia").addEventListener("click", (e) =>
-    openVisdia(state.outDir, e.currentTarget, $("visdia-error"), state.picks.fasta)
+    openVisdia(
+      state.outDir,
+      e.currentTarget,
+      $("visdia-error"),
+      folderFasta(state.outDir) || state.picks.fasta
+    )
   );
   $("install-thermo").addEventListener("click", installThermo);
   $("msconvert-get").addEventListener("click", () =>
@@ -4723,6 +4764,7 @@ async function runBatch(p, built, threads, config, configOf = () => config) {
 
     state.outDir = req.out_dir;
     rememberFolder(req.out_dir);
+    rememberFasta(req.out_dir, searchedFasta(p));
     screen("progress");
     // A finished earlier search leaves Stop disabled; render() shows the file position.
     $("stop").disabled = false;
@@ -4798,7 +4840,7 @@ function renderBatchSummary() {
       const open = node("button", "btn quiet small", "Open in visDIA");
       open.dataset.visdia = r.out_dir;
       open.addEventListener("click", () =>
-        openVisdia(r.out_dir, open, $("visdia-error"), state.picks.fasta)
+        openVisdia(r.out_dir, open, $("visdia-error"), folderFasta(r.out_dir) || state.picks.fasta)
       );
       row.append(" ", open);
     }
@@ -5353,6 +5395,7 @@ async function startSearch() {
 
   state.outDir = p.out_dir;
   rememberFolder(p.out_dir);
+  rememberFasta(p.out_dir, searchedFasta(p));
   state.lastStatus = null;
   $("nav-progress").disabled = false;
   $("nav-results").disabled = true;
@@ -5433,6 +5476,13 @@ function refreshVisdiaButtons() {
   for (const b of document.querySelectorAll("#open-visdia, [data-visdia]")) b.title = title;
 }
 
+// The FASTA behind a search that is starting: the one chosen in FASTA mode, whether the
+// engine digests it or DIA-NN predicts a library from it first. A search on a library
+// the user brought has none, and forgets what an earlier search in the folder had.
+function searchedFasta(p) {
+  return state.mode === "fasta" ? p.fasta || "" : "";
+}
+
 async function openVisdia(dir, btn, errEl, fasta) {
   if (!dir) return;
   banner(errEl, "");
@@ -5472,6 +5522,10 @@ function historyNote() {
   );
 }
 
+const FOLDER_FASTA_HINT =
+  "The FASTA with the protein sequences, for visDIA's sequence coverage. A search on a " +
+  "spectral library does not record one, so choose it here; it is remembered for this folder.";
+
 function historyCard(i) {
   const esc = escHtml;
   const e = i.entry;
@@ -5483,14 +5537,20 @@ function historyCard(i) {
         `${fmtInt(r.protein_groups_1pct)} protein groups · ${esc(r.classifier)}` +
         (e.experiment ? ` · experiment of ${fmtInt(r.n_runs)} runs` : "")
       : "no scored table in this folder";
+    const fasta = folderFasta(e.out_dir);
     return (
       `<div class="card"><div class="card-head"><div>` +
       `<div class="card-title">${esc(e.name)}</div>` +
       `<div class="card-sub">${counts}<br>${esc(when)} · ${esc(e.out_dir)}` +
       (e.engine_version ? ` · ${esc(e.engine_version)}` : "") +
+      (r && fasta ? `<br>Protein sequences for visDIA: ${esc(baseName(fasta))}` : "") +
       `</div></div>` +
       `<div class="row">` +
       (r ? `<button class="btn quiet" data-visdia="${esc(e.out_dir)}">Open in visDIA</button>` : "") +
+      (r
+        ? `<button class="btn quiet" data-fasta="${esc(e.out_dir)}" title="${esc(FOLDER_FASTA_HINT)}">` +
+          `${fasta ? "Change FASTA…" : "Choose FASTA…"}</button>`
+        : "") +
       `<button class="btn quiet" data-open="${esc(e.out_dir)}">Open folder</button>` +
       `</div></div></div>`
     );
@@ -5536,13 +5596,30 @@ async function loadHistory() {
   for (const b of list.querySelectorAll("[data-forget]")) {
     b.addEventListener("click", () => {
       forgetFolder(b.dataset.forget);
+      rememberFasta(b.dataset.forget, "");
       loadHistory();
     });
   }
   for (const b of list.querySelectorAll("[data-visdia]")) {
-    b.addEventListener("click", () => openVisdia(b.dataset.visdia, b, $("history-error")));
+    b.addEventListener("click", () =>
+      openVisdia(b.dataset.visdia, b, $("history-error"), folderFasta(b.dataset.visdia))
+    );
+  }
+  for (const b of list.querySelectorAll("[data-fasta]")) {
+    b.addEventListener("click", () => chooseFolderFasta(b.dataset.fasta));
   }
   refreshVisdiaButtons();
+}
+
+// "Choose FASTA…" on a History card: the protein sequences of that folder's results, which
+// the next "Open in visDIA" passes on. A viewer already open on the folder without it is
+// started again (`viewer.rs`).
+async function chooseFolderFasta(dir) {
+  banner($("history-error"), "");
+  const chosen = await dialog.open({ multiple: false, filters: FILTERS.fasta });
+  if (!chosen) return;
+  rememberFasta(dir, Array.isArray(chosen) ? chosen[0] : chosen);
+  loadHistory();
 }
 
 // "Add an existing output folder…": a search run elsewhere, or one this list lost. Added

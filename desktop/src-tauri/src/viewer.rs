@@ -8,8 +8,10 @@
 //! same code path serves a first open and a repeat.
 //!
 //! One viewer per folder. Opening a folder whose viewer still runs shows that viewer
-//! again instead of starting a second server on the same data. Every viewer is stopped
-//! when the application closes; nothing else would, because it has no window of its own.
+//! again instead of starting a second server on the same data, unless a FASTA is asked
+//! for that it was not started with: the viewer reads its protein sequences at start, so
+//! it is then started again. Every viewer is stopped when the application closes; nothing
+//! else would, because it has no window of its own.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -31,6 +33,15 @@ const TAIL_LINES: usize = 20;
 struct Running {
     child: Child,
     url: String,
+    /// The FASTA it was started with, if any.
+    fasta: Option<String>,
+}
+
+/// Whether a running viewer can be shown again for a request with `asked`. It can when no
+/// FASTA is asked for (a result opened from a screen that knows none must not lose the
+/// sequences it has), or when it was started with that same FASTA.
+fn serves(started_with: Option<&str>, asked: Option<&str>) -> bool {
+    asked.is_none() || started_with == asked
 }
 
 /// The viewers this application started, keyed by results folder.
@@ -126,8 +137,10 @@ fn viewer_command(python: &Path, dir: &str, fasta: Option<&str>, engine: Option<
 
 /// Show `dir` in visDIA, starting a viewer if none is running for it, and return the
 /// address. `fasta` gives the protein sequences for the coverage views when the run
-/// did not record one (a search on a library DIA-NN built from that FASTA).
+/// did not record one (a search on a library); a path that is not a file is left out.
+/// A viewer that runs without that FASTA is replaced by one started with it.
 pub fn open(viewers: &Viewers, dir: &str, fasta: Option<&str>) -> Result<String, String> {
+    let fasta = fasta.filter(|f| Path::new(f).is_file());
     let python = components::managed_python(Env::Visdia);
     if !python.is_file() {
         return Err(
@@ -147,16 +160,21 @@ pub fn open(viewers: &Viewers, dir: &str, fasta: Option<&str>) -> Result<String,
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| dir.to_string());
 
-    // A viewer for this folder that still runs: show it again.
+    // A viewer for this folder that still runs: show it again, or stop it when it lacks
+    // the FASTA asked for.
     if let Ok(mut m) = viewers.live.lock() {
-        if let Some(r) = m.get_mut(&key) {
+        if let Some(mut r) = m.remove(&key) {
             if matches!(r.child.try_wait(), Ok(None)) {
-                let url = r.url.clone();
-                drop(m);
-                open_in_browser(&url)?;
-                return Ok(url);
+                if serves(r.fasta.as_deref(), fasta) {
+                    let url = r.url.clone();
+                    m.insert(key, r);
+                    drop(m);
+                    open_in_browser(&url)?;
+                    return Ok(url);
+                }
+                crate::run::kill_tree(r.child.id());
+                let _ = r.child.wait();
             }
-            m.remove(&key);
         }
     }
 
@@ -240,6 +258,7 @@ pub fn open(viewers: &Viewers, dir: &str, fasta: Option<&str>) -> Result<String,
             Running {
                 child,
                 url: url.clone(),
+                fasta: fasta.map(str::to_string),
             },
         ) {
             crate::run::kill_tree(old.child.id());
@@ -288,6 +307,19 @@ mod tests {
             serving_url("mumdia-viewer: serving x (run) at file:///etc/passwd"),
             None
         );
+    }
+
+    /// A running viewer is shown again unless a FASTA is asked for that it does not have.
+    #[test]
+    fn a_running_viewer_is_replaced_only_for_a_fasta_it_lacks() {
+        // No FASTA asked for (History, for a folder without one): keep what runs.
+        assert!(serves(None, None));
+        assert!(serves(Some("a.fasta"), None));
+        // The same FASTA: nothing to gain from a restart.
+        assert!(serves(Some("a.fasta"), Some("a.fasta")));
+        // Started without it, or with another one: only a new viewer can show it.
+        assert!(!serves(None, Some("a.fasta")));
+        assert!(!serves(Some("a.fasta"), Some("b.fasta")));
     }
 
     #[test]
@@ -350,7 +382,8 @@ mod tests {
 
     /// The real thing: start visDIA from the managed environment on a MuMDIA results
     /// folder, fetch its page, and stop it. Needs the environment installed and
-    /// `MUMDIA_TEST_VISDIA_DIR` naming a results folder.
+    /// `MUMDIA_TEST_VISDIA_DIR` naming a results folder; `MUMDIA_TEST_VISDIA_FASTA` adds
+    /// the restart with a FASTA.
     #[test]
     #[ignore]
     fn a_results_folder_is_served_and_stopped() {
@@ -385,6 +418,19 @@ Host: {host}
             "{}",
             &body[..body.len().min(200)]
         );
+
+        // With `MUMDIA_TEST_VISDIA_FASTA`: asking for a FASTA the running viewer was not
+        // started with replaces it, and the new one is then shown again with or without
+        // the FASTA being asked for.
+        if let Some(fasta) = std::env::var_os("MUMDIA_TEST_VISDIA_FASTA") {
+            let fasta = fasta.to_string_lossy().to_string();
+            let with = open(&viewers, &dir, Some(&fasta)).expect("the viewer starts again");
+            assert_ne!(with, url, "a new viewer, at a new address");
+            assert_eq!(open(&viewers, &dir, None).unwrap(), with);
+            assert_eq!(open(&viewers, &dir, Some(&fasta)).unwrap(), with);
+            let live = viewers.live.lock().unwrap().len();
+            assert_eq!(live, 1, "the viewer without the FASTA was stopped");
+        }
 
         viewers.stop_all();
         assert!(!viewers.any_running());
