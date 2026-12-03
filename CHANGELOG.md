@@ -302,7 +302,7 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Fixed
 
-- **Desktop: visDIA shows sequence coverage for a library search opened from History.** The
+- **Desktop: visDIA shows sequence coverage for a library search opened from History (#417).** The
   viewer takes protein sequences from the FASTA a run recorded or from `--fasta`. A search on
   a spectral library records none, and "Open in visDIA" on a History entry passed none, so
   such a result showed coverage only from the Results screen, right after a search started in
