@@ -192,6 +192,11 @@ function load() {
     "displayValue",
     "startSearch",
     "runBatch",
+    "folderFasta",
+    "rememberFasta",
+    "historyCard",
+    "chooseFolderFasta",
+    "openVisdia",
   ];
   const exported = names.map((n) => `${n}: typeof ${n} === "undefined" ? undefined : ${n}`);
   const api = vm.runInContext(`${body}\n;({ ${exported.join(", ")} });`, ctx);
@@ -1628,6 +1633,75 @@ test("a separate-files batch can be stopped during each search and shows its pos
   assert.deepEqual(seen.map((x) => x.id), ["/res/01_a", "/res/02_b"]);
   assert.ok(seen.every((x) => x.stop === false), "Stop is enabled during each search");
   assert.equal(f.el("nav-results").disabled, false);
+});
+
+// visDIA needs a FASTA for its sequence coverage. The results of a search on a library
+// name none, so History passed the viewer nothing and such a result never showed coverage.
+test("a search from a FASTA remembers it for its folder, a search on a brought library forgets it", async () => {
+  const f = load();
+  Object.assign(f.answers, {
+    preflight: () => ({ ok: true, blockers: [] }),
+    start_run: ({ req }) => req.out_dir,
+    run_state: () => ({
+      status: "done", stages: [], runs: [], root_stages: [], results: {}, elapsed_ms: 0, command: "", log: [],
+    }),
+  });
+  // FASTA mode with a library DIA-NN predicted from it: the engine is given the library,
+  // so the results record no FASTA and the folder's is all the viewer can be given.
+  const built = ["/lib/lib_precursors.parquet", "/lib/lib_fragments.parquet"];
+  await f.api.runBatch({ mzml: ["/d/a.mzML"], out_dir: "/res", fasta: "/db/hye.fasta" }, built, 0, null);
+  const started = f.calls.find(([n]) => n === "start_run")[1].req;
+  assert.equal(started.fasta, null, "the engine searches the library, not the FASTA");
+  assert.equal(f.api.folderFasta("/res/01_a"), "/db/hye.fasta");
+  // The same folder searched again on a library the user brought: that FASTA is not its.
+  f.api.state.mode = "library";
+  await f.api.runBatch(
+    { mzml: ["/d/a.mzML"], out_dir: "/res", lib_precursors: built[0], lib_fragments: built[1] },
+    null, 0, null
+  );
+  assert.equal(f.api.folderFasta("/res/01_a"), "");
+});
+
+test("a History card takes a FASTA for its folder and Open in visDIA passes it", async () => {
+  const f = load();
+  const item = {
+    status: "completed",
+    entry: {
+      name: "run", out_dir: "/res/x", finished_unix_ms: 0, engine_version: "0.16.0", experiment: false,
+      results: { peptides_1pct: 10, protein_groups_1pct: 5, classifier: "nn_torch", n_runs: 1 },
+    },
+  };
+  assert.match(f.api.historyCard(item), /data-fasta="\/res\/x"[^>]*>Choose FASTA…</);
+  assert.doesNotMatch(f.api.historyCard(item), /Protein sequences for visDIA/);
+  // A folder without a scored table has nothing to show in the viewer, so no FASTA either.
+  const unscored = { ...item, entry: { ...item.entry, results: null } };
+  assert.doesNotMatch(f.api.historyCard(unscored), /data-fasta|data-visdia/);
+
+  let asked = null;
+  f.dialog.open = async (o) => {
+    asked = o;
+    return "/db/hye.fasta";
+  };
+  await f.api.chooseFolderFasta("/res/x");
+  assert.deepEqual(Array.from(asked.filters, (x) => x.name), ["FASTA"]);
+  assert.equal(f.api.folderFasta("/res/x"), "/db/hye.fasta");
+  const card = f.api.historyCard(item);
+  assert.match(card, /Protein sequences for visDIA: hye\.fasta/);
+  assert.match(card, />Change FASTA…</);
+
+  // What the card's "Open in visDIA" asks the backend for.
+  await f.api.openVisdia("/res/x", f.el("b"), f.el("history-error"), f.api.folderFasta("/res/x"));
+  assert.deepEqual(
+    f.calls.filter(([n]) => n === "visdia_open").map(([, a]) => ({ ...a })),
+    [{ dir: "/res/x", fasta: "/db/hye.fasta" }]
+  );
+
+  // A cancelled dialog changes nothing; an empty FASTA forgets the folder's.
+  f.dialog.open = async () => null;
+  await f.api.chooseFolderFasta("/res/x");
+  assert.equal(f.api.folderFasta("/res/x"), "/db/hye.fasta");
+  f.api.rememberFasta("/res/x", "");
+  assert.equal(f.api.folderFasta("/res/x"), "");
 });
 
 let failed = 0;
