@@ -564,10 +564,18 @@ fn stem_is_ambiguous(dir: &Path, stem: &str, this: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
+    // `this` is left out by its file name, as the platform compares names: every entry is
+    // in `dir` already, and a comparison of whole paths made a bare `sample.raw` (listed
+    // as `./sample.raw`) or `SAMPLE.raw` given for `sample.raw` collide with itself.
+    let name = |p: &Path| {
+        p.file_name()
+            .map(|n| fold_case(&n.to_string_lossy()).into_owned())
+    };
+    let this_name = name(this);
     entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.as_path() != this)
+        .filter(|p| name(p) != this_name)
         .filter(|p| detect(&p.to_string_lossy()).needs_conversion())
         .any(|p| {
             p.file_stem()
@@ -2000,6 +2008,40 @@ mod tests {
         assert!(!stem_is_ambiguous(&e, "sample", &only));
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&e);
+    }
+
+    #[test]
+    fn an_input_is_never_ambiguous_with_itself_however_its_path_is_spelt() {
+        // One vendor input alone in its folder. `ensure_mzml` lists the folder as
+        // `parent_or_dot` gives it, so a bare `sample.raw` is listed as `./sample.raw`,
+        // and on Windows and macOS the name may be typed in another case than it has on
+        // disk: neither is a second input.
+        let d = tmp("stem-self");
+        std::fs::write(d.join("sample.raw"), b"x").unwrap();
+        for this in ["sample.raw", "./sample.raw", "SAMPLE.raw", "./Sample.RAW"] {
+            let stem = Path::new(this).file_stem().unwrap().to_string_lossy();
+            assert!(
+                !stem_is_ambiguous(&d, &stem, Path::new(this)),
+                "{this} collided with itself"
+            );
+        }
+        // A real second input of the same stem is still found, for a bare path too, and
+        // one that differs in case alone where the platform folds case.
+        let dotd = d.join("sample.d");
+        std::fs::create_dir_all(&dotd).unwrap();
+        std::fs::write(dotd.join("analysis.tdf"), b"x").unwrap();
+        for this in ["sample.raw", "./sample.raw", "sample.d"] {
+            assert!(stem_is_ambiguous(&d, "sample", Path::new(this)), "{this}");
+        }
+        std::fs::remove_dir_all(&dotd).unwrap();
+        let cased = d.join("Sample.d");
+        std::fs::create_dir_all(&cased).unwrap();
+        std::fs::write(cased.join("analysis.tdf"), b"x").unwrap();
+        assert_eq!(
+            stem_is_ambiguous(&d, "sample", Path::new("sample.raw")),
+            cfg!(any(windows, target_os = "macos"))
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
