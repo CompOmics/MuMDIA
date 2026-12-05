@@ -400,6 +400,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
             configured,
             first_pass_w_im: *w,
             source,
+            fragment_width: false,
         });
     }
     let windows = d("run_windows.parquet");

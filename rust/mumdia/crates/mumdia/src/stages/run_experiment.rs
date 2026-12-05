@@ -301,9 +301,11 @@ fn second_pass_trace_pad(cfg: &Config, run: &str) -> Option<extract::TracePad> {
 ///
 /// The chain gets up to two settings of its own (`chain::PassExtras`):
 ///
-/// - on a run whose spectra carry 1/K0 only, a 1/K0 window floor: `im_window_min` is raised
-///   to the run's first-pass `w_im`, because a consensus 1/K0 calibrates to a narrower window
-///   than the gate's evidence supports (recorded in `cal.json` as `im_window_floor`);
+/// - on a run whose spectra carry 1/K0 only, a 1/K0 window floor: a consensus 1/K0
+///   calibrates to a narrower window than the fragments' own mobility scatter supports, so
+///   the fitted width is widened by the fragment half-width in quadrature and capped at the
+///   run's first-pass `w_im` (`rt_im_train::fragment_width_w_im`; recorded in `cal.json` as
+///   `im_window_floor`). Not yet measured on a multi-run diaPASEF entrapment;
 /// - on every run, 3D or 4D, a quantification trace pad ([`second_pass_trace_pad`]): the
 ///   narrow second-pass RT window would clip the fixed integration window and its baseline
 ///   flanks of an apex near its edge.
@@ -383,30 +385,29 @@ fn search_second_pass(
             &run_out,
             Some(&seed_lib),
         )?;
-        // The run's own settings: the 1/K0 window floor on 4D data only (on a 3D run
-        // `cfg_run` is `cfg2`), the quantification trace pad on every run.
-        let mut cfg_run = cfg2.clone();
+        // The run's own settings: the 1/K0 window rule on 4D data only (a 3D run has no
+        // first-pass `w_im`), the quantification trace pad on every run. rt-im-train applies
+        // the rule to the width it fits (`rt_im_train::fragment_width_w_im`), so
+        // `im_window_min` stays the configured one.
         let mut extras = crate::stages::chain::PassExtras::default();
         let first_cal = format!("{}/cal.json", run_dirs[i]);
         if let Some(w) = first_pass_w_im(&first_cal) {
-            let configured = cfg_run.rt_im_train.im_window_min;
-            cfg_run.rt_im_train.im_window_min = configured.max(w);
             extras.im_window_floor = Some(crate::stages::rt_im_train::ImWindowFloor {
-                configured,
+                configured: cfg2.rt_im_train.im_window_min,
                 first_pass_w_im: w,
                 source: &first_cal,
+                fragment_width: true,
             });
             info!(
                 run = %names[i],
-                configured,
                 first_pass_w_im = w,
-                floor = cfg_run.rt_im_train.im_window_min,
-                "run-experiment: second pass, 1/K0 window floor from the first pass"
+                "run-experiment: second pass, 1/K0 window from the fitted width and the \
+                 fragment half-width, capped at the first pass's"
             );
         }
         extras.trace_pad = second_pass_trace_pad(cfg, &names[i]);
         finish_run(
-            &cfg_run,
+            cfg2,
             ch,
             &library.precursors,
             &library.fragments,

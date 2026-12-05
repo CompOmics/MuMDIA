@@ -8,8 +8,10 @@
 //! per-point 1/K0 of the 4D chromatograms (`im` in v3, `im_trimmed` in v4), sampled on the
 //! elution peak the other families use (`Evidence::im_traces`). A missing input gives 0.0,
 //! so a run without 1/K0 yields constant columns. Targets and decoys go through the same
-//! code, and nothing here sees a label: a decoy's library 1/K0 follows its target's
-//! (docs/06), so the calibrated prediction carries no label either.
+//! code, and nothing here sees a label. A decoy's library 1/K0 follows its iRT
+//! (docs/35_diapasef.md section 4): a script-built decoy copies its target's value, a native
+//! FASTA decoy gets its own IM2Deep prediction for its own sequence, so the calibrated
+//! prediction is label-blind in both, but only the copied one equals the target's.
 
 use super::Evidence;
 

@@ -1473,11 +1473,19 @@ to both, and retrace records the padded traces as extract does.
   library without `predicted_im` keeps its schema, with a warning: a 1/K0 window the first
   pass never had is not introduced here. The offsets go to `empirical_library.json` (`im`).
 - **1/K0 window floor.** Calibrated against a consensus 1/K0, a run's `w_im` falls far below
-  the first pass's, and the 1/K0 gate then rejects reproducible rows. Each run's
-  `rt_im_train.im_window_min` is raised to its first-pass `w_im` (from the run's first-pass
-  `cal.json`) when that is larger; `cal.json` records the floor and its source
-  (`im_window_floor`). No configuration key: a run without a first-pass `w_im` (every 3D run)
-  keeps the configured value.
+  the first pass's (to the run-to-run alignment error, about 0.008-0.010), and the 1/K0 gate
+  then rejects reproducible rows: the gate tests each fragment centroid, which scatters over
+  its ion's mobility peak, against a window sized for a median over all fragments. The
+  fitted width is therefore widened by the fragment half-width in quadrature,
+  `hypot(w_im, 0.021)`, and capped at the run's first-pass `w_im` (from its first-pass
+  `cal.json`); a fit wider than that is kept. `cal.json` records the rule, the fitted width
+  and the source (`im_window_floor`). No configuration key: a run without a first-pass
+  `w_im` (every 3D run) is unchanged. Through 0.16.0 the floor was the first-pass `w_im`
+  itself, measured at 0.033-0.034; the decoy-corrected sizing and the 1.3 multiplier have
+  since taken first-pass windows to 0.05-0.07 on low-input runs, where that floor left the
+  second pass little 1/K0 specificity. The new rule is not yet measured: it needs the
+  multi-run diaPASEF entrapment and the first-pass-floor arm (docs/35_diapasef.md section
+  14, T9).
 
 Retrace runs in the second pass as in the first. The second pass reuses the first pass's
 run plan (`experiment.parallel_runs`). No diaPASEF measurement of the second pass is

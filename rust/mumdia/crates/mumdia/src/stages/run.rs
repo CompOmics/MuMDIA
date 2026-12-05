@@ -81,7 +81,40 @@ pub(crate) fn refuse_unsupported_on_4d(cfg: &Config, inputs: &[String]) -> Resul
              only. Turn all three off."
         );
     }
+    let off = im_evidence_keys_off(cfg);
+    if !off.is_empty() {
+        tracing::warn!(
+            input = %tdf,
+            off = %off.join(", "),
+            "diaPASEF input, but these 1/K0 keys are off, so the ion mobility of the spectra \
+             is not used there. They are off by default until each is validated as a default \
+             (docs/35_diapasef.md section 14); on one E. coli diaPASEF run the search found \
+             8,735 peptides at 1% without them and 12,624 with the recipe (section 11). \
+             Start from configs/examples/diapasef.json, which sets them, or set them in your \
+             configuration."
+        );
+    }
     Ok(())
+}
+
+/// The 1/K0 evidence keys of the diaPASEF recipe that `cfg` leaves off: the fragment 1/K0
+/// gate, the ion-mobility feature family and the raw-event trace rebuild. `auto` counts as
+/// on (it resolves to on for spectra with 1/K0). Their defaults stay off until the paired
+/// entrapment arm of each is measured (docs/35_diapasef.md section 14, arm T12; the
+/// promotion policy of docs/20), so a diaPASEF search without the recipe is told instead.
+fn im_evidence_keys_off(cfg: &Config) -> Vec<&'static str> {
+    use mumdia_core::config::{ImFeatures, ImGate};
+    let mut off = Vec::new();
+    if cfg.extract.im_gate == ImGate::Off {
+        off.push("extract.im_gate");
+    }
+    if cfg.features.im_features == ImFeatures::Off {
+        off.push("features.im_features");
+    }
+    if !cfg.retrace.enabled {
+        off.push("retrace.enabled");
+    }
+    off
 }
 
 /// Validate inputs and sidecar configuration before any multi-minute compute,
@@ -1138,6 +1171,30 @@ mod tests {
         }
         assert!(refuse_unsupported_on_4d(&grouped, &mzml).is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The warning a diaPASEF search gets names the 1/K0 evidence keys left off: all three
+    /// at the defaults (which stay off), none with the recipe, and `auto` counts as on.
+    #[test]
+    fn a_diapasef_search_is_told_which_im_keys_are_off() {
+        assert_eq!(
+            im_evidence_keys_off(&Config::default()),
+            ["extract.im_gate", "features.im_features", "retrace.enabled"]
+        );
+        let recipe = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../configs/examples/diapasef.json"
+        );
+        // Absent in some checkout layouts, as in the shipped-config test of mumdia-core.
+        if let Ok(text) = std::fs::read_to_string(recipe) {
+            let c = Config::from_json(&text).unwrap();
+            assert!(im_evidence_keys_off(&c).is_empty());
+        }
+        let auto = Config::from_json(
+            r#"{"extract":{"im_gate":"auto"},"features":{"im_features":"auto"}}"#,
+        )
+        .unwrap();
+        assert_eq!(im_evidence_keys_off(&auto), ["retrace.enabled"]);
     }
 
     /// Two configurations that used to fail only mid-run are refused by the preflight: a
