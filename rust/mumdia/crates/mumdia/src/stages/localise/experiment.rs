@@ -11,15 +11,20 @@
 //!    count, label and charge) are clustered across runs on the aligned scale: in order of
 //!    descending representative score, a peak joins the first consensus peak without a peak
 //!    of its run whose anchor's apex lies inside its aligned elution bounds or whose bounds
-//!    hold its apex, and otherwise starts one; a run where the precursor is absent, or
-//!    observed only at another retention time, contributes nothing to that consensus peak;
+//!    hold its apex (and, where both apex 1/K0 are known, lies within
+//!    `localise.im_half_width` of it), and otherwise starts one; a run where the precursor is
+//!    absent, or observed only at another retention time, contributes nothing to that
+//!    consensus peak;
 //! 3. the log-likelihoods of the runs whose peak joined are summed hypothesis by hypothesis
 //!    (runs in source order; a run whose hypothesis list differs is left out), and the
-//!    posterior is their softmax at the experiment temperature, fitted on the consensus peaks
-//!    as the run temperature is on the run peaks, its prior centred on the run temperature
-//!    times the square root of the mean number of runs summed (the geometric mean of
-//!    independent runs, the run temperature, and of runs that repeat each other's evidence,
-//!    that times the number of runs);
+//!    posterior is their softmax at the peak's own temperature: the experiment temperature
+//!    times the square root of the number of runs summed into that peak (the geometric mean
+//!    of independent runs, a factor of 1, and of runs that repeat each other's evidence, the
+//!    number of runs). The experiment temperature is fitted on the consensus peaks as the run
+//!    temperature is on the run peaks, each at its own factor, with its prior centred on the
+//!    run temperature, so a peak one run observed is called as that run called it. A number
+//!    in `localise.experiment_temperature` is the temperature of every consensus peak, as
+//!    given;
 //! 4. `localisation_experiment.parquet` holds one row per consensus peak, with the false
 //!    localisation rates over the consensus peaks.
 
@@ -35,8 +40,9 @@ use serde_json::json;
 use tracing::info;
 
 use super::{
-    analyse, calibrate, call_status, finish, flr_of, hypotheses, model, position_ratio, rates_at,
-    share, site_string, status, write, LocaliseParams, LocaliseSummary, RunAnalysis, Temperature,
+    analyse, calibrate, call_status, finish, flr_of, hypotheses, im_apart, model, placement_ratio,
+    rates_at, share, site_string, status, write, LocaliseParams, LocaliseSummary, RunAnalysis,
+    Temperature,
 };
 
 /// Inputs of [`run_experiment`].
@@ -64,7 +70,20 @@ pub struct CombineSummary {
     /// Target consensus peaks with a real choice of site, and of them localised.
     pub with_a_choice: u64,
     pub localised: u64,
+    /// The experiment temperature: under `"auto"` a consensus peak's own is this times the
+    /// square root of the runs summed into it.
     pub temperature: f64,
+}
+
+/// The factor on the experiment temperature for a consensus peak that sums `runs` runs: the
+/// square root of their number under `"auto"`, 1 for a temperature given as a number, which
+/// is every consensus peak's as given.
+fn temperature_factor(runs: usize, fixed: bool) -> f64 {
+    if fixed {
+        1.0
+    } else {
+        (runs.max(1) as f64).sqrt()
+    }
 }
 
 /// Run the stage on every run of an experiment and combine them. See the module
@@ -121,6 +140,8 @@ struct Observation {
     lo: f64,
     hi: f64,
     score: f64,
+    /// The peak's apex 1/K0, where known.
+    im: Option<f64>,
 }
 
 /// One consensus peak.
@@ -195,8 +216,13 @@ fn combine(
     for (ri, a) in analyses.iter().enumerate() {
         for (pi, pk) in a.peaks.iter().enumerate() {
             let rep = &a.rows[pk.rep];
-            let base = hypotheses::render(&rep.pform, &rep.split, &cfg.mods[rep.modi], &[]);
-            let key = (rep.modi, base, rep.split.sites.len(), rep.decoy, rep.charge);
+            let key = (
+                rep.modi,
+                rep.base.clone(),
+                rep.split.sites.len(),
+                rep.decoy,
+                rep.charge,
+            );
             let apex = to_ref(a.source, rep.apex_rt);
             let (lo, hi) = match pk.bounds {
                 Some((l, h)) => (to_ref(a.source, l), to_ref(a.source, h)),
@@ -209,6 +235,7 @@ fn combine(
                 lo: lo.min(apex),
                 hi: hi.max(apex),
                 score: rep.score,
+                im: pk.im,
             });
         }
     }
@@ -227,6 +254,8 @@ fn combine(
                 !c.iter().any(|&m| o[m].run == x.run)
                     && ((an.lo <= x.apex && x.apex <= an.hi)
                         || (x.lo <= an.apex && an.apex <= x.hi))
+                    // co-eluting isomers separated in ion mobility are two consensus peaks
+                    && !im_apart(an.im, x.im, cfg.im_half_width)
             });
             match join {
                 Some(ci) => clusters[ci].push(oi),
@@ -294,40 +323,37 @@ fn combine(
     };
 
     // --- the experiment temperature ---
-    let cal: Vec<calibrate::CalPeak> = cons
-        .iter()
-        .filter(|c| !c.ll.is_empty() && !rep_of(c).decoy)
-        .filter(|c| result_of(c).n_real >= 2)
-        .map(|c| calibrate::CalPeak::new(&c.ll, result_of(c), rep_of(c).split.n_slots(), c.sdi))
-        .collect();
-    // The prior's centre: the run temperature if the runs' evidence were independent, the run
-    // temperature times the number of runs summed if every run repeated the same evidence;
-    // the geometric mean of the two, at the mean number of runs summed.
-    let n_cal = cons
-        .iter()
-        .filter(|c| !c.ll.is_empty() && !rep_of(c).decoy && result_of(c).n_real >= 2)
-        .map(|c| c.summed.len())
-        .collect::<Vec<_>>();
-    let mean_runs = if n_cal.is_empty() {
-        1.0
-    } else {
-        n_cal.iter().sum::<usize>() as f64 / n_cal.len() as f64
-    };
-    let x_prior = temp.value * mean_runs.max(1.0).sqrt();
-    let xtemp = match cfg.fixed_experiment_temperature() {
+    // A consensus peak's temperature is the experiment temperature times the square root of
+    // the runs summed into it: the run temperature if the runs' evidence were independent,
+    // that times the number of runs if every run repeated the same evidence, and the
+    // geometric mean of the two. The factor is the peak's own. One temperature at the mean
+    // number of runs flattened the peaks one run observed (they lost calls their run had
+    // made) and left the peaks every run observed overconfident.
+    let fixed = cfg.fixed_experiment_temperature();
+    let factor = |c: &Consensus| temperature_factor(c.summed.len(), fixed.is_some());
+    let xtemp = match fixed {
         Some(t) => Temperature::fixed(t),
         None => {
-            let f = calibrate::fit(&cal, x_prior);
+            let cal: Vec<calibrate::CalPeak> = cons
+                .iter()
+                .filter(|c| !c.ll.is_empty() && !rep_of(c).decoy)
+                .filter(|c| result_of(c).n_real >= 2)
+                .map(|c| {
+                    let n_slots = rep_of(c).split.n_slots();
+                    calibrate::CalPeak::new(&c.ll, result_of(c), n_slots, c.sdi, factor(c))
+                })
+                .collect();
+            let f = calibrate::fit(&cal, temp.value);
             Temperature {
                 value: f.temperature,
                 fit: Some(f),
             }
         }
     };
-    drop(cal);
 
     // --- the calls ---
-    for c in cons.iter_mut() {
+    let factors: Vec<f64> = cons.iter().map(factor).collect();
+    for (c, factor) in cons.iter_mut().zip(factors) {
         let (r, p) = c.hyps_of.unwrap_or(c.anchor);
         let res = &analyses[r].results[p];
         if c.ll.is_empty() {
@@ -342,7 +368,7 @@ fn combine(
             continue;
         }
         let n_slots = analyses[r].rows[analyses[r].peaks[p].rep].split.n_slots();
-        let call = model::call(&c.ll, &res.hyps, n_slots, xtemp.value);
+        let call = model::call(&c.ll, &res.hyps, n_slots, xtemp.value * factor);
         c.delta_loglik = Some(model::delta_loglik(&c.ll, call.best));
         c.status = call_status(res.on_decoy[call.best], call.min_site_prob, cfg.threshold);
         c.best = Some(call.best);
@@ -357,15 +383,13 @@ fn combine(
             !c.ll.is_empty() && !rep_of(c).decoy && result_of(c).n_real >= 2
         })
         .collect();
-    let ratio = position_ratio(
-        flr_idx
-            .iter()
-            .map(|&i| result_of(&cons[i]).position_counts()),
-    );
+    let ratio = placement_ratio(flr_idx.iter().map(|&i| result_of(&cons[i]).error_shares()));
     let flr = flr_of(
-        flr_idx
-            .iter()
-            .map(|&i| (cons[i].min_site_prob, cons[i].status)),
+        flr_idx.iter().map(|&i| {
+            let c = &cons[i];
+            let joint = c.best.and_then(|b| c.post.get(b).copied());
+            (c.min_site_prob, joint, c.status)
+        }),
         ratio,
     );
     for (k, &i) in flr_idx.iter().enumerate() {
@@ -530,7 +554,12 @@ fn combine(
         json!(curves.keys().collect::<Vec<_>>()),
     );
     stats.insert("run_temperature".into(), temp.report());
-    stats.insert("experiment_temperature".into(), xtemp.report());
+    let mut xreport = xtemp.report();
+    if fixed.is_none() {
+        // a consensus peak's temperature is `value` times the square root of its `n_runs`
+        xreport["per_peak"] = json!("value * sqrt(n_runs)");
+    }
+    stats.insert("experiment_temperature".into(), xreport);
     let elapsed = t0.elapsed().as_millis();
     ArtifactReport {
         logical_name: artifact::LOCALISATION_EXPERIMENT.0.to_string(),
@@ -549,7 +578,9 @@ fn combine(
                 .map_or(json!("auto"), |t| json!(t)),
         }),
         stats,
-        model_identity: Some("localise-combined-loglik-v1".to_string()),
+        // v2: each consensus peak at the experiment temperature times the square root of its
+        // own number of runs.
+        model_identity: Some("localise-combined-loglik-v2".to_string()),
         elapsed_ms: elapsed,
     }
     .write_for(out)?;

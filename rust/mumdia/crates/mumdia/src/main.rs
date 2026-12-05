@@ -1866,6 +1866,7 @@ fn localise_experiment_dir(
                 cfg: &cfg.localise,
                 variable_mods: &cfg.peptidoforms.variable_mods,
                 fasta,
+                n_term_met_excision: cfg.digest.n_term_met_excision,
                 fallback_tol_ppm: cfg.extract.frag_tol_ppm,
                 config_hash: ch,
             })
@@ -2310,6 +2311,7 @@ fn real_main() -> Result<()> {
                     cfg: &cfg.localise,
                     variable_mods: &cfg.peptidoforms.variable_mods,
                     fasta: fasta.as_deref(),
+                    n_term_met_excision: cfg.digest.n_term_met_excision,
                     fallback_tol_ppm: cfg.extract.frag_tol_ppm,
                     config_hash: &ch,
                 })?;

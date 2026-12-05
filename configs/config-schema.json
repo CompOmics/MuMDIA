@@ -4457,7 +4457,7 @@
       "optional": false,
       "default": 200,
       "default_text": "200",
-      "help": "Peptides with more placements than this are not localised (status `too_many_hypotheses`). Default 200.",
+      "help": "Peptides with more placements than this on their candidate residues and N-terminus are not localised (status `too_many_hypotheses`). Placements on the decoy residue are not counted; they are scored with the others while the total stays within four times this, and left out of a peptide beyond that. Default 200.",
       "gates": [],
       "source_struct": "LocaliseConfig"
     },
@@ -4578,7 +4578,7 @@
       "optional": false,
       "default": 0.0,
       "default_text": "0.0",
-      "help": "The temperature of the combined posterior: a number, or `\"auto\"` (also written `0`), fitted on the consensus peaks as `temperature` is on the run peaks, with its prior centred on the run temperature times the square root of the mean number of runs summed. Above the run temperature it discounts the evidence of runs that repeat each other's interferences. Default `\"auto\"`.",
+      "help": "The temperature of the combined posterior: a number, or `\"auto\"` (also written `0`). Under `\"auto\"` each consensus peak is read at the experiment temperature times the square root of the number of runs summed into it, which discounts the evidence of runs that repeat each other's interferences; the experiment temperature is fitted on the consensus peaks as `temperature` is on the run peaks, with its prior centred on the run temperature. A number is the temperature of every consensus peak as given, whatever its number of runs. Default `\"auto\"`.",
       "gates": [],
       "source_struct": "LocaliseConfig"
     },

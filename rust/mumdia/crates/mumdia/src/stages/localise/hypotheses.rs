@@ -14,7 +14,18 @@ use mumdia_core::mass::{parse_peptidoform, unimod_mass, ParsedPeptidoform};
 /// in 1e-4 Da, terminal ones included. Positional isomers share it, and so do a target and
 /// its paired decoy, which is what the picked isomer-group competition keys on.
 pub(crate) fn composition_key(pf: &str) -> Option<Vec<i64>> {
-    parse_peptidoform(pf).ok().map(|p| deltas(&p))
+    parse_peptidoform(bare(pf)).ok().map(|p| deltas(&p))
+}
+
+/// The marker an imported library's decoys carry before their sequence
+/// (`scripts/make_reverse_decoys.py`). It is not part of the peptidoform: `parse_peptidoform`
+/// refuses it, which used to drop every such decoy from the stage.
+const DECOY_MARKER: &str = "DECOY_";
+
+/// `pf` without the decoy marker.
+// Reuse `mumdia_core::constants::strip_decoy_prefix` once #419 has merged.
+pub(crate) fn bare(pf: &str) -> &str {
+    pf.strip_prefix(DECOY_MARKER).unwrap_or(pf)
 }
 
 /// The sorted modification deltas of `p` in 1e-4 Da, terminal ones included.
@@ -160,7 +171,9 @@ fn residue_brackets(pf: &str) -> Vec<Option<String>> {
 /// or as a mass within 1e-3 Da of it). `None` when the peptidoform does not parse (a residue
 /// or the N-terminus with two modifications does not) or does not carry the modification.
 /// The modification in the N-terminal group (`[name]-`) is a site on the N-terminal slot.
+/// A decoy marker before the sequence is skipped.
 pub(crate) fn split(pf: &str, name: &str) -> Option<Split> {
+    let pf = bare(pf);
     let delta = unimod_mass(name)?;
     let p = parse_peptidoform(pf).ok()?;
     let brackets = residue_brackets(pf);
@@ -272,10 +285,13 @@ pub(crate) fn enumerate(positions: &[usize], k: usize, cap: usize) -> Option<Vec
 /// The peptidoform text of a placement: `s` with the localised modification `name` on
 /// `sites` and every other modification where it was, written in the engine's
 /// ProForma-lite spelling (names where the catalogue knows the delta, signed masses
-/// otherwise).
+/// otherwise). A decoy marker on `original` is kept, so a decoy's placement is named the way
+/// its row is.
 pub(crate) fn render(original: &str, s: &Split, name: &str, sites: &[usize]) -> String {
+    let marker = &original[..original.len() - bare(original).len()];
+    let original = bare(original);
     let brackets = residue_brackets(original);
-    let mut out = String::new();
+    let mut out = String::from(marker);
     // N-terminal group: another modification's is copied as written, the localised one is
     // written where the placement puts it.
     match n_term_text(original) {
@@ -460,5 +476,32 @@ mod tests {
             composition_key("S[Phospho]TK"),
             composition_key("KT[Phospho]S")
         );
+    }
+
+    /// An imported library's decoy (`DECOY_` before the sequence) is read as its sequence:
+    /// it splits, shares its target's composition key, and its placements keep the marker.
+    #[test]
+    fn a_decoy_marker_is_not_part_of_the_peptidoform() {
+        let target = "LS[Phospho]DGATPEK";
+        let decoy = "DECOY_KEPT[Phospho]AGDSL";
+        assert!(composition_key(decoy).is_some());
+        assert_eq!(composition_key(decoy), composition_key(target));
+        let s = split(decoy, "Phospho").unwrap();
+        assert_eq!(s.residues, b"KEPTAGDSL");
+        assert_eq!(s.sites, vec![3]);
+        assert_eq!(
+            render(decoy, &s, "Phospho", &[7]),
+            "DECOY_KEPTAGDS[Phospho]L"
+        );
+        assert_eq!(render(decoy, &s, "Phospho", &[]), "DECOY_KEPTAGDSL");
+        // an N-terminal group follows the marker
+        let n = split("DECOY_[Acetyl]-KEPS[Phospho]L", "Phospho").unwrap();
+        assert!((n.n_term - 42.010_565).abs() < 1e-3);
+        assert_eq!(
+            render("DECOY_[Acetyl]-KEPS[Phospho]L", &n, "Phospho", &[3]),
+            "DECOY_[Acetyl]-KEPS[Phospho]L"
+        );
+        // a target is untouched
+        assert_eq!(bare(target), target);
     }
 }

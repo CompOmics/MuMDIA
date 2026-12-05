@@ -33,8 +33,14 @@ consulted.
    default `["Phospho"]`) are grouped by (source, base peptide, modification composition,
    label). The composition key is the sorted list of mass deltas, terminal ones included
    (`hypotheses::composition_key`). A modification written as a mass
-   within 1e-3 Da of its catalogue mass counts as the modification.
-2. **Peaks.** Within a group and charge, the accepted rows (`run_psm_q <= localise.q_max`,
+   within 1e-3 Da of its catalogue mass counts as the modification. The `DECOY_` marker an
+   imported library's decoys carry before their sequence is not part of the peptidoform
+   (`hypotheses::bare`); up to 0.16.0 such a decoy did not parse and was not a row of the
+   stage.
+2. **Peaks.** Within a group, a charge and a base form (the peptidoform without the localised
+   modification: two rows that differ in where another modification sits, an oxidised
+   methionine say, have different fragment ladders and are never one peak), the accepted rows
+   (`run_psm_q <= localise.q_max`,
    default 0.01) are sorted by apex retention time and cut into chromatographic peaks
    (`peaks::cut`, `localise.peak_rule`). Under `elution_bounds` two rows next to each other in
    apex order are on one peak when the apex of either lies inside the other's elution bounds
@@ -43,6 +49,9 @@ consulted.
    does not fall below `localise.peak_valley_ratio` (0.5) of the lower apex (`xic::has_valley`;
    0 cuts on the bounds alone). Two isomers that elute apart but overlap are then still two
    peaks, while one broad peak whose isomers were given apexes a few seconds apart is one.
+   On spectra with ion mobility two rows whose apex 1/K0 (from `psms_extracted`) lie further
+   apart than `localise.im_half_width` are two peaks as well: the profile is read in the band
+   of one of them, so an isomer separated in ion mobility alone left no valley in it.
    Under `apex_tolerance`, the rule of the first version, a row joins the current peak when its
    apex lies within `localise.peak_rt_tol_s` (5 s) of the peak's first apex; a scored table
    without elution bounds is always cut this way. The isomers of a peak share one
@@ -55,7 +64,8 @@ consulted.
    `peptidoforms.variable_mods` (`position` `anywhere`); a terminal rule (residue `*`) opens the
    N-terminal slot instead: on every peptide for `peptide_n_term`, and for `protein_n_term` on a
    peptide whose N-terminal form is among the scored rows or that starts a protein of the
-   search's FASTA, at its first residue or after the initiator methionine (a decoy follows its
+   search's FASTA, at its first residue or, under `digest.n_term_met_excision`, after the
+   initiator methionine (a decoy follows its
    target through the shared base peptide). Without any rule for the modification (an imported
    library), the candidates are the residues it is found on in the scored table, and the
    N-terminus on the peptides the table carries it there. Acetyl with a protein N-terminal and
@@ -65,7 +75,10 @@ consulted.
    added; they are never searched. While the N-terminal slot is open the decoy residue in first
    position is not: a modification there and one on the N-terminus give the same b and y
    ladder, so that decoy could never lose. A peptide with more than `localise.max_hypotheses`
-   (200) placements is not localised. A peptide with a single real placement is
+   (200) placements on its real candidate slots is not localised. The decoy-residue placements
+   are not counted in that bound (three phosphates on eight S/T/Y are 56 placements, 220 with
+   four alanines); they are scored while the total stays within four times it, and a peak
+   beyond that is scored on its real placements alone. A peptide with a single real placement is
    `unambiguous`: its site is fixed by the sequence. The representative's own sites are always
    candidates: where the rules leave one out (an imported library searched under narrower
    rules), it is added with a warning, so that a peak is never called on a residue its
@@ -84,7 +97,12 @@ consulted.
    the fragment tolerance of its calibrated m/z (the seed's `masscal.json` offset and tolerance,
    else `extract.frag_tol_ppm`) and, with 1/K0, within `localise.im_half_width` (0.05) of the
    apex 1/K0. The apex 1/K0 comes from `psms_extracted` (the selected peak), or, when that is
-   not given, the intensity-weighted median 1/K0 of the peaks matching the common ions.
+   not given, the intensity-weighted median 1/K0 of the peaks matching the common ions. An ion
+   outside the m/z range of the run's MS2 peaks (`xic::mz_range`; b1 and y1 of most peptides
+   on an instrument that records from 150 or 200 m/z) is no evidence: it is neither a common
+   ion, where it read as a fragment not detected, nor a site-determining ion, where it counted
+   against the placements predicting it whenever the other variant of the fragment lay in
+   range.
 6. **Likelihood.** Four ion classes (eight with neutral losses): b and y at charge 1 and 2. Per class, the detection
    probability `d` is the share of the peak's common ions that are present and the
    false-presence probability `f` the share of its impossible variants that are present, each
@@ -116,14 +134,30 @@ rate it agrees with it without any temperature (section 7).
 Two estimates per peak, over the target peaks with a real choice (at least two placements off
 the decoy residue), at the peak's own minimum site probability `p` (`flr_curve`):
 
-- **model**: the mean of `1 - p` over the real localisations at or above `p`;
-- **decoy residue**: the decoy-residue wins at or above `p`, times the ratio of candidate to
-  decoy-residue positions over those peaks, divided by the real localisations at or above `p`.
-  The decoy residue is never searched, so a placement on it is wrong by construction; the ratio
-  scales its wins to the number of positions a wrong call could land on.
+- **model**: over the real localisations at or above `p`, the mean of one minus the posterior
+  of the placement called. For a single site that is `1 - p`; for two or more it is larger
+  than one minus the weakest site's probability;
+- **decoy residue**: the decoy-residue wins at or above `p`, times the ratio of wrong real
+  placements to decoy-residue placements over those peaks, divided by the real localisations
+  at or above `p`, and at most 1. The decoy residue is never searched, so a placement on it is
+  wrong by construction; the ratio scales its wins to the wrong real placements they stand
+  for.
+
+Both count wrong placements: a call is a decoy win when any one of its sites is on the decoy
+residue. The ratio (`placement_ratio`) is read off the enumerated placements. Of the
+placements a wrong call of a peak can land on (all but the right one), a share lies off the
+decoy residue and a share on it; the ratio is the sum of the first shares over the sum of the
+second, so every peak weighs one call. For one peak with `k` sites on `R` real and `D`
+decoy-residue positions it is `(C(R, k) - 1) / (C(R + D, k) - C(R, k))`, which is
+`(R - 1) / D` for a single site. Up to 0.16.0 the ratio was `R / D` summed over positions: it
+counted the right position among the wrong ones (2 instead of 1 for two real positions and one
+decoy position) and, for two or more sites, ignored that most placements then touch the decoy
+residue (2 instead of 5/9 for two sites on four real and two decoy positions).
 
 Both are made monotone in `p` the way q-values are. They are site-level rates over peaks, not
-q-values of identifications.
+q-values of identifications. The decoy-residue rate is the plain ratio, without the `+ 1` of a
+q-value: it reads 0 where no decoy residue won, and with few decoy wins it is a point estimate
+and not a bound.
 
 ### The temperature
 
@@ -132,8 +166,9 @@ fragments are present or absent together, an interference adds several at once),
 posterior can be too sharp or too flat, by an amount that depends on the acquisition
 (section 7). `localise.temperature = "auto"` fits the divisor of the log-likelihoods without
 ground truth (`calibrate`): the temperature at which the model's expected number of wrong real
-calls (the sum of `1 - p`) equals the decoy residue's estimate of it (decoy-residue wins times
-the position ratio) among the calls at or above 0.75, whatever the reporting threshold, with a
+calls (the sum of one minus the posterior of each placement called) equals the decoy residue's
+estimate of it (decoy-residue wins times
+the placement ratio) among the calls at or above 0.75, whatever the reporting threshold, with a
 normal prior on `ln T` centred on 1 (standard deviation 0.35) and the Poisson variance of the
 decoy wins. It moves the temperature only when the two estimates disagree at 1 by more than
 two standard errors: a population with no or one decoy-residue win estimates no error rate,
@@ -168,20 +203,29 @@ site probability per consensus peak (`experiment`):
    label and charge) are clustered across runs on that scale: in order of descending
    representative score, a peak joins the first consensus peak that has no peak of its run yet
    and whose anchor's aligned apex lies inside its aligned elution bounds, or whose bounds hold
-   its apex, and otherwise starts a consensus peak of its own. Separated isomers therefore stay
+   its apex, and otherwise starts a consensus peak of its own. Where both apex 1/K0 are known
+   they must also lie within `localise.im_half_width` of each other. Separated isomers
+   therefore stay
    separate consensus peaks, and a run in which the precursor is absent, or elutes elsewhere,
    adds nothing to a consensus peak;
 3. the log-likelihoods of the runs whose peak joined are summed hypothesis by hypothesis (in
    source order; a run whose hypothesis list differs, which only a different N-terminal
    permission or candidate set can cause, is left out), and the posterior is their softmax at
-   the experiment temperature `localise.experiment_temperature`. Under `"auto"` (the default) it
-   is fitted on the consensus peaks as the run temperature is on the run peaks. The runs of an
+   the peak's own temperature. The runs of an
    experiment repeat each other's interferences, so summed evidence is not independent
    evidence: the right temperature lies between the run temperature (independent runs) and the
-   run temperature times the number of runs summed (runs that repeat the same evidence), and
-   the prior is centred on their geometric mean, the run temperature times the square root of
-   the mean number of runs summed, from where the decoy residue moves it (the grid of
-   temperatures reaches eight times a prior above 1, so the fit can flatten past it);
+   run temperature times the number of runs summed (runs that repeat the same evidence). Under
+   `localise.experiment_temperature = "auto"` (the default) a consensus peak that sums `k`
+   runs is read at the experiment temperature times the square root of `k`, their geometric
+   mean, and the experiment temperature is fitted on the consensus peaks as the run
+   temperature is on the run peaks, each at its own factor, with its prior centred on the run
+   temperature. A peak one run observed is then called as that run called it. A number in
+   `localise.experiment_temperature` is the temperature of every consensus peak as given
+   (1 sums the runs as independent evidence). Up to 0.16.0 one temperature served every
+   consensus peak, its prior at the run temperature times the square root of the mean number
+   of runs summed: that flattened the peaks few runs observed and left the peaks every run
+   observed too sharp (section 7, experiment level). The report gives the fitted value and
+   `per_peak`;
 4. the calls and both false localisation rates are computed over the consensus peaks, as over the
    peaks of a run.
 
@@ -192,7 +236,11 @@ The per-run tables are the same with the combination on or off.
 A picked target-decoy q over isomer groups (`rescore::grouped_q` on the key (source, base
 peptide, composition), the score the group's best row), written to the group's winning row and
 1.0 to the others, like the grouped q columns of `rescore` (docs/11). A target and its paired
-decoy share base peptide and composition, so they compete. The population is the rows that carry
+decoy share base peptide and composition, so they compete; that holds for an imported
+library's `DECOY_` rows too, which up to 0.16.0 were dropped, so that every target group won and
+the q was one over the number of target groups. With several `localise.mods` each has its own
+competition: a small class is not accepted on the decoys of a large one. The population is the
+rows that carry
 the localised modification, so it is also a modification-subset FDR, which the pooled q-values
 are not (on the Arabidopsis first pass the pooled 1% held a phospho-subset decoy fraction of 1.9
 to 2.6%). Count modified peptides on it, one per group: a phosphopeptide with n sites, whatever
@@ -241,7 +289,9 @@ both temperatures and the alignment.
 
 The report (`run`, `run-experiment`, or `mumdia report --localisation` / `--experiment-dir`)
 appends `site_probability` (the row's `own_site_prob`), `localised` (the row's own placement is
-the peak's localised best) and `best_site_peptidoform` to `peptides.tsv`. In an experiment the
+the peak's localised best; compared as sites, so a row that writes the modification as a mass,
+`S[+79.9663]`, matches the placement named `S[Phospho]`) and `best_site_peptidoform` to
+`peptides.tsv`. In an experiment the
 three cells come from the run of the row the precursor is reported on, its experiment-wide
 winner, and, when the runs were combined, three more from the consensus peak that run's peak
 joined: `experiment_site_probability`, `experiment_localised` and
@@ -254,7 +304,16 @@ the number of runs it was localised in. With the combination it also lists every
 localised target consensus peak, and five more columns: `experiment_site_probability` (the best
 over the localised consensus peaks naming the site), `experiment_site_flr_model`,
 `experiment_site_flr_decoy`, `experiment_best_site_peptidoform` and `experiment_n_runs`; a site
-localised only at the experiment level has the per-run cells empty and `n_runs` 0. The
+localised only at the experiment level has the per-run cells empty and `n_runs` 0. A peptide
+its protein holds more than once (a tandem repeat) is a site at every copy, and a site the
+table gives no probability for is no row. When the report has quantities (`run` and
+`run-experiment` always do), the row ends with `precursor` and `charge`, the precursor the
+site's best placement was localised on (the peak representative of the best per-run
+observation, else the anchor of the best consensus peak), and that precursor's quantity:
+`quantity` in a single run, one `quantity_<run>` per run in an experiment, empty where the run
+did not quantify it. It is one precursor's quantity and not a site's: co-eluting positional
+isomers are each quantified on the fragments they share (section 8). Text cells of every
+report file are written with tabs and line breaks as spaces. The
 experiment manifest records the per-run tables under `localisation`, the experiment-level table
 under `localisation_experiment` and the file under `sites`.
 
@@ -301,6 +360,16 @@ Arabidopsis set (146,690 MS2 scans, 64.5M peaks), most of it decoding the spectr
 The prototype, Arabidopsis and synthetic subsections below describe the first version at its
 defaults (the 5 s peak rule, temperature 1, threshold 0.75); the last subsection measures the
 follow-ups and the current defaults against it.
+
+Every number in this section was measured up to 0.16.0, before the corrections of the
+sections above: the placement ratio and the placement-level model rate (section 3), the
+per-peak experiment temperature (section 3b), ions outside the recorded m/z range (section 2,
+step 5), the base form in the peak key, and the bound on real placements. The decoy-residue
+rates below are therefore the old `R / D` estimate, which was too high (by about `R / (R - 1)`
+for a single site, more for several), and the experiment-level rows the old single temperature. Both
+sets are FASTA searches, so the `DECOY_` correction does not touch them. They are to be
+measured again on the synthetic set and on Arabidopsis before anything here is read as the
+current behaviour.
 
 ### Prototype (P0)
 
@@ -534,8 +603,18 @@ What the follow-ups show:
 - The experiment-level probability sums correlated evidence. Its temperature is fitted only when
   the decoy residue disagrees with the model by more than two standard errors; otherwise it stays
   at the prior's centre, and the model's experiment-level rate was then optimistic (4x dilution
-  3.9% against a true 11.7% at 0.75, Arabidopsis 6.0% against a decoy-residue 11.1%). Read
-  `site_flr_decoy` there.
+  3.9% against a true 11.7% at 0.75, Arabidopsis 6.0% against a decoy-residue 11.1%, both with
+  the single temperature of 0.16.0). Read `site_flr_decoy` there. The square root of a peak's
+  runs is the geometric mean of two bounds, not a measured exponent.
+- The placement ratio takes a wrong call to land on any wrong placement of its peak alike, and
+  the peaks to err alike. Neither is measured.
+- On a scanning-quadrupole run (SCIEX ZT Scan DIA) every Q1 step that holds the precursor is an
+  isolation window of its own, so the `localise.apex_scans` scans either side of the apex are a
+  few steps of one cycle and not cycles either side of it. The scans carry no cycle number, and
+  taking the scans per window would change the evidence of every acquisition with overlapping
+  windows; left as it is until a modification set acquired that way can measure it.
+- `sites.tsv` gives the quantity of one precursor per site. Isomers on one peak are still each
+  quantified on the fragments they share, so their quantities are not to be summed.
 - The fitted temperature needs decoy-residue wins: on small or clean experiments (the
   three-run dilution series: no or one win in the population) it stays at 1.
 - Neutral-loss ions (`localise.neutral_loss`) were removed in 0.15.0: they did not localise

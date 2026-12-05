@@ -5430,8 +5430,10 @@ pub struct LocaliseConfig {
     /// table, for the isomer-group q, with status `not_attempted_q`. Default 0.01.
     #[serde(skip_serializing_if = "is_default_localise_q_max")]
     pub q_max: f64,
-    /// Peptides with more placements than this are not localised (status
-    /// `too_many_hypotheses`). Default 200.
+    /// Peptides with more placements than this on their candidate residues and N-terminus
+    /// are not localised (status `too_many_hypotheses`). Placements on the decoy residue are
+    /// not counted; they are scored with the others while the total stays within four times
+    /// this, and left out of a peptide beyond that. Default 200.
     #[serde(skip_serializing_if = "is_default_localise_max_hypotheses")]
     pub max_hypotheses: usize,
     /// How the accepted isomers of an isomer group and charge are cut into chromatographic
@@ -5487,11 +5489,13 @@ pub struct LocaliseConfig {
     /// the same either way. Default true.
     #[serde(skip_serializing_if = "is_default_localise_combine_runs")]
     pub combine_runs: bool,
-    /// The temperature of the combined posterior: a number, or `"auto"` (also written `0`),
-    /// fitted on the consensus peaks as `temperature` is on the run peaks, with its prior
-    /// centred on the run temperature times the square root of the mean number of runs summed.
-    /// Above the run temperature it discounts the evidence of runs that repeat each other's
-    /// interferences. Default `"auto"`.
+    /// The temperature of the combined posterior: a number, or `"auto"` (also written `0`).
+    /// Under `"auto"` each consensus peak is read at the experiment temperature times the
+    /// square root of the number of runs summed into it, which discounts the evidence of
+    /// runs that repeat each other's interferences; the experiment temperature is fitted on
+    /// the consensus peaks as `temperature` is on the run peaks, with its prior centred on
+    /// the run temperature. A number is the temperature of every consensus peak as given,
+    /// whatever its number of runs. Default `"auto"`.
     #[serde(deserialize_with = "de_localise_temperature")]
     #[serde(skip_serializing_if = "is_default_localise_experiment_temperature")]
     pub experiment_temperature: f64,

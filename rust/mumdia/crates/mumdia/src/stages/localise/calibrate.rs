@@ -2,9 +2,10 @@
 //! section 3).
 //!
 //! Without ground truth the decoy residue is the reference: a placement on it is wrong by
-//! construction, so its wins, scaled by the ratio of candidate to decoy-residue positions,
-//! estimate how many real calls are wrong. The model's own estimate is the sum of `1 - p` over
-//! its real calls. The fit chooses the temperature at which the two agree among the calls at
+//! construction, so its wins, scaled by the ratio of wrong real placements to decoy-residue
+//! placements ([`super::placement_ratio`]), estimate how many real calls are wrong. The
+//! model's own estimate is the sum, over its real calls, of one minus the posterior of the
+//! called placement. The fit chooses the temperature at which the two agree among the calls at
 //! or above [`CAL_THRESHOLD`], with a prior on the log temperature centred on `prior`:
 //!
 //! `objective(T) = (E_model - E_decoy)^2 / var + (ln T - ln prior)^2 / SIGMA^2`
@@ -77,7 +78,8 @@ pub(crate) struct Fit {
     /// The model's expected wrong real calls, and the decoy residue's estimate of them.
     pub model_errors: f64,
     pub decoy_errors: f64,
-    /// The candidate-to-decoy position ratio of the population.
+    /// Wrong real placements per decoy-residue placement in the population
+    /// ([`super::placement_ratio`]).
     pub ratio: f64,
     /// The disagreement of the two estimates at the prior's centre, in standard errors, and
     /// whether it was large enough to fit the temperature.
@@ -91,10 +93,15 @@ pub(crate) struct CalPeak<'a> {
     pub hyps: &'a [Vec<usize>],
     pub on_decoy: &'a [bool],
     pub n_slots: usize,
-    pub real_positions: usize,
-    pub decoy_positions: usize,
+    /// Of the placements a wrong call can land on, the share off and the share on the decoy
+    /// residue ([`PeakResult::error_shares`]).
+    pub wrong_real: f64,
+    pub wrong_decoy: f64,
     /// The share of its site-determining ions that are present.
     pub sdi_share: f64,
+    /// The factor on the temperature for this peak: 1 for a run's peak, the square root of
+    /// the runs summed for a consensus peak, whose log-likelihoods grow with them.
+    pub scale: f64,
 }
 
 /// Whether a scored peak may enter the population: a choice of site, the population of the
@@ -106,23 +113,25 @@ fn eligible(res: &PeakResult) -> bool {
 
 impl<'a> CalPeak<'a> {
     /// A peak with the log-likelihoods `ll` (its own, or summed over the runs of a consensus
-    /// peak) over the hypotheses of `res`, `n_slots` slots, and `sdi` (site-determining ions,
-    /// present ones).
+    /// peak) over the hypotheses of `res`, `n_slots` slots, `sdi` (site-determining ions,
+    /// present ones) and the temperature factor `scale`.
     pub(crate) fn new(
         ll: &'a [f64],
         res: &'a PeakResult,
         n_slots: usize,
         sdi: (u32, u32),
+        scale: f64,
     ) -> CalPeak<'a> {
-        let (real_positions, decoy_positions) = res.position_counts();
+        let (wrong_real, wrong_decoy) = res.error_shares();
         CalPeak {
             ll,
             hyps: &res.hyps,
             on_decoy: &res.on_decoy,
             n_slots,
-            real_positions,
-            decoy_positions,
+            wrong_real,
+            wrong_decoy,
             sdi_share: f64::from(sdi.1) / f64::from(sdi.0.max(1)),
+            scale,
         }
     }
 }
@@ -134,7 +143,7 @@ pub(crate) fn cal_peaks<'a>(a: &'a RunAnalysis) -> Vec<CalPeak<'a>> {
         .map(|pi| {
             let res = &a.results[pi];
             let n_slots = a.rows[a.peaks[pi].rep].split.n_slots();
-            CalPeak::new(&res.ll, res, n_slots, (res.n_sdi, res.n_sdi_observed))
+            CalPeak::new(&res.ll, res, n_slots, (res.n_sdi, res.n_sdi_observed), 1.0)
         })
         .collect()
 }
@@ -149,12 +158,15 @@ pub(crate) fn fit_runs(runs: &[&RunAnalysis], prior: f64) -> Temperature {
     }
 }
 
-/// The calls at or above the calibration threshold at temperature `t`: real calls, decoy
-/// calls, and the model's expected errors and their binomial variance among the real calls.
+/// The calls at or above the calibration threshold at temperature `t` (each peak at `t`
+/// times its own `scale`): real calls, decoy calls, and the model's expected errors and their
+/// binomial variance among the real calls. A call's error is one minus the posterior of its
+/// placement, the unit the decoy residue counts in: a call is a decoy win when any of its
+/// sites is on the decoy residue. For a single site that is one minus the site probability.
 fn tally(peaks: &[&CalPeak], t: f64) -> (usize, usize, f64, f64) {
     let (mut real, mut decoy, mut err, mut var) = (0usize, 0usize, 0.0f64, 0.0f64);
     for p in peaks {
-        let c = model::call(p.ll, p.hyps, p.n_slots, t);
+        let c = model::call(p.ll, p.hyps, p.n_slots, t * p.scale);
         if c.min_site_prob < CAL_THRESHOLD {
             continue;
         }
@@ -162,7 +174,7 @@ fn tally(peaks: &[&CalPeak], t: f64) -> (usize, usize, f64, f64) {
             decoy += 1;
         } else {
             real += 1;
-            let q = 1.0 - c.min_site_prob;
+            let q = 1.0 - c.post[c.best];
             err += q;
             var += q * (1.0 - q);
         }
@@ -183,7 +195,7 @@ pub(crate) fn fit(peaks: &[CalPeak], prior: f64) -> Fit {
         shares[k - 1]
     };
     let pop: Vec<&CalPeak> = peaks.iter().filter(|p| p.sdi_share >= cut).collect();
-    let ratio = super::position_ratio(pop.iter().map(|p| (p.real_positions, p.decoy_positions)));
+    let ratio = super::placement_ratio(pop.iter().map(|p| (p.wrong_real, p.wrong_decoy)));
     let at = |t: f64| {
         let (real, decoy, err, var) = tally(&pop, t);
         let e_decoy = decoy as f64 * ratio;
@@ -251,7 +263,9 @@ mod tests {
     use super::*;
 
     /// `n` peaks whose evidence favours the first of two real placements by `margin` nats,
-    /// with a third, decoy, placement; `wrong` of them have the decoy on top.
+    /// with a third, decoy, placement; `wrong` of them have the decoy on top. The peaks stand
+    /// for three real positions and one decoy position (two wrong real placements per decoy
+    /// placement); the third real placement, never the best, is left out of the lists.
     fn population(n: usize, margin: f64, wrong: usize) -> (Vec<Vec<f64>>, Vec<Vec<Vec<usize>>>) {
         let mut ll = Vec::new();
         let mut hyps = Vec::new();
@@ -280,11 +294,80 @@ mod tests {
                 hyps: h,
                 on_decoy: dec,
                 n_slots: 8,
-                real_positions: 2,
-                decoy_positions: 1,
+                wrong_real: 2.0 / 3.0,
+                wrong_decoy: 1.0 / 3.0,
                 sdi_share: share(i),
+                scale: 1.0,
             })
             .collect()
+    }
+
+    /// A consensus peak's temperature is the fitted one times its own `scale`. Where every
+    /// peak sums the same number of runs, that is the fit of one temperature for all of them
+    /// with the prior moved by the same factor: equal while the gate holds the prior, and
+    /// within a grid step of it once fitted (the two grids are offset by the factor).
+    #[test]
+    fn a_common_scale_is_a_temperature_with_its_prior_moved() {
+        let dec = [false, false, true];
+        let scale = 3.0f64.sqrt();
+        // the decoy residue agrees with the model at the prior; too few decoy wins; too many
+        for (margin, wrong, fitted) in [(4.0, 131, false), (4.0, 8, true), (40.0, 160, true)] {
+            let (ll, hyps) = population(1600, margin, wrong);
+            let plain = fit(&peaks(&ll, &hyps, &dec, |_| 0.5), 1.3 * scale);
+            let mut scaled = peaks(&ll, &hyps, &dec, |_| 0.5);
+            scaled.iter_mut().for_each(|p| p.scale = scale);
+            let f = fit(&scaled, 1.3);
+            assert_eq!(
+                (f.fitted, plain.fitted),
+                (fitted, fitted),
+                "{f:?} {plain:?}"
+            );
+            if fitted {
+                let ratio = f.temperature * scale / plain.temperature;
+                assert!(ratio.ln().abs() <= GRID_STEP + 1e-9, "{ratio}");
+            } else {
+                assert_eq!(f.temperature, 1.3);
+                assert_eq!(plain.temperature, 1.3 * scale);
+                assert_eq!(
+                    (f.real_calls, f.decoy_calls, f.model_errors.to_bits()),
+                    (
+                        plain.real_calls,
+                        plain.decoy_calls,
+                        plain.model_errors.to_bits()
+                    )
+                );
+            }
+        }
+    }
+
+    /// With one temperature for peaks that sum one run and peaks that sum twelve, the
+    /// twelve-run peaks' evidence (twelve times the margin) is taken at face value or the
+    /// one-run peaks are flattened twelve-fold too much. Scaled by the square root of the
+    /// runs, each is read at its own temperature: the one-run peaks' calls are those of the
+    /// run temperature.
+    #[test]
+    fn peaks_of_different_run_counts_get_their_own_temperature() {
+        let dec = [false, false, true];
+        let (ll1, hyps1) = population(800, 2.0, 0);
+        let (ll12, hyps12) = population(800, 24.0, 0);
+        let mut all = peaks(&ll1, &hyps1, &dec, |_| 0.5);
+        let mut twelve = peaks(&ll12, &hyps12, &dec, |_| 0.5);
+        twelve.iter_mut().for_each(|p| p.scale = 12.0f64.sqrt());
+        all.extend(twelve);
+        let pop: Vec<&CalPeak> = all.iter().collect();
+        let (real, _, err, _) = tally(&pop, 1.0);
+        // one-run peaks at T = 1: posterior 1 / (1 + e^-2 + e^-4) = 0.867, a call
+        let one = 1.0 - 1.0 / (1.0 + (-2.0f64).exp() + (-4.0f64).exp());
+        // twelve-run peaks at T = sqrt(12): a margin of 24 / 3.46 = 6.93 nats
+        let m = 24.0 / 12.0f64.sqrt();
+        let many = 1.0 - 1.0 / (1.0 + (-m).exp() + (-2.0 * m).exp());
+        assert_eq!(real, 1600);
+        assert!((err - 800.0 * (one + many)).abs() < 1e-6, "{err}");
+        // one global temperature at the mean run count, sqrt(6.5), drops the one-run calls
+        // below the calibration threshold altogether
+        all.iter_mut().for_each(|p| p.scale = 1.0);
+        let pop: Vec<&CalPeak> = all.iter().collect();
+        assert_eq!(tally(&pop, 6.5f64.sqrt()).0, 800);
     }
 
     /// Without decoy wins the prior holds the temperature at or below its centre; with many

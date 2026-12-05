@@ -526,12 +526,17 @@ pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
         // group is one more site, before the residues, and counts toward
         // `max_variable_mods` like any other.
         let mut var_sites: Vec<(usize, Vec<&str>)> = Vec::new();
-        let n_term_alternatives: Vec<&str> = rules
-            .variable_n_term
-            .iter()
-            .filter(|(position, _)| term_rule_applies(*position, row_starts_protein))
-            .map(|(_, name)| *name)
-            .collect();
+        // One alternative per modification name, first rule first: a modification with both
+        // a `peptide_n_term` and a `protein_n_term` rule would otherwise be listed twice on a
+        // peptide that starts a protein, and the same `[Name]-` form emitted twice.
+        let mut n_term_alternatives: Vec<&str> = Vec::new();
+        for (position, name) in &rules.variable_n_term {
+            if term_rule_applies(*position, row_starts_protein)
+                && !n_term_alternatives.contains(name)
+            {
+                n_term_alternatives.push(*name);
+            }
+        }
         if !n_term_alternatives.is_empty() {
             var_sites.push((N_TERM_SLOT, n_term_alternatives));
         }
@@ -1109,6 +1114,35 @@ mod tests {
             "{forms:?}"
         );
         assert_eq!(forms.len(), 2 * 2 * 2);
+    }
+
+    /// The same variable modification with a `peptide_n_term` and a `protein_n_term` rule is
+    /// one N-terminal alternative on a peptide that starts a protein, not two: no form is
+    /// emitted twice, and such a peptide gets the forms an internal one gets.
+    #[test]
+    fn one_modification_on_both_n_terminal_positions_is_emitted_once() {
+        let rows = [
+            ("SMEQK", "target", true),
+            ("QEMSK", "decoy", true),
+            ("LMNPK", "target", false),
+            ("PNMLK", "decoy", false),
+        ];
+        let mut cfg = acetyl_cfg(2);
+        cfg.variable_mods
+            .push(term("Acetyl", '*', ModPosition::PeptideNTerm));
+        let forms = expand("bothterm", &rows, &cfg, true).unwrap();
+        let unique: HashSet<&(String, String)> = forms.iter().collect();
+        assert_eq!(unique.len(), forms.len(), "{forms:?}");
+        let acetyl = |pep: &str| {
+            forms
+                .iter()
+                .filter(|(f, _)| *f == format!("[Acetyl]-{pep}"))
+                .count()
+        };
+        assert_eq!((acetyl("SMEQK"), acetyl("QEMSK")), (1, 1));
+        assert_eq!((acetyl("LMNPK"), acetyl("PNMLK")), (1, 1));
+        // unmodified, acetyl, oxidation, both: four forms per peptide
+        assert_eq!(forms.len(), 4 * 4);
     }
 
     #[test]

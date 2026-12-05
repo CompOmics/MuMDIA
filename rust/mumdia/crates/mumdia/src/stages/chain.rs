@@ -350,6 +350,11 @@ pub fn adapt_rt_library(p: AdaptParams) -> Result<Adapted> {
             Some(RtStep::Repredict),
         ));
     }
+    // An imported library read with the retention times it came with: say so when they do
+    // not tell its modforms apart.
+    if base_irt.is_some() {
+        crate::stages::rt_health::warn_collapsed_modform_irt(lib_p_base);
+    }
     Ok(as_is(lib_p_base, None))
 }
 

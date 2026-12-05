@@ -1718,7 +1718,12 @@ though the enum variant still exists.
   by however much the modification actually shifts elution. Check the
   within-`base_peptide_id` variance of `predicted_irt` before trusting RT windows
   in a PTM search, and re-predict the expanded peptidoform set with DeepLC if the
-  variance is zero.
+  variance is zero. An ungrouped run that reads an imported library's retention times
+  as they are (no base-model re-prediction, multi-head calibration or fine-tune) makes
+  that check and warns when more than half of the stripped peptides with two or more
+  target modforms, at least 20 of them, carry one `predicted_irt` on every modform
+  (`rt_health::warn_collapsed_modform_irt`, once per library). It only warns: the
+  search goes on with the windows it has.
 - **The reported RT residuals are in-sample.** `rt_residual_median_s`,
   `rt_residual_abs_median_s`, and `rt_residual_mad_s` (rt_im_train.rs:293-306) are
   evaluated with `predict` on the anchors that trained the fit, and under LOESS on

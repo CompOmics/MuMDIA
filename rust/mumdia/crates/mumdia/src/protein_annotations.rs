@@ -327,7 +327,7 @@ fn join_unique<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 /// A cell for a TSV: tabs and line breaks would split the row, so they become spaces.
-fn tsv_safe(s: &str) -> String {
+pub(crate) fn tsv_safe(s: &str) -> String {
     s.chars()
         .map(|c| {
             if matches!(c, '\t' | '\n' | '\r') {

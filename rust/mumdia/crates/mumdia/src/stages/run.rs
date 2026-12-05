@@ -744,6 +744,7 @@ pub fn run(p: RunParams) -> Result<()> {
             cfg: &cfg.localise,
             variable_mods: &cfg.peptidoforms.variable_mods,
             fasta: p.fasta,
+            n_term_met_excision: cfg.digest.n_term_met_excision,
             fallback_tol_ppm: cfg.extract.frag_tol_ppm,
             config_hash: &ch,
         })?;
