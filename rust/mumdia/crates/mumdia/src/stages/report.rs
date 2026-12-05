@@ -1132,22 +1132,28 @@ fn slot_probabilities(cell: &str, n_res: usize) -> HashMap<usize, f64> {
 }
 
 /// Whether the placement `best`, as `localise` renders it, is the peptidoform `pf`: the same
-/// residues with modification `m` on the same sites and every other modification on the
-/// same residues. Compared as sites and not as text: a library may write the modification
-/// as a mass (`S[+79.9663]`) where the rendered placement names it (`S[Phospho]`), and such
-/// a row was never `localised`.
+/// residues with modification `m` on the same sites, the same other modifications on the
+/// same residues and termini, and both or neither a decoy. Compared as sites and not as
+/// text: a library may write the modification as a mass (`S[+79.9663]`) where the rendered
+/// placement names it (`S[Phospho]`), and such a row was never `localised`.
 fn same_placement(best: &str, pf: &str, m: &str) -> bool {
     if best == pf {
         return true;
     }
+    // Reuse `mumdia_core::constants::DECOY_PREFIX` once #419 has merged.
+    if best.starts_with("DECOY_") != pf.starts_with("DECOY_") {
+        return false;
+    }
     let (Some(a), Some(b)) = (hypotheses::split(best, m), hypotheses::split(pf, m)) else {
         return false;
     };
-    let others = |s: &hypotheses::Split| -> Vec<bool> {
+    // Every other modification by its mass in 1e-4 Da, as `hypotheses::composition_key`
+    // reads it: a different modification on the same residue is a different peptidoform.
+    let others = |s: &hypotheses::Split| -> Vec<i64> {
         s.base_mods
             .iter()
             .chain([&s.n_term, &s.c_term])
-            .map(|d| *d != 0.0)
+            .map(|d| (*d * 1e4).round() as i64)
             .collect()
     };
     a.sites == b.sites && a.residues == b.residues && others(&a) == others(&b)
@@ -2662,6 +2668,28 @@ mod tests {
         assert!(!same_placement(
             "PEPS[Phospho]TIDEK",
             "PEPSTIDEK",
+            "Phospho"
+        ));
+        // a different modification on the same residue is another peptidoform
+        assert!(!same_placement(
+            "M[Oxidation]PEPS[Phospho]MK",
+            "M[Dioxidation]PEPS[+79.9663]MK",
+            "Phospho"
+        ));
+        assert!(!same_placement(
+            "[Acetyl]-PEPS[Phospho]MK",
+            "[Propionyl]-PEPS[+79.9663]MK",
+            "Phospho"
+        ));
+        // a decoy's placement is a decoy row's only
+        assert!(!same_placement(
+            "DECOY_PEPS[Phospho]TIDEK",
+            "PEPS[+79.9663]TIDEK",
+            "Phospho"
+        ));
+        assert!(same_placement(
+            "DECOY_PEPS[Phospho]TIDEK",
+            "DECOY_PEPS[+79.9663]TIDEK",
             "Phospho"
         ));
 
