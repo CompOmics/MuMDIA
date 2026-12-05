@@ -239,6 +239,11 @@ pub fn run_lfq_combine_grouped(
     out: &str,
 ) -> Result<(u64, Vec<SizeFactor>)> {
     use std::collections::BTreeMap;
+    let named: Vec<(&str, &str)> = inputs
+        .iter()
+        .map(|i| ("a per-run quant table", i.as_str()))
+        .collect();
+    mumdia_io::refuse_output_over_input(out, &named)?;
     let n = inputs.len();
     // protein_group -> feature key -> per-run intensity
     let mut data: BTreeMap<String, BTreeMap<String, Vec<Option<f64>>>> = BTreeMap::new();
@@ -442,7 +447,7 @@ pub fn write_size_factors_tsv(
 /// Used to roll precursors up to peptide-level LFQ groups, and for the stripped sequences of
 /// the TSV report.
 pub(crate) fn base_sequence(peptidoform: &str) -> String {
-    let s = peptidoform.strip_prefix("DECOY_").unwrap_or(peptidoform);
+    let s = mumdia_core::constants::strip_decoy_prefix(peptidoform);
     let mut out = String::new();
     let mut depth = 0i32;
     for c in s.chars() {

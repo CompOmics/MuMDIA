@@ -113,17 +113,35 @@ fn peaks_of<S: SpectrumLike>(spec: &S, top_n: usize) -> (Vec<f32>, Vec<f32>, usi
     // Dropping rather than erroring, because a peak list is a measurement and one bad
     // peak in one spectrum is not a reason to refuse a whole run; the caller reports the
     // count so the loss is visible rather than silent.
-    let n_before = mz.len();
-    let pairs: Vec<(f64, f32)> = mz
-        .into_iter()
-        .zip(inten)
-        .filter(|(m, i)| *i > 0.0 && m.is_finite() && i.is_finite())
-        .collect();
-    let dropped_nonfinite = n_before.saturating_sub(pairs.len());
+    //
+    // The count is of DAMAGED peaks only: a value that is not a number, an m/z below zero,
+    // and an m/z that the artifact's f32 cannot hold (it would be written as infinity). A
+    // zero or negative intensity is a baseline point of an ordinary spectrum; it is dropped
+    // and not counted. Counting every dropped peak made each such spectrum warn about a
+    // damaged file.
+    let (pairs, dropped_nonfinite) = usable_pairs(mz, inten);
     let pairs = cap_by_mz(pairs, top_n);
     let out_mz: Vec<f32> = pairs.iter().map(|(m, _)| *m as f32).collect();
     let out_in: Vec<f32> = pairs.iter().map(|(_, i)| *i).collect();
     (out_mz, out_in, dropped_nonfinite)
+}
+
+/// The peaks of a decoded list that are kept, in its order, and the number of damaged ones
+/// among those dropped (see [`peaks_of`]).
+fn usable_pairs(mz: Vec<f64>, inten: Vec<f32>) -> (Vec<(f64, f32)>, usize) {
+    let mut damaged = 0usize;
+    let pairs = mz
+        .into_iter()
+        .zip(inten)
+        .filter(|(m, i)| {
+            if !(m.is_finite() && i.is_finite() && (*m as f32).is_finite() && *m >= 0.0) {
+                damaged += 1;
+                return false;
+            }
+            *i > 0.0
+        })
+        .collect();
+    (pairs, damaged)
 }
 
 /// The mzML peak cap: the `top_n` most intense of finite `(m/z, intensity)` pairs (0 = all),
@@ -574,7 +592,8 @@ fn isolation_bounds(
             let h = h as f32;
             Isolation::Widened(
                 w.target as f64,
-                (w.target - h) as f64,
+                // No m/z lies below 0; a half-width above the target stops there.
+                (w.target - h).max(0.0) as f64,
                 (w.target + h) as f64,
             )
         }
@@ -1066,6 +1085,12 @@ impl Fold {
                     }
                 }
                 // A key on a NaN bound would make every such scan a window of its own.
+                if ![wt, wl, wu].iter().all(|v| v.is_finite()) {
+                    anyhow::bail!(
+                        "convert: spectrum {id} has a non-finite isolation window (target \
+                         {wt}, {wl} to {wu} m/z), so its isolation window cannot be identified"
+                    );
+                }
                 if [im_lo, im_hi].into_iter().flatten().any(|v| !v.is_finite()) {
                     anyhow::bail!(
                         "convert: spectrum {id} has a non-finite 1/K0 window bound \
@@ -1858,8 +1883,8 @@ fn run_inner(mut p: ConvertParams, force_threads: Option<usize>) -> Result<Conve
         warn!(
             nonfinite_peaks,
             mzml = p.mzml,
-            "convert: dropped peaks with a non-finite m/z or intensity. A few indicate a \
-             damaged spectrum; a large number indicates a problem with the file or with \
+            "convert: dropped peaks with a non-finite or negative m/z, or a non-finite \
+             intensity. A few indicate a damaged spectrum; a large number indicates a problem with the file or with \
              the converter that wrote it"
         );
     }
@@ -2046,7 +2071,9 @@ fn large_search_space(
                 )
             })
         }
-        None if cfg.digest.enzyme == mumdia_core::config::Enzyme::NonSpecific => {
+        // By the rule, not the enzyme's name: a custom `cleavage_rule` that cuts every
+        // bond is the same search space.
+        None if cfg.digest.rule().is_ok_and(|r| r.is_non_specific()) => {
             Some("the library is a non-specific digest".to_string())
         }
         None => cfg
@@ -3247,6 +3274,34 @@ mod tests {
             tdf: TdfParams::default(),
             isolation_half_width: hw,
         })
+    }
+
+    #[test]
+    fn baseline_zeros_are_dropped_without_being_counted_as_damage() {
+        // A profile-like list: zeros and a negative baseline point between real peaks.
+        let (pairs, damaged) = usable_pairs(
+            vec![100.0, 100.1, 100.2, 100.3, 100.4],
+            vec![0.0, 5.0, -1.0, 7.0, 0.0],
+        );
+        assert_eq!(pairs, vec![(100.1, 5.0), (100.3, 7.0)]);
+        assert_eq!(damaged, 0, "a zero intensity is not a damaged peak");
+        // Damage: NaN and infinite values, a negative m/z, and an m/z f32 cannot hold.
+        let (pairs, damaged) = usable_pairs(
+            vec![f64::NAN, 200.0, f64::INFINITY, -5.0, 1e300, 300.0, 400.0],
+            vec![1.0, f32::NAN, 1.0, 1.0, 1.0, f32::INFINITY, 2.0],
+        );
+        assert_eq!(pairs, vec![(400.0, 2.0)]);
+        assert_eq!(damaged, 6);
+    }
+
+    #[test]
+    fn a_half_width_above_the_target_stops_at_zero() {
+        use mzdata::spectrum::{IsolationWindow as Iw, IsolationWindowState as St};
+        let low = Iw::new(1.5, 0.0, 0.0, St::Complete);
+        assert_eq!(
+            isolation_bounds(Some(&low), Some(1.9)),
+            Isolation::Widened(1.5, 0.0, (1.5f32 + 1.9f32) as f64)
+        );
     }
 
     #[test]

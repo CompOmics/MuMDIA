@@ -308,6 +308,97 @@ than a number. Both are recorded in every run's `manifest.json`.
   are refused on input that carries per-peak 1/K0. On such input the messages now name only the
   extract settings (`extract.windows_in_flight`, `extract.hit_budget_gib`,
   `extract.memory_budget_gib`); on input without 1/K0 the wording is unchanged.
+- **A value that is not a number no longer ranks first, passes a gate or crashes a stage.**
+  Under `total_cmp` a NaN sorts above every number, so a NaN score won the candidate
+  competition, took the first place of a top-N and entered the positive training set, and
+  `score < threshold` is false for a NaN, so it passed the extraction gates. Every descending
+  ranking in compete, rescore, the seed search, extract, the feature families, prescan,
+  prescreen and localise now puts a NaN last (one comparator, `stats::cmp_desc_nan_last_*`,
+  which is `total_cmp` reversed for every pair of numbers), and the extraction gates pass on
+  `score >= threshold` only. A PSM whose traces hold no point (every trace empty, or clipped
+  to nothing by its RT window) gets the default features instead of an out-of-range slice;
+  `order_consistency` checks the apex index before it reads it; the union RT axis and the
+  scan grid are deduplicated by bit pattern, so a point at +0.0 is no longer lost beside one
+  at -0.0; the ion-mobility elution features skip non-finite points; and the non-negative
+  least-squares solve keeps its last finite solution when a pivot is NaN or infinite. Values
+  computed from finite input are unchanged, bit for bit.
+- **Conversion: a zero-intensity peak is no longer counted as a damaged one.** `convert`
+  warned about "peaks with a non-finite m/z or intensity" for every spectrum with baseline
+  zeros, because it counted every dropped peak. It now counts only what is damaged (a value
+  that is not a number, a negative m/z, an m/z the stored precision cannot hold); a
+  non-finite isolation window is refused by spectrum; a target widened by
+  `convert.isolation_half_width` stops at m/z 0; an empty TOF interval of the native timsTOF
+  reader is empty instead of TOF index 0; and the MS1 streak filter does not count a scan
+  once per zero-intensity point.
+- **Rescore: handoff files that no worker reads are removed.** A handoff written for a worker
+  that could not be started, or refused after it was streamed, stayed in the work directory
+  (several GB, more on a pooled experiment). It is now removed with the failure; a worker
+  that ran and failed still leaves its input behind, and `MUMDIA_KEEP_HANDOFF` keeps
+  everything, as before. Exit code 3 means "no training signal" for the neural-network worker
+  only: from the mokapot worker it is a failure like any other, with the files kept. The
+  prefilter stands aside when every PSM is in one cross-validation fold or its model returns
+  a score that is not finite, instead of cutting on rows it never scored.
+- **`mumdia pool` refuses an unfinished search and no longer writes into the filesystem
+  root.** A band without its competed or chromatogram table (or missing altogether, by the
+  run's `groups/plan.json`) was skipped and the rest pooled with exit code 0; it is now an
+  error that names each incomplete band. `--groups-dir groups` (a bare relative name)
+  resolved its default output directory to the empty path, so the pooled tables were written
+  to `/`; the default is the current directory. The pooled competed table gets its
+  `.schema.json` companion, as at the end of a grouped run. The rewrite temp file of a row
+  group goes beside the output and is removed on every path. `pool`, `seed-pool`,
+  `quant-normalise` and the cross-run LFQ refuse an output that is one of their inputs.
+- **Vendor conversion: bare relative inputs, converter output that is not UTF-8, and
+  concurrent write probes.** `--mzml sample.raw` (no directory part) gave the converter an
+  empty output directory and disabled the stem-collision and stale-lock checks; a converter
+  line that is not UTF-8 (an accented path in the system code page) ended the output drain
+  and with it the conversion; and two conversions probing one directory at once could read a
+  writable folder as read-only on Windows. An Agilent `.d` rewritten inside `AcqData/` now
+  invalidates the cached mzML, and two inputs are compared by name the way the platform's
+  filesystem compares them. On Linux, an input that shares its stem with another vendor input
+  in the same directory and has upper-case letters in its path gets a new converted name, so
+  it is converted once more.
+- **`run` and `run-experiment` refuse a search before converting its vendor inputs** for an
+  input given twice, a library, FASTA or input that does not exist, a library given by
+  halves, and an interpreter the configuration requires and does not have. These were found
+  after the conversion, which takes minutes per file. A configured interpreter given as a
+  bare name (`python3`) is now started once to see that the system finds it. `report
+  --experiment-dir` finds the files its manifest names after the experiment directory was
+  moved or renamed. `mumdia convert` honours `convert.keep_converted_mzml = false`.
+- **Library build: a FASTA that starts with a byte order mark keeps its first protein, and a
+  header without an accession is an error.** With the mark (which Windows editors write) the
+  first protein's sequence was read under no accession and dropped. Peptide, peptidoform and
+  candidate ids are checked against their column's range instead of wrapping (past 2^31
+  peptide rows a decoy lost the id of its target). A modification mass in brackets is one
+  finite signed number (`[NaN]`, `[inf]`, `[+++15.99]` and `[+-15.99]` are refused), and a
+  C-terminal group must end the peptidoform.
+- **Files and caches.** A copy of a read-only source could be published once and never again
+  on Windows (the copy kept the attribute, and Windows refuses to replace or delete such a
+  file); the temporary names of the engine's caches and write probes carry a per-process
+  counter, because the clock alone does not separate two calls on Windows; the early
+  removals of `output.retain` survive a second look at the retention plan, carry the content
+  hash the manifest recorded, and a failed run's removals are not reported by the next run
+  into the same directory in one process; a string column read through its dictionary
+  tolerates a null or out-of-range key; and the fragment mass calibration grid is used only
+  when both arrays are complete, finite and ascending.
+
+### Changed
+
+- **Configuration values that could not work are refused at load.**
+  `extract.frag_tol_ppm` and `search_seed.fragment_tol_ppm` below 0.01 ppm (the fragment index
+  holds one bin per tolerance width, so 2e-5 ppm asked for hundreds of GB), a
+  `search_seed.frag_tol_floor_ppm` that is not positive, a negative
+  `extract.gate_rt_weight`, an `extract.ms1_ppm_offset` at or below -1e6 ppm,
+  `extract.apex_gaussian_sigma_scans` above 1000, `extract.retain_top_peaks` above 255 (the
+  peak rank is stored in one byte), and a `peptidoforms.fixed_mods` or `variable_mods` rule
+  whose residue is not one of the 20 amino acids in upper case (`c` or `X` parsed and then
+  modified no peptide). `prescreen.scope_mods` and `prescreen.tags.extra_mods` entries must
+  name exactly one residue letter (`:Oxidation` was a crash, `NTerm:Acetyl` was read as
+  asparagine). No shipped configuration or example sets any of these.
+- **`experiment_manifest.json` names the retention-time step that ran.** It recorded
+  `multihead-<N>` whenever the multi-head calibration was planned, also when no run's seed
+  had the anchors for it and every run read the library's own retention times; it now
+  records that source, as the single-run manifest does. A base-model re-prediction that
+  failed is reported to every run instead of being started again by each.
 
 ## [0.16.0] - 2026-11-30
 

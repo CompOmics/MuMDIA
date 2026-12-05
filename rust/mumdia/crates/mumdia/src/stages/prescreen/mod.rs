@@ -41,7 +41,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use mumdia_core::config::{Config, PrescreenConfig, PrescreenScope, PrescreenScopeMatch};
-use mumdia_core::constants::{residue_mass, PROTON, WATER};
+use mumdia_core::constants::{residue_mass, strip_decoy_prefix, PROTON, WATER};
 use mumdia_core::mass::{parse_peptidoform, unimod_mass};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::ArtifactReport;
@@ -328,11 +328,27 @@ pub(crate) fn resolve_scope(specs: &[String]) -> Result<Vec<ScopeMod>> {
             let site = match r {
                 "n" => ScopeSite::NTerm,
                 "c" => ScopeSite::CTerm,
-                _ => ScopeSite::Residue(r.as_bytes()[0].to_ascii_uppercase()),
+                _ => ScopeSite::Residue(single_residue(r).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "prescreen.scope_mods entry '{s}': '{r}' is not one residue letter, \
+                         'n' or 'c' (RESIDUE:Name)"
+                    )
+                })?),
             };
             Ok(ScopeMod { site, delta })
         })
         .collect()
+}
+
+/// The residue a `RESIDUE:Name` entry names: one ASCII letter, upper-cased. `None` for
+/// anything else. Taking the first byte unchecked indexed past the end of an empty prefix
+/// (`:Oxidation` was a panic) and read a longer one as its first letter (`NTerm:Acetyl`
+/// became N, asparagine).
+pub(crate) fn single_residue(r: &str) -> Option<u8> {
+    match r.as_bytes() {
+        [b] if b.is_ascii_alphabetic() => Some(b.to_ascii_uppercase()),
+        _ => None,
+    }
 }
 
 /// Whether a peptidoform falls in `scope = "modified"`.
@@ -593,7 +609,9 @@ fn score_in_group(
                 .iter()
                 .map(|&k| (ub[k] / sqrt_l / crowd(g.first + a + k), k))
                 .collect();
-            order.sort_unstable_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+            order.sort_unstable_by(|x, y| {
+                crate::stats::cmp_desc_nan_last_f64(x.0, y.0).then(x.1.cmp(&y.1))
+            });
             for &(bound, k) in &order {
                 // A 1e-9 relative margin keeps rounding from pruning the true maximum.
                 if bound * (1.0 + 1e-9) <= best {
@@ -1018,7 +1036,7 @@ pub fn run(p: PrescreenParams) -> Result<()> {
             .into_par_iter()
             .map(|i| {
                 let s = &pform_data[pform_off[i]..pform_off[i + 1]];
-                parse_peptidoform(s.strip_prefix("DECOY_").unwrap_or(s))
+                parse_peptidoform(strip_decoy_prefix(s))
                     .map(|q| q.precursor_mz(charge[i]))
                     .unwrap_or(f64::NAN)
             })
@@ -1028,7 +1046,7 @@ pub fn run(p: PrescreenParams) -> Result<()> {
     drop(lib);
     let pform = |i: usize| {
         let s = &pform_data[pform_off[i]..pform_off[i + 1]];
-        s.strip_prefix("DECOY_").unwrap_or(s)
+        strip_decoy_prefix(s)
     };
     let n = cid.len();
 
@@ -1499,6 +1517,24 @@ mod tests {
             s.push((1000.0 + k as f64, vec![(1999.5 + k as f32, 1.0)]));
         }
         one_window(s)
+    }
+
+    #[test]
+    fn a_mod_entry_names_exactly_one_residue_letter() {
+        assert_eq!(single_residue("c"), Some(b'C'));
+        assert_eq!(single_residue("M"), Some(b'M'));
+        for bad in ["", "NTerm", "CM", "1", "*", "\u{e9}"] {
+            assert_eq!(single_residue(bad), None, "{bad:?}");
+        }
+        // `:Oxidation` indexed past the end of the empty prefix, and `NTerm:Acetyl` was read
+        // as N, asparagine. Both are refused by name; `n` and `c` stay the termini.
+        for bad in [":Oxidation", "NTerm:Acetyl", "CM:Carbamidomethyl"] {
+            let e = resolve_scope(&[bad.to_string()]).unwrap_err().to_string();
+            assert!(e.contains("not one residue letter"), "{e}");
+        }
+        let ok = resolve_scope(&["n:Acetyl".to_string(), "m:Oxidation".to_string()]).unwrap();
+        assert!(matches!(ok[0].site, ScopeSite::NTerm));
+        assert!(matches!(ok[1].site, ScopeSite::Residue(b'M')));
     }
 
     #[test]

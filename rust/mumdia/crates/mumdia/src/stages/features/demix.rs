@@ -10,6 +10,7 @@
 //! Contract: `NAMES` and `values(&Evidence)` return the same number of items in the same
 //! order; every value is finite.
 use super::Evidence;
+use crate::stats::fin;
 
 pub const NAMES: &[&str] = &[
     // Fraction of the apex spectrum's energy the joint fit explains (0-1).
@@ -28,15 +29,6 @@ pub const NAMES: &[&str] = &[
     // peptide keeps most of its signal; a pure borrower is subtracted toward 0.
     "shadow_kept_frac",
 ];
-
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 pub fn values(e: &Evidence) -> Vec<f64> {
     vec![

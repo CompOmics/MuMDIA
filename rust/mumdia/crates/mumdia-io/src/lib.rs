@@ -74,6 +74,17 @@ pub fn refuse_output_over_input(output: &str, inputs: &[(&str, &str)]) -> Result
     Ok(())
 }
 
+/// The directory `path` is in, `.` for a bare relative name.
+///
+/// `Path::new("sample.raw").parent()` is `Some("")`, not `None`, so the usual
+/// `.parent().unwrap_or(".")` hands an empty path to `read_dir`, to a converter's output
+/// flag, or to a `format!("{dir}/{name}")` that then names the filesystem root.
+pub fn parent_or_dot(path: &std::path::Path) -> &std::path::Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."))
+}
+
 /// Build an [`ArtifactRecord`] by hashing the written file (docs/03_io_layer.md).
 pub fn record_artifact(
     logical_name: &str,
@@ -147,4 +158,29 @@ pub fn inspect(path: &str) -> Result<String> {
         }
     }
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parent_or_dot;
+    use std::path::Path;
+
+    #[test]
+    fn a_bare_relative_name_is_in_the_current_directory() {
+        // `parent()` of each of these is the empty path, which names no directory.
+        assert_eq!(parent_or_dot(Path::new("sample.raw")), Path::new("."));
+        assert_eq!(parent_or_dot(Path::new("groups")), Path::new("."));
+        assert_eq!(parent_or_dot(Path::new("")), Path::new("."));
+        assert_eq!(
+            parent_or_dot(Path::new("data/sample.raw")),
+            Path::new("data")
+        );
+        assert_eq!(parent_or_dot(Path::new("./sample.raw")), Path::new("."));
+        assert_eq!(parent_or_dot(Path::new("/sample.raw")), Path::new("/"));
+        // And joining a file name to it never names the filesystem root.
+        assert_eq!(
+            parent_or_dot(Path::new("groups")).join("psms.parquet"),
+            Path::new("./psms.parquet")
+        );
+    }
 }

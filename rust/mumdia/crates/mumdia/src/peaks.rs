@@ -123,9 +123,11 @@ pub fn enumerate_peaks(
     // 3) Deduplicate maxima that fall inside another (stronger) peak's envelope.
     //    Sort strongest-first by area, then apex intensity, then earliest apex.
     peaks.sort_by(|a, b| {
-        b.area
-            .total_cmp(&a.area)
-            .then(b.apex_intensity.total_cmp(&a.apex_intensity))
+        crate::stats::cmp_desc_nan_last_f32(a.area, b.area)
+            .then(crate::stats::cmp_desc_nan_last_f32(
+                a.apex_intensity,
+                b.apex_intensity,
+            ))
             .then(a.apex_idx.cmp(&b.apex_idx))
     });
     let mut kept: Vec<PeakGroup> = Vec::new();

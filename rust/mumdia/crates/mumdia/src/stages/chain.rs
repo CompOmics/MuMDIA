@@ -100,25 +100,43 @@ impl RtStep {
 /// makes it once for all its runs.
 pub struct BaseIrt {
     path: String,
-    made: std::sync::Mutex<bool>,
+    made: std::sync::Mutex<BaseIrtState>,
+}
+
+/// Where the one re-prediction of a [`BaseIrt`] stands.
+enum BaseIrtState {
+    NotTried,
+    Made,
+    /// It failed, with this message. Kept so that the callers queued behind the first one
+    /// (every run of an experiment, one at a time under the lock) report it instead of each
+    /// starting the same worker again: about 27 minutes apiece on a large library, to fail
+    /// the same way.
+    Failed(String),
 }
 
 impl BaseIrt {
     pub fn new(path: String) -> Self {
         Self {
             path,
-            made: std::sync::Mutex::new(false),
+            made: std::sync::Mutex::new(BaseIrtState::NotTried),
         }
     }
 
     /// The re-predicted table, written from `lib_in` on the first call (`threads` torch
-    /// threads). Every caller passes the same `lib_in`.
+    /// threads). Every caller passes the same `lib_in`. A failed first call is the answer
+    /// of every later one.
     pub fn get(&self, cfg: &Config, lib_in: &str, threads: usize) -> Result<&str> {
         let mut made = self
             .made
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*made {
+        if let BaseIrtState::Failed(why) = &*made {
+            anyhow::bail!(
+                "the DeepLC base-model re-prediction of {lib_in} failed earlier in this run \
+                 and is not started again: {why}"
+            );
+        }
+        if matches!(*made, BaseIrtState::NotTried) {
             let python = cfg
                 .predict_frag
                 .deeplc_python
@@ -129,7 +147,7 @@ impl BaseIrt {
                 "deeplc_finetune.py",
             );
             info!(stage = %"deeplc-repredict", "run: stage start");
-            crate::sidecar::run_deeplc_repredict(
+            if let Err(e) = crate::sidecar::run_deeplc_repredict(
                 python,
                 &script,
                 lib_in,
@@ -137,8 +155,11 @@ impl BaseIrt {
                 threads,
                 cfg.rt_im_train.deeplc_predict_shards,
                 crate::cache::projection_dir(cfg).as_ref(),
-            )?;
-            *made = true;
+            ) {
+                *made = BaseIrtState::Failed(format!("{e:#}"));
+                return Err(e);
+            }
+            *made = BaseIrtState::Made;
         }
         Ok(&self.path)
     }

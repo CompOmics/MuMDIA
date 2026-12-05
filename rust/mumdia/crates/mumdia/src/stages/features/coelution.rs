@@ -18,7 +18,9 @@
 use std::borrow::Cow;
 
 use super::{best_xcorr_normed, xcorr_norm, Evidence};
-use crate::stats::{loo_ref_corr, pearson_pairs, pearson_vs, Centered, LooRef};
+use crate::stats::{
+    cmp_desc_nan_last_f64, fin, loo_ref_corr, pearson_pairs, pearson_vs, Centered, LooRef,
+};
 
 pub const NAMES: &[&str] = &[
     "frag_ref_corr_mean",
@@ -452,15 +454,6 @@ pub fn values(e: &Evidence) -> Vec<f64> {
 
 // --- private helpers ---
 
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
-
 fn mean_all(v: &[f64]) -> f64 {
     if v.is_empty() {
         0.0
@@ -541,7 +534,7 @@ fn accumulate(dst: &mut [f64], src: &[f64]) {
 /// Indices of `v` sorted by value descending (stable on ties by index).
 fn sort_idx_desc(v: &[f64]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..v.len()).collect();
-    idx.sort_by(|&a, &b| v[b].total_cmp(&v[a]).then(a.cmp(&b)));
+    idx.sort_by(|&a, &b| cmp_desc_nan_last_f64(v[a], v[b]).then(a.cmp(&b)));
     idx
 }
 

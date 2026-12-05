@@ -1412,7 +1412,9 @@ fn share(n: u64, of: u64) -> f64 {
 /// made monotone the way q-values are: each is the minimum over every lower threshold.
 pub(crate) fn flr_curve(peaks: &[(f64, bool)], ratio: f64) -> Vec<(f64, Option<f64>)> {
     let mut order: Vec<usize> = (0..peaks.len()).collect();
-    order.sort_by(|&a, &b| peaks[b].0.total_cmp(&peaks[a].0).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| {
+        crate::stats::cmp_desc_nan_last_f64(peaks[a].0, peaks[b].0).then(a.cmp(&b))
+    });
     let mut raw: Vec<(f64, f64)> = vec![(0.0, f64::NAN); peaks.len()];
     let (mut n_real, mut n_decoy, mut err) = (0usize, 0usize, 0.0f64);
     let mut k = 0;

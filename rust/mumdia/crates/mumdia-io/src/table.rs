@@ -2231,6 +2231,9 @@ pub enum StrBatch<'a> {
     Plain(&'a StringArray),
     Dict {
         keys: &'a [i32],
+        /// Validity of the keys. The key slot of a NULL row holds an arbitrary value, which
+        /// need not be an index into `values` at all.
+        key_nulls: Option<&'a arrow::buffer::NullBuffer>,
         values: &'a StringArray,
     },
 }
@@ -2248,6 +2251,7 @@ impl<'a> StrBatch<'a> {
         let values = d.values().as_any().downcast_ref::<StringArray>()?;
         Some(StrBatch::Dict {
             keys: d.keys().values(),
+            key_nulls: d.keys().nulls(),
             values,
         })
     }
@@ -2292,9 +2296,10 @@ impl StrInterner {
         }
     }
 
-    /// Id of row `k` of `col`, `None` when the row's value is NULL. The caller checks the
-    /// column's own validity (the keys) first, as for any other column; a dictionary VALUE
-    /// that is NULL is the one case that check cannot see, and it is reported here.
+    /// Id of row `k` of `col`, `None` when the row's value is NULL: a NULL key, a key that is
+    /// no index into the dictionary (negative or past its end, which only a malformed Arrow
+    /// producer writes and which used to index out of bounds), or a dictionary VALUE that
+    /// is NULL, the one case a validity check on the column cannot see.
     pub fn row(&mut self, col: &StrBatch, k: usize) -> Option<u32> {
         match col {
             StrBatch::Plain(a) => {
@@ -2303,8 +2308,17 @@ impl StrInterner {
                 }
                 Some(self.intern(a.value(k)))
             }
-            StrBatch::Dict { keys, values } => {
-                let key = keys[k] as usize;
+            StrBatch::Dict {
+                keys,
+                key_nulls,
+                values,
+            } => {
+                if key_nulls.is_some_and(|n| n.is_null(k)) {
+                    return None;
+                }
+                let key = usize::try_from(keys[k])
+                    .ok()
+                    .filter(|&i| i < values.len())?;
                 match self.memo.get(key).copied() {
                     Some(id) if id != u32::MAX => Some(id),
                     _ => {
@@ -2660,6 +2674,10 @@ pub struct TableFile {
     /// groups that cover the span and the selection that trims them to it. Every getter and
     /// batch reader applies it, so a partial table behaves as a smaller file.
     selection: Option<RowSpan>,
+    /// `meta` was read with the offset index asked for ([`TableFile::with_offset_index`]),
+    /// whether or not the file carries one. Without this a file that has none looked like
+    /// a footer still to be read, and every [`TableFile::batches_selected`] read it again.
+    offset_index_tried: bool,
 }
 
 /// A contiguous row span of a parquet file: the row groups that cover it, in file order,
@@ -2741,6 +2759,7 @@ impl TableFile {
             nrows,
             meta,
             selection: None,
+            offset_index_tried: false,
         })
     }
 
@@ -2756,7 +2775,7 @@ impl TableFile {
             let rows = meta.row_group(g).num_rows().max(0) as usize;
             let (s, e) = (start.max(first), (start + rows).min(first + n));
             if s < e {
-                parts.push(self.span_on(&self.meta, s, e - s)?);
+                parts.push(self.span_on(&self.meta, s, e - s, self.offset_index_tried)?);
             }
             start += rows;
         }
@@ -2790,16 +2809,18 @@ impl TableFile {
                 self.path
             );
         }
-        self.span_on(&self.meta, first_row, n_rows)
+        self.span_on(&self.meta, first_row, n_rows, self.offset_index_tried)
     }
 
     /// The span `[first_row, first_row + n_rows)` of the FILE, read through `meta` (this
-    /// handle's footer, or the same footer with its offset index loaded).
+    /// handle's footer, or the same footer with its offset index loaded: `indexed` says
+    /// which).
     fn span_on(
         &self,
         meta_handle: &ArrowReaderMetadata,
         first_row: usize,
         n_rows: usize,
+        indexed: bool,
     ) -> Result<TableFile> {
         let path = &self.path;
         let meta: &ParquetMetaData = meta_handle.metadata();
@@ -2807,7 +2828,7 @@ impl TableFile {
         if first_row.saturating_add(n_rows) > total {
             anyhow::bail!(
                 "row span {first_row}..{} lies outside {path}, which has {total} rows",
-                first_row + n_rows
+                first_row.saturating_add(n_rows)
             );
         }
         let mut row_groups = Vec::new();
@@ -2838,6 +2859,7 @@ impl TableFile {
                 take: n_rows,
                 skip_after,
             }),
+            offset_index_tried: indexed,
         })
     }
 
@@ -2879,8 +2901,8 @@ impl TableFile {
         let max_parts = max_parts.max(1);
         let whole = || -> Result<Vec<TableFile>> {
             Ok(vec![match self.selection {
-                None => self.span_on(&self.meta, 0, self.nrows)?,
-                Some(_) => self.span_on(&self.meta, first, n)?,
+                None => self.span_on(&self.meta, 0, self.nrows, self.offset_index_tried)?,
+                Some(_) => self.span_on(&self.meta, first, n, self.offset_index_tried)?,
             }])
         };
         if max_parts == 1 || n == 0 {
@@ -2953,8 +2975,8 @@ impl TableFile {
         parts
             .into_iter()
             .map(|(a, b, split)| match (&indexed, split) {
-                (Some(m), true) => self.span_on(m, a, b - a),
-                _ => self.span_on(&self.meta, a, b - a),
+                (Some(m), true) => self.span_on(m, a, b - a, true),
+                _ => self.span_on(&self.meta, a, b - a, self.offset_index_tried),
             })
             .collect()
     }
@@ -2969,13 +2991,17 @@ impl TableFile {
     /// the caller plans a span from them.
     pub fn row_group_stats(&self, name: &str) -> Result<Vec<RowGroupStats>> {
         let meta: &ParquetMetaData = self.meta.metadata();
+        // The column's position, from the file's schema: once, not by a search of every
+        // row group's columns, and also on a file with no row group, where a missing
+        // column used to come back as an empty list of statistics.
+        let descr = meta.file_metadata().schema_descr();
+        let j = (0..descr.num_columns())
+            .find(|&j| descr.column(j).name() == name)
+            .ok_or_else(|| missing_column(name, &self.path, &self.column_names()))?;
         let mut out = Vec::with_capacity(meta.num_row_groups());
         for i in 0..meta.num_row_groups() {
             let rg = meta.row_group(i);
-            let col = (0..rg.num_columns())
-                .map(|j| rg.column(j))
-                .find(|c| c.column_descr().name() == name)
-                .ok_or_else(|| missing_column(name, &self.path, &self.column_names()))?;
+            let col = rg.column(j);
             let unsigned = matches!(
                 col.column_descr().logical_type_ref(),
                 Some(LogicalType::Integer(t)) if !t.is_signed
@@ -3160,7 +3186,7 @@ impl TableFile {
             .metadata()
             .page_index()
             .is_some_and(|p| p.has_offset_indexes());
-        let meta = if indexed {
+        let meta = if indexed || self.offset_index_tried {
             self.meta.clone()
         } else {
             self.load_offset_index()?
@@ -3198,6 +3224,7 @@ impl TableFile {
             nrows: self.nrows,
             meta: self.load_offset_index()?,
             selection: None,
+            offset_index_tried: true,
         })
     }
 
@@ -3817,6 +3844,40 @@ mod tests {
     /// first-appearance order, row groups and batch boundaries must not matter, and a NULL
     /// must be refused with its absolute row, as `str` refuses it.
     #[test]
+    fn a_null_or_out_of_range_dictionary_key_is_a_null_row_not_a_panic() {
+        use arrow::array::{DictionaryArray, Int32Array};
+        use arrow::buffer::{NullBuffer, ScalarBuffer};
+        use arrow::datatypes::Int32Type;
+        // Rows 1 and 2 are NULL, and their key slots hold what a NULL slot may hold: a
+        // negative number and one past the dictionary's end.
+        let keys = Int32Array::new(
+            ScalarBuffer::from(vec![0, -1, 7, 1, 0]),
+            Some(NullBuffer::from(vec![true, false, false, true, true])),
+        );
+        let values: ArrayRef = Arc::new(StringArray::from(vec!["y3", "b4"]));
+        let col: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(keys, values).unwrap());
+        let view = StrBatch::of(&col).unwrap();
+        let mut interner = StrInterner::new();
+        interner.begin(&view);
+        let ids: Vec<Option<u32>> = (0..5).map(|k| interner.row(&view, k)).collect();
+        assert_eq!(ids, [Some(0), None, None, Some(1), Some(0)]);
+        // A key that is no index, in a slot that claims to be valid, is refused as well.
+        let bad = StrBatch::Dict {
+            keys: &[-3, 9, 1],
+            key_nulls: None,
+            values: match &view {
+                StrBatch::Dict { values, .. } => values,
+                StrBatch::Plain(_) => unreachable!("built as a dictionary"),
+            },
+        };
+        interner.begin(&bad);
+        assert_eq!(
+            (0..3).map(|k| interner.row(&bad, k)).collect::<Vec<_>>(),
+            [None, None, Some(1)]
+        );
+    }
+
+    #[test]
     fn str_interned_is_str_through_a_first_appearance_dictionary() {
         let dir = std::env::temp_dir().join(format!("mumdia_str_interned_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4046,6 +4107,31 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(TableFile::open_rows(&p, 8, 5).is_err());
+        // A span whose end does not fit a usize is refused by name, not by an overflow.
+        let e = TableFile::open(&p)
+            .unwrap()
+            .span(usize::MAX, 2)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("lies outside"), "{e}");
+        // A handle that asked for the offset index does not read the footer for it again,
+        // and neither do its spans; a plain handle and its spans have not asked.
+        let plain = TableFile::open(&p).unwrap();
+        assert!(!plain.offset_index_tried && !plain.span(0, 4).unwrap().offset_index_tried);
+        let indexed = plain.with_offset_index().unwrap();
+        assert!(indexed.offset_index_tried && indexed.span(0, 4).unwrap().offset_index_tried);
+        assert_eq!(
+            indexed.span(4, 5).unwrap().u32("id").unwrap(),
+            vec![4, 5, 6, 7, 8]
+        );
+        // A column the file does not have is an error whatever the number of row groups:
+        // on a table without rows the search of each group's columns never ran.
+        assert!(plain.row_group_stats("nope").is_err());
+        let empty = dir.join("empty.parquet").to_str().unwrap().to_string();
+        write_table(&empty, vec![Col::U32("id".into(), Vec::new())]).unwrap();
+        let t = TableFile::open(&empty).unwrap();
+        assert!(t.row_group_stats("id").unwrap().iter().all(|s| s.rows == 0));
+        assert!(t.row_group_stats("nope").is_err());
     }
 
     #[test]

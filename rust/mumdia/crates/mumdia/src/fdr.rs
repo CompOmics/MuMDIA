@@ -196,6 +196,23 @@ pub fn entrapment_q(
     is_real: &[bool],
     ratio: f64,
 ) -> Vec<f64> {
+    // One flag of each kind per score, and a ratio that scales a count: a shorter slice
+    // panicked mid-walk with an index, and a zero, negative or NaN ratio made every q zero,
+    // negative or NaN, which every "q <= threshold" then read as it pleased.
+    assert_eq!(
+        scores.len(),
+        is_entrapment.len(),
+        "entrapment_q: one flag per score"
+    );
+    assert_eq!(
+        scores.len(),
+        is_real.len(),
+        "entrapment_q: one flag per score"
+    );
+    assert!(
+        ratio.is_finite() && ratio > 0.0,
+        "entrapment_q: the real-to-entrapment ratio must be finite and > 0, not {ratio}"
+    );
     q_core(scores.len(), ratio, |i| {
         (scores[i], is_entrapment[i], is_real[i])
     })
@@ -494,6 +511,33 @@ mod tests {
         assert_eq!(
             entrapment_q(&[], &[], &[], 1.0),
             entrapment_q_reference(&[], &[], &[], 1.0)
+        );
+    }
+
+    #[test]
+    fn entrapment_q_refuses_ragged_flags_and_a_ratio_that_is_no_ratio() {
+        let refused = |f: fn() -> Vec<f64>| std::panic::catch_unwind(f).is_err();
+        assert!(refused(|| entrapment_q(
+            &[1.0, 2.0],
+            &[false],
+            &[true, true],
+            1.0
+        )));
+        assert!(refused(|| entrapment_q(
+            &[1.0, 2.0],
+            &[false, true],
+            &[true],
+            1.0
+        )));
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let r = std::panic::catch_unwind(move || {
+                entrapment_q(&[1.0, 2.0], &[false, true], &[true, false], bad)
+            });
+            assert!(r.is_err(), "ratio {bad} must be refused");
+        }
+        assert_eq!(
+            entrapment_q(&[2.0, 1.0], &[false, true], &[true, false], 1.0).len(),
+            2
         );
     }
 

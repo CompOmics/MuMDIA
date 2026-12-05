@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use mumdia_core::config::PrescanConfig;
-use mumdia_core::constants::residue_mass;
+use mumdia_core::constants::{residue_mass, strip_decoy_prefix};
 use mumdia_core::mass::unimod_mass;
 use mumdia_core::schema::artifact;
 use mumdia_io::report::ArtifactReport;
@@ -347,7 +347,9 @@ pub fn run(p: PrescanParams) -> Result<u64> {
                 // by 3.2%, so an unspecified tie order would make reruns differ by more than most
                 // parameter changes. Deterministic ordering is required wherever floats are
                 // reduced; this is the same rule applied to peak selection.
-                peaks.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)));
+                peaks.sort_unstable_by(|a, b| {
+                    crate::stats::cmp_desc_nan_last_f32(a.1, b.1).then(a.0.total_cmp(&b.0))
+                });
                 peaks.truncate(top);
             }
             peaks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -425,7 +427,7 @@ pub fn run(p: PrescanParams) -> Result<u64> {
             // Decoy peptidoforms carry a "DECOY_" prefix that is not part of the sequence. Failing
             // to strip it makes every decoy untokenisable, which would silently screen targets
             // only and reintroduce the exchangeability bug this stage exists to avoid.
-            let pf = pform(i).strip_prefix("DECOY_").unwrap_or(pform(i));
+            let pf = strip_decoy_prefix(pform(i));
             let idx = alpha.tokenise(pf)?;
             let tris = alpha.anchored_tris(&idx);
             if tris.is_empty() {

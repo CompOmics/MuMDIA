@@ -940,7 +940,7 @@ fn maxima_stats(y: &[f64]) -> (f64, f64) {
         0.0
     } else {
         let mut sorted = peaks.clone();
-        sorted.sort_by(|&a, &b| y[b].total_cmp(&y[a]));
+        sorted.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f64(y[a], y[b]));
         let (p1, p2) = (sorted[0], sorted[1]);
         let (lo, hi) = if p1 < p2 { (p1, p2) } else { (p2, p1) };
         let valley = y[lo..=hi].iter().cloned().fold(f64::MAX, f64::min);

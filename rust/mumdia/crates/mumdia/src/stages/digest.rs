@@ -26,16 +26,37 @@ const MAX_DECOY_ATTEMPTS: usize = 64;
 /// Parse a FASTA file into (accession, sequence) pairs.
 pub fn read_fasta(path: &str) -> Result<Vec<(String, String)>> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading fasta {path}"))?;
+    parse_fasta(&text).with_context(|| format!("reading fasta {path}"))
+}
+
+/// [`read_fasta`] on the file's text.
+fn parse_fasta(text: &str) -> Result<Vec<(String, String)>> {
+    // A UTF-8 byte order mark, which Windows editors write: with it the first line does
+    // not start with `>`, so the first protein's sequence was read under no accession
+    // and dropped at the second header without a word.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut out = Vec::new();
     let mut acc = String::new();
     let mut seq = String::new();
-    for line in text.lines() {
+    let mut headerless = 0usize;
+    for (n, line) in text.lines().enumerate() {
         if let Some(rest) = line.strip_prefix('>') {
             if !acc.is_empty() {
                 out.push((acc.clone(), seq.clone()));
             }
             acc = rest.split_whitespace().next().unwrap_or("").to_string();
+            // A header without an accession has no name to report its protein under, and
+            // its sequence was dropped like the one above.
+            if acc.is_empty() {
+                anyhow::bail!(
+                    "line {}: a '>' header without an accession; every protein needs a name",
+                    n + 1
+                );
+            }
             seq.clear();
+        } else if acc.is_empty() {
+            // Before the first header: nothing to attach it to.
+            headerless += usize::from(!line.trim().is_empty());
         } else {
             // FASTA sequence case is not biologically meaningful. Normalizing here
             // avoids silently discarding otherwise valid lowercase proteins in
@@ -46,7 +67,31 @@ pub fn read_fasta(path: &str) -> Result<Vec<(String, String)>> {
     if !acc.is_empty() {
         out.push((acc, seq));
     }
+    if headerless > 0 {
+        warn!(
+            lines = headerless,
+            "fasta: text before the first '>' header was ignored"
+        );
+    }
     Ok(out)
+}
+
+/// Refuse `rows` row ids that do not fit their column, naming the stage and the limit.
+///
+/// The ids are `u32`, and a decoy names its target in an `i32` column (-1 for none), so
+/// the digest's limit is `i32::MAX`: past it `id as i32` wrapped negative, the decoy read
+/// as having no target, and the two rows of a pair stopped sharing a `base_peptide_id`,
+/// which is what the peptide-level target-decoy competition pairs on. Only a non-specific
+/// or very large semi-specific digest gets near it.
+pub(crate) fn ensure_ids_fit(stage: &str, what: &str, rows: usize, limit: usize) -> Result<()> {
+    if rows > limit {
+        anyhow::bail!(
+            "{stage}: {rows} {what} are more than the {limit} their id column can number; \
+             narrow the search space (digest length range, missed cleavages, specificity, \
+             variable modifications, charge range) or split the FASTA"
+        );
+    }
+    Ok(())
 }
 
 /// Enumerate the peptides of one protein under `cfg`'s rule; see [`digest_with`].
@@ -406,6 +451,17 @@ pub fn run_hashed(p: DigestParams) -> Result<Written> {
     let mut used_decoys: HashSet<String> = HashSet::new();
     let mut decoy_collision_retries = 0usize;
     let mut dropped_pairs = 0usize;
+    // Two rows per peptide when decoys are materialised here; every id must fit an i32.
+    let with_decoys = matches!(
+        p.cfg.decoy.strategy,
+        DecoyStrategy::Reverse | DecoyStrategy::Scramble
+    );
+    ensure_ids_fit(
+        "digest",
+        "peptide rows",
+        order.len().saturating_mul(1 + usize::from(with_decoys)),
+        i32::MAX as usize,
+    )?;
     let mut next_id: u32 = 0;
     for pep in &order {
         // Resolve the decoy before writing the target. When a low-complexity
@@ -1176,6 +1232,48 @@ mod tests {
                 .count()
         };
         assert_eq!(flagged("target"), flagged("decoy"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_cost_the_first_protein() {
+        let plain = ">P1 first\nPEPTIDEK\npeptider\n>P2\nAAAK\n";
+        let want = vec![
+            ("P1".to_string(), "PEPTIDEKPEPTIDER".to_string()),
+            ("P2".to_string(), "AAAK".to_string()),
+        ];
+        assert_eq!(parse_fasta(plain).unwrap(), want);
+        // With the mark a Windows editor writes, and with CRLF line ends.
+        assert_eq!(parse_fasta(&format!("\u{feff}{plain}")).unwrap(), want);
+        assert_eq!(
+            parse_fasta(&format!("\u{feff}{}", plain.replace('\n', "\r\n"))).unwrap(),
+            want
+        );
+        // Text before the first header is ignored (and warned about), blank lines too.
+        assert_eq!(
+            parse_fasta(&format!("; a comment\n\n{plain}")).unwrap(),
+            want
+        );
+        // A header without an accession names its line instead of dropping the protein.
+        for bad in [">\nPEPTIDEK\n", ">P1\nAAAK\n>   \nPEPTIDEK\n"] {
+            let e = parse_fasta(bad).unwrap_err().to_string();
+            assert!(e.contains("without an accession"), "{e}");
+        }
+        assert!(parse_fasta(">P1\nAAAK\n>   \nPEPTIDEK\n")
+            .unwrap_err()
+            .to_string()
+            .contains("line 3"));
+    }
+
+    #[test]
+    fn row_ids_past_their_column_are_refused_by_name() {
+        let limit = i32::MAX as usize;
+        assert!(ensure_ids_fit("digest", "peptide rows", 0, limit).is_ok());
+        assert!(ensure_ids_fit("digest", "peptide rows", limit, limit).is_ok());
+        let e = ensure_ids_fit("digest", "peptide rows", limit + 1, limit)
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("digest: 2147483648 peptide rows"), "{e}");
+        assert!(e.contains("2147483647"), "{e}");
     }
 
     #[test]

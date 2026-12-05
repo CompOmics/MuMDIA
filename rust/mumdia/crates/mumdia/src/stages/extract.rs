@@ -16,6 +16,7 @@
 //! consecutive-scan co-elution run, (d) apex detection. Exact intensity scores
 //! are computed in the features stage from the emitted chromatograms.
 
+use crate::stats::fin as fin0;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
@@ -1807,16 +1808,42 @@ fn ms1_near(scans: &[Ms1Scan], j: usize, half: usize, target: f64, tol_ppm: f64)
 /// scans of the run (`extract.ms1_scan_halfwidth`; 0 is scan `j` alone). The one frame
 /// selection of extract's MS1 reads ([`ms1_near`]) and retrace's raw MS1 sums.
 pub(crate) fn ms1_neighbours(j: usize, half: usize, n: usize) -> std::ops::RangeInclusive<usize> {
-    j.saturating_sub(half)..=(j + half).min(n.saturating_sub(1))
+    if n == 0 {
+        // No scan at all: an empty range, where `0..=0` named scan 0 of none.
+        #[allow(clippy::reversed_empty_ranges)]
+        return 1..=0;
+    }
+    j.saturating_sub(half)..=(j + half).min(n - 1)
 }
 
-/// `x` when finite, else 0.
-fn fin0(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
+/// The per-scan fragment counts under a Gaussian matched filter of `sigma` scans
+/// (`extract.apex_gaussian_sigma_scans`), taps out to three sigma and none past either end
+/// of the profile.
+///
+/// No tap further than the profile is long lands on a scan, so the radius stops there: the
+/// same terms in the same order as with the whole kernel, and a kernel no longer than twice
+/// the profile whatever sigma is configured. Unbounded, `2 * radius` overflowed for a very
+/// large sigma, and a merely large one allocated gigabytes per candidate.
+fn gaussian_smoothed(counts: &[usize], sigma: f64) -> Vec<f64> {
+    let radius = ((sigma * 3.0).ceil() as usize).min(counts.len().saturating_sub(1));
+    let kernel: Vec<f64> = (0..=2 * radius)
+        .map(|k| {
+            let d = k as f64 - radius as f64;
+            (-0.5 * (d / sigma).powi(2)).exp()
+        })
+        .collect();
+    (0..counts.len())
+        .map(|i| {
+            let mut acc = 0.0;
+            for (k, &wt) in kernel.iter().enumerate() {
+                let idx = i as isize + k as isize - radius as isize;
+                if idx >= 0 && (idx as usize) < counts.len() {
+                    acc += counts[idx as usize] as f64 * wt;
+                }
+            }
+            acc
+        })
+        .collect()
 }
 
 /// Sum intensities of peaks within `tol_ppm` of `target` (m/z-sorted arrays).
@@ -2011,7 +2038,7 @@ fn window_summed(groups: &ScanGroups, grid: &[f64], apex_rt: f64, n_frag: usize)
 /// cosine of the square-rooted spectra, between the window-summed spectrum `summed`
 /// ([`window_summed`]) and the prediction `pred`, less `rt_weight` times the apex RT error
 /// over the RT window's half-width on its side of `rt_cal` (capped at 1; no RT term when the
-/// window is not finite). 0 when nothing was observed.
+/// window or the apex is not finite). 0 when nothing was observed.
 fn window_mean_score(
     summed: &[f64],
     pred: &[f64],
@@ -2041,7 +2068,8 @@ fn window_mean_score(
     let sp: Vec<f64> = pred.iter().map(|x| x.max(0.0).sqrt()).collect();
     let cos = crate::stats::cosine(&so, &sp);
     let mean = (fin0(ent) + fin0(cov) + fin0(cos)) / 3.0;
-    let rtw = if rt_cal.is_finite() && rt_lo.is_finite() && rt_hi.is_finite() {
+    let rtw = if apex_rt.is_finite() && rt_cal.is_finite() && rt_lo.is_finite() && rt_hi.is_finite()
+    {
         let err = apex_rt - rt_cal;
         let side = if err < 0.0 {
             rt_cal - rt_lo
@@ -5675,7 +5703,9 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 if covering > 1 {
                     g.sort_by(|a, b| a.total_cmp(b));
                 }
-                g.dedup();
+                // By bit pattern, which is what the merge below matches on: `dedup()` (`==`)
+                // dropped +0.0 after -0.0 and kept every NaN.
+                g.dedup_by(|a, b| a.to_bits() == b.to_bits());
                 g
             } else {
                 Vec::new()
@@ -5695,7 +5725,9 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 let mut j = 0usize;
                 for i in 0..groups.len() {
                     let rt = groups.rt(i);
-                    while j < grid.len() && grid[j] < rt {
+                    // `total_cmp`, the order `grid` is sorted in: `<` does not step from
+                    // -0.0 to +0.0 and never steps over a NaN.
+                    while j < grid.len() && grid[j].total_cmp(&rt).is_lt() {
                         j += 1;
                     }
                     if j < grid.len() && grid[j].to_bits() == rt.to_bits() {
@@ -5777,25 +5809,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         // a Gaussian matched filter (radius 3*sigma) is used instead. Both are
         // deterministic and reduce to the raw per-scan count when disabled.
         let smoothed: Vec<f64> = if sigma > 0.0 {
-            let radius = (sigma * 3.0).ceil() as usize;
-            let kernel: Vec<f64> = (0..=2 * radius)
-                .map(|k| {
-                    let d = k as f64 - radius as f64;
-                    (-0.5 * (d / sigma).powi(2)).exp()
-                })
-                .collect();
-            (0..counts.len())
-                .map(|i| {
-                    let mut acc = 0.0;
-                    for (k, &wt) in kernel.iter().enumerate() {
-                        let idx = i as isize + k as isize - radius as isize;
-                        if idx >= 0 && (idx as usize) < counts.len() {
-                            acc += counts[idx as usize] as f64 * wt;
-                        }
-                    }
-                    acc
-                })
-                .collect()
+            gaussian_smoothed(&counts, sigma)
         } else if w <= 1 {
             counts.iter().map(|&c| c as f64).collect()
         } else {
@@ -5827,7 +5841,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         };
         let sig: Vec<u16> = {
             let mut ord: Vec<usize> = (0..fints0.len()).collect();
-            ord.sort_by(|&a, &b| fints0[b].total_cmp(&fints0[a]));
+            ord.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f32(fints0[a], fints0[b]));
             ord.into_iter().take(k_sig).map(|o| o as u16).collect()
         };
         let prior_at = |i: usize| -> f32 {
@@ -5975,6 +5989,14 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         // gate mode, or the diagnostics), so the default chain never materialises it.
         let coel = || coelution_gate_score(&groups, &distinct.to_vec(), &sig, fints0);
 
+        // A gate passes on `score >= minimum` and on nothing else: `score < minimum` is false
+        // for a NaN score, which then passed every gate.
+        let below = |score: f64, min: f64| {
+            !matches!(
+                score.partial_cmp(&min),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            )
+        };
         if p.cfg.gate_min_score > 0.0 {
             // Acceptance gate. `gate_min_score` thresholds the ACTIVE gate_mode's
             // spectral-agreement score (plan Section 9): the legacy single-apex-scan
@@ -5982,14 +6004,15 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             // Pearson, the apex spectral-entropy similarity, the temporal co-elution
             // score, or Combined (both, more specific). Only the active score computes.
             let rejected = match p.cfg.gate_mode {
-                GateMode::ApexPearson => apex_pearson() < p.cfg.gate_min_score,
-                GateMode::PeakSpectral => peak_spec() < p.cfg.gate_min_score,
-                GateMode::SpectralEntropy => apex_entropy() < p.cfg.gate_min_score,
-                GateMode::Coelution => coel() < p.cfg.gate_min_score,
-                GateMode::WindowEntropy => window_entropy() < p.cfg.gate_min_score,
-                GateMode::WindowMean => window_mean() < p.cfg.gate_min_score,
+                GateMode::ApexPearson => below(apex_pearson(), p.cfg.gate_min_score),
+                GateMode::PeakSpectral => below(peak_spec(), p.cfg.gate_min_score),
+                GateMode::SpectralEntropy => below(apex_entropy(), p.cfg.gate_min_score),
+                GateMode::Coelution => below(coel(), p.cfg.gate_min_score),
+                GateMode::WindowEntropy => below(window_entropy(), p.cfg.gate_min_score),
+                GateMode::WindowMean => below(window_mean(), p.cfg.gate_min_score),
                 GateMode::Combined => {
-                    peak_spec() < p.cfg.gate_min_score || coel() < p.cfg.gate_coelution_min
+                    below(peak_spec(), p.cfg.gate_min_score)
+                        || below(coel(), p.cfg.gate_coelution_min)
                 }
             };
             // The rescue needs no fragment floor of its own: `presence_min_fragments`
@@ -6042,11 +6065,14 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         // never negative, so `support_base` bounds the score from above.
         let support_base =
             |wm: f64, sum: f32, mono: Option<f64>, i1: Option<f64>, i2: Option<f64>| {
+                // `max(0.0)`: a negative or NaN intensity is no intensity, where
+                // `ln(1 + x)` made the whole score NaN. The expression is otherwise the one
+                // it was, so the score keeps its bits.
                 let ms1 = match (mono, i1, i2) {
-                    (Some(mono), Some(_), Some(_)) => (1.0 + mono).ln(),
+                    (Some(mono), Some(_), Some(_)) => (1.0 + mono.max(0.0)).ln(),
                     _ => 0.0,
                 };
-                let ln_apex = (1.0 + sum as f64).ln();
+                let ln_apex = (1.0 + (sum as f64).max(0.0)).ln();
                 if has_im {
                     wm + GATE_IM_INTENSITY_WEIGHT * ln_apex + GATE_IM_MS1_WEIGHT * ms1
                 } else {
@@ -6081,7 +6107,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             } else {
                 base
             };
-            if support < support_min {
+            if below(support, support_min) {
                 if p.cfg.gate_support_peaks <= 1 || groups.is_empty() {
                     return Vec::new();
                 }
@@ -6108,12 +6134,12 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                         rt_hi[cid as usize],
                         p.cfg.gate_rt_weight,
                     );
-                    if wm < p.cfg.gate_min_score {
+                    if below(wm, p.cfg.gate_min_score) {
                         continue;
                     }
                     let ms1 = ms1_at(rt);
                     let base = support_base(wm, groups.sum(gi), ms1.1, ms1.2, ms1.3);
-                    if base < support_min {
+                    if below(base, support_min) {
                         continue;
                     }
                     let e = im_at(rt);
@@ -8154,6 +8180,64 @@ mod apex_gate_tests {
     }
 
     #[test]
+    fn the_gaussian_filter_is_bounded_by_the_profile_and_unchanged_within_it() {
+        // The filter as it stood, with the whole kernel.
+        fn whole_kernel(counts: &[usize], sigma: f64) -> Vec<f64> {
+            let radius = (sigma * 3.0).ceil() as usize;
+            let kernel: Vec<f64> = (0..=2 * radius)
+                .map(|k| {
+                    let d = k as f64 - radius as f64;
+                    (-0.5 * (d / sigma).powi(2)).exp()
+                })
+                .collect();
+            (0..counts.len())
+                .map(|i| {
+                    let mut acc = 0.0;
+                    for (k, &wt) in kernel.iter().enumerate() {
+                        let idx = i as isize + k as isize - radius as isize;
+                        if idx >= 0 && (idx as usize) < counts.len() {
+                            acc += counts[idx as usize] as f64 * wt;
+                        }
+                    }
+                    acc
+                })
+                .collect()
+        }
+        let bits = |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+        let counts: Vec<usize> = (0..23).map(|i| (i * 7 + 3) % 11).collect();
+        // Narrower than the profile, as wide, and far wider (radius 3, 30, 300 and 3000
+        // against 23 scans): the same bits.
+        for sigma in [0.4, 1.0, 2.5, 10.0, 100.0, 1000.0] {
+            for n in [0usize, 1, 2, 23] {
+                assert_eq!(
+                    bits(gaussian_smoothed(&counts[..n], sigma)),
+                    bits(whole_kernel(&counts[..n], sigma)),
+                    "sigma {sigma}, {n} scans"
+                );
+            }
+        }
+        // A sigma no kernel could be allocated for: every tap that lands has a weight of 1
+        // to within rounding, so every scan reads the profile's total.
+        for sigma in [1e8, 1e18, f64::MAX] {
+            let got = gaussian_smoothed(&counts, sigma);
+            let total = counts.iter().sum::<usize>() as f64;
+            assert!(
+                got.iter().all(|v| (v - total).abs() < 1e-6),
+                "sigma {sigma}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_ms1_scan_has_no_neighbours() {
+        assert_eq!(ms1_neighbours(0, 1, 0).count(), 0);
+        assert_eq!(ms1_neighbours(5, 0, 0).count(), 0);
+        assert_eq!(ms1_neighbours(0, 1, 3), 0..=1);
+        assert_eq!(ms1_neighbours(2, 1, 3), 1..=2);
+        assert_eq!(ms1_near(&[], 0, 1, 500.0, 10.0), 0.0);
+    }
+
+    #[test]
     fn the_window_mean_score() {
         let pred = [1.0, 0.5, 0.25];
         let score = |obs: &[f64], apex_rt: f64, cal: f64| {
@@ -8168,6 +8252,9 @@ mod apex_gate_tests {
         assert!(close(score(&pred, 120.0, 100.0), 1.0 - 0.2 * 0.5));
         assert!(close(score(&pred, 200.0, 100.0), 1.0 - 0.2));
         assert!(close(score(&pred, 200.0, f64::NAN), 1.0));
+        // A non-finite apex has no RT error to weigh either; the score stays a number.
+        assert!(close(score(&pred, f64::NAN, 100.0), 1.0));
+        assert!(close(score(&pred, f64::INFINITY, 100.0), 1.0));
         // One fragment seen: the mean of its entropy similarity, coverage 1/1.75 and the
         // cosine of the square roots, 1/sqrt(1.75).
         let obs = [1.0, 0.0, 0.0];

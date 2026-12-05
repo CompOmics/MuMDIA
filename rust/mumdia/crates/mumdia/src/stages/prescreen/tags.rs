@@ -59,7 +59,13 @@ impl Alphabet {
             let (r, n) = s.split_once(':').ok_or_else(|| {
                 anyhow::anyhow!("prescreen.tags.extra_mods entry '{s}' must be RESIDUE:Name")
             })?;
-            variable.push((r.as_bytes()[0].to_ascii_uppercase(), n.to_string()));
+            let residue = super::single_residue(r).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "prescreen.tags.extra_mods entry '{s}': '{r}' is not one residue letter \
+                     (RESIDUE:Name, e.g. C:Farnesyl)"
+                )
+            })?;
+            variable.push((residue, n.to_string()));
         }
         Alphabet::build(&fixed, &variable)
     }

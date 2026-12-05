@@ -1685,6 +1685,98 @@ fn print_storage(storage: &mumdia::storage::StorageReport) {
     }
 }
 
+/// Refuse a search for what can be known before its vendor inputs are converted.
+///
+/// The orchestrators check all of this again first thing, but they are entered after
+/// `raw::ensure_mzml_all`, and a conversion takes minutes per file: an experiment of 80
+/// vendor files converted for hours and then stopped on a library path with a typo or an
+/// interpreter that is not installed. Checked here: an input given twice, an input,
+/// library or FASTA that does not exist, a library given by halves, and the interpreters
+/// the configuration requires (resolved on a copy, exactly as the orchestrator resolves
+/// them on its own).
+fn refuse_before_conversion(
+    cfg: &Config,
+    inputs: &[String],
+    fasta: Option<&str>,
+    lib_precursors: Option<&str>,
+    lib_fragments: Option<&str>,
+) -> Result<()> {
+    refuse_duplicate_inputs(inputs)?;
+    let exists = |p: &str| std::path::Path::new(p).exists();
+    if let Some(m) = inputs.iter().find(|m| !exists(m)) {
+        anyhow::bail!("--mzml not found: {m}");
+    }
+    match (lib_precursors, lib_fragments) {
+        (Some(lp), Some(lf)) => {
+            for (flag, path) in [("--lib-precursors", lp), ("--lib-fragments", lf)] {
+                if !exists(path) {
+                    anyhow::bail!("{flag} not found: {path}");
+                }
+            }
+        }
+        (None, None) => match fasta {
+            Some(f) if exists(f) => {}
+            Some(f) => anyhow::bail!("--fasta not found: {f}"),
+            None => anyhow::bail!(
+                "provide either --fasta (to digest a library) or both --lib-precursors and \
+                 --lib-fragments (library-input mode)"
+            ),
+        },
+        _ => anyhow::bail!("library-input mode requires both --lib-precursors and --lib-fragments"),
+    }
+    python::resolve(&mut cfg.clone())?;
+    Ok(())
+}
+
+/// Refuse one acquisition given twice, compared as files (`./a.raw` and `a.raw`, a link,
+/// another case of the name on Windows). The two runs would be one run pooled twice, and
+/// with `convert.keep_converted_mzml = false` the first deletes the converted mzML the
+/// second is about to open.
+fn refuse_duplicate_inputs(inputs: &[String]) -> Result<()> {
+    let mut seen: std::collections::BTreeMap<std::path::PathBuf, &str> =
+        std::collections::BTreeMap::new();
+    for input in inputs {
+        let key = std::fs::canonicalize(input).unwrap_or_else(|_| std::path::PathBuf::from(input));
+        if let Some(first) = seen.insert(key, input) {
+            anyhow::bail!(
+                "--mzml names one file twice: {first} and {input}. Each input is searched as \
+                 a run of its own; give each acquisition once"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A path the experiment manifest recorded, found again after the experiment directory was
+/// moved, renamed, or is addressed from another working directory.
+///
+/// The manifest records paths as the run wrote them (`out/r0/peptide_quant.parquet`), and
+/// `report --experiment-dir` used them verbatim, so it read nothing once `out` was no
+/// longer where, or what, it had been. When the recorded path does not exist, the longest
+/// tail of it that exists under `exp` is taken instead; when none does, the recorded path
+/// is returned for the reader's own error to name.
+fn in_experiment_dir(exp: &str, recorded: &str) -> String {
+    let path = std::path::Path::new(recorded);
+    if path.exists() {
+        return recorded.to_string();
+    }
+    let parts: Vec<std::path::Component> = path
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .collect();
+    (0..parts.len())
+        .map(|skip| {
+            parts[skip..]
+                .iter()
+                .fold(std::path::PathBuf::from(exp), |p, c| p.join(c))
+        })
+        .find(|candidate| candidate.exists())
+        .map_or_else(
+            || recorded.to_string(),
+            |found| found.to_string_lossy().into_owned(),
+        )
+}
+
 /// `<exp>/experiment_manifest.json`, parsed, with its path for messages. Refused without
 /// an `experiment` block, which every reader of it needs.
 fn read_experiment_manifest(exp: &str) -> Result<(String, serde_json::Value)> {
@@ -1711,9 +1803,88 @@ fn manifest_strs(path: &str, m: &serde_json::Value, key: &str) -> Result<Vec<Str
         .ok_or_else(|| anyhow::anyhow!("{path}: experiment.{key} missing"))
 }
 
-/// The band directories of a grouped run (`g00`, `g01`, ...), in band order, which is the
-/// pooled row order: by number, so `g100` follows `g99`, not `g10`.
-fn band_dirs(groups_dir: &str) -> Result<Vec<std::path::PathBuf>> {
+/// The complete bands of a grouped run, for `mumdia pool`, or an error that names every
+/// band that is not complete.
+///
+/// The command exists for a run that was killed after its search, and a killed run is
+/// exactly where a band can be missing or half written. Dropping the bands without a
+/// competed table pooled the rest and exited 0: a run-level table short of whole m/z
+/// ranges, with nothing to say so. The bands expected are those of `plan.json` when the
+/// run wrote one, and otherwise `g00` up to the highest band directory found.
+fn complete_bands(groups_dir: &str, psms: bool) -> Result<Vec<stages::pool::BandArtifacts>> {
+    let dirs: std::collections::BTreeMap<u32, std::path::PathBuf> =
+        numbered_band_dirs(groups_dir)?.into_iter().collect();
+    let plan_path = std::path::Path::new(groups_dir).join("plan.json");
+    let planned: Option<Vec<u32>> = plan_path
+        .exists()
+        .then(|| -> Result<Vec<u32>> {
+            let plan: serde_json::Value = mumdia_io::json::read_json(&plan_path.to_string_lossy())?;
+            plan["bands"]
+                .as_array()
+                .map(|bands| {
+                    bands
+                        .iter()
+                        .filter_map(|b| b["index"].as_u64().map(|i| i as u32))
+                        .collect()
+                })
+                .ok_or_else(|| anyhow::anyhow!("{} names no bands", plan_path.display()))
+        })
+        .transpose()?;
+    let expected: Vec<u32> = match planned {
+        Some(indices) => indices,
+        None => (0..dirs.keys().next_back().map_or(0, |&last| last + 1)).collect(),
+    };
+    if expected.is_empty() {
+        anyhow::bail!("no band directory (g00, g01, ...) under {groups_dir}");
+    }
+    let mut bands = Vec::with_capacity(expected.len());
+    let mut incomplete: Vec<String> = Vec::new();
+    for i in expected {
+        let Some(dir) = dirs.get(&i) else {
+            incomplete.push(format!("g{i:02} (no directory)"));
+            continue;
+        };
+        let f = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let band = stages::pool::BandArtifacts {
+            psms: f("psms_extracted.parquet"),
+            chromatograms: f("chromatograms.parquet"),
+            competed: f("psms_competed.parquet"),
+        };
+        let mut needed = vec![&band.competed, &band.chromatograms];
+        if psms {
+            needed.push(&band.psms);
+        }
+        let missing: Vec<&str> = needed
+            .into_iter()
+            .filter(|p| !std::path::Path::new(p).exists())
+            .filter_map(|p| std::path::Path::new(p).file_name()?.to_str())
+            .collect();
+        if missing.is_empty() {
+            bands.push(band);
+        } else {
+            incomplete.push(format!(
+                "{} (no {})",
+                dir.file_name().unwrap_or_default().to_string_lossy(),
+                missing.join(", ")
+            ));
+        }
+    }
+    if !incomplete.is_empty() {
+        anyhow::bail!(
+            "{groups_dir} is not a finished search: {} of its {} bands are incomplete: {}. \
+             Pooling the others would write run-level tables that lack whole m/z ranges; \
+             finish the search of those bands (rerun into a fresh output directory)",
+            incomplete.len(),
+            incomplete.len() + bands.len(),
+            incomplete.join("; ")
+        );
+    }
+    Ok(bands)
+}
+
+/// The band directories of a grouped run (`g00`, `g01`, ...) with their band numbers, in
+/// band order, which is the pooled row order: by number, so `g100` follows `g99`, not `g10`.
+fn numbered_band_dirs(groups_dir: &str) -> Result<Vec<(u32, std::path::PathBuf)>> {
     let mut dirs: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(groups_dir)
         .with_context(|| format!("reading {groups_dir}"))?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -1727,7 +1898,7 @@ fn band_dirs(groups_dir: &str) -> Result<Vec<std::path::PathBuf>> {
         })
         .collect();
     dirs.sort();
-    Ok(dirs.into_iter().map(|(_, p)| p).collect())
+    Ok(dirs)
 }
 
 /// Parse a config file without touching the sidecar interpreter fields.
@@ -1968,6 +2139,7 @@ fn real_main() -> Result<()> {
             // A vendor file is converted to mzML first; an mzML passes through untouched.
             // The output directory is the fallback location for the converted file when
             // the input sits somewhere unwritable.
+            let input = mzml.clone();
             let mzml = mumdia::raw::ensure_mzml(
                 &mzml,
                 &cfg.convert,
@@ -2007,6 +2179,28 @@ fn real_main() -> Result<()> {
                 tdf: stages::convert::TdfParams::from_config(&cfg.convert),
                 isolation_half_width: cfg.convert.isolation_half_width,
             })?;
+            // `convert.keep_converted_mzml = false`, as `run` honours it: the mzML made from
+            // a vendor input is read by nothing once the spectra are written. An mzML given
+            // as the input is never one of these.
+            if !cfg.convert.keep_converted_mzml {
+                for made in mumdia::raw::converted_paths(
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&mzml),
+                ) {
+                    match std::fs::remove_file(&made) {
+                        Ok(()) => tracing::info!(
+                            mzml = %made,
+                            "convert: deleted the converted mzML now that its spectra are \
+                             written (convert.keep_converted_mzml = false)"
+                        ),
+                        Err(e) => tracing::warn!(
+                            mzml = %made,
+                            error = %e,
+                            "convert: could not delete the converted mzML"
+                        ),
+                    }
+                }
+            }
         }
         Cmd::Digest { fasta, out, config } => {
             let cfg = load_config(&config)?;
@@ -2477,28 +2671,14 @@ fn real_main() -> Result<()> {
             out_dir,
             psms,
         } => {
-            let out_dir = out_dir.unwrap_or_else(|| {
-                std::path::Path::new(&groups_dir)
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| ".".to_string())
-            });
-            let bands: Vec<stages::pool::BandArtifacts> = band_dirs(&groups_dir)?
-                .iter()
-                .map(|d| {
-                    let f = |n: &str| d.join(n).to_string_lossy().to_string();
-                    stages::pool::BandArtifacts {
-                        psms: f("psms_extracted.parquet"),
-                        chromatograms: f("chromatograms.parquet"),
-                        competed: f("psms_competed.parquet"),
-                    }
-                })
-                .filter(|b| std::path::Path::new(&b.competed).exists())
-                .collect();
-            if bands.is_empty() {
-                anyhow::bail!("no band directory under {groups_dir} holds a psms_competed.parquet");
-            }
-            let out = |n: &str| format!("{out_dir}/{n}");
+            // `.` for a bare `--groups-dir groups`: its `parent()` is the empty path, and
+            // "{out_dir}/{name}" was then a file in the filesystem root.
+            let out_dir = match &out_dir {
+                Some(d) => std::path::PathBuf::from(d),
+                None => mumdia_io::parent_or_dot(std::path::Path::new(&groups_dir)).to_path_buf(),
+            };
+            let bands = complete_bands(&groups_dir, psms)?;
+            let out = |n: &str| out_dir.join(n).to_string_lossy().into_owned();
             let (op, oc, ok) = (
                 out("psms_extracted.parquet"),
                 out("chromatograms.parquet"),
@@ -2513,6 +2693,14 @@ fn real_main() -> Result<()> {
                 // The band directories carry no plan here, so the pool looks.
                 bands_disjoint: false,
             })?;
+            // The competed table's schema companion names the classifier's columns; every
+            // band wrote the same one, so the first band's is the pool's, as at the end of
+            // a grouped run. Without it `rescore` cannot read the pooled table's features.
+            let schema = format!("{}.schema.json", bands[0].competed);
+            if std::path::Path::new(&schema).exists() {
+                std::fs::copy(&schema, format!("{ok}.schema.json"))
+                    .with_context(|| format!("copying {schema} beside the pooled table"))?;
+            }
             println!(
                 "pooled {} bands: {} competed rows, {} chromatogram rows, {} overlap \
                  duplicates removed{}",
@@ -2602,6 +2790,13 @@ fn real_main() -> Result<()> {
                 &cfg,
                 fasta.is_some() && lib_precursors.is_none(),
                 "run",
+            )?;
+            refuse_before_conversion(
+                &cfg,
+                &mzml,
+                fasta.as_deref(),
+                lib_precursors.as_deref(),
+                lib_fragments.as_deref(),
             )?;
             // Vendor files are converted to mzML before anything else happens, so every
             // stage below sees mzML; an mzML path passes through untouched. Several vendor
@@ -2696,6 +2891,13 @@ fn real_main() -> Result<()> {
             let inputs =
                 mumdia::sample_sheet::resolve(&mzml, &run_names, &condition, sheet.as_deref())?;
             let (mzml, run_names, conditions) = (inputs.mzml, inputs.run_names, inputs.conditions);
+            refuse_before_conversion(
+                &cfg,
+                &mzml,
+                fasta.as_deref(),
+                lib_precursors.as_deref(),
+                lib_fragments.as_deref(),
+            )?;
             let converted_from = mzml.clone();
             let mzml = mumdia::raw::ensure_mzml_all(
                 &mzml,
@@ -2963,23 +3165,27 @@ fn real_main() -> Result<()> {
                 let (manifest_path, m) = read_experiment_manifest(&exp)?;
                 let e = &m["experiment"];
                 let strs = |key: &str| manifest_strs(&manifest_path, &m, key);
+                // Every file the manifest names is looked for where it was recorded and
+                // then under `exp`, so a moved or renamed experiment still reports.
+                let here = |p: &str| in_experiment_dir(&exp, p);
+                let heres = |v: Vec<String>| v.iter().map(|p| here(p)).collect::<Vec<_>>();
                 let runs = strs("runs")?;
-                let peptide_quants = strs("peptide_quants")?;
-                let scored = e
-                    .get("scored_for_quant")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("{manifest_path}: experiment.scored_for_quant missing")
-                    })?
-                    .to_string();
-                let lfq = e.get("lfq").and_then(|v| v.as_str()).map(String::from);
+                let peptide_quants = heres(strs("peptide_quants")?);
+                let scored = here(
+                    e.get("scored_for_quant")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("{manifest_path}: experiment.scored_for_quant missing")
+                        })?,
+                );
+                let lfq = e.get("lfq").and_then(|v| v.as_str()).map(here);
                 // The run's localisation tables, when the `localise` stage ran.
-                let loc_tables = strs("localisation").unwrap_or_default();
+                let loc_tables = heres(strs("localisation").unwrap_or_default());
                 // The experiment-level table, when the runs were combined.
                 let loc_experiment = e
                     .get("localisation_experiment")
                     .and_then(|v| v.as_str())
-                    .map(String::from);
+                    .map(here);
                 // The protein annotations: --protein-annotations, else the table the
                 // manifest names, else one in the directory (an experiment from before the
                 // manifest named it). None of them leaves the annotation cells empty.
@@ -2988,7 +3194,7 @@ fn real_main() -> Result<()> {
                     None => e
                         .get("protein_annotations")
                         .and_then(|v| v.as_str())
-                        .map(String::from)
+                        .map(here)
                         .or_else(|| {
                             let b = std::path::Path::new(&exp)
                                 .join(mumdia::protein_annotations::FILE_NAME);
@@ -3574,12 +3780,145 @@ mod cli_tests {
             std::fs::create_dir_all(root.join(n)).unwrap();
         }
         std::fs::write(root.join("g05"), b"a file, not a band").unwrap();
-        let names: Vec<String> = band_dirs(&root.to_string_lossy())
+        let names: Vec<String> = numbered_band_dirs(&root.to_string_lossy())
             .unwrap()
             .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(names, ["g00", "g09", "g10", "g11", "g100"]);
+    }
+
+    #[test]
+    fn one_acquisition_given_twice_is_refused_however_it_is_spelt() {
+        let root = std::env::temp_dir().join(format!("mumdia_dup_inputs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let a = root.join("a.mzML");
+        let b = root.join("b.mzML");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        assert!(refuse_duplicate_inputs(&[s(&a), s(&b)]).is_ok());
+        // The same file through another spelling of its path.
+        let again = root.join("sub").join("..").join("a.mzML");
+        let e = refuse_duplicate_inputs(&[s(&a), s(&b), s(&again)])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("names one file twice"), "{e}");
+        // Inputs that do not exist yet are compared as written.
+        let missing = s(&root.join("missing.raw"));
+        assert!(refuse_duplicate_inputs(&[missing.clone(), s(&a)]).is_ok());
+        assert!(refuse_duplicate_inputs(&[missing.clone(), missing]).is_err());
+        // And the whole check stops a search before any conversion: a library given by
+        // halves, and a file that is not there.
+        let cfg = Config::default();
+        let inputs = [s(&a), s(&b)];
+        let e = refuse_before_conversion(&cfg, &inputs, None, Some("lib_p.parquet"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("requires both --lib-precursors and --lib-fragments"),
+            "{e}"
+        );
+        let e =
+            refuse_before_conversion(&cfg, &inputs, Some(&s(&root.join("no.fasta"))), None, None)
+                .unwrap_err()
+                .to_string();
+        assert!(e.contains("--fasta not found"), "{e}");
+        let e =
+            refuse_before_conversion(&cfg, &[s(&a), s(&root.join("gone.raw"))], None, None, None)
+                .unwrap_err()
+                .to_string();
+        assert!(e.contains("--mzml not found"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_moved_experiment_directory_still_finds_the_files_its_manifest_names() {
+        let root = std::env::temp_dir().join(format!("mumdia_moved_exp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // The experiment was written to `out_hye` and now lives in `<root>/archive/hye`.
+        let exp = root.join("archive").join("hye");
+        std::fs::create_dir_all(exp.join("r0")).unwrap();
+        std::fs::write(exp.join("r0").join("peptide_quant.parquet"), b"x").unwrap();
+        std::fs::write(exp.join("scored_combined.parquet"), b"x").unwrap();
+        let exp_s = exp.to_string_lossy().into_owned();
+        let found = |recorded: &str| std::path::PathBuf::from(in_experiment_dir(&exp_s, recorded));
+        assert_eq!(
+            found("out_hye/r0/peptide_quant.parquet"),
+            exp.join("r0").join("peptide_quant.parquet")
+        );
+        assert_eq!(
+            found("/scratch/job123/out_hye/scored_combined.parquet"),
+            exp.join("scored_combined.parquet")
+        );
+        // A recorded path that still exists is used as it is.
+        let still = exp
+            .join("scored_combined.parquet")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(in_experiment_dir(&exp_s, &still), still);
+        // One that is nowhere comes back as recorded, for the reader's error to name.
+        assert_eq!(
+            in_experiment_dir(&exp_s, "out_hye/r9/peptide_quant.parquet"),
+            "out_hye/r9/peptide_quant.parquet"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pooling_refuses_a_search_with_an_unfinished_band_and_names_it() {
+        let root = std::env::temp_dir().join(format!("mumdia_pool_bands_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let groups = root.join("groups");
+        let band = |i: u32, files: &[&str]| {
+            let d = groups.join(format!("g{i:02}"));
+            std::fs::create_dir_all(&d).unwrap();
+            for f in files {
+                std::fs::write(d.join(f), b"x").unwrap();
+            }
+        };
+        let whole = ["psms_competed.parquet", "chromatograms.parquet"];
+        let g = groups.to_string_lossy().into_owned();
+        // Three finished bands pool, in band order.
+        for i in 0..3 {
+            band(i, &whole);
+        }
+        let bands = complete_bands(&g, false).unwrap();
+        assert_eq!(bands.len(), 3);
+        assert!(bands[2].competed.contains("g02"));
+        // `--psms` also needs the extracted table of every band.
+        let e = complete_bands(&g, true).unwrap_err().to_string();
+        assert!(
+            e.contains("3 of its 3 bands") && e.contains("psms_extracted.parquet"),
+            "{e}"
+        );
+        // A band killed before its competed table, and one that never got a directory (a
+        // gap in the numbering): both named, nothing pooled.
+        band(4, &["chromatograms.parquet"]);
+        let e = complete_bands(&g, false).unwrap_err().to_string();
+        assert!(e.contains("2 of its 5 bands"), "{e}");
+        assert!(e.contains("g03 (no directory)"), "{e}");
+        assert!(e.contains("g04 (no psms_competed.parquet)"), "{e}");
+        // The plan knows of bands past the last directory, which the directories cannot.
+        std::fs::remove_dir_all(groups.join("g04")).unwrap();
+        std::fs::write(
+            groups.join("plan.json"),
+            r#"{"bands":[{"index":0},{"index":1},{"index":2},{"index":3}]}"#,
+        )
+        .unwrap();
+        let e = complete_bands(&g, false).unwrap_err().to_string();
+        assert!(
+            e.contains("1 of its 4 bands") && e.contains("g03 (no directory)"),
+            "{e}"
+        );
+        band(3, &whole);
+        assert_eq!(complete_bands(&g, false).unwrap().len(), 4);
+        // No band at all is an error too, not an empty pool.
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(complete_bands(&empty.to_string_lossy(), false).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

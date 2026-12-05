@@ -266,9 +266,20 @@ fn candidates(role: Role) -> Vec<(PathBuf, &'static str)> {
 /// fail to initialise, for instance) still passes here. [`import_probe`] is the real
 /// import that catches it, and `doctor` runs it by default.
 pub fn missing_modules(python: &Path, modules: &[&str]) -> Result<Vec<String>> {
-    let out = Command::new(python)
-        .args(["-c", &missing_modules_script(modules)])
-        .output();
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", &missing_modules_script(modules)]);
+    // With a limit: discovery runs this for every candidate at the start of every run, and
+    // an interpreter that never answers (a stalled network home, a shim waiting for input)
+    // held the run there for ever with nothing on the screen.
+    let out = match output_with_timeout(cmd, QUICK_PROBE_TIMEOUT) {
+        Ok(Some(o)) => Ok(o),
+        Ok(None) => bail!(
+            "{} did not answer within {} s",
+            python.display(),
+            QUICK_PROBE_TIMEOUT.as_secs()
+        ),
+        Err(e) => Err(e),
+    };
     match out {
         Ok(o) if o.status.success() => {
             let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -305,6 +316,11 @@ fn missing_modules_script(modules: &[&str]) -> String {
 /// as hung. A cold `import deeplc` (which loads torch) takes seconds; the first one after
 /// an installation on Windows can take tens of seconds while the new files are scanned.
 pub const IMPORT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long a probe that imports nothing may take ([`missing_modules`], [`module_version`],
+/// and the start of a bare interpreter name): the interpreter's own start, which is under a
+/// second locally and a few seconds from a cold network environment.
+pub const QUICK_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The bound on the import probe that follows a failed worker (`sidecar`): shorter,
 /// because it only adds a diagnosis to an error the run already has.
@@ -538,7 +554,10 @@ pub fn module_version(python: &Path, module: &str) -> Option<String> {
          try: print(m.version('{module}'))\n\
          except Exception: print('')"
     );
-    let out = Command::new(python).args(["-c", &code]).output().ok()?;
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", &code]);
+    // `None` after the limit as well: the interpreter cannot tell us.
+    let out = output_with_timeout(cmd, QUICK_PROBE_TIMEOUT).ok()??;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() {
         None
@@ -626,17 +645,34 @@ pub enum Strictness {
     BestEffort,
 }
 
-/// Whether a configured interpreter cannot be there. A bare program name (no directory
-/// part, such as the `python3` discovery stores for an interpreter found on PATH) is looked
-/// up on PATH when it is started, so it counts as present; a path must name a file. Every
-/// check of an interpreter's existence goes through here: testing `python3` as a path looked
-/// in the working directory and refused a run whose interpreter was found on PATH.
+/// Whether a configured interpreter cannot be there. A path must name a file. A bare
+/// program name (no directory part, such as the `python3` discovery stores for an
+/// interpreter found on PATH) is not a path: the system looks it up when it is started, so
+/// it is asked, by starting it ([`bare_name_starts`]). Every check of an interpreter's
+/// existence goes through here: testing `python3` as a path looked in the working directory
+/// and refused a run whose interpreter was found on PATH, and counting every bare name as
+/// present let a misspelt one through to the first worker, hours into a run.
 pub fn interpreter_missing(python: &str) -> bool {
     let p = Path::new(python);
     match p.parent() {
-        Some(dir) if dir.as_os_str().is_empty() => false,
+        Some(dir) if dir.as_os_str().is_empty() => !bare_name_starts(python),
         _ => !p.is_file(),
     }
+}
+
+/// Whether the system finds a program of this bare name, decided by starting it with
+/// `--version` and no input. The search is the system's own (PATH, and on Windows the
+/// extensions, the executable's folder and the app execution aliases), which a lookup
+/// written here would get wrong in one direction or the other. Only "no such program" is
+/// a no: a program that starts and fails, or does not answer in time, is there, and what
+/// is wrong with it is for the worker's launch (or `doctor`) to say.
+fn bare_name_starts(name: &str) -> bool {
+    let mut cmd = Command::new(name);
+    cmd.arg("--version");
+    !matches!(
+        output_with_timeout(cmd, QUICK_PROBE_TIMEOUT),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// Resolve every interpreter this run needs, mutating `cfg` so downstream stages
@@ -674,7 +710,8 @@ pub fn resolve_with(cfg: &mut Config, strictness: Strictness) -> Result<Vec<Reso
             // are about to fix.
             if required && interpreter_missing(&path) {
                 let msg = format!(
-                    "{} points at {}, which does not exist. Fix the path, set it to \
+                    "{} points at {}, which does not exist (a name without a folder is \
+                     looked up on PATH). Fix the path, set it to \
                      \"auto\" to discover an interpreter, or set {}.",
                     role.field(),
                     path,
@@ -806,7 +843,17 @@ pub fn resolve_script_dir(configured: &str, config_path: Option<&str>) -> String
     // An ABSOLUTE configured path is taken as given: the user named a directory, and
     // naming one is the way to be unambiguous.
     let direct = Path::new(configured);
-    if direct.is_absolute() && has_workers(direct) {
+    if direct.is_absolute() {
+        // Workers or not: a mistyped absolute directory used to fall through to the
+        // scripts beside the executable, which then ran in place of the ones named.
+        // Returned as written, so the first worker's error names what was asked for.
+        if !has_workers(direct) {
+            tracing::warn!(
+                script_dir = configured,
+                "python: predict_frag.sidecar_script_dir is an absolute path that holds no \
+                 worker scripts (no deeplc_worker.py in it); it is used as given"
+            );
+        }
         return configured.to_string();
     }
 
@@ -1108,6 +1155,18 @@ mod tests {
 
         // Nothing found: the configured value is returned so the error names it.
         assert_eq!(resolve_script_dir("no_such_dir", None), "no_such_dir");
+
+        // An absolute directory is taken as given even when it holds no workers: a
+        // mistyped one must not resolve to the scripts beside the config or the binary.
+        let typo = tmp.join("scirpts");
+        std::fs::create_dir_all(&typo).unwrap();
+        for wrong in [typo.clone(), tmp.join("never_made")] {
+            let wrong = wrong.to_string_lossy().into_owned();
+            assert_eq!(
+                resolve_script_dir(&wrong, Some(&cfg_file.to_string_lossy())),
+                wrong
+            );
+        }
         std::fs::remove_dir_all(&tmp).ok();
     }
 
@@ -1159,15 +1218,32 @@ mod tests {
     #[test]
     fn a_bare_program_name_is_found_on_path_not_in_the_working_directory() {
         // What discovery stores for an interpreter found on PATH. A second, strict
-        // resolution (the orchestrators resolve again) must not test it as a path.
-        assert!(!interpreter_missing("python3"));
+        // resolution (the orchestrators resolve again) must not test it as a path. The name
+        // here is one every machine finds, whatever interpreters it has.
+        let on_path = if cfg!(windows) { "cmd" } else { "sh" };
+        assert!(!interpreter_missing(on_path));
+        assert!(
+            !Path::new(on_path).exists(),
+            "not a file in the working directory"
+        );
+        // A bare name the system does not find is missing, where it used to pass every
+        // check and fail at the first worker.
+        assert!(interpreter_missing(
+            "mumdia-no-such-interpreter-for-this-test"
+        ));
         assert!(interpreter_missing("/definitely/not/here/python"));
         assert!(interpreter_missing(""));
         let mut cfg = Config::default();
         cfg.rescore.classifier = RescorerKind::NnTorch;
-        cfg.rescore.python = Some("python3".into());
+        cfg.rescore.python = Some("mumdia-no-such-interpreter-for-this-test".into());
+        let e = resolve(&mut cfg).unwrap_err().to_string();
+        assert!(
+            e.contains("rescore.python") && e.contains("does not exist"),
+            "{e}"
+        );
+        cfg.rescore.python = Some(on_path.into());
         resolve(&mut cfg).expect("a required role found on PATH resolves again");
-        assert_eq!(cfg.rescore.python.as_deref(), Some("python3"));
+        assert_eq!(cfg.rescore.python.as_deref(), Some(on_path));
     }
 
     #[test]

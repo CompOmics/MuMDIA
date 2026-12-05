@@ -196,7 +196,8 @@ and `run-experiment`, and `sidecar_work` in the current directory (or `--work-di
 for a standalone `mumdia rescore`; `MUMDIA_SIDECAR_DIR` overrides all of them
 (`sidecar_work_dir`). Once a worker's scores have passed `align_sidecar_scores`,
 its handoff, fold keys and output are removed (`remove_sidecar_files`), unless
-`MUMDIA_KEEP_HANDOFF=1`; a failed worker leaves them in place. Before the handoff
+`MUMDIA_KEEP_HANDOFF=1`; a worker that ran and failed leaves them in place, and one
+that could not be started has them removed with the failure. Before the handoff
 is written, `check_sidecar_space` refuses a work directory whose free space is below
 the smallest a PIN or raw handoff can be (a parquet handoff has no such floor), and
 warns below the usual size of the files, the NN worker's memmap included when it may
