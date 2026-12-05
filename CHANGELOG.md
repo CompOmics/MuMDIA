@@ -256,6 +256,18 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Added
 
+- **`rt_im_train.im_class_offset`: class offsets on the calibrated 1/K0 (opt-in, default off;
+  docs/08_rt_im_train.md section 7b).** The per-charge 1/K0 calibration is fitted on the
+  confident seed anchors, and the window around it decides what the search can find, so a class
+  of precursors that lies off the line by more than the window stays out of the anchors and the
+  line never learns it. Singly charged peptides with a C-terminal K or R are such a class in a
+  non-specific search. With the key on, every precursor's calibrated 1/K0 takes the offset its
+  class shows in the seed, which applies no 1/K0 window: per charge and C-terminal residue (K/R
+  or other), the decoy-corrected median of observed minus calibrated 1/K0 over the seed PSMs the
+  window sizing already reads. A class with fewer than 20 true hits keeps the line, and the
+  window is sized on the residuals after the offsets. `cal.json` records the offsets
+  (`im_class_offset`). Nothing changes with the key off or without 1/K0. Not measured through a
+  full search yet.
 - **`digest.semi_specific`: semi-specific digestion (default off; docs/05_digest_peptidoforms.md,
   "Semi-specific digestion"; #375).** A FASTA search can add every peptide that is specific at
   one terminus only, for any cleavage rule: it starts at a cleavage site (or the protein

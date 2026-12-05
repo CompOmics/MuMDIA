@@ -556,6 +556,11 @@ erratic ridge alpha; on HYE diaPASEF the first pass accepted 63-64k target PSMs 
 past the 29,419 anchors at which the spline failed, so both guards are preconditions of
 `multihead_anchors = search` on TIMS data.
 
+- **1/K0 class offsets** (`rt_im_train.im_class_offset`, default off): per charge and C-terminal
+  residue class (K/R or other), the calibrated 1/K0 takes the decoy-corrected median residual the
+  class shows among the seed PSMs, for classes the per-charge line misses by more than the window
+  (singly charged peptides with a C-terminal K or R in a non-specific search). Not measured
+  through a full search yet (docs/08 section 7b).
 - **Anchor x-domain filter** (`rt_im_train.anchor_x_filter`, default off): the anchors outside
   `[Q1 - 3 IQR, Q3 + 3 IQR]` of their predicted iRT are dropped before any fit, so a few absurd
   anchors no longer stretch the LOESS grid. It replaces the IM branch's `robust_calibration`,

@@ -2191,6 +2191,25 @@ pub struct RtImTrainConfig {
     /// Omitted from the canonical configuration at its default.
     #[serde(skip_serializing_if = "is_default_im_window_sizing_q")]
     pub im_window_sizing_q: f64,
+    /// On spectra with 1/K0: a class offset on the calibrated 1/K0. The per-charge CCS line
+    /// is fitted on the confident anchors, which a class of precursors that sits off that
+    /// line can be nearly absent from, because the 1/K0 window that the line centres is what
+    /// admits them. With the key on, every precursor's calibrated 1/K0 takes the signed
+    /// residual its class shows in the seed: per charge and C-terminal residue (K or R, or
+    /// anything else), the decoy-corrected median of observed minus calibrated 1/K0 over the
+    /// seed PSMs up to `im_window_sizing_q`, targets and decoys, the rows the
+    /// `seed_decoy_corrected` window sizing already reads. A class with fewer than 20 true
+    /// hits (targets minus decoys) keeps the line. The window sizing then reads the residuals
+    /// after the offsets.
+    /// The case it is for: a singly charged peptide with a C-terminal K or R carries its
+    /// proton on that side chain, and on a non-specific (immunopeptidomics) search such
+    /// precursors can sit above the line of the other singly charged precursors by more
+    /// than the window's half-width (docs/08_rt_im_train.md, "Class offsets"). Needs the
+    /// seed's `peptidoform` column; without it, or without an ion-mobility calibration,
+    /// nothing changes. Opt-in, default off: no full search has measured it yet. Omitted
+    /// from the canonical configuration at its default.
+    #[serde(skip_serializing_if = "is_false")]
+    pub im_class_offset: bool,
     /// Worker processes for the whole-library DeepLC prediction: the multi-head
     /// calibration, the base-model re-prediction under `library_irt`, and the prediction
     /// after `finetune_deeplc` (`deeplc_finetune.py --shards`). The calibration or the
@@ -2449,6 +2468,7 @@ impl Default for RtImTrainConfig {
             im_window_min: 0.005,
             im_window_sizing: ImWindowSizing::SeedDecoyCorrected,
             im_window_sizing_q: 0.1,
+            im_class_offset: false,
             deeplc_predict_shards: 0,
             deeplc_projection_cache: Some("auto".to_string()),
             q1_calibrate: ZtSwitch::Auto,
@@ -10430,13 +10450,14 @@ mod tests {
             "p_im",
             "im_window_multiplier",
             "im_window_min",
+            "im_class_offset",
         ] {
             assert!(!canon.contains(key), "{key} in {canon}");
         }
         let explicit = Config::from_json(
             r#"{"search_seed":{"count_fragments_once":false},
                 "rt_im_train":{"im_min_anchors_per_charge":50,"p_im":0.95,
-                "im_window_multiplier":1.3,"im_window_min":0.005}}"#,
+                "im_window_multiplier":1.3,"im_window_min":0.005,"im_class_offset":false}}"#,
         )
         .unwrap();
         // The config hash is the hash of exactly this string.
@@ -10454,6 +10475,10 @@ mod tests {
             (
                 r#"{"rt_im_train":{"im_window_multiplier":1.5}}"#,
                 r#""im_window_multiplier":1.5"#,
+            ),
+            (
+                r#"{"rt_im_train":{"im_class_offset":true}}"#,
+                r#""im_class_offset":true"#,
             ),
             (
                 r#"{"rt_im_train":{"im_window_min":0.01}}"#,

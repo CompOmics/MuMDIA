@@ -1454,6 +1454,48 @@ found 709. Fixed floors of 0.041 and 0.05 on the anchors' window found 604 and 6
 chosen for this pool class. The x1.0 and x1.3 runs ran on different hosts (4:55 against 3:26
 wall), so their times are not compared.
 
+### 7b. Class offsets on the calibrated 1/K0: `im_class_offset` (opt-in)
+
+The per-charge CCS line is fitted on the confident anchors, and its window decides which
+precursors the search can find. A class of precursors that sits off the line by more than the
+window is then nearly absent from the anchors, so the line never moves towards it: the
+calibration cannot see what the window hides. The case the key was written for is a singly
+charged peptide with a C-terminal K or R. Its proton sits on that side chain rather than on the
+N-terminus, and in a non-specific (immunopeptidomics) search, where most singly charged
+precursors have no C-terminal K or R, such precursors can lie above the line of their charge
+by more than the half-window. A tryptic search does not show this: there nearly every precursor
+ends in K or R and the line is fitted on them.
+
+The seed does see these precursors, because the seed search applies no 1/K0 window. With
+`rt_im_train.im_class_offset = true` (`im_from_seed`):
+
+1. The per-charge line is fitted on the anchors as before; the key does not change it.
+2. Every seed PSM up to `im_window_sizing_q` with an observed and a predicted 1/K0, target or
+   decoy (the rows the `seed_decoy_corrected` sizing reads), is put in a class by its charge
+   and by whether its C-terminal residue is K or R (`c_terminal_basic`: the last residue letter
+   outside a modification bracket).
+3. A class takes as offset the decoy-corrected median of observed minus calibrated 1/K0 of its
+   rows (`decoy_corrected_quantile` at 0.5 on the signed residuals, so false targets are
+   counted out as the decoys of the class are distributed). A class with fewer than 20 true
+   hits, targets minus decoys, takes none (`IM_CLASS_MIN_TRUE`). The offset is a quantile of
+   observed residuals, so it stays within what the class's own seed hits show.
+4. The `seed_decoy_corrected` sizing reads the residuals after the offsets, so a class that
+   was off the line no longer widens `w_im` for every precursor. The anchors' own `w_im`,
+   which the sizing never goes below, is still the one fitted without offsets.
+5. Every library row's calibrated 1/K0 (`im_pred_cal`, and `im_lo`/`im_hi` around it) is the
+   line plus the offset of its class. The rows' peptidoforms are decoded once for this and for
+   the composition shift.
+
+`cal.json` gains an `im_class_offset` block (`q_max`, `min_true` and, per class with an
+offset, `charge`, `c_terminal`, `offset`, `seed_targets`, `seed_decoys`); the offsets are also
+logged per class, including the classes that took none. Under `im_window_sizing = anchors`
+only the confident targets carry an observed 1/K0 in the seed, so only they are read. A seed
+without a `peptidoform` column, a run without an ion-mobility calibration and every run
+without 1/K0 are unchanged; with the key off, the default, no output differs.
+
+Not measured through a full search yet; the key is off by default and needs entrapment and a
+second acquisition before anything is claimed for it.
+
 ### DeepLC multitask fine-tune (orchestrator pre-step, default off)
 
 This is not part of `rt_im_train::run`; it runs in the `run` orchestrator between
@@ -1686,6 +1728,7 @@ though the enum variant still exists.
 | `im_window_multiplier` | `1.3` | Multiplier on that percentile and on the decoy-corrected seed estimate (section 7). 1.0 before 2026-10-22. Omitted from the canonical configuration at the default. |
 | `im_window_sizing` | `seed_decoy_corrected` | How `w_im` is sized: from every seed PSM up to `im_window_sizing_q`, decoy-corrected, never below the anchors' value (section 7); `anchors` is the sizing before 2026-10-22. Does nothing without 1/K0. Omitted from the canonical configuration at the default. |
 | `im_window_sizing_q` | `0.1` | Highest seed `spectrum_q` that enters the decoy-corrected sizing. Omitted from the canonical configuration at the default. |
+| `im_class_offset` | `false` | Opt-in: per charge and C-terminal residue class (K/R or other), add the decoy-corrected median seed residual to the calibrated 1/K0 (section 7b). Does nothing without 1/K0. Omitted from the canonical configuration at the default. |
 | `im_window_min` | `0.005` | Lower clamp of `w_im`, in V s cm^-2. Omitted from the canonical configuration at the default. |
 | `window_holdout_frac` | `0.0` | Size `w_rt` from held-out anchor residuals instead of in-sample ones (section 4b). `base_peptide_id % 1000 < round(frac*1000)` selects the holdout; the same rule excludes those peptides from the orchestrated DeepLC fine-tune. Range `[0.0, 0.9]`, `0.0` = off; mutually exclusive with `adaptive_rt_window`. Benchmark-gated. |
 

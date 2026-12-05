@@ -1955,6 +1955,19 @@
       "source_struct": "RtImTrainConfig"
     },
     {
+      "path": "rt_im_train.im_class_offset",
+      "name": "im_class_offset",
+      "section": "rt_im_train",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": false,
+      "default_text": "false",
+      "help": "On spectra with 1/K0: a class offset on the calibrated 1/K0. The per-charge CCS line is fitted on the confident anchors, which a class of precursors that sits off that line can be nearly absent from, because the 1/K0 window that the line centres is what admits them. With the key on, every precursor's calibrated 1/K0 takes the signed residual its class shows in the seed: per charge and C-terminal residue (K or R, or anything else), the decoy-corrected median of observed minus calibrated 1/K0 over the seed PSMs up to `im_window_sizing_q`, targets and decoys, the rows the `seed_decoy_corrected` window sizing already reads. A class with fewer than 20 true hits (targets minus decoys) keeps the line. The window sizing then reads the residuals after the offsets. The case it is for: a singly charged peptide with a C-terminal K or R carries its proton on that side chain, and on a non-specific (immunopeptidomics) search such precursors can sit above the line of the other singly charged precursors by more than the window's half-width (docs/08_rt_im_train.md, \"Class offsets\"). Needs the seed's `peptidoform` column; without it, or without an ion-mobility calibration, nothing changes. Opt-in, default off: no full search has measured it yet. Omitted from the canonical configuration at its default.",
+      "gates": [],
+      "source_struct": "RtImTrainConfig"
+    },
+    {
       "path": "rt_im_train.deeplc_predict_shards",
       "name": "deeplc_predict_shards",
       "section": "rt_im_train",
