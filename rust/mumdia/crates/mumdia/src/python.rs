@@ -648,7 +648,7 @@ pub enum Strictness {
 /// Whether a configured interpreter cannot be there. A path must name a file. A bare
 /// program name (no directory part, such as the `python3` discovery stores for an
 /// interpreter found on PATH) is not a path: the system looks it up when it is started, so
-/// it is asked, by starting it ([`bare_name_starts`]). Every check of an interpreter's
+/// it is asked, by starting it (`bare_name_starts`). Every check of an interpreter's
 /// existence goes through here: testing `python3` as a path looked in the working directory
 /// and refused a run whose interpreter was found on PATH, and counting every bare name as
 /// present let a misspelt one through to the first worker, hours into a run.
