@@ -369,6 +369,7 @@ holds the ion-mobility block below, and the `run_windows` report's stats gain `i
 | `im_window_multiplier` | number | multiplier on that percentile and on the decoy-corrected seed estimate |
 | `im_window_min` | number | lower clamp of `w_im` |
 | `im_window_sizing` | object | under `rt_im_train.im_window_sizing = seed_decoy_corrected` (the default) only: `{mode, q_max, seed_targets, seed_decoys, decoy_corrected_p_im, applied}`, the seed PSMs up to `q_max` that entered the estimate, the decoy-corrected `p_im` residual (null when targets minus decoys were fewer than 100) and whether it widened `w_im` |
+| `im_class_offset` | object | under `rt_im_train.im_class_offset` only (docs/08 section 7b): `{q_max, min_true, classes}`, with one `{charge, c_terminal, offset, seed_targets, seed_decoys}` per charge and C-terminal residue class (`K/R` or `other`) that took an offset on the calibrated 1/K0 |
 | `im_holdout_frac` | number | fraction of anchor base peptides held out (the constant 0.3) |
 | `im_window_floor` | object | second pass of match-between-runs only, on a run whose first pass had a finite `w_im`: `{floor, configured, first_pass_w_im, source}`, the `im_window_min` applied (the larger of the configured value and the first pass's `w_im`) and the first-pass `cal.json` it came from |
 | `im_n_holdout` | integer or null | held-out anchors |
