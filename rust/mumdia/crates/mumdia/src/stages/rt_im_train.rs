@@ -1900,6 +1900,7 @@ fn write_windows(
                     "offset": o.offset,
                     "seed_targets": o.n_targets,
                     "seed_decoys": o.n_decoys,
+                    "anchors": o.n_anchors,
                 })).collect::<Vec<_>>(),
             });
         }
@@ -2060,8 +2061,10 @@ fn im_from_seed(
         None
     };
     if let (Some(c), Some(cterm)) = (fit.as_mut(), s_cterm.as_deref()) {
-        let mut by_class: std::collections::BTreeMap<(i32, bool), (Vec<f64>, Vec<f64>)> =
-            Default::default();
+        // Per class: the signed residuals of its targets and of its decoys, and how many of
+        // its targets are anchors of the line.
+        type ClassRows = (Vec<f64>, Vec<f64>, usize);
+        let mut by_class: std::collections::BTreeMap<(i32, bool), ClassRows> = Default::default();
         for i in 0..seed.nrows {
             if !(s_q[i].is_finite() && s_q[i] <= cfg.im_window_sizing_q) {
                 continue;
@@ -2079,18 +2082,31 @@ fn im_from_seed(
                 e.1.push(r);
             } else {
                 e.0.push(r);
+                // The anchor rule of the loop above.
+                if s_q[i] < cfg.q_train && !im_anchor_q.is_some_and(|cut| s_q[i] > cut) {
+                    e.2 += 1;
+                }
             }
         }
-        // The offset is a quantile of observed residuals, so it stays inside what the class's
-        // own seed hits show; a class too small to trust takes none.
-        for ((z, basic), (mut t, mut d)) in by_class {
+        for ((z, basic), (mut t, mut d, n_anchors)) in by_class {
             let (n_t, n_d) = (t.len(), d.len());
-            let est = decoy_corrected_quantile(&mut t, &mut d, 0.5, IM_CLASS_MIN_TRUE);
+            // A class the line already rests on needs no offset, and moving it would only add
+            // the noise of a second estimate. A class whose seed hits are mostly false gives no
+            // offset worth trusting. Otherwise the offset is a quantile of observed residuals,
+            // so it stays inside what the class's own seed hits show.
+            let covered = n_anchors >= cfg.im_min_anchors_per_charge;
+            let mostly_false = 2 * n_d > n_t;
+            let est = if covered || mostly_false {
+                None
+            } else {
+                decoy_corrected_quantile(&mut t, &mut d, 0.5, IM_CLASS_MIN_TRUE)
+            };
             info!(
                 charge = z,
                 c_terminal_basic = basic,
                 seed_targets = n_t,
                 seed_decoys = n_d,
+                anchors = n_anchors,
                 offset = est,
                 "rt-im-train: 1/K0 class offset (rt_im_train.im_class_offset)"
             );
@@ -2101,6 +2117,7 @@ fn im_from_seed(
                         offset,
                         n_targets: n_t,
                         n_decoys: n_d,
+                        n_anchors,
                     },
                 );
             }
@@ -2194,7 +2211,9 @@ fn im_from_seed(
 const SEED_SIZING_MIN_TRUE: usize = 100;
 
 /// Fewest true hits (targets minus decoys) of a (charge, C-terminus class) for its 1/K0 offset
-/// (`rt_im_train.im_class_offset`); a class with fewer keeps the per-charge line.
+/// (`rt_im_train.im_class_offset`); a class with fewer keeps the per-charge line. So does a
+/// class with `im_min_anchors_per_charge` anchors or more, and one with more than half as many
+/// decoys as targets.
 const IM_CLASS_MIN_TRUE: usize = 20;
 
 /// The 1/K0 offset of one (charge, C-terminus class) under `rt_im_train.im_class_offset`: the
@@ -2205,6 +2224,9 @@ struct ImClassOffset {
     offset: f64,
     n_targets: usize,
     n_decoys: usize,
+    /// The class's anchors of the per-charge line: fewer than `im_min_anchors_per_charge`,
+    /// or the class would have taken no offset.
+    n_anchors: usize,
 }
 
 /// The decoy-corrected sizing of `rt_im_train.im_window_sizing = "seed_decoy_corrected"`,
@@ -2744,19 +2766,30 @@ mod tests {
     fn im_class_offset_moves_a_class_by_its_seed_residual() {
         use mumdia_core::constants::{ccs_to_im, im_to_ccs};
         // 400 confident anchors without a C-terminal K/R, charge 1 and 2 alternating, 0.004
-        // off the line. At q 0.05, all charge 1: 60 targets with a C-terminal K 0.08 above
-        // the line, 60 other targets 0.01 off it, and 30 decoys spread over +-0.1, half of
-        // them with a C-terminal K.
+        // off the line. At q 0.05, charge 1: 60 targets with a C-terminal K 0.08 above the
+        // line, 60 other targets 0.01 off it, and 30 decoys spread over +-0.1, half of them
+        // with a C-terminal K. And charge 3, which has no anchor: 50 targets 0.05 above the
+        // global line and 30 decoys, so more than half as many decoys as targets.
         let (n_anchor, n_class, n_other, n_decoy) = (400usize, 60usize, 60usize, 30usize);
-        let n = n_anchor + n_class + n_other + n_decoy;
+        let (n_z3, n_z3_decoy) = (50usize, 30usize);
+        let n_main = n_anchor + n_class + n_other + n_decoy;
+        let n = n_main + n_z3 + n_z3_decoy;
         let is_class = |i: usize| (n_anchor..n_anchor + n_class).contains(&i);
-        let is_decoy = |i: usize| i >= n - n_decoy;
+        let is_decoy = |i: usize| (n_main - n_decoy..n_main).contains(&i) || i >= n - n_z3_decoy;
         let z: Vec<i32> = (0..n)
-            .map(|i| if i < n_anchor && i % 2 == 1 { 2 } else { 1 })
+            .map(|i| {
+                if i >= n_main {
+                    3
+                } else if i < n_anchor && i % 2 == 1 {
+                    2
+                } else {
+                    1
+                }
+            })
             .collect();
         let mz: Vec<f64> = (0..n).map(|i| 500.0 + i as f64 * 0.7).collect();
         let pred: Vec<f64> = (0..n).map(|i| 0.9 + i as f64 * 0.0006).collect();
-        let basic = |i: usize| is_class(i) || (is_decoy(i) && i.is_multiple_of(2));
+        let basic = |i: usize| is_class(i) || (i < n_main && is_decoy(i) && i.is_multiple_of(2));
         let pform: Vec<String> = (0..n)
             .map(|i| if basic(i) { "PEPTIDEK" } else { "PEPTIDEL" }.to_string())
             .collect();
@@ -2774,10 +2807,12 @@ mod tests {
                 sign * 0.004
             } else if is_class(i) {
                 0.08 + sign * 0.004
-            } else if !is_decoy(i) {
-                sign * 0.01
-            } else {
+            } else if is_decoy(i) {
                 ((i * 37) % 201) as f64 / 1000.0 - 0.1
+            } else if i >= n_main {
+                0.05 + sign * 0.004
+            } else {
+                sign * 0.01
             }
         };
         let irt: Vec<f32> = (0..n).map(|i| i as f32 * 0.1).collect();
@@ -2878,39 +2913,53 @@ mod tests {
                 .find(|e| e["charge"] == z && e["c_terminal"] == c)
                 .cloned()
         };
-        // Charge 1 with a C-terminal K/R: 60 targets and 15 decoys, the offset the true hits'.
+        // Charge 1 with a C-terminal K/R: 60 targets and 15 decoys, no anchor, the offset the
+        // true hits'.
         let kr = class(1, "K/R").expect("the class has 45 true hits");
         assert_eq!(
-            (kr["seed_targets"].as_u64(), kr["seed_decoys"].as_u64()),
-            (Some(60), Some(15))
+            (
+                kr["seed_targets"].as_u64(),
+                kr["seed_decoys"].as_u64(),
+                kr["anchors"].as_u64()
+            ),
+            (Some(60), Some(15), Some(0))
         );
         let o = kr["offset"].as_f64().unwrap();
         assert!((o - 0.08).abs() < 0.006, "{o}");
-        // The other classes sit on the line: an offset within the anchors' jitter.
-        for (z, c) in [(1, "other"), (2, "other")] {
-            let e = class(z, c).unwrap_or_else(|| panic!("{z} {c}"));
-            assert!(e["offset"].as_f64().unwrap().abs() <= 0.0045, "{e}");
-        }
-        // Charge 2 has no row with a C-terminal K/R, so no such class.
-        assert!(class(2, "K/R").is_none());
-        // Every row of the class moves by its offset, and no other row by more than its own
-        // class's small one; the window follows the centre.
+        // The classes the line rests on (200 anchors each) take none, charge 2 has no row
+        // with a C-terminal K/R, and charge 3's seed hits are mostly false.
+        assert_eq!(block["classes"].as_array().unwrap().len(), 1, "{block}");
+        // Every row of the class moves by its offset and no other row moves; the window
+        // follows the centre.
         let w_on = fixed["w_im"].as_f64().unwrap();
         for i in 0..n {
             let (a, b) = (plain_im[i].unwrap(), fixed_im[i].unwrap());
             if basic(i) {
                 assert!((b - a - o).abs() < 1e-12, "row {i}: {a} {b}");
             } else {
-                assert!((b - a).abs() <= 0.0045, "row {i}: {a} {b}");
+                assert_eq!(a.to_bits(), b.to_bits(), "row {i}");
             }
             assert!((b - fixed_lo[i].unwrap() - w_on).abs() < 1e-12, "row {i}");
         }
+        // With the anchor bar above the 200 anchors of the charge-1 "other" class, that class
+        // is no longer covered and takes its own small offset.
+        let bar = RtImTrainConfig {
+            im_min_anchors_per_charge: 300,
+            ..on_cfg.clone()
+        };
+        let (uncovered, _, _) = run("bar", &bar);
+        let e = uncovered["im_class_offset"]["classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["charge"] == 1 && e["c_terminal"] == "other")
+            .cloned()
+            .expect("200 anchors are below a bar of 300");
+        assert_eq!(e["anchors"], 200);
+        assert!(e["offset"].as_f64().unwrap().abs() <= 0.0105, "{e}");
         // Sized on the residuals after the offsets: the class no longer sets the window.
         assert_eq!(fixed["w_im_sizing"], "seed_decoy_corrected");
-        assert!(
-            w_on < 0.5 * plain["w_im"].as_f64().unwrap(),
-            "{w_on} {plain}"
-        );
+        assert!(w_on < plain["w_im"].as_f64().unwrap(), "{w_on} {plain}");
 
         // A seed without the peptidoform column: the key changes nothing but the empty block.
         let t = TableFile::open(&seed).unwrap();

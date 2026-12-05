@@ -1476,9 +1476,14 @@ The seed does see these precursors, because the seed search applies no 1/K0 wind
    outside a modification bracket).
 3. A class takes as offset the decoy-corrected median of observed minus calibrated 1/K0 of its
    rows (`decoy_corrected_quantile` at 0.5 on the signed residuals, so false targets are
-   counted out as the decoys of the class are distributed). A class with fewer than 20 true
-   hits, targets minus decoys, takes none (`IM_CLASS_MIN_TRUE`). The offset is a quantile of
-   observed residuals, so it stays within what the class's own seed hits show.
+   counted out as the decoys of the class are distributed). The offset is a quantile of
+   observed residuals, so it stays within what the class's own seed hits show. Three kinds of
+   class take none and keep the line:
+   - a class the line already rests on, with `im_min_anchors_per_charge` anchors or more: a
+     second estimate of what the fit already saw would only add its noise. This is what makes
+     the key do nothing for the classes that carry a tryptic search;
+   - a class with fewer than 20 true hits, targets minus decoys (`IM_CLASS_MIN_TRUE`);
+   - a class whose seed hits are mostly false, with more than half as many decoys as targets.
 4. The `seed_decoy_corrected` sizing reads the residuals after the offsets, so a class that
    was off the line no longer widens `w_im` for every precursor. The anchors' own `w_im`,
    which the sizing never goes below, is still the one fitted without offsets.
@@ -1487,8 +1492,8 @@ The seed does see these precursors, because the seed search applies no 1/K0 wind
    the composition shift.
 
 `cal.json` gains an `im_class_offset` block (`q_max`, `min_true` and, per class with an
-offset, `charge`, `c_terminal`, `offset`, `seed_targets`, `seed_decoys`); the offsets are also
-logged per class, including the classes that took none. Under `im_window_sizing = anchors`
+offset, `charge`, `c_terminal`, `offset`, `seed_targets`, `seed_decoys`, `anchors`); every
+class is also logged with its counts, including the classes that took none. Under `im_window_sizing = anchors`
 only the confident targets carry an observed 1/K0 in the seed, so only they are read. A seed
 without a `peptidoform` column, a run without an ion-mobility calibration and every run
 without 1/K0 are unchanged; with the key off, the default, no output differs.
