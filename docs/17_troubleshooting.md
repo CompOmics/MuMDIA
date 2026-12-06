@@ -67,7 +67,7 @@ incremental build artifacts mid-compile, which surfaces as intermittent
 `STATUS_ACCESS_VIOLATION` or `STATUS_ILLEGAL_INSTRUCTION` compiler crashes rather
 than a clean error. The fix is to keep the build target dir off any cloud-synced
 tree. On this machine `rust/mumdia/.cargo/config.toml` sets `build.target-dir` to
-`C:/Users/robbi/mumdia_build`; that file is machine-specific and gitignored, and
+`C:/Users/<user>/mumdia_build`; that file is machine-specific and gitignored, and
 the committed `rust/mumdia/.cargo/config.toml.example` documents the same fix plus
 the `CARGO_TARGET_DIR` env-var alternative. A fresh clone with no local
 `config.toml` builds into `./target` and works anywhere off a synced folder. Do
@@ -299,7 +299,7 @@ The right cap is acquisition-specific, and `300` is aggressive on anything but
 the chimeric AIF benchmark run it was originally tuned on. On one 50-window
 Orbitrap DIA run, `--top-peaks-ms2 300` discarded 78.6% of all MS2 peaks and
 truncated 85.5% of spectra, because even the 25th-percentile spectrum holds 572
-peaks. On the AIF run only 47.8% of spectra saturate the same cap.
+peaks. On the AIF run only 4.7% of spectra exceed the same cap.
 
 End-to-end on that 50-window file, with only this flag changed:
 

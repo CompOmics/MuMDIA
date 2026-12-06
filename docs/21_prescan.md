@@ -41,10 +41,34 @@ out of agreement with the configured anchors.
 ## What it is not
 
 The screen cannot separate a true modified peptide from its decoy, and no tuning will make it.
-`anchored_tris` (`prescan.rs:145-161`) emits every trimer in both orientations, and a reverse
+`Alphabet::anchored_tris` emits every trimer in both orientations, and a reverse
 decoy preserves both composition and precursor m/z, so a decoy's anchored tag set is identical to
 its target's. A decoy therefore survives exactly when its target does. Measured target:decoy
-survival ratio is 1.0000 (2,453,365 / 2,453,365 on a 54.8M-row library).
+survival ratio is 1.0000 (2,453,365 / 2,453,365 on a 54.8M-row library, before the two rules
+below; it has not been measured again with them).
+
+Two rules make that identity hold for the reverse decoys the engine builds, which keep the
+C-terminal residue and reverse the rest (`digest::make_decoy`, `scripts/make_reverse_decoys.py`):
+
+- **No trimer includes the last residue.** A tag is a mass difference between consecutive b or y
+  ions, and those span residues `1..=L-2` only: the first residue would need a b0 or the intact
+  precursor, the last a y0. A trimer through the last residue is never observed for a real
+  peptide, and the decoy keeps that residue while the rest reverses, so with it left out the
+  decoy's trimers are its target's read backwards. With it in, an anchor three from the end had
+  one trimer more than its decoy's.
+- **A candidate anchored on its first, its last or its last-but-one residue is kept unscreened**
+  (`Alphabet::terminal_anchor`; counted as `terminal_anchor_unscreened` in the report). A
+  modification on the first residue has one anchored trimer and it runs through that residue, so
+  no spectrum could confirm it and the candidate was pruned whatever the run held; the same for
+  the last residue. The first residue of a target is the last-but-one of its decoy, so the three
+  positions are exempted together: screening the target on one trimer and its decoy on two is a
+  label-dependent screen whenever a modification prefers one terminus. This is not applied under
+  `anchor_all`, where every candidate has interior trimers.
+
+The exemption costs pruning: such candidates are a quarter of the single-anchor modforms of a
+twelve-residue peptide. Both rules assume decoys reversed with the C-terminal residue kept; a
+library whose decoys are built another way is screened on equal trimer counts on average but not
+on identical sets, and `target_decoy_ratio` is the check.
 
 That property is the reason the stage is safe rather than a reason to distrust it: because the
 screen is blind to label, target/decoy exchangeability is untouched and downstream q-values remain
@@ -72,7 +96,8 @@ the screen has become label-dependent and the modification's null is gone.
    find chained charge-1 residue-mass deltas: peak pairs separated by one residue mass within
    `tol_da`, chained three deep. The resulting trimers are stored per
    `(window_id, floor(rt / rt_bin_s))`. Parallel over spectra.
-2. **Candidate screen.** Tokenise each peptidoform into alphabet indices, take the trimers that
+2. **Candidate screen.** Tokenise each peptidoform into alphabet indices; a candidate anchored
+   on a terminal position is kept as it is ("What it is not"). For the others, take the trimers that
    cover an anchored (modified) position in both orientations, and keep the candidate if any of
    them appears in an index cell whose window contains the precursor m/z and whose RT bin overlaps
    `[rt_lo - rt_slack_s, rt_hi + rt_slack_s]`. Parallel over candidates. A candidate's
@@ -165,7 +190,8 @@ cannot silently mismatch RT bounds.
 
 `prescan_survivors.parquet`: `candidate_id` u32, `label` str, sorted by candidate id so the
 artifact is independent of thread count. The sibling `report.json` records `screened`,
-`survivors`, `targets`, `decoys`, `target_decoy_ratio` and `index_cells`; check
+`survivors`, `targets`, `decoys`, `target_decoy_ratio`, `index_cells` and
+`terminal_anchor_unscreened`; check
 `target_decoy_ratio` on every run, since a value away from 1.0 means the screen has stopped being
 label-blind.
 

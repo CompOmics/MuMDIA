@@ -346,8 +346,13 @@ pub fn plan(
         })
         .collect();
     let mut bytes_removed: u64 = files.iter().map(|f| f.bytes).sum();
-    // What the run already removed while it ran ([`remove_early`]).
-    for (f, f_freed) in take_early(out_dir) {
+    // What the run already removed while it ran ([`remove_early`]). Read, not taken: the
+    // list is emptied by [`remove`], so planning twice names these files both times. An
+    // early removal does not know the file's hash; the manifest's records do.
+    for (mut f, f_freed) in early_under(out_dir, false) {
+        if f.content_hash.is_none() {
+            f.content_hash = hashes.get(&f.path).cloned();
+        }
         bytes_removed += f.bytes;
         freed += f_freed;
         files.push(f);
@@ -371,24 +376,38 @@ fn absolute(p: &Path) -> PathBuf {
     std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// The early removals under `out_dir`, with their paths made relative to it.
-fn take_early(out_dir: &Path) -> Vec<(RemovedFile, u64)> {
+/// The early removals under `out_dir`, with their paths made relative to it. With `take`
+/// they also leave the process-wide list.
+fn early_under(out_dir: &Path, take: bool) -> Vec<(RemovedFile, u64)> {
     let base = absolute(out_dir);
     let mut g = EARLY.lock().unwrap_or_else(|e| e.into_inner());
-    let (mine, rest): (Vec<_>, Vec<_>) = g.drain(..).partition(|(p, _, _)| p.starts_with(&base));
-    *g = rest;
-    mine.into_iter()
-        .map(|(p, mut f, freed)| {
+    let mine = g
+        .iter()
+        .filter(|(p, _, _)| p.starts_with(&base))
+        .map(|(p, f, freed)| {
+            let mut f = f.clone();
             f.path = p
                 .strip_prefix(&base)
-                .expect("partitioned on it")
+                .expect("filtered on it")
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
-            (f, freed)
+            (f, *freed)
         })
-        .collect()
+        .collect();
+    if take {
+        g.retain(|(p, _, _)| !p.starts_with(&base));
+    }
+    mine
+}
+
+/// Forget the early removals recorded under `out_dir`. Called when a run into `out_dir`
+/// starts: the list is process-wide, and a run that failed before its end (or ran under
+/// `output.retain = all`) never reached [`remove`], so without this the next run into the
+/// same directory in this process reported that run's removals as its own.
+pub fn begin(out_dir: &Path) {
+    early_under(out_dir, true);
 }
 
 /// Remove `path` now, during the run, because the tier will not keep it and nothing later
@@ -446,6 +465,9 @@ pub fn remove_early_in(dir: &str, class: Class, why: &str, remove: impl Fn(&str)
 /// Remove the files of `r` from `out_dir`, then the directories that left empty. A file
 /// already gone is not an error.
 pub fn remove(out_dir: &Path, r: &Retention) -> Result<()> {
+    // The early removals are in `r` now ([`plan`] read them); this is where they leave the
+    // list, once, however often the plan was made.
+    early_under(out_dir, true);
     let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
     for f in &r.removed {
         let p = out_dir.join(&f.path);
@@ -570,6 +592,53 @@ mod tests {
             classify("spectra/spectra_ms1.parquet", &single),
             Class::Viewer
         );
+    }
+
+    #[test]
+    fn early_removals_survive_a_second_plan_carry_their_hash_and_leave_with_the_removal() {
+        let dir = std::env::temp_dir().join(format!("mumdia_retain_early_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("r0")).unwrap();
+        let early = dir.join("r0").join("psms_extracted.parquet");
+        std::fs::write(&early, vec![b'x'; 9]).unwrap();
+        std::fs::write(dir.join("r0").join("scored.parquet"), b"kept").unwrap();
+        let l = Layout {
+            experiment: true,
+            runs: ["r0".to_string()].into(),
+            second_pass: false,
+        };
+        let early_s = early.to_string_lossy().into_owned();
+        let hashes = hashes_by_rel(&dir.to_string_lossy(), [(early_s.as_str(), "abc")]);
+        // A run that failed left a removal recorded; the next run into the directory starts
+        // without it.
+        remove_early(&early_s, Class::Intermediate, "test");
+        begin(&dir);
+        assert!(plan(&dir, Retain::Results, &l, &hashes)
+            .unwrap()
+            .unwrap()
+            .removed
+            .is_empty());
+        // This run's own early removal is in every plan, with the manifest's hash.
+        std::fs::write(&early, vec![b'x'; 9]).unwrap();
+        remove_early(&early_s, Class::Intermediate, "test");
+        let first = plan(&dir, Retain::Results, &l, &hashes).unwrap().unwrap();
+        let second = plan(&dir, Retain::Results, &l, &hashes).unwrap().unwrap();
+        assert_eq!(
+            first, second,
+            "planning must not consume the early removals"
+        );
+        assert_eq!(first.removed.len(), 1);
+        assert_eq!(first.removed[0].path, "r0/psms_extracted.parquet");
+        assert_eq!(first.removed[0].content_hash.as_deref(), Some("abc"));
+        assert_eq!(first.bytes_removed, 9);
+        // The removal takes them off the list.
+        remove(&dir, &first).unwrap();
+        assert!(plan(&dir, Retain::Results, &l, &hashes)
+            .unwrap()
+            .unwrap()
+            .removed
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

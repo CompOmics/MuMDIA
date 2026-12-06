@@ -22,7 +22,7 @@ Two facts frame the whole plan:
 ## 0. Measured status (2026-09-04)
 
 Section 1 below is the code-derived model the plan was written from. This section is what
-was then measured, on doxy (128 cores, 755 GB) with 32 threads, one HYE file
+was then measured, on server A (128 cores, 755 GB) with 32 threads, one HYE file
 (`LFQ_Orbitrap_AIF_Condition_B_Sample_Alpha_01.mzML`), the imported HYE library, a
 pre-fine-tuned precursor table (`rt_im_train.finetune_deeplc = false`, so the RT model is
 identical across arms), Extended features, `compete.group_by = peptidoform_charge` and

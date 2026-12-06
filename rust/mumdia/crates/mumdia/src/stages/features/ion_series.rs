@@ -12,6 +12,7 @@
 //! Every value is finite: divisions are denominator-guarded, empty reductions
 //! yield 0.0, and any non-finite intermediate is coerced to 0.0.
 use super::Evidence;
+use crate::stats::fin;
 use crate::stats::{cosine, pearson, pearson_vs, spectral_angle, Centered};
 use mumdia_core::constants::PROTON;
 
@@ -53,16 +54,6 @@ pub const NAMES: &[&str] = &[
 ];
 
 const EPS: f64 = 1e-9;
-
-/// Coerce any non-finite value (NaN/Inf) to 0.0.
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 #[inline]
 fn matched(e: &Evidence, i: usize) -> bool {

@@ -513,7 +513,10 @@ sees one (`deeplc._model_ops.load_model`). With a CUDA build of torch the defaul
 1.2e-3 from the CPU's, so not bit-identical); with a CPU build of torch, which the desktop
 application's managed environment carries, everything runs on the CPU.
 The log line `prediction device=` and `shards.device` in `<lib_out>.summary.json` record
-which it was.
+which it was. For CPU predictions with a CUDA build of torch, start the engine (and so the
+worker) with `CUDA_VISIBLE_DEVICES=-1`: the variable has to be set before torch is
+imported, which the worker does before it reads its arguments, and the shard plan then
+follows the CPU as well. The worker says so when `--device cpu` meets a visible GPU.
 
 **Sharded prediction** (`rt_im_train.deeplc_predict_shards`, `--shards K`). The
 whole-library prediction of `deeplc_finetune.py` can run in `K` child processes of the
@@ -598,7 +601,7 @@ on a miss once the file is written and on a hit (`evaluate_sharded`, `shard_main
 `"mode": "evaluate"`): each child reads its slice of the file and writes its values, which
 are bit-identical to one process because a row's value depends on that row alone and every
 slice starts on a chunk boundary. In one process that evaluation was numpy on one BLAS thread
-and most of a hit: 34 s on 2.9M sequences, 79 s on 4.9M. Measured on doxy (128 threads,
+and most of a hit: 34 s on 2.9M sequences, 79 s on 4.9M. Measured on server A (128 threads,
 DeepLC 4.5.0, whole runs):
 
 | run | no cache | miss, one process | miss, sharded | hit, sharded |
@@ -644,7 +647,7 @@ because on many ARM64 systems `core_id` restarts in each cluster), and every phy
 nothing is capped. The cap is a ceiling, never a target: a request at or below it is
 taken as given. The engine asks for every logical CPU unless `--threads` says otherwise,
 so on an SMT host run without `--threads` the cap binds by default (128 to 64 threads on
-doxy, 32 to 24 on the i9 desktop), and the default output there changes the way any change
+server A, 32 to 24 on the i9 desktop), and the default output there changes the way any change
 of `--threads` changes it (below). Two changes do not depend on the cap.
 `deeplc_worker.py` took torch's own default before (the physical cores on an MKL build),
 so it now also follows an explicit `--threads` below that. And the prediction after a
@@ -655,7 +658,7 @@ predicting on 24 threads instead of 8 moved 36 rows in the last bit (at most 6.1
 inside the fine-tune's own draw variance. `DEEPLC_FT_THREADS` now bounds training only,
 and `--threads` or
 `MUMDIA_DEEPLC_THREAD_CAP` bounds the prediction. Measured on
-doxy (64 cores, 128 CPUs), the multi-head step took 10:41 at 96 threads and 18:09 at
+server A (64 cores, 128 CPUs), the multi-head step took 10:41 at 96 threads and 18:09 at
 128, because every OpenMP-parallel op waits for its slowest thread.
 `MUMDIA_DEEPLC_THREAD_CAP=N` sets the cap explicitly, and `0` disables it. The
 fine-tune worker prints the resolved numbers and records them under `torch_threads` in
@@ -740,6 +743,14 @@ none). `MUMDIA_NN_SEED`, `MUMDIA_NN_THREADS` (set from `--threads`) and
   full read needs (`nn_rescore_worker.py:292-298`). The streaming backend is what
   makes an experiment-wide multi-run rescore tractable: the full matrix never
   lives in RAM.
+  When the description says `in_place` (the engine writes `true` unless
+  `MUMDIA_KEEP_HANDOFF` keeps the files) and the matrix would otherwise go to a
+  `<output>.feat.mm` (the streaming backend, or parallel training), the worker maps the
+  `.npy` for writing instead, packs the selected columns towards its start group by group
+  (`fill_raw_in_place`) and standardises it there: no second file of the matrix's size and
+  one full write pass less, with the same moments and score bytes
+  (`test_an_in_place_raw_handoff_scores_as_the_copied_one`). The file is then no longer the
+  engine's matrix, which is why a kept handoff is copied as before.
   The raw handoff (`rescore.handoff = raw`, the default since 2026-09-28) is read by
   `read_raw_handoff`:
   the `.raw.json` description must carry format `mumdia-raw-f32` and version 1 or the
@@ -1094,7 +1105,8 @@ model as `mokapot-<MUMDIA_RESCORE_MODEL or logreg>`.
   359 GB per immunopeptidomics pool for the handoff alone. They are now removed once
   the worker's scores have passed `align_sidecar_scores`, and the entrapment worker's
   files as well; a handoff or fold-keys write that fails removes what it wrote. A
-  failed worker still leaves its input behind for a rerun; `MUMDIA_KEEP_HANDOFF=1`
+  failed worker still leaves its input behind for a rerun, unless it could not be
+  started at all, in which case nothing would read the files; `MUMDIA_KEEP_HANDOFF=1`
   keeps the files on success too. Before a byte is written, the engine asks for the
   free space of that directory (`storage::free_space`, the engine's one free-space
   function, which also answers for a `\\server\share` path; it used to ask the sidecar

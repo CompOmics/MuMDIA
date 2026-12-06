@@ -267,16 +267,20 @@ fn is_leftover(name: &str) -> bool {
 }
 
 /// A name beside `entry` that no other run picks, for a temporary directory derived from it
-/// ([`is_leftover`]): `<entry>.<what>-<process id>-<time in nanoseconds>`.
+/// ([`is_leftover`]): `<entry>.<what>-<process id>-<time in nanoseconds>-<n>`, `n` a
+/// counter of this process. The clock alone does not separate two calls of one process:
+/// it ticks in steps of up to 15.6 ms on Windows.
 pub(crate) fn unique_sibling(entry: &Path, what: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     entry.with_file_name(format!(
-        "{}.{what}-{}-{}",
+        "{}.{what}-{}-{}-{}",
         entry.file_name().unwrap_or_default().to_string_lossy(),
         std::process::id(),
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ))
 }
 

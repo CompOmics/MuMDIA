@@ -120,22 +120,37 @@ impl FeatureMatrix {
 fn fit_standardizer(x: &FeatureMatrix, idx: &[u32]) -> (Vec<f64>, Vec<f64>) {
     let d = x.n_features();
     let n = idx.len().max(1) as f64;
+    // Parallel over column bands; every column is still one left-fold over `idx` in order,
+    // so both vectors are bit-identical to the serial row loop.
     let mut mean = vec![0.0; d];
-    for &i in idx {
-        for (m, v) in mean.iter_mut().zip(x.row(i as usize)) {
-            *m += *v as f64;
-        }
-    }
+    mean.par_chunks_mut(GRAD_BAND)
+        .enumerate()
+        .for_each(|(b, band)| {
+            let j0 = b * GRAD_BAND;
+            for &i in idx {
+                let row = &x.row(i as usize)[j0..j0 + band.len()];
+                for (m, v) in band.iter_mut().zip(row) {
+                    *m += *v as f64;
+                }
+            }
+        });
     for m in &mut mean {
         *m /= n;
     }
     let mut std = vec![0.0; d];
-    for &i in idx {
-        for ((s, v), m) in std.iter_mut().zip(x.row(i as usize)).zip(&mean) {
-            let dd = *v as f64 - *m;
-            *s += dd * dd;
-        }
-    }
+    std.par_chunks_mut(GRAD_BAND)
+        .zip(mean.par_chunks(GRAD_BAND))
+        .enumerate()
+        .for_each(|(b, (band, mean))| {
+            let j0 = b * GRAD_BAND;
+            for &i in idx {
+                let row = &x.row(i as usize)[j0..j0 + band.len()];
+                for ((s, v), m) in band.iter_mut().zip(row).zip(mean) {
+                    let dd = *v as f64 - *m;
+                    *s += dd * dd;
+                }
+            }
+        });
     for s in &mut std {
         *s = (*s / n).sqrt();
         if *s < 1e-9 {
@@ -553,7 +568,10 @@ pub fn percolator_lite(inp: RescoreInput) -> Vec<f64> {
             if n_pos < 10 {
                 let mut order: Vec<u32> = (0..train_idx.len() as u32).collect();
                 order.sort_by(|&a, &b| {
-                    train_scores[b as usize].total_cmp(&train_scores[a as usize])
+                    crate::stats::cmp_desc_nan_last_f64(
+                        train_scores[a as usize],
+                        train_scores[b as usize],
+                    )
                 });
                 let take = (train_idx.len() / 2).max(1);
                 rows.clear();
@@ -619,7 +637,8 @@ pub struct PrefilterInput<'a> {
 /// refitted `num_iter` times on its own scores, and each PSM is scored only by the model of
 /// the fold it is held out of. No PSM's score depends on its own label, which is what keeps
 /// a cut on it label-blind for the PSMs it scores. `None` when a fold found fewer than 10
-/// targets to fit on even at a q of 0.1, so there is no model to cut by.
+/// targets to fit on even at a q of 0.1, or when every PSM is in one fold and none is left
+/// outside it to fit on, so there is no model to cut by.
 pub fn prefilter_scores(inp: PrefilterInput) -> Option<Vec<f64>> {
     let n = inp.features.rows();
     if n == 0 {
@@ -632,6 +651,9 @@ pub fn prefilter_scores(inp: PrefilterInput) -> Option<Vec<f64>> {
     assert_eq!(inp.fold_key.len(), n, "prefilter_scores: fold keys");
     assert_eq!(inp.is_decoy.len(), n, "prefilter_scores: decoy labels");
     assert_eq!(inp.init_score.len(), n, "prefilter_scores: initial scores");
+    if let Some(alt) = inp.fallback_init {
+        assert_eq!(alt.len(), n, "prefilter_scores: fallback scores");
+    }
     let folds = inp.folds.max(2);
     let fold_of = fold_assignment(inp.fold_key, folds);
     let mut out = vec![f64::NEG_INFINITY; n];
@@ -643,7 +665,10 @@ pub fn prefilter_scores(inp: PrefilterInput) -> Option<Vec<f64>> {
             .map(|(i, _)| i as u32)
             .collect();
         if outside.is_empty() {
-            continue;
+            // Every PSM is in this fold (one fold key in the whole pool), so nothing can
+            // score it out of fold. Skipping the fold left its rows at -inf, and the cut
+            // then read "no model" as "the weakest PSMs".
+            return None;
         }
         let stride = outside.len().div_ceil(inp.max_train_rows.max(1)).max(1);
         let train_idx: Vec<u32> = outside.iter().copied().step_by(stride).collect();
@@ -831,9 +856,7 @@ fn best_single_column<'a>(
 fn prefilter_order(scores: &[f64]) -> Vec<u32> {
     let mut order: Vec<u32> = (0..scores.len() as u32).collect();
     order.par_sort_unstable_by(|&a, &b| {
-        scores[b as usize]
-            .total_cmp(&scores[a as usize])
-            .then(a.cmp(&b))
+        crate::stats::cmp_desc_nan_last_f64(scores[a as usize], scores[b as usize]).then(a.cmp(&b))
     });
     order
 }
@@ -868,7 +891,77 @@ pub fn prefilter_decoy_cut_mask(scores: &[f64], is_decoy: &[bool], keep_decoys: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pool_in_one_fold_has_no_prefilter_model() {
+        // Every PSM shares one fold key, so every PSM is in one fold and no row lies
+        // outside it. The fold was skipped and its rows left at -inf, which the cut read
+        // as the weakest scores; now there is no model, and the caller keeps every PSM.
+        let n = 400usize;
+        let mut m = FeatureMatrix::with_capacity(n, 1);
+        for i in 0..n {
+            m.push_row(&[if i % 2 == 0 { 3.0 } else { 0.5 }]);
+        }
+        let m = m.finish().unwrap();
+        let is_decoy: Vec<bool> = (0..n).map(|i| i % 2 == 1).collect();
+        let init: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 9.0 } else { 1.0 }).collect();
+        let input = |fold_key: &[u32]| {
+            prefilter_scores(PrefilterInput {
+                features: &m,
+                is_decoy: &is_decoy,
+                fold_key,
+                init_score: &init,
+                fallback_init: None,
+                folds: 3,
+                max_train_rows: 400_000,
+                num_iter: 3,
+                train_fdr: 0.01,
+            })
+        };
+        assert!(input(&vec![7u32; n]).is_none());
+        // With a fold key per pair the same pool is scored, every score a number.
+        let keys: Vec<u32> = (0..n as u32).map(|i| i / 2).collect();
+        let scores = input(&keys).expect("a model for every fold");
+        assert!(scores.iter().all(|s| s.is_finite()));
+    }
     use crate::fdr::target_decoy_q;
+
+    /// The banded parallel standardizer is the serial row loop bit for bit, on a width
+    /// that is not a multiple of the band and a row subset out of order.
+    #[test]
+    fn banded_standardizer_matches_the_serial_row_loop() {
+        let (n, d) = (257usize, 37usize);
+        let mut m = FeatureMatrix::with_capacity(n, d);
+        let mut x = 7u64;
+        for _ in 0..n * d {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            m.push(((x >> 11) as f64) / ((1u64 << 53) as f64) * 1e3 - 500.0);
+        }
+        let m = m.finish().unwrap();
+        let idx: Vec<u32> = (0..n as u32).rev().filter(|i| i % 3 != 0).collect();
+        let nn = idx.len() as f64;
+        let mut mean = vec![0.0f64; d];
+        for &i in &idx {
+            for (a, v) in mean.iter_mut().zip(m.row(i as usize)) {
+                *a += *v as f64;
+            }
+        }
+        mean.iter_mut().for_each(|a| *a /= nn);
+        let mut std = vec![0.0f64; d];
+        for &i in &idx {
+            for ((s, v), a) in std.iter_mut().zip(m.row(i as usize)).zip(&mean) {
+                let dd = *v as f64 - *a;
+                *s += dd * dd;
+            }
+        }
+        std.iter_mut().for_each(|s| *s = (*s / nn).sqrt());
+        let (gm, gs) = fit_standardizer(&m, &idx);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&gm), bits(&mean));
+        assert_eq!(bits(&gs), bits(&std));
+    }
 
     /// The prefilter scores every PSM out of fold, and on a pool where the targets carry
     /// signal its cut keeps the signal: the cut at half the decoys holds nearly all the
@@ -1318,7 +1411,9 @@ mod tests {
                     }
                     if n_pos < 10 {
                         let mut order: Vec<usize> = (0..train_idx.len()).collect();
-                        order.sort_by(|&a, &b| train_scores[b].total_cmp(&train_scores[a]));
+                        order.sort_by(|&a, &b| {
+                            crate::stats::cmp_desc_nan_last_f64(train_scores[a], train_scores[b])
+                        });
                         let take = (train_idx.len() / 2).max(1);
                         rows.clear();
                         ys.clear();

@@ -86,15 +86,30 @@ fn written() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A bootstrap directory as [`WRITTEN`] holds it: its components joined by `/`, without
+/// repeated or trailing separators. The pass records the directory it wrote to and the final
+/// pass asks by the run's output directory, and `out/` against `out` (or `\` against `/`)
+/// spelled the same directory two ways, so the recalibration was written and never taken.
+/// A key only: never opened as a path.
+fn written_key(dir: &str) -> String {
+    let parts: Vec<&str> = dir.split(['/', '\\']).filter(|c| !c.is_empty()).collect();
+    let root = if dir.starts_with(['/', '\\']) {
+        "/"
+    } else {
+        ""
+    };
+    format!("{root}{}", parts.join("/"))
+}
+
 /// Whether the run in `out` took the bootstrap pass in this process and it wrote a
 /// recalibration: the decision [`recalibration`] is handed.
 pub fn bootstrapped_here(out: &str) -> bool {
-    written().contains(&super::dir(out))
+    written().contains(&written_key(&super::dir(out)))
 }
 
 /// Remove an earlier pass's outputs from `dir`, so they cannot be taken for this one's.
 pub fn remove_stale(dir: &str) {
-    written().remove(dir);
+    written().remove(&written_key(dir));
     let psms = format!("{dir}/{RECAL_PSMS}");
     for f in [
         format!("{dir}/{RECAL_JSON}"),
@@ -210,7 +225,8 @@ fn readable(psms: &str, mass_cal: Option<&str>, cfg: &Config) -> Result<()> {
 }
 
 /// The bootstrap rows [`write()`] keeps: per candidate, its best-scoring scored row with a
-/// finite `q_value <= q_max`, score and `apex_rt`, in ascending candidate order.
+/// finite `q_value <= q_max`, score and `apex_rt` (equal scores by `super::beats`, not by
+/// the table's row order), in ascending candidate order.
 fn select(cid: &[u32], score: &[f64], q: &[f64], apex: &[f64], q_max: f64) -> BTreeMap<u32, usize> {
     let mut best: BTreeMap<u32, usize> = BTreeMap::new();
     for i in 0..cid.len() {
@@ -218,7 +234,7 @@ fn select(cid: &[u32], score: &[f64], q: &[f64], apex: &[f64], q_max: f64) -> BT
             continue;
         }
         match best.get(&cid[i]) {
-            Some(&j) if score[j] >= score[i] => {}
+            Some(&j) if !super::beats((score[i], q[i], apex[i]), (score[j], q[j], apex[j])) => {}
             _ => {
                 best.insert(cid[i], i);
             }
@@ -398,6 +414,8 @@ impl ScanIndex {
     /// window has 1/K0 bounds, whose 1/K0 range holds `im`, the one nearest `apex_rt`, the
     /// lower `scan_index` on a tie. A PSM without `im` matches no window with 1/K0 bounds:
     /// on diaPASEF slots that share an m/z range, the nearest scan could be another slot's.
+    /// A scan without a retention time is never the apex: its distance is not a number, and
+    /// no later scan compares below it.
     fn apex(&self, mz: f64, im: Option<f64>, apex_rt: f64) -> Option<usize> {
         let mut best: Option<(f64, u32, usize)> = None;
         for ((lo, hi, im_lo, im_hi), rows) in &self.groups {
@@ -412,6 +430,9 @@ impl ScanIndex {
             }
             let k = rows.partition_point(|&r| self.rt[r] < apex_rt);
             for &r in rows[k.saturating_sub(1)..(k + 1).min(rows.len())].iter() {
+                if !self.rt[r].is_finite() {
+                    continue;
+                }
                 let c = ((self.rt[r] - apex_rt).abs(), self.scan_index[r], r);
                 if best.is_none_or(|b| (c.0, c.1) < (b.0, b.1)) {
                     best = Some(c);
@@ -459,6 +480,19 @@ fn deviations(
     }
 }
 
+/// The window (ppm) the calibrant deviations are collected in: the seed's tolerance `tol`
+/// around the largest offset the bootstrap extraction matched at, at least 50 ppm (the seed's
+/// own floor). The largest offset is the scalar or, when the offset is a curve over m/z, the
+/// extreme of its grid: the scalar is that curve's level, and a fragment where the curve runs
+/// further out was matched outside a window sized by the scalar alone.
+fn collection_ppm(tol: f64, offset: &crate::masscal::MassOffset) -> f64 {
+    let reach = offset
+        .grid_ppm
+        .iter()
+        .fold(offset.scalar_ppm.abs(), |a, g| a.max(g.abs()));
+    50.0_f64.max(tol + reach)
+}
+
 /// Write the bootstrap search's seed-shaped PSMs, the mass calibration fitted on them and
 /// the record [`recalibration`] reads. An error, or fewer ion-mobility anchors than
 /// `min_seed_for_calibration`, writes no record, so the final pass keeps the seed's
@@ -490,11 +524,22 @@ pub fn write(p: &RecalParams) -> Result<RecalSummary> {
         is_target[i] && q[i] <= q_train && e.im.is_some_and(|v| v.is_finite() && v > 0.0)
     };
     let im_anchors = rows.iter().filter(|r| anchor(r)).count();
+    // The threshold is in distinct base peptides, the unit `rt_im_train::plan_anchors` counts
+    // the seed anchors in and `rt_bootstrap` the search anchors: counted in precursors, the
+    // charge states and modforms of a few peptides passed it and rt-im-train then found too
+    // few anchors in the table.
+    let anchor_peptides = rows
+        .iter()
+        .filter(|r| anchor(r))
+        .map(|r| t.base[r.0])
+        .collect::<BTreeSet<u32>>()
+        .len();
     let need = rt.min_seed_for_calibration.max(2);
-    if im_anchors < need {
+    if anchor_peptides < need {
         anyhow::bail!(
-            "the bootstrap search has {im_anchors} targets at q_value <= {q_train} with an \
-             observed 1/K0 (need rt_im_train.min_seed_for_calibration = {need})"
+            "the bootstrap search has {anchor_peptides} target base peptides ({im_anchors} \
+             precursors) at q_value <= {q_train} with an observed 1/K0 (need \
+             rt_im_train.min_seed_for_calibration = {need})"
         );
     }
 
@@ -515,7 +560,7 @@ pub fn write(p: &RecalParams) -> Result<RecalSummary> {
         Some(&crate::masscal::json_path(p.seed)),
         p.cfg.search_seed.fragment_tol_ppm,
     )?;
-    let collect_ppm = 50.0_f64.max(tol + offset.scalar_ppm.abs());
+    let collect_ppm = collection_ppm(tol, &offset);
     let (mut devs, mut dev_mz) = (Vec::new(), Vec::new());
     for (i, _, r) in &cal_rows {
         let (Some(f), Ok(k)) = (frags.get(&cid[*i]), scan_rows.binary_search(&(*r as u32))) else {
@@ -604,7 +649,7 @@ pub fn write(p: &RecalParams) -> Result<RecalSummary> {
             "collect_ppm": collect_ppm,
         }),
     )?;
-    written().insert(p.dir.to_string());
+    written().insert(written_key(p.dir));
     info!(
         rows = summary.rows,
         im_anchors,
@@ -663,6 +708,69 @@ mod tests {
         let apex = [1.0, 2.0, 3.0, 4.0, 5.0];
         let best = select(&cid, &score, &q, &apex, 0.1);
         assert_eq!(best.into_iter().collect::<Vec<_>>(), vec![(3, 1), (5, 2)]);
+        // Two rows of one candidate at one score: the lower q, then the earlier apex,
+        // whichever the table holds first.
+        let pick = |q: [f64; 2], apex: [f64; 2]| select(&[5, 5], &[3.0, 3.0], &q, &apex, 0.1)[&5];
+        assert_eq!(pick([0.02, 0.01], [1.0, 1.0]), 1);
+        assert_eq!(pick([0.01, 0.02], [1.0, 1.0]), 0);
+        assert_eq!(pick([0.01, 0.01], [9.0, 4.0]), 1);
+        assert_eq!(pick([0.01, 0.01], [4.0, 9.0]), 0);
+    }
+
+    /// A scan without a retention time is never the apex, wherever it sits among the scans
+    /// of its window.
+    #[test]
+    fn a_scan_without_a_retention_time_is_not_the_apex() {
+        let idx = ScanIndex::new(
+            vec![10, 11, 12],
+            vec![f64::NAN, 100.0, 104.0],
+            &[400.0; 3],
+            &[425.0; 3],
+            &[None; 3],
+            &[None; 3],
+        );
+        assert_eq!(idx.apex(410.0, None, 103.0), Some(2));
+        // Past the last timed scan, where the untimed one sorts next to it.
+        assert_eq!(idx.apex(410.0, None, 500.0), Some(2));
+        let none = ScanIndex::new(
+            vec![10],
+            vec![f64::NAN],
+            &[400.0],
+            &[425.0],
+            &[None],
+            &[None],
+        );
+        assert_eq!(none.apex(410.0, None, 100.0), None);
+    }
+
+    /// The collection window follows the largest offset of an m/z-dependent calibration, not
+    /// its scalar level alone, and is never under the seed's 50 ppm floor.
+    #[test]
+    fn the_collection_window_reaches_the_extreme_of_the_offset_curve() {
+        let offset = |scalar_ppm: f64, grid_ppm: &[f64]| crate::masscal::MassOffset {
+            scalar_ppm,
+            grid_mz: (0..grid_ppm.len())
+                .map(|k| 200.0 + 100.0 * k as f64)
+                .collect(),
+            grid_ppm: grid_ppm.to_vec(),
+        };
+        assert_eq!(collection_ppm(20.0, &offset(5.0, &[])), 50.0);
+        assert_eq!(collection_ppm(40.0, &offset(-15.0, &[])), 55.0);
+        assert_eq!(collection_ppm(40.0, &offset(2.0, &[1.0, -30.0, 4.0])), 70.0);
+        assert_eq!(collection_ppm(40.0, &offset(-15.0, &[1.0, 2.0])), 55.0);
+    }
+
+    /// The anchors the threshold counts are base peptides: two precursors of one peptide are
+    /// one anchor, as they are to the rt-im-train that reads the table.
+    #[test]
+    fn the_anchor_threshold_counts_base_peptides() {
+        let x = fixture_with_bases("onepeptide", [40, 10, 30, 10]);
+        let err = write_fixture(&x, &cfg(2)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("1 target base peptides (2 precursors)"),
+            "{err:#}"
+        );
+        assert!(!bootstrapped_here(&x.dir));
     }
 
     #[test]
@@ -702,6 +810,11 @@ mod tests {
     }
 
     fn fixture(tag: &str) -> Fixture {
+        fixture_with_bases(tag, [40, 20, 30, 10])
+    }
+
+    /// [`fixture`] with the scored rows' base peptides (candidates 4, 2, 3, 1).
+    fn fixture_with_bases(tag: &str, bases: [u32; 4]) -> Fixture {
         let dir = tmp(tag);
         let f = |n: &str| format!("{dir}/{n}");
         let frags = |base: f32| -> Vec<f32> { (0..12).map(|k| base + 50.0 * k as f32).collect() };
@@ -755,7 +868,7 @@ mod tests {
                     strs(&["target", "target", "decoy", "target"]),
                 ),
                 Col::Str("protein".into(), strs(&["P"; 4])),
-                Col::U32("base_peptide_id".into(), vec![40, 20, 30, 10]),
+                Col::U32("base_peptide_id".into(), bases.to_vec()),
                 Col::F64("score".into(), vec![1.0, 5.0, 2.0, 6.0]),
                 Col::F64("q_value".into(), vec![0.5, 0.001, 0.05, 0.001]),
                 Col::F64("apex_rt".into(), vec![100.0, 100.4, 100.0, 100.9]),
@@ -909,7 +1022,10 @@ mod tests {
         let x = fixture("fallback");
         // Three anchors needed, two found: nothing is written, nothing is taken.
         let err = write_fixture(&x, &cfg(3)).unwrap_err();
-        assert!(format!("{err:#}").contains("2 targets"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("2 target base peptides"),
+            "{err:#}"
+        );
         assert_eq!(recalibration(&cfg(3), &x.dir, &x.seed, true, true), None);
         // Written, then: not without 1/K0, not with the key off, not for another seed.
         let c = cfg(2);
@@ -939,12 +1055,17 @@ mod tests {
         let c = cfg(2);
         write_fixture(&x, &c).unwrap();
         assert!(bootstrapped_here(&x.dir));
+        // The same directory spelled with a trailing or a doubled separator is the same pass.
+        assert!(bootstrapped_here(&format!("{}/", x.dir)));
+        assert!(bootstrapped_here(&x.dir.replace('/', "//")));
+        assert_eq!(written_key("a//b\\c/"), "a/b/c");
+        assert_eq!(written_key("/a/b/"), "/a/b");
         let here =
             |x: &Fixture| recalibration(&c, &x.dir, &x.seed, true, bootstrapped_here(&x.dir));
         assert!(here(&x).is_some());
         // The same files, as an earlier invocation would have left them: not taken.
         let bdir = super::super::dir(&x.dir);
-        written().remove(&bdir);
+        written().remove(&written_key(&bdir));
         assert!(!bootstrapped_here(&x.dir));
         assert_eq!(here(&x), None);
         // A pass that does not bootstrap clears them.
@@ -1004,7 +1125,10 @@ mod tests {
         // cid 2 has no apex scan, so it is neither an IM anchor nor a calibrant: one anchor
         // is left, short of the two needed.
         let err = write_fixture(&x, &cfg(2)).unwrap_err();
-        assert!(format!("{err:#}").contains("has 1 targets"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("has 1 target base peptides"),
+            "{err:#}"
+        );
     }
 
     #[test]

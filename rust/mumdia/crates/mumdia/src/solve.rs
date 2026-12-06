@@ -28,8 +28,11 @@
 /// the per-move accumulation did, so the values are bit-identical. The precompute is
 /// `O(m n^2)`, i.e. at most the cost of the one move where all `n` columns are passive,
 /// and callers bound `n` by `extract.demix_max_candidates`.
+///
+/// A caller that solves in a loop keeps one scratch and calls [`nnls_with`], so the
+/// buffers are allocated once for the loop instead of once per solve.
 #[derive(Default)]
-struct NnlsScratch {
+pub struct NnlsScratch {
     ata: Vec<f64>,
     atb: Vec<f64>,
     passive: Vec<bool>,
@@ -46,7 +49,7 @@ struct NnlsScratch {
 }
 
 impl NnlsScratch {
-    fn new() -> NnlsScratch {
+    pub fn new() -> NnlsScratch {
         NnlsScratch::default()
     }
 
@@ -61,17 +64,27 @@ impl NnlsScratch {
         fill(&mut self.z, n, 0.0);
         self.pcols.clear();
         // Row-major accumulation in ascending row order: the same terms in the same
-        // order the per-move passive Gram used.
+        // order the per-move passive Gram used. Only the upper triangle is accumulated.
         for i in 0..m {
             let row = &a[i * n..i * n + n];
             let bi = b[i];
             for r in 0..n {
                 let air = row[r];
                 self.atb[r] += air * bi;
-                let g_row = &mut self.ata[r * n..r * n + n];
-                for (c, gc) in g_row.iter_mut().enumerate() {
-                    *gc += air * row[c];
+                // The upper triangle only: `a_ir * a_ic` and `a_ic * a_ir` are the same
+                // product, so the lower triangle is the same sums and is copied below.
+                let g_row = &mut self.ata[r * n + r..r * n + n];
+                for (gc, &rc) in g_row.iter_mut().zip(&row[r..]) {
+                    *gc += air * rc;
                 }
+            }
+        }
+        // The lower triangle is the upper one to the bit: entry `(c, r)` summed
+        // `row[c] * row[r]` over the same rows in the same order, and a floating-point
+        // product does not depend on the order of its factors.
+        for r in 0..n {
+            for c in 0..r {
+                self.ata[r * n + c] = self.ata[c * n + r];
             }
         }
     }
@@ -85,8 +98,8 @@ fn fill<T: Copy>(v: &mut Vec<T>, len: usize, val: T) {
 
 /// Solve `(G + lambda I) z = rhs` for a symmetric positive-definite `G` (row-major
 /// `k x k`) via Cholesky `G = L L^T` plus forward/back substitution. Writes the result
-/// into `out`. Returns `false` only if a non-positive pivot survives the ridge (should
-/// not happen with lambda > 0), in which case `out` is left zeroed.
+/// into `out`. Returns `false` only if a non-positive or NaN pivot survives the ridge
+/// (should not happen with lambda > 0 on finite input), in which case `out` is left zeroed.
 fn cholesky_solve_into(
     g: &[f64],
     k: usize,
@@ -110,7 +123,9 @@ fn cholesky_solve_into(
                 s -= l[i * k + p] * l[j * k + p];
             }
             if i == j {
-                if s <= 0.0 {
+                // A NaN pivot fails too: `s <= 0.0` alone is false for it, and the solve
+                // then returned `true` with a NaN solution.
+                if s.is_nan() || s <= 0.0 {
                     fill(out, k, 0.0);
                     return false;
                 }
@@ -150,7 +165,7 @@ pub fn nnls(a: &[f64], m: usize, n: usize, b: &[f64], lambda: f64, max_iter: usi
 
 /// [`nnls`] on `s`'s buffers. Bit-identical to `nnls` for the same inputs; the scratch
 /// carries no state between calls beyond allocated capacity.
-fn nnls_with(
+pub fn nnls_with(
     s: &mut NnlsScratch,
     a: &[f64],
     m: usize,
@@ -243,6 +258,12 @@ fn nnls_with(
             for r in 0..k {
                 s.z[s.pcols[r]] = s.zp[r];
             }
+            // A passive solution that is not finite (an infinite pivot, from input that is
+            // not finite or overflows) says nothing about the abundances. Both exits below
+            // copied it over `x`; the last finite `x` is returned instead.
+            if s.pcols.iter().any(|&j| !s.z[j].is_finite()) {
+                return x;
+            }
             if s.pcols.iter().all(|&j| s.z[j] > 0.0) {
                 x.copy_from_slice(&s.z);
                 break;
@@ -278,6 +299,72 @@ fn nnls_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mirrored_normal_equations_are_the_full_accumulation_bit_for_bit() {
+        // `prepare` as it stood: every entry of A^T A accumulated on its own.
+        fn full(a: &[f64], m: usize, n: usize) -> Vec<f64> {
+            let mut ata = vec![0.0f64; n * n];
+            for i in 0..m {
+                let row = &a[i * n..i * n + n];
+                for r in 0..n {
+                    let air = row[r];
+                    for c in 0..n {
+                        ata[r * n + c] += air * row[c];
+                    }
+                }
+            }
+            ata
+        }
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut unit = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for (m, n) in [(1, 1), (3, 2), (7, 5), (12, 9), (4, 11)] {
+            // Intensities over many orders of magnitude, signed, with zeros.
+            let a: Vec<f64> = (0..m * n)
+                .map(|k| match k % 5 {
+                    0 => 0.0,
+                    1 => unit() * 1e9,
+                    2 => -unit() * 1e-3,
+                    _ => unit() * 1e4,
+                })
+                .collect();
+            let b: Vec<f64> = (0..m).map(|_| unit() * 1e6).collect();
+            let mut s = NnlsScratch::new();
+            s.prepare(&a, m, n, &b);
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&s.ata), bits(&full(&a, m, n)), "{m} x {n}");
+        }
+    }
+
+    #[test]
+    fn a_non_finite_solve_never_replaces_a_finite_solution() {
+        // A NaN pivot is a failed factorisation, with the output zeroed.
+        let (mut l, mut y, mut out) = (Vec::new(), Vec::new(), Vec::new());
+        assert!(!cholesky_solve_into(
+            &[f64::NAN],
+            1,
+            &[1.0],
+            1e-9,
+            &mut l,
+            &mut y,
+            &mut out
+        ));
+        assert_eq!(out, vec![0.0]);
+        // Products that overflow: A^T A is infinite, the passive solution inf/inf = NaN,
+        // and it used to be copied over `x`.
+        let a = vec![1e200, 0.0, 0.0, 1.0];
+        let x = nnls(&a, 2, 2, &[1e200, 1.0], 1e-9, 100);
+        assert!(x.iter().all(|v| v.is_finite() && *v >= 0.0), "{x:?}");
+        // A NaN in the design leaves every abundance finite as well.
+        let a = vec![1.0, f64::NAN, 0.0, 1.0];
+        let x = nnls(&a, 2, 2, &[2.0, 3.0], 1e-9, 100);
+        assert!(x.iter().all(|v| v.is_finite()), "{x:?}");
+    }
 
     #[test]
     fn identity_recovers_b() {

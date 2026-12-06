@@ -904,9 +904,20 @@ const RECIPE_VERSION: u32 = 3;
 pub fn library_cache_dir(req: &BuildRequest, diann_version: &str) -> Result<PathBuf, String> {
     use sha2::{Digest, Sha256};
     let plan = ModPlan::of(req)?;
-    let fasta = std::fs::read(&req.fasta).map_err(|e| format!("cannot read {}: {e}", req.fasta))?;
+    // Hashed as it is read. The whole file used to be read into memory first, which for a
+    // metaproteome FASTA is gigabytes held to compute 32 bytes; the digest is the same.
+    let cannot_read = |e: std::io::Error| format!("cannot read {}: {e}", req.fasta);
+    let mut fasta = std::fs::File::open(&req.fasta).map_err(cannot_read)?;
     let mut h = Sha256::new();
-    h.update(&fasta);
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        match std::io::Read::read(&mut fasta, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(cannot_read(e)),
+        }
+    }
     // The standard selection keeps the key it always had, so libraries built before the
     // full modification choice existed are still found; any other selection adds itself.
     let (cam, ox) = if plan.is_legacy() {
@@ -1075,6 +1086,23 @@ pub struct Builder {
     /// runs, so a whole-proteome DIA-NN prediction could not be interrupted at all.
     child: Mutex<Option<u32>>,
     cancelled: std::sync::atomic::AtomicBool,
+    /// Set from `begin` until the build's thread has ended ([`Busy`]). A stopped build is
+    /// reported as stopped at once, while its thread still has a child to reap. A build
+    /// started in that interval shared `cancelled` and `child` with it: clearing the flag
+    /// let the old build's remaining steps run, and the old thread retired the new
+    /// build's process id and wrote its own failure over the new build's state.
+    busy: std::sync::atomic::AtomicBool,
+}
+
+/// Held by a build's thread for as long as it lives; dropped, the next build may start.
+struct Busy(Arc<Builder>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0
+            .busy
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Builder {
@@ -1090,12 +1118,21 @@ impl Builder {
     }
 
     /// Stop the running build. Safe to call when nothing is running.
+    ///
+    /// The flag is set before the child's lock is taken, and the lock is held across the
+    /// kill. `run_step` publishes a process id and retires it under the same lock, and
+    /// reads the flag there, so a stop either finds the process this build really owns or
+    /// is seen by the step before it lets that process run. Killing from a copy of the id
+    /// taken outside the lock could reach a process that had exited meanwhile, whose id
+    /// Windows may already have given to something unrelated (`taskkill /T /F`).
     pub fn cancel(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let pid = self.child.lock().ok().and_then(|p| *p);
-        if let Some(pid) = pid {
-            crate::run::kill_tree(pid);
+        {
+            let child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pid) = *child {
+                crate::run::kill_tree(pid);
+            }
         }
         if let Ok(mut s) = self.state.lock() {
             if s.status == "running" {
@@ -1204,8 +1241,18 @@ fn run_step(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("{} did not start: {e}", exe.display()))?;
-    if let Ok(mut c) = builder.child.lock() {
-        *c = Some(child.id());
+    {
+        let mut slot = builder.child.lock().unwrap_or_else(|e| e.into_inner());
+        // Read again under the lock `cancel` kills under. A stop that landed between the
+        // check above and here found no process and killed nothing; published now, this
+        // child would have run to its end, unkilled, behind a build reported as stopped.
+        if builder.is_cancelled() {
+            crate::run::kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("cancelled".into());
+        }
+        *slot = Some(child.id());
     }
 
     // Both streams, on two threads, so a child that writes only to stderr still
@@ -1243,13 +1290,14 @@ fn run_step(
             });
         }));
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    for j in joins {
-        let _ = j.join();
-    }
-    if let Ok(mut c) = builder.child.lock() {
-        *c = None;
-    }
+    let status = child.wait();
+    // Before anything else, and whatever `wait` returned: the process id is free for
+    // reuse from here, and a stop that found it would kill whatever owns it now. The
+    // readers used to be joined first, which kept the id published for as long as
+    // anything still held the pipes; a failed `wait` returned without retiring it at all.
+    *builder.child.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::childio::join_within(joins, crate::childio::DRAIN_GRACE);
+    let status = status.map_err(|e| e.to_string())?;
     if builder.is_cancelled() {
         return Err("cancelled".into());
     }
@@ -1371,6 +1419,40 @@ fn find_lib_parquet(dir: &Path, stem: &str) -> Option<PathBuf> {
         .collect();
     hits.sort();
     hits.pop()
+}
+
+/// Clear `dir` of any Parquet [`find_lib_parquet`] would take for the library a build is
+/// about to predict under `stem`.
+///
+/// The two names a build writes itself are removed: `<stem>.parquet` (a re-export) and
+/// `<stem>.predicted.parquet` (DIA-NN 2.x). Any other `<stem>.*.parquet` is not this
+/// application's to delete, and is not imported in place of the prediction either: the
+/// build is refused and the file named.
+fn remove_stale_parquet(dir: &Path, stem: &str) -> Result<(), String> {
+    for name in [
+        format!("{stem}.parquet"),
+        format!("{stem}.predicted.parquet"),
+    ] {
+        let stale = dir.join(name);
+        match std::fs::remove_file(&stale) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot remove {}, a library an earlier build left in this folder: {e}",
+                    stale.display()
+                ))
+            }
+        }
+    }
+    match find_lib_parquet(dir, stem) {
+        Some(other) => Err(format!(
+            "{} is in the output folder and would be read in place of the library DIA-NN is \
+             about to predict. Move it, or choose another folder.",
+            other.display()
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The predicted library DIA-NN actually writes.
@@ -1535,9 +1617,10 @@ pub fn build(builder: Arc<Builder>, req: BuildRequest) -> Result<(), String> {
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
 
-    begin(&builder, "predicting the library with DIA-NN")?;
+    let busy = begin(&builder, "predicting the library with DIA-NN")?;
 
     std::thread::spawn(move || {
+        let _busy = busy;
         let stem = "lib";
         let out_lib = out_dir.join(stem);
 
@@ -1562,8 +1645,12 @@ pub fn build(builder: Arc<Builder>, req: BuildRequest) -> Result<(), String> {
         builder.log(format!("== DIA-NN: {}", status.version.unwrap_or_default()));
         builder.log(format!("== {} {}", exe.display(), args.join(" ")));
         // A failed or stopped earlier build in this folder may have left its Parquet,
-        // which `library_parquet` would take before this run's `.speclib`.
-        let _ = std::fs::remove_file(out_dir.join(format!("{stem}.parquet")));
+        // which `library_parquet` would take before this run's `.speclib`: `lib.parquet`,
+        // and `lib.predicted.parquet` from a DIA-NN 2.x, which used to be left in place.
+        if let Err(e) = remove_stale_parquet(&out_dir, stem) {
+            builder.fail(e);
+            return;
+        }
         if let Err(e) = run_step(&builder, &exe, &args, Some(&out_dir), true) {
             builder.fail(e);
             return;
@@ -1640,10 +1727,12 @@ fn footer_num_rows(footer: &[u8]) -> Option<i64> {
         }
         let ty = b & 0x0f;
         let delta = (b >> 4) as i16;
+        // Checked: a footer that is not one may name any field id, and `i16::MAX + 1` is
+        // an overflow, not a field.
         let id = if delta == 0 {
-            r.zigzag()? as i16
+            i16::try_from(r.zigzag()?).ok()?
         } else {
-            last + delta
+            last.checked_add(delta)?
         };
         last = id;
         if id == 3 && ty == 6 {
@@ -1689,6 +1778,25 @@ impl Compact<'_> {
         Some(())
     }
 
+    /// A list, set or map count read from the footer, refused when the bytes left
+    /// cannot hold that many elements: every element is at least one byte, so a larger
+    /// count is not a footer, and looping on it would never end.
+    fn count(&self, n: u64) -> Option<usize> {
+        usize::try_from(n)
+            .ok()
+            .filter(|n| *n <= self.buf.len() - self.pos)
+    }
+
+    /// Skip one element of a list, set or map. Unlike a struct field, whose bool is in
+    /// the type nibble of its header, a bool element is one byte of its own.
+    fn skip_element(&mut self, ty: u8, depth: u32) -> Option<()> {
+        if ty == 1 || ty == 2 {
+            self.advance(1)
+        } else {
+            self.skip(ty, depth)
+        }
+    }
+
     /// Skip one value of compact type `ty`. `depth` bounds the recursion on a footer
     /// that is not what it claims to be.
     fn skip(&mut self, ty: u8, depth: u32) -> Option<()> {
@@ -1702,36 +1810,34 @@ impl Compact<'_> {
             4..=6 => self.varint().map(|_| ()),
             7 => self.advance(8),
             8 => {
-                let n = self.varint()? as usize;
+                let n = usize::try_from(self.varint()?).ok()?;
                 self.advance(n)
             }
             9 | 10 => {
                 let h = self.byte()?;
                 let n = if h >> 4 == 15 {
-                    self.varint()? as usize
+                    self.varint()?
                 } else {
-                    (h >> 4) as usize
+                    u64::from(h >> 4)
                 };
                 let et = h & 0x0f;
-                for _ in 0..n {
-                    // A bool element of a list is one byte.
-                    if et == 1 || et == 2 {
-                        self.advance(1)?;
-                    } else {
-                        self.skip(et, depth + 1)?;
-                    }
+                for _ in 0..self.count(n)? {
+                    self.skip_element(et, depth + 1)?;
                 }
                 Some(())
             }
             11 => {
-                let n = self.varint()? as usize;
+                let n = self.varint()?;
                 if n == 0 {
                     return Some(());
                 }
                 let kv = self.byte()?;
-                for _ in 0..n {
-                    self.skip(kv >> 4, depth + 1)?;
-                    self.skip(kv & 0x0f, depth + 1)?;
+                // Keys and values are elements: a bool was skipped as a struct field here,
+                // which consumed nothing, so a map of bools with a count of 2^64 - 1
+                // looped that many times on a file of a few bytes.
+                for _ in 0..self.count(n)? {
+                    self.skip_element(kv >> 4, depth + 1)?;
+                    self.skip_element(kv & 0x0f, depth + 1)?;
                 }
                 Some(())
             }
@@ -1784,22 +1890,52 @@ fn conversion_tools() -> Result<(PathBuf, PathBuf), String> {
     Ok((python, scripts))
 }
 
-/// Claim the builder for a new build or import, refusing while one runs.
-fn begin(builder: &Arc<Builder>, step: &str) -> Result<(), String> {
-    let mut s = builder
-        .state
-        .lock()
-        .map_err(|_| "internal state is poisoned".to_string())?;
-    if s.status == "running" {
-        return Err("a library build is already running".into());
+/// How long [`begin`] waits for the thread of a build that has just finished or been
+/// stopped to end. It has published its state and has only its child to reap, so this is
+/// normally a moment; a build started the instant another reports "done" must not be
+/// refused for it.
+const ENDING_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Claim the builder for a new build or import, refusing while one runs or a stopped one
+/// is still ending. The build's thread keeps what this returns until it ends.
+fn begin(builder: &Arc<Builder>, step: &str) -> Result<Busy, String> {
+    begin_within(builder, step, ENDING_GRACE)
+}
+
+/// [`begin`], waiting at most `grace` for an earlier build's thread to end.
+fn begin_within(
+    builder: &Arc<Builder>,
+    step: &str,
+    grace: std::time::Duration,
+) -> Result<Busy, String> {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        {
+            // Not held while waiting: the thread that is ending may still write here.
+            let mut s = builder
+                .state
+                .lock()
+                .map_err(|_| "internal state is poisoned".to_string())?;
+            if s.status == "running" {
+                return Err("a library build is already running".into());
+            }
+            if !builder.busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                *s = BuildState {
+                    status: "running".into(),
+                    step: step.into(),
+                    ..Default::default()
+                };
+                installer_reset(builder);
+                return Ok(Busy(Arc::clone(builder)));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(
+                "the library build that was stopped is still ending; try again in a moment".into(),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    *s = BuildState {
-        status: "running".into(),
-        step: step.into(),
-        ..Default::default()
-    };
-    installer_reset(builder);
-    Ok(())
 }
 
 /// What turning a DIA-NN library into the two engine tables needs.
@@ -2195,6 +2331,12 @@ pub const DIANN_LIBRARY_COLUMNS: &[&str] = &[
     "Fragment.Charge",
 ];
 
+/// The largest Parquet footer read into memory. A footer holds the schema and one entry
+/// per column and row group, not the rows, so a real library's is a small fraction of
+/// this; the bound is generous so that no real library is refused by it.
+/// shortcut: a fixed 256 MiB, raise it if a real library's footer is ever refused.
+const MAX_FOOTER_BYTES: u64 = 256 << 20;
+
 /// The footer of a Parquet file, which holds its schema as Thrift bytes.
 fn parquet_footer(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::{Read, Seek, SeekFrom};
@@ -2220,6 +2362,17 @@ fn parquet_footer(path: &Path) -> Result<Vec<u8>, String> {
         return Err(not_parquet());
     }
     let footer_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+    // The length is four bytes of the file, so up to 4 GiB, and a sparse file of that
+    // size costs nothing to make: read whole, it took the memory instead.
+    if footer_len > MAX_FOOTER_BYTES {
+        return Err(format!(
+            "{} has a Parquet footer of {} MB, which is not a spectral library's (the limit \
+             is {} MB)",
+            path.display(),
+            footer_len >> 20,
+            MAX_FOOTER_BYTES >> 20
+        ));
+    }
     if footer_len + 12 > len {
         return Err(format!(
             "{} is a truncated Parquet file: its footer is longer than the file",
@@ -2461,9 +2614,10 @@ pub fn import(builder: Arc<Builder>, req: ImportRequest) -> Result<(), String> {
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
 
-    begin(&builder, "converting the DIA-NN library")?;
+    let busy = begin(&builder, "converting the DIA-NN library")?;
 
     std::thread::spawn(move || {
+        let _busy = busy;
         let version = status.version.clone().unwrap_or_default();
         builder.log(format!("== DIA-NN: {version}"));
         builder.log(format!("== importing {}", req.library));
@@ -2943,6 +3097,300 @@ mod tests {
         assert_eq!(footer_num_rows(&footer(&[0x00])[..12]), None, "truncated");
         assert_eq!(footer_num_rows(&[0x15]), None);
         assert_eq!(footer_num_rows(&[0x00]), None);
+    }
+
+    /// A footer that is not one ends the parse; it never loops on it or overflows. Each
+    /// case is a few bytes a file could carry, and the first hung the import for ever.
+    #[test]
+    fn a_malformed_footer_ends_the_parse() {
+        // 2^64 - 1 as a varint.
+        let huge = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        let with = |head: &[u8], tail: &[u8]| [head, &huge[..], tail].concat();
+        let rows = [0x26, 0xD8, 0x04]; // field 3 by a delta of 2 from field 1: 300 rows
+
+        // 1: a map of bool to bool with 2^64 - 1 entries. A bool key or value was skipped
+        // as a struct field, which consumes nothing, so this looped that many times.
+        assert_eq!(footer_num_rows(&with(&[0x1B], &[0x11])), None);
+        // The same map with two entries is four bytes of elements, and the parse goes on
+        // to the row count behind it.
+        let map = [&[0x1B, 0x02, 0x11, 1, 2, 2, 1][..], &rows[..]].concat();
+        assert_eq!(footer_num_rows(&map), Some(300));
+        // A map of bool to i32, and of binary to bool.
+        let map = [&[0x1B, 0x01, 0x15, 1, 0x02][..], &rows[..]].concat();
+        assert_eq!(footer_num_rows(&map), Some(300));
+        let map = [&[0x1B, 0x01, 0x81, 1, b'k', 2][..], &rows[..]].concat();
+        assert_eq!(footer_num_rows(&map), Some(300));
+        // An empty map is its count alone, with no key and value types after it.
+        let map = [&[0x1B, 0x00][..], &rows[..]].concat();
+        assert_eq!(footer_num_rows(&map), Some(300));
+
+        // 1: a list and a set that claim more elements than there are bytes.
+        assert_eq!(footer_num_rows(&with(&[0x19, 0xF1], &[1, 1, 1])), None);
+        assert_eq!(footer_num_rows(&with(&[0x1A, 0xF5], &[0x02])), None);
+        assert_eq!(
+            footer_num_rows(&[0x19, 0x51, 1, 1]),
+            None,
+            "five bools, two bytes"
+        );
+        // A list of three bools is three bytes.
+        let list = [&[0x19, 0x31, 1, 2, 1][..], &rows[..]].concat();
+        assert_eq!(footer_num_rows(&list), Some(300));
+
+        // A binary longer than the footer, and a map count that fits no machine word.
+        assert_eq!(footer_num_rows(&with(&[0x18], b"x")), None);
+        // Structs nested past the depth bound.
+        let deep = [&[0x1C][..], &[0x1C; 64][..]].concat();
+        assert_eq!(footer_num_rows(&deep), None);
+
+        // Field ids: one past `i16::MAX` by a delta (an overflow panic in a debug build),
+        // and one that does not fit an `i16` at all.
+        assert_eq!(
+            footer_num_rows(&[0x05, 0xFE, 0xFF, 0x03, 0x00, 0x15, 0x00]),
+            None
+        );
+        assert_eq!(footer_num_rows(&[0x05, 0x80, 0xF1, 0x04, 0x00]), None);
+
+        // Arbitrary bytes: every prefix of a noisy buffer returns, whatever it returns.
+        let noise: Vec<u8> = (0u32..4096)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for start in 0..noise.len() {
+            let _ = footer_num_rows(&noise[start..]);
+        }
+    }
+
+    /// The footer length is four bytes of the file. One past the limit is refused before
+    /// anything of that size is allocated or read, on a file of twelve bytes.
+    #[test]
+    fn an_oversized_footer_is_refused_before_it_is_read() {
+        let dir = scratch_dir("footer-cap");
+        let framed = |len: u32| {
+            let mut bytes = b"PAR1".to_vec();
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(b"PAR1");
+            bytes
+        };
+        let big = dir.join("big.parquet");
+        for len in [u32::MAX, (MAX_FOOTER_BYTES + 1) as u32] {
+            std::fs::write(&big, framed(len)).unwrap();
+            let e = parquet_footer(&big).unwrap_err();
+            assert!(e.contains("footer of") && e.contains("limit"), "{e}");
+            assert_eq!(parquet_num_rows(&big), None);
+            assert!(inspect_library(&big).is_err());
+        }
+        // At the limit it is only a file cut short, as before.
+        std::fs::write(&big, framed(MAX_FOOTER_BYTES as u32)).unwrap();
+        assert!(parquet_footer(&big).unwrap_err().contains("truncated"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rebuild clears both Parquet names an earlier build may have left, so the import
+    /// reads this run's library, and leaves alone (and refuses on) one it did not write.
+    #[test]
+    fn a_rebuild_clears_the_parquet_an_earlier_build_left() {
+        let dir = scratch_dir("stale-parquet");
+        for name in [
+            "lib.parquet",
+            "lib.predicted.parquet",
+            "lib.predicted.speclib",
+            "lib_precursors.parquet",
+            "library.parquet",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        assert!(find_lib_parquet(&dir, "lib").is_some());
+        remove_stale_parquet(&dir, "lib").unwrap();
+        assert_eq!(find_lib_parquet(&dir, "lib"), None);
+        assert!(!dir.join("lib.parquet").exists());
+        assert!(!dir.join("lib.predicted.parquet").exists());
+        // Not Parquet libraries under this stem: untouched.
+        for kept in [
+            "lib.predicted.speclib",
+            "lib_precursors.parquet",
+            "library.parquet",
+        ] {
+            assert!(dir.join(kept).is_file(), "{kept}");
+        }
+        // Nothing to clear is not an error.
+        remove_stale_parquet(&dir, "lib").unwrap();
+
+        // A file of the user's own that the import would take for the prediction is
+        // neither deleted nor imported.
+        std::fs::write(dir.join("lib.mine.parquet"), b"x").unwrap();
+        let e = remove_stale_parquet(&dir, "lib").unwrap_err();
+        assert!(
+            e.contains("lib.mine.parquet") && e.contains("Move it"),
+            "{e}"
+        );
+        assert!(dir.join("lib.mine.parquet").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A step publishes its process id only while the process is its own: retired when the
+    /// step ends, however it ends, and never published by a program that did not start.
+    #[test]
+    fn a_step_retires_its_process_id_when_it_ends() {
+        let b = Arc::new(Builder::default());
+        let published = |b: &Builder| *b.child.lock().unwrap();
+        // This test binary, asked for a test that does not exist: it starts, writes to
+        // both streams and exits successfully.
+        let exe = std::env::current_exe().unwrap();
+        let none = ["--exact".to_string(), "no::such::test".to_string()];
+        let ok = run_step(&b, &exe, &none, None, false);
+        assert!(ok.is_ok(), "{ok:?}");
+        assert_eq!(published(&b), None);
+        assert_eq!(b.snapshot().commands.len(), 1);
+        assert!(
+            !b.snapshot().log.is_empty(),
+            "its output was read to the end"
+        );
+        // One that exits non-zero is retired too, and says what it last wrote.
+        let err = run_step(&b, &exe, &["--no-such-option".to_string()], None, false).unwrap_err();
+        assert!(err.contains("exited with"), "{err}");
+        assert_eq!(published(&b), None);
+        // A program that does not start publishes nothing.
+        assert!(run_step(&b, Path::new("mumdia-no-such-program"), &[], None, false).is_err());
+        assert_eq!(published(&b), None);
+        // After a stop no further step starts.
+        b.cancel();
+        assert_eq!(
+            run_step(&b, &exe, &none, None, false).unwrap_err(),
+            "cancelled"
+        );
+        assert_eq!(b.snapshot().commands.len(), 3);
+    }
+
+    /// A stopped build is reported at once, but nothing else may claim the builder until
+    /// its thread has ended: a new build would clear the stop under the old one and share
+    /// its process slot.
+    #[test]
+    fn a_stopped_build_is_not_followed_by_another_until_it_has_ended() {
+        let b = Arc::new(Builder::default());
+        let busy = begin(&b, "one").unwrap();
+        let refused = begin(&b, "two").err().unwrap();
+        assert!(refused.contains("already running"), "{refused}");
+
+        b.cancel();
+        assert_eq!(b.snapshot().status, "failed");
+        let refused = begin_within(&b, "two", std::time::Duration::ZERO)
+            .err()
+            .unwrap();
+        assert!(refused.contains("still ending"), "{refused}");
+        assert!(b.is_cancelled(), "the stop holds for the build it stopped");
+        assert_eq!(
+            b.snapshot().status,
+            "failed",
+            "and its state is not replaced"
+        );
+
+        // Its thread ends a moment later, as one with only a killed child to reap does:
+        // the next build waits that moment and is not refused.
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(busy);
+        });
+        let _busy = begin(&b, "two").unwrap();
+        ending.join().unwrap();
+        assert!(!b.is_cancelled());
+        assert_eq!(b.snapshot().status, "running");
+        assert_eq!(b.snapshot().step, "two");
+    }
+
+    /// A stop reaches the running step, and a stop that lands after the step's own check
+    /// but before it has published its child is seen by the step, which ends the child
+    /// itself instead of leaving it to run behind a build reported as stopped.
+    ///
+    /// Opt-in with `MUMDIA_TEST_KILL=1`, like `run`'s `kill_tree` test and for its reason:
+    /// this kills a real process tree.
+    #[test]
+    fn a_stop_ends_the_step_whenever_it_lands() {
+        if std::env::var("MUMDIA_TEST_KILL").ok().as_deref() != Some("1") {
+            eprintln!("MUMDIA_TEST_KILL=1 not set; skipping");
+            return;
+        }
+        let sleeper = if cfg!(windows) {
+            ("ping", vec!["-n", "60", "127.0.0.1"])
+        } else {
+            ("sleep", vec!["60"])
+        };
+        let Ok(exe) = which_on_path(sleeper.0) else {
+            eprintln!("{} not on PATH; skipping", sleeper.0);
+            return;
+        };
+        let args: Vec<String> = sleeper.1.iter().map(|s| s.to_string()).collect();
+        let step = |b: &Arc<Builder>| {
+            let (b, exe, args) = (Arc::clone(b), exe.clone(), args.clone());
+            std::thread::spawn(move || run_step(&b, &exe, &args, None, false))
+        };
+        let wait_for = |what: &dyn Fn() -> bool| {
+            let started = std::time::Instant::now();
+            while !what() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let limit = std::time::Duration::from_secs(30);
+
+        // While it runs.
+        let b = Arc::new(Builder::default());
+        let running = step(&b);
+        wait_for(&|| b.child.lock().unwrap().is_some());
+        let started = std::time::Instant::now();
+        b.cancel();
+        assert_eq!(running.join().unwrap().unwrap_err(), "cancelled");
+        assert!(started.elapsed() < limit);
+        assert_eq!(*b.child.lock().unwrap(), None);
+
+        // Between the step's check and its publishing the child. The test holds the
+        // child's lock, as a stop that is killing does, so the step starts its child and
+        // then waits to publish it; the stop is recorded meanwhile.
+        let b = Arc::new(Builder::default());
+        let held = b.child.lock().unwrap();
+        let starting = step(&b);
+        wait_for(&|| b.snapshot().commands.len() == 1);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        b.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+        let started = std::time::Instant::now();
+        assert_eq!(starting.join().unwrap().unwrap_err(), "cancelled");
+        assert!(started.elapsed() < limit, "the child was left running");
+        assert_eq!(*b.child.lock().unwrap(), None);
+    }
+
+    /// The cache key hashes the FASTA as it is read; the key is the one hashing the whole
+    /// file at once gave, so libraries built before are still found.
+    #[test]
+    fn the_cache_key_of_a_large_fasta_is_the_digest_of_its_bytes() {
+        use sha2::{Digest, Sha256};
+        let dir = scratch_dir("fasta-stream");
+        let fa = dir.join("big.fasta");
+        // More than one read buffer, and not a multiple of it.
+        let body: Vec<u8> = b">sp|P1|X\nPEPTIDEKAAAR\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take((3 << 20) + 17)
+            .collect();
+        std::fs::write(&fa, &body).unwrap();
+        let req = a_request(fa.to_str().unwrap());
+        let mut h = Sha256::new();
+        h.update(&body);
+        h.update(
+            format!(
+                "|recipe={RECIPE_VERSION}|mc={}|len={}-{}|z={}-{}|cam=true|ox=true|diann=v",
+                req.missed_cleavages,
+                req.min_pep_len,
+                req.max_pep_len,
+                req.min_charge,
+                req.max_charge
+            )
+            .as_bytes(),
+        );
+        let key = crate::components::hex(h.finalize());
+        let got = library_cache_dir(&req, "v").unwrap();
+        assert_eq!(got.file_name().unwrap().to_str().unwrap(), &key[..16]);
+        assert!(library_cache_dir(&a_request("no-such.fasta"), "v").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A step that exits non-zero says what it was and what it last wrote: the script of a

@@ -11,6 +11,7 @@
 //! degenerate cases (K = 0 fragments, T < 2 time points, empty windows) return
 //! 0.0. Correlation/cosine are delegated to `crate::stats`; profile helpers to
 //! the parent `features` module.
+use crate::stats::fin;
 use std::borrow::Cow;
 
 use super::Evidence;
@@ -110,7 +111,8 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         .pair_stats
         .as_ref()
         .filter(|s| e.traces.len() == k && s.fits(k, tp));
-    let r_c = Centered::new(r);
+    // Centred on first use: with the shared statistics the fallbacks below seldom run.
+    let r_c = std::cell::LazyCell::new(|| Centered::new(r));
     let corr_ref: Vec<f64> = match stats {
         Some(s) => s.ref_corr().to_vec(),
         None => (0..k)
@@ -485,15 +487,6 @@ pub fn values(e: &Evidence) -> Vec<f64> {
 }
 
 // ---- private helpers ----
-
-/// Finite guard: replace NaN/Inf with 0.0.
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 /// Dot product over the shared prefix length.
 fn dot(a: &[f64], b: &[f64]) -> f64 {

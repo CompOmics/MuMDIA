@@ -564,7 +564,9 @@ leave the rows after it without one.
 
 `mumdia pool --groups-dir <run>/groups` runs the same stage standalone, which is how those
 numbers were taken, and is what to reach for when a grouped search finished but the run did
-not: the band directories hold everything, and pooling them is a copy. The feature and competed schema companions
+not: the band directories hold everything, and pooling them is a copy. It refuses a
+`groups/` directory in which a band of `plan.json` has no directory, or no competed or
+chromatogram table, and names those bands, instead of pooling the others. The feature and competed schema companions
 (`<table>.schema.json`, the classifier's column list) are copied from the first band; every
 band wrote the same one. Each pooled table gets a `.report.json` whose stage is `pool` and
 whose stats record the number of groups and the overlap duplicates removed.
@@ -735,7 +737,7 @@ byte-identical in every artifact.
 
 ### Real scale: AT10234AUH against the 8-12-mer library (2026-09-20/21)
 
-Measured with a zero-code harness on basilisk (EPYC 7H12, 2 TB) before this PR existed:
+Measured with a zero-code harness on server F (EPYC 7H12, 2 TB) before this PR existed:
 `scripts`-level slicing of the library into 8 groups of 14-15 windows in m/z order (equal
 window counts, NOT precursor-balanced: 0 / 22.6M / 43.9M / 44.6M / 27.9M / 24.9M / 22.8M /
 16.8M precursors; the empty low-m/z group skipped), one `mumdia run` per group at 32 threads,

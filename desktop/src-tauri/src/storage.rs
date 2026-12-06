@@ -117,7 +117,7 @@ fn default_root_with(env: &dyn Fn(&str) -> Option<std::ffi::OsString>, windows: 
     base.unwrap_or_else(std::env::temp_dir).join("MuMDIA")
 }
 
-/// The default folder of this process (see [`default_root_with`]).
+/// The default folder of this process (see `default_root_with`).
 pub fn default_root() -> PathBuf {
     default_root_with(&|k| std::env::var_os(k), cfg!(windows))
 }
@@ -364,7 +364,7 @@ fn location_warnings_with(what: &str, path: &Path, onedrive: &[PathBuf]) -> Vec<
     out
 }
 
-/// [`location_warnings_with`] for this account's OneDrive folders.
+/// `location_warnings_with` for this account's OneDrive folders.
 pub fn location_warnings(what: &str, path: &Path) -> Vec<String> {
     location_warnings_with(what, path, &onedrive_roots())
 }
@@ -389,7 +389,7 @@ fn resolve_choice(p: &Path) -> PathBuf {
 }
 
 /// A folder the user chose, checked: absolute, a folder (or creatable as one), and
-/// writable with a rename. Returns the folder that will be used ([`resolve_choice`]).
+/// writable with a rename. Returns the folder that will be used (`resolve_choice`).
 pub fn validate(folder: &str) -> Result<PathBuf, String> {
     let f = folder.trim();
     if f.is_empty() {

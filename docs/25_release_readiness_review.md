@@ -748,9 +748,9 @@ same layer.
 
 **7.8 Developer paths and a private compute-server name ship in the release
 archive. MINOR.** `docs/13:588`, `docs/14:152`, `docs/17:55` and
-`docs/22:59-60, 68-69` carry `C:/Users/robbi/...`, `H:/OneDrive - UGent/...` and
-`~/astral`, `~/hye` paths on a host named "doxy". `ci/gen_cli_reference.py:22, 70`
-and `ci/smoke.sh:30` hardcode `C:/Users/robbi/mumdia_build/release/mumdia.exe` as a
+`docs/22:59-60, 68-69` carried a developer's home-directory and synced-folder paths and
+`~/astral`, `~/hye` paths on a named internal host (since anonymised: `<user>`, "server A"). `ci/gen_cli_reference.py:22, 70`
+and `ci/smoke.sh:30` hardcode `C:/Users/<user>/mumdia_build/release/mumdia.exe` as a
 binary-search candidate; those two are public in the repository but not in the
 archive. `rust/mumdia/.cargo/config.toml.example:11` correctly uses
 `C:/Users/you/...`, which shows the anonymisation pass was intended and simply

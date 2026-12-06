@@ -407,7 +407,8 @@ def main():
                     help="where the fine-tune trains; cuda sidesteps the CPU OpenMP crash "
                          "entirely. The multi-head fit and the whole-library prediction do not "
                          "take it: DeepLC runs them on the GPU whenever torch sees one, and on "
-                         "the CPU otherwise, whatever this says")
+                         "the CPU otherwise, whatever this says. For CPU predictions with a "
+                         "CUDA torch, start the worker with CUDA_VISIBLE_DEVICES=-1")
     ap.add_argument("--threads", type=int, default=int(_THREADS),
                     help="torch CPU threads for training (bounded to avoid OpenMP oversubscription; cpu only). "
                          "Like --predict-threads it is capped at the physical cores available to the "
@@ -555,6 +556,12 @@ def main():
     predict_device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"prediction device={predict_device} (DeepLC's choice; --device sets the "
           f"fine-tune's training device only)", flush=True)
+    if predict_device == "cuda" and args.device == "cpu":
+        # The variable has to be set before torch is imported, so it is the caller's to
+        # set: this module imports DeepLC before it reads its arguments.
+        print("--device cpu does not move the prediction: it runs on the GPU, and its values "
+              "differ from the CPU's in the last digits. Set CUDA_VISIBLE_DEVICES=-1 in the "
+              "worker's environment for CPU predictions", flush=True)
     print(f"torch thread cap {cap if cap > 0 else 'none'} ({cap_why}): training "
           f"{train_threads} of {thread_record['requested_train']} asked, prediction "
           f"{predict_threads} of {thread_record['requested_predict']} asked", flush=True)

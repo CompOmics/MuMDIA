@@ -13,8 +13,7 @@
   "extract": {
     "apex_rt_prior_s": 120.0,
     "gate_min_score": 0.6,
-    "q1_fragments": true,
-    "q1_traces": true
+    "q1_fragments": true
   },
   "retrace": {
     "q1_repick": true

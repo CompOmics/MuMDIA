@@ -17,6 +17,11 @@ notes that are not required to use these docs. These docs sit between
 `CLAUDE.md` and the code: more detail than `CLAUDE.md`, grounded in the actual
 source rather than the spec.
 
+Measurements name the machine they ran on as "server A" to "server G": internal
+CompOmics compute servers, one letter per host throughout these documents, with the
+core count and memory given where they matter. `C:/Users/<user>/...` stands for a
+developer's home directory.
+
 ## Recommended reading order
 
 1. Start with **01 (overview and dataflow)** for the pipeline as a graph and the

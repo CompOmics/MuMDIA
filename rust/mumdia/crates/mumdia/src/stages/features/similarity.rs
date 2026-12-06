@@ -13,7 +13,7 @@
 //! are reused rather than reimplemented.
 use super::Evidence;
 use super::{mean, normalize_sum};
-use crate::stats::{cosine, pearson, spectral_angle};
+use crate::stats::{cmp_desc_nan_last_f64, cosine, fin, pearson, spectral_angle};
 
 pub const NAMES: &[&str] = &[
     "spectrum_cosine_matched",
@@ -96,16 +96,6 @@ pub const NAMES: &[&str] = &[
 ];
 
 const EPS: f64 = 1e-9;
-
-/// Replace non-finite with 0.0.
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 /// Elementwise sqrt of the max(0,·) values.
 fn vsqrt(v: &[f64]) -> Vec<f64> {
@@ -249,7 +239,7 @@ fn trapz(x: &[f64], y: &[f64]) -> f64 {
 /// Indices of the `k` largest strictly-positive entries, descending.
 fn topk_pos(v: &[f64], k: usize) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..v.len()).filter(|&i| v[i] > 0.0).collect();
-    idx.sort_by(|&a, &b| v[b].total_cmp(&v[a]));
+    idx.sort_by(|&a, &b| cmp_desc_nan_last_f64(v[a], v[b]));
     idx.truncate(k);
     idx
 }

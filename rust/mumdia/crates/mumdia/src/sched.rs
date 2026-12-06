@@ -197,14 +197,23 @@ impl RunConcurrency {
             return map_bounded(items, 1, f);
         }
         let _chains = ChainsInFlight::declare(self.par.min(items.len()));
+        // A pool an item has finished with serves the next one: at most `par` are ever
+        // built, instead of one (and its threads) per item.
+        let idle: std::sync::Mutex<Vec<rayon::ThreadPool>> = std::sync::Mutex::new(Vec::new());
         map_bounded(items, self.par, |item| {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(width)
-                .thread_name(|i| format!("mumdia-run-{i}"))
-                .stack_size(WORKER_STACK_BYTES)
-                .build()
-                .context("building a per-run thread pool (experiment.parallel_runs = auto)")?;
-            pool.install(|| f(item))
+            let waiting = idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let pool = match waiting {
+                Some(pool) => pool,
+                None => rayon::ThreadPoolBuilder::new()
+                    .num_threads(width)
+                    .thread_name(|i| format!("mumdia-run-{i}"))
+                    .stack_size(WORKER_STACK_BYTES)
+                    .build()
+                    .context("building a per-run thread pool (experiment.parallel_runs = auto)")?,
+            };
+            let r = pool.install(|| f(item));
+            idle.lock().unwrap_or_else(|e| e.into_inner()).push(pool);
+            r
         })
     }
 }
@@ -213,11 +222,12 @@ impl RunConcurrency {
 ///
 /// An automatic plan is bounded by memory: the conversions, the seeds and the chains each
 /// run their first item alone and size the rest from its peak ([`run_first_alone`]).
-/// Without a memory reading (any platform but Linux) the thread-sized count would be no
-/// bound at all, and two chains of a large library on a desktop can exhaust its memory, so
-/// the plan runs one chain at a time and says so. An explicit count is returned as it is.
+/// Without a memory reading ([`host_memory_reading`]: Linux and Windows have one) the
+/// thread-sized count would be no bound at all, and two chains of a large library on a
+/// desktop can exhaust its memory, so the plan runs one chain at a time and says so. An
+/// explicit count is returned as it is.
 pub fn resolve_for_host(setting: usize, runs: usize, threads: usize) -> RunConcurrency {
-    resolve_with_reading(setting, runs, threads, memory_reading().is_some())
+    resolve_with_reading(setting, runs, threads, host_memory_reading().is_some())
 }
 
 /// [`resolve_for_host`] with the reading's presence passed in, so the fallback is testable
@@ -365,6 +375,48 @@ pub fn memory_reading() -> Option<MemoryReading> {
         resident: kib_field(&status, "VmRSS:")?,
         available,
         cgroup_limited,
+    })
+}
+
+/// [`memory_reading`], or on Windows the same three figures from the system's own tool, for
+/// the orchestrator's plan of `parallel_runs = "auto"`. `None` elsewhere (macOS has no
+/// tool that reports a process's resident high-water mark).
+///
+/// The Windows query starts a PowerShell (about half a second), so this is for the few
+/// readings an experiment's plan takes, not for a per-batch log line: those keep
+/// [`memory_reading`]. The peak there is the process's lifetime `PeakWorkingSet64`, which
+/// nothing can reset ([`PeakWindow`]), so it includes what ran before the measured step and
+/// errs towards fewer chains.
+pub fn host_memory_reading() -> Option<MemoryReading> {
+    if !cfg!(windows) {
+        return memory_reading();
+    }
+    let script = format!(
+        "$p = Get-Process -Id {};          $o = Get-CimInstance -ClassName Win32_OperatingSystem;          \"$($p.PeakWorkingSet64) $($p.WorkingSet64) $([uint64]$o.FreePhysicalMemory * 1024)\"",
+        std::process::id()
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_windows_reading(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `peak resident available`, in bytes, as [`host_memory_reading`]'s query prints them.
+fn parse_windows_reading(text: &str) -> Option<MemoryReading> {
+    let mut it = text.split_whitespace().map(|v| v.parse::<u64>().ok());
+    let (peak, resident, available) = (it.next()??, it.next()??, it.next()??);
+    if it.next().is_some() || resident == 0 || peak < resident {
+        return None;
+    }
+    Some(MemoryReading {
+        peak,
+        resident,
+        available,
+        cgroup_limited: false,
     })
 }
 
@@ -565,7 +617,7 @@ impl PeakWindow {
 /// opened, and log the plan. An explicit plan is returned unchanged.
 ///
 /// The peak counts only this process: a sidecar's memory is not in it (see
-/// [`one_at_a_time_for_sidecars`]). Without a reading (any platform but Linux) the plan
+/// [`one_at_a_time_for_sidecars`]). Without a reading ([`host_memory_reading`]) the plan
 /// stays the thread-sized one and the log says so.
 pub fn bound_by_measured_peak(
     plan: RunConcurrency,
@@ -577,7 +629,7 @@ pub fn bound_by_measured_peak(
     if !plan.is_auto() {
         return plan;
     }
-    match memory_reading() {
+    match host_memory_reading() {
         Some(m) => {
             let fit = chains_that_fit(m.peak, m.resident, m.available);
             let bounded = plan.bounded(fit, threads);
@@ -630,7 +682,7 @@ pub fn run_first_alone<T, R>(
     one: impl FnOnce(&T) -> Result<R>,
     rest: impl FnOnce(RunConcurrency, &[T]) -> Result<Vec<R>>,
 ) -> Result<Vec<R>> {
-    let measurable = plan.is_auto() && memory_reading().is_some();
+    let measurable = plan.is_auto() && host_memory_reading().is_some();
     first_alone_then(plan, measurable, items, one, rest, |p, window| {
         bound_by_measured_peak(p, threads, what, step, window)
     })
@@ -951,6 +1003,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_windows_reading_is_three_byte_counts() {
+        assert_eq!(
+            parse_windows_reading("2000 1000 5000\r\n"),
+            Some(MemoryReading {
+                peak: 2000,
+                resident: 1000,
+                available: 5000,
+                cgroup_limited: false,
+            })
+        );
+        // An error message, a missing figure, or a peak below what is resident is no reading.
+        for bad in [
+            "",
+            "Get-Process : denied",
+            "2000 1000",
+            "1 2 3 4",
+            "500 1000 5000",
+        ] {
+            assert_eq!(parse_windows_reading(bad), None, "{bad:?}");
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn this_host_has_a_memory_reading() {
+        let m = host_memory_reading().expect("a memory reading on Linux and Windows");
+        assert!(m.peak >= m.resident && m.resident > 0, "{m:?}");
+    }
+
+    #[test]
+    fn pooled_items_reuse_the_pools_of_finished_ones() {
+        let plan = RunConcurrency {
+            par: 2,
+            pool_threads: Some(2),
+        };
+        let items: Vec<usize> = (0..7).collect();
+        let seen = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let out = plan
+            .map_pooled(&items, |&i| {
+                assert_eq!(rayon::current_num_threads(), 2);
+                seen.lock().unwrap().insert(rayon::current_thread_index());
+                Ok(i * 10)
+            })
+            .unwrap();
+        assert_eq!(out, (0..7).map(|i| i * 10).collect::<Vec<_>>());
+        assert!(seen.lock().unwrap().len() <= 2);
     }
 
     #[test]

@@ -58,6 +58,7 @@ use mumdia_core::config::Q1FragTolerances;
 
 use super::features::entropy::spectral_entropy_similarity_sqrt;
 use crate::stats::cosine;
+use crate::stats::fin;
 
 /// The family's feature names, in column order (the order [`compute`] returns them), chosen on
 /// the ZT Scan K562 runs (docs/37_ztscan.md, section 5).
@@ -123,15 +124,6 @@ impl Input<'_> {
     }
 }
 
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
-
 /// The cosine of `sqrt(obs)` against `sqrt(pred)` over every fragment, the observed intensity
 /// of those `keep` leaves out set to 0.
 fn sqrt_cosine(obs: &[f64], pred: &[f64], keep: &[bool]) -> f64 {
@@ -146,11 +138,15 @@ fn sqrt_cosine(obs: &[f64], pred: &[f64], keep: &[bool]) -> f64 {
     cosine(&o, &l)
 }
 
-/// Every score of [`NAMES`] for one candidate, in that order; all 0 without a decision.
+/// Every score of [`NAMES`] for one candidate, in that order. Without a decision every count,
+/// share and similarity is 0 and the two offsets are the cap, the worst they read: an offset
+/// of 0 is a fragment exactly where it is expected.
 pub fn compute(inp: &Input, tol: &Q1FragTolerances) -> [f64; 16] {
     let n = inp.pred.len();
     let mut v = [0.0; 16];
     if n == 0 || !inp.lengths_agree() {
+        v[14] = OFFSET_CAP;
+        v[15] = OFFSET_CAP;
         return v;
     }
     let pred: Vec<f64> = inp.pred.iter().map(|p| p.max(0.0)).collect();
@@ -258,7 +254,7 @@ pub fn compute(inp: &Input, tol: &Q1FragTolerances) -> [f64; 16] {
     v
 }
 
-/// The family's values for one candidate ([`NAMES`] order); all 0 without a decision.
+/// The family's values for one candidate ([`NAMES`] order, [`compute`]).
 pub fn values(inp: &Input, tol: &Q1FragTolerances) -> Vec<f64> {
     compute(inp, tol).to_vec()
 }
@@ -388,8 +384,17 @@ mod tests {
         assert!(none.iter().all(|x| x.is_finite()));
     }
 
+    /// No decision reads as no evidence: every count, share and similarity 0, and the two
+    /// offsets at the cap, as a decision whose fragments are all absent reads. An offset of
+    /// 0 there would hand the candidate the best value a prefilter column has.
     #[test]
-    fn mismatched_or_empty_inputs_read_zero() {
+    fn mismatched_or_empty_inputs_read_as_no_evidence() {
+        let worst = |v: &[f64]| {
+            v.iter().enumerate().all(|(i, x)| {
+                let offset = i == ix("q1c_offset_wmean") || i == ix("q1c_offset_top3");
+                *x == if offset { OFFSET_CAP } else { 0.0 }
+            })
+        };
         let pred = [1.0, 0.5];
         let obs = [10.0, 5.0];
         let short = values(
@@ -402,7 +407,7 @@ mod tests {
             },
             &TOL,
         );
-        assert!(short.iter().all(|x| *x == 0.0));
+        assert!(worst(&short), "{short:?}");
         let none = values(
             &Input {
                 class: &[],
@@ -413,6 +418,6 @@ mod tests {
             },
             &TOL,
         );
-        assert!(none.iter().all(|x| *x == 0.0));
+        assert!(worst(&none), "{none:?}");
     }
 }

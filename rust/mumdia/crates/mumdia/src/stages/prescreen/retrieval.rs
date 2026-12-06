@@ -31,7 +31,9 @@ pub fn candidate_keys(states: &[Option<u16>], zmax: i32, alpha: &Alphabet) -> Ve
     v
 }
 
-/// Eager retrieval: any key in any spectrum of `tags` (already the eligible range).
+/// Eager retrieval: any key in any spectrum of `tags` (already the eligible range). The
+/// reference the indexed retrieval is tested against.
+#[cfg(test)]
 pub fn eager(keys: &[u32], tags: &[SpectrumTags]) -> bool {
     tags.iter()
         .any(|t| keys.iter().any(|k| t.keys.binary_search(k).is_ok()))

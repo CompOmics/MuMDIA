@@ -29,6 +29,10 @@ import pytest
 # tests/python/conftest.py -> tests/python -> tests -> repository root
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
+# A worker run as `python <script>` finds its shared modules (`_lib_io`, ...) beside it; a
+# test that loads a worker with importlib needs the same directory on the path.
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 
 # Monoisotopic residue masses, transcribed independently of
 # `scripts/make_reverse_decoys.py`. A fragment m/z fixture built from this table

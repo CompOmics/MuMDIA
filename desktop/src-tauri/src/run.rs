@@ -328,7 +328,7 @@ pub struct Snapshot {
     /// how to search with the library (`crate::library`).
     pub library: Option<serde_json::Value>,
     /// The run names the engine derives for this experiment's inputs, in input order
-    /// ([`default_run_names`]); empty for anything but an experiment. Orders `runs`.
+    /// (`default_run_names`); empty for anything but an experiment. Orders `runs`.
     #[serde(skip)]
     pub run_names: Vec<String>,
 }
@@ -896,12 +896,20 @@ pub fn start(id: String, req: Request) -> Result<Arc<Run>, String> {
     };
 
     let pid = child.id();
-    if let Ok(mut p) = run.pid.lock() {
+    {
+        let mut p = run.pid.lock().unwrap_or_else(|e| e.into_inner());
         *p = Some(pid);
+        // A stop that landed while the engine was being started found no process to
+        // kill. It is read here, under the lock `cancel` kills under, so the engine does
+        // not run on behind a stop that was asked for.
+        if run.cancelled.load(Ordering::SeqCst) {
+            kill_tree(pid);
+        }
     }
     run.set(|s| s.status = "running".into());
 
     // stderr carries the log; stdout carries result summaries. Both are shown.
+    let mut readers = Vec::new();
     for stream in [
         child
             .stderr
@@ -915,7 +923,7 @@ pub fn start(id: String, req: Request) -> Result<Arc<Run>, String> {
         let Some(stream) = stream else { continue };
         let run = Arc::clone(&run);
         let run_log = run_log.clone();
-        std::thread::spawn(move || {
+        readers.push(std::thread::spawn(move || {
             // Lossy and to the end of the stream: the engine's Python workers inherit
             // these pipes, and a line that is not UTF-8 (a cp1252 path) used to end the
             // loop, close the pipe and make the worker's next write fail (issue #281).
@@ -934,7 +942,7 @@ pub fn start(id: String, req: Request) -> Result<Arc<Run>, String> {
                     }
                 });
             });
-        });
+        }));
     }
 
     // Progress: rescan the output directory until the run stops.
@@ -978,6 +986,11 @@ pub fn start(id: String, req: Request) -> Result<Arc<Run>, String> {
             let outcome = child.wait();
             // Before anything else: the pid is reusable from here (docs/31 F8).
             run.retire_pid();
+            // Then the readers, briefly: a failed run's error is the last line of its
+            // log, and the engine's last line can still be in the pipe when `wait`
+            // returns. Bounded, because a worker the engine left behind holds the pipe
+            // open for as long as it lives.
+            crate::childio::join_within(readers, crate::childio::DRAIN_GRACE);
             run.publish_exit(outcome, &out_dir);
         });
     }

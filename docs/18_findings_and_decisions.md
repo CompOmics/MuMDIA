@@ -125,8 +125,9 @@ conversion cap.
 
 On the chimeric AIF benchmark a cap of 300 is neutral to slightly positive. At
 gate 0.2, `nn_torch` gives 10,308 peptides capped versus 10,251 uncapped, the
-uncapped scans reach roughly 970 peaks, and only 47.8 percent of MS2 spectra
-there hold more than 300 peaks. On chimeric all-ion-fragmentation data the extra
+uncapped scans reach roughly 970 peaks, and only 4.7 percent of MS2 spectra
+there hold more than 300 peaks (`mumdia peak-census`, 2026-12-06; this document
+first recorded 47.8 percent, which the file does not reproduce). On chimeric all-ion-fragmentation data the extra
 low-intensity peaks are largely interference.
 
 That result does not transfer, and applying it blindly is destructive. On a
