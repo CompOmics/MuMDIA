@@ -53,16 +53,19 @@ fn centroid(mz: &[f64], inten: &[f32]) -> (Vec<f64>, Vec<f32>) {
             continue;
         }
         // Parabolic peak apex refinement on m/z.
-        let denom = (y0 - 2.0 * y1 + y2) as f64;
+        // Widened before the arithmetic: in f32 the sum cancels to 0 (or overflows) on
+        // intense, nearly flat tops.
+        let (y0, y1, y2) = (y0 as f64, y1 as f64, y2 as f64);
+        let denom = y0 - 2.0 * y1 + y2;
         let delta = if denom.abs() > 1e-12 {
-            0.5 * (y0 - y2) as f64 / denom
+            0.5 * (y0 - y2) / denom
         } else {
             0.0
         };
         let spacing = (mz[i + 1] - mz[i - 1]) * 0.5;
         let cm = mz[i] + delta * spacing;
         out_mz.push(cm);
-        out_in.push(y1);
+        out_in.push(inten[i]);
     }
     if out_mz.is_empty() {
         (mz.to_vec(), inten.to_vec())

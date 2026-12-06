@@ -595,6 +595,7 @@ fn gaussian_fit(x: &[f64], y: &[f64]) -> (Vec<f64>, f64) {
 }
 
 /// Complementary error function via Abramowitz-Stegun 7.1.26.
+#[cfg(test)]
 fn erfc(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
     let ax = x.abs();
@@ -666,14 +667,36 @@ fn emg_improvement(x: &[f64], y: &[f64], gfit: &[f64]) -> f64 {
     imp.clamp(0.0, 1.0)
 }
 
-/// Unit-amplitude exponentially-modified Gaussian shape (numerically guarded).
+/// The polynomial of Abramowitz-Stegun 7.1.26 at `ax >= 0`: `erfc(ax) * exp(ax^2)`, the
+/// scaled complementary error function, which stays finite and positive for every `ax`.
+fn erfcx_nonneg(ax: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * ax);
+    (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
+        + 0.254_829_592)
+        * t
+}
+
+/// Unit-amplitude exponentially-modified Gaussian shape, `exp(arg) * erfc(z)` with
+/// `arg = 0.5 (sigma / tau)^2 + (mu - t) / tau = z^2 - 0.5 d^2`, `d = (t - mu) / sigma`,
+/// evaluated as `erfcx(z) * exp(-0.5 d^2)`: no factor overflows or underflows on its own, so
+/// no clamp of `arg` is needed (a clamp at 30 zeroed the `tau = 0.1 sigma` grid point, whose
+/// `arg` at the apex is 50).
 fn emg_shape(x: &[f64], mu: f64, sigma: f64, tau: f64) -> Vec<f64> {
     let sqrt2 = std::f64::consts::SQRT_2;
     x.iter()
         .map(|&t| {
-            let arg = (0.5 * (sigma / tau) * (sigma / tau) + (mu - t) / tau).clamp(-30.0, 30.0);
+            let d = (t - mu) / sigma;
             let z = (mu - t) / (sqrt2 * sigma) + sigma / (sqrt2 * tau);
-            let v = arg.exp() * erfc(z);
+            let gauss = (-0.5 * d * d).exp();
+            let v = if z >= 0.0 {
+                erfcx_nonneg(z) * gauss
+            } else {
+                // erfc(z) = 2 - erfc(-z). The exponent is z^2 - 0.5 d^2 = s (0.5 s - d) with
+                // s = sigma / tau, written as the product because the difference cancels at
+                // large d; it is negative here (d > s), so neither term overflows.
+                let s = sigma / tau;
+                2.0 * (s * (0.5 * s - d)).exp() - erfcx_nonneg(-z) * gauss
+            };
             if v.is_finite() {
                 v.max(0.0)
             } else {
@@ -973,6 +996,44 @@ fn prominence(y: &[f64], i: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scaled form agrees with `exp(arg) * erfc(z)` where that product is representable,
+    /// stays finite and positive where `z > 27` (erfc underflows, exp overflows), and keeps
+    /// the `tau = 0.1 sigma` grid point the clamp of `arg` at 30 used to zero.
+    #[test]
+    fn emg_shape_is_scaled_and_never_nan() {
+        let x: Vec<f64> = (0..21).map(|i| 90.0 + i as f64).collect();
+        let (mu, sigma) = (100.0, 2.0);
+        // Moderate tau: the direct product is exact enough to compare against.
+        let tau = 2.0 * sigma;
+        for (&t, &v) in x.iter().zip(&emg_shape(&x, mu, sigma, tau)) {
+            let arg = 0.5 * (sigma / tau) * (sigma / tau) + (mu - t) / tau;
+            let z = (mu - t) / (std::f64::consts::SQRT_2 * sigma)
+                + sigma / (std::f64::consts::SQRT_2 * tau);
+            let want = arg.exp() * erfc(z);
+            assert!(
+                (v - want).abs() <= 1e-6 * want.max(1e-12),
+                "{t}: {v} vs {want}"
+            );
+        }
+        // tau = 0.1 sigma: z = 7.07 at the apex, arg = 50; tau = 0.02 sigma: z = 35.
+        for frac in [0.1, 0.02, 1e-4] {
+            let shape = emg_shape(&x, mu, sigma, frac * sigma);
+            assert!(
+                shape.iter().all(|v| v.is_finite() && *v >= 0.0),
+                "{shape:?}"
+            );
+            let ss: f64 = shape.iter().map(|v| v * v).sum();
+            // 1e-12 is the floor `emg_improvement` drops a grid point at.
+            assert!(ss > 1e-9, "frac {frac}: grid point dropped, ss {ss}");
+            // As tau -> 0 the EMG tends to the Gaussian, peaked at mu.
+            let apex = shape.iter().cloned().fold(0.0, f64::max);
+            assert!(
+                (shape[10] - apex).abs() < 0.2 * apex,
+                "frac {frac}: {shape:?}"
+            );
+        }
+    }
 
     fn ev(axis: Vec<f64>, traces: Vec<Vec<f64>>, pred: Vec<f64>) -> Evidence {
         let tp = axis.len();

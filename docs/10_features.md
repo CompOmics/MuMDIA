@@ -419,6 +419,21 @@ Names: `spectral_entropy_similarity`, `weighted_spectral_entropy_similarity`
 `obs_spectrum_entropy`, `pred_spectrum_entropy`, `entropy_diff`,
 `entropy_ratio`, `obs_normalized_entropy` (Pielou evenness),
 `normalized_entropy_diff`, `residual_spectrum_entropy`, `entropy_weight_obs`.
+
+Bounded ratios. `entropy_ratio`, `chi_square_pearson` and the window-scaled RT errors
+(`rtw_*`) divide by a quantity that is 0 for a degenerate candidate (a one-fragment
+prediction, an observed fragment without predicted intensity, a window side of zero width)
+and used to reach 1e8 to 7e9 there, which set the column's standard deviation for every other
+row. They are capped at 1000 (`features::RATIO_CAP`, the ceiling `peak_snr` has). The averagine
+isotope ratios of the MS1 family are the closed forms `lambda` and `lambda^2 / 2` instead of a
+quotient that lost them above about 35 kDa. `rank_overlap_top3` and
+`frac_top3_predicted_observed` divide by the number of predicted fragments there are, up to
+three, so a two-fragment candidate can reach 1. The EMG improvement evaluates its shape as
+`erfcx(z) exp(-d^2 / 2)`, which keeps the `tau = 0.1 sigma` grid point a clamp used to zero,
+and `second_component_fraction` starts its deflated power iteration from a vector orthogonal
+to the first eigenvector, where the uniform start returned 0 for fragments of equal norm.
+Names, order and count of the columns are unchanged; a model trained on tables written before
+these changes should be retrained.
 The public `spectral_entropy_similarity_sqrt(obs, pred)` (`entropy.rs:92`) is
 reused by the extraction gate `GateMode::SpectralEntropy` so the kernel is not
 duplicated.

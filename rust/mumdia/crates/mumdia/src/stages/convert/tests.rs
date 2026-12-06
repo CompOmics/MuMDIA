@@ -1605,3 +1605,13 @@ fn a_single_target_without_offsets_stays_all_ion() {
     assert_eq!(t.f64("upper").unwrap(), vec![ALL_ION_WINDOW.2]);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The parabolic apex is computed in f64: in f32 `y0 - 2 y1 + y2` overflows on these
+/// intensities and the centroid stayed on the grid point.
+#[test]
+fn centroid_refines_the_apex_in_f64() {
+    let (mz, it) = centroid(&[500.0, 500.01, 500.02], &[1.0e38, 3.0e38, 2.0e38]);
+    assert_eq!(it, vec![3.0e38]);
+    // delta = 0.5 (y0 - y2) / (y0 - 2 y1 + y2) = 1/6 of the 0.01 spacing.
+    assert!((mz[0] - (500.01 + 0.01 / 6.0)).abs() < 1e-9, "{}", mz[0]);
+}

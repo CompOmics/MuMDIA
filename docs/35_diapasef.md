@@ -466,7 +466,8 @@ its place in the diaPASEF work and its measurements.
   centroids such a fragment consists of, so extract never saw it.
 - `frag_obs_mz` of a rebuilt fragment row is the m/z of its raw events around the apex.
 
-Keys: `retrace.enabled` (false), `retrace.repick` (false), `retrace.im_half_width` (0.015,
+Keys: `retrace.enabled` (false), `retrace.repick` (false), `retrace.repick_refine` (false,
+needs `repick`; section 14, "2D peak proposal"), `retrace.im_half_width` (0.015,
 fragments and MS1), and `retrace.ms1` (true), all omitted
 from the canonical configuration at their defaults. `Config::validate` refuses `repick`
 without `extract.retain_top_peaks >= 2`, with `extract.apex_refine_intensity`, and
@@ -1305,6 +1306,37 @@ it; and the second-pass floor (section 7). They are measured together under G1 t
 before the next release: three seeds on E. coli with entrapment, ProteoBench HYE, and a
 low-input set. The recovered rows also add raw summation to retrace (G5).
 
+**2D peak proposal** (`extract.im_subbands`, `extract.ms1_im_gate`, `retrace.repick_refine`;
+all off, unit-tested and not measured). Three places still treat a candidate's 1/K0 window as
+one bin.
+
+- Extract merges every fragment peak inside the window into one value per scan, the most
+  intense winning, so an interferent 0.025 away in 1/K0 replaces the candidate's own fragment,
+  and the apex is chosen on fragment counts with no agreement in 1/K0 between them.
+  `extract.im_subbands` slides a band of 0.02 over the candidate's peaks in steps of 0.005,
+  scores each band by the most distinct fragments it holds in three consecutive scans (then by
+  their intensity), takes the middle band of the best run, and drops the candidate's peaks
+  outside it before the scan groups are formed. A candidate whose peaks fit one band is
+  unchanged.
+- Extract's MS1 reads sum every peak of the m/z window over the whole mobility range of the
+  frame. `extract.ms1_im_gate` keeps them to the candidate's 1/K0 window. This reaches the
+  support gate and the RT bootstrap pass, which read extract's MS1 and not retrace's.
+- `retrace.repick` scores a peak over the frames within 1.5 s of it, by `cos x ln(1 + I)`,
+  and keeps the retention time extract proposed. `retrace.repick_refine` scores it on the
+  nearest isolating frame and one either side (a window in cycles), by
+  `cos^2 x ln(1 + cos^2 x S)`, the signal the library pattern explains, and moves the apex to
+  the signal-weighted mean retention time of the winning band over two cycles either side.
+
+They are to be measured after the reader and calibration fixes of the same review, because
+those may already close part of the gap these keys address. Each key is its own arm, and
+`repick_refine` and `im_subbands` also as a pair. Gates before any of them is recommended,
+under docs/20: three NN seeds; precursors per run at `run_psm_q` 1% on ProteoBench HYE and on
+one low-input set (200 pg or 250 pg); the E. coli entrapment FDP at a reported 1% no higher
+than the control's range; 0 identifications in blanks; the decoy fraction; species-weighted
+|eps| on HYE, because a moved apex moves the quantification window; and the process-tree peak
+and wall, since `im_subbands` sorts each candidate's peaks once more. 3D input is untouched:
+none of the three reads anything without per-peak 1/K0, and each is left out of the canonical
+configuration at its default.
 Each TIMS-only key moves to `auto` (or, for the valley fractions, to a TIMS default) only in
 its own change, with entrapment and a second acquisition. The entrapment FASTA is made with
 `bench/make_entrapment_fasta.py`; its ratio is a property of the library (0.563430 for the

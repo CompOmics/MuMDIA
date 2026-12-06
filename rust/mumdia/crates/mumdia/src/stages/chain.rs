@@ -469,6 +469,12 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
     // A run left without a calibration is extracted over the whole gradient; say so now,
     // with the causes the library points to, rather than only in the end summary.
     crate::stages::rt_health::warn_after_fit(&d("cal.json"), out_dir, lib_f);
+    // The bootstrap search's mass calibration when it fitted one, else the seed's. The Q1
+    // calibration and extract read the same one.
+    let mass_cal = recal
+        .as_ref()
+        .and_then(|r| r.mass_cal.clone())
+        .unwrap_or_else(|| format!("{seed}.masscal.json"));
     // The Q1 calibration of a scanning-quadrupole run (`rt_im_train.q1_calibrate`), added to
     // the `cal.json` just written. Like retrace, the RT bootstrap pass, which only collects
     // anchors, skips it, unless that pass's extract decides per fragment
@@ -478,7 +484,6 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
         && (retrace_allowed || cfg.extract.q1_fragments.on() || q1_dec)
     {
         info!(stage = %"q1-calibrate", "run: stage start");
-        let mass_cal = format!("{seed}.masscal.json");
         crate::stages::q1cal::run(crate::stages::q1cal::Q1CalParams {
             seed_psms: seed,
             ms2: &co.ms2,
@@ -507,11 +512,6 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
 
     let psms = d("psms_extracted.parquet");
     let chrom = d("chromatograms.parquet");
-    // The bootstrap search's mass calibration when it fitted one, else the seed's.
-    let mass_cal = recal
-        .as_ref()
-        .and_then(|r| r.mass_cal.clone())
-        .unwrap_or_else(|| format!("{seed}.masscal.json"));
     // Under `retrace.enabled`, extract writes its centroid traces aside, with their
     // per-point 1/K0, and retrace writes `chromatograms.parquet` from the raw events, so
     // every later stage reads the usual path.
@@ -522,8 +522,10 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
         chrom.clone()
     };
     info!(stage = %"extract", "run: stage start");
+    // The MS1 offset is learned at the anchor cut every other anchor consumer uses: on a
+    // seed short of anchors the unrelaxed `q_train` left it with too few to fit.
     let mut ext_cfg =
-        crate::stages::ms1cal::extract_cfg(&cfg.extract, seed, &co.ms1, cfg.rt_im_train.q_train)?;
+        crate::stages::ms1cal::extract_cfg(&cfg.extract, seed, &co.ms1, rt_cfg.q_train)?;
     // The ZT Scan keys: the per-fragment Q1 decision and the Q1-deconvolved evidence read the
     // calibration just written to cal.json.
     crate::stages::q1frag::configure_extract(cfg, Some(&d("cal.json")), &mut ext_cfg)?;

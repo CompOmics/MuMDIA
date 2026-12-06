@@ -229,7 +229,9 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     // 13. entropy_diff
     let ent_diff = fin(obs_ent - pred_ent);
     // 14. entropy_ratio
-    let ent_ratio = fin(obs_ent / (pred_ent + EPS));
+    // Bounded: a single-fragment prediction has entropy 0 and otherwise sends the ratio to
+    // ~1e10, which flattens the column's z-scores for every other row.
+    let ent_ratio = fin(obs_ent / (pred_ent + EPS)).min(super::RATIO_CAP);
 
     // 15. obs_normalized_entropy (Pielou evenness); 0 if n_matched < 2
     let n_matched = o.iter().filter(|x| x.is_finite() && **x > 0.0).count();

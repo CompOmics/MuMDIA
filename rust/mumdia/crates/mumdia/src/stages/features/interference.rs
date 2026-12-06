@@ -387,7 +387,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
                     g[i * m + j] -= lam1 * v1[i] * v1[j];
                 }
             }
-            let (lam2, _) = power_top(&g, m);
+            let (lam2, _) = power_top_from(&g, m, deflation_seed(&v1));
             second_component_fraction = (lam2.max(0.0) / trace).clamp(0.0, 1.0);
         }
     }
@@ -610,6 +610,29 @@ fn mean_of_loo(vals: &[f64]) -> f64 {
 /// them has its parity. Both tests are exact bit-pattern comparisons, never a tolerance,
 /// so the returned pair is the one the full 100 iterations return.
 fn power_top(g: &[f64], m: usize) -> (f64, Vec<f64>) {
+    power_top_from(g, m, vec![1.0 / (m as f64).sqrt(); m])
+}
+
+/// Start vector for the power iteration on a matrix deflated by `v1`: the basis vector `v1`
+/// weighs least, with its `v1` component removed. The uniform start of [`power_top`] is
+/// (nearly) `v1` itself when the fragments have equal norms, and the deflated matrix maps
+/// it to 0 or to rounding noise.
+fn deflation_seed(v1: &[f64]) -> Vec<f64> {
+    let mut k = 0usize;
+    for i in 1..v1.len() {
+        if v1[i].abs() < v1[k].abs() {
+            k = i;
+        }
+    }
+    let mut seed: Vec<f64> = v1.iter().map(|&x| -v1[k] * x).collect();
+    if let Some(s) = seed.get_mut(k) {
+        *s += 1.0;
+    }
+    seed
+}
+
+/// [`power_top`] from the start vector `v` (any scale; the first step normalises).
+fn power_top_from(g: &[f64], m: usize, mut v: Vec<f64>) -> (f64, Vec<f64>) {
     const ITERATIONS: usize = 100;
     if m == 0 {
         return (0.0, Vec::new());
@@ -617,7 +640,6 @@ fn power_top(g: &[f64], m: usize) -> (f64, Vec<f64>) {
     let same = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
     // `prev` is the iterate before `v`, `nv` the one being computed. Three buffers reused
     // across the iterations; `nv` used to be a fresh allocation on every one of them.
-    let mut v = vec![1.0 / (m as f64).sqrt(); m];
     let mut nv = vec![0.0f64; m];
     let mut prev: Vec<f64> = vec![0.0f64; m];
     let mut have_prev = false;
@@ -779,5 +801,36 @@ mod tests {
             }
         }
         assert_eq!(cases, 14 * 6);
+    }
+
+    /// Equal-norm orthogonal fragments: every eigenvalue of the Gram matrix is equal, the
+    /// uniform start is the first eigenvector, and the second eigenvalue is 1 / m of the
+    /// trace (it read 0 from the uniform start).
+    #[test]
+    fn deflated_second_eigenvalue_of_equal_norm_fragments() {
+        for m in [2usize, 4] {
+            let mut g = vec![0.0f64; m * m];
+            for i in 0..m {
+                g[i * m + i] = 3.0;
+            }
+            let (lam1, v1) = power_top(&g, m);
+            assert!((lam1 - 3.0).abs() < 1e-12);
+            for i in 0..m {
+                for j in 0..m {
+                    g[i * m + j] -= lam1 * v1[i] * v1[j];
+                }
+            }
+            assert!(
+                power_top(&g, m).0.abs() < 1e-9,
+                "the uniform start still finds it"
+            );
+            let (lam2, v2) = power_top_from(&g, m, deflation_seed(&v1));
+            assert!((lam2 - 3.0).abs() < 1e-9, "m {m}: {lam2}");
+            assert!(dot(&v1, &v2).abs() < 1e-9);
+        }
+        // One fragment: nothing is left after deflation.
+        let (lam1, v1) = power_top(&[2.0], 1);
+        let d = [2.0 - lam1 * v1[0] * v1[0]];
+        assert_eq!(power_top_from(&d, 1, deflation_seed(&v1)).0, 0.0);
     }
 }

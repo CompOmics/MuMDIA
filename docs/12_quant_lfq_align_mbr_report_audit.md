@@ -901,6 +901,36 @@ the sum of `p` over the 3 largest fragments of `S`, a per-candidate constant.
   fills part of the window. Level 2 removes interference that inflates one fragment
   throughout it.
 
+**Robust pattern fit** (`quant.pattern_robust`, default off, benchmark-gated). The fit above
+judges a cell against a model the cell is part of, and the standard deviation of that model
+grows with it (`0.5 mu`). A fragment that carries two thirds or more of the pattern
+(`p0 >= 2 p_rest`) therefore never exceeds one standard deviation: its weight stays 1, the
+winsorisation never clips it, and the quantity follows interference on that fragment without
+bound. Below two thirds the inflation is `1 / (1 - 0.5 p0 / p_rest)`. With the key on:
+
+- each cell (level 1) and each area (level 2) is judged against the fit of the other
+  fragments, `(num - w x) / (den - w p)`, so its own interference does not raise its own
+  expectation;
+- the weight is Huber up to 3 standard deviations of excess and `h R^2 / r^3` beyond
+  (`R = 3`), so the pull `w x` of a gross excess falls to 0 where the Huber weight leaves a
+  constant `h sd`;
+- a cell past 3 standard deviations is replaced by its expectation, where the default
+  winsorises it one standard deviation above;
+- both levels iterate until the fit moves by less than 1e-9 relative, 50 passes at most.
+
+On data that follow the pattern exactly the two fits agree. A synthetic candidate whose top
+fragment holds 70% of the pattern and carries interference of 1e3 to 1e12 keeps its clean
+quantity within 2% under the key, where the default returns more than a fifth of the
+interference (`quant_pattern::tests::robust_fit_survives_interference_on_a_dominant_fragment`).
+It has no known-ratio measurement. Before it can replace the default it owes, under the
+policy of docs/20: species-weighted |eps|, CV and per-species SD on the sets of "Default
+quantification recipe" (the human SD of the Q Exactive AIF set, which rose under the recipe,
+is the number it is expected to move), three seeds, and unchanged missingness. Whichever
+value the key has, a sample or library intensity that is not finite now takes no part in the
+fit (it used to leave the candidate without a quantity), and the dispersion's per-cell
+variance is computed in two passes, which moves `phi`, and with it every pattern quantity, in
+its last bits.
+
 `phi` is one dispersion per experiment and reads no condition or species label. Take each
 candidate quantified in at least 3 runs, with at least 3 fragments whose area sum is
 positive. Divide each run's fragment areas by the run's share of the candidate's total area.

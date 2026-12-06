@@ -1850,16 +1850,65 @@ fn prec_tol(cfg: &ExtractConfig) -> f64 {
 
 /// [`sum_near`] in the MS1 scan nearest `j` and its `half` neighbours either side: the
 /// maximum over those scans (`extract.ms1_scan_halfwidth`; 0 reads scan `j` only).
+#[cfg(test)]
 fn ms1_near(scans: &[Ms1Scan], j: usize, half: usize, target: f64, tol_ppm: f64) -> f32 {
+    ms1_near_im(scans, j, half, target, tol_ppm, None)
+}
+
+/// Sum peak intensities of `s` within `tol_ppm` of `target`, keeping only peaks whose
+/// 1/K0 lies in `im` (`extract.ms1_im_gate`) when both `im` and per-peak 1/K0 are present.
+fn sum_near_im(s: &Ms1Scan, target: f64, tol_ppm: f64, im: Option<(f32, f32)>) -> f32 {
+    match (im, s.im.as_deref()) {
+        (Some((lo, hi)), Some(pim)) => {
+            let (a, b) = ppm_bounds(target, tol_ppm);
+            let first = s.mz.partition_point(|&m| (m as f64) < a);
+            let mut acc = 0.0f32;
+            for ((&m, &v), &x) in s.mz.iter().zip(&s.intensity).zip(pim).skip(first) {
+                if (m as f64) > b {
+                    break;
+                }
+                if x >= lo && x <= hi {
+                    acc += v;
+                }
+            }
+            acc
+        }
+        _ => sum_near(&s.mz, &s.intensity, target, tol_ppm),
+    }
+}
+
+/// [`ms1_near`] over the peaks whose 1/K0 lies in `im` (`extract.ms1_im_gate`): every peak
+/// with `im = None` or in a scan without per-peak 1/K0.
+fn ms1_near_im(
+    scans: &[Ms1Scan],
+    j: usize,
+    half: usize,
+    target: f64,
+    tol_ppm: f64,
+    im: Option<(f32, f32)>,
+) -> f32 {
     ms1_neighbours(j, half, scans.len())
-        .map(|k| sum_near(&scans[k].mz, &scans[k].intensity, target, tol_ppm))
+        .map(|k| sum_near_im(&scans[k], target, tol_ppm, im))
         .fold(0.0f32, f32::max)
 }
 
 /// [`ms1_near`] of one target at each MS1 scan of `js` (the scan nearest each point of a
 /// trace): the same values, with every scan summed once. Neighbouring points read
 /// overlapping scans (`2 * half + 1` each), which `ms1_near` per point summed again.
+#[cfg(test)]
 fn ms1_xic(scans: &[Ms1Scan], js: &[usize], half: usize, target: f64, tol_ppm: f64) -> Vec<f32> {
+    ms1_xic_im(scans, js, half, target, tol_ppm, None)
+}
+
+/// [`ms1_near_im`] of one target at each MS1 scan of `js`, with every scan summed once.
+fn ms1_xic_im(
+    scans: &[Ms1Scan],
+    js: &[usize],
+    half: usize,
+    target: f64,
+    tol_ppm: f64,
+    im: Option<(f32, f32)>,
+) -> Vec<f32> {
     let (Some(&j_min), Some(&j_max)) = (js.iter().min(), js.iter().max()) else {
         return Vec::new();
     };
@@ -1870,13 +1919,124 @@ fn ms1_xic(scans: &[Ms1Scan], js: &[usize], half: usize, target: f64, tol_ppm: f
         .map(|&j| {
             ms1_neighbours(j, half, scans.len())
                 .map(|k| {
-                    *memo[k - base].get_or_insert_with(|| {
-                        sum_near(&scans[k].mz, &scans[k].intensity, target, tol_ppm)
-                    })
+                    *memo[k - base]
+                        .get_or_insert_with(|| sum_near_im(&scans[k], target, tol_ppm, im))
                 })
                 .fold(0.0f32, f32::max)
         })
         .collect()
+}
+
+/// `extract.im_subbands`: the width of the 1/K0 band and the step it slides by, in the
+/// units of [`Hit::im`] (1e-4): 0.02 and 0.005.
+const SUBBAND_WIDTH: u16 = 200;
+const SUBBAND_STEP: u16 = 50;
+
+/// The 1/K0 band (inclusive bounds, [`Hit::im`] units) of `extract.im_subbands` for one
+/// candidate's peaks `(rt, 1/K0, fragment, intensity)`; a peak without 1/K0 (0) is not read.
+/// `None` when no peak carries 1/K0 or one band holds them all, and the caller then keeps
+/// every peak.
+///
+/// A band's score is the largest sum, over three consecutive scans (of the scans in which
+/// the candidate has any peak), of each scan's number of distinct fragments in the band,
+/// then the summed intensity of those scans. A fragment present in all three scans counts
+/// three times: the sum rewards fragments that persist, and is not the number of distinct
+/// fragments of the three scans together. Fragments of one precursor share a 1/K0, so the band that holds the precursor
+/// holds a scan triple with most of its fragments, while a band on an interferent of one
+/// fragment's m/z holds one. Among the bands with the best count, the most intense; and of
+/// the run of adjacent bands with that same count around it, the middle one, so the band
+/// is centred on the ions instead of ending on them.
+fn best_subband(peaks: &[(f64, u16, u16, f32)]) -> Option<(u16, u16)> {
+    let mut pk: Vec<(f64, u16, u16, f32)> = peaks.iter().copied().filter(|p| p.1 > 0).collect();
+    let (lo, hi) = pk
+        .iter()
+        .fold((u16::MAX, 0u16), |(a, b), p| (a.min(p.1), b.max(p.1)));
+    if pk.is_empty() || hi - lo <= SUBBAND_WIDTH {
+        return None;
+    }
+    pk.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)).then(a.1.cmp(&b.1)));
+    // The scans, ascending, and each peak's scan.
+    let mut scan_of: Vec<usize> = Vec::with_capacity(pk.len());
+    let mut n_scans = 0usize;
+    for (i, p) in pk.iter().enumerate() {
+        if i == 0 || p.0.to_bits() != pk[i - 1].0.to_bits() {
+            n_scans += 1;
+        }
+        scan_of.push(n_scans - 1);
+    }
+    // Bands start one width below the lowest peak, so one can end on it.
+    let first = lo.saturating_sub(SUBBAND_WIDTH - SUBBAND_STEP);
+    let n_bands = ((hi - first) / SUBBAND_STEP) as usize + 1;
+    let mut score: Vec<(usize, f64)> = Vec::with_capacity(n_bands);
+    let mut count = vec![0usize; n_scans];
+    let mut inten = vec![0.0f64; n_scans];
+    for k in 0..n_bands {
+        let a = first + k as u16 * SUBBAND_STEP;
+        let b = a.saturating_add(SUBBAND_WIDTH);
+        count.fill(0);
+        inten.fill(0.0);
+        // Peaks are sorted by scan then fragment, so a fragment's peaks in a scan are
+        // adjacent and it is counted once.
+        let mut last: Option<(usize, u16)> = None;
+        for (p, &s) in pk.iter().zip(&scan_of) {
+            if p.1 < a || p.1 > b {
+                continue;
+            }
+            if last != Some((s, p.2)) {
+                count[s] += 1;
+                last = Some((s, p.2));
+            }
+            inten[s] += p.3 as f64;
+        }
+        let mut best = (0usize, 0.0f64);
+        for s in 0..n_scans {
+            let (l, r) = (s.saturating_sub(1), (s + 1).min(n_scans - 1));
+            let c: usize = count[l..=r].iter().sum();
+            let v: f64 = inten[l..=r].iter().sum();
+            if c > best.0 || (c == best.0 && v > best.1) {
+                best = (c, v);
+            }
+        }
+        score.push(best);
+    }
+    let mut top = 0usize;
+    for k in 1..n_bands {
+        if score[k].0 > score[top].0 || (score[k].0 == score[top].0 && score[k].1 > score[top].1) {
+            top = k;
+        }
+    }
+    let (mut k0, mut k1) = (top, top);
+    while k0 > 0 && score[k0 - 1].0 == score[top].0 {
+        k0 -= 1;
+    }
+    while k1 + 1 < n_bands && score[k1 + 1].0 == score[top].0 {
+        k1 += 1;
+    }
+    let a = first + ((k0 + k1) / 2) as u16 * SUBBAND_STEP;
+    Some((a, a.saturating_add(SUBBAND_WIDTH)))
+}
+
+/// Keep the hits of `extract.im_subbands`'s band, in order, at the front of `hits`; the
+/// number kept. The band is chosen on the hits inside `[rt_lo, rt_hi]`, which are the hits
+/// every score reads, and applies to the padded ones as well.
+fn keep_subband(scans: &[Ms2Scan], hits: &mut [Hit], rt_lo: f64, rt_hi: f64) -> usize {
+    let inside: Vec<(f64, u16, u16, f32)> = hits
+        .iter()
+        .map(|h| (hit_rt(scans, h), h.im, h.frag, h.inten))
+        .filter(|p| !(p.0 < rt_lo || p.0 > rt_hi))
+        .collect();
+    let Some((a, b)) = best_subband(&inside) else {
+        return hits.len();
+    };
+    let mut k = 0usize;
+    for i in 0..hits.len() {
+        let h = hits[i];
+        if h.im == 0 || (h.im >= a && h.im <= b) {
+            hits[k] = h;
+            k += 1;
+        }
+    }
+    k
 }
 
 /// The MS1 scans an MS1 read takes the maximum over: scan `j`, the one nearest the time
@@ -5845,6 +6005,13 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         // unpadded extraction collects (the pad admits no peak to a claim, `Guard::pads`);
         // all of them are kept for the chromatogram traces.
         let (lo_c, hi_c) = (rt_lo[cid as usize], rt_hi[cid as usize]);
+        // `extract.im_subbands`: only the peaks of the candidate's best 1/K0 band go on.
+        let hits: &mut [Hit] = if p.cfg.im_subbands {
+            let k = keep_subband(scans, hits, lo_c, hi_c);
+            &mut hits[..k]
+        } else {
+            hits
+        };
         let mut inner: Vec<Hit>;
         let (hits, padded_hits): (&mut [Hit], Option<&mut [Hit]>) = if trace_pad_s > 0.0 {
             inner = hits
@@ -5984,6 +6151,16 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
 
         let c = lib.cand(cid);
 
+        // `extract.ms1_im_gate`: the candidate's 1/K0 window, which its MS1 reads keep to.
+        let ms1_im: Option<(f32, f32)> = match (&guard.win.im_lo, &guard.win.im_hi) {
+            // A candidate without a window (`-inf`, `+inf`) reads every peak, including
+            // one whose 1/K0 is NaN, which no interval test admits.
+            (Some(lo), Some(hi)) if p.cfg.ms1_im_gate => {
+                let (a, b) = (lo[cid as usize], hi[cid as usize]);
+                (a.is_finite() && b.is_finite()).then_some((a, b))
+            }
+            _ => None,
+        };
         // MS1 apex isotope intensities at a given RT (nearest MS1 scan). Factored
         // so both the selected apex (rank 0) and any promoted alternate peak (#7)
         // compute their own MS1 evidence at their own apex RT. Computed BEFORE the
@@ -5998,7 +6175,9 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             let z = c.charge as f64;
             let sp = ISOTOPE_SPACING / z;
             let tol = prec_tol(p.cfg);
-            let at = |mz: f64| Some(ms1_near(ms1_scans, j, h, mz * p.cfg.ms1_shift(), tol) as f64);
+            let at = |mz: f64| {
+                Some(ms1_near_im(ms1_scans, j, h, mz * p.cfg.ms1_shift(), tol, ms1_im) as f64)
+            };
             (
                 at(c.precursor_mz - sp),
                 at(c.precursor_mz),
@@ -6682,7 +6861,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                     let js = js.get_or_insert_with(|| {
                         t_grid.iter().map(|&r| nearest_index(&ms1_rts, r)).collect()
                     });
-                    ms1_xic(ms1_scans, js, p.cfg.ms1_scan_halfwidth, mz, tol)
+                    ms1_xic_im(ms1_scans, js, p.cfg.ms1_scan_halfwidth, mz, tol, ms1_im)
                 };
                 // The MS1 XICs carry no per-point 1/K0. With the list written every row's list is
                 // as long as its trace, so these hold +0.0, "no 1/K0", at every point.
@@ -6771,7 +6950,14 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                         {
                             let lib_mz = c.precursor_mz + dmz;
                             let mz = lib_mz * p.cfg.ms1_shift();
-                            let ints = ms1_xic(ms1_scans, &js, p.cfg.ms1_scan_halfwidth, mz, tol);
+                            let ints = ms1_xic_im(
+                                ms1_scans,
+                                &js,
+                                p.cfg.ms1_scan_halfwidth,
+                                mz,
+                                tol,
+                                ms1_im,
+                            );
                             chrom_q1.push((
                                 cid,
                                 nm.to_string(),

@@ -178,8 +178,11 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     const RATIO_CAP: f64 = 10.0;
     let r10 = ratio(i1, i0, RATIO_CAP);
     let r20 = ratio(i2, i0, RATIO_CAP);
-    let tr10 = t[1] / (t[0] + EPS);
-    let tr20 = t[2] / (t[0] + EPS);
+    // The Poisson ratios in closed form: T1/T0 = lambda, T2/T0 = lambda^2 / 2. Dividing the
+    // weights loses them once exp(-lambda) falls under EPS (above ~35 kDa).
+    let lambda = (mumdia_core::constants::AVERAGINE_LAMBDA_PER_DA * mass).max(0.0);
+    let tr10 = lambda;
+    let tr20 = 0.5 * lambda * lambda;
     let dev1 = fin((r10 - tr10).abs());
     let dev2 = fin((r20 - tr20).abs());
     let m1_frac = ratio(im1, i0 + i1 + i2, RATIO_CAP);

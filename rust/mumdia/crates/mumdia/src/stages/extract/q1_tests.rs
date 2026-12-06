@@ -125,3 +125,105 @@ fn the_steps_of_a_cycle_collapse_to_one_group_at_its_central_step() {
     let off = ScanGroups::empty_on(&[0.123456], 2);
     assert!(cycle_groups(&off, &scans, &grid, pm, &cand, &model).is_none());
 }
+
+/// TIMS-09 (1): a candidate's three fragments co-elute at 1/K0 0.900; an interferent
+/// with the m/z of fragment 0 co-elutes 0.025 higher, ten times as intense. Merged over
+/// the window it replaces fragment 0; the band keeps the candidate's own peak.
+#[test]
+fn the_subband_separates_a_co_eluting_interferent_of_the_same_mz() {
+    let mut pk: Vec<(f64, u16, u16, f32)> = Vec::new();
+    for s in 0..5 {
+        let rt = 100.0 + s as f64;
+        for f in 0..3u16 {
+            pk.push((rt, 9000 + f, f, 100.0));
+        }
+        pk.push((rt, 9250, 0, 1000.0));
+    }
+    let (a, b) = best_subband(&pk).unwrap();
+    assert!(a <= 9000 && (9002..9250).contains(&b), "band {a}..{b}");
+    // Centred on the ions, not ending on them.
+    assert!((8850..=8950).contains(&a), "band {a}..{b}");
+    // One fragment, even alone in its scans and brighter, does not take the band from
+    // three that agree.
+    let mut far = pk.clone();
+    far.extend((0..5).map(|s| (200.0 + s as f64, 9600, 1, 5000.0)));
+    assert_eq!(best_subband(&far), Some((a, b)));
+    // Peaks within one band, or without 1/K0: nothing to choose.
+    assert_eq!(best_subband(&pk[..3]), None);
+    assert_eq!(best_subband(&[(1.0, 0, 0, 1.0), (2.0, 0, 1, 1.0)]), None);
+}
+
+/// The band filter keeps the hits of the band, in order, and every hit without 1/K0.
+#[test]
+fn keep_subband_filters_hits_in_place() {
+    let scan = |rt: f64| Ms2Scan {
+        scan_index: 0,
+        rt_seconds: rt,
+        window: IsolationWindow {
+            target_mz: 400.0,
+            lower_mz: 399.9,
+            upper_mz: 400.1,
+            im_lower: None,
+            im_upper: None,
+        },
+        peaks: Vec::new(),
+        im: None,
+    };
+    let scans: Vec<Ms2Scan> = (0..5).map(|s| scan(100.0 + s as f64)).collect();
+    let hit = |s: u32, frag: u16, im: u16, inten: f32| Hit {
+        scan: s,
+        frag,
+        inten,
+        obs_mz: 500.0,
+        im,
+    };
+    let mut hits: Vec<Hit> = Vec::new();
+    for s in 0..5u32 {
+        for f in 0..3u16 {
+            hits.push(hit(s, f, 9000, 100.0));
+        }
+        hits.push(hit(s, 0, 9250, 1000.0));
+    }
+    hits.push(hit(4, 2, 0, 7.0));
+    let k = keep_subband(&scans, &mut hits, 0.0, 1e9);
+    assert_eq!(k, 16);
+    assert!(hits[..k].iter().all(|h| h.im == 9000 || h.im == 0));
+    assert_eq!(hits[k - 1].inten, 7.0);
+    // Outside the RT window nothing votes, so nothing is dropped.
+    let mut again = hits[..k].to_vec();
+    again.push(hit(0, 0, 9250, 1000.0));
+    assert_eq!(keep_subband(&scans, &mut again, 500.0, 600.0), 17);
+}
+
+/// TIMS-09 (3): the MS1 read keeps to the candidate's 1/K0 window on a scan that carries
+/// 1/K0, and reads every peak without a window or without 1/K0.
+#[test]
+fn ms1_near_im_reads_the_peaks_of_the_mobility_window() {
+    let scan = |im: Option<Vec<f32>>| Ms1Scan {
+        scan_index: 0,
+        rt_seconds: 1.0,
+        mz: vec![600.0, 600.001, 700.0],
+        intensity: vec![100.0, 900.0, 5.0],
+        im,
+    };
+    let four = [scan(Some(vec![0.90, 1.20, 0.90]))];
+    assert_eq!(ms1_near_im(&four, 0, 0, 600.0, 5.0, None), 1000.0);
+    assert_eq!(
+        ms1_near_im(&four, 0, 0, 600.0, 5.0, Some((0.85, 0.95))),
+        100.0
+    );
+    assert_eq!(ms1_near_im(&four, 0, 0, 600.0, 5.0, Some((1.0, 1.1))), 0.0);
+    assert_eq!(
+        ms1_xic_im(&four, &[0, 0], 0, 600.0, 5.0, Some((0.85, 0.95))),
+        vec![100.0, 100.0]
+    );
+    let three = [scan(None)];
+    assert_eq!(
+        ms1_near_im(&three, 0, 0, 600.0, 5.0, Some((0.85, 0.95))),
+        1000.0
+    );
+    assert_eq!(
+        ms1_xic_im(&three, &[0], 0, 600.0, 5.0, Some((0.85, 0.95))),
+        vec![1000.0]
+    );
+}

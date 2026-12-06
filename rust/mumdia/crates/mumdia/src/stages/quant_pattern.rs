@@ -65,6 +65,13 @@ pub const PATTERN_KAPPA: f64 = 0.5;
 pub const PATTERN_HUBER: f64 = 1.0;
 /// Reweighting passes (each fit is evaluated once more after the last).
 pub const PATTERN_ITERATIONS: usize = 6;
+/// `quant.pattern_robust`: the excess, in standard deviations, past which a cell's weight
+/// redescends and the cell is replaced by its expectation.
+pub const PATTERN_REDESCEND: f64 = 3.0;
+/// `quant.pattern_robust`: reweighting stops at this relative change of the fit, or after
+/// this many passes.
+const PATTERN_ROBUST_TOL: f64 = 1e-9;
+const PATTERN_ROBUST_PASSES: usize = 50;
 /// The cells whose mean lies between these quantiles of the means estimate `phi`.
 const DISPERSION_QUANTILES: (f64, f64) = (0.2, 0.6);
 /// A candidate needs this many runs, and this many fragments with a positive area sum, for
@@ -196,12 +203,12 @@ fn top_mask(p: &[f64], ok: &[bool], k: usize) -> Vec<bool> {
 }
 
 /// The library intensity the pattern rules weigh each slot by: `pred ^ PATTERN_GAMMA`, a
-/// NaN intensity counting as 0.
+/// non-finite intensity counting as 0 (an infinite one made every pattern sum infinite).
 fn pattern_intensity(pred: &[f32]) -> Vec<f64> {
     pred.iter()
         .map(|&v| {
             let v = v as f64;
-            let v = if v.is_nan() { 0.0 } else { v };
+            let v = if v.is_finite() { v } else { 0.0 };
             v.powf(PATTERN_GAMMA)
         })
         .collect()
@@ -225,6 +232,36 @@ fn huber_excess(x: f64, mu: f64, var: f64, h: f64) -> f64 {
         h / r.max(1e-300)
     } else {
         1.0
+    }
+}
+
+/// The weight of `quant.pattern_robust`: Huber up to [`PATTERN_REDESCEND`] standard
+/// deviations of excess, and `h R^2 / r^3` beyond, so a cell's pull `w x` falls to 0 as the
+/// excess grows instead of staying at `h` standard deviations. Returns the weight and
+/// whether the cell is past the redescending point.
+fn redescending_excess(x: f64, mu: f64, var: f64, h: f64) -> (f64, bool) {
+    let r = (x - mu) / var.sqrt();
+    if r > PATTERN_REDESCEND {
+        (
+            h * PATTERN_REDESCEND * PATTERN_REDESCEND / (r * r * r),
+            true,
+        )
+    } else {
+        (huber_excess(x, mu, var, h), false)
+    }
+}
+
+/// `(num - w x) / (den - w p)`: the weighted ratio without one term, which is the reference
+/// a cell is judged against under `quant.pattern_robust`; `full` when nothing else carries
+/// weight. A cell judged against a fit it is part of raises its own expectation and, with
+/// it, its own standard deviation (`0.5 mu`): a fragment holding two thirds of the pattern
+/// then never exceeds one standard deviation, however large its interference.
+fn leave_one_out(num: f64, den: f64, w: f64, x: f64, p: f64, full: f64) -> f64 {
+    let d = den - w * p;
+    if d > 0.0 && d > 1e-12 * den {
+        ((num - w * x) / d).max(0.0)
+    } else {
+        full
     }
 }
 
@@ -255,11 +292,19 @@ pub type PatternQuantity = (Option<f64>, usize, &'static str);
 
 /// The quantity of one candidate in one run under `pattern_fit` (`profile = false`) or
 /// `pattern_profile` (`profile = true`).
+///
+/// `robust` is `quant.pattern_robust` (benchmark-gated, off by default). Off, both levels
+/// are the seven fixed passes from the unweighted mean. On, each cell (level 1) and each
+/// area (level 2) is judged against the fit of the OTHER fragments (`leave_one_out`) with
+/// the redescending weight (`redescending_excess`), the passes run to convergence, and a
+/// cell past the redescending point is replaced by its expectation instead of being
+/// winsorised one standard deviation above it.
 pub fn pattern_quantity(
     inp: &PatternInput,
     phi: f64,
     phi_cell: f64,
     profile: bool,
+    robust: bool,
 ) -> PatternQuantity {
     let nt = inp.rt.len();
     let nf = inp.pred.len();
@@ -290,42 +335,75 @@ pub fn pattern_quantity(
     if !fit.iter().any(|&b| b) {
         return (None, n_sel, "no_belonging_pattern_fragments");
     }
+    // A non-finite sample takes no part in the fit: with any weight, even 0, it made `g`
+    // NaN and the candidate unquantified.
+    let xs: Vec<f64> = inp
+        .x
+        .iter()
+        .map(|&v| if v.is_finite() { v } else { 0.0 })
+        .collect();
+    let cell = |f: usize, t: usize| fit[f] && tm[t] && inp.x[f * nt + t].is_finite();
     // Level 1: the rank-1 cell model.
     let mut w = vec![0.0f64; nf * nt];
     for f in 0..nf {
         for t in 0..nt {
-            if fit[f] && tm[t] {
+            if cell(f, t) {
                 w[f * nt + t] = 1.0;
             }
         }
     }
     let mut g = vec![0.0f64; nt];
-    for it in 0..=PATTERN_ITERATIONS {
+    let (mut dens, mut nums) = (vec![0.0f64; nt], vec![0.0f64; nt]);
+    // The expectation each cell is judged against, and whether it is past redescending.
+    let mut mu_ref = vec![0.0f64; nf * nt];
+    let mut gross = vec![false; nf * nt];
+    let passes = if robust {
+        PATTERN_ROBUST_PASSES
+    } else {
+        PATTERN_ITERATIONS
+    };
+    for it in 0..=passes {
+        let mut moved = 0.0f64;
         for t in 0..nt {
             let (mut den, mut num) = (0.0f64, 0.0f64);
             for f in 0..nf {
                 den += w[f * nt + t] * pp[f];
-                num += w[f * nt + t] * inp.x[f * nt + t];
+                num += w[f * nt + t] * xs[f * nt + t];
             }
-            g[t] = if den > 0.0 { num / den } else { 0.0 };
+            let gt = if den > 0.0 { num / den } else { 0.0 };
+            moved = moved.max((gt - g[t]).abs() / gt.abs().max(f64::MIN_POSITIVE));
+            g[t] = gt;
+            dens[t] = den;
+            nums[t] = num;
         }
-        if it == PATTERN_ITERATIONS {
+        if it == passes || (robust && it > 1 && moved <= PATTERN_ROBUST_TOL) {
             break;
         }
-        for f in 0..nf {
+        for (f, &pf) in pp.iter().enumerate() {
             for t in 0..nt {
                 let i = f * nt + t;
-                w[i] = if fit[f] && tm[t] {
-                    let mu = pp[f] * g[t];
-                    huber_excess(
-                        inp.x[i],
+                if !cell(f, t) {
+                    w[i] = 0.0;
+                    continue;
+                }
+                if robust {
+                    let mu = pf * leave_one_out(nums[t], dens[t], w[i], xs[i], pf, g[t]);
+                    mu_ref[i] = mu;
+                    (w[i], gross[i]) = redescending_excess(
+                        xs[i],
                         mu,
                         noise_var(mu, phi_cell, PATTERN_KAPPA),
                         PATTERN_HUBER,
-                    )
+                    );
                 } else {
-                    0.0
-                };
+                    let mu = pf * g[t];
+                    w[i] = huber_excess(
+                        xs[i],
+                        mu,
+                        noise_var(mu, phi_cell, PATTERN_KAPPA),
+                        PATTERN_HUBER,
+                    );
+                }
             }
         }
     }
@@ -345,12 +423,15 @@ pub fn pattern_quantity(
     let mut row = vec![0.0f64; nt];
     for f in 0..nf {
         for t in 0..nt {
-            let xi = inp.x[f * nt + t];
-            row[t] = if fit[f] && tm[t] {
-                let mu = pp[f] * g[t];
-                xi.min(mu + PATTERN_HUBER * noise_var(mu, phi_cell, PATTERN_KAPPA).sqrt())
-            } else {
+            let i = f * nt + t;
+            let xi = xs[i];
+            row[t] = if !cell(f, t) {
                 xi
+            } else if robust && gross[i] {
+                mu_ref[i]
+            } else {
+                let mu = if robust { mu_ref[i] } else { pp[f] * g[t] };
+                xi.min(mu + PATTERN_HUBER * noise_var(mu, phi_cell, PATTERN_KAPPA).sqrt())
             };
         }
         a[f] = if fit[f] {
@@ -362,23 +443,28 @@ pub fn pattern_quantity(
     // Level 2: the areas against the pattern.
     let mut wf: Vec<f64> = fit.iter().map(|&s| if s { 1.0 } else { 0.0 }).collect();
     let mut c = f64::NAN;
-    for it in 0..=PATTERN_ITERATIONS {
+    for it in 0..=passes {
         let (mut sp, mut sa) = (0.0f64, 0.0f64);
         for f in 0..nf {
             sp += wf[f] * pp[f];
             sa += wf[f] * a[f];
         }
+        let was = c;
         c = if sp > 0.0 { sa / sp } else { f64::NAN };
-        if it == PATTERN_ITERATIONS {
+        let settled = it > 1 && (c - was).abs() <= PATTERN_ROBUST_TOL * c.abs();
+        if it == passes || (robust && settled) {
             break;
         }
         let cc = if c.is_nan() { 0.0 } else { c };
         for f in 0..nf {
-            wf[f] = if fit[f] {
+            wf[f] = if !fit[f] {
+                0.0
+            } else if robust {
+                let mu = pp[f] * leave_one_out(sa, sp, wf[f], a[f], pp[f], cc);
+                redescending_excess(a[f], mu, noise_var(mu, phi, PATTERN_KAPPA), PATTERN_HUBER).0
+            } else {
                 let mu = cc * pp[f];
                 huber_excess(a[f], mu, noise_var(mu, phi, PATTERN_KAPPA), PATTERN_HUBER)
-            } else {
-                0.0
             };
         }
     }
@@ -445,8 +531,8 @@ fn dispersion_finite(runs: &[Vec<CandidateRun>]) -> Option<(f64, usize, usize)> 
             e.1 += tot;
         }
     }
-    // (candidate, fragment) -> (sum, sum of squares) of the run-normalised areas.
-    let mut cells: BTreeMap<(u32, u32), (f64, f64)> = BTreeMap::new();
+    // (candidate, fragment) -> the run-normalised areas, in run order.
+    let mut cells: BTreeMap<(u32, u32), Vec<f64>> = BTreeMap::new();
     for run in runs {
         for cr in run {
             let (nr, sum_tot) = per_cand[&cr.cid];
@@ -455,21 +541,21 @@ fn dispersion_finite(runs: &[Vec<CandidateRun>]) -> Option<(f64, usize, usize)> 
             let f = if tot > 0.0 { mt / tot } else { 0.0 };
             for &(frag, a) in &cr.areas {
                 let an = a * f;
-                let e = cells.entry((cr.cid, frag)).or_insert((0.0, 0.0));
-                e.0 += an;
-                e.1 += an * an;
+                cells.entry((cr.cid, frag)).or_default().push(an);
             }
         }
     }
     let mut npos: BTreeMap<u32, usize> = BTreeMap::new();
-    for (&(c, _), &(s1, _)) in &cells {
-        if s1 > 0.0 {
+    let sum = |v: &[f64]| v.iter().fold(0.0f64, |s, &a| s + a);
+    for (&(c, _), v) in &cells {
+        if sum(v) > 0.0 {
             *npos.entry(c).or_default() += 1;
         }
     }
     let mut mm: Vec<f64> = Vec::new();
     let mut vv: Vec<f64> = Vec::new();
-    for (&(c, _), &(s1, s2)) in &cells {
+    for (&(c, _), vals) in &cells {
+        let s1 = sum(vals);
         let nr = per_cand[&c].0;
         let np = npos.get(&c).copied().unwrap_or(0);
         if nr < DISPERSION_MIN_RUNS || s1 <= 0.0 || np < DISPERSION_MIN_FRAGMENTS {
@@ -477,7 +563,14 @@ fn dispersion_finite(runs: &[Vec<CandidateRun>]) -> Option<(f64, usize, usize)> 
         }
         let nrf = nr as f64;
         let m = s1 / nrf;
-        let v = (s2 / nrf - m * m) * (nrf / (nrf - 1.0).max(1.0));
+        // Two passes: `E[x^2] - m^2` cancels to rounding noise, of either sign, when the
+        // runs agree to a part in 1e8. A run without this cell counts as 0, as it did.
+        // Never negative: an input that repeats a candidate's row has more values than runs.
+        let mut dev = (nrf - vals.len() as f64).max(0.0) * m * m;
+        for &a in vals {
+            dev += (a - m) * (a - m);
+        }
+        let v = (dev / nrf) * (nrf / (nrf - 1.0).max(1.0));
         let npf = np as f64;
         let v = v * (npf / (npf - 1.0).max(1.0));
         mm.push(m);
@@ -665,6 +758,101 @@ mod tests {
         );
     }
 
+    /// A dominant fragment (over two thirds of the pattern) with interference of any size:
+    /// the default fit follows the interference without bound, the robust fit returns the
+    /// clean quantity; on clean data the two agree.
+    #[test]
+    fn robust_fit_survives_interference_on_a_dominant_fragment() {
+        let rt = [10.0, 11.0, 12.0, 13.0, 14.0];
+        let pred = [1.0f32, 0.3, 0.25, 0.2];
+        let g = [0.2, 0.7, 1.0, 0.7, 0.2];
+        let p: Vec<f64> = pred
+            .iter()
+            .map(|&v| (v as f64).powf(PATTERN_GAMMA))
+            .collect();
+        assert!(p[0] / p.iter().sum::<f64>() > 2.0 / 3.0);
+        let run = |extra: f64, robust: bool| {
+            let mut x = Vec::new();
+            for (f, pv) in p.iter().enumerate() {
+                for &gt in &g {
+                    x.push(100.0 * pv * gt + if f == 0 { extra } else { 0.0 });
+                }
+            }
+            pattern_quantity(
+                &PatternInput {
+                    x: &x,
+                    rt: &rt,
+                    pred: &pred,
+                    eligible: &[true; 4],
+                    masked: &[],
+                },
+                5.0,
+                5.0,
+                false,
+                robust,
+            )
+            .0
+            .unwrap()
+        };
+        let clean = run(0.0, false);
+        assert!((run(0.0, true) - clean).abs() < 1e-9 * clean);
+        for extra in [1e3, 1e6, 1e12] {
+            let (plain, robust) = (run(extra, false), run(extra, true));
+            assert!(
+                plain > 0.2 * extra,
+                "default fit bounded at {extra}: {plain}"
+            );
+            assert!(
+                (robust - clean).abs() < 0.02 * clean,
+                "interference {extra}: {robust} vs {clean}"
+            );
+        }
+    }
+
+    /// A NaN or infinite sample, or an infinite library intensity, leaves the fit finite.
+    #[test]
+    fn non_finite_input_does_not_poison_the_fit() {
+        let rt = [10.0, 11.0, 12.0];
+        let pred = [1.0f32, 0.5, f32::INFINITY];
+        let x = [1.0, 2.0, 1.0, 0.35, f64::NAN, 0.35, 9.0, f64::INFINITY, 9.0];
+        for robust in [false, true] {
+            let (q, n, status) = pattern_quantity(
+                &PatternInput {
+                    x: &x,
+                    rt: &rt,
+                    pred: &pred,
+                    eligible: &[true; 3],
+                    masked: &[],
+                },
+                5.0,
+                5.0,
+                false,
+                robust,
+            );
+            assert_eq!((n, status), (2, "quantified"));
+            assert!(q.unwrap().is_finite());
+        }
+    }
+
+    /// Runs that agree to a part in 1e9 on large areas: the one-pass variance cancelled to
+    /// rounding noise there; the two-pass one is the small positive number it should be.
+    #[test]
+    fn the_dispersion_variance_does_not_cancel() {
+        let cand = |d: f64| CandidateRun {
+            cid: 1,
+            areas: vec![(0, 1e12 + d), (1, 5e11 - d), (2, 2.5e11 + d), (3, 1e11 - d)],
+        };
+        let runs: Vec<Vec<CandidateRun>> =
+            [0.0, 1e3, -1e3].iter().map(|&d| vec![cand(d)]).collect();
+        let (phi, used, _) = dispersion_label_free(&runs).unwrap();
+        // The one cell between the quantiles has mean 2.5e11 and variance
+        // (2e6 / 3) x 3/2 x 4/3, so phi = 4e6 / 3 / 2.5e11. In one pass the variance is the
+        // difference of two numbers near 6e22, whose rounding error is about 1e7.
+        assert_eq!(used, 1);
+        let want = 4e6 / 3.0 / 2.5e11;
+        assert!((phi - want).abs() < 1e-6 * want, "{phi} vs {want}");
+    }
+
     fn pattern_case(masked: &[bool]) -> PatternQuantity {
         // Four fragments, a Gaussian elution over five samples, fragment 3 interfered.
         let rt = [10.0, 11.0, 12.0, 13.0, 14.0];
@@ -691,6 +879,7 @@ mod tests {
             },
             5.0,
             5.0,
+            false,
             false,
         )
     }

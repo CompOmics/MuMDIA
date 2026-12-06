@@ -160,6 +160,14 @@ fn fit_standardizer(x: &FeatureMatrix, idx: &[u32]) -> (Vec<f64>, Vec<f64>) {
     (mean, std)
 }
 
+/// A standardised value as f32, saturating at the f32 range: a test-fold value far outside
+/// the training fold's spread can exceed it, `as f32` then gives an infinity, and a zero
+/// weight times that infinity is a NaN score. Bit-identical for every value in range.
+#[inline]
+fn narrow_std(z: f64) -> f32 {
+    z.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+}
+
 /// Standardise one row into `out`, which must be exactly as wide as `row`. The
 /// subtraction and division are f64; the result is kept f32 because `xtr` below holds one
 /// standardised copy of the training slice, and that copy is as large as the matrix
@@ -172,7 +180,7 @@ fn fit_standardizer(x: &FeatureMatrix, idx: &[u32]) -> (Vec<f64>, Vec<f64>) {
 #[inline]
 fn std_row_into(row: &[f32], mean: &[f64], std: &[f64], out: &mut [f32]) {
     for (j, o) in out.iter_mut().enumerate() {
-        *o = ((row[j] as f64 - mean[j]) / std[j]) as f32;
+        *o = narrow_std((row[j] as f64 - mean[j]) / std[j]);
     }
 }
 
@@ -185,7 +193,7 @@ fn std_row_into(row: &[f32], mean: &[f64], std: &[f64], out: &mut [f32]) {
 fn score_std_row(w: &[f64], row: &[f32], mean: &[f64], std: &[f64]) -> f64 {
     let mut z = w[0];
     for j in 0..row.len() {
-        let v = ((row[j] as f64 - mean[j]) / std[j]) as f32;
+        let v = narrow_std((row[j] as f64 - mean[j]) / std[j]);
         z += w[j + 1] * v as f64;
     }
     z
@@ -765,8 +773,12 @@ fn fit_prefilter_fold(
 }
 
 /// The starting score for a fold whose stride sample `train_idx` could not be fitted, and that
-/// sample with every target of `outside` the score passes at [`PREFILTER_LOOSEST_FDR`] added,
-/// in row order. Of `init_score` and `fallback_init`, the one that passes more targets over
+/// sample with the top of `outside` added whole, in row order: every row, target or decoy,
+/// that scores at least as high as the weakest target the score passes at
+/// [`PREFILTER_LOOSEST_FDR`]. The rule reads the score and not the label, so the q-values
+/// the fit computes on the sample are those of the full list down to that score. Adding the
+/// targets alone left the decoys among them at one in `stride`, and the sample's q-values
+/// `stride` times too small. Of `init_score` and `fallback_init`, the one that passes more targets over
 /// all of `outside` (where the +1 of the q estimate weighs `stride` times less than in the
 /// sample); `None` when neither passes 10.
 fn with_confident_targets<'a>(
@@ -798,21 +810,30 @@ fn with_confident_targets<'a>(
         return None;
     }
     let before = train_idx.len();
-    train_idx.extend(
-        (0..outside.len())
-            .filter(|&k| pass[k] && k % stride != 0)
-            .map(|k| outside[k]),
-    );
+    train_idx.extend(top_of_the_list(init, outside, &pass, stride));
     train_idx.sort_unstable();
     tracing::info!(
         sampled = before,
-        added_targets = train_idx.len() - before,
+        added_rows = train_idx.len() - before,
         start,
         targets_at_q01 = n_pass,
-        "rescore: prefilter stride sample had too few confident targets; the targets the start \
-         score passes at q 0.1 outside the fold are added"
+        "rescore: prefilter stride sample had too few confident targets; every row outside the \
+         fold that scores at least as high as the weakest target at q 0.1 is added"
     );
     Some((init, train_idx))
+}
+
+/// The rows of `outside` the stride sample does not hold (`k % stride != 0`) whose `score`
+/// is at least the lowest score among the `pass` rows: targets and decoys alike.
+fn top_of_the_list(score: &[f64], outside: &[u32], pass: &[bool], stride: usize) -> Vec<u32> {
+    let floor = (0..outside.len())
+        .filter(|&k| pass[k])
+        .map(|k| score[outside[k] as usize])
+        .fold(f64::INFINITY, f64::min);
+    (0..outside.len())
+        .filter(|&k| k % stride != 0 && score[outside[k] as usize] >= floor)
+        .map(|k| outside[k])
+        .collect()
 }
 
 /// How many targets pass `fdr` under `scores`.
@@ -1889,5 +1910,37 @@ mod tests {
         assert_eq!(all.iter().filter(|&&k| k).count(), 8);
         let none = prefilter_decoy_cut_mask(&scores, &dec, 0.0);
         assert!(none.iter().all(|&k| !k));
+    }
+
+    /// A standardised value beyond the f32 range saturates instead of becoming an infinity,
+    /// so a zero weight on that column leaves the score finite.
+    #[test]
+    fn a_standardised_value_beyond_f32_saturates() {
+        let (row, mean, std) = ([3.0e38f32, 1.0], [0.0, 0.0], [1e-9, 1.0]);
+        let mut out = [0.0f32; 2];
+        std_row_into(&row, &mean, &std, &mut out);
+        assert_eq!(out, [f32::MAX, 1.0]);
+        let z = score_std_row(&[0.5, 0.0, 2.0], &row, &mean, &std);
+        assert_eq!(z, 2.5);
+        assert!(narrow_std(f64::NAN).is_nan());
+    }
+
+    /// The enrichment of a sparse fold takes the top of the list whole: the decoys that
+    /// score among the confident targets come with them, at their full rate.
+    #[test]
+    fn the_enriched_sample_keeps_the_decoys_among_the_confident_targets() {
+        // Rows 0..40, score descending with the row; rows 5, 15 and 25 are decoys, rows up
+        // to 29 are targets that pass. Stride 10 already holds rows 0, 10, 20, 30.
+        let score: Vec<f64> = (0..40).map(|i| 100.0 - i as f64).collect();
+        let outside: Vec<u32> = (0..40).collect();
+        let decoy = |k: usize| matches!(k, 5 | 15 | 25) || k >= 30;
+        let pass: Vec<bool> = (0..40).map(|k| !decoy(k)).collect();
+        let added = top_of_the_list(&score, &outside, &pass, 10);
+        let want: Vec<u32> = (0..30).filter(|k| k % 10 != 0).collect();
+        assert_eq!(added, want);
+        assert!([5u32, 15, 25].iter().all(|d| added.contains(d)));
+        // Target : decoy among the top 30 rows of the sample is the list's own 27 : 3.
+        let n_decoys = added.iter().filter(|&&k| decoy(k as usize)).count();
+        assert_eq!((added.len() + 3 - n_decoys, n_decoys), (27, 3));
     }
 }

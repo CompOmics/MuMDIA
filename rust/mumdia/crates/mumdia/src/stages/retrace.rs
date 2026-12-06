@@ -114,6 +114,12 @@ pub(crate) fn grow_readers_for_chains(chains: usize) -> Option<crate::sched::Bud
 const REPICK_BIN: f64 = 0.002;
 const REPICK_BAND_BINS: usize = 7;
 const REPICK_RT_HW_S: f64 = 1.5;
+// `retrace.repick_refine`: a peak is scored on the isolating frame nearest its apex and
+// REPICK_SCORE_CYCLES such frames either side, its apex RT is refined over REPICK_APEX_CYCLES
+// either side, and neither search leaves REPICK_CYCLE_REACH_S of the proposed apex.
+const REPICK_SCORE_CYCLES: usize = 1;
+const REPICK_APEX_CYCLES: usize = 2;
+const REPICK_CYCLE_REACH_S: f64 = 10.0;
 
 pub struct RetraceParams<'a> {
     /// The diaPASEF `.d` the run was converted from.
@@ -636,6 +642,11 @@ impl Apex {
 /// the fragments against the square-rooted predictions and `I` the prediction-weighted
 /// band intensity. Returns that band's `cos x ln(1 + I)` and its centre; (0, NaN) without
 /// signal. `wins` holds each fragment's TOF window, `pred` its predicted intensity.
+///
+/// With `refine` (`retrace.repick_refine`) the band is chosen by, and the score is,
+/// `cos^2 x ln(1 + cos^2 x S)`, `S` the band's summed fragment signal: `cos^2 x S` is the signal the library pattern explains (the
+/// squared projection of the square-rooted band sums on the square-rooted predictions), so
+/// one bright fragment of another precursor counts for its predicted share only.
 fn joint_score(
     fl: &[(&TofFrame, Vec<(usize, usize)>)],
     wins: &[(u32, u32)],
@@ -643,6 +654,7 @@ fn joint_score(
     scan_im: &[f64],
     a: f64,
     b: f64,
+    refine: bool,
 ) -> (f64, f64) {
     let nb = ((b - a) / REPICK_BIN).ceil().max(1.0) as usize;
     let nf = wins.len();
@@ -682,10 +694,21 @@ fn joint_score(
         }
         dot / (norm_p * n2.sqrt() + 1e-12)
     };
+    // The refined score of band `i`. It also chooses the band under `refine`: chosen by the
+    // key below, one bright fragment of another precursor elsewhere in the 1/K0 window took
+    // the band, and the centre, from a complete weaker peak.
+    let refined = |i: usize, c: f64| {
+        let signal: f64 = (0..nf).map(|f| band[f * nb + i]).sum();
+        c * c * (c * c * signal).ln_1p()
+    };
     let (mut bi, mut bkey, mut bcos) = (0usize, f64::NEG_INFINITY, 0.0);
     for (i, &v) in inten.iter().enumerate() {
         let c = cos(i);
-        let key = c * (v / mx).sqrt();
+        let key = if refine {
+            refined(i, c)
+        } else {
+            c * (v / mx).sqrt()
+        };
         if key > bkey {
             (bi, bkey, bcos) = (i, key, c);
         }
@@ -700,7 +723,84 @@ fn joint_score(
         sw += v;
         sx += v * (a + (j as f64 + 0.5) * REPICK_BIN);
     }
+    if refine {
+        let centre = if sw > 0.0 { sx / sw } else { f64::NAN };
+        return (bkey.max(0.0), centre);
+    }
     (bcos * inten[bi].ln_1p(), sx / sw)
+}
+
+/// Of the frames `j` of `ms2_rt` (ascending) for which `pick(j)` is `Some` (the frames that
+/// isolate a precursor), the one nearest `t0` and up to `n` either side of it, ascending,
+/// none further than [`REPICK_CYCLE_REACH_S`] from `t0`: `t0 +- n` acquisition cycles.
+fn cycles_around<T>(
+    ms2_rt: &[f64],
+    t0: f64,
+    n: usize,
+    pick: impl Fn(usize) -> Option<T>,
+) -> Vec<(usize, T)> {
+    let mid = ms2_rt.partition_point(|&t| t < t0);
+    let mut all: Vec<(usize, T)> = Vec::new();
+    for j in (0..mid).rev() {
+        if t0 - ms2_rt[j] > REPICK_CYCLE_REACH_S || all.len() > n {
+            break;
+        }
+        all.extend(pick(j).map(|x| (j, x)));
+    }
+    all.reverse();
+    let n_left = all.len();
+    for (j, &t) in ms2_rt.iter().enumerate().skip(mid) {
+        if t - t0 > REPICK_CYCLE_REACH_S || all.len() > n_left + n {
+            break;
+        }
+        all.extend(pick(j).map(|x| (j, x)));
+    }
+    if all.is_empty() {
+        return all;
+    }
+    // The nearest frame is the last on the left or the first on the right (the left on a tie).
+    let dist = |k: usize| (ms2_rt[all[k].0] - t0).abs();
+    let centre = if n_left == 0 {
+        0
+    } else if n_left == all.len() || dist(n_left - 1) <= dist(n_left) {
+        n_left - 1
+    } else {
+        n_left
+    };
+    all.truncate(centre + n + 1);
+    all.drain(..centre.saturating_sub(n));
+    all
+}
+
+/// A frame that isolates a precursor: its retention time, its events, and the scan ranges
+/// of the isolating slots inside the candidate's 1/K0 window.
+type TimedFrame<'a> = (f64, &'a TofFrame, Vec<(usize, usize)>);
+
+/// The apex retention time of `retrace.repick_refine`: the mean of the frames' retention
+/// times weighted by the prediction-weighted signal of the fragments inside
+/// `centre +- half` in 1/K0. `None` without signal.
+fn refined_apex(
+    fl: &[TimedFrame],
+    wins: &[(u32, u32)],
+    pred: &[f64],
+    scan_im: &[f64],
+    centre: f64,
+    half: f64,
+) -> Option<f64> {
+    let (mut sw, mut st) = (0.0f64, 0.0f64);
+    for (rt, fr, scans) in fl {
+        let mut v = 0.0f64;
+        for (&(t_lo, t_hi), &pf) in wins.iter().zip(pred) {
+            fr.visit(scans, t_lo, t_hi, scan_im.len(), |sc, _, w| {
+                if (scan_im[sc] - centre).abs() <= half {
+                    v += pf * w;
+                }
+            });
+        }
+        sw += v;
+        st += v * rt;
+    }
+    (sw > 0.0).then(|| st / sw)
 }
 
 /// Index of the trace point nearest `t` (the first on a tie); `None` for an empty trace or
@@ -848,6 +948,8 @@ fn by_candidate(ids: &[u32], vals: impl Iterator<Item = f64>, n: usize) -> Vec<f
 struct RepickData {
     alt: Vec<(u32, i32, f64)>,
     fr: Vec<(u32, f64, f64)>,
+    /// `retrace.repick_refine`.
+    refine: bool,
 }
 
 /// A re-pick: candidate, apex RT, 1/K0 centre.
@@ -893,7 +995,11 @@ impl RepickData {
             })
             .collect();
         fr.sort_by_key(|x| x.0);
-        Ok(RepickData { alt, fr })
+        Ok(RepickData {
+            alt,
+            fr,
+            refine: p.cfg.repick_refine,
+        })
     }
 }
 
@@ -951,20 +1057,41 @@ fn repick_rows(
             let peaks = std::iter::once(apex_rt[ci]).chain(alt[range(alt, c)].iter().map(|x| x.2));
             // First maximum wins, so ties go to extract's apex, then to the lower rank.
             let mut best = (0.0f64, f64::NAN, f64::NAN);
-            for (order, t0) in peaks.enumerate().filter(|(_, t)| t.is_finite()) {
-                let lo = ms2_rt.partition_point(|&t| t < t0 - REPICK_RT_HW_S);
-                let hi = ms2_rt.partition_point(|&t| t < t0 + REPICK_RT_HW_S);
-                let fl: Vec<(&TofFrame, Vec<(usize, usize)>)> = (lo..hi)
-                    .filter_map(|j| frames[ms2_fi[j]].as_ref())
+            // Frame `j` and its scans when it isolates the precursor inside the 1/K0 band.
+            let isolating = |j: usize| {
+                frames[ms2_fi[j]]
+                    .as_ref()
                     .map(|f| (f, slot_scans(f.quad(), pmz[ci], band)))
                     .filter(|(_, s)| !s.is_empty())
-                    .collect();
-                let (s, cen) = joint_score(&fl, &wins, &pred, scan_im, a, b);
+            };
+            for (order, t0) in peaks.enumerate().filter(|(_, t)| t.is_finite()) {
+                let fl: Vec<(&TofFrame, Vec<(usize, usize)>)> = if data.refine {
+                    cycles_around(ms2_rt, t0, REPICK_SCORE_CYCLES, isolating)
+                        .into_iter()
+                        .map(|(_, x)| x)
+                        .collect()
+                } else {
+                    let lo = ms2_rt.partition_point(|&t| t < t0 - REPICK_RT_HW_S);
+                    let hi = ms2_rt.partition_point(|&t| t < t0 + REPICK_RT_HW_S);
+                    (lo..hi).filter_map(isolating).collect()
+                };
+                let (s, cen) = joint_score(&fl, &wins, &pred, scan_im, a, b, data.refine);
                 if dump {
                     dumped.push((c, order as u32, t0, s));
                 }
                 if s > best.0 {
                     best = (s, t0, cen);
+                }
+            }
+            if data.refine && best.0 > 0.0 {
+                let fl: Vec<TimedFrame> =
+                    cycles_around(ms2_rt, best.1, REPICK_APEX_CYCLES, isolating)
+                        .into_iter()
+                        .map(|(j, (f, s))| (ms2_rt[j], f, s))
+                        .collect();
+                let half = (REPICK_BAND_BINS as f64 + 0.5) * REPICK_BIN;
+                if let Some(t) = refined_apex(&fl, &wins, &pred, scan_im, best.2, half) {
+                    best.1 = t;
                 }
             }
             ((best.0 > 0.0).then_some((c, best.1, best.2)), dumped)
@@ -2217,13 +2344,163 @@ mod tests {
         f.quadrupole_settings = Arc::new(QuadrupoleSettings::default());
         let fr = TofFrame::new(f).unwrap();
         let fl = vec![(&fr, vec![(0usize, 60usize)])];
-        let (s, c) = joint_score(&fl, &[(100, 100), (200, 200)], &[4.0, 1.0], &im, 1.18, 1.30);
+        let wins = [(100, 100), (200, 200)];
+        let (s, c) = joint_score(&fl, &wins, &[4.0, 1.0], &im, 1.18, 1.30, false);
         assert!(s > 0.0);
         assert!((c - 1.278).abs() < 0.004, "centre {c}");
         // No signal: no score, no centre.
-        let (s0, c0) = joint_score(&fl, &[(900, 900)], &[1.0], &im, 1.18, 1.30);
+        let (s0, c0) = joint_score(&fl, &[(900, 900)], &[1.0], &im, 1.18, 1.30, false);
         assert_eq!(s0, 0.0);
         assert!(c0.is_nan());
+        // `repick_refine`: the same band, scored cos^2 x ln(1 + cos^2 x signal). The band
+        // matches the library exactly (cos 1), so the score is ln(1 + 3 x 500).
+        let (sr, cr) = joint_score(&fl, &wins, &[4.0, 1.0], &im, 1.18, 1.30, true);
+        assert_eq!(cr.to_bits(), c.to_bits());
+        assert!((sr - 1501f64.ln()).abs() < 1e-9, "{sr}");
+    }
+
+    /// One frame with fragments at TOF 100 and 200 of intensities `a` and `b` in scan 10.
+    fn two_fragment_frame(a: u32, b: u32) -> TofFrame {
+        let mut f = timsrust::Frame::default();
+        let mut off = vec![0usize];
+        for s in 0..20u32 {
+            if s == 10 {
+                for (t, i) in [(100u32, a), (200, b)] {
+                    if i > 0 {
+                        f.tof_indices.push(t);
+                        f.intensities.push(i);
+                    }
+                }
+            }
+            off.push(f.tof_indices.len());
+        }
+        f.scan_offsets = off;
+        f.quadrupole_settings = Arc::new(QuadrupoleSettings::default());
+        TofFrame::new(f).unwrap()
+    }
+
+    /// TIMS-09 (4): a complete weak peak against one bright fragment of another precursor.
+    /// `cos x ln(1 + I)` prefers the bright fragment; the refined score the complete peak.
+    #[test]
+    fn the_refined_score_prefers_the_complete_peak_to_a_bright_fragment() {
+        let im: Vec<f64> = (0..20).map(|s| 1.30 - 0.002 * s as f64).collect();
+        let wins = [(100, 100), (200, 200)];
+        // Predicted 1:4. The clean peak carries 10:40 (cos 1); the chimeric one 1e6 on the
+        // minor fragment alone (cos 0.45). 0.45 x ln(1e6) = 6.2 beats ln(171) = 5.1;
+        // 0.2 x ln(2e5) = 2.4 does not beat ln(51) = 3.9.
+        let pred = [1.0, 4.0];
+        let (clean, chimeric) = (two_fragment_frame(10, 40), two_fragment_frame(1_000_000, 0));
+        let score = |fr: &TofFrame, refine: bool| {
+            joint_score(
+                &[(fr, vec![(0usize, 20usize)])],
+                &wins,
+                &pred,
+                &im,
+                1.25,
+                1.30,
+                refine,
+            )
+            .0
+        };
+        assert!(score(&chimeric, false) > score(&clean, false));
+        assert!(score(&chimeric, true) < score(&clean, true));
+    }
+
+    /// A complete six-fragment peak (10 each) and one bright fragment of another precursor
+    /// (1000) in another 1/K0 band of the same frame. The unrefined key, `cos x
+    /// sqrt(I / I_max)`, gives the band to the bright fragment (0.41 against 0.24); the
+    /// refined score chooses the band as well and keeps the peptide's.
+    #[test]
+    fn the_refined_score_chooses_the_band_of_the_complete_peak() {
+        let im: Vec<f64> = (0..60).map(|s| 1.30 - 0.002 * s as f64).collect();
+        let tofs: Vec<u32> = (1..=6).map(|k| k * 100).collect();
+        let mut f = timsrust::Frame::default();
+        let mut off = vec![0usize];
+        for s in 0..60u32 {
+            match s {
+                // 1/K0 1.28: the peptide.
+                10 => {
+                    for &t in &tofs {
+                        f.tof_indices.push(t);
+                        f.intensities.push(10);
+                    }
+                }
+                // 1/K0 1.22: the interferent, on the first fragment's m/z.
+                40 => {
+                    f.tof_indices.push(tofs[0]);
+                    f.intensities.push(1000);
+                }
+                _ => {}
+            }
+            off.push(f.tof_indices.len());
+        }
+        f.scan_offsets = off;
+        f.quadrupole_settings = Arc::new(QuadrupoleSettings::default());
+        let fr = TofFrame::new(f).unwrap();
+        let fl = vec![(&fr, vec![(0usize, 60usize)])];
+        let wins: Vec<(u32, u32)> = tofs.iter().map(|&t| (t, t)).collect();
+        let pred = [1.0; 6];
+        let (_, plain) = joint_score(&fl, &wins, &pred, &im, 1.18, 1.30, false);
+        assert!((plain - 1.22).abs() < 0.004, "unrefined centre {plain}");
+        let (s, c) = joint_score(&fl, &wins, &pred, &im, 1.18, 1.30, true);
+        assert!((c - 1.28).abs() < 0.004, "refined centre {c}");
+        assert!((s - 61f64.ln()).abs() < 1e-9, "{s}");
+    }
+
+    /// The cycle window takes the isolating frame nearest the apex and `n` either side,
+    /// whatever their spacing, and stays within reach of the apex.
+    #[test]
+    fn cycles_around_counts_isolating_frames() {
+        // Frames every 0.1 s; every fourth one isolates the precursor (a 0.4 s cycle).
+        let rt: Vec<f64> = (0..200).map(|j| j as f64 * 0.1).collect();
+        let pick = |j: usize| j.is_multiple_of(4).then_some(());
+        let at = |t0: f64, n: usize| -> Vec<usize> {
+            cycles_around(&rt, t0, n, pick)
+                .into_iter()
+                .map(|x| x.0)
+                .collect()
+        };
+        assert_eq!(at(10.0, 1), vec![96, 100, 104]);
+        assert_eq!(at(10.15, 1), vec![96, 100, 104]);
+        assert_eq!(at(10.25, 2), vec![96, 100, 104, 108, 112]);
+        assert_eq!(at(0.0, 1), vec![0, 4]);
+        assert_eq!(at(19.9, 1), vec![192, 196]);
+        // A 4 s cycle: 1.5 s either side held at most one frame; a cycle window holds three.
+        let slow = |j: usize| j.is_multiple_of(40).then_some(());
+        let got: Vec<usize> = cycles_around(&rt, 8.0, 1, slow)
+            .into_iter()
+            .map(|x| x.0)
+            .collect();
+        assert_eq!(got, vec![40, 80, 120]);
+        // Nothing isolates within reach: nothing.
+        assert!(cycles_around(&rt, 10.0, 1, |_| None::<()>).is_empty());
+        assert!(cycles_around(&rt, 500.0, 1, pick).is_empty());
+    }
+
+    /// The refined apex is the signal-weighted mean retention time of the band, which moves
+    /// off a proposal on the peak's left edge.
+    #[test]
+    fn the_refined_apex_moves_to_the_signal() {
+        let im: Vec<f64> = (0..20).map(|s| 1.30 - 0.002 * s as f64).collect();
+        let wins = [(100, 100), (200, 200)];
+        let pred = [1.0, 4.0];
+        let frames: Vec<TofFrame> = [10u32, 40, 100, 40, 10]
+            .iter()
+            .map(|&k| two_fragment_frame(k, 4 * k))
+            .collect();
+        let fl: Vec<TimedFrame> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (50.0 + i as f64, f, vec![(0usize, 20usize)]))
+            .collect();
+        // Scan 10 is at 1/K0 1.28. The whole peak: its centre, 52 s.
+        let t = refined_apex(&fl, &wins, &pred, &im, 1.28, 0.015).unwrap();
+        assert!((t - 52.0).abs() < 1e-9, "{t}");
+        // Proposed on the left edge with the first three frames in view: pulled right.
+        let t = refined_apex(&fl[..3], &wins, &pred, &im, 1.28, 0.015).unwrap();
+        assert!(t > 51.5 && t < 52.0, "{t}");
+        // Another 1/K0 band holds no signal.
+        assert!(refined_apex(&fl, &wins, &pred, &im, 1.20, 0.015).is_none());
     }
 
     #[test]
