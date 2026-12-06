@@ -263,31 +263,53 @@ fn candidate_window(calibrated_rt: Option<f64>, width: Option<f64>) -> (f64, f64
 /// Composition features of a peptidoform and charge for the RT correction: intercept,
 /// charge 3, charge >= 4, length, internal K/R, His, Met-ox. Modifications are written in
 /// square brackets (MuMDIA) or round brackets (UniMod); only residues count toward length.
+///
+/// The `DECOY_` marker of an imported library's decoys is skipped: its five letters are not
+/// residues, and counted they made every such decoy five residues longer than its target.
+/// Met-ox is a bracket whose whole text is `Oxidation` or `UniMod:35`, so `UniMod:351` and
+/// `UniMod:354` are not it. One pass over the bytes, no allocation: this runs once per
+/// library candidate.
 pub(crate) fn composition_features(peptidoform: &str, charge: i32) -> [f64; 7] {
-    let mut seq: Vec<u8> = Vec::with_capacity(peptidoform.len());
+    // Reuse `mumdia_core::constants::strip_decoy_prefix` once #419 has merged.
+    let b = peptidoform
+        .strip_prefix("DECOY_")
+        .unwrap_or(peptidoform)
+        .as_bytes();
+    let (mut n, mut kr, mut his, mut mox) = (0usize, 0usize, 0usize, 0usize);
+    // Whether the last residue seen is K or R: the C-terminal one is not internal.
+    let mut last_kr = false;
     let mut depth = 0i32;
-    for &b in peptidoform.as_bytes() {
-        match b {
-            b'[' | b'(' => depth += 1,
-            b']' | b')' => depth -= 1,
-            _ if depth == 0 && b.is_ascii_uppercase() => seq.push(b),
+    let mut open = 0usize;
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'[' | b'(' => {
+                if depth == 0 {
+                    open = i + 1;
+                }
+                depth += 1;
+            }
+            b']' | b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let text = &b[open..i];
+                    mox += usize::from(text == b"Oxidation" || text == b"UniMod:35");
+                }
+            }
+            _ if depth == 0 && c.is_ascii_uppercase() => {
+                n += 1;
+                last_kr = c == b'K' || c == b'R';
+                kr += usize::from(last_kr);
+                his += usize::from(c == b'H');
+            }
             _ => {}
         }
     }
-    let n = seq.len();
-    let internal_kr = seq
-        .iter()
-        .take(n.saturating_sub(1))
-        .filter(|&&c| c == b'K' || c == b'R')
-        .count();
-    let his = seq.iter().filter(|&&c| c == b'H').count();
-    let mox = peptidoform.matches("Oxidation").count() + peptidoform.matches("UniMod:35").count();
     [
         1.0,
         f64::from(u8::from(charge == 3)),
         f64::from(u8::from(charge >= 4)),
         n as f64,
-        internal_kr as f64,
+        (kr - usize::from(last_kr)) as f64,
         his as f64,
         mox as f64,
     ]
@@ -3473,6 +3495,28 @@ mod tests {
         assert_eq!(f, [1.0, 1.0, 0.0, 13.0, 1.0, 1.0, 1.0]);
         let g = composition_features("C(UniMod:4)PEPTIDEK", 4);
         assert_eq!(g, [1.0, 0.0, 1.0, 9.0, 0.0, 0.0, 0.0]);
+        // An imported library's decoy has its target's features: the marker's letters are
+        // not residues (D, E, C, O, Y used to add five to the length).
+        assert_eq!(
+            composition_features("DECOY_RKHTSIM[Oxidation]TALGAA", 3),
+            composition_features("RKHTSIM[Oxidation]TALGAA", 3)
+        );
+        assert_eq!(composition_features("DECOY_KEDITPEP", 2)[3], 8.0);
+        // Met-ox is the whole bracket text: Kynurenine (UniMod:351) and Nitro (UniMod:354)
+        // are not UniMod:35, and Dioxidation is not Oxidation.
+        assert_eq!(composition_features("PEPW(UniMod:351)K", 2)[6], 0.0);
+        assert_eq!(composition_features("PEPY(UniMod:354)K", 2)[6], 0.0);
+        assert_eq!(composition_features("PEPM[Dioxidation]K", 2)[6], 0.0);
+        assert_eq!(
+            composition_features("M(UniMod:35)PEPM(UniMod:35)K", 2)[6],
+            2.0
+        );
+        // a terminal group is no residue; the C-terminal K/R is not internal, an earlier one is
+        assert_eq!(
+            composition_features("[Acetyl]-KPEPHR", 2),
+            [1.0, 0.0, 0.0, 6.0, 1.0, 1.0, 0.0]
+        );
+        assert_eq!(composition_features("", 2)[3..], [0.0; 4]);
         // y = -3 * charge3 - 6 * charge4 + 0.2 * length, with two gross outliers
         let mut x = Vec::new();
         let mut y = Vec::new();

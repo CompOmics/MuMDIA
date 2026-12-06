@@ -340,8 +340,61 @@ than a number. Both are recorded in every run's `manifest.json`.
   from the ones the search was given (`experiment.conditions` of the manifest), and a run
   without a recorded input file is suggested a condition from its run name
   (env/console-visdia-requirements.txt). No engine output changes.
+- **`sites.tsv` carries a quantity per site, and a library whose modforms share one retention
+  time is reported (docs/36, docs/08).** With quantities in the report, each row of `sites.tsv`
+  ends with `precursor` and `charge` (the precursor the site's best placement was localised on)
+  and that precursor's quantity: `quantity` in a single run, `quantity_<run>` per run in an
+  experiment. It is one precursor's quantity, not a site's. A run that reads an imported
+  library's retention times as they are now warns when more than half of the peptides with
+  several modforms carry one `predicted_irt` on all of them. Not yet measured on real data.
 
 ### Fixed
+
+- **Modification searches: decoy pairing, site localisation and its false localisation rates
+  (docs/36, docs/12).** These change the output of a search with two or more variable
+  modifications under the second pass, and of every `localise` run. None is measured on real
+  data yet: the synthetic phosphopeptide set and the Arabidopsis set of docs/36 are to be run
+  again, and the numbers of docs/36 section 7 are those of 0.16.0.
+  - *Second pass, FASTA library, two or more variable modifications:* a target was paired with
+    the decoy of the same rank among its peptide's modforms, but a reversed decoy enumerates
+    them in the other order, so a phosphorylated target took an oxidised decoy at another
+    precursor m/z and gave it its consensus retention time. Pairs are now formed within one
+    modification composition (`second_pass::plan_rows`). One variable modification and imported
+    libraries pair as before.
+  - *`localise`, imported library:* decoys carry `DECOY_` before their sequence, did not parse
+    and were dropped, so `isomer_group_q` was one over the number of target groups whatever
+    the scores. They are rows now and compete with their targets.
+  - *`localise`, false localisation rates:* the decoy-residue rate scaled decoy wins by
+    candidate over decoy-residue positions, which counted the right position as a wrong one
+    and, for two or more sites, ignored that most placements touch the decoy residue (a factor
+    of 2 and of 3.6 too high in the two smallest cases). It now uses the share of wrong
+    placements off and on the decoy residue, is at most 1, and the model's rate is that of the
+    whole placement. The fitted temperature moves with it.
+  - *`localise`, experiment level:* one temperature served every consensus peak, flattening
+    those one run observed and leaving those every run observed too sharp. Under
+    `experiment_temperature = "auto"` each peak is read at the experiment temperature times the
+    square root of its own number of runs; a number is used as given, as before.
+  - *`localise`, evidence and peaks:* fragment ions outside the m/z range the run recorded (b1,
+    y1) are no longer counted as not detected; rows that differ in where another modification
+    sits are separate peaks; on diaPASEF, isomers further apart in 1/K0 than
+    `localise.im_half_width` are separate peaks, in a run and across runs; `max_hypotheses`
+    bounds the real placements, not those on the decoy residue; with several `localise.mods`
+    each has its own `isomer_group_q`; a scan without 1/K0 no longer voids a peak's apex 1/K0;
+    without `digest.n_term_met_excision` the peptide after the initiator methionine is no
+    protein start.
+  - *Report:* a row that writes its modification as a mass (`S[+79.9663]`) was never
+    `localised`; a peptide its protein holds twice was a site at the first copy only; a site
+    without a probability was written as `-inf`; of two rows of one precursor the last read
+    won; tabs and line breaks in text cells split rows of every report file.
+- **Retention-time composition correction on imported libraries (`rt_im_train.composition_correction`,
+  on by default).** The `DECOY_` marker was counted as five residues, which moved every decoy's
+  window centre by five times the length coefficient relative to its target, and a peptidoform
+  written with UniMod accessions had `UniMod:351` and `UniMod:354` counted as oxidised
+  methionine. Both are fixed; a FASTA library, whose decoys carry no marker, is unaffected.
+  Not measured.
+- **A variable modification with both a `peptide_n_term` and a `protein_n_term` rule was
+  emitted twice on a peptide that starts a protein,** as two rows with the same peptidoform.
+  It is one row now, so such a library has fewer rows.
 
 - **diaPASEF: extract's memory refusals no longer suggest isolation-window groups (#350).** When
   the footprint guard or an explicit `extract.memory_budget_gib` refused an extraction, the

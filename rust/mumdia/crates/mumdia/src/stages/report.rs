@@ -20,8 +20,9 @@ use std::io::Write;
 use anyhow::{Context, Result};
 use mumdia_io::table::TableFile;
 
-use crate::protein_annotations::ProteinAnnotations;
+use crate::protein_annotations::{tsv_safe, ProteinAnnotations};
 use crate::quant_lfq::base_sequence;
+use crate::stages::localise::hypotheses;
 
 pub struct ReportParams<'a> {
     pub scored: &'a str,
@@ -207,9 +208,12 @@ fn precursor_head_cells(
 ) -> Result<()> {
     write!(
         w,
-        "{pf}\t{}\t{charge}\t{}\t{protein}\t{pg}\t{prec_q:.6}\t{pep_q:.6}\t{pg_q:.6}\t{score:.4}",
-        base_sequence(pf),
+        "{}\t{}\t{charge}\t{}\t{}\t{}\t{prec_q:.6}\t{pep_q:.6}\t{pg_q:.6}\t{score:.4}",
+        tsv_safe(pf),
+        tsv_safe(&base_sequence(pf)),
         precursor_mz_cell(pf, charge),
+        tsv_safe(protein),
+        tsv_safe(pg),
     )?;
     Ok(())
 }
@@ -469,10 +473,10 @@ pub fn run(p: ReportParams, loc: Option<&Localisation>) -> Result<ReportCounts> 
             write!(
                 w,
                 "{}\t{}\t{}\t{}\t{:.6}\t{:.4}\t{}{}",
-                pform[j],
-                base_sequence(&pform[j]),
+                tsv_safe(&pform[j]),
+                tsv_safe(&base_sequence(&pform[j])),
                 charge[j],
-                protein[j],
+                tsv_safe(&protein[j]),
                 pep_q[j],
                 score[j],
                 qcell(qv),
@@ -511,7 +515,7 @@ pub fn run(p: ReportParams, loc: Option<&Localisation>) -> Result<ReportCounts> 
             write!(
                 w2,
                 "{}\t{:.6}\t{}{}",
-                pg[j],
+                tsv_safe(&pg[j]),
                 pg_q[j],
                 qcell(qv),
                 transfer_cells(&is_transferred, &transfer_q, j)
@@ -582,7 +586,13 @@ pub fn run(p: ReportParams, loc: Option<&Localisation>) -> Result<ReportCounts> 
     }
 
     if let Some(l) = loc {
-        l.write_sites()?;
+        // the one run's quantities, when the report has them
+        let quant: Vec<SiteQuant> = p
+            .peptide_quant
+            .map(|_| ("quantity".to_string(), &pep_quant))
+            .into_iter()
+            .collect();
+        l.write_sites(&quant)?;
     }
     tracing::info!(
         precursors = npep,
@@ -659,6 +669,8 @@ pub fn run_experiment(
     loc: Option<&Localisation>,
 ) -> Result<ReportCounts> {
     let n_runs = p.run_names.len();
+    // The names head columns: a tab or a line break in one would split the header.
+    let run_names: Vec<String> = p.run_names.iter().map(|n| tsv_safe(n)).collect();
     if !p.peptide_quants.is_empty() && p.peptide_quants.len() != n_runs {
         anyhow::bail!(
             "experiment report: {n_runs} run names but {} per-run quant tables",
@@ -793,11 +805,11 @@ pub fn run_experiment(
             "precursor\tstripped_sequence\tcharge\tprotein\tq_value\tscore\tn_runs"
         )?;
         if !pep_quant.is_empty() {
-            for name in p.run_names {
+            for name in &run_names {
                 write!(w, "\tquantity_{name}")?;
             }
         }
-        for name in p.run_names.iter().take(pep_first.len()) {
+        for name in run_names.iter().take(pep_first.len()) {
             write!(w, "\tfirst_pass_{name}")?;
         }
         write!(w, "\tis_transferred\ttransfer_q")?;
@@ -818,10 +830,10 @@ pub fn run_experiment(
             write!(
                 w,
                 "{}\t{}\t{}\t{}\t{:.6}\t{:.4}\t{}",
-                pform[j],
-                base_sequence(&pform[j]),
+                tsv_safe(&pform[j]),
+                tsv_safe(&base_sequence(&pform[j])),
                 charge[j],
-                protein[j],
+                tsv_safe(&protein[j]),
                 pep_q[j],
                 score[j],
                 count(pep_runs.get(&key))
@@ -860,7 +872,7 @@ pub fn run_experiment(
     write_tsv(p.out_proteins, |w2| {
         write!(w2, "protein_group\tq_value\tn_runs")?;
         if p.protein_lfq.is_some() {
-            for name in p.run_names {
+            for name in &run_names {
                 write!(w2, "\tlfq_{name}")?;
             }
         }
@@ -877,7 +889,7 @@ pub fn run_experiment(
             write!(
                 w2,
                 "{}\t{:.6}\t{}",
-                pg[j],
+                tsv_safe(&pg[j]),
                 pg_q[j],
                 count(pg_runs.get(&pg[j]))
             )?;
@@ -924,16 +936,16 @@ pub fn run_experiment(
         write_tsv(out, |w3| {
             write!(w3, "{PRECURSOR_HEADER_HEAD}\tn_runs")?;
             if !pep_quant.is_empty() {
-                for name in p.run_names {
+                for name in &run_names {
                     write!(w3, "\tquantity_{name}")?;
                 }
             }
             if p.precursor_lfq.is_some() {
-                for name in p.run_names {
+                for name in &run_names {
                     write!(w3, "\tnormalised_{name}")?;
                 }
             }
-            for name in p.run_names.iter().take(pep_first.len()) {
+            for name in run_names.iter().take(pep_first.len()) {
                 write!(w3, "\tfirst_pass_{name}")?;
             }
             write!(w3, "\tis_transferred\ttransfer_q")?;
@@ -993,7 +1005,12 @@ pub fn run_experiment(
     }
 
     if let Some(l) = loc {
-        l.write_sites()?;
+        let quant: Vec<SiteQuant> = run_names
+            .iter()
+            .zip(&pep_quant)
+            .map(|(name, q)| (format!("quantity_{name}"), q))
+            .collect();
+        l.write_sites(&quant)?;
     }
     tracing::info!(
         precursors = npep,
@@ -1074,21 +1091,31 @@ impl SiteCells {
     }
 }
 
-/// One localised site of `sites.tsv`, keyed by protein and position.
-struct SiteRow {
+/// One quantity column of `sites.tsv`: its name and that run's precursor quantities by
+/// (peptidoform, charge).
+type SiteQuant<'a> = (String, &'a HashMap<(String, i32), f64>);
+
+/// One level's best observation of a site: its probability and the false localisation rates
+/// at it, the placement, the site's 1-based position in the placement's peptide (the
+/// N-terminus at the first residue), and the precursor the placement was localised on.
+struct SiteBest {
     prob: f64,
     flr_model: Option<f64>,
     flr_decoy: Option<f64>,
     best: String,
-    sources: std::collections::BTreeSet<u32>,
-    /// The experiment level: the best probability over the localised consensus peaks naming
-    /// the site, the rates at it, its placement and the runs summed into it.
-    experiment: Option<ExperimentSite>,
+    at: usize,
+    precursor: (String, i32),
 }
 
-/// A site's experiment-level cells: probability, model and decoy-residue rates, placement,
-/// runs combined.
-type ExperimentSite = (f64, Option<f64>, Option<f64>, String, u32);
+/// One localised site of `sites.tsv`, keyed by protein and position.
+struct SiteRow {
+    /// The best over the runs' localised peak representatives that name the site.
+    run: Option<SiteBest>,
+    sources: std::collections::BTreeSet<u32>,
+    /// The experiment level: the best over the localised consensus peaks that name the site,
+    /// and the runs summed into it.
+    experiment: Option<(SiteBest, u32)>,
+}
 
 /// The site probability of every slot in a `site_probabilities` cell of a peptide of
 /// `n_res` residues.
@@ -1097,11 +1124,51 @@ fn slot_probabilities(cell: &str, n_res: usize) -> HashMap<usize, f64> {
         .filter_map(|c| {
             let (label, v) = c.split_once(':')?;
             Some((
-                crate::stages::localise::hypotheses::parse_slot_label(label, n_res)?,
+                hypotheses::parse_slot_label(label, n_res)?,
                 v.parse::<f64>().ok()?,
             ))
         })
         .collect()
+}
+
+/// Whether the placement `best`, as `localise` renders it, is the peptidoform `pf`: the same
+/// residues with modification `m` on the same sites, the same other modifications on the
+/// same residues and termini, and both or neither a decoy. Compared as sites and not as
+/// text: a library may write the modification as a mass (`S[+79.9663]`) where the rendered
+/// placement names it (`S[Phospho]`), and such a row was never `localised`.
+fn same_placement(best: &str, pf: &str, m: &str) -> bool {
+    if best == pf {
+        return true;
+    }
+    // Reuse `mumdia_core::constants::DECOY_PREFIX` once #419 has merged.
+    if best.starts_with("DECOY_") != pf.starts_with("DECOY_") {
+        return false;
+    }
+    let (Some(a), Some(b)) = (hypotheses::split(best, m), hypotheses::split(pf, m)) else {
+        return false;
+    };
+    // Every other modification by its mass in 1e-4 Da, as `hypotheses::composition_key`
+    // reads it: a different modification on the same residue is a different peptidoform.
+    let others = |s: &hypotheses::Split| -> Vec<i64> {
+        s.base_mods
+            .iter()
+            .chain([&s.n_term, &s.c_term])
+            .map(|d| (*d * 1e4).round() as i64)
+            .collect()
+    };
+    a.sites == b.sites && a.residues == b.residues && others(&a) == others(&b)
+}
+
+/// Every start of `peptide` in `seq`, overlapping ones included: a protein with a tandem
+/// repeat holds the peptide more than once, and each copy carries the site.
+fn occurrences(seq: &str, peptide: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(k) = seq.get(from..).and_then(|s| s.find(peptide)) {
+        out.push(from + k);
+        from += k + 1;
+    }
+    out
 }
 
 /// The consensus peaks of `localisation_experiment.parquet`, by the `(source,
@@ -1130,17 +1197,29 @@ fn experiment_peaks(path: &str) -> Result<ExperimentPeaks> {
     Ok(out)
 }
 
+/// A site probability as a cell: four decimals, empty for none or a value that is not finite.
+fn probability_cell(v: Option<f64>) -> String {
+    v.filter(|x| x.is_finite())
+        .map(|x| format!("{x:.4}"))
+        .unwrap_or_default()
+}
+
 impl Localisation<'_> {
     /// The cells of every attempted row. A row is `localised` when its own placement is the
-    /// peak's localised best placement; its `site_probability` is the smallest site
-    /// probability of its own sites. With the experiment level, the same three of the
-    /// consensus peak its run peak joined.
+    /// peak's localised best placement ([`same_placement`]); its `site_probability` is the
+    /// smallest site probability of its own sites. With the experiment level, the same three
+    /// of the consensus peak its run peak joined.
+    ///
+    /// A precursor with more than one row (several tables read into a single-run report)
+    /// keeps the cells of the row with the highest finite site probability, the first of
+    /// equals; the last row read used to win.
     fn lookup(&self, per_source: bool) -> Result<SiteCells> {
+        use std::collections::hash_map::Entry;
         let experiment = match self.experiment {
             Some(x) => Some(experiment_peaks(x)?),
             None => None,
         };
-        let mut by = HashMap::new();
+        let mut by: HashMap<(u32, String, i32), (f64, String)> = HashMap::new();
         for path in self.tables {
             let t = TableFile::open(path)?;
             let source = t.u32("source")?;
@@ -1148,43 +1227,60 @@ impl Localisation<'_> {
             let charge = t.i32("charge")?;
             let own = t.opt_f64("own_site_prob")?;
             let localised = t.bool("localised")?;
+            let mods = t.str("localised_mod")?;
             let best = t.opt_str("best_site_peptidoform")?;
-            let (peak, mods) = if experiment.is_some() {
-                (t.opt_i32("isomer_peak_id")?, t.str("localised_mod")?)
+            let peak = if experiment.is_some() {
+                t.opt_i32("isomer_peak_id")?
             } else {
-                (Vec::new(), Vec::new())
+                Vec::new()
             };
             for i in 0..t.nrows {
                 let Some(b) = &best[i] else { continue };
-                let own_localised = localised[i] && *b == pf[i];
-                let p = own[i].map(|v| format!("{v:.4}")).unwrap_or_default();
+                let own_localised = localised[i] && same_placement(b, &pf[i], &mods[i]);
                 let s = if per_source { source[i] } else { 0 };
-                let mut cells = format!("\t{p}\t{own_localised}\t{b}");
+                let mut cells = format!(
+                    "\t{}\t{own_localised}\t{}",
+                    probability_cell(own[i]),
+                    tsv_safe(b)
+                );
                 if let Some(x) = &experiment {
                     let found = peak[i].and_then(|pk| x.get(&(source[i], pk)));
                     match found {
                         Some((Some(ps), loc, Some(xb))) => {
-                            let own_p =
-                                crate::stages::localise::hypotheses::split(&pf[i], &mods[i])
-                                    .and_then(|sp| {
-                                        let by_slot = slot_probabilities(ps, sp.residues.len());
-                                        sp.sites
-                                            .iter()
-                                            .map(|s| by_slot.get(s).copied())
-                                            .collect::<Option<Vec<f64>>>()
-                                            .map(|v| v.into_iter().fold(f64::INFINITY, f64::min))
-                                    });
-                            let cell = own_p.map(|v| format!("{v:.4}")).unwrap_or_default();
-                            cells.push_str(&format!("\t{cell}\t{}\t{xb}", *loc && *xb == pf[i]));
+                            let own_p = hypotheses::split(&pf[i], &mods[i]).and_then(|sp| {
+                                let by_slot = slot_probabilities(ps, sp.residues.len());
+                                sp.sites
+                                    .iter()
+                                    .map(|s| by_slot.get(s).copied())
+                                    .collect::<Option<Vec<f64>>>()
+                                    .map(|v| v.into_iter().fold(f64::INFINITY, f64::min))
+                            });
+                            cells.push_str(&format!(
+                                "\t{}\t{}\t{}",
+                                probability_cell(own_p),
+                                *loc && same_placement(xb, &pf[i], &mods[i]),
+                                tsv_safe(xb)
+                            ));
                         }
                         _ => cells.push_str("\t\t\t"),
                     }
                 }
-                by.insert((s, pf[i].clone(), charge[i]), cells);
+                let rank = own[i]
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(f64::NEG_INFINITY);
+                match by.entry((s, pf[i].clone(), charge[i])) {
+                    Entry::Vacant(e) => {
+                        e.insert((rank, cells));
+                    }
+                    Entry::Occupied(mut e) if rank > e.get().0 => {
+                        e.insert((rank, cells));
+                    }
+                    Entry::Occupied(_) => {}
+                }
             }
         }
         Ok(SiteCells {
-            by,
+            by: by.into_iter().map(|(k, v)| (k, v.1)).collect(),
             any_source: !per_source,
             experiment: experiment.is_some(),
         })
@@ -1198,7 +1294,17 @@ impl Localisation<'_> {
     /// columns: its best experiment-level probability, the rates at it, the placement and the
     /// number of runs combined into it (a site localised only per run has them empty, one
     /// localised only at the experiment level the per-run ones).
-    fn write_sites(&self) -> Result<()> {
+    ///
+    /// A peptide its protein holds more than once (a tandem repeat) is a site at every copy.
+    /// A site whose probability the table does not give is no row.
+    ///
+    /// `quant`, each run's column name and precursor quantities: with any, the row ends with
+    /// the precursor the site's best placement was localised on (`precursor`, `charge`: the
+    /// peak representative of the best per-run observation, else the anchor of the best
+    /// consensus peak) and that precursor's quantity in each run. It is one precursor's
+    /// quantity, not a site's: co-eluting positional isomers are each quantified on the same
+    /// fragments (docs/36, section 8).
+    fn write_sites(&self, quant: &[SiteQuant]) -> Result<()> {
         let proteins: HashMap<String, String> = match self.fasta {
             Some(f) => crate::stages::digest::read_fasta(f)?.into_iter().collect(),
             None => HashMap::new(),
@@ -1207,10 +1313,10 @@ impl Localisation<'_> {
         // N-terminal site is numbered at the first residue, with residue `N-term`
         type Key = (String, Option<usize>, String, usize, String, String);
         let mut sites: std::collections::BTreeMap<Key, SiteRow> = Default::default();
-        // The keys of every site of placement `best` of modification `m` on `protein`, with
-        // the site probabilities of `ps`.
-        let keys_of = |protein: &str, best: &str, ps: &str, m: &str| -> Vec<(Key, f64)> {
-            let Some(split) = crate::stages::localise::hypotheses::split(best, m) else {
+        // The keys of every site of placement `best` of modification `m` on `protein`, each
+        // with its site probability from `ps` and its 1-based position in the peptide.
+        let keys_of = |protein: &str, best: &str, ps: &str, m: &str| -> Vec<(Key, f64, usize)> {
+            let Some(split) = hypotheses::split(best, m) else {
                 return Vec::new();
             };
             let n_res = split.residues.len();
@@ -1218,45 +1324,52 @@ impl Localisation<'_> {
             let peptide = String::from_utf8_lossy(&split.residues).into_owned();
             let mut out = Vec::new();
             for acc in protein.split(';').filter(|a| !a.is_empty()) {
-                let start = proteins.get(acc).and_then(|seq| seq.find(&peptide));
+                let starts = proteins
+                    .get(acc)
+                    .map(|seq| occurrences(seq, &peptide))
+                    .unwrap_or_default();
                 for &site in &split.sites {
                     let prob = by_slot.get(&site).copied().unwrap_or(f64::NAN);
                     // 1-based position in the peptide; the N-terminus at the first residue
                     let at = if site < n_res { site + 1 } else { 1 };
                     let residue = match split.residue_at(site) {
                         Some(c) => (c as char).to_string(),
-                        None => crate::stages::localise::hypotheses::N_TERM_LABEL.to_string(),
+                        None => hypotheses::N_TERM_LABEL.to_string(),
                     };
-                    out.push((
+                    let key = |ppos: Option<usize>| -> Key {
                         (
                             acc.to_string(),
-                            start.map(|s| s + at),
-                            if start.is_some() {
+                            ppos,
+                            if ppos.is_some() {
                                 String::new()
                             } else {
                                 peptide.clone()
                             },
-                            if start.is_some() { 0 } else { at },
-                            residue,
+                            if ppos.is_some() { 0 } else { at },
+                            residue.clone(),
                             m.to_string(),
-                        ),
-                        prob,
-                    ));
+                        )
+                    };
+                    if starts.is_empty() {
+                        out.push((key(None), prob, at));
+                    }
+                    for &start in &starts {
+                        out.push((key(Some(start + at)), prob, at));
+                    }
                 }
             }
             out
         };
         let empty_row = || SiteRow {
-            prob: f64::NEG_INFINITY,
-            flr_model: None,
-            flr_decoy: None,
-            best: String::new(),
+            run: None,
             sources: Default::default(),
             experiment: None,
         };
         for path in self.tables {
             let t = TableFile::open(path)?;
             let source = t.u32("source")?;
+            let pf = t.str("peptidoform")?;
+            let charge = t.i32("charge")?;
             let label = t.str("label")?;
             let protein = t.str("protein")?;
             let rep = t.bool("is_peak_representative")?;
@@ -1273,20 +1386,30 @@ impl Localisation<'_> {
                 let (Some(b), Some(ps)) = (&best[i], &probs[i]) else {
                     continue;
                 };
-                for (key, prob) in keys_of(&protein[i], b, ps, &mods[i]) {
+                for (key, prob, at) in keys_of(&protein[i], b, ps, &mods[i]) {
+                    // a site the table gives no probability for is not a site of the row
+                    if !prob.is_finite() {
+                        continue;
+                    }
                     let e = sites.entry(key).or_insert_with(empty_row);
                     e.sources.insert(source[i]);
-                    if prob > e.prob {
-                        e.prob = prob;
-                        e.flr_model = flr_m[i];
-                        e.flr_decoy = flr_d[i];
-                        e.best = b.clone();
+                    if e.run.as_ref().is_none_or(|r| prob > r.prob) {
+                        e.run = Some(SiteBest {
+                            prob,
+                            flr_model: flr_m[i],
+                            flr_decoy: flr_d[i],
+                            best: b.clone(),
+                            at,
+                            precursor: (pf[i].clone(), charge[i]),
+                        });
                     }
                 }
             }
         }
         if let Some(x) = self.experiment {
             let t = TableFile::open(x)?;
+            let pf = t.str("peptidoform")?;
+            let charge = t.i32("charge")?;
             let label = t.str("label")?;
             let protein = t.str("protein")?;
             let localised = t.bool("localised")?;
@@ -1303,10 +1426,23 @@ impl Localisation<'_> {
                 let (Some(b), Some(ps)) = (&best[i], &probs[i]) else {
                     continue;
                 };
-                for (key, prob) in keys_of(&protein[i], b, ps, &mods[i]) {
+                for (key, prob, at) in keys_of(&protein[i], b, ps, &mods[i]) {
+                    if !prob.is_finite() {
+                        continue;
+                    }
                     let e = sites.entry(key).or_insert_with(empty_row);
-                    if e.experiment.as_ref().is_none_or(|x| prob > x.0) {
-                        e.experiment = Some((prob, flr_m[i], flr_d[i], b.clone(), n_runs[i]));
+                    if e.experiment.as_ref().is_none_or(|x| prob > x.0.prob) {
+                        e.experiment = Some((
+                            SiteBest {
+                                prob,
+                                flr_model: flr_m[i],
+                                flr_decoy: flr_d[i],
+                                best: b.clone(),
+                                at,
+                                precursor: (pf[i].clone(), charge[i]),
+                            },
+                            n_runs[i],
+                        ));
                     }
                 }
             }
@@ -1324,48 +1460,68 @@ impl Localisation<'_> {
                      experiment_site_flr_decoy\texperiment_best_site_peptidoform\texperiment_n_runs"
                 )?;
             }
+            if !quant.is_empty() {
+                write!(w, "\tprecursor\tcharge")?;
+                for (name, _) in quant {
+                    write!(w, "\t{}", tsv_safe(name))?;
+                }
+            }
             writeln!(w)?;
             let opt = |v: Option<f64>| v.map(|x| format!("{x:.4}")).unwrap_or_default();
             for ((acc, ppos, pep, pepos, res, m), r) in &sites {
-                // the placement that names the peptide: the per-run best, else the experiment's
-                let named = if r.sources.is_empty() {
-                    r.experiment.as_ref().map_or("", |x| x.3.as_str())
-                } else {
-                    r.best.as_str()
+                // the observation that names the peptide: the per-run best, else the
+                // experiment's
+                let Some(named) = r.run.as_ref().or(r.experiment.as_ref().map(|x| &x.0)) else {
+                    continue;
                 };
                 let (pep_cell, pos_cell) = if ppos.is_some() {
                     // numbered on the protein: name the peptide of the best placement
-                    let pep = base_sequence(named);
-                    let pos = ppos
-                        .and_then(|p| proteins.get(acc).and_then(|s| s.find(&pep)).map(|s| p - s))
-                        .unwrap_or(0);
-                    (pep, pos.to_string())
+                    (base_sequence(&named.best), named.at.to_string())
                 } else {
                     (pep.clone(), pepos.to_string())
                 };
-                let run_cells = if r.sources.is_empty() {
-                    "\t\t\t\t0".to_string()
-                } else {
-                    format!(
+                let run_cells = match &r.run {
+                    None => "\t\t\t\t0".to_string(),
+                    Some(b) => format!(
                         "{:.4}\t{}\t{}\t{}\t{}",
-                        r.prob,
-                        opt(r.flr_model),
-                        opt(r.flr_decoy),
-                        r.best,
+                        b.prob,
+                        opt(b.flr_model),
+                        opt(b.flr_decoy),
+                        tsv_safe(&b.best),
                         r.sources.len()
-                    )
+                    ),
                 };
                 write!(
                     w,
-                    "{acc}\t{}\t{res}\t{m}\t{pep_cell}\t{pos_cell}\t{run_cells}",
+                    "{}\t{}\t{res}\t{}\t{}\t{pos_cell}\t{run_cells}",
+                    tsv_safe(acc),
                     ppos.map(|p| p.to_string()).unwrap_or_default(),
+                    tsv_safe(m),
+                    tsv_safe(&pep_cell),
                 )?;
                 if self.experiment.is_some() {
                     match &r.experiment {
-                        Some((p, fm, fd, b, n)) => {
-                            write!(w, "\t{p:.4}\t{}\t{}\t{b}\t{n}", opt(*fm), opt(*fd))?
-                        }
+                        Some((b, n)) => write!(
+                            w,
+                            "\t{:.4}\t{}\t{}\t{}\t{n}",
+                            b.prob,
+                            opt(b.flr_model),
+                            opt(b.flr_decoy),
+                            tsv_safe(&b.best)
+                        )?,
                         None => write!(w, "\t\t\t\t\t")?,
+                    }
+                }
+                if !quant.is_empty() {
+                    write!(
+                        w,
+                        "\t{}\t{}",
+                        tsv_safe(&named.precursor.0),
+                        named.precursor.1
+                    )?;
+                    for (_, by_precursor) in quant {
+                        let q = by_precursor.get(&named.precursor).copied();
+                        write!(w, "\t{}", qcell(q.unwrap_or(f64::NAN)))?;
                     }
                 }
                 writeln!(w)?;
@@ -2286,6 +2442,11 @@ mod tests {
             &loc,
             vec![
                 Col::U32("source".into(), vec![0, 1]),
+                Col::Str(
+                    "peptidoform".into(),
+                    vec!["[Acetyl]-KAPEPTIDR".into(), "K[Acetyl]APEPTIDR".into()],
+                ),
+                Col::I32("charge".into(), vec![2, 2]),
                 Col::Str("label".into(), vec!["target".into(); 2]),
                 Col::Str("protein".into(), vec!["P3".into(); 2]),
                 Col::Bool("is_peak_representative".into(), vec![true, true]),
@@ -2320,7 +2481,7 @@ mod tests {
             fasta: Some(&fasta),
             out_sites: &sites,
         }
-        .write_sites()
+        .write_sites(&[])
         .unwrap();
         let s = std::fs::read_to_string(&sites).unwrap();
         let rows: Vec<&str> = s.lines().skip(1).collect();
@@ -2378,6 +2539,8 @@ mod tests {
             &xp,
             vec![
                 Col::Str("runs".into(), vec!["0:0;1:3".into()]),
+                Col::Str("peptidoform".into(), vec!["PEPST[Phospho]IDEK".into()]),
+                Col::I32("charge".into(), vec![2]),
                 Col::Str("label".into(), vec!["target".into()]),
                 Col::Str("protein".into(), vec!["P1".into()]),
                 Col::Bool("localised".into(), vec![true]),
@@ -2419,7 +2582,7 @@ mod tests {
             "\t0.0500\tfalse\tPEPS[Phospho]TIDEK\t0.9000\ttrue\tPEPST[Phospho]IDEK"
         );
         assert_eq!(cells.cells(0, "LATEK", 2), "\t\t\t\t\t\t");
-        l.write_sites().unwrap();
+        l.write_sites(&[]).unwrap();
         let s = std::fs::read_to_string(&sites).unwrap();
         let mut lines = s.lines();
         assert!(lines.next().unwrap().ends_with("\texperiment_n_runs"));
@@ -2438,6 +2601,294 @@ mod tests {
             "P1\t7\tT\tPhospho\tPEPSTIDEK\t5\t\t\t\t\t0\t0.9000\t0.0200\t0.0300\t\
              PEPST[Phospho]IDEK\t2"
         );
+        // With the runs' quantities each row ends with the precursor its best placement was
+        // localised on and that precursor's quantity per run: the run's peak representative
+        // for S6, the consensus peak's anchor for T7; empty where a run has none.
+        let quantities = |rows: &[(&str, f64)]| -> HashMap<(String, i32), f64> {
+            rows.iter()
+                .map(|(pf, q)| ((pf.to_string(), 2), *q))
+                .collect()
+        };
+        let run_a = quantities(&[("PEPS[Phospho]TIDEK", 1000.0), ("PEPST[Phospho]IDEK", 50.0)]);
+        let run_b = quantities(&[("PEPST[Phospho]IDEK", 75.0)]);
+        let quant = vec![
+            ("quantity_a".to_string(), &run_a),
+            ("quantity_b".to_string(), &run_b),
+        ];
+        l.write_sites(&quant).unwrap();
+        let s = std::fs::read_to_string(&sites).unwrap();
+        let mut lines = s.lines();
+        assert!(lines
+            .next()
+            .unwrap()
+            .ends_with("\texperiment_n_runs\tprecursor\tcharge\tquantity_a\tquantity_b"));
+        let with_quant: Vec<&str> = lines.collect();
+        assert_eq!(
+            with_quant[0],
+            format!("{}\tPEPS[Phospho]TIDEK\t2\t1000.0\t", rows[0])
+        );
+        assert_eq!(
+            with_quant[1],
+            format!("{}\tPEPST[Phospho]IDEK\t2\t50.0\t75.0", rows[1])
+        );
+    }
+
+    /// A row whose peptidoform writes the modification as a mass is `localised` when its
+    /// sites are the peak's best placement, which `localise` writes with the modification's
+    /// name: the two are compared as sites, not as text.
+    #[test]
+    fn a_modification_written_as_a_mass_is_localised_on_its_sites() {
+        assert!(same_placement(
+            "PEPS[Phospho]TIDEK",
+            "PEPS[+79.9663]TIDEK",
+            "Phospho"
+        ));
+        assert!(same_placement(
+            "PEPS[Phospho]TIDEK",
+            "PEPS[Phospho]TIDEK",
+            "Phospho"
+        ));
+        assert!(!same_placement(
+            "PEPS[Phospho]TIDEK",
+            "PEPST[+79.9663]IDEK",
+            "Phospho"
+        ));
+        // another modification must sit on the same residue, however it is written
+        assert!(same_placement(
+            "M[Oxidation]PEPS[Phospho]MK",
+            "M[+15.9949]PEPS[+79.9663]MK",
+            "Phospho"
+        ));
+        assert!(!same_placement(
+            "M[Oxidation]PEPS[Phospho]MK",
+            "MPEPS[+79.9663]M[+15.9949]K",
+            "Phospho"
+        ));
+        // not the modification at all
+        assert!(!same_placement(
+            "PEPS[Phospho]TIDEK",
+            "PEPSTIDEK",
+            "Phospho"
+        ));
+        // a different modification on the same residue is another peptidoform
+        assert!(!same_placement(
+            "M[Oxidation]PEPS[Phospho]MK",
+            "M[Dioxidation]PEPS[+79.9663]MK",
+            "Phospho"
+        ));
+        assert!(!same_placement(
+            "[Acetyl]-PEPS[Phospho]MK",
+            "[Propionyl]-PEPS[+79.9663]MK",
+            "Phospho"
+        ));
+        // a decoy's placement is a decoy row's only
+        assert!(!same_placement(
+            "DECOY_PEPS[Phospho]TIDEK",
+            "PEPS[+79.9663]TIDEK",
+            "Phospho"
+        ));
+        assert!(same_placement(
+            "DECOY_PEPS[Phospho]TIDEK",
+            "DECOY_PEPS[+79.9663]TIDEK",
+            "Phospho"
+        ));
+
+        let loc = tmp("loc_mass.parquet");
+        let pf = "PEPS[+79.9663]TIDEK";
+        write_table(
+            &loc,
+            vec![
+                Col::U32("source".into(), vec![0, 0]),
+                Col::Str(
+                    "peptidoform".into(),
+                    vec![pf.into(), "PEPST[+79.9663]IDEK".into()],
+                ),
+                Col::I32("charge".into(), vec![2, 2]),
+                Col::Bool("localised".into(), vec![true, true]),
+                Col::Str("localised_mod".into(), vec!["Phospho".into(); 2]),
+                Col::OptStr(
+                    "best_site_peptidoform".into(),
+                    vec![Some("PEPS[Phospho]TIDEK".into()); 2],
+                ),
+                Col::OptF64("own_site_prob".into(), vec![Some(0.95), Some(f64::NAN)]),
+            ],
+        )
+        .unwrap();
+        let tables = vec![loc];
+        let cells = Localisation {
+            tables: &tables,
+            experiment: None,
+            fasta: None,
+            out_sites: "",
+        }
+        .lookup(false)
+        .unwrap();
+        assert_eq!(cells.cells(0, pf, 2), "\t0.9500\ttrue\tPEPS[Phospho]TIDEK");
+        // the other isomer of the peak is not the best placement; a probability that is not
+        // finite is an empty cell
+        assert_eq!(
+            cells.cells(0, "PEPST[+79.9663]IDEK", 2),
+            "\t\tfalse\tPEPS[Phospho]TIDEK"
+        );
+    }
+
+    /// A precursor two tables carry (a single-run report over several) keeps the row with
+    /// the highest site probability, whichever table is read last.
+    #[test]
+    fn a_precursor_in_two_tables_keeps_its_best_row() {
+        let table = |name: &str, own: Option<f64>, localised: bool| {
+            let path = tmp(name);
+            write_table(
+                &path,
+                vec![
+                    Col::U32("source".into(), vec![0]),
+                    Col::Str("peptidoform".into(), vec!["PEPS[Phospho]TIDEK".into()]),
+                    Col::I32("charge".into(), vec![2]),
+                    Col::Bool("localised".into(), vec![localised]),
+                    Col::Str("localised_mod".into(), vec!["Phospho".into()]),
+                    Col::OptStr(
+                        "best_site_peptidoform".into(),
+                        vec![Some("PEPS[Phospho]TIDEK".into())],
+                    ),
+                    Col::OptF64("own_site_prob".into(), vec![own]),
+                ],
+            )
+            .unwrap();
+            path
+        };
+        let high = table("dup_high.parquet", Some(0.97), true);
+        let low = table("dup_low.parquet", Some(0.40), false);
+        let none = table("dup_none.parquet", None, false);
+        for order in [
+            [&high, &low, &none],
+            [&none, &low, &high],
+            [&low, &high, &none],
+        ] {
+            let tables: Vec<String> = order.iter().map(|s| s.to_string()).collect();
+            let cells = Localisation {
+                tables: &tables,
+                experiment: None,
+                fasta: None,
+                out_sites: "",
+            }
+            .lookup(false)
+            .unwrap();
+            assert_eq!(
+                cells.cells(0, "PEPS[Phospho]TIDEK", 2),
+                "\t0.9700\ttrue\tPEPS[Phospho]TIDEK"
+            );
+        }
+    }
+
+    /// A peptide its protein holds twice (a tandem repeat, here overlapping) is a site at
+    /// each copy, numbered there; and a site the table gives no probability for is no row
+    /// (it used to be one, with probability `-inf` and no placement).
+    #[test]
+    fn sites_tsv_lists_every_copy_of_a_repeat_and_no_site_without_a_probability() {
+        let loc = tmp("loc_repeat.parquet");
+        write_table(
+            &loc,
+            vec![
+                Col::U32("source".into(), vec![0, 0]),
+                Col::Str(
+                    "peptidoform".into(),
+                    vec!["AS[Phospho]AK".into(), "GT[Phospho]PEK".into()],
+                ),
+                Col::I32("charge".into(), vec![2, 2]),
+                Col::Str("label".into(), vec!["target".into(); 2]),
+                Col::Str("protein".into(), vec!["P7".into(); 2]),
+                Col::Bool("is_peak_representative".into(), vec![true, true]),
+                Col::Bool("localised".into(), vec![true, true]),
+                Col::Str("localised_mod".into(), vec!["Phospho".into(); 2]),
+                Col::OptStr(
+                    "best_site_peptidoform".into(),
+                    vec![Some("AS[Phospho]AK".into()), Some("GT[Phospho]PEK".into())],
+                ),
+                // the second row's cell does not name its site
+                Col::OptStr(
+                    "site_probabilities".into(),
+                    vec![Some("S2:0.9900".into()), Some("S9:0.9900".into())],
+                ),
+                Col::OptF64("site_flr_model".into(), vec![Some(0.01); 2]),
+                Col::OptF64("site_flr_decoy".into(), vec![Some(0.02); 2]),
+            ],
+        )
+        .unwrap();
+        // ASAK at residues 3 to 6 and 9 to 12
+        let fasta = tmp("repeat.fasta");
+        std::fs::write(&fasta, ">P7\nGGASAKGGASAKGTPEK\n").unwrap();
+        let sites = tmp("repeat_sites.tsv");
+        let tables = vec![loc];
+        Localisation {
+            tables: &tables,
+            experiment: None,
+            fasta: Some(&fasta),
+            out_sites: &sites,
+        }
+        .write_sites(&[])
+        .unwrap();
+        let s = std::fs::read_to_string(&sites).unwrap();
+        let rows: Vec<&str> = s.lines().skip(1).collect();
+        assert_eq!(rows.len(), 2, "{s}");
+        assert!(
+            rows[0].starts_with("P7\t4\tS\tPhospho\tASAK\t2\t0.9900\t"),
+            "{s}"
+        );
+        assert!(
+            rows[1].starts_with("P7\t10\tS\tPhospho\tASAK\t2\t0.9900\t"),
+            "{s}"
+        );
+        assert!(!s.contains("inf") && !s.contains("NaN"), "{s}");
+        assert_eq!(occurrences("AKAKAKA", "AKA"), vec![0, 2, 4]);
+        assert_eq!(occurrences("AKAKAKA", "KK"), Vec::<usize>::new());
+    }
+
+    /// A tab or a line break inside a text cell would split the row: it is written as a
+    /// space, and the row keeps its cells.
+    #[test]
+    fn a_tab_in_a_text_cell_does_not_split_the_row() {
+        let scored = tmp("tab_scored.parquet");
+        write_table(
+            &scored,
+            vec![
+                Col::Str("peptidoform".into(), vec!["PEPTIDEK".into()]),
+                Col::I32("charge".into(), vec![2]),
+                Col::Str("protein".into(), vec!["sp|P1|A\tB\nC".into()]),
+                Col::Str("label".into(), vec!["target".into()]),
+                Col::F64("peptide_q_value".into(), vec![0.001]),
+                Col::Str("protein_group".into(), vec!["PG\t1".into()]),
+                Col::F64("pg_q_value".into(), vec![0.001]),
+                Col::F64("score".into(), vec![3.5]),
+            ],
+        )
+        .unwrap();
+        let (pep, prot) = (tmp("tab_peptides.tsv"), tmp("tab_proteins.tsv"));
+        run(
+            ReportParams {
+                scored: &scored,
+                peptide_quant: None,
+                protein_quant: None,
+                out_peptides: &pep,
+                out_proteins: &prot,
+                out_precursors: None,
+                q_threshold: 0.01,
+                protein_annotations: None,
+            },
+            None,
+        )
+        .unwrap();
+        for path in [&pep, &prot] {
+            let text = std::fs::read_to_string(path).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 2, "{text:?}");
+            assert_eq!(
+                lines[0].split('\t').count(),
+                lines[1].split('\t').count(),
+                "{text:?}"
+            );
+        }
+        let text = std::fs::read_to_string(&pep).unwrap();
+        assert!(text.contains("\tsp|P1|A B C\t"), "{text:?}");
     }
 
     #[test]

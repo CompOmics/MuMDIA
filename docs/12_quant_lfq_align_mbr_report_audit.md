@@ -1383,13 +1383,24 @@ second pass is a search hit of its own, scored against its own decoys.
 2. **Empirical library** (`second_pass::build_library`, `second_pass/library/`). Entries
    are the target precursors the first pass accepts experiment-wide
    (`precursor_q <= mbr.q_anchor`, default 0.01). Each entry keeps its library row and
-   fragments, and takes the library decoy paired with it: within `(base_peptide_id,
-   charge)` the i-th target and the i-th decoy, each ordered by `(peptidoform_id,
-   candidate_id)`. That rank is the native digest's pairing (the decoy has its own
-   `peptidoform_id` and the modforms are enumerated in the same order) and reproduces the
-   imported libraries' shared-`peptidoform_id` pairing exactly (four libraries, 2M
-   targets each: every target paired, every pair the shared-id pair, every pair at the
-   same precursor m/z). Both members get the entry's consensus retention time as
+   fragments, and takes the library decoy paired with it (`second_pass::plan_rows`): within
+   `(base_peptide_id, charge)` and, inside it, within one modification composition (the
+   sorted mass deltas of the peptidoform), so a pair shares its precursor m/z, isolation
+   window and modification class. Inside a composition a target takes the decoy that shares
+   its `peptidoform_id` (the imported libraries' pairing: the decoy row is a copy of the
+   target's); a native library's decoy has its own `peptidoform_id`, and its rows pair by
+   rank, each side ordered by `(peptidoform_id, candidate_id)`: the positional isomers of one
+   composition. Up to 0.16.0 the rank ran over the whole group, which assumed that a target's
+   and its decoy's modforms are enumerated in the same order. With two variable
+   modifications they are not, because the decoy is the reversed sequence and its candidate
+   sites come in the other order: for `MSPEPTIDEK` with Oxidation (M) and Phospho (S) the
+   target's forms are unmodified, oxidised, phosphorylated and the decoy `EDITPEPSMK`'s
+   unmodified, phosphorylated, oxidised, so the phosphorylated target took the oxidised
+   decoy, 64 Da away, and gave it its retention time. With one variable modification, and on
+   an imported library, both rules give the same pairs (four imported libraries, 2M targets
+   each: every target paired, every pair the shared-id pair, every pair at the same
+   precursor m/z). A pair that shares a composition and still differs in precursor m/z by
+   more than 0.001 is logged. Both members get the entry's consensus retention time as
    `predicted_irt`; nothing else differs from the first pass's library.
 3. **Consensus retention time.** Every run's confident apexes (`run_psm_q <= q_anchor`,
    target, the row with the lowest `run_psm_q` per run and precursor) are mapped onto the
