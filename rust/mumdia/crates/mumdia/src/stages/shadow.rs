@@ -426,6 +426,9 @@ fn window_shadow(
             || (lo..hi).any(|p| lends(p) && frags.get(&cands[p].2).is_some_and(|f| !f.is_empty())))
 }
 
+/// A window's lenders sorted by apex RT alongside their sorted fragment m/z index.
+type WindowLenders<'a> = (&'a [Lender], &'a [(f64, u32)]);
+
 /// [`window_shadow`] across multiple isolation windows that hold row `i`'s precursor m/z
 /// (overlapping, staggered, nested, or scanning-quadrupole fallback): a fragment of `own` is
 /// shared when any qualifying lender in any of those windows carries a fragment within `ppm`.
@@ -433,7 +436,7 @@ fn window_shadow(
 fn windows_shadow(
     i: usize,
     rows: &ShadowRows,
-    win_lists: &[(&[Lender], &[(f64, u32)])],
+    win_lists: &[WindowLenders<'_>],
     own: &[f64],
     frags: &HashMap<u32, Vec<f64>>,
     im: &[Option<f64>],
@@ -715,7 +718,7 @@ pub fn flag(rows: &ShadowRows, inputs: &ShadowInputs, prm: ShadowParams) -> Resu
                 return false;
             };
             let ws = wins(i);
-            let win_lists: Vec<(&[Lender], &[(f64, u32)])> = ws
+            let win_lists: Vec<WindowLenders<'_>> = ws
                 .iter()
                 .filter_map(|&w| {
                     lenders

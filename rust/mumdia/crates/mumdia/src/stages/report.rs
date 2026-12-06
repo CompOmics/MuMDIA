@@ -694,7 +694,11 @@ pub fn run_experiment(
 ) -> Result<ReportCounts> {
     let n_runs = p.run_names.len();
     // The names head columns: a tab or a line break in one would split the header.
-    let run_names: Vec<String> = p.run_names.iter().map(|n| tsv_safe(n)).collect();
+    let run_names: Vec<String> = p
+        .run_names
+        .iter()
+        .map(|n| tsv_safe(n).into_owned())
+        .collect();
     if !p.peptide_quants.is_empty() && p.peptide_quants.len() != n_runs {
         anyhow::bail!(
             "experiment report: {n_runs} run names but {} per-run quant tables",
