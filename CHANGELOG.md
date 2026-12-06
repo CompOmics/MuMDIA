@@ -7,6 +7,26 @@ All notable changes to MuMDIA are recorded here. The format follows
 `0.1.0` is the first tagged release of the Rust engine. The superseded
 Python implementation remains available at the tag `legacy-python-v1`.
 
+`0.17.0` is a minor release: it promotes `rt_im_train.anchor_x_filter = true` and
+`rescore.shadow_im_tolerance = 0.03` to engine defaults (with an empty-map fast path so 3D runs
+keep the m/z-and-RT shadow test at zero per-row allocation), turns automatic memory ceilings on
+by default (`extract.memory_budget_gib` and `rescore.max_feature_matrix_gib`), makes
+`scripts/import_diann_lib.py` keep every modification in `scripts/_unimod.py` by default instead
+of only five accessions, and appends per-run precursor quantities (`precursor`, `charge`,
+`quantity` / `quantity_<run>`) to `sites.tsv`. It also carries the full round of engine, sidecar
+and desktop fixes: lower extract memory via shared library loads and hot-path trims (up to 45%
+lower process-tree peak on large library searches), Windows `experiment.parallel_runs = "auto"`,
+PTM decoy pairing and site-localisation FLR fixes, diaPASEF retrace/1/K0/peak-enumeration fixes
+and robust 1/K0 calibration, ZT Scan Q1 and blank-safe cross-run normalisation fixes, prescan
+and NaN-safety fixes, opt-in semi-specific digestion (`digest.semi_specific`, #375), desktop
+elevated-helper hardening and stability fixes, visDIA peptide-list CVs (#374), `CITATION.cff`
+and `scripts/pyproject.toml`, and updates yanked `pin-project-lite` (`0.2.17` -> `0.2.19`) in
+both lockfiles. In a single-seed (`s0`) screen against `0.16.0`, Thermo/Astral runs stayed
+within 0.8% on identifications and 0.002 on quantification error; diaPASEF runs with the new
+defaults gained +1.0% to +7.1% precursors per run (entrapment FDP 0.41% -> 0.39%; 200 pg pure
+HeLa foreign-species share 0.183% -> 0.242%). Paired 3-seed single-key validation of the two
+promoted defaults (arm T6) and real phosphopeptide `sites.tsv` validation follow this release.
+
 `0.16.0` is a minor release: it changes the defaults of a timsTOF diaPASEF search read natively
 from a Bruker `.d`. The native reader keeps single-ion centroids again on low-load runs and
 drops them on high-load runs and in very large search spaces such as immunopeptidomics, with the
@@ -254,6 +274,8 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-06
+
 ### Added
 
 - **`CITATION.cff` and `scripts/pyproject.toml`.** The citation file carries the repository
@@ -443,13 +465,19 @@ than a number. Both are recorded in every run's `manifest.json`.
   is now iteratively reweighted with Tukey's bisquare on a MAD scale, from the least-squares
   line; with fewer than 20 anchors it is least squares as before. Deterministic. Not yet
   measured against the previous fit. 3D runs are unchanged.
-- **The diaPASEF recipe sets `rt_im_train.anchor_x_filter` and `rescore.shadow_im_tolerance`
-  0.03 (`configs/examples/diapasef.json`; docs/35_diapasef.md section 9).** The x-domain filter
-  is the documented precondition of the bootstrap search that `multihead_anchors = auto`
-  chooses on 1/K0 data. The shadow demotion's 1/K0 term is set to twice the retrace band
-  half-width, beyond which two candidates' raw summation bands do not overlap. Both engine
-  defaults stay off. The tolerance is a derivation, not a measurement (arm T6, with
-  entrapment, is owed).
+- **`rt_im_train.anchor_x_filter = true` and `rescore.shadow_im_tolerance = 0.03` are now the
+  engine defaults (`configs/examples/diapasef.json`; docs/35_diapasef.md section 9).** The
+  x-domain filter drops absurd predicted-iRT anchors outside `[Q1 - 3 IQR, Q3 + 3 IQR]` before
+  every fit (the documented precondition of the bootstrap search that `multihead_anchors = auto`
+  chooses on 1/K0 data). The shadow demotion's 1/K0 term defaults to 0.03 V s cm^-2 (twice the
+  retrace band half-width; `0` disables it); on 3D runs with no `apex_im` values `shadow::apex_ims`
+  returns early without allocating a per-row vector. Set `anchor_x_filter = false` and
+  `shadow_im_tolerance = 0.0` to restore `0.16.0` behaviour. Screened combined with the `0.17.0`
+  engine changes at one seed (`s0`); paired 3-seed single-key validation (arm T6, with entrapment)
+  remains open.
+- **Lockfiles: update yanked `pin-project-lite` (`0.2.17` -> `0.2.19`)** in `rust/mumdia/Cargo.lock`
+  and `desktop/Cargo.lock` so `ci/cargo_audit.sh --deny yanked` passes cleanly, with
+  `THIRD_PARTY_LICENSES.md`, `desktop/THIRD_PARTY_LICENSES.md` and `sbom.cdx.json` regenerated.
 - **A diaPASEF search with its 1/K0 evidence keys off says so.** `run` and `run-experiment`
   log a warning that names which of `extract.im_gate`, `features.im_features` and
   `retrace.enabled` are off and points to the recipe. The defaults stay off until their
