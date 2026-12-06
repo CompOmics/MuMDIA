@@ -251,10 +251,11 @@ code.
   it warns; a `protein_annotations.parquet` left in the output folder by another library is
   removed, because the engine reads one beside a library without the columns.
 - A modification written before the first residue (`(UniMod:1)PEPK`) is N-terminal.
-  It is kept as the ProForma group `[Acetyl]-PEPK` when its accession is kept
-  (`--keep-unimod 1,4,35` for protein N-terminal acetylation), and the precursor is
-  dropped otherwise, as every precursor with an accession outside the kept set is. The
-  import prints how many N-terminally modified precursors it kept and dropped.
+  It is kept as the ProForma group `[Acetyl]-PEPK` when its accession is kept (all
+  catalogue accessions by default, or the subset named by `--keep-unimod`), and the
+  precursor is dropped otherwise with a warning, as every precursor with an accession
+  outside the kept set is. The import prints how many N-terminally modified precursors it
+  kept and dropped.
 
 **predict_decoys** (offline; the desktop DIA-NN build calls it)
 
@@ -823,8 +824,8 @@ cut; the second pass of `run-experiment` replaces them (docs/12, "Second pass").
 
 Run once by the user, who must hold their own DIA-NN license (MuMDIA ships no
 DIA-NN). `import_diann_lib.py` filters to targets, b/y no-loss fragments, and
-peptides whose modifications are all kept: UniMod 4, 35, 44, 48 and 376 by
-default, or the accessions `--keep-unimod` names. It rewrites `(UniMod:N)` to
+peptides whose modifications are all kept: every accession in `scripts/_unimod.py`
+by default, or the subset `--keep-unimod` names. It rewrites `(UniMod:N)` to
 ProForma bracket names,
 sorts precursors by m/z with a stable mergesort and assigns contiguous
 `candidate_id` (`:52-56`), derives `base_peptide_id` by factorizing

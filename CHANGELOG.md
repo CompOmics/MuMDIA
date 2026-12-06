@@ -305,6 +305,13 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
+- **`import_diann_lib.py` keeps every modification in the catalogue (`scripts/_unimod.py`) by
+  default.** Previously only five accessions (UniMod 4, 35, 44, 48, 376) were kept unless
+  `--keep-unimod` was passed, which dropped phospho (`UniMod:21`) and N-terminal acetyl
+  (`UniMod:1`) precursors whenever a caller omitted the flag. `--keep-unimod` still restricts
+  the import to an explicit subset, and any accession outside the kept set (uncatalogued by
+  default, or excluded by `--keep-unimod`) is dropped with a warning distinguishing catalogue
+  accessions from uncatalogued ones.
 - **Python sidecars: bugs, crashes and memory.** No config key, artifact schema or default
   changes; scores of the `nn_torch` rescorer are byte-identical in the contract tests
   (`tests/python`), and none of this has been run on a real search yet.

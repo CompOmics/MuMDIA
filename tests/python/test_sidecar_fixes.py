@@ -154,13 +154,15 @@ def test_the_reverse_decoy_builder_strips_only_a_leading_decoy_marker():
 
 
 def test_the_importer_names_the_modifications_it_drops(tmp_path):
-    """Phospho, acetyl and every other accession outside the kept set were dropped with
-    their precursors and no line in the log; the importer now counts them by accession."""
+    """Every catalogue accession (including UniMod:21 Phospho) is kept by default; any
+    accession outside the kept set — uncatalogued by default, or excluded via
+    `--keep-unimod` — is dropped with a loud warning naming each accession and count."""
     pytest.importorskip("pandas")
     rows = []
     for seq, mod, z in [("PEPTIDEK", "PEPTIDEK", 2), ("PEPSIDEK", "PEPS(UniMod:21)IDEK", 2),
                         ("PEPSIDEK", "PEPS(UniMod:21)IDEK", 3),
-                        ("MEPTIDEK", "M(UniMod:35)EPTIDEK", 2)]:
+                        ("MEPTIDEK", "M(UniMod:35)EPTIDEK", 2),
+                        ("WEIRDPEK", "W(UniMod:999)EIRDPEK", 2)]:
         for k in (1, 2, 3):
             rows.append({
                 "Modified.Sequence": mod, "Stripped.Sequence": seq, "Precursor.Charge": z,
@@ -171,9 +173,16 @@ def test_the_importer_names_the_modifications_it_drops(tmp_path):
             })
     lib = tmp_path / "lib.parquet"
     pq.write_table(pa.Table.from_pylist(rows), str(lib))
+    p_def = tmp_path / "p_def.parquet"
+    out, _ = run_worker_ok("import_diann_lib.py", lib, p_def, tmp_path / "f_def.parquet")
+    kept = set(pq.read_table(p_def, columns=["peptidoform"])["peptidoform"].to_pylist())
+    assert "PEPS[Phospho]IDEK" in kept
+    assert "UniMod:21" not in out
+    assert "UniMod:999 ? x1" in out and "scripts/_unimod.py" in out, out
     out, _ = run_worker_ok("import_diann_lib.py", lib, tmp_path / "p.parquet",
-                           tmp_path / "f.parquet")
-    assert "UniMod:21 Phospho x2" in out and "--keep-unimod" in out, out
+                           tmp_path / "f.parquet", "--keep-unimod", "4,35")
+    assert "UniMod:21 Phospho x2" in out and "--keep-unimod 4,35,21" in out, out
+    assert "UniMod:999 ? x1" in out, out
     out, _ = run_worker_ok("import_diann_lib.py", lib, tmp_path / "p2.parquet",
                            tmp_path / "f2.parquet", "--keep-unimod", "4,35,21")
-    assert "outside the kept set" not in out, out
+    assert "UniMod:21" not in out and "UniMod:999 ? x1" in out, out
