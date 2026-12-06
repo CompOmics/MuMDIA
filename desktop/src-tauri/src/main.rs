@@ -180,8 +180,9 @@ fn diann_library_plan(req: diann::BuildRequest) -> Result<serde_json::Value, Str
 /// Stop a running library build.
 ///
 /// Separate from `cancel_run`, which only knows about engine runs: a DIA-NN
-/// prediction is not one, so before this a multi-hour build could not be stopped.
-#[tauri::command]
+/// prediction is not one, so before this a multi-hour build could not be stopped. Off the
+/// interface thread: the kill waits for the process tree.
+#[tauri::command(async)]
 fn diann_cancel(state: tauri::State<'_, AppState>) {
     state.diann.cancel();
 }
@@ -647,29 +648,27 @@ fn config_schema() -> Result<settings::Schema, String> {
 /// Write an override set, then ask the engine whether it accepts it.
 ///
 /// Validating here rather than at run time is the point: a value the engine would
-/// reject is reported next to the field while it is being edited.
-#[tauri::command]
+/// reject is reported next to the field while it is being edited. The engine is asked
+/// before the file is replaced (`settings::derive_checked`), so a refused edit leaves the
+/// saved settings as they were. Off the interface thread: the check runs the engine.
+#[tauri::command(async)]
 fn save_settings(
     name: String,
     overrides: std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<String, String> {
-    let path = settings::save(&name, overrides)?;
-    settings::validate(&path)?;
-    Ok(path)
+    settings::derive_checked(&name, None, overrides, &settings::validate)
 }
 
 /// Ask the engine whether an override set (the Settings screen's values, relative to the
 /// engine defaults) is a configuration it accepts, without making it the one in use: how a
 /// setup is checked before its summary is shown, so a setup the engine refuses changes
-/// nothing (#297). Written to a scratch file of its own, never to the file a search uses.
-#[tauri::command]
+/// nothing (#297). Written to a scratch file of its own, never to the file a search uses,
+/// and under a name no other check has, so two checks at once do not remove each other's.
+#[tauri::command(async)]
 fn check_settings(
     overrides: std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<(), String> {
-    let path = settings::derive("setup-check", None, overrides)?;
-    let verdict = settings::validate(&path);
-    let _ = std::fs::remove_file(&path);
-    verdict
+    settings::check_with(None, &overrides, &settings::validate)
 }
 
 /// The named setups (`setups::list_in`) and the folder they are kept in.
@@ -736,7 +735,7 @@ fn setup_read(path: String) -> Result<setups::Document, String> {
 /// `other` writes the configuration of the files of a batch searched separately that take
 /// other bands than its diaPASEF files, to a file of its own: the batch reads both, one run
 /// after another, so neither may replace the other.
-#[tauri::command]
+#[tauri::command(async)]
 fn derive_config(
     base: Option<String>,
     overrides: std::collections::BTreeMap<String, serde_json::Value>,
@@ -750,9 +749,7 @@ fn derive_config(
     } else {
         "search-derived"
     };
-    let path = settings::derive(name, base.as_deref(), overrides)?;
-    settings::validate(&path)?;
-    Ok(path)
+    settings::derive_checked(name, base.as_deref(), overrides, &settings::validate)
 }
 
 /// What a FASTA search on the built-in path will predict its library with, and the
@@ -1207,10 +1204,10 @@ fn main() {
                         .lock()
                         .map(|r| r.values().cloned().collect())
                         .unwrap_or_default();
+                    // `cancel` is inert on a finished run, and one still starting is
+                    // stopped as soon as its process exists.
                     for h in handles {
-                        if h.snapshot().status == "running" {
-                            h.cancel();
-                        }
+                        h.cancel();
                     }
                     // A viewer has no window of its own; nothing else would stop it.
                     state.viewers.stop_all();

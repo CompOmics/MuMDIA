@@ -242,6 +242,63 @@ pub fn needs_administrator(layout: &crate::storage::Layout) -> bool {
 /// user can read (`crate::elevate`).
 pub const LOGS_DIR_NAME: &str = "logs";
 
+/// Whether this process may be changing the program folder with an administrator's
+/// rights: the elevated helper (`crate::elevate`), or any process in the machine scope,
+/// which installs there itself when an administrator started it elevated.
+///
+/// What such a process installs is run by every user of the computer, and what it starts
+/// runs as the administrator. The user who asked for it, or anything running as that
+/// user, still chooses its environment variables and its working folder, so nothing that
+/// decides which program runs or which packages are installed is taken from them:
+/// `uv` only from beside the application ([`find_uv`]), Python isolated
+/// ([`isolate_python`]), `uv` without the user's settings and with its cache in the
+/// program folder ([`machine_uv_env`]), and Windows' own tools from the system directory
+/// Windows reports (`vcruntime::win::system_dir`).
+fn hardened() -> bool {
+    // `scope::current` and not [`scope`]: asked before every Python start, and that one
+    // reads `storage.json` each time.
+    crate::elevate::in_helper() || crate::scope::current() == crate::scope::Scope::Machine
+}
+
+/// Whether a variable is one Python reads about itself (`PYTHONPATH`, `PYTHONSTARTUP`,
+/// `PYTHONHOME`, ...) or `uv` reads as a setting (`UV_INDEX_URL`, `UV_CACHE_DIR`,
+/// `UV_CONFIG_FILE`, ...). Names are compared without case, as Windows does.
+fn names_a_python_or_uv_setting(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_uppercase();
+    name.starts_with("PYTHON") || name.starts_with("UV_")
+}
+
+/// Remove from `cmd` every variable of this process for which `drop` holds.
+fn scrub_env(cmd: &mut std::process::Command, drop: impl Fn(&std::ffi::OsStr) -> bool) {
+    for (name, _) in std::env::vars_os() {
+        if drop(&name) {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+/// Make `cmd`, a Python that has no arguments yet, ignore the environment and the
+/// folders of whoever started this process: `-I` leaves out the `PYTHON*` variables, the
+/// user's own site-packages and the script and working folders from the module path. The
+/// variables are removed as well, for a Python that starts another. An environment's own
+/// packages are still found: that is `pyvenv.cfg`, not a variable.
+///
+/// Without it `PYTHONPATH` decided what `python -m compileall` ran, as administrator.
+pub fn isolate_python(cmd: &mut std::process::Command) {
+    scrub_env(cmd, names_a_python_or_uv_setting);
+    cmd.arg("-I");
+}
+
+/// A command for a managed environment's interpreter, isolated ([`isolate_python`]) in a
+/// process that may be acting for every user ([`hardened`]).
+fn python_command(python: &Path) -> std::process::Command {
+    let mut cmd = crate::engine::command(python);
+    if hardened() {
+        isolate_python(&mut cmd);
+    }
+    cmd
+}
+
 /// The `uv` settings of an installation into the program folder, `tools`.
 ///
 /// - `UV_PYTHON_INSTALL_DIR`: the interpreter `uv venv` downloads goes beside the
@@ -259,6 +316,17 @@ pub const LOGS_DIR_NAME: &str = "logs";
 /// mapped) and failed the whole installation of packages that were already in place.
 /// [`compile_bytecode`] compiles afterwards instead, where a failure is only a warning.
 ///
+/// Two more, which like `UV_LINK_MODE` are set in the machine scope alone
+/// (`MACHINE_ONLY_UV`), where the installation runs with an administrator's rights for
+/// every user:
+///
+/// - `UV_CACHE_DIR`: the package cache in the program folder too. `uv` installs from its
+///   cache, which is otherwise in the installing user's profile (or wherever that user's
+///   storage folder or `UV_CACHE_DIR` says), where that user can change what is installed
+///   for everyone.
+/// - `UV_NO_CONFIG`: no `uv.toml` or `pyproject.toml` from the user's settings or the
+///   working folder, which can name another package index.
+///
 /// Set over anything in the environment: each of them is needed for the installation to
 /// work for the other users.
 pub fn machine_uv_env(tools: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
@@ -271,7 +339,39 @@ pub fn machine_uv_env(tools: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
         ),
         ("UV_PYTHON_PREFERENCE", "only-managed".into()),
         ("UV_LINK_MODE", "copy".into()),
+        (
+            "UV_CACHE_DIR",
+            tools.join(crate::storage::UV_CACHE_SUBDIR).into_os_string(),
+        ),
+        ("UV_NO_CONFIG", "1".into()),
     ]
+}
+
+/// The [`machine_uv_env`] settings a user-scope installation does not take: there the
+/// cache and the settings are the user's own, as is everything they install.
+const MACHINE_ONLY_UV: &[&str] = &["UV_LINK_MODE", "UV_CACHE_DIR", "UV_NO_CONFIG"];
+
+/// Give `cmd`, a `uv` command, where it keeps its files for an installation into `tools`.
+///
+/// In the user scope: the storage folder's cache when one was chosen
+/// (`storage::apply`), and the interpreter in the application's own folder, never from
+/// elsewhere: an environment based on a Python that is later removed stops starting
+/// ([`base_interpreter_gone`]).
+///
+/// In the machine scope: nothing of the user's. Every `UV_*` and `PYTHON*` variable of
+/// this process is removed, the storage folder is not consulted, and all of
+/// [`machine_uv_env`] is set.
+fn uv_env(cmd: &mut std::process::Command, tools: &Path, machine: bool) {
+    if machine {
+        scrub_env(cmd, names_a_python_or_uv_setting);
+    } else {
+        crate::storage::apply(cmd);
+    }
+    for (k, v) in machine_uv_env(tools) {
+        if machine || !MACHINE_ONLY_UV.contains(&k) {
+            cmd.env(k, v);
+        }
+    }
 }
 
 /// The folder of the interpreter an environment was created from: the `home` line of its
@@ -341,7 +441,11 @@ pub fn compile_bytecode(python: &Path, venv: &Path) -> Result<(), String> {
     if dirs.is_empty() {
         return Ok(());
     }
-    let out = crate::engine::command(python)
+    // Always isolated: this runs only for the program folder, with an administrator's
+    // rights, and `-m compileall` would otherwise be whatever `PYTHONPATH` finds first.
+    let mut cmd = crate::engine::command(python);
+    isolate_python(&mut cmd);
+    let out = cmd
         .args(compileall_args(&dirs))
         .stdin(Stdio::null())
         .output()
@@ -392,29 +496,34 @@ pub fn reset_permissions(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
-    if !cfg!(windows) {
-        return Ok(());
+    #[cfg(windows)]
+    {
+        // From the system directory Windows reports, not `%SystemRoot%`: this runs with
+        // an administrator's rights, and the variable is the user's to set.
+        let icacls = crate::vcruntime::win::system_dir().join("icacls.exe");
+        let out = crate::engine::command(&icacls)
+            .arg(dir)
+            .args(["/reset", "/T", "/Q"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("could not run icacls: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        Err(format!(
+            "the permissions of {} could not be reset, so other users may not be able to \
+             read the components ({}): {}",
+            dir.display(),
+            out.status,
+            crate::loadcheck::tail(&text, 3)
+        ))
     }
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let icacls = PathBuf::from(root).join("System32").join("icacls.exe");
-    let out = crate::engine::command(&icacls)
-        .arg(dir)
-        .args(["/reset", "/T", "/Q"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run icacls: {e}"))?;
-    if out.status.success() {
-        return Ok(());
+    #[cfg(not(windows))]
+    {
+        Ok(())
     }
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    Err(format!(
-        "the permissions of {} could not be reset, so other users may not be able to read \
-         the components ({}): {}",
-        dir.display(),
-        out.status,
-        crate::loadcheck::tail(&text, 3)
-    ))
 }
 
 pub fn venv_dir(env: Env) -> PathBuf {
@@ -509,7 +618,7 @@ pub fn thermo_dir() -> PathBuf {
     tools_dir().join(THERMO_DIR_NAME)
 }
 
-/// Shared with [`inventory`], which offers to remove this directory.
+/// Shared with `inventory`, which offers to remove this directory.
 pub const THERMO_DIR_NAME: &str = "ThermoRawFileParser";
 
 /// The managed ThermoRawFileParser, but only when it actually executes.
@@ -538,7 +647,12 @@ pub fn runnable_thermo_parser() -> Option<PathBuf> {
 
 /// The managed ThermoRawFileParser executable, if it is installed.
 pub fn thermo_parser() -> Option<PathBuf> {
-    let dir = thermo_dir();
+    thermo_parser_in(&thermo_dir())
+}
+
+/// The ThermoRawFileParser executable in `dir`, if there is one: [`thermo_parser`] for a
+/// folder that is not the installed one yet (`thermo::replace_with_unpacked`).
+pub fn thermo_parser_in(dir: &Path) -> Option<PathBuf> {
     for name in ["ThermoRawFileParser.exe", "ThermoRawFileParser"] {
         let c = dir.join(name);
         if c.is_file() {
@@ -551,8 +665,15 @@ pub fn thermo_parser() -> Option<PathBuf> {
 /// Locate `uv`: bundled beside the application first, then whatever is on PATH.
 ///
 /// PATH is accepted because a developer very likely has it already, and refusing to
-/// use it would mean nobody could test this without building a bundle.
+/// use it would mean nobody could test this without building a bundle. Never in a
+/// process that may be installing into the program folder (`hardened`): PATH is the
+/// user's, and the `uv` found there would run as the administrator.
 pub fn find_uv() -> Option<PathBuf> {
+    find_uv_on(std::env::var_os("PATH").filter(|_| !hardened()).as_deref())
+}
+
+/// [`find_uv`] with the PATH to fall back on, or `None` for the bundled `uv` alone.
+fn find_uv_on(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) { "uv.exe" } else { "uv" };
     // Same reasoning as the engine lookup: an AppImage's resources are not beside
     // the executable, and only the shell knows where they are.
@@ -572,8 +693,7 @@ pub fn find_uv() -> Option<PathBuf> {
             }
         }
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    std::env::split_paths(path?)
         .map(|d| d.join(exe_name))
         .find(|p| p.is_file())
 }
@@ -661,7 +781,7 @@ fn missing_modules(python: &Path, modules: &[&str]) -> Result<Vec<String>, Strin
          print('\\n'.join(m for m in {:?} if u.find_spec(m) is None))",
         modules
     );
-    let out = crate::engine::command(python)
+    let out = python_command(python)
         .args(["-c", &script])
         .output()
         .map_err(|e| format!("could not run {}: {e}", python.display()))?;
@@ -700,10 +820,7 @@ fn direct_urls(python: &Path, packages: &[&str]) -> std::collections::BTreeMap<S
         packages
     );
     let mut out = std::collections::BTreeMap::new();
-    if let Ok(o) = crate::engine::command(python)
-        .args(["-c", &script])
-        .output()
-    {
+    if let Ok(o) = python_command(python).args(["-c", &script]).output() {
         for line in String::from_utf8_lossy(&o.stdout).lines() {
             if let Some((k, v)) = line.trim().split_once(' ') {
                 if !v.is_empty() {
@@ -724,10 +841,7 @@ fn versions(python: &Path, modules: &[&str]) -> std::collections::BTreeMap<Strin
         modules
     );
     let mut out = std::collections::BTreeMap::new();
-    if let Ok(o) = crate::engine::command(python)
-        .args(["-c", &script])
-        .output()
-    {
+    if let Ok(o) = python_command(python).args(["-c", &script]).output() {
         for line in String::from_utf8_lossy(&o.stdout).lines() {
             if let Some((k, v)) = line.trim().split_once(' ') {
                 out.insert(k.to_string(), v.to_string());
@@ -867,7 +981,7 @@ fn apply_probe(s: &mut Status, probe: Option<&Probe>) -> bool {
 /// Run the real import for `env`'s interpreter. Blocking; callers put it on a thread.
 fn run_probe(env: Env, python: &Path) -> crate::loadcheck::Outcome {
     crate::loadcheck::probe(
-        crate::engine::command(python),
+        python_command(python),
         env.modules(),
         crate::loadcheck::TIMEOUT,
     )
@@ -1079,7 +1193,7 @@ fn carry_outcome(prev: &Status, fresh: Status) -> Status {
 ///
 /// In the machine scope, from a process that cannot write to the program folder, the
 /// installation runs in an elevated copy of this application instead
-/// ([`install_as_administrator`]); in the elevated copy, or in an application an
+/// (`install_as_administrator`); in the elevated copy, or in an application an
 /// administrator started elevated, it runs here with [`machine_uv_env`] and ends with
 /// [`compile_bytecode`] and [`reset_permissions`] on [`permission_dirs`].
 pub fn install(installer: Arc<Installer>, env: Env) -> Result<(), String> {
@@ -1090,7 +1204,14 @@ pub fn install(installer: Arc<Installer>, env: Env) -> Result<(), String> {
     let machine = layout.scope == crate::scope::Scope::Machine;
     let tools = layout.tools.clone();
     let uv = find_uv().ok_or_else(|| {
-        "the installer component `uv` was not found beside the application or on PATH".to_string()
+        if hardened() {
+            "the installer component `uv` was not found beside the application (a `uv` on PATH \
+             is not used to install into the program folder)"
+                .to_string()
+        } else {
+            "the installer component `uv` was not found beside the application or on PATH"
+                .to_string()
+        }
     })?;
     let reqs = requirements(env)?;
     let venv = venv_dir(env);
@@ -1164,17 +1285,7 @@ pub fn install(installer: Arc<Installer>, env: Env) -> Result<(), String> {
         for (title, args) in steps {
             log(&installer, format!("== {title}"));
             let mut cmd = crate::engine::command(&uv);
-            // uv's package cache (and, with the environments moved, its interpreters) in
-            // the storage folder, when one was chosen.
-            crate::storage::apply(&mut cmd);
-            // In the user scope too, the interpreter goes into the application's own
-            // folder and never comes from elsewhere: an environment based on a Python
-            // that is later removed stops starting ([`base_interpreter_gone`]).
-            for (k, v) in machine_uv_env(&tools) {
-                if machine || k != "UV_LINK_MODE" {
-                    cmd.env(k, v);
-                }
-            }
+            uv_env(&mut cmd, &tools, machine);
             cmd.args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -1188,6 +1299,7 @@ pub fn install(installer: Arc<Installer>, env: Env) -> Result<(), String> {
                     return;
                 }
             };
+            let mut readers = Vec::new();
             for stream in [
                 child
                     .stdout
@@ -1202,15 +1314,20 @@ pub fn install(installer: Arc<Installer>, env: Env) -> Result<(), String> {
             .flatten()
             {
                 let installer = Arc::clone(&installer);
-                std::thread::spawn(move || {
+                readers.push(std::thread::spawn(move || {
                     // Lossy and to the end: a package build's Python writes in the
                     // code page, and a reader that stopped would close the pipe.
                     crate::childio::for_each_line_lossy(stream, |line| {
                         installer.push_log(env, line);
                     });
-                });
+                }));
             }
-            match child.wait() {
+            let ended = child.wait();
+            // What `uv` wrote last is in the log before the outcome is: the elevated
+            // helper stops printing the log the moment the status says the installation
+            // ended, and the reason for a failure is in those last lines.
+            crate::childio::join_within(readers, crate::childio::DRAIN_GRACE);
+            match ended {
                 Ok(st) if st.success() => {}
                 Ok(st) => {
                     if let Ok(mut s) = installer.slot(env).lock() {
@@ -1454,6 +1571,9 @@ fn inventory(tools: &Path, data: &Path, user_tools: &Path) -> Vec<Removable> {
     } else {
         vec![
             root.join(crate::storage::UV_PYTHON_SUBDIR),
+            // `uv`'s package cache, beside the environments in the machine scope
+            // ([`machine_uv_env`]) and when they moved with the storage folder.
+            root.join(crate::storage::UV_CACHE_SUBDIR),
             root.join(LOGS_DIR_NAME),
         ]
     };
@@ -1511,9 +1631,9 @@ fn inventory(tools: &Path, data: &Path, user_tools: &Path) -> Vec<Removable> {
         (
             "runtime",
             "Python interpreter",
-            "The Python the environments were created from, and the installation logs. \
-             Offered once no environment uses it; installing an environment downloads it \
-             again.",
+            "The Python the environments were created from, the downloaded packages kept \
+             for the next installation, and the installation logs. Offered once no \
+             environment uses it; installing an environment downloads it again.",
             false,
             runtime,
         ),
@@ -1595,7 +1715,12 @@ fn inventory_of(l: &crate::storage::Layout) -> Vec<Removable> {
 
 /// Delete one inventory item under `tools`, `data` or `user_tools` (see [`inventory`]),
 /// returning the bytes freed.
-fn remove_in(tools: &Path, data: &Path, user_tools: &Path, id: &str) -> Result<u64, String> {
+pub(crate) fn remove_in(
+    tools: &Path,
+    data: &Path,
+    user_tools: &Path,
+    id: &str,
+) -> Result<u64, String> {
     let item = inventory(tools, data, user_tools)
         .into_iter()
         .find(|r| r.id == id)
@@ -2071,6 +2196,170 @@ mod tests {
         assert_eq!(env["UV_LINK_MODE"], "copy");
         // Compiled afterwards by `compile_bytecode`, where a failure is only a warning.
         assert!(!env.contains_key("UV_COMPILE_BYTECODE"));
+        // The package cache and the settings are not the installing user's either.
+        assert_eq!(
+            env["UV_CACHE_DIR"],
+            tools.join(crate::storage::UV_CACHE_SUBDIR).into_os_string()
+        );
+        assert_eq!(env["UV_NO_CONFIG"], "1");
+    }
+
+    /// What `cmd` sets (`Some`) and removes (`None`), by name.
+    fn env_of(
+        cmd: &std::process::Command,
+    ) -> std::collections::BTreeMap<String, Option<std::ffi::OsString>> {
+        cmd.get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_owned())))
+            .collect()
+    }
+
+    #[test]
+    fn an_installation_into_the_program_folder_takes_nothing_from_the_users_environment() {
+        let tools = scratch("uv-env");
+        let mut machine = std::process::Command::new("uv");
+        uv_env(&mut machine, &tools, true);
+        let env = env_of(&machine);
+        // Everything `uv` is given is the program folder's.
+        for (k, v) in machine_uv_env(&tools) {
+            assert_eq!(env[k].as_ref(), Some(&v), "{k}");
+        }
+        // And nothing else that Python or `uv` reads is passed on: every such variable of
+        // this process is removed, whatever it is.
+        for (k, v) in &env {
+            if names_a_python_or_uv_setting(std::ffi::OsStr::new(k))
+                && !machine_uv_env(&tools).iter().any(|(m, _)| m == k)
+            {
+                assert_eq!(v, &None, "{k} was passed on");
+            }
+        }
+        for (k, _) in std::env::vars_os() {
+            if names_a_python_or_uv_setting(&k) {
+                assert!(env.contains_key(&*k.to_string_lossy()), "{k:?} was left in");
+            }
+        }
+
+        // In the user scope the cache and the settings stay the user's own.
+        let mut user = std::process::Command::new("uv");
+        uv_env(&mut user, &tools, false);
+        let env = env_of(&user);
+        assert_eq!(env["UV_PYTHON_PREFERENCE"], Some("only-managed".into()));
+        assert!(!env.contains_key("UV_LINK_MODE"));
+        assert!(!env.contains_key("UV_NO_CONFIG"));
+        assert_ne!(
+            env.get("UV_CACHE_DIR").cloned().flatten(),
+            Some(tools.join(crate::storage::UV_CACHE_SUBDIR).into_os_string())
+        );
+        assert!(env.values().all(|v| v.is_some()), "nothing is removed");
+        let _ = std::fs::remove_dir_all(&tools);
+    }
+
+    #[test]
+    fn the_variables_python_and_uv_read_are_recognised_without_case() {
+        for name in [
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PYTHONHOME",
+            "PythonPath",
+            "pythonuserbase",
+            "UV_CACHE_DIR",
+            "UV_INDEX_URL",
+            "UV_EXTRA_INDEX_URL",
+            "UV_CONFIG_FILE",
+            "uv_python_install_mirror",
+        ] {
+            assert!(
+                names_a_python_or_uv_setting(std::ffi::OsStr::new(name)),
+                "{name}"
+            );
+        }
+        for name in [
+            "PATH",
+            "TEMP",
+            "HTTPS_PROXY",
+            "UVICORN",
+            "MUMDIA_DATA_DIR",
+            "PY",
+        ] {
+            assert!(
+                !names_a_python_or_uv_setting(std::ffi::OsStr::new(name)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_isolated_python_is_started_with_i_before_anything_else() {
+        let mut cmd = std::process::Command::new("python");
+        isolate_python(&mut cmd);
+        cmd.args(compileall_args(&[PathBuf::from("site-packages")]));
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(&args[..3], ["-I", "-m", "compileall"], "{args:?}");
+        // Nothing it sets; what it removes is Python's and `uv`'s own.
+        for (k, v) in env_of(&cmd) {
+            assert_eq!(v, None, "{k}");
+            assert!(
+                names_a_python_or_uv_setting(std::ffi::OsStr::new(&k)),
+                "{k}"
+            );
+        }
+        // The unit tests run in the user scope and outside the helper, where a managed
+        // interpreter is started as it always was.
+        assert!(!hardened());
+        assert_eq!(python_command(Path::new("python")).get_args().count(), 0);
+    }
+
+    #[test]
+    fn uv_on_path_is_used_only_when_path_is_given() {
+        let d = scratch("uv-path");
+        let name = if cfg!(windows) { "uv.exe" } else { "uv" };
+        let dirs = [d.join("empty"), d.join("has")];
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(dirs[1].join(name), b"not really uv").unwrap();
+        let path = std::env::join_paths(&dirs).unwrap();
+        let bundled = find_uv_on(None);
+        // No `uv` is bundled beside a test binary; one that is would be found first.
+        match &bundled {
+            None => assert_eq!(find_uv_on(Some(&path)), Some(dirs[1].join(name))),
+            Some(b) => assert_eq!(find_uv_on(Some(&path)).as_ref(), Some(b)),
+        }
+        // Without a PATH to fall back on, the one planted there is never the answer.
+        assert_ne!(bundled, Some(dirs[1].join(name)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_package_cache_in_the_components_folder_goes_with_the_interpreter() {
+        let d = scratch("runtime-cache");
+        let (tools, data) = (d.join("components"), d.join("data"));
+        let file = |p: PathBuf, n: usize| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![0u8; n]).unwrap();
+        };
+        file(tools.join(crate::storage::UV_PYTHON_SUBDIR).join("py"), 30);
+        file(
+            tools.join(crate::storage::UV_CACHE_SUBDIR).join("wheel"),
+            500,
+        );
+        file(tools.join(LOGS_DIR_NAME).join("install-1-2.log"), 4);
+        file(tools.join(Env::Primary.dir_name()).join("pyvenv.cfg"), 1);
+        std::fs::create_dir_all(&data).unwrap();
+        let runtime = |tools: &Path| {
+            inventory(tools, &data, tools)
+                .into_iter()
+                .find(|r| r.id == "runtime")
+        };
+        // Not while an environment is left: it needs the interpreter.
+        assert!(runtime(&tools).is_none());
+        remove_in(&tools, &data, &tools, "primary").unwrap();
+        let item = runtime(&tools).expect("offered once no environment is left");
+        assert_eq!(item.bytes, 534);
+        assert_eq!(item.paths.len(), 3);
+        assert_eq!(remove_in(&tools, &data, &tools, "runtime").unwrap(), 534);
+        assert!(!tools.join(crate::storage::UV_CACHE_SUBDIR).exists());
+        assert!(!tools.join(LOGS_DIR_NAME).exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

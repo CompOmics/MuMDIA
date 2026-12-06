@@ -58,6 +58,9 @@ pub const ON_START_FLAG: &str = "--install-components-on-start";
 /// What `--install-components` accepts, in the order `all` installs them.
 pub const INSTALLABLE: &[&str] = &["primary", "ms2pip", "visdia", "thermo"];
 
+/// The removable item that holds the helper's own log folder (`components::inventory`).
+const RUNTIME_ID: &str = "runtime";
+
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
@@ -177,14 +180,25 @@ fn parse_helper(args: &[String]) -> Result<Invocation, String> {
     })
 }
 
-/// A file name for a log in `components\logs\`: no folder, nothing hidden, and `.log`.
-/// The helper runs elevated, so it must not write wherever a command line says.
+/// A file name for a log in `components\logs\`: no folder, nothing hidden, `.log`, and
+/// not a Windows device. The helper runs elevated, so it must not write wherever a command
+/// line says, and `NUL.log` or `COM1.log` is the device whatever folder it is asked for
+/// in: Windows goes by the name before the first dot.
 fn valid_log_name(n: &str) -> bool {
+    const DEVICES: &[&str] = &["con", "prn", "aux", "nul"];
+    let stem = n.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|d| d.len() == 1 && d.bytes().all(|b| b.is_ascii_digit()))
+    };
     (5..=100).contains(&n.len())
         && n.ends_with(".log")
         && !n.starts_with('.')
         && n.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && !DEVICES.contains(&stem.as_str())
+        && !numbered("com")
+        && !numbered("lpt")
 }
 
 /// Where the helper writes: standard output (for a deployment script that captures it)
@@ -199,12 +213,15 @@ impl Log {
     fn open(tools: &Path, name: Option<&str>, machine: bool, action: Action) -> Log {
         let name = match name {
             Some(n) => n.to_string(),
+            // With the process id, so two commands of one deployment script that start in
+            // the same second each get a log of their own.
             None if machine => format!(
-                "{}-{}.log",
+                "{}-{}-{}.log",
                 match action {
                     Action::Install => "install",
                     Action::Remove => "remove",
                 },
+                std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -214,13 +231,27 @@ impl Log {
         };
         let dir = tools.join(crate::components::LOGS_DIR_NAME);
         let path = dir.join(name);
-        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::File::create(&path)) {
+        // A new file or none. `File::create` opens whatever is already under the name,
+        // through a link too, and empties it: with an administrator's rights, a name that
+        // somebody put there first chose the file that was truncated.
+        let created = std::fs::create_dir_all(&dir).and_then(|_| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+        });
+        match created {
             Ok(f) => Log {
                 file: Some(f),
                 path: Some(path),
             },
             Err(_) => Log::none(),
         }
+    }
+
+    /// Let go of the log file; later lines go to standard output alone.
+    fn close(&mut self) {
+        self.file = None;
     }
 
     fn none() -> Log {
@@ -259,6 +290,10 @@ pub fn helper_main(inv: &Invocation) -> i32 {
         );
         return EXIT_CANNOT_WRITE;
     }
+    // The working folder is the caller's, like the variables (`components::hardened`),
+    // and Windows looks in it for a DLL that a program the helper starts does not find
+    // elsewhere. The components folder is the helper's own.
+    let _ = std::env::set_current_dir(&layout.tools);
     let mut log = Log::open(&layout.tools, inv.log_name.as_deref(), machine, inv.action);
     log.line(&format!(
         "MuMDIA {}: {} {} in {} ({})",
@@ -281,9 +316,21 @@ pub fn helper_main(inv: &Invocation) -> i32 {
     for id in &inv.ids {
         let done = match inv.action {
             Action::Install => install_one(id, &mut log),
-            Action::Remove => crate::components::remove(id).map(|bytes| {
-                log.line(&format!("== removed {id}, {} MB freed", bytes / 1_000_000));
-            }),
+            Action::Remove => {
+                // The runtime item includes this log's own folder
+                // (`components::inventory`), so the log is closed first and the helper
+                // never deletes a folder it holds a file open in. On Windows 11 and NTFS
+                // the removal was measured to succeed with the log open as well, because
+                // the handle allows deletion; closing it does not depend on that. The
+                // window learns the outcome from the exit code.
+                if id == RUNTIME_ID {
+                    log.line("== removing the interpreters and these logs");
+                    log.close();
+                }
+                crate::components::remove(id).map(|bytes| {
+                    log.line(&format!("== removed {id}, {} MB freed", bytes / 1_000_000));
+                })
+            }
         };
         if let Err(e) = done {
             log.line(&format!("FAILED: {e}"));
@@ -327,19 +374,43 @@ fn install_one(id: &str, log: &mut Log) -> Result<(), String> {
     }
 }
 
-/// A command line for `ShellExecuteExW`: arguments with a space or a quote are quoted.
+/// A command line for `ShellExecuteExW` that the helper reads back as exactly `args`
+/// (`CommandLineToArgvW`'s rules, which Rust's `args_os` follows).
+///
+/// An argument with white space or a quote is quoted, and inside the quotes a backslash
+/// is literal unless a quote follows the run it is in: `2n` backslashes and a quote are
+/// `n` backslashes and the end of the argument, `2n + 1` are `n` and a literal quote. So
+/// the backslashes before a quote are doubled, and so are those at the end, which stand
+/// before the closing quote. Escaping the quotes alone turned `a b\` into `"a b\"`, an
+/// argument that never ends and swallows the ones after it.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn command_line(args: &[String]) -> String {
-    args.iter()
-        .map(|a| {
-            if a.is_empty() || a.contains([' ', '\t', '"']) {
-                format!("\"{}\"", a.replace('"', "\\\""))
-            } else {
-                a.clone()
+    let quote = |a: &String| {
+        if !a.is_empty() && !a.contains([' ', '\t', '\n', '\x0B', '"']) {
+            return a.clone();
+        }
+        let mut out = String::from('"');
+        let mut backslashes = 0;
+        for c in a.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat_n('\\', 2 * backslashes + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    out.extend(std::iter::repeat_n('\\', backslashes));
+                    out.push(c);
+                    backslashes = 0;
+                }
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        }
+        out.extend(std::iter::repeat_n('\\', 2 * backslashes));
+        out.push('"');
+        out
+    };
+    args.iter().map(quote).collect::<Vec<_>>().join(" ")
 }
 
 /// Reads a log file as another process appends to it, line by line.
@@ -455,7 +526,7 @@ fn elevated_turn(on_line: &mut dyn FnMut(String)) -> std::sync::MutexGuard<'stat
 
 /// Run `args` (a helper command) in an elevated copy of this application and wait for
 /// it, passing each line of its log to `on_line` as it is written. Windows shows its
-/// permission prompt first. One at a time ([`ELEVATED_TURN`]): a second call waits
+/// permission prompt first. One at a time (`ELEVATED_TURN`): a second call waits
 /// for the first to end.
 pub fn run_helper(args: &[&str], on_line: &mut dyn FnMut(String)) -> Result<(), String> {
     #[cfg(windows)]
@@ -604,12 +675,191 @@ mod tests {
     }
 
     #[test]
+    fn a_log_name_is_never_a_windows_device() {
+        // The device is the name before the first dot, in any case, whatever follows.
+        for device in [
+            "CON.log",
+            "con.log",
+            "PRN.log",
+            "AUX.log",
+            "NUL.log",
+            "nul.log",
+            "Nul.x.log",
+            "COM1.log",
+            "com9.log",
+            "COM0.log",
+            "LPT1.log",
+            "lpt9.remove.log",
+        ] {
+            assert!(!valid_log_name(device), "{device}");
+            assert!(
+                parse(&args(&[INSTALL_FLAG, "primary", LOG_FLAG, device]))
+                    .unwrap()
+                    .is_err(),
+                "{device}"
+            );
+        }
+        // Names that only begin like one are ordinary files.
+        for fine in [
+            "console.log",
+            "nullable.log",
+            "com10.log",
+            "com.log",
+            "lpt.log",
+            "auxiliary-1.log",
+            "install-con.log",
+            "remove-4242-1765000000000.log",
+        ] {
+            assert!(valid_log_name(fine), "{fine}");
+        }
+    }
+
+    #[test]
     fn the_command_line_quotes_only_what_needs_it() {
         assert_eq!(
             command_line(&args(&[INSTALL_FLAG, "primary", LOG_FLAG, "x.log"])),
             "--install-components primary --log-name x.log"
         );
         assert_eq!(command_line(&args(&["a b", ""])), "\"a b\" \"\"");
+    }
+
+    /// Arguments that only full backslash doubling carries through: a backslash before
+    /// the closing quote, before a quote inside, and runs of them.
+    #[cfg(windows)]
+    const AWKWARD: &[&str] = &[
+        r"a b\",
+        r"a b\\",
+        r"C:\Program Files\MuMDIA\",
+        r#"say "hi""#,
+        r#"a\"b"#,
+        r#"a\\"b c"#,
+        r#"ends with a quote""#,
+        r#"\"#,
+        r#"""#,
+        r"plain\trailing\",
+        r"\\server\share\x y\",
+        "tab\there",
+        "",
+        " ",
+        "next",
+    ];
+
+    #[test]
+    fn backslashes_are_doubled_only_where_a_quote_follows() {
+        let one = |a: &str| command_line(&args(&[a]));
+        // Unquoted: backslashes are literal, a trailing one too.
+        assert_eq!(one(r"plain\trailing\"), r"plain\trailing\");
+        // Quoted: the trailing backslash would otherwise escape the closing quote.
+        assert_eq!(one(r"a b\"), r#""a b\\""#);
+        assert_eq!(one(r"a b\\"), r#""a b\\\\""#);
+        assert_eq!(
+            one(r"C:\Program Files\MuMDIA\"),
+            r#""C:\Program Files\MuMDIA\\""#
+        );
+        // A quote, and backslashes before one.
+        assert_eq!(one(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(one(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(one(r#"a\\"b c"#), r#""a\\\\\"b c""#);
+        // Backslashes that no quote follows stay single inside the quotes.
+        assert_eq!(one(r"a\b c"), r#""a\b c""#);
+    }
+
+    /// The command line read back by Windows itself is the arguments it was built from.
+    #[cfg(windows)]
+    #[test]
+    fn windows_reads_the_command_line_back_as_the_arguments() {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+        let given = args(AWKWARD);
+        let line = format!("helper.exe {}", command_line(&given));
+        let wide: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut n = 0i32;
+        // SAFETY: plain FFI. `wide` is NUL-terminated and outlives the call; the array it
+        // returns holds `n` NUL-terminated strings and is freed once, below.
+        let read: Vec<String> = unsafe {
+            let argv = CommandLineToArgvW(wide.as_ptr(), &mut n);
+            assert!(!argv.is_null());
+            let out = (0..n as usize)
+                .map(|i| {
+                    let p = *argv.add(i);
+                    let len = (0..).take_while(|&j| *p.add(j) != 0).count();
+                    std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, len))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            LocalFree(argv.cast());
+            out
+        };
+        assert_eq!(read[0], "helper.exe");
+        assert_eq!(&read[1..], &given[..], "{line}");
+    }
+
+    #[test]
+    fn the_helpers_log_is_a_new_file_or_none() {
+        let tools = std::env::temp_dir().join(format!("mumdia-elevate-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tools);
+        let logs = tools.join(crate::components::LOGS_DIR_NAME);
+
+        let mut log = Log::open(&tools, Some("install-1-2.log"), true, Action::Install);
+        assert_eq!(
+            log.path.as_deref(),
+            Some(logs.join("install-1-2.log").as_path())
+        );
+        log.line("first");
+        // The name again: whatever is under it is not opened, emptied or followed.
+        let mut second = Log::open(&tools, Some("install-1-2.log"), true, Action::Install);
+        assert!(second.file.is_none() && second.path.is_none());
+        second.line("goes to standard output alone");
+        drop(log);
+        assert_eq!(
+            std::fs::read_to_string(logs.join("install-1-2.log"))
+                .unwrap()
+                .trim(),
+            "first"
+        );
+
+        // Unnamed in the machine scope: named for the action and this process.
+        let unnamed = Log::open(&tools, None, true, Action::Remove);
+        let name = unnamed.path.as_ref().unwrap().file_name().unwrap();
+        let name = name.to_string_lossy().into_owned();
+        assert!(
+            name.starts_with(&format!("remove-{}-", std::process::id())),
+            "{name}"
+        );
+        assert!(valid_log_name(&name), "{name}");
+        // And none at all in the user scope, as before.
+        assert!(Log::open(&tools, None, false, Action::Install)
+            .path
+            .is_none());
+        drop(unnamed);
+        let _ = std::fs::remove_dir_all(&tools);
+    }
+
+    /// Removing the runtime removes `logs\`, the folder of the helper's own log. The log
+    /// is closed first (`helper_main`), and the removal then succeeds with nothing held.
+    #[test]
+    fn the_runtime_is_removed_with_the_helpers_log_closed_first() {
+        let tools = std::env::temp_dir().join(format!("mumdia-elevate-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tools);
+        let python = tools.join(crate::storage::UV_PYTHON_SUBDIR);
+        std::fs::create_dir_all(&python).unwrap();
+        std::fs::write(python.join("python.exe"), b"interpreter").unwrap();
+
+        let mut log = Log::open(&tools, Some("remove-1-2.log"), true, Action::Remove);
+        assert!(log.file.is_some());
+        log.line("== removing");
+        log.close();
+        assert!(log.file.is_none());
+        let freed = crate::components::remove_in(&tools, &tools, &tools, RUNTIME_ID).unwrap();
+        assert!(freed > 0);
+        assert!(!python.exists());
+        assert!(!tools.join(crate::components::LOGS_DIR_NAME).exists());
+        // Lines after it still go to standard output, without a file.
+        log.line("== done");
+        let _ = std::fs::remove_dir_all(&tools);
     }
 
     #[test]
