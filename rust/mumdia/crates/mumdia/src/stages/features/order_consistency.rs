@@ -22,7 +22,7 @@
 //! Contract: `NAMES` and `values(&Evidence)` return the same number of items in
 //! the same order; every value is finite (NaN/Inf -> 0.0); the length is stable.
 use super::Evidence;
-use crate::stats::{cmp_desc_nan_last_f64, cosine, fin, pearson, pearson_vs, Centered};
+use crate::stats::{argmax_pos, cmp_desc_nan_last_f64, cosine, fin, pearson, pearson_vs, Centered};
 
 pub const NAMES: &[&str] = &[
     "rank_corr_vs_apex_mean",
@@ -100,17 +100,6 @@ fn kendall(a: &[f64], b: &[f64]) -> f64 {
     } else {
         fin((c - d) as f64 / t as f64)
     }
-}
-
-/// Index of the maximum element (first on ties); None if all non-positive.
-fn argmax_pos(v: &[f64]) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    for (i, &x) in v.iter().enumerate() {
-        if x > 0.0 && best.is_none_or(|(_, b)| x > b) {
-            best = Some((i, x));
-        }
-    }
-    best.map(|(i, _)| i)
 }
 
 pub fn values(e: &Evidence) -> Vec<f64> {

@@ -19,7 +19,8 @@ use std::borrow::Cow;
 
 use super::{best_xcorr_normed, xcorr_norm, Evidence};
 use crate::stats::{
-    cmp_desc_nan_last_f64, fin, loo_ref_corr, pearson_pairs, pearson_vs, Centered, LooRef,
+    argmax, cmp_desc_nan_last_f64, fin, loo_ref_corr, pearson_pairs, pearson_vs, std_pop, Centered,
+    LooRef,
 };
 
 pub const NAMES: &[&str] = &[
@@ -479,20 +480,6 @@ fn mean_at(v: &[f64], idx: &[usize]) -> f64 {
     }
 }
 
-fn std_pop(v: &[f64]) -> f64 {
-    let n = v.len();
-    if n < 2 {
-        return 0.0;
-    }
-    let m = v.iter().sum::<f64>() / n as f64;
-    let var = v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n as f64;
-    if var > 0.0 {
-        var.sqrt()
-    } else {
-        0.0
-    }
-}
-
 /// Median by selection (`super::median_select`), bit-identical to the sorted copy it
 /// replaced; 0 for an empty `v`.
 fn median(v: &[f64]) -> f64 {
@@ -511,18 +498,6 @@ fn iqr(v: &[f64]) -> f64 {
     let mut s = v.to_vec();
     let q75 = super::quantile_select(&mut s, 0.75);
     q75 - super::quantile_select(&mut s, 0.25)
-}
-
-fn argmax(v: &[f64]) -> usize {
-    let mut best = 0usize;
-    let mut bv = f64::NEG_INFINITY;
-    for (i, &x) in v.iter().enumerate() {
-        if x > bv {
-            bv = x;
-            best = i;
-        }
-    }
-    best
 }
 
 fn accumulate(dst: &mut [f64], src: &[f64]) {

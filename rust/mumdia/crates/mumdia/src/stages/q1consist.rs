@@ -58,6 +58,7 @@ use mumdia_core::config::Q1FragTolerances;
 
 use super::features::entropy::spectral_entropy_similarity_sqrt;
 use crate::stats::cosine;
+use crate::stats::fin;
 
 /// The family's feature names, in column order (the order [`compute`] returns them), chosen on
 /// the ZT Scan K562 runs (docs/37_ztscan.md, section 5).
@@ -120,15 +121,6 @@ impl Input<'_> {
             && self.offset.len() == n
             && self.corr2d.len() == n
             && self.obs.len() == n
-    }
-}
-
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
     }
 }
 

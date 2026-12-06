@@ -254,6 +254,55 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Added
+
+- **`CITATION.cff` and `scripts/pyproject.toml`.** The citation file carries the repository
+  metadata with the group as its only author; person authors, ORCIDs and a DOI are left as
+  marked placeholders until they are confirmed. `scripts/pyproject.toml` carries the sidecars'
+  metadata and an advisory ruff configuration; it declares no dependencies (those stay under
+  `env/`) and does not make the directory installable.
+- **Release hygiene.** `mumdia --help` no longer calls the engine a "Rust MVP"
+  (docs/23_cli_reference.md regenerated). The documentation names internal compute hosts as
+  "server A" to "server G" and a developer's home directory as `C:/Users/<user>/`. The share of
+  MS2 spectra above 300 peaks on the Orbitrap AIF benchmark file is corrected from 47.8% to the
+  4.7% that `mumdia peak-census` measures (docs/04, 17, 18, 20; bench/README.md). No engine
+  behaviour, artifact or hash changes.
+- **`digest.semi_specific`: semi-specific digestion (default off; docs/05_digest_peptidoforms.md,
+  "Semi-specific digestion"; #375).** A FASTA search can add every peptide that is specific at
+  one terminus only, for any cleavage rule: it starts at a cleavage site (or the protein
+  N-terminus, or residue 1 after an initiator Met under `digest.n_term_met_excision`) or ends at
+  one (or the protein C-terminus), with `missed_cleavages` counting the sites inside the
+  peptide. Decoys are made, collision-checked and paired as for specific peptides, and a semi
+  peptide that starts a protein carries `protein_n_term` for the terminal-modification rules.
+  The search space grows about seventeenfold: on a human FASTA (Trypsin/P, one missed cleavage,
+  7-30 residues) 1.34 M -> 22.5 M target peptides, 7.0 M -> 119 M precursors with charges 2-3
+  and oxidised Met, and the digest stage 1.3 -> 18.4 GB. `convert.tdf_min_points = "auto"`
+  counts such a library as a large search space and chooses 2 on diaPASEF input. Refused with
+  `digest.enzyme = "non_specific"`. The desktop application's Digest card has a Specificity
+  choice for libraries built with the built-in predictors, and its library-size estimate counts
+  semi peptides. Off, the key is left out of the canonical configuration, so every
+  configuration hash, library cache key and artifact is unchanged. No identification
+  benchmark yet.
+
+- **visDIA shows the CV of the peptides you list (#374).** The desktop application pins visDIA
+  at 5dbe8d7 (CompOmics/visDIA#17), whose Quant QC page has a card "CVs of your peptides": paste or type peptides,
+  peptidoforms or protein accessions, and it shows, per condition, the CV of each matched
+  precursor (with the number of runs that had a value), the median CV and count of the list
+  next to those of every precursor, and the entries that matched no precursor as not
+  identified. The CVs are the page's own (the same quantity, conditions, keys and rule as the
+  "CVs within conditions" card: sample standard deviation over mean of the linear MaxLFQ, or
+  per-run quant, quantities of the runs of a condition). The viewer's conditions now start
+  from the ones the search was given (`experiment.conditions` of the manifest), and a run
+  without a recorded input file is suggested a condition from its run name
+  (env/console-visdia-requirements.txt). No engine output changes.
+- **`sites.tsv` carries a quantity per site, and a library whose modforms share one retention
+  time is reported (docs/36, docs/08).** With quantities in the report, each row of `sites.tsv`
+  ends with `precursor` and `charge` (the precursor the site's best placement was localised on)
+  and that precursor's quantity: `quantity` in a single run, `quantity_<run>` per run in an
+  experiment. It is one precursor's quantity, not a site's. A run that reads an imported
+  library's retention times as they are now warns when more than half of the peptides with
+  several modforms carry one `predicted_irt` on all of them. Not yet measured on real data.
+
 ### Changed
 
 - **Python sidecars: bugs, crashes and memory.** No config key, artifact schema or default
@@ -284,7 +333,6 @@ than a number. Both are recorded in every run's `manifest.json`.
   - `deeplc_finetune.py` says when `--device cpu` meets a visible GPU that the prediction
     runs on the GPU, and how to get CPU values (`CUDA_VISIBLE_DEVICES=-1`).
 
-### Changed
 
 - **Memory ceilings are on by default, and the ZT Scan cycle traces are opt-in.**
   `extract.memory_budget_gib` and `rescore.max_feature_matrix_gib` are `"auto"` when unset. The
@@ -318,69 +366,172 @@ than a number. Both are recorded in every run's `manifest.json`.
   the same order. Open: no library build or experiment was compared by content hash against the
   previous build, and no timing was taken.
 
-### Added
 
-- **`CITATION.cff` and `scripts/pyproject.toml`.** The citation file carries the repository
-  metadata with the group as its only author; person authors, ORCIDs and a DOI are left as
-  marked placeholders until they are confirmed. `scripts/pyproject.toml` carries the sidecars'
-  metadata and an advisory ruff configuration; it declares no dependencies (those stay under
-  `env/`) and does not make the directory installable.
-- **Release hygiene.** `mumdia --help` no longer calls the engine a "Rust MVP"
-  (docs/23_cli_reference.md regenerated). The documentation names internal compute hosts as
-  "server A" to "server G" and a developer's home directory as `C:/Users/<user>/`. The share of
-  MS2 spectra above 300 peaks on the Orbitrap AIF benchmark file is corrected from 47.8% to the
-  4.7% that `mumdia peak-census` measures (docs/04, 17, 18, 20; bench/README.md). No engine
-  behaviour, artifact or hash changes.
-- **`digest.semi_specific`: semi-specific digestion (default off; docs/05_digest_peptidoforms.md,
-  "Semi-specific digestion"; #375).** A FASTA search can add every peptide that is specific at
-  one terminus only, for any cleavage rule: it starts at a cleavage site (or the protein
-  N-terminus, or residue 1 after an initiator Met under `digest.n_term_met_excision`) or ends at
-  one (or the protein C-terminus), with `missed_cleavages` counting the sites inside the
-  peptide. Decoys are made, collision-checked and paired as for specific peptides, and a semi
-  peptide that starts a protein carries `protein_n_term` for the terminal-modification rules.
-  The search space grows about seventeenfold: on a human FASTA (Trypsin/P, one missed cleavage,
-  7-30 residues) 1.34 M -> 22.5 M target peptides, 7.0 M -> 119 M precursors with charges 2-3
-  and oxidised Met, and the digest stage 1.3 -> 18.4 GB. `convert.tdf_min_points = "auto"`
-  counts such a library as a large search space and chooses 2 on diaPASEF input. Refused with
-  `digest.enzyme = "non_specific"`. The desktop application's Digest card has a Specificity
-  choice for libraries built with the built-in predictors, and its library-size estimate counts
-  semi peptides. Off, the key is left out of the canonical configuration, so every
-  configuration hash, library cache key and artifact is unchanged. No identification
-  benchmark yet.
-### Security
+- **Configuration values that could not work are refused at load.**
+  `extract.frag_tol_ppm` and `search_seed.fragment_tol_ppm` below 0.01 ppm (the fragment index
+  holds one bin per tolerance width, so 2e-5 ppm asked for hundreds of GB), a
+  `search_seed.frag_tol_floor_ppm` that is not positive, a negative
+  `extract.gate_rt_weight`, an `extract.ms1_ppm_offset` at or below -1e6 ppm,
+  `extract.apex_gaussian_sigma_scans` above 1000, `extract.retain_top_peaks` above 255 (the
+  peak rank is stored in one byte), and a `peptidoforms.fixed_mods` or `variable_mods` rule
+  whose residue is not one of the 20 amino acids in upper case (`c` or `X` parsed and then
+  modified no peptide). `prescreen.scope_mods` and `prescreen.tags.extra_mods` entries must
+  name exactly one residue letter (`:Oxidation` was a crash, `NTerm:Acetyl` was read as
+  asparagine). No shipped configuration or example sets any of these.
+- **`experiment_manifest.json` names the retention-time step that ran.** It recorded
+  `multihead-<N>` whenever the multi-head calibration was planned, also when no run's seed
+  had the anchors for it and every run read the library's own retention times; it now
+  records that source, as the single-run manifest does. A base-model re-prediction that
+  failed is reported to every run instead of being started again by each.
 
-- **The diaPASEF reader's zstd advisories (RUSTSEC-2026-0391, -0395 to -0406) are fixed by
-  patching the vendored timsrust instead of being ignored (#329).** timsrust 0.4.2 required
-  `zstd` 0.13, and the engine linked `zstd` 0.13.3 / `zstd-safe` 7.3.0 for it beside the
-  fixed 0.14.3 / 8.2.0 that parquet uses. timsrust 0.6.8 is no way out: its `timsrust-tdf`
-  still requires `zstd` ^0.13, and its `filemanager` requires a `rusqlite` whose SQLite
-  carries RUSTSEC-2026-0459. The vendored copy's manifest now asks for `zstd` 0.14.3, so the
-  graph holds one `zstd`; the reader calls only `zstd::decode_all`, whose signature 0.14
-  keeps, and its Rust sources are unmodified. Both versions linked the same `zstd-sys`, so
-  the same C library decodes the frames: `mumdia convert` writes byte-identical files from a
-  timsTOF Pro and a timsTOF Ultra 2 diaPASEF run (the reports differ only in `elapsed_ms`).
-  `ci/cargo_audit.sh` drops the thirteen
-  ignores; `RUSTSEC-2026-0595` (parquet) is still ignored.
-### Added
+- **Top-K peak enumeration no longer returns flank steps as peaks.** `peaks::enumerate_peaks`
+  took a value as a local maximum when it exceeded its left neighbour and was at least its
+  right one, so every flat step on a rising flank of an integer fragment-count profile
+  (`[0, 1, 1, 6, 3, 0]`) was a peak and took one of the K slots. A flat run is now one maximum,
+  at its left edge, only when the profile is strictly lower on both sides; non-finite values
+  are skipped. It changes the peaks of `extract.retain_top_peaks` (5 in the diaPASEF recipe,
+  so the candidates `retrace.repick` chooses among), `extract.promote_top_peaks`,
+  `extract.gate_support_peaks` and `retrace.q1_repick` (automatic on ZT Scan input). With all
+  four at their defaults on other input, nothing changes. Not yet measured
+  (docs/09_extract.md section 7).
+- **diaPASEF retrace: the patched `psms_extracted` is consistent at the re-picked apex.**
+  After a re-pick, `apex_im_mad` and `ms1_apex_im` were still those of the apex and the 1/K0
+  extract had chosen, and the ion-mobility features compared them with the new `apex_im`; both
+  are now read from the raw events at the new apex. `ms1_isom1` stayed extract's sum over the
+  whole MS1 scan beside a `ms1_mono` summed in one 1/K0 band, so the M-1 ratio compared two
+  different volumes; it is now summed at the apex in the band and frames the `ms1_mono` point
+  reads. The columns are patched where the table has them (docs/09_extract.md section 9).
+- **diaPASEF retrace: fragments without a centroid are rebuilt, and `frag_obs_mz` follows the
+  raw events.** A fragment row extract left without a trace was copied as it was, so a
+  fragment whose single-ion centroids `convert.tdf_min_points` 2 had dropped never got its raw
+  signal back. Such a row is now summed on the grid its candidate's other rows share and keeps
+  the trace when there is signal inside the RT window. `frag_obs_mz` of a rebuilt fragment row
+  is the m/z of its raw events around the apex instead of extract's centroid average over the
+  whole window. The rows of one candidate are rebuilt together wherever the row groups cut the
+  table. The report counts both (`recovered_fragment_rows`, `raw_obs_mz_fragment_rows`). Not
+  yet measured; the recovered rows add summation time to retrace.
+- **diaPASEF: an interferent in another mobility band no longer drops a fragment from
+  `apex_im`.** Under `extract.im_gate`, extract took each fragment's nearest peak in m/z and
+  then tested its 1/K0, so a nearer peak outside the candidate's window cost the fragment its
+  own peak inside it. The nearest peak is now taken among the admitted ones
+  (`spectra::nearest_peak_where`). With the gate off the values are unchanged.
+- **diaPASEF conversion: a slot's 1/K0 bounds are those of its own scans.**
+  `window_im_lower` / `window_im_upper` read the 1/K0 of the slot's exclusive end scan, one
+  scan past its last. The spectra of a diaPASEF run change by that one scan's 1/K0 in the
+  lower bound; reconvert to compare bytes.
 
-- **visDIA shows the CV of the peptides you list (#374).** The desktop application pins visDIA
-  at 5dbe8d7 (CompOmics/visDIA#17), whose Quant QC page has a card "CVs of your peptides": paste or type peptides,
-  peptidoforms or protein accessions, and it shows, per condition, the CV of each matched
-  precursor (with the number of runs that had a value), the median CV and count of the list
-  next to those of every precursor, and the entries that matched no precursor as not
-  identified. The CVs are the page's own (the same quantity, conditions, keys and rule as the
-  "CVs within conditions" card: sample standard deviation over mean of the linear MaxLFQ, or
-  per-run quant, quantities of the runs of a condition). The viewer's conditions now start
-  from the ones the search was given (`experiment.conditions` of the manifest), and a run
-  without a recorded input file is suggested a condition from its run name
-  (env/console-visdia-requirements.txt). No engine output changes.
-- **`sites.tsv` carries a quantity per site, and a library whose modforms share one retention
-  time is reported (docs/36, docs/08).** With quantities in the report, each row of `sites.tsv`
-  ends with `precursor` and `charge` (the precursor the site's best placement was localised on)
-  and that precursor's quantity: `quantity` in a single run, `quantity_<run>` per run in an
-  experiment. It is one precursor's quantity, not a site's. A run that reads an imported
-  library's retention times as they are now warns when more than half of the peptides with
-  several modforms carry one `predicted_irt` on all of them. Not yet measured on real data.
+
+- **diaPASEF second pass: the 1/K0 window floor follows the fragments' mobility width, not the
+  first-pass window (docs/12, "Second pass"; docs/35_diapasef.md section 7).** The second pass
+  floored each run's 1/K0 window at its first-pass `w_im`, measured at 0.033-0.034. The
+  decoy-corrected sizing and the 1.3 multiplier have since taken first-pass windows to
+  0.05-0.07 on low-input runs, so the floor left the second pass little 1/K0 specificity. The
+  width the second pass fits (the run-to-run alignment error) is now widened by the fragment
+  half-width in quadrature, `hypot(w_im, 0.021)`, and capped at the first-pass `w_im`;
+  `cal.json` records the rule and the fitted width. No key. **Not measured:** it needs the
+  multi-run diaPASEF entrapment and arm T9 before a release. 3D runs are unchanged.
+- **The 1/K0 calibration is fitted robustly (docs/08_rt_im_train.md section 7).** The
+  per-charge CCS map was an ordinary least-squares line over seed anchors, which
+  `relax_im_mass_anchors` admits up to q 0.05, and a false anchor's 1/K0 is another ion's. It
+  is now iteratively reweighted with Tukey's bisquare on a MAD scale, from the least-squares
+  line; with fewer than 20 anchors it is least squares as before. Deterministic. Not yet
+  measured against the previous fit. 3D runs are unchanged.
+- **The diaPASEF recipe sets `rt_im_train.anchor_x_filter` and `rescore.shadow_im_tolerance`
+  0.03 (`configs/examples/diapasef.json`; docs/35_diapasef.md section 9).** The x-domain filter
+  is the documented precondition of the bootstrap search that `multihead_anchors = auto`
+  chooses on 1/K0 data. The shadow demotion's 1/K0 term is set to twice the retrace band
+  half-width, beyond which two candidates' raw summation bands do not overlap. Both engine
+  defaults stay off. The tolerance is a derivation, not a measurement (arm T6, with
+  entrapment, is owed).
+- **A diaPASEF search with its 1/K0 evidence keys off says so.** `run` and `run-experiment`
+  log a warning that names which of `extract.im_gate`, `features.im_features` and
+  `retrace.enabled` are off and points to the recipe. The defaults stay off until their
+  paired entrapment arm is measured (docs/35_diapasef.md section 14, T12).
+
+- **Quantification: a blank run no longer removes the cross-run normalisation of every run.**
+  The stable-set normalisation (`quant.normalisation = stable_set`, the default) chose its
+  stable set among the ions quantified in every run, so one run without quantities (a blank
+  well, a failed injection) left no complete ion, no stable set, and every run of the
+  experiment without a shift. An ion is now complete when it is quantified in every run that
+  has at least 200 quantified ions, and a pass that finds fewer than 200 stable ions keeps the
+  shifts of the pass before it (the shifts report records `stable_set_kept_earlier_curves`).
+  Runs that agree exactly, and two populations further apart than the kernel's cut, no longer
+  divide by a zero weight, and a zero eigenvalue that rounding left negative no longer raises
+  the automatic rank to its maximum. An experiment whose runs all hold 200 ions gets the
+  shifts it had (the prototype comparison is unchanged). Not measured on an experiment with
+  blanks.
+- **Quantification: other corrections.** `quant` refuses a scored table whose `is_transferred`
+  is present and not a boolean column instead of quantifying no transfer (the rule `report`
+  follows). The TSV reports take the largest quantity of several quant rows of one precursor
+  or protein group, where the last row won and a trailing row without a quantity reported
+  none. `quant-lfq --normalize median` leaves a run without a quantified feature out of its
+  target (one real run beside a blank was divided by the square root of its median) and gives
+  it factor 1; a MaxLFQ component whose log-abundances exceed the range of `exp` keeps a
+  finite profile; a `DECOY_` row of a table from elsewhere is no feature, and a peptidoform
+  holding a `|` is refused. `peptide_quant_normalised` is v2: it keeps `candidate_id`,
+  `base_peptide_id`, `first_pass_id` and `q1_quant` of the table it normalises, appended
+  last. With `quant.normalisation_lfq` the manifest records the LFQ method as
+  `pre_normalised` instead of `none`. A background flank sample that is not a number is not
+  the background level, the fixed seconds window reads a distance on a trace that is not
+  sorted, the cross-run fit reads a candidate's fragment rows once per run, and under
+  `quant.q1_fragments` `quant_fragments.parquet` marks the fitted fragments, not the next one
+  after a masked fragment. Quantities of tables without duplicate rows, blanks or decoys are
+  unchanged; `peptide_quant_normalised.parquet` gains the four columns.
+- **Shadow demotion reads every isolation window that holds a precursor.** The window of a
+  precursor was the last one starting at or below its m/z, so on overlapping windows (the
+  shared edge of adjacent windows, staggered and nested schemes, a scanning-quadrupole
+  sweep) a lender in an overlap was found from the upper window only, and a precursor in the
+  outer part of a nested pair had no window at all. A lender now lends, and a candidate
+  borrows, in every window whose m/z range holds it, as extract reads the evidence. Equal
+  first-pass scores at the edge of the examined region go by candidate and peak instead of
+  row order, and a row whose score, m/z or apex is not a number neither lends nor is
+  examined. On disjoint windows the demotion is what it was; on overlapping ones more rows
+  are demoted, which changes identifications there. Not measured: it needs an entrapment
+  search on an acquisition with overlapping windows before a release.
+- **ZT Scan DIA: corrections to the Q1 model.** The profile fit takes the better of its two
+  boundaries when the unconstrained fit leaves the non-negative orthant (an expected profile
+  that ran against the observed one was fitted as nothing instead of as a floor), and its
+  `1 - R^2` no longer divides two rounding errors on a flat profile. A patch with a missing
+  step or an uneven sweep is fitted at its own targets instead of an evenly spaced table. A
+  row without a Q1 decision reads the two `q1c_offset_*` features at their cap of 6, the
+  worst value, instead of 0, the best. A trace is split at a dip measured against the next
+  maximum rather than the largest further on, so the flank of a peak that precedes a taller
+  one stays with it. The cycle traces carry the f32 rounding of the chromatogram axis, so a
+  long gradient with fast steps (past 136 min with steps under 1.1 ms) is still collapsed,
+  and a sample two scans could have written is left uncollapsed rather than given to the
+  wrong step. Recorded cycle
+  ids that skip a number or start above 0 no longer read past the sweep, a scan recorded
+  outside it sizes no table, the evidence of a window wider than four steps is read whole,
+  and a sweep whose suggested half-width rounds to 0 is refused. These change the Q1 features
+  and decisions of a ZT Scan search; every other search is unaffected. Not measured: the ZT
+  Scan numbers of docs/37 are from before them.
+- **Prescan: terminal anchors and decoy symmetry.** A sequence tag is a difference between
+  consecutive b or y ions, which span the residues between the first and the last, so a
+  modification on the first or the last residue was pruned whatever the spectra held; and a
+  reverse decoy keeps its C-terminal residue, so a target anchored on its first residue was
+  screened on one trimer and its decoy on two. A candidate anchored on its first, last or
+  last-but-one residue is now kept unscreened (`terminal_anchor_unscreened` in the report),
+  and no trimer includes the last residue, which makes a decoy's trimers its target's read
+  backwards. The MS2 peaks are released once the tag index is built, a spectrum without a
+  retention time is in no bin, and a bin width that is not positive is refused. The exemption
+  keeps more candidates (about a quarter of the single-anchor modforms of a twelve-residue
+  peptide). Not measured on a modification search.
+- **Prescreen, bootstrap, MS1 calibration and audit.** The tag alphabet reads a rule on I as
+  one on L (a fixed modification on one of them alone gives them separate states), the bins
+  stop at 10,000 m/z whatever stray peak a spectrum holds, and the survivors of both
+  prediction prefilters are written with a report and the single-label guard. A bootstrap
+  pass removes its widest tables and work directory also when it fails; its recalibration
+  counts anchors in base peptides, collects mass deviations out to the extreme of an
+  m/z-dependent offset, never takes a scan without a retention time as an apex, and is found
+  again when the output directory is written with a trailing separator. The MS1 offset
+  takes one anchor per candidate and ignores peaks without a positive intensity. `mumdia
+  audit` reports a candidate the rescore prefilter removed as `PREFILTERED_BEFORE_RESCORE`
+  instead of `FAILED_PRECURSOR_FDR`, keeps `trace_recall` at or below 1, and writes its table
+  in chunks.
+- **Sample sheet.** A run given as a directory with its trailing separator (`A01.d/`) has a
+  file name and matches its row; two inputs that match one row are refused instead of both
+  taking its name and condition; paths differ in case only where the file system does; and
+  lines ending in a lone carriage return are lines.
 
 ### Fixed
 
@@ -509,174 +660,20 @@ than a number. Both are recorded in every run's `manifest.json`.
   tolerates a null or out-of-range key; and the fragment mass calibration grid is used only
   when both arrays are complete, finite and ascending.
 
-### Changed
+### Security
 
-- **Configuration values that could not work are refused at load.**
-  `extract.frag_tol_ppm` and `search_seed.fragment_tol_ppm` below 0.01 ppm (the fragment index
-  holds one bin per tolerance width, so 2e-5 ppm asked for hundreds of GB), a
-  `search_seed.frag_tol_floor_ppm` that is not positive, a negative
-  `extract.gate_rt_weight`, an `extract.ms1_ppm_offset` at or below -1e6 ppm,
-  `extract.apex_gaussian_sigma_scans` above 1000, `extract.retain_top_peaks` above 255 (the
-  peak rank is stored in one byte), and a `peptidoforms.fixed_mods` or `variable_mods` rule
-  whose residue is not one of the 20 amino acids in upper case (`c` or `X` parsed and then
-  modified no peptide). `prescreen.scope_mods` and `prescreen.tags.extra_mods` entries must
-  name exactly one residue letter (`:Oxidation` was a crash, `NTerm:Acetyl` was read as
-  asparagine). No shipped configuration or example sets any of these.
-- **`experiment_manifest.json` names the retention-time step that ran.** It recorded
-  `multihead-<N>` whenever the multi-head calibration was planned, also when no run's seed
-  had the anchors for it and every run read the library's own retention times; it now
-  records that source, as the single-run manifest does. A base-model re-prediction that
-  failed is reported to every run instead of being started again by each.
-
-- **Top-K peak enumeration no longer returns flank steps as peaks.** `peaks::enumerate_peaks`
-  took a value as a local maximum when it exceeded its left neighbour and was at least its
-  right one, so every flat step on a rising flank of an integer fragment-count profile
-  (`[0, 1, 1, 6, 3, 0]`) was a peak and took one of the K slots. A flat run is now one maximum,
-  at its left edge, only when the profile is strictly lower on both sides; non-finite values
-  are skipped. It changes the peaks of `extract.retain_top_peaks` (5 in the diaPASEF recipe,
-  so the candidates `retrace.repick` chooses among), `extract.promote_top_peaks`,
-  `extract.gate_support_peaks` and `retrace.q1_repick` (automatic on ZT Scan input). With all
-  four at their defaults on other input, nothing changes. Not yet measured
-  (docs/09_extract.md section 7).
-- **diaPASEF retrace: the patched `psms_extracted` is consistent at the re-picked apex.**
-  After a re-pick, `apex_im_mad` and `ms1_apex_im` were still those of the apex and the 1/K0
-  extract had chosen, and the ion-mobility features compared them with the new `apex_im`; both
-  are now read from the raw events at the new apex. `ms1_isom1` stayed extract's sum over the
-  whole MS1 scan beside a `ms1_mono` summed in one 1/K0 band, so the M-1 ratio compared two
-  different volumes; it is now summed at the apex in the band and frames the `ms1_mono` point
-  reads. The columns are patched where the table has them (docs/09_extract.md section 9).
-- **diaPASEF retrace: fragments without a centroid are rebuilt, and `frag_obs_mz` follows the
-  raw events.** A fragment row extract left without a trace was copied as it was, so a
-  fragment whose single-ion centroids `convert.tdf_min_points` 2 had dropped never got its raw
-  signal back. Such a row is now summed on the grid its candidate's other rows share and keeps
-  the trace when there is signal inside the RT window. `frag_obs_mz` of a rebuilt fragment row
-  is the m/z of its raw events around the apex instead of extract's centroid average over the
-  whole window. The rows of one candidate are rebuilt together wherever the row groups cut the
-  table. The report counts both (`recovered_fragment_rows`, `raw_obs_mz_fragment_rows`). Not
-  yet measured; the recovered rows add summation time to retrace.
-- **diaPASEF: an interferent in another mobility band no longer drops a fragment from
-  `apex_im`.** Under `extract.im_gate`, extract took each fragment's nearest peak in m/z and
-  then tested its 1/K0, so a nearer peak outside the candidate's window cost the fragment its
-  own peak inside it. The nearest peak is now taken among the admitted ones
-  (`spectra::nearest_peak_where`). With the gate off the values are unchanged.
-- **diaPASEF conversion: a slot's 1/K0 bounds are those of its own scans.**
-  `window_im_lower` / `window_im_upper` read the 1/K0 of the slot's exclusive end scan, one
-  scan past its last. The spectra of a diaPASEF run change by that one scan's 1/K0 in the
-  lower bound; reconvert to compare bytes.
-
-### Changed
-
-- **diaPASEF second pass: the 1/K0 window floor follows the fragments' mobility width, not the
-  first-pass window (docs/12, "Second pass"; docs/35_diapasef.md section 7).** The second pass
-  floored each run's 1/K0 window at its first-pass `w_im`, measured at 0.033-0.034. The
-  decoy-corrected sizing and the 1.3 multiplier have since taken first-pass windows to
-  0.05-0.07 on low-input runs, so the floor left the second pass little 1/K0 specificity. The
-  width the second pass fits (the run-to-run alignment error) is now widened by the fragment
-  half-width in quadrature, `hypot(w_im, 0.021)`, and capped at the first-pass `w_im`;
-  `cal.json` records the rule and the fitted width. No key. **Not measured:** it needs the
-  multi-run diaPASEF entrapment and arm T9 before a release. 3D runs are unchanged.
-- **The 1/K0 calibration is fitted robustly (docs/08_rt_im_train.md section 7).** The
-  per-charge CCS map was an ordinary least-squares line over seed anchors, which
-  `relax_im_mass_anchors` admits up to q 0.05, and a false anchor's 1/K0 is another ion's. It
-  is now iteratively reweighted with Tukey's bisquare on a MAD scale, from the least-squares
-  line; with fewer than 20 anchors it is least squares as before. Deterministic. Not yet
-  measured against the previous fit. 3D runs are unchanged.
-- **The diaPASEF recipe sets `rt_im_train.anchor_x_filter` and `rescore.shadow_im_tolerance`
-  0.03 (`configs/examples/diapasef.json`; docs/35_diapasef.md section 9).** The x-domain filter
-  is the documented precondition of the bootstrap search that `multihead_anchors = auto`
-  chooses on 1/K0 data. The shadow demotion's 1/K0 term is set to twice the retrace band
-  half-width, beyond which two candidates' raw summation bands do not overlap. Both engine
-  defaults stay off. The tolerance is a derivation, not a measurement (arm T6, with
-  entrapment, is owed).
-- **A diaPASEF search with its 1/K0 evidence keys off says so.** `run` and `run-experiment`
-  log a warning that names which of `extract.im_gate`, `features.im_features` and
-  `retrace.enabled` are off and points to the recipe. The defaults stay off until their
-  paired entrapment arm is measured (docs/35_diapasef.md section 14, T12).
-
-- **Quantification: a blank run no longer removes the cross-run normalisation of every run.**
-  The stable-set normalisation (`quant.normalisation = stable_set`, the default) chose its
-  stable set among the ions quantified in every run, so one run without quantities (a blank
-  well, a failed injection) left no complete ion, no stable set, and every run of the
-  experiment without a shift. An ion is now complete when it is quantified in every run that
-  has at least 200 quantified ions, and a pass that finds fewer than 200 stable ions keeps the
-  shifts of the pass before it (the shifts report records `stable_set_kept_earlier_curves`).
-  Runs that agree exactly, and two populations further apart than the kernel's cut, no longer
-  divide by a zero weight, and a zero eigenvalue that rounding left negative no longer raises
-  the automatic rank to its maximum. An experiment whose runs all hold 200 ions gets the
-  shifts it had (the prototype comparison is unchanged). Not measured on an experiment with
-  blanks.
-- **Quantification: other corrections.** `quant` refuses a scored table whose `is_transferred`
-  is present and not a boolean column instead of quantifying no transfer (the rule `report`
-  follows). The TSV reports take the largest quantity of several quant rows of one precursor
-  or protein group, where the last row won and a trailing row without a quantity reported
-  none. `quant-lfq --normalize median` leaves a run without a quantified feature out of its
-  target (one real run beside a blank was divided by the square root of its median) and gives
-  it factor 1; a MaxLFQ component whose log-abundances exceed the range of `exp` keeps a
-  finite profile; a `DECOY_` row of a table from elsewhere is no feature, and a peptidoform
-  holding a `|` is refused. `peptide_quant_normalised` is v2: it keeps `candidate_id`,
-  `base_peptide_id`, `first_pass_id` and `q1_quant` of the table it normalises, appended
-  last. With `quant.normalisation_lfq` the manifest records the LFQ method as
-  `pre_normalised` instead of `none`. A background flank sample that is not a number is not
-  the background level, the fixed seconds window reads a distance on a trace that is not
-  sorted, the cross-run fit reads a candidate's fragment rows once per run, and under
-  `quant.q1_fragments` `quant_fragments.parquet` marks the fitted fragments, not the next one
-  after a masked fragment. Quantities of tables without duplicate rows, blanks or decoys are
-  unchanged; `peptide_quant_normalised.parquet` gains the four columns.
-- **Shadow demotion reads every isolation window that holds a precursor.** The window of a
-  precursor was the last one starting at or below its m/z, so on overlapping windows (the
-  shared edge of adjacent windows, staggered and nested schemes, a scanning-quadrupole
-  sweep) a lender in an overlap was found from the upper window only, and a precursor in the
-  outer part of a nested pair had no window at all. A lender now lends, and a candidate
-  borrows, in every window whose m/z range holds it, as extract reads the evidence. Equal
-  first-pass scores at the edge of the examined region go by candidate and peak instead of
-  row order, and a row whose score, m/z or apex is not a number neither lends nor is
-  examined. On disjoint windows the demotion is what it was; on overlapping ones more rows
-  are demoted, which changes identifications there. Not measured: it needs an entrapment
-  search on an acquisition with overlapping windows before a release.
-- **ZT Scan DIA: corrections to the Q1 model.** The profile fit takes the better of its two
-  boundaries when the unconstrained fit leaves the non-negative orthant (an expected profile
-  that ran against the observed one was fitted as nothing instead of as a floor), and its
-  `1 - R^2` no longer divides two rounding errors on a flat profile. A patch with a missing
-  step or an uneven sweep is fitted at its own targets instead of an evenly spaced table. A
-  row without a Q1 decision reads the two `q1c_offset_*` features at their cap of 6, the
-  worst value, instead of 0, the best. A trace is split at a dip measured against the next
-  maximum rather than the largest further on, so the flank of a peak that precedes a taller
-  one stays with it. The cycle traces carry the f32 rounding of the chromatogram axis, so a
-  long gradient with fast steps (past 136 min with steps under 1.1 ms) is still collapsed,
-  and a sample two scans could have written is left uncollapsed rather than given to the
-  wrong step. Recorded cycle
-  ids that skip a number or start above 0 no longer read past the sweep, a scan recorded
-  outside it sizes no table, the evidence of a window wider than four steps is read whole,
-  and a sweep whose suggested half-width rounds to 0 is refused. These change the Q1 features
-  and decisions of a ZT Scan search; every other search is unaffected. Not measured: the ZT
-  Scan numbers of docs/37 are from before them.
-- **Prescan: terminal anchors and decoy symmetry.** A sequence tag is a difference between
-  consecutive b or y ions, which span the residues between the first and the last, so a
-  modification on the first or the last residue was pruned whatever the spectra held; and a
-  reverse decoy keeps its C-terminal residue, so a target anchored on its first residue was
-  screened on one trimer and its decoy on two. A candidate anchored on its first, last or
-  last-but-one residue is now kept unscreened (`terminal_anchor_unscreened` in the report),
-  and no trimer includes the last residue, which makes a decoy's trimers its target's read
-  backwards. The MS2 peaks are released once the tag index is built, a spectrum without a
-  retention time is in no bin, and a bin width that is not positive is refused. The exemption
-  keeps more candidates (about a quarter of the single-anchor modforms of a twelve-residue
-  peptide). Not measured on a modification search.
-- **Prescreen, bootstrap, MS1 calibration and audit.** The tag alphabet reads a rule on I as
-  one on L (a fixed modification on one of them alone gives them separate states), the bins
-  stop at 10,000 m/z whatever stray peak a spectrum holds, and the survivors of both
-  prediction prefilters are written with a report and the single-label guard. A bootstrap
-  pass removes its widest tables and work directory also when it fails; its recalibration
-  counts anchors in base peptides, collects mass deviations out to the extreme of an
-  m/z-dependent offset, never takes a scan without a retention time as an apex, and is found
-  again when the output directory is written with a trailing separator. The MS1 offset
-  takes one anchor per candidate and ignores peaks without a positive intensity. `mumdia
-  audit` reports a candidate the rescore prefilter removed as `PREFILTERED_BEFORE_RESCORE`
-  instead of `FAILED_PRECURSOR_FDR`, keeps `trace_recall` at or below 1, and writes its table
-  in chunks.
-- **Sample sheet.** A run given as a directory with its trailing separator (`A01.d/`) has a
-  file name and matches its row; two inputs that match one row are refused instead of both
-  taking its name and condition; paths differ in case only where the file system does; and
-  lines ending in a lone carriage return are lines.
+- **The diaPASEF reader's zstd advisories (RUSTSEC-2026-0391, -0395 to -0406) are fixed by
+  patching the vendored timsrust instead of being ignored (#329).** timsrust 0.4.2 required
+  `zstd` 0.13, and the engine linked `zstd` 0.13.3 / `zstd-safe` 7.3.0 for it beside the
+  fixed 0.14.3 / 8.2.0 that parquet uses. timsrust 0.6.8 is no way out: its `timsrust-tdf`
+  still requires `zstd` ^0.13, and its `filemanager` requires a `rusqlite` whose SQLite
+  carries RUSTSEC-2026-0459. The vendored copy's manifest now asks for `zstd` 0.14.3, so the
+  graph holds one `zstd`; the reader calls only `zstd::decode_all`, whose signature 0.14
+  keeps, and its Rust sources are unmodified. Both versions linked the same `zstd-sys`, so
+  the same C library decodes the frames: `mumdia convert` writes byte-identical files from a
+  timsTOF Pro and a timsTOF Ultra 2 diaPASEF run (the reports differ only in `elapsed_ms`).
+  `ci/cargo_audit.sh` drops the thirteen
+  ignores; `RUSTSEC-2026-0595` (parquet) is still ignored.
 
 ## [0.16.0] - 2026-11-30
 

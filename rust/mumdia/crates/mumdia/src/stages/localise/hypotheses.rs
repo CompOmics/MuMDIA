@@ -17,15 +17,11 @@ pub(crate) fn composition_key(pf: &str) -> Option<Vec<i64>> {
     parse_peptidoform(bare(pf)).ok().map(|p| deltas(&p))
 }
 
-/// The marker an imported library's decoys carry before their sequence
+/// `pf` without the marker an imported library's decoys carry before their sequence
 /// (`scripts/make_reverse_decoys.py`). It is not part of the peptidoform: `parse_peptidoform`
 /// refuses it, which used to drop every such decoy from the stage.
-const DECOY_MARKER: &str = "DECOY_";
-
-/// `pf` without the decoy marker.
-// Reuse `mumdia_core::constants::strip_decoy_prefix` once #419 has merged.
 pub(crate) fn bare(pf: &str) -> &str {
-    pf.strip_prefix(DECOY_MARKER).unwrap_or(pf)
+    mumdia_core::constants::strip_decoy_prefix(pf)
 }
 
 /// The sorted modification deltas of `p` in 1e-4 Da, terminal ones included.

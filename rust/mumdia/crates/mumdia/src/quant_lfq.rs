@@ -293,9 +293,10 @@ pub fn run_lfq_combine_grouped(
             };
             // A decoy is never a quantity. `quant` writes none, but a table from elsewhere
             // may hold them, and the peptide level below strips the marker, which would
-            // roll a decoy named after its target up with it. (A local literal;
-            // `mumdia_core::constants::DECOY_PREFIX` once #419 is merged.)
-            if pform[i].starts_with("DECOY_") || pgc[i].starts_with("DECOY_") {
+            // roll a decoy named after its target up with it.
+            if pform[i].starts_with(mumdia_core::constants::DECOY_PREFIX)
+                || pgc[i].starts_with(mumdia_core::constants::DECOY_PREFIX)
+            {
                 continue;
             }
             // The feature key below is split at '|' again for the precursor and peptide
