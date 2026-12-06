@@ -108,9 +108,11 @@ count; use `peptidoform_charge` if a precursor unit is wanted.
 152 contiguous 4 m/z isolation windows over 396.4-1004.7 m/z. And the 300-peak cap
 is nearly inert on it -- 4.7% of MS2 spectra saturate 300, with p25 = 15, p50 = 44,
 p75 = 135 peaks per spectrum -- against the 47.8% saturation `CLAUDE.md` records for
-"the chimeric AIF benchmark run". Either the local file was re-converted since that
-measurement or the characterisation was wrong; do not carry either figure forward
-without re-deriving it. The narrow windows are also why the search takes ~70 s of the
+"the chimeric AIF benchmark run". Re-derived 2026-12-06 with `mumdia peak-census` on the
+same mzML: 4.68% of 465,806 MS2 spectra exceed 300 peaks (4.07% of peaks discarded),
+p25/p50/p75/p95/max = 15/44/135/295/972, every spectrum with isolation offsets. The
+47.8% is not reproducible on this file; `docs/04`, `docs/17`, `docs/18` and `docs/20`
+now carry 4.7%. The narrow windows are also why the search takes ~70 s of the
 wall time rather than the tens of minutes previously recorded.
 
 #### A/B: `extract.gate_min_score` x rescorer, which reverted a promoted default

@@ -34,6 +34,9 @@ pub struct ChainParams<'a> {
     /// The seed's MS2 decode, lent on to extract so the run decodes its MS2 once. Owned, so
     /// it is freed as soon as extract returns rather than held through features.
     pub lent_ms2: Option<Vec<Ms2Scan>>,
+    /// The library, when the orchestrator loaded it once for its concurrent runs
+    /// (`extract::SharedLibrary`).
+    pub library: Option<&'a extract::SharedLibrary>,
     /// Records every artifact of the chain when given.
     pub manifest: Option<&'a mut Manifest>,
     /// Whether this pass may retrace (`retrace.enabled` decides whether it does): on for
@@ -100,25 +103,43 @@ impl RtStep {
 /// makes it once for all its runs.
 pub struct BaseIrt {
     path: String,
-    made: std::sync::Mutex<bool>,
+    made: std::sync::Mutex<BaseIrtState>,
+}
+
+/// Where the one re-prediction of a [`BaseIrt`] stands.
+enum BaseIrtState {
+    NotTried,
+    Made,
+    /// It failed, with this message. Kept so that the callers queued behind the first one
+    /// (every run of an experiment, one at a time under the lock) report it instead of each
+    /// starting the same worker again: about 27 minutes apiece on a large library, to fail
+    /// the same way.
+    Failed(String),
 }
 
 impl BaseIrt {
     pub fn new(path: String) -> Self {
         Self {
             path,
-            made: std::sync::Mutex::new(false),
+            made: std::sync::Mutex::new(BaseIrtState::NotTried),
         }
     }
 
     /// The re-predicted table, written from `lib_in` on the first call (`threads` torch
-    /// threads). Every caller passes the same `lib_in`.
+    /// threads). Every caller passes the same `lib_in`. A failed first call is the answer
+    /// of every later one.
     pub fn get(&self, cfg: &Config, lib_in: &str, threads: usize) -> Result<&str> {
         let mut made = self
             .made
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*made {
+        if let BaseIrtState::Failed(why) = &*made {
+            anyhow::bail!(
+                "the DeepLC base-model re-prediction of {lib_in} failed earlier in this run \
+                 and is not started again: {why}"
+            );
+        }
+        if matches!(*made, BaseIrtState::NotTried) {
             let python = cfg
                 .predict_frag
                 .deeplc_python
@@ -129,7 +150,7 @@ impl BaseIrt {
                 "deeplc_finetune.py",
             );
             info!(stage = %"deeplc-repredict", "run: stage start");
-            crate::sidecar::run_deeplc_repredict(
+            if let Err(e) = crate::sidecar::run_deeplc_repredict(
                 python,
                 &script,
                 lib_in,
@@ -137,8 +158,11 @@ impl BaseIrt {
                 threads,
                 cfg.rt_im_train.deeplc_predict_shards,
                 crate::cache::projection_dir(cfg).as_ref(),
-            )?;
-            *made = true;
+            ) {
+                *made = BaseIrtState::Failed(format!("{e:#}"));
+                return Err(e);
+            }
+            *made = BaseIrtState::Made;
         }
         Ok(&self.path)
     }
@@ -350,6 +374,11 @@ pub fn adapt_rt_library(p: AdaptParams) -> Result<Adapted> {
             Some(RtStep::Repredict),
         ));
     }
+    // An imported library read with the retention times it came with: say so when they do
+    // not tell its modforms apart.
+    if base_irt.is_some() {
+        crate::stages::rt_health::warn_collapsed_modform_irt(lib_p_base);
+    }
     Ok(as_is(lib_p_base, None))
 }
 
@@ -364,6 +393,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
         seed,
         out_dir,
         lent_ms2,
+        library,
         mut manifest,
         retrace: retrace_allowed,
         extras,
@@ -400,6 +430,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
             configured,
             first_pass_w_im: *w,
             source,
+            fragment_width: false,
         });
     }
     let windows = d("run_windows.parquet");
@@ -533,6 +564,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
         retrace_skeleton: raw.as_ref().map(|_| retrace::Skeleton {
             ms1: cfg.retrace.ms1,
         }),
+        library,
     })?;
     drop(lent_ms2);
     // The rebuilt chromatograms and the patched psms_extracted, when retrace runs; the

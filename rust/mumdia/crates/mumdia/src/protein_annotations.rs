@@ -326,17 +326,24 @@ fn join_unique<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     seen.join(";")
 }
 
-/// A cell for a TSV: tabs and line breaks would split the row, so they become spaces.
-fn tsv_safe(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if matches!(c, '\t' | '\n' | '\r') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+/// A cell for a TSV: tabs and line breaks would split the row, so they become spaces. The
+/// text itself when it holds none, which is every ordinary value.
+pub(crate) fn tsv_safe(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains(['\t', '\n', '\r']) {
+        std::borrow::Cow::Owned(
+            s.chars()
+                .map(|c| {
+                    if matches!(c, '\t' | '\n' | '\r') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
 }
 
 /// The table, loaded for the report's join.

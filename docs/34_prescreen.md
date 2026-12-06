@@ -86,7 +86,7 @@ All are off by default.
 
 | Setting | Effect |
 |---|---|
-| `tags.*` | Tag discovery for the tag prefilter (`tags.rs`): edge tolerance 0.005 Da neutral (0.005/z m/z), fragment charges 1-2, `extra_mods`. The alphabet comes from `peptidoforms.fixed_mods`/`variable_mods`: I and L merged, a fixed modification replaces its residue's state, a variable one adds a state, a terminal rule adds none; positions the alphabet cannot express break the trimers covering them and are never substituted. There is no peak, degree or path-count cap. |
+| `tags.*` | Tag discovery for the tag prefilter (`tags.rs`): edge tolerance 0.005 Da neutral (0.005/z m/z), fragment charges 1-2, `extra_mods`. The alphabet comes from `peptidoforms.fixed_mods`/`variable_mods`: I and L merged while they weigh the same (a rule on either is read for both; a fixed modification on one of them alone gives each its own state), a fixed modification replaces its residue's state, a variable one adds a state, a terminal rule adds none; positions the alphabet cannot express break the trimers covering them and are never substituted. There is no peak, degree or path-count cap. |
 | `crowding_exponent` | Divides each spectrum's score by `(n_peaks / mean n_peaks of the window) ^ exponent`, the ratio clamped to [0.25, 4]. It uses the observed peak counts only, no predicted intensity, and corrects the advantage a dense spectrum gives every candidate when there is no retention-time window to restrict the spectra. `0.25` is the value measured in section 5b; default `0`. |
 | `repeat_bonus` | Adds `w * R / q95(R)` to `D / q95(D)`, where `R` is, per matched peak, the smaller of its weight and the best weight of the same fragment within two eligible scans and 8 s. Rewards fragments seen in neighbouring scans. Default `0`. |
 
@@ -114,7 +114,7 @@ accepted at `precursor_q <= 0.01` in any OFF seed whose candidate survives the s
 92,852, AIF 11,452); "weak" is the lowest quartile of their extracted apex intensity; "modified"
 carries a modification other than carbamidomethylation.
 
-Astral REP1 (HYE library, 10,881,402 candidates, thestral, 128 cores):
+Astral REP1 (HYE library, 10,881,402 candidates, server G, 128 cores):
 
 | Arm | Removed | OFF IDs kept | Weak kept | Modified kept | Peptides at 1% | vs OFF | Extracted PSMs |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -130,7 +130,7 @@ Astral REP1 (HYE library, 10,881,402 candidates, thestral, 128 cores):
 | oxidation scope 0.53 | 12.4% total, 53.1% of class | 99.98% | 99.93% | 99.44% | 82,854 | -0.20% | 666,508 |
 | tag retrieval, no rescue, 0.54 (removed in 0.15.0) | 54.0% | 99.21% | 97.47% | 99.13% | 82,258 | -0.92% | 611,786 |
 
-Orbitrap AIF entrapment run (E. coli plus a human entrapment, 5,828,348 candidates, hippogriff,
+Orbitrap AIF entrapment run (E. coli plus a human entrapment, 5,828,348 candidates, server B,
 128 cores); FDP is the combined entrapment estimate at 1% peptide q (ratio 0.560632):
 
 | Arm | Removed | OFF IDs kept | Weak kept | Peptides at 1% | vs OFF | Entrapment FDP |

@@ -65,7 +65,7 @@ Measured crate counts, resolved with default features into an empty crate:
 
 The workspace has deliberately avoided C toolchains: `parquet` uses `snap` rather
 than zlib-ng "needs cmake", `mzdata` uses `miniz_oxide` for the same reason,
-`mimalloc` was chosen partly for being pure Rust. The only C-toolchain crate today
+`mimalloc` was chosen partly for needing no cmake. The only C-toolchain crate today
 is `cc`, as a build dependency of `blake3` and `libmimalloc-sys`. `ci.yml` contains
 no `apt-get` line at all, and the only system package in `release.yml` is
 `musl-tools`.
@@ -86,7 +86,7 @@ binary and a separate Python application.
 
 - Six crates, no system dependency on any platform, builds for musl, ships inside
   the existing binary and release archive. The container needs one `EXPOSE` line.
-- Reached over SSH the way this group already works: bind loopback, `ssh -L 8080:localhost:8080 doxy`, open the page. Both CompOmics precedents already do
+- Reached over SSH the way this group already works: bind loopback, `ssh -L 8080:localhost:8080 <server>`, open the page. Both CompOmics precedents already do
   exactly this (DeepLC's `[web]` extra on 8080, AlphaPept on 8505).
 - The server owns the runs, so a closed browser, a sleeping laptop and a dropped
   tunnel are all survivable by construction.

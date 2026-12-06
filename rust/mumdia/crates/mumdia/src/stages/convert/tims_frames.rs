@@ -64,6 +64,14 @@ impl TofFrame {
                 ev.push(t << TOF_SHIFT | (sc as u64) << SCAN_SHIFT | f.intensities[k] as u64);
             }
         }
+        // The lookup table below indexes the events in u32.
+        if ev.len() > u32::MAX as usize {
+            bail!(
+                "frame {}: {} events do not fit the event index",
+                f.index,
+                ev.len()
+            );
+        }
         ev.sort_unstable();
         let n_buckets = ev
             .last()
@@ -177,6 +185,10 @@ pub(crate) fn bin_events(
     out: &mut [f64],
 ) -> f64 {
     let mut binned = 0.0;
+    // No bin width, no bins: a zero, negative or non-finite width has no bin an event is in.
+    if !(bin.is_finite() && bin > 0.0) {
+        return binned;
+    }
     f.visit(scans, t_lo, t_hi, scan_im.len(), |sc, _, w| {
         let x = (scan_im[sc] - im_lo) / bin;
         if x >= 0.0 && (x as usize) < out.len() {
@@ -292,9 +304,18 @@ pub(crate) fn scan_mobilities(
 /// Inclusive TOF index window of the m/z interval `[lo, hi]`, through the converter convert
 /// uses.
 pub(crate) fn tof_window(raw: &RawTdf, lo: f64, hi: f64) -> (u32, u32) {
-    let a = raw.tof_of(lo).ceil().max(0.0);
-    let b = raw.tof_of(hi).floor().max(0.0);
-    (a as u32, b as u32)
+    tof_window_of(raw.tof_of(lo), raw.tof_of(hi))
+}
+
+/// [`tof_window`] from the two converted bounds. An interval that holds no TOF index (a
+/// bound that is not a number, an upper bound below 0, or no integer between the two) is
+/// the empty window `(1, 0)`: clamping each bound to 0 by itself made it `(0, 0)`, which
+/// is TOF index 0.
+fn tof_window_of(lo_t: f64, hi_t: f64) -> (u32, u32) {
+    if !lo_t.is_finite() || !hi_t.is_finite() || hi_t < 0.0 || lo_t.ceil() > hi_t.floor() {
+        return (1, 0);
+    }
+    (lo_t.ceil().max(0.0) as u32, hi_t.floor() as u32)
 }
 
 /// First scan (inclusive) and last scan (exclusive) with 1/K0 in `[lo, hi]`, given
@@ -374,6 +395,42 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(empty.first_at(0), 0);
         assert_eq!(empty.first_at(500), 0);
+    }
+
+    #[test]
+    fn a_tof_interval_without_an_index_is_the_empty_window() {
+        // An ordinary interval: the indices inside it, as before.
+        assert_eq!(tof_window_of(99.2, 103.7), (100, 103));
+        assert_eq!(tof_window_of(-3.5, 7.9), (0, 7));
+        assert_eq!(tof_window_of(100.0, 100.0), (100, 100));
+        // Nothing inside: not a number, wholly below 0, or between two indices. `(1, 0)`
+        // holds no index; `(0, 0)`, which the clamp gave, is TOF index 0.
+        for (lo, hi) in [
+            (f64::NAN, 5.0),
+            (2.0, f64::NAN),
+            (f64::NEG_INFINITY, f64::INFINITY),
+            (-9.0, -1.0),
+            (100.2, 100.8),
+        ] {
+            assert_eq!(tof_window_of(lo, hi), (1, 0), "{lo} {hi}");
+        }
+        // The empty window visits no event, TOF index 0 included.
+        let mut f = frame();
+        f.tof_indices[0] = 0;
+        let fr = TofFrame::new(f).unwrap();
+        let mut n = 0;
+        fr.visit(&[(0, 8)], 1, 0, 8, |_, _, _| n += 1);
+        assert_eq!(n, 0);
+        // And a bin width that is no width bins nothing.
+        let im: Vec<f64> = (0..8).map(|s| 1.5 - 0.1 * s as f64).collect();
+        for bin in [0.0, -0.1, f64::NAN, f64::INFINITY] {
+            let mut out = vec![0.0; 8];
+            assert_eq!(
+                bin_events(&fr, &[(0, 8)], 200, 200, &im, 0.75, bin, &mut out),
+                0.0
+            );
+            assert!(out.iter().all(|v| *v == 0.0));
+        }
     }
 
     #[test]

@@ -65,6 +65,7 @@ use serde_json::json;
 
 use super::q1dec;
 use crate::calibrate::percentile;
+use crate::stats::mad;
 
 /// Cycles read either side of the apex cycle.
 pub const PATCH_CYCLES: u32 = 3;
@@ -98,6 +99,10 @@ pub const CORR_QUANTILE: f64 = 0.05;
 pub const MIN_OFFSET_TOL: f64 = 0.5;
 pub const MIN_CENTRE_TOL: f64 = 0.5;
 pub const MAX_CORR_MIN: f64 = 0.8;
+/// How far (in steps) a patch's targets may lie from an even spacing for [`decide`] to read
+/// its expected profiles from the evenly spaced table: a twelfth of a centre-grid point, far
+/// above the 1e-4 m/z the targets are keyed at and far below a missing step.
+const UNIFORM_STEP_TOL: f64 = 0.02;
 
 /// The fragment classes of `q1f_frag_class`.
 pub const ABSENT: u8 = 0;
@@ -126,7 +131,14 @@ fn neutral(mz: f64, z: i32) -> f64 {
 /// mass, normalised.
 pub(crate) fn isotope_weights(pm: f64, z: i32, fmz: f64, fz: i32) -> Vec<f64> {
     let m = neutral(pm, z);
-    let frac = (neutral(fmz, fz) / m).clamp(0.0, 1.0);
+    // A precursor without a mass (m/z at or below a proton, a charge of 0) or a fragment
+    // without a finite one has no share: the whole envelope, rather than NaN weights.
+    let frac = neutral(fmz, fz) / m;
+    let frac = if m > 0.0 && frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let mut w = averagine_isotopes(m, ISOTOPES);
     let mut keep = 1.0;
     for x in w.iter_mut() {
@@ -142,8 +154,8 @@ pub(crate) fn isotope_weights(pm: f64, z: i32, fmz: f64, fz: i32) -> Vec<f64> {
     w
 }
 
-/// Sum of squares of `y / sum(y)` against `s E + b` with the per-profile scale `s` and
-/// floor `b >= 0` that fit best (a floor that would come out negative is 0).
+/// Sum of squares of `y / sum(y)` against `s E + b` with the per-profile scale `s >= 0` and
+/// floor `b >= 0` that fit best.
 pub(crate) fn profile_sse(y: &[f64], e: &[f64]) -> f64 {
     let tot: f64 = y.iter().sum();
     let n = y.len() as f64;
@@ -159,23 +171,52 @@ pub(crate) fn profile_sse(y: &[f64], e: &[f64]) -> f64 {
     sse_of(n, see, se, sey, sy, syy)
 }
 
-/// [`profile_sse`] from its sums.
+/// [`profile_sse`] from its sums: the non-negative least squares of two unknowns. Where the
+/// unconstrained fit leaves the non-negative orthant (an expected profile that runs against
+/// the observed one wants a negative scale) or the two regressors are collinear (a constant
+/// expected profile), the best fit lies on a boundary, the scale alone or the floor alone,
+/// and the smaller of the two is it. Never negative: the expansion of a near-perfect fit
+/// cancels to within rounding of 0 on either side.
 #[inline]
 pub(crate) fn sse_of(n: f64, see: f64, se: f64, sey: f64, sy: f64, syy: f64) -> f64 {
+    // sum (yn - s e - b)^2, expanded.
+    let at = |s: f64, b: f64| {
+        (syy + s * s * see + b * b * n - 2.0 * s * sey - 2.0 * b * sy + 2.0 * s * b * se).max(0.0)
+    };
     let det = see * n - se * se;
-    let (s, b) = if det.abs() > 1e-12 {
+    if det.abs() > 1e-12 {
         let s = (sey * n - se * sy) / det;
         let b = (see * sy - se * sey) / det;
         if s >= 0.0 && b >= 0.0 {
-            (s, b)
-        } else {
-            (if see > 0.0 { sey / see } else { 0.0 }, 0.0)
+            return at(s, b);
         }
+    }
+    let scale = at(if see > 0.0 { (sey / see).max(0.0) } else { 0.0 }, 0.0);
+    let floor = at(0.0, if n > 0.0 { (sy / n).max(0.0) } else { 0.0 });
+    scale.min(floor)
+}
+
+/// Below this total sum of squares a normalised profile is flat: its `1 - R^2` is 0, not the
+/// ratio of two rounding errors.
+const SST_EPS: f64 = 1e-12;
+
+/// The total sum of squares of the normalised profile `yn` about its mean. Centred, so a
+/// flat profile gives the rounding of 0 rather than of `sum(yn^2) - sum(yn)^2 / n`.
+pub(crate) fn sst_of(yn: &[f64]) -> f64 {
+    if yn.is_empty() {
+        return 0.0;
+    }
+    let mean = yn.iter().sum::<f64>() / yn.len() as f64;
+    yn.iter().map(|v| (v - mean) * (v - mean)).sum()
+}
+
+/// `1 - R^2` from a profile's SSE and SST, clamped to [0, 1]; 0 for a flat profile.
+pub(crate) fn resid_ratio(sse: f64, sst: f64) -> f64 {
+    if sst > SST_EPS {
+        (sse / sst).clamp(0.0, 1.0)
     } else {
-        (if see > 0.0 { sey / see } else { 0.0 }, 0.0)
-    };
-    // sum (yn - s e - b)^2, expanded.
-    syy + s * s * see + b * b * n - 2.0 * s * sey - 2.0 * b * sy + 2.0 * s * b * se
+        0.0
+    }
 }
 
 /// The window-centre offset (m/z) of the model at precursor m/z `pm`, fragment m/z `fmz`
@@ -413,13 +454,31 @@ impl Q1Grid {
                 );
             };
             debug_assert_eq!(idx, s.scan_index);
+            // A scan recorded outside the sweep keeps `u32::MAX` and no cell.
+            if c == u32::MAX {
+                continue;
+            }
             let st = keys.partition_point(|&k| k < step_key(s.window.target_mz)) as u32;
             scan_cycle[si] = c;
             scan_step[si] = st;
             n_cycles = n_cycles.max(c as usize + 1);
         }
+        // The grid is dense over the recorded cycle ids, which convert numbers from 0 without
+        // gaps, so an id cannot reach the count of recorded scans; one that does is not a
+        // sweep convert wrote, and its table would not fit in memory.
+        if n_cycles > sweep.cycle.len() {
+            bail!(
+                "extract.q1_fragments: the recorded Q1 cycles run to {} over {} scans, so \
+                 q1_cycle is not the contiguous count convert writes: convert the run again",
+                n_cycles - 1,
+                sweep.cycle.len()
+            );
+        }
         let mut cell = vec![u32::MAX; n_cycles * n_steps];
         for si in 0..scans.len() {
+            if scan_cycle[si] == u32::MAX {
+                continue;
+            }
             let k = scan_cycle[si] as usize * n_steps + scan_step[si] as usize;
             if cell[k] != u32::MAX {
                 bail!(
@@ -745,13 +804,6 @@ fn median(v: &[f64]) -> f64 {
     crate::stats::median_or(&mut v.to_vec(), 0.0)
 }
 
-/// Median absolute deviation of `v` around its median (unscaled).
-fn mad(v: &[f64]) -> f64 {
-    let m = median(v);
-    let d: Vec<f64> = v.iter().map(|x| (x - m).abs()).collect();
-    median(&d)
-}
-
 impl Decision {
     /// The summary, with each fragment's predicted intensity `pred`.
     pub fn summary(&self, cand: &CandQ1) -> Summary {
@@ -942,7 +994,13 @@ pub fn decide(
         })
         .collect();
     // The expected profiles on the centre grid, per fragment and width, as a table over the
-    // grid positions J = 4 si + 2K - k (targets spaced `step` apart from `p.t[0]`).
+    // grid positions J = 4 si + 2K - k (targets spaced `step` apart from `p.t[0]`). A patch
+    // whose targets are not (a step the sweep lacks, a sweep of varying step) would read
+    // every later bin misaligned, so it evaluates each profile at its own targets instead.
+    let uniform =
+        p.t.iter()
+            .enumerate()
+            .all(|(si, &t)| (t - (p.t[0] + step * si as f64)).abs() <= UNIFORM_STEP_TOL * step);
     let nj = MU_Q * (ns - 1) + 2 * MU_K + 1;
     let table = |f: usize, omega: f64| -> Vec<f64> {
         let (h, e) = (omega * m.half_width_mz, omega * m.edge_width_mz);
@@ -1005,14 +1063,28 @@ pub fn decide(
                 let n = ns as f64;
                 let sy: f64 = yn.iter().sum();
                 let syy: f64 = yn.iter().map(|v| v * v).sum();
-                sst[f] = syy - sy * sy / n;
+                sst[f] = sst_of(&yn);
                 for &wi in widths {
-                    let tab = tables[f][wi].get_or_insert_with(|| table(f, WIDTHS[wi]));
+                    let tab: Option<&Vec<f64>> = if uniform {
+                        Some(tables[f][wi].get_or_insert_with(|| table(f, WIDTHS[wi])))
+                    } else {
+                        None
+                    };
                     let row: Vec<f64> = (0..MU_N)
                         .map(|k| {
                             let (mut see, mut se, mut sey) = (0.0, 0.0, 0.0);
                             for (si, &y) in yn.iter().enumerate() {
-                                let e = tab[MU_Q * si + 2 * MU_K - k];
+                                let e = match tab {
+                                    Some(tab) => tab[MU_Q * si + 2 * MU_K - k],
+                                    None => cand.expected_at(
+                                        m,
+                                        f,
+                                        p.t[si],
+                                        mu_of(k as f64),
+                                        step,
+                                        WIDTHS[wi],
+                                    ),
+                                };
                                 see += e * e;
                                 se += e;
                                 sey += e * y;
@@ -1078,12 +1150,7 @@ pub fn decide(
                     p.t.iter()
                         .map(|&t| cand.expected_at(m, f, t, centre, step, omega))
                         .collect();
-                let s = profile_sse(&q[f], &e);
-                resid[f] = if sst[f] > 0.0 {
-                    (s / sst[f]).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                resid[f] = resid_ratio(profile_sse(&q[f], &e), sst[f]);
             }
             // 2D correlation of every present fragment with the elution of the set's others
             // times its own expected transmission at the shared centre.
@@ -1267,6 +1334,7 @@ pub struct DecideAt<'a> {
 impl DecideAt<'_> {
     /// The decision of `cand` with its apex at scan `apex_scan`: the patch over the cycles
     /// [`PATCH_CYCLES`] either side of the scan's cycle whose scan at the patch's middle step
+    /// (the patch step nearest it that the cycle has, where convert dropped that spectrum)
     /// lies inside `[lo, hi]` (the candidate's RT window; the apex cycle always), and its
     /// [`decide`] under the model's tolerances. `None` when the scan is not in the sweep or
     /// the patch has no step.
@@ -1287,14 +1355,21 @@ impl DecideAt<'_> {
             return None;
         }
         let mid = g.nearest_step(cand.centre);
+        // The patch's steps, the middle one first and then outward (the lower on a tie).
+        let mut by_mid: Vec<u32> = (s0..s0 + ns as u32).collect();
+        by_mid.sort_by_key(|&s| (s.abs_diff(mid), s));
         let first = c0.saturating_sub(PATCH_CYCLES);
-        let last = (c0 + PATCH_CYCLES).min(g.n_cycles.saturating_sub(1) as u32);
+        let last = c0
+            .saturating_add(PATCH_CYCLES)
+            .min(g.n_cycles.saturating_sub(1) as u32);
         let cycles: Vec<u32> = (first..=last)
             .filter(|&c| {
                 c == c0
-                    || g.scan(c, mid).is_some_and(|s| {
+                    || by_mid.iter().find_map(|&s| g.scan(c, s)).is_some_and(|s| {
+                        // A scan without a retention time is in no window; a bound that
+                        // is not a number is no bound, as extract reads it.
                         let r = self.scans[s].rt_seconds;
-                        !(r < lo || r > hi)
+                        !(r.is_nan() || r < lo || r > hi)
                     })
             })
             .collect();
@@ -1878,5 +1953,117 @@ mod tests {
         let mut twice = scans;
         twice[3].window.target_mz = twice[4].window.target_mz;
         assert!(Q1Grid::build(&twice, &cols).is_err());
+    }
+
+    /// The scale and the floor are both non-negative, and the fit is the better boundary
+    /// when the unconstrained one leaves the orthant: an expected profile that runs against
+    /// the observed one fits as a floor alone, not as nothing.
+    #[test]
+    fn the_profile_sse_takes_the_better_boundary() {
+        let (y, e) = ([1.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0, 1.0]);
+        assert!((profile_sse(&y, &e) - 0.8).abs() < 1e-12);
+        // A constant expected profile is the floor: the centred sum of squares.
+        let yn = [0.5, 0.3, 0.2, 0.0];
+        assert!((profile_sse(&yn, &[0.0; 4]) - sst_of(&yn)).abs() < 1e-12);
+        assert!((profile_sse(&yn, &[0.7; 4]) - sst_of(&yn)).abs() < 1e-12);
+        // A floor that would come out negative is 0, the scale alone.
+        let (y, e) = ([0.0, 1.0, 4.0, 1.0, 0.0], [0.1, 0.4, 1.0, 0.4, 0.1]);
+        let (tot, see): (f64, f64) = (y.iter().sum(), e.iter().map(|v| v * v).sum());
+        let s = y.iter().zip(&e).map(|(a, b)| a / tot * b).sum::<f64>() / see;
+        let want: f64 = y
+            .iter()
+            .zip(&e)
+            .map(|(a, b)| (a / tot - s * b).powi(2))
+            .sum();
+        assert!((profile_sse(&y, &e) - want).abs() < 1e-12);
+        // A flat profile has no spread to explain, whatever the rounding of its sums.
+        let flat = [1.0f64 / 3.0; 7];
+        assert!(profile_sse(&flat, &[0.3; 7]) >= 0.0);
+        assert_eq!(
+            resid_ratio(profile_sse(&flat, &[0.3; 7]), sst_of(&flat)),
+            0.0
+        );
+        assert_eq!(resid_ratio(0.5, 1.0), 0.5);
+    }
+
+    /// A precursor without a mass has finite isotope weights.
+    #[test]
+    fn isotope_weights_are_finite_without_a_precursor_mass() {
+        for (pm, z, fmz, fz) in [
+            (PROTON, 2, PROTON, 1),
+            (500.0, 0, 300.0, 0),
+            (0.5, 1, 300.0, 1),
+        ] {
+            let w = isotope_weights(pm, z, fmz, fz);
+            assert!(w.iter().all(|x| x.is_finite()), "{pm} {z}: {w:?}");
+            assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        }
+    }
+
+    /// A patch with a step the sweep lacks is fitted at its own targets: the evenly spaced
+    /// table would read every bin after the gap a step off.
+    #[test]
+    fn a_patch_with_a_missing_step_is_fitted_at_its_targets() {
+        let m = model();
+        let c = cand(&m, 650.0);
+        let mut t = targets_around(c.centre, 8);
+        t.remove(2);
+        let p = synthetic(&m, &c, &t, &[0, 1, 2, 3], &[]);
+        let d = decide(&p, &c, &m, Some(&m.tolerances), 3);
+        assert_eq!(d.class, vec![1, 1, 1, 1, 0, 0], "{d:?}");
+        assert!(d.centre.abs() < 0.1, "{}", d.centre);
+        for f in 0..4 {
+            assert!(d.offset[f].abs() < 0.1, "{f}: {}", d.offset[f]);
+            assert!(d.resid[f] < 0.05, "{f}: {}", d.resid[f]);
+        }
+    }
+
+    /// A scan recorded outside the sweep (`u32::MAX`) has no cell and sizes no table, and a
+    /// cycle id that the count of scans cannot reach is refused.
+    #[test]
+    fn the_grid_skips_scans_outside_the_sweep() {
+        let (scans, mut cols) = sweep(4, 20);
+        cols.cycle[25] = u32::MAX;
+        let g = Q1Grid::build(&scans, &cols).unwrap();
+        assert_eq!((g.n_cycles, g.n_steps), (4, 20));
+        assert_eq!(g.scan_cycle[25], u32::MAX);
+        assert_eq!(g.scan(1, 5), None);
+        assert_eq!(g.scan(1, 6), Some(26));
+        cols.cycle[25] = 4_000_000;
+        assert!(Q1Grid::build(&scans, &cols).is_err());
+    }
+
+    /// A cycle whose scan at the patch's middle step is missing is placed by its nearest
+    /// step instead of dropped, and a scan without a retention time is in no window.
+    #[test]
+    fn a_cycle_without_its_middle_scan_stays_in_the_patch() {
+        let (scans, cols) = sweep(4, 20);
+        let m = model();
+        let c = CandQ1::new(&m, 407.6, 2, 1.0, &[500.0], &[1], &[1.0], &|_| 1.0);
+        let mid = Q1Grid::build(&scans, &cols).unwrap().nearest_step(c.centre) as usize;
+        let k = 2 * 20 + mid;
+        let (mut short, mut rec) = (scans, cols);
+        short.remove(k);
+        rec.scan_index.remove(k);
+        rec.cycle.remove(k);
+        rec.step.remove(k);
+        let g = Q1Grid::build(&short, &rec).unwrap();
+        assert_eq!(g.scan(2, mid as u32), None);
+        let cycles = |scans: &[Ms2Scan]| {
+            let at = DecideAt {
+                grid: &g,
+                model: &m,
+                scans,
+                tol_ppm: 10.0,
+            };
+            // The apex in cycle 1, at the middle step.
+            let (p, _) = at
+                .at(&c, 20 + mid, f64::NEG_INFINITY, f64::INFINITY)
+                .unwrap();
+            p.cycles
+        };
+        assert_eq!(cycles(&short), vec![0, 1, 2, 3]);
+        short[mid].rt_seconds = f64::NAN;
+        assert_eq!(cycles(&short), vec![1, 2, 3]);
     }
 }

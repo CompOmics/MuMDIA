@@ -168,7 +168,7 @@ pub struct SpaceRequest {
     pub threads: Option<usize>,
     /// The precursor m/z limits the Digest card sets (`peptidoforms.precursor_mz_min` /
     /// `precursor_mz_max`), unset by default. The FASTA estimate then counts only the
-    /// charge states whose approximate m/z lies inside ([`charges_in_range`]).
+    /// charge states whose approximate m/z lies inside (`charges_in_range`).
     #[serde(default)]
     pub precursor_mz_min: Option<f64>,
     #[serde(default)]

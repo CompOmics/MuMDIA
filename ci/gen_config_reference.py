@@ -1751,9 +1751,32 @@ def load_inputs() -> Inputs:
             for p in paths
         ]
 
-    return Inputs(
-        CONFIG_RS.read_text(encoding="utf-8"), read(rust_files), read(py_files)
-    )
+    rust_sources = read(rust_files)
+    test_files = cfg_test_module_files(rust_sources)
+    rust_sources = [(rel, text) for rel, text in rust_sources if rel not in test_files]
+    return Inputs(CONFIG_RS.read_text(encoding="utf-8"), rust_sources, read(py_files))
+
+
+# `#[cfg(test)] mod name;`: a test module kept in a file of its own.
+CFG_TEST_MOD_FILE = re.compile(
+    r"(?m)^\s*#\[cfg\(test\)\]\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+(\w+);"
+)
+
+
+def cfg_test_module_files(sources: list[tuple[str, str]]) -> set[str]:
+    """The files that hold an out-of-line `#[cfg(test)] mod name;`.
+
+    `blank_cfg_test` removes an inline test module from the environment-variable scan;
+    a test module in its own file is the same test code and must not be scanned either.
+    """
+    out: set[str] = set()
+    for rel, text in sources:
+        parent, _, name = rel.rpartition("/")
+        base = parent if name in ("mod.rs", "lib.rs", "main.rs") else rel[: -len(".rs")]
+        for m in CFG_TEST_MOD_FILE.finditer(text):
+            out.add(f"{base}/{m.group(1)}.rs")
+            out.add(f"{base}/{m.group(1)}/mod.rs")
+    return out
 
 
 def build_document(inputs: Inputs) -> tuple[str, dict[str, object]]:

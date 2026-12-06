@@ -162,8 +162,9 @@ experiment the TSVs are experiment-wide, with one quantity column per run. Detai
 
 ## Citation
 
-There is no `CITATION.cff` or DOI yet. Cite the repository URL with the release tag you
-used.
+[`CITATION.cff`](CITATION.cff) carries the citation metadata (GitHub shows it under "Cite
+this repository"). There is no DOI or publication yet: cite the repository URL with the
+release tag you used.
 
 ## License and attribution
 

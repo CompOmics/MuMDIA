@@ -111,27 +111,34 @@ pub fn run(p: SubLibraryParams) -> Result<SubLibraryStats> {
 
     // Pass 1: the pair key per row, and the row-aligned id invariant the fragment index
     // depends on (`index.rs`). Under pair-linking also which labels the library holds.
-    let mut pair: Vec<u32> = Vec::with_capacity(n);
+    // Without pair-linking nothing reads the pair key, so neither the column nor its
+    // per-precursor vector (812 MB on a 203M-precursor library) is taken.
+    let mut pair: Vec<u32> = Vec::with_capacity(if p.pair_linked { n } else { 0 });
     let (mut has_target, mut has_decoy) = (false, false);
+    // The rows of each input batch: pass 2 writes one batch per input batch.
+    let mut batch_rows: Vec<usize> = Vec::with_capacity(n / BATCH_ROWS + 1);
     {
         let cols: &[&str] = if p.pair_linked {
             &["candidate_id", "peptidoform_id", "label"]
         } else {
-            &["candidate_id", "peptidoform_id"]
+            &["candidate_id"]
         };
         let reader = pt.batches(Some(cols), BATCH_ROWS)?;
         let schema = reader.schema();
         let cid_ix = column_index(&schema, "candidate_id", p.precursors)?;
-        let pf_ix = column_index(&schema, "peptidoform_id", p.precursors)?;
-        let label_ix = if p.pair_linked {
-            Some(column_index(&schema, "label", p.precursors)?)
+        let (pf_ix, label_ix) = if p.pair_linked {
+            (
+                Some(column_index(&schema, "peptidoform_id", p.precursors)?),
+                Some(column_index(&schema, "label", p.precursors)?),
+            )
         } else {
-            None
+            (None, None)
         };
+        let mut row = 0usize;
         for b in reader {
             let b = b?;
+            batch_rows.push(b.num_rows());
             let cid = ids_of(&b, cid_ix, p.precursors)?;
-            let pf = ids_of(&b, pf_ix, p.precursors)?;
             if let Some(ix) = label_ix {
                 let label = b
                     .column(ix)
@@ -146,15 +153,18 @@ pub fn run(p: SubLibraryParams) -> Result<SubLibraryStats> {
                 }
             }
             for i in 0..b.num_rows() {
-                if cid.value(i) as usize != pair.len() {
+                if cid.value(i) as usize != row + i {
                     bail!(
                         "{}: candidate_id must be the row index 0..n-1; row {} carries {}",
                         p.precursors,
-                        pair.len(),
+                        row + i,
                         cid.value(i)
                     );
                 }
-                pair.push(pf.value(i));
+            }
+            row += b.num_rows();
+            if let Some(ix) = pf_ix {
+                pair.extend_from_slice(ids_of(&b, ix, p.precursors)?.values());
             }
         }
     }
@@ -222,87 +232,15 @@ pub fn run(p: SubLibraryParams) -> Result<SubLibraryStats> {
         bail!("sub-library: the survivor set keeps no precursor");
     }
 
-    // Pass 2: the kept precursor rows, renumbered.
-    let (mut targets, mut decoys) = (0u64, 0u64);
-    let mut rows_out = 0u64;
-    {
-        let reader = pt.batches(None, BATCH_ROWS)?;
-        let schema = reader.schema();
-        let cid_ix = column_index(&schema, "candidate_id", p.precursors)?;
-        let label_ix = column_index(&schema, "label", p.precursors)?;
-        let irt_ix = match p.overrides {
-            Some(_) => Some(column_index(&schema, "predicted_irt", p.precursors)?),
-            None => None,
-        };
-        // `predicted_im` is rewritten only when an override carries a 1/K0. A library
-        // without the column keeps its schema: the 1/K0 is then dropped, with a warning,
-        // because adding the column would turn on a 1/K0 window the first pass never had.
-        let wants_im = p
-            .overrides
-            .is_some_and(|m| m.values().any(|o| o.im.is_some()));
-        let im_ix = if wants_im {
-            let ix = schema.index_of("predicted_im").ok();
-            if ix.is_none() {
-                warn!(
-                    precursors = p.precursors,
-                    "sub-library: the overrides carry a 1/K0 but the library has no \
-                     predicted_im column; the 1/K0 is not written"
-                );
-            }
-            ix
-        } else {
-            None
-        };
-        let mut w =
-            BatchWriter::with_row_group_rows(p.out_precursors, schema.clone(), ROW_GROUP_ROWS)?;
-        let mut first_row = 0usize;
-        for b in reader {
-            let b = b?;
-            let rows = b.num_rows();
-            let mask: Vec<bool> = (0..rows).map(|i| keep[first_row + i]).collect();
-            let mapped: Vec<u32> = (0..rows)
-                .map(|i| new_id[first_row + i])
-                .filter(|&v| v != DROPPED)
-                .collect();
-            // The original ids of the kept rows, in order: the row index is the id.
-            let kept_old: Vec<u32> = (0..rows)
-                .filter(|&i| keep[first_row + i])
-                .map(|i| (first_row + i) as u32)
-                .collect();
-            first_row += rows;
-            if mapped.is_empty() {
-                continue;
-            }
-            let kept = filter_record_batch(&b, &BooleanArray::from(mask))?;
-            let label = kept
-                .column(label_ix)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| anyhow!("{}: label is not utf8", p.precursors))?;
-            for i in 0..kept.num_rows() {
-                if label.value(i) == "decoy" {
-                    decoys += 1;
-                } else {
-                    targets += 1;
-                }
-            }
-            let mut cols = kept.columns().to_vec();
-            cols[cid_ix] = Arc::new(UInt32Array::from(mapped));
-            if let (Some(map), Some(ix)) = (p.overrides, irt_ix) {
-                let value = |i: usize| map.get(&kept_old[i]).map(|o| f64::from(o.irt));
-                cols[ix] = override_float(&cols[ix], value, "predicted_irt", p.precursors)?;
-            }
-            if let (Some(map), Some(ix)) = (p.overrides, im_ix) {
-                let value = |i: usize| map.get(&kept_old[i]).and_then(|o| o.im);
-                cols[ix] = override_float(&cols[ix], value, "predicted_im", p.precursors)?;
-            }
-            let out = RecordBatch::try_new(schema.clone(), cols)
-                .with_context(|| format!("rebuilding a batch of {}", p.precursors))?;
-            rows_out += out.num_rows() as u64;
-            w.write(&out)?;
-        }
-        w.close()?;
-    }
+    // Pass 2: the kept precursor rows, renumbered. Selective under the rule of pass 3 below:
+    // when few rows are kept and they fall into few runs, only their pages are decoded.
+    let runs = if (n_keep as usize).saturating_mul(4) <= n {
+        kept_runs(&keep).filter(|r| r.len() <= (n / 64).max(64))
+    } else {
+        None
+    };
+    let (rows_out, targets, decoys) =
+        write_precursors(&pt, &p, &keep, &new_id, &batch_rows, runs.as_deref())?;
     drop(keep);
 
     // Pass 3: the fragment rows of those candidates, ids remapped. Row order is preserved,
@@ -356,6 +294,186 @@ pub fn run(p: SubLibraryParams) -> Result<SubLibraryStats> {
     Ok(stats)
 }
 
+/// `keep` as `(rows, keep)` runs, or `None` when every row is kept.
+fn kept_runs(keep: &[bool]) -> Option<Vec<(usize, bool)>> {
+    let mut runs: Vec<(usize, bool)> = Vec::new();
+    for &k in keep {
+        match runs.last_mut() {
+            Some(last) if last.1 == k => last.0 += 1,
+            _ => runs.push((1, k)),
+        }
+    }
+    (!runs.iter().all(|r| r.1)).then_some(runs)
+}
+
+/// Pass 2: the kept precursor rows of `pt`, renumbered and with the overrides applied, one
+/// output batch per input batch (`batch_rows`, as pass 1 read them) that keeps a row.
+/// Returns the rows, targets and decoys written.
+///
+/// With `runs` (the keep decision as a row selection) only the kept rows are decoded, and
+/// re-cut into the batches the full pass writes, so the file is the same bytes; without,
+/// every batch is decoded whole and filtered.
+fn write_precursors(
+    pt: &TableFile,
+    p: &SubLibraryParams,
+    keep: &[bool],
+    new_id: &[u32],
+    batch_rows: &[usize],
+    runs: Option<&[(usize, bool)]>,
+) -> Result<(u64, u64, u64)> {
+    let (mut targets, mut decoys) = (0u64, 0u64);
+    let mut rows_out = 0u64;
+    let reader = match runs {
+        Some(runs) => pt.batches_selected(None, BATCH_ROWS, runs)?,
+        None => pt.batches(None, BATCH_ROWS)?,
+    };
+    let schema = reader.schema();
+    let cid_ix = column_index(&schema, "candidate_id", p.precursors)?;
+    let label_ix = column_index(&schema, "label", p.precursors)?;
+    let irt_ix = match p.overrides {
+        Some(_) => Some(column_index(&schema, "predicted_irt", p.precursors)?),
+        None => None,
+    };
+    // `predicted_im` is rewritten only when an override carries a 1/K0. A library
+    // without the column keeps its schema: the 1/K0 is then dropped, with a warning,
+    // because adding the column would turn on a 1/K0 window the first pass never had.
+    let wants_im = p
+        .overrides
+        .is_some_and(|m| m.values().any(|o| o.im.is_some()));
+    let im_ix = if wants_im {
+        let ix = schema.index_of("predicted_im").ok();
+        if ix.is_none() {
+            warn!(
+                precursors = p.precursors,
+                "sub-library: the overrides carry a 1/K0 but the library has no \
+                 predicted_im column; the 1/K0 is not written"
+            );
+        }
+        ix
+    } else {
+        None
+    };
+    let mut w = BatchWriter::with_row_group_rows(p.out_precursors, schema.clone(), ROW_GROUP_ROWS)?;
+    let mut chunks = KeptChunks::new(reader, p.precursors);
+    let mut first_row = 0usize;
+    for &rows in batch_rows {
+        let span = first_row..first_row + rows;
+        first_row += rows;
+        // The original ids of the kept rows, in order: the row index is the id.
+        let kept_old: Vec<u32> = span.filter(|&i| keep[i]).map(|i| i as u32).collect();
+        let kept = if runs.is_some() {
+            if kept_old.is_empty() {
+                continue;
+            }
+            chunks.next_chunk(kept_old.len())?
+        } else {
+            let b = chunks.next_batch()?;
+            if kept_old.is_empty() {
+                continue;
+            }
+            let lo = first_row - rows;
+            filter_record_batch(&b, &BooleanArray::from(keep[lo..first_row].to_vec()))?
+        };
+        let mapped: Vec<u32> = kept_old.iter().map(|&c| new_id[c as usize]).collect();
+        let label = kept
+            .column(label_ix)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| anyhow!("{}: label is not utf8", p.precursors))?;
+        for i in 0..kept.num_rows() {
+            if label.value(i) == "decoy" {
+                decoys += 1;
+            } else {
+                targets += 1;
+            }
+        }
+        let mut cols = kept.columns().to_vec();
+        cols[cid_ix] = Arc::new(UInt32Array::from(mapped));
+        if let (Some(map), Some(ix)) = (p.overrides, irt_ix) {
+            let value = |i: usize| map.get(&kept_old[i]).map(|o| f64::from(o.irt));
+            cols[ix] = override_float(&cols[ix], value, "predicted_irt", p.precursors)?;
+        }
+        if let (Some(map), Some(ix)) = (p.overrides, im_ix) {
+            let value = |i: usize| map.get(&kept_old[i]).and_then(|o| o.im);
+            cols[ix] = override_float(&cols[ix], value, "predicted_im", p.precursors)?;
+        }
+        let out = RecordBatch::try_new(schema.clone(), cols)
+            .with_context(|| format!("rebuilding a batch of {}", p.precursors))?;
+        rows_out += out.num_rows() as u64;
+        w.write(&out)?;
+    }
+    chunks.finish()?;
+    w.close()?;
+    Ok((rows_out, targets, decoys))
+}
+
+/// The rows of a reader handed out in chunks of the caller's sizes, across decoded batches
+/// where a chunk straddles one: how a selected read is re-cut into the full pass's batches.
+struct KeptChunks<'a> {
+    reader: mumdia_io::table::BatchReader,
+    schema: Arc<arrow::datatypes::Schema>,
+    cur: Option<RecordBatch>,
+    off: usize,
+    path: &'a str,
+}
+
+impl<'a> KeptChunks<'a> {
+    fn new(reader: mumdia_io::table::BatchReader, path: &'a str) -> KeptChunks<'a> {
+        KeptChunks {
+            schema: reader.schema(),
+            reader,
+            cur: None,
+            off: 0,
+            path,
+        }
+    }
+
+    fn changed(&self) -> anyhow::Error {
+        anyhow!("{} changed while it was being read", self.path)
+    }
+
+    /// The next decoded batch, whole (a reader that is not re-cut).
+    fn next_batch(&mut self) -> Result<RecordBatch> {
+        match self.reader.next() {
+            Some(b) => b,
+            None => Err(self.changed()),
+        }
+    }
+
+    /// The next `k` rows.
+    fn next_chunk(&mut self, k: usize) -> Result<RecordBatch> {
+        let mut parts: Vec<RecordBatch> = Vec::new();
+        let mut need = k;
+        while need > 0 {
+            let avail = self.cur.as_ref().map_or(0, |b| b.num_rows() - self.off);
+            if avail == 0 {
+                self.cur = Some(self.next_batch()?);
+                self.off = 0;
+                continue;
+            }
+            let take = need.min(avail);
+            let cur = self.cur.as_ref().expect("a batch is current");
+            parts.push(cur.slice(self.off, take));
+            self.off += take;
+            need -= take;
+        }
+        Ok(if parts.len() == 1 {
+            parts.pop().expect("one part")
+        } else {
+            arrow::compute::concat_batches(&self.schema, &parts)?
+        })
+    }
+
+    /// Every row was handed out.
+    fn finish(mut self) -> Result<()> {
+        let leftover = self.cur.as_ref().map_or(0, |b| b.num_rows() - self.off);
+        if leftover > 0 || self.reader.next().is_some() {
+            return Err(self.changed());
+        }
+        Ok(())
+    }
+}
+
 /// `col` (one float column of the kept rows, f32 or f64, named `name`) with `value(i)` for
 /// every row i that has one; the others keep their value or null. An f32 column takes the
 /// value narrowed to f32, which is exact for an iRT that was an f32 to begin with.
@@ -404,30 +522,76 @@ fn plan_kept_rows(
 ) -> Result<Option<KeptRows>> {
     let limit = (ft.nrows / 64).max(64);
     let mut runs: Vec<(usize, bool)> = Vec::new();
-    let mut per_batch: Vec<usize> = Vec::with_capacity(ft.nrows / BATCH_ROWS + 1);
-    let reader = ft.batches(Some(&["candidate_id"]), BATCH_ROWS)?;
-    let cid_ix = column_index(&reader.schema(), "candidate_id", fragments)?;
-    for b in reader {
-        let b = b?;
-        let cid = ids_of(&b, cid_ix, fragments)?;
-        let mut kept = 0usize;
-        for i in 0..b.num_rows() {
-            let c = cid.value(i) as usize;
-            if c >= n {
-                bail!(
-                    "{fragments}: fragment row references candidate_id {c}, outside the library's 0..{n}"
-                );
+    // The reader fills its batches across row groups, so input batch `i` is rows
+    // `i * BATCH_ROWS..`, whichever row group they sit in.
+    let mut per_batch: Vec<usize> = vec![0; ft.nrows.div_ceil(BATCH_ROWS)];
+    // Row groups whose `candidate_id` statistics hold no kept id (and no id outside the
+    // library, which the scan refuses) are one dropped run, from the footer alone; the
+    // stretches between them are scanned. Statistics describe the non-null ids, so a null
+    // in a skipped group is not refused here: its row is dropped either way.
+    let stats = ft.row_group_stats("candidate_id").unwrap_or_default();
+    let usable = stats.len() > 1 && stats.iter().map(|s| s.rows).sum::<usize>() == ft.nrows;
+    // (first row, rows, scanned) stretches covering the table.
+    let mut stretches: Vec<(usize, usize, bool)> = Vec::new();
+    if usable {
+        let kept_ids: Vec<u32> = (0..n as u32)
+            .filter(|&c| new_id[c as usize] != DROPPED)
+            .collect();
+        let holds_kept = |lo: f64, hi: f64| {
+            let i = kept_ids.partition_point(|&c| f64::from(c) < lo);
+            kept_ids.get(i).is_some_and(|&c| f64::from(c) <= hi)
+        };
+        let mut first = 0usize;
+        for s in &stats {
+            let skip = matches!((s.min, s.max), (Some(lo), Some(hi))
+                if lo >= 0.0 && hi < n as f64 && !holds_kept(lo, hi));
+            match stretches.last_mut() {
+                Some(last) if last.2 != skip => last.1 += s.rows,
+                _ => stretches.push((first, s.rows, !skip)),
             }
-            let keep = new_id[c] != DROPPED;
-            kept += usize::from(keep);
-            match runs.last_mut() {
-                Some(last) if last.1 == keep => last.0 += 1,
-                _ => runs.push((1, keep)),
-            }
+            first += s.rows;
         }
-        per_batch.push(kept);
-        if runs.len() > limit {
-            return Ok(None);
+    } else {
+        stretches.push((0, ft.nrows, true));
+    }
+    let mut row = 0usize;
+    let push = |runs: &mut Vec<(usize, bool)>, rows: usize, keep: bool| match runs.last_mut() {
+        Some(last) if last.1 == keep => last.0 += rows,
+        _ => runs.push((rows, keep)),
+    };
+    for (first, rows, scanned) in stretches {
+        if !scanned {
+            push(&mut runs, rows, false);
+            row += rows;
+            continue;
+        }
+        let span;
+        let tf = if rows == ft.nrows {
+            ft
+        } else {
+            span = ft.span(first, rows)?;
+            &span
+        };
+        let reader = tf.batches(Some(&["candidate_id"]), BATCH_ROWS)?;
+        let cid_ix = column_index(&reader.schema(), "candidate_id", fragments)?;
+        for b in reader {
+            let b = b?;
+            let cid = ids_of(&b, cid_ix, fragments)?;
+            for &c in cid.values().iter() {
+                let c = c as usize;
+                if c >= n {
+                    bail!(
+                        "{fragments}: fragment row references candidate_id {c}, outside the library's 0..{n}"
+                    );
+                }
+                let keep = new_id[c] != DROPPED;
+                per_batch[row / BATCH_ROWS] += usize::from(keep);
+                push(&mut runs, 1, keep);
+                row += 1;
+            }
+            if runs.len() > limit {
+                return Ok(None);
+            }
         }
     }
     Ok(Some(KeptRows { runs, per_batch }))
@@ -441,44 +605,24 @@ fn write_selected_fragments(
     new_id: &[u32],
     plan: &KeptRows,
 ) -> Result<u64> {
-    let mut reader = ft.batches_selected(None, BATCH_ROWS, &plan.runs)?;
+    let reader = ft.batches_selected(None, BATCH_ROWS, &plan.runs)?;
     let schema = reader.schema();
     let cid_ix = column_index(&schema, "candidate_id", fragments)?;
     let mut w = BatchWriter::with_row_group_rows(out, schema.clone(), ROW_GROUP_ROWS)?;
     let mut frag_rows = 0u64;
-    let changed = || anyhow!("{fragments} changed while it was being read");
-    let mut cur: Option<RecordBatch> = None;
-    let mut off = 0usize;
+    let mut chunks = KeptChunks::new(reader, fragments);
     for &k in &plan.per_batch {
         if k == 0 {
             continue;
         }
         // The next `k` kept rows, across decoded batches if they straddle one.
-        let mut parts: Vec<RecordBatch> = Vec::new();
-        let mut need = k;
-        while need > 0 {
-            let avail = cur.as_ref().map_or(0, |b| b.num_rows() - off);
-            if avail == 0 {
-                cur = Some(reader.next().ok_or_else(changed)??);
-                off = 0;
-                continue;
-            }
-            let take = need.min(avail);
-            parts.push(cur.as_ref().expect("a batch is current").slice(off, take));
-            off += take;
-            need -= take;
-        }
-        let chunk = if parts.len() == 1 {
-            parts.pop().expect("one part")
-        } else {
-            arrow::compute::concat_batches(&schema, &parts)?
-        };
+        let chunk = chunks.next_chunk(k)?;
         let cid = ids_of(&chunk, cid_ix, fragments)?;
         let mapped: Vec<u32> = (0..chunk.num_rows())
             .map(|i| new_id[cid.value(i) as usize])
             .collect();
         if mapped.contains(&DROPPED) {
-            return Err(changed());
+            return Err(chunks.changed());
         }
         let mut cols = chunk.columns().to_vec();
         cols[cid_ix] = Arc::new(UInt32Array::from(mapped));
@@ -487,10 +631,7 @@ fn write_selected_fragments(
         frag_rows += batch.num_rows() as u64;
         w.write(&batch)?;
     }
-    let leftover = cur.as_ref().map_or(0, |b| b.num_rows() - off);
-    if leftover > 0 || reader.next().is_some() {
-        return Err(changed());
-    }
+    chunks.finish()?;
     w.close()?;
     Ok(frag_rows)
 }
@@ -846,6 +987,27 @@ mod tests {
             "the selective pass wrote other bytes than the full pass"
         );
 
+        // A few clustered survivors: most row groups hold none and are planned from the
+        // footer alone, and the file is still the full pass's.
+        let mut few = vec![DROPPED; n];
+        for (i, c) in [100usize, 101, 102, 30_000, 30_001].into_iter().enumerate() {
+            few[c] = i as u32;
+        }
+        let plan = plan_kept_rows(&ft, &f, &few, n)
+            .unwrap()
+            .expect("a sorted table plans");
+        assert_eq!(plan.runs.iter().map(|r| r.0).sum::<usize>(), ft.nrows);
+        assert_eq!(
+            plan.runs.len(),
+            5,
+            "two kept runs between three dropped ones"
+        );
+        let (a, b) = (path("sel_few.parquet"), path("all_few.parquet"));
+        let ra = write_selected_fragments(&ft, &f, &a, &few, &plan).unwrap();
+        assert_eq!(ra, write_all_fragments(&ft, &f, &b, &few, n).unwrap());
+        assert!(ra > 0);
+        assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+
         // An unsorted table's kept rows are scattered into too many runs: no plan.
         let g = path("frag_shuffled.parquet");
         big_fragments(&g, n as u32, 300_000, 50_000, true);
@@ -873,6 +1035,99 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(e1, e2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The selective pass 2 writes the full pass's precursor table, byte for byte, overrides
+    /// included, on a table whose row groups straddle the input batches; and `run` without
+    /// pair-linking needs no `peptidoform_id`.
+    #[test]
+    fn the_selective_precursor_pass_writes_the_full_pass_bytes() {
+        let dir = std::env::temp_dir().join(format!("mumdia_sublib_psel_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |t: &str| dir.join(t).to_str().unwrap().to_string();
+        let n = 150_000usize;
+        let p = path("prec_big.parquet");
+        let mut w = mumdia_io::table::TableWriter::new(&p).with_row_group_rows(50_000);
+        w.write_cols(vec![
+            Col::U32("candidate_id".into(), (0..n as u32).collect()),
+            Col::Str(
+                "peptidoform".into(),
+                (0..n).map(|i| format!("PEP{}", i % 4_001)).collect(),
+            ),
+            Col::F32(
+                "predicted_irt".into(),
+                (0..n).map(|i| (i % 911) as f32).collect(),
+            ),
+            Col::Str(
+                "label".into(),
+                (0..n)
+                    .map(|i| if i % 2 == 0 { "target" } else { "decoy" }.to_string())
+                    .collect(),
+            ),
+        ])
+        .unwrap();
+        w.close().unwrap();
+        let f = path("frag.parquet");
+        write_table(
+            &f,
+            vec![
+                Col::U32("candidate_id".into(), (0..n as u32).collect()),
+                Col::F32("frag_mz".into(), vec![100.0; n]),
+            ],
+        )
+        .unwrap();
+        let surv: Vec<u32> = (0..n as u32)
+            .filter(|c| c % 197 == 0 || (c % 10_000) < 4)
+            .collect();
+        let s = path("surv.parquet");
+        write_table(&s, vec![Col::U32("candidate_id".into(), surv.clone())]).unwrap();
+        let irt: HashMap<u32, LibOverride> = surv
+            .iter()
+            .step_by(3)
+            .map(|&c| (c, LibOverride { irt: 7.5, im: None }))
+            .collect();
+        let mut keep = vec![false; n];
+        let mut new_id = vec![DROPPED; n];
+        for (i, &c) in surv.iter().enumerate() {
+            keep[c as usize] = true;
+            new_id[c as usize] = i as u32;
+        }
+        let pt = TableFile::open(&p).unwrap();
+        let batch_rows: Vec<usize> = pt
+            .batches(Some(&["candidate_id"]), BATCH_ROWS)
+            .unwrap()
+            .map(|b| b.unwrap().num_rows())
+            .collect();
+        assert!(batch_rows.len() > 2);
+        let (a, b, c) = (
+            path("sel.parquet"),
+            path("all.parquet"),
+            path("run.parquet"),
+        );
+        let of = path("run_frag.parquet");
+        let params = |out| SubLibraryParams {
+            precursors: &p,
+            fragments: &f,
+            survivors: &s,
+            out_precursors: out,
+            out_fragments: &of,
+            pair_linked: false,
+            overrides: Some(&irt),
+        };
+        let runs = kept_runs(&keep).unwrap();
+        assert!(
+            runs.len() <= n / 64,
+            "the stage must take the selective pass"
+        );
+        let ra = write_precursors(&pt, &params(&a), &keep, &new_id, &batch_rows, Some(&runs));
+        let rb = write_precursors(&pt, &params(&b), &keep, &new_id, &batch_rows, None);
+        assert_eq!(ra.unwrap(), rb.unwrap());
+        assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+        // The whole stage, which takes the selective pass here, writes the same table.
+        let st = run(params(&c)).unwrap();
+        assert_eq!(st.precursors, surv.len() as u64);
+        assert_eq!(std::fs::read(&c).unwrap(), std::fs::read(&b).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

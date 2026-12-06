@@ -6,6 +6,12 @@
 //! [`mumdia_core::constants::within_ppm`] predicate. All geometry is f64
 //! regardless of how posting m/z is stored.
 
+/// Most bins one geometry may have. The index holds an offset per bin, so this is a few GiB;
+/// a tolerance that needs more (far below `mumdia_core::config::MIN_FRAG_TOL_PPM` on any
+/// real m/z range) is a configuration error, and unbounded it was an allocation of
+/// hundreds of GB.
+pub const MAX_BINS: usize = 1 << 30;
+
 /// Precomputed log-space bin geometry for one tolerance and m/z range.
 #[derive(Clone, Debug)]
 pub struct LogBins {
@@ -23,7 +29,8 @@ pub struct LogBins {
 impl LogBins {
     /// Build geometry from a tolerance and the m/z range `[mz_min, mz_max]`.
     /// `mz_min` must be > 0. The top is padded by one bin so `bin+1` never
-    /// overflows the `bin_start` array.
+    /// overflows the `bin_start` array. Panics, naming the tolerance, when the range needs
+    /// more than [`MAX_BINS`] bins or the tolerance is not a positive number.
     pub fn new(tol_ppm: f64, mz_min: f64, mz_max: f64) -> LogBins {
         assert!(mz_min > 0.0 && mz_max >= mz_min, "invalid m/z range");
         let delta = tol_ppm * 1e-6;
@@ -31,8 +38,15 @@ impl LogBins {
         let inv_w = 1.0 / w;
         let ln_min = mz_min.ln();
         let span = mz_max.ln() - ln_min;
+        let n = (span * inv_w).floor();
+        assert!(
+            w > 0.0 && n >= 0.0 && n < MAX_BINS as f64,
+            "a fragment tolerance of {tol_ppm} ppm over m/z {mz_min} to {mz_max} needs {n} \
+             index bins (at most {MAX_BINS}): the tolerance is too small, or not a positive \
+             number"
+        );
         // +2 pads the top so both bin(mz_max) and bin(mz_max)+1 are valid indices.
-        let n_bins = (span * inv_w).floor() as usize + 2;
+        let n_bins = n as usize + 2;
         LogBins {
             delta,
             w,
@@ -64,6 +78,20 @@ impl LogBins {
 mod tests {
     use super::LogBins;
     use mumdia_core::constants::within_ppm;
+
+    #[test]
+    fn the_bin_count_is_bounded_and_ordinary_tolerances_are_far_below_it() {
+        use super::MAX_BINS;
+        // The geometry of an ordinary search, and of the smallest tolerance the
+        // configuration accepts over a wide fragment range.
+        assert_eq!(LogBins::new(20.0, 200.0, 2000.0).n_bins, 115_132);
+        assert!(LogBins::new(0.01, 50.0, 5000.0).n_bins < MAX_BINS);
+        // 2e-5 ppm asked for 2.3e11 bins; zero, negative and NaN tolerances have no width.
+        for tol in [2e-5, 0.0, -20.0, f64::NAN] {
+            let r = std::panic::catch_unwind(|| LogBins::new(tol, 100.0, 10_000.0));
+            assert!(r.is_err(), "{tol} ppm must be refused");
+        }
+    }
 
     #[test]
     fn within_tol_pairs_are_at_most_one_bin_apart() {

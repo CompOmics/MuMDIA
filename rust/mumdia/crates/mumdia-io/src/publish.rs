@@ -83,9 +83,48 @@ impl Drop for AtomicPath {
         // Abandoned write (an error return or an unwind): take the rubble with us so
         // the output directory does not accumulate temp files.
         if !self.published {
-            let _ = std::fs::remove_file(&self.tmp);
+            if let Err(e) = std::fs::remove_file(&self.tmp) {
+                // A read-only temp file cannot be deleted on Windows; clear the attribute
+                // and try once more rather than leave a multi-GB `.tmp-*` behind.
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    clear_readonly(&self.tmp);
+                    let _ = std::fs::remove_file(&self.tmp);
+                }
+            }
         }
     }
+}
+
+/// Clear the read-only attribute of a temp file this module wrote, on Windows.
+///
+/// A copy carries its source's attributes, and Windows refuses both to replace and to
+/// delete a read-only file: a copy of a read-only source published once, then every later
+/// publication to that destination failed with "Access is denied" and left its temp file.
+/// POSIX decides both by the directory's permissions, so nothing is changed there.
+fn clear_readonly(path: &std::path::Path) {
+    #[cfg(windows)]
+    if let Ok(md) = std::fs::metadata(path) {
+        let mut perms = md.permissions();
+        if perms.readonly() {
+            // One attribute bit on Windows; the lint is about Unix, where this would make
+            // the file writable by everyone.
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+/// Whether a hard link to `src` would be a read-only file that Windows then refuses to
+/// replace (the link shares the source's attributes, and clearing them on the link would
+/// clear them on the source). Such a source is copied instead.
+fn link_would_be_read_only(src: &str) -> bool {
+    cfg!(windows)
+        && std::fs::metadata(src)
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(false)
 }
 
 /// How [`publish_copy_of`] put the bytes at the destination.
@@ -164,6 +203,7 @@ pub fn publish_byte_copy_hashed(src: &str, out: &str) -> Result<String> {
         Ok(hasher.finalize().to_hex().to_string())
     };
     let digest = copy().with_context(|| format!("copying {src} -> {}", tmp.display()))?;
+    clear_readonly(&tmp);
     target.publish()?;
     Ok(digest)
 }
@@ -175,11 +215,13 @@ fn publish_copy_of_with(src: &str, out: &str, allow_link: bool) -> Result<FileCo
     // link fail, and a byte copy onto it would write THROUGH it if it is itself a link to
     // `src`, truncating the source. Start both from a fresh name.
     let _ = std::fs::remove_file(&tmp);
-    let linked = allow_link && std::fs::hard_link(src, &tmp).is_ok();
+    let linked =
+        allow_link && !link_would_be_read_only(src) && std::fs::hard_link(src, &tmp).is_ok();
     let how = if linked {
         FileCopy::HardLink
     } else {
         std::fs::copy(src, &tmp).with_context(|| format!("copying {src} -> {}", tmp.display()))?;
+        clear_readonly(&tmp);
         FileCopy::ByteCopy
     };
     target.publish()?;
@@ -223,6 +265,58 @@ mod tests {
         let missing = d.join("missing").to_str().unwrap().to_string();
         assert!(publish_byte_copy_hashed(&missing, &out).is_err());
         assert!(std::fs::read(&out).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_read_only_source_can_be_published_again_and_leaves_no_temporary_file() {
+        let d = dir("read_only_source");
+        let src = d.join("lib.parquet");
+        std::fs::write(&src, b"PAR1 a stored library PAR1").unwrap();
+        let mut perms = std::fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&src, perms).unwrap();
+        let src_s = src.to_str().unwrap();
+        // Every copying publisher, twice each: the second publication replaces the file the
+        // first one left, which on Windows must not carry the source's read-only attribute.
+        let hashed = d.join("hashed.parquet");
+        let copied = d.join("copied.parquet");
+        let linked = d.join("linked.parquet");
+        for _ in 0..2 {
+            publish_byte_copy_hashed(src_s, hashed.to_str().unwrap()).unwrap();
+            publish_byte_copy(src_s, copied.to_str().unwrap()).unwrap();
+            publish_copy_of(src_s, linked.to_str().unwrap()).unwrap();
+        }
+        for out in [&hashed, &copied, &linked] {
+            assert_eq!(std::fs::read(out).unwrap(), std::fs::read(&src).unwrap());
+        }
+        // A publication that fails after the copy (the destination is a directory) removes
+        // its temporary file, read-only source or not.
+        let blocked = d.join("blocked");
+        std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        assert!(publish_byte_copy_hashed(src_s, blocked.to_str().unwrap()).is_err());
+        assert!(publish_byte_copy(src_s, blocked.to_str().unwrap()).is_err());
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.contains(".tmp-")),
+            "a temporary file survived: {names:?}"
+        );
+        // The source keeps its attribute: it is the caller's file.
+        assert!(std::fs::metadata(&src).unwrap().permissions().readonly());
+        // Clear the attribute so the directory can be removed on every platform.
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            if let Ok(md) = e.metadata() {
+                let mut p = md.permissions();
+                if md.is_file() && p.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    p.set_readonly(false);
+                    let _ = std::fs::set_permissions(e.path(), p);
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

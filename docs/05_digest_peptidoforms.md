@@ -543,8 +543,8 @@ terminal group rather than as residues: `make_reverse_decoys.py` keeps it at the
 decoy's N-terminus and adds it to every decoy b ion, `deeplc_finetune.py` and
 `mh_shard_predict.py` predict the acetylated rows on the base model's scale,
 `predict_decoys.py` and `nn_rescore_worker.py` strip it with its
-dash, and `import_diann_lib.py` keeps a leading `(UniMod:N)` as `[Name]-` when accession
-N is kept (`--keep-unimod 1,4,35` for protein N-terminal acetylation) and reports how
+dash, and `import_diann_lib.py` keeps a leading `(UniMod:N)` as `[Name]-` for every
+catalogue accession by default (or those named by `--keep-unimod`) and reports how
 many N-terminal precursors it kept and dropped.
 
 ## Cleavage rules

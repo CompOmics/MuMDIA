@@ -363,7 +363,10 @@ on sparse diaPASEF input; arm T4 sweeps it with the 1/K0 gate on.
 `psms_extracted` is v4 on a 4D run (`artifact::psms_extracted(has_im)`): `apex_im` (the
 intensity-weighted median 1/K0 of the matched fragment peaks in the apex scan, the seed's
 `observed_im` rule), `apex_im_mad`, `ms1_apex_im` (the MS1 precursor peak nearest `apex_im`,
-not the most intense, read at the learned MS1 offset; not gated) and `im_pred_cal`. Each row
+not the most intense, read at the learned MS1 offset; not gated) and `im_pred_cal`. Under the
+1/K0 gate each fragment takes its nearest peak among those inside the candidate's window, so
+an interferent nearer in m/z in another mobility band no longer drops the fragment from
+`apex_im` and `apex_im_mad` (`spectra::nearest_peak_where`). Each row
 carries the values of its own apex, a promoted alternative peak included. The MS1 mass
 calibration takes, on 4D data, the in-tolerance peak nearest the seed's `observed_im` instead
 of the most intense one (`ms1cal::estimate`), by the same `spectra::ms1_peak_near` rule.
@@ -426,7 +429,12 @@ their apex 1/K0 lie within the tolerance. The apex 1/K0 is joined from each run'
 without an apex 1/K0, every row of a 3D run, and a rescore given no `psms_extracted`
 (`--psms-extracted` for a standalone `mumdia rescore`) keep the m/z-and-RT test, so with the
 term off the demotion is bit-identical. Arm T6 compares the demotion off, on without the term,
-and on with it. The second-pass rescore reads each run's second-pass `psms_extracted`, whose
+and on with it. The engine default stays 0. The recipe sets 0.03 (2026-12), twice
+`retrace.im_half_width`: two candidates whose apex 1/K0 differ by more than that have raw
+summation bands that do not overlap, so a fragment m/z they share is not one signal read
+twice. That value is a derivation, not a measurement; T6 with entrapment is still owed, and
+without the term the demotion on diaPASEF demotes rows for sharing fragments they cannot
+share. The second-pass rescore reads each run's second-pass `psms_extracted`, whose
 candidate ids are the empirical library's (section 7).
 
 ## 6. Retrace
@@ -449,7 +457,14 @@ its place in the diaPASEF work and its measurements.
   `extract.retain_top_peaks` sidecar peaks, the peak whose best 1/K0 band agrees best with
   the library, and moves `apex_rt` and `apex_im` there before the traces are rebuilt.
 - `psms_extracted` is patched once, in place (v4 kept): the re-picked apex, the apex scalars
-  read from the rebuilt traces.
+  read from the rebuilt traces, `ms1_isom1` summed at the apex in the band the `ms1_mono`
+  point reads, and for a re-picked candidate `apex_im_mad` and `ms1_apex_im` read again at
+  the new apex.
+- A fragment row extract left without a trace is summed on the grid its candidate's other
+  rows share and keeps the trace when the raw events have signal inside the RT window. On
+  bulk runs `convert.tdf_min_points = "auto"` resolves to 2, which drops the single-ion
+  centroids such a fragment consists of, so extract never saw it.
+- `frag_obs_mz` of a rebuilt fragment row is the m/z of its raw events around the apex.
 
 Keys: `retrace.enabled` (false), `retrace.repick` (false), `retrace.im_half_width` (0.015,
 fragments and MS1), and `retrace.ms1` (true), all omitted
@@ -471,7 +486,9 @@ is refused when the chain reaches retrace, with the reason.
 - One `psms_extracted` patch replaces the IM branch's `psms_extracted.repick.parquet` and
   `<chromatograms>.apex.parquet`; the apex scalars are refreshed whenever retrace rewrites
   traces, with no key, and `features.retrace_apex` became `retrace.apex_features`.
-  `ms1_isom1` has no trace to rebuild from and stays IM-blind (docs/09 section 9).
+  `ms1_isom1` has no trace to rebuild from; since 2026-12 it is summed once at the apex in
+  the `ms1_mono` point's frames and 1/K0 band (docs/09 section 9), where it used to stay
+  extract's IM-blind value beside a single-band `ms1_mono`.
 - Retrace runs inside the extract-to-compete core. The RT bootstrap pass does not retrace;
   `run`, `run-experiment` and the second pass do. The centroid table is deleted after
   retrace succeeds, through the helper that also deletes a grouped run's band tables; there
@@ -562,7 +579,9 @@ past the 29,419 anchors at which the spline failed, so both guards are precondit
   whose p0.5 / p99.5 x fences break down at 0.5% contamination per side; the branch's y-outlier
   cut is not ported. On one HYE diaPASEF run the IM filter took the global slope from 0.03-0.13
   to about 1.00 and the in-sample residual to 3.7-4.0 s, removing 362-489 anchors. It becomes
-  always on only if it removes 0 anchors on the 3D benchmark anchors (G0).
+  always on only if it removes 0 anchors on the 3D benchmark anchors (G0). The recipe sets it
+  (2026-12): `auto` chooses `search` on every run with 1/K0, and the recipe had left that
+  precondition off.
 - **Multi-head output-range guard** (`deeplc_finetune.py`, no key): calibrated iRTs more than
   one anchor RT span beyond the anchors are clamped before the library is written, on every
   prediction path, with the count, fraction and ridge alpha in the library's `summary.json`. It
@@ -607,8 +626,20 @@ data:
 - **1/K0 window floor.** With an observed consensus the second-pass `w_im` falls to about
   0.008-0.010, and the IM branch lost 8% of the reproducible rows to the 1/K0 gate (37,326
   first-pass accepted library rows not reproduced, 33,755 not extracted; 99,711 ions against
-  105,801 with a 0.04 floor). Each run's `im_window_min` is raised to its first-pass `w_im`;
-  `cal.json` records the floor and its source. It is derived from the data and has no key.
+  105,801 with a 0.04 floor). The cause is the gate's unit: `w_im` is sized from the
+  residual of a median over a precursor's fragments, and the gate tests each fragment
+  centroid, which scatters over its ion's mobility peak. Since 2026-12 the fitted width is
+  widened by that scatter in quadrature, `hypot(w_im, 0.021)`, and capped at the run's
+  first-pass `w_im` (`rt_im_train::fragment_width_w_im`; about 0.023 at an alignment width
+  of 0.009); `cal.json` records the rule, the fitted width and its source. It has no key.
+  The 0.021 rests on first-pass arms (a window of `apex_im +/- 0.020` lost nothing and
+  `+/- 0.012` lost 1.4%, section 12; the raw band is flat from 0.012 to 0.020, section 6),
+  not on a second-pass measurement. Through 0.16.0 the floor was the first-pass `w_im`
+  itself, measured at 0.033-0.034 (section 11); the decoy-corrected sizing and the 1.3
+  multiplier (section 4) have since taken first-pass windows to 0.05-0.07 on low-input
+  runs, where that floor left the second pass little 1/K0 specificity. **Open:** the
+  multi-run entrapment (G2) and arm T9 on the new rule; a second-pass binary from before
+  the change is the control, because there is no key.
 - **Quantification trace pad.** Extract and retrace record traces `(fixed integration
   half-width + baseline flanks) x cycle time` beyond the narrow second-pass RT window (IM's
   held-out p99 of the consensus residual: +/-7.6-8.8 s, against about +/-15 s that a 4-scan
@@ -707,11 +738,11 @@ The recipe is `configs/examples/diapasef.json`. It derives from
 | `convert` | `tdf_mz_valley 0.5`, `tdf_im_valley 0.5` | valley splits of the native centroids (section 2) |
 | `predict_frag` | `predictor peptdeep`, `peptdeep_model generic`, `peptdeep_instrument timsTOF`, `peptdeep_nce 35`, `top_n_fragments 12`; `im_predictor im2deep`; every interpreter `auto` | AlphaPeptDeep at timsTOF settings (no `charge2_from_precursor_charge` change: it predicts charge-2 fragments), IM2Deep 1/K0 |
 | `search_seed` | `count_fragments_once true` | one count per predicted fragment and spectrum (section 4) |
-| `rt_im_train` | `rt_window_multiplier 1.0` | see below |
+| `rt_im_train` | `rt_window_multiplier 1.0`, `anchor_x_filter true` | see below; the x-domain filter is a precondition of the bootstrap search that `multihead_anchors = auto` chooses on 1/K0 data (section 7) |
 | `extract` | `im_gate fragments`, `retain_top_peaks 5`; `gate_min_score 0.6` and `apex_rt_prior_s 120` as in the FASTA example | the 1/K0 gate (section 5) and the sidecar peaks the re-pick chooses among |
 | `features` | `set extended`, `im_features on` | the ion-mobility family (section 5) |
 | `retrace` | `enabled true`, `repick true` | section 6 |
-| `rescore` | `nn_torch`, `strict true` | |
+| `rescore` | `nn_torch`, `strict true`, `shadow_im_tolerance 0.03` | the shadow demotion's 1/K0 term at twice the retrace band half-width (section 5); not yet measured (arm T6) |
 | `mbr` | `strategy second_pass` | the default of `run-experiment`, written out; supported on 4D since section 7 |
 | `quant` | none: the defaults since 2026-11-07 (profile-centred window, `pattern_fit`, `stable_set`, `baseline_subtract = "auto"`, which subtracts the experiment background on diaPASEF) | ProteoBench diaPASEF species-weighted \|eps\| 0.204 -> 0.182 against the previous recipe (docs/12, "Default quantification recipe"). The previous recipe was `fixed_scan_halfwidth 4`, `interference_envelope true`, `baseline_subtract true`, `fragment_selection cross_run`, `baseline_source experiment` (section 8); set those keys to keep it, which also keeps the apex window |
 
@@ -901,7 +932,7 @@ are stripped peptides at the experiment-wide `peptide_q_value` 1%.
 | IM branch binary and configuration, no MBR | 94,099 | 0.131 / 0.178 / 0.084 | -1.84 | 100,392 | 27.6 s | 1:15 / 172 GB |
 
 Global is the median |log2 ratio error|, eq the mean of the per-species medians, CV the median
-per-condition CV. The IM branch arm reproduces its own thestral result (92,540 ions, 100,790
+per-condition CV. The IM branch arm reproduces its own server G result (92,540 ions, 100,790
 peptides) on these raw files with this library, so the remaining gap is in the engine path: its
 per-run RT refit with a 1/K0 recentre (arm T1, sections 7 and 14). The wide RT windows without a multi-head
 calibration are also why that arm needed 120-136 GB per run in extract. The second pass added
@@ -1253,14 +1284,26 @@ diaPASEF set, G4 ProteoBench HYE at `min_obs` 3, G5 wall time and process-tree p
 | T3b | T3 with retrace and the re-pick on |
 | T4 | `gate_min_score` 0, 0.3, 0.45, 0.6 under `window_mean` with the 1/K0 gate on |
 | T5 | `apex_count_window` 5 against 3 |
-| T6 | shadow demotion off, on, and on with `rescore.shadow_im_tolerance` |
+| T6 | shadow demotion off, on, and on with `rescore.shadow_im_tolerance`; the recipe sets 0.03 since 2026-12 without this arm, so it now also decides whether the recipe keeps it |
 | T7 | decoy 1/K0: copied against predicted, entrapment |
 | T8 | second-pass 1/K0: consensus against calibrated library 1/K0 |
-| T9 | second-pass 1/K0 floor: first-pass `w_im` against a fixed 0.04 |
+| T9 | second-pass 1/K0 floor: the fragment-width rule `hypot(w_im, 0.021)` capped at the first-pass `w_im` (the behaviour since 2026-12) against the first-pass `w_im` itself and a fixed 0.04, with G2 |
 | T10 | retrace MS1: `retrace.ms1` on and off, `ms1_scan_halfwidth` 0 against 1, `prec_tol_ppm` 3 against a TIMS value |
 | T11 | `rt_window_multiplier` 1.0 against 1.5 on main |
-| T12 | `im_gate` and `im_features` paired on and off, with entrapment and HYE seeds |
+| T12 | `im_gate` and `im_features` paired on and off, with entrapment and HYE seeds. Until it is measured the defaults stay off, and a search of diaPASEF input with `im_gate`, `im_features` or `retrace.enabled` off logs a warning that names the keys and the recipe |
 | T13 | the valley fractions (m/z 0.5 to 0.7) and count-once as one package on HYE, three seeds |
+
+**Corrections awaiting measurement (2026-12).** One change corrected defects found by
+reading the code, none of them promoted from a count, and all of them change what a
+retraced diaPASEF search computes: the retrace patch of `apex_im_mad`, `ms1_apex_im` and
+`ms1_isom1`, the recovered fragment rows and the raw `frag_obs_mz` (section 6); the
+admitted-peak rule of `apex_im` (section 5); the robust 1/K0 map (docs/08 section 7); the
+top-K peak enumeration, which no longer returns a flat step on a flank of the count profile
+as a peak (docs/09 section 7), so the five sidecar peaks the re-pick chooses among are
+five peaks; the slot 1/K0 bounds, which read the slot's last scan instead of the one after
+it; and the second-pass floor (section 7). They are measured together under G1 to G5
+before the next release: three seeds on E. coli with entrapment, ProteoBench HYE, and a
+low-input set. The recovered rows also add raw summation to retrace (G5).
 
 Each TIMS-only key moves to `auto` (or, for the valley fractions, to a TIMS default) only in
 its own change, with entrapment and a second acquisition. The entrapment FASTA is made with
@@ -1291,7 +1334,7 @@ IM branch's E. coli diaPASEF library, 0.574592 for the recipe's), so it is compu
 
 ## 16. Memory and speed
 
-Measured on hippogriff (128 cores, 755 GB) on the six ProteoBench HYE diaPASEF runs (60 min
+Measured on server B (128 cores, 755 GB) on the six ProteoBench HYE diaPASEF runs (60 min
 gradient, timsTOF SCP) at 120 threads, NN seed 0, with `MUMDIA_CACHE_DIR=off`, so both DeepLC
 calibrations of the first run start cold. Peaks are GNU `time` maximum RSS of the engine
 process unless named otherwise.
@@ -1625,7 +1668,7 @@ A pool with fewer decoys than `rescore.min_train_decoys` (100 at least) is not c
 smoke fixture, one decoy in 316 PSMs put the cut at that decoy, kept 96 targets and raised the
 q floor (decoys + 1) / targets to 1.04%, so nothing passed 1%.
 
-End to end, the prefilter at 0.35 against none (hippogriff, one NN seed per arm unless
+End to end, the prefilter at 0.35 against none (server B, one NN seed per arm unless
 stated): six 5-min HYE diaPASEF runs 39,214 and 38,965 against 39,297 and 39,030 peptides at 1%
 (two seeds) in 40:02 and 39:15 against 42:08 and 46:08; 22 HeLa runs (`run`, second-pass MBR,
 64 threads) 24,588 against 24,673 peptides in 15:36 against 21:04 at a peak of 18.6 against

@@ -12,7 +12,7 @@
 //! order. Every value is finite; degenerate cases return 0.0.
 use super::entropy::spectral_entropy_similarity_sqrt;
 use super::Evidence;
-use crate::stats::{cosine, pearson};
+use crate::stats::{cmp_desc_nan_last_f64, cosine, fin, pearson};
 
 const KS: [usize; 3] = [1, 2, 3];
 
@@ -55,15 +55,6 @@ pub const NAMES: &[&str] = &[
 
 const PER_K: usize = 11;
 
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
-
 /// Index of the scan of `axis` nearest `rt` (first on a tie).
 fn nearest(axis: &[f64], rt: f64) -> usize {
     let mut best = 0;
@@ -88,7 +79,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     // Fragments by descending predicted intensity (stable on ties), so "top 3" is the
     // library's three most intense.
     let mut order: Vec<usize> = (0..n_f).collect();
-    order.sort_by(|&a, &b| e.pred[b].total_cmp(&e.pred[a]));
+    order.sort_by(|&a, &b| cmp_desc_nan_last_f64(e.pred[a], e.pred[b]));
     let pred: Vec<f64> = order.iter().map(|&f| e.pred[f].max(0.0)).collect();
     let psum: f64 = pred.iter().sum();
     let pred_sqrt: Vec<f64> = pred.iter().map(|x| x.sqrt()).collect();

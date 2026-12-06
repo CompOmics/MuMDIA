@@ -269,6 +269,12 @@ impl<W: Write + Send> ColumnEncoder<W> {
             ));
         }
         let max_rows = props.max_row_group_row_count();
+        // A cap of no rows holds no row, so no batch could ever be written under it.
+        if max_rows == Some(0) {
+            return Err(anyhow!(
+                "ColumnEncoder: a row-group cap of 0 rows cannot hold a row"
+            ));
+        }
         // `try_new` adds the ARROW:schema metadata to the properties the file writer is
         // built with, which is the one part of the serial writer this could get wrong.
         let (file, factory) =
@@ -317,7 +323,27 @@ impl<W: Write + Send> ColumnEncoder<W> {
 
     /// Encode `batch`, splitting it at the row-group cap exactly where
     /// `ArrowWriter::write` splits it.
+    ///
+    /// The split is a loop: it used to be a call of this function on the first part and
+    /// another on the rest, so a batch of many row groups went that many calls deep.
     pub(crate) fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        let mut rest = batch.clone();
+        loop {
+            let buffered = self.in_progress.as_ref().map_or(0, |rg| rg.rows);
+            match self.max_rows {
+                Some(max) if buffered + rest.num_rows() > max => {
+                    // `buffered < max`: a full group is closed by the write that filled it.
+                    let to_write = max - buffered;
+                    self.write_part(&rest.slice(0, to_write))?;
+                    rest = rest.slice(to_write, rest.num_rows() - to_write);
+                }
+                _ => return self.write_part(&rest),
+            }
+        }
+    }
+
+    /// Encode a batch that fits the row group in progress (or opens one).
+    fn write_part(&mut self, batch: &RecordBatch) -> Result<()> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
@@ -342,14 +368,6 @@ impl<W: Write + Send> ColumnEncoder<W> {
                 rows: 0,
                 batches: Vec::new(),
             });
-        }
-        let buffered = self.in_progress.as_ref().map_or(0, |rg| rg.rows);
-        if let Some(max) = self.max_rows {
-            if buffered + batch.num_rows() > max {
-                let to_write = max - buffered;
-                self.write(&batch.slice(0, to_write))?;
-                return self.write(&batch.slice(to_write, batch.num_rows() - to_write));
-            }
         }
         let rg = self.in_progress.as_mut().expect("row group opened above");
         rg.rows += batch.num_rows();
@@ -840,6 +858,37 @@ mod tests {
         let got =
             outer.install(|| in_flight(&batches, props(), Some(CodecPool::new(4).unwrap()), 4));
         assert!(got == want);
+    }
+
+    /// A batch that spans many row groups is split in a loop. The split used to call `write`
+    /// once per group, each call inside the previous one, so this batch went 20,000 calls
+    /// deep on a test thread's stack.
+    #[test]
+    fn a_batch_of_many_row_groups_is_split_without_recursion() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(0..20_000));
+        let b = RecordBatch::try_new(schema, vec![ids]).unwrap();
+        let props = || {
+            WriterProperties::builder()
+                .set_max_row_group_row_count(Some(1))
+                .build()
+        };
+        let got = in_flight(std::slice::from_ref(&b), props(), None, 1);
+        assert!(got == serial(std::slice::from_ref(&b), props()));
+    }
+
+    /// A cap of no rows is refused, by the properties or by the encoder: under it the split
+    /// wrote nothing and called itself with the same batch for ever.
+    #[test]
+    fn a_cap_of_no_rows_is_refused() {
+        let refused = std::panic::catch_unwind(|| {
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(0))
+                .build();
+            let b = batch(0, 10);
+            ColumnEncoder::try_new(Vec::new(), b.schema(), props, None).is_err()
+        });
+        assert!(refused.unwrap_or(true));
     }
 
     /// The encoder refuses the row-group splits it does not reproduce rather than writing a

@@ -847,8 +847,10 @@ bounds (`elution_lo`..`elution_hi`). The tolerances are the run's learned decisi
 (`cal.json`, `q1_calibration.fragment_decision.tolerances`: `offset_steps`, `corr2d_min`):
 `run`, `run-experiment` and their second passes hand over the ones extract decided with, and a
 standalone `mumdia features` reads them with `--q1-cal`; without them the stage is an error.
-A row whose lists do not have one entry per chromatogram fragment row reads 0, and the stage
-logs how many did (none on the K562 runs). Eight more scores were screened and are not computed
+A row whose lists do not have one entry per chromatogram fragment row reads as no decision (0,
+and the two offsets at their cap of 6, the value a row without a present fragment has: an offset
+of 0 is a fragment exactly where it is expected), and the stage logs how many did (none on the
+K562 runs). Eight more scores were screened and are not computed
 (the cosine within the consistent fragments, their log intensity, whether the most intense
 predicted fragment is consistent, and the same similarity scores over the fragments that
 belong): in the screen below they added nothing. Nothing reads a label,
@@ -905,7 +907,7 @@ identical window.
 `features.bound_from_confident` and `features.bound_confident_pct` were removed in
 0.15.0. They learned one pair of left and right half-widths from the confident seed
 anchors and applied it to every candidate. It was off by default from 2026-10-04 after
-this measurement (2026-10-03, doxy, 5 NN seeds per arm, benchmark config): per-candidate
+this measurement (2026-10-03, server A, 5 NN seeds per arm, benchmark config): per-candidate
 bounds gave Astral REP1 on the HYE library +2.20% peptides at 1% (Welch t +15.7) and the
 Orbitrap AIF entrapment run +0.17% (t +0.9) at an unchanged entrapment FDP (0.989% ->
 1.000%, 2 SE 0.039); the share of IDs whose above-half-maximum peak extends past the

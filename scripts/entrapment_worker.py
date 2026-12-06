@@ -29,6 +29,8 @@ import pyarrow.parquet as pq
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.model_selection import GroupKFold
 
+from _lib_io import atomic_output
+
 
 def _new_model():
     # Classifier is env-switchable so the GBM-vs-NN comparison needs no code edit:
@@ -73,7 +75,15 @@ def main():
     meta = ["row_id", "candidate_id", "base_peptide_id", "is_entrapment", "is_decoy"]
     feat_cols = [c for c in t.columns if c not in meta]
 
-    X = np.nan_to_num(t[feat_cols].to_numpy(dtype=np.float64), posinf=0.0, neginf=0.0)
+    X = t[feat_cols].to_numpy(dtype=np.float64)
+    # The engine refuses a non-finite feature before it writes a handoff, so one here is a
+    # corrupt table; scoring it as 0 would hide that.
+    bad = ~np.isfinite(X)
+    if bad.any():
+        cols = [c for c, b in zip(feat_cols, bad.any(axis=0)) if b]
+        raise SystemExit(
+            f"entrapment_worker: {int(bad.sum())} non-finite feature value(s) in "
+            f"{len(cols)} column(s), e.g. {', '.join(cols[:5])}")
     cid = t["candidate_id"].to_numpy()
     # Unique flat row id for collision-free score readback (candidate_id repeats
     # across competed runs). Fall back to positional index if absent.
@@ -133,7 +143,8 @@ def main():
         "candidate_id": pa.array(cid.astype("uint32")),
         "score": pa.array(scores.astype(np.float64)),
     })
-    pq.write_table(out, outp)
+    with atomic_output(outp) as tmp:
+        pq.write_table(out, tmp, compression="snappy")
     print(
         f"entrapment_worker: {len(cid)} PSMs scored, "
         f"{int(is_ent.sum())} entrapment negatives, {int((train & (y == 1)).sum())} real positives, k={k}"

@@ -200,6 +200,18 @@ fn craft_windows() -> String {
 }
 
 fn run_extract(prec: &str, frag: &str, ms2: &str, win: &str, tag: &str) -> (String, String) {
+    run_extract_on(prec, frag, ms2, win, tag, None)
+}
+
+/// [`run_extract`], optionally on a library the caller loaded (`SharedLibrary`).
+fn run_extract_on(
+    prec: &str,
+    frag: &str,
+    ms2: &str,
+    win: &str,
+    tag: &str,
+    library: Option<(&str, &str)>,
+) -> (String, String) {
     let mut cfg = Config::default();
     // The per-scan apex these crafted runs are written against. The default `"auto"` is 5
     // for spectra without an instrument record, and a centred rolling sum over this
@@ -207,11 +219,14 @@ fn run_extract(prec: &str, frag: &str, ms2: &str, win: &str, tag: &str) -> (Stri
     cfg.extract.apex_count_window = 1;
     let psms = tmp(&format!("psms_{tag}.parquet"));
     let chrom = tmp(&format!("chrom_{tag}.parquet"));
+    let shared =
+        library.map(|(p, f)| stages::extract::SharedLibrary::load(p, f, &cfg.extract).unwrap());
     stages::extract::run(stages::extract::ExtractParams {
         precursor_span: None,
         fragment_offset: None,
         rt_windows: None,
         retrace_skeleton: None,
+        library: shared.as_ref(),
         trace_pad: None,
         chrom_im: false,
         sibling_bands: 1,
@@ -230,6 +245,27 @@ fn run_extract(prec: &str, frag: &str, ms2: &str, win: &str, tag: &str) -> (Stri
     })
     .unwrap();
     (psms, chrom)
+}
+
+/// A library the orchestrator loaded once (`run-experiment`'s concurrent chains) gives the
+/// bytes of the extract's own load, and one loaded for other tables is not used.
+#[test]
+fn a_shared_library_leaves_the_extract_bytes_alone() {
+    let (prec, frag) = craft_library();
+    let ms2 = craft_ms2();
+    let win = craft_windows();
+    let h = |p: &str| mumdia_io::hash::blake3_file(p).unwrap();
+    let (psms, chrom) = run_extract(&prec, &frag, &ms2, &win, "own");
+    let (psms_s, chrom_s) = run_extract_on(&prec, &frag, &ms2, &win, "lent", Some((&prec, &frag)));
+    assert_eq!(h(&psms), h(&psms_s));
+    assert_eq!(h(&chrom), h(&chrom_s));
+    // The same tables under another path: loaded for a different library, so ignored.
+    let other = tmp("shared_other_prec.parquet");
+    std::fs::copy(&prec, &other).unwrap();
+    let (psms_o, chrom_o) =
+        run_extract_on(&prec, &frag, &ms2, &win, "other", Some((&other, &frag)));
+    assert_eq!(h(&psms), h(&psms_o));
+    assert_eq!(h(&chrom), h(&chrom_o));
 }
 
 #[test]
@@ -413,6 +449,7 @@ fn windows_in_flight_leave_the_extract_bytes_alone() {
             fragment_offset: None,
             rt_windows: None,
             retrace_skeleton: None,
+            library: None,
             trace_pad: None,
             chrom_im: false,
             sibling_bands: 1,
@@ -596,6 +633,7 @@ fn search_stages_return_the_hashes_of_the_files_they_wrote() {
         sibling_bands: 1,
         rt_windows: None,
         retrace_skeleton: None,
+        library: None,
         trace_pad: None,
         chrom_im: false,
         scans: None,
@@ -761,6 +799,7 @@ fn chromatograms_v2_leave_every_downstream_table_byte_identical() {
             fragment_offset: None,
             rt_windows: None,
             retrace_skeleton: None,
+            library: None,
             trace_pad: None,
             chrom_im: false,
             sibling_bands: 1,
@@ -1150,6 +1189,7 @@ fn extract_from_a_shared_scan_buffer_is_byte_identical_and_read_only() {
             fragment_offset: None,
             rt_windows: None,
             retrace_skeleton: None,
+            library: None,
             trace_pad: None,
             chrom_im: false,
             sibling_bands: 1,
@@ -1241,6 +1281,7 @@ fn extract_from_a_shared_scan_buffer_is_byte_identical_and_read_only() {
         fragment_offset: None,
         rt_windows: None,
         retrace_skeleton: None,
+        library: None,
         trace_pad: None,
         chrom_im: false,
         sibling_bands: 1,
@@ -1274,6 +1315,7 @@ fn extract_from_a_shared_scan_buffer_is_byte_identical_and_read_only() {
         fragment_offset: None,
         rt_windows: None,
         retrace_skeleton: None,
+        library: None,
         trace_pad: None,
         chrom_im: false,
         sibling_bands: 1,
@@ -1322,6 +1364,7 @@ fn extract_does_not_believe_an_empty_lent_ms1_over_a_named_one() {
             fragment_offset: None,
             rt_windows: None,
             retrace_skeleton: None,
+            library: None,
             trace_pad: None,
             chrom_im: false,
             sibling_bands: 1,
@@ -1930,6 +1973,7 @@ fn extract_im(
         rt_windows: None,
         chrom_im,
         retrace_skeleton: None,
+        library: None,
         trace_pad: None,
         sibling_bands: 1,
         scans: None,
@@ -2034,6 +2078,7 @@ fn the_support_gate_judges_the_top_k_peaks_and_moves_the_apex_to_the_one_that_pa
             fragment_offset: None,
             rt_windows: None,
             retrace_skeleton: None,
+            library: None,
             trace_pad: None,
             chrom_im: false,
             sibling_bands: 1,
@@ -2693,6 +2738,7 @@ fn the_seed_hands_back_its_decode_and_extract_over_it_is_byte_identical() {
             fragment_offset: None,
             rt_windows: None,
             retrace_skeleton: None,
+            library: None,
             trace_pad: None,
             chrom_im: false,
             sibling_bands: 1,
@@ -2756,6 +2802,7 @@ fn the_seed_hands_back_its_decode_and_extract_over_it_is_byte_identical() {
         fragment_offset: None,
         rt_windows: None,
         retrace_skeleton: None,
+        library: None,
         trace_pad: None,
         chrom_im: false,
         sibling_bands: 1,
@@ -2980,6 +3027,7 @@ fn extract_takes_the_handed_rt_windows_only_when_they_are_its_own() {
             fragment_offset: None,
             rt_windows,
             retrace_skeleton: None,
+            library: None,
             trace_pad: None,
             chrom_im: false,
             sibling_bands: 1,
@@ -3132,6 +3180,7 @@ fn the_chain_without_retrace_is_byte_identical_and_refuses_retrace_on_3d_input()
             seed: &seed,
             out_dir: &dir,
             lent_ms2: None,
+            library: None,
             manifest: None,
             retrace: allow,
             extras: Default::default(),
@@ -3228,6 +3277,7 @@ fn a_trace_pad_widens_the_traces_and_nothing_the_scores_read() {
             fragment_offset: None,
             rt_windows: None,
             retrace_skeleton: None,
+            library: None,
             trace_pad: pad,
             chrom_im: false,
             sibling_bands: 1,
@@ -3319,6 +3369,7 @@ fn a_trace_pad_widens_the_traces_and_nothing_the_scores_read() {
         fragment_offset: None,
         rt_windows: None,
         retrace_skeleton: None,
+        library: None,
         trace_pad: Some(stages::extract::TracePad {
             scans: 1,
             seconds: 0.0,

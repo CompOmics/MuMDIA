@@ -466,7 +466,8 @@ MS1, 43.4M MS2 peaks in total):
 At `--top-peaks-ms2 300` on that run, 9.3M of the 43.4M peaks survive: 78.6% of
 all MS2 peaks are discarded and 85.5% of spectra are truncated, since even the
 p25 spectrum exceeds the cap. On the chimeric AIF benchmark run where 300 was
-originally chosen, only 47.8% of spectra reach the cap. The same value therefore
+originally chosen, only 4.7% of spectra exceed the cap (p25 15, p50 44, p75 135 peaks;
+`mumdia peak-census`, 2026-12-06; an earlier 47.8% was not reproducible). The same value therefore
 behaves very differently on the two acquisitions.
 
 End-to-end effect on the 50-window run, with only this flag changed, so both
@@ -608,7 +609,7 @@ vendor file was involved.
 |---|---|---|
 | mzML | none | supported |
 | Bruker timsTOF `.d` (dir) with diaPASEF frames | none: native reader (timsrust), ion mobility kept | supported; the 1/K0 calibration, gate, features and retrace are opt-in (`configs/examples/diapasef.json`, docs/35_diapasef.md) |
-| Thermo `.raw` (file) | ThermoRawFileParser, or msconvert; or none under `convert.thermo_native` in a build with the `thermo` feature (opt-in, below) | **exercised end to end** (doxy, 2026-09-06: a 3.7 GB Astral `.raw` through `mumdia convert --mzml x.raw`, ThermoRawFileParser 2.0.0 found by `auto`, 6:40 and 4.4 GB for the converter, 3.4 GB mzML renamed into place beside the input, reused by the next run in 1.3 s; `peak-census` on the same `.raw` likewise) |
+| Thermo `.raw` (file) | ThermoRawFileParser, or msconvert; or none under `convert.thermo_native` in a build with the `thermo` feature (opt-in, below) | **exercised end to end** (server A, 2026-09-06: a 3.7 GB Astral `.raw` through `mumdia convert --mzml x.raw`, ThermoRawFileParser 2.0.0 found by `auto`, 6:40 and 4.4 GB for the converter, 3.4 GB mzML renamed into place beside the input, reused by the next run in 1.3 s; `peak-census` on the same `.raw` likewise) |
 | Bruker `.d` (dir), any other | msconvert | wired, unverified; **ion mobility is discarded** |
 | SCIEX `.wiff` / `.wiff2` | msconvert | wired, unverified; a `.wiff` needs its `.wiff.scan` companion beside it, and the engine names that file when msconvert fails without it. ZT Scan DIA (scanning quadrupole): see "SCIEX ZT Scan DIA" below; an mzML from the SCIEX MS Data Converter needs `convert.isolation_half_width` |
 | Agilent `.d` (dir) | msconvert | wired, unverified |
@@ -943,7 +944,7 @@ a stale `.partial.mzML` is removed at the next attempt. The marker sits in the s
 because both converters treat the extension as theirs: ThermoRawFileParser appends
 `.mzML` to an output path that lacks it, so the earlier `<name>.mzML.partial` came
 back as `<name>.mzML.partial.mzML` and a 6:48 conversion of a 3.7 GB Astral run was
-discarded as "exited successfully but wrote no file" (doxy, 2026-09-06).
+discarded as "exited successfully but wrote no file" (server A, 2026-09-06).
 
 The converted mzML is read by nothing once `convert` has written the run's spectra
 (`<run>/spectra/`), and on a six-run Astral experiment the six mzML (20.6 GB) were larger

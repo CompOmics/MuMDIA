@@ -34,10 +34,16 @@ import time
 # different checkout of the worker should be used.
 sys.path.insert(0, os.environ.get("MUMDIA_SCRIPTS", os.path.dirname(os.path.abspath(__file__))))
 
-import numpy as np
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.parquet as pq
+# `deeplc` before numpy/pyarrow in the two modes that run it: DeepLC is torch-backed, and on
+# Windows the other order aborts torch's DLL initialisation (see deeplc_worker.py). `uniq`
+# and `merge` run without DeepLC and must not need it.
+if len(sys.argv) > 1 and sys.argv[1] in ("fit", "predict"):
+    import deeplc  # noqa: F401
+
+import numpy as np  # noqa: E402
+import pyarrow as pa  # noqa: E402
+import pyarrow.compute as pc  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
 
 # The worker's sequence rules, from the module it shares with the recipe: `uniq` runs
 # without DeepLC, and importing the worker imports it.
@@ -81,7 +87,7 @@ def _fit(a, W, model):
 def fit(a):
     import pickle
 
-    import deeplc_finetune as W  # imports deeplc before numpy/torch, as the worker must
+    import deeplc_finetune as W  # deeplc itself was imported first, at module scope
     import torch
 
     torch.set_num_threads(max(1, a.threads))
@@ -99,7 +105,7 @@ def fit(a):
 def predict(a):
     import pickle
 
-    import deeplc_finetune as W  # imports deeplc before numpy/torch, as the worker must
+    import deeplc_finetune as W  # deeplc itself was imported first, at module scope
     import deeplc
     import torch
 
@@ -139,7 +145,7 @@ def predict(a):
         out = guarded.astype(np.float32)
     with open(a.out + ".range.json", "w", encoding="utf-8") as fh:
         json.dump(record, fh, indent=2)
-    pq.write_table(pa.table({"seq": pa.array(seqs, pa.string()), "irt": pa.array(out, pa.float32())}),
+    pq.write_table(pa.table({"seq": pa.array(seqs, pa.large_string()), "irt": pa.array(out, pa.float32())}),
                    a.out, compression="snappy")
     print(f"wrote {len(seqs)} predictions -> {a.out} in {time.time() - t0:.0f}s", flush=True)
 
@@ -175,6 +181,11 @@ def merge(lib, out, preds):
         if w is None:
             w = pq.ParquetWriter(out, rt.schema, compression="snappy")
         w.write_table(rt)
+    if w is None:
+        # No row groups: an empty library still gets a table of the schema it would have had.
+        s = pf.schema_arrow
+        s = s.set(s.get_field_index("predicted_irt"), pa.field("predicted_irt", pa.float32()))
+        w = pq.ParquetWriter(out, s, compression="snappy")
     w.close()
     # The same fields deeplc_finetune.py writes, so `sidecar::warn_on_retained_imported`
     # and a reader of either file see one layout: rows whose sequence was never predicted

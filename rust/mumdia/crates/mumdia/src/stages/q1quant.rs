@@ -255,6 +255,13 @@ pub fn load_fragment_mz(
     Ok(out)
 }
 
+/// Half the spacing of the f32 values at `rt`: the most the chromatogram's f32 axis is off
+/// the scan's own f64 retention time (seconds).
+fn f32_half_ulp(rt: f32) -> f64 {
+    let a = rt.abs();
+    0.5 * (a.next_up() - a) as f64
+}
+
 /// The MS2 spectra of a sweep as the collapse reads them: by retention time (then scan
 /// index), each with its cycle and its window as read.
 pub struct SweepScans {
@@ -264,8 +271,8 @@ pub struct SweepScans {
     lower: Vec<f64>,
     upper: Vec<f64>,
     /// A sample is a scan's when it lies within this of the scan's retention time: 0.45 of
-    /// the median spacing of consecutive scans (half a step, less the f32 rounding of the
-    /// chromatogram axis).
+    /// the median spacing of consecutive scans (just under half a step), to which
+    /// [`SweepScans::nearest`] adds the f32 rounding of the chromatogram axis at the point.
     tol: f64,
 }
 
@@ -357,17 +364,27 @@ impl SweepScans {
         self.rt.is_empty()
     }
 
-    /// The cycle and the window target of the scan an axis point at `rt` was sampled from:
-    /// the nearest scan (ties to the earlier) whose window as read covers the precursor m/z
-    /// `pm`, within the sweep's matching tolerance (0.45 of the median scan spacing). `None`
-    /// when there is none.
-    pub fn locate(&self, rt: f32, pm: f64) -> Option<(u32, f64)> {
+    /// The scan nearest the axis point `rt` (ties to the earlier) among those `keep` accepts,
+    /// within the sweep's matching tolerance widened by the rounding of the f32 axis
+    /// ([`f32_half_ulp`]): past 4,096 s the rounding alone is 0.24 ms and past 8,192 s
+    /// 0.49 ms, more than the tolerance of a sweep stepping under 1.1 ms, and a point would
+    /// find no scan. `None` when there is none, and when a second accepted scan that
+    /// `distinct` from the nearest lies within the rounding too: the point may be either
+    /// one's, and no answer is better than the wrong step.
+    fn nearest(
+        &self,
+        rt: f32,
+        keep: impl Fn(usize) -> bool,
+        distinct: impl Fn(usize, usize) -> bool,
+    ) -> Option<usize> {
         let x = rt as f64;
-        let j = self.rt.partition_point(|&r| r < x - self.tol);
+        let h = f32_half_ulp(rt);
+        let tol = self.tol + h;
+        let j = self.rt.partition_point(|&r| r < x - tol);
         let mut best: Option<(f64, usize)> = None;
         let mut k = j;
-        while k < self.rt.len() && self.rt[k] <= x + self.tol {
-            if self.lower[k] <= pm && pm <= self.upper[k] {
+        while k < self.rt.len() && self.rt[k] <= x + tol {
+            if keep(k) {
                 let d = (self.rt[k] - x).abs();
                 if best.is_none_or(|(bd, _)| d < bd) {
                     best = Some((d, k));
@@ -375,24 +392,31 @@ impl SweepScans {
             }
             k += 1;
         }
-        best.map(|(_, k)| (self.cycle[k], self.target[k]))
+        let (_, b) = best?;
+        let ambiguous =
+            (j..k).any(|i| i != b && keep(i) && (self.rt[i] - x).abs() <= h && distinct(i, b));
+        (!ambiguous).then_some(b)
+    }
+
+    /// The cycle and the window target of the scan an axis point at `rt` was sampled from:
+    /// the nearest scan (ties to the earlier) whose window as read covers the precursor m/z
+    /// `pm`, within the sweep's matching tolerance (0.45 of the median scan spacing, plus the
+    /// rounding of the f32 axis). `None` when there is none, or when the rounding cannot
+    /// tell two covering scans apart.
+    pub fn locate(&self, rt: f32, pm: f64) -> Option<(u32, f64)> {
+        let covers = |k: usize| self.lower[k] <= pm && pm <= self.upper[k];
+        let differ =
+            |a: usize, b: usize| (self.cycle[a], self.target[a]) != (self.cycle[b], self.target[b]);
+        self.nearest(rt, covers, differ)
+            .map(|k| (self.cycle[k], self.target[k]))
     }
 
     /// The cycle of the scan nearest `rt` (ties to the earlier), whatever its window, within
-    /// the sweep's matching tolerance. `None` when there is none.
+    /// the sweep's matching tolerance. `None` when there is none, or when the rounding of the
+    /// axis cannot tell scans of two cycles apart.
     pub fn cycle_at(&self, rt: f32) -> Option<u32> {
-        let x = rt as f64;
-        let j = self.rt.partition_point(|&r| r < x - self.tol);
-        let mut best: Option<(f64, usize)> = None;
-        let mut k = j;
-        while k < self.rt.len() && self.rt[k] <= x + self.tol {
-            let d = (self.rt[k] - x).abs();
-            if best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, k));
-            }
-            k += 1;
-        }
-        best.map(|(_, k)| self.cycle[k])
+        self.nearest(rt, |_| true, |a, b| self.cycle[a] != self.cycle[b])
+            .map(|k| self.cycle[k])
     }
 
     /// [`SweepScans::locate`] for every point of `axis`, or `None` when a point is not
@@ -515,17 +539,72 @@ mod tests {
     /// A sweep of `cycles` cycles of 1 s whose steps are 1.345 ms and 0.7614 m/z apart, each
     /// window +-1.9 m/z around its target.
     fn sweep(cycles: u32, steps: u32) -> (SweepScans, Vec<(f64, u32, f64)>) {
+        sweep_at(100.0, 0.001345, cycles, steps)
+    }
+
+    /// [`sweep`] starting at `base` seconds with steps `dt` seconds apart.
+    fn sweep_at(base: f64, dt: f64, cycles: u32, steps: u32) -> (SweepScans, Vec<(f64, u32, f64)>) {
         let mut v = Vec::new();
         let mut meta = Vec::new();
         for c in 0..cycles {
             for s in 0..steps {
-                let rt = 100.0 + c as f64 + s as f64 * 0.001345;
+                let rt = base + c as f64 + s as f64 * dt;
                 let t = 500.0 + s as f64 * 0.7614;
                 v.push((rt, c, t, t - 1.9, t + 1.9));
                 meta.push((rt, c, t));
             }
         }
         (SweepScans::of(&v), meta)
+    }
+
+    /// Past 8,192 s an f32 axis point lies up to 0.49 ms from its scan, more than 0.45 of a
+    /// 1 ms step: the tolerance carries that rounding, so every point still finds its scan.
+    #[test]
+    fn locate_carries_the_f32_rounding_of_a_long_gradient() {
+        // Off the f32 grid (1/1024 s here), so the covering steps round by 0.42 to 0.49 ms.
+        let (sw, meta) = sweep_at(8200.0003, 0.001, 4, 20);
+        let pm = 500.0 + 7.3 * 0.7614;
+        let mut beyond = 0;
+        for &(rt, c, t) in &meta {
+            if (t - pm).abs() > 1.9 {
+                continue;
+            }
+            if (rt as f32 as f64 - rt).abs() > sw.tol {
+                beyond += 1;
+            }
+            assert_eq!(sw.locate(rt as f32, pm), Some((c, t)), "{rt}");
+            assert_eq!(sw.cycle_at(rt as f32), Some(c), "{rt}");
+        }
+        assert!(beyond > 0, "no point rounds past the scan tolerance");
+        assert_eq!(sw.locate(8200.5, pm), None);
+    }
+
+    /// Where the rounding exceeds half a step (0.8 ms steps past 8,192 s), a point two
+    /// covering scans could have written is no scan's: never the neighbouring step.
+    #[test]
+    fn locate_refuses_a_point_the_rounding_cannot_place() {
+        let (sw, meta) = sweep_at(8200.0, 0.0008, 4, 20);
+        let pm = 500.0 + 7.3 * 0.7614;
+        let (mut found, mut refused) = (0, 0);
+        for &(rt, c, t) in &meta {
+            if (t - pm).abs() > 1.9 {
+                continue;
+            }
+            match sw.locate(rt as f32, pm) {
+                Some(got) => {
+                    assert_eq!(got, (c, t), "{rt}");
+                    found += 1;
+                }
+                None => refused += 1,
+            }
+        }
+        assert!(found > 0 && refused > 0, "{found} found, {refused} refused");
+        assert_eq!(
+            f32_half_ulp(100.0),
+            0.5 * (100.0f32.next_up() - 100.0) as f64
+        );
+        assert!(f32_half_ulp(f32::NAN).is_nan());
+        assert_eq!(sw.locate(f32::NAN, pm), None);
     }
 
     #[test]

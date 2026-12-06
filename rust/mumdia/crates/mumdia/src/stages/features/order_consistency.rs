@@ -22,7 +22,7 @@
 //! Contract: `NAMES` and `values(&Evidence)` return the same number of items in
 //! the same order; every value is finite (NaN/Inf -> 0.0); the length is stable.
 use super::Evidence;
-use crate::stats::{cosine, pearson, pearson_vs, Centered};
+use crate::stats::{argmax_pos, cmp_desc_nan_last_f64, cosine, fin, pearson, pearson_vs, Centered};
 
 pub const NAMES: &[&str] = &[
     "rank_corr_vs_apex_mean",
@@ -37,14 +37,6 @@ pub const NAMES: &[&str] = &[
 
 const MIN_FRAGS: usize = 3;
 const MIN_SCANS: usize = 3;
-
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 /// Average (tie-corrected) ranks of `v`, ascending. Ties share the mean of the
 /// positions they span, so Spearman via `pearson` on ranks is exact.
@@ -110,17 +102,6 @@ fn kendall(a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
-/// Index of the maximum element (first on ties); None if all non-positive.
-fn argmax_pos(v: &[f64]) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    for (i, &x) in v.iter().enumerate() {
-        if x > 0.0 && best.is_none_or(|(_, b)| x > b) {
-            best = Some((i, x));
-        }
-    }
-    best.map(|(i, _)| i)
-}
-
 pub fn values(e: &Evidence) -> Vec<f64> {
     let n = NAMES.len();
     let nfrag = e.traces.len();
@@ -165,7 +146,13 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     // Reference vector: apex-scan column if it has >= MIN_FRAGS non-zeros, else
     // the max-total scan. `apex_idx` indexes the full peak axis; map to the
     // filtered column if it survived, otherwise fall back.
-    let apex_col: Vec<f64> = frag_ok.iter().map(|&i| e.traces[i][e.apex_idx]).collect();
+    // The bound comes first: `Evidence` has `pub` fields, and an `apex_idx` past the peak
+    // window indexed the traces before the check below could send it to the fallback.
+    let apex_col: Vec<f64> = if e.apex_idx < np {
+        frag_ok.iter().map(|&i| e.traces[i][e.apex_idx]).collect()
+    } else {
+        Vec::new()
+    };
     let apex_nz = apex_col.iter().filter(|&&x| x > 0.0).count();
     let refv: Vec<f64> = if e.apex_idx < np && apex_nz >= MIN_FRAGS {
         apex_col
@@ -183,7 +170,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     // ref top-2 order (indices of largest, second largest)
     let ref_top2: Option<(usize, usize)> = {
         let mut order: Vec<usize> = (0..refv.len()).collect();
-        order.sort_by(|&i, &j| refv[j].total_cmp(&refv[i]));
+        order.sort_by(|&i, &j| cmp_desc_nan_last_f64(refv[i], refv[j]));
         if order.len() >= 2 && refv[order[0]] > 0.0 && refv[order[1]] > 0.0 {
             Some((order[0], order[1]))
         } else {
@@ -408,7 +395,11 @@ mod tests {
         if cols.len() < MIN_SCANS {
             return vec![0.0; n];
         }
-        let apex_col: Vec<f64> = frag_ok.iter().map(|&i| e.traces[i][e.apex_idx]).collect();
+        let apex_col: Vec<f64> = if e.apex_idx < np {
+            frag_ok.iter().map(|&i| e.traces[i][e.apex_idx]).collect()
+        } else {
+            Vec::new()
+        };
         let apex_nz = apex_col.iter().filter(|&&x| x > 0.0).count();
         let refv: Vec<f64> = if e.apex_idx < np && apex_nz >= MIN_FRAGS {
             apex_col
@@ -424,7 +415,7 @@ mod tests {
         let ref_argmax = argmax_pos(&refv);
         let ref_top2: Option<(usize, usize)> = {
             let mut order: Vec<usize> = (0..refv.len()).collect();
-            order.sort_by(|&i, &j| refv[j].total_cmp(&refv[i]));
+            order.sort_by(|&i, &j| cmp_desc_nan_last_f64(refv[i], refv[j]));
             if order.len() >= 2 && refv[order[0]] > 0.0 && refv[order[1]] > 0.0 {
                 Some((order[0], order[1]))
             } else {
@@ -570,6 +561,25 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_apex_past_the_peak_window_falls_back_instead_of_panicking() {
+        // Three fragments over four scans; `apex_idx` 4 and far beyond are past the window.
+        // The reference is then the max-total scan, as for an apex scan with too few
+        // fragments, and the result is finite.
+        let traces = vec![
+            vec![1.0, 6.0, 3.0, 1.0],
+            vec![2.0, 4.0, 2.0, 0.5],
+            vec![0.5, 2.0, 1.0, 0.2],
+        ];
+        for apex in [4usize, 1_000_000] {
+            let e = ev(traces.clone(), apex);
+            let v = values(&e);
+            assert_eq!(v.len(), NAMES.len());
+            assert!(v.iter().all(|x| x.is_finite()), "{v:?}");
+            assert_eq!(v, old_values(&e));
         }
     }
 

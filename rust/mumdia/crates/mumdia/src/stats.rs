@@ -3,6 +3,47 @@
 //! similarity, spectral angle, median, intensity-weighted median and mean absolute
 //! deviation. One implementation, unit-tested.
 
+use std::cmp::Ordering;
+
+/// `x` when finite, else 0: the guard every feature family puts on a value it emits.
+#[inline]
+pub fn fin(x: f64) -> f64 {
+    if x.is_finite() {
+        x
+    } else {
+        0.0
+    }
+}
+
+/// The comparator of a descending sort (or of a `min_by` that picks the largest): exactly
+/// `b.total_cmp(&a)` for every pair without a NaN, so signed zeros and infinities keep the
+/// order they had, and a NaN after every number.
+///
+/// Under `total_cmp` a positive NaN is greater than `+inf`, so the plain descending
+/// comparator ranks a NaN score first: it wins a competition, takes rank 0 and is the first
+/// of a top-N. `fdr::rank_key` guards the q-value kernels the same way. Two NaNs compare
+/// equal, which leaves their order to the caller's tie-break.
+#[inline]
+pub fn cmp_desc_nan_last_f64(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => b.total_cmp(&a),
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+    }
+}
+
+/// [`cmp_desc_nan_last_f64`] for `f32`.
+#[inline]
+pub fn cmp_desc_nan_last_f32(a: f32, b: f32) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => b.total_cmp(&a),
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+    }
+}
+
 /// Population Pearson correlation; returns 0 on zero variance (documented guard).
 pub fn pearson(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
@@ -249,15 +290,16 @@ pub fn weighted_mean_abs_dev(pts: &[(f64, f64)], center: f64) -> Option<f64> {
 
 /// Weighted mean and population standard deviation of `(value, weight)` pairs:
 /// `sum(w * v) / sum(w)` and `sqrt(sum(w * (v - mean)^2) / sum(w))`. `None` when the
-/// weights sum to zero or less.
+/// weights sum to zero or less, or to a non-finite value (`sw <= 0.0` alone is false for a
+/// NaN, which then came back as `Some((NaN, NaN))`).
 pub fn weighted_mean_sd(pts: &[(f64, f64)]) -> Option<(f64, f64)> {
     let sw: f64 = pts.iter().map(|p| p.1).sum();
-    if sw <= 0.0 {
+    if !sw.is_finite() || sw <= 0.0 {
         return None;
     }
     let mean = pts.iter().map(|p| p.0 * p.1).sum::<f64>() / sw;
     let var = pts.iter().map(|p| p.1 * (p.0 - mean).powi(2)).sum::<f64>() / sw;
-    Some((mean, var.sqrt()))
+    Some((mean, var.max(0.0).sqrt()))
 }
 
 /// How [`loo_ref_corr`] forms the leave-one-out reference of member `f`: a profile built
@@ -309,6 +351,72 @@ pub fn loo_reference<T: AsRef<[f64]>>(traces: &[T], w: &[f64], f: usize, r: LooR
 /// families on elution traces.
 pub fn loo_ref_corr<T: AsRef<[f64]>>(traces: &[T], w: &[f64], f: usize, r: LooRef) -> f64 {
     pearson(traces[f].as_ref(), &loo_reference(traces, w, f, r))
+}
+
+/// Population standard deviation (denominator `n`); 0 below two values and wherever the
+/// variance is not positive (so NaN input gives 0).
+pub fn std_pop(v: &[f64]) -> f64 {
+    let n = v.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let m = v.iter().sum::<f64>() / n as f64;
+    let var = v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n as f64;
+    if var > 0.0 {
+        var.sqrt()
+    } else {
+        0.0
+    }
+}
+
+/// Sample standard deviation (denominator `n - 1`); 0 below two values. Unlike [`std_pop`]
+/// it has no variance guard, so NaN input gives NaN.
+pub fn std_sample(v: &[f64]) -> f64 {
+    if v.len() < 2 {
+        return 0.0;
+    }
+    let m = v.iter().sum::<f64>() / v.len() as f64;
+    (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (v.len() as f64 - 1.0)).sqrt()
+}
+
+/// Median absolute deviation of `v` around its median (unscaled); 0 when empty.
+pub fn mad(v: &[f64]) -> f64 {
+    let m = median_or(&mut v.to_vec(), 0.0);
+    let mut dev: Vec<f64> = v.iter().map(|x| (x - m).abs()).collect();
+    median_or(&mut dev, 0.0)
+}
+
+/// Index of the maximum element (first on ties, NaN never wins); 0 if empty.
+pub fn argmax(v: &[f64]) -> usize {
+    let mut best = 0usize;
+    let mut bv = f64::NEG_INFINITY;
+    for (i, &x) in v.iter().enumerate() {
+        if x > bv {
+            bv = x;
+            best = i;
+        }
+    }
+    best
+}
+
+/// Index of the maximum element (first on ties); `None` if empty or the maximum is not
+/// positive.
+pub fn argmax_pos(v: &[f64]) -> Option<usize> {
+    let mut best = 0usize;
+    let mut bv = f64::NEG_INFINITY;
+    let mut any = false;
+    for (i, &x) in v.iter().enumerate() {
+        if x > bv {
+            bv = x;
+            best = i;
+            any = true;
+        }
+    }
+    if any && bv > 0.0 {
+        Some(best)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -405,9 +513,48 @@ mod tests {
     }
 
     #[test]
+    fn the_descending_comparator_is_total_cmp_reversed_with_nan_last() {
+        let vals = [
+            f64::INFINITY,
+            3.5,
+            0.0,
+            -0.0,
+            -2.0,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+        ];
+        // Without a NaN it is the comparator it replaces, bit for bit of the ordering.
+        for &a in &vals {
+            for &b in &vals {
+                assert_eq!(cmp_desc_nan_last_f64(a, b), b.total_cmp(&a), "{a} {b}");
+                let (a, b) = (a as f32, b as f32);
+                assert_eq!(cmp_desc_nan_last_f32(a, b), b.total_cmp(&a), "{a} {b}");
+            }
+        }
+        // A NaN of either sign sorts after -inf, where `total_cmp` put +NaN first.
+        let mut v = [1.0, f64::NAN, f64::INFINITY, -f64::NAN, f64::NEG_INFINITY];
+        v.sort_by(|a, b| cmp_desc_nan_last_f64(*a, *b));
+        assert_eq!(&v[..3], &[f64::INFINITY, 1.0, f64::NEG_INFINITY]);
+        assert!(v[3].is_nan() && v[4].is_nan());
+        let mut w = [f32::NAN, 2.0, 7.0];
+        w.sort_by(|a, b| cmp_desc_nan_last_f32(*a, *b));
+        assert_eq!(&w[..2], &[7.0, 2.0]);
+        // The largest by `min_by`, as the competition picks its winner.
+        let best = [f64::NAN, 4.0, 9.0]
+            .into_iter()
+            .min_by(|a, b| cmp_desc_nan_last_f64(*a, *b));
+        assert_eq!(best, Some(9.0));
+        assert_eq!(fin(f64::NAN), 0.0);
+        assert_eq!(fin(f64::NEG_INFINITY), 0.0);
+        assert_eq!(fin(-1.5), -1.5);
+    }
+
+    #[test]
     fn weighted_mean_sd_weighs_each_point() {
         assert_eq!(weighted_mean_sd(&[]), None);
         assert_eq!(weighted_mean_sd(&[(1.0, 0.0)]), None);
+        assert_eq!(weighted_mean_sd(&[(1.0, f64::NAN), (2.0, 1.0)]), None);
+        assert_eq!(weighted_mean_sd(&[(1.0, f64::INFINITY)]), None);
         let (m, sd) = weighted_mean_sd(&[(0.9, 1.0), (1.0, 1.0)]).unwrap();
         assert!((m - 0.95).abs() < 1e-12 && (sd - 0.05).abs() < 1e-12);
         // Weight 3 at 1.0 against 1 at 0.0: mean 0.75, variance 3/16.
@@ -542,6 +689,27 @@ mod tests {
 
     /// The seven copies this replaced wrote the even case as `0.5 * (a + b)`, `(a + b) * 0.5`
     /// and `(a + b) / 2.0`: one sum scaled by a power of two, so the same bits.
+    /// The two standard deviations differ only in the denominator, and each call site keeps
+    /// the one it had.
+    #[test]
+    fn std_pop_and_std_sample_keep_their_denominators() {
+        let v = [1.0, 2.0, 3.0, 4.0];
+        assert_eq!(std_pop(&v), (5.0f64 / 4.0).sqrt());
+        assert_eq!(std_sample(&v), (5.0f64 / 3.0).sqrt());
+        assert_eq!((std_pop(&[7.0]), std_sample(&[7.0])), (0.0, 0.0));
+        assert_eq!(std_pop(&[f64::NAN, 1.0]), 0.0);
+        assert!(std_sample(&[f64::NAN, 1.0]).is_nan());
+        assert_eq!(mad(&[1.0, 2.0, 4.0, 9.0]), 1.5);
+        assert_eq!(mad(&[]), 0.0);
+        assert_eq!(
+            (fin(f64::NAN), fin(f64::INFINITY), fin(-2.0)),
+            (0.0, 0.0, -2.0)
+        );
+        assert_eq!((argmax(&[]), argmax(&[1.0, 3.0, 3.0, f64::NAN])), (0, 1));
+        assert_eq!(argmax_pos(&[0.0, -1.0]), None);
+        assert_eq!(argmax_pos(&[0.0, 2.0, 2.0]), Some(1));
+    }
+
     #[test]
     fn median_odd_even_empty() {
         assert_eq!(median(&mut [3.0, 1.0, 2.0]), 2.0);

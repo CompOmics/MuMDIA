@@ -87,6 +87,18 @@ fn fixture_full(
     source: u32,
     bounds: Option<f64>,
 ) -> Fixture {
+    fixture_from(name, r, planted, source, bounds, 0.0)
+}
+
+/// [`fixture_full`] on an instrument that records no peak below `min_mz`.
+fn fixture_from(
+    name: &str,
+    r: &[FixtureRow],
+    planted: &[(f64, &str, &str, Vec<usize>)],
+    source: u32,
+    bounds: Option<f64>,
+    min_mz: f32,
+) -> Fixture {
     let dir = scratch(name);
     let scored = dir.join("scored.parquet").to_str().unwrap().to_string();
     let spectra = dir
@@ -154,6 +166,7 @@ fn fixture_full(
                 }
             }
         }
+        peaks.retain(|p| p.0 >= min_mz);
         peaks.sort_by(|a, b| a.0.total_cmp(&b.0));
         rt.push(t);
         mz.push(peaks.iter().map(|p| p.0).collect());
@@ -204,6 +217,18 @@ fn run_with(
     variable_mods: &[ResidueMod],
     fasta: Option<&str>,
 ) -> LocaliseSummary {
+    run_excision(f, out, cfg, variable_mods, fasta, true)
+}
+
+/// [`run_with`] under the given `digest.n_term_met_excision`.
+fn run_excision(
+    f: &Fixture,
+    out: &str,
+    cfg: &LocaliseConfig,
+    variable_mods: &[ResidueMod],
+    fasta: Option<&str>,
+    n_term_met_excision: bool,
+) -> LocaliseSummary {
     let base = Config::default();
     run(LocaliseParams {
         scored: &f.scored,
@@ -215,6 +240,7 @@ fn run_with(
         cfg,
         variable_mods,
         fasta,
+        n_term_met_excision,
         fallback_tol_ppm: base.extract.frag_tol_ppm,
         config_hash: "test",
     })
@@ -418,6 +444,12 @@ fn terminal_rules_are_an_n_terminal_placement() {
         o2.best[row_of(&o2, "SAK[Acetyl]PEDLTGR")],
         "[Acetyl]-SAKPEDLTGR"
     );
+    // a digest without initiator-methionine excision never took the peptide after the
+    // methionine as a protein start: its N-terminus is no placement, and K is fixed again
+    let out2b = f.dir.join("loc2b.parquet").to_str().unwrap().to_string();
+    run_excision(&f, &out2b, &cfg, &rules, Some(&fasta), false);
+    let o2b = read(&out2b);
+    assert_eq!(o2b.status[row_of(&o2b, "GVK[Acetyl]DLPETR")], "unambiguous");
 
     // a terminal rule alone: no residue candidate, the N-terminus only
     let only_term = vec![rule('*', "Acetyl", ModPosition::PeptideNTerm)];
@@ -584,6 +616,7 @@ fn the_runs_of_an_experiment_combine_into_consensus_peaks() {
                 cfg: &cfg,
                 variable_mods: &phospho,
                 fasta: None,
+                n_term_met_excision: true,
                 fallback_tol_ppm: base.extract.frag_tol_ppm,
                 config_hash: "test",
             })
@@ -615,6 +648,24 @@ fn the_runs_of_an_experiment_combine_into_consensus_peaks() {
     let va = at("VADGS[Phospho]PTLK");
     assert_eq!(n_runs[va], 1);
     assert_eq!(status[va], "decoy_residue");
+    // one run's evidence is read at the run temperature (the experiment temperature stays at
+    // its prior here), so the consensus peak has the probability its run gave it; a peak two
+    // runs observed is read at the square root of two times that
+    let xmin = x.opt_f64("min_site_prob").unwrap();
+    let run0 = TableFile::open(&out0).unwrap();
+    let run0_pf = run0.str("peptidoform").unwrap();
+    let run0_min = run0.opt_f64("min_site_prob").unwrap();
+    let in_run0 = |p: &str| run0_min[run0_pf.iter().position(|q| q == p).unwrap()];
+    assert_eq!(xmin[va], in_run0("VADGS[Phospho]PTLK"));
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{outx}.report.json")).unwrap())
+            .unwrap();
+    let xt = &report["stats"]["experiment_temperature"];
+    assert_eq!(xt["mode"], "auto");
+    assert_eq!(xt["value"], 1.0, "{xt}");
+    assert_eq!(xt["per_peak"], "value * sqrt(n_runs)");
+    // (both runs carry the same ladder, so the sum is sharper than either run alone)
+    assert!(xmin[ls] >= in_run0("LS[Phospho]DGATPEK"), "{:?}", xmin[ls]);
     // decoys above q_max are no peaks, so no consensus peaks
     assert!(label.iter().all(|l| l == "target"));
     // the per-run tables equal `run` on each run alone at the same (fixed) temperature
@@ -629,6 +680,7 @@ fn the_runs_of_an_experiment_combine_into_consensus_peaks() {
         cfg: &cfg,
         variable_mods: &phospho,
         fasta: None,
+        n_term_met_excision: true,
         fallback_tol_ppm: base.extract.frag_tol_ppm,
         config_hash: "test",
     })
@@ -649,6 +701,7 @@ fn the_runs_of_an_experiment_combine_into_consensus_peaks() {
                 cfg: &cfg,
                 variable_mods: &phospho,
                 fasta: None,
+                n_term_met_excision: true,
                 fallback_tol_ppm: base.extract.frag_tol_ppm,
                 config_hash: "test",
             })
@@ -667,8 +720,14 @@ fn the_runs_of_an_experiment_combine_into_consensus_peaks() {
 
 #[test]
 fn flr_curve_is_monotone_and_counts_decoy_wins() {
-    // probabilities descending: 0.99 real, 0.95 decoy, 0.9 real, 0.8 real
-    let peaks = vec![(0.9, false), (0.99, false), (0.8, false), (0.95, true)];
+    // probabilities descending: 0.99 real, 0.95 decoy, 0.9 real, 0.8 real; single sites, so
+    // the posterior of the placement is the site probability
+    let peaks = vec![
+        (0.9, 0.9, false),
+        (0.99, 0.99, false),
+        (0.8, 0.8, false),
+        (0.95, 0.95, true),
+    ];
     let c = flr_curve(&peaks, 3.0);
     // at 0.99: one real, err 0.01
     assert!((c[1].0 - 0.01).abs() < 1e-12);
@@ -684,4 +743,249 @@ fn flr_curve_is_monotone_and_counts_decoy_wins() {
     }
     // no decoy positions: no empirical rate
     assert!(flr_curve(&peaks, f64::NAN).iter().all(|x| x.1.is_none()));
+    // a rate is at most 1: one real call, one decoy win, three wrong real placements per
+    // decoy placement
+    let few = vec![(0.9, 0.9, false), (0.95, 0.95, true)];
+    assert_eq!(flr_curve(&few, 3.0)[0].1, Some(1.0));
+    // two sites: the model's error is that of the placement (posterior 0.7), not of its
+    // weaker site (0.8), because that is what a decoy win counts
+    let two = vec![(0.8, 0.7, false)];
+    assert!((flr_curve(&two, 1.0)[0].0 - 0.3).abs() < 1e-12);
+}
+
+/// The factor from decoy-residue wins to wrong real calls counts placements: of the
+/// placements a wrong call can land on, those off the decoy residue over those on it.
+#[test]
+fn the_placement_ratio_counts_wrong_placements() {
+    // `k` sites on `real` real and `decoy` decoy-residue positions (the decoy ones last)
+    let peak = |real: usize, decoy: usize, k: usize| {
+        let positions: Vec<usize> = (0..real + decoy).collect();
+        let hyps = hypotheses::enumerate(&positions, k, usize::MAX).unwrap();
+        let on_decoy: Vec<bool> = hyps.iter().map(|h| h.iter().any(|&i| i >= real)).collect();
+        PeakResult {
+            n_real: on_decoy.iter().filter(|&&d| !d).count(),
+            hyps,
+            on_decoy,
+            ..Default::default()
+        }
+    };
+    let ratio = |p: &PeakResult| placement_ratio(std::iter::once(p.error_shares()));
+    // one site: (R - 1) / D, not R / D
+    assert!((ratio(&peak(2, 1, 1)) - 1.0).abs() < 1e-12);
+    assert!((ratio(&peak(4, 2, 1)) - 1.5).abs() < 1e-12);
+    // two sites on four real and two decoy positions: (C(4,2) - 1) / (C(6,2) - C(4,2)) = 5/9
+    assert!((ratio(&peak(4, 2, 2)) - 5.0 / 9.0).abs() < 1e-12);
+    // three sites on eight and four: (56 - 1) / (220 - 56)
+    assert!((ratio(&peak(8, 4, 3)) - 55.0 / 164.0).abs() < 1e-12);
+    // a peak without a decoy position has no decoy placement of its own: alone it gives no
+    // rate, pooled its wrong calls are all real
+    assert!(ratio(&peak(3, 0, 1)).is_nan());
+    let pooled = placement_ratio(
+        [peak(3, 0, 1), peak(2, 1, 1)]
+            .iter()
+            .map(PeakResult::error_shares),
+    );
+    assert!((pooled - (1.0 + 0.5) / 0.5).abs() < 1e-12);
+    // each peak weighs one call, however many placements it has
+    let mixed = placement_ratio(
+        [peak(2, 1, 1), peak(8, 4, 3)]
+            .iter()
+            .map(PeakResult::error_shares),
+    );
+    assert!((mixed - (0.5 + 55.0 / 219.0) / (0.5 + 164.0 / 219.0)).abs() < 1e-12);
+    // a single placement cannot be called wrong
+    assert_eq!(peak(1, 0, 1).error_shares(), (0.0, 0.0));
+}
+
+#[test]
+fn apex_mobilities_apart_are_two_peaks() {
+    assert!(im_apart(Some(0.80), Some(0.90), 0.05));
+    assert!(!im_apart(Some(0.80), Some(0.84), 0.05));
+    // unknown on either side decides nothing
+    assert!(!im_apart(None, Some(0.90), 0.05));
+    assert!(!im_apart(Some(0.80), None, 0.05));
+}
+
+/// An imported library's decoys carry `DECOY_` before the sequence. They are rows of the
+/// table, compete with their targets for the isomer group, and keep the marker on their
+/// placement. Dropped, as they were, every target group won its competition and the q was
+/// one over the number of targets: GDPSLK, which loses to its decoy here, read 1/3.
+#[test]
+fn imported_library_decoys_compete_for_the_isomer_group() {
+    let r: Vec<FixtureRow> = vec![
+        ("LS[Phospho]DGATPEK", "target", 1, 100.0, 0.9, 0.5),
+        ("VT[Phospho]DGNSPEK", "target", 2, 300.0, 0.8, 0.5),
+        ("GDPS[Phospho]LK", "target", 4, 600.0, 0.6, 0.5),
+        ("DECOY_KLS[Phospho]PDG", "decoy", 4, 610.0, 0.7, 0.002),
+        ("DECOY_KEPT[Phospho]AGDSL", "decoy", 1, 150.0, 0.1, 0.5),
+    ];
+    let planted = vec![(100.0, "LS[Phospho]DGATPEK", "Phospho", vec![1])];
+    let f = fixture_of("decoymarker", &r, &planted);
+    let out = f.dir.join("loc.parquet").to_str().unwrap().to_string();
+    let s = run_on(&f, &out, &LocaliseConfig::default());
+    assert_eq!(s.rows, 5, "the decoys are rows of the table");
+    let o = read(&out);
+    assert_eq!(o.label.iter().filter(|l| *l == "decoy").count(), 2);
+    let lost = row_of(&o, "GDPS[Phospho]LK");
+    let won = row_of(&o, "DECOY_KLS[Phospho]PDG");
+    // target and decoy share the q key (base peptide and composition), not the group id
+    assert_ne!(o.group[lost], o.group[won]);
+    assert_eq!(o.group_q[lost], 1.0, "its decoy scored higher");
+    // two target groups above one decoy group: (0 + 1) / 2
+    assert_eq!(o.group_q[row_of(&o, "LS[Phospho]DGATPEK")], 0.5);
+    assert_eq!(o.group_q[row_of(&o, "VT[Phospho]DGNSPEK")], 0.5);
+    // the accepted decoy is localised like a target (one serine: fixed by the sequence) and
+    // its placement is named as its row is
+    assert_eq!(o.status[won], "unambiguous");
+    assert_eq!(o.best[won], "DECOY_KLS[Phospho]PDG");
+    assert_eq!(s.isomer_groups_at_1pct, 0);
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+/// Two accepted rows that differ in where an unlocalised modification sits (the oxidised
+/// methionine) are one isomer group, by composition, and two peaks: their fragment ladders
+/// differ, so neither is localised on the other's.
+#[test]
+fn rows_with_another_modification_elsewhere_are_separate_peaks() {
+    let r: Vec<FixtureRow> = vec![
+        ("S[Phospho]M[Oxidation]TMK", "target", 9, 100.0, 0.9, 0.001),
+        ("S[Phospho]MTM[Oxidation]K", "target", 9, 100.2, 0.8, 0.001),
+    ];
+    let planted = vec![(100.0, "S[Phospho]M[Oxidation]TMK", "Phospho", vec![0])];
+    let f = fixture_of("othermod", &r, &planted);
+    let out = f.dir.join("loc.parquet").to_str().unwrap().to_string();
+    run_on(&f, &out, &LocaliseConfig::default());
+    let o = read(&out);
+    let (a, b) = (0, 1);
+    assert_eq!(o.group[a], o.group[b], "one isomer group");
+    assert_ne!(o.peak[a], o.peak[b], "two peaks");
+    assert!(o.rep[a] && o.rep[b]);
+    // each placement keeps its own row's oxidation
+    assert!(o.best[a].contains("M[Oxidation]T"), "{}", o.best[a]);
+    assert!(o.best[b].ends_with("M[Oxidation]K"), "{}", o.best[b]);
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+/// With two localised modifications each has its own picked competition: three acetylated
+/// target groups and no acetylated decoy read 1/3, whatever the phospho decoy between them
+/// and the phospho targets does to the phospho groups (pooled they read 2/5).
+#[test]
+fn the_isomer_group_q_is_per_localised_modification() {
+    let r: Vec<FixtureRow> = vec![
+        ("LS[Phospho]DGATPEK", "target", 1, 100.0, 0.9, 0.5),
+        ("VT[Phospho]DGNSPEK", "target", 2, 300.0, 0.8, 0.5),
+        ("DECOY_KEPSNGDT[Phospho]V", "decoy", 3, 160.0, 0.5, 0.5),
+        ("GVK[Acetyl]DLPETR", "target", 5, 400.0, 0.3, 0.5),
+        ("AAK[Acetyl]PEDLR", "target", 6, 500.0, 0.2, 0.5),
+        ("LLK[Acetyl]VEDGR", "target", 7, 600.0, 0.1, 0.5),
+    ];
+    let planted = vec![(100.0, "LS[Phospho]DGATPEK", "Phospho", vec![1])];
+    let f = fixture_of("permod", &r, &planted);
+    let cfg = LocaliseConfig {
+        mods: vec!["Phospho".into(), "Acetyl".into()],
+        ..LocaliseConfig::default()
+    };
+    let mut rules: Vec<ResidueMod> = "STY"
+        .chars()
+        .map(|c| rule(c, "Phospho", ModPosition::Anywhere))
+        .collect();
+    rules.push(rule('K', "Acetyl", ModPosition::Anywhere));
+    let out = f.dir.join("loc.parquet").to_str().unwrap().to_string();
+    run_with(&f, &out, &cfg, &rules, None);
+    let o = read(&out);
+    for pf in ["GVK[Acetyl]DLPETR", "AAK[Acetyl]PEDLR", "LLK[Acetyl]VEDGR"] {
+        assert!(
+            (o.group_q[row_of(&o, pf)] - 1.0 / 3.0).abs() < 1e-12,
+            "{pf}"
+        );
+    }
+    // the phospho class: two target groups above its one decoy group
+    assert_eq!(o.group_q[row_of(&o, "LS[Phospho]DGATPEK")], 0.5);
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+/// `max_hypotheses` bounds the real placements. Three phosphates on eight S/T/Y are 56
+/// placements, and 220 with the four alanines of the decoy residue: that peptide is
+/// localised at the default 200, with its decoy placements. Where the decoy placements
+/// would exceed four times the bound, the peak is scored on the real ones alone.
+#[test]
+fn the_hypothesis_bound_counts_real_placements() {
+    let four_a = "S[Phospho]AT[Phospho]AS[Phospho]ATASTYSK";
+    let eight_a = "S[Phospho]AT[Phospho]AS[Phospho]ATASATAYASAK";
+    let r: Vec<FixtureRow> = vec![
+        (four_a, "target", 1, 100.0, 0.9, 0.001),
+        (eight_a, "target", 2, 300.0, 0.9, 0.001),
+    ];
+    let planted = vec![
+        (100.0, four_a, "Phospho", vec![0, 2, 4]),
+        (300.0, eight_a, "Phospho", vec![0, 2, 4]),
+    ];
+    let f = fixture_of("bound", &r, &planted);
+    let table = |max_hypotheses: usize, tag: &str| {
+        let cfg = LocaliseConfig {
+            max_hypotheses,
+            ..LocaliseConfig::default()
+        };
+        let out = f.dir.join(format!("{tag}.parquet"));
+        let out = out.to_str().unwrap().to_string();
+        run_on(&f, &out, &cfg);
+        let t = TableFile::open(&out).unwrap();
+        (
+            t.str("status").unwrap(),
+            t.u32("n_hypotheses").unwrap(),
+            t.opt_str("site_probabilities").unwrap(),
+            t.opt_str("best_site_peptidoform").unwrap(),
+        )
+    };
+    // the default 200: both localised with their decoy placements, C(12,3) and C(16,3)
+    let (status, n, sites, best) = table(200, "default");
+    assert_eq!(n, vec![220, 560]);
+    assert!(
+        status.iter().all(|s| s != "too_many_hypotheses"),
+        "{status:?}"
+    );
+    assert_eq!(best[0].as_deref(), Some(four_a));
+    assert!(sites[1].as_deref().unwrap().contains("A2:"));
+    // 56: both still within the bound; 220 is within four times it, 560 is not
+    let (status, n, sites, _) = table(56, "exact");
+    assert_eq!(n, vec![220, 56]);
+    assert!(
+        status.iter().all(|s| s != "too_many_hypotheses"),
+        "{status:?}"
+    );
+    assert!(
+        !sites[1].as_deref().unwrap().contains('A'),
+        "{:?}",
+        sites[1]
+    );
+    // 55: fewer than the real placements
+    let (status, n, _, _) = table(55, "below");
+    assert_eq!(status, vec!["too_many_hypotheses"; 2]);
+    assert_eq!(n, vec![0, 0]);
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+/// An ion below the m/z range the run recorded is no evidence. On an instrument that records
+/// from 150 m/z, b1 (L, 114.09) and y1 (K, 147.11) of LSDGATPEK cannot be seen: they are not
+/// counted among the common ions, where they read as two fragments not detected.
+#[test]
+fn ions_outside_the_recorded_range_are_no_evidence() {
+    let r: Vec<FixtureRow> = vec![("LS[Phospho]DGATPEK", "target", 1, 100.0, 0.9, 0.001)];
+    let planted = vec![(100.0, "LS[Phospho]DGATPEK", "Phospho", vec![1])];
+    let common = |name: &str, min_mz: f32| {
+        let f = fixture_from(name, &r, &planted, 0, None, min_mz);
+        let out = f.dir.join("loc.parquet").to_str().unwrap().to_string();
+        run_on(&f, &out, &LocaliseConfig::default());
+        let t = TableFile::open(&out).unwrap();
+        let v = (
+            t.u32("n_common").unwrap()[0],
+            t.u32("n_common_observed").unwrap()[0],
+            t.str("status").unwrap()[0].clone(),
+        );
+        let _ = std::fs::remove_dir_all(&f.dir);
+        v
+    };
+    // b1, b6..b8, y1..y3, y8 are common to the placements on S2, A5 and T6
+    assert_eq!(common("range_all", 0.0), (8, 8, "localised".to_string()));
+    assert_eq!(common("range_cut", 150.0), (6, 6, "localised".to_string()));
 }

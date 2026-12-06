@@ -154,7 +154,9 @@ pub fn run_hashed(p: CompeteParams) -> Result<Written> {
         };
         entries.push((key, i));
     }
-    entries.sort_unstable();
+    // Every entry is distinct (the row index is part of it), so the parallel unstable
+    // sort has exactly one result, the serial one's.
+    rayon::slice::ParallelSliceMut::par_sort_unstable(&mut entries[..]);
     // Phase timers (docs/11 "compete: cost"): key reads and the sort, the group
     // resolution, the table write, the audit sidecar and the content hash. Log only.
     let keys_ms = t0.elapsed().as_millis();
@@ -912,8 +914,11 @@ fn resolve_competition(
             // prelim_score as equal to every other score made that choice depend on
             // iteration order. `total_cmp` is a genuine total order, so the winner
             // is well defined even then, and the `.then(a.cmp(&b))` index tiebreak
-            // keeps it deterministic.
-            .min_by(|&a, &b| prelim[b].total_cmp(&prelim[a]).then(a.cmp(&b)))
+            // keeps it deterministic. A NaN ranks last, not first as plain `total_cmp`
+            // has it, so it cannot win against a real score.
+            .min_by(|&a, &b| {
+                crate::stats::cmp_desc_nan_last_f64(prelim[a], prelim[b]).then(a.cmp(&b))
+            })
             .expect("a run of equal keys is never empty");
         match mode {
             CompetitionMode::None => {
@@ -1148,7 +1153,9 @@ mod tests {
             let members = &groups[gk];
             let win = *members
                 .iter()
-                .min_by(|&&a, &&b| prelim[b].total_cmp(&prelim[a]).then(a.cmp(&b)))
+                .min_by(|&&a, &&b| {
+                    crate::stats::cmp_desc_nan_last_f64(prelim[a], prelim[b]).then(a.cmp(&b))
+                })
                 .unwrap();
             match mode {
                 CompetitionMode::None => {

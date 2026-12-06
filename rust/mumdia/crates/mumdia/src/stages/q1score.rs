@@ -35,7 +35,8 @@
 use mumdia_core::config::Q1FragModel;
 
 use super::q1frag::{
-    mu_of, presence, profile_sse, profiles, refine, CandQ1, Decision, Patch, ABSENT, MU_MAX, MU_N,
+    mu_of, presence, profile_sse, profiles, refine, resid_ratio, sst_of, CandQ1, Decision, Patch,
+    ABSENT, MU_MAX, MU_N,
 };
 use crate::stats::pearson;
 
@@ -111,19 +112,8 @@ fn resid_of(y: &[f64], e: &[f64]) -> f64 {
     if tot.is_nan() || tot <= 0.0 || y.len() < 2 {
         return 1.0;
     }
-    let n = y.len() as f64;
-    let (mut sy, mut syy) = (0.0, 0.0);
-    for &v in y {
-        let yn = v / tot;
-        sy += yn;
-        syy += yn * yn;
-    }
-    let sst = syy - sy * sy / n;
-    if sst > 0.0 {
-        (profile_sse(y, e) / sst).clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
+    let yn: Vec<f64> = y.iter().map(|v| v / tot).collect();
+    resid_ratio(profile_sse(y, e), sst_of(&yn))
 }
 
 /// The step spacing the decision `d` worked at, or the model's.
@@ -196,7 +186,7 @@ pub fn precursor_scores(
     // The precursor's profile, its isotopes summed, and the fragments' correlation with it.
     let env: Vec<f64> = (0..ns).map(|si| qp.iter().map(|v| v[si]).sum()).collect();
     let corrs: Vec<f64> = if env.iter().any(|&v| v > 0.0) {
-        (0..d.class.len())
+        (0..d.class.len().min(qf.len()))
             .filter(|&f| d.class[f] != ABSENT)
             .map(|f| pearson(&qf[f], &env))
             .collect()
@@ -208,7 +198,9 @@ pub fn precursor_scores(
     } else {
         corrs.iter().sum::<f64>() / corrs.len() as f64
     };
-    let corr_max = corrs.iter().copied().fold(0.0f64, f64::max);
+    // The largest as it is: fragments that all run against the precursor are not at 0.
+    let corr_max = corrs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let corr_max = if corr_max.is_finite() { corr_max } else { 0.0 };
     let tol = &m.tolerances;
     let n_belong = if fit {
         (0..d.class.len())
@@ -251,6 +243,10 @@ pub fn multiscale(
     }
     let qf = profiles(fp, d.apex_ci);
     let step = step_of(d, fp, m);
+    if step.is_nan() || step <= 0.0 {
+        // No step to measure a centroid in.
+        return empty_multiscale(env.is_some());
+    }
     // The Q1 apex step: nearest the fitted shared centre (the expected one without a fit),
     // the lower on a tie.
     let x = cand.centre + d.centre * step;
