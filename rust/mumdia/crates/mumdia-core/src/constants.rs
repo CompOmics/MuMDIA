@@ -9,6 +9,15 @@
 /// DIA-NN's H-atom value 1.007825035 (docs/18_findings_and_decisions.md).
 pub const PROTON: f64 = 1.007_276_466_812;
 
+/// The marker in front of a decoy's peptidoform and protein. It is not part of the sequence,
+/// so every reader that parses a peptidoform strips it first ([`strip_decoy_prefix`]).
+pub const DECOY_PREFIX: &str = "DECOY_";
+
+/// `s` without a leading [`DECOY_PREFIX`]; `s` itself when it carries none.
+pub fn strip_decoy_prefix(s: &str) -> &str {
+    s.strip_prefix(DECOY_PREFIX).unwrap_or(s)
+}
+
 /// Oldest DeepLC the engine accepts, as (major, minor, patch). The default retention-time
 /// workflow is prediction plus per-run LOESS calibration with no fine-tune, and that rests
 /// on the base model being good: 4.0.0a2 memorised anchors (in-sample 15.9 s against
@@ -186,6 +195,20 @@ pub fn within_ppm(a: f64, b: f64, tol_ppm: f64) -> bool {
     let lo = a.min(b);
     let hi = a.max(b);
     hi - lo <= tol_ppm * 1e-6 * lo
+}
+
+#[cfg(test)]
+mod decoy_prefix_tests {
+    use super::strip_decoy_prefix;
+
+    #[test]
+    fn only_a_leading_marker_is_stripped_and_only_once() {
+        assert_eq!(strip_decoy_prefix("DECOY_PEPTIDEK"), "PEPTIDEK");
+        assert_eq!(strip_decoy_prefix("PEPTIDEK"), "PEPTIDEK");
+        assert_eq!(strip_decoy_prefix("DECOY_DECOY_K"), "DECOY_K");
+        assert_eq!(strip_decoy_prefix("PEPDECOY_K"), "PEPDECOY_K");
+        assert_eq!(strip_decoy_prefix(""), "");
+    }
 }
 
 #[cfg(test)]

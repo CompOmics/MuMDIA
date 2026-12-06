@@ -472,7 +472,7 @@ fn pool_table(paths: impl Iterator<Item = (String, HashSet<u32>)>, out: &str) ->
         let mut i = 0usize;
         while i < spans.len() {
             if dirty[i] {
-                rows += rewrite_row_group(&mut w, path, spans[i], drop)?;
+                rows += rewrite_row_group(&mut w, path, spans[i], drop, out)?;
                 i += 1;
                 continue;
             }
@@ -493,13 +493,28 @@ fn pool_table(paths: impl Iterator<Item = (String, HashSet<u32>)>, out: &str) ->
     Ok(spliced)
 }
 
+/// A temporary file that is removed when dropped, whichever way its scope is left.
+struct TempFile(String);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Decode one row group, drop the losers, and splice the result back in. Used only for the
 /// row groups whose candidate range holds a dropped id.
+///
+/// The rewritten group goes through a temporary file beside `out`, named for this process
+/// and this call. It used to be written beside the INPUT, which a band table in a read-only
+/// folder does not allow and where two pools of one band met on one name, and an error
+/// between its creation and its removal left it there.
 fn rewrite_row_group(
     w: &mut SpliceWriter,
     path: &str,
     span: (usize, usize),
     drop: &HashSet<u32>,
+    out: &str,
 ) -> Result<u64> {
     let (first_row, n_rows) = span;
     let t = TableFile::open_rows(path, first_row, n_rows)?;
@@ -518,8 +533,14 @@ fn rewrite_row_group(
     let cid_ix = schema
         .index_of("candidate_id")
         .map_err(|_| anyhow!("{path} has no candidate_id column"))?;
-    let tmp = format!("{path}.pool-rg{first_row}.parquet");
-    let mut bw = BatchWriter::with_row_group_rows(&tmp, schema.clone(), rg_rows)?;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = TempFile(format!(
+        "{out}.pool-rg-{}-{}.parquet",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let tmp_path = tmp.0.as_str();
+    let mut bw = BatchWriter::with_row_group_rows(tmp_path, schema.clone(), rg_rows)?;
     let mut kept = 0u64;
     for b in reader {
         let b = b?;
@@ -539,8 +560,7 @@ fn rewrite_row_group(
         }
     }
     bw.close()?;
-    let spliced = w.append_row_groups(&tmp, |_| true)?;
-    std::fs::remove_file(&tmp).ok();
+    let spliced = w.append_row_groups(tmp_path, |_| true)?;
     if spliced != kept {
         bail!("{path}: rewrote {kept} rows but spliced {spliced}");
     }
@@ -551,6 +571,31 @@ pub fn run(p: PoolParams) -> Result<PoolStats> {
     let t0 = Instant::now();
     if p.bands.is_empty() {
         bail!("pool: no groups");
+    }
+    // A pooled table is spliced from the band tables while it is written: an output that
+    // is one of them (`--out-dir` pointing into a band directory) would be read and
+    // replaced at once.
+    let inputs: Vec<(&str, &str)> = p
+        .bands
+        .iter()
+        .flat_map(|b| {
+            [
+                ("a band's psms_extracted table", b.psms.as_str()),
+                ("a band's chromatogram table", b.chromatograms.as_str()),
+                ("a band's competed table", b.competed.as_str()),
+            ]
+        })
+        .collect();
+    for out in [
+        p.out_psms,
+        p.out_chromatograms,
+        p.out_losers,
+        p.out_competed,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        mumdia_io::refuse_output_over_input(out, &inputs)?;
     }
     // Band spans that do not overlap cannot share a candidate: the ids are library rows
     // (band-local id plus the band's first row). The dedup then has nothing to find, and
@@ -938,8 +983,9 @@ mod tests {
                 .to_string()
         };
         let (op, oc, ok) = (out("psms"), out("chrom"), out("comp"));
+        let bands = [b0, b1];
         let stats = run(PoolParams {
-            bands: &[b0, b1],
+            bands: &bands,
             out_psms: Some(op.as_str()),
             out_chromatograms: Some(&oc),
             out_losers: None,
@@ -955,6 +1001,30 @@ mod tests {
             let t = TableFile::open(path).unwrap();
             assert_eq!(t.u32("candidate_id").unwrap(), expect, "{path}");
         }
+        // The rewritten row group went through a temporary file, and none is left: not
+        // beside the band tables, where it used to be written, and not beside the output.
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| !n.contains(".pool-rg")),
+            "a rewrite temp file survived: {names:?}"
+        );
+        // An output that is one of the band tables is refused before anything is written.
+        let before = std::fs::read(&bands[0].competed).unwrap();
+        let e = run(PoolParams {
+            bands: &bands,
+            out_psms: None,
+            out_chromatograms: Some(&oc),
+            out_losers: None,
+            out_competed: Some(bands[0].competed.as_str()),
+            bands_disjoint: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("over its own input"), "{e}");
+        assert_eq!(std::fs::read(&bands[0].competed).unwrap(), before);
     }
 
     #[test]

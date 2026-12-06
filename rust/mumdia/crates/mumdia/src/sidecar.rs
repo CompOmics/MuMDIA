@@ -103,9 +103,9 @@ fn fragment_request(
     extra: Option<(&str, &[f64])>,
 ) -> Result<(String, String)> {
     std::fs::create_dir_all(workdir).ok();
-    let pid = std::process::id();
-    let inp = format!("{workdir}/{tag}_in_{pid}.parquet");
-    let outp = format!("{workdir}/{tag}_out_{pid}.parquet");
+    let call = request_tag();
+    let inp = format!("{workdir}/{tag}_in_{call}.parquet");
+    let outp = format!("{workdir}/{tag}_out_{call}.parquet");
     let mut cols = vec![
         Col::U32("id".into(), ids.to_vec()),
         Col::Str("peptidoform".into(), peptidoforms.to_vec()),
@@ -118,6 +118,19 @@ fn fragment_request(
     Ok((inp, outp))
 }
 
+/// The part of a request's file names that no other request shares: the process id and a
+/// counter of this process. The process id alone was shared by two requests of one worker
+/// made in one process (two library builds in the desktop, a test binary's threads), and
+/// the second then read the first one's answer wherever the row counts agreed.
+fn request_tag() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 /// Read a worker's `id -> value` table: one scalar per requested id, such as DeepLC's
 /// `predicted_rt` or IM2Deep's `predicted_im`.
 ///
@@ -125,10 +138,11 @@ fn fragment_request(
 /// requested ones, each at most once: a repeated id used to overwrite silently and an
 /// unrequested one was kept. Coverage, the ids with no row, is the caller's to decide, and
 /// predict-frag drops those candidates with their pairs rather than substituting a value
-/// (docs/29 #17). `finite_positive` also refuses a value that is not finite and above zero,
-/// for a quantity that cannot be anything else (1/K0); a retention time can be negative on
-/// a model's scale, so DeepLC's readback leaves it off. `who` names the worker and `noun`
-/// what was requested, in the errors.
+/// (docs/29 #17). A value that is not a finite number is refused for every worker: a NaN
+/// retention time used to enter the library as one. `finite_positive` also refuses a value
+/// at or below zero, for a quantity that cannot be anything else (1/K0); a retention time
+/// can be negative on a model's scale, so DeepLC's readback leaves that part off. `who`
+/// names the worker and `noun` what was requested, in the errors.
 fn read_id_scalars<T: Copy + Into<f64> + std::fmt::Display>(
     out_path: &str,
     ids: &[u32],
@@ -150,11 +164,12 @@ fn read_id_scalars<T: Copy + Into<f64> + std::fmt::Display>(
                 ids.len()
             );
         }
-        if finite_positive {
-            let v: f64 = value.into();
-            if !(v.is_finite() && v > 0.0) {
-                bail!("{who} worker returned a {column} of {value} for id {id}; it must be finite and positive");
-            }
+        let v: f64 = value.into();
+        if !v.is_finite() {
+            bail!("{who} worker returned a {column} of {value} for id {id}; it must be a finite number");
+        }
+        if finite_positive && v <= 0.0 {
+            bail!("{who} worker returned a {column} of {value} for id {id}; it must be finite and positive");
         }
         if map.insert(id, value).is_some() {
             bail!("{who} worker returned id {id} more than once");
@@ -177,10 +192,18 @@ fn read_fragment_intensities(
     // Interned, not one `String` per row: MS2PIP returns every ordinal of four series, about
     // 500 million rows for a 10-million-precursor library, over a handful of values.
     let (ion_id, ion_vals) = t.str_interned("ion_type")?;
+    // `b` or `y`, the whole value (docs/13). Reading the first byte alone filed `b-H2O`,
+    // `bx` and `B` under b or beside it, and an empty value under `?`.
     let ion_byte: Vec<u8> = ion_vals
         .iter()
-        .map(|s| s.as_bytes().first().copied().unwrap_or(b'?'))
-        .collect();
+        .map(|s| match s.as_str() {
+            "b" => Ok(b'b'),
+            "y" => Ok(b'y'),
+            other => Err(anyhow::anyhow!(
+                "{who} worker returned ion type '{other}'; the contract is 'b' or 'y'"
+            )),
+        })
+        .collect::<Result<_>>()?;
     let ord = t.i32("ordinal")?;
     let inten = t.f32("intensity")?;
     // Older workers wrote no `frag_charge`: every row was a singly charged fragment.
@@ -204,10 +227,20 @@ fn read_fragment_intensities(
         }
         let ib = ion_byte[ion_id[i] as usize];
         let z = fch.as_ref().map(|c| c[i].clamp(1, 255) as u8).unwrap_or(1);
+        // An ordinal outside u16 wrapped into another fragment's key.
+        let ordinal = u16::try_from(ord[i]).map_err(|_| {
+            anyhow::anyhow!(
+                "{who} worker returned ordinal {} for a fragment of id {}; it must be \
+                 between 0 and {}",
+                ord[i],
+                oid[i],
+                u16::MAX
+            )
+        })?;
         if map
             .entry(oid[i])
             .or_default()
-            .insert((ib, ord[i] as u16, z), inten[i])
+            .insert((ib, ordinal, z), inten[i])
             .is_some()
         {
             bail!(
@@ -384,9 +417,9 @@ pub fn run_deeplc(
     require_deeplc_version(python)?;
     std::fs::create_dir_all(workdir).ok();
     // Per-invocation names; see the note in the MS2PIP helper above.
-    let pid = std::process::id();
-    let inp = format!("{workdir}/deeplc_in_{pid}.parquet");
-    let outp = format!("{workdir}/deeplc_out_{pid}.parquet");
+    let call = request_tag();
+    let inp = format!("{workdir}/deeplc_in_{call}.parquet");
+    let outp = format!("{workdir}/deeplc_out_{call}.parquet");
     write_table(
         &inp,
         vec![
@@ -798,6 +831,9 @@ fn run_worker(python: &str, script: &str, args: &[&str]) -> Result<()> {
         cmd.arg(a);
     }
     cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    // No worker reads its input, and one that tried (a library asking a question, a
+    // debugger prompt) would wait on the terminal of a run nobody is watching.
+    cmd.stdin(std::process::Stdio::null());
     // Output is INHERITED, not captured, on purpose: the NN rescorer prints
     // per-iteration progress across hours and a user watching a run needs to see
     // it live. The cost is that on failure the worker's traceback has already
@@ -980,7 +1016,7 @@ mod placeholder_tests {
 
 #[cfg(test)]
 mod scalar_reader_tests {
-    use super::{fragment_request, read_id_scalars};
+    use super::{fragment_request, read_fragment_intensities, read_id_scalars};
     use mumdia_io::table::{write_table, Col, TableFile};
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -1044,10 +1080,11 @@ mod scalar_reader_tests {
         ] {
             let p = table_f64(&dir, name, vec![0], vec![bad]);
             assert!(im(&p, &[0]).is_err(), "{name}");
-            // The same value passes with the check off, as DeepLC's readback runs.
-            let off =
-                read_id_scalars(&p, &[0], "x", "y", "predicted_im", TableFile::f64, false).unwrap();
-            assert_eq!(off.len(), 1);
+            // With the sign check off, as DeepLC's readback runs, zero and a negative
+            // value pass (a retention time on a model's scale) and a value that is not a
+            // finite number still does not.
+            let off = read_id_scalars(&p, &[0], "x", "y", "predicted_im", TableFile::f64, false);
+            assert_eq!(off.is_ok(), bad.is_finite(), "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1087,6 +1124,58 @@ mod scalar_reader_tests {
             e,
             "DeepLC worker returned id 2, which was not among the 2 peptidoforms requested"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_requests_of_one_worker_never_share_their_files() {
+        let dir = scratch("names");
+        let w = dir.to_string_lossy().into_owned();
+        let peps = vec!["PEPTIDEK".to_string()];
+        let a = fragment_request(&w, "ms2pip", &[0], &peps, &[2], None).unwrap();
+        let b = fragment_request(&w, "ms2pip", &[0], &peps, &[2], None).unwrap();
+        assert_ne!(a.0, b.0, "the request");
+        assert_ne!(a.1, b.1, "the answer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fragment_table_off_the_contract_is_refused_by_value() {
+        let dir = scratch("fragments");
+        let table = |name: &str, ion: &str, ordinal: i32| -> String {
+            let p = dir
+                .join(format!("{name}.parquet"))
+                .to_string_lossy()
+                .into_owned();
+            write_table(
+                &p,
+                vec![
+                    Col::U32("id".into(), vec![0, 0]),
+                    Col::Str("ion_type".into(), vec!["b".into(), ion.into()]),
+                    Col::I32("ordinal".into(), vec![1, ordinal]),
+                    Col::F32("intensity".into(), vec![0.5, 0.25]),
+                ],
+            )
+            .unwrap();
+            p
+        };
+        let ok = read_fragment_intensities(&table("ok", "y", 3), &[0], "MS2PIP").unwrap();
+        assert_eq!(ok[&0][&(b'y', 3, 1)], 0.25);
+        assert_eq!(ok[&0][&(b'b', 1, 1)], 0.5);
+        // The whole value names the series: these were all read by their first byte.
+        for ion in ["b-H2O", "bx", "B", "", "a"] {
+            let e = read_fragment_intensities(&table("ion", ion, 3), &[0], "MS2PIP")
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&format!("ion type '{ion}'")), "{e}");
+        }
+        // An ordinal that does not fit the key wrapped into another fragment's.
+        for ordinal in [-1, 65_536, 70_000] {
+            let e = read_fragment_intensities(&table("ord", "y", ordinal), &[0], "MS2PIP")
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&format!("ordinal {ordinal}")), "{e}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

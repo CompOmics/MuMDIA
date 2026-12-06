@@ -236,6 +236,15 @@ pub fn parse_peptidoform(s: &str) -> Result<ParsedPeptidoform, MassError> {
             // C-terminal group: `-[Mod]` at the very end
             if i + 1 < n && bytes[i + 1] == b'[' {
                 let (m, next) = parse_bracket(s, i + 1)?;
+                // At the very end, and of a peptide: `PEP-[+10]TIDE` went on reading
+                // residues, `-[+10]PEP` had no terminus yet, and of `PEP-[+10]-[+20]` the
+                // first group was dropped without a word.
+                if residues.is_empty() || next != n {
+                    return Err(MassError::Parse(format!(
+                        "the C-terminal group at position {i} must follow the last residue \
+                         and end '{s}'"
+                    )));
+                }
                 c_term_mod = m;
                 i = next;
                 continue;
@@ -283,9 +292,13 @@ fn parse_bracket(s: &str, open: usize) -> Result<(f64, usize), MassError> {
         .map(|off| open + off)
         .ok_or_else(|| MassError::Parse(format!("unclosed '[' in '{s}'")))?;
     let inner = &s[open + 1..close];
+    // A mass is a finite number with at most one sign, which is what `f64`'s parser reads
+    // (`+15.9949`, `-18.0106`, `79.9663`). Trimming every leading `+` first accepted
+    // `[+++15.99]` and `[+-15.99]`, and the parser also reads `NaN` and `inf`, which put a
+    // non-finite mass on every precursor and fragment m/z of the peptide.
     let mass = if let Some(m) = unimod_mass(inner) {
         m
-    } else if let Ok(v) = inner.trim_start_matches('+').parse::<f64>() {
+    } else if let Some(v) = inner.parse::<f64>().ok().filter(|v| v.is_finite()) {
         v
     } else {
         return Err(MassError::UnknownModification(inner.to_string()));
@@ -313,6 +326,54 @@ mod tests {
         let a = parse_peptidoform("PEC[Carbamidomethyl]TIDE").unwrap();
         let b = parse_peptidoform("PEC[+57.021464]TIDE").unwrap();
         assert!((a.neutral_mass() - b.neutral_mass()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_mass_in_brackets_is_one_finite_signed_number() {
+        let mass = |s: &str| parse_peptidoform(s).map(|p| p.neutral_mass());
+        let plain = mass("PEPK").unwrap();
+        // The three spellings of a mass, to the bit.
+        assert_eq!(
+            mass("PEPK[+15.9949]").unwrap(),
+            mass("PEPK[15.9949]").unwrap()
+        );
+        assert!((mass("PEPK[+15.9949]").unwrap() - plain - 15.9949).abs() < 1e-9);
+        assert!((mass("PEPK[-18.0106]").unwrap() - plain + 18.0106).abs() < 1e-9);
+        for bad in [
+            "PEPK[NaN]",
+            "PEPK[nan]",
+            "PEPK[inf]",
+            "PEPK[+inf]",
+            "PEPK[-infinity]",
+            "PEPK[+++15.99]",
+            "PEPK[+-15.99]",
+            "PEPK[++15.99]",
+            "PEPK[+]",
+            "PEPK[]",
+        ] {
+            assert!(
+                matches!(mass(bad), Err(MassError::UnknownModification(_))),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_c_terminal_group_ends_the_peptidoform() {
+        assert!(parse_peptidoform("PEPK-[+10]").is_ok());
+        assert!(parse_peptidoform("[Acetyl]-PEPK-[+10]").is_ok());
+        for bad in [
+            "PEP-[+10]TIDE",
+            "-[+10]PEP",
+            "PEP-[+10]-[+20]",
+            "[Acetyl]--[+10]",
+            "-[+10]",
+        ] {
+            assert!(
+                matches!(parse_peptidoform(bad), Err(MassError::Parse(_))),
+                "{bad} must be refused"
+            );
+        }
     }
 
     #[test]

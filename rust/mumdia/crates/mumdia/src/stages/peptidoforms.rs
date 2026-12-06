@@ -12,7 +12,7 @@ use mumdia_core::constants::{mass_to_mz, residue_mass, WATER};
 use mumdia_core::mass::unimod_mass;
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
-use mumdia_io::table::{write_table, Col, TableFile};
+use mumdia_io::table::{Col, TableFile, TableWriter, WRITE_TABLE_CHUNK_ROWS};
 use serde_json::json;
 use tracing::{info, warn};
 
@@ -471,7 +471,25 @@ pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
     let (mut id_c, mut pepid_c, mut base_c) = (Vec::new(), Vec::new(), Vec::new());
     let (mut pep_c, mut pform_c, mut charge_c) = (Vec::new(), Vec::new(), Vec::new());
     let (mut label_c, mut prot_c) = (Vec::new(), Vec::new());
-    let mut next: u32 = 0;
+    let mut next: u64 = 0;
+    // Rows leave in the chunks `write_table` would cut the whole columns into, hashed as
+    // they are written, so the file and its hash are the ones the whole-table write gave
+    // while only one chunk of the output is held.
+    let mut writer = TableWriter::new(p.out).with_content_hash();
+    macro_rules! flush {
+        () => {
+            writer.write_cols(vec![
+                Col::U32("id".into(), std::mem::take(&mut id_c)),
+                Col::U32("peptide_id".into(), std::mem::take(&mut pepid_c)),
+                Col::U32("base_peptide_id".into(), std::mem::take(&mut base_c)),
+                Col::Str("peptide".into(), std::mem::take(&mut pep_c)),
+                Col::Str("peptidoform".into(), std::mem::take(&mut pform_c)),
+                Col::I32("charge".into(), std::mem::take(&mut charge_c)),
+                Col::Str("label".into(), std::mem::take(&mut label_c)),
+                Col::Str("protein".into(), std::mem::take(&mut prot_c)),
+            ])?
+        };
+    }
 
     for row in 0..t.nrows {
         let pep = &peptide[row];
@@ -526,12 +544,17 @@ pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
         // group is one more site, before the residues, and counts toward
         // `max_variable_mods` like any other.
         let mut var_sites: Vec<(usize, Vec<&str>)> = Vec::new();
-        let n_term_alternatives: Vec<&str> = rules
-            .variable_n_term
-            .iter()
-            .filter(|(position, _)| term_rule_applies(*position, row_starts_protein))
-            .map(|(_, name)| *name)
-            .collect();
+        // One alternative per modification name, first rule first: a modification with both
+        // a `peptide_n_term` and a `protein_n_term` rule would otherwise be listed twice on a
+        // peptide that starts a protein, and the same `[Name]-` form emitted twice.
+        let mut n_term_alternatives: Vec<&str> = Vec::new();
+        for (position, name) in &rules.variable_n_term {
+            if term_rule_applies(*position, row_starts_protein)
+                && !n_term_alternatives.contains(name)
+            {
+                n_term_alternatives.push(*name);
+            }
+        }
         if !n_term_alternatives.is_empty() {
             var_sites.push((N_TERM_SLOT, n_term_alternatives));
         }
@@ -585,8 +608,17 @@ pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
                         }
                     }
                 }
-                id_c.push(next);
+                // The id is the row's global index across flushed chunks; never wraps u32.
+                let id = u32::try_from(next).map_err(|_| {
+                    anyhow::anyhow!(
+                        "peptidoforms: more than {} peptidoform rows, which their id column \
+                         cannot number; narrow the search space (variable modifications, \
+                         charge range, digest) or split the FASTA",
+                        u32::MAX
+                    )
+                })?;
                 next += 1;
+                id_c.push(id);
                 pepid_c.push(pep_id[row]);
                 base_c.push(base_pep_id);
                 pep_c.push(pep.clone());
@@ -595,12 +627,15 @@ pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
                 label_c.push(label[row].clone());
                 prot_c.push(protein[row].clone());
                 n_term_rows += u64::from(has_n_term);
+                if id_c.len() == WRITE_TABLE_CHUNK_ROWS {
+                    flush!();
+                }
             }
         }
     }
 
     if let Some(range) = mz_range {
-        if id_c.is_empty() && n_enumerated > 0 {
+        if next == 0 && n_enumerated > 0 {
             anyhow::bail!(
                 "peptidoforms: the precursor m/z range [{}, {}] excludes all {n_enumerated} \
                  charge states of these peptides (charges {}..={}); widen \
@@ -627,19 +662,12 @@ pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
         );
     }
 
-    let rows = write_table(
-        p.out,
-        vec![
-            Col::U32("id".into(), id_c),
-            Col::U32("peptide_id".into(), pepid_c),
-            Col::U32("base_peptide_id".into(), base_c),
-            Col::Str("peptide".into(), pep_c),
-            Col::Str("peptidoform".into(), pform_c),
-            Col::I32("charge".into(), charge_c),
-            Col::Str("label".into(), label_c),
-            Col::Str("protein".into(), prot_c),
-        ],
-    )?;
+    // The short last chunk, or the one empty chunk that gives an empty table its columns.
+    if !id_c.is_empty() || next == 0 {
+        flush!();
+    }
+    let file = writer.close_hashed()?;
+    let rows = file.rows;
 
     let elapsed = t0.elapsed().as_millis();
     let show = |m: &ResidueMod| {
@@ -672,7 +700,7 @@ pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
         schema_version: artifact::PEPTIDOFORMS.1,
         stage: "peptidoforms".to_string(),
         rows,
-        content_hash: mumdia_io::hash::blake3_file(p.out)?,
+        content_hash: file.content_hash,
         params,
         stats,
         model_identity: None,
@@ -992,7 +1020,7 @@ mod tests {
                 rows.iter().map(|r| r.2).collect(),
             ));
         }
-        write_table(&path("peptides.parquet"), cols).unwrap();
+        mumdia_io::table::write_table(&path("peptides.parquet"), cols).unwrap();
         let out = path("pf.parquet");
         let result = run(PeptidoformsParams {
             peptides: &path("peptides.parquet"),
@@ -1109,6 +1137,35 @@ mod tests {
             "{forms:?}"
         );
         assert_eq!(forms.len(), 2 * 2 * 2);
+    }
+
+    /// The same variable modification with a `peptide_n_term` and a `protein_n_term` rule is
+    /// one N-terminal alternative on a peptide that starts a protein, not two: no form is
+    /// emitted twice, and such a peptide gets the forms an internal one gets.
+    #[test]
+    fn one_modification_on_both_n_terminal_positions_is_emitted_once() {
+        let rows = [
+            ("SMEQK", "target", true),
+            ("QEMSK", "decoy", true),
+            ("LMNPK", "target", false),
+            ("PNMLK", "decoy", false),
+        ];
+        let mut cfg = acetyl_cfg(2);
+        cfg.variable_mods
+            .push(term("Acetyl", '*', ModPosition::PeptideNTerm));
+        let forms = expand("bothterm", &rows, &cfg, true).unwrap();
+        let unique: HashSet<&(String, String)> = forms.iter().collect();
+        assert_eq!(unique.len(), forms.len(), "{forms:?}");
+        let acetyl = |pep: &str| {
+            forms
+                .iter()
+                .filter(|(f, _)| *f == format!("[Acetyl]-{pep}"))
+                .count()
+        };
+        assert_eq!((acetyl("SMEQK"), acetyl("QEMSK")), (1, 1));
+        assert_eq!((acetyl("LMNPK"), acetyl("PNMLK")), (1, 1));
+        // unmodified, acetyl, oxidation, both: four forms per peptide
+        assert_eq!(forms.len(), 4 * 4);
     }
 
     #[test]

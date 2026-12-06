@@ -8,8 +8,10 @@
 //!    when the ion is quantified in at least `max(2, ceil(R / 2)) - 1` other runs. The
 //!    deviation is `y_j` minus that reference, so a run never enters its own reference.
 //! 2. A first pass fits every run's shift on the deviations of every ion (step 4).
-//! 3. Three passes then select a stable set first. Complete ions (quantified in every run)
-//!    give the profile `D = (y - s) - mean over runs`. The most abundant half (by mean
+//! 3. Three passes then select a stable set first. Complete ions (quantified in every run
+//!    that has at least 200 quantified ions, so a blank or failed run, which step 4 never
+//!    fits, does not decide which ions are complete) give the profile
+//!    `D = (y - s) - mean over runs`. The most abundant half (by mean
 //!    `y`), less the 5% with the largest `|D|`, gives the principal components of the run
 //!    space; every composition effect of a design with `G` sample groups lies in a
 //!    `G - 1`-dimensional subspace. Its dimension `k` is the number of eigenvalues above 3
@@ -17,7 +19,8 @@
 //!    that subspace a mean shift from the coordinate median (Gaussian kernel of bandwidth
 //!    `sigma`, the per-element residual SD outside the subspace, cut at 4 bandwidths, 200
 //!    steps) finds the largest population; the stable ions are the complete ions within
-//!    `2 sigma` of it.
+//!    `2 sigma` of it. A pass that finds fewer than 200 stable ions fits nothing and keeps
+//!    the curves of the pass before it ([`StableFit::kept_earlier_curves`]).
 //! 4. Per run, on the fit ions: at least 200 or the run is not shifted. The global shift
 //!    is the median deviation; the curve is the median deviation of each of
 //!    `min(20, n / 200)` equal-count retention-time bins at the bins' median retention
@@ -128,6 +131,9 @@ pub struct StableInfo {
 pub struct StableFit {
     pub curves: Vec<Curve>,
     pub passes: Vec<StableInfo>,
+    /// A pass after the first found fewer than [`MIN_IONS`] stable ions, too few to fit any
+    /// run, and the curves of the pass before it were kept.
+    pub kept_earlier_curves: bool,
 }
 
 /// The ions-by-runs layout the fit reads: `y[i * runs + j]` the log2 quantity of ion `i` in
@@ -249,7 +255,46 @@ fn symmetric_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
 }
 
 /// The stable set of one pass (a mask over ions), and what selected it.
+///
+/// Selected among the runs that can be fitted at all, those with at least [`MIN_IONS`]
+/// quantified ions: a complete ion is one quantified in every such run. A run that cannot be
+/// fitted (a blank, a failed injection) used to decide completeness too, so one of them in
+/// an experiment left no complete ion, no stable set, and every run of the experiment
+/// without a shift. With every run fittable this is the selection it always was.
 fn stable_set(m: &Matrix, s: &[f64], rank: Option<usize>) -> (Vec<bool>, StableInfo) {
+    let r = m.runs;
+    let live: Vec<usize> = (0..r)
+        .filter(|&j| {
+            (0..m.n_ions)
+                .filter(|&i| m.y[i * r + j].is_finite())
+                .count()
+                >= MIN_IONS
+        })
+        .collect();
+    if live.len() == r {
+        return stable_set_of(m, s, rank);
+    }
+    let rl = live.len();
+    let pick = |v: &[f64]| -> Vec<f64> {
+        (0..m.n_ions)
+            .flat_map(|i| live.iter().map(move |&j| v[i * r + j]))
+            .collect()
+    };
+    let (y, sl) = (pick(m.y), pick(s));
+    let sub = Matrix {
+        y: &y,
+        // Not read by the selection.
+        rt: &[],
+        n_ions: m.n_ions,
+        runs: rl,
+    };
+    // A fixed rank was checked against every run; it still has to leave a residual
+    // dimension among the ones left.
+    stable_set_of(&sub, &sl, rank.map(|k| k.min(rl.saturating_sub(2))))
+}
+
+/// [`stable_set`] over every run of `m`.
+fn stable_set_of(m: &Matrix, s: &[f64], rank: Option<usize>) -> (Vec<bool>, StableInfo) {
     let r = m.runs;
     let mut stable = vec![false; m.n_ions];
     let complete: Vec<usize> = (0..m.n_ions)
@@ -329,7 +374,13 @@ fn stable_set(m: &Matrix, s: &[f64], rank: Option<usize>) -> (Vec<bool>, StableI
         }
     }
     let (vals, vecs) = symmetric_eigen(&cross, r);
-    let lam: Vec<f64> = vals[..r - 1].iter().map(|v| v / nf as f64).collect();
+    // A cross-product matrix has no negative eigenvalue; rounding gives a zero one a sign.
+    // With a negative median, 3 times the median lies BELOW it, every eigenvalue counted as
+    // above, and the automatic rank came out as large as it can be.
+    let lam: Vec<f64> = vals[..r - 1]
+        .iter()
+        .map(|v| (v / nf as f64).max(0.0))
+        .collect();
     let k = match rank {
         Some(k) => k,
         None => {
@@ -375,7 +426,10 @@ fn stable_set(m: &Matrix, s: &[f64], rank: Option<usize>) -> (Vec<bool>, StableI
         })
         .collect();
     let h2 = sigma * sigma;
-    if k > 0 {
+    // Without a residual spread (runs that agree exactly) the kernel has no width: every
+    // scaled distance is 0 / 0 or infinite, and the shift would be a division by a zero
+    // weight. The coordinate median stands.
+    if k > 0 && h2 > 0.0 && h2.is_finite() {
         for _ in 0..MEAN_SHIFT_MAX_ITER {
             let mut sw = 0.0f64;
             let mut swx = vec![0.0f64; k];
@@ -395,6 +449,12 @@ fn stable_set(m: &Matrix, s: &[f64], rank: Option<usize>) -> (Vec<bool>, StableI
                 for c in 0..k {
                     swx[c] += w * t[ci * k + c];
                 }
+            }
+            // No ion within the kernel's cut of `x` (two populations each further than that
+            // from the median between them): `x` stays where it is rather than become 0 / 0,
+            // which made no ion stable and no run shifted.
+            if sw <= 0.0 {
+                break;
             }
             let next: Vec<f64> = swx.iter().map(|v| v / sw).collect();
             let step = next
@@ -490,15 +550,27 @@ pub fn fit(m: &Matrix, rank: Option<usize>) -> StableFit {
     let mut curves: Vec<Curve> = vec![Curve::default(); r];
     let mut passes: Vec<StableInfo> = Vec::new();
     if r < 2 {
-        return StableFit { curves, passes };
+        return StableFit {
+            curves,
+            passes,
+            kept_earlier_curves: false,
+        };
     }
     let need = min_runs(r);
+    let mut kept_earlier_curves = false;
     for pass in 0..=ITERATIONS {
         let s = shift_matrix(m, &curves);
         let (dev, ab) = deviations(m, &s, need);
         let stable = if pass > 0 {
             let (st, info) = stable_set(m, &s, rank);
+            let fits = info.n_stable >= MIN_IONS;
             passes.push(info);
+            // A stable set under `MIN_IONS` fits no run: every curve would go back to no
+            // shift, undoing the pass before. Those curves stay instead.
+            if !fits {
+                kept_earlier_curves = true;
+                continue;
+            }
             Some(st)
         } else {
             None
@@ -529,7 +601,11 @@ pub fn fit(m: &Matrix, rank: Option<usize>) -> StableFit {
         }
         curves = next;
     }
-    StableFit { curves, passes }
+    StableFit {
+        curves,
+        passes,
+        kept_earlier_curves,
+    }
 }
 
 #[cfg(test)]
@@ -563,5 +639,186 @@ mod tests {
         let (vals, vecs) = symmetric_eigen(&a, 2);
         assert!((vals[0] - 3.0).abs() < 1e-14 && (vals[1] - 1.0).abs() < 1e-14);
         assert!((vecs[0].abs() - c).abs() < 1e-14 && (vecs[2].abs() - s).abs() < 1e-14);
+    }
+
+    /// A deterministic pseudo-normal deviate (sum of 12 uniforms) from a 64-bit LCG.
+    struct Rng(u64);
+    impl Rng {
+        fn uniform(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn normal(&mut self) -> f64 {
+            (0..12).map(|_| self.uniform()).sum::<f64>() - 6.0
+        }
+    }
+
+    /// `n_ions` ions in `loads.len()` runs, run `j` loaded `2^loads[j]` times, with `noise`
+    /// log2 units of scatter; `(y, rt)` in the fit's layout.
+    fn runs(n_ions: usize, loads: &[f64], noise: f64, seed: u64) -> (Vec<f64>, Vec<f64>) {
+        let r = loads.len();
+        let mut rng = Rng(seed);
+        let (mut y, mut rt) = (vec![0.0; n_ions * r], vec![0.0; n_ions * r]);
+        for i in 0..n_ions {
+            let base = 15.0 + 5.0 * rng.uniform();
+            for j in 0..r {
+                y[i * r + j] = base + loads[j] + noise * rng.normal();
+                rt[i * r + j] = i as f64;
+            }
+        }
+        (y, rt)
+    }
+
+    fn fit_of(y: &[f64], rt: &[f64], n_ions: usize, r: usize) -> StableFit {
+        fit(
+            &Matrix {
+                y,
+                rt,
+                n_ions,
+                runs: r,
+            },
+            None,
+        )
+    }
+
+    /// One blank run among five loaded differently: the five keep the shifts they had
+    /// without it. With the blank deciding which ions are complete there was no stable set,
+    /// and every run of the experiment lost its shift.
+    #[test]
+    fn a_blank_run_does_not_take_the_shifts_of_the_others() {
+        const N: usize = 1500;
+        let loads = [0.0, 0.5, -0.5, 1.0, -1.0];
+        let (y5, rt5) = runs(N, &loads, 0.03, 7);
+        let five = fit_of(&y5, &rt5, N, 5);
+        assert!(!five.kept_earlier_curves);
+        // The same five and a sixth run without a quantity, then one with fifty.
+        for in_blank in [0usize, 50] {
+            let (mut y6, mut rt6) = (vec![f64::NAN; N * 6], vec![f64::NAN; N * 6]);
+            for i in 0..N {
+                y6[i * 6..i * 6 + 5].copy_from_slice(&y5[i * 5..i * 5 + 5]);
+                rt6[i * 6..i * 6 + 5].copy_from_slice(&rt5[i * 5..i * 5 + 5]);
+                if i < in_blank {
+                    (y6[i * 6 + 5], rt6[i * 6 + 5]) = (12.0, i as f64);
+                }
+            }
+            let six = fit_of(&y6, &rt6, N, 6);
+            assert!(!six.kept_earlier_curves, "{in_blank} ions in the blank");
+            for (j, load) in loads.iter().enumerate() {
+                let c = &six.curves[j];
+                assert!(c.fitted, "run {j}, {in_blank} ions in the blank");
+                assert!((c.global - load).abs() < 0.02, "run {j}: {}", c.global);
+            }
+            assert!(!six.curves[5].fitted && six.curves[5].global == 0.0);
+            let last = six.passes.last().unwrap();
+            assert!(last.n_complete >= N - in_blank && last.n_stable >= MIN_IONS);
+        }
+        // Without a blank the selection is over every run, as it always was.
+        let again = fit_of(&y5, &rt5, N, 5);
+        assert_eq!(again, five);
+    }
+
+    /// Too few stable ions to fit a run (here: too few complete ones) keeps the first
+    /// pass's shifts instead of removing every run's.
+    #[test]
+    fn too_few_stable_ions_keep_the_curves_of_the_pass_before() {
+        const N: usize = 1200;
+        let loads = [0.0, 0.8, -0.8, 0.3];
+        let (mut y, rt) = runs(N, &loads, 0.03, 3);
+        // Every ion but the first 150 misses one of the runs, in turn: each run still has
+        // far more than 200 quantified ions, and only 150 ions are complete.
+        for i in 150..N {
+            y[i * 4 + i % 4] = f64::NAN;
+        }
+        let f = fit_of(&y, &rt, N, 4);
+        assert!(f.kept_earlier_curves);
+        assert_eq!(f.passes.len(), ITERATIONS);
+        assert!(f.passes.iter().all(|p| p.n_complete == 150));
+        // Every run keeps a shift, in the order of the loads (0.8 > 0.3 > 0 > -0.8).
+        let g: Vec<f64> = f.curves.iter().map(|c| c.global).collect();
+        assert!(f.curves.iter().all(|c| c.fitted), "{g:?}");
+        assert!(g[1] > g[3] && g[3] > g[0] && g[0] > g[2], "{g:?}");
+        assert!(g[1] - g[2] > 1.2, "{g:?}");
+    }
+
+    /// Runs that agree exactly but for their load have no residual spread: the kernel has
+    /// no width, and its weights used to be a division by zero that left no ion stable and
+    /// every run without a shift.
+    #[test]
+    fn runs_without_noise_get_their_shifts() {
+        const N: usize = 800;
+        let loads = [0.0, 1.0, -1.0, 0.25];
+        let (y, rt) = runs(N, &loads, 0.0, 11);
+        let f = fit_of(&y, &rt, N, 4);
+        let g: Vec<f64> = f.curves.iter().map(|c| c.global).collect();
+        for c in &f.curves {
+            assert!(c.fitted && c.global.is_finite(), "{g:?}");
+            assert!(c.knot_shift.iter().all(|v| v.is_finite()));
+        }
+        // The run loaded most has the largest shift and the one loaded least the smallest.
+        assert!(
+            g[1] > g[0] && g[1] > g[3] && g[2] < g[0] && g[2] < g[3],
+            "{g:?}"
+        );
+        for p in &f.passes {
+            assert!(p.sigma.is_finite() && p.eigenvalues.iter().all(|v| *v >= 0.0));
+        }
+    }
+
+    /// Two populations each beyond the kernel's cut of the median between them: the mean
+    /// shift finds no ion and stays, instead of dividing by a zero weight.
+    #[test]
+    fn a_mean_shift_without_an_ion_in_reach_stays_finite() {
+        const N: usize = 1000;
+        let r = 4;
+        let mut rng = Rng(5);
+        let (mut y, mut rt) = (vec![0.0; N * r], vec![0.0; N * r]);
+        for i in 0..N {
+            let base = 15.0 + 5.0 * rng.uniform();
+            // Half the ions twofold up in the last two runs, half twofold down.
+            let effect = if i % 2 == 0 { 1.0 } else { -1.0 };
+            for j in 0..r {
+                let e = if j >= 2 { effect } else { 0.0 };
+                y[i * r + j] = base + e + 0.01 * rng.normal();
+                rt[i * r + j] = i as f64;
+            }
+        }
+        let f = fit_of(&y, &rt, N, r);
+        for c in &f.curves {
+            assert!(c.global.is_finite());
+            assert!(c.knot_shift.iter().all(|v| v.is_finite()));
+        }
+        assert!(f.passes.iter().all(|p| p.sigma.is_finite()));
+    }
+
+    /// The automatic rank counts the eigenvalues above three times their median. A zero
+    /// eigenvalue that rounding left negative made that threshold lie below the median.
+    #[test]
+    fn the_automatic_rank_ignores_the_sign_of_a_zero_eigenvalue() {
+        const N: usize = 900;
+        let r = 6;
+        let mut rng = Rng(21);
+        let (mut y, mut rt) = (vec![0.0; N * r], vec![0.0; N * r]);
+        for i in 0..N {
+            let base = 15.0 + 5.0 * rng.uniform();
+            // One composition effect (the last three runs), no other variation at all: one
+            // eigenvalue above zero, the others zero to rounding.
+            let effect = 0.4 * rng.normal();
+            for j in 0..r {
+                y[i * r + j] = base + if j >= 3 { effect } else { 0.0 };
+                rt[i * r + j] = i as f64;
+            }
+        }
+        let f = fit_of(&y, &rt, N, r);
+        for p in &f.passes {
+            assert!(
+                p.eigenvalues.iter().all(|v| *v >= 0.0),
+                "{:?}",
+                p.eigenvalues
+            );
+            assert_eq!(p.k, 1, "{:?}", p.eigenvalues);
+        }
     }
 }

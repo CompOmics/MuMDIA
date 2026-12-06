@@ -7,14 +7,16 @@
 //!
 //! 1. groups the rows that carry a localised modification into isomer groups (source, base
 //!    peptide, modification composition, label) and computes `isomer_group_q`, a picked
-//!    target-decoy q over those groups, the unit to count modified peptides in;
+//!    target-decoy q over those groups, per localised modification, the unit to count
+//!    modified peptides in;
 //! 2. cuts each group's accepted rows (`run_psm_q <= localise.q_max`) into chromatographic
-//!    peaks, per charge (`peaks`); the isomers on one peak share one localisation;
+//!    peaks, per charge and base form, the peptidoform without the localised modification
+//!    (`peaks`); the isomers on one peak share one localisation;
 //! 3. enumerates every placement of the modification's count on its candidate slots, and on
 //!    the decoy residue, whether or not the library carries that placement;
-//! 4. reads every fragment m/z of those placements from the MS2
-//!    scans at the apex (`xic`), and scores the placements by the presence of their
-//!    site-determining ions (`model`);
+//! 4. reads every fragment m/z of those placements that lies in the m/z range the run
+//!    recorded from the MS2 scans at the apex (`xic`), and scores the placements by the
+//!    presence of their site-determining ions (`model`);
 //! 5. turns the log-likelihoods into a posterior at a temperature, fixed or fitted to the
 //!    decoy residue (`calibrate`), and writes the site probabilities and the model and
 //!    decoy-residue false localisation rates to `localisation.parquet`.
@@ -78,6 +80,9 @@ pub struct LocaliseParams<'a> {
     /// The search's FASTA, if any: which peptides start a protein, for a modification whose
     /// N-terminal rule is `protein_n_term`.
     pub fasta: Option<&'a str>,
+    /// `digest.n_term_met_excision`: whether the search took a peptide that follows the
+    /// initiator methionine as starting its protein. Read with `fasta` only.
+    pub n_term_met_excision: bool,
     /// The fragment tolerance when no mass calibration is given (`extract.frag_tol_ppm`).
     pub fallback_tol_ppm: f64,
     pub config_hash: &'a str,
@@ -140,10 +145,23 @@ struct ModRules {
     n_term: NTerm,
 }
 
-/// Whether `pep` starts protein `seq`: at its first residue, or after the initiator
-/// methionine.
-fn starts_protein(seq: &[u8], pep: &[u8]) -> bool {
-    seq.starts_with(pep) || (seq.first() == Some(&b'M') && seq[1..].starts_with(pep))
+/// Whether `pep` starts protein `seq`: at its first residue, or, with `met_excision`
+/// (`digest.n_term_met_excision`, the rule the digest marked protein starts by), after the
+/// initiator methionine.
+fn starts_protein(seq: &[u8], pep: &[u8], met_excision: bool) -> bool {
+    seq.starts_with(pep)
+        || (met_excision && seq.first() == Some(&b'M') && seq[1..].starts_with(pep))
+}
+
+/// Decoy-residue placements are enumerated with the real ones while the total stays within
+/// this many times `localise.max_hypotheses`, which bounds the real placements alone; beyond
+/// it a peak is scored on its real placements only.
+const DECOY_HYPOTHESES_FACTOR: usize = 4;
+
+/// Whether two apex 1/K0, both known, lie further apart than `half_width`: the evidence band
+/// around one does not hold the apex of the other, so the two are not one peak.
+fn im_apart(a: Option<f64>, b: Option<f64>, half_width: f64) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if (x - y).abs() > half_width)
 }
 
 /// One scored row that carries a localised modification.
@@ -167,14 +185,22 @@ struct Row {
     modi: usize,
     split: Split,
     comp: Vec<i64>,
+    /// The peptidoform without the localised modification: the residues and every other
+    /// modification where the identification put it. Rows are on one peak, in a run and
+    /// across runs, only when they share it.
+    base: String,
 }
 
-/// One peak: accepted rows of an isomer group and charge that share a chromatographic peak.
+/// One peak: accepted rows of an isomer group, charge and base form that share a
+/// chromatographic peak.
 struct Peak {
     rows: Vec<usize>,
     rep: usize,
     /// The smallest `elution_lo` and largest `elution_hi` of its rows.
     bounds: Option<(f64, f64)>,
+    /// The representative's apex 1/K0 from `psms_extracted`, when the spectra were read and
+    /// carry ion mobility.
+    im: Option<f64>,
 }
 
 /// What a peak's evidence and model gave.
@@ -198,7 +224,6 @@ struct PeakResult {
     n_common: u32,
     n_common_observed: u32,
     n_real: usize,
-    n_decoy_positions: usize,
     flr_model: Option<f64>,
     flr_decoy: Option<f64>,
 }
@@ -247,7 +272,8 @@ pub(crate) struct RunAnalysis {
     global_d: [f64; N_CLASSES],
     global_f: [f64; N_CLASSES],
     tol_used: f64,
-    /// The candidate-to-decoy residue position ratio over the target peaks with a choice.
+    /// Wrong real placements per decoy-residue placement over the target peaks with a choice
+    /// ([`placement_ratio`]).
     ratio: f64,
     /// The FLR rows (target peaks with a real choice), after [`finish`].
     flr_rows: Vec<usize>,
@@ -349,6 +375,7 @@ fn analyse(p: &LocaliseParams, proteins: &mut Proteins) -> Result<RunAnalysis> {
             candidate_id: candidate_id[r],
             source: wanted_source,
             comp: hypotheses::composition_key(&pform[i]).unwrap_or_default(),
+            base: hypotheses::render(&pform[i], &split, &cfg.mods[modi], &[]),
             pform: pform[i].clone(),
             charge: charge[r],
             decoy: label[r] != "target",
@@ -439,9 +466,9 @@ fn analyse(p: &LocaliseParams, proteins: &mut Proteins) -> Result<RunAnalysis> {
                 .filter(|r| !r.decoy && rules[r.modi].n_term == NTerm::ProteinStart)
             {
                 let starts = r.protein.split(';').any(|acc| {
-                    proteins
-                        .get(acc)
-                        .is_some_and(|seq| starts_protein(seq.as_bytes(), &r.split.residues))
+                    proteins.get(acc).is_some_and(|seq| {
+                        starts_protein(seq.as_bytes(), &r.split.residues, p.n_term_met_excision)
+                    })
                 });
                 if starts {
                     n_term_peptides.insert((r.modi, r.base_peptide_id));
@@ -490,23 +517,38 @@ fn analyse(p: &LocaliseParams, proteins: &mut Proteins) -> Result<RunAnalysis> {
         .iter()
         .map(|r| q_keys[&(r.source, r.base_peptide_id, r.comp.clone())])
         .collect();
-    let is_decoy: Vec<bool> = rows.iter().map(|r| r.decoy).collect();
-    let none = vec![false; rows.len()];
-    let isomer_group_q = crate::stages::rescore::grouped_q(
-        &qkey_of,
-        &rows.iter().map(|r| r.score).collect::<Vec<_>>(),
-        &is_decoy,
-        &none,
-        &none,
-        crate::stages::rescore::QMode::Decoy,
-        1.0,
-    );
+    // One picked competition per localised modification: each is a modification-subset FDR
+    // with its own targets and decoys, so a small class is not accepted on the decoys of a
+    // large one. With one modification this is the single call it always was.
+    let mut isomer_group_q = vec![1.0; rows.len()];
+    for mi in 0..cfg.mods.len() {
+        let of: Vec<usize> = (0..rows.len()).filter(|&r| rows[r].modi == mi).collect();
+        let none = vec![false; of.len()];
+        let q = crate::stages::rescore::grouped_q(
+            &of.iter().map(|&r| qkey_of[r]).collect::<Vec<_>>(),
+            &of.iter().map(|&r| rows[r].score).collect::<Vec<_>>(),
+            &of.iter().map(|&r| rows[r].decoy).collect::<Vec<_>>(),
+            &none,
+            &none,
+            crate::stages::rescore::QMode::Decoy,
+            1.0,
+        );
+        for (&r, q) in of.iter().zip(q) {
+            isomer_group_q[r] = q;
+        }
+    }
 
-    // --- the accepted rows of each group and charge, ascending in apex ---
-    let mut by_gc: BTreeMap<(u32, i32), Vec<usize>> = BTreeMap::new();
+    // --- the accepted rows of each group, charge and base form, ascending in apex ---
+    // The base form (every other modification where it was identified) is in the key: two
+    // rows that differ in where an unlocalised modification sits are different peptides to
+    // the fragment ladder, and do not share one localisation.
+    let mut by_gc: BTreeMap<(u32, i32, &str), Vec<usize>> = BTreeMap::new();
     for (r, row) in rows.iter().enumerate() {
         if row.run_psm_q <= cfg.q_max {
-            by_gc.entry((group_of[r], row.charge)).or_default().push(r);
+            by_gc
+                .entry((group_of[r], row.charge, row.base.as_str()))
+                .or_default()
+                .push(r);
         }
     }
     for members in by_gc.values_mut() {
@@ -597,33 +639,43 @@ fn analyse(p: &LocaliseParams, proteins: &mut Proteins) -> Result<RunAnalysis> {
                 positions.sort_unstable();
             }
             let k = r.split.sites.len();
-            let n_decoy_positions = positions
+            // `max_hypotheses` bounds the real placements. The decoy residue adds none of
+            // the peptide's own: counted in, a tri-phospho peptide with 8 candidate residues
+            // (56 placements) and 4 alanines (220 with them) was not localised at 200.
+            let real: Vec<usize> = positions
                 .iter()
-                .filter(|&&i| r.split.is_decoy_slot(i, dec))
-                .count();
-            match hypotheses::enumerate(&positions, k, cfg.max_hypotheses) {
-                None => PeakResult {
+                .copied()
+                .filter(|&i| !r.split.is_decoy_slot(i, dec))
+                .collect();
+            let Some(real_hyps) = hypotheses::enumerate(&real, k, cfg.max_hypotheses) else {
+                return PeakResult {
                     status: status::TOO_MANY,
                     positions,
-                    n_decoy_positions,
                     ..Default::default()
-                },
-                Some(hyps) => {
-                    let on_decoy: Vec<bool> = hyps
-                        .iter()
-                        .map(|h| h.iter().any(|&i| r.split.is_decoy_slot(i, dec)))
-                        .collect();
-                    let n_real = on_decoy.iter().filter(|&&d| !d).count();
-                    PeakResult {
-                        status: "",
-                        hyps,
-                        on_decoy,
-                        positions,
-                        n_real,
-                        n_decoy_positions,
-                        ..Default::default()
-                    }
-                }
+                };
+            };
+            let with_decoys = if real.len() == positions.len() {
+                None
+            } else {
+                let cap = cfg.max_hypotheses.saturating_mul(DECOY_HYPOTHESES_FACTOR);
+                hypotheses::enumerate(&positions, k, cap)
+            };
+            let (positions, hyps) = match with_decoys {
+                Some(all) => (positions, all),
+                None => (real, real_hyps),
+            };
+            let on_decoy: Vec<bool> = hyps
+                .iter()
+                .map(|h| h.iter().any(|&i| r.split.is_decoy_slot(i, dec)))
+                .collect();
+            let n_real = on_decoy.iter().filter(|&&d| !d).count();
+            PeakResult {
+                status: "",
+                hyps,
+                on_decoy,
+                positions,
+                n_real,
+                ..Default::default()
             }
         })
         .collect();
@@ -682,7 +734,14 @@ fn analyse(p: &LocaliseParams, proteins: &mut Proteins) -> Result<RunAnalysis> {
                     impossible: Counts::default(),
                     sdi: Vec::new(),
                 };
+                // An ion outside the m/z range the run recorded cannot be present whatever the
+                // placement. Counted absent, it lowered the detection rate, and where only
+                // one variant of a fragment lies in range (b1 with and without the
+                // modification) it counted against the placements predicting the other.
                 for (j, ion) in set.ions.iter().enumerate() {
+                    if !sp.observable(ion.mz) {
+                        continue;
+                    }
                     let here = xic::present(&sp.scans, &sel, ion.mz, &sp.mass, sp.tol, band);
                     if set.is_common(j) {
                         ev.common.add(ion.class, here);
@@ -691,6 +750,9 @@ fn analyse(p: &LocaliseParams, proteins: &mut Proteins) -> Result<RunAnalysis> {
                     }
                 }
                 for &(mz, class) in &set.impossible {
+                    if !sp.observable(mz) {
+                        continue;
+                    }
                     ev.impossible.add(
                         class,
                         xic::present(&sp.scans, &sel, mz, &sp.mass, sp.tol, band),
@@ -742,11 +804,17 @@ fn analyse(p: &LocaliseParams, proteins: &mut Proteins) -> Result<RunAnalysis> {
             results[pi] = res;
         }
     }
+    // Each peak's apex 1/K0, for the combination of the runs.
+    if let Some(sp) = &spectra {
+        for pk in peaks.iter_mut() {
+            pk.im = sp.known_im(&rows[pk.rep]);
+        }
+    }
     drop(spectra);
 
-    // The target peaks with a real choice, and their candidate-to-decoy position ratio.
+    // The target peaks with a real choice, and their wrong-real to decoy placement ratio.
     let flr_rows = choice_peaks(&rows, &peaks, &results);
-    let ratio = position_ratio(flr_rows.iter().map(|&pi| results[pi].position_counts()));
+    let ratio = placement_ratio(flr_rows.iter().map(|&pi| results[pi].error_shares()));
     Ok(RunAnalysis {
         source: wanted_source,
         rows,
@@ -795,6 +863,8 @@ struct Spectra {
     tol: f64,
     /// Apex 1/K0 per `(candidate_id, peak_rank)` from `psms_extracted`.
     apex_im: BTreeMap<(u32, i32), f64>,
+    /// The lowest and highest peak m/z of the run's MS2 scans; `None` without a peak.
+    mz_range: Option<(f64, f64)>,
 }
 
 impl Spectra {
@@ -831,6 +901,7 @@ impl Spectra {
             }
             _ => BTreeMap::new(),
         };
+        let mz_range = xic::mz_range(&scans);
         Ok(Spectra {
             scans,
             index,
@@ -838,6 +909,16 @@ impl Spectra {
             mass,
             tol,
             apex_im,
+            mz_range,
+        })
+    }
+
+    /// Whether a fragment at `mz` could have been recorded: its tolerance window reaches into
+    /// the m/z range of the run's MS2 peaks. Always, for a run without a peak.
+    fn observable(&self, mz: f64) -> bool {
+        self.mz_range.is_none_or(|(lo, hi)| {
+            let (a, b) = xic::mz_bounds(mz, &self.mass, self.tol);
+            b >= lo && a <= hi
         })
     }
 
@@ -858,7 +939,7 @@ impl Spectra {
         set: &ions::IonSet,
         cfg: &LocaliseConfig,
     ) -> Option<ApexSelection> {
-        let prec_mz = parse_peptidoform(&r.pform)
+        let prec_mz = parse_peptidoform(hypotheses::bare(&r.pform))
             .map(|pp| pp.precursor_mz(r.charge))
             .unwrap_or(f64::NAN);
         let known_im = self.known_im(r);
@@ -882,9 +963,17 @@ impl Spectra {
         Some((sel, im.map(|c| (c, cfg.im_half_width))))
     }
 
-    /// Whether the summed profile of the fragments rows `a` and `b` (apex `a` first) share has
-    /// a valley between their apexes (`localise.peak_valley_ratio`).
+    /// Whether rows `a` and `b` (apex `a` first) are two peaks: their apex 1/K0, where both
+    /// are known, lie further apart than the evidence band (`localise.im_half_width`), or the
+    /// summed profile of the fragments they share has a valley between their apexes
+    /// (`localise.peak_valley_ratio`). The profile is read in the band of one of them, so
+    /// without the first test an isomer separated in ion mobility alone left no valley and
+    /// was merged into the other's peak.
     fn valley(&self, a: &Row, b: &Row, cfg: &LocaliseConfig) -> bool {
+        let (im_a, im_b) = (self.known_im(a), self.known_im(b));
+        if im_apart(im_a, im_b, cfg.im_half_width) {
+            return true;
+        }
         let zmax = if a.charge >= 3 { 2 } else { 1 };
         let hyps = vec![a.split.sites.clone(), b.split.sites.clone()];
         if hyps[0].len() != hyps[1].len() {
@@ -898,10 +987,10 @@ impl Spectra {
         if shared.is_empty() {
             return false;
         }
-        let prec_mz = parse_peptidoform(&a.pform)
+        let prec_mz = parse_peptidoform(hypotheses::bare(&a.pform))
             .map(|pp| pp.precursor_mz(a.charge))
             .unwrap_or(f64::NAN);
-        let im = self.known_im(a).or_else(|| self.known_im(b));
+        let im = im_a.or(im_b);
         let sel = self
             .index
             .window_scans(&self.scans, prec_mz, im, a.apex_rt, b.apex_rt);
@@ -939,9 +1028,10 @@ fn finish(a: &mut RunAnalysis, cfg: &LocaliseConfig, temperature: f64) {
     }
     a.flr_rows = choice_peaks(&a.rows, &a.peaks, &a.results);
     let flr = flr_of(
-        a.flr_rows
-            .iter()
-            .map(|&pi| (a.results[pi].min_site_prob, a.results[pi].status)),
+        a.flr_rows.iter().map(|&pi| {
+            let r = &a.results[pi];
+            (r.min_site_prob, r.best_posterior(), r.status)
+        }),
         a.ratio,
     );
     for (k, &pi) in a.flr_rows.iter().enumerate() {
@@ -1265,7 +1355,9 @@ fn write(
             "neutral_loss": false,
         }),
         stats,
-        model_identity: Some("localise-sdi-presence-v2".to_string()),
+        // v3: ions outside the recorded m/z range are no evidence, and the false localisation
+        // rates count wrong placements.
+        model_identity: Some("localise-sdi-presence-v3".to_string()),
         elapsed_ms,
     }
     .write_for(p.out)?;
@@ -1318,6 +1410,7 @@ fn peak_of(rows: &[Row], members: Vec<usize>) -> Peak {
         rows: members,
         rep,
         bounds,
+        im: None,
     }
 }
 
@@ -1332,21 +1425,40 @@ fn site_string(s: &Split, positions: &[usize], sp: &[f64]) -> String {
 }
 
 impl PeakResult {
-    /// Its real and decoy-residue candidate positions.
-    fn position_counts(&self) -> (usize, usize) {
-        (
-            self.positions.len() - self.n_decoy_positions,
-            self.n_decoy_positions,
-        )
+    /// Of the placements a wrong call of this peak can land on (every placement but the
+    /// right one, which is a real one), the share off the decoy residue and the share on it:
+    /// `(C(R, k) - 1, C(R + D, k) - C(R, k)) / (C(R + D, k) - 1)` for `k` sites on `R` real
+    /// and `D` decoy-residue positions, read off the enumerated placements.
+    fn error_shares(&self) -> (f64, f64) {
+        let wrong = self.hyps.len().saturating_sub(1);
+        if wrong == 0 {
+            return (0.0, 0.0);
+        }
+        let real = self.n_real.saturating_sub(1);
+        let decoy = self.hyps.len() - self.n_real;
+        (real as f64 / wrong as f64, decoy as f64 / wrong as f64)
+    }
+
+    /// The posterior of the best placement, where one was called.
+    fn best_posterior(&self) -> Option<f64> {
+        self.best.and_then(|b| self.post.get(b).copied())
     }
 }
 
-/// The candidate-to-decoy residue position ratio over `(real, decoy)` position counts; NaN
-/// without a decoy-residue position.
-fn position_ratio(counts: impl Iterator<Item = (usize, usize)>) -> f64 {
-    let (real, decoy) = counts.fold((0usize, 0usize), |a, c| (a.0 + c.0, a.1 + c.1));
-    if decoy > 0 {
-        real as f64 / decoy as f64
+/// Wrong real placements per decoy-residue placement over the peaks' `(real, decoy)` shares
+/// ([`PeakResult::error_shares`]): the factor that turns decoy-residue wins into the wrong
+/// real calls they stand for, if a wrong call lands on any wrong placement of its peak alike
+/// and the peaks err alike. For one peak it is `(C(R, k) - 1) / (C(R + D, k) - C(R, k))`,
+/// which is `(R - 1) / D` for a single site. NaN without a decoy-residue placement.
+///
+/// The ratio of positions `R / D` used before counted the right position among the wrong
+/// ones (twice the factor for two real positions) and, with two or more sites, ignored that
+/// a placement is a decoy win when any one of its sites is on the decoy residue (2 against
+/// 5/9 for two sites on four real and two decoy positions).
+fn placement_ratio(shares: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let (real, decoy) = shares.fold((0.0f64, 0.0f64), |a, c| (a.0 + c.0, a.1 + c.1));
+    if decoy > 0.0 {
+        real / decoy
     } else {
         f64::NAN
     }
@@ -1364,13 +1476,16 @@ fn call_status(best_on_decoy: bool, min_site_prob: f64, threshold: f64) -> &'sta
     }
 }
 
-/// [`flr_curve`] over called peaks `(min_site_prob, status)`.
+/// [`flr_curve`] over called peaks `(min_site_prob, posterior of the best placement, status)`.
 fn flr_of<'a>(
-    peaks: impl Iterator<Item = (Option<f64>, &'a str)>,
+    peaks: impl Iterator<Item = (Option<f64>, Option<f64>, &'a str)>,
     ratio: f64,
 ) -> Vec<(f64, Option<f64>)> {
-    let peaks: Vec<(f64, bool)> = peaks
-        .map(|(p, s)| (p.unwrap_or(0.0), s == status::DECOY_RESIDUE))
+    let peaks: Vec<(f64, f64, bool)> = peaks
+        .map(|(p, joint, s)| {
+            let p = p.unwrap_or(0.0);
+            (p, joint.unwrap_or(p), s == status::DECOY_RESIDUE)
+        })
         .collect();
     flr_curve(&peaks, ratio)
 }
@@ -1406,13 +1521,22 @@ fn share(n: u64, of: u64) -> f64 {
 }
 
 /// The false localisation rates at each peak's own minimum site probability, for peaks
-/// `(min_site_prob, best_on_decoy)`: the model's (the mean `1 - p` of the real localisations
-/// at or above it) and the decoy residue's (decoy wins at or above it, times the
-/// candidate-to-decoy residue ratio, over the real localisations at or above it). Both are
+/// `(min_site_prob, posterior of the best placement, best_on_decoy)`: the model's (over the
+/// real localisations at or above it, the mean of one minus the posterior of the placement
+/// called) and the decoy residue's (decoy wins at or above it, times the wrong-real to decoy
+/// placement ratio, over the real localisations at or above it, at most 1). Both count
+/// wrong placements: a call is a decoy win when any of its sites is on the decoy residue, so
+/// the model's error is that of the whole placement, which for one site is `1 - p`. Both are
 /// made monotone the way q-values are: each is the minimum over every lower threshold.
-pub(crate) fn flr_curve(peaks: &[(f64, bool)], ratio: f64) -> Vec<(f64, Option<f64>)> {
+///
+/// The decoy-residue rate is the plain ratio, without the `+ 1` of a q-value: it reads 0
+/// where no decoy residue won, as it always has, and with few decoy wins it is a point
+/// estimate and not a bound.
+pub(crate) fn flr_curve(peaks: &[(f64, f64, bool)], ratio: f64) -> Vec<(f64, Option<f64>)> {
     let mut order: Vec<usize> = (0..peaks.len()).collect();
-    order.sort_by(|&a, &b| peaks[b].0.total_cmp(&peaks[a].0).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| {
+        crate::stats::cmp_desc_nan_last_f64(peaks[a].0, peaks[b].0).then(a.cmp(&b))
+    });
     let mut raw: Vec<(f64, f64)> = vec![(0.0, f64::NAN); peaks.len()];
     let (mut n_real, mut n_decoy, mut err) = (0usize, 0usize, 0.0f64);
     let mut k = 0;
@@ -1421,18 +1545,18 @@ pub(crate) fn flr_curve(peaks: &[(f64, bool)], ratio: f64) -> Vec<(f64, Option<f
         let p0 = peaks[order[k]].0;
         let mut e = k;
         while e < order.len() && peaks[order[e]].0 == p0 {
-            let (p, on_decoy) = peaks[order[e]];
+            let (_, joint, on_decoy) = peaks[order[e]];
             if on_decoy {
                 n_decoy += 1;
             } else {
                 n_real += 1;
-                err += 1.0 - p;
+                err += 1.0 - joint;
             }
             e += 1;
         }
         let model = if n_real > 0 { err / n_real as f64 } else { 0.0 };
         let decoy = if ratio.is_finite() {
-            n_decoy as f64 * ratio / n_real.max(1) as f64
+            (n_decoy as f64 * ratio / n_real.max(1) as f64).min(1.0)
         } else {
             f64::NAN
         };

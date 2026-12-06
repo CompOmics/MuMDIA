@@ -266,7 +266,17 @@ pub fn plan_weighted(
         Some(w) => windows.iter().map(|&(lo, hi)| w(lo, hi)).collect(),
         None => Vec::new(),
     };
-    if !per_window.iter().any(|w| w.is_finite() && *w > 0.0) {
+    // One weight that is not a finite number at or above zero makes the running total, and
+    // with it every cut, meaningless: the precursor count is used then, as it is when no
+    // window has a positive weight.
+    let unusable = per_window.iter().any(|w| !w.is_finite() || *w < 0.0);
+    if unusable {
+        tracing::warn!(
+            "groups: a window weight is negative or not a finite number; balancing the window \
+             groups on the precursor estimate instead"
+        );
+    }
+    if unusable || !per_window.iter().any(|w| *w > 0.0) {
         per_window = windows
             .iter()
             .map(|&(lo, hi)| est_precursors(stats, lo, hi))
@@ -401,7 +411,7 @@ pub fn window_costs(
 /// which bands START depends on it; results are merged in band order either way.
 pub fn longest_first(cost: &[f64]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..cost.len()).collect();
-    order.sort_by(|&a, &b| cost[b].total_cmp(&cost[a]).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f64(cost[a], cost[b]).then(a.cmp(&b)));
     order
 }
 
@@ -956,6 +966,16 @@ mod tests {
             by_prec
         );
         assert_eq!(plan_weighted(&windows, &stats, 2, None).unwrap(), by_prec);
+        // So is a set with one weight that is not a finite number at or above zero: it
+        // made the running total, and every cut taken against it, meaningless.
+        for bad in [f64::NAN, f64::INFINITY, -5.0] {
+            let one_bad = move |lo: f64, _: f64| if lo < 410.0 { bad } else { 3.0 };
+            assert_eq!(
+                plan_weighted(&windows, &stats, 2, Some(&one_bad)).unwrap(),
+                by_prec,
+                "weight {bad}"
+            );
+        }
     }
 
     #[test]

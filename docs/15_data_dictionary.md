@@ -371,7 +371,7 @@ holds the ion-mobility block below, and the `run_windows` report's stats gain `i
 | `im_window_sizing` | object | under `rt_im_train.im_window_sizing = seed_decoy_corrected` (the default) only: `{mode, q_max, seed_targets, seed_decoys, decoy_corrected_p_im, applied}`, the seed PSMs up to `q_max` that entered the estimate, the decoy-corrected `p_im` residual (null when targets minus decoys were fewer than 100) and whether it widened `w_im` |
 | `im_class_offset` | object | under `rt_im_train.im_class_offset` only (docs/08 section 7b): `{q_max, min_true, classes}`, with one `{charge, c_terminal, offset, seed_targets, seed_decoys, anchors}` per charge and C-terminal residue class (`K/R` or `other`) that took an offset on the calibrated 1/K0 |
 | `im_holdout_frac` | number | fraction of anchor base peptides held out (the constant 0.3) |
-| `im_window_floor` | object | second pass of match-between-runs only, on a run whose first pass had a finite `w_im`: `{floor, configured, first_pass_w_im, source}`, the `im_window_min` applied (the larger of the configured value and the first pass's `w_im`) and the first-pass `cal.json` it came from |
+| `im_window_floor` | object | a pass whose 1/K0 window is floored from an earlier pass's `w_im`: `{floor, configured, first_pass_w_im, source}`, with `source` the earlier `cal.json`. In the second pass of match-between-runs, on a run whose first pass had a finite `w_im`, it also carries `rule = "fragment_width"`, `frag_im_half_width` (0.021) and `fitted_w_im`: `floor` is `hypot(fitted_w_im, frag_im_half_width)` capped at `first_pass_w_im`, and `w_im` the larger of it and `fitted_w_im` (`im_window_min` stays the configured value). In the final pass of a run recalibrated from its bootstrap search there is no `rule`, and `floor` is the `im_window_min` applied, the larger of the configured value and the bootstrap pass's `w_im` |
 | `im_n_holdout` | integer or null | held-out anchors |
 | `im_holdout_resid_abs_median` | number or null | median held-out absolute residual (1/K0) |
 | `im_holdout_resid_p_im` | number or null | held-out residual at `p_im`, before the multiplier |
@@ -429,7 +429,10 @@ place, and keeps version 4: per rank-0 row, `apex_rt` and `apex_im` under `retra
 (the re-picked apex and its band centre); `apex_intensity` and `n_matched_fragments` read
 from the rebuilt fragment traces at the apex; `ms1_mono`, `ms1_iso1` and `ms1_iso2` read
 from the rebuilt MS1 traces at the apex, null only where extract had none and the raw trace
-is 0 there. `ms1_isom1`, `apex_im_mad` and `ms1_apex_im` keep extract's values. A row whose
+is 0 there; `ms1_isom1`, summed from the raw events at the apex in the band the `ms1_mono`
+point reads, under the same null rule; and, for a re-picked candidate, `apex_im_mad` and
+`ms1_apex_im` from the raw events at the new apex (null without raw signal there). A
+candidate that was not re-picked keeps extract's `apex_im_mad` and `ms1_apex_im`. A row whose
 candidate has no rebuilt rows keeps all of extract's values. The table's report records
 the patch under `params.retrace` (`patched_columns` and the row counts). Before 0.15.0,
 `retrace.apex_features` also appended a column `imc_ref_w`; a table that carries it still
@@ -522,7 +525,7 @@ grid are available.
 | `candidate_id` | UInt32 | no | - | library candidate id |
 | `frag_name` | Utf8 | no | - | fragment name (or `ms1_mono`/`ms1_iso1`/`ms1_iso2`) |
 | `frag_mz` | Float64 | no | m/z | theoretical fragment m/z (precursor m/z for MS1 rows) |
-| `frag_obs_mz` | Float64 | no | m/z | intensity-weighted observed m/z; falls back to `frag_mz` |
+| `frag_obs_mz` | Float64 | no | m/z | intensity-weighted observed m/z; falls back to `frag_mz`. On a fragment row retrace rebuilt: the m/z of its raw events around the apex (docs/09 section 9) |
 | `predicted_intensity` | Float32 | no | relative | library predicted intensity (0.0 for MS1 rows) |
 | `rt` | LargeList\<Float32\> | yes | s | XIC retention times (empty for a never-observed transition) |
 | `intensity` | LargeList\<Float32\> | yes | counts | XIC intensities aligned to `rt` |
@@ -1246,7 +1249,7 @@ flags and the earliest rejection reason.
 | `extracted` | integer | candidates with accepted peaks |
 | `competed` | integer | competition survivors |
 | `reported` | integer | candidates reported at threshold |
-| `trace_recall` | number | extracted / search_space |
+| `trace_recall` | number | the library's candidates present in `psms` / search_space |
 | `waterfall` | object | map of rejection-reason code to count |
 
 ---
@@ -1286,7 +1289,7 @@ provenance for reproducibility. Top-level `Manifest`:
 | `artifacts` | object | map of logical name to `ArtifactRecord` |
 | `protein_annotations_missing` | object | only for a search from a library without protein annotations ("protein_annotations" above): `lib_precursors`, the library, and `warning`, the text the search logged; `run-experiment` writes it in the `experiment` block of `experiment_manifest.json` |
 | `rt_calibration_missing` | array | only when the run had no retention-time calibration: one `{run, pass, calibration_status, n_train, cal_json}` per uncalibrated run (`stages/rt_health.rs`); `run-experiment` writes it in the `experiment` block of `experiment_manifest.json`, with `pass` `first_pass` or `second_pass` |
-| `lfq_normalisation` | object | `experiment_manifest.json` only, in its `experiment` block: `scope` (`all`, `condition`, `none`, `quant.normalisation_scope`), `method` (`median_ratio`, or `none` when no size factor was applied) and `size_factors`, the path of `lfq_size_factors.tsv` |
+| `lfq_normalisation` | object | `experiment_manifest.json` only, in its `experiment` block: `scope` (`all`, `condition`, `none`, `quant.normalisation_scope`), `method` (`median_ratio`; `none` when no size factor was applied; `pre_normalised` when none was applied because the LFQ read the normalised quantities, `quant.normalisation_lfq`) and `size_factors`, the path of `lfq_size_factors.tsv` |
 | `conditions` | object | `experiment_manifest.json` only, in its `experiment` block, when any run has a condition (`--condition`, `--sample-sheet`, `experiment.conditions`): run name -> condition |
 | `run_inputs` | array | `experiment_manifest.json` only, in its `experiment` block, when the run names were derived from the inputs (no `--run-names`, `experiment.run_naming = "input"`): one `{name, source, input, converted}` per run, in run-index order, with `name` the run's directory and column name, `source` its index in the pooled tables, `input` the path as given and `converted` the mzML converted from a vendor input (null for an mzML input). `experiment.runs` lists the names under every naming |
 
@@ -1360,7 +1363,7 @@ the best q (`report.rs:90,105-108`). Targets only, filtered on
 | `protein` | `protein` | the PSM's protein string, not the inferred group |
 | `q_value` | `peptide_q_value` | **base-peptide** q, six decimals |
 | `score` | `score` | rescorer score, four decimals |
-| `quantity` | `peptide_quant.parquet` joined on `(peptidoform, charge)` | empty when the precursor was not quantifiable or no `--peptide-quant` was passed (`report.rs:39-45,61-72`) |
+| `quantity` | `peptide_quant.parquet` joined on `(peptidoform, charge)`; of several quant rows of one key, the largest positive finite quantity | empty when the precursor was not quantifiable or no `--peptide-quant` was passed (`report.rs:39-45,61-72`) |
 | `is_transferred` | `is_transferred` of a scored table written before 0.15.0, `false` otherwise | `true` when the row was admitted as a match-between-runs transfer (removed in 0.15.0) rather than on its q |
 | `transfer_q` | `transfer_q` of such a table | the transfer q the row was accepted at, six decimals; empty on every other row |
 | `protein_ids`, `protein_names`, `genes` | `protein_annotations` joined on `protein` | after every other column (the localisation columns included); empty without annotations |

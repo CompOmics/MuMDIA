@@ -1253,16 +1253,19 @@ PYEOF
     --run-names a --run-names b --run-names c --threads 32 \
     --out-dir "$work/exp_auto" --config "$work/exp_auto.json" > "$work/exp_auto.log" 2>&1 \
     || { tail -30 "$work/exp_auto.log"; echo "run-experiment with parallel_runs = auto failed"; exit 1; }
-if [ "$(uname -s)" = "Linux" ]; then
-    grep "each in a pool of its own (parallel_runs = auto)" "$work/exp_auto.log" \
-        | grep -q "parallel_runs=2" \
-        || { grep "parallel_runs" "$work/exp_auto.log"; \
-             echo "parallel_runs = auto did not run two chains at once in their own pools"; exit 1; }
-else
-    grep -q "no memory reading on this platform, so one run at a time" "$work/exp_auto.log" \
-        || { grep "parallel_runs" "$work/exp_auto.log"; \
-             echo "parallel_runs = auto without a memory reading did not run one chain at a time"; exit 1; }
-fi
+case "$(uname -s)" in
+    Linux|MINGW*|MSYS*|CYGWIN*)
+        grep "each in a pool of its own (parallel_runs = auto)" "$work/exp_auto.log" \
+            | grep -q "parallel_runs=2" \
+            || { grep "parallel_runs" "$work/exp_auto.log"; \
+                 echo "parallel_runs = auto did not run two chains at once in their own pools"; exit 1; }
+        ;;
+    *)
+        grep -q "no memory reading on this platform, so one run at a time" "$work/exp_auto.log" \
+            || { grep "parallel_runs" "$work/exp_auto.log"; \
+                 echo "parallel_runs = auto without a memory reading did not run one chain at a time"; exit 1; }
+        ;;
+esac
 (cd "$work/exp3" && find . -type f \( -name '*.parquet' -o -name '*.tsv' \) | sort) \
     > "$work/exp3_files.txt"
 (cd "$work/exp_auto" && find . -type f \( -name '*.parquet' -o -name '*.tsv' \) | sort) \

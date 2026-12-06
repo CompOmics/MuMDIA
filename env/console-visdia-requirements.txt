@@ -45,7 +45,7 @@
 # chromatograms.parquet (second_pass/<run>/ for a second pass), and the precursor page
 # draws them as the engine's cycle values with the per-step samples of
 # chromatograms.parquet behind them; a run without the table is drawn as before.
-# Checked on 2026-11-13 on horntail: a fresh pip install of this file resolved duckdb 1.5.6
+# Checked on 2026-11-13 on server E: a fresh pip install of this file resolved duckdb 1.5.6
 # and the viewer read a ZT Scan run with chromatograms_q1.parquet v6 (200 of 200 sampled
 # targets drawn from it, values equal to the viewer's own collapse of the steps) and the
 # same run without it (the fallback).

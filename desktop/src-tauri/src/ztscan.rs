@@ -80,7 +80,7 @@ fn probe_with(
     }
 }
 
-/// Probe every path with `census`, [`PROBES_AT_ONCE`] at a time, in the order given.
+/// Probe every path with `census`, `PROBES_AT_ONCE` at a time, in the order given.
 pub fn probe_all_with(
     paths: &[String],
     census: &(dyn Fn(&str) -> Result<serde_json::Value, String> + Sync),
@@ -175,7 +175,6 @@ mod tests {
             [
                 "convert.isolation_half_width",
                 "extract.q1_fragments",
-                "extract.q1_traces",
                 "features.q1_consistency",
                 "features.q1_deconvolved",
                 "features.q1_fragment_features",

@@ -81,7 +81,40 @@ pub(crate) fn refuse_unsupported_on_4d(cfg: &Config, inputs: &[String]) -> Resul
              only. Turn all three off."
         );
     }
+    let off = im_evidence_keys_off(cfg);
+    if !off.is_empty() {
+        tracing::warn!(
+            input = %tdf,
+            off = %off.join(", "),
+            "diaPASEF input, but these 1/K0 keys are off, so the ion mobility of the spectra \
+             is not used there. They are off by default until each is validated as a default \
+             (docs/35_diapasef.md section 14); on one E. coli diaPASEF run the search found \
+             8,735 peptides at 1% without them and 12,624 with the recipe (section 11). \
+             Start from configs/examples/diapasef.json, which sets them, or set them in your \
+             configuration."
+        );
+    }
     Ok(())
+}
+
+/// The 1/K0 evidence keys of the diaPASEF recipe that `cfg` leaves off: the fragment 1/K0
+/// gate, the ion-mobility feature family and the raw-event trace rebuild. `auto` counts as
+/// on (it resolves to on for spectra with 1/K0). Their defaults stay off until the paired
+/// entrapment arm of each is measured (docs/35_diapasef.md section 14, arm T12; the
+/// promotion policy of docs/20), so a diaPASEF search without the recipe is told instead.
+fn im_evidence_keys_off(cfg: &Config) -> Vec<&'static str> {
+    use mumdia_core::config::{ImFeatures, ImGate};
+    let mut off = Vec::new();
+    if cfg.extract.im_gate == ImGate::Off {
+        off.push("extract.im_gate");
+    }
+    if cfg.features.im_features == ImFeatures::Off {
+        off.push("features.im_features");
+    }
+    if !cfg.retrace.enabled {
+        off.push("retrace.enabled");
+    }
+    off
 }
 
 /// Validate inputs and sidecar configuration before any multi-minute compute,
@@ -173,6 +206,8 @@ pub(crate) fn refuse_decoy_free_digest(cfg: &Config) -> Result<()> {
 
 pub fn run(p: RunParams) -> Result<()> {
     let t0 = Instant::now();
+    // Early removals a failed run into this directory left recorded are not this run's.
+    crate::retain::begin(std::path::Path::new(p.out_dir));
     // The time from here to the first stage, by step (`prestage::PreStageTimer`).
     let mut pre = crate::prestage::PreStageTimer::start("run");
     // Fill in the sidecar interpreters and the worker directory before anything is
@@ -640,6 +675,7 @@ pub fn run(p: RunParams) -> Result<()> {
             seed: &seed,
             out_dir: p.out_dir,
             lent_ms2,
+            library: None,
             manifest: Some(&mut man),
             retrace: true,
             extras: Default::default(),
@@ -744,6 +780,7 @@ pub fn run(p: RunParams) -> Result<()> {
             cfg: &cfg.localise,
             variable_mods: &cfg.peptidoforms.variable_mods,
             fasta: p.fasta,
+            n_term_met_excision: cfg.digest.n_term_met_excision,
             fallback_tol_ppm: cfg.extract.frag_tol_ppm,
             config_hash: &ch,
         })?;
@@ -1140,6 +1177,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The warning a diaPASEF search gets names the 1/K0 evidence keys left off: all three
+    /// at the defaults (which stay off), none with the recipe, and `auto` counts as on.
+    #[test]
+    fn a_diapasef_search_is_told_which_im_keys_are_off() {
+        assert_eq!(
+            im_evidence_keys_off(&Config::default()),
+            ["extract.im_gate", "features.im_features", "retrace.enabled"]
+        );
+        let recipe = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../configs/examples/diapasef.json"
+        );
+        // Absent in some checkout layouts, as in the shipped-config test of mumdia-core.
+        if let Ok(text) = std::fs::read_to_string(recipe) {
+            let c = Config::from_json(&text).unwrap();
+            assert!(im_evidence_keys_off(&c).is_empty());
+        }
+        let auto = Config::from_json(
+            r#"{"extract":{"im_gate":"auto"},"features":{"im_features":"auto"}}"#,
+        )
+        .unwrap();
+        assert_eq!(im_evidence_keys_off(&auto), ["retrace.enabled"]);
+    }
+
     /// Two configurations that used to fail only mid-run are refused by the preflight: a
     /// FASTA search with `digest.decoy.strategy = none`, and an imported-library search under
     /// `library_irt = auto` whose DeepLC interpreter path does not exist. Each is refused only
@@ -1196,8 +1257,9 @@ mod tests {
             check(&stale, false).is_ok(),
             "a FASTA run does not re-predict a library"
         );
+        // A bare name the system finds, whatever interpreters this machine has.
         let mut on_path = base.clone();
-        on_path.predict_frag.deeplc_python = Some("python3".into());
+        on_path.predict_frag.deeplc_python = Some(if cfg!(windows) { "cmd" } else { "sh" }.into());
         assert!(check(&on_path, true).is_ok(), "found on PATH by discovery");
         stale.rt_im_train.library_irt = mumdia_core::config::LibraryIrt::Library;
         assert!(

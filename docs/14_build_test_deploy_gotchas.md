@@ -165,7 +165,7 @@ toolchain (`STATUS_ILLEGAL_INSTRUCTION`); MuMDIA never uses Arrow IPC, so loweri
 just that one crate's optimization avoids the crash with no runtime cost.
 
 **Target directory off OneDrive.** `.cargo/config.toml` sets
-`build.target-dir = "C:/Users/robbi/mumdia_build"` (`config.toml:5`). Building
+`build.target-dir = "C:/Users/<user>/mumdia_build"` (`config.toml:5`). Building
 under the OneDrive-synced tree causes sync churn to lock and corrupt incremental
 build artifacts, surfacing as nondeterministic `STATUS_ACCESS_VIOLATION` compiler
 crashes. This file is machine-specific and gitignored; the committed
@@ -547,7 +547,7 @@ the modification time of its `last_used` file, which every store writes and ever
 rewrites (the library cache before it copies, the projection cache before it reads). An
 entry used within the last hour is never removed, so a run reading one keeps it even when
 the caches are over the bound, and the run then warns instead. Removal renames the entry
-aside first (`<key>.evicted-<pid>-<ns>`), so a reader finds a whole entry or none, and
+aside first (`<key>.evicted-<pid>-<ns>-<n>`), so a reader finds a whole entry or none, and
 temporary or set-aside directories (`.partial-`, `.tmp-`, `.broken-`, `.evicted-`) left for
 an hour are removed. Nothing else in a cache directory is touched: only names that are a
 24- or 40-character lowercase hex key, or one of those derived from it, count as the
@@ -919,7 +919,8 @@ It is strict on the weekly scheduled run and advisory on a pull request, because
 advisory lands independently of any pull request and a strict gate would fail
 changes that did not cause it. The same job uploads `pip freeze --all` per
 environment as a 90-day artifact, which is the only record of what a given build
-actually installed. The permanent fix is `scripts/pyproject.toml` (docs/22, WP4).
+actually installed. The permanent fix is declaring the dependencies in `scripts/pyproject.toml` (docs/22,
+WP4); the file exists but carries metadata and lint configuration only.
 
 **Base images are pinned by digest.** A tag is mutable, so `rust:1.96-bookworm` is
 repointed by its publisher and a rebuild of the same commit can produce a different

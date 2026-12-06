@@ -14,6 +14,7 @@
 //! Contract: `NAMES` and `values(&Evidence)` return the same number of items in
 //! the same order; every value is finite; label-blind; emitted for every PSM.
 use super::Evidence;
+use crate::stats::std_sample;
 
 pub const NAMES: &[&str] = &[
     "frag_mass_err_median",     // median signed ppm over matched fragments
@@ -27,22 +28,6 @@ pub const NAMES: &[&str] = &[
     "frac_top3_pred_observed",  // fraction of the top-3 predicted ions actually observed
     "frac_top5_pred_observed",  // fraction of the top-5 predicted ions actually observed
 ];
-
-fn mean(v: &[f64]) -> f64 {
-    if v.is_empty() {
-        0.0
-    } else {
-        v.iter().sum::<f64>() / v.len() as f64
-    }
-}
-
-fn std(v: &[f64]) -> f64 {
-    if v.len() < 2 {
-        return 0.0;
-    }
-    let m = mean(v);
-    (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (v.len() as f64 - 1.0)).sqrt()
-}
 
 /// Linear-interpolated percentile (q in [0,1]) of an unsorted slice.
 fn percentile(sorted: &[f64], q: f64) -> f64 {
@@ -67,7 +52,7 @@ fn frac_top_pred_observed(pred: &[f64], obs: &[f64], k: usize) -> f64 {
         return 0.0;
     }
     let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&a, &b| pred[b].total_cmp(&pred[a]));
+    idx.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f64(pred[a], pred[b]));
     let take = k.min(n);
     if take == 0 {
         return 0.0;
@@ -82,7 +67,8 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         .mass_err_ppm
         .iter()
         .zip(&e.obs_apex)
-        .filter(|(_, &o)| o > 0.0)
+        // Finite only: one NaN or infinite error made the range and the IQR non-finite.
+        .filter(|(m, &o)| o > 0.0 && m.is_finite())
         .map(|(&m, _)| m)
         .collect();
 
@@ -100,7 +86,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         let range = s[s.len() - 1] - s[0];
         (med, abs_med, iqr, max_abs, range)
     };
-    let err_std = std(&errs);
+    let err_std = std_sample(&errs);
 
     // Evidence spread over observed intensity.
     let obs_pos: Vec<f64> = e.obs_apex.iter().cloned().filter(|&x| x > 0.0).collect();
@@ -215,6 +201,30 @@ mod tests {
             .position(|n| *n == "frag_mass_err_max_abs")
             .unwrap();
         assert!(v[maxabs_i] <= 1.0 + 1e-9); // 999 excluded, only |1|,|-1|
+    }
+
+    #[test]
+    fn a_non_finite_mass_error_is_left_out_like_an_unobserved_fragment() {
+        // The six mass-error values of an observed fragment with a NaN error are those of
+        // the two finite errors alone.
+        let pred = vec![9.0, 5.0, 1.0];
+        let dirty = values(&ev(
+            pred.clone(),
+            vec![8.0, 4.0, 2.0],
+            vec![1.0, -1.0, f64::NAN],
+        ));
+        let clean = values(&ev(pred, vec![8.0, 4.0, 0.0], vec![1.0, -1.0, 999.0]));
+        assert_eq!(dirty[..6], clean[..6]);
+        let range_i = NAMES
+            .iter()
+            .position(|n| *n == "frag_mass_err_range")
+            .unwrap();
+        assert_eq!(dirty[range_i], 2.0);
+        // A NaN predicted intensity is not one of the "top" predicted ions.
+        assert_eq!(
+            frac_top_pred_observed(&[f64::NAN, 5.0, 3.0], &[0.0, 1.0, 1.0], 2),
+            1.0
+        );
     }
 
     #[test]

@@ -514,12 +514,12 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
     let mut bands: Vec<Band> = Vec::new();
     // Estimated cost per band index, filled once the run's MS2 is decoded below.
     let mut band_cost: BTreeMap<usize, f64> = BTreeMap::new();
-    // Bands in flight are driven from the rayon pool, and each one's extraction blocks its
-    // own thread on the accumulation channel while the probing tasks run on the others. A
-    // band in flight therefore occupies a worker that cannot do the work it is waiting for,
-    // and `groups.parallel >= threads` deadlocks: every worker parks and no task is left to
-    // feed them. Reproduced on the fixture with `parallel = 2, --threads 2` (the process sat
-    // at 0.1 s of CPU indefinitely). Leave at least one worker free.
+    // Bands in flight are driven from the rayon pool. When each one's extraction parked its
+    // thread on the accumulation channel, `groups.parallel >= threads` deadlocked (reproduced
+    // on the fixture with `parallel = 2, --threads 2`). Extraction now executes pool work
+    // while it waits (`extract::recv_participating`), so that deadlock is gone; the bound is
+    // kept because lifting it changes how many bands are resident at once and no other
+    // blocking wait of a band was re-checked. Leave at least one worker free.
     let threads = rayon::current_num_threads();
     let par = {
         let want = cfg.groups.parallel.max(1);
@@ -1011,6 +1011,7 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
                 }),
                 trace_pad: None,
                 retrace_skeleton: None,
+                library: None,
                 chrom_im: cfg
                     .features
                     .im_features

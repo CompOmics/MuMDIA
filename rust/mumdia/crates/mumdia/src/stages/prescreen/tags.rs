@@ -59,7 +59,13 @@ impl Alphabet {
             let (r, n) = s.split_once(':').ok_or_else(|| {
                 anyhow::anyhow!("prescreen.tags.extra_mods entry '{s}' must be RESIDUE:Name")
             })?;
-            variable.push((r.as_bytes()[0].to_ascii_uppercase(), n.to_string()));
+            let residue = super::single_residue(r).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "prescreen.tags.extra_mods entry '{s}': '{r}' is not one residue letter \
+                     (RESIDUE:Name, e.g. C:Farnesyl)"
+                )
+            })?;
+            variable.push((residue, n.to_string()));
         }
         Alphabet::build(&fixed, &variable)
     }
@@ -76,19 +82,36 @@ impl Alphabet {
             names: Vec::new(),
             states: Vec::new(),
         };
+        // The plain (or fixed) state of residue `r`: its delta and its name.
+        let plain_of = |r: u8| -> Result<(f64, String)> {
+            Ok(
+                match fixed.iter().find(|(fr, _)| fr.to_ascii_uppercase() == r) {
+                    Some((_, n)) => (delta(n)?, format!("{}[{n}]", r as char)),
+                    None => (0.0, (r as char).to_string()),
+                },
+            )
+        };
         for &r in PLAIN {
             let base = residue_mass(r).expect("standard residue");
-            let fx = fixed.iter().find(|(fr, _)| fr.to_ascii_uppercase() == r);
-            let (d, name) = match fx {
-                Some((_, n)) => (delta(n)?, format!("{}[{n}]", r as char)),
-                None => (0.0, (r as char).to_string()),
-            };
+            let (d, name) = plain_of(r)?;
             let s = a.masses.len() as u16;
             a.masses.push(base + d);
             a.names.push(name);
             a.states.push((r, d, s));
             if r == b'L' {
-                a.states.push((b'I', d, s));
+                // I is L to a mass difference only while the two carry the same fixed
+                // delta. A fixed modification on one of them alone separates them, and I
+                // then has a state of its own (a rule on I used to be dropped, and one on L
+                // alone left a plain I without any state).
+                let (di, name_i) = plain_of(b'I')?;
+                if (di - d).abs() < STATE_MASS_TOL {
+                    a.states.push((b'I', d, s));
+                } else {
+                    let si = a.masses.len() as u16;
+                    a.masses.push(base + di);
+                    a.names.push(name_i);
+                    a.states.push((b'I', di, si));
+                }
             }
         }
         for (r, n) in variable {
@@ -113,8 +136,22 @@ impl Alphabet {
                 .push(residue_mass(r).expect("standard residue") + d);
             a.names.push(format!("{}[{n}]", r as char));
             a.states.push((r, d, s));
-            if r == b'L' {
-                a.states.push((b'I', d, s));
+            // The other of I and L reads the same state while their plain states are one
+            // (a rule on L always did this for I; a rule on I now does it for L).
+            let twin = match r {
+                b'L' => Some(b'I'),
+                b'I' => Some(b'L'),
+                _ => None,
+            };
+            if let Some(t) = twin {
+                let shares_plain = a.states.iter().any(|&(x, _, ps)| x == t && ps == plain.1);
+                let has = a
+                    .states
+                    .iter()
+                    .any(|&(x, y, _)| x == t && (y - d).abs() < STATE_MASS_TOL);
+                if shares_plain && !has {
+                    a.states.push((t, d, s));
+                }
             }
         }
         Ok(a)
@@ -162,10 +199,11 @@ impl Alphabet {
         f.min(r)
     }
 
-    /// Full key: trimer code and fragment charge.
+    /// Full key: trimer code and fragment charge (at least 1; a charge below it is read as 1
+    /// rather than wrapping the key).
     #[inline]
     pub fn key(&self, code: u32, z: i32) -> u32 {
-        code + self.n() * self.n() * self.n() * (z as u32 - 1)
+        code + self.n() * self.n() * self.n() * (z.max(1) as u32 - 1)
     }
 }
 
@@ -179,8 +217,16 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// Exact allocation: one pass counts, one fills. `mz` ascending.
+    /// Exact allocation: one pass counts, one fills. `mz` ascending. No edge at a charge
+    /// below 1, which has no m/z spacing.
     pub fn build(mz: &[f64], z: i32, tol: f64, alpha: &Alphabet) -> Graph {
+        if z < 1 {
+            return Graph {
+                off: vec![0; mz.len() + 1],
+                target: Vec::new(),
+                label: Vec::new(),
+            };
+        }
         let zf = z as f64;
         let steps: Vec<(f64, u32)> = alpha
             .masses
@@ -304,6 +350,49 @@ mod tests {
         assert_eq!(a.canonical(g, s, p), a.canonical(p, s, g));
         let code = a.canonical(g, s, p);
         assert_ne!(a.key(code, 1), a.key(code, 2));
+        // A charge below 1 neither wraps the key nor builds an edge.
+        assert_eq!(a.key(code, 0), a.key(code, 1));
+        assert_eq!(a.key(code, -3), a.key(code, 1));
+        let gr = Graph::build(&[200.0, 257.0215], 0, 0.005, &a);
+        assert!(gr.target.is_empty() && gr.edges(0).is_empty() && gr.edges(1).is_empty());
+    }
+
+    /// I and L are one state while they weigh the same, and a rule on either reaches both;
+    /// a fixed modification on one alone separates them into two states instead of leaving
+    /// the modified one (a rule on I) or the plain one (a rule on L) without any.
+    #[test]
+    fn isoleucine_and_leucine_rules_are_read_alike() {
+        let ox = 15.994_914_62;
+        // A variable rule on I alone or on L alone gives both the state.
+        for r in [b'I', b'L'] {
+            let a = Alphabet::build(&[], &[(r, "Oxidation".into())]).unwrap();
+            assert_eq!(a.n(), 20, "{}", r as char);
+            assert!(a.state(b'I', ox).is_some(), "{}", r as char);
+            assert_eq!(a.state(b'I', ox), a.state(b'L', ox), "{}", r as char);
+            assert_eq!(a.state(b'I', 0.0), a.state(b'L', 0.0));
+        }
+        // A fixed rule on I alone: I and L differ in mass, so each has its own state.
+        let a = Alphabet::build(&[(b'I', "Oxidation".into())], &[]).unwrap();
+        assert_eq!(a.n(), 20);
+        let (i, l) = (a.state(b'I', ox).unwrap(), a.state(b'L', 0.0).unwrap());
+        assert_ne!(i, l);
+        assert!(a.state(b'I', 0.0).is_none() && a.state(b'L', ox).is_none());
+        assert!((a.masses[i as usize] - a.masses[l as usize] - ox).abs() < 1e-6);
+        // A fixed rule on L alone leaves plain I a state.
+        let a = Alphabet::build(&[(b'L', "Oxidation".into())], &[]).unwrap();
+        assert_eq!(a.n(), 20);
+        assert!(a.state(b'I', 0.0).is_some() && a.state(b'L', ox).is_some());
+        assert_ne!(a.state(b'I', 0.0), a.state(b'L', ox));
+        // The same fixed rule on both keeps them one state.
+        let both = [
+            (b'I', "Oxidation".to_string()),
+            (b'L', "Oxidation".to_string()),
+        ];
+        let a = Alphabet::build(&both, &[]).unwrap();
+        assert_eq!(a.n(), 19);
+        assert_eq!(a.state(b'I', ox), a.state(b'L', ox));
+        let t = a.tokenise("PEPTI[Oxidation]DEK").unwrap();
+        assert!(t.iter().all(|s| s.is_some()), "{t:?}");
     }
 
     #[test]

@@ -14,6 +14,7 @@
 //! back to 0.0 only when MS1 is absent or the XIC is too short. All values are
 //! guarded finite and bounded (see `ratio`).
 use super::Evidence;
+use crate::stats::{argmax, fin};
 use crate::stats::{cosine, pearson, spectral_angle};
 use mumdia_core::constants::PROTON;
 
@@ -53,16 +54,6 @@ pub const NAMES: &[&str] = &[
 ];
 
 const EPS: f64 = 1e-9;
-
-/// Finite guard: replace NaN/Inf with 0.0.
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 /// ln(1+x) with a guard for x <= -1 (returns 0.0).
 #[inline]
@@ -135,19 +126,6 @@ fn entropy(v: &[f64]) -> f64 {
         }
     }
     fin(h)
-}
-
-/// Index of the maximum element; 0 if empty.
-fn argmax(v: &[f64]) -> usize {
-    let mut bi = 0usize;
-    let mut bv = f64::NEG_INFINITY;
-    for (i, &x) in v.iter().enumerate() {
-        if x > bv {
-            bv = x;
-            bi = i;
-        }
-    }
-    bi
 }
 
 /// FWHM in RT units of a trace over `axis`, via half-height peak bounds.

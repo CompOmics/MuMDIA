@@ -666,7 +666,7 @@ population. The option therefore stays off by default until an entrapment arm ru
 (`rt_im_train.deeplc_projection_cache`, on by default since the same day) works on every
 supported DeepLC: it reads the factored prediction matrix 4.5.0 added, and on 4.4.x the
 default cache did nothing. A DeepLC version change changes predictions, so it was measured
-before the floor moved: one binary (the cache-root branch), one host (doxy, 128 threads),
+before the floor moved: one binary (the cache-root branch), one host (server A, 128 threads),
 two environments identical but for DeepLC (same Python 3.12.7, torch 2.14.0+cpu, numpy
 2.5.3, pyarrow 25.0.1), imported libraries with the default multi-head calibration, and 10
 NN seeds per arm (standalone `mumdia rescore` of each arm's competed table).
@@ -1234,7 +1234,8 @@ rescore and while its extracted table still exists, `rt_bootstrap::recal::write`
   deviations of the targets at `q_value <= q_train`, recomputed at each one's apex scan by the
   seed's rule (the nearest peak to every library fragment, `spectra::nearest_peak`, within
   50 ppm, or within the seed's offset plus tolerance when that is wider, because the bootstrap
-  extraction matched there). Only the row groups of the fragment table that can hold those
+  extraction matched there; the offset is the largest one of an m/z-dependent calibration, not
+  its scalar level alone). Only the row groups of the fragment table that can hold those
   targets, and the MS2 parts that hold their apex scans, are decoded. Fewer than
   `MIN_CALIBRANTS` deviations write none, and extract keeps the seed's.
 - `rt_bootstrap/recal.json`, last: the seed's content hash, the counts and the fit.
@@ -1259,7 +1260,8 @@ the process, `rt_bootstrap::recal::bootstrapped_here` hands that decision to
 `recalibration`, and a run that adapts the library without a bootstrap pass clears the
 recalibration files an earlier invocation left. `recalibration` reads the table's columns
 and parses the mass calibration before it hands them over. Fewer than
-`min_seed_for_calibration` targets at `q_train` with an observed 1/K0 (a PSM without an apex
+`min_seed_for_calibration` target base peptides (the unit `plan_anchors` counts, not
+precursors) at `q_train` with an observed 1/K0 (a PSM without an apex
 1/K0 has no apex scan on 1/K0 spectra, so it is neither a row nor a calibrant), a failed
 bootstrap search, any error in the write and an unreadable table or mass calibration keep the
 seed's calibrations, with a warning; a `recal.json` written for another seed is ignored with
@@ -1347,7 +1349,14 @@ and the seed cut keeps them out of the calibration.
 The fit is linear in collision cross section, where the dependence on m/z and charge is
 removed: each 1/K0 is converted to CCS at the precursor m/z and charge
 (`mumdia_core::constants::im_to_ccs`, IM2Deep's Mason-Schamp constants), and
-`obs_ccs = a + b * pred_ccs` is fitted by least squares globally and per charge. A charge
+`obs_ccs = a + b * pred_ccs` is fitted globally and per charge by iteratively reweighted
+least squares with Tukey's bisquare weights on a MAD scale (`robust_line`, tuning constant
+4.685, started from the least-squares line), so an anchor more than 4.685 robust standard
+deviations off the line has no weight. The anchors are seed PSMs at a q cut, which
+`relax_im_mass_anchors` takes up to 0.05; a false anchor's observed 1/K0 is another ion's,
+and least squares gave each of them full weight. With fewer than 20 anchors, and when more
+than half lie exactly on the line, the fit is plain least squares. Not yet measured against
+the least-squares fit on a run. A charge
 with fewer than `im_min_anchors_per_charge` anchors (default 50) uses the global fit. The
 calibrated 1/K0 of a library row is the fit applied to its CCS, converted back at its m/z
 and charge (`ccs_to_im`).
@@ -1651,10 +1660,10 @@ synthetic library, calls of 25,000):
 the forward pass, not featurisation, dominates at eight threads or fewer and it scales
 with threads inside one process, so sharding a budget of 8 gained nothing (four processes
 of two threads are 5.9x faster than one process of two, which is the scaling the shards
-offer). The case sharding is meant for is the one doxy measured: one process got slower
+offer). The case sharding is meant for is the one server A measured: one process got slower
 past the host's 64 physical cores (10:41 at 96 threads, 18:09 at 128). The hypothesis is
 that featurisation, 11.5 s of 53.5 here, becomes the bound once the forward pass is spread
-over many cores; it has not been measured. Whether sharding pays there is the doxy A/B
+over many cores; it has not been measured. Whether sharding pays there is the server A A/B
 that remains; the survey's arithmetic is 10:41 to 2.5-4.5 min at 8-12 shards.
 
 **Default since 2026-09-27: `0`, automatic.** Measured on the fleet before the default
@@ -1766,7 +1775,12 @@ though the enum variant still exists.
   by however much the modification actually shifts elution. Check the
   within-`base_peptide_id` variance of `predicted_irt` before trusting RT windows
   in a PTM search, and re-predict the expanded peptidoform set with DeepLC if the
-  variance is zero.
+  variance is zero. An ungrouped run that reads an imported library's retention times
+  as they are (no base-model re-prediction, multi-head calibration or fine-tune) makes
+  that check and warns when more than half of the stripped peptides with two or more
+  target modforms, at least 20 of them, carry one `predicted_irt` on every modform
+  (`rt_health::warn_collapsed_modform_irt`, once per library). It only warns: the
+  search goes on with the windows it has.
 - **The reported RT residuals are in-sample.** `rt_residual_median_s`,
   `rt_residual_abs_median_s`, and `rt_residual_mad_s` (rt_im_train.rs:293-306) are
   evaluated with `predict` on the anchors that trained the fit, and under LOESS on

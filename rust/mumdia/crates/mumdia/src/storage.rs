@@ -89,7 +89,10 @@ pub fn probe_writable(dir: &Path) -> std::result::Result<(), ProbeFailure> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let stem = format!(".mumdia-write-probe-{}-{nanos}", std::process::id());
+    // The counter separates two probes of one process inside one tick of the clock.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = format!(".mumdia-write-probe-{}-{nanos}-{n}", std::process::id());
     let written = dir.join(format!("{stem}.tmp"));
     let renamed = dir.join(format!("{stem}.done"));
     std::fs::write(&written, b"mumdia").map_err(|e| {

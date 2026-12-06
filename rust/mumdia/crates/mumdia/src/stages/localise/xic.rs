@@ -149,9 +149,18 @@ fn by_rt(scans: &[Ms2Scan], pool: &mut Vec<usize>) {
     pool.dedup();
 }
 
+/// The lowest and highest peak m/z over `scans` (each scan's peaks ascend in m/z): the range
+/// the run recorded fragments in. `None` without a peak.
+pub(crate) fn mz_range(scans: &[Ms2Scan]) -> Option<(f64, f64)> {
+    scans
+        .iter()
+        .filter_map(|s| Some((s.peaks.first()?.mz as f64, s.peaks.last()?.mz as f64)))
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
 /// The m/z bounds `tol_ppm` around `mz` after the mass offset. Not `ppm_bounds`, whose
 /// arithmetic rounds differently at the edge.
-fn mz_bounds(mz: f64, mass: &MassOffset, tol_ppm: f64) -> (f64, f64) {
+pub(crate) fn mz_bounds(mz: f64, mass: &MassOffset, tol_ppm: f64) -> (f64, f64) {
     let target = mz * mass.factor_at(mz);
     (
         target * (1.0 - tol_ppm * 1e-6),
@@ -258,7 +267,8 @@ pub(crate) fn present(
 }
 
 /// The intensity-weighted median 1/K0 of the peaks matching `mzs` in `scans[sel]`, for a
-/// row whose apex 1/K0 is not known. `None` without per-peak 1/K0 or without a match.
+/// row whose apex 1/K0 is not known. `None` without per-peak 1/K0 or without a match. A scan
+/// without per-peak 1/K0 is passed over; it does not void the other scans' matches.
 pub(crate) fn apex_im_of(
     scans: &[Ms2Scan],
     sel: &[usize],
@@ -271,7 +281,9 @@ pub(crate) fn apex_im_of(
         let bounds = mz_bounds(mz, mass, tol_ppm);
         for &i in sel {
             let s = &scans[i];
-            let pim = s.im.as_deref()?;
+            let Some(pim) = s.im.as_deref() else {
+                continue;
+            };
             pts.extend(
                 peaks_within(s, bounds)
                     .filter(|&j| s.peaks[j].intensity > 0.0 && pim[j] > 0.0)
@@ -375,5 +387,17 @@ mod tests {
         );
         let w = index.window_scans(&scans, 700.0, Some(1.05), 1.0, 2.0);
         assert!(w.iter().all(|&i| i % 2 == 1), "{w:?}");
+        // one scan of the selection without per-peak 1/K0 does not void the others' median
+        let mut mixed = scans.clone();
+        mixed[4].im = None;
+        assert_eq!(
+            apex_im_of(&mixed, &sel, &[ion], &mass, 20.0),
+            Some(f64::from(0.85f32))
+        );
+        mixed.iter_mut().for_each(|s| s.im = None);
+        assert_eq!(apex_im_of(&mixed, &sel, &[ion], &mass, 20.0), None);
+        // the recorded m/z range is the lowest and highest peak of any scan
+        assert_eq!(mz_range(&scans), Some((650.0, 650.0)));
+        assert_eq!(mz_range(&[]), None);
     }
 }

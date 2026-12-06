@@ -559,21 +559,27 @@ fn run_platform(inst: &Installer, _work: &Path, _on_installed: &mut dyn FnMut())
     false
 }
 
-/// Stream `url` to `dest`, refusing more than `MAX_BYTES`. Bounded in time so a stalled
-/// connection ends in an error rather than a spinner that never stops. `ureq` reads
-/// `HTTPS_PROXY` / `ALL_PROXY` from the environment.
+/// The HTTP client of every download this application makes (this one and
+/// `thermo::download`), bounded in time at each step so a stalled connection ends in an
+/// error rather than a spinner that never stops. `ureq` reads `HTTPS_PROXY` / `ALL_PROXY`
+/// from the environment.
+pub fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_recv_body(Some(Duration::from_secs(30 * 60)))
+        .build()
+        .into()
+}
+
+/// Stream `url` to `dest`, refusing more than `MAX_BYTES`, with the time bounds of
+/// [`agent`].
 pub fn download(
     url: &str,
     dest: &Path,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .timeout_recv_body(Some(Duration::from_secs(30 * 60)))
-        .build()
-        .into();
-    let resp = agent.get(url).call().map_err(|e| e.to_string())?;
+    let resp = agent().get(url).call().map_err(|e| e.to_string())?;
     let total = resp.body().content_length();
     if total.is_some_and(|t| t > MAX_BYTES) {
         return Err(format!(
@@ -622,11 +628,38 @@ pub mod win {
     use std::fs::File;
     use std::path::{Path, PathBuf};
 
+    /// The system directory (`C:\Windows\System32`), as Windows itself reports it.
+    ///
+    /// Never from `%SystemRoot%`. A variable is whatever the process that started this one
+    /// set it to, and the programs found through here run with an administrator's rights in
+    /// the elevated helper (`icacls`, `components::reset_permissions`) or decide whether a
+    /// download may be run elevated (`powershell`, [`signature`]): a `SystemRoot` pointing
+    /// at a folder of the user's own would have chosen both.
+    pub fn system_dir() -> PathBuf {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buf = vec![0u16; 260];
+        for _ in 0..2 {
+            // SAFETY: plain FFI. `buf` holds `buf.len()` UTF-16 units and the call writes at
+            // most that many, the terminating NUL included.
+            let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if n == 0 {
+                break;
+            }
+            if n < buf.len() {
+                return PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+            }
+            // Too small: `n` is the size it needs, NUL included.
+            buf = vec![0u16; n];
+        }
+        // Not reached on a working Windows; still a fixed path and not a variable.
+        PathBuf::from(r"C:\Windows\System32")
+    }
+
     /// Windows PowerShell 5.1, which every supported Windows ships, by its full path so a
     /// `powershell.exe` earlier on PATH is never the one asked.
     fn powershell() -> PathBuf {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-        PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe")
     }
 
     /// Open `path` for reading and allow others only to read it, so nothing can write,
@@ -1224,8 +1257,18 @@ mod tests {
         use super::super::*;
 
         fn system_exe(name: &str) -> PathBuf {
-            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-            PathBuf::from(root).join("System32").join(name)
+            system_dir().join(name)
+        }
+
+        /// The system directory is Windows' own answer, with the programs the elevated
+        /// helper and the signature check run in it.
+        #[test]
+        fn the_system_directory_is_asked_of_windows() {
+            let dir = system_dir();
+            assert!(dir.is_absolute(), "{}", dir.display());
+            assert!(dir.join("kernel32.dll").is_file(), "{}", dir.display());
+            assert!(system_exe("icacls.exe").is_file());
+            assert!(dir.join(r"WindowsPowerShell\v1.0\powershell.exe").is_file());
         }
 
         /// The signature check on files whose answer is known: a Windows binary (signed by

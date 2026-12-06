@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
+use arrow::array::{Array, ArrayRef, Float32Array, Float64Array, StringArray, UInt32Array};
 use mumdia_core::config::Config;
 use mumdia_io::table::{write_table, Col, TableFile};
 use rayon::prelude::*;
@@ -300,6 +301,17 @@ pub fn resolve(p: &mut MobilogramParams) -> Result<(Inputs, Config)> {
     ))
 }
 
+/// Whether `want` holds an id in the statistics range `[min, max]` of a row group
+/// (`min <= max`). One ordered lookup: a walk over every wanted id for every row group was
+/// the product of the two, a hundred million steps for a recalibration's candidates on a
+/// library's row groups.
+fn holds_any(want: &BTreeSet<u32>, min: f64, max: f64) -> bool {
+    let lo = min.max(0.0).floor() as u64;
+    let hi = max.min(u32::MAX as f64).ceil() as u64;
+    // Both are within u32 when `lo <= hi`: `hi` is, by its clamp.
+    lo <= hi && want.range(lo as u32..=hi as u32).next().is_some()
+}
+
 /// The spans of `tf` (whole row groups, consecutive ones merged) whose `candidate_id`
 /// statistics can hold one of `want`; a row group without statistics is always read. Taken
 /// from the whole-file handle, and each starts at a row group, so a v2 chromatogram span
@@ -310,11 +322,7 @@ pub(crate) fn candidate_spans(tf: &TableFile, want: &BTreeSet<u32>) -> Result<Ve
     let mut first = 0usize;
     for s in &stats {
         let hit = match (s.min, s.max) {
-            (Some(a), Some(b)) if a <= b => {
-                let lo = a.max(0.0).floor() as u64;
-                let hi = b.min(u32::MAX as f64).ceil() as u64;
-                want.iter().any(|&c| (lo..=hi).contains(&(c as u64)))
-            }
+            (Some(a), Some(b)) if a <= b => holds_any(want, a, b),
             (Some(_), Some(_)) => false,
             _ => true,
         };
@@ -391,23 +399,59 @@ fn read_ions(path: &str, want: &BTreeSet<u32>) -> Result<BTreeMap<u32, Vec<Ion>>
         bail!("{path}: no frag_mz column, so the ions' m/z are unknown");
     }
     let mut out: BTreeMap<u32, Vec<Ion>> = BTreeMap::new();
+    // The four scalar columns alone: `chromatograms::for_each_row` decodes every row's
+    // trace lists, and nothing here reads a trace.
+    let cols = [
+        "candidate_id",
+        "frag_name",
+        "frag_mz",
+        "predicted_intensity",
+    ];
     for s in candidate_spans(&tf, want)? {
-        chromatograms::for_each_row(&s, |r| {
-            if !want.contains(&r.cid) {
-                return Ok(());
+        for b in s.batches(Some(&cols), 1 << 16)? {
+            let b = b?;
+            let col = |name: &str| -> Result<&ArrayRef> {
+                let i = b
+                    .schema()
+                    .index_of(name)
+                    .map_err(|_| anyhow!("{path}: no column '{name}'"))?;
+                Ok(b.column(i))
+            };
+            let typed = |name: &str, ty: &str| anyhow!("{path}: column '{name}' is not {ty}");
+            let cid = col("candidate_id")?
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| typed("candidate_id", "u32"))?;
+            let name = col("frag_name")?
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| typed("frag_name", "utf8"))?;
+            let fmz = col("frag_mz")?
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| typed("frag_mz", "f64"))?;
+            let pint = col("predicted_intensity")?
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| typed("predicted_intensity", "f32"))?;
+            for k in 0..b.num_rows() {
+                let c = cid.value(k);
+                if !want.contains(&c) {
+                    continue;
+                }
+                let nm = if name.is_null(k) { "" } else { name.value(k) };
+                let ms1 = nm.starts_with("ms1_");
+                let (mz, predicted) = (fmz.value(k), pint.value(k));
+                if mz.is_finite() && mz > 0.0 && (ms1 || predicted > 0.0) {
+                    out.entry(c).or_default().push(Ion {
+                        name: nm.to_string(),
+                        ms1,
+                        mz,
+                        predicted,
+                    });
+                }
             }
-            let ms1 = r.name.starts_with("ms1_");
-            let mz = r.frag_mz.unwrap_or(f64::NAN);
-            if mz.is_finite() && mz > 0.0 && (ms1 || r.predicted_intensity > 0.0) {
-                out.entry(r.cid).or_default().push(Ion {
-                    name: r.name.to_string(),
-                    ms1,
-                    mz,
-                    predicted: r.predicted_intensity,
-                });
-            }
-            Ok(())
-        })?;
+        }
     }
     Ok(out)
 }
@@ -846,6 +890,109 @@ mod tests {
         assert_eq!(rows(&[6]), vec![5, 5, 6]);
         assert_eq!(rows(&[3, 4]), Vec::<u32>::new());
         assert_eq!(rows(&[0, 9]), vec![0, 0, 1, 9]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The ordered lookup answers what the walk over every wanted id answered, at the ends
+    /// of the id range and for statistics that are not whole numbers.
+    #[test]
+    fn the_range_lookup_matches_a_walk_over_the_wanted_ids() {
+        let want: BTreeSet<u32> = [0, 7, 40, 41, 1000, u32::MAX].into_iter().collect();
+        let walk = |a: f64, b: f64| {
+            let lo = a.max(0.0).floor() as u64;
+            let hi = b.min(u32::MAX as f64).ceil() as u64;
+            want.iter().any(|&c| (lo..=hi).contains(&(c as u64)))
+        };
+        let ends = [
+            -5.0,
+            0.0,
+            0.4,
+            6.5,
+            7.0,
+            8.0,
+            39.9,
+            41.0,
+            999.0,
+            1000.2,
+            4_294_967_294.5,
+            u32::MAX as f64,
+            5e9,
+        ];
+        for &a in &ends {
+            for &b in ends.iter().filter(|&&b| a <= b) {
+                assert_eq!(holds_any(&want, a, b), walk(a, b), "[{a}, {b}]");
+            }
+        }
+        assert!(!holds_any(&BTreeSet::new(), 0.0, 5e9));
+    }
+
+    /// The ions are read from the four scalar columns: the fragment rows with a positive
+    /// prediction and the MS1 rows, each with a finite positive m/z, of the wanted
+    /// candidates, in row order, exactly as the reader that also decodes the traces gives.
+    #[test]
+    fn the_ions_are_read_without_their_traces() {
+        let dir = std::env::temp_dir().join(format!("mumdia_mobions_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chromatograms.parquet").display().to_string();
+        let names = ["y4", "b3", "ms1_M0", "y5", "ms1_M1", "y6", "b2"];
+        write_table(
+            &path,
+            vec![
+                Col::U32("candidate_id".into(), vec![3, 3, 3, 4, 4, 5, 5]),
+                Col::Str(
+                    "frag_name".into(),
+                    names.iter().map(|s| s.to_string()).collect(),
+                ),
+                Col::F64(
+                    "frag_mz".into(),
+                    vec![450.2, 300.1, 612.3, 0.0, 700.4, 520.0, f64::NAN],
+                ),
+                Col::F32(
+                    "predicted_intensity".into(),
+                    vec![0.8, 0.0, 0.0, 0.5, 0.0, 0.3, 0.9],
+                ),
+                Col::ListF32("rt".into(), vec![vec![1.0, 2.0]; 7]),
+                Col::ListF32("intensity".into(), vec![vec![5.0, 6.0]; 7]),
+            ],
+        )
+        .unwrap();
+        let want: BTreeSet<u32> = [3, 4].into_iter().collect();
+        let got = read_ions(&path, &want).unwrap();
+        let mut reference: BTreeMap<u32, Vec<(String, bool, f64, f32)>> = BTreeMap::new();
+        chromatograms::for_each_row(&TableFile::open(&path).unwrap(), |r| {
+            let ms1 = r.name.starts_with("ms1_");
+            let mz = r.frag_mz.unwrap_or(f64::NAN);
+            if want.contains(&r.cid)
+                && mz.is_finite()
+                && mz > 0.0
+                && (ms1 || r.predicted_intensity > 0.0)
+            {
+                reference.entry(r.cid).or_default().push((
+                    r.name.to_string(),
+                    ms1,
+                    mz,
+                    r.predicted_intensity,
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let flat: BTreeMap<u32, Vec<(String, bool, f64, f32)>> = got
+            .iter()
+            .map(|(c, v)| {
+                let ions = v
+                    .iter()
+                    .map(|i| (i.name.clone(), i.ms1, i.mz, i.predicted))
+                    .collect();
+                (*c, ions)
+            })
+            .collect();
+        assert_eq!(flat, reference);
+        // y4 and the MS1 row of candidate 3 (b3 has no prediction); the MS1 row of 4 (y5
+        // has no m/z); candidate 5 is not wanted.
+        assert_eq!(flat[&3].len(), 2);
+        assert_eq!(flat[&4], vec![("ms1_M1".to_string(), true, 700.4, 0.0)]);
+        assert!(!flat.contains_key(&5));
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -645,6 +645,15 @@ fn scan_points(f: &Frame, scans: std::ops::Range<usize>) -> Vec<(u32, u32, u32)>
     pts
 }
 
+/// The 1/K0 bounds `(low, high)` of a quad slot over the scans `[s0, s1)`: the 1/K0 of its
+/// first scan and of its last, `s1 - 1`. `s1` is exclusive (timsrust's `scan_ends`, as
+/// `ms1_denoise::padded_scans` reads it), so its own 1/K0 lies one scan outside the slot.
+fn slot_im_bounds(im_of: impl Fn(f64) -> f64, s0: usize, s1: usize) -> (f32, f32) {
+    let last = s1.saturating_sub(1).max(s0);
+    let (a, b) = (im_of(s0 as f64), im_of(last as f64));
+    (a.min(b) as f32, a.max(b) as f32)
+}
+
 impl Ctx {
     fn spectrum(
         &self,
@@ -692,7 +701,7 @@ impl Ctx {
                     .map(|k| {
                         let (s0, s1) = (q.scan_starts[k], q.scan_ends[k]);
                         let c = self.spectrum(f, s0..s1, self.top_ms2, None);
-                        let (a, b) = (self.im.im(s0 as f64), self.im.im(s1 as f64));
+                        let (im_lo, im_hi) = slot_im_bounds(|s| self.im.im(s), s0, s1);
                         let half = q.isolation_width[k] / 2.0;
                         let target = q.isolation_mz[k];
                         Decoded::Ms2(Box::new(Ms2Row {
@@ -707,8 +716,8 @@ impl Ctx {
                             pmz: Some(target),
                             pz: None,
                             im: Some(c.im),
-                            im_lo: Some(a.min(b) as f32),
-                            im_hi: Some(a.max(b) as f32),
+                            im_lo: Some(im_lo),
+                            im_hi: Some(im_hi),
                             target_only: None,
                             widened: false,
                         }))
@@ -1655,6 +1664,28 @@ mod tests {
             "{err}"
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A slot's 1/K0 bounds are those of its own scans: the exclusive end is not read.
+    #[test]
+    fn a_slot_spans_the_mobility_of_its_first_to_its_last_scan() {
+        // 1/K0 falls by 0.001 per scan from 1.5.
+        let im_of = |s: f64| 1.5 - 0.001 * s;
+        let (lo, hi) = slot_im_bounds(im_of, 100, 300);
+        assert_eq!((lo, hi), (im_of(299.0) as f32, im_of(100.0) as f32));
+        // Two slots that share a boundary scan index do not share a mobility.
+        let (lo2, hi2) = slot_im_bounds(im_of, 300, 500);
+        assert!(hi2 < lo, "{hi2} {lo}");
+        assert_eq!(lo2, im_of(499.0) as f32);
+        // A one-scan and an empty slot collapse onto the first scan.
+        assert_eq!(
+            slot_im_bounds(im_of, 7, 8),
+            (im_of(7.0) as f32, im_of(7.0) as f32)
+        );
+        assert_eq!(
+            slot_im_bounds(im_of, 7, 7),
+            (im_of(7.0) as f32, im_of(7.0) as f32)
+        );
     }
 
     /// Real-data check: `MUMDIA_BENCH_TDF=/path/run.d cargo test -- --ignored tdf_real`.

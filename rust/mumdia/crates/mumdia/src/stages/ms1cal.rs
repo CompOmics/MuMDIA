@@ -65,9 +65,50 @@ pub fn anchor_errors(
     } else {
         None
     };
-    let anchors: Vec<(f64, f64, Option<f64>)> = (0..seed.nrows)
-        .filter(|&i| label[i] == "target" && q[i] < q_max && mz[i].is_finite() && rt[i].is_finite())
-        .map(|i| (mz[i], rt[i], obs_im.as_ref().and_then(|v| v[i])))
+    // A precursor m/z of 0 has no ppm error (0 / 0).
+    let confident = |i: usize| {
+        label[i] == "target"
+            && q[i] < q_max
+            && mz[i].is_finite()
+            && mz[i] > 0.0
+            && rt[i].is_finite()
+    };
+    // One anchor per candidate, its best-scoring row (the first on a tie), in seed order. The
+    // seed search writes one row per candidate already; a table that holds a candidate once
+    // per spectrum would otherwise reach `MIN_ANCHORS` on one abundant peptide and take the
+    // median of its error alone. A table without the columns keeps every row.
+    let rows: Vec<usize> = if seed.has_column("candidate_id") {
+        let cid = seed.u32("candidate_id")?;
+        let score: Option<Vec<f64>> = if seed.has_column("score") {
+            Some(seed.f64("score")?)
+        } else {
+            None
+        };
+        // A score that is not a number never replaces one that is.
+        let s = |i: usize| score.as_ref().map_or(0.0, |v| v[i]);
+        let mut best: std::collections::BTreeMap<u32, usize> = Default::default();
+        for i in (0..seed.nrows).filter(|&i| confident(i)) {
+            match best.get(&cid[i]) {
+                Some(&j) if s(i).is_nan() || s(i) <= s(j) => {}
+                _ => {
+                    best.insert(cid[i], i);
+                }
+            }
+        }
+        let mut rows: Vec<usize> = best.into_values().collect();
+        rows.sort_unstable();
+        rows
+    } else {
+        (0..seed.nrows).filter(|&i| confident(i)).collect()
+    };
+    // A 1/K0 that is not a number is none: the most-intense rule, not the first peak in
+    // the window (every distance from it compares false).
+    let anchors: Vec<(f64, f64, Option<f64>)> = rows
+        .into_iter()
+        .map(|i| {
+            let im = obs_im.as_ref().and_then(|v| v[i]).filter(|x| x.is_finite());
+            (mz[i], rt[i], im)
+        })
         .collect();
     if anchors.len() < MIN_ANCHORS {
         return Ok(None);
@@ -113,8 +154,11 @@ pub fn anchor_errors(
             let a = s.mz.partition_point(|&x| (x as f64) < lo);
             let mut i = a;
             while i < s.mz.len() && (s.mz[i] as f64) <= hi {
-                if best.is_none_or(|(b, _)| s.intensity[i] > b) {
-                    best = Some((s.intensity[i], s.mz[i] as f64));
+                // A peak without a positive intensity is no signal, and one that is not a
+                // number, taken first, would keep every later peak out.
+                let it = s.intensity[i];
+                if it.is_finite() && it > 0.0 && best.is_none_or(|(b, _)| it > b) {
+                    best = Some((it, s.mz[i] as f64));
                 }
                 i += 1;
             }
@@ -259,5 +303,90 @@ mod tests {
         // A 3D seed on 4D MS1: no 1/K0 to be near, the most-intense rule.
         let (off, _) = estimate(&seed3, &ms1_4d, 0.01, 15.0).unwrap().unwrap();
         assert_eq!(off.to_bits(), off3.to_bits());
+    }
+
+    /// An anchor is a candidate, not a PSM: one peptide seen in forty spectra is one anchor
+    /// and no calibration, and among forty candidates each counts once, by its best row.
+    /// Values that are not numbers neither enter the median nor keep finite ones out.
+    #[test]
+    fn anchors_are_one_per_candidate_and_survive_values_that_are_not_numbers() {
+        let n = 40usize;
+        let mz: Vec<f64> = (0..n).map(|i| 500.0 + i as f64 * 7.0).collect();
+        let rt: Vec<f64> = (0..n).map(|i| 100.0 + i as f64 * 10.0).collect();
+        let at = |m: f64, ppm: f64| (m * (1.0 + ppm * 1e-6)) as f32;
+        // Per scan: a peak without an intensity at -3 ppm (first in the window), an empty
+        // one at 0 ppm and the precursor at +2 ppm.
+        let ms1 = scratch("ms1_nan.parquet");
+        write_table(
+            &ms1,
+            vec![
+                Col::U32("scan_index".into(), (0..n as u32).collect()),
+                Col::F64("rt_seconds".into(), rt.clone()),
+                Col::LargeListF32(
+                    "mz".into(),
+                    (0..n)
+                        .map(|i| vec![at(mz[i], -3.0), at(mz[i], 0.0), at(mz[i], 2.0)])
+                        .collect(),
+                ),
+                Col::LargeListF32("intensity".into(), vec![vec![f32::NAN, 0.0, 10.0]; n]),
+            ],
+        )
+        .unwrap();
+        let ms1 = load_ms1(&ms1).unwrap();
+        let seed = |name: &str, cid: Vec<u32>, mz: Vec<f64>, rt: Vec<f64>, score: Vec<f64>| {
+            let path = scratch(name);
+            let rows = cid.len();
+            write_table(
+                &path,
+                vec![
+                    Col::U32("candidate_id".into(), cid),
+                    Col::Str("label".into(), vec!["target".to_string(); rows]),
+                    Col::F64("spectrum_q".into(), vec![0.001; rows]),
+                    Col::F64("precursor_mz".into(), mz),
+                    Col::F64("observed_rt".into(), rt),
+                    Col::F64("score".into(), score),
+                ],
+            )
+            .unwrap();
+            path
+        };
+        // Forty candidates: every anchor takes the +2 ppm peak.
+        let each = seed(
+            "seed_each.parquet",
+            (0..n as u32).collect(),
+            mz.clone(),
+            rt.clone(),
+            vec![1.0; n],
+        );
+        let (off, used) = estimate(&each, &ms1, 0.01, 15.0).unwrap().unwrap();
+        assert_eq!(used, n);
+        assert!((off - 2.0).abs() < 0.1, "{off}");
+        // The same forty rows as one candidate: one anchor, too few to calibrate.
+        let one = seed(
+            "seed_one.parquet",
+            vec![7; n],
+            mz.clone(),
+            rt.clone(),
+            vec![1.0; n],
+        );
+        assert_eq!(estimate(&one, &ms1, 0.01, 15.0).unwrap(), None);
+        // Each candidate twice: the best-scoring row is its anchor (the other row points at
+        // a retention time without its peak), and a precursor m/z of 0 is no anchor.
+        let mut cid: Vec<u32> = (0..n as u32).chain(0..n as u32).collect();
+        let (mut mz2, mut rt2) = (mz.repeat(2), rt.repeat(2));
+        let mut score: Vec<f64> = vec![2.0; n];
+        score.extend(vec![1.0; n]);
+        rt2[n..].iter_mut().for_each(|r| *r += 5000.0);
+        cid.push(999);
+        mz2.push(0.0);
+        rt2.push(100.0);
+        score.push(9.0);
+        let twice = seed("seed_twice.parquet", cid, mz2, rt2, score);
+        let e = anchor_errors(&twice, &ms1, 0.01, 15.0).unwrap().unwrap();
+        assert_eq!(e.len(), n);
+        assert!(e
+            .iter()
+            .all(|a| a.ppm.is_finite() && (a.ppm - 2.0).abs() < 0.1));
+        assert_eq!(e.iter().map(|a| a.rt).collect::<Vec<_>>(), rt);
     }
 }

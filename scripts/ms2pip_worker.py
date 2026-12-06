@@ -33,7 +33,11 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from _lib_io import atomic_output
+
 ION_CODES = ("b", "y")
+# Predictions that were not a finite float32 intensity and were written as 0 (absent).
+NONFINITE = [0]
 # MS2PIP result key -> (ion code, fragment charge), in output order.
 SERIES = (("b", 0, 1), ("y", 1, 1), ("b2", 0, 2), ("y2", 1, 2))
 
@@ -46,7 +50,9 @@ def fragment_rows(results):
     `.predicted_intensity`, a dict series -> log2-intensity array, possibly None. Rows
     come out in the order the per-fragment loop produced them: per result, series b, y,
     then b2, y2 when the model emits them; ordinals ascending and 1-based; intensities
-    are 2**x - 0.001 clipped at 0, computed in float64 and stored as float32. A result
+    are 2**x - 0.001 clipped at 0, computed in float64 and stored as float32. A value that
+    is not finite as float32 (a NaN prediction, or one that overflows) is written as 0, an
+    absent fragment, and counted in `NONFINITE`: `np.clip` passes a NaN through. A result
     with no predictions contributes no rows, and the engine then falls back to its
     native intensities for that candidate.
     """
@@ -63,13 +69,18 @@ def fragment_rows(results):
             arr = np.asarray(arr, dtype=np.float64)
             if arr.size == 0:
                 continue
-            lin = np.clip(np.power(2.0, arr) - 0.001, 0.0, None)
+            with np.errstate(over="ignore", invalid="ignore"):
+                lin = np.clip(np.power(2.0, arr) - 0.001, 0.0, None).astype(np.float32)
+            bad = ~np.isfinite(lin)
+            if bad.any():
+                NONFINITE[0] += int(bad.sum())
+                lin[bad] = 0.0
             n = lin.size
             ids.append(np.full(n, rid, dtype=np.uint32))
             ions.append(np.full(n, code, dtype=np.int8))
             ords.append(np.arange(1, n + 1, dtype=np.int32))
             chgs.append(np.full(n, charge, dtype=np.int32))
-            ints.append(lin.astype(np.float32))
+            ints.append(lin)
     if not ids:
         return (
             np.empty(0, dtype=np.uint32),
@@ -121,10 +132,9 @@ def main():
     from psm_utils import PSM, PSMList
     from ms2pip import predict_batch
 
-    tbl = pq.read_table(in_path)
-    ids = tbl.column("id").to_pylist()
-    pforms = tbl.column("peptidoform").to_pylist()
-    charges = tbl.column("charge").to_pylist()
+    # Kept as Arrow; each chunk's rows become Python objects only while it is predicted.
+    tbl = pq.read_table(in_path, columns=["id", "peptidoform", "charge"])
+    n_in = tbl.num_rows
 
     # Rows per predict_batch call. Each call starts one worker pool, so the chunk grows
     # with the pool (5k rows per process, 100k floor) to keep pool start-up a small part
@@ -139,15 +149,19 @@ def main():
         print(f"ms2pip_worker: model files in {where} (MUMDIA_MODEL_DIR)", flush=True)
     n_rows = 0
     empty = to_table(*fragment_rows([]))
-    with pq.ParquetWriter(out_path, empty.schema, compression="snappy") as writer:
-        for start in range(0, len(ids), chunk):
-            end = min(start + chunk, len(ids))
+    with atomic_output(out_path) as tmp, pq.ParquetWriter(
+            tmp, empty.schema, compression="snappy") as writer:
+        for start in range(0, n_in, chunk):
+            end = min(start + chunk, n_in)
+            rows = tbl.slice(start, end - start)
             # __main__ guard below makes the Windows 'spawn' start method safe for the pool.
             # MS2PIP predictions are deterministic regardless of the process count.
             psms = PSMList(
                 psm_list=[
-                    PSM(peptidoform=f"{pforms[i]}/{charges[i]}", spectrum_id=str(ids[i]))
-                    for i in range(start, end)
+                    PSM(peptidoform=f"{pf}/{z}", spectrum_id=str(i))
+                    for i, pf, z in zip(rows.column("id").to_pylist(),
+                                        rows.column("peptidoform").to_pylist(),
+                                        rows.column("charge").to_pylist())
                 ]
             )
             results = predict_batch(psms, model=model, processes=procs, **extra)
@@ -155,11 +169,14 @@ def main():
             if part[0].size:
                 writer.write_table(to_table(*part))
             n_rows += part[0].size
-            print(f"ms2pip_worker: {end}/{len(ids)} peptidoforms predicted", flush=True)
+            print(f"ms2pip_worker: {end}/{n_in} peptidoforms predicted", flush=True)
         if n_rows == 0:
             # Nothing predicted: the table still carries the schema the engine reads.
             writer.write_table(empty)
-    print(f"ms2pip_worker: {len(ids)} peptidoforms -> {n_rows} fragment rows")
+    if NONFINITE[0]:
+        print(f"ms2pip_worker: WARNING: {NONFINITE[0]} predicted intensities were not finite "
+              "and were written as 0 (absent)", flush=True)
+    print(f"ms2pip_worker: {n_in} peptidoforms -> {n_rows} fragment rows")
 
 
 if __name__ == "__main__":

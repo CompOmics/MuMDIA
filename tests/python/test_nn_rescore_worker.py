@@ -1170,3 +1170,78 @@ def test_failed_run_removes_its_memmap(torch_available, tmp_path):
     assert "--- log of that task ---" in err
     assert "rescanning on" in err and "init=" in err
     assert not [p.name for p in tmp_path.iterdir() if p.name.startswith("failing.parquet.")]
+
+
+def _mark_in_place(raw):
+    """The description the engine writes when nothing reads the matrix after the worker."""
+    import json
+
+    desc = json.loads(raw.read_text(encoding="utf-8"))
+    desc["in_place"] = True
+    raw.write_text(json.dumps(desc), encoding="utf-8")
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("subset", [False, True])
+def test_the_in_place_fill_is_the_copied_fill(tmp_path, subset, threads):
+    """`fill_raw_in_place` packs the selected columns inside the matrix's own file. The
+    packed rows and the float64 moments must be the ones `fill_raw_matrix` copies out,
+    with groups and chunks small enough that a group's packed rows overlap the source rows
+    of the groups before it. No torch: this runs wherever pandas does."""
+    import importlib.util
+
+    pytest.importorskip("pandas")
+    spec = importlib.util.spec_from_file_location(
+        "nn_rescore_worker_mod", SCRIPTS / "nn_rescore_worker.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    features, _keys, n = _identity_pool_f32(tmp_path)
+    raw = _raw_handoff_of(tmp_path, features)
+    info = mod.read_raw_handoff(raw)
+    n_all = len(info["features"])
+    idx = np.asarray([0, 2, 3, 5, 9], dtype=np.intp) if subset else None
+    nf = n_all if idx is None else len(idx)
+    want = np.empty((n, nf), np.float32)
+    w1, w2 = mod.fill_raw_matrix(info["matrix"], idx, n, 7, want, 64, threads=threads)
+    del info["matrix"]
+    source, out = mod.open_raw_in_place(info, nf)
+    assert (out is source) == (idx is None)
+    g1, g2 = mod.fill_raw_in_place(source, idx, n, 7, out, 64, threads=threads)
+    assert np.array_equal(np.asarray(out).view(np.uint32), want.view(np.uint32))
+    assert g1.tobytes() == w1.tobytes() and g2.tobytes() == w2.tobytes()
+    del source, out
+
+
+@pytest.mark.parametrize("mode", ["stream", "parallel"])
+@pytest.mark.parametrize("subset", [False, True])
+def test_an_in_place_raw_handoff_scores_as_the_copied_one(torch_available, tmp_path, mode,
+                                                          subset):
+    """A description marked `in_place` lets the worker standardise the matrix where it
+    lies. The scores must be the bytes of the same handoff copied into a `.feat.mm`, under
+    the streaming backend and under parallel training (whose children map the file past
+    its `.npy` header), and no `.feat.mm` may be written."""
+    import shutil
+
+    features, keys, n = _identity_pool_f32(tmp_path)
+    raw = _raw_handoff_of(tmp_path, features)
+    env = dict(IDENTITY_ENV, MUMDIA_NN_FOLD_KEYS=str(keys))
+    if mode == "stream":
+        env["MUMDIA_NN_STREAM"] = "1"
+    else:
+        env.update(MUMDIA_NN_STREAM="0", MUMDIA_NN_PARALLEL="2",
+                   MUMDIA_NN_PARALLEL_THREADS="1")
+    if subset:
+        env["MUMDIA_NN_FEATURES"] = "f00,f02,f03,f05,f07,f09,f10,f12"
+    matrix = tmp_path / "identity.features.f32.npy"
+    shutil.copy(matrix, tmp_path / "matrix.keep")
+    ref = tmp_path / "copied.parquet"
+    stdout_ref, _ = run_worker_ok("nn_rescore_worker.py", raw, ref, env=env)
+    assert "in place" not in stdout_ref
+    # Not marked: the matrix is still the engine's bytes.
+    assert matrix.read_bytes() == (tmp_path / "matrix.keep").read_bytes()
+    _mark_in_place(raw)
+    new = tmp_path / "in_place.parquet"
+    stdout, _ = run_worker_ok("nn_rescore_worker.py", raw, new, env=env)
+    assert "standardising the raw matrix in place" in stdout, stdout
+    _assert_same_scores(ref, new, n, "the in-place raw handoff (%s)" % mode)
+    assert not [p.name for p in tmp_path.iterdir() if p.name.endswith(".feat.mm")]

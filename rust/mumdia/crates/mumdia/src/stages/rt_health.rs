@@ -342,6 +342,82 @@ pub fn warn_summary(gaps: &[RtCalibrationGap], n_runs: usize, n: &NativePredicti
     }
 }
 
+/// Fewest stripped peptides with several modforms for [`warn_collapsed_modform_irt`] to
+/// judge a library by.
+const MIN_MODFORM_GROUPS: u64 = 20;
+
+/// Of the target stripped peptides (`base_peptide_id`) of a library that carry two or more
+/// modforms (distinct peptidoforms), how many there are and how many carry one
+/// `predicted_irt` on every one of them. Decoys are left out: an imported library's decoy
+/// shares its target's base peptide and copies its retention time.
+pub(crate) fn modform_irt_groups(lib_precursors: &str) -> Result<(u64, u64)> {
+    use crate::stages::second_pass::{f64_col, str_col, u32_col};
+    use std::hash::{Hash, Hasher};
+    let t = mumdia_io::table::TableFile::open(lib_precursors)?;
+    let cols = ["base_peptide_id", "peptidoform", "predicted_irt", "label"];
+    // Per base peptide: its first modform (hashed) and that row's iRT, whether another
+    // modform was seen, and whether any row's iRT differed. Counted, never summed, so the
+    // map's order does not matter.
+    let mut groups: std::collections::HashMap<u32, (u64, u64, bool, bool)> = Default::default();
+    for b in t.batches(Some(&cols), 1 << 16)? {
+        let b = b?;
+        let base = u32_col(&b, "base_peptide_id", lib_precursors)?;
+        let pform = str_col(&b, "peptidoform", lib_precursors)?;
+        let irt = f64_col(&b, "predicted_irt", lib_precursors)?;
+        let label = str_col(&b, "label", lib_precursors)?;
+        for i in 0..b.num_rows() {
+            if label.value(i) == "decoy" {
+                continue;
+            }
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            pform.value(i).hash(&mut h);
+            let (form, bits) = (h.finish(), irt.value(i).to_bits());
+            let g = groups
+                .entry(base.value(i))
+                .or_insert((form, bits, false, false));
+            g.2 |= form != g.0;
+            g.3 |= bits != g.1;
+        }
+    }
+    let several = groups.values().filter(|g| g.2).count() as u64;
+    let collapsed = groups.values().filter(|g| g.2 && !g.3).count() as u64;
+    Ok((several, collapsed))
+}
+
+/// Warn when the modforms of most peptides of an imported library share one retention time:
+/// the modified forms inherited the unmodified peptide's iRT and the modification was never
+/// modelled, so a modified peptide's RT window is centred where its unmodified form elutes
+/// (docs/08_rt_im_train.md). Called where a run reads the imported iRT as it is; each library
+/// is read once per process. A library that cannot be read is left to the stage that fails
+/// on it.
+pub fn warn_collapsed_modform_irt(lib_precursors: &str) {
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if !SEEN
+        .lock()
+        .map(|mut s| s.insert(lib_precursors.to_string()))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let Ok((several, collapsed)) = modform_irt_groups(lib_precursors) else {
+        return;
+    };
+    if several >= MIN_MODFORM_GROUPS && 2 * collapsed > several {
+        warn!(
+            library = lib_precursors,
+            peptides_with_several_modforms = several,
+            with_one_irt = collapsed,
+            "the modified forms of {collapsed} of {several} peptides carry the retention time \
+             of their other forms: the library's predicted_irt does not model the \
+             modifications, and this search reads it as it is. Retention-time windows of \
+             modified peptides are centred on the wrong time. Re-predict the retention times \
+             per peptidoform (rt_im_train.library_irt = \"deeplc\" with a DeepLC interpreter, \
+             or the multi-head calibration) before a modification search"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +433,55 @@ mod tests {
     fn write(path: &std::path::Path, v: serde_json::Value) -> String {
         std::fs::write(path, serde_json::to_string(&v).unwrap()).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    /// The modform check counts stripped peptides with several target modforms and those
+    /// whose modforms all carry one iRT. Charge states of one modform are one modform, a
+    /// peptide with a single modform is not counted, and a decoy (which shares its target's
+    /// base peptide and retention time) neither makes a peptide multi-form nor hides a
+    /// difference.
+    #[test]
+    fn modforms_that_share_one_irt_are_counted() {
+        use mumdia_io::table::{write_table, Col};
+        let d = scratch("modform-irt");
+        let lib = d.join("lib.parquet").to_string_lossy().into_owned();
+        // (base peptide, peptidoform, iRT, label)
+        let rows: Vec<(u32, &str, f32, &str)> = vec![
+            // 1: two modforms, one iRT: collapsed
+            (1, "PEPS[Phospho]TK", 30.0, "target"),
+            (1, "PEPST[Phospho]K", 30.0, "target"),
+            (1, "PEPSTK", 30.0, "target"),
+            // 2: two modforms with their own iRT
+            (2, "MAGICK", 40.0, "target"),
+            (2, "M[Oxidation]AGICK", 35.5, "target"),
+            // 3: one modform at two charges
+            (3, "LATEK", 20.0, "target"),
+            (3, "LATEK", 20.0, "target"),
+            // 4: one target modform and its decoy
+            (4, "SILENTK", 50.0, "target"),
+            (4, "DECOY_TNELISK", 50.0, "decoy"),
+        ];
+        write_table(
+            &lib,
+            vec![
+                Col::U32("base_peptide_id".into(), rows.iter().map(|r| r.0).collect()),
+                Col::Str(
+                    "peptidoform".into(),
+                    rows.iter().map(|r| r.1.to_string()).collect(),
+                ),
+                Col::F32("predicted_irt".into(), rows.iter().map(|r| r.2).collect()),
+                Col::Str(
+                    "label".into(),
+                    rows.iter().map(|r| r.3.to_string()).collect(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(modform_irt_groups(&lib).unwrap(), (2, 1));
+        // a library that is not there is no error for the caller, and no warning
+        warn_collapsed_modform_irt(&d.join("absent.parquet").to_string_lossy());
+        assert!(modform_irt_groups(&d.join("absent.parquet").to_string_lossy()).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The start-of-search warning fires on native fragment intensities in a FASTA search
