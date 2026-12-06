@@ -456,10 +456,10 @@ fine-tuning also is not guaranteed deterministic.
 - Every TIMS key is off by default: `convert.tdf_ms1_denoise` (the native MS1 noise filter; on
   from 0.7.0 to 0.15.1), `convert.tdf_mz_valley`/`tdf_im_valley`, `predict_frag.im_predictor`,
   `search_seed.count_fragments_once`, `frag_tol_mad_k`, `extract.im_gate`,
-  `extract.gate_support_peaks`, `features.im_features`, `retrace.*`,
-  `rt_im_train.anchor_x_filter`, `rescore.shadow_im_tolerance` and the cross-run quant
-  selectors. Promote one only in its own change, with entrapment and a second acquisition
-  (docs/35 section 14).
+  `extract.gate_support_peaks`, `features.im_features`, `retrace.*`, and the cross-run quant
+  selectors (`rt_im_train.anchor_x_filter = true` and `rescore.shadow_im_tolerance = 0.03`
+  became defaults in 0.17.0; 3D runs keep the m/z-and-RT shadow test). Promote remaining keys
+  only in their own change, with entrapment and a second acquisition (docs/35 section 14).
 - The diaPASEF default (since 0.16.0; docs/35 section 11, "The diaPASEF default"), six settings
   that act only on spectra with per-peak 1/K0: `convert.tdf_min_points = "auto"` (1, keep
   single-ion centroids, when the runs' median share of MS2 intensity in single ion events is at

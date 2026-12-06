@@ -16,8 +16,8 @@
 //! cut anyway. A row whose score, precursor m/z or apex is not a number neither lends nor is
 //! examined.
 //!
-//! On a run whose spectra carry 1/K0 the test can take a 1/K0 term
-//! (`rescore.shadow_im_tolerance`, off by default): a lender then counts only when its apex
+//! On a run whose spectra carry 1/K0 the test takes a 1/K0 term
+//! (`rescore.shadow_im_tolerance`, default 0.03 since 0.17.0; 0 disables): a lender then counts only when its apex
 //! 1/K0 lies within the tolerance of the candidate's, because two precursors co-isolated in
 //! one diaPASEF slot but separated in mobility do not share fragment peaks. The apex 1/K0 of
 //! each row is joined from its run's `psms_extracted` on `(candidate_id, peak_rank)`
@@ -284,6 +284,9 @@ fn apex_ims(
             crate::stages::extract::apex_im_by_peak(p)
         })
         .collect::<Result<_>>()?;
+    if by_source.iter().all(std::collections::BTreeMap::is_empty) {
+        return Ok(Vec::new());
+    }
     Ok((0..rows.cid.len())
         .map(|i| {
             by_source[rows.source[i] as usize]
