@@ -283,7 +283,6 @@ than a number. Both are recorded in every run's `manifest.json`.
   semi peptides. Off, the key is left out of the canonical configuration, so every
   configuration hash, library cache key and artifact is unchanged. No identification
   benchmark yet.
-
 - **visDIA shows the CV of the peptides you list (#374).** The desktop application pins visDIA
   at 5dbe8d7 (CompOmics/visDIA#17), whose Quant QC page has a card "CVs of your peptides": paste or type peptides,
   peptidoforms or protein accessions, and it shows, per condition, the CV of each matched
@@ -302,9 +301,41 @@ than a number. Both are recorded in every run's `manifest.json`.
   experiment. It is one precursor's quantity, not a site's. A run that reads an imported
   library's retention times as they are now warns when more than half of the peptides with
   several modforms carry one `predicted_irt` on all of them. Not yet measured on real data.
+- **Four benchmark-gated keys, all off and left out of the canonical configuration at their
+  defaults (experimental; none has a measurement yet).** `quant.pattern_robust`: the pattern
+  fit judges each sample against the fit of the other fragments with a redescending weight
+  and iterates to convergence, so interference on a fragment that holds two thirds or more of
+  the pattern no longer passes into the quantity without bound (docs/12, "Robust pattern
+  fit"). `extract.im_subbands`: on diaPASEF, a candidate's fragment peaks are restricted to
+  its best 0.02-wide 1/K0 band before scan groups and the apex are formed.
+  `extract.ms1_im_gate`: extract's MS1 reads keep to the candidate's 1/K0 window.
+  `retrace.repick_refine`: the re-pick scores a peak over a window in acquisition cycles by
+  the signal the library explains and refines its apex retention time (docs/35, section 14,
+  "2D peak proposal", with the measurements each owes).
 
 ### Changed
 
+- **Score-changing fixes; a search can give different scores, identifications and quantities
+  than before, and none of these has been benchmarked yet.**
+  Features: `entropy_ratio`, `chi_square_pearson` and the `rtw_*` errors are capped at 1000
+  where a zero denominator gave 1e8 to 7e9; the MS1 averagine ratios are closed forms;
+  `rank_overlap_top3` and `frac_top3_predicted_observed` divide by the predicted fragments
+  there are; the EMG shape no longer loses its `tau = 0.1 sigma` grid point;
+  `second_component_fraction` is no longer 0 for fragments of equal norm (docs/10). A feature
+  beyond the f32 range is stored at the f32 limit instead of as an infinity, and a
+  standardised value beyond it saturates instead of turning a `native_tda` score into NaN.
+  Convert: the parabolic apex of a profile peak is computed in f64.
+  Rescore prefilter: a fold whose stride sample is short of confident targets is enriched
+  with every row, target or decoy, above the weakest confident target, where it took the
+  targets alone and left the sample's q-values too small by the stride.
+  Quantification: a non-finite sample or library intensity takes no part in the pattern fit,
+  and the dispersion's variance is computed in two passes, which moves every pattern quantity
+  in its last bits.
+  Orchestration: the MS1 offset is learned at the relaxed anchor cut the other calibrations
+  use, and the Q1 calibration reads the bootstrap search's mass calibration when there is one.
+  ZT Scan: the Q1-deconvolution tolerance is the anchors' median plus three robust standard
+  deviations and no longer reads the decoys (docs/08); the ZT Scan results of docs/37 predate
+  this and are to be re-measured.
 - **Python sidecars: bugs, crashes and memory.** No config key, artifact schema or default
   changes; scores of the `nn_torch` rescorer are byte-identical in the contract tests
   (`tests/python`), and none of this has been run on a real search yet.

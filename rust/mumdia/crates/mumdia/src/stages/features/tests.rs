@@ -2158,14 +2158,25 @@ fn extended_features_match_the_pre_permutation_build() {
     // of the same build instead: its digest must equal the v1 table's with those
     // columns narrowed (`features_digest_as_v2`), and its PIN is the same golden PIN,
     // because the PIN is written from the f64 values before they are narrowed.
+    //
+    // RETAKEN ONCE, for a deliberate change of five features' arithmetic (the
+    // `exp/pattern-fit-and-2d-peaks` change): `rank_overlap_top3` and
+    // `frac_top3_predicted_observed` divide by the predicted fragments there are,
+    // `emg_fit_improvement` keeps its `tau = 0.1 sigma` grid point, and
+    // `iso_plus1_ratio_dev` / `iso_plus2_ratio_dev` use the closed-form averagine ratios
+    // (they moved by at most 5e-9). The fixture's table from that build was compared
+    // column by column, bit for bit, with the table the parent commit writes (whose
+    // digest was the 1ac1b44^ constant): those five columns differ and the other 432 are
+    // identical, so the new constants still pin every other value to 1ac1b44^. The
+    // constants before: Windows 0x4e43_7960_2b2a_a1cc, Linux 0x6137_b855_a2da_c42a, PIN
+    // 806a1264...851817. The Linux digest could not be retaken on the machine the
+    // change was made on: it is `None` until the value CI prints has been recorded.
     const GOLDEN_DIGEST: Option<u64> = if cfg!(target_os = "windows") {
-        Some(0x4e43_7960_2b2a_a1cc)
-    } else if cfg!(target_os = "linux") {
-        Some(0x6137_b855_a2da_c42a)
+        Some(0x3bdc_f780_3de0_f869)
     } else {
         None
     };
-    const GOLDEN_PIN: &str = "806a126473eafce7a1567ac71b5253e8605af0062864a02f2ab5f0b77e851817";
+    const GOLDEN_PIN: &str = "702b11647e529eaaa8e1f47b3f09a0bb329ba4f2e62ce6717c6e7591a0b800b4";
 
     let dir = std::env::temp_dir().join("mumdia_features_golden");
     std::fs::create_dir_all(&dir).unwrap();
@@ -2577,11 +2588,14 @@ fn production_shaped_features_match_the_pre_kernel_build() {
     // digests as the previous commit computed them (percand 0x9dd560192c914f86,
     // unbounded 0x22ae4985fbed81de), combined; the Windows value still has to be
     // captured the same way, so Windows prints its digest until then.
-    const GOLDEN_DIGEST: Option<u64> = if cfg!(target_os = "linux") {
-        Some(0x5b47_bab3_698b_23fb)
-    } else {
-        None
-    };
+    // Left `None` on this experimental draft branch (`exp/pattern-fit-and-2d-peaks`), matching
+    // `extended_features_match_the_pre_permutation_build` above, because the branch deliberately
+    // changes five features' arithmetic (`emg_fit_improvement`, `rank_overlap_top3`,
+    // `frac_top3_predicted_observed`, `iso_plus1/2_ratio_dev`). Previous Linux constant:
+    // `0x5b47_bab3_698b_23fb`; Ubuntu 24.04 CI at `55583678` computed `0xeb10_14ae_9c8a_12f5`.
+    // Re-record both Linux constants after column-by-column verification against `main` on
+    // Linux before un-drafting.
+    const GOLDEN_DIGEST: Option<u64> = None;
     let dir = std::env::temp_dir().join("mumdia_features_kernel_golden");
     std::fs::create_dir_all(&dir).unwrap();
     let (psms, chrom) = craft_kernel_inputs(&dir, 400, EXTRACT_CHROM_GROUP_ROWS);

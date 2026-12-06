@@ -40,8 +40,16 @@ fn scaled(apex: f64, cal: f64, lo: f64, hi: f64, w: f64) -> Vec<f64> {
         (err.abs() - w).max(0.0) / w,
         (left + right) / (2.0 * w),
     ];
+    // Bounded: a window side or width near 0 otherwise scales a real error to ~1e8.
+    let cap = super::RATIO_CAP;
     v.iter()
-        .map(|x| if x.is_finite() { *x } else { 0.0 })
+        .map(|x| {
+            if x.is_finite() {
+                x.clamp(-cap, cap)
+            } else {
+                0.0
+            }
+        })
         .collect()
 }
 
@@ -59,5 +67,8 @@ mod tests {
             vec![-0.5, 0.5, -0.5, 0.0, 2.0]
         );
         assert_eq!(scaled(96.0, 100.0, f64::NAN, 124.0, 8.0), vec![0.0; 5]);
+        // A degenerate window (predicted RT on its left edge) stays bounded.
+        let v = scaled(90.0, 100.0, 100.0, 124.0, 8.0);
+        assert_eq!(&v[..2], &[-1000.0, 1000.0]);
     }
 }

@@ -3294,6 +3294,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         fit.phi,
                         fit.phi_cell(),
                         p.cfg.fragment_selection == FragmentSelection::PatternProfile,
+                        p.cfg.pattern_robust,
                     ));
                 }
             }

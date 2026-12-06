@@ -2924,6 +2924,28 @@ pub struct ExtractConfig {
     /// default.
     #[serde(skip_serializing_if = "ImGate::is_off")]
     pub im_gate: ImGate,
+    /// 2D `(RT, 1/K0)` peak proposal on spectra that carry ion mobility. Extract merges every
+    /// fragment peak inside a candidate's 1/K0 window into one value per scan (the most
+    /// intense wins), so an interferent 0.025 away in 1/K0 replaces the candidate's own
+    /// fragment and the apex is chosen on counts with no agreement in 1/K0 between the
+    /// fragments. `true` first slides a band of 0.02 in 1/K0 over the candidate's peaks in
+    /// steps of 0.005, takes the band whose best three consecutive scans hold the most
+    /// distinct fragments (then the most intensity; the middle of a run of equal bands), and
+    /// drops the candidate's peaks outside it before anything else reads them. Inert on
+    /// spectra without 1/K0 and for a candidate whose peaks fit one band. Benchmark-gated:
+    /// unit-tested, not measured (docs/35_diapasef.md, "2D peak proposal"). Omitted from the
+    /// canonical configuration at its default.
+    #[serde(skip_serializing_if = "is_false")]
+    pub im_subbands: bool,
+    /// Read extract's MS1 intensities (the apex isotope scalars and the MS1 traces) only
+    /// from peaks inside the candidate's 1/K0 window (`run_windows.im_lo`/`im_hi`), on MS1
+    /// spectra that carry per-peak 1/K0. Without it they sum every peak of the m/z window
+    /// over the whole mobility range of the frame. It reaches the support gate and the RT
+    /// bootstrap pass, which read extract's MS1 and not retrace's. Inert without 1/K0 or
+    /// without 1/K0 windows. Benchmark-gated (docs/35_diapasef.md, "2D peak proposal").
+    /// Omitted from the canonical configuration at its default.
+    #[serde(skip_serializing_if = "is_false")]
+    pub ms1_im_gate: bool,
 }
 
 /// `extract.im_gate`: whether fragment peaks are matched only inside a candidate's 1/K0
@@ -3201,6 +3223,8 @@ impl Default for ExtractConfig {
             gate_rt_weight: 0.2,             // used only by GateMode::WindowMean
             gate_support_min: None,          // 0.845 on 1/K0 spectra, off otherwise
             gate_support_peaks: 1,           // the selected apex alone; benchmark-gated
+            im_subbands: false,
+            ms1_im_gate: false,
             im_gate: ImGate::Off,
         }
     }
@@ -3700,6 +3724,18 @@ pub struct QuantConfig {
     /// the canonical configuration at its default.
     #[serde(skip_serializing_if = "is_default_zero_share")]
     pub baseline_auto_zero_share: f64,
+    /// Robust variant of the pattern fit (`fragment_selection = pattern_fit` /
+    /// `pattern_profile`). The default fit judges each sample against a model the sample is
+    /// part of, with a standard deviation that grows with that model: a fragment carrying
+    /// two thirds or more of the pattern is never down-weighted, however large its
+    /// interference, and the quantity follows the interference without bound. `true` judges
+    /// each sample and each fragment area against the fit of the other fragments, lets the
+    /// weight of a gross excess fall to 0 (past 3 standard deviations), replaces such a
+    /// sample by its expectation, and iterates to convergence. Benchmark-gated: it has
+    /// unit tests and no known-ratio measurement yet (docs/12, "Robust pattern fit").
+    /// Omitted from the canonical configuration at its default.
+    #[serde(skip_serializing_if = "is_false")]
+    pub pattern_robust: bool,
     /// Flank length (samples per side) used to estimate the background.
     pub baseline_flank_scans: usize,
     /// Quantile of the flank intensities taken as the background level.
@@ -4279,6 +4315,7 @@ impl Default for QuantConfig {
             fixed_scan_halfwidth: 3, // fixed +/-3-sample window (2026-10-04)
             baseline_subtract: BaselineSubtract::Auto,
             baseline_auto_zero_share: 0.7, // BASELINE_AUTO_ZERO_SHARE
+            pattern_robust: false,
             baseline_flank_scans: 12,
             baseline_quantile: 0.25,
             fixed_window_s: 0.0,
@@ -5344,6 +5381,18 @@ pub struct RetraceConfig {
     /// Benchmark-gated.
     #[serde(skip_serializing_if = "is_false")]
     pub repick: bool,
+    /// Three changes to `repick`, together. Each candidate peak is scored on the frame
+    /// nearest its apex that isolates the precursor and one such frame either side (a window
+    /// in acquisition cycles) instead of every frame within 1.5 s, which is one frame on a
+    /// slow method and six on a fast one. The score is `cos^2 x ln(1 + cos^2 x I)`, the
+    /// intensity the library pattern explains, instead of `cos x ln(1 + I)`, under which a
+    /// bright fragment of another precursor outscored a complete, weaker peak. And the
+    /// chosen peak's apex retention time becomes the intensity-weighted mean, over the
+    /// isolating frames within two cycles, of the predicted fragments' signal in the winning
+    /// 1/K0 band, where it was the retention time extract proposed. Needs `repick`.
+    /// Benchmark-gated: unit-tested, not measured (docs/35_diapasef.md, "2D peak proposal").
+    #[serde(skip_serializing_if = "is_false")]
+    pub repick_refine: bool,
     /// Half-width in 1/K0 of the band around the candidate's `apex_im` (`im_pred_cal` when
     /// that is null) inside which raw events are summed, for the fragment and the MS1
     /// traces alike. Measured flat from 0.012 to 0.020 on one diaPASEF run. Default 0.015.
@@ -5384,6 +5433,7 @@ impl Default for RetraceConfig {
         Self {
             enabled: false,
             repick: false,
+            repick_refine: false,
             q1_repick: ZtSwitch::Auto,
             q1_repick_peaks: 5, // Q1_REPICK_PEAKS
             im_half_width: 0.015,
@@ -7702,6 +7752,13 @@ impl Config {
                         .into(),
                 ));
             }
+        }
+        if r.repick_refine && !r.repick {
+            return Err(Invalid(
+                "retrace.repick_refine changes how retrace.repick scores and places a peak; \
+                 set retrace.repick as well"
+                    .into(),
+            ));
         }
         if !r.enabled {
             if r.repick {

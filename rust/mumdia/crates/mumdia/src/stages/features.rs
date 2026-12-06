@@ -55,6 +55,12 @@ type FamilyFn = fn(&Evidence) -> Vec<f64>;
 
 /// Ordered family registry. Order is part of the frozen feature schema; append
 /// only. Each entry is (feature names, value function).
+/// Ceiling of the ratio features whose denominator can be (near) 0 for a degenerate
+/// candidate: `entropy_ratio`, `chi_square_pearson` and the window-scaled RT errors. Without
+/// it they reach 1e8 to 7e9, and one such row sets the column's standard deviation. The
+/// same ceiling `peak_snr` uses.
+pub(crate) const RATIO_CAP: f64 = 1000.0;
+
 const FAMILIES: &[(&[&str], FamilyFn)] = &[
     (similarity::NAMES, similarity::values),
     (entropy::NAMES, entropy::values),
@@ -3710,7 +3716,12 @@ fn run_chunked(
                         let b = crate::memlog::bytes_of(&v);
                         (Col::F64(name.clone(), v), b)
                     } else {
-                        let v: Vec<f32> = v.into_iter().map(|x| x as f32).collect();
+                        // Saturating: `as f32` of a finite f64 beyond the f32 range is an
+                        // infinity, which rescore refuses.
+                        let v: Vec<f32> = v
+                            .into_iter()
+                            .map(|x| x.clamp(f32::MIN as f64, f32::MAX as f64) as f32)
+                            .collect();
                         let b = crate::memlog::bytes_of(&v);
                         (Col::F32(name.clone(), v), b)
                     }

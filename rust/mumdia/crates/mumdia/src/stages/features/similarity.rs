@@ -442,7 +442,8 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         for i in 0..m {
             s += (on[i] - ln[i]).powi(2) / (ln[i] + EPS);
         }
-        fin(s)
+        // Bounded: an observed fragment with no predicted intensity is ~1e9 on its own.
+        fin(s).min(super::RATIO_CAP)
     };
     // 31. chi_square_symmetric
     let f_chi_s = {
@@ -584,7 +585,8 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         let tl = topk_pos(&l, 3);
         let to = topk_pos(&o, 3);
         let inter = tl.iter().filter(|i| to.contains(i)).count();
-        fin(inter as f64 / 3.0)
+        // Over the predicted fragments there are, so a two-fragment candidate can reach 1.
+        fin(inter as f64 / tl.len().clamp(1, 3) as f64)
     };
     // 45. top1_frag_match
     let f_top1_match = match (argmax(&l), argmax(&o)) {
@@ -603,7 +605,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
             0.0
         } else {
             let cnt = tl.iter().filter(|&&i| o[i] > 0.0).count();
-            fin(cnt as f64 / 3.0)
+            fin(cnt as f64 / tl.len() as f64)
         }
     };
     // 48. count_strong_predicted_absent

@@ -3184,3 +3184,42 @@ fn divisors_must_be_finite_and_positive() {
     cfg.compete.apex_rt_tolerance_s = 2.5;
     assert!(cfg.validate().is_ok());
 }
+
+/// The benchmark-gated keys of the pattern-fit and 2D-peak work are off by default and
+/// omitted from the canonical configuration, so every existing config hash stays; on,
+/// each moves the hash. `repick_refine` needs `repick`.
+#[test]
+fn the_pattern_fit_and_2d_peak_keys_leave_the_default_config_hash_alone() {
+    let d = Config::default();
+    assert!(!d.quant.pattern_robust && !d.extract.im_subbands && !d.extract.ms1_im_gate);
+    assert!(!d.retrace.repick_refine);
+    let canon = d.canonical_json();
+    for key in [
+        "pattern_robust",
+        "im_subbands",
+        "ms1_im_gate",
+        "repick_refine",
+    ] {
+        assert!(!canon.contains(key), "{key}: {canon}");
+    }
+    for (json, key) in [
+        (r#"{"quant":{"pattern_robust":true}}"#, "pattern_robust"),
+        (r#"{"extract":{"im_subbands":true}}"#, "im_subbands"),
+        (r#"{"extract":{"ms1_im_gate":true}}"#, "ms1_im_gate"),
+    ] {
+        let on = Config::from_json(json).unwrap();
+        on.validate().unwrap();
+        assert!(on.canonical_json().contains(key), "{key}");
+        let off = Config::from_json(&json.replace("true", "false")).unwrap();
+        assert_eq!(off.canonical_json(), canon);
+    }
+    let alone = Config::from_json(r#"{"retrace":{"repick_refine":true}}"#);
+    assert!(alone.unwrap_err().to_string().contains("repick_refine"));
+    let ok = Config::from_json(
+        r#"{"retrace":{"enabled":true,"repick":true,"repick_refine":true},
+            "extract":{"retain_top_peaks":5}}"#,
+    )
+    .unwrap();
+    ok.validate().unwrap();
+    assert!(ok.canonical_json().contains("repick_refine"));
+}

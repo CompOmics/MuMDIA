@@ -2710,6 +2710,36 @@
       ]
     },
     {
+      "path": "extract.im_subbands",
+      "name": "im_subbands",
+      "section": "extract",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": false,
+      "default_text": "false",
+      "help": "2D `(RT, 1/K0)` peak proposal on spectra that carry ion mobility. Extract merges every fragment peak inside a candidate's 1/K0 window into one value per scan (the most intense wins), so an interferent 0.025 away in 1/K0 replaces the candidate's own fragment and the apex is chosen on counts with no agreement in 1/K0 between the fragments. `true` first slides a band of 0.02 in 1/K0 over the candidate's peaks in steps of 0.005, takes the band whose best three consecutive scans hold the most distinct fragments (then the most intensity; the middle of a run of equal bands), and drops the candidate's peaks outside it before anything else reads them. Inert on spectra without 1/K0 and for a candidate whose peaks fit one band. Benchmark-gated: unit-tested, not measured (docs/35_diapasef.md, \"2D peak proposal\"). Omitted from the canonical configuration at its default.",
+      "gates": [
+        "benchmark-gated"
+      ],
+      "source_struct": "ExtractConfig"
+    },
+    {
+      "path": "extract.ms1_im_gate",
+      "name": "ms1_im_gate",
+      "section": "extract",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": false,
+      "default_text": "false",
+      "help": "Read extract's MS1 intensities (the apex isotope scalars and the MS1 traces) only from peaks inside the candidate's 1/K0 window (`run_windows.im_lo`/`im_hi`), on MS1 spectra that carry per-peak 1/K0. Without it they sum every peak of the m/z window over the whole mobility range of the frame. It reaches the support gate and the RT bootstrap pass, which read extract's MS1 and not retrace's. Inert without 1/K0 or without 1/K0 windows. Benchmark-gated (docs/35_diapasef.md, \"2D peak proposal\"). Omitted from the canonical configuration at its default.",
+      "gates": [
+        "benchmark-gated"
+      ],
+      "source_struct": "ExtractConfig"
+    },
+    {
       "path": "extract.claim_cues.mz_close",
       "name": "mz_close",
       "section": "extract.claim_cues",
@@ -3772,6 +3802,21 @@
       "source_struct": "QuantConfig"
     },
     {
+      "path": "quant.pattern_robust",
+      "name": "pattern_robust",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": false,
+      "default_text": "false",
+      "help": "Robust variant of the pattern fit (`fragment_selection = pattern_fit` / `pattern_profile`). The default fit judges each sample against a model the sample is part of, with a standard deviation that grows with that model: a fragment carrying two thirds or more of the pattern is never down-weighted, however large its interference, and the quantity follows the interference without bound. `true` judges each sample and each fragment area against the fit of the other fragments, lets the weight of a gross excess fall to 0 (past 3 standard deviations), replaces such a sample by its expectation, and iterates to convergence. Benchmark-gated: it has unit tests and no known-ratio measurement yet (docs/12, \"Robust pattern fit\"). Omitted from the canonical configuration at its default.",
+      "gates": [
+        "benchmark-gated"
+      ],
+      "source_struct": "QuantConfig"
+    },
+    {
       "path": "quant.baseline_flank_scans",
       "name": "baseline_flank_scans",
       "section": "quant",
@@ -4322,6 +4367,21 @@
       "default": false,
       "default_text": "false",
       "help": "Re-choose each candidate's apex retention time and 1/K0 centre on the raw events before the traces are rebuilt, among extract's apex and the peaks of the `extract.retain_top_peaks` sidecar. Needs `retain_top_peaks >= 2` and `promote_top_peaks = 1`, and is refused with `extract.apex_refine_intensity`. It overrides the apex that `apex_evidence_rank` chose, by design. Default false. Benchmark-gated.",
+      "gates": [
+        "benchmark-gated"
+      ],
+      "source_struct": "RetraceConfig"
+    },
+    {
+      "path": "retrace.repick_refine",
+      "name": "repick_refine",
+      "section": "retrace",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": false,
+      "default_text": "false",
+      "help": "Three changes to `repick`, together. Each candidate peak is scored on the frame nearest its apex that isolates the precursor and one such frame either side (a window in acquisition cycles) instead of every frame within 1.5 s, which is one frame on a slow method and six on a fast one. The score is `cos^2 x ln(1 + cos^2 x I)`, the intensity the library pattern explains, instead of `cos x ln(1 + I)`, under which a bright fragment of another precursor outscored a complete, weaker peak. And the chosen peak's apex retention time becomes the intensity-weighted mean, over the isolating frames within two cycles, of the predicted fragments' signal in the winning 1/K0 band, where it was the retention time extract proposed. Needs `repick`. Benchmark-gated: unit-tested, not measured (docs/35_diapasef.md, \"2D peak proposal\").",
       "gates": [
         "benchmark-gated"
       ],

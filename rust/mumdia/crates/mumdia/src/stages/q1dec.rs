@@ -530,10 +530,12 @@ fn share_le(abs: &[f64], t: f64) -> f64 {
 
 /// The deconvolution tolerance (steps) from the centroid offsets (steps, against the expected
 /// centres of the matched fragments) of the confident seed PSMs' peaks (`anchor`) and of
-/// decoy seed PSMs' peaks (`decoy`, the null): the tolerance on a grid of 1/8 step from 0.5
-/// to 4 where the share of anchor peaks kept most exceeds the share of decoy peaks kept (the
-/// smaller on a tie), at least [`MIN_TOL_STEPS`]; without decoys, `|median| + TOL_SIGMAS`
-/// robust standard deviations of the anchors'. Returns it and the `deconvolution` block of
+/// decoy seed PSMs' peaks (`decoy`): `|median| + TOL_SIGMAS` robust standard deviations of
+/// the anchors' offsets, at least [`MIN_TOL_STEPS`]. The decoys do not enter the tolerance.
+/// It used to be the grid point where the share of anchor peaks kept most exceeded the
+/// share of decoy peaks kept, which tuned a parameter of the `q1d_*` features on the
+/// decoys rescore later estimates the FDR with; the shares over the grid stay in the block
+/// (`kept`) as a diagnostic. Returns the tolerance and the `deconvolution` block of
 /// `cal.json`.
 pub fn learn_tolerance(
     anchor: &[f64],
@@ -560,20 +562,10 @@ pub fn learn_tolerance(
         .into_iter()
         .map(|t| (t, share_le(&aa, t), share_le(&da, t)))
         .collect();
-    let (tol, rule) = if da.is_empty() || aa.is_empty() {
-        (
-            (med.abs() + TOL_SIGMAS * sd).max(MIN_TOL_STEPS),
-            "robust_sd",
-        )
-    } else {
-        let mut best = (MIN_TOL_STEPS, f64::NEG_INFINITY);
-        for &(t, a, d) in &curve {
-            if a - d > best.1 {
-                best = (t, a - d);
-            }
-        }
-        (best.0.max(MIN_TOL_STEPS), "anchor_minus_decoy")
-    };
+    let (tol, rule) = (
+        (med.abs() + TOL_SIGMAS * sd).max(MIN_TOL_STEPS),
+        "robust_sd",
+    );
     let q = |v: &[f64], p: f64| if v.is_empty() { 0.0 } else { percentile(v, p) };
     let block = json!({
         "version": 1,
@@ -729,12 +721,18 @@ mod tests {
         let anchor: Vec<f64> = (0..200).map(|i| (i as f64 / 200.0 - 0.5) * 1.6).collect();
         let decoy: Vec<f64> = (0..200).map(|i| (i as f64 / 200.0 - 0.5) * 12.0).collect();
         let (tol, block) = learn_tolerance(&anchor, &decoy, 20, 20);
-        assert!((0.75..=1.0).contains(&tol), "{tol}");
-        assert_eq!(block["rule"], "anchor_minus_decoy");
+        // Uniform on +-0.8: median ~0, MAD ~0.4, so 3 x 1.4826 x 0.4 = 1.78 steps.
+        assert!((1.7..=1.85).contains(&tol), "{tol}");
+        assert_eq!(block["rule"], "robust_sd");
         assert_eq!(block["anchor_peaks"], 200);
-        let (tol0, b0) = learn_tolerance(&anchor, &[], 20, 0);
-        assert_eq!(b0["rule"], "robust_sd");
-        assert!(tol0 >= MIN_TOL_STEPS);
+        // Decoy-free: no decoy population, however placed, moves the tolerance.
+        let near: Vec<f64> = decoy.iter().map(|d| d / 20.0).collect();
+        for null in [&[][..], &near[..], &anchor[..]] {
+            let (t, b) = learn_tolerance(&anchor, null, 20, 20);
+            assert_eq!(t.to_bits(), tol.to_bits());
+            assert_eq!(b["rule"], "robust_sd");
+        }
+        assert_eq!(learn_tolerance(&[], &decoy, 0, 20).0, MIN_TOL_STEPS);
         // A fragment's centre lies at or below its envelope's.
         let m = mumdia_core::config::Q1FragModel {
             step_mz: 0.76,

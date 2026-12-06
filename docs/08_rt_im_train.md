@@ -997,12 +997,17 @@ either side of the expected centre are read, every peak is given its trace's Q1 
 (`q1dec::annotate_run`, the rule extract applies to the whole run), and for every library
 fragment the nearest peak within the fragment tolerance in each step whose window covers the
 precursor contributes its centroid minus the fragment's calibrated expected centre
-(`q1dec::fragment_centre`), in steps. The tolerance is the point of a 1/8-step grid from 0.5 to
-4 steps where the share of the anchors' peaks within it most exceeds the decoys' (the smaller
-on a tie, at least 0.5; without decoys the median plus three robust SD of the anchors'). The
+(`q1dec::fragment_centre`), in steps. The tolerance is the absolute median plus three robust
+SD of the anchors' offsets, at least 0.5 steps (`rule: robust_sd`). The decoys do not enter
+it. Until this change it was the point of a 1/8-step grid from 0.5 to 4 steps where the share
+of the anchors' peaks within it most exceeded the decoys': one parameter of the `q1d_*`
+features tuned on the decoy population that rescore then estimates the FDR with. The
 block records both counts, the rule, the anchors' offset distribution, the kept shares of both
-at every grid point and at the tolerance; the log line `q1-calibrate: Q1-deconvolution
-tolerance learned from the seed` carries them. On REP01 (2,812 anchors, 161,412 peaks; 2,993
+at every grid point and at the tolerance, the decoys' as a diagnostic; the log line
+`q1-calibrate: Q1-deconvolution tolerance learned from the seed` carries them. The numbers
+that follow were measured under the previous rule, which chose 1.0 step there; the decoy-free
+rule gives about 1.9 on those offsets (0.09 + 3 x 0.60), and the ZT Scan counts and
+entrapment FDP of docs/37 have not been re-measured with it. On REP01 (2,812 anchors, 161,412 peaks; 2,993
 decoys, 87,771 peaks; the calibration took 78 s against 64 s without it on a shared host): 1.0
 step, at which 77.4% of the anchors' peaks and 26.0% of the
 decoys' are kept (0.5 steps 56.7% / 13.3%, 2 steps 90.8% / 48.6%, 4 steps 97.1% / 78.8%); the
