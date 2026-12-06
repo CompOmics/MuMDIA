@@ -66,6 +66,11 @@ OUT_SCHEMA = pa.schema(
 )
 
 
+def _is_mass_delta(name):
+    """`+57.021464`, `-17.03`, `42`: a mass, not a modification name."""
+    return name.lstrip("+-").replace(".", "", 1).isdigit()
+
+
 def parse_peptidoform(pform):
     """ProForma as MuMDIA writes it -> AlphaPeptDeep's (sequence, mods, mod_sites).
 
@@ -89,6 +94,8 @@ def parse_peptidoform(pform):
         close = pform.find("]", i)
         if close < 0 or close + 1 >= n or pform[close + 1] != "-":
             return None
+        if _is_mass_delta(pform[i + 1:close]):
+            return None
         mods.append(f"{pform[i + 1:close]}@Any_N-term")
         sites.append(0)
         i = close + 2
@@ -101,6 +108,8 @@ def parse_peptidoform(pform):
                 return None
             close = pform.find("]", i + 1)
             if close < 0 or close != n - 1:
+                return None
+            if _is_mass_delta(pform[i + 2:close]):
                 return None
             mods.append(f"{pform[i + 2:close]}@Any_C-term")
             sites.append(-1)
@@ -116,7 +125,7 @@ def parse_peptidoform(pform):
             name = pform[i + 1 : close]
             # A mass delta carries no identity, and guessing one from the mass would
             # pick the wrong isobaric modification silently. Name it instead.
-            if name.lstrip("+-").replace(".", "", 1).isdigit():
+            if _is_mass_delta(name):
                 return None
             mods.append(f"{name}@{seq[-1]}")
             sites.append(len(seq))

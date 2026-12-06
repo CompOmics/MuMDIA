@@ -40,7 +40,8 @@ import pyarrow.parquet as pq
 # utf8"), and `to_parquet` picks the width itself: pandas 3.x chooses the large
 # variant, so this helper silently emitted libraries the engine would not load.
 from _lib_io import (FRAGMENT_SCHEMA, NTERM, embed_annotations, il_key, narrow_table,
-                    retire_side_table, sort_fragments_by_candidate, write_engine_parquet)
+                    retire_side_table, sort_fragments_by_candidate, strip_decoy,
+                    write_engine_parquet)
 from _unimod import MASS_BY_NAME
 
 RES = {
@@ -66,7 +67,7 @@ def split_nterm(pform):
     parsed as an alanine: the decoy gained a residue and lost the acetyl, and its
     precursor no longer matched its target's.
     """
-    pform = pform.replace('DECOY_','')
+    pform = strip_decoy(pform)
     m = NTERM.match(pform)
     if m:
         return m.group(1), pform[m.end():]

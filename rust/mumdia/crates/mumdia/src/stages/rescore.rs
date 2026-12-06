@@ -2308,7 +2308,8 @@ impl RawHandoff {
 
     /// A decoded batch: its rows row-major into the reused block (in parallel over row
     /// chunks), each feature's range from its own column (in parallel over features),
-    /// and the block's little-endian bytes (in parallel) into the file.
+    /// and the block's little-endian bytes into the file: the block itself on a
+    /// little-endian target, a converted copy (in parallel) on any other.
     fn push_batch(&mut self, b: &FeatureBatch<'_>) -> Result<()> {
         use std::io::Write as _;
         let (nf, k) = (self.nf, b.rows);
@@ -2330,6 +2331,13 @@ impl RawHandoff {
         for (j, (lo, hi)) in ranges.into_iter().enumerate() {
             self.min[j] = total_min(self.min[j], lo);
             self.max[j] = total_max(self.max[j], hi);
+        }
+        if cfg!(target_endian = "little") {
+            // The block's memory is the file's bytes already.
+            use arrow::datatypes::ToByteSlice as _;
+            self.matrix
+                .write_all(self.block.as_slice().to_byte_slice())?;
+            return Ok(());
         }
         const VALUES: usize = 1 << 14;
         self.bytes.clear();
@@ -2414,6 +2422,9 @@ impl RawHandoff {
                 "features_file": file_name(&matrix_path),
                 "metadata_file": file_name(&meta_path),
                 "row_group_rows": HANDOFF_ROW_GROUP_ROWS,
+                // Nothing reads the matrix after the worker unless the files are kept, so
+                // the worker may standardise it where it lies instead of copying it.
+                "in_place": !keep_handoff(),
                 "min": bounds(&min),
                 "max": bounds(&max),
             }),

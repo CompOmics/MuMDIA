@@ -81,6 +81,7 @@ charges verbatim).
 """
 import argparse
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -189,7 +190,9 @@ def _filter_rows(df, charge_by_basic, n_term=None):
     filtered frame and the (precursor, fragment) counts the charge cap removed.
 
     `n_term`, a dict with sets `seen` and `kept`, collects the N-terminally modified
-    precursors before and after the modification filter, for the importer's report."""
+    precursors before and after the modification filter, for the importer's report; its
+    optional `dropped` dict counts, per UniMod accession outside the kept set, the distinct
+    (modified sequence, charge) pairs the filter removed for it."""
     # Targets only (the re-exported speclib carries DIA-NN's own decoys).
     if "Decoy" in df.columns:
         df = df[df["Decoy"].astype(int) == 0]
@@ -204,8 +207,15 @@ def _filter_rows(df, charge_by_basic, n_term=None):
     if n_term is not None:
         n_term["seen"] |= _n_term_precursors(df)
     _kept_alt = "|".join(f"{i}\\)" for i in _KEPT_UNIMOD_IDS)
-    df = df[~df["Modified.Sequence"].astype(str).str.contains(
-        rf"\(UniMod:(?!{_kept_alt})", regex=True)]
+    _unkept = df["Modified.Sequence"].astype(str).str.contains(
+        rf"\(UniMod:(?!{_kept_alt})", regex=True)
+    if n_term is not None and "dropped" in n_term and _unkept.any():
+        gone = df.loc[_unkept, ["Modified.Sequence", "Precursor.Charge"]].drop_duplicates()
+        kept_ids = set(_KEPT_UNIMOD_IDS)
+        for seq in gone["Modified.Sequence"].astype(str):
+            for uid in set(re.findall(r"\(UniMod:(\d+)\)", seq)) - kept_ids:
+                n_term["dropped"][uid] = n_term["dropped"].get(uid, 0) + 1
+    df = df[~_unkept]
     if n_term is not None:
         n_term["kept"] |= _n_term_precursors(df)
     dropped = (0, 0)
@@ -408,7 +418,7 @@ def main():
     prec_parts, count_parts = [], []
     card = np.zeros(MZ_BIN_MAX, dtype=np.int64)
     dropped_prec = dropped_frag = 0
-    n_term = {"seen": set(), "kept": set()}
+    n_term = {"seen": set(), "kept": set(), "dropped": {}}
     n_frag_total = 0
     # The last precursor of a row group can continue into the next one; its (bin) set is
     # carried over so a bin seen on both sides of the boundary is counted once, exactly as a
@@ -458,6 +468,16 @@ def main():
             carry_bins |= last_bins
         else:
             carry_key, carry_bins = last, last_bins
+    if n_term["dropped"]:
+        # Said out loud: a phospho or acetyl library otherwise loses those precursors silently.
+        by_count = sorted(n_term["dropped"].items(), key=lambda kv: (-kv[1], int(kv[0])))
+        print("WARNING: dropped target precursors carrying a modification outside the kept "
+              f"set ({','.join(_KEPT_UNIMOD_IDS)}), counted per accession (a precursor split "
+              "across two row groups counts twice): "
+              + ", ".join(f"UniMod:{u} {NAME_BY_UNIMOD.get(int(u), '?')} x{c}"
+                          for u, c in by_count)
+              + ". Keep them with --keep-unimod " + ",".join(
+                  list(_KEPT_UNIMOD_IDS) + [u for u, _ in by_count]), flush=True)
     if n_term["seen"]:
         n_kept = len(n_term["kept"])
         n_drop = len(n_term["seen"]) - n_kept
