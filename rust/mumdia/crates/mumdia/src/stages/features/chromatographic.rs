@@ -16,6 +16,7 @@
 //! parent helpers `super::{mean, normalize_sum, best_xcorr, smooth3}`.
 use super::Evidence;
 use crate::stats::cosine;
+use crate::stats::std_pop;
 
 pub const NAMES: &[&str] = &[
     "gaussian_fit_r2",
@@ -299,11 +300,11 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     }
     let frag_fwhm_mean = super::mean(&frag_fwhm);
     let frag_fwhm_cv = if frag_fwhm_mean > EPS {
-        std_dev(&frag_fwhm) / frag_fwhm_mean
+        std_pop(&frag_fwhm) / frag_fwhm_mean
     } else {
         0.0
     };
-    let frag_apex_rt_dispersion = std_dev(&frag_apex_rt);
+    let frag_apex_rt_dispersion = std_pop(&frag_apex_rt);
     let frag_apex_rt_dispersion_weighted = weighted_std(&frag_apex_rt, &frag_w);
     let frag_apex_offset_from_profile_mean = if frag_apex_rt.is_empty() {
         0.0
@@ -437,20 +438,6 @@ fn min_of(v: &[f64]) -> f64 {
     }
 }
 
-fn std_dev(v: &[f64]) -> f64 {
-    let n = v.len();
-    if n < 2 {
-        return 0.0;
-    }
-    let m = v.iter().sum::<f64>() / n as f64;
-    let var = v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n as f64;
-    if var > 0.0 {
-        var.sqrt()
-    } else {
-        0.0
-    }
-}
-
 fn weighted_mean(vals: &[f64], w: &[f64]) -> f64 {
     let sw: f64 = w.iter().take(vals.len()).sum();
     if sw <= 0.0 {
@@ -462,7 +449,7 @@ fn weighted_mean(vals: &[f64], w: &[f64]) -> f64 {
 fn weighted_std(vals: &[f64], w: &[f64]) -> f64 {
     let sw: f64 = w.iter().take(vals.len()).sum();
     if sw <= 0.0 {
-        return std_dev(vals);
+        return std_pop(vals);
     }
     let m = vals.iter().zip(w).map(|(v, wi)| v * wi).sum::<f64>() / sw;
     let var = vals

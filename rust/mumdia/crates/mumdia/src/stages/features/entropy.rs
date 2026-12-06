@@ -9,6 +9,7 @@
 //! Contract: `NAMES` and `values(&Evidence)` return the same number of items in
 //! the same order. See the `Evidence` struct in `stages/features.rs`.
 use super::Evidence;
+use crate::stats::fin;
 
 pub const NAMES: &[&str] = &[
     "spectral_entropy_similarity",
@@ -32,16 +33,6 @@ pub const NAMES: &[&str] = &[
 ];
 
 const EPS: f64 = 1e-10;
-
-/// Finite guard: replace NaN/Inf with 0.0.
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 /// Clamp a similarity value to [0, 1] after a finite guard.
 #[inline]

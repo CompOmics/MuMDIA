@@ -1197,7 +1197,7 @@ A switch of the ZT Scan analysis (docs/37_ztscan.md, "Automatic for ZT Scan file
 | `true` |  | On (`true`). |
 | `false` |  | Off (`false`). |
 
-3 enum(s) are declared in `rust/mumdia/crates/mumdia-core/src/config.rs` but are not reachable from `Config`, so they are not config values: `Gone`, `NormalizeMethod`, `ZtScanInputs`. They are CLI-only or helper types.
+2 enum(s) are declared in `rust/mumdia/crates/mumdia-core/src/config.rs` but are not reachable from `Config`, so they are not config values: `NormalizeMethod`, `ZtScanInputs`. They are CLI-only or helper types.
 
 ## Environment variables
 

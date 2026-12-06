@@ -984,7 +984,7 @@ impl FragRequest {
 /// target's N-terminal group at its own N-terminus, so the tagged signature still pairs
 /// them.
 fn mod_signature(peptidoform: &str) -> String {
-    let s = peptidoform.strip_prefix("DECOY_").unwrap_or(peptidoform);
+    let s = mumdia_core::mass::strip_decoy_prefix(peptidoform);
     let mut mods: Vec<String> = Vec::new();
     let mut rest = s;
     while let Some(open) = rest.find('[') {

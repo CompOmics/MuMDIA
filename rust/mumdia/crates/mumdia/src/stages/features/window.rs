@@ -12,6 +12,7 @@
 //! order. Every value is finite; degenerate cases return 0.0.
 use super::entropy::spectral_entropy_similarity_sqrt;
 use super::Evidence;
+use crate::stats::fin;
 use crate::stats::{cosine, pearson};
 
 const KS: [usize; 3] = [1, 2, 3];
@@ -54,15 +55,6 @@ pub const NAMES: &[&str] = &[
 ];
 
 const PER_K: usize = 11;
-
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 /// Index of the scan of `axis` nearest `rt` (first on a tie).
 fn nearest(axis: &[f64], rt: f64) -> usize {

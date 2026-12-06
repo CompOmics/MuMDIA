@@ -14,6 +14,7 @@
 use std::borrow::Cow;
 
 use super::Evidence;
+use crate::stats::fin;
 use crate::stats::{cosine, loo_ref_corr, pearson_vs, Centered, LooRef};
 
 pub const NAMES: &[&str] = &[
@@ -485,15 +486,6 @@ pub fn values(e: &Evidence) -> Vec<f64> {
 }
 
 // ---- private helpers ----
-
-/// Finite guard: replace NaN/Inf with 0.0.
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 /// Dot product over the shared prefix length.
 fn dot(a: &[f64], b: &[f64]) -> f64 {

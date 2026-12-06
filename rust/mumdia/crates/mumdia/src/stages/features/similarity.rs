@@ -13,6 +13,7 @@
 //! are reused rather than reimplemented.
 use super::Evidence;
 use super::{mean, normalize_sum};
+use crate::stats::fin;
 use crate::stats::{cosine, pearson, spectral_angle};
 
 pub const NAMES: &[&str] = &[
@@ -96,16 +97,6 @@ pub const NAMES: &[&str] = &[
 ];
 
 const EPS: f64 = 1e-9;
-
-/// Replace non-finite with 0.0.
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 /// Elementwise sqrt of the max(0,·) values.
 fn vsqrt(v: &[f64]) -> Vec<f64> {

@@ -1018,7 +1018,7 @@ pub fn run(p: PrescreenParams) -> Result<()> {
             .into_par_iter()
             .map(|i| {
                 let s = &pform_data[pform_off[i]..pform_off[i + 1]];
-                parse_peptidoform(s.strip_prefix("DECOY_").unwrap_or(s))
+                parse_peptidoform(mumdia_core::mass::strip_decoy_prefix(s))
                     .map(|q| q.precursor_mz(charge[i]))
                     .unwrap_or(f64::NAN)
             })
@@ -1028,7 +1028,7 @@ pub fn run(p: PrescreenParams) -> Result<()> {
     drop(lib);
     let pform = |i: usize| {
         let s = &pform_data[pform_off[i]..pform_off[i + 1]];
-        s.strip_prefix("DECOY_").unwrap_or(s)
+        mumdia_core::mass::strip_decoy_prefix(s)
     };
     let n = cid.len();
 

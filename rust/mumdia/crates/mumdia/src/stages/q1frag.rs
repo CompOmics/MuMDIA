@@ -65,6 +65,7 @@ use serde_json::json;
 
 use super::q1dec;
 use crate::calibrate::percentile;
+use crate::stats::mad;
 
 /// Cycles read either side of the apex cycle.
 pub const PATCH_CYCLES: u32 = 3;
@@ -743,13 +744,6 @@ pub struct Summary {
 /// The median of `v` ([`crate::stats::median`], of a copy); 0 when empty.
 fn median(v: &[f64]) -> f64 {
     crate::stats::median_or(&mut v.to_vec(), 0.0)
-}
-
-/// Median absolute deviation of `v` around its median (unscaled).
-fn mad(v: &[f64]) -> f64 {
-    let m = median(v);
-    let d: Vec<f64> = v.iter().map(|x| (x - m).abs()).collect();
-    median(&d)
 }
 
 impl Decision {

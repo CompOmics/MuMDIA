@@ -442,7 +442,7 @@ pub fn write_size_factors_tsv(
 /// Used to roll precursors up to peptide-level LFQ groups, and for the stripped sequences of
 /// the TSV report.
 pub(crate) fn base_sequence(peptidoform: &str) -> String {
-    let s = peptidoform.strip_prefix("DECOY_").unwrap_or(peptidoform);
+    let s = mumdia_core::mass::strip_decoy_prefix(peptidoform);
     let mut out = String::new();
     let mut depth = 0i32;
     for c in s.chars() {

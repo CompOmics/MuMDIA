@@ -425,7 +425,7 @@ pub fn run(p: PrescanParams) -> Result<u64> {
             // Decoy peptidoforms carry a "DECOY_" prefix that is not part of the sequence. Failing
             // to strip it makes every decoy untokenisable, which would silently screen targets
             // only and reintroduce the exchangeability bug this stage exists to avoid.
-            let pf = pform(i).strip_prefix("DECOY_").unwrap_or(pform(i));
+            let pf = mumdia_core::mass::strip_decoy_prefix(pform(i));
             let idx = alpha.tokenise(pf)?;
             let tris = alpha.anchored_tris(&idx);
             if tris.is_empty() {

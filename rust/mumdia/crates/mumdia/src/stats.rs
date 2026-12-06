@@ -311,6 +311,82 @@ pub fn loo_ref_corr<T: AsRef<[f64]>>(traces: &[T], w: &[f64], f: usize, r: LooRe
     pearson(traces[f].as_ref(), &loo_reference(traces, w, f, r))
 }
 
+/// Finite guard: `x`, or 0.0 for NaN and the infinities.
+#[inline]
+pub fn fin(x: f64) -> f64 {
+    if x.is_finite() {
+        x
+    } else {
+        0.0
+    }
+}
+
+/// Population standard deviation (denominator `n`); 0 below two values and wherever the
+/// variance is not positive (so NaN input gives 0).
+pub fn std_pop(v: &[f64]) -> f64 {
+    let n = v.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let m = v.iter().sum::<f64>() / n as f64;
+    let var = v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n as f64;
+    if var > 0.0 {
+        var.sqrt()
+    } else {
+        0.0
+    }
+}
+
+/// Sample standard deviation (denominator `n - 1`); 0 below two values. Unlike [`std_pop`]
+/// it has no variance guard, so NaN input gives NaN.
+pub fn std_sample(v: &[f64]) -> f64 {
+    if v.len() < 2 {
+        return 0.0;
+    }
+    let m = v.iter().sum::<f64>() / v.len() as f64;
+    (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (v.len() as f64 - 1.0)).sqrt()
+}
+
+/// Median absolute deviation of `v` around its median (unscaled); 0 when empty.
+pub fn mad(v: &[f64]) -> f64 {
+    let m = median_or(&mut v.to_vec(), 0.0);
+    let mut dev: Vec<f64> = v.iter().map(|x| (x - m).abs()).collect();
+    median_or(&mut dev, 0.0)
+}
+
+/// Index of the maximum element (first on ties, NaN never wins); 0 if empty.
+pub fn argmax(v: &[f64]) -> usize {
+    let mut best = 0usize;
+    let mut bv = f64::NEG_INFINITY;
+    for (i, &x) in v.iter().enumerate() {
+        if x > bv {
+            bv = x;
+            best = i;
+        }
+    }
+    best
+}
+
+/// Index of the maximum element (first on ties); `None` if empty or the maximum is not
+/// positive.
+pub fn argmax_pos(v: &[f64]) -> Option<usize> {
+    let mut best = 0usize;
+    let mut bv = f64::NEG_INFINITY;
+    let mut any = false;
+    for (i, &x) in v.iter().enumerate() {
+        if x > bv {
+            bv = x;
+            best = i;
+            any = true;
+        }
+    }
+    if any && bv > 0.0 {
+        Some(best)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,6 +618,27 @@ mod tests {
 
     /// The seven copies this replaced wrote the even case as `0.5 * (a + b)`, `(a + b) * 0.5`
     /// and `(a + b) / 2.0`: one sum scaled by a power of two, so the same bits.
+    /// The two standard deviations differ only in the denominator, and each call site keeps
+    /// the one it had.
+    #[test]
+    fn std_pop_and_std_sample_keep_their_denominators() {
+        let v = [1.0, 2.0, 3.0, 4.0];
+        assert_eq!(std_pop(&v), (5.0f64 / 4.0).sqrt());
+        assert_eq!(std_sample(&v), (5.0f64 / 3.0).sqrt());
+        assert_eq!((std_pop(&[7.0]), std_sample(&[7.0])), (0.0, 0.0));
+        assert_eq!(std_pop(&[f64::NAN, 1.0]), 0.0);
+        assert!(std_sample(&[f64::NAN, 1.0]).is_nan());
+        assert_eq!(mad(&[1.0, 2.0, 4.0, 9.0]), 1.5);
+        assert_eq!(mad(&[]), 0.0);
+        assert_eq!(
+            (fin(f64::NAN), fin(f64::INFINITY), fin(-2.0)),
+            (0.0, 0.0, -2.0)
+        );
+        assert_eq!((argmax(&[]), argmax(&[1.0, 3.0, 3.0, f64::NAN])), (0, 1));
+        assert_eq!(argmax_pos(&[0.0, -1.0]), None);
+        assert_eq!(argmax_pos(&[0.0, 2.0, 2.0]), Some(1));
+    }
+
     #[test]
     fn median_odd_even_empty() {
         assert_eq!(median(&mut [3.0, 1.0, 2.0]), 2.0);

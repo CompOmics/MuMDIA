@@ -1,0 +1,556 @@
+use super::*;
+use mumdia_io::table::Table;
+
+const N_AX: usize = 41;
+const LOAD: [u32; 3] = [10, 13, 8];
+const PRED: [f32; 8] = [1.0, 0.9, 0.75, 0.6, 0.5, 0.4, 0.3, 0.2];
+const SHAPE: [u32; 5] = [100, 80, 45, 18, 5];
+/// Candidate, scored apex (s after 100), true peak centre sample, runs.
+const CANDS: [(u32, f64, usize, &[usize]); 5] = [
+    (10, 40.4, 21, &[0, 1, 2]),
+    (20, 42.6, 20, &[0, 1, 2]),
+    (30, 37.0, 17, &[0, 1, 2]),
+    (40, 4.0, 3, &[0, 1]),
+    (50, 40.0, 22, &[0, 1, 2]),
+];
+/// Rows in the prototype's order (run, candidate) and its quantities.
+const ROWS: [(usize, u32); 14] = [
+    (0, 10),
+    (0, 20),
+    (0, 30),
+    (0, 40),
+    (0, 50),
+    (1, 10),
+    (1, 20),
+    (1, 30),
+    (1, 40),
+    (1, 50),
+    (2, 10),
+    (2, 20),
+    (2, 30),
+    (2, 50),
+];
+const SHIFT: [i32; 14] = [1, -1, -1, 1, 2, 1, -1, -1, 1, 2, 1, -1, -1, 2];
+const PHI: f64 = 1086.2949789094118;
+const C2LF: [f64; 14] = [
+    2169353.43805547,
+    1896146.2519767878,
+    2222083.827423845,
+    2221938.6118362444,
+    2196943.2903761487,
+    2819329.80958559,
+    3046537.0302179568,
+    2887149.5214470695,
+    2887323.7801312855,
+    2854853.2565688933,
+    1736180.0566841306,
+    1778413.8466537124,
+    1805249.7608345042,
+    1758535.256983633,
+];
+const C3LF: [f64; 14] = [
+    2173205.323826184,
+    1907824.358242858,
+    2226733.4535551243,
+    2226618.2556439345,
+    2204293.4595128223,
+    2823181.6953577967,
+    3049623.7659868146,
+    2892435.0767964977,
+    2892543.4983599624,
+    2862571.98804129,
+    1740031.9424538394,
+    1782740.374875478,
+    1813410.5310352927,
+    1765156.5972632084,
+];
+const D1_PRED3: [f64; 14] = [
+    1952160.0, 1952100.0, 1952300.0, 1952280.0, 1952150.0, 2537270.0, 2787320.0, 2537190.0,
+    2537280.0, 2537370.0, 1562170.0, 1562220.0, 1562200.0, 1562160.0,
+];
+const D1_OBS3: [f64; 14] = [
+    1952160.0, 1952100.0, 1952300.0, 1952280.0, 1952150.0, 2537270.0, 2787320.0, 2537190.0,
+    2537280.0, 2537370.0, 1562170.0, 1562220.0, 1596240.0, 1562160.0,
+];
+const DEF_OBS3: [f64; 14] = [
+    1846070.0, 1846300.0, 1846280.0, 1785080.0, 1528300.0, 2399600.0, 2699390.0, 2399480.0,
+    2319905.0, 1985990.0, 1477280.0, 1477400.0, 1522510.0, 1223000.0,
+];
+
+fn path(name: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!("mumdia_quant_pattern_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{n}_{name}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn pred_of(c: u32) -> [f32; 8] {
+    let mut p = PRED;
+    p.rotate_right(((c / 10) % 8) as usize);
+    p
+}
+
+fn observed(c: u32, r: usize, f: usize) -> bool {
+    !((c == 10 && f == 7) || (c == 20 && f == 5 && r == 0) || (c == 50 && f == 0))
+}
+
+fn intensity(c: u32, r: usize, f: usize, centre: usize) -> Vec<f32> {
+    let p = (pred_of(c)[f] as f64 * 100.0).round() as u32;
+    (0..N_AX)
+        .map(|t| {
+            let d = t.abs_diff(centre);
+            let h = SHAPE.get(d).copied().unwrap_or(0);
+            let mut v = LOAD[r] * p * h;
+            v += ((r as u32 * 7 + f as u32 * 13 + t as u32 * 3 + c) % 11) * 10;
+            if c == 20 && f == 2 && r == 1 && (centre + 1..=centre + 3).contains(&t) {
+                v += 50000;
+            }
+            if c == 30 && f == 0 && r == 2 {
+                v += 20000;
+            }
+            v as f32
+        })
+        .collect()
+}
+
+/// One run's scored and chromatogram tables.
+fn run_tables(r: usize) -> (String, String) {
+    run_tables_floor(r, 0)
+}
+
+/// One run's scored and chromatogram tables, every sample of every trace raised by
+/// `floor` (an additive background with no exact zeros left).
+fn run_tables_floor(r: usize, floor: u32) -> (String, String) {
+    let scored = path(&format!("scored{r}.parquet"));
+    let chrom = path(&format!("chrom{r}.parquet"));
+    let here: Vec<&(u32, f64, usize, &[usize])> =
+        CANDS.iter().filter(|c| c.3.contains(&r)).collect();
+    let n = here.len();
+    write_table(
+        &scored,
+        vec![
+            Col::U32("candidate_id".into(), here.iter().map(|c| c.0).collect()),
+            Col::U32("base_peptide_id".into(), here.iter().map(|c| c.0).collect()),
+            Col::Str(
+                "peptidoform".into(),
+                here.iter().map(|c| format!("P{}", c.0)).collect(),
+            ),
+            Col::I32("charge".into(), vec![2; n]),
+            Col::Str("label".into(), vec!["target".into(); n]),
+            Col::Str("protein_group".into(), vec!["PG".into(); n]),
+            Col::F64("peptide_q_value".into(), vec![0.0; n]),
+            Col::F64("apex_rt".into(), here.iter().map(|c| 100.0 + c.1).collect()),
+        ],
+    )
+    .unwrap();
+    let axis: Vec<f32> = (0..N_AX).map(|t| (100.0 + 2.0 * t as f64) as f32).collect();
+    let (mut cid, mut name, mut rt, mut it, mut pr) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for c in &here {
+        for f in 0..8 {
+            cid.push(c.0);
+            name.push(format!("f{f}"));
+            pr.push(pred_of(c.0)[f]);
+            if observed(c.0, r, f) {
+                rt.push(axis.clone());
+                let mut v = intensity(c.0, r, f, c.2);
+                v.iter_mut().for_each(|x| *x += floor as f32);
+                it.push(v);
+            } else {
+                rt.push(Vec::new());
+                it.push(Vec::new());
+            }
+        }
+    }
+    write_table(
+        &chrom,
+        vec![
+            Col::U32("candidate_id".into(), cid),
+            Col::Str("frag_name".into(), name),
+            Col::ListF32("rt".into(), rt),
+            Col::ListF32("intensity".into(), it),
+            Col::F32("predicted_intensity".into(), pr),
+        ],
+    )
+    .unwrap();
+    (scored, chrom)
+}
+
+/// Quantify run `r` and return its peptide table, with the fragment table when given.
+fn quantify(
+    r: usize,
+    tables: &(String, String),
+    cfg: &QuantConfig,
+    fit: Option<&CrossRunFit>,
+    fragment: Option<&str>,
+) -> String {
+    let pep = path(&format!("pep{r}.parquet"));
+    let prot = path(&format!("prot{r}.parquet"));
+    run(QuantParams {
+        psms_scored: &tables.0,
+        chromatograms: &[ChromTable::whole(&tables.1)],
+        out_peptide: Some(&pep),
+        out_protein: Some(&prot),
+        out_fragment: fragment,
+        out_peak_bounds: None,
+        out_quant_fragments: None,
+        cfg,
+        config_hash: "test",
+        cross_run: fit,
+        export_cross_run: fragment.is_some(),
+        first_pass_ids: None,
+        q1: None,
+    })
+    .unwrap();
+    pep
+}
+
+fn quantities(peps: &[String]) -> BTreeMap<(usize, u32), Option<f64>> {
+    let mut m = BTreeMap::new();
+    for (r, p) in peps.iter().enumerate() {
+        let t = Table::read(p).unwrap();
+        for (c, q) in t
+            .u32("candidate_id")
+            .unwrap()
+            .into_iter()
+            .zip(t.opt_f64("quantity").unwrap())
+        {
+            m.insert((r, c), q);
+        }
+    }
+    m
+}
+
+fn assert_close(got: &BTreeMap<(usize, u32), Option<f64>>, want: &[f64; 14], tol: f64) {
+    for (k, &w) in ROWS.iter().zip(want) {
+        let g = got[k].unwrap_or_else(|| panic!("{k:?} not quantified"));
+        assert!(
+            ((g - w) / w).abs() <= tol,
+            "{k:?}: {g} against the prototype's {w}"
+        );
+    }
+}
+
+/// The experiment under the cross-run step: pass 1 with the export, the fit, pass 2.
+fn cross_run_experiment(cfg: &QuantConfig) -> (CrossRunFit, Vec<String>) {
+    let tables: Vec<(String, String)> = (0..3).map(run_tables).collect();
+    let frags: Vec<String> = (0..3).map(|r| path(&format!("frag{r}.parquet"))).collect();
+    for (r, t) in tables.iter().enumerate() {
+        quantify(r, t, cfg, None, Some(&frags[r]));
+    }
+    let rep: serde_json::Value =
+        mumdia_io::json::read_json(&format!("{}.report.json", frags[0])).unwrap();
+    assert_eq!(
+        rep["schema_version"], 6,
+        "the pattern export is fragment_quant v6"
+    );
+    let fit = fit_cross_run(&frags, cfg).unwrap();
+    let peps = tables
+        .iter()
+        .enumerate()
+        .map(|(r, t)| quantify(r, t, cfg, Some(&fit), None))
+        .collect();
+    (fit, peps)
+}
+
+/// The decision of `baseline_subtract = "auto"`: the median of the known shares against
+/// the threshold, and no background without any share.
+#[test]
+fn the_auto_background_decides_on_the_median_zero_share() {
+    let a = BaselineAuto::decide(vec![Some(0.93), Some(0.86), None, Some(0.9)], 0.7);
+    assert_eq!(a.median, Some(0.9));
+    assert!(!a.applied);
+    let a = BaselineAuto::decide(vec![Some(0.46), Some(0.5)], 0.7);
+    assert_eq!(a.median, Some(0.48));
+    assert!(a.applied);
+    let a = BaselineAuto::decide(vec![None, None], 0.7);
+    assert_eq!(a.median, None);
+    assert!(!a.applied);
+    assert_eq!(a.to_json()["run_flank_zero_shares"], json!([null, null]));
+    assert_eq!(
+        flank_zero_counts(&[0.0, 1.0, 5.0, 5.0, 0.0, f32::NAN], 2, 4, 2),
+        (2, 3)
+    );
+}
+
+/// Under the pattern rule the experiment background is subtracted from every sample the
+/// rule reads, so a run whose traces carry a constant floor of exactly that level is
+/// quantified as the run without it, and `"auto"` turns the background on for traces
+/// without exact zeros and records the decision.
+#[test]
+fn the_experiment_background_is_subtracted_before_the_pattern_fit() {
+    let cfg = QuantConfig {
+        fragment_selection: FragmentSelection::PatternFit,
+        window_centre: WindowCentre::Profile,
+        ..QuantConfig::previous_defaults()
+    };
+    let (fit, peps) = cross_run_experiment(&cfg);
+    let want = quantities(&peps);
+    // The same experiment with a floor of 1,000 on every sample and that floor as the
+    // experiment level of every (candidate, fragment).
+    const FLOOR: u32 = 1000;
+    let floored: Vec<(String, String)> = (0..3).map(|r| run_tables_floor(r, FLOOR)).collect();
+    let mut bg: FragmentLevels = BTreeMap::new();
+    for c in CANDS {
+        for f in 0..8 {
+            bg.entry(c.0)
+                .or_default()
+                .insert(format!("f{f}"), FLOOR as f64);
+        }
+    }
+    let with_bg = CrossRunFit {
+        background: Some(bg),
+        pattern: fit.pattern.clone(),
+        ..Default::default()
+    };
+    let got: Vec<String> = floored
+        .iter()
+        .enumerate()
+        .map(|(r, t)| quantify(r, t, &cfg, Some(&with_bg), None))
+        .collect();
+    assert_eq!(quantities(&got), want);
+    // Without the background the floor moves the quantities.
+    let raw: Vec<String> = floored
+        .iter()
+        .enumerate()
+        .map(|(r, t)| quantify(r, t, &cfg, Some(&fit), None))
+        .collect();
+    assert_ne!(quantities(&raw), want);
+
+    // `"auto"`: the floored traces hold no exact zero, the plain ones some.
+    let auto = QuantConfig {
+        baseline_subtract: mumdia_core::config::BaselineSubtract::Auto,
+        ..cfg.clone()
+    };
+    let export = |tables: &[(String, String)], tag: &str| -> Vec<String> {
+        tables
+            .iter()
+            .enumerate()
+            .map(|(r, t)| {
+                let f = path(&format!("{tag}{r}.parquet"));
+                quantify(r, t, &auto, None, Some(&f));
+                f
+            })
+            .collect()
+    };
+    let plain = export(&(0..3).map(run_tables).collect::<Vec<_>>(), "zplain");
+    let fl = export(&floored, "zfloor");
+    assert_eq!(flank_zero_share_of(&fl[0]), Some(0.0));
+    assert!(flank_zero_share_of(&plain[0]).unwrap() > 0.0);
+    // A threshold no share is below keeps it off.
+    let strict = QuantConfig {
+        baseline_auto_zero_share: 0.0,
+        ..auto.clone()
+    };
+    let off = fit_cross_run(&plain, &strict).unwrap();
+    assert!(!off.baseline_auto.as_ref().unwrap().applied);
+    assert!(off.background.is_none());
+    let on = fit_cross_run(&fl, &auto).unwrap();
+    assert!(on.baseline_auto.as_ref().unwrap().applied);
+    assert!(on.background.is_some());
+    // The previous default rule never decides.
+    let prev = fit_cross_run(&fl, &QuantConfig::previous_defaults()).unwrap();
+    assert!(prev.baseline_auto.is_none() && prev.background.is_none());
+    // The pass that applies the decision records it with its own share.
+    let pep = quantify(0, &floored[0], &auto, Some(&on), None);
+    let rep: serde_json::Value = mumdia_io::json::read_json(&format!("{pep}.report.json")).unwrap();
+    assert_eq!(rep["params"]["baseline_auto"]["applied"], true);
+    assert_eq!(rep["params"]["flank_zero_share"], 0.0);
+    assert_eq!(rep["params"]["baseline_subtract"], "auto");
+}
+
+#[test]
+fn pattern_fit_with_the_profile_window_reproduces_the_prototype() {
+    let cfg = QuantConfig {
+        fragment_selection: FragmentSelection::PatternFit,
+        window_centre: WindowCentre::Profile,
+        ..QuantConfig::previous_defaults()
+    };
+    let (fit, peps) = cross_run_experiment(&cfg);
+    let pf = fit
+        .pattern
+        .as_ref()
+        .expect("phi is estimable on three runs");
+    assert!(
+        ((pf.phi - PHI) / PHI).abs() < 1e-12,
+        "phi {} against {PHI}",
+        pf.phi
+    );
+    assert_eq!(pf.dt, 2.0);
+    // Candidate 10's f7 has no trace in any run; candidate 20's f5 has one in runs 1-2.
+    assert!(!pf.observed[&10].contains("f7"));
+    assert!(pf.observed[&20].contains("f5"));
+    assert_close(&quantities(&peps), &C2LF, 1e-9);
+    let rep: serde_json::Value =
+        mumdia_io::json::read_json(&format!("{}.report.json", peps[0])).unwrap();
+    assert_eq!(rep["params"]["window_centre"], "Profile");
+    assert_eq!(rep["params"]["candidates_pattern"], 5);
+    assert!(rep["params"]["fragment_selection_fallback"].is_null());
+}
+
+#[test]
+fn pattern_profile_with_the_profile_window_reproduces_the_prototype() {
+    let cfg = QuantConfig {
+        fragment_selection: FragmentSelection::PatternProfile,
+        window_centre: WindowCentre::Profile,
+        ..QuantConfig::previous_defaults()
+    };
+    let (_, peps) = cross_run_experiment(&cfg);
+    assert_close(&quantities(&peps), &C3LF, 1e-9);
+}
+
+/// The window centre alone is per run: no cross-run step, and the top-N rules on the
+/// moved window are the prototype's to the last bit.
+#[test]
+fn the_profile_window_moves_the_top_n_rules_as_the_prototype_does() {
+    let tables: Vec<(String, String)> = (0..3).map(run_tables).collect();
+    for (sel, centre, want) in [
+        (
+            FragmentSelection::Predicted,
+            WindowCentre::Profile,
+            &D1_PRED3,
+        ),
+        (
+            FragmentSelection::ObservedArea,
+            WindowCentre::Profile,
+            &D1_OBS3,
+        ),
+        (
+            FragmentSelection::ObservedArea,
+            WindowCentre::Apex,
+            &DEF_OBS3,
+        ),
+    ] {
+        let cfg = QuantConfig {
+            fragment_selection: sel,
+            window_centre: centre,
+            ..QuantConfig::previous_defaults()
+        };
+        let peps: Vec<String> = tables
+            .iter()
+            .enumerate()
+            .map(|(r, t)| quantify(r, t, &cfg, None, None))
+            .collect();
+        assert_close(&quantities(&peps), want, 0.0);
+    }
+    // The shift the prototype found moves the reported bounds by as many samples.
+    let cfg = QuantConfig {
+        window_centre: WindowCentre::Profile,
+        ..QuantConfig::previous_defaults()
+    };
+    for (r, tr) in tables.iter().enumerate() {
+        let pep = quantify(r, tr, &cfg, None, None);
+        let t = Table::read(&pep).unwrap();
+        let base = quantify(r, tr, &QuantConfig::previous_defaults(), None, None);
+        let b = Table::read(&base).unwrap();
+        let (lo, blo) = (
+            t.opt_f64("integration_lo_rt").unwrap(),
+            b.opt_f64("integration_lo_rt").unwrap(),
+        );
+        let apex = t.opt_f64("integration_apex_rt").unwrap();
+        assert_eq!(apex, b.opt_f64("integration_apex_rt").unwrap());
+        for (k, c) in t.u32("candidate_id").unwrap().iter().enumerate() {
+            let i = ROWS.iter().position(|x| *x == (r, *c)).unwrap();
+            let moved = (lo[k].unwrap() - blo[k].unwrap()) / 2.0;
+            // Candidate 40 sits at the start of its trace, where the window is clipped.
+            if *c != 40 {
+                assert_eq!(moved, SHIFT[i] as f64, "run {r} candidate {c}");
+            }
+        }
+    }
+}
+
+/// Without the cross-run step the pattern rules are `predicted`, and say so.
+#[test]
+fn the_pattern_rules_fall_back_to_predicted_without_the_fit() {
+    let tables: Vec<(String, String)> = (0..3).map(run_tables).collect();
+    let pred = QuantConfig {
+        fragment_selection: FragmentSelection::Predicted,
+        window_centre: WindowCentre::Profile,
+        ..QuantConfig::previous_defaults()
+    };
+    let pat = QuantConfig {
+        fragment_selection: FragmentSelection::PatternFit,
+        ..pred.clone()
+    };
+    let a = quantify(0, &tables[0], &pred, None, None);
+    let b = quantify(0, &tables[0], &pat, None, None);
+    assert_eq!(
+        Table::read(&a).unwrap().opt_f64("quantity").unwrap(),
+        Table::read(&b).unwrap().opt_f64("quantity").unwrap()
+    );
+    let rep: serde_json::Value = mumdia_io::json::read_json(&format!("{b}.report.json")).unwrap();
+    assert_eq!(rep["params"]["fragment_selection_fallback"], "Predicted");
+    // Two runs cannot estimate phi: the fit has no pattern and pass 2 falls back too.
+    let frags: Vec<String> = (0..2).map(|r| path(&format!("two{r}.parquet"))).collect();
+    for r in 0..2 {
+        quantify(r, &tables[r], &pat, None, Some(&frags[r]));
+    }
+    let fit = fit_cross_run(&frags, &pat).unwrap();
+    assert!(fit.pattern.is_none());
+    let c = quantify(0, &tables[0], &pat, Some(&fit), None);
+    assert_eq!(
+        Table::read(&a).unwrap().opt_f64("quantity").unwrap(),
+        Table::read(&c).unwrap().opt_f64("quantity").unwrap()
+    );
+}
+
+/// Under a pattern rule the account selects the fragments the fit used
+/// (`n_fragments_used` of them), ranks them by library intensity and gives no weight,
+/// since the quantity is a fit and not a sum of areas; the other outputs do not change.
+#[test]
+fn the_fragment_account_of_a_pattern_rule_names_the_fitted_fragments() {
+    let cfg = QuantConfig {
+        fragment_selection: FragmentSelection::PatternFit,
+        window_centre: WindowCentre::Profile,
+        ..QuantConfig::previous_defaults()
+    };
+    let (fit, peps) = cross_run_experiment(&cfg);
+    let tables = run_tables(0);
+    let acc = path("acc_pattern.parquet");
+    let pep = path("acc_pattern_pep.parquet");
+    let prot = path("acc_pattern_prot.parquet");
+    run(QuantParams {
+        psms_scored: &tables.0,
+        chromatograms: &[ChromTable::whole(&tables.1)],
+        out_peptide: Some(&pep),
+        out_protein: Some(&prot),
+        out_fragment: None,
+        out_peak_bounds: None,
+        out_quant_fragments: Some(&acc),
+        cfg: &cfg,
+        config_hash: "test",
+        cross_run: Some(&fit),
+        export_cross_run: false,
+        first_pass_ids: None,
+        q1: None,
+    })
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&pep).unwrap(),
+        std::fs::read(&peps[0]).unwrap()
+    );
+    let t = Table::read(&acc).unwrap();
+    let cid = t.u32("candidate_id").unwrap();
+    assert!(cid.windows(2).all(|w| w[0] <= w[1]), "sorted by candidate");
+    let sel = t.bool("selected").unwrap();
+    let name = t.str("fragment_name").unwrap();
+    assert!(t.str("rule").unwrap().iter().all(|r| r == "pattern_fit"));
+    assert!(t.f64("weight").unwrap().iter().all(|w| w.is_nan()));
+    let q = Table::read(&pep).unwrap();
+    for (c, used) in q
+        .u32("candidate_id")
+        .unwrap()
+        .into_iter()
+        .zip(q.i32("n_fragments_used").unwrap())
+    {
+        let n = (0..cid.len()).filter(|&i| cid[i] == c && sel[i]).count();
+        assert_eq!(n as i32, used, "candidate {c}");
+    }
+    // Candidate 10's f7 was never observed, so the fit cannot use it.
+    assert!(!(0..cid.len()).any(|i| cid[i] == 10 && name[i] == "f7" && sel[i]));
+}

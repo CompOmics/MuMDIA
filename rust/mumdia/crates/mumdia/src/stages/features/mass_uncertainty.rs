@@ -14,6 +14,7 @@
 //! Contract: `NAMES` and `values(&Evidence)` return the same number of items in
 //! the same order; every value is finite; label-blind; emitted for every PSM.
 use super::Evidence;
+use crate::stats::std_sample;
 
 pub const NAMES: &[&str] = &[
     "frag_mass_err_median",     // median signed ppm over matched fragments
@@ -27,22 +28,6 @@ pub const NAMES: &[&str] = &[
     "frac_top3_pred_observed",  // fraction of the top-3 predicted ions actually observed
     "frac_top5_pred_observed",  // fraction of the top-5 predicted ions actually observed
 ];
-
-fn mean(v: &[f64]) -> f64 {
-    if v.is_empty() {
-        0.0
-    } else {
-        v.iter().sum::<f64>() / v.len() as f64
-    }
-}
-
-fn std(v: &[f64]) -> f64 {
-    if v.len() < 2 {
-        return 0.0;
-    }
-    let m = mean(v);
-    (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (v.len() as f64 - 1.0)).sqrt()
-}
 
 /// Linear-interpolated percentile (q in [0,1]) of an unsorted slice.
 fn percentile(sorted: &[f64], q: f64) -> f64 {
@@ -100,7 +85,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         let range = s[s.len() - 1] - s[0];
         (med, abs_med, iqr, max_abs, range)
     };
-    let err_std = std(&errs);
+    let err_std = std_sample(&errs);
 
     // Evidence spread over observed intensity.
     let obs_pos: Vec<f64> = e.obs_apex.iter().cloned().filter(|&x| x > 0.0).collect();

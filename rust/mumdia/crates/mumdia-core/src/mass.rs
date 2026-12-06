@@ -206,6 +206,12 @@ fn frag_name(t: IonType, ordinal: usize, charge: i32) -> String {
     }
 }
 
+/// `peptidoform` without the `DECOY_` marker a decoy's peptidoform string carries. The marker
+/// is not sequence: every reader that parses, tokenises or counts residues strips it first.
+pub fn strip_decoy_prefix(peptidoform: &str) -> &str {
+    peptidoform.strip_prefix("DECOY_").unwrap_or(peptidoform)
+}
+
 /// Parse a ProForma-lite peptidoform string.
 ///
 /// Grammar (subset): optional `[Mod]-` N-terminal group, residues each
