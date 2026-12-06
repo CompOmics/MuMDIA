@@ -263,8 +263,10 @@ window sizing or library variants against that draw variance before concluding.
 
 ### The peak cap is acquisition-specific, and 300 is not a default
 
-`--top-peaks-ms2 300` belongs to that chimeric AIF run, where only 47.8% of MS2
-spectra saturate the cap. Elsewhere it is actively harmful. On a 50-window
+`--top-peaks-ms2 300` belongs to that chimeric AIF run, where only 4.7% of MS2
+spectra exceed the cap (4.68% of 465,806 spectra; p25 15, p50 44, p75 135 peaks;
+`mumdia peak-census`, 2026-12-06; an earlier 47.8% figure was not reproducible).
+Elsewhere it is actively harmful. On a 50-window
 Orbitrap DIA run the same cap discarded 78.6% of all MS2 peaks and cost 60% of
 the peptides (25,425 capped versus 63,237 uncapped) at an unchanged 0.99%
 empirical decoy fraction, so the loss is sensitivity, not a loosened threshold.
@@ -839,18 +841,18 @@ sections 10-16:
   physical cores available to the process: the distinct sysfs `core_cpus_list` sets
   under `sched_getaffinity` on Linux, every physical core on Windows.
   `MUMDIA_DEEPLC_THREAD_CAP=N` overrides it and `0` disables it; the resolved numbers are
-  under `torch_threads` in `<lib_out>.summary.json`. Measured on doxy (64 cores, 128
+  under `torch_threads` in `<lib_out>.summary.json`. Measured on server A (64 cores, 128
   CPUs): the multi-head step took 10:41 at 96 threads and 18:09 at 128. The cap is a
   ceiling, and a request at or below it is taken as given, but the engine asks for every
   logical CPU unless `--threads` says otherwise, so on an SMT host the cap binds by
-  default (128 to 64 on doxy). Where it binds, the output changes as between any two
+  default (128 to 64 on server A). Where it binds, the output changes as between any two
   `--threads` values: most rows in the last bits, and under the multi-head calibration a
   few sequences at the edge of the reference range by up to about two minutes (63 of
   12,002 fixture rows above 1 s, at most 129 s, same heads). Separately from the cap,
   the prediction after a fine-tune now runs on the engine thread count instead of the 8
   training threads, which moves the `finetune_deeplc` output in the last bits on every
   host with more than 8 cores (`DEEPLC_FT_THREADS` bounds training only). The default
-  still owes the survey's doxy sweep (32-128 threads on HYE and AIF, head set, peptides at
+  still owes the survey's server A sweep (32-128 threads on HYE and AIF, head set, peptides at
   1% on `run_psm_q` over three NN seeds; docs/13, "DeepLC thread cap").
 - `rt_im_train.deeplc_predict_shards` (default 0 since 0.5.0: automatic, one process per 8
   threads of the prediction budget; 1 is one process) splits that whole-library prediction

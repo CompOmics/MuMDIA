@@ -22,11 +22,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 static GLOBAL: dhat::Alloc = dhat::Alloc;
 
 #[derive(Parser)]
-#[command(
-    name = "mumdia",
-    version,
-    about = "MuMDIA DIA search engine (Rust MVP)"
-)]
+#[command(name = "mumdia", version, about = "MuMDIA DIA search engine")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

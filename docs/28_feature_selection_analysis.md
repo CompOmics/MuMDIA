@@ -1,7 +1,7 @@
 # 28. Feature selection for rescoring: analysis
 
 Status: analysis only. No engine code changes. Scripts in `bench/feature_selection/`,
-outputs under `C:/Users/robbi/mumdia_bench/fs/` (off OneDrive; large). Measured
+outputs under `C:/Users/<user>/mumdia_bench/fs/` (off OneDrive; large). Measured
 2026-09-04.
 
 > 2026-09-05: sections 10-19 add the implementation and its measurements. Headline: the
@@ -40,7 +40,7 @@ outputs under `C:/Users/robbi/mumdia_bench/fs/` (off OneDrive; large). Measured
   worker's matrices scale with the feature count (a 122-feature set is 3.2x smaller than
   387), but the MLP's CPU training time per row is flat in the feature count: 4.1-4.6 us per
   row per epoch at 32 threads for every width from 387 down to 100, measured uncontended on
-  doxy, and the real worker trained for 2,879 s on 122 features against 2,753 s on 387.
+  server A, and the real worker trained for 2,879 s on 122 features against 2,753 s on 387.
   Per-batch overhead dominates, not the first-layer GEMM. Training speed has to come from
   the knobs already measured in August (warm start, batch size, GPU), not from fewer
   features.
@@ -471,7 +471,7 @@ families (not demix, order_consistency, peak_scans):
 - apex_dispersion (3): frag_apex_rt_std, peak_fwhm_scans, peak_shoulder_score
 - psm_extra (2): cross_charge_intensity_log, n_charge_states
 
-The list is `C:/Users/robbi/mumdia_bench/fs/fs_union75_dedup.txt`, one name per line, in
+The list is `C:/Users/<user>/mumdia_bench/fs/fs_union75_dedup.txt`, one name per line, in
 PIN column order, i.e. directly usable as `MUMDIA_NN_FEATURES`.
 
 ### 6.4 The real worker on B01 with the 122-feature union
@@ -502,7 +502,7 @@ float64 frame before it selects (section 8).
 
 `~/hye/memprof/nn_cpu_scaling.py` trains the worker's exact MLP (128-64, BatchNorm,
 dropout 0.3, Adam, batch 4096, BCE) for one epoch over 400,000 rows of the B01 PIN at
-several widths, CPU only, on an otherwise idle doxy:
+several widths, CPU only, on an otherwise idle server A:
 
 | D | 32 threads, us per row per epoch | 16 threads |
 |---|---|---|
@@ -918,7 +918,7 @@ peaks in this table are from the build before the extract merge and `windows_in_
 One complete `mumdia run` on the HYE B01 file with everything in this document and docs/27
 applied (streamed features, window-closing extract with incremental merge and 16 windows in
 flight, parquet handoff) plus the fast rescore recipe (114 features, 3:1 hybrid cap, warm
-start 5), 32 threads on doxy, per-stage peak of the process tree:
+start 5), 32 threads on server A, per-stage peak of the process tree:
 
 | stage | wall | peak RSS |
 |---|---|---|
@@ -1035,7 +1035,7 @@ the longest at 6:20); under the shipped defaults (every feature) the rescore sta
 instead of 3:31, so about 20:40 at the same 16.5 GiB peak. The six-run pooled rescore with the
 compact preset is 18 minutes at 15.9 GB for 72,344 peptides.
 
-Shipped example configuration end to end (2026-09-06, merged tree, doxy, 32 threads):
+Shipped example configuration end to end (2026-09-06, merged tree, server A, 32 threads):
 `configs/examples/diann-library.json` with interpreters discovered through
 `MUMDIA_PYTHON_DEEPLC` / `MUMDIA_PYTHON_RESCORE`, the raw imported HYE library (51 empty
 `protein` cells filled, see the import script), HYE B01, everything else default:
@@ -1085,7 +1085,7 @@ file gave 56,556 peptides from the imported iRT and 60,278 from a once-fine-tune
 
 Question asked: how does the FASTA path (digest, MS2PIP fragment intensities, DeepLC
 retention time) do on the two HYE acquisitions, and how fast is it against DIA-NN
-library-free. Machine: doxy, 128 cores, 755 GB; engine `59b922a` (PR #61 tree on
+library-free. Machine: server A, 128 cores, 755 GB; engine `59b922a` (PR #61 tree on
 0.1.1); sidecar environment `ms2pip 4.2.0` (latest), `deeplc 4.1.1`, `torch
 2.14.0+cpu`, `numpy 2.4.6`, one environment for all three roles. FASTA
 `ProteoBenchFASTA_MixedSpecies_HYE.fasta`; digest one missed cleavage, length 7-30

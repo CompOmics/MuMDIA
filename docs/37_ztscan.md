@@ -308,7 +308,7 @@ stage reads `"auto"` as off.
 
 ## 5. Measured results
 
-REP01 on hippogriff (human library) and dementor (entrapment library), each arm compared on its
+REP01 on server B (human library) and server C (entrapment library), each arm compared on its
 own host with one binary; seeds 1-3 rescore the run's competed table with `MUMDIA_NN_SEED`.
 Precursors at `precursor_q` 1%; matched FDP is the human precursors where the arm's combined
 entrapment FDP reaches the base arm's mean at a reported 1% (1.386%), interpolated along the
@@ -334,8 +334,8 @@ and phase-3 binaries:
 
 | library (host, threads) | precursors at 1%, seeds 0 / 1 / 2 / 3 (mean) | peptides / protein groups, seed 0 | human precursors at the matched FDP (1.224%), mean (range) | combined FDP at a reported 1% | wall, peak |
 |---|---|---|---|---|---|
-| human (hippogriff, 40) | 100,034 / 99,674 / 99,845 / 99,661 (99,804) | 80,604 / 7,750 | | | 19 min, 36.1 GB |
-| entrapment (dementor, 64) | 97,446 / 97,688 / 97,468 / 97,843 (97,611) | 78,272 / 7,910 | 97,225 (96,992-97,540) | 1.20-1.24% | 28 min, 36.9 GB |
+| human (server B, 40) | 100,034 / 99,674 / 99,845 / 99,661 (99,804) | 80,604 / 7,750 | | | 19 min, 36.1 GB |
+| entrapment (server C, 64) | 97,446 / 97,688 / 97,468 / 97,843 (97,611) | 78,272 / 7,910 | 97,225 (96,992-97,540) | 1.20-1.24% | 28 min, 36.9 GB |
 
 Both write their seed's scored table, and the extracted, chromatogram, feature and competed
 tables, byte for byte as the four keys did in phase 3 on the same host and threads. The
@@ -345,7 +345,7 @@ comparison here is made on one host with one thread count.
 
 ### Three runs as one experiment
 
-REP01-03 as one `mumdia run` (pooled rescore, second pass), one NN seed, horntail, 64 threads:
+REP01-03 as one `mumdia run` (pooled rescore, second pass), one NN seed, server E, 64 threads:
 
 | experiment | precursors | peptides | protein groups | per run on `run_psm_q` | wall, peak |
 |---|---|---|---|---|---|
@@ -447,7 +447,7 @@ methionine oxidation and N-terminal acetylation, two variable modifications) and
 classifier's sensitivity settings (`rescore.folds` 5, `train_margin_frac` 0.75, `seeds` 3). One
 binary with both changes, four NN seeds; every arm without `q1_consistency` is the same
 competed table rescored with the family's columns projected out (shown above to reproduce the
-run made without it); the entrapment library on ashwinder, the human library on basilisk.
+run made without it); the entrapment library on ashwinder, the human library on server F.
 Human precursors at the recipe arm's measured FDP (1.277%) and at 1.0%, precursors on the human
 library:
 
@@ -587,7 +587,7 @@ the cells.
 
 ## 8. Memory and speed
 
-Measured on REP01 with the four identification keys, on hippogriff with 40 threads (a shared
+Measured on REP01 with the four identification keys, on server B with 40 threads (a shared
 host, so walls are indicative): one run end to end with every artifact kept, then extract
 alone on that run's artifacts with and without the keys, and gdb stack samples every 10 s of
 a build of the same code with its symbols kept, to see where the time goes.
@@ -599,7 +599,7 @@ rescore 105 s, quant 23 s.
 Extract alone (4,185,169 rows and 62,585,269 chromatogram rows in every arm; the busy shares
 are of the thread samples that were not waiting):
 
-| Q1 keys | wall, hippogriff | wall, demiguise | busy samples: Q1 patch reads / decisions / probing | bound by |
+| Q1 keys | wall, server B | wall, server D | busy samples: Q1 patch reads / decisions / probing | bound by |
 |---|---|---|---|---|
 | none | 315 s | 315 s | 0 / 0 / 44% | the chromatogram writer (busy 223 s, producers blocked 118 s) |
 | `extract.q1_fragments` | 324 s | 327 s | 41% / 11% / 18% | the writer (producers blocked 46 s) |
@@ -639,7 +639,7 @@ peaks the re-pick compares, strongest first by area; at 0 the apex only moves to
 peak's 2D apex. Each arm is the recipe with the key set, four NN seeds, against the recipe on
 the same host:
 
-| `q1_repick_peaks` | extract alone, demiguise | rows moved | entrapment library: human precursors at the matched FDP (1.224%), mean (range) | human library: precursors at 1%, mean (range) |
+| `q1_repick_peaks` | extract alone, server D | rows moved | entrapment library: human precursors at the matched FDP (1.224%), mean (range) | human library: precursors at 1%, mean (range) |
 |---|---|---|---|---|
 | 5 (the recipe) | 515-522 s | 131,168 | 97,225 (96,992-97,540) | 99,804 (99,661-100,034) |
 | 2 | 373 s (-28%) | 108,394 | 97,074 (96,726-97,319), -0.16% | 99,305 (98,732-99,560), -0.50% |
@@ -696,8 +696,8 @@ recipe. Every key is off by default and omitted from the canonical configuration
 them off, the recipe on REP01, an Orbitrap AIF run, a native diaPASEF run and `ci/smoke.sh`
 write every table byte for byte as before (section 10.7).
 
-REP01 with the recipe of section 4 as the base, the human library on doxy and the entrapment
-library on demiguise (32 threads each, both hosts shared, so walls there are indicative), NN
+REP01 with the recipe of section 4 as the base, the human library on server A and the entrapment
+library on server D (32 threads each, both hosts shared, so walls there are indicative), NN
 seeds 0-3 per arm (seeds 1-3 rescore the run's competed table), every arm of a library on one
 host with one thread count. Matched FDP as in section 5: the human precursors where the arm's
 combined entrapment FDP reaches the base arm's mean at a reported 1% (1.277% on this host),
@@ -818,8 +818,8 @@ digit, seed by seed):
 The deconvolved evidence carries most of the gain on both libraries. The precursor family adds
 on both; the multi-scale family adds on the entrapment library and nothing on the human one.
 Each contribution alone is inside the seed spread; together they are not. The entrapment
-ablations were rescored on doxy from the demiguise run's competed table, and the three there
-reproduce the demiguise seeds' counts to the last digit, so the hosts' arithmetic agrees.
+ablations were rescored on server A from the server D run's competed table, and the three there
+reproduce the server D seeds' counts to the last digit, so the hosts' arithmetic agrees.
 
 ### 10.6 Label blindness
 
@@ -833,9 +833,9 @@ decoys against targets is 0.0019-0.0077 for every `q1p_*` feature, 0.0007-0.0049
 
 ### 10.7 Cost, byte identity
 
-REP01 with the human library on thestral, 32 threads, the host otherwise idle, the recipe
+REP01 with the human library on server G, 32 threads, the host otherwise idle, the recipe
 without and with the three feature keys, one after the other (both write the scored table of
-the doxy arms' seed 0: 99,915 and 100,840 precursors, so the hosts agree):
+the server A arms' seed 0: 99,915 and 100,840 precursors, so the hosts agree):
 
 | stage | the recipe | + the three feature keys |
 |---|---|---|
@@ -849,7 +849,7 @@ the doxy arms' seed 0: 99,915 and 100,840 precursors, so the hosts agree):
 
 The per-peak centroids are computed in about 6 s and hold 3.3 GB (one byte for each of the 3.34
 billion MS2 peaks); the precursor patch adds one read of three m/z per row. The hard forms
-make the run faster (1,006 s with extract's count on doxy against 1,227 s), which is all they
+make the run faster (1,006 s with extract's count on server A against 1,227 s), which is all they
 offer.
 
 With every key off, the phase-5 binary against main's (both built from the same tree but for
@@ -864,7 +864,7 @@ path in the manifests' `cli_args` and the library-cache key, which includes the 
 ### 10.8 Three runs as one experiment
 
 REP01-03 as one `mumdia run` (pooled rescore, second pass), human library, one NN seed,
-thestral, 32 threads, both arms with the phase-5 binary (the base with the three keys off):
+server G, 32 threads, both arms with the phase-5 binary (the base with the three keys off):
 
 | experiment | precursors | peptides | protein groups | per run on `run_psm_q` (second pass) | first pass per run | median precursor / protein CV | wall, peak |
 |---|---|---|---|---|---|---|---|
@@ -897,8 +897,8 @@ base library's recipe (section 4: a predicted library of the same FASTA restrict
 392-900 m/z, with predicted reversed decoys, in a human and an entrapment version) with one
 setting changed, then the positive ones together. REP01 with the recipe of section 4 as it stood
 before the feature families of sections 5 and 10 were added, two or four NN seeds per arm (seeds
-1-3 rescore the run's competed table), the human library on horntail and the entrapment library
-on dementor, 64 threads each, every arm of a library on one host. Matched FDP: the human
+1-3 rescore the run's competed table), the human library on server E and the entrapment library
+on server C, 64 threads each, every arm of a library on one host. Matched FDP: the human
 precursors where the arm's combined entrapment FDP reaches the base arm's mean at a reported 1%
 on that host (1.22%), interpolated along the `precursor_q` thresholds.
 
@@ -931,8 +931,8 @@ What each setting does:
   `rescore.seeds` 3) adds 0.7% on the base library and, on the combined library, 1.2% on the
   human library and 0.6% at the matched entrapment FDP, at a measured FDP of 1.22% against
   1.18%; at a combined FDP of 1.0% it is +0.4% (99,800 against 99,387). It costs rescore time,
-  not extraction: 291-316 s against 149-159 s on horntail and 298-350 s against 155-163 s on
-  dementor for the single run, about 2x the rescore and 8% of the run, because every one of
+  not extraction: 291-316 s against 149-159 s on server E and 298-350 s against 155-163 s on
+  server C for the single run, about 2x the rescore and 8% of the run, because every one of
   five folds trains three networks. It is not in the recipe (section 4); section 12 has what it
   adds on top of the recipe as released.
 
@@ -988,7 +988,7 @@ REP01 and the library of section 11 (charges 1-4, lengths 6-40, methionine oxida
 N-terminal acetylation, at most two variable modifications, 392-900 m/z), the shipped file
 unchanged but for its scripts directory, its `"auto"` interpreters resolved through
 `MUMDIA_PYTHON_DEEPLC` / `MUMDIA_PYTHON_RESCORE`, `MUMDIA_CACHE_DIR=off`, 64 threads: the human
-library on horntail, the entrapment library on hippogriff, four NN seeds. The run was made with
+library on server E, the entrapment library on server B, four NN seeds. The run was made with
 the sensitivity settings of section 4 (`rescore.folds` 5, `rescore.train_margin_frac` 0.75,
 `rescore.seeds` 3) and its competed table rescored without them for each seed, which is what the
 released recipe writes for that run (the competed table does not depend on the rescore keys).
@@ -1027,12 +1027,12 @@ seed 0, 64 threads):
 
 | experiment (host) | precursors | peptides | protein groups | per run on `run_psm_q` | first pass per run | median precursor / protein CV | complete in 3 of 3 | wall, peak |
 |---|---|---|---|---|---|---|---|---|
-| **the released recipe** (horntail) | **119,932** | 95,345 | 9,303 | 116,007 / 115,876 / 116,074 | 107,183 / 107,229 / 107,371 | 0.104 / 0.045 | 91.3% | 72 min, 101 GB |
-| + the sensitivity settings (dementor) | 120,892 | 95,970 | 9,332 | 116,894 / 116,933 / 116,655 | 107,427 / 107,730 / 108,011 | 0.104 / 0.046 | 91.2% | 90 min, 109 GB |
+| **the released recipe** (server E) | **119,932** | 95,345 | 9,303 | 116,007 / 115,876 / 116,074 | 107,183 / 107,229 / 107,371 | 0.104 / 0.045 | 91.3% | 72 min, 101 GB |
+| + the sensitivity settings (server C) | 120,892 | 95,970 | 9,332 | 116,894 / 116,933 / 116,655 | 107,427 / 107,730 / 108,011 | 0.104 / 0.046 | 91.2% | 90 min, 109 GB |
 
 The sensitivity settings add 0.8% to the experiment as well (120,892 against 119,932 precursors,
 per run 116,827 against 115,986 on average). Against the experiments of sections 5 and 11 on
-horntail (64 threads), the released recipe is +6.1%: the recipe as first merged on the base
+server E (64 threads), the released recipe is +6.1%: the recipe as first merged on the base
 library 113,013 precursors, 90,739 peptides, 9,027 protein groups and 109,028
 / 109,185 / 109,093 per run; the section 11 library with the sensitivity settings and without
 the feature families 118,385, 94,130, 9,230 and 114,249 / 114,362 / 114,373. The replicate CV is
@@ -1051,15 +1051,15 @@ threads, against the released-recipe arms above (seeds 1-3 rescore the competed 
 
 | library (host) | competed table | scored tables, seeds 0-3 | precursors at 1%, mean (range) | human precursors at a combined FDP of 1.22% / 1.0%, mean | FDP at a reported 1% |
 |---|---|---|---|---|---|
-| human (horntail) | md5 `bf23794b…`, the released recipe's | byte-identical to the released recipe's, each seed | 105,788 (105,400-106,059) | | |
-| entrapment (hippogriff) | md5 `d486f285…` (the released arm kept its scored tables only) | byte-identical to the released recipe's, each seed | 103,129 (102,854-103,481) | 103,327 / 100,971 | 1.15-1.18% |
+| human (server E) | md5 `bf23794b…`, the released recipe's | byte-identical to the released recipe's, each seed | 105,788 (105,400-106,059) | | |
+| entrapment (server B) | md5 `d486f285…` (the released arm kept its scored tables only) | byte-identical to the released recipe's, each seed | 103,129 (102,854-103,481) | 103,327 / 100,971 | 1.15-1.18% |
 
 The resolved configuration is the recipe's: the manifests differ from those of the released
 arms only in the three sensitivity keys those arms were run with. One run took 26:50 (human) and
 27:18 (entrapment) at a 40-42 GB peak. The probe of the input took 0.86 s on the 42 GB REP01 over
 the network share.
 
-The three runs as one experiment with the same configuration (horntail, 64 threads, NN seed 0):
+The three runs as one experiment with the same configuration (server E, 64 threads, NN seed 0):
 the scored tables of both passes byte for byte those of the released recipe's experiment, and the
 configuration hash equal to it (`152d60ec…`): 119,932 precursors, 95,345 peptides and 9,303
 protein groups at 1%, 116,007 / 115,876 / 116,074 precursors per run on `run_psm_q`, in 71:44
@@ -1089,13 +1089,13 @@ candidate without the automatic keys refused it.
 
 | set (host, threads) | precursors (peptides) at 1%, both builds | comparison |
 |---|---|---|
-| ProteoBench Astral HYE, 6 runs (doxy, 64) | 145,067 (126,514) | 136 / 136 Parquet tables byte-identical, 4 / 4 TSVs equal |
-| ProteoBench diaPASEF HYE, 6 runs, native `.d` (demiguise, 48) | 107,020 (96,298) | 158 / 158, 4 / 4 |
-| Q Exactive AIF E. coli entrapment run (hippogriff, 32) | 11,815 real precursors at FDP 1% | 15 / 15, 3 / 3 |
-| ProteoBench Astral entrapment, 3 runs (hippogriff, 32) | 90,347 (79,728) | 73 / 73, 4 / 4 |
-| single-cell Astral HeLa QC, species-entrapment library (dementor, 32) | 16,208 real precursors at FDP 1% | 19 / 19, 3 / 3 |
-| single cell Cell_A C10 (dementor, 32) | (6,271) | 19 / 19, 3 / 3 |
-| `ci/smoke.sh` (hippogriff) | SMOKE_OK | 1,863 / 1,863 |
+| ProteoBench Astral HYE, 6 runs (server A, 64) | 145,067 (126,514) | 136 / 136 Parquet tables byte-identical, 4 / 4 TSVs equal |
+| ProteoBench diaPASEF HYE, 6 runs, native `.d` (server D, 48) | 107,020 (96,298) | 158 / 158, 4 / 4 |
+| Q Exactive AIF E. coli entrapment run (server B, 32) | 11,815 real precursors at FDP 1% | 15 / 15, 3 / 3 |
+| ProteoBench Astral entrapment, 3 runs (server B, 32) | 90,347 (79,728) | 73 / 73, 4 / 4 |
+| single-cell Astral HeLa QC, species-entrapment library (server C, 32) | 16,208 real precursors at FDP 1% | 19 / 19, 3 / 3 |
+| single cell Cell_A C10 (server C, 32) | (6,271) | 19 / 19, 3 / 3 |
+| `ci/smoke.sh` (server B) | SMOKE_OK | 1,863 / 1,863 |
 
 The configuration hash, every content hash and every schema version in the reports and
 manifests are equal (in the smoke test, except two searches whose configuration names a directory
@@ -1304,7 +1304,7 @@ traces measures (0.104 both), as in section 6: for quantification the span is wh
 known-ratio ZT Scan data could be converted (section 14), so whether any of these removes ratio
 bias is not measured.
 
-**Cost and identity.** REP01, the human library, thestral (otherwise idle), 32 threads, one run
+**Cost and identity.** REP01, the human library, server G (otherwise idle), 32 threads, one run
 after the other: the base (the v0.12.0 binary) 1,398 s at a 39.5 GB peak, extract 638 s; with
 `extract.q1_traces` 1,439 s (+2.9%), 39.4 GB, extract 672 s (+5.3%), and every table of the run
 (spectra to quantification) byte-identical to the base's; the cycle-trace table holds 73.2 million

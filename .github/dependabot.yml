@@ -78,8 +78,9 @@ updates:
   # What covers the gap meanwhile: the `sidecar-imports` CI job resolves both
   # environments for real and runs `pip-audit` over them, so a known
   # vulnerability in a sidecar dependency fails a build. The permanent fix is
-  # `scripts/pyproject.toml` (docs/22, WP4), after which a `pip` entry pointing
-  # at /scripts belongs here.
+  # declaring the dependencies in `scripts/pyproject.toml` (docs/22, WP4; today it
+  # carries metadata and lint configuration only), after which a `pip` entry
+  # pointing at /scripts belongs here.
   - package-ecosystem: github-actions
     directory: /
     schedule:
