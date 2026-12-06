@@ -260,7 +260,7 @@ and lifts the refusal.
 
 Shadow demotion (`rescore.shadow_min_shared`) keys on m/z isolation windows; on diaPASEF it may
 demote a precursor that shares fragment m/z with a co-isolated ion in another mobility band. Its
-optional 1/K0 term (`rescore.shadow_im_tolerance`, off by default) is described in section 5.
+1/K0 term (`rescore.shadow_im_tolerance`, default 0.03 since 0.17.0; 0 disables) is described in section 5.
 
 ## 4. Library and calibration 1/K0
 
@@ -422,14 +422,14 @@ accepted identifications was measured negative (variant C, 7.99 ppm: -2.7%; a fi
 
 ### Shadow demotion 1/K0 term
 
-`rescore.shadow_im_tolerance` (default 0, off): two rows count as sharing fragments only when
+`rescore.shadow_im_tolerance` (default 0.03 since 0.17.0; 0 disables): two rows count as sharing fragments only when
 their apex 1/K0 lie within the tolerance. The apex 1/K0 is joined from each run's
 `psms_extracted` on `(candidate_id, selected_peak_rank)` through one ordered-map helper
 (`extract::apex_im_by_peak`, which the second pass's consensus 1/K0 is meant to reuse). A row
 without an apex 1/K0, every row of a 3D run, and a rescore given no `psms_extracted`
 (`--psms-extracted` for a standalone `mumdia rescore`) keep the m/z-and-RT test, so with the
-term off the demotion is bit-identical. Arm T6 compares the demotion off, on without the term,
-and on with it. The engine default stays 0. The recipe sets 0.03 (2026-12), twice
+term off (and on every 3D run) the demotion is bit-identical. Arm T6 compares the demotion off,
+on without the term, and on with it. Both the engine default (since 0.17.0) and the recipe set 0.03, twice
 `retrace.im_half_width`: two candidates whose apex 1/K0 differ by more than that have raw
 summation bands that do not overlap, so a fragment m/z they share is not one signal read
 twice. That value is a derivation, not a measurement; T6 with entrapment is still owed, and
@@ -573,7 +573,7 @@ erratic ridge alpha; on HYE diaPASEF the first pass accepted 63-64k target PSMs 
 past the 29,419 anchors at which the spline failed, so both guards are preconditions of
 `multihead_anchors = search` on TIMS data.
 
-- **Anchor x-domain filter** (`rt_im_train.anchor_x_filter`, default off): the anchors outside
+- **Anchor x-domain filter** (`rt_im_train.anchor_x_filter`, default on since 0.17.0): the anchors outside
   `[Q1 - 3 IQR, Q3 + 3 IQR]` of their predicted iRT are dropped before any fit, so a few absurd
   anchors no longer stretch the LOESS grid. It replaces the IM branch's `robust_calibration`,
   whose p0.5 / p99.5 x fences break down at 0.5% contamination per side; the branch's y-outlier
@@ -750,8 +750,9 @@ The recipe is `configs/examples/diapasef.json`. It derives from
 examples (`diann-library.json`, the prescreen examples) must not be carried over: on
 diaPASEF 1.5 lost 1.8% and 2.0 lost 2.9% of peptides (section 12).
 
-Every TIMS key the recipe sets is off by default, and no existing default depends on the
-instrument; the recipe is how a diaPASEF run gets them. Check the environment first, then
+Other TIMS-specific keys the recipe sets (`im_gate`, `im_features`, `retrace.*`,
+`count_fragments_once`, `tdf_*_valley`) are off by default (`anchor_x_filter = true` and
+`shadow_im_tolerance = 0.03` became defaults in 0.17.0); the recipe is how a diaPASEF run gets them. Check the environment first, then
 search:
 
 ```text
@@ -1284,7 +1285,7 @@ diaPASEF set, G4 ProteoBench HYE at `min_obs` 3, G5 wall time and process-tree p
 | T3b | T3 with retrace and the re-pick on |
 | T4 | `gate_min_score` 0, 0.3, 0.45, 0.6 under `window_mean` with the 1/K0 gate on |
 | T5 | `apex_count_window` 5 against 3 |
-| T6 | shadow demotion off, on, and on with `rescore.shadow_im_tolerance`; the recipe sets 0.03 since 2026-12 without this arm, so it now also decides whether the recipe keeps it |
+| T6 | shadow demotion off, on, and on with `rescore.shadow_im_tolerance`; both the recipe and the engine default (0.17.0) set 0.03 before this single-key arm was measured |
 | T7 | decoy 1/K0: copied against predicted, entrapment |
 | T8 | second-pass 1/K0: consensus against calibrated library 1/K0 |
 | T9 | second-pass 1/K0 floor: the fragment-width rule `hypot(w_im, 0.021)` capped at the first-pass `w_im` (the behaviour since 2026-12) against the first-pass `w_im` itself and a fixed 0.04, with G2 |
