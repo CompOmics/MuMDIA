@@ -43,12 +43,14 @@ PRECURSORS = [
     ("SC(UniMod:4)ENICK", 2, 420.2, 30.0, "ENO1_YEAST", 0, "noloss", ("y", "b", "y")),
     ("M(UniMod:35)ELLAWK", 2, 480.1, 15.0, "GLYK_ECOLI", 0, "noloss", ("y", "b", "y")),
     ("K(UniMod:44)ITTENR", 2, 460.3, 25.0, "PRE1_HUMAN", 0, "noloss", ("y", "b", "y")),
-    # dropped: UniMod:21 is not in the mapped set, so its ProForma name is unknown
-    ("DROPME(UniMod:21)K", 2, 600.0, 40.0, "XXX_HUMAN", 0, "noloss", ("y", "b", "y")),
+    # kept by default: UniMod:21 (Phospho) is in the engine's modification catalogue
+    ("PEPS(UniMod:21)IDEK", 2, 600.0, 40.0, "PHS_HUMAN", 0, "noloss", ("y", "b", "y")),
+    # dropped by default: UniMod:999 is outside the modification catalogue
+    ("DROPME(UniMod:999)K", 2, 605.0, 40.5, "XXX_HUMAN", 0, "noloss", ("y", "b", "y")),
     # kept: a modification before the first residue is N-terminal, written as the
     # ProForma group `[Name]-` when its accession is kept
     ("(UniMod:4)NTERMCK", 2, 610.0, 41.0, "NTM_HUMAN", 0, "noloss", ("y", "b", "y")),
-    # dropped by default, kept with --keep-unimod 1: protein N-terminal acetylation
+    # kept by default: protein N-terminal acetylation (UniMod:1 is in the catalogue)
     ("(UniMod:1)SACETYLK", 2, 620.0, 42.0, "NTA_HUMAN", 0, "noloss", ("y", "b", "y")),
     # dropped: DIA-NN's own decoy half
     ("DIANNDECOYK", 2, 700.0, 50.0, "YYY_HUMAN", 1, "noloss", ("y", "b", "y")),
@@ -60,7 +62,9 @@ PRECURSORS = [
 FRAGMENT_SHAPE = ((3, 1), (2, 1), (5, 2))  # (Fragment.Series.Number, Fragment.Charge)
 
 KEPT_KEYS = [
+    ("[Acetyl]-SACETYLK", 2, 620.0),
     ("[Carbamidomethyl]-NTERMCK", 2, 610.0),
+    ("PEPS[Phospho]IDEK", 2, 600.0),
     ("M[Oxidation]ELLAWK", 2, 480.1),
     ("SC[Carbamidomethyl]ENICK", 2, 420.2),
     ("K[Farnesyl]ITTENR", 2, 460.3),
@@ -82,9 +86,10 @@ def _strip_unimod(modseq):
     return "".join(out)
 
 
-# UniMod accession -> monoisotopic delta, for the fixture's modifications.
+# UniMod accession -> monoisotopic delta, for the fixture's modifications (999 is a dummy
+# uncatalogued accession used solely for the dropped-modification row).
 UNIMOD_MASS = {"1": 42.010565, "4": 57.021464, "21": 79.966331, "35": 15.994915,
-               "44": 204.187801}
+               "44": 204.187801, "999": 123.456}
 
 
 def _product_mz(modseq, ion, k, z):
@@ -222,8 +227,8 @@ def test_base_peptide_id_groups_charges_of_one_stripped_sequence(imported):
     for pform, base in zip(cols["peptidoform"], cols["base_peptide_id"]):
         by_pform.setdefault(pform, set()).add(int(base))
     assert len(by_pform["PEPTIDEK"]) == 1
-    assert len(set(int(b) for b in cols["base_peptide_id"])) == 5, (
-        "expected five distinct stripped sequences among the imported precursors"
+    assert len(set(int(b) for b in cols["base_peptide_id"])) == 7, (
+        "expected seven distinct stripped sequences among the imported precursors"
     )
 
 
@@ -319,7 +324,9 @@ def test_a_description_word_in_protein_names_falls_back_to_the_ids(diann_lib, tm
             ("SC(UniMod:4)ENICK", 2): "CON_sp|P35908|K22E_HUMAN",
             ("M(UniMod:35)ELLAWK", 2): "REAL_sp|P0A6P9|ENO_ECOLI",
             ("K(UniMod:44)ITTENR", 2): "ENTRAP_sp|P0CG40|SP9_HUMAN",
+            ("PEPS(UniMod:21)IDEK", 2): "P99991",
             ("(UniMod:4)NTERMCK", 2): "CON_sp|P12081|HARS1_HUMAN;P49590",
+            ("(UniMod:1)SACETYLK", 2): "P99992",
         },
         names_by_key={
             ("PEPTIDEK", 2): "ALBU_HUMAN",
@@ -327,7 +334,9 @@ def test_a_description_word_in_protein_names_falls_back_to_the_ids(diann_lib, tm
             ("SC(UniMod:4)ENICK", 2): "Keratin,",
             ("M(UniMod:35)ELLAWK", 2): "Enolase",
             ("K(UniMod:44)ITTENR", 2): "",
+            ("PEPS(UniMod:21)IDEK", 2): "PHS_HUMAN",
             ("(UniMod:4)NTERMCK", 2): "Histidine--tRNA;SYHM_HUMAN",
+            ("(UniMod:1)SACETYLK", 2): "NTA_HUMAN",
         },
     )
     prec = tmp_path / "lib_precursors.parquet"
@@ -460,33 +469,36 @@ def test_keep_unimod_names_the_kept_accessions(diann_lib, tmp_path):
                            "--keep-unimod", "35,44,21")
     assert_library_load_invariants(prec, frag, require_both_labels=False)
     got = set(read_columns(prec)["peptidoform"])
-    assert "DROPME[Phospho]K" in got
+    assert "PEPS[Phospho]IDEK" in got
     assert not any("NTERM" in g or "ACETYL" in g for g in got)
     assert not any("UniMod" in g for g in got)
     assert "kept 0 and dropped 2 target precursor(s)" in out, out
 
 
 def test_an_n_terminal_acetyl_is_kept_as_the_proforma_group(diann_lib, tmp_path):
-    """`(UniMod:1)SACETYLK` is protein N-terminal acetylation: kept as `[Acetyl]-SACETYLK`
-    when accession 1 is kept, on the stripped sequence's own peptide id, and the import
-    says how many N-terminal precursors it kept and dropped."""
+    """`(UniMod:1)SACETYLK` is protein N-terminal acetylation: kept by default (and when
+    accession 1 is listed in `--keep-unimod`) as `[Acetyl]-SACETYLK`, and the import says
+    how many N-terminal precursors it kept and dropped."""
     prec = tmp_path / "p.parquet"
     frag = tmp_path / "f.parquet"
-    out, _ = run_worker_ok("import_diann_lib.py", diann_lib, prec, frag, "--keep-unimod", "1,4,35")
+    out, _ = run_worker_ok("import_diann_lib.py", diann_lib, prec, frag)
     assert_library_load_invariants(prec, frag, require_both_labels=False)
     cols = read_columns(prec)
     got = set(cols["peptidoform"])
     assert "[Acetyl]-SACETYLK" in got
     assert "[Carbamidomethyl]-NTERMCK" in got
+    assert "PEPS[Phospho]IDEK" in got
+    assert not any("DROPME" in g for g in got)
     assert not any(g.startswith("[Acetyl]S") or "UniMod" in g for g in got)
     assert "kept 2 and dropped 0 target precursor(s)" in out, out
 
 
-def test_by_default_an_n_terminal_acetyl_is_dropped_and_counted(diann_lib, tmp_path):
+def test_an_n_terminal_acetyl_is_dropped_and_counted_when_excluded(diann_lib, tmp_path):
     prec = tmp_path / "p.parquet"
     frag = tmp_path / "f.parquet"
-    out, _ = run_worker_ok("import_diann_lib.py", diann_lib, prec, frag)
-    assert not any("ACETYL" in g for g in read_columns(prec)["peptidoform"])
+    out, _ = run_worker_ok("import_diann_lib.py", diann_lib, prec, frag, "--keep-unimod", "4,35")
+    got = set(read_columns(prec)["peptidoform"])
+    assert not any("ACETYL" in g or "Phospho" in g for g in got)
     assert "kept 1 and dropped 1 target precursor(s)" in out, out
 
 
@@ -549,7 +561,7 @@ def test_library_ion_mobility_is_written_as_predicted_im(diann_lib, tmp_path, na
     assert got[("K[Farnesyl]ITTENR", 2)] == pytest.approx(1.05)
     assert got[("SC[Carbamidomethyl]ENICK", 2)] is None, "non-finite is null"
     assert got[("M[Oxidation]ELLAWK", 2)] is None, "non-positive is null"
-    assert f"4 of 6 precursors carry a library 1/K0 (from {name}); 2 are null" in stdout
+    assert f"6 of 8 precursors carry a library 1/K0 (from {name}); 2 are null" in stdout
 
 
 def test_an_all_zero_ion_mobility_column_is_not_written(diann_lib, tmp_path):

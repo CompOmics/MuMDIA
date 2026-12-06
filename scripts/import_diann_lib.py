@@ -30,15 +30,17 @@ prediction's own import). A library with neither `Protein.Ids` nor `Protein.Name
 and a search on it warns. A `protein_annotations.parquet` beside the output, which an earlier
 import wrote for another library, is removed.
 
-Kept modifications, by default: Carbamidomethyl (UniMod:4), Oxidation (35), and the
-three cysteine prenylations Farnesyl (44), GeranylGeranyl (48), Hydroxyfarnesyl (376).
-`--keep-unimod 4,35,21,...` names the kept accessions instead; each must be in the
-modification catalogue (`_unimod.py`, the engine's `modifications.json`), which also
-gives the ProForma name. Precursors carrying any other UniMod are dropped. A modification
-DIA-NN writes before the first residue is N-terminal (`(UniMod:1)PEPK`, protein N-terminal
-acetylation): it is kept as the ProForma group `[Acetyl]-PEPK` when its accession is kept
-(`--keep-unimod 1,4,35`), and dropped with the precursor otherwise, as before. The import
-prints how many N-terminally modified precursors it kept and dropped.
+Kept modifications, by default: every modification in the engine's catalogue
+(`_unimod.py`, matching `rust/mumdia/crates/mumdia-core/src/modifications.json`), so
+phospho (`UniMod:21`), protein N-terminal acetylation (`UniMod:1`), and other known
+modifications are not silently dropped when `--keep-unimod` is omitted.
+`--keep-unimod 4,35,21,...` restricts the kept accessions to an explicit subset instead;
+each must be in the catalogue, which also gives the ProForma name. Precursors carrying
+any UniMod outside the kept set are dropped with a loud warning naming each accession and
+count. A modification DIA-NN writes before the first residue is N-terminal
+(`(UniMod:1)PEPK`, protein N-terminal acetylation): it is kept as the ProForma group
+`[Acetyl]-PEPK` when its accession is kept, and dropped with the precursor otherwise. The
+import prints how many N-terminally modified precursors it kept and dropped.
 
 Ion mobility: the library's 1/K0 (`IM` in a 2.x parquet, `IonMobility` in older exports)
 is written as `predicted_im` (float64, V s cm^-2; precursor table version 2), but only when
@@ -102,9 +104,12 @@ from _unimod import NAME_BY_UNIMOD
 # name exists in the engine's mass table by construction. Replacement is substring-exact
 # including the closing ")", so "(UniMod:4)" never matches inside "(UniMod:44)".
 _UNIMOD_TO_PROFORMA = {f"(UniMod:{i})": f"[{name}]" for i, name in NAME_BY_UNIMOD.items()}
-# UniMod ids kept at import unless `--keep-unimod` names others: the standard pair and the
-# three cysteine prenylations. Any precursor carrying a mod outside the kept set is dropped.
-_DEFAULT_KEPT_UNIMOD_IDS = ("4", "35", "44", "48", "376")
+# UniMod ids kept at import unless `--keep-unimod` restricts them: every modification in
+# the engine's catalogue (`_unimod.py`). Keeping only five ids (4, 35, 44, 48, 376) used
+# to drop phospho (`UniMod:21`) and acetyl (`UniMod:1`) precursors whenever a caller
+# omitted `--keep-unimod`. Any precursor carrying a mod outside the kept set is dropped
+# with a warning.
+_DEFAULT_KEPT_UNIMOD_IDS = tuple(str(i) for i in NAME_BY_UNIMOD)
 _KEPT_UNIMOD_IDS = _DEFAULT_KEPT_UNIMOD_IDS
 
 
@@ -469,15 +474,27 @@ def main():
         else:
             carry_key, carry_bins = last, last_bins
     if n_term["dropped"]:
-        # Said out loud: a phospho or acetyl library otherwise loses those precursors silently.
+        # Said out loud: a library with uncatalogued modifications or a narrow `--keep-unimod`
+        # otherwise loses those precursors silently.
         by_count = sorted(n_term["dropped"].items(), key=lambda kv: (-kv[1], int(kv[0])))
+        kept_desc = (f"all {len(_KEPT_UNIMOD_IDS)} catalogue accessions"
+                     if _KEPT_UNIMOD_IDS == _DEFAULT_KEPT_UNIMOD_IDS
+                     else ",".join(_KEPT_UNIMOD_IDS))
+        in_cat = [u for u, _ in by_count if int(u) in NAME_BY_UNIMOD]
+        out_cat = [u for u, _ in by_count if int(u) not in NAME_BY_UNIMOD]
+        hints = []
+        if in_cat:
+            hints.append("Keep catalogue accession(s) with --keep-unimod "
+                         + ",".join(list(_KEPT_UNIMOD_IDS) + in_cat))
+        if out_cat:
+            hints.append("Not in the modification catalogue (scripts/_unimod.py): "
+                         + ", ".join(f"UniMod:{u}" for u in out_cat))
         print("WARNING: dropped target precursors carrying a modification outside the kept "
-              f"set ({','.join(_KEPT_UNIMOD_IDS)}), counted per accession (a precursor split "
+              f"set ({kept_desc}), counted per accession (a precursor split "
               "across two row groups counts twice): "
               + ", ".join(f"UniMod:{u} {NAME_BY_UNIMOD.get(int(u), '?')} x{c}"
                           for u, c in by_count)
-              + ". Keep them with --keep-unimod " + ",".join(
-                  list(_KEPT_UNIMOD_IDS) + [u for u, _ in by_count]), flush=True)
+              + (". " + "; ".join(hints) if hints else ""), flush=True)
     if n_term["seen"]:
         n_kept = len(n_term["kept"])
         n_drop = len(n_term["seen"]) - n_kept
