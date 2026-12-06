@@ -666,7 +666,7 @@ population. The option therefore stays off by default until an entrapment arm ru
 (`rt_im_train.deeplc_projection_cache`, on by default since the same day) works on every
 supported DeepLC: it reads the factored prediction matrix 4.5.0 added, and on 4.4.x the
 default cache did nothing. A DeepLC version change changes predictions, so it was measured
-before the floor moved: one binary (the cache-root branch), one host (doxy, 128 threads),
+before the floor moved: one binary (the cache-root branch), one host (server A, 128 threads),
 two environments identical but for DeepLC (same Python 3.12.7, torch 2.14.0+cpu, numpy
 2.5.3, pyarrow 25.0.1), imported libraries with the default multi-head calibration, and 10
 NN seeds per arm (standalone `mumdia rescore` of each arm's competed table).
@@ -1604,10 +1604,10 @@ synthetic library, calls of 25,000):
 the forward pass, not featurisation, dominates at eight threads or fewer and it scales
 with threads inside one process, so sharding a budget of 8 gained nothing (four processes
 of two threads are 5.9x faster than one process of two, which is the scaling the shards
-offer). The case sharding is meant for is the one doxy measured: one process got slower
+offer). The case sharding is meant for is the one server A measured: one process got slower
 past the host's 64 physical cores (10:41 at 96 threads, 18:09 at 128). The hypothesis is
 that featurisation, 11.5 s of 53.5 here, becomes the bound once the forward pass is spread
-over many cores; it has not been measured. Whether sharding pays there is the doxy A/B
+over many cores; it has not been measured. Whether sharding pays there is the server A A/B
 that remains; the survey's arithmetic is 10:41 to 2.5-4.5 min at 8-12 shards.
 
 **Default since 2026-09-27: `0`, automatic.** Measured on the fleet before the default

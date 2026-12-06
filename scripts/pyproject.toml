@@ -1,0 +1,33 @@
+# Metadata and lint configuration for the MuMDIA Python sidecars and library helpers.
+#
+# This directory is NOT an installable package: the engine launches these scripts by path
+# (docs/13_sidecars.md), so there is no [build-system] table and nothing here is built or
+# published. The dependencies are deliberately not declared here either. The lists that are
+# actually installed are the conda specifications and requirement files under `env/`; a
+# second list in this file would be one that nothing installs and that drifts
+# (docs/14_build_test_deploy_gotchas.md). Packaging the sidecars with extras is the open
+# item of docs/22_release_plan.md, WP4.
+[project]
+name = "mumdia-sidecars"
+# Keep equal to the workspace version in rust/mumdia/Cargo.toml.
+version = "0.16.0"
+description = "Python sidecar workers and library helpers launched by the MuMDIA DIA search engine"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+authors = [{ name = "CompOmics" }]
+
+[project.urls]
+Repository = "https://github.com/CompOmics/MuMDIA"
+Documentation = "https://github.com/CompOmics/MuMDIA/blob/main/docs/13_sidecars.md"
+Changelog = "https://github.com/CompOmics/MuMDIA/blob/main/CHANGELOG.md"
+
+# Advisory: CI checks these scripts with `python -m compileall` only and does not run ruff.
+# Run `ruff check scripts` from the repository root, or `ruff check` from this directory.
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+# Errors only (syntax, undefined names, unused imports). Style rules are left off: the
+# scripts were not written against a formatter.
+select = ["E9", "F"]

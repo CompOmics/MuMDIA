@@ -736,7 +736,7 @@ it. Its behaviour is fixed at compile time:
 ### zstd and byte-stream-split, measured through the engine (2026-11-04)
 
 Both experiments of docs/01 "Output retention", run end to end with
-`MUMDIA_PARQUET_COMPRESSION=zstd` against the default on one host (hippogriff, the
+`MUMDIA_PARQUET_COMPRESSION=zstd` against the default on one host (server B, the
 arms partly concurrent, so the wall times are indicative only). Identifications and
 quantities are identical: every artifact the manifest records decodes to the same
 table (pandas equality, NaN equal to NaN).

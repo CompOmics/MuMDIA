@@ -735,7 +735,7 @@ byte-identical in every artifact.
 
 ### Real scale: AT10234AUH against the 8-12-mer library (2026-09-20/21)
 
-Measured with a zero-code harness on basilisk (EPYC 7H12, 2 TB) before this PR existed:
+Measured with a zero-code harness on server F (EPYC 7H12, 2 TB) before this PR existed:
 `scripts`-level slicing of the library into 8 groups of 14-15 windows in m/z order (equal
 window counts, NOT precursor-balanced: 0 / 22.6M / 43.9M / 44.6M / 27.9M / 24.9M / 22.8M /
 16.8M precursors; the empty low-m/z group skipped), one `mumdia run` per group at 32 threads,

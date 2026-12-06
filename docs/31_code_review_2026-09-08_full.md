@@ -135,7 +135,7 @@ aimed at one destination name remain a documented limitation of writing beside t
 
 ### F7 merge check
 
-HYE B01 on doxy, the same arm as the docs/29 #10 pair 2: the DeepLC 4.1.1 re-predicted
+HYE B01 on server A, the same arm as the docs/29 #10 pair 2: the DeepLC 4.1.1 re-predicted
 precursor table, `rt_im_train.library_irt = library` so no DeepLC draw, `native_tda`, 32
 threads, one binary changed. The comparison arm is the package-D head, whose pointwise
 boundary slope this replaces.

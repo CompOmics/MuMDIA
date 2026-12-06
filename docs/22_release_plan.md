@@ -12,7 +12,7 @@ The plan proposes two releases:
   the second-pass MBR. Nothing scientifically new is promoted to a default.
 - `v0.2.0`: the validated multi-run workflow (second pass against an empirical
   library, fragment-consensus guard, condition-evidence reporting rule, and the
-  quant fixed-window defaults) moved from the doxy shell prototypes into the
+  quant fixed-window defaults) moved from the server A shell prototypes into the
   engine, gated by entrapment and two acquisitions as `docs/20` requires.
 
 Splitting keeps the "hard to run" problems from blocking on the largest piece of
@@ -56,17 +56,17 @@ new engineering.
    (`predict_frag.deeplc_python`, `predict_frag.ms2pip_python`,
    `rescore.python`, `mbr.python`; `config.rs:422-441,1215,1241`). There is no
    PATH lookup and no discovery. The only tracked config,
-   `config.local-diann-lib.json:13-18`, carries `C:/Users/robbi/...` and
-   `H:/OneDrive - UGent/...` paths and is the config `README.md` and `CLAUDE.md`
+   `config.local-diann-lib.json:13-18`, carries a developer's `C:/Users/<user>/...` and
+   synced-folder paths and is the config `README.md` and `CLAUDE.md`
    tell users to run.
 2. `predict_frag.sidecar_script_dir` defaults to `"scripts"` relative to the
    current working directory (`config.rs:439`, resolution in
    `crates/mumdia/src/sidecar.rs:20-38`). Running from any other directory
    silently changes which scripts are found.
 3. The strongest measured workflow (pass 2, guard, provenance rule, fixed-window
-   quant) exists only as shell and pandas prototypes on doxy
+   quant) exists only as shell and pandas prototypes on server A
    (`~/astral/pass2_pipeline_w.sh`, `pass2_guard_w.sh`, `prov_filter.py`,
-   `~/hye/pass2_aif.sh`; local copies under `C:/Users/robbi/mumdia_bench/`).
+   `~/hye/pass2_aif.sh`; local copies under `C:/Users/<user>/mumdia_bench/`).
    No Rust code builds an empirical library or drives `extract
    --restrict-candidates --run-windows --library-fragments` for a second pass
    (`run.rs:340` and `run_experiment.rs:221` pass `restrict_candidates: None`).
@@ -301,7 +301,8 @@ green and completes the fixture run on the three OSes and in Docker.
       The fixture and its runner were documented in `docs/19` as the way to
       verify an installation while being excluded from the archive, so the
       documented procedure could not be followed from the archive; they now ship.
-- [ ] Python sidecars: `scripts/pyproject.toml` for a `mumdia-sidecars`
+- [ ] Python sidecars: `scripts/pyproject.toml` (present since 0.16.0 with metadata and
+      an advisory ruff configuration only; no dependencies, not installable) for a `mumdia-sidecars`
       package with extras `rescore`, `deeplc`, `ms2pip`, `mbr`, `helpers`;
       pinned lower bounds; console entry points for the helpers. Pin the conda
       specs (`deeplc==4.1.0`, torch CPU, `mokapot==0.10.0`, `psm_utils`,
@@ -351,8 +352,9 @@ does not provide.
       mzML, with rescoring 80% of the run. Peak RSS is still not recorded, and the
       six-file experiment profile is not yet measured.
 - [x] `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`.
-- [ ] `CITATION.cff`: BLOCKED on the author list, which is not derivable from the
-      repository and must not be guessed. Issue and PR templates not written.
+- [ ] `CITATION.cff`: present since 0.16.0 with the repository metadata and the group as
+      its only author. The person authors, ORCIDs and the Zenodo DOI are still BLOCKED on
+      the author list, which is not derivable from the repository and must not be guessed. Issue and PR templates not written.
 
 Acceptance: a colleague who has never run MuMDIA completes the README
 quickstart on their machine using only the docs. Record who did it and when in
@@ -412,7 +414,7 @@ the numbers in `docs/18` on the reference machine at the tagged commit.
 
 ### WP7. Productize the validated multi-run workflow (`v0.2.0`, 15 to 20 days)
 
-This is the port of the doxy prototypes (`pass2_pipeline_w.sh`,
+This is the port of the server A prototypes (`pass2_pipeline_w.sh`,
 `pass2_guard_w.sh`, `prov_filter.py`, `pass2_aif.sh`) into the engine. The
 measured effect is recorded in `docs/18` and the memory files: Astral min-3
 features 92,172 to 100,528 with median |eps| 0.302 to 0.176 and CV 0.192 to

@@ -256,6 +256,17 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Added
 
+- **`CITATION.cff` and `scripts/pyproject.toml`.** The citation file carries the repository
+  metadata with the group as its only author; person authors, ORCIDs and a DOI are left as
+  marked placeholders until they are confirmed. `scripts/pyproject.toml` carries the sidecars'
+  metadata and an advisory ruff configuration; it declares no dependencies (those stay under
+  `env/`) and does not make the directory installable.
+- **Release hygiene.** `mumdia --help` no longer calls the engine a "Rust MVP"
+  (docs/23_cli_reference.md regenerated). The documentation names internal compute hosts as
+  "server A" to "server G" and a developer's home directory as `C:/Users/<user>/`. The share of
+  MS2 spectra above 300 peaks on the Orbitrap AIF benchmark file is corrected from 47.8% to the
+  4.7% that `mumdia peak-census` measures (docs/04, 17, 18, 20; bench/README.md). No engine
+  behaviour, artifact or hash changes.
 - **`digest.semi_specific`: semi-specific digestion (default off; docs/05_digest_peptidoforms.md,
   "Semi-specific digestion"; #375).** A FASTA search can add every peptide that is specific at
   one terminus only, for any cleavage rule: it starts at a cleavage site (or the protein
@@ -3411,7 +3422,7 @@ prescreen keys below); no table of a default, diaPASEF or ZT Scan search changes
 - **Per-candidate elution bounds are the default** (#162) (`features.bound_from_confident = false`,
   was true). The shared left/right half-width learned from the confident seed set cut every
   peptide whose peak is wider than the median short (visDIA showed identifications missing
-  their last scan). Measured 2026-10-03 on doxy, 5 NN seeds per arm: Astral REP1 on the HYE
+  their last scan). Measured 2026-10-03 on server A, 5 NN seeds per arm: Astral REP1 on the HYE
   library +2.20% peptides at 1% (Welch t +15.7), the Orbitrap AIF entrapment run +0.17%
   (t +0.9) at an unchanged entrapment FDP (0.989% -> 1.000%, 2 SE 0.039); the share of IDs
   whose above-half-maximum peak extends past their bounds fell from 20% / 26% (left / right) to

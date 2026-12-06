@@ -117,7 +117,7 @@ def thread_cap(env_var, default):
 
     `env_var` names the worker's own override (`MUMDIA_DEEPLC_THREAD_CAP`,
     `MUMDIA_IM2DEEP_THREAD_CAP`) and `default` the value it reads as when unset (the workers
-    pass `"auto"`). At `auto` the cap is the physical core count (`physical_cores`). Measured on doxy (EPYC, 64 cores, 128 CPUs): the DeepLC multi-head
+    pass `"auto"`). At `auto` the cap is the physical core count (`physical_cores`). Measured on server A (EPYC, 64 cores, 128 CPUs): the DeepLC multi-head
     step took 10:41 at 96 requested threads and 18:09 at 128, because every OpenMP-parallel
     op waits for its slowest thread and a second hyperthread on a busy core is the slowest
     one. The cap is a ceiling on what the engine asks for, never a target: a request at or

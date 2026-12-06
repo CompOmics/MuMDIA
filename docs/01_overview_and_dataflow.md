@@ -276,7 +276,7 @@ remaining evidence (chromatograms and extracted rows, which the second pass read
 its library and quant reads should it not apply) goes before the second rescore. These
 removals are listed in the same `retention` block.
 
-Measured through the engine on both experiments (hippogriff, 2026-11-04; end state and the
+Measured through the engine on both experiments (server B, 2026-11-04; end state and the
 peak of the output directory sampled every 15 s; the arms ran partly concurrently, so wall
 times are not compared). Every arm's identifications and quantities equal the `all` run's:
 all 23 (Astral) and 53 (diaPASEF) artifacts the manifest records are byte-identical, and the

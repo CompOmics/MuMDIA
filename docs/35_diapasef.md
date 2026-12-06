@@ -901,7 +901,7 @@ are stripped peptides at the experiment-wide `peptide_q_value` 1%.
 | IM branch binary and configuration, no MBR | 94,099 | 0.131 / 0.178 / 0.084 | -1.84 | 100,392 | 27.6 s | 1:15 / 172 GB |
 
 Global is the median |log2 ratio error|, eq the mean of the per-species medians, CV the median
-per-condition CV. The IM branch arm reproduces its own thestral result (92,540 ions, 100,790
+per-condition CV. The IM branch arm reproduces its own server G result (92,540 ions, 100,790
 peptides) on these raw files with this library, so the remaining gap is in the engine path: its
 per-run RT refit with a 1/K0 recentre (arm T1, sections 7 and 14). The wide RT windows without a multi-head
 calibration are also why that arm needed 120-136 GB per run in extract. The second pass added
@@ -1291,7 +1291,7 @@ IM branch's E. coli diaPASEF library, 0.574592 for the recipe's), so it is compu
 
 ## 16. Memory and speed
 
-Measured on hippogriff (128 cores, 755 GB) on the six ProteoBench HYE diaPASEF runs (60 min
+Measured on server B (128 cores, 755 GB) on the six ProteoBench HYE diaPASEF runs (60 min
 gradient, timsTOF SCP) at 120 threads, NN seed 0, with `MUMDIA_CACHE_DIR=off`, so both DeepLC
 calibrations of the first run start cold. Peaks are GNU `time` maximum RSS of the engine
 process unless named otherwise.
@@ -1625,7 +1625,7 @@ A pool with fewer decoys than `rescore.min_train_decoys` (100 at least) is not c
 smoke fixture, one decoy in 316 PSMs put the cut at that decoy, kept 96 targets and raised the
 q floor (decoys + 1) / targets to 1.04%, so nothing passed 1%.
 
-End to end, the prefilter at 0.35 against none (hippogriff, one NN seed per arm unless
+End to end, the prefilter at 0.35 against none (server B, one NN seed per arm unless
 stated): six 5-min HYE diaPASEF runs 39,214 and 38,965 against 39,297 and 39,030 peptides at 1%
 (two seeds) in 40:02 and 39:15 against 42:08 and 46:08; 22 HeLa runs (`run`, second-pass MBR,
 64 threads) 24,588 against 24,673 peptides in 15:36 against 21:04 at a peak of 18.6 against

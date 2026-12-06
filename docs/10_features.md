@@ -905,7 +905,7 @@ identical window.
 `features.bound_from_confident` and `features.bound_confident_pct` were removed in
 0.15.0. They learned one pair of left and right half-widths from the confident seed
 anchors and applied it to every candidate. It was off by default from 2026-10-04 after
-this measurement (2026-10-03, doxy, 5 NN seeds per arm, benchmark config): per-candidate
+this measurement (2026-10-03, server A, 5 NN seeds per arm, benchmark config): per-candidate
 bounds gave Astral REP1 on the HYE library +2.20% peptides at 1% (Welch t +15.7) and the
 Orbitrap AIF entrapment run +0.17% (t +0.9) at an unchanged entrapment FDP (0.989% ->
 1.000%, 2 SE 0.039); the share of IDs whose above-half-maximum peak extends past the

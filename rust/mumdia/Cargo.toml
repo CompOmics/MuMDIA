@@ -62,7 +62,8 @@ mzdata = { version = "0.68", default-features = false, features = ["mzml", "mini
 mzdata-bindata = { version = "0.68", default-features = false, features = ["zlib-rs"] }
 # Per-thread-arena allocator. The extraction accumulation is allocation-heavy and only
 # scaled ~1.07x across cores under the Windows system allocator's shared heap lock;
-# mimalloc is pure Rust (no cmake) and removes that serialisation. No behaviour change.
+# mimalloc builds its C source through `cc` (libmimalloc-sys; no cmake) and removes that
+# serialisation. No behaviour change.
 mimalloc = { version = "0.1", default-features = false }
 # Native Bruker timsTOF reader for diaPASEF `.d` input (`stages::convert::tdf`), so ion
 # mobility survives conversion. 0.4 with only `tdf`, not 0.6: timsrust-core 0.6 depends on

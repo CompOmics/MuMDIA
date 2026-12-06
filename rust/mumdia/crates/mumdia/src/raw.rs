@@ -580,7 +580,7 @@ fn sciex_scan_hint(src: &Path) -> Option<String> {
 /// appends `.mzML` to an output path that does not end in it: given `-b x.mzML.partial` it
 /// wrote `x.mzML.partial.mzML`, the success check found nothing at `x.mzML.partial`, and a
 /// 6:48 conversion of a 3.7 GB Astral run was reported as "exited successfully but wrote no
-/// file" and discarded (doxy, 2026-09-06). msconvert's `--outfile` has the same habit. With
+/// file" and discarded (server A, 2026-09-06). msconvert's `--outfile` has the same habit. With
 /// `x.partial.mzML` there is nothing for either to fix up.
 fn partial_name(out_name: &str, tag: &str) -> String {
     let stem = out_name.strip_suffix(".mzML").unwrap_or(out_name);

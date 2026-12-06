@@ -160,7 +160,7 @@ print("p25/p50/p95/max:", n.quantile(0.25), n.median(), n.quantile(0.95), n.max(
 Interpretation:
 
 - a small saturated fraction means the cap is mostly inactive and safe to keep
-  (the AIF reference file saturates about 47.8% of spectra at 300);
+  (the AIF reference file saturates about 4.7% of spectra at 300);
 - a large saturated fraction means the cap is the dominant filter on the run (the
   50-window run saturates 85.5%, and even its 25th percentile spectrum holds 572
   peaks);

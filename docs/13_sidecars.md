@@ -598,7 +598,7 @@ on a miss once the file is written and on a hit (`evaluate_sharded`, `shard_main
 `"mode": "evaluate"`): each child reads its slice of the file and writes its values, which
 are bit-identical to one process because a row's value depends on that row alone and every
 slice starts on a chunk boundary. In one process that evaluation was numpy on one BLAS thread
-and most of a hit: 34 s on 2.9M sequences, 79 s on 4.9M. Measured on doxy (128 threads,
+and most of a hit: 34 s on 2.9M sequences, 79 s on 4.9M. Measured on server A (128 threads,
 DeepLC 4.5.0, whole runs):
 
 | run | no cache | miss, one process | miss, sharded | hit, sharded |
@@ -644,7 +644,7 @@ because on many ARM64 systems `core_id` restarts in each cluster), and every phy
 nothing is capped. The cap is a ceiling, never a target: a request at or below it is
 taken as given. The engine asks for every logical CPU unless `--threads` says otherwise,
 so on an SMT host run without `--threads` the cap binds by default (128 to 64 threads on
-doxy, 32 to 24 on the i9 desktop), and the default output there changes the way any change
+server A, 32 to 24 on the i9 desktop), and the default output there changes the way any change
 of `--threads` changes it (below). Two changes do not depend on the cap.
 `deeplc_worker.py` took torch's own default before (the physical cores on an MKL build),
 so it now also follows an explicit `--threads` below that. And the prediction after a
@@ -655,7 +655,7 @@ predicting on 24 threads instead of 8 moved 36 rows in the last bit (at most 6.1
 inside the fine-tune's own draw variance. `DEEPLC_FT_THREADS` now bounds training only,
 and `--threads` or
 `MUMDIA_DEEPLC_THREAD_CAP` bounds the prediction. Measured on
-doxy (64 cores, 128 CPUs), the multi-head step took 10:41 at 96 threads and 18:09 at
+server A (64 cores, 128 CPUs), the multi-head step took 10:41 at 96 threads and 18:09 at
 128, because every OpenMP-parallel op waits for its slowest thread.
 `MUMDIA_DEEPLC_THREAD_CAP=N` sets the cap explicitly, and `0` disables it. The
 fine-tune worker prints the resolved numbers and records them under `torch_threads` in
