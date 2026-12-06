@@ -31,7 +31,7 @@ the program name normalized to `mumdia` (a Windows build reports
 ## Top-level help
 
 ```text
-MuMDIA DIA search engine (Rust MVP)
+MuMDIA DIA search engine
 
 Usage: mumdia [OPTIONS] <COMMAND>
 

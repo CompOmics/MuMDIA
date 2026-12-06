@@ -803,7 +803,7 @@ MS2PIP, AlphaPeptDeep and DeepLC versions the build uses, the content of the wor
 scripts it runs and the content of the running executable. An entry is a directory
 `<key>` holding byte copies of the two tables and their `.report.json` files, and an
 `entry.json` with the key material and every file's size and blake3. It is written to a
-private temporary directory `<key>.partial-<pid>-<ns>` and renamed into place, so a
+private temporary directory `<key>.partial-<pid>-<ns>-<n>` and renamed into place, so a
 reader sees a complete entry or none, and two concurrent runs that build the same key
 keep the first. A hit is copied to the paths a build writes
 (`fragment_library_precursors.parquet`, `fragment_library_fragments.parquet`), and each

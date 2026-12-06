@@ -305,7 +305,7 @@ def diann_mods(pforms, extra=()):
         d = d.strip()
         uid, _, mass = d.partition(",")
         try:
-            ok = re.fullmatch(r"UniMod:\d+", uid) is not None and float(mass.split(",")[0]) > 0
+            ok = re.fullmatch(r"UniMod:\d+", uid) is not None and float(mass.split(",")[0]) != 0
         except ValueError:
             ok = False
         if not ok:

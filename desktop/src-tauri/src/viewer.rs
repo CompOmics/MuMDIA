@@ -51,6 +51,21 @@ impl Viewers {
             .unwrap_or(false)
     }
 
+    /// Keep a started viewer under its results folder, so it is found again and stopped
+    /// when the application closes.
+    fn register(&self, key: String, child: Child, url: String) {
+        let mut m = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        // A second open of the same folder replaced a viewer that had exited, or one
+        // started meanwhile; either way nothing else would stop the old process. It is
+        // waited for as well: killed and not reaped, it stays a zombie on Unix for as long
+        // as the application runs.
+        if let Some(mut old) = m.insert(key, Running { child, url }) {
+            crate::run::kill_tree(old.child.id());
+            let _ = old.child.kill();
+            let _ = old.child.wait();
+        }
+    }
+
     /// Stop every viewer. Called when the application closes.
     pub fn stop_all(&self) {
         if let Ok(mut m) = self.live.lock() {
@@ -74,8 +89,24 @@ fn serving_url(line: &str) -> Option<String> {
 
 /// Only a loopback http address is ever opened: it is the one thing the viewer prints,
 /// and this keeps a malformed line from becoming an arbitrary launch.
+///
+/// Parsed, not matched by its beginning. `http://127.0.0.1:80@example.org/` begins like a
+/// loopback address and is another host, with `127.0.0.1:80` as the user name; so the
+/// whole of it must be `http://127.0.0.1:<port>` with a port of 1 to 65535, and then
+/// nothing, or a path of the characters the viewer's own address has (letters, digits,
+/// `/`, `-`, `_`, `.`, `~`). No `@`, no query or fragment, no escape, quote, backslash,
+/// space or control character, none of which the viewer prints.
 fn is_local_url(url: &str) -> bool {
-    url.starts_with("http://127.0.0.1:") && !url.contains(char::is_whitespace)
+    let Some(rest) = url.strip_prefix("http://127.0.0.1:") else {
+        return false;
+    };
+    let (port, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))
 }
 
 fn open_in_browser(url: &str) -> Result<(), String> {
@@ -231,20 +262,11 @@ pub fn open(viewers: &Viewers, dir: &str, fasta: Option<&str>) -> Result<String,
         }
     };
 
+    // Registered before the browser is asked. When the address could not be opened the
+    // viewer is running all the same: returning first left it with nothing to stop it when
+    // the application closes, and a second one was started by the next open.
+    viewers.register(key, child, url.clone());
     open_in_browser(&url)?;
-    if let Ok(mut m) = viewers.live.lock() {
-        // A second open of the same folder replaced a viewer that had exited, or one
-        // started meanwhile; either way nothing else would stop the old process.
-        if let Some(old) = m.insert(
-            key,
-            Running {
-                child,
-                url: url.clone(),
-            },
-        ) {
-            crate::run::kill_tree(old.child.id());
-        }
-    }
     Ok(url)
 }
 
@@ -288,6 +310,108 @@ mod tests {
             serving_url("mumdia-viewer: serving x (run) at file:///etc/passwd"),
             None
         );
+    }
+
+    #[test]
+    fn only_a_whole_loopback_address_is_opened() {
+        for ok in [
+            "http://127.0.0.1:8050/AbC_12xyz/",
+            "http://127.0.0.1:8050/a-b_c.d~e/f/",
+            "http://127.0.0.1:1/",
+            "http://127.0.0.1:65535",
+            "http://127.0.0.1:8050",
+        ] {
+            assert!(is_local_url(ok), "{ok}");
+        }
+        for bad in [
+            // Another host, with the loopback address as the user name.
+            "http://127.0.0.1:80@evil.example/",
+            "http://127.0.0.1:@evil.example/",
+            "http://127.0.0.1:8050/@evil.example/",
+            "http://127.0.0.1:x@evil.example:80/",
+            // Another host that begins the same way.
+            "http://127.0.0.1:8050.evil.example/",
+            "http://127.0.0.1:8050evil.example/",
+            "http://127.0.0.1.evil.example:8050/",
+            "http://127.0.0.11:8050/",
+            // Not a port.
+            "http://127.0.0.1:/x/",
+            "http://127.0.0.1:0/",
+            "http://127.0.0.1:65536/",
+            "http://127.0.0.1:123456/",
+            "http://127.0.0.1:+80/",
+            "http://127.0.0.1:80:80/",
+            "http://127.0.0.1/",
+            // Anything the viewer's address never has.
+            "http://127.0.0.1:8050/x?next=http://evil.example/",
+            "http://127.0.0.1:8050/x#frag",
+            "http://127.0.0.1:8050/%40evil.example",
+            "http://127.0.0.1:8050/x\\y",
+            "http://127.0.0.1:8050/x y",
+            "http://127.0.0.1:8050/x\"&calc",
+            "http://127.0.0.1:8050/x'",
+            "http://127.0.0.1:8050/x\r\nHost: evil.example",
+            "http://127.0.0.1:8050/x\u{0}",
+            "http://127.0.0.1:8050/\u{e9}",
+            " http://127.0.0.1:8050/x/",
+            "https://127.0.0.1:8050/x/",
+            "HTTP://127.0.0.1:8050/x/",
+            "http://localhost:8050/x/",
+            "",
+        ] {
+            assert!(!is_local_url(bad), "{bad:?}");
+            assert!(open_in_browser(bad).is_err(), "{bad:?}");
+            // (The serving line is trimmed before it is judged, so not the padded one.)
+            if bad.trim() == bad {
+                let line = format!("mumdia-viewer: serving x (run) at {bad}");
+                assert_eq!(serving_url(&line), None, "{bad:?}");
+            }
+        }
+    }
+
+    /// A registered viewer is found and stopped, and one replaced under the same folder is
+    /// stopped and reaped. Opt-in with `MUMDIA_TEST_KILL=1`, like `run`'s `kill_tree` test
+    /// and for its reason: this kills real processes.
+    #[test]
+    fn a_registered_viewer_is_stopped_and_a_replaced_one_reaped() {
+        if std::env::var("MUMDIA_TEST_KILL").ok().as_deref() != Some("1") {
+            eprintln!("MUMDIA_TEST_KILL=1 not set; skipping");
+            return;
+        }
+        let sleeper = || {
+            let mut cmd = if cfg!(windows) {
+                let mut c = Command::new("ping");
+                c.args(["-n", "60", "127.0.0.1"]);
+                c
+            } else {
+                let mut c = Command::new("sleep");
+                c.arg("60");
+                c
+            };
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let viewers = Viewers::default();
+        let first = sleeper();
+        let first_id = first.id();
+        viewers.register("folder".into(), first, "http://127.0.0.1:1/a/".into());
+        assert!(viewers.any_running());
+        // The same folder again: the first is gone by the time this returns.
+        let started = Instant::now();
+        viewers.register("folder".into(), sleeper(), "http://127.0.0.1:1/b/".into());
+        assert!(started.elapsed() < Duration::from_secs(30));
+        {
+            let m = viewers.live.lock().unwrap();
+            assert_eq!(m.len(), 1);
+            assert_ne!(m["folder"].child.id(), first_id);
+            assert_eq!(m["folder"].url, "http://127.0.0.1:1/b/");
+        }
+        assert!(viewers.any_running());
+        viewers.stop_all();
+        assert!(!viewers.any_running());
     }
 
     #[test]

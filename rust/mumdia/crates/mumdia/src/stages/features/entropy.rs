@@ -9,6 +9,7 @@
 //! Contract: `NAMES` and `values(&Evidence)` return the same number of items in
 //! the same order. See the `Evidence` struct in `stages/features.rs`.
 use super::Evidence;
+use crate::stats::fin;
 
 pub const NAMES: &[&str] = &[
     "spectral_entropy_similarity",
@@ -32,16 +33,6 @@ pub const NAMES: &[&str] = &[
 ];
 
 const EPS: f64 = 1e-10;
-
-/// Finite guard: replace NaN/Inf with 0.0.
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 /// Clamp a similarity value to [0, 1] after a finite guard.
 #[inline]
@@ -175,7 +166,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
 
     // 4. spectral_entropy_similarity_topk (top-6 fragments by predicted intensity)
     let mut idx: Vec<usize> = (0..k).collect();
-    idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]).then(a.cmp(&b)));
+    idx.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f64(l[a], l[b]).then(a.cmp(&b)));
     let topn = idx.len().min(6);
     let o_top: Vec<f64> = idx[..topn].iter().map(|&i| o[i]).collect();
     let l_top: Vec<f64> = idx[..topn].iter().map(|&i| l[i]).collect();

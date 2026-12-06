@@ -137,7 +137,7 @@ def test_a_library_is_remapped_and_its_decoys_follow(library):
     n_frag = read_columns(out_f)["candidate_id"]
     assert len(n_frag) == sum(r["n_fragments"] for r in rows)
     s = json.loads(summary.read_text())
-    assert (s["targets_in"], s["targets_mapped"], s["targets_unmapped"]) == (6, 5, 1)
+    assert (s["targets_in"], s["targets_mapped"], s["targets_unmapped"]) == (8, 5, 3)
     assert s["rows_out"] == 10 and s["decoys_without_target"] == 0
 
 
@@ -148,7 +148,7 @@ def test_unmapped_keep_writes_unassigned(library):
                   "--fasta", lib["fasta"], "--unmapped", "keep", "--protein-key", "entry_name")
     assert_library_load_invariants(out_p, out_f, require_both_labels=True)
     rows = _rows(out_p)
-    assert len(rows) == 12
+    assert len(rows) == 16
     # The target and its decoy (a reversed sequence), paired on the peptidoform id.
     pid = next(r["peptidoform_id"] for r in rows if r["peptidoform"].endswith("NTERMCK"))
     nterm = [r for r in rows if r["peptidoform_id"] == pid]
@@ -198,7 +198,7 @@ def test_the_importer_remaps_its_targets(diann_lib, tmp_path):  # noqa: F811
     prec, frag = tmp_path / "p.parquet", tmp_path / "f.parquet"
     out, _ = run_worker_ok("import_diann_lib.py", diann_lib, prec, frag, "--remap-fasta", fasta,
                            "--remap-unmapped", "keep")
-    assert "remap: 5 of 6 target precursors" in out
+    assert "remap: 5 of 8 target precursors" in out
     p, _ = assert_library_load_invariants(prec, frag, require_both_labels=False)
     proteins = dict(zip(read_columns(prec)["peptidoform"], read_columns(prec)["protein"]))
     assert proteins["PEPTIDEK"] == "sp|P11111|ONE_HUMAN;sp|P22222|TWO_YEAST"

@@ -22,11 +22,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 static GLOBAL: dhat::Alloc = dhat::Alloc;
 
 #[derive(Parser)]
-#[command(
-    name = "mumdia",
-    version,
-    about = "MuMDIA DIA search engine (Rust MVP)"
-)]
+#[command(name = "mumdia", version, about = "MuMDIA DIA search engine")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -1685,6 +1681,98 @@ fn print_storage(storage: &mumdia::storage::StorageReport) {
     }
 }
 
+/// Refuse a search for what can be known before its vendor inputs are converted.
+///
+/// The orchestrators check all of this again first thing, but they are entered after
+/// `raw::ensure_mzml_all`, and a conversion takes minutes per file: an experiment of 80
+/// vendor files converted for hours and then stopped on a library path with a typo or an
+/// interpreter that is not installed. Checked here: an input given twice, an input,
+/// library or FASTA that does not exist, a library given by halves, and the interpreters
+/// the configuration requires (resolved on a copy, exactly as the orchestrator resolves
+/// them on its own).
+fn refuse_before_conversion(
+    cfg: &Config,
+    inputs: &[String],
+    fasta: Option<&str>,
+    lib_precursors: Option<&str>,
+    lib_fragments: Option<&str>,
+) -> Result<()> {
+    refuse_duplicate_inputs(inputs)?;
+    let exists = |p: &str| std::path::Path::new(p).exists();
+    if let Some(m) = inputs.iter().find(|m| !exists(m)) {
+        anyhow::bail!("--mzml not found: {m}");
+    }
+    match (lib_precursors, lib_fragments) {
+        (Some(lp), Some(lf)) => {
+            for (flag, path) in [("--lib-precursors", lp), ("--lib-fragments", lf)] {
+                if !exists(path) {
+                    anyhow::bail!("{flag} not found: {path}");
+                }
+            }
+        }
+        (None, None) => match fasta {
+            Some(f) if exists(f) => {}
+            Some(f) => anyhow::bail!("--fasta not found: {f}"),
+            None => anyhow::bail!(
+                "provide either --fasta (to digest a library) or both --lib-precursors and \
+                 --lib-fragments (library-input mode)"
+            ),
+        },
+        _ => anyhow::bail!("library-input mode requires both --lib-precursors and --lib-fragments"),
+    }
+    python::resolve(&mut cfg.clone())?;
+    Ok(())
+}
+
+/// Refuse one acquisition given twice, compared as files (`./a.raw` and `a.raw`, a link,
+/// another case of the name on Windows). The two runs would be one run pooled twice, and
+/// with `convert.keep_converted_mzml = false` the first deletes the converted mzML the
+/// second is about to open.
+fn refuse_duplicate_inputs(inputs: &[String]) -> Result<()> {
+    let mut seen: std::collections::BTreeMap<std::path::PathBuf, &str> =
+        std::collections::BTreeMap::new();
+    for input in inputs {
+        let key = std::fs::canonicalize(input).unwrap_or_else(|_| std::path::PathBuf::from(input));
+        if let Some(first) = seen.insert(key, input) {
+            anyhow::bail!(
+                "--mzml names one file twice: {first} and {input}. Each input is searched as \
+                 a run of its own; give each acquisition once"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A path the experiment manifest recorded, found again after the experiment directory was
+/// moved, renamed, or is addressed from another working directory.
+///
+/// The manifest records paths as the run wrote them (`out/r0/peptide_quant.parquet`), and
+/// `report --experiment-dir` used them verbatim, so it read nothing once `out` was no
+/// longer where, or what, it had been. When the recorded path does not exist, the longest
+/// tail of it that exists under `exp` is taken instead; when none does, the recorded path
+/// is returned for the reader's own error to name.
+fn in_experiment_dir(exp: &str, recorded: &str) -> String {
+    let path = std::path::Path::new(recorded);
+    if path.exists() {
+        return recorded.to_string();
+    }
+    let parts: Vec<std::path::Component> = path
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .collect();
+    (0..parts.len())
+        .map(|skip| {
+            parts[skip..]
+                .iter()
+                .fold(std::path::PathBuf::from(exp), |p, c| p.join(c))
+        })
+        .find(|candidate| candidate.exists())
+        .map_or_else(
+            || recorded.to_string(),
+            |found| found.to_string_lossy().into_owned(),
+        )
+}
+
 /// `<exp>/experiment_manifest.json`, parsed, with its path for messages. Refused without
 /// an `experiment` block, which every reader of it needs.
 fn read_experiment_manifest(exp: &str) -> Result<(String, serde_json::Value)> {
@@ -1711,9 +1799,88 @@ fn manifest_strs(path: &str, m: &serde_json::Value, key: &str) -> Result<Vec<Str
         .ok_or_else(|| anyhow::anyhow!("{path}: experiment.{key} missing"))
 }
 
-/// The band directories of a grouped run (`g00`, `g01`, ...), in band order, which is the
-/// pooled row order: by number, so `g100` follows `g99`, not `g10`.
-fn band_dirs(groups_dir: &str) -> Result<Vec<std::path::PathBuf>> {
+/// The complete bands of a grouped run, for `mumdia pool`, or an error that names every
+/// band that is not complete.
+///
+/// The command exists for a run that was killed after its search, and a killed run is
+/// exactly where a band can be missing or half written. Dropping the bands without a
+/// competed table pooled the rest and exited 0: a run-level table short of whole m/z
+/// ranges, with nothing to say so. The bands expected are those of `plan.json` when the
+/// run wrote one, and otherwise `g00` up to the highest band directory found.
+fn complete_bands(groups_dir: &str, psms: bool) -> Result<Vec<stages::pool::BandArtifacts>> {
+    let dirs: std::collections::BTreeMap<u32, std::path::PathBuf> =
+        numbered_band_dirs(groups_dir)?.into_iter().collect();
+    let plan_path = std::path::Path::new(groups_dir).join("plan.json");
+    let planned: Option<Vec<u32>> = plan_path
+        .exists()
+        .then(|| -> Result<Vec<u32>> {
+            let plan: serde_json::Value = mumdia_io::json::read_json(&plan_path.to_string_lossy())?;
+            plan["bands"]
+                .as_array()
+                .map(|bands| {
+                    bands
+                        .iter()
+                        .filter_map(|b| b["index"].as_u64().map(|i| i as u32))
+                        .collect()
+                })
+                .ok_or_else(|| anyhow::anyhow!("{} names no bands", plan_path.display()))
+        })
+        .transpose()?;
+    let expected: Vec<u32> = match planned {
+        Some(indices) => indices,
+        None => (0..dirs.keys().next_back().map_or(0, |&last| last + 1)).collect(),
+    };
+    if expected.is_empty() {
+        anyhow::bail!("no band directory (g00, g01, ...) under {groups_dir}");
+    }
+    let mut bands = Vec::with_capacity(expected.len());
+    let mut incomplete: Vec<String> = Vec::new();
+    for i in expected {
+        let Some(dir) = dirs.get(&i) else {
+            incomplete.push(format!("g{i:02} (no directory)"));
+            continue;
+        };
+        let f = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let band = stages::pool::BandArtifacts {
+            psms: f("psms_extracted.parquet"),
+            chromatograms: f("chromatograms.parquet"),
+            competed: f("psms_competed.parquet"),
+        };
+        let mut needed = vec![&band.competed, &band.chromatograms];
+        if psms {
+            needed.push(&band.psms);
+        }
+        let missing: Vec<&str> = needed
+            .into_iter()
+            .filter(|p| !std::path::Path::new(p).exists())
+            .filter_map(|p| std::path::Path::new(p).file_name()?.to_str())
+            .collect();
+        if missing.is_empty() {
+            bands.push(band);
+        } else {
+            incomplete.push(format!(
+                "{} (no {})",
+                dir.file_name().unwrap_or_default().to_string_lossy(),
+                missing.join(", ")
+            ));
+        }
+    }
+    if !incomplete.is_empty() {
+        anyhow::bail!(
+            "{groups_dir} is not a finished search: {} of its {} bands are incomplete: {}. \
+             Pooling the others would write run-level tables that lack whole m/z ranges; \
+             finish the search of those bands (rerun into a fresh output directory)",
+            incomplete.len(),
+            incomplete.len() + bands.len(),
+            incomplete.join("; ")
+        );
+    }
+    Ok(bands)
+}
+
+/// The band directories of a grouped run (`g00`, `g01`, ...) with their band numbers, in
+/// band order, which is the pooled row order: by number, so `g100` follows `g99`, not `g10`.
+fn numbered_band_dirs(groups_dir: &str) -> Result<Vec<(u32, std::path::PathBuf)>> {
     let mut dirs: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(groups_dir)
         .with_context(|| format!("reading {groups_dir}"))?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -1727,7 +1894,7 @@ fn band_dirs(groups_dir: &str) -> Result<Vec<std::path::PathBuf>> {
         })
         .collect();
     dirs.sort();
-    Ok(dirs.into_iter().map(|(_, p)| p).collect())
+    Ok(dirs)
 }
 
 /// Parse a config file without touching the sidecar interpreter fields.
@@ -1866,6 +2033,7 @@ fn localise_experiment_dir(
                 cfg: &cfg.localise,
                 variable_mods: &cfg.peptidoforms.variable_mods,
                 fasta,
+                n_term_met_excision: cfg.digest.n_term_met_excision,
                 fallback_tol_ppm: cfg.extract.frag_tol_ppm,
                 config_hash: ch,
             })
@@ -1968,6 +2136,7 @@ fn real_main() -> Result<()> {
             // A vendor file is converted to mzML first; an mzML passes through untouched.
             // The output directory is the fallback location for the converted file when
             // the input sits somewhere unwritable.
+            let input = mzml.clone();
             let mzml = mumdia::raw::ensure_mzml(
                 &mzml,
                 &cfg.convert,
@@ -2007,6 +2176,28 @@ fn real_main() -> Result<()> {
                 tdf: stages::convert::TdfParams::from_config(&cfg.convert),
                 isolation_half_width: cfg.convert.isolation_half_width,
             })?;
+            // `convert.keep_converted_mzml = false`, as `run` honours it: the mzML made from
+            // a vendor input is read by nothing once the spectra are written. An mzML given
+            // as the input is never one of these.
+            if !cfg.convert.keep_converted_mzml {
+                for made in mumdia::raw::converted_paths(
+                    std::slice::from_ref(&input),
+                    std::slice::from_ref(&mzml),
+                ) {
+                    match std::fs::remove_file(&made) {
+                        Ok(()) => tracing::info!(
+                            mzml = %made,
+                            "convert: deleted the converted mzML now that its spectra are \
+                             written (convert.keep_converted_mzml = false)"
+                        ),
+                        Err(e) => tracing::warn!(
+                            mzml = %made,
+                            error = %e,
+                            "convert: could not delete the converted mzML"
+                        ),
+                    }
+                }
+            }
         }
         Cmd::Digest { fasta, out, config } => {
             let cfg = load_config(&config)?;
@@ -2223,6 +2414,7 @@ fn real_main() -> Result<()> {
                 // spectra's own record.
                 trace_pad: None,
                 retrace_skeleton: None,
+                library: None,
                 chrom_im: {
                     let has_im = mumdia::instrument::spectra_has_im(&ms2);
                     cfg.features.im_features.on(has_im) || (cfg.retrace.enabled && has_im)
@@ -2310,6 +2502,7 @@ fn real_main() -> Result<()> {
                     cfg: &cfg.localise,
                     variable_mods: &cfg.peptidoforms.variable_mods,
                     fasta: fasta.as_deref(),
+                    n_term_met_excision: cfg.digest.n_term_met_excision,
                     fallback_tol_ppm: cfg.extract.frag_tol_ppm,
                     config_hash: &ch,
                 })?;
@@ -2477,28 +2670,14 @@ fn real_main() -> Result<()> {
             out_dir,
             psms,
         } => {
-            let out_dir = out_dir.unwrap_or_else(|| {
-                std::path::Path::new(&groups_dir)
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| ".".to_string())
-            });
-            let bands: Vec<stages::pool::BandArtifacts> = band_dirs(&groups_dir)?
-                .iter()
-                .map(|d| {
-                    let f = |n: &str| d.join(n).to_string_lossy().to_string();
-                    stages::pool::BandArtifacts {
-                        psms: f("psms_extracted.parquet"),
-                        chromatograms: f("chromatograms.parquet"),
-                        competed: f("psms_competed.parquet"),
-                    }
-                })
-                .filter(|b| std::path::Path::new(&b.competed).exists())
-                .collect();
-            if bands.is_empty() {
-                anyhow::bail!("no band directory under {groups_dir} holds a psms_competed.parquet");
-            }
-            let out = |n: &str| format!("{out_dir}/{n}");
+            // `.` for a bare `--groups-dir groups`: its `parent()` is the empty path, and
+            // "{out_dir}/{name}" was then a file in the filesystem root.
+            let out_dir = match &out_dir {
+                Some(d) => std::path::PathBuf::from(d),
+                None => mumdia_io::parent_or_dot(std::path::Path::new(&groups_dir)).to_path_buf(),
+            };
+            let bands = complete_bands(&groups_dir, psms)?;
+            let out = |n: &str| out_dir.join(n).to_string_lossy().into_owned();
             let (op, oc, ok) = (
                 out("psms_extracted.parquet"),
                 out("chromatograms.parquet"),
@@ -2513,6 +2692,14 @@ fn real_main() -> Result<()> {
                 // The band directories carry no plan here, so the pool looks.
                 bands_disjoint: false,
             })?;
+            // The competed table's schema companion names the classifier's columns; every
+            // band wrote the same one, so the first band's is the pool's, as at the end of
+            // a grouped run. Without it `rescore` cannot read the pooled table's features.
+            let schema = format!("{}.schema.json", bands[0].competed);
+            if std::path::Path::new(&schema).exists() {
+                std::fs::copy(&schema, format!("{ok}.schema.json"))
+                    .with_context(|| format!("copying {schema} beside the pooled table"))?;
+            }
             println!(
                 "pooled {} bands: {} competed rows, {} chromatogram rows, {} overlap \
                  duplicates removed{}",
@@ -2602,6 +2789,13 @@ fn real_main() -> Result<()> {
                 &cfg,
                 fasta.is_some() && lib_precursors.is_none(),
                 "run",
+            )?;
+            refuse_before_conversion(
+                &cfg,
+                &mzml,
+                fasta.as_deref(),
+                lib_precursors.as_deref(),
+                lib_fragments.as_deref(),
             )?;
             // Vendor files are converted to mzML before anything else happens, so every
             // stage below sees mzML; an mzML path passes through untouched. Several vendor
@@ -2696,6 +2890,13 @@ fn real_main() -> Result<()> {
             let inputs =
                 mumdia::sample_sheet::resolve(&mzml, &run_names, &condition, sheet.as_deref())?;
             let (mzml, run_names, conditions) = (inputs.mzml, inputs.run_names, inputs.conditions);
+            refuse_before_conversion(
+                &cfg,
+                &mzml,
+                fasta.as_deref(),
+                lib_precursors.as_deref(),
+                lib_fragments.as_deref(),
+            )?;
             let converted_from = mzml.clone();
             let mzml = mumdia::raw::ensure_mzml_all(
                 &mzml,
@@ -2963,23 +3164,27 @@ fn real_main() -> Result<()> {
                 let (manifest_path, m) = read_experiment_manifest(&exp)?;
                 let e = &m["experiment"];
                 let strs = |key: &str| manifest_strs(&manifest_path, &m, key);
+                // Every file the manifest names is looked for where it was recorded and
+                // then under `exp`, so a moved or renamed experiment still reports.
+                let here = |p: &str| in_experiment_dir(&exp, p);
+                let heres = |v: Vec<String>| v.iter().map(|p| here(p)).collect::<Vec<_>>();
                 let runs = strs("runs")?;
-                let peptide_quants = strs("peptide_quants")?;
-                let scored = e
-                    .get("scored_for_quant")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("{manifest_path}: experiment.scored_for_quant missing")
-                    })?
-                    .to_string();
-                let lfq = e.get("lfq").and_then(|v| v.as_str()).map(String::from);
+                let peptide_quants = heres(strs("peptide_quants")?);
+                let scored = here(
+                    e.get("scored_for_quant")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("{manifest_path}: experiment.scored_for_quant missing")
+                        })?,
+                );
+                let lfq = e.get("lfq").and_then(|v| v.as_str()).map(here);
                 // The run's localisation tables, when the `localise` stage ran.
-                let loc_tables = strs("localisation").unwrap_or_default();
+                let loc_tables = heres(strs("localisation").unwrap_or_default());
                 // The experiment-level table, when the runs were combined.
                 let loc_experiment = e
                     .get("localisation_experiment")
                     .and_then(|v| v.as_str())
-                    .map(String::from);
+                    .map(here);
                 // The protein annotations: --protein-annotations, else the table the
                 // manifest names, else one in the directory (an experiment from before the
                 // manifest named it). None of them leaves the annotation cells empty.
@@ -2988,7 +3193,7 @@ fn real_main() -> Result<()> {
                     None => e
                         .get("protein_annotations")
                         .and_then(|v| v.as_str())
-                        .map(String::from)
+                        .map(here)
                         .or_else(|| {
                             let b = std::path::Path::new(&exp)
                                 .join(mumdia::protein_annotations::FILE_NAME);
@@ -3187,399 +3392,4 @@ fn real_main() -> Result<()> {
 }
 
 #[cfg(test)]
-mod cli_tests {
-    use super::*;
-
-    /// The verbosity flags have to keep working after the subcommand as well as
-    /// before it, which is what `global = true` buys and what a user will type.
-    #[test]
-    fn global_flags_parse_on_either_side_of_the_subcommand() {
-        let a = Cli::parse_from(["mumdia", "--threads", "8", "doctor"]);
-        let b = Cli::parse_from(["mumdia", "doctor", "--threads", "8"]);
-        assert_eq!(a.threads, Some(8));
-        assert_eq!(b.threads, Some(8));
-        assert!(matches!(a.cmd, Cmd::Doctor { .. }));
-        // The storage flags are global too.
-        let c = Cli::parse_from(["mumdia", "doctor", "--cache-dir", "c", "--temp-dir", "t"]);
-        let d = Cli::parse_from(["mumdia", "--cache-dir", "c", "--temp-dir", "t", "doctor"]);
-        for x in [c, d] {
-            assert_eq!(x.cache_dir.as_deref(), Some("c"));
-            assert_eq!(x.temp_dir.as_deref(), Some("t"));
-        }
-    }
-
-    #[test]
-    fn log_filter_maps_the_verbosity_flags() {
-        let f = |args: &[&str]| {
-            let mut v = vec!["mumdia"];
-            v.extend_from_slice(args);
-            v.push("doctor");
-            Cli::parse_from(v).log_filter()
-        };
-        // Nothing given: leave RUST_LOG in charge.
-        assert_eq!(f(&[]), None);
-        assert_eq!(f(&["-v"]), Some("debug".to_string()));
-        assert_eq!(f(&["-vv"]), Some("trace".to_string()));
-        assert_eq!(f(&["-vvv"]), Some("trace".to_string()));
-        assert_eq!(f(&["-q"]), Some("warn".to_string()));
-        // An explicit level wins over the counted flags, and a full RUST_LOG
-        // filter passes through unchanged.
-        assert_eq!(
-            f(&["-vv", "--log-level", "error"]),
-            Some("error".to_string())
-        );
-        assert_eq!(
-            f(&["--log-level", "mumdia=debug,extract=trace"]),
-            Some("mumdia=debug,extract=trace".to_string())
-        );
-        // -q and -v contradict each other, so they are rejected rather than
-        // silently ordered.
-        assert!(Cli::try_parse_from(["mumdia", "-q", "-v", "doctor"]).is_err());
-    }
-
-    #[test]
-    fn threads_must_be_at_least_one() {
-        let err = apply_threads(Some(0)).unwrap_err().to_string();
-        assert!(err.contains("--threads"), "{err}");
-        // `None` is always fine and must not touch the global pool.
-        assert!(apply_threads(None).is_ok());
-    }
-
-    use clap::Parser;
-
-    #[test]
-    fn conversion_caps_default_to_uncapped() {
-        let cli = Cli::try_parse_from([
-            "mumdia",
-            "convert",
-            "--mzml",
-            "run.mzML",
-            "--out-dir",
-            "spectra",
-        ])
-        .unwrap();
-        match cli.cmd {
-            Cmd::Convert {
-                top_peaks_ms2,
-                top_peaks_ms1,
-                ..
-            } => {
-                assert_eq!(top_peaks_ms2, 0);
-                assert_eq!(top_peaks_ms1, 0);
-            }
-            _ => panic!("expected convert command"),
-        }
-
-        let cli = Cli::try_parse_from([
-            "mumdia",
-            "run",
-            "--fasta",
-            "proteome.fasta",
-            "--mzml",
-            "run.mzML",
-            "--out-dir",
-            "out",
-        ])
-        .unwrap();
-        match cli.cmd {
-            Cmd::Run { top_peaks_ms2, .. } => assert_eq!(top_peaks_ms2, 0),
-            _ => panic!("expected run command"),
-        }
-    }
-
-    #[test]
-    fn explicit_conversion_cap_is_preserved() {
-        let cli = Cli::try_parse_from([
-            "mumdia",
-            "convert",
-            "--mzml",
-            "run.mzML",
-            "--out-dir",
-            "spectra",
-            "--top-peaks-ms2",
-            "300",
-        ])
-        .unwrap();
-        match cli.cmd {
-            Cmd::Convert { top_peaks_ms2, .. } => assert_eq!(top_peaks_ms2, 300),
-            _ => panic!("expected convert command"),
-        }
-    }
-    /// `build-library` needs no spectra, and builds for spectra without ion mobility unless
-    /// asked.
-    #[test]
-    fn build_library_takes_a_fasta_and_no_spectra() {
-        let cli = Cli::try_parse_from([
-            "mumdia",
-            "build-library",
-            "--fasta",
-            "x.fasta",
-            "--out-dir",
-            "lib",
-        ])
-        .unwrap();
-        match cli.cmd {
-            Cmd::BuildLibrary {
-                ion_mobility,
-                config,
-                ..
-            } => {
-                assert_eq!(ion_mobility, OnOff::Off);
-                assert_eq!(config, None);
-            }
-            _ => panic!("expected build-library"),
-        }
-        let cli = Cli::try_parse_from([
-            "mumdia",
-            "build-library",
-            "--fasta",
-            "x.fasta",
-            "--out-dir",
-            "lib",
-            "--ion-mobility",
-            "on",
-        ])
-        .unwrap();
-        assert!(matches!(
-            cli.cmd,
-            Cmd::BuildLibrary {
-                ion_mobility: OnOff::On,
-                ..
-            }
-        ));
-        assert!(Cli::try_parse_from(["mumdia", "build-library", "--out-dir", "lib"]).is_err());
-        assert!(Cli::try_parse_from([
-            "mumdia",
-            "build-library",
-            "--fasta",
-            "x.fasta",
-            "--out-dir",
-            "lib",
-            "--mzml",
-            "run.mzML",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn doctor_imports_for_real_unless_asked_not_to() {
-        let cli = Cli::try_parse_from(["mumdia", "doctor"]).unwrap();
-        assert!(matches!(
-            cli.cmd,
-            Cmd::Doctor {
-                no_import_check: false,
-                ..
-            }
-        ));
-        let cli = Cli::try_parse_from(["mumdia", "doctor", "--no-import-check", "--json"]).unwrap();
-        assert!(matches!(
-            cli.cmd,
-            Cmd::Doctor {
-                no_import_check: true,
-                json: true,
-                ..
-            }
-        ));
-    }
-
-    /// The JSON schema only grows: every field a consumer (the desktop application) read
-    /// before the import check is still there with its old meaning, and the new ones sit
-    /// beside them.
-    #[test]
-    fn the_doctor_json_keeps_its_fields_and_adds_the_import_check() {
-        let rep = doctor_report(&Config::default(), None, false, None);
-        let v = serde_json::to_value(&rep).unwrap();
-        for k in [
-            "ok",
-            "scripts",
-            "roles",
-            "thermo",
-            "msconvert",
-            "caches",
-            "import_check",
-            "storage",
-        ] {
-            assert!(v.get(k).is_some(), "doctor --json lost `{k}`");
-        }
-        assert_eq!(v["import_check"], serde_json::json!(false));
-        // The storage section: a verdict and one entry per location, each with the same
-        // fields, the directory's own check when there is a directory.
-        assert!(v["storage"]["ok"].is_boolean());
-        let roles: Vec<&str> = v["storage"]["locations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|l| l["role"].as_str().unwrap())
-            .collect();
-        for r in ["sidecar", "temp", "cache_root", "models"] {
-            assert!(roles.contains(&r), "no storage location `{r}`: {roles:?}");
-        }
-        for l in v["storage"]["locations"].as_array().unwrap() {
-            for k in ["role", "status", "source", "dir", "detail"] {
-                assert!(l.get(k).is_some(), "a storage location lost `{k}`: {l}");
-            }
-            if l["dir"].is_object() {
-                for k in ["path", "exists", "writable", "error", "free_bytes", "notes"] {
-                    assert!(l["dir"].get(k).is_some(), "a storage dir lost `{k}`: {l}");
-                }
-            }
-        }
-        // With --out-dir the output folder is checked too, and an unwritable one fails.
-        let blocked =
-            std::env::temp_dir().join(format!("mumdia_doctor_out_{}", std::process::id()));
-        std::fs::write(&blocked, b"a file, not a folder").unwrap();
-        let below = blocked.join("results");
-        let rep = doctor_report(
-            &Config::default(),
-            None,
-            false,
-            Some(&below.to_string_lossy()),
-        );
-        let _ = std::fs::remove_file(&blocked);
-        assert!(!rep.ok && !rep.storage.ok);
-        assert!(rep
-            .storage
-            .locations
-            .iter()
-            .any(|l| l.role == "output" && l.status == "fail"));
-        let role = &v["roles"][0];
-        for k in [
-            "wanted",
-            "role",
-            "field",
-            "required",
-            "status",
-            "python",
-            "provenance",
-            "modules",
-            "missing",
-            "versions",
-            "env_var",
-            "warnings",
-            "import_checked",
-            "unloadable",
-            "import_error",
-            "hint",
-        ] {
-            assert!(role.get(k).is_some(), "a doctor role lost `{k}`: {role}");
-        }
-    }
-
-    /// The case `find_spec` cannot see: every package is installed, and torch raises on
-    /// import the way a torch without its Visual C++ runtime does. `doctor` must fail the
-    /// role, name torch, carry the traceback and the hint, and say nothing of the kind
-    /// under `--no-import-check`.
-    #[cfg(unix)]
-    #[test]
-    fn doctor_fails_a_role_whose_torch_cannot_load() {
-        use std::os::unix::fs::PermissionsExt;
-        let Some(py) = ["python3", "python"].into_iter().find(|p| {
-            std::process::Command::new(p)
-                .args(["-c", "pass"])
-                .output()
-                .is_ok_and(|o| o.status.success())
-        }) else {
-            eprintln!("skipped: no Python interpreter on this host");
-            return;
-        };
-        let dir = std::env::temp_dir().join(format!("mumdia-doctor-torch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let site = dir.join("site");
-        for m in ["torch", "numpy", "pandas", "pyarrow"] {
-            std::fs::create_dir_all(site.join(m)).unwrap();
-            let body = if m == "torch" {
-                "raise OSError(r'[WinError 1114] A dynamic link library (DLL) initialization \
-                 routine failed. Error loading \"C:\\env\\torch\\lib\\c10.dll\" or one of its \
-                 dependencies.')\n"
-            } else {
-                "__version__ = '0'\n"
-            };
-            std::fs::write(site.join(m).join("__init__.py"), body).unwrap();
-        }
-        // An "interpreter" whose packages are exactly the fakes above.
-        let interp = dir.join("python");
-        std::fs::write(
-            &interp,
-            format!(
-                "#!/bin/sh\nPYTHONPATH='{}' PYTHONNOUSERSITE=1 exec {py} -S \"$@\"\n",
-                site.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&interp, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let mut cfg = Config::default();
-        cfg.rescore.classifier = mumdia_core::config::RescorerKind::NnTorch;
-        cfg.rescore.python = Some(interp.display().to_string());
-
-        let rescore = |rep: &DoctorReport| {
-            let v = serde_json::to_value(rep).unwrap();
-            v["roles"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|r| r["role"] == "rescore")
-                .cloned()
-                .unwrap()
-        };
-
-        let checked = doctor_report(&cfg, None, true, None);
-        assert!(!checked.ok);
-        let r = rescore(&checked);
-        assert_eq!(
-            r["missing"],
-            serde_json::json!([]),
-            "find_spec sees every package"
-        );
-        assert_eq!(r["status"], "fail", "{r}");
-        assert_eq!(r["import_checked"], true);
-        assert_eq!(r["unloadable"], serde_json::json!(["torch"]));
-        assert!(r["import_error"]
-            .as_str()
-            .unwrap()
-            .contains("WinError 1114"));
-        assert_eq!(r["hint"], mumdia::python::VC_RUNTIME_HINT);
-
-        let unchecked = doctor_report(&cfg, None, false, None);
-        let r = rescore(&unchecked);
-        assert_eq!(r["import_checked"], false);
-        assert_eq!(r["unloadable"], serde_json::json!([]));
-        assert_ne!(r["status"], "fail", "{r}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A wanted role with an interpreter is one the run uses: DeepLC under the default
-    /// `library_irt = auto` runs `deeplc_finetune.py`, so `doctor` checks that it is there.
-    #[test]
-    fn doctor_checks_the_scripts_of_a_wanted_role_that_resolved() {
-        let dir = std::env::temp_dir().join(format!("mumdia_doctor_wanted_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("deeplc_worker.py"), b"").unwrap();
-        let mut cfg = Config::default();
-        cfg.predict_frag.sidecar_script_dir = dir.display().to_string();
-        cfg.predict_frag.deeplc_python = Some("/definitely/not/here/python".into());
-        let rep = doctor_report(&cfg, None, false, None);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(rep.scripts.status, "fail");
-        assert_eq!(rep.scripts.missing, ["deeplc_finetune.py"]);
-        assert!(!rep.ok);
-    }
-
-    #[test]
-    fn pooled_bands_are_ordered_by_number() {
-        let root = std::env::temp_dir().join(format!("mumdia_band_dirs_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        for n in ["g00", "g10", "g100", "g11", "g09", "gx", "g", "logs"] {
-            std::fs::create_dir_all(root.join(n)).unwrap();
-        }
-        std::fs::write(root.join("g05"), b"a file, not a band").unwrap();
-        let names: Vec<String> = band_dirs(&root.to_string_lossy())
-            .unwrap()
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(names, ["g00", "g09", "g10", "g11", "g100"]);
-    }
-}
+mod cli_tests;

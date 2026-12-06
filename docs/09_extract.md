@@ -997,22 +997,26 @@ retain_top_peaks`, `bound_fraction = 1/3` and `min_prominence_frac = 0.1`
 (`extract.rs:2177`). `enumerate_peaks` is a pure, side-effect-free function
 (`peaks.rs:1`):
 1. An empty profile, `k == 0`, or an all-non-positive profile returns an empty
-   vector (`peaks.rs:58`, `peaks.rs:63`).
-2. **Local maxima** (`peaks.rs:71`): index `i` qualifies when its value is `>
-   0` and `>= prom_floor` (the prominence floor `min_prominence_frac *
-   global_max`, `peaks.rs:66`, tested at `peaks.rs:74`), is **strictly** greater than its left neighbour
-   (or is the left edge), and is `>=` its right neighbour (or is the right edge).
-   The strict-left / non-strict-right rule makes a flat plateau register once, at
-   its left edge; edges count as maxima against their single neighbour.
-3. **Boundary walk** (`peaks.rs:87`): from each apex, walk left and right,
-   stopping when the profile drops below `bound_fraction * apex` **or** turns back
-   upward (a valley); `area` is the integrated profile over `[start_idx,
-   end_idx]`.
-4. **Dedup + rank** (`peaks.rs:123`): peaks are sorted strongest-first by `area`,
-   then by `apex_intensity`, then by earliest `apex_idx` (`peaks.rs:125`); a
+   vector (`peaks.rs:58`, `peaks.rs:68`).
+2. **Local maxima** (`peaks.rs:73`): the profile is read as flat runs of equal
+   values, and a run is one maximum, at its left edge, when its value is finite,
+   `> 0` and `>= prom_floor` (the prominence floor `min_prominence_frac *
+   global_max`, `peaks.rs:71`, tested at `peaks.rs:87`) and the profile is
+   **strictly** lower on both sides of the run (an edge of the profile counts as
+   lower). A true plateau therefore registers once, at its left edge, and a flat
+   step on a rising or falling flank (`[0, 1, 1, 6, 3, 0]`) is not a maximum.
+   Until 2026-12 the right-hand test was `>=` against the next value alone, so
+   every flank step of an integer count profile was returned as a peak and took
+   one of the `k` slots.
+3. **Boundary walk** (`peaks.rs:101`): from each apex, walk left and right,
+   stopping when the profile drops below `bound_fraction * apex`, turns back
+   upward (a valley) **or** is not finite; `area` is the integrated profile over
+   `[start_idx, end_idx]`.
+4. **Dedup + rank** (`peaks.rs:138`): peaks are sorted strongest-first by `area`,
+   then by `apex_intensity`, then by earliest `apex_idx` (`peaks.rs:140`); a
    maximum whose apex falls inside an already-kept peak's `[start_idx, end_idx]`
-   envelope is dropped (`peaks.rs:140`); the first `k` survivors are kept and
-   assigned `rank` 0..k-1 (`peaks.rs:148`).
+   envelope is dropped (`peaks.rs:148`); the first `k` survivors are kept and
+   assigned `rank` 0..k-1 (`peaks.rs:159`).
 
 `enumerate_peaks(.., k=1, ..)` returns the single global-argmax peak, so callers
 can adopt it incrementally. The retained peaks rank by **co-eluting fragment
@@ -1084,8 +1088,10 @@ resolves (`demix_apex_scan`), which the `rt_scan` lookup map is built for whenev
 `emit_demix_features` is on or the spectra carry 1/K0 (lookup only, never iterated).
 `apex_im` is the seed's `observed_im` rule at the extraction apex: each library
 fragment takes its nearest peak within the fragment tolerance of its offset-corrected
-m/z (`spectra::nearest_peak`, the rule of the seed's calibrants), a peak outside the
-1/K0 window is skipped under the gate, and `apex_im` is the intensity-weighted median of
+m/z (`spectra::nearest_peak`, the rule of the seed's calibrants); under the gate it is the
+nearest peak among those inside the 1/K0 window (`spectra::nearest_peak_where`), so a
+nearer peak in another mobility band does not cost the fragment its own peak; and
+`apex_im` is the intensity-weighted median of
 their 1/K0 (`stats::weighted_median`), `apex_im_mad` their weighted mean absolute
 deviation from it (`stats::weighted_mean_abs_dev`). `ms1_apex_im`: in the MS1 scan
 nearest the apex, the peak within `prec_tol_ppm` of the precursor m/z, shifted by the
@@ -1142,7 +1148,23 @@ What a rebuilt point is, per chromatogram row:
   half the precursor tolerance. A half-width of 0 is the IM branch's nearest-frame rule;
   the prototype's +1.6% was measured with it, at 20 ppm, before `ms1_scan_halfwidth`,
   `prec_tol_ppm = 3` and `ms1_calibrate` existed (arm T10 measures the difference);
-- every other row and column (`frag_obs_mz` included) is copied.
+- a fragment row extract left without a trace (no centroid for it anywhere in the
+  window, which is common where `convert.tdf_min_points` drops single-ion centroids) is
+  summed on the grid its candidate's other rows share. It keeps the trace when the raw
+  events have signal inside the RT window, and stays the empty row it was otherwise, so an
+  empty trace still means "never observed". In sparse mode (`emit_window_grid = false`)
+  the rows of a candidate share no grid and none is recovered. The report counts the rows
+  (`stats.recovered_fragment_rows`);
+- `frag_obs_mz` of a rebuilt fragment row is the m/z of the intensity-weighted mean TOF
+  index of its raw events at the grid point nearest the apex and two points either side
+  (the five scans the window-mean gate sums). Extract's value averages every centroid of
+  the RT window; it stays where the raw events sum to nothing there or the candidate has
+  no apex (`stats.raw_obs_mz_fragment_rows` counts the rows that changed);
+- every other row and column is copied.
+
+The rows of one candidate are always rebuilt together: the rows a row group ends on wait
+for the rest of their candidate in the next one, so what a row gets does not depend on
+where the row groups cut the table (`MUMDIA_CHROM_ROW_GROUP_ROWS`).
 
 The TOF -> m/z converter and the 1/K0 calibration are convert's (`convert::RawTdf`:
 `tof_of`, `mz_of`, `im_of_scan`), so raw events, centroids and `apex_im` share one scale.
@@ -1162,7 +1184,8 @@ inside the band) replace `apex_rt` and `apex_im`, and the traces and the apex sc
 built around them. The re-pick reads no retention time. It overrides the apex that
 `apex_evidence_rank` chose, by design. It needs `retain_top_peaks >= 2` and
 `promote_top_peaks = 1`, and is refused with `apex_refine_intensity` (`Config::validate`).
-`apex_im_mad` and `ms1_apex_im` stay those of extract's apex. Diagnostic:
+`apex_im_mad` and `ms1_apex_im` of a re-picked candidate are read again at the new apex
+(the patch below). Diagnostic:
 `MUMDIA_REPICK_DUMP=<path>` writes every scored peak (candidate, order with 0 for
 extract's apex, apex RT, score); the pick is the same either way.
 
@@ -1178,9 +1201,21 @@ the row counts). The schema version stays 4.
 - `ms1_mono`, `ms1_iso1` and `ms1_iso2` at the point nearest the apex, each when its row
   was rebuilt. A refreshed value stays null only where extract had none and the raw trace
   has no signal at the apex either.
-- `ms1_isom1` is not refreshed. There is no `-1` isotope trace to rebuild it from, so it
-  stays extract's centroid value, summed over the MS1 scans without a 1/K0 band
-  (IM-blind).
+- `ms1_isom1`, when the `ms1_mono` row was rebuilt. There is no `-1` isotope trace, so it
+  is summed once: at the grid point nearest the apex, in the MS1 frames and the 1/K0 band
+  the `ms1_mono` point there reads, within `extract.prec_tol_ppm` of `2 x mono - iso1` (the
+  rows' m/z, which carry the MS1 offset). Extract's value is summed over the whole MS1
+  scan without a 1/K0 band, so the M-1 ratio of the MS1 features divided an IM-blind sum
+  by a single-band one. It follows the null rule of the other MS1 scalars.
+- `apex_im_mad` and `ms1_apex_im` of a re-picked candidate. Extract read both at its own
+  apex and around its own `apex_im`, and the ion-mobility features compare them with the
+  re-picked `apex_im`. `apex_im_mad` becomes the intensity-weighted mean absolute
+  deviation, from the new `apex_im`, of the rebuilt fragment rows' 1/K0 at the apex point
+  (extract's statistic on the raw events; bounded by `retrace.im_half_width`), and
+  `ms1_apex_im` the intensity-weighted 1/K0 of the raw `ms1_mono` events there. Each is
+  null without raw signal at the apex point. A candidate that was not re-picked keeps
+  both, and so does `ms1_apex_im` under `retrace.ms1 = false`. The three columns are
+  patched where the table has them.
 - `retrace.apex_features`, which wrote an apex 1/K0 agreement `imc_ref_w` as a tenth
   ion-mobility feature, was removed in 0.15.0: the peptides it added carried about 2.7% FDP
   (docs/35 section 6).
@@ -1218,9 +1253,15 @@ candidate grid, and written through `chromatograms::writer` with whole row group
 on the codec pool (`TableWriter::with_row_groups_in_flight`,
 `chromatograms::ROW_GROUPS_IN_FLIGHT`). The writer publishes only after the last row group,
 so an error leaves no partial table. Peak memory is the held frames. The report's `stats`
-carry the rebuilt and copied row counts, the frames decoded, the readers, the raw events
-summed, the fragment grid points without a frame, the MS1 residual and the time of each
-phase.
+carry the rebuilt, recovered and copied row counts, the frames decoded, the readers, the
+raw events summed, the fragment grid points without a frame, the MS1 residual and the time
+of each phase.
+
+Not yet measured: the recovered rows, the raw `frag_obs_mz`, the raw `ms1_isom1` and the
+re-read 1/K0 scalars all change what features and rescore see on a retraced run. They were
+added as corrections of an inconsistent table, not from a count; the identification and
+entrapment effect, and the added summation time of the recovered rows, are open
+(docs/35_diapasef.md section 14).
 
 ### 10. Scanning-quadrupole data: the Q1 sweep model (removed in 0.15.0)
 
@@ -1571,7 +1612,9 @@ fragment over the whole patch, these are model-free statistics of one window.
 own, before any candidate is considered: within one cycle, a peak of step `s` and a peak of step
 `s + 1` are linked when each is the other's nearest within the fragment tolerance (mutual
 nearest neighbours, so a trace never branches), a chain is split after each local minimum
-below half the smaller of the maxima either side (`q1dec::VALLEY`), and every peak of a segment
+below half the smaller of the maxima either side (`q1dec::VALLEY`: the maximum since the last
+split, and the next local maximum, so a dip on the flank of a peak that precedes a taller one
+is not a valley), and every peak of a segment
 gets the segment's intensity-weighted mean step target; a peak linked to nothing is at its own
 step. `Q1Dec::build` does that for the whole run in parallel over cycles at the stage's load
 (about 6 s and one signed byte a peak, 3.3 GB for the 3.34 billion peaks of a K562 run, held
@@ -1680,7 +1723,7 @@ declutter" commit: `extract.scan_window_mode` (and the `ScanWindowMode` enum),
 |---|---|---|
 | `max_footprint_gib` | unset (`auto`) | Refuse an extraction whose estimated hit store passes this many GiB; `auto` is the machine's memory, `0` is off. See "The footprint guard" |
 | `hit_budget_gib` | unset (off) | Probe a batch estimated past this many GiB of matches in pieces and waves that fit it, with byte-identical tables. See "Bounded hit memory" |
-| `memory_budget_gib` | unset (off) | Bound the whole extraction (loaded bytes plus matches) to this many GiB, or `"auto"` (0.7 of the memory the process can count on), shared among the chains and bands in flight; byte-identical tables. See "Memory budget" |
+| `memory_budget_gib` | `"auto"` (since 2026-12-06; `0` is off, the default before) | Bound the whole extraction (loaded bytes plus matches) to this many GiB, or `"auto"` (0.7 of the memory the process can count on; off without a memory reading), shared among the chains and bands in flight; byte-identical tables. See "Memory budget" |
 | `fixed_scan_window` | 2 (3 before 2026-10-08) | Minimum co-elution run length (`scan_window` floor); `.max(1)` at `extract.rs:1591` |
 | `frag_tol_ppm` | 20.0 | Fragment match tolerance (overridden by `mass_cal`) |
 | `prec_tol_ppm` | unset: 3.0, and 10.0 on spectra with per-peak 1/K0 (20.0 before 2026-10-08; 3.0 on 1/K0 spectra until 0.15.1) | MS1 isotope integration tolerance, centred on the offset `ms1_calibrate` learns from the seed |
@@ -1763,7 +1806,7 @@ here for one index.
 | `retrace.q1_repick` (automatic for ZT Scan files, needs `extract.q1_fragments`) | `q1f_apex_moved_s`; moves the rank-0 apex to the 2D apex of the fragments that belong (section 12) | ZT Scan REP01, on top of the decision: +2.96% precursors, +2.92% human precursors at a matched FDP (four NN seeds); 60% of the accepted targets' apexes move, by one cycle; extract +40-75% |
 | `features.ms1_envelope` (removed in 0.15.0) | psms_extracted v7: 16 F64 cols `ms1e_*`; nine features (section 13) | ZT Scan REP01, four NN seeds: human precursors at a matched entrapment FDP +0.01%, precursors on the human library +0.05%, both inside the seed range; label-blind (decoy against low-target KS at most 0.005) |
 | `features.q1_precursor`, `features.q1_multiscale`, `features.q1_deconvolved` (automatic for ZT Scan files, need `extract.q1_fragments`) | psms_extracted v8: 8 `q1p_*`, 9 or 12 `q1m*`, 5 `q1d_*` F64 cols; as many features (section 14) | ZT Scan REP01, four NN seeds, the three on top of the recipe: +0.76% precursors, +1.38% human precursors at a matched entrapment FDP, beyond the seed spread on both libraries; each alone inside it except `q1_deconvolved`; in `configs/examples/ztscan.json`; one acquisition |
-| `extract.q1_traces` (automatic for ZT Scan files, off otherwise) | `chromatograms_q1.parquet`: the traces on Q1 cycles with `q1_class` (chromatograms v5/v6, section 15) | no table read by a later stage changes; reading elution on cycles instead of the steps measured -1.2% to -4.7%, so it is a separate table |
+| `extract.q1_traces` (opt-in since 2026-12-06; automatic for ZT Scan files before) | `chromatograms_q1.parquet`: the traces on Q1 cycles with `q1_class` (chromatograms v5/v6, section 15) | no table read by a later stage changes; reading elution on cycles instead of the steps measured -1.2% to -4.7%, so it is a separate table |
 | `features.q1_separable` (removed in 0.15.0) | psms_extracted v9: 10 `q1s_*` F64 and 5 list columns (section 15) | ZT Scan REP01, four NN seeds: +0.34% / -0.17% (entrapment at matched FDP / human library), inside the seed spread |
 | `extract.q1_deconvolved`, `search_seed.q1_deconvolved` (removed in 0.15.0) | none; only Q1-consistent peaks are counted (section 14) | ZT Scan REP01: -25.6% precursors (extract, learned 1.0-step tolerance), -8.4% at 2 steps, -2.5% (seed), -38% (both); keep off |
 | `rescore.shadow_q1` (automatic for ZT Scan files, needs `extract.q1_fragments`) | none; the shadow test co-isolates by m/z and counts shared fragments by their Q1 centre (docs/11) | ZT Scan REP01: no count change (inside the seed range), fewer entrapment precursors at 1%; with the other three keys +3.02% precursors, +3.17% at a matched FDP, measured FDP at 1% 1.22% against 1.39%, +2.3% in a three-run experiment |

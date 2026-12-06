@@ -373,6 +373,7 @@ stages; `compete` writes the two `OUTCOMPETED_*` codes to its own audit table. `
 | `PeakNotSelected` / `PEAK_NOT_SELECTED` | peak/peptide ranking (E) |
 | `OutcompetedByTarget` / `OUTCOMPETED_BY_TARGET` | competition (G) |
 | `OutcompetedByDecoy` / `OUTCOMPETED_BY_DECOY` | competition (G) |
+| `PrefilteredBeforeRescore` / `PREFILTERED_BEFORE_RESCORE` | rescore, before the classifier: removed by the prefilter (`rescore.prefilter_keep_decoys`), so no row of the scored table and no q-value |
 | `FailedPrecursorFdr` / `FAILED_PRECURSOR_FDR` | FDR + reporting (H) |
 | `FailedPeptideFdr` / `FAILED_PEPTIDE_FDR` | FDR + reporting (H) |
 | `RemovedDuringReporting` / `REMOVED_DURING_REPORTING` | FDR + reporting (H) |
@@ -835,8 +836,8 @@ because no stage read them.
 
 Options for `mumdia run-experiment` only. `parallel_runs` (default `"auto"` since
 2026-09-27, previously 1) is how many per-run search chains execute concurrently; 1 is
-the historical strictly sequential behavior. Without a memory reading (any platform but
-Linux) `"auto"` runs one chain at a time (`sched::resolve_for_host`). Runs are independent so raising it scales nearly linearly in
+the historical strictly sequential behavior. Without a memory reading (macOS)
+`"auto"` runs one chain at a time (`sched::resolve_for_host`). Runs are independent so raising it scales nearly linearly in
 wall time, but each concurrent run holds its own extraction working set, so the
 practical ceiling is memory rather than cores. Results are unaffected: chunks are
 processed in index order and completion order never reaches the output.
@@ -853,8 +854,11 @@ lowered to the headroom of the process's memory cgroup (v2 `memory.max`, v1
 `/proc/meminfo` shows the host's memory inside a container or a batch job. `VmHWM` does
 not include child processes, so chains that each run their own DeepLC adaptation
 (`rt_library_scope = per_run`) run one at a time under `"auto"`, with a warning; an
-explicit number runs them concurrently. Elsewhere there is no memory reading and the
-sizing uses threads only. The reset makes a lifetime peak read from resource usage
+explicit number runs them concurrently. On Windows the same three figures come from the
+system's own tool (`sched::host_memory_reading`: the process's peak and current working
+set and the free physical memory); the peak cannot be reset there, so it includes what ran
+before the measured step and errs towards fewer chains. On macOS there is no memory reading
+and `"auto"` runs one chain at a time. The reset makes a lifetime peak read from resource usage
 (`/usr/bin/time -v`) cover only the time since the last measured step, so an `"auto"`
 experiment's memory is measured with a sampling profiler such as `bench/mem_profile.py`.
 It is opt-in because a stage in a narrower pool can lay out intermediate files

@@ -307,22 +307,41 @@ pub(crate) fn read_ms2_rows(ms2: &str, rows: &[u32]) -> Result<Vec<Vec<Peak>>> {
 /// The m/z are widened from f32 once, which is exact, so the window bounds, the walk and the
 /// distance are computed on the doubles a widened-at-load peak carried.
 pub fn nearest_peak(peaks: &[Peak], target: f64, tol_ppm: f64) -> Option<usize> {
-    nearest_by(peaks, |pk| pk.mz, target, tol_ppm)
+    nearest_by(peaks, |pk| pk.mz, target, tol_ppm, |_| true)
+}
+
+/// [`nearest_peak`] among the peaks `keep` admits (by peak index): a nearer peak it refuses
+/// does not hide a farther one inside the tolerance. With `keep` always true it is
+/// [`nearest_peak`].
+pub fn nearest_peak_where(
+    peaks: &[Peak],
+    target: f64,
+    tol_ppm: f64,
+    keep: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    nearest_by(peaks, |pk| pk.mz, target, tol_ppm, keep)
 }
 
 /// [`nearest_peak`] on a bare m/z list (ascending), as an artifact's list column holds it.
 pub fn nearest_mz(mz: &[f32], target: f64, tol_ppm: f64) -> Option<usize> {
-    nearest_by(mz, |&m| m, target, tol_ppm)
+    nearest_by(mz, |&m| m, target, tol_ppm, |_| true)
 }
 
-/// The rule of [`nearest_peak`] on any slice ascending in the m/z `mz` reads.
-fn nearest_by<T>(xs: &[T], mz: impl Fn(&T) -> f32, target: f64, tol_ppm: f64) -> Option<usize> {
+/// The rule of [`nearest_peak`] on any slice ascending in the m/z `mz` reads, over the
+/// indices `keep` admits.
+fn nearest_by<T>(
+    xs: &[T],
+    mz: impl Fn(&T) -> f32,
+    target: f64,
+    tol_ppm: f64,
+    keep: impl Fn(usize) -> bool,
+) -> Option<usize> {
     let (lo, hi) = mumdia_core::constants::ppm_bounds(target, tol_ppm);
     let mut j = xs.partition_point(|x| (mz(x) as f64) < lo);
     let (mut best_d, mut best) = (f64::MAX, None);
     while j < xs.len() && (mz(&xs[j]) as f64) <= hi {
         let d = (mz(&xs[j]) as f64 - target).abs();
-        if d < best_d {
+        if d < best_d && keep(j) {
             best_d = d;
             best = Some(j);
         }
@@ -496,6 +515,36 @@ mod tests {
         assert_eq!(ms1_peak_near(&s, 700.0, 10.0, None), None);
         let flat = Ms1Scan { im: None, ..s };
         assert_eq!(ms1_peak_near(&flat, 500.0005, 10.0, None), None);
+    }
+
+    /// The 1/K0 gate's apex read (`extract::apex_im_stats`): an interferent nearer in m/z but
+    /// outside the candidate's mobility window does not hide the fragment's own peak.
+    #[test]
+    fn a_refused_nearer_peak_does_not_hide_an_admitted_one() {
+        let pk = |mz: f32| Peak { mz, intensity: 1.0 };
+        // Target 500.000: the interferent at +1 ppm, the fragment's own peak at -6 ppm.
+        let peaks = [pk(499.997), pk(500.0005), pk(500.02)];
+        let im = [0.92f32, 1.30, 0.92];
+        let in_window = |j: usize| (im[j] - 0.92).abs() <= 0.03;
+        assert_eq!(nearest_peak(&peaks, 500.0, 10.0), Some(1));
+        assert!(
+            !in_window(1),
+            "the nearest peak is in another mobility band"
+        );
+        assert_eq!(
+            nearest_peak_where(&peaks, 500.0, 10.0, in_window),
+            Some(0),
+            "the in-window peak inside the tolerance is taken"
+        );
+        // Nothing admitted inside the tolerance: none, never a peak outside it.
+        assert_eq!(nearest_peak_where(&peaks, 500.0, 2.0, in_window), None);
+        // Without a refusal it is the plain nearest-peak rule, ties to the lower m/z included.
+        assert_eq!(nearest_peak_where(&peaks, 500.0, 10.0, |_| true), Some(1));
+        let tie = [pk(499.999), pk(500.001)];
+        assert_eq!(
+            nearest_peak_where(&tie, 500.0, 10.0, |_| true),
+            nearest_peak(&tie, 500.0, 10.0)
+        );
     }
     use mumdia_io::table::{write_table, Col};
 

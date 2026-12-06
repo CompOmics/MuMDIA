@@ -22,7 +22,6 @@
 //! engine where the result is through `MUMDIA_THERMO_PARSER`
 //! (`components::stamp_env`).
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -401,7 +400,9 @@ impl Installer {
             let pct = s.percent;
             fresh.log_seq = s.log_seq;
             *s = fresh;
-            if keep != "idle" {
+            // An empty status is the state before the first refresh, not an outcome:
+            // carried over, the first answer said neither `idle` nor anything else.
+            if keep != "idle" && !keep.is_empty() {
                 s.install_status = keep;
                 s.log = log;
                 s.step = step;
@@ -489,34 +490,16 @@ fn probe(exe: &std::path::Path) -> (bool, Option<String>) {
     // `preflight`. A self-contained .NET build that stalls on a missing runtime, an
     // antivirus scan or a cold network share froze the window with no recovery. The
     // sibling probe was bounded and this one was not.
-    let out = match crate::engine::command(exe)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(mut child) => {
-            let started = std::time::Instant::now();
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) => {}
-                }
-                if started.elapsed() >= PROBE_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return (false, None);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            match child.wait_with_output() {
-                Ok(o) => o,
-                Err(_) => return (false, None),
-            }
-        }
-        Err(_) => return (false, None),
+    //
+    // Both streams are drained while it runs (`childio::output_within`). This used to
+    // poll for the exit and read afterwards, which stalls a converter that writes more
+    // than the pipe holds: it blocks writing and is killed at the timeout as one that
+    // does not run. The pinned release writes 4.6 kB of usage text, which the pipe held,
+    // so this had not happened yet; a longer usage text would have been enough.
+    let Some(text) = crate::childio::output_within(&mut crate::engine::command(exe), PROBE_TIMEOUT)
+    else {
+        return (false, None);
     };
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
     let version = text
         .lines()
         .map(str::trim)
@@ -531,7 +514,7 @@ fn probe(exe: &std::path::Path) -> (bool, Option<String>) {
 /// Download and unpack the converter.
 ///
 /// In the machine scope (`crate::scope`), from a process that cannot write to the program
-/// folder, through an elevated copy of this application ([`install_as_administrator`]).
+/// folder, through an elevated copy of this application (`install_as_administrator`).
 pub fn install(installer: Arc<Installer>) -> Result<(), String> {
     let Some(a) = asset() else {
         return Err(
@@ -563,15 +546,12 @@ pub fn install(installer: Arc<Installer>) -> Result<(), String> {
             s.step = "unpacking".into();
         }
         let target = crate::components::thermo_dir();
-        // A previous partial unpack would otherwise leave a mixture of two
-        // releases' assemblies in one directory, which is the kind of failure that
-        // presents as a mysterious runtime error rather than a missing file.
-        let _ = std::fs::remove_dir_all(&target);
-        if let Err(e) = unzip(&archive, &target) {
+        let unpacked = replace_with_unpacked(&archive, &target);
+        let _ = std::fs::remove_file(&archive);
+        if let Err(e) = unpacked {
             installer.fail(e);
             return;
         }
-        let _ = std::fs::remove_file(&archive);
 
         let Some(exe) = crate::components::thermo_parser() else {
             installer.fail(format!(
@@ -672,7 +652,10 @@ fn download(installer: &Arc<Installer>, a: &Asset, dest: &std::path::Path) -> Re
     use sha2::{Digest, Sha256};
 
     installer.log(format!("== downloading {}", a.url));
-    let resp = ureq::get(a.url)
+    // Bounded in time: without it a connection that stalls left the installation
+    // "installing" for ever, with no way to start another.
+    let resp = crate::vcruntime::agent()
+        .get(a.url)
         .call()
         .map_err(|e| format!("the download failed: {e}"))?;
     let mut reader = resp.into_body().into_reader();
@@ -712,12 +695,74 @@ fn download(installer: &Arc<Installer>, a: &Asset, dest: &std::path::Path) -> Re
     Ok(())
 }
 
+/// Unpack `archive` and put the result where `target` is, keeping what `target` held
+/// until the new copy is whole.
+///
+/// The installed converter used to be deleted before the archive was unpacked, so an
+/// unpack that failed half-way (a full disk, a file an antivirus held) left the user with
+/// no converter where a working one had been. The archive is unpacked into a folder beside
+/// `target` instead, and only a complete converter takes its place; when it cannot be
+/// moved there, the installed one is put back. `target` is replaced whole either way, so
+/// two releases' assemblies never end up mixed in one folder.
+fn replace_with_unpacked(
+    archive: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    let beside = |suffix: &str| {
+        let mut name = target.file_name().unwrap_or_default().to_os_string();
+        name.push(suffix);
+        target.with_file_name(name)
+    };
+    let (staging, old) = (beside(".new"), beside(".old"));
+    // Left by an installation that was interrupted. One that stopped between the two
+    // renames below left the working converter under `.old` and nothing in its place:
+    // that one is put back, not deleted.
+    if !target.exists() && old.exists() {
+        let _ = std::fs::rename(&old, target);
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_dir_all(&old);
+
+    let whole = unzip(archive, &staging).and_then(|()| {
+        crate::components::thermo_parser_in(&staging)
+            .map(|_| ())
+            .ok_or_else(|| {
+                "the archive unpacked but holds no ThermoRawFileParser executable".to_string()
+            })
+    });
+    if let Err(e) = whole {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    let had = target.exists();
+    let swapped = if had {
+        std::fs::rename(target, &old)
+    } else {
+        Ok(())
+    }
+    .and_then(|()| std::fs::rename(&staging, target));
+    if let Err(e) = swapped {
+        if had && !target.exists() {
+            let _ = std::fs::rename(&old, target);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!(
+            "the new converter was unpacked but could not replace {}: {e}. Close whatever is \
+             using the converter and try again.",
+            target.display()
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
 /// Unpack a zip into `target`.
 ///
 /// Entry names are validated rather than trusted. A zip is an untrusted input even
 /// from a trusted publisher, and an entry named `../../x` would otherwise write
 /// outside the target directory.
-fn unzip(archive: &std::path::Path, target: &PathBuf) -> Result<(), String> {
+fn unzip(archive: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
     let file = std::fs::File::open(archive)
         .map_err(|e| format!("cannot read {}: {e}", archive.display()))?;
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file))
@@ -1097,5 +1142,105 @@ mod tests {
         );
         assert_eq!(std::fs::read(target.join("lib/dep.dll")).unwrap(), b"dep");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A zip of `files` (name, content) at `path`.
+    fn zip_of(path: &std::path::Path, files: &[(&str, &[u8])]) {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let opts: zip::write::FileOptions<'_, '_, ()> =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, body) in files {
+            w.start_file(*name, opts).unwrap();
+            std::io::Write::write_all(&mut w, body).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn an_unpack_that_fails_keeps_the_installed_converter() {
+        let dir = std::env::temp_dir().join(format!("mumdia-thermo-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("ThermoRawFileParser");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("ThermoRawFileParser.exe"), b"installed").unwrap();
+        std::fs::write(target.join("old-only.dll"), b"old").unwrap();
+        let installed = || std::fs::read(target.join("ThermoRawFileParser.exe")).unwrap();
+        let leftovers = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".new") || n.ends_with(".old"))
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Not a zip at all, as a download cut short would be.
+        let broken = dir.join("broken.zip");
+        std::fs::write(&broken, b"PK not a zip").unwrap();
+        assert!(replace_with_unpacked(&broken, &target).is_err());
+        assert_eq!(installed(), b"installed");
+        assert!(leftovers().is_empty(), "{:?}", leftovers());
+
+        // A zip that unpacks but holds no converter.
+        let empty = dir.join("empty.zip");
+        zip_of(&empty, &[("README.txt", b"nothing to run")]);
+        let err = replace_with_unpacked(&empty, &target).unwrap_err();
+        assert!(err.contains("no ThermoRawFileParser"), "{err}");
+        assert_eq!(installed(), b"installed");
+        assert!(target.join("old-only.dll").is_file());
+        assert!(leftovers().is_empty(), "{:?}", leftovers());
+
+        // A whole one replaces the folder, and nothing of the old release stays in it.
+        let good = dir.join("good.zip");
+        zip_of(
+            &good,
+            &[("ThermoRawFileParser.exe", b"new"), ("lib/dep.dll", b"dep")],
+        );
+        // A staging folder an interrupted installation left is not in the way.
+        std::fs::create_dir_all(dir.join("ThermoRawFileParser.new/half")).unwrap();
+        replace_with_unpacked(&good, &target).unwrap();
+        assert_eq!(installed(), b"new");
+        assert_eq!(std::fs::read(target.join("lib/dep.dll")).unwrap(), b"dep");
+        assert!(!target.join("old-only.dll").exists());
+        assert!(!target.join("half").exists());
+        assert!(leftovers().is_empty(), "{:?}", leftovers());
+
+        // An installation interrupted between its two renames left the converter under
+        // `.old`: the next one puts it back before it does anything else.
+        std::fs::rename(&target, dir.join("ThermoRawFileParser.old")).unwrap();
+        assert!(replace_with_unpacked(&broken, &target).is_err());
+        assert_eq!(installed(), b"new");
+        assert!(leftovers().is_empty(), "{:?}", leftovers());
+
+        // And a first installation, with nothing there yet.
+        let fresh = dir.join("first").join("ThermoRawFileParser");
+        std::fs::create_dir_all(fresh.parent().unwrap()).unwrap();
+        replace_with_unpacked(&good, &fresh).unwrap();
+        assert!(fresh.join("ThermoRawFileParser.exe").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_status_is_idle_and_an_outcome_survives_a_refresh() {
+        let inst = Installer::default();
+        // Before any installation the state is empty, which is not an outcome to keep.
+        assert_eq!(inst.refresh().install_status, "idle");
+        inst.fail("no network".into());
+        let s = inst.refresh();
+        assert_eq!(s.install_status, "failed");
+        assert_eq!(s.error.as_deref(), Some("no network"));
+        inst.forget();
+        assert_eq!(inst.refresh().install_status, "idle");
+    }
+
+    #[test]
+    fn the_download_is_bounded_in_time_at_every_step() {
+        // The client `download` uses: a connection, a response or a body that stalls ends
+        // in an error. Without the bounds the installation stayed "installing" for ever.
+        let agent = crate::vcruntime::agent();
+        let t = agent.config().timeouts();
+        assert!(t.connect.is_some() && t.recv_response.is_some() && t.recv_body.is_some());
     }
 }

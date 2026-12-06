@@ -11,7 +11,8 @@
     "count_fragments_once": true
   },
   "rt_im_train": {
-    "rt_window_multiplier": 1.0
+    "rt_window_multiplier": 1.0,
+    "anchor_x_filter": true
   },
   "extract": {
     "apex_rt_prior_s": 120.0,
@@ -40,7 +41,8 @@
   "rescore": {
     "classifier": "nn_torch",
     "python": "auto",
-    "strict": true
+    "strict": true,
+    "shadow_im_tolerance": 0.03
   },
   "mbr": {
     "strategy": "second_pass"

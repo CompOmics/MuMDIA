@@ -85,24 +85,30 @@ pub fn load_schema() -> Result<Schema, String> {
 /// Turn `{"extract.gate_min_score": 0.3}` into the nested JSON the engine reads.
 ///
 /// Only the paths present are written, so the result is the override set and
-/// nothing else.
-pub fn nest(flat: &BTreeMap<String, serde_json::Value>) -> serde_json::Value {
+/// nothing else. The keys come from the interface, so two that cannot both hold (`"a"`
+/// set to a value and `"a.b"` under it) are an error and never a panic.
+pub fn nest(flat: &BTreeMap<String, serde_json::Value>) -> Result<serde_json::Value, String> {
     let mut root = serde_json::Map::new();
     for (path, value) in flat {
+        let conflict = || {
+            format!(
+                "the setting {path} is given both as a value and as a section of values; \
+                 it can only be one of them"
+            )
+        };
+        let mut parts: Vec<&str> = path.split('.').collect();
+        let Some(last) = parts.pop() else { continue };
         let mut cursor = &mut root;
-        let parts: Vec<&str> = path.split('.').collect();
-        for part in &parts[..parts.len().saturating_sub(1)] {
+        for part in parts {
             cursor = cursor
-                .entry((*part).to_string())
+                .entry(part.to_string())
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
                 .as_object_mut()
-                .expect("intermediate config nodes are always objects");
+                .ok_or_else(conflict)?;
         }
-        if let Some(last) = parts.last() {
-            cursor.insert((*last).to_string(), value.clone());
-        }
+        cursor.insert(last.to_string(), value.clone());
     }
-    serde_json::Value::Object(root)
+    Ok(serde_json::Value::Object(root))
 }
 
 /// Where a configuration built in the interface is written.
@@ -202,17 +208,12 @@ pub fn save(name: &str, flat: BTreeMap<String, serde_json::Value>) -> Result<Str
     derive(name, None, flat)
 }
 
-/// Write `base` (a preset file, or nothing) with `flat` merged on top, and hand back
-/// the path. This is how the Search screen's digest fields reach the engine on the
-/// built-in library path: the run's configuration is the chosen preset plus the fields,
-/// written under `config_dir` as `<name>.json`.
-pub fn derive(
-    name: &str,
+/// `base` (a preset file, or nothing) with `flat` merged on top, as the text of a
+/// configuration file.
+fn document(
     base: Option<&str>,
-    flat: BTreeMap<String, serde_json::Value>,
+    flat: &BTreeMap<String, serde_json::Value>,
 ) -> Result<String, String> {
-    let dir = config_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let mut root = match base.filter(|b| !b.trim().is_empty()) {
         Some(b) => {
             let text = std::fs::read_to_string(b)
@@ -226,14 +227,74 @@ pub fn derive(
         }
         None => serde_json::Value::Object(serde_json::Map::new()),
     };
-    merge(&mut root, &nest(&flat));
+    merge(&mut root, &nest(flat)?);
     strip_not_offered(&mut root);
-    let path = dir.join(format!("{}.json", safe_name(name)));
     let text = serde_json::to_string_pretty(&root)
         .map_err(|e| format!("could not serialise the settings: {e}"))?;
-    std::fs::write(&path, text + "\n")
-        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(text + "\n")
+}
+
+/// Write `text` to a file of its own in the configuration folder: a name no other call
+/// uses, so two checks at once never read or remove each other's file.
+fn scratch(text: &str) -> Result<PathBuf, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join(format!(
+        ".scratch-{}-{}.json",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Whether `check` (the engine, [`validate`]) accepts `base` with `flat` merged on top,
+/// asked of a scratch file that is removed again. Nothing a search reads is touched.
+pub fn check_with(
+    base: Option<&str>,
+    flat: &BTreeMap<String, serde_json::Value>,
+    check: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let tmp = scratch(&document(base, flat)?)?;
+    let verdict = check(&tmp.display().to_string());
+    let _ = std::fs::remove_file(&tmp);
+    verdict
+}
+
+/// Write `base` (a preset file, or nothing) with `flat` merged on top as `<name>.json`
+/// under `config_dir` and hand back the path, but only once `check` accepts it. This is
+/// how the Search screen's digest fields reach the engine on the built-in library path:
+/// the run's configuration is the chosen preset plus the fields.
+///
+/// The text is checked in a scratch file and renamed into place afterwards, so a
+/// configuration the engine refuses never replaces the one a search, or a batch that reads
+/// it later, was going to use.
+pub fn derive_checked(
+    name: &str,
+    base: Option<&str>,
+    flat: BTreeMap<String, serde_json::Value>,
+    check: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    let tmp = scratch(&document(base, &flat)?)?;
+    let path = config_dir().join(format!("{}.json", safe_name(name)));
+    let placed = check(&tmp.display().to_string()).and_then(|()| {
+        std::fs::rename(&tmp, &path).map_err(|e| format!("could not write {}: {e}", path.display()))
+    });
+    if let Err(e) = placed {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(path.display().to_string())
+}
+
+/// [`derive_checked`] without a check: the file is written whatever the engine would say.
+pub fn derive(
+    name: &str,
+    base: Option<&str>,
+    flat: BTreeMap<String, serde_json::Value>,
+) -> Result<String, String> {
+    derive_checked(name, base, flat, &|_| Ok(()))
 }
 
 /// Remove the settings the application does not offer ([`NOT_OFFERED`]) from a nested
@@ -314,7 +375,8 @@ mod tests {
             ("extract.frag_tol_ppm", json!(20.0)),
             ("rescore.classifier", json!("nn_torch")),
             ("threads", json!(8)),
-        ]));
+        ]))
+        .unwrap();
         assert_eq!(v["extract"]["gate_min_score"], json!(0.3));
         assert_eq!(v["extract"]["frag_tol_ppm"], json!(20.0));
         assert_eq!(v["rescore"]["classifier"], json!("nn_torch"));
@@ -326,7 +388,7 @@ mod tests {
         // The whole point: a saved configuration is the difference from the
         // defaults, so a later release that improves a default still reaches a user
         // who saved settings today.
-        let v = nest(&flat(&[("extract.gate_min_score", json!(0.3))]));
+        let v = nest(&flat(&[("extract.gate_min_score", json!(0.3))])).unwrap();
         let obj = v.as_object().unwrap();
         assert_eq!(obj.len(), 1);
         assert_eq!(obj["extract"].as_object().unwrap().len(), 1);
@@ -335,7 +397,7 @@ mod tests {
     #[test]
     fn an_empty_override_set_is_an_empty_object() {
         // Which is a valid configuration meaning "every default", not an error.
-        assert_eq!(nest(&BTreeMap::new()), json!({}));
+        assert_eq!(nest(&BTreeMap::new()).unwrap(), json!({}));
     }
 
     #[test]
@@ -349,7 +411,7 @@ mod tests {
             ),
             ("threads", json!(8)),
         ]);
-        assert_eq!(flatten(&nest(&flat)), flat);
+        assert_eq!(flatten(&nest(&flat).unwrap()), flat);
         // An empty object is "no override", not a key.
         assert!(flatten(&json!({"extract": {}})).is_empty());
     }
@@ -368,7 +430,8 @@ mod tests {
                 ("peptidoforms.fixed_mods", json!([])),
                 ("peptidoforms.charge_max", json!(3)),
                 ("digest.missed_cleavages", json!(1)),
-            ])),
+            ]))
+            .unwrap(),
         );
         // Untouched preset keys survive; the list is replaced, not appended to.
         assert_eq!(base["predict_frag"]["predictor"], json!("ms2pip"));
@@ -467,6 +530,100 @@ mod tests {
         assert_eq!(v, json!({}), "an emptied section is removed");
         let _ = std::fs::remove_file(&out);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflicting_dotted_keys_are_an_error_not_a_panic() {
+        // `"a"` as a value and `"a.b"` under it cannot both hold, at any depth. The keys
+        // come from the interface; this used to be an `expect` in the backend process.
+        for pairs in [
+            vec![("a", json!(1)), ("a.b", json!(2))],
+            vec![("a", json!(null)), ("a.b", json!(2))],
+            vec![("a", json!([1, 2])), ("a.b.c", json!(2))],
+            vec![("a.b", json!("leaf")), ("a.b.c", json!(2))],
+        ] {
+            let err = nest(&flat(&pairs)).unwrap_err();
+            assert!(err.contains("section"), "{pairs:?}: {err}");
+            assert!(derive("derive-test-conflict", None, flat(&pairs)).is_err());
+            assert!(check_with(None, &flat(&pairs), &|_| Ok(())).is_err());
+        }
+        // A section given whole and one of its members given dotted is not a conflict:
+        // the member is set in the section, as before.
+        assert_eq!(
+            nest(&flat(&[("a", json!({"b": 1, "c": 3})), ("a.b", json!(2))])).unwrap(),
+            json!({"a": {"b": 2, "c": 3}})
+        );
+        // Odd keys nest without a panic too.
+        assert_eq!(
+            nest(&flat(&[("", json!(1)), ("a..b", json!(2))])).unwrap(),
+            json!({"": 1, "a": {"": {"b": 2}}})
+        );
+    }
+
+    #[test]
+    fn a_refused_configuration_never_replaces_the_one_in_use() {
+        let good = derive("derive-test-checked", None, flat(&[("threads", json!(4))])).unwrap();
+        let before = std::fs::read_to_string(&good).unwrap();
+        // The check reads the new text in a file of its own, and its refusal leaves the
+        // saved file as it was and no scratch file behind.
+        let seen = std::sync::Mutex::new(String::new());
+        let err = derive_checked(
+            "derive-test-checked",
+            None,
+            flat(&[("threads", json!(-1))]),
+            &|p| {
+                assert_ne!(p, good);
+                *seen.lock().unwrap() = p.to_string();
+                assert!(std::fs::read_to_string(p).unwrap().contains("-1"));
+                Err("refused".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "refused");
+        assert_eq!(std::fs::read_to_string(&good).unwrap(), before);
+        let scratch = seen.lock().unwrap().clone();
+        assert!(!scratch.is_empty() && !std::path::Path::new(&scratch).exists());
+        // Accepted: the new text is the file, under the same name.
+        let again = derive_checked(
+            "derive-test-checked",
+            None,
+            flat(&[("threads", json!(8))]),
+            &|_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(again, good);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&good).unwrap())
+                .unwrap(),
+            json!({"threads": 8})
+        );
+        let _ = std::fs::remove_file(&good);
+    }
+
+    #[test]
+    fn two_checks_at_once_use_files_of_their_own() {
+        let names = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    check_with(None, &flat(&[("threads", json!(2))]), &|p| {
+                        names.lock().unwrap().push(p.to_string());
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        assert!(
+                            std::path::Path::new(p).is_file(),
+                            "{p} was removed under its check"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let mut names = names.into_inner().unwrap();
+        assert!(names.iter().all(|p| !std::path::Path::new(p).exists()));
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 4, "{names:?}");
     }
 
     #[test]

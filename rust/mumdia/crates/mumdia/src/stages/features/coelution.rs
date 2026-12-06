@@ -18,7 +18,10 @@
 use std::borrow::Cow;
 
 use super::{best_xcorr_normed, xcorr_norm, Evidence};
-use crate::stats::{loo_ref_corr, pearson_pairs, pearson_vs, Centered, LooRef};
+use crate::stats::{
+    argmax, cmp_desc_nan_last_f64, fin, loo_ref_corr, pearson_pairs, pearson_vs, std_pop, Centered,
+    LooRef,
+};
 
 pub const NAMES: &[&str] = &[
     "frag_ref_corr_mean",
@@ -79,7 +82,8 @@ pub fn values(e: &Evidence) -> Vec<f64> {
 
     // --- per-fragment ref correlation over the peak window ---
     // `r` centred once for every fragment (`pearson_vs` is `pearson` bit for bit).
-    let r_c = Centered::new(r);
+    // Centred on first use: with the shared statistics the fallbacks below seldom run.
+    let r_c = std::cell::LazyCell::new(|| Centered::new(r));
     let rc: Vec<f64> = match stats {
         Some(s) => s.ref_corr().to_vec(),
         None if has_traces => (0..k).map(|i| pearson_vs(&traces[i], r, &r_c)).collect(),
@@ -452,15 +456,6 @@ pub fn values(e: &Evidence) -> Vec<f64> {
 
 // --- private helpers ---
 
-#[inline]
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
-
 fn mean_all(v: &[f64]) -> f64 {
     if v.is_empty() {
         0.0
@@ -480,20 +475,6 @@ fn mean_at(v: &[f64], idx: &[usize]) -> f64 {
     }
     if n > 0.0 {
         s / n
-    } else {
-        0.0
-    }
-}
-
-fn std_pop(v: &[f64]) -> f64 {
-    let n = v.len();
-    if n < 2 {
-        return 0.0;
-    }
-    let m = v.iter().sum::<f64>() / n as f64;
-    let var = v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n as f64;
-    if var > 0.0 {
-        var.sqrt()
     } else {
         0.0
     }
@@ -519,18 +500,6 @@ fn iqr(v: &[f64]) -> f64 {
     q75 - super::quantile_select(&mut s, 0.25)
 }
 
-fn argmax(v: &[f64]) -> usize {
-    let mut best = 0usize;
-    let mut bv = f64::NEG_INFINITY;
-    for (i, &x) in v.iter().enumerate() {
-        if x > bv {
-            bv = x;
-            best = i;
-        }
-    }
-    best
-}
-
 fn accumulate(dst: &mut [f64], src: &[f64]) {
     let n = dst.len().min(src.len());
     for i in 0..n {
@@ -541,7 +510,7 @@ fn accumulate(dst: &mut [f64], src: &[f64]) {
 /// Indices of `v` sorted by value descending (stable on ties by index).
 fn sort_idx_desc(v: &[f64]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..v.len()).collect();
-    idx.sort_by(|&a, &b| v[b].total_cmp(&v[a]).then(a.cmp(&b)));
+    idx.sort_by(|&a, &b| cmp_desc_nan_last_f64(v[a], v[b]).then(a.cmp(&b)));
     idx
 }
 

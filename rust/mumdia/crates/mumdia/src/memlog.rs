@@ -57,8 +57,14 @@ pub fn report(what: &str, parts: &[(&str, usize)]) {
 /// `/proc/meminfo` (and the cgroup limits, `sched::cgroup_memory_limit`) on Linux and asks the platform's own
 /// tool elsewhere: `sysctl -n hw.memsize` on macOS, Windows PowerShell's
 /// `Win32_ComputerSystem.TotalPhysicalMemory` on Windows, as `storage::free_space` asks for
-/// free space. A tool that is missing or refuses gives `None`.
+/// free space. A tool that is missing or refuses gives `None`. Read once per process: the
+/// answer does not change, and the Windows query starts a PowerShell.
 pub fn total_memory() -> Option<u64> {
+    static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(read_total_memory)
+}
+
+fn read_total_memory() -> Option<u64> {
     if cfg!(target_os = "linux") {
         let total = std::fs::read_to_string("/proc/meminfo")
             .ok()

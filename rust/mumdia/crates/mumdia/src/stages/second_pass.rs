@@ -3,8 +3,8 @@
 //!
 //! The pooled first pass accepts precursors experiment-wide. Each one that it accepts
 //! (`precursor_q <= mbr.q_anchor`, target) enters the empirical library with the library decoy
-//! paired to it (by rank within `base_peptide_id` and `charge`, `plan_rows`), and both get
-//! the precursor's cross-run consensus retention time:
+//! paired to it (within `base_peptide_id`, `charge` and modification composition,
+//! `plan_rows`), and both get the precursor's cross-run consensus retention time:
 //!
 //! 1. every run's confident apexes (`run_psm_q <= q`, target) are mapped onto one reference
 //!    run, the run with the most of them, by a monotone binned-median curve over the
@@ -40,6 +40,7 @@ use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 use mumdia_io::table::{write_table, Col, TableFile};
+use rayon::prelude::*;
 use serde::Serialize;
 use tracing::{info, warn};
 
@@ -51,6 +52,9 @@ pub const MIN_SHARED: usize = 200;
 /// Bins of the binned-median alignment curve.
 pub const ALIGN_BINS: usize = 80;
 const BATCH_ROWS: usize = 1 << 16;
+/// The precursor m/z difference above which a target and its paired decoy are reported as
+/// not being permutations of one another.
+const PAIR_MZ_TOL: f64 = 1e-3;
 
 pub struct BuildParams<'a> {
     /// The first pass's pooled scored table (`candidate_id`, `source`, `label`, `run_psm_q`,
@@ -451,7 +455,7 @@ pub(crate) fn consensus_im(obs: &[(u32, u32, f64)], reference: u32) -> ImConsens
     }
 }
 
-fn f64_col(b: &RecordBatch, name: &str, path: &str) -> Result<Float64Array> {
+pub(crate) fn f64_col(b: &RecordBatch, name: &str, path: &str) -> Result<Float64Array> {
     let ix = b
         .schema()
         .index_of(name)
@@ -463,7 +467,7 @@ fn f64_col(b: &RecordBatch, name: &str, path: &str) -> Result<Float64Array> {
         .clone())
 }
 
-fn u32_col(b: &RecordBatch, name: &str, path: &str) -> Result<UInt32Array> {
+pub(crate) fn u32_col(b: &RecordBatch, name: &str, path: &str) -> Result<UInt32Array> {
     let ix = b
         .schema()
         .index_of(name)
@@ -487,16 +491,20 @@ fn i64_col(b: &RecordBatch, name: &str, path: &str) -> Result<Int64Array> {
         .clone())
 }
 
-fn label_col(b: &RecordBatch, path: &str) -> Result<StringArray> {
+pub(crate) fn str_col(b: &RecordBatch, name: &str, path: &str) -> Result<StringArray> {
     let ix = b
         .schema()
-        .index_of("label")
-        .map_err(|_| anyhow!("{path} has no label column"))?;
+        .index_of(name)
+        .map_err(|_| anyhow!("{path} has no {name} column"))?;
     let a: ArrayRef = cast(b.column(ix), &DataType::Utf8)?;
     Ok(a.as_any()
         .downcast_ref::<StringArray>()
         .expect("cast to utf8")
         .clone())
+}
+
+fn label_col(b: &RecordBatch, path: &str) -> Result<StringArray> {
+    str_col(b, "label", path)
 }
 
 /// A first-pass observation: the row's `run_psm_q` (or `precursor_q` for a winner), its
@@ -627,105 +635,257 @@ fn apex_im_of(
     for (&c, w) in &scan.winner {
         wanted.entry(w.source).or_default().insert((c, w.rank));
     }
-    let mut out: BTreeMap<(u32, u32), f64> = BTreeMap::new();
-    for (s, keys) in wanted {
-        let Some(path) = psms_extracted.get(s as usize) else {
-            continue;
-        };
-        if !std::path::Path::new(path).exists()
-            || !mumdia_io::table::column_names(path)?
-                .iter()
-                .any(|c| c == "ms1_apex_im")
-        {
-            continue;
-        }
-        let im = crate::stages::extract::apex_im_where(path, |c, r| keys.contains(&(c, r)))?;
-        for ((c, r), v) in im {
-            if v.is_finite() && keys.contains(&(c, r)) {
-                out.insert((s, c), v);
+    // One table per source, read concurrently and merged in source order: the keys of two
+    // sources are disjoint, so the map is the serial loop's.
+    let wanted: Vec<(u32, BTreeSet<(u32, i32)>)> = wanted.into_iter().collect();
+    // The apex 1/K0 of one source's wanted keys, as `((source, candidate_id), 1/K0)`.
+    type SourceIm = Vec<((u32, u32), f64)>;
+    let parts: Vec<Result<SourceIm>> = wanted
+        .par_iter()
+        .map(|(s, keys)| {
+            let Some(path) = psms_extracted.get(*s as usize) else {
+                return Ok(Vec::new());
+            };
+            if !std::path::Path::new(path).exists()
+                || !mumdia_io::table::column_names(path)?
+                    .iter()
+                    .any(|c| c == "ms1_apex_im")
+            {
+                return Ok(Vec::new());
             }
-        }
+            let im = crate::stages::extract::apex_im_where(path, |c, r| keys.contains(&(c, r)))?;
+            Ok(im
+                .into_iter()
+                .filter(|((c, r), v)| v.is_finite() && keys.contains(&(*c, *r)))
+                .map(|((c, _), v)| ((*s, c), v))
+                .collect())
+        })
+        .collect();
+    let mut out: BTreeMap<(u32, u32), f64> = BTreeMap::new();
+    for part in parts {
+        out.extend(part?);
     }
     Ok(out)
 }
 
+/// One library row of a `(base_peptide_id, charge)` group, as the pairing reads it.
+struct Member {
+    /// The modification composition (`localise::hypotheses::composition_key`: the sorted
+    /// mass deltas); `None` for a peptidoform that does not parse.
+    composition: Option<Vec<i64>>,
+    peptidoform_id: u32,
+    candidate_id: u32,
+    precursor_mz: f64,
+}
+
+/// For each of `targets` the index of its decoy in `decoys`; both are sorted by
+/// `(composition, peptidoform_id, candidate_id)`. A target is paired inside its modification
+/// composition only: first with the decoy that shares its `peptidoform_id`, then, among the
+/// rows that are left, by rank.
+fn pair_members(targets: &[Member], decoys: &[Member]) -> Vec<Option<usize>> {
+    let mut used = vec![false; decoys.len()];
+    let mut pair: Vec<Option<usize>> = vec![None; targets.len()];
+    for (ti, t) in targets.iter().enumerate() {
+        let key = (&t.composition, t.peptidoform_id);
+        let from = decoys.partition_point(|d| (&d.composition, d.peptidoform_id) < key);
+        let shared = (from..decoys.len())
+            .take_while(|&k| (&decoys[k].composition, decoys[k].peptidoform_id) == key)
+            .find(|&k| !used[k]);
+        if let Some(k) = shared {
+            used[k] = true;
+            pair[ti] = Some(k);
+        }
+    }
+    // Both lists ascend in composition, so one cursor over the decoys serves every target.
+    let mut next = 0usize;
+    for (ti, t) in targets.iter().enumerate() {
+        if pair[ti].is_some() {
+            continue;
+        }
+        while next < decoys.len() && (used[next] || decoys[next].composition < t.composition) {
+            next += 1;
+        }
+        if next < decoys.len() && decoys[next].composition == t.composition {
+            used[next] = true;
+            pair[ti] = Some(next);
+            next += 1;
+        }
+    }
+    pair
+}
+
+/// `t` cut at row-group boundaries into contiguous spans for a parallel scan, in file order
+/// (the whole table as one span when it has a single row group).
+fn scan_spans(t: TableFile) -> Result<Vec<TableFile>> {
+    let groups: Vec<usize> = t
+        .row_group_stats("candidate_id")
+        .map(|s| s.iter().map(|g| g.rows).collect())
+        .unwrap_or_default();
+    if groups.len() < 2 || groups.iter().sum::<usize>() != t.nrows {
+        return Ok(vec![t]);
+    }
+    // A few spans per thread, so one dense stretch of the library does not hold a thread
+    // while the others idle.
+    let per = groups
+        .len()
+        .div_ceil(rayon::current_num_threads().max(1) * 4);
+    let mut first = 0usize;
+    groups
+        .chunks(per)
+        .map(|c| {
+            let rows: usize = c.iter().sum();
+            let span = t.span(first, rows);
+            first += rows;
+            span
+        })
+        .collect()
+}
 /// The rows the second pass keeps: every entry and the decoy paired with it, each mapped to
 /// its entry (the original candidate id of the target), and the number of entries that have
 /// no decoy.
 ///
-/// The pairing is by rank within `(base_peptide_id, charge)`: the i-th target and the i-th
-/// decoy, each ordered by `(peptidoform_id, candidate_id)`. The native digest gives a decoy
-/// its own `peptidoform_id` and shares the `base_peptide_id`, with the modforms of the target
-/// and of the decoy enumerated in the same order; the imported-library decoy builders copy the
-/// target row, sharing both ids, and the rank then pairs the rows that share a
-/// `peptidoform_id`. Measured on four imported libraries (2M targets each): every target
-/// paired, every pair the shared-id pair, and every pair at the same precursor m/z.
-fn plan_rows<T>(
+/// The pairing is within `(base_peptide_id, charge)` and, inside it, within one modification
+/// composition (the sorted mass deltas of the peptidoform), so a pair always shares its
+/// precursor m/z, isolation window and modification class. Inside a composition a target
+/// takes the decoy that shares its `peptidoform_id`, which is how the imported-library decoy
+/// builders pair (they copy the target row, sharing both ids); the native digest gives a
+/// decoy its own `peptidoform_id`, and its rows pair by rank, each side ordered by
+/// `(peptidoform_id, candidate_id)`: positional isomers of one composition.
+///
+/// Rank over the whole group, the rule before, assumed that a target's and its decoy's
+/// modforms are enumerated in the same order. They are not once two modifications are
+/// variable: the decoy is the reversed sequence, so its candidate sites come in the other
+/// order. For `MSPEPTIDEK` with Oxidation (M) and Phospho (S) the target's forms are
+/// unmodified, oxidised, phosphorylated and the decoy `EDITPEPSMK`'s unmodified,
+/// phosphorylated, oxidised, and rank paired the phosphorylated target with the oxidised
+/// decoy, 64 Da away. With one variable modification, and on an imported library, both rules
+/// give the same pairs.
+fn plan_rows<T: Sync>(
     lib_precursors: &str,
     entries: &BTreeMap<u32, T>,
 ) -> Result<(BTreeMap<u32, u32>, u64)> {
-    let t = TableFile::open(lib_precursors)?;
+    // Both scans run over row-group spans in parallel and are merged in file order. The
+    // first builds a set and the second per-group lists that are sorted below, so neither
+    // result depends on the cut.
+    let spans = scan_spans(TableFile::open(lib_precursors)?)?;
     let cols = ["candidate_id", "base_peptide_id", "charge"];
-    let mut groups: HashMap<(u32, i64), ()> = HashMap::with_capacity(entries.len());
-    for b in t.batches(Some(&cols), BATCH_ROWS)? {
-        let b = b?;
-        let cid = u32_col(&b, "candidate_id", lib_precursors)?;
-        let base = u32_col(&b, "base_peptide_id", lib_precursors)?;
-        let ch = i64_col(&b, "charge", lib_precursors)?;
-        for i in 0..b.num_rows() {
-            if entries.contains_key(&cid.value(i)) {
-                groups.insert((base.value(i), ch.value(i)), ());
+    let found: Vec<Result<Vec<(u32, i64)>>> = spans
+        .par_iter()
+        .map(|span| {
+            let mut keys = Vec::new();
+            for b in span.batches(Some(&cols), BATCH_ROWS)? {
+                let b = b?;
+                let cid = u32_col(&b, "candidate_id", lib_precursors)?;
+                let base = u32_col(&b, "base_peptide_id", lib_precursors)?;
+                let ch = i64_col(&b, "charge", lib_precursors)?;
+                for i in 0..b.num_rows() {
+                    if entries.contains_key(&cid.value(i)) {
+                        keys.push((base.value(i), ch.value(i)));
+                    }
+                }
             }
-        }
+            Ok(keys)
+        })
+        .collect();
+    let mut groups: HashMap<(u32, i64), ()> = HashMap::with_capacity(entries.len());
+    for keys in found {
+        groups.extend(keys?.into_iter().map(|k| (k, ())));
     }
-    // (peptidoform_id, candidate_id) of the targets and of the decoys of every such group.
-    type Members = (Vec<(u32, u32)>, Vec<(u32, u32)>);
-    let mut members: BTreeMap<(u32, i64), Members> = BTreeMap::new();
+    // The targets and the decoys of every such group.
+    type Members = (Vec<Member>, Vec<Member>);
+    // One row of such a group: its key, whether it is a decoy, and its member fields.
+    type MemberRow = ((u32, i64), bool, Member);
     let cols = [
         "candidate_id",
         "peptidoform_id",
         "base_peptide_id",
+        "peptidoform",
         "charge",
+        "precursor_mz",
         "label",
     ];
-    for b in t.batches(Some(&cols), BATCH_ROWS)? {
-        let b = b?;
-        let cid = u32_col(&b, "candidate_id", lib_precursors)?;
-        let pf = u32_col(&b, "peptidoform_id", lib_precursors)?;
-        let base = u32_col(&b, "base_peptide_id", lib_precursors)?;
-        let ch = i64_col(&b, "charge", lib_precursors)?;
-        let label = label_col(&b, lib_precursors)?;
-        for i in 0..b.num_rows() {
-            let key = (base.value(i), ch.value(i));
-            if !groups.contains_key(&key) {
-                continue;
+    let found: Vec<Result<Vec<MemberRow>>> = spans
+        .par_iter()
+        .map(|span| {
+            let mut rows = Vec::new();
+            for b in span.batches(Some(&cols), BATCH_ROWS)? {
+                let b = b?;
+                let cid = u32_col(&b, "candidate_id", lib_precursors)?;
+                let pf = u32_col(&b, "peptidoform_id", lib_precursors)?;
+                let base = u32_col(&b, "base_peptide_id", lib_precursors)?;
+                let pform = str_col(&b, "peptidoform", lib_precursors)?;
+                let ch = i64_col(&b, "charge", lib_precursors)?;
+                let mz = f64_col(&b, "precursor_mz", lib_precursors)?;
+                let label = str_col(&b, "label", lib_precursors)?;
+                for i in 0..b.num_rows() {
+                    let key = (base.value(i), ch.value(i));
+                    if !groups.contains_key(&key) {
+                        continue;
+                    }
+                    let decoy = label.is_valid(i) && label.value(i) == "decoy";
+                    let row = Member {
+                        composition: crate::stages::localise::hypotheses::composition_key(
+                            pform.value(i),
+                        ),
+                        peptidoform_id: pf.value(i),
+                        candidate_id: cid.value(i),
+                        precursor_mz: mz.value(i),
+                    };
+                    rows.push((key, decoy, row));
+                }
             }
+            Ok(rows)
+        })
+        .collect();
+    let mut members: BTreeMap<(u32, i64), Members> = BTreeMap::new();
+    for rows in found {
+        for (key, decoy, row) in rows? {
             let m = members.entry(key).or_default();
-            let row = (pf.value(i), cid.value(i));
-            if label.is_valid(i) && label.value(i) == "decoy" {
+            if decoy {
                 m.1.push(row);
             } else {
                 m.0.push(row);
             }
         }
     }
+    let order = |a: &Member, b: &Member| {
+        (&a.composition, a.peptidoform_id, a.candidate_id).cmp(&(
+            &b.composition,
+            b.peptidoform_id,
+            b.candidate_id,
+        ))
+    };
     let mut keep: BTreeMap<u32, u32> = BTreeMap::new();
     let mut unpaired = 0u64;
+    let mut off_mass = 0u64;
     for (_, (mut targets, mut decoys)) in members {
-        targets.sort_unstable();
-        decoys.sort_unstable();
-        for (rank, &(_, c)) in targets.iter().enumerate() {
+        targets.sort_by(order);
+        decoys.sort_by(order);
+        let pair = pair_members(&targets, &decoys);
+        for (t, d) in targets.iter().zip(pair) {
+            let c = t.candidate_id;
             if !entries.contains_key(&c) {
                 continue;
             }
             keep.insert(c, c);
-            match decoys.get(rank) {
-                Some(&(_, d)) => {
-                    keep.insert(d, c);
+            match d.map(|k| &decoys[k]) {
+                Some(d) => {
+                    keep.insert(d.candidate_id, c);
+                    off_mass += u64::from((d.precursor_mz - t.precursor_mz).abs() > PAIR_MZ_TOL);
                 }
                 None => unpaired += 1,
             }
         }
+    }
+    if off_mass > 0 {
+        warn!(
+            pairs = off_mass,
+            tolerance_mz = PAIR_MZ_TOL,
+            library = lib_precursors,
+            "second pass: the target and the decoy of a pair differ in precursor m/z although \
+             they share a modification composition; the library's decoys are not permutations \
+             of their targets' sequences"
+        );
     }
     Ok((keep, unpaired))
 }
@@ -1273,35 +1433,206 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn a_native_decoy_with_its_own_peptidoform_id_is_paired_by_rank_in_its_base_peptide() {
-        // One base peptide at charge 2 with two modforms: targets at peptidoform ids 10 and
-        // 11, their decoys at 20 and 21 (the native digest numbers decoys separately). The
-        // entry is the second target, so its decoy is the second decoy.
-        let dir = tmp("native");
+    /// A precursor table of one base peptide at charge 2 for `plan_rows`: rows
+    /// `(peptidoform_id, peptidoform, label)`, `candidate_id` the row index, the precursor
+    /// m/z from the mass model.
+    fn pairing_library(dir: &str, rows: &[(u32, &str, &str)]) -> (String, Vec<f64>) {
         let p = format!("{dir}/prec.parquet");
+        let n = rows.len();
+        let mz: Vec<f64> = rows
+            .iter()
+            .map(|r| {
+                let seq = r.1.strip_prefix("DECOY_").unwrap_or(r.1);
+                mumdia_core::mass::parse_peptidoform(seq)
+                    .unwrap()
+                    .precursor_mz(2)
+            })
+            .collect();
         write_table(
             &p,
             vec![
-                Col::U32("candidate_id".into(), vec![0, 1, 2, 3]),
-                Col::U32("peptidoform_id".into(), vec![10, 20, 11, 21]),
-                Col::U32("base_peptide_id".into(), vec![7; 4]),
-                Col::I32("charge".into(), vec![2; 4]),
+                Col::U32("candidate_id".into(), (0..n as u32).collect()),
+                Col::U32("peptidoform_id".into(), rows.iter().map(|r| r.0).collect()),
+                Col::U32("base_peptide_id".into(), vec![7; n]),
+                Col::Str(
+                    "peptidoform".into(),
+                    rows.iter().map(|r| r.1.to_string()).collect(),
+                ),
+                Col::I32("charge".into(), vec![2; n]),
+                Col::F64("precursor_mz".into(), mz.clone()),
                 Col::Str(
                     "label".into(),
-                    ["target", "decoy", "target", "decoy"]
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect(),
+                    rows.iter().map(|r| r.2.to_string()).collect(),
                 ),
             ],
         )
         .unwrap();
+        (p, mz)
+    }
+
+    #[test]
+    fn a_native_decoy_with_its_own_peptidoform_id_is_paired_by_rank_in_its_composition() {
+        // One base peptide at charge 2 with two positional isomers: targets at peptidoform
+        // ids 10 and 11, their decoys at 20 and 21 (the native digest numbers decoys
+        // separately). The entry is the second target, so its decoy is the second decoy.
+        let dir = tmp("native");
+        let (p, _) = pairing_library(
+            &dir,
+            &[
+                (10, "S[Phospho]PTK", "target"),
+                (20, "T[Phospho]PSK", "decoy"),
+                (11, "SPT[Phospho]K", "target"),
+                (21, "TPS[Phospho]K", "decoy"),
+            ],
+        );
         let irt: BTreeMap<u32, f32> = [(2, 42.0)].into_iter().collect();
         let (rows, unpaired) = plan_rows(&p, &irt).unwrap();
         let kept: Vec<(u32, u32)> = rows.into_iter().collect();
         assert_eq!(kept, vec![(2, 2), (3, 2)], "the decoy belongs to entry 2");
         assert_eq!(unpaired, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two variable modifications on a native library: the decoy is the reversed sequence, so
+    /// its modforms are enumerated in the other order (`peptidoforms::variable_combos` walks
+    /// the candidate sites from the N-terminus). `MSPEPTIDEK` with Oxidation (M) and Phospho
+    /// (S), at most two per peptide: the target's forms are unmodified, oxidised,
+    /// phosphorylated, both; the decoy `EDITPEPSMK`'s unmodified, phosphorylated, oxidised,
+    /// both. Rank over the group paired the phosphorylated target with the oxidised decoy;
+    /// every pair now shares its composition and its precursor m/z.
+    #[test]
+    fn two_variable_modifications_pair_by_composition_not_by_rank() {
+        let dir = tmp("twomods");
+        let rows = [
+            (0, "MSPEPTIDEK", "target"),
+            (1, "M[Oxidation]SPEPTIDEK", "target"),
+            (2, "MS[Phospho]PEPTIDEK", "target"),
+            (3, "M[Oxidation]S[Phospho]PEPTIDEK", "target"),
+            (4, "EDITPEPSMK", "decoy"),
+            (5, "EDITPEPS[Phospho]MK", "decoy"),
+            (6, "EDITPEPSM[Oxidation]K", "decoy"),
+            (7, "EDITPEPS[Phospho]M[Oxidation]K", "decoy"),
+        ];
+        let (p, mz) = pairing_library(&dir, &rows);
+        let entries: BTreeMap<u32, f32> = (0..4).map(|c| (c, 1.0)).collect();
+        let (kept, unpaired) = plan_rows(&p, &entries).unwrap();
+        assert_eq!(unpaired, 0);
+        let decoy_of = |target: u32| -> u32 {
+            let d: Vec<u32> = kept
+                .iter()
+                .filter(|&(&row, &entry)| entry == target && row != target)
+                .map(|(&row, _)| row)
+                .collect();
+            assert_eq!(d.len(), 1, "one decoy for target {target}: {d:?}");
+            d[0]
+        };
+        assert_eq!(decoy_of(0), 4, "unmodified");
+        assert_eq!(decoy_of(1), 6, "oxidised with oxidised (rank gave 5)");
+        assert_eq!(
+            decoy_of(2),
+            5,
+            "phosphorylated with phosphorylated (rank gave 6)"
+        );
+        assert_eq!(decoy_of(3), 7, "both modifications");
+        for t in 0..4u32 {
+            let d = decoy_of(t) as usize;
+            assert!(
+                (mz[t as usize] - mz[d]).abs() < 1e-9,
+                "{} and {} share a precursor m/z",
+                rows[t as usize].1,
+                rows[d].1
+            );
+        }
+        // one entry alone takes its own decoy and nothing else
+        let one: BTreeMap<u32, f32> = [(2, 1.0)].into_iter().collect();
+        let (kept, _) = plan_rows(&p, &one).unwrap();
+        assert_eq!(kept.into_iter().collect::<Vec<_>>(), vec![(2, 2), (5, 2)]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An imported library's decoy carries the `DECOY_` marker and its target's
+    /// `peptidoform_id`. The shared id pairs them inside the composition, also where another
+    /// target of the group has lost its decoy: rank would have moved every later pair by one.
+    #[test]
+    fn an_imported_decoy_is_paired_by_its_shared_peptidoform_id() {
+        let dir = tmp("imported");
+        let (p, _) = pairing_library(
+            &dir,
+            &[
+                (5, "S[Phospho]PTYK", "target"),
+                (6, "SPT[Phospho]YK", "target"),
+                (7, "SPTY[Phospho]K", "target"),
+                (5, "DECOY_YTPS[Phospho]K", "decoy"),
+                (7, "DECOY_Y[Phospho]TPSK", "decoy"),
+            ],
+        );
+        let entries: BTreeMap<u32, f32> = (0..3).map(|c| (c, 1.0)).collect();
+        let (kept, unpaired) = plan_rows(&p, &entries).unwrap();
+        assert_eq!(
+            kept.into_iter().collect::<Vec<_>>(),
+            vec![(0, 0), (1, 1), (2, 2), (3, 0), (4, 2)]
+        );
+        assert_eq!(unpaired, 1, "the middle target has no decoy");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The parallel scan over row-group spans plans what the single-group table plans,
+    /// with a base peptide's members spread over several row groups.
+    #[test]
+    fn the_plan_does_not_depend_on_the_row_groups() {
+        let dir = tmp("spans");
+        let n = 6_000u32;
+        let cols = || {
+            vec![
+                Col::U32("candidate_id".into(), (0..n).collect()),
+                // Decoys numbered apart from their targets, as the native digest does.
+                Col::U32(
+                    "peptidoform_id".into(),
+                    (0..n).map(|c| (c % 2) * n + c / 2).collect(),
+                ),
+                // Each base peptide's rows are 500 apart: in different row groups below.
+                Col::U32(
+                    "base_peptide_id".into(),
+                    (0..n).map(|c| c / 2 % 250).collect(),
+                ),
+                Col::Str(
+                    "peptidoform".into(),
+                    (0..n)
+                        .map(|c| {
+                            if c % 2 == 0 {
+                                "PEPTIDEK"
+                            } else {
+                                "DECOY_EDITPEPK"
+                            }
+                            .to_string()
+                        })
+                        .collect(),
+                ),
+                Col::I32(
+                    "charge".into(),
+                    (0..n).map(|c| 2 + (c / 2 % 2) as i32).collect(),
+                ),
+                Col::F64("precursor_mz".into(), vec![500.0; n as usize]),
+                Col::Str(
+                    "label".into(),
+                    (0..n)
+                        .map(|c| if c % 2 == 0 { "target" } else { "decoy" }.to_string())
+                        .collect(),
+                ),
+            ]
+        };
+        let one = format!("{dir}/one.parquet");
+        write_table(&one, cols()).unwrap();
+        let many = format!("{dir}/many.parquet");
+        let mut w = mumdia_io::table::TableWriter::new(&many).with_row_group_rows(256);
+        w.write_cols(cols()).unwrap();
+        w.close().unwrap();
+        assert!(scan_spans(TableFile::open(&many).unwrap()).unwrap().len() > 1);
+        let entries: BTreeMap<u32, f32> = (0..n).step_by(7).map(|c| (c - c % 2, 1.0)).collect();
+        let a = plan_rows(&one, &entries).unwrap();
+        let b = plan_rows(&many, &entries).unwrap();
+        assert!(a.0.len() > entries.len(), "decoys are paired in");
+        assert_eq!(a, b);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -20,6 +20,8 @@ invoked from.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 
 import pyarrow as pa
@@ -121,6 +123,23 @@ def write_engine_parquet(df, path) -> None:
     read back by the engine.
     """
     pq.write_table(to_engine_table(df), str(path), compression="snappy")
+
+
+@contextlib.contextmanager
+def atomic_output(path):
+    """Yield a temporary path beside `path` and rename it onto `path` on a clean exit.
+
+    A worker killed mid-write then leaves no file under the name the engine reads, and a
+    failed one removes its partial file. The `.tmp-<pid>` token is the one the desktop
+    application's sweep of a stopped run removes."""
+    tmp = f"{path}.tmp-{os.getpid()}"
+    try:
+        yield tmp
+        os.replace(tmp, str(path))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 def write_engine_table(table, path) -> None:

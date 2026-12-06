@@ -186,7 +186,10 @@ impl MassCal {
                 let hi = xs.last().copied().unwrap_or(2000.0);
                 let step = 25.0;
                 let n = (((hi - lo) / step).floor() as usize).max(1);
-                let gm: Vec<f64> = (0..=n).map(|k| lo + k as f64 * step).collect();
+                // No grid point above the last calibrant: over a range under one step the
+                // second point was `lo + 25`, an extrapolation of the fit. Over any wider
+                // range the points are the ones they were.
+                let gm: Vec<f64> = (0..=n).map(|k| (lo + k as f64 * step).min(hi)).collect();
                 let gp: Vec<f64> = gm.iter().map(|&m| loess.predict(m)).collect();
                 (gm, gp)
             } else {
@@ -275,9 +278,11 @@ pub(crate) fn existing(path: Option<&str>) -> Option<&str> {
 
 /// The one reader of a search-seed `masscal.json`: `(mass offset, fragment tolerance ppm)`,
 /// or no offset and `fallback_tol_ppm` when no file is given or it does not exist. The m/z
-/// grid is used only when both arrays agree in length and have at least two points. No
-/// logging here; extract reports the calibration once its spectra are in, where it always
-/// did.
+/// grid is used only when it is well formed: both arrays of finite numbers and nothing
+/// else, of one length of at least two points, the m/z strictly ascending (what the
+/// interpolation's search assumes). A tolerance that is not a positive number reads as
+/// absent. No logging here; extract reports the calibration once its spectra are in,
+/// where it always did.
 pub(crate) fn read_mass_cal(
     path: Option<&str>,
     fallback_tol_ppm: f64,
@@ -294,14 +299,24 @@ pub(crate) fn read_mass_cal(
     };
     let v: serde_json::Value = mumdia_io::json::read_json(path)?;
     let num = |key: &str| v.get(key).and_then(|x| x.as_f64());
-    let grid = |key: &str| -> Vec<f64> {
-        v.get(key)
-            .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|e| e.as_f64()).collect())
-            .unwrap_or_default()
+    // All of the array or none of it: skipping the entries that are no number (a NaN is
+    // written as `null`) shifted every later point against the other array, and two arrays
+    // with a `null` each at different places still agreed in length.
+    let grid = |key: &str| -> Option<Vec<f64>> {
+        v.get(key)?
+            .as_array()?
+            .iter()
+            .map(|e| e.as_f64().filter(|x| x.is_finite()))
+            .collect()
     };
-    let (mut grid_mz, mut grid_ppm) = (grid("mz_cal_grid_mz"), grid("mz_cal_grid_ppm"));
-    if !(grid_mz.len() >= 2 && grid_mz.len() == grid_ppm.len()) {
+    let (mut grid_mz, mut grid_ppm) = (
+        grid("mz_cal_grid_mz").unwrap_or_default(),
+        grid("mz_cal_grid_ppm").unwrap_or_default(),
+    );
+    if !(grid_mz.len() >= 2
+        && grid_mz.len() == grid_ppm.len()
+        && grid_mz.windows(2).all(|w| w[0] < w[1]))
+    {
         grid_mz.clear();
         grid_ppm.clear();
     }
@@ -311,7 +326,9 @@ pub(crate) fn read_mass_cal(
             grid_mz,
             grid_ppm,
         },
-        num("frag_tol_ppm").unwrap_or(fallback_tol_ppm),
+        num("frag_tol_ppm")
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or(fallback_tol_ppm),
     ))
 }
 
@@ -424,6 +441,40 @@ mod tests {
         let (off, tol) = read_mass_cal(Some(&ragged), 20.0).unwrap();
         assert_eq!((off.grid_len(), tol), (0, 20.0));
         assert_eq!(off.factor_at(400.0), 1.0 + 2.0 * 1e-6);
+        // A grid that is not all numbers, or not ascending, is no grid: the scalar offset
+        // applies. A `null` at a different place in each array used to shift one against
+        // the other, with the lengths still agreeing.
+        for (name, mz, ppm) in [
+            (
+                "nulls.json",
+                json!([200.0, null, 600.0]),
+                json!([1.0, 2.0, null]),
+            ),
+            (
+                "text.json",
+                json!([200.0, "x", 600.0]),
+                json!([1.0, 2.0, 3.0]),
+            ),
+            ("descending.json", json!([600.0, 200.0]), json!([1.0, 2.0])),
+            (
+                "repeated.json",
+                json!([200.0, 200.0, 600.0]),
+                json!([1.0, 2.0, 3.0]),
+            ),
+        ] {
+            let p = write(
+                name,
+                json!({"frag_ppm_offset": 2.0, "mz_cal_grid_mz": mz, "mz_cal_grid_ppm": ppm}),
+            );
+            let (off, _) = read_mass_cal(Some(&p), 20.0).unwrap();
+            assert_eq!(off.grid_len(), 0, "{name}");
+            assert_eq!(off.factor_at(400.0), 1.0 + 2.0 * 1e-6, "{name}");
+        }
+        // A tolerance that is not a positive number reads as absent.
+        for bad in [json!(0.0), json!(-5.0), json!(null)] {
+            let p = write("tol.json", json!({"frag_tol_ppm": bad}));
+            assert_eq!(read_mass_cal(Some(&p), 20.0).unwrap().1, 20.0);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

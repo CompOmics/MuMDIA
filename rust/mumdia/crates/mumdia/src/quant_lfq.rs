@@ -21,40 +21,44 @@ use tracing::{info, warn};
 
 /// Solve the reduced normal system `L x = c` for a connected component with the
 /// first variable fixed at 0 (removing the Laplacian's rank deficiency). Dense
-/// Gaussian elimination with partial pivoting; components are small.
-fn solve_fixed(l: &[Vec<f64>], c: &[f64]) -> Vec<f64> {
-    let n = l.len();
+/// Gaussian elimination with partial pivoting. `l` is row-major `n x n`; the augmented
+/// system is one flat buffer, eliminated in the same order as a matrix of row vectors.
+fn solve_fixed(l: &[f64], c: &[f64]) -> Vec<f64> {
+    let n = c.len();
     if n <= 1 {
         return vec![0.0; n];
     }
     let m = n - 1; // free variables are indices 1..n
-    let mut a = vec![vec![0.0f64; m + 1]; m]; // augmented [A | b]
+    let w = m + 1; // augmented [A | b], row-major m x w
+    let mut a = vec![0.0f64; m * w];
     for i in 0..m {
-        for j in 0..m {
-            a[i][j] = l[i + 1][j + 1];
-        }
-        a[i][m] = c[i + 1];
+        a[i * w..i * w + m].copy_from_slice(&l[(i + 1) * n + 1..(i + 2) * n]);
+        a[i * w + m] = c[i + 1];
     }
     // forward elimination with partial pivot
     for col in 0..m {
         let mut piv = col;
         for r in (col + 1)..m {
-            if a[r][col].abs() > a[piv][col].abs() {
+            if a[r * w + col].abs() > a[piv * w + col].abs() {
                 piv = r;
             }
         }
-        a.swap(col, piv);
-        let d = a[col][col];
+        if piv != col {
+            let (head, tail) = a.split_at_mut(piv * w);
+            head[col * w..col * w + w].swap_with_slice(&mut tail[..w]);
+        }
+        let d = a[col * w + col];
         if d.abs() < 1e-12 {
             continue;
         }
-        let pivot_row = a[col].clone();
-        for row in a[col + 1..m].iter_mut() {
+        let (head, tail) = a.split_at_mut((col + 1) * w);
+        let pivot_row = &head[col * w..];
+        for row in tail.chunks_exact_mut(w) {
             let f = row[col] / d;
             if f == 0.0 {
                 continue;
             }
-            for (value, &pivot_value) in row[col..=m].iter_mut().zip(pivot_row[col..=m].iter()) {
+            for (value, &pivot_value) in row[col..].iter_mut().zip(pivot_row[col..].iter()) {
                 *value -= f * pivot_value;
             }
         }
@@ -62,11 +66,11 @@ fn solve_fixed(l: &[Vec<f64>], c: &[f64]) -> Vec<f64> {
     // back substitution
     let mut x = vec![0.0f64; n]; // x[0] fixed at 0
     for i in (0..m).rev() {
-        let mut s = a[i][m];
+        let mut s = a[i * w + m];
         for j in (i + 1)..m {
-            s -= a[i][j] * x[j + 1];
+            s -= a[i * w + j] * x[j + 1];
         }
-        let d = a[i][i];
+        let d = a[i * w + i];
         x[i + 1] = if d.abs() < 1e-12 { 0.0 } else { s / d };
     }
     x
@@ -106,19 +110,28 @@ pub fn lfq_profile<R: AsRef<[Option<f64>]>>(mat: &[R], n_samples: usize) -> Vec<
         return colsum;
     }
 
+    // Each positive value's log once (NaN: missing or not positive), instead of once per
+    // pair it takes part in; the differences below are the same floats.
+    let logs: Vec<f64> = mat
+        .iter()
+        .flat_map(|row| {
+            let row = row.as_ref();
+            (0..n_samples).map(move |s| match row.get(s).copied().flatten() {
+                Some(v) if v > 0.0 => v.ln(),
+                _ => f64::NAN,
+            })
+        })
+        .collect();
     // Pairwise median log-ratios (edges of the sample graph).
     let mut edges: Vec<(usize, usize, f64)> = Vec::new();
+    let mut d = Vec::new();
     for a in 0..n_samples {
         for b in (a + 1)..n_samples {
-            let mut d = Vec::new();
-            for row in mat {
-                let row = row.as_ref();
-                if let (Some(va), Some(vb)) =
-                    (row.get(a).copied().flatten(), row.get(b).copied().flatten())
-                {
-                    if va > 0.0 && vb > 0.0 {
-                        d.push(va.ln() - vb.ln());
-                    }
+            d.clear();
+            for row in logs.chunks_exact(n_samples) {
+                let (la, lb) = (row[a], row[b]);
+                if !la.is_nan() && !lb.is_nan() {
+                    d.push(la - lb);
                 }
             }
             if !d.is_empty() {
@@ -153,33 +166,49 @@ pub fn lfq_profile<R: AsRef<[Option<f64>]>>(mat: &[R], n_samples: usize) -> Vec<
         comps.entry(r).or_default().push(s);
     }
 
+    // After the loop above every `uf[s]` is its root (`find` compresses the path).
+    let mut idx = vec![0usize; n_samples];
     for members in comps.values() {
         if members.len() == 1 {
             let s = members[0];
             out[s] = colsum[s];
             continue;
         }
-        let idx: std::collections::HashMap<usize, usize> =
-            members.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+        for (i, &s) in members.iter().enumerate() {
+            idx[s] = i;
+        }
         let n = members.len();
-        let mut l = vec![vec![0.0f64; n]; n];
+        let mut l = vec![0.0f64; n * n];
         let mut c = vec![0.0f64; n];
         for &(a, b, r) in &edges {
-            let (ia, ib) = match (idx.get(&a), idx.get(&b)) {
-                (Some(&ia), Some(&ib)) => (ia, ib),
-                _ => continue,
-            };
-            l[ia][ia] += 1.0;
-            l[ib][ib] += 1.0;
-            l[ia][ib] -= 1.0;
-            l[ib][ia] -= 1.0;
+            // An edge joins its two samples, so both ends are in one component.
+            if uf[a] != uf[members[0]] {
+                continue;
+            }
+            let (ia, ib) = (idx[a], idx[b]);
+            l[ia * n + ia] += 1.0;
+            l[ib * n + ib] += 1.0;
+            l[ia * n + ib] -= 1.0;
+            l[ib * n + ia] -= 1.0;
             c[ia] += r;
             c[ib] -= r;
         }
-        let x = solve_fixed(&l, &c); // log-abundance, x[0] = 0
-                                     // Anchor so the component's exp-profile preserves its measured total.
+        let mut x = solve_fixed(&l, &c); // log-abundance, x[0] = 0
+                                         // Anchor so the component's exp-profile preserves its measured total.
         let measured: f64 = members.iter().map(|&s| colsum[s]).sum();
-        let expsum: f64 = x.iter().map(|v| v.exp()).sum();
+        let mut expsum: f64 = x.iter().map(|v| v.exp()).sum();
+        // A log-abundance past 709.78 (a long chain of large ratios from the sample fixed
+        // at 0) overflows `exp`: the sum is infinite, the scale 0, and every sample of the
+        // component infinity times 0. The profile is the same from any origin, so it is
+        // taken from the largest log-abundance, where no term overflows. Only then: from
+        // the fixed sample the terms round differently in their last bits.
+        if !expsum.is_finite() {
+            let top = x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            for v in x.iter_mut() {
+                *v -= top;
+            }
+            expsum = x.iter().map(|v| v.exp()).sum();
+        }
         let scale = if expsum > 0.0 { measured / expsum } else { 0.0 };
         for (i, &s) in members.iter().enumerate() {
             out[s] = if colcount[s] > 0 {
@@ -239,6 +268,11 @@ pub fn run_lfq_combine_grouped(
     out: &str,
 ) -> Result<(u64, Vec<SizeFactor>)> {
     use std::collections::BTreeMap;
+    let named: Vec<(&str, &str)> = inputs
+        .iter()
+        .map(|i| ("a per-run quant table", i.as_str()))
+        .collect();
+    mumdia_io::refuse_output_over_input(out, &named)?;
     let n = inputs.len();
     // protein_group -> feature key -> per-run intensity
     let mut data: BTreeMap<String, BTreeMap<String, Vec<Option<f64>>>> = BTreeMap::new();
@@ -257,6 +291,22 @@ pub fn run_lfq_combine_grouped(
             let Some(quantity) = q[i].filter(|v| v.is_finite() && *v > 0.0) else {
                 continue;
             };
+            // A decoy is never a quantity. `quant` writes none, but a table from elsewhere
+            // may hold them, and the peptide level below strips the marker, which would
+            // roll a decoy named after its target up with it.
+            if pform[i].starts_with(mumdia_core::constants::DECOY_PREFIX)
+                || pgc[i].starts_with(mumdia_core::constants::DECOY_PREFIX)
+            {
+                continue;
+            }
+            // The feature key below is split at '|' again for the precursor and peptide
+            // levels, which reads a peptidoform holding one as another peptidoform and
+            // charge. None does; one that did is refused rather than misread.
+            anyhow::ensure!(
+                !pform[i].contains('|'),
+                "{path}: peptidoform '{}' holds a '|', which quant-lfq keys its features by",
+                pform[i]
+            );
             let key = match &fname {
                 Some(fnm) => format!("{}|{}|{}", pform[i], z[i], fnm[i]),
                 None => format!("{}|{}", pform[i], z[i]),
@@ -442,7 +492,7 @@ pub fn write_size_factors_tsv(
 /// Used to roll precursors up to peptide-level LFQ groups, and for the stripped sequences of
 /// the TSV report.
 pub(crate) fn base_sequence(peptidoform: &str) -> String {
-    let s = peptidoform.strip_prefix("DECOY_").unwrap_or(peptidoform);
+    let s = mumdia_core::constants::strip_decoy_prefix(peptidoform);
     let mut out = String::new();
     let mut depth = 0i32;
     for c in s.chars() {
@@ -465,7 +515,8 @@ pub(crate) fn base_sequence(peptidoform: &str) -> String {
 ///   fold changes are preserved, not flattened. A run with no quantified feature keeps
 ///   factor 1.
 /// - `Median`: align each run's median log2 intensity to the median of the
-///   per-run medians.
+///   per-run medians, over the runs that hold a quantified feature; a run without one
+///   keeps factor 1.
 /// - `None`: all factors 1.0.
 ///
 /// Medians are taken over sorted values and the matrix is iterated in `BTreeMap`
@@ -582,11 +633,19 @@ fn size_factors_counted(
                     }
                 })
                 .collect();
-            let mut m2 = med.clone();
+            // The target is the median over the runs that hold a quantified feature. A run
+            // without one (a blank, a failed injection) has no median: its placeholder 0
+            // used to enter the target, so one real run at a median of 2^20 beside a blank
+            // was divided by 2^10. It keeps factor 1.
+            let mut m2: Vec<f64> = (0..n).filter(|&k| counts[k] > 0).map(|k| med[k]).collect();
             let target = crate::stats::median_or(&mut m2, 0.0);
             (0..n)
                 .map(|k| SizeFactor {
-                    factor: 2f64.powf(med[k] - target),
+                    factor: if counts[k] > 0 {
+                        2f64.powf(med[k] - target)
+                    } else {
+                        1.0
+                    },
                     n_features: counts[k],
                 })
                 .collect()
@@ -631,6 +690,202 @@ fn grouped_size_factors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The implementation before the flat solve and the precomputed logs, verbatim: the
+    /// reference the current one must equal bit for bit.
+    mod reference {
+        fn solve_fixed(l: &[Vec<f64>], c: &[f64]) -> Vec<f64> {
+            let n = l.len();
+            if n <= 1 {
+                return vec![0.0; n];
+            }
+            let m = n - 1; // free variables are indices 1..n
+            let mut a = vec![vec![0.0f64; m + 1]; m]; // augmented [A | b]
+            for i in 0..m {
+                for j in 0..m {
+                    a[i][j] = l[i + 1][j + 1];
+                }
+                a[i][m] = c[i + 1];
+            }
+            // forward elimination with partial pivot
+            for col in 0..m {
+                let mut piv = col;
+                for r in (col + 1)..m {
+                    if a[r][col].abs() > a[piv][col].abs() {
+                        piv = r;
+                    }
+                }
+                a.swap(col, piv);
+                let d = a[col][col];
+                if d.abs() < 1e-12 {
+                    continue;
+                }
+                let pivot_row = a[col].clone();
+                for row in a[col + 1..m].iter_mut() {
+                    let f = row[col] / d;
+                    if f == 0.0 {
+                        continue;
+                    }
+                    for (value, &pivot_value) in
+                        row[col..=m].iter_mut().zip(pivot_row[col..=m].iter())
+                    {
+                        *value -= f * pivot_value;
+                    }
+                }
+            }
+            // back substitution
+            let mut x = vec![0.0f64; n]; // x[0] fixed at 0
+            for i in (0..m).rev() {
+                let mut s = a[i][m];
+                for j in (i + 1)..m {
+                    s -= a[i][j] * x[j + 1];
+                }
+                let d = a[i][i];
+                x[i + 1] = if d.abs() < 1e-12 { 0.0 } else { s / d };
+            }
+            x
+        }
+
+        pub fn lfq_profile<R: AsRef<[Option<f64>]>>(mat: &[R], n_samples: usize) -> Vec<f64> {
+            let mut out = vec![0.0f64; n_samples];
+            if n_samples == 0 {
+                return out;
+            }
+            let mut colsum = vec![0.0f64; n_samples];
+            let mut colcount = vec![0usize; n_samples];
+            for row in mat {
+                let row = row.as_ref();
+                for s in 0..n_samples {
+                    if let Some(v) = row.get(s).copied().flatten() {
+                        if v > 0.0 {
+                            colsum[s] += v;
+                            colcount[s] += 1;
+                        }
+                    }
+                }
+            }
+            if n_samples == 1 {
+                return colsum;
+            }
+
+            // Pairwise median log-ratios (edges of the sample graph).
+            let mut edges: Vec<(usize, usize, f64)> = Vec::new();
+            for a in 0..n_samples {
+                for b in (a + 1)..n_samples {
+                    let mut d = Vec::new();
+                    for row in mat {
+                        let row = row.as_ref();
+                        if let (Some(va), Some(vb)) =
+                            (row.get(a).copied().flatten(), row.get(b).copied().flatten())
+                        {
+                            if va > 0.0 && vb > 0.0 {
+                                d.push(va.ln() - vb.ln());
+                            }
+                        }
+                    }
+                    if !d.is_empty() {
+                        edges.push((a, b, crate::stats::median_or(&mut d, 0.0)));
+                    }
+                }
+            }
+
+            // Connected components via union-find.
+            let mut uf: Vec<usize> = (0..n_samples).collect();
+            fn find(uf: &mut [usize], x: usize) -> usize {
+                let mut r = x;
+                while uf[r] != r {
+                    r = uf[r];
+                }
+                let mut c = x;
+                while uf[c] != c {
+                    let nx = uf[c];
+                    uf[c] = r;
+                    c = nx;
+                }
+                r
+            }
+            for &(a, b, _) in &edges {
+                let ra = find(&mut uf, a);
+                let rb = find(&mut uf, b);
+                uf[ra] = rb;
+            }
+            let mut comps: std::collections::HashMap<usize, Vec<usize>> =
+                std::collections::HashMap::new();
+            for s in 0..n_samples {
+                let r = find(&mut uf, s);
+                comps.entry(r).or_default().push(s);
+            }
+
+            for members in comps.values() {
+                if members.len() == 1 {
+                    let s = members[0];
+                    out[s] = colsum[s];
+                    continue;
+                }
+                let idx: std::collections::HashMap<usize, usize> =
+                    members.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+                let n = members.len();
+                let mut l = vec![vec![0.0f64; n]; n];
+                let mut c = vec![0.0f64; n];
+                for &(a, b, r) in &edges {
+                    let (ia, ib) = match (idx.get(&a), idx.get(&b)) {
+                        (Some(&ia), Some(&ib)) => (ia, ib),
+                        _ => continue,
+                    };
+                    l[ia][ia] += 1.0;
+                    l[ib][ib] += 1.0;
+                    l[ia][ib] -= 1.0;
+                    l[ib][ia] -= 1.0;
+                    c[ia] += r;
+                    c[ib] -= r;
+                }
+                let x = solve_fixed(&l, &c); // log-abundance, x[0] = 0
+                                             // Anchor so the component's exp-profile preserves its measured total.
+                let measured: f64 = members.iter().map(|&s| colsum[s]).sum();
+                let expsum: f64 = x.iter().map(|v| v.exp()).sum();
+                let scale = if expsum > 0.0 { measured / expsum } else { 0.0 };
+                for (i, &s) in members.iter().enumerate() {
+                    out[s] = if colcount[s] > 0 {
+                        x[i].exp() * scale
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn the_profile_is_bit_identical_to_the_reference() {
+        // Fixed-seed LCG: sparse and dense matrices, one row and many, split components.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        };
+        for case in 0..200 {
+            let n = 1 + case % 9;
+            let rows = [1, 1, 2, 5, 12][case % 5];
+            let present = [0.3, 0.6, 0.95][case % 3];
+            let mat: Vec<Vec<Option<f64>>> = (0..rows)
+                .map(|_| {
+                    (0..n)
+                        .map(|_| (next() < present).then(|| (next() * 20.0).exp() - 0.5))
+                        .collect()
+                })
+                .collect();
+            let got = lfq_profile(&mat, n);
+            let want = reference::lfq_profile(&mat, n);
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "case {case}: {mat:?}"
+            );
+        }
+    }
 
     fn ratios(v: &[f64]) -> Vec<f64> {
         let b = v[0];
@@ -920,6 +1175,107 @@ mod tests {
             &out,
         )
         .is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `median`: a run without a quantified feature has no median, takes no part in the
+    /// target and keeps factor 1. Its placeholder 0 used to halve the target of one real
+    /// run beside one blank.
+    #[test]
+    fn the_median_target_leaves_an_empty_run_out() {
+        use std::collections::BTreeMap;
+        let data_of = |cols: &[Option<f64>]| {
+            let mut feats: BTreeMap<String, Vec<Option<f64>>> = BTreeMap::new();
+            for i in 0..9 {
+                let f = 2f64.powi(i - 4);
+                feats.insert(
+                    format!("f{i}"),
+                    cols.iter().map(|c| c.map(|v| v * f)).collect(),
+                );
+            }
+            let mut data: BTreeMap<String, BTreeMap<String, Vec<Option<f64>>>> = BTreeMap::new();
+            data.insert("PG".into(), feats);
+            data
+        };
+        let m = NormalizeMethod::Median;
+        // One real run at a median of 2^20 and a blank.
+        let f = size_factors_counted(&data_of(&[Some(2f64.powi(20)), None]), &[0, 1], m);
+        assert_eq!(
+            f.iter()
+                .map(|s| (s.factor, s.n_features))
+                .collect::<Vec<_>>(),
+            vec![(1.0, 9), (1.0, 0)]
+        );
+        // Two real runs fourfold apart and a blank between them: the target is theirs.
+        let cols = [Some(2f64.powi(20)), None, Some(2f64.powi(22))];
+        let f = size_factors_counted(&data_of(&cols), &[0, 1, 2], m);
+        assert!((f[0].factor - 0.5).abs() < 1e-12 && (f[2].factor - 2.0).abs() < 1e-12);
+        assert_eq!((f[1].factor, f[1].n_features), (1.0, 0));
+        // Without a blank the factors are what they were.
+        let both = [Some(2f64.powi(20)), Some(2f64.powi(22))];
+        let g = size_factors_counted(&data_of(&both), &[0, 1], m);
+        assert_eq!((g[0].factor, g[1].factor), (f[0].factor, f[2].factor));
+    }
+
+    /// A component whose log-abundances reach past the range of `exp` keeps a finite
+    /// profile: it was infinity times a scale of 0.
+    #[test]
+    fn a_profile_past_the_range_of_exp_stays_finite() {
+        let mat = vec![vec![Some(1e-300), Some(1.0), Some(1e300)]];
+        let q = lfq_profile(&mat, 3);
+        assert!(q.iter().all(|v| v.is_finite()), "{q:?}");
+        assert!((q[2] / q[1] / 1e300 - 1.0).abs() < 1e-9, "{q:?}");
+        // Within the range the profile is computed as it always was.
+        let near = vec![vec![Some(1.0), Some(8.0)], vec![Some(3.0), Some(24.0)]];
+        let p = lfq_profile(&near, 2);
+        assert!((p[1] / p[0] - 8.0).abs() < 1e-12 && (p[0] + p[1] - 36.0).abs() < 1e-9);
+    }
+
+    /// A decoy row of a table from elsewhere is no feature, and a peptidoform that holds
+    /// the key's separator is refused instead of read as another peptidoform and charge.
+    #[test]
+    fn decoys_are_left_out_and_a_separator_in_a_peptidoform_is_refused() {
+        let dir = std::env::temp_dir().join(format!("mumdia_lfq_decoy_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let table = |name: &str, pforms: &[&str], groups: &[&str]| {
+            let path = dir.join(name).to_string_lossy().to_string();
+            write_table(
+                &path,
+                vec![
+                    Col::Str(
+                        "peptidoform".into(),
+                        pforms.iter().map(|s| s.to_string()).collect(),
+                    ),
+                    Col::I32("charge".into(), vec![2; pforms.len()]),
+                    Col::Str(
+                        "protein_group".into(),
+                        groups.iter().map(|s| s.to_string()).collect(),
+                    ),
+                    Col::F64("quantity".into(), vec![100.0; pforms.len()]),
+                ],
+            )
+            .unwrap();
+            path
+        };
+        let out = dir.join("lfq.parquet").to_string_lossy().to_string();
+        let combine = |inputs: &[String]| {
+            run_lfq_combine_grouped(inputs, false, NormalizeMethod::None, None, "quantity", &out)
+        };
+        // A decoy named after its target, one in a decoy group, and the target.
+        let with = table(
+            "with.parquet",
+            &["PEPTIDEK", "DECOY_PEPTIDEK", "KEDITPEK"],
+            &["P1", "P1", "DECOY_P1"],
+        );
+        let (rows, _) = combine(std::slice::from_ref(&with)).unwrap();
+        assert_eq!(rows, 1);
+        let pep = TableFile::open(&format!("{out}.peptide.parquet")).unwrap();
+        assert_eq!(pep.str("group").unwrap(), ["PEPTIDEK"]);
+        assert_eq!(pep.f64("quantity").unwrap(), [100.0]);
+        assert_eq!(pep.i32("n_features").unwrap(), [1]);
+        let bad = table("bad.parquet", &["PEP|TIDEK"], &["P1"]);
+        let err = combine(std::slice::from_ref(&bad)).unwrap_err().to_string();
+        assert!(err.contains("holds a '|'"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

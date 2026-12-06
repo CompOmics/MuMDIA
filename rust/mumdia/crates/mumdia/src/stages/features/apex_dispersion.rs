@@ -11,6 +11,7 @@
 //! Contract: `NAMES` and `values(&Evidence)` return the same number of items in
 //! the same order; every value is finite; label-blind; emitted for every PSM.
 use super::Evidence;
+use crate::stats::{argmax_pos, mad, std_sample};
 
 pub const NAMES: &[&str] = &[
     "frag_apex_rt_std",          // scatter of per-fragment apex RTs (s)
@@ -33,42 +34,6 @@ fn mean(v: &[f64]) -> f64 {
         0.0
     } else {
         v.iter().sum::<f64>() / v.len() as f64
-    }
-}
-
-fn std(v: &[f64]) -> f64 {
-    if v.len() < 2 {
-        return 0.0;
-    }
-    let m = mean(v);
-    (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (v.len() as f64 - 1.0)).sqrt()
-}
-
-fn median_abs_dev(v: &[f64]) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    let m = crate::stats::median_or(&mut v.to_vec(), 0.0);
-    let mut dev: Vec<f64> = v.iter().map(|x| (x - m).abs()).collect();
-    crate::stats::median_or(&mut dev, 0.0)
-}
-
-/// Index of the maximum of a slice (first on ties); None if empty or all <= 0.
-fn argmax_pos(v: &[f64]) -> Option<usize> {
-    let mut best = 0usize;
-    let mut bv = f64::NEG_INFINITY;
-    let mut any = false;
-    for (i, &x) in v.iter().enumerate() {
-        if x > bv {
-            bv = x;
-            best = i;
-            any = true;
-        }
-    }
-    if any && bv > 0.0 {
-        Some(best)
-    } else {
-        None
     }
 }
 
@@ -96,8 +61,8 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         }
     }
     let devs: Vec<f64> = apex_rts.iter().map(|r| (r - consensus_rt).abs()).collect();
-    let frag_apex_rt_std = std(&apex_rts);
-    let frag_apex_rt_mad = median_abs_dev(&apex_rts);
+    let frag_apex_rt_std = std_sample(&apex_rts);
+    let frag_apex_rt_mad = mad(&apex_rts);
     let frag_apex_max_dev = devs.iter().cloned().fold(0.0, f64::max);
     let frag_apex_mean_dev = mean(&devs);
     let frag_apex_agree_frac = if devs.is_empty() {

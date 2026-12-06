@@ -255,6 +255,12 @@ fn streak_pass(pts: &[Pt], n_scans: usize) -> Vec<bool> {
         let w_lo = tof.partition_point(|&t| t < c.saturating_sub(TOF_HALF_WIDTH));
         let w_hi = tof.partition_point(|&t| t <= c.saturating_add(TOF_HALF_WIDTH));
         for &i in &order[w_lo..w_hi] {
+            // A point without intensity occupies no scan. It also left `profile[s]` at 0,
+            // so the next point of that scan listed the scan again, and one scan counted
+            // towards `MIN_OCCUPIED_SCANS` once per listing.
+            if pts[i].2 == 0 {
+                continue;
+            }
             let s = pts[i].1 as usize;
             if profile[s] == 0 {
                 touched.push(s);
@@ -391,7 +397,7 @@ fn halo(pts: &[Pt], keep: &mut [bool], n_scans: usize) {
     for &i in &order {
         let (t, s, inten) = pts[i];
         let lo_s = s.saturating_sub(HALO_SCAN_HALF_WIDTH) as usize;
-        let hi_s = ((s + HALO_SCAN_HALF_WIDTH) as usize).min(n_scans - 1);
+        let hi_s = (s.saturating_add(HALO_SCAN_HALF_WIDTH) as usize).min(n_scans - 1);
         let (lo_t, hi_t) = (
             t.saturating_sub(HALO_TOF_HALF_WIDTH),
             t.saturating_add(HALO_TOF_HALF_WIDTH),
@@ -451,6 +457,20 @@ mod tests {
                 .chain(vec![300; 5])
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn points_without_intensity_do_not_make_one_scan_count_as_many() {
+        // Four empty points and then a real one, all on scan 3 of one TOF index: one
+        // occupied scan, which is no streak. Each empty point used to list the scan again.
+        let mut pts: Vec<Pt> = vec![(100, 3, 0); 4];
+        pts.push((100, 3, 9));
+        assert!(streak_pass(&pts, 8).iter().all(|&k| !k));
+        // Five occupied scans stay a streak whatever empty points lie among them.
+        let mut pts = streak(100, 0..5, 10);
+        pts.extend(streak(100, 0..5, 0));
+        let keep = streak_pass(&pts, 8);
+        assert!(keep[..5].iter().all(|&k| k));
     }
 
     #[test]

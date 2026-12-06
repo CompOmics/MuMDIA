@@ -35,6 +35,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from _lib_io import atomic_output
+
 
 def make_model(mokapot):
     """Build the mokapot model selected by MUMDIA_RESCORE_MODEL (default: logreg)."""
@@ -186,7 +188,8 @@ def main():
             "q_value": pa.array(np.zeros(len(cids), dtype=np.float64), pa.float64()),
         }
     )
-    pq.write_table(out, out_path)
+    with atomic_output(out_path) as tmp:
+        pq.write_table(out, tmp, compression="snappy")
     model_name = os.environ.get("MUMDIA_RESCORE_MODEL", "logreg")
     print(f"mokapot_worker[{model_name}]: {len(cids)} PSMs rescored (targets+decoys)")
 

@@ -39,7 +39,7 @@ import pyarrow.parquet as pq  # noqa: E402
 import torch  # noqa: E402  (already loaded by im2deep; named here to size its thread pool)
 from psm_utils import PSM, PSMList  # noqa: E402
 
-from _lib_io import write_engine_table  # noqa: E402
+from _lib_io import atomic_output, write_engine_table  # noqa: E402
 from _torch_threads import capped_threads, thread_cap  # noqa: E402
 
 # Rows per `im2deep.predict` call: bounds the PSMList and feature-matrix memory.
@@ -58,7 +58,7 @@ def main():
 
     tbl = pq.read_table(in_path)
     ids = tbl.column("id").to_numpy()
-    pforms = tbl.column("peptidoform").to_pylist()
+    pforms = tbl.column("peptidoform")  # Arrow; a chunk's strings exist while it is predicted
     charges = tbl.column("charge").to_numpy().astype(np.int64)
     mz = tbl.column("precursor_mz").to_numpy().astype(np.float64)
 
@@ -70,8 +70,8 @@ def main():
     for start in range(0, len(pforms), _CHUNK):
         end = min(start + _CHUNK, len(pforms))
         psms = PSMList(psm_list=[
-            PSM(peptidoform=f"{pforms[i]}/{charges[i]}", spectrum_id=str(i))
-            for i in range(start, end)
+            PSM(peptidoform=f"{pf}/{charges[i]}", spectrum_id=str(i))
+            for i, pf in enumerate(pforms.slice(start, end - start).to_pylist(), start)
         ])
         ccs[start:end] = np.asarray(im2deep.predict(psms, predict_kwargs=kwargs),
                                     dtype=np.float64)
@@ -81,11 +81,12 @@ def main():
     bad = ~(np.isfinite(im) & (im > 0))
     if bad.any():
         sys.exit(f"im2deep_worker: {int(bad.sum())} predictions are not a finite positive 1/K0")
-    write_engine_table(pa.table({
-        "id": pa.array(ids, pa.uint32()),
-        "ccs": pa.array(ccs.astype(np.float32), pa.float32()),
-        "predicted_im": pa.array(im, pa.float64()),
-    }), out_path)
+    with atomic_output(out_path) as tmp:
+        write_engine_table(pa.table({
+            "id": pa.array(ids, pa.uint32()),
+            "ccs": pa.array(ccs.astype(np.float32), pa.float32()),
+            "predicted_im": pa.array(im, pa.float64()),
+        }), tmp)
     print(f"im2deep_worker: {len(ids)} precursors written", flush=True)
 
 

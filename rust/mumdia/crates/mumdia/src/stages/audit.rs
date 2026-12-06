@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use mumdia_core::rejection::RejectionReason;
-use mumdia_io::table::{write_table, Col, TableFile};
+use mumdia_io::table::{Col, TableFile, TableWriter, WRITE_TABLE_CHUNK_ROWS};
 use serde_json::json;
 use tracing::info;
 
@@ -64,9 +64,9 @@ pub fn run(p: AuditParams) -> Result<u64> {
     let lib = TableFile::open(p.library_precursors)
         .with_context(|| format!("audit: reading library precursors {}", p.library_precursors))?;
     let cid = lib.u32("candidate_id")?;
-    let pform = lib.str("peptidoform")?;
+    let mut pform = lib.str("peptidoform")?;
     let charge = lib.i32("charge")?;
-    let label = lib.str("label")?;
+    let mut label = lib.str("label")?;
     let protein = if p.entrapment_substr.is_empty() {
         None
     } else {
@@ -151,86 +151,103 @@ pub fn run(p: AuditParams) -> Result<u64> {
 
     // Output columns.
     // The library's own columns (candidate_id, peptidoform, charge, label) are written as
-    // read: the table has one row per library row, in library order.
-    let mut run_c: Vec<String> = Vec::with_capacity(n);
-    let mut entrap_c: Vec<bool> = Vec::with_capacity(n);
-    let mut f_generated: Vec<bool> = Vec::with_capacity(n);
-    let mut f_traces: Vec<bool> = Vec::with_capacity(n);
-    let mut f_variant: Vec<bool> = Vec::with_capacity(n);
-    let mut f_td_winner: Vec<bool> = Vec::with_capacity(n);
-    let mut f_prec_fdr: Vec<bool> = Vec::with_capacity(n);
-    let mut f_pep_fdr: Vec<bool> = Vec::with_capacity(n);
-    let mut f_reported: Vec<bool> = Vec::with_capacity(n);
-    let mut reason_c: Vec<String> = Vec::with_capacity(n);
+    // read: the table has one row per library row, in library order. Written a chunk at a
+    // time, in the chunks `write_table` cuts a whole table into (so the file is the same
+    // file): the run id and the reason are one string per row, and for a library of tens of
+    // millions of candidates the two columns held whole were gigabytes of copies of a
+    // handful of strings.
+    let mut writer = TableWriter::new(p.out);
+    let mut n_traced = 0u64;
 
     // Waterfall counters.
     let mut waterfall: HashMap<&'static str, u64> = HashMap::new();
 
-    for i in 0..n {
-        let c = cid[i];
-        let is_decoy = label[i] == "decoy";
-        let traces = extracted.contains(&c);
-        let variant = competed.contains(&c);
-        let q = q_by_cid.get(&c).copied();
-        let in_scored = q.is_some();
-        let passed_prec = q.map(|v| v <= p.q_threshold).unwrap_or(false);
-        let passed_pep = pepq_by_cid
-            .get(&c)
-            .map(|v| *v <= p.q_threshold)
-            .unwrap_or(passed_prec); // fall back to precursor gate when no peptide-q
+    let mut start = 0usize;
+    loop {
+        let end = (start + WRITE_TABLE_CHUNK_ROWS).min(n);
+        let k = end - start;
+        let mut entrap_c: Vec<bool> = Vec::with_capacity(k);
+        let mut f_traces: Vec<bool> = Vec::with_capacity(k);
+        let mut f_variant: Vec<bool> = Vec::with_capacity(k);
+        let mut f_td_winner: Vec<bool> = Vec::with_capacity(k);
+        let mut f_prec_fdr: Vec<bool> = Vec::with_capacity(k);
+        let mut f_pep_fdr: Vec<bool> = Vec::with_capacity(k);
+        let mut f_reported: Vec<bool> = Vec::with_capacity(k);
+        let mut reason_c: Vec<String> = Vec::with_capacity(k);
+        for i in start..end {
+            let c = cid[i];
+            let is_decoy = label[i] == "decoy";
+            let traces = extracted.contains(&c);
+            let variant = competed.contains(&c);
+            let q = q_by_cid.get(&c).copied();
+            let in_scored = q.is_some();
+            let passed_prec = q.map(|v| v <= p.q_threshold).unwrap_or(false);
+            let passed_pep = pepq_by_cid
+                .get(&c)
+                .map(|v| *v <= p.q_threshold)
+                .unwrap_or(passed_prec); // fall back to precursor gate when no peptide-q
 
-        // Earliest rejection reason along the ladder.
-        let reason: RejectionReason = if !traces {
-            // Extraction produced no accepted row for this candidate; it records no reason.
-            RejectionReason::DidNotSurviveExtraction
-        } else if !variant {
-            if is_decoy {
-                RejectionReason::OutcompetedByDecoy
+            // Earliest rejection reason along the ladder.
+            let reason: RejectionReason = if !traces {
+                // Extraction produced no accepted row for this candidate; it records no reason.
+                RejectionReason::DidNotSurviveExtraction
+            } else if !variant {
+                if is_decoy {
+                    RejectionReason::OutcompetedByDecoy
+                } else {
+                    RejectionReason::OutcompetedByTarget
+                }
+            } else if !in_scored {
+                // Competed, and no row of the scored table: the rescore prefilter
+                // (`rescore.prefilter_keep_decoys`) removed it before the classifier, so it
+                // has no q to fail. It used to read as a failed precursor FDR.
+                RejectionReason::PrefilteredBeforeRescore
+            } else if !passed_prec {
+                RejectionReason::FailedPrecursorFdr
+            } else if !passed_pep {
+                RejectionReason::FailedPeptideFdr
+            } else if is_decoy {
+                // Passed every gate, and the report never writes a decoy (docs/30 R7).
+                RejectionReason::RemovedDuringReporting
             } else {
-                RejectionReason::OutcompetedByTarget
-            }
-        } else if !passed_prec {
-            RejectionReason::FailedPrecursorFdr
-        } else if !passed_pep {
-            RejectionReason::FailedPeptideFdr
-        } else if is_decoy {
-            // Passed every gate, and the report never writes a decoy (docs/30 R7).
-            RejectionReason::RemovedDuringReporting
-        } else {
-            RejectionReason::Reported
-        };
-        *waterfall.entry(reason.code()).or_insert(0) += 1;
+                RejectionReason::Reported
+            };
+            *waterfall.entry(reason.code()).or_insert(0) += 1;
+            n_traced += traces as u64;
 
-        run_c.push(p.run_id.to_string());
-        entrap_c.push(
-            protein
-                .as_ref()
-                .is_some_and(|pr| pr[i].contains(p.entrapment_substr)),
-        );
-        f_generated.push(true); // in the search space by construction
-        f_traces.push(traces);
-        f_variant.push(variant);
-        f_td_winner.push(in_scored);
-        f_prec_fdr.push(passed_prec);
-        f_pep_fdr.push(passed_pep && passed_prec);
-        // One definition of "reported": the rejection reason. The flag used to repeat
-        // the precursor gate alone, so a row could read `reported = true` next to
-        // `FAILED_PEPTIDE_FDR`, and a decoy could be reported (docs/30 R7). The gate
-        // diagnostics keep their own columns above.
-        f_reported.push(reason == RejectionReason::Reported);
-        reason_c.push(reason.code().to_string());
-    }
-
-    let rows = write_table(
-        p.out,
-        vec![
-            Col::Str("run_id".into(), run_c),
-            Col::U32("precursor_id".into(), cid),
-            Col::Str("modified_sequence".into(), pform),
-            Col::I32("charge".into(), charge),
-            Col::Str("target_decoy_label".into(), label),
+            entrap_c.push(
+                protein
+                    .as_ref()
+                    .is_some_and(|pr| pr[i].contains(p.entrapment_substr)),
+            );
+            f_traces.push(traces);
+            f_variant.push(variant);
+            f_td_winner.push(in_scored);
+            f_prec_fdr.push(passed_prec);
+            // The precursor gate and the peptide gate, as the column is documented.
+            f_pep_fdr.push(passed_pep && passed_prec);
+            // One definition of "reported": the rejection reason. The flag used to repeat
+            // the precursor gate alone, so a row could read `reported = true` next to
+            // `FAILED_PEPTIDE_FDR`, and a decoy could be reported (docs/30 R7). The gate
+            // diagnostics keep their own columns above.
+            f_reported.push(reason == RejectionReason::Reported);
+            reason_c.push(reason.code().to_string());
+        }
+        writer.write_cols(vec![
+            Col::Str("run_id".into(), vec![p.run_id.to_string(); k]),
+            Col::U32("precursor_id".into(), cid[start..end].to_vec()),
+            Col::Str(
+                "modified_sequence".into(),
+                pform[start..end].iter_mut().map(std::mem::take).collect(),
+            ),
+            Col::I32("charge".into(), charge[start..end].to_vec()),
+            Col::Str(
+                "target_decoy_label".into(),
+                label[start..end].iter_mut().map(std::mem::take).collect(),
+            ),
             Col::Bool("entrapment_label".into(), entrap_c),
-            Col::Bool("candidate_generated".into(), f_generated),
+            // in the search space by construction
+            Col::Bool("candidate_generated".into(), vec![true; k]),
             // artifact resolution: an accepted peak == present in psms
             Col::Bool("traces_extracted".into(), f_traces.clone()),
             Col::Bool("peak_generated".into(), f_traces.clone()),
@@ -241,12 +258,30 @@ pub fn run(p: AuditParams) -> Result<u64> {
             Col::Bool("passed_peptide_fdr".into(), f_pep_fdr),
             Col::Bool("reported".into(), f_reported),
             Col::Str("rejection_reason".into(), reason_c),
-        ],
-    )?;
+        ])?;
+        start = end;
+        // A zero-row library still writes its one empty chunk, which fixes the schema.
+        if start >= n {
+            break;
+        }
+    }
+    let rows = writer.close()?;
 
     // Stage-level metrics + waterfall (P0.4), written next to the audit table.
     let n_extracted = extracted.len() as u64;
     let n_competed = competed.len() as u64;
+    // The recall counts the library's candidates that were extracted. `extracted` counts
+    // every id of the psms table, and against another library than the one it was extracted
+    // from that is more ids than the library has: a recall above 1.
+    if n_extracted > n_traced {
+        tracing::warn!(
+            psms = p.psms,
+            extracted = n_extracted,
+            in_library = n_traced,
+            "audit: the psms table holds candidates the library does not; is it this \
+             library's extraction?"
+        );
+    }
     let n_reported = *waterfall.get("REPORTED").unwrap_or(&0);
     let metrics = json!({
         "run_id": p.run_id,
@@ -256,7 +291,7 @@ pub fn run(p: AuditParams) -> Result<u64> {
         "extracted": n_extracted,
         "competed": n_competed,
         "reported": n_reported,
-        "trace_recall": n_extracted as f64 / (n.max(1) as f64),
+        "trace_recall": n_traced as f64 / (n.max(1) as f64),
         "waterfall": waterfall.iter().map(|(k, v)| (k.to_string(), *v)).collect::<std::collections::BTreeMap<_, _>>(),
     });
     mumdia_io::json::write_json(&format!("{}.metrics.json", p.out), &metrics)?;
@@ -284,6 +319,92 @@ pub fn run(p: AuditParams) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mumdia_io::table::write_table;
+
+    /// A candidate that competed and is no row of the scored table was removed by the
+    /// rescore prefilter: it has no q to fail, and says so. Over more rows than one chunk,
+    /// so the chunked writer's seams are read back too; and candidates of the psms table
+    /// that the library does not hold do not lift the recall above 1.
+    #[test]
+    fn a_prefiltered_candidate_is_not_a_failed_precursor_fdr() {
+        let n = WRITE_TABLE_CHUNK_ROWS as u32 + 5_000;
+        let lib = tmp("lib_pre.parquet");
+        let psms = tmp("psms_pre.parquet");
+        let comp = tmp("comp_pre.parquet");
+        let scored = tmp("scored_pre.parquet");
+        let out = tmp("audit_pre.parquet");
+        let cids: Vec<u32> = (0..n).collect();
+        let labels: Vec<&str> = cids
+            .iter()
+            .map(|c| if c % 5 == 4 { "decoy" } else { "target" })
+            .collect();
+        write_lib(&lib, &cids, &labels);
+        // Every candidate extracted and competed, with ten ids of another library; the
+        // prefilter kept every third, of which every second fails the precursor q.
+        let mut extracted = cids.clone();
+        extracted.extend(n + 100..n + 110);
+        write_cid_only(&psms, &extracted);
+        write_cid_only(&comp, &cids);
+        let kept: Vec<u32> = cids.iter().copied().filter(|c| c % 3 == 0).collect();
+        write_table(
+            &scored,
+            vec![
+                Col::U32("candidate_id".into(), kept.clone()),
+                Col::F64(
+                    "precursor_q".into(),
+                    kept.iter()
+                        .map(|c| if c % 2 == 0 { 0.001 } else { 0.5 })
+                        .collect(),
+                ),
+            ],
+        )
+        .unwrap();
+        let rows = run(AuditParams {
+            library_precursors: &lib,
+            psms: &psms,
+            competed: &comp,
+            scored: &scored,
+            out: &out,
+            q_threshold: 0.01,
+            run_id: "t",
+            entrapment_substr: "",
+        })
+        .unwrap();
+        assert_eq!(rows, n as u64);
+        let a = TableFile::open(&out).unwrap();
+        assert_eq!(a.u32("precursor_id").unwrap(), cids);
+        assert_eq!(a.str("target_decoy_label").unwrap(), labels);
+        assert!(a.str("run_id").unwrap().iter().all(|r| r == "t"));
+        let reason = a.str("rejection_reason").unwrap();
+        let winner = a.bool("target_decoy_winner").unwrap();
+        let passed = a.bool("passed_precursor_fdr").unwrap();
+        for &c in &[0u32, 1, 2, 3, 4, 9, 65_535, 65_536, 65_537, 65_538, n - 1] {
+            let i = c as usize;
+            let want = if c % 3 != 0 {
+                "PREFILTERED_BEFORE_RESCORE"
+            } else if c % 2 != 0 {
+                "FAILED_PRECURSOR_FDR"
+            } else if labels[i] == "decoy" {
+                "REMOVED_DURING_REPORTING"
+            } else {
+                "REPORTED"
+            };
+            assert_eq!(reason[i], want, "candidate {c}");
+            assert_eq!(winner[i], c % 3 == 0, "candidate {c}");
+            assert_eq!(passed[i], c % 6 == 0, "candidate {c}");
+        }
+        assert_eq!(
+            a.str("modified_sequence").unwrap()[65_537],
+            "PEP65537",
+            "the library's own strings survive the chunk seam"
+        );
+        let m: serde_json::Value =
+            mumdia_io::json::read_json(&format!("{out}.metrics.json")).unwrap();
+        let prefiltered = cids.iter().filter(|c| *c % 3 != 0).count();
+        assert_eq!(m["waterfall"]["PREFILTERED_BEFORE_RESCORE"], prefiltered);
+        assert_eq!(m["extracted"], n as u64 + 10);
+        assert_eq!(m["trace_recall"], 1.0);
+    }
 
     fn tmp(name: &str) -> String {
         // Unique per process: a fixed name races when two `cargo test` runs share a
