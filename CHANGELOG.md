@@ -494,6 +494,71 @@ than a number. Both are recorded in every run's `manifest.json`.
   records that source, as the single-run manifest does. A base-model re-prediction that
   failed is reported to every run instead of being started again by each.
 
+- **Top-K peak enumeration no longer returns flank steps as peaks.** `peaks::enumerate_peaks`
+  took a value as a local maximum when it exceeded its left neighbour and was at least its
+  right one, so every flat step on a rising flank of an integer fragment-count profile
+  (`[0, 1, 1, 6, 3, 0]`) was a peak and took one of the K slots. A flat run is now one maximum,
+  at its left edge, only when the profile is strictly lower on both sides; non-finite values
+  are skipped. It changes the peaks of `extract.retain_top_peaks` (5 in the diaPASEF recipe,
+  so the candidates `retrace.repick` chooses among), `extract.promote_top_peaks`,
+  `extract.gate_support_peaks` and `retrace.q1_repick` (automatic on ZT Scan input). With all
+  four at their defaults on other input, nothing changes. Not yet measured
+  (docs/09_extract.md section 7).
+- **diaPASEF retrace: the patched `psms_extracted` is consistent at the re-picked apex.**
+  After a re-pick, `apex_im_mad` and `ms1_apex_im` were still those of the apex and the 1/K0
+  extract had chosen, and the ion-mobility features compared them with the new `apex_im`; both
+  are now read from the raw events at the new apex. `ms1_isom1` stayed extract's sum over the
+  whole MS1 scan beside a `ms1_mono` summed in one 1/K0 band, so the M-1 ratio compared two
+  different volumes; it is now summed at the apex in the band and frames the `ms1_mono` point
+  reads. The columns are patched where the table has them (docs/09_extract.md section 9).
+- **diaPASEF retrace: fragments without a centroid are rebuilt, and `frag_obs_mz` follows the
+  raw events.** A fragment row extract left without a trace was copied as it was, so a
+  fragment whose single-ion centroids `convert.tdf_min_points` 2 had dropped never got its raw
+  signal back. Such a row is now summed on the grid its candidate's other rows share and keeps
+  the trace when there is signal inside the RT window. `frag_obs_mz` of a rebuilt fragment row
+  is the m/z of its raw events around the apex instead of extract's centroid average over the
+  whole window. The rows of one candidate are rebuilt together wherever the row groups cut the
+  table. The report counts both (`recovered_fragment_rows`, `raw_obs_mz_fragment_rows`). Not
+  yet measured; the recovered rows add summation time to retrace.
+- **diaPASEF: an interferent in another mobility band no longer drops a fragment from
+  `apex_im`.** Under `extract.im_gate`, extract took each fragment's nearest peak in m/z and
+  then tested its 1/K0, so a nearer peak outside the candidate's window cost the fragment its
+  own peak inside it. The nearest peak is now taken among the admitted ones
+  (`spectra::nearest_peak_where`). With the gate off the values are unchanged.
+- **diaPASEF conversion: a slot's 1/K0 bounds are those of its own scans.**
+  `window_im_lower` / `window_im_upper` read the 1/K0 of the slot's exclusive end scan, one
+  scan past its last. The spectra of a diaPASEF run change by that one scan's 1/K0 in the
+  lower bound; reconvert to compare bytes.
+
+### Changed
+
+- **diaPASEF second pass: the 1/K0 window floor follows the fragments' mobility width, not the
+  first-pass window (docs/12, "Second pass"; docs/35_diapasef.md section 7).** The second pass
+  floored each run's 1/K0 window at its first-pass `w_im`, measured at 0.033-0.034. The
+  decoy-corrected sizing and the 1.3 multiplier have since taken first-pass windows to
+  0.05-0.07 on low-input runs, so the floor left the second pass little 1/K0 specificity. The
+  width the second pass fits (the run-to-run alignment error) is now widened by the fragment
+  half-width in quadrature, `hypot(w_im, 0.021)`, and capped at the first-pass `w_im`;
+  `cal.json` records the rule and the fitted width. No key. **Not measured:** it needs the
+  multi-run diaPASEF entrapment and arm T9 before a release. 3D runs are unchanged.
+- **The 1/K0 calibration is fitted robustly (docs/08_rt_im_train.md section 7).** The
+  per-charge CCS map was an ordinary least-squares line over seed anchors, which
+  `relax_im_mass_anchors` admits up to q 0.05, and a false anchor's 1/K0 is another ion's. It
+  is now iteratively reweighted with Tukey's bisquare on a MAD scale, from the least-squares
+  line; with fewer than 20 anchors it is least squares as before. Deterministic. Not yet
+  measured against the previous fit. 3D runs are unchanged.
+- **The diaPASEF recipe sets `rt_im_train.anchor_x_filter` and `rescore.shadow_im_tolerance`
+  0.03 (`configs/examples/diapasef.json`; docs/35_diapasef.md section 9).** The x-domain filter
+  is the documented precondition of the bootstrap search that `multihead_anchors = auto`
+  chooses on 1/K0 data. The shadow demotion's 1/K0 term is set to twice the retrace band
+  half-width, beyond which two candidates' raw summation bands do not overlap. Both engine
+  defaults stay off. The tolerance is a derivation, not a measurement (arm T6, with
+  entrapment, is owed).
+- **A diaPASEF search with its 1/K0 evidence keys off says so.** `run` and `run-experiment`
+  log a warning that names which of `extract.im_gate`, `features.im_features` and
+  `retrace.enabled` are off and points to the recipe. The defaults stay off until their
+  paired entrapment arm is measured (docs/35_diapasef.md section 14, T12).
+
 ## [0.16.0] - 2026-11-30
 
 ### Added

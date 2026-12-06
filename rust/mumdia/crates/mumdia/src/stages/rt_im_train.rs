@@ -54,17 +54,53 @@ pub struct RtImTrainParams<'a> {
     pub im_psms: Option<&'a str>,
 }
 
-/// Where a run's 1/K0 window floor came from, when the second pass raised it
-/// (`run_experiment::search_second_pass`): the configured `im_window_min`, the first pass's
-/// `w_im` and the `cal.json` it was read from. The floor applied is the larger of the two,
-/// and it is what `cfg.im_window_min` already holds. The final pass of a run recalibrated
-/// from its bootstrap search (`rt_bootstrap::Recal`) floors the same way at the bootstrap
-/// pass's `w_im`, recorded in the same field with `source` its `rt_bootstrap/cal.json`.
+/// Where a run's 1/K0 window floor came from: the configured `im_window_min`, an earlier
+/// pass's `w_im` and the `cal.json` it was read from. Two rules, by `fragment_width`:
+///
+/// - `false`, the final pass of a run recalibrated from its bootstrap search
+///   (`rt_bootstrap::Recal`): the floor is the larger of the configured value and the
+///   bootstrap pass's `w_im`, and it is what `cfg.im_window_min` already holds.
+/// - `true`, the second pass of match-between-runs
+///   (`run_experiment::search_second_pass`): `cfg.im_window_min` is the configured value,
+///   and the width fitted here is widened by the fragment mobility half-width in quadrature
+///   and capped at the first pass's `w_im` (`fragment_width_w_im`).
 #[derive(Clone, Copy, Debug)]
 pub struct ImWindowFloor<'a> {
     pub configured: f64,
     pub first_pass_w_im: f64,
     pub source: &'a str,
+    pub fragment_width: bool,
+}
+
+/// Half-width in 1/K0 (V s cm^-2) that holds one precursor's fragment centroids around its
+/// apex 1/K0: the 1/K0 gate tests every fragment centroid against the window, and a centroid
+/// of a few ions scatters over its ion's mobility peak, where the anchors' residual that
+/// sizes `w_im` is the error of a median over all fragments. Narrowing the first-pass window
+/// to `apex_im +/- 0.020` lost no identifications and `+/- 0.012` lost 1.4%
+/// (docs/35_diapasef.md section 12), and the raw summation band is flat from 0.012 to 0.020
+/// (section 6). An assumption until the second pass is measured with it (arm T9 and the
+/// multi-run entrapment, docs/35 section 14).
+pub(crate) const FRAG_IM_HALF_WIDTH: f64 = 0.021;
+
+/// The second pass's 1/K0 half-window from the width `fitted` on its own anchors and the
+/// run's first-pass `w_im`.
+///
+/// The second pass predicts a precursor's 1/K0 from its consensus over the runs, so its
+/// anchors' residual is the run-to-run alignment error alone (0.008-0.010), and a window
+/// that narrow cuts fragment centroids off the precursor's own mobility peak. The alignment
+/// error and the fragments' scatter around the apex are independent, so they add in
+/// quadrature: `hypot(fitted, FRAG_IM_HALF_WIDTH)`. The first pass's `w_im` caps it: that
+/// window also holds the library's prediction error, which the consensus removes, so the
+/// second pass is never wider than the first unless its own fit is.
+///
+/// Through 0.16.0 the floor was the first pass's `w_im` itself. That was measured at
+/// 0.033-0.034; the decoy-corrected sizing and the 1.3 multiplier have since taken it to
+/// 0.05-0.07 on low-input runs, where it left the second pass little 1/K0 specificity.
+pub(crate) fn fragment_width_w_im(fitted: f64, first_pass_w_im: f64) -> f64 {
+    fitted
+        .hypot(FRAG_IM_HALF_WIDTH)
+        .min(first_pass_w_im)
+        .max(fitted)
 }
 
 /// `calibration_status` of a run with fewer than two target anchors: no iRT -> RT mapping,
@@ -824,7 +860,7 @@ fn run_impl(p: RtImTrainParams, keep_windows: bool) -> Result<(Written, Option<R
     } else {
         CidJoin::new(&lib.cid)
     };
-    let fit = fit_anchors(
+    let mut fit = fit_anchors(
         p.seed_psms,
         p.cfg,
         &join,
@@ -835,6 +871,25 @@ fn run_impl(p: RtImTrainParams, keep_windows: bool) -> Result<(Written, Option<R
     )?;
     // Its hash-map form has drop glue, so end it here explicitly.
     drop(join);
+    // The second pass's 1/K0 window: the fitted width with the fragment half-width. An
+    // uncalibrated library window (`fallback_windows = library`) is no alignment width and
+    // stays as configured.
+    if let (Some(f), Some(c)) = (
+        p.im_window_floor.filter(|f| f.fragment_width),
+        fit.im.as_mut().filter(|c| c.sizing != IM_FALLBACK_SIZING),
+    ) {
+        let fitted = c.w_im;
+        c.w_im = fragment_width_w_im(fitted, f.first_pass_w_im);
+        c.fitted_w_im = Some(fitted);
+        info!(
+            fitted_w_im = fitted,
+            first_pass_w_im = f.first_pass_w_im,
+            frag_im_half_width = FRAG_IM_HALF_WIDTH,
+            w_im = c.w_im,
+            "rt-im-train: second pass, 1/K0 window from the fitted width and the fragment \
+             half-width, capped at the first pass's"
+        );
+    }
     write_windows(
         &fit,
         &ApplyParams {
@@ -1888,6 +1943,13 @@ fn write_windows(
                 "first_pass_w_im": f.first_pass_w_im,
                 "source": f.source,
             });
+            // The second pass's rule: `floor` is what the fitted width was raised to.
+            if let (true, Some(c)) = (f.fragment_width, im) {
+                cal_json["im_window_floor"]["rule"] = json!("fragment_width");
+                cal_json["im_window_floor"]["frag_im_half_width"] = json!(FRAG_IM_HALF_WIDTH);
+                cal_json["im_window_floor"]["fitted_w_im"] = json!(c.fitted_w_im);
+                cal_json["im_window_floor"]["floor"] = json!(c.fitted_w_im.map(|_| c.w_im));
+            }
         }
     }
     mumdia_io::json::write_json(p.out_cal, &cal_json)?;
@@ -2168,6 +2230,9 @@ type ImCoefs = (
 struct ImCal {
     coefs: ImCoefs,
     w_im: f64,
+    /// The width fitted on this pass's anchors, where the second pass's fragment-width rule
+    /// replaced it in `w_im` ([`fragment_width_w_im`]); `None` everywhere else.
+    fitted_w_im: Option<f64>,
     /// The decoy-corrected seed sizing, when configured.
     seed: Option<SeedImEstimate>,
     /// `holdout`, or `holdout_fallback_in_sample` (the `w_rt_sizing` vocabulary).
@@ -2186,6 +2251,7 @@ impl ImCal {
         ImCal {
             coefs: ((0.0, 1.0), Default::default()),
             w_im,
+            fitted_w_im: None,
             seed: None,
             sizing: IM_FALLBACK_SIZING,
             n_train: 0,
@@ -2208,9 +2274,75 @@ fn im_predict(coefs: &ImCoefs, pred_im: f64, mz: f64, charge: i32) -> f64 {
     ccs_to_im(a + b * im_to_ccs(pred_im, mz, charge), mz, charge)
 }
 
-/// Least-squares `obs_ccs = a + b * pred_ccs`, globally and per charge. The anchors are in a
-/// fixed order (sorted by candidate id) and the per-charge map is ordered, so the fit is
-/// deterministic.
+/// Fewest anchors [`robust_line`] reweights; with fewer the line is ordinary least squares,
+/// because a robust scale from a handful of residuals is itself noise.
+const ROBUST_LINE_MIN_POINTS: usize = 20;
+/// Tukey's bisquare tuning constant in robust standard deviations: 95% of least squares'
+/// efficiency on Gaussian residuals, no weight at all beyond it.
+const BISQUARE_C: f64 = 4.685;
+
+/// The line `y = slope * x + intercept` by iteratively reweighted least squares with
+/// Tukey's bisquare weights on a MAD scale, started from the least-squares line.
+///
+/// The 1/K0 anchors are seed PSMs at a q cut, and `relax_im_mass_anchors` takes that cut up
+/// to 0.05: one anchor in twenty is then a false match whose observed 1/K0 is another ion's,
+/// anywhere in the mobility range. Least squares gives each of them full weight and they
+/// tilt the map, per charge most where a charge has few anchors; here an anchor more than
+/// [`BISQUARE_C`] robust standard deviations off the line has none. On clean anchors the
+/// weights are near 1 and the line is the least-squares one to within its own error.
+///
+/// Deterministic: the points are summed in the order given and the iteration count is
+/// bounded. The least-squares line is kept below [`ROBUST_LINE_MIN_POINTS`] points, when
+/// the residual scale is zero or not finite (more than half the points on the line), and
+/// if the reweighted system becomes degenerate.
+fn robust_line(x: &[f64], y: &[f64]) -> (f64, f64) {
+    let (mut slope, mut intercept) = linear_fit(x, y);
+    if x.len() < ROBUST_LINE_MIN_POINTS {
+        return (slope, intercept);
+    }
+    for _ in 0..30 {
+        let abs: Vec<f64> = x
+            .iter()
+            .zip(y)
+            .map(|(x, y)| (y - (slope * x + intercept)).abs())
+            .collect();
+        let scale = MAD_TO_SIGMA * percentile(&abs, 0.5);
+        if !(scale.is_finite() && scale > 0.0) {
+            break;
+        }
+        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for ((&xi, &yi), &r) in x.iter().zip(y).zip(&abs) {
+            let u = r / (BISQUARE_C * scale);
+            if u < 1.0 {
+                let w = (1.0 - u * u).powi(2);
+                sw += w;
+                sx += w * xi;
+                sy += w * yi;
+                sxx += w * xi * xi;
+                sxy += w * xi * yi;
+            }
+        }
+        let denom = sw * sxx - sx * sx;
+        // Relative, unlike `linear_fit`: the weights are not integers, so equal x leave a
+        // rounding residue rather than an exact zero.
+        if !(denom.is_finite() && denom.abs() > 1e-9 * (sw * sxx).abs()) {
+            break;
+        }
+        let b = (sw * sxy - sx * sy) / denom;
+        let a = (sy - b * sx) / sw;
+        let moved = |new: f64, old: f64| (new - old).abs() > 1e-10 * old.abs().max(1.0);
+        let done = !moved(b, slope) && !moved(a, intercept);
+        (slope, intercept) = (b, a);
+        if done {
+            break;
+        }
+    }
+    (slope, intercept)
+}
+
+/// Robust `obs_ccs = a + b * pred_ccs` ([`robust_line`]), globally and per charge. The
+/// anchors are in a fixed order (sorted by candidate id) and the per-charge map is ordered,
+/// so the fit is deterministic.
 fn fit_im_coefs(anchors: &[&ImAnchor], min_per_charge: usize) -> ImCoefs {
     use mumdia_core::constants::im_to_ccs;
     let ccs = |a: &ImAnchor| {
@@ -2220,7 +2352,7 @@ fn fit_im_coefs(anchors: &[&ImAnchor], min_per_charge: usize) -> ImCoefs {
         )
     };
     let (x, y): (Vec<f64>, Vec<f64>) = anchors.iter().map(|a| ccs(a)).unzip();
-    let (b, a) = linear_fit(&x, &y);
+    let (b, a) = robust_line(&x, &y);
     let mut by_z: std::collections::BTreeMap<i32, (Vec<f64>, Vec<f64>)> = Default::default();
     for an in anchors {
         let (px, py) = ccs(an);
@@ -2232,7 +2364,7 @@ fn fit_im_coefs(anchors: &[&ImAnchor], min_per_charge: usize) -> ImCoefs {
         .into_iter()
         .filter(|(_, (xs, _))| xs.len() >= min_per_charge.max(2))
         .map(|(z, (xs, ys))| {
-            let (bz, az) = linear_fit(&xs, &ys);
+            let (bz, az) = robust_line(&xs, &ys);
             (z, (az, bz, xs.len()))
         })
         .collect();
@@ -2281,6 +2413,7 @@ fn fit_im(anchors: &[ImAnchor], cfg: &RtImTrainConfig) -> Option<ImCal> {
     Some(ImCal {
         coefs,
         w_im: (p_resid * cfg.im_window_multiplier).max(cfg.im_window_min),
+        fitted_w_im: None,
         seed: None,
         sizing,
         n_train: anchors.len(),
@@ -2340,6 +2473,76 @@ mod tests {
         assert!(plain[(0.95 * plain.len() as f64) as usize] > 0.2);
         let (mut t2, mut d2) = (vec![0.01; 150], vec![0.2; 100]);
         assert!(decoy_corrected_quantile(&mut t2, &mut d2, 0.95, 100).is_none());
+    }
+
+    /// The second pass's 1/K0 half-window: the fitted alignment width and the fragment
+    /// half-width in quadrature, never above the first pass's width unless the fit is, and
+    /// never below the fit.
+    #[test]
+    fn the_second_pass_window_adds_the_fragment_width_in_quadrature() {
+        let f = FRAG_IM_HALF_WIDTH;
+        // A consensus alignment of 0.009 under a first pass of 0.034: about 0.023.
+        let w = fragment_width_w_im(0.009, 0.034);
+        assert_eq!(w, 0.009f64.hypot(f));
+        assert!(w > f && w < 0.034, "{w}");
+        // A perfect alignment still leaves the fragments their half-width.
+        assert_eq!(fragment_width_w_im(0.0, 0.034), f);
+        // The first pass caps it: a wide first-pass window no longer sets the second.
+        assert_eq!(fragment_width_w_im(0.009, 0.07), w);
+        assert_eq!(fragment_width_w_im(0.009, 0.015), 0.015);
+        // A fit wider than the first pass is kept: the rule never narrows a fitted width.
+        assert_eq!(fragment_width_w_im(0.05, 0.034), 0.05);
+        assert_eq!(fragment_width_w_im(0.03, 0.034), 0.034);
+    }
+
+    /// The 1/K0 map is fitted robustly: false anchors, as a relaxed anchor cut admits them,
+    /// do not tilt it, and clean or scarce anchors give the least-squares line.
+    #[test]
+    fn the_robust_line_ignores_false_anchors_and_is_least_squares_without_them() {
+        // y = 3 + 2x with a +/-0.05 jitter; one point in twenty (5%, the relaxed q cut) is a
+        // false match far above the line, all at high x, so they tilt a least-squares fit.
+        let n = 400;
+        let x: Vec<f64> = (0..n).map(|i| 300.0 + i as f64).collect();
+        let clean: Vec<f64> = x
+            .iter()
+            .enumerate()
+            .map(|(i, x)| 3.0 + 2.0 * x + if i % 2 == 0 { 0.05 } else { -0.05 })
+            .collect();
+        let mut dirty = clean.clone();
+        for i in (n / 2..n).filter(|i| i % 10 == 3) {
+            dirty[i] += 150.0;
+        }
+        let (b_ols, _) = linear_fit(&x, &dirty);
+        let (b, a) = robust_line(&x, &dirty);
+        assert!(
+            (b_ols - 2.0).abs() > 0.02,
+            "least squares is tilted: {b_ols}"
+        );
+        assert!((b - 2.0).abs() < 1e-3 && (a - 3.0).abs() < 0.5, "{a} {b}");
+        // The same line as on the clean points, which is the least-squares one there.
+        let (b_clean, a_clean) = robust_line(&x, &clean);
+        let (b_ls, a_ls) = linear_fit(&x, &clean);
+        assert!((b_clean - b_ls).abs() < 1e-6 && (a_clean - a_ls).abs() < 1e-3);
+        assert!((b - b_clean).abs() < 1e-4, "{b} {b_clean}");
+        // Deterministic, bit for bit.
+        assert_eq!(robust_line(&x, &dirty), (b, a));
+        // Below the minimum it is least squares exactly; with every point on the line it is
+        // that line.
+        let few = ROBUST_LINE_MIN_POINTS - 1;
+        assert_eq!(
+            robust_line(&x[..few], &dirty[..few]),
+            linear_fit(&x[..few], &dirty[..few])
+        );
+        let exact: Vec<f64> = x.iter().map(|x| 3.0 + 2.0 * x).collect();
+        let (b_exact, a_exact) = robust_line(&x, &exact);
+        assert!((b_exact - 2.0).abs() < 1e-9 && (a_exact - 3.0).abs() < 1e-6);
+        // Degenerate inputs fall back as least squares does.
+        assert_eq!(robust_line(&[], &[]), linear_fit(&[], &[]));
+        let flat = vec![5.0; 30];
+        assert_eq!(
+            robust_line(&flat, &clean[..30]),
+            linear_fit(&flat, &clean[..30])
+        );
     }
 
     #[test]
@@ -2565,6 +2768,7 @@ mod tests {
             configured: cfg.im_window_min,
             first_pass_w_im: 4.0 * want.w_im,
             source: "first/cal.json",
+            fragment_width: false,
         };
         let (cal_floor, (_, f_lo, f_hi)) =
             stage_with("im_floor", true, true, &floored, Some(floor));
@@ -2584,6 +2788,38 @@ mod tests {
         );
         let i = (0..n).find(|&i| pred[i].is_some()).unwrap();
         assert!((f_hi[i].unwrap() - f_lo[i].unwrap() - 8.0 * want.w_im).abs() < 1e-12);
+        assert!(cal_floor["im_window_floor"].get("rule").is_none());
+        // The second pass's rule: `im_window_min` stays the configured one, and the fitted
+        // width is widened by the fragment half-width, up to the first pass's width.
+        for (tag, first) in [("im_frag", 0.05), ("im_frag_capped", 0.015)] {
+            let floor = ImWindowFloor {
+                configured: cfg.im_window_min,
+                first_pass_w_im: first,
+                source: "first/cal.json",
+                fragment_width: true,
+            };
+            let (cal_frag, (_, lo, hi)) = stage_with(tag, true, true, &cfg, Some(floor));
+            let w = fragment_width_w_im(want.w_im, first);
+            assert!(w > want.w_im && w <= first, "{tag}: {w}");
+            assert!(close(&cal_frag["w_im"], w), "{tag}: {}", cal_frag["w_im"]);
+            assert!(
+                close(&cal_frag["im_window_min"], cfg.im_window_min),
+                "{tag}"
+            );
+            let rec = &cal_frag["im_window_floor"];
+            assert_eq!(rec["rule"], "fragment_width", "{tag}");
+            assert!(
+                close(&rec["frag_im_half_width"], FRAG_IM_HALF_WIDTH),
+                "{tag}"
+            );
+            assert!(close(&rec["fitted_w_im"], want.w_im), "{tag}");
+            assert!(close(&rec["floor"], w), "{tag}");
+            assert!(close(&rec["first_pass_w_im"], first), "{tag}");
+            assert!(
+                (hi[i].unwrap() - lo[i].unwrap() - 2.0 * w).abs() < 1e-12,
+                "{tag}"
+            );
+        }
         // Under a relaxed anchor cut (`with_anchor_cut`) the IM anchors are the relaxed set.
         let relaxed = with_anchor_cut(
             &cfg,

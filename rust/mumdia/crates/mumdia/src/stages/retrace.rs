@@ -14,6 +14,15 @@
 //! features (which joins the chromatograms by stream order) and quant read the result
 //! unchanged. Label-blind.
 //!
+//! Three things follow the raw events as well. A fragment row extract left without a trace
+//! (no centroid for it anywhere in the window, common where `convert.tdf_min_points` drops
+//! single-ion centroids) is rebuilt on the grid its candidate's other rows share, and keeps
+//! the trace when the raw events have signal inside the RT window; otherwise it stays the
+//! empty row it was. `frag_obs_mz` of a rebuilt fragment row becomes the intensity-weighted
+//! m/z of its raw events around the apex (`APEX_MZ_HALF_POINTS`); extract's value, the
+//! centroid average over the whole window, stays where there are none. And the rows of one
+//! candidate are always rebuilt together, whatever row group they were read from.
+//!
 //! Under `retrace.repick` the apex retention time and 1/K0 centre of every candidate are
 //! first chosen again on the raw events, among extract's apex and the peaks of the
 //! `extract.retain_top_peaks` sidecar (`joint_score`), and the traces are rebuilt around
@@ -21,8 +30,11 @@
 //!
 //! Retrace then patches `psms_extracted` once, in place: `apex_rt` and `apex_im` of a
 //! re-picked candidate, the apex scalars read from the rebuilt traces (`apex_intensity`,
-//! `n_matched_fragments`, `ms1_mono`, `ms1_iso1`, `ms1_iso2`). The table keeps its schema
-//! version (v4).
+//! `n_matched_fragments`, `ms1_mono`, `ms1_iso1`, `ms1_iso2`), and `ms1_isom1`, summed at
+//! the apex in the band and frames the `ms1_mono` point there reads, so the M-1 ratio
+//! compares two sums of one band. A re-picked candidate also gets `apex_im_mad` and
+//! `ms1_apex_im` from the raw events at its new apex: extract's values describe the apex
+//! and the 1/K0 the re-pick left. The table keeps its schema version (v4).
 //!
 //! The frames inside the candidates' RT windows are decoded once and held
 //! (`convert::tims_frames::TofFrame`); the chromatograms are then streamed one row group at
@@ -63,6 +75,12 @@ const RT_MARGIN_S: f64 = 5.0;
 /// A fragment grid point must sit on an MS2 frame's RT within this (f32 rounding of the
 /// frame RT is ~1e-4 s at the end of a gradient; frames are ~60 ms apart).
 const RT_MATCH_S: f64 = 1e-3;
+
+/// `frag_obs_mz` of a rebuilt fragment row is read from the raw events of the grid point
+/// nearest the apex and this many points either side: the five scans the window-mean gate
+/// sums. Extract's value averages every centroid of the RT window, the interferents away from
+/// the peak included.
+const APEX_MZ_HALF_POINTS: usize = 2;
 
 /// Chromatogram readers a call takes beyond its first: up to its row-group count and its
 /// thread pool allow, so `--threads 1` reads on one thread; 1 + 7 is the eight readers the
@@ -237,7 +255,9 @@ enum Kind {
 /// its precursor and its own m/z are finite, its candidate has a finite 1/K0 centre, and it
 /// is an MS1 row under `retrace.ms1` or a fragment with a positive prediction. Extract
 /// evaluates the same rule when it writes a skeleton table ([`Skeleton`]), so a row it
-/// leaves as zeros is one this stage rebuilds.
+/// leaves as zeros is one this stage rebuilds. A fragment row without a grid of its own is
+/// asked about with its candidate's shared grid ([`shared_grid`]), which extract never
+/// zeroes: it wrote no trace there.
 fn row_kind(
     has_points: bool,
     precursor_mz: f64,
@@ -317,11 +337,116 @@ impl Skeleton {
 /// intensity-weighted ppm residual of its raw events against the row's m/z.
 struct RowOut {
     kind: Kind,
+    /// The grid of a fragment row that had none and got a trace (its candidate's shared
+    /// grid); `None` for every row that keeps its own axis.
+    rt: Option<Vec<f32>>,
     int: Vec<f32>,
     im: Vec<f32>,
     events: u64,
     misses: u64,
     ms1_residual_ppm: Option<f64>,
+    /// The raw sum of the grid point nearest the apex; empty for a copied row.
+    at_apex: Sum,
+    /// A rebuilt fragment row's m/z from its raw events around the apex (`frag_obs_mz`).
+    obs_mz: Option<f64>,
+}
+
+impl RowOut {
+    /// A row written as extract wrote it.
+    fn copied(int: Vec<f32>, im: Vec<f32>) -> RowOut {
+        RowOut {
+            kind: Kind::Copy,
+            rt: None,
+            int,
+            im,
+            events: 0,
+            misses: 0,
+            ms1_residual_ppm: None,
+            at_apex: Sum::default(),
+            obs_mz: None,
+        }
+    }
+}
+
+/// What one rebuilt row reads off the raw events of its planned grid points.
+struct RawTrace {
+    int: Vec<f32>,
+    /// Per-point intensity-weighted 1/K0, `+0.0` wherever the trace is `+0.0`, as extract
+    /// writes it, so both layouts decode to the same list.
+    im: Vec<f32>,
+    events: u64,
+    /// Grid points without a decoded frame.
+    misses: u64,
+    /// The sum of the point `k_apex`.
+    at_apex: Sum,
+    /// Summed intensity and intensity-weighted TOF index of the points [`sum_row`] was asked
+    /// to average.
+    w: f64,
+    tofw: f64,
+}
+
+/// The raw trace of one row over its planned `points`, in the TOF window `tof`. A fragment
+/// point has one frame; an MS1 point takes the largest sum over its frames (`ms1`, through
+/// [`Ms1Seen`]). `w`/`tofw` average the raw TOF index over the points within `tof_half` of
+/// `k_apex` (`None` for `tof_half`: every point, the MS1 mass residual's rule), and are
+/// empty without an apex point.
+fn sum_row(
+    points: &[Point],
+    tof: (u32, u32),
+    scan_im: &[f64],
+    ms1: bool,
+    k_apex: Option<usize>,
+    tof_half: Option<usize>,
+) -> RawTrace {
+    let mut t = RawTrace {
+        int: Vec::with_capacity(points.len()),
+        im: Vec::with_capacity(points.len()),
+        events: 0,
+        misses: 0,
+        at_apex: Sum::default(),
+        w: 0.0,
+        tofw: 0.0,
+    };
+    let mut seen = Ms1Seen::default();
+    for (i, (fs, scans)) in points.iter().enumerate() {
+        t.misses += fs.is_empty() as u64;
+        let sum = if ms1 {
+            seen.point_sum(fs, scans, tof, scan_im)
+        } else {
+            point_sum(fs, scans, tof, scan_im)
+        };
+        t.events += sum.n as u64;
+        let hit = sum.inten > 0.0;
+        t.int.push(if hit { sum.inten as f32 } else { 0.0 });
+        t.im.push(if hit {
+            (sum.imw / sum.inten) as f32
+        } else {
+            0.0
+        });
+        if k_apex == Some(i) {
+            t.at_apex = sum;
+        }
+        let averaged = match (tof_half, k_apex) {
+            (None, _) => true,
+            (Some(h), Some(k)) => i.abs_diff(k) <= h,
+            (Some(_), None) => false,
+        };
+        if hit && averaged {
+            t.w += sum.inten;
+            t.tofw += sum.tofw;
+        }
+    }
+    t
+}
+
+/// The one retention-time grid every row of a candidate with a grid carries (window-grid
+/// mode: its observed fragments and its MS1 rows), which a fragment row without a trace is
+/// rebuilt on. `None` when no row has a grid, or when the rows' axes differ (sparse mode,
+/// where an axis lists one fragment's own centroids and is no grid).
+fn shared_grid(rts: &[Vec<f32>]) -> Option<&[f32]> {
+    let mut grids = rts.iter().map(|g| &g[..]).filter(|g| !g.is_empty());
+    let first = grids.next()?;
+    grids.all(|g| g == first).then_some(first)
 }
 
 /// One planned grid point: the decoded frames to sum in (none: no frame at that RT; one for
@@ -367,6 +492,51 @@ impl SpanIn {
         }
         Ok(s)
     }
+
+    /// Move the rows of the last candidate out, leaving the candidates before it. A
+    /// candidate's rows are rebuilt together (an unobserved fragment takes its siblings'
+    /// grid, the M-1 sum the MS1 rows' m/z), so the rows a row group ends on wait for the
+    /// rest of their candidate in the next one ([`SpanIn::append`]).
+    fn split_last_candidate(&mut self) -> SpanIn {
+        let at = match self.cid.last() {
+            Some(&c) => self.cid.iter().rposition(|&x| x != c).map_or(0, |i| i + 1),
+            None => 0,
+        };
+        SpanIn {
+            cid: self.cid.split_off(at),
+            name: self.name.split_off(at),
+            fmz: self.fmz.split_off(at),
+            obs: self.obs.split_off(at),
+            pint: self.pint.split_off(at),
+            rt: self.rt.split_off(at),
+            int: self.int.split_off(at),
+            im: self.im.split_off(at),
+        }
+    }
+
+    /// The rows to rebuild now: those carried from the span before, then `read`, less the
+    /// rows of the last candidate, which are carried on unless this is the `last` span. Every
+    /// candidate is therefore rebuilt whole, exactly once, and the rows keep their order.
+    fn whole_candidates(carry: &mut SpanIn, read: SpanIn, last: bool) -> SpanIn {
+        let mut span = std::mem::take(carry);
+        span.append(read);
+        if !last {
+            *carry = span.split_last_candidate();
+        }
+        span
+    }
+
+    /// The rows of `o` after these, in order.
+    fn append(&mut self, mut o: SpanIn) {
+        self.cid.append(&mut o.cid);
+        self.name.append(&mut o.name);
+        self.fmz.append(&mut o.fmz);
+        self.obs.append(&mut o.obs);
+        self.pint.append(&mut o.pint);
+        self.rt.append(&mut o.rt);
+        self.int.append(&mut o.int);
+        self.im.append(&mut o.im);
+    }
 }
 
 /// The apex record of one candidate from its rebuilt rows. A candidate can straddle two
@@ -383,15 +553,29 @@ struct Apex {
     /// `ms1_mono`, `ms1_iso1`, `ms1_iso2` at the point nearest the apex, from a rebuilt MS1
     /// row; `None` where that row was not rebuilt, and extract's value stays.
     ms1: [Option<f64>; 3],
+    /// Over the rebuilt fragment rows with raw signal at the apex point: their summed
+    /// intensity, and the sum of intensity x |the point's 1/K0 - the band centre|
+    /// (`apex_im_mad` is the ratio).
+    im_w: f64,
+    im_dev: f64,
+    /// The intensity-weighted 1/K0 of the raw `ms1_mono` events at the apex point
+    /// (`ms1_apex_im`); `None` without signal there or without a rebuilt `ms1_mono` row.
+    ms1_im: Option<f64>,
+    /// The raw M-1 sum at the apex (`ms1_isom1`); `None` where it was not summed.
+    ms1_m1: Option<f64>,
 }
 
-/// A finished candidate: id, the fragment scalars (`None`: not refreshed) and the MS1 apex
-/// values.
+/// A finished candidate: id, the fragment scalars (`None`: not refreshed), the MS1 apex
+/// values, and the raw 1/K0 evidence at the apex (`im_mad` and `ms1_im`, each `None` without
+/// raw signal there).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ApexRow {
     cid: u32,
     frag: Option<(f32, i32)>,
     ms1: [Option<f64>; 3],
+    im_mad: Option<f64>,
+    ms1_im: Option<f64>,
+    ms1_m1: Option<f64>,
 }
 
 impl Apex {
@@ -402,6 +586,21 @@ impl Apex {
             inten: 0.0,
             n_matched: 0,
             ms1: [None; 3],
+            im_w: 0.0,
+            im_dev: 0.0,
+            ms1_im: None,
+            ms1_m1: None,
+        }
+    }
+
+    /// Count the raw apex point `at` of one rebuilt fragment row towards `apex_im_mad`,
+    /// around the band centre `centre` (the candidate's final `apex_im`): extract's
+    /// definition, the intensity-weighted mean absolute deviation of the fragments' 1/K0
+    /// (`stats::weighted_mean_abs_dev`), on the raw events the traces are rebuilt from.
+    fn add_fragment_im(&mut self, at: Sum, centre: f64) {
+        if at.inten > 0.0 && centre.is_finite() {
+            self.im_w += at.inten;
+            self.im_dev += at.inten * (at.imw / at.inten - centre).abs();
         }
     }
 
@@ -410,6 +609,9 @@ impl Apex {
             cid: self.cid,
             frag: (self.rebuilt > 0).then_some((self.inten as f32, self.n_matched)),
             ms1: self.ms1,
+            im_mad: (self.im_w > 0.0).then(|| self.im_dev / self.im_w),
+            ms1_im: self.ms1_im,
+            ms1_m1: self.ms1_m1,
         }
     }
 
@@ -417,11 +619,15 @@ impl Apex {
         self.rebuilt += o.rebuilt;
         self.inten += o.inten;
         self.n_matched += o.n_matched;
+        self.im_w += o.im_w;
+        self.im_dev += o.im_dev;
         for (a, b) in self.ms1.iter_mut().zip(o.ms1) {
             if a.is_none() {
                 *a = b;
             }
         }
+        self.ms1_im = self.ms1_im.or(o.ms1_im);
+        self.ms1_m1 = self.ms1_m1.or(o.ms1_m1);
     }
 }
 
@@ -497,16 +703,31 @@ fn joint_score(
     (bcos * inten[bi].ln_1p(), sx / sw)
 }
 
-/// The value of the trace point nearest `t` (the first on a tie), 0 for an empty trace.
-fn nearest_point(rt: &[f32], int: &[f32], t: f64) -> f64 {
-    let mut best = (f64::MAX, 0.0);
-    for (&r, &v) in rt.iter().zip(int) {
+/// Index of the trace point nearest `t` (the first on a tie); `None` for an empty trace or
+/// a non-finite `t`.
+fn nearest_at(rt: &[f32], t: f64) -> Option<usize> {
+    let mut best: Option<(f64, usize)> = None;
+    for (k, &r) in rt.iter().enumerate() {
         let d = (r as f64 - t).abs();
-        if d < best.0 {
-            best = (d, v as f64);
+        if d < best.map_or(f64::MAX, |b| b.0) {
+            best = Some((d, k));
         }
     }
-    best.1
+    best.map(|b| b.1)
+}
+
+/// The value of the trace point nearest `t` (the first on a tie), 0 for an empty trace.
+fn nearest_point(rt: &[f32], int: &[f32], t: f64) -> f64 {
+    nearest_at(rt, t)
+        .and_then(|k| int.get(k))
+        .map_or(0.0, |&v| v as f64)
+}
+
+/// The m/z of the M-1 isotope from the `ms1_mono` and `ms1_iso1` rows' m/z. Both carry
+/// extract's MS1 offset and the isotopes are evenly spaced, so this is extract's
+/// `(precursor_mz - spacing / z) x offset` without the charge or the offset being read here.
+fn isom1_mz(mono_mz: f64, iso1_mz: f64) -> f64 {
+    2.0 * mono_mz - iso1_mz
 }
 
 /// The decoded MS1 frames an MS1 grid point at `t` sums: the frame nearest `t` and its
@@ -835,6 +1056,9 @@ struct PatchStats {
     moved: u64,
     refreshed_fragment_scalars: u64,
     refreshed_ms1_scalars: u64,
+    /// Re-picked rows whose `apex_im_mad` or `ms1_apex_im` was read again at the new apex.
+    refreshed_im_scalars: u64,
+    refreshed_isom1: u64,
     without_record: u64,
 }
 
@@ -859,6 +1083,14 @@ fn col<'b, T: 'static>(batch: &'b RecordBatch, name: &str) -> Result<&'b T> {
 ///
 /// The null rule of the MS1 scalars: a value refreshed from a rebuilt row is written, and
 /// stays null only where extract had none and the raw trace has no signal there either.
+/// `ms1_isom1` follows it, from the raw M-1 sum.
+///
+/// The 1/K0 evidence of a re-picked row is read at its new apex: `apex_im_mad` where its
+/// fragment rows were rebuilt and `ms1_apex_im` where its `ms1_mono` row was, each null
+/// without raw signal at the apex point, as extract writes null without a matched peak. A
+/// row that was not re-picked keeps both: extract read them at the apex and around the
+/// `apex_im` the row still has. `apex_im_mad`, `ms1_apex_im` and `ms1_isom1` are patched
+/// where the table has them (an older table may not).
 fn patch_psms(
     input: &str,
     output: &str,
@@ -904,6 +1136,15 @@ fn patch_psms(
             .iter()
             .map(|c| col::<Float64Array>(&batch, c))
             .collect::<Result<_>>()?;
+        // `apex_im_mad`, `ms1_apex_im`, `ms1_isom1`: patched where the table has them.
+        const EXTRA: [&str; 3] = ["apex_im_mad", "ms1_apex_im", "ms1_isom1"];
+        let extra: Vec<Option<&Float64Array>> = EXTRA
+            .iter()
+            .map(|c| match schema.index_of(c) {
+                Ok(_) => col::<Float64Array>(&batch, c).map(Some),
+                Err(_) => Ok(None),
+            })
+            .collect::<Result<_>>()?;
         let (mut new_rt, mut new_im, mut new_ai, mut new_nm) = (
             Vec::with_capacity(n),
             Vec::with_capacity(n),
@@ -911,6 +1152,7 @@ fn patch_psms(
             Vec::with_capacity(n),
         );
         let mut new_ms1: [Vec<Option<f64>>; 3] = Default::default();
+        let mut new_extra: [Vec<Option<f64>>; 3] = Default::default();
         for r in 0..n {
             let c = cid.value(r);
             let old_im = im.is_valid(r).then(|| im.value(r));
@@ -921,14 +1163,34 @@ fn patch_psms(
             let (mut t, mut m) = (rt.value(r), old_im);
             let (mut a, mut k) = (ai.value(r), nm.value(r));
             let mut v_ms1 = old_ms1.clone();
+            // [apex_im_mad, ms1_apex_im, ms1_isom1], extract's unless patched below.
+            let mut v_extra: [Option<f64>; 3] =
+                std::array::from_fn(|j| extra[j].and_then(|a| a.is_valid(r).then(|| a.value(r))));
             if rank.value(r) == 0 {
-                if let Some((pt, pm)) = pick_of(c) {
+                let picked = pick_of(c);
+                if let Some((pt, pm)) = picked {
                     st.repicked += 1;
                     st.moved += (pt != t) as u64;
                     (t, m) = (pt, Some(pm));
                 }
                 match apex_of(c) {
                     Some(rec) => {
+                        if picked.is_some() {
+                            if rec.frag.is_some() {
+                                v_extra[0] = rec.im_mad;
+                            }
+                            if rec.ms1[0].is_some() {
+                                v_extra[1] = rec.ms1_im;
+                            }
+                            st.refreshed_im_scalars +=
+                                (rec.frag.is_some() || rec.ms1[0].is_some()) as u64;
+                        }
+                        if let Some(x) = rec.ms1_m1 {
+                            st.refreshed_isom1 += 1;
+                            if v_extra[2].is_some() || x > 0.0 {
+                                v_extra[2] = Some(x);
+                            }
+                        }
                         if let Some((ra, rk)) = rec.frag {
                             (a, k) = (ra, rk);
                             st.refreshed_fragment_scalars += 1;
@@ -955,6 +1217,9 @@ fn patch_psms(
             for (dst, v) in new_ms1.iter_mut().zip(v_ms1) {
                 dst.push(v);
             }
+            for (dst, v) in new_extra.iter_mut().zip(v_extra) {
+                dst.push(v);
+            }
         }
         let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
         let set = |cols: &mut Vec<ArrayRef>, name: &str, a: ArrayRef| -> Result<()> {
@@ -978,6 +1243,11 @@ fn patch_psms(
         )?;
         for (name, v) in ["ms1_mono", "ms1_iso1", "ms1_iso2"].iter().zip(new_ms1) {
             set(&mut cols, name, Arc::new(Float64Array::from(v)))?;
+        }
+        for ((name, v), has) in EXTRA.iter().zip(new_extra).zip(&extra) {
+            if has.is_some() {
+                set(&mut cols, name, Arc::new(Float64Array::from(v)))?;
+            }
         }
         w.write(&RecordBatch::try_new(schema.clone(), cols)?)?;
         st.rows += n as u64;
@@ -1242,6 +1512,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
     let n_readers = 1 + lease.granted();
 
     let (mut n_frag, mut n_ms1, mut unmatched, mut events) = (0u64, 0u64, 0u64, 0u64);
+    let (mut n_recovered, mut n_obs_mz) = (0u64, 0u64);
     let mut residuals: Vec<f64> = Vec::new();
     let mut t_sum = 0u128;
     let (mut pending, mut apex_done): (Option<Apex>, Vec<ApexRow>) = (None, Vec::new());
@@ -1313,10 +1584,16 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         });
         let mut sent_all = true;
         let mut next_lo = 0usize;
+        // The rows of the previous span's last candidate, which wait for the rest of it.
+        let mut carry = SpanIn::default();
         for i in 0..n_spans {
-            let span = rx_ins[i % n_readers]
+            let read = rx_ins[i % n_readers]
                 .recv()
                 .map_err(|_| anyhow!("retrace: a reader stopped early"))??;
+            let span = SpanIn::whole_candidates(&mut carry, read, i + 1 == n_spans);
+            if span.cid.is_empty() {
+                continue;
+            }
             // Every candidate up to this span's last: the frames of their windows held, then
             // their re-pick, so `apex_rt` and `centre` are final for every row of the span.
             let (lo, hi) = span_candidates(&span.cid, next_lo);
@@ -1403,10 +1680,19 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                     let c0 = s.cid[g0] as usize;
                     let t_apex = apex_rt.get(c0).copied().unwrap_or(f64::NAN);
                     let mut apex = Apex::new(s.cid[g0]);
+                    // The grid a fragment row without a trace of its own is rebuilt on.
+                    let grid = shared_grid(&s.rt[g0..g1]);
                     let out: Vec<RowOut> = (g0..g1)
                         .map(|r| {
-                            let pts = &s.rt[r][..];
+                            let own = &s.rt[r][..];
                             let c = s.cid[r] as usize;
+                            // A fragment extract never observed (no centroid, so no axis)
+                            // is summed on its candidate's grid.
+                            let lent = own.is_empty() && !s.name[r].starts_with("ms1_");
+                            let pts = match grid {
+                                Some(g) if lent => g,
+                                _ => own,
+                            };
                             let kind = if c < pmz.len() {
                                 row_kind(
                                     !pts.is_empty(),
@@ -1426,20 +1712,13 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                                 // rebuild (an observed fragment always has a non-zero
                                 // point). Copying it would publish zeros as the trace.
                                 if skeleton.is_some()
-                                    && !pts.is_empty()
+                                    && !own.is_empty()
                                     && !s.name[r].starts_with("ms1_")
                                     && s.int[r].iter().all(|&x| x == 0.0)
                                 {
                                     lost_skeleton_rows.fetch_add(1, Ordering::Relaxed);
                                 }
-                                return RowOut {
-                                    kind,
-                                    int: s.int[r].clone(),
-                                    im: s.im[r].clone(),
-                                    events: 0,
-                                    misses: 0,
-                                    ms1_residual_ppm: None,
-                                };
+                                return RowOut::copied(s.int[r].clone(), s.im[r].clone());
                             }
                             let frag = kind == Kind::Frag;
                             let slot = &mut cache[frag as usize];
@@ -1457,49 +1736,44 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                                 let m = s.fmz[r];
                                 tof_window(raw, m * (1.0 - prec_tol), m * (1.0 + prec_tol))
                             };
-                            let (mut ints, mut ims) =
-                                (Vec::with_capacity(pts.len()), Vec::with_capacity(pts.len()));
-                            let (mut ev, mut miss) = (0u64, 0u64);
-                            let (mut sw, mut stof) = (0.0f64, 0.0f64);
-                            let mut seen = Ms1Seen::default();
-                            for (fs, scans) in points {
-                                if fs.is_empty() {
-                                    miss += 1;
-                                }
-                                let sum = if frag {
-                                    point_sum(fs, scans, tof, scan_im)
-                                } else {
-                                    seen.point_sum(fs, scans, tof, scan_im)
+                            // A fragment's raw m/z is averaged around the apex, the MS1 mass
+                            // residual over the whole trace.
+                            let t = sum_row(
+                                points,
+                                tof,
+                                scan_im,
+                                !frag,
+                                nearest_at(pts, t_apex),
+                                frag.then_some(APEX_MZ_HALF_POINTS),
+                            );
+                            // A lent grid stays only with raw signal inside the RT window: a
+                            // fragment seen in the trace pad alone keeps the empty trace of a
+                            // never-observed one, as extract decides it.
+                            if lent {
+                                let inside = match pad_win {
+                                    Some((lo, hi)) if c < lo.len() => {
+                                        &t.int[chromatograms::window_span(pts, lo[c], hi[c])]
+                                    }
+                                    _ => &t.int[..],
                                 };
-                                ev += sum.n as u64;
-                                let hit = sum.inten > 0.0;
-                                ints.push(if hit { sum.inten as f32 } else { 0.0 });
-                                if frag {
-                                    // +0.0 wherever the trace is +0.0, as extract writes it,
-                                    // so both layouts decode to the same list.
-                                    ims.push(if hit {
-                                        (sum.imw / sum.inten) as f32
-                                    } else {
-                                        0.0
-                                    });
-                                } else if hit {
-                                    sw += sum.inten;
-                                    stof += sum.tofw;
+                                if !inside.iter().any(|&x| x > 0.0) {
+                                    return RowOut::copied(s.int[r].clone(), s.im[r].clone());
                                 }
                             }
-                            if !frag {
-                                // The MS1 lists carry no per-point 1/K0 (+0.0 throughout).
-                                ims = s.im[r].clone();
-                            }
-                            let ms1_residual_ppm = (!frag && s.name[r] == "ms1_mono" && sw > 0.0)
-                                .then(|| (raw.mz_of(stof / sw) - s.fmz[r]) / s.fmz[r] * 1e6);
+                            let raw_mz = (t.w > 0.0).then(|| raw.mz_of(t.tofw / t.w));
                             RowOut {
                                 kind,
-                                int: ints,
-                                im: ims,
-                                events: ev,
-                                misses: if frag { miss } else { 0 },
-                                ms1_residual_ppm,
+                                rt: lent.then(|| pts.to_vec()),
+                                int: t.int,
+                                // The MS1 lists carry no per-point 1/K0 (+0.0 throughout).
+                                im: if frag { t.im } else { s.im[r].clone() },
+                                events: t.events,
+                                misses: if frag { t.misses } else { 0 },
+                                ms1_residual_ppm: raw_mz
+                                    .filter(|_| !frag && s.name[r] == "ms1_mono")
+                                    .map(|m| (m - s.fmz[r]) / s.fmz[r] * 1e6),
+                                at_apex: t.at_apex,
+                                obs_mz: raw_mz.filter(|m| frag && m.is_finite()),
                             }
                         })
                         .collect();
@@ -1507,31 +1781,58 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                     // apex: the fragment ones when a fragment row was rebuilt, an MS1 one
                     // when its row was rebuilt.
                     if t_apex.is_finite() {
+                        let centre_c = centre.get(c0).copied().unwrap_or(f64::NAN);
+                        let (mut mono, mut iso1) = (None, None);
                         for (r, o) in (g0..g1).zip(&out) {
-                            let v = nearest_point(&s.rt[r], &o.int, t_apex);
+                            let rt_r = o.rt.as_deref().unwrap_or(&s.rt[r]);
+                            let v = nearest_point(rt_r, &o.int, t_apex);
                             match s.name[r].as_str() {
-                                "ms1_mono" if o.kind == Kind::Ms1 => apex.ms1[0] = Some(v),
-                                "ms1_iso1" if o.kind == Kind::Ms1 => apex.ms1[1] = Some(v),
+                                "ms1_mono" if o.kind == Kind::Ms1 => {
+                                    apex.ms1[0] = Some(v);
+                                    apex.ms1_im = (o.at_apex.inten > 0.0)
+                                        .then(|| o.at_apex.imw / o.at_apex.inten);
+                                    mono = Some(r);
+                                }
+                                "ms1_iso1" if o.kind == Kind::Ms1 => {
+                                    apex.ms1[1] = Some(v);
+                                    iso1 = Some(r);
+                                }
                                 "ms1_iso2" if o.kind == Kind::Ms1 => apex.ms1[2] = Some(v),
                                 nm if nm.starts_with("ms1") => {}
                                 _ => {
                                     apex.rebuilt += (o.kind == Kind::Frag) as u32;
                                     apex.inten += v;
+                                    if o.kind == Kind::Frag {
+                                        apex.add_fragment_im(o.at_apex, centre_c);
+                                    }
                                     // A fragment counts as matched by its points inside the
                                     // RT window, as extract counted it, also on padded traces.
                                     let int: &[f32] = match pad_win {
                                         Some((lo, hi))
-                                            if o.int.len() == s.rt[r].len() && c0 < lo.len() =>
+                                            if o.int.len() == rt_r.len() && c0 < lo.len() =>
                                         {
-                                            let sp = chromatograms::window_span(
-                                                &s.rt[r], lo[c0], hi[c0],
-                                            );
+                                            let sp =
+                                                chromatograms::window_span(rt_r, lo[c0], hi[c0]);
                                             &o.int[sp]
                                         }
                                         _ => &o.int,
                                     };
                                     apex.n_matched += int.iter().any(|&x| x > 0.0) as i32;
                                 }
+                            }
+                        }
+                        // M-1 has no trace: it is summed once, at the grid point nearest the
+                        // apex, in the frames and the 1/K0 band the `ms1_mono` point there
+                        // read, so `ms1_isom1 / ms1_mono` compares two sums of one band.
+                        if let (Some(rm), Some(ri)) = (mono, iso1) {
+                            if let Some(k) = nearest_at(&s.rt[rm], t_apex) {
+                                let m = isom1_mz(s.fmz[rm], s.fmz[ri]);
+                                let fs =
+                                    ms1_frames(s.rt[rm][k] as f64, half1, ms1_rt, ms1_fi, frames);
+                                let band = scan_band(scan_im, centre_c - hw, centre_c + hw);
+                                let tof =
+                                    tof_window(raw, m * (1.0 - prec_tol), m * (1.0 + prec_tol));
+                                apex.ms1_m1 = Some(point_sum(&fs, &[band], tof, scan_im).inten);
                             }
                         }
                     }
@@ -1542,12 +1843,14 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                 cid,
                 name,
                 fmz,
-                obs,
+                mut obs,
                 pint,
-                rt,
+                mut rt,
                 ..
             } = span;
             let mut rows = Rows::default();
+            // The span row each output row replaces, in order.
+            let mut row = 0usize;
             for (out, a) in done {
                 for o in out {
                     match o.kind {
@@ -1560,8 +1863,17 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                     if let Some(x) = o.ms1_residual_ppm {
                         residuals.push(x);
                     }
+                    if let Some(grid) = o.rt {
+                        rt[row] = grid;
+                        n_recovered += 1;
+                    }
+                    if let Some(m) = o.obs_mz {
+                        obs[row] = m;
+                        n_obs_mz += 1;
+                    }
                     rows.intensity.push(o.int);
                     rows.im.push(o.im);
+                    row += 1;
                 }
                 if apex_rt.get(a.cid as usize).is_some_and(|t| t.is_finite()) {
                     match pending.as_mut() {
@@ -1745,6 +2057,10 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
     let rows = written.rows;
     stats.insert("rows".to_string(), json!(rows));
     stats.insert("rebuilt_fragment_rows".to_string(), json!(n_frag));
+    // Fragment rows extract left without a trace that got one from the raw events, and
+    // rebuilt fragment rows whose `frag_obs_mz` is the raw one.
+    stats.insert("recovered_fragment_rows".to_string(), json!(n_recovered));
+    stats.insert("raw_obs_mz_fragment_rows".to_string(), json!(n_obs_mz));
     stats.insert("rebuilt_ms1_rows".to_string(), json!(n_ms1));
     stats.insert("copied_rows".to_string(), json!(rows - n_frag - n_ms1));
     // Frame decodes: the MS1 frames once, and each MS2 frame once per run of spans that
@@ -1797,10 +2113,13 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
     psms_report.content_hash = psms_written.content_hash.clone();
     let mut patched = vec!["apex_intensity", "n_matched_fragments"];
     if p.cfg.ms1 {
-        patched.extend(["ms1_mono", "ms1_iso1", "ms1_iso2"]);
+        patched.extend(["ms1_mono", "ms1_iso1", "ms1_iso2", "ms1_isom1"]);
     }
     if p.cfg.repick {
-        patched.extend(["apex_rt", "apex_im"]);
+        patched.extend(["apex_rt", "apex_im", "apex_im_mad"]);
+        if p.cfg.ms1 {
+            patched.push("ms1_apex_im");
+        }
     }
     let provenance = json!({
         "stage": "retrace",
@@ -1810,6 +2129,8 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         "rows_moved": st.moved,
         "rows_fragment_scalars_refreshed": st.refreshed_fragment_scalars,
         "rows_ms1_scalars_refreshed": st.refreshed_ms1_scalars,
+        "rows_im_scalars_refreshed": st.refreshed_im_scalars,
+        "rows_isom1_refreshed": st.refreshed_isom1,
         "rows_without_apex_record": st.without_record,
         "params": retrace_params,
     });
@@ -1845,18 +2166,25 @@ mod tests {
     #[test]
     fn an_apex_split_over_two_spans_merges_as_the_whole() {
         let rec = || Apex {
-            cid: 7,
             rebuilt: 1,
             inten: 1.0,
             n_matched: 1,
             ms1: [None, Some(2.0), None],
+            im_w: 4.0,
+            im_dev: 0.02,
+            ..Apex::new(7)
         };
         let mut a = rec();
         let mut b = rec();
         b.ms1 = [Some(3.0), Some(9.0), None];
+        (b.ms1_im, b.ms1_m1) = (Some(0.9), Some(5.0));
         a.merge(b);
         assert_eq!((a.inten, a.n_matched, a.rebuilt), (2.0, 2, 2));
         assert_eq!(a.ms1, [Some(3.0), Some(2.0), None]);
+        // The 1/K0 deviation sums add, so the merged ratio is the whole candidate's.
+        assert_eq!((a.im_w, a.im_dev), (8.0, 0.04));
+        assert_eq!((a.ms1_im, a.ms1_m1), (Some(0.9), Some(5.0)));
+        assert_eq!(a.finish().im_mad, Some(0.005));
         // Without a rebuilt fragment row the fragment scalars are not refreshed.
         let mut none = rec();
         none.rebuilt = 0;
@@ -2082,11 +2410,17 @@ mod tests {
                 // A refreshed zero stays null where extract had none, and becomes 0.0 where
                 // it had a value.
                 ms1: [Some(0.0), Some(4.0), Some(0.0)],
+                im_mad: Some(0.004),
+                ms1_im: Some(0.93),
+                ms1_m1: Some(2.0),
             },
             ApexRow {
                 cid: 5,
                 frag: None,
                 ms1: [None, None, None],
+                im_mad: None,
+                ms1_im: None,
+                ms1_m1: None,
             },
         ];
         let (w, st) = patch_psms(&path, &out, &picks, &apex).unwrap();
@@ -2127,6 +2461,317 @@ mod tests {
         );
         drop(t);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The 1/K0 evidence and `ms1_isom1` in the patch: a re-picked row reads them at its new
+    /// apex (null without raw signal there), any other row keeps extract's, `ms1_isom1`
+    /// follows the MS1 null rule, and a table without the columns is patched as before
+    /// (`the_psms_patch_writes_each_rule_once` has none of the three).
+    #[test]
+    fn the_psms_patch_reads_the_mobility_evidence_at_the_repicked_apex() {
+        let dir = std::env::temp_dir().join(format!("mumdia_retrace_im_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("psms.parquet").to_str().unwrap().to_string();
+        let out = dir.join("psms_out.parquet").to_str().unwrap().to_string();
+        write_table(
+            &path,
+            vec![
+                Col::U32("candidate_id".into(), vec![3, 5, 9, 11]),
+                Col::I32("peak_rank".into(), vec![0; 4]),
+                Col::F64("apex_rt".into(), vec![10.0, 20.0, 30.0, 40.0]),
+                Col::OptF64("apex_im".into(), vec![Some(0.90); 4]),
+                Col::OptF64(
+                    "apex_im_mad".into(),
+                    vec![Some(0.02), Some(0.03), Some(0.04), None],
+                ),
+                Col::OptF64(
+                    "ms1_apex_im".into(),
+                    vec![Some(0.90), Some(0.91), Some(0.92), None],
+                ),
+                Col::F32("apex_intensity".into(), vec![1.0; 4]),
+                Col::I32("n_matched_fragments".into(), vec![3; 4]),
+                Col::OptF64("ms1_isom1".into(), vec![Some(5.0), None, Some(6.0), None]),
+                Col::OptF64("ms1_mono".into(), vec![Some(7.0); 4]),
+                Col::OptF64("ms1_iso1".into(), vec![Some(8.0); 4]),
+                Col::OptF64("ms1_iso2".into(), vec![None; 4]),
+            ],
+        )
+        .unwrap();
+        // Candidate 3 is re-picked onto its own apex RT, candidate 5 is moved.
+        let picks = vec![(3u32, 10.0, 0.95), (5, 22.5, 0.96)];
+        let row = |cid, frag: bool, mono: bool, im_mad, ms1_im, ms1_m1| ApexRow {
+            cid,
+            frag: frag.then_some((1.0, 3)),
+            ms1: [mono.then_some(7.0), None, None],
+            im_mad,
+            ms1_im,
+            ms1_m1,
+        };
+        let apex = vec![
+            // Re-picked and rebuilt: the raw dispersion, no raw MS1 signal at the new apex
+            // (null, not extract's value), and a raw M-1 of zero over extract's value.
+            row(3, true, true, Some(0.004), None, Some(0.0)),
+            // Re-picked, nothing rebuilt: extract's 1/K0 evidence stays; M-1 appears.
+            row(5, false, false, None, None, Some(7.0)),
+            // Not re-picked: extract read both at the apex this row still has.
+            row(9, true, true, Some(0.001), Some(0.5), None),
+            // A raw M-1 of zero where extract had none stays null.
+            row(11, true, true, Some(0.001), Some(0.5), Some(0.0)),
+        ];
+        let (_, st) = patch_psms(&path, &out, &picks, &apex).unwrap();
+        assert_eq!((st.repicked, st.moved), (2, 1));
+        assert_eq!((st.refreshed_im_scalars, st.refreshed_isom1), (1, 3));
+        let t = TableFile::open(&out).unwrap();
+        assert_eq!(
+            t.column_names(),
+            TableFile::open(&path).unwrap().column_names()
+        );
+        assert_eq!(
+            t.opt_f64("apex_im").unwrap(),
+            vec![Some(0.95), Some(0.96), Some(0.90), Some(0.90)]
+        );
+        assert_eq!(
+            t.opt_f64("apex_im_mad").unwrap(),
+            vec![Some(0.004), Some(0.03), Some(0.04), None]
+        );
+        assert_eq!(
+            t.opt_f64("ms1_apex_im").unwrap(),
+            vec![None, Some(0.91), Some(0.92), None]
+        );
+        assert_eq!(
+            t.opt_f64("ms1_isom1").unwrap(),
+            vec![Some(0.0), Some(7.0), Some(6.0), None]
+        );
+        drop(t);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `apex_im_mad` from the raw apex points is extract's statistic: the intensity-weighted
+    /// mean absolute deviation of the fragments' 1/K0 from the band centre.
+    #[test]
+    fn the_raw_apex_dispersion_is_the_weighted_mean_absolute_deviation() {
+        let pts = [(1.02, 30.0), (0.98, 10.0), (1.00, 60.0)];
+        let mut a = Apex::new(1);
+        for &(im, w) in &pts {
+            let at = Sum {
+                inten: w,
+                imw: w * im,
+                tofw: 0.0,
+                n: 1,
+            };
+            a.add_fragment_im(at, 1.0);
+        }
+        // A fragment without raw signal at the apex point, and a centre that is not finite,
+        // add nothing.
+        a.add_fragment_im(Sum::default(), 1.0);
+        a.add_fragment_im(
+            Sum {
+                inten: 5.0,
+                imw: 5.0,
+                tofw: 0.0,
+                n: 1,
+            },
+            f64::NAN,
+        );
+        let want = crate::stats::weighted_mean_abs_dev(&pts, 1.0).unwrap();
+        assert!((want - 0.008).abs() < 1e-12, "{want}");
+        assert!((a.finish().im_mad.unwrap() - want).abs() < 1e-12);
+        assert_eq!(Apex::new(2).finish().im_mad, None);
+    }
+
+    /// One rebuilt row off the raw events: the trace and its per-point 1/K0, the sum of the
+    /// apex point (`apex_im_mad`, `ms1_apex_im`), and the raw TOF average around the apex
+    /// (`frag_obs_mz`), which a bright interferent away from the peak does not move.
+    #[test]
+    fn a_row_sum_reads_the_apex_point_and_the_raw_mz_around_it() {
+        // Six frames; frame k scales every intensity. The last, brightest one holds its
+        // third ion at TOF 260 instead of 300: another ion inside the tolerance.
+        let scale = [1u32, 2, 4, 2, 1, 8];
+        let frames: Vec<TofFrame> = scale
+            .iter()
+            .enumerate()
+            .map(|(k, &m)| {
+                let mut f = frame();
+                for x in f.intensities.iter_mut() {
+                    *x *= m;
+                }
+                if k == 5 {
+                    for t in f.tof_indices.iter_mut().filter(|t| **t == 300) {
+                        *t = 260;
+                    }
+                }
+                TofFrame::new(f).unwrap()
+            })
+            .collect();
+        let im: Vec<f64> = (0..8).map(|s| 1.5 - 0.1 * s as f64).collect();
+        // One frame per fragment point over scans 1..3, and a last point without a frame.
+        let mut points: Vec<Point> = frames.iter().map(|f| (vec![f], vec![(1, 3)])).collect();
+        points.push((Vec::new(), Vec::new()));
+        // TOF 150..=300 in scans 1 and 2: 2 * 2 + 2 * 3 = 10 per unit of scale.
+        let t = sum_row(&points, (150, 300), &im, false, Some(2), Some(1));
+        assert_eq!(t.int, vec![10.0, 20.0, 40.0, 20.0, 10.0, 80.0, 0.0]);
+        assert_eq!((t.events, t.misses), (24, 1));
+        assert!(t.im[..6].iter().all(|&x| (x - 1.34).abs() < 1e-6));
+        assert_eq!(t.im[6].to_bits(), 0, "+0.0 wherever the trace is +0.0");
+        assert_eq!(t.at_apex.inten, 40.0);
+        assert!((t.at_apex.imw / t.at_apex.inten - 1.34).abs() < 1e-12);
+        // The apex point and one either side, 20 + 40 + 20, at TOF 200 and 300.
+        assert_eq!(t.w, 80.0);
+        assert!((t.tofw / t.w - 250.0).abs() < 1e-9);
+        // Over the whole trace the interferent pulls the average off (230 in its frame).
+        let whole = sum_row(&points, (150, 300), &im, false, Some(2), None);
+        assert_eq!(whole.w, 180.0);
+        assert!((whole.tofw / whole.w - (100.0 * 250.0 + 80.0 * 230.0) / 180.0).abs() < 1e-9);
+        // Without an apex point there is no raw m/z, and extract's value stays.
+        let none = sum_row(&points, (150, 300), &im, false, None, Some(1));
+        assert_eq!((none.w, none.at_apex), (0.0, Sum::default()));
+        assert_eq!(none.int, t.int);
+        // An apex at the edge averages the points that exist.
+        let edge = sum_row(&points, (150, 300), &im, false, Some(0), Some(1));
+        assert_eq!(edge.w, 30.0);
+        // An MS1 row keeps the largest sum over each point's frames.
+        let ms1_points: Vec<Point> = (1..5)
+            .map(|k| (frames[k - 1..=k + 1].iter().collect(), vec![(0, 8)]))
+            .collect();
+        let m = sum_row(&ms1_points, (200, 200), &im, true, Some(1), None);
+        let want: Vec<f32> = ms1_points
+            .iter()
+            .map(|(fs, sc)| point_sum(fs, sc, (200, 200), &im).inten as f32)
+            .collect();
+        assert_eq!(m.int, want);
+        assert_eq!(m.int, vec![144.0, 144.0, 144.0, 288.0]);
+        assert_eq!(m.at_apex.inten, 144.0);
+    }
+
+    #[test]
+    fn nearest_at_is_the_first_nearest_point_and_none_without_one() {
+        assert_eq!(nearest_at(&[1.0, 2.0, 3.0], 2.5), Some(1));
+        assert_eq!(nearest_at(&[1.0, 2.0, 3.0], 99.0), Some(2));
+        assert_eq!(nearest_at(&[], 2.5), None);
+        assert_eq!(nearest_at(&[1.0, 2.0], f64::NAN), None);
+    }
+
+    /// The M-1 m/z from the MS1 rows is extract's `(precursor_mz - spacing / z) x offset`.
+    #[test]
+    fn the_isom1_mz_is_one_isotope_spacing_below_the_mono_row() {
+        let (pmz, shift) = (642.3371, 1.0 + 4.2e-6);
+        for z in [1.0, 2.0, 3.0] {
+            let sp = mumdia_core::constants::ISOTOPE_SPACING / z;
+            let got = isom1_mz(pmz * shift, (pmz + sp) * shift);
+            assert!((got - (pmz - sp) * shift).abs() < 1e-9, "z {z}: {got}");
+        }
+    }
+
+    /// The grid an unobserved fragment row is rebuilt on is the one its candidate's rows
+    /// share; rows with differing axes (sparse mode) lend none.
+    #[test]
+    fn an_unobserved_fragment_takes_the_grid_its_candidate_shares() {
+        let g = vec![1.0f32, 2.0, 3.0];
+        let rows = vec![vec![], g.clone(), vec![], g.clone()];
+        assert_eq!(shared_grid(&rows), Some(&g[..]));
+        assert_eq!(shared_grid(&[vec![], vec![]]), None);
+        assert_eq!(shared_grid(&[]), None);
+        assert_eq!(shared_grid(&[g.clone(), vec![1.0, 2.0]]), None);
+        assert_eq!(shared_grid(&[g.clone(), vec![1.0, 2.0, 3.5]]), None);
+    }
+
+    fn span_of(cids: &[u32], first: usize) -> SpanIn {
+        let mut s = SpanIn::default();
+        for (i, &c) in cids.iter().enumerate() {
+            let k = first + i;
+            s.cid.push(c);
+            s.name.push(format!("y{k}"));
+            s.fmz.push(k as f64);
+            s.obs.push(k as f64);
+            s.pint.push(1.0);
+            s.rt.push(vec![k as f32]);
+            s.int.push(vec![0.0]);
+            s.im.push(vec![0.0]);
+        }
+        s
+    }
+
+    /// Wherever the row groups cut the table, every candidate is rebuilt whole and once, and
+    /// the rows keep their order: what a row gets (its siblings' grid, the M-1 sum) cannot
+    /// depend on `MUMDIA_CHROM_ROW_GROUP_ROWS`.
+    #[test]
+    fn a_candidate_is_rebuilt_whole_wherever_the_row_groups_cut_it() {
+        let all = [1u32, 1, 2, 2, 2, 3, 5, 5];
+        // Every way of cutting the rows into row groups of `rg` rows, down to one row each.
+        for rg in 1..=all.len() {
+            let parts: Vec<&[u32]> = all.chunks(rg).collect();
+            let mut carry = SpanIn::default();
+            let (mut seen, mut names, mut first) = (Vec::new(), Vec::new(), 0);
+            for (i, part) in parts.iter().enumerate() {
+                let read = span_of(part, first);
+                first += part.len();
+                let span = SpanIn::whole_candidates(&mut carry, read, i + 1 == parts.len());
+                // Every column moves with its row.
+                for v in [
+                    span.name.len(),
+                    span.rt.len(),
+                    span.int.len(),
+                    span.im.len(),
+                ] {
+                    assert_eq!(v, span.cid.len());
+                }
+                assert_eq!(span.fmz.len() + span.obs.len(), 2 * span.pint.len());
+                names.extend(span.name);
+                seen.push(span.cid);
+            }
+            assert!(carry.cid.is_empty(), "rg {rg}: nothing is left behind");
+            assert_eq!(seen.concat(), all, "rg {rg}");
+            let want: Vec<String> = (0..all.len()).map(|k| format!("y{k}")).collect();
+            assert_eq!(names, want, "rg {rg}");
+            for &c in &[1u32, 2, 3, 5] {
+                let chunks = seen.iter().filter(|s| s.contains(&c)).count();
+                assert_eq!(chunks, 1, "rg {rg}: candidate {c} in {chunks} chunks");
+            }
+        }
+    }
+
+    /// A recovered row in the v2 layout: it carries its candidate's axis like any observed
+    /// row (written once per candidate and row group), the row that stayed empty keeps
+    /// `trace_len` 0, and the three decode back to what was encoded.
+    #[test]
+    fn a_recovered_row_keeps_the_v2_axis_rule() {
+        let grid = vec![1.0f32, 2.0, 3.0];
+        let want = [
+            (vec![], vec![], vec![]),
+            (grid.clone(), vec![0.0f32, 5.0, 0.0], vec![0.0f32, 0.9, 0.0]),
+            (grid.clone(), vec![1.0, 2.0, 3.0], vec![0.9, 0.9, 0.9]),
+        ];
+        let mut rows = Rows::default();
+        for (rt, int, im) in want.iter().cloned() {
+            rows.cid.push(4);
+            rows.rt.push(rt);
+            rows.intensity.push(int);
+            rows.im.push(im);
+        }
+        let mut enc = chromatograms::Encoder::new(8);
+        let e = encode_rows(&mut enc, rows, Layout::V2).unwrap();
+        assert_eq!(e.trace_len, vec![0, 3, 3]);
+        assert_eq!(e.rt[1], grid, "the recovered row is the first with an axis");
+        assert!(e.rt[2].is_empty(), "its observed sibling refers to it");
+        assert_eq!((e.trace_offset[1], &e.intensity[1][..]), (1, &[5.0f32][..]));
+        let mut d = chromatograms::Decoder::new();
+        for (k, (rt, int, im)) in want.iter().enumerate() {
+            let got = d
+                .row_im(
+                    4,
+                    &e.rt[k],
+                    &e.intensity[k],
+                    &e.im[k],
+                    e.trace_offset[k],
+                    e.trace_len[k],
+                )
+                .unwrap();
+            assert_eq!(
+                (got.0, got.1, got.2),
+                (&rt[..], &int[..], &im[..]),
+                "row {k}"
+            );
+        }
     }
 
     /// `retrace.enabled` on an mzML input is refused before any stage runs, and the

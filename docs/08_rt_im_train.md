@@ -1347,7 +1347,14 @@ and the seed cut keeps them out of the calibration.
 The fit is linear in collision cross section, where the dependence on m/z and charge is
 removed: each 1/K0 is converted to CCS at the precursor m/z and charge
 (`mumdia_core::constants::im_to_ccs`, IM2Deep's Mason-Schamp constants), and
-`obs_ccs = a + b * pred_ccs` is fitted by least squares globally and per charge. A charge
+`obs_ccs = a + b * pred_ccs` is fitted globally and per charge by iteratively reweighted
+least squares with Tukey's bisquare weights on a MAD scale (`robust_line`, tuning constant
+4.685, started from the least-squares line), so an anchor more than 4.685 robust standard
+deviations off the line has no weight. The anchors are seed PSMs at a q cut, which
+`relax_im_mass_anchors` takes up to 0.05; a false anchor's observed 1/K0 is another ion's,
+and least squares gave each of them full weight. With fewer than 20 anchors, and when more
+than half lie exactly on the line, the fit is plain least squares. Not yet measured against
+the least-squares fit on a run. A charge
 with fewer than `im_min_anchors_per_charge` anchors (default 50) uses the global fit. The
 calibrated 1/K0 of a library row is the fit applied to its CCS, converted back at its m/z
 and charge (`ccs_to_im`).

@@ -4258,9 +4258,10 @@ struct ApexIm {
 /// scan (the one the demix resolves, [`demix_apex_scan`]), each library fragment takes its
 /// nearest peak within `frag_tol` of its offset-corrected m/z (`spectra::nearest_peak`, the
 /// rule the seed's calibrants and 1/K0 points use), and the median of their 1/K0 weighted
-/// by intensity. Under the 1/K0 gate a peak outside the candidate's window is skipped, as
-/// the probe skipped it. `apex_im_mad` is their intensity-weighted mean absolute deviation
-/// from `apex_im`.
+/// by intensity. Under the 1/K0 gate the nearest peak is taken among those inside the
+/// candidate's window (`spectra::nearest_peak_where`), as the probe skipped the others: a
+/// nearer peak in another mobility band does not cost the fragment its own.
+/// `apex_im_mad` is their intensity-weighted mean absolute deviation from `apex_im`.
 ///
 /// `ms1_apex_im`: in the MS1 scan nearest the apex, the 1/K0 of the peak within
 /// `prec_tol_ppm` of the precursor m/z (shifted by the learned `ms1_ppm_offset`, as the MS1
@@ -4293,12 +4294,16 @@ fn apex_im_stats(
             for &f in lib.cand_frag_mz(cid) {
                 let f = f as f64;
                 let target = f * mass_off.factor_at(f);
-                let Some(j) = crate::spectra::nearest_peak(&scan.peaks, target, frag_tol) else {
+                // The nearest peak the window admits: an interferent nearer in m/z in
+                // another mobility band must not cost the fragment its own peak. With the
+                // gate off every peak is admitted alike and this is `nearest_peak`.
+                let Some(j) =
+                    crate::spectra::nearest_peak_where(&scan.peaks, target, frag_tol, |j| {
+                        guard.admits(c, apex_rt, gim.map(|v| v[j]))
+                    })
+                else {
                     continue;
                 };
-                if !guard.admits(c, apex_rt, gim.map(|v| v[j])) {
-                    continue;
-                }
                 pts.push((im[j] as f64, scan.peaks[j].intensity as f64));
             }
             let med = crate::stats::weighted_median(&mut pts);
