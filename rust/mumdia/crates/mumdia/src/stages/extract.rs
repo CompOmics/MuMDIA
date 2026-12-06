@@ -1802,6 +1802,29 @@ fn ms1_near(scans: &[Ms1Scan], j: usize, half: usize, target: f64, tol_ppm: f64)
         .fold(0.0f32, f32::max)
 }
 
+/// [`ms1_near`] of one target at each MS1 scan of `js` (the scan nearest each point of a
+/// trace): the same values, with every scan summed once. Neighbouring points read
+/// overlapping scans (`2 * half + 1` each), which `ms1_near` per point summed again.
+fn ms1_xic(scans: &[Ms1Scan], js: &[usize], half: usize, target: f64, tol_ppm: f64) -> Vec<f32> {
+    let (Some(&j_min), Some(&j_max)) = (js.iter().min(), js.iter().max()) else {
+        return Vec::new();
+    };
+    let base = *ms1_neighbours(j_min, half, scans.len()).start();
+    let top = *ms1_neighbours(j_max, half, scans.len()).end();
+    let mut memo: Vec<Option<f32>> = vec![None; (top + 1).saturating_sub(base)];
+    js.iter()
+        .map(|&j| {
+            ms1_neighbours(j, half, scans.len())
+                .map(|k| {
+                    *memo[k - base].get_or_insert_with(|| {
+                        sum_near(&scans[k].mz, &scans[k].intensity, target, tol_ppm)
+                    })
+                })
+                .fold(0.0f32, f32::max)
+        })
+        .collect()
+}
+
 /// The MS1 scans an MS1 read takes the maximum over: scan `j`, the one nearest the time
 /// read ([`nearest_index`]), and its `half` neighbours either side, clipped to the `n`
 /// scans of the run (`extract.ms1_scan_halfwidth`; 0 is scan `j` alone). The one frame
@@ -5925,21 +5948,24 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         // needs only the ACTIVE `gate_mode`'s score, and the four diagnostic scores
         // are computed only when `emit_gate_diagnostics` is set (see below), so the
         // default chain pays the same per-candidate cost as before this feature.
-        let apex_obs: Option<Vec<f64>> = apex_gi.map(|gi| {
-            (0..fmzs0.len())
-                .map(|k| groups.or_zero(gi, k as u16) as f64)
-                .collect()
+        // Built on first use: the default `window_mean` gate reads neither score.
+        let apex_obs = std::cell::LazyCell::new(|| -> Option<Vec<f64>> {
+            apex_gi.map(|gi| {
+                (0..fmzs0.len())
+                    .map(|k| groups.or_zero(gi, k as u16) as f64)
+                    .collect()
+            })
         });
         let pred_f64: Vec<f64> = fints0.iter().map(|x| *x as f64).collect();
         // Single-apex-scan intensity Pearson (1.0 when no apex scan resolved -> do
         // not reject on spectral agreement).
-        let apex_pearson = || match &apex_obs {
+        let apex_pearson = || match &*apex_obs {
             Some(obs) => crate::stats::pearson(obs, &pred_f64),
             None => 1.0,
         };
         // spectral_entropy_similarity_sqrt of the apex spectrum (shared kernel in
         // features::entropy; best single target/decoy gate discriminator).
-        let apex_entropy = || match &apex_obs {
+        let apex_entropy = || match &*apex_obs {
             Some(obs) => {
                 crate::stages::features::entropy::spectral_entropy_similarity_sqrt(obs, &pred_f64)
             }
@@ -6542,6 +6568,8 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         if !ms1_scans.is_empty() && !t_grid.is_empty() {
             let sp = ISOTOPE_SPACING / c.charge as f64;
             let tol = prec_tol(p.cfg);
+            // The MS1 scan nearest each grid point, the same for the three isotopes.
+            let mut js: Option<Vec<usize>> = None;
             for (nm, dmz) in [("ms1_mono", 0.0), ("ms1_iso1", sp), ("ms1_iso2", 2.0 * sp)] {
                 let lib_mz = c.precursor_mz + dmz;
                 let mz = lib_mz * p.cfg.ms1_shift();
@@ -6558,13 +6586,10 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                     skel_rows += 1;
                     vec![0.0; t_grid.len()]
                 } else {
-                    t_grid
-                        .iter()
-                        .map(|&r| {
-                            let j = nearest_index(&ms1_rts, r);
-                            ms1_near(ms1_scans, j, p.cfg.ms1_scan_halfwidth, mz, tol)
-                        })
-                        .collect()
+                    let js = js.get_or_insert_with(|| {
+                        t_grid.iter().map(|&r| nearest_index(&ms1_rts, r)).collect()
+                    });
+                    ms1_xic(ms1_scans, js, p.cfg.ms1_scan_halfwidth, mz, tol)
                 };
                 // The MS1 XICs carry no per-point 1/K0. With the list written every row's list is
                 // as long as its trace, so these hold +0.0, "no 1/K0", at every point.
@@ -6646,19 +6671,14 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                     if !ms1_scans.is_empty() {
                         let sp = ISOTOPE_SPACING / c.charge as f64;
                         let tol = prec_tol(p.cfg);
+                        let js: Vec<usize> =
+                            cg.rt.iter().map(|&r| nearest_index(&ms1_rts, r)).collect();
                         for (nm, dmz) in
                             [("ms1_mono", 0.0), ("ms1_iso1", sp), ("ms1_iso2", 2.0 * sp)]
                         {
                             let lib_mz = c.precursor_mz + dmz;
                             let mz = lib_mz * p.cfg.ms1_shift();
-                            let ints: Vec<f32> = cg
-                                .rt
-                                .iter()
-                                .map(|&r| {
-                                    let j = nearest_index(&ms1_rts, r);
-                                    ms1_near(ms1_scans, j, p.cfg.ms1_scan_halfwidth, mz, tol)
-                                })
-                                .collect();
+                            let ints = ms1_xic(ms1_scans, &js, p.cfg.ms1_scan_halfwidth, mz, tol);
                             chrom_q1.push((
                                 cid,
                                 nm.to_string(),
@@ -9878,6 +9898,35 @@ mod ms1_near_tests {
         // the window is clipped at both ends
         assert_eq!(ms1_near(&scans, 0, 1, 600.0, 5.0), 300.0);
         assert_eq!(ms1_near(&scans, 2, 5, 600.0, 5.0), 700.0);
+    }
+
+    /// `ms1_xic` is `ms1_near` at every point, bit for bit, whatever the points' order,
+    /// repeats and half-width.
+    #[test]
+    fn an_ms1_xic_is_ms1_near_at_each_point() {
+        use super::ms1_xic;
+        let scans: Vec<Ms1Scan> = (0..9u32)
+            .map(|i| Ms1Scan {
+                scan_index: i,
+                rt_seconds: i as f64,
+                mz: vec![500.0, 600.001, 600.002],
+                intensity: vec![10.0, ((i * 7) % 5) as f32 * 100.0, 0.5 + i as f32],
+                im: None,
+            })
+            .collect();
+        for js in [vec![], vec![4], vec![0, 1, 2, 3, 8], vec![6, 2, 2, 7, 0]] {
+            for half in [0, 1, 2, 20] {
+                let want: Vec<u32> = js
+                    .iter()
+                    .map(|&j| ms1_near(&scans, j, half, 600.0, 5.0).to_bits())
+                    .collect();
+                let got: Vec<u32> = ms1_xic(&scans, &js, half, 600.0, 5.0)
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(got, want, "js {js:?} half {half}");
+            }
+        }
     }
 
     /// The default windows in flight halve on library-fallback RT windows and nowhere else,

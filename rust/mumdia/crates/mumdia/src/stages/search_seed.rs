@@ -1351,7 +1351,9 @@ fn observed_im(
 fn select_peaks(scan: &Ms2Scan, top_n: usize) -> Vec<usize> {
     if top_n > 0 && scan.peaks.len() > top_n {
         let mut idx: Vec<usize> = (0..scan.peaks.len()).collect();
-        idx.sort_by(|&a, &b| {
+        // A total order over distinct indices, so the `top_n` first of a selection are the
+        // `top_n` first of the full sort this replaced.
+        idx.select_nth_unstable_by(top_n, |&a, &b| {
             scan.peaks[b]
                 .intensity
                 .total_cmp(&scan.peaks[a].intensity)
@@ -1717,9 +1719,10 @@ fn seed_fragindex_windows_chunked(
 
     // Deterministic cross-group merge (total order, so independent of group/thread order).
     let mut best: HashMap<u32, Best> = HashMap::new();
-    for part in &partials {
+    // By value: each group's partial is freed as it is merged.
+    for part in partials {
         for (cid, b) in part {
-            let better = match best.get(cid) {
+            let better = match best.get(&cid) {
                 None => true,
                 Some(e) => {
                     b.score > e.score
@@ -1728,7 +1731,7 @@ fn seed_fragindex_windows_chunked(
                 }
             };
             if better {
-                best.insert(*cid, b.clone());
+                best.insert(cid, b);
             }
         }
     }
@@ -1899,6 +1902,28 @@ mod peak_selection_tests {
         let s = scan(305);
         assert_eq!(select_peaks(&s, 0), (0..305).collect::<Vec<_>>());
         assert_eq!(select_peaks(&s, 300), (5..305).collect::<Vec<_>>());
+    }
+
+    /// The selection is the full sort's (intensity descending, index ascending on a tie),
+    /// truncated: checked on intensities with many ties across the cut.
+    #[test]
+    fn the_selection_is_the_full_sorts_on_tied_intensities() {
+        let mut s = scan(400);
+        for (i, p) in s.peaks.iter_mut().enumerate() {
+            p.intensity = ((i * 37) % 11) as f32;
+        }
+        for top_n in [1, 7, 150, 399] {
+            let mut want: Vec<usize> = (0..400).collect();
+            want.sort_by(|&a, &b| {
+                s.peaks[b]
+                    .intensity
+                    .total_cmp(&s.peaks[a].intensity)
+                    .then(a.cmp(&b))
+            });
+            want.truncate(top_n);
+            want.sort_unstable();
+            assert_eq!(select_peaks(&s, top_n), want, "top_n {top_n}");
+        }
     }
 }
 

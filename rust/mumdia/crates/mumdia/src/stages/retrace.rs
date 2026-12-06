@@ -1457,8 +1457,11 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                                 let m = s.fmz[r];
                                 tof_window(raw, m * (1.0 - prec_tol), m * (1.0 + prec_tol))
                             };
-                            let (mut ints, mut ims) =
-                                (Vec::with_capacity(pts.len()), Vec::with_capacity(pts.len()));
+                            // An MS1 row's `ims` is replaced below and never pushed to.
+                            let (mut ints, mut ims) = (
+                                Vec::with_capacity(pts.len()),
+                                Vec::with_capacity(if frag { pts.len() } else { 0 }),
+                            );
                             let (mut ev, mut miss) = (0u64, 0u64);
                             let (mut sw, mut stof) = (0.0f64, 0.0f64);
                             let mut seen = Ms1Seen::default();
