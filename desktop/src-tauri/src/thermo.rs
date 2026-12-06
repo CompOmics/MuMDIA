@@ -514,7 +514,7 @@ fn probe(exe: &std::path::Path) -> (bool, Option<String>) {
 /// Download and unpack the converter.
 ///
 /// In the machine scope (`crate::scope`), from a process that cannot write to the program
-/// folder, through an elevated copy of this application ([`install_as_administrator`]).
+/// folder, through an elevated copy of this application (`install_as_administrator`).
 pub fn install(installer: Arc<Installer>) -> Result<(), String> {
     let Some(a) = asset() else {
         return Err(

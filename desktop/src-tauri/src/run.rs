@@ -328,7 +328,7 @@ pub struct Snapshot {
     /// how to search with the library (`crate::library`).
     pub library: Option<serde_json::Value>,
     /// The run names the engine derives for this experiment's inputs, in input order
-    /// ([`default_run_names`]); empty for anything but an experiment. Orders `runs`.
+    /// (`default_run_names`); empty for anything but an experiment. Orders `runs`.
     #[serde(skip)]
     pub run_names: Vec<String>,
 }

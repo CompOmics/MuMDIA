@@ -526,7 +526,7 @@ fn elevated_turn(on_line: &mut dyn FnMut(String)) -> std::sync::MutexGuard<'stat
 
 /// Run `args` (a helper command) in an elevated copy of this application and wait for
 /// it, passing each line of its log to `on_line` as it is written. Windows shows its
-/// permission prompt first. One at a time ([`ELEVATED_TURN`]): a second call waits
+/// permission prompt first. One at a time (`ELEVATED_TURN`): a second call waits
 /// for the first to end.
 pub fn run_helper(args: &[&str], on_line: &mut dyn FnMut(String)) -> Result<(), String> {
     #[cfg(windows)]

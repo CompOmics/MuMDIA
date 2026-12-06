@@ -618,7 +618,7 @@ pub fn thermo_dir() -> PathBuf {
     tools_dir().join(THERMO_DIR_NAME)
 }
 
-/// Shared with [`inventory`], which offers to remove this directory.
+/// Shared with `inventory`, which offers to remove this directory.
 pub const THERMO_DIR_NAME: &str = "ThermoRawFileParser";
 
 /// The managed ThermoRawFileParser, but only when it actually executes.
@@ -1193,7 +1193,7 @@ fn carry_outcome(prev: &Status, fresh: Status) -> Status {
 ///
 /// In the machine scope, from a process that cannot write to the program folder, the
 /// installation runs in an elevated copy of this application instead
-/// ([`install_as_administrator`]); in the elevated copy, or in an application an
+/// (`install_as_administrator`); in the elevated copy, or in an application an
 /// administrator started elevated, it runs here with [`machine_uv_env`] and ends with
 /// [`compile_bytecode`] and [`reset_permissions`] on [`permission_dirs`].
 pub fn install(installer: Arc<Installer>, env: Env) -> Result<(), String> {
