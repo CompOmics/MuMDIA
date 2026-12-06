@@ -511,8 +511,8 @@ fn load_fragments(
                 .par_iter()
                 .zip(part_row0.par_iter())
                 .map(|(part, &row0)| {
-                    count_part(part, row0, &range, |c| {
-                        counts[c + 1].fetch_add(1, Ordering::Relaxed);
+                    count_part(part, row0, &range, |c, n| {
+                        counts[c + 1].fetch_add(n, Ordering::Relaxed);
                     })
                 })
                 .collect(),
@@ -522,7 +522,7 @@ fn load_fragments(
         (counts, infos)
     } else {
         let mut counts: Vec<u32> = vec![0; ncand + 1];
-        let info = count_part(&ft, 0, &range, |c| counts[c + 1] += 1)?;
+        let info = count_part(&ft, 0, &range, |c, n| counts[c + 1] += n)?;
         (counts, vec![info])
     };
     // Prefix sums in place while the rows fit u32, as u64 when they do not.
@@ -624,7 +624,7 @@ fn count_part(
     part: &TableFile,
     row0: usize,
     range: &FragRange,
-    mut bump: impl FnMut(usize) + Send,
+    mut bump: impl FnMut(usize, u32) + Send,
 ) -> Result<PartInfo> {
     let mut info = PartInfo {
         kept: 0,
@@ -651,6 +651,9 @@ fn count_part(
             // the batch boundaries fall, which differs between the serial and the parted
             // pass.
             let clean = first_null(a).unwrap_or(a.len());
+            // Fragments are grouped by candidate, so `bump` is called once per run of equal
+            // ids (one atomic add per candidate instead of one per fragment row).
+            let mut run: Option<(usize, u32)> = None;
             for (k, &candidate_id) in a.values()[..clean].iter().enumerate() {
                 // A range load sees the fragments of neighbouring candidates in the
                 // boundary row groups (or the whole table when it is unsorted); they
@@ -659,7 +662,14 @@ fn count_part(
                 let Some(c) = range.local(candidate_id as usize, row0 + base + k)? else {
                     continue;
                 };
-                bump(c);
+                match &mut run {
+                    Some((rc, n)) if *rc == c => *n += 1,
+                    _ => {
+                        if let Some((rc, n)) = run.replace((c, 1)) {
+                            bump(rc, n);
+                        }
+                    }
+                }
                 let c = c as u32;
                 if info.last.is_some_and(|l| c < l) {
                     info.ascending = false;
@@ -667,6 +677,9 @@ fn count_part(
                 info.first.get_or_insert(c);
                 info.last = Some(c);
                 info.kept += 1;
+            }
+            if let Some((rc, n)) = run {
+                bump(rc, n);
             }
             // The NULL at `clean`, if there is one.
             require_no_nulls(a, "candidate_id", range.fragments, row0 + base)

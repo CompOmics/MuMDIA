@@ -633,10 +633,20 @@ fine-tuning also is not guaranteed deterministic.
   `n_psms x n_features x 4`. `native_tda` fits its folds one at a time and holds
   one standardised copy of the training slice, so its peak is
   `1 + (folds - 1) / folds` times the matrix: 1.67x at the default 3 folds, 1.80x
-  at 5, and never above 2x. `rescore.max_feature_matrix_gib` is
-  checked against that layout, from the parquet footers and the selected feature
-  count, before the allocation (docs/29 #11), so exceeding the ceiling is an error
-  at startup rather than an OS kill hours in.
+  at 5, and never above 2x. `rescore.max_feature_matrix_gib` and
+  `extract.memory_budget_gib` both default to `"auto"` since 0.16.0 (`0` or
+  `null` disables): rescore's ceiling is checked against that layout from the
+  parquet footers and the selected feature count before allocation (docs/29 #11),
+  refusing a matrix larger than the memory the process can count on rather than
+  taking an OS kill hours in (and serialising as `0.0` in the canonical config
+  so hashes do not move); extract's `"auto"` budgets 0.7 of countable memory
+  (warning only; an explicit number refuses). Without a readable host memory
+  figure, `"auto"` is off.
+- `experiment.parallel_runs = "auto"` is memory-sized on Linux and (since
+  0.16.0) on Windows via `sched::host_memory_reading` (PowerShell query of
+  `PeakWorkingSet64`, `WorkingSet64` and `FreePhysicalMemory`; Windows cannot
+  reset the lifetime peak, so the plan errs toward fewer chains). macOS has no
+  reading and runs one chain at a time under `"auto"`.
 
 ### Rescore cost: handoff, feature selection, training-set reduction
 
@@ -863,11 +873,14 @@ sections 10-16:
   five-run AIF 29:47 -> 21:04, peptides at 1% inside the seed spread (CHANGELOG 0.5.0).
   On a desktop the forward pass scaled with threads, so 4 x 2 threads equalled 1 x 8
   (docs/08, "Sharded whole-library prediction").
-- Any parquet written outside `mumdia-io` and read by the engine must use arrow
-  `utf8` string columns. Polars defaults to `large_utf8`, which the engine rejects
-  ("column 'peptidoform' is not utf8"). Snappy, zstd and uncompressed files all read:
+- Any parquet written outside `mumdia-io` and read by the engine should prefer
+  arrow `utf8` string columns, though since 0.16.0 `mumdia-io` narrows top-level
+  `large_utf8` columns (e.g. Polars defaults) to `utf8` at footer load
+  (`table::load_meta`); single write chunks over 2 GiB of text are refused with
+  an error naming the column, and nested `List<LargeUtf8>` is not rewritten.
+  Snappy, zstd and uncompressed files all read:
   the workspace builds `parquet` with the `zstd` feature. The helpers still write
-  snappy, which is what the engine's own artifacts use.
+  snappy `utf8`, which is what the engine's own artifacts use.
 - A library must carry `candidate_id` as the contiguous row-aligned range
   `0..ncand` (`index.rs:215-245`) and precursors ascending by `precursor_mz`
   (`index.rs:1288-1299`). Both are hard errors. Fragments are grouped by a
@@ -1012,6 +1025,9 @@ canonical configuration, otherwise, so every other search is byte-identical to v
 sets, every table). An explicit `true` without ZT Scan input, or in an experiment that mixes ZT
 Scan and other runs, is refused; a mixed experiment resolves the keys off with a warning.
 Standalone stages read `"auto"` as off; `configs/examples/ztscan.json` writes the keys out.
+`extract.q1_traces` (the 7.7 GB/run `chromatograms_q1.parquet` cycle table, read by no engine
+stage) is opt-in since 0.16.0: `"auto"` resolves off for every search including ZT Scan, and
+only an explicit `true` writes it (for visDIA cycle plots).
 
 Measured on one acquisition with entrapment (ZenoTOF 8600 K562, docs/37 section 12):
 105,788 precursors on the human library (four NN seeds) and 103,327 human precursors at a

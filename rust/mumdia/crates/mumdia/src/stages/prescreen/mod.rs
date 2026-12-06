@@ -1116,21 +1116,27 @@ pub fn run(p: PrescreenParams) -> Result<()> {
 
     // Per-candidate RT bounds, joined by candidate_id through a dense lookup.
     let maxc = cid.iter().copied().max().unwrap_or(0) as usize;
-    let mut lo_by = vec![f64::NAN; maxc + 1];
-    let mut hi_by = vec![f64::NAN; maxc + 1];
-    if let Some(path) = p.run_windows {
-        let rw = TableFile::open(path)?;
-        let r_cid = rw.u32("candidate_id")?;
-        let r_lo = rw.f64_widening("rt_lo")?;
-        let r_hi = rw.f64_widening("rt_hi")?;
-        for i in 0..rw.nrows {
-            let c = r_cid[i] as usize;
-            if c <= maxc {
-                lo_by[c] = r_lo[i];
-                hi_by[c] = r_hi[i];
+    // Without run windows every candidate is unbounded, so the lookup is not allocated
+    // (16 bytes a candidate id: 3.2 GB on a 200M-candidate library).
+    let bounds: Option<(Vec<f64>, Vec<f64>)> = match p.run_windows {
+        None => None,
+        Some(path) => {
+            let mut lo_by = vec![f64::NAN; maxc + 1];
+            let mut hi_by = vec![f64::NAN; maxc + 1];
+            let rw = TableFile::open(path)?;
+            let r_cid = rw.u32("candidate_id")?;
+            let r_lo = rw.f64_widening("rt_lo")?;
+            let r_hi = rw.f64_widening("rt_hi")?;
+            for i in 0..rw.nrows {
+                let c = r_cid[i] as usize;
+                if c <= maxc {
+                    lo_by[c] = r_lo[i];
+                    hi_by[c] = r_hi[i];
+                }
             }
+            Some((lo_by, hi_by))
         }
-    }
+    };
     let slack = cfg.rt_slack_s;
     let cands: Vec<Option<Candidate>> = (0..n)
         .into_par_iter()
@@ -1139,17 +1145,18 @@ pub fn run(p: PrescreenParams) -> Result<()> {
                 return None;
             }
             let c = cid[i] as usize;
-            let (lo, hi) = (lo_by[c], hi_by[c]);
             // An unbounded or missing window is "search the whole gradient" (docs/31 F1).
-            let rt = (lo.is_finite() && hi.is_finite()).then_some((lo - slack, hi + slack));
+            let rt = bounds.as_ref().and_then(|(lo_by, hi_by)| {
+                let (lo, hi) = (lo_by[c], hi_by[c]);
+                (lo.is_finite() && hi.is_finite()).then_some((lo - slack, hi + slack))
+            });
             Some(Candidate {
                 nz: cfg.max_frag_charge.min(charge[i]).max(1),
                 rt,
             })
         })
         .collect();
-    drop(lo_by);
-    drop(hi_by);
+    drop(bounds);
     let unparsed = cands.iter().filter(|c| c.is_none()).count();
     let unbounded = cands
         .iter()

@@ -1011,6 +1011,7 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
                 }),
                 trace_pad: None,
                 retrace_skeleton: None,
+                library: None,
                 chrom_im: cfg
                     .features
                     .im_features

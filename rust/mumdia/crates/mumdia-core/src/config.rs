@@ -2529,8 +2529,10 @@ pub struct ExtractConfig {
     /// together: each takes its share of the run-experiment chains and the `groups.parallel`
     /// bands in flight. `"auto"`: 0.7 of the memory the process can count on (what it holds
     /// plus what the system or its cgroup still has). A corrected estimate past an `auto`
-    /// budget is a warning, past a number a refusal. Unset (the default) or `0`: off, as
-    /// before. Not part of the canonical configuration.
+    /// budget is a warning, past a number a refusal. Unset is `"auto"` (the default since
+    /// 0.16.0; off before, when an oversized extraction ran until the system killed it);
+    /// `0` or `null`: off. Without a memory reading `"auto"` is off. Not part of the
+    /// canonical configuration.
     #[serde(skip_serializing)]
     pub memory_budget_gib: MemoryBudget,
     /// Scanning-quadrupole spectra: decide for every library fragment of an accepted
@@ -2563,9 +2565,10 @@ pub struct ExtractConfig {
     /// stage reads it, so every other table is unchanged (reading elution on cycles instead of
     /// the interleaved steps measured 1.2-4.7% fewer identifications, docs/37_ztscan.md, section
     /// 15). It costs about 3% of a run's wall time and 7.7 GB on a 15 min ZT Scan run. Needs
-    /// `extract.q1_fragments`. `"auto"` (the default): on for a ZT Scan search with
-    /// `extract.q1_fragments` on, off for every other search ([`ZtSwitch`], docs/37_ztscan.md,
-    /// "Automatic for ZT Scan files"). Omitted from the canonical configuration unless on.
+    /// `extract.q1_fragments`. Opt-in since 0.16.0: `"auto"` (the default) is off for every
+    /// search, a ZT Scan search included (it was on there before), and only `true` writes
+    /// the table, for drawing ([`ZtSwitch`], docs/37_ztscan.md, "Automatic for ZT Scan files"). Omitted
+    /// from the canonical configuration unless on.
     #[serde(skip_serializing_if = "ZtSwitch::omitted")]
     pub q1_traces: ZtSwitch,
     /// What `stages::q1frag` read from the run's `cal.json` (`q1_calibration`) under
@@ -3127,7 +3130,7 @@ impl Default for ExtractConfig {
             windows_in_flight: None,
             max_footprint_gib: None,
             hit_budget_gib: None,
-            memory_budget_gib: MemoryBudget::Off,
+            memory_budget_gib: MemoryBudget::Auto,
             q1_fragments: ZtSwitch::Auto,
             q1_traces: ZtSwitch::Auto,
             q1_model: None,
@@ -3903,17 +3906,27 @@ impl QuantResolved {
     }
 }
 
-/// `extract.memory_budget_gib`: unset or `0` (off), a number of GiB, or `"auto"`. See
-/// [`ExtractConfig::memory_budget_gib`].
+/// `extract.memory_budget_gib` and `rescore.max_feature_matrix_gib`: `0` or `null` (off), a
+/// number of GiB, or `"auto"` (what both keys are when unset). See
+/// [`ExtractConfig::memory_budget_gib`] and [`RescoreConfig::max_feature_matrix_gib`].
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum MemoryBudget {
-    /// No budget (unset or `0`, the default): extract plans its batches as before.
+    /// No budget (`0` or `null`).
     #[default]
     Off,
     /// This process's share of the memory it can count on (`"auto"`).
     Auto,
     /// A budget of this many GiB.
     Gib(f64),
+}
+
+/// `rescore.max_feature_matrix_gib` in the canonical configuration: a number, with `"auto"`
+/// and off both `0.0`, which is what every configuration wrote before `"auto"` existed.
+fn ceiling_as_number<S: serde::Serializer>(v: &MemoryBudget, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64(match v {
+        MemoryBudget::Gib(g) => *g,
+        MemoryBudget::Off | MemoryBudget::Auto => 0.0,
+    })
 }
 
 impl Serialize for MemoryBudget {
@@ -4402,11 +4415,13 @@ pub struct RescoreConfig {
     /// number of semi-supervised iterations for the native rescorer.
     pub num_iter: usize,
     /// Refuse a rescore whose in-memory feature matrix would exceed this many GiB.
-    /// 0 (default) means no ceiling, which is the previous behaviour.
+    /// Unset is `"auto"` (the default since 0.16.0): the ceiling is the memory the process
+    /// can count on (what it holds plus what the system or its cgroup still has), so only a
+    /// matrix that cannot fit by itself is refused, and nothing is without a memory reading.
+    /// `0` or `null`: no ceiling, the behaviour before 0.16.0.
     ///
-    /// The matrix is a flat f32 `FeatureMatrix`: four bytes per value. Nothing in the
-    /// workspace estimates or checks available memory (there is deliberately no `sysinfo`
-    /// dependency), so an experiment-wide rescore over enough runs was simply killed by the
+    /// The matrix is a flat f32 `FeatureMatrix`: four bytes per value. Without a ceiling an
+    /// experiment-wide rescore over enough runs was simply killed by the
     /// OS after however long it took to get there. `native_tda` fits its folds one at a
     /// time and holds one standardised training copy, `(folds - 1) / folds` of the matrix,
     /// so its peak is `1 + (folds - 1) / folds` times this figure: 1.67x at the default 3
@@ -4415,7 +4430,11 @@ pub struct RescoreConfig {
     /// Setting a ceiling converts that into an error at startup, naming the estimate and
     /// the two ways out. It is not a batching implementation: sub-batching changes which
     /// PSMs share a pooled `q_value`, so it is the operator's decision, not a silent one.
-    pub max_feature_matrix_gib: f64,
+    ///
+    /// It decides whether the stage runs, not what it computes: the canonical configuration
+    /// writes `"auto"` as the `0.0` it wrote before the key had it, so no hash moves.
+    #[serde(serialize_with = "ceiling_as_number")]
+    pub max_feature_matrix_gib: MemoryBudget,
     /// Send only the strongest competed PSMs to the classifier: those a quick
     /// cross-validated linear model scores above the decoy that completes this fraction of
     /// the decoys (default 0.35); 0 keeps every PSM. The model is fitted per experiment on
@@ -4631,7 +4650,7 @@ impl Default for RescoreConfig {
             folds: 3,
             train_fdr: 0.01,
             num_iter: 10,
-            max_feature_matrix_gib: 0.0, // no ceiling; previous behaviour
+            max_feature_matrix_gib: MemoryBudget::Auto,
             prefilter_keep_decoys: 0.35, // docs/35_diapasef.md section 16
             prefilter_min_psms: 1_000_000,
             prefilter_features: None,
@@ -4916,8 +4935,9 @@ pub struct ExperimentConfig {
     /// sized on it would not fit chains of twice its peak, one whole chain also runs alone
     /// and the smaller of the two plans is kept. The peak counts this process only, not its child processes, so chains that
     /// each run their own DeepLC adaptation (`rt_library_scope = per_run`) run one at a
-    /// time under `"auto"`; give a number to run such chains concurrently. Elsewhere (any
-    /// platform but Linux) there is no memory reading, so `"auto"` runs the chains one at a
+    /// time under `"auto"`; give a number to run such chains concurrently. Windows has a
+    /// memory reading too (since 0.16.0; its peak cannot be reset, so the plan errs towards
+    /// fewer chains). Elsewhere (macOS) there is none, so `"auto"` runs the chains one at a
     /// time and the log says why; give a number to run them concurrently there. Because of
     /// the reset, a lifetime peak read from the process's resource usage (`/usr/bin/time
     /// -v`) covers only the time since the last measured step; measure an `"auto"`
@@ -6001,7 +6021,8 @@ impl Config {
                 "it needs extract.q1_fragments",
             );
         }
-        self.extract.q1_traces.resolve(frag);
+        // Opt-in: no stage reads the cycle traces, so the automatic analysis leaves them out.
+        self.extract.q1_traces.resolve(false);
         let family_why = if !frag {
             Some("it needs extract.q1_fragments")
         } else if self.features.set != FeatureSet::Extended {
@@ -6989,10 +7010,6 @@ impl Config {
             (
                 "extract.apex_gaussian_sigma_scans",
                 self.extract.apex_gaussian_sigma_scans,
-            ),
-            (
-                "rescore.max_feature_matrix_gib",
-                self.rescore.max_feature_matrix_gib,
             ),
             (
                 "extract.max_footprint_gib",
@@ -9109,7 +9126,7 @@ mod tests {
 
     #[test]
     fn experiment_parallel_runs_defaults_to_auto() {
-        // "auto" (0) since 2026-09-27: memory-bounded on Linux, one chain at a time where
+        // "auto" (0) since 2026-09-27: memory-bounded on Linux and Windows, one chain at a time where
         // there is no memory reading (`sched::resolve_for_host`), byte-identical outputs
         // either way. An explicit count is kept exactly, and 1 is still the historical
         // sequential orchestrator.
@@ -9711,8 +9728,12 @@ mod tests {
         assert_eq!(fp.canonical_json(), canon);
         assert!(Config::from_json(r#"{"extract":{"max_footprint_gib":0}}"#).is_ok());
         // `extract.hit_budget_gib` changes the memory and the wall clock, never a table.
-        // `extract.memory_budget_gib` likewise: off when unset, null or 0.
-        assert_eq!(d.extract.memory_budget_gib, MemoryBudget::Off);
+        // `extract.memory_budget_gib` likewise: "auto" when unset, off when null or 0.
+        assert_eq!(d.extract.memory_budget_gib, MemoryBudget::Auto);
+        assert_eq!(
+            Config::from_json("{}").unwrap().extract.memory_budget_gib,
+            MemoryBudget::Auto
+        );
         for (json, want) in [
             (
                 r#"{"extract":{"memory_budget_gib":"auto"}}"#,
@@ -9871,7 +9892,7 @@ mod tests {
         );
     }
 
-    /// `extract.q1_traces` is automatic (on for ZT Scan input, off otherwise, `false` kept):
+    /// `extract.q1_traces` is opt-in (`"auto"` resolves off on every input, `true` is kept):
     /// omitted from the canonical configuration unless on, and refused without the
     /// per-fragment decision it reads.
     #[test]
@@ -9886,7 +9907,8 @@ mod tests {
         let mut auto = Config::default();
         auto.resolve_ztscan(ZtScanInputs::All { half_width: 1.9 })
             .unwrap();
-        assert!(auto.extract.q1_traces.on());
+        assert!(auto.extract.q1_traces.is_off() && auto.extract.q1_fragments.on());
+        assert!(!auto.canonical_json().contains("q1_traces"));
         let mut none = Config::default();
         none.resolve_ztscan(ZtScanInputs::None).unwrap();
         assert!(none.extract.q1_traces.is_off());
@@ -9985,7 +10007,6 @@ mod tests {
             [
                 "rt_im_train.q1_calibrate",
                 "extract.q1_fragments",
-                "extract.q1_traces",
                 "features.q1_fragment_features",
                 "features.q1_precursor",
                 "features.q1_multiscale",

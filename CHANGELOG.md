@@ -284,6 +284,40 @@ than a number. Both are recorded in every run's `manifest.json`.
   - `deeplc_finetune.py` says when `--device cpu` meets a visible GPU that the prediction
     runs on the GPU, and how to get CPU values (`CUDA_VISIBLE_DEVICES=-1`).
 
+### Changed
+
+- **Memory ceilings are on by default, and the ZT Scan cycle traces are opt-in.**
+  `extract.memory_budget_gib` and `rescore.max_feature_matrix_gib` are `"auto"` when unset. The
+  extraction then plans its batches inside 0.7 of the memory the process can count on, with the
+  same tables byte for byte; the rescore refuses, before allocating, a feature matrix larger than
+  that memory, where it used to run until the system killed it. `0` restores the previous
+  behaviour of either key, and neither does anything without a memory reading. The canonical
+  configuration writes the rescore key's `"auto"` as the `0.0` it wrote before, so no
+  configuration hash changes. `extract.q1_traces` is no longer part of the automatic ZT Scan
+  analysis: `"auto"` resolves off, because no stage reads `chromatograms_q1.parquet` (7.7 GB and
+  about 3% of the wall time on a 15 min run). `true` still writes it, for drawing the traces on
+  cycles; `configs/examples/ztscan.json` and the desktop preset no longer set it. A ZT Scan
+  search therefore no longer writes that table and its configuration hash changes; every other
+  table is the same. Open: the wall-clock cost of the automatic extraction budget on hosts where
+  it binds is not measured.
+- **`experiment.parallel_runs = "auto"` runs chains concurrently on Windows.** The scheduler now
+  has a memory reading there (the process's peak and current working set and the free physical
+  memory), so the automatic plan is sized from the first run's peak as on Linux instead of
+  running one chain at a time. The peak cannot be reset on Windows, so the plan errs towards
+  fewer chains. macOS still runs one chain at a time. The rows of every table do not depend on
+  the number of chains. Open: exercised on one Windows host; no multi-run experiment was timed.
+- **Lower memory and less repeated reading, with the same output.** The by-source split of the
+  pooled scored table keeps open only the runs in progress instead of one writer per run;
+  concurrent extract chains of an experiment share one loaded library; the second pass lends the
+  seed's decoded MS2 spectra to that run's extract; `mumdia-io` reads `large_utf8` string columns;
+  the FASTA library build (digest, peptidoforms, predict-frag) holds fewer copies of its columns
+  and hashes its tables while writing them; the sub-library of the second pass reads only the
+  rows it keeps; the Q1 calibration reads the library fragments and the seed PSMs once; shadow
+  demotion looks fragments up in one sorted index per window; the prescreen allocates its
+  RT-window lookup only when there are windows. Every value is computed by the same arithmetic in
+  the same order. Open: no library build or experiment was compared by content hash against the
+  previous build, and no timing was taken.
+
 ### Added
 
 - **`CITATION.cff` and `scripts/pyproject.toml`.** The citation file carries the repository

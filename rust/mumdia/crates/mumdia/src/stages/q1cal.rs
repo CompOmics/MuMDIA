@@ -263,23 +263,47 @@ struct Anchor {
     c0: u32,
 }
 
+/// The columns of `seed_psms` the calibration reads, read once for the anchors and the
+/// decoys.
+struct Seed {
+    label: Vec<String>,
+    q: Vec<f64>,
+    cid: Vec<u32>,
+    pm: Vec<f64>,
+    z: Vec<i32>,
+    rt: Vec<f64>,
+    scan: Vec<u32>,
+    score: Vec<f64>,
+}
+
+fn read_seed(seed: &str) -> Result<Seed> {
+    let t = TableFile::open(seed)?;
+    Ok(Seed {
+        label: t.str("label")?,
+        q: t.f64("spectrum_q")?,
+        cid: t.u32("candidate_id")?,
+        pm: t.f64("precursor_mz")?,
+        z: t.i32("charge")?,
+        rt: t.f64("observed_rt")?,
+        scan: t.u32("scan_index")?,
+        score: t.f64("score")?,
+    })
+}
+
 /// The seed PSMs `keep` accepts (by label and `spectrum_q`) whose seed scan is in the sweep,
 /// with a finite precursor m/z and a charge: one per candidate (its best score), ordered by
 /// candidate, with that score.
-fn read_best(
-    seed: &str,
-    sweep: &Sweep,
-    keep: impl Fn(&str, f64) -> bool,
-) -> Result<Vec<(f64, Anchor)>> {
-    let t = TableFile::open(seed)?;
-    let label = t.str("label")?;
-    let q = t.f64("spectrum_q")?;
-    let cid = t.u32("candidate_id")?;
-    let pm = t.f64("precursor_mz")?;
-    let z = t.i32("charge")?;
-    let rt = t.f64("observed_rt")?;
-    let scan = t.u32("scan_index")?;
-    let score = t.f64("score")?;
+fn read_best(seed: &Seed, sweep: &Sweep, keep: impl Fn(&str, f64) -> bool) -> Vec<(f64, Anchor)> {
+    let Seed {
+        label,
+        q,
+        cid,
+        pm,
+        z,
+        rt,
+        scan,
+        score,
+    } = seed;
     let sorted = sweep.scan_index.windows(2).all(|w| w[0] < w[1]);
     let row_of = |s: u32| -> Option<usize> {
         if sorted {
@@ -289,7 +313,7 @@ fn read_best(
         }
     };
     let mut best: BTreeMap<u32, (f64, Anchor)> = BTreeMap::new();
-    for i in 0..t.nrows {
+    for i in 0..cid.len() {
         // A score that is not a number would replace a candidate's best (no comparison with
         // it holds), and a retention time that is not one has no offset.
         if !keep(label[i].as_str(), q[i])
@@ -317,32 +341,32 @@ fn read_best(
             }
         }
     }
-    Ok(best.into_values().collect())
+    best.into_values().collect()
 }
 
 /// The confident target seed PSMs whose seed scan is in the sweep, one per candidate, the
 /// best `MAX_ANCHORS` by score, ordered by candidate.
-fn read_anchors(seed: &str, sweep: &Sweep, q_max: f64) -> Result<Vec<Anchor>> {
+fn read_anchors(seed: &Seed, sweep: &Sweep, q_max: f64) -> Vec<Anchor> {
     // A NaN q fails `q < q_max`.
-    let mut v = read_best(seed, sweep, |label, q| label == "target" && q < q_max)?;
+    let mut v = read_best(seed, sweep, |label, q| label == "target" && q < q_max);
     if v.len() > MAX_ANCHORS {
         v.sort_by(|a, b| crate::stats::cmp_desc_nan_last_f64(a.0, b.0).then(a.1.cid.cmp(&b.1.cid)));
         v.truncate(MAX_ANCHORS);
         v.sort_by_key(|a| a.1.cid);
     }
-    Ok(v.into_iter().map(|(_, a)| a).collect())
+    v.into_iter().map(|(_, a)| a).collect()
 }
 
 /// Decoy seed PSMs whose seed scan is in the sweep, one per candidate (its best scan), at
 /// most `max` (every k-th by candidate), ordered by candidate: the null the Q1-deconvolution
 /// tolerance is learned against.
-fn read_decoys(seed: &str, sweep: &Sweep, max: usize) -> Result<Vec<Anchor>> {
-    let v: Vec<Anchor> = read_best(seed, sweep, |label, _| label == "decoy")?
+fn read_decoys(seed: &Seed, sweep: &Sweep, max: usize) -> Vec<Anchor> {
+    let v: Vec<Anchor> = read_best(seed, sweep, |label, _| label == "decoy")
         .into_iter()
         .map(|(_, a)| a)
         .collect();
     let k = v.len().div_ceil(max.max(1)).max(1);
-    Ok(v.into_iter().step_by(k).collect())
+    v.into_iter().step_by(k).collect()
 }
 
 /// One library fragment of an anchor: its m/z and charge.
@@ -352,17 +376,17 @@ struct Frag {
     z: i32,
 }
 
-/// The `FRAGMENTS` strongest library fragments of every anchor (by predicted intensity, the
-/// earlier row on a tie), with the charge from the name as extract reads it.
-fn read_fragments(path: &str, anchors: &[Anchor]) -> Result<Vec<Vec<Frag>>> {
-    Ok(read_all_fragments(path, anchors)?
-        .into_iter()
-        .map(|mut v| {
+/// The `FRAGMENTS` strongest of every anchor's library fragments `all` (by predicted
+/// intensity, the earlier row on a tie), with the charge from the name as extract reads it.
+fn strongest_fragments(all: &[Vec<DecisionFrag>]) -> Vec<Vec<Frag>> {
+    all.iter()
+        .map(|v| {
+            let mut v = v.clone();
             v.sort_by(|a, b| crate::stats::cmp_desc_nan_last_f64(a.1, b.1));
             v.truncate(FRAGMENTS);
             v.into_iter().map(|(mz, _, z)| Frag { mz, z }).collect()
         })
-        .collect())
+        .collect()
 }
 
 /// One fragment's Q1 profile: the anchor, the fragment's m/z and isotope weights and the
@@ -412,7 +436,7 @@ fn read_profiles(
         .iter()
         .map(|fs| fs.iter().map(|f| f.mz * factor(f.mz)).collect())
         .collect();
-    let all = gather(ms2, &requests, &targets, tol_ppm)?;
+    let (all, _) = gather(ms2, &requests, &targets, tol_ppm, &[])?;
     let step_t: Vec<Vec<f64>> = step_keys
         .iter()
         .map(|v| v.iter().map(|&(_, t)| t).collect())
@@ -451,17 +475,34 @@ fn isotope_weights(a: &Anchor, f: Frag) -> Vec<f64> {
 }
 
 /// The expected profile over the step targets `t` of a precursor of m/z `pm` and charge
-/// `z` whose isotopes carry `w`, windows centred `delta` above their targets.
-fn expected(t: &[f64], pm: f64, z: i32, w: &[f64], delta: f64, h: f64, e: f64) -> Vec<f64> {
+/// `z` whose isotopes carry `w`, windows centred `delta` above their targets, into `out`.
+#[allow(clippy::too_many_arguments)]
+fn expected_into(
+    out: &mut Vec<f64>,
+    t: &[f64],
+    pm: f64,
+    z: i32,
+    w: &[f64],
+    delta: f64,
+    h: f64,
+    e: f64,
+) {
     let sp = ISOTOPE_SPACING / z as f64;
-    t.iter()
-        .map(|&tk| {
-            w.iter()
-                .enumerate()
-                .map(|(i, wi)| wi * q1frag::transmission(pm + i as f64 * sp - (tk + delta), h, e))
-                .sum()
-        })
-        .collect()
+    out.clear();
+    out.extend(t.iter().map(|&tk| {
+        w.iter()
+            .enumerate()
+            .map(|(i, wi)| wi * q1frag::transmission(pm + i as f64 * sp - (tk + delta), h, e))
+            .sum::<f64>()
+    }));
+}
+
+/// [`expected_into`] as a new vector.
+#[cfg(test)]
+fn expected(t: &[f64], pm: f64, z: i32, w: &[f64], delta: f64, h: f64, e: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    expected_into(&mut out, t, pm, z, w, delta, h, e);
+    out
 }
 
 /// The intensity-weighted centroid of `y` over `t`.
@@ -571,27 +612,47 @@ struct Data<'a> {
 impl Data<'_> {
     /// Each profile's residual (observed minus expected centroid, m/z) under the model.
     fn residuals(&self, off: OffsetFn, h: f64, e: f64) -> Vec<Option<f64>> {
+        self.residuals_every(off, h, e, 1)
+    }
+
+    /// [`Self::residuals`] of every `k`-th profile alone, in profile order. A profile's
+    /// residual reads no other profile, so these are the values the whole list holds there.
+    fn residuals_every(&self, off: OffsetFn, h: f64, e: f64, k: usize) -> Vec<Option<f64>> {
         self.profiles
             .par_iter()
-            .map(|p| {
+            .step_by(k.max(1))
+            .map_init(Vec::new, |ex, p| {
                 let a = &self.anchors[p.anchor as usize];
                 let t = &self.step_t[p.anchor as usize];
-                let ex = expected(t, a.pm, a.z, &p.weights, off(a, p), h, e);
-                Some(centroid(&p.y, t)? - centroid(&ex, t)?)
+                expected_into(ex, t, a.pm, a.z, &p.weights, off(a, p), h, e);
+                Some(centroid(&p.y, t)? - centroid(ex, t)?)
             })
             .collect()
     }
 
-    /// The summed profile SSE of the model over every `k`-th profile.
-    fn sse(&self, off: OffsetFn, h: f64, e: f64, k: usize) -> f64 {
+    /// The offset of every `k`-th profile under `off`, as [`Self::sse`] reads them.
+    fn deltas(&self, off: OffsetFn, k: usize) -> Vec<f64> {
+        self.profiles
+            .iter()
+            .step_by(k.max(1))
+            .map(|p| off(&self.anchors[p.anchor as usize], p))
+            .collect()
+    }
+
+    /// The summed profile SSE over every `k`-th profile of the window `h`, `e` centred
+    /// `deltas` above the targets ([`Self::deltas`]: the offsets do not depend on the shape,
+    /// so a shape grid computes them once).
+    fn sse(&self, deltas: &[f64], h: f64, e: f64, k: usize) -> f64 {
         let parts: Vec<f64> = self
             .profiles
             .par_iter()
             .step_by(k.max(1))
-            .map(|p| {
+            .zip(deltas.par_iter())
+            .map_init(Vec::new, |ex, (p, &delta)| {
                 let a = &self.anchors[p.anchor as usize];
                 let t = &self.step_t[p.anchor as usize];
-                profile_sse(&p.y, &expected(t, a.pm, a.z, &p.weights, off(a, p), h, e))
+                expected_into(ex, t, a.pm, a.z, &p.weights, delta, h, e);
+                profile_sse(&p.y, ex)
             })
             .collect();
         parts.iter().sum()
@@ -626,13 +687,13 @@ impl Data<'_> {
                 .collect(),
         };
         for _ in 0..2 {
-            let r = self.residuals(&|a, p| off.at(a, p), h, e);
-            // The subsample, in profile order: its variables and the target offset.
+            // The subsample, in profile order: its variables and the target offset. Only its
+            // residuals are computed.
+            let r = self.residuals_every(&|a, p| off.at(a, p), h, e, k);
             let rows: Vec<(usize, f64)> = r
                 .iter()
                 .enumerate()
-                .step_by(k)
-                .filter_map(|(i, x)| x.map(|v| (i, v)))
+                .filter_map(|(j, x)| x.map(|v| (j * k, v)))
                 .collect();
             let at = |i: usize| -> (&Anchor, &Profile) {
                 let p = &self.profiles[i];
@@ -711,7 +772,7 @@ impl Data<'_> {
     /// half to twice the one as read and edges from 0 to six steps, refined around the best.
     fn fit_shape(&self, off: &Offset, hw: f64, step: f64) -> (f64, f64, f64) {
         let k = self.profiles.len().div_ceil(FIT_PROFILES);
-        let o = |a: &Anchor, p: &Profile| off.at(a, p);
+        let o = self.deltas(&|a, p| off.at(a, p), k);
         let mut best = (f64::INFINITY, hw, step);
         for i in 0..=30 {
             let h = hw * (0.5 + 0.05 * i as f64);
@@ -809,7 +870,7 @@ fn fit(sweep: &Sweep, d: &Data) -> serde_json::Value {
     let hyp = |delta: f64| {
         let r = d.residuals(&|_: &Anchor, _: &Profile| delta, hw, step);
         json!({
-            "sse": d.sse(&|_: &Anchor, _: &Profile| delta, hw, step, k),
+            "sse": d.sse(&d.deltas(&|_: &Anchor, _: &Profile| delta, k), hw, step, k),
             "median_residual_steps": percentile(&steps(&r), 0.5),
         })
     };
@@ -901,14 +962,19 @@ fn fit(sweep: &Sweep, d: &Data) -> serde_json::Value {
 /// charge (from the name, as extract reads it).
 type DecisionFrag = (f64, f64, i32);
 
-/// Every library fragment of the anchors, in the file's order (the library's order, which
-/// extract's decision lists keep); the charge from the fragment name (`y7^2`), 1 without
-/// one.
-fn read_all_fragments(path: &str, anchors: &[Anchor]) -> Result<Vec<Vec<DecisionFrag>>> {
-    let max_cid = anchors.iter().map(|a| a.cid).max().unwrap_or(0) as usize;
+/// Every library fragment of the candidates `cids`, per candidate in the file's order (the
+/// library's order, which extract's decision lists keep); the charge from the fragment name
+/// (`y7^2`), 1 without one. One scan for every list the calibration reads fragments for.
+fn read_all_fragments(path: &str, cids: &[u32]) -> Result<Vec<Vec<DecisionFrag>>> {
+    let max_cid = cids.iter().copied().max().unwrap_or(0) as usize;
     let mut slot = vec![u32::MAX; max_cid + 1];
-    for (i, a) in anchors.iter().enumerate() {
-        slot[a.cid as usize] = i as u32;
+    // A candidate listed twice is read into its first place and copied to the others.
+    let mut again: Vec<(usize, u32)> = Vec::new();
+    for (i, &c) in cids.iter().enumerate() {
+        match slot[c as usize] {
+            u32::MAX => slot[c as usize] = i as u32,
+            first => again.push((i, first)),
+        }
     }
     let t = TableFile::open(path).with_context(|| format!("q1-calibrate: reading {path}"))?;
     let has_name = t.has_column("name");
@@ -932,56 +998,64 @@ fn read_all_fragments(path: &str, anchors: &[Anchor]) -> Result<Vec<Vec<Decision
                 .collect())
         })
         .collect();
-    let mut per: Vec<Vec<DecisionFrag>> = vec![Vec::new(); anchors.len()];
+    let mut per: Vec<Vec<DecisionFrag>> = vec![Vec::new(); cids.len()];
     for f in found {
         for (s, fr) in f? {
             per[s as usize].push(fr);
         }
     }
+    for (i, first) in again {
+        per[i] = per[first as usize].clone();
+    }
     Ok(per)
 }
 
-/// The `fragment_decision` block: the anchors' RT x step patches of every library fragment,
-/// read with the window `block` describes, and the tolerances [`q1frag::learn`] finds on
-/// them. At most [`LEARN_ANCHORS`] anchors (every k-th).
-#[allow(clippy::too_many_arguments)]
-fn learn_decision(
-    ms2: &str,
-    sweep: &Sweep,
-    anchors: &[Anchor],
-    library_fragments: &str,
-    factor: &(dyn Fn(f64) -> f64 + Sync),
-    tol_ppm: f64,
-    block: &serde_json::Value,
-) -> Result<serde_json::Value> {
-    let model = q1frag::model_from_calibration(block, false)?;
-    let k = anchors.len().div_ceil(LEARN_ANCHORS).max(1);
-    let anchors: Vec<Anchor> = anchors.iter().step_by(k).copied().collect();
-    let frags = read_all_fragments(library_fragments, &anchors)?;
-    let n_cycles = sweep.n_cycles();
+/// cycle x step -> spectrum row of the sweep, `u32::MAX` where the cycle has no scan of it.
+fn cells(sweep: &Sweep) -> Vec<u32> {
     let n_steps = sweep.step_target.len();
-    // cycle x step -> row.
-    let mut cell = vec![u32::MAX; n_cycles * n_steps];
+    let mut cell = vec![u32::MAX; sweep.n_cycles() * n_steps];
     for (row, (&c, &st)) in sweep.row_cycle.iter().zip(&sweep.row_step).enumerate() {
         cell[c as usize * n_steps + st as usize] = row as u32;
     }
-    let reach = q1frag::reach_mz(&model) + q1frag::MARGIN_STEPS * model.step_mz;
-    // Each anchor's candidate, cycles and steps.
-    struct Spec {
-        cand: q1frag::CandQ1,
-        cycles: Vec<u32>,
-        s0: u32,
-        ns: usize,
-        start_ci: usize,
-    }
-    let specs: Vec<Spec> = anchors
+    cell
+}
+
+/// One anchor of the decision's learning pass: its candidate, cycles and steps.
+struct DecisionSpec {
+    cand: q1frag::CandQ1,
+    cycles: Vec<u32>,
+    s0: u32,
+    ns: usize,
+    start_ci: usize,
+}
+
+/// [`decision_plan`]: the anchors' specs, the requests and the fragment targets.
+type DecisionPlan = (Vec<DecisionSpec>, Vec<(u32, u32)>, Vec<Vec<f64>>);
+
+/// What [`learn_decision`] reads from the spectra: per anchor its patch, and the (row,
+/// anchor) requests of [`gather`] with the anchors' fragment targets. At most
+/// [`LEARN_ANCHORS`] anchors (every k-th), `frags` their library fragments.
+fn decision_plan(
+    sweep: &Sweep,
+    cell: &[u32],
+    anchors: &[Anchor],
+    frags: &[Vec<DecisionFrag>],
+    factor: &(dyn Fn(f64) -> f64 + Sync),
+    model: &mumdia_core::config::Q1FragModel,
+) -> DecisionPlan {
+    let k = anchors.len().div_ceil(LEARN_ANCHORS).max(1);
+    let n_cycles = sweep.n_cycles();
+    let n_steps = sweep.step_target.len();
+    let reach = q1frag::reach_mz(model) + q1frag::MARGIN_STEPS * model.step_mz;
+    let specs: Vec<DecisionSpec> = anchors
         .iter()
-        .zip(&frags)
+        .zip(frags)
+        .step_by(k)
         .map(|(a, fs)| {
             let mzs: Vec<f64> = fs.iter().map(|f| f.0).collect();
             let preds: Vec<f64> = fs.iter().map(|f| f.1).collect();
             let zs: Vec<i32> = fs.iter().map(|f| f.2).collect();
-            let cand = q1frag::CandQ1::new(&model, a.pm, a.z, a.rt, &mzs, &zs, &preds, factor);
+            let cand = q1frag::CandQ1::new(model, a.pm, a.z, a.rt, &mzs, &zs, &preds, factor);
             let lo = a.c0.saturating_sub(q1frag::PATCH_CYCLES);
             let hi = (a.c0 + q1frag::PATCH_CYCLES).min(n_cycles.saturating_sub(1) as u32);
             let cycles: Vec<u32> = (lo..=hi).collect();
@@ -992,7 +1066,7 @@ fn learn_decision(
             let s1 = sweep
                 .step_target
                 .partition_point(|&t| t <= cand.centre + reach);
-            Spec {
+            DecisionSpec {
                 cand,
                 cycles,
                 s0,
@@ -1021,7 +1095,18 @@ fn learn_decision(
         .iter()
         .map(|sp| sp.cand.frags.iter().map(|f| f.target_mz).collect())
         .collect();
-    let matches = gather(ms2, &requests, &targets, tol_ppm)?;
+    (specs, requests, targets)
+}
+
+/// The `fragment_decision` block: the anchors' RT x step patches of every library fragment
+/// ([`decision_plan`], `matches` its requests' matches), read with the window `model`
+/// describes, and the tolerances [`q1frag::learn`] finds on them.
+fn learn_decision(
+    sweep: &Sweep,
+    specs: Vec<DecisionSpec>,
+    matches: Vec<PatchMatch>,
+    model: &mumdia_core::config::Q1FragModel,
+) -> serde_json::Value {
     let mut patches: Vec<q1frag::Patch> = specs
         .iter()
         .map(|sp| {
@@ -1045,7 +1130,7 @@ fn learn_decision(
             start_ci: sp.start_ci,
         })
         .collect();
-    let (tol, out) = q1frag::learn(&learn, &model);
+    let (tol, out) = q1frag::learn(&learn, model);
     info!(
         anchors = learn.len(),
         offset_tol_steps = tol.offset_steps,
@@ -1055,37 +1140,31 @@ fn learn_decision(
         interfered_share = %out["under_tolerances"]["interfered_share"],
         "q1-calibrate: per-fragment decision tolerances learned from the seed"
     );
-    Ok(out)
+    out
 }
 
-/// The centroid offsets (steps) of the Q1-deconvolved evidence for `psms` (at most
-/// [`q1dec::LEARN_ANCHORS`], every k-th): over the steps of each one's seed-scan cycle within
-/// the calibrated window's reach plus [`q1dec::LEARN_MARGIN_STEPS`] of its expected centre,
-/// every peak's trace centroid ([`q1dec::annotate_run`]); for each library fragment, the
-/// nearest peak within the tolerance in each step whose window as read covers the precursor,
-/// its centroid against the fragment's calibrated expected centre
-/// ([`q1dec::fragment_centre`]), which is what extract compares.
-#[allow(clippy::too_many_arguments)]
-fn deconvolution_offsets(
-    ms2: &str,
+/// The PSMs one [`deconvolution_offsets`] reads (at most [`q1dec::LEARN_ANCHORS`] of `psms`,
+/// every k-th, with their library fragments) and each one's steps: those of its seed-scan
+/// cycle within the calibrated window's reach plus [`q1dec::LEARN_MARGIN_STEPS`] of its
+/// expected centre. The spectrum rows of those steps are added to `rows`.
+struct DeconvPlan<'a> {
+    psms: Vec<Anchor>,
+    frags: Vec<&'a Vec<DecisionFrag>>,
+    specs: Vec<(usize, usize)>,
+}
+
+fn deconvolution_plan<'a>(
     sweep: &Sweep,
+    cell: &[u32],
     psms: &[Anchor],
-    library_fragments: &str,
-    factor: &(dyn Fn(f64) -> f64 + Sync),
-    tol_ppm: f64,
+    frags: &'a [Vec<DecisionFrag>],
     model: &mumdia_core::config::Q1FragModel,
-) -> Result<(usize, Vec<f64>)> {
+    rows: &mut Vec<u32>,
+) -> DeconvPlan<'a> {
     let k = psms.len().div_ceil(q1dec::LEARN_ANCHORS).max(1);
-    let psms: Vec<Anchor> = psms.iter().step_by(k).copied().collect();
-    let frags = read_all_fragments(library_fragments, &psms)?;
-    let n_cycles = sweep.n_cycles();
     let n_steps = sweep.step_target.len();
-    let mut cell = vec![u32::MAX; n_cycles * n_steps];
-    for (row, (&c, &st)) in sweep.row_cycle.iter().zip(&sweep.row_step).enumerate() {
-        cell[c as usize * n_steps + st as usize] = row as u32;
-    }
-    let step = q1dec::grid_step(&sweep.step_target);
     let reach = q1frag::reach_mz(model) + q1dec::LEARN_MARGIN_STEPS * model.step_mz;
+    let psms: Vec<Anchor> = psms.iter().step_by(k).copied().collect();
     let specs: Vec<(usize, usize)> = psms
         .iter()
         .map(|a| {
@@ -1095,7 +1174,6 @@ fn deconvolution_offsets(
             (s0, s1)
         })
         .collect();
-    let mut rows: Vec<u32> = Vec::new();
     for (a, &(s0, s1)) in psms.iter().zip(&specs) {
         for s in s0..s1 {
             let r = cell[a.c0 as usize * n_steps + s];
@@ -1104,9 +1182,32 @@ fn deconvolution_offsets(
             }
         }
     }
-    rows.sort_unstable();
-    rows.dedup();
-    let peaks = crate::spectra::read_ms2_rows(ms2, &rows)?;
+    DeconvPlan {
+        psms,
+        frags: frags.iter().step_by(k).collect(),
+        specs,
+    }
+}
+
+/// The centroid offsets (steps) of the Q1-deconvolved evidence for the PSMs of `plan`: over
+/// each one's steps, every peak's trace centroid ([`q1dec::annotate_run`]); for each library
+/// fragment, the nearest peak within the tolerance in each step whose window as read covers
+/// the precursor, its centroid against the fragment's calibrated expected centre
+/// ([`q1dec::fragment_centre`]), which is what extract compares. `peaks` are the peak lists
+/// of the spectrum rows `rows` (ascending, distinct), which hold every row of the plan.
+#[allow(clippy::too_many_arguments)]
+fn deconvolution_offsets(
+    sweep: &Sweep,
+    cell: &[u32],
+    plan: &DeconvPlan,
+    rows: &[u32],
+    peaks: &[Vec<mumdia_core::types::Peak>],
+    factor: &(dyn Fn(f64) -> f64 + Sync),
+    tol_ppm: f64,
+    model: &mumdia_core::config::Q1FragModel,
+) -> (usize, Vec<f64>) {
+    let n_steps = sweep.step_target.len();
+    let step = q1dec::grid_step(&sweep.step_target);
     let empty: Vec<mumdia_core::types::Peak> = Vec::new();
     let peaks_of = |r: u32| -> &[mumdia_core::types::Peak] {
         match rows.binary_search(&r) {
@@ -1114,10 +1215,11 @@ fn deconvolution_offsets(
             Err(_) => &empty,
         }
     };
-    let per: Vec<Vec<f64>> = psms
+    let per: Vec<Vec<f64>> = plan
+        .psms
         .par_iter()
-        .zip(specs.par_iter())
-        .zip(frags.par_iter())
+        .zip(plan.specs.par_iter())
+        .zip(plan.frags.par_iter())
         .map(|((a, &(s0, s1)), fs)| {
             let rr: Vec<u32> = (s0..s1)
                 .map(|s| cell[a.c0 as usize * n_steps + s])
@@ -1133,6 +1235,8 @@ fn deconvolution_offsets(
                 })
                 .collect();
             let t = &sweep.step_target[s0..s1];
+            // Annotated over this PSM's own steps, as documented: a trace is cut at their
+            // ends, so one annotation of the whole cycle would move the centroids.
             let off = q1dec::annotate_run(&pk, t, step, tol_ppm);
             let cf: Vec<f64> = fs
                 .iter()
@@ -1154,42 +1258,16 @@ fn deconvolution_offsets(
             d
         })
         .collect();
-    Ok((psms.len(), per.into_iter().flatten().collect()))
+    (plan.psms.len(), per.into_iter().flatten().collect())
 }
 
 /// The `deconvolution` block (`features.q1_deconvolved`): the centroid offsets of the
 /// anchors' fragment peaks and of decoy seed PSMs' ([`deconvolution_offsets`]), and the
 /// tolerance [`q1dec::learn_tolerance`] separates them at.
-#[allow(clippy::too_many_arguments)]
 fn learn_deconvolution(
-    ms2: &str,
-    sweep: &Sweep,
-    anchors: &[Anchor],
-    decoys: &[Anchor],
-    library_fragments: &str,
-    factor: &(dyn Fn(f64) -> f64 + Sync),
-    tol_ppm: f64,
-    block: &serde_json::Value,
-) -> Result<serde_json::Value> {
-    let model = q1frag::model_from_calibration(block, false)?;
-    let (na, da) = deconvolution_offsets(
-        ms2,
-        sweep,
-        anchors,
-        library_fragments,
-        factor,
-        tol_ppm,
-        &model,
-    )?;
-    let (nd, dd) = deconvolution_offsets(
-        ms2,
-        sweep,
-        decoys,
-        library_fragments,
-        factor,
-        tol_ppm,
-        &model,
-    )?;
+    (na, da): (usize, Vec<f64>),
+    (nd, dd): (usize, Vec<f64>),
+) -> serde_json::Value {
     let (tol, out) = q1dec::learn_tolerance(&da, &dd, na, nd);
     info!(
         anchors = na,
@@ -1201,7 +1279,52 @@ fn learn_deconvolution(
         decoy_kept = %out["kept_at_tol"]["decoy"],
         "q1-calibrate: Q1-deconvolution tolerance learned from the seed"
     );
-    Ok(out)
+    out
+}
+
+/// The `deconvolution` and `fragment_decision` blocks of a fitted `block`, each when asked
+/// for, from one pass over the spectra: the rows the deconvolution reads whole (the anchors'
+/// and the decoys') and the decision's fragment matches are gathered together.
+/// `frags` holds the library fragments of the anchors, then of the decoys.
+#[allow(clippy::too_many_arguments)]
+fn learn_from_spectra(
+    p: &Q1CalParams,
+    sweep: &Sweep,
+    anchors: &[Anchor],
+    decoys: &[Anchor],
+    frags: &[Vec<DecisionFrag>],
+    factor: &(dyn Fn(f64) -> f64 + Sync),
+    tol_ppm: f64,
+    block: &serde_json::Value,
+) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>)> {
+    let model = q1frag::model_from_calibration(block, false)?;
+    let cell = cells(sweep);
+    let (anchor_frags, decoy_frags) = frags.split_at(anchors.len());
+    let mut rows: Vec<u32> = Vec::new();
+    let deconv = p.deconvolution.then(|| {
+        (
+            deconvolution_plan(sweep, &cell, anchors, anchor_frags, &model, &mut rows),
+            deconvolution_plan(sweep, &cell, decoys, decoy_frags, &model, &mut rows),
+        )
+    });
+    rows.sort_unstable();
+    rows.dedup();
+    let decision = p
+        .fragment_decision
+        .then(|| decision_plan(sweep, &cell, anchors, anchor_frags, factor, &model));
+    let (requests, targets): (&[(u32, u32)], &[Vec<f64>]) = match &decision {
+        Some((_, r, t)) => (r, t),
+        None => (&[], &[]),
+    };
+    let (matches, peaks) = gather(p.ms2, requests, targets, tol_ppm, &rows)?;
+    let deconv = deconv.map(|(a, d)| {
+        let of = |plan: &DeconvPlan| {
+            deconvolution_offsets(sweep, &cell, plan, &rows, &peaks, factor, tol_ppm, &model)
+        };
+        learn_deconvolution(of(&a), of(&d))
+    });
+    let decision = decision.map(|(specs, _, _)| learn_decision(sweep, specs, matches, &model));
+    Ok((deconv, decision))
 }
 
 /// A fragment match of the decision's patches: anchor, fragment, spectrum row, intensity.
@@ -1209,13 +1332,17 @@ type PatchMatch = (u32, u16, u32, f64);
 
 /// Every (anchor, fragment, row, intensity) match of `requests` (rows ascending, each with
 /// its anchor) against the anchors' fragment `targets`: the nearest peak of the row within
-/// `tol_ppm`. Sorted by anchor, fragment and row.
+/// `tol_ppm`. Sorted by anchor, fragment and row. And, from the same pass, the full peak
+/// lists of the rows `rows` (ascending, distinct), in that order. A row group with neither
+/// is not decoded.
 fn gather(
     ms2: &str,
     requests: &[(u32, u32)],
     targets: &[Vec<f64>],
     tol_ppm: f64,
-) -> Result<Vec<PatchMatch>> {
+    rows: &[u32],
+) -> Result<(Vec<PatchMatch>, Vec<Vec<mumdia_core::types::Peak>>)> {
+    type Part = (Vec<PatchMatch>, Vec<Vec<mumdia_core::types::Peak>>);
     let t = TableFile::open(ms2)?;
     let parts = t.row_group_parts()?;
     let mut first = Vec::with_capacity(parts.len());
@@ -1224,46 +1351,69 @@ fn gather(
         first.push(acc);
         acc += p.nrows;
     }
-    let hits: Vec<Result<Vec<PatchMatch>>> = parts
+    let hits: Vec<Result<Part>> = parts
         .par_iter()
         .zip(first.par_iter())
         .map(|(p, &f0)| {
             let a = requests.partition_point(|q| (q.0 as usize) < f0);
             let b = requests.partition_point(|q| (q.0 as usize) < f0 + p.nrows);
+            let ra = rows.partition_point(|&r| (r as usize) < f0);
+            let rb = rows.partition_point(|&r| (r as usize) < f0 + p.nrows);
             let mut out = Vec::new();
-            if a == b {
-                return Ok(out);
+            let mut whole = Vec::with_capacity(rb - ra);
+            if a == b && ra == rb {
+                return Ok((out, whole));
             }
             let mut k = a;
+            let mut rk = ra;
             let mut row = f0;
             p.for_each_batch(Some(&["mz", "intensity"]), 1024, |batch| {
                 let mza = crate::spectra::list_col(batch, "mz")?;
                 let ina = crate::spectra::list_col(batch, "intensity")?;
                 for i in 0..mza.len() {
-                    while k < b && (requests[k].0 as usize) == row {
-                        let ai = requests[k].1;
+                    let wanted = rk < rb && rows[rk] as usize == row;
+                    if wanted || (k < b && requests[k].0 as usize == row) {
                         let (mz, inten) = (mza.row_slice(i, "mz")?, ina.row_slice(i, "intensity")?);
                         let n = mz.len().min(inten.len());
-                        for (fi, &tg) in targets[ai as usize].iter().enumerate() {
-                            if let Some(j) = crate::spectra::nearest_mz(&mz[..n], tg, tol_ppm) {
-                                out.push((ai, fi as u16, row as u32, inten[j] as f64));
+                        while k < b && (requests[k].0 as usize) == row {
+                            let ai = requests[k].1;
+                            for (fi, &tg) in targets[ai as usize].iter().enumerate() {
+                                if let Some(j) = crate::spectra::nearest_mz(&mz[..n], tg, tol_ppm) {
+                                    out.push((ai, fi as u16, row as u32, inten[j] as f64));
+                                }
                             }
+                            k += 1;
                         }
-                        k += 1;
+                        if wanted {
+                            whole.push(
+                                mz[..n]
+                                    .iter()
+                                    .zip(&inten[..n])
+                                    .map(|(&mz, &intensity)| mumdia_core::types::Peak {
+                                        mz,
+                                        intensity,
+                                    })
+                                    .collect(),
+                            );
+                            rk += 1;
+                        }
                     }
                     row += 1;
                 }
                 Ok(())
             })?;
-            Ok(out)
+            Ok((out, whole))
         })
         .collect();
     let mut all = Vec::new();
+    let mut whole = Vec::with_capacity(rows.len());
     for h in hits {
-        all.extend(h?);
+        let (m, w) = h?;
+        all.extend(m);
+        whole.extend(w);
     }
     all.sort_by_key(|x| (x.0, x.1, x.2));
-    Ok(all)
+    Ok((all, whole))
 }
 
 /// The block of a run with too few profiles to fit (a blank, a failed injection): the
@@ -1304,8 +1454,19 @@ fn nominal(sweep: &Sweep, anchors: usize, profiles: usize, p: &Q1CalParams) -> s
 pub fn run(p: Q1CalParams) -> Result<()> {
     let t0 = std::time::Instant::now();
     let sweep = read_sweep(p.ms2)?;
-    let anchors = read_anchors(p.seed_psms, &sweep, p.q_max)?;
-    let frags = read_fragments(p.library_fragments, &anchors)?;
+    let seed = read_seed(p.seed_psms)?;
+    let anchors = read_anchors(&seed, &sweep, p.q_max);
+    // The decoys of the deconvolution tolerance are read with the anchors, so that the
+    // library's fragments are scanned once for both.
+    let decoys = if p.deconvolution {
+        read_decoys(&seed, &sweep, q1dec::LEARN_ANCHORS)
+    } else {
+        Vec::new()
+    };
+    drop(seed);
+    let cids: Vec<u32> = anchors.iter().chain(&decoys).map(|a| a.cid).collect();
+    let all_frags = read_all_fragments(p.library_fragments, &cids)?;
+    let frags = strongest_fragments(&all_frags[..anchors.len()]);
     let (mass_off, tol) = crate::masscal::read_mass_cal(p.mass_cal, p.frag_tol_fallback_ppm)?;
     let factor = |mz: f64| mass_off.factor_at(mz);
     let (step_t, profiles) = read_profiles(p.ms2, &sweep, &anchors, &frags, &factor, tol)?;
@@ -1329,34 +1490,17 @@ pub fn run(p: Q1CalParams) -> Result<()> {
             },
         )
     };
-    if p.deconvolution && block["status"] == "fitted" {
-        let decoys = read_decoys(p.seed_psms, &sweep, q1dec::LEARN_ANCHORS)?;
-        let d = learn_deconvolution(
-            p.ms2,
-            &sweep,
-            &anchors,
-            &decoys,
-            p.library_fragments,
-            &factor,
-            tol,
-            &block,
+    if (p.deconvolution || p.fragment_decision) && block["status"] == "fitted" {
+        let (deconvolution, decision) = learn_from_spectra(
+            &p, &sweep, &anchors, &decoys, &all_frags, &factor, tol, &block,
         )?;
         if let Some(obj) = block.as_object_mut() {
-            obj.insert("deconvolution".into(), d);
-        }
-    }
-    if p.fragment_decision && block["status"] == "fitted" {
-        let d = learn_decision(
-            p.ms2,
-            &sweep,
-            &anchors,
-            p.library_fragments,
-            &factor,
-            tol,
-            &block,
-        )?;
-        if let Some(obj) = block.as_object_mut() {
-            obj.insert("fragment_decision".into(), d);
+            if let Some(d) = deconvolution {
+                obj.insert("deconvolution".into(), d);
+            }
+            if let Some(d) = decision {
+                obj.insert("fragment_decision".into(), d);
+            }
         }
     }
     let mut cal: serde_json::Value = mumdia_io::json::read_json(p.out_cal)
@@ -1822,6 +1966,67 @@ mod tests {
         assert_eq!(m.tolerances.offset_steps, off);
     }
 
+    /// The merged passes read what the separate ones read: a subsample's residuals and SSE are
+    /// the whole list's values at its profiles, bit for bit; the whole rows `gather` returns
+    /// are `read_ms2_rows`'s and leave its matches alone; and a candidate listed twice gets
+    /// its fragments in both places.
+    #[test]
+    fn the_merged_passes_read_the_same_values() {
+        let fx = Fixture::write("merged", 0.001, false);
+        let sweep = read_sweep(&fx.ms2).unwrap();
+        let anchors = read_anchors(&read_seed(&fx.seed).unwrap(), &sweep, 0.01);
+        let cids: Vec<u32> = anchors.iter().map(|a| a.cid).collect();
+        let all = read_all_fragments(&fx.frags, &cids).unwrap();
+        assert!(!all[0].is_empty() && all[0] != all[1]);
+        let twice = read_all_fragments(&fx.frags, &[cids[0], cids[1], cids[0]]).unwrap();
+        assert_eq!(twice, [all[0].clone(), all[1].clone(), all[0].clone()]);
+
+        let frags = strongest_fragments(&all);
+        let factor = |_: f64| 1.0;
+        let (step_t, profiles) =
+            read_profiles(&fx.ms2, &sweep, &anchors, &frags, &factor, 10.0).unwrap();
+        let d = Data {
+            anchors: &anchors,
+            step_t: &step_t,
+            profiles: &profiles,
+        };
+        let off = |a: &Anchor, p: &Profile| 1e-3 * (a.pm - 400.0) + 1e-4 * p.fmz;
+        let full = d.residuals(&off, HW, STEP);
+        assert!(full.iter().flatten().count() > 100);
+        for k in [1usize, 3, 7] {
+            let want: Vec<Option<f64>> = full.iter().step_by(k).copied().collect();
+            assert_eq!(d.residuals_every(&off, HW, STEP, k), want, "every {k}th");
+            let direct: f64 = profiles
+                .iter()
+                .step_by(k)
+                .map(|p| {
+                    let a = &anchors[p.anchor as usize];
+                    let t = &step_t[p.anchor as usize];
+                    profile_sse(
+                        &p.y,
+                        &expected(t, a.pm, a.z, &p.weights, off(a, p), HW, STEP),
+                    )
+                })
+                .sum();
+            let sse = d.sse(&d.deltas(&off, k), HW, STEP, k);
+            assert_eq!(sse.to_bits(), direct.to_bits(), "every {k}th");
+        }
+
+        let rows = [0u32, 5, 700, (N_STEPS * N_CYCLES - 1) as u32];
+        let requests = [(5u32, 0u32), (6, 1), (700, 0)];
+        let targets: Vec<Vec<f64>> = all[..2]
+            .iter()
+            .map(|f| f.iter().map(|x| x.0).collect())
+            .collect();
+        let (alone, none) = gather(&fx.ms2, &requests, &targets, 10.0, &[]).unwrap();
+        let (with, whole) = gather(&fx.ms2, &requests, &targets, 10.0, &rows).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(with, alone);
+        let read = crate::spectra::read_ms2_rows(&fx.ms2, &rows).unwrap();
+        assert!(read.iter().any(|r| !r.is_empty()));
+        assert_eq!(whole, read);
+    }
+
     /// A run whose seed has no confident PSM (a blank) gets the nominal window, which extract
     /// reads as it reads a fitted one: centred on the targets, the half-width as read, one
     /// step of edge, the decision tolerances at their guards and the seed's deconvolution
@@ -1876,6 +2081,7 @@ mod tests {
                 fragment_offset: None,
                 rt_windows: None,
                 retrace_skeleton: None,
+                library: None,
                 trace_pad: None,
                 chrom_im: false,
                 sibling_bands: 1,

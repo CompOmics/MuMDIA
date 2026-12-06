@@ -34,6 +34,9 @@ pub struct ChainParams<'a> {
     /// The seed's MS2 decode, lent on to extract so the run decodes its MS2 once. Owned, so
     /// it is freed as soon as extract returns rather than held through features.
     pub lent_ms2: Option<Vec<Ms2Scan>>,
+    /// The library, when the orchestrator loaded it once for its concurrent runs
+    /// (`extract::SharedLibrary`).
+    pub library: Option<&'a extract::SharedLibrary>,
     /// Records every artifact of the chain when given.
     pub manifest: Option<&'a mut Manifest>,
     /// Whether this pass may retrace (`retrace.enabled` decides whether it does): on for
@@ -390,6 +393,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
         seed,
         out_dir,
         lent_ms2,
+        library,
         mut manifest,
         retrace: retrace_allowed,
         extras,
@@ -560,6 +564,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
         retrace_skeleton: raw.as_ref().map(|_| retrace::Skeleton {
             ms1: cfg.retrace.ms1,
         }),
+        library,
     })?;
     drop(lent_ms2);
     // The rebuilt chromatograms and the patched psms_extracted, when retrace runs; the

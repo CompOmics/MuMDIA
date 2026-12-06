@@ -28,8 +28,11 @@
 /// the per-move accumulation did, so the values are bit-identical. The precompute is
 /// `O(m n^2)`, i.e. at most the cost of the one move where all `n` columns are passive,
 /// and callers bound `n` by `extract.demix_max_candidates`.
+///
+/// A caller that solves in a loop keeps one scratch and calls [`nnls_with`], so the
+/// buffers are allocated once for the loop instead of once per solve.
 #[derive(Default)]
-struct NnlsScratch {
+pub struct NnlsScratch {
     ata: Vec<f64>,
     atb: Vec<f64>,
     passive: Vec<bool>,
@@ -46,7 +49,7 @@ struct NnlsScratch {
 }
 
 impl NnlsScratch {
-    fn new() -> NnlsScratch {
+    pub fn new() -> NnlsScratch {
         NnlsScratch::default()
     }
 
@@ -68,6 +71,8 @@ impl NnlsScratch {
             for r in 0..n {
                 let air = row[r];
                 self.atb[r] += air * bi;
+                // The upper triangle only: `a_ir * a_ic` and `a_ic * a_ir` are the same
+                // product, so the lower triangle is the same sums and is copied below.
                 let g_row = &mut self.ata[r * n + r..r * n + n];
                 for (gc, &rc) in g_row.iter_mut().zip(&row[r..]) {
                     *gc += air * rc;
@@ -160,7 +165,7 @@ pub fn nnls(a: &[f64], m: usize, n: usize, b: &[f64], lambda: f64, max_iter: usi
 
 /// [`nnls`] on `s`'s buffers. Bit-identical to `nnls` for the same inputs; the scratch
 /// carries no state between calls beyond allocated capacity.
-fn nnls_with(
+pub fn nnls_with(
     s: &mut NnlsScratch,
     a: &[f64],
     m: usize,

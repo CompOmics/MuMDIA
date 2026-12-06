@@ -1192,39 +1192,39 @@ fn trapezoid_fixed_at(
     envelope: bool,
     baseline: Option<(usize, f64)>,
 ) -> f64 {
-    integrate_window(
-        &rt[lo..hi],
-        baseline_window(inten, lo, hi, baseline),
-        envelope,
-    )
+    let mut w = Vec::new();
+    baseline_window(&mut w, inten, lo, hi, baseline);
+    integrate_window(&rt[lo..hi], &mut w, envelope)
 }
 
 /// Samples `[lo, hi)` after the optional flank-baseline subtraction
 /// (`baseline = Some((flank, quantile))`), clipped at zero, before any envelope: what
-/// [`integrate_window`] integrates and what [`window_correlations`] correlates.
+/// [`integrate_window`] integrates and what [`window_correlations`] correlates. Written
+/// into `w`, the caller's buffer, so a candidate's fragments share one allocation.
 fn baseline_window(
+    w: &mut Vec<f32>,
     inten: &[f32],
     lo: usize,
     hi: usize,
     baseline: Option<(usize, f64)>,
-) -> Vec<f32> {
-    let mut w: Vec<f32> = inten[lo..hi].to_vec();
+) {
+    w.clear();
+    w.extend_from_slice(&inten[lo..hi]);
     if let Some((flank, quantile)) = baseline {
         let b = flank_baseline(inten, lo, hi, flank, quantile);
         for x in w.iter_mut() {
             *x = (*x - b).max(0.0);
         }
     }
-    w
 }
 
 /// Trapezoidal integral of window samples `w` over their retention times `rt`, after the
 /// optional apex-outward envelope.
-fn integrate_window(rt: &[f32], mut w: Vec<f32>, envelope: bool) -> f64 {
+fn integrate_window(rt: &[f32], w: &mut [f32], envelope: bool) -> f64 {
     if envelope {
-        center_envelope_1d(&mut w);
+        center_envelope_1d(w);
     }
-    trapezoid(rt, &w)
+    trapezoid(rt, w)
 }
 
 /// Mean of the raw samples in the `flank` samples either side of `[lo, hi)`; NaN without
@@ -3034,6 +3034,8 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             let mut summed = [0.0f64; 2 * CROSS_RUN_HALFWIDTH_MAX + 1];
             let mut bg_fallback = 0u32;
             let mut zero_counts: Vec<(u16, u16)> = Vec::new();
+            // The window samples of the fragment in hand, one buffer for the candidate.
+            let mut w: Vec<f32> = Vec::new();
             // The experiment level of row `i` under `pattern_bg`, 0 without one.
             let level = |i: usize| -> f32 {
                 pooled_bg
@@ -3104,11 +3106,16 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                 let rt = store.rt(i);
                 let it = store.inten(i);
                 out[slot] = if fixed {
+                    // The sample nearest the apex, searched once per row: a row on the
+                    // candidate's axis takes `cand_k`, and the export below reuses it.
+                    let mut near: Option<usize> = match (cand_axis, cand_k) {
+                        (Some(a), Some(k)) if store.axis_id[i] == a => Some(k),
+                        _ => None,
+                    };
                     let window = if profile_centre {
-                        let k = match (cand_axis, cand_k) {
-                            (Some(a), Some(k)) if store.axis_id[i] == a => k,
-                            _ => nearest_index(rt, integration_apex, store.rt_sorted),
-                        };
+                        let k = *near.get_or_insert_with(|| {
+                            nearest_index(rt, integration_apex, store.rt_sorted)
+                        });
                         scan_window_at(rt.len(), centre_on(k, rt.len()), half)
                     } else {
                         fixed_window_indices(
@@ -3135,7 +3142,9 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                                 // One nearest-sample search for every half-width:
                                 // `fixed_window_indices` with no seconds bound is the scan
                                 // window around it.
-                                let k = nearest_index(rt, integration_apex, store.rt_sorted);
+                                let k = *near.get_or_insert_with(|| {
+                                    nearest_index(rt, integration_apex, store.rt_sorted)
+                                });
                                 let hs = CROSS_RUN_HALFWIDTH_MIN..=CROSS_RUN_HALFWIDTH_MAX;
                                 for (j, h) in hs.enumerate() {
                                     hout[slot][j] = scan_window_at(rt.len(), k, h)
@@ -3160,18 +3169,18 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                             let pooled = pooled_bg
                                 .and_then(|m| m.get(&c))
                                 .and_then(|f| f.get(store.name(i)));
-                            let w = match pooled {
-                                Some(&b) => it[lo..hi]
-                                    .iter()
-                                    .map(|&x| (x - b as f32).max(0.0))
-                                    .collect(),
+                            match pooled {
+                                Some(&b) => {
+                                    w.clear();
+                                    w.extend(it[lo..hi].iter().map(|&x| (x - b as f32).max(0.0)));
+                                }
                                 None => {
                                     if pooled_bg.is_some() {
                                         bg_fallback += 1;
                                     }
-                                    baseline_window(it, lo, hi, baseline)
+                                    baseline_window(&mut w, it, lo, hi, baseline);
                                 }
-                            };
+                            }
                             if export {
                                 windows.push(Some(w.clone()));
                             }
@@ -3183,7 +3192,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                                     }),
                                 };
                             }
-                            integrate_window(&rt[lo..hi], w, p.cfg.interference_envelope)
+                            integrate_window(&rt[lo..hi], &mut w, p.cfg.interference_envelope)
                         }
                         None => {
                             if export {

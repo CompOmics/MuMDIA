@@ -120,22 +120,37 @@ impl FeatureMatrix {
 fn fit_standardizer(x: &FeatureMatrix, idx: &[u32]) -> (Vec<f64>, Vec<f64>) {
     let d = x.n_features();
     let n = idx.len().max(1) as f64;
+    // Parallel over column bands; every column is still one left-fold over `idx` in order,
+    // so both vectors are bit-identical to the serial row loop.
     let mut mean = vec![0.0; d];
-    for &i in idx {
-        for (m, v) in mean.iter_mut().zip(x.row(i as usize)) {
-            *m += *v as f64;
-        }
-    }
+    mean.par_chunks_mut(GRAD_BAND)
+        .enumerate()
+        .for_each(|(b, band)| {
+            let j0 = b * GRAD_BAND;
+            for &i in idx {
+                let row = &x.row(i as usize)[j0..j0 + band.len()];
+                for (m, v) in band.iter_mut().zip(row) {
+                    *m += *v as f64;
+                }
+            }
+        });
     for m in &mut mean {
         *m /= n;
     }
     let mut std = vec![0.0; d];
-    for &i in idx {
-        for ((s, v), m) in std.iter_mut().zip(x.row(i as usize)).zip(&mean) {
-            let dd = *v as f64 - *m;
-            *s += dd * dd;
-        }
-    }
+    std.par_chunks_mut(GRAD_BAND)
+        .zip(mean.par_chunks(GRAD_BAND))
+        .enumerate()
+        .for_each(|(b, (band, mean))| {
+            let j0 = b * GRAD_BAND;
+            for &i in idx {
+                let row = &x.row(i as usize)[j0..j0 + band.len()];
+                for ((s, v), m) in band.iter_mut().zip(row).zip(mean) {
+                    let dd = *v as f64 - *m;
+                    *s += dd * dd;
+                }
+            }
+        });
     for s in &mut std {
         *s = (*s / n).sqrt();
         if *s < 1e-9 {
@@ -910,6 +925,43 @@ mod tests {
         assert!(scores.iter().all(|s| s.is_finite()));
     }
     use crate::fdr::target_decoy_q;
+
+    /// The banded parallel standardizer is the serial row loop bit for bit, on a width
+    /// that is not a multiple of the band and a row subset out of order.
+    #[test]
+    fn banded_standardizer_matches_the_serial_row_loop() {
+        let (n, d) = (257usize, 37usize);
+        let mut m = FeatureMatrix::with_capacity(n, d);
+        let mut x = 7u64;
+        for _ in 0..n * d {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            m.push(((x >> 11) as f64) / ((1u64 << 53) as f64) * 1e3 - 500.0);
+        }
+        let m = m.finish().unwrap();
+        let idx: Vec<u32> = (0..n as u32).rev().filter(|i| i % 3 != 0).collect();
+        let nn = idx.len() as f64;
+        let mut mean = vec![0.0f64; d];
+        for &i in &idx {
+            for (a, v) in mean.iter_mut().zip(m.row(i as usize)) {
+                *a += *v as f64;
+            }
+        }
+        mean.iter_mut().for_each(|a| *a /= nn);
+        let mut std = vec![0.0f64; d];
+        for &i in &idx {
+            for ((s, v), a) in std.iter_mut().zip(m.row(i as usize)).zip(&mean) {
+                let dd = *v as f64 - *a;
+                *s += dd * dd;
+            }
+        }
+        std.iter_mut().for_each(|s| *s = (*s / nn).sqrt());
+        let (gm, gs) = fit_standardizer(&m, &idx);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&gm), bits(&mean));
+        assert_eq!(bits(&gs), bits(&std));
+    }
 
     /// The prefilter scores every PSM out of fold, and on a pool where the targets carry
     /// signal its cut keeps the signal: the cut at half the decoys holds nearly all the

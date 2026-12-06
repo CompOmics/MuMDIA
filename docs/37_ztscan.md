@@ -54,7 +54,7 @@ column unless the configuration rules it out, and on every other search it is of
 | `convert.isolation_half_width` | the census's suggestion: 2.5 steps, rounded to 0.05 m/z (1.9 for the K562 method) | (a value set is kept) |
 | `rt_im_train.q1_calibrate` | on | `groups.window_groups > 1`; nothing reads it (`extract.q1_fragments = false`) |
 | `extract.q1_fragments` | on | the calibration is off |
-| `extract.q1_traces` (the cycle-trace table `chromatograms_q1.parquet`, section 15) | on | `extract.q1_fragments` is off |
+| `extract.q1_traces` (the cycle-trace table `chromatograms_q1.parquet`, section 15) | off (opt-in since 2026-12-06: no stage reads the table; `true` writes it) | always, unless set to `true` |
 | `features.q1_fragment_features`, `q1_precursor`, `q1_multiscale`, `q1_deconvolved`, `q1_consistency` | on | `extract.q1_fragments` is off; `features.set` other than `extended` |
 | `retrace.q1_repick` (`q1_repick_peaks` stays 5) | on | `extract.q1_fragments` is off; `extract.promote_top_peaks > 1`, `extract.apex_refine_intensity` or `retrace.repick` |
 | `rescore.shadow_q1` | on | `extract.q1_fragments` is off; `rescore.shadow_min_shared = 0` |
@@ -1313,12 +1313,14 @@ the sweep. With `features.q1_separable` 1,328 s, 39.8 GB, extract 614 s (the fit
 of extract; the walls differ by the host's noise), psms_extracted 3.1 GB against 1.9 GB.
 
 **Decisions.** `extract.q1_traces` writes the cycle traces beside the chromatograms rather than in
-their place, because in their place they cost identifications. It is automatic for ZT Scan files
-(the user's decision, 2026-11-13: the traces are for drawing, at about 3% of a run's wall time and
-7.7 GB, and change no identification); `false` turns it off, and the desktop application's "ZT Scan
-analysis" box, cleared, writes it off with the other keys. A ZT Scan search with the automatic
-analysis therefore writes the same tables as 0.12.0 plus `chromatograms_q1.parquet`, and its
-configuration hash changes (the resolved key is part of it). `features.q1_separable` stayed opt-in
+their place, because in their place they cost identifications. It was automatic for ZT Scan files
+from 2026-11-13 (the traces are for drawing, at about 3% of a run's wall time and 7.7 GB, and
+change no identification) and is opt-in since 2026-12-06, because no stage reads the table:
+`"auto"` now resolves off, `extract.q1_traces = true` writes it, and neither
+`configs/examples/ztscan.json` nor the desktop application's "ZT Scan analysis" box sets it. A ZT Scan
+search with the automatic analysis therefore writes the same tables as before without
+`chromatograms_q1.parquet`, and its configuration hash changes (the resolved key is no longer
+part of it). `features.q1_separable` stayed opt-in
 (inside the seed spread) and was removed in 0.15.0. Quantifying
 from the separable amplitudes, the apex, gate and re-pick on cycles and the separable elution window
 were measured, lost, and are not in the code.

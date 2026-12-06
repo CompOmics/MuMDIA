@@ -76,13 +76,15 @@ fn centroid(mz: &[f64], inten: &[f32]) -> (Vec<f64>, Vec<f32>) {
 fn peaks_of<S: SpectrumLike>(spec: &S, top_n: usize) -> (Vec<f32>, Vec<f32>, usize) {
     let (mut mz, mut inten): (Vec<f64>, Vec<f32>) = match spec.raw_arrays() {
         Some(arrays) => {
-            let m = arrays.mzs().map(|c| c.to_vec()).unwrap_or_default();
-            let it = arrays.intensities().map(|c| c.to_vec()).unwrap_or_default();
+            let mut m = arrays.mzs().map(|c| c.to_vec()).unwrap_or_default();
+            let mut it = arrays.intensities().map(|c| c.to_vec()).unwrap_or_default();
             // Truncate both to the shorter length rather than carrying a mismatch
             // downstream. `zip` below would silently drop the tail anyway; doing it here
             // means `centroid` and every later reader see a consistent pair.
             let k = m.len().min(it.len());
-            (m[..k].to_vec(), it[..k].to_vec())
+            m.truncate(k);
+            it.truncate(k);
+            (m, it)
         }
         None => (Vec::new(), Vec::new()),
     };

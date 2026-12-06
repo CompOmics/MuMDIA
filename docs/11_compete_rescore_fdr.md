@@ -425,7 +425,11 @@ is a flat f32 `FeatureMatrix`, so the same `n_psms * n_features * 4`, and
 `native_tda` holds one standardised training copy on top of it, peaking at
 `1 + (folds - 1) / folds` -- 1.67x at the default 3 folds, and never above 2x
 however many folds are configured. The stage logs the figure before allocating, and
-`rescore.max_feature_matrix_gib` makes exceeding a ceiling an error at startup.
+`rescore.max_feature_matrix_gib` makes exceeding a ceiling an error at startup. Unset it is
+`"auto"` (since 2026-12-06): the ceiling is the memory the process can count on, so only a
+matrix that cannot fit by itself is refused, and nothing is refused without a memory
+reading; `0` removes the ceiling, which was the default before. The canonical configuration
+writes `"auto"` as the `0.0` it wrote before, so no configuration hash changes.
 
 **Reading the feature columns.** The feature pass (`for_each_feature_batch`) is the
 widest read of the stage: every selected feature column of every row of every

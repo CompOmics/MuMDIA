@@ -182,6 +182,59 @@ pub struct ExtractParams<'a> {
     /// written with zeros on its axis, since retrace reads only the axis and the keys of
     /// those rows (`retrace::Skeleton`). `None` everywhere else, which writes every trace.
     pub retrace_skeleton: Option<crate::stages::retrace::Skeleton>,
+    /// The library, loaded once by an orchestrator whose concurrent runs search the same
+    /// tables ([`SharedLibrary`]). Used when it was loaded for this extract's tables and
+    /// settings; otherwise, and whenever this is `None`, the stage loads its own.
+    pub library: Option<&'a SharedLibrary>,
+}
+
+/// One whole-library load for several extracts on the same precursor and fragment tables
+/// (`run-experiment`: the chains that run at once after one run adapted the library for
+/// all). The library is read-only in extract, so the extracts see exactly what each would
+/// have loaded.
+pub struct SharedLibrary {
+    precursors: String,
+    fragments: String,
+    bucket_size: usize,
+    build_bucketed: bool,
+    lib: std::sync::Arc<Library>,
+}
+
+impl SharedLibrary {
+    /// Load `precursors` and `fragments` as an ungrouped extract under `cfg` does.
+    pub fn load(precursors: &str, fragments: &str, cfg: &ExtractConfig) -> Result<Self> {
+        let build_bucketed = !matches!(cfg.matcher, MatcherKind::Fragindex);
+        let lib = Library::load_for_stage(
+            precursors,
+            fragments,
+            None,
+            None,
+            cfg.bucket_size,
+            build_bucketed,
+        )?;
+        Ok(Self {
+            precursors: precursors.to_string(),
+            fragments: fragments.to_string(),
+            bucket_size: cfg.bucket_size,
+            build_bucketed,
+            lib: std::sync::Arc::new(lib),
+        })
+    }
+
+    /// The library, when `p`'s own load would have produced it.
+    fn for_extract(
+        &self,
+        p: &ExtractParams,
+        build_bucketed: bool,
+    ) -> Option<std::sync::Arc<Library>> {
+        (self.precursors == p.library_precursors
+            && self.fragments == p.library_fragments
+            && p.fragment_offset.is_none()
+            && p.precursor_span.is_none()
+            && self.bucket_size == p.cfg.bucket_size
+            && self.build_bucketed == build_bucketed)
+            .then(|| std::sync::Arc::clone(&self.lib))
+    }
 }
 
 /// How far beyond `[rt_lo, rt_hi]` extract records a candidate's traces: `scans` samples at
@@ -3686,6 +3739,7 @@ fn extract_twopass_windows(
             let shadow_mode = matches!(cfg.peak_claim, PeakClaim::CoelutionShadow);
             let demix_stride = cfg.demix_scan_stride.max(1);
             let mut demix_abund: BTreeMap<u32, f64> = BTreeMap::new();
+            let mut demix_scratch = crate::solve::NnlsScratch::new();
             let mut demix_ctr = 0usize;
             for &si in ids {
                 let scan = &scans[si];
@@ -3755,7 +3809,8 @@ fn extract_twopass_windows(
                                 }
                             }
                         }
-                        let beta = crate::solve::nnls(
+                        let beta = crate::solve::nnls_with(
+                            &mut demix_scratch,
                             &amat,
                             m,
                             n,
@@ -4907,31 +4962,38 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
     // spectra decode needs it up front. Its errors and its log lines stay where they were,
     // after the spectra (`mass?` below).
     let mass = crate::masscal::read_mass_cal(p.mass_cal, p.cfg.frag_tol_ppm);
-    let load_indexed = || -> Result<(Library, Option<FragIndex>, Option<LogBins>)> {
-        let lib = Library::load_for_stage(
-            p.library_precursors,
-            p.library_fragments,
-            p.fragment_offset,
-            p.precursor_span,
-            p.cfg.bucket_size,
-            build_bucketed,
-        )?;
-        // fragindex backend, built once at the learned fragment tolerance when a path
-        // needs the global index; otherwise the bucketed `Library::page_search` path is
-        // used. `Prober::probe` dispatches on this per peak. The geometry is the global
-        // index's own when it is built, and computed on its own when it is not; either
-        // way it is `FragIndex::geometry` at the learned tolerance.
-        let (fidx, bins) = match (&mass, fragindex, global_index) {
-            (Ok((_, tol)), true, true) => {
-                let f = FragIndex::build(&lib, *tol);
-                let b = f.bins().clone();
-                (Some(f), Some(b))
-            }
-            (Ok((_, tol)), true, false) => (None, Some(FragIndex::geometry(&lib, *tol))),
-            _ => (None, None),
+    let load_indexed =
+        || -> Result<(std::sync::Arc<Library>, Option<FragIndex>, Option<LogBins>)> {
+            let lib = match p.library.and_then(|s| s.for_extract(&p, build_bucketed)) {
+                Some(lib) => {
+                    info!("extract: searching the library the orchestrator loaded for its runs");
+                    lib
+                }
+                None => std::sync::Arc::new(Library::load_for_stage(
+                    p.library_precursors,
+                    p.library_fragments,
+                    p.fragment_offset,
+                    p.precursor_span,
+                    p.cfg.bucket_size,
+                    build_bucketed,
+                )?),
+            };
+            // fragindex backend, built once at the learned fragment tolerance when a path
+            // needs the global index; otherwise the bucketed `Library::page_search` path is
+            // used. `Prober::probe` dispatches on this per peak. The geometry is the global
+            // index's own when it is built, and computed on its own when it is not; either
+            // way it is `FragIndex::geometry` at the learned tolerance.
+            let (fidx, bins) = match (&mass, fragindex, global_index) {
+                (Ok((_, tol)), true, true) => {
+                    let f = FragIndex::build(&lib, *tol);
+                    let b = f.bins().clone();
+                    (Some(f), Some(b))
+                }
+                (Ok((_, tol)), true, false) => (None, Some(FragIndex::geometry(&lib, *tol))),
+                _ => (None, None),
+            };
+            Ok((lib, fidx, bins))
         };
-        Ok((lib, fidx, bins))
-    };
     // On the fragindex path the spectra decode runs concurrently with the library load and
     // the index build: they are independent, and the scans are resident during the index
     // build either way, so the overlap does not raise the peak. The bucketed path keeps them
