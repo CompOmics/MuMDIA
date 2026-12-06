@@ -373,6 +373,7 @@ stages; `compete` writes the two `OUTCOMPETED_*` codes to its own audit table. `
 | `PeakNotSelected` / `PEAK_NOT_SELECTED` | peak/peptide ranking (E) |
 | `OutcompetedByTarget` / `OUTCOMPETED_BY_TARGET` | competition (G) |
 | `OutcompetedByDecoy` / `OUTCOMPETED_BY_DECOY` | competition (G) |
+| `PrefilteredBeforeRescore` / `PREFILTERED_BEFORE_RESCORE` | rescore, before the classifier: removed by the prefilter (`rescore.prefilter_keep_decoys`), so no row of the scored table and no q-value |
 | `FailedPrecursorFdr` / `FAILED_PRECURSOR_FDR` | FDR + reporting (H) |
 | `FailedPeptideFdr` / `FAILED_PEPTIDE_FDR` | FDR + reporting (H) |
 | `RemovedDuringReporting` / `REMOVED_DURING_REPORTING` | FDR + reporting (H) |

@@ -3014,7 +3014,11 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         // (`quant.normalisation_scope`).
         "lfq_normalisation": {
             "scope": scope.as_str(),
+            // `pre_normalised`: no size factor here because the quantities the LFQ read
+            // were normalised already (`quant.normalisation_lfq`). It read `none`, which is
+            // what a run without any normalisation records.
             "method": match lfq_method {
+                _ if lfq_reads_normalised => "pre_normalised",
                 mumdia_core::config::NormalizeMethod::None => "none",
                 _ => "median_ratio",
             },
@@ -3353,7 +3357,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         if let Some((tables, _, written)) = &normalised {
             artifacts.push((
                 format!("peptide_quant_normalised[{name}]"),
-                artifact::PEPTIDE_QUANT_NORMALISED,
+                written.schemas[i],
                 tables[i].clone(),
                 "quant-normalise",
                 Some(written.tables[i].content_hash.clone()),

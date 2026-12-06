@@ -22,9 +22,15 @@
 //!
 //! Exchangeability. Targets and decoys are scored by the identical rule, each on its own residues,
 //! m/z and RT window, and the label is read only for the survivors table and the report. With
-//! `both_orientations` a candidate's score is invariant under reversal of its residue array (the
-//! reversed orientation of a reversed decoy is its target's forward orientation), which is the
-//! property the measured prototype checked. Treat the stage as a compute reduction.
+//! `both_orientations` a candidate's score is invariant under the reversal of its WHOLE residue
+//! array, which is the property the measured prototype checked: the reversed orientation of a
+//! fully reversed decoy is its target's forward orientation. The decoys the engine builds keep
+//! the C-terminal residue and reverse the rest (`digest::make_decoy`,
+//! `make_reverse_decoys.py`), and for those the identity does not hold: a decoy's reversed
+//! orientation starts with its target's last residue. The screen is label-blind either way,
+//! which is what its validity rests on; reversing all but the last residue instead would make
+//! the two scores equal, and is not done because it changes the measured score (docs/34).
+//! Treat the stage as a compute reduction.
 //!
 //! Output. The survivors use the `prescan_survivors` contract (`candidate_id`, `label`, sorted),
 //! so `extract --restrict-candidates` consumes either stage's table.
@@ -66,6 +72,12 @@ pub struct PrescreenParams<'a> {
     /// fragment score; the calibration and presets do not apply.
     pub tags_only: bool,
 }
+
+/// The highest m/z the 0.01 Da bins cover. Above every b or y fragment of a peptide (the
+/// heaviest precursor a library holds is well under 10 kDa, and a fragment weighs less than
+/// its precursor), so no match is lost; a peak beyond it is in no bin, as every reader of the
+/// bins already treats a bin past their end.
+const MAX_BINNED_MZ: f64 = 10_000.0;
 
 /// Fragment-rarity bin of an m/z: `rint(100 m/z)`, ties to even as numpy's `rint`.
 #[inline]
@@ -476,11 +488,14 @@ impl Spectra {
             });
         drop(mzs);
         drop(ints);
-        // Each spectrum's last peak is its highest m/z.
+        // Each spectrum's last peak is its highest m/z. The bins stop at `MAX_BINNED_MZ`: one
+        // stray peak at 1e6 m/z would otherwise size every window's histogram and every
+        // spectrum's occupancy row by it.
         let max_mz = offsets
             .windows(2)
             .filter(|w| w[1] > w[0])
-            .fold(0.0f64, |a, w| a.max(mz[w[1] - 1] as f64));
+            .fold(0.0f64, |a, w| a.max(mz[w[1] - 1] as f64))
+            .min(MAX_BINNED_MZ);
         let mut groups: Vec<WindowGroup> = Vec::new();
         for (k, &s) in order.iter().enumerate() {
             match groups.last_mut() {
@@ -723,32 +738,25 @@ fn spectrum_score(
         Some((row, bins)) => any_bit(row, bins[f].0, bins[f].1),
         None => true,
     };
-    if let Some(row) = owners {
-        // The first fragment matching a peak owns it; its weight is the peak's rarity weight.
-        for (f, &x) in frag.iter().enumerate() {
-            if !present(f) {
-                continue;
-            }
-            if let Some(p) = nearest_index(mz, x, cfg.frag_tol_da) {
-                if positive[p] && !hits.contains(&p) {
-                    hits.push(p);
-                    let low = if (mz[p] as f64) < cfg.low_mz_threshold {
-                        cfg.low_mz_weight
-                    } else {
-                        1.0
-                    };
-                    row[f] = neglnp[p] * low;
-                }
-            }
-        }
-        hits.clear();
-    }
+    // One search per fragment. With `owners`, the first fragment matching a peak owns it;
+    // its weight is the peak's rarity weight.
+    let mut owners = owners;
     for (f, &x) in frag.iter().enumerate() {
         if !present(f) {
             continue;
         }
         if let Some(p) = nearest_index(mz, x, cfg.frag_tol_da) {
             if positive[p] {
+                if let Some(row) = owners.as_deref_mut() {
+                    if !hits.contains(&p) {
+                        let low = if (mz[p] as f64) < cfg.low_mz_threshold {
+                            cfg.low_mz_weight
+                        } else {
+                            1.0
+                        };
+                        row[f] = neglnp[p] * low;
+                    }
+                }
                 hits.push(p);
             }
         }
@@ -928,9 +936,19 @@ pub fn run_before_prediction(
         return Ok(parts.pop());
     }
     // Both: a candidate must pass both.
-    let a = TableFile::open(&parts[0])?;
+    let out = format!("{out_dir}/prediction_prefilter_survivors.parquet");
+    intersect_survivors(&parts[0], &parts[1], &out, config_hash)?;
+    Ok(Some(out))
+}
+
+/// The candidates of both survivors tables `a` and `b`, written to `out` with its report,
+/// under the guards every survivors table of this stage passes ([`run`]): the two prefilters
+/// each passed them, and their intersection can still be empty or hold one label only.
+fn intersect_survivors(a_path: &str, b_path: &str, out: &str, config_hash: &str) -> Result<()> {
+    let t0 = Instant::now();
+    let a = TableFile::open(a_path)?;
     let a_ids = a.u32("candidate_id")?;
-    let b_ids: std::collections::HashSet<u32> = TableFile::open(&parts[1])?
+    let b_ids: std::collections::HashSet<u32> = TableFile::open(b_path)?
         .u32("candidate_id")?
         .into_iter()
         .collect();
@@ -942,16 +960,62 @@ pub fn run_before_prediction(
         .map(|(&c, &l)| (c, dict[l as usize].clone()))
         .collect();
     keep.sort_unstable();
-    let out = format!("{out_dir}/prediction_prefilter_survivors.parquet");
-    write_table(
-        &out,
+    let n_t = keep.iter().filter(|k| k.1 == "target").count();
+    let n_d = keep.len() - n_t;
+    if !a_ids.is_empty() && keep.is_empty() {
+        anyhow::bail!(
+            "prescreen: no candidate passed both the tag prefilter ({} survivors) and the \
+             score prefilter ({} survivors)",
+            a_ids.len(),
+            b_ids.len()
+        );
+    }
+    if keep.len() > 1000 && (n_t == 0 || n_d == 0) {
+        anyhow::bail!(
+            "prescreen survivors are single-label (targets {n_t}, decoys {n_d}); \
+             target-decoy exchangeability is destroyed and downstream FDR would be invalid"
+        );
+    }
+    let rows = write_table(
+        out,
         vec![
             Col::U32("candidate_id".into(), keep.iter().map(|k| k.0).collect()),
             Col::Str("label".into(), keep.into_iter().map(|k| k.1).collect()),
         ],
     )?;
-    info!(out = %out, "prescreen: tag prefilter and score prefilter intersected");
-    Ok(Some(out))
+    let mut stats: BTreeMap<String, serde_json::Value> = Default::default();
+    stats.insert("survivors".into(), json!(rows));
+    stats.insert("targets".into(), json!(n_t));
+    stats.insert("decoys".into(), json!(n_d));
+    stats.insert(
+        "target_decoy_ratio".into(),
+        json!(if n_d > 0 {
+            n_t as f64 / n_d as f64
+        } else {
+            f64::NAN
+        }),
+    );
+    stats.insert("tag_prefilter_survivors".into(), json!(a_ids.len()));
+    stats.insert("score_prefilter_survivors".into(), json!(b_ids.len()));
+    ArtifactReport {
+        logical_name: "prescreen_survivors".to_string(),
+        schema_name: artifact::PRESCAN_SURVIVORS.0.to_string(),
+        schema_version: artifact::PRESCAN_SURVIVORS.1,
+        stage: "prescreen".to_string(),
+        rows,
+        content_hash: mumdia_io::hash::blake3_file(out)?,
+        params: json!({
+            "tag_prefilter": a_path,
+            "score_prefilter": b_path,
+            "config_hash": config_hash,
+        }),
+        stats,
+        model_identity: None,
+        elapsed_ms: t0.elapsed().as_millis(),
+    }
+    .write_for(out)?;
+    info!(out = %out, rows, "prescreen: tag prefilter and score prefilter intersected");
+    Ok(())
 }
 
 /// Copy the rows of `input` whose `id_col` is among the survivors' `candidate_id`s to `out`,
@@ -2386,6 +2450,31 @@ mod tests {
         }
     }
 
+    /// One stray peak far above any fragment does not size the bins: they stop at
+    /// `MAX_BINNED_MZ`, and the peak is in none.
+    #[test]
+    fn a_stray_peak_does_not_size_the_bins() {
+        let dir = scratch("straypeak");
+        let ms2 = format!("{dir}/ms2.parquet");
+        write_table(
+            &ms2,
+            vec![
+                Col::F64("rt_seconds".into(), vec![10.0]),
+                Col::F64("window_lower".into(), vec![400.0]),
+                Col::F64("window_upper".into(), vec![425.0]),
+                Col::ListF32("mz".into(), vec![vec![200.0, 500.0, 1.0e6]]),
+                Col::ListF32("intensity".into(), vec![vec![1.0; 3]]),
+            ],
+        )
+        .unwrap();
+        let sp = Spectra::load(&ms2).unwrap();
+        assert_eq!(sp.nbin, (MAX_BINNED_MZ * 100.0) as usize + 2);
+        assert_eq!(sp.peaks(0).len(), 3);
+        let hist = Histogram::build(std::iter::once(sp.peaks(0)), sp.nbin);
+        assert_eq!(hist.counts.iter().sum::<u32>(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Before prediction with both filters on, the survivors are the intersection of the tag
     /// prefilter's and the no-RT score's.
     #[test]
@@ -2408,6 +2497,38 @@ mod tests {
             (0..90u32).all(|i| want.contains(&i)),
             "planted candidates pass both"
         );
+        // The intersection is an artifact like the two it is made of: it has a report.
+        let rep: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(format!("{both}.report.json")).unwrap())
+                .unwrap();
+        assert_eq!(rep["rows"], want.len());
+        assert_eq!(rep["stats"]["tag_prefilter_survivors"], tags.len());
+        assert_eq!(rep["stats"]["score_prefilter_survivors"], score.len());
+        // And it passes the guards of every survivors table: two prefilters that agree on
+        // no candidate, or on one label only, are refused instead of handed to the search.
+        let table = |name: &str, ids: std::ops::Range<u32>, label: &str| {
+            let path = format!("{dir}/{name}.parquet");
+            let n = ids.len();
+            write_table(
+                &path,
+                vec![
+                    Col::U32("candidate_id".into(), ids.collect()),
+                    Col::Str("label".into(), vec![label.to_string(); n]),
+                ],
+            )
+            .unwrap();
+            path
+        };
+        let (lo, hi) = (table("lo", 0..10, "target"), table("hi", 10..20, "target"));
+        let err = intersect_survivors(&lo, &hi, &format!("{dir}/none.parquet"), "t")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("passed both"), "{err}");
+        let many = table("many", 0..1500, "target");
+        let err = intersect_survivors(&many, &many, &format!("{dir}/one.parquet"), "t")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("single-label"), "{err}");
         c.tag_prefilter = false;
         c.score_before_prediction = false;
         assert!(run_before_prediction(&conf(c), "t", &ms2, &lib, &dir)

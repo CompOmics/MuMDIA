@@ -176,10 +176,22 @@ pub fn lfq_profile<R: AsRef<[Option<f64>]>>(mat: &[R], n_samples: usize) -> Vec<
             c[ia] += r;
             c[ib] -= r;
         }
-        let x = solve_fixed(&l, &c); // log-abundance, x[0] = 0
-                                     // Anchor so the component's exp-profile preserves its measured total.
+        let mut x = solve_fixed(&l, &c); // log-abundance, x[0] = 0
+                                         // Anchor so the component's exp-profile preserves its measured total.
         let measured: f64 = members.iter().map(|&s| colsum[s]).sum();
-        let expsum: f64 = x.iter().map(|v| v.exp()).sum();
+        let mut expsum: f64 = x.iter().map(|v| v.exp()).sum();
+        // A log-abundance past 709.78 (a long chain of large ratios from the sample fixed
+        // at 0) overflows `exp`: the sum is infinite, the scale 0, and every sample of the
+        // component infinity times 0. The profile is the same from any origin, so it is
+        // taken from the largest log-abundance, where no term overflows. Only then: from
+        // the fixed sample the terms round differently in their last bits.
+        if !expsum.is_finite() {
+            let top = x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            for v in x.iter_mut() {
+                *v -= top;
+            }
+            expsum = x.iter().map(|v| v.exp()).sum();
+        }
         let scale = if expsum > 0.0 { measured / expsum } else { 0.0 };
         for (i, &s) in members.iter().enumerate() {
             out[s] = if colcount[s] > 0 {
@@ -262,6 +274,21 @@ pub fn run_lfq_combine_grouped(
             let Some(quantity) = q[i].filter(|v| v.is_finite() && *v > 0.0) else {
                 continue;
             };
+            // A decoy is never a quantity. `quant` writes none, but a table from elsewhere
+            // may hold them, and the peptide level below strips the marker, which would
+            // roll a decoy named after its target up with it. (A local literal;
+            // `mumdia_core::constants::DECOY_PREFIX` once #419 is merged.)
+            if pform[i].starts_with("DECOY_") || pgc[i].starts_with("DECOY_") {
+                continue;
+            }
+            // The feature key below is split at '|' again for the precursor and peptide
+            // levels, which reads a peptidoform holding one as another peptidoform and
+            // charge. None does; one that did is refused rather than misread.
+            anyhow::ensure!(
+                !pform[i].contains('|'),
+                "{path}: peptidoform '{}' holds a '|', which quant-lfq keys its features by",
+                pform[i]
+            );
             let key = match &fname {
                 Some(fnm) => format!("{}|{}|{}", pform[i], z[i], fnm[i]),
                 None => format!("{}|{}", pform[i], z[i]),
@@ -470,7 +497,8 @@ pub(crate) fn base_sequence(peptidoform: &str) -> String {
 ///   fold changes are preserved, not flattened. A run with no quantified feature keeps
 ///   factor 1.
 /// - `Median`: align each run's median log2 intensity to the median of the
-///   per-run medians.
+///   per-run medians, over the runs that hold a quantified feature; a run without one
+///   keeps factor 1.
 /// - `None`: all factors 1.0.
 ///
 /// Medians are taken over sorted values and the matrix is iterated in `BTreeMap`
@@ -587,11 +615,19 @@ fn size_factors_counted(
                     }
                 })
                 .collect();
-            let mut m2 = med.clone();
+            // The target is the median over the runs that hold a quantified feature. A run
+            // without one (a blank, a failed injection) has no median: its placeholder 0
+            // used to enter the target, so one real run at a median of 2^20 beside a blank
+            // was divided by 2^10. It keeps factor 1.
+            let mut m2: Vec<f64> = (0..n).filter(|&k| counts[k] > 0).map(|k| med[k]).collect();
             let target = crate::stats::median_or(&mut m2, 0.0);
             (0..n)
                 .map(|k| SizeFactor {
-                    factor: 2f64.powf(med[k] - target),
+                    factor: if counts[k] > 0 {
+                        2f64.powf(med[k] - target)
+                    } else {
+                        1.0
+                    },
                     n_features: counts[k],
                 })
                 .collect()
@@ -925,6 +961,107 @@ mod tests {
             &out,
         )
         .is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `median`: a run without a quantified feature has no median, takes no part in the
+    /// target and keeps factor 1. Its placeholder 0 used to halve the target of one real
+    /// run beside one blank.
+    #[test]
+    fn the_median_target_leaves_an_empty_run_out() {
+        use std::collections::BTreeMap;
+        let data_of = |cols: &[Option<f64>]| {
+            let mut feats: BTreeMap<String, Vec<Option<f64>>> = BTreeMap::new();
+            for i in 0..9 {
+                let f = 2f64.powi(i - 4);
+                feats.insert(
+                    format!("f{i}"),
+                    cols.iter().map(|c| c.map(|v| v * f)).collect(),
+                );
+            }
+            let mut data: BTreeMap<String, BTreeMap<String, Vec<Option<f64>>>> = BTreeMap::new();
+            data.insert("PG".into(), feats);
+            data
+        };
+        let m = NormalizeMethod::Median;
+        // One real run at a median of 2^20 and a blank.
+        let f = size_factors_counted(&data_of(&[Some(2f64.powi(20)), None]), &[0, 1], m);
+        assert_eq!(
+            f.iter()
+                .map(|s| (s.factor, s.n_features))
+                .collect::<Vec<_>>(),
+            vec![(1.0, 9), (1.0, 0)]
+        );
+        // Two real runs fourfold apart and a blank between them: the target is theirs.
+        let cols = [Some(2f64.powi(20)), None, Some(2f64.powi(22))];
+        let f = size_factors_counted(&data_of(&cols), &[0, 1, 2], m);
+        assert!((f[0].factor - 0.5).abs() < 1e-12 && (f[2].factor - 2.0).abs() < 1e-12);
+        assert_eq!((f[1].factor, f[1].n_features), (1.0, 0));
+        // Without a blank the factors are what they were.
+        let both = [Some(2f64.powi(20)), Some(2f64.powi(22))];
+        let g = size_factors_counted(&data_of(&both), &[0, 1], m);
+        assert_eq!((g[0].factor, g[1].factor), (f[0].factor, f[2].factor));
+    }
+
+    /// A component whose log-abundances reach past the range of `exp` keeps a finite
+    /// profile: it was infinity times a scale of 0.
+    #[test]
+    fn a_profile_past_the_range_of_exp_stays_finite() {
+        let mat = vec![vec![Some(1e-300), Some(1.0), Some(1e300)]];
+        let q = lfq_profile(&mat, 3);
+        assert!(q.iter().all(|v| v.is_finite()), "{q:?}");
+        assert!((q[2] / q[1] / 1e300 - 1.0).abs() < 1e-9, "{q:?}");
+        // Within the range the profile is computed as it always was.
+        let near = vec![vec![Some(1.0), Some(8.0)], vec![Some(3.0), Some(24.0)]];
+        let p = lfq_profile(&near, 2);
+        assert!((p[1] / p[0] - 8.0).abs() < 1e-12 && (p[0] + p[1] - 36.0).abs() < 1e-9);
+    }
+
+    /// A decoy row of a table from elsewhere is no feature, and a peptidoform that holds
+    /// the key's separator is refused instead of read as another peptidoform and charge.
+    #[test]
+    fn decoys_are_left_out_and_a_separator_in_a_peptidoform_is_refused() {
+        let dir = std::env::temp_dir().join(format!("mumdia_lfq_decoy_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let table = |name: &str, pforms: &[&str], groups: &[&str]| {
+            let path = dir.join(name).to_string_lossy().to_string();
+            write_table(
+                &path,
+                vec![
+                    Col::Str(
+                        "peptidoform".into(),
+                        pforms.iter().map(|s| s.to_string()).collect(),
+                    ),
+                    Col::I32("charge".into(), vec![2; pforms.len()]),
+                    Col::Str(
+                        "protein_group".into(),
+                        groups.iter().map(|s| s.to_string()).collect(),
+                    ),
+                    Col::F64("quantity".into(), vec![100.0; pforms.len()]),
+                ],
+            )
+            .unwrap();
+            path
+        };
+        let out = dir.join("lfq.parquet").to_string_lossy().to_string();
+        let combine = |inputs: &[String]| {
+            run_lfq_combine_grouped(inputs, false, NormalizeMethod::None, None, "quantity", &out)
+        };
+        // A decoy named after its target, one in a decoy group, and the target.
+        let with = table(
+            "with.parquet",
+            &["PEPTIDEK", "DECOY_PEPTIDEK", "KEDITPEK"],
+            &["P1", "P1", "DECOY_P1"],
+        );
+        let (rows, _) = combine(std::slice::from_ref(&with)).unwrap();
+        assert_eq!(rows, 1);
+        let pep = TableFile::open(&format!("{out}.peptide.parquet")).unwrap();
+        assert_eq!(pep.str("group").unwrap(), ["PEPTIDEK"]);
+        assert_eq!(pep.f64("quantity").unwrap(), [100.0]);
+        assert_eq!(pep.i32("n_features").unwrap(), [1]);
+        let bad = table("bad.parquet", &["PEP|TIDEK"], &["P1"]);
+        let err = combine(std::slice::from_ref(&bad)).unwrap_err().to_string();
+        assert!(err.contains("holds a '|'"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

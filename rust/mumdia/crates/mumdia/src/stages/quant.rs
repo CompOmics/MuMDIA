@@ -1025,6 +1025,10 @@ fn flank_baseline(inten: &[f32], lo: usize, hi: usize, flank: usize, quantile: f
     if hi < fh {
         v.extend_from_slice(&inten[hi..fh]);
     }
+    // A flank sample that is not a number is no background level: `total_cmp` sorts it
+    // above every finite one, where a high quantile took it and the subtraction then left
+    // the whole window without a value.
+    v.retain(|x| x.is_finite());
     if v.is_empty() {
         return 0.0;
     }
@@ -1072,12 +1076,15 @@ fn fixed_window_indices(
         if best > half_s {
             return None;
         }
+        // The distance, not the signed difference: on a trace that is not sorted a sample
+        // far on the other side of the apex has a negative difference, which passed the
+        // test and stretched the window over it. On a sorted trace the two agree.
         let mut lo = k;
-        while lo > 0 && (apex - rt[lo - 1] as f64) <= half_s {
+        while lo > 0 && (apex - rt[lo - 1] as f64).abs() <= half_s {
             lo -= 1;
         }
         let mut hi = k + 1;
-        while hi < rt.len() && (rt[hi] as f64 - apex) <= half_s {
+        while hi < rt.len() && (rt[hi] as f64 - apex).abs() <= half_s {
             hi += 1;
         }
         (lo, hi)
@@ -2543,9 +2550,20 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
     // make the peptide and precursor counts double-count that group. A transferred row
     // has already passed `mbr.q_transfer` inside the worker, so the honest statement is
     // that acceptance is a second, independent route through the filter.
-    let is_transferred: Vec<bool> = match ps.bool("is_transferred") {
-        Ok(v) => v,
-        Err(_) => vec![false; ps.nrows],
+    // Absent means the table never went through `mumdia mbr`; present means readable. A
+    // present column of another type (a nullable boolean or int8, which pandas writes) used
+    // to read as "no transfers" at exit 0, so every transfer silently left the quantities
+    // while the scored table still showed them: the rule `report` follows (docs/31 F2).
+    let is_transferred: Vec<bool> = if ps.has_column("is_transferred") {
+        ps.bool("is_transferred").with_context(|| {
+            format!(
+                "quant: `is_transferred` of {} is present but not a boolean column; it is \
+                 written by `mumdia mbr` and decides which rows are quantified",
+                p.psms_scored
+            )
+        })?
+    } else {
+        vec![false; ps.nrows]
     };
     let n_transferred = is_transferred.iter().filter(|&&b| b).count();
     if n_transferred > 0 {
@@ -3637,18 +3655,17 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             let r = index.slots(ci);
             let names: Vec<&str> = r.clone().map(|s| store.name(index.rows[s])).collect();
             // The pattern rules fit only the fragments the experiment observed, exactly as
-            // phase 2 handed them to the fit.
+            // phase 2 handed them to the fit: a fragment the Q1 decision gave to another
+            // precursor (`quant.q1_fragments`) stays eligible and in the set, and is left
+            // out of the fit after the set is chosen. Left out before, the set took the next
+            // fragment in its place and the account called it selected.
             let cmask = q1a.as_ref().and_then(|a| a.mask_of(&index, ci));
             let eligible: Vec<bool> = match (rule, pattern_fit) {
                 (DetailRule::Pattern, Some(fit)) => {
                     let seen = fit.observed.get(&c);
                     names
                         .iter()
-                        .enumerate()
-                        .map(|(k, nm)| {
-                            seen.is_some_and(|s| s.contains(*nm))
-                                && !cmask.as_ref().is_some_and(|m| m[k])
-                        })
+                        .map(|nm| seen.is_some_and(|s| s.contains(*nm)))
                         .collect()
                 }
                 _ => vec![false; names.len()],
@@ -3663,6 +3680,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                     names: &names,
                     weights: weights.and_then(|fw| fw.get(&c)),
                     eligible: &eligible,
+                    masked: cmask.as_deref().unwrap_or(&[]),
                 },
                 rule,
                 used,
@@ -3995,6 +4013,9 @@ struct FragmentAccountInput<'a> {
     weights: Option<&'a BTreeMap<String, f64>>,
     /// The pattern rules' eligibility per slot (the experiment observed the fragment).
     eligible: &'a [bool],
+    /// Per slot, a fragment the pattern fit leaves out although it is in its set (the Q1
+    /// decision gave it to another precursor, `quant.q1_fragments`); empty without a mask.
+    masked: &'a [bool],
 }
 
 /// Per slot of one candidate: whether the rule selected the fragment, its weight and its
@@ -4019,7 +4040,7 @@ struct FragmentAccount {
 ///   without a fitted weight has weight NaN. The selected `weight x area` summed in
 ///   chromatogram order are the quantity, bit for bit.
 /// - `Pattern`: the fragments [`quant_pattern::pattern_quantity`] fits are selected and
-///   ranked by library intensity. Their quantity is a fit of the window samples to the
+///   ranked by library intensity; a masked fragment of its set is ranked and not selected. Their quantity is a fit of the window samples to the
 ///   library pattern rather than a sum of areas, so every weight is NaN.
 fn fragment_account(
     inp: &FragmentAccountInput,
@@ -4069,10 +4090,12 @@ fn fragment_account(
             (w, "cross_run")
         }
         DetailRule::Pattern => {
+            // The set is chosen first and the masked fragments then left out of the fit, as
+            // `pattern_quantity` does: a masked one keeps its rank and is not selected.
             let fitted = quant_pattern::pattern_fragments(inp.preds, inp.eligible);
             for (j, &s) in fitted.iter().enumerate() {
                 rank[s] = j as i32 + 1;
-                selected[s] = true;
+                selected[s] = !inp.masked.get(s).copied().unwrap_or(false);
             }
             let name = if selection == FragmentSelection::PatternProfile {
                 "pattern_profile"
@@ -4138,6 +4161,26 @@ fn weighted_quantity<'a>(
         }
     }
     (q.is_finite() && q > 0.0).then_some((Some(q), used, "quantified"))
+}
+
+/// Per row of a run's fragment table, whether [`fit_cross_run`] reads it: every row of a
+/// candidate's first block of consecutive rows, and none of a later block of the same
+/// candidate.
+fn first_candidate_blocks(cid: &[u32]) -> Vec<bool> {
+    let mut seen: std::collections::BTreeSet<u32> = Default::default();
+    let mut keep = vec![true; cid.len()];
+    let mut i = 0;
+    while i < cid.len() {
+        let mut j = i;
+        while j < cid.len() && cid[j] == cid[i] {
+            j += 1;
+        }
+        if !seen.insert(cid[i]) {
+            keep[i..j].fill(false);
+        }
+        i = j;
+    }
+    keep
 }
 
 /// Fit the cross-run step from the first-pass `fragment_quant` tables of every run (the
@@ -4216,10 +4259,23 @@ pub fn fit_cross_run(fragment_tables: &[String], cfg: &QuantConfig) -> Result<Cr
         let cid = t.u32("candidate_id")?;
         let name = t.str("fragment_name")?;
         let area = t.f64("quantity")?;
+        // One block of rows per candidate and run. A table that holds a candidate's block
+        // twice counted that run twice in every median and mean below and doubled the
+        // candidate's total, so its log-shares were off by ln 2.
+        let keep = first_candidate_blocks(&cid);
+        let repeated = keep.iter().filter(|k| !**k).count();
+        if repeated > 0 {
+            warn!(
+                table = %path,
+                rows = repeated,
+                "quant: the cross-run fit read a candidate's fragment rows once; the table \
+                 holds them more than once"
+            );
+        }
         if want_background {
             let fm = need(&t, path, "flank_mean")?;
             for i in 0..t.nrows {
-                if fm[i].is_finite() {
+                if keep[i] && fm[i].is_finite() {
                     let e = flank
                         .entry(cid[i])
                         .or_default()
@@ -4231,7 +4287,7 @@ pub fn fit_cross_run(fragment_tables: &[String], cfg: &QuantConfig) -> Result<Cr
             }
         }
         let mut total: BTreeMap<u32, f64> = BTreeMap::new();
-        for i in 0..t.nrows {
+        for i in (0..t.nrows).filter(|&i| keep[i]) {
             *total.entry(cid[i]).or_default() += area[i];
         }
         if want_width {
@@ -4240,7 +4296,7 @@ pub fn fit_cross_run(fragment_tables: &[String], cfg: &QuantConfig) -> Result<Cr
                 .map(|h| need(&t, path, &format!("flank_mean_h{h}")))
                 .collect::<Result<_>>()?;
             let mut run_hw: BTreeMap<u32, f64> = BTreeMap::new();
-            for i in 0..t.nrows {
+            for i in (0..t.nrows).filter(|&i| keep[i]) {
                 run_hw.entry(cid[i]).or_insert(hw[i]);
                 let e = flank_h
                     .entry(cid[i])
@@ -4268,7 +4324,7 @@ pub fn fit_cross_run(fragment_tables: &[String], cfg: &QuantConfig) -> Result<Cr
         }
         if want_weights {
             let corr = need(&t, path, "apex_corr")?;
-            for i in 0..t.nrows {
+            for i in (0..t.nrows).filter(|&i| keep[i]) {
                 // A zero area (or a zero total) has no finite log-share and is skipped.
                 let ls = (area[i] / total[&cid[i]]).ln();
                 if ls.is_finite() {
@@ -5108,6 +5164,152 @@ mod tests {
         );
     }
 
+    /// A flank sample that is not a number is no background: the quantile is taken over the
+    /// finite ones, and flanks without one give 0.
+    #[test]
+    fn flank_baseline_reads_finite_samples_only() {
+        let it = [1.0f32, f32::NAN, 9.0, 9.0, 9.0, 5.0, f32::NAN];
+        // Flanks 1, NaN | 5, NaN: the finite ones are 1 and 5.
+        assert_eq!(flank_baseline(&it, 2, 5, 2, 1.0), 5.0);
+        assert_eq!(flank_baseline(&it, 2, 5, 2, 0.0), 1.0);
+        assert_eq!(
+            flank_baseline(&[f32::NAN, 9.0, f32::NAN], 1, 2, 1, 0.5),
+            0.0
+        );
+        // Finite flanks are read as they were.
+        let fin = [1.0f32, 3.0, 9.0, 9.0, 9.0, 5.0, 7.0];
+        assert_eq!(flank_baseline(&fin, 2, 5, 2, 0.5), 5.0);
+    }
+
+    /// The seconds window holds the samples within `half_s` of the apex. On a trace that is
+    /// not sorted a sample far beyond the apex has a negative signed difference, which the
+    /// test used to pass.
+    #[test]
+    fn the_fixed_seconds_window_reads_a_distance_on_an_unsorted_trace() {
+        // The apex samples (10, 10.5) between one far above and one far below them.
+        let rt = [50.0f32, 10.0, 10.5, -30.0];
+        assert_eq!(fixed_window_indices(&rt, 10.0, 0, 1.0, false), Some((1, 3)));
+        let rt = [9.5f32, 50.0, 10.0, 10.4, 90.0];
+        assert_eq!(fixed_window_indices(&rt, 10.0, 0, 1.0, false), Some((2, 4)));
+        // A sorted trace keeps its window.
+        let sorted = [8.0f32, 9.5, 10.0, 10.4, 12.0];
+        assert_eq!(
+            fixed_window_indices_both(&sorted, 10.0, 0, 1.0),
+            Some((1, 4))
+        );
+    }
+
+    /// Under `quant.q1_fragments` the pattern set is chosen first and the masked fragments
+    /// then left out of the fit: the account marks the set less the masked ones, not the
+    /// next fragment that a set chosen without them would take.
+    #[test]
+    fn the_pattern_account_masks_after_choosing_the_set() {
+        let n = quant_pattern::PATTERN_FRAGMENTS + 2;
+        // Library intensity falling with the slot, every fragment observed.
+        let preds: Vec<f32> = (0..n).map(|k| 1.0 - 0.05 * k as f32).collect();
+        let areas = vec![10.0f64; n];
+        let names: Vec<String> = (0..n).map(|k| format!("f{k}")).collect();
+        let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let eligible = vec![true; n];
+        let account = |masked: &[bool]| {
+            fragment_account(
+                &FragmentAccountInput {
+                    areas: &areas,
+                    preds: &preds,
+                    names: &name_refs,
+                    weights: None,
+                    eligible: &eligible,
+                    masked,
+                },
+                DetailRule::Pattern,
+                0,
+                FragmentSelection::PatternFit,
+            )
+        };
+        let set = quant_pattern::PATTERN_FRAGMENTS;
+        let plain = account(&[]);
+        assert_eq!(plain.selected.iter().filter(|&&b| b).count(), set);
+        assert!(plain.selected[..set].iter().all(|&b| b) && !plain.selected[set]);
+        // Slot 2 masked: it keeps its rank in the set and is not selected, and the slot
+        // after the set is not taken in its place.
+        let mut mask = vec![false; n];
+        mask[2] = true;
+        let masked = account(&mask);
+        assert_eq!(masked.rank, plain.rank);
+        assert_eq!(masked.rank[2], 3);
+        assert!(!masked.selected[2] && !masked.selected[set]);
+        assert_eq!(masked.selected.iter().filter(|&&b| b).count(), set - 1);
+    }
+
+    /// docs/31 F2 for quant: a transfer flag that is present must be readable. An absent
+    /// one is a table that never saw `mumdia mbr`; one of another type used to read as no
+    /// transfers at exit 0.
+    #[test]
+    fn a_malformed_transfer_flag_is_an_error_not_a_run_without_transfers() {
+        let (_, chrom) = selection_fixture(true);
+        // One target above the q threshold: quantified only as a transfer.
+        let scored_with = |name: &str, flag: Option<Col>| -> String {
+            let path = quant_test_path(name);
+            let mut cols = vec![
+                Col::U32("candidate_id".into(), vec![1]),
+                Col::U32("base_peptide_id".into(), vec![10]),
+                Col::Str("peptidoform".into(), vec!["PEP1".into()]),
+                Col::I32("charge".into(), vec![2]),
+                Col::Str("label".into(), vec!["target".into()]),
+                Col::Str("protein_group".into(), vec!["PG".into()]),
+                Col::F64("peptide_q_value".into(), vec![0.5]),
+                Col::F64("apex_rt".into(), vec![5.0]),
+                Col::F64("elution_lo".into(), vec![0.0]),
+                Col::F64("elution_hi".into(), vec![10.0]),
+            ];
+            cols.extend(flag);
+            write_table(&path, cols).unwrap();
+            path
+        };
+        let cfg = QuantConfig::previous_defaults();
+        let quantify = |scored: &str| {
+            let peptide = quant_test_path("xfer_peptide.parquet");
+            let protein = quant_test_path("xfer_protein.parquet");
+            run(QuantParams {
+                psms_scored: scored,
+                chromatograms: &[ChromTable::whole(&chrom)],
+                out_peptide: Some(&peptide),
+                out_protein: Some(&protein),
+                out_fragment: None,
+                out_peak_bounds: None,
+                out_quant_fragments: None,
+                cfg: &cfg,
+                config_hash: "test",
+                cross_run: None,
+                export_cross_run: false,
+                first_pass_ids: None,
+                q1: None,
+            })
+        };
+        let flag = |v: bool| Some(Col::Bool("is_transferred".into(), vec![v]));
+        assert_eq!(
+            quantify(&scored_with("xfer_yes.parquet", flag(true)))
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(
+            quantify(&scored_with("xfer_no.parquet", flag(false)))
+                .unwrap()
+                .0,
+            0
+        );
+        assert_eq!(
+            quantify(&scored_with("xfer_absent.parquet", None))
+                .unwrap()
+                .0,
+            0
+        );
+        let as_int = Some(Col::I32("is_transferred".into(), vec![1]));
+        let err = quantify(&scored_with("xfer_int.parquet", as_int)).unwrap_err();
+        assert!(format!("{err:#}").contains("is_transferred"), "{err:#}");
+    }
+
     #[test]
     fn flank_baseline_uses_the_flank_quantile() {
         let it = vec![1.0f32, 3.0, 100.0, 100.0, 100.0, 5.0, 7.0];
@@ -5881,6 +6083,7 @@ mod tests {
                             names: &name_refs,
                             weights: None,
                             eligible: &[],
+                            masked: &[],
                         },
                         DetailRule::Ranked,
                         used,
@@ -5915,6 +6118,7 @@ mod tests {
                         names: &name_refs,
                         weights: Some(&weights),
                         eligible: &[],
+                        masked: &[],
                     },
                     DetailRule::Weighted,
                     used,
@@ -8357,6 +8561,62 @@ mod source_guard_tests {
             .to_string();
         write_table(&p, cols).unwrap();
         p
+    }
+
+    /// A run's table that holds a candidate's block twice is read once: the run counts
+    /// once in the background's mean and the candidate's total is not doubled.
+    #[test]
+    fn a_repeated_candidate_block_counts_its_run_once() {
+        assert_eq!(
+            first_candidate_blocks(&[7, 7, 9, 7, 7, 9, 3]),
+            [true, true, true, false, false, false, true]
+        );
+        assert!(first_candidate_blocks(&[]).is_empty());
+        let run = |name: &str, repeat: bool, flank: f64| {
+            let mut cid = vec![7u32, 7];
+            let mut frag: Vec<String> = ["a", "b"].map(String::from).to_vec();
+            let mut area = vec![300.0, 100.0];
+            if repeat {
+                // The same candidate again, after another one, with other values.
+                cid.extend([9, 7, 7]);
+                frag.extend(["a", "a", "b"].map(String::from));
+                area.extend([10.0, 50.0, 950.0]);
+            }
+            let n = cid.len();
+            table(
+                name,
+                vec![
+                    Col::U32("candidate_id".into(), cid),
+                    Col::Str("fragment_name".into(), frag),
+                    Col::F64("quantity".into(), area),
+                    Col::F64("apex_corr".into(), vec![0.9; n]),
+                    Col::F64("flank_mean".into(), vec![flank; n]),
+                ],
+            )
+        };
+        let cfg = QuantConfig {
+            fragment_selection: FragmentSelection::CrossRun,
+            baseline_subtract: mumdia_core::config::BaselineSubtract::On,
+            baseline_source: BaselineSource::Experiment,
+            ..QuantConfig::previous_defaults()
+        };
+        let once = [run("crw_once0", false, 2.0), run("crw_once1", false, 4.0)];
+        let twice = [run("crw_twice0", true, 2.0), run("crw_twice1", false, 4.0)];
+        let (a, b) = (
+            fit_cross_run(&once, &cfg).unwrap(),
+            fit_cross_run(&twice, &cfg).unwrap(),
+        );
+        // Candidate 7 is fitted as from the tables without the repeat: its background is
+        // the mean over two runs, and its weights rest on the same shares.
+        assert_eq!(b.background.as_ref().unwrap()[&7]["a"], 3.0);
+        assert_eq!(
+            a.background.as_ref().unwrap()[&7],
+            b.background.as_ref().unwrap()[&7]
+        );
+        assert_eq!(
+            a.weights.as_ref().unwrap()[&7],
+            b.weights.as_ref().unwrap()[&7]
+        );
     }
 
     #[test]

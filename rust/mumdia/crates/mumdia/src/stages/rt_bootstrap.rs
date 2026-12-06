@@ -180,6 +180,47 @@ pub fn anchor_source(library: &str) -> Option<String> {
     v.get("anchor_source")?.as_str().map(str::to_string)
 }
 
+/// Whether a row `(score, q, apex)` replaces another as its candidate's best: the higher
+/// score, then the lower q, then the earlier apex, so two rows of equal score do not go by
+/// where the table holds them. Every value is finite where this is called.
+pub(crate) fn beats(new: (f64, f64, f64), old: (f64, f64, f64)) -> bool {
+    old.0
+        .total_cmp(&new.0)
+        .then(new.1.total_cmp(&old.1))
+        .then(new.2.total_cmp(&old.2))
+        .is_lt()
+}
+
+/// The bootstrap pass's widest tables and its sidecar work directory, removed when this is
+/// dropped: once the rescore and the recalibration have read them, and just the same when
+/// the pass stops before that. A failed pass used to leave them (with `run.pin` and the
+/// sidecar's files) beside the seed-anchored library it fell back to.
+struct WideTables<'a>(&'a str);
+
+impl Drop for WideTables<'_> {
+    fn drop(&mut self) {
+        for name in [
+            "psms_extracted.parquet",
+            "psms_extracted.parquet.peaks.parquet",
+            "chromatograms.parquet",
+            // The cycle traces of `extract.q1_traces`.
+            crate::stages::extract::Q1_TRACE_TABLE,
+            // Retrace's centroid intermediate, should a bootstrap pass ever retrace.
+            crate::stages::retrace::CENTROID_NAME,
+            "features.parquet",
+            "run.pin",
+            "psms_competed.parquet",
+        ] {
+            std::fs::remove_file(format!("{}/{name}", self.0)).ok();
+        }
+        // The pass's own work directory (not one `MUMDIA_SIDECAR_DIR` names, which is not
+        // under here); `MUMDIA_KEEP_HANDOFF` keeps the sidecar's files, so it keeps this.
+        if !rescore::keep_handoff() {
+            std::fs::remove_dir_all(format!("{}/sidecar_work", self.0)).ok();
+        }
+    }
+}
+
 /// What [`write_search_anchors`] wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnchorTable {
@@ -236,7 +277,7 @@ pub fn write_search_anchors(scored: &str, q: f64, out: &str) -> Result<AnchorTab
             continue;
         }
         match best.get(&cid[i]) {
-            Some(&j) if score[j] >= score[i] => {}
+            Some(&j) if !beats((score[i], pq[i], apex[i]), (score[j], pq[j], apex[j])) => {}
             _ => {
                 best.insert(cid[i], i);
             }
@@ -412,6 +453,8 @@ fn bootstrap_and_refit(p: &Refit, library: &str, anchors_path: &str) -> Result<A
     // for this run's when the pass fails before writing its own.
     std::fs::remove_file(anchors_path).ok();
     recal::remove_stale(&bdir);
+    // From here every way out of the pass removes its widest tables.
+    let wide = WideTables(&bdir);
     info!(
         run = %p.out,
         "rt-bootstrap: searching the run on the seed-anchored library to collect search anchors"
@@ -470,20 +513,10 @@ fn bootstrap_and_refit(p: &Refit, library: &str, anchors_path: &str) -> Result<A
             );
         }
     }
-    // The bootstrap's widest tables are only an input of the rescore that just read them.
+    // The bootstrap's widest tables are only an input of the rescore that just read them:
+    // they go now, before the refit, rather than at the end of the pass.
     // The scored table, the windows and the anchors stay as the pass's record.
-    for name in [
-        "psms_extracted.parquet",
-        "psms_extracted.parquet.peaks.parquet",
-        "chromatograms.parquet",
-        // Retrace's centroid intermediate, should a bootstrap pass ever retrace.
-        crate::stages::retrace::CENTROID_NAME,
-        "features.parquet",
-        "run.pin",
-        "psms_competed.parquet",
-    ] {
-        std::fs::remove_file(format!("{bdir}/{name}")).ok();
-    }
+    drop(wide);
 
     let q = cfg.rt_im_train.q_train;
     let table = write_search_anchors(&scored, q, anchors_path)?;
@@ -703,6 +736,77 @@ mod tests {
         let a = Table::read(&out).unwrap();
         assert_eq!(a.nrows, 0);
         assert!(a.column_names().contains(&"observed_rt".to_string()));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Two rows of one candidate at one score: the anchor is the one with the lower q, then
+    /// the earlier apex, in whichever order the scored table holds them.
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn equal_scores_do_not_go_by_the_order_of_the_table() {
+        assert!(beats((2.0, 0.5, 9.0), (1.0, 0.0, 1.0)));
+        assert!(beats((1.0, 0.001, 9.0), (1.0, 0.002, 1.0)));
+        assert!(beats((1.0, 0.001, 4.0), (1.0, 0.001, 9.0)));
+        assert!(!beats((1.0, 0.001, 4.0), (1.0, 0.001, 4.0)));
+        let d = tmp("ties");
+        let early = (7, "AK", 2, 1, "target", 3.0, 0.001, 40.0);
+        let late = (7, "AK", 2, 1, "target", 3.0, 0.001, 90.0);
+        let apex = |rows: &[(u32, &str, i32, u32, &str, f64, f64, f64)], name: &str| {
+            let (s, out) = (
+                format!("{d}/{name}.parquet"),
+                format!("{d}/{name}_a.parquet"),
+            );
+            scored(&s, rows);
+            write_search_anchors(&s, 0.01, &out).unwrap();
+            Table::read(&out).unwrap().f64("observed_rt").unwrap()
+        };
+        assert_eq!(apex(&[early, late], "one"), vec![40.0]);
+        assert_eq!(apex(&[late, early], "two"), vec![40.0]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The pass's widest tables and its work directory go when the guard is dropped, on
+    /// every way out of the pass; its record (scored table, anchors, JSON) stays.
+    #[test]
+    fn the_wide_tables_go_however_the_pass_ends() {
+        let d = tmp("wide");
+        let f = |n: &str| format!("{d}/{n}");
+        let gone = [
+            "psms_extracted.parquet",
+            "psms_extracted.parquet.peaks.parquet",
+            "chromatograms.parquet",
+            "chromatograms_q1.parquet",
+            "features.parquet",
+            "run.pin",
+            "psms_competed.parquet",
+        ];
+        let kept = ["psms_scored.parquet", ANCHORS, "cal.json"];
+        let pass = |fail: bool| -> Result<()> {
+            for n in gone.iter().chain(&kept) {
+                std::fs::write(f(n), b"x").unwrap();
+            }
+            std::fs::create_dir_all(f("sidecar_work")).unwrap();
+            std::fs::write(f("sidecar_work/features.npy"), b"x").unwrap();
+            let _wide = WideTables(&d);
+            if fail {
+                anyhow::bail!("the bootstrap search failed");
+            }
+            Ok(())
+        };
+        for fail in [true, false] {
+            assert_eq!(pass(fail).is_err(), fail);
+            for n in gone {
+                assert!(!std::path::Path::new(&f(n)).exists(), "{n} (fail {fail})");
+            }
+            for n in kept {
+                assert!(std::path::Path::new(&f(n)).exists(), "{n} (fail {fail})");
+            }
+            // `MUMDIA_KEEP_HANDOFF` keeps the sidecar's files, and then this directory.
+            assert_eq!(
+                std::path::Path::new(&f("sidecar_work")).exists(),
+                rescore::keep_handoff()
+            );
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 

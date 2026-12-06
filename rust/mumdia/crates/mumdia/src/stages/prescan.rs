@@ -155,16 +155,43 @@ impl Alphabet {
         Some(out)
     }
 
+    /// Whether an anchored modification sits where no tag can see it or where a reverse decoy
+    /// would be screened differently from its target: on the first residue, the last, or the
+    /// one before the last. Such a candidate is kept unscreened ([`run`]).
+    ///
+    /// A tag is a difference between consecutive b or y ions, and those span the residues
+    /// `1..=L-2` only: the first residue would need a b0 or the intact precursor, the last a
+    /// y0, and neither is a fragment peak. A trimer through either terminus is therefore never
+    /// observed for a real peptide, so a modification on the first residue (its only trimer)
+    /// or on the last was pruned whatever the spectrum held. And a reverse decoy keeps its
+    /// C-terminal residue (`digest::make_decoy`, `make_reverse_decoys.py`), so the first
+    /// residue of a target is the one before the last of its decoy: screening one and not the
+    /// other, or the two on different trimer counts, is a label-dependent screen. The three
+    /// positions map onto themselves under that reversal, so target and decoy pass together.
+    ///
+    /// Never under `anchor_all`: every candidate has a first residue, and its interior
+    /// trimers screen it.
+    fn terminal_anchor(&self, idx: &[usize]) -> bool {
+        let l = idx.len();
+        !self.anchor_all && (0..l).any(|p| (p == 0 || p + 2 >= l) && self.anchor.contains(&idx[p]))
+    }
+
     /// Trimers covering an anchored (modified) position, in both b and y orientation, sorted
     /// and without repeats.
     ///
     /// Anchoring is the point: a trimer elsewhere in the peptide is evidence for the backbone, not
     /// for the modification, and would let unmodified signal keep a modified hypothesis alive.
     ///
+    /// No trimer includes the last residue. No spectrum shows one (see
+    /// [`Alphabet::terminal_anchor`]), and a reverse decoy keeps that residue while the rest
+    /// reverses: with it left out, the decoy's trimers are its target's read backwards, and
+    /// since both orientations are emitted the two sets are the same set. With it in, an
+    /// anchor three from the end had one trimer more than its decoy's.
+    ///
     /// A sorted `Vec` rather than the per-candidate SipHash `HashSet` it was: a candidate holds
     /// a handful of trimers, and the screen only walks them, so building a hash table per
     /// candidate (hundreds of millions of them on a modification-expanded library) cost more
-    /// than the membership it served. The set of trimers is the same.
+    /// than the membership it served.
     fn anchored_tris(&self, idx: &[usize]) -> Vec<Tri> {
         let mut tris = Vec::new();
         let l = idx.len();
@@ -173,7 +200,7 @@ impl Alphabet {
                 continue;
             }
             for a in p.saturating_sub(2)..=p {
-                if a + 2 < l {
+                if a + 3 < l {
                     let t = (idx[a] as u32, idx[a + 1] as u32, idx[a + 2] as u32);
                     tris.push(t);
                     tris.push((t.2, t.1, t.0));
@@ -203,8 +230,9 @@ type Tri = (u32, u32, u32);
 
 /// The isolation windows sorted by lower bound, for "which windows hold this m/z" by binary
 /// search. A window holds `m` when `lower <= m && m < upper`, the test the screen always
-/// applied; a window with a NaN bound holds nothing under that test and is left out.
-struct WindowLookup {
+/// applied; a window with a NaN bound holds nothing under that test and is left out. Every
+/// window holding `m` is found, however they overlap or nest (also `stages::shadow`).
+pub(crate) struct WindowLookup {
     /// `(lower, upper, window_id)`, ascending by `lower`.
     sorted: Vec<(f64, f64, u32)>,
     /// Running maximum of `upper` over `sorted[..=j]`: once it is `<= m`, no earlier window
@@ -213,7 +241,7 @@ struct WindowLookup {
 }
 
 impl WindowLookup {
-    fn new(id: &[u32], lower: &[f64], upper: &[f64]) -> WindowLookup {
+    pub(crate) fn new(id: &[u32], lower: &[f64], upper: &[f64]) -> WindowLookup {
         let mut sorted: Vec<(f64, f64, u32)> = (0..id.len())
             .filter(|&w| !lower[w].is_nan() && !upper[w].is_nan())
             .map(|w| (lower[w], upper[w], id[w]))
@@ -231,7 +259,7 @@ impl WindowLookup {
     }
 
     /// Call `f(window_id)` for every window holding `m`, stopping when `f` returns true.
-    fn containing(&self, m: f64, mut f: impl FnMut(u32) -> bool) {
+    pub(crate) fn containing(&self, m: f64, mut f: impl FnMut(u32) -> bool) {
         let k = self.sorted.partition_point(|w| w.0 <= m);
         for j in (0..k).rev() {
             if self.upper_max[j] <= m {
@@ -315,20 +343,33 @@ pub fn run(p: PrescanParams) -> Result<u64> {
         info!("prescan: anchor_all is set; every candidate is screened on every trimer of its sequence");
     }
 
+    // The bin width divides every retention time. `Config::validate` refuses a value that is
+    // not positive, but this stage is also a library call: a zero puts every spectrum in
+    // one saturated bin and a negative one reverses them, with no error.
+    let bin = p.cfg.rt_bin_s;
+    if !(bin > 0.0 && bin.is_finite()) {
+        anyhow::bail!("prescan.rt_bin_s must be a positive number of seconds, got {bin}");
+    }
+
     // ---- observed tag index, parallel over spectra ----
+    // The peak lists as one buffer each, not one allocation per spectrum.
     let ms2 = TableFile::open(p.ms2)?;
     let wid = ms2.u32("window_id")?;
     let rts = ms2.f64("rt_seconds")?;
-    let mzs = ms2.list_f32("mz")?;
-    let ints = ms2.list_f32("intensity")?;
-    let bin = p.cfg.rt_bin_s;
+    let (mz_off, mz_val) = ms2.list_f32_flat("mz")?;
+    let (int_off, int_val) = ms2.list_f32_flat("intensity")?;
     let top = p.cfg.top_peaks;
     let tol = p.cfg.tol_da;
 
     let per_spectrum: Vec<(Cell, HashSet<Tri>)> = (0..ms2.nrows)
         .into_par_iter()
         .filter_map(|s| {
-            let raw = &mzs[s];
+            // A spectrum without a retention time is in no bin (`NaN as i64` is 0, the
+            // first bin of the run).
+            if !rts[s].is_finite() {
+                return None;
+            }
+            let raw = &mz_val[mz_off[s]..mz_off[s + 1]];
             if raw.len() < 4 {
                 return None;
             }
@@ -336,7 +377,7 @@ pub fn run(p: PrescanParams) -> Result<u64> {
             // m/z, and the intensity cut bounds the O(peaks^2) edge search.
             let mut peaks: Vec<(f64, f32)> = raw
                 .iter()
-                .zip(ints[s].iter())
+                .zip(int_val[int_off[s]..int_off[s + 1]].iter())
                 .map(|(&m, &i)| (m as f64, i))
                 .collect();
             if top > 0 && peaks.len() > top {
@@ -365,6 +406,10 @@ pub fn run(p: PrescanParams) -> Result<u64> {
     for (k, v) in per_spectrum {
         obs.entry(k).or_default().extend(v);
     }
+    // The spectra are read: only the tag index is needed from here on. Dropping the table
+    // handle alone left every peak of the run resident through the library screen.
+    let n_spectra = ms2.nrows;
+    drop((ms2, wid, rts, mz_off, mz_val, int_off, int_val));
     // The full observed RT-bin range, for candidates whose RT window is unbounded (see
     // the screening loop). Empty when no spectrum produced a tag, in which case nothing
     // can survive on any path.
@@ -373,11 +418,10 @@ pub fn run(p: PrescanParams) -> Result<u64> {
     });
     info!(
         cells = obs.len(),
-        spectra = ms2.nrows,
+        spectra = n_spectra,
         elapsed_ms = t0.elapsed().as_millis() as u64,
         "prescan: built observed tag index"
     );
-    drop(ms2);
 
     // ---- isolation windows ----
     let win = TableFile::open(p.isolation_windows)?;
@@ -419,6 +463,8 @@ pub fn run(p: PrescanParams) -> Result<u64> {
     let t1 = Instant::now();
     // Candidates screened over the whole gradient because their RT window is unbounded.
     let unbounded = std::sync::atomic::AtomicU64::new(0);
+    // Candidates kept unscreened because an anchor sits on a terminal position.
+    let terminal = std::sync::atomic::AtomicU64::new(0);
     // Screening is independent per candidate, which is what makes this worth doing in Rust: the
     // equivalent Python loop was single-threaded and ~40% of the per-file wall clock.
     let mut surv: Vec<(u32, &str)> = (0..lib.nrows)
@@ -429,6 +475,12 @@ pub fn run(p: PrescanParams) -> Result<u64> {
             // only and reintroduce the exchangeability bug this stage exists to avoid.
             let pf = strip_decoy_prefix(pform(i));
             let idx = alpha.tokenise(pf)?;
+            // An anchor no tag can reach is not evidence of absence, and target and decoy
+            // must be treated alike: both are kept (`Alphabet::terminal_anchor`).
+            if alpha.terminal_anchor(&idx) {
+                terminal.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some((cid[i], label(i)));
+            }
             let tris = alpha.anchored_tris(&idx);
             if tris.is_empty() {
                 return None;
@@ -481,6 +533,7 @@ pub fn run(p: PrescanParams) -> Result<u64> {
         f64::NAN
     };
     let n_unbounded = unbounded.load(std::sync::atomic::Ordering::Relaxed);
+    let n_terminal = terminal.load(std::sync::atomic::Ordering::Relaxed);
     info!(
         screened = lib.nrows,
         survivors = surv.len(),
@@ -488,6 +541,7 @@ pub fn run(p: PrescanParams) -> Result<u64> {
         decoys = n_d,
         target_decoy_ratio = ratio,
         rt_unbounded = n_unbounded,
+        terminal_anchor_unscreened = n_terminal,
         elapsed_ms = t1.elapsed().as_millis() as u64,
         "prescan: screened candidates"
     );
@@ -545,6 +599,7 @@ pub fn run(p: PrescanParams) -> Result<u64> {
     stats.insert("decoys".into(), json!(n_d));
     stats.insert("target_decoy_ratio".into(), json!(ratio));
     stats.insert("index_cells".into(), json!(obs.len()));
+    stats.insert("terminal_anchor_unscreened".into(), json!(n_terminal));
     ArtifactReport {
         logical_name: artifact::PRESCAN_SURVIVORS.0.to_string(),
         schema_name: artifact::PRESCAN_SURVIVORS.0.to_string(),
@@ -624,9 +679,9 @@ mod tests {
         let a = Alphabet::build(&c).unwrap();
         let idx = a.tokenise("AAGKAA").unwrap();
         let tris = a.anchored_tris(&idx);
-        // Six residues give four trimers, each in both orientations (AAG/GAA are one pair, AGK/KGA,
-        // GKA/AKG, KAA/AAK): 8 entries, 7 distinct because AAG reversed is GAA which also occurs.
-        assert!(!tris.is_empty());
+        // Six residues give three trimers clear of the last residue (AAG, AGK, GKA), each in
+        // both orientations: six entries.
+        assert_eq!(tris.len(), 6);
         for &(x, y, z) in &tris {
             assert!(tris.contains(&(z, y, x)));
         }
@@ -741,15 +796,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
-        let am = residue_mass(b'A').unwrap() as f32;
-        let ladder: Vec<f32> = (0..4).map(|k| 200.0 + k as f32 * am).collect();
+        let ladder_of = |aa: u8| -> Vec<f32> {
+            let m = residue_mass(aa).unwrap() as f32;
+            (0..4).map(|k| 200.0 + k as f32 * m).collect()
+        };
+        // The second spectrum, a G-G-G ladder, has no retention time: it is in no bin, so it
+        // supports no candidate (as bin 0 it would support the unbounded ones).
         write_table(
             &path("ms2.parquet"),
             vec![
-                Col::U32("window_id".into(), vec![0]),
-                Col::F64("rt_seconds".into(), vec![100.0]),
-                Col::ListF32("mz".into(), vec![ladder]),
-                Col::ListF32("intensity".into(), vec![vec![1.0; 4]]),
+                Col::U32("window_id".into(), vec![0, 0]),
+                Col::F64("rt_seconds".into(), vec![100.0, f64::NAN]),
+                Col::ListF32("mz".into(), vec![ladder_of(b'A'), ladder_of(b'G')]),
+                Col::ListF32("intensity".into(), vec![vec![1.0; 4]; 2]),
             ],
         )
         .unwrap();
@@ -798,28 +857,111 @@ mod tests {
             anchor_all: true,
             ..Default::default()
         };
-        let screen = |lib: &str, out: &str| {
+        let screen = |lib: &str, out: &str, cfg: &PrescanConfig| {
             run(PrescanParams {
                 ms2: &path("ms2.parquet"),
                 isolation_windows: &path("windows.parquet"),
                 library_precursors: &path(lib),
                 run_windows: &path("run_windows.parquet"),
                 out: &path(out),
-                cfg: &cfg,
+                cfg,
                 config_hash: "h",
             })
         };
         library("lib.parquet", &["GAAAK", "DECOY_AAAGK", "GAAAK"]);
-        assert_eq!(screen("lib.parquet", "surv.parquet").unwrap(), 2);
+        assert_eq!(screen("lib.parquet", "surv.parquet", &cfg).unwrap(), 2);
         let surv = TableFile::open(&path("surv.parquet")).unwrap();
         assert_eq!(surv.u32("candidate_id").unwrap(), [0, 1]);
 
         library("lib_none.parquet", &["GGGGK", "DECOY_GGGGK"]);
-        let err = screen("lib_none.parquet", "surv_none.parquet")
+        let err = screen("lib_none.parquet", "surv_none.parquet", &cfg)
             .unwrap_err()
             .to_string();
         assert!(err.contains("none survived"), "{err}");
+
+        // An anchor on the first residue has no tag a spectrum could show, and its reverse
+        // decoy carries it one before the last: both are kept unscreened, while an interior
+        // anchor without its tag is still pruned.
+        let anchored = PrescanConfig {
+            anchor_mods: vec!["C:Farnesyl".into()],
+            ..Default::default()
+        };
+        library(
+            "lib_term.parquet",
+            &[
+                "C[Farnesyl]GGGK",
+                "DECOY_GGGC[Farnesyl]K",
+                "GGC[Farnesyl]GGK",
+            ],
+        );
+        assert_eq!(
+            screen("lib_term.parquet", "surv_term.parquet", &anchored).unwrap(),
+            2
+        );
+        let surv = TableFile::open(&path("surv_term.parquet")).unwrap();
+        assert_eq!(surv.u32("candidate_id").unwrap(), [0, 1]);
+        let rep: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(path("surv_term.parquet.report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rep["stats"]["terminal_anchor_unscreened"], 2);
+
+        // A bin width that is not a positive number is refused, not saturated into one bin.
+        for bad in [0.0, -25.0, f64::NAN] {
+            let c = PrescanConfig {
+                rt_bin_s: bad,
+                anchor_all: true,
+                ..Default::default()
+            };
+            let err = screen("lib.parquet", "surv_bad.parquet", &c)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("prescan.rt_bin_s"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Target and reverse decoy (the C-terminal residue kept, the rest reversed) get the same
+    /// treatment wherever the anchor sits: both unscreened on a terminal position, and the
+    /// same set of trimers anywhere else. Neither held before: a target anchored on its first
+    /// residue had one trimer and its decoy two.
+    #[test]
+    fn a_reverse_decoy_is_screened_exactly_as_its_target() {
+        let anchored = Alphabet::build(&cfg()).unwrap();
+        let mut all = cfg();
+        all.anchor_all = true;
+        let all = Alphabet::build(&all).unwrap();
+        let far = anchored.modded[&(b'C', "Farnesyl".to_string())];
+        let plain: Vec<usize> = b"GASPVTND".iter().map(|r| anchored.plain[r]).collect();
+        let l = plain.len();
+        let reverse = |t: &[usize]| -> Vec<usize> {
+            let mut d: Vec<usize> = t[..l - 1].iter().rev().copied().collect();
+            d.push(t[l - 1]);
+            d
+        };
+        for p in 0..l {
+            let mut target = plain.clone();
+            target[p] = far;
+            let decoy = reverse(&target);
+            let terminal = p == 0 || p >= l - 2;
+            assert_eq!(anchored.terminal_anchor(&target), terminal, "p = {p}");
+            assert_eq!(anchored.terminal_anchor(&decoy), terminal, "p = {p}");
+            let (t, d) = (
+                anchored.anchored_tris(&target),
+                anchored.anchored_tris(&decoy),
+            );
+            assert_eq!(t, d, "p = {p}");
+            if !terminal {
+                assert!(!t.is_empty(), "p = {p}");
+            }
+            // Under anchor_all nothing is passed unscreened and the sets are the same too.
+            assert!(!all.terminal_anchor(&target));
+            assert_eq!(all.anchored_tris(&target), all.anchored_tris(&decoy));
+        }
+        // A second anchor does not screen a candidate its terminal anchor exempts.
+        let mut two = plain.clone();
+        (two[0], two[4]) = (far, far);
+        assert!(anchored.terminal_anchor(&two) && anchored.terminal_anchor(&reverse(&two)));
     }
 
     #[test]

@@ -617,10 +617,20 @@ of a fragment of a higher-scoring accepted target of the same run and isolation 
 whose apex is within `shadow_rt_s`; its own base peptide never lends. On diaPASEF a lender
 can be required to share the apex 1/K0 (`shadow_im_tolerance`, docs/35_diapasef.md).
 
-The isolation window is the one the precursor m/z falls in (the last window starting at
-or below it). On a scanning-quadrupole sweep every step is a window of its own, 0.76 m/z
-apart on ZT Scan, so that test pairs only precursors within one step of each other, which
-are also the ones a Q1 test cannot tell apart. **`rescore.shadow_q1`** (automatic for ZT Scan files;
+A precursor's isolation windows are all those whose m/z range holds it (`lower <= m/z <
+upper`), and a lender counts when one window holds both: where windows overlap (the edges of
+adjacent windows, staggered and nested schemes) a precursor in the overlap lends and borrows
+in each, as extract reads its evidence from each. Through 0.16.0 the window was the last one
+starting at or below the m/z alone, which indexed a lender in an overlap in the upper window
+only and found no window for a precursor in the outer part of a nested pair; on disjoint
+windows the two readings are the same. Equal first-pass scores at the edge of the examined
+region go by candidate and peak, and a row whose score, precursor m/z or apex is not a number
+neither lends nor is examined. On diaPASEF the windows are read by m/z alone: slots that share
+an m/z range are one window to this test, and the 1/K0 term above is what separates them.
+
+On a scanning-quadrupole sweep every step is a window of its own, 0.76 m/z apart and 3.8 m/z
+wide on ZT Scan, so that test pairs every two precursors closer than a window, without
+reading where in Q1 the shared signal sits. **`rescore.shadow_q1`** (automatic for ZT Scan files;
 needs `extract.q1_fragments` and `shadow_min_shared > 0`) replaces it on the runs whose
 `psms_extracted` carries the per-fragment Q1 decisions (docs/09_extract.md, section 12):
 
@@ -647,7 +657,9 @@ Measured on one ZT Scan run (docs/09_extract.md, section 12): the Q1 term demote
 times as many first-pass rows as the window test (14,880 targets and 14,168 decoys against
 2,644 and 2,448), label for label, without a count change beyond the seed spread, and with
 fewer entrapment precursors at 1% (339 against 357, mean of four seeds), so the reported 1%
-moves closer to the measured FDP. Benchmark-gated; off by default.
+moves closer to the measured FDP. Benchmark-gated; off by default. (The window test of that
+comparison is that of 0.16.0 and earlier, which paired precursors within one step; the window
+test that reads every overlapping window has not been measured on a sweep.)
 The library fragments are read in the library's order, the order of the decision lists; the
 window test's count does not depend on it. Deterministic: rows are examined independently
 and the pools are sorted.

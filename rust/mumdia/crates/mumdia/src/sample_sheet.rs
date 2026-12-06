@@ -5,13 +5,16 @@
 //! passes the rules of `--run-names`; `condition` (optional) is the run's condition, which
 //! `quant.normalisation_scope = condition` normalises within. Header names are compared
 //! without regard to case; blank lines and lines that start with `#` are skipped, a UTF-8
-//! byte-order mark and Windows line ends are accepted, and a column the sheet does not know
-//! is ignored with a warning.
+//! byte-order mark and every line end (`\n`, `\r\n`, a lone `\r`) are accepted, and a column
+//! the sheet does not know is ignored with a warning.
 //!
 //! Without `--mzml` the sheet is the input list, in its row order. With `--mzml` each input
 //! is matched to the row whose `file` is the same path or, failing that, has the same file
-//! name (without regard to case); the sheet then supplies names and conditions only. An
-//! explicit `--run-names` or `--condition` wins over the sheet's column.
+//! name (without regard to case); the sheet then supplies names and conditions only, and a
+//! row labels one input: two inputs that match the same row are refused. Two paths are the
+//! same without regard to `/` against `\`, to a trailing separator (a Bruker `A01.d/`) and,
+//! on Windows, to case. An explicit `--run-names` or `--condition` wins over the sheet's
+//! column.
 
 use std::path::Path;
 
@@ -33,10 +36,13 @@ pub struct SheetRow {
 /// against, `origin` names the sheet in errors.
 pub fn parse(text: &str, dir: &Path, origin: &str) -> Result<Vec<SheetRow>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // Every line end is one: a sheet saved with lone carriage returns was a single line,
+    // its whole content the header.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines = text
         .split('\n')
         .enumerate()
-        .map(|(i, l)| (i + 1, l.strip_suffix('\r').unwrap_or(l)))
+        .map(|(i, l)| (i + 1, l))
         .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
     let Some((_, header)) = lines.next() else {
         anyhow::bail!(
@@ -172,6 +178,14 @@ pub fn resolve(
             };
             match hits.as_slice() {
                 [] => out.push(None),
+                // A row is one run. Two inputs of one file name in two folders both
+                // matched the row of that name, and silently took its name and condition.
+                [i] if used[*i] => anyhow::bail!(
+                    "--sample-sheet: --mzml {m:?} matches the row {:?}, which an earlier \
+                     input already matched; give the rows' paths so that each input matches \
+                     a row of its own",
+                    rows[*i].given
+                ),
                 [i] => {
                     used[*i] = true;
                     out.push(Some(&rows[*i]));
@@ -244,12 +258,31 @@ pub fn resolve(
     })
 }
 
+/// The last component of `p`, whatever separators end it: `A01.d` of `runs/A01.d/` (a
+/// Bruker run is a directory, and is often given with the separator), where the text after
+/// the last separator alone is empty and matched every other input given that way.
 fn file_name(p: &str) -> &str {
+    let p = p.trim_end_matches(['/', '\\']);
     p.rsplit(['/', '\\']).next().unwrap_or(p)
 }
 
+/// Whether two paths, as written, name the same file: `/` and `\` are one separator, a
+/// trailing separator does not count, and on Windows neither does case, as its file systems
+/// read them.
 fn same_path(a: &str, b: &str) -> bool {
-    let norm = |s: &str| s.replace('\\', "/");
+    let norm = |s: &str| {
+        let s = s.replace('\\', "/");
+        let s = match s.trim_end_matches('/') {
+            // A root is its separator.
+            "" if !s.is_empty() => "/".to_string(),
+            t => t.to_string(),
+        };
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    };
     norm(a) == norm(b)
 }
 
@@ -341,5 +374,67 @@ mod tests {
         assert!(resolve(&s(&["/z/A01.mzML"]), &[], &[], Some(&two)).is_err());
         let r = resolve(&s(&["y/A01.mzML"]), &[], &[], Some(&two)).unwrap();
         assert_eq!(r.mzml, s(&["y/A01.mzML"]));
+    }
+
+    /// A row labels one input: two inputs of one file name in two folders do not both take
+    /// the name and condition of the one row of that name.
+    #[test]
+    fn two_inputs_do_not_share_a_row() {
+        let rows = parse(
+            "file\tcondition\nA01.mzML\tA\nB01.mzML\tB\n",
+            Path::new(""),
+            "s",
+        )
+        .unwrap();
+        let e = resolve(&s(&["d1/A01.mzML", "d2/A01.mzML"]), &[], &[], Some(&rows))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("already matched"), "{e}");
+        // The same input twice by path is refused the same way.
+        assert!(resolve(&s(&["A01.mzML", "A01.mzML"]), &[], &[], Some(&rows)).is_err());
+        let r = resolve(&s(&["d1/A01.mzML", "d2/B01.mzML"]), &[], &[], Some(&rows)).unwrap();
+        assert_eq!(r.conditions, Some(s(&["A", "B"])));
+    }
+
+    /// A Bruker run is a directory and is often written with its separator: it has a file
+    /// name, and matches its row; paths differ in case only where the file system does.
+    #[test]
+    fn a_trailing_separator_and_windows_case_do_not_make_another_path() {
+        assert_eq!(file_name("runs/A01.d/"), "A01.d");
+        assert_eq!(file_name("runs\\A01.d\\"), "A01.d");
+        assert_eq!(file_name("A01.mzML"), "A01.mzML");
+        assert!(same_path("runs/A01.d/", "runs\\A01.d"));
+        assert!(same_path("/", "/") && !same_path("/", "/a"));
+        assert!(!same_path("runs/A01.d", "runs/A02.d"));
+        assert_eq!(
+            same_path("C:/Runs/A01.mzML", "c:/runs/a01.MZML"),
+            cfg!(windows)
+        );
+        // Two directory inputs given with their separator match their own rows.
+        let rows = parse("file\tcondition\nA01.d\tA\nB01.d\tB\n", Path::new(""), "s").unwrap();
+        let r = resolve(&s(&["/x/B01.d/", "/x/A01.d/"]), &[], &[], Some(&rows)).unwrap();
+        assert_eq!(r.conditions, Some(s(&["B", "A"])));
+        // One file listed twice, the second time with the separator, is still one file.
+        let e = parse("file\nA01.d\nA01.d/\n", Path::new(""), "s").unwrap_err();
+        assert!(e.to_string().contains("listed twice"), "{e}");
+    }
+
+    /// A sheet whose lines end in a lone carriage return has as many rows as it has lines.
+    #[test]
+    fn lone_carriage_returns_end_lines() {
+        let rows = parse(
+            "file\tcondition\rA01.mzML\tA\r# note\rB01.mzML\tB\r",
+            Path::new(""),
+            "s",
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[1].given.as_str(), rows[1].condition.as_deref()),
+            ("B01.mzML", Some("B"))
+        );
+        // The line number of an error is the line an editor shows, whatever ends the lines.
+        let e = parse("file\r\nA01.mzML\r\rB01.mzML\tx\ty\n", Path::new(""), "s").unwrap_err();
+        assert!(e.to_string().contains("line 4"), "{e}");
     }
 }

@@ -56,6 +56,8 @@ pub struct NormaliseParams<'a> {
 /// What [`run`] wrote: each run's normalised table, then the shifts table.
 pub struct NormaliseWritten {
     pub tables: Vec<Written>,
+    /// The schema of each run's table (`artifact::peptide_quant_normalised`).
+    pub schemas: Vec<(&'static str, u32)>,
     pub shifts: Written,
     pub n_shift_rows: u64,
 }
@@ -71,6 +73,11 @@ struct QuantTable {
     status: Vec<String>,
     n_fragments: Vec<i32>,
     apex_rt: Vec<Option<f64>>,
+    /// The table's other key columns, each when it has it: copied to the normalised table
+    /// (`peptide_quant_normalised` v2).
+    base: Option<Vec<u32>>,
+    first_pass: Option<Vec<bool>>,
+    q1_quant: Option<Vec<String>>,
 }
 
 fn read_quant(path: &str) -> Result<QuantTable> {
@@ -85,8 +92,29 @@ fn read_quant(path: &str) -> Result<QuantTable> {
     } else {
         None
     };
+    // Present means readable: a key column of another type is an error, not a column the
+    // normalised table silently goes without.
+    let base = if t.has_column("base_peptide_id") {
+        Some(t.u32("base_peptide_id")?)
+    } else {
+        None
+    };
+    let first_pass_col = crate::stages::quant::FIRST_PASS_ID;
+    let first_pass = if t.has_column(first_pass_col) {
+        Some(t.bool(first_pass_col)?)
+    } else {
+        None
+    };
+    let q1_quant = if t.has_column("q1_quant") {
+        Some(t.str("q1_quant")?)
+    } else {
+        None
+    };
     Ok(QuantTable {
         cid,
+        base,
+        first_pass,
+        q1_quant,
         pform: t.str("peptidoform")?,
         charge: t.i32("charge")?,
         protein_group: t.str("protein_group")?,
@@ -106,7 +134,10 @@ fn positive(q: Option<f64>) -> Option<f64> {
 /// The normalised table of a run is row-aligned with its `peptide_quant`: the key columns,
 /// `quant_status`, `n_fragments_used` and `integration_apex_rt` copied, the raw `quantity`,
 /// `quantity_normalised = quantity / 2^normalisation_log2_shift` and the shift at the row's
-/// apex. A row without a positive finite quantity keeps its value in both columns.
+/// apex. A row without a positive finite quantity keeps its value in both columns. The
+/// source's `candidate_id`, `base_peptide_id`, `first_pass_id` and `q1_quant` follow, each
+/// when the source has it (`peptide_quant_normalised` v2), so a row is joined back to its
+/// candidate by key and not by its position.
 pub fn run(p: NormaliseParams) -> Result<NormaliseWritten> {
     let t0 = Instant::now();
     if p.inputs.len() != p.outputs.len() {
@@ -190,6 +221,14 @@ pub fn run(p: NormaliseParams) -> Result<NormaliseWritten> {
             "quant-normalise: stable set"
         );
     }
+    if fit.kept_earlier_curves {
+        warn!(
+            min_ions = quant_stable::MIN_IONS,
+            "quant-normalise: a pass found too few stable ions to fit a run; the shifts of \
+             the pass before it are kept (the first pass fits on every ion, without a stable \
+             set)"
+        );
+    }
     write_outputs(&p, &tables, &fit, n_ions, t0)
 }
 
@@ -206,6 +245,7 @@ fn write_outputs(
     // Fit ions of the last pass that estimated the shift; 0 when the run is not shifted.
     let n_estimation = |c: &quant_stable::Curve| if c.fitted { c.n_fit } else { 0 };
     let mut written: Vec<Written> = Vec::with_capacity(n);
+    let mut schemas: Vec<(&'static str, u32)> = Vec::with_capacity(n);
     for (r, t) in tables.iter().enumerate() {
         let c = &fit.curves[r];
         let shift: Vec<f64> = t.apex_rt.iter().map(|&rt| c.at(rt)).collect();
@@ -219,29 +259,45 @@ fn write_outputs(
             })
             .collect();
         let out = &p.outputs[r];
-        let w = write_table_hashed(
-            out,
-            vec![
-                Col::Str("peptidoform".into(), t.pform.clone()),
-                Col::I32("charge".into(), t.charge.clone()),
-                Col::Str("protein_group".into(), t.protein_group.clone()),
-                Col::OptF64("quantity".into(), t.quantity.clone()),
-                Col::OptF64("quantity_normalised".into(), normalised),
-                Col::F64("normalisation_log2_shift".into(), shift),
-                Col::Str("quant_status".into(), t.status.clone()),
-                Col::I32("n_fragments_used".into(), t.n_fragments.clone()),
-                Col::OptF64("integration_apex_rt".into(), t.apex_rt.clone()),
-            ],
-        )?;
+        let mut cols = vec![
+            Col::Str("peptidoform".into(), t.pform.clone()),
+            Col::I32("charge".into(), t.charge.clone()),
+            Col::Str("protein_group".into(), t.protein_group.clone()),
+            Col::OptF64("quantity".into(), t.quantity.clone()),
+            Col::OptF64("quantity_normalised".into(), normalised),
+            Col::F64("normalisation_log2_shift".into(), shift),
+            Col::Str("quant_status".into(), t.status.clone()),
+            Col::I32("n_fragments_used".into(), t.n_fragments.clone()),
+            Col::OptF64("integration_apex_rt".into(), t.apex_rt.clone()),
+        ];
+        // The source's keys, appended last so every column of v1 keeps its position.
+        let v1_columns = cols.len();
+        if let Some(v) = &t.cid {
+            cols.push(Col::U32("candidate_id".into(), v.clone()));
+        }
+        if let Some(v) = &t.base {
+            cols.push(Col::U32("base_peptide_id".into(), v.clone()));
+        }
+        if let Some(v) = &t.first_pass {
+            cols.push(Col::Bool(
+                crate::stages::quant::FIRST_PASS_ID.into(),
+                v.clone(),
+            ));
+        }
+        if let Some(v) = &t.q1_quant {
+            cols.push(Col::Str("q1_quant".into(), v.clone()));
+        }
+        let schema = artifact::peptide_quant_normalised(cols.len() > v1_columns);
+        let w = write_table_hashed(out, cols)?;
         let mut stats = BTreeMap::new();
         stats.insert("global_log2_shift".to_string(), json!(c.global));
         stats.insert("n_rt_bins".to_string(), json!(c.knot_rt.len()));
         stats.insert("n_ions".to_string(), json!(c.n_fit));
         stats.insert("n_estimation".to_string(), json!(n_estimation(c)));
         let report = ArtifactReport {
-            logical_name: artifact::PEPTIDE_QUANT_NORMALISED.0.to_string(),
-            schema_name: artifact::PEPTIDE_QUANT_NORMALISED.0.to_string(),
-            schema_version: artifact::PEPTIDE_QUANT_NORMALISED.1,
+            logical_name: schema.0.to_string(),
+            schema_name: schema.0.to_string(),
+            schema_version: schema.1,
             stage: "quant-normalise".to_string(),
             rows: w.rows,
             content_hash: w.content_hash.clone(),
@@ -268,6 +324,7 @@ fn write_outputs(
             "quant-normalise: run shift"
         );
         written.push(w);
+        schemas.push(schema);
     }
     // The shifts: per run, one row for the global shift (bin -1, no retention time), then
     // one per retention-time bin.
@@ -332,6 +389,10 @@ fn write_outputs(
             }))
             .collect::<Vec<_>>()),
     );
+    // Only when it happened, so every other report keeps its bytes.
+    if fit.kept_earlier_curves {
+        stats.insert("stable_set_kept_earlier_curves".to_string(), json!(true));
+    }
     let report = ArtifactReport {
         logical_name: artifact::QUANT_NORMALISATION.0.to_string(),
         schema_name: artifact::QUANT_NORMALISATION.0.to_string(),
@@ -357,6 +418,7 @@ fn write_outputs(
     let n_shift_rows = sw.rows;
     Ok(NormaliseWritten {
         tables: written,
+        schemas,
         shifts: sw,
         n_shift_rows,
     })
@@ -791,5 +853,102 @@ mod tests {
             config_hash: "test",
         })
         .is_err());
+    }
+
+    /// The normalised table keeps the keys of the `peptide_quant` it normalises, appended
+    /// after the columns of v1 and row for row, and is then v2; a source without them is
+    /// written as v1, with the columns it always had.
+    #[test]
+    fn the_normalised_table_keeps_the_keys_of_its_source() {
+        let v1 = [
+            "peptidoform",
+            "charge",
+            "protein_group",
+            "quantity",
+            "quantity_normalised",
+            "normalisation_log2_shift",
+            "quant_status",
+            "n_fragments_used",
+            "integration_apex_rt",
+        ];
+        let keys = [
+            "candidate_id",
+            "base_peptide_id",
+            "first_pass_id",
+            "q1_quant",
+        ];
+        // Candidate ids out of row order, two rows of one base peptide.
+        let (cid, base) = (vec![9u32, 4, 7], vec![3u32, 1, 3]);
+        let first = vec![true, false, true];
+        let q1: Vec<String> = ["belonging", "fallback", "no_traces"]
+            .map(String::from)
+            .to_vec();
+        let write = |path: &str, with_keys: bool| {
+            let mut cols = Vec::new();
+            if with_keys {
+                cols.push(Col::U32("candidate_id".into(), cid.clone()));
+                cols.push(Col::U32("base_peptide_id".into(), base.clone()));
+            }
+            cols.extend([
+                Col::Str(
+                    "peptidoform".into(),
+                    ["AAK", "CCK", "DDK"].map(String::from).to_vec(),
+                ),
+                Col::I32("charge".into(), vec![2, 2, 3]),
+                Col::Str("protein_group".into(), vec!["PG".into(); 3]),
+                Col::OptF64("quantity".into(), vec![Some(10.0), None, Some(30.0)]),
+                Col::Str("quant_status".into(), vec!["ok".into(); 3]),
+                Col::I32("n_fragments_used".into(), vec![3; 3]),
+                Col::OptF64("integration_apex_rt".into(), vec![Some(1.0); 3]),
+            ]);
+            if with_keys {
+                cols.push(Col::Bool(
+                    crate::stages::quant::FIRST_PASS_ID.into(),
+                    first.clone(),
+                ));
+                cols.push(Col::Str("q1_quant".into(), q1.clone()));
+            }
+            mumdia_io::table::write_table(path, cols).unwrap();
+        };
+        let cfg = QuantConfig::default();
+        for with_keys in [true, false] {
+            let tag = if with_keys { "keys" } else { "bare" };
+            let inputs: Vec<String> = (0..2)
+                .map(|r| test_path(&format!("{tag}_pq{r}.parquet")))
+                .collect();
+            let outputs: Vec<String> = (0..2)
+                .map(|r| test_path(&format!("{tag}_pqn{r}.parquet")))
+                .collect();
+            for path in &inputs {
+                write(path, with_keys);
+            }
+            let w = run(NormaliseParams {
+                inputs: &inputs,
+                outputs: &outputs,
+                shifts_out: &test_path(&format!("{tag}_shifts.parquet")),
+                cfg: &cfg,
+                config_hash: "test",
+            })
+            .unwrap();
+            let version = if with_keys { 2 } else { 1 };
+            assert_eq!(w.schemas, vec![("peptide_quant_normalised", version); 2]);
+            let t = TableFile::open(&outputs[1]).unwrap();
+            let want: Vec<&str> = if with_keys {
+                v1.iter().chain(&keys).copied().collect()
+            } else {
+                v1.to_vec()
+            };
+            assert_eq!(t.column_names(), want);
+            let rep: serde_json::Value =
+                mumdia_io::json::read_json(&format!("{}.report.json", outputs[1])).unwrap();
+            assert_eq!(rep["schema_version"], version);
+            assert_eq!(t.str("peptidoform").unwrap(), ["AAK", "CCK", "DDK"]);
+            if with_keys {
+                assert_eq!(t.u32("candidate_id").unwrap(), cid);
+                assert_eq!(t.u32("base_peptide_id").unwrap(), base);
+                assert_eq!(t.bool(crate::stages::quant::FIRST_PASS_ID).unwrap(), first);
+                assert_eq!(t.str("q1_quant").unwrap(), q1);
+            }
+        }
     }
 }

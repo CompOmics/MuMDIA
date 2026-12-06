@@ -35,6 +35,11 @@ pub enum RejectionReason {
     // --- competition (Stage G) ---
     OutcompetedByTarget,
     OutcompetedByDecoy,
+    // --- rescore, before the classifier ---
+    /// Competed, and removed by the rescore prefilter (`rescore.prefilter_keep_decoys`)
+    /// before the classifier: it is no row of the scored table and has no q-value, so it
+    /// did not fail an FDR gate.
+    PrefilteredBeforeRescore,
     // --- FDR + reporting (Stage H) ---
     FailedPrecursorFdr,
     FailedPeptideFdr,
@@ -58,6 +63,7 @@ impl RejectionReason {
             PeakNotSelected => "PEAK_NOT_SELECTED",
             OutcompetedByTarget => "OUTCOMPETED_BY_TARGET",
             OutcompetedByDecoy => "OUTCOMPETED_BY_DECOY",
+            PrefilteredBeforeRescore => "PREFILTERED_BEFORE_RESCORE",
             FailedPrecursorFdr => "FAILED_PRECURSOR_FDR",
             FailedPeptideFdr => "FAILED_PEPTIDE_FDR",
             RemovedDuringReporting => "REMOVED_DURING_REPORTING",
@@ -75,6 +81,11 @@ mod tests {
         assert_eq!(DidNotSurviveExtraction.code(), "DID_NOT_SURVIVE_EXTRACTION");
         assert_eq!(PeakNotSelected.code(), "PEAK_NOT_SELECTED");
         assert_eq!(OutcompetedByDecoy.code(), "OUTCOMPETED_BY_DECOY");
+        assert_eq!(
+            PrefilteredBeforeRescore.code(),
+            "PREFILTERED_BEFORE_RESCORE"
+        );
+        assert_eq!(FailedPrecursorFdr.code(), "FAILED_PRECURSOR_FDR");
         assert_eq!(Reported.code(), "REPORTED");
     }
 }

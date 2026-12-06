@@ -252,6 +252,32 @@ fn qcell(q: f64) -> String {
     }
 }
 
+/// One quantity per key of a quant table's rows: a key on one row keeps the value as read,
+/// and of several rows of one key the largest positive finite quantity is kept (the last
+/// row's value when none has one). Collected into a map directly, the last row won: a
+/// trailing row without a quantity replaced a quantity by NaN, where the cross-run
+/// normalisation and `quant-lfq` keep the largest of the same rows.
+fn largest_quantities<K: std::hash::Hash + Eq>(
+    rows: impl Iterator<Item = (K, f64)>,
+) -> HashMap<K, f64> {
+    let valid = |q: f64| q.is_finite() && q > 0.0;
+    let mut out: HashMap<K, f64> = HashMap::new();
+    for (k, q) in rows {
+        match out.entry(k) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(q);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let old = *e.get();
+                if (valid(q) && (!valid(old) || q > old)) || (!valid(q) && !valid(old)) {
+                    e.insert(q);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The match-between-runs flag of every row, or `None` when the table has never been
 /// through `mumdia mbr`.
 ///
@@ -421,9 +447,7 @@ pub fn run(p: ReportParams, loc: Option<&Localisation>) -> Result<ReportCounts> 
             let qp = q.str("peptidoform")?;
             let qc = q.i32("charge")?;
             let qq = q.f64("quantity")?;
-            (0..q.nrows)
-                .map(|i| ((qp[i].clone(), qc[i]), qq[i]))
-                .collect()
+            largest_quantities((0..q.nrows).map(|i| ((qp[i].clone(), qc[i]), qq[i])))
         }
         None => HashMap::new(),
     };
@@ -432,7 +456,7 @@ pub fn run(p: ReportParams, loc: Option<&Localisation>) -> Result<ReportCounts> 
             let q = TableFile::open(path)?;
             let qg = q.str("protein_group")?;
             let qq = q.f64("quantity")?;
-            (0..q.nrows).map(|i| (qg[i].clone(), qq[i])).collect()
+            largest_quantities((0..q.nrows).map(|i| (qg[i].clone(), qq[i])))
         }
         None => HashMap::new(),
     };
@@ -751,11 +775,9 @@ pub fn run_experiment(
         let qp = q.str("peptidoform")?;
         let qc = q.i32("charge")?;
         let qq = q.f64("quantity")?;
-        pep_quant.push(
-            (0..q.nrows)
-                .map(|i| ((qp[i].clone(), qc[i]), qq[i]))
-                .collect(),
-        );
+        pep_quant.push(largest_quantities(
+            (0..q.nrows).map(|i| ((qp[i].clone(), qc[i]), qq[i])),
+        ));
         if all_flagged {
             let qf = q.bool(first_pass_col).with_context(|| {
                 format!(
@@ -1541,6 +1563,39 @@ impl Localisation<'_> {
 mod tests {
     use super::*;
     use mumdia_io::table::{write_table, Col};
+
+    /// Of several quant rows of one key the largest quantity is reported, wherever the row
+    /// without one sits: read into a map row by row, the last row won, and a trailing null
+    /// reported no quantity for a precursor that had one.
+    #[test]
+    fn duplicate_quant_rows_keep_their_largest_quantity() {
+        let fold = |rows: &[(&str, f64)]| {
+            largest_quantities(rows.iter().map(|&(k, q)| (k.to_string(), q)))
+        };
+        let m = fold(&[
+            ("a", 5000.0),
+            ("a", f64::NAN),
+            ("b", f64::NAN),
+            ("b", 20.0),
+            ("b", 70.0),
+            ("b", 30.0),
+            ("c", 0.0),
+            ("d", f64::NAN),
+            ("e", f64::NAN),
+            ("e", 0.0),
+            ("f", 8.0),
+            ("f", f64::INFINITY),
+        ]);
+        assert_eq!(m["a"], 5000.0);
+        assert_eq!(m["b"], 70.0);
+        // A key on one row keeps the value as read, whatever it is.
+        assert_eq!(m["c"], 0.0);
+        assert!(m["d"].is_nan());
+        // No row with a quantity: the last one, as before.
+        assert_eq!(m["e"], 0.0);
+        assert_eq!(m["f"], 8.0);
+        assert_eq!(m.len(), 6);
+    }
 
     // The one-pass report as it was before the two-pass read (Q3 of the 2026-09-25
     // performance survey), kept verbatim so the tests can compare the TSV bytes.

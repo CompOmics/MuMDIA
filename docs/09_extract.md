@@ -1612,7 +1612,9 @@ fragment over the whole patch, these are model-free statistics of one window.
 own, before any candidate is considered: within one cycle, a peak of step `s` and a peak of step
 `s + 1` are linked when each is the other's nearest within the fragment tolerance (mutual
 nearest neighbours, so a trace never branches), a chain is split after each local minimum
-below half the smaller of the maxima either side (`q1dec::VALLEY`), and every peak of a segment
+below half the smaller of the maxima either side (`q1dec::VALLEY`: the maximum since the last
+split, and the next local maximum, so a dip on the flank of a peak that precedes a taller one
+is not a valley), and every peak of a segment
 gets the segment's intensity-weighted mean step target; a peak linked to nothing is at its own
 step. `Q1Dec::build` does that for the whole run in parallel over cycles at the stage's load
 (about 6 s and one signed byte a peak, 3.3 GB for the 3.34 billion peaks of a K562 run, held
