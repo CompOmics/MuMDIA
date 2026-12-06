@@ -48,13 +48,15 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 
 # The elevated launch of Microsoft's Visual C++ runtime installer (`vcruntime::win`):
 # `ShellExecuteExW` with the `runas` verb, then a wait for its exit code (its
-# `SHELLEXECUTEINFOW` needs `Win32_System_Registry`). Already in the lockfile through
-# Tauri, so this adds features, not a crate.
+# `SHELLEXECUTEINFOW` needs `Win32_System_Registry`), and `GetSystemDirectoryW`
+# (`Win32_System_SystemInformation`), so that System32 is never taken from a variable.
+# Already in the lockfile through Tauri, so this adds features, not a crate.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_System_Com",
   "Win32_System_Registry",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
