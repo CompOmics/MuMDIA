@@ -456,7 +456,8 @@ fine-tuning also is not guaranteed deterministic.
 - Every TIMS key is off by default: `convert.tdf_ms1_denoise` (the native MS1 noise filter; on
   from 0.7.0 to 0.15.1), `convert.tdf_mz_valley`/`tdf_im_valley`, `predict_frag.im_predictor`,
   `search_seed.count_fragments_once`, `frag_tol_mad_k`, `extract.im_gate`,
-  `extract.gate_support_peaks`, `features.im_features`, `retrace.*`,
+  `extract.im_subbands`, `extract.ms1_im_gate`, `extract.gate_support_peaks`,
+  `features.im_features`, `retrace.*` (including `retrace.repick_refine`),
   `rt_im_train.anchor_x_filter`, `rescore.shadow_im_tolerance` and the cross-run quant
   selectors. Promote one only in its own change, with entrapment and a second acquisition
   (docs/35 section 14).
@@ -970,6 +971,8 @@ tighter bulk), and the 250 pg diaPASEF set is 0.476 -> 0.499 species-weighted ag
 recipe. `{"window_centre": "apex", "fragment_selection": "observed_area", "baseline_subtract":
 false, "normalisation": "off"}` restores the previous quantification and config hash byte for
 byte; an explicitly chosen non-pattern rule keeps the apex window by itself.
+`quant.pattern_robust` (off by default, benchmark-gated) enables the leave-one-out,
+redescending-weight variant of `pattern_fit` run to convergence (`stages::quant_pattern`).
 
 Use Parquet quantities for analysis; TSV values are rounded for presentation.
 Cross-run consensus ions, interference-aware ion selection, minimum clean-ion
@@ -1034,7 +1037,10 @@ Measured on one acquisition with entrapment (ZenoTOF 8600 K562, docs/37 section 
 combined entrapment FDP of 1.22% on the entrapment library, measured FDP at a reported 1% of
 1.15-1.18%; the imported-library recipe resolved on those runs writes the recipe's tables byte
 for byte. This default did NOT pass the gate this file sets for one: a second acquisition and
-known ratios are still owed (docs/37 section 14). Do not extend it to other scanning-quadrupole
+known ratios are still owed (docs/37 section 14). Note that `q1dec::learn_tolerance` is now
+strictly decoy-free (`robust_sd`; decoy shares remain in `cal.json` as diagnostics only), so
+the K562 counts and entrapment FDP quoted above predate that change and must be re-run before
+promotion. Do not extend it to other scanning-quadrupole
 methods, or promote the opt-in sweep keys, without them. The engine does not change a FASTA
 library's search space for ZT Scan input; it warns with the library settings of docs/37
 section 11.
@@ -1133,7 +1139,11 @@ Do not enable these by default from a single AIF count:
   candidate's bins of a cycle into one point, lost 12-14% and should stay off; the
   counts of Q1-consistent peaks lose identifications at every tolerance; no second ZT
   Scan acquisition has been converted with its isolation targets (docs/09_extract.md,
-  section 10; docs/37 sections 10 and 14).
+  section 10; docs/37 sections 10 and 14);
+- experimental 2D diaPASEF peak-proposal and robust quantification keys (`extract.im_subbands`,
+  `extract.ms1_im_gate`, `retrace.repick_refine` — `docs/35_diapasef.md` section 14 — and
+  `quant.pattern_robust` — `docs/12_quant_lfq_align_mbr_report_audit.md`), all off by default
+  until verified with entrapment and known-ratio gates.
 
 `compete.group_by = peptidoform_charge` is the default (2026-09-06) and is
 required, not optional, for a PTM or modification search. Under `base_peptide`
