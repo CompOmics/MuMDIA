@@ -1922,9 +1922,9 @@ pub struct RtImTrainConfig {
     /// see the same filtered anchors. A few anchors with an absurd predicted iRT stretch the
     /// LOESS grid over the whole x range, so the gradient falls into one or two grid cells;
     /// `loess_robust_iters` reweights residuals and does not stop that. `cal.json` records
-    /// `n_rt_outliers_removed` when anchors were removed. Default false: every anchor is
-    /// fitted, as before. Omitted from the canonical configuration at its default.
-    #[serde(skip_serializing_if = "is_false")]
+    /// `n_rt_outliers_removed` when anchors were removed. Default true (since 0.17.0); set
+    /// false to fit every anchor. Omitted from the canonical configuration at its default.
+    #[serde(skip_serializing_if = "is_true")]
     pub anchor_x_filter: bool,
     /// Correct each candidate's calibrated RT for the composition-dependent residual that
     /// the predicted RT leaves (a per-run Huber regression of the anchors' residuals on
@@ -2446,7 +2446,7 @@ impl Default for RtImTrainConfig {
             anchor_q_ladder: vec![0.02, 0.05],
             loess_span: 0.3,
             loess_robust_iters: 0,
-            anchor_x_filter: false,
+            anchor_x_filter: true,
             composition_correction: true,
             fallback_rt_window_s: 120.0,
             fallback_windows: FallbackWindows::Auto,
@@ -4605,10 +4605,11 @@ pub struct RescoreConfig {
     /// mobility do not share fragment peaks, so a shared fragment m/z is not borrowed
     /// evidence there. The apex 1/K0 is joined from each run's `psms_extracted` on
     /// `(candidate_id, selected_peak_rank)`; a row without one (3D data, or a lender or
-    /// candidate whose apex 1/K0 is null) keeps the m/z-and-RT test alone. Default 0: off,
-    /// bit-identical to before the key existed. Benchmark-gated (docs/35_diapasef.md).
-    /// Omitted from the canonical configuration at its default.
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    /// candidate whose apex 1/K0 is null) keeps the m/z-and-RT test alone. Default 0.03
+    /// (since 0.17.0, twice the retrace band half-width; 0 turns the 1/K0 term off). Paired
+    /// single-key 3-seed arm T6 is pending (docs/35_diapasef.md). Omitted from the canonical
+    /// configuration at its default.
+    #[serde(skip_serializing_if = "is_default_shadow_im_tolerance")]
     pub shadow_im_tolerance: f64,
     /// The Q1 term of the shadow test on scanning-quadrupole spectra (`extract.q1_fragments`,
     /// which it needs, with `shadow_min_shared > 0`). A lender is co-isolated when the two
@@ -4661,6 +4662,10 @@ pub enum NegSelect {
     /// boundary is informed by the hard cases without losing the shape of the bulk.
     Hybrid,
 }
+fn is_default_shadow_im_tolerance(v: &f64) -> bool {
+    *v == RescoreConfig::default().shadow_im_tolerance
+}
+
 impl Default for RescoreConfig {
     fn default() -> Self {
         Self {
@@ -4669,7 +4674,7 @@ impl Default for RescoreConfig {
             shadow_ppm: 10.0,
             shadow_rt_s: 3.0,
             shadow_region: 8,
-            shadow_im_tolerance: 0.0,
+            shadow_im_tolerance: 0.03,
             shadow_q1: ZtSwitch::Auto,
             classifier: t(),
             folds: 3,

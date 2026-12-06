@@ -1561,9 +1561,9 @@
       "rust_type": "bool",
       "kind": "bool",
       "optional": false,
-      "default": false,
-      "default_text": "false",
-      "help": "Drop the anchors whose predicted iRT lies outside `[Q1 - 3 IQR, Q3 + 3 IQR]` of the anchors' predicted iRT before anything is fitted to them: the linear and LOESS fits, the window sizing (in-sample, held-out and local) and the composition correction all see the same filtered anchors. A few anchors with an absurd predicted iRT stretch the LOESS grid over the whole x range, so the gradient falls into one or two grid cells; `loess_robust_iters` reweights residuals and does not stop that. `cal.json` records `n_rt_outliers_removed` when anchors were removed. Default false: every anchor is fitted, as before. Omitted from the canonical configuration at its default.",
+      "default": true,
+      "default_text": "true",
+      "help": "Drop the anchors whose predicted iRT lies outside `[Q1 - 3 IQR, Q3 + 3 IQR]` of the anchors' predicted iRT before anything is fitted to them: the linear and LOESS fits, the window sizing (in-sample, held-out and local) and the composition correction all see the same filtered anchors. A few anchors with an absurd predicted iRT stretch the LOESS grid over the whole x range, so the gradient falls into one or two grid cells; `loess_robust_iters` reweights residuals and does not stop that. `cal.json` records `n_rt_outliers_removed` when anchors were removed. Default true (since 0.17.0); set false to fit every anchor. Omitted from the canonical configuration at its default.",
       "gates": [],
       "source_struct": "RtImTrainConfig"
     },
@@ -3523,12 +3523,10 @@
       "rust_type": "f64",
       "kind": "float",
       "optional": false,
-      "default": 0.0,
-      "default_text": "0.0",
-      "help": "The 1/K0 term of the shadow test on a run whose spectra carry ion mobility: a lender counts only when its apex 1/K0 is within this distance (V s cm^-2) of the candidate's own. Two precursors co-isolated in one diaPASEF slot but separated in mobility do not share fragment peaks, so a shared fragment m/z is not borrowed evidence there. The apex 1/K0 is joined from each run's `psms_extracted` on `(candidate_id, selected_peak_rank)`; a row without one (3D data, or a lender or candidate whose apex 1/K0 is null) keeps the m/z-and-RT test alone. Default 0: off, bit-identical to before the key existed. Benchmark-gated (docs/35_diapasef.md). Omitted from the canonical configuration at its default.",
-      "gates": [
-        "benchmark-gated"
-      ],
+      "default": 0.03,
+      "default_text": "0.03",
+      "help": "The 1/K0 term of the shadow test on a run whose spectra carry ion mobility: a lender counts only when its apex 1/K0 is within this distance (V s cm^-2) of the candidate's own. Two precursors co-isolated in one diaPASEF slot but separated in mobility do not share fragment peaks, so a shared fragment m/z is not borrowed evidence there. The apex 1/K0 is joined from each run's `psms_extracted` on `(candidate_id, selected_peak_rank)`; a row without one (3D data, or a lender or candidate whose apex 1/K0 is null) keeps the m/z-and-RT test alone. Default 0.03 (since 0.17.0, twice the retrace band half-width; 0 turns the 1/K0 term off). Paired single-key 3-seed arm T6 is pending (docs/35_diapasef.md). Omitted from the canonical configuration at its default.",
+      "gates": [],
       "source_struct": "RescoreConfig"
     },
     {

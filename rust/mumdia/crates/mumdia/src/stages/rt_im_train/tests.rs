@@ -2002,10 +2002,12 @@ fn the_anchor_x_filter_fits_the_clean_anchors_and_records_the_count() {
         ],
     )
     .unwrap();
-    let filtered = RtImTrainConfig {
-        anchor_x_filter: true,
+    let unfiltered = RtImTrainConfig {
+        anchor_x_filter: false,
         ..Default::default()
     };
+    let filtered = RtImTrainConfig::default();
+    assert!(filtered.anchor_x_filter);
     let stage = |seed: &str, cfg: &RtImTrainConfig, tag: &str| {
         let (windows, cal) = (
             path(&format!("w_{tag}.parquet")),
@@ -2028,8 +2030,8 @@ fn the_anchor_x_filter_fits_the_clean_anchors_and_records_the_count() {
         let cal: serde_json::Value = mumdia_io::json::read_json(&cal).unwrap();
         (std::fs::read(&windows).unwrap(), cal)
     };
-    let (w_clean, cal_clean) = stage(&clean, &RtImTrainConfig::default(), "clean");
-    let (w_plain, cal_plain) = stage(&dirty, &RtImTrainConfig::default(), "plain");
+    let (w_clean, cal_clean) = stage(&clean, &unfiltered, "clean");
+    let (w_plain, cal_plain) = stage(&dirty, &unfiltered, "plain");
     let (w_filtered, cal_filtered) = stage(&dirty, &filtered, "filtered");
     let (w_clean_on, cal_clean_on) = stage(&clean, &filtered, "clean_on");
     assert_eq!(cal_plain["n_train"], n + 3);

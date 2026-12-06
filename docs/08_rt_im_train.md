@@ -221,7 +221,7 @@ anchor. `sorted_anchor_vectors` (rt_im_train.rs:54-60) then sorts the anchors by
 before any float reduction makes the fit order-stable (see the determinism note in
 the gotchas).
 
-Under `rt_im_train.anchor_x_filter` (default off) the anchors whose predicted iRT lies outside
+Under `rt_im_train.anchor_x_filter` (default on since 0.17.0) the anchors whose predicted iRT lies outside
 `[Q1 - 3 IQR, Q3 + 3 IQR]` of the anchors' predicted iRT are dropped right here
 (`calibrate::x_domain_inliers`), before the first fit, so every later consumer sees the
 filtered set and `n_train` counts it. Section 4g gives the reason.
@@ -871,7 +871,7 @@ of target and 1.97% of decoy library rows at absurd values, up to 3.8e5 s, and t
 it chose moved erratically with the anchor count (2,000 anchors: 1e5; 5,000: 1e2; 11,357:
 1e-3; 20,000: 1e3). Two guards act on the two places such values do harm.
 
-**Anchor x-domain filter** (`rt_im_train.anchor_x_filter`, default off). The LOESS grid spans
+**Anchor x-domain filter** (`rt_im_train.anchor_x_filter`, default on since 0.17.0). The LOESS grid spans
 the smallest to the largest anchor iRT (section 3), so a handful of anchors at |iRT| ~1e5
 stretch it until the whole gradient sits in one or two grid cells, and the curve inside the
 gradient becomes the straight line between them. On one HYE diaPASEF run 11 of 58k anchors
