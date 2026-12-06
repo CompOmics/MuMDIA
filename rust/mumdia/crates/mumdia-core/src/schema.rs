@@ -189,6 +189,14 @@ pub mod artifact {
     /// `quantity_normalised` and the log2 shift between them. Written only by
     /// `run-experiment` with the normalisation on and by `quant-normalise`.
     pub const PEPTIDE_QUANT_NORMALISED: (&str, u32) = ("peptide_quant_normalised", 1);
+    /// v2: v1 plus, appended last, the keys of the `peptide_quant` it normalises that v1
+    /// left out, each when that table has it: `candidate_id` and `base_peptide_id` (UInt32),
+    /// `first_pass_id` (Boolean, `peptide_quant` v3) and `q1_quant` (Utf8, v4). They join a
+    /// normalised row back to the scored table and the protein rollup without relying on
+    /// the row order. Every `peptide_quant` since its v2 has the two ids, so every
+    /// normalised table of a current quant is v2; one from a table without any of the four
+    /// is v1, byte for byte. Readers select columns by name.
+    pub const PEPTIDE_QUANT_NORMALISED_V2: (&str, u32) = ("peptide_quant_normalised", 2);
     /// The per-run, per-retention-time-bin shifts of the cross-run normalisation. Written
     /// next to the [`PEPTIDE_QUANT_NORMALISED`] tables.
     pub const QUANT_NORMALISATION: (&str, u32) = ("quant_normalisation", 1);
@@ -298,6 +306,17 @@ pub mod artifact {
             (true, true) => FRAGMENT_QUANT_V6,
             (true, false) => FRAGMENT_QUANT_V5,
             (false, _) => FRAGMENT_QUANT,
+        }
+    }
+
+    /// The `peptide_quant_normalised` schema a normalisation writes:
+    /// [`PEPTIDE_QUANT_NORMALISED_V2`] when it carries a key column of its source, else
+    /// [`PEPTIDE_QUANT_NORMALISED`].
+    pub fn peptide_quant_normalised(source_keys: bool) -> (&'static str, u32) {
+        if source_keys {
+            PEPTIDE_QUANT_NORMALISED_V2
+        } else {
+            PEPTIDE_QUANT_NORMALISED
         }
     }
 
@@ -542,6 +561,14 @@ mod tests {
     /// Only the first-pass flag moves `peptide_quant`, to v3.
     #[test]
     fn peptide_quant_selector_keeps_v2_without_the_flag() {
+        assert_eq!(
+            peptide_quant_normalised(false),
+            ("peptide_quant_normalised", 1)
+        );
+        assert_eq!(
+            peptide_quant_normalised(true),
+            ("peptide_quant_normalised", 2)
+        );
         assert_eq!(peptide_quant(false), PEPTIDE_QUANT);
         assert_eq!(peptide_quant(false), ("peptide_quant", 2));
         assert_eq!(peptide_quant(true), ("peptide_quant", 3));

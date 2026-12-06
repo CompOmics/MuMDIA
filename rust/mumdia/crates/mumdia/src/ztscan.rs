@@ -91,23 +91,34 @@ pub fn probe(path: &str) -> Probe {
         return other(None);
     }
     let census = convert::census_of_head(path, PROBE_SPECTRA, PLAIN_MS2);
-    let d = census.decision();
-    let kind = match (d.convert_refuses, d.suggested_half_width) {
-        (true, Some(half_width)) => InputKind::ZtScan(ZtLayout {
-            half_width,
-            positions: d.positions,
-            lowest_target: d.lowest_target.unwrap_or(0.0),
-            highest_target: d.highest_target.unwrap_or(0.0),
-            step: d.median_step.unwrap_or(0.0),
-        }),
-        (true, None) => InputKind::TargetOnly,
-        (false, _) => return other(Some(census)),
+    let Some(kind) = refused_kind(&census.decision()) else {
+        return other(Some(census));
     };
     Probe {
         path: path.to_string(),
         kind,
         census: Some(census),
     }
+}
+
+/// What a census decision makes of a file `convert` refuses (`None` for one it reads): a ZT
+/// Scan run when the census suggests a half-width to read it with, and a file to refuse
+/// otherwise. A suggestion of 0 is none: it is rounded to 0.05 m/z, so a sweep stepping under
+/// 0.01 m/z rounds to no window at all, and spectra read with it would isolate nothing.
+fn refused_kind(d: &convert::IsolationDecision) -> Option<InputKind> {
+    if !d.convert_refuses {
+        return None;
+    }
+    Some(match d.suggested_half_width {
+        Some(half_width) if half_width > 0.0 => InputKind::ZtScan(ZtLayout {
+            half_width,
+            positions: d.positions,
+            lowest_target: d.lowest_target.unwrap_or(0.0),
+            highest_target: d.highest_target.unwrap_or(0.0),
+            step: d.median_step.unwrap_or(0.0),
+        }),
+        _ => InputKind::TargetOnly,
+    })
 }
 
 /// What the inputs of a search are.
@@ -337,6 +348,33 @@ pub fn fasta_library_advice(cfg: &Config, layouts: &[&ZtLayout]) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused file is a ZT Scan run only with a half-width to read it with: a suggestion
+    /// that rounded to 0 (a sweep stepping under 0.01 m/z) is refused like a file without one.
+    #[test]
+    fn a_suggested_half_width_of_zero_is_no_zt_scan_run() {
+        let d = |refuses: bool, half: Option<f64>| convert::IsolationDecision {
+            ms2_spectra: 9_000,
+            target_only: 9_000,
+            convert_refuses: refuses,
+            scanning_quadrupole: true,
+            suggested_half_width: half,
+            positions: 663,
+            lowest_target: Some(394.2558),
+            highest_target: Some(898.2707),
+            median_step: Some(0.7614),
+        };
+        assert_eq!(
+            refused_kind(&d(true, Some(1.9))),
+            Some(InputKind::ZtScan(layout()))
+        );
+        assert_eq!(
+            refused_kind(&d(true, Some(0.0))),
+            Some(InputKind::TargetOnly)
+        );
+        assert_eq!(refused_kind(&d(true, None)), Some(InputKind::TargetOnly));
+        assert_eq!(refused_kind(&d(false, Some(1.9))), None);
+    }
 
     fn layout() -> ZtLayout {
         ZtLayout {

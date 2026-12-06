@@ -847,8 +847,10 @@ bounds (`elution_lo`..`elution_hi`). The tolerances are the run's learned decisi
 (`cal.json`, `q1_calibration.fragment_decision.tolerances`: `offset_steps`, `corr2d_min`):
 `run`, `run-experiment` and their second passes hand over the ones extract decided with, and a
 standalone `mumdia features` reads them with `--q1-cal`; without them the stage is an error.
-A row whose lists do not have one entry per chromatogram fragment row reads 0, and the stage
-logs how many did (none on the K562 runs). Eight more scores were screened and are not computed
+A row whose lists do not have one entry per chromatogram fragment row reads as no decision (0,
+and the two offsets at their cap of 6, the value a row without a present fragment has: an offset
+of 0 is a fragment exactly where it is expected), and the stage logs how many did (none on the
+K562 runs). Eight more scores were screened and are not computed
 (the cosine within the consistent fragments, their log intensity, whether the most intense
 predicted fragment is consistent, and the same similarity scores over the fragments that
 belong): in the screen below they added nothing. Nothing reads a label,

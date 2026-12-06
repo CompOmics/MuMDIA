@@ -1234,7 +1234,8 @@ rescore and while its extracted table still exists, `rt_bootstrap::recal::write`
   deviations of the targets at `q_value <= q_train`, recomputed at each one's apex scan by the
   seed's rule (the nearest peak to every library fragment, `spectra::nearest_peak`, within
   50 ppm, or within the seed's offset plus tolerance when that is wider, because the bootstrap
-  extraction matched there). Only the row groups of the fragment table that can hold those
+  extraction matched there; the offset is the largest one of an m/z-dependent calibration, not
+  its scalar level alone). Only the row groups of the fragment table that can hold those
   targets, and the MS2 parts that hold their apex scans, are decoded. Fewer than
   `MIN_CALIBRANTS` deviations write none, and extract keeps the seed's.
 - `rt_bootstrap/recal.json`, last: the seed's content hash, the counts and the fit.
@@ -1259,7 +1260,8 @@ the process, `rt_bootstrap::recal::bootstrapped_here` hands that decision to
 `recalibration`, and a run that adapts the library without a bootstrap pass clears the
 recalibration files an earlier invocation left. `recalibration` reads the table's columns
 and parses the mass calibration before it hands them over. Fewer than
-`min_seed_for_calibration` targets at `q_train` with an observed 1/K0 (a PSM without an apex
+`min_seed_for_calibration` target base peptides (the unit `plan_anchors` counts, not
+precursors) at `q_train` with an observed 1/K0 (a PSM without an apex
 1/K0 has no apex scan on 1/K0 spectra, so it is neither a row nor a calibrant), a failed
 bootstrap search, any error in the write and an unreadable table or mass calibration keep the
 seed's calibrations, with a warning; a `recal.json` written for another seed is ignored with

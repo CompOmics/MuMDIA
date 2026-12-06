@@ -6382,8 +6382,9 @@ mod tests {
     /// `features.q1_consistency` end to end: every row's `q1c_*` columns are
     /// `q1consist::values` of that row's decision lists, its chromatogram rows' predictions
     /// and each fragment's intensity summed over the elution peak the stage wrote, in
-    /// `Q1C_FEATURES` order; the rows whose lists do not match their chromatogram rows (and
-    /// the rows without chromatogram rows) read 0; the stage without tolerances is an error;
+    /// `Q1C_FEATURES` order; the rows whose lists do not match their chromatogram rows read
+    /// as no decision (0, the two offsets at their cap) and the rows without chromatogram
+    /// rows read 0 like every other extended column; the stage without tolerances is an error;
     /// and the columns before the family are the ones the run without it writes.
     #[test]
     fn the_q1c_columns_are_the_family_of_each_rows_own_inputs() {

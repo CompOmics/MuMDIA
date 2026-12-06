@@ -308,6 +308,90 @@ than a number. Both are recorded in every run's `manifest.json`.
   are refused on input that carries per-peak 1/K0. On such input the messages now name only the
   extract settings (`extract.windows_in_flight`, `extract.hit_budget_gib`,
   `extract.memory_budget_gib`); on input without 1/K0 the wording is unchanged.
+- **Quantification: a blank run no longer removes the cross-run normalisation of every run.**
+  The stable-set normalisation (`quant.normalisation = stable_set`, the default) chose its
+  stable set among the ions quantified in every run, so one run without quantities (a blank
+  well, a failed injection) left no complete ion, no stable set, and every run of the
+  experiment without a shift. An ion is now complete when it is quantified in every run that
+  has at least 200 quantified ions, and a pass that finds fewer than 200 stable ions keeps the
+  shifts of the pass before it (the shifts report records `stable_set_kept_earlier_curves`).
+  Runs that agree exactly, and two populations further apart than the kernel's cut, no longer
+  divide by a zero weight, and a zero eigenvalue that rounding left negative no longer raises
+  the automatic rank to its maximum. An experiment whose runs all hold 200 ions gets the
+  shifts it had (the prototype comparison is unchanged). Not measured on an experiment with
+  blanks.
+- **Quantification: other corrections.** `quant` refuses a scored table whose `is_transferred`
+  is present and not a boolean column instead of quantifying no transfer (the rule `report`
+  follows). The TSV reports take the largest quantity of several quant rows of one precursor
+  or protein group, where the last row won and a trailing row without a quantity reported
+  none. `quant-lfq --normalize median` leaves a run without a quantified feature out of its
+  target (one real run beside a blank was divided by the square root of its median) and gives
+  it factor 1; a MaxLFQ component whose log-abundances exceed the range of `exp` keeps a
+  finite profile; a `DECOY_` row of a table from elsewhere is no feature, and a peptidoform
+  holding a `|` is refused. `peptide_quant_normalised` is v2: it keeps `candidate_id`,
+  `base_peptide_id`, `first_pass_id` and `q1_quant` of the table it normalises, appended
+  last. With `quant.normalisation_lfq` the manifest records the LFQ method as
+  `pre_normalised` instead of `none`. A background flank sample that is not a number is not
+  the background level, the fixed seconds window reads a distance on a trace that is not
+  sorted, the cross-run fit reads a candidate's fragment rows once per run, and under
+  `quant.q1_fragments` `quant_fragments.parquet` marks the fitted fragments, not the next one
+  after a masked fragment. Quantities of tables without duplicate rows, blanks or decoys are
+  unchanged; `peptide_quant_normalised.parquet` gains the four columns.
+- **Shadow demotion reads every isolation window that holds a precursor.** The window of a
+  precursor was the last one starting at or below its m/z, so on overlapping windows (the
+  shared edge of adjacent windows, staggered and nested schemes, a scanning-quadrupole
+  sweep) a lender in an overlap was found from the upper window only, and a precursor in the
+  outer part of a nested pair had no window at all. A lender now lends, and a candidate
+  borrows, in every window whose m/z range holds it, as extract reads the evidence. Equal
+  first-pass scores at the edge of the examined region go by candidate and peak instead of
+  row order, and a row whose score, m/z or apex is not a number neither lends nor is
+  examined. On disjoint windows the demotion is what it was; on overlapping ones more rows
+  are demoted, which changes identifications there. Not measured: it needs an entrapment
+  search on an acquisition with overlapping windows before a release.
+- **ZT Scan DIA: corrections to the Q1 model.** The profile fit takes the better of its two
+  boundaries when the unconstrained fit leaves the non-negative orthant (an expected profile
+  that ran against the observed one was fitted as nothing instead of as a floor), and its
+  `1 - R^2` no longer divides two rounding errors on a flat profile. A patch with a missing
+  step or an uneven sweep is fitted at its own targets instead of an evenly spaced table. A
+  row without a Q1 decision reads the two `q1c_offset_*` features at their cap of 6, the
+  worst value, instead of 0, the best. A trace is split at a dip measured against the next
+  maximum rather than the largest further on, so the flank of a peak that precedes a taller
+  one stays with it. The cycle traces carry the f32 rounding of the chromatogram axis, so a
+  long gradient with fast steps (past 136 min with steps under 1.1 ms) is still collapsed,
+  and a sample two scans could have written is left uncollapsed rather than given to the
+  wrong step. Recorded cycle
+  ids that skip a number or start above 0 no longer read past the sweep, a scan recorded
+  outside it sizes no table, the evidence of a window wider than four steps is read whole,
+  and a sweep whose suggested half-width rounds to 0 is refused. These change the Q1 features
+  and decisions of a ZT Scan search; every other search is unaffected. Not measured: the ZT
+  Scan numbers of docs/37 are from before them.
+- **Prescan: terminal anchors and decoy symmetry.** A sequence tag is a difference between
+  consecutive b or y ions, which span the residues between the first and the last, so a
+  modification on the first or the last residue was pruned whatever the spectra held; and a
+  reverse decoy keeps its C-terminal residue, so a target anchored on its first residue was
+  screened on one trimer and its decoy on two. A candidate anchored on its first, last or
+  last-but-one residue is now kept unscreened (`terminal_anchor_unscreened` in the report),
+  and no trimer includes the last residue, which makes a decoy's trimers its target's read
+  backwards. The MS2 peaks are released once the tag index is built, a spectrum without a
+  retention time is in no bin, and a bin width that is not positive is refused. The exemption
+  keeps more candidates (about a quarter of the single-anchor modforms of a twelve-residue
+  peptide). Not measured on a modification search.
+- **Prescreen, bootstrap, MS1 calibration and audit.** The tag alphabet reads a rule on I as
+  one on L (a fixed modification on one of them alone gives them separate states), the bins
+  stop at 10,000 m/z whatever stray peak a spectrum holds, and the survivors of both
+  prediction prefilters are written with a report and the single-label guard. A bootstrap
+  pass removes its widest tables and work directory also when it fails; its recalibration
+  counts anchors in base peptides, collects mass deviations out to the extreme of an
+  m/z-dependent offset, never takes a scan without a retention time as an apex, and is found
+  again when the output directory is written with a trailing separator. The MS1 offset
+  takes one anchor per candidate and ignores peaks without a positive intensity. `mumdia
+  audit` reports a candidate the rescore prefilter removed as `PREFILTERED_BEFORE_RESCORE`
+  instead of `FAILED_PRECURSOR_FDR`, keeps `trace_recall` at or below 1, and writes its table
+  in chunks.
+- **Sample sheet.** A run given as a directory with its trailing separator (`A01.d/`) has a
+  file name and matches its row; two inputs that match one row are refused instead of both
+  taking its name and condition; paths differ in case only where the file system does; and
+  lines ending in a lone carriage return are lines.
 
 ## [0.16.0] - 2026-11-30
 

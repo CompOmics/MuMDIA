@@ -154,6 +154,32 @@ impl Sweep {
     }
 }
 
+/// The first row of every cycle (and the row count last) and every row's cycle as its
+/// ordinal `0..n_cycles`, from the recorded ids `recorded` in file order. Every table of this
+/// module is indexed by the ordinal, so ids that do not start at 0 or skip a number (a table
+/// subset by hand; convert writes neither) read the right rows instead of another cycle's or
+/// past the end. Refused when an id falls back or a cycle's targets do not rise.
+fn cycle_ordinals(recorded: &[u32], target: &[f64]) -> Result<(Vec<usize>, Vec<u32>), String> {
+    let mut cycle_start = Vec::new();
+    let mut ordinal = Vec::with_capacity(recorded.len());
+    for (i, &c) in recorded.iter().enumerate() {
+        if i == 0 || c != recorded[i - 1] {
+            if i > 0 && c < recorded[i - 1] {
+                return Err(format!("q1_cycle falls back at row {i}"));
+            }
+            cycle_start.push(i);
+        } else if target[i] <= target[i - 1] {
+            return Err(format!(
+                "the targets of cycle {c} do not rise at row {i}, so the rows are not one \
+                 upward sweep"
+            ));
+        }
+        ordinal.push(cycle_start.len() as u32 - 1);
+    }
+    cycle_start.push(recorded.len());
+    Ok((cycle_start, ordinal))
+}
+
 /// The sweep of `ms2`: the cycles spectra_ms2 v3 recorded, or, on v1, the same rule convert
 /// records them with (a cycle starts where the target does not rise). Refused when the
 /// windows are not a scanning quadrupole's, or the spectra carry 1/K0.
@@ -183,21 +209,8 @@ fn read_sweep(ms2: &str) -> Result<Sweep> {
         }
         out
     };
-    let mut cycle_start = Vec::new();
-    for (i, &c) in row_cycle.iter().enumerate() {
-        if i == 0 || c != row_cycle[i - 1] {
-            if i > 0 && c < row_cycle[i - 1] {
-                anyhow::bail!("q1-calibrate: {ms2}: q1_cycle falls back at row {i}");
-            }
-            cycle_start.push(i);
-        } else if target[i] <= target[i - 1] {
-            anyhow::bail!(
-                "q1-calibrate: {ms2}: the targets of cycle {c} do not rise at row {i}, so the \
-                 rows are not one upward sweep"
-            );
-        }
-    }
-    cycle_start.push(row_cycle.len());
+    let (cycle_start, row_cycle) = cycle_ordinals(&row_cycle, &target)
+        .map_err(|e| anyhow::anyhow!("q1-calibrate: {ms2}: {e}"))?;
     let mut d: Vec<f64> = target.iter().map(|x| (x * 1e4).round() / 1e4).collect();
     d.sort_by(f64::total_cmp);
     d.dedup();
@@ -277,7 +290,14 @@ fn read_best(
     };
     let mut best: BTreeMap<u32, (f64, Anchor)> = BTreeMap::new();
     for i in 0..t.nrows {
-        if !keep(label[i].as_str(), q[i]) || !pm[i].is_finite() || z[i] <= 0 {
+        // A score that is not a number would replace a candidate's best (no comparison with
+        // it holds), and a retention time that is not one has no offset.
+        if !keep(label[i].as_str(), q[i])
+            || !pm[i].is_finite()
+            || z[i] <= 0
+            || !score[i].is_finite()
+            || !rt[i].is_finite()
+        {
             continue;
         }
         let Some(row) = row_of(scan[i]) else {
@@ -724,8 +744,12 @@ impl Data<'_> {
     }
 }
 
-/// A robust LOESS of `ys` on `xs`, sampled on a grid over their range.
+/// A robust LOESS of `ys` on `xs`, sampled on a grid over their range; an empty grid (an
+/// offset of 0 everywhere) without points, which have no range to sample.
 fn smooth(xs: &[f64], ys: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    if xs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     let f = Loess::fit_robust(xs, ys, SPAN, 200, ROBUST_ITERS);
     let (lo, hi) = xs
         .iter()
@@ -1462,6 +1486,30 @@ mod tests {
         // A negative floor is refused: y = e - 0.2 clipped is not fitted exactly.
         let y2: Vec<f64> = e.iter().map(|v| (v - 0.2f64).max(0.0)).collect();
         assert!(profile_sse(&y2, &e) > 0.0);
+    }
+
+    /// Recorded cycle ids that start above 0 and skip a number index the tables by their
+    /// ordinal, so no cycle reads another's rows or past the end.
+    #[test]
+    fn recorded_cycle_ids_become_ordinals() {
+        let target = [400.0, 401.0, 402.0, 400.0, 401.0, 400.0, 401.0];
+        let (start, ord) = cycle_ordinals(&[3, 3, 3, 7, 7, 8, 8], &target).unwrap();
+        assert_eq!(start, vec![0, 3, 5, 7]);
+        assert_eq!(ord, vec![0, 0, 0, 1, 1, 2, 2]);
+        // Contiguous ids from 0, as convert writes them, are their own ordinals.
+        let (_, same) = cycle_ordinals(&[0, 0, 0, 1, 1, 2, 2], &target).unwrap();
+        assert_eq!(same, vec![0, 0, 0, 1, 1, 2, 2]);
+        assert!(cycle_ordinals(&[1, 1, 1, 0, 0, 2, 2], &target).is_err());
+        assert!(cycle_ordinals(&[0, 0, 0, 0, 1, 2, 2], &target).is_err());
+        assert_eq!(cycle_ordinals(&[], &[]).unwrap(), (vec![0], Vec::new()));
+    }
+
+    /// Without points the offset term is empty (0 everywhere), not a grid of NaN.
+    #[test]
+    fn a_smooth_of_nothing_is_an_empty_term() {
+        let (g, v) = smooth(&[], &[]);
+        assert!(g.is_empty() && v.is_empty());
+        assert_eq!(interp_held(&g, &v, 500.0), 0.0);
     }
 
     const STEP: f64 = 0.7614;

@@ -1245,7 +1245,7 @@ flags and the earliest rejection reason.
 | `extracted` | integer | candidates with accepted peaks |
 | `competed` | integer | competition survivors |
 | `reported` | integer | candidates reported at threshold |
-| `trace_recall` | number | extracted / search_space |
+| `trace_recall` | number | the library's candidates present in `psms` / search_space |
 | `waterfall` | object | map of rejection-reason code to count |
 
 ---
@@ -1285,7 +1285,7 @@ provenance for reproducibility. Top-level `Manifest`:
 | `artifacts` | object | map of logical name to `ArtifactRecord` |
 | `protein_annotations_missing` | object | only for a search from a library without protein annotations ("protein_annotations" above): `lib_precursors`, the library, and `warning`, the text the search logged; `run-experiment` writes it in the `experiment` block of `experiment_manifest.json` |
 | `rt_calibration_missing` | array | only when the run had no retention-time calibration: one `{run, pass, calibration_status, n_train, cal_json}` per uncalibrated run (`stages/rt_health.rs`); `run-experiment` writes it in the `experiment` block of `experiment_manifest.json`, with `pass` `first_pass` or `second_pass` |
-| `lfq_normalisation` | object | `experiment_manifest.json` only, in its `experiment` block: `scope` (`all`, `condition`, `none`, `quant.normalisation_scope`), `method` (`median_ratio`, or `none` when no size factor was applied) and `size_factors`, the path of `lfq_size_factors.tsv` |
+| `lfq_normalisation` | object | `experiment_manifest.json` only, in its `experiment` block: `scope` (`all`, `condition`, `none`, `quant.normalisation_scope`), `method` (`median_ratio`; `none` when no size factor was applied; `pre_normalised` when none was applied because the LFQ read the normalised quantities, `quant.normalisation_lfq`) and `size_factors`, the path of `lfq_size_factors.tsv` |
 | `conditions` | object | `experiment_manifest.json` only, in its `experiment` block, when any run has a condition (`--condition`, `--sample-sheet`, `experiment.conditions`): run name -> condition |
 | `run_inputs` | array | `experiment_manifest.json` only, in its `experiment` block, when the run names were derived from the inputs (no `--run-names`, `experiment.run_naming = "input"`): one `{name, source, input, converted}` per run, in run-index order, with `name` the run's directory and column name, `source` its index in the pooled tables, `input` the path as given and `converted` the mzML converted from a vendor input (null for an mzML input). `experiment.runs` lists the names under every naming |
 
@@ -1359,7 +1359,7 @@ the best q (`report.rs:90,105-108`). Targets only, filtered on
 | `protein` | `protein` | the PSM's protein string, not the inferred group |
 | `q_value` | `peptide_q_value` | **base-peptide** q, six decimals |
 | `score` | `score` | rescorer score, four decimals |
-| `quantity` | `peptide_quant.parquet` joined on `(peptidoform, charge)` | empty when the precursor was not quantifiable or no `--peptide-quant` was passed (`report.rs:39-45,61-72`) |
+| `quantity` | `peptide_quant.parquet` joined on `(peptidoform, charge)`; of several quant rows of one key, the largest positive finite quantity | empty when the precursor was not quantifiable or no `--peptide-quant` was passed (`report.rs:39-45,61-72`) |
 | `is_transferred` | `is_transferred` of a scored table written before 0.15.0, `false` otherwise | `true` when the row was admitted as a match-between-runs transfer (removed in 0.15.0) rather than on its q |
 | `transfer_q` | `transfer_q` of such a table | the transfer q the row was accepted at, six decimals; empty on every other row |
 | `protein_ids`, `protein_names`, `genes` | `protein_annotations` joined on `protein` | after every other column (the localisation columns included); empty without annotations |

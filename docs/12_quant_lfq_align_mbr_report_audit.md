@@ -126,7 +126,9 @@ also written next to `<out>`: `<out>.peptide.parquet` (rolled up by stripped bas
 sequence) and `<out>.precursor.parquet` (by peptidoform + charge), each with columns
 `group` (str), `charge` (i32; -1 for peptide level), `run`, `quantity`, `n_features`,
 from the same normalized feature matrix and LFQ engine. The protein output is
-unchanged. Unlike `quant`,
+unchanged. A row whose peptidoform or protein group starts with `DECOY_` is no feature
+(`quant` writes none; a table from elsewhere may), and a peptidoform holding a `|`, the
+separator of the feature key, is refused. Unlike `quant`,
 `run_lfq_combine_grouped` writes no `<out>.report.json`: it calls `write_table` and
 logs, with no `ArtifactReport` (`quant.rs:720`). `--quantity-column` names the input
 intensity column (`quantity` by default; `quantity_normalised` for the tables below).
@@ -136,11 +138,15 @@ condition's inputs (the `condition` scope below), and `--size-factors-out` write
 
 ### quant-normalise (and `run-experiment` with `quant.normalisation` on)
 Consumes one `peptide_quant.parquet` per run, in run order. Produces one
-`peptide_quant_normalised.parquet` per run (schema `peptide_quant_normalised` v1),
+`peptide_quant_normalised.parquet` per run (schema `peptide_quant_normalised` v2),
 row-aligned with its input: `peptidoform`, `charge`, `protein_group`, `quantity` (the
 raw value), `quantity_normalised`, `normalisation_log2_shift` (f64; `quantity /
 quantity_normalised = 2^shift`), `quant_status`, `n_fragments_used`,
-`integration_apex_rt`. A row without a positive finite quantity keeps its value in both
+`integration_apex_rt`, then the keys of the input that v1 left out, each when the input has
+it: `candidate_id` and `base_peptide_id` (u32), `first_pass_id` (bool) and `q1_quant` (str),
+so a normalised row joins back to the scored table by key and not by its position. An input
+without any of the four is written as v1, with the nine columns alone. A row without a
+positive finite quantity keeps its value in both
 quantity columns. It also writes the shifts table (schema `quant_normalisation` v1):
 `run`, `bin` (-1 for the run's global shift), `rt_lo`, `rt_hi`, `rt_center` (null on the
 global row), `n_ions`, `n_estimation`, `log2_median` (the bin's median deviation before
@@ -301,7 +307,8 @@ table, so every extraction loss carries one reason (see the gotchas). Writes
 
 `<out>.metrics.json` records `run_id`, `q_threshold`, `q_unit`,
 `search_space`, `extracted`, `competed`, `reported`, `trace_recall`
-(`extracted / max(1, search_space)`), and the per-reason `waterfall` map (as a sorted
+(the library's candidates present in `psms` over `max(1, search_space)`, so at most 1 whatever
+else the `psms` table holds), and the per-reason `waterfall` map (as a sorted
 `BTreeMap`).
 
 ## How it works
@@ -698,7 +705,9 @@ does depends on how many runs are quantified together:
   final value and the value the recipe was validated on. The per-run `quantity_<run>`
   columns of the reports and the cross-run MaxLFQ (`lfq_<run>`, `normalised_<run>`) read
   `quantity`, as before; `quant.normalisation_lfq = true` makes MaxLFQ read
-  `quantity_normalised` instead, which is not measured on protein quantities.
+  `quantity_normalised` instead, which is not measured on protein quantities. The
+  `quantity_<run>` columns of the reports read `quantity` under either setting: the
+  normalised precursor quantity is in `peptide_quant_normalised.parquet` only.
 - **A single `run`, or `quant` without `--cross-run-from`.** There is no cross-run step and
   no normalisation. The window is still profile-centred, and `pattern_fit` falls back to
   `predicted` with `top_n_fragments` (the report records `"fragment_selection_fallback":
@@ -1252,19 +1261,23 @@ default scope hashes as before, with or without conditions.
 one row per run with its condition and the factor its features were divided by, so a viewer
 need not derive the factors back from the tables. The manifest records
 `experiment.lfq_normalisation` (`scope`, `method`, `size_factors`). Under
-`quant.normalisation_lfq` the LFQ reads the stable-set quantities without size factors, and
-the table then lists 1 for every run. `mumdia report --experiment-dir` reads the LFQ tables
+`quant.normalisation_lfq` the LFQ reads the stable-set quantities without size factors, the
+table then lists 1 for every run, and `method` is `pre_normalised` (it read `none`, which is
+what an experiment without any normalisation records). `mumdia report --experiment-dir` reads the LFQ tables
 the experiment wrote, so a rewritten report keeps the scope it ran with.
 
 The sample sheet (`--sample-sheet FILE`, `mumdia::sample_sheet`) is tab-separated with a
 header: `file` (required; a path relative to the sheet's folder, or absolute), `name` and
 `condition` (optional). Header names are compared without regard to case, blank lines and
-lines starting with `#` are skipped, and a byte-order mark and Windows line ends are accepted;
+lines starting with `#` are skipped, and a byte-order mark and every line end (`\n`, `\r\n`,
+a lone `\r`) are accepted;
 another column is ignored with a warning, and a file listed twice is refused. Without `--mzml`
 the sheet lists the inputs in its row order. With `--mzml`, each input is matched to the row
 with the same path, else the same file name without regard to case (two rows of that file
-name are refused as ambiguous), and the sheet supplies names and conditions only; a row no
-input matches is warned about. `name` is all or none: it then works as `--run-names`, under
+name are refused as ambiguous, and so are two inputs that match one row: a row labels one
+run), and the sheet supplies names and conditions only; a row no
+input matches is warned about. Two paths are the same without regard to `/` against `\`, to a
+trailing separator (a Bruker run given as `A01.d/`) and, on Windows, to case. `name` is all or none: it then works as `--run-names`, under
 the same rules, and an explicit `--run-names` wins over it as `--condition` wins over the
 `condition` column.
 
@@ -1318,7 +1331,10 @@ log2 quantity `y` in a run; duplicate rows of one ion in a run keep the largest 
    other runs of `y - s_r(rt)`, given at least `max(2, ceil(n_runs / 2)) - 1` other runs.
    The deviation is `y_j` minus that reference, so a run never enters its own reference.
 2. A first pass fits every run on the deviations of all its ions (step 4).
-3. Three passes then select a stable set first. The complete ions (quantified in every run)
+3. Three passes then select a stable set first. The complete ions (quantified in every run
+   that has at least 200 quantified ions; a blank or a failed injection, which step 4 never
+   fits, does not decide which ions are complete, where it used to leave none and with them
+   no shift for any run)
    give `D = (y - s)` less the ion's mean over the runs. The most abundant half by mean
    `y`, less the 5% with the largest `|D|`, gives the principal components of the run space.
    Every composition effect of a design with `G` sample groups lies in a `G - 1`
@@ -1328,7 +1344,11 @@ log2 quantity `y` in a run; duplicate rows of one ion in a run keep the largest 
    subspace, a mean shift from the coordinate median finds the largest population: a
    Gaussian kernel of bandwidth `sigma` (the per-element residual SD outside the
    subspace), cut at 4 bandwidths, 200 steps at most. The stable ions are the complete ions
-   within `2 sigma` of it.
+   within `2 sigma` of it. A pass that finds fewer than 200 stable ions can fit no run: it
+   keeps the curves of the pass before it (the first pass, on every ion, when no stable set
+   is ever large enough) and the shifts report records `stable_set_kept_earlier_curves`.
+   Without a residual spread (`sigma` 0, runs that agree exactly) or with no ion inside
+   the kernel's cut, the mean shift stays at the coordinate median.
 4. Per run, on the fit ions. With fewer than 200 the run is not shifted. The global shift
    is the median deviation. The curve takes the median deviation of `min(20, n / 200)`
    equal-count retention-time bins at their median retention time, smoothed 1/4, 1/2, 1/4
@@ -1634,7 +1654,10 @@ along the ladder:
 - not in `extracted` -> `DID_NOT_SURVIVE_EXTRACTION`;
 - extracted but not in `competed` -> `OUTCOMPETED_BY_DECOY` (decoy) or
   `OUTCOMPETED_BY_TARGET` (target);
-- competed but `q > q_threshold` -> `FAILED_PRECURSOR_FDR`;
+- competed but no row of the scored table -> `PREFILTERED_BEFORE_RESCORE`: the rescore
+  prefilter (`rescore.prefilter_keep_decoys`) removed it before the classifier, so it has no
+  q-value to fail (it read `FAILED_PRECURSOR_FDR` before);
+- scored but `q > q_threshold` -> `FAILED_PRECURSOR_FDR`;
 - passes precursor but fails peptide q -> `FAILED_PEPTIDE_FDR` (the precursor gate stands
   in when the table has no peptide q);
 - else `REPORTED` for a target and `REMOVED_DURING_REPORTING` for a decoy, which the report
@@ -1822,7 +1845,8 @@ CLI args; no config struct.
   `precursor_q` column of the wrong type is an error; only an absent column falls back to
   the PSM `q_value` (recorded as `q_unit`).
 - **audit reason coverage.** `audit.rs` emits
-  `DID_NOT_SURVIVE_EXTRACTION`, `OUTCOMPETED_BY_TARGET`/`OUTCOMPETED_BY_DECOY`, `FAILED_PRECURSOR_FDR`,
+  `DID_NOT_SURVIVE_EXTRACTION`, `OUTCOMPETED_BY_TARGET`/`OUTCOMPETED_BY_DECOY`,
+  `PREFILTERED_BEFORE_RESCORE`, `FAILED_PRECURSOR_FDR`,
   `FAILED_PEPTIDE_FDR`, `REMOVED_DURING_REPORTING` (a decoy that passes every gate, which
   the report never writes), and `REPORTED`. The five finer extract codes of
   `RejectionReason` (`NO_FRAGMENT_TRACES`, `NO_VALID_FRAGMENTS`, `PEAK_NOT_SELECTED`,

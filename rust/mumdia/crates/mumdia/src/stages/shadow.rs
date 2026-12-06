@@ -6,11 +6,15 @@
 //! the decoys above the 1% cut were such shadows, and they set the cut. A candidate of
 //! either label is demoted below every other score when at least `min_shared` of its
 //! library fragments lie within `ppm` of a fragment of a higher-scoring, first-pass-accepted
-//! target in the same run and isolation window whose apex is within `rt_s` of its own; the
+//! target in the same run and in an isolation window that holds both precursors (every
+//! window whose m/z range holds a precursor is one of its windows, so overlapping, staggered
+//! and nested windows each count), whose apex is within `rt_s` of its own; the
 //! candidate's own base peptide (itself, its target/decoy partner, its sibling charge
 //! states and modforms) never counts as the lender. Only the candidates in the top
-//! `region x accepted` rows of their run by first-pass score are examined (label-blind),
-//! because a candidate further down cannot cross the cut anyway.
+//! `region x accepted` rows of their run by first-pass score are examined (label-blind,
+//! equal scores by candidate and peak), because a candidate further down cannot cross the
+//! cut anyway. A row whose score, precursor m/z or apex is not a number neither lends nor is
+//! examined.
 //!
 //! On a run whose spectra carry 1/K0 the test can take a 1/K0 term
 //! (`rescore.shadow_im_tolerance`, off by default): a lender then counts only when its apex
@@ -45,6 +49,8 @@ use anyhow::{bail, Context, Result};
 use arrow::array::{Array, Float32Array, Float64Array, UInt32Array};
 use mumdia_io::table::TableFile;
 use rayon::prelude::*;
+
+use super::prescan::WindowLookup;
 
 /// What the demotion reads besides the scored rows: the library's fragments and, per run
 /// (`source`), its isolation windows and, for the 1/K0 term, its `psms_extracted`.
@@ -292,24 +298,29 @@ fn apex_im(im: &[Option<f64>], i: usize) -> Option<f64> {
     im.get(i).copied().flatten()
 }
 
-/// Isolation windows of one run as ascending `(lower, upper)`.
-fn read_windows(path: &str) -> Result<Vec<(f64, f64)>> {
+/// Isolation windows of one run, each known by its row in the table.
+fn read_windows(path: &str) -> Result<WindowLookup> {
     let t = TableFile::open(path).with_context(|| format!("shadow: isolation windows {path}"))?;
     let lo = t.f64("lower")?;
     let hi = t.f64("upper")?;
-    let mut w: Vec<(f64, f64)> = lo.into_iter().zip(hi).collect();
-    w.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    Ok(w)
+    let id: Vec<u32> = (0..lo.len() as u32).collect();
+    Ok(WindowLookup::new(&id, &lo, &hi))
 }
 
-/// The window index holding `mz` (the last window starting at or below it), if any.
-fn window_of(w: &[(f64, f64)], mz: f64) -> Option<u32> {
-    let j = w.partition_point(|x| x.0 <= mz);
-    if j == 0 {
-        return None;
-    }
-    let (lo, hi) = w[j - 1];
-    (mz >= lo && mz < hi).then_some((j - 1) as u32)
+/// Every window holding `mz` (`lower <= mz < upper`), ascending. One on a scheme of disjoint
+/// windows; more where windows overlap (the edges of adjacent windows, a staggered or a
+/// nested scheme, a scanning-quadrupole sweep, diaPASEF slots that share an m/z range), and
+/// extract reads a precursor's evidence from each of them. The last window starting at or
+/// below the m/z alone, which this used to be, indexed a lender in the overlap of two windows
+/// in the upper one only, and found none for a precursor in the outer part of a nested pair.
+fn windows_of(w: &WindowLookup, mz: f64) -> Vec<u32> {
+    let mut out = Vec::new();
+    w.containing(mz, |id| {
+        out.push(id);
+        false
+    });
+    out.sort_unstable();
+    out
 }
 
 /// Library fragment m/z of every candidate in `need`, in the library's order (the order of
@@ -443,15 +454,22 @@ pub fn flag(rows: &ShadowRows, inputs: &ShadowInputs, prm: ShadowParams) -> Resu
             n_sources
         );
     }
-    let windows: Vec<Vec<(f64, f64)>> = inputs.isolation_windows[..n_sources]
+    let windows: Vec<WindowLookup> = inputs.isolation_windows[..n_sources]
         .iter()
         .map(|p| read_windows(p))
         .collect::<Result<_>>()?;
-    // Only the accepted and the examined rows read their window, so it is found per row.
-    let win = |i: usize| window_of(&windows[rows.source[i] as usize], rows.precursor_mz[i]);
+    // Only the accepted and the examined rows read their windows, so they are found per row.
+    let wins = |i: usize| windows_of(&windows[rows.source[i] as usize], rows.precursor_mz[i]);
     let im = apex_ims(rows, inputs, prm, n_sources)?;
+    // A row whose score, precursor m/z or apex is not a number neither lends nor is
+    // examined: no comparison with it holds, so as a lender it would outscore every
+    // candidate at every retention time, and as a candidate it would borrow from all.
+    let usable = |i: usize| {
+        rows.score[i].is_finite() && rows.precursor_mz[i].is_finite() && rows.apex_rt[i].is_finite()
+    };
 
-    // The label-blind region of each run: its top `region x accepted` rows by score.
+    // The label-blind region of each run: its top `region x accepted` rows by score, equal
+    // scores by candidate and peak rather than by where the rows happen to sit in the table.
     let mut by_source: Vec<Vec<u32>> = vec![Vec::new(); n_sources];
     for i in 0..n {
         by_source[rows.source[i] as usize].push(i as u32);
@@ -459,9 +477,13 @@ pub fn flag(rows: &ShadowRows, inputs: &ShadowInputs, prm: ShadowParams) -> Resu
     let mut in_region = vec![false; n];
     for idx in by_source.iter_mut() {
         let nacc = idx.iter().filter(|&&i| rows.accepted[i as usize]).count();
+        idx.retain(|&i| usable(i as usize));
         idx.sort_by(|&a, &b| {
-            rows.score[b as usize]
-                .total_cmp(&rows.score[a as usize])
+            let (a, b) = (a as usize, b as usize);
+            rows.score[b]
+                .total_cmp(&rows.score[a])
+                .then(rows.cid[a].cmp(&rows.cid[b]))
+                .then(rows.peak_rank[a].cmp(&rows.peak_rank[b]))
                 .then(a.cmp(&b))
         });
         for &i in idx.iter().take(prm.region.saturating_mul(nacc)) {
@@ -469,11 +491,12 @@ pub fn flag(rows: &ShadowRows, inputs: &ShadowInputs, prm: ShadowParams) -> Resu
         }
     }
 
-    // Lenders per (run, window): (apex_rt, score, cid, base), ascending by apex_rt.
+    // Lenders per (run, window), in every window that holds them: (apex_rt, score, cid,
+    // base), ascending by apex_rt.
     let mut lenders: HashMap<(u32, u32), Vec<Lender>> = HashMap::new();
     for i in 0..n {
-        if rows.accepted[i] {
-            if let Some(w) = win(i) {
+        if rows.accepted[i] && usable(i) {
+            for w in wins(i) {
                 lenders.entry((rows.source[i], w)).or_default().push((
                     rows.apex_rt[i],
                     rows.score[i],
@@ -506,7 +529,7 @@ pub fn flag(rows: &ShadowRows, inputs: &ShadowInputs, prm: ShadowParams) -> Resu
     let mut q1_lenders: Vec<Vec<usize>> = vec![Vec::new(); n_sources];
     if prm.q1 {
         for i in 0..n {
-            if rows.accepted[i] {
+            if rows.accepted[i] && usable(i) {
                 q1_lenders[rows.source[i] as usize].push(i);
             }
         }
@@ -536,29 +559,39 @@ pub fn flag(rows: &ShadowRows, inputs: &ShadowInputs, prm: ShadowParams) -> Resu
                     prm,
                 );
             }
-            let (Some(w), Some(own)) = (win(i), frags.get(&rows.cid[i])) else {
-                return false;
-            };
-            let Some(cands) = lenders.get(&(rows.source[i], w)) else {
+            let Some(own) = frags.get(&rows.cid[i]) else {
                 return false;
             };
             let rt = rows.apex_rt[i];
-            let lo = cands.partition_point(|c| c.0 < rt - prm.rt_s);
-            let mut pool: Vec<f64> = Vec::new();
-            for c in &cands[lo..] {
-                if c.0 > rt + prm.rt_s {
-                    break;
-                }
-                if c.2 == rows.cid[i] || c.3 == rows.base[i] || c.1 <= rows.score[i] {
+            // The lenders of every window that holds the row, each once (a lender in two
+            // of them is one lender).
+            let mut from: Vec<u32> = Vec::new();
+            for w in wins(i) {
+                let Some(cands) = lenders.get(&(rows.source[i], w)) else {
                     continue;
-                }
-                // The 1/K0 term: a lender separated in mobility shares no fragment peak.
-                if let (Some(a), Some(b)) = (apex_im(&im, i), c.4) {
-                    if (a - b).abs() > prm.im_tol {
+                };
+                let lo = cands.partition_point(|c| c.0 < rt - prm.rt_s);
+                for c in &cands[lo..] {
+                    if c.0 > rt + prm.rt_s {
+                        break;
+                    }
+                    if c.2 == rows.cid[i] || c.3 == rows.base[i] || c.1 <= rows.score[i] {
                         continue;
                     }
+                    // The 1/K0 term: a lender separated in mobility shares no fragment peak.
+                    if let (Some(a), Some(b)) = (apex_im(&im, i), c.4) {
+                        if (a - b).abs() > prm.im_tol {
+                            continue;
+                        }
+                    }
+                    from.push(c.2);
                 }
-                if let Some(f) = frags.get(&c.2) {
+            }
+            from.sort_unstable();
+            from.dedup();
+            let mut pool: Vec<f64> = Vec::new();
+            for c in &from {
+                if let Some(f) = frags.get(c) {
                     pool.extend_from_slice(f);
                 }
             }
@@ -578,11 +611,31 @@ mod tests {
 
     #[test]
     fn windows_and_shared_fragments() {
-        let w = vec![(400.0, 420.0), (420.0, 440.0)];
-        assert_eq!(window_of(&w, 399.9), None);
-        assert_eq!(window_of(&w, 400.0), Some(0));
-        assert_eq!(window_of(&w, 420.0), Some(1));
-        assert_eq!(window_of(&w, 440.0), None);
+        let lookup = |w: &[(f64, f64)]| {
+            let id: Vec<u32> = (0..w.len() as u32).collect();
+            let (lo, hi): (Vec<f64>, Vec<f64>) = w.iter().copied().unzip();
+            WindowLookup::new(&id, &lo, &hi)
+        };
+        let w = lookup(&[(400.0, 420.0), (420.0, 440.0)]);
+        assert_eq!(windows_of(&w, 399.9), Vec::<u32>::new());
+        assert_eq!(windows_of(&w, 400.0), vec![0]);
+        assert_eq!(windows_of(&w, 420.0), vec![1]);
+        assert_eq!(windows_of(&w, 440.0), Vec::<u32>::new());
+        assert_eq!(windows_of(&w, f64::NAN), Vec::<u32>::new());
+        // Staggered, nested and slots sharing a range: every window that holds the m/z.
+        let w = lookup(&[
+            (400.0, 420.0),
+            (410.0, 430.0),
+            (500.0, 600.0),
+            (520.0, 540.0),
+            (700.0, 725.0),
+            (700.0, 725.0),
+        ]);
+        assert_eq!(windows_of(&w, 405.0), vec![0]);
+        assert_eq!(windows_of(&w, 415.0), vec![0, 1]);
+        assert_eq!(windows_of(&w, 530.0), vec![2, 3]);
+        assert_eq!(windows_of(&w, 560.0), vec![2]);
+        assert_eq!(windows_of(&w, 710.0), vec![4, 5]);
         let pool = vec![300.0, 500.0, 700.0];
         // 10 ppm of 500 is 0.005
         assert_eq!(n_shared(&[300.002, 500.004, 600.0, 700.01], &pool, 10.0), 2);
@@ -711,12 +764,145 @@ mod tests {
             flag(&rows, &inputs, prm(true)).unwrap(),
             vec![false, true, false]
         );
-        // The window test: the precursors 2.3 m/z apart are in different windows of the
-        // sweep, so nothing is demoted.
-        assert_eq!(flag(&rows, &inputs, prm(false)).unwrap(), vec![false; 3]);
+        // The window test: the precursors 2.3 m/z apart share two of the sweep's overlapping
+        // windows, and it cannot read where the shared signal sits, so both borrowers go.
+        assert_eq!(
+            flag(&rows, &inputs, prm(false)).unwrap(),
+            vec![false, true, true]
+        );
         // Without the decisions the run keeps the window test.
         let bare = ShadowInputs::new(&frag, &windows);
-        assert_eq!(flag(&rows, &bare, prm(true)).unwrap(), vec![false; 3]);
+        assert_eq!(
+            flag(&rows, &bare, prm(true)).unwrap(),
+            vec![false, true, true]
+        );
+    }
+
+    /// One run of `rows` (`(cid, precursor m/z, score, accepted)`, each its own base peptide,
+    /// all at one apex) against `windows` and the candidates' `fragments`, flagged per row.
+    fn flag_rows(
+        name: &str,
+        windows: &[(f64, f64)],
+        fragments: &[(u32, [f64; 4])],
+        rows: &[(u32, f64, f64, bool)],
+        region: usize,
+    ) -> Vec<bool> {
+        use mumdia_io::table::{write_table, Col};
+        let win = scratch(&format!("{name}_iw.parquet"));
+        write_table(
+            &win,
+            vec![
+                Col::F64("lower".into(), windows.iter().map(|w| w.0).collect()),
+                Col::F64("upper".into(), windows.iter().map(|w| w.1).collect()),
+            ],
+        )
+        .unwrap();
+        let frag = scratch(&format!("{name}_frag.parquet"));
+        write_table(
+            &frag,
+            vec![
+                Col::U32(
+                    "candidate_id".into(),
+                    fragments.iter().flat_map(|f| [f.0; 4]).collect(),
+                ),
+                Col::F64("mz".into(), fragments.iter().flat_map(|f| f.1).collect()),
+            ],
+        )
+        .unwrap();
+        let n = rows.len();
+        let cid: Vec<u32> = rows.iter().map(|r| r.0).collect();
+        let mz: Vec<f64> = rows.iter().map(|r| r.1).collect();
+        let score: Vec<f64> = rows.iter().map(|r| r.2).collect();
+        let accepted: Vec<bool> = rows.iter().map(|r| r.3).collect();
+        let (source, apex, peak_rank) = (vec![0u32; n], vec![100.0; n], vec![0i32; n]);
+        let windows = vec![win];
+        flag(
+            &ShadowRows {
+                source: &source,
+                cid: &cid,
+                base: &cid,
+                apex_rt: &apex,
+                precursor_mz: &mz,
+                score: &score,
+                accepted: &accepted,
+                peak_rank: &peak_rank,
+            },
+            &ShadowInputs::new(&frag, &windows),
+            ShadowParams {
+                min_shared: 3,
+                ppm: 10.0,
+                rt_s: 3.0,
+                region,
+                im_tol: 0.0,
+                q1: false,
+            },
+        )
+        .unwrap()
+    }
+
+    /// A lender lends in every window that holds it, and a candidate borrows in every window
+    /// that holds it: one in the overlap of two staggered windows reaches a candidate in the
+    /// lower one alone, and the outer part of a nested pair is a window too. A row whose
+    /// score or precursor m/z is not a number neither lends nor is flagged.
+    #[test]
+    fn overlapping_and_nested_windows_lend_in_every_window() {
+        let a = [200.0, 300.0, 400.0, 500.0];
+        let a3 = [200.001, 300.001, 400.001, 650.0];
+        let c = [210.0, 310.0, 410.0, 510.0];
+        let c3 = [210.001, 310.001, 410.001, 660.0];
+        let d = [220.0, 320.0, 420.0, 520.0];
+        let d3 = [220.001, 320.001, 420.001, 670.0];
+        let fragments = [
+            (1, a),
+            (2, a3),
+            (3, c),
+            (4, c3),
+            (5, c3),
+            (6, d),
+            (7, d3),
+            (8, a3),
+        ];
+        let rows = [
+            (1, 415.0, 0.99, true),     // lender in the overlap of the staggered windows
+            (2, 405.0, 0.9, false),     // the lower window alone: borrows from 1
+            (3, 550.0, 0.99, true),     // lender in the outer window of the nested pair alone
+            (4, 530.0, 0.9, false),     // in both nested windows: borrows from 3
+            (5, 560.0, 0.9, false),     // the outer window alone: borrows from 3
+            (6, 405.0, f64::NAN, true), // an accepted row without a score lends nothing
+            (7, 407.0, 0.9, false),     // shares three fragments with 6 only
+            (8, f64::NAN, 0.9, false),  // no precursor m/z: in no window
+        ];
+        let windows = [
+            (400.0, 420.0),
+            (410.0, 430.0),
+            (500.0, 600.0),
+            (520.0, 540.0),
+        ];
+        assert_eq!(
+            flag_rows("overlap", &windows, &fragments, &rows, 8),
+            vec![false, true, false, true, true, false, false, false]
+        );
+    }
+
+    /// Equal scores at the edge of the examined region go by candidate, so the rows flagged
+    /// do not depend on the order the table holds them in.
+    #[test]
+    fn the_examined_region_breaks_score_ties_by_candidate() {
+        let a = [200.0, 300.0, 400.0, 500.0];
+        let a3 = [200.001, 300.001, 400.001, 650.0];
+        let fragments = [(1, a), (2, a3), (3, a3)];
+        let windows = [(400.0, 420.0)];
+        // One accepted row and a region of two: the lender and one of the two tied borrowers.
+        let lender = (1, 410.0, 0.99, true);
+        let (two, three) = ((2, 405.0, 0.9, false), (3, 406.0, 0.9, false));
+        assert_eq!(
+            flag_rows("tie_a", &windows, &fragments, &[lender, two, three], 2),
+            vec![false, true, false]
+        );
+        assert_eq!(
+            flag_rows("tie_b", &windows, &fragments, &[lender, three, two], 2),
+            vec![false, false, true]
+        );
     }
 
     #[test]

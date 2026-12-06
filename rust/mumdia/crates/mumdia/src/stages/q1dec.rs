@@ -111,27 +111,40 @@ fn mutual_links(a: &[Peak], b: &[Peak], tol_ppm: f64) -> Vec<u32> {
 
 /// The segments `[a, b)` of the intensities `v` of one trace, split after each local minimum
 /// below [`VALLEY`] of the smaller of the maximum before it (since the last split) and the
-/// maximum after it.
+/// next local maximum after it: the top of the rise that starts at the minimum. The next
+/// maximum, not the largest further on: against that one, every dip on the flank of a peak
+/// that precedes a taller one reads as a valley and cuts the flank off its own peak. Linear
+/// in the trace's length.
 fn segments(v: &[f64]) -> Vec<(usize, usize)> {
     let n = v.len();
     let mut cuts = vec![0usize];
-    for q in 1..n.saturating_sub(1) {
-        if v[q] < v[q - 1] && v[q] <= v[q + 1] {
-            let start = *cuts.last().expect("cuts start with 0");
-            let left = v[start..q].iter().copied().fold(0.0f64, f64::max);
-            let right = v[q + 1..].iter().copied().fold(0.0f64, f64::max);
-            if v[q] < VALLEY * left.min(right) {
+    // The maximum since the last split, over the points before `q`.
+    let mut left = 0.0f64;
+    for q in 0..n {
+        if q >= 1 && q + 1 < n && v[q] < v[q - 1] && v[q] <= v[q + 1] {
+            let mut k = q + 1;
+            while k + 1 < n && v[k + 1] >= v[k] {
+                k += 1;
+            }
+            if v[q] < VALLEY * left.min(v[k]) {
                 cuts.push(q + 1);
+                left = 0.0;
+                continue;
             }
         }
+        left = left.max(v[q]);
     }
     cuts.push(n);
     cuts.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
-/// A centroid offset `dx` (m/z) at step spacing `step` as stored.
+/// A centroid offset `dx` (m/z) at step spacing `step` as stored; 0 without a step to
+/// measure it in (a sweep of one target).
 #[inline]
 fn encode(dx: f64, step: f64) -> i8 {
+    if step.is_nan() || step <= 0.0 {
+        return 0;
+    }
     let u = (dx / step * UNITS_PER_STEP).round();
     u.clamp(-127.0, 127.0) as i8
 }
@@ -333,8 +346,12 @@ pub(crate) fn fragment_centre_weights(
 /// Units of a stored fragment-centre shift per step.
 pub const SHIFT_UNITS_PER_STEP: f64 = 16.0;
 
-/// A fragment centre against its candidate's centre (m/z), as stored at step `step`.
+/// A fragment centre against its candidate's centre (m/z), as stored at step `step`; 0
+/// without a step to measure it in.
 pub fn encode_shift(dx: f64, step: f64) -> i8 {
+    if step.is_nan() || step <= 0.0 {
+        return 0;
+    }
     (dx / step * SHIFT_UNITS_PER_STEP)
         .round()
         .clamp(-127.0, 127.0) as i8
@@ -383,9 +400,23 @@ pub const Q1D_COLUMNS: &[&str] = &[
 
 /// Cycles either side of the apex cycle [`row_evidence`] reads.
 pub const EVIDENCE_CYCLES: u32 = 2;
-/// Steps either side of the step nearest the precursor [`row_evidence`] considers (those
-/// whose window as read covers the precursor are read).
+/// Fewest steps either side of the step nearest the precursor [`row_evidence`] considers
+/// (those whose window as read covers the precursor are read): enough for a window up to
+/// four steps in half-width, and [`evidence_steps`] widens it for a wider one.
 const EVIDENCE_STEPS: i64 = 4;
+
+/// The steps either side of the step nearest the precursor that can cover it, for a window
+/// of half-width `half_width` (m/z) on a sweep of `n_steps` steps `step` m/z apart: the
+/// half-width in steps, rounded up, and at least [`EVIDENCE_STEPS`] (so every window that fits
+/// in those reads exactly the scans it always did).
+fn evidence_steps(half_width: f64, step: f64, n_steps: usize) -> i64 {
+    let wide = half_width / step;
+    if step > 0.0 && wide.is_finite() {
+        (wide.ceil() as i64).clamp(EVIDENCE_STEPS, EVIDENCE_STEPS.max(n_steps as i64))
+    } else {
+        EVIDENCE_STEPS
+    }
+}
 
 /// The `q1d_*` values of a row without evidence (its apex not in the sweep).
 pub fn empty_evidence() -> Vec<f64> {
@@ -423,10 +454,18 @@ pub fn row_evidence(
     let (mut cons, mut seen) = (vec![false; nf], vec![false; nf]);
     let (mut all_i, mut cons_i, mut apex_all, mut apex_cons) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let mid = grid.nearest_step(pm) as i64;
+    // The apex scan's window as read gives the half-width (`scan_cycle` is per scan, so the
+    // index is in range).
+    let radius = scans.get(apex_scan).map_or(EVIDENCE_STEPS, |s| {
+        let half = 0.5 * (s.window.upper_mz - s.window.lower_mz);
+        evidence_steps(half, gate.dec.step_mz, grid.n_steps)
+    });
     let first = c0.saturating_sub(EVIDENCE_CYCLES);
-    let last = (c0 + EVIDENCE_CYCLES).min(grid.n_cycles.saturating_sub(1) as u32);
+    let last = c0
+        .saturating_add(EVIDENCE_CYCLES)
+        .min(grid.n_cycles.saturating_sub(1) as u32);
     for cy in first..=last {
-        for s in (mid - EVIDENCE_STEPS)..=(mid + EVIDENCE_STEPS) {
+        for s in (mid - radius)..=(mid + radius) {
             if s < 0 {
                 continue;
             }
@@ -630,6 +669,43 @@ mod tests {
         assert!((cen(7) - cen(9)).abs() < 1e-9);
         // Deterministic.
         assert_eq!(annotate_run(&refs, &target, step, 20.0), off);
+    }
+
+    /// A dip on the flank of a peak is measured against the bump right after it, not against
+    /// a taller peak further on, so the flank stays with its peak; a real valley still cuts.
+    #[test]
+    fn a_flank_dip_before_a_taller_peak_is_not_a_valley() {
+        assert_eq!(
+            segments(&[100.0, 40.0, 45.0, 5.0, 100.0]),
+            vec![(0, 4), (4, 5)]
+        );
+        // Two bumps with a dip between them, as before.
+        let two = [10.0, 60.0, 100.0, 60.0, 10.0, 5.0, 60.0, 90.0, 60.0, 10.0];
+        assert_eq!(segments(&two), vec![(0, 6), (6, 10)]);
+        // The maximum before a dip is the one since the last split.
+        assert_eq!(
+            segments(&[100.0, 5.0, 20.0, 9.0, 30.0]),
+            vec![(0, 2), (2, 4), (4, 5)]
+        );
+        assert_eq!(segments(&[5.0, 4.0, 3.0]), vec![(0, 3)]);
+        assert_eq!(segments(&[]), vec![(0, 0)]);
+    }
+
+    /// The steps read either side of the precursor follow the window's width in steps, never
+    /// fewer than the four every narrower window reads, and a sweep without a step stores 0.
+    #[test]
+    fn the_evidence_radius_follows_the_window_and_no_step_stores_zero() {
+        assert_eq!(evidence_steps(1.9, 0.76, 663), EVIDENCE_STEPS);
+        assert_eq!(evidence_steps(3.0, 0.76, 663), EVIDENCE_STEPS);
+        assert_eq!(evidence_steps(5.0, 0.76, 663), 7);
+        assert_eq!(evidence_steps(5.0, 0.76, 5), 5);
+        assert_eq!(evidence_steps(5.0, 0.0, 663), EVIDENCE_STEPS);
+        assert_eq!(evidence_steps(f64::NAN, 0.76, 663), EVIDENCE_STEPS);
+        assert_eq!(encode(0.38, 0.76), 4);
+        assert_eq!(encode(0.38, 0.0), 0);
+        assert_eq!(encode_shift(0.38, 0.76), 8);
+        assert_eq!(encode_shift(0.38, 0.0), 0);
+        assert_eq!(encode_shift(0.38, f64::NAN), 0);
     }
 
     #[test]
