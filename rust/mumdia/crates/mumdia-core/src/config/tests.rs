@@ -2410,13 +2410,13 @@ fn seed_and_im_calibration_keys_leave_the_default_config_hash_alone() {
 #[test]
 fn the_anchor_x_filter_leaves_the_default_config_hash_alone() {
     let d = Config::default();
-    assert!(!d.rt_im_train.anchor_x_filter);
+    assert!(d.rt_im_train.anchor_x_filter);
     let canon = d.canonical_json();
     assert!(!canon.contains("anchor_x_filter"), "{canon}");
-    let explicit = Config::from_json(r#"{"rt_im_train":{"anchor_x_filter":false}}"#).unwrap();
+    let explicit = Config::from_json(r#"{"rt_im_train":{"anchor_x_filter":true}}"#).unwrap();
     assert_eq!(explicit.canonical_json(), canon);
-    let on = Config::from_json(r#"{"rt_im_train":{"anchor_x_filter":true}}"#).unwrap();
-    assert!(on.canonical_json().contains(r#""anchor_x_filter":true"#));
+    let off = Config::from_json(r#"{"rt_im_train":{"anchor_x_filter":false}}"#).unwrap();
+    assert!(off.canonical_json().contains(r#""anchor_x_filter":false"#));
 }
 
 /// The `localise` section is omitted from the canonical configuration while every key is
@@ -2554,7 +2554,7 @@ fn extraction_and_feature_im_keys_leave_the_default_config_hash_alone() {
     assert_eq!(d.extract.im_gate, ImGate::Off);
     assert_eq!(d.features.im_features, ImFeatures::Off);
     assert_eq!(d.search_seed.frag_tol_mad_k, 0.0);
-    assert_eq!(d.rescore.shadow_im_tolerance, 0.0);
+    assert_eq!(d.rescore.shadow_im_tolerance, 0.03);
     let canon = d.canonical_json();
     for key in [
         "im_gate",
@@ -2566,7 +2566,7 @@ fn extraction_and_feature_im_keys_leave_the_default_config_hash_alone() {
     }
     let explicit = Config::from_json(
         r#"{"extract":{"im_gate":"off"},"features":{"im_features":"off"},
-                "search_seed":{"frag_tol_mad_k":0.0},"rescore":{"shadow_im_tolerance":0.0}}"#,
+                "search_seed":{"frag_tol_mad_k":0.0},"rescore":{"shadow_im_tolerance":0.03}}"#,
     )
     .unwrap();
     assert_eq!(explicit.canonical_json(), canon);
@@ -2587,6 +2587,10 @@ fn extraction_and_feature_im_keys_leave_the_default_config_hash_alone() {
         (
             r#"{"search_seed":{"frag_tol_mad_k":4.0}}"#,
             r#""frag_tol_mad_k":4.0"#,
+        ),
+        (
+            r#"{"rescore":{"shadow_im_tolerance":0.0}}"#,
+            r#""shadow_im_tolerance":0.0"#,
         ),
         (
             r#"{"rescore":{"shadow_im_tolerance":0.02}}"#,
