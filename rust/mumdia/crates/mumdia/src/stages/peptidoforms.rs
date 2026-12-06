@@ -471,7 +471,6 @@ pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
     let (mut id_c, mut pepid_c, mut base_c) = (Vec::new(), Vec::new(), Vec::new());
     let (mut pep_c, mut pform_c, mut charge_c) = (Vec::new(), Vec::new(), Vec::new());
     let (mut label_c, mut prot_c) = (Vec::new(), Vec::new());
-    let mut next: u32 = 0;
 
     for row in 0..t.nrows {
         let pep = &peptide[row];
@@ -585,8 +584,16 @@ pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
                         }
                     }
                 }
-                id_c.push(next);
-                next += 1;
+                // The id is the row's index; `next += 1` wrapped past the u32 range.
+                let id = u32::try_from(id_c.len()).map_err(|_| {
+                    anyhow::anyhow!(
+                        "peptidoforms: more than {} peptidoform rows, which their id column \
+                         cannot number; narrow the search space (variable modifications, \
+                         charge range, digest) or split the FASTA",
+                        u32::MAX
+                    )
+                })?;
+                id_c.push(id);
                 pepid_c.push(pep_id[row]);
                 base_c.push(base_pep_id);
                 pep_c.push(pep.clone());

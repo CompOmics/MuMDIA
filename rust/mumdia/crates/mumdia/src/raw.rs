@@ -427,15 +427,24 @@ fn newest_mtime(path: &Path) -> Option<std::time::SystemTime> {
     let md = std::fs::metadata(path).ok()?;
     let mut newest = md.modified().ok()?;
     if md.is_dir() {
-        // One level is enough for every layout here: the acquisition files sit
-        // directly in the `.d` / `.raw` directory, and a full recursive walk of a
-        // multi-gigabyte directory to answer a caching question is not worth it.
-        if let Ok(entries) = std::fs::read_dir(path) {
+        // Every level: Bruker and Waters keep the acquisition files directly in the
+        // folder, but an Agilent `.d` keeps them in `AcqData/`, one level down, where a
+        // rewritten scan file did not make the converted mzML stale. A vendor folder
+        // holds tens of files, and only their metadata is read. A link is not followed,
+        // so a loop cannot form.
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
             for e in entries.flatten() {
                 if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
                     if t > newest {
                         newest = t;
                     }
+                }
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(e.path());
                 }
             }
         }
@@ -446,14 +455,15 @@ fn newest_mtime(path: &Path) -> Option<std::time::SystemTime> {
 /// Can this directory be written to? Answered by trying, because a permission bit
 /// is not the whole story on a network share.
 fn is_writable(dir: &Path) -> bool {
-    let probe = dir.join(".mumdia-write-probe");
-    match std::fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
+    // A name of its own. With one fixed name, two conversions probing a directory at the
+    // same time met each other's file while it was being deleted, which Windows answers
+    // with "access denied": a writable folder read as read-only, and the conversion went
+    // to the fallback directory.
+    let probe = dir.join(format!(".mumdia-write-probe-{}", unique_tag()));
+    let written = std::fs::write(&probe, b"").is_ok();
+    // Removed whatever the write returned: a failed write can still have created it.
+    let _ = std::fs::remove_file(&probe);
+    written
 }
 
 /// Say, once and loudly, that ion mobility is discarded.
@@ -529,8 +539,21 @@ fn path_discriminator(input: &Path) -> String {
         .canonicalize()
         .unwrap_or_else(|_| input.to_path_buf())
         .to_string_lossy()
-        .to_lowercase();
-    mumdia_io::hash::blake3_str(&abs)[..8].to_string()
+        .into_owned();
+    mumdia_io::hash::blake3_str(&fold_case(&abs))[..8].to_string()
+}
+
+/// `s` as the platform's filesystems compare names: lower-cased on Windows and macOS,
+/// where `Sample.raw` and `sample.raw` are one file, and unchanged elsewhere, where they
+/// are two. Folding everywhere gave two Linux inputs that differ in case one
+/// discriminator; folding nowhere let `Sample.raw` and `sample.d` share one mzML on
+/// Windows.
+fn fold_case(s: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(any(windows, target_os = "macos")) {
+        std::borrow::Cow::Owned(s.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
 }
 
 /// Is there another vendor input in `dir` that would produce the same mzML name?
@@ -541,12 +564,23 @@ fn stem_is_ambiguous(dir: &Path, stem: &str, this: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
+    // `this` is left out by its file name, as the platform compares names: every entry is
+    // in `dir` already, and a comparison of whole paths made a bare `sample.raw` (listed
+    // as `./sample.raw`) or `SAMPLE.raw` given for `sample.raw` collide with itself.
+    let name = |p: &Path| {
+        p.file_name()
+            .map(|n| fold_case(&n.to_string_lossy()).into_owned())
+    };
+    let this_name = name(this);
     entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.as_path() != this)
+        .filter(|p| name(p) != this_name)
         .filter(|p| detect(&p.to_string_lossy()).needs_conversion())
-        .any(|p| p.file_stem().is_some_and(|f| f.to_string_lossy() == stem))
+        .any(|p| {
+            p.file_stem()
+                .is_some_and(|f| fold_case(&f.to_string_lossy()) == fold_case(stem))
+        })
 }
 
 /// Name the missing `.wiff.scan` when a SCIEX conversion fails without one.
@@ -571,6 +605,25 @@ fn sciex_scan_hint(src: &Path) -> Option<String> {
          msconvert cannot convert a .wiff without it; copy both files together.",
         scan.display()
     ))
+}
+
+/// Call `f` with every line of `stream`, bytes that are not UTF-8 replaced.
+///
+/// `BufRead::lines` returns an error for a line that is not UTF-8, and the drain stopped
+/// at the first one: a converter that printed a path in the system code page (an accented
+/// folder name under CP1252) or a localised message then wrote into a pipe nobody read,
+/// and stopped, or was killed, with its diagnostics lost. Reading goes on to the end of
+/// the stream here; only a read error of the pipe itself ends it.
+fn for_each_line_lossy(stream: impl std::io::Read, mut f: impl FnMut(&str)) {
+    let mut reader = BufReader::new(stream);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => f(String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r'])),
+        }
+    }
 }
 
 /// The name a conversion writes to before the rename to `out_name`.
@@ -781,7 +834,7 @@ fn lock_is_stale(lock: &Path, out: &Path) -> bool {
     if written_recently(lock) {
         return false;
     }
-    let dir = lock.parent().unwrap_or(Path::new("."));
+    let dir = mumdia_io::parent_or_dot(lock);
     let prefix = partial_prefix(out);
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
@@ -961,7 +1014,9 @@ pub fn ensure_mzml(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "converted".to_string());
-    let src_dir = src.parent().unwrap_or(Path::new("."));
+    // `.` for a bare `sample.raw`: its `parent()` is the empty path, which no directory
+    // listing opens and which a converter cannot take as its output directory.
+    let src_dir = mumdia_io::parent_or_dot(src);
 
     // The converted name. Plain `<stem>.mzML` is the useful default -- it is what
     // msconvert would have produced and what a user expects to find beside their data
@@ -1152,17 +1207,17 @@ msconvert was not usable either: {e}"
     {
         readers.push(std::thread::spawn(move || {
             let mut tail: Vec<String> = Vec::new();
-            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            for_each_line_lossy(stream, |line| {
                 let line = line.trim().to_string();
                 if line.is_empty() {
-                    continue;
+                    return;
                 }
                 info!(target: "vendor_converter", "{line}");
                 tail.push(line);
                 if tail.len() > 40 {
                     tail.remove(0);
                 }
-            }
+            });
             tail
         }));
     }
@@ -1694,6 +1749,68 @@ mod tests {
     }
 
     #[test]
+    fn staleness_looks_into_the_folders_of_a_directory_input() {
+        // An Agilent `.d` keeps its scans in `AcqData/`, one level down.
+        let d = tmp("nested-staleness");
+        let acq = d.join("run.d").join("AcqData");
+        std::fs::create_dir_all(&acq).unwrap();
+        std::fs::write(acq.join("MSScan.bin"), b"v1").unwrap();
+        let mzml = d.join("run.mzML");
+        std::fs::write(&mzml, b"converted").unwrap();
+        assert!(is_newer_than(&mzml, &d.join("run.d")));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(acq.join("MSScan.bin"), b"v2").unwrap();
+        assert!(
+            !is_newer_than(&mzml, &d.join("run.d")),
+            "a rewritten file in a folder of the .d must invalidate the cached mzML"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn converter_output_that_is_not_utf8_is_read_to_the_end() {
+        // A path in the system code page (CP1252 bytes 0xE9 and 0xF4, which are not
+        // UTF-8) between two ordinary lines, CRLF line ends, and a last line without one.
+        let bytes: &[u8] = b"first\r\nreading D\xe9p\xf4t/run.raw\r\n\r\nlast";
+        let mut lines: Vec<String> = Vec::new();
+        for_each_line_lossy(bytes, |l| lines.push(l.to_string()));
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[0], "first");
+        assert!(lines[1].starts_with("reading D") && lines[1].ends_with("t/run.raw"));
+        assert!(
+            lines[1].contains('\u{fffd}'),
+            "the bytes are replaced, not dropped"
+        );
+        assert_eq!(lines[2], "");
+        assert_eq!(lines[3], "last");
+    }
+
+    #[test]
+    fn names_are_compared_the_way_the_platform_compares_them() {
+        let d = tmp("stem-case");
+        let raw = d.join("Sample.raw");
+        std::fs::write(&raw, b"x").unwrap();
+        let dotd = d.join("sample.d");
+        std::fs::create_dir_all(&dotd).unwrap();
+        std::fs::write(dotd.join("analysis.tdf"), b"x").unwrap();
+        // One mzML name on Windows and macOS (`Sample.mzML` is `sample.mzML` there), two
+        // on Linux.
+        let one_name = cfg!(any(windows, target_os = "macos"));
+        assert_eq!(stem_is_ambiguous(&d, "Sample", &raw), one_name);
+        assert_eq!(stem_is_ambiguous(&d, "sample", &dotd), one_name);
+        // And two inputs that differ in case alone are two files where case matters.
+        let (upper, lower) = (
+            Path::new("/definitely/not/here/A.raw"),
+            Path::new("/definitely/not/here/a.raw"),
+        );
+        assert_eq!(
+            path_discriminator(upper) == path_discriminator(lower),
+            one_name
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn staleness_of_a_directory_input_looks_inside_it() {
         // A `.d` directory's own mtime does not necessarily change when a contained
         // acquisition file is rewritten, so a stale mzML would have looked reusable.
@@ -1719,9 +1836,19 @@ mod tests {
     fn a_writable_directory_is_detected_by_writing_to_it() {
         let d = tmp("writable");
         assert!(is_writable(&d));
-        // And the probe file must not survive the check.
-        assert!(!d.join(".mumdia-write-probe").exists());
+        // And no probe file must survive the check, whatever it was called.
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         assert!(!is_writable(&d.join("does-not-exist")));
+        // Many probes of one directory at once all find it writable: with one shared probe
+        // name they deleted each other's file.
+        let all_writable = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| s.spawn(|| (0..50).all(|_| is_writable(&d))))
+                .collect();
+            handles.into_iter().all(|h| h.join().unwrap())
+        });
+        assert!(all_writable);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1881,6 +2008,40 @@ mod tests {
         assert!(!stem_is_ambiguous(&e, "sample", &only));
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&e);
+    }
+
+    #[test]
+    fn an_input_is_never_ambiguous_with_itself_however_its_path_is_spelt() {
+        // One vendor input alone in its folder. `ensure_mzml` lists the folder as
+        // `parent_or_dot` gives it, so a bare `sample.raw` is listed as `./sample.raw`,
+        // and on Windows and macOS the name may be typed in another case than it has on
+        // disk: neither is a second input.
+        let d = tmp("stem-self");
+        std::fs::write(d.join("sample.raw"), b"x").unwrap();
+        for this in ["sample.raw", "./sample.raw", "SAMPLE.raw", "./Sample.RAW"] {
+            let stem = Path::new(this).file_stem().unwrap().to_string_lossy();
+            assert!(
+                !stem_is_ambiguous(&d, &stem, Path::new(this)),
+                "{this} collided with itself"
+            );
+        }
+        // A real second input of the same stem is still found, for a bare path too, and
+        // one that differs in case alone where the platform folds case.
+        let dotd = d.join("sample.d");
+        std::fs::create_dir_all(&dotd).unwrap();
+        std::fs::write(dotd.join("analysis.tdf"), b"x").unwrap();
+        for this in ["sample.raw", "./sample.raw", "sample.d"] {
+            assert!(stem_is_ambiguous(&d, "sample", Path::new(this)), "{this}");
+        }
+        std::fs::remove_dir_all(&dotd).unwrap();
+        let cased = d.join("Sample.d");
+        std::fs::create_dir_all(&cased).unwrap();
+        std::fs::write(cased.join("analysis.tdf"), b"x").unwrap();
+        assert_eq!(
+            stem_is_ambiguous(&d, "sample", Path::new("sample.raw")),
+            cfg!(any(windows, target_os = "macos"))
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -11,6 +11,7 @@
 //! are skipped: the `Evidence` struct carries only `seq_len`, not the stripped
 //! sequence or the ProForma modification list, so their evidence is unavailable.
 use super::Evidence;
+use crate::stats::fin as finite;
 use mumdia_core::constants::PROTON;
 
 pub const NAMES: &[&str] = &[
@@ -27,16 +28,6 @@ pub const NAMES: &[&str] = &[
     "n_matched_frags",
     "n_predicted_frags",
 ];
-
-/// Replace any non-finite (NaN/Inf) value with 0.0.
-#[inline]
-fn finite(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 pub fn values(e: &Evidence) -> Vec<f64> {
     // Seed corroboration.

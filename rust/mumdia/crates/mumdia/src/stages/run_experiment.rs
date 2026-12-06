@@ -633,6 +633,29 @@ fn seed_run(
     Ok(seed)
 }
 
+/// Sets a cancellation flag when dropped during a panic, and only then.
+struct CancelOnUnwind<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for CancelOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Whether a multi-head calibration wrote a library for any of the ungrouped runs in
+/// `run_dirs`: the library itself, or the `<library>.summary.json` the worker leaves beside
+/// every library it writes, which outlives the library under `output.retain` (that removes
+/// the library once the chains are done).
+fn multihead_library_written<'a>(run_dirs: impl IntoIterator<Item = &'a str>) -> bool {
+    run_dirs.into_iter().any(|dir| {
+        let lib = format!("{dir}/{}", rt_bootstrap::MULTIHEAD_LIBRARY);
+        std::path::Path::new(&lib).exists()
+            || std::path::Path::new(&format!("{lib}.summary.json")).exists()
+    })
+}
+
 /// Everything of an ungrouped run's chain after its seed: the optional RT-library
 /// adaptation, rt-im-train, extract, features and compete. Returns
 /// `(competed, chromatograms, adapted_library_if_produced)`.
@@ -1279,6 +1302,8 @@ pub fn condition_groups(conditions: &[Option<String>]) -> Vec<usize> {
 
 pub fn run(p: RunExperimentParams) -> Result<()> {
     let t0 = Instant::now();
+    // Early removals a failed run into this directory left recorded are not this run's.
+    crate::retain::begin(std::path::Path::new(p.out_dir));
     // The time from here to the first stage, by step (`prestage::PreStageTimer`).
     let mut pre = crate::prestage::PreStageTimer::start("run-experiment");
     // Same contract as the single-run orchestrator, and it matters more here: an
@@ -1885,6 +1910,9 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         }
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(if adapt0 { front_threads } else { total })
+            // Convert and seed run on these threads: the orchestrator steps every other
+            // pool gives this stack to (`sched::WORKER_STACK_BYTES`).
+            .stack_size(crate::sched::WORKER_STACK_BYTES)
             .build()
             .context("building the thread pool for the overlapped runs")?;
         // Set when run 1's RT adaptation fails: the fronts of runs 2..N then stop before
@@ -1962,6 +1990,10 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 }
                 r
             });
+            // A panic in the adaptation unwinds through this scope, which first joins the
+            // fronts: without the flag they would finish every remaining convert and seed
+            // before the panic was reported.
+            let _stop_fronts = CancelOnUnwind(&cancel);
             let adapted = adapt0.then(|| {
                 chain::adapt_rt_library(chain::AdaptParams {
                     cfg,
@@ -3133,6 +3165,27 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     // in the single-run manifest (docs/29 #15): which RT source the library carried,
     // which fragment predictor, and the classifier that actually ran.
     let deeplc_py = cfg.predict_frag.deeplc_python.as_deref();
+    // The multi-head calibration that RAN, not the one the configuration planned, as in the
+    // single-run manifest: when no run's seed had the anchors for it, no library was
+    // calibrated and every run read the retention times the library came with, which the
+    // branches after the multi-head ones name. A grouped run adapts per window group and
+    // is not looked into here.
+    let run_dirs: Vec<String> = names.iter().map(|nm| d(nm)).collect();
+    let mh_heads = if cfg.groups.window_groups > 1
+        || multihead_library_written(run_dirs.iter().map(String::as_str))
+    {
+        mh_heads
+    } else {
+        if mh_heads > 0 {
+            warn!(
+                heads = mh_heads,
+                "run-experiment: the multi-head retention-time calibration was planned and \
+                 ran for no run (no seed had the anchors); the manifest records the \
+                 library's own retention-time source"
+            );
+        }
+        0
+    };
     // `auto` decides per adapting run. Under `first_run_only` that is one run (`adapting`),
     // whose library records the choice; under `per_run` the runs may differ, and each library
     // says which.
@@ -3420,6 +3473,68 @@ mod tests {
     /// The second pass pads every run's traces for quantification, 3D or 4D: the pad
     /// depends on the quant integration window and `extract.emit_rt_window` only, never
     /// on the spectra (it used to be applied on runs with 1/K0 alone).
+    #[test]
+    fn the_manifest_names_a_multihead_calibration_only_where_one_wrote_a_library() {
+        let root = std::env::temp_dir().join(format!("mumdia_mh_written_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = |n: &str| {
+            let d = root.join(n);
+            std::fs::create_dir_all(&d).unwrap();
+            d.to_string_lossy().into_owned()
+        };
+        let (a, b) = (dir("run_a"), dir("run_b"));
+        // No run calibrated (no seed had the anchors): nothing was written.
+        assert!(!multihead_library_written([a.as_str(), b.as_str()]));
+        // One run did; the summary alone is evidence, as after `output.retain` removed the
+        // library, and so is the library alone.
+        let lib = format!("{b}/{}", rt_bootstrap::MULTIHEAD_LIBRARY);
+        std::fs::write(format!("{lib}.summary.json"), b"{}").unwrap();
+        assert!(multihead_library_written([a.as_str(), b.as_str()]));
+        assert!(!multihead_library_written([a.as_str()]));
+        std::fs::remove_file(format!("{lib}.summary.json")).unwrap();
+        std::fs::write(&lib, b"PAR1").unwrap();
+        assert!(multihead_library_written([a.as_str(), b.as_str()]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_panic_sets_the_cancel_flag_and_a_return_does_not() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = AtomicBool::new(false);
+        drop(CancelOnUnwind(&flag));
+        assert!(!flag.load(Ordering::SeqCst), "a normal return leaves it");
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _stop = CancelOnUnwind(&flag);
+            panic!("the adaptation panicked");
+        }));
+        assert!(unwound.is_err());
+        assert!(flag.load(Ordering::SeqCst), "an unwind sets it");
+    }
+
+    #[test]
+    fn a_failed_base_model_re_prediction_is_not_started_again() {
+        let mut cfg = Config::default();
+        cfg.predict_frag.deeplc_python = Some("mumdia-no-such-interpreter-for-this-test".into());
+        let out = std::env::temp_dir()
+            .join(format!("mumdia_base_irt_{}.parquet", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let base = chain::BaseIrt::new(out);
+        let first = base
+            .get(&cfg, "no_such_library.parquet", 1)
+            .unwrap_err()
+            .to_string();
+        assert!(!first.contains("failed earlier"), "{first}");
+        // Every later caller gets the first failure back, without a second worker.
+        for _ in 0..2 {
+            let again = base
+                .get(&cfg, "no_such_library.parquet", 1)
+                .unwrap_err()
+                .to_string();
+            assert!(again.contains("failed earlier in this run"), "{again}");
+        }
+    }
+
     #[test]
     fn the_second_pass_pads_the_traces_of_every_run() {
         let cfg = Config::default();

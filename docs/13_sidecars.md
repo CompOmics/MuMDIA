@@ -1094,7 +1094,8 @@ model as `mokapot-<MUMDIA_RESCORE_MODEL or logreg>`.
   359 GB per immunopeptidomics pool for the handoff alone. They are now removed once
   the worker's scores have passed `align_sidecar_scores`, and the entrapment worker's
   files as well; a handoff or fold-keys write that fails removes what it wrote. A
-  failed worker still leaves its input behind for a rerun; `MUMDIA_KEEP_HANDOFF=1`
+  failed worker still leaves its input behind for a rerun, unless it could not be
+  started at all, in which case nothing would read the files; `MUMDIA_KEEP_HANDOFF=1`
   keeps the files on success too. Before a byte is written, the engine asks for the
   free space of that directory (`storage::free_space`, the engine's one free-space
   function, which also answers for a `\\server\share` path; it used to ask the sidecar

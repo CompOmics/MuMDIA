@@ -8,6 +8,7 @@
 //! the `Evidence` struct in `stages/features.rs` for available evidence and the
 //! parent helpers `super::{mean, normalize_sum, best_xcorr, smooth3, peak_bounds}`.
 use super::Evidence;
+use crate::stats::fin as finite;
 
 pub const NAMES: &[&str] = &[
     "rt_error_signed",
@@ -24,15 +25,6 @@ pub const NAMES: &[&str] = &[
     "rt_diff_profile_apex",
     "predicted_rt_in_gradient",
 ];
-
-/// Replace non-finite values with 0.0.
-fn finite(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 /// RT width (seconds) of the peak spanned by `prof` at `frac` of apex height,
 /// measured against `axis`. Returns 0.0 on any degenerate input.

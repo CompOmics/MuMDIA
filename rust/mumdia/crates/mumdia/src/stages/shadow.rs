@@ -460,8 +460,7 @@ pub fn flag(rows: &ShadowRows, inputs: &ShadowInputs, prm: ShadowParams) -> Resu
     for idx in by_source.iter_mut() {
         let nacc = idx.iter().filter(|&&i| rows.accepted[i as usize]).count();
         idx.sort_by(|&a, &b| {
-            rows.score[b as usize]
-                .total_cmp(&rows.score[a as usize])
+            crate::stats::cmp_desc_nan_last_f64(rows.score[a as usize], rows.score[b as usize])
                 .then(a.cmp(&b))
         });
         for &i in idx.iter().take(prm.region.saturating_mul(nacc)) {

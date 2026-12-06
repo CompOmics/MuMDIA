@@ -282,6 +282,8 @@ pub fn run_hashed(p: PredictFragParams) -> Result<(Written, Written)> {
     raws.par_sort_by(|a, b| a.precursor_mz.total_cmp(&b.precursor_mz));
 
     let n = raws.len();
+    // `candidate_id` is the row index in a u32 column.
+    super::digest::ensure_ids_fit("predict-frag", "candidates", n, u32::MAX as usize)?;
     let total_frags: usize = raws.iter().map(|r| r.frags.len()).sum();
     let (mut cid, mut pfid, mut baseid) = (
         Vec::with_capacity(n),
@@ -941,9 +943,15 @@ impl FragRequest {
             .collect();
         let n_heuristic = covered.iter().filter(|c| c.1).count();
         if n_heuristic > 0 {
+            // The model of the predictor that ran: this named the MS2PIP model under
+            // AlphaPeptDeep as well.
+            let model = match self.model {
+                FragModel::Ms2pip => &p.cfg.ms2pip_model,
+                FragModel::Peptdeep => &p.cfg.peptdeep_model,
+            };
             tracing::warn!(
                 candidates = n_heuristic,
-                model = %p.cfg.ms2pip_model,
+                model = %model,
                 "predict-frag: the fragment model predicts no charge-2 series, so the charge-2 \
                  fragments of these candidates take the native heuristic, each charge group \
                  normalised to its own peak. On a whole-proteome FASTA library with 6 fragments \
@@ -984,7 +992,7 @@ impl FragRequest {
 /// target's N-terminal group at its own N-terminus, so the tagged signature still pairs
 /// them.
 fn mod_signature(peptidoform: &str) -> String {
-    let s = peptidoform.strip_prefix("DECOY_").unwrap_or(peptidoform);
+    let s = mumdia_core::constants::strip_decoy_prefix(peptidoform);
     let mut mods: Vec<String> = Vec::new();
     let mut rest = s;
     while let Some(open) = rest.find('[') {
@@ -1065,7 +1073,7 @@ fn keep_fragments(
     }
     // Top-N by predicted intensity, ties in fragment order (a stable sort).
     let mut order: Vec<usize> = (0..r.frags.len()).collect();
-    order.sort_by(|&a, &b| r.frag_int[b].total_cmp(&r.frag_int[a]));
+    order.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f32(r.frag_int[a], r.frag_int[b]));
     order.truncate(cfg.top_n_fragments);
     order.sort_unstable();
     // In-place gather: `order` is ascending and `order[dst] >= dst`, so a forward swap pass

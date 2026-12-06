@@ -14,6 +14,7 @@
 //! Contract: `NAMES` and `values(&Evidence)` return the same number of items in
 //! the same order. Names are globally unique, snake_case, and append-only.
 use super::Evidence;
+use crate::stats::fin;
 use crate::stats::pearson;
 
 pub const NAMES: &[&str] = &[
@@ -43,15 +44,6 @@ pub const NAMES: &[&str] = &[
 /// "within half tolerance" / "high ppm" features.
 const FRAG_TOL_PPM: f64 = 20.0;
 const HALF_TOL_PPM: f64 = 0.5 * FRAG_TOL_PPM;
-
-/// Replace non-finite with 0.0.
-fn fin(x: f64) -> f64 {
-    if x.is_finite() {
-        x
-    } else {
-        0.0
-    }
-}
 
 /// Linear-interpolated quantile q in [0,1] over a pre-sorted slice.
 fn quantile_sorted(s: &[f64], q: f64) -> f64 {

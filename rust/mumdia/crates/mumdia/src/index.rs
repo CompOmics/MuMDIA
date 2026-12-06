@@ -690,7 +690,7 @@ fn first_null(a: &dyn Array) -> Option<usize> {
 fn first_null_dict_value(col: &dyn Array, name: &mumdia_io::table::StrBatch) -> Option<usize> {
     match name {
         mumdia_io::table::StrBatch::Plain(_) => None,
-        mumdia_io::table::StrBatch::Dict { keys, values } => {
+        mumdia_io::table::StrBatch::Dict { keys, values, .. } => {
             if values.null_count() == 0 {
                 return None;
             }

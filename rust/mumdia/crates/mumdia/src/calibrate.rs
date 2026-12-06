@@ -40,14 +40,17 @@ pub fn linear_fit(xs: &[f64], ys: &[f64]) -> (f64, f64) {
 /// down at 0.5% contamination per side. Fewer than four anchors, a non-finite quartile or
 /// an IQR of zero keep every anchor; a non-finite x is never kept.
 pub fn x_domain_inliers(xs: &[f64]) -> Vec<bool> {
+    // "Every anchor" is every FINITE one: the two early returns kept a NaN or infinite x,
+    // against the last sentence above, and the LOESS grid was then fitted on it.
+    let finite = || xs.iter().map(|x| x.is_finite()).collect();
     let n = xs.len();
     if n < 4 {
-        return vec![true; n];
+        return finite();
     }
     let (q1, q3) = (percentile(xs, 0.25), percentile(xs, 0.75));
     let iqr = q3 - q1;
     if !(q1.is_finite() && q3.is_finite() && iqr > 0.0) {
-        return vec![true; n];
+        return finite();
     }
     let (lo, hi) = (q1 - 3.0 * iqr, q3 + 3.0 * iqr);
     xs.iter().map(|x| (lo..=hi).contains(x)).collect()
@@ -182,6 +185,12 @@ impl Loess {
             return self.grid_y[last] + self.hi_slope * (x - g[last]);
         }
         let j = g.partition_point(|&gx| gx < x);
+        // Between the first and the last grid point there is a cell, unless the grid is not
+        // ordered numbers (one fitted on a NaN x compares false both ways above): then
+        // `j` is 0 or the grid's length, and `g[j - 1]` or `g[j]` was out of bounds.
+        if j == 0 || j > last {
+            return f64::NAN;
+        }
         let (x0, x1) = (g[j - 1], g[j]);
         let (y0, y1) = (self.grid_y[j - 1], self.grid_y[j]);
         if (x1 - x0).abs() < 1e-12 {
@@ -490,6 +499,25 @@ mod tests {
         // Degenerate inputs keep everything.
         assert_eq!(x_domain_inliers(&[1.0, 2.0, 1e9]), vec![true; 3]);
         assert_eq!(x_domain_inliers(&[5.0; 10]), vec![true; 10]);
+        // A non-finite x is never kept, in the two cases that keep every anchor as well.
+        assert_eq!(
+            x_domain_inliers(&[1.0, f64::NAN, f64::INFINITY]),
+            vec![true, false, false]
+        );
+        assert_eq!(
+            x_domain_inliers(&[5.0, 5.0, f64::NEG_INFINITY, 5.0, 5.0, f64::NAN, 5.0]),
+            vec![true, true, false, true, true, false, true]
+        );
+        // And a grid fitted on a NaN has no cell to interpolate in: NaN, not a panic.
+        let l = Loess::fit(&[f64::NAN, 1.0, 2.0], &[1.0, 2.0, 3.0], 0.5, 10);
+        assert!(l.predict(1.5).is_nan());
+        let l = Loess::fit(
+            &[1.0, 2.0, f64::NAN, 4.0, 5.0, 6.0],
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            0.5,
+            10,
+        );
+        assert!(l.predict(3.0).is_nan());
     }
 
     /// Why the filter is not a robustness iteration: bisquare weights act on residuals, and

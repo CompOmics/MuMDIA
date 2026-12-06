@@ -769,7 +769,7 @@ fn search_best(
             .filter(|(_, v)| v.0 as usize >= cfg.min_matched_peaks)
             .map(|(cid, v)| (cid, hyperscore(v.0, v.1), v.0))
             .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored.sort_by(|a, b| crate::stats::cmp_desc_nan_last_f64(a.1, b.1).then(a.0.cmp(&b.0)));
         scored.truncate(cfg.report_psms);
         for (cid, score, matched) in scored {
             let entry = best.entry(cid).or_insert(Best {
@@ -1197,7 +1197,7 @@ fn rt_prior(
             "fewer usable seed rows than search_seed.rt_prior_n_start",
         );
     }
-    order.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f64(score[a], score[b]).then(a.cmp(&b)));
     order.truncate(n_start);
     let fit = |rows: &[usize]| prior_fit(rows, (score, is_dec, rt, irt), decoy_sd, cfg);
     let mut fits = match fit(&order) {
@@ -1352,9 +1352,7 @@ fn select_peaks(scan: &Ms2Scan, top_n: usize) -> Vec<usize> {
     if top_n > 0 && scan.peaks.len() > top_n {
         let mut idx: Vec<usize> = (0..scan.peaks.len()).collect();
         idx.sort_by(|&a, &b| {
-            scan.peaks[b]
-                .intensity
-                .total_cmp(&scan.peaks[a].intensity)
+            crate::stats::cmp_desc_nan_last_f32(scan.peaks[a].intensity, scan.peaks[b].intensity)
                 .then(a.cmp(&b))
         });
         idx.truncate(top_n);
@@ -1662,7 +1660,9 @@ fn seed_fragindex_windows_chunked(
                             )
                         })
                         .collect();
-                    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                    scored.sort_by(|a, b| {
+                        crate::stats::cmp_desc_nan_last_f64(a.1, b.1).then(a.0.cmp(&b.0))
+                    });
                     scored.truncate(cfg.report_psms);
                     for (cid, score, matched) in scored {
                         let e = local.entry(cid).or_insert(Best {

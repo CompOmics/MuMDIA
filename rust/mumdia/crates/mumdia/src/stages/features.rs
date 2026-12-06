@@ -13,7 +13,7 @@ use anyhow::{anyhow, Context as _, Result};
 use arrow::array::{Array, ArrayRef, Float32Array, Float64Array, UInt32Array};
 use arrow::record_batch::RecordBatch;
 use mumdia_core::config::{FeatureSet, FeaturesConfig, ImFeatures, Q1FragTolerances};
-use mumdia_core::constants::{ppm_diff, PROTON};
+use mumdia_core::constants::{ppm_diff, strip_decoy_prefix, PROTON};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
 use mumdia_io::table::{Col, ListF32, StrBatch, TableFile, TableWriter};
@@ -594,7 +594,7 @@ fn peptide_length(peptidoform: &str) -> i32 {
     // Strip the decoy marker so its letters (D,E,C,O,Y) are not counted as residues.
     // seq_len feeds the peptide_length feature and length-normalized features (e.g.
     // mean_matched_ordinal_norm), so a decoy-only +5 offset is a target/decoy label leak.
-    let peptidoform = peptidoform.strip_prefix("DECOY_").unwrap_or(peptidoform);
+    let peptidoform = strip_decoy_prefix(peptidoform);
     let mut n = 0;
     let mut in_brackets = false;
     for c in peptidoform.chars() {
@@ -771,7 +771,11 @@ fn align_shared_axis(rows: &[ChromRow]) -> Option<TraceAlign> {
 fn align_union(rows: &[ChromRow]) -> TraceAlign {
     let mut axis_full: Vec<f32> = rows.iter().flat_map(|r| r.rt.iter().cloned()).collect();
     axis_full.sort_by(|a, b| a.total_cmp(b));
-    axis_full.dedup();
+    // By bit pattern, the key of the maps below (and what `align_shared_axis` compares):
+    // `dedup()` uses `==`, under which -0.0 equals +0.0, so it kept -0.0 alone and every
+    // row's point at +0.0 then missed its lookup, and under which a NaN equals nothing, so
+    // every NaN stayed.
+    axis_full.dedup_by(|a, b| a.to_bits() == b.to_bits());
     let traces_full: Vec<Vec<f64>> = rows
         .iter()
         .map(|r| {
@@ -965,11 +969,13 @@ fn apex_intensities(rows: &[ChromRow], apex_rt: f64) -> Vec<f64> {
         .map(|r| {
             let mut best = 0.0f32;
             let mut bestd = f64::MAX;
-            for (k, &rt) in r.rt.iter().enumerate() {
+            // Zipped: a row whose intensity list is shorter than its RT list ends there
+            // instead of indexing past it.
+            for (&rt, &inten) in r.rt.iter().zip(r.inten) {
                 let d = (rt as f64 - apex_rt).abs();
                 if d < bestd {
                     bestd = d;
-                    best = r.inten[k];
+                    best = inten;
                 }
             }
             best as f64
@@ -979,6 +985,8 @@ fn apex_intensities(rows: &[ChromRow], apex_rt: f64) -> Vec<f64> {
 
 /// The elution-peak window `lo..=hi` on the union axis: the walk down the smoothed
 /// top-3-predicted profile from the apex-nearest scan; the whole axis below three points.
+/// An empty axis has no window: `0..=0` is what comes back, which no slice of it holds, so
+/// the callers return the default features before they get here.
 /// `fragment_features` (under `bound_features`) and the Evidence build each carried this
 /// block, identical term for term, and computed it twice per PSM.
 fn peak_window(
@@ -1003,7 +1011,7 @@ fn peak_window(
         .map(|(i, _)| i)
         .unwrap_or(0);
     let mut ord: Vec<usize> = (0..pred.len()).collect();
-    ord.sort_by(|&a, &b| pred[b].total_cmp(&pred[a]));
+    ord.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f64(pred[a], pred[b]));
     let k3: Vec<usize> = ord.into_iter().take(3).collect();
     let prof_raw: Vec<f64> = (0..axis_full.len())
         .map(|k| k3.iter().map(|&i| traces_full[i][k]).sum::<f64>())
@@ -1152,8 +1160,13 @@ struct PeakTraces {
 
 impl PeakTraces {
     fn new(al: &TraceAlign, pred: &[f64], (lo, hi): (usize, usize)) -> PeakTraces {
-        let traces: Vec<Vec<f64>> = al.traces_full.iter().map(|t| t[lo..=hi].to_vec()).collect();
-        let np = al.axis_full[lo..=hi].len();
+        // `get`: the window of an empty axis (`0..=0`) is past its end, and gives no points.
+        let traces: Vec<Vec<f64>> = al
+            .traces_full
+            .iter()
+            .map(|t| t.get(lo..=hi).unwrap_or(&[]).to_vec())
+            .collect();
+        let np = al.axis_full.get(lo..=hi).map_or(0, |a| a.len());
         let mut ref_profile = vec![0.0f64; np];
         for (fi, tr) in traces.iter().enumerate() {
             let w = pred[fi].max(0.0);
@@ -1848,7 +1861,7 @@ impl ChromStream {
                 };
                 // A NULL name reads as "", as `StringArray::value` read it.
                 let (nm, id) = match &name {
-                    StrBatch::Dict { keys, values } if !name_col.is_null(k) => {
+                    StrBatch::Dict { keys, values, .. } if !name_col.is_null(k) => {
                         let key = keys[k] as usize;
                         let nm = values.value(key);
                         let id = match key_id[key] {
@@ -2244,7 +2257,13 @@ impl PinWriter {
                 let v = m.column(c)[i];
                 write!(self.w, "{v:.6}\t")?;
             }
-            writeln!(self.w, "-.{}.-\t{}", pform[i], protein[i])?;
+            // A tab or a line break in either would shift every later column of the row.
+            writeln!(
+                self.w,
+                "-.{}.-\t{}",
+                crate::protein_annotations::tsv_safe(&pform[i]),
+                crate::protein_annotations::tsv_safe(&protein[i])
+            )?;
         }
         Ok(())
     }
@@ -3338,6 +3357,12 @@ fn run_chunked(
                 // `fragment_features` and then moved into the Evidence: they used to be
                 // rebuilt inside each of them.
                 let al = align_traces(&rows);
+                if al.axis_full.is_empty() {
+                    // Rows without a single point (every trace empty, or clipped to nothing
+                    // by the RT window): no chromatographic evidence, as with no rows. The
+                    // peak window of an empty axis is `0..=0` and slicing it panicked.
+                    return FragFeatures::default();
+                }
                 let obs = apex_intensities(&rows, apex_rt[i]);
                 if ext.is_empty() {
                     return fragment_features(
@@ -3963,6 +3988,10 @@ fn fragment_features(
         "the whole-window path must not share"
     );
     let mut f = FragFeatures::default();
+    if al.axis_full.is_empty() {
+        // No point on any trace: the window below would be `0..=0` of an empty axis.
+        return f;
+    }
     // Observed apex intensity per fragment (nearest scan to apex): `obs`, from
     // `apex_intensities`, the f64 widening of the value this loop used to find itself.
     let mut pred = Vec::with_capacity(rows.len());
@@ -4729,6 +4758,54 @@ mod tests {
         } else {
             Vec::new()
         }
+    }
+
+    #[test]
+    fn rows_without_a_single_point_give_the_default_features_instead_of_a_panic() {
+        // Every trace empty, as after `clip_rows` on a window that holds no scan: the
+        // union axis is empty, its peak window `0..=0` is past its end.
+        let rows = vec![row("y3", 0.9, &[], &[]), row("b4", 0.4, &[], &[])];
+        let clipped = clip_rows(&[row("y3", 0.9, &[10.0, 11.0], &[5.0, 6.0])], 500.0, 600.0);
+        assert!(clipped[0].rt.is_empty());
+        for rows in [rows, clipped] {
+            let al = align_traces(&rows);
+            assert!(al.axis_full.is_empty());
+            let obs = apex_intensities(&rows, 10.0);
+            let pred: Vec<f64> = rows.iter().map(|r| r.pred_int as f64).collect();
+            let win = peak_window(&al.axis_full, &al.traces_full, &pred, 10.0, 1.0 / 3.0, 0);
+            let peak = PeakTraces::new(&al, &pred, win);
+            assert!(peak.traces.iter().all(|t| t.is_empty()));
+            for bound in [false, true] {
+                let ff = fragment_features(&rows, &al, &obs, None, 10.0, 0.9, bound, 1.0 / 3.0, 0);
+                assert_eq!(ff.n_observations, 0.0);
+                assert_eq!(ff.frag_corr, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_union_axis_keeps_both_signed_zeros_and_one_of_each_nan() {
+        // Two rows on different axes (so the union build runs): one samples -0.0, the other
+        // +0.0. `dedup()` kept -0.0 alone and the second row's point at +0.0 was lost.
+        let nan = f32::NAN;
+        let (rt_a, rt_b) = ([-0.0f32, 1.0, nan], [0.0f32, 2.0, nan]);
+        let a = row("y3", 0.9, &rt_a, &[3.0, 4.0, 1.0]);
+        let b = row("b4", 0.4, &rt_b, &[7.0, 8.0, 2.0]);
+        let al = align_union(&[a, b]);
+        let bits: Vec<u32> = al.axis_full.iter().map(|t| t.to_bits()).collect();
+        assert_eq!(
+            bits,
+            [-0.0f32, 0.0, 1.0, 2.0, nan]
+                .iter()
+                .map(|t| t.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(al.traces_full[0], vec![3.0, 0.0, 4.0, 0.0, 1.0]);
+        assert_eq!(al.traces_full[1], vec![0.0, 7.0, 0.0, 8.0, 2.0]);
+        // An intensity list shorter than its axis ends the apex search, it does not index
+        // past the list.
+        let short = row("y5", 0.2, &[1.0, 2.0, 3.0], &[9.0]);
+        assert_eq!(apex_intensities(&[short], 3.0), vec![9.0]);
     }
 
     #[test]

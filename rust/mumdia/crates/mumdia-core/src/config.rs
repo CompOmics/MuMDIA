@@ -1469,6 +1469,8 @@ impl PredictFragConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct SearchSeedConfig {
     pub fdr_seed: f64,
+    /// Fragment tolerance of the seed search in ppm. At least 0.01: the fragment index has
+    /// one bin per tolerance width.
     pub fragment_tol_ppm: f64,
     /// Max reported PSMs per spectrum (wide-window DIA, docs/07_search_seed.md).
     pub report_psms: usize,
@@ -1505,7 +1507,7 @@ pub struct SearchSeedConfig {
     /// Floor (ppm) on the fragment tolerance learned from the seed's calibrants, which
     /// `extract` then searches with. Default 5, the value that was hard-coded. The learned
     /// tolerance is `1.5 x p95(|deviation - median|)`; on an instrument whose fragment mass
-    /// error is well under a ppm (Astral) the floor, not the data, sets it.
+    /// error is well under a ppm (Astral) the floor, not the data, sets it. Must be > 0.
     pub frag_tol_floor_ppm: f64,
     /// Count each predicted fragment of a candidate at most once per spectrum, with the
     /// intensity of its most intense matching peak, instead of once per matching peak. On
@@ -2604,6 +2606,8 @@ pub struct ExtractConfig {
     /// present (the co-elution run) for a candidate to be accepted; values below 1 read as 1.
     /// `min_coelution_run` floors the same run, so the larger of the two applies.
     pub fixed_scan_window: usize,
+    /// Fragment tolerance in ppm. At least 0.01: the fragment index has one bin per
+    /// tolerance width.
     pub frag_tol_ppm: f64,
     /// MS1 precursor tolerance in ppm. Unset (`null` or `"auto"`, the default) it is
     /// [`PREC_TOL_PPM_IM`] (10) on spectra that carry per-peak 1/K0 and [`PREC_TOL_PPM`] (3)
@@ -2696,7 +2700,7 @@ pub struct ExtractConfig {
     /// series is convolved with a Gaussian kernel (radius = 3*sigma) instead,
     /// which localizes the apex more robustly than a uniform window against
     /// scan-to-scan flicker. Opt-in and benchmark-gated: it changes apex
-    /// selection and therefore identifications.
+    /// selection and therefore identifications. At most 1000.
     pub apex_gaussian_sigma_scans: f64,
     /// Emit per-fragment chromatograms on the FULL isolation-window scan grid with
     /// 0.0 where a fragment is absent (aggregating scans of the same isolation
@@ -2797,7 +2801,8 @@ pub struct ExtractConfig {
     /// `K>1` writes up to K local maxima to the diagnostic
     /// `<out-psms>.peaks.parquet` sidecar. The primary PSM still contains only the
     /// selected apex, so these extra hypotheses are not currently rescored or used
-    /// to improve identifications. K=1 preserves the single-apex behaviour.
+    /// to improve identifications. K=1 preserves the single-apex behaviour. At most 255
+    /// (the peak rank is stored in one byte).
     pub retain_top_peaks: usize,
     /// Number of chromatographic peaks PROMOTED to real feature/rescore rows per
     /// candidate (AlphaDIA plan #7, top-K). `1` (default) emits only the selected
@@ -2864,7 +2869,7 @@ pub struct ExtractConfig {
     pub gate_coelution_min: f64,
     /// Weight of the RT error in `GateMode::WindowMean`: the score is the mean of the
     /// summed-window entropy, coverage and cosine minus this times the apex RT error over
-    /// the candidate's own window half-width on that side (clipped to 1).
+    /// the candidate's own window half-width on that side (clipped to 1). Must be >= 0.
     pub gate_rt_weight: f64,
     /// A second acceptance threshold under `GateMode::WindowMean`, the diaPASEF gate: a
     /// candidate must pass `gate_min_score` and this, without the MS1 rescue. On spectra that
@@ -4791,6 +4796,14 @@ impl ExtractConfig {
     }
 }
 
+/// Least `extract.frag_tol_ppm` and `search_seed.fragment_tol_ppm`. The fragment index has
+/// one bin per tolerance width (`matchers::binning`), so its size grows as the reciprocal.
+pub const MIN_FRAG_TOL_PPM: f64 = 0.01;
+/// Most `extract.apex_gaussian_sigma_scans`, a smoothing width in scans.
+pub const MAX_APEX_GAUSSIAN_SIGMA_SCANS: f64 = 1000.0;
+/// Most `extract.retain_top_peaks`: the peak rank is a `u8` column.
+pub const MAX_RETAIN_TOP_PEAKS: usize = 255;
+
 /// `extract.prec_tol_ppm` unset, on spectra without 1/K0, and as the canonical configuration
 /// writes it unset.
 pub const PREC_TOL_PPM: f64 = 3.0;
@@ -6266,6 +6279,14 @@ impl Config {
                     .into(),
             ));
         }
+        // `peak_rank` is a u8 column: rank 256 would be written as rank 0, the selected apex.
+        if self.extract.retain_top_peaks > MAX_RETAIN_TOP_PEAKS {
+            return Err(Invalid(format!(
+                "extract.retain_top_peaks must be <= {MAX_RETAIN_TOP_PEAKS} (got {}); the peak \
+                 rank is stored in one byte",
+                self.extract.retain_top_peaks
+            )));
+        }
         if !(1..=2).contains(&self.extract.chromatogram_schema) {
             return Err(Invalid(format!(
                 "extract.chromatogram_schema must be 1 (full traces) or 2 (the axis once per \
@@ -6494,6 +6515,80 @@ impl Config {
                      or a bin width, and a zero or negative value collapses every row \
                      into one bucket instead of failing"
                 )));
+            }
+        }
+        // The fragment index has one log-space bin per tolerance width, so the bin count
+        // grows as 1/tolerance: 2e-5 ppm asked for hundreds of GB. No instrument resolves
+        // 0.01 ppm, and at that width a full fragment range is still under a GiB of bins.
+        for (name, value) in [
+            (
+                "search_seed.fragment_tol_ppm",
+                self.search_seed.fragment_tol_ppm,
+            ),
+            ("extract.frag_tol_ppm", self.extract.frag_tol_ppm),
+        ] {
+            if value < MIN_FRAG_TOL_PPM {
+                return Err(Invalid(format!(
+                    "{name} must be >= {MIN_FRAG_TOL_PPM} ppm (got {value}); the fragment index \
+                     allocates one bin per tolerance width, so a smaller value asks for more \
+                     memory than any machine has"
+                )));
+            }
+        }
+        // The floor of the learned fragment tolerance, which extract then searches with:
+        // without a positive floor the learned tolerance could reach 0 past the check on
+        // `extract.frag_tol_ppm` above.
+        let floor = self.search_seed.frag_tol_floor_ppm;
+        if !floor.is_finite() || floor <= 0.0 {
+            return Err(Invalid(format!(
+                "search_seed.frag_tol_floor_ppm must be finite and > 0 (got {floor}); it is \
+                 the least fragment tolerance the seed's calibration may set"
+            )));
+        }
+        // A negative weight rewards a large RT error, and a NaN makes every score NaN.
+        let w = self.extract.gate_rt_weight;
+        if !w.is_finite() || w < 0.0 {
+            return Err(Invalid(format!(
+                "extract.gate_rt_weight must be finite and >= 0 (got {w}); it is subtracted, \
+                 times the apex RT error, from the window-mean gate score"
+            )));
+        }
+        // Every MS1 read multiplies the library m/z by `1 + offset * 1e-6`, which is zero or
+        // negative at -1e6 ppm and below.
+        let off = self.extract.ms1_ppm_offset;
+        if !off.is_finite() || off <= -1e6 {
+            return Err(Invalid(format!(
+                "extract.ms1_ppm_offset must be finite and > -1e6 ppm (got {off}); at -1e6 \
+                 and below the shifted m/z is zero or negative"
+            )));
+        }
+        // The Gaussian apex filter reaches three sigma either side; beyond the longest
+        // elution profile a wider one changes nothing.
+        let sigma = self.extract.apex_gaussian_sigma_scans;
+        if sigma > MAX_APEX_GAUSSIAN_SIGMA_SCANS {
+            return Err(Invalid(format!(
+                "extract.apex_gaussian_sigma_scans must be <= {MAX_APEX_GAUSSIAN_SIGMA_SCANS} \
+                 (got {sigma}); it is a smoothing width in scans"
+            )));
+        }
+        // An `anywhere` rule is matched against the residue letters of the sequence, which
+        // are upper case: a rule on `c`, or on a letter that is no amino acid, parsed and
+        // then modified no peptide at all.
+        for (kind, list) in [
+            ("fixed", &self.peptidoforms.fixed_mods),
+            ("variable", &self.peptidoforms.variable_mods),
+        ] {
+            for m in list.iter().filter(|m| m.position.is_anywhere()) {
+                let standard = m.residue.is_ascii_uppercase()
+                    && crate::constants::is_standard_residue(m.residue as u8);
+                if !standard {
+                    return Err(Invalid(format!(
+                        "peptidoforms.{kind}_mods: '{}' names residue '{}', which is not one of \
+                         the 20 standard amino acids in upper case, so the rule would modify \
+                         no peptide. A terminal rule takes residue '*' with a `position`",
+                        m.name, m.residue
+                    )));
+                }
             }
         }
 
@@ -9120,6 +9215,56 @@ mod tests {
         assert!(Config::from_json(r#"{"rescore":{"classifier":"nn_torch"}}"#).is_err());
         assert!(Config::from_json(r#"{"rescore":{"classifier":"percolator"}}"#).is_err());
         assert!(Config::from_json(r#"{"rescore":{"classifier":"entrapment"}}"#).is_err());
+    }
+
+    #[test]
+    fn the_bounds_added_for_tolerances_weights_and_mod_residues() {
+        for bad in [
+            // One fragment-index bin per tolerance width: 2e-5 ppm asked for hundreds of GB.
+            r#"{"extract":{"frag_tol_ppm":2e-5}}"#,
+            r#"{"extract":{"frag_tol_ppm":0.009}}"#,
+            r#"{"search_seed":{"fragment_tol_ppm":0.001}}"#,
+            r#"{"search_seed":{"frag_tol_floor_ppm":0.0}}"#,
+            r#"{"search_seed":{"frag_tol_floor_ppm":-5.0}}"#,
+            r#"{"extract":{"gate_rt_weight":-0.2}}"#,
+            r#"{"extract":{"ms1_ppm_offset":-1e6}}"#,
+            r#"{"extract":{"ms1_ppm_offset":-2e6}}"#,
+            r#"{"extract":{"apex_gaussian_sigma_scans":1000.5}}"#,
+            r#"{"extract":{"apex_gaussian_sigma_scans":1e18}}"#,
+            r#"{"extract":{"retain_top_peaks":256}}"#,
+            // An `anywhere` rule on a letter no sequence carries modifies nothing.
+            r#"{"peptidoforms":{"variable_mods":[{"residue":"c","name":"Carbamidomethyl"}]}}"#,
+            r#"{"peptidoforms":{"fixed_mods":[{"residue":"X","name":"Oxidation"}]}}"#,
+            r#"{"peptidoforms":{"variable_mods":[{"residue":"*","name":"Acetyl"}]}}"#,
+            r#"{"peptidoforms":{"variable_mods":[{"residue":"1","name":"Oxidation"}]}}"#,
+        ] {
+            assert!(Config::from_json(bad).is_err(), "{bad} must be rejected");
+        }
+        for ok in [
+            r#"{"extract":{"frag_tol_ppm":0.01}}"#,
+            r#"{"search_seed":{"fragment_tol_ppm":0.01}}"#,
+            r#"{"search_seed":{"frag_tol_floor_ppm":0.001}}"#,
+            r#"{"extract":{"gate_rt_weight":0.0}}"#,
+            r#"{"extract":{"ms1_ppm_offset":-999999.0}}"#,
+            r#"{"extract":{"ms1_ppm_offset":12.5}}"#,
+            r#"{"extract":{"apex_gaussian_sigma_scans":1000.0}}"#,
+            r#"{"extract":{"retain_top_peaks":255}}"#,
+            r#"{"peptidoforms":{"variable_mods":[{"residue":"M","name":"Oxidation"}]}}"#,
+            r#"{"peptidoforms":{"variable_mods":[
+                {"residue":"*","name":"Acetyl","position":"protein_n_term"}]}}"#,
+        ] {
+            assert!(Config::from_json(ok).is_ok(), "{ok} must be accepted");
+        }
+        // JSON has no NaN, but a configuration built in code can hold one.
+        let nan = |set: fn(&mut Config)| {
+            let mut c = Config::default();
+            set(&mut c);
+            c.validate().is_err()
+        };
+        assert!(nan(|c| c.search_seed.frag_tol_floor_ppm = f64::NAN));
+        assert!(nan(|c| c.extract.gate_rt_weight = f64::NAN));
+        assert!(nan(|c| c.extract.ms1_ppm_offset = f64::NAN));
+        assert!(nan(|c| c.extract.ms1_ppm_offset = f64::NEG_INFINITY));
     }
 
     #[test]

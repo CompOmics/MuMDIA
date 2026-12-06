@@ -173,6 +173,8 @@ pub(crate) fn refuse_decoy_free_digest(cfg: &Config) -> Result<()> {
 
 pub fn run(p: RunParams) -> Result<()> {
     let t0 = Instant::now();
+    // Early removals a failed run into this directory left recorded are not this run's.
+    crate::retain::begin(std::path::Path::new(p.out_dir));
     // The time from here to the first stage, by step (`prestage::PreStageTimer`).
     let mut pre = crate::prestage::PreStageTimer::start("run");
     // Fill in the sidecar interpreters and the worker directory before anything is
@@ -1196,8 +1198,9 @@ mod tests {
             check(&stale, false).is_ok(),
             "a FASTA run does not re-predict a library"
         );
+        // A bare name the system finds, whatever interpreters this machine has.
         let mut on_path = base.clone();
-        on_path.predict_frag.deeplc_python = Some("python3".into());
+        on_path.predict_frag.deeplc_python = Some(if cfg!(windows) { "cmd" } else { "sh" }.into());
         assert!(check(&on_path, true).is_ok(), "found on PATH by discovery");
         stale.rt_im_train.library_irt = mumdia_core::config::LibraryIrt::Library;
         assert!(

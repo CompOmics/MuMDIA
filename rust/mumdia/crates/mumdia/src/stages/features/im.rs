@@ -12,6 +12,7 @@
 //! (docs/06), so the calibrated prediction carries no label either.
 
 use super::Evidence;
+use crate::stats::fin;
 
 pub const NAMES: &[&str] = &[
     "im_error",
@@ -61,11 +62,11 @@ pub fn scalars(
         _ => 0.0,
     };
     [
-        err,
-        err.abs(),
-        apex_mad.unwrap_or(0.0),
-        ms1_err,
-        ms1_frag,
+        fin(err),
+        fin(err.abs()),
+        fin(apex_mad.unwrap_or(0.0)),
+        fin(ms1_err),
+        fin(ms1_frag),
         if ms1_im.is_some() { 1.0 } else { 0.0 },
     ]
 }
@@ -85,7 +86,9 @@ pub fn elution(
     for (inten, im) in traces.iter().zip(im_traces) {
         let (mut sw, mut swx) = (0.0, 0.0);
         for (&w, &x) in inten.iter().zip(im) {
-            if w <= 0.0 || x <= 0.0 {
+            // Finite and positive: `w <= 0.0 || x <= 0.0` is false for a NaN, which then
+            // reached the weighted sums and all three values.
+            if !(w.is_finite() && w > 0.0 && x.is_finite() && x > 0.0) {
                 continue;
             }
             pts.push((x, w));
@@ -104,7 +107,11 @@ pub fn elution(
     } else {
         0.0
     };
-    [im_cal.map_or(0.0, |c| (mean - c).abs()), sd, frag_sd]
+    [
+        fin(im_cal.map_or(0.0, |c| (mean - c).abs())),
+        fin(sd),
+        fin(frag_sd),
+    ]
 }
 
 #[cfg(test)]
@@ -129,6 +136,27 @@ mod tests {
         let v = scalars(Some(0.90), Some(0.95), None, None);
         assert_eq!(v[3..], [0.0, 0.0, 0.0]);
         assert!((v[1] - 0.05).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_non_finite_point_or_input_never_reaches_a_feature() {
+        // A NaN intensity or 1/K0 is skipped like a missing point: the values are those of
+        // the finite points alone.
+        let clean = elution(&[vec![2.0, 4.0]], &[vec![0.9, 1.0]], Some(0.95));
+        let dirty = elution(
+            &[vec![2.0, f64::NAN, 4.0, 3.0, f64::INFINITY]],
+            &[vec![0.9, 0.8, 1.0, f64::NAN, 1.1]],
+            Some(0.95),
+        );
+        assert_eq!(dirty, clean);
+        assert!(elution(&[vec![f64::NAN]], &[vec![1.0]], Some(f64::NAN))
+            .iter()
+            .all(|v| *v == 0.0));
+        // A non-finite scalar input gives 0, not NaN.
+        let v = scalars(Some(f64::NAN), Some(0.95), Some(f64::INFINITY), Some(0.93));
+        assert!(v.iter().all(|x| x.is_finite()), "{v:?}");
+        assert_eq!(v[0], 0.0);
+        assert_eq!(v[2], 0.0);
     }
 
     /// The IM branch's elution over raw chromatogram rows `(rt, intensity, 1/K0)` restricted

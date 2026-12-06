@@ -912,8 +912,11 @@ fn resolve_competition(
             // prelim_score as equal to every other score made that choice depend on
             // iteration order. `total_cmp` is a genuine total order, so the winner
             // is well defined even then, and the `.then(a.cmp(&b))` index tiebreak
-            // keeps it deterministic.
-            .min_by(|&a, &b| prelim[b].total_cmp(&prelim[a]).then(a.cmp(&b)))
+            // keeps it deterministic. A NaN ranks last, not first as plain `total_cmp`
+            // has it, so it cannot win against a real score.
+            .min_by(|&a, &b| {
+                crate::stats::cmp_desc_nan_last_f64(prelim[a], prelim[b]).then(a.cmp(&b))
+            })
             .expect("a run of equal keys is never empty");
         match mode {
             CompetitionMode::None => {
@@ -1148,7 +1151,9 @@ mod tests {
             let members = &groups[gk];
             let win = *members
                 .iter()
-                .min_by(|&&a, &&b| prelim[b].total_cmp(&prelim[a]).then(a.cmp(&b)))
+                .min_by(|&&a, &&b| {
+                    crate::stats::cmp_desc_nan_last_f64(prelim[a], prelim[b]).then(a.cmp(&b))
+                })
                 .unwrap();
             match mode {
                 CompetitionMode::None => {

@@ -306,7 +306,7 @@ fn read_anchors(seed: &str, sweep: &Sweep, q_max: f64) -> Result<Vec<Anchor>> {
     // A NaN q fails `q < q_max`.
     let mut v = read_best(seed, sweep, |label, q| label == "target" && q < q_max)?;
     if v.len() > MAX_ANCHORS {
-        v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cid.cmp(&b.1.cid)));
+        v.sort_by(|a, b| crate::stats::cmp_desc_nan_last_f64(a.0, b.0).then(a.1.cid.cmp(&b.1.cid)));
         v.truncate(MAX_ANCHORS);
         v.sort_by_key(|a| a.1.cid);
     }
@@ -338,7 +338,7 @@ fn read_fragments(path: &str, anchors: &[Anchor]) -> Result<Vec<Vec<Frag>>> {
     Ok(read_all_fragments(path, anchors)?
         .into_iter()
         .map(|mut v| {
-            v.sort_by(|a, b| b.1.total_cmp(&a.1));
+            v.sort_by(|a, b| crate::stats::cmp_desc_nan_last_f64(a.1, b.1));
             v.truncate(FRAGMENTS);
             v.into_iter().map(|(mz, _, z)| Frag { mz, z }).collect()
         })

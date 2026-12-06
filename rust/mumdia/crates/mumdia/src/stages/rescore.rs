@@ -759,7 +759,11 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         // files. Nothing should be able to make them disagree, and if anything does, the
         // handoff is row-misaligned with every metadata column: refuse rather than train
         // on it.
-        refuse_row_disagreement("the streamed handoff", rows as usize, n)?;
+        if let Err(e) = refuse_row_disagreement("the streamed handoff", rows as usize, n) {
+            // Complete, but never handed to a worker: it would stay in the work directory.
+            paths.discard();
+            return Err(e);
+        }
         info!(
             path = %paths.handoff,
             rows,
@@ -1863,8 +1867,23 @@ fn every_candidate_is_unique(source: &[u32], cid: &[u32]) -> bool {
     let Some(&max) = cid.iter().max() else {
         return true;
     };
-    let mut seen = vec![0u64; max as usize / 64 + 1];
     let mut current = source.first().copied();
+    if max > UNIQUE_BITSET_MAX_ID {
+        // Ids far above any library (one row with id `u32::MAX` asked for 512 MiB of
+        // bitset): a set of the ids seen, which is bounded by the rows instead.
+        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for (&s, &c) in source.iter().zip(cid) {
+            if Some(s) != current {
+                seen.clear();
+                current = Some(s);
+            }
+            if !seen.insert(c) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let mut seen = vec![0u64; max as usize / 64 + 1];
     for (&s, &c) in source.iter().zip(cid) {
         if Some(s) != current {
             seen.fill(0);
@@ -1878,6 +1897,10 @@ fn every_candidate_is_unique(source: &[u32], cid: &[u32]) -> bool {
     }
     true
 }
+
+/// Largest candidate id [`every_candidate_is_unique`] spends a bit on: 2^28 ids are 32 MiB,
+/// above the largest library searched (203M precursors).
+const UNIQUE_BITSET_MAX_ID: u32 = (1 << 28) - 1;
 
 /// A group's winning row: its score, the three label bits it carries into the q kernel,
 /// and the flat row index the q is written back to.
@@ -2644,7 +2667,14 @@ impl<'a> HandoffWriter<'a> {
                 for v in values.iter().take(nf) {
                     write!(w, "{:.6}\t", v)?;
                 }
-                writeln!(w, "-.{}.-\t{}", self.pform.get(i), self.protein.get(i))?;
+                // A tab or a line break in either (a FASTA header can carry them into the
+                // protein) would shift every later column of the row.
+                writeln!(
+                    w,
+                    "-.{}.-\t{}",
+                    crate::protein_annotations::tsv_safe(self.pform.get(i)),
+                    crate::protein_annotations::tsv_safe(self.protein.get(i))
+                )?;
                 Ok(())
             }
         }
@@ -3215,6 +3245,8 @@ fn prefilter_mask(
     }
     let t = Instant::now();
     let m = load_feature_matrix(p.competed, &cols, total_rows, None)?;
+    // The model indexes the labels, the fold keys and the scores by the matrix's rows.
+    refuse_row_disagreement("the prefilter matrix", m.rows(), is_decoy.len())?;
     if m.find_non_finite().is_some() {
         return skip("a non-finite value in its feature columns");
     }
@@ -3224,8 +3256,8 @@ fn prefilter_mask(
     let seed_col = [PREFILTER_SEED_COLUMN.to_string()];
     let seed: Option<Vec<f64>> = if available.contains(&seed_col[0]) {
         let s = load_feature_matrix(p.competed, &seed_col, total_rows, None)?;
-        (s.find_non_finite().is_none())
-            .then(|| (0..total_rows).map(|i| s.row(i)[0] as f64).collect())
+        (s.rows() == m.rows() && s.find_non_finite().is_none())
+            .then(|| (0..s.rows()).map(|i| s.row(i)[0] as f64).collect())
     } else {
         None
     };
@@ -3242,6 +3274,11 @@ fn prefilter_mask(
     }) else {
         return skip("too few confident targets in a fold to fit on");
     };
+    // One finite score per PSM, or no cut: a score that is not a number has no place in
+    // the ranking the cut is made on.
+    if scores.len() != is_decoy.len() || scores.iter().any(|s| !s.is_finite()) {
+        return skip("the prefilter model gave a score that is not a finite number");
+    }
     let mask = prefilter_decoy_cut_mask(&scores, is_decoy, p.cfg.prefilter_keep_decoys);
     info!(
         features = cols.len(),
@@ -3746,8 +3783,41 @@ fn sidecar_paths(p: &RescoreParams, script_name: &str) -> SidecarPaths {
 }
 
 /// The exit code `nn_rescore_worker.py` uses when it cannot select a single training
-/// positive: no feature separates targets from decoys at the training FDR.
+/// positive: no feature separates targets from decoys at the training FDR. It means that
+/// for that worker only; from `mokapot_worker.py` a 3 is a failure like any other.
 const NO_TRAINING_SIGNAL_EXIT: i32 = 3;
+
+/// Removes the files of a sidecar invocation when dropped, until [`HandoffGuard::keep`].
+///
+/// Held from the moment the handoff is on disk until the worker has run. Before that an
+/// early return (the fold keys could not be written, the worker could not be started or
+/// waited for) leaves files no process will read: several GB, and hundreds on an
+/// experiment-wide pool, that nothing removed. Once the worker has run, the files are
+/// kept on a failure for a look at them and removed on success, as they always were.
+/// `MUMDIA_KEEP_HANDOFF` keeps them here as well.
+struct HandoffGuard<'a> {
+    paths: &'a SidecarPaths,
+    armed: bool,
+}
+
+impl<'a> HandoffGuard<'a> {
+    fn new(paths: &'a SidecarPaths) -> HandoffGuard<'a> {
+        HandoffGuard { paths, armed: true }
+    }
+
+    /// The worker has run: what happens to the files is decided by its result.
+    fn keep(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HandoffGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && !keep_handoff() {
+            self.paths.discard();
+        }
+    }
+}
 
 /// A rescoring sidecar found nothing to train on (exit code 3 of the worker, `NO_TRAINING_SIGNAL_EXIT`).
 ///
@@ -3851,6 +3921,7 @@ fn run_pin_sidecar(
         }
     };
     let (pin, outp) = (&paths.handoff, &paths.out);
+    let mut unread = HandoffGuard::new(&paths);
 
     // Cross-validation fold keys, row-aligned to the PIN.
     //
@@ -3945,6 +4016,8 @@ fn run_pin_sidecar(
         })?;
     let t_worker = Instant::now();
     let status = child.wait()?;
+    // The worker has run and exited: from here its result decides what happens to the files.
+    unread.keep();
     let remove_files = || {
         let files = paths.files();
         remove_sidecar_files(
@@ -3952,7 +4025,7 @@ fn run_pin_sidecar(
             keep_handoff(),
         )
     };
-    if status.code() == Some(NO_TRAINING_SIGNAL_EXIT) {
+    if script_name.contains("nn_rescore") && status.code() == Some(NO_TRAINING_SIGNAL_EXIT) {
         // The stage succeeds on prelim_score, so nothing reads these files again.
         remove_files();
         return Err(anyhow::Error::new(NoTrainingSignal {
@@ -6081,10 +6154,14 @@ b
     fn strict_sidecar_streams_the_handoff_without_building_a_matrix() {
         // End-to-end through `run`: under strict with a PIN sidecar the features go from
         // the competed parquet straight into the handoff, and no `FeatureMatrix` is
-        // allocated. Driven with an interpreter that cannot be spawned, so the run fails at
-        // the child rather than needing a Python environment -- but only AFTER the handoff
-        // has been written from the streamed features, which is what is asserted. Both
-        // handoffs: the default `raw` and `parquet`.
+        // allocated. Driven with a worker that runs and writes no scores, so the run fails
+        // without needing a Python environment -- but only AFTER the handoff has been
+        // written from the streamed features, which is what is asserted. Both handoffs: the
+        // default `raw` and `parquet`.
+        //
+        // The "interpreter" is this test binary: it reads the worker's arguments as test
+        // filters, runs nothing and exits 0. A worker that ran leaves its input behind for
+        // a look at it; one that could not be started no longer does (second loop).
         use mumdia_core::config::Handoff;
         assert_eq!(
             RescoreConfig::default().handoff,
@@ -6100,7 +6177,12 @@ b
             let cfg = RescoreConfig {
                 classifier: RescorerKind::NnTorch,
                 strict: true,
-                python: Some("mumdia-no-such-interpreter-for-this-test".to_string()),
+                python: Some(
+                    std::env::current_exe()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
                 handoff,
                 // 12 decoys: this test is about the sidecar path, so the few-decoy
                 // fallback (`min_train_decoys`) is off
@@ -6170,6 +6252,98 @@ b
             assert_eq!(meta.i32("Label").unwrap(), labels, "{tag}");
             assert_eq!(got_a, feat_a, "{tag}");
         }
+        // A worker that cannot be started reads nothing: the complete handoff it was written
+        // for is removed with the failure instead of staying in the work directory.
+        for handoff in [Handoff::Raw, Handoff::Parquet, Handoff::Tsv] {
+            let tag = format!("nospawn_{handoff:?}").to_lowercase();
+            let competed = scratch(&format!("run_{tag}_competed.parquet"));
+            crafted_competed_table(&competed, 24);
+            let work = scratch(&format!("run_{tag}_work"));
+            let out = scratch(&format!("run_{tag}_scored.parquet"));
+            let cfg = RescoreConfig {
+                classifier: RescorerKind::NnTorch,
+                strict: true,
+                python: Some("mumdia-no-such-interpreter-for-this-test".to_string()),
+                handoff,
+                min_train_decoys: 0,
+                ..Default::default()
+            };
+            let err = run(RescoreParams {
+                competed: &[competed],
+                sources: None,
+                out: &out,
+                work_dir: &work,
+                script_dir: "scripts",
+                cfg: &cfg,
+                config_hash: "test",
+                shadow: None,
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("spawning sidecar failed"), "{tag}: {err}");
+            no_handoff_rubble(&work);
+        }
+    }
+
+    #[test]
+    fn the_handoff_guard_removes_unread_files_and_keeps_those_of_a_worker_that_ran() {
+        let paths = |tag: &str| SidecarPaths {
+            handoff: scratch(&format!("guard_{tag}.features.raw.json")),
+            out: scratch(&format!("guard_{tag}_out.parquet")),
+            foldkeys: scratch(&format!("guard_{tag}.foldkeys.parquet")),
+            kind: HandoffKind::Raw,
+        };
+        let write = |p: &SidecarPaths| {
+            for f in p.files() {
+                std::fs::write(f, b"handoff").unwrap();
+            }
+        };
+        let left = |p: &SidecarPaths| {
+            p.files()
+                .iter()
+                .filter(|f| std::path::Path::new(f).exists())
+                .count()
+        };
+        // Dropped before the worker ran (an early return): nothing is left.
+        let unread = paths("unread");
+        write(&unread);
+        drop(HandoffGuard::new(&unread));
+        assert_eq!(left(&unread), 0);
+        // The worker ran: the guard stands down and the files are the caller's to decide.
+        let ran = paths("ran");
+        write(&ran);
+        let mut guard = HandoffGuard::new(&ran);
+        guard.keep();
+        drop(guard);
+        assert_eq!(left(&ran), 5);
+        ran.discard();
+    }
+
+    #[test]
+    fn the_uniqueness_check_does_not_size_its_bitset_by_a_stray_id() {
+        // An id far above any library takes the set, not 512 MiB of bitset, and decides
+        // the same thing.
+        let big = u32::MAX;
+        assert!(every_candidate_is_unique(&[0, 0, 1, 1], &[5, big, 5, big]));
+        assert!(!every_candidate_is_unique(&[0, 0, 0], &[big, 7, big]));
+        assert!(!every_candidate_is_unique(&[0, 0, 1, 1], &[5, big, 6, 6]));
+        assert!(every_candidate_is_unique(&[0], &[UNIQUE_BITSET_MAX_ID + 1]));
+        assert!(every_candidate_is_unique(
+            &[0, 0],
+            &[UNIQUE_BITSET_MAX_ID, 0]
+        ));
+        assert!(!every_candidate_is_unique(&[1, 0], &[big, 4]));
+    }
+
+    #[test]
+    fn a_pin_field_cannot_split_its_row() {
+        use crate::protein_annotations::tsv_safe;
+        assert_eq!(tsv_safe("sp|P1|X"), "sp|P1|X");
+        assert!(matches!(
+            tsv_safe("PEPTIDEK"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(tsv_safe("sp|P1|X\ta\r\nb"), "sp|P1|X a  b");
     }
 
     /// Drive `run` down the streamed-handoff path (strict + a sidecar classifier + an

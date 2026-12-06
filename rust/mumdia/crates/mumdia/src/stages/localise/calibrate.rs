@@ -175,7 +175,7 @@ fn tally(peaks: &[&CalPeak], t: f64) -> (usize, usize, f64, f64) {
 pub(crate) fn fit(peaks: &[CalPeak], prior: f64) -> Fit {
     // the population: the top SUBSET_SHARE by share of site-determining ions present
     let mut shares: Vec<f64> = peaks.iter().map(|p| p.sdi_share).collect();
-    shares.sort_by(|a, b| b.total_cmp(a));
+    shares.sort_by(|a, b| crate::stats::cmp_desc_nan_last_f64(*a, *b));
     let cut = if shares.is_empty() {
         0.0
     } else {

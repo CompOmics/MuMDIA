@@ -119,6 +119,14 @@ pub fn run(p: NormaliseParams) -> Result<NormaliseWritten> {
     if p.inputs.is_empty() {
         bail!("quant-normalise: no input tables");
     }
+    let inputs: Vec<(&str, &str)> = p
+        .inputs
+        .iter()
+        .map(|i| ("a peptide_quant input", i.as_str()))
+        .collect();
+    for out in p.outputs.iter().map(String::as_str).chain([p.shifts_out]) {
+        mumdia_io::refuse_output_over_input(out, &inputs)?;
+    }
     let n = p.inputs.len();
     if n < 2 {
         warn!("quant-normalise: one run has no cross-run reference; its shift is 0");

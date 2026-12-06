@@ -1191,7 +1191,7 @@
       "optional": false,
       "default": 20.0,
       "default_text": "20.0",
-      "help": "",
+      "help": "Fragment tolerance of the seed search in ppm. At least 0.01: the fragment index has one bin per tolerance width.",
       "gates": [],
       "source_struct": "SearchSeedConfig"
     },
@@ -1288,7 +1288,7 @@
       "optional": false,
       "default": 5.0,
       "default_text": "5.0",
-      "help": "Floor (ppm) on the fragment tolerance learned from the seed's calibrants, which `extract` then searches with. Default 5, the value that was hard-coded. The learned tolerance is `1.5 x p95(|deviation - median|)`; on an instrument whose fragment mass error is well under a ppm (Astral) the floor, not the data, sets it.",
+      "help": "Floor (ppm) on the fragment tolerance learned from the seed's calibrants, which `extract` then searches with. Default 5, the value that was hard-coded. The learned tolerance is `1.5 x p95(|deviation - median|)`; on an instrument whose fragment mass error is well under a ppm (Astral) the floor, not the data, sets it. Must be > 0.",
       "gates": [],
       "source_struct": "SearchSeedConfig"
     },
@@ -2109,7 +2109,7 @@
       "optional": false,
       "default": 20.0,
       "default_text": "20.0",
-      "help": "",
+      "help": "Fragment tolerance in ppm. At least 0.01: the fragment index has one bin per tolerance width.",
       "gates": [],
       "source_struct": "ExtractConfig"
     },
@@ -2252,7 +2252,7 @@
       "optional": false,
       "default": 0.0,
       "default_text": "0.0",
-      "help": "Gaussian matched-filter smoothing of the per-scan fragment-count series before apex selection, as a sigma in scan units. 0.0 (default) keeps the `apex_count_window` rolling-sum smoother unchanged. When > 0, the count series is convolved with a Gaussian kernel (radius = 3*sigma) instead, which localizes the apex more robustly than a uniform window against scan-to-scan flicker. Opt-in and benchmark-gated: it changes apex selection and therefore identifications.",
+      "help": "Gaussian matched-filter smoothing of the per-scan fragment-count series before apex selection, as a sigma in scan units. 0.0 (default) keeps the `apex_count_window` rolling-sum smoother unchanged. When > 0, the count series is convolved with a Gaussian kernel (radius = 3*sigma) instead, which localizes the apex more robustly than a uniform window against scan-to-scan flicker. Opt-in and benchmark-gated: it changes apex selection and therefore identifications. At most 1000.",
       "gates": [
         "benchmark-gated"
       ],
@@ -2507,7 +2507,7 @@
       "optional": false,
       "default": 1,
       "default_text": "1",
-      "help": "Number of chromatographic peak hypotheses to enumerate per candidate. `K>1` writes up to K local maxima to the diagnostic `<out-psms>.peaks.parquet` sidecar. The primary PSM still contains only the selected apex, so these extra hypotheses are not currently rescored or used to improve identifications. K=1 preserves the single-apex behaviour.",
+      "help": "Number of chromatographic peak hypotheses to enumerate per candidate. `K>1` writes up to K local maxima to the diagnostic `<out-psms>.peaks.parquet` sidecar. The primary PSM still contains only the selected apex, so these extra hypotheses are not currently rescored or used to improve identifications. K=1 preserves the single-apex behaviour. At most 255 (the peak rank is stored in one byte).",
       "gates": [
         "diagnostic",
         "not currently"
@@ -2657,7 +2657,7 @@
       "optional": false,
       "default": 0.2,
       "default_text": "0.2",
-      "help": "Weight of the RT error in `GateMode::WindowMean`: the score is the mean of the summed-window entropy, coverage and cosine minus this times the apex RT error over the candidate's own window half-width on that side (clipped to 1).",
+      "help": "Weight of the RT error in `GateMode::WindowMean`: the score is the mean of the summed-window entropy, coverage and cosine minus this times the apex RT error over the candidate's own window half-width on that side (clipped to 1). Must be >= 0.",
       "gates": [],
       "source_struct": "ExtractConfig"
     },

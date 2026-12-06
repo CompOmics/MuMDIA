@@ -3,6 +3,47 @@
 //! similarity, spectral angle, median, intensity-weighted median and mean absolute
 //! deviation. One implementation, unit-tested.
 
+use std::cmp::Ordering;
+
+/// `x` when finite, else 0: the guard every feature family puts on a value it emits.
+#[inline]
+pub fn fin(x: f64) -> f64 {
+    if x.is_finite() {
+        x
+    } else {
+        0.0
+    }
+}
+
+/// The comparator of a descending sort (or of a `min_by` that picks the largest): exactly
+/// `b.total_cmp(&a)` for every pair without a NaN, so signed zeros and infinities keep the
+/// order they had, and a NaN after every number.
+///
+/// Under `total_cmp` a positive NaN is greater than `+inf`, so the plain descending
+/// comparator ranks a NaN score first: it wins a competition, takes rank 0 and is the first
+/// of a top-N. `fdr::rank_key` guards the q-value kernels the same way. Two NaNs compare
+/// equal, which leaves their order to the caller's tie-break.
+#[inline]
+pub fn cmp_desc_nan_last_f64(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => b.total_cmp(&a),
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+    }
+}
+
+/// [`cmp_desc_nan_last_f64`] for `f32`.
+#[inline]
+pub fn cmp_desc_nan_last_f32(a: f32, b: f32) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => b.total_cmp(&a),
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+    }
+}
+
 /// Population Pearson correlation; returns 0 on zero variance (documented guard).
 pub fn pearson(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
@@ -249,15 +290,16 @@ pub fn weighted_mean_abs_dev(pts: &[(f64, f64)], center: f64) -> Option<f64> {
 
 /// Weighted mean and population standard deviation of `(value, weight)` pairs:
 /// `sum(w * v) / sum(w)` and `sqrt(sum(w * (v - mean)^2) / sum(w))`. `None` when the
-/// weights sum to zero or less.
+/// weights sum to zero or less, or to a non-finite value (`sw <= 0.0` alone is false for a
+/// NaN, which then came back as `Some((NaN, NaN))`).
 pub fn weighted_mean_sd(pts: &[(f64, f64)]) -> Option<(f64, f64)> {
     let sw: f64 = pts.iter().map(|p| p.1).sum();
-    if sw <= 0.0 {
+    if !sw.is_finite() || sw <= 0.0 {
         return None;
     }
     let mean = pts.iter().map(|p| p.0 * p.1).sum::<f64>() / sw;
     let var = pts.iter().map(|p| p.1 * (p.0 - mean).powi(2)).sum::<f64>() / sw;
-    Some((mean, var.sqrt()))
+    Some((mean, var.max(0.0).sqrt()))
 }
 
 /// How [`loo_ref_corr`] forms the leave-one-out reference of member `f`: a profile built
@@ -405,9 +447,48 @@ mod tests {
     }
 
     #[test]
+    fn the_descending_comparator_is_total_cmp_reversed_with_nan_last() {
+        let vals = [
+            f64::INFINITY,
+            3.5,
+            0.0,
+            -0.0,
+            -2.0,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+        ];
+        // Without a NaN it is the comparator it replaces, bit for bit of the ordering.
+        for &a in &vals {
+            for &b in &vals {
+                assert_eq!(cmp_desc_nan_last_f64(a, b), b.total_cmp(&a), "{a} {b}");
+                let (a, b) = (a as f32, b as f32);
+                assert_eq!(cmp_desc_nan_last_f32(a, b), b.total_cmp(&a), "{a} {b}");
+            }
+        }
+        // A NaN of either sign sorts after -inf, where `total_cmp` put +NaN first.
+        let mut v = [1.0, f64::NAN, f64::INFINITY, -f64::NAN, f64::NEG_INFINITY];
+        v.sort_by(|a, b| cmp_desc_nan_last_f64(*a, *b));
+        assert_eq!(&v[..3], &[f64::INFINITY, 1.0, f64::NEG_INFINITY]);
+        assert!(v[3].is_nan() && v[4].is_nan());
+        let mut w = [f32::NAN, 2.0, 7.0];
+        w.sort_by(|a, b| cmp_desc_nan_last_f32(*a, *b));
+        assert_eq!(&w[..2], &[7.0, 2.0]);
+        // The largest by `min_by`, as the competition picks its winner.
+        let best = [f64::NAN, 4.0, 9.0]
+            .into_iter()
+            .min_by(|a, b| cmp_desc_nan_last_f64(*a, *b));
+        assert_eq!(best, Some(9.0));
+        assert_eq!(fin(f64::NAN), 0.0);
+        assert_eq!(fin(f64::NEG_INFINITY), 0.0);
+        assert_eq!(fin(-1.5), -1.5);
+    }
+
+    #[test]
     fn weighted_mean_sd_weighs_each_point() {
         assert_eq!(weighted_mean_sd(&[]), None);
         assert_eq!(weighted_mean_sd(&[(1.0, 0.0)]), None);
+        assert_eq!(weighted_mean_sd(&[(1.0, f64::NAN), (2.0, 1.0)]), None);
+        assert_eq!(weighted_mean_sd(&[(1.0, f64::INFINITY)]), None);
         let (m, sd) = weighted_mean_sd(&[(0.9, 1.0), (1.0, 1.0)]).unwrap();
         assert!((m - 0.95).abs() < 1e-12 && (sd - 0.05).abs() < 1e-12);
         // Weight 3 at 1.0 against 1 at 0.0: mean 0.75, variance 3/16.

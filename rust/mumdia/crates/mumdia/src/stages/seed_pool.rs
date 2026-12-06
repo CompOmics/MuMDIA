@@ -157,6 +157,12 @@ pub fn run(p: SeedPoolParams) -> Result<u64> {
             p.calibrants.len()
         );
     }
+    let inputs: Vec<(&str, &str)> = p
+        .seeds
+        .iter()
+        .map(|s| ("a band's seed table", s.path.as_str()))
+        .collect();
+    mumdia_io::refuse_output_over_input(p.out, &inputs)?;
     // One row per library-wide candidate: where two bands share a candidate (window
     // overlap across a cut) the higher score stays, and on a tie the earlier band, so the
     // pooled q sees each once. The band the kept row came from is remembered for the mass
@@ -166,8 +172,13 @@ pub fn run(p: SeedPoolParams) -> Result<u64> {
     for (bi, band) in p.seeds.iter().enumerate() {
         for r in read_rows(&band.path, band.offset)? {
             n_in += 1;
+            // The row replaces the kept one when it scores higher, or when the kept score is
+            // not a number and this one is. Written as "keep unless `kept >= new`", a NaN
+            // score (for which that is false) replaced a valid row from an earlier band.
+            let replaces =
+                |kept: &Row| r.score > kept.score || (kept.score.is_nan() && !r.score.is_nan());
             match best.get(&r.cid) {
-                Some((_, b)) if b.score >= r.score => {}
+                Some((_, b)) if !replaces(b) => {}
                 _ => {
                     best.insert(r.cid, (bi, r));
                 }
@@ -286,13 +297,18 @@ fn pooled_masscal(p: &SeedPoolParams, accepted: &HashMap<u32, (u32, usize)>) -> 
 /// Two shortcuts, each with the general path behind it:
 /// - A band file's ids are its rows `0..n` (`groups::write_band_slice` writes them so),
 ///   and then the iRT of local id `l` is simply row `l`. A band table whose ids are not
-///   dense and ascending is looked up through a map, last row winning, as before.
+///   dense and ascending is looked up through a map, last row winning, whatever ids it
+///   holds.
 /// - The pooled seed is written sorted by candidate id (`seed_pool::run`), so the rows a
-///   band can refresh, ids `offset..offset + n`, are one slice found by binary search,
+///   band can refresh, ids `offset..offset + n` (to the band's largest id when its ids
+///   are not its rows), are one slice found by binary search,
 ///   instead of a pass over every row per band: 63 bands made that 63 passes over the whole
 ///   pooled seed. An unsorted input is scanned whole.
 pub fn refresh_irt(seed_in: &str, seed_out: &str, bands: &[(String, u32)]) -> Result<u64> {
     let t0 = Instant::now();
+    let mut inputs: Vec<(&str, &str)> = vec![("the seed table to refresh", seed_in)];
+    inputs.extend(bands.iter().map(|(p, _)| ("a band library", p.as_str())));
+    mumdia_io::refuse_output_over_input(seed_out, &inputs)?;
     let mut rows = read_rows(seed_in, 0)?;
     let t = TableFile::open(seed_in)?;
     let q = t.f64("spectrum_q")?;
@@ -312,8 +328,16 @@ pub fn refresh_irt(seed_in: &str, seed_out: &str, bands: &[(String, u32)]) -> Re
                 None => irt.get(local as usize).copied(),
             }
         };
+        // One past the band's largest local id: its row count when the ids are its rows,
+        // and the largest id it holds plus one when they are not. Bounding a table that is
+        // not dense by its row count (ids 0 and 5 in two rows) dropped candidate 5.
+        let n_local = if dense {
+            n as u64
+        } else {
+            cid.iter().max().map_or(0, |&m| m as u64 + 1)
+        };
         let span = if sorted {
-            let (lo, hi) = (*offset as u64, *offset as u64 + n as u64);
+            let (lo, hi) = (*offset as u64, *offset as u64 + n_local);
             rows.partition_point(|r| (r.cid as u64) < lo)
                 ..rows.partition_point(|r| (r.cid as u64) < hi)
         } else {
@@ -323,7 +347,7 @@ pub fn refresh_irt(seed_in: &str, seed_out: &str, bands: &[(String, u32)]) -> Re
             let Some(local) = r.cid.checked_sub(*offset) else {
                 continue;
             };
-            if (local as usize) < n {
+            if (local as u64) < n_local {
                 if let Some(v) = lookup(local) {
                     r.irt = v;
                     refreshed += 1;
@@ -465,16 +489,120 @@ mod tests {
         )
         .unwrap();
         let refreshed = dir.join("refreshed.parquet").to_str().unwrap().to_string();
-        refresh_irt(&out, &refreshed, &[(lib_b, 3)]).unwrap();
+        refresh_irt(&out, &refreshed, &[(lib_b.clone(), 3)]).unwrap();
         let irt = TableFile::open(&refreshed)
             .unwrap()
             .f32("predicted_irt")
             .unwrap();
         assert_eq!(irt, vec![1.0, 2.0, 3.0, 40.0, 50.0, 60.0]);
+        // Neither stage writes over one of its own inputs.
+        for e in [
+            refresh_irt(&out, &out, &[(lib_b.clone(), 3)]).unwrap_err(),
+            refresh_irt(&out, &lib_b, &[(lib_b.clone(), 3)]).unwrap_err(),
+            run(SeedPoolParams {
+                seeds: &[BandSeed {
+                    path: a.clone(),
+                    offset: 0,
+                }],
+                calibrants: &[crate::masscal::calibrants_path(&a)],
+                cfg: &seed_cfg(0.01),
+                out: &a,
+            })
+            .unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("over its own input"), "{e}");
+        }
     }
 
-    /// The per-row map over every row for every band, verbatim: the reference the sliced,
-    /// direct-indexed `refresh_irt` is compared against byte for byte.
+    #[test]
+    fn a_score_that_is_not_a_number_never_replaces_one_that_is() {
+        let dir = std::env::temp_dir().join(format!("mumdia_seed_pool_nan_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_str().unwrap().to_string();
+        let (a, b, c) = (path("a.parquet"), path("b.parquet"), path("c.parquet"));
+        // Candidate 0: a valid score, then NaN (kept: the valid one). Candidate 1: NaN,
+        // then a valid score (kept: the valid one), then a lower valid one.
+        write_seed(
+            &a,
+            &[0, 1],
+            &[10.0, f64::NAN],
+            &["target", "target"],
+            &[1.0, 2.0],
+        );
+        write_seed(
+            &b,
+            &[0, 1],
+            &[f64::NAN, 7.0],
+            &["target", "target"],
+            &[3.0, 4.0],
+        );
+        write_seed(&c, &[1], &[6.0], &["target"], &[5.0]);
+        for p in [&a, &b, &c] {
+            crate::masscal::write_calibrants(p, Default::default()).unwrap();
+        }
+        let out = path("pooled.parquet");
+        let band = |p: &String| BandSeed {
+            path: p.clone(),
+            offset: 0,
+        };
+        run(SeedPoolParams {
+            seeds: &[band(&a), band(&b), band(&c)],
+            calibrants: &[
+                crate::masscal::calibrants_path(&a),
+                crate::masscal::calibrants_path(&b),
+                crate::masscal::calibrants_path(&c),
+            ],
+            cfg: &seed_cfg(0.01),
+            out: &out,
+        })
+        .unwrap();
+        let t = TableFile::open(&out).unwrap();
+        assert_eq!(t.u32("candidate_id").unwrap(), vec![0, 1]);
+        assert_eq!(t.f64("score").unwrap(), vec![10.0, 7.0]);
+        assert_eq!(t.f32("predicted_irt").unwrap(), vec![1.0, 4.0]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_band_table_that_is_not_dense_refreshes_every_id_it_holds() {
+        let dir =
+            std::env::temp_dir().join(format!("mumdia_seed_pool_sparse_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_str().unwrap().to_string();
+        let seed = path("seed.parquet");
+        // Pooled ids 10..=15 (a band at offset 10), sorted, and the same rows unsorted.
+        let cids = [10u32, 11, 12, 13, 14, 15];
+        write_seed(
+            &seed,
+            &cids,
+            &[6.0, 5.0, 4.0, 3.0, 2.0, 1.0],
+            &["target"; 6],
+            &[0.0; 6],
+        );
+        // The band's table holds local ids 0 and 5 only: two rows, ids past its row count.
+        let lib = path("lib.parquet");
+        write_table(
+            &lib,
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 5]),
+                Col::F32("predicted_irt".into(), vec![70.0, 75.0]),
+            ],
+        )
+        .unwrap();
+        let out = path("refreshed.parquet");
+        refresh_irt(&seed, &out, &[(lib, 10)]).unwrap();
+        assert_eq!(
+            TableFile::open(&out).unwrap().f32("predicted_irt").unwrap(),
+            vec![70.0, 0.0, 0.0, 0.0, 0.0, 75.0]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The per-row map over every row for every band: the reference the sliced,
+    /// direct-indexed `refresh_irt` is compared against byte for byte. The map alone decides
+    /// which ids a band holds; the version this transcribes also required `local < rows`,
+    /// which is the same thing for a dense table and dropped the larger ids of any other
+    /// (local 9 of the six-row band below).
     fn refresh_irt_reference(seed_in: &str, seed_out: &str, bands: &[(String, u32)]) {
         let mut rows = read_rows(seed_in, 0).unwrap();
         let q = TableFile::open(seed_in).unwrap().f64("spectrum_q").unwrap();
@@ -482,16 +610,13 @@ mod tests {
             let b = TableFile::open(path).unwrap();
             let cid = b.u32("candidate_id").unwrap();
             let irt = b.f32("predicted_irt").unwrap();
-            let n = b.nrows;
             let by_local: HashMap<u32, f32> = cid.into_iter().zip(irt).collect();
             for r in rows.iter_mut() {
                 let Some(local) = r.cid.checked_sub(*offset) else {
                     continue;
                 };
-                if (local as usize) < n {
-                    if let Some(v) = by_local.get(&local) {
-                        r.irt = *v;
-                    }
+                if let Some(v) = by_local.get(&local) {
+                    r.irt = *v;
                 }
             }
         }

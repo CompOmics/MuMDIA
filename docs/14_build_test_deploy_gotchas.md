@@ -547,7 +547,7 @@ the modification time of its `last_used` file, which every store writes and ever
 rewrites (the library cache before it copies, the projection cache before it reads). An
 entry used within the last hour is never removed, so a run reading one keeps it even when
 the caches are over the bound, and the run then warns instead. Removal renames the entry
-aside first (`<key>.evicted-<pid>-<ns>`), so a reader finds a whole entry or none, and
+aside first (`<key>.evicted-<pid>-<ns>-<n>`), so a reader finds a whole entry or none, and
 temporary or set-aside directories (`.partial-`, `.tmp-`, `.broken-`, `.evicted-`) left for
 an hour are removed. Nothing else in a cache directory is touched: only names that are a
 24- or 40-character lowercase hex key, or one of those derived from it, count as the

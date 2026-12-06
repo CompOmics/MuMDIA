@@ -215,8 +215,7 @@ fn combine(
     let mut cons: Vec<Consensus> = Vec::new();
     for (_, mut o) in by_key {
         o.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
+            crate::stats::cmp_desc_nan_last_f64(a.score, b.score)
                 .then(a.run.cmp(&b.run))
                 .then(a.peak.cmp(&b.peak))
         });
