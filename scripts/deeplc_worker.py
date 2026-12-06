@@ -42,6 +42,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch  # already loaded by deeplc; named here to size its thread pool
+from _lib_io import atomic_output  # noqa: E402
 from _torch_threads import capped_threads, thread_cap  # noqa: E402  (after deeplc, as every import here)
 
 
@@ -59,9 +60,10 @@ def main():
           % (torch.get_num_threads(), asked if asked > 0 else "torch default %d" % base,
              cap if cap > 0 else "none", cap_why), flush=True)
 
-    tbl = pq.read_table(in_path)
-    ids = tbl.column("id").to_pylist()
-    pforms = tbl.column("peptidoform").to_pylist()
+    # The engine sends each unique peptidoform once (`DeeplcRequest`), so nothing is
+    # deduplicated here. The columns stay Arrow; a chunk's strings exist while it is predicted.
+    tbl = pq.read_table(in_path, columns=["id", "peptidoform"])
+    pforms = tbl.column("peptidoform")
 
     # One model for every chunk: `deeplc.predict` without `model=` reads the checkpoint
     # from disk on each call (`load_base_model`).
@@ -74,7 +76,7 @@ def main():
     with quiet_deeplc_progress():
         for start in range(0, len(pforms), chunk):
             end = min(start + chunk, len(pforms))
-            p = np.asarray(deeplc.predict(pforms[start:end], model=model), dtype=np.float64)
+            p = np.asarray(deeplc.predict(pforms.slice(start, end - start).to_pylist(), model=model), dtype=np.float64)
             # The multitask model returns an ensemble matrix (N, n_models); average
             # across models to get a single RT prediction per peptide.
             if p.ndim == 2:
@@ -83,11 +85,12 @@ def main():
 
     t_predict = time.perf_counter() - t0 - t_load
     out = pa.table({
-        "id": pa.array(ids, pa.uint32()),
+        "id": tbl.column("id").cast(pa.uint32()),
         "predicted_rt": pa.array(preds, pa.float32()),
     })
-    pq.write_table(out, out_path)
-    print(f"deeplc_worker: {len(ids)} peptides predicted (model load {t_load:.1f}s, "
+    with atomic_output(out_path) as tmp:
+        pq.write_table(out, tmp)
+    print(f"deeplc_worker: {len(preds)} peptides predicted (model load {t_load:.1f}s, "
           f"prediction {t_predict:.1f}s)")
 
 

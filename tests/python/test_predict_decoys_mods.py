@@ -60,7 +60,7 @@ def test_an_explicit_declaration_comes_first_and_wins_for_its_accession():
     assert "UniMod:37,42.046950" in got
 
 
-@pytest.mark.parametrize("bad", ["Methyl,14.01565", "UniMod:34", "UniMod:34,abc", "UniMod:34,-1"])
+@pytest.mark.parametrize("bad", ["Methyl,14.01565", "UniMod:34", "UniMod:34,abc", "UniMod:34,0"])
 def test_a_malformed_declaration_is_refused(bad):
     with pytest.raises(SystemExit, match="expected UniMod:<id>,<mass>"):
         pd_mod.diann_mods(DECOYS, [bad])

@@ -804,7 +804,9 @@ def read_raw_handoff(path):
     equivalent parquet handoff's row-group size, which the float64 moments are partitioned
     by), `min`/`max` (per feature), and `matrix` (read-only memmap, rows x features,
     little-endian float32). A description of another format or version is refused rather
-    than read: it would be read wrong, not merely slower.
+    than read: it would be read wrong, not merely slower. `in_place` (optional, absent =
+    false) is the engine saying that nothing reads the matrix file after this worker, so
+    the worker may overwrite it (`open_raw_in_place`).
     """
     import json
 
@@ -871,10 +873,82 @@ def _fill_raw_block(src, col_idx, dst):
         np.copyto(dst, src)
     else:
         np.take(src, col_idx, axis=1, out=dst, mode="clip")
+    return _zero_nonfinite_moments(dst)
+
+
+def _zero_nonfinite_moments(dst):
+    """Set the non-finite cells of a filled block to 0.0; return its moments."""
     finite = np.isfinite(dst)
     if not finite.all():
         np.copyto(dst, np.float32(0.0), where=~finite)
     return _block_moments(dst)
+
+
+def open_raw_in_place(info, nf):
+    """Map a raw handoff's matrix file for writing: `(source, out)`.
+
+    `source` is the whole matrix, rows x every feature; `out` maps the same bytes as rows
+    x `nf`, the selected features packed row-major from the same offset, and is `source`
+    itself when every feature is selected. `fill_raw_in_place` moves the rows from one
+    layout to the other, so the file becomes the standardised training matrix instead of
+    being copied into a second file of the same size. Only for a description that says
+    `in_place`: the file is not the engine's matrix afterwards.
+    """
+    source = np.load(info["features_file"], mmap_mode="r+")
+    if nf == source.shape[1]:
+        return source, source
+    out = np.memmap(info["features_file"], dtype=np.float32, mode="r+",
+                    offset=source.offset, shape=(source.shape[0], nf))
+    return source, out
+
+
+def fill_raw_in_place(matrix, col_idx, n, chunk, out, group_rows, threads=1,
+                      initializer=None):
+    """`fill_raw_matrix` when `out` maps the file `matrix` maps (`open_raw_in_place`).
+
+    The same values and the same float64 sums, group by group. With every feature
+    selected the rows are already in place and only their moments are taken. Otherwise a
+    group's rows are gathered into a buffer (in parallel over its moment sub-blocks) and
+    written back once the whole group has been read: packed row `i` ends at byte
+    `(i + 1) * nf * 4`, at or before the start of source row `i + 1`, so a group's packed
+    rows never reach a group that is still to be read, and no later group's write reaches
+    back into this one.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    nf = out.shape[1]
+    s1 = np.zeros(nf, np.float64)
+    s2 = np.zeros(nf, np.float64)
+    buf = None if col_idx is None else np.empty((min(group_rows, n), nf), np.float32)
+    pool = (ThreadPoolExecutor(max_workers=int(threads), initializer=initializer)
+            if threads > 1 else None)
+
+    def block(g0, a, b):
+        if buf is None:
+            return _zero_nonfinite_moments(out[g0 + a:g0 + b])
+        return _fill_raw_block(matrix[g0 + a:g0 + b], col_idx, buf[a:b])
+
+    try:
+        for g0 in range(0, n, group_rows):
+            tf = time.time()
+            rows = min(group_rows, n - g0)
+            spans = moment_blocks(rows, chunk)
+            if pool is not None:
+                futs = [pool.submit(block, g0, a, b) for a, b in spans]
+                parts = [fu.result() for fu in futs]
+            else:
+                parts = [block(g0, a, b) for a, b in spans]
+            if buf is not None:
+                out[g0:g0 + rows] = buf[:rows]
+            for p1, p2 in parts:
+                s1 += p1
+                s2 += p2
+            _detail("load: fill + moments", time.time() - tf)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
+        vars(_TLS).pop("moments", None)
+    return s1, s2
 
 
 def release_rows(matrix, r0, r1):
@@ -1485,6 +1559,11 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
         if pregather:
             Xt = torch.from_numpy(np.ascontiguousarray(get(idx))).to(DEVICE)
             yt = torch.from_numpy(np.ascontiguousarray(y[idx])).to(DEVICE)
+            # One minibatch buffer for the whole call. `Xt[b]` allocated a fresh
+            # BATCH x nf tensor per step (6.3 MB at 4096 x 387, some 160k steps a run);
+            # `index_select` writes the same rows into this one. Allocated by torch, as
+            # `Xt[b]` was, so the model's input keeps the same alignment.
+            xb_buf = torch.empty((min(BATCH, ntr), nf), dtype=Xt.dtype, device=DEVICE)
         for ep_i in range(n_ep):
             m.train()
             # numpy RNG drives the shuffle in both paths, so the training trajectory
@@ -1507,8 +1586,10 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
                 perm_t = torch.from_numpy(order).to(DEVICE)
                 for i in range(0, n_use, BATCH):
                     b = perm_t[i:i + BATCH]
-                    opt.zero_grad()
-                    lossf(m(Xt[b]), yt[b]).backward()
+                    xb = xb_buf[:len(b)]
+                    torch.index_select(Xt, 0, b, out=xb)
+                    opt.zero_grad(set_to_none=True)
+                    lossf(m(xb), yt[b]).backward()
                     opt.step()
             else:
                 perm = idx[order]
@@ -1516,7 +1597,7 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
                     b = perm[i:i + BATCH]
                     Xb = torch.from_numpy(get(b)).to(DEVICE)
                     yb = torch.from_numpy(y[b]).to(DEVICE)
-                    opt.zero_grad()
+                    opt.zero_grad(set_to_none=True)
                     lossf(m(Xb), yb).backward()
                     opt.step()
             _clamp_tiny(m, CLAMP_TINY, opt)
@@ -1526,13 +1607,15 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
     def score_idx(m, idx):
         m.eval()
         idx = np.asarray(idx)
-        out = np.empty(len(idx), np.float32)
+        # The scores stay on the model's device until the end: `.cpu().numpy()` per batch
+        # was a device synchronisation per batch on CUDA. On the CPU it is the same memory.
+        out = torch.empty(len(idx), dtype=torch.float32, device=DEVICE)
         step = BATCH * 4
         if X_t is None:
             for i in range(0, len(idx), step):
                 b = idx[i:i + step]
-                out[i:i + len(b)] = m(torch.from_numpy(get(b)).to(DEVICE)).cpu().numpy()
-            return out
+                out[i:i + len(b)] = m(torch.from_numpy(get(b)).to(DEVICE))
+            return out.cpu().numpy()
         # In-memory backend: gather each scoring batch with `torch.index_select` into one
         # buffer that lives for the whole run. `Xs[b]` was a single-threaded numpy fancy
         # index plus a fresh 25 MB allocation per batch (16,384 x 387 float32); the torch
@@ -1549,8 +1632,8 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
             k = min(step, len(idx) - i)
             xb = buf[:k]
             torch.index_select(X_t, 0, idx_t[i:i + k], out=xb)
-            out[i:i + k] = m(xb.to(DEVICE)).cpu().numpy()
-        return out
+            out[i:i + k] = m(xb.to(DEVICE))
+        return out.cpu().numpy()
 
     def run_fold(seed, f):
         """Train fold `f` under seed `seed`; return (held-out rows, their scores).
@@ -1851,6 +1934,7 @@ def _parallel_child_init(spec):
     # Read-only and shared: every child maps the same file, so the page cache holds one copy
     # of the matrix however many children read it.
     X = np.memmap(spec["mm_path"], dtype=np.float32, mode="r",
+                  offset=int(spec.get("offset", 0)),
                   shape=(int(spec["n"]), int(spec["nf"])))
     y = np.load(spec["y_path"])
     fold = np.load(spec["fold_path"])
@@ -1947,6 +2031,9 @@ def _train_in_processes(cfg, X, mm_path, out_path, stream, y, fold, feat_cols, s
         raise RuntimeError("MUMDIA_NN_PARALLEL needs the matrix in a memmap file")
     X.flush()
     n_rows, n_cols = int(X.shape[0]), int(X.shape[1])
+    # Where the matrix starts in its file: 0 for a `.feat.mm`, the `.npy` header's length
+    # for a raw handoff standardised in place.
+    mm_offset = int(X.offset)
     del X
     base = os.path.abspath(out_path)
     y_path, fold_path = base + ".par.y.npy", base + ".par.fold.npy"
@@ -1979,7 +2066,7 @@ def _train_in_processes(cfg, X, mm_path, out_path, stream, y, fold, feat_cols, s
             flush=True,
         )
     spec = {
-        "cfg": cfg, "mm_path": mm_path, "n": n_rows, "nf": n_cols,
+        "cfg": cfg, "mm_path": mm_path, "offset": mm_offset, "n": n_rows, "nf": n_cols,
         "stream": bool(stream), "y_path": y_path, "fold_path": fold_path,
         "feat_cols": list(feat_cols), "threads": threads, "flush": bool(flush),
     }
@@ -2323,7 +2410,17 @@ def main():
                 fold[off:off + k] = _folds(range(k) if fold_keys is not None
                                            else _b.column("Peptide").to_pylist(), off)
                 off += k
-        if stream or PARALLEL != 0:
+        # A raw matrix the engine will not read again becomes the training matrix where it
+        # lies, instead of being copied into a `.feat.mm` of the same size: half the disk
+        # and one full write pass less. The engine deletes it, so it is not a leftover.
+        in_place = (IS_RAW and RAW.get("in_place") is True and sys.byteorder == "little"
+                    and (stream or PARALLEL != 0))
+        if in_place:
+            RAW["matrix"], Xs = open_raw_in_place(RAW, nf)
+            mm_path = os.path.abspath(RAW["features_file"])
+            print("nn_rescore_worker: standardising the raw matrix in place (%s); no "
+                  ".feat.mm copy" % mm_path, flush=True)
+        elif stream or PARALLEL != 0:
             # On disk: the streaming backend's memmap, and under parallel training the file
             # the children map read-only instead of each copying the matrix. Resolved
             # absolutely, so a rescore launched from another directory can create it.
@@ -2332,7 +2429,13 @@ def main():
             Xs = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(n, nf))
         else:
             Xs = np.empty((n, nf), np.float32)
-        if IS_RAW:
+        if in_place:
+            s1, s2 = fill_raw_in_place(
+                RAW["matrix"], raw_idx, n, CHUNK, Xs, int(RAW["row_group_rows"]),
+                threads=LOAD_THREADS, initializer=_fp_thread_init,
+            )
+            RAW.pop("matrix", None)
+        elif IS_RAW:
             s1, s2 = fill_raw_matrix(
                 RAW["matrix"], raw_idx, n, CHUNK, Xs, int(RAW["row_group_rows"]),
                 threads=LOAD_THREADS, initializer=_fp_thread_init,

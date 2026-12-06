@@ -254,6 +254,36 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Python sidecars: bugs, crashes and memory.** No config key, artifact schema or default
+  changes; scores of the `nn_torch` rescorer are byte-identical in the contract tests
+  (`tests/python`), and none of this has been run on a real search yet.
+  - `nn_rescore_worker.py` standardises the raw handoff's matrix in its own file instead of
+    copying it into a `.feat.mm` of the same size, when the engine says nothing reads the
+    matrix again (`in_place` in the `.raw.json` description; not under
+    `MUMDIA_KEEP_HANDOFF`). Training gathers each minibatch into one reused buffer instead of
+    allocating one per step, and scores leave the device once per scoring call. The engine
+    writes the raw matrix's blocks without a second byte buffer on little-endian hosts.
+  - `mh_shard_predict.py` imports DeepLC before numpy and pyarrow in `fit` and `predict`
+    (the other order aborts torch's DLL initialisation on Windows), writes its predicted
+    sequences as `large_string`, and `merge` writes an empty library instead of failing on
+    one without a row group.
+  - `ms2pip_worker.py` writes a prediction that is not a finite float32 intensity as 0
+    (absent) and counts them in its log; a NaN used to pass through.
+  - `peptdeep_worker.py` leaves a peptidoform with a mass delta at a terminus unpredicted,
+    as it did for one on a residue, instead of stopping the whole prediction.
+  - `entrapment_worker.py` stops on a non-finite feature instead of scoring it as 0.
+  - `import_diann_lib.py` names, with counts, the UniMod accessions whose precursors it drops
+    for being outside the kept set, and the `--keep-unimod` value that would keep them.
+    `predict_decoys.py --diann-mod` accepts a negative mass, and `make_reverse_decoys.py`
+    strips only a leading `DECOY_`.
+  - The predictor and rescorer workers write their output to a `.tmp-<pid>` file and rename
+    it, so a killed worker leaves no partial file under the name the engine reads; the
+    MS2PIP, DeepLC and IM2Deep workers no longer turn the whole request into Python lists.
+  - `deeplc_finetune.py` says when `--device cpu` meets a visible GPU that the prediction
+    runs on the GPU, and how to get CPU values (`CUDA_VISIBLE_DEVICES=-1`).
+
 ### Added
 
 - **`digest.semi_specific`: semi-specific digestion (default off; docs/05_digest_peptidoforms.md,

@@ -513,7 +513,10 @@ sees one (`deeplc._model_ops.load_model`). With a CUDA build of torch the defaul
 1.2e-3 from the CPU's, so not bit-identical); with a CPU build of torch, which the desktop
 application's managed environment carries, everything runs on the CPU.
 The log line `prediction device=` and `shards.device` in `<lib_out>.summary.json` record
-which it was.
+which it was. For CPU predictions with a CUDA build of torch, start the engine (and so the
+worker) with `CUDA_VISIBLE_DEVICES=-1`: the variable has to be set before torch is
+imported, which the worker does before it reads its arguments, and the shard plan then
+follows the CPU as well. The worker says so when `--device cpu` meets a visible GPU.
 
 **Sharded prediction** (`rt_im_train.deeplc_predict_shards`, `--shards K`). The
 whole-library prediction of `deeplc_finetune.py` can run in `K` child processes of the
@@ -740,6 +743,14 @@ none). `MUMDIA_NN_SEED`, `MUMDIA_NN_THREADS` (set from `--threads`) and
   full read needs (`nn_rescore_worker.py:292-298`). The streaming backend is what
   makes an experiment-wide multi-run rescore tractable: the full matrix never
   lives in RAM.
+  When the description says `in_place` (the engine writes `true` unless
+  `MUMDIA_KEEP_HANDOFF` keeps the files) and the matrix would otherwise go to a
+  `<output>.feat.mm` (the streaming backend, or parallel training), the worker maps the
+  `.npy` for writing instead, packs the selected columns towards its start group by group
+  (`fill_raw_in_place`) and standardises it there: no second file of the matrix's size and
+  one full write pass less, with the same moments and score bytes
+  (`test_an_in_place_raw_handoff_scores_as_the_copied_one`). The file is then no longer the
+  engine's matrix, which is why a kept handoff is copied as before.
   The raw handoff (`rescore.handoff = raw`, the default since 2026-09-28) is read by
   `read_raw_handoff`:
   the `.raw.json` description must carry format `mumdia-raw-f32` and version 1 or the
