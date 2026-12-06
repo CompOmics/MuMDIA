@@ -37,8 +37,8 @@
 //! The candidate is demoted when these add up to `min_shared`. A run without the decisions
 //! keeps the window test, with a warning.
 //!
-//! Deterministic: rows are examined independently, lenders are pooled per row and sorted,
-//! and no floating-point value is reduced across rows.
+//! Deterministic: rows are examined independently against one fragment index per lender
+//! list, sorted once, and no floating-point value is reduced across rows.
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{bail, Context, Result};
@@ -313,7 +313,7 @@ fn window_of(w: &[(f64, f64)], mz: f64) -> Option<u32> {
 }
 
 /// Library fragment m/z of every candidate in `need`, in the library's order (the order of
-/// the per-fragment Q1 decision lists). The pools are sorted where they are built.
+/// the per-fragment Q1 decision lists).
 fn read_fragments(path: &str, need: &HashSet<u32>) -> Result<HashMap<u32, Vec<f64>>> {
     let t = TableFile::open(path).with_context(|| format!("shadow: library fragments {path}"))?;
     let mut out: HashMap<u32, Vec<f64>> = HashMap::with_capacity(need.len());
@@ -343,28 +343,88 @@ fn read_fragments(path: &str, need: &HashSet<u32>) -> Result<HashMap<u32, Vec<f6
     Ok(out)
 }
 
-/// Fragments of `frag` within `ppm` of some value in the sorted `pool`.
-fn n_shared(frag: &[f64], pool: &[f64], ppm: f64) -> usize {
-    if pool.is_empty() {
-        return 0;
+/// [`fragment_index`]: `(fragment m/z, the lender's position in its list)`, ascending.
+type FragIndex = Vec<(f64, u32)>;
+
+/// Every fragment of a lender list as `(m/z, the lender's position in the list)`, ascending
+/// by m/z. Built once per list, so a row looks its fragments up instead of pooling and
+/// sorting its lenders' fragments again.
+fn fragment_index(cids: impl Iterator<Item = u32>, frags: &HashMap<u32, Vec<f64>>) -> FragIndex {
+    let mut v = Vec::new();
+    for (p, c) in cids.enumerate() {
+        if let Some(f) = frags.get(&c) {
+            v.extend(f.iter().map(|&m| (m, p as u32)));
+        }
     }
-    frag.iter()
+    v.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    v
+}
+
+/// The window test of row `i` (the module doc) against the lenders of its run and window,
+/// `cands` ascending by apex RT, and their fragments, `index`. A fragment of `own` is shared
+/// when a fragment of a lender that qualifies for this row lies within `ppm` of it; the
+/// nearest such fragment decides, and it is within the tolerance exactly when any is.
+#[allow(clippy::too_many_arguments)]
+fn window_shadow(
+    i: usize,
+    rows: &ShadowRows,
+    cands: &[Lender],
+    index: &[(f64, u32)],
+    own: &[f64],
+    frags: &HashMap<u32, Vec<f64>>,
+    im: &[Option<f64>],
+    prm: ShadowParams,
+) -> bool {
+    let rt = rows.apex_rt[i];
+    let lo = cands.partition_point(|c| c.0 < rt - prm.rt_s);
+    let hi = lo
+        + cands[lo..]
+            .iter()
+            .position(|c| c.0 > rt + prm.rt_s)
+            .unwrap_or(cands.len() - lo);
+    let lends = |p: usize| {
+        if p < lo || p >= hi {
+            return false;
+        }
+        let c = &cands[p];
+        if c.2 == rows.cid[i] || c.3 == rows.base[i] || c.1 <= rows.score[i] {
+            return false;
+        }
+        // The 1/K0 term: a lender separated in mobility shares no fragment peak.
+        !matches!((apex_im(im, i), c.4), (Some(a), Some(b)) if (a - b).abs() > prm.im_tol)
+    };
+    let shared = own
+        .iter()
         .filter(|&&f| {
-            let p = pool.partition_point(|&x| x < f);
-            let tol = f * ppm * 1e-6;
-            (p < pool.len() && (pool[p] - f).abs() <= tol)
-                || (p > 0 && (f - pool[p - 1]).abs() <= tol)
+            let p = index.partition_point(|e| e.0 < f);
+            let tol = f * prm.ppm * 1e-6;
+            index[p..]
+                .iter()
+                .take_while(|e| (e.0 - f).abs() <= tol)
+                .any(|e| lends(e.1 as usize))
+                || index[..p]
+                    .iter()
+                    .rev()
+                    .take_while(|e| (f - e.0).abs() <= tol)
+                    .any(|e| lends(e.1 as usize))
         })
-        .count()
+        .count();
+    // A row with no lending fragment at all is never demoted, also at `min_shared` 0.
+    shared >= prm.min_shared
+        && (prm.min_shared > 0
+            || (lo..hi).any(|p| lends(p) && frags.get(&cands[p].2).is_some_and(|f| !f.is_empty())))
 }
 
 /// The Q1 test of row `i` (the module doc): its co-isolated lenders by precursor m/z, and
-/// its shared fragments counted by where their signal sits in Q1.
+/// its shared fragments counted by where their signal sits in Q1. `lenders` are the run's
+/// accepted rows ascending by precursor m/z and `index` their fragments.
+#[allow(clippy::too_many_arguments)]
 fn q1_shadow(
     i: usize,
     rows: &ShadowRows,
     q: &Q1Run,
     lenders: &[usize],
+    index: &[(f64, u32)],
     frags: &HashMap<u32, Vec<f64>>,
     im: &[Option<f64>],
     prm: ShadowParams,
@@ -374,33 +434,25 @@ fn q1_shadow(
     };
     let (pm, rt) = (rows.precursor_mz[i], rows.apex_rt[i]);
     let lo = lenders.partition_point(|&j| rows.precursor_mz[j] < pm - q.reach);
-    // (fragment m/z, lender's m/z offset in steps), every co-isolated lender's fragments.
-    let mut pool: Vec<(f64, f64)> = Vec::new();
-    for &j in &lenders[lo..] {
-        if rows.precursor_mz[j] > pm + q.reach {
-            break;
+    let hi = lo
+        + lenders[lo..]
+            .iter()
+            .position(|&j| rows.precursor_mz[j] > pm + q.reach)
+            .unwrap_or(lenders.len() - lo);
+    let lends = |p: usize| {
+        if p < lo || p >= hi {
+            return false;
         }
+        let j = lenders[p];
         if (rows.apex_rt[j] - rt).abs() > prm.rt_s
             || rows.cid[j] == rows.cid[i]
             || rows.base[j] == rows.base[i]
             || rows.score[j] <= rows.score[i]
         {
-            continue;
+            return false;
         }
-        if let (Some(a), Some(b)) = (apex_im(im, i), apex_im(im, j)) {
-            if (a - b).abs() > prm.im_tol {
-                continue;
-            }
-        }
-        if let Some(f) = frags.get(&rows.cid[j]) {
-            let d = (rows.precursor_mz[j] - pm) / q.step;
-            pool.extend(f.iter().map(|&m| (m, d)));
-        }
-    }
-    if pool.is_empty() {
-        return false;
-    }
-    pool.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        !matches!((apex_im(im, i), apex_im(im, j)), (Some(a), Some(b)) if (a - b).abs() > prm.im_tol)
+    };
     let lists = q
         .rows
         .get(&(rows.cid[i], rows.peak_rank[i]))
@@ -408,14 +460,23 @@ fn q1_shadow(
     let mut total = 0.0f64;
     for (k, &f) in own.iter().enumerate() {
         let tol = f * prm.ppm * 1e-6;
-        let a = pool.partition_point(|e| e.0 < f - tol);
+        let a = index.partition_point(|e| e.0 < f - tol);
         let mut best: Option<f64> = None;
-        for e in &pool[a..] {
+        for e in &index[a..] {
             if e.0 > f + tol {
                 break;
             }
+            if !lends(e.1 as usize) {
+                continue;
+            }
             let b = match lists {
-                Some((c, o)) => q1_borrowed(c[k], o[k], e.1, q.tol),
+                // The lender's precursor m/z offset in steps.
+                Some((c, o)) => q1_borrowed(
+                    c[k],
+                    o[k],
+                    (rows.precursor_mz[lenders[e.1 as usize]] - pm) / q.step,
+                    q.tol,
+                ),
                 None => 1.0,
             };
             best = Some(best.map_or(b, |x: f64| x.max(b)));
@@ -424,7 +485,15 @@ fn q1_shadow(
             total += b;
         }
     }
+    // A row with no lending fragment at all is never demoted, also at `min_shared` 0.
     total >= prm.min_shared as f64
+        && (prm.min_shared > 0
+            || (lo..hi).any(|p| {
+                lends(p)
+                    && frags
+                        .get(&rows.cid[lenders[p]])
+                        .is_some_and(|f| !f.is_empty())
+            }))
 }
 
 /// The rows to demote. `rows.*` must all have the same length.
@@ -518,6 +587,24 @@ pub fn flag(rows: &ShadowRows, inputs: &ShadowInputs, prm: ShadowParams) -> Resu
             });
         }
     }
+    // The lenders' fragments, sorted once per lender list: per run for the Q1 term, per
+    // (run, window) for the runs without it.
+    let q1_index: Vec<FragIndex> = q1_lenders
+        .par_iter()
+        .zip(q1.par_iter())
+        .map(|(l, q)| match q {
+            Some(_) => fragment_index(l.iter().map(|&j| rows.cid[j]), &frags),
+            None => Vec::new(),
+        })
+        .collect();
+    let lenders: HashMap<(u32, u32), (Vec<Lender>, FragIndex)> = lenders
+        .into_par_iter()
+        .filter(|(k, _)| q1[k.0 as usize].is_none())
+        .map(|(k, v)| {
+            let index = fragment_index(v.iter().map(|c| c.2), &frags);
+            (k, (v, index))
+        })
+        .collect();
 
     let demote: Vec<bool> = (0..n)
         .into_par_iter()
@@ -525,48 +612,17 @@ pub fn flag(rows: &ShadowRows, inputs: &ShadowInputs, prm: ShadowParams) -> Resu
             if !in_region[i] {
                 return false;
             }
-            if let Some(q) = &q1[rows.source[i] as usize] {
-                return q1_shadow(
-                    i,
-                    rows,
-                    q,
-                    &q1_lenders[rows.source[i] as usize],
-                    &frags,
-                    &im,
-                    prm,
-                );
+            let s = rows.source[i] as usize;
+            if let Some(q) = &q1[s] {
+                return q1_shadow(i, rows, q, &q1_lenders[s], &q1_index[s], &frags, &im, prm);
             }
             let (Some(w), Some(own)) = (win(i), frags.get(&rows.cid[i])) else {
                 return false;
             };
-            let Some(cands) = lenders.get(&(rows.source[i], w)) else {
+            let Some((cands, index)) = lenders.get(&(rows.source[i], w)) else {
                 return false;
             };
-            let rt = rows.apex_rt[i];
-            let lo = cands.partition_point(|c| c.0 < rt - prm.rt_s);
-            let mut pool: Vec<f64> = Vec::new();
-            for c in &cands[lo..] {
-                if c.0 > rt + prm.rt_s {
-                    break;
-                }
-                if c.2 == rows.cid[i] || c.3 == rows.base[i] || c.1 <= rows.score[i] {
-                    continue;
-                }
-                // The 1/K0 term: a lender separated in mobility shares no fragment peak.
-                if let (Some(a), Some(b)) = (apex_im(&im, i), c.4) {
-                    if (a - b).abs() > prm.im_tol {
-                        continue;
-                    }
-                }
-                if let Some(f) = frags.get(&c.2) {
-                    pool.extend_from_slice(f);
-                }
-            }
-            if pool.is_empty() {
-                return false;
-            }
-            pool.sort_by(|a, b| a.total_cmp(b));
-            n_shared(own, &pool, prm.ppm) >= prm.min_shared
+            window_shadow(i, rows, cands, index, own, &frags, &im, prm)
         })
         .collect();
     Ok(demote)
@@ -575,6 +631,21 @@ pub fn flag(rows: &ShadowRows, inputs: &ShadowInputs, prm: ShadowParams) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fragments of `frag` within `ppm` of some value in the sorted `pool`.
+    fn n_shared(frag: &[f64], pool: &[f64], ppm: f64) -> usize {
+        if pool.is_empty() {
+            return 0;
+        }
+        frag.iter()
+            .filter(|&&f| {
+                let p = pool.partition_point(|&x| x < f);
+                let tol = f * ppm * 1e-6;
+                (p < pool.len() && (pool[p] - f).abs() <= tol)
+                    || (p > 0 && (f - pool[p - 1]).abs() <= tol)
+            })
+            .count()
+    }
 
     #[test]
     fn windows_and_shared_fragments() {
@@ -587,6 +658,231 @@ mod tests {
         // 10 ppm of 500 is 0.005
         assert_eq!(n_shared(&[300.002, 500.004, 600.0, 700.01], &pool, 10.0), 2);
         assert_eq!(n_shared(&[300.0], &[], 10.0), 0);
+    }
+
+    /// The window test as it was: the qualifying lenders' fragments pooled and sorted per row.
+    fn window_shadow_ref(
+        i: usize,
+        rows: &ShadowRows,
+        cands: &[Lender],
+        own: &[f64],
+        frags: &HashMap<u32, Vec<f64>>,
+        im: &[Option<f64>],
+        prm: ShadowParams,
+    ) -> bool {
+        let rt = rows.apex_rt[i];
+        let lo = cands.partition_point(|c| c.0 < rt - prm.rt_s);
+        let mut pool: Vec<f64> = Vec::new();
+        for c in &cands[lo..] {
+            if c.0 > rt + prm.rt_s {
+                break;
+            }
+            if c.2 == rows.cid[i] || c.3 == rows.base[i] || c.1 <= rows.score[i] {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (apex_im(im, i), c.4) {
+                if (a - b).abs() > prm.im_tol {
+                    continue;
+                }
+            }
+            if let Some(f) = frags.get(&c.2) {
+                pool.extend_from_slice(f);
+            }
+        }
+        if pool.is_empty() {
+            return false;
+        }
+        pool.sort_by(|a, b| a.total_cmp(b));
+        n_shared(own, &pool, prm.ppm) >= prm.min_shared
+    }
+
+    /// The Q1 test as it was: the co-isolated lenders' fragments pooled and sorted per row.
+    fn q1_shadow_ref(
+        i: usize,
+        rows: &ShadowRows,
+        q: &Q1Run,
+        lenders: &[usize],
+        frags: &HashMap<u32, Vec<f64>>,
+        im: &[Option<f64>],
+        prm: ShadowParams,
+    ) -> bool {
+        let Some(own) = frags.get(&rows.cid[i]) else {
+            return false;
+        };
+        let (pm, rt) = (rows.precursor_mz[i], rows.apex_rt[i]);
+        let lo = lenders.partition_point(|&j| rows.precursor_mz[j] < pm - q.reach);
+        let mut pool: Vec<(f64, f64)> = Vec::new();
+        for &j in &lenders[lo..] {
+            if rows.precursor_mz[j] > pm + q.reach {
+                break;
+            }
+            if (rows.apex_rt[j] - rt).abs() > prm.rt_s
+                || rows.cid[j] == rows.cid[i]
+                || rows.base[j] == rows.base[i]
+                || rows.score[j] <= rows.score[i]
+            {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (apex_im(im, i), apex_im(im, j)) {
+                if (a - b).abs() > prm.im_tol {
+                    continue;
+                }
+            }
+            if let Some(f) = frags.get(&rows.cid[j]) {
+                let d = (rows.precursor_mz[j] - pm) / q.step;
+                pool.extend(f.iter().map(|&m| (m, d)));
+            }
+        }
+        if pool.is_empty() {
+            return false;
+        }
+        pool.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let lists = q
+            .rows
+            .get(&(rows.cid[i], rows.peak_rank[i]))
+            .filter(|(c, o)| c.len() == own.len() && o.len() == own.len());
+        let mut total = 0.0f64;
+        for (k, &f) in own.iter().enumerate() {
+            let tol = f * prm.ppm * 1e-6;
+            let a = pool.partition_point(|e| e.0 < f - tol);
+            let mut best: Option<f64> = None;
+            for e in &pool[a..] {
+                if e.0 > f + tol {
+                    break;
+                }
+                let b = match lists {
+                    Some((c, o)) => q1_borrowed(c[k], o[k], e.1, q.tol),
+                    None => 1.0,
+                };
+                best = Some(best.map_or(b, |x: f64| x.max(b)));
+            }
+            if let Some(b) = best {
+                total += b;
+            }
+        }
+        total >= prm.min_shared as f64
+    }
+
+    /// The indexed tests decide every row as the per-row pooling did, on crowded random
+    /// rows: fragments drawn from a small m/z grid so that most are shared, with ties in
+    /// score, RT and m/z, missing fragment lists and 1/K0 values, and `min_shared` 0.
+    #[test]
+    fn the_fragment_index_decides_as_the_per_row_pool_did() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |m: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        let (mut demoted, mut kept) = (0usize, 0usize);
+        for round in 0..40 {
+            let n = 60 + next(60) as usize;
+            let cid: Vec<u32> = (0..n).map(|_| next(n as u64 * 3 / 4) as u32).collect();
+            let base: Vec<u32> = cid.iter().map(|c| c / 2).collect();
+            let apex: Vec<f64> = (0..n).map(|_| next(40) as f64 * 0.5).collect();
+            let mz: Vec<f64> = (0..n).map(|_| 400.0 + next(30) as f64 * 0.7614).collect();
+            let score: Vec<f64> = (0..n).map(|_| next(12) as f64 / 12.0).collect();
+            let accepted: Vec<bool> = (0..n).map(|_| next(3) == 0).collect();
+            let peak_rank = vec![0i32; n];
+            let source = vec![0u32; n];
+            let im: Vec<Option<f64>> = if round % 2 == 0 {
+                Vec::new()
+            } else {
+                (0..n)
+                    .map(|_| (next(4) > 0).then(|| 0.8 + next(10) as f64 * 0.02))
+                    .collect()
+            };
+            let mut frags: HashMap<u32, Vec<f64>> = HashMap::new();
+            let mut q1rows: HashMap<(u32, i32), (Vec<f32>, Vec<f32>)> = HashMap::new();
+            for &c in &cid {
+                if next(10) == 0 || frags.contains_key(&c) {
+                    continue;
+                }
+                let k = next(8) as usize; // 0 is an empty list
+                let f: Vec<f64> = (0..k)
+                    .map(|_| 200.0 + next(25) as f64 * 20.0 + next(5) as f64 * 0.0012)
+                    .collect();
+                if next(5) > 0 {
+                    q1rows.insert(
+                        (c, 0),
+                        (
+                            (0..k).map(|_| next(3) as f32).collect(),
+                            (0..k)
+                                .map(|_| match next(8) {
+                                    0 => f32::NAN,
+                                    v => v as f32 - 4.0,
+                                })
+                                .collect(),
+                        ),
+                    );
+                }
+                frags.insert(c, f);
+            }
+            let rows = ShadowRows {
+                source: &source,
+                cid: &cid,
+                base: &base,
+                apex_rt: &apex,
+                precursor_mz: &mz,
+                score: &score,
+                accepted: &accepted,
+                peak_rank: &peak_rank,
+            };
+            let prm = ShadowParams {
+                min_shared: next(4) as usize,
+                ppm: 10.0,
+                rt_s: 3.0,
+                region: 8,
+                im_tol: 0.05,
+                q1: true,
+            };
+            let mut cands: Vec<Lender> = (0..n)
+                .filter(|&i| accepted[i])
+                .map(|i| (apex[i], score[i], cid[i], base[i], apex_im(&im, i)))
+                .collect();
+            cands.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+            let index = fragment_index(cands.iter().map(|c| c.2), &frags);
+            let mut q1l: Vec<usize> = (0..n).filter(|&i| accepted[i]).collect();
+            q1l.sort_by(|&a, &b| mz[a].total_cmp(&mz[b]).then(a.cmp(&b)));
+            let q1i = fragment_index(q1l.iter().map(|&j| cid[j]), &frags);
+            let q = Q1Run {
+                reach: 2.0,
+                step: 0.7614,
+                tol: 0.8,
+                rows: q1rows,
+            };
+            for (i, c) in cid.iter().enumerate() {
+                if let Some(own) = frags.get(c) {
+                    let want = window_shadow_ref(i, &rows, &cands, own, &frags, &im, prm);
+                    assert_eq!(
+                        window_shadow(i, &rows, &cands, &index, own, &frags, &im, prm),
+                        want,
+                        "window test, round {round} row {i}"
+                    );
+                    if want {
+                        demoted += 1;
+                    } else {
+                        kept += 1;
+                    }
+                }
+                let want = q1_shadow_ref(i, &rows, &q, &q1l, &frags, &im, prm);
+                assert_eq!(
+                    q1_shadow(i, &rows, &q, &q1l, &q1i, &frags, &im, prm),
+                    want,
+                    "Q1 test, round {round} row {i}"
+                );
+                if want {
+                    demoted += 1;
+                } else {
+                    kept += 1;
+                }
+            }
+        }
+        assert!(
+            demoted > 200 && kept > 200,
+            "{demoted} demoted, {kept} kept"
+        );
     }
 
     fn scratch(name: &str) -> String {

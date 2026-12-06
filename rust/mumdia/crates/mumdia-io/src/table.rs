@@ -257,6 +257,21 @@ fn validate_cols(path: &str, cols: &[Col]) -> Result<usize> {
 /// caller chunk), so both write paths declare a column identically.
 fn cols_to_batch(path: &str, cols: Vec<Col>) -> Result<(Arc<Schema>, RecordBatch)> {
     validate_cols(path, &cols)?;
+    // A Utf8 array has 32-bit offsets and arrow panics past them; refuse instead.
+    for c in &cols {
+        let bytes: usize = match c {
+            Col::Str(_, v) => v.iter().map(|s| s.len()).sum(),
+            Col::OptStr(_, v) => v.iter().flatten().map(|s| s.len()).sum(),
+            _ => 0,
+        };
+        if bytes > i32::MAX as usize {
+            return Err(anyhow!(
+                "write_table: column '{}' holds {bytes} bytes of text in one chunk of {path}, \
+                 over the 2 GiB a utf8 chunk can hold; write it in smaller chunks",
+                c.name()
+            ));
+        }
+    }
     let fields: Vec<Field> = cols.iter().map(|c| c.field()).collect();
     let schema = Arc::new(Schema::new(fields));
     // Consume the columns so each Vec is moved into its Arrow array rather than
@@ -494,8 +509,10 @@ impl EncodingPlan {
                 rows += take;
             }
         }
+        use rayon::prelude::*;
+        // One leaf's count is independent of the others', and `collect` keeps leaf order.
         let leaves = float_leaves(schema)
-            .into_iter()
+            .into_par_iter()
             .filter_map(|leaf| {
                 let mut bits: Vec<u64> = Vec::new();
                 for b in &sample {
@@ -1654,6 +1671,35 @@ pub fn column_names(path: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Load `file`'s footer, with every top-level `LargeUtf8` column of its Arrow schema read
+/// as `Utf8`. A pyarrow `large_string` column is the same parquet BYTE_ARRAY as a `string`
+/// one; only the embedded Arrow schema asks for 64-bit offsets, and a batch never holds
+/// 2 GiB of text, so every string reader here (and in the engine) sees one type.
+fn load_meta(
+    file: &std::fs::File,
+    options: ArrowReaderOptions,
+) -> parquet::errors::Result<ArrowReaderMetadata> {
+    let meta = ArrowReaderMetadata::load(file, options.clone())?;
+    let is_large = |f: &Arc<Field>| f.data_type() == &DataType::LargeUtf8;
+    if !meta.schema().fields().iter().any(is_large) {
+        return Ok(meta);
+    }
+    let fields: Vec<Field> = meta
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| match is_large(f) {
+            true => f.as_ref().clone().with_data_type(DataType::Utf8),
+            false => f.as_ref().clone(),
+        })
+        .collect();
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        meta.schema().metadata().clone(),
+    ));
+    ArrowReaderMetadata::try_new(meta.metadata().clone(), options.with_schema(schema))
+}
+
 impl Table {
     pub fn read(path: &str) -> Result<Table> {
         Self::read_inner(path, None)
@@ -1672,8 +1718,9 @@ impl Table {
 
     fn read_inner(path: &str, columns: Option<&[&str]>) -> Result<Table> {
         let file = std::fs::File::open(path).with_context(|| format!("opening {path}"))?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        let meta = load_meta(&file, ArrowReaderOptions::default())
             .with_context(|| format!("reading parquet {path}"))?;
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, meta);
         let builder = match columns {
             None => builder,
             Some(want) => {
@@ -2731,8 +2778,8 @@ impl TableFile {
 
     fn open_with(path: &str, options: ArrowReaderOptions) -> Result<TableFile> {
         let file = std::fs::File::open(path).with_context(|| format!("opening {path}"))?;
-        let meta = ArrowReaderMetadata::load(&file, options)
-            .with_context(|| format!("reading parquet footer {path}"))?;
+        let meta =
+            load_meta(&file, options).with_context(|| format!("reading parquet footer {path}"))?;
         let nrows = meta.metadata().file_metadata().num_rows().max(0) as usize;
         let schema = meta.schema().clone();
         Ok(TableFile {
@@ -2904,7 +2951,7 @@ impl TableFile {
         let indexed: Option<ArrowReaderMetadata> = if needs_split {
             let file = std::fs::File::open(&self.path)
                 .with_context(|| format!("opening {}", self.path))?;
-            let m = ArrowReaderMetadata::load(
+            let m = load_meta(
                 &file,
                 ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional),
             )
@@ -3175,7 +3222,7 @@ impl TableFile {
     fn load_offset_index(&self) -> Result<ArrowReaderMetadata> {
         let file =
             std::fs::File::open(&self.path).with_context(|| format!("opening {}", self.path))?;
-        ArrowReaderMetadata::load(
+        load_meta(
             &file,
             ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional),
         )
@@ -3872,6 +3919,74 @@ mod tests {
             err.contains(&format!("NULL at row {}", SCALAR_BATCH_ROWS + 2)),
             "{err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `LargeUtf8` column (pyarrow `large_string`) reads through every string getter
+    /// exactly as the same values written `Utf8`.
+    #[test]
+    fn large_utf8_columns_read_as_utf8() {
+        use arrow::array::LargeStringArray;
+        let dir = std::env::temp_dir().join(format!("mumdia_large_utf8_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("large.parquet").to_str().unwrap().to_string();
+        let vals: Vec<Option<&str>> = vec![
+            Some("PEPTIDE"),
+            Some(""),
+            Some("decoy"),
+            None,
+            Some("PEPTIDE"),
+        ];
+        let req: Vec<&str> = vals.iter().map(|v| v.unwrap_or("x")).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::LargeUtf8, false),
+            Field::new("o", DataType::LargeUtf8, true),
+            Field::new("id", DataType::UInt32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(LargeStringArray::from(req.clone())),
+                Arc::new(LargeStringArray::from(vals.clone())),
+                Arc::new(UInt32Array::from(vec![0u32, 1, 2, 3, 4])),
+            ],
+        )
+        .unwrap();
+        let mut w = ArrowWriter::try_new(std::fs::File::create(&p).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+
+        let want: Vec<String> = req.iter().map(|s| s.to_string()).collect();
+        let t = TableFile::open(&p).unwrap();
+        assert_eq!(t.schema.field(0).data_type(), &DataType::Utf8);
+        assert_eq!(t.str("s").unwrap(), want);
+        assert_eq!(
+            t.str_eq("s", "PEPTIDE").unwrap(),
+            [true, false, false, false, true]
+        );
+        let (ids, names) = t.str_interned("s").unwrap();
+        let back: Vec<String> = ids.iter().map(|&i| names[i as usize].clone()).collect();
+        assert_eq!(back, want);
+        let opt = t.opt_str("o").unwrap();
+        assert_eq!(
+            opt,
+            vals.iter()
+                .map(|v| v.map(str::to_string))
+                .collect::<Vec<_>>()
+        );
+        let (off, data) = t.str_flat("s").unwrap();
+        assert_eq!(&data[off[2]..off[3]], "decoy");
+        assert_eq!(t.str_rows("s", &[0, 2]).unwrap(), ["PEPTIDE", "decoy"]);
+        assert_eq!(t.str_flat_rows("s", &[2]).unwrap().1, "decoy");
+        assert_eq!(t.u32("id").unwrap(), [0, 1, 2, 3, 4]);
+        // The whole-table reader and the offset-index reload take the same footer.
+        assert_eq!(Table::read(&p).unwrap().str("s").unwrap(), want);
+        assert_eq!(
+            Table::read_cols(&p, &["s"]).unwrap().str("s").unwrap(),
+            want
+        );
+        let indexed = t.load_offset_index().unwrap();
+        assert_eq!(indexed.schema().field(0).data_type(), &DataType::Utf8);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

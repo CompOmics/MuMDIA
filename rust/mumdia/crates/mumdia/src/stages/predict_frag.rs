@@ -14,7 +14,7 @@ use mumdia_core::config::{FragPredictorKind, ImPredictorKind, PredictFragConfig,
 use mumdia_core::mass::{parse_peptidoform, Fragment, ParsedPeptidoform};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
-use mumdia_io::table::{write_table_hashed, Col, TableFile};
+use mumdia_io::table::{write_table_chunked_hashed, write_table_hashed, Col, TableFile};
 use serde_json::json;
 use tracing::info;
 
@@ -106,10 +106,13 @@ pub fn run_hashed(p: PredictFragParams) -> Result<(Written, Written)> {
         ParseErr,
         Empty,
     }
-    let outs: Vec<RowOut> = (0..t.nrows)
+    // The input strings are moved into the candidates, so the table's columns are not held
+    // a second time for the rest of the build.
+    let outs: Vec<RowOut> = (pform, label, protein)
         .into_par_iter()
-        .map(|row| {
-            let parsed = match parse_peptidoform(&pform[row]) {
+        .enumerate()
+        .map(|(row, (peptidoform, label, protein))| {
+            let parsed = match parse_peptidoform(&peptidoform) {
                 Ok(p) => p,
                 Err(_) => return RowOut::ParseErr,
             };
@@ -120,10 +123,10 @@ pub fn run_hashed(p: PredictFragParams) -> Result<(Written, Written)> {
             RowOut::Raw(Raw {
                 peptidoform_id: pf_id[row],
                 base_peptide_id: base_id[row],
-                peptidoform: pform[row].clone(),
+                peptidoform,
                 charge: z,
-                label: label[row].clone(),
-                protein: protein[row].clone(),
+                label,
+                protein,
                 precursor_mz: parsed.precursor_mz(z),
                 frags: Vec::new(),
                 irt: 0.0,
@@ -144,6 +147,7 @@ pub fn run_hashed(p: PredictFragParams) -> Result<(Written, Written)> {
             RowOut::Empty => {}
         }
     }
+    drop((pf_id, base_id, charge));
     info!(
         candidates = raws.len(),
         parse_errors = n_parse_err,
@@ -305,12 +309,9 @@ pub fn run_hashed(p: PredictFragParams) -> Result<(Written, Written)> {
         Vec::with_capacity(total_frags),
         Vec::with_capacity(total_frags),
     );
-    let (mut f_name, mut f_type, mut f_ord, mut f_chg) = (
-        Vec::with_capacity(total_frags),
-        Vec::with_capacity(total_frags),
-        Vec::with_capacity(total_frags),
-        Vec::with_capacity(total_frags),
-    );
+    // The fragments themselves rather than their `name` and `ion_type` texts: two heap
+    // strings per fragment row of the whole library otherwise, written once and dropped.
+    let mut f_frag: Vec<Fragment> = Vec::with_capacity(total_frags);
 
     for (candidate_id, r) in raws.into_iter().enumerate() {
         let candidate_id = candidate_id as u32;
@@ -331,10 +332,7 @@ pub fn run_hashed(p: PredictFragParams) -> Result<(Written, Written)> {
             f_cid.push(candidate_id);
             f_mz.push(fr.mz);
             f_int.push(fi);
-            f_name.push(fr.name());
-            f_type.push(fr.ion_type.symbol().to_string());
-            f_ord.push(fr.ordinal as i32);
-            f_chg.push(fr.charge);
+            f_frag.push(fr);
         }
     }
 
@@ -362,19 +360,33 @@ pub fn run_hashed(p: PredictFragParams) -> Result<(Written, Written)> {
     // deterministic precomputed column instead of a runtime heuristic. Diagnostic;
     // no consumer yet.
     let f_card = fragment_cardinality(&f_cid, &f_mz);
-    let frag_written = write_table_hashed(
-        p.out_fragments,
-        vec![
-            Col::U32("candidate_id".into(), f_cid),
-            Col::F64("mz".into(), f_mz),
-            Col::F32("predicted_intensity".into(), f_int),
-            Col::Str("name".into(), f_name),
-            Col::Str("ion_type".into(), f_type),
-            Col::I32("ordinal".into(), f_ord),
-            Col::I32("frag_charge".into(), f_chg),
-            Col::I32("cardinality".into(), f_card),
-        ],
-    )?;
+    // The chunks `write_table_hashed` would cut the whole columns into, so the file and its
+    // hash are the same; the texts exist for one chunk at a time.
+    let frag_written = write_table_chunked_hashed(p.out_fragments, f_frag.len(), |rows| {
+        let frags = &f_frag[rows.clone()];
+        Ok(vec![
+            Col::U32("candidate_id".into(), f_cid[rows.clone()].to_vec()),
+            Col::F64("mz".into(), f_mz[rows.clone()].to_vec()),
+            Col::F32("predicted_intensity".into(), f_int[rows.clone()].to_vec()),
+            Col::Str("name".into(), frags.iter().map(Fragment::name).collect()),
+            Col::Str(
+                "ion_type".into(),
+                frags
+                    .iter()
+                    .map(|fr| fr.ion_type.symbol().to_string())
+                    .collect(),
+            ),
+            Col::I32(
+                "ordinal".into(),
+                frags.iter().map(|fr| fr.ordinal as i32).collect(),
+            ),
+            Col::I32(
+                "frag_charge".into(),
+                frags.iter().map(|fr| fr.charge).collect(),
+            ),
+            Col::I32("cardinality".into(), f_card[rows].to_vec()),
+        ])
+    })?;
 
     let (n_prec, n_frag) = (prec_written.rows, frag_written.rows);
     let elapsed = t0.elapsed().as_millis();
@@ -492,11 +504,14 @@ struct Predictions {
 /// its predictions. Validate on a large FASTA build (wall time, peak, and a byte
 /// comparison of both library tables) before turning it on.
 fn assign_predictions(p: &PredictFragParams, raws: &mut [Raw]) -> Result<Predictions> {
+    let concurrent = std::env::var("MUMDIA_PREDICT_FRAG_CONCURRENT")
+        .is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
+    if !concurrent {
+        return assign_predictions_in_turn(p, raws);
+    }
     let rt_req = RtRequest::new(p, raws)?;
     let frag_req = FragRequest::new(p, raws)?;
     let im_req = ImRequest::new(p, raws)?;
-    let concurrent = std::env::var("MUMDIA_PREDICT_FRAG_CONCURRENT")
-        .is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
     let deeplc = match &rt_req {
         RtRequest::Deeplc(rt) => Some(rt),
         _ => None,
@@ -553,18 +568,70 @@ fn assign_predictions(p: &PredictFragParams, raws: &mut [Raw]) -> Result<Predict
     let (rt_id, rt_missing) = rt_req.apply(raws, rt_out)?;
     let (frag_id, frag_missing) = match (frag_req, frag_out) {
         (Some(fr), Some(map)) => fr.apply(p, raws, map)?,
-        _ => {
-            // Per-row and independent: each candidate's intensities depend only on its own
-            // parsed peptidoform and fragment list, with no cross-row reduction, so this is
-            // bit-identical in parallel (no float accumulation order to change).
-            raws.par_iter_mut()
-                .for_each(|r| keep_fragments(r, p.cfg, native_intensities));
-            (NATIVE_FRAG.to_string(), Vec::new())
-        }
+        _ => native_fragments(p, raws),
     };
     let im = match (im_req, im_out) {
         (Some(req), Some(out)) => Some(req.apply(raws, out)),
         _ => None,
+    };
+    Ok(Predictions {
+        rt_id,
+        rt_missing,
+        frag_id,
+        frag_missing,
+        im,
+    })
+}
+
+/// The native fragment intensities for every candidate, and the model id.
+fn native_fragments(p: &PredictFragParams, raws: &mut [Raw]) -> (String, Vec<usize>) {
+    // Per-row and independent: each candidate's intensities depend only on its own
+    // parsed peptidoform and fragment list, with no cross-row reduction, so this is
+    // bit-identical in parallel (no float accumulation order to change).
+    raws.par_iter_mut()
+        .for_each(|r| keep_fragments(r, p.cfg, native_intensities));
+    (NATIVE_FRAG.to_string(), Vec::new())
+}
+
+/// [`assign_predictions`] with the workers one after another (the default): each request is
+/// built, sent, applied and freed before the next one is built, so one request and one
+/// response are held at a time rather than all three of each until the last worker returns.
+/// A request reads only the peptidoform, charge and precursor m/z of each candidate, which no
+/// `apply` changes, so each worker receives the request it received before.
+fn assign_predictions_in_turn(p: &PredictFragParams, raws: &mut [Raw]) -> Result<Predictions> {
+    // The configuration of every worker is checked before the first one runs, as when all
+    // three requests were built up front: an empty request resolves the same interpreter
+    // and script, and costs nothing.
+    let has_frag = FragRequest::new(p, &[])?.is_some();
+    let has_im = ImRequest::new(p, &[])?.is_some();
+
+    // DeepLC first, as before: a failing DeepLC stops the stage before MS2PIP runs, and a
+    // failing fragment worker before IM2Deep runs.
+    let rt_req = RtRequest::new(p, raws)?;
+    let rt_out = match &rt_req {
+        RtRequest::Deeplc(rt) => Some(rt.call(p)?),
+        _ => None,
+    };
+    let (rt_id, rt_missing) = rt_req.apply(raws, rt_out)?;
+
+    let (frag_id, frag_missing) = match FragRequest::new(p, raws)?.filter(|_| has_frag) {
+        Some(fr) => {
+            let map = fr.call(p)?;
+            fr.apply(p, raws, map)?
+        }
+        None => native_fragments(p, raws),
+    };
+
+    let im = if has_im {
+        match ImRequest::new(p, raws)? {
+            Some(req) => {
+                let out = req.call(p)?;
+                Some(req.apply(raws, out))
+            }
+            None => None,
+        }
+    } else {
+        None
     };
     Ok(Predictions {
         rt_id,
@@ -1249,14 +1316,52 @@ fn ms2pip_values(
 /// (ordered maps, no HashMap iteration) and matched to the imported-library
 /// binning in `scripts/import_diann_lib.py`.
 fn fragment_cardinality(cid: &[u32], mz: &[f64]) -> Vec<i32> {
-    // Sort-based count rather than a BTreeMap<bin, BTreeSet<candidate>>: at library scale
-    // (~86M fragment rows) that map allocated a tree node per bin plus a whole set per bin
-    // and did O(log n) descents per row twice over. Sorting (bin, candidate) pairs once and
-    // counting distinct candidates in each run of equal bins is the same computation with
-    // flat memory. Values are unchanged: the bin key and the distinct-precursor-per-bin
-    // definition are identical, and the result stays deterministic (total order on the
-    // sorted pairs, no hashing).
-    let bin = |m: f64| (m * 100.0).round() as i64;
+    let bins = mz.par_iter().map(|&m| cardinality_bin(m));
+    let (Some(lo), Some(hi)) = (bins.clone().min(), bins.max()) else {
+        return Vec::new();
+    };
+    // A library's rows are grouped by candidate and its fragment m/z span a few thousand
+    // Da, so the bins are a small dense table: one pass, no sort of every (bin, candidate)
+    // pair and no search per row. Anything else takes the sort.
+    let dense = hi
+        .checked_sub(lo)
+        .is_some_and(|span| span < CARDINALITY_DENSE_BINS)
+        && cid.windows(2).all(|w| w[0] <= w[1]);
+    if !dense {
+        return fragment_cardinality_sorted(cid, mz);
+    }
+    let n_bins = (hi - lo) as usize + 1;
+    // The last candidate counted in each bin, plus one (0: none yet). With the rows grouped
+    // by candidate, a candidate already counted in a bin is that bin's last.
+    let mut last = vec![0u64; n_bins];
+    let mut counts = vec![0i32; n_bins];
+    for (&c, &m) in cid.iter().zip(mz) {
+        let b = (cardinality_bin(m) - lo) as usize;
+        if last[b] != u64::from(c) + 1 {
+            last[b] = u64::from(c) + 1;
+            counts[b] += 1;
+        }
+    }
+    mz.par_iter()
+        .map(|&m| counts[(cardinality_bin(m) - lo) as usize])
+        .collect()
+}
+
+/// The 0.01 Da bin of a fragment m/z.
+fn cardinality_bin(m: f64) -> i64 {
+    (m * 100.0).round() as i64
+}
+
+/// Bins the dense count of [`fragment_cardinality`] will hold: 167,772 Da of fragment m/z,
+/// 200 MB of counters at the limit and a few MB on a real library.
+const CARDINALITY_DENSE_BINS: i64 = 1 << 24;
+
+/// [`fragment_cardinality`] for rows in any order and bins of any spread.
+fn fragment_cardinality_sorted(cid: &[u32], mz: &[f64]) -> Vec<i32> {
+    // Sorting (bin, candidate) pairs once and counting distinct candidates in each run of
+    // equal bins: flat memory and deterministic (total order on the sorted pairs, no
+    // hashing).
+    let bin = cardinality_bin;
     let n = mz.len();
     let mut pairs: Vec<(i64, u32)> = (0..n).map(|i| (bin(mz[i]), cid[i])).collect();
     pairs.par_sort_unstable();
@@ -1280,7 +1385,7 @@ fn fragment_cardinality(cid: &[u32], mz: &[f64]) -> Vec<i32> {
         i = j;
     }
     // counts is ascending in `b`, so each row's bin resolves by binary search.
-    mz.iter()
+    mz.par_iter()
         .map(|m| {
             let b = bin(*m);
             let k = counts.partition_point(|&(bb, _)| bb < b);
@@ -1419,6 +1524,42 @@ mod cardinality_tests {
         let cid = vec![0u32, 1, 2, 0];
         let mz = vec![100.000, 100.004, 200.000, 100.001];
         assert_eq!(fragment_cardinality(&cid, &mz), vec![2, 2, 1, 2]);
+        assert_eq!(
+            super::fragment_cardinality_sorted(&cid, &mz),
+            vec![2, 2, 1, 2]
+        );
+    }
+
+    /// The dense count equals the sort-based one on grouped rows, repeats of a candidate
+    /// in one bin included, and rows that are not grouped fall back to the sort.
+    #[test]
+    fn dense_cardinality_matches_the_sorted_count() {
+        let mut state = 7u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let (mut cid, mut mz) = (Vec::new(), Vec::new());
+        for c in 0..500u32 {
+            for _ in 0..12 {
+                cid.push(c);
+                // 300 bins, so candidates share bins and repeat within one.
+                mz.push(100.0 + f64::from(next() % 300) * 0.01 + 0.001);
+            }
+        }
+        let want = super::fragment_cardinality_sorted(&cid, &mz);
+        assert_eq!(fragment_cardinality(&cid, &mz), want);
+        assert!(want.iter().any(|&c| c > 1));
+        // Not grouped by candidate: same answer through the fallback.
+        cid.reverse();
+        cid.swap(0, 3000);
+        assert_eq!(
+            fragment_cardinality(&cid, &mz),
+            super::fragment_cardinality_sorted(&cid, &mz)
+        );
+        assert!(fragment_cardinality(&[], &[]).is_empty());
     }
 }
 

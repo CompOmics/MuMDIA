@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
 use arrow::array::{Array, Float32Array, Float64Array};
-use mumdia_core::config::{FeaturePreset, RescoreConfig, RescorerKind};
+use mumdia_core::config::{FeaturePreset, MemoryBudget, RescoreConfig, RescorerKind};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
 use mumdia_io::table::{write_table, Col, TableFile};
@@ -242,14 +242,22 @@ fn feature_matrix_bytes(rows: usize, features: usize) -> Option<u64> {
         .checked_mul(std::mem::size_of::<f32>() as u64)
 }
 
-/// `Some(ceiling)` when a configured `rescore.max_feature_matrix_gib` (0 = off) is
-/// exceeded by `matrix_bytes`.
-fn matrix_ceiling_exceeded(matrix_bytes: u64, max_gib: f64) -> Option<f64> {
-    if max_gib <= 0.0 {
-        return None;
-    }
-    let gib = matrix_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    (gib > max_gib).then_some(max_gib)
+/// `Some((ceiling in GiB, whether it is "auto"))` when `rescore.max_feature_matrix_gib` is
+/// exceeded by `matrix_bytes`. `"auto"` is the memory the process can count on
+/// (`countable`, bytes), so it refuses only a matrix that cannot fit by itself, and nothing
+/// without a reading.
+fn matrix_ceiling_exceeded(
+    matrix_bytes: u64,
+    setting: MemoryBudget,
+    countable: impl FnOnce() -> Option<u64>,
+) -> Option<(f64, bool)> {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let (max_gib, auto) = match setting {
+        MemoryBudget::Off => return None,
+        MemoryBudget::Gib(v) => (v, false),
+        MemoryBudget::Auto => (countable()? as f64 / GIB, true),
+    };
+    (max_gib > 0.0 && matrix_bytes as f64 / GIB > max_gib).then_some((max_gib, auto))
 }
 
 /// A byte count in the largest unit that keeps it readable.
@@ -639,10 +647,23 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         folds = p.cfg.folds,
         "rescore: feature matrix size before allocation"
     );
-    if let Some(ceiling) = matrix_ceiling_exceeded(matrix_bytes, p.cfg.max_feature_matrix_gib) {
+    // What `extract.memory_budget_gib = "auto"` counts on (`extract::memory_budget`).
+    let countable = || match crate::sched::memory_reading() {
+        Some(m) => Some(m.resident.saturating_add(m.available)),
+        None => crate::memlog::total_memory(),
+    };
+    if let Some((ceiling, auto)) =
+        matrix_ceiling_exceeded(matrix_bytes, p.cfg.max_feature_matrix_gib, countable)
+    {
+        let which = if auto {
+            "the memory this process can count on (rescore.max_feature_matrix_gib = \"auto\"; \
+             0 removes the ceiling)"
+        } else {
+            "the configured rescore.max_feature_matrix_gib"
+        };
         anyhow::bail!(
             "rescore feature matrix would be {} ({total_rows} PSMs x {} features x 4 bytes, \
-             f32), over the configured rescore.max_feature_matrix_gib of {ceiling:.2}. This \
+             f32), over {which} of {ceiling:.2} GiB. This \
              is the matrix alone: per-PSM metadata, the one standardised training copy \
              native_tda holds (its peak is 1 + (folds - 1) / folds times this, 1.67x at \
              the default 3 folds and never above 2x) and the Python worker's own copy come on top. \
@@ -7353,10 +7374,23 @@ mod matrix_ceiling_tests {
         // refuse a matrix that fits with room to spare.
         let bytes = feature_matrix_bytes(1_000_000, 387).unwrap();
         assert_eq!(bytes, 1_548_000_000);
-        assert_eq!(matrix_ceiling_exceeded(bytes, 2.0), None);
-        assert_eq!(matrix_ceiling_exceeded(bytes, 1.0), Some(1.0));
+        use MemoryBudget::{Auto, Gib, Off};
+        let gib = |g: u64| move || Some(g << 30);
+        assert_eq!(matrix_ceiling_exceeded(bytes, Gib(2.0), || None), None);
+        assert_eq!(
+            matrix_ceiling_exceeded(bytes, Gib(1.0), || None),
+            Some((1.0, false))
+        );
+        // "auto": refused only past the memory the process can count on, never unread.
+        assert_eq!(matrix_ceiling_exceeded(bytes, Auto, gib(2)), None);
+        assert_eq!(
+            matrix_ceiling_exceeded(bytes, Auto, gib(1)),
+            Some((1.0, true))
+        );
+        assert_eq!(matrix_ceiling_exceeded(bytes, Auto, || None), None);
+        assert_eq!(matrix_ceiling_exceeded(bytes, Off, gib(1)), None);
         // 0 disables the ceiling; an overflowing product is refused rather than wrapped.
-        assert_eq!(matrix_ceiling_exceeded(bytes, 0.0), None);
+        assert_eq!(matrix_ceiling_exceeded(bytes, Gib(0.0), gib(1)), None);
         assert_eq!(feature_matrix_bytes(usize::MAX, 2), None);
     }
 }

@@ -13,9 +13,14 @@ use mumdia_core::config::{DecoyStrategy, DigestConfig};
 use mumdia_core::constants::is_standard_residue;
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
-use mumdia_io::table::{write_table, Col};
+use mumdia_io::table::{write_table_chunked_hashed, Col};
+use rayon::prelude::*;
 use serde_json::json;
 use tracing::{info, warn};
+
+/// Proteins digested in parallel before their peptides are merged in FASTA order: bounds
+/// the enumerated peptides held at once (a semi-specific human protein gives thousands).
+const DIGEST_BLOCK_PROTEINS: usize = 256;
 
 /// A bounded retry count keeps decoy construction deterministic and prevents a
 /// pathological low-complexity peptide from looping forever. If no collision-free
@@ -365,49 +370,72 @@ pub fn run_hashed(p: DigestParams) -> Result<Written> {
         }
     }
 
-    // Dedup target peptides by sequence, aggregating protein accessions.
-    let mut pep_proteins: HashMap<String, Vec<String>> = HashMap::new();
-    let mut pep_pos: HashMap<String, (i32, i32)> = HashMap::new();
+    // Dedup target peptides by sequence, aggregating protein accessions. One map from the
+    // peptide to its first-seen index; the accessions (interned, by first-seen index), the
+    // first occurrence's position and the protein-start flag sit in vectors beside it, so a
+    // peptide's text is held once rather than as the key of three maps and in `order`.
+    let mut acc_ids: HashMap<&str, u32> = HashMap::new();
+    let mut acc_names: Vec<&str> = Vec::new();
+    let mut pep_index: HashMap<String, u32> = HashMap::new();
+    let mut pep_accs: Vec<Vec<u32>> = Vec::new();
+    let mut pep_pos: Vec<(i32, i32)> = Vec::new();
     // Peptides that start a protein in at least one of the proteins they occur in. The
     // position kept in `pep_pos` is the first occurrence's only, so the flag is an OR over
     // every occurrence rather than a property of that one.
-    let mut starts_a_protein: HashSet<String> = HashSet::new();
-    let mut order: Vec<String> = Vec::new();
-    for (acc, seq) in &proteins {
-        let bytes = seq.as_bytes();
-        for (start, end, pep) in digest_with(bytes, p.cfg, &rule) {
-            if p.protein_n_term
-                && starts_protein(bytes, start, p.cfg)
-                && !starts_a_protein.contains(&pep)
-            {
-                starts_a_protein.insert(pep.clone());
-            }
-            // Look up with the borrowed key so the common already-seen case does
-            // not clone `pep`; clone only on the first (Vacant) encounter. The last
-            // use moves `pep` into `order`, keeping insertion order unchanged.
-            if let Some(v) = pep_proteins.get_mut(&pep) {
-                if !v.contains(acc) {
-                    v.push(acc.clone());
+    let mut pep_starts: Vec<bool> = Vec::new();
+    // Enumerated in parallel a block of proteins at a time and merged in FASTA order, so
+    // the first-seen order is the serial loop's and only one block's peptides are held.
+    for block in proteins.chunks(DIGEST_BLOCK_PROTEINS) {
+        let digested: Vec<Vec<(usize, usize, String)>> = block
+            .par_iter()
+            .map(|(_, seq)| digest_with(seq.as_bytes(), p.cfg, &rule))
+            .collect();
+        for ((acc, seq), peptides) in block.iter().zip(digested) {
+            let bytes = seq.as_bytes();
+            let next_acc = acc_names.len() as u32;
+            let acc_id = *acc_ids.entry(acc.as_str()).or_insert_with(|| {
+                acc_names.push(acc.as_str());
+                next_acc
+            });
+            for (start, end, pep) in peptides {
+                let starts = p.protein_n_term && starts_protein(bytes, start, p.cfg);
+                // Look up with the borrowed key so the common already-seen case moves
+                // nothing; the first encounter moves `pep` into the map.
+                if let Some(&i) = pep_index.get(&pep) {
+                    let i = i as usize;
+                    if !pep_accs[i].contains(&acc_id) {
+                        pep_accs[i].push(acc_id);
+                    }
+                    pep_starts[i] |= starts;
+                } else {
+                    pep_index.insert(pep, pep_accs.len() as u32);
+                    pep_accs.push(vec![acc_id]);
+                    pep_pos.push((start as i32, end as i32));
+                    pep_starts.push(starts);
                 }
-            } else {
-                pep_proteins.insert(pep.clone(), vec![acc.clone()]);
-                pep_pos.insert(pep.clone(), (start as i32, end as i32));
-                order.push(pep);
             }
         }
     }
+    // The peptides in first-seen order: each index was assigned once, so this placement does
+    // not depend on the map's iteration order.
+    let mut order: Vec<String> = vec![String::new(); pep_index.len()];
+    for (pep, i) in pep_index {
+        order[i as usize] = pep;
+    }
 
-    let (mut id_c, mut pep_c, mut prot_c, mut start_c, mut end_c) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut label_c, mut target_c, mut strat_c) = (Vec::new(), Vec::new(), Vec::new());
+    // One entry per output row: the row's `id` is its index. `src` is the row's index into
+    // `pep_accs`; the `protein`, `label` and `decoy_strategy` texts are built as each chunk
+    // is written rather than held for the whole table.
+    let (mut pep_c, mut src_c, mut start_c, mut end_c) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut target_c: Vec<i32> = Vec::new();
     let mut nterm_c: Vec<bool> = Vec::new();
 
     let target_sequences: HashSet<String> = order.iter().map(|s| il_key(s)).collect();
     let mut used_decoys: HashSet<String> = HashSet::new();
     let mut decoy_collision_retries = 0usize;
     let mut dropped_pairs = 0usize;
-    let mut next_id: u32 = 0;
-    for pep in &order {
+    for (src, pep) in order.into_iter().enumerate() {
         // Resolve the decoy before writing the target. When a low-complexity
         // sequence has no collision-free permutation, dropping both rows keeps
         // the emitted target/decoy population paired instead of biasing FDR.
@@ -416,7 +444,7 @@ pub fn run_hashed(p: DigestParams) -> Result<Written> {
             DecoyStrategy::Reverse | DecoyStrategy::Scramble
         ) {
             match collision_safe_decoy(
-                pep,
+                &pep,
                 p.cfg.decoy.strategy,
                 p.rng_seed,
                 &target_sequences,
@@ -436,41 +464,34 @@ pub fn run_hashed(p: DigestParams) -> Result<Written> {
             None
         };
 
-        let tid = next_id;
-        next_id += 1;
-        let proteins_joined = pep_proteins[pep].join(";");
-        let (st, en) = pep_pos[pep];
-        id_c.push(tid);
-        pep_c.push(pep.clone());
-        prot_c.push(proteins_joined.clone());
+        let tid = pep_c.len() as u32;
+        let (st, en) = pep_pos[src];
+        let starts = pep_starts[src];
+        pep_c.push(pep);
+        src_c.push(src as u32);
         start_c.push(st);
         end_c.push(en);
-        label_c.push("target".to_string());
         target_c.push(-1i32);
-        strat_c.push(format!("{:?}", p.cfg.decoy.strategy).to_lowercase());
-        let starts = starts_a_protein.contains(pep);
         nterm_c.push(starts);
 
         // Materialize sequence-rewrite decoys here (docs/05_digest_peptidoforms.md).
         if let Some(dec) = decoy {
-            let did = next_id;
-            next_id += 1;
-            id_c.push(did);
             pep_c.push(dec);
-            prot_c.push(format!("DECOY_{proteins_joined}"));
+            src_c.push(src as u32);
             start_c.push(st);
             end_c.push(en);
-            label_c.push("decoy".to_string());
             target_c.push(tid as i32);
-            strat_c.push(format!("{:?}", p.cfg.decoy.strategy).to_lowercase());
             // A decoy takes its target's eligibility, never its own sequence's: the pair
             // then expands into the same terminal forms and stays exchangeable.
             nterm_c.push(starts);
         }
     }
+    drop(target_sequences);
+    drop(used_decoys);
 
-    let n_targets = label_c.iter().filter(|l| *l == "target").count();
-    let n_decoys = label_c.len() - n_targets;
+    let n_rows = pep_c.len();
+    let n_targets = target_c.iter().filter(|&&t| t < 0).count();
+    let n_decoys = n_rows - n_targets;
     if dropped_pairs > 0 {
         warn!(
             dropped_pairs,
@@ -493,24 +514,54 @@ pub fn run_hashed(p: DigestParams) -> Result<Written> {
     }
     let n_protein_n_term_targets = nterm_c
         .iter()
-        .zip(&label_c)
-        .filter(|(f, l)| **f && *l == "target")
+        .zip(&target_c)
+        .filter(|(f, t)| **f && **t < 0)
         .count();
-    let mut columns = vec![
-        Col::U32("id".into(), id_c),
-        Col::Str("peptide".into(), pep_c),
-        Col::Str("protein".into(), prot_c),
-        Col::I32("start".into(), start_c),
-        Col::I32("end".into(), end_c),
-        Col::Str("label".into(), label_c),
-        Col::I32("target_id".into(), target_c),
-        Col::Str("decoy_strategy".into(), strat_c),
-    ];
-    if p.protein_n_term {
-        columns.push(Col::Bool("protein_n_term".into(), nterm_c));
-    }
+    let strategy = format!("{:?}", p.cfg.decoy.strategy).to_lowercase();
     let schema = artifact::peptides(p.protein_n_term);
-    let rows = write_table(p.out, columns)?;
+    // The chunks `write_table` would cut the whole columns into, built one at a time and
+    // hashed as they are written: the same file and the hash `blake3_file` would compute.
+    let file = write_table_chunked_hashed(p.out, n_rows, |rows| {
+        let is_target = |i: usize| target_c[i] < 0;
+        let protein = |i: usize| {
+            let mut joined = String::new();
+            if !is_target(i) {
+                joined.push_str("DECOY_");
+            }
+            for (k, &a) in pep_accs[src_c[i] as usize].iter().enumerate() {
+                if k > 0 {
+                    joined.push(';');
+                }
+                joined.push_str(acc_names[a as usize]);
+            }
+            joined
+        };
+        let label = |i: usize| if is_target(i) { "target" } else { "decoy" }.to_string();
+        let mut columns = vec![
+            Col::U32("id".into(), rows.clone().map(|i| i as u32).collect()),
+            Col::Str(
+                "peptide".into(),
+                pep_c[rows.clone()].iter_mut().map(std::mem::take).collect(),
+            ),
+            Col::Str("protein".into(), rows.clone().map(protein).collect()),
+            Col::I32("start".into(), start_c[rows.clone()].to_vec()),
+            Col::I32("end".into(), end_c[rows.clone()].to_vec()),
+            Col::Str("label".into(), rows.clone().map(label).collect()),
+            Col::I32("target_id".into(), target_c[rows.clone()].to_vec()),
+            Col::Str(
+                "decoy_strategy".into(),
+                rows.clone().map(|_| strategy.clone()).collect(),
+            ),
+        ];
+        if p.protein_n_term {
+            columns.push(Col::Bool(
+                "protein_n_term".into(),
+                nterm_c[rows.clone()].to_vec(),
+            ));
+        }
+        Ok(columns)
+    })?;
+    let rows = file.rows;
     // The proteins' accessions, entry names and genes, beside the peptides, for the report's
     // join (`protein_annotations`). The `protein` key above is unchanged.
     let annotations = crate::protein_annotations::beside(p.out);
@@ -542,7 +593,7 @@ pub fn run_hashed(p: DigestParams) -> Result<Written> {
         schema_version: schema.1,
         stage: "digest".to_string(),
         rows,
-        content_hash: mumdia_io::hash::blake3_file(p.out)?,
+        content_hash: file.content_hash,
         params: json!({
             "enzyme": format!("{:?}", p.cfg.enzyme),
             // Not applied under a non-specific rule, so not recorded as if it were.
@@ -1204,6 +1255,76 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(strip(&rows), strip(&flagged));
+    }
+
+    /// The columns built per written chunk: ids are row indices, a peptide's accessions are
+    /// joined in first-seen order with a repeated accession counted once, a decoy follows
+    /// its target with the `DECOY_` prefix, and the report's hash is the file's.
+    #[test]
+    fn the_table_joins_accessions_and_hashes_the_file_it_wrote() {
+        let dir = std::env::temp_dir().join(format!("mumdia_digest_cols_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("p.fasta").to_string_lossy().into_owned();
+        let out = dir.join("peptides.parquet").to_string_lossy().into_owned();
+        std::fs::write(
+            &fa,
+            ">A\nPEPTIDEKAAAGGGLLLR\n>B\nPEPTIDEKWNDLLSTEFR\n>A\nPEPTIDEK\n",
+        )
+        .unwrap();
+        let cfg = DigestConfig {
+            missed_cleavages: 0,
+            min_len: 5,
+            ..Default::default()
+        };
+        let written = run_hashed(DigestParams {
+            fasta: &fa,
+            out: &out,
+            cfg: &cfg,
+            rng_seed: 7,
+            protein_n_term: false,
+        })
+        .unwrap();
+        assert_eq!(
+            written.content_hash,
+            mumdia_io::hash::blake3_file(&out).unwrap()
+        );
+        let t = mumdia_io::table::TableFile::open(&out).unwrap();
+        let (id, pep, prot) = (
+            t.u32("id").unwrap(),
+            t.str("peptide").unwrap(),
+            t.str("protein").unwrap(),
+        );
+        let (label, tid, strat) = (
+            t.str("label").unwrap(),
+            t.i32("target_id").unwrap(),
+            t.str("decoy_strategy").unwrap(),
+        );
+        assert_eq!(id, (0..t.nrows as u32).collect::<Vec<_>>());
+        let targets: Vec<(&str, &str)> = (0..t.nrows)
+            .filter(|&i| label[i] == "target")
+            .map(|i| (pep[i].as_str(), prot[i].as_str()))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("PEPTIDEK", "A;B"),
+                ("AAAGGGLLLR", "A"),
+                ("WNDLLSTEFR", "B")
+            ]
+        );
+        let strategy = format!("{:?}", cfg.decoy.strategy).to_lowercase();
+        for i in 0..t.nrows {
+            assert_eq!(strat[i], strategy);
+            if label[i] == "decoy" {
+                assert_eq!(tid[i], id[i - 1] as i32);
+                assert_eq!(prot[i], format!("DECOY_{}", prot[i - 1]));
+            } else {
+                assert_eq!(tid[i], -1);
+            }
+        }
+        assert_eq!(t.nrows, 6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

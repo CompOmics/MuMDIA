@@ -154,7 +154,9 @@ pub fn run_hashed(p: CompeteParams) -> Result<Written> {
         };
         entries.push((key, i));
     }
-    entries.sort_unstable();
+    // Every entry is distinct (the row index is part of it), so the parallel unstable
+    // sort has exactly one result, the serial one's.
+    rayon::slice::ParallelSliceMut::par_sort_unstable(&mut entries[..]);
     // Phase timers (docs/11 "compete: cost"): key reads and the sort, the group
     // resolution, the table write, the audit sidecar and the content hash. Log only.
     let keys_ms = t0.elapsed().as_millis();

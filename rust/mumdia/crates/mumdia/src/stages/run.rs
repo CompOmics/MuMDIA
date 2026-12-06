@@ -640,6 +640,7 @@ pub fn run(p: RunParams) -> Result<()> {
             seed: &seed,
             out_dir: p.out_dir,
             lent_ms2,
+            library: None,
             manifest: Some(&mut man),
             retrace: true,
             extras: Default::default(),

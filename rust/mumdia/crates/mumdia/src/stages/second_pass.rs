@@ -40,6 +40,7 @@ use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 use mumdia_io::table::{write_table, Col, TableFile};
+use rayon::prelude::*;
 use serde::Serialize;
 use tracing::{info, warn};
 
@@ -627,26 +628,64 @@ fn apex_im_of(
     for (&c, w) in &scan.winner {
         wanted.entry(w.source).or_default().insert((c, w.rank));
     }
-    let mut out: BTreeMap<(u32, u32), f64> = BTreeMap::new();
-    for (s, keys) in wanted {
-        let Some(path) = psms_extracted.get(s as usize) else {
-            continue;
-        };
-        if !std::path::Path::new(path).exists()
-            || !mumdia_io::table::column_names(path)?
-                .iter()
-                .any(|c| c == "ms1_apex_im")
-        {
-            continue;
-        }
-        let im = crate::stages::extract::apex_im_where(path, |c, r| keys.contains(&(c, r)))?;
-        for ((c, r), v) in im {
-            if v.is_finite() && keys.contains(&(c, r)) {
-                out.insert((s, c), v);
+    // One table per source, read concurrently and merged in source order: the keys of two
+    // sources are disjoint, so the map is the serial loop's.
+    let wanted: Vec<(u32, BTreeSet<(u32, i32)>)> = wanted.into_iter().collect();
+    // The apex 1/K0 of one source's wanted keys, as `((source, candidate_id), 1/K0)`.
+    type SourceIm = Vec<((u32, u32), f64)>;
+    let parts: Vec<Result<SourceIm>> = wanted
+        .par_iter()
+        .map(|(s, keys)| {
+            let Some(path) = psms_extracted.get(*s as usize) else {
+                return Ok(Vec::new());
+            };
+            if !std::path::Path::new(path).exists()
+                || !mumdia_io::table::column_names(path)?
+                    .iter()
+                    .any(|c| c == "ms1_apex_im")
+            {
+                return Ok(Vec::new());
             }
-        }
+            let im = crate::stages::extract::apex_im_where(path, |c, r| keys.contains(&(c, r)))?;
+            Ok(im
+                .into_iter()
+                .filter(|((c, r), v)| v.is_finite() && keys.contains(&(*c, *r)))
+                .map(|((c, _), v)| ((*s, c), v))
+                .collect())
+        })
+        .collect();
+    let mut out: BTreeMap<(u32, u32), f64> = BTreeMap::new();
+    for part in parts {
+        out.extend(part?);
     }
     Ok(out)
+}
+
+/// `t` cut at row-group boundaries into contiguous spans for a parallel scan, in file order
+/// (the whole table as one span when it has a single row group).
+fn scan_spans(t: TableFile) -> Result<Vec<TableFile>> {
+    let groups: Vec<usize> = t
+        .row_group_stats("candidate_id")
+        .map(|s| s.iter().map(|g| g.rows).collect())
+        .unwrap_or_default();
+    if groups.len() < 2 || groups.iter().sum::<usize>() != t.nrows {
+        return Ok(vec![t]);
+    }
+    // A few spans per thread, so one dense stretch of the library does not hold a thread
+    // while the others idle.
+    let per = groups
+        .len()
+        .div_ceil(rayon::current_num_threads().max(1) * 4);
+    let mut first = 0usize;
+    groups
+        .chunks(per)
+        .map(|c| {
+            let rows: usize = c.iter().sum();
+            let span = t.span(first, rows);
+            first += rows;
+            span
+        })
+        .collect()
 }
 
 /// The rows the second pass keeps: every entry and the decoy paired with it, each mapped to
@@ -660,27 +699,41 @@ fn apex_im_of(
 /// target row, sharing both ids, and the rank then pairs the rows that share a
 /// `peptidoform_id`. Measured on four imported libraries (2M targets each): every target
 /// paired, every pair the shared-id pair, and every pair at the same precursor m/z.
-fn plan_rows<T>(
+fn plan_rows<T: Sync>(
     lib_precursors: &str,
     entries: &BTreeMap<u32, T>,
 ) -> Result<(BTreeMap<u32, u32>, u64)> {
-    let t = TableFile::open(lib_precursors)?;
+    // Both scans run over row-group spans in parallel and are merged in file order. The
+    // first builds a set and the second per-group lists that are sorted below, so neither
+    // result depends on the cut.
+    let spans = scan_spans(TableFile::open(lib_precursors)?)?;
     let cols = ["candidate_id", "base_peptide_id", "charge"];
-    let mut groups: HashMap<(u32, i64), ()> = HashMap::with_capacity(entries.len());
-    for b in t.batches(Some(&cols), BATCH_ROWS)? {
-        let b = b?;
-        let cid = u32_col(&b, "candidate_id", lib_precursors)?;
-        let base = u32_col(&b, "base_peptide_id", lib_precursors)?;
-        let ch = i64_col(&b, "charge", lib_precursors)?;
-        for i in 0..b.num_rows() {
-            if entries.contains_key(&cid.value(i)) {
-                groups.insert((base.value(i), ch.value(i)), ());
+    let found: Vec<Result<Vec<(u32, i64)>>> = spans
+        .par_iter()
+        .map(|span| {
+            let mut keys = Vec::new();
+            for b in span.batches(Some(&cols), BATCH_ROWS)? {
+                let b = b?;
+                let cid = u32_col(&b, "candidate_id", lib_precursors)?;
+                let base = u32_col(&b, "base_peptide_id", lib_precursors)?;
+                let ch = i64_col(&b, "charge", lib_precursors)?;
+                for i in 0..b.num_rows() {
+                    if entries.contains_key(&cid.value(i)) {
+                        keys.push((base.value(i), ch.value(i)));
+                    }
+                }
             }
-        }
+            Ok(keys)
+        })
+        .collect();
+    let mut groups: HashMap<(u32, i64), ()> = HashMap::with_capacity(entries.len());
+    for keys in found {
+        groups.extend(keys?.into_iter().map(|k| (k, ())));
     }
     // (peptidoform_id, candidate_id) of the targets and of the decoys of every such group.
     type Members = (Vec<(u32, u32)>, Vec<(u32, u32)>);
-    let mut members: BTreeMap<(u32, i64), Members> = BTreeMap::new();
+    // One row of such a group: its key, whether it is a decoy, and its two ids.
+    type MemberRow = ((u32, i64), bool, (u32, u32));
     let cols = [
         "candidate_id",
         "peptidoform_id",
@@ -688,21 +741,34 @@ fn plan_rows<T>(
         "charge",
         "label",
     ];
-    for b in t.batches(Some(&cols), BATCH_ROWS)? {
-        let b = b?;
-        let cid = u32_col(&b, "candidate_id", lib_precursors)?;
-        let pf = u32_col(&b, "peptidoform_id", lib_precursors)?;
-        let base = u32_col(&b, "base_peptide_id", lib_precursors)?;
-        let ch = i64_col(&b, "charge", lib_precursors)?;
-        let label = label_col(&b, lib_precursors)?;
-        for i in 0..b.num_rows() {
-            let key = (base.value(i), ch.value(i));
-            if !groups.contains_key(&key) {
-                continue;
+    let found: Vec<Result<Vec<MemberRow>>> = spans
+        .par_iter()
+        .map(|span| {
+            let mut rows = Vec::new();
+            for b in span.batches(Some(&cols), BATCH_ROWS)? {
+                let b = b?;
+                let cid = u32_col(&b, "candidate_id", lib_precursors)?;
+                let pf = u32_col(&b, "peptidoform_id", lib_precursors)?;
+                let base = u32_col(&b, "base_peptide_id", lib_precursors)?;
+                let ch = i64_col(&b, "charge", lib_precursors)?;
+                let label = label_col(&b, lib_precursors)?;
+                for i in 0..b.num_rows() {
+                    let key = (base.value(i), ch.value(i));
+                    if !groups.contains_key(&key) {
+                        continue;
+                    }
+                    let decoy = label.is_valid(i) && label.value(i) == "decoy";
+                    rows.push((key, decoy, (pf.value(i), cid.value(i))));
+                }
             }
+            Ok(rows)
+        })
+        .collect();
+    let mut members: BTreeMap<(u32, i64), Members> = BTreeMap::new();
+    for rows in found {
+        for (key, decoy, row) in rows? {
             let m = members.entry(key).or_default();
-            let row = (pf.value(i), cid.value(i));
-            if label.is_valid(i) && label.value(i) == "decoy" {
+            if decoy {
                 m.1.push(row);
             } else {
                 m.0.push(row);
@@ -1302,6 +1368,52 @@ mod tests {
         let kept: Vec<(u32, u32)> = rows.into_iter().collect();
         assert_eq!(kept, vec![(2, 2), (3, 2)], "the decoy belongs to entry 2");
         assert_eq!(unpaired, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The parallel scan over row-group spans plans what the single-group table plans,
+    /// with a base peptide's members spread over several row groups.
+    #[test]
+    fn the_plan_does_not_depend_on_the_row_groups() {
+        let dir = tmp("spans");
+        let n = 6_000u32;
+        let cols = || {
+            vec![
+                Col::U32("candidate_id".into(), (0..n).collect()),
+                // Decoys numbered apart from their targets, as the native digest does.
+                Col::U32(
+                    "peptidoform_id".into(),
+                    (0..n).map(|c| (c % 2) * n + c / 2).collect(),
+                ),
+                // Each base peptide's rows are 500 apart: in different row groups below.
+                Col::U32(
+                    "base_peptide_id".into(),
+                    (0..n).map(|c| c / 2 % 250).collect(),
+                ),
+                Col::I32(
+                    "charge".into(),
+                    (0..n).map(|c| 2 + (c / 2 % 2) as i32).collect(),
+                ),
+                Col::Str(
+                    "label".into(),
+                    (0..n)
+                        .map(|c| if c % 2 == 0 { "target" } else { "decoy" }.to_string())
+                        .collect(),
+                ),
+            ]
+        };
+        let one = format!("{dir}/one.parquet");
+        write_table(&one, cols()).unwrap();
+        let many = format!("{dir}/many.parquet");
+        let mut w = mumdia_io::table::TableWriter::new(&many).with_row_group_rows(256);
+        w.write_cols(cols()).unwrap();
+        w.close().unwrap();
+        assert!(scan_spans(TableFile::open(&many).unwrap()).unwrap().len() > 1);
+        let entries: BTreeMap<u32, f32> = (0..n).step_by(7).map(|c| (c - c % 2, 1.0)).collect();
+        let a = plan_rows(&one, &entries).unwrap();
+        let b = plan_rows(&many, &entries).unwrap();
+        assert!(a.0.len() > entries.len(), "decoys are paired in");
+        assert_eq!(a, b);
         std::fs::remove_dir_all(&dir).ok();
     }
 

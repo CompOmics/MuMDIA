@@ -2,6 +2,8 @@
 //! with a least-squares linear fallback. Maps predicted iRT (arbitrary units) to
 //! observed RT (seconds) for this run.
 
+use rayon::prelude::*;
+
 /// Ordinary least-squares line y = slope*x + intercept.
 pub fn linear_fit(xs: &[f64], ys: &[f64]) -> (f64, f64) {
     let n = xs.len() as f64;
@@ -123,7 +125,9 @@ impl Loess {
         let k = ((span * n as f64).ceil() as usize).clamp(3, n);
         let mut rw = vec![1.0f64; n];
         for _ in 0..iters {
+            // Each residual is one serial local fit; parallel over points, order kept.
             let resid: Vec<f64> = (0..n)
+                .into_par_iter()
                 .map(|i| sy[i] - local_linear_w(&sx, &sy, Some(&rw), sx[i], k, slope, intercept))
                 .collect();
             let abs: Vec<f64> = resid.iter().map(|r| r.abs()).collect();
@@ -143,13 +147,13 @@ impl Loess {
         // No weights at all without iterations: the plain fit.
         let rw = (iters > 0).then_some(&rw[..]);
         let (lo, hi) = (sx[0], sx[n - 1]);
-        let mut grid_x = Vec::with_capacity(gn);
-        let mut grid_y = Vec::with_capacity(gn);
-        for g in 0..gn {
-            let x = lo + (hi - lo) * g as f64 / (gn - 1) as f64;
-            grid_x.push(x);
-            grid_y.push(local_linear_w(&sx, &sy, rw, x, k, slope, intercept));
-        }
+        let grid_x: Vec<f64> = (0..gn)
+            .map(|g| lo + (hi - lo) * g as f64 / (gn - 1) as f64)
+            .collect();
+        let grid_y: Vec<f64> = grid_x
+            .par_iter()
+            .map(|&x| local_linear_w(&sx, &sy, rw, x, k, slope, intercept))
+            .collect();
         let (lo_slope, hi_slope) = boundary_slopes(&grid_x, &grid_y, slope);
         Loess {
             grid_x,

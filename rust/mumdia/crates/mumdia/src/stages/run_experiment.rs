@@ -375,7 +375,11 @@ fn search_second_pass(
         let run_out = format!("{out}/{}", names[i]);
         std::fs::create_dir_all(&run_out).with_context(|| format!("creating {run_out}"))?;
         let co = convert::ConvertOutputs::existing(&format!("{}/spectra", run_dirs[i]))?;
-        let seed = seed_run(
+        // Nothing between this seed and the run's extract starts a sidecar or needs the
+        // memory (the second pass adapts no library), so extract searches the scans the
+        // seed decoded instead of decoding the run again. Only on extract's fragindex
+        // matcher, as in `run`: the bucketed one keeps its decode out of its library load.
+        let (seed, scans) = seed_run_lending(
             cfg2,
             &library.precursors,
             &library.fragments,
@@ -383,6 +387,12 @@ fn search_second_pass(
             &run_out,
             Some(&seed_lib),
         )?;
+        let lent_ms2 = scans.filter(|_| {
+            matches!(
+                cfg2.extract.matcher,
+                mumdia_core::config::MatcherKind::Fragindex
+            )
+        });
         // The run's own settings: the 1/K0 window floor on 4D data only (on a 3D run
         // `cfg_run` is `cfg2`), the quantification trace pad on every run.
         let mut cfg_run = cfg2.clone();
@@ -415,6 +425,8 @@ fn search_second_pass(
             &run_out,
             true,
             extras,
+            lent_ms2,
+            None,
         )
     };
     let all: Vec<usize> = (0..n).collect();
@@ -613,8 +625,21 @@ fn seed_run(
     out: &str,
     library: Option<&search_seed::SeedLibrary>,
 ) -> Result<String> {
+    seed_run_lending(cfg, lib_p_base, lib_f, co, out, library).map(|(seed, _)| seed)
+}
+
+/// [`seed_run`], handing back the MS2 scans the seed decoded, for an extract that follows
+/// with nothing in between that needs the memory.
+fn seed_run_lending(
+    cfg: &Config,
+    lib_p_base: &str,
+    lib_f: &str,
+    co: &convert::ConvertOutputs,
+    out: &str,
+    library: Option<&search_seed::SeedLibrary>,
+) -> Result<(String, Option<Vec<mumdia_core::types::Ms2Scan>>)> {
     let seed = format!("{out}/seed_psms.parquet");
-    search_seed::run(search_seed::SearchSeedParams {
+    let (_, scans) = search_seed::run_returning_scans(search_seed::SearchSeedParams {
         observed_im_q: cfg.rt_im_train.seed_observed_im_q(),
         anchor_ladder: cfg.rt_im_train.seed_anchor_ladder(),
         precursor_span: None,
@@ -630,7 +655,7 @@ fn seed_run(
         cfg: &cfg.search_seed,
         bucket_size: cfg.extract.bucket_size,
     })?;
-    Ok(seed)
+    Ok((seed, scans))
 }
 
 /// Everything of an ungrouped run's chain after its seed: the optional RT-library
@@ -650,6 +675,7 @@ fn chain_after_seed(
     shared_rt_lib: Option<&str>,
     irt_placeholder: bool,
     base_irt: Option<&chain::BaseIrt>,
+    library: Option<&extract::SharedLibrary>,
 ) -> Result<(Vec<String>, Vec<ChromTable>, Option<String>)> {
     let adapted = chain::adapt_rt_library(chain::AdaptParams {
         cfg,
@@ -675,6 +701,8 @@ fn chain_after_seed(
         out,
         true,
         Default::default(),
+        None,
+        library,
     )?;
     Ok((
         vec![competed],
@@ -698,6 +726,10 @@ pub(crate) fn finish_run(
     out: &str,
     retrace: bool,
     extras: crate::stages::chain::PassExtras,
+    // The seed's MS2 decode of this run, for extract to search instead of decoding again.
+    lent_ms2: Option<Vec<mumdia_core::types::Ms2Scan>>,
+    // The library, loaded once for the runs searched at once (`extract::SharedLibrary`).
+    library: Option<&extract::SharedLibrary>,
 ) -> Result<(String, String)> {
     let o = crate::stages::chain::extract_to_compete(crate::stages::chain::ChainParams {
         cfg,
@@ -707,7 +739,8 @@ pub(crate) fn finish_run(
         converted: co,
         seed,
         out_dir: out,
-        lent_ms2: None,
+        lent_ms2,
+        library,
         manifest: None,
         retrace,
         extras,
@@ -761,7 +794,7 @@ fn split_by_source(scored: &str, out_paths: &[String]) -> Result<Vec<Written>> {
             }
         }
     };
-    let (written_tables, written) = match spliced {
+    let (written_tables, written, _peak_open) = match spliced {
         Some(done) => done,
         None => split_rewritten(&t, src_idx, out_paths)?,
     };
@@ -790,12 +823,12 @@ fn split_by_source(scored: &str, out_paths: &[String]) -> Result<Vec<Written>> {
 const SPLIT_ROW_GROUP_ROWS: usize = 1 << 17;
 
 /// The splice form of [`split_by_source`]: `None` when the statistics cannot drive it.
-/// Returns the tables and the rows placed.
+/// Returns the tables, the rows placed and the most tables open at once.
 fn split_spliced(
     t: &mumdia_io::table::TableFile,
     scored: &str,
     out_paths: &[String],
-) -> Result<Option<(Vec<Written>, usize)>> {
+) -> Result<Option<(Vec<Written>, usize, usize)>> {
     use mumdia_io::table::SpliceWriter;
     let stats = t.row_group_stats("source")?;
     let spans = SpliceWriter::row_group_spans(scored)?;
@@ -813,35 +846,132 @@ fn split_spliced(
             _ => None,
         })
         .collect();
-    let mut writers: Vec<SpliceWriter> = out_paths
-        .iter()
-        .map(|out| SpliceWriter::create_hashed(out, scored))
-        .collect::<Result<_>>()?;
+    // A run's table is open from its first row group to its last, not for the whole split:
+    // the runs' rows are contiguous, so a handful of tables are open at once where there
+    // were `n` (a file descriptor each, past the usual limit of 1024 on a large plate).
+    // `last[r]` is the last group that may hold rows of run `r`, from the statistics.
+    let mut last: Vec<Option<usize>> = vec![None; n];
+    for (g, s) in stats.iter().enumerate() {
+        let (lo, hi) = match (s.min, s.max) {
+            (Some(lo), Some(hi)) if lo <= hi => (lo.max(0.0) as usize, hi.max(0.0) as usize),
+            // No statistics: any run may have rows here.
+            _ => (0, n),
+        };
+        for slot in last.iter_mut().take(hi.saturating_add(1)).skip(lo) {
+            *slot = Some(g);
+        }
+    }
+    let mut open = OpenTables::new(n, |i| SpliceWriter::create_hashed(&out_paths[i], scored));
+    let mut closing: Vec<Vec<usize>> = vec![Vec::new(); spans.len()];
+    for (r, l) in last.iter().enumerate() {
+        match l {
+            Some(g) => closing[*g].push(r),
+            // A run with no rows: an empty table.
+            None => open.close(r, SpliceWriter::close_hashed)?,
+        }
+    }
     let mut written = 0usize;
     let mut g = 0usize;
     while g < spans.len() {
+        let start = g;
         match single[g] {
             Some(run) => {
                 // Consecutive groups of this one source, spliced in one call.
-                let start = g;
                 while g < spans.len() && single[g] == Some(run) {
                     g += 1;
                 }
                 let end = g;
-                written +=
-                    writers[run].append_row_groups(scored, |k| k >= start && k < end)? as usize;
+                written += open
+                    .get(run)?
+                    .append_row_groups(scored, |k| k >= start && k < end)?
+                    as usize;
             }
             None => {
-                written += rewrite_boundary_group(t, spans[g], out_paths, &mut writers)?;
+                written += rewrite_boundary_group(t, spans[g], out_paths, &mut open)?;
                 g += 1;
             }
         }
+        for done in &closing[start..g] {
+            for &r in done {
+                open.close(r, SpliceWriter::close_hashed)?;
+            }
+        }
     }
-    let tables = writers
-        .into_iter()
-        .map(SpliceWriter::close_hashed)
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some((tables, written)))
+    let peak_open = open.peak;
+    Ok(Some((open.finish()?, written, peak_open)))
+}
+
+/// The per-run output tables of a split, each opened at its first use and closed as soon as
+/// the caller knows it is complete, so the tables open at once are the runs in progress.
+struct OpenTables<W, F> {
+    create: F,
+    writers: Vec<Option<W>>,
+    done: Vec<Option<Written>>,
+    n_open: usize,
+    /// The most tables open at once.
+    peak: usize,
+}
+
+impl<W, F: FnMut(usize) -> Result<W>> OpenTables<W, F> {
+    fn new(n: usize, create: F) -> Self {
+        Self {
+            create,
+            writers: (0..n).map(|_| None).collect(),
+            done: (0..n).map(|_| None).collect(),
+            n_open: 0,
+            peak: 0,
+        }
+    }
+
+    /// Run `i`'s table, created now if this is its first use.
+    fn get(&mut self, i: usize) -> Result<&mut W> {
+        if self.writers[i].is_none() {
+            anyhow::ensure!(
+                self.done[i].is_none(),
+                "internal: split table {i} was closed before its last row"
+            );
+            self.writers[i] = Some((self.create)(i)?);
+            self.n_open += 1;
+            self.peak = self.peak.max(self.n_open);
+        }
+        Ok(self.writers[i].as_mut().expect("created above"))
+    }
+
+    /// Finish run `i`'s table; one that was never used is written empty.
+    fn close(&mut self, i: usize, close: impl FnOnce(W) -> Result<Written>) -> Result<()> {
+        self.get(i)?;
+        let w = self.writers[i].take().expect("opened above");
+        self.n_open -= 1;
+        self.done[i] = Some(close(w)?);
+        Ok(())
+    }
+
+    /// Every table's record, in run order, once all are closed.
+    fn finish(self) -> Result<Vec<Written>> {
+        self.done
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| w.ok_or_else(|| anyhow::anyhow!("internal: split table {i} left open")))
+            .collect()
+    }
+}
+
+/// The distinct `source` values below `n` in a batch, ascending: the runs to filter it for.
+fn sources_present(src: &UInt32Array, n: usize) -> Vec<usize> {
+    let mut seen: Vec<usize> = Vec::new();
+    let mut prev = None;
+    for k in 0..src.len() {
+        let v = src.value(k);
+        if prev != Some(v) {
+            prev = Some(v);
+            if (v as usize) < n {
+                seen.push(v as usize);
+            }
+        }
+    }
+    seen.sort_unstable();
+    seen.dedup();
+    seen
 }
 
 /// Decode one row group that holds more than one source, and splice each run's rows of it
@@ -850,7 +980,10 @@ fn rewrite_boundary_group(
     t: &mumdia_io::table::TableFile,
     span: (usize, usize),
     out_paths: &[String],
-    writers: &mut [mumdia_io::table::SpliceWriter],
+    writers: &mut OpenTables<
+        mumdia_io::table::SpliceWriter,
+        impl FnMut(usize) -> Result<mumdia_io::table::SpliceWriter>,
+    >,
 ) -> Result<usize> {
     let (first_row, n_rows) = span;
     let part = t.span(first_row, n_rows)?;
@@ -868,12 +1001,10 @@ fn rewrite_boundary_group(
             .as_any()
             .downcast_ref::<UInt32Array>()
             .ok_or_else(|| anyhow::anyhow!("`source` column is not u32"))?;
-        for (i, slot) in temps.iter_mut().enumerate() {
+        for i in sources_present(src, out_paths.len()) {
+            let slot = &mut temps[i];
             let mask: BooleanArray = (0..src.len()).map(|k| src.value(k) == i as u32).collect();
             let filtered = filter_record_batch(b, &mask)?;
-            if filtered.num_rows() == 0 {
-                continue;
-            }
             if slot.is_none() {
                 let tmp = format!("{}.split-rg{first_row}.parquet", out_paths[i]);
                 let w = mumdia_io::table::BatchWriter::with_row_group_rows(
@@ -895,7 +1026,9 @@ fn rewrite_boundary_group(
             continue;
         };
         w.close()?;
-        let appended = writers[i].append_row_groups(&tmp, |_| true);
+        let appended = writers
+            .get(i)
+            .and_then(|w| w.append_row_groups(&tmp, |_| true));
         std::fs::remove_file(&tmp).ok();
         spliced += appended? as usize;
     }
@@ -905,51 +1038,72 @@ fn rewrite_boundary_group(
     Ok(placed)
 }
 
-/// The re-encoding form of [`split_by_source`]: one streaming pass, every output with its
-/// writer open, each input batch filtered once per run and appended, so the resident set is
-/// one batch rather than the whole experiment-wide scored table. Returns the tables and the
-/// rows placed.
+/// The re-encoding form of [`split_by_source`]: each input batch filtered for the runs it
+/// holds and appended to their tables, so the resident set is one batch rather than the whole
+/// experiment-wide scored table. A first pass over `source` alone finds each run's last row,
+/// so a run's table is open from its first row to its last only (`OpenTables`). Returns the
+/// tables, the rows placed and the most tables open at once.
 fn split_rewritten(
     t: &mumdia_io::table::TableFile,
     src_idx: usize,
     out_paths: &[String],
-) -> Result<(Vec<Written>, usize)> {
-    // Row groups capped at 131,072 rows. Only the row-group boundaries change; the rows,
-    // their order and their values do not.
-    let mut writers: Vec<mumdia_io::table::BatchWriter> = out_paths
-        .iter()
-        .map(|out| {
-            mumdia_io::table::BatchWriter::with_options(
-                out,
-                t.schema.clone(),
-                mumdia_io::table::WriteOptions::new()
-                    .row_group_rows(SPLIT_ROW_GROUP_ROWS)
-                    .content_hash(),
-            )
-        })
-        .collect::<Result<_>>()?;
-    let mut written = 0usize;
-    t.for_each_batch(None, 1 << 14, |b| {
-        let src = b
-            .column(src_idx)
+) -> Result<(Vec<Written>, usize, usize)> {
+    let n = out_paths.len();
+    let source_of = |b: &arrow::record_batch::RecordBatch, col: usize| {
+        b.column(col)
             .as_any()
             .downcast_ref::<UInt32Array>()
-            .ok_or_else(|| anyhow::anyhow!("`source` column is not u32"))?;
-        for (i, w) in writers.iter_mut().enumerate() {
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("`source` column is not u32"))
+    };
+    // One past the last row of each run; 0 for a run with no rows.
+    let mut end_row = vec![0usize; n];
+    let mut row = 0usize;
+    t.for_each_batch(Some(&["source"]), 1 << 14, |b| {
+        let src = source_of(b, 0)?;
+        for k in 0..src.len() {
+            if let Some(e) = end_row.get_mut(src.value(k) as usize) {
+                *e = row + k + 1;
+            }
+        }
+        row += src.len();
+        Ok(())
+    })?;
+    // Row groups capped at 131,072 rows. Only the row-group boundaries change; the rows,
+    // their order and their values do not.
+    let mut open = OpenTables::new(n, |i| {
+        mumdia_io::table::BatchWriter::with_options(
+            &out_paths[i],
+            t.schema.clone(),
+            mumdia_io::table::WriteOptions::new()
+                .row_group_rows(SPLIT_ROW_GROUP_ROWS)
+                .content_hash(),
+        )
+    });
+    let close = mumdia_io::table::BatchWriter::close_hashed;
+    for (i, &e) in end_row.iter().enumerate() {
+        if e == 0 {
+            open.close(i, close)?;
+        }
+    }
+    let mut written = 0usize;
+    let mut row = 0usize;
+    t.for_each_batch(None, 1 << 14, |b| {
+        let src = source_of(b, src_idx)?;
+        row += src.len();
+        for i in sources_present(&src, n) {
             let mask: BooleanArray = (0..src.len()).map(|k| src.value(k) == i as u32).collect();
             let filtered = filter_record_batch(b, &mask)?;
             written += filtered.num_rows();
-            if filtered.num_rows() > 0 {
-                w.write(&filtered)?;
+            open.get(i)?.write(&filtered)?;
+            if end_row[i] <= row {
+                open.close(i, close)?;
             }
         }
         Ok(())
     })?;
-    let tables = writers
-        .into_iter()
-        .map(mumdia_io::table::BatchWriter::close_hashed)
-        .collect::<Result<Vec<_>>>()?;
-    Ok((tables, written))
+    let peak_open = open.peak;
+    Ok((open.finish()?, written, peak_open))
 }
 
 /// Reject run names that would share a per-run output directory.
@@ -1796,7 +1950,8 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     // band slices of an earlier grouped run to reuse (`slices_from`).
     let run_one = |i: usize,
                    shared: Option<&str>,
-                   slices_from: Option<&str>|
+                   slices_from: Option<&str>,
+                   library: Option<&extract::SharedLibrary>|
      -> Result<(Vec<String>, Vec<ChromTable>, Option<String>)> {
         match &prepared[i] {
             Some((co, seed)) => chain_after_seed(
@@ -1811,6 +1966,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 shared,
                 irt_placeholder,
                 base_irt.as_ref(),
+                library,
             ),
             None => process_grouped_run(
                 cfg,
@@ -1831,6 +1987,17 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         }
     };
 
+    // One library load for the chains that run at once on the same precursor table: the
+    // adapted library every other run reuses. Each chain loaded its own copy before, `par`
+    // of them resident at once. Not for one chain at a time, where a library held across
+    // the chains would stay resident through each run's features and compete.
+    let load_shared = |lib_p: Option<&str>, chains: usize, at_once: usize| match lib_p {
+        Some(lib_p) if chains > 1 && at_once > 1 && !grouped_runs => {
+            info!(library = %lib_p, chains, "run-experiment: one library load for the concurrent chains' extracts");
+            extract::SharedLibrary::load(lib_p, &lib_f, &cfg.extract).map(Some)
+        }
+        _ => Ok(None),
+    };
     let mut shared_ft: Option<String> = None;
     let mut first: usize = 0;
     // Opened just before the first run's chain when it runs alone under
@@ -2036,6 +2203,8 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             &d(&names[adapting]),
             true,
             Default::default(),
+            None,
+            None,
         )?;
         alone = Some((adapting, vec![comp], vec![ChromTable::whole(&chrom)]));
         if produced.is_none() {
@@ -2044,7 +2213,9 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                  runs will each adapt their own"
             );
         }
-        let back = |i: usize, (co, seed): &(convert::ConvertOutputs, String)| {
+        let back = |i: usize,
+                    (co, seed): &(convert::ConvertOutputs, String),
+                    library: Option<&extract::SharedLibrary>| {
             let out = d(&names[i]);
             info!(run = %names[i], i = i + 1, n = n_runs, "run-experiment: per-run chain after the overlapped front");
             let lib_p = chain::adapt_rt_library(chain::AdaptParams {
@@ -2072,6 +2243,8 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 &out,
                 true,
                 Default::default(),
+                None,
+                library,
             )
         };
         let items: Vec<(usize, &(convert::ConvertOutputs, String))> =
@@ -2094,22 +2267,25 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 ),
                 (false, None) => plan,
             };
-            let done = plan.map_pooled(&items, |&(i, f)| back(i, f))?;
+            let library = load_shared(produced.as_deref(), items.len(), plan.par)?;
+            let done = plan.map_pooled(&items, |&(i, f)| back(i, f, library.as_ref()))?;
             for (comp, chrom) in done {
                 competed.push(vec![comp]);
                 chroms.push(vec![ChromTable::whole(&chrom)]);
             }
         } else {
+            let library = load_shared(produced.as_deref(), items.len(), par)?;
+            let library = library.as_ref();
             for chunk in items.chunks(par) {
                 let done: Vec<(String, String)> = if par == 1 {
                     chunk
                         .iter()
-                        .map(|&(i, f)| back(i, f))
+                        .map(|&(i, f)| back(i, f, library))
                         .collect::<Result<Vec<_>>>()?
                 } else {
                     chunk
                         .par_iter()
-                        .map(|&(i, f)| back(i, f))
+                        .map(|&(i, f)| back(i, f, library))
                         .collect::<Result<Vec<_>>>()?
                 };
                 for (comp, chrom) in done {
@@ -2188,6 +2364,8 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                         &out,
                         true,
                         Default::default(),
+                        None,
+                        None,
                     )?;
                     alone = Some((adapting, vec![comp], vec![ChromTable::whole(&chrom)]));
                 }
@@ -2195,7 +2373,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             }
             _ => {
                 first_window = plan.is_auto().then(crate::sched::PeakWindow::open);
-                let (comp, chrom, ft) = run_one(0, None, None)?;
+                let (comp, chrom, ft) = run_one(0, None, None, None)?;
                 competed.push(comp);
                 chroms.push(chrom);
                 first = 1;
@@ -2252,7 +2430,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             // lowers, so the plan is the smaller of the two); with ample room it stands.
             if first_without_retrace
                 && plan.par > 1
-                && crate::sched::memory_reading()
+                && crate::sched::host_memory_reading()
                     .is_some_and(|m| !crate::sched::fits_unmeasured_part(plan, m))
             {
                 info!(
@@ -2266,7 +2444,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 measure_first_chain = true;
             }
         } else {
-            measure_first_chain = first == 0 && crate::sched::memory_reading().is_some();
+            measure_first_chain = first == 0 && crate::sched::host_memory_reading().is_some();
         }
         if measure_first_chain && plan.par > 1 && rest.len() > 1 {
             let i = rest[0];
@@ -2275,7 +2453,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             // reset high-water mark so the conversions and seeds before it are not counted.
             let window = crate::sched::PeakWindow::open();
             let (comp, chrom, groups_dir) =
-                run_one(i, shared_ft.as_deref(), slice_source.as_deref())?;
+                run_one(i, shared_ft.as_deref(), slice_source.as_deref(), None)?;
             competed.push(comp);
             chroms.push(chrom);
             if grouped && slice_source.is_none() {
@@ -2317,10 +2495,11 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         // which run that is depends on timing, as it depended on the chunk size before,
         // and a reused slice is the same bytes a run would have written (`run_groups`).
         let slices = std::sync::Mutex::new(slice_source.clone());
+        let library = load_shared(shared_ft.as_deref(), queue.len(), plan.par)?;
         let done = plan.map_pooled(queue, |&i| {
             info!(run = %names[i], i = i + 1, n = n_runs, "run-experiment: per-run chain");
             let from = slices.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let r = run_one(i, shared_ft.as_deref(), from.as_deref())?;
+            let r = run_one(i, shared_ft.as_deref(), from.as_deref(), library.as_ref())?;
             if grouped {
                 let mut slot = slices.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.is_none() {
@@ -2337,7 +2516,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         for &i in &rest {
             info!(run = %names[i], i = i + 1, n = n_runs, "run-experiment: per-run chain");
             let (comp, chrom, groups_dir) =
-                run_one(i, shared_ft.as_deref(), slice_source.as_deref())?;
+                run_one(i, shared_ft.as_deref(), slice_source.as_deref(), None)?;
             competed.push(comp);
             chroms.push(chrom);
             if grouped && slice_source.is_none() {
@@ -2351,12 +2530,18 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             "run-experiment: per-run chains in parallel (each run can hold tens of GB; \
              lower experiment.parallel_runs if memory is tight)"
         );
+        let library = load_shared(shared_ft.as_deref(), rest.len(), par)?;
         for chunk in rest.chunks(par) {
             let done: Vec<(Vec<String>, Vec<ChromTable>, Option<String>)> = chunk
                 .par_iter()
                 .map(|&i| {
                     info!(run = %names[i], i = i + 1, n = n_runs, "run-experiment: per-run chain");
-                    run_one(i, shared_ft.as_deref(), slice_source.as_deref())
+                    run_one(
+                        i,
+                        shared_ft.as_deref(),
+                        slice_source.as_deref(),
+                        library.as_ref(),
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?;
             for (comp, chrom, groups_dir) in done {
@@ -3731,7 +3916,7 @@ mod tests {
         let written = split_by_source(&scored, &spliced).unwrap();
         let t = mumdia_io::table::TableFile::open(&scored).unwrap();
         let rewritten: Vec<String> = (0..4).map(|i| tmp(&format!("rw{i}.parquet"))).collect();
-        let (_, placed) =
+        let (_, placed, _) =
             split_rewritten(&t, t.schema.index_of("source").unwrap(), &rewritten).unwrap();
         assert_eq!(placed, sources.len());
         for i in 0..4 {
@@ -3772,6 +3957,43 @@ mod tests {
                     "{name}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_split_keeps_only_the_runs_in_progress_open() {
+        // Six runs of 9 rows in row groups of 4, and a seventh with no rows: every run's
+        // rows are contiguous, so two tables are open at a boundary group of the splice and
+        // one at a time when re-encoding, never all seven.
+        let sources: Vec<u32> = (0..6u32).flat_map(|r| [r; 9]).collect();
+        let scored = scored_in_groups(&sources, 4);
+        let t = mumdia_io::table::TableFile::open(&scored).unwrap();
+        let outs = |tag: &str| -> Vec<String> {
+            (0..7).map(|i| tmp(&format!("{tag}{i}.parquet"))).collect()
+        };
+        let (sp, rw) = (outs("few_sp"), outs("few_rw"));
+        let (_, placed, peak) = split_spliced(&t, &scored, &sp).unwrap().unwrap();
+        assert_eq!((placed, peak), (sources.len(), 2));
+        let (_, placed, peak) =
+            split_rewritten(&t, t.schema.index_of("source").unwrap(), &rw).unwrap();
+        assert_eq!((placed, peak), (sources.len(), 1));
+        let all = rows_of(&scored);
+        for i in 0..7 {
+            let want: Vec<_> = all.iter().filter(|r| r.0 == i as u32).cloned().collect();
+            assert_eq!(rows_of(&sp[i]), want, "spliced run {i}");
+            assert_eq!(rows_of(&rw[i]), want, "rewritten run {i}");
+        }
+        // Interleaved sources keep a table open until its last row, and place every row.
+        let mixed = scored_in_groups(&[0, 1, 0, 2, 1, 0, 2, 2], 3);
+        let t = mumdia_io::table::TableFile::open(&mixed).unwrap();
+        let (sp, rw) = (outs("mix_sp"), outs("mix_rw"));
+        split_spliced(&t, &mixed, &sp[..3]).unwrap().unwrap();
+        split_rewritten(&t, t.schema.index_of("source").unwrap(), &rw[..3]).unwrap();
+        let all = rows_of(&mixed);
+        for i in 0..3 {
+            let want: Vec<_> = all.iter().filter(|r| r.0 == i as u32).cloned().collect();
+            assert_eq!(rows_of(&sp[i]), want, "spliced run {i}");
+            assert_eq!(rows_of(&rw[i]), want, "rewritten run {i}");
         }
     }
 
