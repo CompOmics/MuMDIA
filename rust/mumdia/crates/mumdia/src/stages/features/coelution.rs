@@ -81,7 +81,8 @@ pub fn values(e: &Evidence) -> Vec<f64> {
 
     // --- per-fragment ref correlation over the peak window ---
     // `r` centred once for every fragment (`pearson_vs` is `pearson` bit for bit).
-    let r_c = Centered::new(r);
+    // Centred on first use: with the shared statistics the fallbacks below seldom run.
+    let r_c = std::cell::LazyCell::new(|| Centered::new(r));
     let rc: Vec<f64> = match stats {
         Some(s) => s.ref_corr().to_vec(),
         None if has_traces => (0..k).map(|i| pearson_vs(&traces[i], r, &r_c)).collect(),

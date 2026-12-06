@@ -111,7 +111,8 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         .pair_stats
         .as_ref()
         .filter(|s| e.traces.len() == k && s.fits(k, tp));
-    let r_c = Centered::new(r);
+    // Centred on first use: with the shared statistics the fallbacks below seldom run.
+    let r_c = std::cell::LazyCell::new(|| Centered::new(r));
     let corr_ref: Vec<f64> = match stats {
         Some(s) => s.ref_corr().to_vec(),
         None => (0..k)
