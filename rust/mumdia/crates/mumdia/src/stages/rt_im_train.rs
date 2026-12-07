@@ -347,6 +347,22 @@ pub(crate) fn composition_features(peptidoform: &str, charge: i32) -> [f64; 7] {
     ]
 }
 
+/// Is the C-terminal residue of a peptidoform K or R: its last residue letter outside a
+/// modification bracket, residues read as [`composition_features`] reads them. The class of
+/// `rt_im_train.im_class_offset`.
+pub(crate) fn c_terminal_basic(peptidoform: &str) -> bool {
+    let (mut depth, mut last) = (0i32, 0u8);
+    for &b in peptidoform.as_bytes() {
+        match b {
+            b'[' | b'(' => depth += 1,
+            b']' | b')' => depth -= 1,
+            _ if depth == 0 && b.is_ascii_uppercase() => last = b,
+            _ => {}
+        }
+    }
+    last == b'K' || last == b'R'
+}
+
 /// Fewest anchors that must carry a composition term (nonzero feature) for it to be fitted.
 const MIN_ANCHORS_PER_TERM: usize = 20;
 
@@ -1684,24 +1700,40 @@ fn write_windows(
         (Some(t), Some(_)) => Some(t.f64("precursor_mz")?),
         _ => None,
     };
-    // Composition shift per library row, read only when the fit carries a correction.
-    let shift: Option<Vec<f64>> = match (&fit.composition, &more, &charge) {
-        (Some(beta), Some(lib), Some(charge)) => {
-            let (off, pform) = lib.str_flat("peptidoform")?;
-            Some(
-                (0..n)
-                    .map(|i| {
-                        let f = composition_features(&pform[off[i]..off[i + 1]], charge[i]);
-                        let v: f64 = (0..7).map(|c| f[c] * beta[c]).sum();
-                        // bounded: a shift beyond three window half-widths is a fit artefact
-                        let cap = 3.0 * fit.w_rt.unwrap_or(f64::INFINITY);
-                        v.clamp(-cap, cap)
-                    })
-                    .collect(),
-            )
+    // The rows' peptidoforms, decoded once for the two readers below and only when one of
+    // them needs it: the composition shift, and the C-terminus class of an ion-mobility
+    // calibration that carries class offsets (`im_class_offset`).
+    let class_offsets = im_cal.is_some_and(|(cal, _)| !cal.class_offsets.is_empty());
+    let pforms = match &more {
+        Some(lib) if fit.composition.is_some() || class_offsets => {
+            Some(lib.str_flat("peptidoform")?)
         }
         _ => None,
     };
+    // Composition shift per library row, read only when the fit carries a correction.
+    let shift: Option<Vec<f64>> = match (&fit.composition, &pforms, &charge) {
+        (Some(beta), Some((off, pform)), Some(charge)) => Some(
+            (0..n)
+                .map(|i| {
+                    let f = composition_features(&pform[off[i]..off[i + 1]], charge[i]);
+                    let v: f64 = (0..7).map(|c| f[c] * beta[c]).sum();
+                    // bounded: a shift beyond three window half-widths is a fit artefact
+                    let cap = 3.0 * fit.w_rt.unwrap_or(f64::INFINITY);
+                    v.clamp(-cap, cap)
+                })
+                .collect(),
+        ),
+        _ => None,
+    };
+    let cterm_basic: Option<Vec<bool>> = match (&pforms, class_offsets) {
+        (Some((off, pform)), true) => Some(
+            (0..n)
+                .map(|i| c_terminal_basic(&pform[off[i]..off[i + 1]]))
+                .collect(),
+        ),
+        _ => None,
+    };
+    drop(pforms);
     drop(more);
     if let (Some(im), Some(mz), Some(z)) = (lib_im.as_deref(), &im_mz, &charge) {
         if im.len() != n || mz.len() != n || z.len() != n {
@@ -1767,7 +1799,10 @@ fn write_windows(
             (Some((cal, im)), Some(mz), Some(z)) => {
                 let pred: Vec<Option<f64>> = r
                     .map(|i| {
-                        (im[i].is_finite() && im[i] > 0.0).then(|| cal.predict(im[i], mz[i], z[i]))
+                        (im[i].is_finite() && im[i] > 0.0).then(|| {
+                            let basic = cterm_basic.as_ref().is_some_and(|c| c[i]);
+                            cal.predict(im[i], mz[i], z[i], basic)
+                        })
                     })
                     .collect();
                 let lo = pred.iter().map(|v| v.map(|c| c - cal.w_im)).collect();
@@ -1927,6 +1962,21 @@ fn write_windows(
                 "applied": e.applied,
             });
         }
+        // The class offsets, under the key only, so every other cal.json is unchanged.
+        if let (true, Some(c)) = (p.cfg.im_class_offset, im) {
+            cal_json["im_class_offset"] = json!({
+                "q_max": p.cfg.im_window_sizing_q,
+                "min_true": IM_CLASS_MIN_TRUE,
+                "classes": c.class_offsets.iter().map(|((z, basic), o)| json!({
+                    "charge": z,
+                    "c_terminal": if *basic { "K/R" } else { "other" },
+                    "offset": o.offset,
+                    "seed_targets": o.n_targets,
+                    "seed_decoys": o.n_decoys,
+                    "anchors": o.n_anchors,
+                })).collect::<Vec<_>>(),
+            });
+        }
         // Where the ion-mobility anchors came from, when not the seed.
         if let Some(t) = p.im_psms {
             cal_json["im_anchor_source"] = json!({"source": "bootstrap_search", "table": t});
@@ -2070,6 +2120,89 @@ fn im_from_seed(
     // A fixed order before any fit or reduction.
     anchors.sort_by_key(|a| a.cid);
     let mut fit = fit_im(&anchors, cfg);
+    // `im_class_offset`: the C-terminus class of every seed row, and the offset of each
+    // (charge, class) from the seed PSMs up to the sizing cut, targets and decoys.
+    let s_cterm: Option<Vec<bool>> = if cfg.im_class_offset && fit.is_some() {
+        if seed.has_column("peptidoform") {
+            Some(
+                seed.str("peptidoform")?
+                    .iter()
+                    .map(|p| c_terminal_basic(p))
+                    .collect(),
+            )
+        } else {
+            warn!(
+                "rt-im-train: rt_im_train.im_class_offset is on, but the seed table has no \
+                 peptidoform column; the 1/K0 calibration keeps the per-charge line"
+            );
+            None
+        }
+    } else {
+        None
+    };
+    if let (Some(c), Some(cterm)) = (fit.as_mut(), s_cterm.as_deref()) {
+        // Per class: the signed residuals of its targets and of its decoys, and how many of
+        // its targets are anchors of the line.
+        type ClassRows = (Vec<f64>, Vec<f64>, usize);
+        let mut by_class: std::collections::BTreeMap<(i32, bool), ClassRows> = Default::default();
+        for i in 0..seed.nrows {
+            if !(s_q[i].is_finite() && s_q[i] <= cfg.im_window_sizing_q) {
+                continue;
+            }
+            let (Some(obs), Some(row)) = (s_obs[i], join.row(s_cid[i])) else {
+                continue;
+            };
+            let pred = lib_im[row];
+            if !(obs.is_finite() && obs > 0.0 && pred.is_finite() && pred > 0.0) {
+                continue;
+            }
+            let r = obs - im_predict(&c.coefs, pred, s_mz[i], s_z[i]);
+            let e = by_class.entry((s_z[i], cterm[i])).or_default();
+            if s_label[i] == "decoy" {
+                e.1.push(r);
+            } else {
+                e.0.push(r);
+                // The anchor rule of the loop above.
+                if s_q[i] < cfg.q_train && !im_anchor_q.is_some_and(|cut| s_q[i] > cut) {
+                    e.2 += 1;
+                }
+            }
+        }
+        for ((z, basic), (mut t, mut d, n_anchors)) in by_class {
+            let (n_t, n_d) = (t.len(), d.len());
+            // A class the line already rests on needs no offset, and moving it would only add
+            // the noise of a second estimate. A class whose seed hits are mostly false gives no
+            // offset worth trusting. Otherwise the offset is a quantile of observed residuals,
+            // so it stays inside what the class's own seed hits show.
+            let covered = n_anchors >= cfg.im_min_anchors_per_charge;
+            let mostly_false = 2 * n_d > n_t;
+            let est = if covered || mostly_false {
+                None
+            } else {
+                decoy_corrected_quantile(&mut t, &mut d, 0.5, IM_CLASS_MIN_TRUE)
+            };
+            info!(
+                charge = z,
+                c_terminal_basic = basic,
+                seed_targets = n_t,
+                seed_decoys = n_d,
+                anchors = n_anchors,
+                offset = est,
+                "rt-im-train: 1/K0 class offset (rt_im_train.im_class_offset)"
+            );
+            if let Some(offset) = est {
+                c.class_offsets.insert(
+                    (z, basic),
+                    ImClassOffset {
+                        offset,
+                        n_targets: n_t,
+                        n_decoys: n_d,
+                        n_anchors,
+                    },
+                );
+            }
+        }
+    }
     if let (Some(c), mumdia_core::config::ImWindowSizing::SeedDecoyCorrected) =
         (fit.as_mut(), cfg.im_window_sizing)
     {
@@ -2086,7 +2219,8 @@ fn im_from_seed(
             if !(obs.is_finite() && obs > 0.0 && pred.is_finite() && pred > 0.0) {
                 continue;
             }
-            let r = (obs - im_predict(&c.coefs, pred, s_mz[i], s_z[i])).abs();
+            let basic = s_cterm.as_deref().is_some_and(|ct| ct[i]);
+            let r = (obs - c.predict(pred, s_mz[i], s_z[i], basic)).abs();
             if s_label[i] == "decoy" {
                 d.push(r);
             } else {
@@ -2155,6 +2289,25 @@ fn im_from_seed(
 
 /// Fewest true hits (targets minus decoys) the decoy-corrected 1/K0 window is taken from.
 const SEED_SIZING_MIN_TRUE: usize = 100;
+
+/// Fewest true hits (targets minus decoys) of a (charge, C-terminus class) for its 1/K0 offset
+/// (`rt_im_train.im_class_offset`); a class with fewer keeps the per-charge line. So does a
+/// class with `im_min_anchors_per_charge` anchors or more, and one with more than half as many
+/// decoys as targets.
+const IM_CLASS_MIN_TRUE: usize = 20;
+
+/// The 1/K0 offset of one (charge, C-terminus class) under `rt_im_train.im_class_offset`: the
+/// decoy-corrected median of observed minus calibrated 1/K0 over the seed PSMs it was read
+/// from.
+#[derive(Clone, Debug)]
+struct ImClassOffset {
+    offset: f64,
+    n_targets: usize,
+    n_decoys: usize,
+    /// The class's anchors of the per-charge line: fewer than `im_min_anchors_per_charge`,
+    /// or the class would have taken no offset.
+    n_anchors: usize,
+}
 
 /// The decoy-corrected sizing of `rt_im_train.im_window_sizing = "seed_decoy_corrected"`,
 /// for `cal.json`.
@@ -2225,6 +2378,9 @@ type ImCoefs = (
 /// half-window `w_im` around it.
 struct ImCal {
     coefs: ImCoefs,
+    /// `rt_im_train.im_class_offset`: the offset of each `(charge, C-terminal K/R)` class on
+    /// the calibrated 1/K0. Empty with the key off, so every prediction is the line's.
+    class_offsets: std::collections::BTreeMap<(i32, bool), ImClassOffset>,
     w_im: f64,
     /// The width fitted on this pass's anchors, where the second pass's fragment-width rule
     /// replaced it in `w_im` ([`fragment_width_w_im`]); `None` everywhere else.
@@ -2246,6 +2402,7 @@ impl ImCal {
     fn library_fallback(w_im: f64) -> ImCal {
         ImCal {
             coefs: ((0.0, 1.0), Default::default()),
+            class_offsets: Default::default(),
             w_im,
             fitted_w_im: None,
             seed: None,
@@ -2258,9 +2415,14 @@ impl ImCal {
         }
     }
 
-    /// The calibrated 1/K0 of a library 1/K0 at a precursor m/z and charge.
-    fn predict(&self, pred_im: f64, mz: f64, charge: i32) -> f64 {
-        im_predict(&self.coefs, pred_im, mz, charge)
+    /// The calibrated 1/K0 of a library 1/K0 at a precursor m/z and charge: the per-charge
+    /// line, plus the offset of the precursor's class when `im_class_offset` fitted one.
+    fn predict(&self, pred_im: f64, mz: f64, charge: i32, c_terminal_basic: bool) -> f64 {
+        let line = im_predict(&self.coefs, pred_im, mz, charge);
+        match self.class_offsets.get(&(charge, c_terminal_basic)) {
+            Some(o) => line + o.offset,
+            None => line,
+        }
     }
 }
 
@@ -2408,6 +2570,7 @@ fn fit_im(anchors: &[ImAnchor], cfg: &RtImTrainConfig) -> Option<ImCal> {
     };
     Some(ImCal {
         coefs,
+        class_offsets: Default::default(),
         w_im: (p_resid * cfg.im_window_multiplier).max(cfg.im_window_min),
         fitted_w_im: None,
         seed: None,

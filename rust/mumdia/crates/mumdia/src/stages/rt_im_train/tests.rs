@@ -316,7 +316,7 @@ fn im_windows_are_the_calibration_applied_to_every_row() {
             assert!(im_c[i].is_none() && im_lo[i].is_none() && im_hi[i].is_none());
             continue;
         };
-        let c = want.predict(p, mz[i], z[i]);
+        let c = want.predict(p, mz[i], z[i], false);
         assert_eq!(im_c[i].map(f64::to_bits), Some(c.to_bits()), "row {i}");
         assert_eq!(
             im_lo[i].map(f64::to_bits),
@@ -404,6 +404,274 @@ fn im_windows_are_the_calibration_applied_to_every_row() {
     let more = anchors_at(0.05);
     assert!(more.len() > anchors.len());
     assert_eq!(cal_relaxed["im_n_train"], more.len());
+}
+
+#[test]
+fn c_terminal_basic_reads_the_last_residue_outside_a_bracket() {
+    for (p, want) in [
+        ("PEPTIDEK", true),
+        ("PEPTIDER", true),
+        ("KRPEPTIDEL", false),
+        ("PEPTIDEK[Acetyl]", true),
+        ("PEPTM[Oxidation]", false),
+        ("PEPTIDEK(UniMod:1)", true),
+        ("DECOY_KEDITPEL", false),
+        ("DECOY_LEDITPEK", true),
+        ("", false),
+    ] {
+        assert_eq!(c_terminal_basic(p), want, "{p}");
+    }
+}
+
+/// `im_class_offset`: singly charged seed hits with a C-terminal K sit 0.08 above the
+/// per-charge line and none is a confident anchor. With the key on the class takes its
+/// decoy-corrected seed residual, its rows move by it, the window is sized on the
+/// residuals after the offsets, and `cal.json` records them; with the key off none of
+/// this is written and every row keeps the line.
+#[test]
+fn im_class_offset_moves_a_class_by_its_seed_residual() {
+    use mumdia_core::constants::{ccs_to_im, im_to_ccs};
+    // 400 confident anchors without a C-terminal K/R, charge 1 and 2 alternating, 0.004
+    // off the line. At q 0.05, charge 1: 60 targets with a C-terminal K 0.08 above the
+    // line, 60 other targets 0.01 off it, and 30 decoys spread over +-0.1, half of them
+    // with a C-terminal K. And charge 3, which has no anchor: 50 targets 0.05 above the
+    // global line and 30 decoys, so more than half as many decoys as targets.
+    let (n_anchor, n_class, n_other, n_decoy) = (400usize, 60usize, 60usize, 30usize);
+    let (n_z3, n_z3_decoy) = (50usize, 30usize);
+    let n_main = n_anchor + n_class + n_other + n_decoy;
+    let n = n_main + n_z3 + n_z3_decoy;
+    let is_class = |i: usize| (n_anchor..n_anchor + n_class).contains(&i);
+    let is_decoy = |i: usize| (n_main - n_decoy..n_main).contains(&i) || i >= n - n_z3_decoy;
+    let z: Vec<i32> = (0..n)
+        .map(|i| {
+            if i >= n_main {
+                3
+            } else if i < n_anchor && i % 2 == 1 {
+                2
+            } else {
+                1
+            }
+        })
+        .collect();
+    let mz: Vec<f64> = (0..n).map(|i| 500.0 + i as f64 * 0.7).collect();
+    let pred: Vec<f64> = (0..n).map(|i| 0.9 + i as f64 * 0.0006).collect();
+    let basic = |i: usize| is_class(i) || (i < n_main && is_decoy(i) && i.is_multiple_of(2));
+    let pform: Vec<String> = (0..n)
+        .map(|i| if basic(i) { "PEPTIDEK" } else { "PEPTIDEL" }.to_string())
+        .collect();
+    let line = |i: usize| {
+        let (a, b) = if z[i] == 1 {
+            (10.0, 1.02)
+        } else {
+            (-5.0, 0.98)
+        };
+        ccs_to_im(a + b * im_to_ccs(pred[i], mz[i], z[i]), mz[i], z[i])
+    };
+    let off = |i: usize| -> f64 {
+        let sign = if i % 4 < 2 { 1.0 } else { -1.0 };
+        if i < n_anchor {
+            sign * 0.004
+        } else if is_class(i) {
+            0.08 + sign * 0.004
+        } else if is_decoy(i) {
+            ((i * 37) % 201) as f64 / 1000.0 - 0.1
+        } else if i >= n_main {
+            0.05 + sign * 0.004
+        } else {
+            sign * 0.01
+        }
+    };
+    let irt: Vec<f32> = (0..n).map(|i| i as f32 * 0.1).collect();
+    let prec = scratch("imclass_prec.parquet");
+    let seed = scratch("imclass_seed.parquet");
+    write_table(
+        &prec,
+        vec![
+            Col::U32("candidate_id".into(), (0..n as u32).collect()),
+            Col::F32("predicted_irt".into(), irt.clone()),
+            Col::F64("precursor_mz".into(), mz.clone()),
+            Col::I32("charge".into(), z.clone()),
+            Col::Str("peptidoform".into(), pform.clone()),
+            Col::OptF64(
+                "predicted_im".into(),
+                pred.iter().map(|&p| Some(p)).collect(),
+            ),
+        ],
+    )
+    .unwrap();
+    write_table(
+        &seed,
+        vec![
+            Col::U32("candidate_id".into(), (0..n as u32).collect()),
+            Col::U32("base_peptide_id".into(), (0..n as u32).collect()),
+            Col::F64(
+                "spectrum_q".into(),
+                (0..n)
+                    .map(|i| if i < n_anchor { 0.001 } else { 0.05 })
+                    .collect(),
+            ),
+            Col::F64("score".into(), (0..n).map(|i| 1.0 + i as f64).collect()),
+            Col::F64(
+                "observed_rt".into(),
+                irt.iter().map(|&x| 60.0 + 30.0 * x as f64).collect(),
+            ),
+            Col::Str(
+                "label".into(),
+                (0..n)
+                    .map(|i| if is_decoy(i) { "decoy" } else { "target" }.to_string())
+                    .collect(),
+            ),
+            Col::Str("peptidoform".into(), pform),
+            Col::F64("precursor_mz".into(), mz.clone()),
+            Col::I32("charge".into(), z.clone()),
+            Col::OptF64(
+                "observed_im".into(),
+                (0..n).map(|i| Some(line(i) + off(i))).collect(),
+            ),
+        ],
+    )
+    .unwrap();
+    let run = |tag: &str, cfg: &RtImTrainConfig| {
+        let cal = scratch(&format!("imclass_cal_{tag}.json"));
+        let windows = scratch(&format!("imclass_windows_{tag}.parquet"));
+        run_in_memory(RtImTrainParams {
+            precursor_span: None,
+            seed_psms: &seed,
+            library_precursors: &prec,
+            out_windows: &windows,
+            out_cal: &cal,
+            cfg,
+            config_hash: "test",
+            im_window_floor: None,
+            im_anchor_q: Some(0.01),
+            im_psms: None,
+            anchor_irt_from_seed: false,
+        })
+        .unwrap();
+        let v: serde_json::Value = mumdia_io::json::read_json(&cal).unwrap();
+        let w = TableFile::open(&windows).unwrap();
+        (
+            v,
+            w.opt_f64("im_pred_cal").unwrap(),
+            w.opt_f64("im_lo").unwrap(),
+        )
+    };
+    let off_cfg = RtImTrainConfig::default();
+    assert!(!off_cfg.im_class_offset, "opt-in");
+    let on_cfg = RtImTrainConfig {
+        im_class_offset: true,
+        ..off_cfg.clone()
+    };
+    let (plain, plain_im, _) = run("off", &off_cfg);
+    let (fixed, fixed_im, fixed_lo) = run("on", &on_cfg);
+    assert!(plain.get("im_class_offset").is_none(), "{plain}");
+    assert_eq!(plain["im_n_train"], n_anchor);
+    assert_eq!(fixed["im_n_train"], n_anchor);
+    // The line itself is the anchors' either way.
+    assert_eq!(plain["im_per_charge"], fixed["im_per_charge"]);
+    let block = &fixed["im_class_offset"];
+    assert_eq!(block["min_true"], IM_CLASS_MIN_TRUE);
+    let class = |z: i64, c: &str| {
+        block["classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["charge"] == z && e["c_terminal"] == c)
+            .cloned()
+    };
+    // Charge 1 with a C-terminal K/R: 60 targets and 15 decoys, no anchor, the offset the
+    // true hits'.
+    let kr = class(1, "K/R").expect("the class has 45 true hits");
+    assert_eq!(
+        (
+            kr["seed_targets"].as_u64(),
+            kr["seed_decoys"].as_u64(),
+            kr["anchors"].as_u64()
+        ),
+        (Some(60), Some(15), Some(0))
+    );
+    let o = kr["offset"].as_f64().unwrap();
+    assert!((o - 0.08).abs() < 0.006, "{o}");
+    // The classes the line rests on (200 anchors each) take none, charge 2 has no row
+    // with a C-terminal K/R, and charge 3's seed hits are mostly false.
+    assert_eq!(block["classes"].as_array().unwrap().len(), 1, "{block}");
+    // Every row of the class moves by its offset and no other row moves; the window
+    // follows the centre.
+    let w_on = fixed["w_im"].as_f64().unwrap();
+    for i in 0..n {
+        let (a, b) = (plain_im[i].unwrap(), fixed_im[i].unwrap());
+        if basic(i) {
+            assert!((b - a - o).abs() < 1e-12, "row {i}: {a} {b}");
+        } else {
+            assert_eq!(a.to_bits(), b.to_bits(), "row {i}");
+        }
+        assert!((b - fixed_lo[i].unwrap() - w_on).abs() < 1e-12, "row {i}");
+    }
+    // With the anchor bar above the 200 anchors of the charge-1 "other" class, that class
+    // is no longer covered and takes its own small offset.
+    let bar = RtImTrainConfig {
+        im_min_anchors_per_charge: 300,
+        ..on_cfg.clone()
+    };
+    let (uncovered, _, _) = run("bar", &bar);
+    let e = uncovered["im_class_offset"]["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["charge"] == 1 && e["c_terminal"] == "other")
+        .cloned()
+        .expect("200 anchors are below a bar of 300");
+    assert_eq!(e["anchors"], 200);
+    assert!(e["offset"].as_f64().unwrap().abs() <= 0.0105, "{e}");
+    // Sized on the residuals after the offsets: the class no longer sets the window.
+    assert_eq!(fixed["w_im_sizing"], "seed_decoy_corrected");
+    assert!(w_on < plain["w_im"].as_f64().unwrap(), "{w_on} {plain}");
+
+    // A seed without the peptidoform column: the key changes nothing but the empty block.
+    let t = TableFile::open(&seed).unwrap();
+    let bare_seed = scratch("imclass_seed_bare.parquet");
+    write_table(
+        &bare_seed,
+        vec![
+            Col::U32("candidate_id".into(), t.u32("candidate_id").unwrap()),
+            Col::U32("base_peptide_id".into(), t.u32("base_peptide_id").unwrap()),
+            Col::F64("spectrum_q".into(), t.f64("spectrum_q").unwrap()),
+            Col::F64("score".into(), t.f64("score").unwrap()),
+            Col::F64("observed_rt".into(), t.f64("observed_rt").unwrap()),
+            Col::Str("label".into(), t.str("label").unwrap()),
+            Col::F64("precursor_mz".into(), t.f64("precursor_mz").unwrap()),
+            Col::I32("charge".into(), t.i32("charge").unwrap()),
+            Col::OptF64("observed_im".into(), t.opt_f64("observed_im").unwrap()),
+        ],
+    )
+    .unwrap();
+    let cal = scratch("imclass_cal_bare.json");
+    let windows = scratch("imclass_windows_bare.parquet");
+    run_in_memory(RtImTrainParams {
+        precursor_span: None,
+        seed_psms: &bare_seed,
+        library_precursors: &prec,
+        out_windows: &windows,
+        out_cal: &cal,
+        cfg: &on_cfg,
+        config_hash: "test",
+        im_window_floor: None,
+        im_anchor_q: Some(0.01),
+        im_psms: None,
+        anchor_irt_from_seed: false,
+    })
+    .unwrap();
+    let v: serde_json::Value = mumdia_io::json::read_json(&cal).unwrap();
+    assert_eq!(
+        v["im_class_offset"]["classes"].as_array().map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(v["w_im"], plain["w_im"]);
+    let bare_im = TableFile::open(&windows)
+        .unwrap()
+        .opt_f64("im_pred_cal")
+        .unwrap();
+    assert_eq!(bare_im, plain_im);
 }
 
 /// `seed_decoy_corrected` sizing on a seed whose weaker rows (targets and decoys up to
