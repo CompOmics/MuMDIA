@@ -106,7 +106,7 @@ pub fn probe(path: &str) -> Probe {
 /// otherwise. A suggestion of 0 is none: it is rounded to 0.05 m/z, so a sweep stepping under
 /// 0.01 m/z rounds to no window at all, and spectra read with it would isolate nothing.
 fn refused_kind(d: &convert::IsolationDecision) -> Option<InputKind> {
-    if !d.convert_refuses {
+    if !d.convert_refuses && !d.offset_bins {
         return None;
     }
     Some(match d.suggested_half_width {
@@ -357,6 +357,7 @@ mod tests {
             ms2_spectra: 9_000,
             target_only: 9_000,
             convert_refuses: refuses,
+            offset_bins: false,
             scanning_quadrupole: true,
             suggested_half_width: half,
             positions: 663,

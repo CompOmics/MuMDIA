@@ -274,6 +274,19 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Fixed
+
+- A SCIEX ZT Scan DIA run converted by ProteoWizard msconvert was not recognised as one.
+  That converter writes every position of the quadrupole sweep as an isolation window one
+  step wide (offsets of half the step), where the SCIEX converter names the target alone, so
+  the search read hundreds of windows under 1 m/z, searched each precursor in one of the
+  positions that transmitted it, and left the ZT Scan analysis off. The isolation census now
+  reports such a file (`offset_bins`), `run` and `run-experiment` treat it as a ZT Scan run,
+  and `convert` widens a written window of at most 0.6 of `convert.isolation_half_width`
+  around its target as it does a bare target. A file read without the key, and a file whose
+  offsets are a real window, are converted as before. The desktop application lists such a
+  file with the ZT Scan files. No search of such a file has been measured yet.
+
 ## [0.18.0] - 2026-12-07
 
 The experiment-wide `precursors.tsv` now holds the quantity of the default quantification

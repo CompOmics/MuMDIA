@@ -1127,6 +1127,17 @@ fn isolation_bounds_reads_offsets_targets_and_their_absence() {
         isolation_bounds(Some(&target), Some(1.9)),
         Isolation::Widened(t as f64, (t - 1.9f32) as f64, (t + 1.9f32) as f64)
     );
+    // A written window of one sweep step (msconvert's ZT Scan DIA bins) is widened like a
+    // bare target; without the key it stays the window the file states.
+    let bin = Iw::new(t, t - 0.38, t + 0.38, St::Complete);
+    assert_eq!(
+        isolation_bounds(Some(&bin), Some(1.9)),
+        Isolation::Widened(t as f64, (t - 1.9f32) as f64, (t + 1.9f32) as f64)
+    );
+    assert!(matches!(
+        isolation_bounds(Some(&bin), None),
+        Isolation::Window(..)
+    ));
     let none = Iw::new(0.0, 0.0, 0.0, St::Unknown);
     assert_eq!(isolation_bounds(Some(&none), Some(1.9)), Isolation::AllIon);
     let mse = Iw::new(500.0, 0.0, 0.0, St::NoIsolation);
@@ -1295,6 +1306,25 @@ fn the_isolation_census_recognises_a_scanning_quadrupole_and_suggests_a_half_wid
         "{c}"
     );
 
+    // The same sweep written as bins of one step (offsets of half the step, as msconvert
+    // writes a ZT Scan DIA run): read by convert, and a scanning quadrupole to a search,
+    // with the half-width of the bare file. The head census reads past the first 64 MS2
+    // spectra for it and decides the same.
+    let bins = d.join("bins.mzML");
+    let e = scanning_run(4, 120, Some(0.380_704));
+    std::fs::write(&bins, mzml(e.len(), &e)).unwrap();
+    let c = census_of(&bins);
+    assert_eq!(c["with_offsets"], 480);
+    assert_eq!(c["target_only"], 0);
+    assert_eq!(c["convert_refuses"], false);
+    assert_eq!(c["offset_bins"], true);
+    assert_eq!(c["scanning_quadrupole"], true);
+    assert_eq!(c["layout"]["distinct_targets"], 120);
+    assert_eq!(c["suggested_half_width"].as_f64(), Some(1.9));
+    let head = census_of_head(bins.to_str().unwrap(), 10_000, 64);
+    assert_eq!(head.to_json(), c);
+    assert!(head.decision().offset_bins && !head.decision().convert_refuses);
+
     // 24 fixed windows 25 m/z apart that lost their offsets: refused, nothing suggested.
     let mut f = Vec::new();
     let mut index = 0usize;
@@ -1445,6 +1475,19 @@ fn the_half_width_reproduces_explicit_offsets() {
     std::fs::write(&bare, mzml(a.len(), &a)).unwrap();
     std::fs::write(&explicit, mzml(b.len(), &b)).unwrap();
     let o_bare = convert_with(&bare, &d.join("bare"), Some(1.9)).unwrap();
+    // Sweep bins of one step (msconvert's layout) read with the key are the bare file.
+    let bins = d.join("bins.mzML");
+    let e = scanning_run(3, 50, Some(0.380_704));
+    std::fs::write(&bins, mzml(e.len(), &e)).unwrap();
+    let o_bins = convert_with(&bins, &d.join("bins"), Some(1.9)).unwrap();
+    for (x, y) in [
+        (&o_bare.ms1, &o_bins.ms1),
+        (&o_bare.ms2, &o_bins.ms2),
+        (&o_bare.isolation_windows, &o_bins.isolation_windows),
+        (&o_bare.ms2_to_ms1, &o_bins.ms2_to_ms1),
+    ] {
+        assert_eq!(std::fs::read(x).unwrap(), std::fs::read(y).unwrap(), "{y}");
+    }
     let o_explicit = convert_with(&explicit, &d.join("explicit"), None).unwrap();
     let o_both = convert_with(&explicit, &d.join("both"), Some(5.0)).unwrap();
     for (x, y, z) in [
