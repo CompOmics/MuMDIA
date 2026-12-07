@@ -290,6 +290,17 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Added
 
+- **`precursors.tsv` of an experiment carries the quantification recipe's value as
+  `recipe_<run>` columns.** The default recipe's quantity is `quantity_normalised` of each
+  run's `peptide_quant_normalised.parquet`; until now it was in no report table, where
+  `quantity_<run>` is the unnormalised pattern fit and `normalised_<run>` the cross-run
+  precursor matrix. The new columns follow `normalised_<run>`, one per run, and are written
+  when the cross-run normalisation ran (`quant.normalisation`, on by default); with it off the
+  table keeps its previous columns. `mumdia report --experiment-dir` writes them from the
+  tables the manifest names and leaves them out, with a warning, when one is missing. No other
+  output changes. A reader that takes columns by position after `normalised_<run>` must
+  switch to names.
+
 - **`rt_im_train.im_class_offset`: class offsets on the calibrated 1/K0 (opt-in, default off;
   docs/08_rt_im_train.md section 7b).** The per-charge 1/K0 calibration is fitted on the
   confident seed anchors, and the window around it decides what the search can find, so a class

@@ -729,15 +729,16 @@ def main() -> int:
             c.ok(not (exp / r / "peptides.tsv").exists(),
                  f"no per-run peptides.tsv under {r}: the grouped q is experiment-wide")
         # The experiment-wide precursors.tsv: selected on the experiment-wide precursor_q,
-        # one row per precursor, n_runs on run_psm_q, the per-run quantity and the cross-run
-        # normalised precursor quantity.
+        # one row per precursor, n_runs on run_psm_q, the per-run quantity, the cross-run
+        # normalised precursor quantity and the quantification recipe's normalised quantity.
         rep_prec = exp / "precursors.tsv"
         if c.ok(rep_prec.is_file(), "run-experiment writes the experiment-wide precursors.tsv"):
             hdr = rep_prec.read_text(encoding="utf-8").splitlines()[0].split("\t")
             c.ok(hdr == ["precursor", "stripped_sequence", "charge", "precursor_mz", "protein",
                  "protein_group", "q_value", "peptide_q_value", "protein_group_q_value",
                  "score", "n_runs", "quantity_a", "quantity_b",
-                         "normalised_a", "normalised_b", "is_transferred", "transfer_q"]
+                         "normalised_a", "normalised_b", "recipe_a", "recipe_b",
+                         "is_transferred", "transfer_q"]
                  + ANNOTATION_COLUMNS,
                  "experiment precursors.tsv has the experiment-wide columns",
                  "\t".join(hdr))
