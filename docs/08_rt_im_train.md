@@ -1507,8 +1507,12 @@ only the confident targets carry an observed 1/K0 in the seed, so only they are 
 without a `peptidoform` column, a run without an ion-mobility calibration and every run
 without 1/K0 are unchanged; with the key off, the default, no output differs.
 
-Not measured through a full search yet; the key is off by default and needs entrapment and a
-second acquisition before anything is claimed for it.
+Measured on two tryptic diaPASEF sets with three NN seeds, key off against on, where it should
+do nothing: on a ProteoBench HYE run no class takes an offset and `run_windows.parquet` is
+byte-identical; over the six runs 97,100 against 96,957 precursors per run at `run_psm_q` 1%;
+on the E. coli entrapment run 17,134 against 17,068 real precursors at an entrapment FDP of
+0.50% against 0.43%. Not measured on a public non-specific search, the case it is for; the key
+is off by default and needs that, with entrapment, before anything is claimed for it.
 
 ### DeepLC multitask fine-tune (orchestrator pre-step, default off)
 

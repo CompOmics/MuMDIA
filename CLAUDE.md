@@ -456,7 +456,11 @@ fine-tuning also is not guaranteed deterministic.
 - Every TIMS key is off by default: `convert.tdf_ms1_denoise` (the native MS1 noise filter; on
   from 0.7.0 to 0.15.1), `convert.tdf_mz_valley`/`tdf_im_valley`, `predict_frag.im_predictor`,
   `search_seed.count_fragments_once`, `frag_tol_mad_k`, `extract.im_gate`,
-  `extract.gate_support_peaks`, `features.im_features`, `retrace.*`, and the cross-run quant
+  `extract.gate_support_peaks`, `extract.grid_slots` (`all`; 1/K0-matched slots for the window
+  grid, for methods that acquire one m/z range in two 1/K0 slots), `rt_im_train.im_class_offset`
+  (class offsets on the calibrated 1/K0, for singly charged K/R-terminal precursors of a
+  non-specific search; neutral on two tryptic sets, no public non-specific measurement),
+  `features.im_features`, `retrace.*`, and the cross-run quant
   selectors (`rt_im_train.anchor_x_filter = true` and `rescore.shadow_im_tolerance = 0.03`
   became defaults in 0.17.0; 3D runs keep the m/z-and-RT shadow test). Promote remaining keys
   only in their own change, with entrapment and a second acquisition (docs/35 section 14).
@@ -958,8 +962,10 @@ the pattern fit when the experiment's median share of exactly-zero flank samples
 `baseline_auto_zero_share` (0.7): on for diaPASEF (0.47), off for centroided Orbitrap and Astral
 traces (0.87-0.96) and for a 250 pg timsTOF Ultra set (1.00). One decision per experiment,
 recorded in every final quant report and in `experiment.cross_run_quant.baseline_auto` of the
-manifest. The recipe's value is `quantity_normalised` (`peptide_quant_normalised.parquet`);
-`peptide_quant.quantity`, the TSV quantity columns and MaxLFQ read the unnormalised pattern fit.
+manifest. The recipe's value is `quantity_normalised` (`peptide_quant_normalised.parquet`), and
+since 0.18.0 the `recipe_<run>` columns of an experiment's `precursors.tsv`;
+`peptide_quant.quantity`, the `quantity_<run>` TSV columns and MaxLFQ (`normalised_<run>`,
+`lfq_<run>`) read the unnormalised pattern fit.
 A single `run` has no cross-run step: profile window plus `predicted` top-N. Identifications
 are untouched (scored, competed and feature tables byte-identical on eight sets). Measured
 against the previous quantification: species-weighted |eps| ProteoBench Astral 0.340 -> 0.250

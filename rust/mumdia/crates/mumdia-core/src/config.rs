@@ -2213,7 +2213,8 @@ pub struct RtImTrainConfig {
     /// precursors can sit above the line of the other singly charged precursors by more
     /// than the window's half-width (docs/08_rt_im_train.md, "Class offsets"). Needs the
     /// seed's `peptidoform` column; without it, or without an ion-mobility calibration,
-    /// nothing changes. Opt-in, default off: no full search has measured it yet. Omitted
+    /// nothing changes. Opt-in, default off: neutral on two tryptic sets, and no public
+    /// non-specific search has measured it yet. Omitted
     /// from the canonical configuration at its default.
     #[serde(skip_serializing_if = "is_false")]
     pub im_class_offset: bool,
