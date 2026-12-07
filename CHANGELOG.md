@@ -274,6 +274,12 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- **New logo and application icon.** The desktop application's icons
+  (`desktop/src-tauri/icons/`: window, taskbar and installer) are the new mark, and the README
+  opens with the new logo (`docs/figures/mumdia_logo.png`). No engine output changes.
+
 ### Added
 
 - **`rt_im_train.im_class_offset`: class offsets on the calibrated 1/K0 (opt-in, default off;
