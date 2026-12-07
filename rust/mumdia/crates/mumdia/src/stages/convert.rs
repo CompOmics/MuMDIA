@@ -591,7 +591,8 @@ fn isolation_bounds(
     let sweep_bin = half_width
         .map(|h| h * OFFSET_BIN_MAX_STEPS / SCANNING_HALF_WIDTH_STEPS)
         .is_some_and(|bin| w.target > 0.0 && ((w.upper_bound - w.lower_bound) as f64) <= bin);
-    if !(w.lower_bound == 0.0 && w.upper_bound == 0.0) && !sweep_bin {
+    let bare = w.lower_bound == 0.0 && w.upper_bound == 0.0;
+    if !bare && !sweep_bin {
         return Isolation::Window(w.target as f64, w.lower_bound as f64, w.upper_bound as f64);
     }
     if w.target == 0.0 || matches!(w.flags, mzdata::spectrum::IsolationWindowState::NoIsolation) {
