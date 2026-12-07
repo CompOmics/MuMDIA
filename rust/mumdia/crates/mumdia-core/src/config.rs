@@ -2713,6 +2713,18 @@ pub struct ExtractConfig {
     /// window), so the elution profile drops to zero between peaks and the
     /// features-stage boundary calling is not misled by interpolated gaps.
     pub emit_window_grid: bool,
+    /// Which isolation slots make up a candidate's window grid (`emit_window_grid`) on
+    /// diaPASEF. `all` (the default) takes every slot whose m/z range covers the precursor,
+    /// so on a method that acquires one m/z range in two 1/K0 slots of different frames, a
+    /// precursor that only one slot isolates is absent at every other grid point and cannot
+    /// reach `fixed_scan_window` consecutive scans. `im_window` keeps the covering slots whose
+    /// 1/K0 range overlaps the candidate's 1/K0 window, `im_point` those that contain its
+    /// calibrated 1/K0; when none does, both keep the slots nearest to it. Inert on 3D data
+    /// and for a candidate without a 1/K0 window. See [`GridSlots`]. Benchmark-gated
+    /// (docs/35_diapasef.md): it changes extraction and therefore identifications. Omitted
+    /// from the canonical configuration at its default.
+    #[serde(skip_serializing_if = "GridSlots::is_all")]
+    pub grid_slots: GridSlots,
     /// On-disk layout of `chromatograms.parquet` (docs/15_data_dictionary.md). `2`, the
     /// default since 2026-09-27, stores the axis once per candidate per parquet row group
     /// (`rt_axis`) and each trace from its first to its last nonzero value
@@ -2924,6 +2936,30 @@ pub struct ExtractConfig {
     /// default.
     #[serde(skip_serializing_if = "ImGate::is_off")]
     pub im_gate: ImGate,
+}
+
+/// `extract.grid_slots`: which of the isolation slots that cover a precursor's m/z make up
+/// its window grid on diaPASEF.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridSlots {
+    /// Every slot whose m/z range covers the precursor, whatever its 1/K0 range.
+    #[default]
+    All,
+    /// The covering slots whose 1/K0 range overlaps the candidate's 1/K0 window
+    /// (`run_windows.im_lo`/`im_hi`), or the nearest ones when none does.
+    ImWindow,
+    /// The covering slots whose 1/K0 range contains the candidate's calibrated 1/K0
+    /// (`run_windows.im_pred_cal`), or the nearest ones when none does; `im_window` for a
+    /// candidate without a calibrated 1/K0.
+    ImPoint,
+}
+
+impl GridSlots {
+    /// Whether this is the default, which the canonical configuration omits.
+    pub fn is_all(&self) -> bool {
+        matches!(self, GridSlots::All)
+    }
 }
 
 /// `extract.im_gate`: whether fragment peaks are matched only inside a candidate's 1/K0
@@ -3159,6 +3195,7 @@ impl Default for ExtractConfig {
             // misassignment, median |dRT| 131s->9s). Resolved per run in extract.
             apex_count_window: 0, // APEX_COUNT_WINDOW_AUTO; a literal for the config reference
             emit_window_grid: true, // zero-filled window-grid chromatograms
+            grid_slots: GridSlots::All, // every m/z-covering slot on the grid
             chromatogram_schema: 2, // axis once per candidate and row group, trimmed traces
             bucket_size: 8192,
             peak_claim: PeakClaim::None,
