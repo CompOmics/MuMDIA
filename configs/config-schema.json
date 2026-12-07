@@ -2285,6 +2285,26 @@
       "source_struct": "ExtractConfig"
     },
     {
+      "path": "extract.grid_slots",
+      "name": "grid_slots",
+      "section": "extract",
+      "rust_type": "GridSlots",
+      "kind": "enum",
+      "optional": false,
+      "default": "all",
+      "default_text": "`all`",
+      "help": "Which isolation slots make up a candidate's window grid (`emit_window_grid`) on diaPASEF. `all` (the default) takes every slot whose m/z range covers the precursor, so on a method that acquires one m/z range in two 1/K0 slots of different frames, a precursor that only one slot isolates is absent at every other grid point and cannot reach `fixed_scan_window` consecutive scans. `im_window` keeps the covering slots whose 1/K0 range overlaps the candidate's 1/K0 window, `im_point` those that contain its calibrated 1/K0; when none does, both keep the slots nearest to it. Inert on 3D data and for a candidate without a 1/K0 window. See `GridSlots`. Benchmark-gated (docs/35_diapasef.md): it changes extraction and therefore identifications. Omitted from the canonical configuration at its default.",
+      "gates": [
+        "benchmark-gated"
+      ],
+      "source_struct": "ExtractConfig",
+      "choices": [
+        "all",
+        "im_window",
+        "im_point"
+      ]
+    },
+    {
       "path": "extract.chromatogram_schema",
       "name": "chromatogram_schema",
       "section": "extract",
