@@ -197,10 +197,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/anyhow@1.0.104",
+      "bom-ref": "pkg:cargo/anyhow@1.0.105",
       "name": "anyhow",
-      "version": "1.0.104",
-      "purl": "pkg:cargo/anyhow@1.0.104",
+      "version": "1.0.105",
+      "purl": "pkg:cargo/anyhow@1.0.105",
       "description": "Flexible concrete Error type built on std::error::Error",
       "licenses": [
         {
@@ -235,10 +235,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow@60.1.0",
+      "bom-ref": "pkg:cargo/arrow@60.2.0",
       "name": "arrow",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow@60.2.0",
       "description": "Rust implementation of Apache Arrow",
       "licenses": [
         {
@@ -254,10 +254,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-arith@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-arith@60.2.0",
       "name": "arrow-arith",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-arith@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-arith@60.2.0",
       "description": "Arrow arithmetic kernels",
       "licenses": [
         {
@@ -273,10 +273,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-array@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-array@60.2.0",
       "name": "arrow-array",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-array@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-array@60.2.0",
       "description": "Array abstractions for Apache Arrow",
       "licenses": [
         {
@@ -292,10 +292,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-buffer@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-buffer@60.2.0",
       "name": "arrow-buffer",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-buffer@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-buffer@60.2.0",
       "description": "Buffer abstractions for Apache Arrow",
       "licenses": [
         {
@@ -311,10 +311,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-cast@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-cast@60.2.0",
       "name": "arrow-cast",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-cast@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-cast@60.2.0",
       "description": "Cast kernel and utilities for Apache Arrow",
       "licenses": [
         {
@@ -330,10 +330,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-cmp@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-cmp@60.2.0",
       "name": "arrow-cmp",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-cmp@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-cmp@60.2.0",
       "description": "Basic comparator/ordering building blocks for Apache Arrow, shared by crates that need slot-wise comparison without pulling in the full arrow-ord kernels",
       "licenses": [
         {
@@ -349,10 +349,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-csv@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-csv@60.2.0",
       "name": "arrow-csv",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-csv@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-csv@60.2.0",
       "description": "Support for parsing CSV format to and from the Arrow format",
       "licenses": [
         {
@@ -368,10 +368,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-data@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-data@60.2.0",
       "name": "arrow-data",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-data@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-data@60.2.0",
       "description": "Array data abstractions for Apache Arrow",
       "licenses": [
         {
@@ -387,10 +387,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-ipc@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-ipc@60.2.0",
       "name": "arrow-ipc",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-ipc@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-ipc@60.2.0",
       "description": "Support for the Arrow IPC format",
       "licenses": [
         {
@@ -406,10 +406,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-json@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-json@60.2.0",
       "name": "arrow-json",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-json@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-json@60.2.0",
       "description": "Support for parsing JSON format to and from the Arrow format",
       "licenses": [
         {
@@ -425,10 +425,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-ord@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-ord@60.2.0",
       "name": "arrow-ord",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-ord@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-ord@60.2.0",
       "description": "Ordering kernels for arrow arrays",
       "licenses": [
         {
@@ -444,10 +444,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-row@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-row@60.2.0",
       "name": "arrow-row",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-row@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-row@60.2.0",
       "description": "Arrow row format",
       "licenses": [
         {
@@ -463,10 +463,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-schema@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-schema@60.2.0",
       "name": "arrow-schema",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-schema@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-schema@60.2.0",
       "description": "Defines the logical types for arrow arrays",
       "licenses": [
         {
@@ -482,10 +482,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-select@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-select@60.2.0",
       "name": "arrow-select",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-select@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-select@60.2.0",
       "description": "Selection kernels for arrow arrays",
       "licenses": [
         {
@@ -501,10 +501,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/arrow-string@60.1.0",
+      "bom-ref": "pkg:cargo/arrow-string@60.2.0",
       "name": "arrow-string",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/arrow-string@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/arrow-string@60.2.0",
       "description": "String kernels for arrow arrays",
       "licenses": [
         {
@@ -767,10 +767,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/clap@4.6.9",
+      "bom-ref": "pkg:cargo/clap@4.6.10",
       "name": "clap",
-      "version": "4.6.9",
-      "purl": "pkg:cargo/clap@4.6.9",
+      "version": "4.6.10",
+      "purl": "pkg:cargo/clap@4.6.10",
       "description": "A simple to use, efficient, and full-featured Command Line Argument Parser",
       "licenses": [
         {
@@ -786,10 +786,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/clap_builder@4.6.7",
+      "bom-ref": "pkg:cargo/clap_builder@4.6.10",
       "name": "clap_builder",
-      "version": "4.6.7",
-      "purl": "pkg:cargo/clap_builder@4.6.7",
+      "version": "4.6.10",
+      "purl": "pkg:cargo/clap_builder@4.6.10",
       "description": "A simple to use, efficient, and full-featured Command Line Argument Parser",
       "licenses": [
         {
@@ -1753,6 +1753,117 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/jiff@1.1.0",
+      "name": "jiff",
+      "version": "1.1.0",
+      "purl": "pkg:cargo/jiff@1.1.0",
+      "description": "A date-time library that encourages you to jump into the pit of success. This library is heavily inspired by the Temporal project.",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/BurntSushi/jiff"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/jiff-core@1.1.0",
+      "name": "jiff-core",
+      "version": "1.1.0",
+      "purl": "pkg:cargo/jiff-core@1.1.0",
+      "description": "Low level datetime primitives for the Jiff library.",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/BurntSushi/jiff"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/BurntSushi/jiff/tree/master/crates/jiff-core"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/jiff-static@1.1.0",
+      "name": "jiff-static",
+      "version": "1.1.0",
+      "purl": "pkg:cargo/jiff-static@1.1.0",
+      "description": "Create static TimeZone values for Jiff (useful in core-only environments).",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/BurntSushi/jiff"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/BurntSushi/jiff/tree/master/crates/jiff-static"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/jiff-tzdb@1.0.0",
+      "name": "jiff-tzdb",
+      "version": "1.0.0",
+      "purl": "pkg:cargo/jiff-tzdb@1.0.0",
+      "description": "The entire Time Zone Database embedded into your binary.",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/BurntSushi/jiff"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/BurntSushi/jiff/tree/master/crates/jiff-tzdb"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/jiff-tzdb-platform@1.0.0",
+      "name": "jiff-tzdb-platform",
+      "version": "1.0.0",
+      "purl": "pkg:cargo/jiff-tzdb-platform@1.0.0",
+      "description": "The entire Time Zone Database embedded into your binary for specific platforms.",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/BurntSushi/jiff"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/BurntSushi/jiff/tree/master/crates/jiff-tzdb-platform"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/jobserver@0.1.35",
       "name": "jobserver",
       "version": "0.1.35",
@@ -2175,10 +2286,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mzdata@0.68.0",
+      "bom-ref": "pkg:cargo/mzdata@0.69.1",
       "name": "mzdata",
-      "version": "0.68.0",
-      "purl": "pkg:cargo/mzdata@0.68.0",
+      "version": "0.69.1",
+      "purl": "pkg:cargo/mzdata@0.69.1",
       "description": "A library to read mass spectrometry data formats and a data model for mass spectra",
       "licenses": [
         {
@@ -2194,10 +2305,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mzdata-bindata@0.68.0",
+      "bom-ref": "pkg:cargo/mzdata-bindata@0.69.1",
       "name": "mzdata-bindata",
-      "version": "0.68.0",
-      "purl": "pkg:cargo/mzdata-bindata@0.68.0",
+      "version": "0.69.1",
+      "purl": "pkg:cargo/mzdata-bindata@0.69.1",
       "description": "A library to read mass spectrometry data formats and a data model for mass spectra",
       "licenses": [
         {
@@ -2213,10 +2324,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mzdata-meta@0.68.0",
+      "bom-ref": "pkg:cargo/mzdata-meta@0.69.1",
       "name": "mzdata-meta",
-      "version": "0.68.0",
-      "purl": "pkg:cargo/mzdata-meta@0.68.0",
+      "version": "0.69.1",
+      "purl": "pkg:cargo/mzdata-meta@0.69.1",
       "description": "A library to read mass spectrometry data formats and a data model for mass spectra",
       "licenses": [
         {
@@ -2232,10 +2343,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mzdata-param@0.68.0",
+      "bom-ref": "pkg:cargo/mzdata-param@0.69.1",
       "name": "mzdata-param",
-      "version": "0.68.0",
-      "purl": "pkg:cargo/mzdata-param@0.68.0",
+      "version": "0.69.1",
+      "purl": "pkg:cargo/mzdata-param@0.69.1",
       "description": "A library to read mass spectrometry data formats and a data model for mass spectra",
       "licenses": [
         {
@@ -2251,10 +2362,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mzdata-spectrum@0.68.0",
+      "bom-ref": "pkg:cargo/mzdata-spectrum@0.69.1",
       "name": "mzdata-spectrum",
-      "version": "0.68.0",
-      "purl": "pkg:cargo/mzdata-spectrum@0.68.0",
+      "version": "0.69.1",
+      "purl": "pkg:cargo/mzdata-spectrum@0.69.1",
       "description": "A library to read mass spectrometry data formats and a data model for mass spectra",
       "licenses": [
         {
@@ -2441,10 +2552,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/parquet@60.1.0",
+      "bom-ref": "pkg:cargo/parquet@60.2.0",
       "name": "parquet",
-      "version": "60.1.0",
-      "purl": "pkg:cargo/parquet@60.1.0",
+      "version": "60.2.0",
+      "purl": "pkg:cargo/parquet@60.2.0",
       "description": "Apache Parquet implementation in Rust",
       "licenses": [
         {
@@ -2569,6 +2680,44 @@
         {
           "type": "vcs",
           "url": "https://github.com/rust-lang/pkg-config-rs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/portable-atomic@1.15.0",
+      "name": "portable-atomic",
+      "version": "1.15.0",
+      "purl": "pkg:cargo/portable-atomic@1.15.0",
+      "description": "Portable atomic types including support for 128-bit atomics, atomic float, etc.",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/taiki-e/portable-atomic"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/portable-atomic-util@0.2.8",
+      "name": "portable-atomic-util",
+      "version": "0.2.8",
+      "purl": "pkg:cargo/portable-atomic-util@0.2.8",
+      "description": "Synchronization primitives built with portable-atomic.",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/taiki-e/portable-atomic-util"
         }
       ]
     },
@@ -4159,10 +4308,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/zstd@0.14.3",
+      "bom-ref": "pkg:cargo/zstd@0.14.5",
       "name": "zstd",
-      "version": "0.14.3",
-      "purl": "pkg:cargo/zstd@0.14.3",
+      "version": "0.14.5",
+      "purl": "pkg:cargo/zstd@0.14.5",
       "description": "Binding for the zstd compression library.",
       "licenses": [
         {
@@ -4178,10 +4327,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/zstd-safe@8.2.0",
+      "bom-ref": "pkg:cargo/zstd-safe@8.4.0",
       "name": "zstd-safe",
-      "version": "8.2.0",
-      "purl": "pkg:cargo/zstd-safe@8.2.0",
+      "version": "8.4.0",
+      "purl": "pkg:cargo/zstd-safe@8.4.0",
       "description": "Safe low-level bindings for the zstd compression library.",
       "licenses": [
         {
@@ -4197,14 +4346,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/zstd-sys@2.1.2+zstd.1.5.7",
+      "bom-ref": "pkg:cargo/zstd-sys@2.2.0+zstd.1.6.0",
       "name": "zstd-sys",
-      "version": "2.1.2+zstd.1.5.7",
-      "purl": "pkg:cargo/zstd-sys@2.1.2+zstd.1.5.7",
+      "version": "2.2.0+zstd.1.6.0",
+      "purl": "pkg:cargo/zstd-sys@2.2.0+zstd.1.6.0",
       "description": "Low-level bindings for the zstd compression library.",
       "licenses": [
         {
-          "expression": "BSD-3-Clause"
+          "expression": "BSD-3-Clause AND BSD-2-Clause"
         }
       ],
       "externalReferences": [
@@ -4280,7 +4429,7 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/anyhow@1.0.104",
+      "ref": "pkg:cargo/anyhow@1.0.105",
       "dependsOn": []
     },
     {
@@ -4288,23 +4437,23 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/arrow-arith@60.1.0",
+      "ref": "pkg:cargo/arrow-arith@60.2.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-data@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-data@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/num-traits@0.2.19"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-array@60.1.0",
+      "ref": "pkg:cargo/arrow-array@60.2.0",
       "dependsOn": [
         "pkg:cargo/ahash@0.8.12",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-data@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-data@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/half@2.7.1",
         "pkg:cargo/hashbrown@0.17.1",
@@ -4314,7 +4463,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-buffer@60.1.0",
+      "ref": "pkg:cargo/arrow-buffer@60.2.0",
       "dependsOn": [
         "pkg:cargo/bytes@1.12.1",
         "pkg:cargo/half@2.7.1",
@@ -4323,14 +4472,14 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-cast@60.1.0",
+      "ref": "pkg:cargo/arrow-cast@60.2.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-data@60.1.0",
-        "pkg:cargo/arrow-ord@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
-        "pkg:cargo/arrow-select@60.1.0",
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-data@60.2.0",
+        "pkg:cargo/arrow-ord@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-select@60.2.0",
         "pkg:cargo/atoi@3.1.1",
         "pkg:cargo/base64@0.23.1",
         "pkg:cargo/chrono@0.4.45",
@@ -4342,19 +4491,19 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-cmp@60.1.0",
+      "ref": "pkg:cargo/arrow-cmp@60.2.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0"
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-csv@60.1.0",
+      "ref": "pkg:cargo/arrow-csv@60.2.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-cast@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-cast@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/csv-core@0.1.13",
         "pkg:cargo/csv@1.4.0",
@@ -4362,35 +4511,35 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-data@60.1.0",
+      "ref": "pkg:cargo/arrow-data@60.2.0",
       "dependsOn": [
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
         "pkg:cargo/half@2.7.1",
         "pkg:cargo/num-integer@0.1.46",
         "pkg:cargo/num-traits@0.2.19"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-ipc@60.1.0",
+      "ref": "pkg:cargo/arrow-ipc@60.2.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-data@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
-        "pkg:cargo/arrow-select@60.1.0",
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-data@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-select@60.2.0",
         "pkg:cargo/flatbuffers@25.12.19"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-json@60.1.0",
+      "ref": "pkg:cargo/arrow-json@60.2.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-cast@60.1.0",
-        "pkg:cargo/arrow-ord@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
-        "pkg:cargo/arrow-select@60.1.0",
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-cast@60.2.0",
+        "pkg:cargo/arrow-ord@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-select@60.2.0",
         "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/half@2.7.1",
         "pkg:cargo/indexmap@2.14.0",
@@ -4405,50 +4554,50 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-ord@60.1.0",
+      "ref": "pkg:cargo/arrow-ord@60.2.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-cmp@60.1.0",
-        "pkg:cargo/arrow-data@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
-        "pkg:cargo/arrow-select@60.1.0"
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-cmp@60.2.0",
+        "pkg:cargo/arrow-data@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-select@60.2.0"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-row@60.1.0",
+      "ref": "pkg:cargo/arrow-row@60.2.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-data@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-data@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
         "pkg:cargo/half@2.7.1"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-schema@60.1.0",
+      "ref": "pkg:cargo/arrow-schema@60.2.0",
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/arrow-select@60.1.0",
+      "ref": "pkg:cargo/arrow-select@60.2.0",
       "dependsOn": [
         "pkg:cargo/ahash@0.8.12",
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-cmp@60.1.0",
-        "pkg:cargo/arrow-data@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-cmp@60.2.0",
+        "pkg:cargo/arrow-data@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
         "pkg:cargo/num-traits@0.2.19"
       ]
     },
     {
-      "ref": "pkg:cargo/arrow-string@60.1.0",
+      "ref": "pkg:cargo/arrow-string@60.2.0",
       "dependsOn": [
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-data@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
-        "pkg:cargo/arrow-select@60.1.0",
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-data@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-select@60.2.0",
         "pkg:cargo/memchr@2.8.2",
         "pkg:cargo/num-traits@0.2.19",
         "pkg:cargo/regex-syntax@0.8.11",
@@ -4456,21 +4605,21 @@
       ]
     },
     {
-      "ref": "pkg:cargo/arrow@60.1.0",
+      "ref": "pkg:cargo/arrow@60.2.0",
       "dependsOn": [
-        "pkg:cargo/arrow-arith@60.1.0",
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-cast@60.1.0",
-        "pkg:cargo/arrow-csv@60.1.0",
-        "pkg:cargo/arrow-data@60.1.0",
-        "pkg:cargo/arrow-ipc@60.1.0",
-        "pkg:cargo/arrow-json@60.1.0",
-        "pkg:cargo/arrow-ord@60.1.0",
-        "pkg:cargo/arrow-row@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
-        "pkg:cargo/arrow-select@60.1.0",
-        "pkg:cargo/arrow-string@60.1.0"
+        "pkg:cargo/arrow-arith@60.2.0",
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-cast@60.2.0",
+        "pkg:cargo/arrow-csv@60.2.0",
+        "pkg:cargo/arrow-data@60.2.0",
+        "pkg:cargo/arrow-ipc@60.2.0",
+        "pkg:cargo/arrow-json@60.2.0",
+        "pkg:cargo/arrow-ord@60.2.0",
+        "pkg:cargo/arrow-row@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-select@60.2.0",
+        "pkg:cargo/arrow-string@60.2.0"
       ]
     },
     {
@@ -4543,21 +4692,19 @@
       "ref": "pkg:cargo/chrono@0.4.45",
       "dependsOn": [
         "pkg:cargo/iana-time-zone@0.1.65",
-        "pkg:cargo/js-sys@0.3.103",
         "pkg:cargo/num-traits@0.2.19",
-        "pkg:cargo/wasm-bindgen@0.2.126",
         "pkg:cargo/windows-link@0.2.1"
       ]
     },
     {
-      "ref": "pkg:cargo/clap@4.6.9",
+      "ref": "pkg:cargo/clap@4.6.10",
       "dependsOn": [
-        "pkg:cargo/clap_builder@4.6.7",
+        "pkg:cargo/clap_builder@4.6.10",
         "pkg:cargo/clap_derive@4.6.9"
       ]
     },
     {
-      "ref": "pkg:cargo/clap_builder@4.6.7",
+      "ref": "pkg:cargo/clap_builder@4.6.10",
       "dependsOn": [
         "pkg:cargo/anstream@1.0.0",
         "pkg:cargo/anstyle@1.0.14",
@@ -4851,6 +4998,44 @@
       "dependsOn": []
     },
     {
+      "ref": "pkg:cargo/jiff-core@1.1.0",
+      "dependsOn": [
+        "pkg:cargo/log@0.4.33"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/jiff-static@1.1.0",
+      "dependsOn": [
+        "pkg:cargo/jiff-core@1.1.0",
+        "pkg:cargo/proc-macro2@1.0.107",
+        "pkg:cargo/quote@1.0.47",
+        "pkg:cargo/syn@3.0.10"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/jiff-tzdb-platform@1.0.0",
+      "dependsOn": [
+        "pkg:cargo/jiff-tzdb@1.0.0"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/jiff-tzdb@1.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:cargo/jiff@1.1.0",
+      "dependsOn": [
+        "pkg:cargo/jiff-core@1.1.0",
+        "pkg:cargo/jiff-static@1.1.0",
+        "pkg:cargo/jiff-tzdb-platform@1.0.0",
+        "pkg:cargo/log@0.4.33",
+        "pkg:cargo/portable-atomic-util@0.2.8",
+        "pkg:cargo/portable-atomic@1.15.0",
+        "pkg:cargo/serde_core@1.0.229",
+        "pkg:cargo/windows-link@0.2.1"
+      ]
+    },
+    {
       "ref": "pkg:cargo/jobserver@0.1.35",
       "dependsOn": [
         "pkg:cargo/getrandom@0.4.3",
@@ -4983,11 +5168,11 @@
     {
       "ref": "pkg:cargo/mumdia-io@0.17.0",
       "dependsOn": [
-        "pkg:cargo/anyhow@1.0.104",
-        "pkg:cargo/arrow@60.1.0",
+        "pkg:cargo/anyhow@1.0.105",
+        "pkg:cargo/arrow@60.2.0",
         "pkg:cargo/blake3@1.8.7",
         "pkg:cargo/mumdia-core@0.17.0",
-        "pkg:cargo/parquet@60.1.0",
+        "pkg:cargo/parquet@60.2.0",
         "pkg:cargo/rayon@1.12.0",
         "pkg:cargo/serde@1.0.229",
         "pkg:cargo/serde_json@1.0.154",
@@ -4998,16 +5183,16 @@
     {
       "ref": "pkg:cargo/mumdia@0.17.0",
       "dependsOn": [
-        "pkg:cargo/anyhow@1.0.104",
-        "pkg:cargo/arrow@60.1.0",
+        "pkg:cargo/anyhow@1.0.105",
+        "pkg:cargo/arrow@60.2.0",
         "pkg:cargo/blake3@1.8.7",
-        "pkg:cargo/clap@4.6.9",
+        "pkg:cargo/clap@4.6.10",
         "pkg:cargo/mimalloc@0.1.52",
         "pkg:cargo/mumdia-core@0.17.0",
         "pkg:cargo/mumdia-io@0.17.0",
-        "pkg:cargo/mzdata-bindata@0.68.0",
-        "pkg:cargo/mzdata@0.68.0",
-        "pkg:cargo/parquet@60.1.0",
+        "pkg:cargo/mzdata-bindata@0.69.1",
+        "pkg:cargo/mzdata@0.69.1",
+        "pkg:cargo/parquet@60.2.0",
         "pkg:cargo/rayon@1.12.0",
         "pkg:cargo/rusqlite@0.41.1",
         "pkg:cargo/serde@1.0.229",
@@ -5019,69 +5204,69 @@
       ]
     },
     {
-      "ref": "pkg:cargo/mzdata-bindata@0.68.0",
+      "ref": "pkg:cargo/mzdata-bindata@0.69.1",
       "dependsOn": [
         "pkg:cargo/base64-simd@0.8.0",
         "pkg:cargo/bytemuck@1.25.0",
         "pkg:cargo/flate2@1.1.9",
         "pkg:cargo/identity-hash@0.1.0",
         "pkg:cargo/log@0.4.33",
-        "pkg:cargo/mzdata-param@0.68.0",
+        "pkg:cargo/mzdata-param@0.69.1",
         "pkg:cargo/mzpeaks@1.0.9",
         "pkg:cargo/num-traits@0.2.19",
         "pkg:cargo/thiserror@2.0.21"
       ]
     },
     {
-      "ref": "pkg:cargo/mzdata-meta@0.68.0",
+      "ref": "pkg:cargo/mzdata-meta@0.69.1",
       "dependsOn": [
         "pkg:cargo/bitflags@2.13.0",
-        "pkg:cargo/chrono@0.4.45",
+        "pkg:cargo/jiff@1.1.0",
         "pkg:cargo/log@0.4.33",
-        "pkg:cargo/mzdata-bindata@0.68.0",
-        "pkg:cargo/mzdata-param@0.68.0",
+        "pkg:cargo/mzdata-bindata@0.69.1",
+        "pkg:cargo/mzdata-param@0.69.1",
         "pkg:cargo/num-traits@0.2.19",
         "pkg:cargo/regex@1.12.4",
         "pkg:cargo/thiserror@2.0.21"
       ]
     },
     {
-      "ref": "pkg:cargo/mzdata-param@0.68.0",
+      "ref": "pkg:cargo/mzdata-param@0.69.1",
       "dependsOn": [
         "pkg:cargo/log@0.4.33",
         "pkg:cargo/thiserror@2.0.21"
       ]
     },
     {
-      "ref": "pkg:cargo/mzdata-spectrum@0.68.0",
+      "ref": "pkg:cargo/mzdata-spectrum@0.69.1",
       "dependsOn": [
         "pkg:cargo/identity-hash@0.1.0",
         "pkg:cargo/log@0.4.33",
-        "pkg:cargo/mzdata-bindata@0.68.0",
-        "pkg:cargo/mzdata-meta@0.68.0",
-        "pkg:cargo/mzdata-param@0.68.0",
+        "pkg:cargo/mzdata-bindata@0.69.1",
+        "pkg:cargo/mzdata-meta@0.69.1",
+        "pkg:cargo/mzdata-param@0.69.1",
         "pkg:cargo/mzpeaks@1.0.9",
         "pkg:cargo/num-traits@0.2.19",
         "pkg:cargo/thiserror@2.0.21"
       ]
     },
     {
-      "ref": "pkg:cargo/mzdata@0.68.0",
+      "ref": "pkg:cargo/mzdata@0.69.1",
       "dependsOn": [
         "pkg:cargo/base64-simd@0.8.0",
         "pkg:cargo/bitflags@2.13.0",
         "pkg:cargo/bytemuck@1.25.0",
-        "pkg:cargo/chrono@0.4.45",
         "pkg:cargo/encoding_rs@0.8.35",
         "pkg:cargo/flate2@1.1.9",
         "pkg:cargo/hex@0.4.3",
         "pkg:cargo/identity-hash@0.1.0",
         "pkg:cargo/indexmap@2.14.0",
+        "pkg:cargo/jiff@1.1.0",
         "pkg:cargo/log@0.4.33",
-        "pkg:cargo/mzdata-bindata@0.68.0",
-        "pkg:cargo/mzdata-meta@0.68.0",
-        "pkg:cargo/mzdata-param@0.68.0",
-        "pkg:cargo/mzdata-spectrum@0.68.0",
+        "pkg:cargo/mzdata-bindata@0.69.1",
+        "pkg:cargo/mzdata-meta@0.69.1",
+        "pkg:cargo/mzdata-param@0.69.1",
+        "pkg:cargo/mzdata-spectrum@0.69.1",
         "pkg:cargo/mzpeaks@1.0.9",
         "pkg:cargo/num-traits@0.2.19",
         "pkg:cargo/phf@0.14.0",
@@ -5142,15 +5327,15 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/parquet@60.1.0",
+      "ref": "pkg:cargo/parquet@60.2.0",
       "dependsOn": [
         "pkg:cargo/ahash@0.8.12",
-        "pkg:cargo/arrow-array@60.1.0",
-        "pkg:cargo/arrow-buffer@60.1.0",
-        "pkg:cargo/arrow-data@60.1.0",
-        "pkg:cargo/arrow-ipc@60.1.0",
-        "pkg:cargo/arrow-schema@60.1.0",
-        "pkg:cargo/arrow-select@60.1.0",
+        "pkg:cargo/arrow-array@60.2.0",
+        "pkg:cargo/arrow-buffer@60.2.0",
+        "pkg:cargo/arrow-data@60.2.0",
+        "pkg:cargo/arrow-ipc@60.2.0",
+        "pkg:cargo/arrow-schema@60.2.0",
+        "pkg:cargo/arrow-select@60.2.0",
         "pkg:cargo/base64@0.23.1",
         "pkg:cargo/bytes@1.12.1",
         "pkg:cargo/chrono@0.4.45",
@@ -5162,7 +5347,7 @@
         "pkg:cargo/seq-macro@0.3.6",
         "pkg:cargo/snap@1.1.1",
         "pkg:cargo/twox-hash@2.1.2",
-        "pkg:cargo/zstd@0.14.3"
+        "pkg:cargo/zstd@0.14.5"
       ]
     },
     {
@@ -5202,6 +5387,16 @@
     },
     {
       "ref": "pkg:cargo/pkg-config@0.3.34",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:cargo/portable-atomic-util@0.2.8",
+      "dependsOn": [
+        "pkg:cargo/portable-atomic@1.15.0"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/portable-atomic@1.15.0",
       "dependsOn": []
     },
     {
@@ -5442,7 +5637,7 @@
         "pkg:cargo/rayon@1.12.0",
         "pkg:cargo/rusqlite@0.41.1",
         "pkg:cargo/thiserror@1.0.69",
-        "pkg:cargo/zstd@0.14.3"
+        "pkg:cargo/zstd@0.14.5"
       ]
     },
     {
@@ -5655,22 +5850,22 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/zstd-safe@8.2.0",
+      "ref": "pkg:cargo/zstd-safe@8.4.0",
       "dependsOn": [
-        "pkg:cargo/zstd-sys@2.1.2+zstd.1.5.7"
+        "pkg:cargo/zstd-sys@2.2.0+zstd.1.6.0"
       ]
     },
     {
-      "ref": "pkg:cargo/zstd-sys@2.1.2+zstd.1.5.7",
+      "ref": "pkg:cargo/zstd-sys@2.2.0+zstd.1.6.0",
       "dependsOn": [
         "pkg:cargo/cc@1.2.65",
         "pkg:cargo/pkg-config@0.3.34"
       ]
     },
     {
-      "ref": "pkg:cargo/zstd@0.14.3",
+      "ref": "pkg:cargo/zstd@0.14.5",
       "dependsOn": [
-        "pkg:cargo/zstd-safe@8.2.0"
+        "pkg:cargo/zstd-safe@8.4.0"
       ]
     }
   ]
