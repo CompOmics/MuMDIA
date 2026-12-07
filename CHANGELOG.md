@@ -279,8 +279,30 @@ than a number. Both are recorded in every run's `manifest.json`.
 - **New logo and application icon.** The desktop application's icons
   (`desktop/src-tauri/icons/`: window, taskbar and installer) are the new mark, and the README
   opens with the new logo (`docs/figures/mumdia_logo.png`). No engine output changes.
+- **`rt_im_train.im_class_offset` is on by default.** On spectra with 1/K0 the calibrated 1/K0 of
+  a precursor class the per-charge line does not rest on takes the offset that class shows in
+  the seed (docs/08_rt_im_train.md section 7b). A class with `im_min_anchors_per_charge` anchors
+  or more keeps the line, so a tryptic search, whose anchors are in the classes that carry it,
+  is left as it was: on a ProteoBench HYE run no class takes an offset and
+  `run_windows.parquet` is byte-identical, and with three seeds the six runs give 97,100
+  against 96,957 precursors per run at `run_psm_q` 1% and the E. coli entrapment run 17,134
+  against 17,068 real precursors at an entrapment FDP of 0.50% against 0.43%. The key is
+  omitted from the canonical configuration at its new default, and a search without 1/K0 is
+  unchanged. `rt_im_train.im_class_offset = false` restores the per-charge line alone. Not
+  measured on a public non-specific search with entrapment, the case the key is for.
 
 ### Added
+
+- **`precursors.tsv` of an experiment carries the quantification recipe's value as
+  `recipe_<run>` columns.** The default recipe's quantity is `quantity_normalised` of each
+  run's `peptide_quant_normalised.parquet`; until now it was in no report table, where
+  `quantity_<run>` is the unnormalised pattern fit and `normalised_<run>` the cross-run
+  precursor matrix. The new columns follow `normalised_<run>`, one per run, and are written
+  when the cross-run normalisation ran (`quant.normalisation`, on by default); with it off the
+  table keeps its previous columns. `mumdia report --experiment-dir` writes them from the
+  tables the manifest names and leaves them out, with a warning, when one is missing. No other
+  output changes. A reader that takes columns by position after `normalised_<run>` must
+  switch to names.
 
 - **`rt_im_train.im_class_offset`: class offsets on the calibrated 1/K0 (opt-in, default off;
   docs/08_rt_im_train.md section 7b).** The per-charge 1/K0 calibration is fitted on the

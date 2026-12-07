@@ -3170,6 +3170,23 @@ fn real_main() -> Result<()> {
                 let heres = |v: Vec<String>| v.iter().map(|p| here(p)).collect::<Vec<_>>();
                 let runs = strs("runs")?;
                 let peptide_quants = heres(strs("peptide_quants")?);
+                // The cross-run normalisation's tables, when it ran and they are still there
+                // (a pruned output directory keeps the report inputs but may lack these).
+                let normalised: Vec<String> = e
+                    .get("cross_run_normalisation")
+                    .and_then(|n| n.get("peptide_quants_normalised"))
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).map(here).collect())
+                    .unwrap_or_default();
+                let normalised = if normalised.iter().all(|f| std::path::Path::new(f).is_file()) {
+                    normalised
+                } else {
+                    tracing::warn!(
+                        "report: a peptide_quant_normalised table the manifest names is missing; \
+                         precursors.tsv is written without the recipe_<run> columns"
+                    );
+                    Vec::new()
+                };
                 let scored = here(
                     e.get("scored_for_quant")
                         .and_then(|v| v.as_str())
@@ -3233,6 +3250,7 @@ fn real_main() -> Result<()> {
                         peptide_quants: &peptide_quants,
                         protein_lfq: lfq.as_deref(),
                         precursor_lfq: prec_lfq.as_deref(),
+                        peptide_quants_normalised: &normalised,
                         out_peptides: &pep,
                         out_proteins: &prot,
                         out_precursors: Some(&prec),

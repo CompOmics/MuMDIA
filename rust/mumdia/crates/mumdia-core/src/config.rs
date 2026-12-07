@@ -2213,9 +2213,11 @@ pub struct RtImTrainConfig {
     /// precursors can sit above the line of the other singly charged precursors by more
     /// than the window's half-width (docs/08_rt_im_train.md, "Class offsets"). Needs the
     /// seed's `peptidoform` column; without it, or without an ion-mobility calibration,
-    /// nothing changes. Opt-in, default off: no full search has measured it yet. Omitted
-    /// from the canonical configuration at its default.
-    #[serde(skip_serializing_if = "is_false")]
+    /// nothing changes. Default true (since 0.18.0): a tryptic search has its anchors in the
+    /// classes that carry it, so no class takes an offset there (neutral on two tryptic sets);
+    /// no public non-specific search has measured it yet. Set false for the per-charge line
+    /// alone. Omitted from the canonical configuration at its default.
+    #[serde(skip_serializing_if = "is_true")]
     pub im_class_offset: bool,
     /// Worker processes for the whole-library DeepLC prediction: the multi-head
     /// calibration, the base-model re-prediction under `library_irt`, and the prediction
@@ -2475,7 +2477,7 @@ impl Default for RtImTrainConfig {
             im_window_min: 0.005,
             im_window_sizing: ImWindowSizing::SeedDecoyCorrected,
             im_window_sizing_q: 0.1,
-            im_class_offset: false,
+            im_class_offset: true,
             deeplc_predict_shards: 0,
             deeplc_projection_cache: Some("auto".to_string()),
             q1_calibrate: ZtSwitch::Auto,

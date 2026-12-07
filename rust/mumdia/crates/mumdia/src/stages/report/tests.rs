@@ -549,6 +549,7 @@ fn experiment_report_selects_experiment_wide_and_writes_one_column_per_run() {
                 peptide_quants: &quants,
                 protein_lfq: Some(&lfq),
                 precursor_lfq: None,
+                peptide_quants_normalised: &[],
                 out_peptides: &peptides,
                 out_proteins: &proteins,
                 out_precursors: None,
@@ -703,6 +704,7 @@ fn experiment_report_writes_first_pass_columns_only_from_flagged_tables() {
                 peptide_quants: tables,
                 protein_lfq: None,
                 precursor_lfq: None,
+                peptide_quants_normalised: &[],
                 out_peptides: &peptides,
                 out_proteins: &proteins,
                 out_precursors: None,
@@ -1899,6 +1901,7 @@ fn the_two_pass_reports_write_the_one_pass_bytes() {
                     peptide_quants: &quants,
                     protein_lfq: Some(&lfq),
                     precursor_lfq: None,
+                    peptide_quants_normalised: &[],
                     out_peptides: &f("pe.tsv"),
                     out_proteins: &f("ge.tsv"),
                     out_precursors: Some(&f("ce.tsv")),
@@ -1914,6 +1917,7 @@ fn the_two_pass_reports_write_the_one_pass_bytes() {
                 peptide_quants: &quants,
                 protein_lfq: Some(&lfq),
                 precursor_lfq: None,
+                peptide_quants_normalised: &[],
                 out_peptides: &f("pe_old.tsv"),
                 out_proteins: &f("ge_old.tsv"),
                 out_precursors: None,
@@ -2004,6 +2008,7 @@ fn the_two_pass_reports_write_the_one_pass_bytes() {
             peptide_quants: &[],
             protein_lfq: None,
             precursor_lfq: None,
+            peptide_quants_normalised: &[],
             out_peptides: &tmp("x1.tsv"),
             out_proteins: &tmp("x2.tsv"),
             out_precursors: None,
@@ -2020,6 +2025,7 @@ fn the_two_pass_reports_write_the_one_pass_bytes() {
         peptide_quants: &[],
         protein_lfq: None,
         precursor_lfq: None,
+        peptide_quants_normalised: &[],
         out_peptides: &tmp("x3.tsv"),
         out_proteins: &tmp("x4.tsv"),
         out_precursors: None,
@@ -2242,6 +2248,7 @@ fn experiment_precursors_have_one_row_per_precursor_and_normalised_columns() {
                 peptide_quants: &[],
                 protein_lfq: None,
                 precursor_lfq: with_lfq.then_some(lfq.as_str()),
+                peptide_quants_normalised: &[],
                 out_peptides: &f("peptides.tsv"),
                 out_proteins: &f("proteins.tsv"),
                 out_precursors: Some(&f(dst)),
@@ -2276,6 +2283,81 @@ fn experiment_precursors_have_one_row_per_precursor_and_normalised_columns() {
         assert_eq!(rows[1][10], "1");
         assert_eq!(rows[3][10], "0");
     }
+}
+
+#[test]
+fn experiment_precursors_carry_the_recipe_quantity_of_the_normalised_tables() {
+    let scored = precursor_fixture(true);
+    let table = |name: &str, pf: Vec<&str>, z: Vec<i32>, q: Vec<Option<f64>>| {
+        let path = tmp(name);
+        write_table(
+            &path,
+            vec![
+                Col::Str(
+                    "peptidoform".into(),
+                    pf.into_iter().map(String::from).collect(),
+                ),
+                Col::I32("charge".into(), z),
+                Col::OptF64("quantity_normalised".into(), q),
+            ],
+        )
+        .unwrap();
+        path
+    };
+    // Run a: PEPTIDEK/2 twice (the larger value is kept). Run b: a null quantity.
+    let tables = [
+        table(
+            "recipe_a.parquet",
+            vec!["PEPTIDEK", "PEPTIDEK"],
+            vec![2, 2],
+            vec![Some(90.0), Some(95.5)],
+        ),
+        table(
+            "recipe_b.parquet",
+            vec!["PEPTIDEK", "SECONDK"],
+            vec![2, 2],
+            vec![None, Some(40.0)],
+        ),
+    ];
+    let out = tmp("prec_recipe");
+    std::fs::create_dir_all(&out).unwrap();
+    let f = |n: &str| format!("{out}/{n}");
+    let names = vec!["a".to_string(), "b".to_string()];
+    let report = |normalised: &[String], dst: &str| {
+        run_experiment(
+            ExperimentReportParams {
+                scored: &scored,
+                run_names: &names,
+                peptide_quants: &[],
+                protein_lfq: None,
+                precursor_lfq: None,
+                peptide_quants_normalised: normalised,
+                out_peptides: &f("peptides.tsv"),
+                out_proteins: &f("proteins.tsv"),
+                out_precursors: Some(&f(dst)),
+                q_threshold: 0.01,
+                protein_annotations: None,
+            },
+            None,
+        )
+    };
+    report(&tables, "p_recipe.tsv").unwrap();
+    let (header, rows) = rows_of(&f("p_recipe.tsv"));
+    assert!(
+        header.contains("\tn_runs\trecipe_a\trecipe_b\tis_transferred\t"),
+        "{header}"
+    );
+    let row = |pf: &str| rows.iter().find(|r| r[0] == pf && r[2] == "2").unwrap();
+    assert_eq!(&row("PEPTIDEK")[11..13], ["95.5", ""]);
+    assert_eq!(&row("SECONDK")[11..13], ["", "40.0"]);
+
+    // Without the tables the report is the one written before the columns existed.
+    report(&[], "p_plain.tsv").unwrap();
+    let (plain, _) = rows_of(&f("p_plain.tsv"));
+    assert!(!plain.contains("recipe_"), "{plain}");
+    // One table for two runs is refused rather than misaligned.
+    let err = report(&tables[..1], "p_bad.tsv").unwrap_err();
+    assert!(format!("{err:#}").contains("1 normalised quant tables for 2 runs"));
 }
 
 #[test]
@@ -2478,6 +2560,7 @@ fn protein_annotations_fill_the_three_columns_and_change_nothing_else() {
                 peptide_quants: &[],
                 protein_lfq: None,
                 precursor_lfq: None,
+                peptide_quants_normalised: &[],
                 out_peptides: &format!("{d}/peptides.tsv"),
                 out_proteins: &format!("{d}/proteins.tsv"),
                 out_precursors: Some(&format!("{d}/precursors.tsv")),

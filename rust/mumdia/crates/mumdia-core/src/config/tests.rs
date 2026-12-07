@@ -2368,7 +2368,7 @@ fn seed_and_im_calibration_keys_leave_the_default_config_hash_alone() {
     let explicit = Config::from_json(
         r#"{"search_seed":{"count_fragments_once":false},
                 "rt_im_train":{"im_min_anchors_per_charge":50,"p_im":0.95,
-                "im_window_multiplier":1.3,"im_window_min":0.005,"im_class_offset":false}}"#,
+                "im_window_multiplier":1.3,"im_window_min":0.005,"im_class_offset":true}}"#,
     )
     .unwrap();
     // The config hash is the hash of exactly this string.
@@ -2388,8 +2388,8 @@ fn seed_and_im_calibration_keys_leave_the_default_config_hash_alone() {
             r#""im_window_multiplier":1.5"#,
         ),
         (
-            r#"{"rt_im_train":{"im_class_offset":true}}"#,
-            r#""im_class_offset":true"#,
+            r#"{"rt_im_train":{"im_class_offset":false}}"#,
+            r#""im_class_offset":false"#,
         ),
         (
             r#"{"rt_im_train":{"im_window_min":0.01}}"#,
