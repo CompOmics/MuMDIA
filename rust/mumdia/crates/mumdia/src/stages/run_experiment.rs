@@ -3141,6 +3141,10 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             peptide_quants: &peptide_quants,
             protein_lfq: Some(&lfq),
             precursor_lfq: prec_lfq.as_deref(),
+            peptide_quants_normalised: normalised
+                .as_ref()
+                .map(|(tables, _, _)| tables.as_slice())
+                .unwrap_or(&[]),
             out_peptides: &pep_tsv,
             out_proteins: &prot_tsv,
             out_precursors: Some(&prec_tsv),
