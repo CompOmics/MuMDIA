@@ -21,7 +21,7 @@ authors:
   - name: CompOmics
     address: VIB-UGent Center for Medical Biotechnology, Ghent University
     website: "https://www.compomics.com"
-version: 0.18.0
+version: 0.18.1
 date-released: "2026-12-07"
 license: Apache-2.0
 repository-code: "https://github.com/CompOmics/MuMDIA"
