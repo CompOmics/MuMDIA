@@ -466,9 +466,26 @@ piped stdout holds it back), and opens only such a loopback address. One viewer 
 folder: opening the same folder again shows the running one. A viewer that exits before
 it serves is reported with its own last lines, which name the actual problem. Viewers
 have no window of their own, so all of them are stopped when the application closes,
-and removing the environment is refused while one runs. For the search just finished,
-the FASTA chosen on the Search screen is passed with `--fasta`, so a library DIA-NN
-built from it still gets sequence coverage.
+and removing the environment is refused while one runs.
+
+The viewer's sequence coverage needs protein sequences, which the results do not hold. It
+finds the FASTA of a search made from one, because the engine records that input; a search
+on a library records none, so the viewer has to be given it with `--fasta`. The application
+keeps one FASTA per results folder for that (`folderFasta` in `app.js`, in the browser
+storage beside the remembered folders) and passes it on every "Open in visDIA" of the
+folder, from the Results screen and from History:
+
+- a search started in FASTA mode remembers its FASTA, so a library predicted from it before
+  the search still gets its sequences when the result is opened later;
+- "Choose FASTA…" on a History card sets it for a search on a library the user brought, and
+  the card then names the file;
+- a search on a brought library forgets what an earlier search in the same folder had, and
+  removing a folder from History forgets its FASTA.
+
+Without one for the folder, the Results screen passes the FASTA chosen on the Search screen,
+as before. The viewer reads its sequences once, at start, so `viewer::open` stops a viewer
+that runs without the FASTA asked for and starts it again with it; an open that asks for
+none shows the running viewer as it is (`viewer::serves`).
 
 Every search started here sets `quant.fragment_detail` (`viewerOverrides` in `app.js`,
 merged through `derive_config` like the Search screen's fields), so each run also writes

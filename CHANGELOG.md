@@ -274,6 +274,22 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Desktop: visDIA shows sequence coverage for a library search opened from History (#417).** The
+  viewer takes protein sequences from the FASTA a run recorded or from `--fasta`. A search on
+  a spectral library records none, and "Open in visDIA" on a History entry passed none, so
+  such a result showed coverage only from the Results screen, right after a search started in
+  FASTA mode. The application now keeps one FASTA per results folder and passes it on every
+  "Open in visDIA" of that folder: the FASTA of a search started in FASTA mode (also when a
+  library was predicted from it before the search), or the one chosen with the new
+  "Choose FASTA…" button on a History card, for a library the user brought. A viewer already
+  running without that FASTA is started again with it. The choice lives in the application's
+  own storage, not in the results folder, so it does not travel with a copied folder. No
+  engine output changes. Checked with the frontend tests and with the real viewer through
+  `viewer::open` on the results of a library search (restarted with a FASTA, which the
+  viewer then read); the History button was not clicked in the built application.
+
 ## [0.17.0] - 2026-12-06
 
 ### Added
