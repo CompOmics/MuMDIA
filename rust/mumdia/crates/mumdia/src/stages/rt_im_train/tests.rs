@@ -2053,3 +2053,39 @@ fn the_anchor_x_filter_fits_the_clean_anchors_and_records_the_count() {
     assert_eq!(fit.n_rt_outliers_removed, 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn library_irt_widens_v3_f32_predicted_im_with_nulls() {
+    let dir = std::env::temp_dir().join(format!("mumdia_rt_im_f32_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_v2 = dir.join("prec_v2.parquet").to_string_lossy().into_owned();
+    let p_v3 = dir.join("prec_v3.parquet").to_string_lossy().into_owned();
+    let im_f32 = vec![Some(0.8125f32), None, Some(1.1875f32)];
+    let im_f64: Vec<Option<f64>> = im_f32.iter().map(|o| o.map(f64::from)).collect();
+    write_table(
+        &p_v2,
+        vec![
+            Col::U32("candidate_id".into(), vec![0, 1, 2]),
+            Col::F32("predicted_irt".into(), vec![10.0, 20.0, 30.0]),
+            Col::OptF64("predicted_im".into(), im_f64),
+        ],
+    )
+    .unwrap();
+    write_table(
+        &p_v3,
+        vec![
+            Col::U32("candidate_id".into(), vec![0, 1, 2]),
+            Col::F32("predicted_irt".into(), vec![10.0, 20.0, 30.0]),
+            Col::OptF32("predicted_im".into(), im_f32),
+        ],
+    )
+    .unwrap();
+    let a = library_irt(&p_v2, None, true).unwrap().im.unwrap();
+    let b = library_irt(&p_v3, None, true).unwrap().im.unwrap();
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a[0].to_bits(), b[0].to_bits());
+    assert!(a[1].is_nan() && b[1].is_nan());
+    assert_eq!(a[2].to_bits(), b[2].to_bits());
+    let _ = std::fs::remove_dir_all(&dir);
+}

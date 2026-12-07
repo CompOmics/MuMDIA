@@ -359,7 +359,7 @@ pub fn run(p: RunParams) -> Result<()> {
                 input_role: "lib_precursors",
             });
             library_input_records.push(LibraryInputRecord {
-                schema: artifact::FRAGMENT_LIBRARY_FRAGMENTS,
+                schema: crate::stages::predict_frag::fragments_schema(lf)?,
                 path: lf.to_string(),
                 rows: nf,
                 input_role: "lib_fragments",
@@ -501,7 +501,7 @@ pub fn run(p: RunParams) -> Result<()> {
             )?);
             man.record(record_artifact(
                 artifact::FRAGMENT_LIBRARY_FRAGMENTS.0,
-                artifact::FRAGMENT_LIBRARY_FRAGMENTS,
+                crate::stages::predict_frag::fragments_schema(&sf)?,
                 &sf,
                 st.fragments,
                 "prescreen",

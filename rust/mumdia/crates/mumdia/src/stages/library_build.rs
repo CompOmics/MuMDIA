@@ -161,7 +161,7 @@ pub fn build(
             ));
             m.record(wf.record(
                 artifact::FRAGMENT_LIBRARY_FRAGMENTS.0,
-                artifact::FRAGMENT_LIBRARY_FRAGMENTS,
+                predict_frag::fragments_schema(&lib_f)?,
                 &lib_f,
                 "library-cache",
                 ch,
@@ -251,7 +251,7 @@ pub fn build(
         ));
         m.record(wf.record(
             artifact::FRAGMENT_LIBRARY_FRAGMENTS.0,
-            artifact::FRAGMENT_LIBRARY_FRAGMENTS,
+            predict_frag::fragments_schema(&lib_f)?,
             &lib_f,
             "predict-frag",
             ch,

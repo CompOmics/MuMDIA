@@ -958,7 +958,7 @@ fn library_irt(path: &str, span: Option<(usize, usize)>, with_im: bool) -> Resul
     let lib = library_rows(path, span)?;
     let im = if with_im && lib.has_column("predicted_im") {
         Some(
-            lib.opt_f64("predicted_im")?
+            lib.opt_f64_widening("predicted_im")?
                 .into_iter()
                 .map(|v| v.unwrap_or(f64::NAN))
                 .collect(),

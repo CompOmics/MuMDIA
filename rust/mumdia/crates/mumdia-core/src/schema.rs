@@ -45,13 +45,25 @@ pub mod artifact {
     pub const PEPTIDES_V2: (&str, u32) = ("peptides", 2);
     pub const PEPTIDOFORMS: (&str, u32) = ("peptidoforms", 1);
     pub const FRAGMENT_LIBRARY_PRECURSORS: (&str, u32) = ("fragment_library_precursors", 1);
-    /// v2: v1 plus a nullable Float64 `predicted_im` (1/K0, V s cm^-2). Written only when the
+    /// v2 (legacy): v1 plus a nullable Float64 `predicted_im` (1/K0, V s cm^-2). Still read
+    /// transparently; new libraries with ion mobility write [`FRAGMENT_LIBRARY_PRECURSORS_V3`].
+    pub const FRAGMENT_LIBRARY_PRECURSORS_V2: (&str, u32) = ("fragment_library_precursors", 2);
+    /// v3: v1 plus a nullable Float32 `predicted_im` (1/K0, V s cm^-2). Written only when the
     /// library has an ion-mobility source: `predict_frag.im_predictor` predicted it, or an
     /// imported library carried at least one finite, positive value. The column's presence
-    /// therefore means "this library has 1/K0"; every other library is v1, byte for byte.
-    /// Readers select columns by name, so both versions load everywhere.
-    pub const FRAGMENT_LIBRARY_PRECURSORS_V2: (&str, u32) = ("fragment_library_precursors", 2);
-    pub const FRAGMENT_LIBRARY_FRAGMENTS: (&str, u32) = ("fragment_library_fragments", 1);
+    /// therefore means "this library has 1/K0"; every other library is v1. Readers select
+    /// columns by name and widen `predicted_im` from Float32 or Float64, so v1, v2 and v3 all
+    /// load everywhere.
+    pub const FRAGMENT_LIBRARY_PRECURSORS_V3: (&str, u32) = ("fragment_library_precursors", 3);
+    /// v1 (legacy): Float64 `mz`, redundant `name` and unused diagnostic `cardinality`. Still
+    /// read transparently; new libraries write [`FRAGMENT_LIBRARY_FRAGMENTS`] (v2).
+    pub const FRAGMENT_LIBRARY_FRAGMENTS_V1: (&str, u32) = ("fragment_library_fragments", 1);
+    /// v2: Float32 `mz` (at most 0.060 ppm rounding error; exact for DIA-NN imports), and
+    /// drops the redundant `name` column (synthesised on load from `ion_type`, `ordinal` and
+    /// `frag_charge`) and the unused `cardinality` column. Written with ZSTD(3) compression
+    /// (unless `MUMDIA_PARQUET_COMPRESSION` overrides it), plain float columns and
+    /// `DELTA_BINARY_PACKED` `candidate_id`.
+    pub const FRAGMENT_LIBRARY_FRAGMENTS: (&str, u32) = ("fragment_library_fragments", 2);
     pub const PRESCAN_SURVIVORS: (&str, u32) = ("prescan_survivors", 1);
     pub const PRESCREEN_SCORES: (&str, u32) = ("prescreen_scores", 1);
     pub const SEED_PSMS: (&str, u32) = ("seed_psms", 1);
@@ -439,11 +451,13 @@ pub mod artifact {
         }
     }
 
-    /// The precursor-library schema a table records: [`FRAGMENT_LIBRARY_PRECURSORS_V2`] when
-    /// it carries `predicted_im`, else [`FRAGMENT_LIBRARY_PRECURSORS`].
+    /// The precursor-library schema a newly written table records:
+    /// [`FRAGMENT_LIBRARY_PRECURSORS_V3`] when it carries Float32 `predicted_im`, else
+    /// [`FRAGMENT_LIBRARY_PRECURSORS`]. Existing tables on disk may also be
+    /// [`FRAGMENT_LIBRARY_PRECURSORS_V2`] (legacy Float64 `predicted_im`).
     pub fn fragment_library_precursors(has_im: bool) -> (&'static str, u32) {
         if has_im {
-            FRAGMENT_LIBRARY_PRECURSORS_V2
+            FRAGMENT_LIBRARY_PRECURSORS_V3
         } else {
             FRAGMENT_LIBRARY_PRECURSORS
         }

@@ -43,7 +43,7 @@ count. A modification DIA-NN writes before the first residue is N-terminal
 import prints how many N-terminally modified precursors it kept and dropped.
 
 Ion mobility: the library's 1/K0 (`IM` in a 2.x parquet, `IonMobility` in older exports)
-is written as `predicted_im` (float64, V s cm^-2; precursor table version 2), but only when
+is written as `predicted_im` (float32, V s cm^-2; precursor table version 3), but only when
 at least one precursor carries a finite, positive value. Missing, non-finite and
 non-positive values are null. A library without such a value, such as one predicted for an
 instrument without ion mobility, gets no column and is the version-1 table.
@@ -68,8 +68,8 @@ Usage: python import_diann_lib.py <diann_lib.parquet> <out_precursors.parquet> <
               [--annotations <out_annotations.parquet> | --no-annotations]
 
 The library is read one parquet row group at a time, twice: a first pass collects the
-precursor table (one row per peptidoform/charge), the fragment counts and the fragment
-m/z cardinality, a second pass writes the fragment table batch by batch. Peak memory is
+precursor table (one row per peptidoform/charge) and fragment counts, a second pass writes
+the v2 fragment table batch by batch. Peak memory is
 the precursor table plus one row group, not the whole fragment table: a DIA-NN
 immunopeptidomics library of 142.7M precursors and 1.69 billion fragment rows (18.7 GB)
 imports in tens of GB, where reading it whole into pandas needed about a terabyte.
@@ -92,11 +92,11 @@ import pyarrow.parquet as pq
 # The engine rejects `large_string` parquet columns ("column 'peptidoform' is not
 # utf8"), and `to_parquet` picks the width itself: pandas 3.x chooses the large
 # variant, so this helper silently emitted libraries the engine would not load.
-from _lib_io import (FRAGMENT_SCHEMA, MZ_BIN_MAX, annotate_precursors,
+from _lib_io import (FRAGMENT_SCHEMA, annotate_precursors,
                     annotation_table_from_precursors, annotations_path, complete_from_fasta,
-                    fasta_annotations, fasta_index, join_unique, mz_bins, narrow_table,
-                    sort_fragments_by_candidate, uniprot_fields, write_engine_parquet,
-                    write_protein_annotations)
+                    fasta_annotations, fasta_index, join_unique, narrow_table,
+                    open_library_writer, sort_fragments_by_candidate, uniprot_fields,
+                    write_engine_parquet, write_protein_annotations)
 from _unimod import NAME_BY_UNIMOD
 
 
@@ -414,21 +414,16 @@ def main():
     read_cols_1 = read_cols + ([c for c in _ANNOTATION_COLS if c in present] if annotate else [])
     annotations = _Annotations()
 
-    # ---- pass 1: precursor table, fragment counts, fragment m/z cardinality ----
+    # ---- pass 1: precursor table and fragment counts ----
     # A precursor's fragments are contiguous in a DIA-NN table, so each row group
     # contributes a handful of precursors that are new and at most one that continues
     # from the previous group; the frames are concatenated in file order and deduplicated
     # keeping the first occurrence, which is exactly what a whole-table
     # `drop_duplicates` would have kept.
     prec_parts, count_parts = [], []
-    card = np.zeros(MZ_BIN_MAX, dtype=np.int64)
     dropped_prec = dropped_frag = 0
     n_term = {"seen": set(), "kept": set(), "dropped": {}}
     n_frag_total = 0
-    # The last precursor of a row group can continue into the next one; its (bin) set is
-    # carried over so a bin seen on both sides of the boundary is counted once, exactly as a
-    # whole-table `nunique` would count it.
-    carry_key, carry_bins = None, set()
     for rg in range(pf.num_row_groups):
         df = pf.read_row_group(rg, columns=read_cols_1).to_pandas()
         df, (dp, dfr) = _filter_rows(df, charge_by_basic, n_term)
@@ -456,23 +451,6 @@ def main():
             "protein_str": proteins,
         })
         prec_parts.append(part)
-        # Fragment cardinality: how many distinct library precursors share each fragment
-        # m/z (0.01 Da bin). A high value marks a non-unique, interference-prone ion; a
-        # low value a clean, quantification-friendly one. Computed here at import time so
-        # downstream selection reads a deterministic column. One count per (precursor,
-        # bin) pair: deduplicated inside the batch, which is exact except for a precursor
-        # split across two row groups with a fragment in the same bin on both sides.
-        pairs = pd.DataFrame({"k": key.to_numpy(), "b": mz_bins(df["Product.Mz"])}).drop_duplicates()
-        if carry_key is not None:
-            seen_before = (pairs["k"] == carry_key) & pairs["b"].isin(carry_bins)
-            pairs = pairs[~seen_before]
-        np.add.at(card, pairs["b"].to_numpy(), 1)
-        last = key.iloc[-1]
-        last_bins = set(pairs.loc[pairs["k"] == last, "b"].tolist())
-        if last == carry_key:
-            carry_bins |= last_bins
-        else:
-            carry_key, carry_bins = last, last_bins
     if n_term["dropped"]:
         # Said out loud: a library with uncatalogued modifications or a narrow `--keep-unimod`
         # otherwise loses those precursors silently.
@@ -555,7 +533,7 @@ def main():
     im = keys["IM"].where(np.isfinite(keys["IM"]) & (keys["IM"] > 0))
     n_im = int(im.notna().sum())
     if n_im:
-        prec["predicted_im"] = im.astype(np.float64)
+        prec["predicted_im"] = im.astype(np.float32)
         print(f"ion mobility: {n_im} of {len(prec)} precursors carry a library 1/K0 (from "
               f"{im_col}); {len(prec) - n_im} are null")
     else:
@@ -602,7 +580,7 @@ def main():
 
     # ---- pass 2: the fragment table, one row group in, one row group out ----
     n_written = 0
-    writer = pq.ParquetWriter(str(outf), FRAGMENT_SCHEMA, compression="snappy")
+    writer = open_library_writer(outf, FRAGMENT_SCHEMA)
     try:
         for rg in range(pf.num_row_groups):
             df = pf.read_row_group(rg, columns=read_cols).to_pandas()
@@ -615,19 +593,14 @@ def main():
             typ = df["Fragment.Type"].astype(str).str.lower()
             ordinal = df["Fragment.Series.Number"].astype(np.int32)
             fc = df["Fragment.Charge"].astype(np.int32)
-            name = df["Fragment.Type"].astype(str) + ordinal.astype(str)
-            name = np.where(fc > 1, name + "^" + fc.astype(str), name)
-            bins = mz_bins(df["Product.Mz"])
             table = pa.table({
                 "candidate_id": pa.array(cand.astype(np.uint32), pa.uint32()),
-                "mz": pa.array(df["Product.Mz"].astype(np.float64).to_numpy(), pa.float64()),
+                "mz": pa.array(df["Product.Mz"].astype(np.float32).to_numpy(), pa.float32()),
                 "predicted_intensity": pa.array(
                     df["Relative.Intensity"].astype(np.float32).to_numpy(), pa.float32()),
-                "name": pa.array(name.astype(str), pa.string()),
                 "ion_type": pa.array(typ.to_numpy(), pa.string()),
                 "ordinal": pa.array(ordinal.to_numpy(), pa.int32()),
                 "frag_charge": pa.array(fc.to_numpy(), pa.int32()),
-                "cardinality": pa.array(card[bins].astype(np.int32), pa.int32()),
             }, schema=FRAGMENT_SCHEMA)
             writer.write_table(narrow_table(table))
             n_written += table.num_rows

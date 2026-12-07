@@ -1642,3 +1642,192 @@ fn the_mz_only_load_refuses_every_library_the_full_load_refuses() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn v2_compact_fragments_match_legacy_v1_serial_and_parted() {
+    let dir = std::env::temp_dir().join(format!("mumdia_idx_v2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let v1_path = dir.join("frag_v1.parquet").to_string_lossy().into_owned();
+    let v2_path = dir.join("frag_v2.parquet").to_string_lossy().into_owned();
+
+    let ncands = 120u32;
+    let ions_pat = [
+        ("y", 7, 2),
+        ("b", 2, 1),
+        ("y", 3, 1),
+        ("b", 4, 2),
+        ("y", 5, 1),
+    ];
+    let mut cid = Vec::new();
+    let mut mz_f64 = Vec::new();
+    let mut mz_f32 = Vec::new();
+    let mut inten = Vec::new();
+    let mut names = Vec::new();
+    let mut ion_type = Vec::new();
+    let mut ordinal = Vec::new();
+    let mut frag_charge = Vec::new();
+    for c in 0..ncands {
+        for (j, &(ion, ord, ch)) in ions_pat.iter().enumerate() {
+            // Rotate start per candidate so different parts introduce names in varied order.
+            let ord = ord + ((c as usize + j) % 4) as i32;
+            let m = 210.123_456 + f64::from(c) * 1.37 + j as f64 * 83.21;
+            cid.push(c);
+            mz_f64.push(m);
+            mz_f32.push(m as f32);
+            inten.push(1.0 / (j + 1) as f32);
+            names.push(if ch > 1 {
+                format!("{ion}{ord}^{ch}")
+            } else {
+                format!("{ion}{ord}")
+            });
+            ion_type.push(ion.to_string());
+            ordinal.push(ord);
+            frag_charge.push(ch);
+        }
+    }
+
+    // Legacy v1: Float64 mz, explicit name & cardinality, default Snappy.
+    let mut w1 = TableWriter::new(&v1_path).with_row_group_rows(64);
+    w1.write_cols(vec![
+        Col::U32("candidate_id".into(), cid.clone()),
+        Col::F64("mz".into(), mz_f64),
+        Col::F32("predicted_intensity".into(), inten.clone()),
+        Col::Str("name".into(), names),
+        Col::Str("ion_type".into(), ion_type.clone()),
+        Col::I32("ordinal".into(), ordinal.clone()),
+        Col::I32("frag_charge".into(), frag_charge.clone()),
+        Col::I32("cardinality".into(), vec![1; cid.len()]),
+    ])
+    .unwrap();
+    w1.close().unwrap();
+
+    // Compact v2: Float32 mz, no name/cardinality, ZSTD(3) + DELTA_BINARY_PACKED.
+    let opts = crate::stages::predict_frag::library_fragment_opts().row_group_rows(64);
+    let mut w2 = TableWriter::with_options(&v2_path, opts);
+    w2.write_cols(vec![
+        Col::U32("candidate_id".into(), cid),
+        Col::F32("mz".into(), mz_f32),
+        Col::F32("predicted_intensity".into(), inten),
+        Col::Str("ion_type".into(), ion_type),
+        Col::I32("ordinal".into(), ordinal),
+        Col::I32("frag_charge".into(), frag_charge),
+    ])
+    .unwrap();
+    w2.close().unwrap();
+
+    let assert_same = |a: &FragmentColumns, b: &FragmentColumns, label: &str| {
+        assert_eq!(a.frag_mz.len(), b.frag_mz.len(), "{label} len");
+        for i in 0..a.frag_mz.len() {
+            assert_eq!(
+                a.frag_mz[i].to_bits(),
+                b.frag_mz[i].to_bits(),
+                "{label} mz[{i}]"
+            );
+            assert_eq!(
+                a.frag_int[i].to_bits(),
+                b.frag_int[i].to_bits(),
+                "{label} int[{i}]"
+            );
+        }
+        assert_eq!(a.frag_name_dict, b.frag_name_dict, "{label} dict");
+        assert_eq!(a.frag_name_id, b.frag_name_id, "{label} name_id");
+    };
+
+    let ref_v1 = load_fragments(&v1_path, 0, ncands as usize, false, 1, true).unwrap();
+    let v2_serial = load_fragments(&v2_path, 0, ncands as usize, false, 1, true).unwrap();
+    let v2_parted = load_fragments(&v2_path, 0, ncands as usize, false, 4, true).unwrap();
+    assert_same(&ref_v1, &v2_serial, "full v2 serial vs v1");
+    assert_same(&ref_v1, &v2_parted, "full v2 parted vs v1");
+    assert!(ref_v1.frag_name_dict.iter().any(|s| s.ends_with("^2")));
+
+    // Partial slice: skips candidates outside [30, 75), keeping first-appearance order.
+    let sub_v1 = load_fragments(&v1_path, 30, 45, true, 1, true).unwrap();
+    let sub_v2_s = load_fragments(&v2_path, 30, 45, true, 1, true).unwrap();
+    let sub_v2_p = load_fragments(&v2_path, 30, 45, true, 4, true).unwrap();
+    assert_same(&sub_v1, &sub_v2_s, "partial v2 serial vs v1");
+    assert_same(&sub_v1, &sub_v2_p, "partial v2 parted vs v1");
+
+    // m/z-only load matches mz bits and drops payload.
+    let mz_only = load_fragments(&v2_path, 0, ncands as usize, false, 4, false).unwrap();
+    assert_eq!(mz_only.frag_mz, ref_v1.frag_mz);
+    assert!(mz_only.frag_int.is_empty() && mz_only.frag_name_dict.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_fragments_reject_nulls_and_non_finite_values() {
+    let dir = std::env::temp_dir().join(format!("mumdia_idx_v2_err_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let write_case = |tag: &str, cols: Vec<Col>| {
+        let p = dir
+            .join(format!("{tag}.parquet"))
+            .to_string_lossy()
+            .into_owned();
+        write_table(&p, cols).unwrap();
+        p
+    };
+    let cases = [
+        (
+            "null_ion",
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 1]),
+                Col::F32("mz".into(), vec![200.0, 300.0]),
+                Col::F32("predicted_intensity".into(), vec![1.0, 0.5]),
+                Col::OptStr("ion_type".into(), vec![Some("b".into()), None]),
+                Col::I32("ordinal".into(), vec![2, 3]),
+                Col::I32("frag_charge".into(), vec![1, 1]),
+            ],
+            "ion_type",
+        ),
+        (
+            "null_ord",
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 1]),
+                Col::F32("mz".into(), vec![200.0, 300.0]),
+                Col::F32("predicted_intensity".into(), vec![1.0, 0.5]),
+                Col::Str("ion_type".into(), vec!["b".into(), "y".into()]),
+                Col::OptI32("ordinal".into(), vec![Some(2), None]),
+                Col::I32("frag_charge".into(), vec![1, 1]),
+            ],
+            "ordinal",
+        ),
+        (
+            "null_chg",
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 1]),
+                Col::F32("mz".into(), vec![200.0, 300.0]),
+                Col::F32("predicted_intensity".into(), vec![1.0, 0.5]),
+                Col::Str("ion_type".into(), vec!["b".into(), "y".into()]),
+                Col::I32("ordinal".into(), vec![2, 3]),
+                Col::OptI32("frag_charge".into(), vec![Some(1), None]),
+            ],
+            "frag_charge",
+        ),
+        (
+            "nan_mz_before_null_ord",
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 1]),
+                Col::F32("mz".into(), vec![f32::NAN, 300.0]),
+                Col::F32("predicted_intensity".into(), vec![1.0, 0.5]),
+                Col::Str("ion_type".into(), vec!["b".into(), "y".into()]),
+                Col::OptI32("ordinal".into(), vec![Some(2), None]),
+                Col::I32("frag_charge".into(), vec![1, 1]),
+            ],
+            "non-finite",
+        ),
+    ];
+    for (tag, cols, needle) in cases {
+        let p = write_case(tag, cols);
+        let err = format!(
+            "{:#}",
+            load_fragments(&p, 0, 2, false, 1, true)
+                .err()
+                .unwrap_or_else(|| panic!("{tag}: expected error"))
+        );
+        assert!(err.contains(needle), "{tag}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

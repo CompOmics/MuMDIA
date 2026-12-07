@@ -42,7 +42,7 @@ EXPECTED_SCHEMA_VERSIONS = {
     "peptides": 1,
     "peptidoforms": 1,
     "fragment_library_precursors": 1,
-    "fragment_library_fragments": 1,
+    "fragment_library_fragments": 2,
     "seed_psms": 1,
     # Written only under `rt_im_train.multihead_anchors = search` (smoke arm 5c checks it).
     "rt_bootstrap_anchors": 1,
@@ -259,6 +259,14 @@ def main() -> int:
              f"{n_f32} float32; wrong width: {', '.join(wrong[:5])}")
         c.ok(all(fields.get(n) == "double" for n in F64_BOOKKEEPING_COLUMNS),
              f"{table} keeps its bookkeeping columns as float64")
+    frag_lib = out / "fragment_library_fragments.parquet"
+    if frag_lib.is_file():
+        fcols = {f.name: str(f.type) for f in pq.read_schema(frag_lib)}
+        c.ok(
+            fcols.get("mz") == "float" and "name" not in fcols and "cardinality" not in fcols,
+            "fragment_library_fragments v2 stores mz as float32 without name or cardinality",
+            str(fcols),
+        )
 
     # ------------------------------------------------------------------- convert
     print("convert")

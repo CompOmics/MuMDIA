@@ -276,6 +276,23 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
+- **Compact spectral library Parquet format (`fragment_library_fragments` v2,
+  `fragment_library_precursors` v3 with `predicted_im`).** Newly written fragment tables
+  (`predict-frag` and `scripts/{import_diann_lib,make_reverse_decoys,predict_decoys}.py`)
+  narrow `mz` from `Float64` to `Float32` (at most 0.060 ppm rounding error; exact for
+  DIA-NN's `Float32` predictions) and drop the redundant `name` column (synthesised on load
+  from `ion_type`, `ordinal` and `frag_charge` as `b3` / `y5^2`) and the unused diagnostic
+  `cardinality` column. Precursor tables with ion mobility narrow nullable `predicted_im`
+  from `Float64` (v2) to `Float32` (v3), keeping `precursor_mz` as `Float64` so
+  isolation-window boundary checks never shift. Both library tables default to `ZSTD(3)`
+  compression (overridable via `MUMDIA_PARQUET_COMPRESSION`), plain float columns (plus
+  plain `peptidoform` on precursors), and `DELTA_BINARY_PACKED` integer ID columns
+  (`PARQUET_2_0` data pages); interstage artifacts keep `SNAPPY`. On a real Astral phospho
+  library slice (`hek293t`, projected to 66.9M precursors / 802.2M fragments), combined size
+  drops from 11.12 GB to 6.30 GB (-43%; 3.15 GB per target equivalent) with ~2.3x faster
+  fragment writes. Existing v1/v2 `Float64`/Snappy libraries on disk remain 100% readable
+  across the engine and Python helpers, and manifest schema versions are read from the
+  Parquet footer (`predict_frag::precursors_schema`, `predict_frag::fragments_schema`).
 - **New logo and application icon.** The desktop application's icons
   (`desktop/src-tauri/icons/`: window, taskbar and installer) are the new mark, and the README
   opens with the new logo (`docs/figures/mumdia_logo.png`). No engine output changes.

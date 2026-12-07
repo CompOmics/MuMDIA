@@ -304,8 +304,8 @@ desktop import call its `remap_files`)
   with decoys), and `--fasta`. OUT `<out_prec> <out_frag>` (may be the input), the same
   schema: only `protein` and the three annotation columns change, rows are only removed, so
   the `precursor_mz` order holds and `candidate_id` is renumbered to `0..N`; the fragment
-  table is streamed by row group with its ids renumbered alike. `cardinality` is left as
-  computed for the input.
+  table is streamed by row group with its ids renumbered alike. Any legacy v1
+  `cardinality` column is left as computed for the input.
 - Mapping: a target maps to every FASTA protein containing its stripped sequence, I and L
   read as one residue, at an occurrence the digest can produce: starting at a protein start
   or a cut of the cleavage rule and ending at the protein end or a cut, at any number of

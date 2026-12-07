@@ -10,11 +10,15 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use anyhow::{bail, Result};
+use arrow::datatypes::DataType;
 use mumdia_core::config::{FragPredictorKind, ImPredictorKind, PredictFragConfig, RtPredictorKind};
 use mumdia_core::mass::{parse_peptidoform, Fragment, ParsedPeptidoform};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
-use mumdia_io::table::{write_table_chunked_hashed, write_table_hashed, Col, TableFile};
+use mumdia_io::table::{
+    library_codec, write_table_chunked_hashed_with, write_table_hashed_with, Col, TableFile,
+    WriteOptions,
+};
 use serde_json::json;
 use tracing::info;
 
@@ -69,15 +73,66 @@ pub fn run(p: PredictFragParams) -> Result<(u64, u64)> {
     run_hashed(p).map(|(prec, frag)| (prec.rows, frag.rows))
 }
 
-/// The schema a precursor-library table on disk records: version 2 when it carries
-/// `predicted_im`, else version 1 (`artifact::fragment_library_precursors`). Read from the
-/// parquet footer, so every site that records a library, whether predict-frag, an importer,
-/// a DeepLC rewrite or a sub-library wrote it, records the version that was written.
+/// The schema a precursor-library table on disk records: version 3 when it carries
+/// Float32 `predicted_im`, version 2 for legacy Float64 `predicted_im`, else version 1.
+/// Read from the parquet footer, so every site that records a library — whether
+/// predict-frag, an importer, a DeepLC rewrite or a sub-library wrote it — records the
+/// version that was written.
 pub fn precursors_schema(path: &str) -> Result<(&'static str, u32)> {
-    let has_im = mumdia_io::table::column_names(path)?
-        .iter()
-        .any(|c| c == "predicted_im");
-    Ok(artifact::fragment_library_precursors(has_im))
+    match mumdia_io::table::column_type(path, "predicted_im")? {
+        None => Ok(artifact::FRAGMENT_LIBRARY_PRECURSORS),
+        Some(DataType::Float64) => Ok(artifact::FRAGMENT_LIBRARY_PRECURSORS_V2),
+        Some(DataType::Float32) => Ok(artifact::FRAGMENT_LIBRARY_PRECURSORS_V3),
+        Some(other) => bail!(
+            "{path}: column 'predicted_im' has unsupported type {other:?} \
+             (expected Float32 or Float64)"
+        ),
+    }
+}
+
+/// The schema a fragment-library table on disk records: version 2
+/// ([`artifact::FRAGMENT_LIBRARY_FRAGMENTS`]) when `mz` is Float32 and the legacy `name`
+/// and `cardinality` columns are absent, else version 1
+/// ([`artifact::FRAGMENT_LIBRARY_FRAGMENTS_V1`]). Read from the parquet footer.
+pub fn fragments_schema(path: &str) -> Result<(&'static str, u32)> {
+    let cols = mumdia_io::table::column_names(path)?;
+    let has_legacy = cols.iter().any(|c| c == "name" || c == "cardinality");
+    let mz_ty = mumdia_io::table::column_type(path, "mz")?;
+    if !has_legacy && mz_ty == Some(DataType::Float32) {
+        Ok(artifact::FRAGMENT_LIBRARY_FRAGMENTS)
+    } else {
+        Ok(artifact::FRAGMENT_LIBRARY_FRAGMENTS_V1)
+    }
+}
+
+/// Parquet writer options for `fragment_library_precursors.parquet`: `ZSTD(3)` (unless
+/// `MUMDIA_PARQUET_COMPRESSION` overrides it), `DELTA_BINARY_PACKED` on monotonic/sorted
+/// ID columns, and dictionaries off on float columns and `peptidoform` so ZSTD LZ77
+/// compresses adjacent similar sequences directly.
+pub fn library_precursor_opts(has_im: bool) -> WriteOptions {
+    let mut opts = WriteOptions::new()
+        .compression(library_codec())
+        .delta_column("candidate_id")
+        .delta_column("peptidoform_id")
+        .delta_column("base_peptide_id")
+        .plain_column("peptidoform")
+        .plain_column("precursor_mz")
+        .plain_column("predicted_irt");
+    if has_im {
+        opts = opts.plain_column("predicted_im");
+    }
+    opts
+}
+
+/// Parquet writer options for `fragment_library_fragments.parquet`: `ZSTD(3)` (unless
+/// `MUMDIA_PARQUET_COMPRESSION` overrides it), `DELTA_BINARY_PACKED` on monotonic
+/// `candidate_id`, and dictionaries off on float columns (`mz`, `predicted_intensity`).
+pub fn library_fragment_opts() -> WriteOptions {
+    WriteOptions::new()
+        .compression(library_codec())
+        .delta_column("candidate_id")
+        .plain_column("mz")
+        .plain_column("predicted_intensity")
 }
 
 /// [`run`], returning each output's row count and the content hash its report records
@@ -351,44 +406,49 @@ pub fn run_hashed(p: PredictFragParams) -> Result<(Written, Written)> {
         Col::I32("n_fragments".into(), nfrag_c),
     ];
     if has_im {
-        // Version 2 (`artifact::fragment_library_precursors`). Nullable Float64, matching an
-        // imported library's column, although a predicted library has no null.
-        prec_cols.push(Col::OptF64("predicted_im".into(), im_c));
+        // Version 3 (`artifact::fragment_library_precursors`): nullable Float32, matching
+        // compact imported libraries, although a predicted library has no null.
+        prec_cols.push(Col::OptF32(
+            "predicted_im".into(),
+            im_c.into_iter().map(|v| v.map(|x| x as f32)).collect(),
+        ));
     }
-    let prec_written = write_table_hashed(p.out_precursors, prec_cols)?;
-    // Fragment cardinality: distinct precursors sharing each fragment m/z (0.01 Da
-    // bin), matching the imported-library path. Computed once over the whole
-    // library so downstream interference-aware feature/quant selection reads a
-    // deterministic precomputed column instead of a runtime heuristic. Diagnostic;
-    // no consumer yet.
-    let f_card = fragment_cardinality(&f_cid, &f_mz);
-    // The chunks `write_table_hashed` would cut the whole columns into, so the file and its
-    // hash are the same; the texts exist for one chunk at a time.
-    let frag_written = write_table_chunked_hashed(p.out_fragments, f_frag.len(), |rows| {
-        let frags = &f_frag[rows.clone()];
-        Ok(vec![
-            Col::U32("candidate_id".into(), f_cid[rows.clone()].to_vec()),
-            Col::F64("mz".into(), f_mz[rows.clone()].to_vec()),
-            Col::F32("predicted_intensity".into(), f_int[rows.clone()].to_vec()),
-            Col::Str("name".into(), frags.iter().map(Fragment::name).collect()),
-            Col::Str(
-                "ion_type".into(),
-                frags
-                    .iter()
-                    .map(|fr| fr.ion_type.symbol().to_string())
-                    .collect(),
-            ),
-            Col::I32(
-                "ordinal".into(),
-                frags.iter().map(|fr| fr.ordinal as i32).collect(),
-            ),
-            Col::I32(
-                "frag_charge".into(),
-                frags.iter().map(|fr| fr.charge).collect(),
-            ),
-            Col::I32("cardinality".into(), f_card[rows].to_vec()),
-        ])
-    })?;
+    let prec_written =
+        write_table_hashed_with(p.out_precursors, prec_cols, library_precursor_opts(has_im))?;
+    // Version 2 (`artifact::FRAGMENT_LIBRARY_FRAGMENTS`): Float32 `mz` (<= 0.060 ppm
+    // rounding error), omitting the redundant `name` column (synthesised on load from
+    // `ion_type`/`ordinal`/`frag_charge`) and unused diagnostic `cardinality` column.
+    let frag_written = write_table_chunked_hashed_with(
+        p.out_fragments,
+        f_frag.len(),
+        library_fragment_opts(),
+        |rows| {
+            let frags = &f_frag[rows.clone()];
+            Ok(vec![
+                Col::U32("candidate_id".into(), f_cid[rows.clone()].to_vec()),
+                Col::F32(
+                    "mz".into(),
+                    f_mz[rows.clone()].iter().map(|&m| m as f32).collect(),
+                ),
+                Col::F32("predicted_intensity".into(), f_int[rows].to_vec()),
+                Col::Str(
+                    "ion_type".into(),
+                    frags
+                        .iter()
+                        .map(|fr| fr.ion_type.symbol().to_string())
+                        .collect(),
+                ),
+                Col::I32(
+                    "ordinal".into(),
+                    frags.iter().map(|fr| fr.ordinal as i32).collect(),
+                ),
+                Col::I32(
+                    "frag_charge".into(),
+                    frags.iter().map(|fr| fr.charge).collect(),
+                ),
+            ])
+        },
+    )?;
 
     let (n_prec, n_frag) = (prec_written.rows, frag_written.rows);
     let elapsed = t0.elapsed().as_millis();
@@ -1317,96 +1377,11 @@ fn ms2pip_values(
     (vals, heuristic)
 }
 
-/// Count distinct precursors (candidate_ids) whose fragments fall in each 0.01 Da
-/// m/z bin, and return that count per fragment row aligned to `mz`. This is the
-/// library fragment cardinality: a low value marks a clean, quantification-
-/// friendly ion, a high value an interference-prone non-unique ion. Deterministic
-/// (ordered maps, no HashMap iteration) and matched to the imported-library
-/// binning in `scripts/import_diann_lib.py`.
-fn fragment_cardinality(cid: &[u32], mz: &[f64]) -> Vec<i32> {
-    let bins = mz.par_iter().map(|&m| cardinality_bin(m));
-    let (Some(lo), Some(hi)) = (bins.clone().min(), bins.max()) else {
-        return Vec::new();
-    };
-    // A library's rows are grouped by candidate and its fragment m/z span a few thousand
-    // Da, so the bins are a small dense table: one pass, no sort of every (bin, candidate)
-    // pair and no search per row. Anything else takes the sort.
-    let dense = hi
-        .checked_sub(lo)
-        .is_some_and(|span| span < CARDINALITY_DENSE_BINS)
-        && cid.windows(2).all(|w| w[0] <= w[1]);
-    if !dense {
-        return fragment_cardinality_sorted(cid, mz);
-    }
-    let n_bins = (hi - lo) as usize + 1;
-    // The last candidate counted in each bin, plus one (0: none yet). With the rows grouped
-    // by candidate, a candidate already counted in a bin is that bin's last.
-    let mut last = vec![0u64; n_bins];
-    let mut counts = vec![0i32; n_bins];
-    for (&c, &m) in cid.iter().zip(mz) {
-        let b = (cardinality_bin(m) - lo) as usize;
-        if last[b] != u64::from(c) + 1 {
-            last[b] = u64::from(c) + 1;
-            counts[b] += 1;
-        }
-    }
-    mz.par_iter()
-        .map(|&m| counts[(cardinality_bin(m) - lo) as usize])
-        .collect()
-}
-
-/// The 0.01 Da bin of a fragment m/z.
-fn cardinality_bin(m: f64) -> i64 {
-    (m * 100.0).round() as i64
-}
-
-/// Bins the dense count of [`fragment_cardinality`] will hold: 167,772 Da of fragment m/z,
-/// 200 MB of counters at the limit and a few MB on a real library.
-const CARDINALITY_DENSE_BINS: i64 = 1 << 24;
-
-/// [`fragment_cardinality`] for rows in any order and bins of any spread.
-fn fragment_cardinality_sorted(cid: &[u32], mz: &[f64]) -> Vec<i32> {
-    // Sorting (bin, candidate) pairs once and counting distinct candidates in each run of
-    // equal bins: flat memory and deterministic (total order on the sorted pairs, no
-    // hashing).
-    let bin = cardinality_bin;
-    let n = mz.len();
-    let mut pairs: Vec<(i64, u32)> = (0..n).map(|i| (bin(mz[i]), cid[i])).collect();
-    pairs.par_sort_unstable();
-    // Walk each equal-bin run once, counting distinct candidate_ids (sorted, so distinct
-    // == adjacent-different), and record the count against the bin.
-    let mut counts: Vec<(i64, i32)> = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        let b = pairs[i].0;
-        let mut j = i;
-        let mut distinct = 0i32;
-        let mut last: Option<u32> = None;
-        while j < n && pairs[j].0 == b {
-            if last != Some(pairs[j].1) {
-                distinct += 1;
-                last = Some(pairs[j].1);
-            }
-            j += 1;
-        }
-        counts.push((b, distinct));
-        i = j;
-    }
-    // counts is ascending in `b`, so each row's bin resolves by binary search.
-    mz.par_iter()
-        .map(|m| {
-            let b = bin(*m);
-            let k = counts.partition_point(|&(bb, _)| bb < b);
-            counts[k].1
-        })
-        .collect()
-}
-
 #[cfg(test)]
-mod cardinality_tests {
+mod pairing_tests {
     use super::{
-        dropped_fraction_exceeded, fragment_cardinality, mod_signature, ms2pip_values, pair_key,
-        rows_to_drop, MAX_DROPPED_FRACTION,
+        dropped_fraction_exceeded, mod_signature, ms2pip_values, pair_key, rows_to_drop,
+        MAX_DROPPED_FRACTION,
     };
     use std::collections::HashMap;
 
@@ -1522,52 +1497,6 @@ mod cardinality_tests {
         // y4(2) is absent from the predictions: 0.0, never the heuristic.
         let v = ms2pip_values(&keys, &per, || unreachable!());
         assert_eq!(v, (vec![0.25, 1.0, 0.5, 0.0], false));
-    }
-
-    #[test]
-    fn counts_distinct_precursors_per_mz_bin() {
-        // Fragment m/z 100.00 shared by precursors 0 and 1 (cardinality 2);
-        // 100.004 falls in the same 0.01 Da bin (still 2); 200.00 is unique to
-        // precursor 2 (cardinality 1). A precursor counted once per bin.
-        let cid = vec![0u32, 1, 2, 0];
-        let mz = vec![100.000, 100.004, 200.000, 100.001];
-        assert_eq!(fragment_cardinality(&cid, &mz), vec![2, 2, 1, 2]);
-        assert_eq!(
-            super::fragment_cardinality_sorted(&cid, &mz),
-            vec![2, 2, 1, 2]
-        );
-    }
-
-    /// The dense count equals the sort-based one on grouped rows, repeats of a candidate
-    /// in one bin included, and rows that are not grouped fall back to the sort.
-    #[test]
-    fn dense_cardinality_matches_the_sorted_count() {
-        let mut state = 7u64;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 33) as u32
-        };
-        let (mut cid, mut mz) = (Vec::new(), Vec::new());
-        for c in 0..500u32 {
-            for _ in 0..12 {
-                cid.push(c);
-                // 300 bins, so candidates share bins and repeat within one.
-                mz.push(100.0 + f64::from(next() % 300) * 0.01 + 0.001);
-            }
-        }
-        let want = super::fragment_cardinality_sorted(&cid, &mz);
-        assert_eq!(fragment_cardinality(&cid, &mz), want);
-        assert!(want.iter().any(|&c| c > 1));
-        // Not grouped by candidate: same answer through the fallback.
-        cid.reverse();
-        cid.swap(0, 3000);
-        assert_eq!(
-            fragment_cardinality(&cid, &mz),
-            super::fragment_cardinality_sorted(&cid, &mz)
-        );
-        assert!(fragment_cardinality(&[], &[]).is_empty());
     }
 }
 
@@ -1689,7 +1618,7 @@ mod im_tests {
             artifact::fragment_library_precursors(false),
             artifact::FRAGMENT_LIBRARY_PRECURSORS
         );
-        assert_eq!(artifact::fragment_library_precursors(true).1, 2);
+        assert_eq!(artifact::fragment_library_precursors(true).1, 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1774,9 +1703,13 @@ mod im_tests {
         let t = TableFile::open(&prec).unwrap();
         assert_eq!(t.u32("base_peptide_id").unwrap(), [1, 1]);
         let ft = TableFile::open(&frag).unwrap();
-        let mz = ft.f64("mz").unwrap();
+        let mz = ft.f32("mz").unwrap();
         assert_eq!(mz.len() as u64, n_frag);
-        assert!(mz.iter().all(|m| (m - f).abs() <= 0.1), "{mz:?}");
+        assert!(!ft.has_column("name") && !ft.has_column("cardinality"));
+        assert!(
+            mz.iter().all(|&m| (f64::from(m) - f).abs() <= 0.1),
+            "{mz:?}"
+        );
         let report: serde_json::Value =
             mumdia_io::json::read_json(&format!("{prec}.report.json")).unwrap();
         assert_eq!(
@@ -1807,6 +1740,93 @@ mod im_tests {
         let (result, _, _, dir) = predict("fragmz_none", &rows, &none);
         let err = result.unwrap_err().to_string();
         assert!(err.contains("leaves no candidate"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_detectors_distinguish_legacy_and_compact_libraries() {
+        let dir = std::env::temp_dir().join(format!("mumdia_pf_schema_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+
+        let p1 = path("p1.parquet");
+        let p2 = path("p2.parquet");
+        let p3 = path("p3.parquet");
+        mumdia_io::table::write_table(&p1, vec![Col::U32("candidate_id".into(), vec![0])]).unwrap();
+        mumdia_io::table::write_table(
+            &p2,
+            vec![
+                Col::U32("candidate_id".into(), vec![0]),
+                Col::OptF64("predicted_im".into(), vec![Some(0.95)]),
+            ],
+        )
+        .unwrap();
+        mumdia_io::table::write_table(
+            &p3,
+            vec![
+                Col::U32("candidate_id".into(), vec![0]),
+                Col::OptF32("predicted_im".into(), vec![Some(0.95)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            precursors_schema(&p1).unwrap(),
+            artifact::FRAGMENT_LIBRARY_PRECURSORS
+        );
+        assert_eq!(
+            precursors_schema(&p2).unwrap(),
+            artifact::FRAGMENT_LIBRARY_PRECURSORS_V2
+        );
+        assert_eq!(
+            precursors_schema(&p3).unwrap(),
+            artifact::FRAGMENT_LIBRARY_PRECURSORS_V3
+        );
+
+        let f1_f64 = path("f1_f64.parquet");
+        let f1_name = path("f1_name.parquet");
+        let f2 = path("f2.parquet");
+        mumdia_io::table::write_table(
+            &f1_f64,
+            vec![
+                Col::U32("candidate_id".into(), vec![0]),
+                Col::F64("mz".into(), vec![250.0]),
+            ],
+        )
+        .unwrap();
+        mumdia_io::table::write_table(
+            &f1_name,
+            vec![
+                Col::U32("candidate_id".into(), vec![0]),
+                Col::F32("mz".into(), vec![250.0]),
+                Col::Str("name".into(), vec!["b2".into()]),
+            ],
+        )
+        .unwrap();
+        mumdia_io::table::write_table(
+            &f2,
+            vec![
+                Col::U32("candidate_id".into(), vec![0]),
+                Col::F32("mz".into(), vec![250.0]),
+                Col::F32("predicted_intensity".into(), vec![1.0]),
+                Col::Str("ion_type".into(), vec!["b".into()]),
+                Col::I32("ordinal".into(), vec![2]),
+                Col::I32("frag_charge".into(), vec![1]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            fragments_schema(&f1_f64).unwrap(),
+            artifact::FRAGMENT_LIBRARY_FRAGMENTS_V1
+        );
+        assert_eq!(
+            fragments_schema(&f1_name).unwrap(),
+            artifact::FRAGMENT_LIBRARY_FRAGMENTS_V1
+        );
+        assert_eq!(
+            fragments_schema(&f2).unwrap(),
+            artifact::FRAGMENT_LIBRARY_FRAGMENTS
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

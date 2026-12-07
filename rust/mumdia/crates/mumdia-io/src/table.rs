@@ -22,10 +22,10 @@ use parquet::arrow::arrow_reader::{
 use parquet::arrow::ArrowSchemaConverter;
 #[cfg(test)]
 use parquet::arrow::ArrowWriter;
-use parquet::basic::{Compression, LogicalType, Type as PhysicalType};
+use parquet::basic::{Compression, Encoding, LogicalType, Type as PhysicalType, ZstdLevel};
 use parquet::column::writer::ColumnCloseResult;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::file::statistics::Statistics;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{ColumnPath, SchemaDescriptor};
@@ -63,16 +63,31 @@ pub use crate::report::Written;
 /// change, would land near 44 GB rather than 60 -- and only to the extent they compress
 /// like a chromatogram table, which the wide feature and competed tables in that 136 GB
 /// do not.
-fn codec() -> Compression {
-    match std::env::var("MUMDIA_PARQUET_COMPRESSION")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "zstd" => Compression::ZSTD(Default::default()),
-        "uncompressed" | "none" => Compression::UNCOMPRESSED,
-        _ => Compression::SNAPPY,
+fn env_codec() -> Option<Compression> {
+    let val = std::env::var("MUMDIA_PARQUET_COMPRESSION").ok()?;
+    match val.to_ascii_lowercase().as_str() {
+        "zstd" => Some(Compression::ZSTD(Default::default())),
+        "snappy" => Some(Compression::SNAPPY),
+        "uncompressed" | "none" => Some(Compression::UNCOMPRESSED),
+        _ => None,
     }
+}
+
+fn codec() -> Compression {
+    env_codec().unwrap_or(Compression::SNAPPY)
+}
+
+/// Default compression for spectral library tables (`lib_precursors.parquet`,
+/// `lib_fragments.parquet`): `ZSTD(3)` unless `MUMDIA_PARQUET_COMPRESSION` overrides it.
+///
+/// Libraries are written once and read many times across runs, where `ZSTD(3)` combined
+/// with Float32 `mz`/`predicted_im`, plain float/sequence columns and
+/// `DELTA_BINARY_PACKED` IDs shrinks `lib_fragments` + `lib_precursors` by ~43% with
+/// faster writes than dictionary-enabled Snappy. Interstage artifacts keep the default
+/// codec (Snappy unless `MUMDIA_PARQUET_COMPRESSION` is set).
+pub fn library_codec() -> Compression {
+    env_codec()
+        .unwrap_or_else(|| Compression::ZSTD(ZstdLevel::try_new(3).expect("valid zstd level")))
 }
 
 /// One named, typed column for writing.
@@ -689,19 +704,32 @@ fn writer_props(
     row_group_rows: Option<usize>,
     plan: Option<&EncodingPlan>,
     plain: &[String],
+    delta: &[String],
+    compression: Option<Compression>,
 ) -> WriterProperties {
-    let mut b = WriterProperties::builder().set_compression(codec());
+    let mut b = WriterProperties::builder().set_compression(compression.unwrap_or_else(codec));
     if let Some(n) = row_group_rows {
         b = b
             .set_max_row_group_row_count(Some(n.max(1)))
             .set_data_page_row_count_limit(data_page_rows(n));
     }
-    let plain_leaves = plain_leaf_paths(schema, plain);
+    let plain_leaves = column_leaf_paths(schema, plain);
     for leaf in &plain_leaves {
         b = b.set_column_dictionary_enabled(leaf.clone(), false);
     }
+    let delta_leaves = column_leaf_paths(schema, delta);
+    if !delta_leaves.is_empty() {
+        // DELTA_BINARY_PACKED requires Parquet v2 data pages for clean interoperability
+        // across readers (including PyArrow).
+        b = b.set_writer_version(WriterVersion::PARQUET_2_0);
+        for leaf in &delta_leaves {
+            b = b
+                .set_column_dictionary_enabled(leaf.clone(), false)
+                .set_column_encoding(leaf.clone(), Encoding::DELTA_BINARY_PACKED);
+        }
+    }
     for leaf in float_leaves(schema) {
-        if plain_leaves.contains(&leaf.path) {
+        if plain_leaves.contains(&leaf.path) || delta_leaves.contains(&leaf.path) {
             continue;
         }
         let planned = plan.and_then(|p| p.leaf(&leaf.path));
@@ -720,9 +748,9 @@ fn writer_props(
     b.build()
 }
 
-/// The parquet leaves under the root columns of `schema` named in `plain`.
-fn plain_leaf_paths(schema: &Schema, plain: &[String]) -> Vec<ColumnPath> {
-    if plain.is_empty() {
+/// The parquet leaves under the root columns of `schema` named in `names`.
+fn column_leaf_paths(schema: &Schema, names: &[String]) -> Vec<ColumnPath> {
+    if names.is_empty() {
         return Vec::new();
     }
     let Ok(desc) = ArrowSchemaConverter::new()
@@ -734,7 +762,7 @@ fn plain_leaf_paths(schema: &Schema, plain: &[String]) -> Vec<ColumnPath> {
     (0..desc.num_columns())
         .filter(|&i| {
             let root = desc.get_column_root_idx(i);
-            plain.iter().any(|p| p == schema.field(root).name())
+            names.iter().any(|p| p == schema.field(root).name())
         })
         .map(|i| desc.column(i).path().clone())
         .collect()
@@ -822,6 +850,10 @@ enum EncoderState {
         rows: usize,
         /// [`WriteOptions::plain_column`].
         plain: Vec<String>,
+        /// [`WriteOptions::delta_column`].
+        delta: Vec<String>,
+        /// [`WriteOptions::compression`].
+        compression: Option<Compression>,
         /// [`WriteOptions::metadata`].
         metadata: Vec<(String, String)>,
         /// [`WriteOptions::row_groups_in_flight`].
@@ -844,7 +876,19 @@ impl Encoder {
                     .collect::<Vec<_>>()
             ));
         }
+        if let Some(missing) = opts.delta.iter().find(|p| schema.index_of(p).is_err()) {
+            return Err(anyhow!(
+                "WriteOptions::delta_column({missing:?}): no such column in {:?}",
+                schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().as_str())
+                    .collect::<Vec<_>>()
+            ));
+        }
         let plain = opts.plain.clone();
+        let delta = opts.delta.clone();
+        let compression = opts.compression;
         let metadata = opts.metadata.clone();
         let in_flight = opts.row_groups_in_flight;
         let row_group_rows = opts.row_group_rows;
@@ -856,12 +900,14 @@ impl Encoder {
                 pending: Vec::new(),
                 rows: 0,
                 plain,
+                delta,
+                compression,
                 metadata,
                 in_flight,
             },
             _ => {
                 let props = with_metadata(
-                    writer_props(&schema, row_group_rows, None, &plain),
+                    writer_props(&schema, row_group_rows, None, &plain, &delta, compression),
                     &metadata,
                 );
                 EncoderState::Writing(Box::new(
@@ -907,6 +953,8 @@ impl Encoder {
             row_group_rows,
             pending,
             plain,
+            delta,
+            compression,
             metadata,
             in_flight,
             ..
@@ -916,7 +964,14 @@ impl Encoder {
         };
         let plan = EncodingPlan::of(&schema, &pending, plan_sample_rows(row_group_rows));
         let props = with_metadata(
-            writer_props(&schema, Some(row_group_rows), Some(&plan), &plain),
+            writer_props(
+                &schema,
+                Some(row_group_rows),
+                Some(&plan),
+                &plain,
+                &delta,
+                compression,
+            ),
             &metadata,
         );
         let mut w = ColumnEncoder::try_new(*sink, schema, props, codec_pool())?
@@ -947,6 +1002,8 @@ pub struct WriteOptions {
     /// [`WriteOptions::row_groups_in_flight`]; 0 and 1 both mean off.
     row_groups_in_flight: usize,
     plain: Vec<String>,
+    delta: Vec<String>,
+    compression: Option<Compression>,
     metadata: Vec<(String, String)>,
 }
 
@@ -1010,6 +1067,25 @@ impl WriteOptions {
         if !self.plain.iter().any(|p| p == name) {
             self.plain.push(name.to_string());
         }
+        self
+    }
+
+    /// Write every leaf of the integer root column `name` with `DELTA_BINARY_PACKED`
+    /// encoding (dictionary off, Parquet v2 data pages). Intended for monotonic or sorted
+    /// ID columns such as `candidate_id`. A name that is not a column of the written
+    /// schema is an error when the writer opens.
+    pub fn delta_column(mut self, name: &str) -> WriteOptions {
+        if !self.delta.iter().any(|p| p == name) {
+            self.delta.push(name.to_string());
+        }
+        self
+    }
+
+    /// Override the Parquet compression codec for this writer (default: Snappy unless
+    /// `MUMDIA_PARQUET_COMPRESSION` is set). Callers writing spectral libraries pass
+    /// [`library_codec`] so `MUMDIA_PARQUET_COMPRESSION` continues to take precedence.
+    pub fn compression(mut self, compression: Compression) -> WriteOptions {
+        self.compression = Some(compression);
         self
     }
 
@@ -1301,6 +1377,17 @@ pub fn write_table_hashed(path: &str, cols: Vec<Col>) -> Result<Written> {
     write_table_to(TableWriter::new(path).with_content_hash(), path, cols)?.close_hashed()
 }
 
+/// [`write_table_hashed`] with explicit [`WriteOptions`] (content hashing is always
+/// enabled).
+pub fn write_table_hashed_with(path: &str, cols: Vec<Col>, opts: WriteOptions) -> Result<Written> {
+    write_table_to(
+        TableWriter::with_options(path, opts.content_hash()),
+        path,
+        cols,
+    )?
+    .close_hashed()
+}
+
 /// Feed `cols` to `w` in [`WRITE_TABLE_CHUNK_ROWS`] chunks, leaving it open.
 fn write_table_to(mut w: TableWriter, path: &str, cols: Vec<Col>) -> Result<TableWriter> {
     let nrows = validate_cols(path, &cols)?;
@@ -1339,8 +1426,19 @@ pub fn write_table_chunked_hashed(
     nrows: usize,
     chunk: impl FnMut(std::ops::Range<usize>) -> Result<Vec<Col>>,
 ) -> Result<Written> {
+    write_table_chunked_hashed_with(path, nrows, WriteOptions::default(), chunk)
+}
+
+/// [`write_table_chunked_hashed`] with explicit [`WriteOptions`] (content hashing is
+/// always enabled).
+pub fn write_table_chunked_hashed_with(
+    path: &str,
+    nrows: usize,
+    opts: WriteOptions,
+    chunk: impl FnMut(std::ops::Range<usize>) -> Result<Vec<Col>>,
+) -> Result<Written> {
     write_table_chunked_to(
-        TableWriter::new(path).with_content_hash(),
+        TableWriter::with_options(path, opts.content_hash()),
         path,
         nrows,
         chunk,
@@ -1402,13 +1500,19 @@ pub struct TableWriter {
 impl TableWriter {
     /// Create a writer for `path`. Nothing is opened until the first chunk arrives.
     pub fn new(path: &str) -> TableWriter {
+        Self::with_options(path, WriteOptions::default())
+    }
+
+    /// Create a writer for `path` with explicit [`WriteOptions`]. Nothing is opened until
+    /// the first chunk arrives.
+    pub fn with_options(path: &str, opts: WriteOptions) -> TableWriter {
         TableWriter {
             path: path.to_string(),
             schema: None,
             writer: None,
             target: None,
             rows: 0,
-            opts: WriteOptions::default(),
+            opts,
         }
     }
 
@@ -1669,6 +1773,19 @@ pub fn column_names(path: &str) -> Result<Vec<String>> {
         .iter()
         .map(|f| f.name().clone())
         .collect())
+}
+
+/// Arrow data type of `col` straight from the parquet footer metadata (`None` if absent),
+/// without decoding any column data.
+pub fn column_type(path: &str, col: &str) -> Result<Option<DataType>> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {path}"))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .with_context(|| format!("reading parquet footer {path}"))?;
+    Ok(builder
+        .schema()
+        .field_with_name(col)
+        .ok()
+        .map(|f| f.data_type().clone()))
 }
 
 /// Load `file`'s footer, with every top-level `LargeUtf8` column of its Arrow schema read
@@ -2381,6 +2498,11 @@ impl StrInterner {
                 }
             }
         }
+    }
+
+    /// The string previously assigned `id` by [`StrInterner::intern`] or [`StrInterner::row`].
+    pub fn value(&self, id: u32) -> &str {
+        &self.values[id as usize]
     }
 
     /// Distinct values interned so far.

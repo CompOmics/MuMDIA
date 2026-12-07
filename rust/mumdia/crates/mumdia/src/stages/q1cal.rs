@@ -978,6 +978,7 @@ fn read_all_fragments(path: &str, cids: &[u32]) -> Result<Vec<Vec<DecisionFrag>>
     }
     let t = TableFile::open(path).with_context(|| format!("q1-calibrate: reading {path}"))?;
     let has_name = t.has_column("name");
+    let has_frag_charge = !has_name && t.has_column("frag_charge");
     let parts = t.row_group_parts()?;
     let found: Vec<Result<Vec<(u32, DecisionFrag)>>> = parts
         .par_iter()
@@ -985,15 +986,23 @@ fn read_all_fragments(path: &str, cids: &[u32]) -> Result<Vec<Vec<DecisionFrag>>
             let cid = p.u32("candidate_id")?;
             let mz = p.f64_widening("mz")?;
             let pi = p.f64_widening("predicted_intensity")?;
-            let names = if has_name {
+            let charges: Vec<i32> = if has_name {
                 p.str("name")?
+                    .iter()
+                    .map(|n| q1frag::frag_charge_of(n))
+                    .collect()
+            } else if has_frag_charge {
+                p.i32("frag_charge")?
+                    .into_iter()
+                    .map(|z| z.max(1))
+                    .collect()
             } else {
-                vec![String::new(); cid.len()]
+                vec![1; cid.len()]
             };
             Ok((0..cid.len())
                 .filter_map(|i| {
                     let s = *slot.get(cid[i] as usize)?;
-                    (s != u32::MAX).then(|| (s, (mz[i], pi[i], q1frag::frag_charge_of(&names[i]))))
+                    (s != u32::MAX).then(|| (s, (mz[i], pi[i], charges[i])))
                 })
                 .collect())
         })
@@ -2151,5 +2160,31 @@ mod tests {
             belong as f64 > 0.85 * planted as f64,
             "{belong} of {planted} planted fragments belong"
         );
+    }
+
+    #[test]
+    fn read_all_fragments_uses_frag_charge_on_v2_tables_without_name() {
+        let dir = std::env::temp_dir().join(format!("mumdia_q1cal_v2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("frag_v2.parquet").to_string_lossy().into_owned();
+        use mumdia_io::table::Col;
+        mumdia_io::table::write_table(
+            &p,
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 0, 1]),
+                Col::F32("mz".into(), vec![300.5, 450.25, 512.75]),
+                Col::F32("predicted_intensity".into(), vec![1.0, 0.6, 0.8]),
+                Col::Str("ion_type".into(), vec!["b".into(), "y".into(), "y".into()]),
+                Col::I32("ordinal".into(), vec![3, 7, 5]),
+                Col::I32("frag_charge".into(), vec![1, 2, 0]),
+            ],
+        )
+        .unwrap();
+        let got = read_all_fragments(&p, &[0, 1]).unwrap();
+        assert_eq!(got[0], vec![(300.5, 1.0, 1), (450.25, 0.6_f32 as f64, 2)]);
+        // Non-positive frag_charge clamps to 1, matching legacy missing-name behaviour.
+        assert_eq!(got[1], vec![(512.75, 0.8_f32 as f64, 1)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

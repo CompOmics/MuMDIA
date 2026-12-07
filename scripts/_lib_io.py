@@ -8,8 +8,10 @@ library helpers silently produced libraries the engine refuses to load. The fail
 is version-dependent, which is worse than a plain bug: it works for whoever wrote
 the script and fails for the next person, at load time, on a file that looks fine.
 
-`write_engine_parquet` narrows the large variants back and pins snappy, so a helper
-cannot emit a library the engine will not read.
+`write_engine_parquet` narrows the large variants back and writes compact `ZSTD(3)`
+Parquet (matching `mumdia-io`'s `library_codec`, overridable via
+`MUMDIA_PARQUET_COMPRESSION`) with plain floats/sequences and `DELTA_BINARY_PACKED`
+integer ID columns, so a helper cannot emit a library the engine will not read.
 
 Shared rather than copied into each helper because it is a correctness contract:
 four copies would drift, and the one that drifts is the one that produces an
@@ -116,13 +118,73 @@ def to_engine_table(df) -> pa.Table:
     return pa.concat_tables(parts)
 
 
+_DELTA_ID_COLS = ("candidate_id", "peptidoform_id", "base_peptide_id")
+_PLAIN_COLS = frozenset((
+    "mz", "predicted_intensity", "predicted_irt", "predicted_im",
+    "precursor_mz", "peptidoform",
+))
+
+
+def library_compression() -> tuple[str, int | None]:
+    """Default Parquet codec for spectral library tables: `ZSTD(3)`.
+
+    Matches `mumdia_io::table::library_codec` and honours `MUMDIA_PARQUET_COMPRESSION`
+    (`zstd` -> level 1, `snappy`, `uncompressed`/`none`).
+    """
+    val = (os.environ.get("MUMDIA_PARQUET_COMPRESSION") or "").strip().lower()
+    if val == "snappy":
+        return ("snappy", None)
+    if val in ("uncompressed", "none"):
+        return ("none", None)
+    if val == "zstd":
+        return ("zstd", 1)
+    return ("zstd", 3)
+
+
+def library_writer_kwargs(schema: pa.Schema) -> dict:
+    """`pq.write_table` / `pq.ParquetWriter` options for compact spectral libraries.
+
+    Disables dictionary encoding on continuous float columns and `peptidoform` (so ZSTD
+    LZ77 compresses adjacent similar sequences directly), and uses `DELTA_BINARY_PACKED`
+    (Parquet v2 data pages) on integer ID columns when present.
+    """
+    comp, level = library_compression()
+    kwargs: dict = {"compression": comp}
+    if level is not None:
+        kwargs["compression_level"] = level
+    names = schema.names
+    delta = {
+        c: "DELTA_BINARY_PACKED"
+        for c in _DELTA_ID_COLS
+        if c in names and pa.types.is_integer(schema.field(c).type)
+    }
+    no_dict = _PLAIN_COLS | set(delta)
+    dict_cols = [
+        c for c in names
+        if c not in no_dict
+        and not pa.types.is_boolean(schema.field(c).type)
+        and not pa.types.is_null(schema.field(c).type)
+    ]
+    kwargs["use_dictionary"] = dict_cols if dict_cols else False
+    if delta:
+        kwargs["column_encoding"] = delta
+        kwargs["data_page_version"] = "2.0"
+    return kwargs
+
+
+def open_library_writer(path, schema: pa.Schema) -> pq.ParquetWriter:
+    """Open a streaming `pq.ParquetWriter` configured with `library_writer_kwargs`."""
+    return pq.ParquetWriter(str(path), schema, **library_writer_kwargs(schema))
+
+
 def write_engine_parquet(df, path) -> None:
-    """Write `df` to `path` as snappy parquet with 32-bit-offset string columns.
+    """Write `df` to `path` as compact library parquet with 32-bit-offset string columns.
 
     Use this instead of `df.to_parquet(path, index=False)` anywhere the output is
     read back by the engine.
     """
-    pq.write_table(to_engine_table(df), str(path), compression="snappy")
+    tbl = to_engine_table(df)
+    pq.write_table(tbl, str(path), **library_writer_kwargs(tbl.schema))
 
 
 @contextlib.contextmanager
@@ -144,7 +206,8 @@ def atomic_output(path):
 
 def write_engine_table(table, path) -> None:
     """As `write_engine_parquet`, for a caller that already holds an arrow Table."""
-    pq.write_table(narrow_table(table), str(path), compression="snappy")
+    tbl = narrow_table(table)
+    pq.write_table(tbl, str(path), **library_writer_kwargs(tbl.schema))
 
 
 def sort_fragments_by_candidate(path, buckets: int = 64, tmp_dir=None) -> int:
@@ -210,7 +273,7 @@ def sort_fragments_by_candidate(path, buckets: int = 64, tmp_dir=None) -> int:
         # open file.
         pf.close()
         out = str(path) + ".sorted.tmp"
-        writer = pq.ParquetWriter(out, schema, compression="snappy")
+        writer = open_library_writer(out, schema)
         written = 0
         try:
             for k in range(buckets):
@@ -261,30 +324,24 @@ def il_key(sequence: str) -> str:
     return sequence.replace("I", "L")
 
 
-# The fragment table every helper writes.
+# The v2 fragment table every helper writes (`fragment_library_fragments` v2): Float32
+# `mz` (<= 0.060 ppm max rounding error; exact for DIA-NN's Float32 predictions), omitting
+# the redundant `name` column (synthesised on load from `ion_type`/`ordinal`/`frag_charge`)
+# and unused diagnostic `cardinality` column.
 FRAGMENT_SCHEMA = pa.schema([
     pa.field("candidate_id", pa.uint32(), False),
-    pa.field("mz", pa.float64(), False),
+    pa.field("mz", pa.float32(), False),
     pa.field("predicted_intensity", pa.float32(), False),
-    pa.field("name", pa.string(), False),
     pa.field("ion_type", pa.string(), False),
     pa.field("ordinal", pa.int32(), False),
     pa.field("frag_charge", pa.int32(), False),
-    pa.field("cardinality", pa.int32(), False),
 ])
-# 0.01 Da bins for the fragment cardinality; wide enough for any fragment m/z.
-MZ_BIN_MAX = 1_000_000
 
 
-def mz_bins(mz):
-    """0.01 Da bin of each fragment m/z, computed in float32 as the DIA-NN column is stored:
-    the previous implementation multiplied the float32 pandas column by 100.0 and rounded in
-    float32, and a bin that rounds differently in float64 would change `cardinality` for the
-    same library, which is a feature downstream."""
-    import numpy as np
-
-    b = np.round(np.asarray(mz, dtype=np.float32) * np.float32(100.0)).astype(np.int64)
-    return np.clip(b, 0, MZ_BIN_MAX - 1)
+def normalize_fragment_table(table: pa.Table) -> pa.Table:
+    """Project and cast a fragment batch (legacy v1 or v2) onto `FRAGMENT_SCHEMA`."""
+    t = narrow_table(table.select(FRAGMENT_SCHEMA.names))
+    return t if t.schema == FRAGMENT_SCHEMA else t.cast(FRAGMENT_SCHEMA)
 
 
 # ---------------------------------------------------------------------------------------

@@ -15,7 +15,9 @@
 //! fallback, docs/09_extract.md), which keeps the index run-independent.
 
 use anyhow::Result;
-use arrow::array::{Array, ArrayRef, Float32Array, Float64Array, StringArray, UInt32Array};
+use arrow::array::{
+    Array, ArrayRef, Float32Array, Float64Array, Int32Array, StringArray, UInt32Array,
+};
 use mumdia_core::constants::ppm_bounds;
 use mumdia_io::table::{require_no_nulls, TableFile};
 use rayon::prelude::*;
@@ -556,10 +558,11 @@ fn load_fragments(
         int: payload.then_some(&mut frag_int[..]),
         name_id: payload.then_some(&mut frag_name_id[..]),
     };
+    let has_name = ft.has_column("name");
     let frag_name_dict = if parts.len() > 1 && ascending_across(&infos) {
-        place_sorted_parts(&parts, &part_row0, &infos, &range, out)?
+        place_sorted_parts(&parts, &part_row0, &infos, &range, has_name, out)?
     } else {
-        scatter_serial(&ft, &range, &frag_offsets, out)?
+        scatter_serial(&ft, &range, &frag_offsets, has_name, out)?
     };
     Ok(FragmentColumns {
         frag_offsets,
@@ -570,9 +573,22 @@ fn load_fragments(
     })
 }
 
-/// The columns pass 2 reads, on every load: the m/z-only load reads the payload too, to
-/// check it, and does not store it.
-const PASS2_COLUMNS: &[&str] = &["candidate_id", "mz", "predicted_intensity", "name"];
+/// The columns pass 2 reads for a v1 fragment table (which stores `name` directly).
+/// Every load reads the payload too, to check it, even when an m/z-only load drops it.
+const PASS2_COLUMNS_V1: &[&str] = &["candidate_id", "mz", "predicted_intensity", "name"];
+const PASS2_DICT_V1: &[&str] = &["name"];
+
+/// The columns pass 2 reads for a v2 fragment table (which omits `name` and synthesises
+/// it on load from `ion_type`, `ordinal` and `frag_charge`).
+const PASS2_COLUMNS_V2: &[&str] = &[
+    "candidate_id",
+    "mz",
+    "predicted_intensity",
+    "ion_type",
+    "ordinal",
+    "frag_charge",
+];
+const PASS2_DICT_V2: &[&str] = &["ion_type"];
 
 /// Pass 2's output arrays; the payload ones are `None` on an m/z-only load.
 struct FragOut<'a> {
@@ -756,6 +772,7 @@ fn place_sorted_parts(
     part_row0: &[usize],
     infos: &[PartInfo],
     range: &FragRange,
+    has_name: bool,
     out: FragOut,
 ) -> Result<Vec<String>> {
     let lens: Vec<usize> = infos.iter().map(|i| i.kept).collect();
@@ -771,7 +788,7 @@ fn place_sorted_parts(
         .collect();
     let placed: Vec<(Vec<String>, Option<&mut [u16]>)> = crate::colread::first_err(
         jobs.into_par_iter()
-            .map(|(part, row0, mz, int, ids)| place_part(part, row0, range, mz, int, ids))
+            .map(|(part, row0, mz, int, ids)| place_part(part, row0, range, has_name, mz, int, ids))
             .collect(),
     )?;
     // Merge the parts' dictionaries in part order: that is first appearance over the kept
@@ -806,51 +823,51 @@ fn place_part<'a>(
     part: &TableFile,
     row0: usize,
     range: &FragRange,
+    has_name: bool,
     mz_out: &mut [f32],
     mut int_out: Option<&mut [f32]>,
     mut id_out: Option<&'a mut [u16]>,
 ) -> Result<(Vec<String>, Option<&'a mut [u16]>)> {
-    let mut names = mumdia_io::table::StrInterner::new();
+    let mut names = FragNameInterner::default();
     let mut j = 0usize;
     let changed = || anyhow::anyhow!("fragment table {} changed between passes", range.fragments);
-    crate::colread::for_each_zipped(
-        part,
-        PASS2_COLUMNS,
-        &["name"],
-        FRAG_BATCH_ROWS,
-        |base, cols| {
-            let batch = FragBatch::of(cols, range.fragments, row0 + base)?;
-            names.begin(&batch.name);
-            for k in 0..batch.len() {
-                // Pass 1 already refused an out-of-range id on a full load, so one here
-                // means the file changed under the load.
-                if range
-                    .local(batch.cid.value(k) as usize, row0 + base + k)
-                    .map_err(|_| changed())?
-                    .is_none()
-                {
-                    continue;
-                }
-                if j >= mz_out.len() {
-                    return Err(changed());
-                }
-                // NULLs were rejected above, so the physical values are the values.
-                mz_out[j] = batch.mz.value(k) as f32;
-                if let Some(int_out) = int_out.as_deref_mut() {
-                    int_out[j] = batch.int.value(k);
-                }
-                // Interned on every load, stored on a payload load: the name limit is a
-                // property of the table, not of what this load keeps.
-                let id = batch.name_id(&mut names, k, range.fragments, row0 + base)?;
-                let id = frag_name_id_u16(id)?;
-                if let Some(id_out) = id_out.as_deref_mut() {
-                    id_out[j] = id;
-                }
-                j += 1;
+    let (columns, dict_cols) = if has_name {
+        (PASS2_COLUMNS_V1, PASS2_DICT_V1)
+    } else {
+        (PASS2_COLUMNS_V2, PASS2_DICT_V2)
+    };
+    crate::colread::for_each_zipped(part, columns, dict_cols, FRAG_BATCH_ROWS, |base, cols| {
+        let batch = FragBatch::of(cols, has_name, range.fragments, row0 + base)?;
+        names.begin(&batch.name);
+        for k in 0..batch.len() {
+            // Pass 1 already refused an out-of-range id on a full load, so one here
+            // means the file changed under the load.
+            if range
+                .local(batch.cid.value(k) as usize, row0 + base + k)
+                .map_err(|_| changed())?
+                .is_none()
+            {
+                continue;
             }
-            Ok(())
-        },
-    )?;
+            if j >= mz_out.len() {
+                return Err(changed());
+            }
+            // NULLs were rejected above, so the physical values are the values.
+            mz_out[j] = batch.mz.value(k);
+            if let Some(int_out) = int_out.as_deref_mut() {
+                int_out[j] = batch.int.value(k);
+            }
+            // Interned on every load, stored on a payload load: the name limit is a
+            // property of the table, not of what this load keeps.
+            let id = names.row(&batch.name, k, range.fragments, row0 + base)?;
+            let id = frag_name_id_u16(id)?;
+            if let Some(id_out) = id_out.as_deref_mut() {
+                id_out[j] = id;
+            }
+            j += 1;
+        }
+        Ok(())
+    })?;
     if j != mz_out.len() {
         return Err(changed());
     }
@@ -862,6 +879,7 @@ fn scatter_serial(
     ft: &TableFile,
     range: &FragRange,
     frag_offsets: &crate::offsets::Offsets,
+    has_name: bool,
     out: FragOut,
 ) -> Result<Vec<String>> {
     let FragOut {
@@ -870,48 +888,46 @@ fn scatter_serial(
         mut name_id,
     } = out;
     let payload = int.is_some();
-    // Interned through the column's dictionary (`batches_dict`): the name column is a few
-    // hundred distinct values over every fragment row, so a row costs an i32 key lookup in
-    // a per-batch memo rather than a SipHash of its text, and the ids are still assigned
-    // in first-appearance order over the KEPT rows, exactly as the per-row map assigned
-    // them.
-    let mut names = mumdia_io::table::StrInterner::new();
+    // Interned through the column's dictionary (`batches_dict`): on v1 the `name` column
+    // is a few hundred distinct values, and on v2 `(ion_type, ordinal, frag_charge)` is
+    // memoised through a small tuple map after resolving the dictionary-encoded `ion_type`.
+    // In both cases ids are assigned in first-appearance order over the KEPT rows.
+    let mut names = FragNameInterner::default();
     let mut cursor = frag_offsets.cursors();
-    crate::colread::for_each_zipped(
-        ft,
-        PASS2_COLUMNS,
-        &["name"],
-        FRAG_BATCH_ROWS,
-        |base, cols| {
-            let batch = FragBatch::of(cols, range.fragments, base)?;
-            names.begin(&batch.name);
-            for k in 0..batch.len() {
-                let c = batch.cid.value(k) as usize;
-                let Some(c) = range.local(c, base + k).map_err(|_| {
-                    anyhow::anyhow!(
-                        "fragment table changed between passes: candidate_id {c} >= {}",
-                        range.ncand
-                    )
-                })?
-                else {
-                    continue;
-                };
-                let pos = cursor.next(c);
-                // NULLs were rejected above, so the physical values are the values.
-                frag_mz[pos] = batch.mz.value(k) as f32;
-                if let Some(frag_int) = int.as_deref_mut() {
-                    frag_int[pos] = batch.int.value(k);
-                }
-                // Interned on every load, stored on a payload load (see `place_part`).
-                let id = batch.name_id(&mut names, k, range.fragments, base)?;
-                let id = frag_name_id_u16(id)?;
-                if let Some(frag_name_id) = name_id.as_deref_mut() {
-                    frag_name_id[pos] = id;
-                }
+    let (columns, dict_cols) = if has_name {
+        (PASS2_COLUMNS_V1, PASS2_DICT_V1)
+    } else {
+        (PASS2_COLUMNS_V2, PASS2_DICT_V2)
+    };
+    crate::colread::for_each_zipped(ft, columns, dict_cols, FRAG_BATCH_ROWS, |base, cols| {
+        let batch = FragBatch::of(cols, has_name, range.fragments, base)?;
+        names.begin(&batch.name);
+        for k in 0..batch.len() {
+            let c = batch.cid.value(k) as usize;
+            let Some(c) = range.local(c, base + k).map_err(|_| {
+                anyhow::anyhow!(
+                    "fragment table changed between passes: candidate_id {c} >= {}",
+                    range.ncand
+                )
+            })?
+            else {
+                continue;
+            };
+            let pos = cursor.next(c);
+            // NULLs were rejected above, so the physical values are the values.
+            frag_mz[pos] = batch.mz.value(k);
+            if let Some(frag_int) = int.as_deref_mut() {
+                frag_int[pos] = batch.int.value(k);
             }
-            Ok(())
-        },
-    )?;
+            // Interned on every load, stored on a payload load (see `place_part`).
+            let id = names.row(&batch.name, k, range.fragments, base)?;
+            let id = frag_name_id_u16(id)?;
+            if let Some(frag_name_id) = name_id.as_deref_mut() {
+                frag_name_id[pos] = id;
+            }
+        }
+        Ok(())
+    })?;
     Ok(if payload {
         names.into_values()
     } else {
@@ -919,34 +935,158 @@ fn scatter_serial(
     })
 }
 
-/// One decoded batch of the four fragment columns, type-checked, NULL-checked and
-/// finiteness-checked. Every load reads and checks all four; an m/z-only load then stores
-/// only the m/z.
+/// Zero-allocation view over either a v2 `Float32` or a legacy v1 `Float64` fragment `mz`
+/// column.
+enum MzCol<'a> {
+    F32(&'a Float32Array),
+    F64(&'a Float64Array),
+}
+
+impl<'a> MzCol<'a> {
+    fn of(col: &'a ArrayRef) -> Option<MzCol<'a>> {
+        if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+            return Some(MzCol::F32(a));
+        }
+        col.as_any().downcast_ref::<Float64Array>().map(MzCol::F64)
+    }
+
+    fn as_array(&self) -> &'a dyn Array {
+        match self {
+            MzCol::F32(a) => *a,
+            MzCol::F64(a) => *a,
+        }
+    }
+
+    #[inline]
+    fn value(&self, k: usize) -> f32 {
+        match self {
+            MzCol::F32(a) => a.value(k),
+            MzCol::F64(a) => a.value(k) as f32,
+        }
+    }
+
+    fn display_value(&self, k: usize) -> f64 {
+        match self {
+            MzCol::F32(a) => f64::from(a.value(k)),
+            MzCol::F64(a) => a.value(k),
+        }
+    }
+
+    fn first_non_finite(&self) -> Option<usize> {
+        match self {
+            MzCol::F32(a) => a.values().iter().position(|x| !x.is_finite()),
+            MzCol::F64(a) => a.values().iter().position(|x| !x.is_finite()),
+        }
+    }
+}
+
+/// Source of fragment ion names in a decoded batch: legacy v1 `name` text or v2
+/// `(ion_type, ordinal, frag_charge)` triples synthesised on load (`b3`, `y5^2`).
+enum FragNameCol<'a> {
+    Direct(mumdia_io::table::StrBatch<'a>),
+    Parts {
+        ion: mumdia_io::table::StrBatch<'a>,
+        ordinal: &'a Int32Array,
+        charge: &'a Int32Array,
+    },
+}
+
+/// First-appearance fragment name interner supporting both v1 `name` columns and v2
+/// `(ion_type, ordinal, frag_charge)` synthesis without allocating per row.
+#[derive(Default)]
+struct FragNameInterner {
+    names: mumdia_io::table::StrInterner,
+    ions: mumdia_io::table::StrInterner,
+    synth: std::collections::HashMap<(u32, i32, i32), u32>,
+}
+
+impl FragNameInterner {
+    fn begin(&mut self, col: &FragNameCol<'_>) {
+        match col {
+            FragNameCol::Direct(s) => self.names.begin(s),
+            FragNameCol::Parts { ion, .. } => self.ions.begin(ion),
+        }
+    }
+
+    #[inline]
+    fn row(
+        &mut self,
+        col: &FragNameCol<'_>,
+        k: usize,
+        fragments: &str,
+        row_base: usize,
+    ) -> Result<u32> {
+        match col {
+            FragNameCol::Direct(s) => self.names.row(s, k).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "fragment column 'name' has a NULL dictionary value at row {} in {fragments}",
+                    row_base + k
+                )
+            }),
+            FragNameCol::Parts {
+                ion,
+                ordinal,
+                charge,
+            } => {
+                let ion_id = self.ions.row(ion, k).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "fragment column 'ion_type' has a NULL dictionary value at row {} in \
+                         {fragments}",
+                        row_base + k
+                    )
+                })?;
+                let ord = ordinal.value(k);
+                let ch = charge.value(k);
+                if let Some(&id) = self.synth.get(&(ion_id, ord, ch)) {
+                    return Ok(id);
+                }
+                let sym = self.ions.value(ion_id);
+                let text = if ch > 1 {
+                    format!("{sym}{ord}^{ch}")
+                } else {
+                    format!("{sym}{ord}")
+                };
+                let id = self.names.intern(&text);
+                self.synth.insert((ion_id, ord, ch), id);
+                Ok(id)
+            }
+        }
+    }
+
+    fn into_values(self) -> Vec<String> {
+        self.names.into_values()
+    }
+}
+
+/// One decoded batch of the fragment columns, type-checked, NULL-checked and
+/// finiteness-checked. Every load reads and checks all columns; an m/z-only load then
+/// stores only the m/z.
 struct FragBatch<'a> {
     cid: &'a UInt32Array,
-    mz: &'a Float64Array,
+    mz: MzCol<'a>,
     int: &'a Float32Array,
-    name: mumdia_io::table::StrBatch<'a>,
+    name: FragNameCol<'a>,
 }
 
 impl<'a> FragBatch<'a> {
-    /// `cols` is `[candidate_id, mz, predicted_intensity, name]` ([`PASS2_COLUMNS`]);
-    /// `row_base` is the handle row of the batch's first row, for the messages.
-    fn of(cols: &'a [ArrayRef], fragments: &str, row_base: usize) -> Result<FragBatch<'a>> {
+    /// `cols` matches [`PASS2_COLUMNS_V1`] when `has_name` is true, or [`PASS2_COLUMNS_V2`]
+    /// otherwise; `row_base` is the handle row of the batch's first row, for the messages.
+    fn of(
+        cols: &'a [ArrayRef],
+        has_name: bool,
+        fragments: &str,
+        row_base: usize,
+    ) -> Result<FragBatch<'a>> {
         let a_cid = cols[0]
             .as_any()
             .downcast_ref::<UInt32Array>()
             .ok_or_else(|| anyhow::anyhow!("fragment column 'candidate_id' is not u32"))?;
-        let a_mz = cols[1]
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .ok_or_else(|| anyhow::anyhow!("fragment column 'mz' is not f64"))?;
+        let a_mz = MzCol::of(&cols[1])
+            .ok_or_else(|| anyhow::anyhow!("fragment column 'mz' is not f32 or f64"))?;
         let a_int = cols[2]
             .as_any()
             .downcast_ref::<Float32Array>()
             .ok_or_else(|| anyhow::anyhow!("fragment column 'predicted_intensity' is not f32"))?;
-        let name = mumdia_io::table::StrBatch::of(&cols[3])
-            .ok_or_else(|| anyhow::anyhow!("fragment column 'name' is not utf8"))?;
         // NULLs in every required column: the finiteness checks below run on physical
         // buffers, where a NULL is a perfectly finite 0.0, and the fill used to turn NULLs
         // into NaN and "" instead of refusing them (docs/29 #2).
@@ -967,46 +1107,113 @@ impl<'a> FragBatch<'a> {
         // names depends on where the batch boundaries fall, which differs between the
         // serial pass and the parted one. This way both report the first defective row of
         // the file.
-        let first = [
-            first_null(a_cid),
-            first_null(a_mz),
-            first_null(a_int),
-            first_null(cols[3].as_ref()),
-            first_null_dict_value(cols[3].as_ref(), &name),
-            a_mz.values().iter().position(|x| !x.is_finite()),
-            a_int.values().iter().position(|x| !x.is_finite()),
-        ]
-        .into_iter()
-        .enumerate()
-        .filter_map(|(check, row)| row.map(|row| (row, check)))
-        .min();
-        if let Some((k, check)) = first {
-            match check {
-                0 => require_no_nulls(a_cid, "candidate_id", fragments, row_base)?,
-                1 => require_no_nulls(a_mz, "mz", fragments, row_base)?,
-                2 => require_no_nulls(a_int, "predicted_intensity", fragments, row_base)?,
-                3 => require_no_nulls(cols[3].as_ref(), "name", fragments, row_base)?,
-                4 => anyhow::bail!(
-                    "fragment column 'name' has a NULL dictionary value at row {} in {fragments}",
-                    row_base + k
-                ),
-                5 => anyhow::bail!(
-                    "library column 'mz' has a non-finite value ({}) for candidate_id {} in \
-                     {fragments}; a Parquet NULL decodes to NaN, and a NaN here silently \
-                     means \"matches everything\" downstream rather than an error. Fix or \
-                     drop the row",
-                    a_mz.value(k),
-                    a_cid.value(k)
-                ),
-                _ => anyhow::bail!(
-                    "library column 'predicted_intensity' has a non-finite value ({}) for \
-                     candidate_id {} in {fragments}; a Parquet NULL decodes to NaN, and a \
-                     NaN here sorts ahead of every real intensity. Fix or drop the row",
-                    a_int.value(k),
-                    a_cid.value(k)
-                ),
+        let name = if has_name {
+            let name = mumdia_io::table::StrBatch::of(&cols[3])
+                .ok_or_else(|| anyhow::anyhow!("fragment column 'name' is not utf8"))?;
+            let first = [
+                first_null(a_cid),
+                first_null(a_mz.as_array()),
+                first_null(a_int),
+                first_null(cols[3].as_ref()),
+                first_null_dict_value(cols[3].as_ref(), &name),
+                a_mz.first_non_finite(),
+                a_int.values().iter().position(|x| !x.is_finite()),
+            ]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(check, row)| row.map(|row| (row, check)))
+            .min();
+            if let Some((k, check)) = first {
+                match check {
+                    0 => require_no_nulls(a_cid, "candidate_id", fragments, row_base)?,
+                    1 => require_no_nulls(a_mz.as_array(), "mz", fragments, row_base)?,
+                    2 => require_no_nulls(a_int, "predicted_intensity", fragments, row_base)?,
+                    3 => require_no_nulls(cols[3].as_ref(), "name", fragments, row_base)?,
+                    4 => anyhow::bail!(
+                        "fragment column 'name' has a NULL dictionary value at row {} in \
+                         {fragments}",
+                        row_base + k
+                    ),
+                    5 => anyhow::bail!(
+                        "library column 'mz' has a non-finite value ({}) for candidate_id {} in \
+                         {fragments}; a Parquet NULL decodes to NaN, and a NaN here silently \
+                         means \"matches everything\" downstream rather than an error. Fix or \
+                         drop the row",
+                        a_mz.display_value(k),
+                        a_cid.value(k)
+                    ),
+                    _ => anyhow::bail!(
+                        "library column 'predicted_intensity' has a non-finite value ({}) for \
+                         candidate_id {} in {fragments}; a Parquet NULL decodes to NaN, and a \
+                         NaN here sorts ahead of every real intensity. Fix or drop the row",
+                        a_int.value(k),
+                        a_cid.value(k)
+                    ),
+                }
             }
-        }
+            FragNameCol::Direct(name)
+        } else {
+            let ion = mumdia_io::table::StrBatch::of(&cols[3])
+                .ok_or_else(|| anyhow::anyhow!("fragment column 'ion_type' is not utf8"))?;
+            let a_ord = cols[4]
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| anyhow::anyhow!("fragment column 'ordinal' is not i32"))?;
+            let a_chg = cols[5]
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| anyhow::anyhow!("fragment column 'frag_charge' is not i32"))?;
+            let first = [
+                first_null(a_cid),
+                first_null(a_mz.as_array()),
+                first_null(a_int),
+                first_null(cols[3].as_ref()),
+                first_null_dict_value(cols[3].as_ref(), &ion),
+                first_null(a_ord),
+                first_null(a_chg),
+                a_mz.first_non_finite(),
+                a_int.values().iter().position(|x| !x.is_finite()),
+            ]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(check, row)| row.map(|row| (row, check)))
+            .min();
+            if let Some((k, check)) = first {
+                match check {
+                    0 => require_no_nulls(a_cid, "candidate_id", fragments, row_base)?,
+                    1 => require_no_nulls(a_mz.as_array(), "mz", fragments, row_base)?,
+                    2 => require_no_nulls(a_int, "predicted_intensity", fragments, row_base)?,
+                    3 => require_no_nulls(cols[3].as_ref(), "ion_type", fragments, row_base)?,
+                    4 => anyhow::bail!(
+                        "fragment column 'ion_type' has a NULL dictionary value at row {} in \
+                         {fragments}",
+                        row_base + k
+                    ),
+                    5 => require_no_nulls(a_ord, "ordinal", fragments, row_base)?,
+                    6 => require_no_nulls(a_chg, "frag_charge", fragments, row_base)?,
+                    7 => anyhow::bail!(
+                        "library column 'mz' has a non-finite value ({}) for candidate_id {} in \
+                         {fragments}; a Parquet NULL decodes to NaN, and a NaN here silently \
+                         means \"matches everything\" downstream rather than an error. Fix or \
+                         drop the row",
+                        a_mz.display_value(k),
+                        a_cid.value(k)
+                    ),
+                    _ => anyhow::bail!(
+                        "library column 'predicted_intensity' has a non-finite value ({}) for \
+                         candidate_id {} in {fragments}; a Parquet NULL decodes to NaN, and a \
+                         NaN here sorts ahead of every real intensity. Fix or drop the row",
+                        a_int.value(k),
+                        a_cid.value(k)
+                    ),
+                }
+            }
+            FragNameCol::Parts {
+                ion,
+                ordinal: a_ord,
+                charge: a_chg,
+            }
+        };
         Ok(FragBatch {
             cid: a_cid,
             mz: a_mz,
@@ -1017,22 +1224,6 @@ impl<'a> FragBatch<'a> {
 
     fn len(&self) -> usize {
         self.cid.len()
-    }
-
-    /// Interned id of row `k`'s fragment name.
-    fn name_id(
-        &self,
-        names: &mut mumdia_io::table::StrInterner,
-        k: usize,
-        fragments: &str,
-        row_base: usize,
-    ) -> Result<u32> {
-        names.row(&self.name, k).ok_or_else(|| {
-            anyhow::anyhow!(
-                "fragment column 'name' has a NULL dictionary value at row {} in {fragments}",
-                row_base + k
-            )
-        })
     }
 }
 

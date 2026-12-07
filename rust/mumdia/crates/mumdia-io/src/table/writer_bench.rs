@@ -112,19 +112,19 @@ fn props_for(
         return props_under(rule, schema, cap);
     };
     let Some(rows) = cap else {
-        return writer_props(schema, None, None, &[]);
+        return writer_props(schema, None, None, &[], &[], None);
     };
     let plan =
         EncodingPlan::with_threshold(schema, batches, rows.div_ceil(sample_div).max(1), threshold);
     if !rt_plain {
-        return writer_props(schema, cap, Some(&plan), &[]);
+        return writer_props(schema, cap, Some(&plan), &[], &[], None);
     }
-    writer_props(schema, cap, Some(&plan), &["rt".to_string()])
+    writer_props(schema, cap, Some(&plan), &["rt".to_string()], &[], None)
 }
 
 fn props_under(rule: DictRule, schema: &Schema, cap: Option<usize>) -> WriterProperties {
     match rule {
-        DictRule::WriterUnplanned => return writer_props(schema, cap, None, &[]),
+        DictRule::WriterUnplanned => return writer_props(schema, cap, None, &[], &[], None),
         DictRule::Planned { .. } => panic!("a planned rule needs the batches: props_for"),
         _ => {}
     }
@@ -369,7 +369,7 @@ fn bench_parallel_encode_a_real_artifact() {
         at += k;
     }
     let plan = cap.map(|c| EncodingPlan::of(&table.schema, &chunks, plan_sample_rows(c)));
-    let props = || writer_props(&table.schema, cap, plan.as_ref(), &[]);
+    let props = || writer_props(&table.schema, cap, plan.as_ref(), &[], &[], None);
     let write = |threads: usize| -> (Vec<u8>, f64) {
         let pool = (threads > 1).then(|| crate::codec::CodecPool::new(threads).unwrap());
         let t = Instant::now();

@@ -169,3 +169,60 @@ def test_merge_keeps_the_annotation_columns_decoys_carrying_their_targets(tmp_pa
     run_worker_ok("predict_decoys.py", "merge", old / "rev_prec.parquet", rev_f, pp, pf, op2,
                   op2.parent / "lib_fragments.parquet")
     _assert_decoys_carry_their_targets_annotations(op2)
+
+
+def test_merge_normalises_mixed_legacy_v1_and_v2_to_compact_v2(libraries, tmp_path):
+    """Legacy v1 targets (`f64` mz, `name`, `cardinality`) merged with compact v2 decoy
+    predictions (`f32` mz, 6 cols) emit a compact v2 ZSTD + DELTA_BINARY_PACKED table."""
+    prec, frag_v2 = libraries["rev"]
+    # Build a legacy v1 copy of the input fragment table.
+    t = pq.read_table(str(frag_v2))
+    ions = t.column("ion_type").to_pylist()
+    ords = t.column("ordinal").to_pylist()
+    chgs = t.column("frag_charge").to_pylist()
+    names = [f"{i}{o}^{c}" if c > 1 else f"{i}{o}" for i, o, c in zip(ions, ords, chgs)]
+    frag_v1 = tmp_path / "rev_frag_v1.parquet"
+    pq.write_table(
+        pa.table({
+            "candidate_id": t.column("candidate_id"),
+            "mz": t.column("mz").cast(pa.float64()),
+            "predicted_intensity": t.column("predicted_intensity"),
+            "name": pa.array(names, pa.string()),
+            "ion_type": t.column("ion_type"),
+            "ordinal": t.column("ordinal"),
+            "frag_charge": t.column("frag_charge"),
+            "cardinality": pa.array([1] * t.num_rows, pa.int32()),
+        }),
+        str(frag_v1),
+        compression="snappy",
+    )
+    # Build a v2 copy of the predicted decoy fragments.
+    pp, pf_v1, _ = _fake_prediction(prec, tmp_path)
+    pt = pq.read_table(str(pf_v1))
+    pf_v2 = tmp_path / "pred_frag_v2.parquet"
+    pq.write_table(
+        pa.table({
+            "candidate_id": pt.column("candidate_id"),
+            "mz": pt.column("mz").cast(pa.float32()),
+            "predicted_intensity": pt.column("predicted_intensity"),
+            "ion_type": pt.column("ion_type"),
+            "ordinal": pt.column("ordinal"),
+            "frag_charge": pt.column("frag_charge"),
+        }),
+        str(pf_v2),
+        compression="zstd",
+    )
+    out_p = tmp_path / "merged_prec.parquet"
+    out_f = tmp_path / "merged_frag.parquet"
+    run_worker_ok("predict_decoys.py", "merge", prec, frag_v1, pp, pf_v2, out_p, out_f)
+    assert_library_load_invariants(out_p, out_f, require_both_labels=True, check_string_type=True)
+    schema = pq.read_schema(str(out_f))
+    assert schema.names == [
+        "candidate_id", "mz", "predicted_intensity", "ion_type", "ordinal", "frag_charge",
+    ]
+    assert schema.field("mz").type == pa.float32()
+    cid_meta = pq.read_metadata(str(out_f)).row_group(0).column(0)
+    assert cid_meta.compression == "ZSTD"
+    assert "DELTA_BINARY_PACKED" in cid_meta.encodings
+    if "predicted_im" in pq.read_schema(str(out_p)).names:
+        assert pq.read_schema(str(out_p)).field("predicted_im").type == pa.float32()

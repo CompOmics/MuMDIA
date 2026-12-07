@@ -1244,7 +1244,9 @@ COMPUTED_ENV_DEFAULTS: dict[str, str] = {
         "is no bound (`cache.rs` `budget`)"
     ),
     "MUMDIA_PARQUET_COMPRESSION": (
-        "snappy. `zstd`, or `uncompressed` / `none`, changes the codec (`table.rs` `codec`)"
+        "snappy for interstage artifacts, zstd(3) for spectral libraries. `snappy`, `zstd`, "
+        "or `uncompressed` / `none` overrides both (`table.rs` `env_codec` / `library_codec`, "
+        "`_lib_io.py` `library_compression`)"
     ),
     "MUMDIA_PARQUET_DECODE_THREADS": (
         "automatic column groups, up to the codec pool's threads; one reader inside a "

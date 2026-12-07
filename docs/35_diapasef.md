@@ -273,8 +273,8 @@ demote a precursor that shares fragment m/z with a co-isolated ion in another mo
 
 ## 4. Library and calibration 1/K0
 
-Library 1/K0. A precursor library carries `predicted_im` (nullable Float64, 1/K0 in V s cm^-2,
-`fragment_library_precursors` v2) only when it has an ion-mobility source: predict-frag with
+Library 1/K0. A precursor library carries `predicted_im` (nullable Float32, 1/K0 in V s cm^-2,
+`fragment_library_precursors` v3; legacy Float64 tables are v2 and remain readable) only when it has an ion-mobility source: predict-frag with
 `predict_frag.im_predictor = im2deep` (or `auto` with an IM2Deep interpreter), or an imported
 library with at least one finite positive `IM`/`IonMobility`. Otherwise the table is v1, byte
 for byte. IM2Deep (>= 2.0.0, `scripts/im2deep_worker.py`) predicts one single-conformer CCS per
@@ -806,7 +806,7 @@ the 3D version and its exact bytes. docs/15 has the column definitions.
 | `spectra_ms2` | v1 | v2 | `im` per-peak list; `window_im_lower`, `window_im_upper` (the slot's bounds) |
 | `isolation_windows` | v1 | v2 | `im_lower`, `im_upper`, one row per slot (provenance only) |
 | spectra reports | | | `params.reader = "timsrust"`, the `convert.tdf_*` settings |
-| `fragment_library_precursors` | v1 | v2 when a 1/K0 source exists | `predicted_im` (nullable) |
+| `fragment_library_precursors` | v1 | v3 when a 1/K0 source exists (legacy v2 Float64 still read) | `predicted_im` (nullable Float32) |
 | `seed_psms` | v1 | v2 | `observed_im` |
 | `run_windows` | v1 | v1 | `im_pred_cal`, `im_lo`, `im_hi` filled |
 | `cal.json` | | | `im_*` block, `w_im_sizing`; `im_window_floor` in the second pass |

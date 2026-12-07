@@ -143,9 +143,12 @@ one row per diaPASEF slot. Provenance only; no stage reads them.
 
 ### fragment_library precursors (`predict_frag.rs:197-211`)
 
-Schema `fragment_library_precursors` version 1, or version 2 when the library has an
-ion-mobility source (`artifact::fragment_library_precursors(has_im)`). Version 2 is version
-1 plus `predicted_im`; the column is never written always-null.
+Schema `fragment_library_precursors` version 1, or version 3 when newly written with an
+ion-mobility source (`artifact::fragment_library_precursors(has_im)`; legacy tables on
+disk with Float64 `predicted_im` are version 2 and remain readable). `predicted_im` is
+never written always-null. Written with `ZSTD(3)` (overridable via
+`MUMDIA_PARQUET_COMPRESSION`), plain float columns and `peptidoform`, and
+`DELTA_BINARY_PACKED` ID columns.
 
 | column | Arrow type | nullable | units | meaning |
 |---|---|---|---|---|
@@ -159,21 +162,23 @@ ion-mobility source (`artifact::fragment_library_precursors(has_im)`). Version 2
 | `label` | Utf8 | no | - | `target` or `decoy` |
 | `protein` | Utf8 | no | - | protein accessions |
 | `n_fragments` | Int32 | no | - | number of fragments kept for this candidate after top-N |
-| `predicted_im` | Float64 | yes | V s cm^-2 (1/K0) | version 2 only. Library reduced ion mobility: IM2Deep's single-conformer CCS converted at `precursor_mz` (predict-frag under `predict_frag.im_predictor`; never null there, a miss is dropped with its pair), or the imported library's `IM` / `IonMobility` (null where the source value is missing, non-finite or not positive). A script-built decoy carries its target's value, null included |
+| `predicted_im` | Float32 (legacy v2: Float64) | yes | V s cm^-2 (1/K0) | version 3 (or legacy v2) only. Library reduced ion mobility: IM2Deep's single-conformer CCS converted at `precursor_mz` (predict-frag under `predict_frag.im_predictor`; never null there, a miss is dropped with its pair), or the imported library's `IM` / `IonMobility` (null where the source value is missing, non-finite or not positive). A script-built decoy carries its target's value, null included |
 | `protein_ids`, `protein_names`, `genes` | Utf8 | no | - | optional, all three or none: the protein annotation of the row's `protein` (accessions, UniProt entry names, gene names, each `;`-separated, empty when unknown; "protein_annotations" below). Written by `scripts/import_diann_lib.py` and kept by the decoy builders, a decoy carrying its target's values; never written by `predict-frag`, so a FASTA-built library has none and its schema version is unchanged. No search stage reads them: `report` takes them from the target rows (#299) |
 
-### fragment_library fragments (`predict_frag.rs:212-223`)
+### fragment_library fragments (`predict_frag.rs`)
+
+Schema `fragment_library_fragments` version 2 for newly written tables (written with
+`ZSTD(3)`, plain floats, and `DELTA_BINARY_PACKED` `candidate_id`). Legacy version 1
+tables (Float64 `mz`, plus `name` and unused diagnostic `cardinality`) remain readable.
 
 | column | Arrow type | nullable | units | meaning |
 |---|---|---|---|---|
 | `candidate_id` | UInt32 | no | - | precursor `candidate_id` this fragment belongs to |
-| `mz` | Float64 | no | m/z | theoretical fragment m/z |
+| `mz` | Float32 (legacy v1: Float64) | no | m/z | theoretical fragment m/z (<= 0.060 ppm max rounding error in Float32) |
 | `predicted_intensity` | Float32 | no | relative | predicted fragment intensity (native heuristic or MS2PIP) |
-| `name` | Utf8 | no | - | fragment name, e.g. `b3`, `y7`, `b3^2` |
 | `ion_type` | Utf8 | no | - | ion-type symbol (`b`/`y`) |
 | `ordinal` | Int32 | no | - | ion ordinal (residue position) |
 | `frag_charge` | Int32 | no | - | fragment charge state |
-| `cardinality` | Int32 | no | count | distinct library precursors sharing this fragment m/z (0.01 Da bin); low = clean/quantification-friendly ion, high = interference-prone. Precomputed at library build |
 
 ---
 
@@ -1447,7 +1452,9 @@ version a default 3D run writes, and the versions written only under a condition
 
 | logical name | default 3D run | other versions (condition) |
 |---|---|---|
-| `spectra_ms1`, `isolation_windows`, `seed_psms`, `fragment_library_precursors` | 1 | 2 (1/K0 data) |
+| `spectra_ms1`, `isolation_windows`, `seed_psms` | 1 | 2 (1/K0 data) |
+| `fragment_library_precursors` | 1 | 2 (legacy Float64 1/K0); 3 (Float32 1/K0) |
+| `fragment_library_fragments` | 2 | 1 (legacy Float64 `mz` with `name` and `cardinality`) |
 | `spectra_ms2` | 1 | 2 (1/K0 data); 3 (`convert.isolation_half_width`, ZT Scan) |
 | `run_windows` | 1 | 2 (`rt_im_train.run_windows_f32`) |
 | `peptides` | 1 | 2 (a protein-N-terminal modification rule) |

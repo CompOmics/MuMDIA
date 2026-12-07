@@ -78,40 +78,47 @@ DeepLC.
 | `label` | str |
 | `protein` | str |
 | `n_fragments` | i32 (kept fragment count after top-N) |
-| `predicted_im` | f64, nullable (1/K0, V s cm^-2); version 2 only |
+| `predicted_im` | f32, nullable (1/K0, V s cm^-2); version 3 (legacy v2 stored f64) |
 
 `predicted_im` exists only when the library has an ion-mobility source, and its
 presence is what "this library has 1/K0" means. predict-frag writes it when
 `predict_frag.im_predictor` resolves to `im2deep`; `import_diann_lib.py` writes it when
 the source library carries at least one finite, positive 1/K0 (`IM` or `IonMobility`),
-with null for every other precursor. Such a table is schema
-`("fragment_library_precursors", 2)`, chosen by the selector
-`artifact::fragment_library_precursors(has_im)`. Every other library is version 1, with
-the exact bytes it had before the column existed. Every site that records a precursor
-table in the manifest (predict-frag, the library cache, an imported or prefiltered
-library, the DeepLC rewrites, a band library, the second-pass library) reads the version
-from the table's own footer (`predict_frag::precursors_schema`), so the manifest names the
-version that was written. Readers select columns by name, so both versions load
-everywhere; rt-im-train reads `predicted_im` for the 1/K0 calibration, and only on a run
-whose seed carries `observed_im` (docs/08 section 7).
+with null for every other precursor. Newly written tables with `predicted_im` store it as
+Float32 and record schema `("fragment_library_precursors", 3)`, chosen by the selector
+`artifact::fragment_library_precursors(has_im)`; legacy tables on disk with Float64
+`predicted_im` are version 2 (`FRAGMENT_LIBRARY_PRECURSORS_V2`) and load transparently.
+Every other library is version 1 (`precursor_mz` stays Float64 so isolation-window
+boundary checks never drift). Every site that records a precursor table in the manifest
+(predict-frag, the library cache, an imported or prefiltered library, the DeepLC rewrites,
+a band library, the second-pass library) reads the version from the table's own footer
+(`predict_frag::precursors_schema`), so the manifest names the version that was written.
+Readers select columns by name and widen `predicted_im` from Float32 or Float64, so all
+three versions load everywhere; rt-im-train reads `predicted_im` for the 1/K0 calibration,
+and only on a run whose seed carries `observed_im` (docs/08 section 7).
 
-**fragment_library_fragments** (schema `("fragment_library_fragments", 1)`,
-`schema.rs:14`), written at `predict_frag.rs:254-266`:
+**fragment_library_fragments** (schema `("fragment_library_fragments", 2)` for new tables,
+`FRAGMENT_LIBRARY_FRAGMENTS_V1` for legacy tables on disk):
 
 | column | type |
 |---|---|
-| `candidate_id` | u32 (foreign key into precursors) |
-| `mz` | f64 (fragment m/z at its own `frag_charge`) |
+| `candidate_id` | u32 (foreign key into precursors; `DELTA_BINARY_PACKED`) |
+| `mz` | f32 (fragment m/z at its own `frag_charge`; <= 0.060 ppm rounding error vs f64) |
 | `predicted_intensity` | f32 |
-| `name` | str (e.g. `b2`, `y3`) |
 | `ion_type` | str (`b` or `y`) |
 | `ordinal` | i32 (residue-count ordinal of the fragment) |
 | `frag_charge` | i32 (1, or 2 when enabled) |
-| `cardinality` | i32 (distinct precursors sharing this fragment's 0.01 Da m/z bin) |
 
-`cardinality` is computed once over the whole library by `fragment_cardinality`
-(`predict_frag.rs:457`), matching the binning the imported-library path uses. It
-is diagnostic: `Library::load_for_stage` does not read it, and no stage consumes it yet.
+Legacy v1 fragment tables also carried Float64 `mz`, `name` (`b2`, `y5^2`), and an unused
+diagnostic `cardinality` column (distinct precursors per 0.01 Da bin). Version 2 drops
+`name` (synthesised on load from `ion_type`, `ordinal` and `frag_charge`) and
+`cardinality`, and stores `mz` as Float32. Both library tables default to `ZSTD(3)`
+compression (overridable via `MUMDIA_PARQUET_COMPRESSION`), plain float columns (plus
+plain `peptidoform` on precursors so ZSTD compresses adjacent sequences directly), and
+`DELTA_BINARY_PACKED` integer ID columns (`PARQUET_2_0` data pages). Existing v1/v2
+Float64/Snappy libraries remain 100% readable across the engine and Python helpers; every
+manifest recording site detects the fragment schema version from the Parquet footer
+(`predict_frag::fragments_schema`).
 
 Each artifact also gets an `ArtifactReport` (`predict_frag.rs:277-295`) recording
 row count, blake3 content hash, params (`top_n`, `ms2pip_model`, `rt_predictor`,
@@ -389,9 +396,13 @@ extra copy of every library fragment plus a global sort, all of it dead when
 so skipping is safe.
 
 `load_for_stage` reads the precursor columns it needs (`load_precursors`, `index.rs:269`)
-and the fragment artifact column-projected to
-`candidate_id`/`mz`/`predicted_intensity`/`name` (`PASS2_COLUMNS`, `index.rs:563`;
-`ion_type`, `ordinal`, `frag_charge` and `cardinality` are never read). It validates
+and the fragment artifact column-projected to either
+`candidate_id`/`mz`/`predicted_intensity`/`ion_type`/`ordinal`/`frag_charge` on v2 tables
+(`PASS2_COLUMNS_V2`; `ion_type` read dictionary-encoded and `(ion_type, ordinal,
+frag_charge)` memoised into `b3` / `y5^2` once per distinct ion) or
+`candidate_id`/`mz`/`predicted_intensity`/`name` on legacy v1 tables (`PASS2_COLUMNS_V1`;
+`cardinality` is never read). `mz` is accepted as either Float32 (v2) or Float64 (v1,
+narrowed to `f32`). It validates
 the label column (only `"target"`/`"decoy"` allowed, via `fdr::validate_labels`,
 `read_is_decoy`, `index.rs:181-213`), then regroups fragments per candidate with a
 counting sort into flat contiguous arrays (`load_fragments`, `index.rs:457`), so
@@ -711,7 +722,7 @@ m/z (`Library::local_frag_index`, `index.rs:325`).
 | `Raw` | `predict_frag.rs:34` | one candidate pre-assignment; caches the `ParsedPeptidoform` so RT/intensity reuse the parse |
 | `assign_rt` | `predict_frag.rs:308` | native or DeepLC iRT; emits the DeepLC-miss warning; DeepLC id `deeplc-<version>-base` |
 | `assign_intensities` | `predict_frag.rs:359` | native or MS2PIP intensity with per-charge-group normalization + native charge-2 fallback; MS2PIP id `ms2pip-<version>-{model}` |
-| `fragment_cardinality` | `predict_frag.rs:457` | distinct precursors per 0.01 Da fragment-m/z bin, per fragment row; diagnostic column, no consumer yet |
+| `precursors_schema` / `fragments_schema` | `predict_frag.rs` | inspect Parquet footers to record v1/v2/v3 precursor and v1/v2 fragment schema versions |
 | `native_irt` | `predict.rs` | additive retention-coefficient model + `sqrt(len)` + `0.01*mod` term (terminal groups included; 0 for a peptidoform without one, so every earlier prediction is unchanged), identity `NATIVE_RT` = `native-rt-v1` |
 | `native_intensities` | `predict.rs` | heuristic b/y intensity model (y=1.0, b=0.75, mid-seq positional, charge-2 x0.5), max-normalized, identity `NATIVE_FRAG` = `native-frag-v1` |
 | `resolve_script` | `sidecar.rs:20` | locate a worker script (an absolute directory as given, else exe dir/dir, exe dir/scripts, and the working directory LAST; docs/31 F3) |

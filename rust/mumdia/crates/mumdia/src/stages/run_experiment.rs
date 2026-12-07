@@ -3487,7 +3487,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         ));
         artifacts.push((
             "empirical_library_fragments".to_string(),
-            artifact::FRAGMENT_LIBRARY_FRAGMENTS,
+            crate::stages::predict_frag::fragments_schema(&sp.library.fragments)?,
             sp.library.fragments.clone(),
             "second-pass",
             None,

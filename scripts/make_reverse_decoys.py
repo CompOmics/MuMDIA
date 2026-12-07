@@ -40,8 +40,8 @@ import pyarrow.parquet as pq
 # utf8"), and `to_parquet` picks the width itself: pandas 3.x chooses the large
 # variant, so this helper silently emitted libraries the engine would not load.
 from _lib_io import (FRAGMENT_SCHEMA, NTERM, embed_annotations, il_key, narrow_table,
-                    retire_side_table, sort_fragments_by_candidate, strip_decoy,
-                    write_engine_parquet)
+                    open_library_writer, retire_side_table, sort_fragments_by_candidate,
+                    strip_decoy, write_engine_parquet)
 from _unimod import MASS_BY_NAME
 
 RES = {
@@ -269,7 +269,8 @@ def main():
         if t is None or not valid(t, nt):
             continue
         for x in g.itertuples():
-            err.append(1e6 * abs(frag_mz(t, x.ion_type, int(x.ordinal), int(x.frag_charge), nt) - x.mz) / x.mz)
+            obs_mz = float(x.mz)
+            err.append(1e6 * abs(frag_mz(t, x.ion_type, int(x.ordinal), int(x.frag_charge), nt) - obs_mz) / obs_mz)
     err = np.array(err)
     if len(err) == 0:
         sys.exit("ABORT: no target fragments found to validate the m/z calculator against")
@@ -327,7 +328,7 @@ def main():
     o2n = np.full(2 * off + 1, -1, dtype=np.int64)
     o2n[allp['candidate_id'].to_numpy().astype(np.int64)] = np.arange(len(allp), dtype=np.int64)
     allp['candidate_id'] = np.arange(len(allp), dtype=np.uint32)
-    for c, dt in [('peptidoform_id', 'uint32'), ('base_peptide_id', 'uint32'), ('charge', 'int32'), ('predicted_irt', 'float32'), ('n_fragments', 'int32')]:
+    for c, dt in [('peptidoform_id', 'uint32'), ('base_peptide_id', 'uint32'), ('charge', 'int32'), ('predicted_irt', 'float32'), ('predicted_im', 'float32'), ('n_fragments', 'int32')]:
         if c in allp.columns: allp[c] = allp[c].astype(dt)
 
     # Per-decoy cumulative masses, indexed by the TARGET's old candidate_id.
@@ -350,10 +351,10 @@ def main():
 
     # --- fragments: one row group in, target rows plus their decoy twins out ---
     n_out = 0
-    writer = pq.ParquetWriter(str(outf), FRAGMENT_SCHEMA, compression="snappy")
+    writer = open_library_writer(outf, FRAGMENT_SCHEMA)
     try:
         for rg in range(pf.num_row_groups):
-            g = pf.read_row_group(rg).to_pandas()
+            g = pf.read_row_group(rg, columns=FRAGMENT_SCHEMA.names).to_pandas()
             old = g['candidate_id'].to_numpy().astype(np.int64)
             sel = (old < off) & kept_mask[np.minimum(old, off - 1)]
             g = g[sel]
@@ -369,19 +370,17 @@ def main():
             dec_new = o2n[old + off]
             assert (tgt_new >= 0).all() and (dec_new >= 0).all()
             cid = np.concatenate([tgt_new, dec_new]).astype(np.uint32)
-            mz = np.concatenate([g['mz'].to_numpy(dtype=np.float64), dmz])
+            mz = np.concatenate([g['mz'].to_numpy(dtype=np.float64), dmz]).astype(np.float32)
             def twice(col, dtype):
                 v = g[col].to_numpy()
                 return np.concatenate([v, v]).astype(dtype)
             table = pa.table({
                 "candidate_id": pa.array(cid, pa.uint32()),
-                "mz": pa.array(mz, pa.float64()),
+                "mz": pa.array(mz, pa.float32()),
                 "predicted_intensity": pa.array(twice('predicted_intensity', np.float32), pa.float32()),
-                "name": pa.array(twice('name', object).astype(str), pa.string()),
                 "ion_type": pa.array(twice('ion_type', object).astype(str), pa.string()),
                 "ordinal": pa.array(twice('ordinal', np.int32), pa.int32()),
                 "frag_charge": pa.array(twice('frag_charge', np.int32), pa.int32()),
-                "cardinality": pa.array(twice('cardinality', np.int32), pa.int32()),
             }, schema=FRAGMENT_SCHEMA)
             writer.write_table(narrow_table(table))
             n_out += table.num_rows

@@ -55,9 +55,9 @@ import pyarrow.parquet as pq
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from _lib_io import (NTERM, embed_annotations, narrow_table, retire_side_table,  # noqa: E402
-                    sort_fragments_by_candidate, strip_decoy, stripped,
-                    write_engine_parquet)
+from _lib_io import (FRAGMENT_SCHEMA, NTERM, embed_annotations,  # noqa: E402
+                    normalize_fragment_table, open_library_writer, retire_side_table,
+                    sort_fragments_by_candidate, strip_decoy, stripped, write_engine_parquet)
 from _unimod import MASS_BY_NAME, MODIFICATIONS, NAME_BY_UNIMOD  # noqa: E402
 
 TO_UNIMOD = {name: uid for name, uid, _ in MODIFICATIONS}
@@ -172,14 +172,14 @@ def merge(in_prec, in_frag, pred_prec, pred_frag, out_prec, out_frag):
     for s, d in zip(src[~first_of], dst[~first_of]):
         extra.setdefault(int(s), []).append(int(d))
 
-    schema = pq.read_schema(in_frag)
+    # Normalise onto the v2 fragment schema so merging legacy v1 targets with v2 predicted
+    # decoys (or vice versa) works cleanly and always writes compact v2 output.
     counts = np.zeros(len(keep), dtype=np.int64)
-    writer = pq.ParquetWriter(out_frag, narrow_table(schema.empty_table()).schema,
-                              compression="snappy")
+    writer = open_library_writer(out_frag, FRAGMENT_SCHEMA)
     try:
         pf = pq.ParquetFile(in_frag)
         for i in range(pf.metadata.num_row_groups):
-            rg = pf.read_row_group(i)
+            rg = pf.read_row_group(i, columns=FRAGMENT_SCHEMA.names)
             cid = rg.column("candidate_id").to_numpy().astype(np.int64)
             sel = is_target[cid]
             if sel.any():
@@ -187,10 +187,10 @@ def merge(in_prec, in_frag, pred_prec, pred_frag, out_prec, out_frag):
                 new = o2n[cid[sel]]
                 counts += np.bincount(new, minlength=counts.size)
                 part = part.set_column(0, "candidate_id", pa.array(new.astype(np.uint32)))
-                writer.write_table(narrow_table(part.select(schema.names).cast(schema)))
+                writer.write_table(normalize_fragment_table(part))
         pf = pq.ParquetFile(pred_frag)
         for i in range(pf.metadata.num_row_groups):
-            rg = pf.read_row_group(i)
+            rg = pf.read_row_group(i, columns=FRAGMENT_SCHEMA.names)
             cid = rg.column("candidate_id").to_numpy().astype(np.int64)
             inside = cid < p2n.size
             new = np.full(cid.size, -1, dtype=np.int64)
@@ -200,7 +200,7 @@ def merge(in_prec, in_frag, pred_prec, pred_frag, out_prec, out_frag):
                 part = rg.filter(pa.array(sel))
                 counts += np.bincount(new[sel], minlength=counts.size)
                 part = part.set_column(0, "candidate_id", pa.array(new[sel].astype(np.uint32)))
-                writer.write_table(narrow_table(part.select(schema.names).cast(schema)))
+                writer.write_table(normalize_fragment_table(part))
             if extra:
                 hit = np.isin(cid, np.fromiter(extra, dtype=np.int64))
                 for j in np.nonzero(hit)[0]:
@@ -208,7 +208,7 @@ def merge(in_prec, in_frag, pred_prec, pred_frag, out_prec, out_frag):
                     for d in extra[int(cid[j])]:
                         counts[d] += 1
                         row2 = row.set_column(0, "candidate_id", pa.array([d], pa.uint32()))
-                        writer.write_table(narrow_table(row2.select(schema.names).cast(schema)))
+                        writer.write_table(normalize_fragment_table(row2))
     finally:
         writer.close()
 
@@ -217,6 +217,8 @@ def merge(in_prec, in_frag, pred_prec, pred_frag, out_prec, out_frag):
     keep["candidate_id"] = np.arange(len(keep), dtype=np.uint32)
     if "n_fragments" in keep.columns:
         keep["n_fragments"] = counts.astype(np.int32)
+    if "predicted_im" in keep.columns:
+        keep["predicted_im"] = keep["predicted_im"].astype(np.float32)
     write_engine_parquet(keep, out_prec)
     n = sort_fragments_by_candidate(out_frag)
     # A side table beside the output belongs to another library: this one carries its own.

@@ -236,9 +236,21 @@ def main() -> int:
         a.precursors,
         columns=["candidate_id", "peptidoform", "charge", "precursor_mz", "predicted_irt", "label"],
     ).to_pydict()
-    frag = pq.read_table(
-        a.fragments, columns=["candidate_id", "mz", "predicted_intensity", "name"]
-    ).to_pydict()
+    frag_schema_names = set(pq.read_schema(a.fragments).names)
+    if "name" in frag_schema_names:
+        frag = pq.read_table(
+            a.fragments, columns=["candidate_id", "mz", "predicted_intensity", "name"]
+        ).to_pydict()
+        frag_names = frag["name"]
+    else:
+        frag = pq.read_table(
+            a.fragments,
+            columns=["candidate_id", "mz", "predicted_intensity", "ion_type", "ordinal", "frag_charge"],
+        ).to_pydict()
+        frag_names = [
+            f"{ion}{ord_}^{ch}" if ch > 1 else f"{ion}{ord_}"
+            for ion, ord_, ch in zip(frag["ion_type"], frag["ordinal"], frag["frag_charge"])
+        ]
 
     targets = [
         i for i, label in enumerate(prec["label"]) if label == "target"
@@ -270,7 +282,7 @@ def main() -> int:
 
     frag_by_cand: dict[int, list[tuple[float, float, str]]] = {}
     for cid, mz, inten, name in zip(
-        frag["candidate_id"], frag["mz"], frag["predicted_intensity"], frag["name"]
+        frag["candidate_id"], frag["mz"], frag["predicted_intensity"], frag_names
     ):
         frag_by_cand.setdefault(int(cid), []).append((float(mz), float(inten), name))
 

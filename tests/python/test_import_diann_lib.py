@@ -233,22 +233,28 @@ def test_base_peptide_id_groups_charges_of_one_stripped_sequence(imported):
 
 
 def test_fragment_names_and_counts_match_the_precursor_table(imported):
-    """`name`, `ion_type` and `n_fragments` must describe the emitted fragments.
+    """`ion_type`, `ordinal`, `frag_charge` and `n_fragments` must describe the v2 fragments.
 
     `n_fragments` is read as the per-precursor fragment count; if it disagrees
     with the fragment table the extraction stage sizes its evidence arrays from
-    a number that does not exist. The `^<z>` suffix only for charge > 1 is what
-    keeps a charge-2 ion distinguishable from its charge-1 sibling in
-    quantification and in the fragment-consensus guard.
+    a number that does not exist. Version 2 omits the redundant `name` and unused
+    `cardinality` columns; the engine synthesises `b2`, `y3`, `y5^2` on load from
+    `(ion_type, ordinal, frag_charge)`.
     """
     prec = read_columns(imported["prec"])
     frag = read_columns(imported["frag"])
+    assert "name" not in frag and "cardinality" not in frag
+    assert pq.read_schema(str(imported["frag"])).field("mz").type == pa.float32()
     counts = {}
     for cid in frag["candidate_id"]:
         counts[int(cid)] = counts.get(int(cid), 0) + 1
     for cid, n in zip(prec["candidate_id"], prec["n_fragments"]):
         assert counts[int(cid)] == int(n)
-    assert sorted(set(frag["name"])) == ["b2", "y3", "y5^2"]
+    synth = {
+        f"{ion}{ord_}^{ch}" if ch > 1 else f"{ion}{ord_}"
+        for ion, ord_, ch in zip(frag["ion_type"], frag["ordinal"], frag["frag_charge"])
+    }
+    assert sorted(synth) == ["b2", "y3", "y5^2"]
     assert set(frag["ion_type"]) == {"b", "y"}
 
 
@@ -444,9 +450,15 @@ def test_imported_library_feeds_the_documented_decoy_builder_step(imported, tmp_
     p, f = assert_library_load_invariants(prec, frag, require_both_labels=True)
     assert p.num_rows == 2 * len(KEPT_KEYS)
     assert f.num_rows == 2 * pq.read_table(str(imported["frag"])).num_rows
-    assert "cardinality" in read_columns(frag), (
-        "the importer's cardinality column did not survive the decoy builder"
-    )
+    frag_schema = pq.read_schema(str(frag))
+    assert frag_schema.names == [
+        "candidate_id", "mz", "predicted_intensity", "ion_type", "ordinal", "frag_charge",
+    ]
+    assert frag_schema.field("mz").type == pa.float32()
+    meta = pq.read_metadata(str(frag))
+    cid_col = meta.row_group(0).column(0)
+    assert cid_col.compression == "ZSTD"
+    assert "DELTA_BINARY_PACKED" in cid_col.encodings
     assert set(read_columns(prec)["label"]) == {"target", "decoy"}
 
 
@@ -553,7 +565,7 @@ def test_library_ion_mobility_is_written_as_predicted_im(diann_lib, tmp_path, na
     assert_library_load_invariants(prec, frag, require_both_labels=False,
                                    check_string_type=True)
     field = pq.read_schema(str(prec)).field("predicted_im")
-    assert field.type == pa.float64() and field.nullable
+    assert field.type == pa.float32() and field.nullable
     cols = pq.read_table(str(prec)).to_pydict()
     got = {(p, z): v for p, z, v in zip(cols["peptidoform"], cols["charge"], cols["predicted_im"])}
     assert got[("PEPTIDEK", 2)] == pytest.approx(1.0)
@@ -765,3 +777,32 @@ def test_the_decoy_builder_carries_the_annotations_to_its_output(annotated, tmp_
                                t["genes"]):
         key = p[len("DECOY_"):] if lab == "decoy" else p
         assert (i, n, g) == target[key], (p, lab)
+
+
+def test_library_compression_respects_env_override(monkeypatch, tmp_path):
+    """Library helpers default to ZSTD(3) and honour MUMDIA_PARQUET_COMPRESSION."""
+    import sys
+    from pathlib import Path
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import _lib_io
+
+    tbl = pa.table({
+        "candidate_id": pa.array([0, 0, 1], pa.uint32()),
+        "mz": pa.array([200.5, 300.25, 410.75], pa.float32()),
+        "predicted_intensity": pa.array([1.0, 0.5, 0.8], pa.float32()),
+        "ion_type": pa.array(["b", "y", "y"], pa.string()),
+        "ordinal": pa.array([2, 3, 5], pa.int32()),
+        "frag_charge": pa.array([1, 1, 2], pa.int32()),
+    }, schema=_lib_io.FRAGMENT_SCHEMA)
+    for env_val, want_codec in [(None, "ZSTD"), ("snappy", "SNAPPY"), ("none", "UNCOMPRESSED")]:
+        if env_val is None:
+            monkeypatch.delenv("MUMDIA_PARQUET_COMPRESSION", raising=False)
+        else:
+            monkeypatch.setenv("MUMDIA_PARQUET_COMPRESSION", env_val)
+        out = tmp_path / f"f_{want_codec}.parquet"
+        _lib_io.write_engine_table(tbl, out)
+        meta = pq.read_metadata(str(out)).row_group(0)
+        assert meta.column(0).compression == want_codec
+        assert "DELTA_BINARY_PACKED" in meta.column(0).encodings

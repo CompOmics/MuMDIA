@@ -258,7 +258,7 @@ fn a_capped_writer_cuts_pages_by_size_not_every_20000_rows() {
 /// Write `cols` as a capped writer would WITHOUT the plan ([`writer_props`] at `cap`).
 fn write_unplanned(path: &str, cols: Vec<Col>, cap: usize) {
     let (schema, batch) = cols_to_batch(path, cols).unwrap();
-    let props = writer_props(&schema, Some(cap), None, &[]);
+    let props = writer_props(&schema, Some(cap), None, &[], &[], None);
     let f = std::fs::File::create(path).unwrap();
     let mut w = ArrowWriter::try_new(f, schema, Some(props)).unwrap();
     w.write(&batch).unwrap();
@@ -790,4 +790,83 @@ fn a_non_f32_list_is_refused() {
     // can actually produce.
     let empty: ArrayRef = Arc::new(ListBuilder::new(Float32Builder::new()).finish());
     assert_eq!(ListF32::of(&empty, "trace").unwrap().len(), 0);
+}
+
+#[test]
+fn write_options_zstd_and_delta_column_round_trip() {
+    let dir = std::env::temp_dir().join(format!("mumdia_delta_opts_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lib.parquet").to_string_lossy().into_owned();
+    let n = 4096usize;
+    let cids: Vec<u32> = (0..n).map(|i| (i / 4) as u32).collect();
+    let mzs: Vec<f32> = (0..n).map(|i| 200.0 + i as f32 * 0.125).collect();
+    let ims: Vec<Option<f32>> = (0..n)
+        .map(|i| (i % 5 != 0).then_some(0.75 + (i % 100) as f32 * 0.005))
+        .collect();
+    let ions: Vec<String> = (0..n)
+        .map(|i| if i % 2 == 0 { "b" } else { "y" }.to_string())
+        .collect();
+    let opts = WriteOptions::new()
+        .compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
+        .delta_column("candidate_id")
+        .plain_column("mz")
+        .plain_column("predicted_im");
+    let written = write_table_hashed_with(
+        &path,
+        vec![
+            Col::U32("candidate_id".into(), cids.clone()),
+            Col::F32("mz".into(), mzs.clone()),
+            Col::OptF32("predicted_im".into(), ims.clone()),
+            Col::Str("ion_type".into(), ions.clone()),
+        ],
+        opts,
+    )
+    .unwrap();
+    assert_eq!(written.rows, n as u64);
+    assert_eq!(
+        written.content_hash,
+        crate::hash::blake3_file(&path).unwrap()
+    );
+
+    // Inspect footer metadata: ZSTD compression and DELTA_BINARY_PACKED on candidate_id.
+    let file = std::fs::File::open(&path).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    let rg = reader.metadata().row_group(0);
+    let cid_meta = rg.column(0);
+    assert!(matches!(cid_meta.compression(), Compression::ZSTD(_)));
+    assert!(
+        cid_meta
+            .encodings()
+            .any(|e| e == Encoding::DELTA_BINARY_PACKED),
+        "expected DELTA_BINARY_PACKED on candidate_id, got {:?}",
+        cid_meta.encodings().collect::<Vec<_>>()
+    );
+    assert_eq!(column_type(&path, "mz").unwrap(), Some(DataType::Float32));
+    assert_eq!(
+        column_type(&path, "predicted_im").unwrap(),
+        Some(DataType::Float32)
+    );
+    assert_eq!(column_type(&path, "missing").unwrap(), None);
+
+    // Full read-back parity, including widening OptF32 -> OptF64.
+    let tf = TableFile::open(&path).unwrap();
+    assert_eq!(tf.u32("candidate_id").unwrap(), cids);
+    assert_eq!(tf.f32("mz").unwrap(), mzs);
+    assert_eq!(tf.str("ion_type").unwrap(), ions);
+    let t = Table::read(&path).unwrap();
+    let got_im = t.opt_f64_widening("predicted_im").unwrap();
+    let want_im: Vec<Option<f64>> = ims.iter().map(|o| o.map(f64::from)).collect();
+    assert_eq!(got_im, want_im);
+
+    // Unknown delta_column is rejected when opening the writer.
+    let bad = dir.join("bad.parquet").to_string_lossy().into_owned();
+    let err = write_table_hashed_with(
+        &bad,
+        vec![Col::U32("candidate_id".into(), vec![0])],
+        WriteOptions::new().delta_column("no_such_col"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("delta_column"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

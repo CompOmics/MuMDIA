@@ -53,8 +53,8 @@ removed (`retire_side_table`).
 The remaining columns are kept. Rows are only removed, never reordered, so precursors stay
 in ascending `precursor_mz`; `candidate_id` is renumbered to the contiguous range the
 engine requires, and the fragment table is streamed one row group at a time with its ids
-renumbered alike. The fragment `cardinality` column (how many library precursors share
-each fragment m/z bin) is left as computed for the input library.
+renumbered alike. Any legacy v1 fragment `cardinality` column is left as computed for
+the input library.
 
 Usage:
   python remap_library.py <in_precursors> <in_fragments> <out_precursors> <out_fragments>
@@ -79,8 +79,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from _lib_io import (NTERM, annotate_precursors, embed_annotations, fasta_annotations,
-                     il_key, narrow_table, retire_side_table, strip_decoy, stripped,
-                     uniprot_fields, write_engine_parquet)
+                     il_key, narrow_table, open_library_writer, retire_side_table,
+                     strip_decoy, stripped, uniprot_fields, write_engine_parquet)
 
 UNASSIGNED = "UNASSIGNED"
 
@@ -417,7 +417,7 @@ def rewrite_fragments(in_frag, out_frag, lut):
     pf = pq.ParquetFile(in_frag)
     schema = narrow_table(pf.schema_arrow.empty_table()).schema
     written = 0
-    writer = pq.ParquetWriter(str(out_frag), schema, compression="snappy")
+    writer = open_library_writer(out_frag, schema)
     try:
         for rg in range(pf.num_row_groups):
             t = pf.read_row_group(rg)
