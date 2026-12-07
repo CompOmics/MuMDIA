@@ -9,7 +9,7 @@ accompanies it in every release archive and in the container image.
 
 ## Obligations
 
-206 third-party crates. Every one declares an SPDX expression; none is
+213 third-party crates. Every one declares an SPDX expression; none is
 unspecified.
 
 The following copyleft identifiers appear, in each case as one arm of a
@@ -24,14 +24,14 @@ Licence identifiers by crate count:
 
 | SPDX identifier | crates |
 |---|---|
-| `MIT` | 173 |
-| `Apache-2.0` | 163 |
+| `MIT` | 180 |
+| `Apache-2.0` | 165 |
+| `Unlicense` | 9 |
 | `BSD-3-Clause` | 5 |
 | `Apache-2.0 WITH LLVM-exception` | 4 |
-| `Unlicense` | 4 |
 | `Zlib` | 4 |
+| `BSD-2-Clause` | 3 |
 | `CC0-1.0` | 3 |
-| `BSD-2-Clause` | 2 |
 | `LGPL-2.1-or-later` | 2 |
 | `0BSD` | 1 |
 | `BSL-1.0` | 1 |
@@ -51,23 +51,23 @@ Licence identifiers by crate count:
 | `anstyle-parse` | 1.0.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-cli/anstyle.git](https://github.com/rust-cli/anstyle.git) |
 | `anstyle-query` | 1.1.5 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-cli/anstyle.git](https://github.com/rust-cli/anstyle.git) |
 | `anstyle-wincon` | 3.0.11 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-cli/anstyle.git](https://github.com/rust-cli/anstyle.git) |
-| `anyhow` | 1.0.104 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/anyhow](https://github.com/dtolnay/anyhow) |
+| `anyhow` | 1.0.105 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/anyhow](https://github.com/dtolnay/anyhow) |
 | `arrayvec` | 0.7.7 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/bluss/arrayvec](https://github.com/bluss/arrayvec) |
-| `arrow` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-arith` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-array` | 60.1.0 | Apache-2.0 AND MIT | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-buffer` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-cast` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-cmp` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-csv` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-data` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-ipc` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-json` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-ord` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-row` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-schema` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-select` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-string` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-arith` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-array` | 60.2.0 | Apache-2.0 AND MIT | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-buffer` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-cast` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-cmp` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-csv` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-data` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-ipc` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-json` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-ord` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-row` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-schema` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-select` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-string` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
 | `atoi` | 3.1.1 | MIT | - | [https://github.com/pacman82/atoi-rs](https://github.com/pacman82/atoi-rs) |
 | `autocfg` | 1.5.1 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/cuviper/autocfg](https://github.com/cuviper/autocfg) |
 | `base64` | 0.23.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/marshallpierce/rust-base64](https://github.com/marshallpierce/rust-base64) |
@@ -81,8 +81,8 @@ Licence identifiers by crate count:
 | `cc` | 1.2.65 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/cc-rs](https://github.com/rust-lang/cc-rs) |
 | `cfg-if` | 1.0.4 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/cfg-if](https://github.com/rust-lang/cfg-if) |
 | `chrono` | 0.4.45 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/chronotope/chrono](https://github.com/chronotope/chrono) |
-| `clap` | 4.6.9 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/clap-rs/clap](https://github.com/clap-rs/clap) |
-| `clap_builder` | 4.6.7 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/clap-rs/clap](https://github.com/clap-rs/clap) |
+| `clap` | 4.6.10 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/clap-rs/clap](https://github.com/clap-rs/clap) |
+| `clap_builder` | 4.6.10 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/clap-rs/clap](https://github.com/clap-rs/clap) |
 | `clap_derive` | 4.6.9 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/clap-rs/clap](https://github.com/clap-rs/clap) |
 | `clap_lex` | 1.1.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/clap-rs/clap](https://github.com/clap-rs/clap) |
 | `colorchoice` | 1.0.5 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-cli/anstyle.git](https://github.com/rust-cli/anstyle.git) |
@@ -131,6 +131,11 @@ Licence identifiers by crate count:
 | `indexmap` | 2.14.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/indexmap-rs/indexmap](https://github.com/indexmap-rs/indexmap) |
 | `is_terminal_polyfill` | 1.70.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/polyfill-rs/is_terminal_polyfill](https://github.com/polyfill-rs/is_terminal_polyfill) |
 | `itoa` | 1.0.18 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/itoa](https://github.com/dtolnay/itoa) |
+| `jiff` | 1.1.0 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/jiff](https://github.com/BurntSushi/jiff) |
+| `jiff-core` | 1.1.0 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/jiff](https://github.com/BurntSushi/jiff) |
+| `jiff-static` | 1.1.0 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/jiff](https://github.com/BurntSushi/jiff) |
+| `jiff-tzdb` | 1.0.0 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/jiff](https://github.com/BurntSushi/jiff) |
+| `jiff-tzdb-platform` | 1.0.0 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/jiff](https://github.com/BurntSushi/jiff) |
 | `jobserver` | 0.1.35 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/jobserver-rs](https://github.com/rust-lang/jobserver-rs) |
 | `js-sys` | 0.3.103 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys) |
 | `lazy_static` | 1.5.0 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang-nursery/lazy-static.rs](https://github.com/rust-lang-nursery/lazy-static.rs) |
@@ -151,11 +156,11 @@ Licence identifiers by crate count:
 | `memmap2` | 0.9.11 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/RazrFalcon/memmap2-rs](https://github.com/RazrFalcon/memmap2-rs) |
 | `mimalloc` | 0.1.52 | MIT | - | [https://github.com/purpleprotocol/mimalloc_rust](https://github.com/purpleprotocol/mimalloc_rust) |
 | `miniz_oxide` | 0.8.9 | MIT OR Zlib OR Apache-2.0 | `Apache-2.0` | [https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) |
-| `mzdata` | 0.68.0 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
-| `mzdata-bindata` | 0.68.0 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
-| `mzdata-meta` | 0.68.0 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
-| `mzdata-param` | 0.68.0 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
-| `mzdata-spectrum` | 0.68.0 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
+| `mzdata` | 0.69.1 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
+| `mzdata-bindata` | 0.69.1 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
+| `mzdata-meta` | 0.69.1 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
+| `mzdata-param` | 0.69.1 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
+| `mzdata-spectrum` | 0.69.1 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
 | `mzpeaks` | 1.0.9 | Apache-2.0 | - | [https://github.com/mobiusklein/mzpeaks](https://github.com/mobiusklein/mzpeaks) |
 | `nu-ansi-term` | 0.50.3 | MIT | - | [https://github.com/nushell/nu-ansi-term](https://github.com/nushell/nu-ansi-term) |
 | `num-bigint` | 0.5.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-num/num-bigint](https://github.com/rust-num/num-bigint) |
@@ -165,13 +170,15 @@ Licence identifiers by crate count:
 | `once_cell` | 1.21.4 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/matklad/once_cell](https://github.com/matklad/once_cell) |
 | `once_cell_polyfill` | 1.70.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/polyfill-rs/once_cell_polyfill](https://github.com/polyfill-rs/once_cell_polyfill) |
 | `outref` | 0.5.2 | MIT | - | [https://github.com/Nugine/outref](https://github.com/Nugine/outref) |
-| `parquet` | 60.1.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `parquet` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
 | `phf` | 0.14.0 | MIT | - | [https://github.com/rust-phf/rust-phf](https://github.com/rust-phf/rust-phf) |
 | `phf_generator` | 0.14.0 | MIT | - | [https://github.com/rust-phf/rust-phf](https://github.com/rust-phf/rust-phf) |
 | `phf_macros` | 0.14.0 | MIT | - | [https://github.com/rust-phf/rust-phf](https://github.com/rust-phf/rust-phf) |
 | `phf_shared` | 0.14.0 | MIT | - | [https://github.com/rust-phf/rust-phf](https://github.com/rust-phf/rust-phf) |
 | `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/taiki-e/pin-project-lite](https://github.com/taiki-e/pin-project-lite) |
 | `pkg-config` | 0.3.34 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/pkg-config-rs](https://github.com/rust-lang/pkg-config-rs) |
+| `portable-atomic` | 1.15.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/taiki-e/portable-atomic](https://github.com/taiki-e/portable-atomic) |
+| `portable-atomic-util` | 0.2.8 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/taiki-e/portable-atomic-util](https://github.com/taiki-e/portable-atomic-util) |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/proc-macro2](https://github.com/dtolnay/proc-macro2) |
 | `quick-xml` | 0.41.0 | MIT | - | [https://github.com/tafia/quick-xml](https://github.com/tafia/quick-xml) |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/quote](https://github.com/dtolnay/quote) |
@@ -245,9 +252,9 @@ Licence identifiers by crate count:
 | `zerocopy-derive` | 0.8.52 | BSD-2-Clause OR Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/google/zerocopy](https://github.com/google/zerocopy) |
 | `zlib-rs` | 0.6.8 | Zlib | - | [https://github.com/trifectatechfoundation/zlib-rs](https://github.com/trifectatechfoundation/zlib-rs) |
 | `zmij` | 1.0.21 | MIT | - | [https://github.com/dtolnay/zmij](https://github.com/dtolnay/zmij) |
-| `zstd` | 0.14.3 | BSD-3-Clause | - | [https://github.com/gyscos/zstd-rs](https://github.com/gyscos/zstd-rs) |
-| `zstd-safe` | 8.2.0 | BSD-3-Clause | - | [https://github.com/gyscos/zstd-rs](https://github.com/gyscos/zstd-rs) |
-| `zstd-sys` | 2.1.2+zstd.1.5.7 | BSD-3-Clause | - | [https://github.com/gyscos/zstd-rs](https://github.com/gyscos/zstd-rs) |
+| `zstd` | 0.14.5 | BSD-3-Clause | - | [https://github.com/gyscos/zstd-rs](https://github.com/gyscos/zstd-rs) |
+| `zstd-safe` | 8.4.0 | BSD-3-Clause | - | [https://github.com/gyscos/zstd-rs](https://github.com/gyscos/zstd-rs) |
+| `zstd-sys` | 2.2.0+zstd.1.6.0 | BSD-3-Clause AND BSD-2-Clause | - | [https://github.com/gyscos/zstd-rs](https://github.com/gyscos/zstd-rs) |
 
 ## Patched crates
 
@@ -368,7 +375,7 @@ licence text alone does not discharge the obligation: MIT requires the copyright
 notice in all copies, BSD requires it retained, and Apache-2.0 section 4(d)
 requires the contents of a NOTICE file to be propagated.
 
-Notices recovered for 147 of 206 crates (the remainder ship no copyright line in a licence file; see their repositories, linked above).
+Notices recovered for 152 of 213 crates (the remainder ship no copyright line in a licence file; see their repositories, linked above).
 
 **adler2 2.0.1**
 
@@ -411,7 +418,7 @@ Notices recovered for 147 of 206 crates (the remainder ship no copyright line in
 
 - Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
 
-**arrow-array 60.1.0**
+**arrow-array 60.2.0**
 
 - Copyright (c) 2020-2022 Oliver Margetts
 
@@ -463,11 +470,11 @@ Notices recovered for 147 of 206 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2014, Kang Seonghoon.
 
-**clap 4.6.9**
+**clap 4.6.10**
 
 - Copyright (c) Individual contributors
 
-**clap_builder 4.6.7**
+**clap_builder 4.6.10**
 
 - Copyright (c) Individual contributors
 
@@ -645,6 +652,26 @@ Notices recovered for 147 of 206 crates (the remainder ship no copyright line in
 **is_terminal_polyfill 1.70.2**
 
 - Copyright (c) Individual contributors
+
+**jiff 1.1.0**
+
+- Copyright (c) 2015 Andrew Gallant
+
+**jiff-core 1.1.0**
+
+- Copyright (c) 2015 Andrew Gallant
+
+**jiff-static 1.1.0**
+
+- Copyright (c) 2015 Andrew Gallant
+
+**jiff-tzdb 1.0.0**
+
+- Copyright (c) 2015 Andrew Gallant
+
+**jiff-tzdb-platform 1.0.0**
+
+- Copyright (c) 2015 Andrew Gallant
 
 **jobserver 0.1.35**
 
@@ -995,26 +1022,27 @@ Notices recovered for 147 of 206 crates (the remainder ship no copyright line in
 - Copyright 2023 The Fuchsia Authors
 - Copyright 2019 The Fuchsia Authors.
 
-**zstd 0.14.3**
+**zstd 0.14.5**
 
 - Copyright (c) 2026, Alexandre Bury
 
-**zstd-safe 8.2.0**
+**zstd-safe 8.4.0**
 
 - Copyright (c) 2026, Alexandre Bury
 
-**zstd-sys 2.1.2+zstd.1.5.7**
+**zstd-sys 2.2.0+zstd.1.6.0**
 
 - Copyright (c) 2026, Alexandre Bury
+- Copyright (C) 2013-2016, Yann Collet.
 - Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
 
 ### NOTICE files, verbatim
 
 Apache-2.0 section 4(d) requires these to travel with the distribution.
 
-#### arrow 60.1.0, and 15 more
+#### arrow 60.2.0, and 15 more
 
-Shared by: `arrow 60.1.0`, `arrow-arith 60.1.0`, `arrow-array 60.1.0`, `arrow-buffer 60.1.0`, `arrow-cast 60.1.0`, `arrow-cmp 60.1.0`, `arrow-csv 60.1.0`, `arrow-data 60.1.0`, `arrow-ipc 60.1.0`, `arrow-json 60.1.0`, `arrow-ord 60.1.0`, `arrow-row 60.1.0`, `arrow-schema 60.1.0`, `arrow-select 60.1.0`, `arrow-string 60.1.0`, `parquet 60.1.0`.
+Shared by: `arrow 60.2.0`, `arrow-arith 60.2.0`, `arrow-array 60.2.0`, `arrow-buffer 60.2.0`, `arrow-cast 60.2.0`, `arrow-cmp 60.2.0`, `arrow-csv 60.2.0`, `arrow-data 60.2.0`, `arrow-ipc 60.2.0`, `arrow-json 60.2.0`, `arrow-ord 60.2.0`, `arrow-row 60.2.0`, `arrow-schema 60.2.0`, `arrow-select 60.2.0`, `arrow-string 60.2.0`, `parquet 60.2.0`.
 
 ```text
 Apache Arrow
