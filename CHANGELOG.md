@@ -274,27 +274,18 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
-### Changed
+## [0.18.0] - 2026-12-07
 
-- **New logo and application icon.** The desktop application's icons
-  (`desktop/src-tauri/icons/`: window, taskbar and installer) are the new mark, and the README
-  opens with the new logo (`docs/figures/mumdia_logo.png`). No engine output changes.
-- **`rt_im_train.im_class_offset` is on by default.** On spectra with 1/K0 the calibrated 1/K0 of
-  a precursor class the per-charge line does not rest on takes the offset that class shows in
-  the seed (docs/08_rt_im_train.md section 7b). A class with `im_min_anchors_per_charge` anchors
-  or more keeps the line, so a tryptic search, whose anchors are in the classes that carry it,
-  is left as it was: on a ProteoBench HYE run no class takes an offset and
-  `run_windows.parquet` is byte-identical, and with three seeds the six runs give 97,100
-  against 96,957 precursors per run at `run_psm_q` 1% and the E. coli entrapment run 17,134
-  against 17,068 real precursors at an entrapment FDP of 0.50% against 0.43%. The key is
-  omitted from the canonical configuration at its new default, and a search without 1/K0 is
-  unchanged. `rt_im_train.im_class_offset = false` restores the per-charge line alone. Not
-  measured on a public non-specific search with entrapment, the case the key is for.
+The experiment-wide `precursors.tsv` now holds the quantity of the default quantification
+recipe. Two keys for diaPASEF searches are added: class offsets on the calibrated 1/K0, on by
+default, and 1/K0-matched slots for the window grid, opt-in. A search without ion mobility
+gives the same identifications and q-values as in 0.17.0; a diaPASEF search can differ where a
+precursor class takes an offset. The project has a new logo and application icon.
 
 ### Added
 
 - **`precursors.tsv` of an experiment carries the quantification recipe's value as
-  `recipe_<run>` columns.** The default recipe's quantity is `quantity_normalised` of each
+  `recipe_<run>` columns (#436).** The default recipe's quantity is `quantity_normalised` of each
   run's `peptide_quant_normalised.parquet`; until now it was in no report table, where
   `quantity_<run>` is the unnormalised pattern fit and `normalised_<run>` the cross-run
   precursor matrix. The new columns follow `normalised_<run>`, one per run, and are written
@@ -304,8 +295,8 @@ than a number. Both are recorded in every run's `manifest.json`.
   output changes. A reader that takes columns by position after `normalised_<run>` must
   switch to names.
 
-- **`rt_im_train.im_class_offset`: class offsets on the calibrated 1/K0 (opt-in, default off;
-  docs/08_rt_im_train.md section 7b).** The per-charge 1/K0 calibration is fitted on the
+- **`rt_im_train.im_class_offset`: class offsets on the calibrated 1/K0 (#418, #437; on by
+  default; docs/08_rt_im_train.md section 7b).** The per-charge 1/K0 calibration is fitted on the
   confident seed anchors, and the window around it decides what the search can find, so a class
   of precursors that lies off the line by more than the window stays out of the anchors and the
   line never learns it. Singly charged peptides with a C-terminal K or R are such a class in a
@@ -315,8 +306,38 @@ than a number. Both are recorded in every run's `manifest.json`.
   PSMs the window sizing already reads. A class keeps the line when the line already rests on
   it (`im_min_anchors_per_charge` anchors or more), when it has fewer than 20 true hits, or when
   its seed hits are mostly false; the window is sized on the residuals after the offsets.
-  `cal.json` records the offsets (`im_class_offset`). Nothing changes with the key off or
-  without 1/K0. Measurement pending.
+  `cal.json` records the offsets (`im_class_offset`). Nothing changes without 1/K0. The key is
+  on by default and omitted from the canonical configuration at that default;
+  `rt_im_train.im_class_offset = false` restores the per-charge line alone. A tryptic search
+  has its anchors in the classes that carry it, so it is left as it was. Measured on two
+  tryptic diaPASEF sets with three seeds, key off against on: no class takes an offset on a
+  ProteoBench HYE run (`run_windows.parquet` byte-identical), 97,100 against 96,957 precursors
+  per run at `run_psm_q` 1% over the six runs, and 17,134 against 17,068 real precursors on
+  the E. coli entrapment run at an entrapment FDP of 0.50% against 0.43%. Not measured on a
+  public non-specific search with entrapment, which is the case it is for.
+
+- **`extract.grid_slots`: 1/K0-matched slots for the diaPASEF window grid (#415; opt-in,
+  default `all`; docs/35_diapasef.md).** The window grid of a candidate takes every isolation
+  slot whose m/z range covers the precursor, whatever its 1/K0 range. A method that acquires
+  one m/z range in two 1/K0 slots of different frames then gives a precursor that only one
+  slot isolates an absent point at every other grid step, and it cannot reach
+  `fixed_scan_window` consecutive scans. `im_window` keeps the covering slots whose 1/K0 range
+  overlaps the candidate's 1/K0 window, `im_point` those that contain its calibrated 1/K0;
+  both keep the nearest slots when none matches. The default `all` is the previous behaviour
+  and is omitted from the canonical configuration; the key is inert without 1/K0 and on
+  methods whose slots have disjoint m/z ranges. No public set with a two-slot method has
+  measured it.
+
+### Changed
+
+- **New logo and application icon (#438).** The desktop application's icons
+  (`desktop/src-tauri/icons/`: window, taskbar and installer) are the new mark, and the README
+  opens with the new logo (`docs/figures/mumdia_logo.png`). No engine output changes.
+
+- **Dependency updates (#435).** arrow and parquet 60.2.0, mzdata 0.69, anyhow, clap and
+  `pin-project-lite` in the engine; the dialog plugin, sha2, zip and tauri-build in the
+  desktop application; `serde_json` 1.0.157 in both, for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650. The licence notices and the SBOM are regenerated.
 
 ### Fixed
 

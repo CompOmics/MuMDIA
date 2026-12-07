@@ -1764,7 +1764,7 @@ checksum = "c505b3e17ed6b70a7ed2e67fbb2c560ee327353556120d6e72f5232b6880d536"
 
 [[package]]
 name = "mumdia"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "mumdia-core"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1799,7 +1799,7 @@ dependencies = [
 
 [[package]]
 name = "mumdia-io"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -2494,9 +2494,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

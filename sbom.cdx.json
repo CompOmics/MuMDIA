@@ -5,16 +5,16 @@
   "metadata": {
     "component": {
       "type": "application",
-      "bom-ref": "pkg:cargo/mumdia@0.17.0",
+      "bom-ref": "pkg:cargo/mumdia@0.18.0",
       "name": "mumdia",
-      "version": "0.17.0",
+      "version": "0.18.0",
       "description": "Clean-room Rust DIA proteomics search engine",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/mumdia@0.17.0"
+      "purl": "pkg:cargo/mumdia@0.18.0"
     },
     "tools": [
       {
@@ -2248,10 +2248,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mumdia-core@0.17.0",
+      "bom-ref": "pkg:cargo/mumdia-core@0.18.0",
       "name": "mumdia-core",
-      "version": "0.17.0",
-      "purl": "pkg:cargo/mumdia-core@0.17.0",
+      "version": "0.18.0",
+      "purl": "pkg:cargo/mumdia-core@0.18.0",
       "description": "Typed configuration, mass model, artifact schemas, and run manifest for MuMDIA",
       "licenses": [
         {
@@ -2267,10 +2267,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mumdia-io@0.17.0",
+      "bom-ref": "pkg:cargo/mumdia-io@0.18.0",
       "name": "mumdia-io",
-      "version": "0.17.0",
-      "purl": "pkg:cargo/mumdia-io@0.17.0",
+      "version": "0.18.0",
+      "purl": "pkg:cargo/mumdia-io@0.18.0",
       "description": "Parquet/JSON artifact layer, content hashing, and logging for MuMDIA",
       "licenses": [
         {
@@ -3112,10 +3112,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/serde_json@1.0.154",
+      "bom-ref": "pkg:cargo/serde_json@1.0.157",
       "name": "serde_json",
-      "version": "1.0.154",
-      "purl": "pkg:cargo/serde_json@1.0.154",
+      "version": "1.0.157",
+      "purl": "pkg:cargo/serde_json@1.0.157",
       "description": "A JSON serialization file format",
       "licenses": [
         {
@@ -4549,7 +4549,7 @@
         "pkg:cargo/num-traits@0.2.19",
         "pkg:cargo/ryu@1.0.23",
         "pkg:cargo/serde_core@1.0.229",
-        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/serde_json@1.0.157",
         "pkg:cargo/simdutf8@0.1.5"
       ]
     },
@@ -5157,46 +5157,46 @@
       ]
     },
     {
-      "ref": "pkg:cargo/mumdia-core@0.17.0",
+      "ref": "pkg:cargo/mumdia-core@0.18.0",
       "dependsOn": [
         "pkg:cargo/serde@1.0.229",
-        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/serde_json@1.0.157",
         "pkg:cargo/thiserror@2.0.21",
         "pkg:cargo/tracing@0.1.44"
       ]
     },
     {
-      "ref": "pkg:cargo/mumdia-io@0.17.0",
+      "ref": "pkg:cargo/mumdia-io@0.18.0",
       "dependsOn": [
         "pkg:cargo/anyhow@1.0.105",
         "pkg:cargo/arrow@60.2.0",
         "pkg:cargo/blake3@1.8.7",
-        "pkg:cargo/mumdia-core@0.17.0",
+        "pkg:cargo/mumdia-core@0.18.0",
         "pkg:cargo/parquet@60.2.0",
         "pkg:cargo/rayon@1.12.0",
         "pkg:cargo/serde@1.0.229",
-        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/serde_json@1.0.157",
         "pkg:cargo/tracing-subscriber@0.3.23",
         "pkg:cargo/tracing@0.1.44"
       ]
     },
     {
-      "ref": "pkg:cargo/mumdia@0.17.0",
+      "ref": "pkg:cargo/mumdia@0.18.0",
       "dependsOn": [
         "pkg:cargo/anyhow@1.0.105",
         "pkg:cargo/arrow@60.2.0",
         "pkg:cargo/blake3@1.8.7",
         "pkg:cargo/clap@4.6.10",
         "pkg:cargo/mimalloc@0.1.52",
-        "pkg:cargo/mumdia-core@0.17.0",
-        "pkg:cargo/mumdia-io@0.17.0",
+        "pkg:cargo/mumdia-core@0.18.0",
+        "pkg:cargo/mumdia-io@0.18.0",
         "pkg:cargo/mzdata-bindata@0.69.1",
         "pkg:cargo/mzdata@0.69.1",
         "pkg:cargo/parquet@60.2.0",
         "pkg:cargo/rayon@1.12.0",
         "pkg:cargo/rusqlite@0.41.1",
         "pkg:cargo/serde@1.0.229",
-        "pkg:cargo/serde_json@1.0.154",
+        "pkg:cargo/serde_json@1.0.157",
         "pkg:cargo/thiserror@2.0.21",
         "pkg:cargo/timsrust@0.4.2",
         "pkg:cargo/tracing-subscriber@0.3.23",
@@ -5515,7 +5515,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/serde_json@1.0.154",
+      "ref": "pkg:cargo/serde_json@1.0.157",
       "dependsOn": [
         "pkg:cargo/itoa@1.0.18",
         "pkg:cargo/memchr@2.8.2",
