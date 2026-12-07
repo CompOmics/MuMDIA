@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/figures/mumdia_logo.png" alt="MuMDIA" width="520"></p>
+
 # MuMDIA
 
 [![CI](https://img.shields.io/github/actions/workflow/status/CompOmics/MuMDIA/ci.yml?branch=main&label=CI)](https://github.com/CompOmics/MuMDIA/actions/workflows/ci.yml)

@@ -276,6 +276,9 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
+- **New logo and application icon.** The desktop application's icons
+  (`desktop/src-tauri/icons/`: window, taskbar and installer) are the new mark, and the README
+  opens with the new logo (`docs/figures/mumdia_logo.png`). No engine output changes.
 - **`rt_im_train.im_class_offset` is on by default.** On spectra with 1/K0 the calibrated 1/K0 of
   a precursor class the per-charge line does not rest on takes the offset that class shows in
   the seed (docs/08_rt_im_train.md section 7b). A class with `im_min_anchors_per_charge` anchors
