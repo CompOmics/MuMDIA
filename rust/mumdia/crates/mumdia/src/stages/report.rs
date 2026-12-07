@@ -656,6 +656,11 @@ pub struct ExperimentReportParams<'a> {
     /// charge, run, quantity), whose normalised quantities fill the `normalised_<run>`
     /// columns of `precursors.tsv`. `None` writes no such columns.
     pub precursor_lfq: Option<&'a str>,
+    /// Per-run `peptide_quant_normalised.parquet` of the cross-run normalisation
+    /// (`quant.normalisation`), in `source` order: their `quantity_normalised`, the value of
+    /// the default quantification recipe, fills the `recipe_<run>` columns of
+    /// `precursors.tsv`. Empty writes no such columns.
+    pub peptide_quants_normalised: &'a [String],
     pub out_peptides: &'a str,
     pub out_proteins: &'a str,
     /// Where `precursors.tsv` goes; `None` writes only the two files above.
@@ -958,6 +963,25 @@ pub fn run_experiment(
                     .or_insert_with(|| vec![f64::NAN; n_runs])[lr[i] as usize] = lq[i];
             }
         }
+        // The recipe's per-run quantity (`quantity_normalised`), one map per run; a null or
+        // non-positive value is an unquantified precursor, as for `quantity_<run>`.
+        if !p.peptide_quants_normalised.is_empty() && p.peptide_quants_normalised.len() != n_runs {
+            anyhow::bail!(
+                "experiment report: {} normalised quant tables for {n_runs} runs",
+                p.peptide_quants_normalised.len()
+            );
+        }
+        let mut recipe: Vec<HashMap<(String, i32), f64>> =
+            Vec::with_capacity(p.peptide_quants_normalised.len());
+        for path in p.peptide_quants_normalised {
+            let q = TableFile::open(path)?;
+            let qp = q.str("peptidoform")?;
+            let qc = q.i32("charge")?;
+            let qq = q.opt_f64("quantity_normalised")?;
+            recipe.push(largest_quantities(
+                (0..q.nrows).map(|i| ((qp[i].clone(), qc[i]), qq[i].unwrap_or(f64::NAN))),
+            ));
+        }
         let order = precursor_order(&pform, &charge, &pc.prec_q, &is_transferred, p.q_threshold);
         write_tsv(out, |w3| {
             write!(w3, "{PRECURSOR_HEADER_HEAD}\tn_runs")?;
@@ -970,6 +994,9 @@ pub fn run_experiment(
                 for name in &run_names {
                     write!(w3, "\tnormalised_{name}")?;
                 }
+            }
+            for name in run_names.iter().take(recipe.len()) {
+                write!(w3, "\trecipe_{name}")?;
             }
             for name in run_names.iter().take(pep_first.len()) {
                 write!(w3, "\tfirst_pass_{name}")?;
@@ -1010,6 +1037,10 @@ pub fn run_experiment(
                         let x = if x > 0.0 { x } else { f64::NAN };
                         write!(w3, "\t{}", qcell(x))?;
                     }
+                }
+                for quant in &recipe {
+                    let x = quant.get(&key).copied().unwrap_or(f64::NAN);
+                    write!(w3, "\t{}", qcell(if x > 0.0 { x } else { f64::NAN }))?;
                 }
                 for flags in &pep_first {
                     match flags.get(&key) {
