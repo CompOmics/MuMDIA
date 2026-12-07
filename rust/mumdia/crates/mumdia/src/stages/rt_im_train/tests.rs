@@ -556,11 +556,11 @@ fn im_class_offset_moves_a_class_by_its_seed_residual() {
             w.opt_f64("im_lo").unwrap(),
         )
     };
-    let off_cfg = RtImTrainConfig::default();
-    assert!(!off_cfg.im_class_offset, "opt-in");
-    let on_cfg = RtImTrainConfig {
-        im_class_offset: true,
-        ..off_cfg.clone()
+    let on_cfg = RtImTrainConfig::default();
+    assert!(on_cfg.im_class_offset, "the default since 0.18.0");
+    let off_cfg = RtImTrainConfig {
+        im_class_offset: false,
+        ..on_cfg.clone()
     };
     let (plain, plain_im, _) = run("off", &off_cfg);
     let (fixed, fixed_im, fixed_lo) = run("on", &on_cfg);

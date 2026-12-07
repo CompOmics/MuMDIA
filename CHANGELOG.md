@@ -277,8 +277,10 @@ than a number. Both are recorded in every run's `manifest.json`.
 ## [0.18.0] - 2026-12-07
 
 The experiment-wide `precursors.tsv` now holds the quantity of the default quantification
-recipe, and two opt-in keys for diaPASEF searches are added. Identifications, q-values and
-every other output of a search with the default configuration are the same as in 0.17.0.
+recipe. Two keys for diaPASEF searches are added: class offsets on the calibrated 1/K0, on by
+default, and 1/K0-matched slots for the window grid, opt-in. A search without ion mobility
+gives the same identifications and q-values as in 0.17.0; a diaPASEF search can differ where a
+precursor class takes an offset. The project has a new logo and application icon.
 
 ### Added
 
@@ -293,8 +295,8 @@ every other output of a search with the default configuration are the same as in
   output changes. A reader that takes columns by position after `normalised_<run>` must
   switch to names.
 
-- **`rt_im_train.im_class_offset`: class offsets on the calibrated 1/K0 (#418; opt-in, default
-  off; docs/08_rt_im_train.md section 7b).** The per-charge 1/K0 calibration is fitted on the
+- **`rt_im_train.im_class_offset`: class offsets on the calibrated 1/K0 (#418, #437; on by
+  default; docs/08_rt_im_train.md section 7b).** The per-charge 1/K0 calibration is fitted on the
   confident seed anchors, and the window around it decides what the search can find, so a class
   of precursors that lies off the line by more than the window stays out of the anchors and the
   line never learns it. Singly charged peptides with a C-terminal K or R are such a class in a
@@ -304,12 +306,15 @@ every other output of a search with the default configuration are the same as in
   PSMs the window sizing already reads. A class keeps the line when the line already rests on
   it (`im_min_anchors_per_charge` anchors or more), when it has fewer than 20 true hits, or when
   its seed hits are mostly false; the window is sized on the residuals after the offsets.
-  `cal.json` records the offsets (`im_class_offset`). Nothing changes with the key off or
-  without 1/K0. Measured on two tryptic diaPASEF sets with three seeds, key off against on: no
-  class takes an offset on a ProteoBench HYE run (`run_windows.parquet` byte-identical), 97,100
-  against 96,957 precursors per run at `run_psm_q` 1% over the six runs, and 17,134 against
-  17,068 real precursors on the E. coli entrapment run at an entrapment FDP of 0.50% against
-  0.43%. Not measured on a public non-specific search, which is the case it is for.
+  `cal.json` records the offsets (`im_class_offset`). Nothing changes without 1/K0. The key is
+  on by default and omitted from the canonical configuration at that default;
+  `rt_im_train.im_class_offset = false` restores the per-charge line alone. A tryptic search
+  has its anchors in the classes that carry it, so it is left as it was. Measured on two
+  tryptic diaPASEF sets with three seeds, key off against on: no class takes an offset on a
+  ProteoBench HYE run (`run_windows.parquet` byte-identical), 97,100 against 96,957 precursors
+  per run at `run_psm_q` 1% over the six runs, and 17,134 against 17,068 real precursors on
+  the E. coli entrapment run at an entrapment FDP of 0.50% against 0.43%. Not measured on a
+  public non-specific search with entrapment, which is the case it is for.
 
 - **`extract.grid_slots`: 1/K0-matched slots for the diaPASEF window grid (#415; opt-in,
   default `all`; docs/35_diapasef.md).** The window grid of a candidate takes every isolation
@@ -325,9 +330,14 @@ every other output of a search with the default configuration are the same as in
 
 ### Changed
 
+- **New logo and application icon (#438).** The desktop application's icons
+  (`desktop/src-tauri/icons/`: window, taskbar and installer) are the new mark, and the README
+  opens with the new logo (`docs/figures/mumdia_logo.png`). No engine output changes.
+
 - **Dependency updates (#435).** arrow and parquet 60.2.0, mzdata 0.69, anyhow, clap and
   `pin-project-lite` in the engine; the dialog plugin, sha2, zip and tauri-build in the
-  desktop application. The licence notices and the SBOM are regenerated.
+  desktop application; `serde_json` 1.0.157 in both, for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650. The licence notices and the SBOM are regenerated.
 
 ### Fixed
 

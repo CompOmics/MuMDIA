@@ -1463,7 +1463,7 @@ found 709. Fixed floors of 0.041 and 0.05 on the anchors' window found 604 and 6
 chosen for this pool class. The x1.0 and x1.3 runs ran on different hosts (4:55 against 3:26
 wall), so their times are not compared.
 
-### 7b. Class offsets on the calibrated 1/K0: `im_class_offset` (opt-in)
+### 7b. Class offsets on the calibrated 1/K0: `im_class_offset` (default on since 0.18.0)
 
 The per-charge CCS line is fitted on the confident anchors, and its window decides which
 precursors the search can find. A class of precursors that sits off the line by more than the
@@ -1505,14 +1505,16 @@ offset, `charge`, `c_terminal`, `offset`, `seed_targets`, `seed_decoys`, `anchor
 class is also logged with its counts, including the classes that took none. Under `im_window_sizing = anchors`
 only the confident targets carry an observed 1/K0 in the seed, so only they are read. A seed
 without a `peptidoform` column, a run without an ion-mobility calibration and every run
-without 1/K0 are unchanged; with the key off, the default, no output differs.
+without 1/K0 are unchanged; with the key off, no output differs from a search before the key
+existed.
 
 Measured on two tryptic diaPASEF sets with three NN seeds, key off against on, where it should
 do nothing: on a ProteoBench HYE run no class takes an offset and `run_windows.parquet` is
 byte-identical; over the six runs 97,100 against 96,957 precursors per run at `run_psm_q` 1%;
 on the E. coli entrapment run 17,134 against 17,068 real precursors at an entrapment FDP of
-0.50% against 0.43%. Not measured on a public non-specific search, the case it is for; the key
-is off by default and needs that, with entrapment, before anything is claimed for it.
+0.50% against 0.43%. On by default since 0.18.0 by the maintainer's decision. Still owed: a
+public non-specific search with entrapment, the case the key is for; until then no sensitivity
+result is claimed for it.
 
 ### DeepLC multitask fine-tune (orchestrator pre-step, default off)
 
@@ -1746,7 +1748,7 @@ though the enum variant still exists.
 | `im_window_multiplier` | `1.3` | Multiplier on that percentile and on the decoy-corrected seed estimate (section 7). 1.0 before 2026-10-22. Omitted from the canonical configuration at the default. |
 | `im_window_sizing` | `seed_decoy_corrected` | How `w_im` is sized: from every seed PSM up to `im_window_sizing_q`, decoy-corrected, never below the anchors' value (section 7); `anchors` is the sizing before 2026-10-22. Does nothing without 1/K0. Omitted from the canonical configuration at the default. |
 | `im_window_sizing_q` | `0.1` | Highest seed `spectrum_q` that enters the decoy-corrected sizing. Omitted from the canonical configuration at the default. |
-| `im_class_offset` | `false` | Opt-in: per charge and C-terminal residue class (K/R or other), add the decoy-corrected median seed residual to the calibrated 1/K0 (section 7b). Does nothing without 1/K0. Omitted from the canonical configuration at the default. |
+| `im_class_offset` | `true` (since 0.18.0) | Per charge and C-terminal residue class (K/R or other), add the decoy-corrected median seed residual to the calibrated 1/K0 (section 7b). Does nothing without 1/K0. Omitted from the canonical configuration at the default. |
 | `im_window_min` | `0.005` | Lower clamp of `w_im`, in V s cm^-2. Omitted from the canonical configuration at the default. |
 | `window_holdout_frac` | `0.0` | Size `w_rt` from held-out anchor residuals instead of in-sample ones (section 4b). `base_peptide_id % 1000 < round(frac*1000)` selects the holdout; the same rule excludes those peptides from the orchestrated DeepLC fine-tune. Range `[0.0, 0.9]`, `0.0` = off; mutually exclusive with `adaptive_rt_window`. Benchmark-gated. |
 
