@@ -10,7 +10,7 @@
 [project]
 name = "mumdia-sidecars"
 # Keep equal to the workspace version in rust/mumdia/Cargo.toml.
-version = "0.18.0"
+version = "0.18.1"
 description = "Python sidecar workers and library helpers launched by the MuMDIA DIA search engine"
 requires-python = ">=3.11"
 license = "Apache-2.0"

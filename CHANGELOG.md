@@ -274,6 +274,12 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-07
+
+A SCIEX ZT Scan DIA run converted with ProteoWizard msconvert is now recognised and searched
+as a ZT Scan run. Every other search, including a ZT Scan run from the SCIEX converter, gives
+the same results as in 0.18.0.
+
 ### Fixed
 
 - A SCIEX ZT Scan DIA run converted by ProteoWizard msconvert was not recognised as one.
@@ -285,7 +291,7 @@ than a number. Both are recorded in every run's `manifest.json`.
   and `convert` widens a written window of at most 0.6 of `convert.isolation_half_width`
   around its target as it does a bare target. A file read without the key, and a file whose
   offsets are a real window, are converted as before. The desktop application lists such a
-  file with the ZT Scan files. No search of such a file has been measured yet.
+  file with the ZT Scan files. No search of such a file has been measured yet. (#441)
 
 ## [0.18.0] - 2026-12-07
 
