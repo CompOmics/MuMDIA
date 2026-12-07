@@ -2934,7 +2934,11 @@ async function refreshZtscanNote() {
 // ZT Scan files, whose half-width the engine takes from the census, and any other file that
 // names targets without offsets, which it refuses without one.
 function ztscanFiles() {
-  return state.picks.mzml.filter((f) => state.ztscan.probes[f]?.convert_refuses);
+  return state.picks.mzml.filter((f) => {
+    const p = state.ztscan.probes[f];
+    // offset_bins: a sweep written as one-step windows (msconvert), read as a ZT Scan run.
+    return p?.convert_refuses || p?.offset_bins;
+  });
 }
 
 function ztscanScanning() {

@@ -575,7 +575,12 @@ const ALL_ION_WINDOW: (f64, f64, f64) = (0.0, 0.0, 1.0e6);
 /// the SCIEX MS Data Converter writes the Q1 bins of a ZT Scan DIA run. Such a target is
 /// widened by `half_width` here in the same f32 arithmetic, so a file that carries offsets
 /// of `h` and the same file without them, read with `half_width = h`, have identical
-/// windows. Spectra that carry offsets keep them whatever `half_width` is.
+/// windows. Spectra that carry offsets keep them, with one exception: a written window of
+/// at most [`OFFSET_BIN_MAX_STEPS`] steps, taking `half_width` as
+/// [`SCANNING_HALF_WIDTH_STEPS`] steps (0.6 of the half-width, under a third of the window
+/// the key asks for), is not an isolation window but one bin of a scanning quadrupole's
+/// sweep, which is how ProteoWizard msconvert writes a ZT Scan DIA run (offsets of half the
+/// step between targets), and is widened around its target like a target without offsets.
 fn isolation_bounds(
     iw: Option<&mzdata::spectrum::IsolationWindow>,
     half_width: Option<f64>,
@@ -583,7 +588,10 @@ fn isolation_bounds(
     let Some(w) = iw else {
         return Isolation::AllIon;
     };
-    if !(w.lower_bound == 0.0 && w.upper_bound == 0.0) {
+    let sweep_bin = half_width
+        .map(|h| h * OFFSET_BIN_MAX_STEPS / SCANNING_HALF_WIDTH_STEPS)
+        .is_some_and(|bin| w.target > 0.0 && ((w.upper_bound - w.lower_bound) as f64) <= bin);
+    if !(w.lower_bound == 0.0 && w.upper_bound == 0.0) && !sweep_bin {
         return Isolation::Window(w.target as f64, w.lower_bound as f64, w.upper_bound as f64);
     }
     if w.target == 0.0 || matches!(w.flags, mzdata::spectrum::IsolationWindowState::NoIsolation) {
@@ -801,10 +809,20 @@ pub struct IsolationCensus {
     with_offsets: usize,
     no_isolation: usize,
     target_only: TargetOnly,
-    /// `(target, retention time in s)` of the target-only spectra of the sample, for the
-    /// cycle time.
+    /// The spectra that state offsets, sampled like the target-only ones, and the widths of
+    /// their written windows: a scanning quadrupole whose converter wrote each sweep bin as
+    /// a window of one step ([`IsolationCensus::offset_bins`]).
+    offset: TargetOnly,
+    offset_widths: Vec<f64>,
+    /// `(target, retention time in s)` of the sampled spectra (target-only, or with
+    /// offsets in a file without target-only spectra), for the cycle time.
     timed: Vec<(f64, f64)>,
 }
+
+/// A written window at most this many steps of the sweep wide is a bin of the sweep, not the
+/// window the quadrupole transmitted (msconvert writes one step; a method's real window is
+/// about five).
+const OFFSET_BIN_MAX_STEPS: f64 = 1.5;
 
 impl IsolationCensus {
     /// Count one MS2 spectrum (any other level is ignored).
@@ -815,9 +833,21 @@ impl IsolationCensus {
         self.ms2 += 1;
         let iso = isolation_bounds(spec.precursor().map(|pr| &pr.isolation_window), None);
         match iso {
-            Isolation::Window(..) | Isolation::Widened(..) => self.with_offsets += 1,
+            Isolation::Window(t, lo, hi) | Isolation::Widened(t, lo, hi) => {
+                self.with_offsets += 1;
+                self.offset.record(spec.id(), t);
+                if self.offset_widths.len() < TARGET_ONLY_SAMPLE {
+                    self.offset_widths.push(hi - lo);
+                    if self.target_only.n == 0 {
+                        self.timed.push((t, spec.start_time() * 60.0));
+                    }
+                }
+            }
             Isolation::AllIon => self.no_isolation += 1,
             Isolation::TargetOnly(t) => {
+                if self.target_only.n == 0 {
+                    self.timed.clear();
+                }
                 self.target_only.record(spec.id(), t);
                 if self.timed.len() < TARGET_ONLY_SAMPLE {
                     self.timed.push((t, spec.start_time() * 60.0));
@@ -847,24 +877,59 @@ impl IsolationCensus {
         Some(d[d.len() / 2])
     }
 
+    /// The median written window width of the sampled spectra with offsets, m/z.
+    fn offset_width(&self) -> f64 {
+        let mut w = self.offset_widths.clone();
+        w.sort_by(f64::total_cmp);
+        w.get(w.len() / 2).copied().unwrap_or(0.0)
+    }
+
+    /// The file's spectra state offsets, and those are the bins of a scanning quadrupole's
+    /// sweep rather than its windows: no target-only spectrum, the targets in the layout of
+    /// a scanning quadrupole, and written windows at most [`OFFSET_BIN_MAX_STEPS`] steps
+    /// wide. ProteoWizard msconvert writes a SCIEX ZT Scan DIA run this way (offsets of half
+    /// the step). `convert` reads such a file without a half-width, as hundreds of windows
+    /// one step wide, so it is not refused; a search reads it as a ZT Scan run.
+    fn offset_bins(&self) -> Option<TargetLayout> {
+        if self.target_only.n > 0 || self.offset.n == 0 {
+            return None;
+        }
+        let l = target_layout(&self.offset.sample);
+        (l.is_scanning_quadrupole() && self.offset_width() <= OFFSET_BIN_MAX_STEPS * l.median_step)
+            .then_some(l)
+    }
+
+    /// The first spectra with offsets could be sweep bins: every written window is under
+    /// 1.5 m/z, narrower than any fixed-window method's. What keeps [`census_of_head`]
+    /// reading past the spectra that settle a file that states its windows.
+    fn maybe_offset_bins(&self) -> bool {
+        self.target_only.n == 0
+            && self.no_isolation == 0
+            && !self.offset_widths.is_empty()
+            && self.offset_widths.iter().all(|&w| w > 0.0 && w < 1.5)
+    }
+
     /// What the census decides, typed: the fields of its JSON a search acts on
     /// (`mumdia::ztscan`).
     pub fn decision(&self) -> IsolationDecision {
         let t = &self.target_only;
         let refused = t.differ;
-        let layout = (t.n > 0).then(|| target_layout(&t.sample));
+        let bins = self.offset_bins();
+        let offset_bins = bins.is_some();
+        let layout = bins.or_else(|| (t.n > 0).then(|| target_layout(&t.sample)));
         let scanning = layout
             .as_ref()
             .is_some_and(TargetLayout::is_scanning_quadrupole);
         // Rounded to 0.05 m/z: the suggestion is a method's half-width, not a fit.
         let suggested_half_width = layout
             .as_ref()
-            .filter(|_| scanning && refused)
+            .filter(|_| scanning && (refused || offset_bins))
             .map(|l| (SCANNING_HALF_WIDTH_STEPS * l.median_step * 20.0).round() / 20.0);
         IsolationDecision {
             ms2_spectra: self.ms2,
             target_only: t.n,
             convert_refuses: refused,
+            offset_bins,
             scanning_quadrupole: scanning,
             suggested_half_width,
             positions: layout.as_ref().map_or(0, |l| l.distinct),
@@ -884,8 +949,11 @@ impl IsolationCensus {
     pub fn to_json(&self) -> serde_json::Value {
         let t = &self.target_only;
         let d = self.decision();
-        let layout = if t.n > 0 {
-            let l = target_layout(&t.sample);
+        let sampled = match self.offset_bins() {
+            Some(l) => Some(l),
+            None => (t.n > 0).then(|| target_layout(&t.sample)),
+        };
+        let layout = if let Some(l) = sampled {
             json!({
                 "distinct_targets": l.distinct,
                 "lowest_target": l.lo,
@@ -903,6 +971,7 @@ impl IsolationCensus {
             "no_isolation": self.no_isolation,
             "target_only": t.n,
             "convert_refuses": d.convert_refuses,
+            "offset_bins": d.offset_bins,
             "layout": layout,
             "scanning_quadrupole": d.scanning_quadrupole,
             "suggested_half_width": d.suggested_half_width,
@@ -921,7 +990,11 @@ pub struct IsolationDecision {
     /// `convert` refuses the file without `convert.isolation_half_width`: its target-only
     /// spectra name more than one target.
     pub convert_refuses: bool,
-    /// The target-only spectra are a scanning quadrupole's: at least 50 distinct targets
+    /// The spectra state offsets that are the bins of a scanning quadrupole's sweep, one
+    /// step wide, not its windows (msconvert's ZT Scan DIA output): read by `convert`, and a
+    /// ZT Scan run to a search.
+    pub offset_bins: bool,
+    /// The sampled spectra are a scanning quadrupole's: at least 50 distinct targets
     /// repeating cycle after cycle in steps under 1.5 m/z.
     pub scanning_quadrupole: bool,
     /// The half-width to read a refused scanning quadrupole with
@@ -958,7 +1031,7 @@ pub fn census_of_head(path: &str, max_spectra: usize, plain_ms2: usize) -> Isola
         };
         read += 1;
         census.record(&spec);
-        if census.ms2 >= plain_ms2 && census.target_only.n == 0 {
+        if census.ms2 >= plain_ms2 && census.target_only.n == 0 && !census.maybe_offset_bins() {
             break;
         }
     }

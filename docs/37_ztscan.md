@@ -41,9 +41,23 @@ under 1.5 m/z). That is exactly the file `convert` reads into spectra_ms2 v3, th
 records the Q1 sweep (`q1_cycle`, `q1_step`) every key of the analysis reads. A file whose first
 64 MS2 spectra state their windows (or isolate nothing) is settled there; a diaPASEF `.d`, a
 Thermo `.raw` read natively and a file that cannot be read are not read at all, and are never
-ZT Scan runs. A ZT Scan file converted with window offsets (a converter that writes the Q1
-window as the offsets) is read as fixed windows and is not recognised: the sweep is recorded
-only for spectra that name their targets alone.
+ZT Scan runs.
+
+A ZT Scan file whose converter wrote each position of the sweep as a window of one step is a
+ZT Scan run as well (`offset_bins`). ProteoWizard msconvert 3.0.26056 writes a ZenoTOF 8600
+run this way: 712 targets 0.9215 m/z apart, each with offsets of 0.46 m/z, for a method whose
+Q1 window is 4.6 m/z. Read as stated, such a file is 712 windows of 0.92 m/z, and a precursor
+is searched in one of the five positions that transmitted it. The census recognises the layout
+when no spectrum names a target alone, the targets are those of a scanning quadrupole, and the
+median written window is at most 1.5 steps wide; the head census reads past the first 64 MS2
+spectra while every written window is under 1.5 m/z. `convert` then widens a written window of
+at most 0.6 of the half-width (1.5 steps of a window five steps wide) around its target, exactly
+as it widens a bare target, and records the sweep; on synthetic files the artifacts are byte for
+byte those of the same run without offsets. Without `convert.isolation_half_width` the file is
+still read as it states, so `convert` alone does not refuse it. A file whose offsets are the Q1
+window itself (overlapping windows several steps wide) is read as fixed windows and is not
+recognised. This layout has been checked on the census of one acquisition and has no measured
+search yet.
 
 **What is automatic.** Every key below is `"auto"` (or unset) by default and resolves once per
 search (`Config::resolve_ztscan`); on a ZT Scan search it takes the value in the second
@@ -184,7 +198,10 @@ measurement of the file: the Q1 calibration (section 3) fits an effective window
 needs its own half-width (set `convert.isolation_half_width` to half its Q1 window). A
 target-only file that is not a scanning quadrupole (fixed windows whose converter dropped the
 offsets) is refused with no suggestion: converting the vendor file again with offsets is the
-better fix. A file with `convert_refuses` and `scanning_quadrupole` is a ZT Scan run, which is
+better fix. `offset_bins` says the spectra state offsets that are the positions of a sweep,
+one step wide, and not its windows (see "Automatic for ZT Scan files"); the layout and the
+suggestion are then those of the spectra with offsets. A file with `scanning_quadrupole` and
+either `convert_refuses` or `offset_bins` is a ZT Scan run, which is
 the gate of the automatic analysis; a search reads the same census of its inputs with a
 streaming reader that skips the peak arrays and the file's index.
 
