@@ -37,11 +37,13 @@ metadata only, streamed from the start of the file without its index
 `convert` refuses by. An input is a ZT Scan run when its MS2 spectra name differing isolation
 targets and no window (`convert_refuses`) in the layout of a scanning quadrupole
 (`scanning_quadrupole`: at least 50 distinct targets, repeating cycle after cycle, in steps
-under 1.5 m/z). That is exactly the file `convert` reads into spectra_ms2 v3, the version that
+under 1.5 m/z, or in coarser steps when its spectra show a sliding window: "The measured Q1
+profile" below). That is exactly the file `convert` reads into spectra_ms2 v3, the version that
 records the Q1 sweep (`q1_cycle`, `q1_step`) every key of the analysis reads. A file whose first
-64 MS2 spectra state their windows (or isolate nothing) is settled there; a diaPASEF `.d`, a
-Thermo `.raw` read natively and a file that cannot be read are not read at all, and are never
-ZT Scan runs.
+64 MS2 spectra isolate nothing, or state windows wider than 1.5 times the steps between them,
+is settled there, and so is one whose cycle has fewer than 50 windows once the first target
+comes again; a diaPASEF `.d`, a Thermo `.raw` read natively and a file that cannot be read are
+not read at all, and are never ZT Scan runs.
 
 A ZT Scan file whose converter wrote each position of the sweep as a window of one step is a
 ZT Scan run as well (`offset_bins`). ProteoWizard msconvert 3.0.26056 writes a ZenoTOF 8600
@@ -49,8 +51,8 @@ run this way: 712 targets 0.9215 m/z apart, each with offsets of 0.46 m/z, for a
 Q1 window is 4.6 m/z. Read as stated, such a file is 712 windows of 0.92 m/z, and a precursor
 is searched in one of the five positions that transmitted it. The census recognises the layout
 when no spectrum names a target alone, the targets are those of a scanning quadrupole, and the
-median written window is at most 1.5 steps wide; the head census reads past the first 64 MS2
-spectra while every written window is under 1.5 m/z. `convert` then widens a written window of
+median written window is at most 1.5 steps wide; the head census reads eight cycles of such a
+file. `convert` then widens a written window of
 at most 0.6 of the half-width (1.5 steps of a window five steps wide) around its target, exactly
 as it widens a bare target, and records the sweep; on synthetic files the artifacts are byte for
 byte those of the same run without offsets. Without `convert.isolation_half_width` the file is
@@ -58,6 +60,65 @@ still read as it states, so `convert` alone does not refuse it. A file whose off
 window itself (overlapping windows several steps wide) is read as fixed windows and is not
 recognised. This layout has been checked on the census of one acquisition and has no measured
 search yet.
+
+**The measured Q1 profile.** The step limit of 1.5 m/z is a property of the methods seen first,
+not of a scanning quadrupole: a ZT Scan method with a 9.8 m/z window sweeps 340 positions
+1.964 m/z apart, and both converters write its positions as windows of one step (the SCIEX MS
+Data Converter 2.0.1.0 with offsets of 0.98 m/z). By its layout that file is the same as a
+method of 300 abutting windows of 2 m/z, so no rule on targets, offsets, converter or source
+file tells the two apart; four scanning-quadrupole acquisitions came with four combinations of
+those. What does is the spectra. A stepped window puts a fragment of a precursor into one
+spectrum of a cycle; a window that slides, several steps wide, puts it into the spectra of that
+many neighbouring positions. For a file whose layout is a sweep's (at least 50 targets a cycle,
+repeating, and written windows of at most 1.5 steps), the census therefore takes the peaks of
+the first five cycles (`IsolationCensus::sample`; the head census in a second pass over the
+spectra it already read) and measures, for each of the 40 most intense peaks of a spectrum
+that is at least 16 times the intensity floor of the sample (its 5th percentile: one ion on a
+counting detector) and is not found again 22 to 30 positions away (an ion that is at every
+position says nothing about the window): the sum of its intensities over its run of
+neighbouring positions over its apex intensity. The intensity-weighted median over those peaks
+is the width of the window in steps (`q1_profile.equivalent_width_steps`;
+`convert::q1_profile`).
+
+| files | measured width, steps |
+|---|---|
+| 22 scanning-quadrupole runs: ZT Scan 4.6 m/z (3 runs, msconvert) and 9.8 m/z (18 runs, SCIEX converter) methods on a ZenoTOF 8600, Scanning SWATH on a TripleTOF 6600 (1 run) | 5.2 to 6.6 (6.5-6.6, 5.2-5.8, 6.4) |
+| 578 runs of stepped windows with a sweep's layout: 16 sets, windows of 2 to 8 m/z, Orbitrap Astral, Q Exactive, TripleTOF 6600 | 1.00 to 1.31 |
+
+The second row is every mzML of the benchmark collection the measure could be made on (2,161
+files probed; the others have fewer than 50 windows a cycle, state wide windows, or hold too
+few strong peaks at their head), and 1.31 is a method whose windows overlap, 1.17 steps wide
+as stated. The three runs of the 3.8 m/z method hold single ions only in their first cycles
+and are not measured; their step of 0.76 m/z decides. The rule:
+
+- steps of 1.5 m/z or more: a scanning quadrupole when the measured width is at least 3 steps
+  and exceeds the stated one by at least 2 m/z (more than an isotope envelope adds). The
+  five-step half-width is suggested when the measured width is 4 to 8.5 steps, which holds for
+  every method above; outside it the file is read as it states and no window is guessed;
+- steps under 1.5 m/z: the layout decides as before, unless the measured width is under 2
+  steps, which is a method of stepped windows finer than 1.5 m/z;
+- fewer than 300 measured peaks (a blank, a very low load, a cycle under 61 positions): the
+  layout decides alone, as before, and a coarse sweep is read as it states
+  (`unmeasured_sweep`). In a search, such an input is read as a ZT Scan run when another input
+  has the same sweep (positions, step within 1%, first target within a step) and was measured,
+  so that a blank does not switch the analysis off for the runs beside it; the log names it.
+
+The measure runs about one step above the method's five (the edges of the transmission window
+and the precursor's isotopes add to the area), and every method measured isolates five steps,
+so it cannot be calibrated into a half-width: it decides what the file is and checks the
+five-step suggestion. On those 2,161 files the census decides exactly as before this
+measurement existed (the same four scanning-quadrupole runs with the same half-widths), and the
+probe took 0.2 s a file at the median, 0.7 s at the 95th percentile and 7.3 s at most, read
+from a network disk.
+
+What a low load does was measured by thinning the ion counts of the first cycles of two runs
+(each peak keeps a binomial share of its ions): a 250 pg run of the 9.8 m/z method is measured
+at 5.3 steps as acquired, 5.1 at 30% of its ions, 4.8 at 10% and 4.9 at 3%, and is not measured
+from 1% down (`unmeasured_sweep`); a 5 ng run of the 4.6 m/z method measures 6.6 to 6.3 down to
+0.03% and stays a ZT Scan run by its step below that. The restriction to strong peaks is what
+makes the failure an unmeasured file rather than a wrong measurement: with every peak counted,
+the same 9.8 m/z run measured 2.4 steps at 3% of its ions, because a peak of a few ions is in
+one spectrum by chance. No search of a 9.8 m/z method has been measured.
 
 **What is automatic.** Every key below is `"auto"` (or unset) by default and resolves once per
 search (`Config::resolve_ztscan`); on a ZT Scan search it takes the value in the second
@@ -184,13 +245,18 @@ most of it reading the file's index), computed with the rule `convert` refuses b
   "layout": {"distinct_targets": 663, "lowest_target": 394.2558, "highest_target": 898.2707,
              "median_step": 0.7614, "spectra_per_target": 15.06, "cycle_s": 1.002},
   "suggested_half_width": 1.9,
-  "suggested_half_width_steps": 2.5
+  "suggested_half_width_steps": 2.5,
+  "q1_profile": {"equivalent_width_steps": 6.0, "fragment_peaks": 30080, "cycles": 5},
+  "unmeasured_sweep": false
 }
 ```
 
 `convert_refuses` says the file needs a half-width: MS2 spectra that name differing
 targets and no offsets. `scanning_quadrupole` is the layout the refusal names (at least 50
-distinct targets repeating cycle after cycle in steps under 1.5 m/z). The suggestion is
+distinct targets repeating cycle after cycle in steps under 1.5 m/z), or a coarser sweep whose
+spectra show a sliding window; `q1_profile` is that measurement, for any file whose layout is
+a sweep's (`null` otherwise), and `unmeasured_sweep` a coarse sweep it could not be made on
+("The measured Q1 profile"). The suggestion is
 `SCANNING_HALF_WIDTH_STEPS` (2.5) steps, a window five steps wide, rounded to 0.05 m/z: the
 measured method's 3.8 m/z window over 0.7614 m/z steps. It is a starting point, not a
 measurement of the file: the Q1 calibration (section 3) fits an effective window of about

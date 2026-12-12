@@ -67,7 +67,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::calibrate::{percentile, Loess, MAD_TO_SIGMA};
-use crate::stages::extract::{Q1_MAX_STEP, Q1_MIN_OVERLAP, Q1_MIN_WINDOWS};
+use crate::stages::extract::{Q1_MIN_OVERLAP, Q1_MIN_WINDOWS};
 use crate::stages::q1dec;
 use crate::stages::q1frag;
 #[cfg(test)]
@@ -222,15 +222,12 @@ fn read_sweep(ms2: &str) -> Result<Sweep> {
     };
     let widths: Vec<f64> = lo.iter().zip(&hi).map(|(a, b)| b - a).collect();
     let width = percentile(&widths, 0.5);
-    if d.len() < Q1_MIN_WINDOWS
-        || !(step_mz > 0.0 && step_mz < Q1_MAX_STEP)
-        || width < Q1_MIN_OVERLAP * step_mz
-    {
+    if d.len() < Q1_MIN_WINDOWS || step_mz <= 0.0 || width < Q1_MIN_OVERLAP * step_mz {
         anyhow::bail!(
             "rt_im_train.q1_calibrate calibrates a scanning quadrupole (SCIEX ZT Scan DIA read \
-             with convert.isolation_half_width): at least {Q1_MIN_WINDOWS} overlapping \
-             isolation windows whose targets step less than {Q1_MAX_STEP} m/z. {ms2} has {} \
-             distinct targets, a median step of {step_mz:.4} m/z and a median width of \
+             with convert.isolation_half_width): at least {Q1_MIN_WINDOWS} isolation windows \
+             at least {Q1_MIN_OVERLAP} times as wide as the step between their targets. {ms2} \
+             has {} distinct targets, a median step of {step_mz:.4} m/z and a median width of \
              {width:.4} m/z; unset it for these spectra",
             d.len()
         );

@@ -5,7 +5,9 @@
 //! isolation census `convert` refuses by (`stages::convert::IsolationCensus`, the `isolation`
 //! block of `mumdia peak-census`) says that its MS2 spectra each name an isolation target and
 //! no window, in the layout of a scanning quadrupole: many distinct targets, repeating cycle
-//! after cycle, in steps far finer than any isolation window. Such a file is what `convert`
+//! after cycle, in steps far finer than any isolation window, or in coarser steps when the
+//! spectra of its first cycles show a window that slides (`convert::Q1Profile`). A file that
+//! states each position of such a sweep as a window of one step is one as well. Such a file is what `convert`
 //! reads into spectra_ms2 v3, the version that records the Q1 sweep (`q1_cycle`, `q1_step`)
 //! every key of the analysis reads; no other input is ever given the analysis.
 //!
@@ -54,6 +56,9 @@ pub struct ZtLayout {
     pub lowest_target: f64,
     pub highest_target: f64,
     pub step: f64,
+    /// The width of the transmission window measured on the file's first cycles, in steps
+    /// (`convert::Q1Profile`); `None` when the head of the file had too few fragment peaks.
+    pub measured_width_steps: Option<f64>,
 }
 
 /// One probed input.
@@ -61,6 +66,10 @@ pub struct Probe {
     pub path: String,
     pub kind: InputKind,
     census: Option<IsolationCensus>,
+    /// The sweep of a file whose steps are too coarse for the layout to decide and whose head
+    /// had too few fragment peaks to measure: [`detect`] reads it as a measured input of the
+    /// same sweep.
+    unmeasured: Option<ZtLayout>,
 }
 
 impl Probe {
@@ -74,30 +83,45 @@ impl Probe {
 }
 
 /// Probe one input. Only an mzML is read (its first [`PROBE_SPECTRA`] spectra, metadata only;
-/// a file that states its windows is settled after its first 64 MS2 spectra); a diaPASEF
+/// a file that states its windows is settled after its first 64 MS2 spectra, and the peaks
+/// of the first cycles are read for a file whose layout is a sweep's); a diaPASEF
 /// `.d` and a natively read Thermo `.raw` are never ZT Scan runs, and a vendor file reaches a
 /// search only converted to mzML. A file that cannot be read is [`InputKind::Other`]: the
 /// search's own checks report it.
 pub fn probe(path: &str) -> Probe {
-    let other = |census| Probe {
+    let other = |census, unmeasured| Probe {
         path: path.to_string(),
         kind: InputKind::Other,
         census,
+        unmeasured,
     };
     if crate::instrument::input_has_im(path)
         || crate::raw::detect(path) != crate::raw::Vendor::MzMl
         || !std::path::Path::new(path).is_file()
     {
-        return other(None);
+        return other(None, None);
     }
     let census = convert::census_of_head(path, PROBE_SPECTRA, PLAIN_MS2);
-    let Some(kind) = refused_kind(&census.decision()) else {
-        return other(Some(census));
+    let d = census.decision();
+    let unmeasured =
+        d.unmeasured_sweep.map(
+            |(positions, lowest_target, highest_target, step)| ZtLayout {
+                half_width: 0.0,
+                positions,
+                lowest_target,
+                highest_target,
+                step,
+                measured_width_steps: None,
+            },
+        );
+    let Some(kind) = refused_kind(&d) else {
+        return other(Some(census), unmeasured);
     };
     Probe {
         path: path.to_string(),
         kind,
         census: Some(census),
+        unmeasured,
     }
 }
 
@@ -116,7 +140,11 @@ fn refused_kind(d: &convert::IsolationDecision) -> Option<InputKind> {
             lowest_target: d.lowest_target.unwrap_or(0.0),
             highest_target: d.highest_target.unwrap_or(0.0),
             step: d.median_step.unwrap_or(0.0),
+            measured_width_steps: d.q1_profile.map(|p| p.equivalent_width),
         }),
+        // A file `convert` reads that is no ZT Scan run after all (the census suggests no
+        // half-width for its sweep): stepped windows, as it states.
+        _ if !d.convert_refuses => return None,
         _ => InputKind::TargetOnly,
     })
 }
@@ -148,7 +176,8 @@ impl Detection {
 /// refused here, as `convert` would refuse it, and ZT Scan inputs whose censuses suggest
 /// different half-widths are refused, because one configuration reads them all.
 pub fn detect(paths: &[String], half_width_set: bool) -> Result<Detection> {
-    let probes: Vec<Probe> = paths.par_iter().map(|p| probe(p)).collect();
+    let mut probes: Vec<Probe> = paths.par_iter().map(|p| probe(p)).collect();
+    adopt_measured_sweeps(&mut probes);
     if !half_width_set {
         if let Some(p) = probes.iter().find(|p| p.kind == InputKind::TargetOnly) {
             return Err(p.refusal());
@@ -188,6 +217,47 @@ pub fn detect(paths: &[String], half_width_set: bool) -> Result<Detection> {
     Ok(Detection { inputs, probes })
 }
 
+/// An input whose sweep could not be measured (steps of 1.5 m/z or more, and too few fragment
+/// peaks in its first cycles: a blank, or a very low load) is the kind of an input of the same
+/// search with the same sweep that was measured: the same number of positions, the same step
+/// within 1% and the same first target within one step. Files of one method share the sweep,
+/// and one that cannot be measured must not switch the analysis off for the others.
+fn adopt_measured_sweeps(probes: &mut [Probe]) {
+    let measured: Vec<ZtLayout> = probes
+        .iter()
+        .filter_map(|p| match &p.kind {
+            InputKind::ZtScan(l) => Some(l.clone()),
+            _ => None,
+        })
+        .collect();
+    for p in probes.iter_mut() {
+        let Some(u) = &p.unmeasured else { continue };
+        if matches!(p.kind, InputKind::ZtScan(_)) {
+            continue;
+        }
+        let same = measured.iter().find(|l| {
+            l.positions == u.positions
+                && (l.step - u.step).abs() <= 0.01 * l.step
+                && (l.lowest_target - u.lowest_target).abs() <= l.step
+        });
+        if let Some(l) = same {
+            warn!(
+                "{}: the first cycles have too few fragment peaks to measure the Q1 window \
+                 ({} positions, {:.4} m/z apart); read as a SCIEX ZT Scan DIA run like the \
+                 input of this search with the same sweep",
+                p.path, u.positions, u.step
+            );
+            p.kind = InputKind::ZtScan(ZtLayout {
+                lowest_target: u.lowest_target,
+                highest_target: u.highest_target,
+                step: u.step,
+                measured_width_steps: None,
+                ..l.clone()
+            });
+        }
+    }
+}
+
 /// Detect what the inputs are, resolve the automatic keys of the ZT Scan analysis in `cfg`
 /// ([`Config::resolve_ztscan`]) and say what was decided. `run` and `run-experiment` call it
 /// once, before the configuration is hashed. `library_input`: the search reads an imported
@@ -210,13 +280,17 @@ pub fn resolve(
             let l = d.layouts()[0];
             info!(
                 "{caller}: SCIEX ZT Scan DIA input ({} quadrupole positions from {:.1} to {:.1} \
-                 m/z, {:.4} m/z apart): read with the Q1 half-width {} m/z, and the ZT Scan \
+                 m/z, {:.4} m/z apart{}): read with the Q1 half-width {} m/z, and the ZT Scan \
                  analysis is on: {} (docs/37_ztscan.md, \"Automatic for ZT Scan files\"; set a \
                  key to false to leave it out)",
                 l.positions,
                 l.lowest_target,
                 l.highest_target,
                 l.step,
+                match l.measured_width_steps {
+                    Some(w) => format!("; a fragment is seen at {w:.1} neighbouring positions"),
+                    None => String::new(),
+                },
                 cfg.convert.isolation_half_width.unwrap_or(l.half_width),
                 {
                     let on = cfg.ztscan_keys_on();
@@ -364,6 +438,8 @@ mod tests {
             lowest_target: Some(394.2558),
             highest_target: Some(898.2707),
             median_step: Some(0.7614),
+            q1_profile: None,
+            unmeasured_sweep: None,
         };
         assert_eq!(
             refused_kind(&d(true, Some(1.9))),
@@ -384,6 +460,7 @@ mod tests {
             lowest_target: 394.2558,
             highest_target: 898.2707,
             step: 0.7614,
+            measured_width_steps: None,
         }
     }
 
@@ -438,5 +515,40 @@ mod tests {
         }
         let d = detect(&["/no/such/file.mzML".to_string()], false).unwrap();
         assert_eq!(d.inputs, ZtScanInputs::None);
+    }
+
+    /// Real-data check of what a search makes of each file:
+    /// `MUMDIA_BENCH_ZT_LIST=/path/list.txt cargo test --release -p mumdia --lib -- --ignored
+    /// zt_probe_real --nocapture`, one mzML path a line. Prints one tab-separated line a
+    /// file: the kind, the half-width, the measured Q1 profile and the layout.
+    #[test]
+    #[ignore]
+    fn zt_probe_real_files() {
+        let Ok(list) = std::env::var("MUMDIA_BENCH_ZT_LIST") else {
+            return;
+        };
+        for path in std::fs::read_to_string(list).unwrap().lines() {
+            let path = path.trim();
+            if path.is_empty() {
+                continue;
+            }
+            let t = std::time::Instant::now();
+            let p = probe(path);
+            let j = p.census.as_ref().map(IsolationCensus::to_json);
+            let g = |k: &str| j.as_ref().map(|j| j[k].to_string()).unwrap_or_default();
+            let (kind, half) = match &p.kind {
+                InputKind::ZtScan(l) => ("ZT", l.half_width.to_string()),
+                InputKind::TargetOnly => ("TARGET_ONLY", String::new()),
+                InputKind::Other => ("other", String::new()),
+            };
+            println!(
+                "ZTPROBE\t{kind}\t{half}\t{}\t{}\t{}\t{}\t{:.1}s\t{path}",
+                g("q1_profile"),
+                g("unmeasured_sweep"),
+                g("ms2_spectra"),
+                g("layout"),
+                t.elapsed().as_secs_f64()
+            );
+        }
     }
 }

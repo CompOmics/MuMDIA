@@ -274,6 +274,30 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Fixed
+
+- A SCIEX ZT Scan DIA run whose sweep steps 1.5 m/z or more was not recognised as one. A
+  method with a 9.8 m/z window sweeps 340 positions 1.964 m/z apart, and its file states each
+  position as a window of one step, which by its layout is a method of 300 abutting windows of
+  2 m/z: the step limit that kept such methods out kept this run out as well, so it was
+  searched as 340 narrow windows with the ZT Scan analysis off. No rule on targets, offsets,
+  converter or source file separates the two, so the isolation census now measures it: on the
+  first five cycles of a file whose layout is a sweep's, the number of neighbouring positions
+  a strong fragment peak is seen at (`q1_profile` of `mumdia peak-census`). A stepped window
+  measures 1.00 to 1.31 (578 runs of 16 sets with such a layout, every one in the benchmark
+  collection it can be measured on) and a sliding one 5.2 to 6.6 (22 scanning-quadrupole runs
+  of three methods), with nothing in between. A coarse sweep is a ZT Scan run when it measures at least 3 steps and at least
+  2 m/z wider than it states, and is read with the five-step half-width when it measures 4 to
+  8.5 steps; a sweep under 1.5 m/z is one as before, unless it measures under 2 steps (a
+  method of stepped windows finer than 1.5 m/z was taken for a sweep). A coarse sweep whose
+  first cycles hold too few peaks to measure is read as before, except beside a measured input
+  of the same sweep in one search; with its ion counts thinned, a 250 pg run of the 9.8 m/z
+  method is still measured at 3% of its ions and unmeasured from 1% down. Of 2,161 mzML files
+  of the benchmark collection, the four that were ZT Scan runs before are the four that are
+  now, with the same half-widths; the probe takes 0.2 s a file at the median. A file whose
+  spectra state offsets is read for eight cycles instead of 10,000 spectra. No search of a
+  9.8 m/z method has been measured yet.
+
 ## [0.18.1] - 2026-12-07
 
 A SCIEX ZT Scan DIA run converted with ProteoWizard msconvert is now recognised and searched
