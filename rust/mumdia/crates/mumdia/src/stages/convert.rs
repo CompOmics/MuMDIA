@@ -830,7 +830,7 @@ pub const SCANNING_HALF_WIDTH_STEPS: f64 = 2.5;
 /// `convert.isolation_half_width`, the layout of the targets, whether it is a scanning
 /// quadrupole (the rule the refusal names: at least 50 distinct targets repeating cycle after
 /// cycle in steps under 1.5 m/z; in coarser steps, a sweep whose spectra show a sliding
-/// window, [`IsolationCensus::scanning`]) and the half-width to suggest
+/// window, `IsolationCensus::scanning`) and the half-width to suggest
 /// ([`SCANNING_HALF_WIDTH_STEPS`] steps). [`IsolationCensus::record`] counts the windows and
 /// [`IsolationCensus::sample`] takes the peaks the measured [`Q1Profile`] needs.
 #[derive(Default)]
@@ -1185,7 +1185,7 @@ pub struct IsolationDecision {
 /// offset index, at most `max_spectra` spectra (MS1 included, as `--max-spectra` counts them),
 /// and no further than `plain_ms2` MS2 spectra when none of those names a target without
 /// offsets and they cannot be the bins of a sweep, which settles a file that states its
-/// windows; a file whose spectra state offsets is read for [`HEAD_OFFSET_CYCLES`] cycles at
+/// windows; a file whose spectra state offsets is read for `HEAD_OFFSET_CYCLES` cycles at
 /// most. When the layout is a sweep's, the peaks of its first cycles are read in a second
 /// pass for the measured [`Q1Profile`]. A file that cannot be opened or parsed gives an empty
 /// census: `convert` reports it when it reads the file.
