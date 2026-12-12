@@ -773,6 +773,7 @@ How converters write it, as measured:
 | ProteoWizard msconvert 3.0.25036 (ABI reader), ZenoTOF 7600 `.wiff2` | no `precursorList` at all | one all-ion window; extract's footprint guard refuses it (docs/09_extract.md, "The footprint guard"). Not searchable: the bin of each spectrum is not recorded |
 | ProteoWizard msconvert 3.0.23339, TripleTOF 6600 Scanning SWATH | target and offsets of +-0.513 m/z: the bin, not the Q1 window | by `convert` alone, 505 windows of 1.03 m/z; a search recognises the sweep (`offset_bins`) and reads each bin with the suggested half-width, as for a file without offsets (docs/37_ztscan.md, "Automatic for ZT Scan files"). Not measured |
 | ProteoWizard msconvert 3.0.26056, ZenoTOF 8600 ZT Scan DIA `.wiff` | target and offsets of +-0.46 m/z: the bin (0.9215 m/z steps), not the 4.6 m/z Q1 window | as the row above: 712 bins, suggested half-width 2.3 m/z. Census checked on one run, search not measured |
+| SCIEX MS Data Converter 2.0.1.0, ZenoTOF 8600 ZT Scan DIA `.wiff2`, 9.8 m/z method | target and offsets of +-0.98 m/z: the bin (1.964 m/z steps), not the 9.8 m/z Q1 window | by `convert` alone, 340 windows of 1.96 m/z. The steps are as coarse as a method of stepped windows, so a search recognises the sweep from its spectra (the measured Q1 profile, docs/37_ztscan.md) and reads each bin with the suggested half-width 4.9 m/z. Census checked on 18 runs, search not measured |
 
 Until 2026-11-10 a target without offsets was read as an all-ion spectrum: the whole run
 became one isolation window from 0 to 1e6 m/z. Convert took 1:46 and the seed 33 min, and
@@ -782,7 +783,9 @@ Nothing was written.
 
 The refusal names the layout: many distinct targets (at least 50), repeating cycle after
 cycle (at least twice in the sample), in steps under 1.5 m/z, far finer than any
-fixed-window method (the narrowest step 2 m/z), is called a scanning quadrupole.
+fixed-window method (the narrowest step 2 m/z), is called a scanning quadrupole. A sweep in
+coarser steps is one when its spectra show a window several steps wide, which the census
+measures on the first cycles (docs/37_ztscan.md, "The measured Q1 profile").
 `mumdia peak-census` applies the same rule to the spectra it counts and reports it in its
 `isolation` block before a run, with a half-width to start from (five steps; the file does
 not record the window), and the desktop application shows it for every selected mzML

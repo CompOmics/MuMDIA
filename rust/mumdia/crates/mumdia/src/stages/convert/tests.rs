@@ -1262,6 +1262,7 @@ fn census_of(path: &std::path::Path) -> serde_json::Value {
     let mut c = IsolationCensus::default();
     for spec in reader {
         c.record(&spec);
+        c.sample(&spec);
     }
     c.to_json()
 }
@@ -1646,5 +1647,210 @@ fn a_single_target_without_offsets_stays_all_ion() {
     let t = mumdia_io::table::TableFile::open(&o.isolation_windows).unwrap();
     assert_eq!(t.f64("lower").unwrap(), vec![ALL_ION_WINDOW.1]);
     assert_eq!(t.f64("upper").unwrap(), vec![ALL_ION_WINDOW.2]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A run of `cycles` sweeps over `bins` targets `step` m/z apart, with one MS1 a cycle: each
+/// MS2 spectrum holds the fragments of the precursors a window `width` targets wide transmits
+/// at its target (`width = 1`: stepped windows, each precursor in one spectrum; 5: the window
+/// of a scanning quadrupole), 60 weak peaks of its own and one ion that is in every spectrum.
+/// `offsets`: the offset written on both sides, or none for targets alone; `peaks = false`
+/// leaves the fragments out (a blank).
+fn sweep_run(
+    cycles: usize,
+    bins: usize,
+    step: f64,
+    offsets: Option<f64>,
+    width: usize,
+    peaks: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    for c in 0..cycles {
+        let rt = format!("{:.6}", 0.02 * c as f64);
+        out.push(spectrum(index, 1, &rt, &[400.0, 500.0], &[10.0, 20.0]));
+        index += 1;
+        for b in 0..bins {
+            let t = 357.840_671_224 + step * b as f64;
+            let mut iso = format!(
+                r#"<cvParam cvRef="MS" accession="MS:1000827" name="isolation window target m/z" value="{t}"/>"#
+            );
+            if let Some(h) = offsets {
+                iso.push_str(&format!(
+                    r#"<cvParam cvRef="MS" accession="MS:1000828" name="isolation window lower offset" value="{h:.6}"/><cvParam cvRef="MS" accession="MS:1000829" name="isolation window upper offset" value="{h:.6}"/>"#
+                ));
+            }
+            let mut pk: Vec<(f64, f32)> = vec![(120.0, 5_000.0)];
+            if peaks {
+                for p in (b + 1).saturating_sub(width)..=b {
+                    for f in 0..45 {
+                        pk.push((200.0 + 1.7 * p as f64 + 0.03 * f as f64, 1_000.0 + f as f32));
+                    }
+                }
+                for k in 0..60 {
+                    let m = 900.0 + 0.37 * ((b * 61 + k * 17 + c * 5) % 2_000) as f64;
+                    pk.push((m, 1.0));
+                }
+            }
+            pk.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let mz: Vec<f64> = pk.iter().map(|x| x.0).collect();
+            let inten: Vec<f32> = pk.iter().map(|x| x.1).collect();
+            out.push(spectrum(index, 2, &rt, &mz, &inten).replace(FIXED_ISOLATION, &iso));
+            index += 1;
+        }
+    }
+    out
+}
+
+fn write_sweep(path: &std::path::Path, spectra: &[String]) {
+    std::fs::write(path, mzml(spectra.len(), spectra)).unwrap();
+}
+
+/// A sweep in steps of 1.5 m/z or more has the layout of a method of stepped windows, so its
+/// spectra decide: a fragment seen at five neighbouring targets is a scanning quadrupole's,
+/// whatever offsets the file states, and one seen at a single target is a stepped window's.
+/// The head census a search reads decides as the full reader's does.
+#[test]
+fn a_coarse_sweep_is_a_scanning_quadrupole_when_its_fragments_span_neighbouring_targets() {
+    let d = tmpdir("ztscan_coarse");
+    let step = 1.9638;
+
+    // A 9.8 m/z method written as bins of one step (offsets of half the step).
+    let sliding = d.join("sliding.mzML");
+    write_sweep(&sliding, &sweep_run(4, 120, step, Some(0.982), 5, true));
+    let c = census_of(&sliding);
+    assert_eq!(c["offset_bins"], true, "{c}");
+    assert_eq!(c["scanning_quadrupole"], true);
+    assert_eq!(c["convert_refuses"], false);
+    assert_eq!(c["suggested_half_width"].as_f64(), Some(4.9));
+    let w = c["q1_profile"]["equivalent_width_steps"].as_f64().unwrap();
+    assert!((w - 5.0).abs() < 0.05, "{c}");
+    assert_eq!(c["unmeasured_sweep"], false);
+    let head = census_of_head(sliding.to_str().unwrap(), 10_000, 64);
+    assert_eq!(head.to_json(), c);
+
+    // The same layout with stepped windows (300 abutting windows of 2 m/z look like this).
+    let stepped = d.join("stepped.mzML");
+    write_sweep(&stepped, &sweep_run(4, 120, step, Some(0.982), 1, true));
+    let c = census_of(&stepped);
+    assert_eq!(c["offset_bins"], false, "{c}");
+    assert_eq!(c["scanning_quadrupole"], false);
+    assert!(c["suggested_half_width"].is_null() && c["layout"].is_null());
+    let w = c["q1_profile"]["equivalent_width_steps"].as_f64().unwrap();
+    assert!((w - 1.0).abs() < 0.05, "{c}");
+    let head = census_of_head(stepped.to_str().unwrap(), 10_000, 64);
+    assert_eq!(head.to_json(), c);
+
+    // Targets alone: refused by convert, and a scanning quadrupole with a half-width when
+    // the spectra show the sliding window; stepped windows that lost their offsets get none.
+    let bare = d.join("bare.mzML");
+    write_sweep(&bare, &sweep_run(4, 120, step, None, 5, true));
+    let z = census_of_head(bare.to_str().unwrap(), 10_000, 64).decision();
+    assert!(z.convert_refuses && z.scanning_quadrupole, "{z:?}");
+    assert_eq!(z.suggested_half_width, Some(4.9));
+    let lost = d.join("lost.mzML");
+    write_sweep(&lost, &sweep_run(4, 120, step, None, 1, true));
+    let z = census_of_head(lost.to_str().unwrap(), 10_000, 64).decision();
+    assert!(z.convert_refuses && !z.scanning_quadrupole, "{z:?}");
+    assert_eq!(z.suggested_half_width, None);
+
+    // A sliding window that is not five steps wide is recognised, and no half-width is
+    // guessed for it: the file is read as it states.
+    let wide = d.join("wide.mzML");
+    write_sweep(&wide, &sweep_run(4, 120, step, Some(0.982), 12, true));
+    let z = census_of_head(wide.to_str().unwrap(), 10_000, 64).decision();
+    assert!(!z.offset_bins && z.suggested_half_width.is_none(), "{z:?}");
+    assert!(
+        (z.q1_profile.unwrap().equivalent_width - 12.0).abs() < 0.1,
+        "{z:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The measured profile overrules a fine layout only when it shows stepped windows: at
+/// least 50 abutting windows under 1.5 m/z are no scanning quadrupole.
+#[test]
+fn stepped_windows_finer_than_the_layout_rule_are_not_a_scanning_quadrupole() {
+    let d = tmpdir("ztscan_fine_stepped");
+    let path = d.join("fine.mzML");
+    write_sweep(&path, &sweep_run(4, 120, 1.0005, Some(0.5), 1, true));
+    let c = census_of(&path);
+    assert_eq!(c["offset_bins"], false, "{c}");
+    assert_eq!(c["scanning_quadrupole"], false);
+    assert_eq!(
+        census_of_head(path.to_str().unwrap(), 10_000, 64).to_json(),
+        c
+    );
+    // The same sweep with a sliding window, and with nothing to measure: as before.
+    for (name, width, peaks) in [("sliding.mzML", 5, true), ("blank.mzML", 5, false)] {
+        let p = d.join(name);
+        write_sweep(&p, &sweep_run(4, 120, 1.0005, Some(0.5), width, peaks));
+        let z = census_of_head(p.to_str().unwrap(), 10_000, 64).decision();
+        assert!(
+            z.offset_bins && z.suggested_half_width == Some(2.5),
+            "{name}: {z:?}"
+        );
+        assert_eq!(z.q1_profile.is_some(), peaks, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The head census stops once it has seen the layout: after 64 MS2 spectra for a file of a
+/// few wide windows, after eight cycles for a sweep whose spectra state offsets.
+#[test]
+fn the_head_census_reads_eight_cycles_of_a_sweep_with_offsets() {
+    let d = tmpdir("ztscan_head_stop");
+    let path = d.join("long.mzML");
+    write_sweep(&path, &sweep_run(12, 120, 2.0009, Some(1.0), 1, true));
+    let head = census_of_head(path.to_str().unwrap(), 10_000, 64);
+    let j = head.to_json();
+    assert_eq!(j["ms2_spectra"], 8 * 120 + 1, "{j}");
+    assert_eq!(j["q1_profile"]["cycles"], 5, "{j}");
+    assert_eq!(j["scanning_quadrupole"], false);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A coarse sweep whose first cycles hold nothing to measure is read as the file states,
+/// unless an input of the same search has the same sweep and was measured: a blank of a
+/// ZT Scan method must not switch the analysis off for the runs beside it.
+#[test]
+fn an_unmeasured_sweep_is_read_as_the_measured_input_with_the_same_sweep() {
+    use crate::ztscan::{detect, InputKind};
+    use mumdia_core::config::ZtScanInputs;
+    let d = tmpdir("ztscan_adopt");
+    let (run, blank, other) = (
+        d.join("run.mzML"),
+        d.join("blank.mzML"),
+        d.join("other.mzML"),
+    );
+    write_sweep(&run, &sweep_run(4, 120, 1.9638, Some(0.982), 5, true));
+    write_sweep(&blank, &sweep_run(4, 120, 1.9638, Some(0.982), 5, false));
+    // Another sweep (other step): nothing to adopt from.
+    write_sweep(&other, &sweep_run(4, 120, 2.5, Some(1.25), 5, false));
+    let s = |p: &std::path::Path| p.to_str().unwrap().to_string();
+
+    let z = census_of_head(&s(&blank), 10_000, 64).decision();
+    assert!(!z.offset_bins && z.unmeasured_sweep.is_some() && z.q1_profile.is_none());
+    let alone = detect(&[s(&blank)], false).unwrap();
+    assert_eq!(alone.inputs, ZtScanInputs::None);
+
+    let both = detect(&[s(&blank), s(&run)], false).unwrap();
+    assert_eq!(both.inputs, ZtScanInputs::All { half_width: 4.9 });
+    match &both.probes[0].kind {
+        InputKind::ZtScan(l) => {
+            assert_eq!((l.half_width, l.positions), (4.9, 120));
+            assert_eq!(l.measured_width_steps, None);
+        }
+        k => panic!("{k:?}"),
+    }
+    let mixed = detect(&[s(&other), s(&run)], false).unwrap();
+    assert!(matches!(
+        mixed.inputs,
+        ZtScanInputs::Mixed {
+            zt: 1,
+            total: 2,
+            ..
+        }
+    ));
     let _ = std::fs::remove_dir_all(&d);
 }

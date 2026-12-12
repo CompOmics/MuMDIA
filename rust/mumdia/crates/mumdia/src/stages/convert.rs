@@ -6,8 +6,10 @@
 //! discrete peaks.
 
 pub(crate) mod ms1_denoise;
+mod q1_profile;
 mod tdf;
 pub(crate) mod tims_frames;
+pub use q1_profile::Q1Profile;
 pub(crate) use tdf::RawTdf;
 pub use tdf::{auto_min_points, load as tdf_load, MinPointsAuto, TdfLoad, TdfParams};
 
@@ -746,12 +748,37 @@ impl TargetLayout {
     /// DIA method writes 663 targets 0.761 m/z apart; the narrowest fixed-window DIA
     /// methods step 2 m/z with a few hundred windows.
     fn is_scanning_quadrupole(&self) -> bool {
-        self.distinct >= 50
-            && self.median_step > 0.0
-            && self.median_step < 1.5
-            && self.repeats >= 2.0
+        self.is_sweep() && self.median_step < FINE_STEP
+    }
+
+    /// The layout of a sweep, whatever its step: many distinct targets, repeating cycle
+    /// after cycle. A scanning quadrupole's, and also that of a method of at least 50 stepped
+    /// windows; with steps of [`FINE_STEP`] or more the spectra decide which
+    /// ([`IsolationCensus::scanning`]).
+    fn is_sweep(&self) -> bool {
+        self.distinct >= q1_profile::MIN_TARGETS && self.median_step > 0.0 && self.repeats >= 2.0
     }
 }
+
+/// Steps under this are finer than any stepped isolation window's, so the layout alone says
+/// scanning quadrupole (the rule since 0.11); from here up, methods of stepped windows have the
+/// same layout (300 abutting windows of 2 m/z) and the measured [`Q1Profile`] decides.
+const FINE_STEP: f64 = 1.5;
+/// A measured window under this many steps is a stepped one: it overrules a fine layout.
+const STEPPED_MAX_WIDTH: f64 = 2.0;
+/// A measured window of at least this many steps, and at least [`SLIDING_MIN_EXCESS`] m/z
+/// wider than the file states (more than an isotope envelope adds), is a sliding one.
+const SLIDING_MIN_WIDTH: f64 = 3.0;
+const SLIDING_MIN_EXCESS: f64 = 2.0;
+/// The measured widths, in steps, the five-step half-width ([`SCANNING_HALF_WIDTH_STEPS`]) is
+/// suggested for: every method measured so far isolates five steps and measures 5.4 to 6.8.
+const FIVE_STEP_WIDTHS: (f64, f64) = (4.0, 8.5);
+/// Complete cycles after which [`census_of_head`] has seen the layout of a file whose
+/// spectra state offsets, and targets of one cycle after which it is no sweep.
+const HEAD_OFFSET_CYCLES: usize = 8;
+/// Spectra with offsets after which their widths are compared with the steps between them.
+const WIDE_OFFSETS_AFTER: usize = 64;
+const HEAD_MAX_CYCLE_TARGETS: usize = 4_000;
 
 /// The refusal of a file whose MS2 spectra name differing isolation targets and no offsets.
 fn target_only_refusal(mzml: &str, t: &TargetOnly) -> anyhow::Error {
@@ -802,8 +829,10 @@ pub const SCANNING_HALF_WIDTH_STEPS: f64 = 2.5;
 /// and no offsets; for the last, whether `convert` refuses the file without
 /// `convert.isolation_half_width`, the layout of the targets, whether it is a scanning
 /// quadrupole (the rule the refusal names: at least 50 distinct targets repeating cycle after
-/// cycle in steps under 1.5 m/z) and the half-width to suggest ([`SCANNING_HALF_WIDTH_STEPS`]
-/// steps).
+/// cycle in steps under 1.5 m/z; in coarser steps, a sweep whose spectra show a sliding
+/// window, [`IsolationCensus::scanning`]) and the half-width to suggest
+/// ([`SCANNING_HALF_WIDTH_STEPS`] steps). [`IsolationCensus::record`] counts the windows and
+/// [`IsolationCensus::sample`] takes the peaks the measured [`Q1Profile`] needs.
 #[derive(Default)]
 pub struct IsolationCensus {
     ms2: usize,
@@ -815,6 +844,14 @@ pub struct IsolationCensus {
     /// a window of one step ([`IsolationCensus::offset_bins`]).
     offset: TargetOnly,
     offset_widths: Vec<f64>,
+    /// The cycles of the spectra that state offsets: what ends [`census_of_head`].
+    offset_cycles: q1_profile::Cycles,
+    /// The first [`WIDE_OFFSETS_AFTER`] spectra with offsets state windows wider than
+    /// [`OFFSET_BIN_MAX_STEPS`] of the steps between them: windows, not the bins of a sweep.
+    wide_offsets: bool,
+    /// The peaks of the first cycles, for the measured [`Q1Profile`]
+    /// ([`IsolationCensus::sample`]).
+    q1: q1_profile::Sampler,
     /// `(target, retention time in s)` of the sampled spectra (target-only, or with
     /// offsets in a file without target-only spectra), for the cycle time.
     timed: Vec<(f64, f64)>,
@@ -837,6 +874,21 @@ impl IsolationCensus {
             Isolation::Window(t, lo, hi) | Isolation::Widened(t, lo, hi) => {
                 self.with_offsets += 1;
                 self.offset.record(spec.id(), t);
+                self.offset_cycles.push(t);
+                if self.offset.n == WIDE_OFFSETS_AFTER {
+                    // The step between spectra in file order is at least the step between
+                    // distinct targets, so a window wider than this is wider than the bins
+                    // of any sweep the targets could turn out to be.
+                    let mut steps: Vec<f64> = self
+                        .offset
+                        .sample
+                        .windows(2)
+                        .map(|w| (w[1] - w[0]).abs())
+                        .collect();
+                    steps.sort_by(f64::total_cmp);
+                    let step = steps.get(steps.len() / 2).copied().unwrap_or(0.0);
+                    self.wide_offsets = self.offset_width() > OFFSET_BIN_MAX_STEPS * step;
+                }
                 if self.offset_widths.len() < TARGET_ONLY_SAMPLE {
                     self.offset_widths.push(hi - lo);
                     if self.target_only.n == 0 {
@@ -855,6 +907,100 @@ impl IsolationCensus {
                 }
             }
         }
+    }
+
+    /// Take the peaks of one MS2 spectrum for the measured [`Q1Profile`] (any other level is
+    /// ignored). Only the spectra of the file's first cycles are kept, and none of a file
+    /// whose cycle has fewer than 50 targets; [`IsolationCensus::record`] reads no peaks, so
+    /// a census read from spectrum metadata alone calls this in a second pass
+    /// ([`census_of_head`]).
+    pub fn sample<S: SpectrumLike>(&mut self, spec: &S) {
+        if spec.ms_level() != 2 || !self.q1.sampling() {
+            return;
+        }
+        let t = match isolation_bounds(spec.precursor().map(|pr| &pr.isolation_window), None) {
+            Isolation::Window(t, ..) | Isolation::Widened(t, ..) | Isolation::TargetOnly(t) => t,
+            Isolation::AllIon => return,
+        };
+        match spec.raw_arrays() {
+            Some(a) => self.q1.push(
+                t,
+                &a.mzs().unwrap_or_default(),
+                &a.intensities().unwrap_or_default(),
+            ),
+            None => self.q1.push(t, &[], &[]),
+        }
+    }
+
+    /// The layout the measured profile is asked about, and the width its spectra state in
+    /// m/z (0 for targets alone): the target-only spectra, or the spectra with offsets when
+    /// their written windows are at most [`OFFSET_BIN_MAX_STEPS`] steps wide.
+    fn sweep(&self) -> Option<(TargetLayout, f64)> {
+        if self.target_only.n > 0 {
+            return Some((target_layout(&self.target_only.sample), 0.0));
+        }
+        if self.offset.n == 0 {
+            return None;
+        }
+        let l = target_layout(&self.offset.sample);
+        let w = self.offset_width();
+        (w <= OFFSET_BIN_MAX_STEPS * l.median_step).then_some((l, w))
+    }
+
+    /// The measured profile of a file whose layout is a sweep's, with enough fragment peaks
+    /// to decide.
+    fn measured(&self) -> Option<Q1Profile> {
+        let (l, _) = self.sweep()?;
+        if !l.is_sweep() {
+            return None;
+        }
+        self.q1
+            .profile()
+            .filter(|p| p.fragments >= q1_profile::MIN_FRAGMENTS)
+    }
+
+    /// The head census needs the peaks of the first cycles: the layout is a sweep's.
+    fn wants_profile(&self) -> bool {
+        self.sweep().is_some_and(|(l, _)| l.is_sweep())
+    }
+
+    /// Whether a sweep is a scanning quadrupole's. With steps under [`FINE_STEP`] the layout
+    /// says so, unless the spectra show stepped windows; from there up the spectra have to
+    /// show a sliding window, wider than the file states by more than an isotope envelope.
+    /// Without a measurement (too few fragment peaks at the head of the file) the layout
+    /// decides alone, as before: fine sweeps are scanning quadrupoles and coarser ones are
+    /// not.
+    fn scanning(&self, l: &TargetLayout, stated_width: f64) -> bool {
+        if !l.is_sweep() {
+            return false;
+        }
+        let fine = l.median_step < FINE_STEP;
+        match self.measured() {
+            Some(p) if fine => p.equivalent_width >= STEPPED_MAX_WIDTH,
+            Some(p) => {
+                let stated = (stated_width / l.median_step).max(1.0);
+                p.equivalent_width >= SLIDING_MIN_WIDTH
+                    && (p.equivalent_width - stated) * l.median_step >= SLIDING_MIN_EXCESS
+            }
+            None => fine,
+        }
+    }
+
+    /// The five-step half-width holds for this sweep: taken as the method's for a fine one
+    /// (the rule since 0.11), and checked against the measured width for a coarser one.
+    fn five_steps(&self, l: &TargetLayout) -> bool {
+        l.median_step < FINE_STEP
+            || self.measured().is_some_and(|p| {
+                (FIVE_STEP_WIDTHS.0..=FIVE_STEP_WIDTHS.1).contains(&p.equivalent_width)
+            })
+    }
+
+    /// A sweep too coarse for its layout to decide and with too few fragment peaks at the
+    /// head of the file to measure: read as stepped windows, unless another input of the
+    /// search has the same sweep and was measured (`ztscan::detect`).
+    fn unmeasured_sweep(&self) -> Option<TargetLayout> {
+        let (l, _) = self.sweep()?;
+        (l.is_sweep() && l.median_step >= FINE_STEP && self.measured().is_none()).then_some(l)
     }
 
     /// The median time between two spectra of one target: the cycle of a sweep that
@@ -896,18 +1042,28 @@ impl IsolationCensus {
             return None;
         }
         let l = target_layout(&self.offset.sample);
-        (l.is_scanning_quadrupole() && self.offset_width() <= OFFSET_BIN_MAX_STEPS * l.median_step)
+        let w = self.offset_width();
+        (w <= OFFSET_BIN_MAX_STEPS * l.median_step && self.scanning(&l, w) && self.five_steps(&l))
             .then_some(l)
     }
 
-    /// The first spectra with offsets could be sweep bins: every written window is under
-    /// 1.5 m/z, narrower than any fixed-window method's. What keeps [`census_of_head`]
-    /// reading past the spectra that settle a file that states its windows.
-    fn maybe_offset_bins(&self) -> bool {
+    /// The spectra with offsets could still be the bins of a sweep: none isolates nothing,
+    /// the written windows are not wider than the steps between them, and no cycle of fewer
+    /// than 50 targets has closed. What keeps [`census_of_head`] reading past the spectra
+    /// that settle a file that states its windows.
+    fn maybe_offset_sweep(&self) -> bool {
+        let c = &self.offset_cycles;
         self.target_only.n == 0
             && self.no_isolation == 0
-            && !self.offset_widths.is_empty()
-            && self.offset_widths.iter().all(|&w| w > 0.0 && w < 1.5)
+            && self.offset.n > 0
+            && !self.wide_offsets
+            && !(c.closed > 0 && c.first_len < q1_profile::MIN_TARGETS)
+            && !(c.closed == 0 && c.open_len() > HEAD_MAX_CYCLE_TARGETS)
+    }
+
+    /// [`census_of_head`] has read enough cycles of a file whose spectra state offsets.
+    fn offset_layout_seen(&self) -> bool {
+        self.target_only.n == 0 && self.offset_cycles.closed >= HEAD_OFFSET_CYCLES
     }
 
     /// What the census decides, typed: the fields of its JSON a search acts on
@@ -918,14 +1074,14 @@ impl IsolationCensus {
         let bins = self.offset_bins();
         let offset_bins = bins.is_some();
         let layout = bins.or_else(|| (t.n > 0).then(|| target_layout(&t.sample)));
-        let scanning = layout
-            .as_ref()
-            .is_some_and(TargetLayout::is_scanning_quadrupole);
+        let scanning =
+            offset_bins || (t.n > 0 && layout.as_ref().is_some_and(|l| self.scanning(l, 0.0)));
         // Rounded to 0.05 m/z: the suggestion is a method's half-width, not a fit.
         let suggested_half_width = layout
             .as_ref()
-            .filter(|_| scanning && (refused || offset_bins))
+            .filter(|l| scanning && (refused || offset_bins) && self.five_steps(l))
             .map(|l| (SCANNING_HALF_WIDTH_STEPS * l.median_step * 20.0).round() / 20.0);
+        let unmeasured = self.unmeasured_sweep();
         IsolationDecision {
             ms2_spectra: self.ms2,
             target_only: t.n,
@@ -937,6 +1093,8 @@ impl IsolationCensus {
             lowest_target: layout.as_ref().map(|l| l.lo),
             highest_target: layout.as_ref().map(|l| l.hi),
             median_step: layout.as_ref().map(|l| l.median_step),
+            q1_profile: self.measured(),
+            unmeasured_sweep: unmeasured.map(|l| (l.distinct, l.lo, l.hi, l.median_step)),
         }
     }
 
@@ -977,6 +1135,12 @@ impl IsolationCensus {
             "scanning_quadrupole": d.scanning_quadrupole,
             "suggested_half_width": d.suggested_half_width,
             "suggested_half_width_steps": d.suggested_half_width.map(|_| SCANNING_HALF_WIDTH_STEPS),
+            "q1_profile": d.q1_profile.map(|p| json!({
+                "equivalent_width_steps": p.equivalent_width,
+                "fragment_peaks": p.fragments,
+                "cycles": p.cycles,
+            })),
+            "unmeasured_sweep": d.unmeasured_sweep.is_some(),
         })
     }
 }
@@ -996,7 +1160,8 @@ pub struct IsolationDecision {
     /// ZT Scan run to a search.
     pub offset_bins: bool,
     /// The sampled spectra are a scanning quadrupole's: at least 50 distinct targets
-    /// repeating cycle after cycle in steps under 1.5 m/z.
+    /// repeating cycle after cycle, in steps under 1.5 m/z or with a measured Q1 profile
+    /// several steps wide.
     pub scanning_quadrupole: bool,
     /// The half-width to read a refused scanning quadrupole with
     /// ([`SCANNING_HALF_WIDTH_STEPS`] steps, rounded to 0.05 m/z).
@@ -1007,14 +1172,23 @@ pub struct IsolationDecision {
     pub lowest_target: Option<f64>,
     pub highest_target: Option<f64>,
     pub median_step: Option<f64>,
+    /// The Q1 profile measured on the first cycles of a file whose layout is a sweep's
+    /// (`None` for any other file, and for a sweep with too few fragment peaks to decide).
+    pub q1_profile: Option<Q1Profile>,
+    /// `(positions, lowest target, highest target, median step)` of a sweep too coarse for
+    /// its layout to decide (steps of 1.5 m/z or more) that could not be measured.
+    pub unmeasured_sweep: Option<(usize, f64, f64, f64)>,
 }
 
 /// The [`IsolationCensus`] of the head of an mzML, read as cheaply as it can be: spectrum
 /// metadata only (no peak array is decoded), streamed from the start of the file without its
 /// offset index, at most `max_spectra` spectra (MS1 included, as `--max-spectra` counts them),
 /// and no further than `plain_ms2` MS2 spectra when none of those names a target without
-/// offsets, which settles a file that states its windows. A file that cannot be opened or
-/// parsed gives an empty census: `convert` reports it when it reads the file.
+/// offsets and they cannot be the bins of a sweep, which settles a file that states its
+/// windows; a file whose spectra state offsets is read for [`HEAD_OFFSET_CYCLES`] cycles at
+/// most. When the layout is a sweep's, the peaks of its first cycles are read in a second
+/// pass for the measured [`Q1Profile`]. A file that cannot be opened or parsed gives an empty
+/// census: `convert` reports it when it reads the file.
 pub fn census_of_head(path: &str, max_spectra: usize, plain_ms2: usize) -> IsolationCensus {
     let mut census = IsolationCensus::default();
     let Ok(file) = std::fs::File::open(path) else {
@@ -1032,9 +1206,33 @@ pub fn census_of_head(path: &str, max_spectra: usize, plain_ms2: usize) -> Isola
         };
         read += 1;
         census.record(&spec);
-        if census.ms2 >= plain_ms2 && census.target_only.n == 0 && !census.maybe_offset_bins() {
+        if census.ms2 >= plain_ms2 && census.target_only.n == 0 && !census.maybe_offset_sweep() {
             break;
         }
+        if census.offset_layout_seen() {
+            break;
+        }
+    }
+    if !census.wants_profile() {
+        return census;
+    }
+    // A sweep: the peaks of its first cycles, in a second pass over the same head.
+    let Ok(file) = std::fs::File::open(path) else {
+        return census;
+    };
+    let mut reader = MzMLReaderType::<std::fs::File>::with_buffer_capacity_and_detail_level(
+        file,
+        READER_BUFFER_BYTES,
+        DetailLevel::Full,
+    );
+    for _ in 0..read {
+        if !census.q1.sampling() {
+            break;
+        }
+        let Some(spec) = reader.read_next() else {
+            break;
+        };
+        census.sample(&spec);
     }
     census
 }

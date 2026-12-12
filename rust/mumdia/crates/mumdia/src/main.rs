@@ -1094,6 +1094,7 @@ fn peak_census(
                 break;
             }
             isolation.record(&spec);
+            isolation.sample(&spec);
             if spec.ms_level() != 2 {
                 if spec.ms_level() == 1 {
                     ms1 += 1;
