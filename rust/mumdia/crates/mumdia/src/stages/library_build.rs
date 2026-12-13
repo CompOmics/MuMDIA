@@ -273,12 +273,25 @@ pub fn build(
                 } else {
                     "other files"
                 };
-                info!(
-                    "{}: to search {what} against this library without building it again, \
-                     pass {hint}, or turn predict_frag.library_cache on (\"auto\" or a \
-                     directory) and keep --fasta",
-                    p.caller
-                );
+                match removed_when(cfg, p.caller) {
+                    None => info!(
+                        "{}: to search {what} against this library without building it again, \
+                         pass {hint}, or turn predict_frag.library_cache on (\"auto\" or a \
+                         directory) and keep --fasta",
+                        p.caller
+                    ),
+                    // The tier removes the library this line would name: point at the cache
+                    // first, and at the paths only together with the tier that keeps them.
+                    Some(when) => info!(
+                        "{}: to search {what} against this library without building it again, \
+                         turn predict_frag.library_cache on (\"auto\" or a directory) and keep \
+                         --fasta; output.retain = {} removes the library from the output \
+                         directory {when}, so to reuse it from there run with --retain all and \
+                         pass {hint}",
+                        p.caller,
+                        cfg.output.retain.as_str()
+                    ),
+                }
             }
         }
     }
@@ -289,6 +302,24 @@ pub fn build(
         origin: Origin::Built,
         cache,
     })
+}
+
+/// When `output.retain` removes the FASTA-built library `caller` writes into its output
+/// directory (`mumdia::retain`: the root library is kept by `all`, and by `viewer` and
+/// `evidence` unless a second pass applied), or `None` when the tier keeps it. Whether the
+/// second pass applies is known only after the first rescore, so a configured one counts.
+fn removed_when(cfg: &Config, caller: &str) -> Option<&'static str> {
+    use mumdia_core::config::{MbrStrategy, Retain};
+    match cfg.output.retain {
+        Retain::All => None,
+        Retain::Results => Some("when the run ends"),
+        Retain::Viewer | Retain::Evidence
+            if caller == "run-experiment" && cfg.mbr.strategy == MbrStrategy::SecondPass =>
+        {
+            Some("when the run ends if the second pass applies")
+        }
+        Retain::Viewer | Retain::Evidence => None,
+    }
 }
 
 /// `mumdia build-library`.
@@ -551,6 +582,27 @@ pub fn run(p: BuildLibraryParams) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reuse line names the library in the output directory only when the tier keeps
+    /// it there: the default tier keeps a single run's and removes an experiment's once the
+    /// second pass applied.
+    #[test]
+    fn the_reuse_line_knows_when_the_tier_removes_the_library() {
+        use mumdia_core::config::{MbrStrategy, Retain};
+        let mut c = Config::default();
+        assert_eq!(c.output.retain, Retain::Evidence);
+        assert_eq!(removed_when(&c, "run"), None);
+        assert!(removed_when(&c, "run-experiment")
+            .unwrap()
+            .contains("second pass"));
+        c.mbr.strategy = MbrStrategy::None;
+        assert_eq!(removed_when(&c, "run-experiment"), None);
+        c.output.retain = Retain::Results;
+        assert_eq!(removed_when(&c, "run"), Some("when the run ends"));
+        c.output.retain = Retain::All;
+        c.mbr.strategy = MbrStrategy::SecondPass;
+        assert_eq!(removed_when(&c, "run-experiment"), None);
+    }
 
     #[test]
     fn only_a_prefilter_before_prediction_makes_the_library_depend_on_spectra() {

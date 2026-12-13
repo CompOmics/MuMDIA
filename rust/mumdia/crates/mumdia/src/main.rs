@@ -387,7 +387,9 @@ enum Cmd {
         /// A finished run-experiment directory: localise each of its runs (the inputs named
         /// by experiment_manifest.json and the run directories) and combine them. Written in
         /// place, and recorded in the manifest for `mumdia report --experiment-dir`, unless
-        /// --out-dir is given.
+        /// --out-dir is given. It reads each run's full MS2 peak table, so the experiment
+        /// must have been run with `--retain viewer` or `--retain all`: the default tier
+        /// thins that table, and this stops with an error that says so.
         #[arg(
             long,
             conflicts_with_all = ["psms_scored", "spectra_ms2", "mass_cal", "psms_extracted", "source", "out"]
@@ -693,8 +695,12 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         top_peaks_ms2: usize,
         /// What the finished output directory keeps: `all` (everything), `viewer` (the
-        /// results, the evidence tables and the converted spectra) or `results`; overrides
-        /// `output.retain` (docs/01, "Output retention").
+        /// results, the evidence tables and the converted spectra), `evidence` (`viewer`
+        /// without the MS1 peak table and with the MS2 peak table thinned to the apex scans
+        /// of the scored rows at `run_psm_q` of 5% or better; the default) or `results`;
+        /// overrides `output.retain`
+        /// (docs/01, "Output retention"). Pass `all` to re-run a search stage on the
+        /// finished directory.
         #[arg(long, value_enum)]
         retain: Option<RetainArg>,
     },
@@ -742,8 +748,12 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         top_peaks_ms2: usize,
         /// What the finished output directory keeps: `all` (everything), `viewer` (the
-        /// results, the evidence tables and the converted spectra) or `results`; overrides
-        /// `output.retain` (docs/01, "Output retention").
+        /// results, the evidence tables and the converted spectra), `evidence` (`viewer`
+        /// without the MS1 peak table and with the MS2 peak table thinned to the apex scans
+        /// of the scored rows at `run_psm_q` of 5% or better; the default) or `results`;
+        /// overrides `output.retain`
+        /// (docs/01, "Output retention"). Pass `all` to re-run a search stage on the
+        /// finished directory.
         #[arg(long, value_enum)]
         retain: Option<RetainArg>,
     },
@@ -1015,6 +1025,7 @@ struct DoctorReport {
 enum RetainArg {
     All,
     Viewer,
+    Evidence,
     Results,
 }
 
@@ -1023,6 +1034,7 @@ impl From<RetainArg> for mumdia_core::config::Retain {
         match r {
             RetainArg::All => Self::All,
             RetainArg::Viewer => Self::Viewer,
+            RetainArg::Evidence => Self::Evidence,
             RetainArg::Results => Self::Results,
         }
     }

@@ -2868,7 +2868,9 @@ pub struct ExtractConfig {
     /// per-candidate identification-loss ladder rebuilt from the artifact chain
     /// (`stages::audit`), and a grouped run keeps its pooled extracted and competed
     /// tables for it. Extract itself writes no per-candidate table, so every candidate
-    /// it rejects carries one label, `DID_NOT_SURVIVE_EXTRACTION`. Default false.
+    /// it rejects carries one label, `DID_NOT_SURVIVE_EXTRACTION`. Default false. The
+    /// table stays in the finished directory under `output.retain = all` only (its
+    /// `.metrics.json` under every tier), and the run warns at its start otherwise.
     pub emit_candidate_audit: bool,
     /// Evidence-count apex selection: choose the apex scan by the NUMBER of distinct
     /// co-eluting predicted fragments present (breadth of evidence), using observed
@@ -3319,7 +3321,9 @@ pub struct FeaturesConfig {
     /// stage consumes it (`rescore` builds its own PIN for the sidecars); it exists for
     /// external tooling. At 1.5M rows x 387 features it is a ~5.4 GB text write.
     /// Default false: nothing in MuMDIA reads it, which makes the write pure cost unless
-    /// an external tool wants the file. Set true to get the artifact back.
+    /// an external tool wants the file. Set true to get the artifact back, and run with
+    /// `--retain all`: every other retention tier removes `run.pin` from the run directory
+    /// when the run ends (the run warns at its start).
     pub emit_pin: bool,
     pub coelution_corr_threshold: f64,
     /// Restrict trace-based features (co-elution, profile, xcorr, interference,
@@ -5790,13 +5794,24 @@ impl Default for Config {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Retain {
-    /// Everything the run wrote (default).
-    #[default]
+    /// Everything the run wrote: what `run` and `run-experiment` kept before `evidence`
+    /// became the default, byte for byte.
     All,
     /// `results`, the evidence tables (the second pass's when one applied, else the
     /// first pass's) and the converted spectra: what a viewer, `quant`, `localise
     /// --experiment-dir` and `mobilogram` read.
     Viewer,
+    /// `viewer` with the converted peak tables, by far its largest part, reduced:
+    /// `spectra_ms1.parquet` is removed and `spectra_ms2.parquet` is thinned in place to the
+    /// apex scans. Every scan row and scalar column stays; the peak lists stay only for a
+    /// scan whose retention time is the `apex_rt` of a row of the run's scored table at
+    /// `run_psm_q` of 5% or better (targets and decoys). A viewer
+    /// still draws chromatograms, scores and the spectrum of each identification's apex scan,
+    /// and a `quant` re-run of a scanning-quadrupole run still works. What reads other scans
+    /// (`localise --experiment-dir`, a standalone search stage) refuses the thinned table and
+    /// needs `mumdia convert` on the input first. The default.
+    #[default]
+    Evidence,
     /// The manifest, the scored tables, the quantities, the LFQ matrices, the TSV reports,
     /// the empirical library of a second pass and every `.json` sidecar.
     Results,
@@ -5808,6 +5823,7 @@ impl Retain {
         match self {
             Retain::All => "all",
             Retain::Viewer => "viewer",
+            Retain::Evidence => "evidence",
             Retain::Results => "results",
         }
     }
@@ -5817,22 +5833,29 @@ impl Retain {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
-    /// Which files a finished `run` or `run-experiment` keeps: `all` (default), `viewer` or
-    /// `results`. After the manifest is written the engine removes what the tier does not
+    /// Which files a finished `run` or `run-experiment` keeps: `all`, `viewer`,
+    /// `evidence` (default) or `results`. `all` removes nothing. After the manifest is written the engine removes what the tier does not
     /// keep, by the rules of `scripts/prune_outputs.py` (`mumdia::retain`), and records each
     /// removed path, its size and its content hash under `retention` in the manifest.
     /// Under a second pass the first pass's per-run tables, `first_pass/`, the library copies
     /// and `rt_bootstrap/` are not read again and go below `all`; without one the first-pass
-    /// tables are the evidence and stay under `viewer`. Every `.json` sidecar stays in every
-    /// tier. `--retain` on `run` and `run-experiment` overrides it. Not part of the canonical
-    /// configuration, so the configuration hash and the bytes of every kept artifact are the
-    /// same under every tier.
+    /// tables are the evidence and stay under `viewer` and `evidence`. `evidence` is `viewer`
+    /// with the converted peak tables reduced: `<run>/spectra/spectra_ms1.parquet` is removed
+    /// and `spectra_ms2.parquet` is thinned in place, keeping every scan row and the peak
+    /// lists of the scans at an `apex_rt` of the run's scored rows at `run_psm_q` of 5% or better
+    /// (footer key
+    /// `mumdia.thinned`, listed under `retention.thinned`). The engine's readers of the peaks
+    /// refuse a thinned table; `mumdia convert` writes the full tables again from the input.
+    /// Every `.json` sidecar stays in every tier. `--retain` on `run` and `run-experiment`
+    /// overrides it. Not part of the canonical configuration, so the configuration hash and
+    /// the bytes of every kept artifact are the same under every tier, except the MS2 peak
+    /// table `evidence` thins and its report.
     pub retain: Retain,
 }
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
-            retain: Retain::All,
+            retain: Retain::Evidence,
         }
     }
 }

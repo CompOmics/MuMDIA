@@ -354,6 +354,7 @@ pub fn run(p: PrescanParams) -> Result<u64> {
     // ---- observed tag index, parallel over spectra ----
     // The peak lists as one buffer each, not one allocation per spectrum.
     let ms2 = TableFile::open(p.ms2)?;
+    crate::spectra::refuse_thinned(&ms2)?;
     let wid = ms2.u32("window_id")?;
     let rts = ms2.f64("rt_seconds")?;
     let (mz_off, mz_val) = ms2.list_f32_flat("mz")?;

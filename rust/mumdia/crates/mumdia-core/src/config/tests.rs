@@ -59,20 +59,27 @@ fn retired_keys_load_at_their_old_default_and_are_refused_otherwise() {
     }
 }
 
-/// `output.retain` parses, defaults to `all`, and is never part of the canonical
-/// configuration, so a pruned run keeps the configuration hash of an unpruned one.
+/// `output.retain` parses, defaults to `evidence` (also in an `output` section that does
+/// not name it), and is never part of the canonical configuration at any value, so a pruned
+/// run keeps the configuration hash of an unpruned one and the default change moved no hash.
 #[test]
 fn output_retain_never_reaches_the_canonical_json() {
     let c = Config::default();
-    assert_eq!(c.output.retain, Retain::All);
+    assert_eq!(c.output.retain, Retain::Evidence);
+    assert_eq!(Retain::default(), Retain::Evidence);
+    let empty: Config = serde_json::from_str(r#"{"output": {}}"#).unwrap();
+    assert_eq!(empty.output.retain, Retain::Evidence);
+    assert_eq!(empty.canonical_json(), c.canonical_json());
     for (json, tier) in [
         (r#"{"output": {"retain": "results"}}"#, Retain::Results),
         (r#"{"output": {"retain": "viewer"}}"#, Retain::Viewer),
+        (r#"{"output": {"retain": "evidence"}}"#, Retain::Evidence),
         (r#"{"output": {"retain": "all"}}"#, Retain::All),
     ] {
         let parsed: Config = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.output.retain, tier);
         assert_eq!(parsed.canonical_json(), c.canonical_json());
+        assert!(!parsed.canonical_json().contains("\"output\""));
     }
     assert!(!c.canonical_json().contains("\"output\""));
     assert!(serde_json::from_str::<Config>(r#"{"output": {"retain": "some"}}"#).is_err());
