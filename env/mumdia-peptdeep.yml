@@ -45,6 +45,7 @@ dependencies:
       - peptdeep==1.5.1
       # peptdeep 1.5.1 requires numpy<2 (it resolves 1.26.4), and pyarrow 26 refuses it at
       # import ("pyarrow requires NumPy 2.0 or newer, found 1.26.4") without declaring the
-      # requirement, so pip pairs the two and the worker fails on its first import. 19.0.1
-      # imports and runs the worker with numpy 1.26.4 (verified on Linux, 2026-10-13).
-      - "pyarrow<20"
+      # requirement, so <26 matches env/docker-rescore.yml (pyarrow 25.x + numpy 1.26.4).
+      # >=23.0.1 closes PYSEC-2026-113 and moves off 19.0.1 (intermittent Linux SIGABRT /
+      # "terminate called without an active exception" during process teardown).
+      - "pyarrow>=23.0.1,<26"
