@@ -446,7 +446,7 @@ The precursor page's mobilogram card (diaPASEF runs) draws the centroids of the 
 spectra tables. Under the engine's default retention tier those tables keep the peaks of
 the apex scans only (and no MS1 peaks), so the card and the spectrum views show the apex
 scan of each scored row at `run_psm_q` of 5% or better and nothing for other scans; a search made with
-`output.retain` set to `viewer` (Settings screen, "In-depth settings") keeps every scan. Its raw-event source runs `mumdia mobilogram`, which the viewer finds
+`output.retain` set to `viewer` (Settings screen, "Files kept after a search") keeps every scan. Its raw-event source runs `mumdia mobilogram`, which the viewer finds
 through `--engine` or `MUMDIA_BIN` and which needs the run's `.d` on disk. Without an
 engine that has the subcommand, or without the `.d`, the card shows the centroids and
 says why the raw source is unavailable.
@@ -1072,8 +1072,8 @@ a search: `manifest.json` for a single `run`, `experiment_manifest.json` for a
 `psms_scored.parquet.report.json` or `scored_combined.parquet.report.json`, the engine
 version from the manifest, and the finish time from the scored report's modification time.
 These are all JSON sidecars of the results tier, so a folder at any retention tier
-(`output.retain`; the application passes none, so its searches end at the engine's default,
-`evidence`) still reads back, and the folder name does not matter (runs named after their inputs,
+(`output.retain`, "Files kept after a search" among the common settings; unless it is set
+there the application passes none, so its searches end at the engine's default, `evidence`) still reads back, and the folder name does not matter (runs named after their inputs,
 #274).
 
 Every remembered folder comes back with a status, so nothing leaves the list without a
@@ -1127,7 +1127,8 @@ settings today. Every save is validated by the engine before it is offered for u
 
 The Settings screen shows a short list of common settings first, under plain names
 (`COMMON_SETTINGS` in `app.js`: rescoring model, FDR threshold, tolerances, retention-time
-window and calibration, gate, competition unit, match-between-runs, rescoring seeds), and
+window and calibration, gate, competition unit, match-between-runs, rescoring seeds, files
+kept after a search), and
 every other parameter in a collapsed "In-depth settings" section that a search or "only
 changed" opens. Both are generated from the schema; only the choice of the common few is
 written by hand, and a path the schema lacks is skipped.

@@ -5833,8 +5833,19 @@ impl Retain {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
-    /// Which files a finished `run` or `run-experiment` keeps: `all`, `viewer`,
-    /// `evidence` (default) or `results`. `all` removes nothing. After the manifest is written the engine removes what the tier does not
+    /// How much of the output folder is kept when a search (`run`, `run-experiment`) ends.
+    /// `all` keeps every file the search wrote. `viewer` keeps the results and what a viewer
+    /// shows, with every spectrum. `evidence` (the default) keeps the results and what a
+    /// viewer shows of an identification: chromatograms, scores and the fragment spectrum at
+    /// the apex of each scored row at `run_psm_q` of 5% or better; every other spectrum is
+    /// then empty. `results` keeps the result tables and the reports only, without
+    /// chromatograms or spectra. Measured on one experiment of 18 runs of 33 minutes with a
+    /// second pass: `all` 1,080 GB, `viewer` 182 GB, `evidence` about 28 GB, `results`
+    /// 1.3 GB; a single run saves less (31 GB to about 21 GB under `evidence`). Choose `all`
+    /// to run single stages on the folder afterwards, or to read first-pass tables or
+    /// intermediate files. What a tier removed comes back only by searching again (the
+    /// spectra tables alone: `mumdia convert`). The details: after the manifest is written
+    /// the engine removes what the tier does not
     /// keep, by the rules of `scripts/prune_outputs.py` (`mumdia::retain`), and records each
     /// removed path, its size and its content hash under `retention` in the manifest.
     /// Under a second pass the first pass's per-run tables, `first_pass/`, the library copies

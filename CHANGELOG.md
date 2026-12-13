@@ -345,8 +345,10 @@ than a number. Both are recorded in every run's `manifest.json`.
     cache is configured now points at the cache first and says to add `--retain all` when
     the tier removes the library it names (`results`; `viewer` and `evidence` in
     `run-experiment` when the second pass applies). Under `all` the line is unchanged.
-  - The desktop application passes no tier, so its searches end at `evidence`; its result
-    summary reads JSON sidecars that every tier keeps. `ci/smoke.sh` runs the default in a
+  - The desktop application passes no tier, so its searches end at `evidence`, unless the
+    Settings screen sets one: `output.retain` is among the common settings there as "Files
+    kept after a search", and its description starts with what each choice keeps and the
+    measured sizes. The result summary reads JSON sidecars that every tier keeps. `ci/smoke.sh` runs the default in a
     single run, in an experiment and under an applied second pass, and gives `--retain all`
     to the arms that read intermediates (docs/01_overview_and_dataflow.md, "Output
     retention").
