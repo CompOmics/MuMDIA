@@ -257,6 +257,23 @@ def test_without_second_pass_viewer_keeps_first_pass_evidence(tmp_path):
     assert "r0/chromatograms.parquet" in rr and "r0/scored.parquet" not in rr
 
 
+def test_an_input_in_the_directory_is_never_removed(tmp_path):
+    """A library the run was given as input and that lies in its output directory is the
+    user's file, also under the name of a FASTA-built library a second pass supersedes."""
+    out = make_experiment(tmp_path, second_pass=True)
+    for name in ("fragment_library_precursors.parquet", "fragment_library_fragments.parquet"):
+        _write(out / name)
+    assert "fragment_library_precursors.parquet" in removed(prune.plan(out, "viewer", with_mzml=False))
+    mpath = out / "experiment_manifest.json"
+    m = json.loads(mpath.read_text())
+    m["inputs"]["lib_precursors"] = {"path": "out/fragment_library_precursors.parquet", "content_hash": "lp"}
+    mpath.write_text(json.dumps(m))
+    for tier in ("viewer", "results"):  # `evidence` removes what `viewer` does, and thins
+        gone = removed(prune.plan(out, tier, with_mzml=False))
+        assert "fragment_library_precursors.parquet" not in gone, tier
+        assert "fragment_library_fragments.parquet" in gone, tier
+
+
 def test_hard_links_count_once(tmp_path):
     out = make_experiment(tmp_path, second_pass=True)
     p = prune.plan(out, "viewer", with_mzml=False)

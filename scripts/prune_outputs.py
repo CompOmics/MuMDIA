@@ -11,7 +11,8 @@ stays complete.
 
 The four tiers (docs/01_overview_and_dataflow.md, "Output retention"):
 
-* ``all``: everything; what the engine writes. Pruning to it removes nothing.
+* ``all``: everything the engine writes (``--retain all``; the engine's own default is
+  ``evidence``). Pruning to it removes nothing.
 * ``viewer``: ``results`` plus the per-run evidence tables a viewer or a re-run of ``quant``,
   ``localise --experiment-dir`` and ``mumdia mobilogram`` read, and the converted spectra
   (``<run>/spectra/``). When the experiment's manifest has a non-null
@@ -42,7 +43,8 @@ The four tiers (docs/01_overview_and_dataflow.md, "Output retention"):
 
 The rules are the engine's own (``output.retain``, ``mumdia::retain``): a file is removed only
 when it belongs to a class the tier drops. A file the rules do not know is kept and listed, so
-a user's own files in the directory are never deleted. The script refuses a directory without
+a user's own files in the directory are never deleted; a file the manifest records as an input
+of the run is kept as well, whatever its name. The script refuses a directory without
 a manifest (``experiment_manifest.json`` or ``manifest.json``): the engine writes it last, so
 its absence means the run did not finish.
 
@@ -248,13 +250,15 @@ def thin_ms2(table: Path, scored: Path) -> dict:
 def classify(rel: str, layout: dict) -> str:
     """The class of the file at ``rel`` (POSIX, relative to the output directory).
 
-    ``layout`` has ``experiment`` (bool), ``runs`` (the run directory names) and
-    ``second_pass`` (bool: the manifest's ``experiment.second_pass`` is not null).
+    ``layout`` has ``experiment`` (bool), ``runs`` (the run directory names),
+    ``second_pass`` (bool: the manifest's ``experiment.second_pass`` is not null) and,
+    optionally, ``inputs``: the run's own input files inside the directory, which are the
+    user's and are never removed, whatever their name (the engine's ``retain::inputs_in``).
     """
     p = PurePosixPath(rel)
     parts = p.parts
     name = p.name
-    if TMP.search(name):
+    if TMP.search(name) or rel in layout.get("inputs", ()):
         return UNKNOWN
     if "sidecar_work" in parts[:-1]:
         return SCRATCH
@@ -439,6 +443,8 @@ def plan(out: Path, tier: str, *, with_mzml: bool, cwd: Path | None = None) -> d
     layout = layout_of(mpath.name, m)
     base = cwd if cwd is not None else run_cwd(out, m)
     hashes = artifact_hashes(out, m, base)
+    # The manifest's inputs that lie in the directory, by the same path rule as its artifacts.
+    layout["inputs"] = set(artifact_hashes(out, {"artifacts": m.get("inputs")}, base))
     entries = []
     for f in walk(out):
         rel = f.relative_to(out).as_posix()

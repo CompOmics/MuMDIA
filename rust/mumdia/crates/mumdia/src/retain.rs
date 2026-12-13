@@ -4,7 +4,8 @@
 //! retention tier does not keep. The rules are the ones `scripts/prune_outputs.py` applies to
 //! a finished directory, and the two must stay in step: a file has a class
 //! ([`Class`]), decided by its path alone and by whether the second pass applied, and a tier
-//! keeps a fixed set of classes. A file the rules do not know is never removed.
+//! keeps a fixed set of classes. A file the rules do not know is never removed, and neither
+//! is a file the run was given as input ([`Layout::inputs`]).
 //!
 //! Every `.json` and `.tsv` file is a result: the reports, schemas and summaries of the
 //! removed tables stay, so the provenance of what was computed survives what was deleted.
@@ -72,6 +73,32 @@ pub struct Layout {
     pub runs: BTreeSet<String>,
     /// The experiment's `experiment.second_pass` is not null.
     pub second_pass: bool,
+    /// The run's own input files that lie in the output directory ([`inputs_in`]). They are
+    /// the user's, so no tier removes them, whatever their name: a library built by an
+    /// earlier run into this directory and searched from it would otherwise go with the
+    /// FASTA-built library of the same name.
+    pub inputs: BTreeSet<String>,
+}
+
+/// The input paths of a run that lie in `out_dir`, relative to it and `/`-separated, for
+/// [`Layout::inputs`].
+/// shortcut: compares absolute paths as written (no symbolic link or letter case is
+/// resolved); resolve them if an input is ever reached through a link into the directory.
+pub fn inputs_in<'a>(out_dir: &str, paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let base = absolute(Path::new(out_dir));
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            let abs = absolute(Path::new(p));
+            let rel = abs.strip_prefix(&base).ok()?;
+            Some(
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            )
+        })
+        .collect()
 }
 
 const ROOT_RESULTS: &[&str] = &[
@@ -152,7 +179,7 @@ pub fn classify(rel: &str, layout: &Layout) -> Class {
     let Some(&name) = parts.last() else {
         return Class::Unknown;
     };
-    if is_tmp(name) {
+    if is_tmp(name) || layout.inputs.contains(rel) {
         return Class::Unknown;
     }
     if parts[..parts.len() - 1].contains(&"sidecar_work") {
@@ -558,6 +585,33 @@ fn early_under(out_dir: &Path, take: bool) -> Vec<(RemovedFile, u64)> {
     mine
 }
 
+/// Warn, when a run starts, about the outputs its configuration asks for and its tier
+/// removes when it ends: the PIN export (`features.emit_pin`) and the candidate audit
+/// (`extract.emit_candidate_audit`) are kept by `all` only (`RUN_INTERMEDIATE`), and the
+/// default tier is not `all`.
+pub fn warn_opt_in_outputs(cfg: &mumdia_core::config::Config) {
+    let tier = cfg.output.retain;
+    if tier == Retain::All {
+        return;
+    }
+    for (on, key, file) in [
+        (cfg.features.emit_pin, "features.emit_pin", "run.pin"),
+        (
+            cfg.extract.emit_candidate_audit,
+            "extract.emit_candidate_audit",
+            "candidate_audit.parquet",
+        ),
+    ] {
+        if on {
+            warn!(
+                "{key} is set, and output.retain = {} removes {file} from the run directory \
+                 when the run ends; run with --retain all to keep it",
+                tier.as_str()
+            );
+        }
+    }
+}
+
 /// Forget the early removals recorded under `out_dir`. Called when a run into `out_dir`
 /// starts: the list is process-wide, and a run that failed before its end (or ran under
 /// `output.retain = all`) never reached [`remove`], so without this the next run into the
@@ -676,6 +730,7 @@ mod tests {
             // An index-named run and one named after its input (`experiment.run_naming`).
             runs: ["r0".to_string(), "HYE_A01".to_string()].into(),
             second_pass: second,
+            inputs: BTreeSet::new(),
         }
     }
 
@@ -755,6 +810,32 @@ mod tests {
         );
     }
 
+    /// A library the run was given as input is the user's file: under an applied second
+    /// pass the default tier removes the FASTA-built library of that name from the
+    /// experiment root, and must not remove the input.
+    #[test]
+    fn an_input_in_the_output_directory_is_never_removed() {
+        let dir = std::env::temp_dir().join(format!("mumdia_retain_input_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = dir.join("fragment_library_precursors.parquet");
+        std::fs::write(&lib, b"library").unwrap();
+        std::fs::write(dir.join("fragment_library_fragments.parquet"), b"built").unwrap();
+        let out = dir.to_string_lossy().into_owned();
+        let mut l = exp(true);
+        l.inputs = inputs_in(&out, [lib.to_str().unwrap(), "elsewhere/lib.parquet"]);
+        assert_eq!(
+            l.inputs,
+            ["fragment_library_precursors.parquet".to_string()].into()
+        );
+        let r = plan(&dir, Retain::default(), &l, &BTreeMap::new())
+            .unwrap()
+            .unwrap();
+        let paths: Vec<&str> = r.removed.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["fragment_library_fragments.parquet"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn early_removals_survive_a_second_plan_carry_their_hash_and_leave_with_the_removal() {
         let dir = std::env::temp_dir().join(format!("mumdia_retain_early_{}", std::process::id()));
@@ -767,6 +848,7 @@ mod tests {
             experiment: true,
             runs: ["r0".to_string()].into(),
             second_pass: false,
+            inputs: BTreeSet::new(),
         };
         let early_s = early.to_string_lossy().into_owned();
         let hashes = hashes_by_rel(&dir.to_string_lossy(), [(early_s.as_str(), "abc")]);
@@ -861,6 +943,7 @@ mod tests {
             experiment: true,
             runs: ["a".to_string(), "b".to_string()].into(),
             second_pass: false,
+            inputs: BTreeSet::new(),
         };
         let hashes = hashes_by_rel(&dir.to_string_lossy(), [(ms2.as_str(), "full")]);
 
@@ -952,6 +1035,7 @@ mod tests {
             experiment: true,
             runs: ["r0".to_string()].into(),
             second_pass: true,
+            inputs: BTreeSet::new(),
         };
         let hashes = hashes_by_rel(
             &dir.to_string_lossy(),

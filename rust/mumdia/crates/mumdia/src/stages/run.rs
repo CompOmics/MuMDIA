@@ -208,6 +208,7 @@ pub fn run(p: RunParams) -> Result<()> {
     let t0 = Instant::now();
     // Early removals a failed run into this directory left recorded are not this run's.
     crate::retain::begin(std::path::Path::new(p.out_dir));
+    crate::retain::warn_opt_in_outputs(p.config);
     // The time from here to the first stage, by step (`prestage::PreStageTimer`).
     let mut pre = crate::prestage::PreStageTimer::start("run");
     // Fill in the sidecar interpreters and the worker directory before anything is
@@ -1045,7 +1046,21 @@ pub fn run(p: RunParams) -> Result<()> {
     // `output.retain`: what the tier removes, recorded in the manifest before anything goes,
     // so the manifest names every file the directory had. `evidence` thins the MS2 peak
     // table in place first, so the manifest records that as well.
-    let layout = crate::retain::Layout::default();
+    let layout = crate::retain::Layout {
+        inputs: crate::retain::inputs_in(
+            p.out_dir,
+            [
+                p.fasta,
+                p.lib_precursors,
+                p.lib_fragments,
+                p.lib_annotations,
+            ]
+            .into_iter()
+            .flatten()
+            .chain([p.mzml]),
+        ),
+        ..Default::default()
+    };
     let mut retention = crate::retain::plan(
         std::path::Path::new(p.out_dir),
         cfg.output.retain,

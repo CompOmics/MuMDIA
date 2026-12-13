@@ -1459,6 +1459,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     let t0 = Instant::now();
     // Early removals a failed run into this directory left recorded are not this run's.
     crate::retain::begin(std::path::Path::new(p.out_dir));
+    crate::retain::warn_opt_in_outputs(p.config);
     // The time from here to the first stage, by step (`prestage::PreStageTimer`).
     let mut pre = crate::prestage::PreStageTimer::start("run-experiment");
     // Same contract as the single-run orchestrator, and it matters more here: an
@@ -3618,6 +3619,18 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         experiment: true,
         runs: names.iter().cloned().collect(),
         second_pass: second.is_some(),
+        inputs: crate::retain::inputs_in(
+            p.out_dir,
+            [
+                p.fasta,
+                p.lib_precursors,
+                p.lib_fragments,
+                p.lib_annotations,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(p.mzmls.iter().map(String::as_str)),
+        ),
     };
     let mut retention = crate::retain::plan(
         std::path::Path::new(p.out_dir),

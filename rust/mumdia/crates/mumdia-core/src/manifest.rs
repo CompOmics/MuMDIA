@@ -80,8 +80,9 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rt_calibration_missing: Vec<RtCalibrationGap>,
     /// What `output.retain` removed from the output directory after the run
-    /// ([`Retention`]). Written only below `all`, so a manifest of the default keeps its
-    /// bytes.
+    /// ([`Retention`]). Written only below `all` (the default tier is `evidence`, so a
+    /// default manifest carries it), so a manifest of `all` keeps the bytes it had before
+    /// the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<Retention>,
     /// Why the reports carry no protein annotations ([`ProteinAnnotationsGap`]). Written only

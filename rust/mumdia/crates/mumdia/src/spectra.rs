@@ -91,9 +91,11 @@ pub(crate) fn refuse_thinned(t: &TableFile) -> Result<()> {
     match t.metadata_value(THINNED_KEY) {
         None => Ok(()),
         Some(how) => Err(anyhow!(
-            "{} was thinned by output.retain = evidence ({THINNED_KEY} = {how}): only the apex \
-             scans of the run's scored rows keep their peaks, and every other scan is empty. \
-             `mumdia convert` on the input writes the full table again",
+            "{} was thinned by output.retain = evidence, the default tier of `run` and \
+             `run-experiment` ({THINNED_KEY} = {how}): only the apex scans of the run's scored \
+             rows keep their peaks, and every other scan is empty. `mumdia convert` on the \
+             input writes the full table again, and a search run with `--retain viewer` or \
+             `--retain all` keeps it",
             t.path()
         )),
     }

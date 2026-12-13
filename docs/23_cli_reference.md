@@ -519,7 +519,7 @@ Options:
       --out <OUT>
 
       --experiment-dir <EXPERIMENT_DIR>
-          A finished run-experiment directory: localise each of its runs (the inputs named by experiment_manifest.json and the run directories) and combine them. Written in place, and recorded in the manifest for `mumdia report --experiment-dir`, unless --out-dir is given
+          A finished run-experiment directory: localise each of its runs (the inputs named by experiment_manifest.json and the run directories) and combine them. Written in place, and recorded in the manifest for `mumdia report --experiment-dir`, unless --out-dir is given. It reads each run's full MS2 peak table, so the experiment must have been run with `--retain viewer` or `--retain all`: the default tier thins that table, and this stops with an error that says so
 
       --out-dir <OUT_DIR>
           With --experiment-dir: write <run>/localisation.parquet and localisation_experiment.parquet here instead, and leave the experiment untouched
@@ -841,7 +841,7 @@ Options:
           [default: 0]
 
       --retain <RETAIN>
-          What the finished output directory keeps: `all` (everything), `viewer` (the results, the evidence tables and the converted spectra), `evidence` (`viewer` without the MS1 peak table and with the MS2 peak table thinned to the apex scans of the scored rows) or `results`; overrides `output.retain` (docs/01, "Output retention")
+          What the finished output directory keeps: `all` (everything), `viewer` (the results, the evidence tables and the converted spectra), `evidence` (`viewer` without the MS1 peak table and with the MS2 peak table thinned to the apex scans of the scored rows; the default) or `results`; overrides `output.retain` (docs/01, "Output retention"). Pass `all` to re-run a search stage on the finished directory
 
           [possible values: all, viewer, evidence, results]
 ```
@@ -890,7 +890,7 @@ Options:
           [default: 0]
 
       --retain <RETAIN>
-          What the finished output directory keeps: `all` (everything), `viewer` (the results, the evidence tables and the converted spectra), `evidence` (`viewer` without the MS1 peak table and with the MS2 peak table thinned to the apex scans of the scored rows) or `results`; overrides `output.retain` (docs/01, "Output retention")
+          What the finished output directory keeps: `all` (everything), `viewer` (the results, the evidence tables and the converted spectra), `evidence` (`viewer` without the MS1 peak table and with the MS2 peak table thinned to the apex scans of the scored rows; the default) or `results`; overrides `output.retain` (docs/01, "Output retention"). Pass `all` to re-run a search stage on the finished directory
 
           [possible values: all, viewer, evidence, results]
 ```
