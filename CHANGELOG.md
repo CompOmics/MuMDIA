@@ -288,7 +288,10 @@ than a number. Both are recorded in every run's `manifest.json`.
   of other scans needs `mumdia convert` on the input first, which writes the full tables
   again. A `quant` re-run of a scanning-quadrupole run still works, because it reads scalar
   columns only. On an 18-run scanning-quadrupole experiment `viewer` kept 182.1 GB and
-  `evidence` EVIDENCE_SIZE_TODO (`all`: 1,079.8 GB; `results`: 1.3 GB). The default stays
+  `evidence` about 33 GB (`all`: 1,079.8 GB; `results`: 1.3 GB): 7.4 GB without the MS2 peak
+  tables, and one run's table, thinned with the script, went from 10.43 GB to 1.40 GB (49,595
+  of 557,260 scans keep their peaks; 67 s, 1.1 GB of memory). The engine thins up to eight
+  tables at a time at the end of the run. The default stays
   `all`, and the kept files are byte-identical under every tier, except the thinned table and
   its report. The manifest's `retention` block lists a thinned table under `thinned` (sizes
   before and after, scans and scans kept, the full table's content hash) and a removed peak

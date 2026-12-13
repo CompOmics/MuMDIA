@@ -406,7 +406,9 @@ fn apex_rt_bits(scored: &Path) -> Result<Option<BTreeSet<u64>>> {
 /// or column keeps the plan: its peak table is removed, with a warning. Called after
 /// [`plan`] and before the manifest is written, so the manifest records the result; a
 /// failure is the run's.
+/// The runs' tables are thinned `THIN_IN_FLIGHT` (8) at a time.
 pub fn thin(out_dir: &Path, layout: &Layout, r: &mut Option<Retention>) -> Result<()> {
+    use rayon::prelude::*;
     let Some(r) = r.as_mut().filter(|r| r.tier == Retain::Evidence.as_str()) else {
         return Ok(());
     };
@@ -415,6 +417,7 @@ pub fn thin(out_dir: &Path, layout: &Layout, r: &mut Option<Retention>) -> Resul
     } else {
         "psms_scored.parquet"
     };
+    let mut todo: Vec<(RemovedFile, PathBuf, BTreeSet<u64>)> = Vec::new();
     for f in std::mem::take(&mut r.removed) {
         let path = out_dir.join(&f.path);
         let run = f
@@ -435,57 +438,89 @@ pub fn thin(out_dir: &Path, layout: &Layout, r: &mut Option<Retention>) -> Resul
             r.removed.push(f);
             continue;
         };
-        let path_s = path.to_string_lossy().into_owned();
-        let st = crate::spectra::thin_ms2(&path_s, &apex)?;
-        let bytes_after = std::fs::metadata(&path)
-            .with_context(|| format!("output.retain: sizing {path_s}"))?
-            .len();
-        // The table's report keeps the full table's hash and gains what was done to it.
-        let report = format!("{path_s}.report.json");
-        if Path::new(&report).is_file() {
-            let mut rep: mumdia_io::report::ArtifactReport = mumdia_io::json::read_json(&report)?;
-            for (k, v) in [
-                ("thinned", crate::spectra::THINNED_APEX_SCANS.into()),
-                ("thinned_scans", st.scans.into()),
-                ("thinned_scans_kept", st.scans_kept.into()),
-                ("thinned_peaks_before", st.peaks_before.into()),
-                ("thinned_peaks_after", st.peaks_after.into()),
-            ] {
-                rep.stats.insert(k.to_string(), v);
-            }
-            rep.write_for(&path_s)?;
-        }
-        if st.apex_unmatched > 0 {
-            warn!(
-                table = %path_s,
-                apex_unmatched = st.apex_unmatched,
-                "output.retain = evidence: some apex retention times are no scan's; those rows have no spectrum in the thinned table"
-            );
-        }
-        info!(
-            table = %path_s,
-            scans = st.scans,
-            scans_kept = st.scans_kept,
-            peaks_before = st.peaks_before,
-            peaks_after = st.peaks_after,
-            gb_before = format!("{:.2}", f.bytes as f64 / 1e9),
-            gb_after = format!("{:.2}", bytes_after as f64 / 1e9),
-            "output.retain = evidence: thinned the MS2 peak table to the apex scans"
-        );
+        todo.push((f, path, apex));
+    }
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(THIN_IN_FLIGHT.min(rayon::current_num_threads()).max(1))
+        .build()
+        .context("output.retain: the thinning pool")?;
+    // Collected in path order, so the manifest lists the tables as a serial pass would, and
+    // the first error in that order is the one reported.
+    let done: Vec<Result<ThinnedFile>> = pool.install(|| {
+        todo.into_par_iter()
+            .map(|(f, path, apex)| thin_one(f, &path, &apex))
+            .collect()
+    });
+    for t in done {
+        let t = t?;
         // shortcut: assumes the plan counted the whole table as freed, which holds while
         // the engine never hard-links a spectra table; revisit if one ever is.
-        r.bytes_removed -= f.bytes;
-        r.bytes_freed = r.bytes_freed.saturating_sub(bytes_after);
-        r.thinned.push(ThinnedFile {
-            path: f.path,
-            bytes_before: f.bytes,
-            bytes_after,
-            scans: st.scans,
-            scans_kept: st.scans_kept,
-            content_hash: f.content_hash,
-        });
+        r.bytes_removed -= t.bytes_before;
+        r.bytes_freed = r.bytes_freed.saturating_sub(t.bytes_after);
+        r.thinned.push(t);
     }
     Ok(())
+}
+
+/// Tables thinned at once by [`thin`]. Each one streams a table from disk and writes its
+/// thinned copy beside it before the rename, so the count bounds the disk the pass needs
+/// on top of the tables (one thinned copy each) and how many sequential reads share the
+/// disk; a thinning holds one batch of scans and one row group, tens of megabytes.
+/// shortcut: 8 is not measured against other counts; measure on a large experiment before
+/// changing it.
+const THIN_IN_FLIGHT: usize = 8;
+
+/// Thin one run's MS2 peak table at `path` (the planned removal `f`) to the scans at `apex`,
+/// and add what was done to the table's report.
+fn thin_one(f: RemovedFile, path: &Path, apex: &BTreeSet<u64>) -> Result<ThinnedFile> {
+    let path_s = path.to_string_lossy().into_owned();
+    let st = crate::spectra::thin_ms2(&path_s, apex)?;
+    let bytes_after = std::fs::metadata(path)
+        .with_context(|| format!("output.retain: sizing {path_s}"))?
+        .len();
+    // The table's report keeps the full table's hash and gains what was done to it.
+    let report = format!("{path_s}.report.json");
+    if Path::new(&report).is_file() {
+        let mut rep: mumdia_io::report::ArtifactReport = mumdia_io::json::read_json(&report)?;
+        for (k, v) in [
+            ("thinned", crate::spectra::THINNED_APEX_SCANS.into()),
+            ("thinned_scans", st.scans.into()),
+            ("thinned_scans_kept", st.scans_kept.into()),
+            ("thinned_peaks_before", st.peaks_before.into()),
+            ("thinned_peaks_after", st.peaks_after.into()),
+        ] {
+            rep.stats.insert(k.to_string(), v);
+        }
+        rep.write_for(&path_s)?;
+    }
+    if st.apex_unmatched > 0 {
+        warn!(
+            table = %path_s,
+            apex_unmatched = st.apex_unmatched,
+            "output.retain = evidence: some apex retention times are no scan's; those rows have no spectrum in the thinned table"
+        );
+    }
+    info!(
+        table = %path_s,
+        scans = st.scans,
+        scans_kept = st.scans_kept,
+        peaks_before = st.peaks_before,
+        peaks_after = st.peaks_after,
+        gb_before = format!("{:.2}", f.bytes as f64 / 1e9),
+        gb_after = format!("{:.2}", bytes_after as f64 / 1e9),
+        "output.retain = evidence: thinned the MS2 peak table to the apex scans"
+    );
+    Ok(ThinnedFile {
+        path: f.path,
+        bytes_before: f.bytes,
+        bytes_after,
+        scans: st.scans,
+        scans_kept: st.scans_kept,
+        content_hash: f.content_hash,
+    })
 }
 
 /// Files removed during a run, before the end ([`remove_early`]): absolute path, record and

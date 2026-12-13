@@ -250,7 +250,11 @@ supersedes, and the converted spectra. Four retention tiers name what to keep:
 `mumdia convert` on the input, with the run's conversion settings, writes them. On an 18-run scanning-quadrupole experiment
 (33 min runs, 557,260 MS2 spectra a run) `viewer` kept 182.1 GB, of which 174.7 GB were the
 peak tables, 6.1 GB the second pass's evidence and 1.3 GB the results (hard links counted once);
-`evidence` kept EVIDENCE_SIZE_TODO.
+`evidence` keeps about 33 GB: 7.4 GB without the MS2 peak tables, and one run's table, thinned
+with the script, went from 10.43 GB to 1.40 GB (49,595 of 557,260 scans keep their peaks, 12.3% of
+the peaks; 67 s and 1.1 GB of memory on a loaded server). The 33 GB is that one table's size
+taken for all 18 runs, not a measurement of each. The engine thins up to eight tables at a time
+at the end of the run, and each needs room for its thinned copy until the rename.
 
 `evidence` removes `spectra_ms1.parquet` and thins `spectra_ms2.parquet` in place
 (`mumdia::spectra::thin_ms2`). The thinned table has the same name, schema and schema version,
