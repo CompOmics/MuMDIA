@@ -68,6 +68,7 @@ fn output_retain_never_reaches_the_canonical_json() {
     for (json, tier) in [
         (r#"{"output": {"retain": "results"}}"#, Retain::Results),
         (r#"{"output": {"retain": "viewer"}}"#, Retain::Viewer),
+        (r#"{"output": {"retain": "evidence"}}"#, Retain::Evidence),
         (r#"{"output": {"retain": "all"}}"#, Retain::All),
     ] {
         let parsed: Config = serde_json::from_str(json).unwrap();

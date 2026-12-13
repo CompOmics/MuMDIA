@@ -237,15 +237,22 @@ A run writes far more than anyone reads afterwards. On a six-run Astral experime
 directory is about 19.5 GB (plus 20.6 GB of mzML converted beside the vendor files) and on a
 twelve-run diaPASEF experiment about 50 GB, while the results are a quarter of a gigabyte. Most
 of the rest are the first pass's per-run tables, which the second pass of `run-experiment`
-supersedes, and the converted spectra. Three retention tiers name what to keep:
+supersedes, and the converted spectra. Four retention tiers name what to keep:
 
 | tier | keeps | who reads it |
 |---|---|---|
 | `results` | the manifest and configuration, `scored_combined.parquet`, each run's `scored.parquet`, `peptide_quant`, `protein_group_quant`, `fragment_quant`, `quant_fragments`, `localisation`, the `lfq_maxlfq*` matrices, `quant_normalisation`, `peptides.tsv`, `proteins.tsv`, `sites.tsv`, `second_pass/library/`, and every `.json` and `.tsv` file (`cal.json`, `*.masscal.json` and the `.report.json` / `.schema.json` / `.summary.json` of every table, removed tables included) | users, `mumdia report --experiment-dir` |
-| `viewer` | `results`, the evidence tables (`run_windows`, `chromatograms`, `features`, `psms_competed`, `psms_extracted` and its `.peaks.parquet`, `seed_psms`) and the converted spectra (`<run>/spectra/`) | a viewer, `quant` and `localise --experiment-dir` re-runs, `mumdia mobilogram` (which also needs the `.d`) |
+| `evidence` | `results`, the evidence tables (`run_windows`, `chromatograms`, `features`, `psms_competed`, `psms_extracted` and its `.peaks.parquet`, `seed_psms`) and the two small tables of `<run>/spectra/` (`isolation_windows`, `ms2_to_ms1`) | a viewer's chromatograms, scores and features; a `quant` re-run that does not read the spectra |
+| `viewer` | `evidence` and the converted peak tables (`<run>/spectra/spectra_ms1.parquet` and `spectra_ms2.parquet`) | a viewer's raw spectra, `localise --experiment-dir`, a `quant` re-run of a scanning-quadrupole run (it reads the Q1 sweep from `spectra_ms2`), `mumdia mobilogram` (which also needs the `.d`) |
 | `all` | everything (what the engine writes) | debugging, stage re-runs from intermediates |
 
-Which evidence tables `viewer` keeps depends on the manifest. When `experiment.second_pass` is
+`evidence` exists because the peak tables are most of `viewer` and can be written again:
+`mumdia convert` on the input, with the run's conversion settings, writes them. On an 18-run scanning-quadrupole experiment
+(33 min runs, 557,260 MS2 spectra a run) `viewer` kept 182.1 GB, of which 174.7 GB were the
+peak tables, 6.1 GB the second pass's evidence and 1.3 GB the results (hard links counted once),
+so `evidence` kept 7.4 GB.
+
+Which evidence tables `viewer` and `evidence` keep depends on the manifest. When `experiment.second_pass` is
 not null, the second pass wrote each run's evidence again under `second_pass/<run>/`, every
 reader (the engine's `quant`, `localise --experiment-dir`, `mobilogram` and the viewer) reads
 those, and the first pass's copies in `<run>/` are removed. Without a second pass (a single
@@ -253,9 +260,9 @@ run, or an experiment where it did not apply) the first-pass tables are the evid
 kept. In no tier are the library copies with recalibrated retention times
 (`fragment_library_precursors_multihead.parquet`, `_ft`, `_deeplc`), `rt_bootstrap/`,
 `first_pass/` and `sidecar_work/` kept below `all`; a FASTA-built library in the output
-directory is kept under `viewer` only when there is no second pass.
+directory is kept under `viewer` and `evidence` only when there is no second pass.
 
-The engine applies a tier itself with `output.retain = "all" | "viewer" | "results"` (default
+The engine applies a tier itself with `output.retain = "all" | "viewer" | "evidence" | "results"` (default
 `all`, which removes nothing) or `--retain` on `run` and `run-experiment`. After a successful
 run it writes the manifest with a `retention` block that lists every file the tier removes
 (relative path, class, size and the content hash the manifest recorded for it, plus
@@ -295,7 +302,7 @@ pass's features and the rescore's handoff matrix), which no tier can remove, so 
 mostly change the end state there; on diaPASEF the per-run `run_windows` of a 37.7M-row
 library dominate, and `results` halves the peak.
 
-`scripts/prune_outputs.py <out_dir> --tier results|viewer` applies the same rules to a finished
+`scripts/prune_outputs.py <out_dir> --tier results|evidence|viewer` applies the same rules to a finished
 directory, for runs made with `all` or by an older engine. It is a dry run unless given `--apply`, prints the size of every tier, refuses a
 directory without its manifest (written last, so its absence means the run did not finish),
 never removes a file the rules do not know (it lists them), counts hard links once

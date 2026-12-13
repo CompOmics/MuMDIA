@@ -5797,6 +5797,12 @@ pub enum Retain {
     /// first pass's) and the converted spectra: what a viewer, `quant`, `localise
     /// --experiment-dir` and `mobilogram` read.
     Viewer,
+    /// `viewer` without the converted peak tables (`spectra_ms1.parquet`, `spectra_ms2.parquet`),
+    /// by far its largest part: the scored tables, the quantities and the evidence tables a
+    /// viewer draws chromatograms and scores from. What reads the peak tables after a run (a
+    /// viewer's raw spectra, `localise --experiment-dir`, a `quant` re-run of a scanning
+    /// quadrupole run) needs `mumdia convert` on the input first.
+    Evidence,
     /// The manifest, the scored tables, the quantities, the LFQ matrices, the TSV reports,
     /// the empirical library of a second pass and every `.json` sidecar.
     Results,
@@ -5808,6 +5814,7 @@ impl Retain {
         match self {
             Retain::All => "all",
             Retain::Viewer => "viewer",
+            Retain::Evidence => "evidence",
             Retain::Results => "results",
         }
     }
@@ -5817,14 +5824,16 @@ impl Retain {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
-    /// Which files a finished `run` or `run-experiment` keeps: `all` (default), `viewer` or
-    /// `results`. After the manifest is written the engine removes what the tier does not
+    /// Which files a finished `run` or `run-experiment` keeps: `all` (default), `viewer`,
+    /// `evidence` or `results`. After the manifest is written the engine removes what the tier does not
     /// keep, by the rules of `scripts/prune_outputs.py` (`mumdia::retain`), and records each
     /// removed path, its size and its content hash under `retention` in the manifest.
     /// Under a second pass the first pass's per-run tables, `first_pass/`, the library copies
     /// and `rt_bootstrap/` are not read again and go below `all`; without one the first-pass
-    /// tables are the evidence and stay under `viewer`. Every `.json` sidecar stays in every
-    /// tier. `--retain` on `run` and `run-experiment` overrides it. Not part of the canonical
+    /// tables are the evidence and stay under `viewer` and `evidence`. `evidence` is `viewer`
+    /// without the converted peak tables (`<run>/spectra/spectra_ms1.parquet` and
+    /// `spectra_ms2.parquet`), which `mumdia convert` writes again from the input. Every
+    /// `.json` sidecar stays in every tier. `--retain` on `run` and `run-experiment` overrides it. Not part of the canonical
     /// configuration, so the configuration hash and the bytes of every kept artifact are the
     /// same under every tier.
     pub retain: Retain,

@@ -112,7 +112,7 @@ pub struct ProteinAnnotationsGap {
 /// `pruned.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retention {
-    /// `viewer` or `results`.
+    /// `viewer`, `evidence` or `results`.
     pub tier: String,
     /// Whether the second pass applied, so the first-pass per-run tables were not evidence.
     pub second_pass: bool,
@@ -130,7 +130,7 @@ pub struct Retention {
 pub struct RemovedFile {
     /// Relative to the output directory, `/`-separated.
     pub path: String,
-    /// `results`, `viewer`, `intermediate` or `scratch`: the class that decided it.
+    /// `results`, `viewer`, `spectra`, `intermediate` or `scratch`: the class that decided it.
     pub class: String,
     pub bytes: u64,
     /// The content hash the manifest recorded for the file, when it recorded one.

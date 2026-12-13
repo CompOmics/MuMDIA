@@ -1,6 +1,6 @@
 """Prune a finished MuMDIA output directory to a retention tier.
 
-  python prune_outputs.py <out_dir> --tier results|viewer|all [--apply] [--converted-mzml]
+  python prune_outputs.py <out_dir> --tier results|evidence|viewer|all [--apply] [--converted-mzml]
                           [--run-cwd DIR] [--json]
 
 Without ``--apply`` nothing is deleted: the script lists what the tier would remove and prints
@@ -9,7 +9,7 @@ the size of every tier. With ``--apply`` it deletes those files and appends a re
 recorded for it, plus the SHA-256 of the manifest itself), so the provenance of the directory
 stays complete.
 
-The three tiers (docs/01_overview_and_dataflow.md, "Output retention"):
+The four tiers (docs/01_overview_and_dataflow.md, "Output retention"):
 
 * ``all``: everything; what the engine writes. Pruning to it removes nothing.
 * ``viewer``: ``results`` plus the per-run evidence tables a viewer or a re-run of ``quant``,
@@ -19,6 +19,11 @@ The three tiers (docs/01_overview_and_dataflow.md, "Output retention"):
   (``second_pass/<run>/``) and the first pass's per-run tables are removed; without a second
   pass (a single run, or an experiment where it did not apply) the first-pass tables ARE the
   evidence and are kept.
+* ``evidence``: ``viewer`` without the converted peak tables (``<run>/spectra/spectra_ms1.parquet``
+  and ``spectra_ms2.parquet``), by far the largest part of ``viewer``. A viewer still draws
+  chromatograms and scores; what reads the peak tables (a viewer's raw spectra, ``localise
+  --experiment-dir``, a ``quant`` re-run of a scanning-quadrupole run) needs ``mumdia convert``
+  on the input first, which writes them again.
 * ``results``: the manifest, the configuration, the scored tables, the quantities, the LFQ
   matrices, the TSV reports, the second pass's empirical library and every ``.json`` sidecar
   (``cal.json``, ``*.masscal.json`` and the ``.report.json`` / ``.schema.json`` /
@@ -53,18 +58,20 @@ import re
 import sys
 from pathlib import Path, PurePosixPath
 
-TIERS = ("results", "viewer", "all")
+TIERS = ("results", "evidence", "viewer", "all")
 
 # The class of a file decides which tiers keep it.
 RESULTS = "results"  # every tier
-VIEWER = "viewer"  # viewer and all
+VIEWER = "viewer"  # evidence, viewer and all: the evidence tables
+SPECTRA = "spectra"  # viewer and all: the converted peak tables
 INTERMEDIATE = "intermediate"  # all only
 SCRATCH = "scratch"  # all only (sidecar handoff files left by a killed worker)
 UNKNOWN = "unknown"  # never removed
 
 KEEPS = {
-    "all": {RESULTS, VIEWER, INTERMEDIATE, SCRATCH, UNKNOWN},
-    "viewer": {RESULTS, VIEWER, UNKNOWN},
+    "all": {RESULTS, VIEWER, SPECTRA, INTERMEDIATE, SCRATCH, UNKNOWN},
+    "viewer": {RESULTS, VIEWER, SPECTRA, UNKNOWN},
+    "evidence": {RESULTS, VIEWER, UNKNOWN},
     "results": {RESULTS, UNKNOWN},
 }
 
@@ -120,6 +127,9 @@ RUN_EVIDENCE = {
 }
 # A run's working copies: libraries with recalibrated retention times, prefiltered
 # libraries, the candidate audit and a PIN export.
+# The peak tables of `<run>/spectra/`. The directory's other tables (the isolation windows
+# and the MS2-to-MS1 map) are megabytes and stay with the evidence.
+SPECTRA_PEAKS = {"spectra_ms1.parquet", "spectra_ms2.parquet"}
 RUN_INTERMEDIATE = {
     "fragment_library_precursors_multihead.parquet",
     "fragment_library_precursors_ft.parquet",
@@ -196,7 +206,7 @@ def _run_class(parts: tuple, *, second: bool, root: bool) -> str:
         return UNKNOWN
     sub = parts[0]
     if sub == "spectra":
-        return VIEWER
+        return SPECTRA if name in SPECTRA_PEAKS else VIEWER
     if sub == "rt_bootstrap":
         return INTERMEDIATE
     if sub == "groups":

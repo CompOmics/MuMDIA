@@ -41,6 +41,7 @@ RUN_FILES = [
     "rt_bootstrap/cal.json",
     "spectra/spectra_ms2.parquet",
     "spectra/spectra_ms2.parquet.report.json",
+    "spectra/isolation_windows.parquet",
 ]
 SECOND_FILES = ["chromatograms.parquet", "features.parquet", "psms_extracted.parquet", "cal.json"]
 
@@ -136,15 +137,23 @@ def test_second_pass_viewer_and_results(tmp_path):
     hashes = {e["path"]: e["content_hash"] for e in v["removed"]}
     assert hashes["first_pass/scored_combined.parquet"] == "fp"
 
+    # `evidence` is `viewer` without the peak tables; the isolation windows stay.
+    ev = prune.plan(out, "evidence", with_mzml=False)
+    re_ = removed(ev)
+    assert re_ - rv == {f"{r}/spectra/spectra_ms2.parquet" for r in ("r0", "r1")}
+    assert {e["class"] for e in ev["removed"] if e["path"] in re_ - rv} == {"spectra"}
+
     res = prune.plan(out, "results", with_mzml=False)
     rr = removed(res)
-    assert rv <= rr
+    assert rv <= re_ <= rr
+    assert "r0/spectra/isolation_windows.parquet" in rr - re_
     for r in ("r0", "r1"):
         assert f"{r}/spectra/spectra_ms2.parquet" in rr
         assert f"second_pass/{r}/chromatograms.parquet" in rr
         assert f"second_pass/{r}/cal.json" not in rr
     assert "second_pass/library/lib_precursors.parquet" not in rr
-    assert res["tier_bytes"]["results"] < res["tier_bytes"]["viewer"] < res["tier_bytes"]["all"]
+    tb = res["tier_bytes"]
+    assert tb["results"] < tb["evidence"] < tb["viewer"] < tb["all"]
 
 
 def test_without_second_pass_viewer_keeps_first_pass_evidence(tmp_path):
@@ -214,7 +223,7 @@ def test_the_file_lists_are_the_engines():
         encoding="utf-8")
     lists = {name: set(re.findall(r'"([^"]+)"', re.sub(r"//[^\n]*", "", body)))
              for name, body in re.findall(r"const (\w+): &\[&str\] = &\[(.*?)\];", src, re.S)}
-    assert len(lists) == 6, sorted(lists)
+    assert len(lists) == 7, sorted(lists)
     for name, files in lists.items():
         assert getattr(prune, name) == files, name
 

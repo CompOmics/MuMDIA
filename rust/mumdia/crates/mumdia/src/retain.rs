@@ -21,8 +21,11 @@ use tracing::{info, warn};
 pub enum Class {
     /// Kept by every tier.
     Results,
-    /// Kept by `viewer` and `all`.
+    /// Kept by `evidence`, `viewer` and `all`: the evidence tables.
     Viewer,
+    /// Kept by `viewer` and `all`: the converted peak tables, which `convert` writes again
+    /// from the input.
+    Spectra,
     /// Kept by `all` only: superseded or working tables nothing reads after the run.
     Intermediate,
     /// Kept by `all` only: sidecar handoff files.
@@ -36,6 +39,7 @@ impl Class {
         match self {
             Class::Results => "results",
             Class::Viewer => "viewer",
+            Class::Spectra => "spectra",
             Class::Intermediate => "intermediate",
             Class::Scratch => "scratch",
             Class::Unknown => "unknown",
@@ -47,7 +51,11 @@ impl Class {
 pub fn keeps(tier: Retain, c: Class) -> bool {
     match tier {
         Retain::All => true,
-        Retain::Viewer => matches!(c, Class::Results | Class::Viewer | Class::Unknown),
+        Retain::Viewer => matches!(
+            c,
+            Class::Results | Class::Viewer | Class::Spectra | Class::Unknown
+        ),
+        Retain::Evidence => matches!(c, Class::Results | Class::Viewer | Class::Unknown),
         Retain::Results => matches!(c, Class::Results | Class::Unknown),
     }
 }
@@ -107,6 +115,9 @@ pub const RUN_EVIDENCE: &[&str] = &[
     "psms_extracted.parquet.peaks.parquet",
     "seed_psms.parquet",
 ];
+/// The peak tables of `<run>/spectra/`. The directory's other tables (the isolation windows
+/// and the MS2-to-MS1 map) are megabytes and stay with the evidence.
+const SPECTRA_PEAKS: &[&str] = &["spectra_ms1.parquet", "spectra_ms2.parquet"];
 const RUN_INTERMEDIATE: &[&str] = &[
     "fragment_library_precursors_multihead.parquet",
     "fragment_library_precursors_ft.parquet",
@@ -213,6 +224,7 @@ fn run_class(parts: &[&str], second: bool, root: bool) -> Class {
         };
     }
     match parts[0] {
+        "spectra" if SPECTRA_PEAKS.contains(&name) => Class::Spectra,
         "spectra" => Class::Viewer,
         "rt_bootstrap" => Class::Intermediate,
         // Window-group bands (docs/33): each band's evidence tables and the overlap losers.
@@ -543,7 +555,11 @@ mod tests {
             ("second_pass/r0/cal.json", Class::Results),
             ("r0/scored.parquet", Class::Results),
             ("r0/fragment_quant.parquet", Class::Results),
-            ("r0/spectra/spectra_ms2.parquet", Class::Viewer),
+            ("r0/spectra/spectra_ms2.parquet", Class::Spectra),
+            ("r0/spectra/spectra_ms1.parquet", Class::Spectra),
+            ("r0/spectra/isolation_windows.parquet", Class::Viewer),
+            ("r0/spectra/ms2_to_ms1.parquet", Class::Viewer),
+            ("r0/spectra/spectra_ms2.parquet.report.json", Class::Results),
             ("r0/chromatograms.parquet", Class::Intermediate),
             ("r0/psms_competed.parquet", Class::Intermediate),
             (
@@ -590,7 +606,7 @@ mod tests {
         );
         assert_eq!(
             classify("spectra/spectra_ms1.parquet", &single),
-            Class::Viewer
+            Class::Spectra
         );
     }
 
@@ -661,6 +677,7 @@ mod tests {
         w("r0/features.parquet.schema.json", 2);
         w("r0/rt_bootstrap/run_windows.parquet", 11);
         w("r0/spectra/spectra_ms2.parquet", 13);
+        w("r0/spectra/isolation_windows.parquet", 4);
         w("second_pass/r0/features.parquet", 17);
         w("notes.txt", 1);
         let l = Layout {
@@ -696,8 +713,22 @@ mod tests {
         if cfg!(unix) {
             assert_eq!(v.bytes_freed, 7 + 11);
         }
+        // `evidence` is `viewer` without the peak tables: the isolation windows stay.
+        let e = plan(&dir, Retain::Evidence, &l, &hashes).unwrap().unwrap();
+        let paths: Vec<&str> = e.removed.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "r0/features.parquet",
+                "r0/psms_competed.parquet",
+                "r0/rt_bootstrap/run_windows.parquet",
+                "r0/spectra/spectra_ms2.parquet"
+            ]
+        );
+        assert_eq!(e.removed[3].class, "spectra");
+        assert_eq!(e.bytes_removed, v.bytes_removed + 13);
         let r = plan(&dir, Retain::Results, &l, &hashes).unwrap().unwrap();
-        assert_eq!(r.removed.len(), 5);
+        assert_eq!(r.removed.len(), 6);
         remove(&dir, &r).unwrap();
         assert!(dir.join("r0/scored.parquet").exists());
         assert!(dir.join("r0/features.parquet.schema.json").exists());

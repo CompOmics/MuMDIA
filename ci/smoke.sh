@@ -996,14 +996,15 @@ print(f"    ok: second pass applied; {n} quantified precursors, all empirical-li
       f"with second-pass chromatograms")
 PYEOF
 
-# 5r. `output.retain` (docs/01, "Output retention"): the same experiment at `viewer` and at
-#     `results`, and the single run at `results`. The fixture's second pass does not apply,
-#     so the first pass's tables are the evidence: `viewer` keeps them, `results` drops them
+# 5r. `output.retain` (docs/01, "Output retention"): the same experiment at `viewer`, at
+#     `evidence` and at `results`, and the single run at `results`. The fixture's second pass does not apply,
+#     so the first pass's tables are the evidence: `viewer` and `evidence` keep them (`evidence`
+#     without the peak tables), `results` drops them
 #     (most of them during the run). Every kept artifact must be byte-identical to the
 #     unpruned run's, the manifest must list what went, and the experiment report must still
 #     run on the pruned directory.
 echo "=== smoke: output.retain"
-for tier in viewer results; do
+for tier in viewer evidence results; do
     "$BIN" run-experiment --fasta test_data/fixture.fasta         --mzml "$work/fixture.mzML" --mzml "$work/fixture_b.mzML"         --run-names a --run-names b --retain "$tier"         --out-dir "$work/exp_$tier" --config "$work/exp_seq.json" > "$work/exp_$tier.log" 2>&1         || { tail -30 "$work/exp_$tier.log"; echo "run-experiment --retain $tier failed"; exit 1; }
     for f in scored_combined.parquet a/scored.parquet b/scored.parquet a/peptide_quant.parquet              b/protein_group_quant.parquet lfq_maxlfq.parquet peptides.tsv precursors.tsv proteins.tsv; do
         cmp -s "$work/exp/$f" "$work/exp_$tier/$f"             || { echo "--retain $tier changed $f"; exit 1; }
@@ -1028,7 +1029,7 @@ def kept(d, rels):
         assert os.path.exists(f"{d}/{r}"), f"{d}/{r} should have been kept"
 ev = ["chromatograms.parquet", "features.parquet", "psms_competed.parquet",
       "psms_extracted.parquet", "seed_psms.parquet", "run_windows.parquet"]
-for tier in ("viewer", "results"):
+for tier in ("viewer", "evidence", "results"):
     d = f"{w}/exp_{tier}"
     m = json.load(open(f"{d}/experiment_manifest.json"))
     r = m["retention"]
@@ -1040,6 +1041,13 @@ for tier in ("viewer", "results"):
              "a/seed_psms.parquet.masscal.json", "a/run_windows.parquet.report.json"])
     if tier == "viewer":
         kept(d, [f"{run}/{t}" for run in "ab" for t in ev] + ["a/spectra/spectra_ms2.parquet"])
+    elif tier == "evidence":
+        # `viewer` without the peak tables, which the manifest records under their own class
+        kept(d, [f"{run}/{t}" for run in "ab" for t in ev]
+             + ["a/spectra/isolation_windows.parquet", "a/spectra/spectra_ms2.parquet.report.json"])
+        gone(d, [f"{run}/spectra/spectra_ms{k}.parquet" for run in "ab" for k in (1, 2)])
+        peaks = {f["path"] for f in r["removed"] if f["class"] == "spectra"}
+        assert peaks == {f"{run}/spectra/spectra_ms{k}.parquet" for run in "ab" for k in (1, 2)}, peaks
     else:
         gone(d, [f"{run}/{t}" for run in "ab" for t in ev] + ["a/spectra/spectra_ms2.parquet"])
         assert {f"a/{t}" for t in ev} <= removed, removed

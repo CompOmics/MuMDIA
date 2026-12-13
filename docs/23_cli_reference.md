@@ -841,9 +841,9 @@ Options:
           [default: 0]
 
       --retain <RETAIN>
-          What the finished output directory keeps: `all` (everything), `viewer` (the results, the evidence tables and the converted spectra) or `results`; overrides `output.retain` (docs/01, "Output retention")
+          What the finished output directory keeps: `all` (everything), `viewer` (the results, the evidence tables and the converted spectra), `evidence` (`viewer` without the converted peak tables) or `results`; overrides `output.retain` (docs/01, "Output retention")
 
-          [possible values: all, viewer, results]
+          [possible values: all, viewer, evidence, results]
 ```
 
 Plus the 7 repeated flags removed above: see "Global flags".
@@ -890,9 +890,9 @@ Options:
           [default: 0]
 
       --retain <RETAIN>
-          What the finished output directory keeps: `all` (everything), `viewer` (the results, the evidence tables and the converted spectra) or `results`; overrides `output.retain` (docs/01, "Output retention")
+          What the finished output directory keeps: `all` (everything), `viewer` (the results, the evidence tables and the converted spectra), `evidence` (`viewer` without the converted peak tables) or `results`; overrides `output.retain` (docs/01, "Output retention")
 
-          [possible values: all, viewer, results]
+          [possible values: all, viewer, evidence, results]
 ```
 
 Plus the 7 repeated flags removed above: see "Global flags".

@@ -274,6 +274,18 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Added
+
+- A fourth retention tier, `evidence` (`output.retain`, `--retain` on `run` and
+  `run-experiment`, `scripts/prune_outputs.py --tier`): `viewer` without the converted peak
+  tables (`<run>/spectra/spectra_ms1.parquet` and `spectra_ms2.parquet`). A viewer still draws
+  chromatograms, scores and features from it; raw spectra, `localise --experiment-dir` and a
+  `quant` re-run of a scanning-quadrupole run need `mumdia convert` on the input first, which
+  writes them again. On an 18-run scanning-quadrupole experiment `viewer` kept
+  182.1 GB and `evidence` 7.4 GB (`all`: 1,079.8 GB; `results`: 1.3 GB). The default stays `all`,
+  and the kept files are byte-identical under every tier. A removed peak table is recorded in
+  the manifest's `retention` block with the new class `spectra`.
+
 ## [0.18.1] - 2026-12-07
 
 A SCIEX ZT Scan DIA run converted with ProteoWizard msconvert is now recognised and searched

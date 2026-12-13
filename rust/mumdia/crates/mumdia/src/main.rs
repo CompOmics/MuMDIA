@@ -693,8 +693,9 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         top_peaks_ms2: usize,
         /// What the finished output directory keeps: `all` (everything), `viewer` (the
-        /// results, the evidence tables and the converted spectra) or `results`; overrides
-        /// `output.retain` (docs/01, "Output retention").
+        /// results, the evidence tables and the converted spectra), `evidence` (`viewer`
+        /// without the converted peak tables) or `results`; overrides `output.retain`
+        /// (docs/01, "Output retention").
         #[arg(long, value_enum)]
         retain: Option<RetainArg>,
     },
@@ -742,8 +743,9 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         top_peaks_ms2: usize,
         /// What the finished output directory keeps: `all` (everything), `viewer` (the
-        /// results, the evidence tables and the converted spectra) or `results`; overrides
-        /// `output.retain` (docs/01, "Output retention").
+        /// results, the evidence tables and the converted spectra), `evidence` (`viewer`
+        /// without the converted peak tables) or `results`; overrides `output.retain`
+        /// (docs/01, "Output retention").
         #[arg(long, value_enum)]
         retain: Option<RetainArg>,
     },
@@ -1015,6 +1017,7 @@ struct DoctorReport {
 enum RetainArg {
     All,
     Viewer,
+    Evidence,
     Results,
 }
 
@@ -1023,6 +1026,7 @@ impl From<RetainArg> for mumdia_core::config::Retain {
         match r {
             RetainArg::All => Self::All,
             RetainArg::Viewer => Self::Viewer,
+            RetainArg::Evidence => Self::Evidence,
             RetainArg::Results => Self::Results,
         }
     }
