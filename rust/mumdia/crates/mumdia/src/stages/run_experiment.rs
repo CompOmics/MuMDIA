@@ -3613,14 +3613,16 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     // The resolved configuration itself, not only its hash: a hash identifies a
     // configuration but cannot replay one (docs/29 #15).
     // `output.retain`: what the tier removes, recorded in the manifest before anything goes.
-    let retention = crate::retain::plan(
+    // `evidence` thins each run's MS2 peak table in place first, and the manifest records it.
+    let layout = crate::retain::Layout {
+        experiment: true,
+        runs: names.iter().cloned().collect(),
+        second_pass: second.is_some(),
+    };
+    let mut retention = crate::retain::plan(
         std::path::Path::new(p.out_dir),
         cfg.output.retain,
-        &crate::retain::Layout {
-            experiment: true,
-            runs: names.iter().cloned().collect(),
-            second_pass: second.is_some(),
-        },
+        &layout,
         &crate::retain::hashes_by_rel(
             p.out_dir,
             prov.artifacts
@@ -3628,6 +3630,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 .map(|a| (a.path.as_str(), a.content_hash.as_str())),
         ),
     )?;
+    crate::retain::thin(std::path::Path::new(p.out_dir), &layout, &mut retention)?;
     let mut manifest = serde_json::json!({
         "mumdia_version": prov.mumdia_version,
         "git_sha": prov.git_sha,

@@ -694,8 +694,9 @@ enum Cmd {
         top_peaks_ms2: usize,
         /// What the finished output directory keeps: `all` (everything), `viewer` (the
         /// results, the evidence tables and the converted spectra), `evidence` (`viewer`
-        /// without the converted peak tables) or `results`; overrides `output.retain`
-        /// (docs/01, "Output retention").
+        /// without the MS1 peak table and with the MS2 peak table thinned to the apex scans
+        /// of the scored rows) or `results`; overrides `output.retain` (docs/01, "Output
+        /// retention").
         #[arg(long, value_enum)]
         retain: Option<RetainArg>,
     },
@@ -744,8 +745,9 @@ enum Cmd {
         top_peaks_ms2: usize,
         /// What the finished output directory keeps: `all` (everything), `viewer` (the
         /// results, the evidence tables and the converted spectra), `evidence` (`viewer`
-        /// without the converted peak tables) or `results`; overrides `output.retain`
-        /// (docs/01, "Output retention").
+        /// without the MS1 peak table and with the MS2 peak table thinned to the apex scans
+        /// of the scored rows) or `results`; overrides `output.retain` (docs/01, "Output
+        /// retention").
         #[arg(long, value_enum)]
         retain: Option<RetainArg>,
     },

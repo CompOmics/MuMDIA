@@ -121,8 +121,29 @@ pub struct Retention {
     /// The sizes of the removed files, summed.
     pub bytes_removed: u64,
     /// The bytes released: a file hard-linked elsewhere in the directory counts once, when
-    /// its last link is removed.
+    /// its last link is removed. Includes what thinning a table released.
     pub bytes_freed: u64,
+    /// The peak tables `evidence` thinned in place rather than removed. Absent under every
+    /// other tier, so their manifests keep their bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinned: Vec<ThinnedFile>,
+}
+
+/// A `spectra_ms2.parquet` the `evidence` tier thinned in place: every row kept, the peak
+/// lists kept only for the apex scans of the run's scored rows (`mumdia::retain::thin`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinnedFile {
+    /// Relative to the output directory, `/`-separated.
+    pub path: String,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    /// The rows of the table.
+    pub scans: u64,
+    /// The rows that kept their peak lists.
+    pub scans_kept: u64,
+    /// The content hash the manifest recorded for the full table, when it recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
 }
 
 /// One file a retention tier removed.
@@ -309,6 +330,37 @@ mod tests {
             back.protein_annotations_missing,
             m.protein_annotations_missing
         );
+    }
+
+    /// A retention block without a thinned table is the block it was before `thinned`
+    /// existed, so the manifests of `viewer` and `results` keep their bytes; with one, it
+    /// round-trips.
+    #[test]
+    fn thinned_is_written_only_when_a_table_was_thinned() {
+        let mut r = Retention {
+            tier: "viewer".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"tier":"viewer","second_pass":false,"removed":[],"bytes_removed":0,"bytes_freed":0}"#
+        );
+        r.thinned.push(ThinnedFile {
+            path: "a/spectra/spectra_ms2.parquet".into(),
+            bytes_before: 9,
+            bytes_after: 3,
+            scans: 4,
+            scans_kept: 2,
+            content_hash: None,
+        });
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(
+            json.ends_with(
+                r#""thinned":[{"path":"a/spectra/spectra_ms2.parquet","bytes_before":9,"bytes_after":3,"scans":4,"scans_kept":2}]}"#
+            ),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Retention>(&json).unwrap(), r);
     }
 
     #[test]

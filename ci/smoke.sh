@@ -999,7 +999,9 @@ PYEOF
 # 5r. `output.retain` (docs/01, "Output retention"): the same experiment at `viewer`, at
 #     `evidence` and at `results`, and the single run at `results`. The fixture's second pass does not apply,
 #     so the first pass's tables are the evidence: `viewer` and `evidence` keep them (`evidence`
-#     without the peak tables), `results` drops them
+#     without the MS1 peak table and with the MS2 peak table thinned to the apex scans of the
+#     run's scored rows, which `scripts/prune_outputs.py --tier evidence --apply` must
+#     reproduce on a copy of the unpruned experiment), `results` drops them
 #     (most of them during the run). Every kept artifact must be byte-identical to the
 #     unpruned run's, the manifest must list what went, and the experiment report must still
 #     run on the pruned directory.
@@ -1018,9 +1020,37 @@ done
 for f in psms_scored.parquet peptide_quant.parquet protein_group_quant.parquet peptides.tsv precursors.tsv; do
     cmp -s "$work/out/$f" "$work/out_retain/$f" || { echo "run --retain results changed $f"; exit 1; }
 done
+rm -rf "$work/exp_pruned"
+cp -r "$work/exp" "$work/exp_pruned"
+"$PY" scripts/prune_outputs.py "$work/exp_pruned" --tier evidence --apply > "$work/exp_pruned.log" 2>&1 \
+    || { tail -20 "$work/exp_pruned.log"; echo "prune_outputs.py --tier evidence --apply failed"; exit 1; }
 "$PY" - "$work" <<'PYEOF'
-import json, os, sys
+import json, os, struct, sys
+import pyarrow.parquet as pq
 w = sys.argv[1]
+def thinned_table(d, run):
+    """Check `<d>/<run>/spectra/spectra_ms2.parquet` against the unpruned run's table: the
+    marker, every row and scalar column, the peak lists of the scans at an `apex_rt` of the
+    run's scored table (bit for bit), and empty lists everywhere else. Returns the table and
+    the number of scans that kept their peaks."""
+    path = f"{d}/{run}/spectra/spectra_ms2.parquet"
+    meta = pq.read_metadata(path).metadata
+    assert meta.get(b"mumdia.thinned") == b"apex_scans", (path, sorted(meta))
+    assert b"mumdia.thinned" not in pq.read_metadata(f"{w}/exp/{run}/spectra/spectra_ms2.parquet").metadata
+    t, full = pq.read_table(path), pq.read_table(f"{w}/exp/{run}/spectra/spectra_ms2.parquet")
+    assert t.num_rows == full.num_rows and t.schema.equals(full.schema), path
+    bits = lambda x: struct.pack("<d", x)
+    apex = {bits(x) for x in
+            pq.read_table(f"{w}/exp/{run}/scored.parquet", columns=["apex_rt"]).column(0).to_pylist()}
+    keep = [bits(x) in apex for x in full["rt_seconds"].to_pylist()]
+    assert any(keep), f"{path}: no scan is an apex scan"
+    for name in full.column_names:
+        if name in ("mz", "intensity", "im"):
+            want = [x if k else [] for x, k in zip(full[name].to_pylist(), keep)]
+            assert t[name].to_pylist() == want, f"{path}: {name}"
+        else:
+            assert t[name].equals(full[name]), f"{path}: {name} changed"
+    return t, sum(keep)
 def gone(d, rels):
     for r in rels:
         assert not os.path.exists(f"{d}/{r}"), f"{d}/{r} should have been removed"
@@ -1042,16 +1072,41 @@ for tier in ("viewer", "evidence", "results"):
     if tier == "viewer":
         kept(d, [f"{run}/{t}" for run in "ab" for t in ev] + ["a/spectra/spectra_ms2.parquet"])
     elif tier == "evidence":
-        # `viewer` without the peak tables, which the manifest records under their own class
+        # `viewer` without the MS1 peak table, which the manifest records under its own class,
+        # and with the MS2 peak table thinned in place, which it records under `thinned`
         kept(d, [f"{run}/{t}" for run in "ab" for t in ev]
              + ["a/spectra/isolation_windows.parquet", "a/spectra/spectra_ms2.parquet.report.json"])
-        gone(d, [f"{run}/spectra/spectra_ms{k}.parquet" for run in "ab" for k in (1, 2)])
+        gone(d, [f"{run}/spectra/spectra_ms1.parquet" for run in "ab"])
         peaks = {f["path"] for f in r["removed"] if f["class"] == "spectra"}
-        assert peaks == {f"{run}/spectra/spectra_ms{k}.parquet" for run in "ab" for k in (1, 2)}, peaks
+        assert peaks == {f"{run}/spectra/spectra_ms1.parquet" for run in "ab"}, peaks
+        thinned = {f["path"]: f for f in r["thinned"]}
+        assert set(thinned) == {f"{run}/spectra/spectra_ms2.parquet" for run in "ab"}, thinned
+        assert not set(thinned) & removed
+        arts = {a["path"].replace(os.sep, "/"): a["content_hash"] for a in m["artifacts"].values()}
+        for run in "ab":
+            rel = f"{run}/spectra/spectra_ms2.parquet"
+            t, n_kept = thinned_table(d, run)
+            rec = thinned[rel]
+            assert (rec["scans"], rec["scans_kept"]) == (t.num_rows, n_kept), rec
+            assert rec["bytes_after"] == os.path.getsize(f"{d}/{rel}"), rec
+            assert rec["bytes_before"] == os.path.getsize(f"{w}/exp/{rel}"), rec
+            full_hash = [h for p_, h in arts.items() if p_.endswith(f"exp_evidence/{rel}")]
+            assert rec.get("content_hash") == (full_hash[0] if full_hash else None), (rel, rec)
+            stats = json.load(open(f"{d}/{rel}.report.json"))["stats"]
+            assert stats["thinned"] == "apex_scans" and stats["thinned_scans_kept"] == n_kept, stats
+            # The script on a copy of the unpruned experiment: a table of equal content.
+            p = f"{w}/exp_pruned"
+            gone(p, [f"{run}/spectra/spectra_ms1.parquet"])
+            assert thinned_table(p, run)[0].equals(t), f"{rel}: the script's table differs"
+            print(f"    ok: {rel}: {n_kept} of {t.num_rows} scans keep their peaks; "
+                  f"the engine's and the script's thinned tables are equal")
+        pruned = json.load(open(f"{w}/exp_pruned/pruned.json"))["prunes"][-1]
+        assert {f["path"] for f in pruned["thinned"]} == set(thinned), pruned["thinned"]
     else:
         gone(d, [f"{run}/{t}" for run in "ab" for t in ev] + ["a/spectra/spectra_ms2.parquet"])
         assert {f"a/{t}" for t in ev} <= removed, removed
         kept(d, ["a/spectra/spectra_ms2.parquet.report.json"])
+    assert tier == "evidence" or "thinned" not in r, r["thinned"]
     assert m["config_hash"] == json.load(open(f"{w}/exp/experiment_manifest.json"))["config_hash"]
     print(f"    ok: --retain {tier}: {len(removed)} files removed, {r['bytes_freed']} bytes freed")
 s = json.load(open(f"{w}/out_retain/manifest.json"))

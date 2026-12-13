@@ -242,15 +242,40 @@ supersedes, and the converted spectra. Four retention tiers name what to keep:
 | tier | keeps | who reads it |
 |---|---|---|
 | `results` | the manifest and configuration, `scored_combined.parquet`, each run's `scored.parquet`, `peptide_quant`, `protein_group_quant`, `fragment_quant`, `quant_fragments`, `localisation`, the `lfq_maxlfq*` matrices, `quant_normalisation`, `peptides.tsv`, `proteins.tsv`, `sites.tsv`, `second_pass/library/`, and every `.json` and `.tsv` file (`cal.json`, `*.masscal.json` and the `.report.json` / `.schema.json` / `.summary.json` of every table, removed tables included) | users, `mumdia report --experiment-dir` |
-| `evidence` | `results`, the evidence tables (`run_windows`, `chromatograms`, `features`, `psms_competed`, `psms_extracted` and its `.peaks.parquet`, `seed_psms`) and the two small tables of `<run>/spectra/` (`isolation_windows`, `ms2_to_ms1`) | a viewer's chromatograms, scores and features; a `quant` re-run that does not read the spectra |
-| `viewer` | `evidence` and the converted peak tables (`<run>/spectra/spectra_ms1.parquet` and `spectra_ms2.parquet`) | a viewer's raw spectra, `localise --experiment-dir`, a `quant` re-run of a scanning-quadrupole run (it reads the Q1 sweep from `spectra_ms2`), `mumdia mobilogram` (which also needs the `.d`) |
+| `evidence` | `results`, the evidence tables (`run_windows`, `chromatograms`, `features`, `psms_competed`, `psms_extracted` and its `.peaks.parquet`, `seed_psms`), the two small tables of `<run>/spectra/` (`isolation_windows`, `ms2_to_ms1`) and `spectra_ms2.parquet` thinned to the apex scans: every scan row, with peaks only where a scored row has its apex | a viewer's chromatograms, scores and features and the spectrum of each identification's apex scan (every other scan is drawn empty); a `quant` re-run, that of a scanning-quadrupole run included (it reads the Q1 sweep from scalar columns of `spectra_ms2`); `mumdia mobilogram` (which also needs the `.d`) |
+| `viewer` | `evidence` with the full converted peak tables (`<run>/spectra/spectra_ms1.parquet` and `spectra_ms2.parquet`) | a viewer's spectrum of any scan, `localise --experiment-dir`, a standalone search stage on the run's spectra |
 | `all` | everything (what the engine writes) | debugging, stage re-runs from intermediates |
 
 `evidence` exists because the peak tables are most of `viewer` and can be written again:
 `mumdia convert` on the input, with the run's conversion settings, writes them. On an 18-run scanning-quadrupole experiment
 (33 min runs, 557,260 MS2 spectra a run) `viewer` kept 182.1 GB, of which 174.7 GB were the
-peak tables, 6.1 GB the second pass's evidence and 1.3 GB the results (hard links counted once),
-so `evidence` kept 7.4 GB.
+peak tables, 6.1 GB the second pass's evidence and 1.3 GB the results (hard links counted once);
+`evidence` kept EVIDENCE_SIZE_TODO.
+
+`evidence` removes `spectra_ms1.parquet` and thins `spectra_ms2.parquet` in place
+(`mumdia::spectra::thin_ms2`). The thinned table has the same name, schema and schema version,
+and every row and every scalar column (`scan_index`, `id`, `rt_seconds`, the window columns,
+`q1_cycle` and `q1_step` when present) in the same order. Only the peak lists change (`mz`,
+`intensity`, and the per-peak `im` of a diaPASEF table): a scan keeps them when its `rt_seconds`
+is, bit for bit, the `apex_rt` of at least one row of the run's final scored table
+(`<run>/scored.parquet` in an experiment, `psms_scored.parquet` in a single run; every row
+counts, decoys and rejected rows included), and every other scan gets empty lists. A viewer
+therefore still draws the spectrum at the apex of each scored row and draws an empty spectrum
+anywhere else. The table is rewritten one batch of scans at a time into a temporary file beside
+it and renamed over it, so the run needs room for the thinned copy but never holds the table in
+memory. A run whose scored table is missing or has no `apex_rt` is not thinned: its MS2 table is
+removed with a warning.
+
+A thinned table would read as a run with almost no signal, so it is marked and refused. Its
+parquet footer carries the key `mumdia.thinned` with the value `apex_scans`, and its
+`.report.json` gains `thinned`, `thinned_scans`, `thinned_scans_kept`, `thinned_peaks_before`
+and `thinned_peaks_after` under `stats` while keeping the content hash of the full table. Every
+engine reader of the peak lists (the seed search, extract, the prescan and prescreen, the Q1
+calibration, `localise` and so `localise --experiment-dir`) stops at the marker with an error
+that names `output.retain = evidence` and says that `mumdia convert` on the input writes the
+full table again. Readers of the scalar columns are unaffected, which is why a `quant` re-run
+of a scanning-quadrupole run still works. A tool outside the engine that reads the table must
+check the footer key itself.
 
 Which evidence tables `viewer` and `evidence` keep depends on the manifest. When `experiment.second_pass` is
 not null, the second pass wrote each run's evidence again under `second_pass/<run>/`, every
@@ -267,10 +292,15 @@ The engine applies a tier itself with `output.retain = "all" | "viewer" | "evide
 run it writes the manifest with a `retention` block that lists every file the tier removes
 (relative path, class, size and the content hash the manifest recorded for it, plus
 `bytes_removed`, `bytes_freed` and whether the second pass applied), then removes them and the
-directories they leave empty (`mumdia::retain`). A failed run removes nothing. The key is never
+directories they leave empty (`mumdia::retain`). Under `evidence` the MS2 peak tables are
+thinned before the manifest is written, and the block lists them under `thinned` instead of
+`removed` (path, `bytes_before`, `bytes_after`, `scans`, `scans_kept` and the content hash the
+manifest recorded for the full table); `bytes_freed` includes what thinning released, and a
+table that cannot be thinned fails the run. A failed run removes nothing. The key is never
 part of the canonical configuration: it decides which files stay, not what any of them
 contains, so the configuration hash and the bytes of every kept artifact are the same under
-every tier, and only the manifest gains the `retention` block.
+every tier, and only the manifest gains the `retention` block. The one exception is the MS2
+peak table `evidence` thins, with its report.
 
 Below `all` the engine also removes, during the run, the files it would remove at the end
 and that nothing later in the run reads, which lowers the peak disk as well as the end state.
@@ -308,7 +338,13 @@ directory without its manifest (written last, so its absence means the run did n
 never removes a file the rules do not know (it lists them), counts hard links once
 (`psms_competed.parquet` is a hard link to `features.parquet`), and records every removed
 path, its size and the content hash the manifest gave it, with the SHA-256 of the manifest,
-in `<out_dir>/pruned.json`. `--converted-mzml` also deletes the mzML converted from each vendor
+in `<out_dir>/pruned.json`. `--tier evidence --apply` thins each run's `spectra_ms2.parquet` by
+the engine's rule and with the engine's marker, which gives a table of equal content (the
+bytes can differ), records it under `thinned` in `pruned.json` and leaves alone a table that
+already carries the marker. Thinning needs pyarrow; the other tiers need only the standard
+library. The dry run lists the tables it would thin at their current size and counts them in
+no tier's total, because the size after thinning is not known without reading them.
+`--converted-mzml` also deletes the mzML converted from each vendor
 input, which lives beside the input rather than in the output directory; it is removed only
 when the manifest records it as an input whose command line named a vendor file of the same
 stem, so an mzML the user supplied is never touched.

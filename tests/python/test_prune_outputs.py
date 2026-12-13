@@ -1,13 +1,15 @@
 """`scripts/prune_outputs.py`: the retention tiers on a synthetic output directory.
 
 Standard library only: the script reads JSON and walks the directory, so these tests need
-neither pyarrow nor the engine.
+neither pyarrow nor the engine. The one exception is thinning under ``evidence``, which
+rewrites a parquet table; its test is skipped without pyarrow.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -137,23 +139,111 @@ def test_second_pass_viewer_and_results(tmp_path):
     hashes = {e["path"]: e["content_hash"] for e in v["removed"]}
     assert hashes["first_pass/scored_combined.parquet"] == "fp"
 
-    # `evidence` is `viewer` without the peak tables; the isolation windows stay.
-    ev = prune.plan(out, "evidence", with_mzml=False)
-    re_ = removed(ev)
-    assert re_ - rv == {f"{r}/spectra/spectra_ms2.parquet" for r in ("r0", "r1")}
-    assert {e["class"] for e in ev["removed"] if e["path"] in re_ - rv} == {"spectra"}
-
     res = prune.plan(out, "results", with_mzml=False)
     rr = removed(res)
-    assert rv <= re_ <= rr
-    assert "r0/spectra/isolation_windows.parquet" in rr - re_
+    assert rv <= rr
+    assert "r0/spectra/isolation_windows.parquet" in rr
     for r in ("r0", "r1"):
         assert f"{r}/spectra/spectra_ms2.parquet" in rr
         assert f"second_pass/{r}/chromatograms.parquet" in rr
         assert f"second_pass/{r}/cal.json" not in rr
     assert "second_pass/library/lib_precursors.parquet" not in rr
+    # The MS2 peak tables `evidence` keeps thinned are in no tier total below `viewer`: their
+    # size after thinning is not known, so they are reported beside the totals.
     tb = res["tier_bytes"]
     assert tb["results"] < tb["evidence"] < tb["viewer"] < tb["all"]
+    assert res["evidence_spectra_ms2"] == {"tables": 2, "bytes_now": 20}
+    assert tb["viewer"] - tb["evidence"] == 20
+    assert res["thinned"] == [] and res["already_thinned"] == []
+
+
+def test_only_evidence_needs_pyarrow(tmp_path, monkeypatch):
+    def missing():
+        raise SystemExit("needs pyarrow")
+
+    monkeypatch.setattr(prune, "_pyarrow", missing)
+    out = make_experiment(tmp_path, second_pass=True)
+    for tier in ("all", "viewer", "results"):
+        prune.plan(out, tier, with_mzml=False)
+    with pytest.raises(SystemExit, match="needs pyarrow"):
+        prune.plan(out, "evidence", with_mzml=False)
+
+
+def test_evidence_thins_the_ms2_table_to_the_apex_scans(tmp_path):
+    """`evidence` keeps every MS2 row and scalar, empties the peak lists of the scans that
+    are no scored row's apex (retention times compared bit for bit), marks the table, removes
+    the MS1 table, and removes the MS2 table of a run whose scored table has no `apex_rt`."""
+    pa = pytest.importorskip("pyarrow", reason="thinning spectra_ms2.parquet needs pyarrow")
+    import pyarrow.parquet as pq
+
+    out = make_experiment(tmp_path, second_pass=True)
+    lists = pa.large_list(pa.float32())
+    rt = [1.0, 2.0, math.nextafter(2.0, 3.0), 4.0, 5.0]
+    full = pa.table({
+        "scan_index": pa.array([4, 3, 2, 1, 0], pa.uint32()),
+        "id": ["a", "b", "c", "d", "e"],
+        "rt_seconds": pa.array(rt, pa.float64()),
+        "mz": pa.array([[1.0], [2.0, 2.5], [3.0], [], [5.0, 5.5, 5.75]], lists),
+        "intensity": pa.array([[10.0], [20.0, 25.0], [30.0], [], [50.0, 55.0, 57.5]], lists),
+        "q1_step": pa.array([0, 1, 2, 0, 1], pa.uint32()),
+    })
+    for r in ("r0", "r1"):
+        pq.write_table(full, out / r / "spectra" / "spectra_ms2.parquet", row_group_size=2)
+        _write(out / r / "spectra" / "spectra_ms1.parquet")
+    ms2 = out / "r0" / "spectra" / "spectra_ms2.parquet"
+    report = ms2.with_name(ms2.name + ".report.json")
+    report.write_text(json.dumps({"content_hash": "full", "stats": {}}))
+    # r0: two rows at one apex, one at another, one at no scan, one null. r1: no apex_rt.
+    pq.write_table(pa.table({"apex_rt": pa.array([2.0, 2.0, 5.0, 9.0, None], pa.float64())}),
+                   out / "r0" / "scored.parquet")
+    pq.write_table(pa.table({"score": [1.0]}), out / "r1" / "scored.parquet")
+    manifest = json.loads((out / "experiment_manifest.json").read_text())
+    manifest["artifacts"]["ms2"] = {"path": "out/r0/spectra/spectra_ms2.parquet",
+                                    "content_hash": "full"}
+    (out / "experiment_manifest.json").write_text(json.dumps(manifest))
+
+    viewer = removed(prune.plan(out, "viewer", with_mzml=False))
+    p = prune.plan(out, "evidence", with_mzml=False)
+    assert [(e["path"], e["scored"], e["content_hash"]) for e in p["thinned"]] == [
+        ("r0/spectra/spectra_ms2.parquet", "r0/scored.parquet", "full")]
+    assert removed(p) - viewer == {"r0/spectra/spectra_ms1.parquet",
+                                   "r1/spectra/spectra_ms1.parquet",
+                                   "r1/spectra/spectra_ms2.parquet"}
+    before = ms2.stat().st_size
+    assert pq.read_table(ms2).equals(full), "a plan changes nothing"
+
+    prune.apply(out, p)
+    got = pq.read_table(ms2)
+    assert got.schema.equals(full.schema), got.schema
+    for name in ("scan_index", "id", "rt_seconds", "q1_step"):
+        assert got[name].equals(full[name]), name
+    assert got["mz"].to_pylist() == [[], [2.0, 2.5], [], [], [5.0, 5.5, 5.75]]
+    assert got["intensity"].to_pylist() == [[], [20.0, 25.0], [], [], [50.0, 55.0, 57.5]]
+    meta = pq.read_metadata(ms2)
+    assert meta.metadata[b"mumdia.thinned"] == b"apex_scans"
+    assert meta.num_row_groups == 3
+    assert not (out / "r0" / "spectra" / "spectra_ms1.parquet").exists()
+    assert not (out / "r1" / "spectra" / "spectra_ms2.parquet").exists()
+    assert (out / "r0" / "spectra" / "isolation_windows.parquet").exists()
+    assert not list(ms2.parent.glob("*.tmp-*"))
+    rep = json.loads(report.read_text())
+    assert rep["content_hash"] == "full"
+    assert rep["stats"] == {"thinned": "apex_scans", "thinned_scans": 5, "thinned_scans_kept": 2,
+                            "thinned_peaks_before": 7, "thinned_peaks_after": 5}
+    rec = json.loads((out / "pruned.json").read_text())["prunes"][0]
+    after = ms2.stat().st_size
+    assert rec["thinned"] == [{"path": "r0/spectra/spectra_ms2.parquet", "bytes_before": before,
+                               "bytes_after": after, "scans": 5, "scans_kept": 2,
+                               "content_hash": "full"}]
+    assert rec["bytes_freed"] == p["bytes_freed"] + max(before - after, 0)
+    assert "r0/spectra/spectra_ms2.parquet" not in {e["path"] for e in rec["removed"]}
+
+    # A table that carries the marker is left alone.
+    p2 = prune.plan(out, "evidence", with_mzml=False)
+    assert p2["thinned"] == [] and p2["removed"] == []
+    assert p2["already_thinned"] == ["r0/spectra/spectra_ms2.parquet"]
+    prune.apply(out, p2)
+    assert pq.read_table(ms2).equals(got) and ms2.stat().st_size == after
 
 
 def test_without_second_pass_viewer_keeps_first_pass_evidence(tmp_path):

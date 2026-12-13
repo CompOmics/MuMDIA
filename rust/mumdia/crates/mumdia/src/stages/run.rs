@@ -1043,11 +1043,13 @@ pub fn run(p: RunParams) -> Result<()> {
     crate::stages::rt_health::warn_summary(&man.rt_calibration_missing, 1, &native);
 
     // `output.retain`: what the tier removes, recorded in the manifest before anything goes,
-    // so the manifest names every file the directory had.
-    let retention = crate::retain::plan(
+    // so the manifest names every file the directory had. `evidence` thins the MS2 peak
+    // table in place first, so the manifest records that as well.
+    let layout = crate::retain::Layout::default();
+    let mut retention = crate::retain::plan(
         std::path::Path::new(p.out_dir),
         cfg.output.retain,
-        &crate::retain::Layout::default(),
+        &layout,
         &crate::retain::hashes_by_rel(
             p.out_dir,
             man.artifacts
@@ -1055,6 +1057,7 @@ pub fn run(p: RunParams) -> Result<()> {
                 .map(|a| (a.path.as_str(), a.content_hash.as_str())),
         ),
     )?;
+    crate::retain::thin(std::path::Path::new(p.out_dir), &layout, &mut retention)?;
     man.retention = retention.clone();
     let manifest_path = d("manifest.json");
     mumdia_io::json::write_json(&manifest_path, &man)?;

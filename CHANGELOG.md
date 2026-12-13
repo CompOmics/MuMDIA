@@ -277,14 +277,23 @@ than a number. Both are recorded in every run's `manifest.json`.
 ### Added
 
 - A fourth retention tier, `evidence` (`output.retain`, `--retain` on `run` and
-  `run-experiment`, `scripts/prune_outputs.py --tier`): `viewer` without the converted peak
-  tables (`<run>/spectra/spectra_ms1.parquet` and `spectra_ms2.parquet`). A viewer still draws
-  chromatograms, scores and features from it; raw spectra, `localise --experiment-dir` and a
-  `quant` re-run of a scanning-quadrupole run need `mumdia convert` on the input first, which
-  writes them again. On an 18-run scanning-quadrupole experiment `viewer` kept
-  182.1 GB and `evidence` 7.4 GB (`all`: 1,079.8 GB; `results`: 1.3 GB). The default stays `all`,
-  and the kept files are byte-identical under every tier. A removed peak table is recorded in
-  the manifest's `retention` block with the new class `spectra`.
+  `run-experiment`, `scripts/prune_outputs.py --tier`): `viewer` with the converted peak tables
+  reduced. `<run>/spectra/spectra_ms1.parquet` is removed, and `spectra_ms2.parquet` is thinned
+  in place: every scan row and scalar column stays, and the peak lists stay only for the scans
+  whose retention time is, bit for bit, the `apex_rt` of a row of the run's final scored table.
+  A viewer still draws chromatograms, scores and features, shows the spectrum of each
+  identification's apex scan, and shows an empty spectrum for every other scan. The thinned
+  table carries `mumdia.thinned = apex_scans` in its parquet footer, and the engine's readers
+  of the peaks refuse it: `localise --experiment-dir`, a standalone search stage, or any reader
+  of other scans needs `mumdia convert` on the input first, which writes the full tables
+  again. A `quant` re-run of a scanning-quadrupole run still works, because it reads scalar
+  columns only. On an 18-run scanning-quadrupole experiment `viewer` kept 182.1 GB and
+  `evidence` EVIDENCE_SIZE_TODO (`all`: 1,079.8 GB; `results`: 1.3 GB). The default stays
+  `all`, and the kept files are byte-identical under every tier, except the thinned table and
+  its report. The manifest's `retention` block lists a thinned table under `thinned` (sizes
+  before and after, scans and scans kept, the full table's content hash) and a removed peak
+  table under `removed` with the new class `spectra`. `prune_outputs.py --tier evidence
+  --apply` thins a finished directory the same way and needs pyarrow for it.
 
 ## [0.18.1] - 2026-12-07
 

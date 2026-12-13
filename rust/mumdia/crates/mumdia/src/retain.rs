@@ -8,10 +8,13 @@
 //!
 //! Every `.json` and `.tsv` file is a result: the reports, schemas and summaries of the
 //! removed tables stay, so the provenance of what was computed survives what was deleted.
+//!
+//! One file is rewritten rather than removed: under `evidence` each run's
+//! `spectra_ms2.parquet` is thinned in place to the apex scans of its scored rows ([`thin`]).
 
 use anyhow::{Context, Result};
 use mumdia_core::config::Retain;
-use mumdia_core::manifest::{RemovedFile, Retention};
+use mumdia_core::manifest::{RemovedFile, Retention, ThinnedFile};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
@@ -24,7 +27,7 @@ pub enum Class {
     /// Kept by `evidence`, `viewer` and `all`: the evidence tables.
     Viewer,
     /// Kept by `viewer` and `all`: the converted peak tables, which `convert` writes again
-    /// from the input.
+    /// from the input. Under `evidence` the MS2 table is thinned instead ([`thin`]).
     Spectra,
     /// Kept by `all` only: superseded or working tables nothing reads after the run.
     Intermediate,
@@ -376,7 +379,113 @@ pub fn plan(
         bytes_removed,
         bytes_freed: freed,
         removed: files,
+        thinned: Vec::new(),
     }))
+}
+
+/// The `apex_rt` values of the scored table `scored`, as bits. `None` when the table is
+/// missing or has no such column.
+fn apex_rt_bits(scored: &Path) -> Result<Option<BTreeSet<u64>>> {
+    if !scored.is_file() {
+        return Ok(None);
+    }
+    let t = mumdia_io::table::TableFile::open(&scored.to_string_lossy())?;
+    if !t.has_column("apex_rt") {
+        return Ok(None);
+    }
+    Ok(Some(
+        t.f64("apex_rt")?.into_iter().map(f64::to_bits).collect(),
+    ))
+}
+
+/// Under `evidence`, thin each run's `spectra_ms2.parquet` in place instead of removing it,
+/// and move it in `r` from `removed` to `thinned` ([`crate::spectra::thin_ms2`]). A scan
+/// keeps its peaks when its retention time is, bit for bit, the `apex_rt` of a row of the
+/// run's final scored table (`<run>/scored.parquet` in an experiment, `psms_scored.parquet`
+/// in a single run; every row, decoys and rejected rows included). A run without that table
+/// or column keeps the plan: its peak table is removed, with a warning. Called after
+/// [`plan`] and before the manifest is written, so the manifest records the result; a
+/// failure is the run's.
+pub fn thin(out_dir: &Path, layout: &Layout, r: &mut Option<Retention>) -> Result<()> {
+    let Some(r) = r.as_mut().filter(|r| r.tier == Retain::Evidence.as_str()) else {
+        return Ok(());
+    };
+    let scored_name = if layout.experiment {
+        "scored.parquet"
+    } else {
+        "psms_scored.parquet"
+    };
+    for f in std::mem::take(&mut r.removed) {
+        let path = out_dir.join(&f.path);
+        let run = f
+            .path
+            .strip_suffix("spectra/spectra_ms2.parquet")
+            .filter(|_| f.class == Class::Spectra.as_str() && path.is_file());
+        let Some(run) = run else {
+            r.removed.push(f);
+            continue;
+        };
+        let scored = out_dir.join(format!("{run}{scored_name}"));
+        let Some(apex) = apex_rt_bits(&scored)? else {
+            warn!(
+                table = %path.display(),
+                scored = %scored.display(),
+                "output.retain = evidence: no scored table with apex_rt, so the peak table is removed rather than thinned"
+            );
+            r.removed.push(f);
+            continue;
+        };
+        let path_s = path.to_string_lossy().into_owned();
+        let st = crate::spectra::thin_ms2(&path_s, &apex)?;
+        let bytes_after = std::fs::metadata(&path)
+            .with_context(|| format!("output.retain: sizing {path_s}"))?
+            .len();
+        // The table's report keeps the full table's hash and gains what was done to it.
+        let report = format!("{path_s}.report.json");
+        if Path::new(&report).is_file() {
+            let mut rep: mumdia_io::report::ArtifactReport = mumdia_io::json::read_json(&report)?;
+            for (k, v) in [
+                ("thinned", crate::spectra::THINNED_APEX_SCANS.into()),
+                ("thinned_scans", st.scans.into()),
+                ("thinned_scans_kept", st.scans_kept.into()),
+                ("thinned_peaks_before", st.peaks_before.into()),
+                ("thinned_peaks_after", st.peaks_after.into()),
+            ] {
+                rep.stats.insert(k.to_string(), v);
+            }
+            rep.write_for(&path_s)?;
+        }
+        if st.apex_unmatched > 0 {
+            warn!(
+                table = %path_s,
+                apex_unmatched = st.apex_unmatched,
+                "output.retain = evidence: some apex retention times are no scan's; those rows have no spectrum in the thinned table"
+            );
+        }
+        info!(
+            table = %path_s,
+            scans = st.scans,
+            scans_kept = st.scans_kept,
+            peaks_before = st.peaks_before,
+            peaks_after = st.peaks_after,
+            gb_before = format!("{:.2}", f.bytes as f64 / 1e9),
+            gb_after = format!("{:.2}", bytes_after as f64 / 1e9),
+            "output.retain = evidence: thinned the MS2 peak table to the apex scans"
+        );
+        // shortcut: assumes the plan counted the whole table as freed, which holds while
+        // the engine never hard-links a spectra table; revisit if one ever is.
+        r.bytes_removed -= f.bytes;
+        r.bytes_freed = r.bytes_freed.saturating_sub(bytes_after);
+        r.thinned.push(ThinnedFile {
+            path: f.path,
+            bytes_before: f.bytes,
+            bytes_after,
+            scans: st.scans,
+            scans_kept: st.scans_kept,
+            content_hash: f.content_hash,
+        });
+    }
+    Ok(())
 }
 
 /// Files removed during a run, before the end ([`remove_early`]): absolute path, record and
@@ -514,6 +623,7 @@ pub fn remove(out_dir: &Path, r: &Retention) -> Result<()> {
     info!(
         tier = %r.tier,
         files = r.removed.len(),
+        thinned = r.thinned.len(),
         gb_freed = format!("{:.2}", r.bytes_freed as f64 / 1e9),
         second_pass = r.second_pass,
         "output.retain: removed what the tier does not keep (recorded under `retention` in the manifest)"
@@ -657,6 +767,129 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `evidence` thins a run's MS2 peak table in place and records it under `thinned`; the
+    /// MS1 table is removed, and so is the MS2 table of a run whose scored table has no
+    /// `apex_rt`. The other tiers are left as planned.
+    #[test]
+    fn evidence_thins_the_ms2_peak_table_instead_of_removing_it() {
+        use mumdia_io::report::ArtifactReport;
+        use mumdia_io::table::{write_table, Col, TableFile};
+        let dir = std::env::temp_dir().join(format!("mumdia_retain_thin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |rel: &str| dir.join(rel).to_string_lossy().into_owned();
+        for run in ["a", "b"] {
+            std::fs::create_dir_all(dir.join(run).join("spectra")).unwrap();
+            write_table(
+                &at(&format!("{run}/spectra/spectra_ms2.parquet")),
+                vec![
+                    Col::U32("scan_index".into(), vec![0, 1, 2, 3]),
+                    Col::F64("rt_seconds".into(), vec![1.0, 2.0, 3.0, 4.0]),
+                    Col::LargeListF32("mz".into(), vec![vec![1.0; 3]; 4]),
+                    Col::LargeListF32("intensity".into(), vec![vec![2.0; 3]; 4]),
+                ],
+            )
+            .unwrap();
+            std::fs::write(at(&format!("{run}/spectra/spectra_ms1.parquet")), b"ms1").unwrap();
+            std::fs::write(
+                at(&format!("{run}/spectra/isolation_windows.parquet")),
+                b"w",
+            )
+            .unwrap();
+        }
+        let ms2 = at("a/spectra/spectra_ms2.parquet");
+        ArtifactReport {
+            logical_name: "spectra_ms2".into(),
+            schema_name: "spectra_ms2".into(),
+            schema_version: 1,
+            stage: "convert".into(),
+            rows: 4,
+            content_hash: "full".into(),
+            params: serde_json::json!({}),
+            stats: Default::default(),
+            model_identity: None,
+            elapsed_ms: 1,
+        }
+        .write_for(&ms2)
+        .unwrap();
+        // Run a: two rows at one apex and one at another. Run b: a scored table without apex_rt.
+        write_table(
+            &at("a/scored.parquet"),
+            vec![Col::F64("apex_rt".into(), vec![2.0, 2.0, 4.0])],
+        )
+        .unwrap();
+        write_table(
+            &at("b/scored.parquet"),
+            vec![Col::F64("score".into(), vec![1.0])],
+        )
+        .unwrap();
+        let l = Layout {
+            experiment: true,
+            runs: ["a".to_string(), "b".to_string()].into(),
+            second_pass: false,
+        };
+        let hashes = hashes_by_rel(&dir.to_string_lossy(), [(ms2.as_str(), "full")]);
+
+        for tier in [Retain::All, Retain::Viewer, Retain::Results] {
+            let planned = plan(&dir, tier, &l, &hashes).unwrap();
+            let mut r = planned.clone();
+            thin(&dir, &l, &mut r).unwrap();
+            assert_eq!(r, planned, "{tier:?} thins nothing");
+        }
+        let planned = plan(&dir, Retain::Evidence, &l, &hashes).unwrap().unwrap();
+        let bytes_before = std::fs::metadata(&ms2).unwrap().len();
+        let mut r = Some(planned.clone());
+        thin(&dir, &l, &mut r).unwrap();
+        let r = r.unwrap();
+        let bytes_after = std::fs::metadata(&ms2).unwrap().len();
+        assert_eq!(
+            r.thinned,
+            [ThinnedFile {
+                path: "a/spectra/spectra_ms2.parquet".into(),
+                bytes_before,
+                bytes_after,
+                scans: 4,
+                scans_kept: 2,
+                content_hash: Some("full".into()),
+            }]
+        );
+        let paths: Vec<&str> = r.removed.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "a/spectra/spectra_ms1.parquet",
+                "b/spectra/spectra_ms1.parquet",
+                "b/spectra/spectra_ms2.parquet"
+            ]
+        );
+        assert_eq!(r.bytes_removed, planned.bytes_removed - bytes_before);
+        assert_eq!(r.bytes_freed, planned.bytes_freed - bytes_after);
+
+        remove(&dir, &r).unwrap();
+        assert!(!Path::new(&at("a/spectra/spectra_ms1.parquet")).exists());
+        assert!(!Path::new(&at("b/spectra/spectra_ms2.parquet")).exists());
+        assert!(Path::new(&at("b/spectra/isolation_windows.parquet")).exists());
+        let t = TableFile::open(&ms2).unwrap();
+        assert_eq!(
+            t.metadata_value(crate::spectra::THINNED_KEY).as_deref(),
+            Some("apex_scans")
+        );
+        assert_eq!(
+            t.list_f32("mz").unwrap(),
+            [vec![], vec![1.0; 3], vec![], vec![1.0; 3]]
+        );
+        // The report keeps the full table's hash and says what the table is now.
+        let rep: ArtifactReport =
+            mumdia_io::json::read_json(&format!("{ms2}.report.json")).unwrap();
+        assert_eq!(rep.content_hash, "full");
+        assert_eq!(rep.stats["thinned"], "apex_scans");
+        assert_eq!(
+            ["scans", "scans_kept", "peaks_before", "peaks_after"]
+                .map(|k| rep.stats[&format!("thinned_{k}")].as_u64().unwrap()),
+            [4, 2, 12, 6]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn plan_and_remove() {
         let dir = std::env::temp_dir().join(format!("mumdia_retain_{}", std::process::id()));
@@ -713,7 +946,8 @@ mod tests {
         if cfg!(unix) {
             assert_eq!(v.bytes_freed, 7 + 11);
         }
-        // `evidence` is `viewer` without the peak tables: the isolation windows stay.
+        // `evidence` plans the peak tables for removal and keeps the isolation windows;
+        // [`thin`] then takes the MS2 table out of the plan when it can thin it.
         let e = plan(&dir, Retain::Evidence, &l, &hashes).unwrap().unwrap();
         let paths: Vec<&str> = e.removed.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(
