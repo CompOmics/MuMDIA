@@ -140,7 +140,7 @@ threads), so the wall times are not a pair; the CPU times are.
 | CPU time | 45.5 h | 396 h | x8.7 |
 | extract, summed over the 36 stage runs | 2.9 h | 52.6 h | x18 |
 | wall | 1 h 51 min (96 threads) | 10 h 36 min (128 threads) | |
-| largest process | 184 GB | 415 GB | x2.3 |
+| largest process | 188 GB | 425 GB | x2.3 |
 | output directory (`chromatograms.parquet` a run) | 503 GB (7.8 GB) | 1,006 GB (35.3 GB) | x2.0 |
 
 The Q1 calibration of the first run fits a half-width of 5.34 m/z against the 4.9 read, with an

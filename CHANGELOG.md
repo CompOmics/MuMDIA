@@ -302,7 +302,7 @@ than a number. Both are recorded in every run's `manifest.json`.
   library, one seed), against 0.18.1 reading the same files as 340 stepped windows: 36,630 ->
   40,868 precursors per run at `run_psm_q` 1% (+11.6%) and 5,928 -> 6,407 protein groups at an
   unchanged decoy share of 1.0%, for 8.7 times the CPU time (extract), a largest process of
-  415 GB against 184 GB and twice the output. No entrapment was run, so the gain is a count
+  425 GB against 188 GB and twice the output. No entrapment was run, so the gain is a count
   (docs/37, "The measured Q1 profile").
 
 ## [0.18.1] - 2026-12-07
