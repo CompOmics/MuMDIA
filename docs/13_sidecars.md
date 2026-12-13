@@ -20,17 +20,17 @@ strict gate, so a crashed MS2PIP, AlphaPeptDeep, DeepLC, IM2Deep, or DeepLC
 fine-tune aborts the whole run. The matrix in **Failure behavior** below is
 authoritative.
 
-The 16 scripts split into five groups. Eight are launched by the engine:
+The 17 scripts split into five groups. Eight are launched by the engine:
 **predictors** (`ms2pip_worker`, `peptdeep_worker`, `deeplc_worker`, `deeplc_finetune`,
 `im2deep_worker`) feed the run-independent library; **rescorers** (`mokapot_worker`,
 `nn_rescore_worker`, `entrapment_worker`) score the competed PSMs in Stage F (`mbr_worker`
-was removed in 0.15.0; MBR is now the native second pass of `run-experiment`). Eight are run by hand:
+was removed in 0.15.0; MBR is now the native second pass of `run-experiment`). Nine are run by hand:
 the **DIA-NN recipe** (`import_diann_lib`, `make_reverse_decoys`, `predict_decoys`,
-`remap_library`) is an offline,
+`remap_library`, `merge_libraries`) is an offline,
 one-time toolchain that builds MuMDIA's target+decoy library schema from a user-produced
 DIA-NN library, with `remap_library` mapping any
-library's peptides to the proteins of another FASTA (`merge_libraries`, which merged an
-empirical library with a predicted one, was removed in 0.15.0); the **library-scale recipes**
+library's peptides to the proteins of another FASTA and `merge_libraries` replacing predicted
+MS2 intensities with empirical MS2 spectra while reusing paired decoys; the **library-scale recipes**
 (`sort_fragments`, `mz_range_survivors`,
 `mh_shard_predict`) reshape very large tables (docs/32); the **post-run tool**
 (`prune_outputs`) reduces a finished output directory to a retention tier (docs/01, "Output
@@ -101,6 +101,7 @@ For the mapping from each conda environment to the config field that points at i
 | `scripts/make_reverse_decoys.py` | Recipe: reverse-sequence decoys with no-target-overlap invariant; their intensities are copied, so `predict_decoys.py` runs on its output before a search |
 | `scripts/predict_decoys.py` | Recipe (default since 2026-10-09): replace the reverse decoys' copied intensities with DIA-NN's prediction for their sequences |
 | `scripts/remap_library.py` | Recipe: map a library's peptides to the proteins of another FASTA (I/L-aware, cleavage-specific, Met excision and protein N-terminal groups as the digest), decoys following their targets; drops or keeps as `UNASSIGNED` what the FASTA lacks (#319) |
+| `scripts/merge_libraries.py` | Recipe: merge an empirical MS2 library (`--empirical-diann` `.parquet`/`.tsv` or imported MuMDIA tables) into any predicted MuMDIA library (imported or `predict-frag`), reusing paired decoys, discarding empirical RTs, writing `library_tier`, and emitting FDR/RT warnings |
 | `scripts/sort_fragments.py` | Recipe: rewrite a fragment table in `candidate_id` order (streaming bucket sort, in place); the writers above do this themselves since the range load, this is for tables written before |
 | `scripts/mz_range_survivors.py` | Recipe: candidate ids inside the run's isolation range, as a prescan-style survivors table (docs/32) |
 | `scripts/prune_outputs.py` | Post-run: reduce a finished output directory to the `results` or `viewer` retention tier (dry run by default, `--apply`, record in `pruned.json`; docs/01) |
@@ -329,19 +330,15 @@ desktop import call its `remap_files`)
   the output that is not the input's is removed. `--summary <json>` writes the counts. A
   0.85M-target library against a 31,470-protein FASTA takes about 30 s.
 
-**merge_libraries** (removed in 0.15.0)
-- `scripts/merge_libraries.py` merged an empirical library with a predicted one: every
-  predicted entry, with the empirical spectrum and retention time where the empirical library
-  had the entry, and the decoys of the merged targets predicted again. The desktop offered it
-  as the "Spectral library + predicted library" input. It was removed because the merged
-  library made the reported 1% optimistic, with no gain at a matched FDP:
-- Measured 2026-11-16 (single run `LFQ_Orbitrap_AIF_Ecoli_01`, the E. coli + human
-  entrapment library `ecoli-human-entrap_tryp_diann-2.7_revpred_mz390-1010` of the benchmark
-  collection, NN seeds 0-2, default configuration; empirical library: a DIA-NN search of the
-  replicates `Ecoli_02` and `Ecoli_03` with that library, its `report-lib.parquet`, 12,618
-  target precursors, every one also in the predicted library). Real precursors at
-  `precursor_q <= 0.01`, entrapment FDP there, real precursors at a measured FDP of 1%
-  (`(ratio * n_entrap + 1) / n_real`, ratio 0.5735), means over the seeds:
+**merge_libraries** (offline hybrid empirical + predicted MS2 recipe; previously removed in 0.15.0, restored as a predictor-agnostic MS2-replacement merger with explicit FDR and RT warnings)
+- `scripts/merge_libraries.py` merges an empirical library (`--empirical-diann <lib.parquet|lib.tsv>` imported via `import_diann_lib.py`, or already-imported `--empirical-precursors`/`--empirical-fragments`, reading targets only) into any predicted MuMDIA library (`--predicted-precursors`/`--predicted-fragments`, whether imported from DIA-NN/Prosit/Koina or built by `mumdia predict-frag` with AlphaPeptDeep/MS2PIP).
+- Keyed on `(peptidoform, charge)`:
+  - Shared entries passing canonical `b/y` charge-1/2 filtering (`--min-emp-fragments`, default 6; optional `--max-emp-fragments`, `--fragment-mz-min`/`--fragment-mz-max`), optional `--emp-report` + `--max-emp-q`, and optional `--min-pred-cosine` replace the predicted target's MS2 fragments (uniformly max-normalized) and receive `library_tier = 0`; shared entries failing admission stay predicted in `library_tier = 1`.
+  - **Retention time and 1/K0:** empirical RTs are discarded (shared entries keep the predicted `predicted_irt` placeholder and empirical-only entries receive the predicted median placeholder) because LC alignment across acquisitions cannot be guaranteed; search with `rt_im_train.library_irt = "auto"` (with DeepLC configured) or `"deeplc"`, not `"library"`. On 4D libraries with `predicted_im`, shared targets and paired decoys keep the predicted `predicted_im` symmetrically (and empirical-only entries receive null).
+  - **Decoy reuse (no full re-prediction):** predicted-only entries keep their existing fragments untouched (streamed by row group). Shared Tier-0 targets reuse their already-existing paired decoy from the predicted library (paired via `(peptidoform_id, charge)` for imported libraries or `(base_peptide_id, charge, mod_composition)` for FASTA-built libraries). Under `--decoy-fragments match` (default), Tier-0 decoys are trimmed to match their target's `(n_fragments, z1/z2)` counts by highest intensity and uniformly max-normalized.
+  - `--empirical-only` defaults to `drop`. Passing `--empirical-only keep` on a target+decoy library requires `--decoy-predictor diann|peptdeep|ms2pip` so only added empirical-only entries (and any pre-existing decoys whose I/L sequence collides with new targets) have reverse decoys predicted; `--fasta` runs `remap_library.py` after the merge.
+- **Warnings (`warn_if_hybrid_library`):** `merge_libraries.py` prints `FDR_WARNING` and `RT_WARNING` to stderr (and records them in `--summary`), and `run` / `run-experiment` inspect `library_tier` at startup (`run::warn_if_hybrid_library`) to emit a `tracing::warn!` noting the empirical/predicted target counts, the FDR optimism caveat below, and `library_irt = "library"` misuse.
+- **FDR caveat (measured 2026-11-16 on the prior unstratified merge):** single run `LFQ_Orbitrap_AIF_Ecoli_01` (E. coli + human entrapment library `ecoli-human-entrap_tryp_diann-2.7_revpred_mz390-1010`, NN seeds 0-2, default configuration; empirical library: a DIA-NN search of `Ecoli_02` and `Ecoli_03`, `report-lib.parquet`, 12,618 target precursors, all also in the predicted library). Real precursors at `precursor_q <= 0.01`, entrapment FDP there, and real precursors at a measured FDP of 1% (`(ratio * n_entrap + 1) / n_real`, ratio 0.5735), means over the seeds:
 
   | library | real at q 1% | FDP at q 1% | real at FDP 1% |
   |---|---|---|---|
@@ -351,16 +348,7 @@ desktop import call its `remap_files`)
   | predicted, `library_irt = library` | 12,073 | 0.84% | 12,273 |
   | merged, `library_irt = library` | 12,479 | 1.37% | 11,030 |
 
-  The merged library reports 5.2% more precursors at q 1%, but the reported 1% is not
-  calibrated: the measured FDP is 1.43%, and at a measured FDP of 1% it finds 0.8% fewer
-  real precursors than the predicted library alone. The excess is in the empirical entries:
-  the accepted entrapment precursors that the empirical library holds rose from 103 to 204
-  per seed, those it does not hold stayed at 104-129. An empirical library is the accepted
-  list of an earlier search, so it carries that search's false identifications (here 293 of
-  its 12,618 targets are entrapment peptides) with spectra and retention times observed for
-  them, while their decoys are predicted and were never selected; the target-decoy null then
-  underestimates the false entries among the empirical ones. The decoy trim does not change
-  this (1.47% without it), and keeping the library retention times makes it worse.
+  Even with DeepLC overwriting RTs (`library_irt = auto`), mixing empirical target MS2 spectra with predicted decoys reported 5.2% more precursors at nominal `q = 1%` at an uncalibrated `1.43%` measured FDP (`-0.8%` real precursors at matched `1.0%` FDP). An empirical library carries selection-biased false identifications from the prior search (`293` of `12,618` targets here were entrapment peptides) with real matrix spectra whose predicted decoys never passed that filter. Prefer stricter empirical cuts (`--max-emp-q 0.001`), orthogonal DDA/GPF-DIA libraries over sibling DIA, and entrapment checks whenever strict FDR matters.
 
 ## How it works
 

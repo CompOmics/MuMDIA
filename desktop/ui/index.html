@@ -500,6 +500,11 @@
           <span><b>DIA-NN library</b> — a spectral library DIA-NN wrote (.parquet or
             .speclib), converted into the two tables first.</span>
         </label>
+        <label class="check">
+          <input type="radio" name="libin" id="libin-merge" value="merge" />
+          <span><b>Spectral library + predicted library</b> — replace predicted MS2 spectra
+            with empirical MS2 observations into one pair of tables first.</span>
+        </label>
 
         <div id="libin-tables-pane">
           <div class="picker">
@@ -552,6 +557,80 @@
             conversion without it. No FASTA is needed, because the proteins come from the
             library unless a FASTA to re-map to is chosen. Use an empty output folder; the
             two tables are selected for the search when the conversion finishes.
+          </p>
+        </div>
+
+        <div id="libin-merge-pane" hidden>
+          <div class="banner warn" id="merge-fdr-warning">
+            <b>FDR &amp; RT note:</b> Mixing empirical MS2 observations with predicted
+            decoys can make reported target-decoy q-values optimistic (1.43% measured
+            entrapment FDP at nominal q = 1% and -0.8% at true 1% FDP on sibling-DIA E. coli
+            + human). Prefer strict empirical cuts (max q &lt;= 0.001) or orthogonal
+            DDA/GPF-DIA libraries, and validate on entrapment when strict FDR is required.
+            Empirical retention times are discarded, so search with DeepLC RT prediction
+            (the default).
+          </div>
+          <div class="row">
+            <label for="merge-emp-kind">Empirical source</label>
+            <select id="merge-emp-kind">
+              <option value="diann" selected>DIA-NN spectral library (.parquet or .tsv)</option>
+              <option value="tables">MuMDIA empirical tables</option>
+            </select>
+          </div>
+          <div id="merge-emp-diann-row">
+            <div class="picker">
+              <div class="picked" id="p-merge-emp-diann">No empirical DIA-NN library selected</div>
+              <button class="btn quiet" data-pick="merge_emp_diann">Empirical library…</button>
+            </div>
+          </div>
+          <div id="merge-emp-tables-rows" hidden>
+            <div class="picker">
+              <div class="picked" id="p-merge-ep">No empirical precursor table selected</div>
+              <button class="btn quiet" data-pick="merge_emp_p">Empirical precursors…</button>
+            </div>
+            <div class="picker">
+              <div class="picked" id="p-merge-ef">No empirical fragment table selected</div>
+              <button class="btn quiet" data-pick="merge_emp_f">Empirical fragments…</button>
+            </div>
+          </div>
+          <div class="picker">
+            <div class="picked" id="p-merge-pp">No predicted precursor table selected</div>
+            <button class="btn quiet" data-pick="merge_pred_p">Predicted precursors…</button>
+          </div>
+          <div class="picker">
+            <div class="picked" id="p-merge-pf">No predicted fragment table selected</div>
+            <button class="btn quiet" data-pick="merge_pred_f">Predicted fragments…</button>
+          </div>
+          <div class="picker">
+            <div class="picked" id="p-merge-out">No folder selected</div>
+            <button class="btn quiet" data-pick="merge_out">Output folder…</button>
+          </div>
+          <div class="picker">
+            <div class="picked" id="p-merge-emp-report">Optional: no DIA-NN report filter</div>
+            <button class="btn quiet" data-pick="merge_emp_report">Filter by DIA-NN report…</button>
+            <button class="btn quiet" id="merge-report-clear" hidden>Clear</button>
+          </div>
+          <div class="row" id="merge-max-q-row" hidden>
+            <label for="merge-max-q">Max empirical q-value</label>
+            <input id="merge-max-q" type="number" step="0.001" min="0.0001" max="1" value="0.001">
+          </div>
+          <div class="picker">
+            <div class="picked" id="p-merge-remap">No FASTA: the predicted library's own proteins are kept</div>
+            <button class="btn quiet" data-pick="merge_remap_fasta">Re-map to a FASTA…</button>
+            <button class="btn quiet" id="merge-remap-clear" hidden>Clear</button>
+          </div>
+          <div class="actions">
+            <button class="btn" id="merge-libraries">Merge the libraries</button>
+            <span class="hint inline" id="merge-note"></span>
+          </div>
+          <div id="merge-error" class="banner bad" hidden></div>
+          <p class="hint">
+            Replaces predicted MS2 intensities of shared precursors with empirical MS2 spectra
+            and reuses the predicted library's paired decoys (no DIA-NN installation
+            required; works with FASTA-built AlphaPeptDeep/MS2PIP or imported DIA-NN
+            libraries). Empirical RTs are discarded so DeepLC predicts RT uniformly. Use an
+            empty output folder; the merged tables are selected under "MuMDIA library
+            tables" when the merge finishes.
           </p>
         </div>
       </div>

@@ -717,14 +717,24 @@ The output folder is the user's, not the content-addressed library cache: the in
 file the user already has, and converting it again is a choice, not a cache miss. The DIA-NN
 threads field of the FASTA tab sets the threads, as for a build.
 
-### A spectral library + a predicted library (removed in 0.15.0)
+### A spectral library + a predicted library
 
-A third spectral-library input, "Spectral library + predicted library", merged two MuMDIA
-libraries into one pair of tables before the search. It was removed in 0.15.0, with
-`scripts/merge_libraries.py`: measured on
-the E. coli + human entrapment run (docs/13, "merge_libraries"), the merged library reported
-5.2% more precursors at q 1% at a measured FDP of 1.43%, and found 0.8% fewer than the
-predicted library alone at a measured FDP of 1%.
+A third spectral-library input, "Spectral library + predicted library", merges an empirical
+MS2 library into any predicted MuMDIA library before searching (`diann::merge`, the
+`diann_merge` command, `scripts/merge_libraries.py`, docs/13). Choose either a DIA-NN
+spectral library (`.parquet` or `.tsv`) or MuMDIA empirical tables, the predicted library's
+two tables (built from a FASTA or imported), and an empty output folder, optionally add a
+DIA-NN report to filter empirical identifications by q-value (`--max-emp-q`) or a FASTA to
+re-map proteins to, then "Merge the libraries". Shared precursors take the empirical MS2
+spectra while keeping the predicted library's existing paired decoys (no DIA-NN installation
+is required); empirical retention times are discarded because LC alignment cannot be
+guaranteed, so DeepLC predicts RT uniformly at search time. On success the merged tables
+are selected under "MuMDIA library tables", `mumdia-library-complete.json` records the
+inputs, and `merge_summary.json` records the counts and spectral cosine quantiles. Because
+empirical libraries can carry selection-biased false identifications from the prior search
+(1.43% measured entrapment FDP at nominal `q = 1%` on sibling-DIA *E. coli* + human,
+docs/13), both the UI and `run` / `run-experiment` warn and recommend strict empirical cuts
+or orthogonal DDA/GPF-DIA libraries when strict FDR is required.
 
 ### Which predictors the built-in path uses
 
