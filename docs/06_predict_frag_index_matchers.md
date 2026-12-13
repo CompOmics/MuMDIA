@@ -29,8 +29,8 @@ structures that make fragment matching cheap. It has three parts:
 
 The predictor traits (`predict.rs`) and the sidecar file contract (`sidecar.rs`)
 sit under predict-frag: they are the boundary between the native (zero external
-dependency) intensity/RT models and the optional Python predictors MS2PIP and
-DeepLC.
+dependency) intensity/RT models and the optional Python predictors MS2PIP,
+AlphaPeptDeep, DeepLC, and IM2Deep.
 
 ## Files
 
@@ -750,15 +750,18 @@ so the struct holds exactly these fields and unknown keys are rejected):
 
 | field | default | effect |
 |---|---|---|
-| `predictor` | `Native` (`FragPredictorKind`) | native heuristic vs `Ms2pip` sidecar for fragment intensities |
+| `predictor` | `Native` (`FragPredictorKind`) | `native` heuristic, `ms2pip`, or `peptdeep` (AlphaPeptDeep) for fragment intensities |
 | `rt_predictor` | `Native` (`RtPredictorKind`) | native additive model vs `Deeplc` sidecar for iRT |
+| `allow_native_predictors` | `false` | opt-in allowing a FASTA search to run with native heuristic predictors (`configs/examples/native.json`); skipped from `canonical_json` |
 | `charge2_from_precursor_charge` | `2` | precursor charge at/above which charge-2 fragments are added (was 3; lowered to keep the ~16% of charge-2 precursors' doubly-charged transitions) |
-| `charge_by_basic_residues` | `false` | composition cap: keep a fragment at charge z only if `z <= 1 + (#R+#H+#K in that fragment)` and `z <= precursor charge`. Supersedes `charge2_from_precursor_charge`. Benchmark-gated, it changes the scored transition set. Pairs with `peptidoforms.charge_by_basic_residues` (`config.rs:318`) |
+| `charge_by_basic_residues` | `false` | composition cap: keep a fragment at charge z only if `z <= 1 + (#R+#H+#K in that fragment)` and `z <= precursor charge`. Supersedes `charge2_from_precursor_charge`. Benchmark-gated, it changes the scored transition set. Pairs with `peptidoforms.charge_by_basic_residues` |
 | `top_n_fragments` | `6` | fragments kept per candidate after intensity ranking; the FASTA + sidecar configurations set 12, the count the DIA-NN library ships and the one the HCDch2 measurement used |
 | `fragment_mz_min` / `fragment_mz_max` | unset | fragment m/z limits (inclusive), applied after prediction and before the top-N selection; opt-in and benchmark-gated, see "Fragment m/z limits" |
 | `ms2pip_model` | `"HCDch2"` | MS2PIP model name passed as argv; `*ch2` models predict the doubly charged series too |
 | `ms2pip_python` | `None` | interpreter for the MS2PIP sidecar; required when `predictor=ms2pip`, else the stage errors |
+| `peptdeep_python` / `peptdeep_model` / `peptdeep_nce` / `peptdeep_instrument` | `None` / `"generic"` / `30` / `"Lumos"` | interpreter and AlphaPeptDeep settings when `predictor = peptdeep` (`peptdeep_worker.py`) |
 | `deeplc_python` | `None` | interpreter for the DeepLC sidecar; required when `rt_predictor=deeplc`, else the stage errors |
+| `defer_deeplc_to_multihead` | `true` | skip the standalone whole-library DeepLC pass during `predict-frag` when multi-head calibration will re-predict all iRTs downstream |
 | `im_predictor` | `None` (`ImPredictorKind`) | `none`: no 1/K0 and the version-1 table. `im2deep`: IM2Deep 1/K0 per (peptidoform, charge), requires an IM2Deep interpreter. `auto`: `im2deep` when the run's input carries 1/K0 (a diaPASEF `.d`) and an IM2Deep interpreter resolves, otherwise `none` with a log line (a standalone `predict-frag` has no run, so `none`). Library-input mode ignores it |
 | `im2deep_python` | `None` | interpreter for the IM2Deep sidecar (`auto` discovers one, `MUMDIA_PYTHON_IM2DEEP`) |
 | `sidecar_script_dir` | `"scripts"` | directory searched by `resolve_script` for the worker scripts |

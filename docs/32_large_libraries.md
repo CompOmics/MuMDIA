@@ -182,4 +182,4 @@ Extract's accumulator payload was 158 GB with 8 windows in flight on 203M candid
 | script | purpose |
 |---|---|
 | `scripts/mz_range_survivors.py` | candidate ids inside the run's isolation range, as a survivors table |
-| `scripts/mh_shard_predict.py` | deduplicated, sharded multi-head calibration: `uniq`, `predict`, `merge` |
+| `scripts/mh_shard_predict.py` | deduplicated, sharded multi-head calibration: `uniq`, `fit`, `predict`, `merge` |

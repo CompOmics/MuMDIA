@@ -1,5 +1,7 @@
 # 26. Graphical interface: design and plan
 
+> **Superseded historical design (2026-08-28):** The in-binary local web UI (`mumdia serve`) proposed here was never built. The shipped graphical interface is the Tauri desktop application documented in [`desktop/README.md`](../desktop/README.md).
+
 Plan for a graphical way to run MuMDIA. Written 2026-08-28 from a survey of eight
 comparable tools, a measured audit of what the engine can already support, and the
 group's actual deployment (analyses run on a shared compute node reached through a

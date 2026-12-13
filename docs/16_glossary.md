@@ -82,20 +82,15 @@ whenever an unmodified sibling scores higher. Competition is within label, so it
 never eliminates a target against its own decoy. See
 `docs/11_compete_rescore_fdr.md`.
 
-**decoy (reverse / scramble / shift)**. A deliberately false library entry used to
+**Decoy (reverse / scramble / shift)**. A deliberately false library entry used to
 estimate the false discovery rate. MuMDIA mints one paired decoy per target at
-digest time: `Reverse` reverses the interior residues keeping the C-terminal
-residue fixed, `Scramble` runs a seeded deterministic Fisher-Yates shuffle of the
-interior (`rust/mumdia/crates/mumdia/src/stages/digest.rs:99`). Native decoys are
+digest time: `Reverse` (default) reverses the interior residues keeping the C-terminal
+residue fixed, and `Scramble` runs a seeded deterministic Fisher-Yates shuffle of the
+interior (`rust/mumdia/crates/mumdia/src/stages/digest.rs`). Native decoys are
 collision-checked: a decoy that would collide with a target or an already-emitted
 decoy is re-scrambled with independent seeds while keeping the C terminus fixed,
-and dropped if no distinct sequence is found
-(`rust/mumdia/crates/mumdia/src/stages/digest.rs:137`). `DiannShift` (a
-terminal-residue fragment m/z shift) is threaded through config but realized
-nowhere and rejected by validation
-(`rust/mumdia/crates/mumdia/src/stages/digest.rs:126`,
-`rust/mumdia/crates/mumdia-core/src/config.rs:1021`). The default is `Reverse`
-(`rust/mumdia/crates/mumdia-core/src/config.rs:20`).
+and dropped if no distinct sequence is found. `DiannShift` (a terminal-residue
+fragment m/z shift) is retired in config and rejected by validation.
 
 **DeepLC fine-tune**. An optional per-run adaptation of the DeepLC retention-time
 model on the confident seed PSMs, run between `search-seed` and RT calibration; it
@@ -103,6 +98,12 @@ writes a new `_ft` precursor-library table with replaced `predicted_irt` and
 rebinds downstream stages to it; the input file is unchanged. It is opt-in
 (`rt_im_train.finetune_deeplc`) and nondeterministic (no fixed torch/numpy seed).
 See `iRT`.
+
+**diaPASEF / `1/K0`**. Bruker timsTOF data-independent acquisition with trapped ion
+mobility (`1/K0`, V·s/cm²). MuMDIA reads `.d` folders natively via `timsrust`
+(`convert/tdf.rs`), preserves per-peak `1/K0`, trains per-charge CCS lines and
+class offsets (`rt_im_train`), and gates extraction in `(m/z, RT, 1/K0)`. See
+`docs/35_diapasef.md`.
 
 **entrapment**. An optional decoy-independent FDR cross-check that spikes a foreign
 proteome into the search library and treats those spike-in PSMs as real negatives.
@@ -120,16 +121,16 @@ q-values. This is distinct from the seed search, whose only purpose is calibrati
 
 **gate (`gate_min_score`) and GateMode**. The extraction acceptance gate: a
 candidate is rejected when its observed-vs-predicted fragment agreement falls below
-`extract.gate_min_score` (default 0.6 with `gate_mode = window_mean` since 2026-10-08, previously 0.2 under `apex_pearson`; 0 disables,
-`rust/mumdia/crates/mumdia-core/src/config.rs:406`,
-`rust/mumdia/crates/mumdia-core/src/config.rs:522`). `GateMode` selects which
-agreement score is thresholded: `ApexPearson` (single-apex-scan intensity Pearson,
-the default), `PeakSpectral` (peak-integrated spectrum), `SpectralEntropy` (Li
-similarity on sqrt-transformed intensities), `Coelution` (temporal correlation), or
-`Combined` (spectral AND co-elution), at
-`rust/mumdia/crates/mumdia-core/src/config.rs:551`. Gating on the rescorer's single
-best discriminator regresses end-to-end, so a strong discriminator is the wrong
-criterion for a gate.
+`extract.gate_min_score` (default `0.6` with `gate_mode = window_mean` since
+2026-10-08; previously `0.2` under `apex_pearson`; `0` disables; `ExtractConfig` /
+`GateMode` in `config.rs`). `GateMode` selects which agreement score is
+thresholded: `WindowMean` (default; cosine/correlation on the spectrum summed over
+the apex window), `WindowEntropy` (spectral entropy on the window-summed spectrum),
+`ApexPearson` (single-apex-scan intensity Pearson), `PeakSpectral` (peak-integrated
+spectrum), `SpectralEntropy` (Li similarity on sqrt-transformed intensities),
+`Coelution` (temporal correlation), or `Combined` (spectral AND co-elution). Gating
+on the rescorer's single best discriminator regresses end-to-end, so a strong
+discriminator is the wrong criterion for a gate.
 
 **hyperscore**. The Sage-style score used by `search-seed`, defined as
 `ln(matched!) + ln(1 + summed matched intensity)`
@@ -170,11 +171,18 @@ stage). Provenance is recorded, not required: because every stage reads
 path-addressable inputs, no stage depends on the manifest to run
 (`rust/mumdia/crates/mumdia-core/src/manifest.rs:1`).
 
+**localise (`isomer_group_q`, `site_flr_decoy`)**. Opt-in PTM site localisation
+stage (`mumdia localise` or `localise.enabled = true`, `docs/36_ptm_localisation.md`).
+Evaluates placement hypotheses across positional isomers of a modified peptide using
+a decoy-residue null and site-determining fragment ions re-read from MS2 spectra,
+reporting `localisation.parquet` and `sites.tsv` with `isomer_group_q` and false
+localisation rates.
+
 **matcher (`fragindex`)**. The fragment-matcher backend shared by `search-seed` and
 `extract`. The default `Fragindex` is a log-space-binned CSR inverted index that is
 faster than the older `Bucketed` `Library::page_search` path with essentially
-unchanged identifications (`rust/mumdia/crates/mumdia-core/src/config.rs:34`,
-`rust/mumdia/crates/mumdia/src/matchers/fragindex.rs:1`). Both apply the same
+unchanged identifications (`MatchMode` in `config.rs`,
+`rust/mumdia/crates/mumdia/src/matchers/fragindex.rs`). Both apply the same
 f32-stored / f64-verify ppm predicate.
 
 **MBR (match-between-runs)**. A cross-run step that identifies in one run a precursor
@@ -184,31 +192,35 @@ library of the first pass (docs/12, "Second pass"). The earlier transfer of sub-
 PSMs (`mumdia mbr`, `mbr_worker.py`) was removed in 0.15.0.
 
 **mokapot**. An opt-in Python rescoring sidecar (`RescorerKind::Mokapot`) run over
-the PIN file, with the sklearn MLP as the worker default (logreg in the Docker
-image); the default `rescore.strict=true`
-makes failure fatal. Setting strict false explicitly enables native compatibility
-fallback
-(`rust/mumdia/crates/mumdia-core/src/config.rs:941`,
-`native_scores` in `rust/mumdia/crates/mumdia/src/stages/rescore.rs`). See `percolator_lite`.
+the PIN file, training logistic regression in `mokapot_worker.py` since 0.15.0; the
+default `rescore.strict=true` makes failure fatal (`RescoreConfig` in `config.rs`,
+`native_scores` in `rust/mumdia/crates/mumdia/src/stages/rescore.rs`). See
+`percolator_lite`.
 
 **nn_torch**. An opt-in PyTorch semi-supervised MLP rescoring sidecar
-(`RescorerKind::NnTorch`, `nn_rescore_worker.py`) over the same PIN contract as
-mokapot; a nonlinear Percolator/mokapot-style model with CV folds and iterative
-positive re-selection that beats the linear model on the E.coli benchmark and gains
-further when the extraction gate is opened
-(`rust/mumdia/crates/mumdia-core/src/config.rs:107`).
+(`RescorerKind::NnTorch`, `nn_rescore_worker.py`) over the same feature/PIN contract
+as mokapot; a nonlinear Percolator/mokapot-style model with CV folds and iterative
+positive re-selection (`RescoreConfig` in `config.rs`).
+
+**PatternFit (`quant.fragment_selection = pattern_fit`)**. MuMDIA's default
+quantification fragment model (`quant_pattern.rs`, since 2026-11-07). Fits a
+library-weighted rank-1 chromatogram (`p_f = I_pred^1.5`) across fragments and scans
+with an experiment-wide dispersion parameter `phi` and one-sided Huber weights so
+positive co-eluting interference is downweighted without biasing clean low measurements.
+Paired with `StableSet` RT-dependent normalisation (`recipe_<run>` in
+`precursors.tsv`, `quantity_normalised` in `peptide_quant_normalised.parquet`).
 
 **peptidoform**. A concrete modified peptide: a stripped sequence plus a specific
 placement of fixed and variable modifications and a charge state. `peptidoforms`
 expands stripped peptides into peptidoforms and emits each as a ProForma-lite
-string with UniMod names (`rust/mumdia/crates/mumdia/src/stages/peptidoforms.rs:1`).
+string with UniMod names (`rust/mumdia/crates/mumdia/src/stages/peptidoforms.rs`).
 One peptidoform at one charge is one library candidate (see `candidate_id`).
 
 **percolator_lite**. The native default rescorer (`RescorerKind::NativeTda`): a
 deterministic Percolator/mokapot-style linear model that standardizes features and,
 per CV fold, trains logistic regression on confident targets versus all decoys with
 iterative positive-set re-selection, then computes target-decoy q-values
-(`rust/mumdia/crates/mumdia/src/rescoring.rs:1`). It is always available and needs
+(`rust/mumdia/crates/mumdia/src/rescoring.rs`). It is always available and needs
 no external dependency.
 
 **pg_q_value**. See `q-value`.
@@ -218,7 +230,7 @@ peptidoform at a charge, characterized by its precursor m/z. It is the grouping 
 for `precursor_q` (peptidoform + charge,
 `rescore::run_hashed`) and the reporting unit of
 `peptides.tsv`, whose rows are precursors, not stripped sequences
-(`rust/mumdia/crates/mumdia/src/stages/report.rs:93`). Under the default
+(`rust/mumdia/crates/mumdia/src/stages/report.rs`). Under the default
 `compete.group_by = peptidoform_charge`, `precursor_q` counts precursors. Under the explicit
 `compete.group_by = base_peptide`, however, competition has already deleted the
 charge and modification siblings by stripped peptide before rescore, so the
@@ -229,15 +241,21 @@ surviving rows are precursor-shaped but effectively one per base peptide, and
 **prelim_score**. A cheap preliminary PSM score computed in `features` before
 rescoring, combining matched-fragment count scaled by fragment correlation, mean
 co-elution, log apex intensity, and an RT-error penalty
-(`rust/mumdia/crates/mumdia/src/stages/features.rs:901`). It orders candidates for
+(`rust/mumdia/crates/mumdia/src/stages/features.rs`). It orders candidates for
 `compete` (winner-take-all and margin-gated modes use it) and seeds the native
 rescorer's positive-set selection; it is not the reported score.
+
+**prescan / prescreen**. Two optional candidate-pruning stages prior to extraction.
+`prescan` (`docs/21_prescan.md`) uses sequence-tag anchoring to prune unsupported
+modified-peptide hypotheses; `prescreen` (`docs/34_prescreen.md`) uses calibrated
+fragment-rarity scoring (`balanced` preset or `tag_prefilter`) to shrink very large
+libraries label-blindly.
 
 **ProForma-lite**. The subset of the ProForma peptidoform notation MuMDIA parses
 and emits: an optional `[Mod]-` N-terminal group, residues each optionally followed
 by `[Mod]`, and an optional trailing `-[Mod]` C-terminal group, where a `[Mod]` is
 a UniMod name or a signed mass such as `[+15.9949]`
-(`rust/mumdia/crates/mumdia-core/src/mass.rs:138`). Peptidoform strings in the
+(`rust/mumdia/crates/mumdia-core/src/mass.rs`). Peptidoform strings in the
 library and PSM tables are ProForma-lite.
 
 **protein group**. The set of protein accessions a peptide maps to, used as the
@@ -251,15 +269,14 @@ with observed spectral evidence at a retention-time apex. `extract` emits one
 apex-level PSM per surviving candidate; downstream stages carry PSMs through
 features, competition, and rescoring. A PSM's `label` must be exactly `"target"` or
 `"decoy"`, because the target-decoy null depends on exact labeling
-(`rust/mumdia/crates/mumdia/src/fdr.rs:122`).
+(`rust/mumdia/crates/mumdia/src/fdr.rs`).
 
 **q-value**. The minimum false discovery rate threshold at which a given PSM (or
 peptide, or protein group) would be accepted, the trusted FDR estimate MuMDIA
 reports. The native estimator is the conservative no-pi0 target-decoy form
 `q = (n_decoys + 1) / max(1, n_targets)`, computed in score order with tied-score
 blocks collapsed to one q and monotonized so q is non-increasing with score
-(`rust/mumdia/crates/mumdia/src/fdr.rs:7`,
-`rust/mumdia/crates/mumdia/src/fdr.rs:38`). `rescore` writes several q columns for
+(`rust/mumdia/crates/mumdia/src/fdr.rs`). `rescore` writes several q columns for
 different grouping contexts (`rescore::run_hashed`):
 
 | Column | Grouped over | Use when |
@@ -273,7 +290,7 @@ different grouping contexts (`rescore::run_hashed`):
 
 The `run_psm_q` / `experiment_psm_q` split and the `QuantQColumn` caveats are
 documented at `per_source_q` in `rust/mumdia/crates/mumdia/src/stages/rescore.rs` and
-`rust/mumdia/crates/mumdia-core/src/config.rs:772`.
+`QuantQColumn` in `rust/mumdia/crates/mumdia-core/src/config.rs`.
 
 The three grouped columns (`precursor_q`, `peptide_q_value`, `pg_q_value`) are
 written only to each group's single winning row; every losing sibling keeps 1.0
@@ -284,28 +301,45 @@ the per-file unit there. Always name both the row unit and the q column when
 reporting a count; see `docs/15_data_dictionary.md` for the per-column grouping
 and `docs/17_troubleshooting.md` for the symptom.
 
+**retrace**. Second-pass targeted extraction on diaPASEF data (`stages/retrace.rs`,
+`docs/35_diapasef.md`) that revisits weak or missed peak groups with tightened
+calibrated coordinates and ion-mobility bounds.
+
 **schema id (`classifier_feature_schema_id`)**. A blake3 hash of the ordered active
 feature-column list, written to a companion `<features>.schema.json` so the
 rescorer input is reproducible and can never be applied under a mismatched feature
-set (`rust/mumdia/crates/mumdia/src/stages/features.rs:5`,
-`rust/mumdia/crates/mumdia/src/stages/features.rs:233`).
+set (`rust/mumdia/crates/mumdia/src/stages/features.rs`).
 
 **seed (search-seed)**. The native broad DIA-aware search whose purpose is
 calibration, not final identification: it scores candidates by hyperscore to
 provide confident PSMs for per-run mass recalibration and RT calibration
-(`rust/mumdia/crates/mumdia/src/stages/search_seed.rs:1`). The final identifications
+(`rust/mumdia/crates/mumdia/src/stages/search_seed.rs`). The final identifications
 come from `extract` + `features` + `rescore` (see `final ID`).
+
+**StableSet (`quant.normalisation = stable_set`)**. MuMDIA's default cross-run
+normalisation (`quant_norm.rs`, `quant_stable.rs`). Isolates the unchanged background
+mode across complete high-abundance precursors via Jacobi eigendecomposition and
+Gaussian mean-shift, then fits smoothed RT-binned log2 shift curves per run.
 
 **stripped sequence**. The bare amino-acid sequence of a peptide with all
 modifications and charge removed (the base peptide). It is the grouping key for
 peptide-level FDR (`peptide_q_value`) and is reported alongside the precursor in
-`peptides.tsv` (`rust/mumdia/crates/mumdia/src/stages/report.rs:95`). Peptidoforms
+`peptides.tsv` (`rust/mumdia/crates/mumdia/src/stages/report.rs`). Peptidoforms
 are expanded from stripped peptides (see `peptidoform`).
+
+**target-decoy FDR**. The community-standard false discovery rate control MuMDIA
+uses: score real (target) library entries against paired decoys and estimate the
+FDR at each score threshold from the decoy count. The engine reports native
+target-decoy q-values at PSM, peptide, and protein-group level as its trusted FDR
+estimate (`rust/mumdia/crates/mumdia/src/fdr.rs`). A decoy-free library makes
+these q-values invalid, so `Library::load_for_stage` fails loudly when it finds no decoys
+(`rust/mumdia/crates/mumdia/src/index.rs`). See `q-value`, `decoy`,
+`entrapment`.
 
 **top-peaks cap (`--top-peaks-ms2`)**. The conversion-time limit on how many of
 the most intense peaks of each MS2 spectrum are kept. It is destructive: the
 truncation is written into `spectra_ms2.parquet`
-(`rust/mumdia/crates/mumdia/src/stages/convert.rs:76-79`) and `extract` applies no
+(`rust/mumdia/crates/mumdia/src/stages/convert.rs`) and `extract` applies no
 cap of its own, so the flag sets the MS2 peak budget for extraction, features, and
 quantification, and peaks removed here can only be recovered by reconverting. It
 defaults to `0` (uncapped) at both conversion entry points and is
@@ -315,11 +349,12 @@ majority of another run's fragment evidence. Distinct from
 the seed's index-probing cost. See `docs/04_convert.md` for the canonical
 treatment.
 
-**target-decoy FDR**. The community-standard false discovery rate control MuMDIA
-uses: score real (target) library entries against paired decoys and estimate the
-FDR at each score threshold from the decoy count. The engine reports native
-target-decoy q-values at PSM, peptide, and protein-group level as its trusted FDR
-estimate (`rust/mumdia/crates/mumdia/src/fdr.rs:1`). A decoy-free library makes
-these q-values invalid, so `Library::load_for_stage` fails loudly when it finds no decoys
-(`rust/mumdia/crates/mumdia/src/index.rs:152`). See `q-value`, `decoy`,
-`entrapment`.
+**window_groups (`groups.window_groups`)**. Opt-in memory-bounded search mode
+(`docs/33_window_groups.md`) that partitions non-diaPASEF isolation windows into
+contiguous m/z bands and runs extraction through rescoring band by band against a
+global seed/calibration model.
+
+**ZT Scan DIA**. SCIEX scanning-quadrupole DIA (`docs/37_ztscan.md`). Auto-detected
+from Q1 target-only or ProteoWizard `msconvert` `offset_bins` (`<= 0.6 * isolation_half_width`,
+since v0.18.1) spectra by `mumdia::ztscan`; resolves the Q1 calibration, extraction,
+feature, and cycle-quantification keys cleanly for matching runs.

@@ -48,7 +48,7 @@ contracts); the citations below point there.
 | `rust/mumdia/crates/mumdia/src/main.rs` | CLI: one `clap` subcommand per stage (`Cmd` enum, `main.rs:20`); each arm loads config, hashes it, and calls the stage `run`. |
 | `rust/mumdia/crates/mumdia/src/stages/run.rs` | `run` orchestrator: preflight, library-source branch, per-run chain, manifest assembly (`run.rs:85`). |
 | `rust/mumdia/crates/mumdia/src/stages/mod.rs` | Re-exports every stage module. |
-| `rust/mumdia/crates/mumdia/src/stages/*.rs` | The stage implementations (`convert`, `digest`, `peptidoforms`, `predict_frag`, `prescan`, `search_seed`, `rt_im_train`, `extract`, `features`, `compete`, `rescore`, `quant`, `report`, `audit`). |
+| `rust/mumdia/crates/mumdia/src/stages/*.rs` | Stage implementations and helpers (`audit`, `chain`, `compete`, `convert`, `digest`, `extract`, `features`, `library_build`, `mobilogram`, `ms1cal`, `peptidoforms`, `pool`, `predict_frag`, `prescan`, `q1*`, `quant`, `quant_norm`, `quant_pattern`, `quant_stable`, `report`, `rescore`, `retrace`, `rt_bootstrap`, `rt_health`, `rt_im_train`, `run`, `run_experiment`, `run_groups`, `search_seed`, `second_pass`, `seed_pool`, `shadow`, `sub_library`; localisation lives in `localise/`). |
 | `rust/mumdia/crates/mumdia/src/stages/run_experiment.rs` | `run-experiment` orchestrator: N per-run chains, one combined rescore, optional MBR, per-run quant, cross-run LFQ, `experiment_manifest.json` (`run_experiment.rs:267`). |
 | `rust/mumdia/crates/mumdia/src/lib.rs` | Crate lib root (bin+lib split, `lib.rs:5-16`): re-exports the pipeline modules so integration tests can drive stages directly. Public modules: `stages`, `matchers` (fragment matchers, doc 06), `index` (`Library` + inverted index, doc 06), `predict` (predictor traits + native fallbacks, doc 06), `rescoring` (`percolator_lite` + native NN, doc 11), `calibrate` (LOESS/linear/percentile, doc 08), `peaks` (peak enumeration, doc 09), `spectra` (in-memory spectrum model + loaders), `sidecar` (Python worker dispatch, doc 13), `stats` (pearson/cosine/spectral_angle kernel), `fdr` (target-decoy + entrapment q, doc 11). |
 | `rust/mumdia/crates/mumdia-core/src/schema.rs` | Frozen `(logical name, schema version)` for every artifact (`artifact` module, `schema.rs:6`). |
@@ -99,7 +99,7 @@ diagnostic/optional Parquets, and several Python-written outputs do not have one
 See docs/03 and docs/12 rather than assuming a report always exists.
 
 External inputs:
-- `--mzml <file>` (mzML; `.raw`/`.d` must be converted upstream by msconvert).
+- `--mzml <file>` (mzML; Bruker diaPASEF `.d` is read natively via `convert/tdf.rs`, Thermo `.raw` is auto-converted via ThermoRawFileParser or optional native reader, and other vendor formats go through `msconvert` via `raw::ensure_mzml`).
 - FASTA mode: `--fasta <file>` (digested into the library).
 - Library-input mode: `--lib-precursors <parquet>` + `--lib-fragments <parquet>`
   (a prebuilt library, for example an imported DIA-NN speclib).
@@ -190,23 +190,26 @@ every feature column carried through unchanged (`compete.rs:128`), for surviving
 rows only. Sidecar `psms_competed.parquet.schema.json` carries the schema
 forward for rescore.
 
-`psms_scored.parquet` (schema version 3): `candidate_id` u32,
+`psms_scored.parquet` (schema version 4): `candidate_id` u32,
 `peptidoform` str, `charge` i32, `label` str, `protein` str, `base_peptide_id`
-u32, carried `apex_rt`/`elution_lo`/`elution_hi`, `score` f64, `q_value` f64,
+u32, carried `apex_rt`/`elution_lo`/`elution_hi`, `selected_peak_rank` u32, `score` f64, `q_value` f64,
 `peptide_q_value` f64, `protein_group` str,
 `pg_q_value` f64, `global_q_value` f64, `prelim_score` f64, `source` u32,
 `run_psm_q` f64, `experiment_psm_q` f64, `precursor_q` f64. The q-value columns
 are independent per level, not a rollup (see Gotchas).
 
-`peptide_quant.parquet` (schema version 2): `candidate_id`, `base_peptide_id`,
+`peptide_quant.parquet` (schema version 2, or 3 with `first_pass_id`, or 4 with Q1 diagnostics): `candidate_id`, `base_peptide_id`,
 `peptidoform`, `charge`, `protein_group`, nullable `quantity`, `quant_status`,
 `n_fragments_used`, and nullable applied integration apex/bounds.
+`peptide_quant_normalised.parquet` (v1/v2, written by `quant-normalise` under the default
+`quant.normalisation = "stable_set"`) adds calibrated `quantity_normalised`, with
+per-run RT shift curves in `quant_normalisation.parquet`.
 `protein_group_quant.parquet` (schema version 2): `protein_group`, nullable
 `quantity`, `quant_status`, and `n_peptides` (unique positive base peptides).
-Optional `fragment_quant.parquet` and
-`peak_bounds` (`quant.rs:278`) diagnostics. `quant-lfq` emits a
-protein-by-run matrix (`quant.rs:479`): `protein_group`, `run` i32, `quantity`,
-`n_features` i32.
+Optional `fragment_quant.parquet` (v1 / v5 / v6), `peak_bounds` diagnostics, and
+`localisation.parquet` (v2; plus experiment-level `localisation_experiment.parquet`
+and `sites.tsv` when `localise` runs). `quant-lfq` emits `lfq_maxlfq.parquet`:
+`protein_group`, `run` i32, `quantity`, `n_features` i32.
 
 `candidate_audit.parquet` (`audit.rs:180`, written when
 `extract.emit_candidate_audit` or via `mumdia audit`): `run_id` str,
@@ -328,12 +331,13 @@ Which subcommands read `--config` (verified against `main.rs`):
 
 | Takes `--config` | No `--config` |
 |---|---|
-| `convert`, `digest`, `peptidoforms`, `predict-frag`, `search-seed`, `rt-im-train`, `extract`, `features`, `compete`, `rescore`, `quant`, `run`, `run-experiment`, `doctor` (optional), `report` (optional) | `quant-lfq`, `inspect`, `audit` |
+| `convert`, `digest`, `peptidoforms`, `predict-frag`, `build-library`, `prescan`, `prescreen`, `sub-library`, `search-seed`, `rt-im-train`, `extract`, `retrace`, `features`, `compete`, `rescore`, `pool`, `localise`, `quant`, `quant-normalise`, `run`, `run-experiment`, `doctor` (optional), `report` (optional), `mobilogram` | `quant-lfq`, `inspect`, `audit`, `peak-census`, `cache` |
 
-`quant-lfq` takes typed string flags instead; `inspect` and `audit` load no
-config. The table below covers the main stage commands. The complete subcommand
-set, with every flag, is `docs/23_cli_reference.md`, which is generated from the
-binary.
+`quant-lfq` takes typed string flags instead; `inspect`, `audit`, `peak-census`, and
+`cache` load no config. The table below covers the core pipeline commands (plus
+`prescan`, `prescreen`, `sub-library`, `retrace`, `localise`, `mobilogram`, `pool`,
+`quant-normalise`, `peak-census`, `cache`). The complete subcommand set, with every flag,
+is `docs/23_cli_reference.md`, which is generated from the binary.
 
 | `mumdia <cmd>` | Inputs (flags) | Outputs (flags / artifacts) |
 |---|---|---|
@@ -351,7 +355,7 @@ binary.
 | `quant` (`main.rs:165`) | `--psms-scored`, `--chromatograms`, `--config` | `--out-peptide`, `--out-protein`, `--out-fragment` (opt), `--out-peak-bounds` (opt) |
 | `quant-lfq` (`main.rs:184`) | `--inputs` (1+ per-run tables), `--method` (`maxlfq` default / `directlfq`), `--normalize` (`median_ratio` default / `median` / `none`) | `--out` = protein-by-run matrix; no `--config` |
 | `run` (`main.rs:199`) | `--mzml`, `--out-dir`; `--fasta` xor (`--lib-precursors` + `--lib-fragments`); `--config`, `--profile`, `--max-spectra`, `--top-peaks-ms2` | the full chain + `manifest.json` |
-| `run-experiment` (`main.rs:238`) | `--mzml` once per run (>=2), `--run-names` (opt, default the input file names, `experiment.run_naming`; docs/12 "Run names"), `--condition` once per run and `--sample-sheet` (opt; docs/12 "Normalisation scope"), `--out-dir`; `--fasta` xor (`--lib-precursors` + `--lib-fragments`); `--config`, `--profile`, `--max-spectra`, `--top-peaks-ms2` | per-run chains under `<out-dir>/<run>/`, one `scored_combined.parquet`, optional MBR tables, per-run `scored`/quant splits, `lfq_maxlfq.parquet`, `lfq_size_factors.tsv`, `experiment_manifest.json`, the experiment-wide `peptides.tsv`, `precursors.tsv` and `proteins.tsv` |
+| `run-experiment` (`main.rs`) | `--mzml` once per run (>=2), `--run-names` (opt, default the input file names, `experiment.run_naming`; docs/12 "Run names"), `--condition` once per run and `--sample-sheet` (opt; docs/12 "Normalisation scope"), `--out-dir`; `--fasta` xor (`--lib-precursors` + `--lib-fragments`); `--config`, `--profile`, `--max-spectra`, `--top-peaks-ms2` | per-run chains under `<out-dir>/<run>/`, `scored_combined.parquet`, `second_pass/` (default MBR), per-run `scored`/quant splits, `peptide_quant_normalised.parquet` + `quant_normalisation.parquet`, `lfq_maxlfq.parquet`, `lfq_size_factors.tsv`, `experiment_manifest.json`, experiment-wide `peptides.tsv`, `precursors.tsv`, `proteins.tsv`, and optional `sites.tsv` |
 | `inspect` (`main.rs:261`) | positional `artifact` (any parquet) | schema + head + row count to stdout; no `--config` |
 | `audit` (`main.rs:265`) | `--lib-precursors`, `--psms-extracted`, `--competed`, `--psms-scored`, `--q` (0.01), `--run-id` (`run`), `--entrapment-substr` (`""`) | `--out` = `candidate_audit.parquet`; no `--config` |
 | `report` (`main.rs:292`) | `--psms-scored`, `--peptide-quant` (opt), `--protein-quant` (opt), `--q` (0.01), `--config` (opt) | `peptides.tsv` + `precursors.tsv` + `proteins.tsv` in `--out-dir` |
@@ -568,11 +572,12 @@ recording each output in the manifest with `record_artifact` (`run.rs:85-509`):
 
 ### The manifest
 
-`Manifest` (`manifest.rs:22`) has five fields: `mumdia_version` (the crate
-version, `env!("CARGO_PKG_VERSION")`, stamped by `Manifest::new`), `config_json`
-(the fully-resolved canonical config), `config_hash` (its blake3 hash),
-`model_identities` (a `BTreeMap<String, String>`), and `artifacts` (a
-`BTreeMap<String, ArtifactRecord>`). `Manifest::new` (`manifest.rs:34`) seeds it
+`Manifest` (`manifest.rs:53`) has 13 fields: `mumdia_version`, `git_sha`, `commit_date`,
+`cli_args`, `config_json` (the fully-resolved canonical config), `config_hash` (its
+blake3 hash), `inputs` (path, size, hash of each input file), `model_identities` (a
+`BTreeMap<String, String>`), `artifacts` (a `BTreeMap<String, ArtifactRecord>`),
+`retention` (output tier policy), `rt_calibration_missing`, `protein_annotations_missing`,
+and `tdf_min_points_auto`. Selected primary
 with the canonical config JSON and hash (`run.rs:89,93`). Selected primary
 Parquet outputs are recorded by `record_artifact` (`mumdia-io`), which builds an
 `ArtifactRecord`
@@ -617,7 +622,7 @@ command and acceptance gates are in docs/20.
 | `stages::run::run` | `run.rs:85` | The orchestrator: library branch, per-run chain, manifest write. |
 | `Manifest` / `ArtifactRecord` | `manifest.rs:22` / `manifest.rs:10` | Provenance record for a chained run. |
 | `artifact` module | `schema.rs:6` | Frozen `(logical name, schema version)` constants. |
-| `Config::apply_profile` | `config.rs:1107` | Applies the `dia` preset (Extended features, apex window 5, RT prior 120 s). |
+| `Config::apply_profile` | `config.rs` | Applies the `dia` preset (Extended features, `apex_count_window = 0` `"auto"`, RT prior 120 s). |
 | `Config::canonical_json` | `config.rs:1116` | Canonical JSON for hashing into the manifest. |
 | `NormalizeMethod::from_token` | `config.rs:754` | Parses `--normalize` for `quant-lfq` (`median_ratio`/`median`/`none`). |
 | `Manifest::record` | `manifest.rs:44` | Inserts an `ArtifactRecord` keyed by `logical_name` (overwrites, sorted map). |
@@ -638,7 +643,7 @@ config (`main.rs:607`) before `run`. The fields this overview area touches:
 | `digest.decoy.strategy` | `reverse` | Decoy scheme; `diann_shift` and `none` are rejected/no-op. |
 | `peptidoforms.charge_min` / `charge_max` | `2` / `3` | Precursor charge range enumerated in FASTA mode. |
 | `predict_frag.rt_predictor` | `native` | `native` or `deeplc` iRT source (recorded in manifest). |
-| `predict_frag.predictor` | `native` | `native` or `ms2pip` fragment intensities. |
+| `predict_frag.predictor` | `native` | `native`, `ms2pip`, or `peptdeep` fragment intensities. |
 | `predict_frag.deeplc_python` | `None` | Interpreter for DeepLC; required if `finetune_deeplc`; probed by `doctor`. |
 | `predict_frag.ms2pip_python` | `None` | Interpreter for MS2PIP; probed by `doctor` (`main.rs:332`). |
 | `predict_frag.sidecar_script_dir` | `"scripts"` | Where sidecar workers are resolved from. |
@@ -703,8 +708,10 @@ reads for its second pass and which is not part of the single-run chain.
   corrupts a linear rescorer; a nonlinear rescorer absorbs it. The gate optimum
   therefore inverts by rescorer.
 - The selected apex is the strongest peak only ~48-52% of the time (docs/18 A6);
-  the `<psms>.peaks.parquet` top-K sidecar exists to expose alternative peaks but
-  is not yet promoted through features/rescore.
+  `extract.promote_top_peaks > 1` promotes top-K alternative peaks through
+  features, compete, and rescore (`peak_rank` / `selected_peak_rank`), while
+  `retain_top_peaks > 1` still writes an unscored `<psms>.peaks.parquet` sidecar
+  when needed (default 1 keeps legacy behaviour byte-identical).
 
 ## How to extend / modify
 
@@ -715,7 +722,7 @@ reads for its second pass and which is not part of the single-run chain.
   `record_artifact` call. Keep the stage runnable standalone.
 - To add an artifact column: add the `Col::` in the writing stage, update the
   reading stage's typed getter, and bump the schema version in `schema.rs` if the
-  change is not backward-compatible (`PSMS_SCORED` is already at version 3).
+  change is not backward-compatible (`PSMS_SCORED` is already at version 4).
 - To add a tuning profile: extend the `match` in `Config::apply_profile`
   (`config.rs:1107`); it should only set existing typed config fields, never add
   plumbing.

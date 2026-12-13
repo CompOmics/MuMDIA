@@ -286,7 +286,7 @@ STY, Acetyl K, Deamidated NQ and Oxidation M, 3 NN seeds): the prescreen before 
 
 ## 6. Use
 
-Inside a run there are two independent switches:
+Inside a run there are three independent switches:
 
 - `prescreen.enabled`: the fragment-rarity score of sections 1-2, after `rt-im-train`, inside
   each candidate's calibrated (predicted) RT window, on the library extract will read; extract

@@ -39,8 +39,16 @@ because a reference nobody regenerates is worse than none: it reads as current.
 
 ```bash
 python ci/gen_cli_reference.py            # docs/23, from the binary's --help
-python ci/gen_config_reference.py         # docs/24, from config.rs
+python ci/gen_config_reference.py         # docs/24 and configs/config-schema.json, from config.rs
 python ci/gen_third_party_licenses.py     # THIRD_PARTY_LICENSES.md, from Cargo.lock
+python ci/gen_sbom.py                     # sbom.cdx.json, CycloneDX SBOM from Cargo.lock
+```
+
+For desktop UI changes:
+
+```bash
+python ci/check_desktop_ui.py
+node ci/test_desktop_ui.mjs
 ```
 
 `docs/24` and `configs/config-schema.json` contain no source line numbers. An
@@ -87,11 +95,12 @@ bash ci/smoke.sh
 
 It generates its own mzML fixture rather than committing one, and generates it
 from the library the engine has just built, so the planted peaks cannot disagree
-with the mass model. 117 assertions cover mzML parsing, the library build, the
-`run` orchestrator, the manifest, retention-time calibration, FDR and recovery,
-quantification, and byte-identical output between two runs -- compared across
-every artifact via the manifest's per-artifact content hashes, not just the two
-rounded TSVs.
+with the mass model. 218 assertions (`--min-assertions 218`) cover mzML parsing,
+the library build, the `run` orchestrator, the manifest, retention-time calibration,
+FDR and recovery, quantification, and byte-identical output between two runs --
+compared across every artifact via the manifest's per-artifact content hashes, not
+just the three core TSVs (`peptides.tsv`, `precursors.tsv`, `proteins.tsv`, plus
+optional `sites.tsv`).
 
 What it still cannot see is documented in
 [`docs/25_release_readiness_review.md`](docs/25_release_readiness_review.md)

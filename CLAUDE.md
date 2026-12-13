@@ -31,20 +31,23 @@ policy for tuning and validation.
   - `mumdia-core`: typed config, schemas, manifest, masses/constants.
   - `mumdia-io`: Arrow/Parquet table layer, hashes, JSON, artifact reports.
   - `mumdia`: CLI/library, fragment index, FDR/rescoring, and stages.
-- `scripts/`: eighteen scripts and three shared modules. Nine workers are launched by
-  the engine (`ms2pip_worker.py`, `peptdeep_worker.py`, `deeplc_worker.py`,
+- `scripts/`: sixteen scripts, four shared modules, and `pyproject.toml`. Eight workers are
+  launched by the engine (`ms2pip_worker.py`, `peptdeep_worker.py`, `deeplc_worker.py`,
   `deeplc_finetune.py`, `im2deep_worker.py`, `mokapot_worker.py`, `nn_rescore_worker.py`,
-  `entrapment_worker.py`, `mbr_worker.py`); five are imported-library helpers
-  (`import_diann_lib.py`, `make_reverse_decoys.py`, `predict_decoys.py`,
-  `remap_library.py`, which maps a library's peptides to the
-  proteins of another FASTA, and `merge_libraries.py`, which merges an empirical library with
-  a predicted one); three are library-scale recipes (`sort_fragments.py`,
-  `mz_range_survivors.py`, `mh_shard_predict.py`); one is a post-run tool (`prune_outputs.py`, which reduces a finished
-  output directory to a retention tier, docs/01 "Output retention"). The shared modules are `_lib_io.py`, the writer and the peptidoform and
-  fragment-table rules the helpers share, so they cannot emit a parquet the engine rejects, `_torch_threads.py`, the torch CPU thread
-  policy, and `_unimod.py`, the modification catalogue. Sidecars use positional file
-  contracts (`docs/13_sidecars.md`).
-- `docs/`: tracked developer guide (`01` through `35`); start at
+  `entrapment_worker.py`; `mbr_worker.py` was removed in 0.15.0); four are imported-library
+  helpers (`import_diann_lib.py`, `make_reverse_decoys.py`, `predict_decoys.py`, and
+  `remap_library.py`, which maps a library's peptides to the proteins of another FASTA);
+  three are library-scale recipes (`sort_fragments.py`, `mz_range_survivors.py`,
+  `mh_shard_predict.py`); one is a post-run tool (`prune_outputs.py`, which reduces a
+  finished output directory to a retention tier, docs/01 "Output retention"). The shared
+  modules are `_deeplc_common.py`, `_lib_io.py` (the writer and peptidoform/fragment-table
+  rules the helpers share), `_torch_threads.py` (torch CPU thread policy), and `_unimod.py`
+  (modification catalogue). Sidecars use positional file contracts (`docs/13_sidecars.md`).
+- `desktop/`: Tauri desktop wrapper (`desktop/README.md`).
+- `configs/`: example run configs (`configs/README.md`) and generated `config-schema.json`.
+- `bench/`: quantitative ProteoBench, entrapment, memory, apex, prescreen, and timsTOF
+  benchmark scripts and recorded runs (`bench/README.md`).
+- `docs/`: tracked developer guide (`01` through `37`); start at
   `docs/README.md`.
 - `env/`, `docker/`, `Dockerfile`: sidecar environments and deployable configs.
 - `lib/`, `fasta/`, `mzml_files/`: large local inputs, intentionally untracked.
@@ -81,8 +84,8 @@ imported library ---------------------------------+       |
 mzML or vendor file -> convert -------------------+       v
         (optional: prescan, per-run tag pruning    |
          of modform hypotheses for a PTM search)   |
-                                    library iRT re-prediction (DeepLC 4.1.1 base
-                                    model, default) or optional DeepLC fine-tune
+                                    library iRT re-prediction (DeepLC >= 4.5.0
+                                    base model, default; 4.5.1 in env spec) or optional fine-tune
                                                            |
                                                            v
                                       rt-im-train -> extract -> features
@@ -1024,9 +1027,11 @@ default (docs/35 section 11).
 
 By the user's decision for 0.12.0, a search of SCIEX ZT Scan DIA files runs the ZT Scan
 analysis by default, and no other search does (docs/37_ztscan.md, "Automatic for ZT Scan
-files"). One gate, `mumdia::ztscan`: `run` and `run-experiment` read the head of every input
+files). One gate, `mumdia::ztscan`: `run` and `run-experiment` read the head of every input
 before the configuration is hashed, and an input is a ZT Scan run when the isolation census
-`convert` refuses by calls its MS2 spectra a scanning quadrupole that names its targets alone.
+`convert` flags it as a scanning quadrupole (either targets without window offsets, or
+ProteoWizard `msconvert` `offset_bins` narrower than `0.6 * isolation_half_width`, since
+v0.18.1).
 The keys (`rt_im_train.q1_calibrate`, `extract.q1_fragments`, the five `features.q1_*`
 families, `retrace.q1_repick`, `rescore.shadow_q1`, `quant.q1_cycle_halfwidth` 4, and
 `convert.isolation_half_width` the census's suggestion) are `"auto"`, resolved by
@@ -1159,8 +1164,8 @@ The selected apex was historically correct/strongest only about 48-52% of the
 time while the correct peak appeared in the top five about 86-88%. Promoting
 top-K alternatives through features/rescore is therefore the best plausible
 sensitivity project. The `candidate_id + peak_rank` contract exists (`peak_rank`
-on every extracted row, `selected_peak_rank` on the scored row, and the MBR worker
-joins it); what default activation still needs is the entrapment validation.
+on every extracted row, `selected_peak_rank` on the scored row); what default
+activation still needs is the entrapment validation.
 
 ## Coding conventions
 

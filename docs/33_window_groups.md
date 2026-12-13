@@ -12,7 +12,7 @@ search that needs nothing outside the band. Searching group by group bounds the 
 one band's worth by construction, without changing what any stage computes.
 
 This page is the code-grounded description: how the groups are planned, what each band's
-stages see, what the two pooling stages do, the two calibration modes, the output layout,
+stages see, what the two pooling stages do, `global` calibration mode (`per_group` removed in 0.15.0), the output layout,
 and what has been measured. `groups.rs`, `stages/run_groups.rs`, `stages/seed_pool.rs` and
 `stages/pool.rs` are the sources; `index.rs` (`Library::load_for_stage`) and
 `mumdia-io/src/table.rs` (`TableFile::open_rows`, `row_group_stats`) are the loads it rests

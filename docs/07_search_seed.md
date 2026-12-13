@@ -593,11 +593,11 @@ run (the plain seed retries at 40 ppm and finds 0 there too). Each seed took 35-
 32 threads with a 97 GB peak, as without the prior. `filter` refitted three times on run 2,
 its median residual growing 100 -> 140 s (window +-400 -> +-561 s on a 90-minute gradient).
 
-Open: nothing after the seed is measured through the engine (anchors, RT and 1/K0 windows,
-identifications, entrapment FDP); the LOESS differs from the simulation's
-(its grid is 200 points spaced evenly over the fit's iRT range, where the simulation used
-150 quantiles, and fit sets above 3,000 rows are thinned by a fixed stride in both); `soft`
-changes the `seed_score` feature the rescorer sees.
+Note: the LOESS implementation differs slightly from the early simulation
+(its grid is 200 points spaced evenly over the fit's iRT range, where the simulation
+used 150 quantiles, and fit sets above 3,000 rows are thinned by a fixed stride in
+both); `soft` changes the `seed_score` feature the rescorer sees (end-to-end
+outcomes are recorded in the table above).
 
 ### How the outputs are consumed
 
@@ -659,6 +659,7 @@ on load.
 | `top_n_peaks` | `300` | probe only the N most intense peaks per scan (`0` = all); seed-only, does not shrink the extract artifact |
 | `matcher` | `Fragindex` | backend; `MatcherKind::Bucketed` (`config.rs:38`) uses the serial `page_search` path |
 | `two_pass_mass_cal` | `true` | robust second-pass mass fit on the in-window inliers (sensitivity_plan P3.1); default true since 2026-10-11 |
+| `mass_cal_loess` | `false` | opt-in non-linear LOESS mass calibration across m/z instead of a constant median offset |
 | `count_fragments_once` | `false` | count each predicted fragment once per spectrum at its most intense matching peak (step 3); fragindex only; omitted from the canonical configuration at the default |
 | `frag_tol_floor_ppm` | `5.0` | floor of the learned tolerance, in both passes |
 | `frag_tol_mad_k` | `0.0` | `> 0`: the learned tolerance is `frag_tol_mad_k * 1.4826 * MAD` instead of `1.5 * P95`, and the second pass refits the offset only (step 6); omitted from the canonical configuration at the default; benchmark-gated |

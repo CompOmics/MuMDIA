@@ -25,6 +25,9 @@ library, and hours of compute. The end-to-end test CI does run is
 | `tims/tims_ref.py` | Shared helpers of the `tims/` scripts: the reference table's column names, the precursor key, and the reference peptidoform via `scripts/import_diann_lib.py`'s `to_proforma`. |
 | `feature_selection/fs_univariate.py` | Univariate separation of any feature column: the rank AUC of each `features.parquet.schema.json` column, targets against decoys (all, accepted at q, and a below-median-decoy-score null that flags leakage) or any given label, joined on `(candidate_id, peak_rank)`. |
 | `feature_selection/fs_loss_evidence.py` | Which features make a missed true precursor look like a decoy: rank AUCs of the `tims_loss.py` category against accepted precursors, an abundance-matched accepted set and score-matched decoys. |
+| `entrapment_fdp.py` | Independent entrapment FDP audit matching the engine's `(ratio * entrapment + 1) / real` formula. |
+| `mem_profile.py`, `dhat_top.py` | Stage-level peak-RSS sampler (`psutil`) and DHAT heap hotspot ranker used for `docs/27_memory_footprint_audit.md`. |
+| `apex/`, `prescreen/` | Experiment harnesses for apex-selection accuracy (`apex_offset.py`, `apex_replica.py`) and fragment-rarity prescreen evaluation (`docs/34_prescreen.md`). |
 
 Requires `proteobench` (0.18.4 was used), `pyarrow`, `pandas`, `numpy`. That
 version provides the DIA ion modules `quant_lfq_DIA_ion_AIF`, `_Astral`,
@@ -75,10 +78,10 @@ the human ions dominate the pooled figure.
 
 ## Recorded results
 
-Both taken with MuMDIA at the second-pass workflow described in
-`docs/22_release_plan.md` WP7, which is prototype shell code on the benchmark
-machine and not yet in the engine. DIA-NN 2.2.0 was run library-free with
-`--reanalyse` on the same files. All figures are `min_obs = 3` ion-level.
+Historically captured below under the prototype second-pass workflow (`docs/22_release_plan.md`
+WP7; second-pass MBR is now built into `run-experiment` as the `mbr.strategy = second_pass`
+default). DIA-NN 2.2.0 was run library-free with `--reanalyse` on the same files. All
+figures are `min_obs = 3` ion-level.
 
 ### Identification, `LFQ_Orbitrap_AIF_Ecoli_01.mzML` (2026-08-28, post-audit engine)
 
@@ -381,10 +384,9 @@ input, a factor of 6.8:
 | everything else | 0.36 GB | |
 
 For RAM, the figure to size from is the pooled rescore's feature matrix:
-`n_psms x n_features x 4` bytes. `MUMDIA_NN_STREAM_GB` (default 4) chooses between
-holding it in memory and a much slower disk-backed memmap, and a matrix marginally
-over the threshold silently takes the slow path, so set it deliberately for a large
-pool.
+`n_psms x n_features x 4` bytes. `MUMDIA_NN_STREAM_GB` now defaults to `auto`
+(alongside `rescore.max_feature_matrix_gib = "auto"`) to choose between holding it
+in memory and a slower disk-backed memmap; set it deliberately on constrained hosts.
 
 ## When adding a result here
 

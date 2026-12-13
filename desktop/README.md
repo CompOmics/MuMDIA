@@ -93,9 +93,8 @@ echoing the request.
 ## Frontend
 
 Plain ES modules, no framework and no build step, so the release pipeline needs no
-Node. `ui/` is served as static files. If this grows to include the generated
-settings editor, revisit that decision then: it is much easier to add a bundler
-later than to remove one.
+Node. `ui/` is served as static files alongside the generated schema-driven Settings
+editor (`configs/config-schema.json`).
 
 ## Analysis components
 
@@ -1074,8 +1073,9 @@ still reads back, and the folder name does not matter (runs named after their in
 #274).
 
 Every remembered folder comes back with a status, so nothing leaves the list without a
-reason (#282). Completed searches are listed first, newest first; the others follow, greyed,
-with what was found:
+reason (#282). On library searches, History cards also offer a "Choose FASTA..." button
+so visDIA can render sequence coverage (#417). Completed searches are listed first,
+newest first; the others follow, greyed, with what was found:
 
 | status | meaning |
 |---|---|
@@ -1136,10 +1136,9 @@ defaults: `config_overrides` flattens the preset file into the same dotted paths
 form uses (`settings::flatten`, the inverse of `nest`), so the saved file is the
 preset plus the edits. Until 2026-09-07 it started from the defaults, and saving with
 a preset selected silently dropped the preset's predictor, rescorer and interpreter
-choices. Selecting another preset re-seeds the form and says so. Fields the engine
-accepts but does not act on yet (the schema marks them `not yet wired`: the
-match-between-runs tiers) are shown with that label and cannot be edited; a value
-typed there would have been saved, validated and then ignored by the run.
+choices. Selecting another preset re-seeds the form and says so. Any field the schema
+marks `not yet wired` is shown with that label and cannot be edited; as of v0.18.1,
+`configs/config-schema.json` carries no `not yet wired` fields.
 
 "Save and use" with no setting different from the preset the form started from selects
 that preset itself rather than writing an identical "My settings", so the search reads the
@@ -1400,9 +1399,9 @@ would search `usr/bin/` and report that it cannot find its own engine.
 
 ## What is not here yet
 
-Nobody has clicked through the interface. The backend it drives is covered by tests,
-and both bundles have been built and inspected, but the buttons themselves rest on
-inspection.
+End-to-end automated smoke and UI unit checks exist (`ci/check_desktop_ui.py`,
+`node ci/test_desktop_ui.mjs`), while interactive manual testing of the packaged bundle's
+install and button flows on clean machines remains limited.
 
 The DIA-NN path is the least exercised part of that. No DIA-NN is installed on the
 development machine, so detection, the licence gate, the argument construction and
@@ -1411,17 +1410,12 @@ to end against a real DIA-NN. What it runs is the command line from `README.md`,
 which has been run manually, but that is an argument from equivalence and not a
 test.
 
-The vendor-format path is partly verified now. A real 887 MB Thermo `.raw`
-(236,041 scans) was converted end to end through **both** converters, and the engine
-read both results to identical counts (`ms1=7 ms2=493 windows=151`): 191 s through
-ThermoRawFileParser, 139 s through msconvert. So the conversion machinery, argument
-construction and reuse logic are exercised, not just unit-tested.
-
-What is **not** verified is the four msconvert-only formats. Bruker `.d`, SCIEX
-`.wiff`, Agilent `.d` and Waters `.raw` have no test file on this machine, so their
-vendor-specific readers, the directory-input handling and
-`--combineIonMobilitySpectra` have never run. The dispatch that routes to them is
-unit-tested; the conversions themselves are not.
+The vendor-format path covers Thermo `.raw` (887 MB / 236,041 scans converted through
+both ThermoRawFileParser and `msconvert` to identical counts), native Bruker diaPASEF `.d`
+via `timsrust` (`docs/35_diapasef.md`), and SCIEX ZT Scan DIA mzML files (from SCIEX MS
+Data Converter and, since v0.18.1, ProteoWizard `msconvert` `offset_bins`). What is
+**not** verified end to end through `msconvert` here is non-diaPASEF Bruker `.d`,
+direct SCIEX `.wiff`/`.wiff2`, Agilent `.d` and Waters `.raw` (`--combineIonMobilitySpectra`).
 
 The application's own install and detect paths remain unclicked: the zip download,
 extraction (including a path-traversal refusal) and probe are unit-tested, but nobody
