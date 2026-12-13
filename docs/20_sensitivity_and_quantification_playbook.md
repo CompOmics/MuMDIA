@@ -56,9 +56,9 @@ mumdia run \
   --top-peaks-ms2 300
 ```
 
-The raw precursor table is intentional. Fine-tuning reads it and writes
-`out_aif_nn/fragment_library_precursors_ft.parquet`; it does not modify the
-input. `run` then uses and records the new table downstream.
+The raw precursor table is intentional. `diann-library.json` uses multi-head DeepLC
+calibration (`rt_im_train.finetune_deeplc = false`) against those library entries without
+rewriting the input library file on disk.
 
 The effective reference settings are:
 
@@ -313,7 +313,9 @@ count was unchanged, so the precursor-level key cost nothing there.
 **Guardrail for PTM work.** Under `base_peptide`, a modified form is deleted
 whenever an unmodified or otherwise-modified sibling of the same stripped sequence
 scores higher, which is the usual case. Never use it for a modification search,
-or for any precursor-level count or precursor matrix.
+or for any precursor-level count or precursor matrix. For modification-site
+reporting and `isomer_group_q` control, run `localise` (`sites.tsv`,
+[`docs/36_ptm_localisation.md`](36_ptm_localisation.md)).
 
 Pooling more runs into one rescore does not tighten q. The estimator is
 `q = (n_decoys + 1) / max(1, n_targets)`, whose only pool-size-dependent term is
@@ -380,10 +382,12 @@ normalisation and `baseline_subtract = "auto"`, which subtracts the experiment
 background where the run's flanks carry an additive floor (diaPASEF) and not on
 centroided Orbitrap traces (docs/12_quant_lfq_align_mbr_report_audit.md,
 "Default quantification recipe"). In an experiment the recipe's value is
-`quantity_normalised` of each run's `peptide_quant_normalised.parquet`;
-`peptide_quant.quantity`, the per-run TSV columns and MaxLFQ keep reading the
-unnormalised pattern-fit quantity. A single `run` has no cross-run step, so it
-quantifies with the profile window and the `predicted` top-N rule. To compare
+`quantity_normalised` of each run's `peptide_quant_normalised.parquet` and the
+`recipe_<run>` columns of experiment `precursors.tsv` (alongside `quantity_<run>`
+and `normalised_<run>`); `peptide_quant.quantity` and MaxLFQ keep reading the
+unnormalised pattern-fit quantity (`quant.normalisation_lfq` controls LFQ input).
+A single `run` has no cross-run step, so it quantifies with the profile window
+and the `predicted` top-N rule. To compare
 against the previous quantification, set `window_centre = apex`,
 `fragment_selection = observed_area`, `baseline_subtract = false` and
 `normalisation = off`; that configuration reproduces the previous tables and
@@ -450,7 +454,7 @@ IDs so selection effects remain visible.
 | Minimum clean-ion/interference rules | accuracy gain without unacceptable missingness |
 | MBR transfer/requantification | transfer-decoy FDR and known-ratio validation |
 | Any nonzero MS2 conversion cap | the saturation pre-flight plus an end-to-end cap sweep on that acquisition class; `0` is the default and the safe choice |
-| N-terminal Met excision as a trusted digest default | entrapment plus a second dataset, though it is standard-proteomics-correct |
+| `digest.n_term_met_excision = true` (already default since 0.14) | second-dataset confirmation alongside existing entrapment |
 | Wholesale relaxation of extract presence/apex filters | multi-context empirical-null FDR; the single-file result was a wash |
 
 A one-file AIF count can nominate an experiment; it cannot establish a universal

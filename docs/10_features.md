@@ -44,7 +44,7 @@ recipe use `Extended`.
 | `rust/mumdia/crates/mumdia/src/stages/features/peak_scans.rs` | Extended family: peak-scan count / window-degeneracy indicator (2 names) |
 | `rust/mumdia/crates/mumdia/src/stages/features/apex_dispersion.rs` | Extended family: fragment apex dispersion + consensus peak shape (13 names) |
 | `rust/mumdia/crates/mumdia/src/stages/features/mass_uncertainty.rs` | Extended family: fragment mass-error dispersion + evidence breadth (10 names) |
-| `rust/mumdia/crates/mumdia/src/stages/q1consist.rs` | the Q1-consistency family of scanning-quadrupole spectra (`features.q1_consistency`, automatic for ZT Scan files, 16 names): the per-fragment Q1 decisions against each fragment's expected Q1 centre |
+| `rust/mumdia/crates/mumdia/src/stages/q1consist.rs` (+ `q1frag.rs`, `q1dec.rs`, `q1score.rs`) | Q1 feature families on scanning-quadrupole spectra (`features.q1_consistency` `q1c_*` [16], `q1_fragment_features` `q1f_*` [8], `q1_precursor` `q1p_*` [8], `q1_multiscale` `q1m*` [9/12], `q1_deconvolved` `q1d_*` [5]; all `"auto"` for ZT Scan files) |
 | `rust/mumdia/crates/mumdia/src/stats.rs` | shared `pearson`/`cosine`/`spectral_angle` kernels used by every family |
 | `rust/mumdia/crates/mumdia-core/src/config.rs:578` | `FeaturesConfig` |
 

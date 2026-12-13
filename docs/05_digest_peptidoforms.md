@@ -285,7 +285,7 @@ a live silent-drop path.
 |---|---|---|
 | `digest::run` | digest.rs:184 | Stage A entry point; parse, digest, dedup, mint decoys, write `peptides.parquet` |
 | `read_fasta` | digest.rs:25 | Minimal FASTA parser to `(accession, sequence)` pairs; upper-cases sequence |
-| `cleavage_sites` | digest.rs:52 | Trypsin/P vs Trypsin cut-site indices for one sequence |
+| `CleavageRule::sites` | cleavage.rs | Cleavage cut-site indices supporting 10 enzyme presets plus custom regex rules |
 | `digest_protein` | digest.rs:75 | Enumerate length-bounded, missed-cleavage-bounded, standard-residue-only peptides, plus the initiator-Met-excised N-terminal form when `n_term_met_excision` is set (digest.rs:101-110) |
 | `collision_safe_decoy` | digest.rs:137 | Wrap `make_decoy` with target/other-decoy collision checks and up to `MAX_DECOY_ATTEMPTS` reseeded-scramble retries; `None` drops the pair |
 | `make_decoy` | digest.rs:101 | One transform: reverse or seeded-scramble decoy of the interior, C-term fixed; `None` if `len < 3` or strategy `None`/`DiannShift` |

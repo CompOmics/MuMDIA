@@ -11,7 +11,8 @@ exceptions act only on spectra with 1/K0: the second extraction gate (section 16
 of the 1/K0 window (section 4), which takes effect through the recipe's 1/K0 gate, and the
 diaPASEF default of section 11 ("The diaPASEF default"): single-ion centroids kept, the
 library's windows for a run without anchors, no support gate in the second pass, the MS1
-noise filter off and a 10 ppm MS1 tolerance.
+noise filter off, a 10 ppm MS1 tolerance, and the soft seed RT prior
+(`search_seed.rt_prior = auto -> soft`).
 
 ## 1. What diaPASEF support consists of
 
@@ -1330,8 +1331,9 @@ IM branch's E. coli diaPASEF library, 0.574592 for the recipe's), so it is compu
 
 - **Reader scope.** timsrust 0.4.2 classifies frames by `MsMsType` only, and MuMDIA reads a
   `.d` natively only when it holds diaPASEF frames (type 9) and no ddaPASEF frames.
-  Synchro-PASEF, midiaPASEF, slice-PASEF and older TDF compression are untested. Only Ultra 2
-  E. coli and HYE runs were searched end to end; a timsTOF Pro run was only converted.
+  Synchro-PASEF, midiaPASEF, slice-PASEF and older TDF compression are untested. End-to-end
+  searches have been run on Ultra 2 E. coli/HYE/single-cell datasets and timsTOF Pro HYE
+  (PXD028735).
 - **Calibration.** Only the first `TimsCalibration` row is used; a file with several logs a
   warning. Without a model 2 row the scan-to-1/K0 conversion is linear, with a warning.
 - **Intensities.** `intensity_correction_factor` is ignored, which is exact only while the

@@ -405,7 +405,11 @@ docs/35_diapasef.md is the full record; these are the decisions that set its sha
   (docs/35 section 14).
 - **Measured on main** (E. coli diaPASEF, one seed): 8,735 peptides with the native reader,
   12,624 with the 1/K0 calibration, gate, features, retrace and re-pick, at a decoy fraction
-  of 0.98% in every arm (docs/35 section 11). Every TIMS key is off by default.
+  of 0.98% in every arm (docs/35 section 11). On 1/K0 input, six defaults activate
+  automatically (`convert.tdf_min_points = 1`, `convert.tdf_ms1_denoise = false`,
+  `rt_im_train.fallback_windows = auto -> library`, `mbr.second_pass_gate_support_min = 0`,
+  `extract.prec_tol_ppm = auto -> 10.0`, and `search_seed.rt_prior = auto -> soft`); other
+  explicit TIMS keys stay opt-in via `configs/examples/diapasef.json`.
 
 ---
 
@@ -563,9 +567,9 @@ ProteoBench precursor matrix, `run_psm_q` for cross-run quantification,
 
 ## Ranked roadmap
 
-1. **Rescorer.** The biggest lever (finding A1). Make a strong NN rescorer
-   first-class and well-tested, and ideally deterministic (seed ensembling for
-   stability).
+1. **Rescorer (done for `nn_torch`).** The biggest lever (finding A1): `nn_torch` and
+   deterministic seed ensembling (`rescore.seeds`, default `1`) are implemented and
+   tested; keep improving calibration and feature quality.
 2. **Soft or budgeted extraction gate plus model-visible top-K peaks.** A
    score-ranked per-window candidate budget remains open (findings A1, A2).
    Model-visible top-K peaks exist (`extract.promote_top_peaks`, through features,

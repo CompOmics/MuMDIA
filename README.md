@@ -7,9 +7,11 @@
 [![Container](https://img.shields.io/badge/ghcr.io-compomics%2Fmumdia-1f6feb?logo=docker&logoColor=white)](https://github.com/CompOmics/MuMDIA/pkgs/container/mumdia)
 
 MuMDIA is a search engine for data-independent acquisition (DIA) proteomics, written in
-Rust. It reads Orbitrap and Astral `mzML` and Bruker diaPASEF `.d` files (natively, with
-ion mobility), searches them against an in-silico FASTA digest or an imported predicted
-spectral library, and reports peptides and protein groups under target-decoy FDR control
+Rust. It reads Orbitrap and Astral `mzML`, Bruker diaPASEF `.d` files (natively, with
+ion mobility), and SCIEX ZT Scan DIA runs (auto-detected, including ProteoWizard
+`msconvert` `offset_bins` since v0.18.1), searches them against an in-silico FASTA digest
+or an imported predicted spectral library, and reports peptides, protein groups, and
+optional PTM site localisation (`localise` / `sites.tsv`) under target-decoy FDR control
 with label-free quantities. Optional Python sidecars add machine-learning components:
 DeepLC retention time, MS2PIP, AlphaPeptDeep and IM2Deep predictions, and a PyTorch or
 mokapot rescorer. A desktop application wraps the engine for users who prefer not to use a
@@ -25,10 +27,10 @@ of the previous one.
 
 ```text
 FASTA -> digest -> peptidoforms -> predict-frag --+
-imported spectral library ------------------------+-> search-seed -> rt-im-train
-mzML / diaPASEF .d / vendor file -> convert ------+   (multi-head DeepLC calibration)
-                                                                  |
-          extract -> (retrace, diaPASEF) -> features -> compete -> rescore -> quant -> report
+imported spectral library ------------------------+-> (prescan/prescreen) -> search-seed -> rt-im-train
+mzML / diaPASEF .d / vendor file -> convert ------+                          (multi-head DeepLC / IM cal)
+                                                                                       |
+  extract -> (retrace, mobilogram) -> features -> compete -> rescore -> (localise) -> quant / quant-normalise / quant-lfq -> report
 ```
 
 `mumdia run` runs the whole chain. Given several files it searches them as one experiment:
@@ -118,8 +120,9 @@ library (predicted library, import, paired decoys with predicted spectra) is des
 | file | contents |
 |---|---|
 | `peptides.tsv`, `precursors.tsv`, `proteins.tsv` | identified peptides, precursors and protein groups, for reading; their last columns `protein_ids`, `protein_names` and `genes` give the accessions, entry names and gene names: from the FASTA, or from the library itself, which an import writes them into (a library without them leaves the cells empty, with a warning) |
+| `sites.tsv` | site-localised PTM groups when `localise` runs ([`docs/36_ptm_localisation.md`](docs/36_ptm_localisation.md)) |
 | `psms_scored.parquet` | every scored PSM with all q columns; the unit for analysis |
-| `peptide_quant.parquet`, `protein_group_quant.parquet` | quantities for analysis |
+| `peptide_quant.parquet`, `peptide_quant_normalised.parquet`, `protein_group_quant.parquet` | raw and `StableSet`-normalised precursor quantities (`quantity_normalised`) and protein group quantities for analysis |
 | `lfq_maxlfq.parquet` | cross-run protein matrix (experiments) |
 | `manifest.json`, `*.report.json` | provenance, hashes, parameters, model identities |
 
@@ -128,16 +131,20 @@ controls its own row unit (`run_psm_q` per run, `precursor_q` per precursor,
 `peptide_q_value` per peptide, `pg_q_value` per protein group), so name the column with
 any count. `peptides.tsv` lists precursors but is filtered on the peptide-level q, so it
 holds about one precursor per peptide; `precursors.tsv` lists every precursor accepted on
-`precursor_q`. In an
-experiment the TSVs are experiment-wide, with one quantity column per run. Details in
+`precursor_q`. In an experiment the TSVs are experiment-wide, and `precursors.tsv` carries
+per-run `quantity_<run>` plus `normalised_<run>` and `recipe_<run>` columns when
+`quant.normalisation` is active. Details in
 [`docs/11_compete_rescore_fdr.md`](docs/11_compete_rescore_fdr.md) and
 [`docs/15_data_dictionary.md`](docs/15_data_dictionary.md).
 
 ## Limits
 
 - Input is mzML or a Bruker diaPASEF `.d`. Thermo `.raw` is converted with
-  ThermoRawFileParser, or read directly by a build with the opt-in `thermo` feature; other
-  vendor formats go through ProteoWizard `msconvert` and are not verified end to end
+  ThermoRawFileParser, or read directly by a build with the opt-in `thermo` feature;
+  SCIEX ZT Scan DIA runs converted with SCIEX MS Data Converter or ProteoWizard
+  `msconvert` (`offset_bins`, auto-detected since v0.18.1) are supported end to end
+  ([`docs/37_ztscan.md`](docs/37_ztscan.md)); other vendor formats go through
+  ProteoWizard `msconvert` and are not verified end to end
   ([`docs/04_convert.md`](docs/04_convert.md)).
 - C-terminal modifications, N-terminal modifications restricted to one residue, and a `*`
   residue outside an N-terminal rule are not supported
@@ -154,7 +161,11 @@ experiment the TSVs are experiment-wide, with one quantity column per run. Detai
 - [`docs/19_getting_started.md`](docs/19_getting_started.md) and
   [`docs/17_troubleshooting.md`](docs/17_troubleshooting.md): worked runs and common
   failure modes.
-- [`docs/35_diapasef.md`](docs/35_diapasef.md): diaPASEF support and its measurements.
+- [`docs/33_window_groups.md`](docs/33_window_groups.md),
+  [`docs/34_prescreen.md`](docs/34_prescreen.md),
+  [`docs/35_diapasef.md`](docs/35_diapasef.md),
+  [`docs/36_ptm_localisation.md`](docs/36_ptm_localisation.md), and
+  [`docs/37_ztscan.md`](docs/37_ztscan.md): feature guides and measurements.
 - [`docs/23_cli_reference.md`](docs/23_cli_reference.md) and
   [`docs/24_config_reference.md`](docs/24_config_reference.md): every subcommand and
   configuration field, generated from the code.
