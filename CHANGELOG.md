@@ -280,7 +280,8 @@ than a number. Both are recorded in every run's `manifest.json`.
   `run-experiment`, `scripts/prune_outputs.py --tier`): `viewer` with the converted peak tables
   reduced. `<run>/spectra/spectra_ms1.parquet` is removed, and `spectra_ms2.parquet` is thinned
   in place: every scan row and scalar column stays, and the peak lists stay only for the scans
-  whose retention time is, bit for bit, the `apex_rt` of a row of the run's final scored table.
+  whose retention time is, bit for bit, the `apex_rt` of a row of the run's final scored table
+  at `run_psm_q` of 5% or better (targets and decoys).
   A viewer still draws chromatograms, scores and features, shows the spectrum of each
   identification's apex scan, and shows an empty spectrum for every other scan. The thinned
   table carries `mumdia.thinned = apex_scans` in its parquet footer, and the engine's readers
@@ -288,10 +289,12 @@ than a number. Both are recorded in every run's `manifest.json`.
   of other scans needs `mumdia convert` on the input first, which writes the full tables
   again. A `quant` re-run of a scanning-quadrupole run still works, because it reads scalar
   columns only. On an 18-run scanning-quadrupole experiment `viewer` kept 182.1 GB and
-  `evidence` about 33 GB (`all`: 1,079.8 GB; `results`: 1.3 GB): 7.4 GB without the MS2 peak
-  tables, and one run's table, thinned with the script, went from 10.43 GB to 1.40 GB (49,595
-  of 557,260 scans keep their peaks; 67 s, 1.1 GB of memory). The engine thins up to eight
-  tables at a time at the end of the run. It is the default tier (see Changed below), and the
+  `evidence` about 28 GB (`all`: 1,079.8 GB; `results`: 1.3 GB): 7.4 GB without the MS2 peak
+  tables, and one run's table, thinned with the script, went from 10.43 GB to 1.13 GB (39,227
+  of 557,260 scans keep their peaks). A single run of the same acquisition, where no second
+  pass applies and the first pass's evidence tables stay, went from 31 GB to an estimated
+  21 GB (its MS2 table from 10.43 GB to 0.91 GB). The engine thins up to eight tables at a time
+  at the end of the run; one 10.43 GB table took about 2.4 min. It is the default tier (see Changed below), and the
   kept files are byte-identical under every tier, except the thinned table and
   its report. The manifest's `retention` block lists a thinned table under `thinned` (sizes
   before and after, scans and scans kept, the full table's content hash) and a removed peak
@@ -304,7 +307,8 @@ than a number. Both are recorded in every run's `manifest.json`.
   `--retain all`, or `"output": {"retain": "all"}`, restores the previous behaviour: the
   same files and the same manifest, byte for byte.
   - *What a finished directory no longer holds by default.* `spectra_ms1.parquet` and the
-    peaks of every MS2 scan that is no scored row's apex (`spectra_ms2.parquet` is thinned in
+    peaks of every MS2 scan that is not the apex of a scored row at `run_psm_q` of 5% or better
+    (`spectra_ms2.parquet` is thinned in
     place and marked `mumdia.thinned`); `first_pass/scored_combined.parquet` and, when the
     second pass applied, the first pass's per-run evidence tables; the library copies with
     recalibrated retention times (`_deeplc`, `_multihead`, `_ft`), the tables of

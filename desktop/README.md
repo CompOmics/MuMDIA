@@ -445,7 +445,7 @@ as `MUMDIA_BIN` rather than `--engine`.
 The precursor page's mobilogram card (diaPASEF runs) draws the centroids of the run's own
 spectra tables. Under the engine's default retention tier those tables keep the peaks of
 the apex scans only (and no MS1 peaks), so the card and the spectrum views show the apex
-scan of each scored row and nothing for other scans; a search made with
+scan of each scored row at `run_psm_q` of 5% or better and nothing for other scans; a search made with
 `output.retain` set to `viewer` (Settings screen, "In-depth settings") keeps every scan. Its raw-event source runs `mumdia mobilogram`, which the viewer finds
 through `--engine` or `MUMDIA_BIN` and which needs the run's `.d` on disk. Without an
 engine that has the subcommand, or without the `.d`, the card shows the centroids and

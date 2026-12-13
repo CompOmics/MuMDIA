@@ -25,14 +25,15 @@ The four tiers (docs/01_overview_and_dataflow.md, "Output retention"):
   place: every row and every scalar column stays, and the peak lists (``mz``, ``intensity``,
   ``im``) are emptied for every scan whose ``rt_seconds`` is not, bit for bit, the ``apex_rt``
   of a row of the run's final scored table (``<run>/scored.parquet``, or ``psms_scored.parquet``
-  of a single run). The thinned table carries ``mumdia.thinned = apex_scans`` in its parquet
+  of a single run) at ``run_psm_q`` of 5% or better, targets and decoys. The thinned table carries ``mumdia.thinned = apex_scans`` in its parquet
   footer, and a table that already carries it is left alone. A viewer still draws
   chromatograms and scores, the spectrum of each identification's apex scan, and an empty
   spectrum for every other scan. A ``quant`` re-run of a scanning-quadrupole run still works
   (it reads scalar columns). What reads other scans (``localise --experiment-dir``, a
   standalone search stage) refuses the thinned table and needs ``mumdia convert`` on the
   input first, which writes the full tables again. Thinning needs pyarrow; no other tier
-  does. A run without a scored table that has ``apex_rt`` has its MS2 table removed instead.
+  does. A run without a scored table that has ``apex_rt`` and a q column has its MS2 table removed
+  instead.
   The dry run lists the tables it would thin with their current size; the size after
   thinning is not known without reading them.
 * ``results``: the manifest, the configuration, the scored tables, the quantities, the LFQ
@@ -157,6 +158,14 @@ VENDOR_SUFFIXES = (".raw", ".d", ".wiff", ".wiff2")
 # The parquet footer key and value of a thinned spectra_ms2.parquet (`mumdia::spectra`).
 THINNED_KEY = "mumdia.thinned"
 THINNED_APEX_SCANS = "apex_scans"
+# Largest run_psm_q of a scored row whose apex scan keeps its peaks: the engine's
+# `retain::THIN_Q_MAX`.
+THIN_Q_MAX = 0.05
+
+
+def _q_column(names) -> str | None:
+    """The q column the cut reads: `run_psm_q`, or `q_value` in a table without it."""
+    return next((c for c in ("run_psm_q", "q_value") if c in names), None)
 THIN_LISTS = ("mz", "intensity", "im")
 
 
@@ -176,12 +185,15 @@ def _pyarrow():
 
 def thin_state(table: Path, scored: Path) -> str:
     """What `evidence` does with the MS2 peak table `table`: ``thinned`` (it carries the
-    marker and is left alone), ``thin`` (the run's scored table has ``apex_rt``) or ``remove``."""
+    marker and is left alone), ``thin`` (the run's scored table has ``apex_rt`` and a q
+    column) or ``remove``."""
     _, _, pq = _pyarrow()
     if THINNED_KEY.encode() in (pq.read_metadata(table).metadata or {}):
         return "thinned"
-    if scored.is_file() and "apex_rt" in pq.read_schema(scored).names:
-        return "thin"
+    if scored.is_file():
+        names = pq.read_schema(scored).names
+        if "apex_rt" in names and _q_column(names):
+            return "thin"
     return "remove"
 
 
@@ -189,8 +201,8 @@ def thin_ms2(table: Path, scored: Path) -> dict:
     """Thin the MS2 peak table `table` in place to the apex scans of `scored`.
 
     Every row and every scalar column is kept, in order. The peak lists of a row are kept when
-    its ``rt_seconds`` has the bit pattern of an ``apex_rt`` of `scored` and replaced by an
-    empty list otherwise. One row group is in memory at a time; the result is written beside
+    its ``rt_seconds`` has the bit pattern of the ``apex_rt`` of a row of `scored` at
+    ``run_psm_q <= THIN_Q_MAX`` and replaced by an empty list otherwise. One row group is in memory at a time; the result is written beside
     the table and renamed over it, with `THINNED_KEY` in the footer. The engine's
     `mumdia::spectra::thin_ms2` writes a table of equal content.
     """
@@ -202,7 +214,10 @@ def thin_ms2(table: Path, scored: Path) -> dict:
     def n_peaks(col):
         return pc.sum(pc.list_value_length(col)).as_py() or 0
 
-    apex = bits(pq.read_table(scored, columns=["apex_rt"]).column(0).drop_null()).unique()
+    q = _q_column(pq.read_schema(scored).names)
+    rows = pq.read_table(scored, columns=["apex_rt", q])
+    rows = rows.filter(pc.less_equal(rows.column(q), THIN_Q_MAX))
+    apex = bits(rows.column("apex_rt").drop_null()).unique()
     st = {"scans": 0, "scans_kept": 0, "peaks_before": 0, "peaks_after": 0}
     tmp = table.with_name(table.name + f".tmp-{os.getpid()}-0")
     try:
@@ -488,7 +503,7 @@ def plan(out: Path, tier: str, *, with_mzml: bool, cwd: Path | None = None) -> d
                 "scored.parquet" if layout["experiment"] else "psms_scored.parquet")
             state = thin_state(out / e["path"], out / scored)
             if state == "remove":
-                print(f"warning: {e['path']}: no {scored} with an apex_rt column, so the table "
+                print(f"warning: {e['path']}: no {scored} with apex_rt and a q column, so the table "
                       "is removed rather than thinned", file=sys.stderr)
                 continue
             removed.remove(e)

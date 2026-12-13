@@ -156,7 +156,7 @@ and `rt_im_train.deeplc_projection_cache` default to `"auto"` to reuse FASTA lib
 DeepLC base projections across runs). A finished directory keeps the results and the
 evidence tables (`output.retain = evidence`, the default): the intermediates, the first
 pass's tables of an experiment and the MS1 peak table are removed, and the MS2 peak table
-keeps its peaks only for the apex scans of the scored rows. `--retain all` keeps everything,
+keeps its peaks only for the apex scans of the scored rows at `run_psm_q` of 5% or better. `--retain all` keeps everything,
 which re-running a search stage on the directory needs; `viewer` and `results` are the other
 tiers ([`docs/01_overview_and_dataflow.md`](docs/01_overview_and_dataflow.md), "Output
 retention"). Building an imported library (predicted library,

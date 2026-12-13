@@ -5804,7 +5804,8 @@ pub enum Retain {
     /// `viewer` with the converted peak tables, by far its largest part, reduced:
     /// `spectra_ms1.parquet` is removed and `spectra_ms2.parquet` is thinned in place to the
     /// apex scans. Every scan row and scalar column stays; the peak lists stay only for a
-    /// scan whose retention time is the `apex_rt` of a row of the run's scored table. A viewer
+    /// scan whose retention time is the `apex_rt` of a row of the run's scored table at
+    /// `run_psm_q` of 5% or better (targets and decoys). A viewer
     /// still draws chromatograms, scores and the spectrum of each identification's apex scan,
     /// and a `quant` re-run of a scanning-quadrupole run still works. What reads other scans
     /// (`localise --experiment-dir`, a standalone search stage) refuses the thinned table and
@@ -5841,7 +5842,8 @@ pub struct OutputConfig {
     /// tables are the evidence and stay under `viewer` and `evidence`. `evidence` is `viewer`
     /// with the converted peak tables reduced: `<run>/spectra/spectra_ms1.parquet` is removed
     /// and `spectra_ms2.parquet` is thinned in place, keeping every scan row and the peak
-    /// lists of the scans at an `apex_rt` of the run's scored table (footer key
+    /// lists of the scans at an `apex_rt` of the run's scored rows at `run_psm_q` of 5% or better
+    /// (footer key
     /// `mumdia.thinned`, listed under `retention.thinned`). The engine's readers of the peaks
     /// refuse a thinned table; `mumdia convert` writes the full tables again from the input.
     /// Every `.json` sidecar stays in every tier. `--retain` on `run` and `run-experiment`

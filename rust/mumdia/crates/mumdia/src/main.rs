@@ -697,7 +697,8 @@ enum Cmd {
         /// What the finished output directory keeps: `all` (everything), `viewer` (the
         /// results, the evidence tables and the converted spectra), `evidence` (`viewer`
         /// without the MS1 peak table and with the MS2 peak table thinned to the apex scans
-        /// of the scored rows; the default) or `results`; overrides `output.retain`
+        /// of the scored rows at `run_psm_q` of 5% or better; the default) or `results`;
+        /// overrides `output.retain`
         /// (docs/01, "Output retention"). Pass `all` to re-run a search stage on the
         /// finished directory.
         #[arg(long, value_enum)]
@@ -749,7 +750,8 @@ enum Cmd {
         /// What the finished output directory keeps: `all` (everything), `viewer` (the
         /// results, the evidence tables and the converted spectra), `evidence` (`viewer`
         /// without the MS1 peak table and with the MS2 peak table thinned to the apex scans
-        /// of the scored rows; the default) or `results`; overrides `output.retain`
+        /// of the scored rows at `run_psm_q` of 5% or better; the default) or `results`;
+        /// overrides `output.retain`
         /// (docs/01, "Output retention"). Pass `all` to re-run a search stage on the
         /// finished directory.
         #[arg(long, value_enum)]

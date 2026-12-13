@@ -251,7 +251,7 @@ supersedes, and the converted spectra. Four retention tiers name what to keep, a
 | tier | keeps | who reads it |
 |---|---|---|
 | `results` | the manifest and configuration, `scored_combined.parquet`, each run's `scored.parquet`, `peptide_quant`, `protein_group_quant`, `fragment_quant`, `quant_fragments`, `localisation`, the `lfq_maxlfq*` matrices, `quant_normalisation`, `peptides.tsv`, `proteins.tsv`, `sites.tsv`, `second_pass/library/`, and every `.json` and `.tsv` file (`cal.json`, `*.masscal.json` and the `.report.json` / `.schema.json` / `.summary.json` of every table, removed tables included) | users, `mumdia report --experiment-dir` |
-| `evidence` | `results`, the evidence tables (`run_windows`, `chromatograms`, `features`, `psms_competed`, `psms_extracted` and its `.peaks.parquet`, `seed_psms`), the two small tables of `<run>/spectra/` (`isolation_windows`, `ms2_to_ms1`) and `spectra_ms2.parquet` thinned to the apex scans: every scan row, with peaks only where a scored row has its apex | a viewer's chromatograms, scores and features and the spectrum of each identification's apex scan (every other scan is drawn empty); a `quant` re-run, that of a scanning-quadrupole run included (it reads the Q1 sweep from scalar columns of `spectra_ms2`); `mumdia mobilogram` (which also needs the `.d`) |
+| `evidence` | `results`, the evidence tables (`run_windows`, `chromatograms`, `features`, `psms_competed`, `psms_extracted` and its `.peaks.parquet`, `seed_psms`), the two small tables of `<run>/spectra/` (`isolation_windows`, `ms2_to_ms1`) and `spectra_ms2.parquet` thinned to the apex scans: every scan row, with peaks only where a scored row at `run_psm_q` of 5% or better has its apex | a viewer's chromatograms, scores and features and the spectrum of each identification's apex scan (every other scan is drawn empty); a `quant` re-run, that of a scanning-quadrupole run included (it reads the Q1 sweep from scalar columns of `spectra_ms2`); `mumdia mobilogram` (which also needs the `.d`) |
 | `viewer` | `evidence` with the full converted peak tables (`<run>/spectra/spectra_ms1.parquet` and `spectra_ms2.parquet`) | a viewer's spectrum of any scan, `localise --experiment-dir`, a standalone search stage on the run's spectra |
 | `all` | everything the engine writes (the default before `evidence` was) | debugging, stage re-runs from intermediates, the first pass's tables of an experiment, a library copy with recalibrated retention times to search other files with |
 
@@ -259,10 +259,15 @@ supersedes, and the converted spectra. Four retention tiers name what to keep, a
 `mumdia convert` on the input, with the run's conversion settings, writes them. On an 18-run scanning-quadrupole experiment
 (33 min runs, 557,260 MS2 spectra a run) `viewer` kept 182.1 GB, of which 174.7 GB were the
 peak tables, 6.1 GB the second pass's evidence and 1.3 GB the results (hard links counted once);
-`evidence` keeps about 33 GB: 7.4 GB without the MS2 peak tables, and one run's table, thinned
-with the script, went from 10.43 GB to 1.40 GB (49,595 of 557,260 scans keep their peaks, 12.3% of
-the peaks; 67 s and 1.1 GB of memory on a loaded server). The 33 GB is that one table's size
-taken for all 18 runs, not a measurement of each. The engine thins up to eight tables at a time
+`evidence` keeps about 28 GB: 7.4 GB without the MS2 peak tables, and one run's table, thinned
+with the script, went from 10.43 GB to 1.13 GB (39,227 of 557,260 scans keep their peaks, 9.7% of
+the peaks). The 28 GB is that one table's size taken for all 18 runs, not a measurement of each.
+The tier saves much less without a second pass, because the first pass's tables are then the
+evidence and stay: a single run of the same acquisition through the engine held 28.5 GB under
+`evidence` with the MS2 table thinned on every scored row (8.66 GB), and the same table thinned at
+the cut is 0.91 GB, so about 21 GB against 31 GB for `all`, most of it `features.parquet`
+(10.8 GB) and `chromatograms.parquet` (7.9 GB). The engine thinned that 10.43 GB table in about
+2.4 min. The engine thins up to eight tables at a time
 at the end of the run, and each needs room for its thinned copy until the rename.
 
 `evidence` removes `spectra_ms1.parquet` and thins `spectra_ms2.parquet` in place
@@ -271,12 +276,15 @@ and every row and every scalar column (`scan_index`, `id`, `rt_seconds`, the win
 `q1_cycle` and `q1_step` when present) in the same order. Only the peak lists change (`mz`,
 `intensity`, and the per-peak `im` of a diaPASEF table): a scan keeps them when its `rt_seconds`
 is, bit for bit, the `apex_rt` of at least one row of the run's final scored table
-(`<run>/scored.parquet` in an experiment, `psms_scored.parquet` in a single run; every row
-counts, decoys and rejected rows included), and every other scan gets empty lists. A viewer
-therefore still draws the spectrum at the apex of each scored row and draws an empty spectrum
-anywhere else. The table is rewritten one batch of scans at a time into a temporary file beside
+(`<run>/scored.parquet` in an experiment, `psms_scored.parquet` in a single run) at `run_psm_q`
+of 5% or better, targets and decoys, and every other scan gets empty lists. A viewer therefore
+still draws the spectrum at the apex of each such row and draws an empty spectrum anywhere else,
+the apex of a row past the cut included. The cut is what keeps the table small without a second
+pass: the scored table of a single run holds every first-pass candidate, and on one run its 3.04 M
+rows put an apex on 57.0% of the MS2 scans (71.8% of the peaks), against 5.5% (7.6%) for the rows
+at the cut. The table is rewritten one batch of scans at a time into a temporary file beside
 it and renamed over it, so the run needs room for the thinned copy but never holds the table in
-memory. A run whose scored table is missing or has no `apex_rt` is not thinned: its MS2 table is
+memory. A run whose scored table is missing or has no `apex_rt` or no q column is not thinned: its MS2 table is
 removed with a warning.
 
 A thinned table would read as a run with almost no signal, so it is marked and refused. Its
@@ -324,7 +332,8 @@ What the default therefore leaves out of a finished directory, and what needs `-
   `prescreen`, `localise`, and so `localise --experiment-dir`): the MS2 peak table is thinned
   and the readers refuse it. `--retain viewer` keeps the full peak tables as well, and
   `mumdia convert` on the input writes them again;
-- the spectrum of a scan that is no scored row's apex, and any MS1 spectrum, in a viewer;
+- the spectrum of a scan that is not the apex of a scored row at `run_psm_q` of 5% or better,
+  and any MS1 spectrum, in a viewer;
 - the first pass of an experiment: `first_pass/scored_combined.parquet` and, when the second
   pass applied, the first pass's per-run evidence tables;
 - the library copies with recalibrated retention times (`_deeplc`, `_multihead` and the

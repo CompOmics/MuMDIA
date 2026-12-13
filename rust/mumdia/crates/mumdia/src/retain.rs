@@ -11,7 +11,8 @@
 //! removed tables stay, so the provenance of what was computed survives what was deleted.
 //!
 //! One file is rewritten rather than removed: under `evidence` each run's
-//! `spectra_ms2.parquet` is thinned in place to the apex scans of its scored rows ([`thin`]).
+//! `spectra_ms2.parquet` is thinned in place to the apex scans of its scored rows at
+//! `run_psm_q <= ` [`THIN_Q_MAX`] ([`thin`]).
 
 use anyhow::{Context, Result};
 use mumdia_core::config::Retain;
@@ -410,18 +411,34 @@ pub fn plan(
     }))
 }
 
-/// The `apex_rt` values of the scored table `scored`, as bits. `None` when the table is
-/// missing or has no such column.
+/// Largest `run_psm_q` of a scored row whose apex scan keeps its peaks under `evidence`,
+/// targets and decoys alike. Without a cut a run with no second pass keeps most of its scans,
+/// because its scored table holds every first-pass candidate: measured on one run, 3.04 M
+/// scored rows put an apex on 57.0% of the MS2 scans (71.8% of the peaks), and the rows at
+/// this cut on 5.5% (7.6%). `scripts/prune_outputs.py` carries the same value.
+pub const THIN_Q_MAX: f64 = 0.05;
+
+/// The `apex_rt` values, as bits, of the rows of the scored table `scored` at `run_psm_q <=`
+/// [`THIN_Q_MAX`] (`q_value` in a table without that column). `None` when the table is
+/// missing or has no `apex_rt` or no q column.
 fn apex_rt_bits(scored: &Path) -> Result<Option<BTreeSet<u64>>> {
     if !scored.is_file() {
         return Ok(None);
     }
     let t = mumdia_io::table::TableFile::open(&scored.to_string_lossy())?;
-    if !t.has_column("apex_rt") {
+    let q = ["run_psm_q", "q_value"]
+        .into_iter()
+        .find(|c| t.has_column(c));
+    let (true, Some(q)) = (t.has_column("apex_rt"), q) else {
         return Ok(None);
-    }
+    };
     Ok(Some(
-        t.f64("apex_rt")?.into_iter().map(f64::to_bits).collect(),
+        t.f64("apex_rt")?
+            .into_iter()
+            .zip(t.f64(q)?)
+            .filter(|&(_, q)| q <= THIN_Q_MAX)
+            .map(|(rt, _)| rt.to_bits())
+            .collect(),
     ))
 }
 
@@ -429,8 +446,8 @@ fn apex_rt_bits(scored: &Path) -> Result<Option<BTreeSet<u64>>> {
 /// and move it in `r` from `removed` to `thinned` ([`crate::spectra::thin_ms2`]). A scan
 /// keeps its peaks when its retention time is, bit for bit, the `apex_rt` of a row of the
 /// run's final scored table (`<run>/scored.parquet` in an experiment, `psms_scored.parquet`
-/// in a single run; every row, decoys and rejected rows included). A run without that table
-/// or column keeps the plan: its peak table is removed, with a warning. Called after
+/// in a single run) at `run_psm_q <=` [`THIN_Q_MAX`], targets and decoys. A run without that
+/// table or its columns keeps the plan: its peak table is removed, with a warning. Called after
 /// [`plan`] and before the manifest is written, so the manifest records the result; a
 /// failure is the run's.
 /// The runs' tables are thinned `THIN_IN_FLIGHT` (8) at a time.
@@ -460,7 +477,7 @@ pub fn thin(out_dir: &Path, layout: &Layout, r: &mut Option<Retention>) -> Resul
             warn!(
                 table = %path.display(),
                 scored = %scored.display(),
-                "output.retain = evidence: no scored table with apex_rt, so the peak table is removed rather than thinned"
+                "output.retain = evidence: no scored table with apex_rt and run_psm_q, so the peak table is removed rather than thinned"
             );
             r.removed.push(f);
             continue;
@@ -928,10 +945,15 @@ mod tests {
         }
         .write_for(&ms2)
         .unwrap();
-        // Run a: two rows at one apex and one at another. Run b: a scored table without apex_rt.
+        // Run a: two rows at one apex (one of them past the q cut), one at another on the
+        // cut, and one past the cut at a scan of its own, which keeps no peaks. Run b: a
+        // scored table without apex_rt.
         write_table(
             &at("a/scored.parquet"),
-            vec![Col::F64("apex_rt".into(), vec![2.0, 2.0, 4.0])],
+            vec![
+                Col::F64("apex_rt".into(), vec![2.0, 2.0, 4.0, 3.0]),
+                Col::F64("run_psm_q".into(), vec![0.01, 0.2, THIN_Q_MAX, 0.06]),
+            ],
         )
         .unwrap();
         write_table(

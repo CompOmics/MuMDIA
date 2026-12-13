@@ -131,7 +131,8 @@ pub struct Retention {
 }
 
 /// A `spectra_ms2.parquet` the `evidence` tier thinned in place: every row kept, the peak
-/// lists kept only for the apex scans of the run's scored rows (`mumdia::retain::thin`).
+/// lists kept only for the apex scans of the run's scored rows at `run_psm_q` of 5% or better
+/// (`mumdia::retain::thin`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinnedFile {
     /// Relative to the output directory, `/`-separated.

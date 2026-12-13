@@ -1097,8 +1097,8 @@ import pyarrow.parquet as pq
 w = sys.argv[1]
 def thinned_table(d, run):
     """Check `<d>/<run>/spectra/spectra_ms2.parquet` against the unpruned run's table: the
-    marker, every row and scalar column, the peak lists of the scans at an `apex_rt` of the
-    run's scored table (bit for bit), and empty lists everywhere else. Returns the table and
+    marker, every row and scalar column, the peak lists of the scans at the `apex_rt` (bit for
+    bit) of a row of the run's scored table at run_psm_q <= 0.05, and empty lists everywhere else. Returns the table and
     the number of scans that kept their peaks."""
     path = f"{d}/{run}/spectra/spectra_ms2.parquet"
     meta = pq.read_metadata(path).metadata
@@ -1107,8 +1107,8 @@ def thinned_table(d, run):
     t, full = pq.read_table(path), pq.read_table(f"{w}/exp/{run}/spectra/spectra_ms2.parquet")
     assert t.num_rows == full.num_rows and t.schema.equals(full.schema), path
     bits = lambda x: struct.pack("<d", x)
-    apex = {bits(x) for x in
-            pq.read_table(f"{w}/exp/{run}/scored.parquet", columns=["apex_rt"]).column(0).to_pylist()}
+    sc = pq.read_table(f"{w}/exp/{run}/scored.parquet", columns=["apex_rt", "run_psm_q"]).to_pydict()
+    apex = {bits(x) for x, q in zip(sc["apex_rt"], sc["run_psm_q"]) if q <= 0.05}
     keep = [bits(x) in apex for x in full["rt_seconds"].to_pylist()]
     assert any(keep), f"{path}: no scan is an apex scan"
     for name in full.column_names:

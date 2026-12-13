@@ -193,9 +193,13 @@ def test_evidence_thins_the_ms2_table_to_the_apex_scans(tmp_path):
     ms2 = out / "r0" / "spectra" / "spectra_ms2.parquet"
     report = ms2.with_name(ms2.name + ".report.json")
     report.write_text(json.dumps({"content_hash": "full", "stats": {}}))
-    # r0: two rows at one apex, one at another, one at no scan, one null. r1: no apex_rt.
-    pq.write_table(pa.table({"apex_rt": pa.array([2.0, 2.0, 5.0, 9.0, None], pa.float64())}),
-                   out / "r0" / "scored.parquet")
+    # r0: two rows at one apex (one past the q cut), one at another on the cut, one at no
+    # scan, one null, and one past the cut at a scan of its own, which keeps no peaks.
+    # r1: no apex_rt.
+    pq.write_table(pa.table({
+        "apex_rt": pa.array([2.0, 2.0, 5.0, 9.0, None, 1.0], pa.float64()),
+        "run_psm_q": pa.array([0.01, 0.5, prune.THIN_Q_MAX, 0.01, 0.01, 0.06], pa.float64()),
+    }), out / "r0" / "scored.parquet")
     pq.write_table(pa.table({"score": [1.0]}), out / "r1" / "scored.parquet")
     manifest = json.loads((out / "experiment_manifest.json").read_text())
     manifest["artifacts"]["ms2"] = {"path": "out/r0/spectra/spectra_ms2.parquet",
