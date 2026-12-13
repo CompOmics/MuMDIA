@@ -153,8 +153,13 @@ mumdia run --lib-precursors lib_precursors.parquet --lib-fragments lib_fragments
 
 Use a fresh output directory: `run` always recomputes its outputs (`predict_frag.library_cache`
 and `rt_im_train.deeplc_projection_cache` default to `"auto"` to reuse FASTA libraries and
-DeepLC base projections across runs, and `output.retain` controls intermediate file cleanup:
-`full`, `viewer`, `results`, or `minimal`). Building an imported library (predicted library,
+DeepLC base projections across runs). A finished directory keeps the results and the
+evidence tables (`output.retain = evidence`, the default): the intermediates, the first
+pass's tables of an experiment and the MS1 peak table are removed, and the MS2 peak table
+keeps its peaks only for the apex scans of the scored rows. `--retain all` keeps everything,
+which re-running a search stage on the directory needs; `viewer` and `results` are the other
+tiers ([`docs/01_overview_and_dataflow.md`](docs/01_overview_and_dataflow.md), "Output
+retention"). Building an imported library (predicted library,
 import, paired decoys with predicted spectra) is described in
 [`docs/13_sidecars.md`](docs/13_sidecars.md#dia-nn-recipe-offline-license-clean), and
 [`configs/README.md`](configs/README.md) explains every example configuration.

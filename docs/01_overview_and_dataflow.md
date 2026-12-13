@@ -19,7 +19,10 @@ docs/18 B1). No stage shares in-memory state with another. `run` threads those
 file paths, invokes the optional DeepLC fine-tune between stages, writes the
 human-readable report, and records provenance. Most stage commands can therefore
 be run standalone on prior outputs, on a different configuration, or on
-hand-crafted minimal files.
+hand-crafted minimal files. The output directory of a finished `run` or
+`run-experiment` holds every stage's output only under `--retain all`: the default
+tier, `evidence`, keeps the results and the evidence tables, removes the
+intermediates and thins the MS2 peak table ("Output retention" below).
 
 `run` recomputes every stage on every invocation. There is no skip-if-exists and
 no resume: `run` calls each stage unconditionally and overwrites its outputs even
@@ -32,7 +35,9 @@ predict-frag, and DeepLC reuses its trunk projection
 (`rt_im_train.deeplc_projection_cache`). `MUMDIA_CACHE_DIR=off` turns both off
 (docs/14, "The engine's caches"). To reuse a
 prior artifact, invoke the downstream stage command standalone on it instead of
-rerunning `run`. Use a fresh output directory for each orchestrated run. Reusing
+rerunning `run`; when the artifact is to come from a finished directory, make that
+run with `--retain all` (or with the tier that keeps the artifact). Use a fresh
+output directory for each orchestrated run. Reusing
 one can leave a stale optional sidecar from an earlier configuration, and a
 failed rerun can leave an old manifest beside partially replaced outputs.
 
@@ -240,14 +245,15 @@ A run writes far more than anyone reads afterwards. On a six-run Astral experime
 directory is about 19.5 GB (plus 20.6 GB of mzML converted beside the vendor files) and on a
 twelve-run diaPASEF experiment about 50 GB, while the results are a quarter of a gigabyte. Most
 of the rest are the first pass's per-run tables, which the second pass of `run-experiment`
-supersedes, and the converted spectra. Four retention tiers name what to keep:
+supersedes, and the converted spectra. Four retention tiers name what to keep, and
+`evidence` is the default of `run` and `run-experiment`:
 
 | tier | keeps | who reads it |
 |---|---|---|
 | `results` | the manifest and configuration, `scored_combined.parquet`, each run's `scored.parquet`, `peptide_quant`, `protein_group_quant`, `fragment_quant`, `quant_fragments`, `localisation`, the `lfq_maxlfq*` matrices, `quant_normalisation`, `peptides.tsv`, `proteins.tsv`, `sites.tsv`, `second_pass/library/`, and every `.json` and `.tsv` file (`cal.json`, `*.masscal.json` and the `.report.json` / `.schema.json` / `.summary.json` of every table, removed tables included) | users, `mumdia report --experiment-dir` |
 | `evidence` | `results`, the evidence tables (`run_windows`, `chromatograms`, `features`, `psms_competed`, `psms_extracted` and its `.peaks.parquet`, `seed_psms`), the two small tables of `<run>/spectra/` (`isolation_windows`, `ms2_to_ms1`) and `spectra_ms2.parquet` thinned to the apex scans: every scan row, with peaks only where a scored row has its apex | a viewer's chromatograms, scores and features and the spectrum of each identification's apex scan (every other scan is drawn empty); a `quant` re-run, that of a scanning-quadrupole run included (it reads the Q1 sweep from scalar columns of `spectra_ms2`); `mumdia mobilogram` (which also needs the `.d`) |
 | `viewer` | `evidence` with the full converted peak tables (`<run>/spectra/spectra_ms1.parquet` and `spectra_ms2.parquet`) | a viewer's spectrum of any scan, `localise --experiment-dir`, a standalone search stage on the run's spectra |
-| `all` | everything (what the engine writes) | debugging, stage re-runs from intermediates |
+| `all` | everything the engine writes (the default before `evidence` was) | debugging, stage re-runs from intermediates, the first pass's tables of an experiment, a library copy with recalibrated retention times to search other files with |
 
 `evidence` exists because the peak tables are most of `viewer` and can be written again:
 `mumdia convert` on the input, with the run's conversion settings, writes them. On an 18-run scanning-quadrupole experiment
@@ -295,7 +301,9 @@ kept. In no tier are the library copies with recalibrated retention times
 directory is kept under `viewer` and `evidence` only when there is no second pass.
 
 The engine applies a tier itself with `output.retain = "all" | "viewer" | "evidence" | "results"` (default
-`all`, which removes nothing) or `--retain` on `run` and `run-experiment`. After a successful
+`evidence`; `all` removes nothing and writes no `retention` block, so the directory and the
+manifest are what they were before the key existed) or `--retain` on `run` and
+`run-experiment`. After a successful
 run it writes the manifest with a `retention` block that lists every file the tier removes
 (relative path, class, size and the content hash the manifest recorded for it, plus
 `bytes_removed`, `bytes_freed` and whether the second pass applied), then removes them and the
@@ -308,6 +316,34 @@ part of the canonical configuration: it decides which files stay, not what any o
 contains, so the configuration hash and the bytes of every kept artifact are the same under
 every tier, and only the manifest gains the `retention` block. The one exception is the MS2
 peak table `evidence` thins, with its report.
+
+What the default therefore leaves out of a finished directory, and what needs `--retain all`
+(or `"output": {"retain": "all"}`) on the run that is to provide it:
+
+- a standalone search stage on the run's spectra (`search-seed`, `extract`, `prescan`,
+  `prescreen`, `localise`, and so `localise --experiment-dir`): the MS2 peak table is thinned
+  and the readers refuse it. `--retain viewer` keeps the full peak tables as well, and
+  `mumdia convert` on the input writes them again;
+- the spectrum of a scan that is no scored row's apex, and any MS1 spectrum, in a viewer;
+- the first pass of an experiment: `first_pass/scored_combined.parquet` and, when the second
+  pass applied, the first pass's per-run evidence tables;
+- the library copies with recalibrated retention times (`_deeplc`, `_multihead` and the
+  fine-tuned `_ft`, which a once-per-library fine-tune hands to later runs), `rt_bootstrap/`
+  tables, `peptides.parquet` and `peptidoforms.parquet`, and, when a second pass applied, the
+  FASTA-built library at the experiment root. The library cache is not in the output
+  directory and is unaffected, so a later FASTA search with the same settings still finds
+  the library; a FASTA run without a cache logs the `--lib-*` reuse line with `--retain all`
+  when its tier would remove the library it names;
+- the two opt-in exports that the tiers below `all` remove from a run's directory: `run.pin` (`features.emit_pin`) and
+  `candidate_audit.parquet` (`extract.emit_candidate_audit`). A run that asks for either
+  below `all` warns at its start.
+
+A file the run was given as input is never removed, whatever its name: a library built into
+the directory by an earlier run and searched from it stays. `mumdia report
+--experiment-dir`, a `quant` re-run and `mumdia mobilogram` read only what `evidence` keeps.
+Thinning is work at the end of every run under the default (one pass over each run's MS2
+peak table, up to eight tables at a time); a benchmark that times whole runs should name its
+tier and compare arms on the same one.
 
 Below `all` the engine also removes, during the run, the files it would remove at the end
 and that nothing later in the run reads, which lowers the peak disk as well as the end state.
@@ -371,7 +407,9 @@ subcommand per stage plus the single-run `run` orchestrator, the experiment-wide
 `run-experiment` orchestrator (`main.rs:238`), and
 the utilities `inspect`/`report`/`doctor`. Each stage arm
 loads the config, hashes its canonical JSON into a `config_hash`, and calls the
-stage `run`; every stage command is runnable standalone on prior outputs. Flags
+stage `run`; every stage command is runnable standalone on prior outputs (those of
+a finished orchestrated run are all there under `--retain all`; "Output retention").
+Flags
 are `--kebab-case`; a `num_args = 1..` flag accepts several values.
 
 Which subcommands read `--config` (verified against `main.rs`):

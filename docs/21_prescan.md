@@ -178,6 +178,10 @@ Most of the remaining 38 s is reading the library and RT tables, not computing.
 
 ## Inputs and output
 
+On the output directory of a finished search this needs a search made with `--retain all`:
+the default retention tier thins `spectra_ms2.parquet`, which `prescan` then refuses, and
+removes the library copy with calibrated retention times (docs/01, "Output retention").
+
 ```
 mumdia prescan \
   --ms2 <spectra_ms2.parquet> \

@@ -119,15 +119,49 @@ echo "=== smoke: generate the fixture mzML"
 # 3. The full single-run orchestrator, from the FASTA, so digest runs inside `run`
 #    as well and the library it builds is compared against the one the fixture was
 #    generated from by construction.
+#    `--retain all`: the arms below read this directory's intermediates (`peptides.parquet`,
+#    the MS1 peak table, the full MS2 peaks for standalone stages), which the default tier
+#    (`output.retain = evidence`) removes or thins. Arm 4 runs the default.
 echo "=== smoke: run"
-"$BIN" run --fasta test_data/fixture.fasta --mzml "$work/fixture.mzML" \
+"$BIN" run --fasta test_data/fixture.fasta --mzml "$work/fixture.mzML" --retain all \
     --out-dir "$work/out" --config "$cfg" --threads 2
 
-# 4. A second run into a fresh directory, to assert byte-level determinism.
-echo "=== smoke: run again for determinism"
+# 4. A second run into a fresh directory, to assert byte-level determinism. It passes no
+#    `--retain`, so it is also the smoke's run of the DEFAULT tier, which must be `evidence`:
+#    the manifest says so, the intermediates and the MS1 peak table are gone, the MS2 peak
+#    table is thinned and marked, and every kept table is the `--retain all` run's, byte for
+#    byte, under the same configuration hash.
+echo "=== smoke: run again for determinism (the default tier, evidence)"
 "$BIN" run --fasta test_data/fixture.fasta --mzml "$work/fixture.mzML" \
     --out-dir "$work/out2" --config "$cfg" --threads 2 > "$work/run2.log" 2>&1 \
     || { tail -20 "$work/run2.log"; exit 1; }
+for f in psms_scored.parquet peptide_quant.parquet protein_group_quant.parquet features.parquet \
+         chromatograms.parquet psms_extracted.parquet seed_psms.parquet run_windows.parquet \
+         fragment_library_precursors.parquet fragment_library_fragments.parquet \
+         spectra/isolation_windows.parquet peptides.tsv precursors.tsv proteins.tsv; do
+    cmp -s "$work/out/$f" "$work/out2/$f" || { echo "the default tier changed or removed $f"; exit 1; }
+done
+"$PY" - "$work" <<'PYEOF'
+import json, os, sys
+import pyarrow.parquet as pq
+w = sys.argv[1]
+full, m = (json.load(open(f"{w}/{d}/manifest.json")) for d in ("out", "out2"))
+assert "retention" not in full, "--retain all wrote a retention block"
+r = m["retention"]
+assert r["tier"] == "evidence" and r["second_pass"] is False, r
+assert m["config_hash"] == full["config_hash"] and m["config_json"] == full["config_json"]
+assert '"output"' not in json.dumps(m["config_json"]), "output.retain reached the canonical configuration"
+removed = {f["path"] for f in r["removed"]}
+for rel in ("peptides.parquet", "peptidoforms.parquet", "spectra/spectra_ms1.parquet"):
+    assert rel in removed and not os.path.exists(f"{w}/out2/{rel}"), (rel, sorted(removed))
+    assert os.path.exists(f"{w}/out/{rel}"), f"--retain all removed {rel}"
+assert [f["path"] for f in r["thinned"]] == ["spectra/spectra_ms2.parquet"], r["thinned"]
+meta = lambda d: pq.read_metadata(f"{w}/{d}/spectra/spectra_ms2.parquet")
+assert meta("out2").metadata.get(b"mumdia.thinned") == b"apex_scans"
+assert b"mumdia.thinned" not in meta("out").metadata and meta("out").num_rows == meta("out2").num_rows
+print(f"    ok: the default tier is evidence: {len(removed)} files removed, 1 table thinned, "
+      f"the kept tables and the configuration hash are the --retain all run's")
+PYEOF
 
 # 4p. `prescreen.tag_prefilter`: the database-free tag prefilter runs on the peptidoforms
 #     before prediction, without retention times, and only its survivors are predicted; the
@@ -896,9 +930,12 @@ c = json.load(open(sys.argv[1]))
 c.setdefault("experiment", {}).update(parallel_runs=1, overlap_front_threads=0)
 json.dump(c, open(sys.argv[2], "w"), indent=2)
 PYEOF
+# `--retain all`: arm 5a reads `first_pass/`, arm 5r compares every tier against this
+# unpruned experiment and prunes a copy of it with the script, and later arms compare whole
+# directories with it. The default tier (`evidence`) is run in arms 5b and 5r.
 "$BIN" run-experiment --fasta test_data/fixture.fasta \
     --mzml "$work/fixture.mzML" --mzml "$work/fixture_b.mzML" \
-    --run-names a --run-names b \
+    --run-names a --run-names b --retain all \
     --out-dir "$work/exp" --config "$work/exp_seq.json" > "$work/exp.log" 2>&1 \
     || { tail -30 "$work/exp.log"; exit 1; }
 # The experiment-wide report once more, at a looser threshold, through the standalone
@@ -956,7 +993,10 @@ PYEOF
 #     enough) and the extraction gate open (gate_min_score 0) give the second pass chance
 #     decoys, so it applies: the experiment's scored table is then the second pass's rescore,
 #     and quant must read the second pass's chromatograms, whose candidate ids are the
-#     empirical library's.
+#     empirical library's. The run passes no `--retain`, so it is also the default tier
+#     (`evidence`) under an applied second pass: the first pass's per-run evidence,
+#     `first_pass/` and the FASTA-built library at the root are gone, the second pass's
+#     evidence and empirical library stay, and each run's MS2 peak table is thinned.
 echo "=== smoke: second pass applied"
 "$PY" ci/make_fixture_mzml.py \
     --precursors "$work/lib_prec.parquet" --fragments "$work/lib_frag.parquet" \
@@ -994,6 +1034,28 @@ for run in ("a", "b"):
     n += len(ids)
 print(f"    ok: second pass applied; {n} quantified precursors, all empirical-library ids "
       f"with second-pass chromatograms")
+import os
+r = m["retention"]
+assert r["tier"] == "evidence" and r["second_pass"] is True, r
+removed = {f["path"] for f in r["removed"]}
+gone = ["first_pass/scored_combined.parquet", "fragment_library_precursors.parquet",
+        "fragment_library_fragments.parquet", "peptides.parquet", "peptidoforms.parquet"]
+for run in ("a", "b"):
+    gone += [f"{run}/{t}" for t in ("chromatograms.parquet", "features.parquet",
+                                    "psms_extracted.parquet", "run_windows.parquet",
+                                    "spectra/spectra_ms1.parquet")]
+    for rel in (f"second_pass/{run}/features.parquet", f"second_pass/{run}/run_windows.parquet",
+                f"{run}/scored.parquet", f"{run}/cal.json", f"{run}/spectra/isolation_windows.parquet"):
+        assert os.path.exists(f"{d}/{rel}"), f"the default tier removed {rel}"
+    ms2 = pq.read_metadata(f"{d}/{run}/spectra/spectra_ms2.parquet").metadata
+    assert ms2.get(b"mumdia.thinned") == b"apex_scans", sorted(ms2)
+for rel in gone:
+    assert rel in removed and not os.path.exists(f"{d}/{rel}"), f"the default tier kept {rel}"
+assert not os.path.exists(f"{d}/first_pass/scored_combined.parquet")
+assert os.path.exists(f"{d}/first_pass/scored_combined.parquet.report.json")
+assert {f["path"] for f in r["thinned"]} == {f"{run}/spectra/spectra_ms2.parquet" for run in "ab"}
+print(f"    ok: the default tier under an applied second pass: {len(removed)} files removed, "
+      f"2 tables thinned, the second pass's evidence kept")
 PYEOF
 
 # 5r. `output.retain` (docs/01, "Output retention"): the same experiment at `viewer`, at
@@ -1020,6 +1082,11 @@ done
 for f in psms_scored.parquet peptide_quant.parquet protein_group_quant.parquet peptides.tsv precursors.tsv; do
     cmp -s "$work/out/$f" "$work/out_retain/$f" || { echo "run --retain results changed $f"; exit 1; }
 done
+# No `--retain`: the default must leave what `--retain evidence` leaves.
+"$BIN" run-experiment --fasta test_data/fixture.fasta \
+    --mzml "$work/fixture.mzML" --mzml "$work/fixture_b.mzML" --run-names a --run-names b \
+    --out-dir "$work/exp_default" --config "$work/exp_seq.json" > "$work/exp_default.log" 2>&1 \
+    || { tail -30 "$work/exp_default.log"; echo "run-experiment at the default tier failed"; exit 1; }
 rm -rf "$work/exp_pruned"
 cp -r "$work/exp" "$work/exp_pruned"
 "$PY" scripts/prune_outputs.py "$work/exp_pruned" --tier evidence --apply > "$work/exp_pruned.log" 2>&1 \
@@ -1109,6 +1176,19 @@ for tier in ("viewer", "evidence", "results"):
     assert tier == "evidence" or "thinned" not in r, r["thinned"]
     assert m["config_hash"] == json.load(open(f"{w}/exp/experiment_manifest.json"))["config_hash"]
     print(f"    ok: --retain {tier}: {len(removed)} files removed, {r['bytes_freed']} bytes freed")
+# The default tier is `evidence`: the same retention block and the same files.
+files = lambda d: sorted(os.path.relpath(os.path.join(p, n), d).replace(os.sep, "/")
+                         for p, _, ns in os.walk(d) for n in ns)
+dflt, evid = f"{w}/exp_default", f"{w}/exp_evidence"
+assert files(dflt) == files(evid), sorted(set(files(dflt)) ^ set(files(evid)))
+md, me = (json.load(open(f"{x}/experiment_manifest.json")) for x in (dflt, evid))
+assert md["retention"] == me["retention"], "the default tier's retention block is not evidence's"
+assert md["config_hash"] == me["config_hash"]
+for rel in ("scored_combined.parquet", "a/scored.parquet", "a/chromatograms.parquet",
+            "a/features.parquet", "a/spectra/spectra_ms2.parquet", "b/peptide_quant.parquet"):
+    assert open(f"{dflt}/{rel}", "rb").read() == open(f"{evid}/{rel}", "rb").read(), rel
+assert "retention" not in json.load(open(f"{w}/exp/experiment_manifest.json"))
+print(f"    ok: run-experiment without --retain is --retain evidence ({len(files(dflt))} files)")
 s = json.load(open(f"{w}/out_retain/manifest.json"))
 assert s["retention"]["tier"] == "results", s.get("retention")
 gone(f"{w}/out_retain", ev + ["spectra/spectra_ms2.parquet"])
@@ -1270,9 +1350,11 @@ c = json.load(open(sys.argv[1]))
 c.setdefault("experiment", {})["parallel_runs"] = 2
 json.dump(c, open(sys.argv[2], "w"), indent=2)
 PYEOF
+# `--retain all` on the experiments of this arm: every table a scheduler writes is compared,
+# the intermediates and `first_pass/` included, which the default tier removes.
 "$BIN" run-experiment --fasta test_data/fixture.fasta \
     --mzml "$work/fixture.mzML" --mzml "$work/fixture_b.mzML" \
-    --run-names a --run-names b \
+    --run-names a --run-names b --retain all \
     --out-dir "$work/exp_par" --config "$work/exp_par.json" > "$work/exp_par.log" 2>&1 \
     || { tail -30 "$work/exp_par.log"; echo "run-experiment with parallel_runs = 2 failed"; exit 1; }
 grep -q "per-run chains in parallel" "$work/exp_par.log" \
@@ -1302,7 +1384,7 @@ done < "$work/exp_files.txt"
 cp "$work/fixture.mzML" "$work/fixture_c.mzML"
 "$BIN" run-experiment --fasta test_data/fixture.fasta \
     --mzml "$work/fixture.mzML" --mzml "$work/fixture_b.mzML" --mzml "$work/fixture_c.mzML" \
-    --run-names a --run-names b --run-names c \
+    --run-names a --run-names b --run-names c --retain all \
     --out-dir "$work/exp3" --config "$work/exp_seq.json" > "$work/exp3.log" 2>&1 \
     || { tail -30 "$work/exp3.log"; echo "the three-run sequential experiment failed"; exit 1; }
 "$PY" - "$cfg" "$work/exp_auto.json" <<'PYEOF'
@@ -1313,7 +1395,7 @@ json.dump(c, open(sys.argv[2], "w"), indent=2)
 PYEOF
 "$BIN" run-experiment --fasta test_data/fixture.fasta \
     --mzml "$work/fixture.mzML" --mzml "$work/fixture_b.mzML" --mzml "$work/fixture_c.mzML" \
-    --run-names a --run-names b --run-names c --threads 32 \
+    --run-names a --run-names b --run-names c --threads 32 --retain all \
     --out-dir "$work/exp_auto" --config "$work/exp_auto.json" > "$work/exp_auto.log" 2>&1 \
     || { tail -30 "$work/exp_auto.log"; echo "run-experiment with parallel_runs = auto failed"; exit 1; }
 case "$(uname -s)" in
@@ -1636,9 +1718,12 @@ PYEOF
 )
 stub_site="${stub_env%$'\r'}"
 # One stub call log per arm; each command below runs with the stub on PYTHONPATH only.
+# Every command given to it is a `run` or a `run-experiment`, and gets `--retain all`: the
+# assertions below read the library copies with recalibrated retention times and the
+# `rt_bootstrap/` tables, which the default tier removes.
 stub_run() {
     local name="$1"; shift
-    PYTHONPATH="$stub_site" MUMDIA_STUB_DEEPLC_LOG="$stub/$name.calls.jsonl" "$@" \
+    PYTHONPATH="$stub_site" MUMDIA_STUB_DEEPLC_LOG="$stub/$name.calls.jsonl" "$@" --retain all \
         > "$stub/$name.log" 2>&1
 }
 stub_experiment() {

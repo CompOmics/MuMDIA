@@ -323,6 +323,11 @@ under `localisation_experiment` and the file under `sites`.
 # inside a search
 {"localise": {"enabled": true}}
 
+# The commands below read every MS2 scan near an apex, so the finished search must have
+# kept the full MS2 peak table: --retain viewer or --retain all. The default tier,
+# evidence, thins it, and localise then stops with an error that says so; `mumdia convert`
+# on the input, into the run's spectra/ directory, writes the full table again.
+
 # on a finished single run
 mumdia localise --psms-scored run/psms_scored.parquet \
   --spectra-ms2 run/spectra/spectra_ms2.parquet \

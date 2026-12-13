@@ -1161,7 +1161,7 @@ The default `mbr.strategy = second_pass` adds these to an experiment directory
 
 | path | content |
 |---|---|
-| `first_pass/scored_combined.parquet` | the pooled first pass, `psms_scored` schema |
+| `first_pass/scored_combined.parquet` | the pooled first pass, `psms_scored` schema; in a finished directory only under `--retain all` (docs/01, "Output retention"), its `.report.json` under every tier |
 | `second_pass/library/lib_precursors.parquet` | `fragment_library_precursors`: the first library's rows of every experiment-wide accepted target and its paired decoy, ids contiguous from 0, `predicted_irt` = cross-run consensus (s, reference run's scale); on an experiment with ion mobility and a library with `predicted_im`, `predicted_im` = cross-run consensus apex 1/K0 (reference run's scale), the decoy taking its target's value in both columns |
 | `second_pass/library/lib_fragments.parquet` | `fragment_library_fragments` of those rows, ids remapped |
 | `second_pass/library/entries.parquet` | `candidate_id` (u32) of the first library's rows kept |
@@ -1291,7 +1291,7 @@ provenance for reproducibility. Top-level `Manifest`:
 | `inputs` | object | map of input role to `{path, bytes, content_hash}` |
 | `model_identities` | object | map of role (`rt_predictor`, `fragment_predictor`, `rescorer`, `feature_schema_id`) to identity string |
 | `artifacts` | object | map of logical name to `ArtifactRecord` |
-| `retention` | string / enum | output retention tier (`full`, `viewer`, `results`, `minimal`) |
+| `retention` | object | what `output.retain` removed and thinned: `tier` (`viewer`, `evidence` or `results`), `second_pass`, `bytes_removed`, `bytes_freed`, `removed` and, under `evidence`, `thinned` (docs/01, "Output retention"). Written by default, since the default tier is `evidence`; absent under `--retain all` |
 | `tdf_min_points_auto` | boolean | whether diaPASEF minimum cluster points resolved automatically (skipped when false) |
 | `protein_annotations_missing` | object | only for a search from a library without protein annotations ("protein_annotations" above): `lib_precursors`, the library, and `warning`, the text the search logged; `run-experiment` writes it in the `experiment` block of `experiment_manifest.json` |
 | `rt_calibration_missing` | array | only when the run had no retention-time calibration: one `{run, pass, calibration_status, n_train, cal_json}` per uncalibrated run (`stages/rt_health.rs`); `run-experiment` writes it in the `experiment` block of `experiment_manifest.json`, with `pass` `first_pass` or `second_pass` |

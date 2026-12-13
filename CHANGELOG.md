@@ -291,12 +291,61 @@ than a number. Both are recorded in every run's `manifest.json`.
   `evidence` about 33 GB (`all`: 1,079.8 GB; `results`: 1.3 GB): 7.4 GB without the MS2 peak
   tables, and one run's table, thinned with the script, went from 10.43 GB to 1.40 GB (49,595
   of 557,260 scans keep their peaks; 67 s, 1.1 GB of memory). The engine thins up to eight
-  tables at a time at the end of the run. The default stays
-  `all`, and the kept files are byte-identical under every tier, except the thinned table and
+  tables at a time at the end of the run. It is the default tier (see Changed below), and the
+  kept files are byte-identical under every tier, except the thinned table and
   its report. The manifest's `retention` block lists a thinned table under `thinned` (sizes
   before and after, scans and scans kept, the full table's content hash) and a removed peak
   table under `removed` with the new class `spectra`. `prune_outputs.py --tier evidence
   --apply` thins a finished directory the same way and needs pyarrow for it.
+
+### Changed
+
+- **`output.retain` defaults to `evidence`** for `run` and `run-experiment`; it was `all`.
+  `--retain all`, or `"output": {"retain": "all"}`, restores the previous behaviour: the
+  same files and the same manifest, byte for byte.
+  - *What a finished directory no longer holds by default.* `spectra_ms1.parquet` and the
+    peaks of every MS2 scan that is no scored row's apex (`spectra_ms2.parquet` is thinned in
+    place and marked `mumdia.thinned`); `first_pass/scored_combined.parquet` and, when the
+    second pass applied, the first pass's per-run evidence tables; the library copies with
+    recalibrated retention times (`_deeplc`, `_multihead`, `_ft`), the tables of
+    `rt_bootstrap/`, `sidecar_work/`, `peptides.parquet`, `peptidoforms.parquet` and the other
+    intermediates; and, when a second pass applied, the FASTA-built
+    `fragment_library_*.parquet` at the experiment root. The results, the evidence tables
+    (the second pass's when one applied), the two small tables of `<run>/spectra/` and every
+    `.json` and `.tsv` file stay.
+  - *What needs `--retain all` on the search from now on.* A standalone search stage
+    (`search-seed`, `extract`, `prescan`, `prescreen`, `localise`) and `localise
+    --experiment-dir` on a finished directory: they stop at the thinned table with an error
+    that names the tier (`--retain viewer` also keeps the full peak tables, and `mumdia
+    convert` on the input writes them again). Reading the first pass's tables of an
+    experiment. The spectrum of a non-apex scan, or any MS1 spectrum, in a viewer. A
+    once-per-library fine-tune whose `_ft` table later searches read. Searching other files
+    with `--lib-precursors` / `--lib-fragments` on the FASTA-built library of an experiment's
+    output directory (the library cache is outside the directory and unaffected). The PIN
+    export of `features.emit_pin` and the audit table of `extract.emit_candidate_audit`,
+    which the tiers below `all` remove from a run's directory: a run that asks for either below `all` now warns at its start.
+    Any script that reads intermediates of a finished directory. `mumdia report --experiment-dir`, a
+    `quant` re-run and `mumdia mobilogram` run on a default directory as before.
+  - *What does not change.* The configuration hash (the key is never part of the canonical
+    configuration) and the bytes of every kept artifact, which are those of an `all` run;
+    the exceptions are the thinned MS2 table and its report. The manifest gains a `retention`
+    block by default, which lists every removed and thinned file with its size and content
+    hash. Thinning is work at the end of every run (one pass over each run's MS2 peak table,
+    up to eight at a time), so a benchmark that times whole runs should compare arms on one
+    tier.
+  - *Two fixes that the default made necessary.* No tier removes a file the run was given as
+    input: a library that lay in the output directory under the name of a FASTA-built one
+    (`fragment_library_precursors.parquet`, searched from the directory an earlier build
+    wrote it into) was removed under `results`, and under `viewer` and `evidence` once a
+    second pass applied. And the `--lib-*` reuse line a FASTA search logs when no library
+    cache is configured now points at the cache first and says to add `--retain all` when
+    the tier removes the library it names (`results`; `viewer` and `evidence` in
+    `run-experiment` when the second pass applies). Under `all` the line is unchanged.
+  - The desktop application passes no tier, so its searches end at `evidence`; its result
+    summary reads JSON sidecars that every tier keeps. `ci/smoke.sh` runs the default in a
+    single run, in an experiment and under an applied second pass, and gives `--retain all`
+    to the arms that read intermediates (docs/01_overview_and_dataflow.md, "Output
+    retention").
 
 ## [0.18.1] - 2026-12-07
 

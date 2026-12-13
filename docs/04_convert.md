@@ -61,6 +61,13 @@ builds the nullable inner `item` field, `table.rs:98` the nullable list column),
 but convert writes neither as null. An empty scan is a non-null empty list
 (`ListBuilder::append(true)` at `table.rs:131`).
 
+In the output directory of a finished `run` or `run-experiment` the two peak tables are
+what `convert` wrote only under `--retain viewer` or `--retain all`. The default tier,
+`evidence`, removes `spectra_ms1.parquet` and thins `spectra_ms2.parquet` in place to the
+apex scans of the run's scored rows, marked with the footer key `mumdia.thinned`; the
+engine's readers of the peaks refuse such a table, and `mumdia convert` on the input writes
+the full tables again (docs/01, "Output retention").
+
 ### `spectra_ms1.parquet` (`SPECTRA_MS1`, schema v1; written at `convert.rs:171`)
 
 | Column | Type | Meaning |
