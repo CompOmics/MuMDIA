@@ -104,6 +104,7 @@ fn preflight(p: &RunExperimentParams) -> Result<()> {
     // `python::resolve` ran first and refused every role this configuration requires
     // without a usable interpreter (`Role::required_by`).
     crate::stages::run::warn_without_deeplc(cfg);
+    crate::stages::run::warn_if_hybrid_library(p.lib_precursors, cfg);
     // Check the interpreters EXIST, not merely that the fields are set. The rescore runs
     // after every per-run chain, so on an 83-file batch a mistyped `rescore.python` used to
     // discard days of compute at the final stage. A wrong path is also the most likely error

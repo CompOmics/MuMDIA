@@ -91,6 +91,13 @@ fn diann_import(
     diann::import(Arc::clone(&state.diann), req)
 }
 
+/// Merge an empirical MS2 library into a predicted MuMDIA library without requiring DIA-NN.
+/// Progress is the library build's (`diann_build_state`).
+#[tauri::command(async)]
+fn diann_merge(state: tauri::State<'_, AppState>, req: diann::MergeRequest) -> Result<(), String> {
+    diann::merge(Arc::clone(&state.diann), req)
+}
+
 /// Progress of the library build, polled while it runs.
 #[tauri::command]
 fn diann_build_state(state: tauri::State<'_, AppState>) -> diann::BuildState {
@@ -1184,6 +1191,7 @@ fn main() {
             diann_acknowledge,
             diann_build,
             diann_import,
+            diann_merge,
             diann_build_state,
             thermo_status,
             thermo_install,
