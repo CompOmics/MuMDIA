@@ -487,6 +487,7 @@ const COMMON_SETTINGS = [
   ["compete.group_by", "Competition unit"],
   ["mbr.strategy", "Match-between-runs"],
   ["rescore.seeds", "Rescoring seeds"],
+  ["output.retain", "Files kept after a search"],
 ];
 
 // Load the schema and seed the form once. A setup can be saved or loaded while the first
