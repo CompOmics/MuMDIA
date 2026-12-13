@@ -295,8 +295,15 @@ than a number. Both are recorded in every run's `manifest.json`.
   method is still measured at 3% of its ions and unmeasured from 1% down. Of 2,161 mzML files
   of the benchmark collection, the four that were ZT Scan runs before are the four that are
   now, with the same half-widths; the probe takes 0.2 s a file at the median. A file whose
-  spectra state offsets is read for eight cycles instead of 10,000 spectra. No search of a
-  9.8 m/z method has been measured yet.
+  spectra state offsets is read for eight cycles instead of 10,000 spectra. The Q1 calibration
+  no longer refuses a sweep stepping 1.5 m/z or more (it asked for finer steps, so the first
+  search of a 9.8 m/z method stopped at `q1-calibrate`); it still refuses windows that do not
+  overlap. Measured on 18 runs of a 9.8 m/z method (250 pg of a three-species mix, imported
+  library, one seed), against 0.18.1 reading the same files as 340 stepped windows: 36,630 ->
+  40,868 precursors per run at `run_psm_q` 1% (+11.6%) and 5,928 -> 6,407 protein groups at an
+  unchanged decoy share of 1.0%, for 8.7 times the CPU time (extract), a largest process of
+  415 GB against 184 GB and twice the output. No entrapment was run, so the gain is a count
+  (docs/37, "The measured Q1 profile").
 
 ## [0.18.1] - 2026-12-07
 

@@ -118,7 +118,41 @@ from 1% down (`unmeasured_sweep`); a 5 ng run of the 4.6 m/z method measures 6.6
 0.03% and stays a ZT Scan run by its step below that. The restriction to strong peaks is what
 makes the failure an unmeasured file rather than a wrong measurement: with every peak counted,
 the same 9.8 m/z run measured 2.4 steps at 3% of its ions, because a peak of a few ions is in
-one spectrum by chance. No search of a 9.8 m/z method has been measured.
+one spectrum by chance.
+
+**A search of the 9.8 m/z method.** 18 runs of one ZenoTOF 8600 method (9.8 m/z window, 340
+positions, 40 samples a day, 250 pg of three mixes of human, yeast and E. coli, six replicates
+each), searched as one experiment on an imported library (4,993,303 targets with predicted
+reversed decoys, charge 2 to 4), one NN seed, once with 0.18.1, which reads the files as 340
+stepped windows of 1.96 m/z with the ZT Scan analysis off, and once with the measured profile,
+which reads 9.8 m/z windows with the analysis on. The two arms ran on two servers (96 and 128
+threads), so the wall times are not a pair; the CPU times are.
+
+| | stepped windows (0.18.1) | ZT Scan analysis | change |
+|---|---|---|---|
+| precursors per run, `run_psm_q` 1% (mean of 18) | 36,630 | 40,868 | +11.6% |
+| of which in the first pass | 28,013 | 30,911 | +10.3% |
+| stripped peptides per run | 30,196 | 33,524 | +11.0% |
+| decoy rows per target at that cut | 1.00% | 1.00% | |
+| experiment precursors, `precursor_q` 1% | 41,454 | 47,645 | +14.9% |
+| human / yeast / E. coli of those | 31,923 / 5,049 / 3,668 | 36,732 / 5,788 / 4,243 | +15.1% / +14.6% / +15.7% |
+| protein groups, `pg_q_value` 1% | 5,928 | 6,407 | +8.1% |
+| CPU time | 45.5 h | 396 h | x8.7 |
+| extract, summed over the 36 stage runs | 2.9 h | 52.6 h | x18 |
+| wall | 1 h 51 min (96 threads) | 10 h 36 min (128 threads) | |
+| largest process | 184 GB | 415 GB | x2.3 |
+| output directory (`chromatograms.parquet` a run) | 503 GB (7.8 GB) | 1,006 GB (35.3 GB) | x2.0 |
+
+The Q1 calibration of the first run fits a half-width of 5.34 m/z against the 4.9 read, with an
+edge of 8.8 m/z (4.5 steps), and 79% of the seed's
+fragment peaks belong by its decisions. On the 38,735 precursors both arms report, the median
+log2 ratios between the mixes are closer to zero with the analysis on (yeast 0.96 -> 0.87 and
+E. coli -1.80 -> -1.63 between the first two mixes, 3.28 -> 3.09 and -2.48 -> -2.30 between the
+first and third; human 0.01 to 0.02 in both) at a median CV over replicates of 11.5% against
+11.9%. The ratios the mixes were made at are not known here, so this is a difference between
+the arms, not an accuracy. What this does not settle: no entrapment was run on this method, so
+the added precursors are a count at an unchanged decoy share and not a validated gain; one
+seed; and the cost, nearly all of it extract's.
 
 **What is automatic.** Every key below is `"auto"` (or unset) by default and resolves once per
 search (`Config::resolve_ztscan`); on a ZT Scan search it takes the value in the second
@@ -1218,8 +1252,9 @@ ZT Scan card when deamidation of N or Q is selected for a ZT Scan run; nothing r
 
 ## 14. Open items
 
-- **A second acquisition, and known ratios.** Every number here is one ZenoTOF 8600 method on
-  one sample. The benchmark collection holds the ZenoTOF 7600+ ZT Scan DIA arms of PXD070049
+- **A second acquisition, and known ratios.** Every number here but the search of the 9.8 m/z
+  method under "The measured Q1 profile" (a count on one seed, without entrapment) is one
+  ZenoTOF 8600 method on one sample. The benchmark collection holds the ZenoTOF 7600+ ZT Scan DIA arms of PXD070049
   (10 Da windows on a 15 min gradient and 5 Da on 5 min, 50 ng; three human/yeast/E. coli
   conditions with known ratios, six replicates each, and single-species runs that serve as
   foreign-species nulls), which would settle both gates at once, but as `.wiff`/`.wiff2`
