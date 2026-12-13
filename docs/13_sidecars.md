@@ -115,7 +115,7 @@ For the mapping from each conda environment to the config field that points at i
 | `env/docker-deeplc.yml` | Docker env `deeplc`: `deeplc==4.5.1` (PyPI; the engine's floor is 4.5.0) + `im2deep>=2.0.0` + CPU torch (py3.11) |
 | `env/mumdia-rescore.yml` | Minimal portable env for the mokapot logreg rescore path (py3.12) |
 | `env/mumdia-deeplc.yml` | Portable local env for the DeepLC and IM2Deep sidecars: `deeplc==4.5.1` (`>= 4.5.0` floor) + `im2deep>=2.0.0` + CPU torch (py3.11) alongside MS2PIP 4.2.0 and torch 2.14.0 |
-| `env/mumdia-peptdeep.yml` | Portable local env for the AlphaPeptDeep sidecar: peptdeep 1.5.1 (py3.11), separate because it pins the alphabase stack. peptdeep requires `numpy<2`, and pyarrow 26 refuses NumPy 1.x at import, so the env pins `pyarrow<20` (19.0.1 verified) |
+| `env/mumdia-peptdeep.yml` | Portable local env for the AlphaPeptDeep sidecar: peptdeep 1.5.1 (py3.11), separate because it pins the alphabase stack. peptdeep requires `numpy<2`, and pyarrow 26 refuses NumPy 1.x at import, so the env pins `pyarrow>=23.0.1,<26` (matching `env/docker-rescore.yml`, closing `PYSEC-2026-113` and moving off `19.0.1`) |
 
 ## Inputs and outputs
 

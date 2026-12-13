@@ -273,6 +273,8 @@ details.advanced > summary .hint { font-weight: 400; margin-left: 8px; }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0 20px; }
 .grid2 .row label { width: 108px; }
 .dash { font-size: 12.5px; color: var(--ink-faint); }
+#libin-merge-pane { margin-top: 10px; }
+#libin-merge-pane .row label { width: 148px; }
 
 /* A log pane nested inside a card, which must not repeat the card's own frame. */
 .sub-card { margin-top: 12px; background: var(--sunk); }
