@@ -318,7 +318,8 @@ default since 2026-10-08), rolling-window apex (5) and RT prior
 `run` re-predicts the library iRT with the DeepLC base model
 (`fragment_library_precursors_deeplc.parquet`) and fits the multi-head calibration
 for this run (`fragment_library_precursors_multihead.parquet`); no `_ft` table is
-written. Both interpreters are `"auto"`, so they are
+written. Both copies are removed when the run ends unless it is given `--retain all`
+(docs/01, "Output retention"). Both interpreters are `"auto"`, so they are
 discovered from `MUMDIA_PYTHON_*`, an activated environment, or `PATH`, and a
 candidate is accepted only if it can import what the worker imports; name an
 absolute path instead if you prefer to pin one. Use a new output directory:

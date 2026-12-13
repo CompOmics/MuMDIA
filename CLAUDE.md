@@ -105,7 +105,9 @@ Key semantics:
   the engine binary, and skips digest, peptidoforms and predict-frag
   (`library_cache.rs`). Without it, a FASTA run logs the `--lib-*` command, with the
   `rt_im_train.library_irt` value that keeps its retention-time handling, that would
-  reuse the library it just built. `mumdia build-library` builds (or restores) that library
+  reuse the library it just built; when the run's retention tier removes that library
+  (`results`; `viewer` and `evidence` in `run-experiment` when the second pass applies) the
+  line points at the cache and says to add `--retain all`. `mumdia build-library` builds (or restores) that library
   without spectra through the same `stages/library_build.rs` as `run` and
   `run-experiment`, so a later FASTA search with the same settings hits the cache.
 - A FASTA search on the native predictors is refused before the digest (`run`,
@@ -119,7 +121,23 @@ Key semantics:
   the CI smoke, the Python-free tests); it is
   skipped from `canonical_json`, so hashes and artifacts do not move. The desktop blocks such a
   search and never passes the opt-in. Imported-library searches are unaffected.
-- Standalone stages can be reused manually because inputs are path-addressable.
+- Standalone stages can be reused manually because inputs are path-addressable. A finished
+  `run` / `run-experiment` directory holds every stage's output only under `--retain all`.
+  Since 2026-12-13, by the user's decision, `output.retain` defaults to `evidence`
+  (docs/01, "Output retention"): it keeps the results, the evidence tables (the second
+  pass's when one applied) and `spectra_ms2.parquet` thinned to the apex scans of the scored
+  rows at `run_psm_q` of 5% or better (footer key `mumdia.thinned`; the engine's readers of
+  the peaks refuse such a table and name `mumdia convert`), and removes `spectra_ms1.parquet`,
+  `first_pass/`, the first pass's per-run evidence under an applied second pass, the library
+  copies with recalibrated retention times (`_deeplc`, `_multihead`, `_ft`), `rt_bootstrap/`
+  tables, `peptides.parquet`, `peptidoforms.parquet`, `run.pin`, `candidate_audit.parquet`
+  and, under an applied second pass, the FASTA-built library at the experiment root. The key
+  is never in the canonical configuration, a run's own inputs are never removed, and every
+  kept artifact is byte-identical except the thinned table and its report. Measured on one
+  18-run scanning-quadrupole experiment: `all` 1,080 GB, `viewer` 182 GB, `evidence` about
+  28 GB, `results` 1.3 GB; a single run saves far less (about 21 GB against 31 GB), because
+  without a second pass the first pass's tables are the evidence. Benchmarks and anything
+  that reads intermediates, first-pass tables or full spectra pass `--retain all`.
 - Both `convert` and `run` default `--top-peaks-ms2` to `0` (uncapped). The cap
   is destructive: `convert.rs:76-79` keeps only the top N peaks per MS2 spectrum
   and bakes the truncation into the spectra artifact, and extract applies no cap
@@ -425,6 +443,8 @@ failure side in `docs/17_troubleshooting.md`:
   peptidoform, combined with the per-run LOESS calibration and
   `rt_im_train.finetune_deeplc = false`, measured equal or marginally better
   residuals than per-file fine-tuning while removing about 36 minutes per file.
+  Make the fine-tuning run with `--retain all`: the default tier removes
+  `fragment_library_precursors_ft.parquet` when the run ends.
   This does not license reusing a stale per-run `_ft` table built on a different
   file, which has previously underperformed a fresh fit.
 - The `cal.json` RT residuals are in-sample and optimistic. The loess is fit and
@@ -619,7 +639,8 @@ fine-tuning also is not guaranteed deterministic.
 - `run-experiment` overrides the configured `quant.q_filter` and gates per-run
   quant on the pooled `q_value`. It warns rather than doing so silently.
 - `run-experiment` matches between runs by default (`mbr.strategy = second_pass`, since
-  2026-10-13): the pooled first pass goes to `first_pass/`, its experiment-wide accepted
+  2026-10-13): the pooled first pass goes to `first_pass/` (kept in the finished directory under
+  `--retain all` only), its experiment-wide accepted
   targets and their paired decoys form an empirical library at cross-run consensus
   retention times, every run is searched again on it, and that pooled second pass is the
   experiment's `scored_combined.parquet`. Per run +8% (ProteoBench entrapment, FDP 0.95%

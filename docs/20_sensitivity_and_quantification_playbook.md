@@ -157,6 +157,11 @@ print("at cap:", float((n == CAP).mean()))
 print("p25/p50/p95/max:", n.quantile(0.25), n.median(), n.quantile(0.95), n.max())
 ```
 
+Read the table `mumdia convert` wrote, or the `spectra/spectra_ms2.parquet` of a search made
+with `--retain viewer` or `--retain all`. The default retention tier thins that table to the
+apex scans when the search ends (footer key `mumdia.thinned`), and a thinned table gives
+these percentiles for the wrong population.
+
 Interpretation:
 
 - a small saturated fraction means the cap is mostly inactive and safe to keep
@@ -193,7 +198,9 @@ the fine-tune plus whole-library iRT prediction over roughly 5M peptidoforms).
 This applies to a library fine-tuned once and re-predicted in full. It does not
 license reusing a stale per-run `_ft` table produced on a different file, which
 has previously underperformed a fresh per-run fit. Practical policy: for a
-multi-file experiment against one fixed library, fine-tune the library once, pass
+multi-file experiment against one fixed library, fine-tune the library once (with
+`--retain all`, or the default retention tier removes the `_ft` table at the end of that
+run), pass
 the fine-tuned library to every run, and set `finetune_deeplc = false`. For a
 single file, or when the library is changing, keep the per-run fine-tune. Either
 way, record which variant produced the library used, since the two are not
@@ -480,5 +487,9 @@ targets/decoys at thresholds:
 entrapment design and empirical FDP:
 known-ratio error/CV/missingness:
 normalization factors:
-output directory:
+output directory and retention tier (output.retain):
 ```
+
+Wall times of whole runs include the retention step at the end, which under the default
+tier (`evidence`) thins each run's MS2 peak table: compare arms on the same tier, and give a
+run `--retain all` when the analysis reads its intermediates or its first pass.

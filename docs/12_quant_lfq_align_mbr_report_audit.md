@@ -187,6 +187,11 @@ engine (`report --experiment-dir`, `localise --experiment-dir`, `output.retain`)
 names from `experiment.runs`, so an experiment written under either naming reads the same.
 
 ### second pass (`run-experiment`, `mbr.strategy = second_pass`)
+Of what follows, a finished directory keeps `second_pass/` under the default retention tier
+(`output.retain = evidence`). `first_pass/scored_combined.parquet` (its report stays) and,
+when the second pass applied, the first pass's per-run evidence tables in `<run>/` are
+removed; `--retain all` keeps them (docs/01, "Output retention").
+
 Writes, under the experiment directory: `first_pass/scored_combined.parquet` (the pooled
 first pass, schema `psms_scored`, with its `.report.json`); `second_pass/library/` holding
 `lib_precursors.parquet` and `lib_fragments.parquet` (library schemas, ids contiguous from

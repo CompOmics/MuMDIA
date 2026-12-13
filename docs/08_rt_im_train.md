@@ -432,7 +432,9 @@ points, not a rule; check it on your own data before relying on either sign. The
 What follows for the defaults: `auto` is the right default for a library with no fine-tune,
 because it beats the imported iRT by 4.0-4.7% on both acquisitions, is deterministic, and
 costs one prediction pass; the once-per-library fine-tune (`finetune_deeplc`, then reuse the
-`_ft` table with `library_irt = library`) remains the recommended extra step on a large
+`_ft` table with `library_irt = library`; make the fine-tuning run with `--retain all`,
+because the default retention tier removes the `_ft` table when the run ends) remains the
+recommended extra step on a large
 reference, worth +2.4% on HYE. The wide raw windows also cost compute: extract ran 10.6
 minutes at 24.6 GB against 5.9 minutes at 18.1 GB. The one-off prediction of the HYE library
 (4,910,158 unique stripped sequences, targets and reversed decoys) took 27 minutes on 64 CPU

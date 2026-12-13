@@ -79,6 +79,166 @@ pub(crate) fn list_col<'a>(b: &'a RecordBatch, name: &str) -> Result<ListF32<'a>
     ListF32::of(col, name)
 }
 
+/// Footer key of a `spectra_ms2.parquet` that [`thin_ms2`] thinned (`output.retain =
+/// evidence`), and its value: only the apex scans keep their peak lists.
+pub const THINNED_KEY: &str = "mumdia.thinned";
+pub const THINNED_APEX_SCANS: &str = "apex_scans";
+
+/// Refuse a spectra table [`thin_ms2`] thinned. Its other scans read as empty spectra, which
+/// a search or a localisation would take for scans without signal. Every reader of the peak
+/// lists calls this; a reader of the scalar columns ([`load_q1_sweep`]) does not need to.
+pub(crate) fn refuse_thinned(t: &TableFile) -> Result<()> {
+    match t.metadata_value(THINNED_KEY) {
+        None => Ok(()),
+        Some(how) => Err(anyhow!(
+            "{} was thinned by output.retain = evidence, the default tier of `run` and \
+             `run-experiment` ({THINNED_KEY} = {how}): only the apex scans of the run's scored \
+             rows keep their peaks, and every other scan is empty. `mumdia convert` on the \
+             input writes the full table again, and a search run with `--retain viewer` or \
+             `--retain all` keeps it",
+            t.path()
+        )),
+    }
+}
+
+/// What [`thin_ms2`] did to a table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Thinned {
+    /// The rows of the table, all kept.
+    pub scans: u64,
+    /// The rows that kept their peak lists.
+    pub scans_kept: u64,
+    pub peaks_before: u64,
+    pub peaks_after: u64,
+    /// Distinct apex retention times that no scan carried.
+    pub apex_unmatched: u64,
+}
+
+/// One peak-list column with the list of every row `keep` rejects made empty. A kept row
+/// keeps its list as stored, null included. Returns the column and its peaks before and
+/// after.
+fn thin_list<O: arrow::array::OffsetSizeTrait>(
+    col: &arrow::array::ArrayRef,
+    keep: &[bool],
+) -> Result<(arrow::array::ArrayRef, u64, u64)> {
+    use arrow::array::{make_array, GenericListArray, MutableArrayData};
+    let l = col
+        .as_any()
+        .downcast_ref::<GenericListArray<O>>()
+        .ok_or_else(|| anyhow!("a peak column is not the list its type names"))?;
+    let (DataType::List(field) | DataType::LargeList(field)) = l.data_type() else {
+        unreachable!("downcast above");
+    };
+    let child = l.values().to_data();
+    let mut values = MutableArrayData::new(vec![&child], false, 0);
+    let off = l.value_offsets();
+    let mut lens = Vec::with_capacity(keep.len());
+    let (mut before, mut after) = (0u64, 0u64);
+    for (k, &kept) in keep.iter().enumerate() {
+        let (a, b) = (off[k].as_usize(), off[k + 1].as_usize());
+        let n = if l.is_null(k) { 0 } else { b - a };
+        before += n as u64;
+        if kept && n > 0 {
+            values.try_extend(0, a, b)?;
+            after += n as u64;
+            lens.push(n);
+        } else {
+            lens.push(0);
+        }
+    }
+    let nulls = l.nulls().map(|n| {
+        arrow::buffer::NullBuffer::from_iter(
+            keep.iter()
+                .enumerate()
+                .map(|(k, &kept)| !kept || n.is_valid(k)),
+        )
+    });
+    let out = GenericListArray::<O>::try_new(
+        field.clone(),
+        arrow::buffer::OffsetBuffer::from_lengths(lens),
+        make_array(values.freeze()),
+        nulls,
+    )?;
+    Ok((std::sync::Arc::new(out), before, after))
+}
+
+/// Thin the MS2 spectra table `path` in place (`output.retain = evidence`): every row and
+/// every scalar column stays as it is, in order, and the peak lists (`mz`, `intensity`, and
+/// `im` when the table has it) are emptied for every row whose `rt_seconds` is not, bit for
+/// bit, one of `apex_rt_bits`. A viewer can then still draw the spectrum at each scored
+/// row's apex from a fraction of the bytes.
+///
+/// Streamed: one batch of scans is resident, the thinned table is written to a temporary
+/// file beside `path` with the engine's writer defaults and the source's row-group size and
+/// list offset width, and renamed over it. The footer gains [`THINNED_KEY`], which
+/// [`load_ms2`] refuses.
+pub fn thin_ms2(path: &str, apex_rt_bits: &std::collections::BTreeSet<u64>) -> Result<Thinned> {
+    use mumdia_io::table::{BatchWriter, WriteOptions};
+    let t = TableFile::open(path).with_context(|| format!("thinning {path}"))?;
+    refuse_thinned(&t)?;
+    let idx = |name: &str| {
+        t.schema
+            .index_of(name)
+            .map_err(|_| anyhow!("thinning {path}: no {name} column"))
+    };
+    let (rt_i, mz_i) = (idx("rt_seconds")?, idx("mz")?);
+    let mut lists = vec![mz_i, idx("intensity")?];
+    lists.extend(idx("im").ok());
+    let row_group_rows = t.row_group_rows().into_iter().max().unwrap_or(1).max(1);
+    let mut w = BatchWriter::with_options(
+        path,
+        t.schema.clone(),
+        WriteOptions::new()
+            .row_group_rows(row_group_rows)
+            .metadata(THINNED_KEY, THINNED_APEX_SCANS),
+    )?;
+    let mut st = Thinned::default();
+    let mut matched = std::collections::BTreeSet::new();
+    t.for_each_batch(None, SCAN_BATCH_ROWS, |b| {
+        let rt = b
+            .column(rt_i)
+            .as_any()
+            .downcast_ref::<arrow::array::Float64Array>()
+            .ok_or_else(|| anyhow!("thinning {path}: rt_seconds is not f64"))?;
+        let keep: Vec<bool> = (0..rt.len())
+            .map(|k| {
+                let bits = rt.value(k).to_bits();
+                let hit = rt.is_valid(k) && apex_rt_bits.contains(&bits);
+                if hit {
+                    matched.insert(bits);
+                }
+                hit
+            })
+            .collect();
+        st.scans += keep.len() as u64;
+        st.scans_kept += keep.iter().filter(|&&k| k).count() as u64;
+        let mut cols = b.columns().to_vec();
+        for &i in &lists {
+            let (col, before, after) = match cols[i].data_type() {
+                DataType::List(_) => thin_list::<i32>(&cols[i], &keep)?,
+                DataType::LargeList(_) => thin_list::<i64>(&cols[i], &keep)?,
+                other => {
+                    return Err(anyhow!(
+                        "thinning {path}: column '{}' is {other:?}, not a list",
+                        b.schema().field(i).name()
+                    ))
+                }
+            };
+            if i == mz_i {
+                st.peaks_before += before;
+                st.peaks_after += after;
+            }
+            cols[i] = col;
+        }
+        w.write(&RecordBatch::try_new(b.schema(), cols)?)
+    })
+    .with_context(|| format!("thinning {path}"))?;
+    // The batch reader (and its handle on `path`) is gone; publish over the full table.
+    w.close().with_context(|| format!("thinning {path}"))?;
+    st.apex_unmatched = (apex_rt_bits.len() - matched.len()) as u64;
+    Ok(st)
+}
+
 /// Load MS2 scans (spectra_ms2.parquet) into memory, RT-sorted.
 ///
 /// Decoded in parallel: the table is cut into row-contiguous parts
@@ -90,6 +250,7 @@ pub(crate) fn list_col<'a>(b: &'a RecordBatch, name: &str) -> Result<ListF32<'a>
 pub fn load_ms2(path: &str) -> Result<Vec<Ms2Scan>> {
     let t0 = std::time::Instant::now();
     let t = TableFile::open(path).with_context(|| format!("loading ms2 {path}"))?;
+    refuse_thinned(&t)?;
     let parts = t.row_parts(rayon::current_num_threads().min(DECODE_PARTS_MAX))?;
     let decoded: Vec<Result<Vec<Ms2Scan>>> = parts.par_iter().map(decode_ms2).collect();
     let mut out = Vec::with_capacity(t.nrows);
@@ -248,6 +409,7 @@ fn decode_ms2(t: &TableFile) -> Result<Vec<Ms2Scan>> {
 /// a part without one of the rows is not decoded.
 pub(crate) fn read_ms2_rows(ms2: &str, rows: &[u32]) -> Result<Vec<Vec<Peak>>> {
     let t = TableFile::open(ms2)?;
+    refuse_thinned(&t)?;
     let parts = t.row_parts(rayon::current_num_threads().min(DECODE_PARTS_MAX))?;
     let mut first = Vec::with_capacity(parts.len());
     let mut acc = 0usize;
@@ -761,6 +923,158 @@ mod tests {
                 let (got2, got1) = pool.install(|| (load_ms2(&p).unwrap(), load_ms1(&p).unwrap()));
                 assert_eq!(ms2_bits(&got2), want2, "{tag} ms2 @ {threads}");
                 assert_eq!(ms1_bits(&got1), want1, "{tag} ms1 @ {threads}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `thin_ms2` (`output.retain = evidence`) on a v3 table written by the engine's writer,
+    /// in several row groups, at both list offset widths and with a per-peak `im` list: every
+    /// scalar column is as written, an apex row keeps its lists, every other row's lists are
+    /// empty, the list type is the source's, the footer carries the marker, `load_ms2`
+    /// refuses the table and `load_q1_sweep` still reads it.
+    #[test]
+    fn thinning_keeps_the_rows_and_the_apex_scans_peaks_and_marks_the_table() {
+        use mumdia_io::table::TableWriter;
+        let dir = std::env::temp_dir().join(format!("mumdia_thin_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let n = 300usize;
+        // Retention times in pairs, as the slots of one diaPASEF frame share one.
+        let rt: Vec<f64> = (0..n).map(|i| (i / 2) as f64 * 0.37 + 0.1).collect();
+        let peaks = |i: usize, which: usize| -> Vec<f32> {
+            (0..(i * 5 + which) % 7)
+                .map(|k| 100.0 + i as f32 + k as f32 * (which + 1) as f32)
+                .collect()
+        };
+        let apex = |i: usize| (i / 2).is_multiple_of(5);
+        let mut apex_bits: std::collections::BTreeSet<u64> = (0..n)
+            .filter(|&i| apex(i))
+            .map(|i| rt[i].to_bits())
+            .collect();
+        // An apex no scan carries, and one that differs from a scan's in the last bit.
+        apex_bits.insert(12345.678f64.to_bits());
+        apex_bits.insert(rt[3].to_bits() + 1);
+        for large in [false, true] {
+            let path = dir
+                .join(format!("ms2_{large}.parquet"))
+                .to_str()
+                .unwrap()
+                .to_string();
+            let list = |name: &str, which: usize| {
+                let v: Vec<Vec<f32>> = (0..n).map(|i| peaks(i, which)).collect();
+                if large {
+                    Col::LargeListF32(name.into(), v)
+                } else {
+                    Col::ListF32(name.into(), v)
+                }
+            };
+            let mut cols = vec![
+                Col::U32("scan_index".into(), (0..n as u32).rev().collect()),
+                Col::Str("id".into(), (0..n).map(|i| format!("scan={i}")).collect()),
+                Col::F64("rt_seconds".into(), rt.clone()),
+                Col::F64("window_lower".into(), (0..n).map(win_of).collect()),
+                Col::F64(
+                    "window_upper".into(),
+                    (0..n).map(|i| win_of(i) + 25.0).collect(),
+                ),
+                Col::F64(
+                    "window_target".into(),
+                    (0..n).map(|i| win_of(i) + 12.5).collect(),
+                ),
+                list("mz", 0),
+                list("intensity", 0),
+                Col::U32("q1_cycle".into(), (0..n as u32).map(|i| i / 8).collect()),
+                Col::U32("q1_step".into(), (0..n as u32).map(|i| i % 8).collect()),
+            ];
+            if large {
+                cols.push(list("im", 0));
+            }
+            let mut w = TableWriter::new(&path).with_row_group_rows(64);
+            w.write_cols(cols).unwrap();
+            w.close().unwrap();
+            let scalars = |t: &TableFile| {
+                (
+                    t.u32("scan_index").unwrap(),
+                    t.str("id").unwrap(),
+                    [
+                        "rt_seconds",
+                        "window_lower",
+                        "window_upper",
+                        "window_target",
+                    ]
+                    .map(|c| {
+                        t.f64(c)
+                            .unwrap()
+                            .into_iter()
+                            .map(f64::to_bits)
+                            .collect::<Vec<_>>()
+                    }),
+                )
+            };
+            let before = TableFile::open(&path).unwrap();
+            let (want_scalars, want_sweep, want_schema) = (
+                scalars(&before),
+                load_q1_sweep(&path).unwrap().unwrap(),
+                before.schema.clone(),
+            );
+            assert_eq!(before.row_group_rows().len(), 5);
+            assert_eq!(load_ms2(&path).unwrap().len(), n);
+
+            let st = thin_ms2(&path, &apex_bits).unwrap();
+            let kept: Vec<usize> = (0..n).filter(|&i| apex(i)).collect();
+            assert_eq!(
+                st,
+                Thinned {
+                    scans: n as u64,
+                    scans_kept: kept.len() as u64,
+                    peaks_before: (0..n).map(|i| peaks(i, 0).len() as u64).sum(),
+                    peaks_after: kept.iter().map(|&i| peaks(i, 0).len() as u64).sum(),
+                    apex_unmatched: 2,
+                }
+            );
+            assert!(st.scans_kept > 0 && st.peaks_after > 0 && st.peaks_after < st.peaks_before);
+
+            let after = TableFile::open(&path).unwrap();
+            assert_eq!(after.nrows, n);
+            assert_eq!(
+                after.schema.fields(),
+                want_schema.fields(),
+                "large = {large}"
+            );
+            assert_eq!(after.row_group_rows(), before.row_group_rows());
+            assert_eq!(scalars(&after), want_scalars);
+            assert_eq!(
+                after.metadata_value(THINNED_KEY).as_deref(),
+                Some(THINNED_APEX_SCANS)
+            );
+            let lists: &[&str] = if large {
+                &["mz", "intensity", "im"]
+            } else {
+                &["mz", "intensity"]
+            };
+            for name in lists {
+                let got = after.list_f32(name).unwrap();
+                for (i, g) in got.iter().enumerate() {
+                    let want = if apex(i) { peaks(i, 0) } else { Vec::new() };
+                    assert_eq!(g, &want, "{name} row {i}, large = {large}");
+                }
+            }
+            // The sweep is scalar columns: a `quant` re-run of a scanning-quadrupole run reads it.
+            assert_eq!(load_q1_sweep(&path).unwrap().unwrap(), want_sweep);
+            // Every reader of the peaks refuses the table, and so does a second thinning.
+            for err in [
+                load_ms2(&path).unwrap_err(),
+                read_ms2_rows(&path, &[0]).unwrap_err(),
+                thin_ms2(&path, &apex_bits).unwrap_err(),
+            ] {
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("was thinned by output.retain = evidence")
+                        && msg.contains("only the apex scans")
+                        && msg
+                            .contains("`mumdia convert` on the input writes the full table again"),
+                    "{msg}"
+                );
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

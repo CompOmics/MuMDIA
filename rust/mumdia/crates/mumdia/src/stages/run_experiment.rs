@@ -1460,6 +1460,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     let t0 = Instant::now();
     // Early removals a failed run into this directory left recorded are not this run's.
     crate::retain::begin(std::path::Path::new(p.out_dir));
+    crate::retain::warn_opt_in_outputs(p.config);
     // The time from here to the first stage, by step (`prestage::PreStageTimer`).
     let mut pre = crate::prestage::PreStageTimer::start("run-experiment");
     // Same contract as the single-run orchestrator, and it matters more here: an
@@ -3614,14 +3615,28 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     // The resolved configuration itself, not only its hash: a hash identifies a
     // configuration but cannot replay one (docs/29 #15).
     // `output.retain`: what the tier removes, recorded in the manifest before anything goes.
-    let retention = crate::retain::plan(
+    // `evidence` thins each run's MS2 peak table in place first, and the manifest records it.
+    let layout = crate::retain::Layout {
+        experiment: true,
+        runs: names.iter().cloned().collect(),
+        second_pass: second.is_some(),
+        inputs: crate::retain::inputs_in(
+            p.out_dir,
+            [
+                p.fasta,
+                p.lib_precursors,
+                p.lib_fragments,
+                p.lib_annotations,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(p.mzmls.iter().map(String::as_str)),
+        ),
+    };
+    let mut retention = crate::retain::plan(
         std::path::Path::new(p.out_dir),
         cfg.output.retain,
-        &crate::retain::Layout {
-            experiment: true,
-            runs: names.iter().cloned().collect(),
-            second_pass: second.is_some(),
-        },
+        &layout,
         &crate::retain::hashes_by_rel(
             p.out_dir,
             prov.artifacts
@@ -3629,6 +3644,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 .map(|a| (a.path.as_str(), a.content_hash.as_str())),
         ),
     )?;
+    crate::retain::thin(std::path::Path::new(p.out_dir), &layout, &mut retention)?;
     let mut manifest = serde_json::json!({
         "mumdia_version": prov.mumdia_version,
         "git_sha": prov.git_sha,

@@ -443,7 +443,10 @@ installed viewer rejects a flag it does not know, which is also why the engine g
 as `MUMDIA_BIN` rather than `--engine`.
 
 The precursor page's mobilogram card (diaPASEF runs) draws the centroids of the run's own
-spectra tables. Its raw-event source runs `mumdia mobilogram`, which the viewer finds
+spectra tables. Under the engine's default retention tier those tables keep the peaks of
+the apex scans only (and no MS1 peaks), so the card and the spectrum views show the apex
+scan of each scored row at `run_psm_q` of 5% or better and nothing for other scans; a search made with
+`output.retain` set to `viewer` (Settings screen, "In-depth settings") keeps every scan. Its raw-event source runs `mumdia mobilogram`, which the viewer finds
 through `--engine` or `MUMDIA_BIN` and which needs the run's `.d` on disk. Without an
 engine that has the subcommand, or without the `.d`, the card shows the centroids and
 says why the raw source is unavailable.
@@ -1078,8 +1081,9 @@ a search: `manifest.json` for a single `run`, `experiment_manifest.json` for a
 `run-experiment` ("One experiment" mode). The counts come from
 `psms_scored.parquet.report.json` or `scored_combined.parquet.report.json`, the engine
 version from the manifest, and the finish time from the scored report's modification time.
-These are all JSON sidecars of the results tier, so a folder pruned with `output.retain`
-still reads back, and the folder name does not matter (runs named after their inputs,
+These are all JSON sidecars of the results tier, so a folder at any retention tier
+(`output.retain`; the application passes none, so its searches end at the engine's default,
+`evidence`) still reads back, and the folder name does not matter (runs named after their inputs,
 #274).
 
 Every remembered folder comes back with a status, so nothing leaves the list without a
