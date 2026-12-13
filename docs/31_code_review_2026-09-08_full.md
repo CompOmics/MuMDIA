@@ -1,5 +1,7 @@
 # MuMDIA full code review — 2026-09-08
 
+> **Historical review record (2026-09-08):** Point-in-time review of baseline `21b8ac7` defining Package F. Package F landed prior to the public releases through `v0.18.1`.
+
 Baseline: `21b8ac7`, the head of `review/e-followup` (work packages A to E). Whole
 repository rather than a diff: engine, core, IO, the Python workers and library helpers,
 the desktop application, the tests, the benchmark utilities and the delivery

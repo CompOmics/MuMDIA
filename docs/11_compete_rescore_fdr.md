@@ -11,8 +11,9 @@ FDR-controlled result set. It has three parts:
 1. **compete** (`mumdia compete`): within each competition group, resolve
    redundant candidates before target-decoy counting, so several plausible forms
    of one identification cannot each be counted as a discovery. Default behaviour
-   keeps only the best-scoring candidate per group, and the default group is the
-   whole stripped peptide within one label, not one precursor (see "compete:
+   keeps only the best-scoring candidate per group, and the default group is
+   `peptidoform_charge` (true precursor level since 2026-09-06; `base_peptide`
+   collapses the whole stripped peptide within one label; see "compete:
    grouping" below).
 2. **rescore** (`mumdia rescore`): train a semi-supervised classifier over the
    competed PSMs of the whole experiment, produce a single discriminant `score`
@@ -212,12 +213,12 @@ files go" has the sizes.
 (compete.rs:71-101). The key is a fixed-size tuple `(u32, u8, i64, i32)` rather
 than a freshly allocated String, chosen so grouping does not allocate per PSM:
 
-- element 0 is `base_peptide_id` for `Precursor`/`Apex`, or a dense
-  first-appearance `pform_id` for `PeptidoformCharge` (built at compete.rs:59-69);
-- element 1 is the label code `0=target, 1=decoy, 2=other` (compete.rs:81-85);
-- element 2 is a bucket: constant `0` for `Precursor` (compete.rs:88); the rounded
-  apex-RT bucket `(apex_rt / apex_rt_tolerance_s).round()` for `Apex`
-  (compete.rs:90); the rounded charge for `PeptidoformCharge` (compete.rs:96);
+- element 0 is `base_peptide_id` for `BasePeptide`/`Apex`, or a dense
+  first-appearance `pform_id` for `PeptidoformCharge` (`compete.rs`);
+- element 1 is the label code `0=target, 1=decoy, 2=other` (`compete.rs`);
+- element 2 is a bucket: constant `0` for `BasePeptide`; the rounded
+  apex-RT bucket `(apex_rt / apex_rt_tolerance_s).round()` for `Apex`; the rounded
+  charge for `PeptidoformCharge`;
 - element 3 is `peak_rank` (compete.rs:41-45, 86), so the top-K peak alternatives
   of one candidate compete only within their own rank. It is `0` for every row
   when top-K promotion is off, leaving the grouping unchanged.

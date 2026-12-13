@@ -1162,11 +1162,8 @@ ZT Scan card when deamidation of N or Q is selected for a ZT Scan run; nothing r
   is the user's decision. The ZT Scan analysis became the default for ZT Scan files without
   it, by the user's decision (2026-11-11), where CLAUDE.md asks for a second acquisition first:
   until it is measured, the analysis, and the suggested half-width (five steps), are unverified
-  on any other method. The collection's
-  TripleTOF 6600 Scanning SWATH arm (PXD028735) has one pure-human run converted to mzML
-  already, but its spectra carry the 1 m/z bin as their window rather than the quadrupole's,
-  so the sweep model would first need a convert key that replaces those offsets with the
-  method's window; not attempted.
+  on any other method. Note: widening 1-step `offset_bins` windows written by ProteoWizard
+  `msconvert` in `convert` shipped in v0.18.1 (#441, see "Automatic for ZT Scan files" above).
 - **Known ratios for quantification.** The quantification choices (section 6) are measured
   on replicate precision only. Whether leaving out interfered fragments (`quant.q1_fragments`)
   removes ratio bias, and how much background the 4-cycle window adds, needs ZT Scan data with

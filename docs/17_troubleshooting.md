@@ -50,10 +50,10 @@ is the source of truth if it has moved.
 | `library precursors must be ascending by precursor_mz` | The library was not sorted by `precursor_mz`, which the fragment index's candidate-window search assumes | Sort precursors by m/z before assigning `candidate_id` (`index.rs:215-231`); fragments need valid ids but no sorted order |
 | An `nn_torch` rescore takes far longer than its measured per-PSM rate predicts | The feature matrix marginally exceeded `MUMDIA_NN_STREAM_GB` (default 4) and fell to the disk-backed streaming memmap | Compute `n_psms x n_features x 4 bytes` up front and raise `MUMDIA_NN_STREAM_GB` if RAM allows (`nn_rescore_worker.py:299`) |
 | An `nn_torch` rescore on a desktop is many times slower than the same pool on a server, and the single-run case is not | The worker ran one OpenMP thread per logical CPU. On a hybrid CPU (Intel P + E cores) every parallel op waits for its slowest thread, and the penalty grows with the pool: an i9-13900KS took 118 min at 30 threads for the six-run Astral pool, 74 min at 8, and 11.4 min once subnormals are flushed as well | Since 2026-09-16 the worker caps torch threads at the performance-core count (Windows) or 16; check the `torch cpu threads=` line in the log, and set `MUMDIA_NN_THREAD_CAP` where detection is unavailable (Linux desktops) |
-| `peptides.tsv` / `precursors.tsv` / `proteins.tsv` only at the root of a `run-experiment` output tree, none per run | The experiment-wide report is the only valid TSV unit under a pooled rescore: the grouped q columns are assigned to each group's experiment-wide winner | Read the root files (one quantity column per run, `n_runs`); for per-run counts use the split `scored.parquet` on `run_psm_q`; `mumdia report --experiment-dir` rewrites them at another threshold |
+| `peptides.tsv` / `precursors.tsv` / `proteins.tsv` only at the root of a `run-experiment` output tree, none per run | The experiment-wide report is the only valid TSV unit under a pooled rescore: the grouped q columns are assigned to each group's experiment-wide winner | Read the root files (`precursors.tsv` carries `quantity_<run>` plus `normalised_<run>` and `recipe_<run>` when normalisation is active; optional `sites.tsv` appears when `localise` runs); for per-run counts use the split `scored.parquet` on `run_psm_q`; `mumdia report --experiment-dir` rewrites them at another threshold |
 | Per-run counts on `peptide_q_value` / `precursor_q` / `pg_q_value` are roughly `1/n_runs` of expectation after an experiment-wide rescore | Those grouped q columns are assigned only to each group's single winning row (`grouped_q`) and the grouping spans the whole experiment | Use `run_psm_q` as the per-file unit after an experiment-wide rescore |
 | Per-run quant gated on a different column than `quant.q_filter` names | `run-experiment` overrides `q_filter` and gates on the pooled `q_value` (`run_experiment.rs:490-498`) | Expected; the override is now logged as a warning. Run `quant` standalone to choose the column |
-| Pooling more runs into one rescore did not tighten q | `q = (decoys + 1) / max(1, targets)` (`fdr.rs:38`) is scale-invariant under replicating the population; the `+1` makes a larger pool marginally looser | Do not attribute per-run count changes to pool size; sub-batch to fit RAM instead |
+| Pooling more runs into one rescore did not tighten q | `q = (decoys + 1) / max(1, targets)` (`fdr.rs`) has a `+1` pseudocount and `1/T` floor, so pooling does not lower q | Do not attribute per-run count changes to pool size; sub-batch to fit RAM instead |
 | `run` / `run-experiment` stop at once with `the output directory is not writable: cannot write a file in ...` (or `cannot create the directory ...`, `cannot rename a file there`) | The results folder takes no write, or takes a write but refuses the rename the engine's artifacts and caches publish with (a cloud-synced folder, a network share, a folder of another account); since 2026-10-31 this is checked before any stage instead of failing minutes in | Choose an `--out-dir` you can write to on a local disk; `mumdia doctor --out-dir DIR` checks one without creating it (docs/14, "Where MuMDIA writes") |
 | `storage: the cache root from <source> is not writable ..., so the default caches are OFF for this run` | The cache root (`--cache-dir`, `MUMDIA_CACHE_DIR`, or the per-user cache directory) cannot be written: a read-only shared directory, a profile that may not be written, a roaming or synced profile folder | Nothing is lost but the reuse; point `--cache-dir` or `MUMDIA_CACHE_DIR` at a writable local folder, or set `MUMDIA_CACHE_DIR=off` to silence it. In the desktop application, choose a Storage folder on the Setup screen |
 | `the temporary directory from MUMDIA_TEMP_DIR is not usable` (or `from --temp-dir`) at startup | The temporary directory that was asked for cannot be created, written or renamed in | Point it at a writable folder, or unset it to use the system's; `mumdia doctor` reports it instead of stopping |
@@ -211,26 +211,23 @@ the default projection cache reads. That is a different result, not a slower one
 
 ## No fallback outside rescore
 
-Only `rescore` has a native fallback. The predictor, fine-tune, and MBR stages
-propagate worker errors with `?` and abort the whole run:
+Only `rescore` has a native fallback. The predictor and fine-tune stages propagate
+worker errors with `?` and abort the whole run:
 
 - **MS2PIP** hard-bails with `bail!("MS2PIP returned no predictions")` when the
-  worker returns an empty map (`predict_frag.rs:342-344`); any other MS2PIP error
-  propagates through the `?` at `predict_frag.rs:341`. There is no whole-run
-  native fallback.
-- **DeepLC predict** propagates worker errors with the `?` at
-  `predict_frag.rs:291`.
+  worker returns an empty map (`predict_frag.rs`); any other MS2PIP error
+  propagates through `?`. There is no whole-run native fallback.
+- **DeepLC predict** propagates worker errors through `?` (`predict_frag.rs`).
 - For both predictors, a candidate the worker returned nothing for is dropped
   from the library with its pair, warned about and counted in the library report;
   predict-frag stops when the dropped share exceeds a ceiling (docs/13).
-- **DeepLC fine-tune** propagates errors with the `?` at `run.rs:253-263`, so a
-  fine-tune failure aborts `run` with no fallback.
-- **MBR** likewise propagates its worker error and is not on the `run` chain.
+- **DeepLC fine-tune** propagates errors (`rt_im_train.rs`), so a fine-tune
+  failure aborts `run` with no fallback.
 
 If any of these fails, fix the sidecar env (`mumdia doctor` probes the configured
 interpreters) or switch that path back to native (`predict_frag.predictor =
 native`, `predict_frag.rt_predictor = native`, `rt_im_train.finetune_deeplc =
-false`, `mbr.strategy = none`).
+false`).
 
 ## Scanning-quadrupole spectra (SCIEX ZT Scan DIA)
 
@@ -265,10 +262,12 @@ is then a window of its own; docs/04_convert.md, "SCIEX ZT Scan DIA", has the me
 and docs/37_ztscan.md the guide and the recipe (`configs/examples/ztscan.json`). To know
 before a run, `mumdia peak-census --mzml <run> --max-spectra 10000` prints an `isolation`
 block (`convert_refuses`, `scanning_quadrupole`, a `suggested_half_width`); the desktop
-application asks it of every selected mzML and fills the half-width in. A ZT Scan `.wiff2` converted by ProteoWizard msconvert 3.0.25036 carries no
-isolation information at all: convert reads it as one all-ion window, and extract's
-footprint guard refuses it before probing (docs/09_extract.md, "The footprint guard").
-Convert such a run with the SCIEX MS Data Converter instead.
+application asks it of every selected mzML and fills the half-width in. Since v0.18.1,
+when ProteoWizard `msconvert` writes a ZT Scan sweep with one-step windows
+(`offset_bins` <= 0.6 * `isolation_half_width`), MuMDIA recognises that as ZT Scan too
+and widens those windows in `convert` (older `msconvert` outputs with no isolation target
+or precursor metadata at all remain blocked by the footprint guard and should still be
+converted with SCIEX MS Data Converter).
 
 ## Truncated-run void
 
@@ -561,10 +560,11 @@ not to chase a q target.
 
 ## run-experiment: reporting and q units
 
-**No report stage.** `run-experiment` never invokes report, so there is no
-`peptides.tsv` and no `proteins.tsv` anywhere in its output tree. Per-run counts
-must come from the split scored tables or from `mumdia report` invoked manually
-against them. Their absence is expected, not a failed run.
+**Experiment report outputs.** `run-experiment` runs `report::run_experiment` at the
+experiment root and writes `peptides.tsv`, `precursors.tsv`, `proteins.tsv` (plus
+`sites.tsv` when `localise` runs) across all runs; there are no separate per-run TSVs
+in the sub-run directories. Per-run counts come from the split `scored.parquet` tables
+on `run_psm_q`, or from running `mumdia report` directly on an output directory.
 
 **Grouped q columns are per-winner and experiment-wide.** `peptide_q_value`,
 `precursor_q` and `pg_q_value` are assigned only to each group's single winning
@@ -576,32 +576,30 @@ unit after an experiment-wide rescore is `run_psm_q`.
 
 **Per-run quant ignores `quant.q_filter`.** `run-experiment` overrides the
 configured filter and gates each run's quant on the pooled `q_value`
-(`run_experiment.rs:490-498`). This is deliberate, and changing `q_filter` does
+(`run_experiment.rs`). This is deliberate, and changing `q_filter` does
 not select a source in any case, but it was previously silent; it now logs a
 warning naming both the configured and the used column. To gate on a different
 column, run `quant` standalone against the split scored table.
 
 **Pooling more runs does not tighten q.** `q = (decoys + 1) / max(1, targets)`
-(`fdr.rs:38`) is scale-invariant under replicating the population: doubling both
-counts leaves the ratio unchanged. The only pool-size term is the `+1`
-pseudocount, which makes a larger pool marginally looser, not tighter. Per-run
+(`fdr.rs`) has a `+1` pseudocount that makes a larger pool slightly looser on
+matched ratios, and a `1/T` floor that moves with pool size (unlike pure
+scale-invariance; see `docs/20_sensitivity_and_quantification_playbook.md`). Per-run
 count differences between a small and a large pool come from the model the
-rescorer learned on the pooled data, not from any effect of pool size on the q
-estimate.
+rescorer learned on the pooled data rather than pool size inflating significance.
 
 ## Config load errors
 
 Every config struct in `config.rs` carries `#[serde(deny_unknown_fields)]`, and `Config::from_json` parses with unknown-key rejection before
-validating (`config.rs:1009`). An unknown or misspelled key is therefore a hard
-load error, not a silently-ignored no-op (tested at `config.rs:1146`). This bites
-most often after the config surface is pruned: a knob that was removed, or renamed,
-now fails the load. Check the offending key against the current `config.rs`, not
-against an older config file. Separately, `Config::validate` (`config.rs:1019`)
-rejects a few footgun combinations that would otherwise produce invalid results,
-for example `digest.decoy.strategy = diann_shift` (`config.rs:1021`, zero decoys
-and an invalid FDR) and `rt_im_train.calibration_method = none`
-(`config.rs:1030`, silently falls through to the linear fit); the committed
-defaults always pass.
+validating. An unknown or misspelled key is therefore a hard load error, not a
+silently-ignored no-op; keys retired in `0.15.0+` are rejected when set to non-default
+values with the release and reason (`config/retired.rs`), while retired keys still set
+to their old default keep loading cleanly. Check any offending key against
+`docs/24_config_reference.md`. Separately, `Config::validate` rejects a few footgun
+combinations that would otherwise produce invalid results, for example
+`digest.decoy.strategy = diann_shift` (zero decoys and an invalid FDR) and
+`rt_im_train.calibration_method = none` (silently falls through to the linear fit);
+the committed defaults always pass.
 
 ## Run-to-run nondeterminism
 

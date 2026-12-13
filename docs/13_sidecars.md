@@ -15,15 +15,16 @@ server, and no stdin/stdout data channel; the files on disk are the entire
 interface. Any sidecar can be swapped for a native Rust implementation (or a
 different tool) without touching the callers. Failure handling is **not uniform**:
 only the rescore sidecars fall back to a native rescorer, and only when
-`rescore.strict = false`. The predictor sidecars and MBR have no fallback and no
-strict gate, so a crashed MS2PIP, AlphaPeptDeep, DeepLC, IM2Deep, or DeepLC fine-tune aborts the
-whole run. The matrix in **Failure behavior** below is authoritative.
+`rescore.strict = false`. The predictor sidecars have no fallback and no
+strict gate, so a crashed MS2PIP, AlphaPeptDeep, DeepLC, IM2Deep, or DeepLC
+fine-tune aborts the whole run. The matrix in **Failure behavior** below is
+authoritative.
 
 The 16 scripts split into five groups. Eight are launched by the engine:
 **predictors** (`ms2pip_worker`, `peptdeep_worker`, `deeplc_worker`, `deeplc_finetune`,
 `im2deep_worker`) feed the run-independent library; **rescorers** (`mokapot_worker`,
-`nn_rescore_worker`, `entrapment_worker`) score the competed PSMs in Stage F. The MBR
-transfer worker (`mbr_worker`) was removed in 0.15.0. Eight are run by hand:
+`nn_rescore_worker`, `entrapment_worker`) score the competed PSMs in Stage F (`mbr_worker`
+was removed in 0.15.0; MBR is now the native second pass of `run-experiment`). Eight are run by hand:
 the **DIA-NN recipe** (`import_diann_lib`, `make_reverse_decoys`, `predict_decoys`,
 `remap_library`) is an offline,
 one-time toolchain that builds MuMDIA's target+decoy library schema from a user-produced
@@ -43,9 +44,9 @@ modification catalogue).
 ## Failure behavior
 
 Two groups, verified in the source. Only the rescore sidecars fall back; the
-predictor sidecars and MBR abort the run on any nonzero exit. `run_worker` turns a
-nonzero exit into an `Err` (`sidecar.rs:229-231`); the call site decides whether
-that `Err` aborts or is caught.
+predictor sidecars abort the run on any nonzero exit. `run_worker` turns a nonzero exit
+into an `Err` (`sidecar.rs`); the call site decides whether that `Err` aborts or is
+caught.
 
 | worker (stage) | on nonzero exit | strict gate | fallback |
 |---|---|---|---|
@@ -58,7 +59,7 @@ that `Err` aborts or is caught.
 | nn_rescore_worker (rescore) | falls back / bails | `rescore.strict` | `native_tda` when `strict=false`, else bail (`strict_or_warn`) |
 | entrapment_worker (rescore) | falls back / bails | `rescore.strict` | native linear entrapment rescorer (still `QMode::Entrapment`) when `strict=false`, else bail (`strict_or_warn`) |
 
-A crashed MS2PIP, AlphaPeptDeep, DeepLC, IM2Deep, DeepLC fine-tune, or MBR worker aborts. A crashed
+A crashed MS2PIP, AlphaPeptDeep, DeepLC, IM2Deep, or DeepLC fine-tune worker aborts. A crashed
 rescorer aborts only under `rescore.strict = true`; otherwise its scores are
 silently replaced by the native path.
 
@@ -112,7 +113,7 @@ For the mapping from each conda environment to the config field that points at i
 | `env/docker-rescore.yml` | Docker env `rescore`: mokapot 0.10.0 + ms2pip 4.2.0 (py3.11) |
 | `env/docker-deeplc.yml` | Docker env `deeplc`: `deeplc==4.5.1` (PyPI; the engine's floor is 4.5.0) + `im2deep>=2.0.0` + CPU torch (py3.11) |
 | `env/mumdia-rescore.yml` | Minimal portable env for the mokapot logreg rescore path (py3.12) |
-| `env/mumdia-deeplc.yml` | Portable local env for the DeepLC and IM2Deep sidecars: DeepLC 4.5.0 + IM2Deep >= 2.0.0 + CPU torch (py3.11); IM2Deep 2.0.2 resolves and imports next to DeepLC 4.5.0, MS2PIP 4.2.0 and torch 2.14.0 |
+| `env/mumdia-deeplc.yml` | Portable local env for the DeepLC and IM2Deep sidecars: `deeplc==4.5.1` (`>= 4.5.0` floor) + `im2deep>=2.0.0` + CPU torch (py3.11) alongside MS2PIP 4.2.0 and torch 2.14.0 |
 | `env/mumdia-peptdeep.yml` | Portable local env for the AlphaPeptDeep sidecar: peptdeep 1.5.1 (py3.11), separate because it pins the alphabase stack. peptdeep requires `numpy<2`, and pyarrow 26 refuses NumPy 1.x at import, so the env pins `pyarrow<20` (19.0.1 verified) |
 
 ## Inputs and outputs
@@ -120,11 +121,11 @@ For the mapping from each conda environment to the config field that points at i
 Each sidecar's on-disk contract, with the exact column schema read/written by the
 code.
 
-**ms2pip_worker** (`sidecar.rs:42` `run_ms2pip`)
+**ms2pip_worker** (`sidecar.rs` `run_ms2pip`)
 - IN `ms2pip_in.parquet`: `id` u32, `peptidoform` str (ProForma), `charge` i32.
 - OUT `ms2pip_out.parquet`: `id` u32, `ion_type` str (`"b"`/`"y"`), `ordinal` i32, `frag_charge` i32 (1, or 2 for the `b2`/`y2` series of the `*ch2` models; an output without the column is read as charge 1)
   (1-based), `intensity` f32 (linear). Rust folds this into
-  `HashMap<u32, HashMap<(u8 ion_byte, u16 ordinal), f32>>` (`sidecar.rs:70-76`).
+  `HashMap<u32, HashMap<(u8 ion_byte, u16 ordinal, u8 frag_charge), f32>>` (`sidecar.rs`).
 
 **peptdeep_worker** (`sidecar.rs` `run_peptdeep`)
 - IN `peptdeep_in.parquet`: `id` u32, `peptidoform` str (ProForma), `charge` i32.
@@ -1038,10 +1039,9 @@ model as `mokapot-<MUMDIA_RESCORE_MODEL or logreg>`.
   given; a relative one is tried against the config file's directory, then next to
   the executable, and the working directory last (configs/README.md, "Where the
   worker scripts have to be"). `predict_frag.sidecar_script_dir` is reused for
-  rescore and MBR.
+  rescore (`mbr_worker` was removed in 0.15.0).
 - **UTF-8.** `run_deeplc`/`run_deeplc_finetune` pass `utf8=true`; the PIN and
-  entrapment sidecars set `PYTHONUTF8=1` directly. MS2PIP and MBR do not
-  (`sidecar.rs:63, 99, 152, 212`).
+  entrapment sidecars set `PYTHONUTF8=1` directly; MS2PIP does not (`sidecar.rs`).
 - **DeepLC import order is load-bearing.** In both DeepLC workers `import deeplc`
   must execute before numpy and pyarrow at module scope
   (`deeplc_worker.py:13-29`; `deeplc_finetune.py` was already ordered this way).
@@ -1358,8 +1358,8 @@ model as `mokapot-<MUMDIA_RESCORE_MODEL or logreg>`.
   `rescore.strict = false` a crashed or misconfigured **rescore** sidecar is
   logged and the run continues on `native_tda`; the default `strict = true`
   makes the failure fatal. Verify the actual classifier in the scored artifact
-  report. The predictor sidecars (MS2PIP, DeepLC, DeepLC
-  fine-tune) and MBR have no such gate: any nonzero exit aborts the run (see
+  report. The predictor sidecars (MS2PIP, AlphaPeptDeep, DeepLC, IM2Deep, and DeepLC
+  fine-tune) have no such gate: any nonzero exit aborts the run (see
   **Failure behavior**).
 - **MS2PIP charge coverage.** MS2PIP emits singly-charged b/y only; charge-2
   fragments keep the native heuristic intensity (`predict_frag.rs:357-363`).
@@ -1448,7 +1448,7 @@ model as `mokapot-<MUMDIA_RESCORE_MODEL or logreg>`.
   (`MIN_DEEPLC_VERSION` for DeepLC, `MIN_IM2DEEP_VERSION` 2.0.0 for IM2Deep, in
   `mumdia_core::constants`), discovery and `doctor` judge it with `python::judge_version`,
   and `sidecar::require_version` refuses the launch (`require_deeplc_version` is its
-  DeepLC call). AlphaPeptDeep, MS2PIP, the rescorers and MBR have no floor. Anchor the tool version and let pip resolve
+  DeepLC call). AlphaPeptDeep, MS2PIP, and the rescorers have no floor. Anchor the tool version and let pip resolve
   its scientific-Python graph; do not re-add an exact `pandas < 2` style pin,
   which has no cp312 wheel. A developer machine may also have older local envs
   (`deeplc_mt` holds the superseded a2 build); prefer the committed specs.

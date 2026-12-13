@@ -4,9 +4,9 @@
 
 ## Purpose
 
-This document covers the six "tail" subcommands of the pipeline: the ones that run
-after `rescore` has produced `psms_scored.parquet`, plus the two experiment-level
-stages that operate across multiple runs.
+This document covers the five live "tail" subcommands of the pipeline (`quant`,
+`quant-lfq`, `quant-normalise`, `report`, and `audit`, plus the removed `align` and
+`mbr` notes) that run after `rescore` has produced `psms_scored.parquet`.
 
 - **quant** (Stage G, `mumdia quant`): integrate per-fragment chromatograms over the
   elution peak, sum the top-N fragments into a per-peptidoform quantity, and roll up
@@ -40,7 +40,7 @@ stages that operate across multiple runs.
 | `rust/mumdia/crates/mumdia/src/stages/audit.rs` | candidate identification-loss ladder |
 | `rust/mumdia/crates/mumdia-core/src/rejection.rs` | `RejectionReason` enum + ladder ordering |
 | `rust/mumdia/crates/mumdia-core/src/config.rs` | `QuantConfig`, `MbrConfig`, `RtImTrainConfig`, and the strategy enums |
-| `rust/mumdia/crates/mumdia/src/main.rs` | CLI definitions + handlers for all six subcommands |
+| `rust/mumdia/crates/mumdia/src/main.rs` | CLI definitions + handlers for `quant`, `quant-lfq`, `quant-normalise`, `report`, and `audit` |
 
 ## Inputs and outputs
 
@@ -204,9 +204,10 @@ pass's scored table, the library summary, the per-run directories) and the first
 table and the library as artifacts.
 
 ### report
-Consumes `psms_scored.parquet` and optionally the two quant tables. The CLI takes
-`--out-dir` and derives `<out-dir>/peptides.tsv` + `<out-dir>/proteins.tsv`
-(`main.rs:796-797`); `run` passes the run out-dir and
+Consumes `psms_scored.parquet` and optionally the quant tables (`peptide_quant`,
+`protein_group_quant`, and when `localise` ran, `localisation.parquet` -> `sites.tsv`).
+The CLI takes `--out-dir` and derives `<out-dir>/peptides.tsv`, `<out-dir>/precursors.tsv`,
+`<out-dir>/proteins.tsv` (and `sites.tsv` when `localisation` is present); `run` passes the run out-dir and
 `q_threshold = quant.q_threshold` (`run.rs:484-491`). `peptides.tsv` header
 (`report.rs:95`): `precursor`, `stripped_sequence`, `charge`, `protein`,
 `q_value`, `score`, `quantity`, `is_transferred`, `transfer_q`. `proteins.tsv` header
@@ -1767,6 +1768,10 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
   half-width in Q1 cycles on spectra that record the sweep (docs/37_ztscan.md, section 6);
   omitted from the canonical configuration while unset or 0, refused without the scan form of the fixed window and with
   `fixed_scan_halfwidth_scale`.
+- `fixed_scan_halfwidth` (`3`): half-width in MS2 scans (`2h + 1 = 7` scans) for `window_centre = profile`.
+- `normalisation` (`stable_set`): cross-run RT-dependent normalisation (`stable_set` or `off`, emitting `peptide_quant_normalised.parquet` and `recipe_<run>` in `precursors.tsv`).
+- `normalisation_lfq` / `normalisation_scope` (`off` / `"all"`): whether `quant-lfq` reads normalised tables and which species/subset scope fits `stable_set`.
+- `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 
 **`quant-lfq`** takes no config struct; `--method` (maxlfq/directlfq) and `--normalize`
 (median_ratio/median/none, parsed by `NormalizeMethod::from_token`, `config.rs:754`)

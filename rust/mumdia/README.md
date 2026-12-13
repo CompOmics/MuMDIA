@@ -1,10 +1,13 @@
 # MuMDIA Rust workspace
 
 This directory is the Cargo workspace for MuMDIA, a clean-room DIA proteomics
-search engine. The current implementation extends beyond the original MVP: it
-includes imported-library search, Extended features, optional DeepLC/MS2PIP and
-rescoring sidecars, quantification/LFQ, alignment, audit, and a partially wired
-MBR path.
+search engine. It supports in-silico FASTA digest and imported-library search,
+native Bruker diaPASEF `.d` reading with ion mobility, auto-detected SCIEX ZT Scan
+DIA, Extended features, optional DeepLC/MS2PIP/AlphaPeptDeep/IM2Deep prediction
+and mokapot/PyTorch rescoring sidecars, PTM site localisation (`localise`),
+`prescan`/`prescreen` filtering, `window_groups` banded search, PatternFit +
+StableSet quantification with cross-run MaxLFQ, and pooled second-pass MBR
+(`run-experiment`). A Tauri desktop wrapper lives in [`../../desktop/README.md`](../../desktop/README.md).
 
 The authoritative user overview is [`../../README.md`](../../README.md). The
 code-grounded developer guide starts at
@@ -28,10 +31,14 @@ choose another local path if needed.
 ## Execution model
 
 `mumdia run` resolves a FASTA-built or imported spectral library and converted
-mzML spectra, then executes seed search, optional RT fine-tuning, RT calibration,
-extraction, features, competition, rescoring, quantification, and report
-generation. It records `manifest.json` but does not read it for caching or
-resume. Use a fresh output directory for each orchestrated run.
+mzML / native vendor spectra (dispatching to `run-experiment` when given multiple
+`--mzml` files), then runs optional `prescan`/`prescreen`, seed search, RT/IM
+calibration (and optional DeepLC fine-tuning), extraction (`retrace` on diaPASEF),
+features, competition, rescoring, optional PTM `localise`, quantification
+(`quant`, cross-run `quant-normalise` / `quant-lfq`), and report generation. It
+records `manifest.json` for provenance and only reuses FASTA library builds when
+opt-in `predict_frag.library_cache` is enabled; use a fresh output directory for
+each orchestrated run.
 
 Every major stage is also a standalone subcommand over path-addressable Parquet
 artifacts. Run `mumdia --help`, `mumdia <stage> --help`, or

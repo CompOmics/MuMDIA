@@ -652,18 +652,15 @@ table holds more than one row group. On a grouped run the pooled
 `psms_competed` hash differs for the same reason (docs/33 section 5).
 `psms_scored.parquet` and every artifact after it are byte-identical.
 
-### `inspect` (`lib.rs:43`)
+### `inspect` (`lib.rs`)
 
-`inspect(path)` reads the whole table via `Table::read`, then builds a string:
-`artifact: <path>`, `rows: <n>`, a `schema:` block listing each field as
-`  <name>: <DataType>` with a ` (nullable)` suffix when the field is nullable,
-and a `head:` block. The head is the first up-to-10 rows sliced from the
-**first batch only** (`first.slice(0, min(num_rows, 10))`, `lib.rs:57-59`),
-formatted with `arrow::util::pretty::pretty_format_batches`. The result is
-appended only inside an `if let Ok(p) = ...` (`lib.rs:60`), so if pretty-print
-fails the head is silently omitted; there is no `else` branch. The CLI
-command `Cmd::Inspect { artifact }` (`main.rs:712`) simply prints the returned
-string (`main.rs:713`).
+`inspect(path)` opens the Parquet file footer-only via `TableFile::open`, reads only
+a single up-to-10-row batch via `batches(None, 10)` (never loading the whole table
+into memory), and formats: `artifact: <path>`, `rows: <n>`, a `schema:` block listing
+each field as `  <name>: <DataType>` with a ` (nullable)` suffix when nullable, and
+a `head:` block via `arrow::util::pretty::pretty_format_batches`. If pretty-print
+fails the head is omitted; there is no `else` branch. The CLI command `Cmd::Inspect`
+simply prints the returned string.
 
 ### Logging
 
@@ -764,20 +761,15 @@ Astral and +7% / -24% on diaPASEF; run_windows -14% / -21%. Neither is a default
   `Config::canonical_json` (serde field order) so it is reproducible. blake3 is
   deterministic. All of this is required by the determinism contract (see
   `docs/18_findings_and_decisions.md`, B2).
-- **Integer/bool null gotcha.** `i64`/`i32`/`u32`/`bool` getters do not check
+- **Integer/bool null gotcha.** `i64`/`i32`/`u32`/`bool` non-optional getters do not check
   `is_null`; in the presence of nulls they return the raw buffer value (usually
-  0 / false), silently. This is safe today only because the MVP integer/bool
-  columns are written non-nullable (the `I*`/`Bool` variants set
-  `nullable = false`). If you write a nullable integer column via `OptI32`,
-  reading it back with `i32()` will erase the null distinction. Only `opt_f64`
-  is null-preserving on the read side. This is a known gap (CLAUDE.md
-  "Correctness": add null-aware getters).
-- **Read-side coverage asymmetry.** The write side has `OptF32`, `OptI32`,
-  `OptStr`, `ListF64` variants with no matching null-aware / typed reader.
-  `OptF32` reads back via `f32()` (null -> NaN, acceptable), `OptStr` via
-  `str()` (null -> `""`), `OptI32` via `i32()` (null erased), and there is no
-  `list_f64` reader at all. Add the corresponding getter before relying on a
-  round-trip of those variants.
+  `0` / `false`), silently. Use `TableFile::opt_*` (`opt_str`, `opt_i32`, `opt_f32`,
+  `opt_f64`, `opt_f64_widening`) whenever nulls must be preserved.
+- **Read-side coverage asymmetry.** `TableFile` exposes null-preserving readers for all
+  scalar `Opt*` variants (`opt_str`, `opt_i32`, `opt_f32`, `opt_f64`, `opt_f64_widening`),
+  whereas `Table::opt_f64` / `Table::opt_f64_widening` exist on the whole-table handle
+  and `ListF64` has no `list_f64` reader yet (`list_f32` handles f32 lists). Add
+  `list_f64` before relying on a `ListF64` round-trip.
 - **Inner-list nulls are not represented.** List item fields are declared
   nullable, but the builders only ever `append(true)` present lists and never
   append inner-element nulls; `list_f32` reads inner values with
@@ -787,11 +779,10 @@ Astral and +7% / -24% on diaPASEF; run_windows -14% / -21%. Neither is a default
   because Arrow readers resolve to the first match and would hide the rest.
 - **Length equality is enforced**: all columns must have identical length or
   `write_table` errors (`table.rs:166-176`).
-- **Everything is loaded into memory.** `Table::read` collects all batches and
-  `inspect` reads the full table just to print 10 rows; there is no streaming
-  path. For very large artifacts this is a real memory cost. `inspect`'s head is
-  taken from the first batch only, so a file with tiny leading batches shows few
-  rows even when later batches are large.
+- **Whole-table vs streaming reads.** `Table::read` collects all batches into memory,
+  whereas `TableFile::open` + `batches` / `batches_selected` streams pages on demand
+  (and `inspect` uses `TableFile::open` with a 10-row batch). Where `Table::read` is
+  used on a large artifact it still carries the full RAM cost.
 - **`inspect` swallows pretty-print errors** (`lib.rs:60`, an `if let Ok(p)`
   with no `else`): a formatting failure omits the head silently rather than
   erroring, so absence of a head block is not proof of an empty table.
@@ -827,10 +818,9 @@ Astral and +7% / -24% on diaPASEF; run_windows -14% / -21%. Neither is a default
 - **Register a new artifact.** Add a `(name, version)` tuple to
   `mumdia-core/src/schema.rs` and pass it to `write_table` (schema = the
   `Vec<Col>` you write) plus the `ArtifactReport`/`record_artifact` calls. Bump
-  the version only on a breaking column-schema change (as was done for
-  `psms_scored`, now at version 3, and for `psms_competed` / `peptide_quant` /
-  `protein_group_quant`, now at version 2) and document the change. There is no
-  read-side version
+  the version only on a breaking column-schema change (as `psms_scored` and
+  `psms_competed` went to version 4, and `features` / `protein_group_quant` /
+  `localisation` to version 2) and document the change. There is no read-side version
   check today, so the bump is provenance only; if you need a hard gate, add the
   check on the read path (it does not exist yet).
 - **Change compression.** It is a one-line change in `write_table`
