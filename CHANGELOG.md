@@ -385,6 +385,11 @@ differs in its output directory is which files remain when it ends.
 
 ### Fixed
 
+- **Lockfiles: `serde`, `serde_core` and `serde_derive` 1.0.229 -> 1.0.230** in
+  `rust/mumdia/Cargo.lock` and `desktop/Cargo.lock`. 1.0.229 was yanked from the registry, and
+  `ci/cargo_audit.sh` denies a yanked crate. Both licence lists and `sbom.cdx.json` are
+  regenerated.
+
 - The environment of the AlphaPeptDeep sidecar (`env/mumdia-peptdeep.yml`) asks for pyarrow
   23.0.1 or newer and below 26; it asked for a version below 20. The version it resolved to
   before aborted now and then when Python ended on Linux, and the new floor is a release
