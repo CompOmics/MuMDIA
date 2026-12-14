@@ -351,6 +351,39 @@ than a number. Both are recorded in every run's `manifest.json`.
     to the arms that read intermediates (docs/01_overview_and_dataflow.md, "Output
     retention").
 
+### Fixed
+
+- A SCIEX ZT Scan DIA run whose sweep steps 1.5 m/z or more was not recognised as one. A
+  method with a 9.8 m/z window sweeps 340 positions 1.964 m/z apart, and its file states each
+  position as a window of one step, which by its layout is a method of 300 abutting windows of
+  2 m/z: the step limit that kept such methods out kept this run out as well, so it was
+  searched as 340 narrow windows with the ZT Scan analysis off. No rule on targets, offsets,
+  converter or source file separates the two, so the isolation census now measures it: on the
+  first five cycles of a file whose layout is a sweep's, the number of neighbouring positions
+  a strong fragment peak is seen at (`q1_profile` of `mumdia peak-census`). A stepped window
+  measures 1.00 to 1.31 (578 runs of 16 sets with such a layout, every one in the benchmark
+  collection it can be measured on) and a sliding one 5.2 to 6.6 (22 scanning-quadrupole runs
+  of three methods), with nothing in between. A coarse sweep is a ZT Scan run when it measures at least 3 steps and at least
+  2 m/z wider than it states, and is read with the five-step half-width when it measures 4 to
+  8.5 steps; a sweep under 1.5 m/z is one as before, unless it measures under 2 steps (a
+  method of stepped windows finer than 1.5 m/z was taken for a sweep). A coarse sweep whose
+  first cycles hold too few peaks to measure is read as before, except beside a measured input
+  of the same sweep in one search; with its ion counts thinned, a 250 pg run of the 9.8 m/z
+  method is still measured at 3% of its ions and unmeasured from 1% down. Of 2,161 mzML files
+  of the benchmark collection, the four that were ZT Scan runs before are the four that are
+  now, with the same half-widths; the probe takes 0.2 s a file at the median. A file whose
+  spectra state offsets is read for eight cycles instead of 10,000 spectra. The Q1 calibration
+  no longer refuses a sweep stepping 1.5 m/z or more (it asked for finer steps, so the first
+  search of a 9.8 m/z method stopped at `q1-calibrate`); it still refuses windows that do not
+  overlap. Measured on 18 runs of a 9.8 m/z method (250 pg of a three-species mix, imported
+  library, one seed), against 0.18.1 reading the same files as 340 stepped windows: 36,630 ->
+  40,868 precursors per run at `run_psm_q` 1% (+11.6%) and 5,928 -> 6,407 protein groups at an
+  unchanged decoy share of 1.0%, for 8.7 times the CPU time (extract), a largest process of
+  425 GB against 188 GB and twice the output. On the same runs with an entrapment library
+  (0.329 entrapment targets per real one, one seed) the analysis reports 40,105 real
+  precursors per run against 36,669, at an entrapment FDP of 0.86% against 1.19% at a
+  reported 1%, for 7.0 times the CPU time (docs/37, "The measured Q1 profile").
+
 ## [0.18.1] - 2026-12-07
 
 A SCIEX ZT Scan DIA run converted with ProteoWizard msconvert is now recognised and searched
