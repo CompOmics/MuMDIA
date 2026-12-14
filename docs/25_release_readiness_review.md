@@ -1,5 +1,7 @@
 # 25. Release readiness review
 
+> **Historical record (2026-08-28):** Pre-v0.1.0 release-readiness audit captured at `d1f3f3e`. All blockers recorded below were resolved prior to release; the engine is now at `v0.18.1`.
+
 Pre-release audit of the tree at `d1f3f3e` (PR #47, all eight CI checks green).
 Written 2026-08-28. Six parallel audits covering correctness, robustness,
 interface stability, security and supply chain, test adequacy and documentation

@@ -432,7 +432,9 @@ points, not a rule; check it on your own data before relying on either sign. The
 What follows for the defaults: `auto` is the right default for a library with no fine-tune,
 because it beats the imported iRT by 4.0-4.7% on both acquisitions, is deterministic, and
 costs one prediction pass; the once-per-library fine-tune (`finetune_deeplc`, then reuse the
-`_ft` table with `library_irt = library`) remains the recommended extra step on a large
+`_ft` table with `library_irt = library`; make the fine-tuning run with `--retain all`,
+because the default retention tier removes the `_ft` table when the run ends) remains the
+recommended extra step on a large
 reference, worth +2.4% on HYE. The wide raw windows also cost compute: extract ran 10.6
 minutes at 24.6 GB against 5.9 minutes at 18.1 GB. The one-off prediction of the HYE library
 (4,910,158 unique stripped sequences, targets and reversed decoys) took 27 minutes on 64 CPU
@@ -1737,7 +1739,13 @@ though the enum variant still exists.
 | `q1_calibrate` | `"auto"` | On for a ZT Scan search, off for every other (docs/37_ztscan.md, "Automatic for ZT Scan files"). Scanning-quadrupole spectra only: calibrate the Q1 window (centre offset, half-width, edge width) on the seed fragments and write `q1_calibration` to `cal.json`; changes no other artifact (section 4h). |
 | `finetune_epochs` | `25` | Fine-tune epoch cap (`--epochs`); early stopping usually halts sooner. Used only when `finetune_deeplc`. |
 | `finetune_patience` | `10` | Early-stopping patience (`--patience`): epochs without val-loss improvement before stopping. |
-| `finetune_batch` | `0` | Fine-tune batch size (`--batch`). `0` auto-scales to the seed size so each epoch has ~30+ steps (config.rs:473-477); a fixed large batch underfits small seeds. |
+| `finetune_batch` | `0` | Fine-tune batch size (`--batch`). `0` auto-scales to the seed size so each epoch has ~30+ steps (`RtImTrainConfig`); a fixed large batch underfits small seeds. |
+| `multihead_calibration` | `None` (auto) | Number of DeepLC ensemble heads (`80` when auto-resolved; `0` disables multi-head calibration). |
+| `anchor_x_filter` | `true` | Drop IQR outlier seed anchors in iRT before fitting the RT curve and window width. |
+| `anchor_q_ladder` | `[0.01, 0.05, 0.25]` | Progressive seed q-value cutoffs tried when strict `q_train` yields too few anchors. |
+| `relax_im_mass_anchors` | `false` | Opt-in relaxation of anchor thresholds for 1/K0 and mass calibration on sparse runs. |
+| `run_windows_f32` | `false` | Store `run_windows` RT/IM bounds in `f32` (`run_windows` schema v2) instead of `f64`. |
+| `deeplc_projection_cache` | `"auto"` | Cache root (`"auto"` -> `deeplc_projections/`, path, or `"off"`) for DeepLC base projections (`>= 4.5.0`). |
 | `adaptive_rt_window` | `false` | Per-region window instead of one global width (rt_im_train.rs:192-229). Sensitivity-program knob, not yet default-on. |
 | `adaptive_rt_bins` | `12` | Number of equal-width calibrated-RT bins for the adaptive window (rt_im_train.rs:202). |
 | `rt_window_min_s` | `1.0` | Lower clamp (seconds) for any RT half-window: the global `w_rt`, held-out or in-sample, and every adaptive per-bin width. |

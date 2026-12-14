@@ -1161,7 +1161,7 @@ The default `mbr.strategy = second_pass` adds these to an experiment directory
 
 | path | content |
 |---|---|
-| `first_pass/scored_combined.parquet` | the pooled first pass, `psms_scored` schema |
+| `first_pass/scored_combined.parquet` | the pooled first pass, `psms_scored` schema; in a finished directory only under `--retain all` (docs/01, "Output retention"), its `.report.json` under every tier |
 | `second_pass/library/lib_precursors.parquet` | `fragment_library_precursors`: the first library's rows of every experiment-wide accepted target and its paired decoy, ids contiguous from 0, `predicted_irt` = cross-run consensus (s, reference run's scale); on an experiment with ion mobility and a library with `predicted_im`, `predicted_im` = cross-run consensus apex 1/K0 (reference run's scale), the decoy taking its target's value in both columns |
 | `second_pass/library/lib_fragments.parquet` | `fragment_library_fragments` of those rows, ids remapped |
 | `second_pass/library/entries.parquet` | `candidate_id` (u32) of the first library's rows kept |
@@ -1283,10 +1283,16 @@ provenance for reproducibility. Top-level `Manifest`:
 | field | JSON type | meaning |
 |---|---|---|
 | `mumdia_version` | string | crate version |
+| `git_sha` | string | short git commit hash baked at build time |
+| `commit_date` | string | commit date baked at build time |
+| `cli_args` | array[string] | CLI invocation arguments |
 | `config_json` | string | fully-resolved config JSON |
 | `config_hash` | string | hash of the resolved config |
+| `inputs` | object | map of input role to `{path, bytes, content_hash}` |
 | `model_identities` | object | map of role (`rt_predictor`, `fragment_predictor`, `rescorer`, `feature_schema_id`) to identity string |
 | `artifacts` | object | map of logical name to `ArtifactRecord` |
+| `retention` | object | what `output.retain` removed and thinned: `tier` (`viewer`, `evidence` or `results`), `second_pass`, `bytes_removed`, `bytes_freed`, `removed` and, under `evidence`, `thinned` (docs/01, "Output retention"). Written by default, since the default tier is `evidence`; absent under `--retain all` |
+| `tdf_min_points_auto` | boolean | whether diaPASEF minimum cluster points resolved automatically (skipped when false) |
 | `protein_annotations_missing` | object | only for a search from a library without protein annotations ("protein_annotations" above): `lib_precursors`, the library, and `warning`, the text the search logged; `run-experiment` writes it in the `experiment` block of `experiment_manifest.json` |
 | `rt_calibration_missing` | array | only when the run had no retention-time calibration: one `{run, pass, calibration_status, n_train, cal_json}` per uncalibrated run (`stages/rt_health.rs`); `run-experiment` writes it in the `experiment` block of `experiment_manifest.json`, with `pass` `first_pass` or `second_pass` |
 | `lfq_normalisation` | object | `experiment_manifest.json` only, in its `experiment` block: `scope` (`all`, `condition`, `none`, `quant.normalisation_scope`), `method` (`median_ratio`; `none` when no size factor was applied; `pre_normalised` when none was applied because the LFQ read the normalised quantities, `quant.normalisation_lfq`) and `size_factors`, the path of `lfq_size_factors.tsv` |
@@ -1433,6 +1439,20 @@ group's single winning row, so under an experiment-wide rescore the grouping is
 experiment-wide and a per-run count taken from them is diluted by roughly one over
 the number of runs. See `docs/11_compete_rescore_fdr.md`.
 
+## Additional registered & TSV artifacts
+
+| artifact / file | schema id (version) | columns |
+|---|---|---|
+| `prescan_survivors.parquet` | `prescan_survivors` (1) | `candidate_id` UInt32, `label` Utf8 |
+| `prescreen_scores.parquet` | `prescreen_scores` (1) | `candidate_id` UInt32, `label` Utf8, `score` Float64, `in_scope` Boolean, `calibration` Boolean, `kept` Boolean, `base_score` Float64, optional `retrieved` Boolean |
+| `peptide_quant_normalised.parquet` | `peptide_quant_normalised` (1, or 2 with `peptide_quant` keys) | `peptidoform` Utf8, `charge` Int32, `protein_group` Utf8, `quantity` OptFloat64, `quantity_normalised` OptFloat64, `normalisation_log2_shift` Float64, `quant_status` Utf8, `n_fragments_used` Int32, `integration_apex_rt` OptFloat64; v2 appends `candidate_id` UInt32, `base_peptide_id` UInt32, optional `first_pass_id` Boolean, optional `q1_quant` Utf8 |
+| `quant_normalisation.parquet` | `quant_normalisation` (1) | `run` Int32, `bin` Int32 (`-1` global, `>=0` RT bin), `rt_lo`/`rt_hi`/`rt_center` OptFloat64, `n_ions`/`n_estimation` Int32, `log2_median` Float64, `log2_shift` Float64 |
+| `overlap_losers.parquet` | `overlap_losers` (1) | `band` UInt32, `candidate_id` UInt32 (+ footer JSON `mumdia.overlap_losers.band_tables`) |
+| `localisation_experiment.parquet` | `localisation_experiment` (1) | `consensus_peak_id` UInt32, `localised_mod` Utf8, `peptidoform` Utf8, `charge` Int32, `label` Utf8, `protein` Utf8, `consensus_rt` Float64, `n_runs`/`n_runs_observed` UInt32, `runs` Utf8, `n_hypotheses` UInt32, `best_site_peptidoform`/`site_probabilities` OptUtf8, `min_site_prob` OptFloat64, `localised`/`on_decoy_residue` Boolean, `delta_loglik`/`site_flr_model`/`site_flr_decoy` OptFloat64, `status` Utf8, `hypothesis_sites` OptUtf8, `hypothesis_loglik` ListFloat64 |
+| `sites.tsv` | report TSV (`localise`) | `protein`, `protein_position`, `residue`, `modification`, `peptide`, `peptide_position`, `site_probability`, `site_flr_model`, `site_flr_decoy`, `best_site_peptidoform`, `n_runs`; experiment-level adds `experiment_site_probability`, `experiment_site_flr_model`, `experiment_site_flr_decoy`, `experiment_best_site_peptidoform`, `experiment_n_runs`; optional quant adds `precursor`, `charge`, and `<run>` columns |
+
+---
+
 ## Not covered here
 
 Sidecar worker I/O in the working directory (the mokapot/NN PIN, the entrapment
@@ -1456,10 +1476,11 @@ version a default 3D run writes, and the versions written only under a condition
 | `features` | 2 | |
 | `psms_competed`, `psms_scored` | 4 | |
 | `peptide_quant` | 2 | 3 (`mbr.first_pass_flag` after a second pass); 4 (`quant.q1_fragments`) |
+| `peptide_quant_normalised` | 2 (carries `peptide_quant` keys) | 1 (normalised from a legacy v1 table without key columns) |
 | `protein_group_quant` | 2 | |
 | `fragment_quant` | 1 | 5, 6 (the cross-run export) |
 | `localisation` | 2 | |
-| every other registered artifact | 1 | |
+| `prescan_survivors`, `prescreen_scores`, `quant_normalisation`, `overlap_losers`, `localisation_experiment`, `rt_bootstrap_anchors`, `quant_fragments`, `lfq_maxlfq`, `protein_annotations`, `peptidoforms`, `fragment_library_fragments`, `ms2_to_ms1` | 1 | |
 
 The doc comment on each constant in `schema.rs` defines the condition exactly. An
 artifact with a 1/K0 variant takes its version from a selector (`artifact::X(has_im)`),

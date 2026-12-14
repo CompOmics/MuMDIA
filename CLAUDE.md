@@ -31,20 +31,23 @@ policy for tuning and validation.
   - `mumdia-core`: typed config, schemas, manifest, masses/constants.
   - `mumdia-io`: Arrow/Parquet table layer, hashes, JSON, artifact reports.
   - `mumdia`: CLI/library, fragment index, FDR/rescoring, and stages.
-- `scripts/`: eighteen scripts and three shared modules. Nine workers are launched by
-  the engine (`ms2pip_worker.py`, `peptdeep_worker.py`, `deeplc_worker.py`,
+- `scripts/`: sixteen scripts, four shared modules, and `pyproject.toml`. Eight workers are
+  launched by the engine (`ms2pip_worker.py`, `peptdeep_worker.py`, `deeplc_worker.py`,
   `deeplc_finetune.py`, `im2deep_worker.py`, `mokapot_worker.py`, `nn_rescore_worker.py`,
-  `entrapment_worker.py`, `mbr_worker.py`); five are imported-library helpers
-  (`import_diann_lib.py`, `make_reverse_decoys.py`, `predict_decoys.py`,
-  `remap_library.py`, which maps a library's peptides to the
-  proteins of another FASTA, and `merge_libraries.py`, which merges an empirical library with
-  a predicted one); three are library-scale recipes (`sort_fragments.py`,
-  `mz_range_survivors.py`, `mh_shard_predict.py`); one is a post-run tool (`prune_outputs.py`, which reduces a finished
-  output directory to a retention tier, docs/01 "Output retention"). The shared modules are `_lib_io.py`, the writer and the peptidoform and
-  fragment-table rules the helpers share, so they cannot emit a parquet the engine rejects, `_torch_threads.py`, the torch CPU thread
-  policy, and `_unimod.py`, the modification catalogue. Sidecars use positional file
-  contracts (`docs/13_sidecars.md`).
-- `docs/`: tracked developer guide (`01` through `35`); start at
+  `entrapment_worker.py`; `mbr_worker.py` was removed in 0.15.0); four are imported-library
+  helpers (`import_diann_lib.py`, `make_reverse_decoys.py`, `predict_decoys.py`, and
+  `remap_library.py`, which maps a library's peptides to the proteins of another FASTA);
+  three are library-scale recipes (`sort_fragments.py`, `mz_range_survivors.py`,
+  `mh_shard_predict.py`); one is a post-run tool (`prune_outputs.py`, which reduces a
+  finished output directory to a retention tier, docs/01 "Output retention"). The shared
+  modules are `_deeplc_common.py`, `_lib_io.py` (the writer and peptidoform/fragment-table
+  rules the helpers share), `_torch_threads.py` (torch CPU thread policy), and `_unimod.py`
+  (modification catalogue). Sidecars use positional file contracts (`docs/13_sidecars.md`).
+- `desktop/`: Tauri desktop wrapper (`desktop/README.md`).
+- `configs/`: example run configs (`configs/README.md`) and generated `config-schema.json`.
+- `bench/`: quantitative ProteoBench, entrapment, memory, apex, prescreen, and timsTOF
+  benchmark scripts and recorded runs (`bench/README.md`).
+- `docs/`: tracked developer guide (`01` through `37`); start at
   `docs/README.md`.
 - `env/`, `docker/`, `Dockerfile`: sidecar environments and deployable configs.
 - `lib/`, `fasta/`, `mzml_files/`: large local inputs, intentionally untracked.
@@ -81,8 +84,8 @@ imported library ---------------------------------+       |
 mzML or vendor file -> convert -------------------+       v
         (optional: prescan, per-run tag pruning    |
          of modform hypotheses for a PTM search)   |
-                                    library iRT re-prediction (DeepLC 4.1.1 base
-                                    model, default) or optional DeepLC fine-tune
+                                    library iRT re-prediction (DeepLC >= 4.5.0
+                                    base model, default; 4.5.1 in env spec) or optional fine-tune
                                                            |
                                                            v
                                       rt-im-train -> extract -> features
@@ -102,7 +105,9 @@ Key semantics:
   the engine binary, and skips digest, peptidoforms and predict-frag
   (`library_cache.rs`). Without it, a FASTA run logs the `--lib-*` command, with the
   `rt_im_train.library_irt` value that keeps its retention-time handling, that would
-  reuse the library it just built. `mumdia build-library` builds (or restores) that library
+  reuse the library it just built; when the run's retention tier removes that library
+  (`results`; `viewer` and `evidence` in `run-experiment` when the second pass applies) the
+  line points at the cache and says to add `--retain all`. `mumdia build-library` builds (or restores) that library
   without spectra through the same `stages/library_build.rs` as `run` and
   `run-experiment`, so a later FASTA search with the same settings hits the cache.
 - A FASTA search on the native predictors is refused before the digest (`run`,
@@ -116,7 +121,23 @@ Key semantics:
   the CI smoke, the Python-free tests); it is
   skipped from `canonical_json`, so hashes and artifacts do not move. The desktop blocks such a
   search and never passes the opt-in. Imported-library searches are unaffected.
-- Standalone stages can be reused manually because inputs are path-addressable.
+- Standalone stages can be reused manually because inputs are path-addressable. A finished
+  `run` / `run-experiment` directory holds every stage's output only under `--retain all`.
+  Since 2026-12-13, by the user's decision, `output.retain` defaults to `evidence`
+  (docs/01, "Output retention"): it keeps the results, the evidence tables (the second
+  pass's when one applied) and `spectra_ms2.parquet` thinned to the apex scans of the scored
+  rows at `run_psm_q` of 5% or better (footer key `mumdia.thinned`; the engine's readers of
+  the peaks refuse such a table and name `mumdia convert`), and removes `spectra_ms1.parquet`,
+  `first_pass/`, the first pass's per-run evidence under an applied second pass, the library
+  copies with recalibrated retention times (`_deeplc`, `_multihead`, `_ft`), `rt_bootstrap/`
+  tables, `peptides.parquet`, `peptidoforms.parquet`, `run.pin`, `candidate_audit.parquet`
+  and, under an applied second pass, the FASTA-built library at the experiment root. The key
+  is never in the canonical configuration, a run's own inputs are never removed, and every
+  kept artifact is byte-identical except the thinned table and its report. Measured on one
+  18-run scanning-quadrupole experiment: `all` 1,080 GB, `viewer` 182 GB, `evidence` about
+  28 GB, `results` 1.3 GB; a single run saves far less (about 21 GB against 31 GB), because
+  without a second pass the first pass's tables are the evidence. Benchmarks and anything
+  that reads intermediates, first-pass tables or full spectra pass `--retain all`.
 - Both `convert` and `run` default `--top-peaks-ms2` to `0` (uncapped). The cap
   is destructive: `convert.rs:76-79` keeps only the top N peaks per MS2 spectrum
   and bakes the truncation into the spectra artifact, and extract applies no cap
@@ -422,6 +443,8 @@ failure side in `docs/17_troubleshooting.md`:
   peptidoform, combined with the per-run LOESS calibration and
   `rt_im_train.finetune_deeplc = false`, measured equal or marginally better
   residuals than per-file fine-tuning while removing about 36 minutes per file.
+  Make the fine-tuning run with `--retain all`: the default tier removes
+  `fragment_library_precursors_ft.parquet` when the run ends.
   This does not license reusing a stale per-run `_ft` table built on a different
   file, which has previously underperformed a fresh fit.
 - The `cal.json` RT residuals are in-sample and optimistic. The loess is fit and
@@ -616,7 +639,8 @@ fine-tuning also is not guaranteed deterministic.
 - `run-experiment` overrides the configured `quant.q_filter` and gates per-run
   quant on the pooled `q_value`. It warns rather than doing so silently.
 - `run-experiment` matches between runs by default (`mbr.strategy = second_pass`, since
-  2026-10-13): the pooled first pass goes to `first_pass/`, its experiment-wide accepted
+  2026-10-13): the pooled first pass goes to `first_pass/` (kept in the finished directory under
+  `--retain all` only), its experiment-wide accepted
   targets and their paired decoys form an empirical library at cross-run consensus
   retention times, every run is searched again on it, and that pooled second pass is the
   experiment's `scored_combined.parquet`. Per run +8% (ProteoBench entrapment, FDP 0.95%
@@ -1024,9 +1048,11 @@ default (docs/35 section 11).
 
 By the user's decision for 0.12.0, a search of SCIEX ZT Scan DIA files runs the ZT Scan
 analysis by default, and no other search does (docs/37_ztscan.md, "Automatic for ZT Scan
-files"). One gate, `mumdia::ztscan`: `run` and `run-experiment` read the head of every input
+files). One gate, `mumdia::ztscan`: `run` and `run-experiment` read the head of every input
 before the configuration is hashed, and an input is a ZT Scan run when the isolation census
-`convert` refuses by calls its MS2 spectra a scanning quadrupole that names its targets alone.
+`convert` flags it as a scanning quadrupole (either targets without window offsets, or
+ProteoWizard `msconvert` `offset_bins` narrower than `0.6 * isolation_half_width`, since
+v0.18.1).
 The keys (`rt_im_train.q1_calibrate`, `extract.q1_fragments`, the five `features.q1_*`
 families, `retrace.q1_repick`, `rescore.shadow_q1`, `quant.q1_cycle_halfwidth` 4, and
 `convert.isolation_half_width` the census's suggestion) are `"auto"`, resolved by
@@ -1159,8 +1185,8 @@ The selected apex was historically correct/strongest only about 48-52% of the
 time while the correct peak appeared in the top five about 86-88%. Promoting
 top-K alternatives through features/rescore is therefore the best plausible
 sensitivity project. The `candidate_id + peak_rank` contract exists (`peak_rank`
-on every extracted row, `selected_peak_rank` on the scored row, and the MBR worker
-joins it); what default activation still needs is the entrapment validation.
+on every extracted row, `selected_peak_rank` on the scored row); what default
+activation still needs is the entrapment validation.
 
 ## Coding conventions
 

@@ -19,12 +19,14 @@ before. `configs/examples/ztscan.json` writes the same keys out explicitly. The 
 have a canonical section elsewhere (docs/04, 08, 09, 10, 11 and 12), which this guide routes to
 rather than restates.
 
-Every measurement here is on one acquisition: three K562 replicates on a ZenoTOF 8600 (100
+Every measurement here but the search of a 9.8 m/z method under "The measured Q1 profile" is
+on one acquisition: three K562 replicates on a ZenoTOF 8600 (100
 ng, 15 min gradient, Q1 window 3.8 m/z), with an imported spectral library restricted to the
 scanned 392-900 m/z and predicted decoys, and the same library extended with yeast and E.
 coli entries for entrapment (r = 0.397, combined FDP = N_E (1 + 1/r) / (N_H + N_E)). CLAUDE.md
 asks for a second acquisition before a default changes; the ZT Scan analysis is the default for
-ZT Scan files by the user's decision (2026-11-11), and the second acquisition is still owed: the
+ZT Scan files by the user's decision (2026-11-11). The 9.8 m/z method is a second acquisition
+with entrapment, on one seed and for identification only; known ratios are still owed: the
 ZenoTOF ZT Scan files of the benchmark collection are vendor files whose conversion with
 isolation targets is a licence decision (section 14).
 
@@ -150,9 +152,44 @@ log2 ratios between the mixes are closer to zero with the analysis on (yeast 0.9
 E. coli -1.80 -> -1.63 between the first two mixes, 3.28 -> 3.09 and -2.48 -> -2.30 between the
 first and third; human 0.01 to 0.02 in both) at a median CV over replicates of 11.5% against
 11.9%. The ratios the mixes were made at are not known here, so this is a difference between
-the arms, not an accuracy. What this does not settle: no entrapment was run on this method, so
-the added precursors are a count at an unchanged decoy share and not a validated gain; one
-seed; and the cost, nearly all of it extract's.
+the arms, not an accuracy. A count at an unchanged decoy share does not say that the added
+precursors are real; the entrapment below does. The cost is nearly all extract's.
+
+**Entrapment on the 9.8 m/z method.** The same 18 runs and the same two arms on a library that
+adds *Arabidopsis thaliana* to the three species: 4,993,274 real and 1,642,808 entrapment
+targets (r = 0.329 entrapment targets per real one), predicted reversed decoys, one NN seed.
+Combined FDP = N_E (1 + 1/r) / (N_R + N_E); an entrapment precursor is one whose proteins are
+all entrapment, and the 759 entrapment peptidoforms that are I/L twins of a real one count as
+entrapment unless a row says otherwise.
+
+| | stepped windows (0.18.1) | ZT Scan analysis | change |
+|---|---|---|---|
+| real precursors per run, `run_psm_q` 1% (mean of 18) | 36,669 | 40,105 | +9.4% |
+| entrapment precursors per run at that cut | 108 | 85 | |
+| entrapment FDP at a reported 1%, pooled over runs (range) | 1.19% (1.06-1.32%) | 0.86% (0.78-0.94%) | |
+| the same, I/L twins not counted | 1.17% | 0.82% | |
+| real precursors per run at a measured FDP of 1% | 33,270 | at least 41,611 | at least +25% |
+| first pass: real precursors per run, reported 1% | 28,143 | 30,689 | +9.0% |
+| first pass: entrapment FDP at a reported 1% | 1.67% | 1.29% | |
+| first pass: real precursors per run at a measured FDP of 1% | 25,357 | 29,733 | +17.3% |
+| experiment precursors, `precursor_q` 1%: real / entrapment | 41,822 / 157 | 46,760 / 151 | +11.8% |
+| entrapment FDP of that list | 1.51% | 1.30% | |
+| protein groups, `pg_q_value` 1% (all-entrapment among them) | 6,188 (93) | 6,551 (97) | +5.9% |
+| CPU time | 75.0 h | 522 h | x7.0 |
+| wall | 3 h 26 min (96 threads) | 14 h 20 min (128 threads) | |
+| largest process | 248 GB | 498 GB | x2.0 |
+| output directory | 621 GiB | 1.3 TiB | x2.1 |
+
+The analysis reports more real and fewer entrapment precursors in each of the 18 runs, and its
+reported 1% is on the conservative side of the measured rate where the stepped reading's is on
+the optimistic side. "At least": the scoring read rows up to a `run_psm_q` of 5%, and in 13 of
+the 18 runs of the analysis the measured FDP is still under 1% at that bound; against the
+stepped reading at a measured 1%, the analysis at its own reported 1% is +20.5%. The entrapment
+targets cost the stepped reading nothing (36,630 -> 36,669 real precursors per run) and the
+analysis 1.9% (40,868 -> 40,105). The entrapment share among protein groups is not the library
+ratio, so the protein row is a count. Both servers were shared with other jobs during these
+searches. What this does not settle: seeds; the ratio differences above, which the entrapment
+does not touch; and whether the gain is worth 7 to 9 times the CPU time and twice the memory.
 
 **What is automatic.** Every key below is `"auto"` (or unset) by default and resolves once per
 search (`Config::resolve_ztscan`); on a ZT Scan search it takes the value in the second
@@ -1253,7 +1290,7 @@ ZT Scan card when deamidation of N or Q is selected for a ZT Scan run; nothing r
 ## 14. Open items
 
 - **A second acquisition, and known ratios.** Every number here but the search of the 9.8 m/z
-  method under "The measured Q1 profile" (a count on one seed, without entrapment) is one
+  method under "The measured Q1 profile" (a count and an entrapment, one seed each) is one
   ZenoTOF 8600 method on one sample. The benchmark collection holds the ZenoTOF 7600+ ZT Scan DIA arms of PXD070049
   (10 Da windows on a 15 min gradient and 5 Da on 5 min, 50 ng; three human/yeast/E. coli
   conditions with known ratios, six replicates each, and single-species runs that serve as
@@ -1262,12 +1299,11 @@ ZT Scan card when deamidation of N or Q is selected for a ZT Scan run; nothing r
   ProteoWizard built with the vendor readers) carry a vendor licence, and whether to accept it
   is the user's decision. The ZT Scan analysis became the default for ZT Scan files without
   it, by the user's decision (2026-11-11), where CLAUDE.md asks for a second acquisition first:
-  until it is measured, the analysis, and the suggested half-width (five steps), are unverified
-  on any other method. The collection's
-  TripleTOF 6600 Scanning SWATH arm (PXD028735) has one pure-human run converted to mzML
-  already, but its spectra carry the 1 m/z bin as their window rather than the quadrupole's,
-  so the sweep model would first need a convert key that replaces those offsets with the
-  method's window; not attempted.
+  the 9.8 m/z method has since given the identification half on one seed (+9.4% real
+  precursors per run at an entrapment FDP of 0.86% against 1.19%), and until the arms above
+  are measured the quantification with the analysis on, and the suggested half-width (five
+  steps) on a 4.6 or 5 m/z method, are unverified on any other method. Note: widening 1-step `offset_bins` windows written by ProteoWizard
+  `msconvert` in `convert` shipped in v0.18.1 (#441, see "Automatic for ZT Scan files" above).
 - **Known ratios for quantification.** The quantification choices (section 6) are measured
   on replicate precision only. Whether leaving out interfered fragments (`quant.q1_fragments`)
   removes ratio bias, and how much background the 4-cycle window adds, needs ZT Scan data with

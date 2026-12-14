@@ -20,13 +20,12 @@ one exception is a Bruker timsTOF `.d` with diaPASEF frames, which convert reads
 natively (`stages/convert/tdf.rs`, section "Vendor formats" below) and writes as v2
 artifacts that add the per-peak 1/K0 and the window 1/K0 bounds. The read side fills
 `IsolationWindow::im_lower/im_upper` from the v2 window columns, so diaPASEF slots
-that share an m/z range stay separate windows; the per-peak 1/K0 is not decoded yet.
-docs/35_diapasef.md is the canonical treatment of the 4D path.
+that share an m/z range stay separate windows; `Ms2Scan::im: Option<Vec<f32>>`
+decodes per-peak 1/K0 for `search-seed`, `extract`, `retrace`, `features`, and
+`mobilogram`. docs/35_diapasef.md is the canonical treatment of the 4D path.
 
-`Peak` carries no IM field. It used to: a per-peak `Option<f32>` written `None` at
-three sites and read at none, costing 8 of the struct's 24 bytes because an `f32`
-has no niche. A 4D run wants a per-scan `Vec<f32>` parallel to `peaks`, the same
-shape the v2 spectra artifact stores (`im`), added when a stage reads it.
+`Peak` carries no IM field (`mz` and `intensity` only, 8 bytes); 4D scans store a
+parallel `im: Option<Vec<f32>>` on `Ms2Scan` so 3D runs pay no per-peak memory cost.
 
 ## Files
 
@@ -44,11 +43,13 @@ shape the v2 spectra artifact stores (`im`), added when a stage reads it.
 
 ## Inputs and outputs
 
-Input: one mzML file path (`--mzml`). `mzdata` is pinned at version `0.68` with
-`default-features = false, features = ["mzml", "miniz_oxide"]`
-(`rust/mumdia/Cargo.toml:43`), so only mzML is compiled in; `miniz_oxide` gives
-pure-Rust gzip for compressed mzML. No other input is read. The stage takes no
-config file (see Configuration).
+Input: one mzML file or native vendor input (`--mzml`). `mzdata` is pinned at version
+`0.69` with `default-features = false, features = ["mzml", "miniz_oxide"]`
+(`rust/mumdia/Cargo.toml`), so `miniz_oxide` gives pure-Rust gzip for compressed
+mzML while vendor inputs route natively (`.d` diaPASEF via `timsrust`, opt-in
+Thermo `.raw` via `thermo`) or through `raw::ensure_mzml`. `Cmd::Convert` accepts
+`--config` and reads `cfg.convert` (`isolation_half_width`, `tdf_ms1_denoise`,
+`tdf_min_points`, `thermo_raw_parser`, `msconvert`, `reuse_converted`, etc.).
 
 Outputs: four Parquet artifacts written to `--out-dir`, each with a sibling
 `<file>.report.json`. All are written with SNAPPY compression via
@@ -59,6 +60,14 @@ inner `item` element are marked nullable in the Arrow schema (`table.rs:84`
 builds the nullable inner `item` field, `table.rs:98` the nullable list column),
 but convert writes neither as null. An empty scan is a non-null empty list
 (`ListBuilder::append(true)` at `table.rs:131`).
+
+In the output directory of a finished `run` or `run-experiment` the two peak tables are
+what `convert` wrote only under `--retain viewer` or `--retain all`. The default tier,
+`evidence`, removes `spectra_ms1.parquet` and thins `spectra_ms2.parquet` in place to the
+apex scans of the run's scored rows at `run_psm_q` of 5% or better, marked with the footer key
+`mumdia.thinned`; the
+engine's readers of the peaks refuse such a table, and `mumdia convert` on the input writes
+the full tables again (docs/01, "Output retention").
 
 ### `spectra_ms1.parquet` (`SPECTRA_MS1`, schema v1; written at `convert.rs:171`)
 

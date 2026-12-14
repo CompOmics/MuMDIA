@@ -69,15 +69,14 @@ rescorers are opt-in Python sidecars invoked over a positional-CLI file contract
 sidecar is a separate conda environment, wired into a run purely by pointing a
 config field at that environment's `python.exe`. The interpreter path is never
 hardcoded in Rust; it comes from the config
-(`predict_frag.ms2pip_python`, `predict_frag.deeplc_python`, `rescore.python`,
-defined at `rust/mumdia/crates/mumdia-core/src/config.rs:263`, `:265`, `:921`).
+| `predict_frag.ms2pip_python`, `predict_frag.deeplc_python`, `rescore.python` (`PredictFragConfig` and `RescoreConfig` in `rust/mumdia/crates/mumdia-core/src/config.rs`).
 
 Three environment specifications for local use ship with the repository:
 
 | Spec | Creates | Covers |
 |---|---|---|
 | `env/mumdia-rescore.yml` | `mumdia-rescore` (python 3.12) | the mokapot rescore path (mokapot 0.10.0); no torch, no DeepLC, no MS2PIP |
-| `env/mumdia-deeplc.yml` | `mumdia-deeplc` (python 3.11) | `deeplc_worker.py` and `deeplc_finetune.py` with DeepLC 4.5.0 and CPU torch 2.14.0, MS2PIP 4.2.0, IM2Deep, and the `nn_torch` rescorer, which needs torch, numpy, pandas and pyarrow |
+| `env/mumdia-deeplc.yml` | `mumdia-deeplc` (python 3.11) | `deeplc_worker.py` and `deeplc_finetune.py` with DeepLC 4.5.1 (>= 4.5.0 required) and CPU torch 2.14.0, MS2PIP 4.2.0, IM2Deep, and the `nn_torch` rescorer, which needs torch, numpy, pandas and pyarrow |
 | `env/mumdia-peptdeep.yml` | `mumdia-peptdeep` (python 3.11) | the AlphaPeptDeep fragment predictor (`peptdeep_worker.py`, peptdeep 1.5.1) |
 
 ```
@@ -149,8 +148,15 @@ needs the converter installed once; `mumdia doctor` says whether it is, and
 
 **Bruker diaPASEF `.d` needs no conversion either.** Pass the `.d` directory to `--mzml`;
 `convert` reads it natively (timsrust) and keeps the 1/K0 of every peak. No msconvert is
-needed. The ion-mobility settings are off by default: start from
-`configs/examples/diapasef.json` and read `docs/35_diapasef.md` section 9.
+needed. Core TIMS safeguards (`anchor_x_filter = true`, `shadow_im_tolerance = 0.03`,
+`im_class_offset = true`, plus automatic `.d` defaults for gate, fallback windows, and
+seed RT prior) are active by default; start from `configs/examples/diapasef.json` and
+read `docs/35_diapasef.md` section 9 for a full FASTA recipe.
+
+For **SCIEX ZT Scan DIA**, pass the mzML directly and start from
+`configs/examples/ztscan.json` (or rely on automatic detection; `docs/37_ztscan.md`).
+For **PTM site localisation** (`localise` / `sites.tsv`), see `docs/36_ptm_localisation.md`,
+and for graphical runs see [`desktop/README.md`](../desktop/README.md).
 
 Other Bruker `.d` (BAF, ddaPASEF, PRM, older TDF compression), SCIEX `.wiff`, Agilent `.d`
 and Waters `.raw` are also accepted, through
@@ -312,7 +318,8 @@ default since 2026-10-08), rolling-window apex (5) and RT prior
 `run` re-predicts the library iRT with the DeepLC base model
 (`fragment_library_precursors_deeplc.parquet`) and fits the multi-head calibration
 for this run (`fragment_library_precursors_multihead.parquet`); no `_ft` table is
-written. Both interpreters are `"auto"`, so they are
+written. Both copies are removed when the run ends unless it is given `--retain all`
+(docs/01, "Output retention"). Both interpreters are `"auto"`, so they are
 discovered from `MUMDIA_PYTHON_*`, an activated environment, or `PATH`, and a
 candidate is accepted only if it can import what the worker imports; name an
 absolute path instead if you prefer to pin one. Use a new output directory:
@@ -353,9 +360,8 @@ MuMDIA: <N> precursor rows, <M> protein groups at peptide/PG q <= 0.01 (rescorer
 
 `N` is the number of precursor rows written to `peptides.tsv` (the report unit is
 peptidoform + charge, filtered to targets with peptide q <= the threshold;
-`rust/mumdia/crates/mumdia/src/stages/report.rs:100-122`, threshold from
-`quant.q_threshold`, default 0.01, `config.rs:824`; summary printed at
-`run.rs:469-472`).
+`rust/mumdia/crates/mumdia/src/stages/report.rs`, threshold from
+`quant.q_threshold`, default `0.01`, in `QuantConfig`; summary printed in `run.rs`).
 
 `peptides.tsv` is therefore not a stripped-peptide count and is not controlled by
 `precursor_q`. The table that is, `precursors.tsv`, is written beside it, and its count is

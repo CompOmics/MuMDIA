@@ -130,15 +130,19 @@ typed error, not a silently skipped residue.
   "rt_bin_s": 25.0,
   "top_peaks": 150,
   "mods": ["C:Carbamidomethyl", "M:Oxidation"],
-  "anchor_mods": ["C:Farnesyl", "C:GeranylGeranyl", "C:Hydroxyfarnesyl"]
+  "anchor_mods": ["C:Farnesyl", "C:GeranylGeranyl", "C:Hydroxyfarnesyl"],
+  "anchor_all": false
 }
 ```
 
 - `mods` are the modifications a screened peptidoform may carry. A peptidoform holding anything
   outside `mods` plus `anchor_mods` is dropped rather than screened on a partly understood
   sequence.
-- `anchor_mods` are what the screen anchors on. An empty list is a hard error: nothing could ever
-  be anchored, so every modified candidate would be discarded.
+- `anchor_mods` are what the screen anchors on. An empty list is a hard error when
+  `anchor_all = false` (default): nothing could ever be anchored, so every modified
+  candidate would be discarded.
+- `anchor_all` (default `false`): when `true`, screens every candidate including unmodified
+  peptides via interior trimers and allows an empty `anchor_mods`.
 - `rt_slack_s` widens each candidate's RT window. The window comes from a calibration fitted on a
   different run, and `cal.json` residuals are in-sample and roughly 3x optimistic (see
   docs/08_rt_im_train.md), so size this from out-of-sample RT error. The default of 150 s covers a
@@ -173,6 +177,10 @@ stage replaced:
 Most of the remaining 38 s is reading the library and RT tables, not computing.
 
 ## Inputs and output
+
+On the output directory of a finished search this needs a search made with `--retain all`:
+the default retention tier thins `spectra_ms2.parquet`, which `prescan` then refuses, and
+removes the library copy with calibrated retention times (docs/01, "Output retention").
 
 ```
 mumdia prescan \

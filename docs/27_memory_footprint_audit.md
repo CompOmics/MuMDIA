@@ -1,5 +1,7 @@
 # 27. Memory footprint audit and reduction plan
 
+> **Historical point-in-time audit (2026-09-04):** Snapshot of pre-streaming memory measurements and reduction targets. Major reductions (`TableFile` streaming, Float32 features/matrices, automatic `memory_budget_gib` / `max_feature_matrix_gib`, and `window_groups`) subsequently landed through `v0.18.1`.
+
 Scope: the single-run default workflow driven by `mumdia run`
 (`stages/run.rs:208-489`): convert, search-seed, optional DeepLC fine-tune,
 rt-im-train, extract, features, compete, rescore, quant, report. Imported-library

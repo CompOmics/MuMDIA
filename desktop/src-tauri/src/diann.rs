@@ -2295,24 +2295,31 @@ struct Remap {
     rule: String,
 }
 
+fn resolve_remap(
+    remap_fasta: Option<&str>,
+    remap_enzyme: Option<&str>,
+    remap_cleavage_rule: Option<&str>,
+) -> Result<Option<Remap>, String> {
+    let Some(fasta) = remap_fasta.map(str::trim).filter(|f| !f.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(fasta);
+    if !path.is_file() {
+        return Err(format!("the FASTA to re-map to, {fasta}, is not a file"));
+    }
+    let enzyme = remap_enzyme.unwrap_or("trypsin_p");
+    let rule = crate::enzymes::resolve(enzyme, remap_cleavage_rule)?;
+    Ok(Some(Remap { fasta: path, rule }))
+}
+
 impl ImportRequest {
     /// The re-mapping this request asks for, checked: `None` without a FASTA.
     fn remap(&self) -> Result<Option<Remap>, String> {
-        let Some(fasta) = self
-            .remap_fasta
-            .as_deref()
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-        else {
-            return Ok(None);
-        };
-        let path = PathBuf::from(fasta);
-        if !path.is_file() {
-            return Err(format!("the FASTA to re-map to, {fasta}, is not a file"));
-        }
-        let enzyme = self.remap_enzyme.as_deref().unwrap_or("trypsin_p");
-        let rule = crate::enzymes::resolve(enzyme, self.remap_cleavage_rule.as_deref())?;
-        Ok(Some(Remap { fasta: path, rule }))
+        resolve_remap(
+            self.remap_fasta.as_deref(),
+            self.remap_enzyme.as_deref(),
+            self.remap_cleavage_rule.as_deref(),
+        )
     }
 }
 
@@ -2646,6 +2653,289 @@ pub fn import(builder: Arc<Builder>, req: ImportRequest) -> Result<(), String> {
         finish(&builder, result, |dir| {
             mark_import_complete(dir, &req.library, &version, &kept, remap.as_ref())
         });
+    });
+
+    Ok(())
+}
+
+// ── merging an empirical MS2 library into a predicted library ────────────────
+//
+// `scripts/merge_libraries.py` replaces predicted MS2 spectra of shared entries with
+// empirical observations while discarding empirical RTs (DeepLC handles RT uniformly at search
+// time) and reusing the predicted library's existing paired reverse decoys without requiring
+// DIA-NN.
+
+/// An empirical library merged into a predicted library into one pair of MuMDIA tables.
+#[derive(Deserialize, Clone, Debug)]
+pub struct MergeRequest {
+    #[serde(default)]
+    pub empirical_diann: Option<String>,
+    #[serde(default)]
+    pub empirical_precursors: Option<String>,
+    #[serde(default)]
+    pub empirical_fragments: Option<String>,
+    pub predicted_precursors: String,
+    pub predicted_fragments: String,
+    pub out_dir: String,
+    #[serde(default = "d_threads")]
+    pub threads: u32,
+    #[serde(default)]
+    pub emp_report: Option<String>,
+    #[serde(default)]
+    pub max_emp_q: Option<f64>,
+    #[serde(default)]
+    pub min_emp_fragments: Option<u32>,
+    #[serde(default)]
+    pub min_pred_cosine: Option<f64>,
+    #[serde(default)]
+    pub remap_fasta: Option<String>,
+    #[serde(default)]
+    pub remap_enzyme: Option<String>,
+    #[serde(default)]
+    pub remap_cleavage_rule: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EmpiricalInput {
+    Diann(PathBuf),
+    Tables(PathBuf, PathBuf),
+}
+
+#[derive(Clone, Debug)]
+struct ValidatedMerge {
+    empirical: EmpiricalInput,
+    predicted_precursors: PathBuf,
+    predicted_fragments: PathBuf,
+    emp_report: Option<PathBuf>,
+    max_emp_q: Option<f64>,
+    min_emp_fragments: Option<u32>,
+    min_pred_cosine: Option<f64>,
+    remap: Option<Remap>,
+}
+
+fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn existing_file(what: &str, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("choose {what}"));
+    }
+    let p = PathBuf::from(trimmed);
+    if !p.is_file() {
+        return Err(format!("{what}, {trimmed}, is not a file"));
+    }
+    Ok(p)
+}
+
+impl MergeRequest {
+    fn validate(&self) -> Result<ValidatedMerge, String> {
+        let ed = non_empty_trimmed(self.empirical_diann.as_deref());
+        let ep = non_empty_trimmed(self.empirical_precursors.as_deref());
+        let ef = non_empty_trimmed(self.empirical_fragments.as_deref());
+
+        let empirical = match (ed, ep, ef) {
+            (Some(d), None, None) => {
+                EmpiricalInput::Diann(existing_file("the empirical DIA-NN library", d)?)
+            }
+            (None, Some(p), Some(f)) => EmpiricalInput::Tables(
+                existing_file("the empirical precursor table", p)?,
+                existing_file("the empirical fragment table", f)?,
+            ),
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                return Err(
+                    "choose either an empirical DIA-NN library OR empirical MuMDIA tables, not both"
+                        .into(),
+                );
+            }
+            (None, Some(_), None) | (None, None, Some(_)) => {
+                return Err(
+                    "choose both the empirical precursor table and the empirical fragment table"
+                        .into(),
+                );
+            }
+            (None, None, None) => {
+                return Err(
+                    "choose an empirical DIA-NN library or both empirical MuMDIA tables".into(),
+                );
+            }
+        };
+
+        let predicted_precursors =
+            existing_file("the predicted precursor table", &self.predicted_precursors)?;
+        let predicted_fragments =
+            existing_file("the predicted fragment table", &self.predicted_fragments)?;
+
+        let emp_report = match non_empty_trimmed(self.emp_report.as_deref()) {
+            Some(r) => Some(existing_file("the empirical DIA-NN report", r)?),
+            None => None,
+        };
+        if let Some(q) = self.max_emp_q {
+            if !q.is_finite() || q <= 0.0 || q > 1.0 {
+                return Err("max empirical q-value must be in (0, 1]".into());
+            }
+        }
+        if let Some(n) = self.min_emp_fragments {
+            if n < 1 {
+                return Err("minimum empirical fragments must be at least 1".into());
+            }
+        }
+        if let Some(c) = self.min_pred_cosine {
+            if !c.is_finite() || !(0.0..=1.0).contains(&c) {
+                return Err("minimum empirical-vs-predicted cosine must be in [0, 1]".into());
+            }
+        }
+        let remap = resolve_remap(
+            self.remap_fasta.as_deref(),
+            self.remap_enzyme.as_deref(),
+            self.remap_cleavage_rule.as_deref(),
+        )?;
+
+        Ok(ValidatedMerge {
+            empirical,
+            predicted_precursors,
+            predicted_fragments,
+            emp_report,
+            max_emp_q: self.max_emp_q,
+            min_emp_fragments: self.min_emp_fragments,
+            min_pred_cosine: self.min_pred_cosine,
+            remap,
+        })
+    }
+}
+
+fn merge_args(scripts: &Path, v: &ValidatedMerge, out_dir: &Path, threads: u32) -> Vec<String> {
+    let (prec, frag) = final_tables(out_dir);
+    let mut a = vec![scripts.join("merge_libraries.py").display().to_string()];
+    match &v.empirical {
+        EmpiricalInput::Diann(p) => {
+            a.push("--empirical-diann".into());
+            a.push(p.display().to_string());
+        }
+        EmpiricalInput::Tables(p, f) => {
+            a.push("--empirical-precursors".into());
+            a.push(p.display().to_string());
+            a.push("--empirical-fragments".into());
+            a.push(f.display().to_string());
+        }
+    }
+    a.extend([
+        "--predicted-precursors".into(),
+        v.predicted_precursors.display().to_string(),
+        "--predicted-fragments".into(),
+        v.predicted_fragments.display().to_string(),
+        "--out-precursors".into(),
+        prec.display().to_string(),
+        "--out-fragments".into(),
+        frag.display().to_string(),
+        "--threads".into(),
+        threads.max(1).to_string(),
+        "--work-dir".into(),
+        out_dir.join("merge_work").display().to_string(),
+        "--summary".into(),
+        out_dir.join("merge_summary.json").display().to_string(),
+    ]);
+    if let Some(rep) = &v.emp_report {
+        a.push("--emp-report".into());
+        a.push(rep.display().to_string());
+    }
+    if let Some(q) = v.max_emp_q {
+        a.push("--max-emp-q".into());
+        a.push(q.to_string());
+    }
+    if let Some(n) = v.min_emp_fragments {
+        a.push("--min-emp-fragments".into());
+        a.push(n.to_string());
+    }
+    if let Some(c) = v.min_pred_cosine {
+        a.push("--min-pred-cosine".into());
+        a.push(c.to_string());
+    }
+    if let Some(r) = &v.remap {
+        a.push("--fasta".into());
+        a.push(r.fasta.display().to_string());
+        a.push("--remap-cleavage-rule".into());
+        a.push(r.rule.clone());
+    }
+    a
+}
+
+fn mark_merge_complete(dir: &Path, v: &ValidatedMerge) {
+    let mut body = serde_json::json!({
+        "source": "library-merge",
+        "predicted_precursors": v.predicted_precursors.display().to_string(),
+        "predicted_fragments": v.predicted_fragments.display().to_string(),
+        "recipe_version": RECIPE_VERSION,
+    });
+    match &v.empirical {
+        EmpiricalInput::Diann(p) => {
+            body["empirical_diann"] = serde_json::json!(p.display().to_string());
+        }
+        EmpiricalInput::Tables(p, f) => {
+            body["empirical_precursors"] = serde_json::json!(p.display().to_string());
+            body["empirical_fragments"] = serde_json::json!(f.display().to_string());
+        }
+    }
+    if let Some(rep) = &v.emp_report {
+        body["emp_report"] = serde_json::json!(rep.display().to_string());
+    }
+    if let Some(q) = v.max_emp_q {
+        body["max_emp_q"] = serde_json::json!(q);
+    }
+    if let Some(r) = &v.remap {
+        body["remap_fasta"] = serde_json::json!(r.fasta.display().to_string());
+        body["remap_cleavage_rule"] = serde_json::json!(r.rule);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&body) {
+        let _ = std::fs::write(dir.join(CACHE_MARKER), text);
+    }
+}
+
+/// Merge an empirical MS2 library into a predicted library without requiring DIA-NN.
+pub fn merge(builder: Arc<Builder>, req: MergeRequest) -> Result<(), String> {
+    let validated = req.validate()?;
+    if req.out_dir.trim().is_empty() {
+        return Err("choose an empty folder for the merged library".into());
+    }
+    let out_dir = PathBuf::from(&req.out_dir);
+    check_import_out_dir(&out_dir)?;
+    let (python, scripts) = conversion_tools()?;
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+
+    let busy = begin(&builder, "merging the libraries")?;
+
+    std::thread::spawn(move || {
+        let _busy = busy;
+        match &validated.empirical {
+            EmpiricalInput::Diann(p) => {
+                builder.log(format!("== empirical DIA-NN library: {}", p.display()));
+            }
+            EmpiricalInput::Tables(p, _) => {
+                builder.log(format!("== empirical MuMDIA table: {}", p.display()));
+            }
+        }
+        builder.log(format!(
+            "== predicted MuMDIA table: {}",
+            validated.predicted_precursors.display()
+        ));
+        if let Some(r) = &validated.remap {
+            builder.log(format!(
+                "== re-mapping the merged peptides to {} (cleavage rule {})",
+                r.fasta.display(),
+                r.rule
+            ));
+        }
+        let args = merge_args(&scripts, &validated, &out_dir, req.threads);
+        let title = "merging empirical and predicted libraries";
+        if let Ok(mut s) = builder.state.lock() {
+            s.step = title.into();
+        }
+        builder.log(format!("== {title}"));
+        let result = run_step(&builder, &python, &args, Some(&scripts), false)
+            .map(|_| final_tables(&out_dir));
+        finish(&builder, result, |dir| mark_merge_complete(dir, &validated));
     });
 
     Ok(())
@@ -4506,6 +4796,129 @@ PEPTIDEK
             !dir.join("out").exists(),
             "nothing is created for a refused import"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_args_supports_diann_and_table_empirical_inputs() {
+        let dir = scratch_dir("merge-args");
+        let diann_emp = dir.join("emp.parquet");
+        let emp_p = dir.join("emp_p.parquet");
+        let emp_f = dir.join("emp_f.parquet");
+        let pred_p = dir.join("pred_p.parquet");
+        let pred_f = dir.join("pred_f.parquet");
+        let rep = dir.join("report.tsv");
+        let fasta = dir.join("db.fasta");
+        for p in [&diann_emp, &emp_p, &emp_f, &pred_p, &pred_f, &rep, &fasta] {
+            std::fs::write(p, b"x").unwrap();
+        }
+
+        let req_diann = MergeRequest {
+            empirical_diann: Some(diann_emp.display().to_string()),
+            empirical_precursors: None,
+            empirical_fragments: None,
+            predicted_precursors: pred_p.display().to_string(),
+            predicted_fragments: pred_f.display().to_string(),
+            out_dir: dir.join("out").display().to_string(),
+            threads: 4,
+            emp_report: Some(rep.display().to_string()),
+            max_emp_q: Some(0.001),
+            min_emp_fragments: Some(6),
+            min_pred_cosine: Some(0.5),
+            remap_fasta: Some(fasta.display().to_string()),
+            remap_enzyme: Some("trypsin".into()),
+            remap_cleavage_rule: None,
+        };
+        let v = req_diann.validate().unwrap();
+        let args = merge_args(Path::new("/app/scripts"), &v, &dir.join("out"), 4);
+        assert!(args[0].ends_with("merge_libraries.py"));
+        let val = |flag: &str| {
+            let i = args.iter().position(|x| x == flag).unwrap();
+            args[i + 1].clone()
+        };
+        assert_eq!(val("--empirical-diann"), diann_emp.display().to_string());
+        assert_eq!(val("--emp-report"), rep.display().to_string());
+        assert_eq!(val("--max-emp-q"), "0.001");
+        assert_eq!(val("--min-emp-fragments"), "6");
+        assert_eq!(val("--min-pred-cosine"), "0.5");
+        assert_eq!(val("--fasta"), fasta.display().to_string());
+        assert_eq!(val("--remap-cleavage-rule"), "K*,R*,!*P");
+        assert!(!args.iter().any(|x| x == "--diann"));
+
+        let req_tables = MergeRequest {
+            empirical_diann: None,
+            empirical_precursors: Some(emp_p.display().to_string()),
+            empirical_fragments: Some(emp_f.display().to_string()),
+            predicted_precursors: pred_p.display().to_string(),
+            predicted_fragments: pred_f.display().to_string(),
+            out_dir: dir.join("out2").display().to_string(),
+            threads: 2,
+            emp_report: None,
+            max_emp_q: None,
+            min_emp_fragments: None,
+            min_pred_cosine: None,
+            remap_fasta: None,
+            remap_enzyme: None,
+            remap_cleavage_rule: None,
+        };
+        let v2 = req_tables.validate().unwrap();
+        let args2 = merge_args(Path::new("/app/scripts"), &v2, &dir.join("out2"), 2);
+        assert!(args2.iter().any(|x| x == "--empirical-precursors"));
+        assert!(args2.iter().any(|x| x == "--empirical-fragments"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_request_rejects_invalid_and_incomplete_inputs() {
+        let dir = scratch_dir("merge-invalid");
+        let diann_emp = dir.join("emp.parquet");
+        let pred_p = dir.join("pred_p.parquet");
+        let pred_f = dir.join("pred_f.parquet");
+        for p in [&diann_emp, &pred_p, &pred_f] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let base = MergeRequest {
+            empirical_diann: Some(diann_emp.display().to_string()),
+            empirical_precursors: None,
+            empirical_fragments: None,
+            predicted_precursors: pred_p.display().to_string(),
+            predicted_fragments: pred_f.display().to_string(),
+            out_dir: dir.join("out").display().to_string(),
+            threads: 1,
+            emp_report: None,
+            max_emp_q: None,
+            min_emp_fragments: None,
+            min_pred_cosine: None,
+            remap_fasta: None,
+            remap_enzyme: None,
+            remap_cleavage_rule: None,
+        };
+
+        let mut both = base.clone();
+        both.empirical_precursors = Some(pred_p.display().to_string());
+        assert!(both.validate().unwrap_err().contains("not both"));
+
+        let mut half = base.clone();
+        half.empirical_diann = None;
+        half.empirical_precursors = Some(pred_p.display().to_string());
+        assert!(half
+            .validate()
+            .unwrap_err()
+            .contains("both the empirical precursor"));
+
+        let mut bad_q = base.clone();
+        bad_q.max_emp_q = Some(0.0);
+        assert!(bad_q.validate().unwrap_err().contains("q-value"));
+
+        let mut bad_cos = base.clone();
+        bad_cos.min_pred_cosine = Some(1.5);
+        assert!(bad_cos.validate().unwrap_err().contains("cosine"));
+
+        let mut bad_frags = base.clone();
+        bad_frags.min_emp_fragments = Some(0);
+        assert!(bad_frags.validate().unwrap_err().contains("at least 1"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

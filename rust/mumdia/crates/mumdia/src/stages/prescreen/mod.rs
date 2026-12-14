@@ -425,6 +425,7 @@ struct Spectra {
 impl Spectra {
     fn load(path: &str) -> Result<Spectra> {
         let t = TableFile::open(path)?;
+        crate::spectra::refuse_thinned(&t)?;
         let rt = t.f64("rt_seconds")?;
         let lo = t.f64("window_lower")?;
         let hi = t.f64("window_upper")?;

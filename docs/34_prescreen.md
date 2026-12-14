@@ -286,7 +286,7 @@ STY, Acetyl K, Deamidated NQ and Oxidation M, 3 NN seeds): the prescreen before 
 
 ## 6. Use
 
-Inside a run there are two independent switches:
+Inside a run there are three independent switches:
 
 - `prescreen.enabled`: the fragment-rarity score of sections 1-2, after `rt-im-train`, inside
   each candidate's calibrated (predicted) RT window, on the library extract will read; extract
@@ -322,7 +322,9 @@ Standalone, `mumdia prescreen --tags-only` without `--run-windows` is the same p
 combination). The two prefilters before prediction work with window groups: they run before the
 band plan, which then splits the reduced library.
 
-Standalone, for a run directory written by `mumdia run`:
+Standalone, for a run directory written by `mumdia run --retain all` (the default retention
+tier thins `spectra_ms2.parquet`, which `prescreen` then refuses, and removes the
+`_multihead` library copy; docs/01, "Output retention"):
 
 ```text
 mumdia prescreen --ms2 RUN/spectra/spectra_ms2.parquet \

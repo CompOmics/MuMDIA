@@ -19,7 +19,10 @@ docs/18 B1). No stage shares in-memory state with another. `run` threads those
 file paths, invokes the optional DeepLC fine-tune between stages, writes the
 human-readable report, and records provenance. Most stage commands can therefore
 be run standalone on prior outputs, on a different configuration, or on
-hand-crafted minimal files.
+hand-crafted minimal files. The output directory of a finished `run` or
+`run-experiment` holds every stage's output only under `--retain all`: the default
+tier, `evidence`, keeps the results and the evidence tables, removes the
+intermediates and thins the MS2 peak table ("Output retention" below).
 
 `run` recomputes every stage on every invocation. There is no skip-if-exists and
 no resume: `run` calls each stage unconditionally and overwrites its outputs even
@@ -32,7 +35,9 @@ predict-frag, and DeepLC reuses its trunk projection
 (`rt_im_train.deeplc_projection_cache`). `MUMDIA_CACHE_DIR=off` turns both off
 (docs/14, "The engine's caches"). To reuse a
 prior artifact, invoke the downstream stage command standalone on it instead of
-rerunning `run`. Use a fresh output directory for each orchestrated run. Reusing
+rerunning `run`; when the artifact is to come from a finished directory, make that
+run with `--retain all` (or with the tier that keeps the artifact). Use a fresh
+output directory for each orchestrated run. Reusing
 one can leave a stale optional sidecar from an earlier configuration, and a
 failed rerun can leave an old manifest beside partially replaced outputs.
 
@@ -48,7 +53,7 @@ contracts); the citations below point there.
 | `rust/mumdia/crates/mumdia/src/main.rs` | CLI: one `clap` subcommand per stage (`Cmd` enum, `main.rs:20`); each arm loads config, hashes it, and calls the stage `run`. |
 | `rust/mumdia/crates/mumdia/src/stages/run.rs` | `run` orchestrator: preflight, library-source branch, per-run chain, manifest assembly (`run.rs:85`). |
 | `rust/mumdia/crates/mumdia/src/stages/mod.rs` | Re-exports every stage module. |
-| `rust/mumdia/crates/mumdia/src/stages/*.rs` | The stage implementations (`convert`, `digest`, `peptidoforms`, `predict_frag`, `prescan`, `search_seed`, `rt_im_train`, `extract`, `features`, `compete`, `rescore`, `quant`, `report`, `audit`). |
+| `rust/mumdia/crates/mumdia/src/stages/*.rs` | Stage implementations and helpers (`audit`, `chain`, `compete`, `convert`, `digest`, `extract`, `features`, `library_build`, `mobilogram`, `ms1cal`, `peptidoforms`, `pool`, `predict_frag`, `prescan`, `q1*`, `quant`, `quant_norm`, `quant_pattern`, `quant_stable`, `report`, `rescore`, `retrace`, `rt_bootstrap`, `rt_health`, `rt_im_train`, `run`, `run_experiment`, `run_groups`, `search_seed`, `second_pass`, `seed_pool`, `shadow`, `sub_library`; localisation lives in `localise/`). |
 | `rust/mumdia/crates/mumdia/src/stages/run_experiment.rs` | `run-experiment` orchestrator: N per-run chains, one combined rescore, optional MBR, per-run quant, cross-run LFQ, `experiment_manifest.json` (`run_experiment.rs:267`). |
 | `rust/mumdia/crates/mumdia/src/lib.rs` | Crate lib root (bin+lib split, `lib.rs:5-16`): re-exports the pipeline modules so integration tests can drive stages directly. Public modules: `stages`, `matchers` (fragment matchers, doc 06), `index` (`Library` + inverted index, doc 06), `predict` (predictor traits + native fallbacks, doc 06), `rescoring` (`percolator_lite` + native NN, doc 11), `calibrate` (LOESS/linear/percentile, doc 08), `peaks` (peak enumeration, doc 09), `spectra` (in-memory spectrum model + loaders), `sidecar` (Python worker dispatch, doc 13), `stats` (pearson/cosine/spectral_angle kernel), `fdr` (target-decoy + entrapment q, doc 11). |
 | `rust/mumdia/crates/mumdia-core/src/schema.rs` | Frozen `(logical name, schema version)` for every artifact (`artifact` module, `schema.rs:6`). |
@@ -99,7 +104,7 @@ diagnostic/optional Parquets, and several Python-written outputs do not have one
 See docs/03 and docs/12 rather than assuming a report always exists.
 
 External inputs:
-- `--mzml <file>` (mzML; `.raw`/`.d` must be converted upstream by msconvert).
+- `--mzml <file>` (mzML; Bruker diaPASEF `.d` is read natively via `convert/tdf.rs`, Thermo `.raw` is auto-converted via ThermoRawFileParser or optional native reader, and other vendor formats go through `msconvert` via `raw::ensure_mzml`).
 - FASTA mode: `--fasta <file>` (digested into the library).
 - Library-input mode: `--lib-precursors <parquet>` + `--lib-fragments <parquet>`
   (a prebuilt library, for example an imported DIA-NN speclib).
@@ -190,23 +195,26 @@ every feature column carried through unchanged (`compete.rs:128`), for surviving
 rows only. Sidecar `psms_competed.parquet.schema.json` carries the schema
 forward for rescore.
 
-`psms_scored.parquet` (schema version 3): `candidate_id` u32,
+`psms_scored.parquet` (schema version 4): `candidate_id` u32,
 `peptidoform` str, `charge` i32, `label` str, `protein` str, `base_peptide_id`
-u32, carried `apex_rt`/`elution_lo`/`elution_hi`, `score` f64, `q_value` f64,
+u32, carried `apex_rt`/`elution_lo`/`elution_hi`, `selected_peak_rank` u32, `score` f64, `q_value` f64,
 `peptide_q_value` f64, `protein_group` str,
 `pg_q_value` f64, `global_q_value` f64, `prelim_score` f64, `source` u32,
 `run_psm_q` f64, `experiment_psm_q` f64, `precursor_q` f64. The q-value columns
 are independent per level, not a rollup (see Gotchas).
 
-`peptide_quant.parquet` (schema version 2): `candidate_id`, `base_peptide_id`,
+`peptide_quant.parquet` (schema version 2, or 3 with `first_pass_id`, or 4 with Q1 diagnostics): `candidate_id`, `base_peptide_id`,
 `peptidoform`, `charge`, `protein_group`, nullable `quantity`, `quant_status`,
 `n_fragments_used`, and nullable applied integration apex/bounds.
+`peptide_quant_normalised.parquet` (v1/v2, written by `quant-normalise` under the default
+`quant.normalisation = "stable_set"`) adds calibrated `quantity_normalised`, with
+per-run RT shift curves in `quant_normalisation.parquet`.
 `protein_group_quant.parquet` (schema version 2): `protein_group`, nullable
 `quantity`, `quant_status`, and `n_peptides` (unique positive base peptides).
-Optional `fragment_quant.parquet` and
-`peak_bounds` (`quant.rs:278`) diagnostics. `quant-lfq` emits a
-protein-by-run matrix (`quant.rs:479`): `protein_group`, `run` i32, `quantity`,
-`n_features` i32.
+Optional `fragment_quant.parquet` (v1 / v5 / v6), `peak_bounds` diagnostics, and
+`localisation.parquet` (v2; plus experiment-level `localisation_experiment.parquet`
+and `sites.tsv` when `localise` runs). `quant-lfq` emits `lfq_maxlfq.parquet`:
+`protein_group`, `run` i32, `quantity`, `n_features` i32.
 
 `candidate_audit.parquet` (`audit.rs:180`, written when
 `extract.emit_candidate_audit` or via `mumdia audit`): `run_id` str,
@@ -237,15 +245,60 @@ A run writes far more than anyone reads afterwards. On a six-run Astral experime
 directory is about 19.5 GB (plus 20.6 GB of mzML converted beside the vendor files) and on a
 twelve-run diaPASEF experiment about 50 GB, while the results are a quarter of a gigabyte. Most
 of the rest are the first pass's per-run tables, which the second pass of `run-experiment`
-supersedes, and the converted spectra. Three retention tiers name what to keep:
+supersedes, and the converted spectra. Four retention tiers name what to keep, and
+`evidence` is the default of `run` and `run-experiment`:
 
 | tier | keeps | who reads it |
 |---|---|---|
 | `results` | the manifest and configuration, `scored_combined.parquet`, each run's `scored.parquet`, `peptide_quant`, `protein_group_quant`, `fragment_quant`, `quant_fragments`, `localisation`, the `lfq_maxlfq*` matrices, `quant_normalisation`, `peptides.tsv`, `proteins.tsv`, `sites.tsv`, `second_pass/library/`, and every `.json` and `.tsv` file (`cal.json`, `*.masscal.json` and the `.report.json` / `.schema.json` / `.summary.json` of every table, removed tables included) | users, `mumdia report --experiment-dir` |
-| `viewer` | `results`, the evidence tables (`run_windows`, `chromatograms`, `features`, `psms_competed`, `psms_extracted` and its `.peaks.parquet`, `seed_psms`) and the converted spectra (`<run>/spectra/`) | a viewer, `quant` and `localise --experiment-dir` re-runs, `mumdia mobilogram` (which also needs the `.d`) |
-| `all` | everything (what the engine writes) | debugging, stage re-runs from intermediates |
+| `evidence` | `results`, the evidence tables (`run_windows`, `chromatograms`, `features`, `psms_competed`, `psms_extracted` and its `.peaks.parquet`, `seed_psms`), the two small tables of `<run>/spectra/` (`isolation_windows`, `ms2_to_ms1`) and `spectra_ms2.parquet` thinned to the apex scans: every scan row, with peaks only where a scored row at `run_psm_q` of 5% or better has its apex | a viewer's chromatograms, scores and features and the spectrum of each identification's apex scan (every other scan is drawn empty); a `quant` re-run, that of a scanning-quadrupole run included (it reads the Q1 sweep from scalar columns of `spectra_ms2`); `mumdia mobilogram` (which also needs the `.d`) |
+| `viewer` | `evidence` with the full converted peak tables (`<run>/spectra/spectra_ms1.parquet` and `spectra_ms2.parquet`) | a viewer's spectrum of any scan, `localise --experiment-dir`, a standalone search stage on the run's spectra |
+| `all` | everything the engine writes (the default before `evidence` was) | debugging, stage re-runs from intermediates, the first pass's tables of an experiment, a library copy with recalibrated retention times to search other files with |
 
-Which evidence tables `viewer` keeps depends on the manifest. When `experiment.second_pass` is
+`evidence` exists because the peak tables are most of `viewer` and can be written again:
+`mumdia convert` on the input, with the run's conversion settings, writes them. On an 18-run scanning-quadrupole experiment
+(33 min runs, 557,260 MS2 spectra a run) `viewer` kept 182.1 GB, of which 174.7 GB were the
+peak tables, 6.1 GB the second pass's evidence and 1.3 GB the results (hard links counted once);
+`evidence` keeps about 28 GB: 7.4 GB without the MS2 peak tables, and one run's table, thinned
+with the script, went from 10.43 GB to 1.13 GB (39,227 of 557,260 scans keep their peaks, 9.7% of
+the peaks). The 28 GB is that one table's size taken for all 18 runs, not a measurement of each.
+The tier saves much less without a second pass, because the first pass's tables are then the
+evidence and stay: a single run of the same acquisition through the engine held 28.5 GB under
+`evidence` with the MS2 table thinned on every scored row (8.66 GB), and the same table thinned at
+the cut is 0.91 GB, so about 21 GB against 31 GB for `all`, most of it `features.parquet`
+(10.8 GB) and `chromatograms.parquet` (7.9 GB). The engine thinned that 10.43 GB table in about
+2.4 min. The engine thins up to eight tables at a time
+at the end of the run, and each needs room for its thinned copy until the rename.
+
+`evidence` removes `spectra_ms1.parquet` and thins `spectra_ms2.parquet` in place
+(`mumdia::spectra::thin_ms2`). The thinned table has the same name, schema and schema version,
+and every row and every scalar column (`scan_index`, `id`, `rt_seconds`, the window columns,
+`q1_cycle` and `q1_step` when present) in the same order. Only the peak lists change (`mz`,
+`intensity`, and the per-peak `im` of a diaPASEF table): a scan keeps them when its `rt_seconds`
+is, bit for bit, the `apex_rt` of at least one row of the run's final scored table
+(`<run>/scored.parquet` in an experiment, `psms_scored.parquet` in a single run) at `run_psm_q`
+of 5% or better, targets and decoys, and every other scan gets empty lists. A viewer therefore
+still draws the spectrum at the apex of each such row and draws an empty spectrum anywhere else,
+the apex of a row past the cut included. The cut is what keeps the table small without a second
+pass: the scored table of a single run holds every first-pass candidate, and on one run its 3.04 M
+rows put an apex on 57.0% of the MS2 scans (71.8% of the peaks), against 5.5% (7.6%) for the rows
+at the cut. The table is rewritten one batch of scans at a time into a temporary file beside
+it and renamed over it, so the run needs room for the thinned copy but never holds the table in
+memory. A run whose scored table is missing or has no `apex_rt` or no q column is not thinned: its MS2 table is
+removed with a warning.
+
+A thinned table would read as a run with almost no signal, so it is marked and refused. Its
+parquet footer carries the key `mumdia.thinned` with the value `apex_scans`, and its
+`.report.json` gains `thinned`, `thinned_scans`, `thinned_scans_kept`, `thinned_peaks_before`
+and `thinned_peaks_after` under `stats` while keeping the content hash of the full table. Every
+engine reader of the peak lists (the seed search, extract, the prescan and prescreen, the Q1
+calibration, `localise` and so `localise --experiment-dir`) stops at the marker with an error
+that names `output.retain = evidence` and says that `mumdia convert` on the input writes the
+full table again. Readers of the scalar columns are unaffected, which is why a `quant` re-run
+of a scanning-quadrupole run still works. A tool outside the engine that reads the table must
+check the footer key itself.
+
+Which evidence tables `viewer` and `evidence` keep depends on the manifest. When `experiment.second_pass` is
 not null, the second pass wrote each run's evidence again under `second_pass/<run>/`, every
 reader (the engine's `quant`, `localise --experiment-dir`, `mobilogram` and the viewer) reads
 those, and the first pass's copies in `<run>/` are removed. Without a second pass (a single
@@ -253,17 +306,53 @@ run, or an experiment where it did not apply) the first-pass tables are the evid
 kept. In no tier are the library copies with recalibrated retention times
 (`fragment_library_precursors_multihead.parquet`, `_ft`, `_deeplc`), `rt_bootstrap/`,
 `first_pass/` and `sidecar_work/` kept below `all`; a FASTA-built library in the output
-directory is kept under `viewer` only when there is no second pass.
+directory is kept under `viewer` and `evidence` only when there is no second pass.
 
-The engine applies a tier itself with `output.retain = "all" | "viewer" | "results"` (default
-`all`, which removes nothing) or `--retain` on `run` and `run-experiment`. After a successful
+The engine applies a tier itself with `output.retain = "all" | "viewer" | "evidence" | "results"` (default
+`evidence`; `all` removes nothing and writes no `retention` block, so the directory and the
+manifest are what they were before the key existed) or `--retain` on `run` and
+`run-experiment`. After a successful
 run it writes the manifest with a `retention` block that lists every file the tier removes
 (relative path, class, size and the content hash the manifest recorded for it, plus
 `bytes_removed`, `bytes_freed` and whether the second pass applied), then removes them and the
-directories they leave empty (`mumdia::retain`). A failed run removes nothing. The key is never
+directories they leave empty (`mumdia::retain`). Under `evidence` the MS2 peak tables are
+thinned before the manifest is written, and the block lists them under `thinned` instead of
+`removed` (path, `bytes_before`, `bytes_after`, `scans`, `scans_kept` and the content hash the
+manifest recorded for the full table); `bytes_freed` includes what thinning released, and a
+table that cannot be thinned fails the run. A failed run removes nothing. The key is never
 part of the canonical configuration: it decides which files stay, not what any of them
 contains, so the configuration hash and the bytes of every kept artifact are the same under
-every tier, and only the manifest gains the `retention` block.
+every tier, and only the manifest gains the `retention` block. The one exception is the MS2
+peak table `evidence` thins, with its report.
+
+What the default therefore leaves out of a finished directory, and what needs `--retain all`
+(or `"output": {"retain": "all"}`) on the run that is to provide it:
+
+- a standalone search stage on the run's spectra (`search-seed`, `extract`, `prescan`,
+  `prescreen`, `localise`, and so `localise --experiment-dir`): the MS2 peak table is thinned
+  and the readers refuse it. `--retain viewer` keeps the full peak tables as well, and
+  `mumdia convert` on the input writes them again;
+- the spectrum of a scan that is not the apex of a scored row at `run_psm_q` of 5% or better,
+  and any MS1 spectrum, in a viewer;
+- the first pass of an experiment: `first_pass/scored_combined.parquet` and, when the second
+  pass applied, the first pass's per-run evidence tables;
+- the library copies with recalibrated retention times (`_deeplc`, `_multihead` and the
+  fine-tuned `_ft`, which a once-per-library fine-tune hands to later runs), `rt_bootstrap/`
+  tables, `peptides.parquet` and `peptidoforms.parquet`, and, when a second pass applied, the
+  FASTA-built library at the experiment root. The library cache is not in the output
+  directory and is unaffected, so a later FASTA search with the same settings still finds
+  the library; a FASTA run without a cache logs the `--lib-*` reuse line with `--retain all`
+  when its tier would remove the library it names;
+- the two opt-in exports that the tiers below `all` remove from a run's directory: `run.pin` (`features.emit_pin`) and
+  `candidate_audit.parquet` (`extract.emit_candidate_audit`). A run that asks for either
+  below `all` warns at its start.
+
+A file the run was given as input is never removed, whatever its name: a library built into
+the directory by an earlier run and searched from it stays. `mumdia report
+--experiment-dir`, a `quant` re-run and `mumdia mobilogram` read only what `evidence` keeps.
+Thinning is work at the end of every run under the default (one pass over each run's MS2
+peak table, up to eight tables at a time); a benchmark that times whole runs should name its
+tier and compare arms on the same one.
 
 Below `all` the engine also removes, during the run, the files it would remove at the end
 and that nothing later in the run reads, which lowers the peak disk as well as the end state.
@@ -295,13 +384,19 @@ pass's features and the rescore's handoff matrix), which no tier can remove, so 
 mostly change the end state there; on diaPASEF the per-run `run_windows` of a 37.7M-row
 library dominate, and `results` halves the peak.
 
-`scripts/prune_outputs.py <out_dir> --tier results|viewer` applies the same rules to a finished
+`scripts/prune_outputs.py <out_dir> --tier results|evidence|viewer` applies the same rules to a finished
 directory, for runs made with `all` or by an older engine. It is a dry run unless given `--apply`, prints the size of every tier, refuses a
 directory without its manifest (written last, so its absence means the run did not finish),
 never removes a file the rules do not know (it lists them), counts hard links once
 (`psms_competed.parquet` is a hard link to `features.parquet`), and records every removed
 path, its size and the content hash the manifest gave it, with the SHA-256 of the manifest,
-in `<out_dir>/pruned.json`. `--converted-mzml` also deletes the mzML converted from each vendor
+in `<out_dir>/pruned.json`. `--tier evidence --apply` thins each run's `spectra_ms2.parquet` by
+the engine's rule and with the engine's marker, which gives a table of equal content (the
+bytes can differ), records it under `thinned` in `pruned.json` and leaves alone a table that
+already carries the marker. Thinning needs pyarrow; the other tiers need only the standard
+library. The dry run lists the tables it would thin at their current size and counts them in
+no tier's total, because the size after thinning is not known without reading them.
+`--converted-mzml` also deletes the mzML converted from each vendor
 input, which lives beside the input rather than in the output directory; it is removed only
 when the manifest records it as an input whose command line named a vendor file of the same
 stem, so an mzML the user supplied is never touched.
@@ -321,19 +416,22 @@ subcommand per stage plus the single-run `run` orchestrator, the experiment-wide
 `run-experiment` orchestrator (`main.rs:238`), and
 the utilities `inspect`/`report`/`doctor`. Each stage arm
 loads the config, hashes its canonical JSON into a `config_hash`, and calls the
-stage `run`; every stage command is runnable standalone on prior outputs. Flags
+stage `run`; every stage command is runnable standalone on prior outputs (those of
+a finished orchestrated run are all there under `--retain all`; "Output retention").
+Flags
 are `--kebab-case`; a `num_args = 1..` flag accepts several values.
 
 Which subcommands read `--config` (verified against `main.rs`):
 
 | Takes `--config` | No `--config` |
 |---|---|
-| `convert`, `digest`, `peptidoforms`, `predict-frag`, `search-seed`, `rt-im-train`, `extract`, `features`, `compete`, `rescore`, `quant`, `run`, `run-experiment`, `doctor` (optional), `report` (optional) | `quant-lfq`, `inspect`, `audit` |
+| `convert`, `digest`, `peptidoforms`, `predict-frag`, `build-library`, `prescan`, `prescreen`, `sub-library`, `search-seed`, `rt-im-train`, `extract`, `retrace`, `features`, `compete`, `rescore`, `pool`, `localise`, `quant`, `quant-normalise`, `run`, `run-experiment`, `doctor` (optional), `report` (optional), `mobilogram` | `quant-lfq`, `inspect`, `audit`, `peak-census`, `cache` |
 
-`quant-lfq` takes typed string flags instead; `inspect` and `audit` load no
-config. The table below covers the main stage commands. The complete subcommand
-set, with every flag, is `docs/23_cli_reference.md`, which is generated from the
-binary.
+`quant-lfq` takes typed string flags instead; `inspect`, `audit`, `peak-census`, and
+`cache` load no config. The table below covers the core pipeline commands (plus
+`prescan`, `prescreen`, `sub-library`, `retrace`, `localise`, `mobilogram`, `pool`,
+`quant-normalise`, `peak-census`, `cache`). The complete subcommand set, with every flag,
+is `docs/23_cli_reference.md`, which is generated from the binary.
 
 | `mumdia <cmd>` | Inputs (flags) | Outputs (flags / artifacts) |
 |---|---|---|
@@ -351,7 +449,7 @@ binary.
 | `quant` (`main.rs:165`) | `--psms-scored`, `--chromatograms`, `--config` | `--out-peptide`, `--out-protein`, `--out-fragment` (opt), `--out-peak-bounds` (opt) |
 | `quant-lfq` (`main.rs:184`) | `--inputs` (1+ per-run tables), `--method` (`maxlfq` default / `directlfq`), `--normalize` (`median_ratio` default / `median` / `none`) | `--out` = protein-by-run matrix; no `--config` |
 | `run` (`main.rs:199`) | `--mzml`, `--out-dir`; `--fasta` xor (`--lib-precursors` + `--lib-fragments`); `--config`, `--profile`, `--max-spectra`, `--top-peaks-ms2` | the full chain + `manifest.json` |
-| `run-experiment` (`main.rs:238`) | `--mzml` once per run (>=2), `--run-names` (opt, default the input file names, `experiment.run_naming`; docs/12 "Run names"), `--condition` once per run and `--sample-sheet` (opt; docs/12 "Normalisation scope"), `--out-dir`; `--fasta` xor (`--lib-precursors` + `--lib-fragments`); `--config`, `--profile`, `--max-spectra`, `--top-peaks-ms2` | per-run chains under `<out-dir>/<run>/`, one `scored_combined.parquet`, optional MBR tables, per-run `scored`/quant splits, `lfq_maxlfq.parquet`, `lfq_size_factors.tsv`, `experiment_manifest.json`, the experiment-wide `peptides.tsv`, `precursors.tsv` and `proteins.tsv` |
+| `run-experiment` (`main.rs`) | `--mzml` once per run (>=2), `--run-names` (opt, default the input file names, `experiment.run_naming`; docs/12 "Run names"), `--condition` once per run and `--sample-sheet` (opt; docs/12 "Normalisation scope"), `--out-dir`; `--fasta` xor (`--lib-precursors` + `--lib-fragments`); `--config`, `--profile`, `--max-spectra`, `--top-peaks-ms2` | per-run chains under `<out-dir>/<run>/`, `scored_combined.parquet`, `second_pass/` (default MBR), per-run `scored`/quant splits, `peptide_quant_normalised.parquet` + `quant_normalisation.parquet`, `lfq_maxlfq.parquet`, `lfq_size_factors.tsv`, `experiment_manifest.json`, experiment-wide `peptides.tsv`, `precursors.tsv`, `proteins.tsv`, and optional `sites.tsv` |
 | `inspect` (`main.rs:261`) | positional `artifact` (any parquet) | schema + head + row count to stdout; no `--config` |
 | `audit` (`main.rs:265`) | `--lib-precursors`, `--psms-extracted`, `--competed`, `--psms-scored`, `--q` (0.01), `--run-id` (`run`), `--entrapment-substr` (`""`) | `--out` = `candidate_audit.parquet`; no `--config` |
 | `report` (`main.rs:292`) | `--psms-scored`, `--peptide-quant` (opt), `--protein-quant` (opt), `--q` (0.01), `--config` (opt) | `peptides.tsv` + `precursors.tsv` + `proteins.tsv` in `--out-dir` |
@@ -568,11 +666,12 @@ recording each output in the manifest with `record_artifact` (`run.rs:85-509`):
 
 ### The manifest
 
-`Manifest` (`manifest.rs:22`) has five fields: `mumdia_version` (the crate
-version, `env!("CARGO_PKG_VERSION")`, stamped by `Manifest::new`), `config_json`
-(the fully-resolved canonical config), `config_hash` (its blake3 hash),
-`model_identities` (a `BTreeMap<String, String>`), and `artifacts` (a
-`BTreeMap<String, ArtifactRecord>`). `Manifest::new` (`manifest.rs:34`) seeds it
+`Manifest` (`manifest.rs:53`) has 13 fields: `mumdia_version`, `git_sha`, `commit_date`,
+`cli_args`, `config_json` (the fully-resolved canonical config), `config_hash` (its
+blake3 hash), `inputs` (path, size, hash of each input file), `model_identities` (a
+`BTreeMap<String, String>`), `artifacts` (a `BTreeMap<String, ArtifactRecord>`),
+`retention` (output tier policy), `rt_calibration_missing`, `protein_annotations_missing`,
+and `tdf_min_points_auto`. Selected primary
 with the canonical config JSON and hash (`run.rs:89,93`). Selected primary
 Parquet outputs are recorded by `record_artifact` (`mumdia-io`), which builds an
 `ArtifactRecord`
@@ -617,7 +716,7 @@ command and acceptance gates are in docs/20.
 | `stages::run::run` | `run.rs:85` | The orchestrator: library branch, per-run chain, manifest write. |
 | `Manifest` / `ArtifactRecord` | `manifest.rs:22` / `manifest.rs:10` | Provenance record for a chained run. |
 | `artifact` module | `schema.rs:6` | Frozen `(logical name, schema version)` constants. |
-| `Config::apply_profile` | `config.rs:1107` | Applies the `dia` preset (Extended features, apex window 5, RT prior 120 s). |
+| `Config::apply_profile` | `config.rs` | Applies the `dia` preset (Extended features, `apex_count_window = 0` `"auto"`, RT prior 120 s). |
 | `Config::canonical_json` | `config.rs:1116` | Canonical JSON for hashing into the manifest. |
 | `NormalizeMethod::from_token` | `config.rs:754` | Parses `--normalize` for `quant-lfq` (`median_ratio`/`median`/`none`). |
 | `Manifest::record` | `manifest.rs:44` | Inserts an `ArtifactRecord` keyed by `logical_name` (overwrites, sorted map). |
@@ -638,7 +737,7 @@ config (`main.rs:607`) before `run`. The fields this overview area touches:
 | `digest.decoy.strategy` | `reverse` | Decoy scheme; `diann_shift` and `none` are rejected/no-op. |
 | `peptidoforms.charge_min` / `charge_max` | `2` / `3` | Precursor charge range enumerated in FASTA mode. |
 | `predict_frag.rt_predictor` | `native` | `native` or `deeplc` iRT source (recorded in manifest). |
-| `predict_frag.predictor` | `native` | `native` or `ms2pip` fragment intensities. |
+| `predict_frag.predictor` | `native` | `native`, `ms2pip`, or `peptdeep` fragment intensities. |
 | `predict_frag.deeplc_python` | `None` | Interpreter for DeepLC; required if `finetune_deeplc`; probed by `doctor`. |
 | `predict_frag.ms2pip_python` | `None` | Interpreter for MS2PIP; probed by `doctor` (`main.rs:332`). |
 | `predict_frag.sidecar_script_dir` | `"scripts"` | Where sidecar workers are resolved from. |
@@ -703,8 +802,10 @@ reads for its second pass and which is not part of the single-run chain.
   corrupts a linear rescorer; a nonlinear rescorer absorbs it. The gate optimum
   therefore inverts by rescorer.
 - The selected apex is the strongest peak only ~48-52% of the time (docs/18 A6);
-  the `<psms>.peaks.parquet` top-K sidecar exists to expose alternative peaks but
-  is not yet promoted through features/rescore.
+  `extract.promote_top_peaks > 1` promotes top-K alternative peaks through
+  features, compete, and rescore (`peak_rank` / `selected_peak_rank`), while
+  `retain_top_peaks > 1` still writes an unscored `<psms>.peaks.parquet` sidecar
+  when needed (default 1 keeps legacy behaviour byte-identical).
 
 ## How to extend / modify
 
@@ -715,7 +816,7 @@ reads for its second pass and which is not part of the single-run chain.
   `record_artifact` call. Keep the stage runnable standalone.
 - To add an artifact column: add the `Col::` in the writing stage, update the
   reading stage's typed getter, and bump the schema version in `schema.rs` if the
-  change is not backward-compatible (`PSMS_SCORED` is already at version 3).
+  change is not backward-compatible (`PSMS_SCORED` is already at version 4).
 - To add a tuning profile: extend the `match` in `Config::apply_profile`
   (`config.rs:1107`); it should only set existing typed config fields, never add
   plumbing.

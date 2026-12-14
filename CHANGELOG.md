@@ -274,6 +274,83 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Added
+
+- A fourth retention tier, `evidence` (`output.retain`, `--retain` on `run` and
+  `run-experiment`, `scripts/prune_outputs.py --tier`): `viewer` with the converted peak tables
+  reduced. `<run>/spectra/spectra_ms1.parquet` is removed, and `spectra_ms2.parquet` is thinned
+  in place: every scan row and scalar column stays, and the peak lists stay only for the scans
+  whose retention time is, bit for bit, the `apex_rt` of a row of the run's final scored table
+  at `run_psm_q` of 5% or better (targets and decoys).
+  A viewer still draws chromatograms, scores and features, shows the spectrum of each
+  identification's apex scan, and shows an empty spectrum for every other scan. The thinned
+  table carries `mumdia.thinned = apex_scans` in its parquet footer, and the engine's readers
+  of the peaks refuse it: `localise --experiment-dir`, a standalone search stage, or any reader
+  of other scans needs `mumdia convert` on the input first, which writes the full tables
+  again. A `quant` re-run of a scanning-quadrupole run still works, because it reads scalar
+  columns only. On an 18-run scanning-quadrupole experiment `viewer` kept 182.1 GB and
+  `evidence` about 28 GB (`all`: 1,079.8 GB; `results`: 1.3 GB): 7.4 GB without the MS2 peak
+  tables, and one run's table, thinned with the script, went from 10.43 GB to 1.13 GB (39,227
+  of 557,260 scans keep their peaks). A single run of the same acquisition, where no second
+  pass applies and the first pass's evidence tables stay, went from 31 GB to an estimated
+  21 GB (its MS2 table from 10.43 GB to 0.91 GB). The engine thins up to eight tables at a time
+  at the end of the run; one 10.43 GB table took about 2.4 min. It is the default tier (see Changed below), and the
+  kept files are byte-identical under every tier, except the thinned table and
+  its report. The manifest's `retention` block lists a thinned table under `thinned` (sizes
+  before and after, scans and scans kept, the full table's content hash) and a removed peak
+  table under `removed` with the new class `spectra`. `prune_outputs.py --tier evidence
+  --apply` thins a finished directory the same way and needs pyarrow for it.
+
+### Changed
+
+- **`output.retain` defaults to `evidence`** for `run` and `run-experiment`; it was `all`.
+  `--retain all`, or `"output": {"retain": "all"}`, restores the previous behaviour: the
+  same files and the same manifest, byte for byte.
+  - *What a finished directory no longer holds by default.* `spectra_ms1.parquet` and the
+    peaks of every MS2 scan that is not the apex of a scored row at `run_psm_q` of 5% or better
+    (`spectra_ms2.parquet` is thinned in
+    place and marked `mumdia.thinned`); `first_pass/scored_combined.parquet` and, when the
+    second pass applied, the first pass's per-run evidence tables; the library copies with
+    recalibrated retention times (`_deeplc`, `_multihead`, `_ft`), the tables of
+    `rt_bootstrap/`, `sidecar_work/`, `peptides.parquet`, `peptidoforms.parquet` and the other
+    intermediates; and, when a second pass applied, the FASTA-built
+    `fragment_library_*.parquet` at the experiment root. The results, the evidence tables
+    (the second pass's when one applied), the two small tables of `<run>/spectra/` and every
+    `.json` and `.tsv` file stay.
+  - *What needs `--retain all` on the search from now on.* A standalone search stage
+    (`search-seed`, `extract`, `prescan`, `prescreen`, `localise`) and `localise
+    --experiment-dir` on a finished directory: they stop at the thinned table with an error
+    that names the tier (`--retain viewer` also keeps the full peak tables, and `mumdia
+    convert` on the input writes them again). Reading the first pass's tables of an
+    experiment. The spectrum of a non-apex scan, or any MS1 spectrum, in a viewer. A
+    once-per-library fine-tune whose `_ft` table later searches read. Searching other files
+    with `--lib-precursors` / `--lib-fragments` on the FASTA-built library of an experiment's
+    output directory (the library cache is outside the directory and unaffected). The PIN
+    export of `features.emit_pin` and the audit table of `extract.emit_candidate_audit`,
+    which the tiers below `all` remove from a run's directory: a run that asks for either below `all` now warns at its start.
+    Any script that reads intermediates of a finished directory. `mumdia report --experiment-dir`, a
+    `quant` re-run and `mumdia mobilogram` run on a default directory as before.
+  - *What does not change.* The configuration hash (the key is never part of the canonical
+    configuration) and the bytes of every kept artifact, which are those of an `all` run;
+    the exceptions are the thinned MS2 table and its report. The manifest gains a `retention`
+    block by default, which lists every removed and thinned file with its size and content
+    hash. Thinning is work at the end of every run (one pass over each run's MS2 peak table,
+    up to eight at a time), so a benchmark that times whole runs should compare arms on one
+    tier.
+  - *Two fixes that the default made necessary.* No tier removes a file the run was given as
+    input: a library that lay in the output directory under the name of a FASTA-built one
+    (`fragment_library_precursors.parquet`, searched from the directory an earlier build
+    wrote it into) was removed under `results`, and under `viewer` and `evidence` once a
+    second pass applied. And the `--lib-*` reuse line a FASTA search logs when no library
+    cache is configured now points at the cache first and says to add `--retain all` when
+    the tier removes the library it names (`results`; `viewer` and `evidence` in
+    `run-experiment` when the second pass applies). Under `all` the line is unchanged.
+  - The desktop application passes no tier, so its searches end at `evidence`; its result
+    summary reads JSON sidecars that every tier keeps. `ci/smoke.sh` runs the default in a
+    single run, in an experiment and under an applied second pass, and gives `--retain all`
+    to the arms that read intermediates (docs/01_overview_and_dataflow.md, "Output
+    retention").
+
 ### Fixed
 
 - A SCIEX ZT Scan DIA run whose sweep steps 1.5 m/z or more was not recognised as one. A
@@ -302,8 +379,10 @@ than a number. Both are recorded in every run's `manifest.json`.
   library, one seed), against 0.18.1 reading the same files as 340 stepped windows: 36,630 ->
   40,868 precursors per run at `run_psm_q` 1% (+11.6%) and 5,928 -> 6,407 protein groups at an
   unchanged decoy share of 1.0%, for 8.7 times the CPU time (extract), a largest process of
-  425 GB against 188 GB and twice the output. No entrapment was run, so the gain is a count
-  (docs/37, "The measured Q1 profile").
+  425 GB against 188 GB and twice the output. On the same runs with an entrapment library
+  (0.329 entrapment targets per real one, one seed) the analysis reports 40,105 real
+  precursors per run against 36,669, at an entrapment FDP of 0.86% against 1.19% at a
+  reported 1%, for 7.0 times the CPU time (docs/37, "The measured Q1 profile").
 
 ## [0.18.1] - 2026-12-07
 

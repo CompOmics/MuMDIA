@@ -1,6 +1,8 @@
 # 28. Feature selection for rescoring: analysis
 
-Status: analysis only. No engine code changes. Scripts in `bench/feature_selection/`,
+> **Historical analysis & tuning record (2026-09-04/05):** Documents the multivariate feature selection and `nn_torch` sweeps that produced the `compact` preset and initial `parquet` handoff. Note that the default sidecar handoff has since moved from `parquet` to `raw` (2026-09-28; see `docs/24_config_reference.md`).
+
+Status: analysis only (sections 1-9); sections 10-21 record the 2026-09-05 implementation. Scripts in `bench/feature_selection/`,
 outputs under `C:/Users/<user>/mumdia_bench/fs/` (off OneDrive; large). Measured
 2026-09-04.
 

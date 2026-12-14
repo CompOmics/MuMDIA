@@ -56,9 +56,9 @@ mumdia run \
   --top-peaks-ms2 300
 ```
 
-The raw precursor table is intentional. Fine-tuning reads it and writes
-`out_aif_nn/fragment_library_precursors_ft.parquet`; it does not modify the
-input. `run` then uses and records the new table downstream.
+The raw precursor table is intentional. `diann-library.json` uses multi-head DeepLC
+calibration (`rt_im_train.finetune_deeplc = false`) against those library entries without
+rewriting the input library file on disk.
 
 The effective reference settings are:
 
@@ -157,6 +157,11 @@ print("at cap:", float((n == CAP).mean()))
 print("p25/p50/p95/max:", n.quantile(0.25), n.median(), n.quantile(0.95), n.max())
 ```
 
+Read the table `mumdia convert` wrote, or the `spectra/spectra_ms2.parquet` of a search made
+with `--retain viewer` or `--retain all`. The default retention tier thins that table to the
+apex scans when the search ends (footer key `mumdia.thinned`), and a thinned table gives
+these percentiles for the wrong population.
+
 Interpretation:
 
 - a small saturated fraction means the cap is mostly inactive and safe to keep
@@ -193,7 +198,9 @@ the fine-tune plus whole-library iRT prediction over roughly 5M peptidoforms).
 This applies to a library fine-tuned once and re-predicted in full. It does not
 license reusing a stale per-run `_ft` table produced on a different file, which
 has previously underperformed a fresh per-run fit. Practical policy: for a
-multi-file experiment against one fixed library, fine-tune the library once, pass
+multi-file experiment against one fixed library, fine-tune the library once (with
+`--retain all`, or the default retention tier removes the `_ft` table at the end of that
+run), pass
 the fine-tuned library to every run, and set `finetune_deeplc = false`. For a
 single file, or when the library is changing, keep the per-run fine-tune. Either
 way, record which variant produced the library used, since the two are not
@@ -313,7 +320,9 @@ count was unchanged, so the precursor-level key cost nothing there.
 **Guardrail for PTM work.** Under `base_peptide`, a modified form is deleted
 whenever an unmodified or otherwise-modified sibling of the same stripped sequence
 scores higher, which is the usual case. Never use it for a modification search,
-or for any precursor-level count or precursor matrix.
+or for any precursor-level count or precursor matrix. For modification-site
+reporting and `isomer_group_q` control, run `localise` (`sites.tsv`,
+[`docs/36_ptm_localisation.md`](36_ptm_localisation.md)).
 
 Pooling more runs into one rescore does not tighten q. The estimator is
 `q = (n_decoys + 1) / max(1, n_targets)`, whose only pool-size-dependent term is
@@ -380,10 +389,12 @@ normalisation and `baseline_subtract = "auto"`, which subtracts the experiment
 background where the run's flanks carry an additive floor (diaPASEF) and not on
 centroided Orbitrap traces (docs/12_quant_lfq_align_mbr_report_audit.md,
 "Default quantification recipe"). In an experiment the recipe's value is
-`quantity_normalised` of each run's `peptide_quant_normalised.parquet`;
-`peptide_quant.quantity`, the per-run TSV columns and MaxLFQ keep reading the
-unnormalised pattern-fit quantity. A single `run` has no cross-run step, so it
-quantifies with the profile window and the `predicted` top-N rule. To compare
+`quantity_normalised` of each run's `peptide_quant_normalised.parquet` and the
+`recipe_<run>` columns of experiment `precursors.tsv` (alongside `quantity_<run>`
+and `normalised_<run>`); `peptide_quant.quantity` and MaxLFQ keep reading the
+unnormalised pattern-fit quantity (`quant.normalisation_lfq` controls LFQ input).
+A single `run` has no cross-run step, so it quantifies with the profile window
+and the `predicted` top-N rule. To compare
 against the previous quantification, set `window_centre = apex`,
 `fragment_selection = observed_area`, `baseline_subtract = false` and
 `normalisation = off`; that configuration reproduces the previous tables and
@@ -450,7 +461,7 @@ IDs so selection effects remain visible.
 | Minimum clean-ion/interference rules | accuracy gain without unacceptable missingness |
 | MBR transfer/requantification | transfer-decoy FDR and known-ratio validation |
 | Any nonzero MS2 conversion cap | the saturation pre-flight plus an end-to-end cap sweep on that acquisition class; `0` is the default and the safe choice |
-| N-terminal Met excision as a trusted digest default | entrapment plus a second dataset, though it is standard-proteomics-correct |
+| `digest.n_term_met_excision = true` (already default since 0.14) | second-dataset confirmation alongside existing entrapment |
 | Wholesale relaxation of extract presence/apex filters | multi-context empirical-null FDR; the single-file result was a wash |
 
 A one-file AIF count can nominate an experiment; it cannot establish a universal
@@ -476,5 +487,9 @@ targets/decoys at thresholds:
 entrapment design and empirical FDP:
 known-ratio error/CV/missingness:
 normalization factors:
-output directory:
+output directory and retention tier (output.retain):
 ```
+
+Wall times of whole runs include the retention step at the end, which under the default
+tier (`evidence`) thins each run's MS2 peak table: compare arms on the same tier, and give a
+run `--retain all` when the analysis reads its intermediates or its first pass.

@@ -506,8 +506,8 @@ cannot be read), split the same way. Under the budget the footprint guard compar
 corrected estimate with it: past a number it refuses, naming the loaded bytes and the matches;
 past `"auto"` it warns and extracts with the smallest hit budget. That happens only when the
 loaded bytes themselves fill the budget, a per-peak `peak_claim` keeps a window whole, or a path
-holds the whole run. Unset (or `0`) is off and changes nothing; the key is not part of the
-canonical configuration.
+holds the whole run. Default is `"auto"` since 2026-12-06; `0` turns it off, and `"auto"`
+is omitted from the canonical configuration.
 
 Under a budget every streamed batch logs `extract: batch probed`: its windows, the estimated and
 the collected matches, the hit budget it was planned with, and the process's resident memory
@@ -1762,8 +1762,7 @@ declutter" commit: `extract.scan_window_mode` (and the `ScanWindowMode` enum),
 | `gate_mode` | `WindowMean` | Which score `gate_min_score` thresholds (`GateMode`) |
 | `gate_coelution_min` | 0.5 | Second threshold for `GateMode::Combined` |
 | `q1_fragments` | `"auto"` | On for a ZT Scan search, off for every other (docs/37_ztscan.md, "Automatic for ZT Scan files"). The per-fragment Q1 decision of every accepted row (psms_extracted v6); needs `rt_im_train.q1_calibrate` and spectra_ms2 v3 (section 12) |
-| `q1_deconvolved` | false | Count only the peaks whose Q1 centroid sits where the matched fragment is expected, within the tolerance the Q1 calibration learns; needs `rt_im_train.q1_calibrate` and spectra_ms2 v3 (section 14) |
-| `im_gate` | `off` | The 1/K0 gate on fragment peaks (`off`, `fragments`, `auto`; section 8). Inert on 3D data. Omitted from the canonical configuration at its default |
+| `im_gate` | `off` | The 1/K0 gate on fragment peaks (`off`, `fragments`, `auto`; section 8). Inert on 3D data. Omitted from the canonical configuration at its default (`extract.q1_deconvolved` was retired in 0.15.0; the live deconvolved feature switch is `features.q1_deconvolved = "auto"`) |
 
 Note: `extract` itself does not read `emit_candidate_audit`. It gates the separate
 `audit` stage of a single-file `run` (also `mumdia audit`), which writes

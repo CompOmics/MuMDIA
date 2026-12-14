@@ -49,6 +49,10 @@ const state = {
     diann_lib: "", diann_lib_out: "",
     // An optional FASTA the converted library's peptides are re-mapped to (#319).
     diann_remap_fasta: "",
+    // An empirical library merged into a predicted MuMDIA library (`diann_merge`).
+    merge_emp_diann: "", merge_emp_p: "", merge_emp_f: "",
+    merge_pred_p: "", merge_pred_f: "", merge_out: "",
+    merge_emp_report: "", merge_remap_fasta: "",
     // The condition of each spectra file of an experiment, by path
     // (`quant.normalisation_scope = condition`, `run-experiment --condition`).
     conditions: {},
@@ -64,8 +68,8 @@ const state = {
   // back to "builtin" while DIA-NN is unavailable, unless the user chose one.
   libSrc: "diann",
   libSrcChosen: false,
-  // On the spectral-library tab: two MuMDIA tables ("tables"), or a DIA-NN library to
-  // convert into them first ("diann").
+  // On the spectral-library tab: two MuMDIA tables ("tables"), a DIA-NN library to
+  // convert into them first ("diann"), or an empirical+predicted merge ("merge").
   libIn: "tables",
   buildingLibrary: false,
   // Whether the in-depth settings were opened, so a re-render keeps them open.
@@ -379,6 +383,10 @@ async function init() {
   }
   $("diann-import").addEventListener("click", importDiannLibrary);
   $("diann-remap-clear").addEventListener("click", clearRemapFasta);
+  $("merge-emp-kind").addEventListener("change", selectMergeEmpKind);
+  $("merge-report-clear").addEventListener("click", clearMergeReport);
+  $("merge-remap-clear").addEventListener("click", clearMergeRemapFasta);
+  $("merge-libraries").addEventListener("click", mergeLibraries);
   // The built-in path's predictors depend on the preset as well as on the files.
   $("preset").addEventListener("change", scheduleBuiltinPlan);
   for (const b of document.querySelectorAll("[data-pick]")) {
@@ -880,9 +888,10 @@ function isComputersOwn(path) {
 const SETUP_SPEC = [
   { path: "search_space.source", kind: "choice", values: ["fasta", "library"], label: "Search space",
     tabs: true, names: { fasta: "From a FASTA", library: "From a spectral library" } },
-  { path: "search_space.library_input", kind: "choice", values: ["tables", "diann"],
+  { path: "search_space.library_input", kind: "choice", values: ["tables", "diann", "merge"],
     label: "Spectral library input", radio: "libin",
-    names: { tables: "MuMDIA library tables", diann: "a DIA-NN library" } },
+    names: { tables: "MuMDIA library tables", diann: "a DIA-NN library",
+             merge: "a spectral library + a predicted library" } },
   { path: "search_space.library_build", kind: "choice", values: ["diann", "builtin"],
     label: "Library from a FASTA built with", radio: "libsrc",
     names: { diann: "DIA-NN", builtin: "the built-in predictors" } },
@@ -2771,6 +2780,13 @@ const FILTERS = {
   // Parquet (DIA-NN 1.9 and 2.x) or DIA-NN's binary .speclib; a .tsv is not accepted.
   diann_lib: [{ name: "DIA-NN library", extensions: ["parquet", "speclib"] }],
   diann_remap_fasta: [{ name: "FASTA", extensions: ["fasta", "fa", "fas"] }],
+  merge_emp_diann: [{ name: "DIA-NN library", extensions: ["parquet", "tsv", "txt"] }],
+  merge_emp_p: [{ name: "Parquet", extensions: ["parquet"] }],
+  merge_emp_f: [{ name: "Parquet", extensions: ["parquet"] }],
+  merge_pred_p: [{ name: "Parquet", extensions: ["parquet"] }],
+  merge_pred_f: [{ name: "Parquet", extensions: ["parquet"] }],
+  merge_emp_report: [{ name: "DIA-NN report", extensions: ["parquet", "tsv", "txt"] }],
+  merge_remap_fasta: [{ name: "FASTA", extensions: ["fasta", "fa", "fas"] }],
 };
 const LABEL = {
   mzml: "p-mzml",
@@ -2784,11 +2800,19 @@ const LABEL = {
   diann_lib: "p-diann-lib",
   diann_lib_out: "p-diann-lib-out",
   diann_remap_fasta: "p-diann-remap",
+  merge_emp_diann: "p-merge-emp-diann",
+  merge_emp_p: "p-merge-ep",
+  merge_emp_f: "p-merge-ef",
+  merge_pred_p: "p-merge-pp",
+  merge_pred_f: "p-merge-pf",
+  merge_out: "p-merge-out",
+  merge_emp_report: "p-merge-emp-report",
+  merge_remap_fasta: "p-merge-remap",
 };
 // Pickers that choose a folder rather than a file.
 // `mzml_dir` is here because Bruker/Agilent `.d` and Waters `.raw` are
 // directories, and a file dialog cannot select one.
-const DIR_PICKS = new Set(["out_dir", "lib_out", "mzml_dir", "diann_lib_out"]);
+const DIR_PICKS = new Set(["out_dir", "lib_out", "mzml_dir", "diann_lib_out", "merge_out"]);
 
 // Render the selected spectra, with the vendor note each one needs.
 //
@@ -3413,6 +3437,12 @@ async function pick(what) {
     banner($("diann-import-error"), "");
   if (what === "diann_remap_fasta") show($("diann-remap-clear"), true);
   if (what === "diann_lib" || what === "diann_lib_out") banner($("diann-import-error"), "");
+  if (what.startsWith("merge_")) banner($("merge-error"), "");
+  if (what === "merge_emp_report") {
+    show($("merge-report-clear"), true);
+    show($("merge-max-q-row"), true);
+  }
+  if (what === "merge_remap_fasta") show($("merge-remap-clear"), true);
   const el = $(LABEL[what]);
   // Shown right-to-left so the filename stays visible on a long path; the full
   // path is the tooltip.
@@ -4627,11 +4657,18 @@ async function followLibraryBuild(errorEl) {
 // selected under "MuMDIA library tables", ready for the search.
 function selectLibIn(which) {
   state.libIn = which;
-  const r = $(which === "diann" ? "libin-diann" : "libin-tables");
+  const r = $(
+    which === "diann" ? "libin-diann" : which === "merge" ? "libin-merge" : "libin-tables"
+  );
   if (r) r.checked = true;
   show($("libin-tables-pane"), which === "tables");
   show($("libin-diann-pane"), which === "diann");
+  show($("libin-merge-pane"), which === "merge");
   if (which === "diann") refreshImportNote();
+  if (which === "merge") {
+    selectMergeEmpKind();
+    refreshMergeNote();
+  }
 }
 
 // Say, before Convert is pressed, whether the DIA-NN the conversion needs is there.
@@ -4695,6 +4732,113 @@ async function importDiannLibrary() {
     return;
   }
   enterLibraryPhase("Converting the library", "Converting the DIA-NN library");
+  const built = await followLibraryBuild(err);
+  screen("input");
+  if (!built) return;
+  for (const [what, path] of [
+    ["lib_precursors", built[0]],
+    ["lib_fragments", built[1]],
+  ]) {
+    state.picks[what] = path;
+    const el = $(LABEL[what]);
+    el.textContent = path;
+    el.title = path;
+    el.classList.add("set");
+  }
+  selectLibIn("tables");
+  scheduleSpace();
+  banner($("start-error"), "");
+}
+
+// -- a spectral library + a predicted library ----------------------------------
+function selectMergeEmpKind() {
+  const kind = $("merge-emp-kind").value || "diann";
+  show($("merge-emp-diann-row"), kind === "diann");
+  show($("merge-emp-tables-rows"), kind === "tables");
+  banner($("merge-error"), "");
+}
+
+async function refreshMergeNote() {
+  const note = $("merge-note");
+  let c;
+  try {
+    c = await invoke("components_status");
+  } catch (e) {
+    note.textContent = String(e);
+    return;
+  }
+  const p = c.primary || {};
+  note.textContent = p.complete
+    ? "Reuses existing predicted decoys (no DIA-NN required)."
+    : "Install required Python components on the Setup screen first.";
+}
+
+function clearMergeReport() {
+  state.picks.merge_emp_report = "";
+  const el = $("p-merge-emp-report");
+  el.textContent = "Optional: no DIA-NN report filter";
+  el.title = "";
+  el.classList.remove("set");
+  show($("merge-report-clear"), false);
+  show($("merge-max-q-row"), false);
+}
+
+function clearMergeRemapFasta() {
+  state.picks.merge_remap_fasta = "";
+  const el = $("p-merge-remap");
+  el.textContent = "No FASTA: the predicted library's own proteins are kept";
+  el.title = "";
+  el.classList.remove("set");
+  show($("merge-remap-clear"), false);
+}
+
+async function mergeLibraries() {
+  const err = $("merge-error");
+  banner(err, "");
+  if (state.buildingLibrary) return banner(err, "A library build is already running.");
+  const p = state.picks;
+  const kind = $("merge-emp-kind").value || "diann";
+  const req = {
+    predicted_precursors: p.merge_pred_p,
+    predicted_fragments: p.merge_pred_f,
+    out_dir: p.merge_out,
+  };
+  if (kind === "diann") {
+    if (!p.merge_emp_diann) return banner(err, "Choose the empirical DIA-NN library (.parquet or .tsv).");
+    req.empirical_diann = p.merge_emp_diann;
+  } else {
+    if (!p.merge_emp_p) return banner(err, "Choose the empirical precursor table.");
+    if (!p.merge_emp_f) return banner(err, "Choose the empirical fragment table.");
+    req.empirical_precursors = p.merge_emp_p;
+    req.empirical_fragments = p.merge_emp_f;
+  }
+  if (!p.merge_pred_p) return banner(err, "Choose the predicted precursor table.");
+  if (!p.merge_pred_f) return banner(err, "Choose the predicted fragment table.");
+  if (!p.merge_out) return banner(err, "Choose an empty folder for the merged library.");
+
+  if (p.merge_emp_report) {
+    req.emp_report = p.merge_emp_report;
+    const maxQ = parseFloat($("merge-max-q").value);
+    if (!Number.isFinite(maxQ) || maxQ <= 0 || maxQ > 1) {
+      return banner(err, "Max empirical q-value must be between 0 and 1.");
+    }
+    req.max_emp_q = maxQ;
+  }
+  if (p.merge_remap_fasta) {
+    req.remap_fasta = p.merge_remap_fasta;
+    req.remap_enzyme = $("d-enzyme").value || "trypsin_p";
+    if (req.remap_enzyme === "custom") req.remap_cleavage_rule = $("d-rule").value || "";
+  }
+  const threads = parseInt($("d-threads").value, 10);
+  if (Number.isFinite(threads) && threads > 0) req.threads = threads;
+
+  try {
+    await invoke("diann_merge", { req });
+  } catch (e) {
+    banner(err, String(e));
+    return;
+  }
+  enterLibraryPhase("Merging the libraries", "Merging empirical and predicted libraries");
   const built = await followLibraryBuild(err);
   screen("input");
   if (!built) return;
@@ -5204,6 +5348,13 @@ async function startSearch() {
     banner(
       $("start-error"),
       "Convert the DIA-NN library first: the search reads the two tables it writes."
+    );
+    return;
+  }
+  if (state.mode === "library" && state.libIn === "merge" && !p.lib_precursors) {
+    banner(
+      $("start-error"),
+      "Merge the libraries first: the search reads the two tables it writes."
     );
     return;
   }

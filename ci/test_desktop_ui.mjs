@@ -91,7 +91,7 @@ function element(id) {
 }
 
 // A fresh frontend: its own document, timers and backend answers.
-function load() {
+function load({ fireTimeouts = false } = {}) {
   const els = new Map();
   const timers = new Set();
   const calls = [];
@@ -133,7 +133,7 @@ function load() {
       return t;
     },
     clearInterval: (t) => timers.delete(t),
-    setTimeout: () => 0,
+    setTimeout: fireTimeouts ? (fn) => { queueMicrotask(fn); return 0; } : () => 0,
     clearTimeout() {},
   };
   vm.createContext(ctx);
@@ -197,6 +197,11 @@ function load() {
     "historyCard",
     "chooseFolderFasta",
     "openVisdia",
+    "selectLibIn",
+    "selectMergeEmpKind",
+    "mergeLibraries",
+    "clearMergeReport",
+    "clearMergeRemapFasta",
   ];
   const exported = names.map((n) => `${n}: typeof ${n} === "undefined" ? undefined : ${n}`);
   const api = vm.runInContext(`${body}\n;({ ${exported.join(", ")} });`, ctx);
@@ -1702,6 +1707,85 @@ test("a History card takes a FASTA for its folder and Open in visDIA passes it",
   assert.equal(f.api.folderFasta("/res/x"), "/db/hye.fasta");
   f.api.rememberFasta("/res/x", "");
   assert.equal(f.api.folderFasta("/res/x"), "");
+});
+
+test("Spectral library + predicted library panel validates, sends diann_merge, and selects output tables", async () => {
+  const tree = htmlTree(HTML);
+  assert.ok(tree.order.includes("merge-fdr-warning"), "index.html must include merge FDR warning");
+  assert.match(HTML, /1\.43%/);
+
+  const f = load({ fireTimeouts: true });
+  f.el("merge-emp-kind").value = "diann";
+  f.api.selectLibIn("merge");
+  assert.equal(f.api.state.libIn, "merge");
+  assert.equal(f.el("libin-merge-pane").hasAttribute("hidden"), false);
+
+  // Refuses incomplete selection before calling backend.
+  await f.api.mergeLibraries();
+  assert.match(f.el("merge-error").textContent, /empirical DIA-NN library/);
+  assert.equal(f.calls.filter(([n]) => n === "diann_merge").length, 0);
+
+  // Full DIA-NN empirical merge with optional report q-filter and FASTA remap.
+  Object.assign(f.answers, {
+    diann_merge: () => ({}),
+    diann_build_state: () => ({
+      status: "done",
+      step: "finished",
+      precursors: "/merged/lib_precursors.parquet",
+      fragments: "/merged/lib_fragments.parquet",
+      log: ["ok"],
+      commands: ["merge_libraries.py"],
+    }),
+  });
+  Object.assign(f.api.state.picks, {
+    merge_emp_diann: "/emp/report-lib.parquet",
+    merge_pred_p: "/pred/lib_precursors.parquet",
+    merge_pred_f: "/pred/lib_fragments.parquet",
+    merge_out: "/merged",
+    merge_emp_report: "/emp/report.tsv",
+    merge_remap_fasta: "/db/proteome.fasta",
+  });
+  f.el("merge-max-q").value = "0.001";
+  f.el("d-enzyme").value = "trypsin";
+  f.el("d-threads").value = "8";
+
+  await f.api.mergeLibraries();
+  const mergedReq = f.calls.find(([n]) => n === "diann_merge")[1].req;
+  assert.deepEqual(
+    { ...mergedReq },
+    {
+      predicted_precursors: "/pred/lib_precursors.parquet",
+      predicted_fragments: "/pred/lib_fragments.parquet",
+      out_dir: "/merged",
+      empirical_diann: "/emp/report-lib.parquet",
+      emp_report: "/emp/report.tsv",
+      max_emp_q: 0.001,
+      remap_fasta: "/db/proteome.fasta",
+      remap_enzyme: "trypsin",
+      threads: 8,
+    }
+  );
+  assert.equal(f.api.state.libIn, "tables");
+  assert.equal(f.api.state.picks.lib_precursors, "/merged/lib_precursors.parquet");
+  assert.equal(f.api.state.picks.lib_fragments, "/merged/lib_fragments.parquet");
+
+  // Also test MuMDIA tables empirical mode + clear helpers.
+  f.api.selectLibIn("merge");
+  f.api.clearMergeReport();
+  f.api.clearMergeRemapFasta();
+  f.el("merge-emp-kind").value = "tables";
+  f.api.selectMergeEmpKind();
+  Object.assign(f.api.state.picks, {
+    merge_emp_p: "/emp/lib_precursors.parquet",
+    merge_emp_f: "/emp/lib_fragments.parquet",
+  });
+  await f.api.mergeLibraries();
+  const calls2 = f.calls.filter(([n]) => n === "diann_merge");
+  assert.equal(calls2.length, 2);
+  assert.equal(calls2[1][1].req.empirical_precursors, "/emp/lib_precursors.parquet");
+  assert.equal(calls2[1][1].req.empirical_fragments, "/emp/lib_fragments.parquet");
+  assert.equal(calls2[1][1].req.emp_report, undefined);
+  assert.equal(calls2[1][1].req.remap_fasta, undefined);
 });
 
 let failed = 0;

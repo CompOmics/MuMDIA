@@ -93,9 +93,8 @@ echoing the request.
 ## Frontend
 
 Plain ES modules, no framework and no build step, so the release pipeline needs no
-Node. `ui/` is served as static files. If this grows to include the generated
-settings editor, revisit that decision then: it is much easier to add a bundler
-later than to remove one.
+Node. `ui/` is served as static files alongside the generated schema-driven Settings
+editor (`configs/config-schema.json`).
 
 ## Analysis components
 
@@ -444,7 +443,10 @@ installed viewer rejects a flag it does not know, which is also why the engine g
 as `MUMDIA_BIN` rather than `--engine`.
 
 The precursor page's mobilogram card (diaPASEF runs) draws the centroids of the run's own
-spectra tables. Its raw-event source runs `mumdia mobilogram`, which the viewer finds
+spectra tables. Under the engine's default retention tier those tables keep the peaks of
+the apex scans only (and no MS1 peaks), so the card and the spectrum views show the apex
+scan of each scored row at `run_psm_q` of 5% or better and nothing for other scans; a search made with
+`output.retain` set to `viewer` (Settings screen, "In-depth settings") keeps every scan. Its raw-event source runs `mumdia mobilogram`, which the viewer finds
 through `--engine` or `MUMDIA_BIN` and which needs the run's `.d` on disk. Without an
 engine that has the subcommand, or without the `.d`, the card shows the centroids and
 says why the raw source is unavailable.
@@ -718,14 +720,24 @@ The output folder is the user's, not the content-addressed library cache: the in
 file the user already has, and converting it again is a choice, not a cache miss. The DIA-NN
 threads field of the FASTA tab sets the threads, as for a build.
 
-### A spectral library + a predicted library (removed in 0.15.0)
+### A spectral library + a predicted library
 
-A third spectral-library input, "Spectral library + predicted library", merged two MuMDIA
-libraries into one pair of tables before the search. It was removed in 0.15.0, with
-`scripts/merge_libraries.py`: measured on
-the E. coli + human entrapment run (docs/13, "merge_libraries"), the merged library reported
-5.2% more precursors at q 1% at a measured FDP of 1.43%, and found 0.8% fewer than the
-predicted library alone at a measured FDP of 1%.
+A third spectral-library input, "Spectral library + predicted library", merges an empirical
+MS2 library into any predicted MuMDIA library before searching (`diann::merge`, the
+`diann_merge` command, `scripts/merge_libraries.py`, docs/13). Choose either a DIA-NN
+spectral library (`.parquet` or `.tsv`) or MuMDIA empirical tables, the predicted library's
+two tables (built from a FASTA or imported), and an empty output folder, optionally add a
+DIA-NN report to filter empirical identifications by q-value (`--max-emp-q`) or a FASTA to
+re-map proteins to, then "Merge the libraries". Shared precursors take the empirical MS2
+spectra while keeping the predicted library's existing paired decoys (no DIA-NN installation
+is required); empirical retention times are discarded because LC alignment cannot be
+guaranteed, so DeepLC predicts RT uniformly at search time. On success the merged tables
+are selected under "MuMDIA library tables", `mumdia-library-complete.json` records the
+inputs, and `merge_summary.json` records the counts and spectral cosine quantiles. Because
+empirical libraries can carry selection-biased false identifications from the prior search
+(1.43% measured entrapment FDP at nominal `q = 1%` on sibling-DIA *E. coli* + human,
+docs/13), both the UI and `run` / `run-experiment` warn and recommend strict empirical cuts
+or orthogonal DDA/GPF-DIA libraries when strict FDR is required.
 
 ### Which predictors the built-in path uses
 
@@ -1069,13 +1081,15 @@ a search: `manifest.json` for a single `run`, `experiment_manifest.json` for a
 `run-experiment` ("One experiment" mode). The counts come from
 `psms_scored.parquet.report.json` or `scored_combined.parquet.report.json`, the engine
 version from the manifest, and the finish time from the scored report's modification time.
-These are all JSON sidecars of the results tier, so a folder pruned with `output.retain`
-still reads back, and the folder name does not matter (runs named after their inputs,
+These are all JSON sidecars of the results tier, so a folder at any retention tier
+(`output.retain`; the application passes none, so its searches end at the engine's default,
+`evidence`) still reads back, and the folder name does not matter (runs named after their inputs,
 #274).
 
 Every remembered folder comes back with a status, so nothing leaves the list without a
-reason (#282). Completed searches are listed first, newest first; the others follow, greyed,
-with what was found:
+reason (#282). On library searches, History cards also offer a "Choose FASTA..." button
+so visDIA can render sequence coverage (#417). Completed searches are listed first,
+newest first; the others follow, greyed, with what was found:
 
 | status | meaning |
 |---|---|
@@ -1136,10 +1150,9 @@ defaults: `config_overrides` flattens the preset file into the same dotted paths
 form uses (`settings::flatten`, the inverse of `nest`), so the saved file is the
 preset plus the edits. Until 2026-09-07 it started from the defaults, and saving with
 a preset selected silently dropped the preset's predictor, rescorer and interpreter
-choices. Selecting another preset re-seeds the form and says so. Fields the engine
-accepts but does not act on yet (the schema marks them `not yet wired`: the
-match-between-runs tiers) are shown with that label and cannot be edited; a value
-typed there would have been saved, validated and then ignored by the run.
+choices. Selecting another preset re-seeds the form and says so. Any field the schema
+marks `not yet wired` is shown with that label and cannot be edited; as of v0.18.1,
+`configs/config-schema.json` carries no `not yet wired` fields.
 
 "Save and use" with no setting different from the preset the form started from selects
 that preset itself rather than writing an identical "My settings", so the search reads the
@@ -1400,9 +1413,9 @@ would search `usr/bin/` and report that it cannot find its own engine.
 
 ## What is not here yet
 
-Nobody has clicked through the interface. The backend it drives is covered by tests,
-and both bundles have been built and inspected, but the buttons themselves rest on
-inspection.
+End-to-end automated smoke and UI unit checks exist (`ci/check_desktop_ui.py`,
+`node ci/test_desktop_ui.mjs`), while interactive manual testing of the packaged bundle's
+install and button flows on clean machines remains limited.
 
 The DIA-NN path is the least exercised part of that. No DIA-NN is installed on the
 development machine, so detection, the licence gate, the argument construction and
@@ -1411,17 +1424,12 @@ to end against a real DIA-NN. What it runs is the command line from `README.md`,
 which has been run manually, but that is an argument from equivalence and not a
 test.
 
-The vendor-format path is partly verified now. A real 887 MB Thermo `.raw`
-(236,041 scans) was converted end to end through **both** converters, and the engine
-read both results to identical counts (`ms1=7 ms2=493 windows=151`): 191 s through
-ThermoRawFileParser, 139 s through msconvert. So the conversion machinery, argument
-construction and reuse logic are exercised, not just unit-tested.
-
-What is **not** verified is the four msconvert-only formats. Bruker `.d`, SCIEX
-`.wiff`, Agilent `.d` and Waters `.raw` have no test file on this machine, so their
-vendor-specific readers, the directory-input handling and
-`--combineIonMobilitySpectra` have never run. The dispatch that routes to them is
-unit-tested; the conversions themselves are not.
+The vendor-format path covers Thermo `.raw` (887 MB / 236,041 scans converted through
+both ThermoRawFileParser and `msconvert` to identical counts), native Bruker diaPASEF `.d`
+via `timsrust` (`docs/35_diapasef.md`), and SCIEX ZT Scan DIA mzML files (from SCIEX MS
+Data Converter and, since v0.18.1, ProteoWizard `msconvert` `offset_bins`). What is
+**not** verified end to end through `msconvert` here is non-diaPASEF Bruker `.d`,
+direct SCIEX `.wiff`/`.wiff2`, Agilent `.d` and Waters `.raw` (`--combineIonMobilitySpectra`).
 
 The application's own install and detect paths remain unclicked: the zip download,
 extraction (including a path-traversal refusal) and probe are unit-tested, but nobody

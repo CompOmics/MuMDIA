@@ -35,7 +35,7 @@ The crate is declared in `lib.rs:6-13` (`config`, `constants`, `error`,
 | `rust/mumdia/crates/mumdia-core/src/config.rs` | All config structs + every strategy enum; `Config::from_json`, `validate`, `apply_profile`, `canonical_json` (1585 lines) |
 | `rust/mumdia/crates/mumdia-core/src/constants.rs` | Physical constants (`PROTON`, `WATER`, `ISOTOPE_SPACING`), `residue_mass`, `mass_to_mz`, ppm predicates |
 | `rust/mumdia/crates/mumdia-core/src/mass.rs` | `unimod_mass`, `IonType`, `Fragment`, `ParsedPeptidoform`, `parse_peptidoform`, b/y fragment generation |
-| `rust/mumdia/crates/mumdia-core/src/schema.rs` | Frozen `(name, version)` ids for every artifact; `PSMS_SCORED` and `PSMS_COMPETED` are v4, `FEATURES`/`PSMS_EXTRACTED`/`PEPTIDE_QUANT`/`PROTEIN_GROUP_QUANT` are v2, all others v1 |
+| `rust/mumdia/crates/mumdia-core/src/schema.rs` | Frozen `(name, version)` ids for every artifact (`schema.rs`, summarized in `docs/15_data_dictionary.md`: `PSMS_SCORED`/`PSMS_COMPETED` v4, `FEATURES`/`PROTEIN_GROUP_QUANT`/`LOCALISATION` v2, `CHROMATOGRAMS` default v2 [v1–v6], plus conditional v2+ variants for spectra, isolation windows, peptides, library precursors, seed PSMs, run windows, extracted PSMs v4–v9, `peptide_quant` v3/v4, `fragment_quant` v5/v6, `peptide_quant_normalised` v2) |
 | `rust/mumdia/crates/mumdia-core/src/manifest.rs` | `Manifest` + `ArtifactRecord` (provenance) |
 | `rust/mumdia/crates/mumdia-core/src/types.rs` | `Peak`, `IsolationWindow`, `Label`, `Ms2Scan` |
 | `rust/mumdia/crates/mumdia-core/src/rejection.rs` | `RejectionReason` ladder for the candidate-audit table |
@@ -50,16 +50,22 @@ The crate is declared in `lib.rs:6-13` (`config`, `constants`, `error`,
 `mumdia-core` produces no artifacts of its own. It defines the types the other
 crates read and write. Two things it owns appear on disk:
 
-**`manifest.json`** (one per `run`, written at `run.rs:523-524`). Serialized
-`Manifest`; fields (`manifest.rs:22-31`):
+**`manifest.json`** (one per `run`, written at end of run). Serialized
+`Manifest` (`manifest.rs:53`, 13 fields): `mumdia_version`, `git_sha`,
+`commit_date`, `cli_args`, `config_json`, `config_hash`, `inputs`,
+`model_identities`, `artifacts`, `retention`, `rt_calibration_missing`,
+`protein_annotations_missing`, and `tdf_min_points_auto`. Core metadata fields:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `mumdia_version` | String | `CARGO_PKG_VERSION` at build time (`manifest.rs:36`) |
-| `config_json` | String | Fully-resolved config, from `Config::canonical_json()` |
-| `config_hash` | String | `blake3_str(canonical_json)` (`run.rs:89`) |
-| `model_identities` | BTreeMap<String,String> | `rt_predictor`, `fragment_predictor`, `rescorer`, `feature_schema_id` (`run.rs:512-521`) |
-| `artifacts` | BTreeMap<String,ArtifactRecord> | one entry per produced artifact, keyed by logical name |
+| `mumdia_version` | String | `CARGO_PKG_VERSION` at build time |
+| `git_sha` / `commit_date` | String | build commit identity and date |
+| `cli_args` | `Vec<String>` | CLI invocation arguments |
+| `config_json` / `config_hash` | String | resolved `Config::canonical_json()` and its blake3 digest |
+| `inputs` | `BTreeMap<String, InputRecord>` | path, byte size, and hash per input role |
+| `model_identities` | `BTreeMap<String,String>` | `rt_predictor`, `fragment_predictor`, `rescorer`, `feature_schema_id` |
+| `artifacts` | `BTreeMap<String,ArtifactRecord>` | one entry per produced artifact, keyed by logical name |
+| `retention`, `rt_calibration_missing`, `protein_annotations_missing`, `tdf_min_points_auto` | structured / flags | retention tier, uncalibrated-run notices, annotation status, and auto TDF points flag |
 
 **`ArtifactRecord`** (`manifest.rs:9-20`), one per artifact:
 `logical_name`, `path`, `format` (always `"parquet"`), `schema_name`,
@@ -304,7 +310,7 @@ data model has one `mods[i]` slot per residue plus separate terminal deltas
 
 | Name | file:line | What it does |
 |---|---|---|
-| `Config` | config.rs:1276 | Top-level config; 10 stage sections + `mbr` + `experiment` + `rng_seed` |
+| `Config` | config.rs | Top-level config (`21` fields: `rng_seed` plus stage/workflow sections `convert`, `prescan`, `prescreen`, `digest`, `peptidoforms`, `predict_frag`, `search_seed`, `rt_im_train`, `extract`, `features`, `compete`, `rescore`, `quant`, `mbr`, `experiment`, `groups`, `retrace`, `localise`, `output`) |
 | `Config::from_json` | config.rs:1315-1320 | Parse (deny unknown) then `validate` |
 | `Config::validate` | config.rs:1325-1439 | Ten hard-error checks + two MBR warnings |
 | `Config::apply_profile` | config.rs:1446-1460 | `dia` preset only |
@@ -320,7 +326,7 @@ data model has one `mods[i]` slot per residue plus separate terminal deltas
 | `ParsedPeptidoform::basic_residue_count` | mass.rs:148-153 | Arg/His/Lys count for the charge cap |
 | `ParsedPeptidoform::fragment_basic_sites` | mass.rs:160-171 | Arg/His/Lys inside a b/y fragment |
 | `IonType` | mass.rs:36-48 | `B`/`Y` enum; `symbol()` -> `'b'`/`'y'` |
-| `unimod_mass` | mass.rs:13-32 | 11-name UniMod subset |
+| `unimod_mass` | mass.rs | Looks up the 36-entry `modifications.json` UniMod catalogue |
 | `Manifest` / `ArtifactRecord` | manifest.rs:9-51 | Run provenance; `new`/`record`/`get` (manifest.rs:33-51) |
 | `record_artifact` | mumdia-io/src/lib.rs:20-39 | Build `ArtifactRecord`, hash file |
 | `RejectionReason` | rejection.rs:20-67 | Identification-loss ladder, in pipeline order; `code()` |
@@ -328,17 +334,18 @@ data model has one `mods[i]` slot per residue plus separate terminal deltas
 
 ### Core data types (`types.rs`)
 
-Ion mobility is `Option`/nullable on the per-SCAN types so one model serves 3D and
-4D runs; the MVP is 3D so every IM field is `None` (`types.rs:1-3`). It is
-deliberately absent from `Peak`, which is a per-MS2-point array and the engine's
-largest resident buffer.
+Ion mobility is `Option`/nullable on the per-scan types so one model serves 3D and
+4D (Bruker diaPASEF `.d`) runs (`types.rs`). On 3D mzML runs `im` is `None`; on 4D
+diaPASEF runs `Ms2Scan::im: Option<Vec<f32>>` holds per-peak 1/K0 values for
+`search-seed`, `extract`, `retrace`, `features`, and `mobilogram`, while `Peak` stays
+8 bytes (`mz`, `intensity`).
 
-| Type | file:line | Fields / behavior |
+| Type | file | Fields / behavior |
 |---|---|---|
-| `Peak` | types.rs:26-32 | `mz` f32, `intensity` f32; 8 bytes, pinned by a `size_of` test. m/z is the spectra artifact's own f32 width and consumers widen with `as f64` at the comparison, which is exact. No per-peak IM: a 4D run gets a per-scan `Vec<f32>` parallel to `peaks` |
-| `IsolationWindow` | types.rs:35-42 | `target_mz`/`lower_mz`/`upper_mz` f64, `im_lower`/`im_upper` `Option<f32>`; `covers(mz)` is inclusive m/z containment (`types.rs:44-49`) |
-| `Label` | types.rs:52-70 | `Target`/`Decoy` (serde snake_case); `pin()` -> +1/-1 (Percolator), `is_decoy()` |
-| `Ms2Scan` | types.rs:77-84 | `scan_index` u32, `rt_seconds` f64, `window`, m/z-sorted `peaks` `Vec<Peak>`; 80 bytes. No `id`: the mzML native id stays in the artifact's `id` column and scans are addressed by `scan_index` |
+| `Peak` | types.rs | `mz` f32, `intensity` f32; 8 bytes, pinned by a `size_of` test. m/z is the spectra artifact's own f32 width and consumers widen with `as f64` at the comparison, which is exact. No per-peak IM: a 4D run puts `im` parallel to `peaks` on `Ms2Scan` |
+| `IsolationWindow` | types.rs | `target_mz`/`lower_mz`/`upper_mz` f64, `im_lower`/`im_upper` `Option<f32>`; `covers(mz)` is inclusive m/z containment |
+| `Label` | types.rs | `Target`/`Decoy` (serde snake_case); `pin()` -> +1/-1 (Percolator), `is_decoy()` |
+| `Ms2Scan` | types.rs | `scan_index` u32, `rt_seconds` f64, `window`, m/z-sorted `peaks` `Vec<Peak>`, `im: Option<Vec<f32>>`. No `id`: the mzML native id stays in the artifact's `id` column and scans are addressed by `scan_index` |
 
 ### Error types (`error.rs`)
 
@@ -395,11 +402,11 @@ listed with its default and effect. Fields marked **default-off**, **inert**, or
 | `CalibrationMethod` | config.rs:56-61 | **`loess`**, `linear`, `none` | `none` rejected by validate (falls through to linear) |
 | `FeatureSet` | config.rs | **`minimal`** (14), `rich` (44), `extended` (426 with the default window families) | superset battery in `stages/features/`; the `feature_sets_sized` test asserts 14, 14+30, and `14 + 30 + extended_names().len() + 6`; docs/10 has the derivation |
 | `RtPredictorKind` | config.rs:79-86 | **`native`**, `deeplc` | DeepLC is a Python sidecar |
-| `FragPredictorKind` | config.rs:90-96 | **`native`**, `ms2pip` | MS2PIP is a Python sidecar |
+| `FragPredictorKind` | config.rs | **`native`**, `ms2pip`, `peptdeep` | MS2PIP and AlphaPeptDeep are Python sidecars |
 | `RescorerKind` | config.rs:100-123 | **`native_tda`**, `mokapot`, `nn_torch`, `entrapment` | see RescoreConfig |
 | `PeakClaim` | config.rs:132-182 | **`none`**, `winner_predicted_intensity`, `proportional`, `coelution_winner`, `coelution_proportional`, `coelution_winner_margin`, `coelution_multi_cue`, `coelution_demix`, `coelution_shadow` | shared-peak apportionment; the last three are the fragment-competition framework (see below) |
 | `ClaimCues` (struct, not an enum) | config.rs:192-248 | `mz_close`, `rt_prior`, `ms1_support`, `reassign`, `apportion_em_iters` + their sigmas | composable per-claimant weight cues for `coelution_multi_cue`; every cue defaults off (weight 1.0) |
-| `GateMode` | config.rs:735-758 | **`apex_pearson`**, `peak_spectral`, `spectral_entropy`, `coelution`, `combined` | which spectral score `gate_min_score` thresholds |
+| `GateMode` | config.rs | **`window_mean`**, `window_entropy`, `apex_pearson`, `peak_spectral`, `spectral_entropy`, `coelution`, `combined` | which spectral score `gate_min_score` thresholds (`window_mean` default since 2026-10-08) |
 | `UnknownModPolicy` | config.rs:353-357 | **`error`**, `skip` | unknown-mod behavior |
 | `CompetitionMode` | config.rs:873-890 | **`winner_take_all`**, `none`, `unique_evidence`, `margin_gated` | within-group resolution |
 | `CompeteGroupBy` | config.rs:894-901 | `base_peptide`, `apex`, **`peptidoform_charge`** | competition grouping key; `peptidoform_charge` (precursor-level) is the default since 2026-09-06, `base_peptide` was renamed from `precursor`, which named stripped-peptide grouping inaccurately (see below) |
@@ -471,19 +478,17 @@ and lets every candidate keep its intensity minus the interferers' estimated
 contributions, so unlike winner-take-all several real co-eluters can both retain
 signal.
 
-**`GateMode`** (735-758) selects which spectral-agreement score `gate_min_score`
-thresholds, all computed at the gate from data in hand. `ApexPearson` (default,
-legacy): Pearson of observed-vs-predicted fragment intensities at the single apex
-scan (one chimeric scan can dominate). `PeakSpectral`: Pearson of the
-peak-integrated observed spectrum (each fragment summed over the elution-peak
-scans) vs predicted; the standard library-dot-product measure. `SpectralEntropy`:
-Li spectral-entropy similarity of the sqrt-transformed apex-scan intensities
-(`spectral_entropy_similarity_sqrt`); the full-feature gate search found it the
-single best gate discriminator (AUC 0.826 / matched-pool recall 69.8% vs apex
-Pearson 0.781 / 64.5%). `Coelution`: predicted-intensity-weighted mean co-elution
-correlation of each matched fragment's XIC to the signature reference over the
-peak (temporal agreement, orthogonal to intensity). `Combined`: require BOTH
-peak-integrated Pearson >= `gate_min_score` AND co-elution >= `gate_coelution_min`.
+**`GateMode`** selects which spectral-agreement score `gate_min_score` thresholds, all
+computed at the gate from data in hand. `WindowMean` (default since 2026-10-08):
+window-summed apex +-2 scan spectral score (default threshold `0.6`). `WindowEntropy`:
+spectral-entropy similarity on the window-summed spectrum. `ApexPearson` (legacy):
+Pearson of observed-vs-predicted fragment intensities at the single apex scan (one
+chimeric scan can dominate). `PeakSpectral`: Pearson of the peak-integrated observed
+spectrum vs predicted. `SpectralEntropy`: Li spectral-entropy similarity of
+sqrt-transformed apex-scan intensities (`spectral_entropy_similarity_sqrt`). `Coelution`:
+predicted-intensity-weighted mean co-elution correlation of each matched fragment's XIC
+to the signature reference over the peak. `Combined`: require BOTH peak-integrated
+Pearson >= `gate_min_score` AND co-elution >= `gate_coelution_min`.
 
 **`CompetitionMode`** (873-890). `WinnerTakeAll` (default, legacy): keep only the
 top `prelim_score` per group. `None`: keep every candidate (FDR handles
@@ -530,13 +535,11 @@ target never directly competes against its paired decoy in the `compete` stage.
 This does not remove target-decoy comparison from FDR: `rescore` later selects
 best representatives at each q-value unit and estimates the target-decoy null.
 
-**`PeakWindowMode`** (913-928). `PerCandidate` (default): each candidate's quant
-window is anchored at the identified apex when available, with a summed-XIC
-fallback for older scored artifacts; its descent bounds can still be stretched by
-interference or collapse on sparse peaks. `Consensus`: the median left/right
-half-widths of confident peptides applied around each candidate's identified
-apex. Consensus widths are estimated independently inside each quant invocation,
-not shared across runs.
+**`PeakWindowMode`**. `PerCandidate` is the only remaining value since `consensus` was
+removed in `0.15.0`: when `bound_peak = true` and `window_centre = apex`, each
+candidate's integration bounds are anchored at the identified apex (when `window_centre
+= profile`, the default since 2026-11-07, fixed `2 * fixed_scan_halfwidth + 1` scans
+around the top-6 profile center are integrated instead).
 
 **`QuantQColumn`** selects which q column quant filters on. `PeptideQ` (default)
 uses `peptide_q_value`. `PrecursorQ` uses `precursor_q` and is valid only for a
@@ -580,16 +583,15 @@ chromatography matches the fine-tune and expensive where it has drifted; prefer
 `PerRun` on long batches, and treat periodic re-fine-tuning (not implemented) as
 the better answer for very large ones.
 
-**`Handoff`** (1227-1244) selects how the feature matrix crosses into a sidecar
-rescorer. `Tsv` (default) writes a Percolator-format PIN, which is what
-`mokapot.read_pin` requires. `Parquet` writes an f32 feature table instead and
-applies to `nn_torch` only; `mokapot_worker.py` cannot read it, so a mokapot run
-falls back to `Tsv` with a warning rather than failing. On a measured
-8,858,206-PSM experiment-wide rescore the 30.18 GB TSV exceeded the worker's
-streaming threshold, so every iteration re-read a 12.77 GB memmap; Parquet kept
-the matrix in memory and the rescore went from 671.6 min to 12 min with the decoy
-fraction unchanged at 0.988%. The f32 width is not a new loss: the TSV was
-already written at `{:.6}` and the worker casts to f32 regardless.
+**`Handoff`** selects how the feature matrix crosses into a sidecar rescorer.
+`Raw` (default since 2026-09-28) streams a row-major `f32` `.npy` matrix directly
+into `nn_rescore_worker.py`. `Parquet` writes an `f32` feature table instead and
+also applies to `nn_torch` only, whereas `Tsv` writes a Percolator-format PIN (what
+`mokapot.read_pin` requires; `mokapot_worker.py` and `entrapment` fall back to
+`Tsv` automatically with a warning). On a measured 8,858,206-PSM experiment-wide
+rescore the 30.18 GB TSV exceeded the worker's streaming threshold, whereas keeping
+the compact float32 matrix in memory dropped the rescore from 671.6 min to 12 min
+with identical FDR calibration.
 
 ### `DigestConfig` (config.rs:272-298)
 
@@ -782,21 +784,25 @@ requiring entrapment/target-decoy FDR validation before use.
 | `unique_evidence_min_fragments` | 2 | min unique fragments for `unique_evidence` |
 | `emit_competition_audit` | `false` | **default-off** writes `<out>.compete_audit.parquet` |
 
-### `QuantConfig` (config.rs:990-1041)
+### `QuantConfig`
+
+See `docs/24_config_reference.md` for every field and default; core fields (including the
+2026-11-07 `PatternFit + StableSet + baseline_subtract = "auto"` recipe defaults):
 
 | Field | Default | Effect |
 |---|---|---|
-| `q_threshold` | 0.01 | cutoff applied to the q column selected by `q_filter` |
-| `top_n_fragments` | 3 | fragments summed per peptidoform |
-| `top_n_peptides` | 3 | peptides summed per protein group (TopNSum) |
-| `rollup` | `top_n_sum` | protein rollup method |
-| `bound_peak` | `true` | integrate only over the detected peak window |
-| `peak_fraction` | 1/6 | descent threshold for the peak-window walk |
-| `peak_grace` | 1 | zig-zag grace (bridge N sub-threshold scans) |
-| `peak_window_mode` | `per_candidate` | the only value since `consensus` was removed in 0.15.0 |
-| `reliable_q` | 0.001 | read by nothing since `consensus` was removed in 0.15.0 |
+| `q_threshold` | `0.01` | cutoff applied to the q column selected by `q_filter` |
 | `q_filter` | `peptide_q` | `peptide_q`, `precursor_q` (single-run only), `psm_q`, or `run_psm_q` |
-| `interference_envelope` | `false` | apex-outward interference envelope on fragment traces before integration (opt-in, benchmark-gated) |
+| `fragment_selection` | `pattern_fit` | `pattern_fit` (library-weighted rank-1 one-sided Huber fit, default), `predicted`, `observed_area`, `cross_run` |
+| `top_n_fragments` | `3` | fragments summed per peptidoform (or top-N limit for non-pattern selectors) |
+| `window_centre` | `profile` | center fixed integration window on top-6 block peak (`profile`, default) or identified `apex` |
+| `fixed_scan_halfwidth` | `3` | half-width in MS2 scans (`2h + 1 = 7` scans integrated around window center) |
+| `baseline_subtract` | `"auto"` | subtract experiment-mean flank background when median flank exact-zero share < 0.7 (ON on diaPASEF, OFF on zero-padded Orbitrap/Astral) |
+| `normalisation` | `stable_set` | cross-run RT-dependent normalisation (`stable_set`, `off`, etc.) emitting `peptide_quant_normalised.parquet` and `recipe_<run>` |
+| `rollup` / `top_n_peptides` | `top_n_sum` / `3` | protein rollup method and base peptides summed per protein group |
+| `q1_fragments` / `q1_cycle_halfwidth` | `"auto"` / `4` | ZT Scan Q1-belonging fragment mask and cycle half-width (`docs/37_ztscan.md`) |
+| `fragment_detail` | `false` | emit per-fragment `fragment_quant.parquet` diagnostic table (and `peak_bounds`) |
+| `interference_envelope` | `false` | apex-outward interference envelope on fragment traces before integration (opt-in) |
 
 ### `RescoreConfig` (config.rs:1131-1188)
 
@@ -869,13 +875,15 @@ experiment is byte-identical to the sequential one, with two chains running at o
 run: `rt_im_train.finetune_deeplc` or `rt_im_train.multihead_calibration`. See
 `RtLibraryScope` above.
 
-### Top-level `Config` (config.rs:1274-1311)
+### Top-level `Config`
 
-`rng_seed` (default 0) plus the ten stage sections, `mbr`, and `experiment`.
-`rng_seed` seeds every RNG (decoy scramble, CV fold assignment) for determinism.
-`mbr` and `experiment` are the two sections carrying an extra explicit
-`#[serde(default)]` attribute on the field as well as on the struct
-(config.rs:1288-1291), so a config predating either section still parses.
+`rng_seed` (default `0`) plus the 20 stage and workflow sections (`convert`, `prescan`,
+`prescreen`, `digest`, `peptidoforms`, `predict_frag`, `search_seed`, `rt_im_train`,
+`extract`, `features`, `compete`, `rescore`, `quant`, `mbr`, `experiment`, `groups`,
+`retrace`, `localise`, `output`; `21` total fields in `Config`, `config.rs`). Sections
+added after the core single-run MVP carry `#[serde(default)]` (and opt-in sections like
+`retrace` and `localise` skip serialization when at default), so older partial configs
+still parse cleanly and produce identical config hashes when inactive.
 
 ### Removed / not present
 
@@ -907,11 +915,11 @@ stale.
   or `run-experiment` refuses it before the digest.
 - **`deny_unknown_fields` everywhere.** A misspelled key fails the whole load, so
   a config file cannot silently ignore a setting the author intended.
-- **An enum variant name is not a specification of what it keys.**
-  `CompeteGroupBy::Precursor` (config.rs:894-901) groups by stripped peptide, not
-  by precursor, and the downstream `precursor_q` column inherits that unit. When
-  adding or reading a grouping variant, check the key the stage actually builds
-  (compete.rs:87-99) rather than the variant name.
+- **An enum variant name must match its actual key.** Historically `CompeteGroupBy`
+  had a `Precursor` variant that actually grouped by stripped peptide (`base_peptide_id`);
+  it was renamed to `BasePeptide` (with old `"precursor"` spellings rejected at load)
+  so only `PeptidoformCharge` means true precursor-level competition. When reading a
+  grouping variant, check the key the stage builds (`compete.rs`).
 - **Determinism.** `rng_seed` seeds all randomness inside the engine.
   `canonical_json` is a stable `serde_json::to_string` (field order fixed by
   struct declaration order), so the same config hashes to the same `config_hash`
@@ -931,14 +939,14 @@ stale.
 - **Second mod at the same position accumulates** (`mass.rs:235`), which is a
   behavior difference from engines that drop it; terminal mods are separate
   fields, not part of `mods[i]`.
-- **Six schemas have been bumped.** `FEATURES`, `PSMS_EXTRACTED`,
-  `PEPTIDE_QUANT`, and `PROTEIN_GROUP_QUANT` are v2; `PSMS_COMPETED` and
-  `PSMS_SCORED` are v4. The earlier bumps were correctness changes. The
-  `FEATURES` bump (v2) and the latest `PSMS_COMPETED` bump (v4) changed only the
-  stored width: the feature columns are `Float32` except the five
-  `F64_FEATURE_COLUMNS`, and no value the classifier sees changed. Other
-  registry entries remain v1. Readers must honor the registry rather than assume
-  one version globally.
+- **Multiple schemas are v2+.** Beyond `FEATURES` (v2), `PROTEIN_GROUP_QUANT` (v2),
+  `LOCALISATION` (v2), and `PSMS_COMPETED` / `PSMS_SCORED` (v4), `CHROMATOGRAMS` defaults
+  to v2 (variants v1–v6), and conditional v2+ variants exist for `spectra_ms1` (v2),
+  `spectra_ms2` (v2/v3), `isolation_windows` (v2), `peptides` (v2),
+  `fragment_library_precursors` (v2), `seed_psms` (v2), `run_windows` (v2),
+  `psms_extracted` (v4–v9), `peptide_quant` (v3/v4), `fragment_quant` (v5/v6), and
+  `peptide_quant_normalised` (v2). See `docs/15_data_dictionary.md`, "Schema-version
+  registry". Readers must honor the registry rather than assume one version globally.
 - **`content_hash` is the file's blake3, not the logical content.** Any byte
   change (compression, column order) changes the hash; it is a change detector,
   not a canonical-content identity.
@@ -949,21 +957,20 @@ stale.
   struct's `Default` impl (every field must have one; `#[serde(default)]` is at
   the struct level), and document the effect inline. Do not hardcode a choice the
   config could express (project convention). If the field can be set to a value
-  that would silently corrupt results, add a `validate()` check
-  (`config.rs:1325-1439`) that rejects it with `ConfigError::Invalid`. If the
-  field is accepted but not yet read by any stage, add a `validate()` warning
-  instead of leaving it silently inert, as the MBR fields do
-  (`config.rs:1405-1437`).
+  that would silently corrupt results, add a `validate()` check that rejects it
+  with `ConfigError::Invalid`. If the field is accepted but inert, add a
+  `validate()` warning.
 - **Add a strategy variant.** Extend the enum, keep `#[serde(rename_all =
   "snake_case")]`, and (if it is not implementable yet) reject it in `validate`
   the way `DiannShift` and `CalibrationMethod::None` are, rather than letting it
   fall through. State default-off status in the doc comment.
-- **Add a UniMod modification.** Add a `name => mass` arm to `unimod_mass`
-  (`mass.rs:13-32`). Use the PSI-MS/UniMod monoisotopic delta so the Python
-  sidecar adapters map the name. No table is copied from another tool.
-- **Add an artifact / bump a schema.** Add or bump the constant in
-  `schema.rs:7-24`. Bump the version whenever the column set changes
-  (as `PSMS_SCORED` went to 4). Update the producing stage's `ArtifactReport`
+- **Add a UniMod modification.** Add the entry to `modifications.json` (which backs
+  `unimod_mass` in `mass.rs` and `_unimod.py`) using the PSI-MS/UniMod monoisotopic
+  delta and site rule so Rust and the Python sidecar adapters stay in lockstep. No table
+  is copied from another tool.
+- **Add an artifact / bump a schema.** Add or bump the constant in `schema.rs`.
+  Bump the version whenever the column set changes (as `PSMS_SCORED` and
+  `PSMS_COMPETED` went to 4). Update the producing stage's `ArtifactReport`
   (`schema_name`, `schema_version`) and its `record_artifact` call so the manifest
   and the sidecar report agree.
 - **Add a manifest field.** Extend `Manifest` or `ArtifactRecord`

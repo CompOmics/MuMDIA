@@ -1341,6 +1341,7 @@ fn gather(
 ) -> Result<(Vec<PatchMatch>, Vec<Vec<mumdia_core::types::Peak>>)> {
     type Part = (Vec<PatchMatch>, Vec<Vec<mumdia_core::types::Peak>>);
     let t = TableFile::open(ms2)?;
+    crate::spectra::refuse_thinned(&t)?;
     let parts = t.row_group_parts()?;
     let mut first = Vec::with_capacity(parts.len());
     let mut acc = 0usize;
