@@ -2743,6 +2743,19 @@
       ]
     },
     {
+      "path": "extract.emit_ms1_mass_error",
+      "name": "emit_ms1_mass_error",
+      "section": "extract",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "Write `ms1_mono_ppm` (the calibrated precursor monoisotopic mass error in ppm at the apex MS1 scan) into `psms_extracted.parquet`. Required by `features.ms1_mass_error`. Default `true`.",
+      "gates": [],
+      "source_struct": "ExtractConfig"
+    },
+    {
       "path": "extract.claim_cues.mz_close",
       "name": "mz_close",
       "section": "extract.claim_cues",
@@ -3057,6 +3070,32 @@
         "true",
         "false"
       ]
+    },
+    {
+      "path": "features.dynamic_mass_tol",
+      "name": "dynamic_mass_tol",
+      "section": "features",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "Read `effective_frag_tol_ppm` from `psms_extracted.parquet.report.json` to scale `frac_frag_within_half_tol`, `high_ppm_intensity_frac`, `mass_evidence_gauss`, and `mass_log_evidence` in `mass_accuracy` instead of assuming 20 ppm. Default `true`.",
+      "gates": [],
+      "source_struct": "FeaturesConfig"
+    },
+    {
+      "path": "features.ms1_mass_error",
+      "name": "ms1_mass_error",
+      "section": "features",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "Append the MS1 precursor mass-accuracy features (`precursor_mass_error_ppm_abs`, `precursor_mass_error_ppm_signed`, `ms1_mass_evidence_gauss`) under `extended`, reading `ms1_mono_ppm` written by `extract.emit_ms1_mass_error`. Default `true`.",
+      "gates": [],
+      "source_struct": "FeaturesConfig"
     },
     {
       "path": "compete.group_by",

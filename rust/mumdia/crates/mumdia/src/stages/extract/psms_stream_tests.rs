@@ -44,6 +44,7 @@ fn row(i: usize) -> CandOut {
         ms1_mono: (!i.is_multiple_of(5)).then_some(f * 2.0),
         ms1_i1: None,
         ms1_i2: (i % 7 == 1).then_some(-f),
+        ms1_mono_ppm: None,
         gate_apex: (i % 10) as f32 * 0.1,
         gate_peak_spectral: 0.5,
         gate_coelution: -0.25,

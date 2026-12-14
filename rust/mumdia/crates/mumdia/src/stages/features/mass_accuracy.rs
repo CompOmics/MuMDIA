@@ -38,12 +38,31 @@ pub const NAMES: &[&str] = &[
     "mass_log_evidence",
 ];
 
-/// Fragment mass tolerance used for the within-tolerance / off-mass features.
-/// The config tolerance is not carried in `Evidence`; this MVP-conservative
-/// constant matches the fixed fragment tolerance regime. Half of it gates the
-/// "within half tolerance" / "high ppm" features.
+/// Default fragment mass tolerance when `Evidence::frag_tol_ppm` is unset or non-positive.
 const FRAG_TOL_PPM: f64 = 20.0;
-const HALF_TOL_PPM: f64 = 0.5 * FRAG_TOL_PPM;
+
+pub const MS1_MASS_ERR_FEATURES: &[&str] = &[
+    "precursor_mass_error_ppm_abs",
+    "precursor_mass_error_ppm_signed",
+    "ms1_mass_evidence_gauss",
+];
+
+/// Compute the 3 MS1 precursor mass-error features `(abs_ppm, signed_ppm, ms1_mass_evidence_gauss)`
+/// from `ms1_mono_ppm` (neutral `0.0` when `None` or non-finite). `sigma = 0.5 * prec_tol_ppm`.
+pub fn ms1_mass_err_values(ms1_mono_ppm: Option<f64>, prec_tol_ppm: f64) -> [f64; 3] {
+    match ms1_mono_ppm {
+        Some(p) if p.is_finite() => {
+            let sigma = if prec_tol_ppm.is_finite() && prec_tol_ppm > 0.0 {
+                0.5 * prec_tol_ppm
+            } else {
+                0.5 * mumdia_core::config::PREC_TOL_PPM
+            };
+            let g = fin((-0.5 * (p / sigma).powi(2)).exp());
+            [fin(p.abs()), fin(p), g]
+        }
+        _ => [0.0, 0.0, 0.0],
+    }
+}
 
 /// Linear-interpolated quantile q in [0,1] over a pre-sorted slice.
 fn quantile_sorted(s: &[f64], q: f64) -> f64 {
@@ -181,8 +200,15 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     // 10. library-weighted absolute ppm
     let lib_abs = weighted_mean(&absppm, &w_lib);
 
+    let tol = if e.frag_tol_ppm.is_finite() && e.frag_tol_ppm > 0.0 {
+        e.frag_tol_ppm
+    } else {
+        FRAG_TOL_PPM
+    };
+    let half_tol = 0.5 * tol;
+
     // 11. fraction of matched frags within half tolerance
-    let within = absppm.iter().filter(|&&v| v < HALF_TOL_PPM).count();
+    let within = absppm.iter().filter(|&&v| v < half_tol).count();
     let frac_within = fin(within as f64 / absppm.len() as f64);
 
     // 12. off-mass observed-intensity fraction (|ppm| > half tol)
@@ -190,7 +216,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let high_int: f64 = absppm
         .iter()
         .zip(&w_apex)
-        .filter(|(&p, _)| p > HALF_TOL_PPM)
+        .filter(|(&p, _)| p > half_tol)
         .map(|(_, &a)| a)
         .sum();
     let high_ppm_frac = if total_int > 0.0 {
@@ -214,10 +240,10 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     // decoys spread across the tolerance. `mass_evidence_gauss` is the predicted-
     // weighted concentration in [0,1]; `mass_log_evidence` is the intensity-
     // accumulated, log-scaled (unbounded, granular) analog of DIA-NN `Mass.Evidence`.
-    const SIGMA_PPM: f64 = 10.0;
+    let sigma_ppm = half_tol;
     let (mut ev_num, mut ev_den, mut ev_acc) = (0.0f64, 0.0f64, 0.0f64);
     for i in 0..ppm.len() {
-        let g = (-0.5 * (ppm[i] / SIGMA_PPM).powi(2)).exp();
+        let g = (-0.5 * (ppm[i] / sigma_ppm).powi(2)).exp();
         ev_num += w_lib[i] * g;
         ev_den += w_lib[i];
         ev_acc += w_apex[i] * g;
@@ -248,4 +274,88 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         mass_evidence_gauss,
         mass_log_evidence,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stages::features::Evidence;
+
+    #[test]
+    fn dynamic_frag_tol_matches_20ppm_default_and_sharpens_at_5ppm() {
+        let make_ev = |tol: f64| Evidence {
+            axis: vec![],
+            traces: vec![],
+            axis_full: vec![],
+            traces_full: vec![],
+            pred: vec![1.0],
+            obs_apex: vec![100.0],
+            is_b: vec![false],
+            ordinal: vec![1],
+            frag_charge: vec![1],
+            frag_mz: vec![500.0],
+            frag_obs_mz: vec![500.003],
+            mass_err_ppm: vec![6.0],
+            apex_idx: 0,
+            ref_profile: vec![],
+            ref_profile_full: vec![],
+            pair_stats: None,
+            apex_rt: 100.0,
+            rt_pred_cal: 100.0,
+            rt_lo: f64::NAN,
+            rt_hi: f64::NAN,
+            rt_w_global: f64::NAN,
+            rt_err: 0.0,
+            gradient: 1.0,
+            precursor_mz: 500.0,
+            charge: 2,
+            seq_len: 8,
+            n_matched: 1,
+            n_predicted: 1,
+            seed_score: 0.0,
+            seed_identified: 0.0,
+            apex_intensity: 100.0,
+            ms1_mono: None,
+            ms1_iso1: None,
+            ms1_iso2: None,
+            ms1_isom1: None,
+            ms1_xic: vec![],
+            ms1_precursor_features: false,
+            deconv_explained: 0.0,
+            deconv_active: 0.0,
+            deconv_share: 0.0,
+            deconv_max_collin: 0.0,
+            deconv_shadow: 0.0,
+            apex_im: None,
+            apex_im_mad: None,
+            ms1_apex_im: None,
+            im_pred_cal: None,
+            im_traces: Vec::new(),
+            frag_tol_ppm: tol,
+        };
+        let e20 = make_ev(20.0);
+        let v20 = values(&e20);
+        let e5 = make_ev(5.0);
+        let v5 = values(&e5);
+
+        // NAMES[10] = frac_frag_within_half_tol, NAMES[11] = high_ppm_intensity_frac,
+        // NAMES[15] = mass_evidence_gauss
+        assert_eq!(v20[10], 1.0);
+        assert_eq!(v20[11], 0.0);
+        assert_eq!(v5[10], 0.0);
+        assert_eq!(v5[11], 1.0);
+        assert!(v5[15] < v20[15]);
+        assert_eq!(e20.frag_tol_ppm, 20.0);
+    }
+
+    #[test]
+    fn ms1_mass_err_features_scale_and_handle_missing() {
+        assert_eq!(ms1_mass_err_values(None, 5.0), [0.0, 0.0, 0.0]);
+        assert_eq!(ms1_mass_err_values(Some(f64::NAN), 5.0), [0.0, 0.0, 0.0]);
+        let v = ms1_mass_err_values(Some(-2.5), 5.0);
+        assert!((v[0] - 2.5).abs() < 1e-12);
+        assert!((v[1] + 2.5).abs() < 1e-12);
+        // sigma = 2.5 -> (-0.5 * (-2.5/2.5)^2).exp() = exp(-0.5)
+        assert!((v[2] - (-0.5f64).exp()).abs() < 1e-12);
+    }
 }

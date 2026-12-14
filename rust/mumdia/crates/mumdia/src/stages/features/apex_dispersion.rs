@@ -249,6 +249,7 @@ mod tests {
             ms1_apex_im: None,
             im_pred_cal: None,
             im_traces: Vec::new(),
+            frag_tol_ppm: 20.0,
         }
     }
 

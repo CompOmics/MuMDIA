@@ -2962,6 +2962,10 @@ pub struct ExtractConfig {
     /// default.
     #[serde(skip_serializing_if = "ImGate::is_off")]
     pub im_gate: ImGate,
+    /// Write `ms1_mono_ppm` (the calibrated precursor monoisotopic mass error in ppm at the
+    /// apex MS1 scan) into `psms_extracted.parquet`. Required by `features.ms1_mass_error`.
+    /// Default `true`.
+    pub emit_ms1_mass_error: bool,
 }
 
 /// `extract.grid_slots`: which of the isolation slots that cover a precursor's m/z make up
@@ -3265,6 +3269,7 @@ impl Default for ExtractConfig {
             gate_support_min: None,          // 0.845 on 1/K0 spectra, off otherwise
             gate_support_peaks: 1,           // the selected apex alone; benchmark-gated
             im_gate: ImGate::Off,
+            emit_ms1_mass_error: true,
         }
     }
 }
@@ -3457,6 +3462,14 @@ pub struct FeaturesConfig {
     /// unless on.
     #[serde(skip_serializing_if = "ZtSwitch::omitted")]
     pub q1_consistency: ZtSwitch,
+    /// Read `effective_frag_tol_ppm` from `psms_extracted.parquet.report.json` to scale
+    /// `frac_frag_within_half_tol`, `high_ppm_intensity_frac`, `mass_evidence_gauss`, and
+    /// `mass_log_evidence` in `mass_accuracy` instead of assuming 20 ppm. Default `true`.
+    pub dynamic_mass_tol: bool,
+    /// Append the MS1 precursor mass-accuracy features (`precursor_mass_error_ppm_abs`,
+    /// `precursor_mass_error_ppm_signed`, `ms1_mass_evidence_gauss`) under `extended`,
+    /// reading `ms1_mono_ppm` written by `extract.emit_ms1_mass_error`. Default `true`.
+    pub ms1_mass_error: bool,
 }
 impl Default for FeaturesConfig {
     fn default() -> Self {
@@ -3480,6 +3493,8 @@ impl Default for FeaturesConfig {
             q1_multiscale: ZtSwitch::Auto,
             q1_deconvolved: ZtSwitch::Auto,
             q1_consistency: ZtSwitch::Auto,
+            dynamic_mass_tol: true,
+            ms1_mass_error: true,
         }
     }
 }
@@ -6868,6 +6883,13 @@ impl Config {
                 "mbr.min_anchor_runs, mbr.q_transfer, mbr.consensus_corr_min and mbr.python \
                  configured the rescuable-tier transfer, removed in 0.15.0: they do nothing"
             );
+        }
+        if self.features.ms1_mass_error && !self.extract.emit_ms1_mass_error {
+            return Err(Invalid(
+                "features.ms1_mass_error requires extract.emit_ms1_mass_error = true so \
+                 psms_extracted carries ms1_mono_ppm"
+                    .into(),
+            ));
         }
         if self.mbr.strategy != MbrStrategy::SecondPass
             && self.mbr.second_pass_prefilter_keep_decoys.is_some()
