@@ -68,7 +68,7 @@ undocumented on purpose; those fields are counted under "Coverage".
 | [`compete`](#compete) | `CompeteConfig` | 6 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
 | [`rescore`](#rescore) | `RescoreConfig` | 31 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
 | [`quant`](#quant) | `QuantConfig` | 29 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
-| [`mbr`](#mbr) | `MbrConfig` | 12 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
+| [`mbr`](#mbr) | `MbrConfig` | 14 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
 | [`experiment`](#experiment) | `ExperimentConfig` | 5 | [docs/01_overview_and_dataflow.md](01_overview_and_dataflow.md) |
 | [`groups`](#groups) | `GroupsConfig` | 9 |  |
 | [`retrace`](#retrace) | `RetraceConfig` | 6 | [docs/09_extract.md](09_extract.md) |
@@ -530,6 +530,8 @@ Composable per-claimant weight cues for `PeakClaim::CoelutionMultiCue` (the modu
 | `second_pass_gate_min_score` | `Option<f64>` | `0.0` |  | Under `strategy = second_pass`: the `extract.gate_min_score` of the second-pass extraction only (`0.0` disables the spectral acceptance gate there). Default `0.0`; set to `null` to keep `extract.gate_min_score`. Must be finite and in `[0, 1]`. |
 | `second_pass_presence_min_fragments` | `Option<usize>` | `null` |  | Under `strategy = second_pass`: the `extract.presence_min_fragments` of the second-pass extraction only (also capping `presence_min_matched` and `presence_min_coelution` at that value so those earlier extract checks do not override it). Unset (the default), the second pass keeps `extract.presence_min_fragments`. Must be >= 1. Left out of the canonical configuration when unset. |
 | `second_pass_reuse_mass_cal` | `bool` | `true` |  | Under `strategy = second_pass`: reuse each run's first-pass mass calibration (fragment offset and learned tolerance) in the second pass instead of re-learning a wider tolerance from the smaller second-pass seed. Default `true`. |
+| `second_pass_empirical_spectra` | `EmpiricalSpectra` | `shrink` |  | Under `strategy = second_pass`: how to update library `predicted_intensity` in the empirical library from first-pass apex chromatograms (`off`, `shrink`, `replace`). Paired decoys receive the target's empirical intensity distribution sorted by decoy rank so target and decoy stay matched. Default `shrink`. |
+| `second_pass_empirical_spectra_prior` | `f64` | `1.0` |  | Empirical Bayes prior pseudo-count `c` for `second_pass_empirical_spectra = shrink`: `(n_obs * emp + c * pred) / (n_obs + c)`. Default `1.0`; omitted from canonical config. |
 
 ## experiment
 
@@ -720,6 +722,18 @@ Cross-run normalisation of precursor quantities. See `QuantConfig::normalisation
 | `scramble` |  | Deterministic seeded shuffle of the interior residues. |
 | `diann_shift` |  | DIA-NN terminal-residue fragment m/z shift. Deferred: license-checked addition (docs/14_build_test_deploy_gotchas.md), not part of MVP. |
 | `none` |  |  |
+
+### `EmpiricalSpectra`
+
+(rust/mumdia/crates/mumdia-core/src/config.rs)
+
+How the empirical library of `mbr.strategy = second_pass` updates fragment `predicted_intensity` from first-pass apex observations.
+
+| Value | Default | Description |
+|---|---|---|
+| `off` |  | Keep the original library `predicted_intensity` unchanged. |
+| `shrink` | yes | Shrink cross-run median observed spectrum toward predicted: `(n * emp + c * pred) / (n + c)` (default). |
+| `replace` |  | Replace `predicted_intensity` directly with the cross-run median observed spectrum. |
 
 ### `Enzyme`
 
@@ -1437,6 +1451,6 @@ instead of looking like an absent field.
 
 ## Coverage
 
-24 structs and 358 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 49 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
+24 structs and 360 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 50 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
 
 31 field(s) carry a gating marker in their doc comment. 48 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.

@@ -61,6 +61,10 @@ pub struct SubLibraryParams<'a> {
     /// cross-run consensus retention time and, on a run with ion mobility, its consensus
     /// 1/K0 this way (`second_pass`).
     pub overrides: Option<&'a HashMap<u32, LibOverride>>,
+    /// Per-candidate replacement `predicted_intensity` values by ORIGINAL `candidate_id`,
+    /// indexed in each candidate's `lib_fragments` row order. When `None`, `predicted_intensity`
+    /// is copied unchanged.
+    pub frag_intensity_overrides: Option<&'a HashMap<u32, Vec<f32>>>,
 }
 
 /// One kept row's new values ([`SubLibraryParams::overrides`]): its `predicted_irt`, and its
@@ -262,8 +266,22 @@ pub fn run(p: SubLibraryParams) -> Result<SubLibraryStats> {
         None
     };
     let frag_rows = match selective_plan {
-        Some(plan) => write_selected_fragments(&ft, p.fragments, p.out_fragments, &new_id, &plan)?,
-        None => write_all_fragments(&ft, p.fragments, p.out_fragments, &new_id, n)?,
+        Some(plan) => write_selected_fragments(
+            &ft,
+            p.fragments,
+            p.out_fragments,
+            &new_id,
+            &plan,
+            p.frag_intensity_overrides,
+        )?,
+        None => write_all_fragments(
+            &ft,
+            p.fragments,
+            p.out_fragments,
+            &new_id,
+            n,
+            p.frag_intensity_overrides,
+        )?,
     };
     if frag_rows == 0 {
         warn!(
@@ -597,6 +615,34 @@ fn plan_kept_rows(
     Ok(Some(KeptRows { runs, per_batch }))
 }
 
+/// Apply per-candidate `predicted_intensity` overrides indexed in original candidate row order.
+fn apply_frag_intensity_overrides(
+    orig_cids: &[u32],
+    col: &ArrayRef,
+    path: &str,
+    overrides: &HashMap<u32, Vec<f32>>,
+    frag_pos: &mut HashMap<u32, usize>,
+) -> Result<ArrayRef> {
+    let mut vals: Vec<Option<f64>> = Vec::with_capacity(orig_cids.len());
+    for &orig in orig_cids {
+        if let Some(v) = overrides.get(&orig) {
+            let pos_slot = frag_pos.entry(orig).or_insert(0);
+            let pos = *pos_slot;
+            *pos_slot += 1;
+            if pos >= v.len() {
+                bail!(
+                    "{path}: candidate_id {orig} has fragment index {pos} >= override length {}",
+                    v.len()
+                );
+            }
+            vals.push(Some(f64::from(v[pos])));
+        } else {
+            vals.push(None);
+        }
+    }
+    override_float(col, |i| vals[i], "predicted_intensity", path)
+}
+
 /// Pass 3 over the kept rows only ([`plan_kept_rows`]); returns the fragment rows written.
 fn write_selected_fragments(
     ft: &TableFile,
@@ -604,10 +650,15 @@ fn write_selected_fragments(
     out: &str,
     new_id: &[u32],
     plan: &KeptRows,
+    frag_overrides: Option<&HashMap<u32, Vec<f32>>>,
 ) -> Result<u64> {
     let reader = ft.batches_selected(None, BATCH_ROWS, &plan.runs)?;
     let schema = reader.schema();
     let cid_ix = column_index(&schema, "candidate_id", fragments)?;
+    let int_ix = frag_overrides
+        .map(|_| column_index(&schema, "predicted_intensity", fragments))
+        .transpose()?;
+    let mut frag_pos: HashMap<u32, usize> = HashMap::new();
     let mut w = BatchWriter::with_row_group_rows(out, schema.clone(), ROW_GROUP_ROWS)?;
     let mut frag_rows = 0u64;
     let mut chunks = KeptChunks::new(reader, fragments);
@@ -618,6 +669,11 @@ fn write_selected_fragments(
         // The next `k` kept rows, across decoded batches if they straddle one.
         let chunk = chunks.next_chunk(k)?;
         let cid = ids_of(&chunk, cid_ix, fragments)?;
+        let orig_cids: Vec<u32> = if frag_overrides.is_some() {
+            (0..chunk.num_rows()).map(|i| cid.value(i)).collect()
+        } else {
+            Vec::new()
+        };
         let mapped: Vec<u32> = (0..chunk.num_rows())
             .map(|i| new_id[cid.value(i) as usize])
             .collect();
@@ -626,6 +682,15 @@ fn write_selected_fragments(
         }
         let mut cols = chunk.columns().to_vec();
         cols[cid_ix] = Arc::new(UInt32Array::from(mapped));
+        if let (Some(ov), Some(ix)) = (frag_overrides, int_ix) {
+            cols[ix] = apply_frag_intensity_overrides(
+                &orig_cids,
+                &cols[ix],
+                fragments,
+                ov,
+                &mut frag_pos,
+            )?;
+        }
         let batch = RecordBatch::try_new(schema.clone(), cols)
             .with_context(|| format!("rebuilding a batch of {fragments}"))?;
         frag_rows += batch.num_rows() as u64;
@@ -644,17 +709,27 @@ fn write_all_fragments(
     out: &str,
     new_id: &[u32],
     n: usize,
+    frag_overrides: Option<&HashMap<u32, Vec<f32>>>,
 ) -> Result<u64> {
     let mut frag_rows = 0u64;
     let reader = ft.batches(None, BATCH_ROWS)?;
     let schema = reader.schema();
     let cid_ix = column_index(&schema, "candidate_id", fragments)?;
+    let int_ix = frag_overrides
+        .map(|_| column_index(&schema, "predicted_intensity", fragments))
+        .transpose()?;
+    let mut frag_pos: HashMap<u32, usize> = HashMap::new();
     let mut w = BatchWriter::with_row_group_rows(out, schema.clone(), ROW_GROUP_ROWS)?;
     for b in reader {
         let b = b?;
         let cid = ids_of(&b, cid_ix, fragments)?;
         let mut mask = Vec::with_capacity(b.num_rows());
         let mut mapped = Vec::with_capacity(b.num_rows());
+        let mut orig_cids = Vec::with_capacity(if frag_overrides.is_some() {
+            b.num_rows()
+        } else {
+            0
+        });
         for i in 0..b.num_rows() {
             let c = cid.value(i) as usize;
             if c >= n {
@@ -666,6 +741,9 @@ fn write_all_fragments(
             mask.push(m != DROPPED);
             if m != DROPPED {
                 mapped.push(m);
+                if frag_overrides.is_some() {
+                    orig_cids.push(c as u32);
+                }
             }
         }
         if mapped.is_empty() {
@@ -674,6 +752,15 @@ fn write_all_fragments(
         let kept = filter_record_batch(&b, &BooleanArray::from(mask))?;
         let mut cols = kept.columns().to_vec();
         cols[cid_ix] = Arc::new(UInt32Array::from(mapped));
+        if let (Some(ov), Some(ix)) = (frag_overrides, int_ix) {
+            cols[ix] = apply_frag_intensity_overrides(
+                &orig_cids,
+                &cols[ix],
+                fragments,
+                ov,
+                &mut frag_pos,
+            )?;
+        }
         let batch = RecordBatch::try_new(schema.clone(), cols)
             .with_context(|| format!("rebuilding a batch of {fragments}"))?;
         frag_rows += batch.num_rows() as u64;
@@ -770,6 +857,7 @@ mod tests {
             out_fragments: &of,
             pair_linked: false,
             overrides: Some(&irt),
+            frag_intensity_overrides: None,
         })
         .unwrap();
         let out = TableFile::open(&op).unwrap();
@@ -805,6 +893,7 @@ mod tests {
             out_fragments: &of,
             pair_linked: false,
             overrides: Some(&map),
+            frag_intensity_overrides: None,
         })
         .unwrap();
         let out = TableFile::open(&op).unwrap();
@@ -836,6 +925,7 @@ mod tests {
             out_fragments: &of,
             pair_linked: true,
             overrides: None,
+            frag_intensity_overrides: None,
         })
         .unwrap();
         assert_eq!(st.precursors, 4, "both members of pairs 0 and 2");
@@ -871,6 +961,7 @@ mod tests {
             out_fragments: &of2,
             pair_linked: false,
             overrides: None,
+            frag_intensity_overrides: None,
         })
         .unwrap();
         assert_eq!(st2.precursors, 2);
@@ -902,6 +993,7 @@ mod tests {
             out_fragments: &of,
             pair_linked,
             overrides: None,
+            frag_intensity_overrides: None,
         };
         let err = run(params(true)).unwrap_err().to_string();
         assert!(err.contains("no peptidoform_id is shared"), "{err}");
@@ -977,8 +1069,8 @@ mod tests {
             "the fixture must span several input batches"
         );
         let (a, b) = (path("sel.parquet"), path("all.parquet"));
-        let ra = write_selected_fragments(&ft, &f, &a, &new_id, &plan).unwrap();
-        let rb = write_all_fragments(&ft, &f, &b, &new_id, n).unwrap();
+        let ra = write_selected_fragments(&ft, &f, &a, &new_id, &plan, None).unwrap();
+        let rb = write_all_fragments(&ft, &f, &b, &new_id, n, None).unwrap();
         assert_eq!(ra, rb);
         assert!(ra > 0);
         assert_eq!(
@@ -1003,8 +1095,8 @@ mod tests {
             "two kept runs between three dropped ones"
         );
         let (a, b) = (path("sel_few.parquet"), path("all_few.parquet"));
-        let ra = write_selected_fragments(&ft, &f, &a, &few, &plan).unwrap();
-        assert_eq!(ra, write_all_fragments(&ft, &f, &b, &few, n).unwrap());
+        let ra = write_selected_fragments(&ft, &f, &a, &few, &plan, None).unwrap();
+        assert_eq!(ra, write_all_fragments(&ft, &f, &b, &few, n, None).unwrap());
         assert!(ra > 0);
         assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
 
@@ -1030,7 +1122,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        let e2 = write_all_fragments(&et, &e, &path("bad_out.parquet"), &small, 2)
+        let e2 = write_all_fragments(&et, &e, &path("bad_out.parquet"), &small, 2, None)
             .err()
             .unwrap()
             .to_string();
@@ -1114,6 +1206,7 @@ mod tests {
             out_fragments: &of,
             pair_linked: false,
             overrides: Some(&irt),
+            frag_intensity_overrides: None,
         };
         let runs = kept_runs(&keep).unwrap();
         assert!(
@@ -1157,9 +1250,139 @@ mod tests {
             out_fragments: dir.join("of.parquet").to_str().unwrap(),
             pair_linked: true,
             overrides: None,
+            frag_intensity_overrides: None,
         })
         .unwrap_err()
         .to_string();
         assert!(err.contains("row index"), "{err}");
+    }
+
+    #[test]
+    fn frag_intensity_overrides_update_selected_and_all_fragment_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("mumdia_sublib_frag_ov_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |t: &str| dir.join(t).to_str().unwrap().to_string();
+
+        // 1. All-rows path: 6 candidates (2 fragments each), keep 4 so (4 * 4 > 6) takes write_all_fragments.
+        let (p_small, f_small) = lib(&dir);
+        let surv_all = path("surv_all.parquet");
+        write_table(
+            &surv_all,
+            vec![Col::U32("candidate_id".into(), vec![0, 2, 4, 5])],
+        )
+        .unwrap();
+        let ov: HashMap<u32, Vec<f32>> = [(2, vec![0.125, 0.875]), (5, vec![0.9, 0.1])]
+            .into_iter()
+            .collect();
+        let op_all = path("op_all.parquet");
+        let of_all = path("of_all.parquet");
+        run(SubLibraryParams {
+            precursors: &p_small,
+            fragments: &f_small,
+            survivors: &surv_all,
+            out_precursors: &op_all,
+            out_fragments: &of_all,
+            pair_linked: false,
+            overrides: None,
+            frag_intensity_overrides: Some(&ov),
+        })
+        .unwrap();
+        let out_all = TableFile::open(&of_all).unwrap();
+        assert_eq!(
+            out_all.f32("predicted_intensity").unwrap(),
+            vec![0.5, 0.5, 0.125, 0.875, 0.5, 0.5, 0.9, 0.1]
+        );
+
+        // 2. Selective path: 512 sorted candidates (8 fragments each = 4096 rows, 512-row groups),
+        // keeping only 8 candidates so selective_plan triggers write_selected_fragments.
+        let n = 512usize;
+        let p_big = path("prec_big_ov.parquet");
+        let f_big = path("frag_big_ov.parquet");
+        write_table(
+            &p_big,
+            vec![
+                Col::U32("candidate_id".into(), (0..n as u32).collect()),
+                Col::U32(
+                    "peptidoform_id".into(),
+                    (0..n as u32).map(|i| i / 2).collect(),
+                ),
+                Col::F32("predicted_irt".into(), vec![10.0; n]),
+                Col::F64("precursor_mz".into(), vec![500.0; n]),
+                Col::I32("charge".into(), vec![2; n]),
+                Col::Str(
+                    "label".into(),
+                    (0..n)
+                        .map(|i| if i % 2 == 0 { "target" } else { "decoy" }.to_string())
+                        .collect(),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut fc = Vec::with_capacity(n * 8);
+        let mut fm = Vec::with_capacity(n * 8);
+        let mut fi = Vec::with_capacity(n * 8);
+        let mut fnm = Vec::with_capacity(n * 8);
+        for c in 0..n as u32 {
+            for k in 0..8usize {
+                fc.push(c);
+                fm.push(200.0 + k as f32 * 50.0);
+                fi.push(0.25);
+                fnm.push(format!("y{}", k + 1));
+            }
+        }
+        let mut w = mumdia_io::table::TableWriter::new(&f_big).with_row_group_rows(512);
+        w.write_cols(vec![
+            Col::U32("candidate_id".into(), fc),
+            Col::F32("frag_mz".into(), fm),
+            Col::F32("predicted_intensity".into(), fi),
+            Col::Str("name".into(), fnm),
+        ])
+        .unwrap();
+        w.close().unwrap();
+
+        let surv_sel = path("surv_sel.parquet");
+        write_table(
+            &surv_sel,
+            vec![Col::U32("candidate_id".into(), vec![10, 11, 200, 201])],
+        )
+        .unwrap();
+        let new_10: Vec<f32> = (0..8).map(|k| (k + 1) as f32 * 0.1).collect();
+        let new_201: Vec<f32> = (0..8).map(|k| (8 - k) as f32 * 0.05).collect();
+        let ov_sel: HashMap<u32, Vec<f32>> = [(10, new_10.clone()), (201, new_201.clone())]
+            .into_iter()
+            .collect();
+        let op_sel = path("op_sel.parquet");
+        let of_sel = path("of_sel.parquet");
+        let ft = TableFile::open(&f_big).unwrap();
+        let mut new_id = vec![DROPPED; n];
+        for (new_c, &old_c) in [10usize, 11, 200, 201].iter().enumerate() {
+            new_id[old_c] = new_c as u32;
+        }
+        assert!(
+            plan_kept_rows(&ft, &f_big, &new_id, n).unwrap().is_some(),
+            "test fixture must exercise selective write_selected_fragments"
+        );
+        run(SubLibraryParams {
+            precursors: &p_big,
+            fragments: &f_big,
+            survivors: &surv_sel,
+            out_precursors: &op_sel,
+            out_fragments: &of_sel,
+            pair_linked: false,
+            overrides: None,
+            frag_intensity_overrides: Some(&ov_sel),
+        })
+        .unwrap();
+        let out_sel = TableFile::open(&of_sel).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&new_10);
+        expected.extend_from_slice(&[0.25; 8]);
+        expected.extend_from_slice(&[0.25; 8]);
+        expected.extend_from_slice(&new_201);
+        assert_eq!(out_sel.f32("predicted_intensity").unwrap(), expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
