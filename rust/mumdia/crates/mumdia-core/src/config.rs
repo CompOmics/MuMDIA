@@ -4457,6 +4457,21 @@ pub struct MbrConfig {
     /// Left out of the canonical configuration when off.
     #[serde(skip_serializing_if = "is_false")]
     pub first_pass_flag: bool,
+    /// Under `strategy = second_pass`: the `extract.gate_min_score` of the second-pass
+    /// extraction only (`0.0` disables the spectral acceptance gate there). Default `0.0`;
+    /// set to `null` to keep `extract.gate_min_score`. Must be finite and in `[0, 1]`.
+    pub second_pass_gate_min_score: Option<f64>,
+    /// Under `strategy = second_pass`: the `extract.presence_min_fragments` of the second-pass
+    /// extraction only (also capping `presence_min_matched` and `presence_min_coelution` at
+    /// that value so those earlier extract checks do not override it). Unset (the default), the
+    /// second pass keeps `extract.presence_min_fragments`. Must be >= 1. Left out of the
+    /// canonical configuration when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_pass_presence_min_fragments: Option<usize>,
+    /// Under `strategy = second_pass`: reuse each run's first-pass mass calibration (fragment
+    /// offset and learned tolerance) in the second pass instead of re-learning a wider tolerance
+    /// from the smaller second-pass seed. Default `true`.
+    pub second_pass_reuse_mass_cal: bool,
 }
 impl Default for MbrConfig {
     fn default() -> Self {
@@ -4470,6 +4485,9 @@ impl Default for MbrConfig {
             second_pass_prefilter_keep_decoys: None,
             second_pass_gate_support_min: None,
             first_pass_flag: false,
+            second_pass_gate_min_score: Some(0.0),
+            second_pass_presence_min_fragments: None,
+            second_pass_reuse_mass_cal: true,
         }
     }
 }
@@ -6771,6 +6789,20 @@ impl Config {
                     .into(),
             ));
         }
+        if let Some(v) = self.mbr.second_pass_gate_min_score {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(Invalid(
+                    "mbr.second_pass_gate_min_score must be finite and in [0, 1] (0 disables \
+                     the acceptance gate in the second pass)."
+                        .into(),
+                ));
+            }
+        }
+        if self.mbr.second_pass_presence_min_fragments == Some(0) {
+            return Err(Invalid(
+                "mbr.second_pass_presence_min_fragments must be >= 1".into(),
+            ));
+        }
         if self.rescore.num_iter == 0 {
             return Err(Invalid(
                 "rescore.num_iter must be >= 1 for iterative model training.".into(),
@@ -6860,6 +6892,33 @@ impl Config {
                 strategy = ?self.mbr.strategy,
                 "mbr.first_pass_flag is set but mbr.strategy is not second_pass: every reported \
                  value is a first-pass value, and no flag is written"
+            );
+        }
+        if self.mbr.strategy != MbrStrategy::SecondPass
+            && self.mbr.second_pass_gate_min_score != d.second_pass_gate_min_score
+        {
+            tracing::warn!(
+                strategy = ?self.mbr.strategy,
+                "mbr.second_pass_gate_min_score is set but mbr.strategy is not second_pass: \
+                 there is no second-pass extraction, and the setting has no effect"
+            );
+        }
+        if self.mbr.strategy != MbrStrategy::SecondPass
+            && self.mbr.second_pass_presence_min_fragments.is_some()
+        {
+            tracing::warn!(
+                strategy = ?self.mbr.strategy,
+                "mbr.second_pass_presence_min_fragments is set but mbr.strategy is not \
+                 second_pass: there is no second-pass extraction, and the setting has no effect"
+            );
+        }
+        if self.mbr.strategy != MbrStrategy::SecondPass
+            && self.mbr.second_pass_reuse_mass_cal != d.second_pass_reuse_mass_cal
+        {
+            tracing::warn!(
+                strategy = ?self.mbr.strategy,
+                "mbr.second_pass_reuse_mass_cal is set but mbr.strategy is not second_pass: \
+                 there is no second-pass extraction, and the setting has no effect"
             );
         }
         // The second pass's library is cut at `q_anchor`, and that cut is also the report's:
@@ -7888,11 +7947,22 @@ impl Config {
     /// `mbr.second_pass_gate_support_min` as its support gate when that is set, and unset
     /// no support gate when a run of the experiment carries 1/K0 (`has_im`; the diaPASEF
     /// default). Without 1/K0 and unset, the second pass keeps `extract.gate_support_min`.
+    /// Also applies `mbr.second_pass_gate_min_score` and
+    /// `mbr.second_pass_presence_min_fragments` (capping `presence_min_matched` and
+    /// `presence_min_coelution` at it) when set.
     pub fn apply_second_pass_extract(&mut self, has_im: bool) {
         match self.mbr.second_pass_gate_support_min {
             Some(v) => self.extract.gate_support_min = Some(v),
             None if has_im => self.extract.gate_support_min = Some(0.0),
             None => {}
+        }
+        if let Some(v) = self.mbr.second_pass_gate_min_score {
+            self.extract.gate_min_score = v;
+        }
+        if let Some(v) = self.mbr.second_pass_presence_min_fragments {
+            self.extract.presence_min_fragments = v;
+            self.extract.presence_min_matched = self.extract.presence_min_matched.min(v);
+            self.extract.presence_min_coelution = self.extract.presence_min_coelution.min(v);
         }
     }
 

@@ -94,6 +94,38 @@ fn the_prefilter_default_gains_the_q1c_columns_only_when_present() {
 }
 
 #[test]
+fn the_prefilter_default_gains_the_im_columns_only_when_present() {
+    let base: Vec<String> = DEFAULT_PREFILTER_FEATURES
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let cfg = RescoreConfig::default();
+
+    let mut only_signed = base.clone();
+    only_signed.push("im_error".to_string());
+    assert_eq!(prefilter_columns(&cfg, &only_signed), base);
+
+    let all_im: Vec<String> = base
+        .iter()
+        .cloned()
+        .chain(
+            super::super::features::im::NAMES
+                .iter()
+                .map(|s| s.to_string()),
+        )
+        .collect();
+    let got = prefilter_columns(&cfg, &all_im);
+    assert_eq!(&got[..base.len()], &base[..]);
+    assert_eq!(&got[base.len()..], super::super::features::im::PREFILTER);
+
+    let explicit = RescoreConfig {
+        prefilter_features: Some(vec!["a".to_string()]),
+        ..Default::default()
+    };
+    assert_eq!(prefilter_columns(&explicit, &all_im), vec!["a".to_string()]);
+}
+
+#[test]
 fn compact_preset_is_114_unique_names_and_intersects_the_schema() {
     let names = preset_names(FeaturePreset::Compact).unwrap();
     assert_eq!(names.len(), 114);

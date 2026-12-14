@@ -504,6 +504,23 @@ fn a_source_index_with_no_output_table_is_an_error_not_a_silent_drop() {
 }
 
 #[test]
+fn first_pass_mass_cal_requires_opt_in_and_existing_file() {
+    let dir = tmp("p1_mc");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = Config::default();
+    assert!(cfg.mbr.second_pass_reuse_mass_cal);
+    assert_eq!(first_pass_mass_cal(&cfg, &dir, false), None);
+
+    let mc = format!("{dir}/seed_psms.parquet.masscal.json");
+    std::fs::write(&mc, b"{}").unwrap();
+    assert_eq!(first_pass_mass_cal(&cfg, &dir, false), Some(mc));
+
+    cfg.mbr.second_pass_reuse_mass_cal = false;
+    assert_eq!(first_pass_mass_cal(&cfg, &dir, false), None);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn a_run_that_identified_nothing_yields_an_empty_table_not_an_error() {
     // Legitimate and must stay legitimate: run 1 contributed no PSMs. The
     // downstream quant reads an empty table; it must not read run 0's rows.

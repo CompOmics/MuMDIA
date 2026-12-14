@@ -3240,6 +3240,94 @@ fn the_chain_without_retrace_is_byte_identical_and_refuses_retrace_on_3d_input()
     assert_eq!(bytes(&d3), want, "the bootstrap pass retraced");
 }
 
+#[test]
+fn second_pass_extract_relaxation_and_mass_cal_override_propagate_to_report() {
+    let (prec, frag) = craft_library();
+    let ms2 = craft_ms2_with_decoy(true);
+    let ms1 = craft_ms1();
+    let mut cfg = Config::default();
+    cfg.mbr.second_pass_gate_min_score = Some(0.0);
+    cfg.mbr.second_pass_presence_min_fragments = Some(2);
+    cfg.mbr.second_pass_reuse_mass_cal = true;
+    cfg.apply_second_pass_extract(false);
+
+    let seed = tmp("p2_relax_seed.parquet");
+    stages::search_seed::run(stages::search_seed::SearchSeedParams {
+        observed_im_q: None,
+        anchor_ladder: None,
+        precursor_span: None,
+        fragment_offset: None,
+        ms2_scans: None,
+        emit_calibrants: false,
+        library: None,
+        ms2: &ms2,
+        library_precursors: &prec,
+        library_fragments: &frag,
+        out: &seed,
+        cfg: &cfg.search_seed,
+        bucket_size: cfg.extract.bucket_size,
+    })
+    .unwrap();
+
+    let custom_mc = tmp("first_pass.masscal.json");
+    let mc = mumdia::masscal::MassCal {
+        frag_ppm_offset: -1.5,
+        frag_tol_ppm: 7.5,
+        n_dev: 50,
+        cal_passes: 2,
+        ppm_residual_median: 0.0,
+        ppm_residual_mad: 1.0,
+        mz_cal_grid_mz: Vec::new(),
+        mz_cal_grid_ppm: Vec::new(),
+    };
+    mumdia_io::json::write_json(&custom_mc, &mc.to_json()).unwrap();
+
+    let co = stages::convert::ConvertOutputs {
+        ms1,
+        ms2,
+        isolation_windows: String::new(),
+        ms2_to_ms1: String::new(),
+        hashes: stages::convert::ConvertHashes {
+            ms1: String::new(),
+            ms2: String::new(),
+            isolation_windows: String::new(),
+            ms2_to_ms1: String::new(),
+        },
+        schemas: stages::convert::ConvertSchemas::for_source(false),
+    };
+    let dir = tmp("p2_relax_chain");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = stages::chain::extract_to_compete(stages::chain::ChainParams {
+        cfg: &cfg,
+        config_hash: "test",
+        lib_p: &prec,
+        lib_f: &frag,
+        converted: &co,
+        seed: &seed,
+        out_dir: &dir,
+        lent_ms2: None,
+        library: None,
+        manifest: None,
+        retrace: false,
+        extras: stages::chain::PassExtras {
+            mass_cal: Some(&custom_mc),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    assert_eq!(out.mass_cal, custom_mc);
+
+    let report: serde_json::Value =
+        mumdia_io::json::read_json(&format!("{}/report.json", out.psms_extracted)).unwrap_or_else(
+            |_| mumdia_io::json::read_json(&format!("{}.report.json", out.psms_extracted)).unwrap(),
+        );
+    let params = &report["params"];
+    assert_eq!(params["gate_min_score"], 0.0);
+    assert_eq!(params["presence_min_fragments"], 2);
+    assert_eq!(params["effective_frag_tol_ppm"], 7.5);
+    assert_eq!(params["frag_ppm_offset"], -1.5);
+}
+
 /// Under a trace pad (`extract::TracePad`, the second pass's quantification coverage, here
 /// on 3D spectra) extract records each candidate's traces beyond its RT window, and nothing else
 /// moves: `psms_extracted` (apex, gate, evidence) is the same file, and the features read

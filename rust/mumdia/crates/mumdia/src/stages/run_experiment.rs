@@ -318,6 +318,25 @@ fn second_pass_trace_pad(cfg: &Config, run: &str) -> Option<extract::TracePad> {
 /// (`sched::one_at_a_time_for_sidecars`): the second pass starts none, so it then runs its
 /// first run alone, bounds the rest by its peak (`sched::run_first_alone`), and leaves that
 /// plan in `plan` for quant.
+/// First-pass fragment mass calibration path for a run when `mbr.second_pass_reuse_mass_cal`
+/// is on and the file exists; `None` otherwise.
+fn first_pass_mass_cal(cfg: &Config, run_dir: &str, has_im: bool) -> Option<String> {
+    if !cfg.mbr.second_pass_reuse_mass_cal {
+        return None;
+    }
+    let first_seed = format!("{run_dir}/seed_psms.parquet");
+    let mc = crate::stages::rt_bootstrap::recalibration(
+        cfg,
+        run_dir,
+        &first_seed,
+        has_im,
+        crate::stages::rt_bootstrap::recal::bootstrapped_here(run_dir),
+    )
+    .and_then(|r| r.mass_cal)
+    .unwrap_or_else(|| crate::masscal::json_path(&first_seed));
+    std::path::Path::new(&mc).exists().then_some(mc)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_second_pass(
     cfg: &Config,
@@ -417,6 +436,15 @@ fn search_second_pass(
             );
         }
         extras.trace_pad = second_pass_trace_pad(cfg, &names[i]);
+        let first_mass_cal = cfg
+            .mbr
+            .second_pass_reuse_mass_cal
+            .then(|| {
+                let has_im_i = crate::instrument::spectra_has_im(&co.ms2);
+                first_pass_mass_cal(cfg, &run_dirs[i], has_im_i)
+            })
+            .flatten();
+        extras.mass_cal = first_mass_cal.as_deref();
         finish_run(
             cfg2,
             ch,

@@ -345,11 +345,14 @@ fn second_pass_gate_support_overrides_only_the_second_pass_and_is_absent_when_un
     let c = Config::default();
     assert_eq!(c.mbr.second_pass_gate_support_min, None);
     assert!(!c.canonical_json().contains("second_pass_gate_support"));
-    // Without 1/K0, unset leaves the second pass's extract as it was (3D byte identity).
-    let mut c2 = c.clone();
+    // Without 1/K0, unset leaves the second pass's support gate (and, with
+    // second_pass_gate_min_score unset, extract as a whole) as it was.
+    let mut base3d = c.clone();
+    base3d.mbr.second_pass_gate_min_score = None;
+    let mut c2 = base3d.clone();
     c2.apply_second_pass_extract(false);
     assert_eq!(c2.extract.gate_support_min, None);
-    assert_eq!(c2.canonical_json(), c.canonical_json());
+    assert_eq!(c2.canonical_json(), base3d.canonical_json());
     let mut explicit = Config::default();
     explicit.extract.gate_support_min = Some(0.9);
     explicit.apply_second_pass_extract(false);
@@ -400,6 +403,59 @@ fn first_pass_flag_is_absent_from_the_canonical_configuration_when_off() {
     assert!(on.canonical_json().contains(r#""first_pass_flag":true"#));
     let parsed: MbrConfig = serde_json::from_str(r#"{"first_pass_flag": true}"#).unwrap();
     assert!(parsed.first_pass_flag);
+}
+
+#[test]
+fn second_pass_extract_relaxation_and_mass_cal_reuse_default_out_and_validate() {
+    let c = Config::default();
+    assert_eq!(c.mbr.second_pass_gate_min_score, Some(0.0));
+    assert_eq!(c.mbr.second_pass_presence_min_fragments, None);
+    assert!(c.mbr.second_pass_reuse_mass_cal);
+    let canon = c.canonical_json();
+    assert!(canon.contains(r#""second_pass_gate_min_score":0.0"#));
+    assert!(!canon.contains("second_pass_presence_min_fragments"));
+    assert!(canon.contains(r#""second_pass_reuse_mass_cal":true"#));
+
+    let opt_out = Config::from_json(
+        r#"{"mbr":{"second_pass_gate_min_score":null,"second_pass_reuse_mass_cal":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(opt_out.mbr.second_pass_gate_min_score, None);
+    assert!(!opt_out.mbr.second_pass_reuse_mass_cal);
+
+    let mut relax = c.clone();
+    relax.mbr.second_pass_gate_min_score = Some(0.0);
+    relax.mbr.second_pass_presence_min_fragments = Some(2);
+    relax.mbr.second_pass_reuse_mass_cal = true;
+    assert!(relax.validate().is_ok());
+    let rc = relax.canonical_json();
+    assert!(rc.contains(r#""second_pass_gate_min_score":0.0"#));
+    assert!(rc.contains(r#""second_pass_presence_min_fragments":2"#));
+    assert!(rc.contains(r#""second_pass_reuse_mass_cal":true"#));
+
+    let mut p2 = relax.clone();
+    p2.apply_second_pass_extract(false);
+    assert_eq!(p2.extract.gate_min_score, 0.0);
+    assert_eq!(p2.extract.presence_min_fragments, 2);
+    assert_eq!(p2.extract.presence_min_matched, 2);
+    assert_eq!(p2.extract.presence_min_coelution, 2);
+    assert_eq!(relax.extract.gate_min_score, 0.6);
+    assert_eq!(relax.extract.presence_min_fragments, 3);
+
+    // Lowering presence_min_fragments keeps an already lower presence_min_coelution (e.g. 1).
+    let mut keep_one = relax.clone();
+    keep_one.extract.presence_min_coelution = 1;
+    keep_one.apply_second_pass_extract(true);
+    assert_eq!(keep_one.extract.presence_min_coelution, 1);
+
+    for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+        let mut b = Config::default();
+        b.mbr.second_pass_gate_min_score = Some(bad);
+        assert!(b.validate().is_err(), "{bad} accepted");
+    }
+    let mut zero_frags = Config::default();
+    zero_frags.mbr.second_pass_presence_min_fragments = Some(0);
+    assert!(zero_frags.validate().is_err());
 }
 
 /// The seed's tolerance retry is on at its defaults (50 confident targets, 2x), which the
