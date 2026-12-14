@@ -274,9 +274,38 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-14
+
+A finished search now keeps less by default: the results, the evidence tables and the fragment
+spectrum at the apex of each scored identification, which is what a viewer shows of an
+identification. `--retain all` keeps every file, as before. A SCIEX ZT Scan DIA run whose
+method sweeps in coarse steps is now recognised and searched as a ZT Scan run. A script, and a
+screen of the desktop application, merge an empirical spectral library into a predicted one.
+Every other search gives the same identifications, q-values and quantities as in 0.18.1; what
+differs in its output directory is which files remain when it ends.
+
 ### Added
 
-- A fourth retention tier, `evidence` (`output.retain`, `--retain` on `run` and
+- **`scripts/merge_libraries.py`: an empirical spectral library merged into a predicted one
+  (#446).** For every target precursor both libraries hold, the script replaces the predicted
+  fragment intensities with the empirical library's b and y fragments (charge 1 and 2,
+  normalised to their maximum). It keeps the predicted retention times, the predicted 1/K0
+  where the predicted library has it, and the predicted library's paired decoys, and writes a
+  `library_tier` column (0 for a precursor with empirical fragments, 1 for a predicted one).
+  The empirical library is one report table (`--empirical-diann`, parquet or TSV) or a pair of
+  MuMDIA library tables; the predicted library is any MuMDIA library, imported or built from a
+  FASTA. Options filter the empirical entries by a report's q-value, by fragment count and
+  fragment m/z and by the cosine to the prediction, keep or drop the precursors only the
+  empirical library has, and map the proteins to a FASTA. The desktop application offers the
+  merge on the Search screen ("Spectral library + predicted library"). Targets with measured
+  spectra then compete against decoys with predicted spectra, so the reported FDR of a search
+  on such a library can be optimistic: on one entrapment set a merged library gave 5.2% more
+  precursors at a reported 1% at a measured FDP of 1.43%, and 0.8% fewer real precursors at a
+  measured 1% (docs/13_sidecars.md). The script, the start of a search on such a library
+  (`run`, `run-experiment`) and the desktop screen warn of it. A script of this name was
+  removed in 0.15.0; this one keeps the predicted retention times and states the FDR caveat.
+
+- A fourth retention tier, `evidence` (#444; `output.retain`, `--retain` on `run` and
   `run-experiment`, `scripts/prune_outputs.py --tier`): `viewer` with the converted peak tables
   reduced. `<run>/spectra/spectra_ms1.parquet` is removed, and `spectra_ms2.parquet` is thinned
   in place: every scan row and scalar column stays, and the peak lists stay only for the scans
@@ -303,7 +332,8 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
-- **`output.retain` defaults to `evidence`** for `run` and `run-experiment`; it was `all`.
+- **`output.retain` defaults to `evidence`** for `run` and `run-experiment`; it was `all`
+  (#444, #448).
   `--retain all`, or `"output": {"retain": "all"}`, restores the previous behaviour: the
   same files and the same manifest, byte for byte.
   - *What a finished directory no longer holds by default.* `spectra_ms1.parquet` and the
@@ -355,7 +385,18 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Fixed
 
-- A SCIEX ZT Scan DIA run whose sweep steps 1.5 m/z or more was not recognised as one. A
+- **Lockfiles: `serde`, `serde_core` and `serde_derive` 1.0.229 -> 1.0.230** in
+  `rust/mumdia/Cargo.lock` and `desktop/Cargo.lock`. 1.0.229 was yanked from the registry, and
+  `ci/cargo_audit.sh` denies a yanked crate. Both licence lists and `sbom.cdx.json` are
+  regenerated.
+
+- The environment of the AlphaPeptDeep sidecar (`env/mumdia-peptdeep.yml`) asks for pyarrow
+  23.0.1 or newer and below 26; it asked for a version below 20. The version it resolved to
+  before aborted now and then when Python ended on Linux, and the new floor is a release
+  without a published vulnerability of the older ones. An environment made from the earlier
+  file keeps working. (#447)
+
+- A SCIEX ZT Scan DIA run whose sweep steps 1.5 m/z or more was not recognised as one (#443). A
   method with a 9.8 m/z window sweeps 340 positions 1.964 m/z apart, and its file states each
   position as a window of one step, which by its layout is a method of 300 abutting windows of
   2 m/z: the step limit that kept such methods out kept this run out as well, so it was

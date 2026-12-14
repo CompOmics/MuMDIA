@@ -1,6 +1,6 @@
 # 22. Release plan
 
-> **Historical record (2026-08-27):** Pre-v0.1.0 release plan captured at `b39769e`. The engine has since shipped these milestones and is now at `v0.18.1`; see [`CHANGELOG.md`](../CHANGELOG.md) and [`docs/README.md`](README.md) for current architecture and defaults.
+> **Historical record (2026-08-27):** Pre-v0.1.0 release plan captured at `b39769e`. The engine has since shipped these milestones and is now at `v0.19.0`; see [`CHANGELOG.md`](../CHANGELOG.md) and [`docs/README.md`](README.md) for current architecture and defaults.
 
 Plan for the first public releases of MuMDIA. Written 2026-08-27 from an inventory
 of the tree at `b39769e` plus the uncommitted quant/MBR patch. Every gap below
