@@ -2233,6 +2233,108 @@ fn window_mean_score(
     mean - rt_weight * rtw
 }
 
+/// Expected averagine `+1 / mono` MS1 isotope ratio band `(lo, hi)` for a peptide of neutral
+/// mass derived from `(precursor_mz, charge)` (clamped for extreme light/heavy peptides).
+fn ms1_averagine_i1_band(precursor_mz: f64, charge: i32) -> (f64, f64) {
+    let z = charge.max(1) as f64;
+    let mass = (precursor_mz * z - z * mumdia_core::constants::PROTON).max(100.0);
+    let expected = 0.000555 * mass;
+    (
+        (0.35 * expected).clamp(0.05, 1.5),
+        (2.5 * expected).clamp(0.4, 3.0),
+    )
+}
+
+/// Whether the MS1 apex isotope envelope (`mono`, `+1`) supports rescuing a candidate under
+/// `extract.ms1_rescue`, using the mass-dependent averagine `+1 / mono` ratio band.
+fn ms1_has_support(mono: Option<f64>, i1: Option<f64>, precursor_mz: f64, charge: i32) -> bool {
+    let mono = mono.unwrap_or(0.0);
+    let i1 = i1.unwrap_or(0.0);
+    if !(mono > 0.0 && i1 > 0.0) {
+        return false;
+    }
+    let (lo, hi) = ms1_averagine_i1_band(precursor_mz, charge);
+    let r = i1 / mono;
+    (lo..=hi).contains(&r)
+}
+
+/// Re-evaluate the active `gate_min_score` criterion across up to `max_peaks` peaks of the
+/// distinct-fragment count profile when the initially selected apex failed `gate_min_score`.
+/// Returns `Some((group_idx, score))` for the passing alternate peak with the highest score.
+#[allow(clippy::too_many_arguments)]
+fn rescue_gate_min_score_peak(
+    groups: &ScanGroups,
+    grid: &[f64],
+    counts: &[usize],
+    pred_f64: &[f64],
+    apex_rt: f64,
+    rt_cal: f64,
+    rt_lo: f64,
+    rt_hi: f64,
+    gate_mode: GateMode,
+    gate_min_score: f64,
+    gate_rt_weight: f64,
+    max_peaks: usize,
+) -> Option<(usize, f64)> {
+    if max_peaks <= 1 || groups.is_empty() {
+        return None;
+    }
+    let count_prof: Vec<f32> = counts.iter().map(|&n| n as f32).collect();
+    let mut best: Option<(usize, f64)> = None;
+    for pk in crate::peaks::enumerate_peaks(&count_prof, max_peaks, 1.0 / 3.0, 0.1) {
+        let (gi, rt) = (pk.apex_idx, groups.rt(pk.apex_idx));
+        if rt.to_bits() == apex_rt.to_bits() {
+            continue;
+        }
+        let sc: Option<f64> = match gate_mode {
+            GateMode::WindowMean => Some(window_mean_score(
+                &window_summed(groups, grid, rt, pred_f64.len()),
+                pred_f64,
+                rt,
+                rt_cal,
+                rt_lo,
+                rt_hi,
+                gate_rt_weight,
+            )),
+            GateMode::WindowEntropy => {
+                let s = window_summed(groups, grid, rt, pred_f64.len());
+                Some(if s.iter().all(|&v| v <= 0.0) {
+                    0.0
+                } else {
+                    crate::stages::features::entropy::spectral_entropy_similarity_sqrt(&s, pred_f64)
+                })
+            }
+            GateMode::ApexPearson => {
+                let obs: Vec<f64> = (0..pred_f64.len())
+                    .map(|k| groups.or_zero(gi, k as u16) as f64)
+                    .collect();
+                Some(crate::stats::pearson(&obs, pred_f64))
+            }
+            GateMode::SpectralEntropy => {
+                let obs: Vec<f64> = (0..pred_f64.len())
+                    .map(|k| groups.or_zero(gi, k as u16) as f64)
+                    .collect();
+                Some(
+                    crate::stages::features::entropy::spectral_entropy_similarity_sqrt(
+                        &obs, pred_f64,
+                    ),
+                )
+            }
+            GateMode::PeakSpectral | GateMode::Coelution | GateMode::Combined => None,
+        };
+        if let Some(sc) = sc {
+            let passes = matches!(
+                sc.partial_cmp(&gate_min_score),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            );
+            if passes && best.as_ref().is_none_or(|b| sc > b.1) {
+                best = Some((gi, sc));
+            }
+        }
+    }
+    best
+}
+
 // fragindex non-two-pass accumulation over isolation-window groups, in parallel.
 // Each scan belongs to exactly one window, so the groups are independent; the
 // per-candidate hit lists are merged by concatenating in (window-sorted) group
@@ -5970,6 +6072,8 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
     let skeleton_rows = std::sync::atomic::AtomicU64::new(0);
     // Candidates the support gate kept at another of their peaks (`extract.gate_support_peaks`).
     let support_moved = std::sync::atomic::AtomicU64::new(0);
+    // Candidates the spectral acceptance gate rescued at another count peak (`extract.gate_min_score_peaks`).
+    let gate_score_moved = std::sync::atomic::AtomicU64::new(0);
     let per_candidate = |cid: u32, hits: &mut [Hit]| -> Vec<CandOut> {
         // Under a trace pad the candidate's hits reach `trace_pad_s` beyond its window. Every
         // score below reads only the hits inside the window, which are exactly the hits the
@@ -6152,16 +6256,9 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             .1
         };
         let (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2) = ms1_at(apex_rt);
-        // Cheap MS1 support: mono present and the +1/mono ratio in a plausible
-        // averagine band. Used only as the rescue signal for the Pearson gate.
-        let ms1_support = {
-            let mono = o_ms1_mono.unwrap_or(0.0);
-            let i1 = o_ms1_i1.unwrap_or(0.0);
-            mono > 0.0 && i1 > 0.0 && {
-                let r = i1 / mono;
-                (0.1..=1.5).contains(&r)
-            }
-        };
+        // Cheap MS1 support: mono present and the +1/mono ratio in a mass-dependent
+        // averagine band. Used only as the rescue signal for the acceptance gate.
+        let ms1_support = ms1_has_support(o_ms1_mono, o_ms1_i1, c.precursor_mz, c.charge);
 
         // Optional tier-d Pearson gate (kept for configurability; matched fraction
         // above is the primary symmetric discriminator). With `ms1_rescue`, a
@@ -6209,11 +6306,11 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 )
             }
         };
-        let window_mean = || {
+        let window_mean_at = |rt: f64| {
             window_mean_score(
-                &window_summed(&groups, &grid, apex_rt, fints0.len()),
+                &window_summed(&groups, &grid, rt, fints0.len()),
                 &pred_f64,
-                apex_rt,
+                rt,
                 rt_cal[cid as usize],
                 rt_lo[cid as usize],
                 rt_hi[cid as usize],
@@ -6222,7 +6319,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         };
         // Computed at most once: the acceptance gate and the support gate both read it.
         let window_mean_once = std::cell::OnceCell::new();
-        let window_mean = || *window_mean_once.get_or_init(window_mean);
+        let window_mean = || *window_mean_once.get_or_init(|| window_mean_at(apex_rt));
         // `to_vec` only where the co-elution score is actually asked for (a non-default
         // gate mode, or the diagnostics), so the default chain never materialises it.
         let coel = || coelution_gate_score(&groups, &distinct.to_vec(), &sig, fints0);
@@ -6235,30 +6332,78 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
             )
         };
-        if p.cfg.gate_min_score > 0.0 {
-            // Acceptance gate. `gate_min_score` thresholds the ACTIVE gate_mode's
-            // spectral-agreement score (plan Section 9): the legacy single-apex-scan
-            // Pearson (one chimeric scan can dominate), the peak-integrated spectral
-            // Pearson, the apex spectral-entropy similarity, the temporal co-elution
-            // score, or Combined (both, more specific). Only the active score computes.
-            let rejected = match p.cfg.gate_mode {
-                GateMode::ApexPearson => below(apex_pearson(), p.cfg.gate_min_score),
-                GateMode::PeakSpectral => below(peak_spec(), p.cfg.gate_min_score),
-                GateMode::SpectralEntropy => below(apex_entropy(), p.cfg.gate_min_score),
-                GateMode::Coelution => below(coel(), p.cfg.gate_min_score),
-                GateMode::WindowEntropy => below(window_entropy(), p.cfg.gate_min_score),
-                GateMode::WindowMean => below(window_mean(), p.cfg.gate_min_score),
-                GateMode::Combined => {
-                    below(peak_spec(), p.cfg.gate_min_score)
-                        || below(coel(), p.cfg.gate_coelution_min)
+        let (apex_rt, apex_sum, apex_gi, (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2), gate_moved_wm) =
+            if p.cfg.gate_min_score > 0.0 {
+                // Acceptance gate. `gate_min_score` thresholds the ACTIVE gate_mode's
+                // spectral-agreement score (plan Section 9): the legacy single-apex-scan
+                // Pearson (one chimeric scan can dominate), the peak-integrated spectral
+                // Pearson, the apex spectral-entropy similarity, the temporal co-elution
+                // score, or Combined (both, more specific). Only the active score computes.
+                let rejected = match p.cfg.gate_mode {
+                    GateMode::ApexPearson => below(apex_pearson(), p.cfg.gate_min_score),
+                    GateMode::PeakSpectral => below(peak_spec(), p.cfg.gate_min_score),
+                    GateMode::SpectralEntropy => below(apex_entropy(), p.cfg.gate_min_score),
+                    GateMode::Coelution => below(coel(), p.cfg.gate_min_score),
+                    GateMode::WindowEntropy => below(window_entropy(), p.cfg.gate_min_score),
+                    GateMode::WindowMean => below(window_mean(), p.cfg.gate_min_score),
+                    GateMode::Combined => {
+                        below(peak_spec(), p.cfg.gate_min_score)
+                            || below(coel(), p.cfg.gate_coelution_min)
+                    }
+                };
+                // The rescue needs no fragment floor of its own: `presence_min_fragments`
+                // already held at the acceptance above.
+                if rejected && !(p.cfg.ms1_rescue && ms1_support) {
+                    if let Some((best_gi, best_sc)) = rescue_gate_min_score_peak(
+                        &groups,
+                        &grid,
+                        &counts,
+                        &pred_f64,
+                        apex_rt,
+                        rt_cal[cid as usize],
+                        rt_lo[cid as usize],
+                        rt_hi[cid as usize],
+                        p.cfg.gate_mode,
+                        p.cfg.gate_min_score,
+                        p.cfg.gate_rt_weight,
+                        p.cfg.gate_min_score_peaks,
+                    ) {
+                        gate_score_moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let new_rt = groups.rt(best_gi);
+                        let new_ms1 = ms1_at(new_rt);
+                        let wm = if p.cfg.gate_mode == GateMode::WindowMean {
+                            best_sc
+                        } else {
+                            window_mean_at(new_rt)
+                        };
+                        (
+                            new_rt,
+                            groups.sum(best_gi),
+                            Some(best_gi),
+                            new_ms1,
+                            Some(wm),
+                        )
+                    } else {
+                        return Vec::new();
+                    }
+                } else {
+                    (
+                        apex_rt,
+                        apex_sum,
+                        apex_gi,
+                        (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2),
+                        None,
+                    )
                 }
+            } else {
+                (
+                    apex_rt,
+                    apex_sum,
+                    apex_gi,
+                    (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2),
+                    None,
+                )
             };
-            // The rescue needs no fragment floor of its own: `presence_min_fragments`
-            // already held at the acceptance above.
-            if rejected && !(p.cfg.ms1_rescue && ms1_support) {
-                return Vec::new();
-            }
-        }
         // The 1/K0 evidence (psms_extracted v4) of a row with its apex at `rt`, the selected
         // apex and every promoted alternative alike. It depends only on the candidate, the
         // row's apex RT and the precursor m/z, so it is computed here, per accepted row,
@@ -6339,7 +6484,8 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         );
         let mut moved: Option<Moved> = None;
         if support_min > 0.0 {
-            let base = support_base(window_mean(), apex_sum, o_ms1_mono, o_ms1_i1, o_ms1_i2);
+            let wm0 = gate_moved_wm.unwrap_or_else(window_mean);
+            let base = support_base(wm0, apex_sum, o_ms1_mono, o_ms1_i1, o_ms1_i2);
             let support = if has_im {
                 support_im(base, &im0_of())
             } else {
@@ -7804,6 +7950,17 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                         }),
                     );
                 }
+            }
+        }
+        if p.cfg.gate_min_score > 0.0 && p.cfg.gate_min_score_peaks > 1 {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert(
+                    "gate_min_score_peaks".into(),
+                    json!({
+                        "k": p.cfg.gate_min_score_peaks,
+                        "moved": gate_score_moved.load(std::sync::atomic::Ordering::Relaxed),
+                    }),
+                );
             }
         }
         // A skeleton table says so in its own report, with the rows it left for retrace;

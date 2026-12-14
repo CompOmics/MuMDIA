@@ -152,3 +152,94 @@ fn the_window_mean_score() {
     // Nothing seen.
     assert_eq!(score(&[0.0; 3], 100.0, 100.0), 0.0);
 }
+
+#[test]
+fn ms1_averagine_band_scales_with_neutral_mass() {
+    // Light ~800 Da peptide (m/z 401, z=2): expected i1/mono ≈ 0.44 -> 0.45 ok, 1.4 rejected.
+    assert!(ms1_has_support(Some(1000.0), Some(450.0), 401.0, 2));
+    assert!(!ms1_has_support(Some(1000.0), Some(1400.0), 401.0, 2));
+
+    // Heavy ~3000 Da peptide (m/z 1001, z=3): expected i1/mono ≈ 1.66 -> 1.8 ok (old 1.5 ceiling rejected), 0.2 rejected.
+    assert!(ms1_has_support(Some(1000.0), Some(1800.0), 1001.0, 3));
+    assert!(!ms1_has_support(Some(1000.0), Some(200.0), 1001.0, 3));
+
+    // Missing or zero mono/i1 never rescues.
+    assert!(!ms1_has_support(None, Some(500.0), 500.0, 2));
+    assert!(!ms1_has_support(Some(0.0), Some(500.0), 500.0, 2));
+}
+
+#[test]
+fn gate_min_score_peaks_rescues_candidate_at_second_count_peak() {
+    // Peak 1 (RT 102s, count 4): chimeric spectrum completely orthogonal/mismatched vs pred [100, 100, 100, 0].
+    // Wait: make pred [100.0, 80.0, 60.0, 40.0]:
+    // Peak 1 (RT 101-103s): sees all 4 fragments (count 4 at 102s) with intensities [0.1, 0.1, 0.1, 1000.0] -> fails WindowMean 0.6.
+    // Zero-count valley at RT 104-105s.
+    // Peak 2 (RT 106-108s): sees 3 fragments [0, 1, 2] with exact predicted ratios [100.0, 80.0, 60.0] -> passes WindowMean 0.6.
+    let groups = ScanGroups::from_rows(&[
+        (101.0, &[(0, 0.1), (1, 0.1), (3, 500.0)]),
+        (102.0, &[(0, 0.1), (1, 0.1), (2, 0.1), (3, 1000.0)]),
+        (103.0, &[(0, 0.1), (1, 0.1), (3, 500.0)]),
+        (104.0, &[]),
+        (105.0, &[]),
+        (106.0, &[(0, 50.0), (1, 40.0)]),
+        (107.0, &[(0, 100.0), (1, 80.0), (2, 60.0)]),
+        (108.0, &[(0, 50.0), (1, 40.0)]),
+    ]);
+    let counts = [3usize, 4, 3, 0, 0, 2, 3, 2];
+    let grid: Vec<f64> = (101..=108).map(|t| t as f64).collect();
+    let pred = [100.0, 80.0, 60.0, 40.0];
+
+    let wm1 = window_mean_score(
+        &window_summed(&groups, &grid, 102.0, 4),
+        &pred,
+        102.0,
+        105.0,
+        90.0,
+        120.0,
+        0.2,
+    );
+    assert!(
+        wm1 < 0.6,
+        "chimeric peak 1 must fail gate_min_score=0.6: {wm1}"
+    );
+
+    assert_eq!(
+        rescue_gate_min_score_peak(
+            &groups,
+            &grid,
+            &counts,
+            &pred,
+            102.0,
+            105.0,
+            90.0,
+            120.0,
+            GateMode::WindowMean,
+            0.6,
+            0.2,
+            1,
+        ),
+        None
+    );
+
+    let rescued = rescue_gate_min_score_peak(
+        &groups,
+        &grid,
+        &counts,
+        &pred,
+        102.0,
+        105.0,
+        90.0,
+        120.0,
+        GateMode::WindowMean,
+        0.6,
+        0.2,
+        3,
+    );
+    let (gi, sc) = rescued.expect("K=3 must rescue clean peak 2");
+    assert!(
+        (groups.rt(gi) - 107.0).abs() < 1e-9,
+        "moved rt={}",
+        groups.rt(gi)
+    );
+    assert!(sc >= 0.6, "rescued score={sc}");
+}

@@ -2723,6 +2723,19 @@
       "source_struct": "ExtractConfig"
     },
     {
+      "path": "extract.gate_min_score_peaks",
+      "name": "gate_min_score_peaks",
+      "section": "extract",
+      "rust_type": "usize",
+      "kind": "integer",
+      "optional": false,
+      "default": 3,
+      "default_text": "3",
+      "help": "How many distinct-fragment count peaks to evaluate when the spectral acceptance gate (`gate_min_score`) fails at the selected apex (`1` disables rescue; `K > 1` checks up to K count-profile peaks and rescues at the highest-scoring passing peak). Must be in `1..=64`. Default `3`.",
+      "gates": [],
+      "source_struct": "ExtractConfig"
+    },
+    {
       "path": "extract.im_gate",
       "name": "im_gate",
       "section": "extract",
