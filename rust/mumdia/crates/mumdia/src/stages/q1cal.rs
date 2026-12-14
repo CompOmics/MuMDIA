@@ -67,7 +67,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::calibrate::{percentile, Loess, MAD_TO_SIGMA};
-use crate::stages::extract::{Q1_MAX_STEP, Q1_MIN_OVERLAP, Q1_MIN_WINDOWS};
+use crate::stages::extract::{Q1_MIN_OVERLAP, Q1_MIN_WINDOWS};
 use crate::stages::q1dec;
 use crate::stages::q1frag;
 #[cfg(test)]
@@ -222,15 +222,12 @@ fn read_sweep(ms2: &str) -> Result<Sweep> {
     };
     let widths: Vec<f64> = lo.iter().zip(&hi).map(|(a, b)| b - a).collect();
     let width = percentile(&widths, 0.5);
-    if d.len() < Q1_MIN_WINDOWS
-        || !(step_mz > 0.0 && step_mz < Q1_MAX_STEP)
-        || width < Q1_MIN_OVERLAP * step_mz
-    {
+    if d.len() < Q1_MIN_WINDOWS || step_mz <= 0.0 || width < Q1_MIN_OVERLAP * step_mz {
         anyhow::bail!(
             "rt_im_train.q1_calibrate calibrates a scanning quadrupole (SCIEX ZT Scan DIA read \
-             with convert.isolation_half_width): at least {Q1_MIN_WINDOWS} overlapping \
-             isolation windows whose targets step less than {Q1_MAX_STEP} m/z. {ms2} has {} \
-             distinct targets, a median step of {step_mz:.4} m/z and a median width of \
+             with convert.isolation_half_width): at least {Q1_MIN_WINDOWS} isolation windows \
+             at least {Q1_MIN_OVERLAP} times as wide as the step between their targets. {ms2} \
+             has {} distinct targets, a median step of {step_mz:.4} m/z and a median width of \
              {width:.4} m/z; unset it for these spectra",
             d.len()
         );
@@ -2152,5 +2149,48 @@ mod tests {
             belong as f64 > 0.85 * planted as f64,
             "{belong} of {planted} planted fragments belong"
         );
+    }
+
+    /// A sweep as coarse as a method of stepped windows (a 9.8 m/z ZT Scan method steps
+    /// 1.9638 m/z) is read when its windows overlap, and refused when they abut: the step is
+    /// not what tells the two apart.
+    #[test]
+    fn a_coarse_sweep_is_read_and_abutting_windows_are_refused() {
+        use mumdia_io::table::{write_table, Col};
+        let dir = std::env::temp_dir().join(format!("mumdia_q1cal_coarse_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (step, n) = (1.9638, 60usize);
+        let write = |name: &str, hw: f64| -> String {
+            let p = dir.join(name).to_string_lossy().to_string();
+            let wt: Vec<f64> = (0..2 * n).map(|i| 400.0 + step * (i % n) as f64).collect();
+            write_table(
+                &p,
+                vec![
+                    Col::U32("scan_index".into(), (0..2 * n as u32).collect()),
+                    Col::F64("window_lower".into(), wt.iter().map(|t| t - hw).collect()),
+                    Col::F64("window_upper".into(), wt.iter().map(|t| t + hw).collect()),
+                    Col::F64("window_target".into(), wt),
+                ],
+            )
+            .unwrap();
+            p
+        };
+        let sweep = read_sweep(&write("sliding.parquet", 4.9)).unwrap();
+        assert!(
+            (sweep.step_mz - step).abs() < 1e-6,
+            "step {}",
+            sweep.step_mz
+        );
+        assert!(
+            (sweep.half_width - 4.9).abs() < 1e-6,
+            "h {}",
+            sweep.half_width
+        );
+        assert_eq!(sweep.cycle_start, vec![0, n, 2 * n]);
+        let e = read_sweep(&write("stepped.parquet", 0.5 * step))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("times as wide as the step"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2242,12 +2242,12 @@ fn window_groups(lib: &Library, scans: &[Ms2Scan]) -> Vec<WinGroup> {
 }
 
 /// Fewest distinct isolation windows a scanning-quadrupole layout has (a ZT Scan DIA method
-/// writes 663), the widest median step between consecutive window targets, in m/z (0.76
-/// there; the narrowest fixed-window methods step 2), and how much wider than the step a
-/// window must be (3.8 against 0.76 there): the windows of a sweep overlap. The thresholds
-/// of `convert`'s scanning-quadrupole diagnosis.
+/// writes 340 to 712), and how much wider than the step between consecutive window targets
+/// a window must be (3.8 m/z against 0.76, 9.8 against 1.96): the windows of a sweep read
+/// with a half-width overlap. The step itself is not limited here: a 9.8 m/z method steps
+/// 1.96 m/z, as coarse as a method of stepped windows, and what a file is was decided on its
+/// spectra before `convert` (`convert`'s isolation census, `mumdia::ztscan`).
 pub(crate) const Q1_MIN_WINDOWS: usize = 50;
-pub(crate) const Q1_MAX_STEP: f64 = 1.5;
 pub(crate) const Q1_MIN_OVERLAP: f64 = 1.5;
 /// Fewest fragments that belong at the chosen peak for `retrace.q1_repick` to move the apex:
 /// a candidate with fewer has no 2D apex of its own to move to.
