@@ -24,6 +24,9 @@ use crate::protein_annotations::{tsv_safe, ProteinAnnotations};
 use crate::quant_lfq::base_sequence;
 use crate::stages::localise::hypotheses;
 
+mod precursor_long;
+pub use precursor_long::{write_long_precursors, LongRunInputs};
+
 pub struct ReportParams<'a> {
     pub scored: &'a str,
     pub peptide_quant: Option<&'a str>,

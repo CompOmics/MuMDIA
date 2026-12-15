@@ -2574,3 +2574,83 @@ fn protein_annotations_fill_the_three_columns_and_change_nothing_else() {
     check(&dirs[0], &dirs[1]);
     same(&dirs[1], &dirs[2]);
 }
+
+#[test]
+fn long_report_keeps_pooled_quantities_and_their_own_run_scores() {
+    let scored = tmp("long_scored.parquet");
+    write_table(
+        &scored,
+        vec![
+            Col::U32("candidate_id".into(), vec![7, 7, 9, 10, 11]),
+            Col::U32("source".into(), vec![0, 1, 1, 1, 1]),
+            Col::Str(
+                "label".into(),
+                ["target", "target", "target", "decoy", "target"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            Col::Str(
+                "peptidoform".into(),
+                ["AAA", "AAA", "BBB", "CCC", "DDD"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            Col::I32("charge".into(), vec![2; 5]),
+            Col::Str("protein".into(), vec!["P".into(); 5]),
+            Col::F64("score".into(), vec![12., 8., 3., 55., 9.]),
+            Col::F64("run_psm_q".into(), vec![0.001, 0.012, 0.003, 0., 0.005]),
+            Col::F64("precursor_q".into(), vec![0.002, 1., 0.02, 0., 0.009]),
+        ],
+    )
+    .unwrap();
+    let quants = [tmp("long_a.parquet"), tmp("long_b.parquet")];
+    for (i, path) in quants.iter().enumerate() {
+        write_table(
+            path,
+            vec![
+                Col::U32("candidate_id".into(), vec![7]),
+                Col::Str("peptidoform".into(), vec!["AAA".into()]),
+                Col::I32("charge".into(), vec![2]),
+                Col::OptF64("quantity".into(), vec![Some(123.5 + i as f64)]),
+                Col::I32("n_fragments_used".into(), vec![3]),
+                Col::Str("quant_status".into(), vec!["quantified".into()]),
+            ],
+        )
+        .unwrap();
+    }
+    let p = ExperimentReportParams {
+        scored: &scored,
+        run_names: &["a".into(), "b".into()],
+        peptide_quants: &quants,
+        protein_lfq: None,
+        precursor_lfq: None,
+        peptide_quants_normalised: &[],
+        out_peptides: "",
+        out_proteins: "",
+        out_precursors: None,
+        q_threshold: 0.01,
+        protein_annotations: None,
+    };
+    let out = tmp("precursor.parquet");
+    assert_eq!(
+        write_long_precursors(
+            &p,
+            &[LongRunInputs::default(), LongRunInputs::default()],
+            false,
+            Some(&out),
+            None
+        )
+        .unwrap(),
+        3
+    );
+    let table = TableFile::open(&out).unwrap();
+    assert_eq!(table.str("run").unwrap(), ["a", "b", "b"]);
+    assert_eq!(table.f64("global_q_value").unwrap(), [0.002, 0.002, 0.009]);
+    assert_eq!(table.f64("run_q_value").unwrap(), [0.001, 0.012, 0.005]);
+    assert_eq!(table.f64("run_score").unwrap(), [12., 8., 9.]);
+    assert_eq!(
+        table.opt_f64("quantity").unwrap(),
+        [Some(123.5), Some(124.5), None]
+    );
+    assert_eq!(table.str("quant_status").unwrap()[2], "no_quant_row");
+}
