@@ -428,11 +428,77 @@ fn q1s_feature_names(cfg: &FeaturesConfig) -> Vec<&'static str> {
 /// `Config::resolve_im_features`, so `has_im` then changes nothing).
 pub fn active_features_of(cfg: &mumdia_core::config::Config, has_im: bool) -> Vec<String> {
     let im = cfg.features.im_features.on(has_im);
-    active_features_fam(
+    let mut v = active_features_fam(
         cfg.features.set,
         ImFamily::from(im),
         Q1Families::of(&cfg.features),
-    )
+    );
+    append_ms1_mass_err_features(&mut v, &cfg.features);
+    v
+}
+
+/// Insert [`mass_accuracy::MS1_MASS_ERR_FEATURES`] under `extended` when
+/// `features.ms1_mass_error` is on, before any trailing Q1 family so `Q1*` columns remain
+/// strictly last and `active_features_of` and `run_chunked` stay in lockstep.
+fn append_ms1_mass_err_features(cols: &mut Vec<String>, cfg: &FeaturesConfig) {
+    if matches!(cfg.set, FeatureSet::Extended) && cfg.ms1_mass_error {
+        let pos = cols
+            .iter()
+            .position(|c| {
+                c.starts_with("q1f_")
+                    || c.starts_with("q1p_")
+                    || c.starts_with("q1m")
+                    || c.starts_with("q1d_")
+                    || c.starts_with("q1c_")
+            })
+            .unwrap_or(cols.len());
+        cols.splice(
+            pos..pos,
+            mass_accuracy::MS1_MASS_ERR_FEATURES
+                .iter()
+                .map(|s| s.to_string()),
+        );
+    }
+}
+
+/// Read `params.effective_frag_tol_ppm` (fallback `20.0`) and `params.prec_tol_ppm` (fallback
+/// `PREC_TOL_PPM`) from `<psms>.report.json`.
+fn read_extract_mass_tols(psms_path: &str, dynamic_mass_tol: bool) -> (f64, f64) {
+    let report = format!("{psms_path}.report.json");
+    let parsed: Option<serde_json::Value> = std::path::Path::new(&report)
+        .exists()
+        .then(|| mumdia_io::json::read_json(&report).ok())
+        .flatten();
+    let param = |key: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get("params")?.get(key)?.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let eff_frag = if dynamic_mass_tol {
+        match param("effective_frag_tol_ppm") {
+            Some(v) => {
+                info!(
+                    effective_frag_tol_ppm = v,
+                    report = %report,
+                    "features: features.dynamic_mass_tol reading learned fragment tolerance"
+                );
+                v
+            }
+            None => {
+                warn!(
+                    report = %report,
+                    "features: features.dynamic_mass_tol is on, but {report} has no positive \
+                     effective_frag_tol_ppm; falling back to 20.0 ppm"
+                );
+                20.0
+            }
+        }
+    } else {
+        20.0
+    };
+    let prec = param("prec_tol_ppm").unwrap_or(mumdia_core::config::PREC_TOL_PPM);
+    (eff_frag, prec)
 }
 
 /// Whether the ion-mobility family is on for the features stage reading `chromatograms`:
@@ -925,6 +991,9 @@ pub struct Evidence {
     /// Per-fragment per-point 1/K0 over `axis` (0.0 where a point has none), fragment
     /// order; empty when the chromatograms carry no 1/K0 or it was not read.
     pub im_traces: Vec<Vec<f64>>,
+    /// Learned or fallback fragment mass tolerance (ppm) read by `mass_accuracy` when
+    /// `features.dynamic_mass_tol` is on (default `20.0`).
+    pub frag_tol_ppm: f64,
 }
 
 /// Parse a fragment name like `b3`, `y7`, `b3^2` into (is_b, ordinal, charge).
@@ -1371,6 +1440,7 @@ fn evidence_from(
         ms1_apex_im: None,
         im_pred_cal: None,
         im_traces,
+        frag_tol_ppm: 20.0,
     }
 }
 
@@ -2212,6 +2282,9 @@ col_ix!(
     n_charge_states,
     charge_multi_flag,
     cross_charge_intensity_log,
+    precursor_mass_error_ppm_abs,
+    precursor_mass_error_ppm_signed,
+    ms1_mass_evidence_gauss,
 );
 
 /// Percolator-style PIN written row by row as the chunks are computed. Nothing in the
@@ -3042,6 +3115,26 @@ fn run_chunked(
     let ms1_i2 = ps
         .opt_f64("ms1_iso2")
         .unwrap_or_else(|_| vec![None; ps.nrows]);
+    let (eff_frag_tol, prec_tol_ppm) = if p.cfg.dynamic_mass_tol || p.cfg.ms1_mass_error {
+        read_extract_mass_tols(p.psms, p.cfg.dynamic_mass_tol)
+    } else {
+        (20.0, mumdia_core::config::PREC_TOL_PPM)
+    };
+    let ms1_mono_ppm: Vec<Option<f64>> = if p.cfg.ms1_mass_error {
+        if !ps.has_column("ms1_mono_ppm") {
+            warn!(
+                psms = %p.psms,
+                "features: features.ms1_mass_error is on, but {} has no ms1_mono_ppm column; \
+                 emitted neutral 0.0 MS1 mass-error features",
+                p.psms
+            );
+            vec![None; ps.nrows]
+        } else {
+            ps.opt_f64("ms1_mono_ppm")?
+        }
+    } else {
+        Vec::new()
+    };
     // The ion-mobility family, resolved once (`im_family_on`), and its inputs from
     // psms_extracted v4, read only when it is on. A missing column reads as all null, which
     // the family turns into zeros.
@@ -3119,7 +3212,8 @@ fn run_chunked(
     };
 
     let gradient = apex_rt.iter().cloned().fold(0.0f64, f64::max).max(1.0);
-    let cols_active = active_features_fam(p.cfg.set, im_fam, Q1Families::of(p.cfg));
+    let mut cols_active = active_features_fam(p.cfg.set, im_fam, Q1Families::of(p.cfg));
+    append_ms1_mass_err_features(&mut cols_active, p.cfg);
     // The `q1p_*` / `q1m*` columns (psms_extracted v8) and their feature columns, resolved by
     // name; empty with both keys off.
     let q1s_ix: Vec<Option<usize>> = q1s_names
@@ -3454,6 +3548,7 @@ fn run_chunked(
                     ev.ms1_iso2 = ms1_i2[i];
                     ev.ms1_isom1 = ms1_m1[i];
                     ev.ms1_precursor_features = p.cfg.ms1_precursor_features;
+                    ev.frag_tol_ppm = eff_frag_tol;
                     ev.deconv_explained = deconv_expl[i] as f64;
                     ev.deconv_active = deconv_act[i] as f64;
                     ev.deconv_share = deconv_shr[i] as f64;
@@ -3616,6 +3711,13 @@ fn run_chunked(
                         put(ix.n_charge_states, f_n_charge[i]);
                         put(ix.charge_multi_flag, f_charge_multi[i]);
                         put(ix.cross_charge_intensity_log, f_cross_charge_int[i]);
+                        if let Some(ppm) = ms1_mono_ppm.get(i).copied() {
+                            let [abs_ppm, signed_ppm, ms1_gauss] =
+                                mass_accuracy::ms1_mass_err_values(ppm, prec_tol_ppm);
+                            put(ix.precursor_mass_error_ppm_abs, abs_ppm);
+                            put(ix.precursor_mass_error_ppm_signed, signed_ppm);
+                            put(ix.ms1_mass_evidence_gauss, ms1_gauss);
+                        }
                         // The families appended last, by name: value k under the k-th
                         // column its list names (none while a family is off).
                         for (cs_ix, vals) in [(&ix.q1f, &q1f_cols), (&q1s_ix, &q1s_cols)] {

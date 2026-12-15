@@ -3256,3 +3256,29 @@ fn divisors_must_be_finite_and_positive() {
     cfg.compete.apex_rt_tolerance_s = 2.5;
     assert!(cfg.validate().is_ok());
 }
+
+#[test]
+fn phase2_sensitivity_knobs_default_out_of_canonical_and_validate() {
+    let d = Config::default();
+    assert!(d.extract.emit_ms1_mass_error);
+    assert!(d.features.dynamic_mass_tol);
+    assert!(d.features.ms1_mass_error);
+    let canon = d.canonical_json();
+    assert!(canon.contains(r#""emit_ms1_mass_error":true"#), "{canon}");
+    assert!(canon.contains(r#""dynamic_mass_tol":true"#), "{canon}");
+    assert!(canon.contains(r#""ms1_mass_error":true"#), "{canon}");
+
+    let err = Config::from_json(r#"{"extract":{"emit_ms1_mass_error":false}}"#)
+        .expect_err("default ms1_mass_error=true requires emit_ms1_mass_error");
+    assert!(format!("{err}").contains("emit_ms1_mass_error"), "{err}");
+
+    let off = Config::from_json(
+        r#"{"extract":{"emit_ms1_mass_error":false},"features":{"dynamic_mass_tol":false,"ms1_mass_error":false}}"#,
+    )
+    .unwrap();
+    assert!(off.validate().is_ok());
+    let c = off.canonical_json();
+    assert!(c.contains(r#""emit_ms1_mass_error":false"#), "{c}");
+    assert!(c.contains(r#""dynamic_mass_tol":false"#), "{c}");
+    assert!(c.contains(r#""ms1_mass_error":false"#), "{c}");
+}

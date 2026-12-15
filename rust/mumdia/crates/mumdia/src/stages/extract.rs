@@ -1959,20 +1959,55 @@ fn gaussian_smoothed(counts: &[usize], sigma: f64) -> Vec<f64> {
 
 /// Sum intensities of peaks within `tol_ppm` of `target` (m/z-sorted arrays).
 fn sum_near(mz: &[f32], inten: &[f32], target: f64, tol_ppm: f64) -> f32 {
-    if mz.is_empty() {
-        return 0.0;
+    sum_near_with_ppm(mz, inten, target, tol_ppm).0
+}
+
+/// [`sum_near`] plus the intensity-weighted signed ppm error `(obs_mz - target) / target * 1e6`
+/// over matched peaks when the summed intensity is positive.
+fn sum_near_with_ppm(mz: &[f32], inten: &[f32], target: f64, tol_ppm: f64) -> (f32, Option<f64>) {
+    if mz.is_empty() || !(target.is_finite() && target > 0.0) {
+        return (0.0, None);
     }
     let (lo, hi) = ppm_bounds(target, tol_ppm);
     // MS1 m/z is stored as f32 (the artifact's precision); widening at the comparison
     // yields exactly the values the previous `Vec<f64>` copy held.
     let s = mz.partition_point(|&m| (m as f64) < lo);
     let mut acc = 0.0f32;
+    let mut wsum = 0.0f64;
+    let mut wzsum = 0.0f64;
     let mut i = s;
     while i < mz.len() && (mz[i] as f64) <= hi {
-        acc += inten[i];
+        let inten_f32 = inten[i];
+        let inten_f64 = inten_f32 as f64;
+        acc += inten_f32;
+        if inten_f64 > 0.0 {
+            wsum += inten_f64;
+            wzsum += (mz[i] as f64) * inten_f64;
+        }
         i += 1;
     }
-    acc
+    let ppm = (wsum > 0.0).then(|| (wzsum / wsum - target) / target * 1e6);
+    (acc, ppm)
+}
+
+/// Max-scan [`sum_near_with_ppm`] across `j` and its `half` neighbours either side.
+fn ms1_near_with_ppm(
+    scans: &[Ms1Scan],
+    j: usize,
+    half: usize,
+    target: f64,
+    tol_ppm: f64,
+) -> (f32, Option<f64>) {
+    let mut best_sum = 0.0f32;
+    let mut best_ppm = None;
+    for k in ms1_neighbours(j, half, scans.len()) {
+        let (s, p) = sum_near_with_ppm(&scans[k].mz, &scans[k].intensity, target, tol_ppm);
+        if s > best_sum {
+            best_sum = s;
+            best_ppm = p;
+        }
+    }
+    (best_sum, best_ppm)
 }
 
 /// Contiguous elution-peak scan indices `[lo, hi]` around the signature-ion apex
@@ -4468,6 +4503,7 @@ struct CandOut {
     ms1_mono: Option<f64>,
     ms1_i1: Option<f64>,
     ms1_i2: Option<f64>,
+    ms1_mono_ppm: Option<f64>,
     /// Gate diagnostic scores, computed for EVERY accepted candidate regardless
     /// of `gate_mode` (sensitivity program): the single-apex-scan intensity
     /// Pearson, the peak-integrated spectral Pearson, and the temporal co-elution
@@ -4548,6 +4584,7 @@ struct PsmRows {
     ms1_mono: Vec<Option<f64>>,
     ms1_i1: Vec<Option<f64>>,
     ms1_i2: Vec<Option<f64>>,
+    ms1_mono_ppm: Vec<Option<f64>>,
     contested_count: Vec<f64>,
     apportioned: Vec<f64>,
     gate_apex: Vec<f32>,
@@ -4602,6 +4639,9 @@ impl PsmRows {
         self.ms1_mono.push(r.ms1_mono);
         self.ms1_i1.push(r.ms1_i1);
         self.ms1_i2.push(r.ms1_i2);
+        if cfg.emit_ms1_mass_error {
+            self.ms1_mono_ppm.push(r.ms1_mono_ppm);
+        }
         if cfg.emit_gate_diagnostics {
             self.gate_apex.push(r.gate_apex);
             self.gate_peakspec.push(r.gate_peak_spectral);
@@ -4704,6 +4744,12 @@ impl PsmRows {
         if cfg.emit_rt_window {
             cols.push(Col::F64("rt_lo".into(), take(&mut self.win_lo)));
             cols.push(Col::F64("rt_hi".into(), take(&mut self.win_hi)));
+        }
+        if cfg.emit_ms1_mass_error {
+            cols.push(Col::OptF64(
+                "ms1_mono_ppm".into(),
+                take(&mut self.ms1_mono_ppm),
+            ));
         }
         if cfg.emit_demix_features {
             cols.push(Col::F32(
@@ -6091,6 +6137,20 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 at(c.precursor_mz + 2.0 * sp),
             )
         };
+        let ms1_mono_ppm_at = |rt: f64| -> Option<f64> {
+            if !p.cfg.emit_ms1_mass_error || ms1_scans.is_empty() {
+                return None;
+            }
+            let j = nearest_index(&ms1_rts, rt);
+            ms1_near_with_ppm(
+                ms1_scans,
+                j,
+                p.cfg.ms1_scan_halfwidth,
+                c.precursor_mz * p.cfg.ms1_shift(),
+                prec_tol(p.cfg),
+            )
+            .1
+        };
         let (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2) = ms1_at(apex_rt);
         // Cheap MS1 support: mono present and the +1/mono ratio in a plausible
         // averagine band. Used only as the rescue signal for the Pearson gate.
@@ -6937,6 +6997,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             ms1_mono: row_ms1.1,
             ms1_i1: row_ms1.2,
             ms1_i2: row_ms1.3,
+            ms1_mono_ppm: ms1_mono_ppm_at(row_apex_rt),
             gate_apex: gate_apex as f32,
             gate_peak_spectral: gate_peak_spectral as f32,
             gate_coelution: gate_coelution as f32,
@@ -7033,6 +7094,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 ms1_mono: a_mono,
                 ms1_i1: a_i1,
                 ms1_i2: a_i2,
+                ms1_mono_ppm: ms1_mono_ppm_at(alt_apex_rt),
                 gate_apex: gate_apex as f32,
                 gate_peak_spectral: gate_peak_spectral as f32,
                 gate_coelution: gate_coelution as f32,

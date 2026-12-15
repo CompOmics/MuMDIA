@@ -2178,12 +2178,14 @@ fn extended_features_match_the_pre_permutation_build() {
                 .to_string_lossy()
                 .to_string()
         };
-        let mut cfg = FeaturesConfig {
+        let cfg = FeaturesConfig {
             set: FeatureSet::Extended,
             emit_pin: true,
+            ms1_precursor_features: true,
+            dynamic_mass_tol: false,
+            ms1_mass_error: false,
             ..Default::default()
         };
-        cfg.ms1_precursor_features = true;
         let run = |out: &str, pin: &str| {
             run_with_chunk_rows(
                 FeaturesParams {
@@ -2593,13 +2595,15 @@ fn production_shaped_features_match_the_pre_kernel_build() {
                 .to_string_lossy()
                 .to_string()
         };
-        let mut cfg = FeaturesConfig {
+        let cfg = FeaturesConfig {
             set: FeatureSet::Extended,
             emit_pin: false,
             bound_features,
+            ms1_precursor_features: true,
+            dynamic_mass_tol: false,
+            ms1_mass_error: false,
             ..Default::default()
         };
-        cfg.ms1_precursor_features = true;
         let run = |out: &str| {
             run_chunked(
                 FeaturesParams {
@@ -2800,12 +2804,14 @@ fn extended_features_are_chunk_invariant() {
             .join(format!("features_{tag}.pin"))
             .to_string_lossy()
             .to_string();
-        let mut cfg = FeaturesConfig {
+        let cfg = FeaturesConfig {
             set: FeatureSet::Extended,
             emit_pin: true,
+            ms1_precursor_features: true,
+            dynamic_mass_tol: false,
+            ms1_mass_error: false,
             ..Default::default()
         };
-        cfg.ms1_precursor_features = true;
         run_with_chunk_limits(
             FeaturesParams {
                 psms: &psms,
@@ -3763,4 +3769,43 @@ fn the_shared_axis_fast_path_does_not_depend_on_where_the_axis_came_from() {
         "-0.0 and +0.0 are not the same axis for the union build, so not for this one"
     );
     same(&align_traces(&rows), &align_union(&rows));
+}
+
+#[test]
+fn ms1_mass_error_features_toggle_only_under_flag() {
+    let mut off_cfg = mumdia_core::config::Config::default();
+    off_cfg.features.set = FeatureSet::Extended;
+    off_cfg.extract.emit_ms1_mass_error = false;
+    off_cfg.features.ms1_mass_error = false;
+    let off = active_features_of(&off_cfg, false);
+    assert!(!off.iter().any(|c| c == "ms1_mass_evidence_gauss"));
+
+    let mut on_cfg = mumdia_core::config::Config::default();
+    on_cfg.features.set = FeatureSet::Extended;
+    assert!(on_cfg.extract.emit_ms1_mass_error);
+    assert!(on_cfg.features.ms1_mass_error);
+    let on = active_features_of(&on_cfg, false);
+    assert_eq!(on.len(), off.len() + 3);
+    assert!(on.ends_with(&[
+        "precursor_mass_error_ppm_abs".to_string(),
+        "precursor_mass_error_ppm_signed".to_string(),
+        "ms1_mass_evidence_gauss".to_string(),
+    ]));
+}
+
+#[test]
+fn read_extract_mass_tols_gates_effective_frag_tol_on_dynamic_mass_tol() {
+    let dir = std::env::temp_dir().join(format!("mumdia_feat_tols_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let psms = dir.join("psms_extracted.parquet");
+    let report = dir.join("psms_extracted.parquet.report.json");
+    std::fs::write(
+        &report,
+        r#"{"params":{"effective_frag_tol_ppm":6.2,"prec_tol_ppm":8.5}}"#,
+    )
+    .unwrap();
+    let psms_s = psms.to_string_lossy().into_owned();
+    assert_eq!(read_extract_mass_tols(&psms_s, false), (20.0, 8.5));
+    assert_eq!(read_extract_mass_tols(&psms_s, true), (6.2, 8.5));
+    let _ = std::fs::remove_dir_all(&dir);
 }
