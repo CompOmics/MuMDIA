@@ -1724,6 +1724,7 @@ fn is_zero_f64(v: &f64) -> bool {
 fn is_one_f64(v: &f64) -> bool {
     *v == 1.0
 }
+
 /// A switch of the ZT Scan analysis (docs/37_ztscan.md, "Automatic for ZT Scan files"):
 /// `"auto"` (the default), `true` or `false`.
 ///
@@ -2958,6 +2959,11 @@ pub struct ExtractConfig {
     /// section 5); omitted from the canonical configuration at its default.
     #[serde(skip_serializing_if = "is_default_gate_support_peaks")]
     pub gate_support_peaks: usize,
+    /// How many distinct-fragment count peaks to evaluate when the spectral acceptance gate
+    /// (`gate_min_score`) fails at the selected apex (`1` disables rescue; `K > 1` checks up
+    /// to K count-profile peaks and rescues at the highest-scoring passing peak). Must be in
+    /// `1..=64`. Default `3`.
+    pub gate_min_score_peaks: usize,
     /// The 1/K0 gate of a run whose spectra carry ion mobility (a diaPASEF `.d` read by the
     /// native reader): a fragment peak whose 1/K0 lies outside the candidate's calibrated
     /// 1/K0 window (`run_windows.im_lo`/`im_hi`, from `rt-im-train`) is not matched to that
@@ -3272,6 +3278,7 @@ impl Default for ExtractConfig {
             gate_rt_weight: 0.2,             // used only by GateMode::WindowMean
             gate_support_min: None,          // 0.845 on 1/K0 spectra, off otherwise
             gate_support_peaks: 1,           // the selected apex alone; benchmark-gated
+            gate_min_score_peaks: 3, // check up to 3 count-profile peaks when apex fails gate
             im_gate: ImGate::Off,
             emit_ms1_mass_error: true,
         }
@@ -6475,6 +6482,11 @@ impl Config {
                 "extract.retain_top_peaks must be >= 1 (1 = legacy single-apex \
                  behaviour; K>1 retains up to K peak groups per candidate)."
                     .into(),
+            ));
+        }
+        if self.extract.gate_min_score_peaks == 0 || self.extract.gate_min_score_peaks > 64 {
+            return Err(Invalid(
+                "extract.gate_min_score_peaks must be in 1..=64".into(),
             ));
         }
         // `peak_rank` is a u8 column: rank 256 would be written as rank 0, the selected apex.

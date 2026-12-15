@@ -3335,3 +3335,36 @@ fn phase3_sensitivity_knobs_default_out_of_canonical_and_validate() {
         crate::config::EmpiricalSpectra::Replace
     );
 }
+
+#[test]
+fn phase4_sensitivity_knobs_default_out_of_canonical_and_validate() {
+    let d = Config::default();
+    assert_eq!(d.extract.gate_min_score_peaks, 3);
+    assert!(!d.extract.ms1_rescue);
+    let canon = d.canonical_json();
+    assert!(
+        canon.contains(r#""gate_min_score_peaks":3"#),
+        "gate_min_score_peaks missing from default canonical JSON: {canon}"
+    );
+    for bad in [
+        r#"{"extract":{"gate_min_score_peaks":0}}"#,
+        r#"{"extract":{"gate_min_score_peaks":65}}"#,
+    ] {
+        let err = Config::from_json(bad).expect_err("gate_min_score_peaks out of 1..=64 must fail");
+        assert!(format!("{err}").contains("gate_min_score_peaks"), "{err}");
+    }
+    let ok1 = Config::from_json(r#"{"extract":{"gate_min_score_peaks":1}}"#).unwrap();
+    assert_eq!(ok1.extract.gate_min_score_peaks, 1);
+    assert!(
+        ok1.canonical_json().contains(r#""gate_min_score_peaks":1"#),
+        "{}",
+        ok1.canonical_json()
+    );
+    let ok4 = Config::from_json(r#"{"extract":{"gate_min_score_peaks":4}}"#).unwrap();
+    assert_eq!(ok4.extract.gate_min_score_peaks, 4);
+    assert!(
+        ok4.canonical_json().contains(r#""gate_min_score_peaks":4"#),
+        "{}",
+        ok4.canonical_json()
+    );
+}
