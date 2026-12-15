@@ -5213,6 +5213,7 @@
         "pkg:cargo/mimalloc@0.1.52",
         "pkg:cargo/mumdia-core@0.19.0",
         "pkg:cargo/mumdia-io@0.19.0",
+        "pkg:cargo/mumdia-prozor@0.19.0",
         "pkg:cargo/mzdata-bindata@0.69.1",
         "pkg:cargo/mzdata@0.69.1",
         "pkg:cargo/parquet@60.2.0",

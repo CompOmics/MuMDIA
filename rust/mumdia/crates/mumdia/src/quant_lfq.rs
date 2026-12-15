@@ -23,7 +23,7 @@ use tracing::{info, warn};
 /// first variable fixed at 0 (removing the Laplacian's rank deficiency). Dense
 /// Gaussian elimination with partial pivoting. `l` is row-major `n x n`; the augmented
 /// system is one flat buffer, eliminated in the same order as a matrix of row vectors.
-fn solve_fixed(l: &[f64], c: &[f64]) -> Vec<f64> {
+pub(crate) fn solve_fixed(l: &[f64], c: &[f64]) -> Vec<f64> {
     let n = c.len();
     if n <= 1 {
         return vec![0.0; n];

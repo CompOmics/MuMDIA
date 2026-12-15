@@ -1175,7 +1175,7 @@ fn split_rewritten(
 /// written to any of them. Sequential runs overwrite each other's artifacts there and
 /// parallel ones interleave, with no error from either (docs/29 #5). Refusing the pair
 /// everywhere costs nothing anyone would want.
-fn check_run_names_distinct(ns: &[String]) -> Result<()> {
+pub(crate) fn check_run_names_distinct(ns: &[String]) -> Result<()> {
     let mut seen: std::collections::BTreeMap<String, &str> = std::collections::BTreeMap::new();
     for n in ns {
         if let Some(prev) = seen.insert(n.to_lowercase(), n.as_str()) {

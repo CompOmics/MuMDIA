@@ -1490,6 +1490,86 @@ for row in expected:
     if row["run"] == "a":
         row["fragment_apex_intensity"] = None
 assert report("legacy_v1") == expected
+
+# Prozor is opt-in. The detailed precursor rows keep their original matches.
+assert not (root / "long" / "proteins_long.parquet").exists()
+dest = root / "prozor"
+base_command = [sys.argv[2], "report", "--experiment-dir", str(root / "exp_qf")]
+command = base_command + ["--out-dir", str(dest)]
+assert subprocess.run(command + ["--long-tsv", "--protein-rollups", "rlm"], capture_output=True).returncode != 0
+command += ["--protein-inference", "prozor"]
+subprocess.run(command + ["--long-parquet", "--long-tsv", "--include-fragments"], check=True)
+ions = pq.read_table(dest / "precursors_long_fragments.parquet")
+groups = pq.read_table(dest / "proteins_long.parquet")
+check_tsv(ions, dest / "precursors_long_fragments.tsv")
+check_tsv(groups, dest / "proteins_long.tsv")
+for table in (ions, groups):
+    assert b"mumdia.schema_version" not in (table.schema.metadata or {})
+assert ions.drop(["protein_group"]).equals(detailed)
+assert groups.column_names == [
+    "run", "protein_group", "component_id", "protein", "subsumed_proteins", "protein_ids", "protein_names", "genes",
+    "pg_q_value", "global_pg_q_value", "pg_maxlfq", "pg_rlm", "pg_medpolish", "pg_maxlfq_r2",
+    "pg_rlm_r2", "pg_medpolish_r2", "n_peptides", "n_precursors"]
+pairs = {(g["run"], g["protein_group"]): g for g in groups.to_pylist()}
+assert len(pairs) == groups.num_rows > 0
+assignments = {}
+for row in ions.to_pylist():
+    key = row["protein_group"]
+    assert assignments.setdefault(row["stripped_sequence"], key) == key
+    assert (row["run"], key) in pairs
+for (run, key), group in pairs.items():
+    assert group["protein"] == key.split(";")
+    assert not set(group["protein"]).intersection(group["subsumed_proteins"])
+    assert (group["component_id"] is not None) == (group["n_precursors"] > 0)
+    assert (group["pg_medpolish"] is not None) == (group["n_precursors"] > 0)
+    assert group["pg_q_value"] is None and group["global_pg_q_value"] is None
+    assert (group["pg_rlm"] is not None) == (group["n_precursors"] > 0)
+    assert (group["pg_maxlfq"] is not None) == (group["n_precursors"] > 0)
+    assert 0 <= group["n_peptides"] <= group["n_precursors"]
+methods = {"rlm", "maxlfq", "medpolish"}
+for method in sorted(methods):
+    subprocess.run(command + ["--long-parquet", "--protein-rollups", method], check=True)
+    one = pq.read_table(dest / "proteins_long.parquet")
+    for suffix in ("", "_r2"):
+        name = "pg_" + method + suffix
+        assert one[name].equals(groups[name])
+        for other in methods - {method}:
+            assert one["pg_" + other + suffix].null_count == groups.num_rows
+solo = root / "protein_text"
+subprocess.run(base_command + ["--out-dir", str(solo), "--protein-inference", "prozor", "--long-tsv"], check=True)
+assert not (solo / "proteins_long.parquet").exists()
+check_tsv(groups, solo / "proteins_long.tsv")
+
+# Fail before any writer opens, even if a long output aliases a wide report input.
+def rejected_report(case, expected):
+    folder = (root / ("reject_" + case)).resolve()
+    folder.mkdir()
+    data = json.loads((root / "exp_qf" / "experiment_manifest.json").read_text(encoding="utf-8"))
+    exp = data["experiment"]
+    if case in ("duplicate", "case_only"):
+        exp["runs"][1] = "a" if case == "duplicate" else "A"
+    elif case == "localisation":
+        target = folder / "precursors_long.tsv"
+        target.write_bytes(b"localisation input")
+        exp["localisation"] = [str(target)]
+    else:
+        target = folder / case
+        shutil.copyfile(exp["lfq"], target)
+        exp["lfq"] = str(target)
+    (folder / "experiment_manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    def snapshot():
+        return {f.name: f.read_bytes() for f in folder.iterdir()}
+    before = snapshot()
+    result = subprocess.run([sys.argv[2], "report", "--experiment-dir", str(folder),
+                             "--long-parquet", "--long-tsv", "--protein-inference", "prozor"],
+                            text=True, capture_output=True)
+    assert result.returncode != 0 and expected in result.stderr, result.stderr
+    assert snapshot() == before
+
+for case in ("proteins_long.parquet", "proteins.tsv", "localisation"):
+    rejected_report(case, "refusing to write the output over its own input")
+rejected_report("duplicate", "--run-names must be unique")
+rejected_report("case_only", "differ only in case")
 PYEOF
 
 # 5b. The same experiment with `experiment.parallel_runs = 2`, and one whose second run

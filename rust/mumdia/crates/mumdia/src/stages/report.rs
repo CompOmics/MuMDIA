@@ -25,7 +25,7 @@ use crate::quant_lfq::base_sequence;
 use crate::stages::localise::hypotheses;
 
 mod precursor_long;
-pub use precursor_long::{write_long_precursors, LongRunInputs};
+pub use precursor_long::{write_long_precursors, LongRunInputs, ProteinReport};
 
 pub struct ReportParams<'a> {
     pub scored: &'a str,
@@ -413,6 +413,20 @@ fn write_tsv(
 /// byte-identical: every loop below filters on its own q before it prints or dedups, and
 /// the stable sorts keep the relative order of the rows each one prints.
 pub fn run(p: ReportParams, loc: Option<&Localisation>) -> Result<ReportCounts> {
+    let mut inputs = vec![("scored table", p.scored)];
+    inputs.extend(p.peptide_quant.map(|path| ("peptide quant", path)));
+    inputs.extend(p.protein_quant.map(|path| ("protein quant", path)));
+    inputs.extend(
+        p.protein_annotations
+            .map(|path| ("protein annotations", path)),
+    );
+    check_report_paths(
+        inputs,
+        [Some(p.out_peptides), Some(p.out_proteins), p.out_precursors]
+            .into_iter()
+            .flatten(),
+        loc,
+    )?;
     let t = TableFile::open(p.scored)?;
     let ann = load_annotations(p.protein_annotations)?;
     let with_precursors = precursors_writable(&t, p.out_precursors, p.scored);
@@ -673,6 +687,64 @@ pub struct ExperimentReportParams<'a> {
     pub protein_annotations: Option<&'a str>,
 }
 
+// The standalone command writes the long reports before reading the wide
+// report's LFQ and localisation inputs. Check the entire set before either write.
+fn check_experiment_paths<'a>(
+    p: &'a ExperimentReportParams<'_>,
+    loc: Option<&'a Localisation<'_>>,
+    run_inputs: &'a [LongRunInputs],
+    extra_outputs: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    super::run_experiment::check_run_names_distinct(p.run_names)?;
+    let mut inputs = vec![("pooled scored table", p.scored)];
+    inputs.extend(
+        p.peptide_quants
+            .iter()
+            .chain(p.peptide_quants_normalised)
+            .chain(
+                run_inputs
+                    .iter()
+                    .flat_map(|r| r.normalised.iter().chain(&r.fragments)),
+            )
+            .map(|path| ("per-run table", path.as_str())),
+    );
+    for (label, path) in [
+        ("protein LFQ", p.protein_lfq),
+        ("precursor LFQ", p.precursor_lfq),
+        ("protein annotations", p.protein_annotations),
+    ] {
+        if let Some(path) = path {
+            inputs.push((label, path));
+        }
+    }
+    let outputs = [Some(p.out_peptides), Some(p.out_proteins), p.out_precursors];
+    check_report_paths(
+        inputs,
+        outputs.into_iter().flatten().chain(extra_outputs),
+        loc,
+    )
+}
+
+fn check_report_paths<'a>(
+    mut inputs: Vec<(&'static str, &'a str)>,
+    outputs: impl Iterator<Item = &'a str>,
+    loc: Option<&'a Localisation<'_>>,
+) -> Result<()> {
+    if let Some(loc) = loc {
+        inputs.extend(
+            loc.tables
+                .iter()
+                .map(|path| ("localisation", path.as_str())),
+        );
+        inputs.extend(loc.experiment.map(|path| ("experiment localisation", path)));
+        inputs.extend(loc.fasta.map(|path| ("FASTA", path)));
+    }
+    for path in outputs.chain(loc.map(|l| l.out_sites)) {
+        mumdia_io::refuse_output_over_input(path, &inputs)?;
+    }
+    Ok(())
+}
+
 /// The experiment-wide report for a pooled rescore: one `peptides.tsv` and one
 /// `proteins.tsv` for the whole experiment.
 ///
@@ -700,6 +772,7 @@ pub fn run_experiment(
     p: ExperimentReportParams,
     loc: Option<&Localisation>,
 ) -> Result<ReportCounts> {
+    check_experiment_paths(&p, loc, &[], std::iter::empty())?;
     let n_runs = p.run_names.len();
     // The names head columns: a tab or a line break in one would split the header.
     let run_names: Vec<String> = p

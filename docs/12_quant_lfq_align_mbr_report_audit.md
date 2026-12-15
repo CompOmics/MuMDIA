@@ -312,6 +312,24 @@ For fragment lists, enable `"quant": {"fragment_detail": true}` when searching a
 
 If a recorded fragment or normalisation path is missing, the long report looks for the file under the corresponding run directory. It checks relocated files against the manifest content hash when available. A mismatch triggers a warning and leaves the affected fields null.
 
+#### Prozor protein groups
+
+```sh
+mumdia report --experiment-dir experiment/ --long-parquet --long-tsv --protein-inference prozor --protein-rollups maxlfq,rlm,medpolish
+```
+
+Use `--protein-inference prozor` to add `protein_group` to the long precursor report and write the [protein report](15_data_dictionary.md#long-protein-report) in the requested formats. All three methods run by default when Prozor is enabled. Select a subset with `--protein-rollups`, for example `--protein-rollups rlm,medpolish`. The existing wide reports keep their original grouping and quantities.
+
+Prozor groups distinct stripped sequence and original protein identifier pairs once per experiment. Each stripped sequence belongs to one inferred group across runs, modifications and charges. The precursor keeps its original matches. Joint winners share the same remaining peptide evidence. Other proteins that lose their last remaining evidence when the winners claim their peptides appear in `subsumed_proteins`. For example, if A explains two peptides and B matches only one of those two, the key is A and B is subsumed. If both explain exactly the same two peptides, the key is `A;B` and the subsumed list is empty.
+
+All methods use positive finite `quantity_normalised` values, one per peptidoform, charge and run. Runs connected by shared precursors form a component. Each method scales its profile to the total measured intensity in that component. An isolated run gets its measured sum. A run without measurements has zero counts and null estimates. Compare abundances only within the same `protein_group` and `component_id`. Disconnected components have independent scales.
+
+MaxLFQ calls MuMDIA’s existing `lfq_profile`. Median polish alternately subtracts precursor and run medians from observed log2 values. As in R’s `stats::medpolish(na.rm = TRUE)`, it stops when the absolute residual sum is zero or changes by less than 1% of the new sum. At ten iterations it keeps the last estimate and warns.
+
+The robust linear model (RLM) fits log2 intensity as a sum of precursor and run effects. Precursors observed once contribute to the scale and provide no run contrast. The RLM starts with least squares and updates Huber weights using a cutoff of 1.345 times the median absolute residual divided by 0.6745. The solver stops at a relative residual change of 1e-7 or when the scale falls below the square root of machine epsilon. At that scale it keeps the current estimate to avoid weighting floating-point noise. After 5,000 updates without convergence it reports null and warns.
+
+For each precursor, centre both its log2 measurements and the fitted log2 protein profile over the same observed runs. R² is one minus the sum of squared differences between those centred values divided by the sum of squared centred measurements. Each observation counts equally, including observations downweighted in the fit. Negative values are retained. Each connected set gets one score per method, repeated on its run rows. Zero variation or no residual degrees of freedom (observations minus precursors minus runs plus one) gives a null score.
+
 ### audit
 Consumes `library_precursors.parquet` (the full search space) plus `psms`
 (extract), `competed` (compete), `scored` (rescore). Extract writes no per-candidate

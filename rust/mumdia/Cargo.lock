@@ -1774,6 +1774,7 @@ dependencies = [
  "mimalloc",
  "mumdia-core",
  "mumdia-io",
+ "mumdia-prozor",
  "mzdata",
  "mzdata-bindata",
  "parquet",

@@ -1028,6 +1028,16 @@ Options:
       --include-fragments
           Add saved fragment lists and the rollup method to each row of the long report, which is then written as precursors_long_fragments.tsv or precursors_long_fragments.parquet for the requested formats
 
+      --protein-inference <PROTEIN_INFERENCE>
+          Infer groups across the experiment and add protein_group to long precursor rows. Also write proteins_long.parquet or proteins_long.tsv in the requested formats
+
+          [possible values: prozor]
+
+      --protein-rollups <PROTEIN_ROLLUPS>
+          Roll up positive normalised precursor quantities. Defaults to all three methods with --protein-inference prozor. Omitted methods have null columns
+
+          [possible values: maxlfq, rlm, medpolish]
+
       --out-dir <OUT_DIR>
           Where the reports go. Defaults to --experiment-dir in experiment mode
 

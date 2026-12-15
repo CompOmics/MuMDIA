@@ -1,5 +1,9 @@
 //! Long peptidoform-ion report, one row per run, peptidoform and charge.
 
+mod protein;
+mod rollup;
+pub use protein::ProteinReport;
+
 use super::{
     base_sequence, load_annotations, transfer_flag, ExperimentReportParams, ProteinAnnotations,
 };
@@ -53,6 +57,7 @@ struct Row {
     form: String,
     charge: i32,
     protein: String,
+    group: Option<Arc<protein::Group>>,
     score: f64,
     run_q: f64,
     global_q: f64,
@@ -120,6 +125,7 @@ fn observations(p: &ExperimentReportParams<'_>) -> Result<Vec<Row>> {
             form: forms[i].clone(),
             charge: charges[i],
             protein: std::mem::take(&mut proteins[i]),
+            group: None,
             score: scores[i],
             run_q: run_q[source_row],
             global_q: q,
@@ -253,6 +259,8 @@ pub fn write_long_precursors(
     include_fragments: bool,
     parquet: Option<&str>,
     tsv: Option<&str>,
+    protein: Option<&ProteinReport>,
+    loc: Option<&super::Localisation<'_>>,
 ) -> Result<u64> {
     ensure!(
         parquet.is_some() || tsv.is_some(),
@@ -263,25 +271,15 @@ pub fn write_long_precursors(
         run_inputs.len() == n && p.peptide_quants.len() == n,
         "precursor report: inconsistent number of run tables"
     );
-    let mut inputs = vec![("pooled scored table", p.scored)];
-    inputs.extend(
-        p.peptide_quants
-            .iter()
-            .chain(p.peptide_quants_normalised)
-            .chain(
-                run_inputs
-                    .iter()
-                    .flat_map(|r| r.normalised.iter().chain(&r.fragments)),
-            )
-            .map(|path| ("per-run table", path.as_str())),
-    );
-    if let Some(path) = p.protein_annotations {
-        inputs.push(("protein annotations", path));
-    }
-    for path in [parquet, tsv].into_iter().flatten() {
-        mumdia_io::refuse_output_over_input(path, &inputs)?;
-    }
+    let group_paths = protein
+        .into_iter()
+        .flat_map(|p| [p.parquet.as_deref(), p.tsv.as_deref()]);
+    let outputs = [parquet, tsv].into_iter().chain(group_paths).flatten();
+    super::check_experiment_paths(p, loc, run_inputs, outputs)?;
     let mut rows = observations(p)?;
+    if protein.is_some() {
+        protein::assign(&mut rows);
+    }
     let ann = load_annotations(p.protein_annotations)?;
     let mut indices = vec![HashMap::new(); n];
     for (i, r) in rows.iter().enumerate() {
@@ -317,7 +315,27 @@ pub fn write_long_precursors(
             .then_with(|| b.score.total_cmp(&a.score))
     });
     rows.dedup_by(|a, b| a.form == b.form && a.charge == b.charge && a.run == b.run);
-    let batch = |part: &[Row]| record_batch(part, p.run_names, ann.as_ref(), include_fragments);
+    if let Some(report) = protein {
+        report.write(&rows, p.run_names, ann.as_ref())?;
+    }
+    write_batches(&rows, parquet, tsv, |part| {
+        record_batch(
+            part,
+            p.run_names,
+            ann.as_ref(),
+            include_fragments,
+            protein.is_some(),
+        )
+    })?;
+    Ok(rows.len() as u64)
+}
+
+fn write_batches<T>(
+    rows: &[T],
+    parquet: Option<&str>,
+    tsv: Option<&str>,
+    batch: impl Fn(&[T]) -> Result<RecordBatch>,
+) -> Result<()> {
     let schema = batch(&[])?.schema();
     let write = |mut text: Option<&mut dyn Write>| -> Result<()> {
         let mut writer = parquet
@@ -346,7 +364,7 @@ pub fn write_long_precursors(
     } else {
         write(None)?;
     }
-    Ok(rows.len() as u64)
+    Ok(())
 }
 
 /// Format the same Arrow columns as Parquet. Keep null list elements in position
@@ -396,20 +414,18 @@ fn add_members(builder: &mut ListBuilder<StringBuilder>, value: &str, required: 
     builder.append(present);
 }
 
-fn record_batch(
-    rows: &[Row],
-    names: &[String],
+fn annotation_lists<'a>(
+    keys: impl Iterator<Item = &'a str>,
     annotations: Option<&ProteinAnnotations>,
-    include_fragments: bool,
-) -> Result<RecordBatch> {
+) -> [ArrayRef; 4] {
     let mut proteins = ListBuilder::new(StringBuilder::new());
     let mut ids = ListBuilder::new(StringBuilder::new());
     let mut entries = ListBuilder::new(StringBuilder::new());
     let mut genes = ListBuilder::new(StringBuilder::new());
-    for r in rows {
-        add_members(&mut proteins, &r.protein, true);
+    for key in keys {
+        add_members(&mut proteins, key, true);
         if let Some(table) = annotations {
-            let a = table.lookup(&r.protein);
+            let a = table.lookup(key);
             add_members(&mut ids, &a.protein_ids, false);
             add_members(&mut entries, &a.protein_names, false);
             add_members(&mut genes, &a.genes, false);
@@ -419,6 +435,21 @@ fn record_batch(
             genes.append(false);
         }
     }
+    [
+        Arc::new(proteins.finish()),
+        Arc::new(ids.finish()),
+        Arc::new(entries.finish()),
+        Arc::new(genes.finish()),
+    ]
+}
+
+fn record_batch(
+    rows: &[Row],
+    names: &[String],
+    annotations: Option<&ProteinAnnotations>,
+    include_fragments: bool,
+    inferred: bool,
+) -> Result<RecordBatch> {
     let mut fields = Vec::new();
     let mut arrays = Vec::new();
     let mut add = |name, nullable, array: ArrayRef| {
@@ -449,10 +480,12 @@ fn record_batch(
         false,
         Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.charge))),
     );
-    add("protein", false, Arc::new(proteins.finish()));
-    add("protein_ids", true, Arc::new(ids.finish()));
-    add("protein_names", true, Arc::new(entries.finish()));
-    add("genes", true, Arc::new(genes.finish()));
+    let [proteins, ids, entries, genes] =
+        annotation_lists(rows.iter().map(|r| r.protein.as_str()), annotations);
+    add("protein", false, proteins);
+    add("protein_ids", true, ids);
+    add("protein_names", true, entries);
+    add("genes", true, genes);
     let floats =
         |get: fn(&Row) -> Option<f64>| Arc::new(Float64Array::from_iter(rows.iter().map(get)));
     add("run_score", false, floats(|r| Some(r.score)));
@@ -508,6 +541,16 @@ fn record_batch(
             )),
         );
     }
+    if inferred {
+        add(
+            "protein_group",
+            true,
+            Arc::new(StringArray::from_iter(
+                rows.iter()
+                    .map(|r| r.group.as_ref().map(|g| g.key.as_str())),
+            )),
+        );
+    }
     // A report, not an artifact: no manifest record, no `.report.json` beside it and no
     // schema version in the footer, as for the three wide TSVs. Giving it a version here
     // would be a contract nothing writes a record for and nothing reads.
@@ -525,6 +568,7 @@ mod tests {
             form: "PEPTIDE".into(),
             charge: 2,
             protein: "sp|P1|ONE;sp|P2|TWO".into(),
+            group: None,
             score: 9.,
             run_q: 0.002,
             global_q: 0.001,
@@ -543,11 +587,47 @@ mod tests {
     }
 
     #[test]
+    fn shared_sequence_has_one_group_across_modifications_charges_and_runs() {
+        let mut rows = [example(0), example(1), example(0), example(1), example(1)];
+        rows[1].form = "PEP[+80]TIDE".into();
+        rows[1].charge = 3;
+        rows[2].form = "ALPHA".into();
+        rows[2].protein = "sp|P1|ONE".into();
+        rows[3].form = "BETA".into();
+        rows[3].protein = "sp|P2|TWO".into();
+        rows[4].form = "UNASSIGNED".into();
+        rows[4].protein.clear();
+        protein::assign(&mut rows);
+        assert_eq!(rows[0].protein, "sp|P1|ONE;sp|P2|TWO");
+        assert_eq!(rows[0].group.as_ref().unwrap().key, "sp|P1|ONE");
+        assert_eq!(rows[0].group, rows[1].group);
+        assert_eq!(rows[3].group.as_ref().unwrap().key, "sp|P2|TWO");
+        assert!(rows[4].group.is_none());
+    }
+
+    #[test]
+    fn group_key_only_includes_winners() {
+        let mut rows = [example(0), example(1)];
+        rows[0].protein = "O43524;A0A2Z4LIS9".into();
+        rows[1].form = "UNIQUE".into();
+        rows[1].protein = "O43524".into();
+        protein::assign(&mut rows);
+        let group = rows[0].group.as_ref().unwrap();
+        assert_eq!(group.key, "O43524");
+        assert_eq!(group.subsumed, ["A0A2Z4LIS9"]);
+        assert_eq!(rows[0].group, rows[1].group);
+        protein::assign(&mut rows[..1]);
+        let joint = rows[0].group.as_ref().unwrap();
+        assert_eq!(joint.key, "A0A2Z4LIS9;O43524");
+        assert!(joint.subsumed.is_empty());
+    }
+
+    #[test]
     fn tsv_preserves_fragment_positions_and_plain_protein_ids() {
         let mut row = example(0);
         row.quant.has_apex = true;
         row.quant.fragments[1].apex = Some(7.5);
-        let batch = record_batch(&[row], &["run\t1".into()], None, true).unwrap();
+        let batch = record_batch(&[row], &["run\t1".into()], None, true, false).unwrap();
         let mut bytes = Vec::new();
         write_tsv_batch(&mut bytes, &batch).unwrap();
         let text = String::from_utf8(bytes).unwrap();
@@ -567,8 +647,8 @@ mod tests {
         rows[1].quant.has_apex = true;
         rows[1].quant.fragments[1].apex = Some(7.5);
         let names = ["a".into(), "b".into()];
-        let basic = record_batch(&rows, &names, None, false).unwrap();
-        let full = record_batch(&rows, &names, None, true).unwrap();
+        let basic = record_batch(&rows, &names, None, false, false).unwrap();
+        let full = record_batch(&rows, &names, None, true, false).unwrap();
         assert_eq!((basic.num_columns(), full.num_columns()), (19, 24));
         assert_eq!(basic.columns(), &full.columns()[..19]);
         let list = |name| {

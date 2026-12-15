@@ -2638,6 +2638,8 @@ fn long_report_keeps_pooled_quantities_and_their_own_run_scores() {
             &[LongRunInputs::default(), LongRunInputs::default()],
             false,
             Some(&out),
+            None,
+            None,
             None
         )
         .unwrap(),

@@ -873,6 +873,14 @@ enum Cmd {
         /// precursors_long_fragments.parquet for the requested formats.
         #[arg(long, requires = "long_format")]
         include_fragments: bool,
+        /// Infer groups across the experiment and add protein_group to long precursor rows.
+        /// Also write proteins_long.parquet or proteins_long.tsv in the requested formats.
+        #[arg(long, requires = "long_format", value_parser = ["prozor"])]
+        protein_inference: Option<String>,
+        /// Roll up positive normalised precursor quantities. Defaults to all three methods
+        /// with --protein-inference prozor. Omitted methods have null columns.
+        #[arg(long, requires = "protein_inference", value_delimiter = ',', value_parser = ["maxlfq", "rlm", "medpolish"])]
+        protein_rollups: Vec<String>,
         /// Where the reports go. Defaults to --experiment-dir in experiment mode.
         #[arg(long, required_unless_present = "experiment_dir")]
         out_dir: Option<String>,
@@ -3253,6 +3261,8 @@ fn real_main() -> Result<()> {
             long_parquet,
             long_tsv,
             include_fragments,
+            protein_inference,
+            protein_rollups,
             psms_scored,
             experiment_dir,
             out_dir,
@@ -3396,13 +3406,30 @@ fn real_main() -> Result<()> {
                     };
                     let parquet_path = long_parquet.then(|| format!("{out}/{stem}.parquet"));
                     let tsv_path = long_tsv.then(|| format!("{out}/{stem}.tsv"));
+                    let requested = |name: &str| {
+                        protein_rollups.is_empty() || protein_rollups.iter().any(|m| m == name)
+                    };
+                    let protein = protein_inference.map(|_| stages::report::ProteinReport {
+                        parquet: long_parquet.then(|| format!("{out}/proteins_long.parquet")),
+                        tsv: long_tsv.then(|| format!("{out}/proteins_long.tsv")),
+                        maxlfq: requested("maxlfq"),
+                        rlm: requested("rlm"),
+                        medpolish: requested("medpolish"),
+                    });
                     let n = stages::report::write_long_precursors(
                         &params,
                         &inputs,
                         include_fragments,
                         parquet_path.as_deref(),
                         tsv_path.as_deref(),
+                        protein.as_ref(),
+                        loc.as_ref(),
                     )?;
+                    if let Some(report) = protein {
+                        for path in [report.parquet, report.tsv].into_iter().flatten() {
+                            println!("MuMDIA: Prozor protein groups in {path}");
+                        }
+                    }
                     for path in [parquet_path, tsv_path].into_iter().flatten() {
                         println!("MuMDIA: {n} precursor observations in {path}");
                     }

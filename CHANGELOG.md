@@ -276,7 +276,12 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Added
 
-- The standalone `mumdia-prozor` Rust crate infers protein groups from peptide–protein pairs. The search engine and its reports are unchanged.
+- The standalone `mumdia-prozor` Rust crate infers protein groups from peptide–protein pairs. The search engine and default reports are unchanged.
+
+- With `--protein-inference prozor`, `mumdia report` adds a group key to long precursor
+  rows and writes `proteins_long.parquet` or `proteins_long.tsv` in the requested formats.
+  MaxLFQ, Huber regression and median polish use the same normalised precursor quantities.
+  The report marks runs that share a scale within each group with the same `component_id`.
 
 - **A long precursor report, one row per run, peptidoform and charge (#455).**
   `mumdia report --experiment-dir DIR` takes `--long-tsv` and `--long-parquet`, either on
