@@ -30,6 +30,21 @@ pub const NAMES: &[&str] = &[
 pub const N_SCALAR: usize = 6;
 pub const N_ELUTION: usize = 3;
 
+/// The family's columns the rescore prefilter adds to its default list when the competed
+/// table carries them (`rescore::prefilter_columns`). Signed `im_error` is omitted
+/// because the prefilter is a linear logistic model; `has_ms1_im` accompanies the MS1
+/// 1/K0 errors so absent MS1 (0.0) is distinguishable from zero error.
+pub const PREFILTER: [&str; 8] = [
+    "im_error_abs",
+    "im_frag_mad",
+    "ms1_im_error_abs",
+    "ms1_frag_im_diff",
+    "has_ms1_im",
+    "im_elution_error_abs",
+    "im_elution_sd",
+    "im_elution_frag_sd",
+];
+
 /// The family's values, in [`NAMES`] order.
 pub fn values(e: &Evidence) -> Vec<f64> {
     let mut v = Vec::with_capacity(NAMES.len());
@@ -124,6 +139,16 @@ mod tests {
     fn names_split_into_the_two_groups() {
         assert_eq!(NAMES.len(), N_SCALAR + N_ELUTION);
         assert_eq!(NAMES.len(), 9);
+    }
+
+    #[test]
+    fn prefilter_columns_are_distinct_members_of_names() {
+        let uniq: std::collections::HashSet<&str> = PREFILTER.iter().copied().collect();
+        assert_eq!(uniq.len(), PREFILTER.len());
+        for col in PREFILTER {
+            assert!(NAMES.contains(&col), "{col} missing from NAMES");
+        }
+        assert!(!PREFILTER.contains(&"im_error"));
     }
 
     #[test]

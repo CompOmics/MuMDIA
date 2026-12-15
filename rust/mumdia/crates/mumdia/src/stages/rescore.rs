@@ -3195,12 +3195,12 @@ const DEFAULT_PREFILTER_FEATURES: &[&str] = &[
 ];
 
 /// The prefilter's columns: `rescore.prefilter_features`, or unset the default list, followed by
-/// the Q1-consistency columns of `q1consist::PREFILTER` that the competed table carries
-/// (`features.q1_consistency` on). Without them the prefilter removes real PSMs whose strongest
-/// evidence is the Q1 consistency of their fragments before the classifier sees it: on ZT Scan
-/// REP01, four NN seeds, adding them gave +0.7 points of human precursors at a matched
-/// entrapment FDP on top of the family (docs/37_ztscan.md, section 5). A table without the
-/// family has none of them, so its list is the default.
+/// the Q1-consistency columns of `q1consist::PREFILTER` (`features.q1_consistency` on) and the
+/// ion-mobility columns of `features::im::PREFILTER` (`features.im_features` on) that the
+/// competed table carries. Without them the prefilter drops candidates without seeing Q1 or 1/K0
+/// consistency: on ZT Scan REP01, four NN seeds, adding `q1consist::PREFILTER` gave +0.7 points of
+/// human precursors at a matched entrapment FDP on top of the family (docs/37_ztscan.md,
+/// section 5). A table without those families has none of them, so its list is the default.
 fn prefilter_columns(cfg: &RescoreConfig, available: &[String]) -> Vec<String> {
     match &cfg.prefilter_features {
         Some(v) => v.clone(),
@@ -3211,6 +3211,7 @@ fn prefilter_columns(cfg: &RescoreConfig, available: &[String]) -> Vec<String> {
                 super::q1consist::PREFILTER
                     .iter()
                     .copied()
+                    .chain(super::features::im::PREFILTER.iter().copied())
                     .filter(|c| available.iter().any(|a| a == c)),
             )
             .map(|s| s.to_string())

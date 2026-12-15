@@ -59,6 +59,8 @@ pub struct PassExtras<'a> {
     /// Traces recorded beyond the RT window for quantification. Set on every second-pass
     /// run, 3D or 4D, under a fixed quant integration window and `extract.emit_rt_window`.
     pub trace_pad: Option<extract::TracePad>,
+    /// Pre-existing mass calibration JSON to reuse instead of `{seed}.masscal.json`.
+    pub mass_cal: Option<&'a str>,
 }
 
 /// The chain's outputs, by path.
@@ -473,12 +475,18 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
     // the `cal.json` just written. Like retrace, the RT bootstrap pass, which only collects
     // anchors, skips it, unless that pass's extract decides per fragment
     // (`extract.q1_fragments`), which reads the calibration and the tolerances it learns.
+    if let Some(mc) = extras.mass_cal {
+        info!(run_out = out_dir, mass_cal = %mc, "chain: reusing provided mass calibration");
+    }
     let q1_dec = cfg.features.q1_deconvolved.on();
     if cfg.rt_im_train.q1_calibrate.on()
         && (retrace_allowed || cfg.extract.q1_fragments.on() || q1_dec)
     {
         info!(stage = %"q1-calibrate", "run: stage start");
-        let mass_cal = format!("{seed}.masscal.json");
+        let mass_cal = extras
+            .mass_cal
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{seed}.masscal.json"));
         crate::stages::q1cal::run(crate::stages::q1cal::Q1CalParams {
             seed_psms: seed,
             ms2: &co.ms2,
@@ -507,10 +515,12 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
 
     let psms = d("psms_extracted.parquet");
     let chrom = d("chromatograms.parquet");
-    // The bootstrap search's mass calibration when it fitted one, else the seed's.
-    let mass_cal = recal
-        .as_ref()
-        .and_then(|r| r.mass_cal.clone())
+    // The caller's override when provided, else the bootstrap search's mass calibration, else
+    // the seed's.
+    let mass_cal = extras
+        .mass_cal
+        .map(str::to_string)
+        .or_else(|| recal.as_ref().and_then(|r| r.mass_cal.clone()))
         .unwrap_or_else(|| format!("{seed}.masscal.json"));
     // Under `retrace.enabled`, extract writes its centroid traces aside, with their
     // per-point 1/K0, and retrace writes `chromatograms.parquet` from the raw events, so
