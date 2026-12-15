@@ -2365,6 +2365,7 @@ fn real_main() -> Result<()> {
                 out_fragments: &out_fragments,
                 pair_linked: !no_pair_link,
                 overrides: None,
+                frag_intensity_overrides: None,
             })?;
             println!(
                 "sub-library: {} precursors ({} targets, {} decoys) and {} fragment rows from \

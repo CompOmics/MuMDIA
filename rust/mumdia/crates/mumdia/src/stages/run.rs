@@ -570,6 +570,7 @@ pub fn run(p: RunParams) -> Result<()> {
                 out_fragments: &sf,
                 pair_linked: false,
                 overrides: None,
+                frag_intensity_overrides: None,
             })?;
             info!(
                 library = st.library_precursors,

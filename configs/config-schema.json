@@ -4207,6 +4207,37 @@
       "source_struct": "MbrConfig"
     },
     {
+      "path": "mbr.second_pass_empirical_spectra",
+      "name": "second_pass_empirical_spectra",
+      "section": "mbr",
+      "rust_type": "EmpiricalSpectra",
+      "kind": "enum",
+      "optional": false,
+      "default": "shrink",
+      "default_text": "`shrink`",
+      "help": "Under `strategy = second_pass`: how to update library `predicted_intensity` in the empirical library from first-pass apex chromatograms (`off`, `shrink`, `replace`). Paired decoys receive the target's empirical intensity distribution sorted by decoy rank so target and decoy stay matched. Default `shrink`.",
+      "gates": [],
+      "source_struct": "MbrConfig",
+      "choices": [
+        "off",
+        "shrink",
+        "replace"
+      ]
+    },
+    {
+      "path": "mbr.second_pass_empirical_spectra_prior",
+      "name": "second_pass_empirical_spectra_prior",
+      "section": "mbr",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": 1.0,
+      "default_text": "1.0",
+      "help": "Empirical Bayes prior pseudo-count `c` for `second_pass_empirical_spectra = shrink`: `(n_obs * emp + c * pred) / (n_obs + c)`. Default `1.0`; omitted from canonical config.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
       "path": "experiment.parallel_runs",
       "name": "parallel_runs",
       "section": "experiment",

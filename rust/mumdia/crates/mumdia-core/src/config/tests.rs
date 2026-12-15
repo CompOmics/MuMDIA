@@ -3282,3 +3282,56 @@ fn phase2_sensitivity_knobs_default_out_of_canonical_and_validate() {
     assert!(c.contains(r#""dynamic_mass_tol":false"#), "{c}");
     assert!(c.contains(r#""ms1_mass_error":false"#), "{c}");
 }
+
+#[test]
+fn phase3_sensitivity_knobs_default_out_of_canonical_and_validate() {
+    let d = Config::default();
+    assert_eq!(
+        d.mbr.second_pass_empirical_spectra,
+        crate::config::EmpiricalSpectra::Shrink
+    );
+    let canon = d.canonical_json();
+    assert!(
+        canon.contains(r#""second_pass_empirical_spectra":"shrink""#),
+        "second_pass_empirical_spectra missing from default canonical JSON: {canon}"
+    );
+    assert!(
+        !canon.contains("second_pass_empirical_spectra_prior"),
+        "second_pass_empirical_spectra_prior leaked into default canonical JSON: {canon}"
+    );
+
+    for bad in [
+        r#"{"mbr":{"second_pass_empirical_spectra_prior":0.0}}"#,
+        r#"{"mbr":{"second_pass_empirical_spectra_prior":-1.5}}"#,
+    ] {
+        let err = Config::from_json(bad).expect_err("prior <= 0 must be rejected");
+        assert!(
+            format!("{err}").contains("second_pass_empirical_spectra_prior"),
+            "{err}"
+        );
+    }
+
+    let off = Config::from_json(
+        r#"{"mbr":{"second_pass_empirical_spectra":"off","second_pass_empirical_spectra_prior":2.5}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        off.mbr.second_pass_empirical_spectra,
+        crate::config::EmpiricalSpectra::Off
+    );
+    let c = off.canonical_json();
+    assert!(
+        c.contains(r#""second_pass_empirical_spectra":"off""#),
+        "{c}"
+    );
+    assert!(
+        c.contains(r#""second_pass_empirical_spectra_prior":2.5"#),
+        "{c}"
+    );
+
+    let rep = Config::from_json(r#"{"mbr":{"second_pass_empirical_spectra":"replace"}}"#).unwrap();
+    assert_eq!(
+        rep.mbr.second_pass_empirical_spectra,
+        crate::config::EmpiricalSpectra::Replace
+    );
+}

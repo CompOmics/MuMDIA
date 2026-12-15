@@ -1720,6 +1720,10 @@ fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
 }
 
+/// A number left at 1.0, omitted from the canonical configuration at its default.
+fn is_one_f64(v: &f64) -> bool {
+    *v == 1.0
+}
 /// A switch of the ZT Scan analysis (docs/37_ztscan.md, "Automatic for ZT Scan files"):
 /// `"auto"` (the default), `true` or `false`.
 ///
@@ -4487,7 +4491,38 @@ pub struct MbrConfig {
     /// offset and learned tolerance) in the second pass instead of re-learning a wider tolerance
     /// from the smaller second-pass seed. Default `true`.
     pub second_pass_reuse_mass_cal: bool,
+    /// Under `strategy = second_pass`: how to update library `predicted_intensity` in the
+    /// empirical library from first-pass apex chromatograms (`off`, `shrink`, `replace`).
+    /// Paired decoys receive the target's empirical intensity distribution sorted by decoy rank
+    /// so target and decoy stay matched. Default `shrink`.
+    pub second_pass_empirical_spectra: EmpiricalSpectra,
+    /// Empirical Bayes prior pseudo-count `c` for `second_pass_empirical_spectra = shrink`:
+    /// `(n_obs * emp + c * pred) / (n_obs + c)`. Default `1.0`; omitted from canonical config.
+    #[serde(skip_serializing_if = "is_one_f64")]
+    pub second_pass_empirical_spectra_prior: f64,
 }
+
+/// How the empirical library of `mbr.strategy = second_pass` updates fragment
+/// `predicted_intensity` from first-pass apex observations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmpiricalSpectra {
+    /// Keep the original library `predicted_intensity` unchanged.
+    Off,
+    /// Shrink cross-run median observed spectrum toward predicted: `(n * emp + c * pred) / (n + c)` (default).
+    #[default]
+    Shrink,
+    /// Replace `predicted_intensity` directly with the cross-run median observed spectrum.
+    Replace,
+}
+
+impl EmpiricalSpectra {
+    /// Whether this is `off` (leaves predicted fragment intensities unchanged).
+    pub fn is_off(&self) -> bool {
+        matches!(self, EmpiricalSpectra::Off)
+    }
+}
+
 impl Default for MbrConfig {
     fn default() -> Self {
         Self {
@@ -4503,6 +4538,8 @@ impl Default for MbrConfig {
             second_pass_gate_min_score: Some(0.0),
             second_pass_presence_min_fragments: None,
             second_pass_reuse_mass_cal: true,
+            second_pass_empirical_spectra: EmpiricalSpectra::Shrink,
+            second_pass_empirical_spectra_prior: 1.0,
         }
     }
 }
@@ -6941,6 +6978,22 @@ impl Config {
                 strategy = ?self.mbr.strategy,
                 "mbr.second_pass_reuse_mass_cal is set but mbr.strategy is not second_pass: \
                  there is no second-pass extraction, and the setting has no effect"
+            );
+        }
+        if !self.mbr.second_pass_empirical_spectra_prior.is_finite()
+            || self.mbr.second_pass_empirical_spectra_prior <= 0.0
+        {
+            return Err(Invalid(
+                "mbr.second_pass_empirical_spectra_prior must be finite and > 0".into(),
+            ));
+        }
+        if self.mbr.strategy != MbrStrategy::SecondPass
+            && self.mbr.second_pass_empirical_spectra != d.second_pass_empirical_spectra
+        {
+            tracing::warn!(
+                strategy = ?self.mbr.strategy,
+                "mbr.second_pass_empirical_spectra is set but mbr.strategy is not second_pass: \
+                 there is no second-pass library, and the setting has no effect"
             );
         }
         // The second pass's library is cut at `q_anchor`, and that cut is also the report's:

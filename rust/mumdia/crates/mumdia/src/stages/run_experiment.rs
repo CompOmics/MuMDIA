@@ -351,18 +351,26 @@ fn search_second_pass(
     uncut: Option<crate::sched::RunConcurrency>,
     par: usize,
 ) -> Result<Option<SecondPassOut>> {
-    // The first pass's extracted rows, by source, for the consensus 1/K0.
+    // The first pass's extracted rows and chromatograms, by source, for the consensus 1/K0
+    // and optional empirical Pass 2 spectra.
     let first_psms: Vec<String> = run_dirs
         .iter()
         .map(|d| format!("{d}/psms_extracted.parquet"))
+        .collect();
+    let first_chroms: Vec<String> = run_dirs
+        .iter()
+        .map(|d| format!("{d}/chromatograms.parquet"))
         .collect();
     let library = second_pass::build_library(&second_pass::BuildParams {
         scored: first_scored,
         lib_precursors: lib_p,
         lib_fragments: lib_f,
         psms_extracted: &first_psms,
+        chromatograms: &first_chroms,
         out_dir: &format!("{out}/library"),
         q: cfg.mbr.q_anchor,
+        empirical_spectra: cfg.mbr.second_pass_empirical_spectra,
+        empirical_spectra_prior: cfg.mbr.second_pass_empirical_spectra_prior,
     })?;
     if library.targets == 0 {
         return Ok(None);

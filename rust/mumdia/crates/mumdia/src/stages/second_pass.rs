@@ -29,7 +29,7 @@
 //! against nulls rather than assumed (docs/12, "Second pass"). [`diagnose`] measures it
 //! against the first pass after that rescore.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -39,7 +39,8 @@ use arrow::array::{
 use arrow::compute::cast;
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
-use mumdia_io::table::{write_table, Col, TableFile};
+use mumdia_core::config::EmpiricalSpectra;
+use mumdia_io::table::{write_table, Col, ListF32, TableFile};
 use rayon::prelude::*;
 use serde::Serialize;
 use tracing::{info, warn};
@@ -67,9 +68,16 @@ pub struct BuildParams<'a> {
     /// without the 1/K0 evidence (v2, every 3D run), a missing one, or an empty slice gives
     /// no consensus 1/K0.
     pub psms_extracted: &'a [String],
+    /// Each source's first-pass `chromatograms.parquet`, by `source`, read only when
+    /// `empirical_spectra != EmpiricalSpectra::Off`.
+    pub chromatograms: &'a [String],
     pub out_dir: &'a str,
     /// `mbr.q_anchor`.
     pub q: f64,
+    /// `mbr.second_pass_empirical_spectra`.
+    pub empirical_spectra: EmpiricalSpectra,
+    /// `mbr.second_pass_empirical_spectra_prior`.
+    pub empirical_spectra_prior: f64,
 }
 
 /// What [`build_library`] wrote, also recorded as `empirical_library.json` in its directory.
@@ -901,6 +909,380 @@ fn overrides_of(
         .collect()
 }
 
+/// Minimum positive normalized weight applied when replacing/shrinking `predicted_intensity`
+/// so downstream stages that gate fragment rows on `predicted_intensity > 0.0` (e.g.
+/// `retrace` and `mobilogram`) keep every fragment in the empirical library.
+const MIN_EMPIRICAL_INTENSITY: f64 = 1e-5;
+
+/// Row-group spans covering `want_cids` sorted ascending (`row_group_stats("candidate_id")`),
+/// falling back to `(0, tf.nrows)` when stats are absent or single-group.
+fn candidate_row_group_spans(tf: &TableFile, want_cids: &[u32]) -> Vec<(usize, usize)> {
+    let stats = tf.row_group_stats("candidate_id").unwrap_or_default();
+    if stats.len() > 1 && stats.iter().map(|s| s.rows).sum::<usize>() == tf.nrows {
+        let has_any = |lo: f64, hi: f64| {
+            let i = want_cids.partition_point(|&c| f64::from(c) < lo);
+            want_cids.get(i).is_some_and(|&c| f64::from(c) <= hi)
+        };
+        let mut out = Vec::new();
+        let mut first = 0usize;
+        for st in &stats {
+            let skip = matches!((st.min, st.max), (Some(lo), Some(hi)) if !has_any(lo, hi));
+            if !skip && st.rows > 0 {
+                out.push((first, st.rows));
+            }
+            first += st.rows;
+        }
+        out
+    } else {
+        vec![(0, tf.nrows)]
+    }
+}
+
+/// Extract empirical fragment intensities from first-pass apex chromatograms across contributing
+/// runs and return per-`candidate_id` `predicted_intensity` override vectors (in original
+/// `lib_fragments` row order) for both accepted entries and their rank-matched paired decoys.
+fn empirical_fragment_intensities(
+    p: &BuildParams,
+    scan: &Scan,
+    rows: &BTreeMap<u32, u32>,
+) -> Result<HashMap<u32, Vec<f32>>> {
+    if p.empirical_spectra.is_off() || rows.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if p.chromatograms.is_empty() {
+        warn!(
+            mode = ?p.empirical_spectra,
+            "second pass: empirical_spectra is on, but no chromatograms were provided; \
+             keeping library intensities"
+        );
+        return Ok(HashMap::new());
+    }
+
+    let mut target_to_decoys: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut need_cids: HashSet<u32> = HashSet::with_capacity(rows.len());
+    for (&row_cid, &entry_cid) in rows {
+        need_cids.insert(row_cid);
+        if row_cid != entry_cid {
+            target_to_decoys.entry(entry_cid).or_default().push(row_cid);
+        }
+    }
+    let mut need_sorted: Vec<u32> = need_cids.iter().copied().collect();
+    need_sorted.sort_unstable();
+
+    let ft = TableFile::open(p.lib_fragments)?;
+    let name_col = if ft.has_column("name") {
+        "name"
+    } else if ft.has_column("frag_name") {
+        "frag_name"
+    } else {
+        bail!(
+            "{}: missing fragment name column ('name' or 'frag_name')",
+            p.lib_fragments
+        );
+    };
+    let lib_cols = ["candidate_id", name_col, "predicted_intensity"];
+    let mut lib_frags: HashMap<u32, Vec<(String, f64)>> = HashMap::with_capacity(need_cids.len());
+    for (first, nrows) in candidate_row_group_spans(&ft, &need_sorted) {
+        let span;
+        let sub = if nrows == ft.nrows && first == 0 {
+            &ft
+        } else {
+            span = ft.span(first, nrows)?;
+            &span
+        };
+        for b in sub.batches(Some(&lib_cols), BATCH_ROWS)? {
+            let b = b?;
+            let cid = u32_col(&b, "candidate_id", p.lib_fragments)?;
+            let fname = str_col(&b, name_col, p.lib_fragments)?;
+            let pint = f64_col(&b, "predicted_intensity", p.lib_fragments)?;
+            for i in 0..b.num_rows() {
+                let c = cid.value(i);
+                if !need_cids.contains(&c) {
+                    continue;
+                }
+                let nm = if fname.is_valid(i) {
+                    fname.value(i).to_string()
+                } else {
+                    String::new()
+                };
+                let pi = if pint.is_valid(i) && pint.value(i).is_finite() {
+                    pint.value(i).max(0.0)
+                } else {
+                    0.0
+                };
+                lib_frags.entry(c).or_default().push((nm, pi));
+            }
+        }
+    }
+
+    let mut target_sources: HashMap<u32, Vec<(u32, f64)>> = HashMap::new();
+    for (&(s, c), o) in &scan.obs {
+        if rows.contains_key(&c) {
+            target_sources.entry(c).or_default().push((s, o.rt));
+        }
+    }
+    for &t in &scan.entries {
+        if let std::collections::hash_map::Entry::Vacant(e) = target_sources.entry(t) {
+            if let Some(w) = scan.winner.get(&t) {
+                e.insert(vec![(w.source, w.rt)]);
+            }
+        }
+    }
+    let mut want_by_source: BTreeMap<u32, HashMap<u32, f64>> = BTreeMap::new();
+    for (&c, list) in &target_sources {
+        for &(s, rt) in list {
+            want_by_source.entry(s).or_default().insert(c, rt);
+        }
+    }
+
+    let source_list: Vec<(u32, HashMap<u32, f64>)> = want_by_source.into_iter().collect();
+    type SrcObs = HashMap<(u32, u32), HashMap<String, f64>>;
+    let per_source: Vec<Result<SrcObs>> = source_list
+        .into_par_iter()
+        .map(|(s, targets)| -> Result<SrcObs> {
+            let Some(path) = p.chromatograms.get(s as usize) else {
+                warn!(
+                    source = s,
+                    n_chroms = p.chromatograms.len(),
+                    "second pass: empirical_spectra missing chromatogram path for source; skipping"
+                );
+                return Ok(HashMap::new());
+            };
+            if targets.is_empty() || !std::path::Path::new(path).exists() {
+                if !targets.is_empty() {
+                    warn!(
+                        source = s,
+                        chromatograms = %path,
+                        "second pass: empirical_spectra chromatogram file missing; skipping source"
+                    );
+                }
+                return Ok(HashMap::new());
+            }
+            let tf = TableFile::open(path)
+                .with_context(|| format!("second pass: empirical_spectra {path}"))?;
+            if !tf.has_column("frag_name") {
+                warn!(
+                    chromatograms = %path,
+                    "second pass: chromatograms has no frag_name column; skipping source"
+                );
+                return Ok(HashMap::new());
+            }
+            let layout = crate::chromatograms::Layout::of(&tf)?;
+            let (rt_col, int_col) = (layout.rt_column(), layout.intensity_column());
+            let mut cols = vec!["candidate_id", "frag_name"];
+            cols.extend_from_slice(layout.trace_columns());
+
+            let mut want_cids: Vec<u32> = targets.keys().copied().collect();
+            want_cids.sort_unstable();
+            let mut out: SrcObs = HashMap::new();
+            for (first, nrows) in candidate_row_group_spans(&tf, &want_cids) {
+                let span;
+                let sub = if nrows == tf.nrows && first == 0 {
+                    &tf
+                } else {
+                    span = tf.span(first, nrows)?;
+                    &span
+                };
+                let mut dec = crate::chromatograms::Decoder::new();
+                for b in sub.batches(Some(&cols), 1 << 12)? {
+                    let b = b?;
+                    let cid = u32_col(&b, "candidate_id", path)?;
+                    let fname = str_col(&b, "frag_name", path)?;
+                    let rt_ix = b.schema().index_of(rt_col)?;
+                    let int_ix = b.schema().index_of(int_col)?;
+                    let rt = ListF32::of(b.column(rt_ix), rt_col)?;
+                    let inten = ListF32::of(b.column(int_ix), int_col)?;
+                    let trace = match layout {
+                        crate::chromatograms::Layout::V1 => None,
+                        crate::chromatograms::Layout::V2 => {
+                            Some(crate::chromatograms::TraceCols::of(&b)?)
+                        }
+                    };
+                    for k in 0..b.num_rows() {
+                        let c = cid.value(k);
+                        let rt_k = rt.row_slice(k, rt_col)?;
+                        let int_k = inten.row_slice(k, int_col)?;
+                        let Some(&apex_rt) = targets.get(&c) else {
+                            if let Some(t) = &trace {
+                                dec.skip(c, rt_k, int_k, t.offset(k), t.len(k))?;
+                            }
+                            continue;
+                        };
+                        let name = if fname.is_valid(k) {
+                            fname.value(k)
+                        } else {
+                            ""
+                        };
+                        if name.starts_with("ms1_") {
+                            if let Some(t) = &trace {
+                                dec.skip(c, rt_k, int_k, t.offset(k), t.len(k))?;
+                            }
+                            continue;
+                        }
+                        let (rt_row, int_row) = match &trace {
+                            None => (rt_k, int_k),
+                            Some(t) => dec.row(c, rt_k, int_k, t.offset(k), t.len(k))?,
+                        };
+                        if rt_row.is_empty() || name.is_empty() {
+                            continue;
+                        }
+                        let mut best_i = 0usize;
+                        let mut best_d = f64::MAX;
+                        for (idx, &t_rt) in rt_row.iter().enumerate() {
+                            let d = (t_rt as f64 - apex_rt).abs();
+                            if d < best_d {
+                                best_d = d;
+                                best_i = idx;
+                            }
+                        }
+                        if let Some(&v) = int_row.get(best_i) {
+                            let val = f64::from(v.max(0.0));
+                            if val > 0.0 && val.is_finite() {
+                                out.entry((s, c))
+                                    .or_default()
+                                    .entry(name.to_string())
+                                    .and_modify(|e| *e = e.max(val))
+                                    .or_insert(val);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .collect();
+    let mut chrom_obs: SrcObs = HashMap::new();
+    for res in per_source {
+        chrom_obs.extend(res?);
+    }
+
+    let mut frag_overrides: HashMap<u32, Vec<f32>> = HashMap::new();
+    let (mut targets_updated, mut decoys_updated) = (0u64, 0u64);
+    for &t in &scan.entries {
+        if !rows.contains_key(&t) {
+            continue;
+        }
+        let Some(lib_frags_t) = lib_frags.get(&t) else {
+            continue;
+        };
+        let m = lib_frags_t.len();
+        if m == 0 {
+            continue;
+        }
+        let sum_p: f64 = lib_frags_t.iter().map(|(_, p)| *p).sum();
+        let scale = if sum_p > 0.0 { sum_p } else { 1.0 };
+        let p_norm: Vec<f64> = lib_frags_t
+            .iter()
+            .map(|(_, p)| {
+                if sum_p > 0.0 {
+                    p / sum_p
+                } else {
+                    1.0 / m as f64
+                }
+            })
+            .collect();
+
+        let mut per_frag_runs: Vec<Vec<f64>> = vec![Vec::new(); m];
+        let mut n_valid_runs = 0usize;
+        if let Some(obs_srcs) = target_sources.get(&t) {
+            for &(s, _) in obs_srcs {
+                let Some(frag_map) = chrom_obs.get(&(s, t)) else {
+                    continue;
+                };
+                let mut run_vals = vec![0.0f64; m];
+                let mut sum_obs = 0.0f64;
+                for (k, (fname, _)) in lib_frags_t.iter().enumerate() {
+                    let v = frag_map.get(fname).copied().unwrap_or(0.0);
+                    run_vals[k] = v;
+                    sum_obs += v;
+                }
+                if sum_obs > 0.0 {
+                    n_valid_runs += 1;
+                    for k in 0..m {
+                        per_frag_runs[k].push(run_vals[k] / sum_obs);
+                    }
+                }
+            }
+        }
+        if n_valid_runs == 0 {
+            continue;
+        }
+        let mut med = vec![0.0f64; m];
+        let mut sum_med = 0.0f64;
+        for k in 0..m {
+            per_frag_runs[k].sort_by(f64::total_cmp);
+            med[k] = median_sorted(&per_frag_runs[k]);
+            sum_med += med[k];
+        }
+        if sum_med <= 0.0 {
+            continue;
+        }
+        for v in &mut med {
+            *v /= sum_med;
+        }
+        let n_f = n_valid_runs as f64;
+        let prior = p.empirical_spectra_prior;
+        let target_new: Vec<f32> = (0..m)
+            .map(|k| {
+                let w = match p.empirical_spectra {
+                    EmpiricalSpectra::Off => p_norm[k],
+                    EmpiricalSpectra::Replace => med[k],
+                    EmpiricalSpectra::Shrink => (n_f * med[k] + prior * p_norm[k]) / (n_f + prior),
+                };
+                (w.max(MIN_EMPIRICAL_INTENSITY) * scale) as f32
+            })
+            .collect();
+
+        // Rank-matched paired-decoy update: map the target's empirical intensity multiset onto
+        // the paired decoy's own predicted intensity ranking so target/decoy distributions stay
+        // matched without copying target peak positions.
+        let mut sorted_vals = target_new.clone();
+        sorted_vals.sort_by(|a, b| b.total_cmp(a));
+        if let Some(decoys) = target_to_decoys.get(&t) {
+            for &d in decoys {
+                let Some(lib_frags_d) = lib_frags.get(&d) else {
+                    continue;
+                };
+                let md = lib_frags_d.len();
+                if md == 0 {
+                    continue;
+                }
+                let mut rank_idx: Vec<usize> = (0..md).collect();
+                rank_idx.sort_by(|&a, &b| {
+                    lib_frags_d[b]
+                        .1
+                        .total_cmp(&lib_frags_d[a].1)
+                        .then(a.cmp(&b))
+                });
+                let mut decoy_new = vec![0.0f32; md];
+                for (r, &orig_k) in rank_idx.iter().enumerate() {
+                    let src_r = if md == m {
+                        r
+                    } else if md == 1 {
+                        0
+                    } else {
+                        (r * (m - 1)) / (md - 1)
+                    };
+                    decoy_new[orig_k] = sorted_vals[src_r];
+                }
+                frag_overrides.insert(d, decoy_new);
+                decoys_updated += 1;
+            }
+        }
+        frag_overrides.insert(t, target_new);
+        targets_updated += 1;
+    }
+
+    info!(
+        mode = ?p.empirical_spectra,
+        prior = p.empirical_spectra_prior,
+        targets_updated,
+        decoys_updated,
+        "second pass: empirical fragment intensities"
+    );
+    Ok(frag_overrides)
+}
+
 /// Build the empirical library of the second pass into `p.out_dir`
 /// (`lib_precursors.parquet`, `lib_fragments.parquet`, `empirical_library.json`). With no
 /// entry it writes only the summary and returns `targets == 0`; the caller then keeps the
@@ -1046,6 +1428,7 @@ pub fn build_library(p: &BuildParams) -> Result<EmpiricalLibrary> {
     let (rows, unpaired) = plan_rows(p.lib_precursors, &values)?;
     lib.entries_without_decoy = unpaired;
     let keep = overrides_of(&rows, &values);
+    let frag_overrides = empirical_fragment_intensities(p, &scan, &rows)?;
     let survivors: Vec<u32> = rows.keys().copied().collect();
     // The sub-library keeps the library's order, so the i-th kept row is new id i.
     lib.entry_of = rows.values().copied().collect();
@@ -1060,6 +1443,7 @@ pub fn build_library(p: &BuildParams) -> Result<EmpiricalLibrary> {
         // Pair-complete already: every entry and its paired decoy.
         pair_linked: false,
         overrides: Some(&keep),
+        frag_intensity_overrides: (!frag_overrides.is_empty()).then_some(&frag_overrides),
     })?;
     lib.targets = st.targets;
     lib.decoys = st.decoys;
@@ -1389,8 +1773,11 @@ mod tests {
             lib_precursors: &lp,
             lib_fragments: &lf,
             psms_extracted: &[],
+            chromatograms: &[],
             out_dir: &out,
             q: 0.01,
+            empirical_spectra: EmpiricalSpectra::Off,
+            empirical_spectra_prior: 1.0,
         })
         .unwrap();
         assert_eq!(lib.entries, 2);
@@ -1659,8 +2046,11 @@ mod tests {
             lib_precursors: &lp,
             lib_fragments: &lf,
             psms_extracted: &[],
+            chromatograms: &[],
             out_dir: &out,
             q: 0.01,
+            empirical_spectra: EmpiricalSpectra::Off,
+            empirical_spectra_prior: 1.0,
         })
         .unwrap();
         assert_eq!((lib.entries, lib.targets), (0, 0));
@@ -1820,8 +2210,11 @@ mod tests {
             lib_precursors: &lp,
             lib_fragments: &lf,
             psms_extracted: &psms,
+            chromatograms: &[],
             out_dir: &out,
             q: 0.01,
+            empirical_spectra: EmpiricalSpectra::Off,
+            empirical_spectra_prior: 1.0,
         })
         .unwrap();
         assert_eq!(
@@ -1887,8 +2280,11 @@ mod tests {
             lib_precursors: &lp,
             lib_fragments: &lf,
             psms_extracted: &psms,
+            chromatograms: &[],
             out_dir: &format!("{dir}/emp"),
             q: 0.01,
+            empirical_spectra: EmpiricalSpectra::Off,
+            empirical_spectra_prior: 1.0,
         })
         .unwrap();
         assert_eq!(
@@ -1921,8 +2317,11 @@ mod tests {
                 lib_precursors: &lp,
                 lib_fragments: &lf,
                 psms_extracted: psms,
+                chromatograms: &[],
                 out_dir: &out,
                 q: 0.01,
+                empirical_spectra: EmpiricalSpectra::Off,
+                empirical_spectra_prior: 1.0,
             })
             .unwrap();
             let bytes = |p: &str| std::fs::read(p).unwrap();
@@ -1961,8 +2360,11 @@ mod tests {
             lib_precursors: &lp,
             lib_fragments: &lf,
             psms_extracted: &psms,
+            chromatograms: &[],
             out_dir: &out,
             q: 0.01,
+            empirical_spectra: EmpiricalSpectra::Off,
+            empirical_spectra_prior: 1.0,
         })
         .unwrap();
         // First pass: run 0 and run 1 accepted targets 2..500 (entry 0 in neither).
@@ -2030,6 +2432,192 @@ mod tests {
         )
         .unwrap();
         assert!(diagnose(&lib, &bad, 2).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn empirical_spectra_shrink_and_replace_update_target_and_rank_match_decoy() {
+        use crate::chromatograms::{Encoder, Layout, Optional, Rows};
+        let dir = tmp("emp_spec");
+        let lp = format!("{dir}/prec.parquet");
+        let lf = format!("{dir}/frag.parquet");
+        // One pair: target 0 and paired decoy 1, 4 fragments each with distinct predicted ranks.
+        write_table(
+            &lp,
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 1]),
+                Col::U32("peptidoform_id".into(), vec![0, 0]),
+                Col::U32("base_peptide_id".into(), vec![0, 0]),
+                Col::Str("peptidoform".into(), vec!["PEP".into(), "PEP".into()]),
+                Col::I32("charge".into(), vec![2, 2]),
+                Col::F64("precursor_mz".into(), vec![500.0, 500.0]),
+                Col::F32("predicted_irt".into(), vec![-1.0, -1.0]),
+                Col::Str("label".into(), vec!["target".into(), "decoy".into()]),
+                Col::Str("protein".into(), vec!["P".into(), "P".into()]),
+            ],
+        )
+        .unwrap();
+        // Library normalized predictions for target 0: [0.4, 0.3, 0.2, 0.1] (sum = 1.0).
+        // Decoy 1 has rank order: y1 (0.10, rank 3), y2 (0.40, rank 0), y3 (0.20, rank 2), y4 (0.30, rank 1).
+        write_table(
+            &lf,
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 0, 0, 0, 1, 1, 1, 1]),
+                Col::F32(
+                    "frag_mz".into(),
+                    vec![200.0, 300.0, 400.0, 500.0, 205.0, 305.0, 405.0, 505.0],
+                ),
+                Col::F32(
+                    "predicted_intensity".into(),
+                    vec![0.4, 0.3, 0.2, 0.1, 0.1, 0.4, 0.2, 0.3],
+                ),
+                Col::Str(
+                    "name".into(),
+                    vec![
+                        "y1".into(),
+                        "y2".into(),
+                        "y3".into(),
+                        "y4".into(),
+                        "y1".into(),
+                        "y2".into(),
+                        "y3".into(),
+                        "y4".into(),
+                    ],
+                ),
+            ],
+        )
+        .unwrap();
+
+        let scored = format!("{dir}/scored.parquet");
+        write_table(
+            &scored,
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 0]),
+                Col::U32("source".into(), vec![0, 1]),
+                Col::Str("label".into(), vec!["target".into(), "target".into()]),
+                Col::F64("run_psm_q".into(), vec![0.001, 0.002]),
+                Col::F64("precursor_q".into(), vec![0.001, 0.001]),
+                Col::F64("apex_rt".into(), vec![100.0, 100.0]),
+            ],
+        )
+        .unwrap();
+
+        // Two runs with apex scans at RT 100.0:
+        // Run 0 normalized obs: [0.1, 0.2, 0.7, 0.0]; Run 1 normalized obs: [0.3, 0.2, 0.5, 0.0]
+        // Median across runs: [0.2, 0.2, 0.6, 0.0] (sum = 1.0; y4 hits MIN_EMPIRICAL_INTENSITY).
+        let run_obs = [
+            vec![100.0f32, 200.0, 700.0, 0.0],
+            vec![600.0f32, 400.0, 1000.0, 0.0],
+        ];
+        let mut chrom_paths = Vec::new();
+        for (s, obs) in run_obs.iter().enumerate() {
+            let p = format!("{dir}/chrom_{s}.parquet");
+            let mut enc = Encoder::new(64);
+            let mut rows_v2 = Rows::default();
+            let rt_axis = vec![98.0f32, 100.0, 102.0];
+            for (k, &v) in obs.iter().enumerate() {
+                let er = enc.encode(0, rt_axis.clone(), vec![0.0, v, 0.0]).unwrap();
+                rows_v2.cid.push(0);
+                rows_v2.name.push(format!("y{}", k + 1));
+                rows_v2.frag_mz.push(200.0 + k as f64 * 100.0);
+                rows_v2.frag_obs_mz.push(200.0 + k as f64 * 100.0);
+                rows_v2.predicted_intensity.push(1.0);
+                rows_v2.rt.push(er.rt);
+                rows_v2.intensity.push(er.intensity);
+                rows_v2.trace_offset.push(er.trace_offset);
+                rows_v2.trace_len.push(er.trace_len);
+            }
+            write_table(&p, rows_v2.into_cols(Layout::V2, Optional::ALL)).unwrap();
+            chrom_paths.push(p);
+        }
+
+        // 1. Off: original predicted intensities preserved untouched.
+        let lib_off = build_library(&BuildParams {
+            scored: &scored,
+            lib_precursors: &lp,
+            lib_fragments: &lf,
+            psms_extracted: &[],
+            chromatograms: &chrom_paths,
+            out_dir: &format!("{dir}/off"),
+            q: 0.01,
+            empirical_spectra: EmpiricalSpectra::Off,
+            empirical_spectra_prior: 1.0,
+        })
+        .unwrap();
+        assert_eq!(
+            TableFile::open(&lib_off.fragments)
+                .unwrap()
+                .f32("predicted_intensity")
+                .unwrap(),
+            vec![0.4, 0.3, 0.2, 0.1, 0.1, 0.4, 0.2, 0.3]
+        );
+
+        // 2. Replace: target gets [0.2, 0.2, 0.6, 1e-5], decoy gets sorted [0.6, 0.2, 0.2, 1e-5]
+        // mapped onto decoy rank order [3, 0, 2, 1] -> [1e-5, 0.6, 0.2, 0.2].
+        let lib_rep = build_library(&BuildParams {
+            scored: &scored,
+            lib_precursors: &lp,
+            lib_fragments: &lf,
+            psms_extracted: &[],
+            chromatograms: &chrom_paths,
+            out_dir: &format!("{dir}/replace"),
+            q: 0.01,
+            empirical_spectra: EmpiricalSpectra::Replace,
+            empirical_spectra_prior: 1.0,
+        })
+        .unwrap();
+        let rep_int = TableFile::open(&lib_rep.fragments)
+            .unwrap()
+            .f32("predicted_intensity")
+            .unwrap();
+        let want_t = [0.2f32, 0.2, 0.6, MIN_EMPIRICAL_INTENSITY as f32];
+        let want_d = [MIN_EMPIRICAL_INTENSITY as f32, 0.6, 0.2, 0.2];
+        for k in 0..4 {
+            assert!(
+                (rep_int[k] - want_t[k]).abs() < 1e-6,
+                "target[{k}]={}",
+                rep_int[k]
+            );
+            assert!(
+                (rep_int[4 + k] - want_d[k]).abs() < 1e-6,
+                "decoy[{k}]={}",
+                rep_int[4 + k]
+            );
+            assert!(rep_int[k] > 0.0 && rep_int[4 + k] > 0.0);
+        }
+
+        // 3. Shrink with prior=2.0, n_obs=2 -> 0.5 * med + 0.5 * pred = [0.3, 0.25, 0.4, 0.05].
+        // Sorted desc: [0.4, 0.3, 0.25, 0.05] -> decoy ranks [3, 0, 2, 1] -> [0.05, 0.4, 0.25, 0.3].
+        let lib_shr = build_library(&BuildParams {
+            scored: &scored,
+            lib_precursors: &lp,
+            lib_fragments: &lf,
+            psms_extracted: &[],
+            chromatograms: &chrom_paths,
+            out_dir: &format!("{dir}/shrink"),
+            q: 0.01,
+            empirical_spectra: EmpiricalSpectra::Shrink,
+            empirical_spectra_prior: 2.0,
+        })
+        .unwrap();
+        let shr_int = TableFile::open(&lib_shr.fragments)
+            .unwrap()
+            .f32("predicted_intensity")
+            .unwrap();
+        let want_st = [0.3f32, 0.25, 0.4, 0.05];
+        let want_sd = [0.05f32, 0.4, 0.25, 0.3];
+        for k in 0..4 {
+            assert!(
+                (shr_int[k] - want_st[k]).abs() < 1e-6,
+                "shrink target[{k}]={}",
+                shr_int[k]
+            );
+            assert!(
+                (shr_int[4 + k] - want_sd[k]).abs() < 1e-6,
+                "shrink decoy[{k}]={}",
+                shr_int[4 + k]
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }
