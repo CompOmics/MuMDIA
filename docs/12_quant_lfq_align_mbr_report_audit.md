@@ -287,6 +287,33 @@ from a library without annotations gains them by rewriting the report with an an
 library, or an imported library's side table, given to `mumdia report --experiment-dir <dir>
 --protein-annotations <path>`.
 
+#### Long precursor export
+
+Use `--long-tsv`, `--long-parquet` or both with `report --experiment-dir`. Each requested [long report](15_data_dictionary.md#long-precursor-report) contains one row per observed peptidoform ion per run. The existing wide `precursors.tsv` is always written separately.
+
+| Options | Standard (21 columns) | With `--include-fragments` (26 columns) |
+|---|---|---|
+| `--long-tsv` | `precursors_long.tsv` | `precursors_long_fragments.tsv` |
+| `--long-parquet` | `precursors_long.parquet` | `precursors_long_fragments.parquet` |
+
+```sh
+mumdia report --experiment-dir experiment/ --long-tsv
+mumdia report --experiment-dir experiment/ --long-tsv --include-fragments
+mumdia report --experiment-dir experiment/ --long-parquet --long-tsv --include-fragments
+```
+
+Both formats use the same columns and sort rows by peptidoform, charge and manifest run order. Use `--out-dir` to write elsewhere.
+
+**Memory.** The rows go out in batches, but every observation is built and held first, because the sort that keeps one row per run and peptidoform ion needs all of them. Repeated strings (`protein`, `quant_status`, `rollup_method`, `fragment_name`) are interned and fragments live in one contiguous arena (24 bytes per fragment, no per-fragment heap allocation), so reckon on roughly 0.2 KB a row without fragments and about 0.4–0.5 KB a row with `--include-fragments` (~10 fragments/precursor): tens of megabytes for a handful of runs, around 0.5–0.6 GB for twelve runs of 100,000 precursors with fragments, and linear from there. Two transient peaks sit on top: the pooled scored table's columns are read in full before any row is built, and one run's whole fragment table is held while its rows are distributed. The sort key would allow streaming per peptidoform ion, which would remove the ceiling, but that is not what this writer does.
+
+The experiment-wide precursor threshold or an accepted transfer admits the precursor. The long table includes the winner and run observations with a saved quant row, a passing `run_psm_q` or an accepted transfer. For repeated observations of the same key in one run, the largest measured quantity wins, then the lowest run q, then the highest score, then input order. A missing quant row has null quantities and status `no_quant_row`.
+
+The peptidoform and charge together identify a peptidoform ion. The report copies the saved raw and normalised quantities at full precision. If a normalisation table is missing, only that run has null `quantity_normalised` and `normalisation_log2_shift` in the long report. The wide report still requires a complete set of tables for its `recipe_<run>` columns. The search, fragment selection and rollup stay unchanged.
+
+For fragment lists, enable `"quant": {"fragment_detail": true}` when searching and request `--include-fragments` when reporting. The report reads only the final `quant_fragments[run]` artifacts recorded in the manifest. All lists share the saved order and include unselected fragments. Missing detail leaves that run’s fragment fields null and raises a warning. Older v1 tables supply all fields except apex intensities. A declared v2 table must contain `apex_intensity`, though individual samples can be null. When the manifest omits the version, the report checks for the column. Without `--include-fragments`, the report skips reading fragment tables.
+
+For fragment and normalisation tables, the long report checks the corresponding run directory under `--experiment-dir` first before falling back to the recorded manifest path, and verifies whichever file it finds against the manifest content hash when available. That keeps copied experiments reading their own verified tables even if the original directory was later overwritten. A hash mismatch or missing table triggers a single warning and leaves the affected fields null.
+
 ### audit
 Consumes `library_precursors.parquet` (the full search space) plus `psms`
 (extract), `competed` (compete), `scored` (rescore). Extract writes no per-candidate

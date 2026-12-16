@@ -1019,8 +1019,17 @@ Options:
       --experiment-dir <EXPERIMENT_DIR>
           A `run-experiment` output directory: rewrite its experiment-wide peptides.tsv, precursors.tsv and proteins.tsv (one quantity column per run) from the pooled scored table, per-run quantities and cross-run LFQ named in its experiment_manifest.json, at another --q if wanted
 
+      --long-parquet
+          Also write precursors_long.parquet, one row per observed precursor and run, beside the wide precursors.tsv
+
+      --long-tsv
+          Also write precursors_long.tsv, the same rows with semicolon-separated lists. Can be combined with --long-parquet
+
+      --include-fragments
+          Add saved fragment lists and the rollup method to each row of the long report, which is then written as precursors_long_fragments.tsv or precursors_long_fragments.parquet for the requested formats
+
       --out-dir <OUT_DIR>
-          Where the three TSVs go. Defaults to --experiment-dir in experiment mode
+          Where the reports go. Defaults to --experiment-dir in experiment mode
 
       --peptide-quant <PEPTIDE_QUANT>
 

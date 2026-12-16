@@ -845,6 +845,7 @@ enum Cmd {
     /// peptides.tsv is selected on peptide_q_value (about one precursor per base
     /// peptide), precursors.tsv on precursor_q (every accepted peptidoform + charge),
     /// proteins.tsv on pg_q_value.
+    #[command(group(clap::ArgGroup::new("long_format").args(["long_parquet", "long_tsv"]).multiple(true)))]
     Report {
         /// A single run's scored table. Either this or --experiment-dir.
         #[arg(
@@ -859,7 +860,20 @@ enum Cmd {
         /// experiment_manifest.json, at another --q if wanted.
         #[arg(long)]
         experiment_dir: Option<String>,
-        /// Where the three TSVs go. Defaults to --experiment-dir in experiment mode.
+        /// Also write precursors_long.parquet, one row per observed precursor and run,
+        /// beside the wide precursors.tsv.
+        #[arg(long, requires = "experiment_dir")]
+        long_parquet: bool,
+        /// Also write precursors_long.tsv, the same rows with semicolon-separated lists.
+        /// Can be combined with --long-parquet.
+        #[arg(long, requires = "experiment_dir")]
+        long_tsv: bool,
+        /// Add saved fragment lists and the rollup method to each row of the long report,
+        /// which is then written as precursors_long_fragments.tsv or
+        /// precursors_long_fragments.parquet for the requested formats.
+        #[arg(long, requires = "long_format")]
+        include_fragments: bool,
+        /// Where the reports go. Defaults to --experiment-dir in experiment mode.
         #[arg(long, required_unless_present = "experiment_dir")]
         out_dir: Option<String>,
         #[arg(long, conflicts_with = "experiment_dir")]
@@ -1785,6 +1799,134 @@ fn in_experiment_dir(exp: &str, recorded: &str) -> String {
             || recorded.to_string(),
             |found| found.to_string_lossy().into_owned(),
         )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TableLookup {
+    Found(String),
+    Missing,
+    HashMismatch,
+}
+
+/// A relocated per-run table must stay under its run directory. A file with
+/// the same name at the experiment root can belong to an unrelated run, and candidate ids
+/// overlap between runs, so [`in_experiment_dir`]'s longest-existing-tail rule is too
+/// loose for these two and is deliberately not used here.
+///
+/// When an experiment has been copied on the same machine, its own `<exp>/<run>/<name>`
+/// is checked before any external absolute path recorded in the manifest, so regenerating
+/// the original directory does not break or contaminate the copy. Both local and recorded
+/// paths are verified against the manifest content hash when one is present.
+fn long_run_table(
+    exp: &str,
+    run: &str,
+    recorded: &str,
+    artifact: &serde_json::Value,
+    kind: &str,
+) -> Result<TableLookup> {
+    use std::path::Path;
+    let original = Path::new(recorded);
+    // A relative recorded path belongs to the experiment, not to whatever directory the
+    // command was started in, where a file of the same name would be a stranger.
+    let as_recorded = if original.is_absolute() {
+        original.to_path_buf()
+    } else {
+        Path::new(exp).join(original)
+    };
+    let hash = artifact["content_hash"].as_str().filter(|h| !h.is_empty());
+    let verified = |path: String, what: &str| -> Result<TableLookup> {
+        let Some(want) = hash else {
+            return Ok(TableLookup::Found(path));
+        };
+        if mumdia_io::hash::blake3_file(&path)? != want {
+            tracing::warn!(
+                run,
+                path,
+                table = kind,
+                "long report: ignoring {what} {kind} table with a different manifest hash"
+            );
+            return Ok(TableLookup::HashMismatch);
+        }
+        Ok(TableLookup::Found(path))
+    };
+    let moved = original
+        .file_name()
+        .map(|name| Path::new(exp).join(run).join(name));
+    if let Some(local) = &moved {
+        if local.is_file() {
+            let what = if *local == as_recorded {
+                "recorded"
+            } else {
+                "relocated"
+            };
+            return verified(local.to_string_lossy().into_owned(), what);
+        }
+    }
+    if as_recorded.is_file() {
+        return verified(as_recorded.to_string_lossy().into_owned(), "recorded");
+    }
+    Ok(TableLookup::Missing)
+}
+
+fn long_report_inputs(
+    exp: &str,
+    artifacts: &serde_json::Value,
+    runs: &[String],
+    normalised: &[serde_json::Value],
+    include_fragments: bool,
+) -> Result<Vec<stages::report::LongRunInputs>> {
+    anyhow::ensure!(
+        normalised.is_empty() || normalised.len() == runs.len(),
+        "precursor report: {} normalised tables for {} runs",
+        normalised.len(),
+        runs.len()
+    );
+    let mut inputs = Vec::with_capacity(runs.len());
+    for (i, run) in runs.iter().enumerate() {
+        let mut input = stages::report::LongRunInputs::default();
+        if !normalised.is_empty() {
+            let lookup = match normalised[i].as_str() {
+                Some(path) => {
+                    let record = &artifacts[format!("peptide_quant_normalised[{run}]")];
+                    long_run_table(exp, run, path, record, "normalisation")?
+                }
+                None => TableLookup::Missing,
+            };
+            match lookup {
+                TableLookup::Found(path) => input.normalised = Some(path),
+                TableLookup::Missing => tracing::warn!(
+                    run,
+                    "long report: missing normalisation table, quantity_normalised and normalisation_log2_shift are null"
+                ),
+                TableLookup::HashMismatch => {}
+            }
+        }
+        if include_fragments {
+            let record = &artifacts[format!("quant_fragments[{run}]")];
+            if let Some(path) = record["path"].as_str() {
+                if let Some(version) = record.get("schema_version") {
+                    input.fragment_version = Some(version.as_u64().with_context(|| {
+                        format!("invalid quant_fragments schema_version for run {run}")
+                    })?);
+                }
+                match long_run_table(exp, run, path, record, "quant_fragments")? {
+                    TableLookup::Found(found) => input.fragments = Some(found),
+                    TableLookup::Missing => {
+                        tracing::warn!(
+                            run,
+                            "long report: recorded quant_fragments table is missing, fragment fields are null"
+                        );
+                        input.fragments_unavailable = true;
+                    }
+                    TableLookup::HashMismatch => {
+                        input.fragments_unavailable = true;
+                    }
+                }
+            }
+        }
+        inputs.push(input);
+    }
+    Ok(inputs)
 }
 
 /// `<exp>/experiment_manifest.json`, parsed, with its path for messages. Refused without
@@ -3152,6 +3294,9 @@ fn real_main() -> Result<()> {
             );
         }
         Cmd::Report {
+            long_parquet,
+            long_tsv,
+            include_fragments,
             psms_scored,
             experiment_dir,
             out_dir,
@@ -3187,21 +3332,27 @@ fn real_main() -> Result<()> {
                 let peptide_quants = heres(strs("peptide_quants")?);
                 // The cross-run normalisation's tables, when it ran and they are still there
                 // (a pruned output directory keeps the report inputs but may lack these).
-                let normalised: Vec<String> = e
-                    .get("cross_run_normalisation")
-                    .and_then(|n| n.get("peptide_quants_normalised"))
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str()).map(here).collect())
+                let normalised_paths = e["cross_run_normalisation"]["peptide_quants_normalised"]
+                    .as_array()
+                    .map(Vec::as_slice)
                     .unwrap_or_default();
-                let normalised = if normalised.iter().all(|f| std::path::Path::new(f).is_file()) {
-                    normalised
-                } else {
-                    tracing::warn!(
-                        "report: a peptide_quant_normalised table the manifest names is missing; \
-                         precursors.tsv is written without the recipe_<run> columns"
-                    );
-                    Vec::new()
-                };
+                // The wide report writes recipe columns only for a complete set.
+                // Keep manifest positions intact for the long report below.
+                let normalised = normalised_paths
+                    .iter()
+                    .map(|x| {
+                        x.as_str()
+                            .map(here)
+                            .filter(|p| std::path::Path::new(p).is_file())
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_else(|| {
+                        tracing::warn!(
+                            "report: a peptide_quant_normalised table the manifest names is missing; \
+                             precursors.tsv is written without the recipe_<run> columns"
+                        );
+                        Vec::new()
+                    });
                 let scored = here(
                     e.get("scored_for_quant")
                         .and_then(|v| v.as_str())
@@ -3258,22 +3409,49 @@ fn real_main() -> Result<()> {
                 let prec_lfq = lfq
                     .as_deref()
                     .and_then(mumdia::quant_lfq::precursor_lfq_sibling);
-                let counts = stages::report::run_experiment(
-                    stages::report::ExperimentReportParams {
-                        scored: &scored,
-                        run_names: &runs,
-                        peptide_quants: &peptide_quants,
-                        protein_lfq: lfq.as_deref(),
-                        precursor_lfq: prec_lfq.as_deref(),
-                        peptide_quants_normalised: &normalised,
-                        out_peptides: &pep,
-                        out_proteins: &prot,
-                        out_precursors: Some(&prec),
-                        q_threshold: q,
-                        protein_annotations: annotations.as_deref(),
-                    },
-                    loc.as_ref(),
-                )?;
+                let params = stages::report::ExperimentReportParams {
+                    scored: &scored,
+                    run_names: &runs,
+                    peptide_quants: &peptide_quants,
+                    protein_lfq: lfq.as_deref(),
+                    precursor_lfq: prec_lfq.as_deref(),
+                    peptide_quants_normalised: &normalised,
+                    out_peptides: &pep,
+                    out_proteins: &prot,
+                    out_precursors: Some(&prec),
+                    q_threshold: q,
+                    protein_annotations: annotations.as_deref(),
+                };
+                if long_parquet || long_tsv {
+                    let inputs = long_report_inputs(
+                        &exp,
+                        &m["artifacts"],
+                        &runs,
+                        normalised_paths,
+                        include_fragments,
+                    )?;
+                    // `precursors_long`, not `precursor`: `precursors.tsv` is the wide
+                    // report in the same directory, and one letter must not be the only
+                    // thing telling them apart.
+                    let stem = if include_fragments {
+                        "precursors_long_fragments"
+                    } else {
+                        "precursors_long"
+                    };
+                    let parquet_path = long_parquet.then(|| format!("{out}/{stem}.parquet"));
+                    let tsv_path = long_tsv.then(|| format!("{out}/{stem}.tsv"));
+                    let n = stages::report::write_long_precursors(
+                        &params,
+                        &inputs,
+                        include_fragments,
+                        parquet_path.as_deref(),
+                        tsv_path.as_deref(),
+                    )?;
+                    for path in [parquet_path, tsv_path].into_iter().flatten() {
+                        println!("MuMDIA: {n} precursor observations in {path}");
+                    }
+                }
+                let counts = stages::report::run_experiment(params, loc.as_ref())?;
                 let (n_pep, n_prot) = (counts.peptide_rows, counts.protein_groups);
                 println!(
                     "MuMDIA: {n_pep} precursors, {n_prot} protein groups at experiment-wide \

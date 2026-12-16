@@ -522,3 +522,97 @@ fn pooling_refuses_a_search_with_an_unfinished_band_and_names_it() {
     assert!(complete_bands(&empty.to_string_lossy(), false).is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn long_run_table_prefers_verified_local_copy_and_flags_hash_mismatch() {
+    let root = std::env::temp_dir().join(format!("mumdia-long-run-table-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let orig = root.join("orig");
+    let copy = root.join("copy");
+    std::fs::create_dir_all(orig.join("r0")).unwrap();
+    std::fs::create_dir_all(copy.join("r0")).unwrap();
+
+    let orig_file = orig.join("r0").join("quant_fragments.parquet");
+    let copy_file = copy.join("r0").join("quant_fragments.parquet");
+    std::fs::write(&orig_file, b"original-bytes").unwrap();
+    std::fs::write(&copy_file, b"original-bytes").unwrap();
+    let want_hash = mumdia_io::hash::blake3_file(&orig_file.to_string_lossy()).unwrap();
+    let artifact = serde_json::json!({
+        "path": orig_file.to_string_lossy(),
+        "content_hash": want_hash,
+        "schema_version": 2,
+    });
+
+    // Simulate the original experiment being regenerated after copying: the original
+    // file now has a different hash, while the copy's own `<copy>/r0/quant_fragments.parquet`
+    // still matches the copy's manifest hash and must be selected.
+    std::fs::write(&orig_file, b"regenerated-orig-bytes").unwrap();
+    assert_eq!(
+        long_run_table(
+            &copy.to_string_lossy(),
+            "r0",
+            &orig_file.to_string_lossy(),
+            &artifact,
+            "quant_fragments",
+        )
+        .unwrap(),
+        TableLookup::Found(copy_file.to_string_lossy().into_owned())
+    );
+
+    // If the copy's own local file is stale/corrupted, reject it rather than falling back.
+    std::fs::write(&copy_file, b"corrupted-copy-bytes").unwrap();
+    assert_eq!(
+        long_run_table(
+            &copy.to_string_lossy(),
+            "r0",
+            &orig_file.to_string_lossy(),
+            &artifact,
+            "quant_fragments",
+        )
+        .unwrap(),
+        TableLookup::HashMismatch
+    );
+
+    // `long_report_inputs` sets `fragments_unavailable = true` when a recorded table is
+    // rejected or missing, and leaves it `false` when no table was recorded at all.
+    let artifacts = serde_json::json!({
+        "quant_fragments[r0]": artifact,
+    });
+    let runs = vec!["r0".to_string(), "r1".to_string()];
+    let inputs = long_report_inputs(&copy.to_string_lossy(), &artifacts, &runs, &[], true).unwrap();
+    assert!(inputs[0].fragments.is_none());
+    assert!(inputs[0].fragments_unavailable);
+    assert!(inputs[1].fragments.is_none());
+    assert!(!inputs[1].fragments_unavailable);
+
+    // If local copy is removed and recorded file is restored, external recorded path works.
+    std::fs::remove_file(&copy_file).unwrap();
+    std::fs::write(&orig_file, b"original-bytes").unwrap();
+    assert_eq!(
+        long_run_table(
+            &copy.to_string_lossy(),
+            "r0",
+            &orig_file.to_string_lossy(),
+            &artifact,
+            "quant_fragments",
+        )
+        .unwrap(),
+        TableLookup::Found(orig_file.to_string_lossy().into_owned())
+    );
+
+    // Both removed -> Missing.
+    std::fs::remove_file(&orig_file).unwrap();
+    assert_eq!(
+        long_run_table(
+            &copy.to_string_lossy(),
+            "r0",
+            &orig_file.to_string_lossy(),
+            &artifact,
+            "quant_fragments",
+        )
+        .unwrap(),
+        TableLookup::Missing
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

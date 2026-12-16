@@ -2574,3 +2574,283 @@ fn protein_annotations_fill_the_three_columns_and_change_nothing_else() {
     check(&dirs[0], &dirs[1]);
     same(&dirs[1], &dirs[2]);
 }
+
+#[test]
+fn long_report_keeps_pooled_quantities_and_their_own_run_scores() {
+    let scored = tmp("long_scored.parquet");
+    write_table(
+        &scored,
+        vec![
+            Col::U32("candidate_id".into(), vec![7, 7, 9, 10, 11]),
+            Col::U32("source".into(), vec![0, 1, 1, 1, 1]),
+            Col::Str(
+                "label".into(),
+                ["target", "target", "target", "decoy", "target"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            Col::Str(
+                "peptidoform".into(),
+                ["AAA", "AAA", "BBB", "CCC", "DDD"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            Col::I32("charge".into(), vec![2; 5]),
+            Col::Str("protein".into(), vec!["P".into(); 5]),
+            Col::F64("score".into(), vec![12., 8., 3., 55., 9.]),
+            Col::F64("run_psm_q".into(), vec![0.001, 0.012, 0.003, 0., 0.005]),
+            Col::F64("precursor_q".into(), vec![0.002, 1., 0.02, 0., 0.009]),
+        ],
+    )
+    .unwrap();
+    let quants = [tmp("long_a.parquet"), tmp("long_b.parquet")];
+    for (i, path) in quants.iter().enumerate() {
+        write_table(
+            path,
+            vec![
+                Col::U32("candidate_id".into(), vec![7]),
+                Col::Str("peptidoform".into(), vec!["AAA".into()]),
+                Col::I32("charge".into(), vec![2]),
+                Col::OptF64("quantity".into(), vec![Some(123.5 + i as f64)]),
+                Col::I32("n_fragments_used".into(), vec![3]),
+                Col::Str("quant_status".into(), vec!["quantified".into()]),
+            ],
+        )
+        .unwrap();
+    }
+    let p = ExperimentReportParams {
+        scored: &scored,
+        run_names: &["a".into(), "b".into()],
+        peptide_quants: &quants,
+        protein_lfq: None,
+        precursor_lfq: None,
+        peptide_quants_normalised: &[],
+        out_peptides: "",
+        out_proteins: "",
+        out_precursors: None,
+        q_threshold: 0.01,
+        protein_annotations: None,
+    };
+    let out = tmp("precursors_long.parquet");
+    assert_eq!(
+        write_long_precursors(
+            &p,
+            &[LongRunInputs::default(), LongRunInputs::default()],
+            false,
+            Some(&out),
+            None
+        )
+        .unwrap(),
+        3
+    );
+    let table = TableFile::open(&out).unwrap();
+    assert_eq!(table.str("run").unwrap(), ["a", "b", "b"]);
+    assert_eq!(table.f64("global_q_value").unwrap(), [0.002, 0.002, 0.009]);
+    assert_eq!(table.f64("run_q_value").unwrap(), [0.001, 0.012, 0.005]);
+    assert_eq!(table.f64("run_score").unwrap(), [12., 8., 9.]);
+    assert_eq!(
+        table.opt_f64("quantity").unwrap(),
+        [Some(123.5), Some(124.5), None]
+    );
+    assert_eq!(table.str("quant_status").unwrap()[2], "no_quant_row");
+}
+
+/// Two candidates of one peptidoform ion in ONE run, where the larger quantity and the
+/// better score and q belong to DIFFERENT candidates. The documented rule takes the
+/// largest measured quantity first, so the row must come wholly from that candidate:
+/// its quantity, its score, its q, its integration bounds and its fragment count, never
+/// a mixture. The smoke test's dictionary keeps whichever row it reads last and so
+/// cannot see this.
+#[test]
+fn a_repeated_precursor_in_one_run_is_taken_whole_from_the_largest_quantity() {
+    let scored = tmp("dup_scored.parquet");
+    write_table(
+        &scored,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 2]),
+            Col::U32("source".into(), vec![0, 0]),
+            Col::Str(
+                "label".into(),
+                ["target", "target"].map(String::from).to_vec(),
+            ),
+            Col::Str(
+                "peptidoform".into(),
+                ["AAA", "AAA"].map(String::from).to_vec(),
+            ),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::Str("protein".into(), vec!["P".into(); 2]),
+            // Candidate 2 scores better and has the lower run q.
+            Col::F64("score".into(), vec![10., 99.]),
+            Col::F64("run_psm_q".into(), vec![0.004, 0.001]),
+            Col::F64("precursor_q".into(), vec![0.002, 1.]),
+        ],
+    )
+    .unwrap();
+    let quant = tmp("dup_quant.parquet");
+    write_table(
+        &quant,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 2]),
+            Col::Str(
+                "peptidoform".into(),
+                ["AAA", "AAA"].map(String::from).to_vec(),
+            ),
+            Col::I32("charge".into(), vec![2, 2]),
+            // ... but candidate 1 carries the larger quantity, which is what decides.
+            Col::OptF64("quantity".into(), vec![Some(900.0), Some(100.0)]),
+            Col::I32("n_fragments_used".into(), vec![7, 3]),
+            Col::Str(
+                "quant_status".into(),
+                ["quantified", "quantified"].map(String::from).to_vec(),
+            ),
+            Col::OptF64("integration_apex_rt".into(), vec![Some(61.0), Some(62.0)]),
+        ],
+    )
+    .unwrap();
+    let quants = [quant];
+    let p = ExperimentReportParams {
+        scored: &scored,
+        run_names: &["a".into()],
+        peptide_quants: &quants,
+        protein_lfq: None,
+        precursor_lfq: None,
+        peptide_quants_normalised: &[],
+        out_peptides: "",
+        out_proteins: "",
+        out_precursors: None,
+        q_threshold: 0.01,
+        protein_annotations: None,
+    };
+    let out = tmp("dup_precursors_long.parquet");
+    assert_eq!(
+        write_long_precursors(&p, &[LongRunInputs::default()], false, Some(&out), None).unwrap(),
+        1,
+        "the two candidates are one peptidoform ion in one run"
+    );
+    let t = TableFile::open(&out).unwrap();
+    assert_eq!(t.opt_f64("quantity").unwrap(), [Some(900.0)]);
+    assert_eq!(t.f64("run_score").unwrap(), [10.0], "score of candidate 1");
+    assert_eq!(t.f64("run_q_value").unwrap(), [0.004], "q of candidate 1");
+    assert_eq!(t.opt_f64("integration_apex_rt").unwrap(), [Some(61.0)]);
+    assert_eq!(t.i32("n_fragments_used").unwrap(), [7]);
+    // Not an MBR transfer: the acceptance basis travels with the row.
+    assert_eq!(t.bool("is_transferred").unwrap(), [false]);
+}
+
+#[test]
+fn long_report_sanitizes_non_finite_bounds_and_interleaved_fragments() {
+    let scored = tmp("nan_scored.parquet");
+    write_table(
+        &scored,
+        vec![
+            Col::U32("candidate_id".into(), vec![10, 20]),
+            Col::U32("source".into(), vec![0, 0]),
+            Col::Str("label".into(), vec!["target".into(), "target".into()]),
+            Col::Str("peptidoform".into(), vec!["AAA".into(), "BBB".into()]),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::Str("protein".into(), vec!["P1".into(), "P1".into()]),
+            Col::F64("score".into(), vec![10.0, 9.0]),
+            Col::F64("run_psm_q".into(), vec![0.001, 0.002]),
+            Col::F64("precursor_q".into(), vec![0.001, 0.002]),
+        ],
+    )
+    .unwrap();
+    let quant = tmp("nan_quant.parquet");
+    write_table(
+        &quant,
+        vec![
+            Col::U32("candidate_id".into(), vec![10, 20]),
+            Col::Str("peptidoform".into(), vec!["AAA".into(), "BBB".into()]),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::OptF64("quantity".into(), vec![Some(50.0), Some(f64::NAN)]),
+            Col::I32("n_fragments_used".into(), vec![2, 1]),
+            Col::Str(
+                "quant_status".into(),
+                vec!["quantified".into(), "quantified".into()],
+            ),
+            Col::OptF64(
+                "integration_lo_rt".into(),
+                vec![Some(f64::NAN), Some(100.0)],
+            ),
+            Col::OptF64(
+                "integration_apex_rt".into(),
+                vec![Some(f64::INFINITY), Some(105.0)],
+            ),
+            Col::OptF64(
+                "integration_hi_rt".into(),
+                vec![Some(f64::NEG_INFINITY), Some(110.0)],
+            ),
+        ],
+    )
+    .unwrap();
+    // Interleaved fragment rows across candidates 10 and 20, plus NaN/Inf area and apex.
+    let frags = tmp("nan_frags.parquet");
+    write_table(
+        &frags,
+        vec![
+            Col::U32("candidate_id".into(), vec![10, 20, 10, 20]),
+            Col::Str(
+                "fragment_name".into(),
+                ["y3", "b2", "y5", "y7"].map(String::from).to_vec(),
+            ),
+            Col::F64("area".into(), vec![20.0, f64::INFINITY, f64::NAN, 30.0]),
+            Col::Bool("selected".into(), vec![true, true, false, true]),
+            Col::Str("rule".into(), vec!["observed_area".into(); 4]),
+            Col::OptF64(
+                "apex_intensity".into(),
+                vec![Some(5.0), Some(f64::NAN), Some(f64::INFINITY), Some(8.0)],
+            ),
+        ],
+    )
+    .unwrap();
+
+    let quants = [quant];
+    let p = ExperimentReportParams {
+        scored: &scored,
+        run_names: &["r0".into()],
+        peptide_quants: &quants,
+        protein_lfq: None,
+        precursor_lfq: None,
+        peptide_quants_normalised: &[],
+        out_peptides: "",
+        out_proteins: "",
+        out_precursors: None,
+        q_threshold: 0.01,
+        protein_annotations: None,
+    };
+    let inputs = [LongRunInputs {
+        normalised: None,
+        fragments: Some(frags),
+        fragment_version: Some(2),
+        fragments_unavailable: false,
+    }];
+    let out_pq = tmp("nan_long.parquet");
+    let out_tsv = tmp("nan_long.tsv");
+    assert_eq!(
+        write_long_precursors(&p, &inputs, true, Some(&out_pq), Some(&out_tsv)).unwrap(),
+        2
+    );
+
+    let t = TableFile::open(&out_pq).unwrap();
+    assert_eq!(t.opt_f64("quantity").unwrap(), [Some(50.0), None]);
+    assert_eq!(t.opt_f64("integration_lo_rt").unwrap(), [None, Some(100.0)]);
+    assert_eq!(
+        t.opt_f64("integration_apex_rt").unwrap(),
+        [None, Some(105.0)]
+    );
+    assert_eq!(t.opt_f64("integration_hi_rt").unwrap(), [None, Some(110.0)]);
+
+    let tsv = std::fs::read_to_string(&out_tsv).unwrap();
+    let lines: Vec<&str> = tsv.lines().collect();
+    assert_eq!(lines.len(), 3);
+    let r0: Vec<&str> = lines[1].split('\t').collect();
+    let r1: Vec<&str> = lines[2].split('\t').collect();
+    // No NaN or inf strings anywhere; interleaved fragments stay in candidate order.
+    assert!(!tsv.contains("NaN") && !tsv.contains("inf"));
+    assert_eq!(r0[21], "y3;y5");
+    assert_eq!(r0[22], "20.0;");
+    assert_eq!(r0[23], "5.0;");
+    assert_eq!(r1[21], "b2;y7");
+    assert_eq!(r1[22], ";30.0");
+    assert_eq!(r1[23], ";8.0");
+}

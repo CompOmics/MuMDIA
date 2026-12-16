@@ -274,6 +274,24 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Added
+
+- **A long precursor report, one row per run, peptidoform and charge (#455).**
+  `mumdia report --experiment-dir DIR` takes `--long-tsv` and `--long-parquet`, either on
+  its own or both together, and writes `precursors_long.tsv` and `precursors_long.parquet`
+  beside the existing wide `precursors.tsv`, which is unchanged. Where the wide report
+  gives one column per run, this one gives one row per run, which is the shape a
+  statistical package or a quality-control script reads. Each row carries the raw and
+  normalised quantity at full precision, the log2 normalisation shift, the run score, the
+  run-local PSM q-value, the experiment-wide precursor q-value, the integration bounds and
+  apex in seconds, the fragment count and the quantification status. `--include-fragments`
+  adds the fragment names, areas, apex intensities, selection flags and the rule that made
+  the quantity, as aligned lists, and writes `precursors_long_fragments.*` instead; it
+  needs `quant.fragment_detail` set when searching. In the TSV a list is one field with
+  semicolons between its elements, and an element that is missing is left empty so that
+  the lists stay aligned. A run whose normalisation or fragment table is missing keeps the
+  rest of its rows and gets a warning, rather than failing the report.
+
 ### Changed
 
 - **`quant_fragments` is v2: each fragment also carries its intensity at the precursor
