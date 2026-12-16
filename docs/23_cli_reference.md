@@ -1029,12 +1029,12 @@ Options:
           Add saved fragment lists and the rollup method to each row of the long report, which is then written as precursors_long_fragments.tsv or precursors_long_fragments.parquet for the requested formats
 
       --protein-inference <PROTEIN_INFERENCE>
-          Infer groups across the experiment and add protein_group to long precursor rows. Also write proteins_long.parquet or proteins_long.tsv in the requested formats
+          Infer groups across the experiment and add protein_group to long precursor rows. Also write proteins_long.parquet or proteins_long.tsv in the requested formats. prozor: greedy parsimony, each peptide to the protein that explains most. pout2prot_anti_occam: every protein stays, proteins that share peptides are one group. pout2prot_occam: the same after the proteins the others make unnecessary are removed
 
-          [possible values: prozor]
+          [possible values: prozor, pout2prot_occam, pout2prot_anti_occam]
 
       --protein-rollups <PROTEIN_ROLLUPS>
-          Roll up positive normalised precursor quantities. Defaults to all three methods with --protein-inference prozor. Omitted methods have null columns
+          Roll up positive normalised precursor quantities. Defaults to all three methods with --protein-inference. Omitted methods have null columns
 
           [possible values: maxlfq, rlm, medpolish]
 
