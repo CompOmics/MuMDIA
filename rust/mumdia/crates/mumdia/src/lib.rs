@@ -16,6 +16,7 @@ pub mod matchers;
 pub mod memlog;
 pub mod offsets;
 pub mod peaks;
+pub mod pout2prot;
 pub mod predict;
 pub mod prestage;
 pub mod protein_annotations;

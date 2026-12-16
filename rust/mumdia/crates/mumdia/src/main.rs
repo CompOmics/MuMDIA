@@ -875,10 +875,14 @@ enum Cmd {
         include_fragments: bool,
         /// Infer groups across the experiment and add protein_group to long precursor rows.
         /// Also write proteins_long.parquet or proteins_long.tsv in the requested formats.
-        #[arg(long, requires = "long_format", value_parser = ["prozor"])]
+        /// prozor: greedy parsimony, each peptide to the protein that explains most.
+        /// pout2prot_anti_occam: every protein stays, proteins that share peptides are one
+        /// group. pout2prot_occam: the same after the proteins the others make unnecessary
+        /// are removed.
+        #[arg(long, requires = "long_format", value_parser = stages::report::ProteinInference::NAMES)]
         protein_inference: Option<String>,
         /// Roll up positive normalised precursor quantities. Defaults to all three methods
-        /// with --protein-inference prozor. Omitted methods have null columns.
+        /// with --protein-inference. Omitted methods have null columns.
         #[arg(long, requires = "protein_inference", value_delimiter = ',', value_parser = ["maxlfq", "rlm", "medpolish"])]
         protein_rollups: Vec<String>,
         /// Where the reports go. Defaults to --experiment-dir in experiment mode.
@@ -3409,7 +3413,9 @@ fn real_main() -> Result<()> {
                     let requested = |name: &str| {
                         protein_rollups.is_empty() || protein_rollups.iter().any(|m| m == name)
                     };
-                    let protein = protein_inference.map(|_| stages::report::ProteinReport {
+                    let protein = protein_inference.map(|m| stages::report::ProteinReport {
+                        // clap admits only the names
+                        inference: stages::report::ProteinInference::parse(&m).unwrap_or_default(),
                         parquet: long_parquet.then(|| format!("{out}/proteins_long.parquet")),
                         tsv: long_tsv.then(|| format!("{out}/proteins_long.tsv")),
                         maxlfq: requested("maxlfq"),
@@ -3426,8 +3432,9 @@ fn real_main() -> Result<()> {
                         loc.as_ref(),
                     )?;
                     if let Some(report) = protein {
+                        let method = report.inference.label();
                         for path in [report.parquet, report.tsv].into_iter().flatten() {
-                            println!("MuMDIA: Prozor protein groups in {path}");
+                            println!("MuMDIA: {method} protein groups in {path}");
                         }
                     }
                     for path in [parquet_path, tsv_path].into_iter().flatten() {

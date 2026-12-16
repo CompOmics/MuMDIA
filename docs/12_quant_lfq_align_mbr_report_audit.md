@@ -322,6 +322,16 @@ Use `--protein-inference prozor` to add `protein_group` to the long precursor re
 
 Prozor groups distinct stripped sequence and original protein identifier pairs once per experiment. Each stripped sequence belongs to one inferred group across runs, modifications and charges. The precursor keeps its original matches. Joint winners share the same remaining peptide evidence. Other proteins that lose their last remaining evidence when the winners claim their peptides appear in `subsumed_proteins`. For example, if A explains two peptides and B matches only one of those two, the key is A and B is subsumed. If both explain exactly the same two peptides, the key is `A;B` and the subsumed list is empty.
 
+`--protein-inference` takes two more values, the two strategies of Pout2Prot (`mumdia::pout2prot`, a port of its Python). Both put the proteins that are connected by shared peptides in one group, so each stripped sequence again belongs to one group and the same tables are written.
+
+| value | `protein_group` | `subsumed_proteins` |
+|---|---|---|
+| `prozor` | the winners of the greedy parsimony | proteins whose last peptide the group took |
+| `pout2prot_anti_occam` | every protein connected by shared peptides | empty |
+| `pout2prot_occam` | the connected proteins that remain after Occam's razor | removed proteins that match a peptide of the group |
+
+Occam's razor removes a protein whose peptides are a strict subset of another protein's, keeps proteins with the same peptides together, keeps every protein with a peptide of its own, and then looks for the smallest set of the remaining proteins that explains the peptides still open. When several sets of one size explain them and none stands out, it tries one protein more, and when it reaches all of them it keeps them all, so an undecidable group stays whole. Removing a protein that linked two others splits their group, and such a protein is listed with both. The search tries every combination, so it stops after 2,000,000 combinations in one group, keeps that group's undecided proteins and warns. Anti-Occam groups grow with the number of shared peptides: on a database with many isoforms or paralogues one group can hold a whole protein family. Pout2Prot's subgroups (proteins with the same peptides, or under anti-Occam with the same containment relations) are computed by the port and not written to a table yet.
+
 All methods use positive finite `quantity_normalised` values, one per peptidoform, charge and run. Runs connected by shared precursors form a component. Each method scales its profile to the total measured intensity in that component. An isolated run gets its measured sum. A run without measurements has zero counts and null estimates. Compare abundances only within the same `protein_group` and `component_id`. Disconnected components have independent scales.
 
 MaxLFQ calls MuMDIA’s existing `lfq_profile`. Median polish alternately subtracts precursor and run medians from observed log2 values. As in R’s `stats::medpolish(na.rm = TRUE)`, it stops when the absolute residual sum is zero or changes by less than 1% of the new sum. At ten iterations it keeps the last estimate and warns.

@@ -283,6 +283,21 @@ than a number. Both are recorded in every run's `manifest.json`.
   MaxLFQ, Huber regression and median polish use the same normalised precursor quantities.
   The report marks runs that share a scale within each group with the same `component_id`.
 
+- `--protein-inference` also takes `pout2prot_anti_occam` and `pout2prot_occam`, the two
+  strategies of Pout2Prot, ported to Rust (`mumdia::pout2prot`). Both group the proteins
+  that are connected by shared peptides, so a peptide again belongs to one group and the
+  same tables and rollups are written. Anti-Occam keeps every protein. Occam first removes
+  the proteins the others make unnecessary (a strict subset of another protein, or a protein
+  whose peptides the remaining ones explain), which can split a group; the removed proteins
+  that match a peptide of a group are its `subsumed_proteins`. The port gives the Python
+  package's groups and subgroups on 2,000 generated graphs without Occam's razor and on the
+  1,995 of them where the Python's own Occam answer does not depend on the hash seed. It
+  picks the smallest identifier where the Python picks by set order, removes the duplicates
+  of a removed protein in both branches of the filter, and stops the search over protein
+  combinations after 2,000,000 in one group, keeping that group's undecided proteins with a
+  warning. Subgroups are computed and not yet written to a table. No protein-level FDR is
+  given for any of the three methods.
+
 - **A long precursor report, one row per run, peptidoform and charge (#455).**
   `mumdia report --experiment-dir DIR` takes `--long-tsv` and `--long-parquet`, either on
   its own or both together, and writes `precursors_long.tsv` and `precursors_long.parquet`

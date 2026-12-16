@@ -2,7 +2,7 @@
 
 mod protein;
 mod rollup;
-pub use protein::ProteinReport;
+pub use protein::{Inference as ProteinInference, ProteinReport};
 
 use super::{
     base_sequence, load_annotations, transfer_flag, ExperimentReportParams, ProteinAnnotations,
@@ -277,8 +277,8 @@ pub fn write_long_precursors(
     let outputs = [parquet, tsv].into_iter().chain(group_paths).flatten();
     super::check_experiment_paths(p, loc, run_inputs, outputs)?;
     let mut rows = observations(p)?;
-    if protein.is_some() {
-        protein::assign(&mut rows);
+    if let Some(p) = protein {
+        protein::assign(&mut rows, p.inference);
     }
     let ann = load_annotations(p.protein_annotations)?;
     let mut indices = vec![HashMap::new(); n];
@@ -597,7 +597,7 @@ mod tests {
         rows[3].protein = "sp|P2|TWO".into();
         rows[4].form = "UNASSIGNED".into();
         rows[4].protein.clear();
-        protein::assign(&mut rows);
+        protein::assign(&mut rows, protein::Inference::Prozor);
         assert_eq!(rows[0].protein, "sp|P1|ONE;sp|P2|TWO");
         assert_eq!(rows[0].group.as_ref().unwrap().key, "sp|P1|ONE");
         assert_eq!(rows[0].group, rows[1].group);
@@ -606,17 +606,37 @@ mod tests {
     }
 
     #[test]
+    fn pout2prot_groups_proteins_that_share_a_peptide() {
+        use protein::Inference::{Pout2protAntiOccam, Pout2protOccam};
+        // A shared peptide of P1 and P2, and a peptide of P1 alone.
+        let mut rows = [example(0), example(1)];
+        rows[1].form = "ALPHA".into();
+        rows[1].protein = "sp|P1|ONE".into();
+        protein::assign(&mut rows, Pout2protAntiOccam);
+        let group = rows[0].group.as_ref().unwrap();
+        assert_eq!(group.key, "sp|P1|ONE;sp|P2|TWO");
+        assert!(group.subsumed.is_empty());
+        assert_eq!(rows[0].group, rows[1].group);
+        // Occam's razor removes P2, which has nothing of its own.
+        protein::assign(&mut rows, Pout2protOccam);
+        let group = rows[0].group.as_ref().unwrap();
+        assert_eq!(group.key, "sp|P1|ONE");
+        assert_eq!(group.subsumed, ["sp|P2|TWO"]);
+        assert_eq!(rows[0].group, rows[1].group);
+    }
+
+    #[test]
     fn group_key_only_includes_winners() {
         let mut rows = [example(0), example(1)];
         rows[0].protein = "O43524;A0A2Z4LIS9".into();
         rows[1].form = "UNIQUE".into();
         rows[1].protein = "O43524".into();
-        protein::assign(&mut rows);
+        protein::assign(&mut rows, protein::Inference::Prozor);
         let group = rows[0].group.as_ref().unwrap();
         assert_eq!(group.key, "O43524");
         assert_eq!(group.subsumed, ["A0A2Z4LIS9"]);
         assert_eq!(rows[0].group, rows[1].group);
-        protein::assign(&mut rows[..1]);
+        protein::assign(&mut rows[..1], protein::Inference::Prozor);
         let joint = rows[0].group.as_ref().unwrap();
         assert_eq!(joint.key, "A0A2Z4LIS9;O43524");
         assert!(joint.subsumed.is_empty());

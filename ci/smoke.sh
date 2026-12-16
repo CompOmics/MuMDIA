@@ -1540,6 +1540,29 @@ subprocess.run(base_command + ["--out-dir", str(solo), "--protein-inference", "p
 assert not (solo / "proteins_long.parquet").exists()
 check_tsv(groups, solo / "proteins_long.tsv")
 
+# Pout2Prot writes the same tables on its own groups. Without Occam's razor a group holds every
+# protein connected by shared peptides and removes none, so there are at most as many groups as
+# under Prozor or under Occam's razor, which can only split them.
+counts = {"prozor": len({key for _, key in pairs})}
+for method in ("pout2prot_anti_occam", "pout2prot_occam"):
+    other = root / method
+    subprocess.run(base_command + ["--out-dir", str(other), "--protein-inference", method, "--long-parquet"], check=True)
+    table = pq.read_table(other / "proteins_long.parquet")
+    assert table.column_names == groups.column_names
+    keys = {(g["run"], g["protein_group"]) for g in table.to_pylist()}
+    assigned = {}
+    for row in pq.read_table(other / "precursors_long.parquet").to_pylist():
+        key = row["protein_group"]
+        assert assigned.setdefault(row["stripped_sequence"], key) == key
+        assert (row["run"], key) in keys
+    assert set(assigned) == set(assignments)
+    for g in table.to_pylist():
+        assert g["protein"] == g["protein_group"].split(";")
+        assert not set(g["protein"]).intersection(g["subsumed_proteins"])
+        assert method == "pout2prot_occam" or g["subsumed_proteins"] == []
+    counts[method] = len({key for _, key in keys})
+assert 0 < counts["pout2prot_anti_occam"] <= min(counts["prozor"], counts["pout2prot_occam"]), counts
+
 # Fail before any writer opens, even if a long output aliases a wide report input.
 def rejected_report(case, expected):
     folder = (root / ("reject_" + case)).resolve()

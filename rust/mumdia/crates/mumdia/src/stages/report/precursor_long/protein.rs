@@ -11,7 +11,43 @@ use arrow::record_batch::RecordBatch;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+/// The method of `--protein-inference`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Inference {
+    /// Greedy parsimony (`mumdia-prozor`). `protein_group` names the winners and
+    /// `subsumed_proteins` the proteins whose last peptide the group took.
+    #[default]
+    Prozor,
+    /// Pout2Prot with Occam's razor (`crate::pout2prot`). `protein_group` names the
+    /// proteins that stay connected by shared peptides once the unnecessary ones are
+    /// removed, `subsumed_proteins` the removed proteins that match a peptide of the group.
+    Pout2protOccam,
+    /// Pout2Prot without it: `protein_group` names every protein connected by shared
+    /// peptides, and `subsumed_proteins` is empty.
+    Pout2protAntiOccam,
+}
+
+impl Inference {
+    /// The values `--protein-inference` takes.
+    pub const NAMES: [&'static str; 3] = ["prozor", "pout2prot_occam", "pout2prot_anti_occam"];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let all = [Self::Prozor, Self::Pout2protOccam, Self::Pout2protAntiOccam];
+        Self::NAMES.iter().position(|n| *n == name).map(|i| all[i])
+    }
+
+    /// The method as a message names it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prozor => "Prozor",
+            Self::Pout2protOccam => "Pout2Prot Occam",
+            Self::Pout2protAntiOccam => "Pout2Prot anti-Occam",
+        }
+    }
+}
+
 pub struct ProteinReport {
+    pub inference: Inference,
     pub parquet: Option<String>,
     pub tsv: Option<String>,
     pub maxlfq: bool,
@@ -25,7 +61,7 @@ pub(super) struct Group {
     pub subsumed: Vec<String>,
 }
 
-pub(super) fn assign(rows: &mut [Row]) {
+pub(super) fn assign(rows: &mut [Row], inference: Inference) {
     let sequences: Vec<_> = rows.iter().map(|r| base_sequence(&r.form)).collect();
     let edges = rows
         .iter()
@@ -39,17 +75,36 @@ pub(super) fn assign(rows: &mut [Row]) {
                 .map(move |id| (seq.as_str(), id))
         });
     let mut assignments = HashMap::new();
-    for group in mumdia_prozor::greedy_parsimony(edges) {
+    // Every method gives each peptide one group: its proteins, the proteins it leaves
+    // out, and its peptides.
+    let mut put = |proteins: Vec<&str>, subsumed: Vec<&str>, peptides: Vec<&str>| {
         let key = Arc::new(Group {
-            key: group.proteins.join(";"),
-            subsumed: group
-                .subsumed_proteins
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            key: proteins.join(";"),
+            subsumed: subsumed.into_iter().map(str::to_owned).collect(),
         });
-        for sequence in group.peptides {
+        for sequence in peptides {
             assignments.insert(sequence.to_owned(), key.clone());
+        }
+    };
+    match inference {
+        Inference::Prozor => {
+            for g in mumdia_prozor::greedy_parsimony(edges) {
+                put(g.proteins, g.subsumed_proteins, g.peptides);
+            }
+        }
+        Inference::Pout2protOccam | Inference::Pout2protAntiOccam => {
+            let r = crate::pout2prot::infer(edges, inference == Inference::Pout2protOccam);
+            if r.occam_stopped > 0 {
+                tracing::warn!(
+                    groups = r.occam_stopped,
+                    max_attempts = crate::pout2prot::OCCAM_MAX_ATTEMPTS,
+                    "Pout2Prot: the Occam search of some groups stopped at its limit; their \
+                     undecided proteins are all kept"
+                );
+            }
+            for g in r.groups {
+                put(g.proteins, g.removed, g.peptides);
+            }
         }
     }
     for (row, seq) in rows.iter_mut().zip(&sequences) {
@@ -79,7 +134,7 @@ impl ProteinReport {
             }
         }
         if !rows.is_empty() && groups.is_empty() {
-            tracing::warn!("no peptide to protein matches available for Prozor");
+            tracing::warn!("no peptide to protein matches available for protein inference");
         }
         if !rows.is_empty() && rows.iter().all(|r| r.quant.normalised.is_none()) {
             tracing::warn!("no normalised precursor quantities available for protein rollups");
