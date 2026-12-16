@@ -58,4 +58,11 @@
 # this file resolved duckdb 1.5.6 and dash 4.5.2, and the card served a local six-run HYE
 # experiment (82 precursors from 4 of 6 entries, conditions A and B from the run names).
 # Move the pin together with a check of that kind.
-mumdia-viewer @ https://github.com/CompOmics/visDIA/archive/5dbe8d7fdff39d264985da976fb327de52704294.zip
+#
+# Checked on 2026-12-16 for `quant_fragments` v2 (CompOmics/visDIA#18): the viewer's suite
+# passed in a virtual environment built from its pyproject, 1468 passed and 26 skipped
+# (playwright's chromium absent, and the real-data runs that need MUMDIA_VIEWER_REAL_*).
+# The card was NOT served against a local experiment this time, so that half of the check
+# above is outstanding. The commit below is the branch head of #18, not a merge commit; it
+# must be moved to the merge commit once that lands.
+mumdia-viewer @ https://github.com/CompOmics/visDIA/archive/85cc8d85e9291ebf00eec0886b96176ecb94c3e7.zip
