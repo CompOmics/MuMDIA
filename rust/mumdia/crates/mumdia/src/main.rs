@@ -845,7 +845,7 @@ enum Cmd {
     /// peptides.tsv is selected on peptide_q_value (about one precursor per base
     /// peptide), precursors.tsv on precursor_q (every accepted peptidoform + charge),
     /// proteins.tsv on pg_q_value.
-    #[command(group(clap::ArgGroup::new("long_format").args(["parquet", "tsv"]).multiple(true)))]
+    #[command(group(clap::ArgGroup::new("long_format").args(["long_parquet", "long_tsv"]).multiple(true)))]
     Report {
         /// A single run's scored table. Either this or --experiment-dir.
         #[arg(
@@ -860,14 +860,17 @@ enum Cmd {
         /// experiment_manifest.json, at another --q if wanted.
         #[arg(long)]
         experiment_dir: Option<String>,
-        /// Also write precursor.parquet with one row per observed precursor and run.
+        /// Also write precursors_long.parquet, one row per observed precursor and run,
+        /// beside the wide precursors.tsv.
         #[arg(long, requires = "experiment_dir")]
-        parquet: bool,
-        /// Also write precursor.tsv in long format with semicolon-separated lists. Can be combined with --parquet.
+        long_parquet: bool,
+        /// Also write precursors_long.tsv, the same rows with semicolon-separated lists.
+        /// Can be combined with --long-parquet.
         #[arg(long, requires = "experiment_dir")]
-        tsv: bool,
-        /// Add saved fragment lists and the rollup method to each row. Write precursor_fragment.tsv
-        /// or precursor_fragment.parquet for the requested formats.
+        long_tsv: bool,
+        /// Add saved fragment lists and the rollup method to each row of the long report,
+        /// which is then written as precursors_long_fragments.tsv or
+        /// precursors_long_fragments.parquet for the requested formats.
         #[arg(long, requires = "long_format")]
         include_fragments: bool,
         /// Where the reports go. Defaults to --experiment-dir in experiment mode.
@@ -1799,7 +1802,9 @@ fn in_experiment_dir(exp: &str, recorded: &str) -> String {
 }
 
 /// A relocated per-run table must stay under its run directory. A file with
-/// the same name at the experiment root can belong to an unrelated run.
+/// the same name at the experiment root can belong to an unrelated run, and candidate ids
+/// overlap between runs, so [`in_experiment_dir`]'s longest-existing-tail rule is too
+/// loose for these two and is deliberately not used here.
 fn long_run_table(
     exp: &str,
     run: &str,
@@ -1808,8 +1813,15 @@ fn long_run_table(
 ) -> Result<Option<String>> {
     use std::path::Path;
     let original = Path::new(recorded);
-    if original.is_file() {
-        return Ok(Some(recorded.to_owned()));
+    // A relative recorded path belongs to the experiment, not to whatever directory the
+    // command was started in, where a file of the same name would be a stranger.
+    let as_recorded = if original.is_absolute() {
+        original.to_path_buf()
+    } else {
+        Path::new(exp).join(original)
+    };
+    if as_recorded.is_file() {
+        return Ok(Some(as_recorded.to_string_lossy().into_owned()));
     }
     let Some(name) = original.file_name() else {
         return Ok(None);
@@ -3238,8 +3250,8 @@ fn real_main() -> Result<()> {
             );
         }
         Cmd::Report {
-            parquet,
-            tsv,
+            long_parquet,
+            long_tsv,
             include_fragments,
             psms_scored,
             experiment_dir,
@@ -3366,7 +3378,7 @@ fn real_main() -> Result<()> {
                     q_threshold: q,
                     protein_annotations: annotations.as_deref(),
                 };
-                if parquet || tsv {
+                if long_parquet || long_tsv {
                     let inputs = long_report_inputs(
                         &exp,
                         &m["artifacts"],
@@ -3374,13 +3386,16 @@ fn real_main() -> Result<()> {
                         normalised_paths,
                         include_fragments,
                     )?;
+                    // `precursors_long`, not `precursor`: `precursors.tsv` is the wide
+                    // report in the same directory, and one letter must not be the only
+                    // thing telling them apart.
                     let stem = if include_fragments {
-                        "precursor_fragment"
+                        "precursors_long_fragments"
                     } else {
-                        "precursor"
+                        "precursors_long"
                     };
-                    let parquet_path = parquet.then(|| format!("{out}/{stem}.parquet"));
-                    let tsv_path = tsv.then(|| format!("{out}/{stem}.tsv"));
+                    let parquet_path = long_parquet.then(|| format!("{out}/{stem}.parquet"));
+                    let tsv_path = long_tsv.then(|| format!("{out}/{stem}.tsv"));
                     let n = stages::report::write_long_precursors(
                         &params,
                         &inputs,

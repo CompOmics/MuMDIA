@@ -1318,7 +1318,7 @@ Each `ArtifactRecord`:
 
 ## Long precursor report
 
-The Parquet files `precursor.parquet` and `precursor_fragment.parquet` use schema v1 with one observation per run, peptidoform and charge. A question mark marks a nullable field. The [report command](12_quant_lfq_align_mbr_report_audit.md#long-precursor-export) documents filtering and fragment availability. The pair (`peptidoform`, `charge`) identifies the peptidoform ion.
+The Parquet files `precursors_long.parquet` and `precursors_long_fragments.parquet` hold one observation per run, peptidoform and charge. They are reports, like the three wide TSVs below, not artifacts: the manifest records no entry for them, nothing is written beside them and they carry no schema version, so a reader should select the columns it needs by name. A question mark marks a nullable field. The [report command](12_quant_lfq_align_mbr_report_audit.md#long-precursor-export) documents filtering and fragment availability. The pair (`peptidoform`, `charge`) identifies the peptidoform ion.
 
 | Columns | Arrow type | Meaning |
 |---|---|---|
@@ -1341,7 +1341,7 @@ With `--include-fragments`, the command writes all the columns above plus the fo
 | `fragment_selected` | List[Boolean]? | Whether each fragment was selected |
 | `rollup_method` | Utf8? | Actual rule used by quant |
 
-The matching long TSVs are `precursor.tsv` and `precursor_fragment.tsv`. Each list occupies one field, with semicolons between elements and no JSON syntax. A single accession appears as `P36578`. Shared accessions appear as `P00924;P00925`. Null fields are empty. Within a list, empty positions preserve alignment, so `100;;45` represents three fragments with the second apex intensity missing. Boolean flags are `true` or `false`.
+The matching long TSVs are `precursors_long.tsv` and `precursors_long_fragments.tsv`. Each list occupies one field, with semicolons between elements and no JSON syntax. A single accession appears as `P36578`. Shared accessions appear as `P00924;P00925`. Null fields are empty. Within a list, empty positions preserve alignment, so `100;;45` represents three fragments with the second apex intensity missing. Boolean flags are `true` or `false`.
 
 ## TSV reports (`peptides.tsv`, `precursors.tsv`, `proteins.tsv`)
 
@@ -1504,8 +1504,6 @@ version a default 3D run writes, and the versions written only under a condition
 | `features` | 2 | |
 | `psms_competed`, `psms_scored` | 4 | |
 | `peptide_quant` | 2 | 3 (`mbr.first_pass_flag` after a second pass); 4 (`quant.q1_fragments`) |
-| `quant_fragments` | 2 | 1 (no apex intensity) |
-| `precursors` | 1 | |
 | `peptide_quant_normalised` | 2 (carries `peptide_quant` keys) | 1 (normalised from a legacy v1 table without key columns) |
 | `protein_group_quant` | 2 | |
 | `fragment_quant` | 1 | 5, 6 (the cross-run export) |

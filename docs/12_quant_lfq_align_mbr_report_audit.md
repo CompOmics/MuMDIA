@@ -289,17 +289,17 @@ library, or an imported library's side table, given to `mumdia report --experime
 
 #### Long precursor export
 
-Use `--tsv`, `--parquet` or both with `report --experiment-dir`. Each requested [long report](15_data_dictionary.md#long-precursor-report) contains one row per observed peptidoform ion per run. The existing wide `precursors.tsv` is always written separately.
+Use `--long-tsv`, `--long-parquet` or both with `report --experiment-dir`. Each requested [long report](15_data_dictionary.md#long-precursor-report) contains one row per observed peptidoform ion per run. The existing wide `precursors.tsv` is always written separately.
 
 | Options | Standard (19 columns) | With `--include-fragments` (24 columns) |
 |---|---|---|
-| `--tsv` | `precursor.tsv` | `precursor_fragment.tsv` |
-| `--parquet` | `precursor.parquet` | `precursor_fragment.parquet` |
+| `--long-tsv` | `precursors_long.tsv` | `precursors_long_fragments.tsv` |
+| `--long-parquet` | `precursors_long.parquet` | `precursors_long_fragments.parquet` |
 
 ```sh
-mumdia report --experiment-dir experiment/ --tsv
-mumdia report --experiment-dir experiment/ --tsv --include-fragments
-mumdia report --experiment-dir experiment/ --parquet --tsv --include-fragments
+mumdia report --experiment-dir experiment/ --long-tsv
+mumdia report --experiment-dir experiment/ --long-tsv --include-fragments
+mumdia report --experiment-dir experiment/ --long-parquet --long-tsv --include-fragments
 ```
 
 Both formats use the same columns and sort rows by peptidoform, charge and manifest run order. Use `--out-dir` to write elsewhere.

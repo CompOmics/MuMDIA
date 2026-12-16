@@ -716,7 +716,7 @@ Options:
           Optional per-candidate peak-window diagnostic (candidate_id, lo_rt, hi_rt, width_s)
 
       --out-quant-fragments <OUT_QUANT_FRAGMENTS>
-          Optional account of the fragments behind every quantity (quant_fragments v2: per fragment its intensity at the precursor apex, area, whether the rule selected it, its weight, rank and background). `run` and `run-experiment` write it under `quant.fragment_detail`
+          Optional account of the fragments behind every quantity (quant_fragments v2: per fragment its intensity at the precursor apex, its area, whether the rule selected it, its weight, rank and background). `run` and `run-experiment` write it under `quant.fragment_detail`
 
       --export-cross-run
           Write the cross-run export into `--out-fragment` (fragment_quant v5: the zero-area rows and the columns the cross-run fit reads; v6 under `quant.fragment_selection = pattern_fit` or `pattern_profile`, with the pattern columns). The first pass of the cross-run step; `run-experiment` runs it by itself
@@ -1019,14 +1019,14 @@ Options:
       --experiment-dir <EXPERIMENT_DIR>
           A `run-experiment` output directory: rewrite its experiment-wide peptides.tsv, precursors.tsv and proteins.tsv (one quantity column per run) from the pooled scored table, per-run quantities and cross-run LFQ named in its experiment_manifest.json, at another --q if wanted
 
-      --parquet
-          Also write precursor.parquet with one row per observed precursor and run
+      --long-parquet
+          Also write precursors_long.parquet, one row per observed precursor and run, beside the wide precursors.tsv
 
-      --tsv
-          Also write precursor.tsv in long format with semicolon-separated lists. Can be combined with --parquet
+      --long-tsv
+          Also write precursors_long.tsv, the same rows with semicolon-separated lists. Can be combined with --long-parquet
 
       --include-fragments
-          Add saved fragment lists and the rollup method to each row. Write precursor_fragment.tsv or precursor_fragment.parquet for the requested formats
+          Add saved fragment lists and the rollup method to each row of the long report, which is then written as precursors_long_fragments.tsv or precursors_long_fragments.parquet for the requested formats
 
       --out-dir <OUT_DIR>
           Where the reports go. Defaults to --experiment-dir in experiment mode

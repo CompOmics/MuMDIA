@@ -2631,7 +2631,7 @@ fn long_report_keeps_pooled_quantities_and_their_own_run_scores() {
         q_threshold: 0.01,
         protein_annotations: None,
     };
-    let out = tmp("precursor.parquet");
+    let out = tmp("precursors_long.parquet");
     assert_eq!(
         write_long_precursors(
             &p,

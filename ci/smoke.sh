@@ -1339,19 +1339,19 @@ print(f"    ok: {total} quantities over {len(cases)} runs reproduced exactly fro
 PYEOF
 
 # Long precursor reports, alone and together. Keep the existing wide reports intact.
-"$BIN" report --experiment-dir "$work/exp_qf" --tsv --out-dir "$work/long"
-test ! -e "$work/long/precursor.parquet"
-cp "$work/long/precursor.tsv" "$work/standard_before.tsv"
-"$BIN" report --experiment-dir "$work/exp_qf" --parquet --out-dir "$work/long"
-cp "$work/long/precursor.parquet" "$work/standard_before.parquet"
-"$BIN" report --experiment-dir "$work/exp_qf" --parquet --tsv --include-fragments --out-dir "$work/long"
-cmp "$work/standard_before.parquet" "$work/long/precursor.parquet"
-cmp "$work/standard_before.tsv" "$work/long/precursor.tsv"
-"$BIN" report --experiment-dir "$work/exp" --tsv --include-fragments --out-dir "$work/long_plain"
-test ! -e "$work/long_plain/precursor_fragment.parquet"
-"$BIN" report --experiment-dir "$work/exp" --parquet --include-fragments --out-dir "$work/long_plain"
+"$BIN" report --experiment-dir "$work/exp_qf" --long-tsv --out-dir "$work/long"
+test ! -e "$work/long/precursors_long.parquet"
+cp "$work/long/precursors_long.tsv" "$work/standard_before.tsv"
+"$BIN" report --experiment-dir "$work/exp_qf" --long-parquet --out-dir "$work/long"
+cp "$work/long/precursors_long.parquet" "$work/standard_before.parquet"
+"$BIN" report --experiment-dir "$work/exp_qf" --long-parquet --long-tsv --include-fragments --out-dir "$work/long"
+cmp "$work/standard_before.parquet" "$work/long/precursors_long.parquet"
+cmp "$work/standard_before.tsv" "$work/long/precursors_long.tsv"
+"$BIN" report --experiment-dir "$work/exp" --long-tsv --include-fragments --out-dir "$work/long_plain"
+test ! -e "$work/long_plain/precursors_long_fragments.parquet"
+"$BIN" report --experiment-dir "$work/exp" --long-parquet --include-fragments --out-dir "$work/long_plain"
 if "$BIN" report --experiment-dir "$work/exp" --include-fragments --out-dir "$work/no_format"; then
-    echo "expected --include-fragments to require --tsv or --parquet"
+    echo "expected --include-fragments to require --long-tsv or --long-parquet"
     exit 1
 fi
 for f in peptides.tsv precursors.tsv proteins.tsv; do
@@ -1365,10 +1365,10 @@ import sys
 from pathlib import Path
 import pyarrow.parquet as pq
 root = Path(sys.argv[1])
-basic = pq.read_table(root / "long" / "precursor.parquet")
-detailed = pq.read_table(root / "long" / "precursor_fragment.parquet")
-plain = pq.read_table(root / "long_plain" / "precursor_fragment.parquet")
-assert not (root / "long_plain" / "precursor.parquet").exists()
+basic = pq.read_table(root / "long" / "precursors_long.parquet")
+detailed = pq.read_table(root / "long" / "precursors_long_fragments.parquet")
+plain = pq.read_table(root / "long_plain" / "precursors_long_fragments.parquet")
+assert not (root / "long_plain" / "precursors_long.parquet").exists()
 assert basic.num_rows > 100 and basic.equals(detailed.select(basic.column_names))
 assert basic.column_names == [
     "run", "stripped_sequence", "peptidoform", "charge", "protein", "protein_ids",
@@ -1403,9 +1403,9 @@ def check_tsv(parquet, path):
                 check_cell(cell, row[name])
         assert not fh.read()
 
-check_tsv(basic, root / "long/precursor.tsv")
-check_tsv(detailed, root / "long/precursor_fragment.tsv")
-check_tsv(plain, root / "long_plain/precursor_fragment.tsv")
+check_tsv(basic, root / "long/precursors_long.tsv")
+check_tsv(detailed, root / "long/precursors_long_fragments.tsv")
+check_tsv(plain, root / "long_plain/precursors_long_fragments.tsv")
 
 seen = set()
 for run in ("a", "b"):
@@ -1450,18 +1450,18 @@ def report(case, error=None):
     (partial / "experiment_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     out = partial / case
     result = subprocess.run([sys.argv[2], "report", "--experiment-dir", str(partial),
-                             "--out-dir", str(out), "--parquet", "--tsv", "--include-fragments"],
+                             "--out-dir", str(out), "--long-parquet", "--long-tsv", "--include-fragments"],
                             text=True, capture_output=True)
     if error:
         assert result.returncode != 0 and error in result.stderr, result.stderr
         assert "reading precursor quantities for a" in result.stderr
-        assert not (out / "precursor_fragment.tsv").exists()
-        assert not (out / "precursor_fragment.parquet").exists()
+        assert not (out / "precursors_long_fragments.tsv").exists()
+        assert not (out / "precursors_long_fragments.parquet").exists()
         return
     assert result.returncode == 0, result.stderr
-    table = pq.read_table(out / "precursor_fragment.parquet")
+    table = pq.read_table(out / "precursors_long_fragments.parquet")
     assert table.num_rows == detailed.num_rows
-    check_tsv(table, out / "precursor_fragment.tsv")
+    check_tsv(table, out / "precursors_long_fragments.tsv")
     return table.to_pylist()
 
 expected = detailed.to_pylist()

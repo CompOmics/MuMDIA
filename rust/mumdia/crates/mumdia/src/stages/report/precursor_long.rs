@@ -508,16 +508,10 @@ fn record_batch(
             )),
         );
     }
-    Ok(RecordBatch::try_new(
-        Arc::new(Schema::new_with_metadata(
-            fields,
-            HashMap::from([(
-                "mumdia.schema_version".into(),
-                mumdia_core::schema::artifact::PRECURSORS.1.to_string(),
-            )]),
-        )),
-        arrays,
-    )?)
+    // A report, not an artifact: no manifest record, no `.report.json` beside it and no
+    // schema version in the footer, as for the three wide TSVs. Giving it a version here
+    // would be a contract nothing writes a record for and nothing reads.
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
 }
 
 #[cfg(test)]
