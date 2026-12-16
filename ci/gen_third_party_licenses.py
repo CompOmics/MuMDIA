@@ -65,7 +65,7 @@ DESKTOP_MANIFEST = ROOT / "desktop" / "Cargo.toml"
 DESKTOP_OUT = ROOT / "desktop" / "THIRD_PARTY_LICENSES.md"
 
 # Crates in these workspaces: our own code, covered by LICENSE, not third-party.
-OURS = {"mumdia", "mumdia-core", "mumdia-io", "mumdia-console"}
+OURS = {"mumdia", "mumdia-core", "mumdia-io", "mumdia-prozor", "mumdia-console"}
 
 # Licence texts short enough to embed, for the families that are not Apache-2.0
 # (which is already in LICENSE, verbatim, as MuMDIA's own licence).

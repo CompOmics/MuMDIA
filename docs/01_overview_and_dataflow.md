@@ -64,7 +64,7 @@ contracts); the citations below point there.
 
 ### Crate responsibilities and predictor plumbing
 
-Three crates, one direction of dependency (`mumdia` -> `mumdia-io` ->
+Three engine crates, one direction of dependency (`mumdia` -> `mumdia-io` ->
 `mumdia-core`):
 
 ```
@@ -75,6 +75,8 @@ mumdia-io     Col/Table over arrow+parquet (SNAPPY), blake3 hashing, JSON,
 mumdia        bin + lib: fragment index, stages/, native predictors, rescorers,
               sidecar dispatch; main.rs is a thin CLI over the lib
 ```
+
+The workspace also contains [mumdia-prozor](../rust/mumdia/crates/mumdia-prozor/src/lib.rs), a standalone library for inferring protein groups from observed peptide–protein pairs. The engine does not call it. See the [DIA-NN comparison](../bench/prozor/README.md) for the algorithm and reproduction steps.
 
 The two ML predictors each have a deterministic native function and optional Python
 sidecars, selected by config (`predict.rs`, `stages/predict_frag.rs`). Neither they nor

@@ -1814,6 +1814,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mumdia-prozor"
+version = "0.19.0"
+
+[[package]]
 name = "mzdata"
 version = "0.69.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

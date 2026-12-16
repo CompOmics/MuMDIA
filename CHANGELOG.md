@@ -274,6 +274,10 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Added
+
+- The standalone `mumdia-prozor` Rust crate infers protein groups from peptide–protein pairs. The search engine and its reports are unchanged.
+
 ## [0.19.0] - 2026-12-14
 
 A finished search now keeps less by default: the results, the evidence tables and the fragment
