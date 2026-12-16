@@ -3888,9 +3888,10 @@ pub struct QuantConfig {
     /// Write which fragments made each precursor quantity: the final quant of `run` and
     /// of `run-experiment` (after the cross-run step and the second pass, when they run)
     /// also writes `quant_fragments.parquet` beside each run's `peptide_quant.parquet`
-    /// (`quant_fragments` v1, docs/15): one row per fragment of every quantified candidate,
-    /// with its integrated area (after any baseline and envelope, zero areas kept), whether
-    /// the rule selected it, its weight and rank in that rule, and the background subtracted
+    /// (`quant_fragments` v2, docs/15): one row per fragment of every quantified candidate,
+    /// with its intensity at the precursor apex, its integrated area (after any baseline and
+    /// envelope, zero areas kept), whether the rule selected it, its weight and rank in that
+    /// rule, and the background subtracted
     /// from it. Under the top-N rules and `cross_run` the selected areas times their weights
     /// add up to `quantity`; the pattern rules write NaN weights, because their quantity is
     /// a fit rather than a sum. A viewer reads it to show the fragments behind a quantity.

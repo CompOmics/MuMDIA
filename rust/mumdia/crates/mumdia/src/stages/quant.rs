@@ -3642,7 +3642,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         fragment_output = Some((fpath, fragment_rows));
     }
 
-    // Optional account of the fragments behind every quantity (`quant_fragments` v1), in
+    // Optional account of the fragments behind every quantity (`quant_fragments` v2), in
     // candidate order and, within a candidate, in chromatogram order.
     let mut detail_output: Option<(&str, u64, u64, u64)> = None;
     if let Some(dpath) = p.out_quant_fragments {
@@ -3653,6 +3653,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             .sum();
         let mut d_cid: Vec<u32> = Vec::with_capacity(n_rows);
         let mut d_name: Vec<String> = Vec::with_capacity(n_rows);
+        let mut d_apex = Vec::with_capacity(n_rows);
         let mut d_area: Vec<f64> = Vec::with_capacity(n_rows);
         let mut d_sel: Vec<bool> = Vec::with_capacity(n_rows);
         let mut d_weight: Vec<f64> = Vec::with_capacity(n_rows);
@@ -3699,6 +3700,16 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                 d_cid.push(c);
                 d_name.push(names[k].to_string());
                 d_area.push(area_by_slot[slot]);
+                // Sample the fragment at the reported precursor centre, never its own maximum.
+                let row = index.rows[slot];
+                let rt = store.rt(row);
+                let apex = applied[ci].apex;
+                d_apex.push(if apex.is_finite() && !rt.is_empty() {
+                    let i = nearest_index(rt, apex, store.rt_sorted);
+                    finite_option(f64::from(store.inten(row)[i]))
+                } else {
+                    None
+                });
                 d_sel.push(account.selected[k]);
                 d_weight.push(account.weight[k]);
                 d_rank.push(account.rank[k]);
@@ -3718,6 +3729,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                 Col::I32("rank".into(), d_rank),
                 Col::F64("background".into(), d_bg),
                 Col::Str("rule".into(), d_rule),
+                Col::OptF64("apex_intensity".into(), d_apex),
             ],
         )?;
         detail_output = Some((dpath, rows, detail_rules.len() as u64, n_selected));

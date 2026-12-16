@@ -274,6 +274,22 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- **`quant_fragments` is v2: each fragment also carries its intensity at the precursor
+  apex.** The optional account of the fragments behind every quantity
+  (`quant.fragment_detail`, or `quant --out-quant-fragments`) gains one nullable column,
+  `apex_intensity`, the fragment's raw trace value at the sample nearest the candidate's
+  reported `integration_apex_rt`. It is the fragment's height where the precursor was
+  integrated, never the fragment's own maximum, so the heights of a candidate's fragments
+  are comparable with each other and with the ratios a spectral library predicts. Null for
+  a fragment with an empty trace or a candidate with no finite apex. Every v1 column keeps
+  its meaning and its order, and the areas still reproduce `quantity` exactly, so a reader
+  that selects columns by name needs no change. A reader that refuses an unknown schema
+  version does need one: the viewer the desktop application installs is pinned at a commit
+  that accepts v2. Nothing changes for a search that leaves `quant.fragment_detail` off,
+  which is the default, and no other artifact, report or manifest entry changes with it.
+
 ## [0.19.0] - 2026-12-14
 
 A finished search now keeps less by default: the results, the evidence tables and the fragment

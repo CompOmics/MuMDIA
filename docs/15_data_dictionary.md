@@ -1109,6 +1109,7 @@ when those ran, so it describes the reported `peptide_quant`. The cross-run step
 | `rank` | Int32 | no | - | 1-based position in the rule's ranking (area, or library intensity then area; `weight x area` under `cross_run`; library intensity under the pattern rules); 0 for a fragment the rule did not rank |
 | `background` | Float64 | no | counts | the level subtracted from each window sample before integrating: the experiment background, or the per-run flank quantile; NaN when none was subtracted |
 | `rule` | Utf8 | no | - | the rule that made the candidate's quantity: `observed_area`, `predicted` (also the fallback of `cross_run` and the pattern rules), `cross_run`, `pattern_fit` or `pattern_profile` |
+| `apex_intensity` | Float64 | yes | intensity | v2: the fragment's raw trace value at the sample nearest the candidate's reported `integration_apex_rt`, never the fragment's own maximum; null for an empty trace or a non-finite apex |
 
 Under `observed_area` and `predicted` the selected areas, summed in `rank` order, are the
 candidate's `quantity`, bit for bit; under `cross_run` the selected `weight x area`, summed
@@ -1479,8 +1480,9 @@ version a default 3D run writes, and the versions written only under a condition
 | `peptide_quant_normalised` | 2 (carries `peptide_quant` keys) | 1 (normalised from a legacy v1 table without key columns) |
 | `protein_group_quant` | 2 | |
 | `fragment_quant` | 1 | 5, 6 (the cross-run export) |
+| `quant_fragments` | 2 | 1 (written before `apex_intensity` existed; still readable) |
 | `localisation` | 2 | |
-| `prescan_survivors`, `prescreen_scores`, `quant_normalisation`, `overlap_losers`, `localisation_experiment`, `rt_bootstrap_anchors`, `quant_fragments`, `lfq_maxlfq`, `protein_annotations`, `peptidoforms`, `fragment_library_fragments`, `ms2_to_ms1` | 1 | |
+| `prescan_survivors`, `prescreen_scores`, `quant_normalisation`, `overlap_losers`, `localisation_experiment`, `rt_bootstrap_anchors`, `lfq_maxlfq`, `protein_annotations`, `peptidoforms`, `fragment_library_fragments`, `ms2_to_ms1` | 1 | |
 
 The doc comment on each constant in `schema.rs` defines the condition exactly. An
 artifact with a 1/K0 variant takes its version from a selector (`artifact::X(has_im)`),
