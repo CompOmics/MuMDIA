@@ -2,19 +2,24 @@
 //! before the linear prefilter runs.
 //!
 //! Four individually toggleable feature families on `RescoreConfig`:
-//! - **F1 (`context_cross_charge`):** Symmetric cross-charge RT co-elution (and sibling IM error
-//!   when `im_error_abs` is present) grouped by `(source, is_decoy, peptidoform)`.
-//! - **F2 (`context_cross_mod`):** Symmetric same-base-peptide sibling context grouped by
-//!   `(source, is_decoy, base_peptide_id)` excluding identical `(peptidoform, charge)`.
-//! - **F3 (`context_local_crowding`):** Label-blind local MS2 scan crowding (peak count, TIC,
-//!   median/p90 noise floor, candidate-vs-scan SNR) from `spectra_ms2.parquet` + local ±5 s
-//!   candidate density and 30 s window-RT-bin z-scores & rank.
-//! - **F4 (`context_cross_run`):** Multi-run (`n_runs >= 2`) leave-one-run-out symmetric
-//!   calibrated RT, intensity, and spectral consistency grouped by `(peptidoform, charge, is_decoy)`.
-//!   *Follow-up note:* `xr_n_other_runs` / `xr_frac_runs` can penalise genuine single-sample
-//!   precursors on heterogeneous clinical cohorts (e.g. patient plasma) at the experiment level
-//!   while improving per-run completeness; F4 can and should be refined later (e.g. dropping
-//!   presence-count features or restricting F4 to Pass 2).
+//! - **F3 (`context_local_crowding`, default `true`):** Label-blind and identity-blind local MS2
+//!   scan crowding (peak count, TIC, median/p90 noise floor, candidate-vs-scan SNR) from
+//!   `spectra_ms2.parquet` + local ±5 s candidate density and 30 s window-RT-bin z-scores &
+//!   order-invariant midrank. Safe under all adversarial nulls (blanks, absent charge/mod/protein
+//!   siblings).
+//! - **F1 (`context_cross_charge`, default `false`, opt-in):** Symmetric cross-charge RT co-elution
+//!   (and sibling IM error when `im_error_abs` is present) grouped by `(source, is_decoy, peptidoform)`.
+//!   *Caveat:* absent charge states sharing the predicted-RT window of a present charge state can
+//!   inherit sibling score and inflate false-charge FDP.
+//! - **F2 (`context_cross_mod`, default `false`, opt-in):** Symmetric same-base-peptide sibling
+//!   context grouped by `(source, is_decoy, base_peptide_id)` excluding identical `(peptidoform, charge)`.
+//!   *Caveat:* absent modified forms sharing a base peptide with a present form can inherit sibling
+//!   score (~8.5x adversarial false-mod FDP).
+//! - **F4 (`context_cross_run`, default `false`, opt-in):** Multi-run (`n_runs >= 2`) leave-one-run-out
+//!   symmetric calibrated RT, intensity, and spectral consistency grouped by
+//!   `(peptidoform, charge, is_decoy)`. *Caveat:* other-run presence/quality features hallucinate
+//!   identifications in blank/failed/knockout runs and penalise sample-unique precursors in
+//!   heterogeneous cohorts (e.g. patient plasma).
 //!
 //! Every emitted value is strictly finite (`f32::is_finite()`).
 
@@ -834,8 +839,20 @@ fn compute_f3_local_crowding(
                     .collect();
                 ord_p.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let denom = (k - 1).max(1) as f32;
-                for (rk, &(_, gi)) in ord_p.iter().enumerate() {
-                    cols[11][gi] = (rk as f32) / denom;
+                // Assign average rank (midrank) to exact ties so the feature is 100% invariant
+                // to input row ordering between targets and decoys.
+                let mut start = 0usize;
+                while start < k {
+                    let v0 = ord_p[start].0;
+                    let mut end = start + 1;
+                    while end < k && ord_p[end].0 == v0 {
+                        end += 1;
+                    }
+                    let mid = 0.5 * ((start + end - 1) as f32) / denom;
+                    for &(_, gi) in &ord_p[start..end] {
+                        cols[11][gi] = mid;
+                    }
+                    start = end;
                 }
             }
         }
@@ -1136,5 +1153,42 @@ mod tests {
         assert_eq!(cols[0][3], 1.0);
         assert!((cols[2][3] - 24.0).abs() < 1e-4);
         assert!(cols[3][3] < 1e-6);
+    }
+
+    #[test]
+    fn f3_local_crowding_midrank_ties_are_order_invariant() {
+        // 5 candidates in one 30s RT bin & m/z bucket, with exact tie on prelim=2.0 (rows 1,2,3)
+        let source = [0u32; 5];
+        let mz = [505.0f64; 5];
+        let apex_rt = [100.0, 101.0, 102.0, 103.0, 104.0];
+        let prelim = [1.0, 2.0, 2.0, 2.0, 5.0];
+        let cos = [0.4f32, 0.6, 0.7, 0.8, 0.95];
+        let lint = [6.0f32, 7.0, 8.0, 9.0, 10.0];
+
+        let (names, cols) =
+            compute_f3_local_crowding(&source, &mz, &apex_rt, &prelim, &cos, &lint, &[]).unwrap();
+        assert_eq!(names.len(), 12);
+        let ranks = &cols[11];
+        // Ranks for [1.0, 2.0, 2.0, 2.0, 5.0] with denom=4 -> [0.0, 0.5, 0.5, 0.5, 1.0]
+        assert!((ranks[0] - 0.0).abs() < 1e-6);
+        assert!((ranks[1] - 0.5).abs() < 1e-6);
+        assert!((ranks[2] - 0.5).abs() < 1e-6);
+        assert!((ranks[3] - 0.5).abs() < 1e-6);
+        assert!((ranks[4] - 1.0).abs() < 1e-6);
+
+        // Reverse row order: tied rows must still receive the exact same midrank 0.5
+        let rev_rt: Vec<f64> = apex_rt.into_iter().rev().collect();
+        let rev_pre: Vec<f64> = prelim.into_iter().rev().collect();
+        let rev_cos: Vec<f32> = cos.into_iter().rev().collect();
+        let rev_lint: Vec<f32> = lint.into_iter().rev().collect();
+        let (_, rev_cols) =
+            compute_f3_local_crowding(&source, &mz, &rev_rt, &rev_pre, &rev_cos, &rev_lint, &[])
+                .unwrap();
+        for i in 0..5 {
+            assert!((cols[11][i] - rev_cols[11][4 - i]).abs() < 1e-6);
+            for c in &cols {
+                assert!(c[i].is_finite());
+            }
+        }
     }
 }

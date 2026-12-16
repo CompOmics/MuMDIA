@@ -4754,25 +4754,36 @@ pub struct RescoreConfig {
     pub min_train_decoys: usize,
     /// Phase 5 contextual feature family F1: symmetric cross-charge RT co-elution (and sibling
     /// 1/K0 error on ion-mobility runs) computed on the full unfiltered competed pool before
-    /// prefiltering. Default `true`.
+    /// prefiltering. Default `false`; omitted from canonical config.
+    ///
+    /// Experimental / opt-in: adversarial within-peptidoform entrapment tests showed that
+    /// absent charge states sharing the same predicted-RT window (±20 s) as a present charge
+    /// state can inherit the sibling's high score and inflate false-charge FDP.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub context_cross_charge: bool,
     /// Phase 5 contextual feature family F2: symmetric same-base-peptide cross-mod/sibling
     /// features computed on the full unfiltered competed pool before prefiltering. Default
-    /// `true`.
+    /// `false`; omitted from canonical config.
+    ///
+    /// Experimental / opt-in: adversarial within-base-peptide entrapment tests showed that
+    /// absent modified forms sharing a base peptide with a genuinely present form can inherit
+    /// the sibling's score and inflate false-modform FDP (~8.5x), making it unsafe by default
+    /// for PTM/variable-modification searches.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub context_cross_mod: bool,
-    /// Phase 5 contextual feature family F3: label-blind local MS2 spectrum crowding (peak
-    /// count, TIC, median/p90 noise floor, candidate-vs-scan SNR) plus local candidate density
-    /// and window/RT-bin z-scores and rank. Default `true`.
+    /// Phase 5 contextual feature family F3: label-blind and identity-blind local MS2 spectrum
+    /// crowding (peak count, TIC, median/p90 noise floor, candidate-vs-scan SNR) plus local
+    /// ±5 s candidate density and 30 s window/RT-bin z-scores and midrank. Default `true`.
     pub context_local_crowding: bool,
     /// Phase 5 contextual feature family F4: multi-run leave-one-run-out symmetric cross-run
     /// calibrated RT, intensity, and spectral consistency features (`n_runs >= 2`), computed on
-    /// the full unfiltered competed pool before prefiltering. Default `true`.
+    /// the full unfiltered competed pool before prefiltering. Default `false`; omitted from
+    /// canonical config.
     ///
-    /// Note (follow-up refinement): on heterogeneous multi-condition or clinical cohorts (such
-    /// as patient plasma), the run-count presence features (`xr_n_other_runs`, `xr_frac_runs`)
-    /// can penalise genuine single-sample precursors at the experiment level while boosting
-    /// per-run completeness. This family can and should be refined later (for example, dropping
-    /// the presence-count penalty or restricting F4 to the MBR second pass).
+    /// Experimental / opt-in: other-run presence and quality features can override run-local
+    /// evidence and hallucinate identifications in blank/failed/knockout runs, and can penalise
+    /// sample-unique precursors in heterogeneous clinical cohorts (e.g. patient plasma).
+    #[serde(default, skip_serializing_if = "is_false")]
     pub context_cross_run: bool,
 }
 
@@ -4860,10 +4871,10 @@ impl Default for RescoreConfig {
             train_warm_epochs: 5,
             train_margin_frac: 0.5,
             seeds: 1,
-            context_cross_charge: true,
-            context_cross_mod: true,
+            context_cross_charge: false,
+            context_cross_mod: false,
             context_local_crowding: true,
-            context_cross_run: true,
+            context_cross_run: false,
         }
     }
 }
