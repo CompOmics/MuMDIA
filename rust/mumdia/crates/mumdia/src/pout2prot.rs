@@ -255,7 +255,8 @@ fn occam_filter(g: &Graph, group: &[usize], removed: &mut [bool], max_attempts: 
         .collect();
     remaining.retain(|p| !certain.contains(p));
     let undecided: Vec<usize> = remaining.into_iter().collect();
-    let mut drop_all_but = |keep: &[usize]| {
+    // Removes every undecided candidate that is not in `keep`, with its duplicates.
+    let drop_all_but = |removed: &mut [bool], keep: &[usize]| {
         for &p in &undecided {
             if !keep.contains(&p) {
                 for &d in duplicates(p) {
@@ -266,7 +267,7 @@ fn occam_filter(g: &Graph, group: &[usize], removed: &mut [bool], max_attempts: 
     };
     // 5. Nothing left to explain: no undecided candidate is needed.
     if open.is_empty() {
-        drop_all_but(&[]);
+        drop_all_but(removed, &[]);
         return false;
     }
     // 6. The smallest number of undecided candidates that explains the open peptides, when
@@ -318,7 +319,7 @@ fn occam_filter(g: &Graph, group: &[usize], removed: &mut [bool], max_attempts: 
         let mut winners = solutions.iter().filter(|s| score(s) == best);
         if let (Some(w), None) = (winners.next(), winners.next()) {
             let keep: Vec<usize> = w.iter().map(|&i| undecided[i]).collect();
-            drop_all_but(&keep);
+            drop_all_but(removed, &keep);
             return false;
         }
     }
