@@ -29,6 +29,7 @@ configurations in `configs/`, the container definition in `Dockerfile` +
 | `rust/mumdia/crates/mumdia/Cargo.toml` | The bin+lib crate `mumdia`; `[[bin]]` name `mumdia` -> `src/main.rs`; all deps come from `workspace.dependencies` |
 | `rust/mumdia/crates/mumdia-core/Cargo.toml` | Core crate; depends only on `serde`/`serde_json`/`thiserror` (no arrow/parquet, so no I/O layer) |
 | `rust/mumdia/crates/mumdia-io/Cargo.toml` | I/O crate; adds `arrow`/`parquet`/`blake3` over `mumdia-core`, plus `rayon` for the dedicated parquet codec pool (`codec.rs`) |
+| `rust/mumdia/crates/mumdia-prozor/Cargo.toml` | Standalone protein inference library with no dependencies outside the Rust standard library |
 | `rust/mumdia/crates/mumdia/tests/` | Four integration test files: `bench_fragindex.rs`, `build_library.rs`, `cli_version.rs`, and `pipeline.rs` (extract -> features -> compete -> rescore on crafted Parquet) |
 | `rust/mumdia/crates/mumdia-core/build.rs` | Stamps the git commit and build date into the crate so `manifest.json` can record them |
 | `.github/workflows/ci.yml` | Nine jobs: `lint` (fmt + clippy `-D warnings` + rustdoc), `audit` (`cargo audit` on both lockfiles, engine and desktop), `build-test` (`cargo test --workspace`) matrix on ubuntu/windows (macOS only weekly and on demand), `smoke` (release build of the binary, then end-to-end `run` and `run-experiment` on a generated fixture, ubuntu + windows), `sidecar-imports` (a real conda env per sidecar, matrixed, plus `pip-audit`), `smoke-cross-platform` (asserts the two platforms produced byte-identical `peptides.tsv` and `proteins.tsv`), `desktop` (the console's own workspace: fmt, clippy, unit tests, and a frontend/backend consistency check), `desktop-windows` (the console on Windows and its MSI, installed and uninstalled), `sidecars` (compileall + JSON/YAML parse + doc-reference check + generated-document freshness); on push-to-`main`, every PR, weekly, and on demand. The Rust jobs skip their steps when `ci/ci_scope.sh` finds nothing they check in the change |
@@ -107,7 +108,7 @@ mzML, FASTA, and library Parquets remain user data and must be mounted.
 
 ## How it works
 
-**Build configuration.** The workspace declares three members
+**Build configuration.** The workspace declares four members
 (`Cargo.toml:3`) sharing one `[workspace.package]` (`Cargo.toml:5-23`): version
 `0.19.0`, `edition = "2021"`, `rust-version = "1.96"`, license `Apache-2.0`, plus
 the crates.io metadata (description, repository, homepage, keywords, categories)
@@ -120,7 +121,7 @@ a lower floor may well work, but it is not verified and is therefore not claimed
 Every dependency is version-anchored once in `[workspace.dependencies]`
 (`Cargo.toml:25-43`) and each crate re-exports it with `x.workspace = true` (for
 example `crates/mumdia/Cargo.toml:20-34`). The workspace uses the v2 feature
-resolver (`resolver = "2"`, `Cargo.toml:2`) and lists three members
+resolver (`resolver = "2"`, `Cargo.toml:2`) and lists four members
 (`Cargo.toml:3`). Each crate declares only the subset it needs: `mumdia-core`
 depends on `serde`/`serde_json`/`thiserror` only (no arrow/parquet, so the core
 types stay I/O-free); `mumdia-io` adds `arrow`/`parquet`/`blake3` over
@@ -610,7 +611,7 @@ end-to-end and non-Rust checks:
   and `windows-latest` with `fail-fast: false`, and on `macos-latest` too in the weekly and
   dispatched runs only (not on pull requests or pushes, since 2026-12-01: the slowest leg,
   and often cancelled for want of a runner; `release.yml` still tests the macOS archive). `--workspace` is explicit
-  because the release binary is only one of the three members. `--locked` forces the
+  because the release binary is only one of the four members. `--locked` forces the
   committed `Cargo.lock`, so lockfile drift fails CI. Until 2026-11-10 the job ran
   `cargo build --release --locked` first, which on Windows took longer than the tests
   and built a binary nothing in the job used; the release profile is now compiled by

@@ -51,10 +51,10 @@ OUT = ROOT / "sbom.cdx.json"
 
 # Crates in this workspace: our own code, so they are components of the application
 # rather than third-party dependencies of it.
-OURS = {"mumdia", "mumdia-core", "mumdia-io"}
+OURS = {"mumdia", "mumdia-core", "mumdia-io", "mumdia-prozor"}
 
 # The one that IS the application, described by `metadata.component` rather than listed
-# among the components. The other two are libraries this binary is composed of, and they
+# among the components. The workspace libraries, including standalone ones,
 # have to appear as components: the dependency graph references them, and a `dependsOn`
 # naming a `bom-ref` no component declares makes the document fail CycloneDX validation.
 # Excluding all three left exactly those two references dangling in the SBOM that ships in
