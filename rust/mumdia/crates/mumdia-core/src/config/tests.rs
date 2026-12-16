@@ -3368,3 +3368,36 @@ fn phase4_sensitivity_knobs_default_out_of_canonical_and_validate() {
         ok4.canonical_json()
     );
 }
+
+#[test]
+fn phase5_context_feature_knobs_default_out_of_canonical() {
+    let d = Config::default();
+    assert!(!d.rescore.any_context_features());
+    let canon = d.canonical_json();
+    for key in [
+        "context_cross_charge",
+        "context_cross_mod",
+        "context_local_crowding",
+        "context_cross_run",
+    ] {
+        assert!(
+            !canon.contains(key),
+            "{key} leaked into default canonical JSON: {canon}"
+        );
+    }
+
+    let on = Config::from_json(
+        r#"{"rescore":{"context_cross_charge":true,"context_cross_mod":true,"context_local_crowding":true,"context_cross_run":true}}"#,
+    )
+    .unwrap();
+    assert!(on.rescore.any_context_features());
+    let c = on.canonical_json();
+    for key in [
+        r#""context_cross_charge":true"#,
+        r#""context_cross_mod":true"#,
+        r#""context_local_crowding":true"#,
+        r#""context_cross_run":true"#,
+    ] {
+        assert!(c.contains(key), "missing {key} in canonical JSON: {c}");
+    }
+}

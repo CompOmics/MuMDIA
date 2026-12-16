@@ -4752,6 +4752,37 @@ pub struct RescoreConfig {
     /// warning and `classifier = "prelim_score_few_decoys"` in the scored table's report.
     /// A strict gate on a very small or very clean run can leave this few. 0 disables it.
     pub min_train_decoys: usize,
+    /// Phase 5 contextual feature family F1: symmetric cross-charge RT co-elution (and sibling
+    /// 1/K0 error on ion-mobility runs) computed on the full unfiltered competed pool before
+    /// prefiltering. Default `false`; omitted from canonical config.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub context_cross_charge: bool,
+    /// Phase 5 contextual feature family F2: symmetric same-base-peptide cross-mod/sibling
+    /// features computed on the full unfiltered competed pool before prefiltering. Default
+    /// `false`; omitted from canonical config.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub context_cross_mod: bool,
+    /// Phase 5 contextual feature family F3: label-blind local MS2 spectrum crowding (peak
+    /// count, TIC, median/p90 noise floor, candidate-vs-scan SNR) plus local candidate density
+    /// and window/RT-bin z-scores and rank. Default `false`; omitted from canonical config.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub context_local_crowding: bool,
+    /// Phase 5 contextual feature family F4: multi-run leave-one-run-out symmetric cross-run
+    /// calibrated RT, intensity, and spectral consistency features (`n_runs >= 2`), computed on
+    /// the full unfiltered competed pool before prefiltering. Default `false`; omitted from
+    /// canonical config.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub context_cross_run: bool,
+}
+
+impl RescoreConfig {
+    /// Whether any Phase 5 contextual feature family is enabled.
+    pub fn any_context_features(&self) -> bool {
+        self.context_cross_charge
+            || self.context_cross_mod
+            || self.context_local_crowding
+            || self.context_cross_run
+    }
 }
 
 /// Named feature list for `RescoreConfig::feature_preset`.
@@ -4828,6 +4859,10 @@ impl Default for RescoreConfig {
             train_warm_epochs: 5,
             train_margin_frac: 0.5,
             seeds: 1,
+            context_cross_charge: false,
+            context_cross_mod: false,
+            context_local_crowding: false,
+            context_cross_run: false,
         }
     }
 }
