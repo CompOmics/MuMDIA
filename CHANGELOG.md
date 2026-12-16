@@ -276,6 +276,10 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Added
 
+- The standalone `mumdia-prozor` Rust crate infers protein groups from peptide–protein pairs. The search engine and its reports are unchanged.
+
+### Added
+
 - **A long precursor report, one row per run, peptidoform and charge (#455).**
   `mumdia report --experiment-dir DIR` takes `--long-tsv` and `--long-parquet`, either on
   its own or both together, and writes `precursors_long.tsv` and `precursors_long.parquet`
