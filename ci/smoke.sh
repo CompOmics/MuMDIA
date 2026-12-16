@@ -1338,6 +1338,240 @@ print(f"    ok: {total} quantities over {len(cases)} runs reproduced exactly fro
       "fragments; every other table unchanged")
 PYEOF
 
+# Long precursor reports, alone and together. Keep the existing wide reports intact.
+"$BIN" report --experiment-dir "$work/exp_qf" --long-tsv --out-dir "$work/long"
+test ! -e "$work/long/precursors_long.parquet"
+cp "$work/long/precursors_long.tsv" "$work/standard_before.tsv"
+"$BIN" report --experiment-dir "$work/exp_qf" --long-parquet --out-dir "$work/long"
+cp "$work/long/precursors_long.parquet" "$work/standard_before.parquet"
+"$BIN" report --experiment-dir "$work/exp_qf" --long-parquet --long-tsv --include-fragments --out-dir "$work/long"
+cmp "$work/standard_before.parquet" "$work/long/precursors_long.parquet"
+cmp "$work/standard_before.tsv" "$work/long/precursors_long.tsv"
+"$BIN" report --experiment-dir "$work/exp" --long-tsv --include-fragments --out-dir "$work/long_plain"
+test ! -e "$work/long_plain/precursors_long_fragments.parquet"
+"$BIN" report --experiment-dir "$work/exp" --long-parquet --include-fragments --out-dir "$work/long_plain"
+if "$BIN" report --experiment-dir "$work/exp" --include-fragments --out-dir "$work/no_format"; then
+    echo "expected --include-fragments to require --long-tsv or --long-parquet"
+    exit 1
+fi
+for f in peptides.tsv precursors.tsv proteins.tsv; do
+    cmp "$work/exp_qf/$f" "$work/long/$f"
+done
+"$PY" - "$work" "$BIN" <<'PYEOF'
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+import pyarrow.parquet as pq
+root = Path(sys.argv[1])
+basic = pq.read_table(root / "long" / "precursors_long.parquet")
+detailed = pq.read_table(root / "long" / "precursors_long_fragments.parquet")
+plain = pq.read_table(root / "long_plain" / "precursors_long_fragments.parquet")
+assert not (root / "long_plain" / "precursors_long.parquet").exists()
+assert basic.num_rows > 100 and basic.equals(detailed.select(basic.column_names))
+assert basic.column_names == [
+    "run", "stripped_sequence", "peptidoform", "charge", "protein", "protein_ids",
+    "protein_names", "genes", "run_score", "run_q_value", "global_q_value", "quantity",
+    "quantity_normalised", "normalisation_log2_shift", "integration_lo_rt",
+    "integration_apex_rt", "integration_hi_rt", "n_fragments_used", "quant_status",
+]
+optional = ["fragment_name", "fragment_area", "fragment_apex_intensity", "fragment_selected", "rollup_method"]
+assert detailed.column_names == basic.column_names + optional
+assert plain.num_rows > 0 and all(plain[k].null_count == plain.num_rows for k in optional)
+
+def check_cell(text, value):
+    if value is None:
+        assert text == ""
+    elif isinstance(value, list):
+        items = text.split(";") if value else []
+        assert len(items) == len(value)
+        for item, expected in zip(items, value):
+            check_cell(item, expected)
+    elif isinstance(value, float):
+        assert float(text) == value
+    else:
+        assert text == (str(value).lower() if isinstance(value, bool) else str(value))
+
+def check_tsv(parquet, path):
+    with path.open(encoding="utf-8") as fh:
+        assert next(fh).rstrip("\n").split("\t") == parquet.column_names
+        for row in parquet.to_pylist():
+            cells = next(fh).rstrip("\n").split("\t")
+            assert len(cells) == parquet.num_columns
+            for cell, name in zip(cells, parquet.column_names):
+                check_cell(cell, row[name])
+        assert not fh.read()
+
+check_tsv(basic, root / "long/precursors_long.tsv")
+check_tsv(detailed, root / "long/precursors_long_fragments.tsv")
+check_tsv(plain, root / "long_plain/precursors_long_fragments.tsv")
+
+seen = set()
+for run in ("a", "b"):
+    base = root / "exp_qf" / run
+    raw = pq.read_table(base / "peptide_quant.parquet").to_pylist()
+    norm = pq.read_table(base / "peptide_quant_normalised.parquet").to_pylist()
+    quant = {(q["peptidoform"], q["charge"]): (q, n) for q, n in zip(raw, norm)}
+    fragments = {}
+    for f in pq.read_table(base / "quant_fragments.parquet").to_pylist():
+        fragments.setdefault(f["candidate_id"], []).append(f)
+    for r in detailed.to_pylist():
+        if r["run"] != run:
+            continue
+        key = (r["peptidoform"], r["charge"])
+        assert (run, key) not in seen
+        seen.add((run, key))
+        q, n = quant[key]
+        assert r["quantity"] == q["quantity"] and r["quantity_normalised"] == n["quantity_normalised"]
+        assert r["protein"] == q["protein_group"].split(";")
+        fs = fragments[q["candidate_id"]]
+        assert r["fragment_name"] == [f["fragment_name"] for f in fs]
+        assert r["fragment_area"] == [f["area"] for f in fs]
+        assert r["fragment_selected"] == [f["selected"] for f in fs]
+        assert r["fragment_apex_intensity"] == [f["apex_intensity"] for f in fs]
+        assert r["rollup_method"] == fs[0]["rule"]
+assert len(seen) == detailed.num_rows
+
+# Prune one table in each run. Candidate IDs overlap between runs, so an
+# unrelated file at the experiment root would silently supply valid-looking data.
+partial = root / "long_partial"
+partial.mkdir(exist_ok=True)
+manifest = json.loads((root / "exp_qf" / "experiment_manifest.json").read_text(encoding="utf-8"))
+record = manifest["artifacts"]["quant_fragments[a]"]
+name = "quant_fragments.parquet"
+source = root / "exp_qf" / "a" / name
+shutil.copyfile(source, partial / name)
+record["path"] = str(partial / "gone" / "a" / name)
+norms = manifest["experiment"]["cross_run_normalisation"]["peptide_quants_normalised"]
+norms[1] = str(partial / "gone" / "b" / "peptide_quant_normalised.parquet")
+
+def report(case, error=None):
+    (partial / "experiment_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    out = partial / case
+    result = subprocess.run([sys.argv[2], "report", "--experiment-dir", str(partial),
+                             "--out-dir", str(out), "--long-parquet", "--long-tsv", "--include-fragments"],
+                            text=True, capture_output=True)
+    if error:
+        assert result.returncode != 0 and error in result.stderr, result.stderr
+        assert "reading precursor quantities for a" in result.stderr
+        assert not (out / "precursors_long_fragments.tsv").exists()
+        assert not (out / "precursors_long_fragments.parquet").exists()
+        return
+    assert result.returncode == 0, result.stderr
+    table = pq.read_table(out / "precursors_long_fragments.parquet")
+    assert table.num_rows == detailed.num_rows
+    check_tsv(table, out / "precursors_long_fragments.tsv")
+    return table.to_pylist()
+
+expected = detailed.to_pylist()
+for row in expected:
+    if row["run"] == "b":
+        row["quantity_normalised"] = row["normalisation_log2_shift"] = None
+missing = report("missing")
+for row, original in zip(missing, expected):
+    if row["run"] == "a":
+        assert row == {**original, **dict.fromkeys(optional)}
+    else:
+        assert row == original
+
+# Moving the actual file is safe. A different hash at the relocated path is not.
+moved = partial / "a" / name
+moved.parent.mkdir(exist_ok=True)
+shutil.copyfile(source, moved)
+assert report("relocated") == expected
+pq.write_table(pq.read_table(source).drop(["apex_intensity"]), moved)
+assert report("stale") == missing
+record["path"] = str(moved)
+record.pop("content_hash")
+report("invalid_v2", "quant_fragments v2 requires apex_intensity")
+record["schema_version"] = 1
+for row in expected:
+    if row["run"] == "a":
+        row["fragment_apex_intensity"] = None
+assert report("legacy_v1") == expected
+
+# Prozor is opt-in. The detailed precursor rows keep their original matches.
+assert not (root / "long" / "proteins_long.parquet").exists()
+dest = root / "prozor"
+base_command = [sys.argv[2], "report", "--experiment-dir", str(root / "exp_qf")]
+command = base_command + ["--out-dir", str(dest)]
+assert subprocess.run(command + ["--long-tsv", "--protein-rollups", "rlm"], capture_output=True).returncode != 0
+command += ["--protein-inference", "prozor"]
+subprocess.run(command + ["--long-parquet", "--long-tsv", "--include-fragments"], check=True)
+ions = pq.read_table(dest / "precursors_long_fragments.parquet")
+groups = pq.read_table(dest / "proteins_long.parquet")
+check_tsv(ions, dest / "precursors_long_fragments.tsv")
+check_tsv(groups, dest / "proteins_long.tsv")
+for table in (ions, groups):
+    assert b"mumdia.schema_version" not in (table.schema.metadata or {})
+assert ions.drop(["protein_group"]).equals(detailed)
+assert groups.column_names == [
+    "run", "protein_group", "component_id", "protein", "subsumed_proteins", "protein_ids", "protein_names", "genes",
+    "pg_q_value", "global_pg_q_value", "pg_maxlfq", "pg_rlm", "pg_medpolish", "pg_maxlfq_r2",
+    "pg_rlm_r2", "pg_medpolish_r2", "n_peptides", "n_precursors"]
+pairs = {(g["run"], g["protein_group"]): g for g in groups.to_pylist()}
+assert len(pairs) == groups.num_rows > 0
+assignments = {}
+for row in ions.to_pylist():
+    key = row["protein_group"]
+    assert assignments.setdefault(row["stripped_sequence"], key) == key
+    assert (row["run"], key) in pairs
+for (run, key), group in pairs.items():
+    assert group["protein"] == key.split(";")
+    assert not set(group["protein"]).intersection(group["subsumed_proteins"])
+    assert (group["component_id"] is not None) == (group["n_precursors"] > 0)
+    assert (group["pg_medpolish"] is not None) == (group["n_precursors"] > 0)
+    assert group["pg_q_value"] is None and group["global_pg_q_value"] is None
+    assert (group["pg_rlm"] is not None) == (group["n_precursors"] > 0)
+    assert (group["pg_maxlfq"] is not None) == (group["n_precursors"] > 0)
+    assert 0 <= group["n_peptides"] <= group["n_precursors"]
+methods = {"rlm", "maxlfq", "medpolish"}
+for method in sorted(methods):
+    subprocess.run(command + ["--long-parquet", "--protein-rollups", method], check=True)
+    one = pq.read_table(dest / "proteins_long.parquet")
+    for suffix in ("", "_r2"):
+        name = "pg_" + method + suffix
+        assert one[name].equals(groups[name])
+        for other in methods - {method}:
+            assert one["pg_" + other + suffix].null_count == groups.num_rows
+solo = root / "protein_text"
+subprocess.run(base_command + ["--out-dir", str(solo), "--protein-inference", "prozor", "--long-tsv"], check=True)
+assert not (solo / "proteins_long.parquet").exists()
+check_tsv(groups, solo / "proteins_long.tsv")
+
+# Fail before any writer opens, even if a long output aliases a wide report input.
+def rejected_report(case, expected):
+    folder = (root / ("reject_" + case)).resolve()
+    folder.mkdir()
+    data = json.loads((root / "exp_qf" / "experiment_manifest.json").read_text(encoding="utf-8"))
+    exp = data["experiment"]
+    if case in ("duplicate", "case_only"):
+        exp["runs"][1] = "a" if case == "duplicate" else "A"
+    elif case == "localisation":
+        target = folder / "precursors_long.tsv"
+        target.write_bytes(b"localisation input")
+        exp["localisation"] = [str(target)]
+    else:
+        target = folder / case
+        shutil.copyfile(exp["lfq"], target)
+        exp["lfq"] = str(target)
+    (folder / "experiment_manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    def snapshot():
+        return {f.name: f.read_bytes() for f in folder.iterdir()}
+    before = snapshot()
+    result = subprocess.run([sys.argv[2], "report", "--experiment-dir", str(folder),
+                             "--long-parquet", "--long-tsv", "--protein-inference", "prozor"],
+                            text=True, capture_output=True)
+    assert result.returncode != 0 and expected in result.stderr, result.stderr
+    assert snapshot() == before
+
+for case in ("proteins_long.parquet", "proteins.tsv", "localisation"):
+    rejected_report(case, "refusing to write the output over its own input")
+rejected_report("duplicate", "--run-names must be unique")
+rejected_report("case_only", "differ only in case")
+PYEOF
+
 # 5b. The same experiment with `experiment.parallel_runs = 2`, and one whose second run
 #     cannot be converted.
 #

@@ -1316,6 +1316,51 @@ Each `ArtifactRecord`:
 
 ---
 
+## Long precursor report
+
+The Parquet files `precursors_long.parquet` and `precursors_long_fragments.parquet` hold one observation per run, peptidoform and charge. They are reports, like the three wide TSVs below, not artifacts: the manifest records no entry for them, nothing is written beside them and they carry no schema version, so a reader should select the columns it needs by name. A question mark marks a nullable field. The [report command](12_quant_lfq_align_mbr_report_audit.md#long-precursor-export) documents filtering and fragment availability. The pair (`peptidoform`, `charge`) identifies the peptidoform ion.
+
+| Columns | Arrow type | Meaning |
+|---|---|---|
+| `run`, `stripped_sequence`, `peptidoform` | Utf8 | Manifest run name, base sequence, modified sequence without charge |
+| `charge` | Int32 | Precursor charge |
+| `protein` | List[Utf8] | Original library identifiers, or FASTA tokens between > and the first whitespace |
+| `protein_ids`, `protein_names`, `genes` | List[Utf8]? | Available accessions, entry names and genes |
+| `run_score`, `run_q_value`, `global_q_value` | Float64 | Run score, run-local PSM q, experiment-wide winning precursor q |
+| `quantity`, `quantity_normalised`, `normalisation_log2_shift` | Float64? | Raw quantity, recipe quantity and log2 intensity correction |
+| `integration_lo_rt`, `integration_apex_rt`, `integration_hi_rt` | Float64? | Start, centre and end in seconds |
+| `n_fragments_used` | Int32 | Fragment count from quant, zero without a quant row |
+| `quant_status` | Utf8 | Status from quant or `no_quant_row` |
+
+With `--include-fragments`, the command writes all the columns above plus the following five fields. The lists share chromatogram order.
+
+| Columns | Arrow type | Meaning |
+|---|---|---|
+| `fragment_name` | List[Utf8]? | All recorded fragments |
+| `fragment_area`, `fragment_apex_intensity` | List[Float64]? | Integrated areas and trace intensities at the precursor apex. Missing apex samples are null and v1 accounts have a null apex list |
+| `fragment_selected` | List[Boolean]? | Whether each fragment was selected |
+| `rollup_method` | Utf8? | Actual rule used by quant |
+
+The matching long TSVs are `precursors_long.tsv` and `precursors_long_fragments.tsv`. Each list occupies one field, with semicolons between elements and no JSON syntax. A single accession appears as `P36578`. Shared accessions appear as `P00924;P00925`. Null fields are empty. Within a list, empty positions preserve alignment, so `100;;45` represents three fragments with the second apex intensity missing. Boolean flags are `true` or `false`.
+
+With `--protein-inference prozor`, both long precursor layouts append `protein_group` (Utf8?, null for an unmapped sequence). Join to the protein report on `run` and `protein_group`.
+
+## Long protein report
+
+`proteins_long.parquet` and `proteins_long.tsv` contain one row for every inferred group in every experiment run. The key is the sorted original identifiers of the winners joined by semicolons. The TSV uses the same list and null conventions as the long precursor report. See [inference and rollups](12_quant_lfq_align_mbr_report_audit.md#prozor-protein-groups).
+
+| Columns | Arrow type | Meaning |
+|---|---|---|
+| `run`, `protein_group` | Utf8 | Manifest run name and inferred group key |
+| `component_id` | Int32? | Runs linked by shared measured precursors within this group. Numbered from 1 in order of first measured run in the manifest. Null when the run has no measurements. Compare abundances only within a component |
+| `protein` | List[Utf8] | Original identifiers of winning proteins, keeping the full FASTA token up to the first whitespace |
+| `subsumed_proteins` | List[Utf8] | Sorted original identifiers subsumed by this group. Empty if none |
+| `protein_ids`, `protein_names`, `genes` | List[Utf8]? | Available accessions, entry names and gene names of the winners |
+| `pg_q_value`, `global_pg_q_value` | Float64? | Reserved for run and experiment group confidence. Both remain null pending validated target and decoy inference for these groups |
+| `pg_maxlfq`, `pg_rlm`, `pg_medpolish` | Float64? | Linear abundances, null for missing measurements or an unrequested or unavailable fit |
+| `pg_maxlfq_r2`, `pg_rlm_r2`, `pg_medpolish_r2` | Float64? | Precursor-centred fit scores for the connected runs |
+| `n_peptides`, `n_precursors` | Int32 | Distinct stripped sequences and distinct peptidoform and charge pairs used in this run |
+
 ## TSV reports (`peptides.tsv`, `precursors.tsv`, `proteins.tsv`)
 
 Not Parquet, but these are the files most users actually read, so they are

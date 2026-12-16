@@ -17,6 +17,7 @@ name = "mumdia"
 path = "src/main.rs"
 
 [dependencies]
+mumdia-prozor = { path = "../mumdia-prozor" }
 mumdia-core = { path = "../mumdia-core" }
 mumdia-io = { path = "../mumdia-io" }
 serde.workspace = true

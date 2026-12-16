@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mumdia-core", "crates/mumdia-io", "crates/mumdia"]
+members = ["crates/mumdia-core", "crates/mumdia-io", "crates/mumdia-prozor", "crates/mumdia"]
 # Third-party sources patched in through `[patch.crates-io]` below. A path dependency under
 # the workspace directory would otherwise become a member, and `--workspace` would then
 # lint, test and document someone else's crate as if it were ours.
