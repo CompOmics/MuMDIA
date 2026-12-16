@@ -1372,10 +1372,14 @@ assert not (root / "long_plain" / "precursors_long.parquet").exists()
 assert basic.num_rows > 100 and basic.equals(detailed.select(basic.column_names))
 assert basic.column_names == [
     "run", "stripped_sequence", "peptidoform", "charge", "protein", "protein_ids",
-    "protein_names", "genes", "run_score", "run_q_value", "global_q_value", "quantity",
+    "protein_names", "genes", "run_score", "run_q_value", "global_q_value",
+    "is_transferred", "transfer_q", "quantity",
     "quantity_normalised", "normalisation_log2_shift", "integration_lo_rt",
     "integration_apex_rt", "integration_hi_rt", "n_fragments_used", "quant_status",
 ]
+# `mumdia mbr` was removed in 0.15.0, so a table this engine writes carries no transfer.
+assert not any(basic["is_transferred"].to_pylist())
+assert basic["transfer_q"].null_count == basic.num_rows
 optional = ["fragment_name", "fragment_area", "fragment_apex_intensity", "fragment_selected", "rollup_method"]
 assert detailed.column_names == basic.column_names + optional
 assert plain.num_rows > 0 and all(plain[k].null_count == plain.num_rows for k in optional)
@@ -1474,6 +1478,17 @@ for row, original in zip(missing, expected):
         assert row == {**original, **dict.fromkeys(optional)}
     else:
         assert row == original
+
+# A RECORDED path that still exists is checked against the manifest hash too, not only a
+# relocated one. An experiment copied elsewhere keeps absolute paths into the original, so
+# regenerating the original's tables must not feed this report another experiment's
+# fragments under candidate ids that overlap.
+changed = partial / "changed" / name
+changed.parent.mkdir(exist_ok=True)
+pq.write_table(pq.read_table(source).drop(["apex_intensity"]), changed)
+record["path"] = str(changed)
+assert report("recorded_hash_differs") == missing
+record["path"] = str(partial / "gone" / "a" / name)
 
 # Moving the actual file is safe. A different hash at the relocated path is not.
 moved = partial / "a" / name

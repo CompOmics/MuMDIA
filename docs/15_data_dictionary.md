@@ -1327,6 +1327,8 @@ The Parquet files `precursors_long.parquet` and `precursors_long_fragments.parqu
 | `protein` | List[Utf8] | Original library identifiers, or FASTA tokens between > and the first whitespace |
 | `protein_ids`, `protein_names`, `genes` | List[Utf8]? | Available accessions, entry names and genes |
 | `run_score`, `run_q_value`, `global_q_value` | Float64 | Run score, run-local PSM q, experiment-wide winning precursor q |
+| `is_transferred` | Boolean | The acceptance basis, as in the wide reports: `true` when the row was admitted as a match-between-runs transfer rather than on its q. `mumdia mbr` was removed in 0.15.0, so this is `false` throughout for a table any current engine writes; a scored table an older engine wrote can still carry transfers, and such a row keeps its grouped q, usually 1.0, which makes the basis invisible without this column |
+| `transfer_q` | Float64? | The q the row was transferred at; null unless `is_transferred` |
 | `quantity`, `quantity_normalised`, `normalisation_log2_shift` | Float64? | Raw quantity, recipe quantity and log2 intensity correction |
 | `integration_lo_rt`, `integration_apex_rt`, `integration_hi_rt` | Float64? | Start, centre and end in seconds |
 | `n_fragments_used` | Int32 | Fragment count from quant, zero without a quant row |
@@ -1342,6 +1344,8 @@ With `--include-fragments`, the command writes all the columns above plus the fo
 | `rollup_method` | Utf8? | Actual rule used by quant |
 
 The matching long TSVs are `precursors_long.tsv` and `precursors_long_fragments.tsv`. Each list occupies one field, with semicolons between elements and no JSON syntax. A single accession appears as `P36578`. Shared accessions appear as `P00924;P00925`. Null fields are empty. Within a list, empty positions preserve alignment, so `100;;45` represents three fragments with the second apex intensity missing. Boolean flags are `true` or `false`.
+
+One distinction the TSV cannot carry. A list that is null as a whole and a one-element list whose only element is null are both written as an empty field, so for a precursor with exactly one fragment "no apex intensities were recorded" and "the apex intensity is missing" read alike. Parquet keeps them apart, which is the reason to prefer it for programmatic fragment analysis.
 
 ## TSV reports (`peptides.tsv`, `precursors.tsv`, `proteins.tsv`)
 

@@ -56,6 +56,13 @@ struct Row {
     score: f64,
     run_q: f64,
     global_q: f64,
+    /// The acceptance basis, as the wide reports carry it. `mumdia mbr` was removed in
+    /// 0.15.0, so a table any current engine writes has no transfers and these stay
+    /// `false` and null. A scored table an older engine wrote can hold them, and
+    /// [`observations`] admits such a row on its transfer rather than on its run q, which
+    /// is invisible without these columns because the row keeps its grouped q, usually 1.
+    transferred: bool,
+    transfer_q: Option<f64>,
     quant: Measurement,
 }
 
@@ -101,6 +108,7 @@ fn observations(p: &ExperimentReportParams<'_>) -> Result<Vec<Row>> {
     let charges = t.i32_rows("charge", &rows)?;
     let mut proteins = t.str_rows("protein", &rows)?;
     let scores = t.f64_rows("score", &rows)?;
+    let transfer_q = super::transfer_q_rows(&t, &rows)?;
     let winners =
         super::precursor_order(&forms, &charges, &precursor_q, &transferred, p.q_threshold);
     let groups: HashMap<_, _> = winners
@@ -123,6 +131,10 @@ fn observations(p: &ExperimentReportParams<'_>) -> Result<Vec<Row>> {
             score: scores[i],
             run_q: run_q[source_row],
             global_q: q,
+            transferred: transferred[i],
+            transfer_q: transferred[i]
+                .then(|| transfer_q[i])
+                .filter(|v| v.is_finite()),
             quant: Measurement {
                 status: "no_quant_row".into(),
                 ..Default::default()
@@ -458,6 +470,15 @@ fn record_batch(
     add("run_score", false, floats(|r| Some(r.score)));
     add("run_q_value", false, floats(|r| Some(r.run_q)));
     add("global_q_value", false, floats(|r| Some(r.global_q)));
+    // The acceptance basis, beside the q-values it qualifies, as in the wide reports.
+    add(
+        "is_transferred",
+        false,
+        Arc::new(arrow::array::BooleanArray::from_iter(
+            rows.iter().map(|r| Some(r.transferred)),
+        )),
+    );
+    add("transfer_q", true, floats(|r| r.transfer_q));
     add("quantity", true, floats(|r| r.quant.raw));
     add("quantity_normalised", true, floats(|r| r.quant.normalised));
     add("normalisation_log2_shift", true, floats(|r| r.quant.shift));
@@ -528,6 +549,8 @@ mod tests {
             score: 9.,
             run_q: 0.002,
             global_q: 0.001,
+            transferred: false,
+            transfer_q: None,
             quant: Measurement::default(),
         };
         for (name, area, selected) in [("b2", 10., true), ("y5", 40., true), ("y6", 10000., false)]
@@ -552,13 +575,13 @@ mod tests {
         write_tsv_batch(&mut bytes, &batch).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         let fields: Vec<_> = text.trim_end_matches('\n').split('\t').collect();
-        assert_eq!(fields.len(), 24);
+        assert_eq!(fields.len(), 26);
         assert_eq!(fields[0], "run 1");
         assert_eq!(fields[4], "sp|P1|ONE;sp|P2|TWO");
         assert_eq!(fields[5], "");
-        assert_eq!(fields[19], "b2;y5;y6");
-        assert_eq!(fields[21], ";7.5;");
-        assert_eq!(fields[22], "true;true;false");
+        assert_eq!(fields[21], "b2;y5;y6");
+        assert_eq!(fields[23], ";7.5;");
+        assert_eq!(fields[24], "true;true;false");
     }
 
     #[test]
@@ -569,8 +592,8 @@ mod tests {
         let names = ["a".into(), "b".into()];
         let basic = record_batch(&rows, &names, None, false).unwrap();
         let full = record_batch(&rows, &names, None, true).unwrap();
-        assert_eq!((basic.num_columns(), full.num_columns()), (19, 24));
-        assert_eq!(basic.columns(), &full.columns()[..19]);
+        assert_eq!((basic.num_columns(), full.num_columns()), (21, 26));
+        assert_eq!(basic.columns(), &full.columns()[..21]);
         let list = |name| {
             full.column_by_name(name)
                 .unwrap()

@@ -1820,8 +1820,27 @@ fn long_run_table(
     } else {
         Path::new(exp).join(original)
     };
+    // The recorded path is checked against the manifest hash exactly as a relocated one
+    // is. An experiment copied elsewhere keeps absolute paths into the original, so
+    // regenerating the original's tables would otherwise feed this report another
+    // experiment's fragments under candidate ids that overlap, quietly and plausibly.
+    let hash = artifact["content_hash"].as_str().filter(|h| !h.is_empty());
+    let verified = |path: String, what: &str| -> Result<Option<String>> {
+        let Some(want) = hash else {
+            return Ok(Some(path));
+        };
+        if mumdia_io::hash::blake3_file(&path)? != want {
+            tracing::warn!(
+                run,
+                path,
+                "ignoring {what} table with a different manifest hash"
+            );
+            return Ok(None);
+        }
+        Ok(Some(path))
+    };
     if as_recorded.is_file() {
-        return Ok(Some(as_recorded.to_string_lossy().into_owned()));
+        return verified(as_recorded.to_string_lossy().into_owned(), "recorded");
     }
     let Some(name) = original.file_name() else {
         return Ok(None);
@@ -1830,18 +1849,7 @@ fn long_run_table(
     if !moved.is_file() {
         return Ok(None);
     }
-    let path = moved.to_string_lossy().into_owned();
-    if let Some(hash) = artifact["content_hash"].as_str().filter(|h| !h.is_empty()) {
-        if mumdia_io::hash::blake3_file(&path)? != hash {
-            tracing::warn!(
-                run,
-                path,
-                "ignoring relocated table with a different manifest hash"
-            );
-            return Ok(None);
-        }
-    }
-    Ok(Some(path))
+    verified(moved.to_string_lossy().into_owned(), "relocated")
 }
 
 fn long_report_inputs(

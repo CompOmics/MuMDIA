@@ -2654,3 +2654,85 @@ fn long_report_keeps_pooled_quantities_and_their_own_run_scores() {
     );
     assert_eq!(table.str("quant_status").unwrap()[2], "no_quant_row");
 }
+
+/// Two candidates of one peptidoform ion in ONE run, where the larger quantity and the
+/// better score and q belong to DIFFERENT candidates. The documented rule takes the
+/// largest measured quantity first, so the row must come wholly from that candidate:
+/// its quantity, its score, its q, its integration bounds and its fragment count, never
+/// a mixture. The smoke test's dictionary keeps whichever row it reads last and so
+/// cannot see this.
+#[test]
+fn a_repeated_precursor_in_one_run_is_taken_whole_from_the_largest_quantity() {
+    let scored = tmp("dup_scored.parquet");
+    write_table(
+        &scored,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 2]),
+            Col::U32("source".into(), vec![0, 0]),
+            Col::Str(
+                "label".into(),
+                ["target", "target"].map(String::from).to_vec(),
+            ),
+            Col::Str(
+                "peptidoform".into(),
+                ["AAA", "AAA"].map(String::from).to_vec(),
+            ),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::Str("protein".into(), vec!["P".into(); 2]),
+            // Candidate 2 scores better and has the lower run q.
+            Col::F64("score".into(), vec![10., 99.]),
+            Col::F64("run_psm_q".into(), vec![0.004, 0.001]),
+            Col::F64("precursor_q".into(), vec![0.002, 1.]),
+        ],
+    )
+    .unwrap();
+    let quant = tmp("dup_quant.parquet");
+    write_table(
+        &quant,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 2]),
+            Col::Str(
+                "peptidoform".into(),
+                ["AAA", "AAA"].map(String::from).to_vec(),
+            ),
+            Col::I32("charge".into(), vec![2, 2]),
+            // ... but candidate 1 carries the larger quantity, which is what decides.
+            Col::OptF64("quantity".into(), vec![Some(900.0), Some(100.0)]),
+            Col::I32("n_fragments_used".into(), vec![7, 3]),
+            Col::Str(
+                "quant_status".into(),
+                ["quantified", "quantified"].map(String::from).to_vec(),
+            ),
+            Col::OptF64("integration_apex_rt".into(), vec![Some(61.0), Some(62.0)]),
+        ],
+    )
+    .unwrap();
+    let quants = [quant];
+    let p = ExperimentReportParams {
+        scored: &scored,
+        run_names: &["a".into()],
+        peptide_quants: &quants,
+        protein_lfq: None,
+        precursor_lfq: None,
+        peptide_quants_normalised: &[],
+        out_peptides: "",
+        out_proteins: "",
+        out_precursors: None,
+        q_threshold: 0.01,
+        protein_annotations: None,
+    };
+    let out = tmp("dup_precursors_long.parquet");
+    assert_eq!(
+        write_long_precursors(&p, &[LongRunInputs::default()], false, Some(&out), None).unwrap(),
+        1,
+        "the two candidates are one peptidoform ion in one run"
+    );
+    let t = TableFile::open(&out).unwrap();
+    assert_eq!(t.opt_f64("quantity").unwrap(), [Some(900.0)]);
+    assert_eq!(t.f64("run_score").unwrap(), [10.0], "score of candidate 1");
+    assert_eq!(t.f64("run_q_value").unwrap(), [0.004], "q of candidate 1");
+    assert_eq!(t.opt_f64("integration_apex_rt").unwrap(), [Some(61.0)]);
+    assert_eq!(t.i32("n_fragments_used").unwrap(), [7]);
+    // Not an MBR transfer: the acceptance basis travels with the row.
+    assert_eq!(t.bool("is_transferred").unwrap(), [false]);
+}

@@ -291,7 +291,7 @@ library, or an imported library's side table, given to `mumdia report --experime
 
 Use `--long-tsv`, `--long-parquet` or both with `report --experiment-dir`. Each requested [long report](15_data_dictionary.md#long-precursor-report) contains one row per observed peptidoform ion per run. The existing wide `precursors.tsv` is always written separately.
 
-| Options | Standard (19 columns) | With `--include-fragments` (24 columns) |
+| Options | Standard (21 columns) | With `--include-fragments` (26 columns) |
 |---|---|---|
 | `--long-tsv` | `precursors_long.tsv` | `precursors_long_fragments.tsv` |
 | `--long-parquet` | `precursors_long.parquet` | `precursors_long_fragments.parquet` |
@@ -303,6 +303,8 @@ mumdia report --experiment-dir experiment/ --long-parquet --long-tsv --include-f
 ```
 
 Both formats use the same columns and sort rows by peptidoform, charge and manifest run order. Use `--out-dir` to write elsewhere.
+
+**Memory.** The rows go out in batches, but every observation is built and held first, because the sort that keeps one row per run and peptidoform ion needs all of them. Reckon on roughly 0.4 KB a row, and about 1.2 KB with `--include-fragments`, which allocates per fragment: tens of megabytes for a handful of runs, around 1.5 GB for twelve runs of 100,000 precursors with fragments, and linear from there. A large cohort therefore wants the report without `--include-fragments`, or a machine sized for it. Two transient peaks sit on top: the pooled scored table's columns are read in full before any row is built, and one run's whole fragment table is held while its rows are distributed. The sort key would allow streaming per peptidoform ion, which would remove the ceiling, but that is not what this writer does.
 
 The experiment-wide precursor threshold or an accepted transfer admits the precursor. The long table includes the winner and run observations with a saved quant row, a passing `run_psm_q` or an accepted transfer. For repeated observations of the same key in one run, the largest measured quantity wins, then the lowest run q, then the highest score, then input order. A missing quant row has null quantities and status `no_quant_row`.
 
