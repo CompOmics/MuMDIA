@@ -11,6 +11,10 @@
 //!   candidate density and 30 s window-RT-bin z-scores & rank.
 //! - **F4 (`context_cross_run`):** Multi-run (`n_runs >= 2`) leave-one-run-out symmetric
 //!   calibrated RT, intensity, and spectral consistency grouped by `(peptidoform, charge, is_decoy)`.
+//!   *Follow-up note:* `xr_n_other_runs` / `xr_frac_runs` can penalise genuine single-sample
+//!   precursors on heterogeneous clinical cohorts (e.g. patient plasma) at the experiment level
+//!   while improving per-run completeness; F4 can and should be refined later (e.g. dropping
+//!   presence-count features or restricting F4 to Pass 2).
 //!
 //! Every emitted value is strictly finite (`f32::is_finite()`).
 

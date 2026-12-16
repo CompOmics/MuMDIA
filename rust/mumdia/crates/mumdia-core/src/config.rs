@@ -4754,24 +4754,25 @@ pub struct RescoreConfig {
     pub min_train_decoys: usize,
     /// Phase 5 contextual feature family F1: symmetric cross-charge RT co-elution (and sibling
     /// 1/K0 error on ion-mobility runs) computed on the full unfiltered competed pool before
-    /// prefiltering. Default `false`; omitted from canonical config.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// prefiltering. Default `true`.
     pub context_cross_charge: bool,
     /// Phase 5 contextual feature family F2: symmetric same-base-peptide cross-mod/sibling
     /// features computed on the full unfiltered competed pool before prefiltering. Default
-    /// `false`; omitted from canonical config.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// `true`.
     pub context_cross_mod: bool,
     /// Phase 5 contextual feature family F3: label-blind local MS2 spectrum crowding (peak
     /// count, TIC, median/p90 noise floor, candidate-vs-scan SNR) plus local candidate density
-    /// and window/RT-bin z-scores and rank. Default `false`; omitted from canonical config.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// and window/RT-bin z-scores and rank. Default `true`.
     pub context_local_crowding: bool,
     /// Phase 5 contextual feature family F4: multi-run leave-one-run-out symmetric cross-run
     /// calibrated RT, intensity, and spectral consistency features (`n_runs >= 2`), computed on
-    /// the full unfiltered competed pool before prefiltering. Default `false`; omitted from
-    /// canonical config.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// the full unfiltered competed pool before prefiltering. Default `true`.
+    ///
+    /// Note (follow-up refinement): on heterogeneous multi-condition or clinical cohorts (such
+    /// as patient plasma), the run-count presence features (`xr_n_other_runs`, `xr_frac_runs`)
+    /// can penalise genuine single-sample precursors at the experiment level while boosting
+    /// per-run completeness. This family can and should be refined later (for example, dropping
+    /// the presence-count penalty or restricting F4 to the MBR second pass).
     pub context_cross_run: bool,
 }
 
@@ -4859,10 +4860,10 @@ impl Default for RescoreConfig {
             train_warm_epochs: 5,
             train_margin_frac: 0.5,
             seeds: 1,
-            context_cross_charge: false,
-            context_cross_mod: false,
-            context_local_crowding: false,
-            context_cross_run: false,
+            context_cross_charge: true,
+            context_cross_mod: true,
+            context_local_crowding: true,
+            context_cross_run: true,
         }
     }
 }
