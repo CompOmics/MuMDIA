@@ -23,13 +23,54 @@ pub struct LongRunInputs {
     pub normalised: Option<String>,
     pub fragments: Option<String>,
     pub fragment_version: Option<u64>,
+    /// True when the manifest recorded a fragment table for this run, but it was missing
+    /// or rejected (e.g. hash mismatch) and a warning was already emitted by the caller.
+    pub fragments_unavailable: bool,
 }
 
+/// Compact string interner to avoid repeating identical fragment names, statuses, rules
+/// and protein strings across hundreds of thousands of rows and millions of fragments.
+#[derive(Default)]
+struct StringPool {
+    values: Vec<String>,
+    index: HashMap<String, u32>,
+}
+
+impl StringPool {
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.index.get(s) {
+            return id;
+        }
+        let id = self.values.len() as u32;
+        self.values.push(s.to_owned());
+        self.index.insert(s.to_owned(), id);
+        id
+    }
+
+    fn get(&self, id: u32) -> &str {
+        &self.values[id as usize]
+    }
+}
+
+/// One fragment observation stored in a single flat arena (24 bytes, no per-fragment heap
+/// allocation). Non-finite `area` or `apex` (`NaN`) represents null.
+#[derive(Clone, Copy)]
 struct Fragment {
-    name: String,
-    area: f64,
-    apex: Option<f64>,
+    name: u32,
     selected: bool,
+    area: f64,
+    apex: f64,
+}
+
+impl Default for Fragment {
+    fn default() -> Self {
+        Self {
+            name: 0,
+            selected: false,
+            area: f64::NAN,
+            apex: f64::NAN,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -41,9 +82,10 @@ struct Measurement {
     apex: Option<f64>,
     hi: Option<f64>,
     n: i32,
-    status: String,
-    rule: Option<String>,
-    fragments: Vec<Fragment>,
+    status: u32,
+    rule: Option<u32>,
+    frag_start: usize,
+    frag_len: u32,
     has_apex: bool,
 }
 
@@ -52,7 +94,7 @@ struct Row {
     candidate: u32,
     form: String,
     charge: i32,
-    protein: String,
+    protein: u32,
     score: f64,
     run_q: f64,
     global_q: f64,
@@ -66,7 +108,11 @@ struct Row {
     quant: Measurement,
 }
 
-fn observations(p: &ExperimentReportParams<'_>) -> Result<Vec<Row>> {
+fn observations(
+    p: &ExperimentReportParams<'_>,
+    pool: &mut StringPool,
+    no_quant_status: u32,
+) -> Result<Vec<Row>> {
     let t = TableFile::open(p.scored)?;
     // Experiment quant can gate on pooled PSM q. Keep its actual observations even
     // when a run q would reject them, but only for globally admitted precursors.
@@ -106,7 +152,7 @@ fn observations(p: &ExperimentReportParams<'_>) -> Result<Vec<Row>> {
     let precursor_q: Vec<_> = rows.iter().map(|&i| global[i]).collect();
     let forms = t.str_rows("peptidoform", &rows)?;
     let charges = t.i32_rows("charge", &rows)?;
-    let mut proteins = t.str_rows("protein", &rows)?;
+    let proteins = t.str_rows("protein", &rows)?;
     let scores = t.f64_rows("score", &rows)?;
     let transfer_q = super::transfer_q_rows(&t, &rows)?;
     let winners =
@@ -122,12 +168,13 @@ fn observations(p: &ExperimentReportParams<'_>) -> Result<Vec<Row>> {
             continue;
         };
         let source_row = rows[i];
+        let protein = pool.intern(&proteins[i]);
         result.push(Row {
             run: sources[source_row] as usize,
             candidate: candidates[source_row],
             form: forms[i].clone(),
             charge: charges[i],
-            protein: std::mem::take(&mut proteins[i]),
+            protein,
             score: scores[i],
             run_q: run_q[source_row],
             global_q: q,
@@ -136,7 +183,7 @@ fn observations(p: &ExperimentReportParams<'_>) -> Result<Vec<Row>> {
                 .then(|| transfer_q[i])
                 .filter(|v| v.is_finite()),
             quant: Measurement {
-                status: "no_quant_row".into(),
+                status: no_quant_status,
                 ..Default::default()
             },
         });
@@ -157,6 +204,9 @@ fn load_run(
     input: &LongRunInputs,
     indices: &HashMap<u32, usize>,
     rows: &mut [Row],
+    pool: &mut StringPool,
+    frag_arena: &mut Vec<Fragment>,
+    no_quant_status: u32,
 ) -> Result<()> {
     let t = TableFile::open(path)?;
     let ids = t.u32("candidate_id")?;
@@ -192,15 +242,15 @@ fn load_run(
         );
         let q = &mut row.quant;
         ensure!(
-            q.status == "no_quant_row",
+            q.status == no_quant_status,
             "{path}: duplicate candidate {id}"
         );
         q.raw = raw[i].filter(|v| v.is_finite());
-        q.status.clone_from(&status[i]);
+        q.status = pool.intern(&status[i]);
         q.n = counts[i];
-        q.lo = lo[i];
-        q.apex = apex[i];
-        q.hi = hi[i];
+        q.lo = lo[i].filter(|v| v.is_finite());
+        q.apex = apex[i].filter(|v| v.is_finite());
+        q.hi = hi[i].filter(|v| v.is_finite());
         if let Some((values, shift)) = &norm {
             q.normalised = values[i].filter(|v| v.is_finite());
             q.shift = shift[i].is_finite().then_some(shift[i]);
@@ -234,25 +284,64 @@ fn load_run(
     } else {
         None
     };
+
+    // Pass 1: count fragments per matched row so each candidate gets a single contiguous
+    // slice in the flat arena, even if fragment rows are interleaved across candidates.
+    let mut frag_counts: HashMap<usize, u32> = HashMap::new();
+    let mut total_frags = 0usize;
     for (i, id) in ids.iter().enumerate() {
         let Some(&j) = indices.get(id) else { continue };
         let q = &mut rows[j].quant;
         ensure!(
-            q.status != "no_quant_row",
+            q.status != no_quant_status,
             "{path}: no quant row for candidate {id}"
         );
         q.has_apex = has_apex;
-        let rule = q.rule.get_or_insert_with(|| rules[i].clone());
+        let rule_id = pool.intern(&rules[i]);
+        let rule = q.rule.get_or_insert(rule_id);
         ensure!(
-            *rule == rules[i],
+            *rule == rule_id,
             "{path}: inconsistent rules for candidate {id}"
         );
-        q.fragments.push(Fragment {
-            name: names[i].clone(),
-            area: areas[i],
+        *frag_counts.entry(j).or_insert(0) += 1;
+        total_frags += 1;
+    }
+
+    let base_offset = frag_arena.len();
+    frag_arena.resize(base_offset + total_frags, Fragment::default());
+    let mut write_pos: HashMap<usize, usize> = HashMap::with_capacity(frag_counts.len());
+    let mut cursor = base_offset;
+    for (&j, &cnt) in &frag_counts {
+        rows[j].quant.frag_start = cursor;
+        rows[j].quant.frag_len = cnt;
+        write_pos.insert(j, cursor);
+        cursor += cnt as usize;
+    }
+
+    // Pass 2: scatter fragments into their contiguous arena slices in original file order.
+    for (i, id) in ids.iter().enumerate() {
+        let Some(&j) = indices.get(id) else { continue };
+        let slot = write_pos
+            .get_mut(&j)
+            .expect("matched candidate was counted in pass 1");
+        let name = pool.intern(&names[i]);
+        let area = if areas[i].is_finite() {
+            areas[i]
+        } else {
+            f64::NAN
+        };
+        let apex_val = apex
+            .as_ref()
+            .and_then(|values| values[i])
+            .filter(|v| v.is_finite())
+            .unwrap_or(f64::NAN);
+        frag_arena[*slot] = Fragment {
+            name,
             selected: flags[i],
-            apex: apex.as_ref().and_then(|values| values[i]),
-        });
+            area,
+            apex: apex_val,
+        };
+        *slot += 1;
     }
     Ok(())
 }
@@ -293,7 +382,9 @@ pub fn write_long_precursors(
     for path in [parquet, tsv].into_iter().flatten() {
         mumdia_io::refuse_output_over_input(path, &inputs)?;
     }
-    let mut rows = observations(p)?;
+    let mut pool = StringPool::default();
+    let no_quant_status = pool.intern("no_quant_row");
+    let mut rows = observations(p, &mut pool, no_quant_status)?;
     let ann = load_annotations(p.protein_annotations)?;
     let mut indices = vec![HashMap::new(); n];
     for (i, r) in rows.iter().enumerate() {
@@ -304,16 +395,25 @@ pub fn write_long_precursors(
             r.run
         );
     }
+    let mut frag_arena = Vec::new();
     for (run, path) in p.peptide_quants.iter().enumerate() {
         let input = &run_inputs[run];
-        if include_fragments && input.fragments.is_none() {
+        if include_fragments && input.fragments.is_none() && !input.fragments_unavailable {
             tracing::warn!(
                 run = %p.run_names[run],
                 "no final fragment detail: fragment fields are null (enable quant.fragment_detail when searching)"
             );
         }
-        load_run(path, input, &indices[run], &mut rows)
-            .with_context(|| format!("reading precursor quantities for {}", p.run_names[run]))?;
+        load_run(
+            path,
+            input,
+            &indices[run],
+            &mut rows,
+            &mut pool,
+            &mut frag_arena,
+            no_quant_status,
+        )
+        .with_context(|| format!("reading precursor quantities for {}", p.run_names[run]))?;
     }
     drop(indices);
     rows.sort_by(|a, b| {
@@ -329,7 +429,16 @@ pub fn write_long_precursors(
             .then_with(|| b.score.total_cmp(&a.score))
     });
     rows.dedup_by(|a, b| a.form == b.form && a.charge == b.charge && a.run == b.run);
-    let batch = |part: &[Row]| record_batch(part, p.run_names, ann.as_ref(), include_fragments);
+    let batch = |part: &[Row]| {
+        record_batch(
+            part,
+            p.run_names,
+            &pool,
+            &frag_arena,
+            ann.as_ref(),
+            include_fragments,
+        )
+    };
     let schema = batch(&[])?.schema();
     let write = |mut text: Option<&mut dyn Write>| -> Result<()> {
         let mut writer = parquet
@@ -411,6 +520,8 @@ fn add_members(builder: &mut ListBuilder<StringBuilder>, value: &str, required: 
 fn record_batch(
     rows: &[Row],
     names: &[String],
+    pool: &StringPool,
+    frag_arena: &[Fragment],
     annotations: Option<&ProteinAnnotations>,
     include_fragments: bool,
 ) -> Result<RecordBatch> {
@@ -419,9 +530,10 @@ fn record_batch(
     let mut entries = ListBuilder::new(StringBuilder::new());
     let mut genes = ListBuilder::new(StringBuilder::new());
     for r in rows {
-        add_members(&mut proteins, &r.protein, true);
+        let prot = pool.get(r.protein);
+        add_members(&mut proteins, prot, true);
         if let Some(table) = annotations {
-            let a = table.lookup(&r.protein);
+            let a = table.lookup(prot);
             add_members(&mut ids, &a.protein_ids, false);
             add_members(&mut entries, &a.protein_names, false);
             add_members(&mut genes, &a.genes, false);
@@ -494,7 +606,7 @@ fn record_batch(
         "quant_status",
         false,
         Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|r| &r.quant.status),
+            rows.iter().map(|r| pool.get(r.quant.status)),
         )),
     );
     if include_fragments {
@@ -503,14 +615,21 @@ fn record_batch(
         let mut apex = ListBuilder::new(Float64Builder::new());
         let mut selected = ListBuilder::new(BooleanBuilder::new());
         for r in rows {
-            let present = !r.quant.fragments.is_empty();
-            for f in &r.quant.fragments {
-                fragment.values().append_value(&f.name);
-                areas.values().append_value(f.area);
-                if r.quant.has_apex {
-                    apex.values().append_option(f.apex);
+            let len = r.quant.frag_len as usize;
+            let present = len > 0;
+            if present {
+                let slice = &frag_arena[r.quant.frag_start..r.quant.frag_start + len];
+                for f in slice {
+                    fragment.values().append_value(pool.get(f.name));
+                    areas
+                        .values()
+                        .append_option(f.area.is_finite().then_some(f.area));
+                    if r.quant.has_apex {
+                        apex.values()
+                            .append_option(f.apex.is_finite().then_some(f.apex));
+                    }
+                    selected.values().append_value(f.selected);
                 }
-                selected.values().append_value(f.selected);
             }
             fragment.append(present);
             areas.append(present);
@@ -525,7 +644,7 @@ fn record_batch(
             "rollup_method",
             true,
             Arc::new(StringArray::from_iter(
-                rows.iter().map(|r| r.quant.rule.as_deref()),
+                rows.iter().map(|r| r.quant.rule.map(|id| pool.get(id))),
             )),
         );
     }
@@ -539,38 +658,47 @@ fn record_batch(
 mod tests {
     use super::*;
 
-    fn example(run: usize) -> Row {
-        let mut row = Row {
+    fn example(run: usize, pool: &mut StringPool, arena: &mut Vec<Fragment>) -> Row {
+        let status = pool.intern("");
+        let protein = pool.intern("sp|P1|ONE;sp|P2|TWO");
+        let start = arena.len();
+        for (name, area, selected) in [("b2", 10., true), ("y5", 40., true), ("y6", 10000., false)]
+        {
+            arena.push(Fragment {
+                name: pool.intern(name),
+                area,
+                selected,
+                apex: f64::NAN,
+            });
+        }
+        Row {
             run,
             candidate: 42,
             form: "PEPTIDE".into(),
             charge: 2,
-            protein: "sp|P1|ONE;sp|P2|TWO".into(),
+            protein,
             score: 9.,
             run_q: 0.002,
             global_q: 0.001,
             transferred: false,
             transfer_q: None,
-            quant: Measurement::default(),
-        };
-        for (name, area, selected) in [("b2", 10., true), ("y5", 40., true), ("y6", 10000., false)]
-        {
-            row.quant.fragments.push(Fragment {
-                name: name.into(),
-                area,
-                selected,
-                apex: None,
-            });
+            quant: Measurement {
+                status,
+                frag_start: start,
+                frag_len: 3,
+                ..Default::default()
+            },
         }
-        row
     }
 
     #[test]
     fn tsv_preserves_fragment_positions_and_plain_protein_ids() {
-        let mut row = example(0);
+        let mut pool = StringPool::default();
+        let mut arena = Vec::new();
+        let mut row = example(0, &mut pool, &mut arena);
         row.quant.has_apex = true;
-        row.quant.fragments[1].apex = Some(7.5);
-        let batch = record_batch(&[row], &["run\t1".into()], None, true).unwrap();
+        arena[row.quant.frag_start + 1].apex = 7.5;
+        let batch = record_batch(&[row], &["run\t1".into()], &pool, &arena, None, true).unwrap();
         let mut bytes = Vec::new();
         write_tsv_batch(&mut bytes, &batch).unwrap();
         let text = String::from_utf8(bytes).unwrap();
@@ -586,12 +714,17 @@ mod tests {
 
     #[test]
     fn optional_lists_include_unselected_fragments_and_preserve_legacy_nulls() {
-        let mut rows = [example(0), example(1)];
+        let mut pool = StringPool::default();
+        let mut arena = Vec::new();
+        let mut rows = [
+            example(0, &mut pool, &mut arena),
+            example(1, &mut pool, &mut arena),
+        ];
         rows[1].quant.has_apex = true;
-        rows[1].quant.fragments[1].apex = Some(7.5);
+        arena[rows[1].quant.frag_start + 1].apex = 7.5;
         let names = ["a".into(), "b".into()];
-        let basic = record_batch(&rows, &names, None, false).unwrap();
-        let full = record_batch(&rows, &names, None, true).unwrap();
+        let basic = record_batch(&rows, &names, &pool, &arena, None, false).unwrap();
+        let full = record_batch(&rows, &names, &pool, &arena, None, true).unwrap();
         assert_eq!((basic.num_columns(), full.num_columns()), (21, 26));
         assert_eq!(basic.columns(), &full.columns()[..21]);
         let list = |name| {
@@ -615,5 +748,37 @@ mod tests {
             .downcast_ref::<arrow::array::BooleanArray>()
             .unwrap()
             .value(2));
+    }
+
+    #[test]
+    fn non_finite_fragment_area_and_apex_become_null_in_parquet_and_tsv() {
+        let mut pool = StringPool::default();
+        let mut arena = Vec::new();
+        let mut row = example(0, &mut pool, &mut arena);
+        row.quant.has_apex = true;
+        arena[row.quant.frag_start + 1].area = f64::NAN;
+        arena[row.quant.frag_start + 2].area = f64::INFINITY;
+        arena[row.quant.frag_start].apex = f64::NEG_INFINITY;
+        arena[row.quant.frag_start + 1].apex = 12.5;
+        let batch = record_batch(&[row], &["r0".into()], &pool, &arena, None, true).unwrap();
+
+        let areas_list = batch
+            .column_by_name("fragment_area")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        let areas = areas_list.value(0);
+        let areas = areas.as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(areas.value(0), 10.0);
+        assert!(areas.is_null(1));
+        assert!(areas.is_null(2));
+
+        let mut bytes = Vec::new();
+        write_tsv_batch(&mut bytes, &batch).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let fields: Vec<_> = text.trim_end_matches('\n').split('\t').collect();
+        assert_eq!(fields[22], "10.0;;");
+        assert_eq!(fields[23], ";12.5;");
     }
 }

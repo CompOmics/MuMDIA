@@ -1801,16 +1801,29 @@ fn in_experiment_dir(exp: &str, recorded: &str) -> String {
         )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TableLookup {
+    Found(String),
+    Missing,
+    HashMismatch,
+}
+
 /// A relocated per-run table must stay under its run directory. A file with
 /// the same name at the experiment root can belong to an unrelated run, and candidate ids
 /// overlap between runs, so [`in_experiment_dir`]'s longest-existing-tail rule is too
 /// loose for these two and is deliberately not used here.
+///
+/// When an experiment has been copied on the same machine, its own `<exp>/<run>/<name>`
+/// is checked before any external absolute path recorded in the manifest, so regenerating
+/// the original directory does not break or contaminate the copy. Both local and recorded
+/// paths are verified against the manifest content hash when one is present.
 fn long_run_table(
     exp: &str,
     run: &str,
     recorded: &str,
     artifact: &serde_json::Value,
-) -> Result<Option<String>> {
+    kind: &str,
+) -> Result<TableLookup> {
     use std::path::Path;
     let original = Path::new(recorded);
     // A relative recorded path belongs to the experiment, not to whatever directory the
@@ -1820,36 +1833,39 @@ fn long_run_table(
     } else {
         Path::new(exp).join(original)
     };
-    // The recorded path is checked against the manifest hash exactly as a relocated one
-    // is. An experiment copied elsewhere keeps absolute paths into the original, so
-    // regenerating the original's tables would otherwise feed this report another
-    // experiment's fragments under candidate ids that overlap, quietly and plausibly.
     let hash = artifact["content_hash"].as_str().filter(|h| !h.is_empty());
-    let verified = |path: String, what: &str| -> Result<Option<String>> {
+    let verified = |path: String, what: &str| -> Result<TableLookup> {
         let Some(want) = hash else {
-            return Ok(Some(path));
+            return Ok(TableLookup::Found(path));
         };
         if mumdia_io::hash::blake3_file(&path)? != want {
             tracing::warn!(
                 run,
                 path,
-                "ignoring {what} table with a different manifest hash"
+                table = kind,
+                "long report: ignoring {what} {kind} table with a different manifest hash"
             );
-            return Ok(None);
+            return Ok(TableLookup::HashMismatch);
         }
-        Ok(Some(path))
+        Ok(TableLookup::Found(path))
     };
+    let moved = original
+        .file_name()
+        .map(|name| Path::new(exp).join(run).join(name));
+    if let Some(local) = &moved {
+        if local.is_file() {
+            let what = if *local == as_recorded {
+                "recorded"
+            } else {
+                "relocated"
+            };
+            return verified(local.to_string_lossy().into_owned(), what);
+        }
+    }
     if as_recorded.is_file() {
         return verified(as_recorded.to_string_lossy().into_owned(), "recorded");
     }
-    let Some(name) = original.file_name() else {
-        return Ok(None);
-    };
-    let moved = Path::new(exp).join(run).join(name);
-    if !moved.is_file() {
-        return Ok(None);
-    }
-    verified(moved.to_string_lossy().into_owned(), "relocated")
+    Ok(TableLookup::Missing)
 }
 
 fn long_report_inputs(
@@ -1869,22 +1885,42 @@ fn long_report_inputs(
     for (i, run) in runs.iter().enumerate() {
         let mut input = stages::report::LongRunInputs::default();
         if !normalised.is_empty() {
-            if let Some(path) = normalised[i].as_str() {
-                let record = &artifacts[format!("peptide_quant_normalised[{run}]")];
-                input.normalised = long_run_table(exp, run, path, record)?;
-            }
-            if input.normalised.is_none() {
-                tracing::warn!(run, "long report: missing normalisation table, quantity_normalised and normalisation_log2_shift are null");
+            let lookup = match normalised[i].as_str() {
+                Some(path) => {
+                    let record = &artifacts[format!("peptide_quant_normalised[{run}]")];
+                    long_run_table(exp, run, path, record, "normalisation")?
+                }
+                None => TableLookup::Missing,
+            };
+            match lookup {
+                TableLookup::Found(path) => input.normalised = Some(path),
+                TableLookup::Missing => tracing::warn!(
+                    run,
+                    "long report: missing normalisation table, quantity_normalised and normalisation_log2_shift are null"
+                ),
+                TableLookup::HashMismatch => {}
             }
         }
         if include_fragments {
             let record = &artifacts[format!("quant_fragments[{run}]")];
             if let Some(path) = record["path"].as_str() {
-                input.fragments = long_run_table(exp, run, path, record)?;
                 if let Some(version) = record.get("schema_version") {
                     input.fragment_version = Some(version.as_u64().with_context(|| {
                         format!("invalid quant_fragments schema_version for run {run}")
                     })?);
+                }
+                match long_run_table(exp, run, path, record, "quant_fragments")? {
+                    TableLookup::Found(found) => input.fragments = Some(found),
+                    TableLookup::Missing => {
+                        tracing::warn!(
+                            run,
+                            "long report: recorded quant_fragments table is missing, fragment fields are null"
+                        );
+                        input.fragments_unavailable = true;
+                    }
+                    TableLookup::HashMismatch => {
+                        input.fragments_unavailable = true;
+                    }
                 }
             }
         }

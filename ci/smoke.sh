@@ -1495,6 +1495,11 @@ moved = partial / "a" / name
 moved.parent.mkdir(exist_ok=True)
 shutil.copyfile(source, moved)
 assert report("relocated") == expected
+# When a copied experiment keeps its own verified local file under `<exp>/<run>/`, regenerating
+# the original path must still select the verified local copy rather than failing on the original.
+record["path"] = str(changed)
+assert report("copied_original_regenerated") == expected
+record["path"] = str(partial / "gone" / "a" / name)
 pq.write_table(pq.read_table(source).drop(["apex_intensity"]), moved)
 assert report("stale") == missing
 record["path"] = str(moved)
