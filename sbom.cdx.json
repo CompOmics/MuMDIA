@@ -2286,6 +2286,25 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/mumdia-prozor@0.19.0",
+      "name": "mumdia-prozor",
+      "version": "0.19.0",
+      "purl": "pkg:cargo/mumdia-prozor@0.19.0",
+      "description": "Deterministic Prozor greedy parsimony for peptide to protein inference",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/CompOmics/MuMDIA"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/mzdata@0.69.1",
       "name": "mzdata",
       "version": "0.69.1",
@@ -5179,6 +5198,10 @@
         "pkg:cargo/tracing-subscriber@0.3.23",
         "pkg:cargo/tracing@0.1.44"
       ]
+    },
+    {
+      "ref": "pkg:cargo/mumdia-prozor@0.19.0",
+      "dependsOn": []
     },
     {
       "ref": "pkg:cargo/mumdia@0.19.0",

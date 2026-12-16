@@ -276,6 +276,26 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Added
 
+- **The standalone `mumdia-prozor` Rust crate infers protein groups from peptide–protein pairs (#456).**
+  The search engine and its reports are unchanged.
+
+- **`mumdia::pout2prot`: the protein grouping of Pout2Prot, with and without Occam's razor,
+  as a second standalone inference beside Prozor (#461).** A port of the Python package
+  (compomics/pout2prot, Apache-2.0). Proteins connected by shared peptides form a group, so
+  every peptide belongs to one group. Anti-Occam keeps every protein. Occam first removes
+  the proteins the others make unnecessary (a strict subset of another protein, or a protein
+  whose peptides the remaining ones explain), which can split a group, and lists the removed
+  proteins with the groups whose peptides they match. Each group also carries Pout2Prot's
+  subgroups. The search engine and its reports are unchanged and do not call it; the example
+  `pout2prot` reads peptide and protein pairs and prints the groups. The port gives the
+  Python package's groups and subgroups (version 1.3.0) on all 2,000 generated graphs without
+  Occam's razor and on all 1,995 of them where the Python's own Occam answer does not depend
+  on the hash seed (all 5 seed-dependent cases are caused by upstream omitting duplicates of
+  a removed protein in step 5; fixing that makes all 2,000 match). It removes duplicates of a
+  removed protein in both branches of the filter and stops the search over protein
+  combinations after 2,000,000 in one group, keeping that group's undecided proteins
+  (`bench/pout2prot/make_fixture.py`).
+
 - **A long precursor report, one row per run, peptidoform and charge (#455).**
   `mumdia report --experiment-dir DIR` takes `--long-tsv` and `--long-parquet`, either on
   its own or both together, and writes `precursors_long.tsv` and `precursors_long.parquet`
