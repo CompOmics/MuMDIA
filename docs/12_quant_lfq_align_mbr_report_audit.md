@@ -89,10 +89,11 @@ pattern_fit` or `pattern_profile`) the export is v6, v5 plus `pattern_area`, `ob
 Every other quant writes v1.
 
 `quant_fragments.parquet` (optional, `quant.fragment_detail` under `run` and
-`run-experiment`, or `--out-quant-fragments`; schema `QUANT_FRAGMENTS` v1): which fragments
+`run-experiment`, or `--out-quant-fragments`; schema `QUANT_FRAGMENTS` v2): which fragments
 made each quantity. One row per fragment of every candidate the quant reached:
 `candidate_id`, `fragment_name`, `area` (after any baseline and envelope, 0 kept),
-`selected`, `weight`, `rank`, `background` and `rule`; docs/15_data_dictionary.md has the
+`apex_intensity` (v2, nullable), `selected`, `weight`, `rank`, `background` and `rule`;
+docs/15_data_dictionary.md has the
 column contract. The selected areas times their weights add up to `quantity` under the top-N
 rules (in `rank` order, bit for bit) and under `cross_run` (in table order); under the pattern
 rules `selected` names the fitted fragments and `weight` is NaN, because the quantity is a

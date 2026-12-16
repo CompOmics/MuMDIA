@@ -561,9 +561,10 @@ enum Cmd {
         /// Optional per-candidate peak-window diagnostic (candidate_id, lo_rt, hi_rt, width_s).
         #[arg(long)]
         out_peak_bounds: Option<String>,
-        /// Optional account of the fragments behind every quantity (quant_fragments v1: per
-        /// fragment its area, whether the rule selected it, its weight, rank and
-        /// background). `run` and `run-experiment` write it under `quant.fragment_detail`.
+        /// Optional account of the fragments behind every quantity (quant_fragments v2: per
+        /// fragment its intensity at the precursor apex, its area, whether the rule selected
+        /// it, its weight, rank and background). `run` and `run-experiment` write it under
+        /// `quant.fragment_detail`.
         #[arg(long)]
         out_quant_fragments: Option<String>,
         /// Write the cross-run export into `--out-fragment` (fragment_quant v5: the zero-area

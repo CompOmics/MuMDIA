@@ -1347,7 +1347,8 @@ fn account_rows(path: &str) -> Vec<AccountRow> {
             "weight",
             "rank",
             "background",
-            "rule"
+            "rule",
+            "apex_intensity"
         ]
     );
     let t = Table::read(path).unwrap();
@@ -1398,7 +1399,7 @@ fn quant_outputs(paths: &[&str]) -> Vec<(Vec<u8>, serde_json::Value)> {
 
 /// One quant of `(scored, chrom)` with and without the fragment account. Returns the
 /// account's path; asserts that every other output is the same, byte for byte, and
-/// that the account reports `quant_fragments` v1.
+/// that the account reports `quant_fragments` v2.
 fn quant_with_account(
     tag: &str,
     input: &(String, String),
@@ -1437,7 +1438,7 @@ fn quant_with_account(
         if with {
             let rep = report_of(&acc);
             assert_eq!(rep["schema_name"], "quant_fragments");
-            assert_eq!(rep["schema_version"], 1);
+            assert_eq!(rep["schema_version"], 2);
             assert_eq!(
                 w.quant_fragments.unwrap().content_hash,
                 rep["content_hash"].as_str().unwrap()
@@ -1485,6 +1486,13 @@ fn the_fragment_account_reproduces_the_top_n_quantities() {
         let (acc, pep) = quant_with_account(tag, &input, &cfg, None);
         let rows = account_rows(&acc);
         assert_eq!(rows.len(), 3, "{tag}: one row per fragment");
+        assert_eq!(
+            Table::read(&acc)
+                .unwrap()
+                .opt_f64("apex_intensity")
+                .unwrap(),
+            [Some(100.0), Some(40.0), Some(30.0)]
+        );
         assert!(rows.iter().all(|r| r.0 == 1 && r.7 == rule && r.4 == 1.0));
         let sel: Vec<&str> = rows.iter().filter(|r| r.3).map(|r| r.1.as_str()).collect();
         let mut want = want_sel.to_vec();

@@ -178,10 +178,13 @@ pub mod artifact {
     /// `candidate_id` (UInt32), `fragment_name` (Utf8), `area` (Float64, the integrated area
     /// after any baseline and envelope, zero kept), `selected` (Boolean), `weight` (Float64),
     /// `rank` (Int32, 1-based within the rule, 0 for a fragment the rule did not rank),
-    /// `background` (Float64, the level subtracted before integrating, NaN where none was)
-    /// and `rule` (Utf8, the rule that made the candidate's quantity). Written only when
-    /// asked for; no other artifact changes with it.
-    pub const QUANT_FRAGMENTS: (&str, u32) = ("quant_fragments", 1);
+    /// `background` (Float64, the level subtracted before integrating, NaN where none was),
+    /// `rule` (Utf8, the rule that made the candidate's quantity), and in v2
+    /// `apex_intensity` (Float64, nullable, the raw trace value of the fragment at the
+    /// sample nearest the candidate's reported integration apex, null for an empty trace
+    /// or a non-finite apex). Written only when asked for; no other artifact changes
+    /// with it.
+    pub const QUANT_FRAGMENTS: (&str, u32) = ("quant_fragments", 2);
     /// Cross-run MaxLFQ table, written only by `run-experiment` and `quant-lfq`.
     pub const LFQ_MAXLFQ: (&str, u32) = ("lfq_maxlfq", 1);
     /// A run's precursor quantities after the cross-run normalisation

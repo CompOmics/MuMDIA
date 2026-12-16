@@ -1279,7 +1279,7 @@ for f in out/quant_fragments.parquet exp/a/quant_fragments.parquet exp/b/quant_f
     [ ! -e "$work/$f" ] || { echo "a search without quant.fragment_detail wrote $f"; exit 1; }
 done
 "$PY" - "$work" <<'PYEOF'
-import json, os, sys
+import json, math, os, sys
 import pyarrow.parquet as pq
 work = sys.argv[1]
 def check(ok, what):
@@ -1296,12 +1296,19 @@ total = 0
 for d, rec in cases:
     path = os.path.join(d, "quant_fragments.parquet")
     report = json.load(open(path + ".report.json", encoding="utf-8"))
-    check(rec["schema_name"] == "quant_fragments" and rec["schema_version"] == 1,
+    check(rec["schema_name"] == "quant_fragments" and rec["schema_version"] == 2,
           f"{d}: the manifest records {rec['schema_name']} v{rec['schema_version']}")
     check(rec["content_hash"] == report["content_hash"], f"{d}: manifest and report hashes differ")
     qf = pq.read_table(path).to_pylist()
     check([r["candidate_id"] for r in qf] == sorted(r["candidate_id"] for r in qf),
           f"{d}: not sorted by candidate_id")
+    # v2: the apex intensity is the raw trace value at the candidate's apex, so a fragment
+    # with a positive area was observed and must carry one.
+    check(all("apex_intensity" in r for r in qf), f"{d}: v2 without an apex_intensity column")
+    bad = [r for r in qf if r["area"] > 0.0
+           and not (isinstance(r["apex_intensity"], float) and math.isfinite(r["apex_intensity"]))]
+    check(not bad, f"{d}: {len(bad)} fragments with a positive area and no finite apex intensity")
+    check(any(r["apex_intensity"] for r in qf), f"{d}: every apex intensity is null or zero")
     by = {}
     for r in qf:
         by.setdefault(r["candidate_id"], []).append(r)
