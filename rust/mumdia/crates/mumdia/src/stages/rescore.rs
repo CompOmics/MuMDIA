@@ -433,7 +433,7 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
     // in schema order, and the matrix, the sidecar handoff and the training all shrink
     // with it. The list actually used is recorded in the artifact report below, which is
     // the source of truth for what the classifier saw.
-    let feat_names = resolve_feature_subset(p.cfg, &expected_schema.feature_columns)?;
+    let disk_feat_names = resolve_feature_subset(p.cfg, &expected_schema.feature_columns)?;
     // An empty feature set is refused HERE rather than carried into the passes below.
     //
     // `resolve_feature_subset` already refuses an explicitly empty selection, and
@@ -445,7 +445,7 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
     // empty, so the loop never ran a single iteration -- which silently skipped the
     // prelim_score/precursor_mz finiteness check for EVERY row as well, and then trained a
     // classifier on zero inputs. Neither is worth preserving; say so instead.
-    if feat_names.is_empty() {
+    if disk_feat_names.is_empty() {
         anyhow::bail!(
             "rescore: the feature schema of {} declares no feature columns, so the \
              classifier would have no input. Check the `.schema.json` companion next to \
@@ -453,9 +453,9 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
             p.competed[0]
         );
     }
-    if feat_names.len() != expected_schema.feature_columns.len() {
+    if disk_feat_names.len() != expected_schema.feature_columns.len() {
         info!(
-            selected = feat_names.len(),
+            selected = disk_feat_names.len(),
             available = expected_schema.feature_columns.len(),
             "rescore: feature subset active"
         );
@@ -575,6 +575,22 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
     if let Some(l) = bad_label {
         anyhow::bail!("unknown PSM label {l:?}; expected \"target\" or \"decoy\"");
     }
+    // Phase 5 contextual features (F1 cross-charge, F2 cross-mod, F3 local MS2 crowding,
+    // F4 cross-run consistency), computed on the FULL UNFILTERED competed pool before the
+    // linear prefilter so target and decoy distributions stay strictly symmetric.
+    let mut ctx_feats = context_features::compute(
+        &p,
+        &expected_schema.feature_columns,
+        &is_decoy,
+        &base,
+        &pform,
+        &charge,
+        &prelim,
+        &mz,
+        &apex_rt,
+        &source,
+        total_rows,
+    )?;
     // `rescore.prefilter_keep_decoys`: drop the PSMs a quick out-of-fold linear model scores
     // lowest, before anything reads the full feature set. Every per-row column is cut to the
     // kept rows here, and the feature pass below skips the dropped ones, so the classifier,
@@ -588,6 +604,7 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
             &base,
             &prelim,
             total_rows,
+            ctx_feats.as_ref(),
         )?
     } else {
         None
@@ -606,6 +623,9 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         }
         pform = pform.gather(&keep);
         protein = protein.gather(&keep);
+        if let Some(cf) = &mut ctx_feats {
+            *cf = cf.gather(&keep);
+        }
         keep_rows!(
             cid, peak_rank, is_decoy, base, charge, prelim, mz, apex_rt, elution_lo, elution_hi,
             source
@@ -627,6 +647,10 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
             "decoys_kept": n_dec_kept,
         }));
         total_rows = keep.len();
+    }
+    let mut feat_names = disk_feat_names.clone();
+    if let Some(cf) = &ctx_feats {
+        feat_names.extend(cf.names.iter().cloned());
     }
     // The matrix is one contiguous f32 buffer (`rescoring::FeatureMatrix`), so its size
     // follows from the rows the prefilter kept and the selected feature count before a
@@ -742,22 +766,29 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         // always going to abort. The message is unchanged, because `bad_scalar` is already
         // known here and `bail_non_finite` still makes the same choice between the two on
         // the row index.
+        let extra_slices: Option<Vec<&[f32]>> = ctx_feats.as_ref().map(|cf| cf.all_slices());
         let streamed = {
             let mut w = HandoffWriter::new(&paths, &feat_names, &is_decoy, &pform, &protein, &mz)?;
-            let scan = for_each_feature_batch(p.competed, &feat_names, keep_mask.as_deref(), |b| {
-                // The row-at-a-time scan stopped at the first row that either held a
-                // non-finite feature or was the offending scalar row, and
-                // `bail_non_finite` chose between the two on the row index. A batch that
-                // holds the first bad feature, or reaches the scalar row, is where that
-                // row lies; the same call makes the same choice with the same message.
-                let bad_feature = b.first_non_finite();
-                if bad_feature.is_some()
-                    || bad_scalar.is_some_and(|scalar_row| scalar_row < b.first_row + b.rows)
-                {
-                    bail_non_finite(bad_feature, bad_scalar, &feat_names)?;
-                }
-                w.push_batch(b)
-            });
+            let scan = for_each_feature_batch_with_extra(
+                p.competed,
+                &disk_feat_names,
+                keep_mask.as_deref(),
+                extra_slices.as_deref(),
+                |b| {
+                    // The row-at-a-time scan stopped at the first row that either held a
+                    // non-finite feature or was the offending scalar row, and
+                    // `bail_non_finite` chose between the two on the row index. A batch that
+                    // holds the first bad feature, or reaches the scalar row, is where that
+                    // row lies; the same call makes the same choice with the same message.
+                    let bad_feature = b.first_non_finite();
+                    if bad_feature.is_some()
+                        || bad_scalar.is_some_and(|scalar_row| scalar_row < b.first_row + b.rows)
+                    {
+                        bail_non_finite(bad_feature, bad_scalar, &feat_names)?;
+                    }
+                    w.push_batch(b)
+                },
+            );
             // `finish` consumes the writer, and the `Err` arm drops it, so the file is
             // closed either way before the cleanup below.
             scan.and_then(|()| w.finish_timed())
@@ -796,7 +827,14 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         );
         prewritten = Some(paths);
     } else {
-        let feats = load_feature_matrix(p.competed, &feat_names, total_rows, keep_mask.as_deref())?;
+        let extra_slices: Option<Vec<&[f32]>> = ctx_feats.as_ref().map(|cf| cf.all_slices());
+        let feats = load_feature_matrix_with_extra(
+            p.competed,
+            &disk_feat_names,
+            total_rows,
+            keep_mask.as_deref(),
+            extra_slices.as_deref(),
+        )?;
         // Same guard as the streamed path's: the feature pass and the metadata pass are
         // separate reads of the same files and only this comparison ties them together.
         refuse_row_disagreement("the feature matrix", feats.rows(), n)?;
@@ -2947,6 +2985,7 @@ fn for_each_feature_row_with(
 enum FeatureCol<'a> {
     F64(&'a Float64Array),
     F32(&'a Float32Array),
+    Slice(&'a [f32]),
 }
 
 impl FeatureCol<'_> {
@@ -2970,6 +3009,7 @@ impl FeatureCol<'_> {
                     c.value(k)
                 }
             }
+            FeatureCol::Slice(s) => s[k],
         }
     }
 
@@ -2977,6 +3017,7 @@ impl FeatureCol<'_> {
         match self {
             FeatureCol::F64(c) => c.null_count(),
             FeatureCol::F32(c) => c.null_count(),
+            FeatureCol::Slice(_) => 0,
         }
     }
 }
@@ -3037,6 +3078,7 @@ impl FeatureBatch<'_> {
         match c {
             FeatureCol::F64(a) => out.extend(a.values()[lo..hi].iter().map(|&v| v as f32)),
             FeatureCol::F32(a) => out.extend_from_slice(&a.values()[lo..hi]),
+            FeatureCol::Slice(s) => out.extend_from_slice(&s[lo..hi]),
         }
     }
 
@@ -3062,28 +3104,53 @@ impl FeatureBatch<'_> {
 /// time, in flat row order: the column form of [`for_each_feature_row`], for consumers
 /// that can take a batch whole (the parquet handoff stages it column by column, the matrix
 /// fills it row-major in parallel).
+#[cfg(test)]
 fn for_each_feature_batch(
     competed: &[String],
     feat_names: &[String],
     keep: Option<&[bool]>,
     f: impl FnMut(&FeatureBatch<'_>) -> Result<()>,
 ) -> Result<()> {
-    for_each_feature_batch_with(
+    for_each_feature_batch_with_extra(competed, feat_names, keep, None, f)
+}
+
+fn for_each_feature_batch_with_extra(
+    competed: &[String],
+    feat_names: &[String],
+    keep: Option<&[bool]>,
+    extra_cols: Option<&[&[f32]]>,
+    f: impl FnMut(&FeatureBatch<'_>) -> Result<()>,
+) -> Result<()> {
+    for_each_feature_batch_with_impl(
         competed,
         feat_names,
         &mumdia_io::table::ScanOptions::default(),
         |_| FEATURE_BATCH_ROWS,
         keep,
+        extra_cols,
         f,
     )
 }
 
+#[cfg(test)]
 fn for_each_feature_batch_with(
     competed: &[String],
     feat_names: &[String],
     scan: &mumdia_io::table::ScanOptions,
     batch_rows: impl Fn(&TableFile) -> usize,
     keep: Option<&[bool]>,
+    f: impl FnMut(&FeatureBatch<'_>) -> Result<()>,
+) -> Result<()> {
+    for_each_feature_batch_with_impl(competed, feat_names, scan, batch_rows, keep, None, f)
+}
+
+fn for_each_feature_batch_with_impl(
+    competed: &[String],
+    feat_names: &[String],
+    scan: &mumdia_io::table::ScanOptions,
+    batch_rows: impl Fn(&TableFile) -> usize,
+    keep: Option<&[bool]>,
+    extra_cols: Option<&[&[f32]]>,
     mut f: impl FnMut(&FeatureBatch<'_>) -> Result<()>,
 ) -> Result<()> {
     let names: Vec<&str> = feat_names.iter().map(String::as_str).collect();
@@ -3122,7 +3189,8 @@ fn for_each_feature_batch_with(
                 }
                 None => b,
             };
-            let cols: Vec<FeatureCol<'_>> = order
+            let n_out = b.num_rows();
+            let mut cols: Vec<FeatureCol<'_>> = order
                 .iter()
                 .map(|&i| {
                     let a = b.column(i).as_any();
@@ -3138,9 +3206,21 @@ fn for_each_feature_batch_with(
                     }
                 })
                 .collect::<Result<_>>()?;
+            if let Some(extra) = extra_cols {
+                for &ec in extra {
+                    let slice = ec.get(flat..flat + n_out).ok_or_else(|| {
+                        anyhow!(
+                            "rescore: contextual feature column shorter than batch ({} < {})",
+                            ec.len(),
+                            flat + n_out
+                        )
+                    })?;
+                    cols.push(FeatureCol::Slice(slice));
+                }
+            }
             let batch = FeatureBatch {
                 first_row: flat,
-                rows: b.num_rows(),
+                rows: n_out,
                 cols,
             };
             f(&batch)?;
@@ -3229,6 +3309,7 @@ fn prefilter_mask(
     base: &[u32],
     prelim: &[f64],
     total_rows: usize,
+    ctx_feats: Option<&context_features::ContextFeatures>,
 ) -> Result<Option<Vec<bool>>> {
     // A speed and memory lever for large pools: on a small one it saves seconds and can cost
     // identifications (the 27,376-PSM AIF entrapment run lost 1.3% of its real precursors for 2 s
@@ -3277,7 +3358,11 @@ fn prefilter_mask(
         return skip("a non-finite prelim_score");
     }
     let t = Instant::now();
-    let m = load_feature_matrix(p.competed, &cols, total_rows, None)?;
+    let pf_extra: Vec<&[f32]> = ctx_feats
+        .map(|cf| cf.prefilter_slices())
+        .unwrap_or_default();
+    let pf_extra_opt = (!pf_extra.is_empty()).then_some(pf_extra.as_slice());
+    let m = load_feature_matrix_with_extra(p.competed, &cols, total_rows, None, pf_extra_opt)?;
     // The model indexes the labels, the fold keys and the scores by the matrix's rows.
     refuse_row_disagreement("the prefilter matrix", m.rows(), is_decoy.len())?;
     if m.find_non_finite().is_some() {
@@ -3328,13 +3413,23 @@ fn load_feature_matrix(
     total_rows: usize,
     keep: Option<&[bool]>,
 ) -> Result<FeatureMatrix> {
-    let nf = feat_names.len();
+    load_feature_matrix_with_extra(competed, feat_names, total_rows, keep, None)
+}
+
+fn load_feature_matrix_with_extra(
+    competed: &[String],
+    feat_names: &[String],
+    total_rows: usize,
+    keep: Option<&[bool]>,
+    extra_cols: Option<&[&[f32]]>,
+) -> Result<FeatureMatrix> {
+    let nf = feat_names.len() + extra_cols.map_or(0, |e| e.len());
     let mut m = FeatureMatrix::with_capacity(total_rows, nf);
     // One row-major block per batch, filled in parallel and appended. The block is reused,
     // so after the first batch it costs no allocation; the values are the ones
     // `for_each_feature_row` hands out, in the same rows.
     let mut block: Vec<f32> = Vec::new();
-    for_each_feature_batch(competed, feat_names, keep, |b| {
+    for_each_feature_batch_with_extra(competed, feat_names, keep, extra_cols, |b| {
         block.clear();
         block.resize(b.rows * nf, 0.0);
         b.rows_into(0, &mut block);
@@ -4199,6 +4294,8 @@ fn align_sidecar_scores(
     }
     Ok(aligned)
 }
+
+mod context_features;
 
 #[cfg(test)]
 mod tests;

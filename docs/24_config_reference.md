@@ -66,7 +66,7 @@ undocumented on purpose; those fields are counted under "Coverage".
 | [`extract.claim_cues`](#extractclaim_cues) | `ClaimCues` | 7 | [docs/09_extract.md](09_extract.md) |
 | [`features`](#features) | `FeaturesConfig` | 16 | [docs/10_features.md](10_features.md) |
 | [`compete`](#compete) | `CompeteConfig` | 6 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
-| [`rescore`](#rescore) | `RescoreConfig` | 31 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
+| [`rescore`](#rescore) | `RescoreConfig` | 35 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
 | [`quant`](#quant) | `QuantConfig` | 29 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
 | [`mbr`](#mbr) | `MbrConfig` | 14 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
 | [`experiment`](#experiment) | `ExperimentConfig` | 5 | [docs/01_overview_and_dataflow.md](01_overview_and_dataflow.md) |
@@ -476,6 +476,10 @@ Composable per-claimant weight cues for `PeakClaim::CoelutionMultiCue` (the modu
 | `shadow_im_tolerance` | `f64` | `0.03` |  | The 1/K0 term of the shadow test on a run whose spectra carry ion mobility: a lender counts only when its apex 1/K0 is within this distance (V s cm^-2) of the candidate's own. Two precursors co-isolated in one diaPASEF slot but separated in mobility do not share fragment peaks, so a shared fragment m/z is not borrowed evidence there. The apex 1/K0 is joined from each run's `psms_extracted` on `(candidate_id, selected_peak_rank)`; a row without one (3D data, or a lender or candidate whose apex 1/K0 is null) keeps the m/z-and-RT test alone. Default 0.03 (since 0.17.0, twice the retrace band half-width; 0 turns the 1/K0 term off). Paired single-key 3-seed arm T6 is pending (docs/35_diapasef.md). Omitted from the canonical configuration at its default. |
 | `shadow_q1` | `ZtSwitch` | `auto` |  | The Q1 term of the shadow test on scanning-quadrupole spectra (`extract.q1_fragments`, which it needs, with `shadow_min_shared > 0`). A lender is co-isolated when the two precursors share a Q1 step (their m/z closer than twice the calibrated window's reach) instead of when both fall in one isolation window, and each shared fragment counts by where its signal sits in Q1: nothing when the candidate's patch has no signal for it, nothing when its Q1 centre is the candidate's, all of it when it is the lender's, a share in between (a two-component split of its centre), and all of it when the two precursors are closer than the decision's offset tolerance, where Q1 cannot tell them apart (docs/11_compete_rescore_fdr.md). `"auto"` (the default since 0.12.0): on for a ZT Scan search with `extract.q1_fragments` on and `shadow_min_shared > 0`, off for every other search (`ZtSwitch`, docs/37_ztscan.md). Omitted from the canonical configuration unless on. |
 | `min_train_decoys` | `usize` | `100` |  | Fewest decoys the classifier is trained with. Below this the learned classifier is not trained (a handful of decoys lets it overfit, one decoy then outranks every target and nothing passes 1%): the candidates are ranked by their untrained `prelim_score` and q-values come from plain target-decoy competition, with a warning and `classifier = "prelim_score_few_decoys"` in the scored table's report. A strict gate on a very small or very clean run can leave this few. 0 disables it. |
+| `context_cross_charge` | `bool` | `true` |  | Phase 5 contextual feature family F1: symmetric cross-charge RT co-elution (and sibling 1/K0 error on ion-mobility runs) computed on the full unfiltered competed pool before prefiltering. Default `true`. |
+| `context_cross_mod` | `bool` | `true` |  | Phase 5 contextual feature family F2: symmetric same-base-peptide cross-mod/sibling features computed on the full unfiltered competed pool before prefiltering. Default `true`. |
+| `context_local_crowding` | `bool` | `true` |  | Phase 5 contextual feature family F3: label-blind local MS2 spectrum crowding (peak count, TIC, median/p90 noise floor, candidate-vs-scan SNR) plus local candidate density and window/RT-bin z-scores and rank. Default `true`. |
+| `context_cross_run` | `bool` | `true` |  | Phase 5 contextual feature family F4: multi-run leave-one-run-out symmetric cross-run calibrated RT, intensity, and spectral consistency features (`n_runs >= 2`), computed on the full unfiltered competed pool before prefiltering. Default `true`. Note (follow-up refinement): on heterogeneous multi-condition or clinical cohorts (such as patient plasma), the run-count presence features (`xr_n_other_runs`, `xr_frac_runs`) can penalise genuine single-sample precursors at the experiment level while boosting per-run completeness. This family can and should be refined later (for example, dropping the presence-count penalty or restricting F4 to the MBR second pass). |
 
 ## quant
 
@@ -1452,6 +1456,6 @@ instead of looking like an absent field.
 
 ## Coverage
 
-24 structs and 361 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 50 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
+24 structs and 365 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 50 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
 
 31 field(s) carry a gating marker in their doc comment. 48 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.
