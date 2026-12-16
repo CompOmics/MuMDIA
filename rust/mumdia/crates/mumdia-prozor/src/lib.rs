@@ -1,7 +1,7 @@
 //! Experiment-wide protein inference using the default greedy parsimony and
 //! tie rule of [Prozor 0.1.2](https://github.com/anndata-omics-bridge/prozor).
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 
 /// One selection, including proteins subsumed when its peptides were assigned.
 #[derive(Debug, PartialEq, Eq)]
@@ -13,8 +13,6 @@ pub struct ProteinGroup<'a> {
     /// Sorted stripped sequences assigned to this group.
     pub peptides: Vec<&'a str>,
 }
-
-type Evidence<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
 
 /// Infer groups from (stripped peptide, protein identifier) pairs across all runs.
 ///
@@ -31,34 +29,111 @@ type Evidence<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
 pub fn greedy_parsimony<'a>(
     edges: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Vec<ProteinGroup<'a>> {
-    let mut evidence = Evidence::new();
-    let mut matches = Evidence::new();
-    for (peptide, protein) in edges {
-        evidence.entry(protein).or_default().insert(peptide);
-        matches.entry(peptide).or_default().insert(protein);
+    let raw_edges: Vec<(&'a str, &'a str)> = edges.into_iter().collect();
+    if raw_edges.is_empty() {
+        return Vec::new();
     }
 
+    let mut peptides: Vec<&'a str> = raw_edges.iter().map(|&(pep, _)| pep).collect();
+    peptides.sort_unstable();
+    peptides.dedup();
+    let mut proteins: Vec<&'a str> = raw_edges.iter().map(|&(_, prot)| prot).collect();
+    proteins.sort_unstable();
+    proteins.dedup();
+
+    let pep_index: HashMap<&'a str, usize> =
+        peptides.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+    let prot_index: HashMap<&'a str, usize> =
+        proteins.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+
+    let mut prot_peps: Vec<Vec<usize>> = vec![Vec::new(); proteins.len()];
+    let mut pep_prots: Vec<Vec<usize>> = vec![Vec::new(); peptides.len()];
+    for (pep, prot) in raw_edges {
+        let pep_id = pep_index[pep];
+        let prot_id = prot_index[prot];
+        prot_peps[prot_id].push(pep_id);
+        pep_prots[pep_id].push(prot_id);
+    }
+    for peps in &mut prot_peps {
+        peps.sort_unstable();
+        peps.dedup();
+    }
+    for prots in &mut pep_prots {
+        prots.sort_unstable();
+        prots.dedup();
+    }
+
+    let mut prot_count: Vec<usize> = prot_peps.iter().map(Vec::len).collect();
+    let mut max_c = prot_count.iter().copied().max().unwrap_or(0);
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); max_c + 1];
+    for (p, &c) in prot_count.iter().enumerate() {
+        buckets[c].push(p);
+    }
+    let mut pep_active = vec![true; peptides.len()];
+    let mut prot_active = vec![true; proteins.len()];
+
     let mut groups = Vec::new();
-    while let Some(max_count) = evidence.values().map(BTreeSet::len).max() {
-        for mut group in select_winners(&evidence, max_count) {
-            for peptide in &group.peptides {
+    while max_c > 0 {
+        if buckets[max_c].is_empty() {
+            max_c -= 1;
+            continue;
+        }
+        let bucket = std::mem::take(&mut buckets[max_c]);
+        let mut max_prots: Vec<usize> = bucket
+            .into_iter()
+            .filter(|&p| prot_active[p] && prot_count[p] == max_c)
+            .collect();
+        if max_prots.is_empty() {
+            max_c -= 1;
+            continue;
+        }
+        max_prots.sort_unstable();
+        max_prots.dedup();
+
+        for (win_prots, win_peps) in select_winners(&max_prots, &prot_peps, &pep_active) {
+            let mut subsumed = Vec::new();
+            let mut touched = Vec::new();
+            for &pep in &win_peps {
                 // Winners have disjoint peptide sets. A protein joins the
                 // group that consumes its last remaining peptide.
-                for protein in matches.remove(peptide).unwrap() {
-                    let remaining = evidence.get_mut(protein).unwrap();
-                    remaining.remove(peptide);
-                    if remaining.is_empty() {
-                        evidence.remove(protein);
-                        if group.proteins.binary_search(&protein).is_err() {
-                            group.subsumed_proteins.push(protein);
+                pep_active[pep] = false;
+                for &q in &pep_prots[pep] {
+                    if !prot_active[q] {
+                        continue;
+                    }
+                    prot_count[q] -= 1;
+                    if prot_count[q] == 0 {
+                        prot_active[q] = false;
+                        if win_prots.binary_search(&q).is_err() {
+                            subsumed.push(q);
                         }
+                    } else {
+                        touched.push(q);
                     }
                 }
             }
-            group.subsumed_proteins.sort_unstable();
-            groups.push(group);
+            touched.sort_unstable();
+            touched.dedup();
+            for q in touched {
+                if prot_active[q] {
+                    buckets[prot_count[q]].push(q);
+                }
+            }
+            subsumed.sort_unstable();
+            groups.push(ProteinGroup {
+                proteins: win_prots.into_iter().map(|p| proteins[p]).collect(),
+                subsumed_proteins: subsumed.into_iter().map(|p| proteins[p]).collect(),
+                peptides: win_peps.into_iter().map(|pep| peptides[pep]).collect(),
+            });
+        }
+        // Any non-winning maximal protein that kept all of its peptides stays at `max_c`.
+        for p in max_prots {
+            if prot_active[p] && prot_count[p] == max_c {
+                buckets[max_c].push(p);
+            }
         }
     }
+
     groups.sort_by_key(|g| {
         (
             Reverse(g.peptides.len()),
@@ -72,20 +147,27 @@ pub fn greedy_parsimony<'a>(
 // Group indistinguishable candidates, then take one winner per connected
 // component of overlapping maximal peptide sets. Lower-ranked candidates
 // within the component must wait for the next round, even for indirect ties.
-fn select_winners<'a>(evidence: &Evidence<'a>, max_count: usize) -> Vec<ProteinGroup<'a>> {
-    let mut tied = BTreeMap::<_, Vec<_>>::new();
-    for (&protein, peptides) in evidence {
-        if peptides.len() == max_count {
-            tied.entry(peptides).or_default().push(protein);
-        }
+fn select_winners(
+    max_prots: &[usize],
+    prot_peps: &[Vec<usize>],
+    pep_active: &[bool],
+) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let mut tied = BTreeMap::<Vec<usize>, Vec<usize>>::new();
+    for &p in max_prots {
+        let sig: Vec<usize> = prot_peps[p]
+            .iter()
+            .copied()
+            .filter(|&pep| pep_active[pep])
+            .collect();
+        tied.entry(sig).or_default().push(p);
     }
     let mut sets: Vec<_> = tied.into_iter().collect();
     // Identifiers arrive in sorted order and candidate groups are disjoint.
     // Their first identifiers therefore decide a lexicographic tie.
     sets.sort_by_key(|(_, ids)| (Reverse(ids.len()), ids[0]));
-    let mut incident = BTreeMap::<_, Vec<usize>>::new();
+    let mut incident = HashMap::<usize, Vec<usize>>::new();
     for (i, (peptides, _)) in sets.iter().enumerate() {
-        for &peptide in *peptides {
+        for &peptide in peptides {
             incident.entry(peptide).or_default().push(i);
         }
     }
@@ -96,18 +178,14 @@ fn select_winners<'a>(evidence: &Evidence<'a>, max_count: usize) -> Vec<ProteinG
         if visited[i] {
             continue;
         }
-        winners.push(ProteinGroup {
-            proteins: std::mem::take(&mut sets[i].1),
-            subsumed_proteins: Vec::new(),
-            peptides: sets[i].0.iter().copied().collect(),
-        });
+        winners.push((std::mem::take(&mut sets[i].1), sets[i].0.clone()));
         let mut pending = vec![i];
         while let Some(j) = pending.pop() {
             if std::mem::replace(&mut visited[j], true) {
                 continue;
             }
-            for &peptide in sets[j].0 {
-                if let Some(neighbours) = incident.remove(peptide) {
+            for &peptide in &sets[j].0 {
+                if let Some(neighbours) = incident.remove(&peptide) {
                     pending.extend(neighbours);
                 }
             }
@@ -119,6 +197,7 @@ fn select_winners<'a>(evidence: &Evidence<'a>, max_count: usize) -> Vec<ProteinG
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn duplicate_edges_and_subsets_do_not_double_count() {

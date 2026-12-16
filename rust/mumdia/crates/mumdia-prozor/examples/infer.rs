@@ -2,6 +2,12 @@
 use std::io::{self, Read, Write};
 
 fn main() -> io::Result<()> {
+    if let Some(arg) = std::env::args().nth(1) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unknown argument {arg}: infer reads tab-separated pairs from stdin and takes no arguments"),
+        ));
+    }
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
     let mut pairs = Vec::new();

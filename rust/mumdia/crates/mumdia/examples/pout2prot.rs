@@ -10,13 +10,22 @@
 use std::io::{self, Read, Write};
 
 fn main() -> io::Result<()> {
-    let occam = match std::env::args().nth(1).as_deref() {
-        None => false,
-        Some("--occam") => true,
-        Some(other) => {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let occam = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => false,
+        ["--occam"] => true,
+        other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("unknown argument {other}: the only one is --occam"),
+                format!(
+                    "unexpected arguments `{}`: the only accepted option is --occam",
+                    other.join(" ")
+                ),
             ))
         }
     };

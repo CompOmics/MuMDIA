@@ -7,19 +7,19 @@
 //! peptides, so every peptide belongs to one group. Anti-Occam keeps every protein; Occam
 //! first removes the proteins the others make unnecessary, which can split a group.
 //!
-//! The port departs from the Python in three places, all in the Occam filter:
+//! The port departs from the Python in two places, both in the Occam filter:
 //!
-//! 1. Where the Python picks by the iteration order of a set (which of several proteins
-//!    with the same peptides stands for them), the port picks the smallest identifier, so
-//!    the result does not depend on a hash seed.
-//! 2. When the proteins with a peptide of their own explain every peptide, the Python
-//!    removes the others but leaves the proteins that duplicate a removed one. The port
-//!    removes those duplicates too, as the Python does in its other branch.
-//! 3. The Python tries every combination of the undecided proteins of a group. The port
+//! 1. When the proteins with a peptide of their own explain every peptide (step 5), the
+//!    Python removes the remaining representatives but leaves behind any protein that
+//!    duplicates a removed one, which also makes the Python answer depend on set iteration
+//!    order (hash seed). The port removes those duplicates too, as the Python does in its
+//!    other branch; with that fixed, every step operates on peptide-set equivalence classes
+//!    and the result is independent of hash seed.
+//! 2. The Python tries every combination of the undecided proteins of a group. The port
 //!    stops after [`OCCAM_MAX_ATTEMPTS`] combinations in one group and keeps that group's
 //!    undecided proteins, which is also where the Python ends when no combination wins.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Combinations the Occam filter tries in one group before it keeps the group's undecided
 /// proteins. A group of 40 undecided proteins has 1e11 combinations of 20.
@@ -66,26 +66,31 @@ fn infer_limited<'a>(
     occam: bool,
     max_attempts: u64,
 ) -> Groups<'a> {
-    let edges: BTreeSet<(&str, &str)> = edges.into_iter().collect();
-    let peptides: Vec<&str> = edges
-        .iter()
-        .map(|e| e.0)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let proteins: Vec<&str> = edges
-        .iter()
-        .map(|e| e.1)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let at = |names: &[&str], x: &str| names.binary_search(&x).unwrap();
+    let raw_edges: Vec<(&'a str, &'a str)> = edges.into_iter().collect();
+    if raw_edges.is_empty() {
+        return Groups {
+            groups: Vec::new(),
+            occam_stopped: 0,
+        };
+    }
+    let mut peptides: Vec<&'a str> = raw_edges.iter().map(|e| e.0).collect();
+    peptides.sort_unstable();
+    peptides.dedup();
+    let mut proteins: Vec<&'a str> = raw_edges.iter().map(|e| e.1).collect();
+    proteins.sort_unstable();
+    proteins.dedup();
+
+    let pep_index: HashMap<&'a str, usize> =
+        peptides.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+    let prot_index: HashMap<&'a str, usize> =
+        proteins.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+
     let g = Graph::new(
         proteins.len(),
         peptides.len(),
-        edges
+        raw_edges
             .iter()
-            .map(|&(pep, prot)| (at(&peptides, pep), at(&proteins, prot))),
+            .map(|&(pep, prot)| (pep_index[pep], prot_index[prot])),
     );
     let r = pout2prot(&g, occam, max_attempts);
     let named = |ids: &[usize]| ids.iter().map(|&i| proteins[i]).collect::<Vec<_>>();
@@ -94,19 +99,23 @@ fn infer_limited<'a>(
         .iter()
         .zip(&r.subgroups)
         .map(|(group, subgroups)| {
-            let peps: BTreeSet<usize> = group
+            let mut peps: Vec<usize> = group
                 .iter()
                 .flat_map(|&p| g.prot_peps[p].iter().copied())
                 .collect();
-            let removed: BTreeSet<usize> = peps
+            peps.sort_unstable();
+            peps.dedup();
+            let mut removed: Vec<usize> = peps
                 .iter()
                 .flat_map(|&pep| g.pep_prots[pep].iter().copied())
                 .filter(|&p| r.removed[p])
                 .collect();
+            removed.sort_unstable();
+            removed.dedup();
             Group {
                 proteins: named(group),
                 subgroups: subgroups.iter().map(|s| named(s)).collect(),
-                removed: named(&removed.into_iter().collect::<Vec<_>>()),
+                removed: named(&removed),
                 peptides: peps.into_iter().map(|i| peptides[i]).collect(),
             }
         })
@@ -117,11 +126,11 @@ fn infer_limited<'a>(
     }
 }
 
-/// Proteins and peptides by index. Both name lists are sorted, so index order is
-/// identifier order.
+/// Proteins and peptides by index. Both name lists and adjacency lists are sorted, so
+/// index order is identifier order.
 struct Graph {
-    prot_peps: Vec<BTreeSet<usize>>,
-    pep_prots: Vec<BTreeSet<usize>>,
+    prot_peps: Vec<Vec<usize>>,
+    pep_prots: Vec<Vec<usize>>,
 }
 
 impl Graph {
@@ -131,45 +140,68 @@ impl Graph {
         edges: impl IntoIterator<Item = (usize, usize)>,
     ) -> Self {
         let mut g = Graph {
-            prot_peps: vec![BTreeSet::new(); n_proteins],
-            pep_prots: vec![BTreeSet::new(); n_peptides],
+            prot_peps: vec![Vec::new(); n_proteins],
+            pep_prots: vec![Vec::new(); n_peptides],
         };
         for (pep, prot) in edges {
-            g.prot_peps[prot].insert(pep);
-            g.pep_prots[pep].insert(prot);
+            g.prot_peps[prot].push(pep);
+            g.pep_prots[pep].push(prot);
+        }
+        for peps in &mut g.prot_peps {
+            peps.sort_unstable();
+            peps.dedup();
+        }
+        for prots in &mut g.pep_prots {
+            prots.sort_unstable();
+            prots.dedup();
         }
         g
     }
+}
 
-    /// The proteins that share a peptide with `p`, `p` left out.
-    fn neighbours(&self, p: usize) -> BTreeSet<usize> {
-        let mut n: BTreeSet<usize> = self.prot_peps[p]
-            .iter()
-            .flat_map(|&pep| self.pep_prots[pep].iter().copied())
-            .collect();
-        n.remove(&p);
-        n
+/// True when every element of strictly sorted slice `a` appears in strictly sorted slice `b`.
+fn is_subset(a: &[usize], b: &[usize]) -> bool {
+    if a.len() > b.len() {
+        return false;
     }
+    let mut j = 0;
+    for &x in a {
+        while j < b.len() && b[j] < x {
+            j += 1;
+        }
+        if j == b.len() || b[j] != x {
+            return false;
+        }
+        j += 1;
+    }
+    true
 }
 
 /// Pout2Prot's protein groups: the proteins in `keep` that share a peptide, directly or
 /// through other kept proteins. Each group sorted, the groups by their first protein.
 fn components(g: &Graph, keep: &[bool]) -> Vec<Vec<usize>> {
-    let mut seen = vec![false; keep.len()];
+    let mut seen_prot = vec![false; keep.len()];
+    let mut seen_pep = vec![false; g.pep_prots.len()];
     let mut out = Vec::new();
     for start in 0..keep.len() {
-        if !keep[start] || seen[start] {
+        if !keep[start] || seen_prot[start] {
             continue;
         }
-        seen[start] = true;
+        seen_prot[start] = true;
         let mut group = vec![start];
         let mut pending = vec![start];
         while let Some(p) = pending.pop() {
-            for q in g.neighbours(p) {
-                if keep[q] && !seen[q] {
-                    seen[q] = true;
-                    group.push(q);
-                    pending.push(q);
+            for &pep in &g.prot_peps[p] {
+                if seen_pep[pep] {
+                    continue;
+                }
+                seen_pep[pep] = true;
+                for &q in &g.pep_prots[pep] {
+                    if keep[q] && !seen_prot[q] {
+                        seen_prot[q] = true;
+                        group.push(q);
+                        pending.push(q);
+                    }
                 }
             }
         }
@@ -193,133 +225,369 @@ fn by_key<K: Ord>(group: &[usize], key: impl Fn(usize) -> K) -> Vec<Vec<usize>> 
 /// Anti-Occam subgroups of one group: two proteins are together when the same proteins of
 /// the group have a peptide set that contains, or is contained in, their own.
 fn anti_occam_subgroups(g: &Graph, group: &[usize]) -> Vec<Vec<usize>> {
-    by_key(group, |p| {
-        let mine = &g.prot_peps[p];
-        let mut related: BTreeSet<usize> = g
-            .neighbours(p)
-            .into_iter()
-            .filter(|&q| mine.is_subset(&g.prot_peps[q]) || g.prot_peps[q].is_subset(mine))
-            .collect();
-        related.insert(p);
-        related
-    })
+    // Proteins with identical peptide sets always have identical containment neighbourhoods,
+    // so collapse them to equivalence classes before testing pairwise containment.
+    let classes = occam_subgroups(g, group);
+    let mut pep_classes: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (ci, cls) in classes.iter().enumerate() {
+        for &pep in &g.prot_peps[cls[0]] {
+            pep_classes.entry(pep).or_default().push(ci);
+        }
+    }
+    let mut by_related: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
+    let mut seen_class = vec![usize::MAX; classes.len()];
+    let mut candidates = Vec::new();
+    for (ci, cls) in classes.iter().enumerate() {
+        let mine = &g.prot_peps[cls[0]];
+        candidates.clear();
+        for &pep in mine {
+            if let Some(cs) = pep_classes.get(&pep) {
+                for &cj in cs {
+                    if seen_class[cj] != ci {
+                        seen_class[cj] = ci;
+                        candidates.push(cj);
+                    }
+                }
+            }
+        }
+        let mut related = Vec::new();
+        for &cj in &candidates {
+            let other = &g.prot_peps[classes[cj][0]];
+            if cj == ci || is_subset(mine, other) || is_subset(other, mine) {
+                related.push(cj);
+            }
+        }
+        related.sort_unstable();
+        by_related
+            .entry(related)
+            .or_default()
+            .extend_from_slice(cls);
+    }
+    let mut out: Vec<Vec<usize>> = by_related
+        .into_values()
+        .map(|mut members| {
+            members.sort_unstable();
+            members
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// Occam subgroups of one group: proteins with the same peptides.
 fn occam_subgroups(g: &Graph, group: &[usize]) -> Vec<Vec<usize>> {
-    by_key(group, |p| &g.prot_peps[p])
+    by_key(group, |p| g.prot_peps[p].as_slice())
+}
+
+/// Evaluate all `k`-combinations of `covers` (`m <= 64` open peptides), appending each
+/// covering combination as `k` consecutive indices into `solutions`. Returns true when
+/// `attempts` exceeds `max_attempts`.
+#[allow(clippy::too_many_arguments)]
+fn search_u64(
+    start: usize,
+    rem_k: usize,
+    cur_mask: u64,
+    covers: &[u64],
+    full: u64,
+    pick: &mut Vec<usize>,
+    solutions: &mut Vec<usize>,
+    attempts: &mut u64,
+    max_attempts: u64,
+) -> bool {
+    if rem_k == 1 {
+        for (i, &cov) in covers.iter().enumerate().skip(start) {
+            *attempts += 1;
+            if *attempts > max_attempts {
+                return true;
+            }
+            if (cur_mask | cov) == full {
+                solutions.extend_from_slice(pick);
+                solutions.push(i);
+            }
+        }
+        return false;
+    }
+    let limit = covers.len() - rem_k;
+    for i in start..=limit {
+        pick.push(i);
+        if search_u64(
+            i + 1,
+            rem_k - 1,
+            cur_mask | covers[i],
+            covers,
+            full,
+            pick,
+            solutions,
+            attempts,
+            max_attempts,
+        ) {
+            pick.pop();
+            return true;
+        }
+        pick.pop();
+    }
+    false
+}
+
+/// General bitset search when a group has more than 64 open peptides.
+#[allow(clippy::too_many_arguments)]
+fn search_bitset(
+    start: usize,
+    rem_k: usize,
+    depth: usize,
+    words: usize,
+    covers: &[u64],
+    full_last: u64,
+    masks: &mut [u64],
+    pick: &mut Vec<usize>,
+    solutions: &mut Vec<usize>,
+    attempts: &mut u64,
+    max_attempts: u64,
+) -> bool {
+    let n = covers.len() / words;
+    let cur_off = depth * words;
+    if rem_k == 1 {
+        for i in start..n {
+            *attempts += 1;
+            if *attempts > max_attempts {
+                return true;
+            }
+            let cov_off = i * words;
+            let mut covered = true;
+            for w in 0..words - 1 {
+                if (masks[cur_off + w] | covers[cov_off + w]) != u64::MAX {
+                    covered = false;
+                    break;
+                }
+            }
+            if covered && (masks[cur_off + words - 1] | covers[cov_off + words - 1]) == full_last {
+                solutions.extend_from_slice(pick);
+                solutions.push(i);
+            }
+        }
+        return false;
+    }
+    let next_off = (depth + 1) * words;
+    let limit = n - rem_k;
+    for i in start..=limit {
+        let cov_off = i * words;
+        for w in 0..words {
+            masks[next_off + w] = masks[cur_off + w] | covers[cov_off + w];
+        }
+        pick.push(i);
+        if search_bitset(
+            i + 1,
+            rem_k - 1,
+            depth + 1,
+            words,
+            covers,
+            full_last,
+            masks,
+            pick,
+            solutions,
+            attempts,
+            max_attempts,
+        ) {
+            pick.pop();
+            return true;
+        }
+        pick.pop();
+    }
+    false
 }
 
 /// The Occam filter on one anti-Occam group: marks in `removed` the proteins the others
 /// make unnecessary. Returns true when the search stopped at `max_attempts`.
 fn occam_filter(g: &Graph, group: &[usize], removed: &mut [bool], max_attempts: u64) -> bool {
-    // 1. A protein whose peptides are a strict subset of another protein's.
-    let mut left: Vec<usize> = Vec::new();
-    for &p in group {
-        let mine = &g.prot_peps[p];
-        let subset = g
-            .neighbours(p)
-            .into_iter()
-            .any(|q| mine.len() < g.prot_peps[q].len() && mine.is_subset(&g.prot_peps[q]));
+    // 1 & 2. Collapse proteins with identical peptide sets, then remove any class whose
+    // peptides are a strict subset of another protein's. Any strict superset of a non-empty
+    // peptide set must contain its rarest peptide.
+    let classes = occam_subgroups(g, group);
+    let mut same: Vec<Vec<usize>> = Vec::with_capacity(classes.len());
+    for cls in classes {
+        let mine = &g.prot_peps[cls[0]];
+        let rarest = mine
+            .iter()
+            .copied()
+            .min_by_key(|&pep| g.pep_prots[pep].len());
+        let subset = rarest.is_some_and(|pep| {
+            g.pep_prots[pep]
+                .iter()
+                .any(|&q| mine.len() < g.prot_peps[q].len() && is_subset(mine, &g.prot_peps[q]))
+        });
         if subset {
-            removed[p] = true;
+            for p in cls {
+                removed[p] = true;
+            }
         } else {
-            left.push(p);
+            same.push(cls);
         }
     }
-    // 2. Proteins with the same peptides are one candidate, named by the smallest.
-    let same = occam_subgroups(g, &left);
-    let duplicates = |rep: usize| same.iter().find(|s| s[0] == rep).unwrap();
-    let mut remaining: BTreeSet<usize> = same.iter().map(|s| s[0]).collect();
-    // 3. A candidate with a peptide no other candidate has is certain, and explains its
-    // peptides. 4. What is left to explain.
-    let holders = |pep: usize| {
-        g.pep_prots[pep]
+
+    // 3. A class with a peptide no other surviving class has is certain, and explains its
+    // peptides. 4. Collect the remaining unexplained peptides.
+    let mut pep_class_count: HashMap<usize, usize> = HashMap::new();
+    for cls in &same {
+        for &pep in &g.prot_peps[cls[0]] {
+            *pep_class_count.entry(pep).or_insert(0) += 1;
+        }
+    }
+    let mut is_certain = vec![false; same.len()];
+    let mut explained: HashSet<usize> = HashSet::new();
+    for (ci, cls) in same.iter().enumerate() {
+        if g.prot_peps[cls[0]]
             .iter()
-            .filter(|q| remaining.contains(q))
-            .count()
-    };
-    let certain: BTreeSet<usize> = remaining
+            .any(|pep| pep_class_count[pep] == 1)
+        {
+            is_certain[ci] = true;
+            explained.extend(g.prot_peps[cls[0]].iter().copied());
+        }
+    }
+    let undecided: Vec<usize> = (0..same.len()).filter(|&ci| !is_certain[ci]).collect();
+    let mut open: Vec<usize> = undecided
         .iter()
-        .copied()
-        .filter(|&p| g.prot_peps[p].iter().any(|&pep| holders(pep) == 1))
-        .collect();
-    let explained: BTreeSet<usize> = certain
-        .iter()
-        .flat_map(|&p| g.prot_peps[p].iter().copied())
-        .collect();
-    let open: Vec<usize> = remaining
-        .iter()
-        .flat_map(|&p| g.prot_peps[p].iter().copied())
+        .flat_map(|&ci| g.prot_peps[same[ci][0]].iter().copied())
         .filter(|pep| !explained.contains(pep))
         .collect();
-    remaining.retain(|p| !certain.contains(p));
-    let undecided: Vec<usize> = remaining.into_iter().collect();
-    // Removes every undecided candidate that is not in `keep`, with its duplicates.
-    let drop_all_but = |removed: &mut [bool], keep: &[usize]| {
-        for &p in &undecided {
-            if !keep.contains(&p) {
-                for &d in duplicates(p) {
-                    removed[d] = true;
-                }
-            }
-        }
-    };
+    open.sort_unstable();
+    open.dedup();
+
     // 5. Nothing left to explain: no undecided candidate is needed.
     if open.is_empty() {
-        drop_all_but(removed, &[]);
+        for &ci in &undecided {
+            for &d in &same[ci] {
+                removed[d] = true;
+            }
+        }
         return false;
     }
+
     // 6. The smallest number of undecided candidates that explains the open peptides, when
     // one combination of that size stands out; else one more candidate, and so on. When
-    // the count reaches all of them, all stay.
-    let open: BTreeSet<usize> = open.into_iter().collect();
-    let covers: Vec<BTreeSet<usize>> = undecided
+    // the count reaches all of them, all stay. Undecided candidates whose own peptides are
+    // already covered by `certain` (`covers[i] == 0`) remain in `undecided`, matching
+    // upstream Pout2Prot where they can still enter higher-`k` tie counts.
+    let open_pos: HashMap<usize, usize> = open
         .iter()
-        .map(|&p| g.prot_peps[p].intersection(&open).copied().collect())
+        .enumerate()
+        .map(|(bit, &pep)| (pep, bit))
         .collect();
     let n = undecided.len();
+    let m = open.len();
     let mut attempts = 0u64;
+    let mut pick = Vec::with_capacity(n);
+    let mut solutions: Vec<usize> = Vec::new();
+    let mut in_solutions = vec![0u64; n];
+
+    let covers_u64: Vec<u64>;
+    let covers_wide: Vec<u64>;
+    let mut masks_wide: Vec<u64>;
+    let words = m.div_ceil(64);
+    let full_last = if m.is_multiple_of(64) {
+        u64::MAX
+    } else {
+        (1u64 << (m % 64)) - 1
+    };
+    if m <= 64 {
+        covers_u64 = undecided
+            .iter()
+            .map(|&ci| {
+                let mut mask = 0u64;
+                for pep in &g.prot_peps[same[ci][0]] {
+                    if let Some(&bit) = open_pos.get(pep) {
+                        mask |= 1u64 << bit;
+                    }
+                }
+                mask
+            })
+            .collect();
+        covers_wide = Vec::new();
+        masks_wide = Vec::new();
+    } else {
+        covers_u64 = Vec::new();
+        covers_wide = {
+            let mut buf = vec![0u64; n * words];
+            for (idx, &ci) in undecided.iter().enumerate() {
+                let base = idx * words;
+                for pep in &g.prot_peps[same[ci][0]] {
+                    if let Some(&bit) = open_pos.get(pep) {
+                        buf[base + bit / 64] |= 1u64 << (bit % 64);
+                    }
+                }
+            }
+            buf
+        };
+        masks_wide = vec![0u64; n * words];
+    }
+
     for k in 1..n {
-        let mut solutions: Vec<Vec<usize>> = Vec::new();
-        let mut pick: Vec<usize> = (0..k).collect();
-        loop {
-            attempts += 1;
-            if attempts > max_attempts {
-                return true;
-            }
-            let got: BTreeSet<usize> = pick
-                .iter()
-                .flat_map(|&i| covers[i].iter().copied())
-                .collect();
-            if got.len() == open.len() {
-                solutions.push(pick.clone());
-            }
-            // the next combination of k of n, in lexicographic order
-            let Some(i) = (0..k).rev().find(|&i| pick[i] != i + n - k) else {
-                break;
-            };
-            pick[i] += 1;
-            for j in i + 1..k {
-                pick[j] = pick[j - 1] + 1;
-            }
+        solutions.clear();
+        pick.clear();
+        let stopped = if m <= 64 {
+            search_u64(
+                0,
+                k,
+                0,
+                &covers_u64,
+                full_last,
+                &mut pick,
+                &mut solutions,
+                &mut attempts,
+                max_attempts,
+            )
+        } else {
+            masks_wide[..words].fill(0);
+            search_bitset(
+                0,
+                k,
+                0,
+                words,
+                &covers_wide,
+                full_last,
+                &mut masks_wide,
+                &mut pick,
+                &mut solutions,
+                &mut attempts,
+                max_attempts,
+            )
+        };
+        if stopped {
+            return true;
+        }
+        if solutions.is_empty() {
+            continue;
         }
         // A candidate scores the number of solutions it is in, a solution the sum of its
         // candidates' scores. One solution, or one best solution, decides.
-        let mut in_solutions = vec![0usize; n];
-        for s in &solutions {
-            for &i in s {
-                in_solutions[i] += 1;
+        in_solutions.fill(0);
+        for &i in &solutions {
+            in_solutions[i] += 1;
+        }
+        let mut best = 0u64;
+        let mut winner: Option<&[usize]> = None;
+        let mut tied = false;
+        for sol in solutions.chunks_exact(k) {
+            let s: u64 = sol.iter().map(|&i| in_solutions[i]).sum();
+            if s > best {
+                best = s;
+                winner = Some(sol);
+                tied = false;
+            } else if s == best {
+                tied = true;
             }
         }
-        let score = |s: &Vec<usize>| s.iter().map(|&i| in_solutions[i]).sum::<usize>();
-        let Some(best) = solutions.iter().map(score).max() else {
-            continue;
-        };
-        let mut winners = solutions.iter().filter(|s| score(s) == best);
-        if let (Some(w), None) = (winners.next(), winners.next()) {
-            let keep: Vec<usize> = w.iter().map(|&i| undecided[i]).collect();
-            drop_all_but(removed, &keep);
+        if let (Some(w), false) = (winner, tied) {
+            let mut keep = vec![false; n];
+            for &i in w {
+                keep[i] = true;
+            }
+            for (idx, &ci) in undecided.iter().enumerate() {
+                if !keep[idx] {
+                    for &d in &same[ci] {
+                        removed[d] = true;
+                    }
+                }
+            }
             return false;
         }
     }
@@ -368,6 +636,7 @@ fn pout2prot(g: &Graph, occam: bool, max_attempts: u64) -> Pout2Prot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     /// `(protein, its peptides)` -> the graph, proteins and peptides numbered as given.
     fn graph(proteins: &[&[usize]]) -> Graph {
@@ -513,6 +782,68 @@ mod tests {
         assert_eq!(g.groups[0].removed, ["L"]);
         assert_eq!(g.groups[1].proteins, ["B"]);
         assert_eq!(g.groups[1].removed, ["L"]);
+    }
+
+    #[test]
+    fn occam_breaks_multi_solution_tie_by_candidate_frequency_and_drops_duplicates() {
+        // Open peptides 0..5, no unique peptides and no strict subsets.
+        // At k = 2, three distinct pairs cover all five peptides: {0, 1}, {0, 2}, {1, 3}.
+        // Participation counts are 0:2, 1:2, 2:1, 3:1, so {0, 1} uniquely scores 4 > 3.
+        // Protein 4 duplicates losing candidate 2 and must be removed with it.
+        let g = graph(&[&[0, 1, 2], &[2, 3, 4], &[0, 3, 4], &[0, 1, 3], &[0, 3, 4]]);
+        let r = pout2prot(&g, true, OCCAM_MAX_ATTEMPTS);
+        assert_eq!(kept(&r), [0, 1]);
+        assert_eq!(r.groups, [vec![0, 1]]);
+        assert_eq!(r.occam_stopped, 0);
+    }
+
+    #[test]
+    fn occam_escalates_from_k_tie_to_unique_k_plus_1_winner() {
+        // 0..4 are certain (each owns a unique peptide 0..4 and explains shared 4..8).
+        // Undecided: 4={4,8,9}, 5={5,8,9}, 6={6,8}, 7={7,8}; open = {8, 9}.
+        // At k = 1, {4} and {5} tie; at k = 2, all 5 covering pairs give 4:3, 5:3, 6:2, 7:2,
+        // so {4, 5} uniquely wins with score 6 > 5 and drops 6 and 7.
+        let g = graph(&[
+            &[0, 4],
+            &[1, 5],
+            &[2, 6],
+            &[3, 7],
+            &[4, 8, 9],
+            &[5, 8, 9],
+            &[6, 8],
+            &[7, 8],
+        ]);
+        let r = pout2prot(&g, true, OCCAM_MAX_ATTEMPTS);
+        assert_eq!(kept(&r), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(r.occam_stopped, 0);
+    }
+
+    #[test]
+    fn occam_wide_bitset_handles_more_than_64_open_peptides() {
+        // 70 open peptides: protein 0 holds 0..35, protein 1 holds 35..70, and seven
+        // straddling proteins each hold 5 peptides from each half so no peptide is unique
+        // and no protein is a strict subset. {0, 1} is the unique size-2 cover.
+        let mut prots: Vec<Vec<usize>> = vec![(0..35).collect(), (35..70).collect()];
+        for r in 0..7 {
+            let mut p: Vec<usize> = (5 * r..5 * r + 5).collect();
+            p.extend(35 + 5 * r..35 + 5 * r + 5);
+            prots.push(p);
+        }
+        let slices: Vec<&[usize]> = prots.iter().map(Vec::as_slice).collect();
+        let g = graph(&slices);
+        let r = pout2prot(&g, true, OCCAM_MAX_ATTEMPTS);
+        assert_eq!(kept(&r), [0, 1]);
+        assert_eq!(r.occam_stopped, 0);
+    }
+
+    #[test]
+    fn anti_occam_subgroups_collapse_identical_and_contained_proteins() {
+        // 0 and 1 have {0}, 2 and 3 have {0, 1}, 4 has {1, 2} (overlaps 2/3 without containment).
+        // Related sets: {0,1,2,3} for 0,1,2,3; {4} for 4.
+        let g = graph(&[&[0], &[0], &[0, 1], &[0, 1], &[1, 2]]);
+        let r = pout2prot(&g, false, OCCAM_MAX_ATTEMPTS);
+        assert_eq!(r.groups, [vec![0, 1, 2, 3, 4]]);
+        assert_eq!(r.subgroups, [vec![vec![0, 1, 2, 3], vec![4]]]);
     }
 
     /// The port against the Python package on generated graphs: `bench/pout2prot/

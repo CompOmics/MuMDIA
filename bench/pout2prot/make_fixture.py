@@ -9,8 +9,8 @@ Needs `pip install pout2prot` (1.3.0 was used). Random peptide-protein graphs go
 iterates over sets of strings, so its Occam answer can depend on the hash seed: every case is
 computed under several values of PYTHONHASHSEED, and an answer that differs between them is
 written as null and skipped by the test. The port documents where it departs from the Python
-(rust/mumdia/crates/mumdia/src/pout2prot.rs); those departures only touch seed-dependent
-cases and the case where duplicates of a removed protein were left behind.
+(rust/mumdia/crates/mumdia/src/pout2prot.rs): removing duplicates of a removed protein in step 5
+(which is what causes the Python's hash-seed dependence) and bounding combinations per group.
 
 Output: a list of {"edges": [[peptide, protein], ...], "anti_occam": {"groups": [[protein,
 ...], ...], "subgroups": [...]}, "occam": the same or null}, all as indices.
