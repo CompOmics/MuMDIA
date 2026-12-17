@@ -803,6 +803,7 @@ See `docs/24_config_reference.md` for every field and default; core fields (incl
 | `q1_fragments` / `q1_cycle_halfwidth` | `"auto"` / `4` | ZT Scan Q1-belonging fragment mask and cycle half-width (`docs/37_ztscan.md`) |
 | `fragment_detail` | `false` | emit per-fragment `fragment_quant.parquet` diagnostic table (and `peak_bounds`) |
 | `interference_envelope` | `false` | apex-outward interference envelope on fragment traces before integration (opt-in) |
+| `pattern_source` | `extracted` | fragment intensities read as the library pattern after a second pass: `extracted` (the chromatogram table's), `predicted` (the library's, before the empirical update) or `blend` (opt-in, docs/12 "Pattern source") |
 
 ### `RescoreConfig` (config.rs:1131-1188)
 

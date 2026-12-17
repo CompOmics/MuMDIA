@@ -1994,6 +1994,25 @@ fn fragment_detail_is_off_by_default_and_out_of_the_canonical_json() {
     assert_ne!(c, canon);
 }
 
+/// `quant.pattern_source` is `extracted` by default and absent from the canonical
+/// configuration there, so a configuration that does not set it keeps its hash.
+#[test]
+fn pattern_source_is_extracted_by_default_and_out_of_the_canonical_json() {
+    let d = Config::default();
+    assert!(d.quant.pattern_source.is_extracted());
+    let canon = d.canonical_json();
+    assert!(!canon.contains("pattern_source"), "{canon}");
+    let explicit = Config::from_json(r#"{"quant":{"pattern_source":"extracted"}}"#).unwrap();
+    assert_eq!(explicit.canonical_json(), canon);
+    for v in ["predicted", "blend"] {
+        let on = Config::from_json(&format!(r#"{{"quant":{{"pattern_source":"{v}"}}}}"#)).unwrap();
+        assert!(on.validate().is_ok());
+        let c = on.canonical_json();
+        assert!(c.contains(&format!(r#""pattern_source":"{v}""#)), "{c}");
+    }
+    assert!(Config::from_json(r#"{"quant":{"pattern_source":"empirical"}}"#).is_err());
+}
+
 /// The profile-centred window, the pattern rules and the stable-set normalisation parse,
 /// stay out of the canonical configuration at their defaults, and are refused where their
 /// window or their inputs do not exist.

@@ -410,6 +410,7 @@ fn first_pass_flag_adds_one_column_and_changes_nothing_else() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: ids,
+            pattern_fragments: None,
             q1: None,
         })
         .unwrap();
@@ -537,6 +538,7 @@ fn quant_run_preserves_unquantifiable_ids_and_applied_window_contract() {
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        pattern_fragments: None,
         q1: None,
     })
     .unwrap();
@@ -610,6 +612,7 @@ fn quant_run_preserves_unquantifiable_ids_and_applied_window_contract() {
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        pattern_fragments: None,
         q1: None,
     })
     .unwrap_err()
@@ -816,6 +819,7 @@ fn a_malformed_transfer_flag_is_an_error_not_a_run_without_transfers() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            pattern_fragments: None,
             q1: None,
         })
     };
@@ -979,6 +983,7 @@ fn fixed_window_and_predicted_selection_use_the_library_fragments_at_the_apex() 
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        pattern_fragments: None,
         q1: None,
     })
     .unwrap();
@@ -1018,6 +1023,7 @@ fn adding_predicted_intensity_does_not_move_a_default_quantity() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            pattern_fragments: None,
             q1: None,
         })
         .unwrap();
@@ -1033,6 +1039,124 @@ fn adding_predicted_intensity_does_not_move_a_default_quantity() {
     }
     assert_eq!(out[0], out[1]);
     assert!(out[0].1[0].is_some(), "the fixture must be quantifiable");
+}
+
+/// A library fragments table for the `quant.pattern_source` tests.
+fn pattern_table(name: &str, rows: &[(u32, &str, f32)]) -> String {
+    let path = quant_test_path(name);
+    write_table(
+        &path,
+        vec![
+            Col::U32("candidate_id".into(), rows.iter().map(|r| r.0).collect()),
+            Col::Str(
+                "name".into(),
+                rows.iter().map(|r| r.1.to_string()).collect(),
+            ),
+            Col::F32(
+                "predicted_intensity".into(),
+                rows.iter().map(|r| r.2).collect(),
+            ),
+        ],
+    )
+    .unwrap();
+    path
+}
+
+/// `quant.pattern_source`: `predicted` replaces and `blend` takes the geometric mean, on
+/// the rows the table has a value for; every other row keeps its own.
+#[test]
+fn the_pattern_source_replaces_or_blends_the_matched_rows_only() {
+    let table = pattern_table(
+        "pattern_lib.parquet",
+        &[
+            (1, "b2", 0.9),
+            (1, "y3", 0.25),
+            (1, "y9", 0.5),
+            // Another candidate's `y5`, and a value that is no intensity.
+            (2, "y5", 0.7),
+            (1, "y7", f32::NAN),
+        ],
+    );
+    let store = || {
+        let mut s = ChromStore::new();
+        for (name, pred) in [
+            ("b2", 0.1f32),
+            ("y3", 1.0),
+            ("y5", 0.8),
+            ("y9", 0.0),
+            ("y7", 0.3),
+        ] {
+            s.push(1, name, pred, &[1.0, 2.0], &[3.0, 4.0]).unwrap();
+        }
+        s
+    };
+    let mut s = store();
+    let matched = apply_pattern_source(&mut s, &table, PatternSource::Predicted).unwrap();
+    assert_eq!(matched, 3);
+    assert_eq!(s.pred, vec![0.9, 0.25, 0.8, 0.5, 0.3]);
+    let mut s = store();
+    apply_pattern_source(&mut s, &table, PatternSource::Blend).unwrap();
+    // sqrt(0.1 * 0.9) and sqrt(1.0 * 0.25); `y9` has no extracted intensity to blend.
+    assert_eq!(s.pred, vec![0.09f64.sqrt() as f32, 0.5, 0.8, 0.0, 0.3]);
+}
+
+/// Through the stage: the table's intensities rank the fragments, as a chromatogram table
+/// carrying them would; the table is refused under `extracted`, and without it the key
+/// reads the chromatogram table.
+#[test]
+fn the_pattern_source_ranks_by_the_pattern_fragments_table() {
+    let (scored, chrom) = selection_fixture(true);
+    // The fixture ranks y3, y5, b2; this table ranks b2, y3, y5.
+    let table = pattern_table(
+        "pattern_rank.parquet",
+        &[(1, "b2", 1.0), (1, "y3", 0.9), (1, "y5", 0.1)],
+    );
+    let quantity = |source: PatternSource, table: Option<&str>| -> Result<Vec<Option<f64>>> {
+        let peptide = quant_test_path("pattern_peptide.parquet");
+        let protein = quant_test_path("pattern_protein.parquet");
+        let cfg = QuantConfig {
+            top_n_fragments: 2,
+            fragment_selection: FragmentSelection::Predicted,
+            fixed_window_s: 1.0,
+            pattern_source: source,
+            ..QuantConfig::previous_defaults()
+        };
+        run(QuantParams {
+            psms_scored: &scored,
+            chromatograms: &[ChromTable::whole(&chrom)],
+            out_peptide: Some(&peptide),
+            out_protein: Some(&protein),
+            out_fragment: None,
+            out_peak_bounds: None,
+            out_quant_fragments: None,
+            cfg: &cfg,
+            config_hash: "test",
+            cross_run: None,
+            export_cross_run: false,
+            first_pass_ids: None,
+            pattern_fragments: table,
+            q1: None,
+        })?;
+        Table::read(&peptide)?.opt_f64("quantity")
+    };
+    // b2 (150) + y3 (60) under the table; y3 (60) + y5 (45) under the chromatograms.
+    assert_eq!(
+        quantity(PatternSource::Predicted, Some(&table)).unwrap(),
+        vec![Some(210.0)]
+    );
+    assert_eq!(
+        quantity(PatternSource::Predicted, None).unwrap(),
+        vec![Some(105.0)]
+    );
+    assert_eq!(
+        quantity(PatternSource::Extracted, None).unwrap(),
+        vec![Some(105.0)]
+    );
+    let err = quantity(PatternSource::Extracted, Some(&table)).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("--pattern-fragments"),
+        "{err:#}"
+    );
 }
 
 /// One run of the cross-run fixture: candidate 1 with apex 20 s on a 1 s grid of 41
@@ -1122,6 +1246,7 @@ fn cross_run_quant(
         cross_run: fit,
         export_cross_run: export,
         first_pass_ids: None,
+        pattern_fragments: None,
         q1: None,
     })
     .unwrap();
@@ -1263,6 +1388,7 @@ fn the_fragment_table_is_v1_without_the_export_flag_and_v5_with_it() {
         cross_run: None,
         export_cross_run: true,
         first_pass_ids: None,
+        pattern_fragments: None,
         q1: None,
     })
     .unwrap();
@@ -1429,6 +1555,7 @@ fn quant_with_account(
             cross_run: fit,
             export_cross_run: false,
             first_pass_ids: None,
+            pattern_fragments: None,
             q1: None,
         })
         .unwrap();
@@ -1768,6 +1895,7 @@ fn an_empty_chromatogram_table_preserves_every_identification() {
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        pattern_fragments: None,
         q1: None,
     })
     .unwrap();
@@ -1810,6 +1938,7 @@ fn predicted_selection_without_the_column_is_a_clear_error() {
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        pattern_fragments: None,
         q1: None,
     })
     .unwrap_err()
@@ -2251,6 +2380,7 @@ fn several_scored_rows_of_one_candidate_agree_and_ms1_traces_stay_out() {
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        pattern_fragments: None,
         q1: None,
     })
     .unwrap();
@@ -2383,6 +2513,7 @@ fn the_apex_of_an_accepted_candidate_may_come_from_a_row_the_filter_drops() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            pattern_fragments: None,
             q1: None,
         })
         .unwrap();
@@ -3168,6 +3299,7 @@ fn quant_tables(scored: &str, tables: &[ChromTable], tag: &str) -> Result<(u64, 
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        pattern_fragments: None,
         q1: None,
     })
 }
@@ -3375,6 +3507,7 @@ fn quant_from_the_band_tables_writes_the_pooled_runs_bytes() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            pattern_fragments: None,
             q1: None,
         })?;
         let mut report: serde_json::Value =
@@ -3503,6 +3636,7 @@ fn a_v2_chromatogram_table_builds_the_v1_store_and_quantities_at_every_group_siz
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            pattern_fragments: None,
             q1: None,
         })
         .unwrap();
@@ -3723,6 +3857,7 @@ fn v2_band_tables_pool_and_quantify_to_the_v1_bytes() {
                 cross_run: None,
                 export_cross_run: false,
                 first_pass_ids: None,
+                pattern_fragments: None,
                 q1: None,
             })
             .unwrap();
@@ -3909,6 +4044,7 @@ fn a_candidate_split_across_row_groups_quantifies_identically() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            pattern_fragments: None,
             q1: None,
         })
         .unwrap();

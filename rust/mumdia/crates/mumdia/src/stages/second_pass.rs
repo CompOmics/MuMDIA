@@ -78,6 +78,9 @@ pub struct BuildParams<'a> {
     pub empirical_spectra: EmpiricalSpectra,
     /// `mbr.second_pass_empirical_spectra_prior`.
     pub empirical_spectra_prior: f64,
+    /// `quant.pattern_source` is not `extracted`: where the fragment intensities are updated,
+    /// also write the library's own as `lib_fragments_predicted.parquet`.
+    pub predicted_fragments: bool,
 }
 
 /// What [`build_library`] wrote, also recorded as `empirical_library.json` in its directory.
@@ -85,6 +88,11 @@ pub struct BuildParams<'a> {
 pub struct EmpiricalLibrary {
     pub precursors: String,
     pub fragments: String,
+    /// `lib_fragments_predicted.parquet`: the rows of `fragments` with the library's
+    /// `predicted_intensity`, written under [`BuildParams::predicted_fragments`] when the
+    /// empirical update changed any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fragments_predicted: Option<String>,
     /// Target precursors accepted experiment-wide in the first pass.
     pub entries: u64,
     pub targets: u64,
@@ -1384,6 +1392,7 @@ pub fn build_library(p: &BuildParams) -> Result<EmpiricalLibrary> {
     let mut lib = EmpiricalLibrary {
         precursors: d("lib_precursors.parquet"),
         fragments: d("lib_fragments.parquet"),
+        fragments_predicted: None,
         entries: scan.entries.len() as u64,
         targets: 0,
         decoys: 0,
@@ -1429,6 +1438,9 @@ pub fn build_library(p: &BuildParams) -> Result<EmpiricalLibrary> {
     lib.entries_without_decoy = unpaired;
     let keep = overrides_of(&rows, &values);
     let frag_overrides = empirical_fragment_intensities(p, &scan, &rows)?;
+    if p.predicted_fragments && !frag_overrides.is_empty() {
+        lib.fragments_predicted = Some(d("lib_fragments_predicted.parquet"));
+    }
     let survivors: Vec<u32> = rows.keys().copied().collect();
     // The sub-library keeps the library's order, so the i-th kept row is new id i.
     lib.entry_of = rows.values().copied().collect();
@@ -1444,6 +1456,7 @@ pub fn build_library(p: &BuildParams) -> Result<EmpiricalLibrary> {
         pair_linked: false,
         overrides: Some(&keep),
         frag_intensity_overrides: (!frag_overrides.is_empty()).then_some(&frag_overrides),
+        out_fragments_predicted: lib.fragments_predicted.as_deref(),
     })?;
     lib.targets = st.targets;
     lib.decoys = st.decoys;
@@ -1778,6 +1791,7 @@ mod tests {
             q: 0.01,
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
+            predicted_fragments: false,
         })
         .unwrap();
         assert_eq!(lib.entries, 2);
@@ -2051,6 +2065,7 @@ mod tests {
             q: 0.01,
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
+            predicted_fragments: false,
         })
         .unwrap();
         assert_eq!((lib.entries, lib.targets), (0, 0));
@@ -2215,6 +2230,7 @@ mod tests {
             q: 0.01,
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
+            predicted_fragments: false,
         })
         .unwrap();
         assert_eq!(
@@ -2285,6 +2301,7 @@ mod tests {
             q: 0.01,
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
+            predicted_fragments: false,
         })
         .unwrap();
         assert_eq!(
@@ -2322,6 +2339,7 @@ mod tests {
                 q: 0.01,
                 empirical_spectra: EmpiricalSpectra::Off,
                 empirical_spectra_prior: 1.0,
+                predicted_fragments: false,
             })
             .unwrap();
             let bytes = |p: &str| std::fs::read(p).unwrap();
@@ -2365,6 +2383,7 @@ mod tests {
             q: 0.01,
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
+            predicted_fragments: false,
         })
         .unwrap();
         // First pass: run 0 and run 1 accepted targets 2..500 (entry 0 in neither).
@@ -2542,6 +2561,7 @@ mod tests {
             q: 0.01,
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
+            predicted_fragments: true,
         })
         .unwrap();
         assert_eq!(
@@ -2551,6 +2571,8 @@ mod tests {
                 .unwrap(),
             vec![0.4, 0.3, 0.2, 0.1, 0.1, 0.4, 0.2, 0.3]
         );
+        // No empirical update, so no second table.
+        assert!(lib_off.fragments_predicted.is_none());
 
         // 2. Replace: target gets [0.2, 0.2, 0.6, 1e-5], decoy gets sorted [0.6, 0.2, 0.2, 1e-5]
         // mapped onto decoy rank order [3, 0, 2, 1] -> [1e-5, 0.6, 0.2, 0.2].
@@ -2564,12 +2586,19 @@ mod tests {
             q: 0.01,
             empirical_spectra: EmpiricalSpectra::Replace,
             empirical_spectra_prior: 1.0,
+            predicted_fragments: false,
         })
         .unwrap();
         let rep_int = TableFile::open(&lib_rep.fragments)
             .unwrap()
             .f32("predicted_intensity")
             .unwrap();
+        // Not asked for (`quant.pattern_source = extracted`): nothing more is written.
+        assert!(lib_rep.fragments_predicted.is_none());
+        assert!(
+            !std::path::Path::new(&format!("{dir}/replace/lib_fragments_predicted.parquet"))
+                .exists()
+        );
         let want_t = [0.2f32, 0.2, 0.6, MIN_EMPIRICAL_INTENSITY as f32];
         let want_d = [MIN_EMPIRICAL_INTENSITY as f32, 0.6, 0.2, 0.2];
         for k in 0..4 {
@@ -2598,8 +2627,22 @@ mod tests {
             q: 0.01,
             empirical_spectra: EmpiricalSpectra::Shrink,
             empirical_spectra_prior: 2.0,
+            predicted_fragments: true,
         })
         .unwrap();
+        // Asked for with an empirical update: the same rows with the library's intensities.
+        let pred = TableFile::open(lib_shr.fragments_predicted.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            pred.f32("predicted_intensity").unwrap(),
+            vec![0.4, 0.3, 0.2, 0.1, 0.1, 0.4, 0.2, 0.3]
+        );
+        assert_eq!(
+            pred.u32("candidate_id").unwrap(),
+            TableFile::open(&lib_shr.fragments)
+                .unwrap()
+                .u32("candidate_id")
+                .unwrap()
+        );
         let shr_int = TableFile::open(&lib_shr.fragments)
             .unwrap()
             .f32("predicted_intensity")

@@ -274,6 +274,23 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Added
+
+- **Pattern source for quantification (`quant.pattern_source`, opt-in).** After a second
+  pass with `mbr.second_pass_empirical_spectra = shrink` or `replace`, the fragment
+  intensities quantification reads as the library pattern (the pattern fit, the `predicted`
+  ranking, the fragments of the profile-centred window) are the empirical ones, so
+  interference that is present in most runs enters the pattern. `predicted` reads the
+  library's intensities from before that update and `blend` the geometric mean of the two;
+  `extracted` (the default) is the previous behaviour. With the key set, the second pass
+  also writes `second_pass/library/lib_fragments_predicted.parquet` (the rows of
+  `lib_fragments.parquet` with the library's `predicted_intensity`; manifest artifact
+  `empirical_library_fragments_predicted`) and `run-experiment` passes it to every quant
+  pass. `mumdia quant` takes it as `--pattern-fragments`. The second pass searches on the
+  empirical library either way, so identifications do not change. Unset, every artifact,
+  report, manifest entry and the configuration hash are unchanged. Benchmark-gated (docs/12,
+  "Pattern source").
+
 ## [0.20.0] - 2026-12-16
 
 Search sensitivity improves across Orbitrap, Astral, and diaPASEF runs through five

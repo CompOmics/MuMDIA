@@ -13,7 +13,8 @@ use anyhow::{anyhow, Context as _, Result};
 use arrow::array::{Array, Float32Array, StringArray, UInt32Array};
 use arrow::record_batch::RecordBatch;
 use mumdia_core::config::{
-    BaselineSource, FragmentSelection, QuantConfig, QuantQColumn, RollupMethod, WindowCentre,
+    BaselineSource, FragmentSelection, PatternSource, QuantConfig, QuantQColumn, RollupMethod,
+    WindowCentre,
 };
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
@@ -91,6 +92,12 @@ pub struct QuantParams<'a> {
     /// `peptide_quant` and writes it as v3 ([`artifact::peptide_quant`]); `None` writes v2,
     /// byte for byte.
     pub first_pass_ids: Option<&'a BTreeSet<u32>>,
+    /// `quant.pattern_source` = `predicted` or `blend`: a library fragments table whose
+    /// `predicted_intensity` replaces, or is blended with, each chromatogram row's
+    /// (`apply_pattern_source`). `run-experiment` passes the second pass's
+    /// `lib_fragments_predicted.parquet`; `mumdia quant` takes `--pattern-fragments`. Refused
+    /// under `extracted`; without it the key reads the chromatogram table's own intensity.
+    pub pattern_fragments: Option<&'a str>,
     /// `quant.q1_fragments`: the run's psms_extracted and spectra_ms2, which the collapse to
     /// cycle traces and the fragment decisions are read from ([`q1quant`]). Needed with the
     /// key on, read only then.
@@ -2468,6 +2475,80 @@ fn q1_cycle_window(
     })
 }
 
+/// `quant.pattern_source`: every stored row's library intensity replaced by (`predicted`)
+/// or blended with (`blend`: the geometric mean) the `predicted_intensity` that `path`, a
+/// library fragments table, holds for the row's `candidate_id` and fragment name (`name`,
+/// or `frag_name` in a table without it). A row the table has no finite value for keeps its
+/// own, and so does a blended row where either value is not above 0. Applied to the store
+/// before anything reads it, so the window profile, the ranking and the pattern all see the
+/// value the chromatogram table would have carried. Returns the rows that found a value.
+fn apply_pattern_source(
+    store: &mut ChromStore,
+    path: &str,
+    source: PatternSource,
+) -> Result<usize> {
+    let t = TableFile::open(path)?;
+    let name_col = if t.has_column("name") {
+        "name"
+    } else {
+        "frag_name"
+    };
+    let stored = CidSet::from_ids(&store.cid);
+    let mut lib: HashMap<(u32, u32), f32> = HashMap::new();
+    let cols = ["candidate_id", name_col, "predicted_intensity"];
+    for b in t.batches(Some(&cols), 1 << 16)? {
+        let b = b?;
+        let col = |n: &str| {
+            b.column_by_name(n)
+                .ok_or_else(|| anyhow!("{path} has no column '{n}'"))
+        };
+        let cid = col("candidate_id")?
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| anyhow!("{path}: column 'candidate_id' is not u32"))?;
+        let name = col(name_col)?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| anyhow!("{path}: column '{name_col}' is not utf8"))?;
+        // f32 or f64 in a library; extract stores the f32.
+        let pint = arrow::compute::cast(
+            col("predicted_intensity")?,
+            &arrow::datatypes::DataType::Float32,
+        )
+        .with_context(|| format!("{path}: column 'predicted_intensity'"))?;
+        let pint = pint
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .ok_or_else(|| anyhow!("{path}: column 'predicted_intensity' is not a float"))?;
+        for k in 0..b.num_rows() {
+            let c = cid.value(k);
+            if !stored.contains(c) || !name.is_valid(k) || !pint.is_valid(k) {
+                continue;
+            }
+            let v = pint.value(k);
+            if let (true, Some(&n)) = (v.is_finite(), store.names.ids.get(name.value(k))) {
+                lib.insert((c, n), v);
+            }
+        }
+    }
+    let mut matched = 0usize;
+    for row in 0..store.nrows() {
+        let Some(&v) = lib.get(&(store.cid[row], store.name_id[row])) else {
+            continue;
+        };
+        matched += 1;
+        let own = store.pred[row];
+        store.pred[row] = match source {
+            PatternSource::Blend if own > 0.0 && v > 0.0 => {
+                (f64::from(own) * f64::from(v)).sqrt() as f32
+            }
+            PatternSource::Blend => own,
+            _ => v,
+        };
+    }
+    Ok(matched)
+}
+
 /// The quant outputs as written and reported: row count and report content hash of each.
 #[derive(Clone, Debug)]
 pub struct QuantWritten {
@@ -2498,6 +2579,22 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
     if let Some(q1) = &p.q1 {
         inputs.extend(q1.psms_extracted.map(|x| ("--psms-extracted", x)));
         inputs.push(("--spectra-ms2", q1.spectra_ms2));
+    }
+    inputs.extend(p.pattern_fragments.map(|x| ("--pattern-fragments", x)));
+    if p.pattern_fragments.is_some() && p.cfg.pattern_source.is_extracted() {
+        anyhow::bail!(
+            "quant: --pattern-fragments was given, but quant.pattern_source = extracted (the \
+             default) reads the chromatogram table's own intensities; set \
+             quant.pattern_source = predicted or blend"
+        );
+    }
+    if p.pattern_fragments.is_none() && !p.cfg.pattern_source.is_extracted() {
+        warn!(
+            pattern_source = ?p.cfg.pattern_source,
+            "quant: quant.pattern_source needs a library fragments table (--pattern-fragments; \
+             run-experiment passes the second pass's lib_fragments_predicted.parquet) and none \
+             was given, so the chromatogram table's own intensities are read (extracted)"
+        );
     }
     for out in [
         p.out_peptide,
@@ -2777,7 +2874,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
     }
     // Flat, grouped-by-candidate store (see [`ChromStore`]), read row group by row group
     // in parallel, table by table (see [`load_chrom_tables`]).
-    let (store, table_end) = load_chrom_tables(
+    let (mut store, table_end) = load_chrom_tables(
         p.chromatograms,
         has_pred,
         keep_all,
@@ -2785,6 +2882,21 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         rayon::current_num_threads(),
     )?;
     drop(wanted);
+    // `quant.pattern_source`: before the index copies the library intensities.
+    let pattern_rows = match p.pattern_fragments {
+        Some(path) => {
+            let matched = apply_pattern_source(&mut store, path, p.cfg.pattern_source)?;
+            info!(
+                pattern_source = ?p.cfg.pattern_source,
+                pattern_fragments = path,
+                rows = store.nrows(),
+                matched,
+                "quant: library intensities taken from the pattern fragments table"
+            );
+            Some((matched, store.nrows()))
+        }
+        None => None,
+    };
     // Group the fragment chromatogram rows by candidate, ascending by candidate id and in
     // table order within a candidate: the order the `BTreeMap<u32, Vec<usize>>` this
     // replaces iterated in, so every per-candidate reduction below runs over the same rows
@@ -3866,6 +3978,19 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         // only when there were any, so every other report keeps its bytes.
         if !p.cfg.resolved.is_empty() {
             params.insert("recipe_resolved".to_string(), json!(p.cfg.resolved));
+        }
+        // `quant.pattern_source`, only when a table was read, so every other report keeps
+        // its bytes.
+        if let (Some((matched, rows)), Some(path)) = (pattern_rows, p.pattern_fragments) {
+            params.insert(
+                "pattern_source".to_string(),
+                json!({
+                    "source": p.cfg.pattern_source,
+                    "pattern_fragments": path,
+                    "rows": rows,
+                    "rows_matched": matched,
+                }),
+            );
         }
         // `quant.q1_cycle_halfwidth`, only then, so every other report keeps its bytes.
         if let Some(w) = &cycle_win {

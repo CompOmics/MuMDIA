@@ -902,6 +902,7 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            pattern_fragments: None,
             q1: cfg.reads_q1_sweep().then_some(Q1QuantInputs {
                 psms_extracted: Some(&fx.psms),
                 spectra_ms2: &fx.spectra,
@@ -979,6 +980,7 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            pattern_fragments: None,
             q1: None,
         })
         .unwrap_err();
@@ -1055,6 +1057,7 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            pattern_fragments: None,
             q1: Some(Q1QuantInputs {
                 psms_extracted: None,
                 spectra_ms2: &plain,
@@ -1080,6 +1083,7 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            pattern_fragments: None,
             q1: None,
         })
         .unwrap_err();
