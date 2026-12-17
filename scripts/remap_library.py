@@ -79,8 +79,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from _lib_io import (NTERM, annotate_precursors, embed_annotations, fasta_annotations,
-                     il_key, narrow_table, retire_side_table, strip_decoy, stripped,
-                     uniprot_fields, write_engine_parquet)
+                     il_key, narrow_table, read_parquet_df, retire_side_table, strip_decoy,
+                     stripped, uniprot_fields, write_engine_parquet)
 
 UNASSIGNED = "UNASSIGNED"
 
@@ -414,13 +414,13 @@ def _renumber(prec_in, keep):
 def rewrite_fragments(in_frag, out_frag, lut):
     """Stream the fragment table, keeping the rows of kept candidates with renumbered ids.
     Returns the number of rows written."""
-    pf = pq.ParquetFile(in_frag)
+    pf = pq.ParquetFile(in_frag, pre_buffer=False)
     schema = narrow_table(pf.schema_arrow.empty_table()).schema
     written = 0
     writer = pq.ParquetWriter(str(out_frag), schema, compression="snappy")
     try:
         for rg in range(pf.num_row_groups):
-            t = pf.read_row_group(rg)
+            t = pf.read_row_group(rg, use_threads=False)
             cid = t.column("candidate_id").to_numpy().astype(np.int64)
             new = lut[cid]
             sel = new >= 0
@@ -443,7 +443,7 @@ def remap_files(in_prec, in_frag, out_prec, out_frag, fasta, unmapped="drop",
                 summary_path=None, log=print):
     """Remap the library at (in_prec, in_frag) to `fasta` and write it at (out_prec,
     out_frag). Returns the summary dict."""
-    prec = pd.read_parquet(in_prec)
+    prec = read_parquet_df(in_prec)
     for c in ("candidate_id", "peptidoform", "label", "protein"):
         if c not in prec.columns:
             raise SystemExit(f"{in_prec}: not a MuMDIA precursor table (no {c!r} column)")
