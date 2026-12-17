@@ -147,6 +147,26 @@ def write_engine_table(table, path) -> None:
     pq.write_table(narrow_table(table), str(path), compression="snappy")
 
 
+def read_parquet_table(path, columns=None) -> pa.Table:
+    """Read a parquet file synchronously without waking Arrow's C++ thread pools.
+
+    Conda-forge libarrow 26's global CPU/IO thread pools intermittently abort at process
+    exit (`terminate called without an active exception`, SIGABRT) when a short-lived
+    helper finishes right after parallel parquet reads. Reading through `ParquetFile`
+    with `pre_buffer=False` and `use_threads=False` avoids spawning those pools.
+    """
+    pf = pq.ParquetFile(str(path), pre_buffer=False)
+    try:
+        return pf.read(columns=columns, use_threads=False)
+    finally:
+        pf.close()
+
+
+def read_parquet_df(path, columns=None):
+    """Read a parquet file into a pandas DataFrame without waking Arrow's C++ thread pools."""
+    return read_parquet_table(path, columns=columns).to_pandas(use_threads=False)
+
+
 def sort_fragments_by_candidate(path, buckets: int = 64, tmp_dir=None) -> int:
     """Rewrite the fragment table at `path` ordered by `candidate_id`, in place, streaming.
 
@@ -170,7 +190,7 @@ def sort_fragments_by_candidate(path, buckets: int = 64, tmp_dir=None) -> int:
     import numpy as np
     import pyarrow.compute as pc
 
-    pf = pq.ParquetFile(str(path))
+    pf = pq.ParquetFile(str(path), pre_buffer=False)
     n_rows = pf.metadata.num_rows
     if n_rows == 0:
         pf.close()
@@ -186,7 +206,7 @@ def sort_fragments_by_candidate(path, buckets: int = 64, tmp_dir=None) -> int:
         hi = max(hi, int(st.max))
     if not have_stats:
         for i in range(pf.num_row_groups):
-            hi = max(hi, int(pc.max(pf.read_row_group(i, columns=["candidate_id"]).column(0)).as_py()))
+            hi = max(hi, int(pc.max(pf.read_row_group(i, columns=["candidate_id"], use_threads=False).column(0)).as_py()))
     buckets = max(1, min(int(buckets), hi + 1))
     width = (hi + buckets) // buckets  # ids per bucket, so that bucket = id // width
     work = tempfile.mkdtemp(prefix="sort_fragments_", dir=tmp_dir or os.path.dirname(os.path.abspath(str(path))) or None)
@@ -194,7 +214,7 @@ def sort_fragments_by_candidate(path, buckets: int = 64, tmp_dir=None) -> int:
         writers = [None] * buckets
         schema = None
         for i in range(pf.num_row_groups):
-            t = pf.read_row_group(i)
+            t = pf.read_row_group(i, use_threads=False)
             if schema is None:
                 schema = t.schema
             b = pc.divide(t.column("candidate_id").cast(pa.int64()), width).to_numpy()
@@ -217,7 +237,7 @@ def sort_fragments_by_candidate(path, buckets: int = 64, tmp_dir=None) -> int:
                 bp = os.path.join(work, f"bucket_{k:04d}.parquet")
                 if not os.path.exists(bp):
                     continue
-                t = pq.read_table(bp)
+                t = read_parquet_table(bp)
                 idx = pc.sort_indices(t, sort_keys=[("candidate_id", "ascending")])  # stable
                 t = t.take(idx)
                 writer.write_table(t)
@@ -381,7 +401,7 @@ def read_protein_annotations(path) -> dict:
 
     if not os.path.isfile(str(path)):
         return {}
-    t = pq.read_table(str(path)).to_pydict()
+    t = read_parquet_table(path).to_pydict()
     out = {}
     for i, k in enumerate(t.get("protein", [])):
         out[k] = {c: (t[c][i] if c in t and t[c][i] is not None else "")

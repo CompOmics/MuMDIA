@@ -84,6 +84,8 @@ from _lib_io import (  # noqa: E402
     il_key,
     mz_bins,
     narrow_table,
+    read_parquet_df,
+    read_parquet_table,
     retire_side_table,
     sort_fragments_by_candidate,
     strip_decoy,
@@ -274,11 +276,13 @@ def load_emp_report_keys(
                 min_q[k] = float(q)
 
     if _is_parquet_file(report_path):
-        pf = pq.ParquetFile(report_path)
+        pf = pq.ParquetFile(report_path, pre_buffer=False)
         try:
             seq_c, chg_c, qv_c = resolve_cols(set(pf.schema_arrow.names))
             for rg in range(pf.num_row_groups):
-                df = pf.read_row_group(rg, columns=[seq_c, chg_c, qv_c]).to_pandas()
+                df = pf.read_row_group(
+                    rg, columns=[seq_c, chg_c, qv_c], use_threads=False
+                ).to_pandas(use_threads=False)
                 ingest_df(df, seq_c, chg_c, qv_c)
         finally:
             pf.close()
@@ -313,7 +317,7 @@ def mod_composition(peptidoform: str) -> tuple[int, ...]:
 
 def load_precursor_table(path: str, what: str) -> pd.DataFrame:
     """Load a MuMDIA precursor parquet table with embedded protein annotations."""
-    df = pd.read_parquet(path)
+    df = read_parquet_df(path)
     missing = [c for c in _REQ_PREC if c not in df.columns]
     if missing:
         raise SystemExit(f"{what} library {path}: missing precursor column(s) {missing}")
@@ -438,21 +442,21 @@ def clean_empirical_fragments(
     want[allowed_cids.astype(np.int64)] = True
 
     parts = []
-    pf = pq.ParquetFile(emp_frag_path)
+    pf = pq.ParquetFile(emp_frag_path, pre_buffer=False)
     try:
         cols = list(pf.schema_arrow.names)
         missing = [c for c in _REQ_FRAG if c not in cols]
         if missing:
             raise SystemExit(f"empirical fragments {emp_frag_path}: missing column(s) {missing}")
         for rg in range(pf.num_row_groups):
-            t = pf.read_row_group(rg, columns=list(_REQ_FRAG))
+            t = pf.read_row_group(rg, columns=list(_REQ_FRAG), use_threads=False)
             cid = t.column("candidate_id").to_numpy().astype(np.int64)
             inside = cid <= max_cid
             sel = np.zeros(cid.size, dtype=bool)
             sel[inside] = want[cid[inside]]
             if not sel.any():
                 continue
-            df = t.filter(pa.array(sel)).to_pandas()
+            df = t.filter(pa.array(sel)).to_pandas(use_threads=False)
             ion = df["ion_type"].astype(str).str.lower()
             fc = df["frag_charge"].to_numpy().astype(np.int64)
             inten = df["predicted_intensity"].to_numpy().astype(np.float64)
@@ -528,20 +532,20 @@ def collect_pred_fragments_for(pred_frag_path: str, cids: set[int]) -> dict[int,
     want[np.fromiter(cids, dtype=np.int64)] = True
 
     parts = []
-    pf = pq.ParquetFile(pred_frag_path)
+    pf = pq.ParquetFile(pred_frag_path, pre_buffer=False)
     try:
         cols = list(pf.schema_arrow.names)
         missing = [c for c in _REQ_FRAG if c not in cols]
         if missing:
             raise SystemExit(f"predicted fragments {pred_frag_path}: missing column(s) {missing}")
         for rg in range(pf.num_row_groups):
-            t = pf.read_row_group(rg, columns=list(_REQ_FRAG))
+            t = pf.read_row_group(rg, columns=list(_REQ_FRAG), use_threads=False)
             cid = t.column("candidate_id").to_numpy().astype(np.int64)
             inside = cid <= max_cid
             sel = np.zeros(cid.size, dtype=bool)
             sel[inside] = want[cid[inside]]
             if sel.any():
-                parts.append(t.filter(pa.array(sel)).to_pandas())
+                parts.append(t.filter(pa.array(sel)).to_pandas(use_threads=False))
     finally:
         pf.close()
 
@@ -658,10 +662,10 @@ def _reverse_or_scramble_sequence(
 
 def _read_worker_intensities(out_pq: str) -> dict[int, pd.DataFrame]:
     """Read `(id, ion_type, ordinal, frag_charge, intensity)` output of peptdeep/ms2pip workers."""
-    t = pq.read_table(out_pq)
+    t = read_parquet_table(out_pq)
     if t.num_rows == 0:
         return {}
-    df = t.to_pandas()
+    df = t.to_pandas(use_threads=False)
     df = df.sort_values("id", kind="mergesort").reset_index(drop=True)
     ids = df["id"].to_numpy(dtype=np.int64)
     bounds = np.flatnonzero(np.r_[True, ids[1:] != ids[:-1], True])
@@ -766,7 +770,7 @@ def predict_extra_decoys(
         if keep:
             imp += ["--keep-unimod", keep]
         _run_cmd(imp, log=log)
-        imp_prec = pd.read_parquet(pp, columns=["candidate_id", "peptidoform", "charge"])
+        imp_prec = read_parquet_df(pp, columns=["candidate_id", "peptidoform", "charge"])
         imp_map = {
             (str(pf), int(z)): int(cid)
             for cid, pf, z in zip(imp_prec["candidate_id"], imp_prec["peptidoform"], imp_prec["charge"])
@@ -1368,12 +1372,12 @@ def run_merge(args: argparse.Namespace, log=print) -> dict:
 
     # 9. Compute exact 0.01 Da fragment cardinality over all merged targets.
     card_bins = np.zeros(MZ_BIN_MAX, dtype=np.int32)
-    pf = pq.ParquetFile(args.predicted_fragments)
+    pf = pq.ParquetFile(args.predicted_fragments, pre_buffer=False)
     try:
         carry_cid = None
         carry_bins: set[int] = set()
         for rg in range(pf.num_row_groups):
-            t = pf.read_row_group(rg, columns=["candidate_id", "mz"])
+            t = pf.read_row_group(rg, columns=["candidate_id", "mz"], use_threads=False)
             cid = t.column("candidate_id").to_numpy().astype(np.int64)
             inside = cid <= max_src
             sel = np.zeros(cid.size, dtype=bool)
@@ -1407,11 +1411,11 @@ def run_merge(args: argparse.Namespace, log=print) -> dict:
     # 10. Stream out_fragments cleanly, recomputing n_fragments.
     frag_counts = np.zeros(len(merged), dtype=np.int64)
     writer = pq.ParquetWriter(str(args.out_fragments), FRAGMENT_SCHEMA, compression="snappy")
-    pf = pq.ParquetFile(args.predicted_fragments)
+    pf = pq.ParquetFile(args.predicted_fragments, pre_buffer=False)
     try:
         # Stream predicted-only targets & decoys directly from predicted fragments.
         for rg in range(pf.num_row_groups):
-            t = pf.read_row_group(rg, columns=list(_REQ_FRAG))
+            t = pf.read_row_group(rg, columns=list(_REQ_FRAG), use_threads=False)
             cid = t.column("candidate_id").to_numpy().astype(np.int64)
             inside = cid <= max_src
             new_cid = np.full(cid.size, -1, dtype=np.int64)
@@ -1529,7 +1533,7 @@ def run_merge(args: argparse.Namespace, log=print) -> dict:
             rule=rule,
             log=log,
         )
-        out_prec = pd.read_parquet(args.out_precursors)
+        out_prec = read_parquet_df(args.out_precursors, columns=["label", "library_tier"])
         total_frags = int(remap_summary["fragments_out"])
 
     is_target = out_prec["label"] == "target"

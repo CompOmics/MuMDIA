@@ -95,8 +95,8 @@ import pyarrow.parquet as pq
 from _lib_io import (FRAGMENT_SCHEMA, MZ_BIN_MAX, annotate_precursors,
                     annotation_table_from_precursors, annotations_path, complete_from_fasta,
                     fasta_annotations, fasta_index, join_unique, mz_bins, narrow_table,
-                    sort_fragments_by_candidate, uniprot_fields, write_engine_parquet,
-                    write_protein_annotations)
+                    read_parquet_df, sort_fragments_by_candidate, uniprot_fields,
+                    write_engine_parquet, write_protein_annotations)
 from _unimod import NAME_BY_UNIMOD
 
 
@@ -400,7 +400,7 @@ def main():
     if fasta is not None and not os.path.isfile(fasta):
         raise SystemExit(f"--fasta {fasta}: no such file")
 
-    pf = pq.ParquetFile(inp)
+    pf = pq.ParquetFile(inp, pre_buffer=False)
     present = set(pf.schema_arrow.names)
     missing = [c for c in _META_COLS + _FRAG_COLS if c not in present]
     if missing:
@@ -430,7 +430,9 @@ def main():
     # whole-table `nunique` would count it.
     carry_key, carry_bins = None, set()
     for rg in range(pf.num_row_groups):
-        df = pf.read_row_group(rg, columns=read_cols_1).to_pandas()
+        df = pf.read_row_group(rg, columns=read_cols_1, use_threads=False).to_pandas(
+            use_threads=False
+        )
         df, (dp, dfr) = _filter_rows(df, charge_by_basic, n_term)
         dropped_prec += dp
         dropped_frag += dfr
@@ -605,7 +607,9 @@ def main():
     writer = pq.ParquetWriter(str(outf), FRAGMENT_SCHEMA, compression="snappy")
     try:
         for rg in range(pf.num_row_groups):
-            df = pf.read_row_group(rg, columns=read_cols).to_pandas()
+            df = pf.read_row_group(rg, columns=read_cols, use_threads=False).to_pandas(
+                use_threads=False
+            )
             df, _ = _filter_rows(df, charge_by_basic)
             if not len(df):
                 continue
@@ -633,6 +637,7 @@ def main():
             n_written += table.num_rows
     finally:
         writer.close()
+        pf.close()
     # The engine reads one candidate-id range of this table by row-group statistics, which
     # needs the rows in candidate order; the input order above is DIA-NN's.
     sort_fragments_by_candidate(outf)
@@ -645,11 +650,11 @@ def main():
         from remap_library import remap_files
         summary = remap_files(outp, outf, outp, outf, remap_fasta, unmapped=remap_unmapped,
                               rule=remap_rule)
-        prec = pd.read_parquet(outp, columns=["protein"])
+        prec = read_parquet_df(outp, columns=["protein"])
         n_written = summary["fragments_out"]
         if out_annotations is not None:
             n_ann = write_protein_annotations(
-                annotation_table_from_precursors(pd.read_parquet(outp)), out_annotations)
+                annotation_table_from_precursors(read_parquet_df(outp)), out_annotations)
             print(f"protein annotations: the side table at {out_annotations} rewritten for the "
                   f"remapped proteins ({n_ann} entr(ies))")
 
