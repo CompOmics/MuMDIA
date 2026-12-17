@@ -274,7 +274,63 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-16
+
+Search sensitivity improves across Orbitrap, Astral, and diaPASEF runs through five
+changes that are now on by default: ion-mobility prefilter columns and second-pass
+calibration/gating defaults, calibrated MS1 precursor mass-error features with dynamic
+fragment mass-tolerance scaling, empirical-Bayes shrinkage for second-pass fragment
+intensities, multi-peak gate rescue during extraction, and label-blind local MS2 crowding
+features during rescoring. Because the default rescoring feature set and pass-2 search
+defaults change, identifications, q-values, and `classifier_feature_schema_id` differ from
+0.19.0. Reporting gains a long-format precursor export (`--long-tsv` / `--long-parquet`,
+with optional `--include-fragments`), optional `quant_fragments` moves to schema v2 with
+fragment apex intensities (and the desktop viewer pin moves with it), and two standalone
+protein-grouping implementations (`mumdia-prozor` and `mumdia::pout2prot`) are added
+without changing the engine's current reports.
+
 ### Added
+
+- **Ion-mobility prefilter columns and second-pass calibration/gating defaults (#450).**
+  Appends eight unsigned/availability 1/K0 columns (`im_error_abs`, `im_frag_mad`,
+  `ms1_im_error_abs`, `ms1_frag_im_diff`, `has_ms1_im`, `im_elution_error_abs`,
+  `im_elution_sd`, `im_elution_frag_sd`) to `rescore::prefilter_columns` when
+  `features.im_features` is active (unchanged on runs without 1/K0). Adds
+  `mbr.second_pass_gate_min_score` (default `0.0`, disabling `extract.gate_min_score` in
+  Pass 2), `mbr.second_pass_reuse_mass_cal` (default `true`, reusing Pass 1 mass
+  calibration in Pass 2), and opt-in `mbr.second_pass_presence_min_fragments` (default
+  `None`).
+
+- **Calibrated MS1 precursor mass-error features and dynamic fragment mass-tolerance
+  scaling (#451).** Adds `extract.emit_ms1_mass_error` and `features.ms1_mass_error`
+  (both default `true`), recording calibrated monoisotopic MS1 error (`ms1_mono_ppm`) at
+  apex and exposing `precursor_mass_error_ppm_abs`, `precursor_mass_error_ppm_signed`, and
+  `ms1_mass_evidence_gauss` under `features.set = extended` (falling back with a warning
+  on older extracted tables lacking `ms1_mono_ppm`). Adds `features.dynamic_mass_tol`
+  (default `true`), scaling mass-accuracy width and evidence features using the learned
+  `effective_frag_tol_ppm` from `psms_extracted.parquet.report.json`.
+
+- **Empirical-Bayes fragment-intensity updating for Pass 2 libraries (#452).** Adds
+  `mbr.second_pass_empirical_spectra` (`off | shrink | replace`, default `shrink`) and
+  `mbr.second_pass_empirical_spectra_prior` (default `1.0`), updating second-pass target
+  `predicted_intensity` from first-pass apex chromatograms with empirical-Bayes shrinkage
+  and assigning rank-matched empirical intensities to paired decoys.
+
+- **Multi-peak extraction gate rescue and mass-aware `ms1_rescue` (#453).** Adds
+  `extract.gate_min_score_peaks` (default `3`, range `1..=64`), evaluating up to `K`
+  distinct-fragment count peaks when `gate_min_score` rejects the primary apex (`1`
+  disables rescue). Updates opt-in `extract.ms1_rescue` (default `false`) to use a
+  mass-dependent averagine `+1 / mono` ratio band.
+
+- **Contextual rescoring features — local MS2 crowding on by default, sibling families
+  opt-in (#457).** Adds four pre-prefilter contextual feature families computed on the
+  full competed pool: `rescore.context_local_crowding` (default `true`; 12 label-blind,
+  identity-blind per-run MS2 scan crowding, candidate-vs-scan SNR, `±5 s` density, and
+  `30 s` window/RT-bin z-score/midrank features, improving identifications across 9/9
+  benchmarked suites with zero adversarial entrapment inflation), plus three opt-in
+  families defaulted to `false` with documented adversarial-FDR and blank-run caveats
+  (`rescore.context_cross_charge`, `rescore.context_cross_mod`, and
+  `rescore.context_cross_run`).
 
 - **The standalone `mumdia-prozor` Rust crate infers protein groups from peptide–protein pairs (#456).**
   The search engine and its reports are unchanged.
@@ -315,7 +371,7 @@ than a number. Both are recorded in every run's `manifest.json`.
 ### Changed
 
 - **`quant_fragments` is v2: each fragment also carries its intensity at the precursor
-  apex.** The optional account of the fragments behind every quantity
+  apex (#458).** The optional account of the fragments behind every quantity
   (`quant.fragment_detail`, or `quant --out-quant-fragments`) gains one nullable column,
   `apex_intensity`, the fragment's raw trace value at the sample nearest the candidate's
   reported `integration_apex_rt`. It is the fragment's height where the precursor was
@@ -325,8 +381,9 @@ than a number. Both are recorded in every run's `manifest.json`.
   its meaning and its order, and the areas still reproduce `quantity` exactly, so a reader
   that selects columns by name needs no change. A reader that refuses an unknown schema
   version does need one: the viewer the desktop application installs is pinned at a commit
-  that accepts v2. Nothing changes for a search that leaves `quant.fragment_detail` off,
-  which is the default, and no other artifact, report or manifest entry changes with it.
+  that accepts v2 (`053392b`, CompOmics/visDIA#18). Nothing changes for a search that
+  leaves `quant.fragment_detail` off, which is the default, and no other artifact, report
+  or manifest entry changes with it.
 
 ## [0.19.0] - 2026-12-14
 
