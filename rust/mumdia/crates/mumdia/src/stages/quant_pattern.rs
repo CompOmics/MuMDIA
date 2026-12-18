@@ -333,7 +333,7 @@ pub type PatternQuantity = (Option<f64>, usize, &'static str);
 
 /// The quantity of one candidate in one run under `pattern_fit` (`profile = false`) or
 /// `pattern_profile` (`profile = true`). `floor` scales the constant term of the noise
-/// variance (1: the fit's own; see [`noise_var`]).
+/// variance (1: the fit's own; below 1 the signal-to-noise rule's weak precursors).
 pub fn pattern_quantity(
     inp: &PatternInput,
     phi: f64,

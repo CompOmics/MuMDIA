@@ -1181,6 +1181,47 @@ drops, and at 1.4 none is non-negative on all three sets:
 Open: seeds, a rule that admits the wide peak only where it agrees with the fragment's
 other runs, and 4D data.
 
+##### The signal-to-noise rule (`quant.trace_tol_min_snr`)
+
+The fills compress the ratio where the precursor is weak, and lower the CV where it is not.
+`quant.trace_tol_min_snr = m` above 0 therefore decides per precursor:
+
+1. the cross-run fit keeps every candidate's window areas of the export pass, and quant
+   fits them to the pattern (the second level of the pattern fit, without the first level's
+   winsorising) in every run the candidate was exported from;
+2. `snr_med`, the median over those runs of `log2(quantity / phi)` (`phi` the experiment's
+   dispersion), places the precursor: below `m` it is weak;
+3. a weak precursor keeps the learned tolerance (no fills), and its pattern fit takes a
+   quarter of the constant term of the noise variance, `(0.5 phi)^2` for `phi^2`, in both
+   levels; the others take `quant.trace_tol_scale` as above and the fit's own variance. A
+   precursor without a quantity in any run counts as strong.
+
+Under the key the export pass reads the learned tolerance, so `phi` and `snr_med` come from
+the traces `extract` wrote. It needs the cross-run step of a `pattern_fit` or
+`pattern_profile` search (refused for any other `fragment_selection`); without that step (a
+single `run`) no precursor is weak and the key changes nothing. With `trace_tol_scale = 1`
+only the floor acts, which is the form for diaPASEF. The report records the threshold and
+the number of weak candidates (`params.trace_tol_snr_rule`). 0, the default, is off and
+absent from the canonical configuration.
+
+Measured as a quant-only sweep with the engine on the four finished known-ratio searches
+(one seed; same metric as above; 1.4 for `trace_tol_scale`, 1 on diaPASEF, where only the
+floor acts):
+
+| set | 0.20.1 | `trace_tol_scale` 1.4 | `min_snr` 3.5 | 4 | 4.5 |
+|---|---|---|---|---|---|
+| ProteoBench Astral | 0.277 | 0.282 | 0.273 | 0.269 | 0.268 |
+| ProteoBench AIF | 0.275 | 0.262 | 0.262 | 0.264 | 0.273 |
+| ProteoBench Astral low input | 0.287 | 0.301 | 0.283 | 0.278 | 0.277 |
+| ProteoBench diaPASEF (floor only) | 0.217 | refused | 0.217 | 0.216 | 0.212 |
+
+At 4 the error falls on all four sets (-2.6%, -4.2%, -3.1%, -0.8%), and the E. coli
+compression falls on both Astral sets (Astral +0.309 -> +0.289) where the wider tolerance
+alone raised it; the CV changes by under 0.6 points. The threshold was chosen in an
+emulation of the fit before this sweep; 4.5 is better on three
+of the four public sets here and worse on AIF. Open: seeds, a second diaPASEF set, protein
+level.
+
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
 
 Two further readings of a ZT Scan run were measured for quantification on the K562 three-run
@@ -1951,6 +1992,9 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
 - `trace_tol_scale` (`1`, off): the fragment tolerance of the traces quant integrates, as a
   multiple of the one `extract` matched with; 3D spectra only, identifications unchanged
   ([Trace tolerance](#trace-tolerance-quanttrace_tol_scale)).
+- `trace_tol_min_snr` (`0`, off): the signal-to-noise rule; weak precursors keep the learned
+  tolerance and take a lower noise floor in the pattern fit
+  ([The signal-to-noise rule](#the-signal-to-noise-rule-quanttrace_tol_min_snr)).
 - `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 
 **`quant-lfq`** takes no config struct; `--method` (maxlfq/directlfq) and `--normalize`

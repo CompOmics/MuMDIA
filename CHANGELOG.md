@@ -290,6 +290,15 @@ than a number. Both are recorded in every run's `manifest.json`.
   keys of the ZT Scan analysis, with grouped runs and with `search_seed.mass_cal_loess`.
   `mumdia quant` takes the spectra as `--spectra-ms2`. 1 (the default) is absent from the
   canonical configuration (docs/12, "Trace tolerance").
+- **The signal-to-noise rule of the pattern fit (`quant.trace_tol_min_snr`, opt-in).** Per
+  precursor, the median over the runs of `log2(quantity / phi)` decides: below the key the
+  precursor keeps the learned tolerance and its pattern fit takes a quarter of the constant
+  term of the noise variance; the others take `quant.trace_tol_scale`. The wider tolerance
+  compressed the ratios of weak precursors. Quant-only sweep on four known-ratio searches (one
+  seed), species-weighted ratio error at 4 with `trace_tol_scale` 1.4: ProteoBench Astral
+  0.277 -> 0.269, AIF 0.275 -> 0.264, Astral low input 0.287 -> 0.278; diaPASEF with the floor
+  alone 0.217 -> 0.216. Needs the cross-run step of a pattern rule; 0 (the default) is off and
+  absent from the canonical configuration (docs/12, "The signal-to-noise rule").
 
 ## [0.20.1] - 2026-12-18
 

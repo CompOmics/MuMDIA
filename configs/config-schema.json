@@ -4143,6 +4143,19 @@
       "source_struct": "QuantConfig"
     },
     {
+      "path": "quant.trace_tol_min_snr",
+      "name": "trace_tol_min_snr",
+      "section": "quant",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": 0.0,
+      "default_text": "0.0",
+      "help": "The signal-to-noise rule of the pattern fit: above 0, a precursor whose median over the runs of `log2(quantity / phi)` is below this value (a weak precursor) is fitted with the constant term of the noise variance at a quarter (`(0.5 phi)^2` for `phi^2`), and keeps the learned tolerance when `trace_tol_scale` is above 1; the other precursors take the wider tolerance. The quantity is a fit of the first pass's window areas to the pattern, so the rule needs the cross-run step of a `pattern_fit` or `pattern_profile` search; under it the first (export) pass reads the traces at the learned tolerance. A precursor without a quantity in any run counts as strong. The wider tolerance on weak precursors compressed the ratios of known-ratio mixtures (docs/12, \"Trace tolerance\"). 0 (the default) is off and omitted from the canonical configuration; at most 20.",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
       "path": "mbr.strategy",
       "name": "strategy",
       "section": "mbr",
