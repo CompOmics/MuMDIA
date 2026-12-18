@@ -308,7 +308,14 @@ of 0.20.0.
   (`quant.pattern_source = predicted` is the default) (#464).** The empirical fragment intensities
   that the second pass searches on since 0.20.0 also became the pattern of the pattern fit,
   and the fit can only down-weight a fragment that departs from its pattern.
-  Identification tables are byte-identical to 0.20.0. A single `run`, `mbr.strategy = none`
+  Identification tables are byte-identical to 0.20.0. Measured against 0.20.0 on four public
+  known-ratio sets (same host, one seed; species-weighted median absolute log2 ratio error
+  over precursors quantified in at least three runs, the same precursors in both): ProteoBench
+  Astral 0.288 -> 0.277, diaPASEF 0.230 -> 0.217, Orbitrap AIF 0.286 -> 0.275, Astral low
+  input 0.320 -> 0.287. The E. coli log2 ratio bias falls on all four (Astral +0.371 ->
+  +0.309). Costs: the median CV rises by 0.3 to 0.7 points (Astral 15.2% -> 15.7%), and the
+  median error over all precursors, which the human majority sets, does not move on the bulk
+  sets (Astral 0.211 -> 0.212). Seeds are owed. A single `run`, `mbr.strategy = none`
   and `mbr.second_pass_empirical_spectra = off` quantify as before. The configuration hash
   of every search changes, because the canonical configuration now carries the key;
   `quant.pattern_source = extracted` restores the quantities and the hash of 0.20.0.
