@@ -2024,23 +2024,25 @@ fn pattern_source_is_predicted_by_default_and_extracted_is_out_of_the_canonical_
     assert!(Config::from_json(r#"{"quant":{"pattern_source":"empirical"}}"#).is_err());
 }
 
-/// `quant.trace_tol_scale` is 1 (off) by default and absent from the canonical configuration
-/// there, written above 1, bounded to [1, 3], and refused with the keys whose traces it
-/// cannot re-read.
+/// `quant.trace_tol_scale` is `"auto"` by default (stored as 0, read as off until resolved)
+/// and absent from the canonical configuration at `"auto"` and at 1, written above 1, bounded
+/// to [1, 3], and refused with the keys whose traces it cannot re-read.
 #[test]
-fn trace_tol_scale_is_off_and_out_of_the_canonical_json_by_default() {
+fn trace_tol_scale_is_auto_and_out_of_the_canonical_json_by_default() {
     let d = Config::default();
-    assert_eq!(d.quant.trace_tol_scale, 1.0);
+    assert_eq!(d.quant.trace_tol_scale, TRACE_TOL_SCALE_UNRESOLVED);
     assert!(!d.quant.widens_trace_tol());
     let canon = d.canonical_json();
     assert!(!canon.contains("trace_tol_scale"), "{canon}");
-    let one = Config::from_json(r#"{"quant":{"trace_tol_scale":1.0}}"#).unwrap();
-    assert_eq!(one.canonical_json(), canon);
+    for v in ["1.0", r#""auto""#, r#""AUTO""#] {
+        let c = Config::from_json(&format!(r#"{{"quant":{{"trace_tol_scale":{v}}}}}"#)).unwrap();
+        assert_eq!(c.canonical_json(), canon, "{v}");
+    }
     let on = Config::from_json(r#"{"quant":{"trace_tol_scale":1.4}}"#).unwrap();
     assert!(on.validate().is_ok());
     assert!(on.quant.widens_trace_tol());
     assert!(on.canonical_json().contains(r#""trace_tol_scale":1.4"#));
-    for bad in ["0.9", "3.5", "-1.0"] {
+    for bad in ["0.9", "3.5", "-1.0", r#""wide""#] {
         let c = Config::from_json(&format!(r#"{{"quant":{{"trace_tol_scale":{bad}}}}}"#));
         assert!(c.is_err(), "{bad}");
     }
@@ -2058,20 +2060,59 @@ fn trace_tol_scale_is_off_and_out_of_the_canonical_json_by_default() {
     }
 }
 
-/// `quant.trace_tol_min_snr` is 0 (off) by default and absent from the canonical
-/// configuration there, written above 0, bounded to [0, 20], and refused without a pattern rule.
+/// `quant.trace_tol_scale = "auto"` resolves to 1.4 for a 3D experiment under the
+/// signal-to-noise rule and the pattern fit, and to 1 for a single run, spectra with 1/K0,
+/// grouped runs, the scanning-quadrupole analysis, `mass_cal_loess`, the rule off or another
+/// fragment rule; an explicit number is left alone. The refusals then never see the default.
 #[test]
-fn trace_tol_min_snr_is_off_and_out_of_the_canonical_json_by_default() {
+fn trace_tol_scale_auto_resolves_on_the_search() {
+    let resolve = |json: &str, experiment: bool, has_im: bool| {
+        let mut c = Config::from_json(json).unwrap();
+        c.resolve_trace_tol_scale(experiment, has_im);
+        assert!(c.validate().is_ok(), "{json}");
+        c.quant.trace_tol_scale
+    };
+    assert_eq!(resolve("{}", true, false), TRACE_TOL_SCALE_AUTO);
+    assert_eq!(resolve("{}", false, false), 1.0);
+    assert_eq!(resolve("{}", true, true), 1.0);
+    for json in [
+        r#"{"groups":{"window_groups":2}}"#,
+        r#"{"search_seed":{"mass_cal_loess":true}}"#,
+        r#"{"quant":{"q1_cycle_halfwidth":4}}"#,
+        r#"{"quant":{"trace_tol_min_snr":0}}"#,
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+        r#"{"experiment":{"rt_library_scope":"per_run"}}"#,
+    ] {
+        assert_eq!(resolve(json, true, false), 1.0, "{json}");
+    }
+    assert_eq!(
+        resolve(r#"{"quant":{"trace_tol_scale":1.2}}"#, false, false),
+        1.2
+    );
+    assert_eq!(
+        resolve(r#"{"quant":{"trace_tol_scale":1}}"#, true, false),
+        1.0
+    );
+    // Resolved to 1.4 it is written; resolved to 1 the canonical configuration is the default's.
+    let mut on = Config::default();
+    on.resolve_trace_tol_scale(true, false);
+    assert!(on.canonical_json().contains(r#""trace_tol_scale":1.4"#));
+    let mut off = Config::default();
+    off.resolve_trace_tol_scale(false, false);
+    assert_eq!(off.canonical_json(), Config::default().canonical_json());
+}
+
+/// `quant.trace_tol_min_snr` is 4 by default and written, 0 is off and absent from the canonical
+/// configuration, bounded to [0, 20], refused without a pattern rule when set, and turned off
+/// silently when another fragment rule is chosen and the key is not set.
+#[test]
+fn trace_tol_min_snr_is_four_by_default() {
     let d = Config::default();
-    assert!(!d.quant.snr_rule());
-    let canon = d.canonical_json();
-    assert!(!canon.contains("trace_tol_min_snr"), "{canon}");
+    assert!(d.quant.snr_rule());
+    assert_eq!(d.quant.trace_tol_min_snr, 4.0);
+    assert!(d.canonical_json().contains(r#""trace_tol_min_snr":4.0"#));
     let zero = Config::from_json(r#"{"quant":{"trace_tol_min_snr":0.0}}"#).unwrap();
-    assert_eq!(zero.canonical_json(), canon);
-    let on =
-        Config::from_json(r#"{"quant":{"trace_tol_scale":1.4,"trace_tol_min_snr":4.0}}"#).unwrap();
-    assert!(on.quant.snr_rule());
-    assert!(on.canonical_json().contains(r#""trace_tol_min_snr":4.0"#));
+    assert!(!zero.canonical_json().contains("trace_tol_min_snr"));
     for bad in ["-1.0", "21.0"] {
         let c = Config::from_json(&format!(r#"{{"quant":{{"trace_tol_min_snr":{bad}}}}}"#));
         assert!(c.is_err(), "{bad}");
@@ -2081,6 +2122,34 @@ fn trace_tol_min_snr_is_off_and_out_of_the_canonical_json_by_default() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("quant.trace_tol_min_snr"), "{err}");
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert!(!other.quant.snr_rule());
+    assert!(other.quant.resolved.is_empty());
+}
+
+/// `quant.huber_two_sided` is on by default and written, `false` is absent from the canonical
+/// configuration, refused without a pattern rule when set, and turned off silently when another
+/// fragment rule is chosen and the key is not set.
+#[test]
+fn huber_two_sided_is_on_by_default() {
+    let d = Config::default();
+    assert!(d.quant.huber_two_sided);
+    assert!(d.canonical_json().contains(r#""huber_two_sided":true"#));
+    let off = Config::from_json(r#"{"quant":{"huber_two_sided":false}}"#).unwrap();
+    assert!(!off.canonical_json().contains("huber_two_sided"));
+    let err = Config::from_json(
+        r#"{"quant":{"huber_two_sided":true,"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("quant.huber_two_sided"), "{err}");
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert!(!other.quant.huber_two_sided);
 }
 
 /// The profile-centred window, the pattern rules and the stable-set normalisation parse,
