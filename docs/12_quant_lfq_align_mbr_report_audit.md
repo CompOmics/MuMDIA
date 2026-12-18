@@ -1147,13 +1147,39 @@ is ratio compression):
 | | E. coli | +0.318 | +0.357 | +0.401 | +0.441 |
 
 The wider tolerance lowers the replicate CV on every set and raises the ratio compression
-on every set: some of the peaks it admits are not the fragment's, and they weigh most where
-the fragment is weakest, which is the low side of a ratio. Which effect wins depends on the
-set. Where compression is already the larger part of the error (both Astral sets) the error
-rises; on the AIF set it falls by 4.8% at 1.4. The key is therefore opt-in and not a
-candidate default. At 1 the sweep reproduces the tables of the full search byte for byte on
-all three sets. Open: seeds, a rule that admits the wide peak only where it agrees with the
-fragment's other runs, and 4D data.
+on every set. Which effect wins depends on the set. Where compression is already the larger
+part of the error (both Astral sets) the error rises, by 1.8% and 4.6% at 1.4; on the AIF
+set it falls by 4.8%. **The key is worse on two of these three sets, so it is opt-in and not
+a candidate default.** At 1 the sweep reproduces the tables of the full search byte for byte
+on all three sets.
+
+Why the compression rises (per-candidate counts at 1.4, over the whole stored trace). The
+share of zero samples that take a peak does not follow abundance: for E. coli on the Astral
+set 2.2% on the low side of the ratio and 2.6% on the high side, on the low input set 4.7%
+and 5.0%. The peaks are not weak either: 15% to 25% of the fills in a fragment that has a
+trace are larger than that fragment's largest matched sample. The same number of samples
+then adds a larger share where less was matched: 10.7% of the matched intensity on the low
+side of E. coli against 4.6% on the high side (Astral), 12.6% against 6.4% (low input),
+19.5% against 13.5% (AIF). On the two Astral sets 41% to 53% of the fills lie outside the
+fragment's matched span and 8% to 25% are in fragments without a trace, more of them on the
+low side.
+
+Four narrower rules were measured as experiment arms and are not in the engine: only
+fragments that have a trace, only samples next to a matched one, only samples between
+matched ones, and only peaks no larger than the fragment's largest matched sample. They lie
+on one trade-off, each removing compression and CV gain in proportion to the fills it
+drops, and at 1.4 none is non-negative on all three sets:
+
+| rule, 1.4 | Astral | AIF | Astral low input |
+|---|---|---|---|
+| every zero sample (the key) | +1.8% | -4.8% | +4.6% |
+| fragments with a trace | +0.8% | -3.8% | +3.2% |
+| next to a matched sample | -0.1% | -2.5% | +1.3% |
+| between matched samples | -0.2% | -1.7% | +1.1% |
+| between matched samples, no larger than the largest | -0.2% | -1.2% | +0.8% |
+
+Open: seeds, a rule that admits the wide peak only where it agrees with the fragment's
+other runs, and 4D data.
 
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
 

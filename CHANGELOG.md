@@ -309,7 +309,9 @@ of 0.20.0.
   touched. On three known-ratio sets (quant-only sweep, one seed) the replicate CV fell and
   the ratio compression rose on every set, and the species-weighted ratio error at 1.4 moved
   0.277 -> 0.282 (ProteoBench Astral), 0.275 -> 0.262 (AIF) and 0.287 -> 0.301 (Astral low
-  input), so it stays off by default. 3D spectra only: refused on diaPASEF input, with the Q1
+  input): worse on two of the three, so it stays off by default and is not a candidate
+  default. Four narrower fill rules were measured and none was non-negative on all three
+  (docs/12). 3D spectra only: refused on diaPASEF input, with the Q1
   keys of the ZT Scan analysis, with grouped runs and with `search_seed.mass_cal_loess`.
   `mumdia quant` takes the spectra as `--spectra-ms2`. 1 (the default) is absent from the
   canonical configuration (docs/12, "Trace tolerance").

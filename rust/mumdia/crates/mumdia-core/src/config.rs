@@ -3984,7 +3984,9 @@ pub struct QuantConfig {
     /// `--spectra-ms2`), one chromatogram table on the window grid and a scalar mass offset:
     /// refused on spectra with 1/K0, with `search_seed.mass_cal_loess`, with the Q1 keys of
     /// the scanning-quadrupole analysis and for a grouped run's band tables. 1 (the default)
-    /// is off and omitted from the canonical configuration; at most 3.
+    /// is off and omitted from the canonical configuration; at most 3. Not a candidate
+    /// default: on three public known-ratio sets the replicate CV fell and the ratio
+    /// compression rose on every set, and the ratio error rose on two of the three.
     #[serde(skip_serializing_if = "is_one_f64")]
     pub trace_tol_scale: f64,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
