@@ -16,7 +16,7 @@ use mumdia_core::types::{Ms2Scan, Peak};
 use mumdia_io::table::TableFile;
 use rayon::prelude::*;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What the wider tolerance did to one quant's store, for its report and its log line.
 #[derive(Debug, Default, PartialEq)]
@@ -77,7 +77,8 @@ fn locate(rts: &[f64], t: f32) -> Option<u32> {
 /// `scale * tol_ppm`. `frag_mz[r]` is row `r`'s library m/z; `offset_ppm` shifts it onto the
 /// run's mass axis, as extraction did. A row without a trace takes its candidate's axis when
 /// the candidate's traces share one (extract's window grid) and a peak is found on it. The
-/// rows, their order and every sample extraction matched are kept.
+/// rows, their order and every sample extraction matched are kept. The rows of the candidates
+/// in `keep` are left as they are (`quant.trace_tol_min_snr`'s weak candidates).
 fn widen_store(
     store: &ChromStore,
     frag_mz: &[f64],
@@ -85,6 +86,7 @@ fn widen_store(
     tol_ppm: f64,
     offset_ppm: f64,
     scale: f64,
+    keep: &BTreeSet<u32>,
 ) -> Result<(ChromStore, Widened)> {
     let rts: Vec<f64> = scans.iter().map(|s| s.rt_seconds).collect();
     let scan_of: Vec<Option<u32>> = store
@@ -112,7 +114,9 @@ fn widen_store(
     let per: Vec<(Option<Vec<f32>>, u64, u64)> = (0..store.nrows())
         .into_par_iter()
         .map(|r| {
-            let Some(a) = axis_of(r).filter(|_| frag_mz[r].is_finite()) else {
+            let Some(a) =
+                axis_of(r).filter(|_| frag_mz[r].is_finite() && !keep.contains(&store.cid[r]))
+            else {
                 return (None, 0, 0);
             };
             let (lo, hi) = (store.axis_off[a as usize], store.axis_off[a as usize + 1]);
@@ -219,6 +223,31 @@ fn fragment_mz(chromatograms: &str, store: &ChromStore) -> Result<Vec<f64>> {
     Ok(out)
 }
 
+/// `quant.trace_tol_min_snr`: the candidates of `store` whose [`PatternFit::snr_med`] is below
+/// `min_snr`. A candidate's rows are contiguous in the store.
+///
+/// [`PatternFit::snr_med`]: crate::stages::quant_pattern::PatternFit::snr_med
+pub(super) fn weak_candidates(
+    store: &ChromStore,
+    fit: &crate::stages::quant_pattern::PatternFit,
+    min_snr: f64,
+) -> BTreeSet<u32> {
+    let mut weak = BTreeSet::new();
+    let mut r = 0;
+    while r < store.nrows() {
+        let c = store.cid[r];
+        let mut frags: Vec<(&str, f32)> = Vec::new();
+        while r < store.nrows() && store.cid[r] == c {
+            frags.push((store.name(r), store.pred[r]));
+            r += 1;
+        }
+        if fit.snr_med(c, &frags).is_some_and(|s| s < min_snr) {
+            weak.insert(c);
+        }
+    }
+    weak
+}
+
 /// Refuse `quant.trace_tol_scale` above 1 before any stage runs where quant would refuse it
 /// after the search: an input with ion mobility, the scanning-quadrupole analysis (resolved
 /// on for ZT Scan input), or grouped runs.
@@ -258,7 +287,11 @@ pub(crate) fn refuse_inputs<S: AsRef<str>>(cfg: &Config, inputs: &[S]) -> Result
 /// The tolerance and the mass offset are the ones extraction recorded in the chromatogram
 /// table's report, so the wider tolerance is a multiple of what the traces were matched
 /// with, whichever pass wrote them.
-pub(super) fn widen(p: &QuantParams, store: ChromStore) -> Result<(ChromStore, Widened)> {
+pub(super) fn widen(
+    p: &QuantParams,
+    store: ChromStore,
+    keep: &BTreeSet<u32>,
+) -> Result<(ChromStore, Widened)> {
     let scale = p.cfg.trace_tol_scale;
     let key = format!("quant.trace_tol_scale = {scale}");
     if p.cfg.q1_fragments || p.cfg.q1_cycles() > 0 {
@@ -306,7 +339,7 @@ pub(super) fn widen(p: &QuantParams, store: ChromStore) -> Result<(ChromStore, W
     if scans.iter().any(|s| s.im.is_some()) {
         bail!("{key} is not supported on spectra with ion mobility, and {spectra} carries 1/K0");
     }
-    let (out, w) = widen_store(&store, &frag_mz, &scans, tol_ppm, offset_ppm, scale)?;
+    let (out, w) = widen_store(&store, &frag_mz, &scans, tol_ppm, offset_ppm, scale, keep)?;
     tracing::info!(
         scale,
         extraction_tol_ppm = tol_ppm,
@@ -399,7 +432,7 @@ mod tests {
             scan(12.0, &[(at(2.0 + 13.0), 99.0)]),
         ];
         let fmz = [500.0, 600.0, 500.0];
-        let (out, w) = widen_store(&store, &fmz, &scans, 10.0, 2.0, 1.5).unwrap();
+        let (out, w) = widen_store(&store, &fmz, &scans, 10.0, 2.0, 1.5, &BTreeSet::new()).unwrap();
         // y1: the zero at 11 s takes the +13 ppm peak; 5.0 and 6.0 stay.
         assert_eq!(out.inten(0), &[5.0, 8.0, 6.0]);
         // y2: a trace on the candidate's grid, its one peak inside 15 ppm at 11 s.
@@ -425,7 +458,8 @@ mod tests {
             }
         );
         // At the extraction tolerance nothing is found, and the store is rebuilt as it was.
-        let (same, w1) = widen_store(&store, &fmz, &scans, 10.0, 2.0, 1.0).unwrap();
+        let (same, w1) =
+            widen_store(&store, &fmz, &scans, 10.0, 2.0, 1.0, &BTreeSet::new()).unwrap();
         assert_eq!(w1.samples_filled, 0);
         assert_eq!(same.axis_id, store.axis_id);
         assert_eq!(same.int_vals, store.int_vals);
@@ -561,7 +595,7 @@ mod tests {
         store.push(2, "y4", 1.0, &[], &[]).unwrap();
         let scans = [scan(10.0, &[(at(13.0), 9.0)]), scan(11.0, &[])];
         let fmz = [500.0, 500.0, 500.0, 500.0, 700.0];
-        let (out, w) = widen_store(&store, &fmz, &scans, 10.0, 0.0, 1.5).unwrap();
+        let (out, w) = widen_store(&store, &fmz, &scans, 10.0, 0.0, 1.5, &BTreeSet::new()).unwrap();
         assert_eq!(out.axis_id[2], NO_AXIS);
         assert_eq!(out.axis_id[4], NO_AXIS);
         assert_eq!((w.samples_filled, w.rows_given_a_trace), (0, 0));

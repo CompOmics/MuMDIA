@@ -3989,6 +3989,19 @@ pub struct QuantConfig {
     /// compression rose on every set, and the ratio error rose on two of the three.
     #[serde(skip_serializing_if = "is_one_f64")]
     pub trace_tol_scale: f64,
+    /// The signal-to-noise rule of the pattern fit: above 0, a precursor whose median over
+    /// the runs of `log2(quantity / phi)` is below this value (a weak precursor) is fitted
+    /// with the constant term of the noise variance at a quarter (`(0.5 phi)^2` for
+    /// `phi^2`), and keeps the learned tolerance when `trace_tol_scale` is above 1; the
+    /// other precursors take the wider tolerance. The quantity is a fit of the first
+    /// pass's window areas to the pattern, so the rule needs the cross-run step of a
+    /// `pattern_fit` or `pattern_profile` search; under it the first (export) pass reads
+    /// the traces at the learned tolerance. A precursor without a quantity in any run counts
+    /// as strong. The wider tolerance on weak precursors compressed the ratios of
+    /// known-ratio mixtures (docs/12, "Trace tolerance"). 0 (the default) is off and omitted
+    /// from the canonical configuration; at most 20.
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub trace_tol_min_snr: f64,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
     /// configuration: [`Config::from_json`] fills it, and [`Config::resolve_quant_recipe`]
     /// reads it to tell a default that does not fit the rest of the configuration (replaced,
@@ -4285,6 +4298,11 @@ impl QuantConfig {
         self.trace_tol_scale > 1.0
     }
 
+    /// `quant.trace_tol_min_snr` is above 0: the signal-to-noise rule of the pattern fit.
+    pub fn snr_rule(&self) -> bool {
+        self.trace_tol_min_snr > 0.0
+    }
+
     /// Whether quantification needs the cross-run step of `run-experiment`: a first quant
     /// pass over every run, a fit over their fragment tables, and a second pass with it.
     /// The one trigger of that step.
@@ -4451,6 +4469,7 @@ impl Default for QuantConfig {
             q1_cycle_halfwidth: None,
             pattern_source: PatternSource::Predicted,
             trace_tol_scale: 1.0,
+            trace_tol_min_snr: 0.0,
             explicit: QuantExplicit::default(),
             resolved: Vec::new(),
         }
@@ -6667,6 +6686,20 @@ impl Config {
         if !tts.is_finite() || !(1.0..=3.0).contains(&tts) {
             return Err(Invalid(format!(
                 "quant.trace_tol_scale must be finite and in [1, 3] (got {tts}); 1 is off."
+            )));
+        }
+        let snr = self.quant.trace_tol_min_snr;
+        if !snr.is_finite() || !(0.0..=20.0).contains(&snr) {
+            return Err(Invalid(format!(
+                "quant.trace_tol_min_snr must be finite and in [0, 20] (got {snr}); 0 is off."
+            )));
+        }
+        if self.quant.snr_rule() && !self.quant.fragment_selection.uses_pattern_fit() {
+            return Err(Invalid(format!(
+                "quant.trace_tol_min_snr = {snr} acts on the pattern fit, and \
+                 quant.fragment_selection is {:?}; set quant.fragment_selection = pattern_fit or \
+                 quant.trace_tol_min_snr = 0.",
+                self.quant.fragment_selection
             )));
         }
         if self.quant.widens_trace_tol() {
