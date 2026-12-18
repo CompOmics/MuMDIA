@@ -301,6 +301,18 @@ of 0.20.0.
   pass. `mumdia quant` takes it as `--pattern-fragments`. The second pass searches on the
   empirical library either way, so identifications do not change (docs/12, "Pattern
   source").
+- **A wider fragment tolerance for quantification only (`quant.trace_tol_scale`, opt-in).**
+  The learned fragment tolerance is sized on intense calibrant peaks, and a weak fragment
+  misses it in single scans and single runs. Above 1, quant reads the run's spectra once more
+  and gives every trace sample extraction left at zero the nearest peak within that multiple
+  of the tolerance; samples extraction matched are kept, and no identification table is
+  touched. On three known-ratio sets (quant-only sweep, one seed) the replicate CV fell and
+  the ratio compression rose on every set, and the species-weighted ratio error at 1.4 moved
+  0.277 -> 0.282 (ProteoBench Astral), 0.275 -> 0.262 (AIF) and 0.287 -> 0.301 (Astral low
+  input), so it stays off by default. 3D spectra only: refused on diaPASEF input, with the Q1
+  keys of the ZT Scan analysis, with grouped runs and with `search_seed.mass_cal_loess`.
+  `mumdia quant` takes the spectra as `--spectra-ms2`. 1 (the default) is absent from the
+  canonical configuration (docs/12, "Trace tolerance").
 
 ### Changed
 

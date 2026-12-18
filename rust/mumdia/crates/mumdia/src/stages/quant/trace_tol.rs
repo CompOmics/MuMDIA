@@ -432,6 +432,119 @@ mod tests {
         assert_eq!(same.axis_vals, store.axis_vals);
     }
 
+    /// Through [`run`] on files: the tolerance and offset of the chromatogram report, the
+    /// fragment m/z of the table, the peaks of the spectra. y2 was matched at the apex only;
+    /// its peaks 12 ppm off in the two neighbouring scans are read at 1.5 x 10 ppm.
+    #[test]
+    fn quant_reads_the_wider_tolerance_from_the_spectra_and_reports_it() {
+        use crate::stages::q1quant::Q1QuantInputs;
+        use crate::stages::quant::{run, ChromTable};
+        use mumdia_core::config::QuantConfig;
+        use mumdia_io::table::{write_table, Col, Table};
+        let dir = std::env::temp_dir().join(format!("mumdia_trace_tol_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let (scored, chrom, spectra) = (f("scored.parquet"), f("chrom.parquet"), f("ms2.parquet"));
+        write_table(
+            &scored,
+            vec![
+                Col::U32("candidate_id".into(), vec![1]),
+                Col::U32("base_peptide_id".into(), vec![10]),
+                Col::Str("peptidoform".into(), vec!["PEPA".into()]),
+                Col::I32("charge".into(), vec![2]),
+                Col::Str("label".into(), vec!["target".into()]),
+                Col::Str("protein_group".into(), vec!["PG".into()]),
+                Col::F64("peptide_q_value".into(), vec![0.0]),
+                Col::F64("apex_rt".into(), vec![102.0]),
+            ],
+        )
+        .unwrap();
+        let axis: Vec<f32> = vec![100.0, 101.0, 102.0, 103.0, 104.0];
+        write_table(
+            &chrom,
+            vec![
+                Col::U32("candidate_id".into(), vec![1, 1]),
+                Col::Str("frag_name".into(), vec!["y1".into(), "y2".into()]),
+                Col::F64("frag_mz".into(), vec![500.0, 600.0]),
+                Col::F32("predicted_intensity".into(), vec![1.0, 0.5]),
+                Col::ListF32("rt".into(), vec![axis.clone(), axis.clone()]),
+                Col::ListF32(
+                    "intensity".into(),
+                    vec![vec![10., 20., 40., 20., 10.], vec![0., 0., 30., 0., 0.]],
+                ),
+            ],
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{chrom}.report.json"),
+            r#"{"params": {"effective_frag_tol_ppm": 10.0, "frag_ppm_offset": 0.0}}"#,
+        )
+        .unwrap();
+        let off = (600.0 * (1.0 + 12e-6)) as f32;
+        write_table(
+            &spectra,
+            vec![
+                Col::U32("scan_index".into(), (0..5).collect()),
+                Col::F64("rt_seconds".into(), vec![100.0, 101.0, 102.0, 103.0, 104.0]),
+                Col::F64("window_target".into(), vec![450.0; 5]),
+                Col::F64("window_lower".into(), vec![449.0; 5]),
+                Col::F64("window_upper".into(), vec![451.0; 5]),
+                Col::ListF32(
+                    "mz".into(),
+                    vec![vec![], vec![off], vec![600.0], vec![off], vec![]],
+                ),
+                Col::ListF32(
+                    "intensity".into(),
+                    vec![vec![], vec![20.0], vec![30.0], vec![20.0], vec![]],
+                ),
+            ],
+        )
+        .unwrap();
+        let quant = |scale: f64| {
+            let pep = f(&format!("pep_{scale}.parquet"));
+            let cfg = QuantConfig {
+                trace_tol_scale: scale,
+                ..QuantConfig::previous_defaults()
+            };
+            run(QuantParams {
+                psms_scored: &scored,
+                chromatograms: &[ChromTable::whole(&chrom)],
+                out_peptide: Some(&pep),
+                out_protein: Some(&f("prot.parquet")),
+                out_fragment: None,
+                out_peak_bounds: None,
+                out_quant_fragments: None,
+                cfg: &cfg,
+                config_hash: "test",
+                cross_run: None,
+                export_cross_run: false,
+                first_pass_ids: None,
+                pattern_fragments: None,
+                q1: cfg.widens_trace_tol().then_some(Q1QuantInputs {
+                    psms_extracted: None,
+                    spectra_ms2: &spectra,
+                }),
+            })
+            .unwrap();
+            let rep: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(format!("{pep}.report.json")).unwrap(),
+            )
+            .unwrap();
+            let q = Table::read(&pep).unwrap().opt_f64("quantity").unwrap()[0].unwrap();
+            (q, rep["params"]["trace_tol"].clone())
+        };
+        let (q1, r1) = quant(1.0);
+        let (q15, r15) = quant(1.5);
+        // Trapezoids at 1 s spacing: y1 90, y2 30, and y2 70 with its two samples of 20.
+        assert_eq!((q1, q15), (120.0, 160.0));
+        assert!(r1.is_null(), "{r1}");
+        assert_eq!(r15["samples_filled"], 2);
+        assert_eq!(r15["tol_ppm"], 15.0);
+        // 11 ppm is inside neither peak's distance: nothing is read.
+        assert_eq!(quant(1.1).0, 120.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_traceless_row_stays_empty_without_a_peak_or_a_shared_grid() {
         let mut store = ChromStore::new();

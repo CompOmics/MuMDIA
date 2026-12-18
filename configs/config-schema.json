@@ -4130,6 +4130,19 @@
       ]
     },
     {
+      "path": "quant.trace_tol_scale",
+      "name": "trace_tol_scale",
+      "section": "quant",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": 1.0,
+      "default_text": "1.0",
+      "help": "The fragment tolerance of the traces quantification integrates, as a multiple of the tolerance extraction matched them with (the run's learned fragment tolerance). Above 1, quant reads the run's spectra once more and, at every trace sample where extraction matched no peak, takes the peak nearest the fragment within `trace_tol_scale` times that tolerance; a fragment extraction never matched inside the window gets a trace on its candidate's grid when at least one such peak exists. Samples extraction matched are kept, and no identification artifact is read differently or rewritten: the search, the features and every q-value are those of the same configuration at 1 (docs/12, \"Trace tolerance\"). The mass error of a peak grows as its intensity falls, so a tolerance sized on the confident calibrants drops weak fragments from single runs. Needs 3D spectra read whole (`run` and `run-experiment` pass them; `mumdia quant` takes `--spectra-ms2`), one chromatogram table on the window grid and a scalar mass offset: refused on spectra with 1/K0, with `search_seed.mass_cal_loess`, with the Q1 keys of the scanning-quadrupole analysis and for a grouped run's band tables. 1 (the default) is off and omitted from the canonical configuration; at most 3.",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
       "path": "mbr.strategy",
       "name": "strategy",
       "section": "mbr",

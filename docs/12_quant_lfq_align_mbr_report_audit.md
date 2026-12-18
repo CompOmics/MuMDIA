@@ -1093,6 +1093,68 @@ the quantities of 0.20.0, and it is omitted from the canonical configuration, so
 configuration that sets it keeps the hash it had in 0.20.0. The identification tables are
 byte-identical under all three values. Measurement: the pull request that changed the default.
 
+#### Trace tolerance (`quant.trace_tol_scale`)
+
+`extract` matches a fragment within the run's learned fragment tolerance, which `search-seed`
+sizes on the mass deviations of confident calibrant peaks. Those are intense peaks, and the
+mass error of a peak grows as its intensity falls. A weak fragment therefore misses the
+tolerance in some scans, or in a whole run, and its trace holds zeros there (or is empty)
+while the same fragment has a trace in the other runs. For identification that is the right
+side to err on. For a quantity it removes signal from single runs.
+
+`quant.trace_tol_scale = s` above 1 makes quant read those samples again, and only quant.
+After the chromatogram table is loaded, and before anything reads a trace:
+
+1. the tolerance and the scalar mass offset the traces were matched with are read from the
+   chromatogram table's report (`effective_frag_tol_ppm`, `frag_ppm_offset`), so `s` scales
+   what the pass that wrote the table used;
+2. every axis point is located in the run's `spectra_ms2.parquet`: the one scan within two
+   f32 steps of its retention time (a point that is no single scan is left alone and counted);
+3. a sample that is zero takes the intensity of the peak nearest the fragment's library m/z
+   (shifted by the offset) within `s` times the tolerance, unless a peak lies within the
+   tolerance itself: `extract` saw that one and left the sample at zero;
+4. a fragment without a trace gets one on its candidate's axis when the candidate's traces
+   share one (the window grid) and at least one such peak is found.
+
+A sample `extract` matched is never changed, and nothing is written back: the chromatogram
+table, the features, the scored tables and every q-value are those of the same search at 1.
+Only the quantities, the quant tables and the quant reports differ; the report records the
+two tolerances and the counts (`params.trace_tol`). `run` and `run-experiment` pass the
+spectra to every quant pass; `mumdia quant` takes `--spectra-ms2` (the table as `convert`
+wrote it, so before the default retention tier thins it). 1, the default, is off and absent
+from the canonical configuration, so every hash and artifact is unchanged.
+
+Refused, before any stage in `run` and `run-experiment`: spectra with ion mobility
+(diaPASEF, where a trace sample is one of several spectra of a frame behind a 1/K0 gate),
+the Q1 keys of the ZT Scan analysis, `groups.window_groups > 1`, and
+`search_seed.mass_cal_loess` (the report records the scalar offset only).
+
+Measured as a quant-only sweep on three finished known-ratio searches (one seed, the
+identifications fixed; species-weighted median |eps| of precursors quantified in at least
+three runs and both conditions, median CV, median E. coli log2 error, where a positive value
+is ratio compression):
+
+| set (learned tolerance) | measure | 1 | 1.2 | 1.4 | 1.6 |
+|---|---|---|---|---|---|
+| ProteoBench Astral, 6 runs (5.9 ppm) | error | 0.277 | 0.278 | 0.282 | 0.287 |
+| | CV | 15.7% | 15.3% | 15.0% | 14.7% |
+| | E. coli | +0.309 | +0.342 | +0.365 | +0.388 |
+| ProteoBench AIF, 6 runs (20.2 ppm) | error | 0.275 | 0.268 | 0.262 | 0.263 |
+| | CV | 15.8% | 15.4% | 15.1% | 15.0% |
+| | E. coli | +0.095 | +0.132 | +0.160 | +0.192 |
+| ProteoBench Astral low input, 12 runs (7.0 ppm) | error | 0.287 | 0.294 | 0.301 | 0.313 |
+| | CV | 21.7% | 20.9% | 20.2% | 19.7% |
+| | E. coli | +0.318 | +0.357 | +0.401 | +0.441 |
+
+The wider tolerance lowers the replicate CV on every set and raises the ratio compression
+on every set: some of the peaks it admits are not the fragment's, and they weigh most where
+the fragment is weakest, which is the low side of a ratio. Which effect wins depends on the
+set. Where compression is already the larger part of the error (both Astral sets) the error
+rises; on the AIF set it falls by 4.8% at 1.4. The key is therefore opt-in and not a
+candidate default. At 1 the sweep reproduces the tables of the full search byte for byte on
+all three sets. Open: seeds, a rule that admits the wide peak only where it agrees with the
+fragment's other runs, and 4D data.
+
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
 
 Two further readings of a ZT Scan run were measured for quantification on the K562 three-run
@@ -1860,6 +1922,9 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
 - `normalisation_lfq` / `normalisation_scope` (`off` / `"all"`): whether `quant-lfq` reads normalised tables and which species/subset scope fits `stable_set`.
 - `pattern_source` (`predicted`): the fragment intensities read as the library pattern after
   a second pass ([Pattern source](#pattern-source-quantpattern_source)).
+- `trace_tol_scale` (`1`, off): the fragment tolerance of the traces quant integrates, as a
+  multiple of the one `extract` matched with; 3D spectra only, identifications unchanged
+  ([Trace tolerance](#trace-tolerance-quanttrace_tol_scale)).
 - `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 
 **`quant-lfq`** takes no config struct; `--method` (maxlfq/directlfq) and `--normalize`
