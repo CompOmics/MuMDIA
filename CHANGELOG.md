@@ -299,6 +299,27 @@ than a number. Both are recorded in every run's `manifest.json`.
   0.277 -> 0.269, AIF 0.275 -> 0.264, Astral low input 0.287 -> 0.278; diaPASEF with the floor
   alone 0.217 -> 0.216. Needs the cross-run step of a pattern rule; 0 (the default) is off and
   absent from the canonical configuration (docs/12, "The signal-to-noise rule").
+- **Two-sided Huber in the pattern fit (`quant.huber_two_sided`).** Both levels of the
+  pattern fit down-weight a sample or a fragment area below the model as one above it, so a
+  fragment that lost signal in one run no longer pulls that run's quantity down at full weight;
+  the winsorising stays one-sided. `false` restores the previous rule and is absent from the
+  canonical configuration (docs/12, "Two-sided Huber").
+
+### Changed
+
+- **The signal-to-noise rule and two-sided Huber are the quantification defaults.**
+  `quant.trace_tol_min_snr` defaults to 4, `quant.huber_two_sided` to `true`, and
+  `quant.trace_tol_scale` to `"auto"`: 1.4 in a `run-experiment` on 3D spectra under the rule
+  and a pattern rule, 1 for a single `run`, diaPASEF input, the ZT Scan analysis, grouped runs and
+  `search_seed.mass_cal_loess`, resolved before the configuration is hashed. Quantities of every
+  multi-run search change; identifications, q-values and every identification table do not, and
+  no precursor loses its quantity. Quant-only rerun of four public known-ratio searches (one
+  seed), species-weighted ratio error: ProteoBench Astral 0.277 -> 0.269, AIF 0.275 -> 0.267,
+  Astral low input 0.287 -> 0.279, diaPASEF 0.217 -> 0.218. The configuration hash of every
+  search changes; `{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false}`
+  restores the quantities and the hash of 0.20.1. A configuration on a fragment rule other than
+  a pattern rule gets both keys off unless it sets them (docs/12, "Default quantification
+  recipe").
 
 ## [0.20.1] - 2026-12-18
 

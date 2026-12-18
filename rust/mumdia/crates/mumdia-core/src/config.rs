@@ -4021,7 +4021,7 @@ pub struct QuantConfig {
     /// is meant with the signal-to-noise rule (`trace_tol_min_snr`).
     ///
     /// `"auto"` (the default, stored as 0) is resolved before the configuration is hashed:
-    /// [`TRACE_TOL_SCALE_AUTO`] in `run-experiment` when the signal-to-noise rule is on, the
+    /// 1.4 ([`TRACE_TOL_SCALE_AUTO`]) in `run-experiment` when the signal-to-noise rule is on, the
     /// pattern fit quantifies, no input carries 1/K0, the scanning-quadrupole analysis is off,
     /// `groups.window_groups` is at most 1 and `search_seed.mass_cal_loess` is off; 1
     /// otherwise, including a single `run`, which has no cross-run step to tell weak precursors
@@ -4526,7 +4526,7 @@ impl Default for QuantConfig {
             q1_min_belonging: 3, // Q1_MIN_BELONGING
             q1_cycle_halfwidth: None,
             pattern_source: PatternSource::Predicted,
-            trace_tol_scale: TRACE_TOL_SCALE_UNRESOLVED,
+            trace_tol_scale: 0.0, // TRACE_TOL_SCALE_UNRESOLVED ("auto"); a literal for the config reference
             trace_tol_min_snr: 4.0,
             huber_two_sided: true,
             explicit: QuantExplicit::default(),
