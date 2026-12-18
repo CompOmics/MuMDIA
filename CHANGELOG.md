@@ -274,9 +274,21 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-18
+
+A patch release for quantification accuracy. After a second pass, quantification read the
+empirical fragment intensities that 0.20.0 introduced for the second-pass search as the
+pattern of its pattern fit, which raised the ratio error on known-ratio mixtures. It now reads
+the library's predicted intensities again. Quantities of every multi-run search with the
+default second pass change; identifications, q-values and every identification table are those
+of 0.20.0. A single `run`, a search without a second pass and one with
+`mbr.second_pass_empirical_spectra = off` quantify as in 0.20.0. The configuration hash of
+every search changes; `quant.pattern_source = extracted` restores the quantities and the hash
+of 0.20.0.
+
 ### Added
 
-- **Pattern source for quantification (`quant.pattern_source`).** After a second
+- **Pattern source for quantification (`quant.pattern_source`) (#464).** After a second
   pass with `mbr.second_pass_empirical_spectra = shrink` or `replace`, the fragment
   intensities quantification reads as the library pattern (the pattern fit, the `predicted`
   ranking, the fragments of the profile-centred window) are the empirical ones, so
@@ -293,13 +305,32 @@ than a number. Both are recorded in every run's `manifest.json`.
 ### Changed
 
 - **Quantification after a second pass reads the library's predicted intensities
-  (`quant.pattern_source = predicted` is the default).** The empirical fragment intensities
+  (`quant.pattern_source = predicted` is the default) (#464).** The empirical fragment intensities
   that the second pass searches on since 0.20.0 also became the pattern of the pattern fit,
   and the fit can only down-weight a fragment that departs from its pattern.
-  Identification tables are byte-identical to 0.20.0. A single `run`, `mbr.strategy = none`
+  Identification tables are byte-identical to 0.20.0. Measured against 0.20.0 on four public
+  known-ratio sets (same host, one seed; species-weighted median absolute log2 ratio error
+  over precursors quantified in at least three runs, the same precursors in both): ProteoBench
+  Astral 0.288 -> 0.277, diaPASEF 0.230 -> 0.217, Orbitrap AIF 0.286 -> 0.275, Astral low
+  input 0.320 -> 0.287. The E. coli log2 ratio bias falls on all four (Astral +0.371 ->
+  +0.309). Costs: the median CV rises by 0.3 to 0.7 points (Astral 15.2% -> 15.7%), and the
+  median error over all precursors, which the human majority sets, does not move on the bulk
+  sets (Astral 0.211 -> 0.212). Seeds are owed. A single `run`, `mbr.strategy = none`
   and `mbr.second_pass_empirical_spectra = off` quantify as before. The configuration hash
   of every search changes, because the canonical configuration now carries the key;
   `quant.pattern_source = extracted` restores the quantities and the hash of 0.20.0.
+  Restoring the quantification from before 2026-11-07 takes that key as a fifth, next to
+  `window_centre`, `fragment_selection`, `baseline_subtract` and `normalisation` (docs/12,
+  "Default quantification recipe").
+
+### Fixed
+
+- **Library helper scripts no longer abort at exit (#463).** `merge_libraries.py`,
+  `remap_library.py` and `import_diann_lib.py` finished their work, wrote their tables and
+  then could end with SIGABRT (exit -6) while the interpreter shut down, because a Parquet
+  read had started Arrow's C++ thread pools shortly before. Every Parquet read of these
+  scripts and of `_lib_io.py` is now synchronous and single-threaded
+  (`read_parquet_table`, `read_parquet_df`).
 
 ## [0.20.0] - 2026-12-16
 
