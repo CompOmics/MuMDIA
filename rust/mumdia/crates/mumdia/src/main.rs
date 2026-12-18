@@ -597,7 +597,7 @@ enum Cmd {
         /// the Q1 step and cycle of every sample). Required with either key on, read only then.
         #[arg(long)]
         spectra_ms2: Option<String>,
-        /// `quant.pattern_source = predicted` or `blend`: a library fragments table
+        /// `quant.pattern_source = predicted` (the default) or `blend`: a library fragments table
         /// (`candidate_id`, `name`, `predicted_intensity`) whose intensity replaces, or is
         /// blended with, each chromatogram row's for the same candidate and fragment name; a
         /// row without a match keeps its own. `run-experiment` passes the second pass's

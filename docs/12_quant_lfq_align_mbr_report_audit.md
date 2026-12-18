@@ -197,8 +197,8 @@ Writes, under the experiment directory: `first_pass/scored_combined.parquet` (th
 first pass, schema `psms_scored`, with its `.report.json`); `second_pass/library/` holding
 `lib_precursors.parquet` and `lib_fragments.parquet` (library schemas, ids contiguous from
 0, rows in the first library's order with `predicted_irt` replaced by the consensus),
-`entries.parquet` (`candidate_id` of the first library's rows kept), under a non-default
-`quant.pattern_source` `lib_fragments_predicted.parquet` ([Pattern
+`entries.parquet` (`candidate_id` of the first library's rows kept), under
+`quant.pattern_source = predicted` (the default) or `blend` `lib_fragments_predicted.parquet` ([Pattern
 source](#pattern-source-quantpattern_source)) and
 `empirical_library.json` (`entries`, `targets`, `decoys`, `fragment_rows`,
 `reference_source`, `runs_aligned`, `runs_unaligned`, `entries_from_winner`,
@@ -811,11 +811,13 @@ default, reason}`, only when there is one, so every other report and manifest ke
 bytes. The window a non-pattern fragment rule keeps is recorded there as well, without a
 warning.
 
-**Restoring the previous quantification.** Set the four keys:
+**Restoring the previous quantification.** Set the five keys (`pattern_source` since
+0.20.1, when its default became `predicted`):
 
 ```json
 { "quant": { "window_centre": "apex", "fragment_selection": "observed_area",
-             "baseline_subtract": false, "normalisation": "off" } }
+             "baseline_subtract": false, "normalisation": "off",
+             "pattern_source": "extracted" } }
 ```
 
 That configuration quantifies with the previous defaults and keeps their canonical
@@ -1057,11 +1059,11 @@ on the empirical library under every value, so identifications and q-values do n
 
 | value | intensity read |
 |---|---|
-| `extracted` (default) | the one in the chromatogram table |
-| `predicted` | the library's, before the empirical update |
+| `predicted` (default since 0.20.1) | the library's, before the empirical update |
+| `extracted` (the default of 0.20.0) | the one in the chromatogram table |
 | `blend` | the geometric mean of the two; a fragment where either is missing or not above 0 keeps the extracted one |
 
-With the key set and an empirical update applied, the second pass also writes
+Under `predicted` or `blend`, when an empirical update applied, the second pass also writes
 `second_pass/library/lib_fragments_predicted.parquet`: the rows of `lib_fragments.parquet` in
 the same order, with the `predicted_intensity` that `second_pass_empirical_spectra = off`
 would have written. The manifest records it as `empirical_library_fragments_predicted`, and
@@ -1081,10 +1083,15 @@ in `second_pass/library/`, unread.
 Standalone, `mumdia quant --pattern-fragments <table>` takes any library fragments table
 (`candidate_id`, `name`, `predicted_intensity`) whose ids are the chromatogram table's. Give
 it to both passes of the cross-run step (`--export-cross-run` and `--cross-run-from`). It is
-refused under `extracted`; a non-default key without it logs a warning and reads `extracted`.
+refused under `extracted`; `predicted` or `blend` without it logs a warning and reads
+`extracted`, which is the same quantity unless the chromatograms are a second pass's.
 
-Opt-in and benchmark-gated. Unset, every artifact, report, manifest entry and the
-configuration hash are unchanged. Measurement: in the pull request that adds the key.
+`predicted` is the default since 0.20.1. The empirical update of 0.20.0 was measured on
+identifications; on known-ratio sets it raised the ratio error of the pattern fit, because
+the fit can only down-weight a fragment that departs from its pattern. `extracted` restores
+the quantities of 0.20.0, and it is omitted from the canonical configuration, so a
+configuration that sets it keeps the hash it had in 0.20.0. The identification tables are
+byte-identical under all three values. Measurement: the pull request that changed the default.
 
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
 
@@ -1851,7 +1858,7 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
 - `fixed_scan_halfwidth` (`3`): half-width in MS2 scans (`2h + 1 = 7` scans) for `window_centre = profile`.
 - `normalisation` (`stable_set`): cross-run RT-dependent normalisation (`stable_set` or `off`, emitting `peptide_quant_normalised.parquet` and `recipe_<run>` in `precursors.tsv`).
 - `normalisation_lfq` / `normalisation_scope` (`off` / `"all"`): whether `quant-lfq` reads normalised tables and which species/subset scope fits `stable_set`.
-- `pattern_source` (`extracted`): the fragment intensities read as the library pattern after
+- `pattern_source` (`predicted`): the fragment intensities read as the library pattern after
   a second pass ([Pattern source](#pattern-source-quantpattern_source)).
 - `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 

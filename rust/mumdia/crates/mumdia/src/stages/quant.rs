@@ -2583,8 +2583,8 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
     inputs.extend(p.pattern_fragments.map(|x| ("--pattern-fragments", x)));
     if p.pattern_fragments.is_some() && p.cfg.pattern_source.is_extracted() {
         anyhow::bail!(
-            "quant: --pattern-fragments was given, but quant.pattern_source = extracted (the \
-             default) reads the chromatogram table's own intensities; set \
+            "quant: --pattern-fragments was given, but quant.pattern_source = extracted \
+             reads the chromatogram table's own intensities; set \
              quant.pattern_source = predicted or blend"
         );
     }
@@ -2593,7 +2593,8 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             pattern_source = ?p.cfg.pattern_source,
             "quant: quant.pattern_source needs a library fragments table (--pattern-fragments; \
              run-experiment passes the second pass's lib_fragments_predicted.parquet) and none \
-             was given, so the chromatogram table's own intensities are read (extracted)"
+             was given, so the chromatogram table's own intensities are read (extracted); they \
+             differ from the library's only in a second pass's chromatograms"
         );
     }
     for out in [

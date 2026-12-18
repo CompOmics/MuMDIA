@@ -276,20 +276,30 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Added
 
-- **Pattern source for quantification (`quant.pattern_source`, opt-in).** After a second
+- **Pattern source for quantification (`quant.pattern_source`).** After a second
   pass with `mbr.second_pass_empirical_spectra = shrink` or `replace`, the fragment
   intensities quantification reads as the library pattern (the pattern fit, the `predicted`
   ranking, the fragments of the profile-centred window) are the empirical ones, so
   interference that is present in most runs enters the pattern. `predicted` reads the
   library's intensities from before that update and `blend` the geometric mean of the two;
-  `extracted` (the default) is the previous behaviour. With the key set, the second pass
+  `extracted` is the behaviour of 0.20.0. Under `predicted` or `blend`, the second pass
   also writes `second_pass/library/lib_fragments_predicted.parquet` (the rows of
   `lib_fragments.parquet` with the library's `predicted_intensity`; manifest artifact
   `empirical_library_fragments_predicted`) and `run-experiment` passes it to every quant
   pass. `mumdia quant` takes it as `--pattern-fragments`. The second pass searches on the
-  empirical library either way, so identifications do not change. Unset, every artifact,
-  report, manifest entry and the configuration hash are unchanged. Benchmark-gated (docs/12,
-  "Pattern source").
+  empirical library either way, so identifications do not change (docs/12, "Pattern
+  source").
+
+### Changed
+
+- **Quantification after a second pass reads the library's predicted intensities
+  (`quant.pattern_source = predicted` is the default).** The empirical fragment intensities
+  that the second pass searches on since 0.20.0 also became the pattern of the pattern fit,
+  and the fit can only down-weight a fragment that departs from its pattern.
+  Identification tables are byte-identical to 0.20.0. A single `run`, `mbr.strategy = none`
+  and `mbr.second_pass_empirical_spectra = off` quantify as before. The configuration hash
+  of every search changes, because the canonical configuration now carries the key;
+  `quant.pattern_source = extracted` restores the quantities and the hash of 0.20.0.
 
 ## [0.20.0] - 2026-12-16
 
