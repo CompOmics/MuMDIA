@@ -595,6 +595,7 @@ enum Cmd {
         psms_extracted: Option<String>,
         /// `quant.q1_fragments` / `quant.q1_cycle_halfwidth`: the run's spectra_ms2 (v3 records
         /// the Q1 step and cycle of every sample). Required with either key on, read only then.
+        /// Also required, and read, under `quant.trace_tol_scale` above 1 (any version).
         #[arg(long)]
         spectra_ms2: Option<String>,
         /// `quant.pattern_source = predicted` (the default) or `blend`: a library fragments table
@@ -3148,12 +3149,23 @@ fn real_main() -> Result<()> {
                          whose Q1 sweep gives each sample its cycle)"
                     ),
                 }
+            } else if cfg.quant.widens_trace_tol() {
+                match &spectra_ms2 {
+                    Some(sp) => Some(stages::q1quant::Q1QuantInputs {
+                        psms_extracted: None,
+                        spectra_ms2: sp,
+                    }),
+                    None => anyhow::bail!(
+                        "quant.trace_tol_scale above 1 needs --spectra-ms2 (the run's \
+                         spectra_ms2, whose peaks the trace samples are read from again)"
+                    ),
+                }
             } else {
                 if psms_extracted.is_some() || spectra_ms2.is_some() {
                     tracing::warn!(
                         "quant: --psms-extracted and --spectra-ms2 are read only under \
-                         quant.q1_fragments or quant.q1_cycle_halfwidth, which this \
-                         configuration leaves off"
+                         quant.q1_fragments, quant.q1_cycle_halfwidth or \
+                         quant.trace_tol_scale above 1, which this configuration leaves off"
                     );
                 }
                 None

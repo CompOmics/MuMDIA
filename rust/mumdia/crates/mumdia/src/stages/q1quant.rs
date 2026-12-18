@@ -41,7 +41,8 @@ use mumdia_io::table::{ListF32, TableFile};
 use super::q1frag;
 
 /// What quant reads under `quant.q1_fragments` or `quant.q1_cycle_halfwidth` besides its
-/// usual inputs.
+/// usual inputs. `quant.trace_tol_scale` above 1, which excludes both, reads `spectra_ms2`
+/// too (any version: the peaks, not the sweep).
 #[derive(Clone, Copy, Debug)]
 pub struct Q1QuantInputs<'a> {
     /// The run's psms_extracted v6 (`extract.q1_fragments`); its report records the Q1 model.

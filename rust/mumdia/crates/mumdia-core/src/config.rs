@@ -3970,6 +3970,23 @@ pub struct QuantConfig {
     /// 0.20.0.
     #[serde(skip_serializing_if = "PatternSource::is_extracted")]
     pub pattern_source: PatternSource,
+    /// The fragment tolerance of the traces quantification integrates, as a multiple of the
+    /// tolerance extraction matched them with (the run's learned fragment tolerance). Above
+    /// 1, quant reads the run's spectra once more and, at every trace sample where extraction
+    /// matched no peak, takes the peak nearest the fragment within `trace_tol_scale` times
+    /// that tolerance; a fragment extraction never matched inside the window gets a trace on
+    /// its candidate's grid when at least one such peak exists. Samples extraction matched are
+    /// kept, and no identification artifact is read differently or rewritten: the search, the
+    /// features and every q-value are those of the same configuration at 1 (docs/12, "Trace
+    /// tolerance"). The mass error of a peak grows as its intensity falls, so a tolerance
+    /// sized on the confident calibrants drops weak fragments from single runs. Needs 3D
+    /// spectra read whole (`run` and `run-experiment` pass them; `mumdia quant` takes
+    /// `--spectra-ms2`), one chromatogram table on the window grid and a scalar mass offset:
+    /// refused on spectra with 1/K0, with `search_seed.mass_cal_loess`, with the Q1 keys of
+    /// the scanning-quadrupole analysis and for a grouped run's band tables. 1 (the default)
+    /// is off and omitted from the canonical configuration; at most 3.
+    #[serde(skip_serializing_if = "is_one_f64")]
+    pub trace_tol_scale: f64,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
     /// configuration: [`Config::from_json`] fills it, and [`Config::resolve_quant_recipe`]
     /// reads it to tell a default that does not fit the rest of the configuration (replaced,
@@ -4261,6 +4278,11 @@ impl QuantConfig {
         }
     }
 
+    /// `quant.trace_tol_scale` is above 1: quant widens the fragment tolerance of its traces.
+    pub fn widens_trace_tol(&self) -> bool {
+        self.trace_tol_scale > 1.0
+    }
+
     /// Whether quantification needs the cross-run step of `run-experiment`: a first quant
     /// pass over every run, a fit over their fragment tables, and a second pass with it.
     /// The one trigger of that step.
@@ -4426,6 +4448,7 @@ impl Default for QuantConfig {
             q1_min_belonging: 3, // Q1_MIN_BELONGING
             q1_cycle_halfwidth: None,
             pattern_source: PatternSource::Predicted,
+            trace_tol_scale: 1.0,
             explicit: QuantExplicit::default(),
             resolved: Vec::new(),
         }
@@ -6637,6 +6660,30 @@ impl Config {
             return Err(Invalid(format!(
                 "quant.baseline_auto_zero_share must be finite and in [0, 1] (got {zs})."
             )));
+        }
+        let tts = self.quant.trace_tol_scale;
+        if !tts.is_finite() || !(1.0..=3.0).contains(&tts) {
+            return Err(Invalid(format!(
+                "quant.trace_tol_scale must be finite and in [1, 3] (got {tts}); 1 is off."
+            )));
+        }
+        if self.quant.widens_trace_tol() {
+            for (on, key) in [
+                (
+                    self.search_seed.mass_cal_loess,
+                    "search_seed.mass_cal_loess",
+                ),
+                (self.quant.q1_fragments, "quant.q1_fragments"),
+                (self.quant.q1_cycles() > 0, "quant.q1_cycle_halfwidth"),
+            ] {
+                if on {
+                    return Err(Invalid(format!(
+                        "quant.trace_tol_scale = {tts} re-reads each trace sample in the run's \
+                         spectra with a scalar mass offset, one scan per sample, and {key} is \
+                         on; set quant.trace_tol_scale = 1 or turn {key} off."
+                    )));
+                }
+            }
         }
         let scale = self.quant.fixed_scan_halfwidth_scale;
         if !scale.is_finite() || scale < 0.0 {

@@ -2898,6 +2898,14 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         }
         None => None,
     };
+    // `quant.trace_tol_scale`: the zero samples re-read at the wider fragment tolerance,
+    // before anything reads a trace. Off (1), the store is the one the table gave.
+    let (store, widened) = if p.cfg.widens_trace_tol() {
+        let (s, w) = trace_tol::widen(&p, store)?;
+        (s, Some(w))
+    } else {
+        (store, None)
+    };
     // Group the fragment chromatogram rows by candidate, ascending by candidate id and in
     // table order within a candidate: the order the `BTreeMap<u32, Vec<usize>>` this
     // replaces iterated in, so every per-candidate reduction below runs over the same rows
@@ -3993,6 +4001,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                 }),
             );
         }
+        // `quant.trace_tol_scale`, only above 1, so every other report keeps its bytes.
+        if let (Some(w), Some(q1)) = (&widened, p.q1) {
+            params.insert("trace_tol".to_string(), w.to_json(q1.spectra_ms2));
+        }
         // `quant.q1_cycle_halfwidth`, only then, so every other report keeps its bytes.
         if let Some(w) = &cycle_win {
             params.insert("q1_cycle_window".to_string(), w.stats.clone());
@@ -4612,6 +4624,8 @@ pub(crate) fn pooled_source_count(ps: &TableFile, path: &str) -> Result<Option<u
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod trace_tol;
 
 #[cfg(test)]
 mod source_guard_tests;

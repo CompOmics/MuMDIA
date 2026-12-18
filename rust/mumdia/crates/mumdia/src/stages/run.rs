@@ -329,6 +329,7 @@ pub fn run(p: RunParams) -> Result<()> {
         "run",
     )?;
     crate::stages::retrace::refuse_inputs_without_raw_events(&resolved, &[p.mzml])?;
+    crate::stages::quant::trace_tol::refuse_inputs(&resolved, &[p.mzml])?;
     pre.step("resolve_interpreters");
     let cfg = &resolved;
     preflight(&p, cfg)?;
@@ -919,13 +920,12 @@ pub fn run(p: RunParams) -> Result<()> {
         pattern_fragments: None,
         // `quant.q1_fragments` / `quant.q1_cycle_halfwidth`: the extracted rows' decisions
         // and the sweep of the spectra.
-        q1: cfg
-            .quant
-            .reads_q1_sweep()
-            .then_some(crate::stages::q1quant::Q1QuantInputs {
+        q1: (cfg.quant.reads_q1_sweep() || cfg.quant.widens_trace_tol()).then_some(
+            crate::stages::q1quant::Q1QuantInputs {
                 psms_extracted: Some(&psms),
                 spectra_ms2: &co.ms2,
-            }),
+            },
+        ),
     })?;
     // The schema quant wrote: v4 under `quant.q1_fragments` (the `q1_quant` column).
     let pep_schema = artifact::peptide_quant_q1(false, cfg.quant.q1_fragments);

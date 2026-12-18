@@ -1535,6 +1535,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         "run-experiment",
     )?;
     crate::stages::retrace::refuse_inputs_without_raw_events(&resolved, p.mzmls)?;
+    crate::stages::quant::trace_tol::refuse_inputs(&resolved, p.mzmls)?;
     pre.step("resolve_interpreters");
     // The run names and conditions are resolved before the configuration is hashed: under
     // `quant.normalisation_scope = condition` every run's condition is part of the hash.
@@ -2947,11 +2948,12 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         .map(|i| format!("{}/spectra/spectra_ms2.parquet", d(&names[i])))
         .collect();
     let q1_of = |i: usize| {
-        qcfg.reads_q1_sweep()
-            .then(|| crate::stages::q1quant::Q1QuantInputs {
+        (qcfg.reads_q1_sweep() || qcfg.widens_trace_tol()).then(|| {
+            crate::stages::q1quant::Q1QuantInputs {
                 psms_extracted: Some(q1_extracted[i].as_str()),
                 spectra_ms2: &q1_spectra[i],
-            })
+            }
+        })
     };
     let mut background_tables: Option<Vec<(String, mumdia_io::report::Written)>> = None;
     let cross_run = if qcfg.needs_cross_run_fit() {
