@@ -768,6 +768,10 @@ mod tests {
             ),
             ("sidecar_work/x.npy", Class::Scratch),
             ("second_pass/library/lib_fragments.parquet", Class::Results),
+            (
+                "second_pass/library/lib_fragments_predicted.parquet",
+                Class::Results,
+            ),
             ("second_pass/r0/chromatograms.parquet", Class::Viewer),
             ("second_pass/r0/cal.json", Class::Results),
             ("r0/scored.parquet", Class::Results),

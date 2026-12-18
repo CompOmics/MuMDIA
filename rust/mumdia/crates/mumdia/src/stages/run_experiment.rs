@@ -371,6 +371,7 @@ fn search_second_pass(
         q: cfg.mbr.q_anchor,
         empirical_spectra: cfg.mbr.second_pass_empirical_spectra,
         empirical_spectra_prior: cfg.mbr.second_pass_empirical_spectra_prior,
+        predicted_fragments: !cfg.quant.pattern_source.is_extracted(),
     })?;
     if library.targets == 0 {
         return Ok(None);
@@ -2896,6 +2897,20 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         );
     }
     qcfg.q_filter = QuantQColumn::PsmQ;
+    // `quant.pattern_source`: every quant pass reads the library intensities the second pass
+    // wrote before its empirical update. Where it wrote none, they are the chromatograms' own.
+    let pattern_fragments: Option<&str> = second
+        .as_ref()
+        .and_then(|sp| sp.library.fragments_predicted.as_deref());
+    if pattern_fragments.is_none() && !qcfg.pattern_source.is_extracted() {
+        info!(
+            configured = ?qcfg.pattern_source,
+            "run-experiment: quant.pattern_source reads extracted: no second pass applied an \
+             empirical update of the fragment intensities (mbr.strategy, \
+             mbr.second_pass_empirical_spectra), so the chromatograms carry the library's own"
+        );
+        qcfg.pattern_source = mumdia_core::config::PatternSource::Extracted;
+    }
     // Both quant loops run under the experiment's memory-bounded plan (the second pass's
     // own, when it sized itself after the chains ran one at a time for their DeepLC
     // workers), each run in its own pool share, with the results in run order. An explicit
@@ -2956,6 +2971,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 cross_run: None,
                 export_cross_run: true,
                 first_pass_ids: None,
+                pattern_fragments,
                 q1: q1_of(i),
             })?;
             Ok((ft, written.fragment.expect("out_fragment was set")))
@@ -2983,6 +2999,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                     cross_run: Some(&bg_only),
                     export_cross_run: true,
                     first_pass_ids: None,
+                    pattern_fragments,
                     q1: q1_of(i),
                 })?;
                 Ok((ft, written.fragment.expect("out_fragment was set")))
@@ -3056,6 +3073,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             cross_run: cross_run.as_ref().map(|(fit, _)| fit),
             export_cross_run: false,
             first_pass_ids: first_pass_ids.as_ref().map(|v| &v[i]),
+            pattern_fragments,
             q1: q1_of(i),
         })?;
         Ok((pq, gq, qf, written))
@@ -3530,6 +3548,16 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             "second-pass",
             None,
         ));
+        // `quant.pattern_source`: the same rows with the library's intensities.
+        if let Some(f) = &sp.library.fragments_predicted {
+            artifacts.push((
+                "empirical_library_fragments_predicted".to_string(),
+                artifact::FRAGMENT_LIBRARY_FRAGMENTS,
+                f.clone(),
+                "second-pass",
+                None,
+            ));
+        }
     }
     if let Some((a, producer)) = &published {
         artifacts.push((

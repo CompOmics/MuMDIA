@@ -597,6 +597,15 @@ enum Cmd {
         /// the Q1 step and cycle of every sample). Required with either key on, read only then.
         #[arg(long)]
         spectra_ms2: Option<String>,
+        /// `quant.pattern_source = predicted` (the default) or `blend`: a library fragments table
+        /// (`candidate_id`, `name`, `predicted_intensity`) whose intensity replaces, or is
+        /// blended with, each chromatogram row's for the same candidate and fragment name; a
+        /// row without a match keeps its own. `run-experiment` passes the second pass's
+        /// `second_pass/library/lib_fragments_predicted.parquet`. Give it to every pass of
+        /// the cross-run step (`--export-cross-run` and `--cross-run-from`). Refused under
+        /// `quant.pattern_source = extracted`.
+        #[arg(long)]
+        pattern_fragments: Option<String>,
         #[arg(long)]
         config: Option<String>,
     },
@@ -2509,6 +2518,7 @@ fn real_main() -> Result<()> {
                 pair_linked: !no_pair_link,
                 overrides: None,
                 frag_intensity_overrides: None,
+                out_fragments_predicted: None,
             })?;
             println!(
                 "sub-library: {} precursors ({} targets, {} decoys) and {} fragment rows from \
@@ -3111,6 +3121,7 @@ fn real_main() -> Result<()> {
             cross_run_pattern_from,
             psms_extracted,
             spectra_ms2,
+            pattern_fragments,
             config,
         } => {
             let cfg = load_config(&config)?;
@@ -3196,6 +3207,7 @@ fn real_main() -> Result<()> {
                 cross_run: cross_run.as_ref(),
                 export_cross_run,
                 first_pass_ids: None,
+                pattern_fragments: pattern_fragments.as_deref(),
                 q1,
             })?;
         }

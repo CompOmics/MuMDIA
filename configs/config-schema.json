@@ -4112,6 +4112,24 @@
       "source_struct": "QuantConfig"
     },
     {
+      "path": "quant.pattern_source",
+      "name": "pattern_source",
+      "section": "quant",
+      "rust_type": "PatternSource",
+      "kind": "enum",
+      "optional": false,
+      "default": "predicted",
+      "default_text": "`predicted`",
+      "help": "Which fragment intensities quantification reads as the library pattern (the pattern of `pattern_fit` / `pattern_profile`, the `predicted` ranking and the six fragments of the profile-centred window). `predicted` (default since 0.20.1): the library intensity before the second pass's empirical update. `extracted` (the default of 0.20.0): the intensity the chromatogram table carries, which after a second pass with `mbr.second_pass_empirical_spectra = shrink` or `replace` is the empirical one. `blend`: the geometric mean of the two; a fragment where either is missing or not above 0 keeps the extracted one. The second pass searches on the empirical library either way; identifications do not change. `run-experiment` writes the intensities before the update to `second_pass/library/lib_fragments_predicted.parquet` and passes it to every quant pass; `mumdia quant` takes `--pattern-fragments`. Where no second pass applied an empirical update (a single `run`, `mbr.strategy = none`, `second_pass_empirical_spectra = off`) the two intensities are the same and the key reads `extracted` (docs/12, \"Pattern source\"). Omitted from the canonical configuration at `extracted`, which therefore keeps the configuration hash and the quantities of 0.20.0.",
+      "gates": [],
+      "source_struct": "QuantConfig",
+      "choices": [
+        "extracted",
+        "predicted",
+        "blend"
+      ]
+    },
+    {
       "path": "mbr.strategy",
       "name": "strategy",
       "section": "mbr",

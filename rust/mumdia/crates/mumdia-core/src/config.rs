@@ -3953,6 +3953,23 @@ pub struct QuantConfig {
         skip_serializing_if = "is_unset_or_zero"
     )]
     pub q1_cycle_halfwidth: Option<usize>,
+    /// Which fragment intensities quantification reads as the library pattern (the pattern of
+    /// `pattern_fit` / `pattern_profile`, the `predicted` ranking and the six fragments of the
+    /// profile-centred window). `predicted` (default since 0.20.1): the library intensity
+    /// before the second pass's empirical update. `extracted` (the default of 0.20.0): the
+    /// intensity the chromatogram table carries, which after a second pass with
+    /// `mbr.second_pass_empirical_spectra = shrink` or `replace` is the empirical one. `blend`: the geometric mean of the two; a fragment where either is
+    /// missing or not above 0 keeps the extracted one. The second pass searches on the
+    /// empirical library either way; identifications do not change. `run-experiment` writes
+    /// the intensities before the update to `second_pass/library/lib_fragments_predicted.parquet`
+    /// and passes it to every quant pass; `mumdia quant` takes `--pattern-fragments`. Where no
+    /// second pass applied an empirical update (a single `run`, `mbr.strategy = none`,
+    /// `second_pass_empirical_spectra = off`) the two intensities are the same and the key
+    /// reads `extracted` (docs/12, "Pattern source"). Omitted from the canonical configuration
+    /// at `extracted`, which therefore keeps the configuration hash and the quantities of
+    /// 0.20.0.
+    #[serde(skip_serializing_if = "PatternSource::is_extracted")]
+    pub pattern_source: PatternSource,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
     /// configuration: [`Config::from_json`] fills it, and [`Config::resolve_quant_recipe`]
     /// reads it to tell a default that does not fit the rest of the configuration (replaced,
@@ -4227,16 +4244,19 @@ pub fn condition_label_problem(label: &str) -> Option<&'static str> {
 impl QuantConfig {
     /// The quantification defaults before 2026-11-07: the window centred on the
     /// identification apex, the top-N fragments ranked by observed area, no background and no
-    /// cross-run normalisation. A configuration that sets
+    /// cross-run normalisation, and (the default before 0.20.1) the chromatogram table's own
+    /// fragment intensities. A configuration that sets
     /// `{"window_centre": "apex", "fragment_selection": "observed_area",
-    /// "baseline_subtract": false, "normalisation": "off"}` quantifies with exactly these
-    /// values, and its canonical configuration is the one the previous default had.
+    /// "baseline_subtract": false, "normalisation": "off", "pattern_source": "extracted"}`
+    /// quantifies with exactly these values, and its canonical configuration is the one the
+    /// previous default had.
     pub fn previous_defaults() -> QuantConfig {
         QuantConfig {
             fragment_selection: FragmentSelection::ObservedArea,
             window_centre: WindowCentre::Apex,
             normalisation: CrossRunNormalisation::Off,
             baseline_subtract: BaselineSubtract::Off,
+            pattern_source: PatternSource::Extracted,
             ..QuantConfig::default()
         }
     }
@@ -4344,6 +4364,26 @@ impl BaselineSource {
     }
 }
 
+/// The fragment intensities read as the library pattern. See [`QuantConfig::pattern_source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PatternSource {
+    /// The intensity the chromatogram table carries.
+    Extracted,
+    /// The library intensity before the second pass's empirical update.
+    #[default]
+    Predicted,
+    /// The geometric mean of the two.
+    Blend,
+}
+
+impl PatternSource {
+    /// The value the canonical configuration omits (the default before 0.20.1).
+    pub fn is_extracted(&self) -> bool {
+        *self == PatternSource::Extracted
+    }
+}
+
 /// The default of [`QuantConfig::q1_min_belonging`].
 pub const Q1_MIN_BELONGING: usize = 3;
 
@@ -4385,6 +4425,7 @@ impl Default for QuantConfig {
             q1_fragments: false,
             q1_min_belonging: 3, // Q1_MIN_BELONGING
             q1_cycle_halfwidth: None,
+            pattern_source: PatternSource::Predicted,
             explicit: QuantExplicit::default(),
             resolved: Vec::new(),
         }

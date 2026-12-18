@@ -67,7 +67,7 @@ undocumented on purpose; those fields are counted under "Coverage".
 | [`features`](#features) | `FeaturesConfig` | 16 | [docs/10_features.md](10_features.md) |
 | [`compete`](#compete) | `CompeteConfig` | 6 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
 | [`rescore`](#rescore) | `RescoreConfig` | 35 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
-| [`quant`](#quant) | `QuantConfig` | 29 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
+| [`quant`](#quant) | `QuantConfig` | 30 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
 | [`mbr`](#mbr) | `MbrConfig` | 14 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
 | [`experiment`](#experiment) | `ExperimentConfig` | 5 | [docs/01_overview_and_dataflow.md](01_overview_and_dataflow.md) |
 | [`groups`](#groups) | `GroupsConfig` | 9 |  |
@@ -516,6 +516,7 @@ Composable per-claimant weight cues for `PeakClaim::CoelutionMultiCue` (the modu
 | `q1_fragments` | `bool` | `false` | benchmark-gated | Scanning-quadrupole spectra (SCIEX ZT Scan DIA): quantify from the per-fragment Q1 decisions of `extract.q1_fragments` (which it needs; psms_extracted v6). Every fragment trace of an accepted candidate is first collapsed to one value per cycle: the steps of a cycle (the interleaved samples of the windows that cover the precursor) are combined as the least-squares amplitude `sum(w x) / sum(w^2)` under the weights `w` (the calibrated isotope-envelope transmission at the precursor's calibrated expected Q1 centre), at the mean retention time of the cycle. On those cycle traces the fragments that do not belong (interfered or absent) are left out of the quantity when at least `q1_min_belonging` fragments belong: out of the profile that centres the window, out of the top-N ranking and out of the pattern fit in that run (the pattern set and its scale stay those of the experiment). With fewer, the candidate keeps every fragment (`q1_quant = fallback` in peptide_quant v4). The fixed window then counts cycles, not steps. Reads the run's `psms_extracted` (its report records the Q1 model) and its spectra_ms2 v3 (step and cycle of each sample): `run` and `run-experiment` pass them, `mumdia quant` takes `--psms-extracted` and `--spectra-ms2`. Refused with `fragment_selection = cross_run` (its weights would read a left-out fragment as zero). Default false. Benchmark-gated: no known-ratio ZT Scan data has been measured (docs/12, "Quantification from the fragments that belong"). Omitted from the canonical configuration at its default. |
 | `q1_min_belonging` | `usize` | `3` |  | `q1_fragments`: the fewest fragments that belong for the quantity to be restricted to them; a candidate with fewer keeps every fragment, on the same cycle traces. At least 1. Default 3 (75.6% of the accepted targets on the ZT Scan K562 run, 0.8% of the decoys). Omitted from the canonical configuration at its default. |
 | `q1_cycle_halfwidth` | `Option<usize>` | `null` |  | Scanning-quadrupole spectra (SCIEX ZT Scan DIA, spectra_ms2 v3 written under `convert.isolation_half_width`): the fixed scan window's half-width in Q1 cycles rather than in samples. A ZT Scan trace interleaves the steps of every window that covers the precursor, about five a cycle for a 3.8 m/z window swept in 0.76 m/z steps, so `fixed_scan_halfwidth` 3 spans about 1.4 cycles of a peak 3-6 cycles wide. With this set, each candidate's half-width in samples is this many cycles times its samples per cycle (the median count of its trace's samples in one cycle, each located in the sweep by retention time), and under `q1_fragments`, whose traces hold one value per cycle, this many values. Everything that reads the scan window (the profile centre, the pattern fit, the background flanks beyond it) reads that half-width. Applies only to a run whose spectra record the sweep; on any other run `fixed_scan_halfwidth` applies, which the quant report records. Needs the scan form of the fixed window (`fixed_scan_halfwidth > 0`, `fixed_window_s = 0`); refused with `fixed_scan_halfwidth_scale`, which chooses each candidate's half-width too. `run` and `run-experiment` pass the spectra; `mumdia quant` takes `--spectra-ms2`. 0 is off. Measured on the ZT Scan K562 three-run experiment (docs/37_ztscan.md): median precursor CV 0.273 at the default window, 0.107 at 3 cycles and 0.102 at 4, the identifications unchanged; no known-ratio ZT Scan data has been measured, so whether the wider span adds interference bias is open. Unset (`null` or `"auto"`, the default since 0.12.0) it is automatic: 4 (`ZTSCAN_Q1_CYCLE_HALFWIDTH`) for a ZT Scan search whose fixed window has the scan form, 0 for every other search (docs/37_ztscan.md, "Automatic for ZT Scan files"). Omitted from the canonical configuration while unset or 0. |
+| `pattern_source` | `PatternSource` | `predicted` |  | Which fragment intensities quantification reads as the library pattern (the pattern of `pattern_fit` / `pattern_profile`, the `predicted` ranking and the six fragments of the profile-centred window). `predicted` (default since 0.20.1): the library intensity before the second pass's empirical update. `extracted` (the default of 0.20.0): the intensity the chromatogram table carries, which after a second pass with `mbr.second_pass_empirical_spectra = shrink` or `replace` is the empirical one. `blend`: the geometric mean of the two; a fragment where either is missing or not above 0 keeps the extracted one. The second pass searches on the empirical library either way; identifications do not change. `run-experiment` writes the intensities before the update to `second_pass/library/lib_fragments_predicted.parquet` and passes it to every quant pass; `mumdia quant` takes `--pattern-fragments`. Where no second pass applied an empirical update (a single `run`, `mbr.strategy = none`, `second_pass_empirical_spectra = off`) the two intensities are the same and the key reads `extracted` (docs/12, "Pattern source"). Omitted from the canonical configuration at `extracted`, which therefore keeps the configuration hash and the quantities of 0.20.0. |
 
 ## mbr
 
@@ -1051,6 +1052,18 @@ Which runs the cross-run size factors are estimated over. See `QuantConfig::norm
 | `condition` |  | Median-ratio factors estimated within each condition's runs. |
 | `none` |  | No size factor: the raw per-run quantities. |
 
+### `PatternSource`
+
+(rust/mumdia/crates/mumdia-core/src/config.rs)
+
+The fragment intensities read as the library pattern. See `QuantConfig::pattern_source`.
+
+| Value | Default | Description |
+|---|---|---|
+| `extracted` |  | The intensity the chromatogram table carries. |
+| `predicted` | yes | The library intensity before the second pass's empirical update. |
+| `blend` |  | The geometric mean of the two. |
+
 ### `PeakClaim`
 
 (rust/mumdia/crates/mumdia-core/src/config.rs)
@@ -1456,6 +1469,6 @@ instead of looking like an absent field.
 
 ## Coverage
 
-24 structs and 365 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 50 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
+24 structs and 366 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 51 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
 
 31 field(s) carry a gating marker in their doc comment. 48 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.

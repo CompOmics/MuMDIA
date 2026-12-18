@@ -1994,6 +1994,36 @@ fn fragment_detail_is_off_by_default_and_out_of_the_canonical_json() {
     assert_ne!(c, canon);
 }
 
+/// `quant.pattern_source` is `predicted` by default (0.20.1) and written to the canonical
+/// configuration; `extracted`, the default of 0.20.0, is absent from it, so a configuration
+/// that sets it keeps the hash it had in 0.20.0.
+#[test]
+fn pattern_source_is_predicted_by_default_and_extracted_is_out_of_the_canonical_json() {
+    let d = Config::default();
+    assert_eq!(d.quant.pattern_source, PatternSource::Predicted);
+    let canon = d.canonical_json();
+    assert_eq!(
+        canon.matches(r#""pattern_source":"predicted""#).count(),
+        1,
+        "{canon}"
+    );
+    let old = Config::from_json(r#"{"quant":{"pattern_source":"extracted"}}"#).unwrap();
+    assert!(old.quant.pattern_source.is_extracted());
+    let old = old.canonical_json();
+    assert!(!old.contains("pattern_source"), "{old}");
+    assert_eq!(
+        old.len() + r#","pattern_source":"predicted""#.len(),
+        canon.len()
+    );
+    for v in ["predicted", "blend"] {
+        let on = Config::from_json(&format!(r#"{{"quant":{{"pattern_source":"{v}"}}}}"#)).unwrap();
+        assert!(on.validate().is_ok());
+        let c = on.canonical_json();
+        assert!(c.contains(&format!(r#""pattern_source":"{v}""#)), "{c}");
+    }
+    assert!(Config::from_json(r#"{"quant":{"pattern_source":"empirical"}}"#).is_err());
+}
+
 /// The profile-centred window, the pattern rules and the stable-set normalisation parse,
 /// stay out of the canonical configuration at their defaults, and are refused where their
 /// window or their inputs do not exist.
@@ -2086,14 +2116,14 @@ fn needs_cross_run_fit_is_any_of_the_three_keys() {
 /// time records it (main 69468bb, with `q_filter` at its default).
 const PREVIOUS_DEFAULT_QUANT: &str = r#""quant":{"q_threshold":0.01,"top_n_fragments":3,"top_n_peptides":3,"rollup":"top_n_sum","bound_peak":true,"peak_fraction":0.16666666666666666,"peak_grace":1,"peak_window_mode":"per_candidate","reliable_q":0.001,"q_filter":"peptide_q","interference_envelope":false,"fragment_selection":"observed_area","fixed_scan_halfwidth":3,"baseline_subtract":false,"baseline_flank_scans":12,"baseline_quantile":0.25,"fixed_window_s":0.0}"#;
 
-/// A configuration that sets the four previous defaults explicitly quantifies with the
+/// A configuration that sets the five previous defaults explicitly quantifies with the
 /// previous values and keeps the previous canonical configuration, hence the previous
 /// config hash, byte for byte.
 #[test]
 fn the_previous_quant_defaults_are_reproduced_by_setting_them() {
     let legacy = Config::from_json(
         r#"{"quant":{"window_centre":"apex","fragment_selection":"observed_area",
-                "baseline_subtract":false,"normalisation":"off"}}"#,
+                "baseline_subtract":false,"normalisation":"off","pattern_source":"extracted"}}"#,
     )
     .unwrap();
     let prev = QuantConfig::previous_defaults();

@@ -203,6 +203,7 @@ fn quantify(
         cross_run: fit,
         export_cross_run: fragment.is_some(),
         first_pass_ids: None,
+        pattern_fragments: None,
         q1: None,
     })
     .unwrap();
@@ -527,6 +528,7 @@ fn the_fragment_account_of_a_pattern_rule_names_the_fitted_fragments() {
         cross_run: Some(&fit),
         export_cross_run: false,
         first_pass_ids: None,
+        pattern_fragments: None,
         q1: None,
     })
     .unwrap();

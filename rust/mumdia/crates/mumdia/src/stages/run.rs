@@ -571,6 +571,7 @@ pub fn run(p: RunParams) -> Result<()> {
                 pair_linked: false,
                 overrides: None,
                 frag_intensity_overrides: None,
+                out_fragments_predicted: None,
             })?;
             info!(
                 library = st.library_precursors,
@@ -899,6 +900,9 @@ pub fn run(p: RunParams) -> Result<()> {
         );
     }
     info!(stage = %"quant", "run: stage start");
+    // A single run has no second pass: the chromatograms carry the library's own intensities.
+    let mut qcfg = cfg.quant.clone();
+    qcfg.pattern_source = mumdia_core::config::PatternSource::Extracted;
     let wq = quant::run_hashed(quant::QuantParams {
         psms_scored: &scored,
         chromatograms: &chrom,
@@ -907,11 +911,12 @@ pub fn run(p: RunParams) -> Result<()> {
         out_fragment: Some(&frag_q),
         out_peak_bounds: None,
         out_quant_fragments: quant_frags.as_deref(),
-        cfg: &cfg.quant,
+        cfg: &qcfg,
         config_hash: &ch,
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        pattern_fragments: None,
         // `quant.q1_fragments` / `quant.q1_cycle_halfwidth`: the extracted rows' decisions
         // and the sweep of the spectra.
         q1: cfg

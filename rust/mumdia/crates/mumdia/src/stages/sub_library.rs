@@ -65,6 +65,10 @@ pub struct SubLibraryParams<'a> {
     /// indexed in each candidate's `lib_fragments` row order. When `None`, `predicted_intensity`
     /// is copied unchanged.
     pub frag_intensity_overrides: Option<&'a HashMap<u32, Vec<f32>>>,
+    /// A second fragments table: the rows of `out_fragments`, in its order, with the
+    /// library's `predicted_intensity` (no `frag_intensity_overrides`). `quant.pattern_source`
+    /// reads it.
+    pub out_fragments_predicted: Option<&'a str>,
 }
 
 /// One kept row's new values ([`SubLibraryParams::overrides`]): its `predicted_irt`, and its
@@ -265,24 +269,14 @@ pub fn run(p: SubLibraryParams) -> Result<SubLibraryStats> {
     } else {
         None
     };
-    let frag_rows = match selective_plan {
-        Some(plan) => write_selected_fragments(
-            &ft,
-            p.fragments,
-            p.out_fragments,
-            &new_id,
-            &plan,
-            p.frag_intensity_overrides,
-        )?,
-        None => write_all_fragments(
-            &ft,
-            p.fragments,
-            p.out_fragments,
-            &new_id,
-            n,
-            p.frag_intensity_overrides,
-        )?,
+    let write = |out: &str, ov: Option<&HashMap<u32, Vec<f32>>>| match &selective_plan {
+        Some(plan) => write_selected_fragments(&ft, p.fragments, out, &new_id, plan, ov),
+        None => write_all_fragments(&ft, p.fragments, out, &new_id, n, ov),
     };
+    let frag_rows = write(p.out_fragments, p.frag_intensity_overrides)?;
+    if let Some(out) = p.out_fragments_predicted {
+        write(out, None)?;
+    }
     if frag_rows == 0 {
         warn!(
             fragments = %p.fragments,
@@ -858,6 +852,7 @@ mod tests {
             pair_linked: false,
             overrides: Some(&irt),
             frag_intensity_overrides: None,
+            out_fragments_predicted: None,
         })
         .unwrap();
         let out = TableFile::open(&op).unwrap();
@@ -894,6 +889,7 @@ mod tests {
             pair_linked: false,
             overrides: Some(&map),
             frag_intensity_overrides: None,
+            out_fragments_predicted: None,
         })
         .unwrap();
         let out = TableFile::open(&op).unwrap();
@@ -926,6 +922,7 @@ mod tests {
             pair_linked: true,
             overrides: None,
             frag_intensity_overrides: None,
+            out_fragments_predicted: None,
         })
         .unwrap();
         assert_eq!(st.precursors, 4, "both members of pairs 0 and 2");
@@ -962,6 +959,7 @@ mod tests {
             pair_linked: false,
             overrides: None,
             frag_intensity_overrides: None,
+            out_fragments_predicted: None,
         })
         .unwrap();
         assert_eq!(st2.precursors, 2);
@@ -994,6 +992,7 @@ mod tests {
             pair_linked,
             overrides: None,
             frag_intensity_overrides: None,
+            out_fragments_predicted: None,
         };
         let err = run(params(true)).unwrap_err().to_string();
         assert!(err.contains("no peptidoform_id is shared"), "{err}");
@@ -1207,6 +1206,7 @@ mod tests {
             pair_linked: false,
             overrides: Some(&irt),
             frag_intensity_overrides: None,
+            out_fragments_predicted: None,
         };
         let runs = kept_runs(&keep).unwrap();
         assert!(
@@ -1251,6 +1251,7 @@ mod tests {
             pair_linked: true,
             overrides: None,
             frag_intensity_overrides: None,
+            out_fragments_predicted: None,
         })
         .unwrap_err()
         .to_string();
@@ -1278,6 +1279,7 @@ mod tests {
             .collect();
         let op_all = path("op_all.parquet");
         let of_all = path("of_all.parquet");
+        let of_pred = path("of_pred.parquet");
         run(SubLibraryParams {
             precursors: &p_small,
             fragments: &f_small,
@@ -1287,12 +1289,20 @@ mod tests {
             pair_linked: false,
             overrides: None,
             frag_intensity_overrides: Some(&ov),
+            out_fragments_predicted: Some(&of_pred),
         })
         .unwrap();
         let out_all = TableFile::open(&of_all).unwrap();
         assert_eq!(
             out_all.f32("predicted_intensity").unwrap(),
             vec![0.5, 0.5, 0.125, 0.875, 0.5, 0.5, 0.9, 0.1]
+        );
+        // The predicted copy: the same rows in the same order, the library's intensities.
+        let out_pred = TableFile::open(&of_pred).unwrap();
+        assert_eq!(out_pred.f32("predicted_intensity").unwrap(), vec![0.5; 8]);
+        assert_eq!(
+            out_pred.u32("candidate_id").unwrap(),
+            out_all.u32("candidate_id").unwrap()
         );
 
         // 2. Selective path: 512 sorted candidates (8 fragments each = 4096 rows, 512-row groups),
@@ -1373,6 +1383,7 @@ mod tests {
             pair_linked: false,
             overrides: None,
             frag_intensity_overrides: Some(&ov_sel),
+            out_fragments_predicted: None,
         })
         .unwrap();
         let out_sel = TableFile::open(&of_sel).unwrap();

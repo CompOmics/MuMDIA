@@ -733,6 +733,9 @@ Options:
       --spectra-ms2 <SPECTRA_MS2>
           `quant.q1_fragments` / `quant.q1_cycle_halfwidth`: the run's spectra_ms2 (v3 records the Q1 step and cycle of every sample). Required with either key on, read only then
 
+      --pattern-fragments <PATTERN_FRAGMENTS>
+          `quant.pattern_source = predicted` (the default) or `blend`: a library fragments table (`candidate_id`, `name`, `predicted_intensity`) whose intensity replaces, or is blended with, each chromatogram row's for the same candidate and fragment name; a row without a match keeps its own. `run-experiment` passes the second pass's `second_pass/library/lib_fragments_predicted.parquet`. Give it to every pass of the cross-run step (`--export-cross-run` and `--cross-run-from`). Refused under `quant.pattern_source = extracted`
+
       --config <CONFIG>
 ```
 
