@@ -67,7 +67,7 @@ undocumented on purpose; those fields are counted under "Coverage".
 | [`features`](#features) | `FeaturesConfig` | 16 | [docs/10_features.md](10_features.md) |
 | [`compete`](#compete) | `CompeteConfig` | 6 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
 | [`rescore`](#rescore) | `RescoreConfig` | 35 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
-| [`quant`](#quant) | `QuantConfig` | 35 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
+| [`quant`](#quant) | `QuantConfig` | 36 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
 | [`mbr`](#mbr) | `MbrConfig` | 14 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
 | [`experiment`](#experiment) | `ExperimentConfig` | 5 | [docs/01_overview_and_dataflow.md](01_overview_and_dataflow.md) |
 | [`groups`](#groups) | `GroupsConfig` | 9 |  |
@@ -522,6 +522,7 @@ Composable per-claimant weight cues for `PeakClaim::CoelutionMultiCue` (the modu
 | `huber_two_sided` | `bool` | `true` |  | The pattern rules (`pattern_fit`, `pattern_profile`): down-weight a sample or a fragment area that lies more than one standard deviation from the model on either side. With `false` only signal above the model is down-weighted (interference adds, it does not remove), so a fragment that lost signal in one run pulls the quantity down at full weight. The winsorising stays one-sided. Default true; `false` is the rule before it and is omitted from the canonical configuration. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `false` (docs/12, "Two-sided Huber"). |
 | `profile_centre_scaled` | `bool` | `true` |  | `quant.window_centre = profile`: accumulate `sqrt(pred) * inten^0.25` instead of raw intensity across the top-6 predicted fragments when choosing the profile window shift. Scale-invariant (needs no cross-run dispersion, so pass 1 and pass 2 centre identically) and prevents a single strongly interfered fragment from pulling the window onto an adjacent peak. Default `true`; `false` restores the unweighted intensity sum and is omitted from the canonical configuration. A configuration whose `window_centre` is not `profile` and that does not set the key gets `false` (docs/12, "Scale-invariant profile window centering"). |
 | `pattern_coelution_weight` | `bool` | `true` |  | The pattern rules (`pattern_fit`, `pattern_profile`): weight each fragment in Level 2 by `0.35 + 0.65 * clamp(pc_bar, 0, 1)`, where `pc_bar` is the `sqrt(area)`-weighted cross-run mean Pearson correlation between the fragment's winsorised pass-1 trace and the scale-free pass-1 elution profile (constant across runs per candidate and fragment, zero run-to-run weight jitter). Default `true`; `false` keeps unit fragment weights and is omitted from the canonical configuration. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `false` (docs/12, "Cross-run co-elution fragment weights"). |
+| `pattern_elution_kernel` | `PatternElutionKernel` | `flat_top` |  | The pattern rules (`pattern_fit`, `pattern_profile`): integrate winsorised pass-2 traces with a symmetrised Nyquist-safe flat-top cross-run elution kernel (`flat_top`, default), or uniform trapezoid weights (`off`, omitted from canonical JSON). `flat_top` pools pass-1 scale-free elution profiles across runs with `sqrt(area)` weights, symmetrises around the window centre, fixes the 3-sample core (`mid-1..=mid+1`) to 1.0 to avoid discrete sampling-phase aliasing on narrow peaks, and attenuates outer flanks by `(g_ft + 0.05)^0.50` normalised to unit profile-weighted mean. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `off` (docs/12, "Flat-top cross-run elution kernel"). |
 
 ## mbr
 
@@ -1057,6 +1058,17 @@ Which runs the cross-run size factors are estimated over. See `QuantConfig::norm
 | `condition` |  | Median-ratio factors estimated within each condition's runs. |
 | `none` |  | No size factor: the raw per-run quantities. |
 
+### `PatternElutionKernel`
+
+(rust/mumdia/crates/mumdia-core/src/config.rs)
+
+Cross-run elution kernel mode for `quant.pattern_elution_kernel`.
+
+| Value | Default | Description |
+|---|---|---|
+| `off` |  | Disabled: uniform trapezoid integration, omitted from canonical JSON. |
+| `flat_top` | yes | Symmetrised flat-top 3-scan core (`alpha = 0.50`), `sqrt(area)` cross-run pooling. |
+
 ### `PatternSource`
 
 (rust/mumdia/crates/mumdia-core/src/config.rs)
@@ -1474,6 +1486,6 @@ instead of looking like an absent field.
 
 ## Coverage
 
-24 structs and 371 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 51 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
+24 structs and 372 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 52 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
 
 31 field(s) carry a gating marker in their doc comment. 48 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.

@@ -4195,6 +4195,23 @@
       "source_struct": "QuantConfig"
     },
     {
+      "path": "quant.pattern_elution_kernel",
+      "name": "pattern_elution_kernel",
+      "section": "quant",
+      "rust_type": "PatternElutionKernel",
+      "kind": "enum",
+      "optional": false,
+      "default": "flat_top",
+      "default_text": "`flat_top`",
+      "help": "The pattern rules (`pattern_fit`, `pattern_profile`): integrate winsorised pass-2 traces with a symmetrised Nyquist-safe flat-top cross-run elution kernel (`flat_top`, default), or uniform trapezoid weights (`off`, omitted from canonical JSON). `flat_top` pools pass-1 scale-free elution profiles across runs with `sqrt(area)` weights, symmetrises around the window centre, fixes the 3-sample core (`mid-1..=mid+1`) to 1.0 to avoid discrete sampling-phase aliasing on narrow peaks, and attenuates outer flanks by `(g_ft + 0.05)^0.50` normalised to unit profile-weighted mean. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `off` (docs/12, \"Flat-top cross-run elution kernel\").",
+      "gates": [],
+      "source_struct": "QuantConfig",
+      "choices": [
+        "off",
+        "flat_top"
+      ]
+    },
+    {
       "path": "mbr.strategy",
       "name": "strategy",
       "section": "mbr",

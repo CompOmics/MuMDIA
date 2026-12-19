@@ -75,6 +75,10 @@ pub const DISPERSION_MIN_RUNS: usize = 3;
 const DISPERSION_MIN_FRAGMENTS: usize = 3;
 /// Floor of the fixed cross-run co-elution fragment weight (`fl + (1 - fl) * clamp(pc, 0, 1)`).
 pub const ELUTION_CORR_FLOOR: f64 = 0.35;
+/// Floor added to the symmetrised flat-top pooled elution profile before raising to `alpha`.
+pub const ELUTION_KERNEL_EPS: f64 = 0.05;
+/// Exponent of the symmetrised flat-top cross-run elution kernel (`quant.pattern_elution_kernel`).
+pub const ELUTION_FLATTOP_ALPHA: f64 = 0.50;
 /// Scale-free Level-1 relative noise floor used in pass 1 before `phi` is estimated.
 const PASS1_SCALEFREE_FLOOR: f64 = 0.02;
 
@@ -100,6 +104,9 @@ pub struct PatternFit {
     /// `quant.pattern_coelution_weight`: `sqrt(area)`-weighted cross-run co-elution correlation
     /// per candidate and fragment name. Empty when the key is off.
     pub pc_bar: BTreeMap<u32, BTreeMap<String, f64>>,
+    /// `quant.pattern_elution_kernel`: peak-normalised cross-run pooled elution profile per
+    /// candidate (`sqrt(area)` run weights). Empty when the key is off.
+    pub gbar: BTreeMap<u32, Vec<f64>>,
 }
 
 impl PatternFit {
@@ -498,6 +505,49 @@ pub fn pass1_elution_summary(
     }
 }
 
+/// Cross-run elution kernel and fixed co-elution weights applied in pass 2 of `pattern_fit`.
+pub struct ElutionKernel<'a> {
+    /// Peak-normalised cross-run pooled elution profile of length `nt` (`None`: uniform kernel).
+    pub gbar: Option<&'a [f64]>,
+    /// Fixed per-slot co-elution weights in `[0, 1]`; empty means all 1.
+    pub frag_weight: &'a [f64],
+    /// Exponent applied to `(flattop_core_profile(symmetrise_profile(gbar)) + ELUTION_KERNEL_EPS)`.
+    pub alpha: f64,
+}
+
+/// Symmetrise a pooled elution profile around the window centre and re-normalise to peak 1.
+pub fn symmetrise_profile(g: &[f64]) -> Vec<f64> {
+    let n = g.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0.0f64; n];
+    for t in 0..n {
+        out[t] = 0.5 * (g[t].max(0.0) + g[n - 1 - t].max(0.0));
+    }
+    let mx = out.iter().copied().fold(0.0f64, f64::max);
+    if mx > 0.0 {
+        for v in &mut out {
+            *v /= mx;
+        }
+    }
+    out
+}
+
+/// Nyquist-safe flat-top core profile: symmetrised `gbar` with the 3-scan core (`mid-1..=mid+1`)
+/// set to `1.0`, eliminating discrete sampling-phase aliasing while attenuating outer flanks.
+pub fn flattop_core_profile(g_sym: &[f64]) -> Vec<f64> {
+    let mut out = g_sym.to_vec();
+    let n = out.len();
+    if n >= 3 {
+        let mid = n / 2;
+        out[mid - 1] = 1.0;
+        out[mid] = 1.0;
+        out[mid + 1] = 1.0;
+    }
+    out
+}
+
 /// One candidate in one run, ready for the pattern rules.
 pub struct PatternInput<'a> {
     /// Window samples, row-major `[slot][t]`, `t` over the `2h + 1` window samples; 0 for a
@@ -530,7 +580,7 @@ pub fn pattern_quantity(
     floor: f64,
     two_sided: bool,
 ) -> PatternQuantity {
-    pattern_quantity_weighted(inp, phi, phi_cell, profile, floor, two_sided, &[])
+    pattern_quantity_with_kernel(inp, phi, phi_cell, profile, floor, two_sided, None)
 }
 
 /// [`pattern_quantity`] with optional fixed per-fragment co-elution weights in Level 2
@@ -543,6 +593,28 @@ pub fn pattern_quantity_weighted(
     floor: f64,
     two_sided: bool,
     frag_weight: &[f64],
+) -> PatternQuantity {
+    if frag_weight.is_empty() {
+        return pattern_quantity_with_kernel(inp, phi, phi_cell, profile, floor, two_sided, None);
+    }
+    let k = ElutionKernel {
+        gbar: None,
+        frag_weight,
+        alpha: ELUTION_FLATTOP_ALPHA,
+    };
+    pattern_quantity_with_kernel(inp, phi, phi_cell, profile, floor, two_sided, Some(&k))
+}
+
+/// [`pattern_quantity`] with an optional symmetrised flat-top elution kernel and fixed
+/// per-fragment co-elution weights. `kernel = None` is bit-identical to [`pattern_quantity`].
+pub fn pattern_quantity_with_kernel(
+    inp: &PatternInput,
+    phi: f64,
+    phi_cell: f64,
+    profile: bool,
+    floor: f64,
+    two_sided: bool,
+    kernel: Option<&ElutionKernel<'_>>,
 ) -> PatternQuantity {
     let nt = inp.rt.len();
     let nf = inp.pred.len();
@@ -624,6 +696,39 @@ pub fn pattern_quantity_weighted(
     if profile {
         return finish(weighted_area(&g, &tw));
     }
+    // Optional cross-run symmetrised flat-top elution kernel and fixed fragment weights.
+    let (tw_eff, frag_w): (Vec<f64>, &[f64]) = match kernel {
+        Some(k) => {
+            let gbar_ok = k
+                .gbar
+                .filter(|gb| gb.len() == nt && gb.iter().any(|&v| v > 0.0));
+            let tw_k = match gbar_ok {
+                Some(gb) => {
+                    let g_sym = symmetrise_profile(gb);
+                    let g_ft = flattop_core_profile(&g_sym);
+                    let kern: Vec<f64> = g_ft
+                        .iter()
+                        .map(|&v| (v.max(0.0) + ELUTION_KERNEL_EPS).powf(k.alpha))
+                        .collect();
+                    let mut num = 0.0f64;
+                    let mut den = 0.0f64;
+                    for (&kv, &gv) in kern.iter().zip(&g_ft) {
+                        let gp = gv.max(1e-6);
+                        num += kv * gp;
+                        den += gp;
+                    }
+                    let mean_k = (num / den.max(1e-6)).max(1e-6);
+                    tw.iter()
+                        .zip(&kern)
+                        .map(|(&w, &kv)| w * (kv / mean_k))
+                        .collect()
+                }
+                None => tw.clone(),
+            };
+            (tw_k, k.frag_weight)
+        }
+        None => (tw, &[]),
+    };
     // Winsorise every cell of S at the model plus one standard deviation, and integrate.
     let mut a = vec![0.0f64; nf];
     let mut row = vec![0.0f64; nt];
@@ -638,20 +743,14 @@ pub fn pattern_quantity_weighted(
             };
         }
         a[f] = if fit[f] {
-            weighted_area(&row, &tw)
+            weighted_area(&row, &tw_eff)
         } else {
             0.0
         };
     }
     // Level 2: the areas against the pattern.
     finish(fit_areas_weighted(
-        &a,
-        &pp,
-        &fit,
-        frag_weight,
-        phi,
-        floor,
-        two_sided,
+        &a, &pp, &fit, frag_w, phi, floor, two_sided,
     ))
 }
 
@@ -777,7 +876,7 @@ fn dispersion_finite(runs: &[Vec<CandidateRun>]) -> Option<(f64, usize, usize)> 
 /// that do not vary). `keep_areas` keeps every candidate's areas for
 /// [`PatternFit::snr_med`] (`quant.trace_tol_min_snr`).
 pub fn fit_pattern(fragment_tables: &[String], keep_areas: bool) -> Result<Option<PatternFit>> {
-    fit_pattern_with_coelution(fragment_tables, keep_areas, false)
+    fit_pattern_with_elution(fragment_tables, keep_areas, false, false)
 }
 
 /// [`fit_pattern`] with optional pooling of pass-1 co-elution correlations
@@ -787,11 +886,23 @@ pub fn fit_pattern_with_coelution(
     keep_areas: bool,
     read_coelution: bool,
 ) -> Result<Option<PatternFit>> {
+    fit_pattern_with_elution(fragment_tables, keep_areas, read_coelution, false)
+}
+
+/// [`fit_pattern`] with optional pooling of pass-1 co-elution correlations (`read_coelution`)
+/// and pass-1 elution profiles (`read_profile`), each weighted across runs by `sqrt(area)`.
+pub fn fit_pattern_with_elution(
+    fragment_tables: &[String],
+    keep_areas: bool,
+    read_coelution: bool,
+    read_profile: bool,
+) -> Result<Option<PatternFit>> {
     let mut names: BTreeMap<String, u32> = BTreeMap::new();
     let mut runs: Vec<Vec<CandidateRun>> = Vec::with_capacity(fragment_tables.len());
     let mut observed: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
     let mut spacings: Vec<f64> = Vec::new();
     let mut pc_acc: BTreeMap<u32, BTreeMap<String, (f64, f64)>> = BTreeMap::new();
+    let mut g_acc: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
     for path in fragment_tables {
         let t = TableFile::open(path)?;
         let need = |col: &str| -> anyhow::Error {
@@ -814,6 +925,17 @@ pub fn fit_pattern_with_coelution(
                 .map_err(|_| need("elution_run_weight"))?;
             let ec = t.f64("elution_corr").map_err(|_| need("elution_corr"))?;
             Some((rw, ec))
+        } else {
+            None
+        };
+        let prof_cols = if read_profile {
+            let ep = t
+                .list_f32_flat("elution_profile")
+                .map_err(|_| need("elution_profile"))?;
+            let ga = t
+                .f64("elution_g_area")
+                .map_err(|_| need("elution_g_area"))?;
+            Some((ep, ga))
         } else {
             None
         };
@@ -862,6 +984,21 @@ pub fn fit_pattern_with_coelution(
                         }
                     }
                 }
+                if let Some(((ep_off, ep_vals), ga)) = &prof_cols {
+                    let g_area = ga[i];
+                    let ep = &ep_vals[ep_off[i]..ep_off[i + 1]];
+                    if g_area.is_finite() && g_area > 0.0 && !ep.is_empty() {
+                        let gw = g_area.sqrt();
+                        let acc = g_acc.entry(c).or_insert_with(|| vec![0.0; ep.len()]);
+                        if acc.len() == ep.len() {
+                            for (a_t, &v_t) in acc.iter_mut().zip(ep) {
+                                if v_t.is_finite() {
+                                    *a_t += gw * (v_t as f64);
+                                }
+                            }
+                        }
+                    }
+                }
                 run.push(CandidateRun { cid: c, areas });
             }
             i = j;
@@ -900,6 +1037,16 @@ pub fn fit_pattern_with_coelution(
             pc_bar.insert(c, out_m);
         }
     }
+    let mut gbar: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
+    for (c, mut v) in g_acc {
+        let mx = v.iter().copied().fold(0.0f64, f64::max);
+        if mx > 0.0 {
+            for x in &mut v {
+                *x /= mx;
+            }
+            gbar.insert(c, v);
+        }
+    }
     Ok(Some(PatternFit {
         phi,
         dt,
@@ -909,6 +1056,7 @@ pub fn fit_pattern_with_coelution(
         areas,
         names: ids,
         pc_bar,
+        gbar,
     }))
 }
 
@@ -1239,6 +1387,102 @@ mod tests {
         assert!(
             (q_w - q_true).abs() < (q_unw - q_true).abs(),
             "expected weighted {q_w} closer to {q_true} than {q_unw}"
+        );
+    }
+
+    #[test]
+    fn flattop_elution_kernel_is_phase_invariant_and_attenuates_flank_interference() {
+        let g_asym = [0.0, 0.02, 0.4, 1.0, 0.1, 0.0, 0.0];
+        let g_sym = symmetrise_profile(&g_asym);
+        for t in 0..7 {
+            assert!((g_sym[t] - g_sym[6 - t]).abs() < 1e-12);
+        }
+        let g_ft = flattop_core_profile(&g_sym);
+        assert_eq!((g_ft[2], g_ft[3], g_ft[4]), (1.0, 1.0, 1.0));
+        assert!(g_ft[0] < 0.05 && g_ft[6] < 0.05);
+
+        // Nyquist phase invariance: a narrow 1-scan peak at t=2, t=3, or t=4 yields the exact
+        // same flat-top weighted quantity.
+        let pred = [1.0f32, 0.8, 0.6];
+        let rt = [0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0];
+        let p = pattern_intensity(&pred);
+        let elig = [true; 3];
+        let ek = ElutionKernel {
+            gbar: Some(&g_asym),
+            frag_weight: &[],
+            alpha: ELUTION_FLATTOP_ALPHA,
+        };
+        let mut qs = Vec::new();
+        for apex in [2usize, 3, 4] {
+            let mut x = vec![0.0f64; 3 * 7];
+            for (f, &pf) in p.iter().enumerate() {
+                x[f * 7 + apex] = 1000.0 * pf;
+            }
+            let inp = PatternInput {
+                x: &x,
+                rt: &rt,
+                pred: &pred,
+                eligible: &elig,
+                masked: &[],
+            };
+            qs.push(
+                pattern_quantity_with_kernel(&inp, 10.0, 2.0, false, 1.0, true, Some(&ek))
+                    .0
+                    .unwrap(),
+            );
+        }
+        assert!((qs[0] - qs[1]).abs() < 1e-9 * qs[1], "t=2 vs t=3: {qs:?}");
+        assert!((qs[2] - qs[1]).abs() < 1e-9 * qs[1], "t=4 vs t=3: {qs:?}");
+
+        // Flank interference at t=0 and t=6 is strongly suppressed relative to uniform trapezoid.
+        let g_peak = [0.0, 0.05, 0.4, 1.0, 0.4, 0.05, 0.0];
+        let mut x_clean = Vec::new();
+        let mut x_flank = Vec::new();
+        for &pf in &p {
+            for (t, &gt) in g_peak.iter().enumerate() {
+                let c = 100.0 * pf * gt;
+                x_clean.push(c);
+                x_flank.push(c + if t == 0 || t == 6 { 40.0 * pf } else { 0.0 });
+            }
+        }
+        let inp_clean = PatternInput {
+            x: &x_clean,
+            rt: &rt,
+            pred: &pred,
+            eligible: &elig,
+            masked: &[],
+        };
+        let inp_flank = PatternInput {
+            x: &x_flank,
+            rt: &rt,
+            pred: &pred,
+            eligible: &elig,
+            masked: &[],
+        };
+        let q_raw_c = pattern_quantity(&inp_clean, 10.0, 2.0, false, 1.0, true)
+            .0
+            .unwrap();
+        let q_raw_f = pattern_quantity(&inp_flank, 10.0, 2.0, false, 1.0, true)
+            .0
+            .unwrap();
+        let ek2 = ElutionKernel {
+            gbar: Some(&g_peak),
+            frag_weight: &[],
+            alpha: ELUTION_FLATTOP_ALPHA,
+        };
+        let q_ft_c =
+            pattern_quantity_with_kernel(&inp_clean, 10.0, 2.0, false, 1.0, true, Some(&ek2))
+                .0
+                .unwrap();
+        let q_ft_f =
+            pattern_quantity_with_kernel(&inp_flank, 10.0, 2.0, false, 1.0, true, Some(&ek2))
+                .0
+                .unwrap();
+        let err_raw = (q_raw_f / q_raw_c).ln().abs();
+        let err_ft = (q_ft_f / q_ft_c).ln().abs();
+        assert!(
+            err_ft < 0.5 * err_raw,
+            "expected flat-top flank error {err_ft} << raw {err_raw}"
         );
     }
 }

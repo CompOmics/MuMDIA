@@ -4076,6 +4076,17 @@ pub struct QuantConfig {
     /// co-elution fragment weights").
     #[serde(skip_serializing_if = "is_false")]
     pub pattern_coelution_weight: bool,
+    /// The pattern rules (`pattern_fit`, `pattern_profile`): integrate winsorised pass-2 traces
+    /// with a symmetrised Nyquist-safe flat-top cross-run elution kernel (`flat_top`, default),
+    /// or uniform trapezoid weights (`off`, omitted from canonical JSON). `flat_top` pools
+    /// pass-1 scale-free elution profiles across runs with `sqrt(area)` weights, symmetrises
+    /// around the window centre, fixes the 3-sample core (`mid-1..=mid+1`) to 1.0 to avoid
+    /// discrete sampling-phase aliasing on narrow peaks, and attenuates outer flanks by
+    /// `(g_ft + 0.05)^0.50` normalised to unit profile-weighted mean. A configuration whose
+    /// fragment rule is not a pattern rule and that does not set the key gets `off` (docs/12,
+    /// "Flat-top cross-run elution kernel").
+    #[serde(skip_serializing_if = "PatternElutionKernel::is_off")]
+    pub pattern_elution_kernel: PatternElutionKernel,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
     /// configuration: [`Config::from_json`] fills it, and [`Config::resolve_quant_recipe`]
     /// reads it to tell a default that does not fit the rest of the configuration (replaced,
@@ -4091,6 +4102,24 @@ pub struct QuantConfig {
     pub resolved: Vec<QuantResolved>,
 }
 
+/// Cross-run elution kernel mode for `quant.pattern_elution_kernel`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatternElutionKernel {
+    /// Disabled: uniform trapezoid integration, omitted from canonical JSON.
+    Off,
+    /// Symmetrised flat-top 3-scan core (`alpha = 0.50`), `sqrt(area)` cross-run pooling.
+    #[default]
+    FlatTop,
+}
+
+impl PatternElutionKernel {
+    /// Whether the kernel is off (omitted from canonical JSON).
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
 /// The keys of the quantification recipe a configuration file set explicitly. See
 /// [`QuantConfig::explicit`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -4102,6 +4131,7 @@ pub struct QuantExplicit {
     pub huber_two_sided: bool,
     pub profile_centre_scaled: bool,
     pub pattern_coelution_weight: bool,
+    pub pattern_elution_kernel: bool,
 }
 
 /// One default of the quantification recipe that [`Config::resolve_quant_recipe`] replaced.
@@ -4371,6 +4401,7 @@ impl QuantConfig {
             huber_two_sided: false,
             profile_centre_scaled: false,
             pattern_coelution_weight: false,
+            pattern_elution_kernel: PatternElutionKernel::Off,
             ..QuantConfig::default()
         }
     }
@@ -4383,6 +4414,16 @@ impl QuantConfig {
     /// `quant.trace_tol_min_snr` is above 0: the signal-to-noise rule of the pattern fit.
     pub fn snr_rule(&self) -> bool {
         self.trace_tol_min_snr > 0.0
+    }
+
+    /// Whether `quant.pattern_elution_kernel` is enabled.
+    pub fn uses_elution_kernel(&self) -> bool {
+        !self.pattern_elution_kernel.is_off()
+    }
+
+    /// Whether pass 1 must compute the scale-free elution summary.
+    pub fn needs_pass1_elution(&self) -> bool {
+        self.pattern_coelution_weight || self.uses_elution_kernel()
     }
 
     /// Whether quantification needs the cross-run step of `run-experiment`: a first quant
@@ -4555,6 +4596,7 @@ impl Default for QuantConfig {
             huber_two_sided: true,
             profile_centre_scaled: true,
             pattern_coelution_weight: true,
+            pattern_elution_kernel: PatternElutionKernel::FlatTop,
             explicit: QuantExplicit::default(),
             resolved: Vec::new(),
         }
@@ -6671,6 +6713,9 @@ impl Config {
             if !q.explicit.pattern_coelution_weight {
                 q.pattern_coelution_weight = false;
             }
+            if !q.explicit.pattern_elution_kernel {
+                q.pattern_elution_kernel = PatternElutionKernel::Off;
+            }
         }
         if q.window_centre != WindowCentre::Profile && !q.explicit.profile_centre_scaled {
             q.profile_centre_scaled = false;
@@ -6835,6 +6880,14 @@ impl Config {
                 "quant.pattern_coelution_weight acts in the pattern rules, so it needs \
                  quant.fragment_selection = pattern_fit or pattern_profile (got {:?}); set \
                  quant.pattern_coelution_weight = false.",
+                self.quant.fragment_selection
+            )));
+        }
+        if self.quant.uses_elution_kernel() && !self.quant.fragment_selection.uses_pattern_fit() {
+            return Err(Invalid(format!(
+                "quant.pattern_elution_kernel acts in the pattern rules, so it needs \
+                 quant.fragment_selection = pattern_fit or pattern_profile (got {:?}); set \
+                 quant.pattern_elution_kernel = \"off\".",
                 self.quant.fragment_selection
             )));
         }
@@ -8393,6 +8446,7 @@ fn quant_explicit_keys(s: &str) -> QuantExplicit {
         huber_two_sided: has("huber_two_sided"),
         profile_centre_scaled: has("profile_centre_scaled"),
         pattern_coelution_weight: has("pattern_coelution_weight"),
+        pattern_elution_kernel: has("pattern_elution_kernel"),
     }
 }
 

@@ -321,6 +321,16 @@ than a number. Both are recorded in every run's `manifest.json`.
   unchanged): ProteoBench Astral 0.2684 -> 0.2635, AIF 0.2659 -> 0.2664 (CV 15.2% -> 15.1%),
   Astral low input 0.2776 -> 0.2754, diaPASEF 0.2180 -> 0.2117. `false` restores unit weights
   and stays out of canonical JSON (docs/12, "Cross-run co-elution fragment weights").
+- **Nyquist-safe flat-top cross-run elution kernel (`quant.pattern_elution_kernel`, default
+  `flat_top`).** Pass 1 exports its scale-free elution profile and area; `fit_pattern` pools
+  `gbar` across runs with `sqrt(area)` weights; pass 2 symmetrises `gbar` around the window
+  centre, clamps the 3-sample core (`mid-1..=mid+1`) to `1.0` to prevent discrete sampling-phase
+  aliasing on narrow peaks, and integrates winsorised traces with unit-scaled
+  `(g_ft + 0.05)^0.50` weights. Quant-only rerun stacked on `profile_centre_scaled` and
+  `pattern_coelution_weight` (one seed, ratio counts unchanged): ProteoBench Astral
+  0.2635 -> 0.2617, AIF 0.2664 -> 0.2621, Astral low input 0.2754 -> 0.2720, diaPASEF
+  0.2117 -> 0.2030. `off` restores uniform trapezoid integration and stays out of canonical JSON
+  (docs/12, "Flat-top cross-run elution kernel").
 
 ### Changed
 

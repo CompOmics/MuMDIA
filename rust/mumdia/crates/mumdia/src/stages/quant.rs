@@ -21,7 +21,7 @@ use mumdia_io::report::{ArtifactReport, Written};
 use mumdia_io::table::{column_names, write_table, Col, ListF32, TableFile};
 
 use super::q1quant::{self, Q1QuantInputs, Q1Status};
-use super::quant_pattern::{self, PatternFit, PatternInput, PatternQuantity};
+use super::quant_pattern::{self, ElutionKernel, PatternFit, PatternInput, PatternQuantity};
 use crate::chromatograms::{Decoder, Layout, TraceCols};
 use rayon::prelude::*;
 use serde_json::json;
@@ -1152,7 +1152,9 @@ struct Applied {
     bg_fallback: u32,
     pattern: Option<PatternQuantity>,
     window_rt: Vec<f32>,
-    /// Pass-1 co-elution summary for `quant.pattern_coelution_weight` (empty when off).
+    /// Pass-1 elution summary (`quant.pattern_coelution_weight` / `quant.pattern_elution_kernel`).
+    elution_profile: Vec<f32>,
+    elution_g_area: f64,
     elution_run_weight: f64,
     elution_corr: Vec<f64>,
     /// Per fragment with flank samples, (exactly-zero, finite) flank samples
@@ -3376,6 +3378,8 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             // centre, for the export's areas and spacings and for the fitted quantity.
             let mut pattern: Option<PatternQuantity> = None;
             let mut window_rt: Vec<f32> = Vec::new();
+            let mut elution_profile: Vec<f32> = Vec::new();
+            let mut elution_g_area: f64 = 0.0;
             let mut elution_run_weight: f64 = 0.0;
             let mut elution_corr: Vec<f64> = Vec::new();
             if pattern_rule && (pattern_export || pattern_fit.is_some()) {
@@ -3425,13 +3429,15 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         };
                         oout[slot] = !store.rt(i).is_empty() && !masked;
                     }
-                    if p.cfg.pattern_coelution_weight {
+                    if p.cfg.needs_pass1_elution() {
                         let s = quant_pattern::pass1_elution_summary(
                             &x,
                             &rtw,
                             &index.slot_pred[index.slots(ci)],
                             cmask.as_deref().unwrap_or(&[]),
                         );
+                        elution_profile = s.g_norm;
+                        elution_g_area = s.g_area;
                         elution_run_weight = s.run_weight;
                         elution_corr = s.corr;
                     }
@@ -3457,7 +3463,20 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                     } else {
                         Vec::new()
                     };
-                    pattern = Some(quant_pattern::pattern_quantity_weighted(
+                    let ek = if p.cfg.uses_elution_kernel() || !frag_w.is_empty() {
+                        Some(ElutionKernel {
+                            gbar: p
+                                .cfg
+                                .uses_elution_kernel()
+                                .then(|| fit.gbar.get(&c).map(|v| v.as_slice()))
+                                .flatten(),
+                            frag_weight: &frag_w,
+                            alpha: quant_pattern::ELUTION_FLATTOP_ALPHA,
+                        })
+                    } else {
+                        None
+                    };
+                    pattern = Some(quant_pattern::pattern_quantity_with_kernel(
                         &PatternInput {
                             x: &x,
                             rt: &rtw,
@@ -3470,7 +3489,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         p.cfg.fragment_selection == FragmentSelection::PatternProfile,
                         if weak.contains(&c) { WEAK_FLOOR } else { 1.0 },
                         p.cfg.huber_two_sided,
-                        &frag_w,
+                        ek.as_ref(),
                     ));
                 }
             }
@@ -3482,6 +3501,8 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                 bg_fallback,
                 pattern,
                 window_rt,
+                elution_profile,
+                elution_g_area,
                 elution_run_weight,
                 elution_corr,
                 zero_counts,
@@ -3751,6 +3772,8 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         // The pattern export's columns, filled only under it.
         let (mut f_parea, mut f_pobs, mut f_prt) = (Vec::new(), Vec::new(), Vec::new());
         let export_coel = pattern_export && p.cfg.pattern_coelution_weight;
+        let export_prof = pattern_export && p.cfg.uses_elution_kernel();
+        let (mut f_eprof, mut f_ega) = (Vec::new(), Vec::new());
         let (mut f_erw, mut f_ecorr) = (Vec::new(), Vec::new());
         let mut f_flank_h: Vec<Vec<f64>> = vec![Vec::new(); CROSS_RUN_HALFWIDTHS];
         for (k, &c) in acc_cid.iter().enumerate() {
@@ -3792,6 +3815,14 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                             Vec::new()
                         });
                     }
+                    if export_prof {
+                        f_eprof.push(if slot == first_slot {
+                            applied[ci].elution_profile.clone()
+                        } else {
+                            Vec::new()
+                        });
+                        f_ega.push(applied[ci].elution_g_area);
+                    }
                     if export_coel {
                         f_erw.push(applied[ci].elution_run_weight);
                         f_ecorr.push(
@@ -3828,6 +3859,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             cols.push(Col::F64("pattern_area".into(), f_parea));
             cols.push(Col::Bool("observed".into(), f_pobs));
             cols.push(Col::ListF32("window_rt".into(), f_prt));
+            if export_prof {
+                cols.push(Col::ListF32("elution_profile".into(), f_eprof));
+                cols.push(Col::F64("elution_g_area".into(), f_ega));
+            }
             if export_coel {
                 cols.push(Col::F64("elution_run_weight".into(), f_erw));
                 cols.push(Col::F64("elution_corr".into(), f_ecorr));
@@ -4102,6 +4137,13 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         // `quant.pattern_coelution_weight`, only when a pattern rule quantified with it.
         if p.cfg.pattern_coelution_weight && pattern_fit.is_some() {
             params.insert("pattern_coelution_weight".to_string(), json!(true));
+        }
+        // `quant.pattern_elution_kernel`, only when enabled and a pattern rule quantified with it.
+        if p.cfg.uses_elution_kernel() && pattern_fit.is_some() {
+            params.insert(
+                "pattern_elution_kernel".to_string(),
+                json!(p.cfg.pattern_elution_kernel),
+            );
         }
         // `quant.q1_cycle_halfwidth`, only then, so every other report keeps its bytes.
         if let Some(w) = &cycle_win {
@@ -4660,10 +4702,11 @@ pub fn fit_cross_run(fragment_tables: &[String], cfg: &QuantConfig) -> Result<Cr
         bg
     });
     let pattern = if cfg.fragment_selection.uses_pattern_fit() {
-        let fit = quant_pattern::fit_pattern_with_coelution(
+        let fit = quant_pattern::fit_pattern_with_elution(
             fragment_tables,
             cfg.snr_rule(),
             cfg.pattern_coelution_weight,
+            cfg.uses_elution_kernel(),
         )?;
         match &fit {
             Some(f) => info!(

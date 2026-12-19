@@ -3014,10 +3014,11 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 Ok((ft, written.fragment.expect("out_fragment was set")))
             })?;
             let paths_b: Vec<String> = tables_b.iter().map(|(p, _)| p.clone()).collect();
-            fit.pattern = crate::stages::quant_pattern::fit_pattern_with_coelution(
+            fit.pattern = crate::stages::quant_pattern::fit_pattern_with_elution(
                 &paths_b,
                 qcfg.snr_rule(),
                 qcfg.pattern_coelution_weight,
+                qcfg.uses_elution_kernel(),
             )?;
             info!(
                 phi = fit.pattern.as_ref().map(|f| f.phi),
