@@ -742,13 +742,15 @@ Huber](#two-sided-huber-quanthuber_two_sided)):
 | `profile_centre_scaled` | `true` | `false` |
 | `pattern_coelution_weight` | `true` | `false` |
 | `pattern_elution_kernel` | `flat_top` | `off` |
+| `pattern_edge_baseline` | `true` | `false` |
 
-`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false, "profile_centre_scaled": false, "pattern_coelution_weight": false, "pattern_elution_kernel": "off"}`
-restores the quantities and the configuration hash of 0.20.1. A configuration that chooses a
-fragment rule other than a pattern rule and does not set `trace_tol_min_snr`,
-`huber_two_sided`, `pattern_coelution_weight`, or `pattern_elution_kernel` gets them off; one
-that chooses a `window_centre` other than `profile` and does not set `profile_centre_scaled`
-gets it off.
+`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false, "profile_centre_scaled": false, "pattern_coelution_weight": false, "pattern_elution_kernel": "off", "pattern_edge_baseline": false}`
+restores the quantities and the configuration hash of 0.20.1; setting only the last four keys
+off restores PR #468 byte for byte. A configuration that chooses a fragment rule other than a
+pattern rule and does not set `trace_tol_min_snr`, `huber_two_sided`,
+`pattern_coelution_weight`, `pattern_elution_kernel`, or `pattern_edge_baseline` gets them off;
+one that chooses a `window_centre` other than `profile` and does not set
+`profile_centre_scaled` gets it off.
 
 The pieces are described below ([Profile-centred window and pattern
 fit](#profile-centred-window-and-pattern-fit), [Cross-run
@@ -1400,6 +1402,47 @@ Ratio error falls on all four public sets and on all four experiments of an unpu
 Orbitrap known-ratio set (two acquisition methods, including long-cycle narrow peaks), without
 losing quantified precursors. Setting `pattern_elution_kernel = "off"` reproduces the prior
 stage byte for byte.
+
+##### Two-sided edge-baseline subtraction (`quant.pattern_edge_baseline`)
+
+Constant two-sided matrix background on a fragment trace compresses fold-changes without
+tripping Level-1 Huber weights when shared across the window. Ordinary least-squares `[gbar, 1]`
+subtraction inflates variance by `1 / Var(g)` on wide or noisy peaks. With
+`pattern_edge_baseline = true` (default since 2026-12-19), before integrating each winsorised
+pass-2 fragment trace `row`, the engine subtracts a damped two-sided edge baseline adjusted for
+the symmetrised cross-run elution height at the window edges:
+
+```text
+b_hat = 0.30 * max(0, min(row[0], row[nt - 1]) - g_sym[0] * max(row))
+row[t] <- max(0, row[t] - b_hat)
+```
+
+Subtracting `g_sym[0] * max(row)` prevents over-subtracting genuinely wide peaks whose tails are
+still elevated at `t = 0` and `t = nt - 1`, and the `0.30` damping factor avoids dividing by
+`Var(g)`. `false` disables edge-baseline subtraction and stays out of canonical JSON; a
+configuration on another fragment rule that does not set the key gets `false`, and an explicit
+`true` there is refused. The report records `params.pattern_edge_baseline` when applied.
+
+Quant-only rerun across the full four-stage stack on the four finished public known-ratio
+searches (one seed, identifications and ratio counts unchanged: 146,582; 99,115; 27,261;
+115,368):
+
+| set | measure | #468 default | PR 1 (`scaled`) | PR 2 (`+coel`) | PR 3 (`+flat_top`) | PR 4 (`+edge`, default) |
+|---|---|---|---|---|---|---|
+| ProteoBench Astral, 6 runs | error | 0.2686 | 0.2684 (-0.1%) | 0.2635 (-1.9%) | 0.2617 (-2.6%) | 0.2616 (-2.6%) |
+| | E. coli / CV | +0.294 / 15.8% | +0.293 / 15.8% | +0.245 / 16.4% | +0.217 / 16.8% | +0.216 / 16.9% |
+| ProteoBench AIF, 6 runs | error | 0.2671 | 0.2659 (-0.4%) | 0.2664 (-0.3%) | 0.2621 (-1.9%) | 0.2602 (-2.6%) |
+| | E. coli / CV | +0.146 / 15.2% | +0.152 / 15.2% | +0.149 / 15.1% | +0.155 / 15.0% | +0.155 / 15.0% |
+| Astral low input, 12 runs | error | 0.2785 | 0.2776 (-0.3%) | 0.2754 (-1.1%) | 0.2720 (-2.3%) | 0.2713 (-2.6%) |
+| | E. coli / CV | +0.324 / 21.5% | +0.326 / 21.2% | +0.269 / 22.0% | +0.236 / 22.5% | +0.235 / 22.6% |
+| ProteoBench diaPASEF, 6 runs | error | 0.2181 | 0.2180 (-0.0%) | 0.2117 (-2.9%) | 0.2030 (-6.9%) | 0.2032 (-6.8%) |
+| | E. coli / CV | +0.235 / 10.2% | +0.241 / 10.2% | +0.213 / 10.3% | +0.186 / 10.6% | +0.183 / 10.6% |
+
+The combined four-stage default lowers ratio error by -2.6% to -6.8% across all four public
+sets and lowers both ratio error and replicate CV on all four experiments of an unpublished
+Orbitrap known-ratio set (two acquisition methods), with zero loss of quantified precursors.
+Setting all four keys off reproduces PR #468 byte for byte (`tables_sha` verified). Open:
+seeds, a second diaPASEF set, protein level.
 
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
 
@@ -2186,6 +2229,9 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
 - `pattern_elution_kernel` (`flat_top`; `off` for uniform trapezoid): integrates winsorised
   pass-2 traces with a symmetrised Nyquist-safe flat-top 3-scan core elution kernel
   ([Flat-top cross-run elution kernel](#flat-top-cross-run-elution-kernel-quantpattern_elution_kernel)).
+- `pattern_edge_baseline` (`true`): subtracts a damped two-sided edge baseline adjusted for
+  `g_sym[0]` from winsorised pass-2 traces before integration
+  ([Two-sided edge-baseline subtraction](#two-sided-edge-baseline-subtraction-quantpattern_edge_baseline)).
 - `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 
 **`quant-lfq`** takes no config struct; `--method` (maxlfq/directlfq) and `--normalize`

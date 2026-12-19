@@ -1021,6 +1021,20 @@ about 1% on AIF and diaPASEF against the rule alone; both stay in by the maintai
 `{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false}` restores 0.20.1's
 quantities and hash.
 
+Since 2026-12-19 four further defaults refine the profile-centred window and pass-2 pattern fit
+(docs/12, "Scale-invariant profile window centering", "Cross-run co-elution fragment weights",
+"Flat-top cross-run elution kernel", "Two-sided edge-baseline subtraction"):
+`quant.profile_centre_scaled = true` (scores shift candidates with `sqrt(pred) * inten^0.25`),
+`quant.pattern_coelution_weight = true` (fixed cross-run `sqrt(area)`-pooled co-elution weights
+`0.35 + 0.65 * clamp(pc_bar, 0, 1)` in Level 2), `quant.pattern_elution_kernel = "flat_top"`
+(symmetrised cross-run elution kernel with a flat 3-sample core `mid-1..=mid+1 = 1.0` and
+`(g_ft + 0.05)^0.50` flanks), and `quant.pattern_edge_baseline = true` (damped two-sided
+`g_sym[0]`-adjusted edge-baseline subtraction, `lambda = 0.30`). Identifications and quantified
+precursor counts are unchanged. Quant-only rerun against PR #468 (one seed, species-weighted
+|eps|): ProteoBench Astral 0.2686 -> 0.2616 (-2.6%), AIF 0.2671 -> 0.2602 (-2.6%), Astral low
+input 0.2785 -> 0.2713 (-2.6%), diaPASEF 0.2181 -> 0.2032 (-6.8%). Setting all four keys off
+restores PR #468 byte for byte.
+
 Use Parquet quantities for analysis; TSV values are rounded for presentation.
 Cross-run consensus ions, interference-aware ion selection, minimum clean-ion
 rules, connected-component LFQ diagnostics, and the ratio compression of the

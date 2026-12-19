@@ -331,6 +331,16 @@ than a number. Both are recorded in every run's `manifest.json`.
   0.2635 -> 0.2617, AIF 0.2664 -> 0.2621, Astral low input 0.2754 -> 0.2720, diaPASEF
   0.2117 -> 0.2030. `off` restores uniform trapezoid integration and stays out of canonical JSON
   (docs/12, "Flat-top cross-run elution kernel").
+- **Two-sided edge-baseline subtraction (`quant.pattern_edge_baseline`, default `true`).**
+  Before integrating each winsorised pass-2 fragment trace, subtracts
+  `0.30 * max(0, min(row[0], row[nt-1]) - g_sym[0] * max(row))`, removing constant two-sided
+  matrix background without OLS variance blowup and without clipping wide peaks. Cumulative
+  quant-only rerun across all four new defaults against PR #468 (one seed, identifications and
+  ratio counts unchanged): ProteoBench Astral 0.2686 -> 0.2616 (-2.6%), AIF 0.2671 -> 0.2602
+  (-2.6%), Astral low input 0.2785 -> 0.2713 (-2.6%), diaPASEF 0.2181 -> 0.2032 (-6.8%).
+  Setting `{"profile_centre_scaled": false, "pattern_coelution_weight": false,
+  "pattern_elution_kernel": "off", "pattern_edge_baseline": false}` restores PR #468 byte for
+  byte (docs/12, "Two-sided edge-baseline subtraction").
 
 ### Changed
 
