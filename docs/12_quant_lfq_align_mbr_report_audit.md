@@ -740,12 +740,13 @@ Huber](#two-sided-huber-quanthuber_two_sided)):
 | `trace_tol_scale` | `"auto"` (1.4 in a 3D `run-experiment`, else 1) | `1` (off) |
 | `huber_two_sided` | `true` | `false` |
 | `profile_centre_scaled` | `true` | `false` |
+| `pattern_coelution_weight` | `true` | `false` |
 
-`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false, "profile_centre_scaled": false}`
+`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false, "profile_centre_scaled": false, "pattern_coelution_weight": false}`
 restores the quantities and the configuration hash of 0.20.1. A configuration that chooses a
-fragment rule other than a pattern rule and does not set `trace_tol_min_snr` or
-`huber_two_sided` gets them off; one that chooses a `window_centre` other than `profile` and
-does not set `profile_centre_scaled` gets it off.
+fragment rule other than a pattern rule and does not set `trace_tol_min_snr`,
+`huber_two_sided`, or `pattern_coelution_weight` gets them off; one that chooses a
+`window_centre` other than `profile` and does not set `profile_centre_scaled` gets it off.
 
 The pieces are described below ([Profile-centred window and pattern
 fit](#profile-centred-window-and-pattern-fit), [Cross-run
@@ -1320,6 +1321,42 @@ Precursors with a ratio are unchanged on every set (146,582; 99,115; 27,261; 115
 CV falls on all four public sets, and on an unpublished Orbitrap known-ratio set (four
 experiments, two acquisition methods) both ratio error and CV fall on all four experiments.
 Setting `profile_centre_scaled = false` reproduces the prior default tables byte for byte.
+
+##### Cross-run co-elution fragment weights (`quant.pattern_coelution_weight`)
+
+In the pattern fit, Level 2 weights fragments solely by library intensity `p` and area
+residuals, so a fragment carrying constant background or non-co-eluting interference keeps full
+weight whenever its integrated area happens to match `c * p`. With
+`pattern_coelution_weight = true` (default since 2026-12-19), pass 1 runs a scale-free Level-1
+fit (requiring no `phi`; relative noise floor 2% of the per-candidate peak) on its tight
+traces, computes each fragment's weighted Pearson correlation against the pass-1 elution profile
+`g`, and exports `elution_run_weight` and `elution_corr`. The cross-run fit pools the
+correlations across runs using `sqrt(run_weight)` weights into a single fixed value `pc_bar`
+per `(candidate, fragment)`. Pass 2 modulates each fragment's Level-2 weight by
+`0.35 + 0.65 * clamp(pc_bar, 0, 1)`. Keeping the weights fixed across runs avoids run-to-run
+weight jitter while down-weighting non-co-eluting fragments. `false` keeps unit weights, omits
+the pass-1 columns, and stays out of canonical JSON; a configuration on another fragment rule
+that does not set the key gets `false`, and an explicit `true` there is refused. The report
+records `params.pattern_coelution_weight` when applied.
+
+Quant-only rerun on the four finished public known-ratio searches (stacked on
+`profile_centre_scaled = true`, one seed, identifications and ratio counts unchanged):
+
+| set | measure | #468 default | + `profile_centre_scaled` | + `pattern_coelution_weight` |
+|---|---|---|---|---|
+| ProteoBench Astral, 6 runs | error | 0.2686 | 0.2684 (-0.1%) | 0.2635 (-1.9%) |
+| | E. coli / CV | +0.294 / 15.8% | +0.293 / 15.8% | +0.245 / 16.4% |
+| ProteoBench AIF, 6 runs | error | 0.2671 | 0.2659 (-0.4%) | 0.2664 (-0.3%) |
+| | E. coli / CV | +0.146 / 15.2% | +0.152 / 15.2% | +0.149 / 15.1% |
+| Astral low input, 12 runs | error | 0.2785 | 0.2776 (-0.3%) | 0.2754 (-1.1%) |
+| | E. coli / CV | +0.324 / 21.5% | +0.326 / 21.2% | +0.269 / 22.0% |
+| ProteoBench diaPASEF, 6 runs | error | 0.2181 | 0.2180 (-0.0%) | 0.2117 (-2.9%) |
+| | E. coli / CV | +0.235 / 10.2% | +0.241 / 10.2% | +0.213 / 10.3% |
+
+E. coli compression drops on all four sets, and on an unpublished Orbitrap known-ratio set
+(four experiments, two acquisition methods) both ratio error and CV fall on all four
+experiments. Setting `pattern_coelution_weight = false` reproduces the prior stage byte for
+byte.
 
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
 
@@ -2100,6 +2137,9 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
 - `profile_centre_scaled` (`true`): `window_centre = profile` scores candidate shifts with
   `sqrt(pred) * inten^0.25` instead of raw intensity
   ([Scale-invariant profile window centering](#scale-invariant-profile-window-centering-quantprofile_centre_scaled)).
+- `pattern_coelution_weight` (`true`): modulates Level-2 fragment weights by fixed cross-run
+  co-elution correlation `0.35 + 0.65 * clamp(pc_bar, 0, 1)`
+  ([Cross-run co-elution fragment weights](#cross-run-co-elution-fragment-weights-quantpattern_coelution_weight)).
 - `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 
 **`quant-lfq`** takes no config struct; `--method` (maxlfq/directlfq) and `--normalize`

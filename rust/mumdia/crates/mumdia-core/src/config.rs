@@ -4066,6 +4066,16 @@ pub struct QuantConfig {
     /// window centering").
     #[serde(skip_serializing_if = "is_false")]
     pub profile_centre_scaled: bool,
+    /// The pattern rules (`pattern_fit`, `pattern_profile`): weight each fragment in Level 2
+    /// by `0.35 + 0.65 * clamp(pc_bar, 0, 1)`, where `pc_bar` is the `sqrt(area)`-weighted
+    /// cross-run mean Pearson correlation between the fragment's winsorised pass-1 trace and
+    /// the scale-free pass-1 elution profile (constant across runs per candidate and fragment,
+    /// zero run-to-run weight jitter). Default `true`; `false` keeps unit fragment weights and
+    /// is omitted from the canonical configuration. A configuration whose fragment rule is not
+    /// a pattern rule and that does not set the key gets `false` (docs/12, "Cross-run
+    /// co-elution fragment weights").
+    #[serde(skip_serializing_if = "is_false")]
+    pub pattern_coelution_weight: bool,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
     /// configuration: [`Config::from_json`] fills it, and [`Config::resolve_quant_recipe`]
     /// reads it to tell a default that does not fit the rest of the configuration (replaced,
@@ -4091,6 +4101,7 @@ pub struct QuantExplicit {
     pub trace_tol_min_snr: bool,
     pub huber_two_sided: bool,
     pub profile_centre_scaled: bool,
+    pub pattern_coelution_weight: bool,
 }
 
 /// One default of the quantification recipe that [`Config::resolve_quant_recipe`] replaced.
@@ -4359,6 +4370,7 @@ impl QuantConfig {
             trace_tol_min_snr: 0.0,
             huber_two_sided: false,
             profile_centre_scaled: false,
+            pattern_coelution_weight: false,
             ..QuantConfig::default()
         }
     }
@@ -4542,6 +4554,7 @@ impl Default for QuantConfig {
             trace_tol_min_snr: 4.0,
             huber_two_sided: true,
             profile_centre_scaled: true,
+            pattern_coelution_weight: true,
             explicit: QuantExplicit::default(),
             resolved: Vec::new(),
         }
@@ -6655,6 +6668,9 @@ impl Config {
             if !q.explicit.huber_two_sided {
                 q.huber_two_sided = false;
             }
+            if !q.explicit.pattern_coelution_weight {
+                q.pattern_coelution_weight = false;
+            }
         }
         if q.window_centre != WindowCentre::Profile && !q.explicit.profile_centre_scaled {
             q.profile_centre_scaled = false;
@@ -6811,6 +6827,15 @@ impl Config {
                  quant.window_centre = profile (got {:?}); set quant.profile_centre_scaled = \
                  false.",
                 self.quant.window_centre
+            )));
+        }
+        if self.quant.pattern_coelution_weight && !self.quant.fragment_selection.uses_pattern_fit()
+        {
+            return Err(Invalid(format!(
+                "quant.pattern_coelution_weight acts in the pattern rules, so it needs \
+                 quant.fragment_selection = pattern_fit or pattern_profile (got {:?}); set \
+                 quant.pattern_coelution_weight = false.",
+                self.quant.fragment_selection
             )));
         }
         let snr = self.quant.trace_tol_min_snr;
@@ -8367,6 +8392,7 @@ fn quant_explicit_keys(s: &str) -> QuantExplicit {
         trace_tol_min_snr: has("trace_tol_min_snr"),
         huber_two_sided: has("huber_two_sided"),
         profile_centre_scaled: has("profile_centre_scaled"),
+        pattern_coelution_weight: has("pattern_coelution_weight"),
     }
 }
 

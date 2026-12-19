@@ -73,6 +73,10 @@ const DISPERSION_QUANTILES: (f64, f64) = (0.2, 0.6);
 /// its cells to estimate `phi`.
 pub const DISPERSION_MIN_RUNS: usize = 3;
 const DISPERSION_MIN_FRAGMENTS: usize = 3;
+/// Floor of the fixed cross-run co-elution fragment weight (`fl + (1 - fl) * clamp(pc, 0, 1)`).
+pub const ELUTION_CORR_FLOOR: f64 = 0.35;
+/// Scale-free Level-1 relative noise floor used in pass 1 before `phi` is estimated.
+const PASS1_SCALEFREE_FLOOR: f64 = 0.02;
 
 /// What the cross-run step fits for the pattern rules: the experiment's dispersion, the
 /// median sample spacing, and per candidate the fragments observed in at least one run.
@@ -93,6 +97,9 @@ pub struct PatternFit {
     pub areas: BTreeMap<u32, Vec<Vec<(u32, f64)>>>,
     /// Fragment names by the ids of `areas`.
     pub names: Vec<String>,
+    /// `quant.pattern_coelution_weight`: `sqrt(area)`-weighted cross-run co-elution correlation
+    /// per candidate and fragment name. Empty when the key is off.
+    pub pc_bar: BTreeMap<u32, BTreeMap<String, f64>>,
 }
 
 impl PatternFit {
@@ -287,16 +294,26 @@ fn noise_var(mu: f64, phi: f64, kappa: f64, floor: f64) -> f64 {
 
 /// The second level of the pattern fit: the areas `a` of the fitted slots `fit` against the
 /// pattern `pp`, with Huber weights on the excess (`c = sum w a / sum w p`), on either side
-/// with `two_sided`.
-fn fit_areas(a: &[f64], pp: &[f64], fit: &[bool], phi: f64, floor: f64, two_sided: bool) -> f64 {
+/// with `two_sided`, optionally modulated by fixed per-fragment weights `base_w`.
+fn fit_areas_weighted(
+    a: &[f64],
+    pp: &[f64],
+    fit: &[bool],
+    base_w: &[f64],
+    phi: f64,
+    floor: f64,
+    two_sided: bool,
+) -> f64 {
     let nf = a.len();
     let mut wf: Vec<f64> = fit.iter().map(|&s| if s { 1.0 } else { 0.0 }).collect();
     let mut c = f64::NAN;
     for it in 0..=PATTERN_ITERATIONS {
         let (mut sp, mut sa) = (0.0f64, 0.0f64);
         for f in 0..nf {
-            sp += wf[f] * pp[f];
-            sa += wf[f] * a[f];
+            let bw = base_w.get(f).copied().unwrap_or(1.0);
+            let w = wf[f] * bw;
+            sp += w * pp[f];
+            sa += w * a[f];
         }
         c = if sp > 0.0 { sa / sp } else { f64::NAN };
         if it == PATTERN_ITERATIONS {
@@ -319,6 +336,166 @@ fn fit_areas(a: &[f64], pp: &[f64], fit: &[bool], phi: f64, floor: f64, two_side
         }
     }
     c
+}
+
+fn fit_areas(a: &[f64], pp: &[f64], fit: &[bool], phi: f64, floor: f64, two_sided: bool) -> f64 {
+    fit_areas_weighted(a, pp, fit, &[], phi, floor, two_sided)
+}
+
+/// Weighted centred Pearson correlation of two slices of equal length under non-negative weights.
+fn weighted_pearson(x: &[f64], g: &[f64], tw: &[f64]) -> f64 {
+    let tw_sum: f64 = tw.iter().sum();
+    if tw_sum <= 0.0 {
+        return 0.0;
+    }
+    let x_bar = weighted_area(x, tw) / tw_sum;
+    let g_bar = weighted_area(g, tw) / tw_sum;
+    let (mut num, mut vx, mut vg) = (0.0f64, 0.0f64, 0.0f64);
+    for ((&xi, &gi), &wi) in x.iter().zip(g).zip(tw) {
+        let dx = xi - x_bar;
+        let dg = gi - g_bar;
+        num += wi * dx * dg;
+        vx += wi * dx * dx;
+        vg += wi * dg * dg;
+    }
+    if vx > 0.0 && vg > 0.0 {
+        num / (vx * vg).sqrt()
+    } else {
+        0.0
+    }
+}
+
+/// Pass-1 scale-free Level-1 summary exported before `phi` is known.
+pub struct Pass1ElutionSummary {
+    /// Peak-normalised pass-1 elution profile (length `nt`).
+    pub g_norm: Vec<f32>,
+    /// Trapezoid area of the unnormalised pass-1 elution profile `g`.
+    pub g_area: f64,
+    /// Total winsorised fragment area over the top-10 fitted fragments in this run.
+    pub run_weight: f64,
+    /// Weighted Pearson correlation of each slot's winsorised trace with `g` (`NaN` if zero/masked).
+    pub corr: Vec<f64>,
+}
+
+/// Scale-free Level-1 summary computed during pass 1 (needs no `phi`).
+pub fn pass1_elution_summary(
+    x: &[f64],
+    rt: &[f64],
+    pred: &[f32],
+    masked: &[bool],
+) -> Pass1ElutionSummary {
+    let nt = rt.len();
+    let nf = pred.len();
+    let p = pattern_intensity(pred);
+    let ok: Vec<bool> = (0..nf)
+        .map(|f| p[f] > 0.0 && !masked.get(f).copied().unwrap_or(false))
+        .collect();
+    let sel = top_mask(&p, &ok, PATTERN_FRAGMENTS);
+    if !sel.iter().any(|&s| s) || nt == 0 {
+        return Pass1ElutionSummary {
+            g_norm: vec![0.0; nt],
+            g_area: 0.0,
+            run_weight: 0.0,
+            corr: vec![f64::NAN; nf],
+        };
+    }
+    let pp: Vec<f64> = (0..nf).map(|f| if sel[f] { p[f] } else { 0.0 }).collect();
+    let tm: Vec<bool> = rt.iter().map(|r| r.is_finite()).collect();
+    let tw = trapezoid_weights(rt);
+
+    let mut xmax = 0.0f64;
+    for f in 0..nf {
+        if !sel[f] {
+            continue;
+        }
+        for t in 0..nt {
+            if tm[t] {
+                let v = x[f * nt + t];
+                if v.is_finite() && v > xmax {
+                    xmax = v;
+                }
+            }
+        }
+    }
+    let fl_sf = (xmax * PASS1_SCALEFREE_FLOOR).max(1e-12);
+    let fl2 = fl_sf * fl_sf;
+
+    let mut w = vec![0.0f64; nf * nt];
+    for f in 0..nf {
+        for t in 0..nt {
+            if sel[f] && tm[t] {
+                w[f * nt + t] = 1.0;
+            }
+        }
+    }
+    let mut g = vec![0.0f64; nt];
+    for it in 0..=PATTERN_ITERATIONS {
+        for t in 0..nt {
+            let (mut den, mut num) = (0.0f64, 0.0f64);
+            for f in 0..nf {
+                den += w[f * nt + t] * pp[f];
+                num += w[f * nt + t] * x[f * nt + t];
+            }
+            g[t] = if den > 0.0 { num / den } else { 0.0 };
+        }
+        if it == PATTERN_ITERATIONS {
+            break;
+        }
+        for f in 0..nf {
+            for t in 0..nt {
+                let i = f * nt + t;
+                w[i] = if sel[f] && tm[t] {
+                    let mu = pp[f] * g[t];
+                    let km = PATTERN_KAPPA * mu;
+                    huber_excess(x[i], mu, km * km + fl2, PATTERN_HUBER, true)
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+
+    let g_area = weighted_area(&g, &tw);
+    let g_max = g.iter().copied().fold(0.0f64, f64::max);
+    let g_norm: Vec<f32> = if g_max > 0.0 {
+        g.iter().map(|&v| (v / g_max) as f32).collect()
+    } else {
+        vec![0.0; nt]
+    };
+
+    let mut run_weight = 0.0f64;
+    let mut corr = vec![f64::NAN; nf];
+    let mut row = vec![0.0f64; nt];
+    for f in 0..nf {
+        if masked.get(f).copied().unwrap_or(false) {
+            continue;
+        }
+        let mut s_pos = 0.0f64;
+        for t in 0..nt {
+            let xi = x[f * nt + t];
+            let v = if sel[f] && tm[t] {
+                let mu = pp[f] * g[t];
+                let km = PATTERN_KAPPA * mu;
+                xi.min(mu + PATTERN_HUBER * (km * km + fl2).sqrt())
+            } else {
+                xi
+            };
+            row[t] = v;
+            s_pos += v;
+        }
+        if sel[f] {
+            run_weight += weighted_area(&row, &tw);
+        }
+        if s_pos > 0.0 {
+            corr[f] = weighted_pearson(&row, &g, &tw);
+        }
+    }
+    Pass1ElutionSummary {
+        g_norm,
+        g_area,
+        run_weight,
+        corr,
+    }
 }
 
 /// One candidate in one run, ready for the pattern rules.
@@ -352,6 +529,20 @@ pub fn pattern_quantity(
     profile: bool,
     floor: f64,
     two_sided: bool,
+) -> PatternQuantity {
+    pattern_quantity_weighted(inp, phi, phi_cell, profile, floor, two_sided, &[])
+}
+
+/// [`pattern_quantity`] with optional fixed per-fragment co-elution weights in Level 2
+/// (`quant.pattern_coelution_weight`). Empty `frag_weight` is bit-identical to [`pattern_quantity`].
+pub fn pattern_quantity_weighted(
+    inp: &PatternInput,
+    phi: f64,
+    phi_cell: f64,
+    profile: bool,
+    floor: f64,
+    two_sided: bool,
+    frag_weight: &[f64],
 ) -> PatternQuantity {
     let nt = inp.rt.len();
     let nf = inp.pred.len();
@@ -453,7 +644,15 @@ pub fn pattern_quantity(
         };
     }
     // Level 2: the areas against the pattern.
-    finish(fit_areas(&a, &pp, &fit, phi, floor, two_sided))
+    finish(fit_areas_weighted(
+        &a,
+        &pp,
+        &fit,
+        frag_weight,
+        phi,
+        floor,
+        two_sided,
+    ))
 }
 
 /// One accepted candidate in one run, for [`dispersion_label_free`]: its fragment areas,
@@ -578,10 +777,21 @@ fn dispersion_finite(runs: &[Vec<CandidateRun>]) -> Option<(f64, usize, usize)> 
 /// that do not vary). `keep_areas` keeps every candidate's areas for
 /// [`PatternFit::snr_med`] (`quant.trace_tol_min_snr`).
 pub fn fit_pattern(fragment_tables: &[String], keep_areas: bool) -> Result<Option<PatternFit>> {
+    fit_pattern_with_coelution(fragment_tables, keep_areas, false)
+}
+
+/// [`fit_pattern`] with optional pooling of pass-1 co-elution correlations
+/// (`quant.pattern_coelution_weight`).
+pub fn fit_pattern_with_coelution(
+    fragment_tables: &[String],
+    keep_areas: bool,
+    read_coelution: bool,
+) -> Result<Option<PatternFit>> {
     let mut names: BTreeMap<String, u32> = BTreeMap::new();
     let mut runs: Vec<Vec<CandidateRun>> = Vec::with_capacity(fragment_tables.len());
     let mut observed: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
     let mut spacings: Vec<f64> = Vec::new();
+    let mut pc_acc: BTreeMap<u32, BTreeMap<String, (f64, f64)>> = BTreeMap::new();
     for path in fragment_tables {
         let t = TableFile::open(path)?;
         let need = |col: &str| -> anyhow::Error {
@@ -598,6 +808,15 @@ pub fn fit_pattern(fragment_tables: &[String], keep_areas: bool) -> Result<Optio
         let (off, vals) = t
             .list_f32_flat("window_rt")
             .map_err(|_| need("window_rt"))?;
+        let coel_cols = if read_coelution {
+            let rw = t
+                .f64("elution_run_weight")
+                .map_err(|_| need("elution_run_weight"))?;
+            let ec = t.f64("elution_corr").map_err(|_| need("elution_corr"))?;
+            Some((rw, ec))
+        } else {
+            None
+        };
         // One block per candidate: a candidate's rows are contiguous, and a repeated
         // candidate (a second scored row of it) is read once.
         let mut run: Vec<CandidateRun> = Vec::new();
@@ -628,6 +847,21 @@ pub fn fit_pattern(fragment_tables: &[String], keep_areas: bool) -> Result<Optio
                 for w in rt.windows(2) {
                     spacings.push(w[1] as f64 - w[0] as f64);
                 }
+                if let Some((rw, ec)) = &coel_cols {
+                    let run_w = rw[i];
+                    if run_w.is_finite() && run_w > 0.0 {
+                        let w = run_w.sqrt();
+                        let cmap = pc_acc.entry(c).or_default();
+                        for r in i..j {
+                            let cv = ec[r];
+                            if cv.is_finite() {
+                                let e = cmap.entry(name[r].clone()).or_insert((0.0, 0.0));
+                                e.0 += w * cv;
+                                e.1 += w;
+                            }
+                        }
+                    }
+                }
                 run.push(CandidateRun { cid: c, areas });
             }
             i = j;
@@ -654,6 +888,18 @@ pub fn fit_pattern(fragment_tables: &[String], keep_areas: bool) -> Result<Optio
             ids[i as usize] = n;
         }
     }
+    let mut pc_bar: BTreeMap<u32, BTreeMap<String, f64>> = BTreeMap::new();
+    for (c, m) in pc_acc {
+        let mut out_m = BTreeMap::new();
+        for (nm, (num, den)) in m {
+            if den > 0.0 {
+                out_m.insert(nm, num / den);
+            }
+        }
+        if !out_m.is_empty() {
+            pc_bar.insert(c, out_m);
+        }
+    }
     Ok(Some(PatternFit {
         phi,
         dt,
@@ -662,6 +908,7 @@ pub fn fit_pattern(fragment_tables: &[String], keep_areas: bool) -> Result<Optio
         n_cells_eligible,
         areas,
         names: ids,
+        pc_bar,
     }))
 }
 
@@ -933,5 +1180,65 @@ mod tests {
         assert_eq!(profile_shift(&raw_prof), 1);
         assert_eq!(profile_shift(&scaled_prof), 0);
         assert_eq!(profile_shift(&scaled_100x), 0);
+    }
+
+    #[test]
+    fn pass1_elution_summary_is_scale_invariant_and_coelution_weight_rejects_flat_fragment() {
+        let g = [0.0, 0.05, 0.4, 1.0, 0.4, 0.05, 0.0];
+        let rt = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0];
+        let pred = [1.0f32, 0.8, 0.6, 0.4];
+        let p = pattern_intensity(&pred);
+        let mut x1 = Vec::new();
+        let mut x100 = Vec::new();
+        // Fragment 3 carries a late-eluting interferer that does not co-elute with g.
+        let bad = [0.0, 0.0, 0.0, 2.0, 12.0, 18.0, 18.0];
+        for (f, &pf) in p.iter().enumerate() {
+            for (t, &gt) in g.iter().enumerate() {
+                let v = if f == 3 { bad[t] } else { 100.0 * pf * gt };
+                x1.push(v);
+                x100.push(100.0 * v);
+            }
+        }
+        let s1 = pass1_elution_summary(&x1, &rt, &pred, &[]);
+        let s2 = pass1_elution_summary(&x100, &rt, &pred, &[]);
+        for (a, b) in s1.g_norm.iter().zip(&s2.g_norm) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+        assert!((s2.g_area / s1.g_area - 100.0).abs() < 1e-6);
+        assert!((s2.run_weight / s1.run_weight - 100.0).abs() < 1e-6);
+        for (a, b) in s1.corr.iter().zip(&s2.corr) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+        assert!(s1.corr[0] > 0.99 && s1.corr[1] > 0.99 && s1.corr[2] > 0.99);
+        assert!(s1.corr[3] < 0.2, "interfered fragment corr: {}", s1.corr[3]);
+
+        // Empty weights are bit-identical to pattern_quantity; co-elution weights pull the
+        // quantity closer to the true clean value.
+        let elig = [true; 4];
+        let inp = PatternInput {
+            x: &x1,
+            rt: &rt,
+            pred: &pred,
+            eligible: &elig,
+            masked: &[],
+        };
+        let a = pattern_quantity(&inp, 10.0, 2.0, false, 1.0, true);
+        let b = pattern_quantity_weighted(&inp, 10.0, 2.0, false, 1.0, true, &[]);
+        assert_eq!(a.0.map(f64::to_bits), b.0.map(f64::to_bits));
+
+        let fw: Vec<f64> = s1
+            .corr
+            .iter()
+            .map(|&c| ELUTION_CORR_FLOOR + (1.0 - ELUTION_CORR_FLOOR) * c.clamp(0.0, 1.0))
+            .collect();
+        let q_unw = a.0.unwrap();
+        let q_w = pattern_quantity_weighted(&inp, 10.0, 2.0, false, 1.0, true, &fw)
+            .0
+            .unwrap();
+        let q_true = 100.0 * (p[0] + p[1] + p[2]) * weighted_area(&g, &trapezoid_weights(&rt));
+        assert!(
+            (q_w - q_true).abs() < (q_unw - q_true).abs(),
+            "expected weighted {q_w} closer to {q_true} than {q_unw}"
+        );
     }
 }

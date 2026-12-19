@@ -3190,9 +3190,10 @@ fn real_main() -> Result<()> {
                              quant.fragment_selection is not pattern_fit or pattern_profile"
                         );
                     }
-                    fit.pattern = stages::quant_pattern::fit_pattern(
+                    fit.pattern = stages::quant_pattern::fit_pattern_with_coelution(
                         &cross_run_pattern_from,
                         cfg.quant.snr_rule(),
+                        cfg.quant.pattern_coelution_weight,
                     )?;
                 }
                 Some(fit)
