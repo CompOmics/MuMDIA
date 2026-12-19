@@ -4182,6 +4182,19 @@
       "source_struct": "QuantConfig"
     },
     {
+      "path": "quant.pattern_coelution_weight",
+      "name": "pattern_coelution_weight",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "The pattern rules (`pattern_fit`, `pattern_profile`): weight each fragment in Level 2 by `0.35 + 0.65 * clamp(pc_bar, 0, 1)`, where `pc_bar` is the `sqrt(area)`-weighted cross-run mean Pearson correlation between the fragment's winsorised pass-1 trace and the scale-free pass-1 elution profile (constant across runs per candidate and fragment, zero run-to-run weight jitter). Default `true`; `false` keeps unit fragment weights and is omitted from the canonical configuration. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `false` (docs/12, \"Cross-run co-elution fragment weights\").",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
       "path": "mbr.strategy",
       "name": "strategy",
       "section": "mbr",

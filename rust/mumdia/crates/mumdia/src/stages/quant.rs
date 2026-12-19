@@ -1152,6 +1152,9 @@ struct Applied {
     bg_fallback: u32,
     pattern: Option<PatternQuantity>,
     window_rt: Vec<f32>,
+    /// Pass-1 co-elution summary for `quant.pattern_coelution_weight` (empty when off).
+    elution_run_weight: f64,
+    elution_corr: Vec<f64>,
     /// Per fragment with flank samples, (exactly-zero, finite) flank samples
     /// ([`flank_zero_counts`]); empty unless the share is recorded.
     zero_counts: Vec<(u16, u16)>,
@@ -3373,6 +3376,8 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             // centre, for the export's areas and spacings and for the fitted quantity.
             let mut pattern: Option<PatternQuantity> = None;
             let mut window_rt: Vec<f32> = Vec::new();
+            let mut elution_run_weight: f64 = 0.0;
+            let mut elution_corr: Vec<f64> = Vec::new();
             if pattern_rule && (pattern_export || pattern_fit.is_some()) {
                 let nt = 2 * half + 1;
                 let n = rows.len();
@@ -3420,6 +3425,16 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         };
                         oout[slot] = !store.rt(i).is_empty() && !masked;
                     }
+                    if p.cfg.pattern_coelution_weight {
+                        let s = quant_pattern::pass1_elution_summary(
+                            &x,
+                            &rtw,
+                            &index.slot_pred[index.slots(ci)],
+                            cmask.as_deref().unwrap_or(&[]),
+                        );
+                        elution_run_weight = s.run_weight;
+                        elution_corr = s.corr;
+                    }
                 }
                 if let Some(fit) = pattern_fit {
                     let seen = fit.observed.get(&c);
@@ -3427,7 +3442,22 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         .iter()
                         .map(|&i| seen.is_some_and(|s| s.contains(store.name(i))))
                         .collect();
-                    pattern = Some(quant_pattern::pattern_quantity(
+                    let frag_w: Vec<f64> = if p.cfg.pattern_coelution_weight {
+                        let pcm = fit.pc_bar.get(&c);
+                        rows.iter()
+                            .map(|&i| match pcm.and_then(|m| m.get(store.name(i))) {
+                                Some(&pc) => {
+                                    quant_pattern::ELUTION_CORR_FLOOR
+                                        + (1.0 - quant_pattern::ELUTION_CORR_FLOOR)
+                                            * pc.clamp(0.0, 1.0)
+                                }
+                                None => 1.0,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    pattern = Some(quant_pattern::pattern_quantity_weighted(
                         &PatternInput {
                             x: &x,
                             rt: &rtw,
@@ -3440,6 +3470,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         p.cfg.fragment_selection == FragmentSelection::PatternProfile,
                         if weak.contains(&c) { WEAK_FLOOR } else { 1.0 },
                         p.cfg.huber_two_sided,
+                        &frag_w,
                     ));
                 }
             }
@@ -3451,6 +3482,8 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                 bg_fallback,
                 pattern,
                 window_rt,
+                elution_run_weight,
+                elution_corr,
                 zero_counts,
             }
         })
@@ -3717,6 +3750,8 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         let (mut f_corr, mut f_flank, mut f_hwhm) = (Vec::new(), Vec::new(), Vec::new());
         // The pattern export's columns, filled only under it.
         let (mut f_parea, mut f_pobs, mut f_prt) = (Vec::new(), Vec::new(), Vec::new());
+        let export_coel = pattern_export && p.cfg.pattern_coelution_weight;
+        let (mut f_erw, mut f_ecorr) = (Vec::new(), Vec::new());
         let mut f_flank_h: Vec<Vec<f64>> = vec![Vec::new(); CROSS_RUN_HALFWIDTHS];
         for (k, &c) in acc_cid.iter().enumerate() {
             // The fragment name comes from the interned table by row rather than from a
@@ -3724,7 +3759,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             // same rows in the same order.
             if let Some(ci) = index.find(c) {
                 let first_slot = index.slots(ci).start;
-                for slot in index.slots(ci) {
+                for (rel_slot, slot) in index.slots(ci).enumerate() {
                     // The export keeps the zero areas too, because the experiment
                     // background averages the flank over every run; directLFQ, the weight
                     // fit and the MBR fragment guard skip them.
@@ -3757,6 +3792,16 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                             Vec::new()
                         });
                     }
+                    if export_coel {
+                        f_erw.push(applied[ci].elution_run_weight);
+                        f_ecorr.push(
+                            applied[ci]
+                                .elution_corr
+                                .get(rel_slot)
+                                .copied()
+                                .unwrap_or(f64::NAN),
+                        );
+                    }
                 }
             }
         }
@@ -3783,6 +3828,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             cols.push(Col::F64("pattern_area".into(), f_parea));
             cols.push(Col::Bool("observed".into(), f_pobs));
             cols.push(Col::ListF32("window_rt".into(), f_prt));
+            if export_coel {
+                cols.push(Col::F64("elution_run_weight".into(), f_erw));
+                cols.push(Col::F64("elution_corr".into(), f_ecorr));
+            }
         }
         let fragment_rows = write_table(fpath, cols)?;
         fragment_output = Some((fpath, fragment_rows));
@@ -4049,6 +4098,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         // `quant.profile_centre_scaled`, only when the profile-centred window ran with it.
         if p.cfg.profile_centre_scaled && p.cfg.window_centre == WindowCentre::Profile {
             params.insert("profile_centre_scaled".to_string(), json!(true));
+        }
+        // `quant.pattern_coelution_weight`, only when a pattern rule quantified with it.
+        if p.cfg.pattern_coelution_weight && pattern_fit.is_some() {
+            params.insert("pattern_coelution_weight".to_string(), json!(true));
         }
         // `quant.q1_cycle_halfwidth`, only then, so every other report keeps its bytes.
         if let Some(w) = &cycle_win {
@@ -4607,7 +4660,11 @@ pub fn fit_cross_run(fragment_tables: &[String], cfg: &QuantConfig) -> Result<Cr
         bg
     });
     let pattern = if cfg.fragment_selection.uses_pattern_fit() {
-        let fit = quant_pattern::fit_pattern(fragment_tables, cfg.snr_rule())?;
+        let fit = quant_pattern::fit_pattern_with_coelution(
+            fragment_tables,
+            cfg.snr_rule(),
+            cfg.pattern_coelution_weight,
+        )?;
         match &fit {
             Some(f) => info!(
                 phi = f.phi,
