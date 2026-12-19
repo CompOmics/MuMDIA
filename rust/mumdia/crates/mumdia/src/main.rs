@@ -3190,11 +3190,12 @@ fn real_main() -> Result<()> {
                              quant.fragment_selection is not pattern_fit or pattern_profile"
                         );
                     }
-                    fit.pattern = stages::quant_pattern::fit_pattern_with_elution(
+                    fit.pattern = stages::quant_pattern::fit_pattern_with_options(
                         &cross_run_pattern_from,
                         cfg.quant.snr_rule(),
                         cfg.quant.pattern_coelution_weight,
-                        cfg.quant.needs_elution_profile(),
+                        cfg.quant.uses_elution_kernel() || cfg.quant.pattern_edge_baseline,
+                        cfg.quant.quant_confidence,
                     )?;
                 }
                 Some(fit)
@@ -3224,6 +3225,7 @@ fn real_main() -> Result<()> {
                 cross_run: cross_run.as_ref(),
                 export_cross_run,
                 first_pass_ids: None,
+                confidence_first_pass_ids: None,
                 pattern_fragments: pattern_fragments.as_deref(),
                 q1,
             })?;

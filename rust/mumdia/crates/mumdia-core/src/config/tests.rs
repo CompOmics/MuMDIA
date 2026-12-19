@@ -2253,6 +2253,33 @@ fn pattern_edge_baseline_is_on_by_default() {
     assert!(!other.quant.pattern_edge_baseline);
 }
 
+#[test]
+fn quant_confidence_is_on_by_default() {
+    let d = Config::default();
+    assert!(d.quant.quant_confidence);
+    assert!(d.canonical_json().contains(r#""quant_confidence":true"#));
+    let off = Config::from_json(r#"{"quant":{"quant_confidence":false}}"#).unwrap();
+    assert!(!off.canonical_json().contains("quant_confidence"));
+    let err = Config::from_json(
+        r#"{"quant":{"quant_confidence":true,"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("quant.quant_confidence"), "{err}");
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert!(!other.quant.quant_confidence);
+    // Turning off other elution options keeps pass-1 elution export active for quant_confidence.
+    let conf_only = Config::from_json(
+        r#"{"quant":{"pattern_coelution_weight":false,"pattern_elution_kernel":"off","pattern_edge_baseline":false,"quant_confidence":true}}"#,
+    )
+    .unwrap();
+    assert!(conf_only.quant.needs_coelution_export());
+    assert!(conf_only.quant.needs_elution_profile());
+    assert!(conf_only.quant.needs_pass1_elution());
+}
+
 /// The profile-centred window, the pattern rules and the stable-set normalisation parse,
 /// stay out of the canonical configuration at their defaults, and are refused where their
 /// window or their inputs do not exist.

@@ -2980,6 +2980,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 cross_run: None,
                 export_cross_run: true,
                 first_pass_ids: None,
+                confidence_first_pass_ids: None,
                 pattern_fragments,
                 q1: q1_of(i),
             })?;
@@ -3008,17 +3009,19 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                     cross_run: Some(&bg_only),
                     export_cross_run: true,
                     first_pass_ids: None,
+                    confidence_first_pass_ids: None,
                     pattern_fragments,
                     q1: q1_of(i),
                 })?;
                 Ok((ft, written.fragment.expect("out_fragment was set")))
             })?;
             let paths_b: Vec<String> = tables_b.iter().map(|(p, _)| p.clone()).collect();
-            fit.pattern = crate::stages::quant_pattern::fit_pattern_with_elution(
+            fit.pattern = crate::stages::quant_pattern::fit_pattern_with_options(
                 &paths_b,
                 qcfg.snr_rule(),
                 qcfg.pattern_coelution_weight,
-                qcfg.needs_elution_profile(),
+                qcfg.uses_elution_kernel() || qcfg.pattern_edge_baseline,
+                qcfg.quant_confidence,
             )?;
             info!(
                 phi = fit.pattern.as_ref().map(|f| f.phi),
@@ -3038,12 +3041,12 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
     } else {
         None
     };
-    // `mbr.first_pass_flag`: per run, the second-pass candidates whose precursor the first
-    // pass identified in that run, which quant writes as `first_pass_id` (peptide_quant v3).
-    // Only after a second pass: without one every value is a first-pass value, and the
-    // tables keep their v2 bytes.
-    let first_pass_ids: Option<Vec<std::collections::BTreeSet<u32>>> = match &second {
-        Some(sp) if cfg.mbr.first_pass_flag => Some(
+    // `mbr.first_pass_flag` and `quant.quant_confidence`: per run, the second-pass
+    // candidates whose precursor the first pass identified in that run. Computed whenever a
+    // second pass ran and either flag needs it; only `mbr.first_pass_flag` writes the
+    // `first_pass_id` column (`peptide_quant` v3).
+    let second_pass_fp_ids: Option<Vec<std::collections::BTreeSet<u32>>> = match &second {
+        Some(sp) if cfg.mbr.first_pass_flag || qcfg.quant_confidence => Some(
             (0..n_runs)
                 .map(|i| {
                     quant::first_pass_ids_of_run(
@@ -3056,6 +3059,15 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         ),
         _ => None,
     };
+    let first_pass_ids = cfg
+        .mbr
+        .first_pass_flag
+        .then_some(())
+        .and(second_pass_fp_ids.as_ref());
+    let confidence_fp_ids = qcfg
+        .quant_confidence
+        .then_some(())
+        .and(second_pass_fp_ids.as_ref());
     if cfg.mbr.first_pass_flag && first_pass_ids.is_none() {
         warn!(
             "run-experiment: mbr.first_pass_flag is set but no second pass was applied, so \
@@ -3086,7 +3098,8 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             config_hash: &ch,
             cross_run: cross_run.as_ref().map(|(fit, _)| fit),
             export_cross_run: false,
-            first_pass_ids: first_pass_ids.as_ref().map(|v| &v[i]),
+            first_pass_ids: first_pass_ids.map(|v| &v[i]),
+            confidence_first_pass_ids: confidence_fp_ids.map(|v| &v[i]),
             pattern_fragments,
             q1: q1_of(i),
         })?;
@@ -3592,8 +3605,17 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         ));
         artifacts.push((
             format!("peptide_quant[{name}]"),
-            // The schema quant wrote: v4 under `quant.q1_fragments` (the `q1_quant` column).
-            artifact::peptide_quant_q1(first_pass_ids.is_some(), qcfg.q1_fragments),
+            // The schema quant wrote: v5 under `quant.quant_confidence` with a fitted pattern,
+            // v4 under `quant.q1_fragments`, v3 under `mbr.first_pass_flag`, else v2.
+            artifact::peptide_quant_v(
+                first_pass_ids.is_some(),
+                qcfg.q1_fragments,
+                qcfg.quant_confidence
+                    && cross_run
+                        .as_ref()
+                        .and_then(|(fit, _)| fit.pattern.as_ref())
+                        .is_some(),
+            ),
             peptide_quants[i].clone(),
             "quant",
             quant_written[i]

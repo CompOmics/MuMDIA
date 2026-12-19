@@ -2847,10 +2847,181 @@ fn long_report_sanitizes_non_finite_bounds_and_interleaved_fragments() {
     let r1: Vec<&str> = lines[2].split('\t').collect();
     // No NaN or inf strings anywhere; interleaved fragments stay in candidate order.
     assert!(!tsv.contains("NaN") && !tsv.contains("inf"));
-    assert_eq!(r0[21], "y3;y5");
-    assert_eq!(r0[22], "20.0;");
-    assert_eq!(r0[23], "5.0;");
-    assert_eq!(r1[21], "b2;y7");
-    assert_eq!(r1[22], ";30.0");
-    assert_eq!(r1[23], ";8.0");
+    assert_eq!(r0[22], "y3;y5");
+    assert_eq!(r0[23], "20.0;");
+    assert_eq!(r0[24], "5.0;");
+    assert_eq!(r1[22], "b2;y7");
+    assert_eq!(r1[23], ";30.0");
+    assert_eq!(r1[24], ";8.0");
+}
+
+#[test]
+fn report_writes_quant_confidence_in_precursors_tsv_and_long_report() {
+    let scored = tmp("conf_scored.parquet");
+    write_table(
+        &scored,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 2, 1, 3]),
+            Col::U32("source".into(), vec![0, 0, 1, 1]),
+            Col::U32("base_peptide_id".into(), vec![10, 10, 10, 20]),
+            Col::Str("label".into(), vec!["target".into(); 4]),
+            Col::Str(
+                "peptidoform".into(),
+                ["AAA", "AAA", "AAA", "BBB"].map(String::from).to_vec(),
+            ),
+            Col::I32("charge".into(), vec![2; 4]),
+            Col::Str("protein".into(), vec!["P1".into(); 4]),
+            Col::Str("protein_group".into(), vec!["P1".into(); 4]),
+            Col::F64("score".into(), vec![10.0, 9.0, 8.0, 7.0]),
+            Col::F64("run_psm_q".into(), vec![0.001, 0.002, 0.003, 0.004]),
+            Col::F64("precursor_q".into(), vec![0.001, 1.0, 1.0, 0.002]),
+            Col::F64("peptide_q_value".into(), vec![0.001, 1.0, 1.0, 0.002]),
+            Col::F64("pg_q_value".into(), vec![0.001, 1.0, 1.0, 1.0]),
+            Col::F64("apex_rt".into(), vec![100.0, 101.0, 102.0, 200.0]),
+        ],
+    )
+    .unwrap();
+    // Run 0 has duplicate candidates 1 & 2 for AAA/2: candidate 1 has the larger quantity,
+    // so both `quantity_r0` and `quant_confidence_r0` must come from candidate 1 (0.80).
+    let q0 = tmp("conf_q0.parquet");
+    write_table(
+        &q0,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 2]),
+            Col::Str("peptidoform".into(), vec!["AAA".into(), "AAA".into()]),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::OptF64("quantity".into(), vec![Some(500.0), Some(100.0)]),
+            Col::I32("n_fragments_used".into(), vec![6, 3]),
+            Col::Str("quant_status".into(), vec!["quantified".into(); 2]),
+            Col::OptF64(
+                crate::stages::quant::QUANT_CONFIDENCE.into(),
+                vec![Some(0.80), Some(0.20)],
+            ),
+        ],
+    )
+    .unwrap();
+    let q1 = tmp("conf_q1.parquet");
+    write_table(
+        &q1,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 3]),
+            Col::Str("peptidoform".into(), vec!["AAA".into(), "BBB".into()]),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::OptF64("quantity".into(), vec![Some(400.0), None]),
+            Col::I32("n_fragments_used".into(), vec![6, 0]),
+            Col::Str(
+                "quant_status".into(),
+                vec!["quantified".into(), "no_signal".into()],
+            ),
+            Col::OptF64(
+                crate::stages::quant::QUANT_CONFIDENCE.into(),
+                vec![Some(0.50), None],
+            ),
+        ],
+    )
+    .unwrap();
+
+    let out_pep = tmp("conf_peptides.tsv");
+    let out_prot = tmp("conf_proteins.tsv");
+    let out_prec = tmp("conf_precursors.tsv");
+    let quants = [q0.clone(), q1.clone()];
+    let p = ExperimentReportParams {
+        scored: &scored,
+        run_names: &["r0".into(), "r1".into()],
+        peptide_quants: &quants,
+        protein_lfq: None,
+        precursor_lfq: None,
+        peptide_quants_normalised: &[],
+        out_peptides: &out_pep,
+        out_proteins: &out_prot,
+        out_precursors: Some(&out_prec),
+        q_threshold: 0.01,
+        protein_annotations: None,
+    };
+    run_experiment(p, None).unwrap();
+
+    let prec_tsv = std::fs::read_to_string(&out_prec).unwrap();
+    let lines: Vec<&str> = prec_tsv.lines().collect();
+    let hdr: Vec<&str> = lines[0].split('\t').collect();
+    let idx = |name: &str| hdr.iter().position(|&h| h == name).unwrap();
+    let c_agg = idx("precursor_quant_confidence");
+    let c_r0 = idx("quant_confidence_r0");
+    let c_r1 = idx("quant_confidence_r1");
+    assert_eq!(c_r0, c_agg + 1);
+    assert_eq!(c_r1, c_agg + 2);
+    // Row 1 is AAA/2 (best precursor_q 0.001): confs [0.80, 0.50] -> botH_gmean = min = 0.5000.
+    let r_aaa: Vec<&str> = lines[1].split('\t').collect();
+    assert_eq!(r_aaa[0], "AAA");
+    assert_eq!(r_aaa[c_agg], "0.5000");
+    assert_eq!(r_aaa[c_r0], "0.8000");
+    assert_eq!(r_aaa[c_r1], "0.5000");
+    // Row 2 is BBB/2: unquantified -> empty confidence cells.
+    let r_bbb: Vec<&str> = lines[2].split('\t').collect();
+    assert_eq!(r_bbb[0], "BBB");
+    assert_eq!(r_bbb[c_agg], "");
+    assert_eq!(r_bbb[c_r0], "");
+    assert_eq!(r_bbb[c_r1], "");
+    // peptides.tsv stays untouched (no confidence columns added).
+    let pep_hdr = std::fs::read_to_string(&out_pep)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(!pep_hdr.contains("quant_confidence"));
+
+    // Long report carries `quant_confidence` with winning-row values.
+    let out_long = tmp("conf_long.parquet");
+    write_long_precursors(
+        &ExperimentReportParams {
+            scored: &scored,
+            run_names: &["r0".into(), "r1".into()],
+            peptide_quants: &quants,
+            protein_lfq: None,
+            precursor_lfq: None,
+            peptide_quants_normalised: &[],
+            out_peptides: &out_pep,
+            out_proteins: &out_prot,
+            out_precursors: None,
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        &[LongRunInputs::default(), LongRunInputs::default()],
+        false,
+        Some(&out_long),
+        None,
+    )
+    .unwrap();
+    let lt = TableFile::open(&out_long).unwrap();
+    assert_eq!(
+        lt.opt_f64("quant_confidence").unwrap(),
+        [Some(0.80), Some(0.50), None]
+    );
+
+    // Single-run precursors.tsv emits `quant_confidence` when present in `peptide_quant`.
+    let sr_prec = tmp("conf_sr_precursors.tsv");
+    run(
+        ReportParams {
+            scored: &scored,
+            peptide_quant: Some(&q0),
+            protein_quant: None,
+            out_peptides: &tmp("conf_sr_pep.tsv"),
+            out_proteins: &tmp("conf_sr_prot.tsv"),
+            out_precursors: Some(&sr_prec),
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap();
+    let sr_txt = std::fs::read_to_string(&sr_prec).unwrap();
+    let sr_lines: Vec<&str> = sr_txt.lines().collect();
+    let sr_hdr: Vec<&str> = sr_lines[0].split('\t').collect();
+    let sr_ci = sr_hdr
+        .iter()
+        .position(|&h| h == "quant_confidence")
+        .unwrap();
+    let sr_aaa: Vec<&str> = sr_lines[1].split('\t').collect();
+    assert_eq!(sr_aaa[0], "AAA");
+    assert_eq!(sr_aaa[sr_ci], "0.8000");
 }

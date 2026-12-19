@@ -83,6 +83,35 @@ pub const ELUTION_FLATTOP_ALPHA: f64 = 0.50;
 pub const ELUTION_EDGE_LAMBDA: f64 = 0.30;
 /// Scale-free Level-1 relative noise floor used in pass 1 before `phi` is estimated.
 const PASS1_SCALEFREE_FLOOR: f64 = 0.02;
+/// Bayesian first-pass/MBR power-gate exponent for `quant.quant_confidence`: cells recovered
+/// only in the second pass (no first-pass identification in that run) raise their pure-quant
+/// confidence to this power, preserving clean MBR recoveries while suppressing noisy ones.
+pub const MBR_CONFIDENCE_GAMMA: f64 = 1.60;
+/// Two-sided Huber iterations for the empirical-template sandwich RSE in `quant.quant_confidence`.
+const CONF_HUBER_ITERS: usize = 5;
+/// Lower clamp before taking logarithms in the geometric-mean confidence score and aggregation.
+const CONF_LOG_FLOOR: f64 = 1e-4;
+/// Term weights of `quant.quant_confidence` (sum = 8.5).
+const CONF_W_ID: f64 = 0.7;
+const CONF_W_COEL: f64 = 1.0;
+const CONF_W_RSE: f64 = 1.5;
+const CONF_W_CSQ: f64 = 1.5;
+const CONF_W_PROF: f64 = 0.8;
+const CONF_W_PROM: f64 = 0.7;
+const CONF_W_FLANK: f64 = 0.6;
+const CONF_W_COEL_DROP: f64 = 0.5;
+const CONF_W_HWHM: f64 = 0.5;
+const CONF_W_NEFF: f64 = 0.7;
+const CONF_TOTAL_WEIGHT: f64 = CONF_W_ID
+    + CONF_W_COEL
+    + CONF_W_RSE
+    + CONF_W_CSQ
+    + CONF_W_PROF
+    + CONF_W_PROM
+    + CONF_W_FLANK
+    + CONF_W_COEL_DROP
+    + CONF_W_HWHM
+    + CONF_W_NEFF;
 
 /// What the cross-run step fits for the pattern rules: the experiment's dispersion, the
 /// median sample spacing, and per candidate the fragments observed in at least one run.
@@ -103,12 +132,23 @@ pub struct PatternFit {
     pub areas: BTreeMap<u32, Vec<Vec<(u32, f64)>>>,
     /// Fragment names by the ids of `areas`.
     pub names: Vec<String>,
-    /// `quant.pattern_coelution_weight`: `sqrt(area)`-weighted cross-run co-elution correlation
-    /// per candidate and fragment name. Empty when the key is off.
+    /// `quant.pattern_coelution_weight` / `quant.quant_confidence`: `sqrt(area)`-weighted
+    /// cross-run co-elution correlation per candidate and fragment name. Empty when unused.
     pub pc_bar: BTreeMap<u32, BTreeMap<String, f64>>,
-    /// `quant.pattern_elution_kernel`: peak-normalised cross-run pooled elution profile per
-    /// candidate (`sqrt(area)` run weights). Empty when the key is off.
+    /// `quant.pattern_elution_kernel` / `quant.pattern_edge_baseline`: peak-normalised
+    /// cross-run pooled elution profile per candidate (`sqrt(area)` run weights). Empty when
+    /// unused.
     pub gbar: BTreeMap<u32, Vec<f64>>,
+    /// `quant.quant_confidence`: per candidate, `(sum_r sqrt(A_r), frag -> sum_r sqrt(A_r) * a_{r,f} / A_r)`
+    /// over pass-1 `pattern_area`s for exact leave-one-out empirical fragment templates.
+    /// Empty when `quant.quant_confidence` is off.
+    pub t_sum: BTreeMap<u32, (f64, BTreeMap<String, f64>)>,
+    /// `quant.quant_confidence`: unnormalised `sum_r sqrt(g_area_r) * g_norm_r[t]` per
+    /// candidate for exact leave-one-out elution-profile cosine. Empty when off.
+    pub gbar_sum: BTreeMap<u32, Vec<f64>>,
+    /// `quant.quant_confidence`: cross-run median `peak_hwhm` per candidate (candidates seen
+    /// with finite positive HWHM in at least 2 runs). Empty when off.
+    pub med_hwhm: BTreeMap<u32, f64>,
 }
 
 impl PatternFit {
@@ -924,12 +964,35 @@ pub fn fit_pattern_with_elution(
     read_coelution: bool,
     read_profile: bool,
 ) -> Result<Option<PatternFit>> {
+    fit_pattern_with_options(
+        fragment_tables,
+        keep_areas,
+        read_coelution,
+        read_profile,
+        false,
+    )
+}
+
+/// [`fit_pattern_with_elution`] with optional cross-run pooling for `quant.quant_confidence`
+/// (`read_confidence`: empirical fragment area sums `t_sum`, unnormalised pooled elution
+/// profile sums `gbar_sum`, and cross-run median `peak_hwhm`).
+pub fn fit_pattern_with_options(
+    fragment_tables: &[String],
+    keep_areas: bool,
+    read_coelution: bool,
+    read_profile: bool,
+    read_confidence: bool,
+) -> Result<Option<PatternFit>> {
+    let want_coel = read_coelution || read_confidence;
+    let want_prof = read_profile || read_confidence;
     let mut names: BTreeMap<String, u32> = BTreeMap::new();
     let mut runs: Vec<Vec<CandidateRun>> = Vec::with_capacity(fragment_tables.len());
     let mut observed: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
     let mut spacings: Vec<f64> = Vec::new();
     let mut pc_acc: BTreeMap<u32, BTreeMap<String, (f64, f64)>> = BTreeMap::new();
     let mut g_acc: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
+    let mut t_acc: BTreeMap<u32, (f64, BTreeMap<String, f64>)> = BTreeMap::new();
+    let mut hwhm_acc: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
     for path in fragment_tables {
         let t = TableFile::open(path)?;
         let need = |col: &str| -> anyhow::Error {
@@ -946,7 +1009,7 @@ pub fn fit_pattern_with_elution(
         let (off, vals) = t
             .list_f32_flat("window_rt")
             .map_err(|_| need("window_rt"))?;
-        let coel_cols = if read_coelution {
+        let coel_cols = if want_coel {
             let rw = t
                 .f64("elution_run_weight")
                 .map_err(|_| need("elution_run_weight"))?;
@@ -955,7 +1018,7 @@ pub fn fit_pattern_with_elution(
         } else {
             None
         };
-        let prof_cols = if read_profile {
+        let prof_cols = if want_prof {
             let ep = t
                 .list_f32_flat("elution_profile")
                 .map_err(|_| need("elution_profile"))?;
@@ -963,6 +1026,11 @@ pub fn fit_pattern_with_elution(
                 .f64("elution_g_area")
                 .map_err(|_| need("elution_g_area"))?;
             Some((ep, ga))
+        } else {
+            None
+        };
+        let hwhm_col = if read_confidence && t.has_column("peak_hwhm") {
+            Some(t.f64("peak_hwhm")?)
         } else {
             None
         };
@@ -980,6 +1048,8 @@ pub fn fit_pattern_with_elution(
             if seen.insert(c) {
                 let mut areas: Vec<(u32, f64)> = Vec::with_capacity(j - i);
                 let mut frags: BTreeSet<u32> = BTreeSet::new();
+                let mut uniq_pos: Vec<(usize, f64)> = Vec::new();
+                let mut sum_a = 0.0f64;
                 for r in i..j {
                     let next = names.len() as u32;
                     let id = *names.entry(name[r].clone()).or_insert(next);
@@ -990,8 +1060,26 @@ pub fn fit_pattern_with_elution(
                     if obs[r] {
                         observed.entry(c).or_default().insert(name[r].clone());
                     }
+                    if read_confidence && area[r].is_finite() && area[r] > 0.0 {
+                        sum_a += area[r];
+                        uniq_pos.push((r, area[r]));
+                    }
                 }
                 observed.entry(c).or_default();
+                if read_confidence && sum_a > 0.0 {
+                    let rw = sum_a.sqrt();
+                    let entry = t_acc.entry(c).or_default();
+                    entry.0 += rw;
+                    for (r, a_pos) in uniq_pos {
+                        *entry.1.entry(name[r].clone()).or_insert(0.0) += rw * (a_pos / sum_a);
+                    }
+                }
+                if let Some(hc) = &hwhm_col {
+                    let h = hc[i];
+                    if h.is_finite() && h > 0.0 {
+                        hwhm_acc.entry(c).or_default().push(h);
+                    }
+                }
                 let rt = &vals[off[i]..off[i + 1]];
                 for w in rt.windows(2) {
                     spacings.push(w[1] as f64 - w[0] as f64);
@@ -1064,14 +1152,30 @@ pub fn fit_pattern_with_elution(
             pc_bar.insert(c, out_m);
         }
     }
+    let gbar_sum: BTreeMap<u32, Vec<f64>> = if read_confidence {
+        g_acc.clone()
+    } else {
+        BTreeMap::new()
+    };
     let mut gbar: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-    for (c, mut v) in g_acc {
-        let mx = v.iter().copied().fold(0.0f64, f64::max);
-        if mx > 0.0 {
-            for x in &mut v {
-                *x /= mx;
+    if read_profile {
+        for (c, mut v) in g_acc {
+            let mx = v.iter().copied().fold(0.0f64, f64::max);
+            if mx > 0.0 {
+                for x in &mut v {
+                    *x /= mx;
+                }
+                gbar.insert(c, v);
             }
-            gbar.insert(c, v);
+        }
+    }
+    let mut med_hwhm: BTreeMap<u32, f64> = BTreeMap::new();
+    for (c, mut vals) in hwhm_acc {
+        if vals.len() >= 2 {
+            let m = median(&mut vals);
+            if m.is_finite() && m > 0.0 {
+                med_hwhm.insert(c, m);
+            }
         }
     }
     Ok(Some(PatternFit {
@@ -1084,7 +1188,416 @@ pub fn fit_pattern_with_elution(
         names: ids,
         pc_bar,
         gbar,
+        t_sum: t_acc,
+        gbar_sum,
+        med_hwhm,
     }))
+}
+
+/// Inputs for computing the candidate-level terms of `quant.quant_confidence` for one
+/// candidate in one run.
+pub struct QuantConfidenceInput<'a> {
+    pub cid: u32,
+    /// Window samples, row-major `[slot][t]`, matching [`PatternInput::x`].
+    pub x: &'a [f64],
+    /// Window retention times (length `nt`), `NaN` outside the trace.
+    pub rt: &'a [f64],
+    /// Library intensity per slot.
+    pub pred: &'a [f32],
+    /// Fragment name per slot.
+    pub names: &'a [&'a str],
+    /// Whether each slot's fragment was observed in at least one run of the experiment.
+    pub eligible: &'a [bool],
+    /// Optional `quant.q1_fragments` mask (empty: none).
+    pub masked: &'a [bool],
+    /// Per-slot flank mean outside the integration window (`NaN` when unavailable).
+    pub flank_mean: &'a [f64],
+    /// Half-width at half-maximum of the candidate's summed trace (`NaN` when unavailable).
+    pub hwhm: f64,
+    /// Fitted cross-run pattern model.
+    pub fit: &'a PatternFit,
+}
+
+/// Square-root cosine similarity (Hellinger affinity) of two non-negative slices in `[0, 1]`.
+pub fn cos_sqrt(u: &[f64], v: &[f64]) -> f64 {
+    let (mut num, mut su, mut sv) = (0.0f64, 0.0f64, 0.0f64);
+    for (&ui, &vi) in u.iter().zip(v) {
+        let a = ui.max(0.0);
+        let b = vi.max(0.0);
+        su += a;
+        sv += b;
+        num += (a * b).sqrt();
+    }
+    let den = (su * sv).sqrt();
+    if den > 1e-12 {
+        (num / den).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Two-sided Huber IRLS on fragment areas `a` against template `t` with co-elution weights
+/// `fw` and dispersion `phi`, returning `(emp_rse, n_eff)`.
+fn fit_huber_confidence(a: &[f64], t: &[f64], fw: &[f64], phi: f64) -> (f64, f64) {
+    let nf = a.len();
+    let valid: Vec<bool> = (0..nf).map(|f| t[f] > 0.0).collect();
+    let mut w: Vec<f64> = valid.iter().map(|&v| if v { 1.0 } else { 0.0 }).collect();
+    let mut c = 0.0f64;
+    for it in 0..=CONF_HUBER_ITERS {
+        let (mut den, mut num) = (0.0f64, 0.0f64);
+        for f in 0..nf {
+            if !valid[f] {
+                continue;
+            }
+            let wf = w[f] * fw[f];
+            den += wf * t[f];
+            num += wf * a[f];
+        }
+        c = if den > 0.0 { num / den } else { 0.0 };
+        if it == CONF_HUBER_ITERS {
+            break;
+        }
+        for f in 0..nf {
+            if !valid[f] {
+                w[f] = 0.0;
+                continue;
+            }
+            let mu = c * t[f];
+            let var = noise_var(mu, phi, PATTERN_KAPPA, 1.0).max(1e-30);
+            let z = ((a[f] - mu) / var.sqrt()).abs();
+            w[f] = if z <= PATTERN_HUBER {
+                1.0
+            } else {
+                PATTERN_HUBER / z.max(1e-30)
+            };
+        }
+    }
+    let (mut den, mut ss, mut sum_wp, mut sum_wp2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for f in 0..nf {
+        if !valid[f] {
+            continue;
+        }
+        let wf = w[f] * fw[f];
+        let wp = wf * t[f];
+        let resid = a[f] - c * t[f];
+        den += wp;
+        ss += wf * wf * resid * resid;
+        sum_wp += wp;
+        sum_wp2 += wp * wp;
+    }
+    let emp_rse = if den > 1e-30 && c > 1e-30 {
+        (ss.max(0.0).sqrt() / (den * c)).clamp(0.0, 5.0)
+    } else {
+        1.0
+    };
+    let n_eff = if sum_wp2 > 1e-30 {
+        ((sum_wp * sum_wp) / sum_wp2).clamp(0.1, 10.0)
+    } else {
+        1.0
+    };
+    (emp_rse, n_eff)
+}
+
+/// Compute the weighted log-sum of the 9 candidate-level pure-quantification terms of
+/// `quant.quant_confidence`. Combine with [`finalize_quant_confidence`] using the row's
+/// identification `run_psm_q` and optional first-pass provenance.
+pub fn candidate_quant_confidence_log_sum(inp: &QuantConfidenceInput<'_>) -> Option<f64> {
+    let nt = inp.rt.len();
+    let nf = inp.pred.len();
+    if nt == 0 || nf == 0 {
+        return None;
+    }
+    let p = pattern_intensity(inp.pred);
+    let ok: Vec<bool> = (0..nf).map(|f| p[f] > 0.0 && inp.eligible[f]).collect();
+    let sel = top_mask(&p, &ok, PATTERN_FRAGMENTS);
+    let fit_mask: Vec<bool> = (0..nf)
+        .map(|f| sel[f] && !inp.masked.get(f).copied().unwrap_or(false))
+        .collect();
+    if !fit_mask.iter().any(|&b| b) {
+        return None;
+    }
+    let tw = trapezoid_weights(inp.rt);
+    let mut a_p1 = vec![0.0f64; nf];
+    let mut sum_a_all = 0.0f64;
+    let mut sum_a_fit = 0.0f64;
+    let mut sum_p_fit = 0.0f64;
+    for f in 0..nf {
+        let masked = inp.masked.get(f).copied().unwrap_or(false);
+        let a = if masked {
+            0.0
+        } else {
+            weighted_area(&inp.x[f * nt..(f + 1) * nt], &tw).max(0.0)
+        };
+        a_p1[f] = a;
+        sum_a_all += a;
+        if fit_mask[f] {
+            sum_a_fit += a;
+            sum_p_fit += p[f];
+        }
+    }
+    if sum_p_fit <= 0.0 {
+        return None;
+    }
+    let es = pass1_elution_summary(inp.x, inp.rt, inp.pred, inp.masked);
+    let pc_map = inp.fit.pc_bar.get(&inp.cid);
+    let fw: Vec<f64> = (0..nf)
+        .map(|f| match pc_map {
+            Some(m) => {
+                ELUTION_CORR_FLOOR
+                    + (1.0 - ELUTION_CORR_FLOOR)
+                        * m.get(inp.names[f]).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+            }
+            None => 1.0,
+        })
+        .collect();
+
+    // Leave-one-out empirical fragment area template T_loo on the fitted slots.
+    let mut t_loo = vec![0.0f64; nf];
+    let mut has_loo = false;
+    if let Some((tot_rw, tot_wa)) = inp.fit.t_sum.get(&inp.cid) {
+        let rw_cur = if sum_a_all > 0.0 {
+            sum_a_all.sqrt()
+        } else {
+            0.0
+        };
+        let loo_rw = (tot_rw - rw_cur).max(0.0);
+        if loo_rw > 1e-12 {
+            let mut sum_loo = 0.0f64;
+            for f in 0..nf {
+                if !fit_mask[f] {
+                    continue;
+                }
+                let wa_cur = if sum_a_all > 0.0 {
+                    rw_cur * (a_p1[f] / sum_a_all)
+                } else {
+                    0.0
+                };
+                let v = (tot_wa.get(inp.names[f]).copied().unwrap_or(0.0) - wa_cur).max(0.0);
+                t_loo[f] = v;
+                sum_loo += v;
+            }
+            if sum_loo > 1e-12 {
+                for v in &mut t_loo {
+                    *v /= sum_loo;
+                }
+                has_loo = true;
+            }
+        }
+    }
+
+    // 2. Fragment co-elution (predicted-intensity weighted).
+    let q_coel_all: f64 = (0..nf)
+        .filter(|&f| fit_mask[f])
+        .map(|f| {
+            let ec = es.corr.get(f).copied().unwrap_or(0.0);
+            let ec = if ec.is_finite() {
+                ec.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            p[f] * ec
+        })
+        .sum::<f64>()
+        / sum_p_fit;
+    let c_coel = q_coel_all.clamp(0.01, 1.0);
+
+    // 3 & 10. Two-sided Huber empirical sandwich RSE and effective fragment count n_eff.
+    let t_hub: Vec<f64> = (0..nf)
+        .map(|f| {
+            if !fit_mask[f] {
+                0.0
+            } else if has_loo {
+                t_loo[f] * sum_p_fit
+            } else {
+                p[f]
+            }
+        })
+        .collect();
+    let (emp_rse, n_eff) = fit_huber_confidence(&a_p1, &t_hub, &fw, inp.fit.phi);
+    let rse_scale = if has_loo { 0.15 } else { 0.25 };
+    let c_rse = 1.0 / (1.0 + emp_rse / rse_scale);
+    let c_neff = n_eff / (n_eff + 1.5);
+
+    // 4. Co-elution-weighted square-root spectral cosine.
+    let (u_csq, v_csq): (Vec<f64>, Vec<f64>) = if has_loo {
+        (
+            (0..nf)
+                .map(|f| {
+                    if fit_mask[f] && sum_a_fit > 0.0 {
+                        (a_p1[f] / sum_a_fit) * fw[f]
+                    } else {
+                        0.0
+                    }
+                })
+                .collect(),
+            (0..nf)
+                .map(|f| if fit_mask[f] { t_loo[f] * fw[f] } else { 0.0 })
+                .collect(),
+        )
+    } else {
+        (
+            (0..nf)
+                .map(|f| if fit_mask[f] { a_p1[f] * fw[f] } else { 0.0 })
+                .collect(),
+            (0..nf)
+                .map(|f| {
+                    if fit_mask[f] {
+                        let pv = inp.pred[f] as f64;
+                        let pv = if pv.is_finite() { pv.max(0.0) } else { 0.0 };
+                        pv * fw[f]
+                    } else {
+                        0.0
+                    }
+                })
+                .collect(),
+        )
+    };
+    let c_csq = cos_sqrt(&u_csq, &v_csq).clamp(0.01, 1.0);
+
+    // 5. Leave-one-out elution-profile cosine.
+    let p_norm_sq: f64 = es
+        .g_norm
+        .iter()
+        .map(|&v| {
+            let x = (v as f64).max(0.0);
+            x * x
+        })
+        .sum();
+    let c_prof = if let Some(gsum) = inp.fit.gbar_sum.get(&inp.cid).filter(|g| g.len() == nt) {
+        let gw_cur = if es.g_area.is_finite() && es.g_area > 0.0 {
+            es.g_area.sqrt()
+        } else {
+            0.0
+        };
+        let (mut dot, mut loo_sq) = (0.0f64, 0.0f64);
+        for (&g_t, &s_t) in es.g_norm.iter().zip(gsum) {
+            let p_t = (g_t as f64).max(0.0);
+            let l_t = (s_t - gw_cur * p_t).max(0.0);
+            dot += p_t * l_t;
+            loo_sq += l_t * l_t;
+        }
+        if loo_sq > 1e-24 && p_norm_sq > 1e-24 {
+            (dot / (loo_sq * p_norm_sq).sqrt()).clamp(0.01, 1.0)
+        } else if loo_sq <= 1e-24 {
+            1.0
+        } else {
+            0.01
+        }
+    } else {
+        1.0
+    };
+
+    // 6. Peak prominence (1 - min edge of peak-normalised elution profile).
+    let g_max = es.g_norm.iter().copied().fold(0.0f32, f32::max);
+    let c_prom = if g_max > 0.0 {
+        let edge = (es.g_norm[0] as f64)
+            .min(es.g_norm[nt - 1] as f64)
+            .clamp(0.0, 1.0);
+        (1.0 - edge).clamp(0.05, 1.0)
+    } else {
+        0.05
+    };
+
+    // 7. Flank contamination relative to peak intensity + dispersion floor.
+    let sum_fl: f64 = (0..nf)
+        .filter(|&f| fit_mask[f])
+        .map(|f| {
+            let v = inp.flank_mean.get(f).copied().unwrap_or(0.0);
+            if v.is_finite() && v > 0.0 {
+                v
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    let flank_den = (sum_a_fit / inp.fit.dt + inp.fit.phi_cell()).max(1e-12);
+    let flank_ratio = (sum_fl / flank_den).clamp(0.0, 10.0);
+    let c_flank = 1.0 / (1.0 + flank_ratio / 0.20);
+
+    // 8. Co-elution drop relative to cross-run consensus co-elution.
+    let c_coel_drop = if let Some(m) = pc_map {
+        let coel_xrun: f64 = (0..nf)
+            .filter(|&f| fit_mask[f])
+            .map(|f| p[f] * m.get(inp.names[f]).copied().unwrap_or(0.0).clamp(0.0, 1.0))
+            .sum::<f64>()
+            / sum_p_fit;
+        let drop = (coel_xrun - q_coel_all).clamp(0.0, 1.0);
+        1.0 / (1.0 + drop / 0.15)
+    } else {
+        1.0
+    };
+
+    // 9. Peak HWHM deviation relative to cross-run median HWHM.
+    let c_hwhm = match inp.fit.med_hwhm.get(&inp.cid).copied() {
+        Some(mh) if mh.is_finite() && mh > 0.0 && inp.hwhm.is_finite() && inp.hwhm > 0.0 => {
+            let dev = (inp.hwhm.max(0.1) / mh.max(0.1))
+                .log2()
+                .abs()
+                .clamp(0.0, 5.0);
+            1.0 / (1.0 + dev / 0.50)
+        }
+        _ => 1.0,
+    };
+
+    let terms = [
+        (c_coel, CONF_W_COEL),
+        (c_rse, CONF_W_RSE),
+        (c_csq, CONF_W_CSQ),
+        (c_prof, CONF_W_PROF),
+        (c_prom, CONF_W_PROM),
+        (c_flank, CONF_W_FLANK),
+        (c_coel_drop, CONF_W_COEL_DROP),
+        (c_hwhm, CONF_W_HWHM),
+        (c_neff, CONF_W_NEFF),
+    ];
+    let log_sum: f64 = terms
+        .iter()
+        .map(|&(v, w)| w * v.clamp(CONF_LOG_FLOOR, 1.0).ln())
+        .sum();
+    Some(log_sum)
+}
+
+/// Combine the 9-term candidate log-sum with the row's identification `run_psm_q` and apply
+/// the Bayesian first-pass/MBR power gate (`c^MBR_CONFIDENCE_GAMMA` when `is_first_pass ==
+/// Some(false)`).
+pub fn finalize_quant_confidence(
+    cand_log_sum: f64,
+    run_psm_q: f64,
+    is_first_pass: Option<bool>,
+) -> f64 {
+    let q = if run_psm_q.is_finite() {
+        run_psm_q.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let c_id = 1.0 / (1.0 + q / 0.001);
+    let total_log = cand_log_sum + CONF_W_ID * c_id.clamp(CONF_LOG_FLOOR, 1.0).ln();
+    let c_quant = (total_log / CONF_TOTAL_WEIGHT)
+        .exp()
+        .clamp(CONF_LOG_FLOOR, 1.0);
+    match is_first_pass {
+        Some(false) => c_quant.powf(MBR_CONFIDENCE_GAMMA),
+        Some(true) | None => c_quant,
+    }
+}
+
+/// Condition-blind precursor-level aggregation of per-run `quant_confidence` values:
+/// geometric mean of the lowest `max(1, floor(n / 2))` finite confidences (`botH_gmean`).
+/// Flags precursors where any condition or subset of runs has degraded quantification
+/// without reading any condition label.
+pub fn aggregate_precursor_confidence(values: &[f64]) -> Option<f64> {
+    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return None;
+    }
+    finite.sort_by(f64::total_cmp);
+    let k = (finite.len() / 2).max(1);
+    let mean_log: f64 = finite[..k]
+        .iter()
+        .map(|&v| v.clamp(CONF_LOG_FLOOR, 1.0).ln())
+        .sum::<f64>()
+        / k as f64;
+    Some(mean_log.exp().clamp(CONF_LOG_FLOOR, 1.0))
 }
 
 #[cfg(test)]
@@ -1610,5 +2123,192 @@ mod tests {
             (qw1 - qw0).abs() < 1e-9 * qw0,
             "wide peak clipped: {qw0} vs {qw1}"
         );
+    }
+
+    #[test]
+    fn quant_confidence_rewards_clean_peaks_penalises_interference_and_gates_mbr() {
+        let rt = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0];
+        let pred = [1.0f32, 0.85, 0.7, 0.55, 0.4, 0.3];
+        let names = ["f0", "f1", "f2", "f3", "f4", "f5"];
+        let p = pattern_intensity(&pred);
+        let elig = [true; 6];
+        let g = [0.02, 0.15, 0.65, 1.0, 0.65, 0.15, 0.02];
+
+        // Clean peak x across 6 fragments.
+        let x_clean: Vec<f64> = p
+            .iter()
+            .flat_map(|&pf| g.iter().map(move |&gt| 200.0 * pf * gt))
+            .collect();
+        let tw = trapezoid_weights(&rt);
+        let a_clean: Vec<f64> = (0..6)
+            .map(|f| weighted_area(&x_clean[f * 7..(f + 1) * 7], &tw))
+            .collect();
+        let sum_a: f64 = a_clean.iter().sum();
+        let rw = sum_a.sqrt();
+        let es_clean = pass1_elution_summary(&x_clean, &rt, &pred, &[]);
+        let gw = es_clean.g_area.sqrt();
+
+        // Build a 4-run consensus PatternFit where the other 3 runs look like clean peak.
+        let mut fit = PatternFit {
+            phi: 15.0,
+            dt: 1.0,
+            ..Default::default()
+        };
+        let mut t_map = BTreeMap::new();
+        let mut pc_map = BTreeMap::new();
+        for (f, &nm) in names.iter().enumerate() {
+            t_map.insert(nm.to_string(), 4.0 * rw * (a_clean[f] / sum_a));
+            pc_map.insert(nm.to_string(), 0.99);
+        }
+        fit.t_sum.insert(1, (4.0 * rw, t_map));
+        fit.pc_bar.insert(1, pc_map);
+        fit.gbar_sum.insert(
+            1,
+            es_clean
+                .g_norm
+                .iter()
+                .map(|&v| 4.0 * gw * (v as f64))
+                .collect(),
+        );
+        fit.med_hwhm.insert(1, 1.5);
+
+        let clean_flank = [0.5; 6];
+        let ls_clean = candidate_quant_confidence_log_sum(&QuantConfidenceInput {
+            cid: 1,
+            x: &x_clean,
+            rt: &rt,
+            pred: &pred,
+            names: &names,
+            eligible: &elig,
+            masked: &[],
+            flank_mean: &clean_flank,
+            hwhm: 1.5,
+            fit: &fit,
+        })
+        .unwrap();
+        let c_clean_fp = finalize_quant_confidence(ls_clean, 0.0001, Some(true));
+        let c_clean_mbr = finalize_quant_confidence(ls_clean, 0.0001, Some(false));
+        assert!(c_clean_fp > 0.85, "clean first-pass too low: {c_clean_fp}");
+        assert!(
+            (c_clean_mbr - c_clean_fp.powf(MBR_CONFIDENCE_GAMMA)).abs() < 1e-12,
+            "exact Bayesian MBR power gate"
+        );
+        // High run_psm_q lowers confidence.
+        let c_weak_id = finalize_quant_confidence(ls_clean, 0.01, Some(true));
+        assert!(c_weak_id < c_clean_fp, "{c_weak_id} vs {c_clean_fp}");
+
+        // Interfered fragments 1 and 2 with an off-centre interfering peak.
+        let mut x_intf = x_clean.clone();
+        let g_intf = [0.9, 1.0, 0.5, 0.1, 0.0, 0.0, 0.0];
+        for f in [1usize, 2] {
+            for t in 0..7 {
+                x_intf[f * 7 + t] += 500.0 * g_intf[t];
+            }
+        }
+        let ls_intf = candidate_quant_confidence_log_sum(&QuantConfidenceInput {
+            cid: 1,
+            x: &x_intf,
+            rt: &rt,
+            pred: &pred,
+            names: &names,
+            eligible: &elig,
+            masked: &[],
+            flank_mean: &clean_flank,
+            hwhm: 1.5,
+            fit: &fit,
+        })
+        .unwrap();
+        let c_intf_fp = finalize_quant_confidence(ls_intf, 0.0001, Some(true));
+        let c_intf_mbr = finalize_quant_confidence(ls_intf, 0.0001, Some(false));
+        assert!(
+            c_intf_fp < c_clean_fp - 0.10,
+            "interference not penalised: {c_intf_fp} vs {c_clean_fp}"
+        );
+        // Clean MBR still outranks interfered first-pass if clean is very high, and noisy MBR
+        // drops sharply relative to clean MBR.
+        assert!(c_clean_mbr - c_intf_mbr > c_clean_fp - c_intf_fp);
+
+        // Flat / elevated baseline + high flank contamination + distorted HWHM.
+        let x_flat: Vec<f64> = x_clean.iter().map(|&v| v + 120.0).collect();
+        let dirty_flank = [120.0; 6];
+        let ls_flat = candidate_quant_confidence_log_sum(&QuantConfidenceInput {
+            cid: 1,
+            x: &x_flat,
+            rt: &rt,
+            pred: &pred,
+            names: &names,
+            eligible: &elig,
+            masked: &[],
+            flank_mean: &dirty_flank,
+            hwhm: 4.5,
+            fit: &fit,
+        })
+        .unwrap();
+        let c_flat = finalize_quant_confidence(ls_flat, 0.0001, Some(true));
+        assert!(
+            c_flat < c_clean_fp - 0.15,
+            "flat/flank/hwhm not penalised: {c_flat} vs {c_clean_fp}"
+        );
+
+        // Exact LOO subtraction: a candidate seen only in THIS run subtracts itself out
+        // cleanly and falls back to the predicted pattern without self-leakage.
+        let mut single_fit = PatternFit {
+            phi: 15.0,
+            dt: 1.0,
+            ..Default::default()
+        };
+        let mut t1 = BTreeMap::new();
+        for (f, &nm) in names.iter().enumerate() {
+            t1.insert(nm.to_string(), rw * (a_clean[f] / sum_a));
+        }
+        single_fit.t_sum.insert(1, (rw, t1));
+        single_fit.gbar_sum.insert(
+            1,
+            es_clean.g_norm.iter().map(|&v| gw * (v as f64)).collect(),
+        );
+        let ls_self_only = candidate_quant_confidence_log_sum(&QuantConfidenceInput {
+            cid: 1,
+            x: &x_clean,
+            rt: &rt,
+            pred: &pred,
+            names: &names,
+            eligible: &elig,
+            masked: &[],
+            flank_mean: &clean_flank,
+            hwhm: 1.5,
+            fit: &single_fit,
+        })
+        .unwrap();
+        let ls_empty_fit = candidate_quant_confidence_log_sum(&QuantConfidenceInput {
+            cid: 1,
+            x: &x_clean,
+            rt: &rt,
+            pred: &pred,
+            names: &names,
+            eligible: &elig,
+            masked: &[],
+            flank_mean: &clean_flank,
+            hwhm: 1.5,
+            fit: &PatternFit {
+                phi: 15.0,
+                dt: 1.0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert!(
+            (ls_self_only - ls_empty_fit).abs() < 1e-12,
+            "single-run LOO leaked self: {ls_self_only} vs {ls_empty_fit}"
+        );
+
+        // Condition-blind botH_gmean precursor aggregation.
+        let agg = aggregate_precursor_confidence(&[0.95, 0.20, f64::NAN, 0.90, 0.10, 0.92, 0.15])
+            .unwrap();
+        let want = (0.10f64 * 0.15 * 0.20).cbrt();
+        assert!((agg - want).abs() < 1e-12, "{agg} vs {want}");
+        assert_eq!(aggregate_precursor_confidence(&[f64::NAN]), None);
+        assert_eq!(aggregate_precursor_confidence(&[]), None);
+        let single = aggregate_precursor_confidence(&[0.73]).unwrap();
+        assert!((single - 0.73).abs() < 1e-12);
     }
 }

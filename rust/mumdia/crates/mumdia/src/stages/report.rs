@@ -255,6 +255,13 @@ fn qcell(q: f64) -> String {
     }
 }
 
+fn conf_cell(c: Option<f64>) -> String {
+    match c.filter(|v| v.is_finite()) {
+        Some(v) => format!("{v:.4}"),
+        None => String::new(),
+    }
+}
+
 /// One quantity per key of a quant table's rows: a key on one row keeps the value as read,
 /// and of several rows of one key the largest positive finite quantity is kept (the last
 /// row's value when none has one). Collected into a map directly, the last row won: a
@@ -274,6 +281,30 @@ fn largest_quantities<K: std::hash::Hash + Eq>(
                 let old = *e.get();
                 if (valid(q) && (!valid(old) || q > old)) || (!valid(q) && !valid(old)) {
                     e.insert(q);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Same winning-row selection as [`largest_quantities`], carrying each winning row's
+/// `quant_confidence` alongside its quantity so repeated candidates never mix values from
+/// different rows.
+fn largest_quantities_with_conf<K: std::hash::Hash + Eq>(
+    rows: impl Iterator<Item = (K, f64, Option<f64>)>,
+) -> HashMap<K, (f64, Option<f64>)> {
+    let valid = |q: f64| q.is_finite() && q > 0.0;
+    let mut out: HashMap<K, (f64, Option<f64>)> = HashMap::new();
+    for (k, q, c) in rows {
+        match out.entry(k) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((q, c));
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let old = e.get().0;
+                if (valid(q) && (!valid(old) || q > old)) || (!valid(q) && !valid(old)) {
+                    e.insert((q, c));
                 }
             }
         }
@@ -444,15 +475,35 @@ pub fn run(p: ReportParams, loc: Option<&Localisation>) -> Result<ReportCounts> 
     // `label == "target" && (is_transferred || q <= threshold)` on them.
     let accepted = |j: usize, q: &[f64]| is_transferred[j] || q[j] <= p.q_threshold;
 
-    let pep_quant: HashMap<(String, i32), f64> = match p.peptide_quant {
+    let conf_col = crate::stages::quant::QUANT_CONFIDENCE;
+    let (pep_quant, pep_conf) = match p.peptide_quant {
         Some(path) => {
             let q = TableFile::open(path)?;
             let qp = q.str("peptidoform")?;
             let qc = q.i32("charge")?;
             let qq = q.f64("quantity")?;
-            largest_quantities((0..q.nrows).map(|i| ((qp[i].clone(), qc[i]), qq[i])))
+            if q.has_column(conf_col) {
+                let qconf = q.opt_f64(conf_col).with_context(|| {
+                    format!("report: `{conf_col}` of {path} is present but not a float column")
+                })?;
+                let both = largest_quantities_with_conf(
+                    (0..q.nrows).map(|i| ((qp[i].clone(), qc[i]), qq[i], qconf[i])),
+                );
+                let mut mq = HashMap::with_capacity(both.len());
+                let mut mc = HashMap::with_capacity(both.len());
+                for (k, (qv, cv)) in both {
+                    mq.insert(k.clone(), qv);
+                    mc.insert(k, cv);
+                }
+                (mq, Some(mc))
+            } else {
+                (
+                    largest_quantities((0..q.nrows).map(|i| ((qp[i].clone(), qc[i]), qq[i]))),
+                    None,
+                )
+            }
         }
-        None => HashMap::new(),
+        None => (HashMap::new(), None),
     };
     let prot_quant: HashMap<String, f64> = match p.protein_quant {
         Some(path) => {
@@ -565,10 +616,11 @@ pub fn run(p: ReportParams, loc: Option<&Localisation>) -> Result<ReportCounts> 
         };
         let order = precursor_order(&pform, &charge, &pc.prec_q, &is_transferred, p.q_threshold);
         write_tsv(out, |w3| {
-            write!(
-                w3,
-                "{PRECURSOR_HEADER_HEAD}\tapex_rt\tquantity\tis_transferred\ttransfer_q"
-            )?;
+            write!(w3, "{PRECURSOR_HEADER_HEAD}\tapex_rt\tquantity")?;
+            if pep_conf.is_some() {
+                write!(w3, "\tquant_confidence")?;
+            }
+            write!(w3, "\tis_transferred\ttransfer_q")?;
             if let Some(c) = &site_cells {
                 write!(w3, "{}", c.header())?;
             }
@@ -591,16 +643,13 @@ pub fn run(p: ReportParams, loc: Option<&Localisation>) -> Result<ReportCounts> 
                 } else {
                     String::new()
                 };
-                let qv = pep_quant
-                    .get(&(pform[j].clone(), charge[j]))
-                    .copied()
-                    .unwrap_or(f64::NAN);
-                write!(
-                    w3,
-                    "\t{rt}\t{}{}",
-                    qcell(qv),
-                    transfer_cells(&is_transferred, &transfer_q, j)
-                )?;
+                let key = (pform[j].clone(), charge[j]);
+                let qv = pep_quant.get(&key).copied().unwrap_or(f64::NAN);
+                write!(w3, "\t{rt}\t{}", qcell(qv))?;
+                if let Some(cm) = &pep_conf {
+                    write!(w3, "\t{}", conf_cell(cm.get(&key).copied().flatten()))?;
+                }
+                write!(w3, "{}", transfer_cells(&is_transferred, &transfer_q, j))?;
                 if let Some(cells) = &site_cells {
                     write!(w3, "{}", cells.cells(0, &pform[j], charge[j]))?;
                 }
@@ -773,23 +822,48 @@ pub fn run_experiment(
     // Per-run precursor quantities, one map per run, NaN for an unquantified precursor.
     let mut pep_quant: Vec<HashMap<(String, i32), f64>> =
         Vec::with_capacity(p.peptide_quants.len());
-    // Per-run first-pass flags (`peptide_quant` v3, `mbr.first_pass_flag`): true where any
-    // row of the precursor had a first-pass identification in that run. Only when every
-    // table carries the column, so a report without it keeps its bytes.
+    // Per-run first-pass flags (`peptide_quant` v3, `mbr.first_pass_flag`) and per-run
+    // quantification confidence (`peptide_quant` v5, `quant.quant_confidence`). Each is
+    // emitted only when every table carries the column, so a report without it keeps its
+    // bytes.
     let first_pass_col = crate::stages::quant::FIRST_PASS_ID;
+    let conf_col = crate::stages::quant::QUANT_CONFIDENCE;
     let mut all_flagged = !p.peptide_quants.is_empty();
+    let mut all_conf = !p.peptide_quants.is_empty();
     for path in p.peptide_quants {
-        all_flagged &= TableFile::open(path)?.has_column(first_pass_col);
+        let tf = TableFile::open(path)?;
+        all_flagged &= tf.has_column(first_pass_col);
+        all_conf &= tf.has_column(conf_col);
     }
     let mut pep_first: Vec<HashMap<(String, i32), bool>> = Vec::new();
+    let mut pep_conf: Vec<HashMap<(String, i32), Option<f64>>> = Vec::new();
     for path in p.peptide_quants {
         let q = TableFile::open(path)?;
         let qp = q.str("peptidoform")?;
         let qc = q.i32("charge")?;
         let qq = q.f64("quantity")?;
-        pep_quant.push(largest_quantities(
-            (0..q.nrows).map(|i| ((qp[i].clone(), qc[i]), qq[i])),
-        ));
+        if all_conf {
+            let qconf = q.opt_f64(conf_col).with_context(|| {
+                format!(
+                    "experiment report: `{conf_col}` of {path} is present but not a float column"
+                )
+            })?;
+            let both = largest_quantities_with_conf(
+                (0..q.nrows).map(|i| ((qp[i].clone(), qc[i]), qq[i], qconf[i])),
+            );
+            let mut mq = HashMap::with_capacity(both.len());
+            let mut mc = HashMap::with_capacity(both.len());
+            for (k, (qv, cv)) in both {
+                mq.insert(k.clone(), qv);
+                mc.insert(k, cv);
+            }
+            pep_quant.push(mq);
+            pep_conf.push(mc);
+        } else {
+            pep_quant.push(largest_quantities(
+                (0..q.nrows).map(|i| ((qp[i].clone(), qc[i]), qq[i])),
+            ));
+        }
         if all_flagged {
             let qf = q.bool(first_pass_col).with_context(|| {
                 format!(
@@ -1004,6 +1078,12 @@ pub fn run_experiment(
             for name in run_names.iter().take(pep_first.len()) {
                 write!(w3, "\tfirst_pass_{name}")?;
             }
+            if !pep_conf.is_empty() {
+                write!(w3, "\tprecursor_quant_confidence")?;
+                for name in run_names.iter().take(pep_conf.len()) {
+                    write!(w3, "\tquant_confidence_{name}")?;
+                }
+            }
             write!(w3, "\tis_transferred\ttransfer_q")?;
             if let Some(c) = &site_cells {
                 write!(w3, "{}", c.header())?;
@@ -1050,6 +1130,17 @@ pub fn run_experiment(
                         Some(true) => write!(w3, "\ttrue")?,
                         Some(false) => write!(w3, "\tfalse")?,
                         None => write!(w3, "\t")?,
+                    }
+                }
+                if !pep_conf.is_empty() {
+                    let vals: Vec<f64> = pep_conf
+                        .iter()
+                        .filter_map(|m| m.get(&key).copied().flatten().filter(|v| v.is_finite()))
+                        .collect();
+                    let agg = crate::stages::quant_pattern::aggregate_precursor_confidence(&vals);
+                    write!(w3, "\t{}", conf_cell(agg))?;
+                    for m in &pep_conf {
+                        write!(w3, "\t{}", conf_cell(m.get(&key).copied().flatten()))?;
                     }
                 }
                 write!(w3, "{}", transfer_cells(&is_transferred, &transfer_q, j))?;

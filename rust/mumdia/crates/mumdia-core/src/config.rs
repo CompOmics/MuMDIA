@@ -4097,6 +4097,21 @@ pub struct QuantConfig {
     /// does not set the key gets `false` (docs/12, "Two-sided edge baseline subtraction").
     #[serde(skip_serializing_if = "is_false")]
     pub pattern_edge_baseline: bool,
+    /// The pattern rules (`pattern_fit`, `pattern_profile`): compute a condition-blind
+    /// per-cell quantification confidence score in `(0, 1]` (`quant_confidence` in
+    /// `peptide_quant` v5, carried through `peptide_quant_normalised`, `precursors.tsv`, and
+    /// `precursors_long`). Combines 10 pure-quantification diagnostics (identification q-value,
+    /// fragment co-elution, leave-one-out empirical-template Huber sandwich RSE, co-elution-
+    /// weighted square-root spectral cosine, LOO elution-profile cosine, peak prominence,
+    /// flank contamination, co-elution drop, HWHM deviation, and effective fragment count)
+    /// into a weighted geometric mean, then applies a Bayesian first-pass/MBR power gate
+    /// (`c^1.60` for second-pass-only cells without a first-pass identification in that run).
+    /// Does not modify any quantity, q-value, or protein rollup. Default `true`; `false`
+    /// disables the column and is omitted from canonical JSON. A configuration whose fragment
+    /// rule is not a pattern rule and that does not set the key gets `false` (docs/12,
+    /// "Quantification confidence").
+    #[serde(skip_serializing_if = "is_false")]
+    pub quant_confidence: bool,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
     /// configuration: [`Config::from_json`] fills it, and [`Config::resolve_quant_recipe`]
     /// reads it to tell a default that does not fit the rest of the configuration (replaced,
@@ -4143,6 +4158,7 @@ pub struct QuantExplicit {
     pub pattern_coelution_weight: bool,
     pub pattern_elution_kernel: bool,
     pub pattern_edge_baseline: bool,
+    pub quant_confidence: bool,
 }
 
 /// One default of the quantification recipe that [`Config::resolve_quant_recipe`] replaced.
@@ -4414,6 +4430,7 @@ impl QuantConfig {
             pattern_coelution_weight: false,
             pattern_elution_kernel: PatternElutionKernel::Off,
             pattern_edge_baseline: false,
+            quant_confidence: false,
             ..QuantConfig::default()
         }
     }
@@ -4433,14 +4450,19 @@ impl QuantConfig {
         !self.pattern_elution_kernel.is_off()
     }
 
+    /// Whether pass 1 must export and `fit_pattern` must pool pass-1 co-elution correlations.
+    pub fn needs_coelution_export(&self) -> bool {
+        self.pattern_coelution_weight || self.quant_confidence
+    }
+
     /// Whether pass 1 must export and `fit_pattern` must pool the cross-run elution profile.
     pub fn needs_elution_profile(&self) -> bool {
-        self.uses_elution_kernel() || self.pattern_edge_baseline
+        self.uses_elution_kernel() || self.pattern_edge_baseline || self.quant_confidence
     }
 
     /// Whether pass 1 must compute the scale-free elution summary.
     pub fn needs_pass1_elution(&self) -> bool {
-        self.pattern_coelution_weight || self.needs_elution_profile()
+        self.needs_coelution_export() || self.needs_elution_profile()
     }
 
     /// Whether quantification needs the cross-run step of `run-experiment`: a first quant
@@ -4615,6 +4637,7 @@ impl Default for QuantConfig {
             pattern_coelution_weight: true,
             pattern_elution_kernel: PatternElutionKernel::FlatTop,
             pattern_edge_baseline: true,
+            quant_confidence: true,
             explicit: QuantExplicit::default(),
             resolved: Vec::new(),
         }
@@ -6737,6 +6760,9 @@ impl Config {
             if !q.explicit.pattern_edge_baseline {
                 q.pattern_edge_baseline = false;
             }
+            if !q.explicit.quant_confidence {
+                q.quant_confidence = false;
+            }
         }
         if q.window_centre != WindowCentre::Profile && !q.explicit.profile_centre_scaled {
             q.profile_centre_scaled = false;
@@ -6917,6 +6943,14 @@ impl Config {
                 "quant.pattern_edge_baseline acts in the pattern rules, so it needs \
                  quant.fragment_selection = pattern_fit or pattern_profile (got {:?}); set \
                  quant.pattern_edge_baseline = false.",
+                self.quant.fragment_selection
+            )));
+        }
+        if self.quant.quant_confidence && !self.quant.fragment_selection.uses_pattern_fit() {
+            return Err(Invalid(format!(
+                "quant.quant_confidence acts in the pattern rules, so it needs \
+                 quant.fragment_selection = pattern_fit or pattern_profile (got {:?}); set \
+                 quant.quant_confidence = false.",
                 self.quant.fragment_selection
             )));
         }
@@ -8477,6 +8511,7 @@ fn quant_explicit_keys(s: &str) -> QuantExplicit {
         pattern_coelution_weight: has("pattern_coelution_weight"),
         pattern_elution_kernel: has("pattern_elution_kernel"),
         pattern_edge_baseline: has("pattern_edge_baseline"),
+        quant_confidence: has("quant_confidence"),
     }
 }
 
