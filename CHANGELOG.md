@@ -313,6 +313,14 @@ than a number. Both are recorded in every run's `manifest.json`.
   Astral low input 0.2785 -> 0.2776, diaPASEF 0.2181 -> 0.2180, with lower replicate CV on all
   four sets. `false` restores the unweighted sum and stays out of canonical JSON (docs/12,
   "Scale-invariant profile window centering").
+- **Fixed cross-run co-elution fragment weights (`quant.pattern_coelution_weight`, default
+  `true`).** Pass 1 computes a scale-free Level-1 elution summary and pools per-fragment weighted
+  Pearson correlations across runs with `sqrt(area)` weights; pass 2 modulates Level-2 fragment
+  weights by `0.35 + 0.65 * clamp(pc_bar, 0, 1)`, constant across runs per candidate and
+  fragment. Quant-only rerun stacked on `profile_centre_scaled` (one seed, ratio counts
+  unchanged): ProteoBench Astral 0.2684 -> 0.2635, AIF 0.2659 -> 0.2664 (CV 15.2% -> 15.1%),
+  Astral low input 0.2776 -> 0.2754, diaPASEF 0.2180 -> 0.2117. `false` restores unit weights
+  and stays out of canonical JSON (docs/12, "Cross-run co-elution fragment weights").
 
 ### Changed
 
