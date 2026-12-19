@@ -2197,6 +2197,38 @@ fn pattern_coelution_weight_is_on_by_default() {
     assert!(!other.quant.pattern_coelution_weight);
 }
 
+#[test]
+fn pattern_elution_kernel_defaults_to_flat_top_and_validates() {
+    let d = Config::default();
+    assert_eq!(
+        d.quant.pattern_elution_kernel,
+        PatternElutionKernel::FlatTop
+    );
+    assert!(d.quant.uses_elution_kernel());
+    assert!(d
+        .canonical_json()
+        .contains(r#""pattern_elution_kernel":"flat_top""#));
+    let off = Config::from_json(r#"{"quant":{"pattern_elution_kernel":"off"}}"#).unwrap();
+    assert_eq!(off.quant.pattern_elution_kernel, PatternElutionKernel::Off);
+    assert!(!off.canonical_json().contains("pattern_elution_kernel"));
+    let err = Config::from_json(
+        r#"{"quant":{"pattern_elution_kernel":"flat_top","fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("quant.pattern_elution_kernel"),
+        "{err}"
+    );
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        other.quant.pattern_elution_kernel,
+        PatternElutionKernel::Off
+    );
+}
+
 /// The profile-centred window, the pattern rules and the stable-set normalisation parse,
 /// stay out of the canonical configuration at their defaults, and are refused where their
 /// window or their inputs do not exist.
