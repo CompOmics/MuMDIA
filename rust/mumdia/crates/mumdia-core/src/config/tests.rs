@@ -2229,6 +2229,30 @@ fn pattern_elution_kernel_defaults_to_flat_top_and_validates() {
     );
 }
 
+#[test]
+fn pattern_edge_baseline_is_on_by_default() {
+    let d = Config::default();
+    assert!(d.quant.pattern_edge_baseline);
+    assert!(d
+        .canonical_json()
+        .contains(r#""pattern_edge_baseline":true"#));
+    let off = Config::from_json(r#"{"quant":{"pattern_edge_baseline":false}}"#).unwrap();
+    assert!(!off.canonical_json().contains("pattern_edge_baseline"));
+    let err = Config::from_json(
+        r#"{"quant":{"pattern_edge_baseline":true,"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("quant.pattern_edge_baseline"),
+        "{err}"
+    );
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert!(!other.quant.pattern_edge_baseline);
+}
+
 /// The profile-centred window, the pattern rules and the stable-set normalisation parse,
 /// stay out of the canonical configuration at their defaults, and are refused where their
 /// window or their inputs do not exist.

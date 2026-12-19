@@ -3194,7 +3194,7 @@ fn real_main() -> Result<()> {
                         &cross_run_pattern_from,
                         cfg.quant.snr_rule(),
                         cfg.quant.pattern_coelution_weight,
-                        cfg.quant.uses_elution_kernel(),
+                        cfg.quant.needs_elution_profile(),
                     )?;
                 }
                 Some(fit)

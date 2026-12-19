@@ -3463,15 +3463,21 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                     } else {
                         Vec::new()
                     };
-                    let ek = if p.cfg.uses_elution_kernel() || !frag_w.is_empty() {
+                    let ek = if p.cfg.needs_elution_profile() || !frag_w.is_empty() {
                         Some(ElutionKernel {
                             gbar: p
                                 .cfg
-                                .uses_elution_kernel()
+                                .needs_elution_profile()
                                 .then(|| fit.gbar.get(&c).map(|v| v.as_slice()))
                                 .flatten(),
                             frag_weight: &frag_w,
+                            apply_kernel: p.cfg.uses_elution_kernel(),
                             alpha: quant_pattern::ELUTION_FLATTOP_ALPHA,
+                            edge_lambda: if p.cfg.pattern_edge_baseline {
+                                quant_pattern::ELUTION_EDGE_LAMBDA
+                            } else {
+                                0.0
+                            },
                         })
                     } else {
                         None
@@ -3772,7 +3778,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         // The pattern export's columns, filled only under it.
         let (mut f_parea, mut f_pobs, mut f_prt) = (Vec::new(), Vec::new(), Vec::new());
         let export_coel = pattern_export && p.cfg.pattern_coelution_weight;
-        let export_prof = pattern_export && p.cfg.uses_elution_kernel();
+        let export_prof = pattern_export && p.cfg.needs_elution_profile();
         let (mut f_eprof, mut f_ega) = (Vec::new(), Vec::new());
         let (mut f_erw, mut f_ecorr) = (Vec::new(), Vec::new());
         let mut f_flank_h: Vec<Vec<f64>> = vec![Vec::new(); CROSS_RUN_HALFWIDTHS];
@@ -4144,6 +4150,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                 "pattern_elution_kernel".to_string(),
                 json!(p.cfg.pattern_elution_kernel),
             );
+        }
+        // `quant.pattern_edge_baseline`, only when enabled and a pattern rule quantified with it.
+        if p.cfg.pattern_edge_baseline && pattern_fit.is_some() {
+            params.insert("pattern_edge_baseline".to_string(), json!(true));
         }
         // `quant.q1_cycle_halfwidth`, only then, so every other report keeps its bytes.
         if let Some(w) = &cycle_win {
@@ -4706,7 +4716,7 @@ pub fn fit_cross_run(fragment_tables: &[String], cfg: &QuantConfig) -> Result<Cr
             fragment_tables,
             cfg.snr_rule(),
             cfg.pattern_coelution_weight,
-            cfg.uses_elution_kernel(),
+            cfg.needs_elution_profile(),
         )?;
         match &fit {
             Some(f) => info!(
