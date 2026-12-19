@@ -4212,6 +4212,19 @@
       ]
     },
     {
+      "path": "quant.pattern_edge_baseline",
+      "name": "pattern_edge_baseline",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "The pattern rules (`pattern_fit`, `pattern_profile`): before integrating each winsorised pass-2 fragment trace, subtract a damped two-sided edge baseline adjusted for the symmetrised pooled peak height at the window edges: `b_hat = 0.30 * max(0, min(x[0], x[nt-1]) - g_sym[0] * max(x))`. Removes constant two-sided matrix background without OLS variance blowup and without over-subtracting wide peaks. Default `true`; `false` disables edge-baseline subtraction and is omitted from canonical JSON. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `false` (docs/12, \"Two-sided edge baseline subtraction\").",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
       "path": "mbr.strategy",
       "name": "strategy",
       "section": "mbr",

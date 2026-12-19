@@ -4087,6 +4087,16 @@ pub struct QuantConfig {
     /// "Flat-top cross-run elution kernel").
     #[serde(skip_serializing_if = "PatternElutionKernel::is_off")]
     pub pattern_elution_kernel: PatternElutionKernel,
+    /// The pattern rules (`pattern_fit`, `pattern_profile`): before integrating each winsorised
+    /// pass-2 fragment trace, subtract a damped two-sided edge baseline adjusted for the
+    /// symmetrised pooled peak height at the window edges:
+    /// `b_hat = 0.30 * max(0, min(x[0], x[nt-1]) - g_sym[0] * max(x))`. Removes constant
+    /// two-sided matrix background without OLS variance blowup and without over-subtracting
+    /// wide peaks. Default `true`; `false` disables edge-baseline subtraction and is omitted
+    /// from canonical JSON. A configuration whose fragment rule is not a pattern rule and that
+    /// does not set the key gets `false` (docs/12, "Two-sided edge baseline subtraction").
+    #[serde(skip_serializing_if = "is_false")]
+    pub pattern_edge_baseline: bool,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
     /// configuration: [`Config::from_json`] fills it, and [`Config::resolve_quant_recipe`]
     /// reads it to tell a default that does not fit the rest of the configuration (replaced,
@@ -4132,6 +4142,7 @@ pub struct QuantExplicit {
     pub profile_centre_scaled: bool,
     pub pattern_coelution_weight: bool,
     pub pattern_elution_kernel: bool,
+    pub pattern_edge_baseline: bool,
 }
 
 /// One default of the quantification recipe that [`Config::resolve_quant_recipe`] replaced.
@@ -4402,6 +4413,7 @@ impl QuantConfig {
             profile_centre_scaled: false,
             pattern_coelution_weight: false,
             pattern_elution_kernel: PatternElutionKernel::Off,
+            pattern_edge_baseline: false,
             ..QuantConfig::default()
         }
     }
@@ -4421,9 +4433,14 @@ impl QuantConfig {
         !self.pattern_elution_kernel.is_off()
     }
 
+    /// Whether pass 1 must export and `fit_pattern` must pool the cross-run elution profile.
+    pub fn needs_elution_profile(&self) -> bool {
+        self.uses_elution_kernel() || self.pattern_edge_baseline
+    }
+
     /// Whether pass 1 must compute the scale-free elution summary.
     pub fn needs_pass1_elution(&self) -> bool {
-        self.pattern_coelution_weight || self.uses_elution_kernel()
+        self.pattern_coelution_weight || self.needs_elution_profile()
     }
 
     /// Whether quantification needs the cross-run step of `run-experiment`: a first quant
@@ -4597,6 +4614,7 @@ impl Default for QuantConfig {
             profile_centre_scaled: true,
             pattern_coelution_weight: true,
             pattern_elution_kernel: PatternElutionKernel::FlatTop,
+            pattern_edge_baseline: true,
             explicit: QuantExplicit::default(),
             resolved: Vec::new(),
         }
@@ -6716,6 +6734,9 @@ impl Config {
             if !q.explicit.pattern_elution_kernel {
                 q.pattern_elution_kernel = PatternElutionKernel::Off;
             }
+            if !q.explicit.pattern_edge_baseline {
+                q.pattern_edge_baseline = false;
+            }
         }
         if q.window_centre != WindowCentre::Profile && !q.explicit.profile_centre_scaled {
             q.profile_centre_scaled = false;
@@ -6888,6 +6909,14 @@ impl Config {
                 "quant.pattern_elution_kernel acts in the pattern rules, so it needs \
                  quant.fragment_selection = pattern_fit or pattern_profile (got {:?}); set \
                  quant.pattern_elution_kernel = \"off\".",
+                self.quant.fragment_selection
+            )));
+        }
+        if self.quant.pattern_edge_baseline && !self.quant.fragment_selection.uses_pattern_fit() {
+            return Err(Invalid(format!(
+                "quant.pattern_edge_baseline acts in the pattern rules, so it needs \
+                 quant.fragment_selection = pattern_fit or pattern_profile (got {:?}); set \
+                 quant.pattern_edge_baseline = false.",
                 self.quant.fragment_selection
             )));
         }
@@ -8447,6 +8476,7 @@ fn quant_explicit_keys(s: &str) -> QuantExplicit {
         profile_centre_scaled: has("profile_centre_scaled"),
         pattern_coelution_weight: has("pattern_coelution_weight"),
         pattern_elution_kernel: has("pattern_elution_kernel"),
+        pattern_edge_baseline: has("pattern_edge_baseline"),
     }
 }
 

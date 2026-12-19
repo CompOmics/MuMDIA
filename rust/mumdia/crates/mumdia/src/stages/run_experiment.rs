@@ -3018,7 +3018,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 &paths_b,
                 qcfg.snr_rule(),
                 qcfg.pattern_coelution_weight,
-                qcfg.uses_elution_kernel(),
+                qcfg.needs_elution_profile(),
             )?;
             info!(
                 phi = fit.pattern.as_ref().map(|f| f.phi),

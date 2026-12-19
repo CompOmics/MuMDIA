@@ -79,6 +79,8 @@ pub const ELUTION_CORR_FLOOR: f64 = 0.35;
 pub const ELUTION_KERNEL_EPS: f64 = 0.05;
 /// Exponent of the symmetrised flat-top cross-run elution kernel (`quant.pattern_elution_kernel`).
 pub const ELUTION_FLATTOP_ALPHA: f64 = 0.50;
+/// Damping factor for two-sided edge-baseline subtraction (`quant.pattern_edge_baseline`).
+pub const ELUTION_EDGE_LAMBDA: f64 = 0.30;
 /// Scale-free Level-1 relative noise floor used in pass 1 before `phi` is estimated.
 const PASS1_SCALEFREE_FLOOR: f64 = 0.02;
 
@@ -505,14 +507,19 @@ pub fn pass1_elution_summary(
     }
 }
 
-/// Cross-run elution kernel and fixed co-elution weights applied in pass 2 of `pattern_fit`.
+/// Cross-run elution kernel, two-sided edge-baseline subtraction, and fixed co-elution weights
+/// applied in pass 2 of `pattern_fit`.
 pub struct ElutionKernel<'a> {
     /// Peak-normalised cross-run pooled elution profile of length `nt` (`None`: uniform kernel).
     pub gbar: Option<&'a [f64]>,
     /// Fixed per-slot co-elution weights in `[0, 1]`; empty means all 1.
     pub frag_weight: &'a [f64],
+    /// Whether to apply the flat-top time kernel (`quant.pattern_elution_kernel = flat_top`).
+    pub apply_kernel: bool,
     /// Exponent applied to `(flattop_core_profile(symmetrise_profile(gbar)) + ELUTION_KERNEL_EPS)`.
     pub alpha: f64,
+    /// Two-sided edge-baseline damping factor in `[0, 1]` (`0.0`: off).
+    pub edge_lambda: f64,
 }
 
 /// Symmetrise a pooled elution profile around the window centre and re-normalise to peak 1.
@@ -600,7 +607,9 @@ pub fn pattern_quantity_weighted(
     let k = ElutionKernel {
         gbar: None,
         frag_weight,
+        apply_kernel: false,
         alpha: ELUTION_FLATTOP_ALPHA,
+        edge_lambda: 0.0,
     };
     pattern_quantity_with_kernel(inp, phi, phi_cell, profile, floor, two_sided, Some(&k))
 }
@@ -696,39 +705,45 @@ pub fn pattern_quantity_with_kernel(
     if profile {
         return finish(weighted_area(&g, &tw));
     }
-    // Optional cross-run symmetrised flat-top elution kernel and fixed fragment weights.
-    let (tw_eff, frag_w): (Vec<f64>, &[f64]) = match kernel {
-        Some(k) => {
-            let gbar_ok = k
-                .gbar
-                .filter(|gb| gb.len() == nt && gb.iter().any(|&v| v > 0.0));
-            let tw_k = match gbar_ok {
-                Some(gb) => {
-                    let g_sym = symmetrise_profile(gb);
-                    let g_ft = flattop_core_profile(&g_sym);
-                    let kern: Vec<f64> = g_ft
-                        .iter()
-                        .map(|&v| (v.max(0.0) + ELUTION_KERNEL_EPS).powf(k.alpha))
-                        .collect();
-                    let mut num = 0.0f64;
-                    let mut den = 0.0f64;
-                    for (&kv, &gv) in kern.iter().zip(&g_ft) {
-                        let gp = gv.max(1e-6);
-                        num += kv * gp;
-                        den += gp;
+    // Optional cross-run symmetrised flat-top elution kernel, edge-baseline subtraction, and
+    // fixed fragment weights.
+    let (tw_eff, g_edge_sym, edge_lambda, frag_w): (Vec<f64>, Option<f64>, f64, &[f64]) =
+        match kernel {
+            Some(k) => {
+                let gbar_ok = k
+                    .gbar
+                    .filter(|gb| gb.len() == nt && gb.iter().any(|&v| v > 0.0));
+                match gbar_ok {
+                    Some(gb) => {
+                        let g_sym = symmetrise_profile(gb);
+                        let tw_k = if k.apply_kernel {
+                            let g_ft = flattop_core_profile(&g_sym);
+                            let kern: Vec<f64> = g_ft
+                                .iter()
+                                .map(|&v| (v.max(0.0) + ELUTION_KERNEL_EPS).powf(k.alpha))
+                                .collect();
+                            let mut num = 0.0f64;
+                            let mut den = 0.0f64;
+                            for (&kv, &gv) in kern.iter().zip(&g_ft) {
+                                let gp = gv.max(1e-6);
+                                num += kv * gp;
+                                den += gp;
+                            }
+                            let mean_k = (num / den.max(1e-6)).max(1e-6);
+                            tw.iter()
+                                .zip(&kern)
+                                .map(|(&w, &kv)| w * (kv / mean_k))
+                                .collect()
+                        } else {
+                            tw.clone()
+                        };
+                        (tw_k, Some(g_sym[0]), k.edge_lambda, k.frag_weight)
                     }
-                    let mean_k = (num / den.max(1e-6)).max(1e-6);
-                    tw.iter()
-                        .zip(&kern)
-                        .map(|(&w, &kv)| w * (kv / mean_k))
-                        .collect()
+                    None => (tw.clone(), None, k.edge_lambda, k.frag_weight),
                 }
-                None => tw.clone(),
-            };
-            (tw_k, k.frag_weight)
-        }
-        None => (tw, &[]),
-    };
+            }
+            None => (tw, None, 0.0, &[]),
+        };
     // Winsorise every cell of S at the model plus one standard deviation, and integrate.
     let mut a = vec![0.0f64; nf];
     let mut row = vec![0.0f64; nt];
@@ -742,11 +757,23 @@ pub fn pattern_quantity_with_kernel(
                 xi
             };
         }
-        a[f] = if fit[f] {
-            weighted_area(&row, &tw_eff)
+        if fit[f] {
+            if edge_lambda > 0.0 && nt >= 3 {
+                if let Some(g_edge) = g_edge_sym {
+                    let x_edge = row[0].min(row[nt - 1]);
+                    let x_peak = row.iter().copied().fold(0.0f64, f64::max);
+                    let b_hat = edge_lambda * (x_edge - g_edge * x_peak).max(0.0);
+                    if b_hat > 0.0 {
+                        for v in &mut row {
+                            *v = (*v - b_hat).max(0.0);
+                        }
+                    }
+                }
+            }
+            a[f] = weighted_area(&row, &tw_eff);
         } else {
-            0.0
-        };
+            a[f] = 0.0;
+        }
     }
     // Level 2: the areas against the pattern.
     finish(fit_areas_weighted(
@@ -1410,7 +1437,9 @@ mod tests {
         let ek = ElutionKernel {
             gbar: Some(&g_asym),
             frag_weight: &[],
+            apply_kernel: true,
             alpha: ELUTION_FLATTOP_ALPHA,
+            edge_lambda: 0.0,
         };
         let mut qs = Vec::new();
         for apex in [2usize, 3, 4] {
@@ -1468,7 +1497,9 @@ mod tests {
         let ek2 = ElutionKernel {
             gbar: Some(&g_peak),
             frag_weight: &[],
+            apply_kernel: true,
             alpha: ELUTION_FLATTOP_ALPHA,
+            edge_lambda: 0.0,
         };
         let q_ft_c =
             pattern_quantity_with_kernel(&inp_clean, 10.0, 2.0, false, 1.0, true, Some(&ek2))
@@ -1483,6 +1514,101 @@ mod tests {
         assert!(
             err_ft < 0.5 * err_raw,
             "expected flat-top flank error {err_ft} << raw {err_raw}"
+        );
+    }
+
+    #[test]
+    fn edge_baseline_removes_constant_background_without_clipping_wide_peaks() {
+        let rt = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0];
+        let pred = [1.0f32, 0.8, 0.6, 0.4];
+        let p = pattern_intensity(&pred);
+        let elig = [true; 4];
+
+        // 1. Narrow peak + constant additive background on all fragments.
+        let g_narrow = [0.0, 0.05, 0.4, 1.0, 0.4, 0.05, 0.0];
+        let x_clean: Vec<f64> = p
+            .iter()
+            .flat_map(|&pf| g_narrow.iter().map(move |&gt| 100.0 * pf * gt))
+            .collect();
+        let x_dirty: Vec<f64> = x_clean.iter().map(|&v| v + 30.0).collect();
+        let inp_c = PatternInput {
+            x: &x_clean,
+            rt: &rt,
+            pred: &pred,
+            eligible: &elig,
+            masked: &[],
+        };
+        let inp_d = PatternInput {
+            x: &x_dirty,
+            rt: &rt,
+            pred: &pred,
+            eligible: &elig,
+            masked: &[],
+        };
+        let ek_no = ElutionKernel {
+            gbar: Some(&g_narrow),
+            frag_weight: &[],
+            apply_kernel: true,
+            alpha: ELUTION_FLATTOP_ALPHA,
+            edge_lambda: 0.0,
+        };
+        let ek_yes = ElutionKernel {
+            edge_lambda: ELUTION_EDGE_LAMBDA,
+            ..ek_no
+        };
+        let q_no_c =
+            pattern_quantity_with_kernel(&inp_c, 10.0, 2.0, false, 1.0, true, Some(&ek_no))
+                .0
+                .unwrap();
+        let q_no_d =
+            pattern_quantity_with_kernel(&inp_d, 10.0, 2.0, false, 1.0, true, Some(&ek_no))
+                .0
+                .unwrap();
+        let q_yes_c =
+            pattern_quantity_with_kernel(&inp_c, 10.0, 2.0, false, 1.0, true, Some(&ek_yes))
+                .0
+                .unwrap();
+        let q_yes_d =
+            pattern_quantity_with_kernel(&inp_d, 10.0, 2.0, false, 1.0, true, Some(&ek_yes))
+                .0
+                .unwrap();
+        assert!((q_yes_c - q_no_c).abs() < 1e-9 * q_no_c);
+        assert!((q_yes_d / q_yes_c).ln().abs() < (q_no_d / q_no_c).ln().abs());
+
+        // 2. Wide peak with genuine non-zero edges (g[0] = g[6] = 0.45): clean trace is untouched.
+        let g_wide = [0.45, 0.65, 0.90, 1.0, 0.90, 0.65, 0.45];
+        let x_wide: Vec<f64> = p
+            .iter()
+            .flat_map(|&pf| g_wide.iter().map(move |&gt| 100.0 * pf * gt))
+            .collect();
+        let inp_w = PatternInput {
+            x: &x_wide,
+            rt: &rt,
+            pred: &pred,
+            eligible: &elig,
+            masked: &[],
+        };
+        let ek_w_no = ElutionKernel {
+            gbar: Some(&g_wide),
+            frag_weight: &[],
+            apply_kernel: true,
+            alpha: ELUTION_FLATTOP_ALPHA,
+            edge_lambda: 0.0,
+        };
+        let ek_w_yes = ElutionKernel {
+            edge_lambda: ELUTION_EDGE_LAMBDA,
+            ..ek_w_no
+        };
+        let qw0 = pattern_quantity_with_kernel(&inp_w, 10.0, 2.0, false, 1.0, true, Some(&ek_w_no))
+            .0
+            .unwrap();
+        let qw1 =
+            pattern_quantity_with_kernel(&inp_w, 10.0, 2.0, false, 1.0, true, Some(&ek_w_yes))
+                .0
+                .unwrap();
+        assert!(
+            (qw1 - qw0).abs() < 1e-9 * qw0,
+            "wide peak clipped: {qw0} vs {qw1}"
         );
     }
 }
