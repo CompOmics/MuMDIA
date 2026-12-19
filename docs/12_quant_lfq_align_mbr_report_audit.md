@@ -739,10 +739,13 @@ Huber](#two-sided-huber-quanthuber_two_sided)):
 | `trace_tol_min_snr` | `4` | `0` (off) |
 | `trace_tol_scale` | `"auto"` (1.4 in a 3D `run-experiment`, else 1) | `1` (off) |
 | `huber_two_sided` | `true` | `false` |
+| `profile_centre_scaled` | `true` | `false` |
 
-`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false}` restores the
-quantities and the configuration hash of 0.20.1. A configuration that chooses a fragment rule
-other than a pattern rule and does not set the first or the last key gets them off.
+`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false, "profile_centre_scaled": false}`
+restores the quantities and the configuration hash of 0.20.1. A configuration that chooses a
+fragment rule other than a pattern rule and does not set `trace_tol_min_snr` or
+`huber_two_sided` gets them off; one that chooses a `window_centre` other than `profile` and
+does not set `profile_centre_scaled` gets it off.
 
 The pieces are described below ([Profile-centred window and pattern
 fit](#profile-centred-window-and-pattern-fit), [Cross-run
@@ -1285,6 +1288,38 @@ unpublished Orbitrap known-ratio set (four experiments, two acquisition methods)
 error on all four, which is why it is on by default. The 0.20.1 arm writes the per-run normalised
 tables of the 0.20.1 full searches byte for byte. Open: seeds, a second diaPASEF set, protein
 level.
+
+##### Scale-invariant profile window centering (`quant.profile_centre_scaled`)
+
+Under `quant.window_centre = profile`, the 7-sample integration window shifts by at most two
+samples to maximise the 3-sample block sum of the top six library fragments. Summing raw
+intensities lets a single strongly interfered fragment pull the window centre onto a
+neighbouring peak. With `profile_centre_scaled = true` (default since 2026-12-19), each sample
+accumulates `sqrt(pred) * max(v, 0)^0.25` instead of `v`. The score is scale-invariant (needs
+no cross-run dispersion, so pass 1 and pass 2 centre identically) and bounds single-fragment
+hijack. `false` restores the unweighted intensity sum and is omitted from canonical JSON; a
+configuration whose `window_centre` is not `profile` and that does not set the key gets `false`,
+and an explicit `true` there is refused. The report records `params.profile_centre_scaled` when
+applied.
+
+Measured as a quant-only rerun on the four finished public known-ratio searches (one seed,
+identifications fixed; species-weighted median |eps|, E. coli log2 error, median replicate CV):
+
+| set | measure | #468 default | + `profile_centre_scaled` |
+|---|---|---|---|
+| ProteoBench Astral, 6 runs | error | 0.2686 | 0.2684 (-0.1%) |
+| | E. coli / CV | +0.294 / 15.8% | +0.293 / 15.8% |
+| ProteoBench AIF, 6 runs | error | 0.2671 | 0.2659 (-0.4%) |
+| | E. coli / CV | +0.146 / 15.2% | +0.152 / 15.2% |
+| Astral low input, 12 runs | error | 0.2785 | 0.2776 (-0.3%) |
+| | E. coli / CV | +0.324 / 21.5% | +0.326 / 21.2% |
+| ProteoBench diaPASEF, 6 runs | error | 0.2181 | 0.2180 (-0.0%) |
+| | E. coli / CV | +0.235 / 10.2% | +0.241 / 10.2% |
+
+Precursors with a ratio are unchanged on every set (146,582; 99,115; 27,261; 115,368), replicate
+CV falls on all four public sets, and on an unpublished Orbitrap known-ratio set (four
+experiments, two acquisition methods) both ratio error and CV fall on all four experiments.
+Setting `profile_centre_scaled = false` reproduces the prior default tables byte for byte.
 
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
 
@@ -2062,6 +2097,9 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
   ([The signal-to-noise rule](#the-signal-to-noise-rule-quanttrace_tol_min_snr)).
 - `huber_two_sided` (`true`): the pattern rules down-weight a sample or an area below the
   model as one above it ([Two-sided Huber](#two-sided-huber-quanthuber_two_sided)).
+- `profile_centre_scaled` (`true`): `window_centre = profile` scores candidate shifts with
+  `sqrt(pred) * inten^0.25` instead of raw intensity
+  ([Scale-invariant profile window centering](#scale-invariant-profile-window-centering-quantprofile_centre_scaled)).
 - `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 
 **`quant-lfq`** takes no config struct; `--method` (maxlfq/directlfq) and `--normalize`
