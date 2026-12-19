@@ -1041,6 +1041,7 @@ pooled `q_value`, and `run_psm_q`, and does not select a run
 | `integration_hi_rt` | Float64 | yes | s | integration upper bound actually used |
 | `first_pass_id` | Boolean | no | - | v3 only: the precursor had a first-pass identification in this run (`run_psm_q <= mbr.q_anchor`); written by `run-experiment` after a second pass under `mbr.first_pass_flag` |
 | `q1_quant` | Utf8 | no | - | v4 only (`quant.q1_fragments`, appended last): `belonging` (the Q1-cycle traces of the fragments that belong), `fallback` (every fragment's cycle trace: fewer than `quant.q1_min_belonging` belong), `uncollapsed` (the traces as extracted) or `no_traces` |
+| `quant_confidence` | Float64 | yes | (0, 1] | v5 only (`quant.quant_confidence`, appended last): condition-blind per-cell quantification confidence combining 10 pure-quantification diagnostics and a Bayesian first-pass/MBR power gate (`c^1.60` for second-pass-only cells); null when not quantifiable |
 
 ### protein_group_quant (schema v2, `quant.rs:519-527`)
 
@@ -1334,6 +1335,7 @@ The Parquet files `precursors_long.parquet` and `precursors_long_fragments.parqu
 | `integration_lo_rt`, `integration_apex_rt`, `integration_hi_rt` | Float64? | Start, centre and end in seconds |
 | `n_fragments_used` | Int32 | Fragment count from quant, zero without a quant row |
 | `quant_status` | Utf8 | Status from quant or `no_quant_row` |
+| `quant_confidence` | Float64? | Per-cell quantification confidence in `(0, 1]` from `peptide_quant` v5; null when unquantified or absent |
 
 With `--include-fragments`, the command writes all the columns above plus the following five fields. The lists share chromatogram order.
 
@@ -1439,11 +1441,14 @@ peptides (docs/11), so the file then has about as many rows as `peptides.tsv`.
 | `score` | `score` | rescorer score of the reported row, four decimals |
 | `apex_rt` | `apex_rt` | single run only: apex retention time of the reported row, seconds, two decimals |
 | `quantity` | `peptide_quant.parquet` joined on `(peptidoform, charge)` | single run only; empty when not quantifiable or no `--peptide-quant` was passed |
+| `quant_confidence` | `peptide_quant.parquet`, `quant_confidence` | single run only, four decimals; omitted when `peptide_quant` has no `quant_confidence` column, empty when unquantified |
 | `n_runs` | `run_psm_q` | experiment only: runs in which the precursor has a target PSM at `run_psm_q <= --q` |
 | `quantity_<run>` | each run's `peptide_quant.parquet` | experiment only, one column per run, as in `peptides.tsv` |
 | `normalised_<run>` | `lfq_maxlfq.parquet.precursor.parquet` | experiment only, one column per run: the cross-run normalised precursor quantity, empty where the matrix holds 0 (its value for a run without a quantity); the columns are absent when the experiment has no precursor LFQ matrix |
 | `recipe_<run>` | each run's `peptide_quant_normalised.parquet`, `quantity_normalised` | experiment only, one column per run: the per-run precursor quantity after the cross-run normalisation (`quant.normalisation`, `stable_set` by default), which is the value of the default quantification recipe; empty for a null or non-positive value; the columns are absent when the normalisation is off, and from `mumdia report --experiment-dir` when a normalised table the manifest names is no longer there |
 | `first_pass_<run>` | each run's `first_pass_id` | experiment only, when every run's `peptide_quant` carries it, as in `peptides.tsv` |
+| `precursor_quant_confidence` | aggregated from per-run `quant_confidence` | experiment only, four decimals, when every run's `peptide_quant` carries `quant_confidence`: condition-blind geometric mean of the lowest `max(1, floor(n / 2))` finite per-run confidences (`botH_gmean`); empty when unquantified |
+| `quant_confidence_<run>` | each run's `quant_confidence` | experiment only, one column per run, four decimals, when every run's `peptide_quant` carries it; empty when unquantified |
 | `is_transferred`, `transfer_q` | as in `peptides.tsv` | the acceptance basis |
 
 The localisation columns of `peptides.tsv` follow when the `localise` stage ran, and the
@@ -1478,7 +1483,7 @@ the number of runs. See `docs/11_compete_rescore_fdr.md`.
 |---|---|---|
 | `prescan_survivors.parquet` | `prescan_survivors` (1) | `candidate_id` UInt32, `label` Utf8 |
 | `prescreen_scores.parquet` | `prescreen_scores` (1) | `candidate_id` UInt32, `label` Utf8, `score` Float64, `in_scope` Boolean, `calibration` Boolean, `kept` Boolean, `base_score` Float64, optional `retrieved` Boolean |
-| `peptide_quant_normalised.parquet` | `peptide_quant_normalised` (1, or 2 with `peptide_quant` keys) | `peptidoform` Utf8, `charge` Int32, `protein_group` Utf8, `quantity` OptFloat64, `quantity_normalised` OptFloat64, `normalisation_log2_shift` Float64, `quant_status` Utf8, `n_fragments_used` Int32, `integration_apex_rt` OptFloat64; v2 appends `candidate_id` UInt32, `base_peptide_id` UInt32, optional `first_pass_id` Boolean, optional `q1_quant` Utf8 |
+| `peptide_quant_normalised.parquet` | `peptide_quant_normalised` (1, or 2 with `peptide_quant` keys) | `peptidoform` Utf8, `charge` Int32, `protein_group` Utf8, `quantity` OptFloat64, `quantity_normalised` OptFloat64, `normalisation_log2_shift` Float64, `quant_status` Utf8, `n_fragments_used` Int32, `integration_apex_rt` OptFloat64; v2 appends `candidate_id` UInt32, `base_peptide_id` UInt32, optional `first_pass_id` Boolean, optional `q1_quant` Utf8, optional `quant_confidence` OptFloat64 |
 | `quant_normalisation.parquet` | `quant_normalisation` (1) | `run` Int32, `bin` Int32 (`-1` global, `>=0` RT bin), `rt_lo`/`rt_hi`/`rt_center` OptFloat64, `n_ions`/`n_estimation` Int32, `log2_median` Float64, `log2_shift` Float64 |
 | `overlap_losers.parquet` | `overlap_losers` (1) | `band` UInt32, `candidate_id` UInt32 (+ footer JSON `mumdia.overlap_losers.band_tables`) |
 | `localisation_experiment.parquet` | `localisation_experiment` (1) | `consensus_peak_id` UInt32, `localised_mod` Utf8, `peptidoform` Utf8, `charge` Int32, `label` Utf8, `protein` Utf8, `consensus_rt` Float64, `n_runs`/`n_runs_observed` UInt32, `runs` Utf8, `n_hypotheses` UInt32, `best_site_peptidoform`/`site_probabilities` OptUtf8, `min_site_prob` OptFloat64, `localised`/`on_decoy_residue` Boolean, `delta_loglik`/`site_flr_model`/`site_flr_decoy` OptFloat64, `status` Utf8, `hypothesis_sites` OptUtf8, `hypothesis_loglik` ListFloat64 |
@@ -1508,7 +1513,7 @@ version a default 3D run writes, and the versions written only under a condition
 | `chromatograms` | 2 (`extract.chromatogram_schema = 2`, the default) | 1 (`chromatogram_schema = 1`); 3, 4 (1/K0 data); 5, 6 (`extract.q1_traces`) |
 | `features` | 2 | |
 | `psms_competed`, `psms_scored` | 4 | |
-| `peptide_quant` | 2 | 3 (`mbr.first_pass_flag` after a second pass); 4 (`quant.q1_fragments`) |
+| `peptide_quant` | 2 (single run) / 5 (`quant.quant_confidence` in multi-run pattern fit) | 3 (`mbr.first_pass_flag` after a second pass); 4 (`quant.q1_fragments`); 5 (`quant.quant_confidence`) |
 | `peptide_quant_normalised` | 2 (carries `peptide_quant` keys) | 1 (normalised from a legacy v1 table without key columns) |
 | `protein_group_quant` | 2 | |
 | `fragment_quant` | 1 | 5, 6 (the cross-run export) |
