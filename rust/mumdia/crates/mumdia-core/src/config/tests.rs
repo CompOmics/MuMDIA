@@ -2152,6 +2152,27 @@ fn huber_two_sided_is_on_by_default() {
     assert!(!other.quant.huber_two_sided);
 }
 
+#[test]
+fn profile_centre_scaled_is_on_by_default() {
+    let d = Config::default();
+    assert!(d.quant.profile_centre_scaled);
+    assert!(d
+        .canonical_json()
+        .contains(r#""profile_centre_scaled":true"#));
+    let off = Config::from_json(r#"{"quant":{"profile_centre_scaled":false}}"#).unwrap();
+    assert!(!off.canonical_json().contains("profile_centre_scaled"));
+    let err =
+        Config::from_json(r#"{"quant":{"profile_centre_scaled":true,"window_centre":"apex"}}"#)
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("quant.profile_centre_scaled"),
+        "{err}"
+    );
+    let apex = Config::from_json(r#"{"quant":{"window_centre":"apex"}}"#).unwrap();
+    assert!(!apex.quant.profile_centre_scaled);
+    assert!(!apex.canonical_json().contains("profile_centre_scaled"));
+}
+
 /// The profile-centred window, the pattern rules and the stable-set normalisation parse,
 /// stay out of the canonical configuration at their defaults, and are refused where their
 /// window or their inputs do not exist.

@@ -304,6 +304,15 @@ than a number. Both are recorded in every run's `manifest.json`.
   fragment that lost signal in one run no longer pulls that run's quantity down at full weight;
   the winsorising stays one-sided. `false` restores the previous rule and is absent from the
   canonical configuration (docs/12, "Two-sided Huber").
+- **Scale-invariant profile window centering (`quant.profile_centre_scaled`, default `true`).**
+  Under `quant.window_centre = profile`, candidate shifts accumulate `sqrt(pred) * inten^0.25`
+  instead of raw intensity across the top six predicted fragments, preventing a single interfered
+  fragment from pulling the window centre onto a neighbouring peak while staying scale-invariant
+  across passes. Quant-only rerun on four public known-ratio searches (one seed, identifications
+  and ratio counts unchanged): ProteoBench Astral 0.2686 -> 0.2684, AIF 0.2671 -> 0.2659,
+  Astral low input 0.2785 -> 0.2776, diaPASEF 0.2181 -> 0.2180, with lower replicate CV on all
+  four sets. `false` restores the unweighted sum and stays out of canonical JSON (docs/12,
+  "Scale-invariant profile window centering").
 
 ### Changed
 

@@ -4056,6 +4056,16 @@ pub struct QuantConfig {
     /// (docs/12, "Two-sided Huber").
     #[serde(skip_serializing_if = "is_false")]
     pub huber_two_sided: bool,
+    /// `quant.window_centre = profile`: accumulate `sqrt(pred) * inten^0.25` instead of raw
+    /// intensity across the top-6 predicted fragments when choosing the profile window shift.
+    /// Scale-invariant (needs no cross-run dispersion, so pass 1 and pass 2 centre identically)
+    /// and prevents a single strongly interfered fragment from pulling the window onto an
+    /// adjacent peak. Default `true`; `false` restores the unweighted intensity sum and is
+    /// omitted from the canonical configuration. A configuration whose `window_centre` is not
+    /// `profile` and that does not set the key gets `false` (docs/12, "Scale-invariant profile
+    /// window centering").
+    #[serde(skip_serializing_if = "is_false")]
+    pub profile_centre_scaled: bool,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
     /// configuration: [`Config::from_json`] fills it, and [`Config::resolve_quant_recipe`]
     /// reads it to tell a default that does not fit the rest of the configuration (replaced,
@@ -4080,6 +4090,7 @@ pub struct QuantExplicit {
     pub normalisation: bool,
     pub trace_tol_min_snr: bool,
     pub huber_two_sided: bool,
+    pub profile_centre_scaled: bool,
 }
 
 /// One default of the quantification recipe that [`Config::resolve_quant_recipe`] replaced.
@@ -4347,6 +4358,7 @@ impl QuantConfig {
             pattern_source: PatternSource::Extracted,
             trace_tol_min_snr: 0.0,
             huber_two_sided: false,
+            profile_centre_scaled: false,
             ..QuantConfig::default()
         }
     }
@@ -4529,6 +4541,7 @@ impl Default for QuantConfig {
             trace_tol_scale: 0.0, // TRACE_TOL_SCALE_UNRESOLVED ("auto"); a literal for the config reference
             trace_tol_min_snr: 4.0,
             huber_two_sided: true,
+            profile_centre_scaled: true,
             explicit: QuantExplicit::default(),
             resolved: Vec::new(),
         }
@@ -6643,6 +6656,9 @@ impl Config {
                 q.huber_two_sided = false;
             }
         }
+        if q.window_centre != WindowCentre::Profile && !q.explicit.profile_centre_scaled {
+            q.profile_centre_scaled = false;
+        }
         for n in &notes {
             tracing::warn!("{n}; set the key to keep this choice without the warning");
         }
@@ -6787,6 +6803,14 @@ impl Config {
                  quant.fragment_selection = pattern_fit or pattern_profile (got {:?}); set \
                  quant.huber_two_sided = false.",
                 self.quant.fragment_selection
+            )));
+        }
+        if self.quant.profile_centre_scaled && self.quant.window_centre != WindowCentre::Profile {
+            return Err(Invalid(format!(
+                "quant.profile_centre_scaled acts on the profile-centred window, so it needs \
+                 quant.window_centre = profile (got {:?}); set quant.profile_centre_scaled = \
+                 false.",
+                self.quant.window_centre
             )));
         }
         let snr = self.quant.trace_tol_min_snr;
@@ -8342,6 +8366,7 @@ fn quant_explicit_keys(s: &str) -> QuantExplicit {
         normalisation: has("normalisation"),
         trace_tol_min_snr: has("trace_tol_min_snr"),
         huber_two_sided: has("huber_two_sided"),
+        profile_centre_scaled: has("profile_centre_scaled"),
     }
 }
 
