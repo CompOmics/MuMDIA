@@ -741,12 +741,14 @@ Huber](#two-sided-huber-quanthuber_two_sided)):
 | `huber_two_sided` | `true` | `false` |
 | `profile_centre_scaled` | `true` | `false` |
 | `pattern_coelution_weight` | `true` | `false` |
+| `pattern_elution_kernel` | `flat_top` | `off` |
 
-`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false, "profile_centre_scaled": false, "pattern_coelution_weight": false}`
+`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false, "profile_centre_scaled": false, "pattern_coelution_weight": false, "pattern_elution_kernel": "off"}`
 restores the quantities and the configuration hash of 0.20.1. A configuration that chooses a
 fragment rule other than a pattern rule and does not set `trace_tol_min_snr`,
-`huber_two_sided`, or `pattern_coelution_weight` gets them off; one that chooses a
-`window_centre` other than `profile` and does not set `profile_centre_scaled` gets it off.
+`huber_two_sided`, `pattern_coelution_weight`, or `pattern_elution_kernel` gets them off; one
+that chooses a `window_centre` other than `profile` and does not set `profile_centre_scaled`
+gets it off.
 
 The pieces are described below ([Profile-centred window and pattern
 fit](#profile-centred-window-and-pattern-fit), [Cross-run
@@ -1357,6 +1359,47 @@ E. coli compression drops on all four sets, and on an unpublished Orbitrap known
 (four experiments, two acquisition methods) both ratio error and CV fall on all four
 experiments. Setting `pattern_coelution_weight = false` reproduces the prior stage byte for
 byte.
+
+##### Flat-top cross-run elution kernel (`quant.pattern_elution_kernel`)
+
+Uniform 7-sample trapezoid integration weights the outer flank samples equally with the peak
+core, admitting flank interference and up to `6 * floor * phi` of background leak on narrow
+peaks. On the other hand, multiplying by a sharp cross-run profile `gbar^alpha` introduces
+Nyquist sampling-phase aliasing on undersampled peaks (1.5-2 scans wide), where discrete scan
+phase jitter places the peak apex at any of the three central samples `{mid-1, mid, mid+1}`.
+
+With `pattern_elution_kernel = flat_top` (default since 2026-12-19), pass 1 exports its
+peak-normalised scale-free elution profile (`elution_profile`) and area (`elution_g_area`),
+and `fit_pattern` pools `gbar` across runs using `sqrt(area)` weights (bounding dominance by
+the higher-abundance condition). In pass 2, `gbar` is symmetrised around the window centre
+(`g_sym[t] = 0.5 * (gbar[t] + gbar[nt-1-t])`, peak-normalised to 1), the 3-sample core
+`{mid-1, mid, mid+1}` is clamped to `1.0` (`g_ft`) for Nyquist phase invariance, and winsorised
+traces are integrated with unit-scaled `tw * (g_ft + 0.05)^0.50` weights. Narrow peaks strongly
+attenuate outer flanks while keeping the core flat; wide peaks automatically retain flank
+weight. `off` restores uniform trapezoid integration, omits `elution_profile` and
+`elution_g_area`, and stays out of canonical JSON. A configuration on another fragment rule
+that does not set the key gets `off`, and an explicit `flat_top` there is refused. The report
+records `params.pattern_elution_kernel` when applied.
+
+Quant-only rerun on the four finished public known-ratio searches (stacked on
+`profile_centre_scaled` and `pattern_coelution_weight`, one seed, identifications and ratio
+counts unchanged):
+
+| set | measure | #468 default | PR 1 + PR 2 | + `pattern_elution_kernel = flat_top` |
+|---|---|---|---|---|
+| ProteoBench Astral, 6 runs | error | 0.2686 | 0.2635 (-1.9%) | 0.2617 (-2.6%) |
+| | E. coli / CV | +0.294 / 15.8% | +0.245 / 16.4% | +0.217 / 16.8% |
+| ProteoBench AIF, 6 runs | error | 0.2671 | 0.2664 (-0.3%) | 0.2621 (-1.9%) |
+| | E. coli / CV | +0.146 / 15.2% | +0.149 / 15.1% | +0.155 / 15.0% |
+| Astral low input, 12 runs | error | 0.2785 | 0.2754 (-1.1%) | 0.2720 (-2.3%) |
+| | E. coli / CV | +0.324 / 21.5% | +0.269 / 22.0% | +0.236 / 22.5% |
+| ProteoBench diaPASEF, 6 runs | error | 0.2181 | 0.2117 (-2.9%) | 0.2030 (-6.9%) |
+| | E. coli / CV | +0.235 / 10.2% | +0.213 / 10.3% | +0.186 / 10.6% |
+
+Ratio error falls on all four public sets and on all four experiments of an unpublished
+Orbitrap known-ratio set (two acquisition methods, including long-cycle narrow peaks), without
+losing quantified precursors. Setting `pattern_elution_kernel = "off"` reproduces the prior
+stage byte for byte.
 
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
 
@@ -2140,6 +2183,9 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
 - `pattern_coelution_weight` (`true`): modulates Level-2 fragment weights by fixed cross-run
   co-elution correlation `0.35 + 0.65 * clamp(pc_bar, 0, 1)`
   ([Cross-run co-elution fragment weights](#cross-run-co-elution-fragment-weights-quantpattern_coelution_weight)).
+- `pattern_elution_kernel` (`flat_top`; `off` for uniform trapezoid): integrates winsorised
+  pass-2 traces with a symmetrised Nyquist-safe flat-top 3-scan core elution kernel
+  ([Flat-top cross-run elution kernel](#flat-top-cross-run-elution-kernel-quantpattern_elution_kernel)).
 - `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 
 **`quant-lfq`** takes no config struct; `--method` (maxlfq/directlfq) and `--normalize`
