@@ -1725,6 +1725,38 @@ fn is_one_f64(v: &f64) -> bool {
     *v == 1.0
 }
 
+/// `quant.trace_tol_scale = "auto"`, as stored until `run` / `run-experiment` resolve it
+/// ([`Config::resolve_trace_tol_scale`]); read as 1 (off) by a standalone stage.
+pub const TRACE_TOL_SCALE_UNRESOLVED: f64 = 0.0;
+/// What `quant.trace_tol_scale = "auto"` resolves to where the signal-to-noise rule can act.
+pub const TRACE_TOL_SCALE_AUTO: f64 = 1.4;
+
+// Off (1) and the unresolved `"auto"` hash alike, so a search that resolves to 1 keeps the hash
+// it had when 1 was the default.
+fn is_trace_tol_scale_off(v: &f64) -> bool {
+    *v == 1.0 || *v == TRACE_TOL_SCALE_UNRESOLVED
+}
+
+/// `quant.trace_tol_scale`: a multiple, or `"auto"` (stored as 0).
+fn de_trace_tol_scale<'de, D>(d: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Scale {
+        N(f64),
+        Word(String),
+    }
+    match Scale::deserialize(d)? {
+        Scale::N(n) => Ok(n),
+        Scale::Word(w) if w.trim().eq_ignore_ascii_case("auto") => Ok(TRACE_TOL_SCALE_UNRESOLVED),
+        Scale::Word(w) => Err(serde::de::Error::custom(format!(
+            "quant.trace_tol_scale must be a number or \"auto\" (got \"{w}\")"
+        ))),
+    }
+}
+
 /// A switch of the ZT Scan analysis (docs/37_ztscan.md, "Automatic for ZT Scan files"):
 /// `"auto"` (the default), `true` or `false`.
 ///
@@ -3983,11 +4015,22 @@ pub struct QuantConfig {
     /// spectra read whole (`run` and `run-experiment` pass them; `mumdia quant` takes
     /// `--spectra-ms2`), one chromatogram table on the window grid and a scalar mass offset:
     /// refused on spectra with 1/K0, with `search_seed.mass_cal_loess`, with the Q1 keys of
-    /// the scanning-quadrupole analysis and for a grouped run's band tables. 1 (the default)
-    /// is off and omitted from the canonical configuration; at most 3. Not a candidate
-    /// default: on three public known-ratio sets the replicate CV fell and the ratio
-    /// compression rose on every set, and the ratio error rose on two of the three.
-    #[serde(skip_serializing_if = "is_one_f64")]
+    /// the scanning-quadrupole analysis and for a grouped run's band tables. 1 is off; at most
+    /// 3. Alone it is worse: on three public known-ratio sets the replicate CV fell and the
+    /// ratio compression rose on every set, and the ratio error rose on two of the three; it
+    /// is meant with the signal-to-noise rule (`trace_tol_min_snr`).
+    ///
+    /// `"auto"` (the default, stored as 0) is resolved before the configuration is hashed:
+    /// 1.4 ([`TRACE_TOL_SCALE_AUTO`]) in `run-experiment` when the signal-to-noise rule is on, the
+    /// pattern fit quantifies, no input carries 1/K0, the scanning-quadrupole analysis is off,
+    /// `groups.window_groups` is at most 1 and `search_seed.mass_cal_loess` is off; 1
+    /// otherwise, including a single `run`, which has no cross-run step to tell weak precursors
+    /// from strong ones. A standalone stage reads `"auto"` as 1. Omitted from the canonical
+    /// configuration at 1 and at `"auto"` (docs/12, "Trace tolerance").
+    #[serde(
+        deserialize_with = "de_trace_tol_scale",
+        skip_serializing_if = "is_trace_tol_scale_off"
+    )]
     pub trace_tol_scale: f64,
     /// The signal-to-noise rule of the pattern fit: above 0, a precursor whose median over
     /// the runs of `log2(quantity / phi)` is below this value (a weak precursor) is fitted
@@ -3998,10 +4041,21 @@ pub struct QuantConfig {
     /// `pattern_fit` or `pattern_profile` search; under it the first (export) pass reads
     /// the traces at the learned tolerance. A precursor without a quantity in any run counts
     /// as strong. The wider tolerance on weak precursors compressed the ratios of
-    /// known-ratio mixtures (docs/12, "Trace tolerance"). 0 (the default) is off and omitted
-    /// from the canonical configuration; at most 20.
+    /// known-ratio mixtures (docs/12, "Trace tolerance"). 4 by default; 0 is off and omitted
+    /// from the canonical configuration; at most 20. A configuration whose fragment rule is not
+    /// a pattern rule and that does not set the key gets 0.
     #[serde(skip_serializing_if = "is_zero_f64")]
     pub trace_tol_min_snr: f64,
+    /// The pattern rules (`pattern_fit`, `pattern_profile`): down-weight a sample or a
+    /// fragment area that lies more than one standard deviation from the model on either
+    /// side. With `false` only signal above the model is down-weighted (interference adds,
+    /// it does not remove), so a fragment that lost signal in one run pulls the quantity
+    /// down at full weight. The winsorising stays one-sided. Default true; `false` is the
+    /// rule before it and is omitted from the canonical configuration. A configuration whose
+    /// fragment rule is not a pattern rule and that does not set the key gets `false`
+    /// (docs/12, "Two-sided Huber").
+    #[serde(skip_serializing_if = "is_false")]
+    pub huber_two_sided: bool,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
     /// configuration: [`Config::from_json`] fills it, and [`Config::resolve_quant_recipe`]
     /// reads it to tell a default that does not fit the rest of the configuration (replaced,
@@ -4024,6 +4078,8 @@ pub struct QuantExplicit {
     pub fragment_selection: bool,
     pub window_centre: bool,
     pub normalisation: bool,
+    pub trace_tol_min_snr: bool,
+    pub huber_two_sided: bool,
 }
 
 /// One default of the quantification recipe that [`Config::resolve_quant_recipe`] replaced.
@@ -4289,6 +4345,8 @@ impl QuantConfig {
             normalisation: CrossRunNormalisation::Off,
             baseline_subtract: BaselineSubtract::Off,
             pattern_source: PatternSource::Extracted,
+            trace_tol_min_snr: 0.0,
+            huber_two_sided: false,
             ..QuantConfig::default()
         }
     }
@@ -4468,8 +4526,9 @@ impl Default for QuantConfig {
             q1_min_belonging: 3, // Q1_MIN_BELONGING
             q1_cycle_halfwidth: None,
             pattern_source: PatternSource::Predicted,
-            trace_tol_scale: 1.0,
-            trace_tol_min_snr: 0.0,
+            trace_tol_scale: 0.0, // TRACE_TOL_SCALE_UNRESOLVED ("auto"); a literal for the config reference
+            trace_tol_min_snr: 4.0,
+            huber_two_sided: true,
             explicit: QuantExplicit::default(),
             resolved: Vec::new(),
         }
@@ -6572,10 +6631,43 @@ impl Config {
                 true,
             );
         }
+        // The signal-to-noise rule and the two-sided Huber act in the pattern rules only. A
+        // configuration on another fragment rule that does not set them gets them off, silently
+        // and unrecorded: they would not act, and its canonical configuration and reports stay
+        // those of the rule it chose.
+        if !q.fragment_selection.uses_pattern_fit() {
+            if !q.explicit.trace_tol_min_snr {
+                q.trace_tol_min_snr = 0.0;
+            }
+            if !q.explicit.huber_two_sided {
+                q.huber_two_sided = false;
+            }
+        }
         for n in &notes {
             tracing::warn!("{n}; set the key to keep this choice without the warning");
         }
         notes
+    }
+
+    /// `quant.trace_tol_scale = "auto"` (see the key): [`TRACE_TOL_SCALE_AUTO`] for an
+    /// experiment (`experiment`, the cross-run step of `run-experiment`) without 1/K0
+    /// (`has_im`) where the signal-to-noise rule and the pattern fit are on and the key is
+    /// allowed; 1 otherwise. Called by `run` and `run-experiment` after the scanning-quadrupole
+    /// analysis is resolved and before the configuration is hashed, so the refusals of the key
+    /// never fire because of its default. An explicit number is left alone.
+    pub fn resolve_trace_tol_scale(&mut self, experiment: bool, has_im: bool) {
+        if self.quant.trace_tol_scale != TRACE_TOL_SCALE_UNRESOLVED {
+            return;
+        }
+        let q = &self.quant;
+        let on = experiment
+            && !has_im
+            && q.snr_rule()
+            && q.fragment_selection.uses_pattern_fit()
+            && !q.reads_q1_sweep()
+            && self.groups.window_groups <= 1
+            && !self.search_seed.mass_cal_loess;
+        self.quant.trace_tol_scale = if on { TRACE_TOL_SCALE_AUTO } else { 1.0 };
     }
 
     /// Reject config combinations that would silently produce wrong or invalid
@@ -6683,9 +6775,18 @@ impl Config {
             )));
         }
         let tts = self.quant.trace_tol_scale;
-        if !tts.is_finite() || !(1.0..=3.0).contains(&tts) {
+        if !(tts == TRACE_TOL_SCALE_UNRESOLVED || tts.is_finite() && (1.0..=3.0).contains(&tts)) {
             return Err(Invalid(format!(
-                "quant.trace_tol_scale must be finite and in [1, 3] (got {tts}); 1 is off."
+                "quant.trace_tol_scale must be \"auto\" or finite and in [1, 3] (got {tts}); 1 \
+                 is off."
+            )));
+        }
+        if self.quant.huber_two_sided && !self.quant.fragment_selection.uses_pattern_fit() {
+            return Err(Invalid(format!(
+                "quant.huber_two_sided acts in the pattern rules, so it needs \
+                 quant.fragment_selection = pattern_fit or pattern_profile (got {:?}); set \
+                 quant.huber_two_sided = false.",
+                self.quant.fragment_selection
             )));
         }
         let snr = self.quant.trace_tol_min_snr;
@@ -8239,6 +8340,8 @@ fn quant_explicit_keys(s: &str) -> QuantExplicit {
         fragment_selection: has("fragment_selection"),
         window_centre: has("window_centre"),
         normalisation: has("normalisation"),
+        trace_tol_min_snr: has("trace_tol_min_snr"),
+        huber_two_sided: has("huber_two_sided"),
     }
 }
 

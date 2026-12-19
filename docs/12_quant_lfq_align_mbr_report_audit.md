@@ -730,6 +730,20 @@ Since 2026-11-07 four quant keys default to one recipe:
 | `normalisation` | `stable_set` | `off` |
 | `baseline_subtract` | `"auto"` | `false` |
 
+Since 2026-12-18 three more keys belong to it ([Trace tolerance](#trace-tolerance-quanttrace_tol_scale),
+[The signal-to-noise rule](#the-signal-to-noise-rule-quanttrace_tol_min_snr), [Two-sided
+Huber](#two-sided-huber-quanthuber_two_sided)):
+
+| key | default | previous default |
+|---|---|---|
+| `trace_tol_min_snr` | `4` | `0` (off) |
+| `trace_tol_scale` | `"auto"` (1.4 in a 3D `run-experiment`, else 1) | `1` (off) |
+| `huber_two_sided` | `true` | `false` |
+
+`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false}` restores the
+quantities and the configuration hash of 0.20.1. A configuration that chooses a fragment rule
+other than a pattern rule and does not set the first or the last key gets them off.
+
 The pieces are described below ([Profile-centred window and pattern
 fit](#profile-centred-window-and-pattern-fit), [Cross-run
 normalisation](#cross-run-normalisation-quant_normrs-quantnormalisation)). What the default
@@ -1121,8 +1135,17 @@ table, the features, the scored tables and every q-value are those of the same s
 Only the quantities, the quant tables and the quant reports differ; the report records the
 two tolerances and the counts (`params.trace_tol`). `run` and `run-experiment` pass the
 spectra to every quant pass; `mumdia quant` takes `--spectra-ms2` (the table as `convert`
-wrote it, so before the default retention tier thins it). 1, the default, is off and absent
-from the canonical configuration, so every hash and artifact is unchanged.
+wrote it, so before the default retention tier thins it). 1 is off and absent from the
+canonical configuration.
+
+The default is `"auto"`, resolved by `run` and `run-experiment` before the configuration is
+hashed (`Config::resolve_trace_tol_scale`): 1.4 in `run-experiment` when the signal-to-noise
+rule and a pattern rule are on and no input carries 1/K0, the scanning-quadrupole analysis is
+off, `groups.window_groups` is at most 1 and `search_seed.mass_cal_loess` is off; 1 otherwise.
+A single `run` resolves to 1: it has no cross-run step, so the rule below cannot tell weak
+precursors from strong ones, and the wider tolerance alone is worse on the Astral sets. The
+refusals below therefore act only on an explicit number. A standalone `mumdia quant` reads
+`"auto"` as 1.
 
 Refused, before any stage in `run` and `run-experiment`: spectra with ion mobility
 (diaPASEF, where a trace sample is one of several spectra of a frame behind a 1/K0 gate),
@@ -1149,8 +1172,8 @@ is ratio compression):
 The wider tolerance lowers the replicate CV on every set and raises the ratio compression
 on every set. Which effect wins depends on the set. Where compression is already the larger
 part of the error (both Astral sets) the error rises, by 1.8% and 4.6% at 1.4; on the AIF
-set it falls by 4.8%. **The key is worse on two of these three sets, so it is opt-in and not
-a candidate default.** At 1 the sweep reproduces the tables of the full search byte for byte
+set it falls by 4.8%. **Alone the key is worse on two of these three sets**; it is on by
+default only together with the signal-to-noise rule below. At 1 the sweep reproduces the tables of the full search byte for byte
 on all three sets.
 
 Why the compression rises (per-candidate counts at 1.4, over the whole stored trace). The
@@ -1201,8 +1224,8 @@ the traces `extract` wrote. It needs the cross-run step of a `pattern_fit` or
 `pattern_profile` search (refused for any other `fragment_selection`); without that step (a
 single `run`) no precursor is weak and the key changes nothing. With `trace_tol_scale = 1`
 only the floor acts, which is the form for diaPASEF. The report records the threshold and
-the number of weak candidates (`params.trace_tol_snr_rule`). 0, the default, is off and
-absent from the canonical configuration.
+the number of weak candidates (`params.trace_tol_snr_rule`). The default is 4 since 2026-12-18;
+0 is off and absent from the canonical configuration.
 
 Measured as a quant-only sweep with the engine on the four finished known-ratio searches
 (one seed; same metric as above; 1.4 for `trace_tol_scale`, 1 on diaPASEF, where only the
@@ -1220,6 +1243,47 @@ compression falls on both Astral sets (Astral +0.309 -> +0.289) where the wider 
 alone raised it; the CV changes by under 0.6 points. The threshold was chosen in an
 emulation of the fit before this sweep; 4.5 is better on three
 of the four public sets here and worse on AIF. Open: seeds, a second diaPASEF set, protein
+level.
+
+##### Two-sided Huber (`quant.huber_two_sided`)
+
+Both levels of the pattern fit weigh a sample, then a fragment area, by its standardised
+distance from the rank-1 model: one Huber step at one standard deviation of the noise model.
+With `huber_two_sided = false` only the distance above the model counts, because interference
+adds signal and does not remove it, and a sample or area below the model keeps full weight. A
+fragment that lost signal in one run (a missed tolerance, a peak split by the centroider, a
+fragment at the edge of its window) then pulls that run's quantity down at full weight. With
+`true`, the default since 2026-12-18, the distance on either side counts, so such a fragment is
+down-weighted as an interfered one is. The winsorising of the first level stays one-sided:
+it caps samples above the model only. `snr_med` of the signal-to-noise rule is fitted
+one-sided whatever the key, because its threshold was chosen on that fit. The report records
+`params.huber_two_sided` when a pattern rule quantified with it. It acts in the pattern rules
+only; a configuration on another fragment rule that does not set it gets `false`, and an
+explicit `true` there is refused.
+
+Measured with the engine as a quant-only rerun of the four finished public known-ratio
+searches of the 0.20.1 validation (one seed, identifications fixed; species-weighted median
+|eps| of precursors quantified in at least three runs and both conditions; E. coli log2 error,
+positive is compression; median replicate CV). Every arm writes its keys explicitly; diaPASEF
+takes `trace_tol_scale` 1 in every arm, as the default resolves there:
+
+| set | measure | 0.20.1 | signal-to-noise rule | + two-sided Huber (default) |
+|---|---|---|---|---|
+| ProteoBench Astral, 6 runs | error | 0.2767 | 0.2694 (-2.6%) | 0.2686 (-2.9%) |
+| | E. coli / CV | +0.309 / 15.7% | +0.289 / 15.8% | +0.294 / 15.8% |
+| ProteoBench AIF, 6 runs | error | 0.2754 | 0.2639 (-4.2%) | 0.2671 (-3.0%) |
+| | E. coli / CV | +0.095 / 15.8% | +0.132 / 15.3% | +0.146 / 15.2% |
+| Astral low input, 12 runs | error | 0.2872 | 0.2782 (-3.1%) | 0.2785 (-3.0%) |
+| | E. coli / CV | +0.318 / 21.7% | +0.317 / 21.7% | +0.324 / 21.5% |
+| ProteoBench diaPASEF, 6 runs | error | 0.2172 | 0.2155 (-0.8%) | 0.2181 (+0.4%) |
+| | E. coli / CV | +0.224 / 10.3% | +0.221 / 10.3% | +0.235 / 10.2% |
+
+The number of precursors with a ratio (146,582; 99,115; 27,261; 115,368) and of quantified
+cells is the same in every arm. On these four sets the two-sided Huber adds -0.3% on Astral and
+nothing on low input, and costs +1.2% on AIF and +1.2% on diaPASEF against the rule alone; on an
+unpublished Orbitrap known-ratio set (four experiments, two acquisition methods) it lowered the
+error on all four, which is why it is on by default. The 0.20.1 arm writes the per-run normalised
+tables of the 0.20.1 full searches byte for byte. Open: seeds, a second diaPASEF set, protein
 level.
 
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
@@ -1989,12 +2053,15 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
 - `normalisation_lfq` / `normalisation_scope` (`off` / `"all"`): whether `quant-lfq` reads normalised tables and which species/subset scope fits `stable_set`.
 - `pattern_source` (`predicted`): the fragment intensities read as the library pattern after
   a second pass ([Pattern source](#pattern-source-quantpattern_source)).
-- `trace_tol_scale` (`1`, off): the fragment tolerance of the traces quant integrates, as a
-  multiple of the one `extract` matched with; 3D spectra only, identifications unchanged
+- `trace_tol_scale` (`"auto"`: 1.4 in a 3D `run-experiment` under the signal-to-noise rule,
+  1 otherwise): the fragment tolerance of the traces quant integrates, as a multiple of the
+  one `extract` matched with; 3D spectra only, identifications unchanged
   ([Trace tolerance](#trace-tolerance-quanttrace_tol_scale)).
-- `trace_tol_min_snr` (`0`, off): the signal-to-noise rule; weak precursors keep the learned
-  tolerance and take a lower noise floor in the pattern fit
+- `trace_tol_min_snr` (`4`; 0 is off): the signal-to-noise rule; weak precursors keep the
+  learned tolerance and take a lower noise floor in the pattern fit
   ([The signal-to-noise rule](#the-signal-to-noise-rule-quanttrace_tol_min_snr)).
+- `huber_two_sided` (`true`): the pattern rules down-weight a sample or an area below the
+  model as one above it ([Two-sided Huber](#two-sided-huber-quanthuber_two_sided)).
 - `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 
 **`quant-lfq`** takes no config struct; `--method` (maxlfq/directlfq) and `--normalize`

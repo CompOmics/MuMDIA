@@ -128,7 +128,8 @@ impl PatternFit {
                             .map_or(0.0, |&(_, v)| if v.is_finite() { v } else { 0.0 })
                     })
                     .collect();
-                let q = fit_areas(&a, &pp, &sel, self.phi, 1.0) * scale;
+                // One-sided whatever `quant.huber_two_sided`: the threshold was chosen on it.
+                let q = fit_areas(&a, &pp, &sel, self.phi, 1.0, false) * scale;
                 (q.is_finite() && q > 0.0).then(|| (q / self.phi).log2())
             })
             .collect();
@@ -257,11 +258,16 @@ pub fn pattern_fragments(pred: &[f32], eligible: &[bool]) -> Vec<usize> {
     top_order(&p, &ok, PATTERN_FRAGMENTS)
 }
 
-/// Huber weight of the standardised excess of `x` over `mu`.
-fn huber_excess(x: f64, mu: f64, var: f64, h: f64) -> f64 {
+/// Huber weight of the standardised excess of `x` over `mu`; with `two_sided`
+/// (`quant.huber_two_sided`), of the standardised distance on either side.
+fn huber_excess(x: f64, mu: f64, var: f64, h: f64, two_sided: bool) -> f64 {
     let r = (x - mu) / var.sqrt();
     // numpy's maximum propagates a NaN, which then fails `r > h`.
-    let r = if r.is_nan() { r } else { r.max(0.0) };
+    let r = if two_sided || r.is_nan() {
+        r.abs()
+    } else {
+        r.max(0.0)
+    };
     if r > h {
         h / r.max(1e-300)
     } else {
@@ -278,8 +284,9 @@ fn noise_var(mu: f64, phi: f64, kappa: f64, floor: f64) -> f64 {
 }
 
 /// The second level of the pattern fit: the areas `a` of the fitted slots `fit` against the
-/// pattern `pp`, with Huber weights on the excess (`c = sum w a / sum w p`).
-fn fit_areas(a: &[f64], pp: &[f64], fit: &[bool], phi: f64, floor: f64) -> f64 {
+/// pattern `pp`, with Huber weights on the excess (`c = sum w a / sum w p`), on either side
+/// with `two_sided`.
+fn fit_areas(a: &[f64], pp: &[f64], fit: &[bool], phi: f64, floor: f64, two_sided: bool) -> f64 {
     let nf = a.len();
     let mut wf: Vec<f64> = fit.iter().map(|&s| if s { 1.0 } else { 0.0 }).collect();
     let mut c = f64::NAN;
@@ -302,6 +309,7 @@ fn fit_areas(a: &[f64], pp: &[f64], fit: &[bool], phi: f64, floor: f64) -> f64 {
                     mu,
                     noise_var(mu, phi, PATTERN_KAPPA, floor),
                     PATTERN_HUBER,
+                    two_sided,
                 )
             } else {
                 0.0
@@ -333,13 +341,15 @@ pub type PatternQuantity = (Option<f64>, usize, &'static str);
 
 /// The quantity of one candidate in one run under `pattern_fit` (`profile = false`) or
 /// `pattern_profile` (`profile = true`). `floor` scales the constant term of the noise
-/// variance (1: the fit's own; below 1 the signal-to-noise rule's weak precursors).
+/// variance (1: the fit's own; below 1 the signal-to-noise rule's weak precursors);
+/// `two_sided` is `quant.huber_two_sided`.
 pub fn pattern_quantity(
     inp: &PatternInput,
     phi: f64,
     phi_cell: f64,
     profile: bool,
     floor: f64,
+    two_sided: bool,
 ) -> PatternQuantity {
     let nt = inp.rt.len();
     let nf = inp.pred.len();
@@ -402,6 +412,7 @@ pub fn pattern_quantity(
                         mu,
                         noise_var(mu, phi_cell, PATTERN_KAPPA, floor),
                         PATTERN_HUBER,
+                        two_sided,
                     )
                 } else {
                     0.0
@@ -440,7 +451,7 @@ pub fn pattern_quantity(
         };
     }
     // Level 2: the areas against the pattern.
-    finish(fit_areas(&a, &pp, &fit, phi, floor))
+    finish(fit_areas(&a, &pp, &fit, phi, floor, two_sided))
 }
 
 /// One accepted candidate in one run, for [`dispersion_label_free`]: its fragment areas,
@@ -767,6 +778,7 @@ mod tests {
             5.0,
             false,
             1.0,
+            false,
         )
     }
 
@@ -801,16 +813,57 @@ mod tests {
         let a: Vec<f64> = pp.iter().map(|v| 3.0 * v).collect();
         let on = [true; 3];
         assert_eq!(
-            fit_areas(&a, &pp, &on, 10.0, 1.0),
-            fit_areas(&a, &pp, &on, 10.0, 0.5)
+            fit_areas(&a, &pp, &on, 10.0, 1.0, false),
+            fit_areas(&a, &pp, &on, 10.0, 0.5, false)
         );
         // An interfered fragment near the noise level: the lower floor down-weights it more.
         let b = [3.0 * pp[0], 3.0 * pp[1], 3.0 * pp[2] + 40.0];
         let (full, low) = (
-            fit_areas(&b, &pp, &on, 10.0, 1.0),
-            fit_areas(&b, &pp, &on, 10.0, 0.5),
+            fit_areas(&b, &pp, &on, 10.0, 1.0, false),
+            fit_areas(&b, &pp, &on, 10.0, 0.5, false),
         );
         assert!(low < full, "{low} {full}");
+    }
+
+    /// `quant.huber_two_sided`: a fragment below the pattern is down-weighted as one above it
+    /// is, so the quantity of a candidate that lost one fragment rises towards the others';
+    /// on clean data the two rules agree.
+    #[test]
+    fn the_two_sided_huber_down_weights_a_fragment_below_the_pattern() {
+        let rt = [10.0, 11.0, 12.0, 13.0, 14.0];
+        let pred = [1.0f32, 0.8, 0.6, 0.5];
+        let g = [0.2, 0.7, 1.0, 0.7, 0.2];
+        let q = |lost: bool, two_sided: bool| {
+            let mut x = Vec::new();
+            for (f, &pv) in pred.iter().enumerate() {
+                for &gt in &g {
+                    // Fragment 0 lost nine tenths of its signal.
+                    let k = if lost && f == 0 { 100.0 } else { 1000.0 };
+                    x.push(k * (pv as f64).powf(PATTERN_GAMMA) * gt);
+                }
+            }
+            pattern_quantity(
+                &PatternInput {
+                    x: &x,
+                    rt: &rt,
+                    pred: &pred,
+                    eligible: &[true; 4],
+                    masked: &[],
+                },
+                5.0,
+                5.0,
+                false,
+                1.0,
+                two_sided,
+            )
+            .0
+            .unwrap()
+        };
+        let (one, two) = (q(true, false), q(true, true));
+        assert!(two > one, "{two} {one}");
+        let clean = q(false, false);
+        assert!((q(false, true) - clean).abs() <= 1e-9 * clean);
+        assert!(two < clean);
     }
 
     /// No mask is the fit as it was; a masked slot takes no part in the fit but stays in the

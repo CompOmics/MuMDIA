@@ -329,6 +329,10 @@ pub fn run(p: RunParams) -> Result<()> {
         "run",
     )?;
     crate::stages::retrace::refuse_inputs_without_raw_events(&resolved, &[p.mzml])?;
+    // `quant.trace_tol_scale = "auto"` resolves after the scanning-quadrupole analysis and
+    // before the refusals and the hash: 1.4 for a 3D experiment under the signal-to-noise
+    // rule, 1 otherwise, and a single run has no cross-run step.
+    resolved.resolve_trace_tol_scale(false, crate::instrument::input_has_im(p.mzml));
     crate::stages::quant::trace_tol::refuse_inputs(&resolved, &[p.mzml])?;
     pre.step("resolve_interpreters");
     let cfg = &resolved;

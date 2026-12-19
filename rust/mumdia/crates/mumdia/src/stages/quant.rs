@@ -3427,6 +3427,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         fit.phi_cell(),
                         p.cfg.fragment_selection == FragmentSelection::PatternProfile,
                         if weak.contains(&c) { WEAK_FLOOR } else { 1.0 },
+                        p.cfg.huber_two_sided,
                     ));
                 }
             }
@@ -4028,6 +4029,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                     "applied": pattern_fit.is_some() && !export,
                 }),
             );
+        }
+        // `quant.huber_two_sided`, only when a pattern rule quantified with it.
+        if p.cfg.huber_two_sided && pattern_fit.is_some() {
+            params.insert("huber_two_sided".to_string(), json!(true));
         }
         // `quant.q1_cycle_halfwidth`, only then, so every other report keeps its bytes.
         if let Some(w) = &cycle_win {
