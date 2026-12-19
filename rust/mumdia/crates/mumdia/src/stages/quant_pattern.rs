@@ -52,6 +52,8 @@ const PROFILE_BLOCK_HALF: usize = 1;
 pub const PROFILE_SPAN: usize = PROFILE_SEARCH + PROFILE_BLOCK_HALF;
 /// Relative margin a later shift must beat the best block by.
 const PROFILE_TIE: f64 = 1e-9;
+/// Scale-invariant intensity compression exponent for `quant.profile_centre_scaled`.
+pub const PROFILE_SHIFT_POWER: f64 = 0.25;
 
 /// Fragments of the pattern set `S`.
 pub const PATTERN_FRAGMENTS: usize = 10;
@@ -907,5 +909,29 @@ mod tests {
             trapezoid_weights(&[f64::NAN, 5.0, f64::NAN]),
             vec![0.0, 1.0, 0.0]
         );
+    }
+
+    #[test]
+    fn scaled_profile_shift_resists_single_fragment_interference_and_is_scale_invariant() {
+        // Five clean fragments peak at the centre (j=3); one weak fragment carries a 50x spike at j=5.
+        let preds = [1.0f64, 0.8, 0.7, 0.6, 0.5, 0.2];
+        let clean = [0.0, 0.0, 0.3, 1.0, 0.3, 0.0, 0.0];
+        let mut raw_prof = [0.0f64; 2 * PROFILE_SPAN + 1];
+        let mut scaled_prof = [0.0f64; 2 * PROFILE_SPAN + 1];
+        let mut scaled_100x = [0.0f64; 2 * PROFILE_SPAN + 1];
+        for (f, &p) in preds.iter().enumerate() {
+            for j in 0..7 {
+                let mut v = 100.0 * p * clean[j];
+                if f == 5 && j == 5 {
+                    v += 5_000.0;
+                }
+                raw_prof[j] += v;
+                scaled_prof[j] += p.sqrt() * v.powf(PROFILE_SHIFT_POWER);
+                scaled_100x[j] += p.sqrt() * (100.0 * v).powf(PROFILE_SHIFT_POWER);
+            }
+        }
+        assert_eq!(profile_shift(&raw_prof), 1);
+        assert_eq!(profile_shift(&scaled_prof), 0);
+        assert_eq!(profile_shift(&scaled_100x), 0);
     }
 }

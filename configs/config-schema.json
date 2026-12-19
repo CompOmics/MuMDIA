@@ -4169,6 +4169,19 @@
       "source_struct": "QuantConfig"
     },
     {
+      "path": "quant.profile_centre_scaled",
+      "name": "profile_centre_scaled",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "`quant.window_centre = profile`: accumulate `sqrt(pred) * inten^0.25` instead of raw intensity across the top-6 predicted fragments when choosing the profile window shift. Scale-invariant (needs no cross-run dispersion, so pass 1 and pass 2 centre identically) and prevents a single strongly interfered fragment from pulling the window onto an adjacent peak. Default `true`; `false` restores the unweighted intensity sum and is omitted from the canonical configuration. A configuration whose `window_centre` is not `profile` and that does not set the key gets `false` (docs/12, \"Scale-invariant profile window centering\").",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
       "path": "mbr.strategy",
       "name": "strategy",
       "section": "mbr",

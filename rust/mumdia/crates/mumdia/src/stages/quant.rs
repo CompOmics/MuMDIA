@@ -3209,6 +3209,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         quant_pattern::PROFILE_FRAGMENTS,
                     );
                     let mut prof = [0.0f64; 2 * quant_pattern::PROFILE_SPAN + 1];
+                    let scaled = p.cfg.profile_centre_scaled;
                     for &sl in &slots {
                         let i = rows[sl];
                         if store.axis_id[i] != a {
@@ -3216,12 +3217,23 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         }
                         let it = store.inten(i);
                         let b = if pattern_bg { level(i) } else { 0.0 };
+                        let pw = if scaled {
+                            (preds[sl].max(0.0) as f64).sqrt()
+                        } else {
+                            1.0
+                        };
                         for (j, acc) in prof.iter_mut().enumerate() {
                             if let Some(idx) = (k + j).checked_sub(quant_pattern::PROFILE_SPAN) {
                                 if let Some(&v) = it.get(idx) {
                                     if v.is_finite() {
                                         let v = if pattern_bg { (v - b).max(0.0) } else { v };
-                                        *acc += v as f64;
+                                        if scaled {
+                                            *acc += pw
+                                                * (v.max(0.0) as f64)
+                                                    .powf(quant_pattern::PROFILE_SHIFT_POWER);
+                                        } else {
+                                            *acc += v as f64;
+                                        }
                                     }
                                 }
                             }
@@ -4033,6 +4045,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         // `quant.huber_two_sided`, only when a pattern rule quantified with it.
         if p.cfg.huber_two_sided && pattern_fit.is_some() {
             params.insert("huber_two_sided".to_string(), json!(true));
+        }
+        // `quant.profile_centre_scaled`, only when the profile-centred window ran with it.
+        if p.cfg.profile_centre_scaled && p.cfg.window_centre == WindowCentre::Profile {
+            params.insert("profile_centre_scaled".to_string(), json!(true));
         }
         // `quant.q1_cycle_halfwidth`, only then, so every other report keeps its bytes.
         if let Some(w) = &cycle_win {
