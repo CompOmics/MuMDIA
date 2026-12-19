@@ -86,12 +86,53 @@ pub struct PatternFit {
     /// Cells that estimated `phi`, and the cells eligible before the quantile cut.
     pub n_cells: usize,
     pub n_cells_eligible: usize,
+    /// `quant.trace_tol_min_snr`: per candidate, its first-pass window areas in every run it
+    /// was exported from (fragment id into `names`, area). Empty without the rule.
+    pub areas: BTreeMap<u32, Vec<Vec<(u32, f64)>>>,
+    /// Fragment names by the ids of `areas`.
+    pub names: Vec<String>,
 }
 
 impl PatternFit {
     /// The sample-level dispersion of the first level.
     pub fn phi_cell(&self) -> f64 {
         self.phi / self.dt
+    }
+
+    /// `quant.trace_tol_min_snr`: the median over the runs of `log2(quantity / phi)` of one
+    /// candidate, the quantity being the second level of the pattern fit on its first-pass
+    /// window areas (not winsorised). `frags` are its fragments `(name, library intensity)`
+    /// in slot order. `None` without a quantity in any run.
+    pub fn snr_med(&self, cid: u32, frags: &[(&str, f32)]) -> Option<f64> {
+        let runs = self.areas.get(&cid)?;
+        let seen = self.observed.get(&cid);
+        let pred: Vec<f32> = frags.iter().map(|f| f.1).collect();
+        let p = pattern_intensity(&pred);
+        let ok: Vec<bool> = (0..p.len())
+            .map(|f| p[f] > 0.0 && seen.is_some_and(|s| s.contains(frags[f].0)))
+            .collect();
+        let sel = top_mask(&p, &ok, PATTERN_FRAGMENTS);
+        let top = top_mask(&p, &ok, PATTERN_SCALE_FRAGMENTS);
+        let scale: f64 = (0..p.len()).filter(|&f| top[f]).map(|f| p[f]).sum();
+        let pp: Vec<f64> = (0..p.len())
+            .map(|f| if sel[f] { p[f] } else { 0.0 })
+            .collect();
+        let mut snr: Vec<f64> = runs
+            .iter()
+            .filter_map(|run| {
+                let a: Vec<f64> = frags
+                    .iter()
+                    .map(|(n, _)| {
+                        run.iter()
+                            .find(|(id, _)| self.names[*id as usize] == *n)
+                            .map_or(0.0, |&(_, v)| if v.is_finite() { v } else { 0.0 })
+                    })
+                    .collect();
+                let q = fit_areas(&a, &pp, &sel, self.phi, 1.0) * scale;
+                (q.is_finite() && q > 0.0).then(|| (q / self.phi).log2())
+            })
+            .collect();
+        (!snr.is_empty()).then(|| median(&mut snr))
     }
 }
 
@@ -228,9 +269,46 @@ fn huber_excess(x: f64, mu: f64, var: f64, h: f64) -> f64 {
     }
 }
 
-fn noise_var(mu: f64, phi: f64, kappa: f64) -> f64 {
+/// `floor` scales the constant term: 1 is the fit's own variance, below 1 the
+/// signal-to-noise rule's weak precursors (`quant.trace_tol_min_snr`).
+fn noise_var(mu: f64, phi: f64, kappa: f64, floor: f64) -> f64 {
     let km = kappa * mu;
-    phi * mu + km * km + phi * phi
+    let fp = floor * phi;
+    phi * mu + km * km + fp * fp
+}
+
+/// The second level of the pattern fit: the areas `a` of the fitted slots `fit` against the
+/// pattern `pp`, with Huber weights on the excess (`c = sum w a / sum w p`).
+fn fit_areas(a: &[f64], pp: &[f64], fit: &[bool], phi: f64, floor: f64) -> f64 {
+    let nf = a.len();
+    let mut wf: Vec<f64> = fit.iter().map(|&s| if s { 1.0 } else { 0.0 }).collect();
+    let mut c = f64::NAN;
+    for it in 0..=PATTERN_ITERATIONS {
+        let (mut sp, mut sa) = (0.0f64, 0.0f64);
+        for f in 0..nf {
+            sp += wf[f] * pp[f];
+            sa += wf[f] * a[f];
+        }
+        c = if sp > 0.0 { sa / sp } else { f64::NAN };
+        if it == PATTERN_ITERATIONS {
+            break;
+        }
+        let cc = if c.is_nan() { 0.0 } else { c };
+        for f in 0..nf {
+            wf[f] = if fit[f] {
+                let mu = cc * pp[f];
+                huber_excess(
+                    a[f],
+                    mu,
+                    noise_var(mu, phi, PATTERN_KAPPA, floor),
+                    PATTERN_HUBER,
+                )
+            } else {
+                0.0
+            };
+        }
+    }
+    c
 }
 
 /// One candidate in one run, ready for the pattern rules.
@@ -254,12 +332,14 @@ pub struct PatternInput<'a> {
 pub type PatternQuantity = (Option<f64>, usize, &'static str);
 
 /// The quantity of one candidate in one run under `pattern_fit` (`profile = false`) or
-/// `pattern_profile` (`profile = true`).
+/// `pattern_profile` (`profile = true`). `floor` scales the constant term of the noise
+/// variance (1: the fit's own; below 1 the signal-to-noise rule's weak precursors).
 pub fn pattern_quantity(
     inp: &PatternInput,
     phi: f64,
     phi_cell: f64,
     profile: bool,
+    floor: f64,
 ) -> PatternQuantity {
     let nt = inp.rt.len();
     let nf = inp.pred.len();
@@ -320,7 +400,7 @@ pub fn pattern_quantity(
                     huber_excess(
                         inp.x[i],
                         mu,
-                        noise_var(mu, phi_cell, PATTERN_KAPPA),
+                        noise_var(mu, phi_cell, PATTERN_KAPPA, floor),
                         PATTERN_HUBER,
                     )
                 } else {
@@ -348,7 +428,7 @@ pub fn pattern_quantity(
             let xi = inp.x[f * nt + t];
             row[t] = if fit[f] && tm[t] {
                 let mu = pp[f] * g[t];
-                xi.min(mu + PATTERN_HUBER * noise_var(mu, phi_cell, PATTERN_KAPPA).sqrt())
+                xi.min(mu + PATTERN_HUBER * noise_var(mu, phi_cell, PATTERN_KAPPA, floor).sqrt())
             } else {
                 xi
             };
@@ -360,29 +440,7 @@ pub fn pattern_quantity(
         };
     }
     // Level 2: the areas against the pattern.
-    let mut wf: Vec<f64> = fit.iter().map(|&s| if s { 1.0 } else { 0.0 }).collect();
-    let mut c = f64::NAN;
-    for it in 0..=PATTERN_ITERATIONS {
-        let (mut sp, mut sa) = (0.0f64, 0.0f64);
-        for f in 0..nf {
-            sp += wf[f] * pp[f];
-            sa += wf[f] * a[f];
-        }
-        c = if sp > 0.0 { sa / sp } else { f64::NAN };
-        if it == PATTERN_ITERATIONS {
-            break;
-        }
-        let cc = if c.is_nan() { 0.0 } else { c };
-        for f in 0..nf {
-            wf[f] = if fit[f] {
-                let mu = cc * pp[f];
-                huber_excess(a[f], mu, noise_var(mu, phi, PATTERN_KAPPA), PATTERN_HUBER)
-            } else {
-                0.0
-            };
-        }
-    }
-    finish(c)
+    finish(fit_areas(&a, &pp, &fit, phi, floor))
 }
 
 /// One accepted candidate in one run, for [`dispersion_label_free`]: its fragment areas,
@@ -504,8 +562,9 @@ fn dispersion_finite(runs: &[Vec<CandidateRun>]) -> Option<(f64, usize, usize)> 
 /// Fit the pattern rules over the first-pass `fragment_quant` tables of every run (the
 /// cross-run export with the pattern columns, v6), in run order. `None` when `phi` cannot
 /// be estimated (fewer than [`DISPERSION_MIN_RUNS`] runs, no candidate in that many, or runs
-/// that do not vary).
-pub fn fit_pattern(fragment_tables: &[String]) -> Result<Option<PatternFit>> {
+/// that do not vary). `keep_areas` keeps every candidate's areas for
+/// [`PatternFit::snr_med`] (`quant.trace_tol_min_snr`).
+pub fn fit_pattern(fragment_tables: &[String], keep_areas: bool) -> Result<Option<PatternFit>> {
     let mut names: BTreeMap<String, u32> = BTreeMap::new();
     let mut runs: Vec<Vec<CandidateRun>> = Vec::with_capacity(fragment_tables.len());
     let mut observed: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
@@ -569,12 +628,27 @@ pub fn fit_pattern(fragment_tables: &[String]) -> Result<Option<PatternFit>> {
     if !(dt.is_finite() && dt > 0.0) {
         return Ok(None);
     }
+    let mut areas: BTreeMap<u32, Vec<Vec<(u32, f64)>>> = BTreeMap::new();
+    let mut ids: Vec<String> = Vec::new();
+    if keep_areas {
+        for run in runs {
+            for cr in run {
+                areas.entry(cr.cid).or_default().push(cr.areas);
+            }
+        }
+        ids = vec![String::new(); names.len()];
+        for (n, i) in names {
+            ids[i as usize] = n;
+        }
+    }
     Ok(Some(PatternFit {
         phi,
         dt,
         observed,
         n_cells,
         n_cells_eligible,
+        areas,
+        names: ids,
     }))
 }
 
@@ -692,7 +766,51 @@ mod tests {
             5.0,
             5.0,
             false,
+            1.0,
         )
+    }
+
+    /// The signal-to-noise rule: `snr_med` is the median over the runs of log2(fit / phi),
+    /// the fit being the second level on the stored areas; a candidate without areas has
+    /// none; a lower floor changes a noisy fit and leaves a clean one.
+    #[test]
+    fn snr_med_is_the_median_log2_quantity_over_phi() {
+        let names: Vec<String> = ["y3", "y4", "y5"].iter().map(|s| s.to_string()).collect();
+        let pred = [("y3", 1.0f32), ("y4", 0.5), ("y5", 0.25)];
+        let p = |v: f32| (v as f64).powf(PATTERN_GAMMA);
+        let run = |k: f64| vec![(0u32, k * p(1.0)), (1, k * p(0.5)), (2, k * p(0.25))];
+        let fit = PatternFit {
+            phi: 10.0,
+            dt: 1.0,
+            observed: [(7u32, names.iter().cloned().collect())]
+                .into_iter()
+                .collect(),
+            areas: [(7u32, vec![run(80.0), run(160.0), run(320.0)])]
+                .into_iter()
+                .collect(),
+            names,
+            ..Default::default()
+        };
+        let scale = p(1.0) + p(0.5) + p(0.25);
+        let want = (160.0 * scale / 10.0f64).log2();
+        let got = fit.snr_med(7, &pred).unwrap();
+        assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+        assert_eq!(fit.snr_med(8, &pred), None);
+        // On areas that match the pattern exactly, no weight changes, whatever the floor.
+        let pp: Vec<f64> = pred.iter().map(|f| p(f.1)).collect();
+        let a: Vec<f64> = pp.iter().map(|v| 3.0 * v).collect();
+        let on = [true; 3];
+        assert_eq!(
+            fit_areas(&a, &pp, &on, 10.0, 1.0),
+            fit_areas(&a, &pp, &on, 10.0, 0.5)
+        );
+        // An interfered fragment near the noise level: the lower floor down-weights it more.
+        let b = [3.0 * pp[0], 3.0 * pp[1], 3.0 * pp[2] + 40.0];
+        let (full, low) = (
+            fit_areas(&b, &pp, &on, 10.0, 1.0),
+            fit_areas(&b, &pp, &on, 10.0, 0.5),
+        );
+        assert!(low < full, "{low} {full}");
     }
 
     /// No mask is the fit as it was; a masked slot takes no part in the fit but stays in the

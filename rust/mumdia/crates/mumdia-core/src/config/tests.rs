@@ -2024,6 +2024,65 @@ fn pattern_source_is_predicted_by_default_and_extracted_is_out_of_the_canonical_
     assert!(Config::from_json(r#"{"quant":{"pattern_source":"empirical"}}"#).is_err());
 }
 
+/// `quant.trace_tol_scale` is 1 (off) by default and absent from the canonical configuration
+/// there, written above 1, bounded to [1, 3], and refused with the keys whose traces it
+/// cannot re-read.
+#[test]
+fn trace_tol_scale_is_off_and_out_of_the_canonical_json_by_default() {
+    let d = Config::default();
+    assert_eq!(d.quant.trace_tol_scale, 1.0);
+    assert!(!d.quant.widens_trace_tol());
+    let canon = d.canonical_json();
+    assert!(!canon.contains("trace_tol_scale"), "{canon}");
+    let one = Config::from_json(r#"{"quant":{"trace_tol_scale":1.0}}"#).unwrap();
+    assert_eq!(one.canonical_json(), canon);
+    let on = Config::from_json(r#"{"quant":{"trace_tol_scale":1.4}}"#).unwrap();
+    assert!(on.validate().is_ok());
+    assert!(on.quant.widens_trace_tol());
+    assert!(on.canonical_json().contains(r#""trace_tol_scale":1.4"#));
+    for bad in ["0.9", "3.5", "-1.0"] {
+        let c = Config::from_json(&format!(r#"{{"quant":{{"trace_tol_scale":{bad}}}}}"#));
+        assert!(c.is_err(), "{bad}");
+    }
+    for other in [
+        r#""search_seed":{"mass_cal_loess":true}"#,
+        r#""quant":{"trace_tol_scale":1.4,"q1_cycle_halfwidth":4}"#,
+    ] {
+        let json = if other.starts_with(r#""quant""#) {
+            format!("{{{other}}}")
+        } else {
+            format!(r#"{{"quant":{{"trace_tol_scale":1.4}},{other}}}"#)
+        };
+        let err = Config::from_json(&json).unwrap_err();
+        assert!(err.to_string().contains("quant.trace_tol_scale"), "{err}");
+    }
+}
+
+/// `quant.trace_tol_min_snr` is 0 (off) by default and absent from the canonical
+/// configuration there, written above 0, bounded to [0, 20], and refused without a pattern rule.
+#[test]
+fn trace_tol_min_snr_is_off_and_out_of_the_canonical_json_by_default() {
+    let d = Config::default();
+    assert!(!d.quant.snr_rule());
+    let canon = d.canonical_json();
+    assert!(!canon.contains("trace_tol_min_snr"), "{canon}");
+    let zero = Config::from_json(r#"{"quant":{"trace_tol_min_snr":0.0}}"#).unwrap();
+    assert_eq!(zero.canonical_json(), canon);
+    let on =
+        Config::from_json(r#"{"quant":{"trace_tol_scale":1.4,"trace_tol_min_snr":4.0}}"#).unwrap();
+    assert!(on.quant.snr_rule());
+    assert!(on.canonical_json().contains(r#""trace_tol_min_snr":4.0"#));
+    for bad in ["-1.0", "21.0"] {
+        let c = Config::from_json(&format!(r#"{{"quant":{{"trace_tol_min_snr":{bad}}}}}"#));
+        assert!(c.is_err(), "{bad}");
+    }
+    let err = Config::from_json(
+        r#"{"quant":{"trace_tol_min_snr":4.0,"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("quant.trace_tol_min_snr"), "{err}");
+}
+
 /// The profile-centred window, the pattern rules and the stable-set normalisation parse,
 /// stay out of the canonical configuration at their defaults, and are refused where their
 /// window or their inputs do not exist.

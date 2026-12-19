@@ -1093,6 +1093,135 @@ the quantities of 0.20.0, and it is omitted from the canonical configuration, so
 configuration that sets it keeps the hash it had in 0.20.0. The identification tables are
 byte-identical under all three values. Measurement: the pull request that changed the default.
 
+#### Trace tolerance (`quant.trace_tol_scale`)
+
+`extract` matches a fragment within the run's learned fragment tolerance, which `search-seed`
+sizes on the mass deviations of confident calibrant peaks. Those are intense peaks, and the
+mass error of a peak grows as its intensity falls. A weak fragment therefore misses the
+tolerance in some scans, or in a whole run, and its trace holds zeros there (or is empty)
+while the same fragment has a trace in the other runs. For identification that is the right
+side to err on. For a quantity it removes signal from single runs.
+
+`quant.trace_tol_scale = s` above 1 makes quant read those samples again, and only quant.
+After the chromatogram table is loaded, and before anything reads a trace:
+
+1. the tolerance and the scalar mass offset the traces were matched with are read from the
+   chromatogram table's report (`effective_frag_tol_ppm`, `frag_ppm_offset`), so `s` scales
+   what the pass that wrote the table used;
+2. every axis point is located in the run's `spectra_ms2.parquet`: the one scan within two
+   f32 steps of its retention time (a point that is no single scan is left alone and counted);
+3. a sample that is zero takes the intensity of the peak nearest the fragment's library m/z
+   (shifted by the offset) within `s` times the tolerance, unless a peak lies within the
+   tolerance itself: `extract` saw that one and left the sample at zero;
+4. a fragment without a trace gets one on its candidate's axis when the candidate's traces
+   share one (the window grid) and at least one such peak is found.
+
+A sample `extract` matched is never changed, and nothing is written back: the chromatogram
+table, the features, the scored tables and every q-value are those of the same search at 1.
+Only the quantities, the quant tables and the quant reports differ; the report records the
+two tolerances and the counts (`params.trace_tol`). `run` and `run-experiment` pass the
+spectra to every quant pass; `mumdia quant` takes `--spectra-ms2` (the table as `convert`
+wrote it, so before the default retention tier thins it). 1, the default, is off and absent
+from the canonical configuration, so every hash and artifact is unchanged.
+
+Refused, before any stage in `run` and `run-experiment`: spectra with ion mobility
+(diaPASEF, where a trace sample is one of several spectra of a frame behind a 1/K0 gate),
+the Q1 keys of the ZT Scan analysis, `groups.window_groups > 1`, and
+`search_seed.mass_cal_loess` (the report records the scalar offset only).
+
+Measured as a quant-only sweep on three finished known-ratio searches (one seed, the
+identifications fixed; species-weighted median |eps| of precursors quantified in at least
+three runs and both conditions, median CV, median E. coli log2 error, where a positive value
+is ratio compression):
+
+| set (learned tolerance) | measure | 1 | 1.2 | 1.4 | 1.6 |
+|---|---|---|---|---|---|
+| ProteoBench Astral, 6 runs (5.9 ppm) | error | 0.277 | 0.278 | 0.282 | 0.287 |
+| | CV | 15.7% | 15.3% | 15.0% | 14.7% |
+| | E. coli | +0.309 | +0.342 | +0.365 | +0.388 |
+| ProteoBench AIF, 6 runs (20.2 ppm) | error | 0.275 | 0.268 | 0.262 | 0.263 |
+| | CV | 15.8% | 15.4% | 15.1% | 15.0% |
+| | E. coli | +0.095 | +0.132 | +0.160 | +0.192 |
+| ProteoBench Astral low input, 12 runs (7.0 ppm) | error | 0.287 | 0.294 | 0.301 | 0.313 |
+| | CV | 21.7% | 20.9% | 20.2% | 19.7% |
+| | E. coli | +0.318 | +0.357 | +0.401 | +0.441 |
+
+The wider tolerance lowers the replicate CV on every set and raises the ratio compression
+on every set. Which effect wins depends on the set. Where compression is already the larger
+part of the error (both Astral sets) the error rises, by 1.8% and 4.6% at 1.4; on the AIF
+set it falls by 4.8%. **The key is worse on two of these three sets, so it is opt-in and not
+a candidate default.** At 1 the sweep reproduces the tables of the full search byte for byte
+on all three sets.
+
+Why the compression rises (per-candidate counts at 1.4, over the whole stored trace). The
+share of zero samples that take a peak does not follow abundance: for E. coli on the Astral
+set 2.2% on the low side of the ratio and 2.6% on the high side, on the low input set 4.7%
+and 5.0%. The peaks are not weak either: 15% to 25% of the fills in a fragment that has a
+trace are larger than that fragment's largest matched sample. The same number of samples
+then adds a larger share where less was matched: 10.7% of the matched intensity on the low
+side of E. coli against 4.6% on the high side (Astral), 12.6% against 6.4% (low input),
+19.5% against 13.5% (AIF). On the two Astral sets 41% to 53% of the fills lie outside the
+fragment's matched span and 8% to 25% are in fragments without a trace, more of them on the
+low side.
+
+Four narrower rules were measured as experiment arms and are not in the engine: only
+fragments that have a trace, only samples next to a matched one, only samples between
+matched ones, and only peaks no larger than the fragment's largest matched sample. They lie
+on one trade-off, each removing compression and CV gain in proportion to the fills it
+drops, and at 1.4 none is non-negative on all three sets:
+
+| rule, 1.4 | Astral | AIF | Astral low input |
+|---|---|---|---|
+| every zero sample (the key) | +1.8% | -4.8% | +4.6% |
+| fragments with a trace | +0.8% | -3.8% | +3.2% |
+| next to a matched sample | -0.1% | -2.5% | +1.3% |
+| between matched samples | -0.2% | -1.7% | +1.1% |
+| between matched samples, no larger than the largest | -0.2% | -1.2% | +0.8% |
+
+Open: seeds, a rule that admits the wide peak only where it agrees with the fragment's
+other runs, and 4D data.
+
+##### The signal-to-noise rule (`quant.trace_tol_min_snr`)
+
+The fills compress the ratio where the precursor is weak, and lower the CV where it is not.
+`quant.trace_tol_min_snr = m` above 0 therefore decides per precursor:
+
+1. the cross-run fit keeps every candidate's window areas of the export pass, and quant
+   fits them to the pattern (the second level of the pattern fit, without the first level's
+   winsorising) in every run the candidate was exported from;
+2. `snr_med`, the median over those runs of `log2(quantity / phi)` (`phi` the experiment's
+   dispersion), places the precursor: below `m` it is weak;
+3. a weak precursor keeps the learned tolerance (no fills), and its pattern fit takes a
+   quarter of the constant term of the noise variance, `(0.5 phi)^2` for `phi^2`, in both
+   levels; the others take `quant.trace_tol_scale` as above and the fit's own variance. A
+   precursor without a quantity in any run counts as strong.
+
+Under the key the export pass reads the learned tolerance, so `phi` and `snr_med` come from
+the traces `extract` wrote. It needs the cross-run step of a `pattern_fit` or
+`pattern_profile` search (refused for any other `fragment_selection`); without that step (a
+single `run`) no precursor is weak and the key changes nothing. With `trace_tol_scale = 1`
+only the floor acts, which is the form for diaPASEF. The report records the threshold and
+the number of weak candidates (`params.trace_tol_snr_rule`). 0, the default, is off and
+absent from the canonical configuration.
+
+Measured as a quant-only sweep with the engine on the four finished known-ratio searches
+(one seed; same metric as above; 1.4 for `trace_tol_scale`, 1 on diaPASEF, where only the
+floor acts):
+
+| set | 0.20.1 | `trace_tol_scale` 1.4 | `min_snr` 3.5 | 4 | 4.5 |
+|---|---|---|---|---|---|
+| ProteoBench Astral | 0.277 | 0.282 | 0.273 | 0.269 | 0.268 |
+| ProteoBench AIF | 0.275 | 0.262 | 0.262 | 0.264 | 0.273 |
+| ProteoBench Astral low input | 0.287 | 0.301 | 0.283 | 0.278 | 0.277 |
+| ProteoBench diaPASEF (floor only) | 0.217 | refused | 0.217 | 0.216 | 0.212 |
+
+At 4 the error falls on all four sets (-2.6%, -4.2%, -3.1%, -0.8%), and the E. coli
+compression falls on both Astral sets (Astral +0.309 -> +0.289) where the wider tolerance
+alone raised it; the CV changes by under 0.6 points. The threshold was chosen in an
+emulation of the fit before this sweep; 4.5 is better on three
+of the four public sets here and worse on AIF. Open: seeds, a second diaPASEF set, protein
+level.
+
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
 
 Two further readings of a ZT Scan run were measured for quantification on the K562 three-run
@@ -1860,6 +1989,12 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
 - `normalisation_lfq` / `normalisation_scope` (`off` / `"all"`): whether `quant-lfq` reads normalised tables and which species/subset scope fits `stable_set`.
 - `pattern_source` (`predicted`): the fragment intensities read as the library pattern after
   a second pass ([Pattern source](#pattern-source-quantpattern_source)).
+- `trace_tol_scale` (`1`, off): the fragment tolerance of the traces quant integrates, as a
+  multiple of the one `extract` matched with; 3D spectra only, identifications unchanged
+  ([Trace tolerance](#trace-tolerance-quanttrace_tol_scale)).
+- `trace_tol_min_snr` (`0`, off): the signal-to-noise rule; weak precursors keep the learned
+  tolerance and take a lower noise floor in the pattern fit
+  ([The signal-to-noise rule](#the-signal-to-noise-rule-quanttrace_tol_min_snr)).
 - `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 
 **`quant-lfq`** takes no config struct; `--method` (maxlfq/directlfq) and `--normalize`

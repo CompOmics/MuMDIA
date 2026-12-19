@@ -232,6 +232,9 @@ pub const CROSS_RUN_HALFWIDTH_MIN: usize = 3;
 /// measured over on diaPASEF.
 pub const CROSS_RUN_HALFWIDTH_MAX: usize = 7;
 /// Number of halfwidths in `CROSS_RUN_HALFWIDTH_MIN..=CROSS_RUN_HALFWIDTH_MAX`.
+/// `quant.trace_tol_min_snr`: the weak candidates' scale of the constant term of the
+/// pattern fit's noise variance (`(0.5 phi)^2` for `phi^2`).
+const WEAK_FLOOR: f64 = 0.5;
 const CROSS_RUN_HALFWIDTHS: usize = CROSS_RUN_HALFWIDTH_MAX - CROSS_RUN_HALFWIDTH_MIN + 1;
 
 /// Half width at half maximum, in scans, of a trace sampled at the scans
@@ -2898,6 +2901,22 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         }
         None => None,
     };
+    // `quant.trace_tol_min_snr`: the weak candidates, which keep the learned tolerance and
+    // take the lower floor. Empty without the rule or without the cross-run fit.
+    let weak: BTreeSet<u32> = match pattern_fit.filter(|_| p.cfg.snr_rule()) {
+        Some(fit) => trace_tol::weak_candidates(&store, fit, p.cfg.trace_tol_min_snr),
+        None => BTreeSet::new(),
+    };
+    // `quant.trace_tol_scale`: the zero samples re-read at the wider fragment tolerance,
+    // before anything reads a trace. Off (1), the store is the one the table gave; under
+    // the signal-to-noise rule the export pass reads the learned tolerance, which the rule's
+    // quantities are fitted on.
+    let (store, widened) = if p.cfg.widens_trace_tol() && !(p.cfg.snr_rule() && export) {
+        let (s, w) = trace_tol::widen(&p, store, &weak)?;
+        (s, Some(w))
+    } else {
+        (store, None)
+    };
     // Group the fragment chromatogram rows by candidate, ascending by candidate id and in
     // table order within a candidate: the order the `BTreeMap<u32, Vec<usize>>` this
     // replaces iterated in, so every per-candidate reduction below runs over the same rows
@@ -3407,6 +3426,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         fit.phi,
                         fit.phi_cell(),
                         p.cfg.fragment_selection == FragmentSelection::PatternProfile,
+                        if weak.contains(&c) { WEAK_FLOOR } else { 1.0 },
                     ));
                 }
             }
@@ -3993,6 +4013,22 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                 }),
             );
         }
+        // `quant.trace_tol_scale`, only above 1, so every other report keeps its bytes.
+        if let (Some(w), Some(q1)) = (&widened, p.q1) {
+            params.insert("trace_tol".to_string(), w.to_json(q1.spectra_ms2));
+        }
+        // `quant.trace_tol_min_snr`, only above 0, so every other report keeps its bytes.
+        if p.cfg.snr_rule() {
+            params.insert(
+                "trace_tol_snr_rule".to_string(),
+                json!({
+                    "min_snr": p.cfg.trace_tol_min_snr,
+                    "floor": WEAK_FLOOR,
+                    "weak_candidates": weak.len(),
+                    "applied": pattern_fit.is_some() && !export,
+                }),
+            );
+        }
         // `quant.q1_cycle_halfwidth`, only then, so every other report keeps its bytes.
         if let Some(w) = &cycle_win {
             params.insert("q1_cycle_window".to_string(), w.stats.clone());
@@ -4550,7 +4586,7 @@ pub fn fit_cross_run(fragment_tables: &[String], cfg: &QuantConfig) -> Result<Cr
         bg
     });
     let pattern = if cfg.fragment_selection.uses_pattern_fit() {
-        let fit = quant_pattern::fit_pattern(fragment_tables)?;
+        let fit = quant_pattern::fit_pattern(fragment_tables, cfg.snr_rule())?;
         match &fit {
             Some(f) => info!(
                 phi = f.phi,
@@ -4612,6 +4648,8 @@ pub(crate) fn pooled_source_count(ps: &TableFile, path: &str) -> Result<Option<u
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod trace_tol;
 
 #[cfg(test)]
 mod source_guard_tests;
