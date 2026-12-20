@@ -3574,11 +3574,11 @@ fn phase3_sensitivity_knobs_default_out_of_canonical_and_validate() {
     let d = Config::default();
     assert_eq!(
         d.mbr.second_pass_empirical_spectra,
-        crate::config::EmpiricalSpectra::Shrink
+        crate::config::EmpiricalSpectra::Off
     );
     let canon = d.canonical_json();
     assert!(
-        canon.contains(r#""second_pass_empirical_spectra":"shrink""#),
+        canon.contains(r#""second_pass_empirical_spectra":"off""#),
         "second_pass_empirical_spectra missing from default canonical JSON: {canon}"
     );
     assert!(
@@ -3597,17 +3597,17 @@ fn phase3_sensitivity_knobs_default_out_of_canonical_and_validate() {
         );
     }
 
-    let off = Config::from_json(
-        r#"{"mbr":{"second_pass_empirical_spectra":"off","second_pass_empirical_spectra_prior":2.5}}"#,
+    let shrink = Config::from_json(
+        r#"{"mbr":{"second_pass_empirical_spectra":"shrink","second_pass_empirical_spectra_prior":2.5}}"#,
     )
     .unwrap();
     assert_eq!(
-        off.mbr.second_pass_empirical_spectra,
-        crate::config::EmpiricalSpectra::Off
+        shrink.mbr.second_pass_empirical_spectra,
+        crate::config::EmpiricalSpectra::Shrink
     );
-    let c = off.canonical_json();
+    let c = shrink.canonical_json();
     assert!(
-        c.contains(r#""second_pass_empirical_spectra":"off""#),
+        c.contains(r#""second_pass_empirical_spectra":"shrink""#),
         "{c}"
     );
     assert!(
@@ -3661,20 +3661,24 @@ fn phase5_context_feature_knobs_default_on_and_round_trip() {
     assert!(d.rescore.context_cross_charge);
     assert!(d.rescore.context_cross_mod);
     assert!(d.rescore.context_local_crowding);
-    assert!(d.rescore.context_cross_run);
+    assert!(!d.rescore.context_cross_run);
     assert!(d.rescore.any_context_features());
     let canon = d.canonical_json();
     for key in [
         r#""context_cross_charge":true"#,
         r#""context_cross_mod":true"#,
         r#""context_local_crowding":true"#,
-        r#""context_cross_run":true"#,
+        r#""context_cross_run":false"#,
     ] {
         assert!(
             canon.contains(key),
             "missing {key} in default canonical JSON: {canon}"
         );
     }
+
+    let on = Config::from_json(r#"{"rescore":{"context_cross_run":true}}"#).unwrap();
+    assert!(on.rescore.context_cross_run);
+    assert!(on.canonical_json().contains(r#""context_cross_run":true"#));
 
     let off = Config::from_json(
         r#"{"rescore":{"context_cross_charge":false,"context_cross_mod":false,"context_local_crowding":false,"context_cross_run":false}}"#,

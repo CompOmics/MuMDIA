@@ -479,7 +479,7 @@ Composable per-claimant weight cues for `PeakClaim::CoelutionMultiCue` (the modu
 | `context_cross_charge` | `bool` | `true` |  | Phase 5 contextual feature family F1: symmetric cross-charge RT co-elution (and sibling 1/K0 error on ion-mobility runs) computed on the full unfiltered competed pool before prefiltering. Default `true`. |
 | `context_cross_mod` | `bool` | `true` |  | Phase 5 contextual feature family F2: symmetric same-base-peptide cross-mod/sibling features computed on the full unfiltered competed pool before prefiltering. Default `true`. |
 | `context_local_crowding` | `bool` | `true` |  | Phase 5 contextual feature family F3: label-blind local MS2 spectrum crowding (peak count, TIC, median/p90 noise floor, candidate-vs-scan SNR) plus local candidate density and window/RT-bin z-scores and rank. Default `true`. |
-| `context_cross_run` | `bool` | `true` |  | Phase 5 contextual feature family F4: multi-run leave-one-run-out symmetric cross-run calibrated RT, intensity, and spectral consistency features (`n_runs >= 2`), computed on the full unfiltered competed pool before prefiltering. Default `true`. Note (follow-up refinement): on heterogeneous multi-condition or clinical cohorts (such as patient plasma), the run-count presence features (`xr_n_other_runs`, `xr_frac_runs`) can penalise genuine single-sample precursors at the experiment level while boosting per-run completeness. This family can and should be refined later (for example, dropping the presence-count penalty or restricting F4 to the MBR second pass). |
+| `context_cross_run` | `bool` | `false` |  | Phase 5 contextual feature family F4: multi-run leave-one-run-out symmetric cross-run calibrated RT, intensity, and spectral consistency features (`n_runs >= 2`), computed on the full unfiltered competed pool before prefiltering. Default `false`. Opt-in only: cross-run presence features (`xr_n_other_runs`, `xr_frac_runs`) allow a target identified in other runs of a multi-condition or calibration-curve cohort to be accepted in absent/blank runs (~7-10x blank-run false-hit inflation) and can penalise genuine single-sample precursors on heterogeneous cohorts. |
 
 ## quant
 
@@ -544,7 +544,7 @@ Composable per-claimant weight cues for `PeakClaim::CoelutionMultiCue` (the modu
 | `second_pass_gate_min_score` | `Option<f64>` | `0.0` |  | Under `strategy = second_pass`: the `extract.gate_min_score` of the second-pass extraction only (`0.0` disables the spectral acceptance gate there). Default `0.0`; set to `null` to keep `extract.gate_min_score`. Must be finite and in `[0, 1]`. |
 | `second_pass_presence_min_fragments` | `Option<usize>` | `null` |  | Under `strategy = second_pass`: the `extract.presence_min_fragments` of the second-pass extraction only (also capping `presence_min_matched` and `presence_min_coelution` at that value so those earlier extract checks do not override it). Unset (the default), the second pass keeps `extract.presence_min_fragments`. Must be >= 1. Left out of the canonical configuration when unset. |
 | `second_pass_reuse_mass_cal` | `bool` | `true` |  | Under `strategy = second_pass`: reuse each run's first-pass mass calibration (fragment offset and learned tolerance) in the second pass instead of re-learning a wider tolerance from the smaller second-pass seed. Default `true`. |
-| `second_pass_empirical_spectra` | `EmpiricalSpectra` | `shrink` |  | Under `strategy = second_pass`: how to update library `predicted_intensity` in the empirical library from first-pass apex chromatograms (`off`, `shrink`, `replace`). Paired decoys receive the target's empirical intensity distribution sorted by decoy rank so target and decoy stay matched. Default `shrink`. |
+| `second_pass_empirical_spectra` | `EmpiricalSpectra` | `off` |  | Under `strategy = second_pass`: how to update library `predicted_intensity` in the empirical library from first-pass apex chromatograms (`off`, `shrink`, `replace`). Paired decoys receive the target's empirical intensity distribution sorted by decoy rank so target and decoy stay matched. Default `off`: raw uncleaned first-pass apex traces memorise persistent DIA background peaks and inflate absent-condition / blank-run false identifications by ~4x even under rank-matched decoy transfer. |
 | `second_pass_empirical_spectra_prior` | `f64` | `1.0` |  | Empirical Bayes prior pseudo-count `c` for `second_pass_empirical_spectra = shrink`: `(n_obs * emp + c * pred) / (n_obs + c)`. Default `1.0`; omitted from canonical config. |
 
 ## experiment
@@ -745,8 +745,8 @@ How the empirical library of `mbr.strategy = second_pass` updates fragment `pred
 
 | Value | Default | Description |
 |---|---|---|
-| `off` |  | Keep the original library `predicted_intensity` unchanged. |
-| `shrink` | yes | Shrink cross-run median observed spectrum toward predicted: `(n * emp + c * pred) / (n + c)` (default). |
+| `off` | yes | Keep the original library `predicted_intensity` unchanged (default). |
+| `shrink` |  | Shrink cross-run median observed spectrum toward predicted: `(n * emp + c * pred) / (n + c)`. |
 | `replace` |  | Replace `predicted_intensity` directly with the cross-run median observed spectrum. |
 
 ### `Enzyme`
