@@ -4763,6 +4763,45 @@ pub struct MbrConfig {
     /// `(n_obs * emp + c * pred) / (n_obs + c)`. Default `1.0`; omitted from canonical config.
     #[serde(skip_serializing_if = "is_one_f64")]
     pub second_pass_empirical_spectra_prior: f64,
+    /// Under `strategy = second_pass`: fit each run's second-pass `consensus_irt -> run_rt`
+    /// mapping directly from first-pass confident target anchors (`run_psm_q <= q_anchor`,
+    /// preferring precursors observed in >= 2 runs when at least 200 are available) using an
+    /// 80-bin monotone binned-median curve, with hard extraction half-width
+    /// `max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))` and without re-fitting seed
+    /// LOESS, composition correction, or widen-only local windows. Runs with fewer than 200
+    /// first-pass anchors fall back to `rt-im-train`. On 4D ion-mobility runs, 1/K0
+    /// calibration runs unchanged. Default `true`.
+    pub second_pass_empirical_rt: bool,
+    /// Minimum hard RT extraction half-width (seconds) under `second_pass_empirical_rt = true`
+    /// (`w_rt = max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))`), preserving
+    /// chromatographic peak flanks on tight/short gradients while eliminating ±120 s
+    /// local-window blow-ups. Default `6.0`; omitted from canonical config at its default.
+    #[serde(skip_serializing_if = "is_default_second_pass_rt_window_min_s")]
+    pub second_pass_rt_window_min_s: f64,
+    /// Gaussian apex RT prior multiplier on `sigma_mad = 1.4826 * MAD` of each run's
+    /// first-pass empirical RT residuals under `second_pass_empirical_rt = true`
+    /// (`extract.apex_rt_prior_s = max(0.5, mult * sigma_mad)`). Set `0.0` to disable the
+    /// empirical second-pass apex prior and keep `extract.apex_rt_prior_s`. Default `2.0`;
+    /// omitted from canonical config at its default.
+    #[serde(skip_serializing_if = "is_default_second_pass_apex_rt_prior_sigma")]
+    pub second_pass_apex_rt_prior_sigma: f64,
+    /// Under `second_pass_empirical_rt = true` with a positive empirical apex RT prior:
+    /// `extract.apex_count_tol` used during second-pass extraction so a weak peak near the
+    /// empirical RT can outvote a distant chimera inside the tail-preserving hard window.
+    /// Set `null` to keep `extract.apex_count_tol`. Default `3`; omitted from canonical
+    /// config at its default.
+    #[serde(skip_serializing_if = "is_default_second_pass_apex_count_tol")]
+    pub second_pass_apex_count_tol: Option<usize>,
+}
+
+fn is_default_second_pass_rt_window_min_s(v: &f64) -> bool {
+    *v == MbrConfig::default().second_pass_rt_window_min_s
+}
+fn is_default_second_pass_apex_rt_prior_sigma(v: &f64) -> bool {
+    *v == MbrConfig::default().second_pass_apex_rt_prior_sigma
+}
+fn is_default_second_pass_apex_count_tol(v: &Option<usize>) -> bool {
+    *v == MbrConfig::default().second_pass_apex_count_tol
 }
 
 /// How the empirical library of `mbr.strategy = second_pass` updates fragment
@@ -4803,6 +4842,10 @@ impl Default for MbrConfig {
             second_pass_reuse_mass_cal: true,
             second_pass_empirical_spectra: EmpiricalSpectra::Off,
             second_pass_empirical_spectra_prior: 1.0,
+            second_pass_empirical_rt: true,
+            second_pass_rt_window_min_s: 6.0,
+            second_pass_apex_rt_prior_sigma: 2.0,
+            second_pass_apex_count_tol: Some(3),
         }
     }
 }
@@ -7433,6 +7476,32 @@ impl Config {
                 strategy = ?self.mbr.strategy,
                 "mbr.second_pass_empirical_spectra is set but mbr.strategy is not second_pass: \
                  there is no second-pass library, and the setting has no effect"
+            );
+        }
+        if !self.mbr.second_pass_rt_window_min_s.is_finite()
+            || self.mbr.second_pass_rt_window_min_s <= 0.0
+        {
+            return Err(Invalid(
+                "mbr.second_pass_rt_window_min_s must be finite and > 0".into(),
+            ));
+        }
+        if !self.mbr.second_pass_apex_rt_prior_sigma.is_finite()
+            || self.mbr.second_pass_apex_rt_prior_sigma < 0.0
+        {
+            return Err(Invalid(
+                "mbr.second_pass_apex_rt_prior_sigma must be finite and >= 0".into(),
+            ));
+        }
+        if self.mbr.strategy != MbrStrategy::SecondPass
+            && (self.mbr.second_pass_empirical_rt != d.second_pass_empirical_rt
+                || self.mbr.second_pass_rt_window_min_s != d.second_pass_rt_window_min_s
+                || self.mbr.second_pass_apex_rt_prior_sigma != d.second_pass_apex_rt_prior_sigma
+                || self.mbr.second_pass_apex_count_tol != d.second_pass_apex_count_tol)
+        {
+            tracing::warn!(
+                strategy = ?self.mbr.strategy,
+                "mbr.second_pass_empirical_rt settings are set but mbr.strategy is not \
+                 second_pass: there is no second-pass search, and the settings have no effect"
             );
         }
         // The second pass's library is cut at `q_anchor`, and that cut is also the report's:

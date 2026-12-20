@@ -61,6 +61,8 @@ pub struct PassExtras<'a> {
     pub trace_pad: Option<extract::TracePad>,
     /// Pre-existing mass calibration JSON to reuse instead of `{seed}.masscal.json`.
     pub mass_cal: Option<&'a str>,
+    /// Pre-fitted first-pass empirical RT curve and apex prior for the second pass.
+    pub empirical_rt: Option<&'a crate::stages::second_pass::EmpiricalRunRt>,
 }
 
 /// The chain's outputs, by path.
@@ -404,8 +406,17 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
 
     // The anchor cut every anchor consumer uses: `q_train`, relaxed through
     // `anchor_q_ladder` on a seed short of anchors (`rt_im_train::plan_anchors`).
-    let plan = rt_im_train::plan_anchors(seed, &cfg.rt_im_train)?;
-    let mut rt_cfg = rt_im_train::with_anchor_cut(&cfg.rt_im_train, &plan);
+    // Skip on 3D empirical Pass-2 runs, where RT calibration uses first-pass rescored anchors.
+    let has_im = crate::instrument::spectra_has_im(&co.ms2);
+    let plan = if extras.empirical_rt.is_some() && !has_im {
+        None
+    } else {
+        Some(rt_im_train::plan_anchors(seed, &cfg.rt_im_train)?)
+    };
+    let mut rt_cfg = match &plan {
+        Some(pl) => rt_im_train::with_anchor_cut(&cfg.rt_im_train, pl),
+        None => cfg.rt_im_train.clone(),
+    };
     // `bootstrap_im_mass_anchors`: on a run that took the bootstrap pass, its search's PSMs
     // replace the seed's for the 1/K0 calibration and the fragment mass calibration. `None`
     // without 1/K0, so a 3D run is unchanged.
@@ -415,7 +426,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
         cfg,
         out_dir,
         seed,
-        crate::instrument::spectra_has_im(&co.ms2),
+        has_im,
         rt_bootstrap::recal::bootstrapped_here(out_dir),
     );
     // Its 1/K0 window is floored at the bootstrap pass's calibrated one, as the second pass
@@ -440,24 +451,30 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
     // In memory as well as on disk: extract reads the same library, so it takes the fitted
     // windows as they are instead of decoding the table written here
     // (`rt_im_train::RtWindows`). The file stays the artifact.
-    let (w, fitted_windows) = rt_im_train::run_in_memory(rt_im_train::RtImTrainParams {
-        precursor_span: None,
-        anchor_irt_from_seed: false,
-        seed_psms: seed,
-        library_precursors: lib_p,
-        out_windows: &windows,
-        out_cal: &d("cal.json"),
-        cfg: &rt_cfg,
-        config_hash: ch,
-        im_window_floor,
-        // The bootstrap search's PSMs at `q_train`; else the seed's cut, or under
-        // `relax_im_mass_anchors` the relaxed anchor cut (`rt_im_train::im_anchor_q`).
-        im_anchor_q: match &recal {
-            Some(_) => Some(cfg.rt_im_train.q_train),
-            None => rt_im_train::im_anchor_q(&cfg.rt_im_train, &plan, cfg.search_seed.fdr_seed),
+    let (w, fitted_windows) = rt_im_train::run_in_memory_with_empirical_rt(
+        rt_im_train::RtImTrainParams {
+            precursor_span: None,
+            anchor_irt_from_seed: false,
+            seed_psms: seed,
+            library_precursors: lib_p,
+            out_windows: &windows,
+            out_cal: &d("cal.json"),
+            cfg: &rt_cfg,
+            config_hash: ch,
+            im_window_floor,
+            // The bootstrap search's PSMs at `q_train`; else the seed's cut, or under
+            // `relax_im_mass_anchors` the relaxed anchor cut (`rt_im_train::im_anchor_q`).
+            im_anchor_q: match (&recal, &plan) {
+                (Some(_), _) => Some(cfg.rt_im_train.q_train),
+                (None, Some(pl)) => {
+                    rt_im_train::im_anchor_q(&cfg.rt_im_train, pl, cfg.search_seed.fdr_seed)
+                }
+                (None, None) => Some(cfg.search_seed.fdr_seed),
+            },
+            im_psms: recal.as_ref().map(|r| r.psms.as_str()),
         },
-        im_psms: recal.as_ref().map(|r| r.psms.as_str()),
-    })?;
+        extras.empirical_rt,
+    )?;
     keep(
         &mut manifest,
         w.record(
@@ -534,6 +551,16 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
     info!(stage = %"extract", "run: stage start");
     let mut ext_cfg =
         crate::stages::ms1cal::extract_cfg(&cfg.extract, seed, &co.ms1, cfg.rt_im_train.q_train)?;
+    // Second-pass empirical RT targeting: tight Gaussian apex prior (e.g. 2*sigma_mad) and
+    // relaxed count tolerance inside the tail-preserving hard window.
+    if let Some(emp) = extras.empirical_rt {
+        if emp.summary.apex_rt_prior_s > 0.0 {
+            ext_cfg.apex_rt_prior_s = emp.summary.apex_rt_prior_s;
+            if let Some(tol) = emp.summary.apex_count_tol {
+                ext_cfg.apex_count_tol = tol;
+            }
+        }
+    }
     // The ZT Scan keys: the per-fragment Q1 decision and the Q1-deconvolved evidence read the
     // calibration just written to cal.json.
     crate::stages::q1frag::configure_extract(cfg, Some(&d("cal.json")), &mut ext_cfg)?;

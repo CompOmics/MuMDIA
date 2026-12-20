@@ -3695,3 +3695,55 @@ fn phase5_context_feature_knobs_default_on_and_round_trip() {
         assert!(c.contains(key), "missing {key} in canonical JSON: {c}");
     }
 }
+
+#[test]
+fn second_pass_empirical_rt_defaults_and_validation() {
+    let d = Config::default();
+    assert!(d.mbr.second_pass_empirical_rt);
+    assert_eq!(d.mbr.second_pass_rt_window_min_s, 6.0);
+    assert_eq!(d.mbr.second_pass_apex_rt_prior_sigma, 2.0);
+    assert_eq!(d.mbr.second_pass_apex_count_tol, Some(3));
+    let canon = d.canonical_json();
+    assert!(
+        canon.contains(r#""second_pass_empirical_rt":true"#),
+        "second_pass_empirical_rt missing from default canonical JSON: {canon}"
+    );
+    for omitted in [
+        "second_pass_rt_window_min_s",
+        "second_pass_apex_rt_prior_sigma",
+        "second_pass_apex_count_tol",
+    ] {
+        assert!(
+            !canon.contains(omitted),
+            "{omitted} leaked into default canonical JSON: {canon}"
+        );
+    }
+
+    for bad in [
+        r#"{"mbr":{"second_pass_rt_window_min_s":0.0}}"#,
+        r#"{"mbr":{"second_pass_rt_window_min_s":-2.0}}"#,
+        r#"{"mbr":{"second_pass_apex_rt_prior_sigma":-0.5}}"#,
+    ] {
+        assert!(
+            Config::from_json(bad).is_err(),
+            "invalid second_pass_empirical_rt config must fail: {bad}"
+        );
+    }
+
+    let custom = Config::from_json(
+        r#"{"mbr":{"second_pass_empirical_rt":false,"second_pass_rt_window_min_s":4.0,"second_pass_apex_rt_prior_sigma":0.0,"second_pass_apex_count_tol":null}}"#,
+    )
+    .unwrap();
+    assert!(!custom.mbr.second_pass_empirical_rt);
+    assert_eq!(custom.mbr.second_pass_rt_window_min_s, 4.0);
+    assert_eq!(custom.mbr.second_pass_apex_rt_prior_sigma, 0.0);
+    assert_eq!(custom.mbr.second_pass_apex_count_tol, None);
+    let c = custom.canonical_json();
+    assert!(c.contains(r#""second_pass_empirical_rt":false"#), "{c}");
+    assert!(c.contains(r#""second_pass_rt_window_min_s":4.0"#), "{c}");
+    assert!(
+        c.contains(r#""second_pass_apex_rt_prior_sigma":0.0"#),
+        "{c}"
+    );
+    assert!(c.contains(r#""second_pass_apex_count_tol":null"#), "{c}");
+}

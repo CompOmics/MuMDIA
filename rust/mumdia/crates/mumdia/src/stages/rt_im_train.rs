@@ -579,6 +579,11 @@ pub struct RtFit {
     /// The library-range map that stands in for a calibration under `fallback_windows =
     /// library` (its slope and intercept are the fit's); `None` everywhere else.
     rt_fallback: Option<LibraryRangeMap>,
+    /// Empirical first-pass-anchored RT curve (`consensus_irt -> run_rt`) for the second pass;
+    /// `None` for standard seed-based `rt-im-train`.
+    empirical_curve: Option<crate::stages::second_pass::Curve>,
+    /// Diagnostics of `empirical_curve`, written to `cal.json` when present.
+    empirical_rt_info: Option<crate::stages::second_pass::EmpiricalRunRtSummary>,
 }
 
 /// The fitted windows, handed from `rt-im-train` to `extract` in memory by the
@@ -792,6 +797,9 @@ impl RtFit {
         if !self.calibration_available {
             return f64::NAN;
         }
+        if let Some(c) = &self.empirical_curve {
+            return c.map(irt);
+        }
         match &self.loess {
             Some(l) => l.predict(irt),
             None => self.slope * irt + self.intercept,
@@ -829,7 +837,7 @@ fn note_window_choice(cfg: &RtImTrainConfig) {
 }
 
 pub fn run(p: RtImTrainParams) -> Result<u64> {
-    run_impl(p, false).map(|(written, _)| written.rows)
+    run_impl(p, None, false).map(|(written, _)| written.rows)
 }
 
 /// [`run`], returning the output's row count and the content hash its report records, so
@@ -838,10 +846,24 @@ pub fn run(p: RtImTrainParams) -> Result<u64> {
 /// having `extract` decode the table it just wrote. `None` only when the table holds a NaN
 /// bound (see [`RtWindows`]).
 pub fn run_in_memory(p: RtImTrainParams) -> Result<(Written, Option<RtWindows>)> {
-    run_impl(p, true)
+    run_impl(p, None, true)
 }
 
-fn run_impl(p: RtImTrainParams, keep_windows: bool) -> Result<(Written, Option<RtWindows>)> {
+/// [`run_in_memory`], using a pre-fitted first-pass empirical RT curve (`consensus_irt -> run_rt`)
+/// for the second pass when `empirical_rt` is `Some`; 1/K0 calibration (on 4D runs) still runs
+/// identically on `p.seed_psms` / `p.im_psms`.
+pub fn run_in_memory_with_empirical_rt(
+    p: RtImTrainParams,
+    empirical_rt: Option<&crate::stages::second_pass::EmpiricalRunRt>,
+) -> Result<(Written, Option<RtWindows>)> {
+    run_impl(p, empirical_rt, true)
+}
+
+fn run_impl(
+    p: RtImTrainParams,
+    empirical_rt: Option<&crate::stages::second_pass::EmpiricalRunRt>,
+    keep_windows: bool,
+) -> Result<(Written, Option<RtWindows>)> {
     let t0 = Instant::now();
     // `--out` must not be one of this stage's own inputs: every input is read
     // before the output is published, so writing over one replaces it and exits 0
@@ -855,7 +877,9 @@ fn run_impl(p: RtImTrainParams, keep_windows: bool) -> Result<(Written, Option<R
             ],
         )?;
     }
-    note_window_choice(p.cfg);
+    if empirical_rt.is_none() {
+        note_window_choice(p.cfg);
+    }
 
     // Library predicted iRT, keyed by candidate_id (single source of truth, so
     // a patched/updated library iRT is used for both training and application). The same
@@ -872,15 +896,27 @@ fn run_impl(p: RtImTrainParams, keep_windows: bool) -> Result<(Written, Option<R
     } else {
         CidJoin::new(&lib.cid)
     };
-    let mut fit = fit_anchors(
-        p.seed_psms,
-        p.cfg,
-        &join,
-        &lib.irt,
-        lib.im.as_deref(),
-        p.im_anchor_q,
-        p.im_psms,
-    )?;
+    let mut fit = match empirical_rt {
+        Some(emp) => fit_empirical_rt(
+            emp,
+            p.seed_psms,
+            p.cfg,
+            &join,
+            lib.im.as_deref(),
+            p.im_anchor_q,
+            p.im_psms,
+            with_im,
+        )?,
+        None => fit_anchors(
+            p.seed_psms,
+            p.cfg,
+            &join,
+            &lib.irt,
+            lib.im.as_deref(),
+            p.im_anchor_q,
+            p.im_psms,
+        )?,
+    };
     // Its hash-map form has drop glue, so end it here explicitly.
     drop(join);
     // The second pass's 1/K0 window: the fitted width with the fragment half-width. An
@@ -1170,6 +1206,107 @@ fn apply_impl(
     write_windows(fit, p, lib, t0, keep_windows)
 }
 
+/// Build an [`RtFit`] from a pre-fitted first-pass empirical RT curve (`consensus_irt -> run_rt`),
+/// skipping seed RT LOESS / composition / local-window fitting while running ion-mobility
+/// calibration unchanged on 4D runs.
+#[allow(clippy::too_many_arguments)]
+fn fit_empirical_rt(
+    emp: &crate::stages::second_pass::EmpiricalRunRt,
+    seed_psms: &str,
+    cfg: &RtImTrainConfig,
+    join: &CidJoin,
+    lib_im: Option<&[f64]>,
+    im_anchor_q: Option<f64>,
+    im_psms: Option<&str>,
+    with_im: bool,
+) -> Result<RtFit> {
+    let (im, im_reported) = if with_im {
+        let seed = TableFile::open(seed_psms)?;
+        let im_table = im_psms.map(TableFile::open).transpose()?;
+        let im_reported = seed.has_column("observed_im")
+            || im_table
+                .as_ref()
+                .is_some_and(|t| t.has_column("observed_im"));
+        let im = if let Some(t) = im_table.as_ref().filter(|t| t.has_column("observed_im")) {
+            info!(
+                table = im_psms.unwrap_or_default(),
+                "rt-im-train: ion-mobility anchors from the bootstrap search, not the seed"
+            );
+            im_from_seed(
+                t,
+                &t.u32("candidate_id")?,
+                &t.u32("base_peptide_id")?,
+                &t.f64("spectrum_q")?,
+                &t.str("label")?,
+                cfg,
+                join,
+                lib_im,
+                im_anchor_q,
+            )?
+        } else if im_reported {
+            im_from_seed(
+                &seed,
+                &seed.u32("candidate_id")?,
+                &seed.u32("base_peptide_id")?,
+                &seed.f64("spectrum_q")?,
+                &seed.str("label")?,
+                cfg,
+                join,
+                lib_im,
+                im_anchor_q,
+            )?
+        } else {
+            None
+        };
+        let fallback = cfg.fallback_windows.resolve(im_reported);
+        let im = match im {
+            None if im_reported && lib_im.is_some() && fallback == FallbackWindows::Library => {
+                warn!(
+                    w_im = cfg.fallback_im_window,
+                    "rt-im-train: no ion-mobility calibration; the 1/K0 window is the library's \
+                     predicted 1/K0 plus or minus rt_im_train.fallback_im_window"
+                );
+                Some(ImCal::library_fallback(cfg.fallback_im_window))
+            }
+            im => im,
+        };
+        (im, im_reported)
+    } else {
+        (None, false)
+    };
+
+    let s = emp.summary;
+    info!(
+        n_train = s.n_anchors,
+        w_rt_s = s.w_rt_s,
+        sigma_mad_s = s.sigma_mad_s,
+        p995_s = s.p995_s,
+        "rt-im-train: empirical Pass-1 RT curve"
+    );
+    Ok(RtFit {
+        n_train: s.n_anchors,
+        calibration_available: true,
+        slope: f64::NAN,
+        intercept: f64::NAN,
+        use_loess: false,
+        loess: None,
+        w_rt: Some(s.w_rt_s),
+        status: "empirical_pass1".to_string(),
+        holdout_frac: 0.0,
+        holdout_sizing: None,
+        adaptive: None,
+        local: None,
+        composition: None,
+        residuals: (0.0, s.median_abs_s, s.median_abs_s),
+        im,
+        im_reported,
+        n_rt_outliers_removed: 0,
+        rt_fallback: None,
+        empirical_curve: Some(emp.curve.clone()),
+        empirical_rt_info: Some(s),
+    })
+}
+
 /// The anchors and the fit. `join` joins each anchor to its library row, whose iRT is in
 /// `lib_irt` and, on a run with ion mobility, whose 1/K0 is in `lib_im`;
 /// [`CidJoin::Unused`] reads the iRT from the seed's own `predicted_irt` column and fits no
@@ -1396,6 +1533,8 @@ fn fit_anchors(
         im_reported,
         n_rt_outliers_removed,
         rt_fallback,
+        empirical_curve: None,
+        empirical_rt_info: None,
     };
 
     // Residuals and RT window. Require enough anchors before trusting the
@@ -1847,6 +1986,8 @@ fn write_windows(
 
     let method = if !fit.calibration_available {
         "unavailable"
+    } else if fit.empirical_curve.is_some() {
+        "empirical_pass1"
     } else if fit.rt_fallback.is_some() {
         "library_range"
     } else if fit.use_loess {
@@ -1854,8 +1995,10 @@ fn write_windows(
     } else {
         "linear"
     };
-    let slope_report = fit.calibration_available.then_some(fit.slope);
-    let intercept_report = fit.calibration_available.then_some(fit.intercept);
+    let slope_report =
+        (fit.calibration_available && fit.empirical_curve.is_none()).then_some(fit.slope);
+    let intercept_report =
+        (fit.calibration_available && fit.empirical_curve.is_none()).then_some(fit.intercept);
     let (rt_residual_median_s, rt_residual_abs_median_s, rt_residual_mad_s) = fit.residuals;
     let holdout_sizing = &fit.holdout_sizing;
     let holdout_frac = fit.holdout_frac;
@@ -1921,6 +2064,9 @@ fn write_windows(
             "gradient_fraction": p.cfg.fallback_rt_gradient_fraction,
             "half_width_s": m.half_width,
         });
+    }
+    if let Some(info) = &fit.empirical_rt_info {
+        cal_json["empirical_pass1"] = json!(info);
     }
     let im = fit.im.as_ref();
     if fit.im_reported {
