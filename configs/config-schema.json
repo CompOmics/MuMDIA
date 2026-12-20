@@ -4225,6 +4225,19 @@
       "source_struct": "QuantConfig"
     },
     {
+      "path": "quant.quant_confidence",
+      "name": "quant_confidence",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "The pattern rules (`pattern_fit`, `pattern_profile`): compute a condition-blind per-cell quantification confidence score in `(0, 1]` (`quant_confidence` in `peptide_quant` v5, carried through `peptide_quant_normalised`, `precursors.tsv`, and `precursors_long`). Combines 10 pure-quantification diagnostics (identification q-value, fragment co-elution, leave-one-out empirical-template Huber sandwich RSE, co-elution- weighted square-root spectral cosine, LOO elution-profile cosine, peak prominence, flank contamination, co-elution drop, HWHM deviation, and effective fragment count) into a weighted geometric mean, then applies a Bayesian first-pass/MBR power gate (`c^1.60` for second-pass-only cells without a first-pass identification in that run). Does not modify any quantity, q-value, or protein rollup. Default `true`; `false` disables the column and is omitted from canonical JSON. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `false` (docs/12, \"Quantification confidence\").",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
       "path": "mbr.strategy",
       "name": "strategy",
       "section": "mbr",

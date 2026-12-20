@@ -203,6 +203,7 @@ fn quantify(
         cross_run: fit,
         export_cross_run: fragment.is_some(),
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -528,6 +529,7 @@ fn the_fragment_account_of_a_pattern_rule_names_the_fitted_fragments() {
         cross_run: Some(&fit),
         export_cross_run: false,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -555,4 +557,120 @@ fn the_fragment_account_of_a_pattern_rule_names_the_fitted_fragments() {
     }
     // Candidate 10's f7 was never observed, so the fit cannot use it.
     assert!(!(0..cid.len()).any(|i| cid[i] == 10 && name[i] == "f7" && sel[i]));
+}
+
+/// `quant.quant_confidence` writes `peptide_quant` v5 with values in `(0, 1]`, leaves every
+/// quantity bit-identical to `quant_confidence = false`, applies the Bayesian MBR gate via
+/// `confidence_first_pass_ids` without adding `first_pass_id`, and passes through
+/// `quant_norm`.
+#[test]
+fn quant_confidence_writes_v5_leaves_quantities_identical_and_gates_mbr() {
+    let cfg_on = QuantConfig {
+        fragment_selection: FragmentSelection::PatternFit,
+        window_centre: WindowCentre::Profile,
+        pattern_source: mumdia_core::config::PatternSource::Extracted,
+        quant_confidence: true,
+        ..QuantConfig::default()
+    };
+    let cfg_off = QuantConfig {
+        quant_confidence: false,
+        ..cfg_on.clone()
+    };
+    let (fit_on, peps_on) = cross_run_experiment(&cfg_on);
+    let (_fit_off, peps_off) = cross_run_experiment(&cfg_off);
+
+    // Quantities must be bit-for-bit identical whether quant_confidence is on or off.
+    assert_eq!(quantities(&peps_on), quantities(&peps_off));
+
+    // v5 with `quant_confidence` when on; v2 without it when off.
+    let rep_on: serde_json::Value =
+        mumdia_io::json::read_json(&format!("{}.report.json", peps_on[0])).unwrap();
+    let rep_off: serde_json::Value =
+        mumdia_io::json::read_json(&format!("{}.report.json", peps_off[0])).unwrap();
+    assert_eq!(rep_on["schema_version"], 5);
+    assert_eq!(rep_on["params"]["quant_confidence"], true);
+    assert!(rep_on["stats"]["quant_confidence_median"]
+        .as_f64()
+        .is_some_and(|v| v > 0.0 && v <= 1.0));
+    assert_eq!(rep_off["schema_version"], 2);
+    assert!(rep_off["params"]["quant_confidence"].is_null());
+
+    let t_on = Table::read(&peps_on[0]).unwrap();
+    let t_off = Table::read(&peps_off[0]).unwrap();
+    assert!(t_off.opt_f64(QUANT_CONFIDENCE).is_err());
+    let cids = t_on.u32("candidate_id").unwrap();
+    let q_on = t_on.opt_f64("quantity").unwrap();
+    let c_on = t_on.opt_f64(QUANT_CONFIDENCE).unwrap();
+    for (q, c) in q_on.iter().zip(&c_on) {
+        if q.is_some() {
+            let v = c.expect("quantified row has confidence");
+            assert!(v.is_finite() && v > 0.0 && v <= 1.0, "{v}");
+        } else {
+            assert!(c.is_none());
+        }
+    }
+
+    // `confidence_first_pass_ids` gates non-first-pass candidates by `c^1.60` without
+    // adding `first_pass_id` to `peptide_quant`.
+    let tables0 = run_tables(0);
+    let pep_mbr = path("conf_mbr_pep.parquet");
+    let prot_mbr = path("conf_mbr_prot.parquet");
+    let fp_set: std::collections::BTreeSet<u32> = [cids[0]].into_iter().collect();
+    run(QuantParams {
+        psms_scored: &tables0.0,
+        chromatograms: &[ChromTable::whole(&tables0.1)],
+        out_peptide: Some(&pep_mbr),
+        out_protein: Some(&prot_mbr),
+        out_fragment: None,
+        out_peak_bounds: None,
+        out_quant_fragments: None,
+        cfg: &cfg_on,
+        config_hash: "test",
+        cross_run: Some(&fit_on),
+        export_cross_run: false,
+        first_pass_ids: None,
+        confidence_first_pass_ids: Some(&fp_set),
+        pattern_fragments: None,
+        q1: None,
+    })
+    .unwrap();
+    let t_mbr = Table::read(&pep_mbr).unwrap();
+    assert!(
+        t_mbr.bool(FIRST_PASS_ID).is_err(),
+        "confidence_first_pass_ids must not add first_pass_id"
+    );
+    let c_mbr = t_mbr.opt_f64(QUANT_CONFIDENCE).unwrap();
+    for (i, &cid) in cids.iter().enumerate() {
+        let base = c_on[i].unwrap();
+        let got = c_mbr[i].unwrap();
+        if fp_set.contains(&cid) {
+            assert!(
+                (got - base).abs() < 1e-12,
+                "first-pass kept: {got} vs {base}"
+            );
+        } else {
+            let want = base.powf(quant_pattern::MBR_CONFIDENCE_GAMMA);
+            assert!(
+                (got - want).abs() < 1e-12,
+                "MBR gated: {got} vs {want} (base {base})"
+            );
+        }
+    }
+
+    // `quant_norm` copies `quant_confidence` verbatim to `peptide_quant_normalised` v2.
+    let norm_outs: Vec<String> = (0..3)
+        .map(|r| path(&format!("conf_norm_{r}.parquet")))
+        .collect();
+    let shifts_out = path("conf_shifts.parquet");
+    let nw = crate::stages::quant_norm::run(crate::stages::quant_norm::NormaliseParams {
+        inputs: &peps_on,
+        outputs: &norm_outs,
+        shifts_out: &shifts_out,
+        cfg: &cfg_on,
+        config_hash: "test",
+    })
+    .unwrap();
+    assert_eq!(nw.schemas, vec![("peptide_quant_normalised", 2); 3]);
+    let tn = Table::read(&norm_outs[0]).unwrap();
+    assert_eq!(tn.opt_f64(QUANT_CONFIDENCE).unwrap(), c_on);
 }

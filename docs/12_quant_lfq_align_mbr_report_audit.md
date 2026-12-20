@@ -743,12 +743,14 @@ Huber](#two-sided-huber-quanthuber_two_sided)):
 | `pattern_coelution_weight` | `true` | `false` |
 | `pattern_elution_kernel` | `flat_top` | `off` |
 | `pattern_edge_baseline` | `true` | `false` |
+| `quant_confidence` | `true` | `false` |
 
-`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false, "profile_centre_scaled": false, "pattern_coelution_weight": false, "pattern_elution_kernel": "off", "pattern_edge_baseline": false}`
-restores the quantities and the configuration hash of 0.20.1; setting only the last four keys
+`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false, "profile_centre_scaled": false, "pattern_coelution_weight": false, "pattern_elution_kernel": "off", "pattern_edge_baseline": false, "quant_confidence": false}`
+restores the quantities and the configuration hash of 0.20.1; setting only the last five keys
 off restores PR #468 byte for byte. A configuration that chooses a fragment rule other than a
 pattern rule and does not set `trace_tol_min_snr`, `huber_two_sided`,
-`pattern_coelution_weight`, `pattern_elution_kernel`, or `pattern_edge_baseline` gets them off;
+`pattern_coelution_weight`, `pattern_elution_kernel`, `pattern_edge_baseline`, or
+`quant_confidence` gets them off;
 one that chooses a `window_centre` other than `profile` and does not set
 `profile_centre_scaled` gets it off.
 
@@ -1443,6 +1445,69 @@ sets and lowers both ratio error and replicate CV on all four experiments of an 
 Orbitrap known-ratio set (two acquisition methods), with zero loss of quantified precursors.
 Setting all four keys off reproduces PR #468 byte for byte (`tables_sha` verified). Open:
 seeds, a second diaPASEF set, protein level.
+
+##### Quantification confidence (`quant.quant_confidence`)
+
+Not every quantified precursor observation has the same measurement precision: co-eluting
+interferences, edge-elevated baselines, distorted peak widths, and second-pass-only (MBR)
+recoveries without a first-pass identification carry substantially higher fold-change error
+than clean first-pass peaks. With `quant_confidence = true` (default since 2026-12-19), the
+pattern rules compute a strictly condition-blind per-cell confidence score in `(0, 1]`
+(`quant_confidence` in `peptide_quant` v5, copied into `peptide_quant_normalised` v2 and
+reported in `precursors.tsv` and `precursors_long`). Enabling `quant_confidence` never alters
+any quantity, q-value, or protein rollup (`quantity` is bit-identical to
+`quant_confidence = false`).
+
+For each quantified `(candidate_id, run)` cell, ten pure-quantification diagnostics computed
+solely from the scored table, the pattern window traces, and pass-1 cross-run pools (no extra
+pass-1 export columns, no MS1 or `features.parquet` dependency) are combined by weighted
+geometric mean (`total_weight = 8.5`, each term clamped to `[1e-4, 1]` before `ln`):
+
+| term | weight | definition |
+|---|---|---|
+| `c_id` | 0.7 | `1 / (1 + clamp(run_psm_q, 0, 1) / 0.001)` |
+| `c_coel` | 1.0 | `clamp(q_coel_all, 0.01, 1)` (library-pattern-weighted pass-1 fragment co-elution) |
+| `c_rse` | 1.5 | `1 / (1 + clamp(emp_rse, 0, 5) / scale)` from 5-iter two-sided Huber IRLS on fixed-window fragment areas against the leave-one-out empirical template `T_loo` (`scale = 0.15`; single-run fallback against predicted pattern `P` with `scale = 0.25`) |
+| `c_csq` | 1.5 | `clamp(cos_sqrt(A_norm * FW, T_loo * FW), 0.01, 1)` (co-elution-weighted Hellinger affinity; falls back to predicted intensities when `!has_loo`) |
+| `c_prof` | 0.8 | `clamp(cos(g_norm, gbar_loo), 0.01, 1)` (LOO elution-profile cosine; `1.0` when `!has_gbar_loo`) |
+| `c_prom` | 0.7 | `clamp(1 - min(g_norm[0], g_norm[nt - 1]), 0.05, 1)` (elution peak prominence) |
+| `c_flank` | 0.6 | `1 / (1 + clamp(flank_ratio, 0, 10) / 0.20)`, `flank_ratio = sum(flank_mean) / (sum(a) / dt + phi / dt)` |
+| `c_coel_drop` | 0.5 | `1 / (1 + clamp(coel_xrun - q_coel_all, 0, 1) / 0.15)` (`1.0` without cross-run `pc_bar`) |
+| `c_hwhm` | 0.5 | `1 / (1 + clamp(|log2(hwhm / med_hwhm)|, 0, 5) / 0.50)` (`1.0` without multi-run `med_hwhm`) |
+| `c_neff` | 0.7 | `n_eff / (n_eff + 1.5)` where `n_eff = clamp((sum wp)^2 / sum(wp^2), 0.1, 10)` from the Huber weights |
+
+In multi-run `run-experiment` searches where a second pass ran, a Bayesian first-pass/MBR
+power gate adjusts second-pass-only recoveries (cells whose precursor was not accepted in the
+first pass of that run) without reading condition labels:
+
+```text
+quant_confidence = c_quant          if accepted in first pass of this run (or single-pass search)
+quant_confidence = c_quant ^ 1.60   otherwise (second-pass-only recovery)
+```
+
+Because `c^1.60` is concave near 1 and steep at low `c`, clean MBR recoveries keep high
+confidence (`0.95^1.60 = 0.921`) while noisy MBR recoveries are strongly suppressed
+(`0.40^1.60 = 0.231`). In experiment-wide `precursors.tsv`, `precursor_quant_confidence`
+summarises each precursor across runs via the condition-blind worst-half geometric mean
+(`botH_gmean`: geometric mean of the lowest `max(1, floor(n / 2))` finite per-run confidences),
+alongside per-run `quant_confidence_<run>` columns.
+
+Offline ProteoBench `0.19.1` accuracy/coverage trade-off across the four public HYE modules
+(species-weighted median absolute log2 fold-change error `eps_spw` and quantified ion count on
+`precursor_quant_confidence` filtering at 100%, 90%, 80%, and 70% precursor retention, plus
+per-cell masking at 95% retention):
+
+| ProteoBench module | unfiltered (100%) | `precursor_quant_confidence` @90% | `precursor_quant_confidence` @80% | `precursor_quant_confidence` @70% | per-cell `quant_confidence` @95% |
+|---|---|---|---|---|---|
+| DIA ion AIF | 0.2600 (106,525 ions) | 0.2178 (95,820) | 0.1847 (85,109) | 0.1571 (74,398) | 0.2002 (101,171) |
+| DIA ion Astral 2 Th | 0.2619 (148,749 ions) | 0.2356 (133,774) | 0.2152 (118,817) | 0.1954 (103,859) | 0.2481 (141,266) |
+| DIA ion diaPASEF | 0.2032 (115,130 ions) | 0.1722 (103,523) | 0.1528 (91,913) | 0.1386 (80,358) | 0.1881 (109,340) |
+| DIA ion Astral low-input | 0.2675 (26,343 ions) | 0.2445 (23,666) | 0.2252 (21,001) | 0.2091 (18,331) | 0.2585 (25,001) |
+
+`quant_confidence = false` omits the column, restores `peptide_quant` v2/v3/v4 bytes, and
+omits the key from canonical JSON; a configuration on a non-pattern fragment rule that does not
+set the key gets `false`, and an explicit `true` there is refused. The report records
+`params.quant_confidence` and `stats.quant_confidence_median` when applied.
 
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
 
@@ -2232,6 +2297,11 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
 - `pattern_edge_baseline` (`true`): subtracts a damped two-sided edge baseline adjusted for
   `g_sym[0]` from winsorised pass-2 traces before integration
   ([Two-sided edge-baseline subtraction](#two-sided-edge-baseline-subtraction-quantpattern_edge_baseline)).
+- `quant_confidence` (`true`): writes per-cell `quant_confidence` in `(0, 1]` (`peptide_quant`
+  v5, `peptide_quant_normalised` v2, `precursors.tsv`, `precursors_long`) using 10
+  pure-quantification diagnostics and a Bayesian first-pass/MBR power gate without altering
+  quantities
+  ([Quantification confidence](#quantification-confidence-quantquant_confidence)).
 - `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 
 **`quant-lfq`** takes no config struct; `--method` (maxlfq/directlfq) and `--normalize`

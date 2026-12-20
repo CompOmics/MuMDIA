@@ -410,6 +410,7 @@ fn first_pass_flag_adds_one_column_and_changes_nothing_else() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: ids,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })
@@ -538,6 +539,7 @@ fn quant_run_preserves_unquantifiable_ids_and_applied_window_contract() {
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -612,6 +614,7 @@ fn quant_run_preserves_unquantifiable_ids_and_applied_window_contract() {
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -819,6 +822,7 @@ fn a_malformed_transfer_flag_is_an_error_not_a_run_without_transfers() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })
@@ -983,6 +987,7 @@ fn fixed_window_and_predicted_selection_use_the_library_fragments_at_the_apex() 
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -1023,6 +1028,7 @@ fn adding_predicted_intensity_does_not_move_a_default_quantity() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })
@@ -1134,6 +1140,7 @@ fn the_pattern_source_ranks_by_the_pattern_fragments_table() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: table,
             q1: None,
         })?;
@@ -1246,6 +1253,7 @@ fn cross_run_quant(
         cross_run: fit,
         export_cross_run: export,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -1388,6 +1396,7 @@ fn the_fragment_table_is_v1_without_the_export_flag_and_v5_with_it() {
         cross_run: None,
         export_cross_run: true,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -1555,6 +1564,7 @@ fn quant_with_account(
             cross_run: fit,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })
@@ -1895,6 +1905,7 @@ fn an_empty_chromatogram_table_preserves_every_identification() {
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -1938,6 +1949,7 @@ fn predicted_selection_without_the_column_is_a_clear_error() {
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -2380,6 +2392,7 @@ fn several_scored_rows_of_one_candidate_agree_and_ms1_traces_stay_out() {
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -2513,6 +2526,7 @@ fn the_apex_of_an_accepted_candidate_may_come_from_a_row_the_filter_drops() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })
@@ -3299,6 +3313,7 @@ fn quant_tables(scored: &str, tables: &[ChromTable], tag: &str) -> Result<(u64, 
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -3507,6 +3522,7 @@ fn quant_from_the_band_tables_writes_the_pooled_runs_bytes() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })?;
@@ -3636,6 +3652,7 @@ fn a_v2_chromatogram_table_builds_the_v1_store_and_quantities_at_every_group_siz
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })
@@ -3857,6 +3874,7 @@ fn v2_band_tables_pool_and_quantify_to_the_v1_bytes() {
                 cross_run: None,
                 export_cross_run: false,
                 first_pass_ids: None,
+                confidence_first_pass_ids: None,
                 pattern_fragments: None,
                 q1: None,
             })
@@ -4044,6 +4062,7 @@ fn a_candidate_split_across_row_groups_quantifies_identically() {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })

@@ -708,6 +708,7 @@ fn search_stages_return_the_hashes_of_the_files_they_wrote() {
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })
@@ -769,6 +770,7 @@ fn downstream_bytes(psms: &str, chrom: &str, cfg: &Config, tag: &str) -> Vec<Vec
         cross_run: None,
         export_cross_run: false,
         first_pass_ids: None,
+        confidence_first_pass_ids: None,
         pattern_fragments: None,
         q1: None,
     })

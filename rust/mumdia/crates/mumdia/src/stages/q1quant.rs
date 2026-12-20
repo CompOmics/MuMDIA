@@ -903,6 +903,7 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: cfg.reads_q1_sweep().then_some(Q1QuantInputs {
                 psms_extracted: Some(&fx.psms),
@@ -981,6 +982,7 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })
@@ -1058,6 +1060,7 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: Some(Q1QuantInputs {
                 psms_extracted: None,
@@ -1084,6 +1087,7 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })

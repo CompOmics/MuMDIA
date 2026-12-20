@@ -1376,6 +1376,7 @@ assert basic.column_names == [
     "is_transferred", "transfer_q", "quantity",
     "quantity_normalised", "normalisation_log2_shift", "integration_lo_rt",
     "integration_apex_rt", "integration_hi_rt", "n_fragments_used", "quant_status",
+    "quant_confidence",
 ]
 # `mumdia mbr` was removed in 0.15.0, so a table this engine writes carries no transfer.
 assert not any(basic["is_transferred"].to_pylist())

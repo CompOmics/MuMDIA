@@ -341,6 +341,24 @@ than a number. Both are recorded in every run's `manifest.json`.
   Setting `{"profile_centre_scaled": false, "pattern_coelution_weight": false,
   "pattern_elution_kernel": "off", "pattern_edge_baseline": false}` restores PR #468 byte for
   byte (docs/12, "Two-sided edge-baseline subtraction").
+- **Per-cell quantification confidence with Bayesian MBR gating (`quant.quant_confidence`,
+  default `true`).** Computes a strictly condition-blind per-cell quantification confidence
+  score in `(0, 1]` (`quant_confidence` in `peptide_quant` v5, carried through
+  `peptide_quant_normalised` v2, `precursors_long`, and experiment-wide `precursors.tsv` with
+  per-run `quant_confidence_<run>` and condition-blind worst-half geometric mean
+  `precursor_quant_confidence`). Combines 10 pure-quantification diagnostics (identification
+  q-value, fragment co-elution, leave-one-out empirical-template two-sided Huber sandwich RSE,
+  co-elution-weighted square-root spectral cosine, LOO elution-profile cosine, peak prominence,
+  flank contamination, co-elution drop, HWHM deviation, and effective fragment count) into a
+  weighted geometric mean, then applies a Bayesian first-pass/MBR power gate (`c^1.60` for
+  second-pass-only cells without a first-pass identification in that run). Requires zero extra
+  pass-1 export columns, zero MS1/`features.parquet` dependency, and leaves all quantities,
+  q-values, and protein rollups bit-for-bit identical. Offline ProteoBench `0.19.1` trade-off
+  on `precursor_quant_confidence` at 80% precursor retention (species-weighted median absolute
+  log2 ratio error): AIF 0.2600 -> 0.1847 (85,109 ions), Astral 2 Th 0.2619 -> 0.2152 (118,817
+  ions), diaPASEF 0.2032 -> 0.1528 (91,913 ions), Astral low-input 0.2675 -> 0.2252 (21,001
+  ions). Setting `quant.quant_confidence = false` omits the column and restores v2/v3/v4 bytes
+  (docs/12, "Quantification confidence").
 
 ### Changed
 

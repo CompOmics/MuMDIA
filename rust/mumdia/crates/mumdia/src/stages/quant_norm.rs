@@ -73,11 +73,12 @@ struct QuantTable {
     status: Vec<String>,
     n_fragments: Vec<i32>,
     apex_rt: Vec<Option<f64>>,
-    /// The table's other key columns, each when it has it: copied to the normalised table
-    /// (`peptide_quant_normalised` v2).
+    /// The table's other key/metadata columns, each when it has it: copied to the normalised
+    /// table (`peptide_quant_normalised` v2).
     base: Option<Vec<u32>>,
     first_pass: Option<Vec<bool>>,
     q1_quant: Option<Vec<String>>,
+    quant_confidence: Option<Vec<Option<f64>>>,
 }
 
 fn read_quant(path: &str) -> Result<QuantTable> {
@@ -110,11 +111,18 @@ fn read_quant(path: &str) -> Result<QuantTable> {
     } else {
         None
     };
+    let conf_col = crate::stages::quant::QUANT_CONFIDENCE;
+    let quant_confidence = if t.has_column(conf_col) {
+        Some(t.opt_f64(conf_col)?)
+    } else {
+        None
+    };
     Ok(QuantTable {
         cid,
         base,
         first_pass,
         q1_quant,
+        quant_confidence,
         pform: t.str("peptidoform")?,
         charge: t.i32("charge")?,
         protein_group: t.str("protein_group")?,
@@ -286,6 +294,12 @@ fn write_outputs(
         }
         if let Some(v) = &t.q1_quant {
             cols.push(Col::Str("q1_quant".into(), v.clone()));
+        }
+        if let Some(v) = &t.quant_confidence {
+            cols.push(Col::OptF64(
+                crate::stages::quant::QUANT_CONFIDENCE.into(),
+                v.clone(),
+            ));
         }
         let schema = artifact::peptide_quant_normalised(cols.len() > v1_columns);
         let w = write_table_hashed(out, cols)?;

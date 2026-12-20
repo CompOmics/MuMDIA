@@ -553,6 +553,7 @@ mod tests {
                 cross_run: None,
                 export_cross_run: false,
                 first_pass_ids: None,
+                confidence_first_pass_ids: None,
                 pattern_fragments: None,
                 q1: cfg.widens_trace_tol().then_some(Q1QuantInputs {
                     psms_extracted: None,

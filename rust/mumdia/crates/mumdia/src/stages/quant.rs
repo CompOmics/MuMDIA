@@ -92,6 +92,10 @@ pub struct QuantParams<'a> {
     /// `peptide_quant` and writes it as v3 ([`artifact::peptide_quant`]); `None` writes v2,
     /// byte for byte.
     pub first_pass_ids: Option<&'a BTreeSet<u32>>,
+    /// First-pass candidate ids for this run passed solely for `quant.quant_confidence`'s
+    /// Bayesian MBR power gate (`c^1.60` on second-pass-only cells), without adding the
+    /// `first_pass_id` column to `peptide_quant`. Ignored when `first_pass_ids` is `Some`.
+    pub confidence_first_pass_ids: Option<&'a BTreeSet<u32>>,
     /// `quant.pattern_source` = `predicted` or `blend`: a library fragments table whose
     /// `predicted_intensity` replaces, or is blended with, each chromatogram row's
     /// (`apply_pattern_source`). `run-experiment` passes the second pass's
@@ -107,6 +111,9 @@ pub struct QuantParams<'a> {
 /// The `peptide_quant` v3 column that says whether the row's precursor had a first-pass
 /// identification in its run (`mbr.first_pass_flag`).
 pub const FIRST_PASS_ID: &str = "first_pass_id";
+/// The `peptide_quant` v5 nullable Float64 column carrying the per-cell quantification
+/// confidence score in `(0, 1]` (`quant.quant_confidence`).
+pub const QUANT_CONFIDENCE: &str = "quant_confidence";
 
 /// The candidate ids of a second-pass run whose precursor the first pass identified in the
 /// same run: every id `c` of the empirical library whose entry `entry_of[c]` is in
@@ -1160,6 +1167,8 @@ struct Applied {
     /// Per fragment with flank samples, (exactly-zero, finite) flank samples
     /// ([`flank_zero_counts`]); empty unless the share is recorded.
     zero_counts: Vec<(u16, u16)>,
+    /// Candidate-level 9-term weighted log-sum for `quant.quant_confidence`.
+    conf_log_sum: Option<f64>,
 }
 
 /// True when `rt` is non-decreasing, non-negative and NaN-free, the property
@@ -2725,6 +2734,19 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
     } else {
         Vec::new()
     };
+    // `quant.quant_confidence`: per-row identification q-value (`run_psm_q`, or `q_value` on
+    // single-run scored tables without `run_psm_q`).
+    let acc_run_q: Vec<f64> = if p.cfg.quant_confidence {
+        if ps.has_column("run_psm_q") {
+            ps.f64_rows("run_psm_q", &accepted)?
+        } else if ps.has_column("q_value") {
+            ps.f64_rows("q_value", &accepted)?
+        } else {
+            vec![1.0; accepted.len()]
+        }
+    } else {
+        Vec::new()
+    };
     drop(accepted);
 
     // Chromatograms, grouped by candidate, for the candidates quant actually uses.
@@ -3049,6 +3071,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
     let profile_centre = p.cfg.window_centre == WindowCentre::Profile && want_fixed;
     let pattern_rule = p.cfg.fragment_selection.uses_pattern_fit() && want_fixed;
     let pattern_export = export && pattern_rule;
+    let want_conf = p.cfg.quant_confidence && pattern_rule && pattern_fit.is_some() && !export;
     let p_len = if pattern_export { index.rows.len() } else { 0 };
     let mut parea_by_slot: Vec<f64> = vec![0.0; p_len];
     let mut pobs_by_slot: Vec<bool> = vec![false; p_len];
@@ -3169,6 +3192,11 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             // candidate's summed trace around the apex, for its peak HWHM.
             let mut windows: Vec<Option<Vec<f32>>> = Vec::new();
             let mut summed = [0.0f64; 2 * CROSS_RUN_HALFWIDTH_MAX + 1];
+            let mut conf_flank: Vec<f64> = if want_conf {
+                vec![f64::NAN; rows.len()]
+            } else {
+                Vec::new()
+            };
             let mut bg_fallback = 0u32;
             let mut zero_counts: Vec<(u16, u16)> = Vec::new();
             // The window samples of the fragment in hand, one buffer for the candidate.
@@ -3314,6 +3342,21 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                                         }
                                     }
                                 }
+                            } else if want_conf {
+                                let fm = flank_mean(it, lo, hi, p.cfg.baseline_flank_scans);
+                                conf_flank[slot] = fm;
+                                let k = *near.get_or_insert_with(|| {
+                                    nearest_index(rt, integration_apex, store.rt_sorted)
+                                });
+                                let b = if fm.is_finite() { fm } else { 0.0 };
+                                for (d, acc) in summed.iter_mut().enumerate() {
+                                    if let Some(idx) = (k + d).checked_sub(CROSS_RUN_HALFWIDTH_MAX)
+                                    {
+                                        if let Some(&x) = it.get(idx) {
+                                            *acc += (x as f64 - b).max(0.0);
+                                        }
+                                    }
+                                }
                             }
                             let pooled = pooled_bg
                                 .and_then(|m| m.get(&c))
@@ -3363,8 +3406,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                     trapezoid(rt, it)
                 };
             }
-            let hwhm = if export && fixed {
-                cout.copy_from_slice(&window_correlations(&windows));
+            let hwhm = if fixed && (export || want_conf) {
+                if export {
+                    cout.copy_from_slice(&window_correlations(&windows));
+                }
                 peak_hwhm(&summed)
             } else {
                 f64::NAN
@@ -3377,6 +3422,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             // The pattern rules: the window samples of every slot around the candidate's
             // centre, for the export's areas and spacings and for the fitted quantity.
             let mut pattern: Option<PatternQuantity> = None;
+            let mut conf_log_sum: Option<f64> = None;
             let mut window_rt: Vec<f32> = Vec::new();
             let mut elution_profile: Vec<f32> = Vec::new();
             let mut elution_g_area: f64 = 0.0;
@@ -3463,11 +3509,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                     } else {
                         Vec::new()
                     };
-                    let ek = if p.cfg.needs_elution_profile() || !frag_w.is_empty() {
+                    let use_prof = p.cfg.uses_elution_kernel() || p.cfg.pattern_edge_baseline;
+                    let ek = if use_prof || !frag_w.is_empty() {
                         Some(ElutionKernel {
-                            gbar: p
-                                .cfg
-                                .needs_elution_profile()
+                            gbar: use_prof
                                 .then(|| fit.gbar.get(&c).map(|v| v.as_slice()))
                                 .flatten(),
                             frag_weight: &frag_w,
@@ -3497,6 +3542,23 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         p.cfg.huber_two_sided,
                         ek.as_ref(),
                     ));
+                    if want_conf && pattern.is_some_and(|q| q.0.is_some()) {
+                        let names: Vec<&str> = rows.iter().map(|&i| store.name(i)).collect();
+                        conf_log_sum = quant_pattern::candidate_quant_confidence_log_sum(
+                            &quant_pattern::QuantConfidenceInput {
+                                cid: c,
+                                x: &x,
+                                rt: &rtw,
+                                pred: &index.slot_pred[index.slots(ci)],
+                                names: &names,
+                                eligible: &eligible,
+                                masked: cmask.as_deref().unwrap_or(&[]),
+                                flank_mean: &conf_flank,
+                                hwhm,
+                                fit,
+                            },
+                        );
+                    }
                 }
             }
             Applied {
@@ -3512,6 +3574,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                 elution_run_weight,
                 elution_corr,
                 zero_counts,
+                conf_log_sum,
             }
         })
         .collect();
@@ -3615,6 +3678,13 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
     let mut detail_rules: Vec<(usize, DetailRule, usize)> = Vec::new();
     // `quant.q1_fragments`: how each row was quantified (`q1_quant`, peptide_quant v4).
     let mut q_q1: Vec<String> = Vec::new();
+    // `quant.quant_confidence`: per-cell confidence in `(0, 1]` (`peptide_quant` v5).
+    let fp_gate = p.first_pass_ids.or(p.confidence_first_pass_ids);
+    let mut q_conf: Vec<Option<f64>> = if want_conf {
+        Vec::with_capacity(acc_cid.len())
+    } else {
+        Vec::new()
+    };
     // One pass over the accepted rows, in table order, which is the order the filter over
     // every row visited them in.
     for (k, &c) in acc_cid.iter().enumerate() {
@@ -3694,6 +3764,17 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         q_apex.push(integration_apex);
         q_lo.push(integration_lo);
         q_hi.push(integration_hi);
+        if want_conf {
+            let conf = match (quantity, ci.and_then(|ci| applied[ci].conf_log_sum)) {
+                (Some(_), Some(ls)) => Some(quant_pattern::finalize_quant_confidence(
+                    ls,
+                    acc_run_q[k],
+                    fp_gate.map(|ids| ids.contains(&c)),
+                )),
+                _ => None,
+            };
+            q_conf.push(conf);
+        }
         add_protein_base_quantity(&mut per_group, pg.get(k), base[k], quantity);
     }
 
@@ -3729,6 +3810,18 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
     });
     if q1a.is_some() {
         pep_cols.push(Col::Str("q1_quant".into(), q_q1));
+    }
+    let quant_confidence_median: Option<f64> = if want_conf {
+        let mut vals: Vec<f64> = q_conf
+            .iter()
+            .filter_map(|&v| v.filter(|x| x.is_finite()))
+            .collect();
+        (!vals.is_empty()).then(|| quant_pattern::median(&mut vals))
+    } else {
+        None
+    };
+    if want_conf {
+        pep_cols.push(Col::OptF64(QUANT_CONFIDENCE.into(), q_conf));
     }
     if let Some(path) = p.out_peptide {
         write_table(path, pep_cols)?;
@@ -3777,7 +3870,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         let (mut f_corr, mut f_flank, mut f_hwhm) = (Vec::new(), Vec::new(), Vec::new());
         // The pattern export's columns, filled only under it.
         let (mut f_parea, mut f_pobs, mut f_prt) = (Vec::new(), Vec::new(), Vec::new());
-        let export_coel = pattern_export && p.cfg.pattern_coelution_weight;
+        let export_coel = pattern_export && p.cfg.needs_coelution_export();
         let export_prof = pattern_export && p.cfg.needs_elution_profile();
         let (mut f_eprof, mut f_ega) = (Vec::new(), Vec::new());
         let (mut f_erw, mut f_ecorr) = (Vec::new(), Vec::new());
@@ -4155,6 +4248,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         if p.cfg.pattern_edge_baseline && pattern_fit.is_some() {
             params.insert("pattern_edge_baseline".to_string(), json!(true));
         }
+        // `quant.quant_confidence`, only when enabled and a pattern rule quantified with it.
+        if want_conf {
+            params.insert("quant_confidence".to_string(), json!(true));
+        }
         // `quant.q1_cycle_halfwidth`, only then, so every other report keeps its bytes.
         if let Some(w) = &cycle_win {
             params.insert("q1_cycle_window".to_string(), w.stats.clone());
@@ -4211,10 +4308,13 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
     if let Some(n) = n_first_pass_rows {
         pep_stats.insert("first_pass_id_rows".to_string(), json!(n));
     }
+    if let Some(m) = quant_confidence_median {
+        pep_stats.insert("quant_confidence_median".to_string(), json!(m));
+    }
     for (path, schema, rows, table_stats) in [
         (
             p.out_peptide,
-            artifact::peptide_quant_q1(p.first_pass_ids.is_some(), q1a.is_some()),
+            artifact::peptide_quant_v(p.first_pass_ids.is_some(), q1a.is_some(), want_conf),
             n_pep,
             &pep_stats,
         ),
@@ -4712,11 +4812,12 @@ pub fn fit_cross_run(fragment_tables: &[String], cfg: &QuantConfig) -> Result<Cr
         bg
     });
     let pattern = if cfg.fragment_selection.uses_pattern_fit() {
-        let fit = quant_pattern::fit_pattern_with_elution(
+        let fit = quant_pattern::fit_pattern_with_options(
             fragment_tables,
             cfg.snr_rule(),
             cfg.pattern_coelution_weight,
-            cfg.needs_elution_profile(),
+            cfg.uses_elution_kernel() || cfg.pattern_edge_baseline,
+            cfg.quant_confidence,
         )?;
         match &fit {
             Some(f) => info!(
