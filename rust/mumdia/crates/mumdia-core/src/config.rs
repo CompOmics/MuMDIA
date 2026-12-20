@@ -4755,7 +4755,9 @@ pub struct MbrConfig {
     /// Under `strategy = second_pass`: how to update library `predicted_intensity` in the
     /// empirical library from first-pass apex chromatograms (`off`, `shrink`, `replace`).
     /// Paired decoys receive the target's empirical intensity distribution sorted by decoy rank
-    /// so target and decoy stay matched. Default `shrink`.
+    /// so target and decoy stay matched. Default `off`: raw uncleaned first-pass apex traces
+    /// memorise persistent DIA background peaks and inflate absent-condition / blank-run
+    /// false identifications by ~4x even under rank-matched decoy transfer.
     pub second_pass_empirical_spectra: EmpiricalSpectra,
     /// Empirical Bayes prior pseudo-count `c` for `second_pass_empirical_spectra = shrink`:
     /// `(n_obs * emp + c * pred) / (n_obs + c)`. Default `1.0`; omitted from canonical config.
@@ -4768,10 +4770,10 @@ pub struct MbrConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EmpiricalSpectra {
-    /// Keep the original library `predicted_intensity` unchanged.
-    Off,
-    /// Shrink cross-run median observed spectrum toward predicted: `(n * emp + c * pred) / (n + c)` (default).
+    /// Keep the original library `predicted_intensity` unchanged (default).
     #[default]
+    Off,
+    /// Shrink cross-run median observed spectrum toward predicted: `(n * emp + c * pred) / (n + c)`.
     Shrink,
     /// Replace `predicted_intensity` directly with the cross-run median observed spectrum.
     Replace,
@@ -4799,7 +4801,7 @@ impl Default for MbrConfig {
             second_pass_gate_min_score: Some(0.0),
             second_pass_presence_min_fragments: None,
             second_pass_reuse_mass_cal: true,
-            second_pass_empirical_spectra: EmpiricalSpectra::Shrink,
+            second_pass_empirical_spectra: EmpiricalSpectra::Off,
             second_pass_empirical_spectra_prior: 1.0,
         }
     }
@@ -5020,13 +5022,12 @@ pub struct RescoreConfig {
     pub context_local_crowding: bool,
     /// Phase 5 contextual feature family F4: multi-run leave-one-run-out symmetric cross-run
     /// calibrated RT, intensity, and spectral consistency features (`n_runs >= 2`), computed on
-    /// the full unfiltered competed pool before prefiltering. Default `true`.
+    /// the full unfiltered competed pool before prefiltering. Default `false`.
     ///
-    /// Note (follow-up refinement): on heterogeneous multi-condition or clinical cohorts (such
-    /// as patient plasma), the run-count presence features (`xr_n_other_runs`, `xr_frac_runs`)
-    /// can penalise genuine single-sample precursors at the experiment level while boosting
-    /// per-run completeness. This family can and should be refined later (for example, dropping
-    /// the presence-count penalty or restricting F4 to the MBR second pass).
+    /// Opt-in only: cross-run presence features (`xr_n_other_runs`, `xr_frac_runs`) allow a
+    /// target identified in other runs of a multi-condition or calibration-curve cohort to be
+    /// accepted in absent/blank runs (~7-10x blank-run false-hit inflation) and can penalise
+    /// genuine single-sample precursors on heterogeneous cohorts.
     pub context_cross_run: bool,
 }
 
@@ -5117,7 +5118,7 @@ impl Default for RescoreConfig {
             context_cross_charge: true,
             context_cross_mod: true,
             context_local_crowding: true,
-            context_cross_run: true,
+            context_cross_run: false,
         }
     }
 }
