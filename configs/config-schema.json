@@ -4429,6 +4429,58 @@
       "source_struct": "MbrConfig"
     },
     {
+      "path": "mbr.second_pass_empirical_rt",
+      "name": "second_pass_empirical_rt",
+      "section": "mbr",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "Under `strategy = second_pass`: fit each run's second-pass `consensus_irt -> run_rt` mapping directly from first-pass confident target anchors (`run_psm_q <= q_anchor`, preferring precursors observed in >= 2 runs when at least 200 are available) using an 80-bin monotone binned-median curve, with hard extraction half-width `max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))` and without re-fitting seed LOESS, composition correction, or widen-only local windows. Runs with fewer than 200 first-pass anchors fall back to `rt-im-train`. On 4D ion-mobility runs, 1/K0 calibration runs unchanged. Default `true`.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_rt_window_min_s",
+      "name": "second_pass_rt_window_min_s",
+      "section": "mbr",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": 6.0,
+      "default_text": "6.0",
+      "help": "Minimum hard RT extraction half-width (seconds) under `second_pass_empirical_rt = true` (`w_rt = max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))`), preserving chromatographic peak flanks on tight/short gradients while eliminating ±120 s local-window blow-ups. Default `6.0`; omitted from canonical config at its default.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_apex_rt_prior_sigma",
+      "name": "second_pass_apex_rt_prior_sigma",
+      "section": "mbr",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": 2.0,
+      "default_text": "2.0",
+      "help": "Gaussian apex RT prior multiplier on `sigma_mad = 1.4826 * MAD` of each run's first-pass empirical RT residuals under `second_pass_empirical_rt = true` (`extract.apex_rt_prior_s = max(0.5, mult * sigma_mad)`). Set `0.0` to disable the empirical second-pass apex prior and keep `extract.apex_rt_prior_s`. Default `2.0`; omitted from canonical config at its default.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_apex_count_tol",
+      "name": "second_pass_apex_count_tol",
+      "section": "mbr",
+      "rust_type": "Option<usize>",
+      "kind": "integer",
+      "optional": true,
+      "default": 3,
+      "default_text": "3",
+      "help": "Under `second_pass_empirical_rt = true` with a positive empirical apex RT prior: `extract.apex_count_tol` used during second-pass extraction so a weak peak near the empirical RT can outvote a distant chimera inside the tail-preserving hard window. Set `null` to keep `extract.apex_count_tol`. Default `3`; omitted from canonical config at its default.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
       "path": "experiment.parallel_runs",
       "name": "parallel_runs",
       "section": "experiment",

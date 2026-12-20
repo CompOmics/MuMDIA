@@ -57,6 +57,50 @@ const BATCH_ROWS: usize = 1 << 16;
 /// not being permutations of one another.
 const PAIR_MZ_TOL: f64 = 1e-3;
 
+/// Options governing empirical first-pass-anchored RT calibration for the second pass.
+#[derive(Clone, Copy, Debug)]
+pub struct EmpiricalRtOptions {
+    pub enabled: bool,
+    pub rt_window_min_s: f64,
+    pub apex_rt_prior_sigma: f64,
+    pub apex_count_tol: Option<usize>,
+}
+
+impl Default for EmpiricalRtOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rt_window_min_s: 6.0,
+            apex_rt_prior_sigma: 2.0,
+            apex_count_tol: Some(3),
+        }
+    }
+}
+
+/// Fitted empirical Pass-2 RT calibration for one run (`consensus_irt -> run_rt`), built
+/// directly from that run's confident first-pass targets (`run_psm_q <= q_anchor`).
+#[derive(Clone, Debug)]
+pub struct EmpiricalRunRt {
+    pub(crate) curve: Curve,
+    pub summary: EmpiricalRunRtSummary,
+}
+
+/// Serializable diagnostics of one run's empirical Pass-2 RT calibration (recorded in
+/// `empirical_library.json` and `cal.json`).
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct EmpiricalRunRtSummary {
+    pub n_anchors: usize,
+    pub cross_run_anchors: bool,
+    pub median_abs_s: f64,
+    pub sigma_mad_s: f64,
+    pub p95_s: f64,
+    pub p99_s: f64,
+    pub p995_s: f64,
+    pub w_rt_s: f64,
+    pub apex_rt_prior_s: f64,
+    pub apex_count_tol: Option<usize>,
+}
+
 pub struct BuildParams<'a> {
     /// The first pass's pooled scored table (`candidate_id`, `source`, `label`, `run_psm_q`,
     /// `precursor_q`, `apex_rt`, and `selected_peak_rank` when it has one).
@@ -81,6 +125,9 @@ pub struct BuildParams<'a> {
     /// `quant.pattern_source` is not `extracted`: where the fragment intensities are updated,
     /// also write the library's own as `lib_fragments_predicted.parquet`.
     pub predicted_fragments: bool,
+    /// `mbr.second_pass_empirical_rt*`: per-run Pass-1-anchored empirical RT curves and apex
+    /// RT prior settings.
+    pub empirical_rt: EmpiricalRtOptions,
 }
 
 /// What [`build_library`] wrote, also recorded as `empirical_library.json` in its directory.
@@ -120,6 +167,9 @@ pub struct EmpiricalLibrary {
     /// second-pass rescore on an experiment with ion mobility.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Diagnostics>,
+    /// Per-run empirical Pass-2 RT calibration summary (`consensus_irt -> run_rt`), by source.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub run_rt_summary: BTreeMap<u32, EmpiricalRunRtSummary>,
     /// The directory the library was written to.
     #[serde(skip)]
     pub dir: String,
@@ -135,6 +185,11 @@ pub struct EmpiricalLibrary {
     /// (`run_psm_q <= q`), entries or not.
     #[serde(skip)]
     pub first_pass_accepted: BTreeSet<(u32, u32)>,
+    /// Fitted per-run empirical Pass-2 RT calibrations (`consensus_irt -> run_rt`), by source.
+    /// Absent for runs with fewer than `MIN_SHARED` anchors or when `second_pass_empirical_rt`
+    /// is disabled; those runs fall back to `rt-im-train`.
+    #[serde(skip)]
+    pub run_rt: BTreeMap<u32, EmpiricalRunRt>,
 }
 
 /// How the consensus 1/K0 was formed (`empirical_library.json`, `im`).
@@ -214,6 +269,109 @@ fn median_sorted(v: &[f64]) -> f64 {
     } else {
         0.5 * (v[n / 2 - 1] + v[n / 2])
     }
+}
+
+fn quantile_sorted(v: &[f64], q: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let pos = q.clamp(0.0, 1.0) * (v.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(v.len() - 1);
+    let frac = pos - lo as f64;
+    v[lo] + frac * (v[hi] - v[lo])
+}
+
+/// Fit one inverse monotone binned-median curve (`consensus_irt -> run_rt`) and residual-based
+/// Pass-2 extraction tolerances per run from the first pass's confident target observations.
+///
+/// Prefers anchors observed in >= 2 runs (true cross-run RT scatter) whenever a run has at
+/// least `MIN_SHARED` of them; otherwise falls back to all first-pass anchors of that run if
+/// at least `MIN_SHARED` exist. Runs with fewer than `MIN_SHARED` anchors are omitted so the
+/// caller falls back to `rt-im-train`.
+fn fit_empirical_run_rts(
+    obs: &[(u32, u32, f64)],
+    irt: &BTreeMap<u32, f32>,
+    cons_rt: &BTreeMap<u32, (f32, u32)>,
+    opts: EmpiricalRtOptions,
+) -> BTreeMap<u32, EmpiricalRunRt> {
+    if !opts.enabled || obs.is_empty() || irt.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut by_run_cross: BTreeMap<u32, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut by_run_all: BTreeMap<u32, Vec<(f64, f64)>> = BTreeMap::new();
+    for &(s, c, y) in obs {
+        if !y.is_finite() {
+            continue;
+        }
+        let Some(&x32) = irt.get(&c) else {
+            continue;
+        };
+        let x = f64::from(x32);
+        if !x.is_finite() {
+            continue;
+        }
+        by_run_all.entry(s).or_default().push((x, y));
+        if cons_rt.get(&c).is_some_and(|&(_, n)| n >= 2) {
+            by_run_cross.entry(s).or_default().push((x, y));
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (s, all_pairs) in by_run_all {
+        let cross_pairs = by_run_cross.remove(&s).unwrap_or_default();
+        let (pairs, cross_run_anchors) = if cross_pairs.len() >= MIN_SHARED {
+            (cross_pairs, true)
+        } else if all_pairs.len() >= MIN_SHARED {
+            (all_pairs, false)
+        } else {
+            continue;
+        };
+        let curve = Curve::fit(pairs.clone(), ALIGN_BINS);
+        let mut res: Vec<f64> = pairs
+            .iter()
+            .map(|&(x, y)| (y - curve.map(x)).abs())
+            .filter(|r| r.is_finite())
+            .collect();
+        if res.is_empty() {
+            continue;
+        }
+        res.sort_by(f64::total_cmp);
+        let median_abs_s = median_sorted(&res);
+        let sigma_mad_s = 1.4826 * median_abs_s;
+        let p95_s = quantile_sorted(&res, 0.95);
+        let p99_s = quantile_sorted(&res, 0.99);
+        let p995_s = quantile_sorted(&res, 0.995);
+        // Cap p99.5 at 3.5 * p95 so a 1-2% absent-species Pass-1 false-anchor tail cannot
+        // blow up the hard window while clean heavy-tailed runs keep their full p99.5.
+        let w_rt_s = p995_s.min(3.5 * p95_s).max(opts.rt_window_min_s);
+        let apex_rt_prior_s = if opts.apex_rt_prior_sigma > 0.0 {
+            (opts.apex_rt_prior_sigma * sigma_mad_s).max(0.5)
+        } else {
+            0.0
+        };
+        let apex_count_tol = (apex_rt_prior_s > 0.0)
+            .then_some(opts.apex_count_tol)
+            .flatten();
+        out.insert(
+            s,
+            EmpiricalRunRt {
+                curve,
+                summary: EmpiricalRunRtSummary {
+                    n_anchors: pairs.len(),
+                    cross_run_anchors,
+                    median_abs_s,
+                    sigma_mad_s,
+                    p95_s,
+                    p99_s,
+                    p995_s,
+                    w_rt_s,
+                    apex_rt_prior_s,
+                    apex_count_tol,
+                },
+            },
+        );
+    }
+    out
 }
 
 impl Curve {
@@ -1329,6 +1487,9 @@ pub fn build_library(p: &BuildParams) -> Result<EmpiricalLibrary> {
     } else {
         median_sorted(&n_obs)
     };
+    let run_rt = fit_empirical_run_rts(&obs, &irt, &cons.rt, p.empirical_rt);
+    let run_rt_summary: BTreeMap<u32, EmpiricalRunRtSummary> =
+        run_rt.iter().map(|(&s, r)| (s, r.summary)).collect();
     obs.clear();
 
     // The consensus 1/K0, from the same confident apexes, on the same reference run.
@@ -1406,10 +1567,12 @@ pub fn build_library(p: &BuildParams) -> Result<EmpiricalLibrary> {
         q: p.q,
         im: im_summary,
         diagnostics: None,
+        run_rt_summary,
         dir: p.out_dir.to_string(),
         entry_ids: scan.entries.clone(),
         entry_of: Vec::new(),
         first_pass_accepted,
+        run_rt,
     };
     if irt.is_empty() {
         warn!(
@@ -1792,6 +1955,7 @@ mod tests {
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
             predicted_fragments: false,
+            empirical_rt: EmpiricalRtOptions::default(),
         })
         .unwrap();
         assert_eq!(lib.entries, 2);
@@ -2066,6 +2230,7 @@ mod tests {
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
             predicted_fragments: false,
+            empirical_rt: EmpiricalRtOptions::default(),
         })
         .unwrap();
         assert_eq!((lib.entries, lib.targets), (0, 0));
@@ -2231,6 +2396,7 @@ mod tests {
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
             predicted_fragments: false,
+            empirical_rt: EmpiricalRtOptions::default(),
         })
         .unwrap();
         assert_eq!(
@@ -2302,6 +2468,7 @@ mod tests {
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
             predicted_fragments: false,
+            empirical_rt: EmpiricalRtOptions::default(),
         })
         .unwrap();
         assert_eq!(
@@ -2340,6 +2507,7 @@ mod tests {
                 empirical_spectra: EmpiricalSpectra::Off,
                 empirical_spectra_prior: 1.0,
                 predicted_fragments: false,
+                empirical_rt: EmpiricalRtOptions::default(),
             })
             .unwrap();
             let bytes = |p: &str| std::fs::read(p).unwrap();
@@ -2384,6 +2552,7 @@ mod tests {
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
             predicted_fragments: false,
+            empirical_rt: EmpiricalRtOptions::default(),
         })
         .unwrap();
         // First pass: run 0 and run 1 accepted targets 2..500 (entry 0 in neither).
@@ -2562,6 +2731,7 @@ mod tests {
             empirical_spectra: EmpiricalSpectra::Off,
             empirical_spectra_prior: 1.0,
             predicted_fragments: true,
+            empirical_rt: EmpiricalRtOptions::default(),
         })
         .unwrap();
         assert_eq!(
@@ -2587,6 +2757,7 @@ mod tests {
             empirical_spectra: EmpiricalSpectra::Replace,
             empirical_spectra_prior: 1.0,
             predicted_fragments: false,
+            empirical_rt: EmpiricalRtOptions::default(),
         })
         .unwrap();
         let rep_int = TableFile::open(&lib_rep.fragments)
@@ -2628,6 +2799,7 @@ mod tests {
             empirical_spectra: EmpiricalSpectra::Shrink,
             empirical_spectra_prior: 2.0,
             predicted_fragments: true,
+            empirical_rt: EmpiricalRtOptions::default(),
         })
         .unwrap();
         // Asked for with an empirical update: the same rows with the library's intensities.
@@ -2662,5 +2834,92 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn empirical_run_rt_fits_above_threshold_and_falls_back_below() {
+        let mut obs = Vec::new();
+        // Run 0: 300 shared anchors (reference); Run 1: shifted by +12s + 0.02*rt + small jitter;
+        // Run 2: only 50 anchors (< MIN_SHARED) -> must fall back (absent from map).
+        for cid in 0..300u32 {
+            let rt0 = 100.0 + f64::from(cid) * 2.0;
+            let jitter = match cid % 5 {
+                0 => -1.0,
+                1 => -0.4,
+                2 => 0.0,
+                3 => 0.4,
+                _ => 1.0,
+            };
+            let rt1 = 12.0 + 1.02 * rt0 + jitter;
+            obs.push((0u32, cid, rt0));
+            obs.push((1u32, cid, rt1));
+            if cid < 50 {
+                obs.push((2u32, cid, rt0 + 5.0));
+            }
+        }
+        let cons = consensus(&obs);
+        let irt: BTreeMap<u32, f32> = cons.rt.iter().map(|(&c, &(v, _))| (c, v)).collect();
+        let fits = fit_empirical_run_rts(&obs, &irt, &cons.rt, EmpiricalRtOptions::default());
+        assert!(fits.contains_key(&0));
+        assert!(fits.contains_key(&1));
+        assert!(
+            !fits.contains_key(&2),
+            "run with < MIN_SHARED anchors must fall back to rt-im-train"
+        );
+        let r1 = &fits[&1];
+        assert!(r1.summary.cross_run_anchors);
+        assert_eq!(r1.summary.n_anchors, 300);
+        // Predicted run-1 RT near mid-gradient should match 12 + 1.02 * rt0 within ~1 s.
+        let pred_mid = r1.curve.map(f64::from(irt[&150]));
+        let want_mid = 12.0 + 1.02 * (100.0 + 300.0);
+        assert!(
+            (pred_mid - want_mid).abs() < 1.5,
+            "pred={pred_mid} want={want_mid}"
+        );
+        // Tight residuals -> w_rt floored at 6.0 s, apex prior positive, tol = 3.
+        assert_eq!(r1.summary.w_rt_s, 6.0);
+        assert!(r1.summary.apex_rt_prior_s >= 0.5 && r1.summary.apex_rt_prior_s < 4.0);
+        assert_eq!(r1.summary.apex_count_tol, Some(3));
+
+        // Disabled returns empty map.
+        let off = fit_empirical_run_rts(
+            &obs,
+            &irt,
+            &cons.rt,
+            EmpiricalRtOptions {
+                enabled: false,
+                ..EmpiricalRtOptions::default()
+            },
+        );
+        assert!(off.is_empty());
+
+        // Contaminating 1% of run-1 anchors with +100s outliers must not blow up w_rt_s
+        // beyond 3.5 * p95 (while clean p95 stays small).
+        let mut obs_noisy = obs.clone();
+        for item in &mut obs_noisy {
+            if item.0 == 1 && item.1 < 3 {
+                item.2 += 120.0;
+            }
+        }
+        let cons_n = consensus(&obs_noisy);
+        let irt_n: BTreeMap<u32, f32> = cons_n.rt.iter().map(|(&c, &(v, _))| (c, v)).collect();
+        let fits_n = fit_empirical_run_rts(
+            &obs_noisy,
+            &irt_n,
+            &cons_n.rt,
+            EmpiricalRtOptions::default(),
+        );
+        let r1n = &fits_n[&1].summary;
+        assert!(
+            r1n.p995_s > 50.0,
+            "expected contaminated p99.5 > 50s, got {}",
+            r1n.p995_s
+        );
+        assert!(
+            r1n.w_rt_s <= (3.5 * r1n.p95_s).max(6.0) + 1e-6,
+            "w_rt_s={} must be capped at max(6.0, 3.5 * p95={})",
+            r1n.w_rt_s,
+            3.5 * r1n.p95_s
+        );
     }
 }

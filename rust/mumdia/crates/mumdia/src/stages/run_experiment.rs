@@ -372,6 +372,12 @@ fn search_second_pass(
         empirical_spectra: cfg.mbr.second_pass_empirical_spectra,
         empirical_spectra_prior: cfg.mbr.second_pass_empirical_spectra_prior,
         predicted_fragments: !cfg.quant.pattern_source.is_extracted(),
+        empirical_rt: second_pass::EmpiricalRtOptions {
+            enabled: cfg.mbr.second_pass_empirical_rt,
+            rt_window_min_s: cfg.mbr.second_pass_rt_window_min_s,
+            apex_rt_prior_sigma: cfg.mbr.second_pass_apex_rt_prior_sigma,
+            apex_count_tol: cfg.mbr.second_pass_apex_count_tol,
+        },
     })?;
     if library.targets == 0 {
         return Ok(None);
@@ -445,6 +451,23 @@ fn search_second_pass(
             );
         }
         extras.trace_pad = second_pass_trace_pad(cfg, &names[i]);
+        extras.empirical_rt = library.run_rt.get(&(i as u32));
+        if let Some(emp) = extras.empirical_rt {
+            let s = emp.summary;
+            info!(
+                run = %names[i],
+                n_anchors = s.n_anchors,
+                cross_run = s.cross_run_anchors,
+                sigma_mad_s = format_args!("{:.2}", s.sigma_mad_s),
+                p95_s = format_args!("{:.2}", s.p95_s),
+                p99_s = format_args!("{:.2}", s.p99_s),
+                p995_s = format_args!("{:.2}", s.p995_s),
+                w_rt_s = format_args!("{:.2}", s.w_rt_s),
+                apex_rt_prior_s = format_args!("{:.2}", s.apex_rt_prior_s),
+                apex_count_tol = ?s.apex_count_tol,
+                "run-experiment: second pass, empirical Pass-1 RT calibration"
+            );
+        }
         let first_mass_cal = cfg
             .mbr
             .second_pass_reuse_mass_cal

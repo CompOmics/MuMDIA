@@ -68,7 +68,7 @@ undocumented on purpose; those fields are counted under "Coverage".
 | [`compete`](#compete) | `CompeteConfig` | 6 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
 | [`rescore`](#rescore) | `RescoreConfig` | 35 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
 | [`quant`](#quant) | `QuantConfig` | 38 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
-| [`mbr`](#mbr) | `MbrConfig` | 14 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
+| [`mbr`](#mbr) | `MbrConfig` | 18 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
 | [`experiment`](#experiment) | `ExperimentConfig` | 5 | [docs/01_overview_and_dataflow.md](01_overview_and_dataflow.md) |
 | [`groups`](#groups) | `GroupsConfig` | 9 |  |
 | [`retrace`](#retrace) | `RetraceConfig` | 6 | [docs/09_extract.md](09_extract.md) |
@@ -546,6 +546,10 @@ Composable per-claimant weight cues for `PeakClaim::CoelutionMultiCue` (the modu
 | `second_pass_reuse_mass_cal` | `bool` | `true` |  | Under `strategy = second_pass`: reuse each run's first-pass mass calibration (fragment offset and learned tolerance) in the second pass instead of re-learning a wider tolerance from the smaller second-pass seed. Default `true`. |
 | `second_pass_empirical_spectra` | `EmpiricalSpectra` | `off` |  | Under `strategy = second_pass`: how to update library `predicted_intensity` in the empirical library from first-pass apex chromatograms (`off`, `shrink`, `replace`). Paired decoys receive the target's empirical intensity distribution sorted by decoy rank so target and decoy stay matched. Default `off`: raw uncleaned first-pass apex traces memorise persistent DIA background peaks and inflate absent-condition / blank-run false identifications by ~4x even under rank-matched decoy transfer. |
 | `second_pass_empirical_spectra_prior` | `f64` | `1.0` |  | Empirical Bayes prior pseudo-count `c` for `second_pass_empirical_spectra = shrink`: `(n_obs * emp + c * pred) / (n_obs + c)`. Default `1.0`; omitted from canonical config. |
+| `second_pass_empirical_rt` | `bool` | `true` |  | Under `strategy = second_pass`: fit each run's second-pass `consensus_irt -> run_rt` mapping directly from first-pass confident target anchors (`run_psm_q <= q_anchor`, preferring precursors observed in >= 2 runs when at least 200 are available) using an 80-bin monotone binned-median curve, with hard extraction half-width `max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))` and without re-fitting seed LOESS, composition correction, or widen-only local windows. Runs with fewer than 200 first-pass anchors fall back to `rt-im-train`. On 4D ion-mobility runs, 1/K0 calibration runs unchanged. Default `true`. |
+| `second_pass_rt_window_min_s` | `f64` | `6.0` |  | Minimum hard RT extraction half-width (seconds) under `second_pass_empirical_rt = true` (`w_rt = max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))`), preserving chromatographic peak flanks on tight/short gradients while eliminating ±120 s local-window blow-ups. Default `6.0`; omitted from canonical config at its default. |
+| `second_pass_apex_rt_prior_sigma` | `f64` | `2.0` |  | Gaussian apex RT prior multiplier on `sigma_mad = 1.4826 * MAD` of each run's first-pass empirical RT residuals under `second_pass_empirical_rt = true` (`extract.apex_rt_prior_s = max(0.5, mult * sigma_mad)`). Set `0.0` to disable the empirical second-pass apex prior and keep `extract.apex_rt_prior_s`. Default `2.0`; omitted from canonical config at its default. |
+| `second_pass_apex_count_tol` | `Option<usize>` | `3` |  | Under `second_pass_empirical_rt = true` with a positive empirical apex RT prior: `extract.apex_count_tol` used during second-pass extraction so a weak peak near the empirical RT can outvote a distant chimera inside the tail-preserving hard window. Set `null` to keep `extract.apex_count_tol`. Default `3`; omitted from canonical config at its default. |
 
 ## experiment
 
@@ -1488,6 +1492,6 @@ instead of looking like an absent field.
 
 ## Coverage
 
-24 structs and 374 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 52 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
+24 structs and 378 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 52 enumerations, 1 named profile(s), 105 environment variables read and 28 set.
 
 31 field(s) carry a gating marker in their doc comment. 48 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.
