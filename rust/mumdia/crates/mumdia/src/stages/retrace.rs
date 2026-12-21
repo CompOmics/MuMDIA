@@ -141,6 +141,13 @@ pub struct RetraceParams<'a> {
     /// `convert.tdf_ms1_denoise`: the MS1 frames held here pass the MS1 noise filter convert
     /// applied, so the rebuilt MS1 traces read the same MS1 events as extract's.
     pub ms1_denoise: bool,
+    /// Empirical Pass-2 RT prior scale (seconds) applied during `retrace.repick`; `0.0`
+    /// disables the RT prior. Passed explicitly by the second-pass chain so manual Pass-1
+    /// `extract.apex_rt_prior_s` settings do not affect `retrace.repick`.
+    pub repick_rt_prior_sigma: f64,
+    /// Empirical Pass-2 1/K0 prior scale (`2 * sigma_mad_im`, clamped to `[0.005, 0.015]`)
+    /// applied alongside the RT prior during `retrace.repick`; `0.0` disables the 1/K0 prior.
+    pub repick_im_prior_sigma: f64,
 }
 
 /// The two tables retrace wrote, with the hashes their reports carry.
@@ -203,6 +210,10 @@ pub struct ChainFiles<'a> {
     pub mass_cal: &'a str,
     /// `chromatograms.parquet`.
     pub out: &'a str,
+    /// Empirical Pass-2 RT prior scale for `retrace.repick` (`0.0` disables).
+    pub repick_rt_prior_sigma: f64,
+    /// Empirical Pass-2 1/K0 prior scale for `retrace.repick` (`0.0` disables).
+    pub repick_im_prior_sigma: f64,
 }
 
 /// The orchestrators' second hook, after extract and before features: rebuild the traces
@@ -232,6 +243,8 @@ pub fn run_if_enabled(
         cfg: &cfg.retrace,
         config_hash,
         ms1_denoise: cfg.convert.tdf_ms1_denoise,
+        repick_rt_prior_sigma: f.repick_rt_prior_sigma,
+        repick_im_prior_sigma: f.repick_im_prior_sigma,
     })?;
     // The centroid table is read by nothing once the rebuilt one is written (12-17 GB per
     // HYE diaPASEF run).
@@ -903,6 +916,37 @@ impl RepickData {
 /// apex then the sidecar ranks, apex RT, score)`, which `MUMDIA_REPICK_DUMP` writes. Every
 /// frame that isolates a candidate's precursor within [`REPICK_RT_HW_S`] of its peaks must be
 /// decoded in `frames`.
+const REPICK_RT_PRIOR_FLOOR: f64 = 0.25;
+const REPICK_RT_PRIOR_SIGMA_MULT: f64 = 1.5;
+const REPICK_IM_PRIOR_FLOOR: f64 = 0.20;
+
+/// Floor-protected second-pass RT and 1/K0 prior multiplier for `retrace.repick`.
+///
+/// Active whenever positive empirical RT/1/K0 prior scales are passed by the second-pass
+/// chain. The non-zero floors prevent distant real peaks from being zeroed out while
+/// steering ambiguous ties toward the calibrated RT and 1/K0.
+#[inline]
+fn repick_prior_weight(
+    dt: f64,
+    rt_prior_sigma: f64,
+    d_im: Option<f64>,
+    im_prior_sigma: f64,
+) -> f64 {
+    let mut w = 1.0;
+    if rt_prior_sigma > 0.0 && dt.is_finite() {
+        let u = dt / (rt_prior_sigma * REPICK_RT_PRIOR_SIGMA_MULT);
+        w *= REPICK_RT_PRIOR_FLOOR + (1.0 - REPICK_RT_PRIOR_FLOOR) * (-0.5 * u * u).exp();
+    }
+    if im_prior_sigma > 0.0 {
+        if let Some(di) = d_im.filter(|v| v.is_finite()) {
+            let u = di / im_prior_sigma;
+            w *= REPICK_IM_PRIOR_FLOOR
+                + (1.0 - REPICK_IM_PRIOR_FLOOR) * (1.0 + 0.5 * u * u).powf(-1.5);
+        }
+    }
+    w
+}
+
 #[allow(clippy::too_many_arguments)]
 fn repick_rows(
     raw: &RawTdf,
@@ -914,6 +958,10 @@ fn repick_rows(
     apex_rt: &[f64],
     pmz: &[f64],
     (im_lo, im_hi): (&[f32], &[f32]),
+    rt_cal: &[f64],
+    im_cal: Option<&[Option<f64>]>,
+    rt_prior_sigma: f64,
+    im_prior_sigma: f64,
     ms2_rt: &[f64],
     ms2_fi: &[usize],
     frames: &[Option<TofFrame>],
@@ -949,6 +997,8 @@ fn repick_rows(
             let pred: Vec<f64> = fs.iter().map(|x| x.2).collect();
             let band = scan_band(scan_im, a, b);
             let peaks = std::iter::once(apex_rt[ci]).chain(alt[range(alt, c)].iter().map(|x| x.2));
+            let rcal = rt_cal.get(ci).copied().unwrap_or(f64::NAN);
+            let ical = im_cal.and_then(|v| v.get(ci).copied().flatten());
             // First maximum wins, so ties go to extract's apex, then to the lower rank.
             let mut best = (0.0f64, f64::NAN, f64::NAN);
             for (order, t0) in peaks.enumerate().filter(|(_, t)| t.is_finite()) {
@@ -959,7 +1009,16 @@ fn repick_rows(
                     .map(|f| (f, slot_scans(f.quad(), pmz[ci], band)))
                     .filter(|(_, s)| !s.is_empty())
                     .collect();
-                let (s, cen) = joint_score(&fl, &wins, &pred, scan_im, a, b);
+                let (mut s, cen) = joint_score(&fl, &wins, &pred, scan_im, a, b);
+                if s > 0.0 {
+                    let dt = if rcal.is_finite() {
+                        t0 - rcal
+                    } else {
+                        f64::NAN
+                    };
+                    let d_im = ical.and_then(|ic| cen.is_finite().then_some(cen - ic));
+                    s *= repick_prior_weight(dt, rt_prior_sigma, d_im, im_prior_sigma);
+                }
                 if dump {
                     dumped.push((c, order as u32, t0, s));
                 }
@@ -1469,6 +1528,10 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         win.im_lo.take().unwrap_or_default(),
         win.im_hi.take().unwrap_or_default(),
     );
+    let rt_cal_own = win.rt_cal.clone();
+    let im_cal_own = win.im_cal.take();
+    let repick_rt_sigma = p.repick_rt_prior_sigma;
+    let repick_im_sigma = p.repick_im_prior_sigma;
     let mut ex_order: Vec<usize> = (0..ex_cid.len()).filter(|&i| ex_rank[i] == 0).collect();
     ex_order.sort_by_key(|&i| ex_cid[i]);
     let dump_path = std::env::var("MUMDIA_REPICK_DUMP").ok();
@@ -1623,6 +1686,10 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                     &apex_own,
                     pmz,
                     (&im_lo_own, &im_hi_own),
+                    &rt_cal_own,
+                    im_cal_own.as_deref(),
+                    repick_rt_sigma,
+                    repick_im_sigma,
                     ms2_rt,
                     ms2_fi,
                     &frames_own,
@@ -1925,6 +1992,10 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                 &apex_own,
                 pmz,
                 (&im_lo_own, &im_hi_own),
+                &rt_cal_own,
+                im_cal_own.as_deref(),
+                repick_rt_sigma,
+                repick_im_sigma,
                 ms2_rt,
                 ms2_fi,
                 &frames_own,
@@ -2805,5 +2876,27 @@ mod tests {
         // A span that opens on a new candidate, or holds none, starts at `next_lo`.
         assert_eq!(span_candidates(&[3, 4], 1), (1, 5));
         assert_eq!(span_candidates(&[], 2), (2, 2));
+    }
+
+    #[test]
+    fn repick_prior_weight_applies_explicit_sigma_with_floors() {
+        // Inactive when both explicit prior sigmas are 0.
+        assert_eq!(repick_prior_weight(15.0, 0.0, Some(0.05), 0.0), 1.0);
+        // Positive RT prior sigma applies smoothly regardless of scale (no magic cutoff).
+        let w_wide = repick_prior_weight(60.0, 60.0, None, 0.0);
+        assert!(w_wide > REPICK_RT_PRIOR_FLOOR && w_wide < 1.0);
+        // Centered peak gets full weight 1.0.
+        assert!((repick_prior_weight(0.0, 2.0, Some(0.0), 0.008) - 1.0).abs() < 1e-12);
+        // Far-off peak decays smoothly to the non-zero floors (0.25 RT * 0.20 IM = 0.05).
+        let w_rt_far = repick_prior_weight(100.0, 2.0, None, 0.0);
+        assert!((w_rt_far - REPICK_RT_PRIOR_FLOOR).abs() < 1e-12);
+        let w_im_far = repick_prior_weight(0.0, 0.0, Some(1.0), 0.008);
+        assert!((REPICK_IM_PRIOR_FLOOR..REPICK_IM_PRIOR_FLOOR + 1e-4).contains(&w_im_far));
+        let w_both_far = repick_prior_weight(100.0, 2.0, Some(1.0), 0.008);
+        assert!(w_both_far >= REPICK_RT_PRIOR_FLOOR * REPICK_IM_PRIOR_FLOOR);
+        // Closer peak always beats a farther peak.
+        let w_near = repick_prior_weight(1.0, 2.0, Some(0.004), 0.008);
+        let w_mid = repick_prior_weight(6.0, 2.0, Some(0.016), 0.008);
+        assert!(w_near > w_mid && w_mid > w_both_far);
     }
 }

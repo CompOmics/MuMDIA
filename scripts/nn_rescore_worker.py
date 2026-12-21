@@ -2549,7 +2549,9 @@ def main():
         else:
             run_fold = _build_trainer(torch, cfg, X, stream, y, fold, feat_cols)
 
-        # seed ensemble: average rank-normalised out-of-fold scores across seeds
+        # Seed ensemble: for a single seed keep rank-normalised scores (bit-identical to
+        # historical runs); for multi-seed ensembles average z-scored OOF logits so tail
+        # separation is preserved rather than compressed to uniform ranks.
         acc = np.zeros(n, np.float64)
         for s in seeds:
             oof = np.zeros(n, np.float32)
@@ -2562,7 +2564,12 @@ def main():
                 for f in range(FOLDS):
                     te_idx, te_scores = run_fold(s, f)
                     oof[te_idx] = te_scores
-            acc += pd.Series(oof).rank(method="average").to_numpy() / n
+            if N_SEEDS > 1:
+                mu = float(np.mean(oof))
+                sd = max(float(np.std(oof)), 1e-6)
+                acc += (oof.astype(np.float64) - mu) / sd
+            else:
+                acc += pd.Series(oof).rank(method="average").to_numpy() / n
         final = acc / N_SEEDS
 
         out = pa.table({

@@ -7091,7 +7091,23 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         // selection model. Empty for K=1 (the default).
         let peaks: Vec<(u8, f64, f64, f64, f64, f64)> =
             if p.cfg.retain_top_peaks > 1 && !groups.is_empty() {
-                let count_prof: Vec<f32> = counts.iter().map(|&c| c as f32).collect();
+                // Under second-pass empirical RT targeting (`p.cfg.empirical_rt_prior`),
+                // weight the fragment-count profile by a floor-protected heavy-tailed prior so
+                // the true peak near the empirical RT enters the top-K candidate list passed
+                // to `retrace.repick` without eliminating distant real peaks.
+                let count_prof: Vec<f32> = if use_prior && p.cfg.empirical_rt_prior {
+                    counts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &c)| {
+                            let u = (groups.rt(i) - rt_cal_c) / rt_prior_sigma;
+                            let pr = (0.25 + 0.75 * (1.0 + 0.5 * u * u).powf(-1.5)) as f32;
+                            c as f32 * pr
+                        })
+                        .collect()
+                } else {
+                    counts.iter().map(|&c| c as f32).collect()
+                };
                 crate::peaks::enumerate_peaks(&count_prof, p.cfg.retain_top_peaks, 1.0 / 3.0, 0.1)
                     .into_iter()
                     .map(|pk| {

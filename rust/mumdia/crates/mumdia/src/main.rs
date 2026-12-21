@@ -2628,6 +2628,8 @@ fn real_main() -> Result<()> {
                 cfg: &cfg.retrace,
                 config_hash: &ch,
                 ms1_denoise: cfg.convert.tdf_ms1_denoise,
+                repick_rt_prior_sigma: 0.0,
+                repick_im_prior_sigma: 0.0,
             })?;
         }
         Cmd::Localise {

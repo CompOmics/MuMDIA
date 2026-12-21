@@ -837,7 +837,7 @@ fn note_window_choice(cfg: &RtImTrainConfig) {
 }
 
 pub fn run(p: RtImTrainParams) -> Result<u64> {
-    run_impl(p, None, false).map(|(written, _)| written.rows)
+    run_impl(p, None, None, false).map(|(written, _)| written.rows)
 }
 
 /// [`run`], returning the output's row count and the content hash its report records, so
@@ -846,22 +846,24 @@ pub fn run(p: RtImTrainParams) -> Result<u64> {
 /// having `extract` decode the table it just wrote. `None` only when the table holds a NaN
 /// bound (see [`RtWindows`]).
 pub fn run_in_memory(p: RtImTrainParams) -> Result<(Written, Option<RtWindows>)> {
-    run_impl(p, None, true)
+    run_impl(p, None, None, true)
 }
 
 /// [`run_in_memory`], using a pre-fitted first-pass empirical RT curve (`consensus_irt -> run_rt`)
-/// for the second pass when `empirical_rt` is `Some`; 1/K0 calibration (on 4D runs) still runs
-/// identically on `p.seed_psms` / `p.im_psms`.
-pub fn run_in_memory_with_empirical_rt(
+/// and optional pre-fitted empirical 1/K0 calibration (offset + 30-bin RT-dependent TIMS drift)
+/// for the second pass when `empirical_rt` / `empirical_im` are `Some`.
+pub fn run_in_memory_with_empirical(
     p: RtImTrainParams,
     empirical_rt: Option<&crate::stages::second_pass::EmpiricalRunRt>,
+    empirical_im: Option<&crate::stages::second_pass::EmpiricalRunIm>,
 ) -> Result<(Written, Option<RtWindows>)> {
-    run_impl(p, empirical_rt, true)
+    run_impl(p, empirical_rt, empirical_im, true)
 }
 
 fn run_impl(
     p: RtImTrainParams,
     empirical_rt: Option<&crate::stages::second_pass::EmpiricalRunRt>,
+    empirical_im: Option<&crate::stages::second_pass::EmpiricalRunIm>,
     keep_windows: bool,
 ) -> Result<(Written, Option<RtWindows>)> {
     let t0 = Instant::now();
@@ -886,7 +888,8 @@ fn run_impl(
     // rows' `predicted_im` is decoded in the same open only when the seed has an observed
     // 1/K0 to calibrate it against, so a 3D run reads none of it.
     let with_im = !p.anchor_irt_from_seed
-        && (seed_has_observed_im(p.seed_psms)?
+        && (empirical_im.is_some()
+            || seed_has_observed_im(p.seed_psms)?
             || p.im_psms.map(seed_has_observed_im).transpose()? == Some(true));
     let lib = library_irt(p.library_precursors, p.precursor_span, with_im)?;
     // The candidate_id -> library row join, built only when the anchors take their iRT from
@@ -899,6 +902,7 @@ fn run_impl(
     let mut fit = match empirical_rt {
         Some(emp) => fit_empirical_rt(
             emp,
+            empirical_im,
             p.seed_psms,
             p.cfg,
             &join,
@@ -1212,6 +1216,7 @@ fn apply_impl(
 #[allow(clippy::too_many_arguments)]
 fn fit_empirical_rt(
     emp: &crate::stages::second_pass::EmpiricalRunRt,
+    emp_im: Option<&crate::stages::second_pass::EmpiricalRunIm>,
     seed_psms: &str,
     cfg: &RtImTrainConfig,
     join: &CidJoin,
@@ -1220,7 +1225,16 @@ fn fit_empirical_rt(
     im_psms: Option<&str>,
     with_im: bool,
 ) -> Result<RtFit> {
-    let (im, im_reported) = if with_im {
+    let (im, im_reported) = if let Some(ei) = emp_im {
+        info!(
+            n_train = ei.n_anchors,
+            w_im = ei.w_im,
+            sigma_mad_im = ei.sigma_mad_im,
+            rt_drift = ei.rt_drift.is_some(),
+            "rt-im-train: empirical Pass-1 1/K0 calibration"
+        );
+        (Some(ImCal::from_empirical(ei.clone())), true)
+    } else if with_im {
         let seed = TableFile::open(seed_psms)?;
         let im_table = im_psms.map(TableFile::open).transpose()?;
         let im_reported = seed.has_column("observed_im")
@@ -1937,10 +1951,11 @@ fn write_windows(
         let [im_c, imlo_c, imhi_c]: [Vec<Option<f64>>; 3] = match (im_cal, &im_mz, &charge) {
             (Some((cal, im)), Some(mz), Some(z)) => {
                 let pred: Vec<Option<f64>> = r
-                    .map(|i| {
+                    .enumerate()
+                    .map(|(j, i)| {
                         (im[i].is_finite() && im[i] > 0.0).then(|| {
                             let basic = cterm_basic.as_ref().is_some_and(|c| c[i]);
-                            cal.predict(im[i], mz[i], z[i], basic)
+                            cal.predict_at_rt(im[i], mz[i], z[i], basic, Some(cal_c[j]))
                         })
                     })
                     .collect();
@@ -2540,6 +2555,7 @@ struct ImCal {
     holdout_abs_median: Option<f64>,
     holdout_p_im: Option<f64>,
     in_sample_abs_median: f64,
+    empirical: Option<crate::stages::second_pass::EmpiricalRunIm>,
 }
 
 impl ImCal {
@@ -2558,6 +2574,27 @@ impl ImCal {
             holdout_abs_median: None,
             holdout_p_im: None,
             in_sample_abs_median: f64::NAN,
+            empirical: None,
+        }
+    }
+
+    fn from_empirical(ei: crate::stages::second_pass::EmpiricalRunIm) -> ImCal {
+        let w_im = ei.w_im;
+        let n_train = ei.n_anchors;
+        let med = ei.sigma_mad_im / 1.4826;
+        ImCal {
+            coefs: ((0.0, 1.0), Default::default()),
+            class_offsets: Default::default(),
+            w_im,
+            fitted_w_im: None,
+            seed: None,
+            sizing: "empirical_pass1",
+            n_train,
+            n_holdout: 0,
+            holdout_abs_median: None,
+            holdout_p_im: None,
+            in_sample_abs_median: med,
+            empirical: Some(ei),
         }
     }
 
@@ -2568,6 +2605,21 @@ impl ImCal {
         match self.class_offsets.get(&(charge, c_terminal_basic)) {
             Some(o) => line + o.offset,
             None => line,
+        }
+    }
+
+    fn predict_at_rt(
+        &self,
+        pred_im: f64,
+        mz: f64,
+        charge: i32,
+        c_terminal_basic: bool,
+        run_rt: Option<f64>,
+    ) -> f64 {
+        if let Some(ei) = &self.empirical {
+            ei.predict(pred_im, run_rt)
+        } else {
+            self.predict(pred_im, mz, charge, c_terminal_basic)
         }
     }
 }
@@ -2726,6 +2778,7 @@ fn fit_im(anchors: &[ImAnchor], cfg: &RtImTrainConfig) -> Option<ImCal> {
         holdout_abs_median: holdout.map(|h| h.0),
         holdout_p_im: holdout.map(|h| h.1),
         in_sample_abs_median: percentile(&in_sample, 0.5),
+        empirical: None,
     })
 }
 

@@ -4341,7 +4341,48 @@
       "optional": true,
       "default": "null",
       "default_text": "null",
-      "help": "Under `strategy = second_pass`: the `rescore.prefilter_keep_decoys` of the second-pass rescore only (0 = no prefilter there). Unset, the second pass uses `rescore.prefilter_keep_decoys` like the first. The first pass pools every candidate of every run (59M and 106M PSMs on 18- and 27-run Astral experiments) and needs the cut for memory; the second-pass pool holds the empirical library's candidates (6.6M and 4.1M PSMs on the same two), where the cut cost 4.2-4.8% of the precursors on a plate of single cells. Must be in [0, 1). Left out of the canonical configuration when unset.",
+      "help": "Under `strategy = second_pass`: the `rescore.prefilter_keep_decoys` of the second-pass rescore only (`0.0` disables the prefilter unconditionally there). Unset (`null`, the default), the second pass inherits `rescore.prefilter_keep_decoys` (0.35), gated by `mbr.second_pass_prefilter_min_psms` (default 5,000,000) so small and medium cohorts skip prefiltering while very large multi-hundred-run cohorts keep the memory ceiling. Must be in `[0, 1)`. Left out of the canonical configuration when unset.",
+      "gates": [
+        "gated"
+      ],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_prefilter_min_psms",
+      "name": "second_pass_prefilter_min_psms",
+      "section": "mbr",
+      "rust_type": "Option<usize>",
+      "kind": "integer",
+      "optional": true,
+      "default": 5000000,
+      "default_text": "5_000_000",
+      "help": "Under `strategy = second_pass`: the `rescore.prefilter_min_psms` of the second-pass rescore only (default `5_000_000`). The first pass pools the full library across every run and prefilters above 1,000,000 PSMs for memory; the second pass searches only the compact empirical library, where prefiltering 0.5-2M-PSM cohorts discarded real recoveries (+500 to +860 precursors/run across 3D and 4D acquisitions at unchanged blank/absent-species FDR). Raising the threshold to 5,000,000 PSMs lets typical small/medium cohorts pass whole while automatically preserving prefiltering and peak-RSS protection on large 50-500-run cohorts. Set to `null` to inherit `rescore.prefilter_min_psms`. Left out of the canonical configuration when `null`.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_train_fdr",
+      "name": "second_pass_train_fdr",
+      "section": "mbr",
+      "rust_type": "Option<f64>",
+      "kind": "float",
+      "optional": true,
+      "default": 0.02,
+      "default_text": "0.02",
+      "help": "Under `strategy = second_pass`: the `rescore.train_fdr` of the second-pass rescore only (first pass stays at `rescore.train_fdr`). Default `0.02`: the empirical library is enriched for genuinely present precursors, so selecting training positives at 2% FDR gives the semi-supervised classifier more weak/diluted true examples while keeping training-set noise low on sparse or blank-heavy cohorts (at unchanged reported 1% q-values and zero extra runtime). Set to `null` to inherit `rescore.train_fdr`. Must be finite and in `(0, 1]`. Left out of canonical configuration when `null`.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_seeds",
+      "name": "second_pass_seeds",
+      "section": "mbr",
+      "rust_type": "Option<usize>",
+      "kind": "integer",
+      "optional": true,
+      "default": "null",
+      "default_text": "null",
+      "help": "Under `strategy = second_pass`: the `rescore.seeds` of the second-pass rescore only. Unset (`null`, the default), the second pass inherits `rescore.seeds`. Setting e.g. `2` ensembles multiple NN seeds in the smaller second pass without multiplying first-pass training time. Must be >= 1. Left out of canonical configuration when unset.",
       "gates": [],
       "source_struct": "MbrConfig"
     },
@@ -4450,7 +4491,7 @@
       "optional": false,
       "default": true,
       "default_text": "true",
-      "help": "Under `strategy = second_pass`: fit each run's second-pass `consensus_irt -> run_rt` mapping directly from first-pass confident target anchors (`run_psm_q <= q_anchor`, preferring precursors observed in >= 2 runs when at least 200 are available) using an 80-bin monotone binned-median curve, with hard extraction half-width `max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))` and without re-fitting seed LOESS, composition correction, or widen-only local windows. Runs with fewer than 200 first-pass anchors fall back to `rt-im-train`. On 4D ion-mobility runs, 1/K0 calibration runs unchanged. Default `true`.",
+      "help": "Under `strategy = second_pass`: fit each run's second-pass `consensus_irt -> run_rt` mapping directly from first-pass confident target anchors (`run_psm_q <= q_anchor`, preferring precursors observed in >= 2 runs when at least 200 are available) using an adaptive monotone binned-median curve (`clamp(n / 150, 80, 400)` bins) refined over two consensus-RT iterations, with hard extraction half-width `max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))` and without re-fitting seed LOESS, composition correction, or widen-only local windows. Runs with fewer than 200 first-pass anchors fall back to `rt-im-train`. On 4D ion-mobility runs, also fits each run's empirical Pass-1 `consensus_im -> run_im` offset plus an adaptive 5-30 bin RT-dependent TIMS drift curve and supplies floor-protected RT and 1/K0 priors to top-K peak enumeration and `retrace.repick`. Default `true`.",
       "gates": [],
       "source_struct": "MbrConfig"
     },
