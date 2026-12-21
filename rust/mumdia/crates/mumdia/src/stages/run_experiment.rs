@@ -3045,6 +3045,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 qcfg.pattern_coelution_weight,
                 qcfg.uses_elution_kernel() || qcfg.pattern_edge_baseline,
                 qcfg.quant_confidence,
+                qcfg.pattern_frag_cal,
             )?;
             info!(
                 phi = fit.pattern.as_ref().map(|f| f.phi),

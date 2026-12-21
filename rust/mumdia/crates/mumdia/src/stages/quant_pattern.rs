@@ -10,18 +10,19 @@
 //! the best so far by a relative 1e-9, so ties go to the smaller shift. Every fragment of
 //! the candidate is then integrated over the fixed window around that one centre.
 //!
-//! Pattern fit. Per candidate, `p[f] = predicted_intensity^1.5` is the library pattern,
-//! the same in every run. The fragment set `S` is the 10 fragments with the largest `p`
-//! (`p > 0`) among those observed in at least one run of the experiment, the same set in
-//! every run; `scale` is the sum of `p` over the 3 largest of them. Window samples `x[f, t]`
-//! (the `2h + 1` samples around the centre, `h = fixed_scan_halfwidth`) are modelled as
-//! `mu = p[f] g[t]`, a rank-1 fragment x time model with a free elution profile `g`, with
-//! the noise variance `phi_cell mu + (0.5 mu)^2 + phi_cell^2`, `phi_cell = phi / dt`.
-//! Seven passes of `g[t] = sum_f W x / sum_f W p` with Huber weights (1 standard deviation)
-//! on the standardised excess `max(0, (x - mu) / sd)`, so only signal above the model is
-//! down-weighted. `pattern_profile` reports `scale x` the trapezoid of `g`. `pattern_fit`
-//! winsorises every cell at `mu + sd`, integrates the winsorised traces, and fits those
-//! areas to the pattern the same way (`c = sum w a / sum w p`, variance
+//! Pattern fit. Per candidate, `p[f] = predicted_intensity^1.5` is the fallback library
+//! pattern (replaced by the 5-parameter label-free instrument transfer curve when
+//! `quant.pattern_frag_cal` is enabled), the same in every run. The fragment set `S` is the
+//! 12 fragments with the largest `p` (`p > 0`) among those observed in at least one run of
+//! the experiment, the same set in every run; `scale` is the sum of `p` over the 3 largest of
+//! them. Window samples `x[f, t]` (the `2h + 1` samples around the centre,
+//! `h = fixed_scan_halfwidth`) are modelled as `mu = p[f] g[t]`, a rank-1 fragment x time
+//! model with a free elution profile `g`, with the noise variance
+//! `phi_cell mu + (0.5 mu)^2 + phi_cell^2`, `phi_cell = phi / dt`. Seven passes of
+//! `g[t] = sum_f W x / sum_f W p` with Huber weights (`1.25` standard deviations) on the
+//! standardised residuals. `pattern_profile` reports `scale x` the trapezoid of `g`.
+//! `pattern_fit` winsorises every cell at `mu + 1.25 sd`, integrates the winsorised traces,
+//! and fits those areas to the pattern the same way (`c = sum w a / sum w p`, variance
 //! `phi mu + (0.5 mu)^2 + phi^2`, seven passes); it reports `c x scale`.
 //!
 //! `phi` is one dispersion per experiment ([`dispersion_label_free`]): per candidate in at
@@ -42,6 +43,164 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use mumdia_io::table::TableFile;
 
+/// Extract `(is_y_ion, is_charge_2)` flags from a fragment name (e.g., `y7^2`, `b5`, `y4_2`).
+#[inline]
+pub fn frag_flags(name: &str) -> (bool, bool) {
+    let is_y = name.starts_with('y');
+    let is_z2 = name.contains("^2") || name.contains("_2") || name.contains("+2");
+    (is_y, is_z2)
+}
+
+fn solve_linear<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option<[f64; N]> {
+    for col in 0..N {
+        let mut piv = col;
+        let mut max_v = a[col][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > max_v {
+                max_v = v;
+                piv = r;
+            }
+        }
+        if max_v < 1e-12 || !max_v.is_finite() {
+            return None;
+        }
+        if piv != col {
+            a.swap(col, piv);
+            b.swap(col, piv);
+        }
+        let diag = a[col][col];
+        let piv_row = a[col];
+        for r in (col + 1)..N {
+            let f = a[r][col] / diag;
+            a[r][col] = 0.0;
+            for (dst, &src) in a[r][(col + 1)..].iter_mut().zip(&piv_row[(col + 1)..]) {
+                *dst -= f * src;
+            }
+            b[r] -= f * b[col];
+        }
+    }
+    let mut x = [0.0f64; N];
+    for r in (0..N).rev() {
+        let mut s = b[r];
+        for c in (r + 1)..N {
+            s -= a[r][c] * x[c];
+        }
+        let v = s / a[r][r];
+        if !v.is_finite() {
+            return None;
+        }
+        x[r] = v;
+    }
+    Some(x)
+}
+
+/// One fragment observation for [`fit_global_frag_cal`]: `(area, pred, mz, is_y, is_z2)`.
+pub type FragCalObs = (f64, f64, f64, bool, bool);
+
+/// Normalized m/z clamp (`m = (mz - 600) / 500`, corresponding to `200..=1350 m/z`) for
+/// the quadratic m/z term in [`fit_global_frag_cal`] and [`PatternFit::calibrated_pred`],
+/// preventing quadratic extrapolation blow-up on heavy fragments (`m/z > 1350`).
+const FRAG_CAL_MZ_CLAMP: (f64, f64) = (-0.8, 1.5);
+
+/// Fit the label-free 5-parameter global instrument fragment transfer curve:
+/// `ln(area) ~ beta[0]*ln(pred) + beta[1]*m + beta[2]*m^2 + beta[3]*is_y + beta[4]*is_z2`
+/// (`m = clamp((mz - 600) / 500, -0.8, 1.5)`, i.e. `200..=1350 m/z`), within-candidate centred
+/// and outlier-trimmed at `|d - med| < 1.5`.
+///
+/// Input: per-candidate slice of `(area, pred, mz, is_y, is_z2)`. Returns `None` when fewer
+/// than 100 candidates or 500 trimmed fragments are available.
+pub fn fit_global_frag_cal(by_cand: &[Vec<FragCalObs>]) -> Option<([f64; 5], usize, usize)> {
+    let mut xtx = [[0.0f64; 5]; 5];
+    let mut xty = [0.0f64; 5];
+    let mut n_cands = 0usize;
+    let mut n_frags = 0usize;
+    let mut d0_buf: Vec<f64> = Vec::with_capacity(24);
+    let mut kept: Vec<(f64, f64, f64, f64, f64, f64)> = Vec::with_capacity(24);
+    for list in by_cand {
+        if list.len() < 5 {
+            continue;
+        }
+        d0_buf.clear();
+        for &(a, p, mz, _, _) in list {
+            if a > 0.0 && a.is_finite() && p > 0.0 && p.is_finite() && mz.is_finite() {
+                d0_buf.push(a.ln() - p.ln());
+            }
+        }
+        if d0_buf.len() < 5 {
+            continue;
+        }
+        let med = median(&mut d0_buf);
+        kept.clear();
+        for &(a, p, mz, iy, iz2) in list {
+            if a > 0.0 && a.is_finite() && p > 0.0 && p.is_finite() && mz.is_finite() {
+                let la = a.ln();
+                let lp = p.ln();
+                if (la - lp - med).abs() < 1.5 {
+                    let m = ((mz - 600.0) / 500.0).clamp(FRAG_CAL_MZ_CLAMP.0, FRAG_CAL_MZ_CLAMP.1);
+                    kept.push((
+                        la,
+                        lp,
+                        m,
+                        m * m,
+                        if iy { 1.0 } else { 0.0 },
+                        if iz2 { 1.0 } else { 0.0 },
+                    ));
+                }
+            }
+        }
+        if kept.len() < 5 {
+            continue;
+        }
+        let k = kept.len() as f64;
+        let (mut ma, mut mp, mut mm, mut mm2, mut my, mut mz2) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for &(a, p, m, m2, y, z2) in &kept {
+            ma += a;
+            mp += p;
+            mm += m;
+            mm2 += m2;
+            my += y;
+            mz2 += z2;
+        }
+        ma /= k;
+        mp /= k;
+        mm /= k;
+        mm2 /= k;
+        my /= k;
+        mz2 /= k;
+        for &(a, p, m, m2, y, z2) in &kept {
+            let yv = a - ma;
+            let xv = [p - mp, m - mm, m2 - mm2, y - my, z2 - mz2];
+            for r in 0..5 {
+                xty[r] += xv[r] * yv;
+                for c in 0..5 {
+                    xtx[r][c] += xv[r] * xv[c];
+                }
+            }
+        }
+        n_cands += 1;
+        n_frags += kept.len();
+    }
+    if n_cands < 100 || n_frags < 500 {
+        return None;
+    }
+    let ridge = 1e-3 * (n_frags as f64);
+    let mut a5 = xtx;
+    for (r, row) in a5.iter_mut().enumerate().skip(1) {
+        row[r] += ridge;
+    }
+    a5[0][0] += 1e-6 * (n_frags as f64);
+    let sol = solve_linear(a5, xty)?;
+    let beta = [
+        sol[0].clamp(0.75, 1.35),
+        sol[1].clamp(-1.0, 1.0),
+        sol[2].clamp(-1.0, 1.0),
+        sol[3].clamp(-1.0, 1.0),
+        sol[4].clamp(-1.0, 1.0),
+    ];
+    Some((beta, n_cands, n_frags))
+}
+
 /// Fragments whose summed trace places the profile-centred window.
 pub const PROFILE_FRAGMENTS: usize = 6;
 /// The profile-centred window moves by at most this many samples.
@@ -56,15 +215,15 @@ const PROFILE_TIE: f64 = 1e-9;
 pub const PROFILE_SHIFT_POWER: f64 = 0.25;
 
 /// Fragments of the pattern set `S`.
-pub const PATTERN_FRAGMENTS: usize = 10;
+pub const PATTERN_FRAGMENTS: usize = 12;
 /// Fragments whose pattern values set the quantity's scale.
 pub const PATTERN_SCALE_FRAGMENTS: usize = 3;
-/// Exponent of the library intensity in the pattern.
+/// Exponent of the library intensity in the pattern (fallback when `frag_cal` is unset).
 pub const PATTERN_GAMMA: f64 = 1.5;
 /// Relative pattern error in the noise variance.
 pub const PATTERN_KAPPA: f64 = 0.5;
 /// Huber threshold, in standard deviations of the excess.
-pub const PATTERN_HUBER: f64 = 1.0;
+pub const PATTERN_HUBER: f64 = 1.25;
 /// Reweighting passes (each fit is evaluated once more after the last).
 pub const PATTERN_ITERATIONS: usize = 6;
 /// The cells whose mean lies between these quantiles of the means estimate `phi`.
@@ -78,7 +237,7 @@ pub const ELUTION_CORR_FLOOR: f64 = 0.35;
 /// Floor added to the symmetrised flat-top pooled elution profile before raising to `alpha`.
 pub const ELUTION_KERNEL_EPS: f64 = 0.05;
 /// Exponent of the symmetrised flat-top cross-run elution kernel (`quant.pattern_elution_kernel`).
-pub const ELUTION_FLATTOP_ALPHA: f64 = 0.50;
+pub const ELUTION_FLATTOP_ALPHA: f64 = 0.35;
 /// Damping factor for two-sided edge-baseline subtraction (`quant.pattern_edge_baseline`).
 pub const ELUTION_EDGE_LAMBDA: f64 = 0.30;
 /// Scale-free Level-1 relative noise floor used in pass 1 before `phi` is estimated.
@@ -149,9 +308,59 @@ pub struct PatternFit {
     /// `quant.quant_confidence`: cross-run median `peak_hwhm` per candidate (candidates seen
     /// with finite positive HWHM in at least 2 runs). Empty when off.
     pub med_hwhm: BTreeMap<u32, f64>,
+    /// `quant.pattern_frag_cal`: label-free 5-parameter global instrument fragment transfer
+    /// curve `[gamma, b_mz, b_mz2, b_y, b_z2]`. `None` when disabled or too few candidates.
+    pub frag_cal: Option<[f64; 5]>,
 }
 
 impl PatternFit {
+    /// Transform raw library `pred` intensities with `self.frag_cal` so `pattern_intensity()`
+    /// recovers `exp(beta[0]*ln(pred) + beta[1]*m + beta[2]*m^2 + beta[3]*is_y + beta[4]*is_z2)`.
+    pub fn calibrated_pred(&self, pred: &[f32], mz: &[f32], names: &[&str]) -> Option<Vec<f32>> {
+        let beta = self.frag_cal?;
+        let inv_g = 1.0 / PATTERN_GAMMA;
+        let n = pred.len();
+        let mut lns = vec![f64::NEG_INFINITY; n];
+        let mut mx = f64::NEG_INFINITY;
+        for f in 0..n {
+            let p = pred[f] as f64;
+            if !(p > 0.0 && p.is_finite()) {
+                continue;
+            }
+            let mzv = mz.get(f).copied().unwrap_or(600.0) as f64;
+            let m = if mzv.is_finite() {
+                ((mzv - 600.0) / 500.0).clamp(FRAG_CAL_MZ_CLAMP.0, FRAG_CAL_MZ_CLAMP.1)
+            } else {
+                0.0
+            };
+            let (iy, iz2) = names.get(f).map_or((false, false), |s| frag_flags(s));
+            let lp = beta[0] * p.ln()
+                + beta[1] * m
+                + beta[2] * m * m
+                + beta[3] * if iy { 1.0 } else { 0.0 }
+                + beta[4] * if iz2 { 1.0 } else { 0.0 };
+            if lp.is_finite() {
+                lns[f] = lp;
+                if lp > mx {
+                    mx = lp;
+                }
+            }
+        }
+        if !mx.is_finite() {
+            return None;
+        }
+        Some(
+            lns.into_iter()
+                .map(|lp| {
+                    if lp.is_finite() {
+                        (((lp - mx) * inv_g).exp() as f32).max(1e-30)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect(),
+        )
+    }
     /// The sample-level dispersion of the first level.
     pub fn phi_cell(&self) -> f64 {
         self.phi / self.dt
@@ -316,18 +525,16 @@ pub fn pattern_fragments(pred: &[f32], eligible: &[bool]) -> Vec<usize> {
     top_order(&p, &ok, PATTERN_FRAGMENTS)
 }
 
-/// Huber weight of the standardised excess of `x` over `mu`; with `two_sided`
-/// (`quant.huber_two_sided`), of the standardised distance on either side.
-fn huber_excess(x: f64, mu: f64, var: f64, h: f64, two_sided: bool) -> f64 {
+/// Symmetric Huber weight (`PATTERN_HUBER`) on the standardised residual `(x - mu) / sqrt(var)`.
+/// Under `two_sided = false`, only positive excess (`x > mu`) is down-weighted.
+fn huber_weight(x: f64, mu: f64, var: f64, two_sided: bool) -> f64 {
     let r = (x - mu) / var.sqrt();
-    // numpy's maximum propagates a NaN, which then fails `r > h`.
-    let r = if two_sided || r.is_nan() {
-        r.abs()
-    } else {
-        r.max(0.0)
-    };
-    if r > h {
-        h / r.max(1e-300)
+    if r.is_nan() {
+        return 1.0;
+    }
+    let ra = if two_sided { r.abs() } else { r.max(0.0) };
+    if ra > PATTERN_HUBER {
+        PATTERN_HUBER / ra.max(1e-300)
     } else {
         1.0
     }
@@ -335,8 +542,8 @@ fn huber_excess(x: f64, mu: f64, var: f64, h: f64, two_sided: bool) -> f64 {
 
 /// `floor` scales the constant term: 1 is the fit's own variance, below 1 the
 /// signal-to-noise rule's weak precursors (`quant.trace_tol_min_snr`).
-fn noise_var(mu: f64, phi: f64, kappa: f64, floor: f64) -> f64 {
-    let km = kappa * mu;
+fn noise_var(mu: f64, phi: f64, floor: f64) -> f64 {
+    let km = PATTERN_KAPPA * mu;
     let fp = floor * phi;
     phi * mu + km * km + fp * fp
 }
@@ -372,13 +579,7 @@ fn fit_areas_weighted(
         for f in 0..nf {
             wf[f] = if fit[f] {
                 let mu = cc * pp[f];
-                huber_excess(
-                    a[f],
-                    mu,
-                    noise_var(mu, phi, PATTERN_KAPPA, floor),
-                    PATTERN_HUBER,
-                    two_sided,
-                )
+                huber_weight(a[f], mu, noise_var(mu, phi, floor), two_sided)
             } else {
                 0.0
             };
@@ -496,7 +697,7 @@ pub fn pass1_elution_summary(
                 w[i] = if sel[f] && tm[t] {
                     let mu = pp[f] * g[t];
                     let km = PATTERN_KAPPA * mu;
-                    huber_excess(x[i], mu, km * km + fl2, PATTERN_HUBER, true)
+                    huber_weight(x[i], mu, km * km + fl2, true)
                 } else {
                     0.0
                 };
@@ -721,13 +922,7 @@ pub fn pattern_quantity_with_kernel(
                 let i = f * nt + t;
                 w[i] = if fit[f] && tm[t] {
                     let mu = pp[f] * g[t];
-                    huber_excess(
-                        inp.x[i],
-                        mu,
-                        noise_var(mu, phi_cell, PATTERN_KAPPA, floor),
-                        PATTERN_HUBER,
-                        two_sided,
-                    )
+                    huber_weight(inp.x[i], mu, noise_var(mu, phi_cell, floor), two_sided)
                 } else {
                     0.0
                 };
@@ -792,7 +987,7 @@ pub fn pattern_quantity_with_kernel(
             let xi = inp.x[f * nt + t];
             row[t] = if fit[f] && tm[t] {
                 let mu = pp[f] * g[t];
-                xi.min(mu + PATTERN_HUBER * noise_var(mu, phi_cell, PATTERN_KAPPA, floor).sqrt())
+                xi.min(mu + PATTERN_HUBER * noise_var(mu, phi_cell, floor).sqrt())
             } else {
                 xi
             };
@@ -970,18 +1165,21 @@ pub fn fit_pattern_with_elution(
         read_coelution,
         read_profile,
         false,
+        false,
     )
 }
 
 /// [`fit_pattern_with_elution`] with optional cross-run pooling for `quant.quant_confidence`
 /// (`read_confidence`: empirical fragment area sums `t_sum`, unnormalised pooled elution
-/// profile sums `gbar_sum`, and cross-run median `peak_hwhm`).
+/// profile sums `gbar_sum`, and cross-run median `peak_hwhm`) and optional global label-free
+/// instrument fragment transfer calibration (`read_frag_cal`: `quant.pattern_frag_cal`).
 pub fn fit_pattern_with_options(
     fragment_tables: &[String],
     keep_areas: bool,
     read_coelution: bool,
     read_profile: bool,
     read_confidence: bool,
+    read_frag_cal: bool,
 ) -> Result<Option<PatternFit>> {
     let want_coel = read_coelution || read_confidence;
     let want_prof = read_profile || read_confidence;
@@ -993,6 +1191,8 @@ pub fn fit_pattern_with_options(
     let mut g_acc: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
     let mut t_acc: BTreeMap<u32, (f64, BTreeMap<String, f64>)> = BTreeMap::new();
     let mut hwhm_acc: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
+    // (cid -> fname -> (sum_area, pred, mz)) for label-free global fragment transfer calibration
+    let mut calib_acc: BTreeMap<u32, BTreeMap<String, (f64, f64, f64)>> = BTreeMap::new();
     for path in fragment_tables {
         let t = TableFile::open(path)?;
         let need = |col: &str| -> anyhow::Error {
@@ -1034,6 +1234,12 @@ pub fn fit_pattern_with_options(
         } else {
             None
         };
+        let calib_cols =
+            if read_frag_cal && t.has_column("predicted_intensity") && t.has_column("frag_mz") {
+                Some((t.f32("predicted_intensity")?, t.f32("frag_mz")?))
+            } else {
+                None
+            };
         // One block per candidate: a candidate's rows are contiguous, and a repeated
         // candidate (a second scored row of it) is read once.
         let mut run: Vec<CandidateRun> = Vec::new();
@@ -1063,6 +1269,18 @@ pub fn fit_pattern_with_options(
                     if read_confidence && area[r].is_finite() && area[r] > 0.0 {
                         sum_a += area[r];
                         uniq_pos.push((r, area[r]));
+                    }
+                    if let Some((cp, cmz)) = &calib_cols {
+                        if obs[r] && area[r].is_finite() && area[r] > 0.0 {
+                            let pv = cp[r] as f64;
+                            let mv = cmz[r] as f64;
+                            if pv > 0.0 && pv.is_finite() && mv.is_finite() {
+                                let cmap = calib_acc.entry(c).or_default();
+                                cmap.entry(name[r].clone())
+                                    .and_modify(|e| e.0 += area[r])
+                                    .or_insert((area[r], pv, mv));
+                            }
+                        }
                     }
                 }
                 observed.entry(c).or_default();
@@ -1178,6 +1396,38 @@ pub fn fit_pattern_with_options(
             }
         }
     }
+    let frag_cal = if read_frag_cal && !calib_acc.is_empty() {
+        let grouped: Vec<Vec<FragCalObs>> = calib_acc
+            .into_values()
+            .filter(|m| m.len() >= 5)
+            .map(|m| {
+                m.into_iter()
+                    .map(|(nm, (a, p, mz))| {
+                        let (iy, iz2) = frag_flags(&nm);
+                        (a, p, mz, iy, iz2)
+                    })
+                    .collect()
+            })
+            .collect();
+        match fit_global_frag_cal(&grouped) {
+            Some((beta, nc, nf)) => {
+                tracing::info!(
+                    n_cands = nc,
+                    n_frags = nf,
+                    gamma = format!("{:.4}", beta[0]),
+                    b_mz = format!("{:+.4}", beta[1]),
+                    b_mz2 = format!("{:+.4}", beta[2]),
+                    b_y = format!("{:+.4}", beta[3]),
+                    b_z2 = format!("{:+.4}", beta[4]),
+                    "quant: fitted label-free global fragment transfer model"
+                );
+                Some(beta)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     Ok(Some(PatternFit {
         phi,
         dt,
@@ -1191,6 +1441,7 @@ pub fn fit_pattern_with_options(
         t_sum: t_acc,
         gbar_sum,
         med_hwhm,
+        frag_cal,
     }))
 }
 
@@ -1263,7 +1514,7 @@ fn fit_huber_confidence(a: &[f64], t: &[f64], fw: &[f64], phi: f64) -> (f64, f64
                 continue;
             }
             let mu = c * t[f];
-            let var = noise_var(mu, phi, PATTERN_KAPPA, 1.0).max(1e-30);
+            let var = noise_var(mu, phi, 1.0).max(1e-30);
             let z = ((a[f] - mu) / var.sqrt()).abs();
             w[f] = if z <= PATTERN_HUBER {
                 1.0
@@ -1291,7 +1542,7 @@ fn fit_huber_confidence(a: &[f64], t: &[f64], fw: &[f64], phi: f64) -> (f64, f64
         1.0
     };
     let n_eff = if sum_wp2 > 1e-30 {
-        ((sum_wp * sum_wp) / sum_wp2).clamp(0.1, 10.0)
+        ((sum_wp * sum_wp) / sum_wp2).clamp(0.1, PATTERN_FRAGMENTS as f64)
     } else {
         1.0
     };
@@ -2310,5 +2561,92 @@ mod tests {
         assert_eq!(aggregate_precursor_confidence(&[]), None);
         let single = aggregate_precursor_confidence(&[0.73]).unwrap();
         assert!((single - 0.73).abs() < 1e-12);
+    }
+
+    #[test]
+    fn global_frag_cal_recovers_instrument_transfer_and_skips_tiny_pools() {
+        // Below 100 candidates -> None.
+        let tiny = vec![vec![(10.0, 1.0, 500.0, true, false); 6]; 20];
+        assert!(fit_global_frag_cal(&tiny).is_none());
+
+        // Synthetic 150 candidates with known global transfer beta + per-candidate abundance
+        // and one outlier fragment on every fifth candidate.
+        let truth = [1.12f64, 0.25, -0.18, 0.30, -0.45];
+        let mut by_cand = Vec::with_capacity(150);
+        for c in 0..150usize {
+            let log_scale = 8.0 + 0.02 * (c as f64);
+            let mut frags = Vec::with_capacity(7);
+            for f in 0..7usize {
+                let pred = 0.05 + 0.15 * (((c + f * 3) % 7) as f64 + 1.0);
+                let mz = 250.0 + 180.0 * (f as f64) + 7.0 * ((c % 5) as f64);
+                let is_y = (f + c) % 2 == 0;
+                let is_z2 = f == 5 || (f == 6 && c % 3 == 0);
+                let m = (mz - 600.0) / 500.0;
+                let mut ln_a = log_scale
+                    + truth[0] * pred.ln()
+                    + truth[1] * m
+                    + truth[2] * m * m
+                    + truth[3] * if is_y { 1.0 } else { 0.0 }
+                    + truth[4] * if is_z2 { 1.0 } else { 0.0 };
+                // Inject one big outlier on candidate % 5 == 0, fragment 0 (trimmed by |d-med|<1.5).
+                if c % 5 == 0 && f == 0 {
+                    ln_a += 4.0;
+                }
+                frags.push((ln_a.exp(), pred, mz, is_y, is_z2));
+            }
+            by_cand.push(frags);
+        }
+        let (beta, n_cands, n_frags) = fit_global_frag_cal(&by_cand).unwrap();
+        assert_eq!(n_cands, 150);
+        assert!(n_frags >= 950);
+        for (i, (&got, &want)) in beta.iter().zip(&truth).enumerate() {
+            assert!(
+                (got - want).abs() < 0.03,
+                "beta[{i}] got={got:.4} want={want:.4}"
+            );
+        }
+
+        // calibrated_pred transforms raw pred so pattern_intensity() matches exp(beta . x) up to
+        // a per-candidate multiplicative constant.
+        let fit = PatternFit {
+            frag_cal: Some(truth),
+            ..Default::default()
+        };
+        let pred = [0.8f32, 0.4, 0.3, 0.2];
+        let mz = [400.0f32, 700.0, 900.0, 500.0];
+        let names = ["y5", "b4", "y8^2", "b6_2"];
+        let cal = fit.calibrated_pred(&pred, &mz, &names).unwrap();
+        let pat = pattern_intensity(&cal);
+        let expected: Vec<f64> = (0..4)
+            .map(|f| {
+                let m = (mz[f] as f64 - 600.0) / 500.0;
+                let (iy, iz2) = frag_flags(names[f]);
+                (truth[0] * (pred[f] as f64).ln()
+                    + truth[1] * m
+                    + truth[2] * m * m
+                    + truth[3] * if iy { 1.0 } else { 0.0 }
+                    + truth[4] * if iz2 { 1.0 } else { 0.0 })
+                .exp()
+            })
+            .collect();
+        let ratio0 = pat[0] / expected[0];
+        for f in 1..4 {
+            let r = pat[f] / expected[f];
+            assert!(
+                (r / ratio0 - 1.0).abs() < 1e-5,
+                "slot {f} ratio mismatch: {r} vs {ratio0}"
+            );
+        }
+
+        // Fragments beyond [200, 1350] m/z are clamped to the boundary so the quadratic term
+        // cannot blow up on heavy or ultra-light fragments.
+        let extreme_pred = [0.5f32, 0.5, 0.5, 0.5];
+        let extreme_mz = [1350.0f32, 1900.0, 200.0, 100.0];
+        let extreme_names = ["y9", "y9", "b2", "b2"];
+        let extreme_cal = fit
+            .calibrated_pred(&extreme_pred, &extreme_mz, &extreme_names)
+            .unwrap();
+        assert!((extreme_cal[0] - extreme_cal[1]).abs() < 1e-6);
+        assert!((extreme_cal[2] - extreme_cal[3]).abs() < 1e-6);
     }
 }

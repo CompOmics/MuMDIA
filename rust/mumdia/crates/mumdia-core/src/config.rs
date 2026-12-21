@@ -4112,6 +4112,19 @@ pub struct QuantConfig {
     /// "Quantification confidence").
     #[serde(skip_serializing_if = "is_false")]
     pub quant_confidence: bool,
+    /// The pattern rules (`pattern_fit`, `pattern_profile`): fit a label-free 5-parameter global
+    /// instrument fragment transfer curve (`gamma * ln(pred) + b_mz * m + b_mz2 * m^2 +
+    /// b_y * is_y + b_z2 * is_z2`, with `m = clamp((mz - 600) / 500, -0.8, 1.5)`, i.e.
+    /// `200-1350 m/z`) over the first-pass cross-run fragment tables (within-candidate centred
+    /// OLS, outlier-trimmed, ridge-stabilised; requires >= 100 candidates and >= 500 fragments)
+    /// and transform library intensities into instrument-calibrated patterns before the pass-2
+    /// pattern fit. Corrects the systematic slope and mass/ion-type/charge transfer mismatch
+    /// between library predictions and instrument response across Orbitrap, Astral, and timsTOF
+    /// acquisitions. Default `true`; `false` disables global fragment calibration and is omitted
+    /// from canonical JSON. A configuration whose fragment rule is not a pattern rule and that
+    /// does not set the key gets `false`.
+    #[serde(skip_serializing_if = "is_false")]
+    pub pattern_frag_cal: bool,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
     /// configuration: [`Config::from_json`] fills it, and [`Config::resolve_quant_recipe`]
     /// reads it to tell a default that does not fit the rest of the configuration (replaced,
@@ -4133,7 +4146,7 @@ pub struct QuantConfig {
 pub enum PatternElutionKernel {
     /// Disabled: uniform trapezoid integration, omitted from canonical JSON.
     Off,
-    /// Symmetrised flat-top 3-scan core (`alpha = 0.50`), `sqrt(area)` cross-run pooling.
+    /// Symmetrised flat-top 3-scan core (`alpha = 0.35`), `sqrt(area)` cross-run pooling.
     #[default]
     FlatTop,
 }
@@ -4159,6 +4172,7 @@ pub struct QuantExplicit {
     pub pattern_elution_kernel: bool,
     pub pattern_edge_baseline: bool,
     pub quant_confidence: bool,
+    pub pattern_frag_cal: bool,
 }
 
 /// One default of the quantification recipe that [`Config::resolve_quant_recipe`] replaced.
@@ -4431,6 +4445,7 @@ impl QuantConfig {
             pattern_elution_kernel: PatternElutionKernel::Off,
             pattern_edge_baseline: false,
             quant_confidence: false,
+            pattern_frag_cal: false,
             ..QuantConfig::default()
         }
     }
@@ -4509,18 +4524,18 @@ pub enum FragmentSelection {
     /// `--cross-run-from`, a candidate with no positive weighted area), `predicted`
     /// applies, with `top_n_fragments`.
     CrossRun,
-    /// Fit the window samples of the candidate's 10 fragments with the largest library
+    /// Fit the window samples of the candidate's 12 fragments with the largest library
     /// intensity (observed in at least one run of the experiment) to the library pattern
-    /// `predicted_intensity^1.5`, in two robust levels: a rank-1 fragment x time model whose
-    /// cells are winsorised at the model plus one standard deviation, then a fit of the
-    /// winsorised areas to the pattern, both with Huber weights on the excess over the model
-    /// and a noise variance `phi mu + (0.5 mu)^2 + phi^2`. `phi` is one dispersion per
-    /// experiment, the variance over mean of the run-normalised fragment areas of every
-    /// candidate in at least 3 runs, so the rule needs the cross-run step of
-    /// `run-experiment` and at least 3 runs (docs/12, "Profile-centred window and pattern
-    /// fit"). Without the step, or where `phi` cannot be estimated, `predicted` applies,
-    /// with `top_n_fragments`. Needs the scan form of the fixed window and refuses the
-    /// per-run baseline and the envelope; the experiment background
+    /// (calibrated globally by `pattern_frag_cal` when enabled, else `predicted_intensity^1.5`),
+    /// in two robust levels: a rank-1 fragment x time model whose cells are winsorised at the
+    /// model plus 1.25 standard deviations, then a fit of the winsorised areas to the pattern,
+    /// both with Huber weights (`1.25` SD) on deviations from the model and a noise variance
+    /// `phi mu + (0.5 mu)^2 + phi^2`. `phi` is one dispersion per experiment, the variance over
+    /// mean of the run-normalised fragment areas of every candidate in at least 3 runs, so the
+    /// rule needs the cross-run step of `run-experiment` and at least 3 runs (docs/12,
+    /// "Profile-centred window and pattern fit"). Without the step, or where `phi` cannot be
+    /// estimated, `predicted` applies, with `top_n_fragments`. Needs the scan form of the fixed
+    /// window and refuses the per-run baseline and the envelope; the experiment background
     /// (`baseline_source = experiment`, or `baseline_subtract = "auto"` where it applies) is
     /// subtracted from the samples before the profile centre, the fit and its dispersion.
     /// Default since 2026-11-07.
@@ -4638,6 +4653,7 @@ impl Default for QuantConfig {
             pattern_elution_kernel: PatternElutionKernel::FlatTop,
             pattern_edge_baseline: true,
             quant_confidence: true,
+            pattern_frag_cal: true,
             explicit: QuantExplicit::default(),
             resolved: Vec::new(),
         }
@@ -6807,6 +6823,9 @@ impl Config {
             if !q.explicit.quant_confidence {
                 q.quant_confidence = false;
             }
+            if !q.explicit.pattern_frag_cal {
+                q.pattern_frag_cal = false;
+            }
         }
         if q.window_centre != WindowCentre::Profile && !q.explicit.profile_centre_scaled {
             q.profile_centre_scaled = false;
@@ -6995,6 +7014,14 @@ impl Config {
                 "quant.quant_confidence acts in the pattern rules, so it needs \
                  quant.fragment_selection = pattern_fit or pattern_profile (got {:?}); set \
                  quant.quant_confidence = false.",
+                self.quant.fragment_selection
+            )));
+        }
+        if self.quant.pattern_frag_cal && !self.quant.fragment_selection.uses_pattern_fit() {
+            return Err(Invalid(format!(
+                "quant.pattern_frag_cal acts in the pattern rules, so it needs \
+                 quant.fragment_selection = pattern_fit or pattern_profile (got {:?}); set \
+                 quant.pattern_frag_cal = false.",
                 self.quant.fragment_selection
             )));
         }
@@ -8582,6 +8609,7 @@ fn quant_explicit_keys(s: &str) -> QuantExplicit {
         pattern_elution_kernel: has("pattern_elution_kernel"),
         pattern_edge_baseline: has("pattern_edge_baseline"),
         quant_confidence: has("quant_confidence"),
+        pattern_frag_cal: has("pattern_frag_cal"),
     }
 }
 

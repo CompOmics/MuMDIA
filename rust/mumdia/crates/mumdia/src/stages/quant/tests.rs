@@ -2655,6 +2655,7 @@ fn one_pass(tf: &TableFile, wanted: &CidSet, path: &str) -> ChromStore {
     let read = ChromRead {
         cols: &CHROM_COLS,
         has_pred: true,
+        has_mz: false,
         keep_all: false,
         wanted,
         drop: &CidSet::empty(),
@@ -2785,7 +2786,7 @@ fn reading_row_group_by_row_group_reproduces_the_single_pass() {
     assert_eq!(snapshot(&by_span), snapshot(&single));
     // And the planner's own result, whichever path it chose on this machine.
     let planned =
-        load_chromatograms(&ch, true, false, &wanted, &CidSet::empty(), &path, 4).unwrap();
+        load_chromatograms(&ch, true, false, false, &wanted, &CidSet::empty(), &path, 4).unwrap();
     assert_eq!(snapshot(&planned), snapshot(&single));
 
     // The comparison only proves something if a candidate really does straddle a seam,
@@ -2963,6 +2964,7 @@ fn the_row_group_plan_builds_the_single_passes_store_exactly() {
         let read = ChromRead {
             cols: &CHROM_COLS,
             has_pred: true,
+            has_mz: false,
             keep_all: false,
             wanted: &wanted,
             drop: &none,
@@ -2981,6 +2983,7 @@ fn the_row_group_plan_builds_the_single_passes_store_exactly() {
             let planned = load_chromatograms(
                 &plain,
                 true,
+                false,
                 false,
                 &wanted,
                 &CidSet::empty(),
@@ -3176,6 +3179,7 @@ fn band_tables_read_in_order_rebuild_the_pooled_tables_store() {
         let reference = ChromRead {
             cols: &CHROM_COLS,
             has_pred: true,
+            has_mz: false,
             keep_all,
             wanted: &wanted,
             drop: &CidSet::empty(),
@@ -3185,7 +3189,7 @@ fn band_tables_read_in_order_rebuild_the_pooled_tables_store() {
         .unwrap();
         for threads in [1, 4] {
             let (store, ends) =
-                load_chrom_tables(&tables, true, keep_all, &wanted, threads).unwrap();
+                load_chrom_tables(&tables, true, false, keep_all, &wanted, threads).unwrap();
             assert_eq!(
                 snapshot(&store),
                 snapshot(&reference),
@@ -3197,7 +3201,7 @@ fn band_tables_read_in_order_rebuild_the_pooled_tables_store() {
         }
     }
     // The straddling candidate keeps ONE axis across the file seam.
-    let (store, _) = load_chrom_tables(&tables, true, false, &wanted, 1).unwrap();
+    let (store, _) = load_chrom_tables(&tables, true, false, false, &wanted, 1).unwrap();
     let axes: std::collections::HashSet<u32> = (0..store.nrows())
         .filter(|&r| store.cid[r] == 6)
         .map(|r| store.axis_id[r])
@@ -3210,7 +3214,7 @@ fn band_tables_read_in_order_rebuild_the_pooled_tables_store() {
     // Without the losers, the overlap candidates' second copies come back (quant then
     // refuses the run: `quant_from_the_band_tables_writes_the_pooled_runs_bytes`).
     let no_drop: Vec<ChromTable> = tables.iter().map(|t| ChromTable::whole(&t.path)).collect();
-    let (all, _) = load_chrom_tables(&no_drop, true, false, &wanted, 1).unwrap();
+    let (all, _) = load_chrom_tables(&no_drop, true, false, false, &wanted, 1).unwrap();
     assert_eq!(
         all.nrows(),
         store.nrows() + 6,
@@ -3672,6 +3676,7 @@ fn a_v2_chromatogram_table_builds_the_v1_store_and_quantities_at_every_group_siz
                 let store = load_chromatograms(
                     &ch,
                     true,
+                    false,
                     keep_all,
                     &wanted,
                     &CidSet::empty(),
@@ -3745,6 +3750,7 @@ fn the_row_selection_reads_the_kept_rows_of_both_layouts_across_pages_and_groups
         let read = ChromRead {
             cols: &CHROM_COLS,
             has_pred: true,
+            has_mz: false,
             keep_all: false,
             wanted: &wanted,
             drop: &CidSet::empty(),
@@ -3768,6 +3774,7 @@ fn the_row_selection_reads_the_kept_rows_of_both_layouts_across_pages_and_groups
             let planned = load_chromatograms(
                 &plain,
                 true,
+                false,
                 false,
                 &wanted,
                 &CidSet::empty(),
@@ -3971,7 +3978,8 @@ fn a_row_group_outside_the_accepted_ids_is_never_opened() {
 
     // Pruning is a read plan, not a filter: the store is what the full read would
     // have produced.
-    let pruned = load_chromatograms(&ch, true, false, &wanted, &CidSet::empty(), &path, 4).unwrap();
+    let pruned =
+        load_chromatograms(&ch, true, false, false, &wanted, &CidSet::empty(), &path, 4).unwrap();
     let full = one_pass(&ch, &wanted, &path);
     assert_eq!(snapshot(&pruned), snapshot(&full));
     assert_eq!(pruned.nrows(), 2);
@@ -3999,7 +4007,8 @@ fn a_row_group_outside_the_accepted_ids_is_never_opened() {
         "one group, not four, and not the whole file"
     );
     assert_eq!(probe[0].nrows, 4);
-    let empty = load_chromatograms(&ch, true, false, &none, &CidSet::empty(), &path, 4).unwrap();
+    let empty =
+        load_chromatograms(&ch, true, false, false, &none, &CidSet::empty(), &path, 4).unwrap();
     assert_eq!(snapshot(&empty), snapshot(&one_pass(&ch, &none, &path)));
     assert_eq!(empty.nrows(), 0);
     // And the projection is still checked: a multi-group table missing `rt` fails even
@@ -4014,7 +4023,9 @@ fn a_row_group_outside_the_accepted_ids_is_never_opened() {
     w.close().unwrap();
     let bt = TableFile::open(&bad).unwrap();
     assert_eq!(bt.row_group_stats("candidate_id").unwrap().len(), 2);
-    assert!(load_chromatograms(&bt, false, false, &none, &CidSet::empty(), &bad, 4).is_err());
+    assert!(
+        load_chromatograms(&bt, false, false, false, &none, &CidSet::empty(), &bad, 4).is_err()
+    );
 }
 
 #[test]
@@ -4144,9 +4155,17 @@ fn chromatogram_read_arms() {
             };
             let mut run_planned = || {
                 let t = Instant::now();
-                let s =
-                    load_chromatograms(&ch, true, false, wanted, &CidSet::empty(), &path, threads)
-                        .unwrap();
+                let s = load_chromatograms(
+                    &ch,
+                    true,
+                    false,
+                    false,
+                    wanted,
+                    &CidSet::empty(),
+                    &path,
+                    threads,
+                )
+                .unwrap();
                 planned_ms.push(t.elapsed().as_secs_f64() * 1e3);
                 s
             };

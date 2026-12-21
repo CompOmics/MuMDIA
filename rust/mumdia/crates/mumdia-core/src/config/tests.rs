@@ -2280,6 +2280,25 @@ fn quant_confidence_is_on_by_default() {
     assert!(conf_only.quant.needs_pass1_elution());
 }
 
+#[test]
+fn pattern_frag_cal_is_on_by_default() {
+    let d = Config::default();
+    assert!(d.quant.pattern_frag_cal);
+    assert!(d.canonical_json().contains(r#""pattern_frag_cal":true"#));
+    let off = Config::from_json(r#"{"quant":{"pattern_frag_cal":false}}"#).unwrap();
+    assert!(!off.canonical_json().contains("pattern_frag_cal"));
+    let err = Config::from_json(
+        r#"{"quant":{"pattern_frag_cal":true,"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("quant.pattern_frag_cal"), "{err}");
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert!(!other.quant.pattern_frag_cal);
+}
+
 /// The profile-centred window, the pattern rules and the stable-set normalisation parse,
 /// stay out of the canonical configuration at their defaults, and are refused where their
 /// window or their inputs do not exist.

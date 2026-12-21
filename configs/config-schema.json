@@ -4238,6 +4238,19 @@
       "source_struct": "QuantConfig"
     },
     {
+      "path": "quant.pattern_frag_cal",
+      "name": "pattern_frag_cal",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "The pattern rules (`pattern_fit`, `pattern_profile`): fit a label-free 5-parameter global instrument fragment transfer curve (`gamma * ln(pred) + b_mz * m + b_mz2 * m^2 + b_y * is_y + b_z2 * is_z2`, with `m = clamp((mz - 600) / 500, -0.8, 1.5)`, i.e. `200-1350 m/z`) over the first-pass cross-run fragment tables (within-candidate centred OLS, outlier-trimmed, ridge-stabilised; requires >= 100 candidates and >= 500 fragments) and transform library intensities into instrument-calibrated patterns before the pass-2 pattern fit. Corrects the systematic slope and mass/ion-type/charge transfer mismatch between library predictions and instrument response across Orbitrap, Astral, and timsTOF acquisitions. Default `true`; `false` disables global fragment calibration and is omitted from canonical JSON. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `false`.",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
       "path": "mbr.strategy",
       "name": "strategy",
       "section": "mbr",

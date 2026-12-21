@@ -3196,6 +3196,7 @@ fn real_main() -> Result<()> {
                         cfg.quant.pattern_coelution_weight,
                         cfg.quant.uses_elution_kernel() || cfg.quant.pattern_edge_baseline,
                         cfg.quant.quant_confidence,
+                        cfg.quant.pattern_frag_cal,
                     )?;
                 }
                 Some(fit)
