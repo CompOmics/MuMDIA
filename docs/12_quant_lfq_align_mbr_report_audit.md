@@ -1074,7 +1074,8 @@ that `extract` copies from the searched library into `chromatograms.parquet`. It
 pattern `p[f] = predicted_intensity^1.5` of `pattern_fit` and `pattern_profile`, the ranking
 key of `predicted`, and what picks the six fragments of the profile-centred window. After a
 second pass the searched library is the empirical one, and under
-`mbr.second_pass_empirical_spectra = shrink` (the default) or `replace` its intensities are
+`mbr.second_pass_empirical_spectra = shrink` (the default from 0.20.0 to 0.20.1; `off` since
+0.21.0) or `replace` its intensities are
 the cross-run median of what the first pass observed. A fragment that carries interference in
 most runs then has the interference in its pattern, and the fit no longer down-weights it.
 
