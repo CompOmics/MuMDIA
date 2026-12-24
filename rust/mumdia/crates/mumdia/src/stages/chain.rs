@@ -63,6 +63,8 @@ pub struct PassExtras<'a> {
     pub mass_cal: Option<&'a str>,
     /// Pre-fitted first-pass empirical RT curve and apex prior for the second pass.
     pub empirical_rt: Option<&'a crate::stages::second_pass::EmpiricalRunRt>,
+    /// Pre-fitted first-pass empirical 1/K0 calibration for the second pass (4D runs).
+    pub empirical_im: Option<&'a crate::stages::second_pass::EmpiricalRunIm>,
 }
 
 /// The chain's outputs, by path.
@@ -408,7 +410,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
     // `anchor_q_ladder` on a seed short of anchors (`rt_im_train::plan_anchors`).
     // Skip on 3D empirical Pass-2 runs, where RT calibration uses first-pass rescored anchors.
     let has_im = crate::instrument::spectra_has_im(&co.ms2);
-    let plan = if extras.empirical_rt.is_some() && !has_im {
+    let plan = if extras.empirical_rt.is_some() && (!has_im || extras.empirical_im.is_some()) {
         None
     } else {
         Some(rt_im_train::plan_anchors(seed, &cfg.rt_im_train)?)
@@ -451,7 +453,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
     // In memory as well as on disk: extract reads the same library, so it takes the fitted
     // windows as they are instead of decoding the table written here
     // (`rt_im_train::RtWindows`). The file stays the artifact.
-    let (w, fitted_windows) = rt_im_train::run_in_memory_with_empirical_rt(
+    let (w, fitted_windows) = rt_im_train::run_in_memory_with_empirical(
         rt_im_train::RtImTrainParams {
             precursor_span: None,
             anchor_irt_from_seed: false,
@@ -474,6 +476,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
             im_psms: recal.as_ref().map(|r| r.psms.as_str()),
         },
         extras.empirical_rt,
+        extras.empirical_im,
     )?;
     keep(
         &mut manifest,
@@ -556,6 +559,7 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
     if let Some(emp) = extras.empirical_rt {
         if emp.summary.apex_rt_prior_s > 0.0 {
             ext_cfg.apex_rt_prior_s = emp.summary.apex_rt_prior_s;
+            ext_cfg.empirical_rt_prior = true;
             if let Some(tol) = emp.summary.apex_count_tol {
                 ext_cfg.apex_count_tol = tol;
             }
@@ -606,6 +610,14 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
     drop(lent_ms2);
     // The rebuilt chromatograms and the patched psms_extracted, when retrace runs; the
     // centroid table is deleted once it is read.
+    let repick_rt_prior_sigma = if ext_cfg.empirical_rt_prior {
+        ext_cfg.apex_rt_prior_s
+    } else {
+        0.0
+    };
+    let repick_im_prior_sigma = extras
+        .empirical_im
+        .map_or(0.0, |ei| (2.0 * ei.sigma_mad_im).clamp(0.005, 0.015));
     let retraced = retrace::run_if_enabled(
         raw.as_deref(),
         cfg,
@@ -618,6 +630,8 @@ pub fn extract_to_compete(p: ChainParams) -> Result<ChainOutputs> {
             library_precursors: lib_p,
             mass_cal: &mass_cal,
             out: &chrom,
+            repick_rt_prior_sigma,
+            repick_im_prior_sigma,
         },
     )?;
     // `output.retain = results` keeps no run_windows in any outcome, and nothing after

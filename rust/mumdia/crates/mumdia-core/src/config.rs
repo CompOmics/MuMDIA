@@ -2669,6 +2669,12 @@ pub struct ExtractConfig {
     /// psms_extracted v8). Never read from a configuration file.
     #[serde(skip)]
     pub q1_dec_features: bool,
+    /// Set by the second-pass chain when `apex_rt_prior_s` was supplied by first-pass
+    /// empirical RT calibration (`mbr.second_pass_empirical_rt`). Gates the floor-protected
+    /// top-K peak enumeration prior so manual first-pass `extract.apex_rt_prior_s` settings
+    /// never change Pass-1 enumeration behaviour. Never read from a configuration file.
+    #[serde(skip)]
+    pub empirical_rt_prior: bool,
     /// Fewest consecutive scan groups over which `presence_min_coelution` fragments must be
     /// present (the co-elution run) for a candidate to be accepted; values below 1 read as 1.
     /// `min_coelution_run` floors the same run, so the larger of the two applies.
@@ -3251,6 +3257,7 @@ impl Default for ExtractConfig {
             q1_precursor: false,
             q1_multiscale: false,
             q1_dec_features: false,
+            empirical_rt_prior: false,
             fixed_scan_window: 2,
             frag_tol_ppm: 20.0,
             prec_tol_ppm: None,
@@ -4115,14 +4122,15 @@ pub struct QuantConfig {
     /// The pattern rules (`pattern_fit`, `pattern_profile`): fit a label-free 5-parameter global
     /// instrument fragment transfer curve (`gamma * ln(pred) + b_mz * m + b_mz2 * m^2 +
     /// b_y * is_y + b_z2 * is_z2`, with `m = clamp((mz - 600) / 500, -0.8, 1.5)`, i.e.
-    /// `200-1350 m/z`) over the first-pass cross-run fragment tables (within-candidate centred
-    /// OLS, outlier-trimmed, ridge-stabilised; requires >= 100 candidates and >= 500 fragments)
-    /// and transform library intensities into instrument-calibrated patterns before the pass-2
-    /// pattern fit. Corrects the systematic slope and mass/ion-type/charge transfer mismatch
-    /// between library predictions and instrument response across Orbitrap, Astral, and timsTOF
-    /// acquisitions. Default `true`; `false` disables global fragment calibration and is omitted
-    /// from canonical JSON. A configuration whose fragment rule is not a pattern rule and that
-    /// does not set the key gets `false`.
+    /// `200-1350 m/z`) over the first-pass cross-run
+    /// fragment tables (within-candidate centred OLS, outlier-trimmed, ridge-stabilised;
+    /// requires >= 100 candidates and >= 500 fragments) and transform library intensities into
+    /// instrument-calibrated patterns before the pass-2 pattern fit. Corrects the systematic
+    /// slope and mass/ion-type/charge transfer mismatch between library predictions and
+    /// instrument response across Orbitrap, Astral, and timsTOF acquisitions. Default `true`;
+    /// `false` disables global fragment calibration and is omitted from canonical JSON. A
+    /// configuration whose fragment rule is not a pattern rule and that does not set the key
+    /// gets `false`.
     #[serde(skip_serializing_if = "is_false")]
     pub pattern_frag_cal: bool,
     /// Which keys of the quantification recipe the configuration file set. Not part of the
@@ -4721,14 +4729,39 @@ pub struct MbrConfig {
     /// clears an `"auto"` to null.
     pub python: Option<String>,
     /// Under `strategy = second_pass`: the `rescore.prefilter_keep_decoys` of the
-    /// second-pass rescore only (0 = no prefilter there). Unset, the second pass uses
-    /// `rescore.prefilter_keep_decoys` like the first. The first pass pools every candidate
-    /// of every run (59M and 106M PSMs on 18- and 27-run Astral experiments) and needs the
-    /// cut for memory; the second-pass pool holds the empirical library's candidates (6.6M
-    /// and 4.1M PSMs on the same two), where the cut cost 4.2-4.8% of the precursors on a plate of
-    /// single cells. Must be in [0, 1). Left out of the canonical configuration when unset.
+    /// second-pass rescore only (`0.0` disables the prefilter unconditionally there). Unset
+    /// (`null`, the default), the second pass inherits `rescore.prefilter_keep_decoys` (0.35),
+    /// gated by `mbr.second_pass_prefilter_min_psms` (default 5,000,000) so small and medium
+    /// cohorts skip prefiltering while very large multi-hundred-run cohorts keep the memory
+    /// ceiling. Must be in `[0, 1)`. Left out of the canonical configuration when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub second_pass_prefilter_keep_decoys: Option<f64>,
+    /// Under `strategy = second_pass`: the `rescore.prefilter_min_psms` of the second-pass
+    /// rescore only (default `5_000_000`). The first pass pools the full library across every
+    /// run and prefilters above 1,000,000 PSMs for memory; the second pass searches only the
+    /// compact empirical library, where prefiltering 0.5-2M-PSM cohorts discarded real
+    /// recoveries (+500 to +860 precursors/run across 3D and 4D acquisitions at unchanged
+    /// blank/absent-species FDR). Raising the threshold to 5,000,000 PSMs lets typical
+    /// small/medium cohorts pass whole while automatically preserving prefiltering and peak-RSS
+    /// protection on large 50-500-run cohorts. Set to `null` to inherit
+    /// `rescore.prefilter_min_psms`. Left out of the canonical configuration when `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_pass_prefilter_min_psms: Option<usize>,
+    /// Under `strategy = second_pass`: the `rescore.train_fdr` of the second-pass rescore only
+    /// (first pass stays at `rescore.train_fdr`). Default `0.02`: the empirical library is
+    /// enriched for genuinely present precursors, so selecting training positives at 2% FDR
+    /// gives the semi-supervised classifier more weak/diluted true examples while keeping
+    /// training-set noise low on sparse or blank-heavy cohorts (at unchanged reported 1%
+    /// q-values and zero extra runtime). Set to `null` to inherit `rescore.train_fdr`. Must be
+    /// finite and in `(0, 1]`. Left out of canonical configuration when `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_pass_train_fdr: Option<f64>,
+    /// Under `strategy = second_pass`: the `rescore.seeds` of the second-pass rescore only.
+    /// Unset (`null`, the default), the second pass inherits `rescore.seeds`. Setting e.g. `2`
+    /// ensembles multiple NN seeds in the smaller second pass without multiplying first-pass
+    /// training time. Must be >= 1. Left out of canonical configuration when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_pass_seeds: Option<usize>,
     /// Under `strategy = second_pass`: the `extract.gate_support_min` of the second-pass
     /// extraction only (0 = no support gate there). Unset (the default), it is 0 when a run of
     /// the experiment carries per-peak 1/K0 (part of the diaPASEF default), and otherwise the
@@ -4782,11 +4815,14 @@ pub struct MbrConfig {
     /// Under `strategy = second_pass`: fit each run's second-pass `consensus_irt -> run_rt`
     /// mapping directly from first-pass confident target anchors (`run_psm_q <= q_anchor`,
     /// preferring precursors observed in >= 2 runs when at least 200 are available) using an
-    /// 80-bin monotone binned-median curve, with hard extraction half-width
+    /// adaptive monotone binned-median curve (`clamp(n / 150, 80, 400)` bins) refined over two
+    /// consensus-RT iterations, with hard extraction half-width
     /// `max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))` and without re-fitting seed
     /// LOESS, composition correction, or widen-only local windows. Runs with fewer than 200
-    /// first-pass anchors fall back to `rt-im-train`. On 4D ion-mobility runs, 1/K0
-    /// calibration runs unchanged. Default `true`.
+    /// first-pass anchors fall back to `rt-im-train`. On 4D ion-mobility runs, also fits each
+    /// run's empirical Pass-1 `consensus_im -> run_im` offset plus an adaptive 5-30 bin
+    /// RT-dependent TIMS drift curve and supplies floor-protected RT and 1/K0 priors to top-K
+    /// peak enumeration and `retrace.repick`. Default `true`.
     pub second_pass_empirical_rt: bool,
     /// Minimum hard RT extraction half-width (seconds) under `second_pass_empirical_rt = true`
     /// (`w_rt = max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))`), preserving
@@ -4851,6 +4887,9 @@ impl Default for MbrConfig {
             consensus_corr_min: 0.0,
             python: None,
             second_pass_prefilter_keep_decoys: None,
+            second_pass_prefilter_min_psms: Some(5_000_000),
+            second_pass_train_fdr: Some(0.02),
+            second_pass_seeds: None,
             second_pass_gate_support_min: None,
             first_pass_flag: false,
             second_pass_gate_min_score: Some(0.0),
@@ -7339,6 +7378,16 @@ impl Config {
                 ));
             }
         }
+        if let Some(v) = self.mbr.second_pass_train_fdr {
+            if !v.is_finite() || v <= 0.0 || v > 1.0 {
+                return Err(Invalid(
+                    "mbr.second_pass_train_fdr must be finite and in (0, 1].".into(),
+                ));
+            }
+        }
+        if self.mbr.second_pass_seeds == Some(0) {
+            return Err(Invalid("mbr.second_pass_seeds must be >= 1.".into()));
+        }
         if self
             .mbr
             .second_pass_gate_support_min
@@ -7443,6 +7492,31 @@ impl Config {
             tracing::warn!(
                 strategy = ?self.mbr.strategy,
                 "mbr.second_pass_prefilter_keep_decoys is set but mbr.strategy is not \
+                 second_pass: there is no second-pass rescore, and the setting has no effect"
+            );
+        }
+        if self.mbr.strategy != MbrStrategy::SecondPass
+            && self.mbr.second_pass_prefilter_min_psms != d.second_pass_prefilter_min_psms
+        {
+            tracing::warn!(
+                strategy = ?self.mbr.strategy,
+                "mbr.second_pass_prefilter_min_psms is set but mbr.strategy is not \
+                 second_pass: there is no second-pass rescore, and the setting has no effect"
+            );
+        }
+        if self.mbr.strategy != MbrStrategy::SecondPass
+            && self.mbr.second_pass_train_fdr != d.second_pass_train_fdr
+        {
+            tracing::warn!(
+                strategy = ?self.mbr.strategy,
+                "mbr.second_pass_train_fdr is set but mbr.strategy is not \
+                 second_pass: there is no second-pass rescore, and the setting has no effect"
+            );
+        }
+        if self.mbr.strategy != MbrStrategy::SecondPass && self.mbr.second_pass_seeds.is_some() {
+            tracing::warn!(
+                strategy = ?self.mbr.strategy,
+                "mbr.second_pass_seeds is set but mbr.strategy is not \
                  second_pass: there is no second-pass rescore, and the setting has no effect"
             );
         }
@@ -8541,15 +8615,42 @@ impl Config {
     }
 
     /// The rescore configuration of the second pass: `rescore`, with
-    /// `mbr.second_pass_prefilter_keep_decoys` as its prefilter when that is set.
+    /// `mbr.second_pass_prefilter_keep_decoys`, `mbr.second_pass_prefilter_min_psms`,
+    /// `mbr.second_pass_train_fdr`, and `mbr.second_pass_seeds` applied when set.
     pub fn second_pass_rescore(&self) -> std::borrow::Cow<'_, RescoreConfig> {
-        match self.mbr.second_pass_prefilter_keep_decoys {
-            Some(keep) if keep != self.rescore.prefilter_keep_decoys => {
-                let mut r = self.rescore.clone();
+        let diff_pref = self
+            .mbr
+            .second_pass_prefilter_keep_decoys
+            .is_some_and(|v| v != self.rescore.prefilter_keep_decoys);
+        let diff_min = self
+            .mbr
+            .second_pass_prefilter_min_psms
+            .is_some_and(|v| v != self.rescore.prefilter_min_psms);
+        let diff_fdr = self
+            .mbr
+            .second_pass_train_fdr
+            .is_some_and(|v| v != self.rescore.train_fdr);
+        let diff_seeds = self
+            .mbr
+            .second_pass_seeds
+            .is_some_and(|v| v != self.rescore.seeds);
+        if diff_pref || diff_min || diff_fdr || diff_seeds {
+            let mut r = self.rescore.clone();
+            if let Some(keep) = self.mbr.second_pass_prefilter_keep_decoys {
                 r.prefilter_keep_decoys = keep;
-                std::borrow::Cow::Owned(r)
             }
-            _ => std::borrow::Cow::Borrowed(&self.rescore),
+            if let Some(min_psms) = self.mbr.second_pass_prefilter_min_psms {
+                r.prefilter_min_psms = min_psms;
+            }
+            if let Some(fdr) = self.mbr.second_pass_train_fdr {
+                r.train_fdr = fdr;
+            }
+            if let Some(seeds) = self.mbr.second_pass_seeds {
+                r.seeds = seeds;
+            }
+            std::borrow::Cow::Owned(r)
+        } else {
+            std::borrow::Cow::Borrowed(&self.rescore)
         }
     }
 

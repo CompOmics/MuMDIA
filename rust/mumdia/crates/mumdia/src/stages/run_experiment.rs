@@ -205,14 +205,17 @@ fn second_pass_result(
     match second {
         Some(sp) => {
             let scored = d("scored_combined.parquet");
-            // `mbr.second_pass_prefilter_keep_decoys`, when set, is this rescore's prefilter.
+            // Second-pass rescore overrides (`mbr.second_pass_prefilter_*`, `train_fdr`, `seeds`).
             let second_rescore = cfg.second_pass_rescore();
-            if cfg.mbr.second_pass_prefilter_keep_decoys.is_some() {
+            if cfg.mbr.second_pass_prefilter_keep_decoys.is_some()
+                || cfg.mbr.second_pass_prefilter_min_psms.is_some()
+            {
                 info!(
                     keep_decoys = second_rescore.prefilter_keep_decoys,
-                    first_pass = cfg.rescore.prefilter_keep_decoys,
-                    "run-experiment: second-pass rescore prefilter from \
-                     mbr.second_pass_prefilter_keep_decoys"
+                    min_psms = second_rescore.prefilter_min_psms,
+                    first_pass_keep_decoys = cfg.rescore.prefilter_keep_decoys,
+                    first_pass_min_psms = cfg.rescore.prefilter_min_psms,
+                    "run-experiment: second-pass rescore prefilter settings"
                 );
             }
             let written = rescore::run_hashed(rescore::RescoreParams {
@@ -452,6 +455,7 @@ fn search_second_pass(
         }
         extras.trace_pad = second_pass_trace_pad(cfg, &names[i]);
         extras.empirical_rt = library.run_rt.get(&(i as u32));
+        extras.empirical_im = library.run_im.get(&(i as u32));
         if let Some(emp) = extras.empirical_rt {
             let s = emp.summary;
             info!(

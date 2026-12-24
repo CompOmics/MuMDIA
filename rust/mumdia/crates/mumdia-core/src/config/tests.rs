@@ -296,45 +296,88 @@ fn cross_run_normalisation_defaults_stay_out_of_the_canonical_json() {
     }
 }
 
-/// `mbr.second_pass_prefilter_keep_decoys` unset leaves the canonical configuration as it
-/// was and gives the second pass `rescore` itself; set, it replaces only the prefilter of
-/// the second-pass rescore, and it is validated like `rescore.prefilter_keep_decoys`.
+/// `mbr.second_pass_prefilter_keep_decoys`, `mbr.second_pass_prefilter_min_psms`,
+/// `mbr.second_pass_train_fdr`, and `mbr.second_pass_seeds` override only the second-pass
+/// rescore, stay absent from the canonical configuration when unset (`null`), and are
+/// validated like their `rescore.*` counterparts.
 #[test]
 fn second_pass_prefilter_overrides_only_the_second_pass_and_is_absent_when_unset() {
     let c = Config::default();
     assert_eq!(c.mbr.second_pass_prefilter_keep_decoys, None);
-    assert!(!c.canonical_json().contains("second_pass_prefilter"));
+    assert_eq!(c.mbr.second_pass_prefilter_min_psms, Some(5_000_000));
+    assert_eq!(c.mbr.second_pass_train_fdr, Some(0.02));
+    assert_eq!(c.mbr.second_pass_seeds, None);
+    let canon = c.canonical_json();
+    assert!(!canon.contains("second_pass_prefilter_keep_decoys"));
+    assert!(canon.contains(r#""second_pass_prefilter_min_psms":5000000"#));
+    assert!(canon.contains(r#""second_pass_train_fdr":0.02"#));
+    assert!(!canon.contains("second_pass_seeds"));
+    let p2 = c.second_pass_rescore();
+    assert_eq!(p2.prefilter_keep_decoys, c.rescore.prefilter_keep_decoys);
+    assert_eq!(p2.prefilter_min_psms, 5_000_000);
+    assert_eq!(p2.train_fdr, 0.02);
+    assert_eq!(p2.seeds, c.rescore.seeds);
+    assert_eq!(c.rescore.prefilter_keep_decoys, 0.35);
+    assert_eq!(c.rescore.prefilter_min_psms, 1_000_000);
+    assert_eq!(c.rescore.train_fdr, 0.01);
+    assert_eq!(p2.folds, c.rescore.folds);
+
+    // Explicit `null` opts out to inherit `rescore.*` and omits the keys from canonical JSON.
+    let inherit = Config::from_json(
+        r#"{"mbr":{"second_pass_prefilter_keep_decoys":null,"second_pass_prefilter_min_psms":null,"second_pass_train_fdr":null,"second_pass_seeds":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(inherit.mbr.second_pass_prefilter_keep_decoys, None);
+    assert_eq!(inherit.mbr.second_pass_prefilter_min_psms, None);
+    assert_eq!(inherit.mbr.second_pass_train_fdr, None);
+    assert_eq!(inherit.mbr.second_pass_seeds, None);
+    let ic = inherit.canonical_json();
+    assert!(!ic.contains("second_pass_prefilter"));
+    assert!(!ic.contains("second_pass_train_fdr"));
+    assert!(!ic.contains("second_pass_seeds"));
     assert!(matches!(
-        c.second_pass_rescore(),
+        inherit.second_pass_rescore(),
         std::borrow::Cow::Borrowed(_)
     ));
 
-    let mut off = Config::default();
-    off.mbr.second_pass_prefilter_keep_decoys = Some(0.0);
-    assert!(off.validate().is_ok());
-    assert!(off
-        .canonical_json()
-        .contains(r#""second_pass_prefilter_keep_decoys":0.0"#));
-    let p2 = off.second_pass_rescore();
-    assert_eq!(p2.prefilter_keep_decoys, 0.0);
-    assert_eq!(off.rescore.prefilter_keep_decoys, 0.35);
-    assert_eq!(p2.folds, off.rescore.folds);
-
     let mut same = Config::default();
     same.mbr.second_pass_prefilter_keep_decoys = Some(same.rescore.prefilter_keep_decoys);
+    same.mbr.second_pass_prefilter_min_psms = Some(same.rescore.prefilter_min_psms);
+    same.mbr.second_pass_train_fdr = Some(same.rescore.train_fdr);
+    same.mbr.second_pass_seeds = Some(same.rescore.seeds);
     assert!(matches!(
         same.second_pass_rescore(),
         std::borrow::Cow::Borrowed(_)
     ));
+
+    let seeded = Config::from_json(r#"{"mbr":{"second_pass_seeds":2}}"#).unwrap();
+    assert_eq!(seeded.mbr.second_pass_seeds, Some(2));
+    assert!(seeded.canonical_json().contains(r#""second_pass_seeds":2"#));
+    assert_eq!(seeded.second_pass_rescore().seeds, 2);
+    assert_eq!(seeded.rescore.seeds, 1);
 
     for bad in [1.0, -0.1, f64::NAN] {
         let mut c = Config::default();
         c.mbr.second_pass_prefilter_keep_decoys = Some(bad);
         assert!(c.validate().is_err(), "{bad} accepted");
     }
-    let parsed: MbrConfig =
-        serde_json::from_str(r#"{"second_pass_prefilter_keep_decoys": 0.5}"#).unwrap();
+    for bad in [0.0, -0.05, 1.1, f64::NAN, f64::INFINITY] {
+        let mut c = Config::default();
+        c.mbr.second_pass_train_fdr = Some(bad);
+        assert!(c.validate().is_err(), "{bad} accepted");
+    }
+    let mut bad_seeds = Config::default();
+    bad_seeds.mbr.second_pass_seeds = Some(0);
+    assert!(bad_seeds.validate().is_err());
+
+    let parsed: MbrConfig = serde_json::from_str(
+        r#"{"second_pass_prefilter_keep_decoys": 0.5, "second_pass_prefilter_min_psms": 2000000, "second_pass_train_fdr": 0.03, "second_pass_seeds": 3}"#,
+    )
+    .unwrap();
     assert_eq!(parsed.second_pass_prefilter_keep_decoys, Some(0.5));
+    assert_eq!(parsed.second_pass_prefilter_min_psms, Some(2_000_000));
+    assert_eq!(parsed.second_pass_train_fdr, Some(0.03));
+    assert_eq!(parsed.second_pass_seeds, Some(3));
 }
 
 /// `mbr.second_pass_gate_support_min` unset leaves the canonical configuration and the
