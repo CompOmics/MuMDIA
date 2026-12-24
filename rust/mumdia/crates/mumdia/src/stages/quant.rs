@@ -490,6 +490,8 @@ struct ChromStore {
     cid: Vec<u32>,
     name_id: Vec<u32>,
     pred: Vec<f32>,
+    /// Optional fragment m/z (`quant.pattern_frag_cal`), aligned with `cid` when populated.
+    mz: Vec<f32>,
     /// Index into `axis_off`, or [`NO_AXIS`] for an empty trace.
     axis_id: Vec<u32>,
     /// Axis `a` is `axis_vals[axis_off[a]..axis_off[a + 1]]`.
@@ -588,7 +590,20 @@ impl ChromStore {
         Ok(id)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn push(&mut self, cid: u32, name: &str, pred: f32, rt: &[f32], inten: &[f32]) -> Result<()> {
+        self.push_with_mz(cid, name, pred, None, rt, inten)
+    }
+
+    fn push_with_mz(
+        &mut self,
+        cid: u32,
+        name: &str,
+        pred: f32,
+        mz: Option<f32>,
+        rt: &[f32],
+        inten: &[f32],
+    ) -> Result<()> {
         // The shared-axis profile in [`peak_window`] is sized from the AXIS and indexed by
         // the INTENSITY position, and `fixed_window_indices` slices the intensities with
         // indices taken from the RT trace. `run` refuses a mismatched row while it can
@@ -604,6 +619,9 @@ impl ChromStore {
         self.cid.push(cid);
         self.name_id.push(name_id);
         self.pred.push(pred);
+        if let Some(m) = mz {
+            self.mz.push(m);
+        }
         self.axis_id.push(axis_id);
         self.int_vals.extend_from_slice(inten);
         self.int_off.push(self.int_vals.len());
@@ -707,6 +725,7 @@ impl ChromStore {
         self.int_vals.extend_from_slice(&other.int_vals);
         self.cid.extend_from_slice(&other.cid);
         self.pred.extend_from_slice(&other.pred);
+        self.mz.extend_from_slice(&other.mz);
         self.name_id
             .extend(other.name_id.iter().map(|&id| name_map[id as usize]));
         self.axis_id.extend(other.axis_id.iter().map(|&id| {
@@ -745,6 +764,10 @@ impl ChromStore {
 
     fn inten(&self, row: usize) -> &[f32] {
         &self.int_vals[self.int_off[row]..self.int_off[row + 1]]
+    }
+
+    fn mz(&self, row: usize) -> f32 {
+        self.mz.get(row).copied().unwrap_or(f32::NAN)
     }
 
     /// The number of points of axis `id` (0 for [`NO_AXIS`]), or `None` when `id` names
@@ -1700,9 +1723,11 @@ fn chrom_byte_readers(path: &str, nrows: usize, widest: usize) -> usize {
 /// two runs is therefore a function of `threads` and of the writer's row-group size, and
 /// neither may reach the output: [`ChromStore::append`] rebuilds the single pass's store
 /// exactly, axis ids included, which is what makes that safe.
+#[allow(clippy::too_many_arguments)]
 fn load_chromatograms(
     ch: &TableFile,
     has_pred: bool,
+    want_mz: bool,
     keep_all: bool,
     wanted: &CidSet,
     drop: &CidSet,
@@ -1711,14 +1736,19 @@ fn load_chromatograms(
 ) -> Result<ChromStore> {
     // The trace columns, whose names follow the layout, are added per table
     // ([`ChromRead::projection`]).
-    let cols: Vec<&str> = if has_pred {
+    let has_mz = want_mz && ch.has_column("frag_mz");
+    let mut cols: Vec<&str> = if has_pred {
         vec!["candidate_id", "frag_name", "predicted_intensity"]
     } else {
         vec!["candidate_id", "frag_name"]
     };
+    if has_mz {
+        cols.push("frag_mz");
+    }
     let read = ChromRead {
         cols: &cols,
         has_pred,
+        has_mz,
         keep_all,
         wanted,
         drop,
@@ -1758,6 +1788,7 @@ fn load_chromatograms(
 fn load_chrom_tables(
     tables: &[ChromTable],
     has_pred: bool,
+    want_mz: bool,
     keep_all: bool,
     wanted: &CidSet,
     threads: usize,
@@ -1770,6 +1801,7 @@ fn load_chrom_tables(
         let part = load_chromatograms(
             &ch,
             has_pred,
+            want_mz,
             keep_all,
             wanted,
             &losers,
@@ -1883,6 +1915,7 @@ struct ChromRead<'a> {
     /// ([`ChromRead::projection`]).
     cols: &'a [&'a str],
     has_pred: bool,
+    has_mz: bool,
     keep_all: bool,
     wanted: &'a CidSet,
     /// Candidates whose rows this table does not contribute, even under `keep_all`: the
@@ -1905,13 +1938,20 @@ struct ChromCols<'a> {
     rt: ListF32<'a>,
     int: ListF32<'a>,
     pred: Option<&'a Float32Array>,
+    mz_f64: Option<&'a arrow::array::Float64Array>,
+    mz_f32: Option<&'a Float32Array>,
 }
 
 impl<'a> ChromCols<'a> {
     /// The columns of `b` by name, with the type checks and messages the single pass has
     /// always made, in its order (`frag_name`, `rt`, `intensity`, `predicted_intensity`;
     /// the two lists under their v2 names in a v2 table).
-    fn of(b: &'a RecordBatch, has_pred: bool, layout: Layout) -> Result<ChromCols<'a>> {
+    fn of(
+        b: &'a RecordBatch,
+        has_pred: bool,
+        has_mz: bool,
+        layout: Layout,
+    ) -> Result<ChromCols<'a>> {
         let sch = b.schema();
         let ix = |n: &str| {
             sch.index_of(n)
@@ -1935,12 +1975,40 @@ impl<'a> ChromCols<'a> {
         } else {
             None
         };
+        let (mz_f64, mz_f32) = if has_mz {
+            let col = b.column(ix("frag_mz")?);
+            if let Some(a) = col.as_any().downcast_ref::<arrow::array::Float64Array>() {
+                (Some(a), None)
+            } else if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+                (None, Some(a))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         Ok(ChromCols {
             name,
             rt,
             int,
             pred,
+            mz_f64,
+            mz_f32,
         })
+    }
+
+    #[inline]
+    fn mz_at(&self, k: usize) -> Option<f32> {
+        if let Some(a) = self.mz_f64 {
+            Some(if a.is_null(k) {
+                f32::NAN
+            } else {
+                a.value(k) as f32
+            })
+        } else {
+            self.mz_f32
+                .map(|a| if a.is_null(k) { f32::NAN } else { a.value(k) })
+        }
     }
 }
 
@@ -1955,6 +2023,7 @@ impl ChromRead<'_> {
     /// Zero, not NaN, for an absent `predicted_intensity`: the value is only a ranking key,
     /// and `total_cmp` orders NaN above every real intensity, which would silently invert
     /// the `predicted` ranking rather than fail.
+    #[allow(clippy::too_many_arguments)]
     fn push_row(
         &self,
         store: &mut ChromStore,
@@ -1963,6 +2032,7 @@ impl ChromRead<'_> {
         rt: &[f32],
         it: &[f32],
         pred: f32,
+        mz: Option<f32>,
     ) -> Result<()> {
         // `rt` and `intensity` are two independent list columns, and every integration
         // below slices `intensity` with indices computed from the LENGTH OF `rt`. Extract
@@ -1990,7 +2060,7 @@ impl ChromRead<'_> {
         }
         // The store dedups the RT axis against the candidate's earlier rows and copies the
         // values it keeps, so the traces are borrowed straight from the decoded batch.
-        store.push(c, nm, pred, rt, it)
+        store.push_with_mz(c, nm, pred, mz, rt, it)
     }
 
     /// One kept row of a v2 table ([`crate::chromatograms`]), through the span's decoder:
@@ -2009,6 +2079,7 @@ impl ChromRead<'_> {
         trace_offset: u32,
         trace_len: u32,
         pred: f32,
+        mz: Option<f32>,
     ) -> Result<()> {
         let (rt, it) = stored;
         if nm.starts_with("ms1_") {
@@ -2019,7 +2090,7 @@ impl ChromRead<'_> {
         let (rt, it) = dec
             .row(c, rt, it, trace_offset, trace_len)
             .with_context(|| format!("reading {}", self.path))?;
-        self.push_row(store, c, nm, rt, it, pred)
+        self.push_row(store, c, nm, rt, it, pred, mz)
     }
 
     /// The projection of `tf`: this read's columns, and the trace columns of its layout
@@ -2102,7 +2173,7 @@ impl ChromRead<'_> {
             // A selection that keeps no row yields no batch, so the column types are checked
             // on an empty one, as the unselected read checked them on its first batch.
             let empty = RecordBatch::new_empty(reader.schema());
-            ChromCols::of(&empty, self.has_pred, layout)?;
+            ChromCols::of(&empty, self.has_pred, self.has_mz, layout)?;
             if layout == Layout::V2 {
                 TraceCols::of(&empty)?;
             }
@@ -2114,7 +2185,7 @@ impl ChromRead<'_> {
                 .as_any()
                 .downcast_ref::<UInt32Array>()
                 .ok_or_else(|| anyhow!("column 'candidate_id' is not u32"))?;
-            let v = ChromCols::of(&b, self.has_pred, layout)?;
+            let v = ChromCols::of(&b, self.has_pred, self.has_mz, layout)?;
             let trace = match layout {
                 Layout::V1 => None,
                 Layout::V2 => Some(TraceCols::of(&b)?),
@@ -2132,8 +2203,9 @@ impl ChromRead<'_> {
                 let rt = v.rt.row_slice(k, layout.rt_column())?;
                 let it = v.int.row_slice(k, layout.intensity_column())?;
                 let pred = v.pred.map_or(0.0, |a| a.value(k));
+                let mz = v.mz_at(k);
                 match &trace {
-                    None => self.push_row(&mut store, c, nm, rt, it, pred)?,
+                    None => self.push_row(&mut store, c, nm, rt, it, pred, mz)?,
                     Some(t) => self.push_v2_row(
                         &mut store,
                         &mut dec,
@@ -2143,6 +2215,7 @@ impl ChromRead<'_> {
                         t.offset(k),
                         t.len(k),
                         pred,
+                        mz,
                     )?,
                 }
             }
@@ -2908,6 +2981,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
     let (mut store, table_end) = load_chrom_tables(
         p.chromatograms,
         has_pred,
+        p.cfg.pattern_frag_cal && p.cfg.fragment_selection.uses_pattern_fit(),
         keep_all,
         &wanted,
         rayon::current_num_threads(),
@@ -3495,17 +3569,20 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         .map(|&i| seen.is_some_and(|s| s.contains(store.name(i))))
                         .collect();
                     let frag_w: Vec<f64> = if p.cfg.pattern_coelution_weight {
-                        let pcm = fit.pc_bar.get(&c);
-                        rows.iter()
-                            .map(|&i| match pcm.and_then(|m| m.get(store.name(i))) {
-                                Some(&pc) => {
-                                    quant_pattern::ELUTION_CORR_FLOOR
-                                        + (1.0 - quant_pattern::ELUTION_CORR_FLOOR)
-                                            * pc.clamp(0.0, 1.0)
-                                }
-                                None => 1.0,
-                            })
-                            .collect()
+                        match fit.pc_bar.get(&c) {
+                            Some(m) => rows
+                                .iter()
+                                .map(|&i| match m.get(store.name(i)) {
+                                    Some(&pc) => {
+                                        quant_pattern::ELUTION_CORR_FLOOR
+                                            + (1.0 - quant_pattern::ELUTION_CORR_FLOOR)
+                                                * pc.clamp(0.0, 1.0)
+                                    }
+                                    None => 1.0,
+                                })
+                                .collect(),
+                            None => Vec::new(),
+                        }
                     } else {
                         Vec::new()
                     };
@@ -3527,11 +3604,21 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                     } else {
                         None
                     };
+                    let raw_pred = &index.slot_pred[index.slots(ci)];
+                    let cal_pred: Option<Vec<f32>> =
+                        if p.cfg.pattern_frag_cal && fit.frag_cal.is_some() {
+                            let mzs: Vec<f32> = rows.iter().map(|&i| store.mz(i)).collect();
+                            let nms: Vec<&str> = rows.iter().map(|&i| store.name(i)).collect();
+                            fit.calibrated_pred(raw_pred, &mzs, &nms)
+                        } else {
+                            None
+                        };
+                    let pred_eff: &[f32] = cal_pred.as_deref().unwrap_or(raw_pred);
                     pattern = Some(quant_pattern::pattern_quantity_with_kernel(
                         &PatternInput {
                             x: &x,
                             rt: &rtw,
-                            pred: &index.slot_pred[index.slots(ci)],
+                            pred: pred_eff,
                             eligible: &eligible,
                             masked: cmask.as_deref().unwrap_or(&[]),
                         },
@@ -3549,7 +3636,7 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                                 cid: c,
                                 x: &x,
                                 rt: &rtw,
-                                pred: &index.slot_pred[index.slots(ci)],
+                                pred: pred_eff,
                                 names: &names,
                                 eligible: &eligible,
                                 masked: cmask.as_deref().unwrap_or(&[]),
@@ -3870,6 +3957,8 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
         let (mut f_corr, mut f_flank, mut f_hwhm) = (Vec::new(), Vec::new(), Vec::new());
         // The pattern export's columns, filled only under it.
         let (mut f_parea, mut f_pobs, mut f_prt) = (Vec::new(), Vec::new(), Vec::new());
+        let export_calib = pattern_export && p.cfg.pattern_frag_cal && !store.mz.is_empty();
+        let (mut f_ppred, mut f_pmz) = (Vec::new(), Vec::new());
         let export_coel = pattern_export && p.cfg.needs_coelution_export();
         let export_prof = pattern_export && p.cfg.needs_elution_profile();
         let (mut f_eprof, mut f_ega) = (Vec::new(), Vec::new());
@@ -3913,6 +4002,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
                         } else {
                             Vec::new()
                         });
+                        if export_calib {
+                            f_ppred.push(store.pred[index.rows[slot]]);
+                            f_pmz.push(store.mz(index.rows[slot]));
+                        }
                     }
                     if export_prof {
                         f_eprof.push(if slot == first_slot {
@@ -3958,6 +4051,10 @@ pub fn run_hashed(p: QuantParams) -> Result<QuantWritten> {
             cols.push(Col::F64("pattern_area".into(), f_parea));
             cols.push(Col::Bool("observed".into(), f_pobs));
             cols.push(Col::ListF32("window_rt".into(), f_prt));
+            if export_calib {
+                cols.push(Col::F32("predicted_intensity".into(), f_ppred));
+                cols.push(Col::F32("frag_mz".into(), f_pmz));
+            }
             if export_prof {
                 cols.push(Col::ListF32("elution_profile".into(), f_eprof));
                 cols.push(Col::F64("elution_g_area".into(), f_ega));
@@ -4818,6 +4915,7 @@ pub fn fit_cross_run(fragment_tables: &[String], cfg: &QuantConfig) -> Result<Cr
             cfg.pattern_coelution_weight,
             cfg.uses_elution_kernel() || cfg.pattern_edge_baseline,
             cfg.quant_confidence,
+            cfg.pattern_frag_cal,
         )?;
         match &fit {
             Some(f) => info!(

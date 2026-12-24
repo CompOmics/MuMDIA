@@ -2628,6 +2628,8 @@ fn real_main() -> Result<()> {
                 cfg: &cfg.retrace,
                 config_hash: &ch,
                 ms1_denoise: cfg.convert.tdf_ms1_denoise,
+                repick_rt_prior_sigma: 0.0,
+                repick_im_prior_sigma: 0.0,
             })?;
         }
         Cmd::Localise {
@@ -3196,6 +3198,7 @@ fn real_main() -> Result<()> {
                         cfg.quant.pattern_coelution_weight,
                         cfg.quant.uses_elution_kernel() || cfg.quant.pattern_edge_baseline,
                         cfg.quant.quant_confidence,
+                        cfg.quant.pattern_frag_cal,
                     )?;
                 }
                 Some(fit)

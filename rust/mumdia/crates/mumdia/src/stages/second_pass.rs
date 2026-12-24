@@ -85,6 +85,29 @@ pub struct EmpiricalRunRt {
     pub summary: EmpiricalRunRtSummary,
 }
 
+/// Fitted empirical Pass-2 1/K0 calibration for one 4D run (`consensus_im -> run_im`),
+/// optionally including a 30-bin RT-dependent TIMS drift curve `delta_im(run_rt)`.
+#[derive(Clone, Debug)]
+pub struct EmpiricalRunIm {
+    pub offset: f64,
+    pub(crate) rt_drift: Option<Curve>,
+    pub n_anchors: usize,
+    pub sigma_mad_im: f64,
+    pub p95_im: f64,
+    pub p995_im: f64,
+    pub w_im: f64,
+}
+
+impl EmpiricalRunIm {
+    pub fn predict(&self, pred_im: f64, run_rt: Option<f64>) -> f64 {
+        let drift = match (&self.rt_drift, run_rt) {
+            (Some(c), Some(rt)) if rt.is_finite() => c.map(rt),
+            _ => 0.0,
+        };
+        pred_im + self.offset + drift
+    }
+}
+
 /// Serializable diagnostics of one run's empirical Pass-2 RT calibration (recorded in
 /// `empirical_library.json` and `cal.json`).
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -190,6 +213,11 @@ pub struct EmpiricalLibrary {
     /// is disabled; those runs fall back to `rt-im-train`.
     #[serde(skip)]
     pub run_rt: BTreeMap<u32, EmpiricalRunRt>,
+    /// Fitted per-run empirical Pass-2 1/K0 calibrations (`consensus_im -> run_im` with
+    /// 30-bin RT-dependent TIMS drift), by source. Empty on 3D runs or when
+    /// `mbr.second_pass_empirical_rt` is disabled; those runs fall back to `rt-im-train`.
+    #[serde(skip)]
+    pub run_im: BTreeMap<u32, EmpiricalRunIm>,
 }
 
 /// How the consensus 1/K0 was formed (`empirical_library.json`, `im`).
@@ -289,6 +317,113 @@ fn quantile_sorted(v: &[f64], q: f64) -> f64 {
 /// least `MIN_SHARED` of them; otherwise falls back to all first-pass anchors of that run if
 /// at least `MIN_SHARED` exist. Runs with fewer than `MIN_SHARED` anchors are omitted so the
 /// caller falls back to `rt-im-train`.
+/// Adaptive monotone-curve bin count (~150 anchors/bin, clamped to `[ALIGN_BINS, 400]`).
+const ALIGN_BINS_MAX: usize = 400;
+const ALIGN_ANCHORS_PER_BIN: usize = 150;
+/// Iterative consensus-RT refinement passes: pass 1 aligns runs to the reference run;
+/// pass 2 re-aligns every run directly to the cross-run consensus RT.
+const CONSENSUS_ITERS: usize = 2;
+/// Bin count bounds for the non-monotone RT-dependent TIMS drift curve `delta_im(run_rt)`
+/// (~100 anchors/bin, clamped to `[5, 30]` so sparse single-cell runs stay smooth).
+const IM_RT_DRIFT_BINS_MIN: usize = 5;
+const IM_RT_DRIFT_BINS: usize = 30;
+const IM_RT_DRIFT_ANCHORS_PER_BIN: usize = 100;
+/// Minimum hard 1/K0 extraction half-width (V s cm^-2) under empirical Pass-1 1/K0 calibration.
+const EMPIRICAL_IM_WINDOW_MIN: f64 = 0.015;
+
+fn adaptive_bins(n: usize) -> usize {
+    (n / ALIGN_ANCHORS_PER_BIN).clamp(ALIGN_BINS, ALIGN_BINS_MAX)
+}
+
+fn im_drift_bins(n: usize) -> usize {
+    (n / IM_RT_DRIFT_ANCHORS_PER_BIN).clamp(IM_RT_DRIFT_BINS_MIN, IM_RT_DRIFT_BINS)
+}
+
+fn fit_empirical_run_ims(
+    obs_im: &[(u32, u32, f64)],
+    scan_obs: &BTreeMap<(u32, u32), Obs>,
+    im_cons: &BTreeMap<u32, f64>,
+    im_counts: &BTreeMap<u32, (f64, u32)>,
+    enabled: bool,
+) -> BTreeMap<u32, EmpiricalRunIm> {
+    if !enabled || obs_im.is_empty() || im_cons.is_empty() {
+        return BTreeMap::new();
+    }
+    // Per run: (im_cons, im_obs, run_rt)
+    let mut by_run_cross: BTreeMap<u32, Vec<(f64, f64, f64)>> = BTreeMap::new();
+    let mut by_run_all: BTreeMap<u32, Vec<(f64, f64, f64)>> = BTreeMap::new();
+    for &(s, c, y) in obs_im {
+        if !y.is_finite() {
+            continue;
+        }
+        let Some(&x) = im_cons.get(&c) else { continue };
+        if !x.is_finite() {
+            continue;
+        }
+        let rt = scan_obs.get(&(s, c)).map_or(f64::NAN, |o| o.rt);
+        by_run_all.entry(s).or_default().push((x, y, rt));
+        if im_counts.get(&c).is_some_and(|&(_, n)| n >= 2) {
+            by_run_cross.entry(s).or_default().push((x, y, rt));
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (s, all_rows) in by_run_all {
+        let cross_rows = by_run_cross.remove(&s).unwrap_or_default();
+        let rows = if cross_rows.len() >= MIN_SHARED {
+            cross_rows
+        } else if all_rows.len() >= MIN_SHARED {
+            all_rows
+        } else {
+            continue;
+        };
+        let mut diffs: Vec<f64> = rows.iter().map(|&(x, y, _)| y - x).collect();
+        diffs.sort_by(f64::total_cmp);
+        let offset = median_sorted(&diffs);
+        let drift_pairs: Vec<(f64, f64)> = rows
+            .iter()
+            .filter(|&&(_, _, rt)| rt.is_finite())
+            .map(|&(x, y, rt)| (rt, (y - x) - offset))
+            .collect();
+        let rt_drift = (drift_pairs.len() >= MIN_SHARED).then(|| {
+            let bins = im_drift_bins(drift_pairs.len());
+            Curve::fit_nonmonotone(drift_pairs, bins)
+        });
+        let mut res: Vec<f64> = rows
+            .iter()
+            .map(|&(x, y, rt)| {
+                let d = match (&rt_drift, rt.is_finite()) {
+                    (Some(c), true) => c.map(rt),
+                    _ => 0.0,
+                };
+                (y - (x + offset + d)).abs()
+            })
+            .filter(|r| r.is_finite())
+            .collect();
+        if res.is_empty() {
+            continue;
+        }
+        res.sort_by(f64::total_cmp);
+        let med_abs = median_sorted(&res);
+        let sigma_mad_im = 1.4826 * med_abs;
+        let p95_im = quantile_sorted(&res, 0.95);
+        let p995_im = quantile_sorted(&res, 0.995);
+        let w_im = p995_im.min(3.5 * p95_im).max(EMPIRICAL_IM_WINDOW_MIN);
+        out.insert(
+            s,
+            EmpiricalRunIm {
+                offset,
+                rt_drift,
+                n_anchors: rows.len(),
+                sigma_mad_im,
+                p95_im,
+                p995_im,
+                w_im,
+            },
+        );
+    }
+    out
+}
+
 fn fit_empirical_run_rts(
     obs: &[(u32, u32, f64)],
     irt: &BTreeMap<u32, f32>,
@@ -326,7 +461,8 @@ fn fit_empirical_run_rts(
         } else {
             continue;
         };
-        let curve = Curve::fit(pairs.clone(), ALIGN_BINS);
+        let bins = adaptive_bins(pairs.len());
+        let curve = Curve::fit(pairs.clone(), bins);
         let mut res: Vec<f64> = pairs
             .iter()
             .map(|&(x, y)| (y - curve.map(x)).abs())
@@ -406,8 +542,29 @@ impl Curve {
         }
     }
 
+    /// Non-monotone binned-median curve for smooth drift functions such as `delta_im(RT)`.
+    /// Flat clamping outside `[cx[0], cx[n-1]]` avoids noisy linear extrapolation of small drifts.
+    pub(crate) fn fit_nonmonotone(mut pairs: Vec<(f64, f64)>, bins: usize) -> Curve {
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let n = pairs.len();
+        let (mut cx, mut cy) = (Vec::with_capacity(bins), Vec::with_capacity(bins));
+        for b in 0..bins {
+            let (lo, hi) = (b * n / bins, (b + 1) * n / bins);
+            if hi <= lo {
+                continue;
+            }
+            let xs: Vec<f64> = pairs[lo..hi].iter().map(|p| p.0).collect();
+            let mut ys: Vec<f64> = pairs[lo..hi].iter().map(|p| p.1).collect();
+            ys.sort_by(f64::total_cmp);
+            cx.push(median_sorted(&xs));
+            cy.push(median_sorted(&ys));
+        }
+        // edge = 0 signals flat clamping outside the outer bins in `map_clamped` or small slope
+        Curve { cx, cy, edge: 0 }
+    }
+
     /// Linear interpolation between the bin medians, and linear extrapolation past the outer
-    /// ones along the slope to the median `edge` bins inward.
+    /// ones along the slope to the median `edge` bins inward (or flat clamping when `edge == 0`).
     pub(crate) fn map(&self, x: f64) -> f64 {
         let (cx, cy) = (&self.cx, &self.cy);
         let n = cx.len();
@@ -415,6 +572,14 @@ impl Curve {
             0 => return x,
             1 => return cy[0] + (x - cx[0]),
             _ => {}
+        }
+        if self.edge == 0 {
+            if x <= cx[0] {
+                return cy[0];
+            }
+            if x >= cx[n - 1] {
+                return cy[n - 1];
+            }
         }
         let slope = |a: usize, b: usize| (cy[b] - cy[a]) / (cx[b] - cx[a]).max(1e-9);
         let k = self.edge.min(n - 1);
@@ -564,13 +729,59 @@ pub(crate) fn consensus(obs: &[(u32, u32, f64)]) -> Consensus {
         };
     };
     let Onto {
-        medians,
-        aligned,
-        unaligned,
-        maps,
+        mut medians,
+        mut aligned,
+        mut unaligned,
+        mut maps,
     } = consensus_onto(obs, ref_s, |shared| {
-        Align::Curve(Curve::fit(shared, ALIGN_BINS))
+        let bins = adaptive_bins(shared.len());
+        Align::Curve(Curve::fit(shared, bins))
     });
+    if CONSENSUS_ITERS > 1 {
+        let mut by_run: BTreeMap<u32, Vec<(u32, f64)>> = BTreeMap::new();
+        for &(s, c, v) in obs {
+            by_run.entry(s).or_default().push((c, v));
+        }
+        for _ in 1..CONSENSUS_ITERS {
+            let cons_ref: HashMap<u32, f64> = medians.iter().map(|(&c, &(v, _))| (c, v)).collect();
+            let mut mapped: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
+            let mut new_maps: BTreeMap<u32, Align> = BTreeMap::new();
+            let (mut al, mut unal) = (0usize, 0usize);
+            for (&s, v) in &by_run {
+                let shared: Vec<(f64, f64)> = v
+                    .iter()
+                    .filter_map(|&(c, x)| cons_ref.get(&c).map(|&r| (x, r)))
+                    .collect();
+                let align = if shared.len() >= MIN_SHARED {
+                    let bins = adaptive_bins(shared.len());
+                    Some(Align::Curve(Curve::fit(shared, bins)))
+                } else {
+                    unal += 1;
+                    None
+                };
+                if align.is_some() {
+                    al += 1;
+                }
+                for &(c, x) in v {
+                    let m = align.as_ref().map_or(x, |a| a.map(x));
+                    mapped.entry(c).or_default().push(m);
+                }
+                if let Some(a) = align {
+                    new_maps.insert(s, a);
+                }
+            }
+            medians = mapped
+                .into_iter()
+                .map(|(c, mut v)| {
+                    v.sort_by(f64::total_cmp);
+                    (c, (median_sorted(&v), v.len() as u32))
+                })
+                .collect();
+            aligned = al;
+            unaligned = unal;
+            maps = new_maps;
+        }
+    }
     Consensus {
         rt: medians
             .into_iter()
@@ -1496,6 +1707,7 @@ pub fn build_library(p: &BuildParams) -> Result<EmpiricalLibrary> {
     let apex_im = apex_im_of(&scan, is_entry, p.psms_extracted)?;
     let mut im: BTreeMap<u32, f64> = BTreeMap::new();
     let mut im_summary: Option<ImConsensusSummary> = None;
+    let mut run_im: BTreeMap<u32, EmpiricalRunIm> = BTreeMap::new();
     if !apex_im.is_empty() {
         let obs_im: Vec<(u32, u32, f64)> = scan
             .obs
@@ -1538,6 +1750,7 @@ pub fn build_library(p: &BuildParams) -> Result<EmpiricalLibrary> {
                 None => without += 1,
             }
         }
+        run_im = fit_empirical_run_ims(&obs_im, &scan.obs, &im, &ic.im, p.empirical_rt.enabled);
         im_summary = Some(ImConsensusSummary {
             reference_source: cons.reference,
             runs_aligned: ic.aligned,
@@ -1573,6 +1786,7 @@ pub fn build_library(p: &BuildParams) -> Result<EmpiricalLibrary> {
         entry_of: Vec::new(),
         first_pass_accepted,
         run_rt,
+        run_im,
     };
     if irt.is_empty() {
         warn!(
@@ -2921,5 +3135,80 @@ mod tests {
             r1n.w_rt_s,
             3.5 * r1n.p95_s
         );
+    }
+
+    #[test]
+    fn adaptive_bins_and_empirical_run_im_recover_rt_dependent_drift() {
+        assert_eq!(adaptive_bins(500), ALIGN_BINS);
+        assert_eq!(adaptive_bins(30_000), 200);
+        assert_eq!(adaptive_bins(200_000), 400);
+        assert_eq!(im_drift_bins(250), IM_RT_DRIFT_BINS_MIN);
+        assert_eq!(im_drift_bins(1_500), 15);
+        assert_eq!(im_drift_bins(50_000), IM_RT_DRIFT_BINS);
+
+        // Synthetic 4D experiment: Run 0 is reference, Run 1 has a +0.008 global 1/K0 offset
+        // plus a smooth RT-dependent TIMS drift of +0.006 * sin(pi * rt / 1200).
+        // Run 2 has only 50 anchors (< MIN_SHARED) and must fall back (absent from map).
+        let mut obs_im = Vec::new();
+        let mut scan_obs: BTreeMap<(u32, u32), Obs> = BTreeMap::new();
+        let mut im_cons: BTreeMap<u32, f64> = BTreeMap::new();
+        let mut im_counts: BTreeMap<u32, (f64, u32)> = BTreeMap::new();
+        for cid in 0..600u32 {
+            let rt = 100.0 + f64::from(cid) * 2.0;
+            let base_im = 0.75 + 0.0008 * f64::from(cid);
+            let drift = 0.006 * (std::f64::consts::PI * (rt - 100.0) / 1200.0).sin();
+            let im1 = base_im + 0.008 + drift;
+            im_cons.insert(cid, base_im);
+            im_counts.insert(cid, (base_im, 2));
+            obs_im.push((0u32, cid, base_im));
+            obs_im.push((1u32, cid, im1));
+            scan_obs.insert(
+                (0, cid),
+                Obs {
+                    q: 0.001,
+                    rt,
+                    source: 0,
+                    rank: 0,
+                },
+            );
+            scan_obs.insert(
+                (1, cid),
+                Obs {
+                    q: 0.001,
+                    rt,
+                    source: 1,
+                    rank: 0,
+                },
+            );
+            if cid < 50 {
+                obs_im.push((2u32, cid, base_im + 0.01));
+                scan_obs.insert(
+                    (2, cid),
+                    Obs {
+                        q: 0.001,
+                        rt,
+                        source: 2,
+                        rank: 0,
+                    },
+                );
+            }
+        }
+        let fits = fit_empirical_run_ims(&obs_im, &scan_obs, &im_cons, &im_counts, true);
+        assert!(fits.contains_key(&0));
+        assert!(fits.contains_key(&1));
+        assert!(!fits.contains_key(&2));
+        let r1 = &fits[&1];
+        assert!(r1.rt_drift.is_some());
+        assert_eq!(r1.n_anchors, 600);
+        // Check recovered prediction at peak drift (rt = 700, sin(pi/2) = 1.0 -> +0.014 total).
+        let pred_peak = r1.offset + r1.rt_drift.as_ref().unwrap().map(700.0);
+        assert!(
+            (pred_peak - 0.014).abs() < 0.001,
+            "peak drift recovery: {pred_peak} vs 0.014"
+        );
+        // Residuals after RT drift removal should be tiny -> w_im floored at EMPIRICAL_IM_WINDOW_MIN.
+        assert!(r1.sigma_mad_im < 0.001, "sigma_mad_im={}", r1.sigma_mad_im);
+        assert_eq!(r1.w_im, EMPIRICAL_IM_WINDOW_MIN);
+        assert!(fit_empirical_run_ims(&obs_im, &scan_obs, &im_cons, &im_counts, false).is_empty());
     }
 }
