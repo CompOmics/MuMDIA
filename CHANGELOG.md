@@ -274,6 +274,72 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-24
+
+A minor release that changes the second pass and the quantification of multi-run experiments.
+The second pass now calibrates retention time more finely and, on timsTOF diaPASEF, calibrates
+ion mobility from the first pass's identifications as well; it uses both calibrations to choose
+between candidate peaks, and its rescore keeps the whole pool on small and medium experiments
+and trains on a looser positive set. The pattern-fit quantification learns how the instrument
+departs from the library's fragment intensities from each experiment's own data, and its fit
+constants change. Neither change targets a single-run search. The configuration hash of a
+multi-run search changes. Each entry names the keys that restore its previous behaviour where
+one exists.
+
+### Added
+
+- **Global fragment transfer calibration for the pattern fit (`quant.pattern_frag_cal`,
+  default `true`) (#480).** The pattern rules fitted observed fragment areas to the library's
+  predicted intensities as they were, so an instrument whose response departs from the
+  predictor's (a different power-law slope, an m/z trend, a y-ion or charge-2 offset) carried
+  that mismatch into every pattern. The quant stage now fits one label-free transfer curve per
+  experiment over the first pass's cross-run fragment tables, `ln(area) ~ gamma * ln(pred) +
+  b_mz * m + b_mz2 * m^2 + b_y * is_y + b_z2 * is_z2` with `m` the fragment m/z clamped to
+  200-1350, centred within candidate, outlier-trimmed and ridge-stabilised, with `gamma` bounded
+  to `[0.75, 1.35]` and the other terms to `[-1, 1]`, and fits the patterns to the calibrated
+  intensities. It reads no condition, species or sequence identity. With fewer than 100
+  candidates or 500 fragments it stands aside and the raw predicted intensities are used. The
+  learned `gamma` ranged from 0.82 (timsTOF diaPASEF) to 1.11 (Q Exactive HF). Measured against
+  the 0.21.0 main on ProteoBench modules (one seed), shared-precursor mean absolute error Low
+  Input 0.411 -> 0.399, Astral 0.325 -> 0.305, diaPASEF 0.207 -> 0.198, with lower human SD
+  and replicate CV on each. A configuration whose fragment rule is not a pattern rule gets
+  `false`; asking for `true` there is refused. `false` restores the 0.21.0 patterns.
+- **Second-pass rescore settings of their own (`mbr.second_pass_prefilter_min_psms`, default
+  `5_000_000`; `mbr.second_pass_train_fdr`, default `0.02`; `mbr.second_pass_seeds`, default
+  unset) (#481).** The second-pass rescore inherited the first pass's prefilter threshold of
+  1,000,000 PSMs, so pools of 0.5-2 M PSMs on the compact empirical library were prefiltered and
+  lost real recoveries. It now prefilters only above 5,000,000 PSMs, which keeps the memory
+  guard on cohorts of hundreds of runs, and selects its training positives at 2% instead of 1%;
+  reported q-values are unchanged in meaning. `second_pass_seeds` sets the NN seed count of the
+  second pass alone. Measured with #480 against the 0.21.0 main, mean precursors per run at
+  `run_psm_q` 1% (one seed): ProteoBench Low Input 44,854 -> 44,963, Astral 133,755 -> 134,641,
+  diaPASEF 112,526 -> 114,741; on a Q Exactive HF yeast-in-HeLa dilution set the foreign-species
+  share went 0.70% -> 0.72% in the runs without yeast and 1.85% -> 1.87% in the pure-yeast runs. `second_pass_prefilter_min_psms: null` and
+  `second_pass_train_fdr: null` restore the inherited values.
+
+### Changed
+
+- **Second-pass retention-time and 1/K0 calibration (#481).** Under
+  `mbr.second_pass_empirical_rt` the monotone `consensus_irt -> run_rt` curve now takes its bin
+  count from the anchor count (80 to 400 bins instead of a fixed 80) and the consensus
+  retention times are refined in two iterations. On spectra with 1/K0 the second pass also fits
+  each run's `consensus_im -> run_im` offset and a retention-time-dependent drift curve (5 to
+  30 bins by anchor count) on the first pass's confident targets, and sizes the 1/K0 window
+  from their residuals (`max(0.015, min(p99.5, 3.5 * p95))`). Peak enumeration with
+  `extract.retain_top_peaks > 1` and `retrace.repick` in the second pass weight their
+  candidates by retention-time and 1/K0 priors around those calibrations, floored at 0.25 and
+  0.20 so that a distant real peak is not eliminated. The first pass and a manual
+  `extract.apex_rt_prior_s` are unaffected. Process-tree peak on the ProteoBench diaPASEF
+  module 94.6 -> 70.0 GiB. `mbr.second_pass_empirical_rt = false` returns to the seed-anchored
+  calibration of 0.20.0, not to 0.21.0's; there is no key for the 0.21.0 curve.
+- **Pattern-fit constants (#480).** The pattern fit uses the 12 fragments with the largest
+  library intensity instead of 10, a Huber threshold of 1.25 SD instead of 1.0, and a flat-top
+  elution kernel of 0.35 instead of 0.50. 1.25 was chosen over 1.5 because 1.5 compressed
+  diluted ratios (1:4 E. coli, low-amount yeast). There are no keys for these.
+- **NN multi-seed ensembling (#481).** With `rescore.seeds > 1` (or `mbr.second_pass_seeds`)
+  `scripts/nn_rescore_worker.py` averages the z-scored out-of-fold logits of the seeds instead
+  of their ranks. One seed scores as before.
+
 ## [0.21.0] - 2026-12-21
 
 A minor release that changes identification in multi-run experiments and the quantification
