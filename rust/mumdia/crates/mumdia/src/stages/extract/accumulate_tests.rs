@@ -42,16 +42,8 @@ fn lib(n: usize) -> Library {
 
 /// RT-only windows over `n` candidates: what a 3D `run_windows` reads back as.
 fn rt_windows(rt_lo: Vec<f64>, rt_hi: Vec<f64>) -> RtWindows {
-    RtWindows {
-        rt_cal: vec![f64::NAN; rt_lo.len()],
-        rt_lo,
-        rt_hi,
-        im_lo: None,
-        im_hi: None,
-        im_cal: None,
-        fitted_for: None,
-        library_fallback: false,
-    }
+    let n = rt_lo.len();
+    RtWindows::from_vecs(vec![f64::NAN; n], rt_lo, rt_hi, None, None, None)
 }
 
 fn scans(n_scans: usize, window: IsolationWindow, base: usize) -> Vec<Ms2Scan> {
@@ -108,13 +100,17 @@ fn the_im_gate_drops_out_of_window_peaks_only() {
         scans: vec![0, 1, 2],
     }];
     // Candidate 0's 1/K0 window excludes every peak; every other candidate has none.
-    let mut win = rt_windows(vec![0.0; n], vec![1e9; n]);
     let mut im_lo = vec![f32::NEG_INFINITY; n];
     let mut im_hi = vec![f32::INFINITY; n];
     (im_lo[0], im_hi[0]) = (0.5, 0.9);
-    win.im_lo = Some(im_lo);
-    win.im_hi = Some(im_hi);
-    win.im_cal = Some(vec![None; n]);
+    let win = RtWindows::from_vecs(
+        vec![f64::NAN; n],
+        vec![0.0; n],
+        vec![1e9; n],
+        Some(im_lo),
+        Some(im_hi),
+        Some(vec![None; n]),
+    );
     let mass_off = MassOffset {
         scalar_ppm: 0.0,
         grid_mz: Vec::new(),
@@ -180,9 +176,9 @@ fn the_im_gate_drops_out_of_window_peaks_only() {
 fn a_hit_carries_its_mobility_at_no_size_cost() {
     assert_eq!(std::mem::size_of::<Hit>(), 16);
     let im = [0.91234f32, 7.0];
-    assert_eq!(peak_hit_im(Some(&im), 0), 9123);
+    assert_eq!(peak_hit_im(Some(crate::spectra::ScanIm::F32(&im)), 0), 9123);
     assert_eq!(
-        peak_hit_im(Some(&im), 1),
+        peak_hit_im(Some(crate::spectra::ScanIm::F32(&im)), 1),
         u16::MAX,
         "saturates, never wraps"
     );
@@ -395,7 +391,7 @@ fn the_destructive_demix_keeps_to_its_candidate_cap() {
         &window_groups(&lib, &sc),
         guard,
         &[f64::NAN; 3],
-        &[],
+        &[][..] as &[Ms1Scan],
         &[],
         &mass_off,
         20.0,
@@ -724,14 +720,16 @@ fn the_hit_budget_flushes_the_unbudgeted_batches() {
 /// the floor and a set one is split among the bands in flight.
 #[test]
 fn the_footprint_holds_the_hit_budget() {
-    let load = |hits: f64| WindowLoad {
+    let load = |idx: u32, hits: f64| WindowLoad {
         lower_mz: 400.0,
         upper_mz: 410.0,
         scans: 100,
         candidates: 100_000,
+        lo_cid: idx * 100_000,
+        hi_cid: (idx + 1) * 100_000,
         hits,
     };
-    let loads = || vec![load(4e8), load(2e8), load(1e8), load(1e8)];
+    let loads = || vec![load(0, 4e8), load(1, 2e8), load(2, 1e8), load(3, 1e8)];
     let fp = |budget: Option<f64>, per_peak: bool| {
         Footprint::of(loads(), true, 2, 400, budget, per_peak, 0.0, None)
     };
@@ -821,6 +819,8 @@ fn the_memory_budget_is_a_share() {
         upper_mz: 410.0,
         scans: 100,
         candidates: 100_000,
+        lo_cid: 0,
+        hi_cid: 100_000,
         hits: 1e6,
     };
     let fp = |memory| {
@@ -880,6 +880,8 @@ fn footprint_refusals_name_bands_only_without_im() {
         upper_mz: 410.0,
         scans: 100,
         candidates: 100_000,
+        lo_cid: 0,
+        hi_cid: 100_000,
         hits: 1e9,
     };
     let fp = |streamed, memory| {
@@ -1429,4 +1431,1887 @@ fn gather_chunking_partitions_the_accumulator() {
         acc.compact();
     }
     assert_eq!(seen, (0..50u32).collect::<Vec<_>>());
+}
+
+fn hit_bits(store: &HitStore) -> Vec<(u32, u32, u16, u32, u32, u16)> {
+    let mut out = Vec::with_capacity(store.hits.len());
+    for i in 0..store.cids.len() {
+        let cid = store.cids[i];
+        let a = store.offs[i];
+        let b = store.offs[i + 1];
+        for h in &store.hits[a..b] {
+            out.push((
+                cid,
+                h.scan,
+                h.frag,
+                h.inten.to_bits(),
+                h.obs_mz.to_bits(),
+                h.im,
+            ));
+        }
+    }
+    out
+}
+
+fn collect_all_hits<S: Ms2Source + ?Sized>(
+    probe: TaskProbe<'_>,
+    groups: &[WinGroup],
+    sc: &S,
+    guard: Guard<'_>,
+    mass_off: &MassOffset,
+    cfg: &ExtractConfig,
+    restrict: Option<&CandMask>,
+) -> Vec<(u32, u32, u16, u32, u32, u16)> {
+    let mut acc = HitAcc::default();
+    let mut chunk = HitStore::default();
+    let mut out = Vec::new();
+    let mut flush = |c: Vec<(u32, &mut [Hit])>| -> bool {
+        for (cid, hits) in c {
+            for h in hits.iter() {
+                out.push((
+                    cid,
+                    h.scan,
+                    h.frag,
+                    h.inten.to_bits(),
+                    h.obs_mz.to_bits(),
+                    h.im,
+                ));
+            }
+        }
+        true
+    };
+    let (stopped, _) = accumulate_groups(
+        probe,
+        1,
+        groups,
+        sc,
+        guard,
+        mass_off,
+        cfg,
+        restrict,
+        u32::MAX,
+        None,
+        &mut acc,
+        &mut chunk,
+        &mut flush,
+    );
+    assert!(!stopped);
+    assert!(!flush_below(
+        &mut acc.runs,
+        u32::MAX,
+        CAND_CHUNK,
+        false,
+        true,
+        &mut chunk,
+        &mut flush
+    ));
+    acc.compact();
+    out
+}
+
+fn write_test_ms2_table(
+    path: &str,
+    rts: &[f64],
+    windows: &[IsolationWindow],
+    mz: Vec<Vec<f32>>,
+    intensity: Vec<Vec<f32>>,
+    im: Option<Vec<Vec<f32>>>,
+    row_group: usize,
+) {
+    let n = rts.len();
+    let wlo: Vec<f64> = windows.iter().map(|w| w.lower_mz).collect();
+    let whi: Vec<f64> = windows.iter().map(|w| w.upper_mz).collect();
+    let wtgt: Vec<f64> = windows.iter().map(|w| w.target_mz).collect();
+    let any_wim = im.is_some()
+        || windows
+            .iter()
+            .any(|w| w.im_lower.is_some() || w.im_upper.is_some());
+    let mut cols = vec![
+        Col::U32("scan_index".into(), (0..n as u32).collect()),
+        Col::F64("rt_seconds".into(), rts.to_vec()),
+        Col::F64("window_lower".into(), wlo),
+        Col::F64("window_upper".into(), whi),
+        Col::F64("window_target".into(), wtgt),
+        Col::LargeListF32("mz".into(), mz),
+        Col::LargeListF32("intensity".into(), intensity),
+    ];
+    if any_wim {
+        cols.push(Col::OptF32(
+            "window_im_lower".into(),
+            windows.iter().map(|w| w.im_lower).collect(),
+        ));
+        cols.push(Col::OptF32(
+            "window_im_upper".into(),
+            windows.iter().map(|w| w.im_upper).collect(),
+        ));
+    }
+    if let Some(im_v) = im {
+        cols.push(Col::LargeListF32("im".into(), im_v));
+    }
+    let mut w = TableWriter::new(path).with_row_group_rows(row_group.max(1));
+    w.write_cols(cols).unwrap();
+    w.close().unwrap();
+}
+
+#[test]
+fn zts01_ei02_catalog_stream_matches_full_ms2_run_bit_for_bit() {
+    use mumdia_io::table::write_table;
+    let dir = std::env::temp_dir().join(format!("mumdia_zts01_ei02_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p_str = |name: &str| dir.join(name).to_string_lossy().into_owned();
+
+    // Library of 60 candidates spaced by 0.5 m/z from 400.0 to 429.5.
+    let n = 60usize;
+    let prec_path = p_str("lib_prec.parquet");
+    let frag_path = p_str("lib_frag.parquet");
+    let win_3d_path = p_str("run_windows_3d.parquet");
+    let ms1_path = p_str("ms1.parquet");
+    let ms2_3d_path = p_str("ms2_3d.parquet");
+    let ms2_4d_path = p_str("ms2_4d.parquet");
+
+    write_table(
+        &prec_path,
+        vec![
+            Col::U32("candidate_id".into(), (0..n as u32).collect()),
+            Col::U32("peptidoform_id".into(), (0..n as u32).collect()),
+            Col::U32("base_peptide_id".into(), (0..n as u32).collect()),
+            Col::Str(
+                "peptidoform".into(),
+                (0..n).map(|i| format!("PEP{i}K")).collect(),
+            ),
+            Col::I32("charge".into(), vec![2; n]),
+            Col::F64(
+                "precursor_mz".into(),
+                (0..n).map(|i| 400.0 + i as f64 * 0.5).collect(),
+            ),
+            Col::F32("predicted_irt".into(), vec![10.0; n]),
+            Col::Str(
+                "label".into(),
+                (0..n)
+                    .map(|i| if i < n / 2 { "target" } else { "decoy" }.into())
+                    .collect(),
+            ),
+            Col::Str(
+                "protein".into(),
+                (0..n)
+                    .map(|i| if i < n / 2 { "P1" } else { "DECOY_P1" }.into())
+                    .collect(),
+            ),
+            Col::I32("n_fragments".into(), vec![2; n]),
+        ],
+    )
+    .unwrap();
+    let mut f_cid = Vec::with_capacity(2 * n);
+    let mut f_mz = Vec::with_capacity(2 * n);
+    let mut f_int = Vec::with_capacity(2 * n);
+    let mut f_nm = Vec::with_capacity(2 * n);
+    let mut f_it = Vec::with_capacity(2 * n);
+    let mut f_ord = Vec::with_capacity(2 * n);
+    let mut f_z = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        for k in 0..2 {
+            f_cid.push(i as u32);
+            f_mz.push(250.0 + ((i + 5 * k) % 12) as f64 * 1.25);
+            f_int.push(1.0 - 0.2 * k as f32);
+            f_nm.push(if k == 0 { "b2" } else { "y3" }.into());
+            f_it.push(if k == 0 { "b" } else { "y" }.into());
+            f_ord.push(2 + k as i32);
+            f_z.push(1);
+        }
+    }
+    write_table(
+        &frag_path,
+        vec![
+            Col::U32("candidate_id".into(), f_cid),
+            Col::F64("mz".into(), f_mz),
+            Col::F32("predicted_intensity".into(), f_int),
+            Col::Str("name".into(), f_nm),
+            Col::Str("ion_type".into(), f_it),
+            Col::I32("ordinal".into(), f_ord),
+            Col::I32("frag_charge".into(), f_z),
+        ],
+    )
+    .unwrap();
+    write_table(
+        &win_3d_path,
+        vec![
+            Col::U32("candidate_id".into(), (0..n as u32).collect()),
+            Col::F64("rt_pred_cal".into(), vec![102.0; n]),
+            Col::F64("rt_lo".into(), vec![99.0; n]),
+            Col::F64("rt_hi".into(), vec![105.0; n]),
+            Col::OptF64("im_pred_cal".into(), vec![None; n]),
+            Col::OptF64("im_lo".into(), vec![None; n]),
+            Col::OptF64("im_hi".into(), vec![None; n]),
+        ],
+    )
+    .unwrap();
+    write_table(
+        &ms1_path,
+        vec![
+            Col::U32("scan_index".into(), vec![0, 1, 2, 3]),
+            Col::F64("rt_seconds".into(), vec![100.0, 101.0, 102.0, 103.0]),
+            Col::LargeListF32(
+                "mz".into(),
+                (0..4).map(|_| vec![400.0, 410.0, 420.0]).collect(),
+            ),
+            Col::LargeListF32(
+                "intensity".into(),
+                (0..4).map(|i| vec![100.0 + i as f32; 3]).collect(),
+            ),
+        ],
+    )
+    .unwrap();
+
+    // Three windows: w0 overlaps w1, w2 is disjoint past w0/w1 so 4D eviction is exercised.
+    let w0 = IsolationWindow {
+        target_mz: 405.0,
+        lower_mz: 399.0,
+        upper_mz: 410.0,
+        im_lower: None,
+        im_upper: None,
+    };
+    let w1 = IsolationWindow {
+        target_mz: 412.5,
+        lower_mz: 405.0,
+        upper_mz: 420.0,
+        im_lower: None,
+        im_upper: None,
+    };
+    let w2 = IsolationWindow {
+        target_mz: 427.5,
+        lower_mz: 425.0,
+        upper_mz: 435.0,
+        im_lower: None,
+        im_upper: None,
+    };
+    let mut rts = Vec::new();
+    let mut wins = Vec::new();
+    let mut mzs = Vec::new();
+    let mut ints = Vec::new();
+    let mut ims = Vec::new();
+    let base_mz: Vec<f32> = (0..12).map(|k| 250.0 + k as f32 * 1.25).collect();
+    for cyc in 0..4 {
+        for (wi, &w) in [w0, w1, w2].iter().enumerate() {
+            rts.push(100.0 + cyc as f64 + wi as f64 * 0.1);
+            wins.push(w);
+            mzs.push(base_mz.clone());
+            ints.push(
+                (0..12)
+                    .map(|k| 50.0 + (cyc * 10 + wi * 3 + k) as f32)
+                    .collect(),
+            );
+            ims.push((0..12).map(|k| 0.8 + k as f32 * 0.02).collect());
+        }
+    }
+    write_test_ms2_table(
+        &ms2_3d_path,
+        &rts,
+        &wins,
+        mzs.clone(),
+        ints.clone(),
+        None,
+        2,
+    );
+    write_test_ms2_table(&ms2_4d_path, &rts, &wins, mzs, ints, Some(ims), 2);
+
+    let lib = Library::load_for_stage(&prec_path, &frag_path, None, None, 100, false).unwrap();
+    let bins = FragIndex::geometry(&lib, 20.0);
+    let mass_off = MassOffset {
+        scalar_ppm: 0.0,
+        grid_mz: Vec::new(),
+        grid_ppm: Vec::new(),
+    };
+    let cfg = ExtractConfig {
+        presence_min_fragments: 2,
+        presence_min_coelution: 2,
+        fixed_scan_window: 1,
+        emit_window_grid: true,
+        ..ExtractConfig::default()
+    };
+
+    // Part A: CatalogStream matches full Ms2Run bit-for-bit on both 3D and 4D, and 4D keeps
+    // carryover chunk resident until max_hi_cid <= prev_bound.
+    for (ms2_path, has_im) in [(&ms2_3d_path, false), (&ms2_4d_path, true)] {
+        let win = if has_im {
+            RtWindows::from_vecs(
+                vec![102.0; n],
+                vec![99.0; n],
+                vec![105.0; n],
+                Some(vec![0.7f32; n]),
+                Some(vec![1.2f32; n]),
+                Some(vec![Some(0.9); n]),
+            )
+        } else {
+            rt_windows(vec![99.0; n], vec![105.0; n])
+        };
+        let guard = Guard {
+            win: &win,
+            im_gate: has_im,
+            pad: 0.0,
+        };
+        let full_run = load_ms2_run(ms2_path).unwrap();
+        let cat = Ms2Catalog::open(ms2_path).unwrap();
+        let full_groups = window_groups(&lib, &full_run);
+        let cat_groups = window_groups_catalog(&lib, &cat);
+        assert_eq!(full_groups.len(), cat_groups.len());
+        let (cat_loads, est_full_bytes) =
+            window_loads_catalog(&cat_groups, &cat, &lib, guard, None, 20.0).unwrap();
+        let full_loads = window_loads(&full_groups, &full_run, &lib, guard, None, 20.0);
+        assert_eq!(cat_loads.len(), full_loads.len());
+        assert!(est_full_bytes > 0.0);
+
+        let stats_ref = LocalIndexStats::default();
+        let ref_hits = collect_all_hits(
+            TaskProbe::Local {
+                lib: &lib,
+                bins: &bins,
+                tol_ppm: 20.0,
+                stats: &stats_ref,
+            },
+            &full_groups,
+            &full_run,
+            guard,
+            &mass_off,
+            &cfg,
+            None,
+        );
+
+        let wid_hi_cid: Vec<u32> = cat
+            .windows()
+            .iter()
+            .map(|w| lib.candidate_range(w.lower_mz, w.upper_mz).1)
+            .collect();
+        let mut loaded = LoadedBatch::new(cat.len(), cat.windows().len());
+        let wid0 = cat.window_id(cat_groups[0].scans[0]) as usize;
+        let mut acc = HitAcc::default();
+        let mut chunk = HitStore::default();
+        let mut cat_hits = Vec::new();
+        let stats_cat = LocalIndexStats::default();
+        let mut prev_bound = 0u32;
+        for gi in 0..cat_groups.len() {
+            let bound = cat_groups.get(gi + 1).map(|g| g.lo_cid).unwrap_or(u32::MAX);
+            let mut want_wids: Vec<u32> = cat_groups[gi]
+                .scans
+                .iter()
+                .map(|&si| cat.window_id(si))
+                .collect();
+            want_wids.sort_unstable();
+            want_wids.dedup();
+            let evict_le = if has_im { prev_bound } else { u32::MAX };
+            loaded
+                .prepare_batch(&cat, &want_wids, &wid_hi_cid, evict_le)
+                .unwrap();
+            if has_im && gi == 1 {
+                assert!(
+                    loaded.wid_chunk[wid0].is_some(),
+                    "4D carryover chunk w0 must stay resident while max_hi_cid > prev_bound"
+                );
+            }
+            if has_im && gi == 2 {
+                assert!(
+                    loaded.wid_chunk[wid0].is_none(),
+                    "4D chunk w0 must be evicted once max_hi_cid <= prev_bound"
+                );
+            }
+            let src = CatalogMs2Source {
+                catalog: &cat,
+                loaded: &loaded,
+            };
+            let mut flush = |c: Vec<(u32, &mut [Hit])>| -> bool {
+                for (cid, hits) in c {
+                    for h in hits.iter() {
+                        cat_hits.push((
+                            cid,
+                            h.scan,
+                            h.frag,
+                            h.inten.to_bits(),
+                            h.obs_mz.to_bits(),
+                            h.im,
+                        ));
+                    }
+                }
+                true
+            };
+            let (stopped, _) = accumulate_groups(
+                TaskProbe::Local {
+                    lib: &lib,
+                    bins: &bins,
+                    tol_ppm: 20.0,
+                    stats: &stats_cat,
+                },
+                1,
+                &cat_groups[gi..gi + 1],
+                &src,
+                guard,
+                &mass_off,
+                &cfg,
+                None,
+                bound,
+                None,
+                &mut acc,
+                &mut chunk,
+                &mut flush,
+            );
+            assert!(!stopped);
+            assert!(!flush_below(
+                &mut acc.runs,
+                bound,
+                CAND_CHUNK,
+                false,
+                true,
+                &mut chunk,
+                &mut flush
+            ));
+            acc.compact();
+            prev_bound = bound;
+        }
+        assert_eq!(
+            cat_hits, ref_hits,
+            "has_im={has_im}: CatalogStream hits must match full Ms2Run bit-for-bit"
+        );
+    }
+
+    // Part B: SharedRuns independence, empty-lent fallback, and conflict refusal.
+    let ms2_run = load_ms2_run(&ms2_3d_path).unwrap();
+    let ms1_run = load_ms1_run(&ms1_path).unwrap();
+    let empty_ms2 = Ms2Run::empty();
+    let empty_ms1 = Ms1Run::empty();
+    let make_params = |tag: &str| {
+        let out_psms = p_str(&format!("psms_{tag}.parquet"));
+        let out_chrom = p_str(&format!("chrom_{tag}.parquet"));
+        (out_psms, out_chrom)
+    };
+    let mut ref_pair: Option<(Vec<u8>, Vec<u8>, String, String)> = None;
+    for (tag, runs) in [
+        ("unlent", SharedRuns::default()),
+        (
+            "ms1_only",
+            SharedRuns {
+                ms2: None,
+                ms1: Some(&ms1_run),
+            },
+        ),
+        (
+            "both_lent",
+            SharedRuns {
+                ms2: Some(&ms2_run),
+                ms1: Some(&ms1_run),
+            },
+        ),
+        (
+            "empty_fallback",
+            SharedRuns {
+                ms2: Some(&empty_ms2),
+                ms1: Some(&empty_ms1),
+            },
+        ),
+    ] {
+        let (out_psms, out_chrom) = make_params(tag);
+        let (wp, wc) = run_hashed_with_runs(
+            ExtractParams {
+                ms2: &ms2_3d_path,
+                library_precursors: &prec_path,
+                library_fragments: &frag_path,
+                run_windows: &win_3d_path,
+                ms1: Some(&ms1_path),
+                mass_cal: None,
+                out_psms: &out_psms,
+                out_chrom: &out_chrom,
+                restrict_candidates: None,
+                cfg: &cfg,
+                config_hash: "test",
+                fragment_offset: None,
+                precursor_span: None,
+                sibling_bands: 1,
+                scans: None,
+                rt_windows: None,
+                chrom_im: false,
+                trace_pad: None,
+                retrace_skeleton: None,
+                library: None,
+            },
+            runs,
+        )
+        .unwrap();
+        let pb = std::fs::read(&out_psms).unwrap();
+        let cb = std::fs::read(&out_chrom).unwrap();
+        match &ref_pair {
+            None => ref_pair = Some((pb, cb, wp.content_hash, wc.content_hash)),
+            Some((rpb, rcb, rph, rch)) => {
+                assert_eq!(&wp.content_hash, rph, "{tag} psms hash");
+                assert_eq!(&wc.content_hash, rch, "{tag} chrom hash");
+                assert_eq!(&pb, rpb, "{tag} psms bytes");
+                assert_eq!(&cb, rcb, "{tag} chrom bytes");
+            }
+        }
+    }
+
+    // Passing both ExtractParams::scans and SharedRuns must be refused.
+    let (cp, cc) = make_params("conflict");
+    let err = run_hashed_with_runs(
+        ExtractParams {
+            ms2: &ms2_3d_path,
+            library_precursors: &prec_path,
+            library_fragments: &frag_path,
+            run_windows: &win_3d_path,
+            ms1: Some(&ms1_path),
+            mass_cal: None,
+            out_psms: &cp,
+            out_chrom: &cc,
+            restrict_candidates: None,
+            cfg: &cfg,
+            config_hash: "test",
+            fragment_offset: None,
+            precursor_span: None,
+            sibling_bands: 1,
+            scans: Some(SharedScans {
+                ms2: &[],
+                ms1: None,
+            }),
+            rt_windows: None,
+            chrom_im: false,
+            trace_pad: None,
+            retrace_skeleton: None,
+            library: None,
+        },
+        SharedRuns {
+            ms2: None,
+            ms1: Some(&ms1_run),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("ExtractParams::scans") && err.to_string().contains("SharedRuns"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn ei06_slot_coalescing_matches_uncoalesced_and_restores_zero_copy() {
+    let lib = lib(60);
+    let bins = FragIndex::geometry(&lib, 20.0);
+    let mass_off = MassOffset {
+        scalar_ppm: 0.0,
+        grid_mz: Vec::new(),
+        grid_ppm: Vec::new(),
+    };
+    let win = rt_windows(vec![90.0; 60], vec![120.0; 60]);
+    let guard = Guard {
+        win: &win,
+        im_gate: false,
+        pad: 0.0,
+    };
+    let cfg = ExtractConfig::default();
+
+    // Two consecutive slots share identical (lower_mz, upper_mz) with different nominal IM
+    // bounds and interleaved/tied RTs; a third slot has a distinct m/z band.
+    let slot_a = IsolationWindow {
+        target_mz: 400.02,
+        lower_mz: 400.0,
+        upper_mz: 400.03,
+        im_lower: Some(0.7),
+        im_upper: Some(0.9),
+    };
+    let slot_b = IsolationWindow {
+        target_mz: 400.02,
+        lower_mz: 400.0,
+        upper_mz: 400.03,
+        im_lower: Some(0.95),
+        im_upper: Some(1.15),
+    };
+    let slot_c = IsolationWindow {
+        target_mz: 400.04,
+        lower_mz: 400.035,
+        upper_mz: 400.06,
+        im_lower: None,
+        im_upper: None,
+    };
+    let mut sc = Vec::new();
+    for (si, (rt, w)) in [
+        (100.0, slot_a),
+        (100.0, slot_b),
+        (101.0, slot_b),
+        (101.0, slot_a),
+        (102.0, slot_c),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sc.push(Ms2Scan {
+            scan_index: si as u32,
+            rt_seconds: rt,
+            window: w,
+            peaks: (0..20)
+                .map(|k| Peak {
+                    mz: 300.0 + k as f32 * 1.37,
+                    intensity: 10.0 + (si * 7 + k) as f32,
+                })
+                .collect(),
+            im: None,
+        });
+    }
+    let raw_groups = window_groups(&lib, &sc);
+    assert_eq!(
+        raw_groups.len(),
+        3,
+        "two IM slots plus one distinct m/z slot"
+    );
+    let raw_loads = window_loads(&raw_groups, &sc, &lib, guard, None, 20.0);
+    let (coal_groups, coal_loads) = coalesce_slot_groups_with_loads(
+        raw_groups.clone(),
+        raw_loads.clone(),
+        |i| sc[i].rt_seconds,
+        |i| &sc[i].window,
+    );
+    assert_eq!(coal_groups.len(), 2, "identical m/z slots must coalesce");
+    assert_eq!(coal_loads.len(), 2);
+    assert_eq!(coal_loads[0].scans, raw_loads[0].scans + raw_loads[1].scans);
+    assert_eq!(coal_loads[0].hits, raw_loads[0].hits + raw_loads[1].hits);
+    assert_eq!(coal_groups[0].scans, vec![0, 1, 3, 2]);
+
+    // Compare coalesced vs uncoalesced hits (sorted by scan order within candidate for
+    // bit-exact set/intensity comparison).
+    let stats_raw = LocalIndexStats::default();
+    let stats_coal = LocalIndexStats::default();
+    let mut raw_hits = collect_all_hits(
+        TaskProbe::Local {
+            lib: &lib,
+            bins: &bins,
+            tol_ppm: 20.0,
+            stats: &stats_raw,
+        },
+        &raw_groups,
+        &sc,
+        guard,
+        &mass_off,
+        &cfg,
+        None,
+    );
+    let mut coal_hits = collect_all_hits(
+        TaskProbe::Local {
+            lib: &lib,
+            bins: &bins,
+            tol_ppm: 20.0,
+            stats: &stats_coal,
+        },
+        &coal_groups,
+        &sc,
+        guard,
+        &mass_off,
+        &cfg,
+        None,
+    );
+    raw_hits.sort();
+    coal_hits.sort();
+    assert_eq!(coal_hits, raw_hits);
+
+    // Zero-copy restoration: probing a single coalesced slot leaves one run so
+    // `single_run_span` triggers directly without copying into `chunk`.
+    let mut acc = HitAcc::default();
+    let mut chunk = HitStore::default();
+    let mut flush = |_: Vec<(u32, &mut [Hit])>| -> bool { true };
+    let (stopped, _) = accumulate_groups(
+        TaskProbe::Local {
+            lib: &lib,
+            bins: &bins,
+            tol_ppm: 20.0,
+            stats: &LocalIndexStats::default(),
+        },
+        1,
+        &coal_groups[..1],
+        &sc,
+        guard,
+        &mass_off,
+        &cfg,
+        None,
+        0,
+        None,
+        &mut acc,
+        &mut chunk,
+        &mut flush,
+    );
+    assert!(!stopped);
+    assert_eq!(acc.runs.len(), 1);
+    assert!(single_run_span(&acc.runs, u32::MAX, CAND_CHUNK).is_some());
+}
+
+#[test]
+fn ei08_rt_slabbed_and_im_filtered_local_index_matches_global_reference() {
+    let n = 64usize;
+    let lib = lib(n);
+    let idx = FragIndex::build(&lib, 20.0);
+    let bins = FragIndex::geometry(&lib, 20.0);
+    let mass_off = MassOffset {
+        scalar_ppm: 0.0,
+        grid_mz: Vec::new(),
+        grid_ppm: Vec::new(),
+    };
+    let cfg = ExtractConfig::default();
+
+    // Nominal window bounds are deliberately tighter than observed peak IMs.
+    let w = IsolationWindow {
+        target_mz: 400.03,
+        lower_mz: 399.9,
+        upper_mz: 400.2,
+        im_lower: Some(0.92),
+        im_upper: Some(0.98),
+    };
+    let mk_scans = |include_nan: bool, missing_im: bool| -> Vec<Ms2Scan> {
+        (0..40usize)
+            .map(|si| Ms2Scan {
+                scan_index: si as u32,
+                rt_seconds: 100.0 + si as f64,
+                window: w,
+                peaks: (0..12)
+                    .map(|k| Peak {
+                        mz: 300.0 + k as f32 * 1.37,
+                        intensity: 20.0 + (si + k) as f32,
+                    })
+                    .collect(),
+                im: if missing_im && si == 10 {
+                    None
+                } else {
+                    Some(
+                        (0..12)
+                            .map(|k| {
+                                if include_nan && si == 5 && k == 3 {
+                                    f32::NAN
+                                } else {
+                                    0.75 + k as f32 * 0.04
+                                }
+                            })
+                            .collect(),
+                    )
+                },
+            })
+            .collect()
+    };
+
+    let ids: Vec<usize> = (0..40).collect();
+    let sc_ok = mk_scans(false, false);
+    let sc_nan = mk_scans(true, false);
+    let sc_miss = mk_scans(false, true);
+    assert_eq!(observed_slot_im(&sc_ok, &[]), None);
+    assert_eq!(observed_slot_im(&sc_nan, &ids), None);
+    assert_eq!(observed_slot_im(&sc_miss, &ids), None);
+    assert_eq!(
+        observed_slot_im(&sc_ok, &ids),
+        Some((0.75f32 as f64, (0.75f32 + 11.0 * 0.04) as f64)),
+        "observed_slot_im must cover actual peak IMs and ignore tighter nominal bounds"
+    );
+
+    // Narrow RT windows (only 4/64 candidates overlap scan RTs -> f_rt < 0.35 -> B >= 4).
+    let mut rt_lo = vec![500.0; n];
+    let mut rt_hi = vec![510.0; n];
+    for c in [4usize, 18, 35, 52] {
+        rt_lo[c] = 105.0;
+        rt_hi[c] = 112.0;
+    }
+    let narrow_win = RtWindows::from_vecs(
+        vec![108.0; n],
+        rt_lo,
+        rt_hi,
+        Some(vec![0.70f32; n]),
+        Some(vec![1.25f32; n]),
+        None,
+    );
+    let wide_win = RtWindows::from_vecs(
+        vec![120.0; n],
+        vec![90.0; n],
+        vec![150.0; n],
+        Some(vec![0.70f32; n]),
+        Some(vec![1.25f32; n]),
+        None,
+    );
+    let narrow_filter = LocalWindowFilter {
+        windows: &narrow_win,
+        im_gate: true,
+        pad: 0.0,
+        slot_im: observed_slot_im(&sc_ok, &ids),
+    };
+    let wide_filter = LocalWindowFilter {
+        windows: &wide_win,
+        im_gate: true,
+        pad: 0.0,
+        slot_im: observed_slot_im(&sc_ok, &ids),
+    };
+    assert!(plan_rt_slabs(&ids, &sc_ok, 0, n as u32, &narrow_filter, None).len() >= 4);
+    assert!(plan_rt_slabs(&ids, &sc_ok, 0, n as u32, &wide_filter, None).is_empty());
+
+    let mut mask = CandMask::new(n);
+    for c in (0..n as u32).step_by(2) {
+        mask.insert(c);
+    }
+
+    for (label, sc, win_ref, pad, restrict_opt) in [
+        ("slabbed_im", &sc_ok, &narrow_win, 0.0, None),
+        (
+            "slabbed_im_restrict_pad",
+            &sc_ok,
+            &narrow_win,
+            2.0,
+            Some(&mask),
+        ),
+        ("slabbed_nan_im", &sc_nan, &narrow_win, 0.0, None),
+        ("wide_im", &sc_ok, &wide_win, 0.0, None),
+    ] {
+        let guard = Guard {
+            win: win_ref,
+            im_gate: true,
+            pad,
+        };
+        let groups = window_groups(&lib, sc);
+        let local_stats = LocalIndexStats::default();
+        let local = collect_all_hits(
+            TaskProbe::Local {
+                lib: &lib,
+                bins: &bins,
+                tol_ppm: 20.0,
+                stats: &local_stats,
+            },
+            &groups,
+            sc,
+            guard,
+            &mass_off,
+            &cfg,
+            restrict_opt,
+        );
+        let global = collect_all_hits(
+            TaskProbe::Global(&idx),
+            &groups,
+            sc,
+            guard,
+            &mass_off,
+            &cfg,
+            restrict_opt,
+        );
+        assert_eq!(
+            local, global,
+            "{label}: local index must match global reference bit-for-bit"
+        );
+    }
+}
+
+#[test]
+fn ei04_compact_connected_components_is_zero_copy_on_disjoint_carryover() {
+    let mk_hit = |scan: u32, frag: u16, inten: f32| Hit {
+        scan,
+        frag,
+        inten,
+        obs_mz: 300.0 + frag as f32,
+        im: 0,
+    };
+    let mut s_disjoint = HitStore::with_capacity(20, 40);
+    for c in 0..20u32 {
+        s_disjoint.push_segment(c, &[mk_hit(1, 0, c as f32), mk_hit(2, 1, c as f32)]);
+    }
+    let mut r0 = HitRun::new(vec![s_disjoint]);
+    r0.ci = 5;
+    assert_eq!(r0.cands_left(), 15);
+    assert_eq!(r0.last_cid(), Some(19));
+    let ptr_before = r0.parts[0].hits.as_ptr();
+
+    let mut s_ov1 = HitStore::default();
+    for c in 100..150u32 {
+        s_ov1.push_segment(c, &[mk_hit(10, 0, c as f32)]);
+    }
+    let mut s_ov2 = HitStore::default();
+    for c in 120..180u32 {
+        s_ov2.push_segment(c, &[mk_hit(20, 1, c as f32)]);
+    }
+    let mut acc = HitAcc {
+        runs: vec![r0, HitRun::new(vec![s_ov1]), HitRun::new(vec![s_ov2])],
+    };
+    acc.compact();
+    assert_eq!(acc.runs.len(), 1);
+    assert_eq!(acc.runs[0].parts.len(), 2);
+    assert_eq!(
+        acc.runs[0].parts[0].hits.as_ptr(),
+        ptr_before,
+        "disjoint carryover part must stay zero-copy"
+    );
+    assert_eq!(acc.runs[0].ci, 5);
+    assert_eq!(acc.runs[0].cands_left(), 15 + 80);
+    assert_eq!(acc.runs[0].last_cid(), Some(179));
+
+    // Merged component preserves exact original window order (r1 hit before r2 hit for 120..150).
+    let mut drained = HitStore::default();
+    gather_chunk_releasing(&mut acc.runs, u32::MAX, usize::MAX, &mut drained);
+    let bits = hit_bits(&drained);
+    for c in 120..150u32 {
+        let scans: Vec<u32> = bits.iter().filter(|b| b.0 == c).map(|b| b.1).collect();
+        assert_eq!(scans, vec![10, 20], "cid {c} window hit order");
+    }
+
+    // `trim_prefix` releases dead prefix memory cleanly.
+    let mut t = HitStore::default();
+    for c in 0..10u32 {
+        t.push_segment(c, &[mk_hit(c, 0, 1.0)]);
+    }
+    t.trim_prefix(4);
+    assert_eq!(t.cids, (4..10u32).collect::<Vec<_>>());
+    assert_eq!(t.offs.len(), 7);
+    assert_eq!(t.hits.len(), 6);
+
+    // `gather_chunk_releasing` min-heap path (> 2 runs) matches `gather_chunk`.
+    let mk_runs = || {
+        let mut a = HitStore::default();
+        let mut b = HitStore::default();
+        let mut d = HitStore::default();
+        for c in (0..30u32).step_by(2) {
+            a.push_segment(c, &[mk_hit(1, 0, 1.0)]);
+        }
+        for c in (0..30u32).step_by(3) {
+            b.push_segment(c, &[mk_hit(2, 0, 2.0)]);
+        }
+        for c in (1..30u32).step_by(2) {
+            d.push_segment(c, &[mk_hit(3, 0, 3.0)]);
+        }
+        vec![
+            HitRun::new(vec![a]),
+            HitRun::new(vec![b]),
+            HitRun::new(vec![d]),
+        ]
+    };
+    let (mut ra, mut rb) = (mk_runs(), mk_runs());
+    let (mut oa, mut ob) = (HitStore::default(), HitStore::default());
+    gather_chunk(&mut ra, u32::MAX, 100, &mut oa);
+    gather_chunk_releasing(&mut rb, u32::MAX, 100, &mut ob);
+    assert_eq!(hit_bits(&oa), hit_bits(&ob));
+}
+
+#[test]
+fn ei05_footprint_carryover_shared_lib_stepdown_and_ewma_scale() {
+    assert_eq!(FOOTPRINT_HIT_BYTES, 28.0);
+
+    // Sweep-line `max_overlapping_hits_per_cand`: touching [0,100) and [100,200) do not overlap;
+    // [50,150) overlaps both.
+    let mk_load = |lo: u32, hi: u32, hits: f64| WindowLoad {
+        lower_mz: 400.0,
+        upper_mz: 410.0,
+        scans: 10,
+        candidates: hi.saturating_sub(lo).max(1),
+        lo_cid: lo,
+        hi_cid: hi,
+        hits,
+    };
+    let ov_loads = vec![
+        mk_load(0, 100, 100.0),
+        mk_load(50, 150, 200.0),
+        mk_load(100, 200, 300.0),
+    ];
+    assert_eq!(max_overlapping_hits_per_cand(&ov_loads, 1.0), 5.0);
+    assert_eq!(max_overlapping_hits_per_cand(&ov_loads, 2.0), 10.0);
+    assert_eq!(
+        max_overlapping_hits_per_cand(&[mk_load(10, 10, 77.0)], 1.0),
+        77.0
+    );
+
+    // Carryover-aware `resident_hits_of`: batch 1 ([50, 150)) carries half of batch 0 ([0, 100)).
+    let carry_loads = vec![mk_load(0, 100, 1000.0), mk_load(50, 150, 2000.0)];
+    assert_eq!(
+        resident_hits_of(&carry_loads, true, 1, None, false, 1.0),
+        2500.0
+    );
+
+    // `loaded_bytes_full` divides shared library bytes by `chains_in_flight()` and lent spectra
+    // by `sibling_bands`, while adding non-zero runtime overhead terms.
+    let lib = lib(32);
+    let win = rt_windows(vec![0.0; 32], vec![10.0; 32]);
+    let ms1 = vec![Ms1Scan {
+        scan_index: 0,
+        rt_seconds: 1.0,
+        mz: vec![400.0],
+        intensity: vec![10.0],
+        im: None,
+    }];
+    let chains = crate::sched::chains_in_flight();
+    let lb_unshared = loaded_bytes_full(LoadedBytesCtx {
+        lib: &lib,
+        shared_library: false,
+        ms2_capacity_bytes: 4096,
+        ms2_lent: false,
+        ms2_extra_bytes: 100,
+        ms2_scan_count: 10,
+        ms1: &ms1,
+        ms1_lent: false,
+        sibling_bands: 2,
+        win: &win,
+        restrict: None,
+        q1_dec: None,
+        q1f_grid: None,
+        fidx: None,
+        grid_windows_bytes: 64,
+        has_rt_scan: true,
+        writer_flight_bytes: 1024,
+        local_index_slots_bytes: 512,
+    });
+    let lb_shared = loaded_bytes_full(LoadedBytesCtx {
+        lib: &lib,
+        shared_library: true,
+        ms2_capacity_bytes: 4096,
+        ms2_lent: true,
+        ms2_extra_bytes: 100,
+        ms2_scan_count: 10,
+        ms1: &ms1,
+        ms1_lent: true,
+        sibling_bands: 2,
+        win: &win,
+        restrict: None,
+        q1_dec: None,
+        q1f_grid: None,
+        fidx: None,
+        grid_windows_bytes: 64,
+        has_rt_scan: true,
+        writer_flight_bytes: 1024,
+        local_index_slots_bytes: 512,
+    });
+    let expected_diff = (lib.resident_bytes() - lib.resident_bytes() / chains)
+        + (4096 - 4096 / 2)
+        + (ms1.capacity_bytes() - ms1.capacity_bytes() / 2);
+    assert_eq!((lb_unshared - lb_shared) as usize, expected_diff);
+
+    // `footprint_ceiling` divides total memory by `chains_in_flight()` under auto mode.
+    if let Some(total) = crate::memlog::total_memory() {
+        let cfg = ExtractConfig::default();
+        let (ceil, _) = footprint_ceiling(&cfg, (FOOTPRINT_AUTO_FLOOR_GIB + 1.0) * GIB).unwrap();
+        assert_eq!(ceil, total as f64 / chains as f64);
+    }
+
+    // `effective_windows_in_flight`: steps down under tight budget when unset, honors explicit.
+    let tight_loads: Vec<WindowLoad> = (0..16)
+        .map(|i| mk_load(i * 1000, (i + 1) * 1000, 1e6))
+        .collect();
+    let cfg_auto = ExtractConfig::default();
+    let stepped = effective_windows_in_flight(
+        &cfg_auto,
+        16,
+        &tight_loads,
+        1.0 * GIB,
+        Some(1.1 * GIB),
+        false,
+    );
+    assert!(
+        (1..16).contains(&stepped),
+        "expected step-down, got {stepped}"
+    );
+    let cfg_fixed = ExtractConfig {
+        windows_in_flight: Some(16),
+        ..ExtractConfig::default()
+    };
+    assert_eq!(
+        effective_windows_in_flight(
+            &cfg_fixed,
+            16,
+            &tight_loads,
+            1.0 * GIB,
+            Some(1.1 * GIB),
+            false,
+        ),
+        16
+    );
+
+    // `ScaleTracker`: min-hits threshold, [1, 8] clamp, asymmetric EWMA (0.50 up, 0.25 down).
+    let mut st = ScaleTracker::new(2.0);
+    assert_eq!(st.current(), 2.0);
+    st.observe(SEEN_SCALE_MIN_EST_HITS - 1.0, 1_000_000);
+    assert_eq!(st.current(), 2.0, "below min est hits must be ignored");
+    st.observe(100_000.0, 400_000);
+    assert_eq!(st.current(), 4.0);
+    st.observe(100_000.0, 2_000_000); // clamped to 8.0, alpha_up = 0.50 -> 6.0
+    assert_eq!(st.current(), 6.0);
+    st.observe(100_000.0, 50_000); // clamped to 1.0, alpha_down = 0.25 -> 4.75
+    assert_eq!(st.current(), 4.75);
+}
+
+#[test]
+fn ei14_wave_cuts_whole_units_bounded_backlog_and_no_mutex_shared_slots() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (lib, sc, four) = four_windows();
+    // 8 windows with 2x shared slots per candidate range (diaPASEF / ZT Scan style).
+    let groups_2x: Vec<WinGroup> = four
+        .iter()
+        .flat_map(|g| {
+            [
+                WinGroup {
+                    lo_cid: g.lo_cid,
+                    hi_cid: g.hi_cid,
+                    scans: vec![g.scans[0]],
+                },
+                WinGroup {
+                    lo_cid: g.lo_cid,
+                    hi_cid: g.hi_cid,
+                    scans: g.scans[1..].to_vec(),
+                },
+            ]
+        })
+        .collect();
+    // 5x overlapping ZT-Scan-like windows over the first candidate range.
+    let g0 = &four[0];
+    let groups_5x: Vec<WinGroup> = (0..5)
+        .map(|k| WinGroup {
+            lo_cid: g0.lo_cid,
+            hi_cid: g0.hi_cid,
+            scans: vec![g0.scans[k % g0.scans.len()]],
+        })
+        .collect();
+    let n = lib.n_candidates();
+    let idx = FragIndex::build(&lib, 20.0);
+    let bins = FragIndex::geometry(&lib, 20.0);
+    let win = rt_windows(vec![0.0; n], vec![1e9; n]);
+    let guard = Guard {
+        win: &win,
+        im_gate: false,
+        pad: 0.0,
+    };
+    let mass_off = MassOffset {
+        scalar_ppm: 0.0,
+        grid_mz: Vec::new(),
+        grid_ppm: Vec::new(),
+    };
+    let cfg = ExtractConfig::default();
+
+    for (tag, groups, share_mult) in [("2x_shared", &groups_2x, 2u64), ("5x_zt", &groups_5x, 5u64)]
+    {
+        let loads: Vec<f64> = groups
+            .iter()
+            .map(|g| (g.hi_cid - g.lo_cid) as f64)
+            .collect();
+        let run = |probe: TaskProbe<'_>,
+                   threads: usize,
+                   budget: Option<f64>,
+                   stop_after: Option<usize>| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("thread pool");
+            let mut acc = HitAcc::default();
+            let mut chunk = HitStore::default();
+            let mut batches: Vec<Vec<(u32, Vec<Hit>)>> = Vec::new();
+            let (stopped, _backlog) = pool.install(|| {
+                let mut sink = |c: Vec<(u32, &mut [Hit])>| -> bool {
+                    batches.push(c.into_iter().map(|(cid, h)| (cid, h.to_vec())).collect());
+                    stop_after.is_none_or(|lim| batches.len() < lim)
+                };
+                accumulate_groups(
+                    probe,
+                    1,
+                    groups,
+                    &sc,
+                    guard,
+                    &mass_off,
+                    &cfg,
+                    None,
+                    u32::MAX,
+                    budget.map(|hits| HitBudget {
+                        loads: &loads,
+                        hits,
+                    }),
+                    &mut acc,
+                    &mut chunk,
+                    &mut sink,
+                )
+            });
+            (stopped, batches)
+        };
+        let flat = |bs: Vec<Vec<(u32, Vec<Hit>)>>| -> Vec<(u32, Vec<Hit>)> {
+            bs.into_iter().flatten().collect()
+        };
+        let (_s0, want_batches) = run(TaskProbe::Global(&idx), 2, None, None);
+        assert!(!want_batches.is_empty(), "{tag}: must emit batches");
+        let want_flat = flat(want_batches);
+        for budget in [None, Some(1.0), Some(777.0), Some(5_000.0)] {
+            for threads in [1, 2, 4, 8] {
+                let stats = LocalIndexStats::default();
+                let local = TaskProbe::Local {
+                    lib: &lib,
+                    bins: &bins,
+                    tol_ppm: 20.0,
+                    stats: &stats,
+                };
+                let (stopped, got) = run(local, threads, budget, None);
+                assert!(!stopped);
+                assert_eq!(
+                    flat(got),
+                    want_flat,
+                    "{tag} threads={threads} budget={budget:?}"
+                );
+                let (tasks, builds) = (stats.tasks.load(Relaxed), stats.builds.load(Relaxed));
+                assert_eq!(
+                    tasks,
+                    share_mult * builds,
+                    "{tag} threads={threads} budget={budget:?}: shared-slot build count"
+                );
+            }
+        }
+        // Stopping mid-wave must drain every store cleanly (`waiting == 0` debug assertion).
+        let stats = LocalIndexStats::default();
+        let local = TaskProbe::Local {
+            lib: &lib,
+            bins: &bins,
+            tol_ppm: 20.0,
+            stats: &stats,
+        };
+        let (stopped, got) = run(local, 2, Some(777.0), Some(1));
+        assert!(stopped);
+        assert_eq!(got.len(), 1);
+    }
+}
+
+#[test]
+fn ei19_bucketed_hits_matches_flat_grouping_and_has_zero_slack() {
+    let cases: &[(u32, u32, &[u32])] = &[
+        // Tiny span = 1
+        (10, 11, &[10, 10, 10, 10]),
+        // Sparse (n * 4 < span)
+        (0, 10_000, &[9999, 5, 5000, 5, 0, 9999, 123, 5000]),
+        // Dense
+        (
+            100,
+            120,
+            &[
+                105, 100, 119, 105, 101, 100, 119, 102, 105, 100, 101, 102, 103, 104, 105, 106,
+                107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 105, 100,
+            ],
+        ),
+        // Multi-bucket (span = 200_000)
+        (
+            1_000,
+            201_000,
+            &[
+                1_000, 100_000, 200_999, 4_095, 4_096, 100_000, 1_000, 65_535, 65_536,
+            ],
+        ),
+        // Huge span (> 256 * 65_536, exercises shift clamping at 16 so local cid always fits u16)
+        (
+            50,
+            50 + 256 * 65_536 + 1_000,
+            &[
+                50,
+                50 + 65_535,
+                50 + 65_536,
+                50 + 256 * 65_536 - 1,
+                50 + 256 * 65_536 + 999,
+                50 + 65_535,
+                50,
+            ],
+        ),
+    ];
+    for (ci, &(lo, hi, cids_in)) in cases.iter().enumerate() {
+        let mut buckets = BucketedHits::new(lo, hi);
+        let mut reference: BTreeMap<u32, Vec<Hit>> = BTreeMap::new();
+        for (i, &c) in cids_in.iter().enumerate() {
+            let h = Hit {
+                scan: i as u32,
+                frag: (i % 7) as u16,
+                inten: 1.0 + i as f32,
+                obs_mz: 300.0 + i as f32 * 0.1,
+                im: (i * 13) as u16,
+            };
+            buckets.push(c, h);
+            reference.entry(c).or_default().push(h);
+        }
+        let parts = buckets.into_stores();
+        for (pi, part) in parts.iter().enumerate() {
+            assert_eq!(
+                part.hits.capacity(),
+                part.hits.len(),
+                "case {ci} part {pi}: hits slack"
+            );
+            assert_eq!(
+                part.cids.capacity(),
+                part.cids.len(),
+                "case {ci} part {pi}: cids slack"
+            );
+            assert_eq!(
+                part.offs.capacity(),
+                part.offs.len(),
+                "case {ci} part {pi}: offs slack"
+            );
+        }
+        let mut acc = HitAcc::default();
+        acc.runs.push(HitRun::new(parts));
+        let got = materialize(acc);
+        assert_eq!(got, reference, "case {ci}");
+    }
+}
+
+#[test]
+fn ei19_lazy_peak_hit_im_and_monotonic_mass_cursor_bit_identical() {
+    let mass_off = MassOffset {
+        scalar_ppm: 1.5,
+        grid_mz: vec![-0.0, 100.0, 250.0, 400.0, 600.0, 1000.0],
+        grid_ppm: vec![-2.0, 0.5, -0.0, 3.25, -1.5, 4.0],
+    };
+    let queries: &[f64] = &[
+        -10.0,
+        -0.0,
+        0.0,
+        50.0,
+        100.0,
+        150.0,
+        250.0,
+        250.0,
+        200.0, // out-of-order rewind
+        250.0,
+        399.9999,
+        400.0,
+        500.0,
+        600.0,
+        1000.0,
+        1500.0,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NAN,
+        420.0,
+    ];
+    let mut idx = 0usize;
+    for &mz in queries {
+        let got = factor_at_cursor(&mass_off, mz, &mut idx);
+        let want = mass_off.factor_at(mz);
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "mz={mz:?} got={got:?} want={want:?}"
+        );
+    }
+
+    // Verify lazy `peak_hit_im` through `ProbeTask::run_into` including `im >= 6.5535 -> u16::MAX`.
+    let n = 4usize;
+    let lib = lib(n);
+    let bins = FragIndex::geometry(&lib, 20.0);
+    let w = IsolationWindow {
+        target_mz: 400.0,
+        lower_mz: 399.0,
+        upper_mz: 401.0,
+        im_lower: None,
+        im_upper: None,
+    };
+    let mut sc = scans(1, w, 0);
+    let im_vals: Vec<f32> = (0..sc[0].peaks.len())
+        .map(|k| {
+            if k % 3 == 0 {
+                7.5
+            } else {
+                0.8 + k as f32 * 0.005
+            }
+        })
+        .collect();
+    sc[0].im = Some(im_vals.clone());
+    let win = RtWindows::from_vecs(
+        vec![f64::NAN; n],
+        vec![0.0; n],
+        vec![1e9; n],
+        Some(vec![0.5f32; n]),
+        Some(vec![8.0f32; n]),
+        None,
+    );
+    let guard = Guard {
+        win: &win,
+        im_gate: true,
+        pad: 0.0,
+    };
+    let mo = MassOffset {
+        scalar_ppm: 0.0,
+        grid_mz: Vec::new(),
+        grid_ppm: Vec::new(),
+    };
+    let ix = LocalIndex::build_for_windows(
+        LocalIndexSpec {
+            lib: &lib,
+            bins: &bins,
+            tol_ppm: 20.0,
+            cand_lo: 0,
+            cand_hi: n as u32,
+            with_intensity: true,
+        },
+        &LocalWindowFilter {
+            windows: &win,
+            im_gate: true,
+            pad: 0.0,
+            slot_im: None,
+        },
+        None,
+        |_| true,
+    );
+    let cfg = ExtractConfig::default();
+    for per_peak in [false, true] {
+        let task = ProbeTask {
+            ids: &[0],
+            scans: &sc,
+            guard,
+            mass_off: &mo,
+            cfg: &cfg,
+            restrict: None,
+            bins: &bins,
+            lo: 0,
+            hi: n as u32,
+            per_peak,
+        };
+        let store = task.run(&mut &ix);
+        assert!(!store.hits.is_empty());
+        assert!(store.hits.iter().any(|h| h.im == u16::MAX));
+        for h in &store.hits {
+            let pk_idx = sc[0]
+                .peaks
+                .iter()
+                .position(|p| p.mz.to_bits() == h.obs_mz.to_bits())
+                .unwrap();
+            assert_eq!(h.im, hit_im(im_vals[pk_idx]), "per_peak={per_peak}");
+        }
+    }
+}
+
+#[test]
+fn ei25_twopass_all_modes_bit_identical_and_batched() {
+    let cands = vec![
+        Candidate {
+            candidate_id: 0,
+            base_peptide_id: 0,
+            peptidoform: "PEPTIDEK".into(),
+            charge: 2,
+            precursor_mz: 400.0,
+            predicted_irt: 0.0,
+            is_decoy: false,
+            protein: "P1".into(),
+            frag_start: 0,
+            n_frag: 3,
+        },
+        Candidate {
+            candidate_id: 1,
+            base_peptide_id: 1,
+            peptidoform: "ALPTIDEK".into(),
+            charge: 2,
+            precursor_mz: 400.5,
+            predicted_irt: 0.0,
+            is_decoy: false,
+            protein: "P2".into(),
+            frag_start: 3,
+            n_frag: 3,
+        },
+        Candidate {
+            candidate_id: 2,
+            base_peptide_id: 2,
+            peptidoform: "GLPTIDEK".into(),
+            charge: 2,
+            precursor_mz: 401.0,
+            predicted_irt: 0.0,
+            is_decoy: false,
+            protein: "P3".into(),
+            frag_start: 6,
+            n_frag: 2,
+        },
+    ];
+    // Shared peak at 300.0 across all 3 candidates, unique peaks at 310/320/330,
+    // duplicate candidate-fragment hit on cand 0 at 300.0.
+    let lib = Library::from_candidates(
+        cands,
+        vec![300.0, 300.0005, 310.0, 300.0, 320.0, 325.0, 300.0, 330.0],
+        vec![1.0, 0.4, 0.8, 0.6, 0.9, 0.3, 0.5, 0.7],
+        vec![0, 1, 2, 0, 1, 2, 0, 1],
+        vec!["y1".into(), "y2".into(), "y3".into()],
+    );
+    let w0 = IsolationWindow {
+        target_mz: 400.25,
+        lower_mz: 399.5,
+        upper_mz: 400.75,
+        im_lower: None,
+        im_upper: None,
+    };
+    let w1 = IsolationWindow {
+        target_mz: 401.0,
+        lower_mz: 400.75,
+        upper_mz: 401.5,
+        im_lower: None,
+        im_upper: None,
+    };
+    let sc = vec![
+        Ms2Scan {
+            scan_index: 0,
+            rt_seconds: 100.0,
+            window: w0,
+            peaks: vec![
+                Peak {
+                    mz: 300.0,
+                    intensity: 100.0,
+                },
+                Peak {
+                    mz: 310.0,
+                    intensity: 80.0,
+                },
+                Peak {
+                    mz: 320.0,
+                    intensity: 40.0,
+                },
+            ],
+            im: None,
+        },
+        Ms2Scan {
+            scan_index: 1,
+            rt_seconds: 101.0,
+            window: w0,
+            peaks: vec![
+                Peak {
+                    mz: 300.0,
+                    intensity: 120.0,
+                },
+                Peak {
+                    mz: 310.0,
+                    intensity: 30.0,
+                },
+                Peak {
+                    mz: 320.0,
+                    intensity: 90.0,
+                },
+                Peak {
+                    mz: 325.0,
+                    intensity: 20.0,
+                },
+            ],
+            im: None,
+        },
+        Ms2Scan {
+            scan_index: 2,
+            rt_seconds: 100.0,
+            window: w1,
+            peaks: vec![
+                Peak {
+                    mz: 300.0,
+                    intensity: 50.0,
+                },
+                Peak {
+                    mz: 330.0,
+                    intensity: 60.0,
+                },
+            ],
+            im: None,
+        },
+    ];
+    let idx = FragIndex::build(&lib, 20.0);
+    let win = rt_windows(vec![0.0; 3], vec![1e9; 3]);
+    let guard = Guard {
+        win: &win,
+        im_gate: false,
+        pad: 0.0,
+    };
+    let mass_off = MassOffset {
+        scalar_ppm: 0.0,
+        grid_mz: Vec::new(),
+        grid_ppm: Vec::new(),
+    };
+    let groups = window_groups(&lib, &sc);
+    assert_eq!(groups.len(), 2);
+
+    let hit_bits = |h: &Hit| (h.scan, h.frag, h.inten.to_bits(), h.obs_mz.to_bits(), h.im);
+    let contested_bits = |c: &Contested| {
+        (
+            c.won.to_bits(),
+            c.lost.to_bits(),
+            c.n_won,
+            c.n_lost,
+            c.apportioned.to_bits(),
+        )
+    };
+    let modes: &[(PeakClaim, bool, u32)] = &[
+        (PeakClaim::CoelutionWinner, true, 0),
+        (PeakClaim::CoelutionProportional, true, 0),
+        (PeakClaim::CoelutionWinnerMargin, true, 0),
+        (PeakClaim::CoelutionMultiCue, true, 2),
+        (PeakClaim::CoelutionMultiCue, false, 2),
+        (PeakClaim::CoelutionDemix, true, 0),
+        (PeakClaim::CoelutionShadow, true, 0),
+    ];
+    for &(claim, reassign, em_iters) in modes {
+        let mut cfg = ExtractConfig {
+            peak_claim: claim,
+            peak_claim_margin: 1.5,
+            demix_scan_stride: 1,
+            ..ExtractConfig::default()
+        };
+        cfg.claim_cues.apportion_em_iters = em_iters;
+        let (acc_all, con_all) = extract_twopass_windows(
+            Some(&idx),
+            &lib,
+            &sc,
+            &groups,
+            guard,
+            &[100.0, 100.5, 100.0],
+            &[][..] as &[Ms1Scan],
+            &[],
+            &mass_off,
+            20.0,
+            &cfg,
+            None,
+            reassign,
+            1.5,
+        );
+        // Batched (in_flight = 1) must match unbatched (in_flight = all) bit-for-bit.
+        let mut acc_b: HashMap<u32, Vec<Hit>> = HashMap::new();
+        let mut con_b: HashMap<u32, Contested> = HashMap::new();
+        for g in &groups {
+            let (a, c) = extract_twopass_windows(
+                Some(&idx),
+                &lib,
+                &sc,
+                std::slice::from_ref(g),
+                guard,
+                &[100.0, 100.5, 100.0],
+                &[][..] as &[Ms1Scan],
+                &[],
+                &mass_off,
+                20.0,
+                &cfg,
+                None,
+                reassign,
+                1.5,
+            );
+            for (cid, hits) in a {
+                acc_b.entry(cid).or_default().extend(hits);
+            }
+            for (cid, s) in c {
+                let e = con_b.entry(cid).or_default();
+                e.won += s.won;
+                e.lost += s.lost;
+                e.n_won += s.n_won;
+                e.n_lost += s.n_lost;
+                e.apportioned += s.apportioned;
+            }
+        }
+        assert_eq!(acc_all.len(), acc_b.len(), "{claim:?} reassign={reassign}");
+        for (&cid, want_hits) in &acc_all {
+            let got_hits = &acc_b[&cid];
+            let wb: Vec<_> = want_hits.iter().map(hit_bits).collect();
+            let gb: Vec<_> = got_hits.iter().map(hit_bits).collect();
+            assert_eq!(gb, wb, "{claim:?} reassign={reassign} cid={cid}");
+        }
+        assert_eq!(con_all.len(), con_b.len(), "{claim:?} reassign={reassign}");
+        for (&cid, want_c) in &con_all {
+            assert_eq!(
+                contested_bits(&con_b[&cid]),
+                contested_bits(want_c),
+                "{claim:?} reassign={reassign} cid={cid}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ei25_sparse_demix_features_bit_identical_to_dense() {
+    let cands = vec![
+        Candidate {
+            candidate_id: 0,
+            base_peptide_id: 0,
+            peptidoform: "AAA".into(),
+            charge: 2,
+            precursor_mz: 400.0,
+            predicted_irt: 0.0,
+            is_decoy: false,
+            protein: "P1".into(),
+            frag_start: 0,
+            n_frag: 3,
+        },
+        Candidate {
+            candidate_id: 1,
+            base_peptide_id: 1,
+            peptidoform: "BBB".into(),
+            charge: 2,
+            precursor_mz: 400.2,
+            predicted_irt: 0.0,
+            is_decoy: false,
+            protein: "P2".into(),
+            frag_start: 3,
+            n_frag: 3,
+        },
+        Candidate {
+            candidate_id: 2,
+            base_peptide_id: 2,
+            peptidoform: "CCC".into(),
+            charge: 2,
+            precursor_mz: 400.4,
+            predicted_irt: 0.0,
+            is_decoy: false,
+            protein: "P3".into(),
+            frag_start: 6,
+            n_frag: 2,
+        },
+        Candidate {
+            candidate_id: 3,
+            base_peptide_id: 3,
+            peptidoform: "DDD".into(),
+            charge: 2,
+            precursor_mz: 400.6,
+            predicted_irt: 0.0,
+            is_decoy: false,
+            protein: "P4".into(),
+            frag_start: 8,
+            n_frag: 1,
+        },
+    ];
+    // Cand 0 & 1 share 300.0 + have unique peaks; cand 2 is collinear with cand 0 on 300.0 & 310.0;
+    // cand 3 matches nothing (absent column).
+    let lib = Library::from_candidates(
+        cands,
+        vec![
+            300.0, 310.0, 320.0, 300.0, 330.0, 340.0, 300.0, 310.0, 999.0,
+        ],
+        vec![1.0, 0.7, 0.4, 0.8, 0.9, 0.5, 1.0, 0.7, 0.6],
+        vec![0, 1, 2, 0, 1, 2, 0, 1, 0],
+        vec!["y1".into(), "y2".into(), "y3".into()],
+    );
+    let sc = vec![Ms2Scan {
+        scan_index: 0,
+        rt_seconds: 100.0,
+        window: IsolationWindow {
+            target_mz: 400.3,
+            lower_mz: 399.5,
+            upper_mz: 401.0,
+            im_lower: None,
+            im_upper: None,
+        },
+        peaks: vec![
+            Peak {
+                mz: 300.0,
+                intensity: 120.0,
+            },
+            Peak {
+                mz: 310.0,
+                intensity: 70.0,
+            },
+            Peak {
+                mz: 320.0,
+                intensity: 35.0,
+            },
+            Peak {
+                mz: 330.0,
+                intensity: 95.0,
+            },
+            Peak {
+                mz: 340.0,
+                intensity: 40.0,
+            },
+        ],
+        im: None,
+    }];
+    let idx = FragIndex::build(&lib, 20.0);
+    let win = rt_windows(vec![0.0; 4], vec![1e9; 4]);
+    let guard = Guard {
+        win: &win,
+        im_gate: false,
+        pad: 0.0,
+    };
+    let mo = MassOffset {
+        scalar_ppm: 0.0,
+        grid_mz: Vec::new(),
+        grid_ppm: Vec::new(),
+    };
+    let cfg = ExtractConfig::default();
+    let mut scratch = DemixScratch::default();
+    let d = demix_solve_scan_with(
+        Some(&idx),
+        &lib,
+        &sc,
+        0,
+        &mo,
+        20.0,
+        100.0,
+        guard,
+        &cfg,
+        &mut scratch,
+    )
+    .expect("solved");
+
+    // Reconstruct dense matrix A directly from CSR for bit-exact reference comparison.
+    let (m, n) = (d.m, d.n);
+    let mut a = vec![0.0f64; m * n];
+    for r in 0..m {
+        for k in d.row_range(r) {
+            a[r * n + d.row_cols[k] as usize] = d.row_vals[k];
+        }
+    }
+    let dense_features = |cid: u32| -> DemixFeatures {
+        let Some(&c_col) = d.col_of.get(&cid) else {
+            return (0.0, 0.0, 0.0, 0.0, 0.0);
+        };
+        let coef = d.beta[c_col].max(0.0);
+        let share = if d.sum_beta > 0.0 {
+            coef / d.sum_beta
+        } else {
+            0.0
+        };
+        let active = if coef > 1e-6 { 1.0 } else { 0.0 };
+        let (mut kept, mut total) = (0.0f64, 0.0f64);
+        for r in 0..m {
+            if a[r * n + c_col] <= 0.0 {
+                continue;
+            }
+            total += d.y[r];
+            let mut sub = 0.0;
+            for j in 0..n {
+                if j != c_col && d.a_p[j].is_finite() {
+                    sub += d.a_p[j] * a[r * n + j];
+                }
+            }
+            kept += (d.y[r] - sub).max(0.0);
+        }
+        let shadow_kept = if total > 0.0 {
+            (kept / total).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let norm_c = (0..m)
+            .map(|r| a[r * n + c_col] * a[r * n + c_col])
+            .sum::<f64>()
+            .sqrt();
+        let mut max_collin = 0.0f64;
+        if norm_c > 0.0 {
+            for j in 0..n {
+                if j == c_col {
+                    continue;
+                }
+                let (mut dot, mut nj) = (0.0f64, 0.0f64);
+                for r in 0..m {
+                    let vc = a[r * n + c_col];
+                    let vj = a[r * n + j];
+                    dot += vc * vj;
+                    nj += vj * vj;
+                }
+                let nj = nj.sqrt();
+                if nj > 0.0 {
+                    max_collin = max_collin.max(dot / (norm_c * nj));
+                }
+            }
+        }
+        (
+            d.explained,
+            active,
+            share,
+            max_collin.clamp(0.0, 1.0),
+            shadow_kept,
+        )
+    };
+    let bits5 = |t: DemixFeatures| {
+        (
+            t.0.to_bits(),
+            t.1.to_bits(),
+            t.2.to_bits(),
+            t.3.to_bits(),
+            t.4.to_bits(),
+        )
+    };
+    for cid in 0..4u32 {
+        let got = demix_features_for_with(&d, cid, &mut scratch.dot_acc, &mut scratch.touched);
+        let got_standalone = demix_features_for(&d, cid);
+        let want = dense_features(cid);
+        assert_eq!(bits5(got), bits5(want), "cid={cid} sparse != dense");
+        assert_eq!(
+            bits5(got_standalone),
+            bits5(want),
+            "cid={cid} standalone != dense"
+        );
+    }
+    // Collinearity sanity check: cand 0 vs cand 2 share [1.0, 0.7]; cand 0 adds 0.4.
+    let (p0, p1, p2) = (1.0f32 as f64, 0.7f32 as f64, 0.4f32 as f64);
+    let want_c0_c2 = ((p0 * p0 + p1 * p1) / (p0 * p0 + p1 * p1 + p2 * p2)).sqrt();
+    assert!((demix_features_for(&d, 0).3 - want_c0_c2).abs() < 1e-12);
+    assert_eq!(demix_features_for(&d, 3), (0.0, 0.0, 0.0, 0.0, 0.0));
 }

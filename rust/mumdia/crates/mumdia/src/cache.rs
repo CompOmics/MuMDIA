@@ -475,13 +475,21 @@ fn enforce_at(dirs: &[PathBuf], budget: Option<u64>, now: SystemTime) -> Enforce
                 debug!(entry = %e.path.display(), error = %err, "cache: could not set an entry aside");
                 continue;
             }
-            if let Err(err) = std::fs::remove_dir_all(&aside) {
-                debug!(dir = %aside.display(), error = %err, "cache: could not delete an evicted entry; a later run removes it");
+            match std::fs::remove_dir_all(&aside) {
+                Ok(()) => {
+                    total -= e.bytes;
+                    kept -= 1;
+                    out.evicted.entries += 1;
+                    out.evicted.bytes += e.bytes;
+                }
+                Err(err) => {
+                    debug!(
+                        dir = %aside.display(),
+                        error = %err,
+                        "cache: could not delete an evicted entry; a later run removes it"
+                    );
+                }
             }
-            total -= e.bytes;
-            kept -= 1;
-            out.evicted.entries += 1;
-            out.evicted.bytes += e.bytes;
         }
         out.over_budget = total > budget;
     }
@@ -498,6 +506,13 @@ fn enforce_at(dirs: &[PathBuf], budget: Option<u64>, now: SystemTime) -> Enforce
 /// are removed first.
 pub fn enforce_budget(dirs: &[PathBuf], budget: Option<u64>) -> Enforced {
     enforce_at(dirs, budget, SystemTime::now())
+}
+
+/// Evict LRU entries (outside the 1-hour protection window) and stale leftovers
+/// across `dirs` so total size plus `incoming_bytes` fits within `MUMDIA_CACHE_MAX_GB`.
+pub fn enforce_budget_for_incoming(dirs: &[PathBuf], incoming_bytes: u64) -> Enforced {
+    let target = budget().map(|b| b.saturating_sub(incoming_bytes));
+    enforce_at(dirs, target, SystemTime::now())
 }
 
 /// What [`clear`] removed.
@@ -924,5 +939,76 @@ mod tests {
         assert!(!recent(last_used(&e), now, PROTECT));
         mark_used(&e);
         assert!(recent(last_used(&e), SystemTime::now(), PROTECT));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_remove_dir_all_does_not_deduct_evicted_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores directory permission bits, so skip when running as uid 0.
+        let is_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
+        if is_root {
+            return;
+        }
+        let libs = tmp("evict_fail");
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(3 * 3600);
+        let e = entry(&libs, &"a".repeat(24), 400, old);
+        let sub = e.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("inner.bin"), vec![1u8; 50]).unwrap();
+        // Make the entry dir read-only while its parent stays writable: rename aside
+        // succeeds, then remove_dir_all cannot unlink `sub` inside the renamed dir.
+        std::fs::set_permissions(&e, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let before = usage(&libs);
+        let r = enforce_at(std::slice::from_ref(&libs), Some(10), now);
+        assert_eq!(r.kept.bytes + r.evicted.bytes, before.bytes);
+        assert_eq!(r.kept.entries + r.evicted.entries, before.entries);
+        assert_eq!(r.evicted, Usage::default());
+        assert_eq!(r.kept, before);
+        assert!(r.over_budget);
+        // Restore permissions before cleanup.
+        if let Ok(rd) = std::fs::read_dir(&libs) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&libs);
+    }
+
+    #[test]
+    fn incoming_budget_evicts_old_entries_and_protects_recent_ones() {
+        let libs = tmp("evict_incoming");
+        let now = SystemTime::now();
+        let old = entry(
+            &libs,
+            &"1".repeat(24),
+            500,
+            now - Duration::from_secs(2 * 3600),
+        );
+        let fresh = entry(
+            &libs,
+            &"2".repeat(24),
+            500,
+            now - Duration::from_secs(10 * 60),
+        );
+        let target = 1000u64.saturating_sub(600);
+        let r = enforce_at(std::slice::from_ref(&libs), Some(target), now);
+        assert!(
+            !old.exists(),
+            "entry older than 1h evicted for incoming size"
+        );
+        assert!(fresh.exists(), "entry used within 1h protected");
+        assert_eq!(r.evicted.entries, 1);
+        assert_eq!(r.kept.entries, 1);
+        assert!(r.over_budget);
+        let _ = std::fs::remove_dir_all(&libs);
     }
 }

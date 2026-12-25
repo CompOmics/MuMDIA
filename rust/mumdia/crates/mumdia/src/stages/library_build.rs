@@ -259,10 +259,13 @@ pub fn build(
     }
     match &cache {
         Some(c) => {
-            c.store(&lib_p, &lib_f);
-            // A stored library can be several GB: bring the caches back within
-            // MUMDIA_CACHE_MAX_GB now rather than only at the end of the command.
-            crate::cache::enforce_for(cfg);
+            let dirs = crate::cache::dirs_of(cfg);
+            c.store_with_hashes(
+                &lib_p,
+                &lib_f,
+                Some((&wp.content_hash, &wf.content_hash)),
+                &dirs,
+            );
         }
         None => {
             if let Some(hint) =
@@ -555,6 +558,15 @@ pub fn run(p: BuildLibraryParams) -> Result<serde_json::Value> {
     });
     let info_path = format!("{}/{LIBRARY_JSON}", p.out_dir);
     mumdia_io::json::write_json(&info_path, &info)?;
+    if lib.origin == Origin::Built && cfg.output.retain != mumdia_core::config::Retain::All {
+        for name in ["peptides.parquet", "peptidoforms.parquet"] {
+            crate::retain::remove_early(
+                &format!("{}/{name}", p.out_dir),
+                crate::retain::Class::Intermediate,
+                "build-library intermediate after predict-frag",
+            );
+        }
+    }
     info!(
         elapsed_ms = t0.elapsed().as_millis(),
         precursors = n_prec,

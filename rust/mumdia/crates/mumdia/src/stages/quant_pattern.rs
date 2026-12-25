@@ -201,6 +201,62 @@ pub fn fit_global_frag_cal(by_cand: &[Vec<FragCalObs>]) -> Option<([f64; 5], usi
     Some((beta, n_cands, n_frags))
 }
 
+/// Fast non-cryptographic hasher for internal integer-keyed maps (`u32`, `u64`, `(u32, u32)`).
+/// Uses a SplitMix64 avalanche finalizer so packed keys like `((cid as u64) << 16) | fid`
+/// mix high candidate bits into BOTH the low bucket-index bits and the high 7-bit H2 tag
+/// of hashbrown (plain multiplicative FxHash leaves the low 16 bits dependent only on `fid`!).
+#[derive(Default)]
+pub(crate) struct FastIntHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl std::hash::Hasher for FastIntHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            h = (h.rotate_left(5) ^ v).wrapping_mul(FX_K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(FX_K);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(FX_K);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(FX_K);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(FX_K);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        // SplitMix64 bijective finalizer: full avalanche in ~3 cycles.
+        let mut h = self.0;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+}
+
+pub(crate) type FastMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastIntHasher>>;
+pub(crate) type FastSet<K> =
+    std::collections::HashSet<K, std::hash::BuildHasherDefault<FastIntHasher>>;
+
 /// Fragments whose summed trace places the profile-centred window.
 pub const PROFILE_FRAGMENTS: usize = 6;
 /// The profile-centred window moves by at most this many samples.

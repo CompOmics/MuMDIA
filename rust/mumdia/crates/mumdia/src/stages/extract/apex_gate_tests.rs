@@ -243,3 +243,287 @@ fn gate_min_score_peaks_rescues_candidate_at_second_count_peak() {
     );
     assert!(sc >= 0.6, "rescued score={sc}");
 }
+
+#[test]
+fn ei15_fused_window_mean_and_topk_sig_match_reference_bit_for_bit() {
+    use mumdia_core::types::{IsolationWindow, Ms2Scan, Peak};
+    use std::borrow::Cow;
+
+    let mut state = 0x9e37_79b9_u64;
+    let mut next = move || -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state >> 33
+    };
+    let specials = [
+        0.0f32,
+        -0.0,
+        -4.0,
+        f32::NAN,
+        f32::INFINITY,
+        1e-6,
+        12.5,
+        100.0,
+    ];
+    let mut sp_spill = Vec::new();
+    let mut ln_spill = Vec::new();
+    let mut so_spill = Vec::new();
+    let mut ord_spill = Vec::new();
+    let mut sig_out = Vec::new();
+
+    // Check `window_mean_score_fast` against independent reference implementation across
+    // stack (`<= 32`) and spilled (`33`, `80`) sizes, including zeros, -0.0, NaN, +inf.
+    fn ref_window_mean(
+        summed: &[f64],
+        pred: &[f64],
+        apex_rt: f64,
+        rt_cal: f64,
+        rt_lo: f64,
+        rt_hi: f64,
+        rt_weight: f64,
+    ) -> f64 {
+        if summed.iter().all(|&v| v <= 0.0) {
+            return 0.0;
+        }
+        let ent = crate::stages::features::entropy::spectral_entropy_similarity_sqrt(summed, pred);
+        let psum: f64 = pred.iter().map(|x| x.max(0.0)).sum();
+        let cov = if psum > 0.0 {
+            summed
+                .iter()
+                .zip(pred)
+                .filter(|(o, _)| **o > 0.0)
+                .map(|(_, p)| p.max(0.0))
+                .sum::<f64>()
+                / psum
+        } else {
+            0.0
+        };
+        let so: Vec<f64> = summed.iter().map(|x| x.max(0.0).sqrt()).collect();
+        let sp: Vec<f64> = pred.iter().map(|x| x.max(0.0).sqrt()).collect();
+        let cos = crate::stats::cosine(&so, &sp);
+        let mean = (fin0(ent) + fin0(cov) + fin0(cos)) / 3.0;
+        let rtw = if apex_rt.is_finite()
+            && rt_cal.is_finite()
+            && rt_lo.is_finite()
+            && rt_hi.is_finite()
+        {
+            let err = apex_rt - rt_cal;
+            let side = if err < 0.0 {
+                rt_cal - rt_lo
+            } else {
+                rt_hi - rt_cal
+            };
+            if side > 0.0 {
+                (err.abs() / side).min(1.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        mean - rt_weight * rtw
+    }
+
+    for &n in &[0usize, 1, 3, 12, 32, 33, 80] {
+        for case in 0..25 {
+            let pred_f32: Vec<f32> = (0..n)
+                .map(|_| {
+                    if next() % 5 == 0 {
+                        specials[(next() as usize) % specials.len()]
+                    } else {
+                        (next() % 500) as f32 * 0.25
+                    }
+                })
+                .collect();
+            let pred_f64: Vec<f64> = pred_f32.iter().map(|&x| x as f64).collect();
+            let obs: Vec<f64> = (0..n)
+                .map(|_| {
+                    if case == 0 {
+                        f64::NAN
+                    } else if next() % 5 == 0 {
+                        specials[(next() as usize) % specials.len()] as f64
+                    } else {
+                        (next() % 500) as f64 * 0.25
+                    }
+                })
+                .collect();
+            let ps = PredWindowStats::from_f32(&pred_f32, &mut sp_spill, &mut ln_spill);
+            let got = window_mean_score_fast(
+                &obs,
+                |k| pred_f32[k] as f64,
+                &ps,
+                &sp_spill,
+                &ln_spill,
+                &mut so_spill,
+                102.0,
+                105.0,
+                90.0,
+                120.0,
+                0.2,
+            );
+            let want = ref_window_mean(&obs, &pred_f64, 102.0, 105.0, 90.0, 120.0, 0.2);
+            assert_eq!(got.to_bits(), want.to_bits(), "n={n} case={case}");
+            // Verify `top_k_sig` == stable sort `ord[..k]`.
+            for &k in &[1usize, 3, 8, 12] {
+                let mut ord: Vec<usize> = (0..n).collect();
+                ord.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f32(pred_f32[a], pred_f32[b]));
+                let want_sig: Vec<u16> = ord.into_iter().take(k).map(|o| o as u16).collect();
+                top_k_sig(&pred_f32, k, &mut ord_spill, &mut sig_out);
+                assert_eq!(sig_out, want_sig, "top_k_sig n={n} k={k} case={case}");
+            }
+        }
+    }
+
+    // Verify `window_summed_into` (aligned grid O(1), sparse fallback, `< 1e-9` adjacent points).
+    let groups = ScanGroups::from_rows(&[
+        (100.0, &[(0, 1.0), (1, 2.0)]),
+        (100.0 + 5e-10, &[(0, 4.0), (1, 8.0)]),
+        (101.0, &[(0, 16.0), (1, 32.0)]),
+        (102.0, &[(0, 64.0), (1, 128.0)]),
+        (103.0, &[(0, 256.0), (1, 512.0)]),
+    ]);
+    let grid: Vec<f64> = (0..groups.len()).map(|i| groups.rt(i)).collect();
+    let mut got_s = vec![0.0f64; 2];
+    for (gi, &rt) in grid.iter().enumerate() {
+        window_summed_into(&groups, &grid, rt, Some(gi), &mut got_s);
+        let want_s = window_summed(&groups, &grid, rt, 2);
+        assert_eq!(
+            got_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "aligned gi={gi}"
+        );
+    }
+    window_summed_into(&groups, &grid[..3], 101.0, Some(2), &mut got_s);
+    assert_eq!(got_s, window_summed(&groups, &grid[..3], 101.0, 2));
+
+    // Early return on PeakSpectral / Coelution / Combined.
+    let counts = vec![3usize; groups.len()];
+    let pred = [1.0f64, 1.0];
+    for mode in [
+        GateMode::PeakSpectral,
+        GateMode::Coelution,
+        GateMode::Combined,
+    ] {
+        assert_eq!(
+            rescue_gate_min_score_peak(
+                &groups, &grid, &counts, &pred, 100.0, 100.0, 90.0, 120.0, mode, 0.99, 0.2, 5,
+            ),
+            None
+        );
+    }
+
+    // `RtScanIndex` (`Sorted` & `Unsorted`, `-0.0` vs `+0.0`, multi-window same-RT) == HashMap.
+    let w_lo = IsolationWindow {
+        target_mz: 400.0,
+        lower_mz: 390.0,
+        upper_mz: 410.0,
+        im_lower: None,
+        im_upper: None,
+    };
+    let w_hi = IsolationWindow {
+        target_mz: 600.0,
+        lower_mz: 590.0,
+        upper_mz: 610.0,
+        im_lower: None,
+        im_upper: None,
+    };
+    let mk_scan = |si: u32, rt: f64, window: IsolationWindow| Ms2Scan {
+        scan_index: si,
+        rt_seconds: rt,
+        window,
+        peaks: vec![Peak {
+            mz: 300.0,
+            intensity: 1.0,
+        }],
+        im: None,
+    };
+    let sorted_scans = vec![
+        mk_scan(0, -0.0, w_lo),
+        mk_scan(1, 0.0, w_hi),
+        mk_scan(2, 10.0, w_lo),
+        mk_scan(3, 10.0, w_hi),
+    ];
+    let unsorted_scans = vec![
+        mk_scan(0, 10.0, w_lo),
+        mk_scan(1, 0.0, w_hi),
+        mk_scan(2, -0.0, w_lo),
+        mk_scan(3, 10.0, w_hi),
+    ];
+    for sc in [&sorted_scans, &unsorted_scans] {
+        let mut map: std::collections::HashMap<u64, Vec<u32>> = std::collections::HashMap::new();
+        for (si, s) in sc.iter().enumerate() {
+            map.entry(s.rt_seconds.to_bits())
+                .or_default()
+                .push(si as u32);
+        }
+        let ix = RtScanIndex::from_rts(Cow::Owned(sc.iter().map(|s| s.rt_seconds).collect()));
+        for &rt in &[-0.0f64, 0.0, 10.0, 20.0] {
+            for &pm in &[400.0f64, 600.0, 800.0] {
+                let want = map.get(&rt.to_bits()).and_then(|v| {
+                    v.iter()
+                        .copied()
+                        .find(|&s| {
+                            let w = &sc[s as usize].window;
+                            w.lower_mz <= pm && pm <= w.upper_mz
+                        })
+                        .map(|s| s as usize)
+                });
+                assert_eq!(demix_apex_scan(sc.as_slice(), &ix, rt, pm), want);
+            }
+        }
+    }
+}
+
+#[test]
+fn ei15_support_im_short_circuit_matches_eager() {
+    let support_im = |base: f64,
+                      apex_im: Option<f64>,
+                      pred: Option<f64>,
+                      mad: Option<f64>,
+                      ms1_im: Option<f64>| {
+        let abs_diff = |a: Option<f64>, b: Option<f64>, missing: f64| match (a, b) {
+            (Some(a), Some(b)) if (a - b).is_finite() => (a - b).abs(),
+            _ => missing,
+        };
+        base - GATE_IM_ERR_WEIGHT * abs_diff(apex_im, pred, GATE_IM_ERR_MISSING)
+            - GATE_IM_MAD_WEIGHT * mad.filter(|v| v.is_finite()).unwrap_or(GATE_IM_MAD_MISSING)
+            - GATE_IM_MS1_ERR_WEIGHT * abs_diff(ms1_im, apex_im, GATE_IM_MS1_ERR_MISSING)
+    };
+    let below = |score: f64, min: f64| {
+        !matches!(
+            score.partial_cmp(&min),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        )
+    };
+    let min = DEFAULT_GATE_SUPPORT_MIN_IM;
+    for &base in &[
+        0.0,
+        0.5,
+        0.8449,
+        0.845,
+        0.9,
+        1.5,
+        f64::NAN,
+        f64::NEG_INFINITY,
+    ] {
+        for &aim in &[None, Some(0.9), Some(f64::NAN)] {
+            for &pred in &[None, Some(0.91), Some(f64::INFINITY)] {
+                for &mad in &[None, Some(0.0), Some(0.02), Some(f64::NAN)] {
+                    for &mim in &[None, Some(0.92), Some(f64::NAN)] {
+                        let eager = below(support_im(base, aim, pred, mad, mim), min);
+                        let short = if below(base, min) {
+                            true
+                        } else {
+                            below(support_im(base, aim, pred, mad, mim), min)
+                        };
+                        assert_eq!(
+                            short, eager,
+                            "base={base} aim={aim:?} pred={pred:?} mad={mad:?} mim={mim:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

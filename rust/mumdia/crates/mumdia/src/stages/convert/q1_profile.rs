@@ -38,7 +38,7 @@ const FAR_LO: usize = 22;
 const FAR_HI: usize = 30;
 /// Complete cycles measured: the head of the file.
 const CYCLES: usize = 5;
-/// Peaks held while sampling (12 bytes each); sampling stops there.
+/// Peaks held while sampling (8 bytes each); sampling stops there.
 const MAX_PEAKS: usize = 12_000_000;
 /// A cycle of fewer targets is no sweep, and is not sampled.
 pub(super) const MIN_TARGETS: usize = 50;
@@ -99,7 +99,7 @@ pub struct Q1Profile {
 struct Sampled {
     target: f64,
     /// Ascending.
-    mz: Vec<f64>,
+    mz: Vec<f32>,
     inten: Vec<f32>,
 }
 
@@ -155,17 +155,36 @@ impl Sampler {
         if self.peaks > MAX_PEAKS {
             return self.finish(true);
         }
-        let mut p: Vec<(f64, f32)> = mz
-            .iter()
-            .zip(inten)
-            .filter(|(m, i)| m.is_finite() && **i > 0.0)
-            .map(|(m, i)| (*m, *i))
-            .collect();
-        p.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let n = mz.len().min(inten.len());
+        let mut out_mz = Vec::with_capacity(n);
+        let mut out_in = Vec::with_capacity(n);
+        let mut sorted = true;
+        let mut prev = f32::NEG_INFINITY;
+        for (&m, &it) in mz[..n].iter().zip(&inten[..n]) {
+            let mf = m as f32;
+            if m.is_finite() && mf.is_finite() && it > 0.0 {
+                if mf.total_cmp(&prev).is_lt() {
+                    sorted = false;
+                }
+                prev = mf;
+                out_mz.push(mf);
+                out_in.push(it);
+            }
+        }
+        if !sorted {
+            let mut p: Vec<(f32, f32)> = out_mz.into_iter().zip(out_in).collect();
+            p.sort_by(|a, b| a.0.total_cmp(&b.0));
+            out_mz = p.iter().map(|x| x.0).collect();
+            out_in = p.iter().map(|x| x.1).collect();
+        }
+        if out_mz.len() * 2 < out_mz.capacity() && out_mz.capacity() > 64 {
+            out_mz.shrink_to_fit();
+            out_in.shrink_to_fit();
+        }
         self.open.push(Sampled {
             target,
-            mz: p.iter().map(|x| x.0).collect(),
-            inten: p.iter().map(|x| x.1).collect(),
+            mz: out_mz,
+            inten: out_in,
         });
     }
 
@@ -173,7 +192,29 @@ impl Sampler {
         let p = measure.then(|| measure_cycles(&self.cycles)).flatten();
         self.cycles = Vec::new();
         self.open = Vec::new();
+        self.peaks = 0;
         self.state = State::Done(p);
+    }
+
+    /// Measure what was buffered (including an open cycle if complete) and drop all peak buffers.
+    /// Idempotent once finished.
+    pub(super) fn finalize(&mut self) {
+        if !self.sampling() {
+            return;
+        }
+        let p = self.profile();
+        self.cycles = Vec::new();
+        self.open = Vec::new();
+        self.peaks = 0;
+        self.state = State::Done(p);
+    }
+
+    /// Release any buffered peak arrays without measuring (for non-sweep inputs).
+    pub(super) fn discard(&mut self) {
+        self.cycles = Vec::new();
+        self.open = Vec::new();
+        self.peaks = 0;
+        self.state = State::Done(None);
     }
 
     /// The profile of what was sampled. For a file that ended while sampling, the cycle being
@@ -201,11 +242,14 @@ fn measure_cycles(cycles: &[Vec<Sampled>]) -> Option<Q1Profile> {
 }
 
 /// The most intense peak of `s` within [`TOL`] of `m` (0 without one).
-fn find(s: &Sampled, m: f64) -> f32 {
-    let d = m * TOL;
-    let mut i = s.mz.partition_point(|&x| x < m - d);
+fn find(s: &Sampled, m: f32) -> f32 {
+    let m64 = m as f64;
+    let d = m64 * TOL;
+    let lo = m64 - d;
+    let hi = m64 + d;
+    let mut i = s.mz.partition_point(|&x| (x as f64) < lo);
     let mut best = 0.0f32;
-    while i < s.mz.len() && s.mz[i] <= m + d {
+    while i < s.mz.len() && (s.mz[i] as f64) <= hi {
         best = best.max(s.inten[i]);
         i += 1;
     }
@@ -382,5 +426,94 @@ mod tests {
             c.push(t);
         }
         assert_eq!((c.closed, c.first_len, c.open_len()), (2, 3, 1));
+    }
+
+    #[test]
+    fn unsorted_and_nonfinite_peaks_match_sorted_reference_and_reject_f32_overflow() {
+        let build = |reverse: bool, add_bad: bool| {
+            let mut s = Sampler::default();
+            for c in 0..3 {
+                for b in 0..200usize {
+                    let mut mz = vec![120.0];
+                    let mut inten = vec![5_000.0f32];
+                    for p in (b + 1).saturating_sub(5)..=b {
+                        for f in 0..45 {
+                            mz.push(200.0 + 1.7 * p as f64 + 0.03 * f as f64);
+                            inten.push(1_000.0 + f as f32);
+                        }
+                    }
+                    for k in 0..60 {
+                        mz.push(900.0 + 0.37 * ((b * 61 + k * 17 + c * 5) % 2_000) as f64);
+                        inten.push(1.0);
+                    }
+                    if add_bad {
+                        mz.extend_from_slice(&[f64::NAN, 1e300, f64::INFINITY, 250.0, 260.0]);
+                        inten.extend_from_slice(&[9_000.0, 9_000.0, 9_000.0, 0.0, -5.0]);
+                    }
+                    if reverse {
+                        mz.reverse();
+                        inten.reverse();
+                    }
+                    s.push(400.0 + 1.964 * b as f64, &mz, &inten);
+                }
+            }
+            s
+        };
+        let ref_s = build(false, false);
+        let noisy_s = build(true, true);
+        for spec in &noisy_s.cycles[0] {
+            assert!(spec.mz.iter().all(|m| m.is_finite()));
+            assert!(spec.inten.iter().all(|&it| it > 0.0));
+            assert!(spec.mz.windows(2).all(|w| w[0].total_cmp(&w[1]).is_le()));
+        }
+        assert_eq!(noisy_s.profile(), ref_s.profile());
+
+        // Single-spectrum check for -0.0 / +0.0 ordering and f32 overflow rejection.
+        let mut s = Sampler::default();
+        s.push(
+            400.0,
+            &[0.0, -0.0, 1e300, f64::NAN, 100.0, 50.0],
+            &[2.0, 3.0, 10.0, 10.0, 4.0, 5.0],
+        );
+        let stored = &s.open[0];
+        let bits: Vec<u32> = stored.mz.iter().map(|m| m.to_bits()).collect();
+        assert_eq!(
+            bits,
+            vec![
+                (-0.0f32).to_bits(),
+                0.0f32.to_bits(),
+                50.0f32.to_bits(),
+                100.0f32.to_bits()
+            ]
+        );
+        assert_eq!(stored.inten, vec![3.0, 2.0, 5.0, 4.0]);
+    }
+
+    #[test]
+    fn finalize_and_discard_free_buffers_and_are_idempotent() {
+        let mut s = sweep(3, 200, 5);
+        let expected = s.profile();
+        assert!(s.sampling());
+        assert!(!s.cycles.is_empty());
+        s.finalize();
+        assert!(!s.sampling());
+        assert_eq!(s.cycles.capacity(), 0);
+        assert_eq!(s.open.capacity(), 0);
+        assert_eq!(s.peaks, 0);
+        assert_eq!(s.profile(), expected);
+        // Calling finalize again is a no-op and preserves the measured profile.
+        s.finalize();
+        assert_eq!(s.profile(), expected);
+
+        let mut d = sweep(2, 200, 5);
+        assert!(d.sampling());
+        d.discard();
+        assert!(!d.sampling());
+        assert_eq!(d.cycles.capacity(), 0);
+        assert_eq!(d.open.capacity(), 0);
+        assert_eq!(d.peaks, 0);
+        assert_eq!(d.profile(), None);
+        d.finalize();
+        assert_eq!(d.profile(), None);
     }
 }

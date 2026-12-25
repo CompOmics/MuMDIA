@@ -556,31 +556,94 @@ fn fold_case(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+struct DirEntryInfo {
+    path_str: String,
+    name_folded: String,
+    stem_folded: Option<String>,
+}
+
+#[derive(Default)]
+struct DirListingCache {
+    /// Keyed by `path_key(dir)`. `None` caches an unreadable directory so `N` inputs
+    /// in one unreadable folder do not repeat `N` failed `read_dir` syscalls.
+    dirs: std::sync::Mutex<
+        std::collections::HashMap<PathBuf, Option<std::sync::Arc<Vec<DirEntryInfo>>>>,
+    >,
+}
+
+fn path_key(path: &Path) -> PathBuf {
+    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    PathBuf::from(fold_case(&abs.to_string_lossy()).into_owned())
+}
+
+fn read_dir_infos(dir: &Path) -> Option<std::sync::Arc<Vec<DirEntryInfo>>> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut infos = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name_folded = fold_case(&entry.file_name().to_string_lossy()).into_owned();
+        let stem_folded = path
+            .file_stem()
+            .map(|f| fold_case(&f.to_string_lossy()).into_owned());
+        infos.push(DirEntryInfo {
+            path_str: path.to_string_lossy().into_owned(),
+            name_folded,
+            stem_folded,
+        });
+    }
+    Some(std::sync::Arc::new(infos))
+}
+
+impl DirListingCache {
+    fn get_or_read(&self, dir: &Path) -> Option<std::sync::Arc<Vec<DirEntryInfo>>> {
+        let key = path_key(dir);
+        let mut guard = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
+        let loaded = read_dir_infos(dir);
+        guard.insert(key, loaded.clone());
+        loaded
+    }
+}
+
 /// Is there another vendor input in `dir` that would produce the same mzML name?
 ///
 /// `sample.raw` and `sample.d` in one folder both reduce to `sample`, and the second
 /// conversion would silently adopt the first's output through `reuse_converted`.
-fn stem_is_ambiguous(dir: &Path, stem: &str, this: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn stem_is_ambiguous_cached(
+    dir: &Path,
+    stem: &str,
+    this: &Path,
+    cache: Option<&DirListingCache>,
+) -> bool {
+    let entries = match cache {
+        Some(c) => c.get_or_read(dir),
+        None => read_dir_infos(dir),
+    };
+    let Some(entries) = entries else {
         return false;
     };
     // `this` is left out by its file name, as the platform compares names: every entry is
     // in `dir` already, and a comparison of whole paths made a bare `sample.raw` (listed
     // as `./sample.raw`) or `SAMPLE.raw` given for `sample.raw` collide with itself.
-    let name = |p: &Path| {
-        p.file_name()
-            .map(|n| fold_case(&n.to_string_lossy()).into_owned())
-    };
-    let this_name = name(this);
-    entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| name(p) != this_name)
-        .filter(|p| detect(&p.to_string_lossy()).needs_conversion())
-        .any(|p| {
-            p.file_stem()
-                .is_some_and(|f| fold_case(&f.to_string_lossy()) == fold_case(stem))
-        })
+    let this_name = this
+        .file_name()
+        .map(|n| fold_case(&n.to_string_lossy()).into_owned());
+    let stem_folded = fold_case(stem).into_owned();
+    entries.iter().any(|entry| {
+        // 1. Cheap in-memory stem compare first (nanoseconds, zero syscalls).
+        // 2. Exclude `this` by platform-folded filename.
+        // 3. Call `detect()` (stat / SQLite TDF probe) ONLY on stem-matching siblings.
+        entry.stem_folded.as_deref() == Some(stem_folded.as_str())
+            && Some(entry.name_folded.as_str()) != this_name.as_deref()
+            && detect(&entry.path_str).needs_conversion()
+    })
+}
+
+#[cfg(test)]
+fn stem_is_ambiguous(dir: &Path, stem: &str, this: &Path) -> bool {
+    stem_is_ambiguous_cached(dir, stem, this, None)
 }
 
 /// Name the missing `.wiff.scan` when a SCIEX conversion fails without one.
@@ -882,13 +945,66 @@ fn sweep_stale_partials(out_dir: &Path, out: &Path) {
     }
 }
 
+/// Outcome of [`ensure_mzml_detailed`]: `created` is `true` ONLY when this invocation
+/// ran a converter and renamed its temporary output into `path` (never for pass-through
+/// inputs, `reuse_converted` hits, or concurrent `ConvertLock` reuses).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnsureOutcome {
+    pub path: String,
+    pub created: bool,
+}
+
+/// Paths reused (not created) by `ensure_mzml*` in this process, keyed by `path_key`.
+/// Consulted by [`converted_paths`] so read-only callers (`main.rs`) cannot delete a
+/// pre-existing or concurrently produced mzML under `keep_converted_mzml = false`.
+static REUSED_MZMLS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn record_reused(path: &Path) {
+    let key = path_key(path);
+    REUSED_MZMLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
+}
+
+fn record_created(path: &Path) {
+    let key = path_key(path);
+    REUSED_MZMLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+fn was_reused(path: &Path) -> bool {
+    let key = path_key(path);
+    REUSED_MZMLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+}
+
+/// The mzML files freshly created by `ensure_mzml*_detailed` (never pass-through or reused).
+pub fn created_paths(outcomes: &[EnsureOutcome]) -> Vec<String> {
+    outcomes
+        .iter()
+        .filter(|o| o.created && o.path.to_ascii_lowercase().ends_with(".mzml"))
+        .map(|o| o.path.clone())
+        .collect()
+}
+
 /// The mzML files `ensure_mzml` converted from vendor inputs (`inputs[i]` became
-/// `converted[i]`): every returned path that differs from its input and is an mzML.
+/// `converted[i]`): every returned path that differs from its input, is an mzML, and was
+/// not recorded as reused by `ensure_mzml*` in this process.
 pub fn converted_paths(inputs: &[String], converted: &[String]) -> Vec<String> {
     inputs
         .iter()
         .zip(converted)
-        .filter(|(i, c)| i != c && c.to_ascii_lowercase().ends_with(".mzml"))
+        .filter(|(i, c)| {
+            c.to_ascii_lowercase().ends_with(".mzml")
+                && path_key(Path::new(i.as_str())) != path_key(Path::new(c.as_str()))
+                && !was_reused(Path::new(c.as_str()))
+        })
         .map(|(_, c)| c.clone())
         .collect()
 }
@@ -950,15 +1066,28 @@ pub fn discard_converted(mzml: &str) {
 /// did, and no conversion is started after one has failed. Conversions already running
 /// are allowed to finish, because killing a converter mid-write only leaves a partial
 /// file for the next run to sweep; a finished one is simply reused by that run.
-pub fn ensure_mzml_all(
+/// Convert every vendor input among `inputs` to mzML, at most
+/// `cfg.parallel_conversions` at once, and return the [`EnsureOutcome`]s in input order.
+pub fn ensure_mzml_all_detailed(
     inputs: &[String],
     cfg: &ConvertConfig,
     fallback_dir: Option<&Path>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<EnsureOutcome>> {
     let vendor = inputs
         .iter()
         .filter(|m| detect(m).needs_conversion())
         .count();
+    const LARGE_COHORT_VENDOR_WARN: usize = 16;
+    if cfg.keep_converted_mzml && vendor >= LARGE_COHORT_VENDOR_WARN {
+        warn!(
+            vendor_inputs = vendor,
+            "convert: keep_converted_mzml = true on {vendor} vendor inputs retains every \
+             converted mzML on disk (typically 5-15 GB/run). Set \
+             convert.keep_converted_mzml = false to delete each mzML after its spectra are \
+             written, or use convert.thermo_native = true on Thermo .raw (requires the \
+             `thermo` build feature)."
+        );
+    }
     let limit = cfg.parallel_conversions.max(1).min(vendor.max(1));
     if vendor > 1 && limit > 1 {
         info!(
@@ -967,7 +1096,21 @@ pub fn ensure_mzml_all(
             "convert: converting the vendor inputs concurrently (convert.parallel_conversions)"
         );
     }
-    crate::sched::map_bounded(inputs, limit, |m| ensure_mzml(m, cfg, fallback_dir))
+    let dir_cache = DirListingCache::default();
+    crate::sched::map_bounded(inputs, limit, |m| {
+        ensure_mzml_inner(m, cfg, fallback_dir, Some(&dir_cache))
+    })
+}
+
+pub fn ensure_mzml_all(
+    inputs: &[String],
+    cfg: &ConvertConfig,
+    fallback_dir: Option<&Path>,
+) -> Result<Vec<String>> {
+    Ok(ensure_mzml_all_detailed(inputs, cfg, fallback_dir)?
+        .into_iter()
+        .map(|o| o.path)
+        .collect())
 }
 
 /// Return an mzML path for `input`, converting a vendor file first if needed.
@@ -985,9 +1128,30 @@ pub fn ensure_mzml(
     cfg: &ConvertConfig,
     fallback_dir: Option<&Path>,
 ) -> Result<String> {
+    Ok(ensure_mzml_inner(input, cfg, fallback_dir, None)?.path)
+}
+
+/// [`ensure_mzml`] returning whether this invocation freshly created the returned mzML.
+pub fn ensure_mzml_detailed(
+    input: &str,
+    cfg: &ConvertConfig,
+    fallback_dir: Option<&Path>,
+) -> Result<EnsureOutcome> {
+    ensure_mzml_inner(input, cfg, fallback_dir, None)
+}
+
+fn ensure_mzml_inner(
+    input: &str,
+    cfg: &ConvertConfig,
+    fallback_dir: Option<&Path>,
+    dir_cache: Option<&DirListingCache>,
+) -> Result<EnsureOutcome> {
     let vendor = detect(input);
     if !vendor.needs_conversion() {
-        return Ok(input.to_string());
+        return Ok(EnsureOutcome {
+            path: input.to_string(),
+            created: false,
+        });
     }
     let src = Path::new(input);
     // `exists`, not `is_file`: Bruker/Agilent `.d` and Waters `.raw` are directories.
@@ -1008,7 +1172,10 @@ pub fn ensure_mzml(
             raw = input,
             "convert: reading the Thermo .raw directly (convert.thermo_native)"
         );
-        return Ok(input.to_string());
+        return Ok(EnsureOutcome {
+            path: input.to_string(),
+            created: false,
+        });
     }
     let stem = src
         .file_stem()
@@ -1023,7 +1190,7 @@ pub fn ensure_mzml(
     // -- but it is only safe while no other vendor input in the same directory shares
     // the stem. When one does, both would resolve to the same file and the second
     // would silently adopt the first's conversion.
-    let mzml_name = if stem_is_ambiguous(src_dir, &stem, src) {
+    let mzml_name = if stem_is_ambiguous_cached(src_dir, &stem, src, dir_cache) {
         let d = path_discriminator(src);
         warn!(
             stem = %stem,
@@ -1044,7 +1211,11 @@ pub fn ensure_mzml(
             vendor = vendor.name(),
             "convert: reusing the existing mzML beside the input (convert.reuse_converted)"
         );
-        return Ok(beside.to_string_lossy().into_owned());
+        record_reused(&beside);
+        return Ok(EnsureOutcome {
+            path: beside.to_string_lossy().into_owned(),
+            created: false,
+        });
     }
 
     warn_about_ion_mobility(vendor);
@@ -1114,7 +1285,11 @@ msconvert was not usable either: {e}"
                 mzml = %out.display(),
                 "convert: reusing the mzML a concurrent conversion of this input just wrote"
             );
-            return Ok(out.to_string_lossy().into_owned());
+            record_reused(&out);
+            return Ok(EnsureOutcome {
+                path: out.to_string_lossy().into_owned(),
+                created: false,
+            });
         }
     };
     // Convert to a temporary name and rename only on success.
@@ -1276,7 +1451,11 @@ msconvert was not usable either: {e}"
         elapsed_s = started.elapsed().as_secs(),
         "convert: converted"
     );
-    Ok(out.to_string_lossy().into_owned())
+    record_created(&out);
+    Ok(EnsureOutcome {
+        path: out.to_string_lossy().into_owned(),
+        created: true,
+    })
 }
 
 /// A minimal timsTOF `.d`: `analysis.tdf` with a `Frames` table holding one frame of
@@ -2130,5 +2309,128 @@ mod tests {
             .count();
         assert_eq!(partials, 0);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reused_mzml_is_never_reported_by_converted_paths_or_created_paths() {
+        let d = tmp("reused-not-deleted");
+        let raw = d.join("sample.raw");
+        let mzml = d.join("sample.mzML");
+        std::fs::write(&raw, b"raw").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&mzml, b"existing-mzml").unwrap();
+        let cfg = ConvertConfig {
+            thermo_raw_parser: "/definitely/not/here".to_string(),
+            msconvert: "/definitely/not/here".to_string(),
+            reuse_converted: true,
+            ..ConvertConfig::default()
+        };
+        let raw_s = raw.to_string_lossy().into_owned();
+        let mzml_s = mzml.to_string_lossy().into_owned();
+        let outcome = ensure_mzml_detailed(&raw_s, &cfg, Some(&d)).unwrap();
+        assert!(!outcome.created);
+        assert_eq!(outcome.path, mzml_s);
+        assert!(created_paths(std::slice::from_ref(&outcome)).is_empty());
+        assert!(converted_paths(
+            std::slice::from_ref(&raw_s),
+            std::slice::from_ref(&outcome.path)
+        )
+        .is_empty());
+
+        record_created(&mzml);
+        assert_eq!(converted_paths(&[raw_s], &[outcome.path]), vec![mzml_s]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dir_listing_cache_deduplicates_reads_and_matches_uncached_stem_is_ambiguous() {
+        let d = tmp("dir-cache");
+        let raw = d.join("sample.raw");
+        std::fs::write(&raw, b"x").unwrap();
+        let dia = d.join("sample.d");
+        tdf_fixture(&dia, &[0, 9], "2", true);
+        let other = d.join("other.raw");
+        std::fs::write(&other, b"x").unwrap();
+        std::fs::write(d.join("sample.mzML"), b"x").unwrap();
+        for i in 0..25 {
+            std::fs::write(d.join(format!("note_{i:02}.txt")), b"x").unwrap();
+            tdf_fixture(&d.join(format!("run_{i:02}.d")), &[0, 8], "2", true);
+        }
+
+        let d2 = tmp("dir-cache-dda");
+        let raw2 = d2.join("sample.raw");
+        std::fs::write(&raw2, b"x").unwrap();
+        let dda = d2.join("sample.d");
+        tdf_fixture(&dda, &[0, 8], "2", true);
+
+        let cache = DirListingCache::default();
+        for p in [&raw, &dia, &other] {
+            let stem = p.file_stem().unwrap().to_string_lossy();
+            let uncached = stem_is_ambiguous(&d, &stem, p);
+            let cold = stem_is_ambiguous_cached(&d, &stem, p, Some(&cache));
+            let warm = stem_is_ambiguous_cached(&d, &stem, p, Some(&cache));
+            assert_eq!(cold, uncached, "{}", p.display());
+            assert_eq!(warm, uncached, "{}", p.display());
+        }
+        assert!(stem_is_ambiguous_cached(&d2, "sample", &raw2, Some(&cache)));
+        assert_eq!(
+            stem_is_ambiguous_cached(&d2, "sample", &raw2, Some(&cache)),
+            stem_is_ambiguous(&d2, "sample", &raw2)
+        );
+        let missing = d.join("does-not-exist");
+        assert!(!stem_is_ambiguous_cached(
+            &missing,
+            "sample",
+            &raw,
+            Some(&cache)
+        ));
+        assert!(cache.get_or_read(&missing).is_none());
+        assert_eq!(cache.dirs.lock().unwrap().len(), 3);
+
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn ensure_mzml_all_detailed_matches_ensure_mzml_all_order_and_created_flags() {
+        let d = tmp("ensure-all-detailed");
+        let raw = d.join("reused.raw");
+        let reused_mzml = d.join("reused.mzML");
+        std::fs::write(&raw, b"raw").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&reused_mzml, b"converted").unwrap();
+        let dia = d.join("native.d");
+        tdf_fixture(&dia, &[0, 9], "2", true);
+        let inputs = vec![
+            "plain.mzML".to_string(),
+            raw.to_string_lossy().into_owned(),
+            dia.to_string_lossy().into_owned(),
+        ];
+        let cfg = ConvertConfig {
+            thermo_raw_parser: "/definitely/not/here".to_string(),
+            msconvert: "/definitely/not/here".to_string(),
+            reuse_converted: true,
+            parallel_conversions: 2,
+            ..ConvertConfig::default()
+        };
+        let detailed = ensure_mzml_all_detailed(&inputs, &cfg, Some(&d)).unwrap();
+        let paths = ensure_mzml_all(&inputs, &cfg, Some(&d)).unwrap();
+        let detailed_paths: Vec<String> = detailed.iter().map(|o| o.path.clone()).collect();
+        assert_eq!(detailed_paths, paths);
+        assert!(detailed.iter().all(|o| !o.created));
+        assert!(created_paths(&detailed).is_empty());
+        assert!(converted_paths(&inputs, &paths).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn path_key_folds_case_only_where_platform_does() {
+        let base = std::env::temp_dir().join(format!("mumdia-path-key-{}", std::process::id()));
+        let upper = base.join("Sample.raw");
+        let lower = base.join("sample.raw");
+        assert_eq!(
+            path_key(&upper) == path_key(&lower),
+            cfg!(any(windows, target_os = "macos"))
+        );
     }
 }

@@ -582,7 +582,14 @@ fn page_search_reads_a_run_of_equal_mz_across_bucket_edges() {
                 Col::Str(
                     "label".into(),
                     (0..n)
-                        .map(|i| if i % 2 == 0 { "target" } else { "decoy" }.to_string())
+                        .map(|i| {
+                            if i.is_multiple_of(2) {
+                                "target"
+                            } else {
+                                "decoy"
+                            }
+                            .to_string()
+                        })
                         .collect(),
                 ),
                 Col::Str("protein".into(), (0..n).map(|i| format!("P{i}")).collect()),
@@ -1641,4 +1648,548 @@ fn the_mz_only_load_refuses_every_library_the_full_load_refuses() {
         );
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn compact_precursor_columns_support_large_charge_and_bitset_boundaries() {
+    use arrow::array::{
+        DictionaryArray, Float32Array, Float64Array, Int32Array, StringArray, UInt32Array,
+    };
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+    let dir = unique_dir("compact_prec");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // ChargeCol::U8 vs ChargeCol::I32 and precursor_bytes() delta.
+    let mk_charge_lib = |tag: &str, charges: Vec<i32>| -> Library {
+        let n = charges.len();
+        let p = dir
+            .join(format!("prec_{tag}.parquet"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let f = dir
+            .join(format!("frag_{tag}.parquet"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        write_table(
+            &p,
+            vec![
+                Col::U32("candidate_id".into(), (0..n as u32).collect()),
+                Col::U32("peptidoform_id".into(), (0..n as u32).collect()),
+                Col::U32("base_peptide_id".into(), (0..n as u32).collect()),
+                Col::Str(
+                    "peptidoform".into(),
+                    (0..n).map(|i| format!("PEPTIDE{i}K")).collect(),
+                ),
+                Col::I32("charge".into(), charges),
+                Col::F64(
+                    "precursor_mz".into(),
+                    (0..n).map(|i| 400.0 + i as f64).collect(),
+                ),
+                Col::F32("predicted_irt".into(), vec![10.0; n]),
+                Col::Str(
+                    "label".into(),
+                    (0..n)
+                        .map(|i| {
+                            if i.is_multiple_of(2) {
+                                "target"
+                            } else {
+                                "decoy"
+                            }
+                            .to_string()
+                        })
+                        .collect(),
+                ),
+                Col::Str("protein".into(), vec!["P1".to_string(); n]),
+            ],
+        )
+        .unwrap();
+        write_table(
+            &f,
+            vec![
+                Col::U32("candidate_id".into(), (0..n as u32).collect()),
+                Col::F64("mz".into(), (0..n).map(|i| 200.0 + i as f64).collect()),
+                Col::F32("predicted_intensity".into(), vec![1.0; n]),
+                Col::Str("name".into(), vec!["y1".to_string(); n]),
+            ],
+        )
+        .unwrap();
+        Library::load_for_stage(&p, &f, None, None, 8, false).unwrap()
+    };
+
+    let lib_u8 = mk_charge_lib("u8", vec![1, 2, 255]);
+    assert!(matches!(lib_u8.charge, ChargeCol::U8(_)));
+    assert_eq!(lib_u8.charge, vec![1, 2, 255]);
+    for (i, &want) in [1, 2, 255].iter().enumerate() {
+        assert_eq!(lib_u8.charge[i], want);
+        assert_eq!(lib_u8.charge(i as u32), want);
+        assert_eq!(lib_u8.cand(i as u32).charge, want);
+    }
+
+    let lib_i32 = mk_charge_lib("i32", vec![1, 256, 500]);
+    assert!(matches!(lib_i32.charge, ChargeCol::I32(_)));
+    assert_eq!(lib_i32.charge, vec![1, 256, 500]);
+    for (i, &want) in [1, 256, 500].iter().enumerate() {
+        assert_eq!(lib_i32.charge[i], want);
+        assert_eq!(lib_i32.charge(i as u32), want);
+        assert_eq!(lib_i32.cand(i as u32).charge, want);
+    }
+    assert!(lib_u8.precursor_bytes() < lib_i32.precursor_bytes());
+    assert_eq!(lib_u8.charge.bytes() + 9, lib_i32.charge.bytes());
+
+    // DecoyBits word-boundary coverage.
+    for len in [0usize, 1, 63, 64, 65, 127, 128, 130] {
+        let bools: Vec<bool> = (0..len).map(|i| (i * 7 + 3) % 5 < 2).collect();
+        let mut bits = DecoyBits::with_capacity(len);
+        for &b in &bools {
+            bits.push(b);
+        }
+        assert_eq!(bits.len(), len);
+        assert_eq!(bits.is_empty(), len == 0);
+        assert_eq!(bits, bools);
+        let want_ones = bools.iter().filter(|&&b| b).count();
+        assert_eq!(bits.count_ones(), want_ones, "len={len}");
+        for (i, &b) in bools.iter().enumerate() {
+            assert_eq!(bits.get(i), b, "len={len} i={i}");
+            assert_eq!(bits[i], b, "len={len} i={i}");
+        }
+        assert_eq!(bits.bytes(), len.div_ceil(64) * 8);
+    }
+
+    // Dictionary and plain `label` encoding parity (including unused invalid dict entry).
+    let n_lbl = 130usize;
+    let bools: Vec<bool> = (0..n_lbl).map(|i| i % 3 == 1).collect();
+    for enc in ["dictionary", "plain"] {
+        let lp = dir
+            .join(format!("labels_{enc}.parquet"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let schema = std::sync::Arc::new(Schema::new(vec![Field::new(
+            "label",
+            DataType::Utf8,
+            false,
+        )]));
+        let labels: Vec<&str> = bools
+            .iter()
+            .map(|&d| if d { "decoy" } else { "target" })
+            .collect();
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            schema.clone(),
+            vec![std::sync::Arc::new(StringArray::from(labels))],
+        )
+        .unwrap();
+        let mut props = parquet::file::properties::WriterProperties::builder();
+        if enc == "plain" {
+            props = props.set_dictionary_enabled(false);
+        }
+        let file = std::fs::File::create(&lp).unwrap();
+        let mut w =
+            parquet::arrow::ArrowWriter::try_new(file, schema, Some(props.build())).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let t = TableFile::open(&lp).unwrap();
+        let got = read_is_decoy(&t, &lp).unwrap();
+        assert_eq!(got, bools, "enc={enc}");
+        assert_eq!(
+            got.count_ones(),
+            bools.iter().filter(|&&b| b).count(),
+            "enc={enc}"
+        );
+    }
+    // Unused invalid dictionary entry (`"BOGUS"`) in an Arrow DictionaryArray written to Parquet.
+    {
+        let lp = dir
+            .join("labels_unused_dict.parquet")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let dict_vals = StringArray::from(vec!["target", "decoy", "BOGUS"]);
+        let keys = Int32Array::from((0..n_lbl).map(|i| (i % 3 == 1) as i32).collect::<Vec<_>>());
+        let dict_arr =
+            DictionaryArray::<Int32Type>::try_new(keys, std::sync::Arc::new(dict_vals)).unwrap();
+        let schema = std::sync::Arc::new(Schema::new(vec![Field::new(
+            "label",
+            dict_arr.data_type().clone(),
+            false,
+        )]));
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            schema.clone(),
+            vec![std::sync::Arc::new(dict_arr)],
+        )
+        .unwrap();
+        mumdia_io::table::write_batches(&lp, schema, &[batch]).unwrap();
+        let t = TableFile::open(&lp).unwrap();
+        let got = read_is_decoy(&t, &lp).unwrap();
+        assert_eq!(got, bools);
+    }
+
+    // `pform_offsets` narrow vs forced-wide parity.
+    let pp = dir.join("pforms.parquet").to_str().unwrap().to_string();
+    let schema = std::sync::Arc::new(Schema::new(vec![
+        Field::new("candidate_id", DataType::UInt32, false),
+        Field::new("peptidoform", DataType::Utf8, false),
+        Field::new("charge", DataType::Int32, false),
+        Field::new("precursor_mz", DataType::Float64, false),
+        Field::new("predicted_irt", DataType::Float32, false),
+    ]));
+    let batch = arrow::record_batch::RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            std::sync::Arc::new(UInt32Array::from(vec![0, 1, 2])),
+            std::sync::Arc::new(StringArray::from(vec!["AAK", "PEPTIDEK", "ZZZZZZR"])),
+            std::sync::Arc::new(Int32Array::from(vec![2, 3, 2])),
+            std::sync::Arc::new(Float64Array::from(vec![300.0, 400.0, 500.0])),
+            std::sync::Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0])),
+        ],
+    )
+    .unwrap();
+    mumdia_io::table::write_batches(&pp, schema, &[batch]).unwrap();
+    let pt = TableFile::open(&pp).unwrap();
+    let (off_n, data_n, emp_n) = read_peptidoforms(&pt, &pp).unwrap();
+    let (off_w, data_w, emp_w) =
+        crate::offsets::force_wide(|| read_peptidoforms(&pt, &pp).unwrap());
+    assert!(!off_n.is_wide() && off_w.is_wide());
+    assert!(off_n.iter().eq(off_w.iter()));
+    assert_eq!(data_n, data_w);
+    assert_eq!(emp_n, emp_w);
+    assert!(emp_n.is_none());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn fused_full_load_and_dict_seeding_match_serial_and_preserve_error_precedence() {
+    use arrow::array::{Float32Array, Float64Array, Int32Array, StringArray, UInt32Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    let dir = unique_dir("fused_full");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Large full load (> FRAG_BATCH_ROWS) with rare late names appearing only in later parts.
+    let n_rows = FRAG_BATCH_ROWS + 500;
+    let n_cand = n_rows / 4 + 1;
+    let base_vocab = ["b2", "y1", "y7", "b3", "y9^2"];
+    let mut cid_asc = Vec::with_capacity(n_rows);
+    let mut mz_asc = Vec::with_capacity(n_rows);
+    let mut int_asc = Vec::with_capacity(n_rows);
+    let mut names_asc: Vec<String> = Vec::with_capacity(n_rows);
+    for r in 0..n_rows {
+        cid_asc.push((r / 4) as u32);
+        mz_asc.push(150.0 + (r % 17_000) as f64 * 0.1 + (r / 17_000) as f64 * 1e-4);
+        int_asc.push((r % 1000) as f32 / 1000.0);
+        let nm = if r == FRAG_BATCH_ROWS + 10 {
+            "rare_late_a".to_string()
+        } else if r == FRAG_BATCH_ROWS + 250 {
+            "rare_late_b".to_string()
+        } else {
+            base_vocab[r % base_vocab.len()].to_string()
+        };
+        names_asc.push(nm);
+    }
+
+    let write_frag = |path: &str,
+                      cid: &[u32],
+                      mz: &[f64],
+                      int: &[f32],
+                      names: &[String],
+                      enc: &str,
+                      rg_rows: usize| {
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("candidate_id", DataType::UInt32, false),
+            Field::new("mz", DataType::Float64, false),
+            Field::new("predicted_intensity", DataType::Float32, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                std::sync::Arc::new(UInt32Array::from(cid.to_vec())),
+                std::sync::Arc::new(Float64Array::from(mz.to_vec())),
+                std::sync::Arc::new(Float32Array::from(int.to_vec())),
+                std::sync::Arc::new(StringArray::from(names.to_vec())),
+            ],
+        )
+        .unwrap();
+        let mut props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(rg_rows));
+        props = match enc {
+            "dictionary" => props,
+            "plain" => props.set_dictionary_enabled(false),
+            "fallback" => props
+                .set_dictionary_page_size_limit(16)
+                .set_data_page_row_count_limit(256)
+                .set_write_batch_size(256),
+            other => panic!("unknown enc {other}"),
+        };
+        let file = std::fs::File::create(path).unwrap();
+        let mut w =
+            parquet::arrow::ArrowWriter::try_new(file, schema, Some(props.build())).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+    };
+
+    for enc in ["dictionary", "plain", "fallback"] {
+        let f = dir
+            .join(format!("frag_asc_{enc}.parquet"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        write_frag(&f, &cid_asc, &mz_asc, &int_asc, &names_asc, enc, 4_096);
+        for payload in [true, false] {
+            let ser = load_fragments(&f, 0, n_cand, false, 1, payload).unwrap();
+            for parts in [4usize, 16] {
+                let par = load_fragments(&f, 0, n_cand, false, parts, payload).unwrap();
+                let what = format!("asc enc={enc} payload={payload} parts={parts}");
+                assert_eq!(par.frag_offsets, ser.frag_offsets, "{what}: offsets");
+                assert_eq!(
+                    par.frag_mz.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ser.frag_mz.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{what}: mz"
+                );
+                assert_eq!(
+                    par.frag_int.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ser.frag_int.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{what}: int"
+                );
+                assert_eq!(par.frag_name_id, ser.frag_name_id, "{what}: name_id");
+                assert_eq!(par.frag_name_dict, ser.frag_name_dict, "{what}: dict");
+            }
+            if payload {
+                assert!(ser.frag_name_dict.iter().any(|s| s == "rare_late_a"));
+                assert!(ser.frag_name_dict.iter().any(|s| s == "rare_late_b"));
+            }
+        }
+    }
+
+    // Unsorted (`shuffled` and `blocks`) full load parity across parts = 1, 4, 16.
+    let small_n = 2_000usize;
+    let small_cand = 400u32;
+    for order in ["shuffled", "blocks"] {
+        let f = dir
+            .join(format!("frag_{order}.parquet"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        write_parts_fragments(&f, small_cand, order, 128);
+        for payload in [true, false] {
+            let ser = load_fragments(&f, 0, small_cand as usize, false, 1, payload).unwrap();
+            for parts in [4usize, 16] {
+                let par =
+                    load_fragments(&f, 0, small_cand as usize, false, parts, payload).unwrap();
+                let what = format!("{order} payload={payload} parts={parts} (small_n={small_n})");
+                assert_eq!(par.frag_offsets, ser.frag_offsets, "{what}: offsets");
+                assert_eq!(
+                    par.frag_mz.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ser.frag_mz.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{what}: mz"
+                );
+                assert_eq!(
+                    par.frag_int.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ser.frag_int.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{what}: int"
+                );
+                assert_eq!(par.frag_name_id, ser.frag_name_id, "{what}: name_id");
+                assert_eq!(par.frag_name_dict, ser.frag_name_dict, "{what}: dict");
+            }
+        }
+    }
+
+    // Multi-defect error precedence in `load_precursors`.
+    let mk_bad_prec =
+        |tag: &str, pmz: f64, irt: f32, charge: i32, pform: &str, cid1: u32| -> String {
+            let p = dir
+                .join(format!("bad_prec_{tag}.parquet"))
+                .to_str()
+                .unwrap()
+                .to_string();
+            write_table(
+                &p,
+                vec![
+                    Col::U32("candidate_id".into(), vec![0, cid1]),
+                    Col::U32("peptidoform_id".into(), vec![0, 1]),
+                    Col::U32("base_peptide_id".into(), vec![0, 1]),
+                    Col::Str("peptidoform".into(), vec!["PEPTIDEK".into(), pform.into()]),
+                    Col::I32("charge".into(), vec![2, charge]),
+                    Col::F64("precursor_mz".into(), vec![400.0, pmz]),
+                    Col::F32("predicted_irt".into(), vec![10.0, irt]),
+                    Col::Str("label".into(), vec!["target".into(), "decoy".into()]),
+                    Col::Str("protein".into(), vec!["P1".into(), "P2".into()]),
+                ],
+            )
+            .unwrap();
+            p
+        };
+    let e1 = load_precursors(&mk_bad_prec("all", f64::NAN, f32::NAN, 0, "", 99), None, 0)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e1.contains("precursor_mz"), "{e1}");
+    let e2 = load_precursors(&mk_bad_prec("irt", 500.0, f32::NAN, 0, "", 99), None, 0)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e2.contains("predicted_irt"), "{e2}");
+    let e3 = load_precursors(&mk_bad_prec("chg", 500.0, 20.0, 0, "", 99), None, 0)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e3.contains("charge"), "{e3}");
+    let e4 = load_precursors(&mk_bad_prec("pform", 500.0, 20.0, 2, "", 99), None, 0)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e4.contains("peptidoform"), "{e4}");
+
+    // `check_u32_column` still rejects missing, mistyped, and nullable-with-NULL columns.
+    let p_miss = dir.join("pfid_miss.parquet").to_str().unwrap().to_string();
+    write_table(&p_miss, vec![Col::U32("other".into(), vec![0, 1])]).unwrap();
+    let t = TableFile::open(&p_miss).unwrap();
+    assert!(check_u32_column(&t, "peptidoform_id", &p_miss).is_err());
+
+    let p_type = dir.join("pfid_type.parquet").to_str().unwrap().to_string();
+    let s_i32 = std::sync::Arc::new(Schema::new(vec![Field::new(
+        "peptidoform_id",
+        DataType::Int32,
+        false,
+    )]));
+    let b_i32 = arrow::record_batch::RecordBatch::try_new(
+        s_i32.clone(),
+        vec![std::sync::Arc::new(Int32Array::from(vec![0, 1]))],
+    )
+    .unwrap();
+    mumdia_io::table::write_batches(&p_type, s_i32, &[b_i32]).unwrap();
+    let t = TableFile::open(&p_type).unwrap();
+    assert!(check_u32_column(&t, "peptidoform_id", &p_type)
+        .unwrap_err()
+        .to_string()
+        .contains("not u32"));
+
+    let p_null = dir.join("pfid_null.parquet").to_str().unwrap().to_string();
+    let s_null = std::sync::Arc::new(Schema::new(vec![Field::new(
+        "peptidoform_id",
+        DataType::UInt32,
+        true,
+    )]));
+    let b_null = arrow::record_batch::RecordBatch::try_new(
+        s_null.clone(),
+        vec![std::sync::Arc::new(UInt32Array::from(vec![Some(0), None]))],
+    )
+    .unwrap();
+    mumdia_io::table::write_batches(&p_null, s_null.clone(), &[b_null]).unwrap();
+    let t = TableFile::open(&p_null).unwrap();
+    let err = format!(
+        "{:#}",
+        check_u32_column(&t, "peptidoform_id", &p_null).unwrap_err()
+    );
+    assert!(err.contains("NULL"), "{err}");
+
+    let p_ok_opt = dir
+        .join("pfid_ok_opt.parquet")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let b_ok = arrow::record_batch::RecordBatch::try_new(
+        s_null.clone(),
+        vec![std::sync::Arc::new(UInt32Array::from(vec![
+            Some(0),
+            Some(1),
+        ]))],
+    )
+    .unwrap();
+    mumdia_io::table::write_batches(&p_ok_opt, s_null, &[b_ok]).unwrap();
+    let t = TableFile::open(&p_ok_opt).unwrap();
+    check_u32_column(&t, "peptidoform_id", &p_ok_opt).unwrap();
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn precursor_row_spans_from_matches_single_span_across_rg_boundaries() {
+    let dir = unique_dir("spans_from");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("prec.parquet").to_str().unwrap().to_string();
+    // Duplicate m/z 500.0 spans RG boundary (rows 2, 3, 4, 5 across RGs of 3 rows).
+    let mz = vec![
+        400.0, 450.0, 500.0, 500.0, 500.0, 500.0, 510.0, 520.0, 530.0, 600.0, 650.0, 700.0,
+    ];
+    let n = mz.len();
+    let mut w = TableWriter::new(&p).with_row_group_rows(3);
+    w.write_cols(vec![
+        Col::U32("candidate_id".into(), (0..n as u32).collect()),
+        Col::F64("precursor_mz".into(), mz),
+    ])
+    .unwrap();
+    w.close().unwrap();
+
+    let pt = TableFile::open(&p).unwrap();
+    let stats = pt.row_group_stats("precursor_mz").unwrap();
+    assert!(mumdia_io::table::RowGroupStats::sorted_by_column(&stats));
+    let ranges = vec![
+        (300.0, 350.0), // empty below
+        (400.0, 450.0), // single RG
+        (500.0, 500.0), // duplicate m/z crossing RG 0->1
+        (440.0, 660.0), // multi-RG with interior RGs
+        (520.0, 510.0), // inverted mz_lo > mz_hi inside an RG
+        (800.0, 900.0), // empty above
+    ];
+    let want: Vec<(usize, usize)> = ranges
+        .iter()
+        .map(|&(lo, hi)| Library::precursor_row_span(&p, lo, hi).unwrap())
+        .collect();
+    let got = Library::precursor_row_spans_from(&pt, &stats, &ranges).unwrap();
+    assert_eq!(got, want);
+    assert_eq!(got[2], (2, 4));
+    assert_eq!(got[0], (0, 0));
+    assert_eq!(got[5], (0, 0));
+    assert_eq!(got[4].1, 0);
+    assert!(Library::precursor_row_spans_from(&pt, &stats, &[])
+        .unwrap()
+        .is_empty());
+
+    // Unsorted / missing-stats fallback agrees with `precursor_row_span`.
+    let no_stats: Vec<mumdia_io::table::RowGroupStats> = stats
+        .iter()
+        .map(|s| mumdia_io::table::RowGroupStats {
+            rows: s.rows,
+            min: None,
+            max: None,
+        })
+        .collect();
+    let got_fb = Library::precursor_row_spans_from(&pt, &no_stats, &ranges).unwrap();
+    assert_eq!(got_fb, want);
+
+    // Non-ascending column inside a boundary RG still bails.
+    let bad = dir.join("prec_bad.parquet").to_str().unwrap().to_string();
+    write_table(
+        &bad,
+        vec![
+            Col::U32("candidate_id".into(), vec![0, 1, 2]),
+            Col::F64("precursor_mz".into(), vec![500.0, 490.0, 510.0]),
+        ],
+    )
+    .unwrap();
+    let bad_pt = TableFile::open(&bad).unwrap();
+    let bad_stats = bad_pt.row_group_stats("precursor_mz").unwrap();
+    assert!(Library::precursor_row_spans_from(&bad_pt, &bad_stats, &[(480.0, 520.0)]).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_band_slice_from_matches_write_band_slice_bytes() {
+    let dir = unique_dir("slice_from");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (p, _) = build_six_lib(&dir, "slice", &[0, 1, 2, 3, 4, 5]);
+    let out_a = dir.join("a.parquet").to_str().unwrap().to_string();
+    let out_b = dir.join("b.parquet").to_str().unwrap().to_string();
+    let pt = TableFile::open(&p).unwrap();
+    let na = crate::groups::write_band_slice(&p, 1, 4, &out_a).unwrap();
+    let nb = crate::groups::write_band_slice_from(&pt, 1, 4, &out_b).unwrap();
+    assert_eq!((na, nb), (4, 4));
+    assert_eq!(
+        std::fs::read(&out_a).unwrap(),
+        std::fs::read(&out_b).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

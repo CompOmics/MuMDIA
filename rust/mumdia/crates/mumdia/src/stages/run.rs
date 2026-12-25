@@ -317,6 +317,7 @@ pub fn run(p: RunParams) -> Result<()> {
         &mut resolved,
         &[p.mzml.to_string()],
         p.lib_precursors,
+        p.fasta,
         "run",
     )?;
     // The ZT Scan analysis resolves on the input as well: on for a SCIEX ZT Scan DIA run,

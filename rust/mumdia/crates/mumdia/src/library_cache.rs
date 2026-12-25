@@ -66,6 +66,108 @@ fn min_free_after_store() -> u64 {
 struct StoredFile {
     bytes: u64,
     blake3: String,
+    /// Post-publish file modification time (ns since Unix epoch) for fast metadata
+    /// validation on zero-copy hardlink hits. `#[serde(default)]` preserves
+    /// compatibility with existing `entry.json` files (do NOT bump `CACHE_FORMAT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mtime_ns: Option<u64>,
+}
+
+fn mtime_unix_ns(md: &std::fs::Metadata) -> Option<u64> {
+    md.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+
+#[cfg(unix)]
+fn set_readonly_unix(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(md) = std::fs::metadata(path) {
+        let mut p = md.permissions();
+        if p.mode() & 0o222 != 0 {
+            p.set_mode(0o444);
+            let _ = std::fs::set_permissions(path, p);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn same_filesystem(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_filesystem(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+/// Publish `src` at `dest`, using a zero-copy hard link on Unix when `allow_hardlink`
+/// is true and falling back to a hashed byte copy on Windows, cross-FS, or link error.
+/// Returns `(hardlinked, copy_blake3)`.
+fn publish_cached_file(
+    src: &Path,
+    dest: &Path,
+    allow_hardlink: bool,
+    make_readonly_unix: bool,
+    free_check_dir: Option<&Path>,
+    margin: u64,
+) -> Result<(bool, Option<String>)> {
+    let dest_s = dest.to_string_lossy();
+    let src_s = src.to_string_lossy();
+    #[cfg(unix)]
+    if allow_hardlink {
+        let target = mumdia_io::table::AtomicPath::new(&dest_s)?;
+        let tmp = target.tmp().to_path_buf();
+        let _ = std::fs::remove_file(&tmp);
+        if std::fs::hard_link(src, &tmp).is_ok() {
+            if make_readonly_unix {
+                set_readonly_unix(&tmp);
+            }
+            target.publish()?;
+            // POSIX rename is a no-op when both names refer to the same inode; remove
+            // the surviving temp link so no `.tmp-*` file remains.
+            if tmp.exists() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return Ok((true, None));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = allow_hardlink;
+
+    if let Some(dir) = free_check_dir {
+        if let Some(free) = crate::storage::free_space(dir) {
+            let src_bytes = std::fs::metadata(src)
+                .with_context(|| format!("reading {}", src.display()))?
+                .len();
+            anyhow::ensure!(
+                free >= src_bytes.saturating_add(margin),
+                "{} has {:.2} GiB free; copying {} ({:.2} GiB) after hard link fallback \
+                 would leave less than {:.2} GiB (MUMDIA_CACHE_MIN_FREE_GB)",
+                dir.display(),
+                free as f64 / GIB,
+                src.display(),
+                src_bytes as f64 / GIB,
+                margin as f64 / GIB
+            );
+        }
+    }
+    let digest = mumdia_io::table::publish_byte_copy_hashed(&src_s, &dest_s)?;
+    #[cfg(unix)]
+    if make_readonly_unix {
+        set_readonly_unix(dest);
+    }
+    #[cfg(not(unix))]
+    let _ = make_readonly_unix;
+    Ok((false, Some(digest)))
 }
 
 /// `entry.json` of one cache entry: the key material and the size and content hash of
@@ -233,14 +335,23 @@ impl LibraryCache {
         );
         for (name, stored) in &entry.files {
             let path = entry_dir.join(name);
-            let got = std::fs::metadata(&path)
-                .with_context(|| format!("stored file {name}"))?
-                .len();
+            let md = std::fs::metadata(&path).with_context(|| format!("stored file {name}"))?;
+            let got = md.len();
             anyhow::ensure!(
                 got == stored.bytes,
                 "{name} is {got} bytes, stored at {}; it was changed after it was stored",
                 stored.bytes
             );
+            if !deep {
+                if let Some(want_mtime) = stored.mtime_ns {
+                    if let Some(got_mtime) = mtime_unix_ns(&md) {
+                        anyhow::ensure!(
+                            got_mtime == want_mtime,
+                            "{name} modification time changed after it was stored"
+                        );
+                    }
+                }
+            }
             if deep {
                 let h = mumdia_io::hash::blake3_file(&path.to_string_lossy())?;
                 anyhow::ensure!(
@@ -252,14 +363,15 @@ impl LibraryCache {
         Ok(entry)
     }
 
-    /// On a hit, publish a byte copy of the stored tables and their reports at `lib_p` and
-    /// `lib_f` and return what their reports record. `None` is a miss: no entry, or one
-    /// whose files are missing or not the size or content they were stored with, which is
-    /// logged and then rebuilt over (and replaced by [`LibraryCache::store`]).
+    /// On a hit, publish the stored tables and their reports at `lib_p` and `lib_f` and
+    /// return what their reports record. `None` is a miss: no entry, or one whose files
+    /// are missing or not the size, mtime, or content they were stored with, which is
+    /// logged and then rebuilt over (and replaced by [`LibraryCache::store_with_hashes`]).
     ///
-    /// A copy, not a hard link, so a tool that rewrites a run directory's library in place
-    /// changes neither the cache nor another run. Each published copy is hashed against
-    /// `entry.json`, which is one read of a file that is still in the page cache.
+    /// On Unix same-filesystem hits use read-only (`0444`) hard links (all engine writers
+    /// rename into place, and POSIX allows unlinking/renaming over `0444` files in a
+    /// writable directory). Windows and cross-filesystem hits fall back to hashed byte
+    /// copies verified against `entry.json`.
     pub fn restore(&self, lib_p: &str, lib_f: &str) -> Option<(Written, Written)> {
         let entry_dir = self.entry_dir();
         if !entry_dir.join("entry.json").is_file() {
@@ -313,12 +425,14 @@ impl LibraryCache {
                 (format!("{table}.report.json"), out_report.clone()),
             ] {
                 let src = entry_dir.join(&name);
-                let got =
-                    mumdia_io::table::publish_byte_copy_hashed(&src.to_string_lossy(), &dest)?;
-                anyhow::ensure!(
-                    got == entry.files[&name].blake3,
-                    "{name} no longer has the content it was stored with"
-                );
+                let (_hardlinked, copy_blake3) =
+                    publish_cached_file(&src, Path::new(&dest), cfg!(unix), false, None, 0)?;
+                if let Some(got) = copy_blake3 {
+                    anyhow::ensure!(
+                        got == entry.files[&name].blake3,
+                        "{name} no longer has the content it was stored with"
+                    );
+                }
             }
             let report: ArtifactReport = mumdia_io::json::read_json(&out_report)?;
             written.push(report.written());
@@ -330,14 +444,29 @@ impl LibraryCache {
 
     /// Store a library just built at `lib_p` and `lib_f` (with their reports). Best
     /// effort: a failure is a warning, since the run's own library is complete either way.
-    ///
-    /// The files are byte-copied into a private temporary directory beside the entry,
-    /// which is then renamed into place, so a reader sees a complete entry or none and the
-    /// entry never shares a file with a run directory. When another run stored a usable
-    /// copy of the same key first, this copy is discarded; an unusable entry is moved aside
-    /// and replaced. Temporary directories that a killed run left behind are removed first.
     pub fn store(&self, lib_p: &str, lib_f: &str) {
-        match self.try_store(lib_p, lib_f) {
+        self.store_with_hashes(lib_p, lib_f, None, &[]);
+    }
+
+    /// Store a library just built at `lib_p` and `lib_f` (with their reports), reusing
+    /// `precomputed` `(precursors_blake3, fragments_blake3)` when hardlinked and evicting
+    /// LRU entries across `evict_dirs` before checking free space.
+    ///
+    /// On Unix same-filesystem files are published as read-only (`0444`) hard links into a
+    /// private temporary directory beside the entry, which is then renamed into place, so
+    /// a reader sees a complete entry or none. Windows and cross-filesystem stores fall
+    /// back to hashed byte copies verified against `precomputed` when given. When another
+    /// run stored a usable copy of the same key first, this copy is discarded; an unusable
+    /// entry is moved aside and replaced. Temporary directories that a killed run left
+    /// behind are removed first.
+    pub fn store_with_hashes(
+        &self,
+        lib_p: &str,
+        lib_f: &str,
+        precomputed: Option<(&str, &str)>,
+        evict_dirs: &[PathBuf],
+    ) {
+        match self.try_store(lib_p, lib_f, precomputed, evict_dirs) {
             Ok(true) => info!(
                 key = %self.key,
                 entry = %self.entry_dir().display(),
@@ -373,34 +502,20 @@ impl LibraryCache {
         }
     }
 
-    fn try_store(&self, lib_p: &str, lib_f: &str) -> Result<bool> {
+    fn try_store(
+        &self,
+        lib_p: &str,
+        lib_f: &str,
+        precomputed: Option<(&str, &str)>,
+        evict_dirs: &[PathBuf],
+    ) -> Result<bool> {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
         // The temporary directories of stores that died, and of entries set aside, that
         // nothing has written for an hour.
         crate::cache::remove_stale_leftovers(&self.dir, std::time::SystemTime::now());
-        // The cache must not take the space the rest of this run, or anything else on the
-        // disk, needs: extract alone writes tens of GB on a large library. Unknown free
-        // space (a network share, no `df`) does not block the store.
-        let need: u64 = TABLES
-            .iter()
-            .zip([lib_p, lib_f])
-            .flat_map(|(_, src)| [src.to_string(), format!("{src}.report.json")])
-            .filter_map(|f| std::fs::metadata(&f).ok().map(|m| m.len()))
-            .sum();
-        let margin = min_free_after_store();
-        if let Some(free) = crate::storage::free_space(&self.dir) {
-            anyhow::ensure!(
-                free >= need.saturating_add(margin),
-                "{} has {:.2} GiB free; storing this {:.2} GiB library would leave less than \
-                 {:.2} GiB (MUMDIA_CACHE_MIN_FREE_GB), so it is not stored; MUMDIA_CACHE_DIR \
-                 moves the cache",
-                self.dir.display(),
-                free as f64 / GIB,
-                need as f64 / GIB,
-                margin as f64 / GIB
-            );
-        }
+        // Check/repair an existing entry before eviction or free-space checks so a valid
+        // entry written by another run never triggers spurious eviction or disk errors.
         let final_dir = self.entry_dir();
         if final_dir.exists() {
             // The run that reaches here built its library for an hour, so checking every
@@ -411,22 +526,91 @@ impl LibraryCache {
                 Err(e) => self.set_aside(&final_dir, &e),
             }
         }
+        let logical_need: u64 = TABLES
+            .iter()
+            .zip([lib_p, lib_f])
+            .flat_map(|(_, src)| [src.to_string(), format!("{src}.report.json")])
+            .filter_map(|f| std::fs::metadata(&f).ok().map(|m| m.len()))
+            .sum();
+        let will_hardlink = cfg!(unix)
+            && same_filesystem(Path::new(lib_p), &self.dir)
+            && same_filesystem(Path::new(lib_f), &self.dir);
+        if !evict_dirs.is_empty() {
+            let r = crate::cache::enforce_budget_for_incoming(evict_dirs, logical_need);
+            if r.evicted.entries > 0 || r.leftovers_freed > 0 {
+                info!(
+                    evicted = r.evicted.entries,
+                    evicted_bytes = r.evicted.bytes,
+                    leftovers_freed = r.leftovers_freed,
+                    "library cache: evicted least recently used entries before storing"
+                );
+            }
+        }
+        // The cache must not take the space the rest of this run, or anything else on the
+        // disk, needs: extract alone writes tens of GB on a large library. Unknown free
+        // space (a network share, no `df`) does not block the store.
+        let copy_need = if will_hardlink { 0 } else { logical_need };
+        let margin = min_free_after_store();
+        if let Some(free) = crate::storage::free_space(&self.dir) {
+            anyhow::ensure!(
+                free >= copy_need.saturating_add(margin),
+                "{} has {:.2} GiB free; storing this {:.2} GiB library would leave less than \
+                 {:.2} GiB (MUMDIA_CACHE_MIN_FREE_GB), so it is not stored; MUMDIA_CACHE_DIR \
+                 moves the cache",
+                self.dir.display(),
+                free as f64 / GIB,
+                copy_need as f64 / GIB,
+                margin as f64 / GIB
+            );
+        }
         let tmp = crate::cache::unique_sibling(&self.entry_dir(), "partial");
         std::fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
         let result = (|| -> Result<bool> {
             let mut files = std::collections::BTreeMap::new();
-            for (table, src) in TABLES.iter().zip([lib_p, lib_f]) {
-                for (name, from) in [
-                    (table.to_string(), src.to_string()),
-                    (format!("{table}.report.json"), format!("{src}.report.json")),
+            for (i, (table, src)) in TABLES.iter().zip([lib_p, lib_f]).enumerate() {
+                let table_expected = precomputed.map(|(hp, hf)| if i == 0 { hp } else { hf });
+                for (name, from, expected) in [
+                    (table.to_string(), src.to_string(), table_expected),
+                    (
+                        format!("{table}.report.json"),
+                        format!("{src}.report.json"),
+                        None,
+                    ),
                 ] {
                     let to = tmp.join(&name);
-                    let blake3 =
-                        mumdia_io::table::publish_byte_copy_hashed(&from, &to.to_string_lossy())?;
-                    let bytes = std::fs::metadata(&to)
-                        .with_context(|| format!("reading {}", to.display()))?
-                        .len();
-                    files.insert(name, StoredFile { bytes, blake3 });
+                    let (hardlinked, copy_blake3) = publish_cached_file(
+                        Path::new(&from),
+                        &to,
+                        cfg!(unix),
+                        true,
+                        Some(&self.dir),
+                        margin,
+                    )?;
+                    let blake3 = if hardlinked {
+                        match expected {
+                            Some(exp) => exp.to_string(),
+                            None => mumdia_io::hash::blake3_file(&to.to_string_lossy())?,
+                        }
+                    } else {
+                        let got = copy_blake3.expect("byte copy returns blake3");
+                        if let Some(exp) = expected {
+                            anyhow::ensure!(
+                                got == exp,
+                                "{name} changed while storing into the library cache"
+                            );
+                        }
+                        got
+                    };
+                    let md = std::fs::metadata(&to)
+                        .with_context(|| format!("reading {}", to.display()))?;
+                    files.insert(
+                        name,
+                        StoredFile {
+                            bytes: md.len(),
+                            blake3,
+                            mtime_ns: mtime_unix_ns(&md),
+                        },
+                    );
                 }
             }
             let entry = Entry {
@@ -882,7 +1066,20 @@ mod tests {
         let mut same_size = original.clone();
         same_size[0] ^= 1;
         for (i, bad) in [b"short".to_vec(), same_size].into_iter().enumerate() {
-            std::fs::write(&stored, &bad).unwrap();
+            // Replace via temp+rename so a Unix hardlink never mutates `f1` (and so `0o444`
+            // cache files are replaced cleanly).
+            let tamper_tmp = cache.entry_dir().join(format!("{}.tamper-{i}", TABLES[1]));
+            std::fs::write(&tamper_tmp, &bad).unwrap();
+            if i == 1 {
+                let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&tamper_tmp)
+                    .unwrap()
+                    .set_modified(bumped)
+                    .unwrap();
+            }
+            std::fs::rename(&tamper_tmp, &stored).unwrap();
             let (p, f) = run_dir(&root, &format!("miss{i}"));
             assert!(
                 cache.restore(&p, &f).is_none(),
@@ -908,20 +1105,154 @@ mod tests {
         cache.store(&p1, &f1);
         assert!(cache.restore(&p, &f).is_some());
 
-        // Neither a hit nor a store shares a file with a run directory: rewriting a run's
-        // library IN PLACE (not by rename) reaches neither the cache nor another run.
         let (hp, hf) = run_dir(&root, "inplace");
         cache.restore(&hp, &hf).expect("hit");
         let (op, of) = run_dir(&root, "other");
         cache.restore(&op, &of).expect("hit");
-        for path in [&hf, &f1] {
-            let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-            std::io::Write::write_all(&mut file, b"XX").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let sm = std::fs::metadata(&stored).unwrap();
+            let hm = std::fs::metadata(&hf).unwrap();
+            let om = std::fs::metadata(&of).unwrap();
+            let fm = std::fs::metadata(&f1).unwrap();
+            assert_eq!((sm.dev(), sm.ino()), (hm.dev(), hm.ino()));
+            assert_eq!((sm.dev(), sm.ino()), (om.dev(), om.ino()));
+            assert_eq!((sm.dev(), sm.ino()), (fm.dev(), fm.ino()));
+            assert_eq!(sm.permissions().mode() & 0o777, 0o444);
+            let is_root = std::process::Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
+            if !is_root {
+                let err = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&hf)
+                    .unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+            // Rewriting run1 via AtomicPath rename leaves cache and run2 intact.
+            let _ = fake_build(&root.join("run1"), "b");
+            assert_eq!(std::fs::read(&stored).unwrap(), original);
+            assert_eq!(std::fs::read(&of).unwrap(), original);
+            // cache::clear removes `0o444` hardlinked entries without failure.
+            let cleared = crate::cache::clear(std::slice::from_ref(cache.dir()));
+            assert!(cleared.failed.is_empty(), "{:?}", cleared.failed);
+            assert_eq!(cleared.removed.entries, 1);
         }
+        #[cfg(not(unix))]
+        {
+            // Windows keeps byte copies so rewriting in place reaches neither the cache
+            // nor another run.
+            for path in [&hf, &f1] {
+                let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                std::io::Write::write_all(&mut file, b"XX").unwrap();
+            }
+            assert_eq!(std::fs::read(&stored).unwrap(), original);
+            assert_eq!(std::fs::read(&of).unwrap(), original);
+            let (p, f) = run_dir(&root, "after");
+            assert!(cache.restore(&p, &f).is_some());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_with_hashes_does_not_rehash_and_detects_cross_fs_mismatch() {
+        let root = tmp("prehash");
+        let fasta = root.join("x.fasta");
+        std::fs::write(&fasta, ">P1\nPEPTIDEK\n").unwrap();
+        let mut cfg = Config::default();
+        let cache = cache_for(&root.join("cache"), &fasta, &mut cfg);
+        let (p1, f1) = fake_build(&root.join("run1"), "a");
+        #[cfg(unix)]
+        {
+            cache.store_with_hashes(&p1, &f1, Some(("bogus-p", "bogus-f")), &[]);
+            let entry: Entry =
+                mumdia_io::json::read_json(&cache.entry_dir().join("entry.json").to_string_lossy())
+                    .unwrap();
+            assert_eq!(entry.files[TABLES[0]].blake3, "bogus-p");
+            assert_eq!(entry.files[TABLES[1]].blake3, "bogus-f");
+            // Forced byte-copy fallback returns the real blake3 digest.
+            let dest = root.join("copy_out");
+            let (hardlinked, copy_hash) =
+                publish_cached_file(Path::new(&p1), &dest, false, false, None, 0).unwrap();
+            assert!(!hardlinked);
+            let got = copy_hash.unwrap();
+            assert_eq!(got, mumdia_io::hash::blake3_file(&p1).unwrap());
+            assert_ne!(got, "bogus-p");
+        }
+        #[cfg(not(unix))]
+        {
+            let err = cache
+                .try_store(&p1, &f1, Some(("bogus-p", "bogus-f")), &[])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("changed while storing"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_evicts_lru_before_checking_free_space_and_repairs_broken_first() {
+        let root = tmp("repairfirst");
+        let fasta = root.join("x.fasta");
+        std::fs::write(&fasta, ">P1\nPEPTIDEK\n").unwrap();
+        let mut cfg = Config::default();
+        let cache_dir = root.join("cache");
+        let cache = cache_for(&cache_dir, &fasta, &mut cfg);
+        let (p1, f1) = fake_build(&root.join("run1"), "a");
+        let original = std::fs::read(&f1).unwrap();
+        assert!(cache.try_store(&p1, &f1, None, &[]).unwrap());
+
+        // An existing valid entry returns Ok(false) immediately without evicting.
+        let old_dir = cache_dir.join("1".repeat(24));
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("data.bin"), vec![1u8; 100]).unwrap();
+        crate::cache::mark_used(&old_dir);
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(old_dir.join(crate::cache::LAST_USED))
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        assert!(!cache
+            .try_store(&p1, &f1, None, std::slice::from_ref(&cache_dir))
+            .unwrap());
+        assert!(old_dir.exists());
+
+        // A broken entry (same-size corrupted byte) is set aside and replaced.
+        let stored = cache.entry_dir().join(TABLES[1]);
+        let mut bad = original.clone();
+        bad[0] ^= 0xFF;
+        let tmp_bad = cache.entry_dir().join("bad.tmp");
+        std::fs::write(&tmp_bad, &bad).unwrap();
+        std::fs::rename(&tmp_bad, &stored).unwrap();
+        assert!(cache.try_store(&p1, &f1, None, &[]).unwrap());
         assert_eq!(std::fs::read(&stored).unwrap(), original);
-        assert_eq!(std::fs::read(&of).unwrap(), original);
-        let (p, f) = run_dir(&root, "after");
-        assert!(cache.restore(&p, &f).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn entry_json_without_mtime_ns_stays_readable() {
+        let root = tmp("legacymtime");
+        let fasta = root.join("x.fasta");
+        std::fs::write(&fasta, ">P1\nPEPTIDEK\n").unwrap();
+        let mut cfg = Config::default();
+        let cache = cache_for(&root.join("cache"), &fasta, &mut cfg);
+        let (p1, f1) = fake_build(&root.join("run1"), "a");
+        cache.store(&p1, &f1);
+        let entry_path = cache.entry_dir().join("entry.json");
+        let mut v: serde_json::Value =
+            mumdia_io::json::read_json(&entry_path.to_string_lossy()).unwrap();
+        for f in v["files"].as_object_mut().unwrap().values_mut() {
+            f.as_object_mut().unwrap().remove("mtime_ns");
+        }
+        mumdia_io::json::write_json(&entry_path.to_string_lossy(), &v).unwrap();
+        let (p2, f2) = run_dir(&root, "run2");
+        assert!(cache.restore(&p2, &f2).is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 

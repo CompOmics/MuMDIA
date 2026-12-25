@@ -953,14 +953,18 @@ Usage: mumdia peak-census [OPTIONS] --mzml <MZML>
 
 Options:
       --mzml <MZML>
+          Input mzML (or vendor file in full peak-census mode). May be repeated with `--isolation-only` to probe several mzML files in one invocation
 
       --max-spectra <MAX_SPECTRA>
-          Stop after this many spectra from the head of the file (0 = all); for a diaPASEF `.d`, this many frames
+          Stop after this many spectra from the head of the file (0 = all in full mode; defaults to 10,000 in `--isolation-only` mode); for a diaPASEF `.d`, this many frames
 
           [default: 0]
 
       --config <CONFIG>
-          Configuration file, read for `convert.*` so a vendor file can be converted the same way `run` converts it
+          Configuration file, read for `convert.*` so a vendor file can be converted the same way `run` converts it (ignored with `--isolation-only`)
+
+      --isolation-only
+          Fast head-only isolation census (`stages::convert::census_of_head`): skips the mzML offset index and peak decoding on ordinary DIA files, accepts multiple `--mzml` arguments, and prints a JSON array of `{path, isolation, error}` objects in input order
 ```
 
 Plus the 7 repeated flags removed above: see "Global flags".
