@@ -1138,7 +1138,7 @@ mod tests {
             assert_eq!(std::fs::read(&stored).unwrap(), original);
             assert_eq!(std::fs::read(&of).unwrap(), original);
             // cache::clear removes `0o444` hardlinked entries without failure.
-            let cleared = crate::cache::clear(std::slice::from_ref(cache.dir()));
+            let cleared = crate::cache::clear(&[cache.dir().to_path_buf()]);
             assert!(cleared.failed.is_empty(), "{:?}", cleared.failed);
             assert_eq!(cleared.removed.entries, 1);
         }

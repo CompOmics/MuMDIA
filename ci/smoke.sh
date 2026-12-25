@@ -286,7 +286,13 @@ PYEOF
 # The same configuration through `build-library` (the shared FASTA build of `run`,
 # `run-experiment` and `build-library`): peptides v2 with the flag, the acetylated forms,
 # and the library `run --fasta` built above, byte for byte.
-"$BIN" build-library --fasta test_data/fixture_nterm.fasta --out-dir "$nt/buildlib"     --config "$nt/cfg.json" --threads 2 > "$nt/buildlib.log" 2>&1     || { tail -20 "$nt/buildlib.log"; echo "build-library with a protein N-terminal rule failed"; exit 1; }
+"$PY" - "$nt/cfg.json" "$nt/cfg_buildlib.json" <<'PYEOF'
+import json, sys
+c = json.load(open(sys.argv[1]))
+c["output"] = {"retain": "all"}
+json.dump(c, open(sys.argv[2], "w"), indent=2)
+PYEOF
+"$BIN" build-library --fasta test_data/fixture_nterm.fasta --out-dir "$nt/buildlib"     --config "$nt/cfg_buildlib.json" --threads 2 > "$nt/buildlib.log" 2>&1     || { tail -20 "$nt/buildlib.log"; echo "build-library with a protein N-terminal rule failed"; exit 1; }
 for f in fragment_library_precursors.parquet fragment_library_fragments.parquet; do
     cmp -s "$nt/out/$f" "$nt/buildlib/$f"         || { echo "build-library built a different $f than run --fasta (protein N-terminal rule)"; exit 1; }
 done

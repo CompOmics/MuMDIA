@@ -1479,21 +1479,8 @@ instead of looking like an absent field.
 - `peptidoforms.fixed_mods[].name` (`String`)
 - `peptidoforms.fixed_mods[].residue` (`char`)
 
-15 environment read(s) whose name is not a literal. Reads with the same function, access and argument share one entry, which gives their number when there is more than one:
+1 environment read(s) whose name is not a literal. Reads with the same function, access and argument share one entry, which gives their number when there is more than one:
 
-- `rust/mumdia/crates/mumdia-core/src/config.rs::Config::resolve_ztscan_on: env read via closure of `*k``
-- `rust/mumdia/crates/mumdia-core/src/config.rs::Config::resolve_ztscan_on: env read via closure of `self.extract.q1_fragments``
-- `rust/mumdia/crates/mumdia-core/src/config.rs::Config::resolve_ztscan_on: env read via closure of `self.extract.q1_traces``
-- `rust/mumdia/crates/mumdia-core/src/config.rs::Config::resolve_ztscan_on: env read via closure of `self.rescore.shadow_q1``
-- `rust/mumdia/crates/mumdia-core/src/config.rs::Config::resolve_ztscan_on: env read via closure of `self.retrace.q1_repick``
-- `rust/mumdia/crates/mumdia-core/src/config.rs::Config::resolve_ztscan_on: env read via closure of `self.rt_im_train.q1_calibrate``
-- `rust/mumdia/crates/mumdia/src/stages/extract.rs::PsmRows::push: env read via closure of `&mut self``
-- `rust/mumdia/crates/mumdia/src/stages/extract.rs::PsmStream::push: env read via closure of `&mut self``
-- `rust/mumdia/crates/mumdia/src/stages/extract.rs::accumulate_groups: env read via closure of `*next_u + lookahead`` (2 reads)
-- `rust/mumdia/crates/mumdia/src/stages/extract.rs::flush_below: env read via closure of `chunk.slices_mut()``
-- `rust/mumdia/crates/mumdia/src/stages/extract.rs::flush_below: env read via closure of `runs[r].span_mut(m)``
-- `rust/mumdia/crates/mumdia/src/stages/localise/ions.rs::build: env read via closure of `mz_of(base, c, 0.0, z)``
-- `rust/mumdia/crates/mumdia/src/stages/localise/mod.rs::Spectra::valley: env read via closure of `&self``
 - `rust/mumdia/crates/mumdia/src/stages/rescore.rs::check_sidecar_space: env read of `k``
 
 ## Coverage
