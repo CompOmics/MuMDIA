@@ -4,17 +4,23 @@
 //! terminal shift map is a later license-checked addition
 //! (docs/14_build_test_deploy_gotchas.md).
 
-use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use arrow::array::{ArrayRef, BooleanBuilder, Int32Builder, StringBuilder, UInt32Builder};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
 use mumdia_core::cleavage::CleavageRule;
 use mumdia_core::config::{DecoyStrategy, DigestConfig};
 use mumdia_core::constants::is_standard_residue;
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
-use mumdia_io::table::{write_table_chunked_hashed, Col};
+use mumdia_io::table::{BatchWriter, WriteOptions, WRITE_TABLE_CHUNK_ROWS};
 use rayon::prelude::*;
 use serde_json::json;
 use tracing::{info, warn};
@@ -22,7 +28,17 @@ use tracing::{info, warn};
 /// Proteins digested in parallel before their peptides are merged in FASTA order: bounds
 /// the enumerated peptides held at once (a semi-specific human protein gives thousands).
 const DIGEST_BLOCK_PROTEINS: usize = 256;
+
+/// Cap streamed protein blocks by both protein count and total sequence bytes
+/// so a single block of huge scaffolds/polyproteins never spikes memory.
+const DIGEST_BLOCK_BYTES: usize = 16 << 20; // 16 MiB
 const FASTA_BUF_BYTES: usize = 256 << 10; // 256 KiB BufReader
+
+/// Targets resolved per parallel decoy-generation block (pairs with `WRITE_TABLE_CHUNK_ROWS`).
+const DECOY_BLOCK_TARGETS: usize = 32_768;
+
+/// Tag bit in [`AccLists::first`] indicating an index into [`AccLists::overflow`].
+const ACC_OVERFLOW_BIT: u32 = 1u32 << 31;
 
 /// A bounded retry count keeps decoy construction deterministic and prevents a
 /// pathological low-complexity peptide from looping forever. If no collision-free
@@ -145,54 +161,26 @@ fn for_each_fasta_reader(
 
 /// Parse a FASTA file into (accession, sequence) pairs.
 pub fn read_fasta(path: &str) -> Result<Vec<(String, String)>> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading fasta {path}"))?;
-    parse_fasta(&text).with_context(|| format!("reading fasta {path}"))
+    let mut out = Vec::new();
+    for_each_fasta_record(path, |acc, _header, seq| {
+        let seq_str =
+            String::from_utf8(seq.to_vec()).context("FASTA sequence is not valid UTF-8")?;
+        out.push((acc.to_string(), seq_str));
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// [`read_fasta`] on the file's text.
+#[cfg(test)]
 fn parse_fasta(text: &str) -> Result<Vec<(String, String)>> {
-    // A UTF-8 byte order mark, which Windows editors write: with it the first line does
-    // not start with `>`, so the first protein's sequence was read under no accession
-    // and dropped at the second header without a word.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut out = Vec::new();
-    let mut acc = String::new();
-    let mut seq = String::new();
-    let mut headerless = 0usize;
-    for (n, line) in text.lines().enumerate() {
-        if let Some(rest) = line.strip_prefix('>') {
-            if !acc.is_empty() {
-                out.push((acc.clone(), seq.clone()));
-            }
-            acc = rest.split_whitespace().next().unwrap_or("").to_string();
-            // A header without an accession has no name to report its protein under, and
-            // its sequence was dropped like the one above.
-            if acc.is_empty() {
-                anyhow::bail!(
-                    "line {}: a '>' header without an accession; every protein needs a name",
-                    n + 1
-                );
-            }
-            seq.clear();
-        } else if acc.is_empty() {
-            // Before the first header: nothing to attach it to.
-            headerless += usize::from(!line.trim().is_empty());
-        } else {
-            // FASTA sequence case is not biologically meaningful. Normalizing here
-            // avoids silently discarding otherwise valid lowercase proteins in
-            // `digest_protein`'s standard-residue check.
-            seq.push_str(&line.trim().to_ascii_uppercase());
-        }
-    }
-    if !acc.is_empty() {
-        out.push((acc, seq));
-    }
-    if headerless > 0 {
-        warn!(
-            lines = headerless,
-            "fasta: text before the first '>' header was ignored"
-        );
-    }
+    for_each_fasta_reader(text.as_bytes(), &mut |acc, _header, seq| {
+        let seq_str =
+            String::from_utf8(seq.to_vec()).context("FASTA sequence is not valid UTF-8")?;
+        out.push((acc.to_string(), seq_str));
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -220,15 +208,30 @@ fn digest_protein(seq: &[u8], cfg: &DigestConfig) -> Vec<(usize, usize, String)>
     digest_with(seq, cfg, &cfg.rule().unwrap())
 }
 
-/// Enumerate the peptides of one protein: the spans between cleavage sites of `rule` with
-/// up to `missed_cleavages` missed cleavages, or every peptide of an allowed length when
-/// the rule cuts every bond; length bounds respected, ambiguous residues dropped.
+/// Enumerate the peptides of one protein with owned strings (test wrapper over [`digest_spans`]).
+#[cfg(test)]
 fn digest_with(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usize, usize, String)> {
+    digest_spans(seq, cfg, rule)
+        .into_iter()
+        .map(|(start, end)| {
+            (
+                start,
+                end,
+                String::from_utf8_lossy(&seq[start..end]).to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Enumerate the `(start, end)` spans of one protein: the spans between cleavage sites of
+/// `rule` with up to `missed_cleavages` missed cleavages, or every span of an allowed length
+/// when the rule cuts every bond; length bounds respected, ambiguous residues dropped.
+fn digest_spans(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usize, usize)> {
     if rule.is_non_specific() {
-        return digest_non_specific(seq, cfg);
+        return digest_non_specific_spans(seq, cfg);
     }
     if cfg.semi_specific {
-        return digest_semi(seq, cfg, rule);
+        return digest_semi_spans(seq, cfg, rule);
     }
     let sites = rule.sites(seq);
     let mut out = Vec::new();
@@ -249,7 +252,7 @@ fn digest_with(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usiz
                 && len <= cfg.max_len
                 && sub.iter().all(|&c| is_standard_residue(c))
             {
-                out.push((start, end, String::from_utf8_lossy(sub).to_string()));
+                out.push((start, end));
             }
 
             // N-terminal methionine excision: for a peptide anchored at the
@@ -265,7 +268,7 @@ fn digest_with(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usiz
                     && ex_len <= cfg.max_len
                     && ex.iter().all(|&c| is_standard_residue(c))
                 {
-                    out.push((1, end, String::from_utf8_lossy(ex).to_string()));
+                    out.push((1, end));
                 }
             }
         }
@@ -273,15 +276,14 @@ fn digest_with(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usiz
     out
 }
 
-/// Semi-specific enumeration (`digest.semi_specific`): every peptide of an allowed length
-/// with at most `missed_cleavages` cleavage sites inside it whose N-terminus is specific (a
-/// cleavage site, the protein N-terminus, or residue 1 after an initiator Met under
-/// `n_term_met_excision`) or whose C-terminus is a cleavage site or the protein C-terminus.
-/// The specific peptides, specific at both ends, are among them. First every peptide with a
-/// specific N-terminus, by start then end; then those specific at the C-terminus only, by
-/// end then decreasing start, so no span is emitted twice. A non-standard residue ends the
-/// extension in either direction.
-fn digest_semi(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usize, usize, String)> {
+/// Semi-specific span enumeration (`digest.semi_specific`): every peptide of an allowed
+/// length with at most `missed_cleavages` cleavage sites inside it whose N-terminus is
+/// specific (a cleavage site, the protein N-terminus, or residue 1 after an initiator Met
+/// under `n_term_met_excision`) or whose C-terminus is a cleavage site or the protein
+/// C-terminus. First every peptide with a specific N-terminus, by start then end; then those
+/// specific at the C-terminus only, by end then decreasing start, so no span is emitted
+/// twice. A non-standard residue ends the extension in either direction.
+fn digest_semi_spans(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usize, usize)> {
     let n = seq.len();
     let mut is_site = vec![false; n + 1];
     for s in rule.sites(seq) {
@@ -293,13 +295,6 @@ fn digest_semi(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usiz
     }
     let max_missed = cfg.missed_cleavages as usize;
     let mut out = Vec::new();
-    let mut push = |start: usize, end: usize| {
-        out.push((
-            start,
-            end,
-            String::from_utf8_lossy(&seq[start..end]).to_string(),
-        ))
-    };
     for start in (0..n).filter(|&s| n_specific[s]) {
         let mut missed = 0;
         for end in (start + 1)..=n.min(start + cfg.max_len) {
@@ -307,7 +302,7 @@ fn digest_semi(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usiz
                 break;
             }
             if end - start >= cfg.min_len {
-                push(start, end);
+                out.push((start, end));
             }
             // A site at `end` lies inside every longer peptide from `start`.
             if is_site[end] {
@@ -325,7 +320,7 @@ fn digest_semi(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usiz
                 break;
             }
             if end - start >= cfg.min_len && !n_specific[start] {
-                push(start, end);
+                out.push((start, end));
             }
             if is_site[start] {
                 missed += 1;
@@ -338,11 +333,11 @@ fn digest_semi(seq: &[u8], cfg: &DigestConfig, rule: &CleavageRule) -> Vec<(usiz
     out
 }
 
-/// Every peptide of `min_len..=max_len` residues, by start then length, that contains
-/// only standard residues. `missed_cleavages` does not apply, and N-terminal Met excision
-/// adds nothing because the excised form is the peptide starting at position 1. A run of
-/// standard residues is found once per start, so the scan is O(residues x lengths).
-fn digest_non_specific(seq: &[u8], cfg: &DigestConfig) -> Vec<(usize, usize, String)> {
+/// Every span of `min_len..=max_len` residues, by start then length, that contains only
+/// standard residues. `missed_cleavages` does not apply, and N-terminal Met excision adds
+/// nothing because the excised form is the peptide starting at position 1. A run of standard
+/// residues is found once per start, so the scan is O(residues x lengths).
+fn digest_non_specific_spans(seq: &[u8], cfg: &DigestConfig) -> Vec<(usize, usize)> {
     let n = seq.len();
     // next_bad[i]: the first position >= i holding a non-standard residue (n if none).
     let mut next_bad = vec![n; n + 1];
@@ -354,74 +349,612 @@ fn digest_non_specific(seq: &[u8], cfg: &DigestConfig) -> Vec<(usize, usize, Str
         };
     }
     let mut out = Vec::new();
-    for start in 0..n {
-        let stop = next_bad[start].min(start + cfg.max_len).min(n);
+    for (start, &nb) in next_bad.iter().enumerate().take(n) {
+        let stop = nb.min(start + cfg.max_len).min(n);
         for end in (start + cfg.min_len)..=stop {
-            out.push((
-                start,
-                end,
-                String::from_utf8_lossy(&seq[start..end]).to_string(),
-            ));
+            out.push((start, end));
         }
     }
     out
 }
 
+/// Peptides (with repeats) a non-specific digest of a protein of length `n` enumerates
+/// before de-duplication.
+fn non_specific_windows_for_len(n: usize, cfg: &DigestConfig) -> u64 {
+    let mut total = 0u64;
+    for len in cfg.min_len..=cfg.max_len.min(n) {
+        total += (n - len + 1) as u64;
+    }
+    total
+}
+
 /// Peptides (with repeats) a non-specific digest of these proteins enumerates before
 /// de-duplication: the count to warn about before holding them all in memory.
+#[cfg(test)]
 fn non_specific_upper_bound(proteins: &[(String, String)], cfg: &DigestConfig) -> u64 {
     let mut total = 0u64;
     for (_, seq) in proteins {
-        let n = seq.len();
-        for len in cfg.min_len..=cfg.max_len.min(n) {
-            total += (n - len + 1) as u64;
-        }
+        total += non_specific_windows_for_len(seq.len(), cfg);
     }
     total
+}
+
+/// Fast streaming estimate of the precursor count a FASTA + `cfg` produces,
+/// reusing [`digest_spans`] and accounting for variable modifications via the
+/// truncated elementary symmetric polynomial, charge range (fixed or basic-residue
+/// capped), optional precursor m/z bounds, and decoy pairing.
+///
+/// Deduplicates target peptide hashes in a `HashMap<u64, bool>` capped at
+/// `40_000_000` entries (the bool tracks whether the sequence was already counted
+/// as protein-N-terminal). When `stop_above` is `Some(limit)`, returns early as
+/// soon as the running estimate exceeds `limit`. Returns `Ok(0)` if `fasta` is not
+/// an existing file.
+pub(crate) fn estimate_fasta_precursors(
+    fasta: &str,
+    cfg: &mumdia_core::config::Config,
+    stop_above: Option<u64>,
+) -> Result<u64> {
+    use mumdia_core::config::ModPosition;
+    use std::io::{BufRead, BufReader};
+
+    const MAX_SEEN_PEPTIDES: usize = 40_000_000;
+
+    if !std::path::Path::new(fasta).is_file() {
+        return Ok(0);
+    }
+    let rule = cfg.digest.rule().map_err(|m| anyhow::anyhow!("{m}"))?;
+    let pf = &cfg.peptidoforms;
+    let max_var = pf.max_variable_mods;
+
+    // Deduplicate variable mod names per target residue / N-terminal position so
+    // duplicate config entries do not inflate the combinatorial count.
+    let has_fixed_n_term = pf.fixed_mods.iter().any(|m| m.position.is_n_term());
+    let mut var_res_seen: Vec<(u8, &str)> = Vec::new();
+    let mut var_counts = [0u32; 26];
+    let mut var_pep_nt_names: Vec<&str> = Vec::new();
+    let mut var_prot_nt_names: Vec<&str> = Vec::new();
+    if max_var > 0 {
+        for m in &pf.variable_mods {
+            match m.position {
+                ModPosition::Anywhere => {
+                    let r = m.residue.to_ascii_uppercase();
+                    if r.is_ascii_uppercase() {
+                        let b = r as u8;
+                        let pair = (b, m.name.as_str());
+                        if !var_res_seen.contains(&pair) {
+                            var_res_seen.push(pair);
+                            var_counts[(b - b'A') as usize] += 1;
+                        }
+                    }
+                }
+                ModPosition::PeptideNTerm
+                    if !has_fixed_n_term && !var_pep_nt_names.contains(&m.name.as_str()) =>
+                {
+                    var_pep_nt_names.push(m.name.as_str());
+                }
+                ModPosition::ProteinNTerm
+                    if !has_fixed_n_term && !var_prot_nt_names.contains(&m.name.as_str()) =>
+                {
+                    var_prot_nt_names.push(m.name.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
+    let pep_nt_k = var_pep_nt_names.len() as u32;
+    let mut prot_nt_union_k = pep_nt_k;
+    for name in &var_prot_nt_names {
+        if !var_pep_nt_names.contains(name) {
+            prot_nt_union_k += 1;
+        }
+    }
+    let has_prot_nt_extra = prot_nt_union_k > pep_nt_k;
+
+    let decoy_mult = if cfg.digest.decoy.strategy == DecoyStrategy::None {
+        1.0f64
+    } else {
+        2.0f64
+    };
+    let mz_min = pf.precursor_mz_min;
+    let mz_max = pf.precursor_mz_max;
+
+    let mut dp = vec![0.0f64; max_var + 1];
+    let mut modified_forms = |sub: &[u8], starts_protein: bool| -> f64 {
+        if max_var == 0 {
+            return 1.0;
+        }
+        dp.fill(0.0);
+        dp[0] = 1.0;
+        let term_k = if starts_protein {
+            prot_nt_union_k
+        } else {
+            pep_nt_k
+        };
+        if term_k > 0 {
+            let kf = term_k as f64;
+            for d in (1..=max_var).rev() {
+                dp[d] += dp[d - 1] * kf;
+            }
+        }
+        for &b in sub {
+            if b.is_ascii_uppercase() {
+                let k = var_counts[(b - b'A') as usize];
+                if k > 0 {
+                    let kf = k as f64;
+                    for d in (1..=max_var).rev() {
+                        dp[d] += dp[d - 1] * kf;
+                    }
+                }
+            }
+        }
+        dp.iter().copied().sum()
+    };
+
+    let fnv1a_64 = |bytes: &[u8]| -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    };
+
+    let file = std::fs::File::open(fasta).with_context(|| format!("reading fasta {fasta}"))?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut seq: Vec<u8> = Vec::new();
+    let mut in_prot = false;
+    let mut first_line = true;
+    let mut seen: HashMap<u64, bool> = HashMap::new();
+    let mut est: f64 = 0.0;
+
+    let mut flush_protein = |seq: &[u8], est: &mut f64, seen: &mut HashMap<u64, bool>| -> bool {
+        if seq.is_empty() {
+            return false;
+        }
+        for (start, end) in digest_spans(seq, &cfg.digest, &rule) {
+            let sub = &seq[start..end];
+            let starts_protein = start == 0
+                || (cfg.digest.n_term_met_excision && start == 1 && seq.first() == Some(&b'M'));
+
+            let (z_lo, z_hi) = if pf.charge_by_basic_residues {
+                let n_basic = sub
+                    .iter()
+                    .filter(|&&b| matches!(b, b'R' | b'H' | b'K'))
+                    .count() as i32;
+                (1, 1 + n_basic)
+            } else {
+                (pf.charge_min, pf.charge_max)
+            };
+            let mass = sub.len() as f64 * 111.1 + 18.01;
+            let mut kept_charges = 0u32;
+            for z in z_lo..=z_hi {
+                if z < 1 {
+                    continue;
+                }
+                let mz = (mass + z as f64 * 1.007) / z as f64;
+                if mz_min.is_none_or(|lo| mz >= lo) && mz_max.is_none_or(|hi| mz <= hi) {
+                    kept_charges += 1;
+                }
+            }
+            if kept_charges == 0 {
+                continue;
+            }
+            let mult = kept_charges as f64 * decoy_mult;
+
+            let key = fnv1a_64(sub);
+            if let Some(was_prot_nt) = seen.get_mut(&key) {
+                if !*was_prot_nt && starts_protein && has_prot_nt_extra {
+                    *was_prot_nt = true;
+                    let delta = (modified_forms(sub, true) - modified_forms(sub, false)) * mult;
+                    *est += delta;
+                } else {
+                    continue;
+                }
+            } else {
+                if seen.len() < MAX_SEEN_PEPTIDES {
+                    seen.insert(key, starts_protein);
+                }
+                let forms = modified_forms(sub, starts_protein);
+                *est += forms * mult;
+            }
+            if stop_above.is_some_and(|lim| *est > lim as f64) {
+                return true;
+            }
+        }
+        false
+    };
+
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .with_context(|| format!("reading fasta {fasta}"))?;
+        if n == 0 {
+            break;
+        }
+        let s = if first_line {
+            first_line = false;
+            line.strip_prefix('\u{feff}').unwrap_or(&line)
+        } else {
+            &line
+        };
+        if s.starts_with('>') {
+            if in_prot {
+                if flush_protein(&seq, &mut est, &mut seen) {
+                    return Ok(est.ceil() as u64);
+                }
+                seq.clear();
+            }
+            in_prot = true;
+        } else if in_prot {
+            for b in s.trim().bytes() {
+                seq.push(b.to_ascii_uppercase());
+            }
+        }
+    }
+    if in_prot {
+        let _ = flush_protein(&seq, &mut est, &mut seen);
+    }
+    Ok(est.max(0.0).ceil() as u64)
 }
 
 /// Above this many enumerated peptides a non-specific digest warns: every distinct
 /// peptide, its decoy and the collision sets are held in memory (roughly 100 bytes each).
 const NON_SPECIFIC_WARN_PEPTIDES: u64 = 300_000_000;
 
-/// Make a decoy sequence from a target (docs/05_digest_peptidoforms.md). Reverse
-/// keeps the C-terminal residue fixed; scramble seeded-shuffles the interior.
-fn make_decoy(pep: &str, strategy: DecoyStrategy, seed: u64) -> Option<String> {
-    let b = pep.as_bytes();
-    let n = b.len();
+/// Flat byte arena for unique target peptide sequences (`offsets.len() == n_peptides + 1`).
+/// `u64` offsets avoid 32-bit overflow past 4 GiB.
+struct PeptideArena {
+    bytes: Vec<u8>,
+    offsets: Vec<u64>,
+}
+
+impl PeptideArena {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            offsets: vec![0],
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> &[u8] {
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        &self.bytes[start..end]
+    }
+
+    #[inline]
+    fn push(&mut self, pep: &[u8]) -> u32 {
+        let idx = (self.offsets.len() - 1) as u32;
+        self.bytes.extend_from_slice(pep);
+        self.offsets.push(self.bytes.len() as u64);
+        idx
+    }
+}
+
+/// Inline-1 + overflow accession lists per peptide.
+/// If bit 31 is 0: sole `acc_id`. If bit 31 is 1: `ACC_OVERFLOW_BIT | overflow_idx`.
+struct AccLists {
+    first: Vec<u32>,
+    overflow: Vec<Vec<u32>>,
+}
+
+impl AccLists {
+    fn new() -> Self {
+        Self {
+            first: Vec::new(),
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push_new(&mut self, acc_id: u32) {
+        debug_assert!(acc_id < ACC_OVERFLOW_BIT);
+        self.first.push(acc_id);
+    }
+
+    #[inline]
+    fn add_existing(&mut self, pep_idx: usize, acc_id: u32, is_new_acc: bool) {
+        let slot = self.first[pep_idx];
+        if slot & ACC_OVERFLOW_BIT == 0 {
+            if slot != acc_id {
+                let ov_idx = self.overflow.len() as u32;
+                debug_assert!(ov_idx < ACC_OVERFLOW_BIT);
+                self.overflow.push(vec![slot, acc_id]);
+                self.first[pep_idx] = ACC_OVERFLOW_BIT | ov_idx;
+            }
+        } else {
+            let list = &mut self.overflow[(slot & !ACC_OVERFLOW_BIT) as usize];
+            let absent = if is_new_acc {
+                list.last() != Some(&acc_id)
+            } else {
+                !list.contains(&acc_id)
+            };
+            if absent {
+                list.push(acc_id);
+            }
+        }
+    }
+
+    #[inline]
+    fn accs(&self, pep_idx: usize) -> &[u32] {
+        let slot = self.first[pep_idx];
+        if slot & ACC_OVERFLOW_BIT == 0 {
+            std::slice::from_ref(&self.first[pep_idx])
+        } else {
+            &self.overflow[(slot & !ACC_OVERFLOW_BIT) as usize]
+        }
+    }
+}
+
+/// Compact packed bit vector for optional `protein_n_term` flags.
+struct BitVec {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl BitVec {
+    fn new() -> Self {
+        Self {
+            words: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, val: bool) {
+        let i = self.len;
+        if i & 63 == 0 {
+            self.words.push(0);
+        }
+        if val {
+            self.words[i >> 6] |= 1u64 << (i & 63);
+        }
+        self.len = i + 1;
+    }
+
+    #[inline]
+    fn or_set(&mut self, i: usize, val: bool) {
+        if val {
+            self.words[i >> 6] |= 1u64 << (i & 63);
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> bool {
+        (self.words[i >> 6] >> (i & 63)) & 1 != 0
+    }
+}
+
+#[inline]
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline(always)]
+fn norm_il(b: u8) -> u8 {
+    if b == b'I' {
+        b'L'
+    } else {
+        b
+    }
+}
+
+#[inline]
+fn hash_bytes_exact(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64);
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    mix64(h)
+}
+
+#[inline]
+fn hash_bytes_il(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64);
+    for &b in bytes {
+        h ^= norm_il(b) as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    mix64(h)
+}
+
+#[inline]
+fn eq_il(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| norm_il(x) == norm_il(y))
+}
+
+/// Safe open-addressing hash table mapping hashes to `u32` indices with 1-byte fingerprint
+/// tags (`0` = empty) and load factor `<= 0.75`.
+struct IndexTable {
+    slots: Vec<u32>,
+    tags: Vec<u8>,
+    len: usize,
+}
+
+impl IndexTable {
+    #[inline]
+    fn tag_of(hash: u64) -> u8 {
+        let t = (hash >> 56) as u8;
+        if t == 0 {
+            1
+        } else {
+            t
+        }
+    }
+
+    fn with_capacity_for(expected: usize) -> Self {
+        let need = expected.saturating_mul(4).div_ceil(3).max(16);
+        let cap = need
+            .checked_next_power_of_two()
+            .expect("hash table capacity overflow");
+        Self {
+            slots: vec![0; cap],
+            tags: vec![0; cap],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn find_or_slot(
+        &self,
+        hash: u64,
+        mut eq: impl FnMut(u32) -> bool,
+    ) -> std::result::Result<u32, usize> {
+        let mask = self.slots.len() - 1;
+        let tag = Self::tag_of(hash);
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let t = self.tags[pos];
+            if t == 0 {
+                return Err(pos);
+            }
+            if t == tag {
+                let idx = self.slots[pos];
+                if eq(idx) {
+                    return Ok(idx);
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn contains(&self, hash: u64, eq: impl FnMut(u32) -> bool) -> bool {
+        self.find_or_slot(hash, eq).is_ok()
+    }
+
+    #[inline]
+    fn insert_at(&mut self, pos: usize, idx: u32, hash: u64) {
+        debug_assert_eq!(self.tags[pos], 0);
+        debug_assert!((self.len + 1).saturating_mul(4) <= self.slots.len().saturating_mul(3));
+        self.tags[pos] = Self::tag_of(hash);
+        self.slots[pos] = idx;
+        self.len += 1;
+    }
+
+    fn insert_growing(&mut self, pos: usize, idx: u32, hash: u64, rehash: impl Fn(u32) -> u64) {
+        if (self.len + 1).saturating_mul(4) <= self.slots.len().saturating_mul(3) {
+            self.tags[pos] = Self::tag_of(hash);
+            self.slots[pos] = idx;
+            self.len += 1;
+            return;
+        }
+        self.grow(rehash);
+        let mask = self.slots.len() - 1;
+        let mut p = (hash as usize) & mask;
+        while self.tags[p] != 0 {
+            p = (p + 1) & mask;
+        }
+        self.tags[p] = Self::tag_of(hash);
+        self.slots[p] = idx;
+        self.len += 1;
+    }
+
+    fn grow(&mut self, rehash: impl Fn(u32) -> u64) {
+        let new_cap = self
+            .slots
+            .len()
+            .checked_mul(2)
+            .expect("hash table capacity overflow");
+        let mut new_slots = vec![0u32; new_cap];
+        let mut new_tags = vec![0u8; new_cap];
+        let mask = new_cap - 1;
+        for (&old_tag, &idx) in self.tags.iter().zip(&self.slots) {
+            if old_tag != 0 {
+                let h = rehash(idx);
+                let mut p = (h as usize) & mask;
+                while new_tags[p] != 0 {
+                    p = (p + 1) & mask;
+                }
+                new_tags[p] = Self::tag_of(h);
+                new_slots[p] = idx;
+            }
+        }
+        self.slots = new_slots;
+        self.tags = new_tags;
+    }
+}
+
+/// Write the decoy of `pep` for `strategy` and effective PRNG seed `prng_seed` into `out`.
+/// Preserves the exact Fisher-Yates interior shuffle over `0..pep.len() - 1` (fixing C-term).
+fn write_decoy_bytes(
+    pep: &[u8],
+    strategy: DecoyStrategy,
+    prng_seed: u64,
+    out: &mut Vec<u8>,
+) -> bool {
+    let n = pep.len();
     if n < 3 {
-        return None;
+        return false;
     }
     match strategy {
         DecoyStrategy::Reverse => {
-            let mut interior: Vec<u8> = b[..n - 1].to_vec();
-            interior.reverse();
-            interior.push(b[n - 1]);
-            Some(String::from_utf8(interior).unwrap())
+            out.clear();
+            out.reserve(n);
+            out.extend(pep[..n - 1].iter().rev().copied());
+            out.push(pep[n - 1]);
+            true
         }
         DecoyStrategy::Scramble => {
-            // Deterministic Fisher-Yates with a splitmix64 PRNG seeded from `seed ^ fnv1a(pep)`.
-            // `collision_safe_decoy` mixes `fnv1a(pep)` into `seed` as well, and the two
-            // cancel: through it the shuffle depends on `rng_seed` and the attempt alone, one
-            // fixed permutation per peptide length and attempt (as valid a decoy as reversal).
-            let mut interior: Vec<u8> = b[..n - 1].to_vec();
-            let mut state = seed ^ fnv1a(pep);
-            for i in (1..interior.len()).rev() {
+            out.clear();
+            out.extend_from_slice(pep);
+            let mut state = prng_seed;
+            for i in (1..n - 1).rev() {
                 state = splitmix64(&mut state);
                 let j = (state % (i as u64 + 1)) as usize;
-                interior.swap(i, j);
+                out.swap(i, j);
             }
-            interior.push(b[n - 1]);
-            Some(String::from_utf8(interior).unwrap())
+            true
         }
-        DecoyStrategy::DiannShift => None, // refused by `Config::validate`; realized nowhere
-        DecoyStrategy::None => None,
+        DecoyStrategy::DiannShift | DecoyStrategy::None => false,
     }
+}
+
+/// Decoy for `attempt` inside `collision_safe_decoy` / `run_hashed`.
+/// Preserves the XOR cancellation between `collision_safe_decoy`
+/// (`seed ^ attempt * 0xD1B5_4A32_D192_ED03 ^ fnv1a(pep)`) and `make_decoy` (`^ fnv1a(pep)`),
+/// yielding exact effective state `rng_seed ^ (attempt as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)`.
+#[inline]
+fn decoy_for_attempt(
+    pep: &[u8],
+    strategy: DecoyStrategy,
+    rng_seed: u64,
+    attempt: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    let transform = if attempt == 0 {
+        strategy
+    } else {
+        DecoyStrategy::Scramble
+    };
+    let prng_seed = rng_seed ^ (attempt as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    write_decoy_bytes(pep, transform, prng_seed, out)
+}
+
+/// Make a decoy sequence from a target (docs/05_digest_peptidoforms.md). Reverse
+/// keeps the C-terminal residue fixed; scramble seeded-shuffles the interior.
+#[cfg(test)]
+fn make_decoy(pep: &str, strategy: DecoyStrategy, seed: u64) -> Option<String> {
+    let mut buf = Vec::with_capacity(pep.len());
+    let prng_seed = seed ^ fnv1a(pep);
+    write_decoy_bytes(pep.as_bytes(), strategy, prng_seed, &mut buf)
+        .then(|| String::from_utf8(buf).unwrap())
 }
 
 /// A sequence as the instrument sees it. I and L are isobaric (same residue mass, so
 /// the same precursor and fragment m/z), so two sequences that differ only by I/L are
 /// one peptide: the reversal of IEVNVELR, LEVNVEIR, is that target to the instrument.
+#[cfg(test)]
 fn il_key(sequence: &str) -> String {
     sequence.replace('I', "L")
 }
@@ -434,6 +967,7 @@ fn il_key(sequence: &str) -> String {
 /// scrambles seeded per attempt (the same permutation for every peptide of one length,
 /// see `make_decoy`) while preserving the C terminus. Returns the sequence and number of
 /// collision retries.
+#[cfg(test)]
 fn collision_safe_decoy(
     pep: &str,
     strategy: DecoyStrategy,
@@ -441,6 +975,7 @@ fn collision_safe_decoy(
     targets: &HashSet<String>,
     used_decoys: &HashSet<String>,
 ) -> Option<(String, usize)> {
+    let pep_il = il_key(pep);
     for attempt in 0..MAX_DECOY_ATTEMPTS {
         let attempt_seed = seed ^ (attempt as u64).wrapping_mul(0xD1B5_4A32_D192_ED03) ^ fnv1a(pep);
         let transform = if attempt == 0 {
@@ -450,7 +985,7 @@ fn collision_safe_decoy(
         };
         let decoy = make_decoy(pep, transform, attempt_seed)?;
         let key = il_key(&decoy);
-        if key != il_key(pep) && !targets.contains(&key) && !used_decoys.contains(&key) {
+        if key != pep_il && !targets.contains(&key) && !used_decoys.contains(&key) {
             return Some((decoy, attempt));
         }
     }
@@ -465,6 +1000,7 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+#[cfg(test)]
 fn fnv1a(s: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for b in s.bytes() {
@@ -472,6 +1008,128 @@ fn fnv1a(s: &str) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01B3);
     }
     h
+}
+
+fn peptides_arrow_schema(protein_n_term: bool) -> Arc<Schema> {
+    let mut fields = vec![
+        Field::new("id", DataType::UInt32, false),
+        Field::new("peptide", DataType::Utf8, false),
+        Field::new("protein", DataType::Utf8, false),
+        Field::new("start", DataType::Int32, false),
+        Field::new("end", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, false),
+        Field::new("target_id", DataType::Int32, false),
+        Field::new("decoy_strategy", DataType::Utf8, false),
+    ];
+    if protein_n_term {
+        fields.push(Field::new("protein_n_term", DataType::Boolean, false));
+    }
+    Arc::new(Schema::new(fields))
+}
+
+struct PeptideRow<'a> {
+    id: u32,
+    peptide: &'a str,
+    protein: &'a str,
+    start: i32,
+    end: i32,
+    label: &'a str,
+    target_id: i32,
+    decoy_strategy: &'a str,
+    protein_n_term: bool,
+}
+
+struct PeptideBatchBuilders {
+    id: UInt32Builder,
+    peptide: StringBuilder,
+    protein: StringBuilder,
+    start: Int32Builder,
+    end: Int32Builder,
+    label: StringBuilder,
+    target_id: Int32Builder,
+    decoy_strategy: StringBuilder,
+    protein_n_term: Option<BooleanBuilder>,
+    len: usize,
+}
+
+impl PeptideBatchBuilders {
+    fn new(with_protein_n_term: bool) -> Self {
+        let cap = WRITE_TABLE_CHUNK_ROWS;
+        Self {
+            id: UInt32Builder::with_capacity(cap),
+            peptide: StringBuilder::with_capacity(cap, cap * 16),
+            protein: StringBuilder::with_capacity(cap, cap * 16),
+            start: Int32Builder::with_capacity(cap),
+            end: Int32Builder::with_capacity(cap),
+            label: StringBuilder::with_capacity(cap, cap * 6),
+            target_id: Int32Builder::with_capacity(cap),
+            decoy_strategy: StringBuilder::with_capacity(cap, cap * 8),
+            protein_n_term: with_protein_n_term.then(|| BooleanBuilder::with_capacity(cap)),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_row(&mut self, row: PeptideRow<'_>) {
+        self.id.append_value(row.id);
+        self.peptide.append_value(row.peptide);
+        self.protein.append_value(row.protein);
+        self.start.append_value(row.start);
+        self.end.append_value(row.end);
+        self.label.append_value(row.label);
+        self.target_id.append_value(row.target_id);
+        self.decoy_strategy.append_value(row.decoy_strategy);
+        if let Some(b) = &mut self.protein_n_term {
+            b.append_value(row.protein_n_term);
+        }
+        self.len += 1;
+    }
+
+    fn flush(
+        &mut self,
+        writer: &mut Option<BatchWriter>,
+        out: &str,
+        schema: &Arc<Schema>,
+    ) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let mut arrays: Vec<ArrayRef> = vec![
+            Arc::new(self.id.finish()),
+            Arc::new(self.peptide.finish()),
+            Arc::new(self.protein.finish()),
+            Arc::new(self.start.finish()),
+            Arc::new(self.end.finish()),
+            Arc::new(self.label.finish()),
+            Arc::new(self.target_id.finish()),
+            Arc::new(self.decoy_strategy.finish()),
+        ];
+        if let Some(b) = &mut self.protein_n_term {
+            arrays.push(Arc::new(b.finish()));
+        }
+        let batch = RecordBatch::try_new(schema.clone(), arrays)?;
+        if writer.is_none() {
+            *writer = Some(BatchWriter::with_options(
+                out,
+                schema.clone(),
+                WriteOptions::new().content_hash(),
+            )?);
+        }
+        writer.as_mut().expect("opened above").write(&batch)?;
+        self.len = 0;
+        Ok(())
+    }
+}
+
+fn format_protein(buf: &mut String, accs: &[u32], acc_names: &[String]) {
+    buf.clear();
+    buf.push_str("DECOY_");
+    for (k, &a) in accs.iter().enumerate() {
+        if k > 0 {
+            buf.push(';');
+        }
+        buf.push_str(&acc_names[a as usize]);
+    }
 }
 
 pub struct DigestParams<'a> {
@@ -494,6 +1152,158 @@ fn starts_protein(seq: &[u8], start: usize, cfg: &DigestConfig) -> bool {
     start == 0 || (start == 1 && cfg.n_term_met_excision && seq.first() == Some(&b'M'))
 }
 
+static ANNOTATIONS_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sibling staged output file removed on drop unless explicitly committed.
+struct PendingFile(Option<std::path::PathBuf>);
+
+impl PendingFile {
+    fn stage_beside(target: &std::path::Path) -> Result<Self> {
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating output directory {}", parent.display()))?;
+            }
+        }
+        let n = ANNOTATIONS_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = std::path::PathBuf::from(format!(
+            "{}.tmp-{}-{n}",
+            target.display(),
+            std::process::id()
+        ));
+        Ok(Self(Some(tmp)))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.0.as_deref().expect("pending file not yet committed")
+    }
+
+    fn commit(mut self, target: &std::path::Path) -> Result<()> {
+        let tmp = self.0.take().expect("pending file not yet committed");
+        std::fs::rename(&tmp, target)
+            .with_context(|| format!("publishing {} -> {}", tmp.display(), target.display()))?;
+        Ok(())
+    }
+}
+
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.0.take() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+struct DigestAccum {
+    acc_names: Vec<String>,
+    acc_index: IndexTable,
+    arena: PeptideArena,
+    acc_lists: AccLists,
+    pep_pos: Vec<(i32, i32)>,
+    pep_starts: BitVec,
+    pep_index: IndexTable,
+}
+
+impl DigestAccum {
+    fn new() -> Self {
+        Self {
+            acc_names: Vec::new(),
+            acc_index: IndexTable::with_capacity_for(1024),
+            arena: PeptideArena::new(),
+            acc_lists: AccLists::new(),
+            pep_pos: Vec::new(),
+            // Peptides that start a protein in at least one of the proteins they occur in.
+            // The position kept in `pep_pos` is the first occurrence's only, so the flag is
+            // an OR over every occurrence rather than a property of that one.
+            pep_starts: BitVec::new(),
+            pep_index: IndexTable::with_capacity_for(1024),
+        }
+    }
+
+    fn flush_block(
+        &mut self,
+        block: &mut Vec<(String, Vec<u8>)>,
+        spare: &mut Vec<(String, Vec<u8>)>,
+        block_bytes: &mut usize,
+        cfg: &DigestConfig,
+        rule: &CleavageRule,
+        protein_n_term: bool,
+    ) -> Result<()> {
+        if block.is_empty() {
+            return Ok(());
+        }
+        let digested: Vec<Vec<(usize, usize)>> = block
+            .par_iter()
+            .map(|(_, seq)| digest_spans(seq, cfg, rule))
+            .collect();
+        for ((mut acc, seq), spans) in block.drain(..).zip(digested) {
+            let ah = hash_bytes_exact(acc.as_bytes());
+            let (acc_id, is_new_acc) = match self
+                .acc_index
+                .find_or_slot(ah, |idx| self.acc_names[idx as usize] == acc)
+            {
+                Ok(id) => (id, false),
+                Err(pos) => {
+                    let next_acc = self.acc_names.len();
+                    ensure_ids_fit(
+                        "digest",
+                        "proteins",
+                        next_acc + 1,
+                        (ACC_OVERFLOW_BIT - 1) as usize,
+                    )?;
+                    let id = next_acc as u32;
+                    self.acc_names.push(std::mem::take(&mut acc));
+                    let acc_names = &self.acc_names;
+                    self.acc_index.insert_growing(pos, id, ah, |i| {
+                        hash_bytes_exact(acc_names[i as usize].as_bytes())
+                    });
+                    (id, true)
+                }
+            };
+            let bytes = seq.as_slice();
+            for (start, end) in spans {
+                let pep = &bytes[start..end];
+                let starts = protein_n_term && starts_protein(bytes, start, cfg);
+                let h = hash_bytes_exact(pep);
+                let arena = &self.arena;
+                match self
+                    .pep_index
+                    .find_or_slot(h, |idx| arena.get(idx as usize) == pep)
+                {
+                    Ok(i) => {
+                        let i = i as usize;
+                        self.acc_lists.add_existing(i, acc_id, is_new_acc);
+                        if protein_n_term {
+                            self.pep_starts.or_set(i, starts);
+                        }
+                    }
+                    Err(pos) => {
+                        ensure_ids_fit(
+                            "digest",
+                            "peptides",
+                            self.arena.len() + 1,
+                            u32::MAX as usize,
+                        )?;
+                        let idx = self.arena.push(pep);
+                        let arena = &self.arena;
+                        self.pep_index.insert_growing(pos, idx, h, |i| {
+                            hash_bytes_exact(arena.get(i as usize))
+                        });
+                        self.acc_lists.push_new(acc_id);
+                        self.pep_pos.push((start as i32, end as i32));
+                        if protein_n_term {
+                            self.pep_starts.push(starts);
+                        }
+                    }
+                }
+            }
+            spare.push((acc, seq));
+        }
+        *block_bytes = 0;
+        Ok(())
+    }
+}
+
 pub fn run(p: DigestParams) -> Result<u64> {
     run_hashed(p).map(|w| w.rows)
 }
@@ -501,10 +1311,17 @@ pub fn run(p: DigestParams) -> Result<u64> {
 /// [`run`], returning the output's row count and the content hash its report records, so
 /// an orchestrator can record the artifact without reading and hashing it again.
 pub fn run_hashed(p: DigestParams) -> Result<Written> {
+    run_hashed_with_block_limits(p, DIGEST_BLOCK_PROTEINS, DIGEST_BLOCK_BYTES)
+}
+
+fn run_hashed_with_block_limits(
+    p: DigestParams,
+    max_block_proteins: usize,
+    max_block_bytes: usize,
+) -> Result<Written> {
     let t0 = Instant::now();
-    let proteins = read_fasta(p.fasta)?;
-    info!(proteins = proteins.len(), "digest: read fasta");
     let rule = p.cfg.rule().map_err(anyhow::Error::msg)?;
+    let is_non_specific = rule.is_non_specific();
     if p.cfg.semi_specific {
         info!(
             missed_cleavages = p.cfg.missed_cleavages,
@@ -514,87 +1331,103 @@ pub fn run_hashed(p: DigestParams) -> Result<Written> {
              space is about seventeen times that of the specific digest on a human proteome"
         );
     }
-    if rule.is_non_specific() {
-        let bound = non_specific_upper_bound(&proteins, p.cfg);
-        info!(
-            enumerated_upper_bound = bound,
-            min_len = p.cfg.min_len,
-            max_len = p.cfg.max_len,
-            "digest: non-specific cleavage (every peptide bond; digest.missed_cleavages and              N-terminal Met excision do not apply)"
-        );
-        if bound > NON_SPECIFIC_WARN_PEPTIDES {
-            warn!(
-                enumerated_upper_bound = bound,
-                "digest: a non-specific digest of this FASTA and length range enumerates more                  than {NON_SPECIFIC_WARN_PEPTIDES} peptides before de-duplication; memory and                  the predictors scale with it. Narrow digest.min_len..max_len or the FASTA if                  that is more than intended"
-            );
-        }
-    }
 
-    // Dedup target peptides by sequence, aggregating protein accessions. One map from the
-    // peptide to its first-seen index; the accessions (interned, by first-seen index), the
-    // first occurrence's position and the protein-start flag sit in vectors beside it, so a
-    // peptide's text is held once rather than as the key of three maps and in `order`.
-    let mut acc_ids: HashMap<&str, u32> = HashMap::new();
-    let mut acc_names: Vec<&str> = Vec::new();
-    let mut pep_index: HashMap<String, u32> = HashMap::new();
-    let mut pep_accs: Vec<Vec<u32>> = Vec::new();
-    let mut pep_pos: Vec<(i32, i32)> = Vec::new();
-    // Peptides that start a protein in at least one of the proteins they occur in. The
-    // position kept in `pep_pos` is the first occurrence's only, so the flag is an OR over
-    // every occurrence rather than a property of that one.
-    let mut pep_starts: Vec<bool> = Vec::new();
-    // Enumerated in parallel a block of proteins at a time and merged in FASTA order, so
-    // the first-seen order is the serial loop's and only one block's peptides are held.
-    for block in proteins.chunks(DIGEST_BLOCK_PROTEINS) {
-        let digested: Vec<Vec<(usize, usize, String)>> = block
-            .par_iter()
-            .map(|(_, seq)| digest_with(seq.as_bytes(), p.cfg, &rule))
-            .collect();
-        for ((acc, seq), peptides) in block.iter().zip(digested) {
-            let bytes = seq.as_bytes();
-            let next_acc = acc_names.len() as u32;
-            let acc_id = *acc_ids.entry(acc.as_str()).or_insert_with(|| {
-                acc_names.push(acc.as_str());
-                next_acc
-            });
-            for (start, end, pep) in peptides {
-                let starts = p.protein_n_term && starts_protein(bytes, start, p.cfg);
-                // Look up with the borrowed key so the common already-seen case moves
-                // nothing; the first encounter moves `pep` into the map.
-                if let Some(&i) = pep_index.get(&pep) {
-                    let i = i as usize;
-                    if !pep_accs[i].contains(&acc_id) {
-                        pep_accs[i].push(acc_id);
-                    }
-                    pep_starts[i] |= starts;
-                } else {
-                    pep_index.insert(pep, pep_accs.len() as u32);
-                    pep_accs.push(vec![acc_id]);
-                    pep_pos.push((start as i32, end as i32));
-                    pep_starts.push(starts);
-                }
+    // Stream FASTA once: digest bounded protein blocks in parallel, merge in FASTA order
+    // into a flat byte arena with inline-1 accession lists and an owned `acc_index`, and
+    // collect header annotations in the same pass.
+    let mut accum = DigestAccum::new();
+    let mut annotations_map: BTreeMap<String, crate::protein_annotations::Annotation> =
+        BTreeMap::new();
+    let mut block: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut spare: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut block_bytes = 0usize;
+    let mut n_proteins = 0usize;
+    let mut ns_bound = 0u64;
+    let mut warned_ns = false;
+    for_each_fasta_record(p.fasta, |acc, header, seq| {
+        n_proteins += 1;
+        if let Some((key, ann)) = crate::protein_annotations::from_fasta_header(header) {
+            annotations_map.entry(key).or_insert(ann);
+        }
+        if is_non_specific {
+            ns_bound = ns_bound.saturating_add(non_specific_windows_for_len(seq.len(), p.cfg));
+            if !warned_ns && ns_bound > NON_SPECIFIC_WARN_PEPTIDES {
+                warn!(
+                    enumerated_upper_bound = ns_bound,
+                    "digest: a non-specific digest of this FASTA and length range enumerates more \
+                     than {NON_SPECIFIC_WARN_PEPTIDES} peptides before de-duplication; memory and \
+                     the predictors scale with it. Narrow digest.min_len..max_len or the FASTA if \
+                     that is more than intended"
+                );
+                warned_ns = true;
             }
         }
-    }
-    // The peptides in first-seen order: each index was assigned once, so this placement does
-    // not depend on the map's iteration order.
-    let mut order: Vec<String> = vec![String::new(); pep_index.len()];
-    for (pep, i) in pep_index {
-        order[i as usize] = pep;
+        let (mut a_buf, mut s_buf) = spare.pop().unwrap_or_default();
+        a_buf.clear();
+        a_buf.push_str(acc);
+        s_buf.clear();
+        s_buf.extend_from_slice(seq);
+        block_bytes += s_buf.len();
+        block.push((a_buf, s_buf));
+        if block.len() >= max_block_proteins || block_bytes >= max_block_bytes {
+            accum.flush_block(
+                &mut block,
+                &mut spare,
+                &mut block_bytes,
+                p.cfg,
+                &rule,
+                p.protein_n_term,
+            )?;
+        }
+        Ok(())
+    })?;
+    accum.flush_block(
+        &mut block,
+        &mut spare,
+        &mut block_bytes,
+        p.cfg,
+        &rule,
+        p.protein_n_term,
+    )?;
+    info!(proteins = n_proteins, "digest: read fasta");
+    if is_non_specific {
+        info!(
+            enumerated_upper_bound = ns_bound,
+            min_len = p.cfg.min_len,
+            max_len = p.cfg.max_len,
+            "digest: non-specific cleavage (every peptide bond; digest.missed_cleavages and \
+             N-terminal Met excision do not apply)"
+        );
     }
 
-    // One entry per output row: the row's `id` is its index. `src` is the row's index into
-    // `pep_accs`; the `protein`, `label` and `decoy_strategy` texts are built as each chunk
-    // is written rather than held for the whole table.
-    let (mut pep_c, mut src_c, mut start_c, mut end_c) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut target_c: Vec<i32> = Vec::new();
-    let mut nterm_c: Vec<bool> = Vec::new();
+    // Free Phase 1 hash tables and block buffers, and stage/drop annotations before Phase 2
+    // allocates decoy collision sets.
+    let DigestAccum {
+        acc_names,
+        acc_index,
+        arena,
+        acc_lists,
+        pep_pos,
+        pep_starts,
+        pep_index,
+    } = accum;
+    drop(pep_index);
+    drop(acc_index);
+    drop(block);
+    drop(spare);
 
-    let target_sequences: HashSet<String> = order.iter().map(|s| il_key(s)).collect();
-    let mut used_decoys: HashSet<String> = HashSet::new();
-    let mut decoy_collision_retries = 0usize;
-    let mut dropped_pairs = 0usize;
+    let annotations = crate::protein_annotations::beside(p.out);
+    let mut pending_ann: Option<PendingFile> = None;
+    let mut n_annotated = 0u64;
+    if !annotations_map.is_empty() {
+        let pending = PendingFile::stage_beside(&annotations)?;
+        n_annotated =
+            crate::protein_annotations::write(&annotations_map, &pending.path().to_string_lossy())?;
+        pending_ann = Some(pending);
+    }
+    drop(annotations_map);
+
+    let n_unique = arena.len();
     // Two rows per peptide when decoys are materialised here; every id must fit an i32.
     let with_decoys = matches!(
         p.cfg.decoy.strategy,
@@ -603,66 +1436,205 @@ pub fn run_hashed(p: DigestParams) -> Result<Written> {
     ensure_ids_fit(
         "digest",
         "peptide rows",
-        order.len().saturating_mul(1 + usize::from(with_decoys)),
+        n_unique.saturating_mul(1 + usize::from(with_decoys)),
         i32::MAX as usize,
     )?;
-    for (src, pep) in order.into_iter().enumerate() {
-        // Resolve the decoy before writing the target. When a low-complexity
-        // sequence has no collision-free permutation, dropping both rows keeps
-        // the emitted target/decoy population paired instead of biasing FDR.
-        let decoy = if matches!(
-            p.cfg.decoy.strategy,
-            DecoyStrategy::Reverse | DecoyStrategy::Scramble
-        ) {
-            match collision_safe_decoy(
-                &pep,
-                p.cfg.decoy.strategy,
-                p.rng_seed,
-                &target_sequences,
-                &used_decoys,
-            ) {
-                Some((decoy, retries)) => {
-                    decoy_collision_retries += retries;
-                    used_decoys.insert(il_key(&decoy));
-                    Some(decoy)
-                }
-                None => {
+
+    let strategy = format!("{:?}", p.cfg.decoy.strategy).to_lowercase();
+    let arrow_schema = peptides_arrow_schema(p.protein_n_term);
+    let mut builders = PeptideBatchBuilders::new(p.protein_n_term);
+    let mut writer: Option<BatchWriter> = None;
+    let mut prot_buf = String::with_capacity(64);
+    let mut decoy_collision_retries = 0usize;
+    let mut dropped_pairs = 0usize;
+    let mut n_targets = 0usize;
+    let mut n_decoys = 0usize;
+    let mut n_protein_n_term_targets = 0usize;
+    let mut next_row_id = 0u32;
+
+    if !with_decoys {
+        for (src, &(st, en)) in pep_pos.iter().enumerate().take(n_unique) {
+            let pep_bytes = arena.get(src);
+            let pep_str = std::str::from_utf8(pep_bytes).expect("standard residues are ASCII");
+            let starts = p.protein_n_term && pep_starts.get(src);
+            format_protein(&mut prot_buf, acc_lists.accs(src), &acc_names);
+            builders.push_row(PeptideRow {
+                id: next_row_id,
+                peptide: pep_str,
+                protein: &prot_buf[6..],
+                start: st,
+                end: en,
+                label: "target",
+                target_id: -1,
+                decoy_strategy: &strategy,
+                protein_n_term: starts,
+            });
+            next_row_id += 1;
+            n_targets += 1;
+            n_protein_n_term_targets += usize::from(starts);
+            if builders.len == WRITE_TABLE_CHUNK_ROWS {
+                builders.flush(&mut writer, p.out, &arrow_schema)?;
+            }
+        }
+    } else if n_unique > 0 {
+        let mut target_il_table = IndexTable::with_capacity_for(n_unique);
+        for src in 0..n_unique {
+            let pep = arena.get(src);
+            let h = hash_bytes_il(pep);
+            if let Err(slot) =
+                target_il_table.find_or_slot(h, |idx| eq_il(arena.get(idx as usize), pep))
+            {
+                target_il_table.insert_at(slot, src as u32, h);
+            }
+        }
+        let mut used_decoys = IndexTable::with_capacity_for(n_unique);
+        let mut decoy_attempt: Vec<u8> = vec![u8::MAX; n_unique];
+        let mut cand_buf = Vec::with_capacity(64);
+        let mut probe_buf = Vec::with_capacity(64);
+
+        for block_start in (0..n_unique).step_by(DECOY_BLOCK_TARGETS) {
+            let block_end = (block_start + DECOY_BLOCK_TARGETS).min(n_unique);
+            let pre_results: Vec<Option<(u8, u64)>> = (block_start..block_end)
+                .into_par_iter()
+                .map_init(
+                    || Vec::with_capacity(64),
+                    |cand, src| {
+                        let pep = arena.get(src);
+                        for attempt in 0..MAX_DECOY_ATTEMPTS {
+                            if !decoy_for_attempt(
+                                pep,
+                                p.cfg.decoy.strategy,
+                                p.rng_seed,
+                                attempt,
+                                cand,
+                            ) {
+                                return None;
+                            }
+                            if eq_il(cand, pep) {
+                                continue;
+                            }
+                            let h = hash_bytes_il(cand);
+                            if !target_il_table
+                                .contains(h, |idx| eq_il(arena.get(idx as usize), cand))
+                            {
+                                return Some((attempt as u8, h));
+                            }
+                        }
+                        None
+                    },
+                )
+                .collect();
+
+            for (offset, pre) in pre_results.into_iter().enumerate() {
+                let src = block_start + offset;
+                let Some((first_att, first_hash)) = pre else {
                     dropped_pairs += 1;
                     continue;
+                };
+                let pep = arena.get(src);
+                let mut winner: Option<(usize, u64, usize)> = None;
+                for attempt in (first_att as usize)..MAX_DECOY_ATTEMPTS {
+                    if !decoy_for_attempt(
+                        pep,
+                        p.cfg.decoy.strategy,
+                        p.rng_seed,
+                        attempt,
+                        &mut cand_buf,
+                    ) {
+                        break;
+                    }
+                    if attempt > first_att as usize && eq_il(&cand_buf, pep) {
+                        continue;
+                    }
+                    let h = if attempt == first_att as usize {
+                        first_hash
+                    } else {
+                        hash_bytes_il(&cand_buf)
+                    };
+                    if attempt > first_att as usize
+                        && target_il_table
+                            .contains(h, |idx| eq_il(arena.get(idx as usize), &cand_buf))
+                    {
+                        continue;
+                    }
+                    let found = used_decoys.find_or_slot(h, |ex| {
+                        let ex_att = decoy_attempt[ex as usize] as usize;
+                        decoy_for_attempt(
+                            arena.get(ex as usize),
+                            p.cfg.decoy.strategy,
+                            p.rng_seed,
+                            ex_att,
+                            &mut probe_buf,
+                        );
+                        eq_il(&probe_buf, &cand_buf)
+                    });
+                    if let Err(slot) = found {
+                        winner = Some((attempt, h, slot));
+                        break;
+                    }
+                }
+                let Some((win_att, win_hash, win_slot)) = winner else {
+                    dropped_pairs += 1;
+                    continue;
+                };
+                decoy_attempt[src] = win_att as u8;
+                used_decoys.insert_at(win_slot, src as u32, win_hash);
+                decoy_collision_retries += win_att;
+
+                let (st, en) = pep_pos[src];
+                let starts = p.protein_n_term && pep_starts.get(src);
+                format_protein(&mut prot_buf, acc_lists.accs(src), &acc_names);
+                let pep_str = std::str::from_utf8(pep).expect("standard residues are ASCII");
+                let dec_str = std::str::from_utf8(&cand_buf).expect("decoy bytes are ASCII");
+                let tid = next_row_id;
+                builders.push_row(PeptideRow {
+                    id: tid,
+                    peptide: pep_str,
+                    protein: &prot_buf[6..],
+                    start: st,
+                    end: en,
+                    label: "target",
+                    target_id: -1,
+                    decoy_strategy: &strategy,
+                    protein_n_term: starts,
+                });
+                next_row_id += 1;
+                n_targets += 1;
+                n_protein_n_term_targets += usize::from(starts);
+                if builders.len == WRITE_TABLE_CHUNK_ROWS {
+                    builders.flush(&mut writer, p.out, &arrow_schema)?;
+                }
+                builders.push_row(PeptideRow {
+                    id: next_row_id,
+                    peptide: dec_str,
+                    protein: &prot_buf,
+                    start: st,
+                    end: en,
+                    label: "decoy",
+                    target_id: tid as i32,
+                    decoy_strategy: &strategy,
+                    // A decoy takes its target's eligibility, never its own sequence's: the
+                    // pair then expands into the same terminal forms and stays exchangeable.
+                    protein_n_term: starts,
+                });
+                next_row_id += 1;
+                n_decoys += 1;
+                if builders.len == WRITE_TABLE_CHUNK_ROWS {
+                    builders.flush(&mut writer, p.out, &arrow_schema)?;
                 }
             }
-        } else {
-            None
-        };
-
-        let tid = pep_c.len() as u32;
-        let (st, en) = pep_pos[src];
-        let starts = pep_starts[src];
-        pep_c.push(pep);
-        src_c.push(src as u32);
-        start_c.push(st);
-        end_c.push(en);
-        target_c.push(-1i32);
-        nterm_c.push(starts);
-
-        // Materialize sequence-rewrite decoys here (docs/05_digest_peptidoforms.md).
-        if let Some(dec) = decoy {
-            pep_c.push(dec);
-            src_c.push(src as u32);
-            start_c.push(st);
-            end_c.push(en);
-            target_c.push(tid as i32);
-            // A decoy takes its target's eligibility, never its own sequence's: the pair
-            // then expands into the same terminal forms and stays exchangeable.
-            nterm_c.push(starts);
         }
+        drop(target_il_table);
+        drop(used_decoys);
+        drop(decoy_attempt);
     }
-    drop(target_sequences);
-    drop(used_decoys);
 
-    let n_rows = pep_c.len();
-    let n_targets = target_c.iter().filter(|&&t| t < 0).count();
-    let n_decoys = n_rows - n_targets;
+    drop(arena);
+    drop(acc_lists);
+    drop(pep_pos);
+    drop(pep_starts);
+    drop(acc_names);
+
     if dropped_pairs > 0 {
         warn!(
             dropped_pairs,
@@ -678,66 +1650,22 @@ pub fn run_hashed(p: DigestParams) -> Result<Written> {
              target/decoy pairs dropped without a collision-free decoy); --fasta must be a \
              protein FASTA with a '>' header line before each sequence",
             p.fasta,
-            proteins.len(),
+            n_proteins,
             p.cfg.min_len,
             p.cfg.max_len
         );
     }
-    let n_protein_n_term_targets = nterm_c
-        .iter()
-        .zip(&target_c)
-        .filter(|(f, t)| **f && **t < 0)
-        .count();
-    let strategy = format!("{:?}", p.cfg.decoy.strategy).to_lowercase();
     let schema = artifact::peptides(p.protein_n_term);
-    // The chunks `write_table` would cut the whole columns into, built one at a time and
-    // hashed as they are written: the same file and the hash `blake3_file` would compute.
-    let file = write_table_chunked_hashed(p.out, n_rows, |rows| {
-        let is_target = |i: usize| target_c[i] < 0;
-        let protein = |i: usize| {
-            let mut joined = String::new();
-            if !is_target(i) {
-                joined.push_str("DECOY_");
-            }
-            for (k, &a) in pep_accs[src_c[i] as usize].iter().enumerate() {
-                if k > 0 {
-                    joined.push(';');
-                }
-                joined.push_str(acc_names[a as usize]);
-            }
-            joined
-        };
-        let label = |i: usize| if is_target(i) { "target" } else { "decoy" }.to_string();
-        let mut columns = vec![
-            Col::U32("id".into(), rows.clone().map(|i| i as u32).collect()),
-            Col::Str(
-                "peptide".into(),
-                pep_c[rows.clone()].iter_mut().map(std::mem::take).collect(),
-            ),
-            Col::Str("protein".into(), rows.clone().map(protein).collect()),
-            Col::I32("start".into(), start_c[rows.clone()].to_vec()),
-            Col::I32("end".into(), end_c[rows.clone()].to_vec()),
-            Col::Str("label".into(), rows.clone().map(label).collect()),
-            Col::I32("target_id".into(), target_c[rows.clone()].to_vec()),
-            Col::Str(
-                "decoy_strategy".into(),
-                rows.clone().map(|_| strategy.clone()).collect(),
-            ),
-        ];
-        if p.protein_n_term {
-            columns.push(Col::Bool(
-                "protein_n_term".into(),
-                nterm_c[rows.clone()].to_vec(),
-            ));
-        }
-        Ok(columns)
-    })?;
+    builders.flush(&mut writer, p.out, &arrow_schema)?;
+    let file = writer
+        .expect("n_targets > 0 guarantees at least one flushed batch")
+        .close_hashed()?;
     let rows = file.rows;
-    // The proteins' accessions, entry names and genes, beside the peptides, for the report's
-    // join (`protein_annotations`). The `protein` key above is unchanged.
-    let annotations = crate::protein_annotations::beside(p.out);
-    let n_annotated =
-        crate::protein_annotations::write_from_fasta(p.fasta, &annotations.display().to_string())?;
+    // Publish the annotations staged at the end of Phase 1 now that `n_targets > 0` and
+    // `peptides.parquet` is closed. Any failure earlier drops `pending_ann` and cleans up.
+    if let Some(pending) = pending_ann {
+        pending.commit(&annotations)?;
+    }
     info!(proteins = n_annotated, path = %annotations.display(), "digest: protein annotations");
 
     let elapsed = t0.elapsed().as_millis();
@@ -1585,6 +2513,427 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("gives no peptide (0 proteins"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decoy_for_attempt_matches_legacy_make_decoy_cancellation() {
+        let mut buf = Vec::new();
+        for pep in ["AK", "PEPTIDEK", "IEVNVELR", "MSEQPEPTIDER"] {
+            for strategy in [DecoyStrategy::Reverse, DecoyStrategy::Scramble] {
+                for seed in [0u64, 7, 42, 0xDEAD_BEEF] {
+                    for attempt in 0..16usize {
+                        let attempt_seed = seed
+                            ^ (attempt as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)
+                            ^ fnv1a(pep);
+                        let transform = if attempt == 0 {
+                            strategy
+                        } else {
+                            DecoyStrategy::Scramble
+                        };
+                        let expected = make_decoy(pep, transform, attempt_seed);
+                        let ok =
+                            decoy_for_attempt(pep.as_bytes(), strategy, seed, attempt, &mut buf);
+                        let got = ok.then(|| String::from_utf8(buf.clone()).unwrap());
+                        assert_eq!(
+                            got, expected,
+                            "{pep} {strategy:?} seed={seed} att={attempt}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_digest_matches_multi_chunk_collisions_and_is_deterministic() {
+        let dir = std::env::temp_dir().join(format!("mumdia_digest_stream_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("coll.fasta").to_string_lossy().into_owned();
+        let out = dir.join("peptides.parquet").to_string_lossy().into_owned();
+        // Shared across 3 proteins (exercises AccLists inline -> overflow), I/L collisions
+        // (IEVNVELR palindrome, PEPTLDEK vs EDITPEPK), decoy-decoy collision (PEPTIDEK vs
+        // PEPTLDEK), impossible AAAAAK drop, and protein_n_term across met-excision.
+        std::fs::write(
+            &fa,
+            ">P1\nMPEPTIDEKAAAAAKIEVNVELR\n>P2\nPEPTIDEKPEPTLDEKEDITPEPK\n>P3\nPEPTIDEK\n",
+        )
+        .unwrap();
+        for strategy in [
+            DecoyStrategy::None,
+            DecoyStrategy::Reverse,
+            DecoyStrategy::Scramble,
+        ] {
+            for protein_n_term in [false, true] {
+                let mut cfg = DigestConfig {
+                    missed_cleavages: 0,
+                    min_len: 5,
+                    ..Default::default()
+                };
+                cfg.decoy.strategy = strategy;
+                let written = run_hashed(DigestParams {
+                    fasta: &fa,
+                    out: &out,
+                    cfg: &cfg,
+                    rng_seed: 42,
+                    protein_n_term,
+                })
+                .unwrap();
+                assert_eq!(
+                    written.content_hash,
+                    mumdia_io::hash::blake3_file(&out).unwrap()
+                );
+                let t = mumdia_io::table::TableFile::open(&out).unwrap();
+                let ids = t.u32("id").unwrap();
+                assert_eq!(ids, (0..t.nrows as u32).collect::<Vec<_>>());
+                let peps = t.str("peptide").unwrap();
+                let prots = t.str("protein").unwrap();
+                let labels = t.str("label").unwrap();
+                let tids = t.i32("target_id").unwrap();
+                let idx = peps
+                    .iter()
+                    .zip(&labels)
+                    .position(|(p, l)| p == "PEPTIDEK" && l == "target")
+                    .unwrap();
+                assert_eq!(prots[idx], "P1;P2;P3");
+                if strategy == DecoyStrategy::None {
+                    assert!(labels.iter().all(|l| l == "target"));
+                    assert!(tids.iter().all(|&x| x == -1));
+                    assert!(peps.iter().any(|p| p == "AAAAAK"));
+                } else {
+                    assert!(!peps.iter().any(|p| p == "AAAAAK"));
+                    let targets: HashSet<String> = (0..t.nrows)
+                        .filter(|&i| labels[i] == "target")
+                        .map(|i| il_key(&peps[i]))
+                        .collect();
+                    let mut used = HashSet::new();
+                    for i in (0..t.nrows).filter(|&i| labels[i] == "decoy") {
+                        assert_eq!(labels[i - 1], "target");
+                        assert_eq!(tids[i], ids[i - 1] as i32);
+                        let key = il_key(&peps[i]);
+                        assert!(!targets.contains(&key), "decoy {} hit target", peps[i]);
+                        assert!(used.insert(key), "duplicate decoy {}", peps[i]);
+                        assert_eq!(prots[i], format!("DECOY_{}", prots[i - 1]));
+                    }
+                    assert_eq!(used.len() * 2, t.nrows);
+                }
+                assert_eq!(t.has_column("protein_n_term"), protein_n_term);
+            }
+        }
+
+        // Multi-chunk (> 65_536 rows) non-specific digest: deterministic across thread counts.
+        let aa = b"ACDEFGHIKLMNPQRSTVWY";
+        let mut st = 0xCAFE_BABE_1234_5678u64;
+        let mut seq = String::with_capacity(3_000);
+        for _ in 0..3_000 {
+            st = splitmix64(&mut st);
+            seq.push(aa[(st % aa.len() as u64) as usize] as char);
+        }
+        let big_fa = dir.join("big.fasta").to_string_lossy().into_owned();
+        let big_out1 = dir.join("big1.parquet").to_string_lossy().into_owned();
+        let big_out2 = dir.join("big2.parquet").to_string_lossy().into_owned();
+        std::fs::write(&big_fa, format!(">BIG\n{seq}\n")).unwrap();
+        let big_cfg = DigestConfig {
+            enzyme: Enzyme::NonSpecific,
+            min_len: 8,
+            max_len: 20,
+            ..Default::default()
+        };
+        let w1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                run_hashed(DigestParams {
+                    fasta: &big_fa,
+                    out: &big_out1,
+                    cfg: &big_cfg,
+                    rng_seed: 7,
+                    protein_n_term: false,
+                })
+            })
+            .unwrap();
+        let w2 = run_hashed(DigestParams {
+            fasta: &big_fa,
+            out: &big_out2,
+            cfg: &big_cfg,
+            rng_seed: 7,
+            protein_n_term: false,
+        })
+        .unwrap();
+        assert!(w1.rows > WRITE_TABLE_CHUNK_ROWS as u64, "rows={}", w1.rows);
+        assert_eq!(w1.rows, w2.rows);
+        assert_eq!(w1.content_hash, w2.content_hash);
+        assert_eq!(
+            w1.content_hash,
+            mumdia_io::hash::blake3_file(&big_out1).unwrap()
+        );
+        let t_big = mumdia_io::table::TableFile::open(&big_out1).unwrap();
+        assert_eq!(
+            t_big.u32("id").unwrap(),
+            (0..w1.rows as u32).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acc_lists_is_new_acc_matches_repeated_headers_and_tandem_repeats() {
+        // Direct AccLists check covering inline->overflow, new-acc tandem repeat skip, and
+        // repeated earlier header preserving unsorted first-seen order `[1, 2, 0]`.
+        let mut lists = AccLists::new();
+        lists.push_new(1); // B
+        lists.add_existing(0, 1, false); // B repeat
+        lists.add_existing(0, 2, true); // C (inline -> overflow [1, 2])
+        lists.add_existing(0, 2, true); // C tandem repeat (O(1) tail skip)
+        lists.add_existing(0, 0, false); // repeated >A absent from B's slot -> [1, 2, 0]
+        lists.add_existing(0, 0, false); // duplicate >A skipped
+        assert_eq!(lists.accs(0), &[1, 2, 0]);
+
+        // End-to-end FASTA check: >A lacks PEPTIDEK first, then >B, >C (twice), >A (twice).
+        let dir = std::env::temp_dir().join(format!("mumdia_digest_accl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("rep.fasta").to_string_lossy().into_owned();
+        let out = dir.join("peptides.parquet").to_string_lossy().into_owned();
+        std::fs::write(
+            &fa,
+            ">A\nAAAGGGLLLR\n>B\nPEPTIDEK\n>C\nPEPTIDEKPEPTIDEK\n>A\nPEPTIDEKPEPTIDEK\n",
+        )
+        .unwrap();
+        let cfg = DigestConfig {
+            missed_cleavages: 0,
+            min_len: 5,
+            ..Default::default()
+        };
+        run(DigestParams {
+            fasta: &fa,
+            out: &out,
+            cfg: &cfg,
+            rng_seed: 7,
+            protein_n_term: false,
+        })
+        .unwrap();
+        let t = mumdia_io::table::TableFile::open(&out).unwrap();
+        let peps = t.str("peptide").unwrap();
+        let prots = t.str("protein").unwrap();
+        let labels = t.str("label").unwrap();
+        let idx = peps
+            .iter()
+            .zip(&labels)
+            .position(|(p, l)| p == "PEPTIDEK" && l == "target")
+            .unwrap();
+        assert_eq!(prots[idx], "B;C;A");
+
+        // Shared across >500 unique proteins preserves exact P0;P1;...;P500 order.
+        let mut many = String::new();
+        let mut expected = Vec::with_capacity(501);
+        for i in 0..501 {
+            let name = format!("P{i}");
+            many.push_str(&format!(">{name}\nPEPTIDEK\n"));
+            expected.push(name);
+        }
+        let many_fa = dir.join("many.fasta").to_string_lossy().into_owned();
+        let many_out = dir.join("many.parquet").to_string_lossy().into_owned();
+        std::fs::write(&many_fa, many).unwrap();
+        run(DigestParams {
+            fasta: &many_fa,
+            out: &many_out,
+            cfg: &cfg,
+            rng_seed: 7,
+            protein_n_term: false,
+        })
+        .unwrap();
+        let tm = mumdia_io::table::TableFile::open(&many_out).unwrap();
+        let mpeps = tm.str("peptide").unwrap();
+        let mprots = tm.str("protein").unwrap();
+        let mlabels = tm.str("label").unwrap();
+        let midx = mpeps
+            .iter()
+            .zip(&mlabels)
+            .position(|(p, l)| p == "PEPTIDEK" && l == "target")
+            .unwrap();
+        assert_eq!(mprots[midx], expected.join(";"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_fasta_matches_bom_crlf_empty_seq_non_ascii_ws_and_errors() {
+        // BOM + CRLF + headerless comment + blank line + empty-seq P1 + lowercase/VT ws + no trailing newline.
+        let input = "\u{feff}; comment\r\n\r\n>P1\r\n>P2 desc\r\n\x0Bpeptider\x0B\r\nPEPTIDEK";
+        let got = parse_fasta(input).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("P1".to_string(), String::new()),
+                ("P2".to_string(), "PEPTIDERPEPTIDEK".to_string()),
+            ]
+        );
+        // Empty header reports exact 1-based line number.
+        let err = parse_fasta(">P1\nAAAK\n>   \nPEPTIDEK\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 3"), "{err}");
+        // Invalid UTF-8 in header and sequence both fail with line numbers.
+        let bad_hdr = b">bad\xFF\nAAAK\n";
+        let err_hdr = for_each_fasta_reader(&bad_hdr[..], &mut |_, _, _| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_hdr.contains("line 1") && err_hdr.contains("UTF-8"),
+            "{err_hdr}"
+        );
+        let bad_seq = b">P1\nAAA\xFFK\n";
+        let err_seq = for_each_fasta_reader(&bad_seq[..], &mut |_, _, _| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_seq.contains("line 2") && err_seq.contains("UTF-8"),
+            "{err_seq}"
+        );
+    }
+
+    #[test]
+    fn digest_block_byte_cap_matches_single_block_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!("mumdia_digest_bcap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("bcap.fasta").to_string_lossy().into_owned();
+        let mut text = String::new();
+        for i in 0..20 {
+            let extra = if i % 3 == 0 { "peptider" } else { "WNDLLSTEFR" };
+            text.push_str(&format!(
+                ">sp|P{i:02}|E{i}_HUMAN Protein {i} OS=Homo sapiens GN=G{i}\nMPEPTIDEK{extra}AAAGGGLLLR\n"
+            ));
+        }
+        // Repeated header accession keeps first header annotation and exercises is_new_acc=false.
+        text.push_str(">sp|P00|E0_HUMAN Second desc OS=Homo sapiens GN=OTHER\nPEPTIDEK\n");
+        std::fs::write(&fa, text).unwrap();
+        let d_small = dir.join("small");
+        let d_big = dir.join("big");
+        std::fs::create_dir_all(&d_small).unwrap();
+        std::fs::create_dir_all(&d_big).unwrap();
+        let out_small = d_small
+            .join("peptides.parquet")
+            .to_string_lossy()
+            .into_owned();
+        let out_big = d_big
+            .join("peptides.parquet")
+            .to_string_lossy()
+            .into_owned();
+        let cfg = DigestConfig {
+            missed_cleavages: 1,
+            min_len: 5,
+            ..Default::default()
+        };
+        let ws = run_hashed_with_block_limits(
+            DigestParams {
+                fasta: &fa,
+                out: &out_small,
+                cfg: &cfg,
+                rng_seed: 7,
+                protein_n_term: true,
+            },
+            1,
+            8,
+        )
+        .unwrap();
+        let wb = run_hashed_with_block_limits(
+            DigestParams {
+                fasta: &fa,
+                out: &out_big,
+                cfg: &cfg,
+                rng_seed: 7,
+                protein_n_term: true,
+            },
+            usize::MAX,
+            usize::MAX,
+        )
+        .unwrap();
+        assert_eq!(ws.content_hash, wb.content_hash);
+        assert_eq!(
+            std::fs::read(&out_small).unwrap(),
+            std::fs::read(&out_big).unwrap()
+        );
+        let ann_small = crate::protein_annotations::beside(&out_small);
+        let ann_big = crate::protein_annotations::beside(&out_big);
+        assert_eq!(
+            mumdia_io::hash::blake3_file(&ann_small.to_string_lossy()).unwrap(),
+            mumdia_io::hash::blake3_file(&ann_big.to_string_lossy()).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(&ann_small).unwrap(),
+            std::fs::read(&ann_big).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn digest_zero_targets_after_decoy_drop_leaves_no_annotations_file() {
+        let dir = std::env::temp_dir().join(format!("mumdia_digest_zdrop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("only_a.fasta").to_string_lossy().into_owned();
+        let out = dir.join("peptides.parquet").to_string_lossy().into_owned();
+        std::fs::write(&fa, ">P1\nAAAAAK\n").unwrap();
+        let mut cfg = DigestConfig {
+            missed_cleavages: 0,
+            min_len: 5,
+            ..Default::default()
+        };
+        cfg.decoy.strategy = DecoyStrategy::Reverse;
+        let err = run(DigestParams {
+            fasta: &fa,
+            out: &out,
+            cfg: &cfg,
+            rng_seed: 7,
+            protein_n_term: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("gives no peptide"), "{err}");
+        let ann = crate::protein_annotations::beside(&out);
+        assert!(
+            !ann.exists(),
+            "protein_annotations.parquet should not exist"
+        );
+        for ent in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp-"), "leftover temp file: {name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn for_each_fasta_record_matches_read_fasta_and_filters_for_r6() {
+        let dir = std::env::temp_dir().join(format!("mumdia_digest_r6_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join("r6.fasta").to_string_lossy().into_owned();
+        std::fs::write(
+            &fa,
+            "\u{feff}>sp|P01|A_HUMAN Alpha OS=Homo sapiens GN=ALPA\r\npeptidek\r\n>sp|P02|B_HUMAN Beta OS=Homo sapiens GN=BETA\nAAAK\n",
+        )
+        .unwrap();
+        let via_read = read_fasta(&fa).unwrap();
+        let mut via_cb = Vec::new();
+        let mut anns = Vec::new();
+        for_each_fasta_record(&fa, |acc, header, seq| {
+            via_cb.push((acc.to_string(), std::str::from_utf8(seq)?.to_string()));
+            if let Some((key, ann)) = crate::protein_annotations::from_fasta_header(header) {
+                assert_eq!(key, acc);
+                anns.push(ann);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(via_cb, via_read);
+        assert_eq!(anns.len(), 2);
+        assert_eq!(anns[0].protein_ids, "P01");
+        assert_eq!(anns[0].protein_names, "A_HUMAN");
+        assert_eq!(anns[0].genes, "ALPA");
+        assert_eq!(anns[0].description, "Alpha");
+        assert_eq!(anns[1].genes, "BETA");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

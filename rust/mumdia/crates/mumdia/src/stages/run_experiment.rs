@@ -1550,6 +1550,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         &mut resolved,
         p.mzmls,
         p.lib_precursors,
+        p.fasta,
         "run-experiment",
     )?;
     // The ZT Scan analysis resolves once for the experiment as well, so every run is scored

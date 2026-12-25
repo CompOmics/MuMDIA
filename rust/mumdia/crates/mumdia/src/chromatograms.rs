@@ -95,8 +95,100 @@ pub const ROW_GROUP_ROWS: usize = 1 << 16;
 /// fills. An upper bound: the codec pool caps it at its own thread count, and without a
 /// pool (`--threads 1`, `MUMDIA_PARQUET_THREADS` 0 or 1) the row groups are encoded as
 /// they always were. Each group in flight holds its rows, tens of MB, until it is encoded.
-/// The one constant for every chromatogram writer that uses it.
+/// The one constant for every chromatogram writer that uses it. This is the legacy fixed
+/// upper bound; new callers should prefer [`row_groups_in_flight_for_bytes`].
 pub const ROW_GROUPS_IN_FLIGHT: usize = 16;
+
+/// Hard cap on per-writer row groups in flight returned by [`row_groups_in_flight_for_budget`]
+/// and [`row_groups_in_flight_for_bytes`], matching the default 8-thread codec pool cap.
+pub const WRITER_IN_FLIGHT_MAX_GROUPS: usize = 8;
+
+/// Default total uncompressed writer residency target across concurrent chains (512 MiB),
+/// divided by `chains_in_flight` in [`row_groups_in_flight_for_bytes`].
+pub const WRITER_IN_FLIGHT_TARGET_BYTES: usize = 512 << 20;
+
+/// Fallback per-row-group uncompressed size (32 MiB) when a caller passes `0` to
+/// [`row_groups_in_flight_for_budget`], matching `extract::writer_flight_bytes`.
+pub const DEFAULT_ROW_GROUP_EST_BYTES: usize = 32 << 20;
+
+/// Conservative fixed per-row Arrow byte budget for `frag_name` (4 B i32 offset + ~8 B UTF-8,
+/// covering `ms1_mono` / `y10+` without under-estimating).
+const EST_FRAG_NAME_BYTES_PER_ROW: usize = 12;
+
+/// Estimate the uncompressed Arrow memory size (bytes) of one chromatogram row group of
+/// `row_group_rows` rows carrying `avg_rt_floats_per_row` stored `rt`/`rt_axis` floats and
+/// `avg_trace_floats_per_row` stored intensity floats (and the same for `im`/`im_trimmed` when
+/// `opt.im` is true). Pure saturating integer math; safe for arbitrary inputs.
+pub fn estimate_row_group_bytes(
+    row_group_rows: usize,
+    avg_rt_floats_per_row: usize,
+    avg_trace_floats_per_row: usize,
+    layout: Layout,
+    opt: Optional,
+) -> usize {
+    // Scalars: candidate_id (u32) + frag_name (i32 offset + ~8 B) + predicted_intensity (f32).
+    let mut fixed =
+        std::mem::size_of::<u32>() + EST_FRAG_NAME_BYTES_PER_ROW + std::mem::size_of::<f32>();
+    if opt.frag_mz {
+        fixed += std::mem::size_of::<f64>();
+    }
+    if opt.frag_obs_mz {
+        fixed += std::mem::size_of::<f64>();
+    }
+    // LargeList i64 offset buffers: rt + intensity (+ im).
+    fixed += 2 * std::mem::size_of::<i64>();
+    if layout == Layout::V2 {
+        fixed += 2 * std::mem::size_of::<u32>(); // trace_offset + trace_len
+    }
+    if opt.im {
+        fixed += std::mem::size_of::<i64>();
+    }
+    if opt.q1_class {
+        fixed += std::mem::size_of::<f32>();
+    }
+    let trace_lists = 1usize + usize::from(opt.im);
+    let var_floats =
+        avg_rt_floats_per_row.saturating_add(avg_trace_floats_per_row.saturating_mul(trace_lists));
+    let per_row = fixed.saturating_add(var_floats.saturating_mul(std::mem::size_of::<f32>()));
+    row_group_rows.saturating_mul(per_row)
+}
+
+/// Byte-budgeted row groups in flight for one chromatogram writer under an explicit total
+/// uncompressed residency target `target_bytes` shared across `chains_in_flight`.
+///
+/// Always clamped to `1..=codec_threads.clamp(1, WRITER_IN_FLIGHT_MAX_GROUPS)`. Passing
+/// `est_row_group_bytes == 0` falls back to [`DEFAULT_ROW_GROUP_EST_BYTES`]. Does not alter
+/// Parquet bytes because `ColumnEncoder` appends finished row groups in strict submission
+/// order (`mumdia-io/src/codec.rs`).
+pub fn row_groups_in_flight_for_budget(
+    est_row_group_bytes: usize,
+    target_bytes: usize,
+    codec_threads: usize,
+    chains_in_flight: usize,
+) -> usize {
+    let max_groups = codec_threads.clamp(1, WRITER_IN_FLIGHT_MAX_GROUPS);
+    let per_chain_budget = target_bytes / chains_in_flight.max(1);
+    let rg_bytes = if est_row_group_bytes == 0 {
+        DEFAULT_ROW_GROUP_EST_BYTES
+    } else {
+        est_row_group_bytes
+    };
+    (per_chain_budget / rg_bytes).clamp(1, max_groups)
+}
+
+/// [`row_groups_in_flight_for_budget`] using [`WRITER_IN_FLIGHT_TARGET_BYTES`] (512 MiB).
+pub fn row_groups_in_flight_for_bytes(
+    est_row_group_bytes: usize,
+    codec_threads: usize,
+    chains_in_flight: usize,
+) -> usize {
+    row_groups_in_flight_for_budget(
+        est_row_group_bytes,
+        WRITER_IN_FLIGHT_TARGET_BYTES,
+        codec_threads,
+        chains_in_flight,
+    )
+}
 
 /// Test knob: rows per chromatogram row group, instead of [`ROW_GROUP_ROWS`]. It moves the
 /// row-group seams of the chromatogram table and nothing else, so every downstream table
@@ -254,7 +346,7 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
 
 /// The run `lo..hi` of `v` from its first to its last value that is not `+0.0`, by bit
 /// pattern; `(0, 0)` when there is none.
-fn stored_run(v: &[f32]) -> (usize, usize) {
+pub(crate) fn stored_run(v: &[f32]) -> (usize, usize) {
     match v.iter().position(|x| x.to_bits() != 0) {
         None => (0, 0),
         Some(lo) => {
@@ -284,6 +376,10 @@ pub struct Encoder {
     row: u64,
     /// The candidate whose axis was the last one written in this row group, and that axis.
     open: Option<u32>,
+    /// Opaque caller-supplied identity of the immutable axis currently stored in `self.axis`,
+    /// valid only together with `self.open == Some(cid)`. Cleared on every row-group reset
+    /// and whenever an untokenized call overwrites `self.axis`.
+    open_token: Option<u64>,
     axis: Vec<f32>,
 }
 
@@ -293,8 +389,58 @@ impl Encoder {
             row_group_rows: row_group_rows.max(1) as u64,
             row: 0,
             open: None,
+            open_token: None,
             axis: Vec::new(),
         }
+    }
+
+    /// Resolve v2 `rt_axis` deduplication and the row-group counter for a row whose full
+    /// trace length is `trace_len` (`0` => unobserved). Returns `Ok(true)` iff the caller
+    /// must emit `rt` into the row's `rt_axis` column.
+    ///
+    /// All validation runs before mutating `row`, `open`, `open_token`, or `axis`, so `Err`
+    /// leaves the encoder unchanged.
+    fn resolve_axis(
+        &mut self,
+        cid: u32,
+        rt: &[f32],
+        trace_len: u32,
+        axis_token: Option<u64>,
+    ) -> Result<bool> {
+        let n = trace_len as usize;
+        if rt.len() != n {
+            bail!(
+                "chromatogram row for candidate_id {cid} has {} retention-time points but {} \
+                 intensity points; the v2 layout stores one trace length for both",
+                rt.len(),
+                trace_len
+            );
+        }
+        if self.row.is_multiple_of(self.row_group_rows) {
+            // A new row group: nothing written before it may be referred to.
+            self.open = None;
+            self.open_token = None;
+        }
+        self.row += 1;
+        if n == 0 {
+            return Ok(false);
+        }
+        if self.open == Some(cid) {
+            if axis_token.is_some() && self.open_token == axis_token && self.axis.len() == n {
+                return Ok(false);
+            }
+            if same_bits(&self.axis, rt) {
+                if axis_token.is_some() {
+                    self.open_token = axis_token;
+                }
+                return Ok(false);
+            }
+        }
+        self.open = Some(cid);
+        self.open_token = axis_token;
+        self.axis.clear();
+        self.axis.extend_from_slice(rt);
+        Ok(true)
     }
 
     /// Encode the next row: candidate `cid`, with its v1 axis and trace.
@@ -303,7 +449,8 @@ impl Encoder {
     }
 
     /// [`Encoder::encode`] with the row's per-point 1/K0 (4D data), which is cut to the run
-    /// the trace keeps. It must be as long as the trace.
+    /// the trace keeps. It must be as long as the trace. Validation runs before any encoder
+    /// state is mutated.
     pub fn encode_im(
         &mut self,
         cid: u32,
@@ -321,11 +468,6 @@ impl Encoder {
                 );
             }
         }
-        if self.row.is_multiple_of(self.row_group_rows) {
-            // A new row group: nothing written before it may be referred to.
-            self.open = None;
-        }
-        self.row += 1;
         if rt.len() != intensity.len() {
             bail!(
                 "chromatogram row for candidate_id {cid} has {} retention-time points but {} \
@@ -338,6 +480,7 @@ impl Encoder {
         let trace_len = u32::try_from(n).map_err(|_| {
             anyhow!("chromatogram row for candidate_id {cid} has {n} points, above u32")
         })?;
+        let emit_rt = self.resolve_axis(cid, &rt, trace_len, None)?;
         if n == 0 {
             return Ok(EncodedRow {
                 rt,
@@ -347,14 +490,7 @@ impl Encoder {
                 im: Vec::new(),
             });
         }
-        let rt = if self.open == Some(cid) && same_bits(&self.axis, &rt) {
-            Vec::new()
-        } else {
-            self.open = Some(cid);
-            self.axis.clear();
-            self.axis.extend_from_slice(&rt);
-            rt
-        };
+        let rt = if emit_rt { rt } else { Vec::new() };
         let (lo, hi) = stored_run(&intensity);
         let intensity = if lo == 0 && hi == n {
             intensity
@@ -374,6 +510,181 @@ impl Encoder {
             trace_len,
             im,
         })
+    }
+
+    /// Resolve only the v2 `rt_axis` deduplication and row-group counter for a pre-trimmed
+    /// row whose full trace length is `trace_len` (0 => unobserved). Returns the `rt_axis`
+    /// slice to write (empty when omitted or unobserved). Exact bit-for-bit match with
+    /// `encode_im`.
+    pub fn encode_pretrimmed_axis(
+        &mut self,
+        cid: u32,
+        rt: &[f32],
+        trace_len: u32,
+    ) -> Result<Vec<f32>> {
+        let emit = self.resolve_axis(cid, rt, trace_len, None)?;
+        Ok(if emit { rt.to_vec() } else { Vec::new() })
+    }
+
+    /// Like [`Encoder::encode_pretrimmed_axis`], bypassing `same_bits` in O(1) when `(cid,
+    /// axis_token)` matches the axis already open in the current row group.
+    ///
+    /// # `axis_token` contract
+    /// Within one `Encoder` stream, a given `(cid, axis_token)` must identify an immutable
+    /// axis bit pattern; callers must never reuse a token across distinct `rt` slices for
+    /// the same `cid`. In particular, when `extract.retain_top_peaks > 1` emits multiple
+    /// `CandOut` records sharing the same `cid` with different `chrom_axis` buffers, callers
+    /// must pass a monotonic per-`CandOut` counter (e.g. `state.n_accepted`), never a
+    /// constant or a freed/reused heap pointer address.
+    pub fn encode_shared_grid_axis(
+        &mut self,
+        cid: u32,
+        rt: &[f32],
+        trace_len: u32,
+        axis_token: u64,
+    ) -> Result<Vec<f32>> {
+        let emit = self.resolve_axis(cid, rt, trace_len, Some(axis_token))?;
+        Ok(if emit { rt.to_vec() } else { Vec::new() })
+    }
+
+    /// Zero-allocation counterpart to [`Encoder::encode_shared_grid_axis`], returning
+    /// `Ok(true)` iff the caller must append `rt` to its flat `rt_axis` buffer. See
+    /// [`Encoder::encode_shared_grid_axis`] for the `axis_token` contract.
+    pub fn encode_shared_grid_axis_emit(
+        &mut self,
+        cid: u32,
+        rt: &[f32],
+        trace_len: u32,
+        axis_token: u64,
+    ) -> Result<bool> {
+        self.resolve_axis(cid, rt, trace_len, Some(axis_token))
+    }
+
+    /// Append the v2 `rt_axis` entry directly into CSR `(rt_offsets, rt_values)` buffers
+    /// without allocating. Validation runs before mutating either the encoder or the output
+    /// buffers. See [`Encoder::encode_shared_grid_axis`] for the `axis_token` contract.
+    pub fn encode_shared_grid_axis_into(
+        &mut self,
+        cid: u32,
+        rt: &[f32],
+        trace_len: u32,
+        axis_token: u64,
+        rt_offsets: &mut Vec<i64>,
+        rt_values: &mut Vec<f32>,
+    ) -> Result<()> {
+        let emit = self.resolve_axis(cid, rt, trace_len, Some(axis_token))?;
+        if emit {
+            push_flat_slice(rt_offsets, rt_values, rt);
+        } else {
+            push_flat_empty(rt_offsets, rt_values);
+        }
+        Ok(())
+    }
+
+    /// Encode the next v2 row directly into flat CSR buffers in `rows` with zero per-row
+    /// `Vec<f32>` allocations. Validation runs before mutating either `self` or `rows`.
+    pub fn encode_into(
+        &mut self,
+        rows: &mut FlatRows,
+        cid: u32,
+        rt: &[f32],
+        intensity: &[f32],
+        im: Option<&[f32]>,
+    ) -> Result<()> {
+        self.encode_into_with_token(rows, cid, rt, intensity, im, None)
+    }
+
+    /// Like [`Encoder::encode_into`], with a caller-supplied `axis_token` that bypasses
+    /// `same_bits` in O(1) when `(cid, axis_token)` matches the open axis of the current row
+    /// group. See [`Encoder::encode_shared_grid_axis`] for the `axis_token` contract.
+    pub fn encode_same_axis_into(
+        &mut self,
+        rows: &mut FlatRows,
+        cid: u32,
+        rt: &[f32],
+        intensity: &[f32],
+        im: Option<&[f32]>,
+        axis_token: u64,
+    ) -> Result<()> {
+        self.encode_into_with_token(rows, cid, rt, intensity, im, Some(axis_token))
+    }
+
+    fn encode_into_with_token(
+        &mut self,
+        rows: &mut FlatRows,
+        cid: u32,
+        rt: &[f32],
+        intensity: &[f32],
+        im: Option<&[f32]>,
+        axis_token: Option<u64>,
+    ) -> Result<()> {
+        if let Some(im_slice) = im {
+            if im_slice.len() != intensity.len() {
+                bail!(
+                    "chromatogram row for candidate_id {cid} has {} mobility values for {} \
+                     intensity points",
+                    im_slice.len(),
+                    intensity.len()
+                );
+            }
+        }
+        if rt.len() != intensity.len() {
+            bail!(
+                "chromatogram row for candidate_id {cid} has {} retention-time points but {} \
+                 intensity points; the v2 layout stores one trace length for both",
+                rt.len(),
+                intensity.len()
+            );
+        }
+        let n = rt.len();
+        let trace_len = u32::try_from(n).map_err(|_| {
+            anyhow!("chromatogram row for candidate_id {cid} has {n} points, above u32")
+        })?;
+        // Use `rt_offsets` rather than `cid.len()` so callers may push scalar metadata either
+        // before or after `encode_into`.
+        let prior_rows = rows.rt_offsets.len().saturating_sub(1);
+        let im_rows = rows.im_offsets.len().saturating_sub(1);
+        if im.is_some() && prior_rows > 0 && im_rows != prior_rows {
+            bail!(
+                "chromatogram flat rows received mobility values for row {prior_rows} of \
+                 candidate_id {cid} without mobility on earlier rows"
+            );
+        }
+        if im.is_none() && im_rows > 0 {
+            bail!(
+                "chromatogram flat rows omitted mobility values for row {prior_rows} of \
+                 candidate_id {cid} after mobility on earlier rows"
+            );
+        }
+        let emit_rt = self.resolve_axis(cid, rt, trace_len, axis_token)?;
+        if n == 0 {
+            push_flat_empty(&mut rows.rt_offsets, &rows.rt_values);
+            push_flat_empty(&mut rows.int_offsets, &rows.int_values);
+            rows.trace_offset.push(0);
+            rows.trace_len.push(0);
+            if im.is_some() {
+                push_flat_empty(&mut rows.im_offsets, &rows.im_values);
+            }
+            return Ok(());
+        }
+        if emit_rt {
+            push_flat_slice(&mut rows.rt_offsets, &mut rows.rt_values, rt);
+        } else {
+            push_flat_empty(&mut rows.rt_offsets, &rows.rt_values);
+        }
+        let (lo, hi) = stored_run(intensity);
+        push_flat_slice(
+            &mut rows.int_offsets,
+            &mut rows.int_values,
+            &intensity[lo..hi],
+        );
+        // `lo < n` (or `0`), which fits: `n` did.
+        rows.trace_offset.push(lo as u32);
+        rows.trace_len.push(trace_len);
+        if let Some(im_slice) = im {
+            push_flat_slice(&mut rows.im_offsets, &mut rows.im_values, &im_slice[lo..hi]);
+        }
+        Ok(())
     }
 }
 
@@ -713,6 +1024,238 @@ impl Rows {
     }
 }
 
+#[inline]
+fn push_flat_slice(offsets: &mut Vec<i64>, values: &mut Vec<f32>, slice: &[f32]) {
+    if offsets.is_empty() {
+        offsets.push(0);
+    }
+    values.extend_from_slice(slice);
+    offsets.push(values.len() as i64);
+}
+
+#[inline]
+fn push_flat_empty(offsets: &mut Vec<i64>, values: &[f32]) {
+    if offsets.is_empty() {
+        offsets.push(0);
+    }
+    offsets.push(values.len() as i64);
+}
+
+#[inline]
+fn normalize_empty_offsets(offsets: &mut Vec<i64>, no_rows: bool) {
+    if no_rows && offsets.is_empty() {
+        offsets.push(0);
+    }
+}
+
+/// Flat CSR counterpart to [`Rows`]: stores list columns as contiguous Arrow `LargeList`
+/// buffers (`i64` offsets + `f32` values) so [`FlatRows::into_cols`] hands them directly
+/// to [`Col::LargeListF32Flat`] with zero per-row `Vec<f32>` allocations and zero builder
+/// copy.
+///
+/// `frag_name` remains `Vec<String>` because `mumdia-io/src/table.rs` currently exposes
+/// `Col::Str` only (moving `Vec<String>` directly into `StringArray::from` without copy).
+#[derive(Default)]
+pub struct FlatRows {
+    pub cid: Vec<u32>,
+    pub name: Vec<String>,
+    pub frag_mz: Vec<f64>,
+    pub frag_obs_mz: Vec<f64>,
+    pub predicted_intensity: Vec<f32>,
+    pub rt_offsets: Vec<i64>,
+    pub rt_values: Vec<f32>,
+    pub int_offsets: Vec<i64>,
+    pub int_values: Vec<f32>,
+    /// v2 only.
+    pub trace_offset: Vec<u32>,
+    pub trace_len: Vec<u32>,
+    /// Per-point 1/K0, only on a 4D table (`Optional::im`).
+    pub im_offsets: Vec<i64>,
+    pub im_values: Vec<f32>,
+    /// The row's Q1 decision, only on a table with cycle traces (`Optional::q1_class`).
+    pub q1_class: Vec<f32>,
+}
+
+impl FlatRows {
+    /// Pre-size a chunk of `rows` rows for `layout` and `opt`. Offset buffers are seeded
+    /// with the leading `0`; value buffers start empty (call
+    /// [`FlatRows::reserve_trace_values`] when exact totals are known).
+    pub fn with_capacity(rows: usize, layout: Layout, opt: Optional) -> FlatRows {
+        let mut rt_offsets = Vec::with_capacity(rows.saturating_add(1));
+        rt_offsets.push(0);
+        let mut int_offsets = Vec::with_capacity(rows.saturating_add(1));
+        int_offsets.push(0);
+        let im_offsets = if opt.im {
+            let mut v = Vec::with_capacity(rows.saturating_add(1));
+            v.push(0);
+            v
+        } else {
+            Vec::new()
+        };
+        FlatRows {
+            cid: Vec::with_capacity(rows),
+            name: Vec::with_capacity(rows),
+            frag_mz: if opt.frag_mz {
+                Vec::with_capacity(rows)
+            } else {
+                Vec::new()
+            },
+            frag_obs_mz: if opt.frag_obs_mz {
+                Vec::with_capacity(rows)
+            } else {
+                Vec::new()
+            },
+            predicted_intensity: Vec::with_capacity(rows),
+            rt_offsets,
+            rt_values: Vec::new(),
+            int_offsets,
+            int_values: Vec::new(),
+            trace_offset: if layout == Layout::V2 {
+                Vec::with_capacity(rows)
+            } else {
+                Vec::new()
+            },
+            trace_len: if layout == Layout::V2 {
+                Vec::with_capacity(rows)
+            } else {
+                Vec::new()
+            },
+            im_offsets,
+            im_values: Vec::new(),
+            q1_class: if opt.q1_class {
+                Vec::with_capacity(rows)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// Reserve capacity in the contiguous `f32` value buffers when exact totals are known.
+    pub fn reserve_trace_values(&mut self, rt_values: usize, int_values: usize, im_values: usize) {
+        self.rt_values.reserve(rt_values);
+        self.int_values.reserve(int_values);
+        self.im_values.reserve(im_values);
+    }
+
+    /// Append one v1 (untrimmed) trace row. All validation runs before mutating any buffer.
+    pub fn push_v1_trace(
+        &mut self,
+        rt: &[f32],
+        intensity: &[f32],
+        im: Option<&[f32]>,
+    ) -> Result<()> {
+        if let Some(im_slice) = im {
+            if im_slice.len() != intensity.len() {
+                bail!(
+                    "chromatogram flat v1 row has {} mobility values for {} intensity points",
+                    im_slice.len(),
+                    intensity.len()
+                );
+            }
+        }
+        if rt.len() != intensity.len() {
+            bail!(
+                "chromatogram flat v1 row has {} retention-time points but {} intensity points",
+                rt.len(),
+                intensity.len()
+            );
+        }
+        let prior_rows = self.rt_offsets.len().saturating_sub(1);
+        let im_rows = self.im_offsets.len().saturating_sub(1);
+        if im.is_some() && prior_rows > 0 && im_rows != prior_rows {
+            bail!(
+                "chromatogram flat rows received mobility values for row {prior_rows} \
+                 without mobility on earlier rows"
+            );
+        }
+        if im.is_none() && im_rows > 0 {
+            bail!(
+                "chromatogram flat rows omitted mobility values for row {prior_rows} \
+                 after mobility on earlier rows"
+            );
+        }
+        push_flat_slice(&mut self.rt_offsets, &mut self.rt_values, rt);
+        push_flat_slice(&mut self.int_offsets, &mut self.int_values, intensity);
+        if let Some(im_slice) = im {
+            push_flat_slice(&mut self.im_offsets, &mut self.im_values, im_slice);
+        }
+        Ok(())
+    }
+
+    /// The chunk's flat trace buffers (`i64` offsets and `f32` values) in bytes, for the
+    /// writer's memory report.
+    pub fn trace_bytes(&self) -> usize {
+        crate::memlog::bytes_of(&self.rt_offsets)
+            + crate::memlog::bytes_of(&self.rt_values)
+            + crate::memlog::bytes_of(&self.int_offsets)
+            + crate::memlog::bytes_of(&self.int_values)
+            + crate::memlog::bytes_of(&self.im_offsets)
+            + crate::memlog::bytes_of(&self.im_values)
+    }
+
+    /// Total uncompressed Arrow payload bytes held by this chunk: flat trace buffers, scalar
+    /// columns, and `frag_name` `i32` offsets plus UTF-8 bytes.
+    pub fn uncompressed_bytes(&self) -> usize {
+        let name_bytes: usize = self.name.iter().map(String::len).sum();
+        self.trace_bytes()
+            + crate::memlog::bytes_of(&self.cid)
+            + crate::memlog::bytes_of(&self.frag_mz)
+            + crate::memlog::bytes_of(&self.frag_obs_mz)
+            + crate::memlog::bytes_of(&self.predicted_intensity)
+            + crate::memlog::bytes_of(&self.trace_offset)
+            + crate::memlog::bytes_of(&self.trace_len)
+            + crate::memlog::bytes_of(&self.q1_class)
+            + self.name.len() * std::mem::size_of::<i32>()
+            + name_bytes
+    }
+
+    /// The columns of a table in `layout`, with the optional ones `opt` names, handing the
+    /// flat buffers directly to [`Col::LargeListF32Flat`]. Exact column order, names, and
+    /// Arrow types match [`Rows::into_cols`].
+    pub fn into_cols(mut self, layout: Layout, opt: Optional) -> Vec<Col> {
+        let no_rows = self.cid.is_empty();
+        normalize_empty_offsets(&mut self.rt_offsets, no_rows);
+        normalize_empty_offsets(&mut self.int_offsets, no_rows);
+        if opt.im {
+            normalize_empty_offsets(&mut self.im_offsets, no_rows);
+        }
+        let mut cols = vec![
+            Col::U32("candidate_id".into(), self.cid),
+            Col::Str("frag_name".into(), self.name),
+        ];
+        if opt.frag_mz {
+            cols.push(Col::F64("frag_mz".into(), self.frag_mz));
+        }
+        if opt.frag_obs_mz {
+            cols.push(Col::F64("frag_obs_mz".into(), self.frag_obs_mz));
+        }
+        cols.extend([
+            Col::F32("predicted_intensity".into(), self.predicted_intensity),
+            Col::LargeListF32Flat(layout.rt_column().into(), self.rt_offsets, self.rt_values),
+            Col::LargeListF32Flat(
+                layout.intensity_column().into(),
+                self.int_offsets,
+                self.int_values,
+            ),
+        ]);
+        if layout == Layout::V2 {
+            cols.push(Col::U32(TRACE_OFFSET.into(), self.trace_offset));
+            cols.push(Col::U32(TRACE_LEN.into(), self.trace_len));
+        }
+        if opt.im {
+            cols.push(Col::LargeListF32Flat(
+                layout.im_column().into(),
+                self.im_offsets,
+                self.im_values,
+            ));
+        }
+        if opt.q1_class {
+            cols.push(Col::F32(Q1_CLASS.into(), self.q1_class));
+        }
+        cols
+    }
+}
+
 /// A writer for a chromatogram table in `layout`, laid out as extract lays it out:
 /// `row_group_rows` rows per row group and the axis column (`rt`, v2 `rt_axis`) written
 /// PLAIN. Every fragment row of a v1 candidate carries the same axis, and snappy shortens
@@ -894,41 +1437,31 @@ fn rewrite_into(
     let tf = TableFile::open(src)?;
     let opt = Optional::of(&tf);
     let mut enc = Encoder::new(row_group_rows);
-    let mut rows = Rows::default();
     // Flushed on the row-group grid, which keeps the chunks bounded; the writer cuts the
     // row groups itself.
     let chunk = row_group_rows.clamp(1, ROW_GROUP_ROWS);
+    let mut rows = FlatRows::with_capacity(chunk, layout, opt);
     for_each_row(&tf, |r| {
         rows.cid.push(r.cid);
         rows.name.push(r.name.to_string());
-        rows.frag_mz.push(r.frag_mz.unwrap_or(0.0));
-        rows.frag_obs_mz.push(r.frag_obs_mz.unwrap_or(0.0));
+        if opt.frag_mz {
+            rows.frag_mz.push(r.frag_mz.unwrap_or(0.0));
+        }
+        if opt.frag_obs_mz {
+            rows.frag_obs_mz.push(r.frag_obs_mz.unwrap_or(0.0));
+        }
         rows.predicted_intensity.push(r.predicted_intensity);
         if opt.q1_class {
             rows.q1_class.push(r.q1_class.unwrap_or(f32::NAN));
         }
+        let im_opt = opt.im.then(|| r.im.unwrap_or(&[]));
         match layout {
-            Layout::V1 => {
-                rows.rt.push(r.rt.to_vec());
-                rows.intensity.push(r.intensity.to_vec());
-                if opt.im {
-                    rows.im.push(r.im.unwrap_or(&[]).to_vec());
-                }
-            }
-            Layout::V2 => {
-                let im = opt.im.then(|| r.im.unwrap_or(&[]).to_vec());
-                let e = enc.encode_im(r.cid, r.rt.to_vec(), r.intensity.to_vec(), im)?;
-                rows.rt.push(e.rt);
-                rows.intensity.push(e.intensity);
-                rows.trace_offset.push(e.trace_offset);
-                rows.trace_len.push(e.trace_len);
-                if opt.im {
-                    rows.im.push(e.im);
-                }
-            }
+            Layout::V1 => rows.push_v1_trace(r.rt, r.intensity, im_opt)?,
+            Layout::V2 => enc.encode_into(&mut rows, r.cid, r.rt, r.intensity, im_opt)?,
         }
         if rows.cid.len() >= chunk {
-            w.write_cols(std::mem::take(&mut rows).into_cols(layout, opt))?;
+            let flushed = std::mem::replace(&mut rows, FlatRows::with_capacity(chunk, layout, opt));
+            w.write_cols(flushed.into_cols(layout, opt))?;
         }
         Ok(())
     })
@@ -1299,6 +1832,176 @@ mod tests {
         assert!(enc.encode(1, vec![1.0, 2.0], vec![1.0]).is_err());
     }
 
+    #[test]
+    fn encode_pretrimmed_axis_and_stored_run_match_encode_im_bits() {
+        let nan_a = f32::from_bits(0x7fc0_0000);
+        let nan_b = f32::from_bits(0x7fc0_0001);
+        type ChromRowCase = (u32, Vec<f32>, Vec<f32>, Vec<f32>);
+        let mut rows: Vec<ChromRowCase> = vec![
+            // Candidate 1: all-zero skeleton row first, repeated grid, empty row, and repeated
+            // grid again (trace_len > 0 emits axis; trace_len == 0 keeps open).
+            (
+                1,
+                vec![10.0, 11.0, 12.0, 13.0],
+                vec![0.0, 0.0, 0.0, 0.0],
+                vec![0.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                1,
+                vec![10.0, 11.0, 12.0, 13.0],
+                vec![0.0, 5.0, 7.0, 0.0],
+                vec![0.0, 0.91, 0.92, 0.0],
+            ),
+            (1, vec![], vec![], vec![]),
+            (
+                1,
+                vec![10.0, 11.0, 12.0, 13.0],
+                vec![-0.0, 0.0, 0.0, nan_a],
+                vec![0.81, 0.0, 0.0, 0.84],
+            ),
+            // Candidate 2: empty row first, changing axes mid-candidate, -0.0 vs +0.0,
+            // identical NaN payload (deduped) vs distinct NaN payload (emitted), and a
+            // skeleton row on the new axis.
+            (2, vec![], vec![], vec![]),
+            (
+                2,
+                vec![0.0, nan_a, 2.0],
+                vec![0.0, 3.0, 0.0],
+                vec![0.0, 0.95, 0.0],
+            ),
+            (
+                2,
+                vec![0.0, nan_a, 2.0],
+                vec![1.0, 2.0, 4.0],
+                vec![0.91, 0.92, 0.93],
+            ),
+            (
+                2,
+                vec![-0.0, nan_a, 2.0],
+                vec![0.0, 0.0, 0.0],
+                vec![0.0, 0.0, 0.0],
+            ),
+            (
+                2,
+                vec![-0.0, nan_b, 2.0],
+                vec![0.0, 0.0, 9.0],
+                vec![0.0, 0.0, 0.99],
+            ),
+            (2, vec![1.0, 4.0], vec![6.0, 0.0], vec![0.88, 0.0]),
+            // Candidate 3: only empty rows, followed by candidate 4 on a shared axis.
+            (3, vec![], vec![], vec![]),
+            (3, vec![], vec![], vec![]),
+            (
+                4,
+                vec![20.0, 21.0, 22.0],
+                vec![0.0, 0.0, 0.0],
+                vec![0.0, 0.0, 0.0],
+            ),
+            (
+                4,
+                vec![20.0, 21.0, 22.0],
+                vec![0.0, 8.0, 0.0],
+                vec![0.0, 1.01, 0.0],
+            ),
+        ];
+        for (cid, rt, it) in rows_fixture() {
+            let im = it
+                .iter()
+                .map(|&v| if v.to_bits() != 0 { 0.95 } else { 0.0 })
+                .collect();
+            rows.push((cid + 100, rt, it, im));
+        }
+
+        // Verify bit-for-bit equivalence with Encoder::encode_im across v2 and v4 (im)
+        // at every row-group size from 1 (mid-candidate seams) past the table end.
+        for with_im in [false, true] {
+            for rg in 1..=rows.len() + 1 {
+                let mut ref_enc = Encoder::new(rg);
+                let mut pre_enc = Encoder::new(rg);
+                let mut pre_axes = Vec::with_capacity(rows.len());
+                for (j, (cid, rt, it, im)) in rows.iter().enumerate() {
+                    let im_opt = if with_im { Some(im.clone()) } else { None };
+                    let want = ref_enc
+                        .encode_im(*cid, rt.clone(), it.clone(), im_opt)
+                        .unwrap();
+                    let trace_len = u32::try_from(rt.len()).unwrap();
+                    let got_rt = pre_enc.encode_pretrimmed_axis(*cid, rt, trace_len).unwrap();
+                    let (lo, hi) = stored_run(it);
+                    let got_it = it[lo..hi].to_vec();
+                    let got_im = if with_im {
+                        im[lo..hi].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(
+                        bits(&got_rt),
+                        bits(&want.rt),
+                        "rt row={j} rg={rg} im={with_im}"
+                    );
+                    assert_eq!(
+                        bits(&got_it),
+                        bits(&want.intensity),
+                        "intensity row={j} rg={rg} im={with_im}"
+                    );
+                    assert_eq!(
+                        bits(&got_im),
+                        bits(&want.im),
+                        "im row={j} rg={rg} im={with_im}"
+                    );
+                    assert_eq!(
+                        lo as u32, want.trace_offset,
+                        "offset row={j} rg={rg} im={with_im}"
+                    );
+                    assert_eq!(
+                        trace_len, want.trace_len,
+                        "len row={j} rg={rg} im={with_im}"
+                    );
+                    pre_axes.push(got_rt);
+                }
+
+                if rg == rows.len() + 1 {
+                    // Row 0 is all-zero skeleton with trace_len > 0: emits rt_axis.
+                    assert_eq!(bits(&pre_axes[0]), bits(&rows[0].1));
+                    // Row 1 repeats candidate 1's axis: omitted.
+                    assert!(pre_axes[1].is_empty());
+                    // Row 2 is empty (trace_len == 0): omitted, and row 3 stays deduped.
+                    assert!(pre_axes[2].is_empty());
+                    assert!(pre_axes[3].is_empty());
+                    // Row 6 repeats row 5's NaN axis bit-for-bit: omitted.
+                    assert!(pre_axes[6].is_empty());
+                    // Row 7 changes +0.0 to -0.0 on a skeleton row: emitted.
+                    assert_eq!(bits(&pre_axes[7]), bits(&rows[7].1));
+                    // Row 8 changes NaN payload: emitted.
+                    assert_eq!(bits(&pre_axes[8]), bits(&rows[8].1));
+                    // Row 9 changes axis length mid-candidate: emitted.
+                    assert_eq!(bits(&pre_axes[9]), bits(&rows[9].1));
+                } else if rg == 1 {
+                    // Every row with trace_len > 0 emits its axis at rg = 1.
+                    for (j, axis) in pre_axes.iter().enumerate() {
+                        assert_eq!(bits(axis), bits(&rows[j].1), "rg=1 row {j}");
+                    }
+                } else if rg == 2 {
+                    // Row 2 (empty) opens group 1, resetting open so row 3 emits its axis.
+                    assert_eq!(bits(&pre_axes[3]), bits(&rows[3].1));
+                }
+            }
+        }
+
+        // Validation error matches encode_im when rt.len() != trace_len.
+        let mut ref_enc = Encoder::new(8);
+        let mut pre_enc = Encoder::new(8);
+        let ref_err = ref_enc
+            .encode_im(7, vec![1.0, 2.0], vec![1.0], None)
+            .unwrap_err()
+            .to_string();
+        let pre_err = pre_enc
+            .encode_pretrimmed_axis(7, &[1.0, 2.0], 1)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(pre_err, ref_err);
+        assert!(pre_enc.encode_pretrimmed_axis(7, &[1.0], 0).is_err());
+    }
+
     /// Write `rows` as a v1 table of `rg`-row groups (List or LargeList per `large`).
     fn write_v1(path: &str, rows: &[(u32, Vec<f32>, Vec<f32>)], rg: usize) {
         let mut w = writer(path, rg, Layout::V1);
@@ -1441,5 +2144,808 @@ mod tests {
         let tf = TableFile::open(&v1).unwrap();
         assert!(tf.has_column(RT) && tf.has_column(INTENSITY));
         assert!(Layout::V2.trace_columns().iter().all(|c| !tf.has_column(c)));
+    }
+
+    fn assert_flat_offsets(offsets: &[i64], values_len: usize, nrows: usize, label: &str) {
+        assert_eq!(offsets.len(), nrows + 1, "{label} offset len");
+        assert_eq!(offsets[0], 0, "{label} offset[0]");
+        assert!(
+            offsets.windows(2).all(|w| w[0] <= w[1]),
+            "{label} monotonic"
+        );
+        assert_eq!(
+            usize::try_from(*offsets.last().unwrap()).ok(),
+            Some(values_len),
+            "{label} offset tail"
+        );
+    }
+
+    #[test]
+    fn flat_rows_and_encode_into_match_encode_im_and_parquet_bytes() {
+        let nan_a = f32::from_bits(0x7fc0_0000);
+        let nan_b = f32::from_bits(0x7fc0_0001);
+        type FixtureRow = (u32, Vec<f32>, Vec<f32>, Vec<f32>);
+        let mut rows: Vec<FixtureRow> = vec![
+            // All-zero skeleton row first, empty row next (hits seam at small rg), single-row
+            // candidate, full non-zero trace, -0.0 and two distinct NaN payloads.
+            (
+                1,
+                vec![10.0, 11.0, 12.0, 13.0],
+                vec![0.0, 0.0, 0.0, 0.0],
+                vec![0.0, 0.0, 0.0, 0.0],
+            ),
+            (1, vec![], vec![], vec![]),
+            (
+                1,
+                vec![10.0, 11.0, 12.0, 13.0],
+                vec![-0.0, nan_a, 0.0, nan_b],
+                vec![0.81, 0.82, 0.0, 0.84],
+            ),
+            (
+                2,
+                vec![3.0, 4.0, 5.0],
+                vec![1.0, 2.0, 3.0],
+                vec![0.91, 0.92, 0.93],
+            ),
+        ];
+        for (cid, rt, it) in rows_fixture() {
+            let im = it
+                .iter()
+                .map(|&v| if v.to_bits() != 0 { 0.95 } else { 0.0 })
+                .collect();
+            rows.push((cid + 10, rt, it, im));
+        }
+
+        for with_im in [false, true] {
+            let opt = Optional {
+                im: with_im,
+                ..Optional::ALL
+            };
+            for rg in 1..=rows.len() + 1 {
+                let mut ref_enc = Encoder::new(rg);
+                let mut flat_enc = Encoder::new(rg);
+                let mut flat = FlatRows::with_capacity(rows.len(), Layout::V2, opt);
+                let mut expected = Vec::with_capacity(rows.len());
+                for (cid, rt, it, im) in &rows {
+                    let im_owned = with_im.then(|| im.clone());
+                    expected.push(
+                        ref_enc
+                            .encode_im(*cid, rt.clone(), it.clone(), im_owned)
+                            .unwrap(),
+                    );
+                    let im_slice = with_im.then_some(im.as_slice());
+                    flat_enc
+                        .encode_into(&mut flat, *cid, rt, it, im_slice)
+                        .unwrap();
+                }
+                assert_flat_offsets(&flat.rt_offsets, flat.rt_values.len(), rows.len(), "rt");
+                assert_flat_offsets(
+                    &flat.int_offsets,
+                    flat.int_values.len(),
+                    rows.len(),
+                    "intensity",
+                );
+                if with_im {
+                    assert_flat_offsets(&flat.im_offsets, flat.im_values.len(), rows.len(), "im");
+                } else {
+                    assert!(flat.im_offsets.is_empty() && flat.im_values.is_empty());
+                }
+                for (j, want) in expected.iter().enumerate() {
+                    let rt_s = &flat.rt_values
+                        [flat.rt_offsets[j] as usize..flat.rt_offsets[j + 1] as usize];
+                    let it_s = &flat.int_values
+                        [flat.int_offsets[j] as usize..flat.int_offsets[j + 1] as usize];
+                    assert_eq!(
+                        bits(rt_s),
+                        bits(&want.rt),
+                        "rt row={j} rg={rg} im={with_im}"
+                    );
+                    assert_eq!(
+                        bits(it_s),
+                        bits(&want.intensity),
+                        "intensity row={j} rg={rg} im={with_im}"
+                    );
+                    assert_eq!(
+                        flat.trace_offset[j], want.trace_offset,
+                        "offset row={j} rg={rg} im={with_im}"
+                    );
+                    assert_eq!(
+                        flat.trace_len[j], want.trace_len,
+                        "len row={j} rg={rg} im={with_im}"
+                    );
+                    if with_im {
+                        let im_s = &flat.im_values
+                            [flat.im_offsets[j] as usize..flat.im_offsets[j + 1] as usize];
+                        assert_eq!(
+                            bits(im_s),
+                            bits(&want.im),
+                            "im row={j} rg={rg} im={with_im}"
+                        );
+                    }
+                }
+            }
+        }
+
+        for layout in [Layout::V1, Layout::V2] {
+            for with_im in [false, true] {
+                for with_q1 in [false, true] {
+                    let opt = Optional {
+                        frag_mz: true,
+                        frag_obs_mz: true,
+                        im: with_im,
+                        q1_class: with_q1,
+                    };
+                    for rg in [1usize, 7, 64] {
+                        let mut nested = Rows::default();
+                        let mut flat = FlatRows::with_capacity(rows.len(), layout, opt);
+                        let mut n_enc = Encoder::new(rg);
+                        let mut f_enc = Encoder::new(rg);
+                        for (j, (cid, rt, it, im)) in rows.iter().enumerate() {
+                            let name = format!("y{}", j % 6);
+                            let fmz = 250.0 + j as f64 * 1.25;
+                            let obsmz = fmz + 1e-4;
+                            let pred = 1.0 / (j + 1) as f32;
+                            let q1 = if j % 4 == 3 { f32::NAN } else { (j % 3) as f32 };
+                            nested.cid.push(*cid);
+                            nested.name.push(name.clone());
+                            nested.frag_mz.push(fmz);
+                            nested.frag_obs_mz.push(obsmz);
+                            nested.predicted_intensity.push(pred);
+                            flat.cid.push(*cid);
+                            flat.name.push(name);
+                            flat.frag_mz.push(fmz);
+                            flat.frag_obs_mz.push(obsmz);
+                            flat.predicted_intensity.push(pred);
+                            if with_q1 {
+                                nested.q1_class.push(q1);
+                                flat.q1_class.push(q1);
+                            }
+                            let im_slice = with_im.then_some(im.as_slice());
+                            match layout {
+                                Layout::V1 => {
+                                    nested.rt.push(rt.clone());
+                                    nested.intensity.push(it.clone());
+                                    if with_im {
+                                        nested.im.push(im.clone());
+                                    }
+                                    flat.push_v1_trace(rt, it, im_slice).unwrap();
+                                }
+                                Layout::V2 => {
+                                    let e = n_enc
+                                        .encode_im(
+                                            *cid,
+                                            rt.clone(),
+                                            it.clone(),
+                                            with_im.then(|| im.clone()),
+                                        )
+                                        .unwrap();
+                                    nested.rt.push(e.rt);
+                                    nested.intensity.push(e.intensity);
+                                    nested.trace_offset.push(e.trace_offset);
+                                    nested.trace_len.push(e.trace_len);
+                                    if with_im {
+                                        nested.im.push(e.im);
+                                    }
+                                    f_enc
+                                        .encode_into(&mut flat, *cid, rt, it, im_slice)
+                                        .unwrap();
+                                }
+                            }
+                        }
+                        let nested_p = scratch(&format!(
+                            "t3c5_nested_{layout:?}_{with_im}_{with_q1}_{rg}.parquet"
+                        ));
+                        let flat_p = scratch(&format!(
+                            "t3c5_flat_{layout:?}_{with_im}_{with_q1}_{rg}.parquet"
+                        ));
+                        let mut wn = writer(&nested_p, rg, layout);
+                        wn.write_cols(nested.into_cols(layout, opt)).unwrap();
+                        wn.close().unwrap();
+                        let mut wf = writer(&flat_p, rg, layout);
+                        wf.write_cols(flat.into_cols(layout, opt)).unwrap();
+                        wf.close().unwrap();
+                        assert_eq!(
+                            std::fs::read(&flat_p).unwrap(),
+                            std::fs::read(&nested_p).unwrap(),
+                            "parquet bytes layout={layout:?} im={with_im} q1={with_q1} rg={rg}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encode_same_axis_into_and_shared_grid_axis_handle_seams_and_mixed_calls() {
+        struct Case {
+            cid: u32,
+            rt: Vec<f32>,
+            it: Vec<f32>,
+            im: Vec<f32>,
+            tok: Option<u64>,
+        }
+        let grid_a = vec![10.0, 11.0, 12.0, 13.0];
+        let grid_a_neg = vec![10.0, 11.0, 12.0, -13.0];
+        let grid_b = vec![10.0, 11.5, 12.0, 13.0];
+        let grid_c = vec![20.0, 21.0, 22.0];
+        let make = |cid: u32, rt: Vec<f32>, it: Vec<f32>, tok: Option<u64>| -> Case {
+            let im = it
+                .iter()
+                .map(|&v| if v.to_bits() != 0 { 0.9 } else { 0.0 })
+                .collect();
+            Case {
+                cid,
+                rt,
+                it,
+                im,
+                tok,
+            }
+        };
+        let cases = vec![
+            // Row 0-1: repeated shared grid (token 1).
+            make(1, grid_a.clone(), vec![0.0, 5.0, 7.0, 0.0], Some(1)),
+            make(1, grid_a.clone(), vec![1.0, 0.0, 0.0, 2.0], Some(1)),
+            // Row 2: empty row mid-candidate (and on seams at rg=1,2).
+            make(1, vec![], vec![], None),
+            // Row 3: skeleton row after empty (deduped unless seam).
+            make(1, grid_a.clone(), vec![0.0, 0.0, 0.0, 0.0], Some(1)),
+            // Row 4-5: untokenized identical bits preserves open_token = Some(1).
+            make(1, grid_a.clone(), vec![0.0, 3.0, 0.0, 0.0], None),
+            make(1, grid_a.clone(), vec![0.0, 0.0, 9.0, 0.0], Some(1)),
+            // Row 6-7: new token with identical bits updates open_token = Some(2).
+            make(1, grid_a.clone(), vec![2.0, 0.0, 0.0, 0.0], Some(2)),
+            make(1, grid_a.clone(), vec![0.0, 4.0, 0.0, 0.0], Some(2)),
+            // Row 8-9: untokenized overwrite clears open_token, so token 1 must re-emit.
+            make(1, grid_a_neg, vec![0.0, 0.0, 0.0, 8.0], None),
+            make(1, grid_a.clone(), vec![0.0, 1.0, 0.0, 0.0], Some(1)),
+            // Row 10-13: same cid with two distinct tokens & same-length axes
+            // (simulating extract.retain_top_peaks > 1).
+            make(2, grid_a.clone(), vec![0.0, 5.0, 0.0, 0.0], Some(10)),
+            make(2, grid_a.clone(), vec![6.0, 0.0, 0.0, 0.0], Some(10)),
+            make(2, grid_b.clone(), vec![0.0, 0.0, 7.0, 0.0], Some(11)),
+            make(2, grid_b.clone(), vec![0.0, 8.0, 0.0, 0.0], Some(11)),
+            // Row 14-16: length change + empty row carrying a token.
+            make(2, grid_c.clone(), vec![1.0, 2.0, 3.0], Some(12)),
+            make(2, vec![], vec![], Some(12)),
+            make(2, grid_c, vec![0.0, 9.0, 0.0], Some(12)),
+            // Row 17-18: new cid reusing an older token value must still emit its axis.
+            make(3, grid_a.clone(), vec![0.0, 0.0, 2.0, 0.0], Some(1)),
+            make(3, grid_a.clone(), vec![4.0, 0.0, 0.0, 0.0], Some(1)),
+        ];
+
+        for rg in 1..=cases.len() + 1 {
+            let mut ref_enc = Encoder::new(rg);
+            let mut flat_enc = Encoder::new(rg);
+            let mut mixed_enc = Encoder::new(rg);
+            let opt = Optional {
+                im: true,
+                ..Optional::ALL
+            };
+            let mut flat = FlatRows::with_capacity(cases.len(), Layout::V2, opt);
+            let mut shared_offs = Vec::new();
+            let mut shared_vals = Vec::new();
+            let mut shared_calls = 0usize;
+
+            let mut ref_rows = Vec::with_capacity(cases.len());
+            for (j, c) in cases.iter().enumerate() {
+                let want = ref_enc
+                    .encode_im(c.cid, c.rt.clone(), c.it.clone(), Some(c.im.clone()))
+                    .unwrap();
+                match c.tok {
+                    Some(tok) => flat_enc
+                        .encode_same_axis_into(&mut flat, c.cid, &c.rt, &c.it, Some(&c.im), tok)
+                        .unwrap(),
+                    None => flat_enc
+                        .encode_into(&mut flat, c.cid, &c.rt, &c.it, Some(&c.im))
+                        .unwrap(),
+                }
+                let trace_len = u32::try_from(c.rt.len()).unwrap();
+                let mixed_rt = match (j % 6, c.tok) {
+                    (0, _) => {
+                        mixed_enc
+                            .encode_im(c.cid, c.rt.clone(), c.it.clone(), Some(c.im.clone()))
+                            .unwrap()
+                            .rt
+                    }
+                    (1, _) | (2..=4, None) => mixed_enc
+                        .encode_pretrimmed_axis(c.cid, &c.rt, trace_len)
+                        .unwrap(),
+                    (2, Some(tok)) => mixed_enc
+                        .encode_shared_grid_axis(c.cid, &c.rt, trace_len, tok)
+                        .unwrap(),
+                    (3, Some(tok)) => {
+                        if mixed_enc
+                            .encode_shared_grid_axis_emit(c.cid, &c.rt, trace_len, tok)
+                            .unwrap()
+                        {
+                            c.rt.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    (4, Some(tok)) => {
+                        let start = shared_vals.len();
+                        mixed_enc
+                            .encode_shared_grid_axis_into(
+                                c.cid,
+                                &c.rt,
+                                trace_len,
+                                tok,
+                                &mut shared_offs,
+                                &mut shared_vals,
+                            )
+                            .unwrap();
+                        shared_calls += 1;
+                        shared_vals[start..].to_vec()
+                    }
+                    (5, tok) => {
+                        let mut tmp = FlatRows::default();
+                        match tok {
+                            Some(tok) => mixed_enc
+                                .encode_same_axis_into(
+                                    &mut tmp,
+                                    c.cid,
+                                    &c.rt,
+                                    &c.it,
+                                    Some(&c.im),
+                                    tok,
+                                )
+                                .unwrap(),
+                            None => mixed_enc
+                                .encode_into(&mut tmp, c.cid, &c.rt, &c.it, Some(&c.im))
+                                .unwrap(),
+                        }
+                        tmp.rt_values
+                    }
+                    _ => unreachable!(),
+                };
+                assert_eq!(bits(&mixed_rt), bits(&want.rt), "mixed rt row={j} rg={rg}");
+                ref_rows.push(want);
+            }
+            assert_flat_offsets(&flat.rt_offsets, flat.rt_values.len(), cases.len(), "rt");
+            assert_flat_offsets(
+                &flat.int_offsets,
+                flat.int_values.len(),
+                cases.len(),
+                "intensity",
+            );
+            assert_flat_offsets(&flat.im_offsets, flat.im_values.len(), cases.len(), "im");
+            if shared_calls > 0 {
+                assert_flat_offsets(
+                    &shared_offs,
+                    shared_vals.len(),
+                    shared_calls,
+                    "shared_grid_axis_into",
+                );
+            }
+            for (j, want) in ref_rows.iter().enumerate() {
+                let rt_s =
+                    &flat.rt_values[flat.rt_offsets[j] as usize..flat.rt_offsets[j + 1] as usize];
+                let it_s = &flat.int_values
+                    [flat.int_offsets[j] as usize..flat.int_offsets[j + 1] as usize];
+                let im_s =
+                    &flat.im_values[flat.im_offsets[j] as usize..flat.im_offsets[j + 1] as usize];
+                assert_eq!(bits(rt_s), bits(&want.rt), "same_axis rt row={j} rg={rg}");
+                assert_eq!(
+                    bits(it_s),
+                    bits(&want.intensity),
+                    "same_axis int row={j} rg={rg}"
+                );
+                assert_eq!(bits(im_s), bits(&want.im), "same_axis im row={j} rg={rg}");
+                assert_eq!(flat.trace_offset[j], want.trace_offset);
+                assert_eq!(flat.trace_len[j], want.trace_len);
+            }
+
+            if rg == cases.len() + 1 {
+                assert_eq!(bits(&ref_rows[9].rt), bits(&grid_a));
+                assert_eq!(bits(&ref_rows[12].rt), bits(&grid_b));
+                assert_eq!(bits(&ref_rows[17].rt), bits(&grid_a));
+                for idx in [1, 3, 5, 6, 7, 11, 13, 16, 18] {
+                    assert!(ref_rows[idx].rt.is_empty(), "row {idx} should dedup");
+                }
+            } else if rg == 3 {
+                // Row 3 starts row group 1 with identical cid and token: must re-emit.
+                assert_eq!(bits(&ref_rows[3].rt), bits(&grid_a));
+                assert_eq!(bits(&ref_rows[12].rt), bits(&grid_b));
+            }
+        }
+    }
+
+    #[test]
+    fn encode_into_and_push_v1_trace_errors_are_atomic() {
+        let snap = |r: &FlatRows| {
+            (
+                r.rt_offsets.len(),
+                r.rt_values.len(),
+                r.int_offsets.len(),
+                r.int_values.len(),
+                r.im_offsets.len(),
+                r.im_values.len(),
+                r.trace_offset.len(),
+                r.trace_len.len(),
+            )
+        };
+
+        // Reference error messages from encode_im.
+        let im_len_msg = Encoder::new(4)
+            .encode_im(5, vec![1.0, 2.0], vec![1.0, 2.0], Some(vec![0.9]))
+            .unwrap_err()
+            .to_string();
+        let rt_len_msg = Encoder::new(4)
+            .encode_im(5, vec![1.0, 2.0], vec![1.0], None)
+            .unwrap_err()
+            .to_string();
+
+        // Mid-group errors leave row, open, open_token, and FlatRows unchanged.
+        let mut ref_enc = Encoder::new(2);
+        let mut enc = Encoder::new(2);
+        let mut rows = FlatRows::default();
+        ref_enc
+            .encode_im(5, vec![1.0, 2.0], vec![0.0, 3.0], Some(vec![0.0, 0.9]))
+            .unwrap();
+        enc.encode_same_axis_into(
+            &mut rows,
+            5,
+            &[1.0, 2.0],
+            &[0.0, 3.0],
+            Some(&[0.0, 0.9]),
+            77,
+        )
+        .unwrap();
+        let before = snap(&rows);
+
+        assert_eq!(
+            enc.encode_into(&mut rows, 5, &[1.0, 2.0], &[1.0, 2.0], Some(&[0.9]))
+                .unwrap_err()
+                .to_string(),
+            im_len_msg
+        );
+        assert_eq!(
+            enc.encode_into(&mut rows, 5, &[1.0, 2.0], &[1.0], None)
+                .unwrap_err()
+                .to_string(),
+            rt_len_msg
+        );
+        assert!(enc
+            .encode_same_axis_into(&mut rows, 5, &[1.0, 2.0], &[4.0, 5.0], None, 77)
+            .is_err());
+        assert!(enc.encode_im(5, vec![1.0, 2.0], vec![1.0], None).is_err());
+        assert!(enc.encode_pretrimmed_axis(5, &[1.0, 2.0], 1).is_err());
+        assert!(enc.encode_shared_grid_axis(5, &[1.0, 2.0], 1, 77).is_err());
+        assert!(enc
+            .encode_shared_grid_axis_emit(5, &[1.0, 2.0], 1, 77)
+            .is_err());
+        let (mut dummy_offs, mut dummy_vals) = (Vec::new(), Vec::new());
+        assert!(enc
+            .encode_shared_grid_axis_into(5, &[1.0, 2.0], 1, 77, &mut dummy_offs, &mut dummy_vals)
+            .is_err());
+        assert!(dummy_offs.is_empty() && dummy_vals.is_empty());
+        assert_eq!(snap(&rows), before);
+
+        // Next valid row is still row 1 (deduped against row 0), then row 2 hits the seam.
+        let want1 = ref_enc
+            .encode_im(5, vec![1.0, 2.0], vec![4.0, 0.0], Some(vec![0.8, 0.0]))
+            .unwrap();
+        assert!(want1.rt.is_empty());
+        enc.encode_same_axis_into(
+            &mut rows,
+            5,
+            &[1.0, 2.0],
+            &[4.0, 0.0],
+            Some(&[0.8, 0.0]),
+            77,
+        )
+        .unwrap();
+        let rt1 = &rows.rt_values[rows.rt_offsets[1] as usize..rows.rt_offsets[2] as usize];
+        assert_eq!(bits(rt1), bits(&want1.rt));
+
+        // Errors right at the seam (row == 2, rg == 2) leave row and seam intact.
+        let before_seam = snap(&rows);
+        assert!(enc.encode_im(5, vec![1.0, 2.0], vec![1.0], None).is_err());
+        assert!(enc
+            .encode_same_axis_into(&mut rows, 5, &[1.0, 2.0], &[1.0, 2.0], Some(&[0.9]), 77)
+            .is_err());
+        assert!(enc
+            .encode_shared_grid_axis_into(5, &[1.0, 2.0], 1, 77, &mut dummy_offs, &mut dummy_vals)
+            .is_err());
+        assert_eq!(snap(&rows), before_seam);
+        let want2 = ref_enc
+            .encode_im(5, vec![1.0, 2.0], vec![7.0, 0.0], Some(vec![0.7, 0.0]))
+            .unwrap();
+        assert_eq!(bits(&want2.rt), bits(&[1.0, 2.0]));
+        enc.encode_same_axis_into(
+            &mut rows,
+            5,
+            &[1.0, 2.0],
+            &[7.0, 0.0],
+            Some(&[0.7, 0.0]),
+            77,
+        )
+        .unwrap();
+        let rt2 = &rows.rt_values[rows.rt_offsets[2] as usize..rows.rt_offsets[3] as usize];
+        assert_eq!(bits(rt2), bits(&want2.rt));
+
+        // None followed by Some, and empty Some(&[]) followed by None (encode_into).
+        let mut enc_no_im = Encoder::new(4);
+        let mut no_im = FlatRows::default();
+        enc_no_im
+            .encode_into(&mut no_im, 1, &[1.0], &[2.0], None)
+            .unwrap();
+        let s = snap(&no_im);
+        assert!(enc_no_im
+            .encode_into(&mut no_im, 1, &[1.0], &[2.0], Some(&[0.9]))
+            .is_err());
+        assert_eq!(snap(&no_im), s);
+        enc_no_im
+            .encode_into(&mut no_im, 1, &[1.0], &[3.0], None)
+            .unwrap();
+
+        let mut enc_empty_im = Encoder::new(4);
+        let mut empty_im = FlatRows::default();
+        enc_empty_im
+            .encode_into(&mut empty_im, 1, &[], &[], Some(&[]))
+            .unwrap();
+        let s = snap(&empty_im);
+        assert!(enc_empty_im
+            .encode_into(&mut empty_im, 1, &[1.0], &[2.0], None)
+            .is_err());
+        assert_eq!(snap(&empty_im), s);
+
+        // push_v1_trace error atomicity.
+        let mut v1 = FlatRows::default();
+        v1.push_v1_trace(&[1.0, 2.0], &[3.0, 4.0], None).unwrap();
+        let s = snap(&v1);
+        assert!(v1
+            .push_v1_trace(&[1.0, 2.0], &[3.0, 4.0], Some(&[0.9]))
+            .is_err());
+        assert!(v1
+            .push_v1_trace(&[1.0, 2.0], &[3.0, 4.0], Some(&[0.9, 1.0]))
+            .is_err());
+        assert!(v1.push_v1_trace(&[1.0, 2.0], &[3.0], None).is_err());
+        assert_eq!(snap(&v1), s);
+
+        let mut v1_im = FlatRows::default();
+        v1_im.push_v1_trace(&[], &[], Some(&[])).unwrap();
+        let s = snap(&v1_im);
+        assert!(v1_im.push_v1_trace(&[1.0], &[2.0], None).is_err());
+        assert!(v1_im
+            .push_v1_trace(&[1.0], &[2.0], Some(&[0.9, 1.0]))
+            .is_err());
+        assert_eq!(snap(&v1_im), s);
+    }
+
+    #[test]
+    fn empty_flat_rows_and_rewrite_without_optional_mz_columns_match_bytes() {
+        for layout in [Layout::V1, Layout::V2] {
+            for with_im in [false, true] {
+                for with_q1 in [false, true] {
+                    for with_mz in [false, true] {
+                        let opt = Optional {
+                            frag_mz: with_mz,
+                            frag_obs_mz: with_mz,
+                            im: with_im,
+                            q1_class: with_q1,
+                        };
+                        let nested_p = scratch(&format!(
+                            "t3c5_empty_n_{layout:?}_{with_im}_{with_q1}_{with_mz}.parquet"
+                        ));
+                        let flat_p = scratch(&format!(
+                            "t3c5_empty_f_{layout:?}_{with_im}_{with_q1}_{with_mz}.parquet"
+                        ));
+                        let mut wn = writer(&nested_p, 16, layout);
+                        wn.write_cols(Rows::default().into_cols(layout, opt))
+                            .unwrap();
+                        wn.close().unwrap();
+                        let mut wf = writer(&flat_p, 16, layout);
+                        wf.write_cols(FlatRows::default().into_cols(layout, opt))
+                            .unwrap();
+                        wf.close().unwrap();
+                        assert_eq!(
+                            std::fs::read(&flat_p).unwrap(),
+                            std::fs::read(&nested_p).unwrap(),
+                            "empty layout={layout:?} im={with_im} q1={with_q1} mz={with_mz}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Source table without frag_mz or frag_obs_mz round-trips through rewrite cleanly.
+        let no_mz = Optional {
+            frag_mz: false,
+            frag_obs_mz: false,
+            im: false,
+            q1_class: false,
+        };
+        let fixture = rows_fixture();
+        let src = scratch("t3c5_nomz_v1.parquet");
+        let mut flat = FlatRows::with_capacity(fixture.len(), Layout::V1, no_mz);
+        for (i, (cid, rt, it)) in fixture.iter().enumerate() {
+            flat.cid.push(*cid);
+            flat.name.push(format!("b{i}"));
+            flat.predicted_intensity.push(0.5 + i as f32);
+            flat.push_v1_trace(rt, it, None).unwrap();
+        }
+        let expected_trace_bytes = (flat.rt_offsets.len() + flat.int_offsets.len())
+            * std::mem::size_of::<i64>()
+            + (flat.rt_values.len() + flat.int_values.len()) * std::mem::size_of::<f32>();
+        let expected_uncompressed = expected_trace_bytes
+            + flat.cid.len() * std::mem::size_of::<u32>()
+            + flat.predicted_intensity.len() * std::mem::size_of::<f32>()
+            + flat.name.len() * std::mem::size_of::<i32>()
+            + flat.name.iter().map(String::len).sum::<usize>();
+        assert_eq!(flat.trace_bytes(), expected_trace_bytes);
+        assert_eq!(flat.uncompressed_bytes(), expected_uncompressed);
+
+        let mut w = writer(&src, 16, Layout::V1);
+        w.write_cols(flat.into_cols(Layout::V1, no_mz)).unwrap();
+        w.close().unwrap();
+
+        for rg in [3usize, 64] {
+            let v2 = scratch(&format!("t3c5_nomz_v2_{rg}.parquet"));
+            let back = scratch(&format!("t3c5_nomz_back_{rg}.parquet"));
+            assert_eq!(
+                rewrite(&src, &v2, Layout::V2, rg).unwrap(),
+                fixture.len() as u64
+            );
+            let tf = TableFile::open(&v2).unwrap();
+            assert_eq!(Optional::of(&tf), no_mz);
+            assert_eq!(Layout::of(&tf).unwrap(), Layout::V2);
+            rewrite(&v2, &back, Layout::V1, 64).unwrap();
+            let tf_back = TableFile::open(&back).unwrap();
+            assert_eq!(Optional::of(&tf_back), no_mz);
+            let mut got = Vec::new();
+            for_each_row(&tf_back, |r| {
+                assert!(r.frag_mz.is_none() && r.frag_obs_mz.is_none());
+                got.push((
+                    r.cid,
+                    r.name.to_string(),
+                    r.predicted_intensity.to_bits(),
+                    bits(r.rt),
+                    bits(r.intensity),
+                ));
+                Ok(())
+            })
+            .unwrap();
+            for (i, (cid, rt, it)) in fixture.iter().enumerate() {
+                assert_eq!(
+                    got[i],
+                    (
+                        *cid,
+                        format!("b{i}"),
+                        (0.5 + i as f32).to_bits(),
+                        bits(rt),
+                        bits(it)
+                    ),
+                    "row {i} rg={rg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn row_groups_in_flight_budget_and_estimate_matrix() {
+        assert_eq!(ROW_GROUP_ROWS, 1 << 16);
+        assert_eq!(ROW_GROUPS_IN_FLIGHT, 16);
+        assert_eq!(WRITER_IN_FLIGHT_MAX_GROUPS, 8);
+        assert_eq!(WRITER_IN_FLIGHT_TARGET_BYTES, 512 << 20);
+        assert_eq!(DEFAULT_ROW_GROUP_EST_BYTES, 32 << 20);
+
+        let opt_4d = Optional {
+            im: true,
+            ..Optional::ALL
+        };
+        let opt_q1 = Optional {
+            q1_class: true,
+            ..Optional::ALL
+        };
+        let opt_minimal = Optional {
+            frag_mz: false,
+            frag_obs_mz: false,
+            im: false,
+            q1_class: false,
+        };
+        assert_eq!(
+            estimate_row_group_bytes(ROW_GROUP_ROWS, 60, 60, Layout::V1, Optional::ALL),
+            34_865_152
+        );
+        assert_eq!(
+            estimate_row_group_bytes(ROW_GROUP_ROWS, 6, 26, Layout::V2, Optional::ALL),
+            12_320_768
+        );
+        assert_eq!(
+            estimate_row_group_bytes(ROW_GROUP_ROWS, 6, 26, Layout::V2, opt_4d),
+            19_660_800
+        );
+        assert_eq!(
+            estimate_row_group_bytes(ROW_GROUP_ROWS, 54, 108, Layout::V2, Optional::ALL),
+            46_399_488
+        );
+        assert_eq!(
+            estimate_row_group_bytes(ROW_GROUP_ROWS, 20, 200, Layout::V2, opt_4d),
+            114_556_928
+        );
+        assert_eq!(
+            estimate_row_group_bytes(ROW_GROUP_ROWS, 54, 540, Layout::V2, Optional::ALL),
+            159_645_696
+        );
+        assert_eq!(
+            estimate_row_group_bytes(ROW_GROUP_ROWS, 40, 400, Layout::V2, opt_4d),
+            224_657_408
+        );
+        assert_eq!(
+            estimate_row_group_bytes(ROW_GROUP_ROWS, 540, 540, Layout::V1, Optional::ALL),
+            286_523_392
+        );
+        assert_eq!(
+            estimate_row_group_bytes(ROW_GROUP_ROWS, 60, 60, Layout::V1, opt_q1),
+            34_865_152 + ROW_GROUP_ROWS * std::mem::size_of::<f32>()
+        );
+        assert_eq!(
+            estimate_row_group_bytes(ROW_GROUP_ROWS, 60, 60, Layout::V1, opt_minimal),
+            34_865_152 - ROW_GROUP_ROWS * 2 * std::mem::size_of::<f64>()
+        );
+        assert_eq!(
+            estimate_row_group_bytes(0, 100, 100, Layout::V2, Optional::ALL),
+            0
+        );
+        assert_eq!(
+            estimate_row_group_bytes(
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                Layout::V2,
+                Optional {
+                    frag_mz: true,
+                    frag_obs_mz: true,
+                    im: true,
+                    q1_class: true,
+                },
+            ),
+            usize::MAX
+        );
+
+        let chains = [0usize, 1, 2, 4, 8, 16];
+        let matrix: [(usize, [usize; 6]); 9] = [
+            (0, [8, 8, 8, 4, 2, 1]),
+            ((114 * (1 << 20)) / 10, [8, 8, 8, 8, 5, 2]),
+            ((184 * (1 << 20)) / 10, [8, 8, 8, 6, 3, 1]),
+            (20 << 20, [8, 8, 8, 6, 3, 1]),
+            (44 << 20, [8, 8, 5, 2, 1, 1]),
+            (109 << 20, [4, 4, 2, 1, 1, 1]),
+            (152 << 20, [3, 3, 1, 1, 1, 1]),
+            (214 << 20, [2, 2, 1, 1, 1, 1]),
+            (273 << 20, [1, 1, 1, 1, 1, 1]),
+        ];
+        for (est_rg_bytes, want_at_8) in matrix {
+            for threads in [0usize, 1, 4, 8, 16] {
+                let cap = threads.clamp(1, WRITER_IN_FLIGHT_MAX_GROUPS);
+                for (c, &want8) in chains.iter().zip(&want_at_8) {
+                    let got = row_groups_in_flight_for_bytes(est_rg_bytes, threads, *c);
+                    assert_eq!(
+                        got,
+                        want8.min(cap),
+                        "rg={est_rg_bytes} threads={threads} chains={c}"
+                    );
+                    assert_eq!(
+                        row_groups_in_flight_for_budget(est_rg_bytes, 0, threads, *c),
+                        1,
+                        "target=0 rg={est_rg_bytes} threads={threads} chains={c}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            row_groups_in_flight_for_budget(20 << 20, 128 << 20, 8, 1),
+            6
+        );
+        assert_eq!(
+            row_groups_in_flight_for_budget(20 << 20, 128 << 20, 8, 2),
+            3
+        );
+        assert_eq!(
+            row_groups_in_flight_for_budget(20 << 20, 128 << 20, 8, 4),
+            1
+        );
     }
 }

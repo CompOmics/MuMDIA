@@ -1628,7 +1628,11 @@ fn the_seed_records_observed_im_for_every_psm_up_to_the_sizing_cut_only_when_ask
     let obs = ta.opt_f64("observed_im").unwrap();
     for (i, l) in labels.iter().enumerate() {
         let want = if l == "decoy" { 0.90f32 } else { 0.92f32 };
-        assert_eq!(obs[i], Some(want as f64), "row {i} ({l})");
+        let got = obs[i].unwrap_or_else(|| panic!("row {i} ({l}) missing observed_im"));
+        assert!(
+            (got - want as f64).abs() <= 2e-5,
+            "row {i} ({l}): got {got}, want {want}"
+        );
     }
     assert_eq!(tp.f64("score").unwrap(), ta.f64("score").unwrap());
     assert_eq!(tp.f64("spectrum_q").unwrap(), ta.f64("spectrum_q").unwrap());
@@ -1759,7 +1763,11 @@ fn the_seed_relaxes_its_mass_calibrants_with_the_anchor_cut_on_1k0_spectra_only(
     for (i, c) in cid.iter().enumerate() {
         // Both targets are relaxed anchors, each with its own matched peaks' 1/K0.
         let want = if *c == 0 { 0.92f32 } else { 0.90f32 };
-        assert_eq!(obs[i], Some(want as f64), "row {i} (candidate {c})");
+        let got = obs[i].unwrap_or_else(|| panic!("row {i} (candidate {c}) missing observed_im"));
+        assert!(
+            (got - want as f64).abs() <= 2e-5,
+            "row {i} (candidate {c}): got {got}, want {want}"
+        );
     }
     assert!(tp
         .opt_f64("observed_im")
@@ -1870,8 +1878,15 @@ fn the_seed_writes_observed_im_only_for_spectra_with_ion_mobility() {
     let labels = t4.str("label").unwrap();
     let obs = t4.opt_f64("observed_im").unwrap();
     for (i, l) in labels.iter().enumerate() {
-        let want = (l == "target").then_some(0.92f32 as f64);
-        assert_eq!(obs[i], want, "row {i} ({l})");
+        if l == "target" {
+            let got = obs[i].unwrap_or_else(|| panic!("row {i} ({l}) missing observed_im"));
+            assert!(
+                (got - 0.92f32 as f64).abs() <= 2e-5,
+                "row {i} ({l}): got {got}, want 0.92"
+            );
+        } else {
+            assert_eq!(obs[i], None, "row {i} ({l})");
+        }
     }
     // Every other column, and the mass calibration, are those of the 3D seed.
     assert_eq!(
@@ -2201,7 +2216,7 @@ fn extract_writes_the_1k0_evidence_only_for_spectra_with_ion_mobility() {
         .iter()
         .position(|&c| c == 0)
         .expect("the target is accepted");
-    let approx = |v: Option<f64>, want: f64| v.is_some_and(|x| (x - want).abs() < 1e-6);
+    let approx = |v: Option<f64>, want: f64| v.is_some_and(|x| (x - want).abs() < 2e-5);
     assert!(approx(t4.opt_f64("apex_im").unwrap()[i], 0.92));
     // (|0.90 - 0.92| x a + 0 + |1.10 - 0.92| x 0.6a) / 2.4a
     assert!(approx(

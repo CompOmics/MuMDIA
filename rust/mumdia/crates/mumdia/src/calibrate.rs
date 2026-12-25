@@ -100,11 +100,27 @@ impl Loess {
     /// residuals, so a few gross outliers (false anchors) cannot pull the curve. 0 is
     /// exactly [`Loess::fit`].
     pub fn fit_robust(xs: &[f64], ys: &[f64], span: f64, grid_n: usize, iters: usize) -> Loess {
-        let (slope, intercept) = linear_fit(xs, ys);
-        // sort points by x
         let mut idx: Vec<usize> = (0..xs.len()).collect();
         idx.sort_by(|&a, &b| xs[a].total_cmp(&xs[b]));
         let sx: Vec<f64> = idx.iter().map(|&i| xs[i]).collect();
+        Self::fit_robust_presorted(xs, ys, &idx, &sx, span, grid_n, iters)
+    }
+
+    /// [`Loess::fit_robust`] reusing precomputed `idx` (stable sort order of `xs` by
+    /// `total_cmp`) and `sx` (`idx.iter().map(|&i| xs[i])`). `linear_fit(xs, ys)` still runs
+    /// in original `xs`/`ys` order so every floating-point sum is bit-identical.
+    pub(crate) fn fit_robust_presorted(
+        xs: &[f64],
+        ys: &[f64],
+        idx: &[usize],
+        sx: &[f64],
+        span: f64,
+        grid_n: usize,
+        iters: usize,
+    ) -> Loess {
+        debug_assert_eq!(idx.len(), xs.len());
+        debug_assert_eq!(sx.len(), xs.len());
+        let (slope, intercept) = linear_fit(xs, ys);
         let sy: Vec<f64> = idx.iter().map(|&i| ys[i]).collect();
         let n = sx.len();
         let gn = grid_n.max(2);
@@ -127,12 +143,41 @@ impl Loess {
         }
         let k = ((span * n as f64).ceil() as usize).clamp(3, n);
         let mut rw = vec![1.0f64; n];
+        // Contiguous runs sharing identical `sx[i].to_bits()` (including -0.0 vs +0.0)
+        // produce bit-identical `local_linear_w` fits, so evaluate each run once.
+        let uniq_starts: Vec<usize> = if iters > 0 {
+            let mut u = Vec::with_capacity(n + 1);
+            for i in 0..n {
+                if i == 0 || sx[i].to_bits() != sx[i - 1].to_bits() {
+                    u.push(i);
+                }
+            }
+            u.push(n);
+            u
+        } else {
+            Vec::new()
+        };
+        let mut resid = if iters > 0 {
+            vec![0.0f64; n]
+        } else {
+            Vec::new()
+        };
         for _ in 0..iters {
-            // Each residual is one serial local fit; parallel over points, order kept.
-            let resid: Vec<f64> = (0..n)
+            let n_uniq = uniq_starts.len() - 1;
+            let yhats: Vec<f64> = (0..n_uniq)
                 .into_par_iter()
-                .map(|i| sy[i] - local_linear_w(&sx, &sy, Some(&rw), sx[i], k, slope, intercept))
+                .map(|u| {
+                    let a = uniq_starts[u];
+                    local_linear_w(sx, &sy, Some(&rw), sx[a], k, slope, intercept)
+                })
                 .collect();
+            for (u, &yhat) in yhats.iter().enumerate() {
+                let a = uniq_starts[u];
+                let b = uniq_starts[u + 1];
+                for q in a..b {
+                    resid[q] = sy[q] - yhat;
+                }
+            }
             let abs: Vec<f64> = resid.iter().map(|r| r.abs()).collect();
             let s = percentile(&abs, 0.5);
             if !(s.is_finite() && s > 0.0) {
@@ -155,7 +200,7 @@ impl Loess {
             .collect();
         let grid_y: Vec<f64> = grid_x
             .par_iter()
-            .map(|&x| local_linear_w(&sx, &sy, rw, x, k, slope, intercept))
+            .map(|&x| local_linear_w(sx, &sy, rw, x, k, slope, intercept))
             .collect();
         let (lo_slope, hi_slope) = boundary_slopes(&grid_x, &grid_y, slope);
         Loess {
@@ -256,46 +301,87 @@ fn local_linear_w(
     intercept: f64,
 ) -> f64 {
     let n = sx.len();
-    // find window of k nearest by walking from the insertion point
-    let mut lo = sx.partition_point(|&x| x < x0);
-    let mut hi = lo;
-    let mut count = 0;
-    while count < k && (lo > 0 || hi < n) {
-        let take_left = if hi >= n {
-            true
-        } else if lo == 0 {
-            false
-        } else {
-            (x0 - sx[lo - 1]) <= (sx[hi] - x0)
-        };
-        if take_left {
-            lo -= 1;
-        } else {
-            hi += 1;
+    let k = k.min(n);
+    // Find window of `k` nearest points: O(log k) binary search when all x values are
+    // finite and sorted by `total_cmp`; verbatim greedy fallback for non-finite inputs.
+    let (lo, hi) = if x0.is_finite() && !sx.is_empty() && sx[0].is_finite() && sx[n - 1].is_finite()
+    {
+        let p = sx.partition_point(|&x| x < x0);
+        let left_min = k.saturating_sub(n - p);
+        let left_max = k.min(p);
+        let mut l_lo = left_min;
+        let mut l_hi = left_max;
+        while l_lo < l_hi {
+            let mid = l_lo + (l_hi - l_lo) / 2;
+            // `mid < left_max <= p` => `p - 1 - mid` in `0..p`.
+            // `mid >= left_min >= k - (n - p)` => `p + k - 1 - mid < n`.
+            let d_left = x0 - sx[p - 1 - mid];
+            let d_right = sx[p + (k - 1 - mid)] - x0;
+            if d_left <= d_right {
+                l_lo = mid + 1;
+            } else {
+                l_hi = mid;
+            }
         }
-        count += 1;
-    }
+        (p - l_lo, p + (k - l_lo))
+    } else {
+        let mut lo = sx.partition_point(|&x| x < x0);
+        let mut hi = lo;
+        let mut count = 0;
+        while count < k && (lo > 0 || hi < n) {
+            let take_left = if hi >= n {
+                true
+            } else if lo == 0 {
+                false
+            } else {
+                (x0 - sx[lo - 1]) <= (sx[hi] - x0)
+            };
+            if take_left {
+                lo -= 1;
+            } else {
+                hi += 1;
+            }
+            count += 1;
+        }
+        (lo, hi)
+    };
     let dmax = ((x0 - sx[lo]).abs())
         .max((sx[hi - 1] - x0).abs())
         .max(1e-12);
     let (mut sw, mut swx, mut swy, mut swxx, mut swxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
-    for i in lo..hi {
-        let d = (sx[i] - x0).abs() / dmax;
-        let w = if d < 1.0 {
-            let t = 1.0 - d * d * d;
-            t * t * t
-        } else {
-            0.0
-        };
-        let w = match rw {
-            Some(r) => w * r[i],
-            None => w,
-        };
-        sw += w;
-        swx += w * sx[i];
-        swy += w * sy[i];
-        swxx += w * sx[i] * sx[i];
-        swxy += w * sx[i] * sy[i];
+    match rw {
+        Some(r) => {
+            for i in lo..hi {
+                let d = (sx[i] - x0).abs() / dmax;
+                let w = if d < 1.0 {
+                    let t = 1.0 - d * d * d;
+                    t * t * t
+                } else {
+                    0.0
+                } * r[i];
+                sw += w;
+                swx += w * sx[i];
+                swy += w * sy[i];
+                swxx += w * sx[i] * sx[i];
+                swxy += w * sx[i] * sy[i];
+            }
+        }
+        None => {
+            for i in lo..hi {
+                let d = (sx[i] - x0).abs() / dmax;
+                let w = if d < 1.0 {
+                    let t = 1.0 - d * d * d;
+                    t * t * t
+                } else {
+                    0.0
+                };
+                sw += w;
+                swx += w * sx[i];
+                swy += w * sy[i];
+                swxx += w * sx[i] * sx[i];
+                swxy += w * sx[i] * sy[i];
+            }
+        }
     }
     let denom = sw * swxx - swx * swx;
     if sw < 1e-12 || denom.abs() < 1e-12 {
@@ -550,5 +636,268 @@ mod tests {
         let keep = x_domain_inliers(&xs);
         assert!(keep[..1000].iter().all(|k| *k));
         assert!(keep[1000..].iter().all(|k| !*k));
+    }
+
+    /// Verbatim greedy reference matching the pre-optimization `local_linear_w` window search.
+    fn local_linear_w_greedy_ref(
+        sx: &[f64],
+        sy: &[f64],
+        rw: Option<&[f64]>,
+        x0: f64,
+        k: usize,
+        slope: f64,
+        intercept: f64,
+    ) -> f64 {
+        let n = sx.len();
+        let mut lo = sx.partition_point(|&x| x < x0);
+        let mut hi = lo;
+        let mut count = 0;
+        while count < k && (lo > 0 || hi < n) {
+            let take_left = if hi >= n {
+                true
+            } else if lo == 0 {
+                false
+            } else {
+                (x0 - sx[lo - 1]) <= (sx[hi] - x0)
+            };
+            if take_left {
+                lo -= 1;
+            } else {
+                hi += 1;
+            }
+            count += 1;
+        }
+        let dmax = ((x0 - sx[lo]).abs())
+            .max((sx[hi - 1] - x0).abs())
+            .max(1e-12);
+        let (mut sw, mut swx, mut swy, mut swxx, mut swxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for i in lo..hi {
+            let d = (sx[i] - x0).abs() / dmax;
+            let w = if d < 1.0 {
+                let t = 1.0 - d * d * d;
+                t * t * t
+            } else {
+                0.0
+            };
+            let w = match rw {
+                Some(r) => w * r[i],
+                None => w,
+            };
+            sw += w;
+            swx += w * sx[i];
+            swy += w * sy[i];
+            swxx += w * sx[i] * sx[i];
+            swxy += w * sx[i] * sy[i];
+        }
+        let denom = sw * swxx - swx * swx;
+        if sw < 1e-12 || denom.abs() < 1e-12 {
+            return slope * x0 + intercept;
+        }
+        let b = (sw * swxy - swx * swy) / denom;
+        let a = (swy - b * swx) / sw;
+        a + b * x0
+    }
+
+    /// Reference `Loess::fit_robust` without duplicate-`x` deduplication.
+    fn fit_robust_no_dedup_ref(
+        xs: &[f64],
+        ys: &[f64],
+        span: f64,
+        grid_n: usize,
+        iters: usize,
+    ) -> Loess {
+        let (slope, intercept) = linear_fit(xs, ys);
+        let mut idx: Vec<usize> = (0..xs.len()).collect();
+        idx.sort_by(|&a, &b| xs[a].total_cmp(&xs[b]));
+        let sx: Vec<f64> = idx.iter().map(|&i| xs[i]).collect();
+        let sy: Vec<f64> = idx.iter().map(|&i| ys[i]).collect();
+        let n = sx.len();
+        let gn = grid_n.max(2);
+        if n < 4 {
+            let (lo, hi) = (
+                sx.first().cloned().unwrap_or(0.0),
+                sx.last().cloned().unwrap_or(1.0),
+            );
+            let grid_x: Vec<f64> = (0..gn)
+                .map(|k| lo + (hi - lo) * k as f64 / (gn - 1) as f64)
+                .collect();
+            let grid_y: Vec<f64> = grid_x.iter().map(|&x| slope * x + intercept).collect();
+            return Loess {
+                grid_x,
+                grid_y,
+                lo_slope: slope,
+                hi_slope: slope,
+            };
+        }
+        let k = ((span * n as f64).ceil() as usize).clamp(3, n);
+        let mut rw = vec![1.0f64; n];
+        for _ in 0..iters {
+            let resid: Vec<f64> = (0..n)
+                .map(|i| {
+                    sy[i]
+                        - local_linear_w_greedy_ref(&sx, &sy, Some(&rw), sx[i], k, slope, intercept)
+                })
+                .collect();
+            let abs: Vec<f64> = resid.iter().map(|r| r.abs()).collect();
+            let s = percentile(&abs, 0.5);
+            if !(s.is_finite() && s > 0.0) {
+                break;
+            }
+            for (w, r) in rw.iter_mut().zip(&resid) {
+                let u = r / (6.0 * s);
+                *w = if u.abs() < 1.0 {
+                    (1.0 - u * u).powi(2)
+                } else {
+                    0.0
+                };
+            }
+        }
+        let rw = (iters > 0).then_some(&rw[..]);
+        let (lo, hi) = (sx[0], sx[n - 1]);
+        let grid_x: Vec<f64> = (0..gn)
+            .map(|g| lo + (hi - lo) * g as f64 / (gn - 1) as f64)
+            .collect();
+        let grid_y: Vec<f64> = grid_x
+            .iter()
+            .map(|&x| local_linear_w_greedy_ref(&sx, &sy, rw, x, k, slope, intercept))
+            .collect();
+        let (lo_slope, hi_slope) = boundary_slopes(&grid_x, &grid_y, slope);
+        Loess {
+            grid_x,
+            grid_y,
+            lo_slope,
+            hi_slope,
+        }
+    }
+
+    #[test]
+    fn local_linear_w_binary_search_and_dedup_match_greedy_reference_bits() {
+        // Explicit edge cases: p == 0, p == n, k == n, duplicates, equidistant ties, -0.0/+0.0, NaN.
+        let cases: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = vec![
+            (
+                vec![0.0, 1.0, 2.0, 3.0, 4.0],
+                vec![1.0, 2.5, 1.5, 4.0, 3.5],
+                vec![-5.0, 0.0, 1.5, 2.0, 3.0, 4.0, 10.0, f64::NAN],
+            ),
+            (
+                vec![1.0, 1.0, 3.0, 3.0, 5.0, 5.0],
+                vec![2.0, 4.0, 1.0, 6.0, 3.0, 5.0],
+                vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            ),
+            (
+                vec![-1.0, -0.0, 0.0, 0.0, 1.0],
+                vec![1.0, 2.0, 3.0, 4.0, 5.0],
+                vec![-1.0, -0.0, 0.0, 0.5, 1.0],
+            ),
+            (
+                vec![0.0, 1.0, 2.0, f64::INFINITY, f64::NAN],
+                vec![1.0, 2.0, 3.0, 4.0, 5.0],
+                vec![0.0, 1.0, 2.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN],
+            ),
+        ];
+        for (ci, (sx, sy, queries)) in cases.iter().enumerate() {
+            let rw: Vec<f64> = (0..sx.len())
+                .map(|i| 0.25 + 0.15 * (i % 5) as f64)
+                .collect();
+            let (slope, intercept) = linear_fit(sx, sy);
+            for k in [1usize, 2, 3, sx.len()] {
+                let k = k.min(sx.len());
+                for &x0 in queries {
+                    for weights in [None, Some(rw.as_slice())] {
+                        let got = local_linear_w(sx, sy, weights, x0, k, slope, intercept);
+                        let want =
+                            local_linear_w_greedy_ref(sx, sy, weights, x0, k, slope, intercept);
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "case={ci} k={k} x0={x0:?} weighted={}",
+                            weights.is_some()
+                        );
+                    }
+                }
+            }
+        }
+
+        // 50 deterministic randomized arrays.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for trial in 0..50usize {
+            let n = 4 + (next_u64() as usize % 37);
+            let mut sx: Vec<f64> = (0..n)
+                .map(|_| {
+                    let b = (next_u64() % 11) as f64;
+                    if next_u64() % 7 == 0 {
+                        b
+                    } else {
+                        b + (next_u64() % 100) as f64 * 0.01
+                    }
+                })
+                .collect();
+            sx.sort_by(|a, b| a.total_cmp(b));
+            let sy: Vec<f64> = (0..n)
+                .map(|_| (next_u64() % 1000) as f64 * 0.1 - 50.0)
+                .collect();
+            let rw: Vec<f64> = (0..n).map(|_| (next_u64() % 100) as f64 * 0.01).collect();
+            let (slope, intercept) = linear_fit(&sx, &sy);
+            let k = 1 + (next_u64() as usize % n);
+            for qi in 0..12usize {
+                let x0 = match qi {
+                    0 => sx[0] - 1.5,
+                    1 => sx[n - 1] + 1.5,
+                    2 => sx[qi % n],
+                    _ => (next_u64() % 1300) as f64 * 0.01 - 1.0,
+                };
+                for weights in [None, Some(rw.as_slice())] {
+                    let got = local_linear_w(&sx, &sy, weights, x0, k, slope, intercept);
+                    let want =
+                        local_linear_w_greedy_ref(&sx, &sy, weights, x0, k, slope, intercept);
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "trial={trial} qi={qi} k={k} x0={x0}"
+                    );
+                }
+            }
+        }
+
+        // Duplicate-`sx.to_bits()` dedup (including -0.0/+0.0 and gross outliers).
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for group in 0..25usize {
+            let x = if group == 12 {
+                -0.0
+            } else {
+                group as f64 * 2.0
+            };
+            for rep in 0..6usize {
+                xs.push(if group == 12 && rep >= 3 { 0.0 } else { x });
+                let mut y = 10.0 + 1.5 * x + ((group * 17 + rep * 7) % 11) as f64 * 0.2;
+                if group == 10 && rep == 2 || group == 18 && rep == 5 {
+                    y += 90.0;
+                }
+                ys.push(y);
+            }
+        }
+        // Unsorted input order exercises `linear_fit` on original order and `idx` permutation.
+        xs.reverse();
+        ys.reverse();
+        for iters in [0usize, 1, 2, 3] {
+            let got = Loess::fit_robust(&xs, &ys, 0.3, 50, iters);
+            let want = fit_robust_no_dedup_ref(&xs, &ys, 0.3, 50, iters);
+            assert_eq!(got.grid_x.len(), want.grid_x.len());
+            for (g, w) in got.grid_x.iter().zip(&want.grid_x) {
+                assert_eq!(g.to_bits(), w.to_bits(), "grid_x iters={iters}");
+            }
+            for (g, w) in got.grid_y.iter().zip(&want.grid_y) {
+                assert_eq!(g.to_bits(), w.to_bits(), "grid_y iters={iters}");
+            }
+            assert_eq!(got.lo_slope.to_bits(), want.lo_slope.to_bits());
+            assert_eq!(got.hi_slope.to_bits(), want.hi_slope.to_bits());
+        }
     }
 }

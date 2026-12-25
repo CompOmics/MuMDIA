@@ -35,8 +35,8 @@
 use mumdia_core::config::Q1FragModel;
 
 use super::q1frag::{
-    mu_of, presence, profile_sse, profiles, refine, resid_ratio, sst_of, CandQ1, Decision, Patch,
-    ABSENT, MU_MAX, MU_N,
+    mu_of, presence, profiles, refine, resid_ratio, sse_of, sst_of, transmission, CandQ1, Decision,
+    Patch, ABSENT, MU_MAX, MU_N,
 };
 use crate::stats::pearson;
 
@@ -44,6 +44,9 @@ use crate::stats::pearson;
 pub const PREC_ISOTOPES: usize = 3;
 /// The Q1 windows of the multi-scale scores, in steps centred on the Q1 apex step.
 pub const SCALES: [usize; 3] = [3, 7, 11];
+/// Widest scale in [`SCALES`], sizing the stack buffers in [`multiscale_with_profiles`].
+const MAX_SCALE: usize = 11;
+const _: () = assert!(SCALES[0] <= MAX_SCALE && SCALES[1] <= MAX_SCALE && SCALES[2] <= MAX_SCALE);
 
 /// The `q1p_*` columns of psms_extracted v8 (`features.q1_precursor`), in the order
 /// [`precursor_scores`] returns them; also the feature names.
@@ -105,15 +108,37 @@ pub fn empty_multiscale(prec: bool) -> Vec<f64> {
 }
 
 /// `1 - R^2` of profile `y` against `e` with a scale and a floor (the decision's rule): its
-/// [`profile_sse`] over the total sum of squares of `y / sum(y)`, clamped to [0, 1]; 0 for a
+/// [`sse_of`] over the total sum of squares of `y / sum(y)`, clamped to [0, 1]; 0 for a
 /// flat profile, 1 for one without signal.
 fn resid_of(y: &[f64], e: &[f64]) -> f64 {
     let tot: f64 = y.iter().sum();
     if tot.is_nan() || tot <= 0.0 || y.len() < 2 {
         return 1.0;
     }
-    let yn: Vec<f64> = y.iter().map(|v| v / tot).collect();
-    resid_ratio(profile_sse(y, e), sst_of(&yn))
+    let n = y.len() as f64;
+    let (mut see, mut se, mut sey, mut sy, mut syy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (&yk, &ek) in y.iter().zip(e) {
+        let yn = yk / tot;
+        see += ek * ek;
+        se += ek;
+        sey += ek * yn;
+        sy += yn;
+        syy += yn * yn;
+    }
+    let sse = sse_of(n, see, se, sey, sy, syy);
+    let mean = if e.len() >= y.len() {
+        sy / n
+    } else {
+        y.iter().map(|&v| v / tot).sum::<f64>() / n
+    };
+    let sst: f64 = y
+        .iter()
+        .map(|&v| {
+            let d = v / tot - mean;
+            d * d
+        })
+        .sum();
+    resid_ratio(sse, sst)
 }
 
 /// The step spacing the decision `d` worked at, or the model's.
@@ -140,35 +165,117 @@ pub fn precursor_scores(
     if fp.cycles.is_empty() || ns == 0 || pp.ns() != ns || pp.cycles.len() != fp.cycles.len() {
         return (empty_precursor(), vec![0.0; ns]);
     }
+    let qf = profiles(fp, d.apex_ci);
+    precursor_scores_with_profiles(fp, d, pp, pc, m, &qf)
+}
+
+/// [`precursor_scores`] reusing the fragment patch's flattened Q1 profiles `qf`
+/// (`profiles(fp, d.apex_ci)`, length `fp.nf * fp.ns()`).
+pub(crate) fn precursor_scores_with_profiles(
+    fp: &Patch,
+    d: &Decision,
+    pp: &Patch,
+    pc: &CandQ1,
+    m: &Q1FragModel,
+    qf: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    #[derive(Clone, Copy)]
+    struct Fitted {
+        k: usize,
+        tot: f64,
+        sy: f64,
+        syy: f64,
+        sst: f64,
+    }
+    let ns = fp.ns();
+    if fp.cycles.is_empty() || ns == 0 || pp.ns() != ns || pp.cycles.len() != fp.cycles.len() {
+        return (empty_precursor(), vec![0.0; ns]);
+    }
+    debug_assert_eq!(qf.len(), fp.nf * ns);
+    let nf_qf = fp.nf.min(qf.len() / ns);
     let (_, present) = presence(pp, pc, m);
     let n_iso = present.iter().filter(|&&x| x).count() as f64;
     let qp = profiles(pp, d.apex_ci);
-    let qf = profiles(fp, d.apex_ci);
-    let ip: f64 = qp.iter().map(|v| v.iter().sum::<f64>()).sum();
-    let i_f: f64 = qf.iter().map(|v| v.iter().sum::<f64>()).sum();
+    let ip: f64 = (0..pp.nf)
+        .map(|k| qp[k * ns..(k + 1) * ns].iter().sum::<f64>())
+        .sum();
+    let i_f: f64 = (0..nf_qf)
+        .map(|f| qf[f * ns..(f + 1) * ns].iter().sum::<f64>())
+        .sum();
     let share = if ip + i_f > 0.0 { ip / (ip + i_f) } else { 0.0 };
     let step = step_of(d, fp, m);
     // One shift shared by the present isotopes with a Q1 profile (at least two steps with
-    // signal), on the decision's centre grid at the calibrated width.
-    let fitted: Vec<usize> = (0..pc.frags.len())
-        .filter(|&k| present[k] && qp[k].iter().filter(|&&v| v > 0.0).count() >= 2)
-        .collect();
-    let expected = |k: usize, mu: f64| -> Vec<f64> {
-        fp.t.iter()
-            .map(|&t| pc.expected_at(m, k, t, mu, step, 1.0))
-            .collect()
+    // signal), on the decision's centre grid at the calibrated width. Each precursor isotope
+    // is a single ion (`CandQ1::precursor`: weight 1 at its own centre, 0 elsewhere), so its
+    // expected profile is a single direct trapezoid evaluation at `t - centre - mu * step`,
+    // bit-identical to `pc.expected_at(m, k, t, mu, step, 1.0)` with 6x fewer calls and zero
+    // per-grid allocations.
+    let (h, e) = (m.half_width_mz, m.edge_width_mz);
+    let n_cand_iso = pc.frags.len().min(pp.nf);
+    let mut yn_stack = [0.0f64; 64];
+    let mut yn_heap = Vec::new();
+    let yn: &mut [f64] = if ns <= yn_stack.len() {
+        &mut yn_stack[..ns]
+    } else {
+        yn_heap.resize(ns, 0.0);
+        &mut yn_heap[..ns]
     };
+    let mut totals = [0.0f64; MU_N];
+    let mut fitted_stack = [Fitted {
+        k: 0,
+        tot: 0.0,
+        sy: 0.0,
+        syy: 0.0,
+        sst: 0.0,
+    }; 8];
+    let mut fitted_heap: Vec<Fitted> = Vec::new();
+    let mut fitted_n = 0usize;
+    let n = ns as f64;
+    for k in 0..n_cand_iso {
+        let qp_k = &qp[k * ns..(k + 1) * ns];
+        if !(present[k] && qp_k.iter().filter(|&&v| v > 0.0).count() >= 2) {
+            continue;
+        }
+        let tot: f64 = qp_k.iter().sum();
+        let (mut sy, mut syy) = (0.0, 0.0);
+        for (dst, &yk) in yn.iter_mut().zip(qp_k) {
+            let v = yk / tot;
+            *dst = v;
+            sy += v;
+            syy += v * v;
+        }
+        let sst = sst_of(yn);
+        let entry = Fitted {
+            k,
+            tot,
+            sy,
+            syy,
+            sst,
+        };
+        if fitted_n < fitted_stack.len() && fitted_heap.is_empty() {
+            fitted_stack[fitted_n] = entry;
+        } else {
+            if fitted_heap.is_empty() {
+                fitted_heap.extend_from_slice(&fitted_stack[..fitted_n]);
+            }
+            fitted_heap.push(entry);
+        }
+        fitted_n += 1;
+        let centre = pc.frags[k].centre;
+        for (g, total) in totals.iter_mut().enumerate() {
+            let mu_step = mu_of(g as f64) * step;
+            let (mut see, mut se, mut sey) = (0.0, 0.0, 0.0);
+            for (&t, &y) in fp.t.iter().zip(yn.iter()) {
+                let ev = transmission(t - centre - mu_step, h, e);
+                see += ev * ev;
+                se += ev;
+                sey += ev * y;
+            }
+            *total += sse_of(n, see, se, sey, sy, syy);
+        }
+    }
     let (mut mu_p, mut resid, mut fit) = (0.0, 1.0, false);
-    if !fitted.is_empty() {
-        let totals: Vec<f64> = (0..MU_N)
-            .map(|g| {
-                let mu = mu_of(g as f64);
-                fitted
-                    .iter()
-                    .map(|&k| profile_sse(&qp[k], &expected(k, mu)))
-                    .sum()
-            })
-            .collect();
+    if fitted_n > 0 {
         let mut kb = 0usize;
         for g in 1..MU_N {
             if totals[g] < totals[kb] {
@@ -176,30 +283,54 @@ pub fn precursor_scores(
             }
         }
         mu_p = mu_of(refine(&totals, kb));
-        resid = fitted
-            .iter()
-            .map(|&k| resid_of(&qp[k], &expected(k, mu_p)))
-            .sum::<f64>()
-            / fitted.len() as f64;
+        let mu_p_step = mu_p * step;
+        let fitted_slice: &[Fitted] = if fitted_heap.is_empty() {
+            &fitted_stack[..fitted_n]
+        } else {
+            &fitted_heap
+        };
+        let mut resid_sum = 0.0f64;
+        for &ft in fitted_slice {
+            if ft.tot.is_nan() || ft.tot <= 0.0 || ns < 2 {
+                resid_sum += 1.0;
+                continue;
+            }
+            let qp_k = &qp[ft.k * ns..(ft.k + 1) * ns];
+            let centre = pc.frags[ft.k].centre;
+            let (mut see, mut se, mut sey) = (0.0, 0.0, 0.0);
+            for (&t, &yk) in fp.t.iter().zip(qp_k) {
+                let ev = transmission(t - centre - mu_p_step, h, e);
+                let y = yk / ft.tot;
+                see += ev * ev;
+                se += ev;
+                sey += ev * y;
+            }
+            resid_sum += resid_ratio(sse_of(n, see, se, sey, ft.sy, ft.syy), ft.sst);
+        }
+        resid = resid_sum / fitted_n as f64;
         fit = true;
     }
     // The precursor's profile, its isotopes summed, and the fragments' correlation with it.
-    let env: Vec<f64> = (0..ns).map(|si| qp.iter().map(|v| v[si]).sum()).collect();
-    let corrs: Vec<f64> = if env.iter().any(|&v| v > 0.0) {
-        (0..d.class.len().min(qf.len()))
-            .filter(|&f| d.class[f] != ABSENT)
-            .map(|f| pearson(&qf[f], &env))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let corr_mean = if corrs.is_empty() {
+    let env: Vec<f64> = (0..ns)
+        .map(|si| (0..pp.nf).map(|k| qp[k * ns + si]).sum())
+        .collect();
+    let (mut corr_sum, mut corr_n, mut corr_max) = (0.0f64, 0usize, f64::NEG_INFINITY);
+    if env.iter().any(|&v| v > 0.0) {
+        for f in 0..d.class.len().min(nf_qf) {
+            if d.class[f] != ABSENT {
+                let r = pearson(&qf[f * ns..(f + 1) * ns], &env);
+                corr_sum += r;
+                corr_n += 1;
+                corr_max = corr_max.max(r);
+            }
+        }
+    }
+    let corr_mean = if corr_n == 0 {
         0.0
     } else {
-        corrs.iter().sum::<f64>() / corrs.len() as f64
+        corr_sum / corr_n as f64
     };
     // The largest as it is: fragments that all run against the precursor are not at 0.
-    let corr_max = corrs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let corr_max = if corr_max.is_finite() { corr_max } else { 0.0 };
     let tol = &m.tolerances;
     let n_belong = if fit {
@@ -242,6 +373,28 @@ pub fn multiscale(
         return empty_multiscale(env.is_some());
     }
     let qf = profiles(fp, d.apex_ci);
+    multiscale_with_profiles(fp, cand, d, m, env, &qf)
+}
+
+/// [`multiscale`] reusing the fragment patch's flattened Q1 profiles `qf`
+/// (`profiles(fp, d.apex_ci)`, length `fp.nf * fp.ns()`).
+pub(crate) fn multiscale_with_profiles(
+    fp: &Patch,
+    cand: &CandQ1,
+    d: &Decision,
+    m: &Q1FragModel,
+    env: Option<&[f64]>,
+    qf: &[f64],
+) -> Vec<f64> {
+    let ns = fp.ns();
+    if fp.cycles.is_empty() || ns == 0 {
+        return empty_multiscale(env.is_some());
+    }
+    debug_assert_eq!(qf.len(), fp.nf * ns);
+    let nf = fp.nf.min(d.class.len()).min(qf.len() / ns);
+    if nf == 0 {
+        return empty_multiscale(env.is_some());
+    }
     let step = step_of(d, fp, m);
     if step.is_nan() || step <= 0.0 {
         // No step to measure a centroid in.
@@ -256,85 +409,93 @@ pub fn multiscale(
             a = si;
         }
     }
-    let present: Vec<usize> = (0..nf).filter(|&f| d.class[f] != ABSENT).collect();
-    let tot: Vec<f64> = qf.iter().map(|v| v.iter().sum::<f64>()).collect();
-    // The fragments' mean expected transmission at the fitted centre and width.
-    let mut emean = vec![0.0f64; ns];
+    let present: Vec<(usize, f64)> = (0..nf)
+        .filter(|&f| d.class[f] != ABSENT)
+        .map(|f| (f, qf[f * ns..(f + 1) * ns].iter().sum::<f64>()))
+        .collect();
+    // The fragments' mean expected transmission at the fitted centre and width, computed only
+    // over the widest scale's window (`MAX_SCALE` = 11 steps around `a`).
+    let max_half = MAX_SCALE / 2;
+    let e_lo = a.saturating_sub(max_half);
+    let e_hi = (a + max_half).min(ns - 1);
+    let e_len = e_hi - e_lo + 1;
+    let mut emean = [0.0f64; MAX_SCALE];
     if !present.is_empty() {
-        for &f in &present {
-            for (si, e) in emean.iter_mut().enumerate() {
-                *e += cand.expected_at(m, f, fp.t[si], d.centre, step, d.width);
+        for &(f, _) in &present {
+            for (i, e) in emean[..e_len].iter_mut().enumerate() {
+                *e += cand.expected_at(m, f, fp.t[e_lo + i], d.centre, step, d.width);
             }
         }
-        for e in emean.iter_mut() {
-            *e /= present.len() as f64;
+        let denom = present.len() as f64;
+        for e in &mut emean[..e_len] {
+            *e /= denom;
         }
     }
     let mut out = Vec::with_capacity(4 * SCALES.len());
-    let mut corr_prec = Vec::with_capacity(SCALES.len());
-    for k in SCALES {
+    let mut corr_prec = [0.0f64; SCALES.len()];
+    let mut cons = [0.0f64; MAX_SCALE];
+    for (sk, k) in SCALES.iter().copied().enumerate() {
         let half = k / 2;
         let lo = a.saturating_sub(half);
         let hi = (a + half).min(ns - 1);
-        let w = lo..=hi;
-        let slice = |v: &[f64]| -> Vec<f64> { v[w.clone()].to_vec() };
+        let wlen = hi - lo + 1;
         // The most intense present fragment over the window (the first on a tie).
         let mut best: Option<(usize, f64)> = None;
-        for &f in &present {
-            let s: f64 = qf[f][w.clone()].iter().sum();
+        for &(f, _) in &present {
+            let s: f64 = qf[f * ns + lo..=f * ns + hi].iter().sum();
             if s > 0.0 && best.is_none_or(|(_, b)| s > b) {
                 best = Some((f, s));
             }
         }
         let (corr_best, centroid) = match best {
             Some((b, sb)) => {
-                let qb = slice(&qf[b]);
-                let others: Vec<f64> = present
+                let qb = &qf[b * ns + lo..=b * ns + hi];
+                let (mut cb_sum, mut cb_n) = (0.0f64, 0usize);
+                for &(f, _) in &present {
+                    if f != b {
+                        cb_sum += pearson(&qf[f * ns + lo..=f * ns + hi], qb);
+                        cb_n += 1;
+                    }
+                }
+                let cb = if cb_n == 0 { 0.0 } else { cb_sum / cb_n as f64 };
+                let c: f64 = qb
                     .iter()
-                    .filter(|&&f| f != b)
-                    .map(|&f| pearson(&slice(&qf[f]), &qb))
-                    .collect();
-                let cb = if others.is_empty() {
-                    0.0
-                } else {
-                    others.iter().sum::<f64>() / others.len() as f64
-                };
-                let c: f64 = w.clone().map(|si| qf[b][si] * fp.t[si]).sum::<f64>() / sb;
+                    .zip(&fp.t[lo..=hi])
+                    .map(|(&q, &t)| q * t)
+                    .sum::<f64>()
+                    / sb;
                 (cb, (c - cand.frags[b].centre) / step)
             }
             None => (0.0, 0.0),
         };
         // The consensus profile: each present fragment normalised to its own total.
-        let cons: Vec<f64> = w
-            .clone()
-            .map(|si| {
-                present
-                    .iter()
-                    .filter(|&&f| tot[f] > 0.0)
-                    .map(|&f| qf[f][si] / tot[f])
-                    .sum()
-            })
-            .collect();
-        let shape = resid_of(&cons, &slice(&emean));
+        for (i, dst) in cons[..wlen].iter_mut().enumerate() {
+            let si = lo + i;
+            let mut s = 0.0f64;
+            for &(f, tot_f) in &present {
+                if tot_f > 0.0 {
+                    s += qf[f * ns + si] / tot_f;
+                }
+            }
+            *dst = s;
+        }
+        let shape = resid_of(&cons[..wlen], &emean[(lo - e_lo)..=(hi - e_lo)]);
         out.extend_from_slice(&[corr_best, shape, centroid]);
         if let Some(env) = env {
-            let ew = slice(env);
-            let cs: Vec<f64> = if ew.iter().any(|&v| v > 0.0) {
-                present
-                    .iter()
-                    .map(|&f| pearson(&slice(&qf[f]), &ew))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            corr_prec.push(if cs.is_empty() {
-                0.0
-            } else {
-                cs.iter().sum::<f64>() / cs.len() as f64
-            });
+            let ew = &env[lo..=hi];
+            let (mut cs_sum, mut cs_n) = (0.0f64, 0usize);
+            if ew.iter().any(|&v| v > 0.0) {
+                for &(f, _) in &present {
+                    cs_sum += pearson(&qf[f * ns + lo..=f * ns + hi], ew);
+                    cs_n += 1;
+                }
+            }
+            corr_prec[sk] = if cs_n == 0 { 0.0 } else { cs_sum / cs_n as f64 };
         }
     }
-    out.extend(corr_prec);
+    if env.is_some() {
+        out.extend_from_slice(&corr_prec);
+    }
     out
 }
 
@@ -499,5 +660,271 @@ mod tests {
         assert_eq!(empty_multiscale(false).len(), q1m_columns(false).len());
         assert_eq!(empty_multiscale(true).len(), q1m_columns(true).len());
         assert_eq!(q1m_columns(true)[9..], *Q1M_PREC_COLUMNS);
+    }
+
+    #[test]
+    fn precursor_scores_nonuniform_wide_and_shared_profiles() {
+        use crate::stages::q1frag::profile_sse;
+
+        fn ref_precursor(
+            fp: &Patch,
+            d: &Decision,
+            pp: &Patch,
+            pc: &CandQ1,
+            m: &Q1FragModel,
+        ) -> (Vec<f64>, Vec<f64>) {
+            let ns = fp.ns();
+            let (_, present) = presence(pp, pc, m);
+            let n_iso = present.iter().filter(|&&x| x).count() as f64;
+            let qp = profiles(pp, d.apex_ci);
+            let qf = profiles(fp, d.apex_ci);
+            let ip: f64 = (0..pp.nf)
+                .map(|k| qp[k * ns..(k + 1) * ns].iter().sum::<f64>())
+                .sum();
+            let i_f: f64 = (0..fp.nf)
+                .map(|f| qf[f * ns..(f + 1) * ns].iter().sum::<f64>())
+                .sum();
+            let share = if ip + i_f > 0.0 { ip / (ip + i_f) } else { 0.0 };
+            let step = step_of(d, fp, m);
+            let fitted: Vec<usize> = (0..pc.frags.len())
+                .filter(|&k| {
+                    present[k]
+                        && qp[k * ns..(k + 1) * ns]
+                            .iter()
+                            .filter(|&&v| v > 0.0)
+                            .count()
+                            >= 2
+                })
+                .collect();
+            let expected = |k: usize, mu: f64| -> Vec<f64> {
+                fp.t.iter()
+                    .map(|&t| pc.expected_at(m, k, t, mu, step, 1.0))
+                    .collect()
+            };
+            let (mut mu_p, mut resid, mut fit) = (0.0, 1.0, false);
+            if !fitted.is_empty() {
+                let totals: Vec<f64> = (0..MU_N)
+                    .map(|g| {
+                        let mu = mu_of(g as f64);
+                        fitted
+                            .iter()
+                            .map(|&k| profile_sse(&qp[k * ns..(k + 1) * ns], &expected(k, mu)))
+                            .sum()
+                    })
+                    .collect();
+                let mut kb = 0usize;
+                for g in 1..MU_N {
+                    if totals[g] < totals[kb] {
+                        kb = g;
+                    }
+                }
+                mu_p = mu_of(refine(&totals, kb));
+                resid = fitted
+                    .iter()
+                    .map(|&k| {
+                        let y = &qp[k * ns..(k + 1) * ns];
+                        let tot: f64 = y.iter().sum();
+                        let yn: Vec<f64> = y.iter().map(|v| v / tot).collect();
+                        resid_ratio(profile_sse(y, &expected(k, mu_p)), sst_of(&yn))
+                    })
+                    .sum::<f64>()
+                    / fitted.len() as f64;
+                fit = true;
+            }
+            let env: Vec<f64> = (0..ns)
+                .map(|si| (0..pp.nf).map(|k| qp[k * ns + si]).sum())
+                .collect();
+            let corrs: Vec<f64> = if env.iter().any(|&v| v > 0.0) {
+                (0..d.class.len().min(fp.nf))
+                    .filter(|&f| d.class[f] != ABSENT)
+                    .map(|f| pearson(&qf[f * ns..(f + 1) * ns], &env))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let corr_mean = if corrs.is_empty() {
+                0.0
+            } else {
+                corrs.iter().sum::<f64>() / corrs.len() as f64
+            };
+            let corr_max = corrs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let corr_max = if corr_max.is_finite() { corr_max } else { 0.0 };
+            let tol = &m.tolerances;
+            let n_belong = if fit {
+                (0..d.class.len())
+                    .filter(|&f| {
+                        d.has_q[f]
+                            && (d.offset[f] - mu_p).abs() <= tol.offset_steps
+                            && d.corr2d[f] >= tol.corr2d_min
+                    })
+                    .count() as f64
+            } else {
+                0.0
+            };
+            let agree = if fit && d.has_fit {
+                (mu_p - d.centre).abs()
+            } else {
+                MU_MAX
+            };
+            (
+                vec![
+                    n_iso, share, mu_p, resid, corr_mean, corr_max, n_belong, agree,
+                ],
+                env,
+            )
+        }
+
+        fn assert_bits_eq(got: &[f64], want: &[f64], label: &str) {
+            assert_eq!(got.len(), want.len(), "{label}: len");
+            for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "{label}[{i}]: {g} != {w}");
+            }
+        }
+
+        fn fill_patch(m: &Q1FragModel, t: Vec<f64>, centres: &[f64], amp: &[f64]) -> Patch {
+            let mut p = Patch::new((0..7).collect(), 0, t.clone(), centres.len());
+            let elution = [0.05, 0.2, 0.6, 1.0, 0.6, 0.2, 0.05];
+            for (f, &c) in centres.iter().enumerate() {
+                for (ci, e) in elution.iter().enumerate() {
+                    for (si, &tt) in t.iter().enumerate() {
+                        let v = amp[f] * e * transmission(tt - c, m.half_width_mz, m.edge_width_mz);
+                        p.set(f, ci, si, v as f32);
+                    }
+                }
+            }
+            p
+        }
+
+        let m = model();
+        let pm = 600.0;
+        let frag_mz = [300.0, 400.0, 500.0, 700.0];
+        let cand = CandQ1::new(&m, pm, 2, 100.0, &frag_mz, &[1; 4], &[1.0; 4], &|_| 1.0);
+        let pc = CandQ1::precursor(&m, pm, 2, 100.0, PREC_ISOTOPES, &|_| 1.0);
+        let fcen: Vec<f64> = cand.frags.iter().map(|f| f.centre).collect();
+        let pcen: Vec<f64> = pc.frags.iter().map(|f| f.centre).collect();
+        let pcen_shift3: Vec<f64> = pc
+            .frags
+            .iter()
+            .map(|f| f.centre + 3.0 * m.step_mz)
+            .collect();
+
+        // 1. Shared profiles match public wrapper and reference bit-for-bit.
+        let fp = synth(
+            &m,
+            &cand,
+            &fcen.iter().map(|&c| Some(c)).collect::<Vec<_>>(),
+            &[100.0, 80.0, 60.0, 90.0],
+        );
+        let d = decide(&fp, &cand, &m, Some(&m.tolerances), 3);
+        let pp = fill_patch(&m, fp.t.clone(), &pcen, &[50.0, 30.0, 10.0]);
+        let qf = profiles(&fp, d.apex_ci);
+        let (v_pub, e_pub) = precursor_scores(&fp, &d, &pp, &pc, &m);
+        let (v_sh, e_sh) = precursor_scores_with_profiles(&fp, &d, &pp, &pc, &m, &qf);
+        let (v_ref, e_ref) = ref_precursor(&fp, &d, &pp, &pc, &m);
+        assert_bits_eq(&v_sh, &v_pub, "shared_v");
+        assert_bits_eq(&e_sh, &e_pub, "shared_env");
+        assert_bits_eq(&v_sh, &v_ref, "ref_v");
+        assert_bits_eq(&e_sh, &e_ref, "ref_env");
+
+        // 2. Non-uniform patch (missing step) recovers shifts 0 and +3 and matches reference bit-for-bit.
+        let mut t_gap = fp.t.clone();
+        t_gap.remove(t_gap.len() / 2);
+        let fp_gap = fill_patch(&m, t_gap.clone(), &fcen, &[100.0, 80.0, 60.0, 90.0]);
+        let d_gap = decide(&fp_gap, &cand, &m, Some(&m.tolerances), 3);
+        let pp_gap0 = fill_patch(&m, t_gap.clone(), &pcen, &[50.0, 30.0, 10.0]);
+        let pp_gap3 = fill_patch(&m, t_gap, &pcen_shift3, &[50.0, 30.0, 10.0]);
+        let (vg0, eg0) = precursor_scores(&fp_gap, &d_gap, &pp_gap0, &pc, &m);
+        let (rg0, reg0) = ref_precursor(&fp_gap, &d_gap, &pp_gap0, &pc, &m);
+        assert_bits_eq(&vg0, &rg0, "gap0_v");
+        assert_bits_eq(&eg0, &reg0, "gap0_env");
+        assert!(vg0[2].abs() <= 0.25, "gap shift 0: {}", vg0[2]);
+        assert!(vg0[3] < 0.05, "gap resid 0: {}", vg0[3]);
+        let (vg3, eg3) = precursor_scores(&fp_gap, &d_gap, &pp_gap3, &pc, &m);
+        let (rg3, reg3) = ref_precursor(&fp_gap, &d_gap, &pp_gap3, &pc, &m);
+        assert_bits_eq(&vg3, &rg3, "gap3_v");
+        assert_bits_eq(&eg3, &reg3, "gap3_env");
+        let want_gap3 = 3.0 * m.step_mz / fp_gap.step(m.step_mz);
+        assert!(
+            (vg3[2] - want_gap3).abs() <= 0.25,
+            "gap shift 3: {} (want {want_gap3})",
+            vg3[2]
+        );
+        assert!(vg3[3] < 0.05, "gap resid 3: {}", vg3[3]);
+
+        // 3. Wide patch (ns > 64) exercises `yn_heap` spill path and matches reference bit-for-bit.
+        let ns_wide = 80usize;
+        let t0_wide = cand.centre - 40.0 * m.step_mz;
+        let t_wide: Vec<f64> = (0..ns_wide)
+            .map(|i| t0_wide + i as f64 * m.step_mz)
+            .collect();
+        let fp_wide = fill_patch(&m, t_wide.clone(), &fcen, &[100.0, 80.0, 60.0, 90.0]);
+        let d_wide = decide(&fp_wide, &cand, &m, Some(&m.tolerances), 3);
+        let pp_wide = fill_patch(&m, t_wide, &pcen_shift3, &[50.0, 30.0, 10.0]);
+        let (vw, ew) = precursor_scores(&fp_wide, &d_wide, &pp_wide, &pc, &m);
+        let (rw, rew) = ref_precursor(&fp_wide, &d_wide, &pp_wide, &pc, &m);
+        assert_bits_eq(&vw, &rw, "wide_v");
+        assert_bits_eq(&ew, &rew, "wide_env");
+        assert!((vw[2] - 3.0).abs() <= 0.25, "wide shift 3: {}", vw[2]);
+        assert!(vw[3] < 0.05, "wide resid 3: {}", vw[3]);
+    }
+
+    #[test]
+    fn multiscale_shared_profiles_and_boundary_apex_windows() {
+        let m = model();
+        let pm = 600.0;
+        let frag_mz = [300.0, 400.0, 500.0, 700.0];
+        let cand = CandQ1::new(&m, pm, 2, 100.0, &frag_mz, &[1; 4], &[1.0; 4], &|_| 1.0);
+        let own: Vec<Option<f64>> = cand.frags.iter().map(|f| Some(f.centre)).collect();
+        let fp = synth(&m, &cand, &own, &[100.0, 80.0, 60.0, 90.0]);
+        let d = decide(&fp, &cand, &m, Some(&m.tolerances), 3);
+        let qf = profiles(&fp, d.apex_ci);
+        let env: Vec<f64> = (0..fp.ns())
+            .map(|si| transmission(fp.t[si] - cand.centre, 1.9, 1.5))
+            .collect();
+        let v_pub = multiscale(&fp, &cand, &d, &m, None);
+        let v_sh = multiscale_with_profiles(&fp, &cand, &d, &m, None, &qf);
+        assert_eq!(
+            v_sh.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            v_pub.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        let vp_pub = multiscale(&fp, &cand, &d, &m, Some(&env));
+        let vp_sh = multiscale_with_profiles(&fp, &cand, &d, &m, Some(&env), &qf);
+        assert_eq!(
+            vp_sh.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            vp_pub.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+
+        // Boundary apex steps: a == 0, a == ns - 1, and narrow patch ns == 3 < MAX_SCALE.
+        for (ns, apex_shift) in [(12usize, -10.0), (12usize, 10.0), (3usize, 0.0)] {
+            let t0 = cand.centre - 0.5 * (ns - 1) as f64 * m.step_mz;
+            let t: Vec<f64> = (0..ns).map(|i| t0 + i as f64 * m.step_mz).collect();
+            let mut p = Patch::new((0..7).collect(), 0, t.clone(), 4);
+            let elution = [0.05, 0.2, 0.6, 1.0, 0.6, 0.2, 0.05];
+            for f in 0..4 {
+                for (ci, e) in elution.iter().enumerate() {
+                    for (si, &tt) in t.iter().enumerate() {
+                        let v = 100.0
+                            * e
+                            * transmission(
+                                tt - cand.frags[f].centre,
+                                m.half_width_mz,
+                                m.edge_width_mz,
+                            );
+                        p.set(f, ci, si, v as f32);
+                    }
+                }
+            }
+            let mut dp = decide(&p, &cand, &m, Some(&m.tolerances), 3);
+            dp.centre = apex_shift;
+            let env_b: Vec<f64> = (0..ns)
+                .map(|si| transmission(t[si] - cand.centre, m.half_width_mz, m.edge_width_mz))
+                .collect();
+            let out = multiscale(&p, &cand, &dp, &m, Some(&env_b));
+            assert_eq!(out.len(), q1m_columns(true).len());
+            assert!(
+                out.iter().all(|x| x.is_finite()),
+                "ns={ns} shift={apex_shift}: {out:?}"
+            );
+        }
     }
 }

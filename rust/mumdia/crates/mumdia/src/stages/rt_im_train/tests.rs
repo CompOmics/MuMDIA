@@ -929,11 +929,8 @@ fn scratch(name: &str) -> String {
 fn bits(w: &RtWindows) -> Vec<(u64, u64, u64)> {
     (0..w.len())
         .map(|c| {
-            (
-                w.rt_cal[c].to_bits(),
-                w.rt_lo[c].to_bits(),
-                w.rt_hi[c].to_bits(),
-            )
+            let (lo, hi) = w.rt_bounds(c);
+            (w.rt_cal_at(c).to_bits(), lo.to_bits(), hi.to_bits())
         })
         .collect()
 }
@@ -941,10 +938,15 @@ fn bits(w: &RtWindows) -> Vec<(u64, u64, u64)> {
 /// Bit patterns of a window set's 1/K0 fields; `None` when it has none.
 #[allow(clippy::type_complexity)]
 fn im_bits(w: &RtWindows) -> Option<Vec<(u32, u32, Option<u64>)>> {
-    let (lo, hi, cal) = (w.im_lo.as_ref()?, w.im_hi.as_ref()?, w.im_cal.as_ref()?);
+    if !w.has_im() {
+        return None;
+    }
     Some(
         (0..w.len())
-            .map(|c| (lo[c].to_bits(), hi[c].to_bits(), cal[c].map(f64::to_bits)))
+            .map(|c| {
+                let (lo, hi) = w.im_bounds(c).expect("has_im");
+                (lo.to_bits(), hi.to_bits(), w.im_cal(c).map(f64::to_bits))
+            })
             .collect(),
     )
 }
@@ -1115,8 +1117,8 @@ fn the_windows_builder_is_the_scatter_extract_applies() {
     let kept = b.finish("lib", "rw").expect("no NaN bound");
     let read = crate::stages::extract::read_run_windows(&path, 4).unwrap();
     assert_eq!(bits(&kept), bits(&read));
-    assert_eq!(kept.rt_cal[2], 11.0);
-    assert!(kept.rt_cal[1].is_nan() && kept.rt_lo[3] == f64::NEG_INFINITY);
+    assert_eq!(kept.rt_cal_at(2), 11.0);
+    assert!(kept.rt_cal_at(1).is_nan() && kept.rt_bounds(3).0 == f64::NEG_INFINITY);
 
     write(&path, &[(1u32, 3.0, f64::NAN, 4.0)]);
     let mut b = RtWindowsBuilder::new(4, false);
@@ -1178,10 +1180,17 @@ fn the_windows_builder_scatters_the_im_columns_as_extract_reads_them() {
     let read = crate::stages::extract::read_run_windows(&path, 4).unwrap();
     assert_eq!(bits(&kept), bits(&read));
     assert_eq!(im_bits(&kept), im_bits(&read));
-    let lo = kept.im_lo.as_ref().unwrap();
-    assert_eq!(lo[3], 1.07f32);
-    assert_eq!(lo[1], f32::NEG_INFINITY, "a candidate without a row");
-    assert_eq!(lo[2], f32::NEG_INFINITY, "a row without a 1/K0 window");
+    assert_eq!(kept.im_bounds(3).unwrap().0, 1.07f32);
+    assert_eq!(
+        kept.im_bounds(1).unwrap().0,
+        f32::NEG_INFINITY,
+        "a candidate without a row"
+    );
+    assert_eq!(
+        kept.im_bounds(2).unwrap().0,
+        f32::NEG_INFINITY,
+        "a row without a 1/K0 window"
+    );
     assert!(kept.has_im());
     // The gate: inside the window, outside it, and a candidate without one.
     assert!(kept.admits(0, 10.0, Some(0.9)));
@@ -1397,7 +1406,7 @@ fn fallback_windows_bound_a_run_without_anchors() {
     assert_eq!(cal["method"], "unavailable");
     assert_eq!(cal["im_method"], "unavailable");
     assert!(cal.get("rt_fallback").is_none());
-    assert!(kept.rt_lo.iter().all(|v| *v == f64::NEG_INFINITY));
+    assert!(kept.all_rt_lo_neg_inf());
     assert!(!kept.has_im());
     assert!(!kept.library_fallback);
 
@@ -1416,28 +1425,26 @@ fn fallback_windows_bound_a_run_without_anchors() {
     for (i, &x) in irt.iter().enumerate() {
         if !x.is_finite() {
             // A row without an iRT keeps the documented whole-gradient sentinel.
-            assert!(kept.rt_cal[i].is_nan() && kept.rt_lo[i] == f64::NEG_INFINITY);
+            assert!(kept.rt_cal_at(i).is_nan() && kept.rt_bounds(i).0 == f64::NEG_INFINITY);
             continue;
         }
-        let c = kept.rt_cal[i];
+        let c = kept.rt_cal_at(i);
         assert!(c > last, "row {i}: the map keeps the iRT order");
         last = c;
         assert_eq!(c, m.slope * x as f64 + m.intercept);
-        assert_eq!(
-            (kept.rt_lo[i], kept.rt_hi[i]),
-            (c - m.half_width, c + m.half_width)
-        );
+        assert_eq!(kept.rt_bounds(i), (c - m.half_width, c + m.half_width));
     }
     assert_eq!(cal["im_method"], "library_uncalibrated");
     assert_eq!(cal["w_im_sizing"], IM_FALLBACK_SIZING);
     assert_eq!(cal["w_im"].as_f64(), Some(library.fallback_im_window));
-    let (lo, hi) = (kept.im_lo.as_ref().unwrap(), kept.im_hi.as_ref().unwrap());
+    assert!(kept.has_im());
     for (i, p) in pred.iter().enumerate() {
+        let (lo_i, hi_i) = kept.im_bounds(i).unwrap();
         match *p {
-            None => assert!(lo[i] == f32::NEG_INFINITY && hi[i] == f32::INFINITY),
+            None => assert!(lo_i == f32::NEG_INFINITY && hi_i == f32::INFINITY),
             Some(p) => {
-                assert!((lo[i] as f64 - (p - 0.07)).abs() < 1e-6, "row {i}");
-                assert!((hi[i] as f64 - (p + 0.07)).abs() < 1e-6, "row {i}");
+                assert!((lo_i as f64 - (p - 0.07)).abs() < 1e-6, "row {i}");
+                assert!((hi_i as f64 - (p + 0.07)).abs() < 1e-6, "row {i}");
             }
         }
     }
@@ -1466,7 +1473,7 @@ fn fallback_windows_bound_a_run_without_anchors() {
     let (kept_unb, cal_unb, _bytes_unb) = run_with("unbounded_3d", &empty_3d, &unbounded).unwrap();
     assert_eq!(cal_unb["calibration_status"], INSUFFICIENT_ANCHORS_STATUS);
     assert!(cal_unb.get("rt_fallback").is_none());
-    assert!(kept_unb.rt_lo.iter().all(|v| *v == f64::NEG_INFINITY));
+    assert!(kept_unb.all_rt_lo_neg_inf());
 
     // Refuse: the stage fails and names the key.
     let refuse = RtImTrainConfig {

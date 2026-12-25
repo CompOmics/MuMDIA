@@ -42,16 +42,19 @@ mod ext;
 pub mod retrieval;
 pub mod tags;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::time::Instant;
 
 use anyhow::Result;
 use mumdia_core::config::{Config, PrescreenConfig, PrescreenScope, PrescreenScopeMatch};
 use mumdia_core::constants::{residue_mass, strip_decoy_prefix, PROTON, WATER};
-use mumdia_core::mass::{parse_peptidoform, unimod_mass};
+use mumdia_core::mass::{parse_peptidoform_into, unimod_mass, ParsedPeptidoform};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::ArtifactReport;
-use mumdia_io::table::{write_table, Col, TableFile};
+use mumdia_io::table::{
+    require_no_nulls, write_table_chunked_hashed, Col, StrBatch, StrInterner, TableFile,
+    TableWriter, WRITE_TABLE_CHUNK_ROWS,
+};
 use rayon::prelude::*;
 use serde_json::json;
 use tracing::{info, warn};
@@ -138,6 +141,7 @@ impl Histogram {
 /// search is skipped: scores are identical, and most searches in dense data are skipped.
 struct Occupancy {
     words: usize,
+    n_spectra: usize,
     bits: Vec<u64>,
     /// Inverted index: the window's spectra (local index, ascending) holding a peak in bin `b`
     /// are `post[post_off[b]..post_off[b + 1]]`.
@@ -193,6 +197,7 @@ impl Occupancy {
             .collect();
         Occupancy {
             words,
+            n_spectra: g.count,
             bits,
             post_off,
             post,
@@ -202,13 +207,16 @@ impl Occupancy {
 
     /// The window spectra (local index) with a peak in bin `b`, restricted to `lo..hi`.
     fn spectra_in(&self, b: i64, lo: usize, hi: usize) -> &[u32] {
-        if b < 0 || b as usize + 1 >= self.post_off.len() {
+        if lo >= hi || b < 0 || b as usize + 1 >= self.post_off.len() {
             return &[];
         }
         let all =
             &self.post[self.post_off[b as usize] as usize..self.post_off[b as usize + 1] as usize];
+        if lo == 0 && hi >= self.n_spectra {
+            return all;
+        }
         let a = all.partition_point(|&t| (t as usize) < lo);
-        let z = all.partition_point(|&t| (t as usize) < hi);
+        let z = a + all[a..].partition_point(|&t| (t as usize) < hi);
         &all[a..z]
     }
 
@@ -220,12 +228,27 @@ impl Occupancy {
 /// One spectrum's occupancy bits and the fragments' bin ranges.
 type OccupancyRow<'a> = (&'a [u64], &'a [(i64, i64)]);
 
-/// Any bit set in `row` over the inclusive bin range.
+/// Any bit set in `row` over the inclusive bin range (word-level bitmask).
 #[inline]
 fn any_bit(row: &[u64], lo: i64, hi: i64) -> bool {
+    if row.is_empty() || hi < 0 || lo > hi {
+        return false;
+    }
+    let max_bit = (row.len() * 64 - 1) as i64;
+    if lo > max_bit {
+        return false;
+    }
     let lo = lo.max(0) as usize;
-    let hi = (hi.max(0) as usize).min(row.len() * 64 - 1);
-    (lo..=hi).any(|b| row[b / 64] >> (b % 64) & 1 == 1)
+    let hi = hi.min(max_bit) as usize;
+    let w0 = lo / 64;
+    let w1 = hi / 64;
+    let m0 = !0u64 << (lo & 63);
+    let m1 = !0u64 >> (63 - (hi & 63));
+    if w0 == w1 {
+        (row[w0] & m0 & m1) != 0
+    } else {
+        (row[w0] & m0) != 0 || (row[w1] & m1) != 0 || ((w0 + 1)..w1).any(|w| row[w] != 0)
+    }
 }
 
 /// The widened bin range a fragment's matches can lie in.
@@ -254,54 +277,83 @@ fn nearest_index(mz: &[f32], x: f64, tol: f64) -> Option<usize> {
     best
 }
 
-/// Theoretical b and y m/z values for one orientation of a residue-mass array, `k = 1..L-1`,
-/// charges `1..=nz`.
-fn fragment_mz(masses: &[f64], reversed: bool, nz: i32, out: &mut Vec<f64>) {
+/// Compute forward prefix (`bm`) and backward suffix (`ym`) cumulative residue masses once per
+/// candidate. Reversing the sequence swaps `bm` and `ym` identically (0 ULP).
+fn prefix_suffix_masses(masses: &[f64], bm: &mut Vec<f64>, ym: &mut Vec<f64>) {
+    let l = masses.len();
+    let nc = l.saturating_sub(1);
+    bm.clear();
+    ym.clear();
+    bm.reserve(nc);
+    ym.reserve(nc);
+    let (mut b, mut y) = (0.0, 0.0);
+    for k in 0..nc {
+        b += masses[k];
+        y += masses[l - 1 - k];
+        bm.push(b);
+        ym.push(y);
+    }
+}
+
+/// Emit theoretical b and y m/z values for charges `1..=nz` from precomputed prefix/suffix mass
+/// arrays (`b_src = &bm, y_src = &ym` for forward; swapped for reversed).
+fn emit_fragments(b_src: &[f64], y_src: &[f64], nz: i32, out: &mut Vec<f64>) {
     // The prototype's order: b at charge 1 (k = 1..L-1), y at charge 1, then charge 2. The
     // score sums distinct peaks, so only the repeat bonus's fragment ownership sees the order.
     out.clear();
-    let l = masses.len();
-    let at = |i: usize| {
-        if reversed {
-            masses[l - 1 - i]
-        } else {
-            masses[i]
-        }
-    };
-    let nc = l.saturating_sub(1);
-    let mut bm = vec![0.0f64; nc];
-    let mut ym = vec![0.0f64; nc];
-    let (mut b, mut y) = (0.0, 0.0);
-    for k in 0..nc {
-        b += at(k);
-        y += at(l - 1 - k);
-        bm[k] = b;
-        ym[k] = y;
-    }
+    out.reserve(b_src.len() * 2 * nz.max(0) as usize);
     for z in 1..=nz {
         let zf = z as f64;
-        out.extend(bm.iter().map(|&m| m / zf + PROTON));
-        out.extend(ym.iter().map(|&m| (m + WATER) / zf + PROTON));
+        out.extend(b_src.iter().map(|&m| m / zf + PROTON));
+        out.extend(y_src.iter().map(|&m| (m + WATER) / zf + PROTON));
     }
+}
+
+/// Theoretical b and y m/z values for one orientation of a residue-mass array, `k = 1..L-1`,
+/// charges `1..=nz`.
+#[cfg(test)]
+fn fragment_mz(masses: &[f64], reversed: bool, nz: i32, out: &mut Vec<f64>) {
+    let (mut bm, mut ym) = (Vec::new(), Vec::new());
+    prefix_suffix_masses(masses, &mut bm, &mut ym);
+    if reversed {
+        emit_fragments(&ym, &bm, nz, out);
+    } else {
+        emit_fragments(&bm, &ym, nz, out);
+    }
+}
+
+/// Parse `pf` and fill `masses` with residue masses + modifications (terminal deltas folded
+/// into the first and last residue), reusing caller buffers. Returns `false` on parse error or
+/// empty peptide.
+fn residue_masses_into(pf: &str, parsed: &mut ParsedPeptidoform, masses: &mut Vec<f64>) -> bool {
+    masses.clear();
+    if parse_peptidoform_into(pf, parsed).is_err() {
+        return false;
+    }
+    let l = parsed.residues.len();
+    if l == 0 {
+        return false;
+    }
+    masses.reserve(l);
+    for (&r, &d) in parsed.residues.iter().zip(&parsed.mods) {
+        let Some(x) = residue_mass(r) else {
+            masses.clear();
+            return false;
+        };
+        masses.push(x + d);
+    }
+    masses[0] += parsed.n_term_mod;
+    masses[l - 1] += parsed.c_term_mod;
+    true
 }
 
 /// Residue masses with their modifications, the N-terminal delta folded into the first residue
 /// and the C-terminal delta into the last, so a reversal moves each with its residue.
+#[cfg(test)]
 fn residue_masses(pf: &str) -> Option<Vec<f64>> {
-    let p = parse_peptidoform(pf).ok()?;
-    let mut m: Vec<f64> = p
-        .residues
-        .iter()
-        .zip(&p.mods)
-        .map(|(&r, &d)| residue_mass(r).map(|x| x + d))
-        .collect::<Option<_>>()?;
-    let l = m.len();
-    if l == 0 {
-        return None;
-    }
-    m[0] += p.n_term_mod;
-    m[l - 1] += p.c_term_mod;
-    Some(m)
+    let mut parsed = ParsedPeptidoform::default();
+    let mut masses = Vec::new();
+    residue_masses_into(pf, &mut parsed, &mut masses).then_some(masses)
 }
 
 /// One `RESIDUE:Name` scope entry resolved to a residue (or terminus) and a mass delta.
@@ -363,9 +415,12 @@ pub(crate) fn single_residue(r: &str) -> Option<u8> {
     }
 }
 
-/// Whether a peptidoform falls in `scope = "modified"`.
-pub(crate) fn in_scope(pf: &str, mods: &[ScopeMod], how: PrescreenScopeMatch) -> Option<bool> {
-    let p = parse_peptidoform(pf).ok()?;
+/// Whether an already-parsed peptidoform falls in `scope = "modified"`.
+pub(crate) fn in_scope_parsed(
+    p: &ParsedPeptidoform,
+    mods: &[ScopeMod],
+    how: PrescreenScopeMatch,
+) -> bool {
     let carries = |m: &ScopeMod| match m.site {
         ScopeSite::NTerm => (p.n_term_mod - m.delta).abs() < SCOPE_MASS_TOL,
         ScopeSite::CTerm => (p.c_term_mod - m.delta).abs() < SCOPE_MASS_TOL,
@@ -375,10 +430,18 @@ pub(crate) fn in_scope(pf: &str, mods: &[ScopeMod], how: PrescreenScopeMatch) ->
             .zip(&p.mods)
             .any(|(&x, &d)| x == r && (d - m.delta).abs() < SCOPE_MASS_TOL),
     };
-    Some(match how {
+    match how {
         PrescreenScopeMatch::Any => mods.iter().any(carries),
         PrescreenScopeMatch::All => mods.iter().all(carries),
-    })
+    }
+}
+
+/// Whether a peptidoform falls in `scope = "modified"`.
+#[cfg(test)]
+pub(crate) fn in_scope(pf: &str, mods: &[ScopeMod], how: PrescreenScopeMatch) -> Option<bool> {
+    let mut p = ParsedPeptidoform::default();
+    parse_peptidoform_into(pf, &mut p).ok()?;
+    Some(in_scope_parsed(&p, mods, how))
 }
 
 /// Seeded calibration/reporting split: SplitMix64 of `seed ^ candidate_id`, low bit 0 =
@@ -535,31 +598,123 @@ fn split_mut<T>(mut v: &mut [T], lens: impl Iterator<Item = usize>) -> Vec<&mut 
     .collect()
 }
 
-/// Candidate inputs shared by every window. The residue masses are not stored: they follow
-/// from the peptidoform and are computed when the candidate is scored, which keeps a
-/// 200M-candidate library from holding 200M small heap vectors.
+/// Compact SoA candidate metadata (1 B/candidate without `run_windows`, replacing 32 B/candidate
+/// `Vec<Option<Candidate>>`).
+pub(crate) struct CandidateStore {
+    /// 0 = unparsed or < 2 residues; 1..=255 = `max_frag_charge.min(charge).clamp(1, 255) as u8`.
+    pub(crate) nz: Vec<u8>,
+    /// Allocated ONLY when `run_windows.is_some()`. Stores pre-slacked
+    /// `(rt_lo - slack, rt_hi + slack)`, or `(f64::NAN, f64::NAN)` when unbounded/missing.
+    pub(crate) rt: Option<(Vec<f64>, Vec<f64>)>,
+}
+
+impl CandidateStore {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.nz.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_parsed(&self, i: usize) -> bool {
+        self.nz[i] != 0
+    }
+
+    #[inline]
+    pub(crate) fn rt(&self, i: usize) -> Option<(f64, f64)> {
+        let (lo, hi) = self.rt.as_ref()?;
+        let (l, h) = (lo[i], hi[i]);
+        (l.is_finite() && h.is_finite()).then_some((l, h))
+    }
+
+    #[inline]
+    pub(crate) fn has_any_rt(&self) -> bool {
+        self.rt.is_some()
+    }
+}
+
+/// Candidate inputs shared by every window (kept for unit-test wrappers).
+#[cfg(test)]
 struct Candidate {
     nz: i32,
     /// Inclusive RT bounds, or `None` for the whole gradient.
     rt: Option<(f64, f64)>,
 }
 
-/// Score one candidate against the eligible spectra of one window group.
+/// Max-heap entry ordering largest `bound` first (NaN last), tie-breaking smallest `k` first.
+#[derive(Clone, Copy)]
+struct BoundEntry(f64, usize);
+
+impl PartialEq for BoundEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for BoundEntry {}
+
+impl Ord for BoundEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        crate::stats::cmp_desc_nan_last_f64(other.0, self.0).then(other.1.cmp(&self.1))
+    }
+}
+
+impl PartialOrd for BoundEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Per-thread reusable scratch buffers for candidate parsing and scoring within a window group.
+#[derive(Default)]
+struct ScoreScratch {
+    parsed: ParsedPeptidoform,
+    masses: Vec<f64>,
+    bm: Vec<f64>,
+    ym: Vec<f64>,
+    frag: Vec<f64>,
+    fbins: Vec<(i64, i64)>,
+    hits: Vec<usize>,
+    trace: Vec<f64>,
+    ub: Vec<f64>,
+    touched: Vec<usize>,
+    heap_vec: Vec<BoundEntry>,
+}
+
+/// Precompute per-spectrum crowding denominators for one window group (0-ULP identical to
+/// `(n / mean_peaks.max(1e-12)).clamp(0.25, 4.0).powf(cfg.crowding_exponent)`).
+fn compute_crowd_factor(sp: &Spectra, g: &WindowGroup, cfg: &PrescreenConfig) -> Option<Vec<f64>> {
+    if cfg.crowding_exponent <= 0.0 {
+        return None;
+    }
+    let base = sp.offsets[g.first];
+    let mean_peaks = (sp.offsets[g.first + g.count] - base) as f64 / (g.count as f64).max(1.0);
+    let denom = mean_peaks.max(1e-12);
+    Some(
+        (g.first..g.first + g.count)
+            .map(|s| {
+                let n = (sp.offsets[s + 1] - sp.offsets[s]) as f64;
+                (n / denom).clamp(0.25, 4.0).powf(cfg.crowding_exponent)
+            })
+            .collect(),
+    )
+}
+
+/// Score one candidate against the eligible spectra of one window group using reusable scratch.
 #[allow(clippy::too_many_arguments)]
-fn score_in_group(
-    c: &Candidate,
+fn score_in_group_scratch(
+    nz: i32,
+    rt: Option<(f64, f64)>,
     masses: &[f64],
     sp: &Spectra,
     g: &WindowGroup,
     occ: Option<&Occupancy>,
+    crowd_factor: Option<&[f64]>,
     neglnp: &[f64],
     cfg: &PrescreenConfig,
-    frag: &mut Vec<f64>,
-    hits: &mut Vec<usize>,
-    trace: &mut Vec<f64>,
+    scratch: &mut ScoreScratch,
 ) -> (f64, f64) {
     let rts = &sp.rt[g.first..g.first + g.count];
-    let (a, b) = match c.rt {
+    let (a, b) = match rt {
         Some((lo, hi)) => (
             rts.partition_point(|&r| r < lo),
             rts.partition_point(|&r| r <= hi),
@@ -577,58 +732,87 @@ fn score_in_group(
     // Crowding: a spectrum's score divided by (its peaks / the window's mean)^exponent, the
     // ratio clamped to [0.25, 4] (phase 11 of the prototype).
     let mean_peaks = (sp.offsets[g.first + g.count] - base) as f64 / (g.count as f64).max(1.0);
+    let crowd = |s: usize| match crowd_factor {
+        Some(cf) => cf[s - g.first],
+        None => {
+            if cfg.crowding_exponent > 0.0 {
+                let n = (sp.offsets[s + 1] - sp.offsets[s]) as f64;
+                (n / mean_peaks.max(1e-12))
+                    .clamp(0.25, 4.0)
+                    .powf(cfg.crowding_exponent)
+            } else {
+                1.0
+            }
+        }
+    };
     let orientations: &[bool] = if cfg.both_orientations {
         &[false, true]
     } else {
         &[false]
     };
+    prefix_suffix_masses(masses, &mut scratch.bm, &mut scratch.ym);
     // Pruned exact path (no repeat bonus): an upper bound per spectrum from the inverted index,
     // then exact scores in descending bound order until no remaining bound can beat the best.
     if let (Some(o), false) = (occ, repeat) {
         let ne = b - a;
-        let mut ub = vec![0.0f64; ne];
+        if scratch.ub.len() < ne {
+            scratch.ub.resize(ne, 0.0);
+        }
         // A peak below `low_mz_threshold` counts `low_mz_weight` times its bin weight.
         let peak_weight = cfg.low_mz_weight.max(1.0);
-        let mut touched: Vec<usize> = Vec::new();
+        scratch.touched.clear();
         for &rev in orientations {
-            fragment_mz(masses, rev, c.nz, frag);
-            let fbins: Vec<(i64, i64)> = frag
-                .iter()
-                .map(|&x| fragment_bins(x, cfg.frag_tol_da))
-                .collect();
-            for &(lo, hi) in &fbins {
+            if rev {
+                emit_fragments(&scratch.ym, &scratch.bm, nz, &mut scratch.frag);
+            } else {
+                emit_fragments(&scratch.bm, &scratch.ym, nz, &mut scratch.frag);
+            }
+            scratch.fbins.clear();
+            scratch.fbins.extend(
+                scratch
+                    .frag
+                    .iter()
+                    .map(|&x| fragment_bins(x, cfg.frag_tol_da)),
+            );
+            for (&x, &(lo, hi)) in scratch.frag.iter().zip(&scratch.fbins) {
+                let frag_weight = if x + cfg.frag_tol_da < cfg.low_mz_threshold {
+                    cfg.low_mz_weight.max(0.0)
+                } else if x - cfg.frag_tol_da >= cfg.low_mz_threshold {
+                    1.0
+                } else {
+                    peak_weight
+                };
+                if frag_weight <= 0.0 {
+                    continue;
+                }
                 for bin in lo..=hi {
                     let w = match o.wbin.get(bin.max(0) as usize) {
                         Some(&w) if bin >= 0 => w,
                         _ => continue,
                     };
+                    if w <= 0.0 {
+                        continue;
+                    }
                     for &t in o.spectra_in(bin, a, b) {
                         let k = t as usize - a;
-                        if ub[k] == 0.0 {
-                            touched.push(k);
+                        if scratch.ub[k] == 0.0 {
+                            scratch.touched.push(k);
                         }
-                        ub[k] += w * peak_weight;
+                        scratch.ub[k] += w * frag_weight;
                     }
                 }
             }
-            let crowd = |s: usize| {
-                if cfg.crowding_exponent > 0.0 {
-                    let n = (sp.offsets[s + 1] - sp.offsets[s]) as f64;
-                    (n / mean_peaks.max(1e-12))
-                        .clamp(0.25, 4.0)
-                        .powf(cfg.crowding_exponent)
-                } else {
-                    1.0
+            scratch.heap_vec.clear();
+            for &k in &scratch.touched {
+                let s = g.first + a + k;
+                // Always divide by crowd factor (0 ULP), never multiply by reciprocal.
+                let bound = scratch.ub[k] / sqrt_l / crowd(s);
+                if bound * (1.0 + 1e-9) > best {
+                    scratch.heap_vec.push(BoundEntry(bound, k));
                 }
-            };
-            let mut order: Vec<(f64, usize)> = touched
-                .iter()
-                .map(|&k| (ub[k] / sqrt_l / crowd(g.first + a + k), k))
-                .collect();
-            order.sort_unstable_by(|x, y| {
-                crate::stats::cmp_desc_nan_last_f64(x.0, y.0).then(x.1.cmp(&y.1))
-            });
-            for &(bound, k) in &order {
+            }
+            let mut heap = BinaryHeap::from(std::mem::take(&mut scratch.heap_vec));
+            while let Some(BoundEntry(bound, k)) = heap.pop() {
                 // A 1e-9 relative margin keeps rounding from pruning the true maximum.
                 if bound * (1.0 + 1e-9) <= best {
                     break;
@@ -636,58 +820,66 @@ fn score_in_group(
                 let s = g.first + a + k;
                 let (lo, hi) = (sp.offsets[s], sp.offsets[s + 1]);
                 let total = spectrum_score(
-                    frag,
+                    &scratch.frag,
                     &sp.mz[lo..hi],
                     &sp.positive[lo..hi],
                     &neglnp[lo - base..hi - base],
                     sqrt_l,
                     cfg,
-                    hits,
+                    &mut scratch.hits,
                     None,
-                    Some((o.row(s - g.first), fbins.as_slice())),
+                    Some((o.row(s - g.first), scratch.fbins.as_slice())),
                 ) / crowd(s);
                 best = best.max(total);
             }
-            for &k in &touched {
-                ub[k] = 0.0;
+            scratch.heap_vec = heap.into_vec();
+            scratch.heap_vec.clear();
+            for &k in &scratch.touched {
+                scratch.ub[k] = 0.0;
             }
-            touched.clear();
+            scratch.touched.clear();
         }
         return (best, 0.0);
     }
     for &rev in orientations {
-        fragment_mz(masses, rev, c.nz, frag);
-        let fbins: Vec<(i64, i64)> = frag
-            .iter()
-            .map(|&x| fragment_bins(x, cfg.frag_tol_da))
-            .collect();
-        let nf = frag.len();
+        if rev {
+            emit_fragments(&scratch.ym, &scratch.bm, nz, &mut scratch.frag);
+        } else {
+            emit_fragments(&scratch.bm, &scratch.ym, nz, &mut scratch.frag);
+        }
+        scratch.fbins.clear();
+        scratch.fbins.extend(
+            scratch
+                .frag
+                .iter()
+                .map(|&x| fragment_bins(x, cfg.frag_tol_da)),
+        );
+        let nf = scratch.frag.len();
         let ne = b - a;
         if repeat {
-            trace.clear();
-            trace.resize(ne * nf, 0.0);
+            scratch.trace.clear();
+            scratch.trace.resize(ne * nf, 0.0);
         }
         for (t, s) in (g.first + a..g.first + b).enumerate() {
             let (lo, hi) = (sp.offsets[s], sp.offsets[s + 1]);
             let row = if repeat {
-                Some(&mut trace[t * nf..(t + 1) * nf])
+                Some(&mut scratch.trace[t * nf..(t + 1) * nf])
             } else {
                 None
             };
             let mut total = spectrum_score(
-                frag,
+                &scratch.frag,
                 &sp.mz[lo..hi],
                 &sp.positive[lo..hi],
                 &neglnp[lo - base..hi - base],
                 sqrt_l,
                 cfg,
-                hits,
+                &mut scratch.hits,
                 row,
-                occ.map(|o| (o.row(s - g.first), fbins.as_slice())),
+                occ.map(|o| (o.row(s - g.first), scratch.fbins.as_slice())),
             );
             if cfg.crowding_exponent > 0.0 {
-                let ratio = ((hi - lo) as f64 / mean_peaks.max(1e-12)).clamp(0.25, 4.0);
-                total /= ratio.powf(cfg.crowding_exponent);
+                total /= crowd(s);
             }
             best = best.max(total);
         }
@@ -698,14 +890,14 @@ fn score_in_group(
             for t in 0..ne {
                 let mut sum = 0.0;
                 for f in 0..nf {
-                    let w = trace[t * nf + f];
+                    let w = scratch.trace[t * nf + f];
                     if w <= 0.0 {
                         continue;
                     }
                     let mut nb = 0.0f64;
                     for v in t.saturating_sub(2)..(t + 3).min(ne) {
                         if v != t && (rt_of(v) - rt_of(t)).abs() <= 8.0 {
-                            nb = nb.max(trace[v * nf + f]);
+                            nb = nb.max(scratch.trace[v * nf + f]);
                         }
                     }
                     sum += w.min(nb);
@@ -717,10 +909,49 @@ fn score_in_group(
     (best, best_repeat)
 }
 
+/// Score one candidate against the eligible spectra of one window group (test wrapper).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn score_in_group(
+    c: &Candidate,
+    masses: &[f64],
+    sp: &Spectra,
+    g: &WindowGroup,
+    occ: Option<&Occupancy>,
+    neglnp: &[f64],
+    cfg: &PrescreenConfig,
+    frag: &mut Vec<f64>,
+    hits: &mut Vec<usize>,
+    trace: &mut Vec<f64>,
+) -> (f64, f64) {
+    let mut scratch = ScoreScratch {
+        frag: std::mem::take(frag),
+        hits: std::mem::take(hits),
+        trace: std::mem::take(trace),
+        ..ScoreScratch::default()
+    };
+    let out = score_in_group_scratch(
+        c.nz,
+        c.rt,
+        masses,
+        sp,
+        g,
+        occ,
+        None,
+        neglnp,
+        cfg,
+        &mut scratch,
+    );
+    *frag = scratch.frag;
+    *hits = scratch.hits;
+    *trace = scratch.trace;
+    out
+}
+
 /// One spectrum's score for one fragment list: every peak that is the nearest positive-intensity
 /// peak of at least one fragment counts once, in ascending peak order, as
-/// `-ln p / sqrt(L)` times the low-m/z weight. With `owners`, the first fragment matching each
-/// peak also records that peak's weight in its slot (the repeat bonus's per-fragment trace).
+/// `-ln p / sqrt(L)` times the low-m/z weight. With `owners`, the first fragment matching each peak also records that peak's weight
+/// in its slot (the repeat bonus's per-fragment trace).
 #[allow(clippy::too_many_arguments)]
 fn spectrum_score(
     frag: &[f64],
@@ -778,7 +1009,7 @@ fn spectrum_score(
 }
 
 /// Candidate lists per window group: the groups whose bounds hold the precursor m/z.
-fn group_members(sp: &Spectra, cands: &[Option<Candidate>], pmz: &[f64]) -> Vec<Vec<u32>> {
+fn group_members_compact(sp: &Spectra, cands: &CandidateStore, pmz: &[f64]) -> Vec<Vec<u32>> {
     let mut by_lower: Vec<(f64, f64, usize)> = sp
         .groups
         .iter()
@@ -790,11 +1021,10 @@ fn group_members(sp: &Spectra, cands: &[Option<Candidate>], pmz: &[f64]) -> Vec<
     // the rounding of the widths, so the scan starts at the first window that can hold `m`.
     let reach = 2.0 * by_lower.iter().map(|w| w.1 - w.0).fold(0.0f64, f64::max);
     let mut members: Vec<Vec<u32>> = vec![Vec::new(); sp.groups.len()];
-    for (i, c) in cands.iter().enumerate() {
-        if c.is_none() {
+    for (i, &m) in pmz.iter().enumerate().take(cands.len()) {
+        if !cands.is_parsed(i) {
             continue;
         }
-        let m = pmz[i];
         let j = by_lower.partition_point(|w| w.0 < m - reach);
         let k = by_lower.partition_point(|w| w.0 <= m);
         for &(lo, hi, g) in &by_lower[j..k] {
@@ -806,25 +1036,60 @@ fn group_members(sp: &Spectra, cands: &[Option<Candidate>], pmz: &[f64]) -> Vec<
     members
 }
 
-/// Score every candidate: NaN for a candidate whose peptidoform cannot be parsed.
-fn score_all(
+#[cfg(test)]
+fn group_members(sp: &Spectra, cands: &[Option<Candidate>], pmz: &[f64]) -> Vec<Vec<u32>> {
+    let store = candidate_store_from_slice(cands);
+    group_members_compact(sp, &store, pmz)
+}
+
+#[cfg(test)]
+fn candidate_store_from_slice(cands: &[Option<Candidate>]) -> CandidateStore {
+    let mut nz = vec![0u8; cands.len()];
+    let has_rt = cands
+        .iter()
+        .any(|c| matches!(c, Some(Candidate { rt: Some(_), .. })));
+    let mut rt_lo = if has_rt {
+        vec![f64::NAN; cands.len()]
+    } else {
+        Vec::new()
+    };
+    let mut rt_hi = if has_rt {
+        vec![f64::NAN; cands.len()]
+    } else {
+        Vec::new()
+    };
+    for (i, c) in cands.iter().enumerate() {
+        if let Some(cand) = c {
+            nz[i] = cand.nz.clamp(1, u8::MAX as i32) as u8;
+            if has_rt {
+                if let Some((l, h)) = cand.rt {
+                    rt_lo[i] = l;
+                    rt_hi[i] = h;
+                }
+            }
+        }
+    }
+    CandidateStore {
+        nz,
+        rt: has_rt.then_some((rt_lo, rt_hi)),
+    }
+}
+
+/// Score every candidate chunk-by-chunk (capped at `1 << 20` candidates per chunk so `got`
+/// stays <= 16 MB on 1-window AIF runs): NaN for a candidate whose peptidoform cannot be parsed.
+#[allow(clippy::too_many_arguments)]
+fn score_all_compact(
     sp: &Spectra,
-    cands: &[Option<Candidate>],
+    cands: &CandidateStore,
     members: &[Vec<u32>],
     cfg: &PrescreenConfig,
-    masses_of: &(dyn Fn(usize) -> Vec<f64> + Sync),
+    fill_masses: &(dyn Fn(usize, &mut ParsedPeptidoform, &mut Vec<f64>) + Sync),
 ) -> (Vec<f64>, Vec<f64>) {
-    let mut repeat = vec![
-        0.0f64;
-        if cfg.repeat_bonus > 0.0 {
-            cands.len()
-        } else {
-            0
-        }
-    ];
-    let mut score: Vec<f64> = cands
-        .iter()
-        .map(|c| if c.is_some() { 0.0 } else { f64::NAN })
+    const SCORE_CHUNK: usize = 1 << 20;
+    let n = cands.len();
+    let mut repeat = vec![0.0f64; if cfg.repeat_bonus > 0.0 { n } else { 0 }];
+    let mut score: Vec<f64> = (0..n)
+        .map(|i| if cands.is_parsed(i) { 0.0 } else { f64::NAN })
         .collect();
     for (gi, g) in sp.groups.iter().enumerate() {
         if members[gi].is_empty() {
@@ -834,30 +1099,75 @@ fn score_all(
         let base = sp.offsets[g.first];
         let end = sp.offsets[g.first + g.count];
         let occ = Occupancy::build(sp, g, &hist);
+        let crowd_factor = compute_crowd_factor(sp, g, cfg);
         let neglnp: Vec<f64> = sp.mz[base..end]
             .par_iter()
             .map(|&m| -hist.probability(m as f64).ln())
             .collect();
-        let got: Vec<(f64, f64)> = members[gi]
-            .par_iter()
-            .map_init(
-                || (Vec::new(), Vec::new(), Vec::new()),
-                |(frag, hits, trace), &i| {
-                    let c = cands[i as usize].as_ref().expect("member is parseable");
-                    let m = masses_of(i as usize);
-                    score_in_group(c, &m, sp, g, Some(&occ), &neglnp, cfg, frag, hits, trace)
-                },
-            )
-            .collect();
-        for (&i, (v, r)) in members[gi].iter().zip(got) {
-            let s = &mut score[i as usize];
-            *s = s.max(v);
-            if let Some(q) = repeat.get_mut(i as usize) {
-                *q = q.max(r);
+        drop(hist);
+        let g_count = g.count;
+        let use_pruned = cfg.repeat_bonus <= 0.0;
+        for chunk in members[gi].chunks(SCORE_CHUNK) {
+            let got: Vec<(f64, f64)> = chunk
+                .par_iter()
+                .map_init(
+                    || ScoreScratch {
+                        ub: if use_pruned {
+                            vec![0.0f64; g_count]
+                        } else {
+                            Vec::new()
+                        },
+                        ..ScoreScratch::default()
+                    },
+                    |scratch, &i| {
+                        let idx = i as usize;
+                        debug_assert!(cands.is_parsed(idx));
+                        fill_masses(idx, &mut scratch.parsed, &mut scratch.masses);
+                        let mut masses = std::mem::take(&mut scratch.masses);
+                        let res = score_in_group_scratch(
+                            cands.nz[idx] as i32,
+                            cands.rt(idx),
+                            &masses,
+                            sp,
+                            g,
+                            Some(&occ),
+                            crowd_factor.as_deref(),
+                            &neglnp,
+                            cfg,
+                            scratch,
+                        );
+                        masses.clear();
+                        scratch.masses = masses;
+                        res
+                    },
+                )
+                .collect();
+            for (&i, (v, r)) in chunk.iter().zip(got) {
+                let s = &mut score[i as usize];
+                *s = s.max(v);
+                if let Some(q) = repeat.get_mut(i as usize) {
+                    *q = q.max(r);
+                }
             }
         }
     }
     (score, repeat)
+}
+
+/// Score every candidate (test wrapper).
+#[cfg(test)]
+fn score_all(
+    sp: &Spectra,
+    cands: &[Option<Candidate>],
+    members: &[Vec<u32>],
+    cfg: &PrescreenConfig,
+    masses_of: &(dyn Fn(usize) -> Vec<f64> + Sync),
+) -> (Vec<f64>, Vec<f64>) {
+    let store = candidate_store_from_slice(cands);
+    let fill = |i: usize, _parsed: &mut ParsedPeptidoform, out: &mut Vec<f64>| {
+        *out = masses_of(i);
+    };
+    score_all_compact(sp, &store, members, cfg, &fill)
 }
 
 /// The orchestrators' hook: when `prescreen.enabled`, screen `lib_p` on this run's MS2 inside
@@ -904,6 +1214,9 @@ pub fn run_before_prediction(
     if !p.tag_prefilter && !p.score_before_prediction {
         return Ok(None);
     }
+    if p.tag_prefilter && p.score_before_prediction {
+        return run_both_before_prediction(cfg, config_hash, ms2, table, out_dir);
+    }
     let mut parts: Vec<String> = Vec::new();
     if p.tag_prefilter {
         let out = format!("{out_dir}/tag_prefilter_survivors.parquet");
@@ -942,48 +1255,217 @@ pub fn run_before_prediction(
     Ok(Some(out))
 }
 
-/// The candidates of both survivors tables `a` and `b`, written to `out` with its report,
-/// under the guards every survivors table of this stage passes ([`run`]): the two prefilters
-/// each passed them, and their intersection can still be empty or hold one label only.
-fn intersect_survivors(a_path: &str, b_path: &str, out: &str, config_hash: &str) -> Result<()> {
-    let t0 = Instant::now();
-    let a = TableFile::open(a_path)?;
-    let a_ids = a.u32("candidate_id")?;
-    let b_ids: std::collections::HashSet<u32> = TableFile::open(b_path)?
-        .u32("candidate_id")?
-        .into_iter()
-        .collect();
-    let (lab, dict) = a.str_interned("label")?;
-    let mut keep: Vec<(u32, String)> = a_ids
-        .iter()
-        .zip(&lab)
-        .filter(|(c, _)| b_ids.contains(c))
-        .map(|(&c, &l)| (c, dict[l as usize].clone()))
-        .collect();
-    keep.sort_unstable();
-    let n_t = keep.iter().filter(|k| k.1 == "target").count();
-    let n_d = keep.len() - n_t;
-    if !a_ids.is_empty() && keep.is_empty() {
-        anyhow::bail!(
-            "prescreen: no candidate passed both the tag prefilter ({} survivors) and the \
-             score prefilter ({} survivors)",
-            a_ids.len(),
-            b_ids.len()
-        );
+enum StreamStep<T> {
+    Item(T),
+    End,
+    Unsorted,
+}
+
+struct SurvivorCursor<'a> {
+    path: &'a str,
+    reader: mumdia_io::table::BatchReader,
+    batch: Option<(arrow::record_batch::RecordBatch, usize, usize)>,
+    row: usize,
+    row_offset: usize,
+    interner: StrInterner,
+    col_cid: usize,
+    col_label: usize,
+    prev: Option<(u32, u32)>,
+    count: usize,
+}
+
+impl<'a> SurvivorCursor<'a> {
+    fn open(path: &'a str) -> Result<SurvivorCursor<'a>> {
+        let f = TableFile::open(path)?;
+        let reader = f.batches_dict(Some(&["candidate_id", "label"]), 1 << 16, &["label"])?;
+        let schema = reader.schema();
+        let col_cid = schema
+            .index_of("candidate_id")
+            .map_err(|_| anyhow::anyhow!("{path}: missing column 'candidate_id'"))?;
+        let col_label = schema
+            .index_of("label")
+            .map_err(|_| anyhow::anyhow!("{path}: missing column 'label'"))?;
+        Ok(SurvivorCursor {
+            path,
+            reader,
+            batch: None,
+            row: 0,
+            row_offset: 0,
+            interner: StrInterner::new(),
+            col_cid,
+            col_label,
+            prev: None,
+            count: 0,
+        })
     }
-    if keep.len() > 1000 && (n_t == 0 || n_d == 0) {
-        anyhow::bail!(
-            "prescreen survivors are single-label (targets {n_t}, decoys {n_d}); \
-             target-decoy exchangeability is destroyed and downstream FDR would be invalid"
-        );
+
+    fn next_row(&mut self) -> Result<StreamStep<(u32, u32)>> {
+        use arrow::array::UInt32Array;
+        loop {
+            if let Some((ref batch, len, base_offset)) = self.batch {
+                if self.row < len {
+                    let k = self.row;
+                    self.row += 1;
+                    let c_arr = batch
+                        .column(self.col_cid)
+                        .as_any()
+                        .downcast_ref::<UInt32Array>()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("{}: column 'candidate_id' is not u32", self.path)
+                        })?;
+                    let sb = StrBatch::of(batch.column(self.col_label)).ok_or_else(|| {
+                        anyhow::anyhow!("{}: column 'label' is not utf8", self.path)
+                    })?;
+                    let cid = c_arr.value(k);
+                    let lid = self.interner.row(&sb, k).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{}: column 'label' has a NULL at row {}",
+                            self.path,
+                            base_offset + k
+                        )
+                    })?;
+                    if let Some((pc, pl)) = self.prev {
+                        let dict = self.interner.values();
+                        let ord = pc
+                            .cmp(&cid)
+                            .then_with(|| dict[pl as usize].cmp(&dict[lid as usize]));
+                        if ord == std::cmp::Ordering::Greater {
+                            return Ok(StreamStep::Unsorted);
+                        }
+                    }
+                    self.prev = Some((cid, lid));
+                    self.count += 1;
+                    return Ok(StreamStep::Item((cid, lid)));
+                }
+            }
+            match self.reader.next() {
+                Some(b) => {
+                    let b = b?;
+                    let len = b.num_rows();
+                    let base = self.row_offset;
+                    self.row_offset += len;
+                    let c_arr = b
+                        .column(self.col_cid)
+                        .as_any()
+                        .downcast_ref::<UInt32Array>()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("{}: column 'candidate_id' is not u32", self.path)
+                        })?;
+                    require_no_nulls(c_arr, "candidate_id", self.path, base)?;
+                    let sb = StrBatch::of(b.column(self.col_label)).ok_or_else(|| {
+                        anyhow::anyhow!("{}: column 'label' is not utf8", self.path)
+                    })?;
+                    self.interner.begin(&sb);
+                    self.row = 0;
+                    self.batch = Some((b, len, base));
+                }
+                None => return Ok(StreamStep::End),
+            }
+        }
     }
-    let rows = write_table(
-        out,
-        vec![
-            Col::U32("candidate_id".into(), keep.iter().map(|k| k.0).collect()),
-            Col::Str("label".into(), keep.into_iter().map(|k| k.1).collect()),
-        ],
-    )?;
+
+    fn label_str(&self, lid: u32) -> &str {
+        self.interner.values()[lid as usize].as_str()
+    }
+}
+
+struct IdCursor<'a> {
+    path: &'a str,
+    reader: mumdia_io::table::BatchReader,
+    batch: Option<(arrow::record_batch::RecordBatch, usize)>,
+    row: usize,
+    row_offset: usize,
+    col_cid: usize,
+    prev: Option<u32>,
+    distinct_count: usize,
+}
+
+impl<'a> IdCursor<'a> {
+    fn open(path: &'a str) -> Result<IdCursor<'a>> {
+        let f = TableFile::open(path)?;
+        let reader = f.batches(Some(&["candidate_id"]), 1 << 16)?;
+        let col_cid = reader
+            .schema()
+            .index_of("candidate_id")
+            .map_err(|_| anyhow::anyhow!("{path}: missing column 'candidate_id'"))?;
+        Ok(IdCursor {
+            path,
+            reader,
+            batch: None,
+            row: 0,
+            row_offset: 0,
+            col_cid,
+            prev: None,
+            distinct_count: 0,
+        })
+    }
+
+    fn next_id(&mut self) -> Result<StreamStep<u32>> {
+        use arrow::array::UInt32Array;
+        loop {
+            if let Some((ref batch, len)) = self.batch {
+                if self.row < len {
+                    let k = self.row;
+                    self.row += 1;
+                    let c_arr = batch
+                        .column(self.col_cid)
+                        .as_any()
+                        .downcast_ref::<UInt32Array>()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("{}: column 'candidate_id' is not u32", self.path)
+                        })?;
+                    let cid = c_arr.value(k);
+                    if let Some(prev) = self.prev {
+                        if prev > cid {
+                            return Ok(StreamStep::Unsorted);
+                        }
+                        if prev != cid {
+                            self.distinct_count += 1;
+                        }
+                    } else {
+                        self.distinct_count = 1;
+                    }
+                    self.prev = Some(cid);
+                    return Ok(StreamStep::Item(cid));
+                }
+            }
+            match self.reader.next() {
+                Some(b) => {
+                    let b = b?;
+                    let len = b.num_rows();
+                    let base = self.row_offset;
+                    self.row_offset += len;
+                    let c_arr = b
+                        .column(self.col_cid)
+                        .as_any()
+                        .downcast_ref::<UInt32Array>()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("{}: column 'candidate_id' is not u32", self.path)
+                        })?;
+                    require_no_nulls(c_arr, "candidate_id", self.path, base)?;
+                    self.row = 0;
+                    self.batch = Some((b, len));
+                }
+                None => return Ok(StreamStep::End),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_intersect_report(
+    out: &str,
+    a_path: &str,
+    b_path: &str,
+    config_hash: &str,
+    rows: u64,
+    content_hash: String,
+    n_t: usize,
+    n_d: usize,
+    a_count: usize,
+    b_count: usize,
+    elapsed_ms: u128,
+) -> Result<()> {
     let mut stats: BTreeMap<String, serde_json::Value> = Default::default();
     stats.insert("survivors".into(), json!(rows));
     stats.insert("targets".into(), json!(n_t));
@@ -996,15 +1478,15 @@ fn intersect_survivors(a_path: &str, b_path: &str, out: &str, config_hash: &str)
             f64::NAN
         }),
     );
-    stats.insert("tag_prefilter_survivors".into(), json!(a_ids.len()));
-    stats.insert("score_prefilter_survivors".into(), json!(b_ids.len()));
+    stats.insert("tag_prefilter_survivors".into(), json!(a_count));
+    stats.insert("score_prefilter_survivors".into(), json!(b_count));
     ArtifactReport {
         logical_name: "prescreen_survivors".to_string(),
         schema_name: artifact::PRESCAN_SURVIVORS.0.to_string(),
         schema_version: artifact::PRESCAN_SURVIVORS.1,
         stage: "prescreen".to_string(),
         rows,
-        content_hash: mumdia_io::hash::blake3_file(out)?,
+        content_hash,
         params: json!({
             "tag_prefilter": a_path,
             "score_prefilter": b_path,
@@ -1012,11 +1494,292 @@ fn intersect_survivors(a_path: &str, b_path: &str, out: &str, config_hash: &str)
         }),
         stats,
         model_identity: None,
-        elapsed_ms: t0.elapsed().as_millis(),
+        elapsed_ms,
     }
     .write_for(out)?;
     info!(out = %out, rows, "prescreen: tag prefilter and score prefilter intersected");
     Ok(())
+}
+
+fn check_intersect_guards(
+    a_count: usize,
+    b_count: usize,
+    rows: usize,
+    n_t: usize,
+    n_d: usize,
+) -> Result<()> {
+    if a_count > 0 && rows == 0 {
+        anyhow::bail!(
+            "prescreen: no candidate passed both the tag prefilter ({a_count} survivors) and the \
+             score prefilter ({b_count} survivors)"
+        );
+    }
+    if rows > 1000 && (n_t == 0 || n_d == 0) {
+        anyhow::bail!(
+            "prescreen survivors are single-label (targets {n_t}, decoys {n_d}); \
+             target-decoy exchangeability is destroyed and downstream FDR would be invalid"
+        );
+    }
+    Ok(())
+}
+
+/// Unsorted-input fallback for [`intersect_survivors`]: compact sorted `Vec<(u32, u32)>` +
+/// `Vec<u32>` merge written via `write_table_chunked_hashed`.
+fn intersect_survivors_fallback(
+    a_path: &str,
+    b_path: &str,
+    out: &str,
+    config_hash: &str,
+    t0: Instant,
+) -> Result<()> {
+    use arrow::array::UInt32Array;
+
+    let mut a_rows: Vec<(u32, u32)> = Vec::new();
+    let mut interner = StrInterner::new();
+    {
+        let fa = TableFile::open(a_path)?;
+        let reader = fa.batches_dict(Some(&["candidate_id", "label"]), 1 << 16, &["label"])?;
+        let schema = reader.schema();
+        let ic = schema
+            .index_of("candidate_id")
+            .map_err(|_| anyhow::anyhow!("{a_path}: missing column 'candidate_id'"))?;
+        let il = schema
+            .index_of("label")
+            .map_err(|_| anyhow::anyhow!("{a_path}: missing column 'label'"))?;
+        let mut offset = 0usize;
+        for b in reader {
+            let b = b?;
+            let len = b.num_rows();
+            let c_arr = b
+                .column(ic)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| anyhow::anyhow!("{a_path}: column 'candidate_id' is not u32"))?;
+            require_no_nulls(c_arr, "candidate_id", a_path, offset)?;
+            let sb = StrBatch::of(b.column(il))
+                .ok_or_else(|| anyhow::anyhow!("{a_path}: column 'label' is not utf8"))?;
+            interner.begin(&sb);
+            a_rows.reserve(len);
+            for k in 0..len {
+                let lid = interner.row(&sb, k).ok_or_else(|| {
+                    anyhow::anyhow!("{a_path}: column 'label' has a NULL at row {}", offset + k)
+                })?;
+                a_rows.push((c_arr.value(k), lid));
+            }
+            offset += len;
+        }
+    }
+    let dict = interner.into_values();
+    a_rows.sort_unstable_by(|x, y| {
+        x.0.cmp(&y.0)
+            .then_with(|| dict[x.1 as usize].cmp(&dict[y.1 as usize]))
+    });
+
+    let mut b_ids: Vec<u32> = Vec::new();
+    {
+        let fb = TableFile::open(b_path)?;
+        let reader = fb.batches(Some(&["candidate_id"]), 1 << 16)?;
+        let ic = reader
+            .schema()
+            .index_of("candidate_id")
+            .map_err(|_| anyhow::anyhow!("{b_path}: missing column 'candidate_id'"))?;
+        let mut offset = 0usize;
+        for b in reader {
+            let b = b?;
+            let len = b.num_rows();
+            let c_arr = b
+                .column(ic)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| anyhow::anyhow!("{b_path}: column 'candidate_id' is not u32"))?;
+            require_no_nulls(c_arr, "candidate_id", b_path, offset)?;
+            b_ids.extend_from_slice(c_arr.values());
+            offset += len;
+        }
+    }
+    b_ids.sort_unstable();
+    b_ids.dedup();
+
+    let a_count = a_rows.len();
+    let b_count = b_ids.len();
+    let mut keep: Vec<(u32, u32)> = Vec::new();
+    let mut bi = 0usize;
+    for (ac, al) in a_rows {
+        while bi < b_ids.len() && b_ids[bi] < ac {
+            bi += 1;
+        }
+        if bi < b_ids.len() && b_ids[bi] == ac {
+            keep.push((ac, al));
+        }
+    }
+    drop(b_ids);
+    let target_id = dict.iter().position(|s| s == "target").map(|i| i as u32);
+    let n_t = keep.iter().filter(|&&(_, l)| target_id == Some(l)).count();
+    let n_d = keep.len() - n_t;
+    check_intersect_guards(a_count, b_count, keep.len(), n_t, n_d)?;
+    let written = write_table_chunked_hashed(out, keep.len(), |r| {
+        Ok(vec![
+            Col::U32(
+                "candidate_id".into(),
+                keep[r.clone()].iter().map(|&(c, _)| c).collect(),
+            ),
+            Col::Str(
+                "label".into(),
+                keep[r]
+                    .iter()
+                    .map(|&(_, l)| dict[l as usize].clone())
+                    .collect(),
+            ),
+        ])
+    })?;
+    drop(keep);
+    write_intersect_report(
+        out,
+        a_path,
+        b_path,
+        config_hash,
+        written.rows,
+        written.content_hash,
+        n_t,
+        n_d,
+        a_count,
+        b_count,
+        t0.elapsed().as_millis(),
+    )
+}
+
+/// The candidates of both survivors tables `a` and `b`, written to `out` with its report,
+/// under the guards every survivors table of this stage passes ([`run`]): the two prefilters
+/// each passed them, and their intersection can still be empty or hold one label only.
+/// Streams sorted inputs through a two-pointer merge (< 20 MB RAM) and falls back to a compact
+/// sort-merge if either input is unsorted.
+fn intersect_survivors(a_path: &str, b_path: &str, out: &str, config_hash: &str) -> Result<()> {
+    let t0 = Instant::now();
+    let mut a_cur = SurvivorCursor::open(a_path)?;
+    let mut b_cur = IdCursor::open(b_path)?;
+    let mut writer = TableWriter::new(out).with_content_hash();
+    let mut buf_cid: Vec<u32> = Vec::with_capacity(WRITE_TABLE_CHUNK_ROWS);
+    let mut buf_lbl: Vec<String> = Vec::with_capacity(WRITE_TABLE_CHUNK_ROWS);
+    let mut rows = 0usize;
+    let mut n_t = 0usize;
+    let mut n_d = 0usize;
+
+    let mut cur_a = match a_cur.next_row()? {
+        StreamStep::Item(v) => Some(v),
+        StreamStep::End => None,
+        StreamStep::Unsorted => {
+            drop(writer);
+            return intersect_survivors_fallback(a_path, b_path, out, config_hash, t0);
+        }
+    };
+    let mut cur_b = match b_cur.next_id()? {
+        StreamStep::Item(v) => Some(v),
+        StreamStep::End => None,
+        StreamStep::Unsorted => {
+            drop(writer);
+            return intersect_survivors_fallback(a_path, b_path, out, config_hash, t0);
+        }
+    };
+
+    while let Some((ac, al)) = cur_a {
+        match cur_b {
+            None => break,
+            Some(bc) if bc < ac => {
+                cur_b = match b_cur.next_id()? {
+                    StreamStep::Item(v) => Some(v),
+                    StreamStep::End => None,
+                    StreamStep::Unsorted => {
+                        drop(writer);
+                        return intersect_survivors_fallback(a_path, b_path, out, config_hash, t0);
+                    }
+                };
+            }
+            Some(bc) if bc == ac => {
+                let lbl = a_cur.label_str(al);
+                if lbl == "target" {
+                    n_t += 1;
+                } else {
+                    n_d += 1;
+                }
+                buf_cid.push(ac);
+                buf_lbl.push(lbl.to_string());
+                rows += 1;
+                if buf_cid.len() == WRITE_TABLE_CHUNK_ROWS {
+                    writer.write_cols(vec![
+                        Col::U32("candidate_id".into(), std::mem::take(&mut buf_cid)),
+                        Col::Str("label".into(), std::mem::take(&mut buf_lbl)),
+                    ])?;
+                    buf_cid.reserve(WRITE_TABLE_CHUNK_ROWS);
+                    buf_lbl.reserve(WRITE_TABLE_CHUNK_ROWS);
+                }
+                // Advance only `a` so duplicate `candidate_id` rows in `a` all match `bc` once.
+                cur_a = match a_cur.next_row()? {
+                    StreamStep::Item(v) => Some(v),
+                    StreamStep::End => None,
+                    StreamStep::Unsorted => {
+                        drop(writer);
+                        return intersect_survivors_fallback(a_path, b_path, out, config_hash, t0);
+                    }
+                };
+            }
+            Some(_) => {
+                cur_a = match a_cur.next_row()? {
+                    StreamStep::Item(v) => Some(v),
+                    StreamStep::End => None,
+                    StreamStep::Unsorted => {
+                        drop(writer);
+                        return intersect_survivors_fallback(a_path, b_path, out, config_hash, t0);
+                    }
+                };
+            }
+        }
+    }
+    // Drain both cursors so `count`/`distinct_count` and monotonicity cover the entire files.
+    while cur_a.is_some() {
+        cur_a = match a_cur.next_row()? {
+            StreamStep::Item(v) => Some(v),
+            StreamStep::End => None,
+            StreamStep::Unsorted => {
+                drop(writer);
+                return intersect_survivors_fallback(a_path, b_path, out, config_hash, t0);
+            }
+        };
+    }
+    while cur_b.is_some() {
+        cur_b = match b_cur.next_id()? {
+            StreamStep::Item(v) => Some(v),
+            StreamStep::End => None,
+            StreamStep::Unsorted => {
+                drop(writer);
+                return intersect_survivors_fallback(a_path, b_path, out, config_hash, t0);
+            }
+        };
+    }
+    // Guards fire BEFORE `close_hashed` so an abandoned AtomicPath temp file auto-cleans.
+    if let Err(e) = check_intersect_guards(a_cur.count, b_cur.distinct_count, rows, n_t, n_d) {
+        drop(writer);
+        return Err(e);
+    }
+    if rows == 0 || !buf_cid.is_empty() {
+        writer.write_cols(vec![
+            Col::U32("candidate_id".into(), buf_cid),
+            Col::Str("label".into(), buf_lbl),
+        ])?;
+    }
+    let written = writer.close_hashed()?;
+    write_intersect_report(
+        out,
+        a_path,
+        b_path,
+        config_hash,
+        written.rows,
+        written.content_hash,
+        n_t,
+        n_d,
+        a_cur.count,
+        b_cur.distinct_count,
+        t0.elapsed().as_millis(),
+    )
 }
 
 /// Copy the rows of `input` whose `id_col` is among the survivors' `candidate_id`s to `out`,
@@ -1061,19 +1824,184 @@ pub fn filter_rows(input: &str, id_col: &str, survivors: &str, out: &str) -> Res
     Ok(rows)
 }
 
-pub fn run(p: PrescreenParams) -> Result<()> {
-    let t0 = Instant::now();
-    let mut inputs = vec![("--lib-precursors", p.library_precursors), ("--ms2", p.ms2)];
-    if let Some(rw) = p.run_windows {
-        inputs.push(("--run-windows", rw));
-    }
-    mumdia_io::refuse_output_over_input(p.out, &inputs)?;
-    let config = p.config;
-    let cfg = &config.prescreen;
-    let target = cfg.effective_target();
-    let scope_mods = resolve_scope(&cfg.scope_mods)?;
+enum Widened<'a> {
+    F64(&'a arrow::array::Float64Array),
+    F32(&'a arrow::array::Float32Array),
+}
 
-    let sp = Spectra::load(p.ms2)?;
+impl<'a> Widened<'a> {
+    fn of(col: &'a arrow::array::ArrayRef, path: &str, name: &str) -> Result<Widened<'a>> {
+        if let Some(a) = col.as_any().downcast_ref::<arrow::array::Float64Array>() {
+            return Ok(Widened::F64(a));
+        }
+        if let Some(a) = col.as_any().downcast_ref::<arrow::array::Float32Array>() {
+            return Ok(Widened::F32(a));
+        }
+        anyhow::bail!("{path}: column '{name}' is neither f64 nor f32")
+    }
+
+    #[inline]
+    fn get(&self, k: usize) -> f64 {
+        use arrow::array::Array;
+        match self {
+            Widened::F64(a) => {
+                if a.is_null(k) {
+                    f64::NAN
+                } else {
+                    a.value(k)
+                }
+            }
+            Widened::F32(a) => {
+                if a.is_null(k) {
+                    f64::NAN
+                } else {
+                    f64::from(a.value(k))
+                }
+            }
+        }
+    }
+}
+
+/// Stream `run_windows` directly into pre-slacked `(rt_lo - slack, rt_hi + slack)` arrays aligned
+/// with `cid` (NaN/NaN for unbounded or missing rows), using a 3-way join:
+/// identity (zero secondary table), dense non-identity (`maxc <= 2 * max(n, 1024)`), or sparse
+/// binary-search over sorted `(candidate_id, row_index)`.
+fn load_run_windows(
+    path: &str,
+    cid: &[u32],
+    maxc: usize,
+    slack: f64,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    use arrow::array::UInt32Array;
+
+    let n = cid.len();
+    let mut rt_lo = vec![f64::NAN; n];
+    let mut rt_hi = vec![f64::NAN; n];
+    let is_identity = cid.iter().enumerate().all(|(i, &c)| c as usize == i);
+    let is_dense = !is_identity && maxc <= n.max(1024).saturating_mul(2);
+
+    let mut lo_by = if is_dense {
+        vec![f64::NAN; maxc + 1]
+    } else {
+        Vec::new()
+    };
+    let mut hi_by = if is_dense {
+        vec![f64::NAN; maxc + 1]
+    } else {
+        Vec::new()
+    };
+    let mut cid_to_row: Vec<(u32, u32)> = if !is_identity && !is_dense {
+        let mut v: Vec<(u32, u32)> = cid
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i as u32))
+            .collect();
+        v.sort_unstable_by_key(|&(c, _)| c);
+        v
+    } else {
+        Vec::new()
+    };
+
+    let rw = TableFile::open(path)?;
+    let reader = rw.batches(Some(&["candidate_id", "rt_lo", "rt_hi"]), 1 << 16)?;
+    let schema = reader.schema();
+    let ic = schema
+        .index_of("candidate_id")
+        .map_err(|_| anyhow::anyhow!("{path}: missing column 'candidate_id'"))?;
+    let ilo = schema
+        .index_of("rt_lo")
+        .map_err(|_| anyhow::anyhow!("{path}: missing column 'rt_lo'"))?;
+    let ihi = schema
+        .index_of("rt_hi")
+        .map_err(|_| anyhow::anyhow!("{path}: missing column 'rt_hi'"))?;
+    let mut row_offset = 0usize;
+    for batch in reader {
+        let batch = batch?;
+        let c_arr = batch
+            .column(ic)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| anyhow::anyhow!("{path}: column 'candidate_id' is not u32"))?;
+        require_no_nulls(c_arr, "candidate_id", path, row_offset)?;
+        let lo_arr = Widened::of(batch.column(ilo), path, "rt_lo")?;
+        let hi_arr = Widened::of(batch.column(ihi), path, "rt_hi")?;
+        for k in 0..batch.num_rows() {
+            let c = c_arr.value(k);
+            let l = lo_arr.get(k);
+            let h = hi_arr.get(k);
+            let (sl, sh) = if l.is_finite() && h.is_finite() {
+                (l - slack, h + slack)
+            } else {
+                (f64::NAN, f64::NAN)
+            };
+            if is_identity {
+                let cu = c as usize;
+                if cu < n {
+                    rt_lo[cu] = sl;
+                    rt_hi[cu] = sh;
+                }
+            } else if is_dense {
+                let cu = c as usize;
+                if cu <= maxc {
+                    lo_by[cu] = sl;
+                    hi_by[cu] = sh;
+                }
+            } else {
+                let mut pos = cid_to_row.partition_point(|&(x, _)| x < c);
+                while pos < cid_to_row.len() && cid_to_row[pos].0 == c {
+                    let row = cid_to_row[pos].1 as usize;
+                    rt_lo[row] = sl;
+                    rt_hi[row] = sh;
+                    pos += 1;
+                }
+            }
+        }
+        row_offset += batch.num_rows();
+    }
+    drop(rw);
+    if is_dense {
+        for (i, &c) in cid.iter().enumerate() {
+            rt_lo[i] = lo_by[c as usize];
+            rt_hi[i] = hi_by[c as usize];
+        }
+        drop(lo_by);
+        drop(hi_by);
+    } else if !cid_to_row.is_empty() {
+        cid_to_row.clear();
+        drop(cid_to_row);
+    }
+    Ok((rt_lo, rt_hi))
+}
+
+struct LoadedInputs {
+    sp: Spectra,
+    cid: Vec<u32>,
+    pform_off: Vec<usize>,
+    pform_data: String,
+    charge: Vec<i32>,
+    pmz: Vec<f64>,
+    label_id: Vec<u32>,
+    label_dict: Vec<String>,
+    cands: CandidateStore,
+    scoped_mod: Vec<bool>,
+    unparsed: usize,
+    unbounded: usize,
+    members: Vec<Vec<u32>>,
+}
+
+/// Load spectra, library columns, optional `run_windows`, and run a single fused parallel
+/// peptidoform parse computing `nz`, optional `pmz` (when `precursor_mz` is absent), and optional
+/// `scoped_mod` (when `cfg.scope == PrescreenScope::Modified`).
+fn load_inputs(
+    ms2: &str,
+    library_precursors: &str,
+    run_windows: Option<&str>,
+    cfg: &PrescreenConfig,
+    scope_mods: &[ScopeMod],
+    keep_charge: bool,
+    t0: Instant,
+) -> Result<LoadedInputs> {
+    let sp = Spectra::load(ms2)?;
     info!(
         spectra = sp.rt.len(),
         peaks = sp.mz.len(),
@@ -1082,7 +2010,7 @@ pub fn run(p: PrescreenParams) -> Result<()> {
         "prescreen: loaded spectra"
     );
 
-    let lib = TableFile::open(p.library_precursors)?;
+    let lib = TableFile::open(library_precursors)?;
     // A library carries `candidate_id` and `precursor_mz`. The peptidoform table written
     // before prediction carries neither: its row key is `id` and the precursor m/z follows
     // from the sequence and charge, so the screen can run before any predictor does.
@@ -1094,77 +2022,95 @@ pub fn run(p: PrescreenParams) -> Result<()> {
     let cid = lib.u32(id_col)?;
     let (pform_off, pform_data) = lib.str_flat("peptidoform")?;
     let charge = lib.i32("charge")?;
-    let pmz = if lib.has_column("precursor_mz") {
+    let has_pmz = lib.has_column("precursor_mz");
+    let existing_pmz = if has_pmz {
         lib.f64("precursor_mz")?
     } else {
-        (0..lib.nrows)
-            .into_par_iter()
-            .map(|i| {
-                let s = &pform_data[pform_off[i]..pform_off[i + 1]];
-                parse_peptidoform(strip_decoy_prefix(s))
-                    .map(|q| q.precursor_mz(charge[i]))
-                    .unwrap_or(f64::NAN)
-            })
-            .collect()
+        Vec::new()
     };
     let (label_id, label_dict) = lib.str_interned("label")?;
     drop(lib);
-    let pform = |i: usize| {
-        let s = &pform_data[pform_off[i]..pform_off[i + 1]];
-        strip_decoy_prefix(s)
-    };
     let n = cid.len();
-
-    // Per-candidate RT bounds, joined by candidate_id through a dense lookup.
     let maxc = cid.iter().copied().max().unwrap_or(0) as usize;
-    // Without run windows every candidate is unbounded, so the lookup is not allocated
-    // (16 bytes a candidate id: 3.2 GB on a 200M-candidate library).
-    let bounds: Option<(Vec<f64>, Vec<f64>)> = match p.run_windows {
+
+    // Without run windows every candidate is unbounded, so the RT arrays are not allocated.
+    let rt = match run_windows {
         None => None,
-        Some(path) => {
-            let mut lo_by = vec![f64::NAN; maxc + 1];
-            let mut hi_by = vec![f64::NAN; maxc + 1];
-            let rw = TableFile::open(path)?;
-            let r_cid = rw.u32("candidate_id")?;
-            let r_lo = rw.f64_widening("rt_lo")?;
-            let r_hi = rw.f64_widening("rt_hi")?;
-            for i in 0..rw.nrows {
-                let c = r_cid[i] as usize;
-                if c <= maxc {
-                    lo_by[c] = r_lo[i];
-                    hi_by[c] = r_hi[i];
-                }
-            }
-            Some((lo_by, hi_by))
-        }
+        Some(path) => Some(load_run_windows(path, &cid, maxc, cfg.rt_slack_s)?),
     };
-    let slack = cfg.rt_slack_s;
-    let cands: Vec<Option<Candidate>> = (0..n)
+
+    // Single fused parallel parse pass computing `nz`, missing `pmz`, and `scoped_mod`.
+    const PARSE_CHUNK: usize = 1 << 16;
+    let need_pmz = !has_pmz;
+    let need_scope_mod = cfg.scope == PrescreenScope::Modified;
+    let n_chunks = n.div_ceil(PARSE_CHUNK);
+    let mut nz = vec![0u8; n];
+    let mut pmz = if has_pmz {
+        existing_pmz
+    } else {
+        vec![f64::NAN; n]
+    };
+    let mut scoped_mod = if need_scope_mod {
+        vec![false; n]
+    } else {
+        Vec::new()
+    };
+    let nz_chunks: Vec<&mut [u8]> = nz.chunks_mut(PARSE_CHUNK).collect();
+    let pmz_chunks: Vec<Option<&mut [f64]>> = if need_pmz {
+        pmz.chunks_mut(PARSE_CHUNK).map(Some).collect()
+    } else {
+        (0..n_chunks).map(|_| None).collect()
+    };
+    let scope_chunks: Vec<Option<&mut [bool]>> = if need_scope_mod {
+        scoped_mod.chunks_mut(PARSE_CHUNK).map(Some).collect()
+    } else {
+        (0..n_chunks).map(|_| None).collect()
+    };
+    let max_frag = cfg.max_frag_charge;
+    let scope_match = cfg.scope_match;
+    nz_chunks
         .into_par_iter()
-        .map(|i| {
-            if residue_masses(pform(i))?.len() < 2 {
-                return None;
-            }
-            let c = cid[i] as usize;
-            // An unbounded or missing window is "search the whole gradient" (docs/31 F1).
-            let rt = bounds.as_ref().and_then(|(lo_by, hi_by)| {
-                let (lo, hi) = (lo_by[c], hi_by[c]);
-                (lo.is_finite() && hi.is_finite()).then_some((lo - slack, hi + slack))
-            });
-            Some(Candidate {
-                nz: cfg.max_frag_charge.min(charge[i]).max(1),
-                rt,
-            })
-        })
-        .collect();
-    drop(bounds);
-    let unparsed = cands.iter().filter(|c| c.is_none()).count();
-    let unbounded = cands
-        .iter()
-        .filter(|c| matches!(c, Some(Candidate { rt: None, .. })))
-        .count();
+        .zip(pmz_chunks.into_par_iter())
+        .zip(scope_chunks.into_par_iter())
+        .enumerate()
+        .for_each_init(
+            ParsedPeptidoform::default,
+            |parsed, (ci, ((nz_c, mut pmz_c), mut scope_c))| {
+                let base = ci * PARSE_CHUNK;
+                for (local, nz_slot) in nz_c.iter_mut().enumerate() {
+                    let i = base + local;
+                    let pf = strip_decoy_prefix(&pform_data[pform_off[i]..pform_off[i + 1]]);
+                    if parse_peptidoform_into(pf, parsed).is_ok() {
+                        if let Some(out_pmz) = pmz_c.as_deref_mut() {
+                            out_pmz[local] = parsed.precursor_mz(charge[i]);
+                        }
+                        if parsed.residues.len() >= 2 {
+                            *nz_slot = max_frag.min(charge[i]).clamp(1, u8::MAX as i32) as u8;
+                            if let Some(out_scope) = scope_c.as_deref_mut() {
+                                out_scope[local] = in_scope_parsed(parsed, scope_mods, scope_match);
+                            }
+                        }
+                    }
+                }
+            },
+        );
+    let charge = if keep_charge {
+        charge
+    } else {
+        drop(charge);
+        Vec::new()
+    };
+
+    let cands = CandidateStore { nz, rt };
+    let unparsed = cands.nz.iter().filter(|&&z| z == 0).count();
+    let unbounded = match &cands.rt {
+        None => n - unparsed,
+        Some((lo, hi)) => (0..n)
+            .filter(|&i| cands.nz[i] != 0 && !(lo[i].is_finite() && hi[i].is_finite()))
+            .count(),
+    };
     // Before prediction there are no windows by design; only a missing window is news.
-    if unbounded > 0 && p.run_windows.is_some() {
+    if unbounded > 0 && run_windows.is_some() {
         warn!(
             candidates = unbounded,
             of = n,
@@ -1179,150 +2125,181 @@ pub fn run(p: PrescreenParams) -> Result<()> {
         );
     }
 
-    let t1 = Instant::now();
-    let members = group_members(&sp, &cands, &pmz);
-    let masses_of = |i: usize| residue_masses(pform(i)).unwrap_or_default();
-    let (base_score, repeat_score) = if p.tags_only {
-        (
-            cands
-                .iter()
-                .map(|c| if c.is_some() { 0.0 } else { f64::NAN })
-                .collect(),
-            Vec::new(),
-        )
-    } else {
-        score_all(&sp, &cands, &members, cfg, &masses_of)
-    };
-    let scoring_ms = t1.elapsed().as_millis() as u64;
-    info!(
-        candidates = n,
-        elapsed_ms = scoring_ms,
-        "prescreen: scored candidates"
-    );
+    let members = group_members_compact(&sp, &cands, &pmz);
+    Ok(LoadedInputs {
+        sp,
+        cid,
+        pform_off,
+        pform_data,
+        charge,
+        pmz,
+        label_id,
+        label_dict,
+        cands,
+        scoped_mod,
+        unparsed,
+        unbounded,
+        members,
+    })
+}
 
-    // ---- tag retrieval (the tag prefilter) ----
-    let t2 = Instant::now();
-    let (retrieved, ext_stats) = if p.tags_only {
-        let pforms: Vec<&str> = (0..n).map(pform).collect();
-        let alpha = tags::Alphabet::from_config(config)?;
-        let view = ext::TagView::new(&pforms, &charge, &alpha, config);
-        let e = ext::run(&sp, &cands, &members, &view, &alpha, config);
-        (Some(e.retrieved), e.stats)
-    } else {
-        (None, Default::default())
-    };
-    let ext_ms = t2.elapsed().as_millis() as u64;
-    drop(cands);
-    drop(sp);
+struct PrescreenWriteMeta<'a> {
+    ms2: &'a str,
+    library_precursors: &'a str,
+    run_windows: Option<&'a str>,
+    out: &'a str,
+    cfg: &'a PrescreenConfig,
+    config_hash: &'a str,
+    target: f64,
+    tags_only: bool,
+    unparsed: usize,
+    unbounded: usize,
+    scoring_ms: u64,
+    ext_ms: u64,
+    ext_stats: serde_json::Map<String, serde_json::Value>,
+    t0: Instant,
+}
 
-    // Scope: unparsed candidates are out of scope and pass through.
-    let scoped: Vec<bool> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            !base_score[i].is_nan()
-                && match cfg.scope {
-                    PrescreenScope::All => true,
-                    PrescreenScope::Modified => {
-                        in_scope(pform(i), &scope_mods, cfg.scope_match).unwrap_or(false)
-                    }
-                }
-        })
-        .collect();
-    let calib: Vec<bool> = (0..n)
-        .map(|i| scoped[i] && is_calibration(cfg.seed, cid[i]))
-        .collect();
-    let n_cal = calib.iter().filter(|&&c| c).count();
+struct PrescreenBuffers<'a> {
+    cid: &'a mut Vec<u32>,
+    label_id: &'a mut Vec<u32>,
+    label_dict: &'a [String],
+    nz: &'a mut Vec<u8>,
+    scoped: &'a mut Vec<bool>,
+    calib: &'a mut Vec<bool>,
+    base_score: Option<&'a mut Vec<f64>>,
+    repeat_score: Vec<f64>,
+    retrieved: Option<&'a mut Vec<bool>>,
+}
+
+/// Calibrate (when `!tags_only`), filter, guard, and stream-write a prescreen survivors table
+/// (plus optional `.scores.parquet` and `.report.json`). Returns `(keep, survivors_count)`.
+fn finish_and_write_prescreen(
+    meta: PrescreenWriteMeta<'_>,
+    mut bufs: PrescreenBuffers<'_>,
+    free_inputs_before_write: bool,
+) -> Result<(Vec<bool>, usize)> {
+    let cfg = meta.cfg;
+    let n = bufs.cid.len();
+    let n_cal = bufs.calib.iter().filter(|&&c| c).count();
     let enough = n_cal >= cfg.min_calibration.max(1);
 
-    // Repeat bonus (phase 11): `D / q95(D) + w R / q95(R)` over the calibration half.
+    // Repeat bonus (phase 11): `D / q95(D) + w R / q95(R)` over the calibration half, mutated
+    // in place to avoid holding two `Vec<f64>` copies.
     let mut repeat_scales: Option<(f64, f64)> = None;
-    let base_score: Vec<f64> = if cfg.repeat_bonus > 0.0 && enough && !p.tags_only {
-        let q95 = |v: &[f64]| {
-            let mut c: Vec<f64> = (0..n).filter(|&i| calib[i]).map(|i| v[i]).collect();
-            c.sort_by(f64::total_cmp);
-            quantile_linear(&c, 0.95).max(1e-12)
-        };
-        let (sd, sr) = (q95(&base_score), q95(&repeat_score));
-        repeat_scales = Some((sd, sr));
-        (0..n)
-            .map(|i| {
-                if base_score[i].is_nan() {
-                    f64::NAN
-                } else {
-                    base_score[i] / sd + cfg.repeat_bonus * repeat_score[i] / sr
+    if cfg.repeat_bonus > 0.0 && enough && !meta.tags_only {
+        if let Some(score) = bufs.base_score.as_deref_mut() {
+            let q95 = |v: &[f64]| {
+                let mut c: Vec<f64> = (0..n).filter(|&i| bufs.calib[i]).map(|i| v[i]).collect();
+                c.sort_by(f64::total_cmp);
+                quantile_linear(&c, 0.95).max(1e-12)
+            };
+            let (sd, sr) = (q95(score), q95(&bufs.repeat_score));
+            repeat_scales = Some((sd, sr));
+            for (v, &r) in score.iter_mut().zip(&bufs.repeat_score) {
+                if !v.is_nan() {
+                    *v = *v / sd + cfg.repeat_bonus * r / sr;
                 }
-            })
-            .collect()
-    } else {
-        base_score
-    };
-    let score = base_score;
+            }
+        }
+    }
+    drop(bufs.repeat_score);
 
-    let mut cal_scores: Vec<f64> = (0..n).filter(|&i| calib[i]).map(|i| score[i]).collect();
-    cal_scores.sort_by(f64::total_cmp);
-    let (cutoff, bypass) = if p.tags_only {
+    let (cutoff, bypass) = if meta.tags_only {
         (None, None)
-    } else if !enough {
-        (
-            None,
-            Some(format!(
-                "{} in-scope calibration candidates, fewer than prescreen.min_calibration {}; \
-                 every candidate kept",
-                cal_scores.len(),
-                cfg.min_calibration
-            )),
-        )
     } else {
-        (Some(quantile_higher(&cal_scores, target)), None)
+        let score_ref = bufs
+            .base_score
+            .as_deref()
+            .expect("non-tags_only prescreen carries base_score");
+        let mut cal_scores: Vec<f64> = (0..n)
+            .filter(|&i| bufs.calib[i])
+            .map(|i| score_ref[i])
+            .collect();
+        cal_scores.sort_by(f64::total_cmp);
+        let res = if !enough {
+            (
+                None,
+                Some(format!(
+                    "{} in-scope calibration candidates, fewer than prescreen.min_calibration {}; \
+                     every candidate kept",
+                    cal_scores.len(),
+                    cfg.min_calibration
+                )),
+            )
+        } else {
+            (Some(quantile_higher(&cal_scores, meta.target)), None)
+        };
+        drop(cal_scores);
+        res
     };
     if let Some(r) = &bypass {
         warn!("prescreen: bypassed: {r}");
     }
-    let keep: Vec<bool> = if p.tags_only {
+    let mut keep: Vec<bool> = if meta.tags_only {
         // Retrieved, or not judgeable by tags (an unparsed peptidoform, or no expressible
         // trimer, which retrieval already marks retrieved).
-        let r = retrieved.as_ref().expect("tags_only runs tag retrieval");
-        (0..n).map(|i| !scoped[i] || r[i]).collect()
+        let r = bufs
+            .retrieved
+            .as_deref()
+            .expect("tags_only runs tag retrieval");
+        (0..n).map(|i| !bufs.scoped[i] || r[i]).collect()
     } else {
+        let score_ref = bufs
+            .base_score
+            .as_deref()
+            .expect("non-tags_only prescreen carries base_score");
         (0..n)
-            .map(|i| !scoped[i] || cutoff.is_none_or(|c| score[i] > c))
+            .map(|i| !bufs.scoped[i] || cutoff.is_none_or(|c| score_ref[i] > c))
             .collect()
     };
 
-    let label = |i: usize| label_dict[label_id[i] as usize].as_str();
-    let mut surv: Vec<(u32, &str)> = (0..n)
+    let target_id = bufs
+        .label_dict
+        .iter()
+        .position(|s| s == "target")
+        .map(|i| i as u32);
+    let mut surv: Vec<(u32, u32)> = (0..n)
         .filter(|&i| keep[i])
-        .map(|i| (cid[i], label(i)))
+        .map(|i| (bufs.cid[i], bufs.label_id[i]))
         .collect();
-    surv.sort_unstable();
-    let n_scoped = scoped.iter().filter(|&&s| s).count();
-    let n_cal = cal_scores.len();
-    let rep_n = (0..n).filter(|&i| scoped[i] && !calib[i]).count();
+    surv.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| bufs.label_dict[a.1 as usize].cmp(&bufs.label_dict[b.1 as usize]))
+    });
+    let n_surv = surv.len();
+    let n_scoped = bufs.scoped.iter().filter(|&&s| s).count();
+    let rep_n = (0..n).filter(|&i| bufs.scoped[i] && !bufs.calib[i]).count();
     let rep_dropped = (0..n)
-        .filter(|&i| scoped[i] && !calib[i] && !keep[i])
+        .filter(|&i| bufs.scoped[i] && !bufs.calib[i] && !keep[i])
         .count();
-    let cal_dropped = (0..n).filter(|&i| calib[i] && !keep[i]).count();
-    let dropped = n - surv.len();
+    let cal_dropped = (0..n).filter(|&i| bufs.calib[i] && !keep[i]).count();
+    let dropped = n - n_surv;
     let frac = |a: usize, b: usize| if b > 0 { a as f64 / b as f64 } else { f64::NAN };
     let by_label = |want: bool| -> (usize, usize) {
         let mut tot = 0;
         let mut kept = 0;
-        for i in 0..n {
-            if scoped[i] && (label(i) == "target") == want {
+        for (i, &k) in keep.iter().enumerate().take(n) {
+            if bufs.scoped[i] && (target_id == Some(bufs.label_id[i])) == want {
                 tot += 1;
-                kept += keep[i] as usize;
+                kept += k as usize;
             }
         }
         (tot, kept)
     };
     let (t_tot, t_kept) = by_label(true);
     let (d_tot, d_kept) = by_label(false);
-    let n_t = surv.iter().filter(|(_, l)| *l == "target").count();
-    let n_d = surv.len() - n_t;
+    let n_t = surv.iter().filter(|&&(_, l)| target_id == Some(l)).count();
+    let n_d = n_surv - n_t;
+    let retrieved_counts = bufs.retrieved.as_deref().map(|r| {
+        let n_ret = (0..n).filter(|&i| r[i]).count();
+        let n_not = (0..n).filter(|&i| bufs.scoped[i] && !r[i]).count();
+        (n_ret, n_not)
+    });
     info!(
         screened = n,
         in_scope = n_scoped,
-        survivors = surv.len(),
+        survivors = n_surv,
         cutoff = cutoff.unwrap_or(f64::NAN),
         scope_reduction = frac(dropped, n_scoped),
         reporting_reduction = frac(rep_dropped, rep_n),
@@ -1340,78 +2317,135 @@ pub fn run(p: PrescreenParams) -> Result<()> {
         );
     }
 
-    let rows = write_table(
-        p.out,
-        vec![
+    if free_inputs_before_write && !cfg.write_scores {
+        *bufs.cid = Vec::new();
+        *bufs.label_id = Vec::new();
+        *bufs.nz = Vec::new();
+        *bufs.scoped = Vec::new();
+        *bufs.calib = Vec::new();
+        if let Some(s) = bufs.base_score.as_mut() {
+            **s = Vec::new();
+        }
+        if let Some(r) = bufs.retrieved.as_mut() {
+            **r = Vec::new();
+        }
+        keep = Vec::new();
+    }
+
+    let label_dict = bufs.label_dict;
+    let written = write_table_chunked_hashed(meta.out, surv.len(), |r| {
+        Ok(vec![
             Col::U32(
                 "candidate_id".into(),
-                surv.iter().map(|(c, _)| *c).collect(),
+                surv[r.clone()].iter().map(|&(c, _)| c).collect(),
             ),
             Col::Str(
                 "label".into(),
-                surv.iter().map(|(_, l)| (*l).to_string()).collect(),
+                surv[r]
+                    .iter()
+                    .map(|&(_, l)| label_dict[l as usize].clone())
+                    .collect(),
             ),
-        ],
-    )?;
+        ])
+    })?;
+    drop(surv);
+
     if cfg.write_scores {
-        let path = format!("{}.scores.parquet", p.out.trim_end_matches(".parquet"));
-        let mut idx: Vec<usize> = (0..n).collect();
-        idx.sort_unstable_by_key(|&i| cid[i]);
-        let srows = write_table(
-            &path,
-            vec![
-                Col::U32("candidate_id".into(), idx.iter().map(|&i| cid[i]).collect()),
+        let path = format!("{}.scores.parquet", meta.out.trim_end_matches(".parquet"));
+        let n_u32 = u32::try_from(n).expect("candidate count fits in u32");
+        let mut idx: Vec<u32> = (0..n_u32).collect();
+        let cid_ref = &*bufs.cid;
+        idx.sort_unstable_by_key(|&i| cid_ref[i as usize]);
+        let label_id_ref = &*bufs.label_id;
+        let nz_ref = &*bufs.nz;
+        let scoped_ref = &*bufs.scoped;
+        let calib_ref = &*bufs.calib;
+        let score_ref = bufs.base_score.as_deref();
+        let retrieved_ref = bufs.retrieved.as_deref();
+        let swritten = write_table_chunked_hashed(&path, idx.len(), |r| {
+            let slice = &idx[r];
+            let scores_chunk: Vec<f64> = slice
+                .iter()
+                .map(|&i| {
+                    let k = i as usize;
+                    match score_ref {
+                        Some(s) => s[k],
+                        None => {
+                            if nz_ref[k] != 0 {
+                                0.0
+                            } else {
+                                f64::NAN
+                            }
+                        }
+                    }
+                })
+                .collect();
+            let mut cols = vec![
+                Col::U32(
+                    "candidate_id".into(),
+                    slice.iter().map(|&i| cid_ref[i as usize]).collect(),
+                ),
                 Col::Str(
                     "label".into(),
-                    idx.iter().map(|&i| label(i).to_string()).collect(),
+                    slice
+                        .iter()
+                        .map(|&i| label_dict[label_id_ref[i as usize] as usize].clone())
+                        .collect(),
                 ),
-                Col::F64("score".into(), idx.iter().map(|&i| score[i]).collect()),
-                Col::Bool("in_scope".into(), idx.iter().map(|&i| scoped[i]).collect()),
+                Col::F64("score".into(), scores_chunk.clone()),
+                Col::Bool(
+                    "in_scope".into(),
+                    slice.iter().map(|&i| scoped_ref[i as usize]).collect(),
+                ),
                 Col::Bool(
                     "calibration".into(),
-                    idx.iter().map(|&i| calib[i]).collect(),
+                    slice.iter().map(|&i| calib_ref[i as usize]).collect(),
                 ),
-                Col::Bool("kept".into(), idx.iter().map(|&i| keep[i]).collect()),
+                Col::Bool(
+                    "kept".into(),
+                    slice.iter().map(|&i| keep[i as usize]).collect(),
+                ),
                 // The score before any component, kept for the schema; equal to `score` since
                 // the components were removed in 0.15.0.
-                Col::F64("base_score".into(), idx.iter().map(|&i| score[i]).collect()),
-            ]
-            .into_iter()
-            .chain(
-                retrieved
-                    .iter()
-                    .map(|r| Col::Bool("retrieved".into(), idx.iter().map(|&i| r[i]).collect())),
-            )
-            .collect(),
-        )?;
+                Col::F64("base_score".into(), scores_chunk),
+            ];
+            if let Some(ret) = retrieved_ref {
+                cols.push(Col::Bool(
+                    "retrieved".into(),
+                    slice.iter().map(|&i| ret[i as usize]).collect(),
+                ));
+            }
+            Ok(cols)
+        })?;
+        drop(idx);
         ArtifactReport {
             logical_name: artifact::PRESCREEN_SCORES.0.to_string(),
             schema_name: artifact::PRESCREEN_SCORES.0.to_string(),
             schema_version: artifact::PRESCREEN_SCORES.1,
             stage: "prescreen".to_string(),
-            rows: srows,
-            content_hash: mumdia_io::hash::blake3_file(&path)?,
-            params: json!({ "survivors": p.out, "config_hash": p.config_hash }),
+            rows: swritten.rows,
+            content_hash: swritten.content_hash,
+            params: json!({ "survivors": meta.out, "config_hash": meta.config_hash }),
             stats: Default::default(),
             model_identity: None,
-            elapsed_ms: t0.elapsed().as_millis(),
+            elapsed_ms: meta.t0.elapsed().as_millis(),
         }
         .write_for(&path)?;
     }
 
-    let elapsed = t0.elapsed().as_millis();
+    let elapsed = meta.t0.elapsed().as_millis();
     let mut stats: BTreeMap<String, serde_json::Value> = Default::default();
     stats.insert("screened".into(), json!(n));
     stats.insert("in_scope".into(), json!(n_scoped));
-    stats.insert("survivors".into(), json!(surv.len()));
+    stats.insert("survivors".into(), json!(n_surv));
     stats.insert("targets".into(), json!(n_t));
     stats.insert("decoys".into(), json!(n_d));
     stats.insert("target_decoy_ratio".into(), json!(frac(n_t, n_d)));
-    stats.insert("unparsed_passed_through".into(), json!(unparsed));
-    stats.insert("rt_unbounded".into(), json!(unbounded));
+    stats.insert("unparsed_passed_through".into(), json!(meta.unparsed));
+    stats.insert("rt_unbounded".into(), json!(meta.unbounded));
     stats.insert("calibration_n".into(), json!(n_cal));
     stats.insert("reporting_n".into(), json!(rep_n));
-    stats.insert("target".into(), json!(target));
+    stats.insert("target".into(), json!(meta.target));
     stats.insert("cutoff".into(), json!(cutoff));
     stats.insert("bypass_reason".into(), json!(bypass));
     stats.insert(
@@ -1426,46 +2460,360 @@ pub fn run(p: PrescreenParams) -> Result<()> {
     stats.insert("total_reduction".into(), json!(frac(dropped, n)));
     stats.insert("target_retention".into(), json!(frac(t_kept, t_tot)));
     stats.insert("decoy_retention".into(), json!(frac(d_kept, d_tot)));
-    stats.insert("scoring_ms".into(), json!(scoring_ms));
-    stats.insert("extension_ms".into(), json!(ext_ms));
-    stats.insert("tags_only".into(), json!(p.tags_only));
+    stats.insert("scoring_ms".into(), json!(meta.scoring_ms));
+    stats.insert("extension_ms".into(), json!(meta.ext_ms));
+    stats.insert("tags_only".into(), json!(meta.tags_only));
     if let Some((sd, sr)) = repeat_scales {
         stats.insert("repeat_scales_q95".into(), json!([sd, sr]));
     }
-    if let Some(r) = &retrieved {
-        stats.insert("retrieved".into(), json!((0..n).filter(|&i| r[i]).count()));
-        stats.insert(
-            "not_retrieved".into(),
-            json!((0..n).filter(|&i| scoped[i] && !r[i]).count()),
-        );
+    if let Some((n_ret, n_not)) = retrieved_counts {
+        stats.insert("retrieved".into(), json!(n_ret));
+        stats.insert("not_retrieved".into(), json!(n_not));
     }
-    stats.extend(ext_stats);
+    stats.extend(meta.ext_stats);
     ArtifactReport {
         logical_name: "prescreen_survivors".to_string(),
         schema_name: artifact::PRESCAN_SURVIVORS.0.to_string(),
         schema_version: artifact::PRESCAN_SURVIVORS.1,
         stage: "prescreen".to_string(),
-        rows,
-        content_hash: mumdia_io::hash::blake3_file(p.out)?,
+        rows: written.rows,
+        content_hash: written.content_hash,
         params: json!({
-            "ms2": p.ms2,
-            "library_precursors": p.library_precursors,
-            "run_windows": p.run_windows,
+            "ms2": meta.ms2,
+            "library_precursors": meta.library_precursors,
+            "run_windows": meta.run_windows,
             "prescreen": cfg,
-            "effective_target": if p.tags_only { None } else { Some(target) },
-            "config_hash": p.config_hash,
+            "effective_target": if meta.tags_only { None } else { Some(meta.target) },
+            "config_hash": meta.config_hash,
         }),
         stats,
         model_identity: None,
         elapsed_ms: elapsed,
     }
-    .write_for(p.out)?;
+    .write_for(meta.out)?;
     info!(
-        out = p.out,
-        rows,
+        out = meta.out,
+        rows = written.rows,
         elapsed_ms = elapsed as u64,
         "prescreen: done"
     );
+    Ok((keep, n_surv))
+}
+
+/// Fused single-load execution of both pre-prediction filters (`tag_prefilter` and
+/// `score_before_prediction`): loads spectra, library columns,
+/// fused parse, and `members` once, then writes all three identical artifacts and reports.
+fn run_both_before_prediction(
+    cfg: &Config,
+    config_hash: &str,
+    ms2: &str,
+    table: &str,
+    out_dir: &str,
+) -> Result<Option<String>> {
+    let t0 = Instant::now();
+    let tag_out = format!("{out_dir}/tag_prefilter_survivors.parquet");
+    let score_out = format!("{out_dir}/score_prefilter_survivors.parquet");
+    let both_out = format!("{out_dir}/prediction_prefilter_survivors.parquet");
+    for out in [&tag_out, &score_out, &both_out] {
+        mumdia_io::refuse_output_over_input(out, &[("--lib-precursors", table), ("--ms2", ms2)])?;
+    }
+    let pcfg = &cfg.prescreen;
+    let target = pcfg.effective_target();
+    let scope_mods = resolve_scope(&pcfg.scope_mods)?;
+
+    let LoadedInputs {
+        sp,
+        mut cid,
+        pform_off,
+        pform_data,
+        charge,
+        pmz,
+        mut label_id,
+        label_dict,
+        mut cands,
+        scoped_mod,
+        unparsed,
+        unbounded,
+        members,
+    } = load_inputs(ms2, table, None, pcfg, &scope_mods, true, t0)?;
+    let n = cid.len();
+
+    info!(stage = %"tag-prefilter", "run: stage start");
+    let t2 = Instant::now();
+    let alpha = tags::Alphabet::from_config(cfg)?;
+    let view = ext::TagView::new(&pform_off, &pform_data, &charge, cfg);
+    let e = ext::run(&sp, &cands, &members, &view, &alpha, cfg);
+    let mut retrieved = e.retrieved;
+    let ext_stats = e.stats;
+    let ext_ms = t2.elapsed().as_millis() as u64;
+    drop(charge);
+
+    drop(pmz);
+
+    info!(stage = %"score-prefilter", "run: stage start");
+    let t1 = Instant::now();
+    let fill_masses = |i: usize, parsed: &mut ParsedPeptidoform, out: &mut Vec<f64>| {
+        let pf = strip_decoy_prefix(&pform_data[pform_off[i]..pform_off[i + 1]]);
+        let _ = residue_masses_into(pf, parsed, out);
+    };
+    let (mut base_score, repeat_score) =
+        score_all_compact(&sp, &cands, &members, pcfg, &fill_masses);
+    let scoring_ms = t1.elapsed().as_millis() as u64;
+    info!(
+        candidates = n,
+        elapsed_ms = scoring_ms,
+        "prescreen: scored candidates"
+    );
+    drop(members);
+    drop(pform_off);
+    drop(pform_data);
+    cands.rt = None;
+    drop(sp);
+
+    let mut scoped: Vec<bool> = match pcfg.scope {
+        PrescreenScope::All => (0..n).map(|i| cands.nz[i] != 0).collect(),
+        PrescreenScope::Modified => (0..n).map(|i| cands.nz[i] != 0 && scoped_mod[i]).collect(),
+    };
+    drop(scoped_mod);
+    let mut calib: Vec<bool> = (0..n)
+        .map(|i| scoped[i] && is_calibration(pcfg.seed, cid[i]))
+        .collect();
+
+    let (keep_tags, n_tag_surv) = finish_and_write_prescreen(
+        PrescreenWriteMeta {
+            ms2,
+            library_precursors: table,
+            run_windows: None,
+            out: &tag_out,
+            cfg: pcfg,
+            config_hash,
+            target,
+            tags_only: true,
+            unparsed,
+            unbounded,
+            scoring_ms: 0,
+            ext_ms,
+            ext_stats,
+            t0,
+        },
+        PrescreenBuffers {
+            cid: &mut cid,
+            label_id: &mut label_id,
+            label_dict: &label_dict,
+            nz: &mut cands.nz,
+            scoped: &mut scoped,
+            calib: &mut calib,
+            base_score: None,
+            repeat_score: Vec::new(),
+            retrieved: Some(&mut retrieved),
+        },
+        false,
+    )?;
+    drop(retrieved);
+
+    let (keep_score, n_score_surv) = finish_and_write_prescreen(
+        PrescreenWriteMeta {
+            ms2,
+            library_precursors: table,
+            run_windows: None,
+            out: &score_out,
+            cfg: pcfg,
+            config_hash,
+            target,
+            tags_only: false,
+            unparsed,
+            unbounded,
+            scoring_ms,
+            ext_ms: 0,
+            ext_stats: Default::default(),
+            t0,
+        },
+        PrescreenBuffers {
+            cid: &mut cid,
+            label_id: &mut label_id,
+            label_dict: &label_dict,
+            nz: &mut cands.nz,
+            scoped: &mut scoped,
+            calib: &mut calib,
+            base_score: Some(&mut base_score),
+            repeat_score,
+            retrieved: None,
+        },
+        false,
+    )?;
+    drop(base_score);
+    drop(scoped);
+    drop(calib);
+    drop(cands);
+
+    let t_int = Instant::now();
+    let mut surv: Vec<(u32, u32)> = (0..n)
+        .filter(|&i| keep_tags[i] && keep_score[i])
+        .map(|i| (cid[i], label_id[i]))
+        .collect();
+    drop(keep_tags);
+    drop(keep_score);
+    drop(cid);
+    drop(label_id);
+    surv.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| label_dict[a.1 as usize].cmp(&label_dict[b.1 as usize]))
+    });
+    let target_id = label_dict
+        .iter()
+        .position(|s| s == "target")
+        .map(|i| i as u32);
+    let n_t = surv.iter().filter(|&&(_, l)| target_id == Some(l)).count();
+    let n_d = surv.len() - n_t;
+    check_intersect_guards(n_tag_surv, n_score_surv, surv.len(), n_t, n_d)?;
+    let written = write_table_chunked_hashed(&both_out, surv.len(), |r| {
+        Ok(vec![
+            Col::U32(
+                "candidate_id".into(),
+                surv[r.clone()].iter().map(|&(c, _)| c).collect(),
+            ),
+            Col::Str(
+                "label".into(),
+                surv[r]
+                    .iter()
+                    .map(|&(_, l)| label_dict[l as usize].clone())
+                    .collect(),
+            ),
+        ])
+    })?;
+    drop(surv);
+    write_intersect_report(
+        &both_out,
+        &tag_out,
+        &score_out,
+        config_hash,
+        written.rows,
+        written.content_hash,
+        n_t,
+        n_d,
+        n_tag_surv,
+        n_score_surv,
+        t_int.elapsed().as_millis(),
+    )?;
+    Ok(Some(both_out))
+}
+
+pub fn run(p: PrescreenParams) -> Result<()> {
+    let t0 = Instant::now();
+    let mut inputs = vec![("--lib-precursors", p.library_precursors), ("--ms2", p.ms2)];
+    if let Some(rw) = p.run_windows {
+        inputs.push(("--run-windows", rw));
+    }
+    mumdia_io::refuse_output_over_input(p.out, &inputs)?;
+    let config = p.config;
+    let cfg = &config.prescreen;
+    let target = cfg.effective_target();
+    let scope_mods = resolve_scope(&cfg.scope_mods)?;
+
+    let LoadedInputs {
+        sp,
+        mut cid,
+        pform_off,
+        pform_data,
+        charge,
+        pmz,
+        mut label_id,
+        label_dict,
+        mut cands,
+        scoped_mod,
+        unparsed,
+        unbounded,
+        members,
+    } = load_inputs(
+        p.ms2,
+        p.library_precursors,
+        p.run_windows,
+        cfg,
+        &scope_mods,
+        p.tags_only,
+        t0,
+    )?;
+    let n = cid.len();
+
+    drop(pmz);
+
+    let t1 = Instant::now();
+    let (mut base_score, repeat_score) = if p.tags_only {
+        (None, Vec::new())
+    } else {
+        let fill_masses = |i: usize, parsed: &mut ParsedPeptidoform, out: &mut Vec<f64>| {
+            let pf = strip_decoy_prefix(&pform_data[pform_off[i]..pform_off[i + 1]]);
+            let _ = residue_masses_into(pf, parsed, out);
+        };
+        let res = score_all_compact(&sp, &cands, &members, cfg, &fill_masses);
+        (Some(res.0), res.1)
+    };
+    let scoring_ms = t1.elapsed().as_millis() as u64;
+    info!(
+        candidates = n,
+        elapsed_ms = scoring_ms,
+        "prescreen: scored candidates"
+    );
+
+    // ---- tag retrieval (the tag prefilter) ----
+    let t2 = Instant::now();
+    let (mut retrieved, ext_stats) = if p.tags_only {
+        let alpha = tags::Alphabet::from_config(config)?;
+        let view = ext::TagView::new(&pform_off, &pform_data, &charge, config);
+        let e = ext::run(&sp, &cands, &members, &view, &alpha, config);
+        drop(charge);
+        (Some(e.retrieved), e.stats)
+    } else {
+        drop(charge);
+        (None, Default::default())
+    };
+    let ext_ms = t2.elapsed().as_millis() as u64;
+    drop(members);
+    drop(pform_off);
+    drop(pform_data);
+    cands.rt = None;
+    drop(sp);
+
+    // Scope: unparsed candidates are out of scope and pass through.
+    let mut scoped: Vec<bool> = match cfg.scope {
+        PrescreenScope::All => (0..n).map(|i| cands.nz[i] != 0).collect(),
+        PrescreenScope::Modified => (0..n).map(|i| cands.nz[i] != 0 && scoped_mod[i]).collect(),
+    };
+    drop(scoped_mod);
+    let mut calib: Vec<bool> = (0..n)
+        .map(|i| scoped[i] && is_calibration(cfg.seed, cid[i]))
+        .collect();
+
+    finish_and_write_prescreen(
+        PrescreenWriteMeta {
+            ms2: p.ms2,
+            library_precursors: p.library_precursors,
+            run_windows: p.run_windows,
+            out: p.out,
+            cfg,
+            config_hash: p.config_hash,
+            target,
+            tags_only: p.tags_only,
+            unparsed,
+            unbounded,
+            scoring_ms,
+            ext_ms,
+            ext_stats,
+            t0,
+        },
+        PrescreenBuffers {
+            cid: &mut cid,
+            label_id: &mut label_id,
+            label_dict: &label_dict,
+            nz: &mut cands.nz,
+            scoped: &mut scoped,
+            calib: &mut calib,
+            base_score: base_score.as_mut(),
+            repeat_score,
+            retrieved: retrieved.as_mut(),
+        },
+        true,
+    )?;
     Ok(())
 }
 
@@ -1483,6 +2831,8 @@ pub(crate) fn quantile_linear(sorted: &[f64], q: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mumdia_core::mass::parse_peptidoform;
+    use mumdia_io::table::write_table;
 
     fn scratch(name: &str) -> String {
         let dir =
@@ -2542,6 +3892,450 @@ mod tests {
         assert!(run_before_prediction(&conf(c), "t", &ms2, &lib, &dir)
             .unwrap()
             .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn any_bit_word_mask_matches_bit_by_bit_reference() {
+        let ref_any = |row: &[u64], lo: i64, hi: i64| -> bool {
+            if row.is_empty() || hi < 0 || lo > hi {
+                return false;
+            }
+            let max_bit = (row.len() * 64 - 1) as i64;
+            if lo > max_bit {
+                return false;
+            }
+            let a = lo.max(0) as usize;
+            let b = hi.min(max_bit) as usize;
+            (a..=b).any(|k| (row[k / 64] >> (k % 64)) & 1 == 1)
+        };
+
+        let bounds = [
+            i64::MIN,
+            -65,
+            -5,
+            -1,
+            0,
+            1,
+            31,
+            62,
+            63,
+            64,
+            65,
+            126,
+            127,
+            128,
+            190,
+            191,
+            192,
+            255,
+            256,
+            512,
+            i64::MAX,
+        ];
+        // Empty slice.
+        for &lo in &bounds {
+            for &hi in &bounds {
+                assert!(!any_bit(&[], lo, hi), "empty lo={lo} hi={hi}");
+            }
+        }
+        // Single-bit sweeps and multi-word patterns over 1, 2, 3, and 4 words.
+        for nwords in 1..=4usize {
+            let nbits = nwords * 64;
+            let mut rows = vec![vec![0u64; nwords], vec![!0u64; nwords]];
+            for bit in [0, 1, 63, 64, 127, 128, 191, 192, nbits - 1] {
+                if bit < nbits {
+                    let mut r = vec![0u64; nwords];
+                    r[bit / 64] |= 1u64 << (bit % 64);
+                    rows.push(r);
+                }
+            }
+            for row in &rows {
+                for &lo in &bounds {
+                    for &hi in &bounds {
+                        assert_eq!(
+                            any_bit(row, lo, hi),
+                            ref_any(row, lo, hi),
+                            "nwords={nwords} lo={lo} hi={hi}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn score_in_group_scratch_bit_identical_with_low_mz_crowding_heap() {
+        let mut st = 0xA1B2_C3D4u64;
+        let mut next = || {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (st >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let peps = [
+            "PEPTIDEK",
+            "LGEYGFQNALIVR",
+            "GASPVTLK",
+            "M[Oxidation]CNDEFK",
+        ];
+
+        let mut spectra = Vec::new();
+        for t in 0..16 {
+            let mut p: Vec<(f32, f32)> = (0..120)
+                .map(|_| ((150.0 + next() * 1400.0) as f32, 1.0))
+                .collect();
+            for pf in &peps {
+                for x in frags(pf, 2, false) {
+                    let r = next();
+                    let m = if r < 0.25 {
+                        x + 0.005 * if next() < 0.5 { 1.0 } else { -1.0 }
+                    } else if r < 0.45 {
+                        // Straddle low_mz_threshold (300.0) and bin edges.
+                        300.0 + (next() - 0.5) * 0.02
+                    } else if r < 0.7 {
+                        x + (next() - 0.5) * 0.009
+                    } else {
+                        continue;
+                    };
+                    p.push((m as f32, if next() < 0.1 { 0.0 } else { 3.0 }));
+                }
+            }
+            spectra.push((t as f64 * 4.0, p));
+        }
+        let sp = one_window(spectra);
+        let g = &sp.groups[0];
+        let hist = Histogram::build((0..sp.rt.len()).map(|s| sp.peaks(s)), sp.nbin);
+        let occ = Occupancy::build(&sp, g, &hist);
+        let neglnp: Vec<f64> = sp
+            .mz
+            .iter()
+            .map(|&m| -hist.probability(m as f64).ln())
+            .collect();
+
+        let mut scratch_pruned = ScoreScratch {
+            ub: vec![0.0f64; g.count],
+            ..ScoreScratch::default()
+        };
+        let mut scratch_ref = ScoreScratch::default();
+        for &low_mz_weight in &[0.0, 0.5, 2.0] {
+            for &crowding_exponent in &[0.0, 0.25] {
+                for &repeat_bonus in &[0.0, 0.1] {
+                    let mut c = cfg();
+                    c.low_mz_threshold = 300.0;
+                    c.low_mz_weight = low_mz_weight;
+                    c.crowding_exponent = crowding_exponent;
+                    c.repeat_bonus = repeat_bonus;
+                    let cf = compute_crowd_factor(&sp, g, &c);
+                    for &pf in &peps {
+                        let m = residue_masses(pf).unwrap();
+                        let got = score_in_group_scratch(
+                            2,
+                            None,
+                            &m,
+                            &sp,
+                            g,
+                            Some(&occ),
+                            cf.as_deref(),
+                            &neglnp,
+                            &c,
+                            &mut scratch_pruned,
+                        );
+                        assert!(scratch_pruned.touched.is_empty());
+                        assert!(scratch_pruned.ub.iter().all(|&x| x == 0.0));
+                        let want = score_in_group_scratch(
+                            2,
+                            None,
+                            &m,
+                            &sp,
+                            g,
+                            None,
+                            None,
+                            &neglnp,
+                            &c,
+                            &mut scratch_ref,
+                        );
+                        assert_eq!(
+                            got.0.to_bits(),
+                            want.0.to_bits(),
+                            "pf={pf} low={low_mz_weight} crowd={crowding_exponent} rep={repeat_bonus}"
+                        );
+                        assert_eq!(got.1.to_bits(), want.1.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_both_before_prediction_is_byte_identical_to_separate_runs_and_streaming_intersect() {
+        let dir_in = scratch("both_in");
+        let dir_fused = scratch("both_fused");
+        let dir_sep = scratch("both_sep");
+        let (ms2, lib, _) = synthetic_run(&dir_in, 300, 90, false);
+
+        let mut c = cfg();
+        c.tag_prefilter = true;
+        c.score_before_prediction = true;
+        c.crowding_exponent = 0.25;
+        let config = conf(c);
+
+        run_before_prediction(&config, "h", &ms2, &lib, &dir_fused)
+            .unwrap()
+            .unwrap();
+
+        let sep_tag = format!("{dir_sep}/tag_prefilter_survivors.parquet");
+        let sep_score = format!("{dir_sep}/score_prefilter_survivors.parquet");
+        let sep_both = format!("{dir_sep}/prediction_prefilter_survivors.parquet");
+        run(PrescreenParams {
+            ms2: &ms2,
+            library_precursors: &lib,
+            run_windows: None,
+            out: &sep_tag,
+            config: &config,
+            config_hash: "h",
+            tags_only: true,
+        })
+        .unwrap();
+        run(PrescreenParams {
+            ms2: &ms2,
+            library_precursors: &lib,
+            run_windows: None,
+            out: &sep_score,
+            config: &config,
+            config_hash: "h",
+            tags_only: false,
+        })
+        .unwrap();
+        intersect_survivors(&sep_tag, &sep_score, &sep_both, "h").unwrap();
+
+        for name in [
+            "tag_prefilter_survivors.parquet",
+            "score_prefilter_survivors.parquet",
+            "prediction_prefilter_survivors.parquet",
+        ] {
+            let fused_p = format!("{dir_fused}/{name}");
+            let sep_p = format!("{dir_sep}/{name}");
+            assert_eq!(
+                std::fs::read(&fused_p).unwrap(),
+                std::fs::read(&sep_p).unwrap(),
+                "byte mismatch for {name}"
+            );
+            assert_eq!(
+                mumdia_io::hash::blake3_file(&fused_p).unwrap(),
+                mumdia_io::hash::blake3_file(&sep_p).unwrap(),
+                "hash mismatch for {name}"
+            );
+        }
+
+        // Duplicate IDs (sorted streaming path).
+        let a_dup = format!("{dir_sep}/a_dup.parquet");
+        let b_dup = format!("{dir_sep}/b_dup.parquet");
+        let out_dup = format!("{dir_sep}/out_dup.parquet");
+        write_table(
+            &a_dup,
+            vec![
+                Col::U32("candidate_id".into(), vec![5, 5, 10]),
+                Col::Str(
+                    "label".into(),
+                    vec!["decoy".into(), "target".into(), "target".into()],
+                ),
+            ],
+        )
+        .unwrap();
+        write_table(
+            &b_dup,
+            vec![
+                Col::U32("candidate_id".into(), vec![5, 5, 20]),
+                Col::Str(
+                    "label".into(),
+                    vec!["target".into(), "target".into(), "decoy".into()],
+                ),
+            ],
+        )
+        .unwrap();
+        intersect_survivors(&a_dup, &b_dup, &out_dup, "h").unwrap();
+        let tf = TableFile::open(&out_dup).unwrap();
+        assert_eq!(tf.u32("candidate_id").unwrap(), vec![5, 5]);
+        assert_eq!(tf.str("label").unwrap(), vec!["decoy", "target"]);
+        assert_eq!(stats(&out_dup)["tag_prefilter_survivors"], 3);
+        assert_eq!(stats(&out_dup)["score_prefilter_survivors"], 2);
+
+        // Unsorted inputs + duplicate IDs (sort-merge fallback path).
+        let a_uns = format!("{dir_sep}/a_uns.parquet");
+        let b_uns = format!("{dir_sep}/b_uns.parquet");
+        let out_uns = format!("{dir_sep}/out_uns.parquet");
+        write_table(
+            &a_uns,
+            vec![
+                Col::U32("candidate_id".into(), vec![10, 5, 5]),
+                Col::Str(
+                    "label".into(),
+                    vec!["target".into(), "target".into(), "decoy".into()],
+                ),
+            ],
+        )
+        .unwrap();
+        write_table(
+            &b_uns,
+            vec![
+                Col::U32("candidate_id".into(), vec![10, 5, 5]),
+                Col::Str(
+                    "label".into(),
+                    vec!["target".into(), "target".into(), "decoy".into()],
+                ),
+            ],
+        )
+        .unwrap();
+        intersect_survivors(&a_uns, &b_uns, &out_uns, "h").unwrap();
+        let tf = TableFile::open(&out_uns).unwrap();
+        assert_eq!(tf.u32("candidate_id").unwrap(), vec![5, 5, 10]);
+        assert_eq!(tf.str("label").unwrap(), vec!["decoy", "target", "target"]);
+        assert_eq!(stats(&out_uns)["tag_prefilter_survivors"], 3);
+        assert_eq!(stats(&out_uns)["score_prefilter_survivors"], 2);
+
+        // Multi-chunk streaming (> WRITE_TABLE_CHUNK_ROWS).
+        let m = WRITE_TABLE_CHUNK_ROWS + 37;
+        let ids: Vec<u32> = (0..m as u32).collect();
+        let lbls: Vec<String> = (0..m)
+            .map(|i| if i % 2 == 0 { "target" } else { "decoy" }.to_string())
+            .collect();
+        let a_big = format!("{dir_sep}/a_big.parquet");
+        let out_big = format!("{dir_sep}/out_big.parquet");
+        write_table(
+            &a_big,
+            vec![
+                Col::U32("candidate_id".into(), ids),
+                Col::Str("label".into(), lbls),
+            ],
+        )
+        .unwrap();
+        intersect_survivors(&a_big, &a_big, &out_big, "h").unwrap();
+        assert_eq!(
+            std::fs::read(&a_big).unwrap(),
+            std::fs::read(&out_big).unwrap()
+        );
+        let rep: serde_json::Value =
+            mumdia_io::json::read_json(&format!("{out_big}.report.json")).unwrap();
+        assert_eq!(
+            rep["content_hash"].as_str().unwrap(),
+            mumdia_io::hash::blake3_file(&out_big).unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_in);
+        let _ = std::fs::remove_dir_all(&dir_fused);
+        let _ = std::fs::remove_dir_all(&dir_sep);
+    }
+
+    #[test]
+    fn candidate_store_sparse_and_permuted_run_windows_and_write_scores_tags_only() {
+        let dir = scratch("cstore");
+        let slack = 5.0;
+        let rw = format!("{dir}/rw.parquet");
+        // Identity (n=100), with duplicate row where finite is overwritten by NaN.
+        let id_cid: Vec<u32> = (0..100).collect();
+        write_table(
+            &rw,
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 1, 1, 2]),
+                Col::OptF32(
+                    "rt_lo".into(),
+                    vec![Some(10.0), Some(20.0), None, Some(30.0)],
+                ),
+                Col::OptF32(
+                    "rt_hi".into(),
+                    vec![Some(15.0), Some(25.0), Some(40.0), Some(35.0)],
+                ),
+            ],
+        )
+        .unwrap();
+        let (lo, hi) = load_run_windows(&rw, &id_cid, 99, slack).unwrap();
+        assert_eq!((lo[0], hi[0]), (5.0, 20.0));
+        assert!(
+            lo[1].is_nan() && hi[1].is_nan(),
+            "duplicate NaN overwrites finite"
+        );
+        assert_eq!((lo[2], hi[2]), (25.0, 40.0));
+        assert!(lo[3].is_nan() && hi[3].is_nan(), "missing row is NaN");
+
+        // Permuted dense non-identity.
+        let perm_cid: Vec<u32> = (0..100u32).rev().collect();
+        let (lo, hi) = load_run_windows(&rw, &perm_cid, 99, slack).unwrap();
+        assert_eq!((lo[99], hi[99]), (5.0, 20.0));
+        assert!(lo[98].is_nan() && hi[98].is_nan());
+        assert_eq!((lo[97], hi[97]), (25.0, 40.0));
+
+        // Sparse (`cid = 10_000_000` with `n = 100`).
+        let mut sparse_cid: Vec<u32> = (0..100).collect();
+        sparse_cid[42] = 10_000_000;
+        let rw_sparse = format!("{dir}/rw_sparse.parquet");
+        write_table(
+            &rw_sparse,
+            vec![
+                Col::U32(
+                    "candidate_id".into(),
+                    vec![10_000_000, 10_000_000, 10_000_000, 7],
+                ),
+                Col::F64("rt_lo".into(), vec![100.0, f64::NAN, 50.0, 10.0]),
+                Col::F64("rt_hi".into(), vec![110.0, f64::NAN, 60.0, 20.0]),
+            ],
+        )
+        .unwrap();
+        let (lo, hi) = load_run_windows(&rw_sparse, &sparse_cid, 10_000_000, slack).unwrap();
+        assert_eq!((lo[42], hi[42]), (45.0, 65.0));
+        assert_eq!((lo[7], hi[7]), (5.0, 25.0));
+        assert!(lo[0].is_nan() && hi[0].is_nan());
+
+        // `tags_only = true` with `write_scores = true` (including an unparseable peptidoform).
+        let (ms2, lib, _) = synthetic_run(&dir, 120, 40, false);
+        let t = TableFile::open(&lib).unwrap();
+        let mut pfs: Vec<String> = {
+            let (o, d) = t.str_flat("peptidoform").unwrap();
+            (0..t.nrows)
+                .map(|i| d[o[i]..o[i + 1]].to_string())
+                .collect()
+        };
+        pfs[0] = "PEPT1DEK".to_string();
+        let lib_bad = format!("{dir}/lib_bad.parquet");
+        write_table(
+            &lib_bad,
+            vec![
+                Col::U32("candidate_id".into(), t.u32("candidate_id").unwrap()),
+                Col::Str("peptidoform".into(), pfs),
+                Col::I32("charge".into(), t.i32("charge").unwrap()),
+                Col::F64("precursor_mz".into(), t.f64("precursor_mz").unwrap()),
+                Col::Str("label".into(), {
+                    let (id, dict) = t.str_interned("label").unwrap();
+                    id.iter().map(|&k| dict[k as usize].clone()).collect()
+                }),
+            ],
+        )
+        .unwrap();
+        drop(t);
+        let mut c = cfg();
+        c.write_scores = true;
+        let out = format!("{dir}/tags_surv.parquet");
+        run(PrescreenParams {
+            ms2: &ms2,
+            library_precursors: &lib_bad,
+            run_windows: None,
+            out: &out,
+            config: &conf(c),
+            config_hash: "h",
+            tags_only: true,
+        })
+        .unwrap();
+        let scores = TableFile::open(&format!("{dir}/tags_surv.scores.parquet")).unwrap();
+        assert!(scores.has_column("retrieved"));
+        let sc = scores.f64("score").unwrap();
+        let bsc = scores.f64("base_score").unwrap();
+        assert!(
+            sc[0].is_nan() && bsc[0].is_nan(),
+            "unparseable candidate -> NaN"
+        );
+        assert!(sc[1..].iter().all(|&v| v == 0.0));
+        assert!(bsc[1..].iter().all(|&v| v == 0.0));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

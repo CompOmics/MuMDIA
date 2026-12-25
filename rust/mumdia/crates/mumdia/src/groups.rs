@@ -577,6 +577,62 @@ pub fn write_band_slice(precursors: &str, first_row: usize, n: usize, out: &str)
     Ok(rows)
 }
 
+/// [`write_band_slice`] reusing an already-open precursor [`mumdia_io::table::TableFile`]
+/// handle so a grouped run parses the precursor footer once across all bands (`LPL-28`).
+pub fn write_band_slice_from(
+    t: &mumdia_io::table::TableFile,
+    first_row: usize,
+    n: usize,
+    out: &str,
+) -> Result<u64> {
+    use arrow::array::{Array, UInt32Array};
+    use arrow::record_batch::RecordBatch;
+    use mumdia_io::table::BatchWriter;
+    use std::sync::Arc;
+
+    let precursors = t.path();
+    let span = t.span(first_row, n)?;
+    let reader = span.batches(None, 1 << 16)?;
+    let schema = reader.schema();
+    let cid_ix = schema
+        .index_of("candidate_id")
+        .map_err(|_| anyhow::anyhow!("{precursors} has no candidate_id column"))?;
+    let offset = u32::try_from(first_row)
+        .map_err(|_| anyhow::anyhow!("band offset {first_row} does not fit u32"))?;
+    let mut w = BatchWriter::with_row_group_rows(out, schema.clone(), 1 << 17)?;
+    let mut rows = 0u64;
+    for b in reader {
+        let b = b?;
+        let cid = b
+            .column(cid_ix)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| anyhow::anyhow!("{precursors}: candidate_id is not u32"))?;
+        if cid.null_count() > 0 {
+            bail!("{precursors}: candidate_id has nulls");
+        }
+        let mut local = Vec::with_capacity(cid.len());
+        for (k, &c) in cid.values().iter().enumerate() {
+            let expect = offset + rows as u32 + k as u32;
+            if c != expect {
+                bail!(
+                    "{precursors}: row {} has candidate_id {c}, expected {expect}; the library \
+                     must carry candidate_id as the contiguous row-aligned range",
+                    first_row as u64 + rows + k as u64
+                );
+            }
+            local.push(rows as u32 + k as u32);
+        }
+        let mut cols = b.columns().to_vec();
+        cols[cid_ix] = Arc::new(UInt32Array::from(local));
+        let batch = RecordBatch::try_new(schema.clone(), cols)?;
+        rows += batch.num_rows() as u64;
+        w.write(&batch)?;
+    }
+    w.close()?;
+    Ok(rows)
+}
+
 /// Write the run-level `cal.json` of a grouped run from the bands' own (`groups/gNN/cal.json`).
 ///
 /// Every band fitted the same pooled anchors, so the fit is one and the first band's record

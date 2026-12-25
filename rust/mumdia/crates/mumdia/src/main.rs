@@ -809,16 +809,25 @@ enum Cmd {
     /// `convert.isolation_half_width` is set, and search with the ZT Scan analysis; any other
     /// file of that kind is refused without the key (docs/37_ztscan.md).
     PeakCensus {
-        #[arg(long)]
-        mzml: String,
-        /// Stop after this many spectra from the head of the file (0 = all); for a
-        /// diaPASEF `.d`, this many frames.
+        /// Input mzML (or vendor file in full peak-census mode). May be repeated with
+        /// `--isolation-only` to probe several mzML files in one invocation.
+        #[arg(long, required = true)]
+        mzml: Vec<String>,
+        /// Stop after this many spectra from the head of the file (0 = all in full mode;
+        /// defaults to 10,000 in `--isolation-only` mode); for a diaPASEF `.d`, this many
+        /// frames.
         #[arg(long, default_value_t = 0)]
         max_spectra: usize,
         /// Configuration file, read for `convert.*` so a vendor file can be converted
-        /// the same way `run` converts it.
+        /// the same way `run` converts it (ignored with `--isolation-only`).
         #[arg(long)]
         config: Option<String>,
+        /// Fast head-only isolation census (`stages::convert::census_of_head`): skips the
+        /// mzML offset index and peak decoding on ordinary DIA files, accepts multiple
+        /// `--mzml` arguments, and prints a JSON array of `{path, isolation, error}`
+        /// objects in input order.
+        #[arg(long)]
+        isolation_only: bool,
     },
     /// Candidate audit: reconstruct per-candidate stage flags + earliest rejection
     /// reason across the artifact chain and write candidate_audit.parquet
@@ -1206,6 +1215,76 @@ fn peak_census(
         out["isolation"] = isolation.to_json();
     }
     Ok(out)
+}
+
+/// MS2 spectra that settle an mzML whose spectra state their windows (or isolate nothing),
+/// matching `mumdia::ztscan`'s `PLAIN_MS2`.
+const ISOLATION_CENSUS_PLAIN_MS2: usize = 64;
+
+/// Fast head-only isolation census for one mzML file (`peak-census --isolation-only`),
+/// backed by `stages::convert::census_of_head(path, max_spectra, 64)`. Returns the
+/// `{path, isolation, error}` JSON object consumed by `desktop`'s `ztscan::Probe`.
+fn isolation_census_one(path: &str, max_spectra: usize) -> serde_json::Value {
+    match std::fs::metadata(path) {
+        Err(e) => {
+            return serde_json::json!({
+                "path": path,
+                "isolation": serde_json::Value::Null,
+                "error": format!("opening {path}: {e}"),
+            });
+        }
+        Ok(m) if !m.is_file() => {
+            return serde_json::json!({
+                "path": path,
+                "isolation": serde_json::Value::Null,
+                "error": format!("{path} is not a file"),
+            });
+        }
+        Ok(_) => {}
+    }
+    if let Err(e) = std::fs::File::open(path) {
+        return serde_json::json!({
+            "path": path,
+            "isolation": serde_json::Value::Null,
+            "error": format!("opening {path}: {e}"),
+        });
+    }
+    let census = stages::convert::census_of_head(path, max_spectra, ISOLATION_CENSUS_PLAIN_MS2);
+    if census.decision().ms2_spectra == 0 {
+        return serde_json::json!({
+            "path": path,
+            "isolation": serde_json::Value::Null,
+            "error": format!("{path} contains no MS2 spectra"),
+        });
+    }
+    serde_json::json!({
+        "path": path,
+        "isolation": census.to_json(),
+        "error": serde_json::Value::Null,
+    })
+}
+
+/// Run [`isolation_census_one`] across every input in order, in parallel via rayon when
+/// multiple files are supplied. `max_spectra == 0` defaults to `mumdia::ztscan::PROBE_SPECTRA`
+/// (10,000), because `census_of_head` reads at most `max_spectra` spectra.
+fn isolation_census_batch(paths: &[String], max_spectra: usize) -> Vec<serde_json::Value> {
+    use rayon::prelude::*;
+    let limit = if max_spectra == 0 {
+        mumdia::ztscan::PROBE_SPECTRA
+    } else {
+        max_spectra
+    };
+    if paths.len() <= 1 {
+        paths
+            .iter()
+            .map(|p| isolation_census_one(p, limit))
+            .collect()
+    } else {
+        paths
+            .par_iter()
+            .map(|p| isolation_census_one(p, limit))
+            .collect()
+    }
 }
 
 /// Report whether this configuration can actually run: which interpreter each
@@ -3313,19 +3392,30 @@ fn real_main() -> Result<()> {
             mzml,
             max_spectra,
             config,
+            isolation_only,
         } => {
-            // The census exists to size `--top-peaks-ms2` for a run, so it has to accept
-            // the same inputs a run does. There is no output directory here, so a vendor
-            // file in an unwritable directory is an error rather than a conversion into
-            // somewhere arbitrary.
-            let cfg = load_config(&config)?;
-            // A diaPASEF `.d` passes through unconverted and is counted natively.
-            let mzml = mumdia::raw::ensure_mzml(&mzml, &cfg.convert, None)?;
-            let tdf = stages::convert::TdfParams::from_config(&cfg.convert);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&peak_census(&mzml, max_spectra, &tdf)?)?
-            );
+            if isolation_only {
+                let out = isolation_census_batch(&mzml, max_spectra);
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                if mzml.len() > 1 {
+                    anyhow::bail!(
+                        "multiple --mzml inputs are only supported with --isolation-only"
+                    );
+                }
+                // The census exists to size `--top-peaks-ms2` for a run, so it has to accept
+                // the same inputs a run does. There is no output directory here, so a vendor
+                // file in an unwritable directory is an error rather than a conversion into
+                // somewhere arbitrary.
+                let cfg = load_config(&config)?;
+                // A diaPASEF `.d` passes through unconverted and is counted natively.
+                let mzml = mumdia::raw::ensure_mzml(&mzml[0], &cfg.convert, None)?;
+                let tdf = stages::convert::TdfParams::from_config(&cfg.convert);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&peak_census(&mzml, max_spectra, &tdf)?)?
+                );
+            }
         }
         Cmd::Report {
             long_parquet,

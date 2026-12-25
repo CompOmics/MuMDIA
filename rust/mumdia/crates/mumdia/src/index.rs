@@ -15,9 +15,11 @@
 //! fallback, docs/09_extract.md), which keeps the index run-independent.
 
 use anyhow::Result;
-use arrow::array::{Array, ArrayRef, Float32Array, Float64Array, StringArray, UInt32Array};
+use arrow::array::{
+    Array, ArrayRef, Float32Array, Float64Array, Int32Array, StringArray, UInt32Array,
+};
 use mumdia_core::constants::ppm_bounds;
-use mumdia_io::table::{require_no_nulls, TableFile};
+use mumdia_io::table::{require_no_nulls, ScanOptions, StrBatch, StrInterner, TableFile};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -34,6 +36,166 @@ const LOAD_PARTS_MAX: usize = 16;
 /// Precursor rows per decoded batch for the two columns that are validated in a streaming
 /// pass and never kept (`label`, `candidate_id`).
 const PREC_BATCH_ROWS: usize = 1 << 16;
+
+/// Maximum rows peeked from part 0's `name` column to seed per-part fragment interners.
+const DICT_SEED_ROWS: usize = 16_384;
+
+const U8_TO_I32: [i32; 256] = {
+    let mut a = [0i32; 256];
+    let mut i = 0;
+    while i < 256 {
+        a[i] = i as i32;
+        i += 1;
+    }
+    a
+};
+
+/// Compact per-candidate precursor charge column: 1 B/cand (`U8`) when every charge is
+/// in `0..=255`, promoting to `I32` otherwise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChargeCol {
+    U8(Vec<u8>),
+    I32(Vec<i32>),
+}
+
+impl ChargeCol {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            ChargeCol::U8(v) => v.len(),
+            ChargeCol::I32(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> i32 {
+        match self {
+            ChargeCol::U8(v) => v[i] as i32,
+            ChargeCol::I32(v) => v[i],
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        match self {
+            ChargeCol::U8(v) => crate::memlog::bytes_of(v),
+            ChargeCol::I32(v) => crate::memlog::bytes_of(v),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for ChargeCol {
+    type Output = i32;
+
+    #[inline]
+    fn index(&self, i: usize) -> &i32 {
+        match self {
+            ChargeCol::U8(v) => &U8_TO_I32[v[i] as usize],
+            ChargeCol::I32(v) => &v[i],
+        }
+    }
+}
+
+impl PartialEq<Vec<i32>> for ChargeCol {
+    fn eq(&self, other: &Vec<i32>) -> bool {
+        self.len() == other.len() && other.iter().enumerate().all(|(i, &x)| self.get(i) == x)
+    }
+}
+
+/// Compact per-candidate decoy bitset (0.125 B/cand). Invariant: padding bits above `len`
+/// in the last word are always 0, so `count_ones` is a single POPCNT sweep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecoyBits {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl DecoyBits {
+    pub fn with_capacity(n: usize) -> DecoyBits {
+        DecoyBits {
+            words: Vec::with_capacity(n.div_ceil(64)),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, v: bool) {
+        let bit = self.len & 63;
+        if bit == 0 {
+            self.words.push(u64::from(v));
+        } else if v {
+            let last = self.words.len() - 1;
+            self.words[last] |= 1u64 << bit;
+        }
+        self.len += 1;
+    }
+
+    /// Append the lowest `bits` (`1..=64`) bits of `word` at a word-aligned offset
+    /// (`self.len % 64 == 0`). Upper bits above `bits` are masked to zero.
+    #[inline]
+    pub fn push_word(&mut self, word: u64, bits: usize) {
+        debug_assert_eq!(self.len & 63, 0);
+        debug_assert!((1..=64).contains(&bits));
+        let masked = if bits == 64 {
+            word
+        } else {
+            word & ((1u64 << bits) - 1)
+        };
+        self.words.push(masked);
+        self.len += bits;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> bool {
+        assert!(
+            i < self.len,
+            "index out of bounds: the len is {} but the index is {i}",
+            self.len
+        );
+        (self.words[i >> 6] >> (i & 63)) & 1 != 0
+    }
+
+    pub fn count_ones(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn bytes(&self) -> usize {
+        crate::memlog::bytes_of(&self.words)
+    }
+}
+
+impl std::ops::Index<usize> for DecoyBits {
+    type Output = bool;
+
+    #[inline]
+    fn index(&self, i: usize) -> &bool {
+        if self.get(i) {
+            &true
+        } else {
+            &false
+        }
+    }
+}
+
+impl PartialEq<Vec<bool>> for DecoyBits {
+    fn eq(&self, other: &Vec<bool>) -> bool {
+        self.len == other.len() && other.iter().enumerate().all(|(i, &b)| self.get(i) == b)
+    }
+}
 
 /// One candidate as an owned record: the input of [`Library::from_candidates`], which is how
 /// tests and benchmarks build a library in memory. A loaded library does not hold these; it
@@ -79,12 +241,12 @@ pub struct CandInfo<'a> {
 /// shared with the fragment index instead of copied into it.
 pub struct Library {
     pub base_peptide_id: Vec<u32>,
-    pub charge: Vec<i32>,
+    pub charge: ChargeCol,
     pub predicted_irt: Vec<f32>,
-    pub is_decoy: Vec<bool>,
+    pub is_decoy: DecoyBits,
     /// Peptidoform text, concatenated: candidate `c` is
     /// `pform_data[pform_offsets[c]..pform_offsets[c + 1]]`.
-    pform_offsets: Vec<usize>,
+    pform_offsets: crate::offsets::Offsets,
     pform_data: String,
     /// Protein (group) per candidate, as an id into `protein_dict`.
     protein_id: Vec<u32>,
@@ -124,37 +286,16 @@ pub struct Library {
     pub global_offset: u32,
 }
 
-/// Reject a non-finite value in a numeric library column, naming the row, the column
-/// and the file so the user can find the cell.
-///
-/// The engine validates finiteness at every internal and sidecar boundary
-/// (`predict_frag.rs` on sidecar output, `rescore.rs` on the feature matrix and on
-/// returned scores) and, before this, at neither external-input boundary. A NULL in a
-/// user-supplied Parquet becomes NaN, and NaN is *accepted* by the comparison-based
-/// guards downstream rather than rejected by them, so the failure is silent and
-/// directional. These two helpers are the missing half of that contract.
-fn require_finite_f64(v: &[f64], column: &str, path: &str) -> Result<()> {
-    if let Some(row) = v.iter().position(|x| !x.is_finite()) {
-        anyhow::bail!(
-            "library column '{column}' has a non-finite value ({}) at row {row} in {path}; \
-             a Parquet NULL decodes to NaN, and a NaN here silently means \"unbounded\" or \
-             \"matches everything\" downstream rather than an error. Fix or drop the row",
-            v[row]
-        );
+#[inline]
+fn offsets_forced_wide() -> bool {
+    #[cfg(test)]
+    {
+        crate::offsets::Offsets::from_values(Vec::new()).is_wide()
     }
-    Ok(())
-}
-
-fn require_finite_f32(v: &[f32], column: &str, path: &str) -> Result<()> {
-    if let Some(row) = v.iter().position(|x| !x.is_finite()) {
-        anyhow::bail!(
-            "library column '{column}' has a non-finite value ({}) at row {row} in {path}; \
-             a Parquet NULL decodes to NaN, and a NaN here silently means \"unbounded\" or \
-             \"matches everything\" downstream rather than an error. Fix or drop the row",
-            v[row]
-        );
+    #[cfg(not(test))]
+    {
+        false
     }
-    Ok(())
 }
 
 /// An interned fragment-name id as the `u16` the library stores. The first name past
@@ -168,47 +309,291 @@ fn frag_name_id_u16(id: u32) -> Result<u16> {
     })
 }
 
-/// Read the `label` column as one boolean per row, streaming, without materialising a
-/// `String` per row.
-///
-/// The column is two-valued and its only consumer is [`Candidate::is_decoy`], so reading it
-/// as a `Vec<String>` cost one heap block per precursor -- 203M blocks and about 6.5 GB on
-/// the full library -- to produce one bit each. The validity rule is unchanged and stays in
-/// one place: an unexpected value is handed to [`crate::fdr::validate_labels`], which is
-/// also the only value ever turned into a `String`.
-fn read_is_decoy(pt: &TableFile, path: &str) -> Result<Vec<bool>> {
-    let mut out: Vec<bool> = Vec::with_capacity(pt.nrows);
-    for b in pt.batches(Some(&["label"]), PREC_BATCH_ROWS)? {
+/// Read the `label` column as a packed [`DecoyBits`] bitset, streaming through its
+/// dictionary without materialising a `String` per row. Unused dictionary entries are
+/// never validated.
+fn read_is_decoy(pt: &TableFile, path: &str) -> Result<DecoyBits> {
+    let mut out = DecoyBits::with_capacity(pt.nrows);
+    let mut cur_word = 0u64;
+    let mut cur_bits = 0usize;
+    let mut row_base = 0usize;
+    let mut dict_cls: Vec<Option<bool>> = Vec::new();
+    for b in pt.batches_dict(Some(&["label"]), PREC_BATCH_ROWS, &["label"])? {
+        let b = b?;
+        let col = b.column(0);
+        let view =
+            StrBatch::of(col).ok_or_else(|| anyhow::anyhow!("column 'label' is not utf8"))?;
+        // `value()` ignores the validity bitmap, so a NULL would read as "" and become a
+        // target. Same contract as the fragment columns below.
+        require_no_nulls(col.as_ref(), "label", path, row_base)?;
+        if let Some(k) = first_null_dict_value(col.as_ref(), &view) {
+            anyhow::bail!(
+                "column 'label' has a NULL dictionary value at row {} in {path}",
+                row_base + k
+            );
+        }
+        match view {
+            StrBatch::Dict { keys, values, .. } => {
+                dict_cls.clear();
+                dict_cls.reserve(values.len());
+                for i in 0..values.len() {
+                    let cls = if values.is_null(i) {
+                        None
+                    } else {
+                        match values.value(i) {
+                            "decoy" => Some(true),
+                            "target" => Some(false),
+                            _ => None,
+                        }
+                    };
+                    dict_cls.push(cls);
+                }
+                for (k, &raw_key) in keys.iter().enumerate() {
+                    if raw_key < 0 || (raw_key as usize) >= dict_cls.len() {
+                        anyhow::bail!(
+                            "column 'label' has an invalid dictionary key {raw_key} at row {} in {path}",
+                            row_base + k
+                        );
+                    }
+                    let key = raw_key as usize;
+                    let d = match dict_cls[key] {
+                        Some(d) => d,
+                        None => {
+                            let other = values.value(key);
+                            crate::fdr::validate_labels(&[other.to_string()])?;
+                            anyhow::bail!(
+                                "library precursor row {} of {path} has label '{other}', which is \
+                                 neither 'target' nor 'decoy'",
+                                row_base + k
+                            );
+                        }
+                    };
+                    if d {
+                        cur_word |= 1u64 << cur_bits;
+                    }
+                    cur_bits += 1;
+                    if cur_bits == 64 {
+                        out.push_word(cur_word, 64);
+                        cur_word = 0;
+                        cur_bits = 0;
+                    }
+                }
+                row_base += keys.len();
+            }
+            StrBatch::Plain(a) => {
+                for k in 0..a.len() {
+                    let d = match a.value(k) {
+                        "decoy" => true,
+                        "target" => false,
+                        other => {
+                            crate::fdr::validate_labels(&[other.to_string()])?;
+                            anyhow::bail!(
+                                "library precursor row {} of {path} has label '{other}', which is \
+                                 neither 'target' nor 'decoy'",
+                                row_base + k
+                            );
+                        }
+                    };
+                    if d {
+                        cur_word |= 1u64 << cur_bits;
+                    }
+                    cur_bits += 1;
+                    if cur_bits == 64 {
+                        out.push_word(cur_word, 64);
+                        cur_word = 0;
+                        cur_bits = 0;
+                    }
+                }
+                row_base += a.len();
+            }
+        }
+    }
+    if cur_bits > 0 {
+        out.push_word(cur_word, cur_bits);
+    }
+    Ok(out)
+}
+
+/// Stream `peptidoform` directly into narrow CSR offsets (promoting to `u64` only past
+/// `u32::MAX` bytes, or under `force_wide` in tests) with a footer-informed initial
+/// capacity and inline empty-string detection.
+fn read_peptidoforms(
+    pt: &TableFile,
+    path: &str,
+) -> Result<(crate::offsets::Offsets, String, Option<usize>)> {
+    let hint = pt.utf8_uncompressed_bytes_hint("peptidoform").unwrap_or(0);
+    let mut data = String::with_capacity(hint);
+    let mut wide = offsets_forced_wide();
+    let mut off_narrow: Vec<u32> = if wide {
+        Vec::new()
+    } else {
+        let mut v = Vec::with_capacity(pt.nrows + 1);
+        v.push(0u32);
+        v
+    };
+    let mut off_wide: Vec<u64> = if wide {
+        let mut v = Vec::with_capacity(pt.nrows + 1);
+        v.push(0u64);
+        v
+    } else {
+        Vec::new()
+    };
+    let mut row_base = 0usize;
+    let mut first_empty: Option<usize> = None;
+    for b in pt.batches(Some(&["peptidoform"]), PREC_BATCH_ROWS)? {
         let b = b?;
         let a = b
             .column(0)
             .as_any()
             .downcast_ref::<StringArray>()
-            .ok_or_else(|| anyhow::anyhow!("column 'label' is not utf8"))?;
-        // `value()` ignores the validity bitmap, so a NULL would read as "" and become a
-        // target. Same contract as the fragment columns below.
-        require_no_nulls(a, "label", path, out.len())?;
+            .ok_or_else(|| anyhow::anyhow!("column 'peptidoform' is not utf8"))?;
+        require_no_nulls(a, "peptidoform", path, row_base)?;
         for k in 0..a.len() {
-            match a.value(k) {
-                "decoy" => out.push(true),
-                "target" => out.push(false),
-                other => {
-                    // `validate_labels` refuses anything but target/decoy, so this arm
-                    // returns. Written as an explicit error rather than a fall-through:
-                    // if that rule ever widens, not pushing here would leave the column
-                    // shorter than the table and every later row would read its
-                    // neighbour's label.
-                    crate::fdr::validate_labels(&[other.to_string()])?;
-                    anyhow::bail!(
-                        "library precursor row {} of {path} has label '{other}', which is \
-                         neither 'target' nor 'decoy'",
-                        out.len()
-                    );
+            let s = a.value(k);
+            if first_empty.is_none() && s.trim().is_empty() {
+                first_empty = Some(row_base + k);
+            }
+            if !wide && data.len().saturating_add(s.len()) > u32::MAX as usize {
+                off_wide = off_narrow.iter().map(|&v| v as u64).collect();
+                off_wide.reserve(pt.nrows.saturating_sub(row_base + k));
+                off_narrow = Vec::new();
+                wide = true;
+            }
+            data.push_str(s);
+            if wide {
+                off_wide.push(data.len() as u64);
+            } else {
+                off_narrow.push(data.len() as u32);
+            }
+        }
+        row_base += a.len();
+    }
+    let offsets = if wide {
+        crate::offsets::Offsets::Wide(off_wide)
+    } else {
+        crate::offsets::Offsets::Narrow(off_narrow)
+    };
+    Ok((offsets, data, first_empty))
+}
+
+/// Stream `charge` into compact [`ChargeCol`] (`U8` while values lie in `0..=255`,
+/// promoting to `I32` otherwise), recording the first non-positive value inline.
+fn read_charge(pt: &TableFile, path: &str) -> Result<(ChargeCol, Option<(usize, i32)>)> {
+    let mut u8_buf: Vec<u8> = Vec::with_capacity(pt.nrows);
+    let mut i32_buf: Vec<i32> = Vec::new();
+    let mut wide = false;
+    let mut row_base = 0usize;
+    let mut first_nonpos: Option<(usize, i32)> = None;
+    for b in pt.batches(Some(&["charge"]), PREC_BATCH_ROWS)? {
+        let b = b?;
+        let a = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(|| anyhow::anyhow!("column 'charge' is not i32"))?;
+        require_no_nulls(a, "charge", path, row_base)?;
+        for (k, &z) in a.values().iter().enumerate() {
+            if first_nonpos.is_none() && z <= 0 {
+                first_nonpos = Some((row_base + k, z));
+            }
+            if !wide {
+                if (0..=255).contains(&z) {
+                    u8_buf.push(z as u8);
+                } else {
+                    i32_buf = Vec::with_capacity(pt.nrows);
+                    i32_buf.extend(u8_buf.iter().map(|&v| v as i32));
+                    u8_buf = Vec::new();
+                    i32_buf.push(z);
+                    wide = true;
                 }
+            } else {
+                i32_buf.push(z);
+            }
+        }
+        row_base += a.len();
+    }
+    let col = if wide {
+        ChargeCol::I32(i32_buf)
+    } else {
+        ChargeCol::U8(u8_buf)
+    };
+    Ok((col, first_nonpos))
+}
+
+/// Stream `precursor_mz` (treating NULL as `NaN`, matching `TableFile::f64`), recording
+/// the first non-finite row and first unsorted row inline.
+fn read_precursor_mz(pt: &TableFile) -> Result<(Vec<f64>, Option<usize>, Option<usize>)> {
+    let mut out = Vec::with_capacity(pt.nrows);
+    let mut first_nonfinite: Option<usize> = None;
+    let mut first_unsorted: Option<usize> = None;
+    let mut prev: Option<f64> = None;
+    for b in pt.batches(Some(&["precursor_mz"]), PREC_BATCH_ROWS)? {
+        let b = b?;
+        let a = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| anyhow::anyhow!("column 'precursor_mz' is not f64"))?;
+        if a.null_count() == 0 {
+            for &x in a.values() {
+                let r = out.len();
+                if first_nonfinite.is_none() && !x.is_finite() {
+                    first_nonfinite = Some(r);
+                }
+                if first_unsorted.is_none() && prev.is_some_and(|p| x < p || x.is_nan()) {
+                    first_unsorted = Some(r);
+                }
+                prev = Some(x);
+                out.push(x);
+            }
+        } else {
+            for k in 0..a.len() {
+                let x = if a.is_null(k) { f64::NAN } else { a.value(k) };
+                let r = out.len();
+                if first_nonfinite.is_none() && !x.is_finite() {
+                    first_nonfinite = Some(r);
+                }
+                if first_unsorted.is_none() && prev.is_some_and(|p| x < p || x.is_nan()) {
+                    first_unsorted = Some(r);
+                }
+                prev = Some(x);
+                out.push(x);
             }
         }
     }
-    Ok(out)
+    Ok((out, first_nonfinite, first_unsorted))
+}
+
+/// Stream `predicted_irt` (treating NULL as `NaN`, matching `TableFile::f32`), recording
+/// the first non-finite row inline.
+fn read_predicted_irt(pt: &TableFile) -> Result<(Vec<f32>, Option<usize>)> {
+    let mut out = Vec::with_capacity(pt.nrows);
+    let mut first_nonfinite: Option<usize> = None;
+    for b in pt.batches(Some(&["predicted_irt"]), PREC_BATCH_ROWS)? {
+        let b = b?;
+        let a = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .ok_or_else(|| anyhow::anyhow!("column 'predicted_irt' is not f32"))?;
+        if a.null_count() == 0 {
+            for &x in a.values() {
+                if first_nonfinite.is_none() && !x.is_finite() {
+                    first_nonfinite = Some(out.len());
+                }
+                out.push(x);
+            }
+        } else {
+            for k in 0..a.len() {
+                let x = if a.is_null(k) { f32::NAN } else { a.value(k) };
+                if first_nonfinite.is_none() && !x.is_finite() {
+                    first_nonfinite = Some(out.len());
+                }
+                out.push(x);
+            }
+        }
+    }
+    Ok((out, first_nonfinite))
 }
 
 /// Check, streaming, that `candidate_id` is the contiguous row-aligned range
@@ -243,9 +628,17 @@ fn check_candidate_ids(pt: &TableFile, path: &str, offset: usize, ncand: usize) 
     Ok(())
 }
 
-/// Check, streaming, that `name` is a u32 column without a NULL, as reading it would, without
-/// holding it.
+/// Check that `name` is a u32 column without a NULL. Skips decoding when the schema type
+/// is `UInt32` and the file proves the column non-null (`all_leaves_required` or
+/// `column_proven_non_null`).
 fn check_u32_column(pt: &TableFile, name: &str, path: &str) -> Result<()> {
+    if let Ok(i) = pt.schema.index_of(name) {
+        if pt.schema.field(i).data_type() == &arrow::datatypes::DataType::UInt32
+            && (pt.all_leaves_required() || pt.column_proven_non_null(name)?)
+        {
+            return Ok(());
+        }
+    }
     let mut row = 0usize;
     for b in pt.batches(Some(&[name]), PREC_BATCH_ROWS)? {
         let b = b?;
@@ -263,14 +656,15 @@ fn check_u32_column(pt: &TableFile, name: &str, path: &str) -> Result<()> {
 /// The per-candidate columns of a precursor table, validated.
 struct PrecursorColumns {
     base_peptide_id: Vec<u32>,
-    charge: Vec<i32>,
+    charge: ChargeCol,
     precursor_mz: Vec<f64>,
     predicted_irt: Vec<f32>,
-    is_decoy: Vec<bool>,
-    pform_offsets: Vec<usize>,
+    is_decoy: DecoyBits,
+    pform_offsets: crate::offsets::Offsets,
     pform_data: String,
     protein_id: Vec<u32>,
     protein_dict: Vec<String>,
+    pmz_first_unsorted: Option<usize>,
 }
 
 /// Read and validate the precursor table's columns: the whole file, or the row span of a
@@ -301,14 +695,13 @@ fn load_precursors(
             s.spawn(|_| r_pfid = Some(check_u32_column(pt, "peptidoform_id", precursors)));
             s.spawn(|_| r_base = Some(pt.u32("base_peptide_id")));
             // One arena for the peptidoform text instead of one `String` per precursor.
-            s.spawn(|_| r_pform = Some(pt.str_flat("peptidoform")));
-            s.spawn(|_| r_charge = Some(pt.i32("charge")));
-            s.spawn(|_| r_pmz = Some(pt.f64("precursor_mz")));
-            s.spawn(|_| r_irt = Some(pt.f32("predicted_irt")));
+            s.spawn(|_| r_pform = Some(read_peptidoforms(pt, precursors)));
+            s.spawn(|_| r_charge = Some(read_charge(pt, precursors)));
+            s.spawn(|_| r_pmz = Some(read_precursor_mz(pt)));
+            s.spawn(|_| r_irt = Some(read_predicted_irt(pt)));
             // Interned: a library has far fewer protein groups than precursors.
             s.spawn(|_| r_prot = Some(pt.str_interned("protein")));
-            // `label` is validated and reduced to a bit in one streaming pass rather than
-            // being held as a `Vec<String>`.
+            // `label` is validated and reduced to a packed bitset in one streaming pass.
             s.spawn(|_| r_dec = Some(read_is_decoy(pt, precursors)));
             // Precondition: candidate_id is the contiguous, row-aligned range 0..ncand
             // (the library + decoy builders guarantee this). An external library that
@@ -322,72 +715,69 @@ fn load_precursors(
     let taken = "the scope ran every read";
     r_pfid.expect(taken)?;
     let base_peptide_id = r_base.expect(taken)?;
-    let (pform_offsets, mut pform_data) = r_pform.expect(taken)?;
-    let charge = r_charge.expect(taken)?;
-    let precursor_mz = r_pmz.expect(taken)?;
-    let predicted_irt = r_irt.expect(taken)?;
+    let (pform_offsets, mut pform_data, pform_first_empty) = r_pform.expect(taken)?;
+    let (charge, charge_first_nonpos) = r_charge.expect(taken)?;
+    let (precursor_mz, pmz_first_nonfinite, pmz_first_unsorted) = r_pmz.expect(taken)?;
+    let (predicted_irt, irt_first_nonfinite) = r_irt.expect(taken)?;
     let (protein_id, mut protein_dict) = r_prot.expect(taken)?;
     let is_decoy = r_dec.expect(taken)?;
-    // `str_flat` grows its buffer by doubling; the arena lives for the whole search.
-    pform_data.shrink_to_fit();
-    let pform = |i: usize| &pform_data[pform_offsets[i]..pform_offsets[i + 1]];
-    // A Parquet NULL decodes to NaN (mumdia-io `Table::f64`/`f32`), and NaN is
-    // accepted rather than rejected by every downstream guard that should catch it:
-    // the ascending-m/z check is `<`, the extract RT-window guards are
-    // `rt < lo || rt > hi`, and `within_ppm` compares against `min`/`max`, all of
-    // which are false for NaN. So a single empty cell in a converted third-party
-    // library does not produce a NaN result, it produces a candidate that is absent
-    // from its own isolation window or one that matches every peak. Reject at load,
-    // where the offending row can still be named.
-    require_finite_f64(&precursor_mz, "precursor_mz", precursors)?;
-    require_finite_f32(&predicted_irt, "predicted_irt", precursors)?;
-    // Charge must be positive. `ISOTOPE_SPACING / z` divides by it in three places in
-    // extract, so a 0 gives an infinite spacing and every MS1 isotope channel lands
-    // at the same m/z; a negative charge mirrors the envelope. Since a NULL in an
-    // integer column used to decode as the raw buffer value -- in practice 0 -- an
-    // imported library with a missing charge produced exactly that, silently. The
-    // NULL is rejected by the accessor now, but an explicit 0 or -1 in the file still
-    // has to be caught here.
-    if let Some(row) = charge.iter().position(|&z| z <= 0) {
+    // Skip `shrink_to_fit()` when footer-hinted pre-allocation is already tight (avoids
+    // a transient duplicate buffer of up to several GB).
+    if pform_data.capacity() > pform_data.len() + (pform_data.len() / 16).max(4096) {
+        pform_data.shrink_to_fit();
+    }
+    let pform = |i: usize| &pform_data[pform_offsets.range(i)];
+    if let Some(row) = pmz_first_nonfinite {
         anyhow::bail!(
-            "library column 'charge' is {} at row {row} in {precursors}, but charge \
-             must be >= 1: extract divides the isotope spacing by it, so a 0 collapses \
-             every isotope channel onto one m/z and a negative value mirrors the \
-             envelope",
-            charge[row]
+            "library column 'precursor_mz' has a non-finite value ({}) at row {row} in {precursors}; \
+             a Parquet NULL decodes to NaN, and a NaN here silently means \"unbounded\" or \
+             \"matches everything\" downstream rather than an error. Fix or drop the row",
+            precursor_mz[row]
         );
     }
-    // Required strings must carry something. The accessor rejects a NULL, but an
-    // explicitly empty string is a different thing and still reaches here: an empty
-    // `peptidoform` cannot be parsed into residues, and an empty `protein` silently
-    // joins every such candidate into one protein group.
-    if let Some(row) = (0..ncand).position(|i| pform(i).trim().is_empty()) {
+    if let Some(row) = irt_first_nonfinite {
+        anyhow::bail!(
+            "library column 'predicted_irt' has a non-finite value ({}) at row {row} in {precursors}; \
+             a Parquet NULL decodes to NaN, and a NaN here silently means \"unbounded\" or \
+             \"matches everything\" downstream rather than an error. Fix or drop the row",
+            predicted_irt[row]
+        );
+    }
+    if let Some((row, val)) = charge_first_nonpos {
+        anyhow::bail!(
+            "library column 'charge' is {val} at row {row} in {precursors}, but charge \
+             must be >= 1: extract divides the isotope spacing by it, so a 0 collapses \
+             every isotope channel onto one m/z and a negative value mirrors the \
+             envelope"
+        );
+    }
+    if let Some(row) = pform_first_empty {
         anyhow::bail!(
             "library column 'peptidoform' is empty at row {row} in {precursors}; it is \
              required, and an empty value cannot be parsed into residues"
         );
     }
-    // An empty protein is a fact about the library, not a reason to refuse it: DIA-NN
-    // leaves the protein empty for peptides it did not map to the FASTA, the iRT-kit
-    // standards above all, and every DIA-NN library with the standards in it carries a
-    // few dozen. Left empty, those peptides would silently share one anonymous protein
-    // group; refused, no such library loads. So they are named: the same UNASSIGNED
-    // group scripts/import_diann_lib.py writes at import, said out loud with a count
-    // and examples, so the group is visible in proteins.tsv and in this log.
-    //
-    // The protein column is interned, so the rename happens on the dictionary: every
-    // blank VALUE becomes `UNASSIGNED`, and every row holding one reads it.
     let blank: Vec<bool> = protein_dict.iter().map(|v| v.trim().is_empty()).collect();
     if blank.iter().any(|&b| b) {
-        let unassigned: Vec<usize> = protein_id
-            .iter()
-            .enumerate()
-            .filter(|(_, &p)| blank[p as usize])
-            .map(|(i, _)| i)
-            .collect();
-        let examples: Vec<&str> = unassigned.iter().take(3).map(|&i| pform(i)).collect();
+        let mut unassigned_rows = 0usize;
+        let mut example_rows = [0usize; 3];
+        let mut n_examples = 0usize;
+        for (i, &p) in protein_id.iter().enumerate() {
+            if blank[p as usize] {
+                if n_examples < 3 {
+                    example_rows[n_examples] = i;
+                    n_examples += 1;
+                }
+                unassigned_rows += 1;
+            }
+        }
+        let mut examples = [""; 3];
+        for (slot, &row_idx) in examples.iter_mut().zip(&example_rows[..n_examples]) {
+            *slot = pform(row_idx);
+        }
+        let examples = &examples[..n_examples];
         tracing::warn!(
-            rows = unassigned.len(),
+            rows = unassigned_rows,
             examples = ?examples,
             library = precursors,
             "library: rows with an empty protein are grouped as UNASSIGNED (typically \
@@ -411,6 +801,7 @@ fn load_precursors(
         pform_data,
         protein_id,
         protein_dict,
+        pmz_first_unsorted,
     })
 }
 
@@ -483,9 +874,6 @@ fn load_fragments(
     } else {
         TableFile::open(fragments)?
     };
-    // No limit on the row count: the offsets are 64-bit beyond u32
-    // (`crate::offsets::Offsets`). What stays bounded is the candidate id (u32), checked
-    // per row by `FragRange::local`.
     let range = FragRange {
         fragments,
         frag_offset,
@@ -493,7 +881,6 @@ fn load_fragments(
         partial,
     };
     let parts = ft.row_parts(max_parts)?;
-    // First handle row of each part, for the error messages.
     let part_row0: Vec<usize> = parts
         .iter()
         .scan(0usize, |acc, p| {
@@ -502,8 +889,13 @@ fn load_fragments(
             Some(r)
         })
         .collect();
+    let use_serial = parts.len() > 1;
 
-    // Pass 1.
+    if !partial {
+        return load_fragments_full(&ft, &parts, &part_row0, &range, use_serial, payload);
+    }
+
+    // Partial load: retain 2-pass flow (`count_part` -> `place_sorted_parts` / `scatter_serial`).
     let (counts, infos) = if parts.len() > 1 {
         let counts: Vec<AtomicU32> = (0..=ncand).map(|_| AtomicU32::new(0)).collect();
         let infos = crate::colread::first_err(
@@ -511,41 +903,28 @@ fn load_fragments(
                 .par_iter()
                 .zip(part_row0.par_iter())
                 .map(|(part, &row0)| {
-                    count_part(part, row0, &range, |c, n| {
+                    count_part(part, row0, &range, use_serial, |c, n| {
                         counts[c + 1].fetch_add(n, Ordering::Relaxed);
                     })
                 })
                 .collect(),
         )?;
-        // In place: `AtomicU32` and `u32` share size and alignment.
         let counts: Vec<u32> = counts.into_iter().map(AtomicU32::into_inner).collect();
         (counts, infos)
     } else {
         let mut counts: Vec<u32> = vec![0; ncand + 1];
-        let info = count_part(&ft, 0, &range, |c, n| counts[c + 1] += n)?;
+        let info = count_part(&ft, 0, &range, false, |c, n| counts[c + 1] += n)?;
         (counts, vec![info])
     };
-    // Prefix sums in place while the rows fit u32, as u64 when they do not.
     let frag_offsets = crate::offsets::Offsets::from_counts(counts);
-    // Rows in range, which for a range load is fewer than the rows decoded.
     let n_frag_rows = frag_offsets.get(ncand);
 
-    // The m/z-only load still DECODES and CHECKS all four columns, through the same pass
-    // and the same checks as the full load, and then discards the two payload columns
-    // instead of storing them. What it saves is the 6 bytes per fragment those two arrays
-    // would hold for the life of the seed (and 6 more in the index), not their decode: a
-    // library whose intensities or names are NULL or non-finite, or that has more distinct
-    // fragment names than the u16 id holds, is refused at the seed in seconds with the full
-    // load's message, rather than by extract after the DeepLC calibration or fine-tune
-    // that runs between the two.
     let mut frag_mz: Vec<f32> = vec![0.0; n_frag_rows];
     let mut frag_int: Vec<f32> = if payload {
         vec![0.0; n_frag_rows]
     } else {
         Vec::new()
     };
-    // Fragment names are INTERNED (see the struct field docs): a u16 dictionary id per
-    // fragment, assigned by first appearance in file order.
     let mut frag_name_id: Vec<u16> = if payload {
         vec![0; n_frag_rows]
     } else {
@@ -557,7 +936,7 @@ fn load_fragments(
         name_id: payload.then_some(&mut frag_name_id[..]),
     };
     let frag_name_dict = if parts.len() > 1 && ascending_across(&infos) {
-        place_sorted_parts(&parts, &part_row0, &infos, &range, out)?
+        place_sorted_parts(&parts, &part_row0, &infos, &range, use_serial, out)?
     } else {
         scatter_serial(&ft, &range, &frag_offsets, out)?
     };
@@ -568,6 +947,346 @@ fn load_fragments(
         frag_name_id,
         frag_name_dict,
     })
+}
+
+/// Fused single-pass full (`!partial`) fragment load: every row is kept, so each part's
+/// output slice is known from the Parquet footer before decoding begins.
+fn load_fragments_full(
+    ft: &TableFile,
+    parts: &[TableFile],
+    part_row0: &[usize],
+    range: &FragRange,
+    use_serial: bool,
+    payload: bool,
+) -> Result<FragmentColumns> {
+    let ncand = range.ncand;
+    let n_frag_rows = ft.nrows;
+    let mut frag_mz: Vec<f32> = vec![0.0; n_frag_rows];
+    let mut frag_int: Vec<f32> = if payload {
+        vec![0.0; n_frag_rows]
+    } else {
+        Vec::new()
+    };
+    let mut frag_name_id: Vec<u16> = if payload {
+        vec![0; n_frag_rows]
+    } else {
+        Vec::new()
+    };
+    let seed_dict = if payload && parts.len() > 1 && ft.nrows >= FRAG_BATCH_ROWS {
+        peek_seed_dict(&parts[0], DICT_SEED_ROWS)
+    } else {
+        Vec::new()
+    };
+    let lens: Vec<usize> = parts.iter().map(|p| p.nrows).collect();
+    let ctx = FullPartCtx {
+        fragments: range.fragments,
+        ncand,
+        use_serial,
+        seed_dict: &seed_dict,
+    };
+
+    let (counts, infos, placed_opt) = if parts.len() > 1 {
+        let counts: Vec<AtomicU32> = (0..=ncand).map(|_| AtomicU32::new(0)).collect();
+        let mz_slices = split_lens(&mut frag_mz, &lens);
+        let int_slices = split_opt(payload.then_some(&mut frag_int[..]), &lens);
+        let id_slices = split_opt(payload.then_some(&mut frag_name_id[..]), &lens);
+        let jobs: Vec<_> = parts
+            .iter()
+            .zip(part_row0)
+            .zip(mz_slices)
+            .zip(int_slices)
+            .zip(id_slices)
+            .map(|((((part, &row0), mz), int), name_id)| (part, row0, FragOut { mz, int, name_id }))
+            .collect();
+        let results = crate::colread::first_err(
+            jobs.into_par_iter()
+                .map(|(part, row0, out)| {
+                    place_part_full(part, row0, &ctx, out, |c, n| {
+                        counts[c + 1].fetch_add(n, Ordering::Relaxed);
+                    })
+                })
+                .collect(),
+        )?;
+        let counts: Vec<u32> = counts.into_iter().map(AtomicU32::into_inner).collect();
+        let mut infos = Vec::with_capacity(results.len());
+        let mut placed = Vec::with_capacity(results.len());
+        for (info, dict, ids) in results {
+            infos.push(info);
+            placed.push((dict, ids));
+        }
+        (counts, infos, Some(placed))
+    } else if parts.is_empty() {
+        (vec![0u32; ncand + 1], Vec::new(), Some(Vec::new()))
+    } else {
+        let mut counts: Vec<u32> = vec![0; ncand + 1];
+        let out = FragOut {
+            mz: &mut frag_mz,
+            int: payload.then_some(&mut frag_int[..]),
+            name_id: payload.then_some(&mut frag_name_id[..]),
+        };
+        let (info, dict, ids) = place_part_full(&parts[0], 0, &ctx, out, |c, n| {
+            counts[c + 1] += n;
+        })?;
+        (counts, vec![info], Some(vec![(dict, ids)]))
+    };
+
+    let frag_offsets = crate::offsets::Offsets::from_counts(counts);
+    let frag_name_dict = if ascending_across(&infos) {
+        merge_local_dicts(placed_opt.unwrap_or_default(), payload)?
+    } else {
+        drop(placed_opt);
+        let out = FragOut {
+            mz: &mut frag_mz,
+            int: payload.then_some(&mut frag_int[..]),
+            name_id: payload.then_some(&mut frag_name_id[..]),
+        };
+        scatter_serial(ft, range, &frag_offsets, out)?
+    };
+    Ok(FragmentColumns {
+        frag_offsets,
+        frag_mz,
+        frag_int,
+        frag_name_id,
+        frag_name_dict,
+    })
+}
+
+struct FullPartCtx<'a> {
+    fragments: &'a str,
+    ncand: usize,
+    use_serial: bool,
+    seed_dict: &'a [String],
+}
+
+fn for_each_part<F>(
+    part: &TableFile,
+    cols: &[&str],
+    dict: &[&str],
+    use_serial: bool,
+    f: F,
+) -> Result<()>
+where
+    F: FnMut(usize, &[ArrayRef]) -> Result<()> + Send,
+{
+    if use_serial {
+        crate::colread::for_each_serial(part, cols, dict, FRAG_BATCH_ROWS, f)
+    } else {
+        crate::colread::for_each_zipped(part, cols, dict, FRAG_BATCH_ROWS, f)
+    }
+}
+
+/// Peek up to `max_rows` of `name` from part 0 to seed per-part interners in exact
+/// first-appearance order. Silently returns an empty seed on any error, null, or
+/// dictionary overflow so the real pass reports the canonical error.
+fn peek_seed_dict(part0: &TableFile, max_rows: usize) -> Vec<String> {
+    let opts = ScanOptions::default().with_decode_threads(1);
+    let mut reader = match part0.scan_dict(Some(&["name"]), max_rows, &["name"], &opts) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let batch = match reader.next() {
+        Some(Ok(b)) => b,
+        _ => return Vec::new(),
+    };
+    let col = batch.column(0);
+    let view = match StrBatch::of(col) {
+        Some(v) => v,
+        None => return Vec::new(),
+    };
+    if first_null(col.as_ref()).is_some()
+        || first_null_dict_value(col.as_ref(), &view).is_some()
+        || first_invalid_dict_key(col.as_ref(), &view).is_some()
+    {
+        return Vec::new();
+    }
+    let mut names = StrInterner::new();
+    let take = batch.num_rows().min(max_rows);
+    match view {
+        StrBatch::Dict { keys, values, .. } => {
+            let mut memo = vec![u32::MAX; values.len()];
+            for &raw_key in &keys[..take] {
+                let key = raw_key as usize;
+                if memo[key] == u32::MAX {
+                    if intern_cold(&mut names, values.value(key)).is_err() {
+                        return Vec::new();
+                    }
+                    memo[key] = 1;
+                }
+            }
+        }
+        StrBatch::Plain(a) => {
+            for k in 0..take {
+                if intern_cold(&mut names, a.value(k)).is_err() {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    names.into_values()
+}
+
+#[cold]
+#[inline(never)]
+fn intern_cold(names: &mut StrInterner, s: &str) -> Result<u32> {
+    let id = names.intern(s);
+    frag_name_id_u16(id)?;
+    Ok(id)
+}
+
+/// Merge per-part local dictionaries in part order (first appearance in file order),
+/// skipping the remap pass for parts whose local mapping is already the identity.
+fn merge_local_dicts(
+    placed: Vec<(Vec<String>, Option<&mut [u16]>)>,
+    payload: bool,
+) -> Result<Vec<String>> {
+    let mut names = StrInterner::new();
+    let mut remap: Vec<(Vec<u16>, &mut [u16])> = Vec::with_capacity(placed.len());
+    for (local, ids) in placed {
+        let map = local
+            .iter()
+            .map(|v| frag_name_id_u16(names.intern(v)))
+            .collect::<Result<Vec<u16>>>()?;
+        if let Some(ids) = ids {
+            let is_identity = map.iter().enumerate().all(|(i, &m)| m as usize == i);
+            if !is_identity {
+                remap.push((map, ids));
+            }
+        }
+    }
+    if !payload {
+        return Ok(Vec::new());
+    }
+    remap.into_par_iter().for_each(|(map, ids)| {
+        for id in ids.iter_mut() {
+            *id = map[*id as usize];
+        }
+    });
+    Ok(names.into_values())
+}
+
+type FullPartPlaced<'a> = (PartInfo, Vec<String>, Option<&'a mut [u16]>);
+
+/// Single fused pass over one part of a full (`!partial`) fragment table.
+fn place_part_full<'a>(
+    part: &TableFile,
+    row0: usize,
+    ctx: &FullPartCtx<'_>,
+    mut out: FragOut<'a>,
+    mut bump: impl FnMut(usize, u32) + Send,
+) -> Result<FullPartPlaced<'a>> {
+    let mut names = StrInterner::new();
+    for s in ctx.seed_dict {
+        names.intern(s);
+    }
+    let mut memo: Vec<u32> = Vec::new();
+    let mut info = PartInfo {
+        kept: 0,
+        first: None,
+        last: None,
+        ascending: true,
+    };
+    let mut j = 0usize;
+    let changed = || anyhow::anyhow!("fragment table {} changed during load", ctx.fragments);
+    for_each_part(
+        part,
+        PASS2_COLUMNS,
+        &["name"],
+        ctx.use_serial,
+        |base, cols| {
+            let batch = FragBatch::of_full(cols, ctx.ncand, ctx.fragments, row0 + base)?;
+            let n = batch.len();
+            if n == 0 {
+                return Ok(());
+            }
+            if j + n > out.mz.len() {
+                return Err(changed());
+            }
+            // (a) Run-length count candidates and record ordering.
+            let cids = batch.cid.values();
+            let mut run_c = cids[0] as usize;
+            let mut run_n = 1u32;
+            for &cid in &cids[1..] {
+                let c = cid as usize;
+                if c == run_c {
+                    run_n += 1;
+                } else {
+                    bump(run_c, run_n);
+                    let rc = run_c as u32;
+                    if info.last.is_some_and(|l| rc < l) {
+                        info.ascending = false;
+                    }
+                    info.first.get_or_insert(rc);
+                    info.last = Some(rc);
+                    run_c = c;
+                    run_n = 1;
+                }
+            }
+            bump(run_c, run_n);
+            let rc = run_c as u32;
+            if info.last.is_some_and(|l| rc < l) {
+                info.ascending = false;
+            }
+            info.first.get_or_insert(rc);
+            info.last = Some(rc);
+            info.kept += n;
+
+            // (b) Auto-vectorized f64 -> f32 m/z copy.
+            for (dst, &src) in out.mz[j..j + n].iter_mut().zip(batch.mz.values()) {
+                *dst = src as f32;
+            }
+            // (c) Direct intensity memcpy on payload loads.
+            if let Some(int_out) = out.int.as_deref_mut() {
+                int_out[j..j + n].copy_from_slice(batch.int.values());
+            }
+            // (d) Batch-hoisted dictionary interning (or key-only validation when `!payload`).
+            match batch.name {
+                StrBatch::Dict { keys, values, .. } => {
+                    memo.clear();
+                    memo.resize(values.len(), u32::MAX);
+                    if let Some(id_out) = out.name_id.as_deref_mut() {
+                        let dst = &mut id_out[j..j + n];
+                        for (d, &raw_key) in dst.iter_mut().zip(keys.iter()) {
+                            let key = raw_key as usize;
+                            let mut id = memo[key];
+                            if id == u32::MAX {
+                                id = intern_cold(&mut names, values.value(key))?;
+                                memo[key] = id;
+                            }
+                            *d = id as u16;
+                        }
+                    } else {
+                        for &raw_key in keys {
+                            let key = raw_key as usize;
+                            if memo[key] == u32::MAX {
+                                let id = intern_cold(&mut names, values.value(key))?;
+                                memo[key] = id;
+                            }
+                        }
+                    }
+                }
+                StrBatch::Plain(a) => {
+                    if let Some(id_out) = out.name_id.as_deref_mut() {
+                        let dst = &mut id_out[j..j + n];
+                        for (k, d) in dst.iter_mut().enumerate() {
+                            let id = names.intern(a.value(k));
+                            *d = frag_name_id_u16(id)?;
+                        }
+                    } else {
+                        for k in 0..n {
+                            let id = names.intern(a.value(k));
+                            frag_name_id_u16(id)?;
+                        }
+                    }
+                }
+            }
+            j += n;
+            Ok(())
+        },
+    )?;
+    if j != out.mz.len() {
+        return Err(changed());
+    }
+    Ok((info, names.into_values(), out.name_id))
 }
 
 /// The columns pass 2 reads, on every load: the m/z-only load reads the payload too, to
@@ -624,6 +1343,7 @@ fn count_part(
     part: &TableFile,
     row0: usize,
     range: &FragRange,
+    use_serial: bool,
     mut bump: impl FnMut(usize, u32) + Send,
 ) -> Result<PartInfo> {
     let mut info = PartInfo {
@@ -632,59 +1352,38 @@ fn count_part(
         last: None,
         ascending: true,
     };
-    crate::colread::for_each_zipped(
-        part,
-        &["candidate_id"],
-        &[],
-        FRAG_BATCH_ROWS,
-        |base, cols| {
-            let a = cols[0]
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .ok_or_else(|| anyhow::anyhow!("fragment column 'candidate_id' is not u32"))?;
-            // `values()` is the physical buffer and ignores the validity bitmap: a NULL
-            // candidate_id would read as 0 and attach the fragment to candidate 0
-            // (docs/29 #2). So only the rows before the first NULL are read, and the batch
-            // is refused on whichever defect comes first in the file: an id out of range
-            // in those rows, or the NULL. Checking every NULL of the batch first would name
-            // a later row whenever a batch holds both, and which one would depend on where
-            // the batch boundaries fall, which differs between the serial and the parted
-            // pass.
-            let clean = first_null(a).unwrap_or(a.len());
-            // Fragments are grouped by candidate, so `bump` is called once per run of equal
-            // ids (one atomic add per candidate instead of one per fragment row).
-            let mut run: Option<(usize, u32)> = None;
-            for (k, &candidate_id) in a.values()[..clean].iter().enumerate() {
-                // A range load sees the fragments of neighbouring candidates in the
-                // boundary row groups (or the whole table when it is unsorted); they
-                // belong to precursors this library does not hold and are skipped. A
-                // full load has no such rows, so an id past the end is a broken file.
-                let Some(c) = range.local(candidate_id as usize, row0 + base + k)? else {
-                    continue;
-                };
-                match &mut run {
-                    Some((rc, n)) if *rc == c => *n += 1,
-                    _ => {
-                        if let Some((rc, n)) = run.replace((c, 1)) {
-                            bump(rc, n);
-                        }
+    for_each_part(part, &["candidate_id"], &[], use_serial, |base, cols| {
+        let a = cols[0]
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| anyhow::anyhow!("fragment column 'candidate_id' is not u32"))?;
+        let clean = first_null(a).unwrap_or(a.len());
+        let mut run: Option<(usize, u32)> = None;
+        for (k, &candidate_id) in a.values()[..clean].iter().enumerate() {
+            let Some(c) = range.local(candidate_id as usize, row0 + base + k)? else {
+                continue;
+            };
+            match &mut run {
+                Some((rc, n)) if *rc == c => *n += 1,
+                _ => {
+                    if let Some((rc, n)) = run.replace((c, 1)) {
+                        bump(rc, n);
                     }
                 }
-                let c = c as u32;
-                if info.last.is_some_and(|l| c < l) {
-                    info.ascending = false;
-                }
-                info.first.get_or_insert(c);
-                info.last = Some(c);
-                info.kept += 1;
             }
-            if let Some((rc, n)) = run {
-                bump(rc, n);
+            let c = c as u32;
+            if info.last.is_some_and(|l| c < l) {
+                info.ascending = false;
             }
-            // The NULL at `clean`, if there is one.
-            require_no_nulls(a, "candidate_id", range.fragments, row0 + base)
-        },
-    )?;
+            info.first.get_or_insert(c);
+            info.last = Some(c);
+            info.kept += 1;
+        }
+        if let Some((rc, n)) = run {
+            bump(rc, n);
+        }
+        require_no_nulls(a, "candidate_id", range.fragments, row0 + base)
+    })?;
     Ok(info)
 }
 
@@ -696,18 +1395,37 @@ fn first_null(a: &dyn Array) -> Option<usize> {
     (0..a.len()).find(|&i| a.is_null(i))
 }
 
-/// First row of a string batch whose dictionary VALUE is NULL behind a valid key: the one
-/// NULL a validity check on the column cannot see. A parquet reader never produces one (a
-/// parquet dictionary holds no NULLs; a missing value is a NULL key), but an Arrow producer
-/// can, and the row would otherwise read as whatever the value buffer holds.
-fn first_null_dict_value(col: &dyn Array, name: &mumdia_io::table::StrBatch) -> Option<usize> {
+/// First row of a string batch whose dictionary VALUE is NULL behind a valid key.
+fn first_null_dict_value(col: &dyn Array, name: &StrBatch) -> Option<usize> {
     match name {
-        mumdia_io::table::StrBatch::Plain(_) => None,
-        mumdia_io::table::StrBatch::Dict { keys, values, .. } => {
+        StrBatch::Plain(_) => None,
+        StrBatch::Dict { keys, values, .. } => {
             if values.null_count() == 0 {
                 return None;
             }
-            (0..keys.len()).find(|&k| !col.is_null(k) && values.is_null(keys[k] as usize))
+            let vlen = values.len().min(0x8000_0000usize) as u32;
+            (0..keys.len()).find(|&k| {
+                !col.is_null(k) && (keys[k] as u32) < vlen && values.is_null(keys[k] as usize)
+            })
+        }
+    }
+}
+
+/// First row of a dictionary string batch whose non-null key is negative or out of bounds.
+fn first_invalid_dict_key(col: &dyn Array, name: &StrBatch) -> Option<usize> {
+    match name {
+        StrBatch::Plain(_) => None,
+        StrBatch::Dict {
+            keys,
+            key_nulls,
+            values,
+        } => {
+            let vlen = values.len().min(0x8000_0000usize) as u32;
+            if key_nulls.is_none() {
+                keys.iter().position(|&k| (k as u32) >= vlen)
+            } else {
+                (0..keys.len()).find(|&k| !col.is_null(k) && (keys[k] as u32) >= vlen)
+            }
         }
     }
 }
@@ -756,6 +1474,7 @@ fn place_sorted_parts(
     part_row0: &[usize],
     infos: &[PartInfo],
     range: &FragRange,
+    use_serial: bool,
     out: FragOut,
 ) -> Result<Vec<String>> {
     let lens: Vec<usize> = infos.iter().map(|i| i.kept).collect();
@@ -767,37 +1486,14 @@ fn place_sorted_parts(
         .zip(split_lens(mz, &lens))
         .zip(split_opt(int, &lens))
         .zip(split_opt(name_id, &lens))
-        .map(|((((part, &row0), mz), int), ids)| (part, row0, mz, int, ids))
+        .map(|((((part, &row0), mz), int), name_id)| (part, row0, FragOut { mz, int, name_id }))
         .collect();
     let placed: Vec<(Vec<String>, Option<&mut [u16]>)> = crate::colread::first_err(
         jobs.into_par_iter()
-            .map(|(part, row0, mz, int, ids)| place_part(part, row0, range, mz, int, ids))
+            .map(|(part, row0, out)| place_part(part, row0, range, use_serial, out))
             .collect(),
     )?;
-    // Merge the parts' dictionaries in part order: that is first appearance over the kept
-    // rows in file order, exactly the order the serial pass assigns. An m/z-only load
-    // merges too, because the merge is where the table-wide name limit is checked, and
-    // then drops the result.
-    let mut names = mumdia_io::table::StrInterner::new();
-    let mut remap: Vec<(Vec<u16>, &mut [u16])> = Vec::with_capacity(placed.len());
-    for (local, ids) in placed {
-        let map = local
-            .iter()
-            .map(|v| frag_name_id_u16(names.intern(v)))
-            .collect::<Result<Vec<u16>>>()?;
-        if let Some(ids) = ids {
-            remap.push((map, ids));
-        }
-    }
-    if !payload {
-        return Ok(Vec::new());
-    }
-    remap.into_par_iter().for_each(|(map, ids)| {
-        for id in ids.iter_mut() {
-            *id = map[*id as usize];
-        }
-    });
-    Ok(names.into_values())
+    merge_local_dicts(placed, payload)
 }
 
 /// One part of an ascending table, into its own output slices; returns its local name
@@ -806,55 +1502,70 @@ fn place_part<'a>(
     part: &TableFile,
     row0: usize,
     range: &FragRange,
-    mz_out: &mut [f32],
-    mut int_out: Option<&mut [f32]>,
-    mut id_out: Option<&'a mut [u16]>,
+    use_serial: bool,
+    mut out: FragOut<'a>,
 ) -> Result<(Vec<String>, Option<&'a mut [u16]>)> {
-    let mut names = mumdia_io::table::StrInterner::new();
+    let mut names = StrInterner::new();
+    let mut memo: Vec<u32> = Vec::new();
     let mut j = 0usize;
     let changed = || anyhow::anyhow!("fragment table {} changed between passes", range.fragments);
-    crate::colread::for_each_zipped(
-        part,
-        PASS2_COLUMNS,
-        &["name"],
-        FRAG_BATCH_ROWS,
-        |base, cols| {
-            let batch = FragBatch::of(cols, range.fragments, row0 + base)?;
-            names.begin(&batch.name);
-            for k in 0..batch.len() {
-                // Pass 1 already refused an out-of-range id on a full load, so one here
-                // means the file changed under the load.
-                if range
-                    .local(batch.cid.value(k) as usize, row0 + base + k)
-                    .map_err(|_| changed())?
-                    .is_none()
-                {
-                    continue;
-                }
-                if j >= mz_out.len() {
-                    return Err(changed());
-                }
-                // NULLs were rejected above, so the physical values are the values.
-                mz_out[j] = batch.mz.value(k) as f32;
-                if let Some(int_out) = int_out.as_deref_mut() {
-                    int_out[j] = batch.int.value(k);
-                }
-                // Interned on every load, stored on a payload load: the name limit is a
-                // property of the table, not of what this load keeps.
-                let id = batch.name_id(&mut names, k, range.fragments, row0 + base)?;
-                let id = frag_name_id_u16(id)?;
-                if let Some(id_out) = id_out.as_deref_mut() {
-                    id_out[j] = id;
-                }
-                j += 1;
+    for_each_part(part, PASS2_COLUMNS, &["name"], use_serial, |base, cols| {
+        let batch = FragBatch::of(cols, range.fragments, row0 + base)?;
+        if let StrBatch::Dict { values, .. } = &batch.name {
+            memo.clear();
+            memo.resize(values.len(), u32::MAX);
+        }
+        for k in 0..batch.len() {
+            if range
+                .local(batch.cid.value(k) as usize, row0 + base + k)
+                .map_err(|_| changed())?
+                .is_none()
+            {
+                continue;
             }
-            Ok(())
-        },
-    )?;
-    if j != mz_out.len() {
+            if j >= out.mz.len() {
+                return Err(changed());
+            }
+            out.mz[j] = batch.mz.value(k) as f32;
+            if let Some(int_out) = out.int.as_deref_mut() {
+                int_out[j] = batch.int.value(k);
+            }
+            let id = intern_row_memo(&batch.name, k, &mut memo, &mut names)?;
+            if let Some(id_out) = out.name_id.as_deref_mut() {
+                id_out[j] = id;
+            }
+            j += 1;
+        }
+        Ok(())
+    })?;
+    if j != out.mz.len() {
         return Err(changed());
     }
-    Ok((names.into_values(), id_out))
+    Ok((names.into_values(), out.name_id))
+}
+
+#[inline]
+fn intern_row_memo(
+    name: &StrBatch,
+    k: usize,
+    memo: &mut [u32],
+    names: &mut StrInterner,
+) -> Result<u16> {
+    match name {
+        StrBatch::Dict { keys, values, .. } => {
+            let key = keys[k] as usize;
+            let mut id = memo[key];
+            if id == u32::MAX {
+                id = intern_cold(names, values.value(key))?;
+                memo[key] = id;
+            }
+            Ok(id as u16)
+        }
+        StrBatch::Plain(a) => {
+            let id = names.intern(a.value(k));
+            frag_name_id_u16(id)
+        }
+    }
 }
 
 /// Pass 2 by scatter: each kept row to the next free slot of its candidate.
@@ -870,12 +1581,8 @@ fn scatter_serial(
         mut name_id,
     } = out;
     let payload = int.is_some();
-    // Interned through the column's dictionary (`batches_dict`): the name column is a few
-    // hundred distinct values over every fragment row, so a row costs an i32 key lookup in
-    // a per-batch memo rather than a SipHash of its text, and the ids are still assigned
-    // in first-appearance order over the KEPT rows, exactly as the per-row map assigned
-    // them.
-    let mut names = mumdia_io::table::StrInterner::new();
+    let mut names = StrInterner::new();
+    let mut memo: Vec<u32> = Vec::new();
     let mut cursor = frag_offsets.cursors();
     crate::colread::for_each_zipped(
         ft,
@@ -884,7 +1591,10 @@ fn scatter_serial(
         FRAG_BATCH_ROWS,
         |base, cols| {
             let batch = FragBatch::of(cols, range.fragments, base)?;
-            names.begin(&batch.name);
+            if let StrBatch::Dict { values, .. } = &batch.name {
+                memo.clear();
+                memo.resize(values.len(), u32::MAX);
+            }
             for k in 0..batch.len() {
                 let c = batch.cid.value(k) as usize;
                 let Some(c) = range.local(c, base + k).map_err(|_| {
@@ -897,14 +1607,11 @@ fn scatter_serial(
                     continue;
                 };
                 let pos = cursor.next(c);
-                // NULLs were rejected above, so the physical values are the values.
                 frag_mz[pos] = batch.mz.value(k) as f32;
                 if let Some(frag_int) = int.as_deref_mut() {
                     frag_int[pos] = batch.int.value(k);
                 }
-                // Interned on every load, stored on a payload load (see `place_part`).
-                let id = batch.name_id(&mut names, k, range.fragments, base)?;
-                let id = frag_name_id_u16(id)?;
+                let id = intern_row_memo(&batch.name, k, &mut memo, &mut names)?;
                 if let Some(frag_name_id) = name_id.as_deref_mut() {
                     frag_name_id[pos] = id;
                 }
@@ -921,12 +1628,13 @@ fn scatter_serial(
 
 /// One decoded batch of the four fragment columns, type-checked, NULL-checked and
 /// finiteness-checked. Every load reads and checks all four; an m/z-only load then stores
-/// only the m/z.
+/// only the m/z. Note: `predicted_intensity` finiteness is ALWAYS decoded and checked
+/// because Parquet `Statistics::Float` min/max omit NaN values (PARQUET-1222).
 struct FragBatch<'a> {
     cid: &'a UInt32Array,
     mz: &'a Float64Array,
     int: &'a Float32Array,
-    name: mumdia_io::table::StrBatch<'a>,
+    name: StrBatch<'a>,
 }
 
 impl<'a> FragBatch<'a> {
@@ -945,34 +1653,15 @@ impl<'a> FragBatch<'a> {
             .as_any()
             .downcast_ref::<Float32Array>()
             .ok_or_else(|| anyhow::anyhow!("fragment column 'predicted_intensity' is not f32"))?;
-        let name = mumdia_io::table::StrBatch::of(&cols[3])
+        let name = StrBatch::of(&cols[3])
             .ok_or_else(|| anyhow::anyhow!("fragment column 'name' is not utf8"))?;
-        // NULLs in every required column: the finiteness checks below run on physical
-        // buffers, where a NULL is a perfectly finite 0.0, and the fill used to turn NULLs
-        // into NaN and "" instead of refusing them (docs/29 #2).
-        //
-        // Finiteness is the same contract as the precursor columns, applied batch by
-        // batch. A non-finite fragment m/z is worse than a wrong value: `FragIndex::build`
-        // collapses its whole m/z range when the observed min or max is not finite, which
-        // clamps every real fragment into one bin and turns the probe into a linear scan
-        // of the entire posting list. A non-finite predicted_intensity sorts ahead of every
-        // real value under `total_cmp`, so it is preferentially selected for
-        // quantification.
-        //
-        // Every check finds the first row it fails on, and the batch is refused on the
-        // SMALLEST of those rows, a tie going to the check listed first (a NULL before a
-        // non-finite value at the same row, whose physical value means nothing). Refusing
-        // check by check instead -- every NULL of the batch before any non-finite value --
-        // names a later row whenever a batch holds two kinds of defect, and which row it
-        // names depends on where the batch boundaries fall, which differs between the
-        // serial pass and the parted one. This way both report the first defective row of
-        // the file.
         let first = [
             first_null(a_cid),
             first_null(a_mz),
             first_null(a_int),
             first_null(cols[3].as_ref()),
             first_null_dict_value(cols[3].as_ref(), &name),
+            first_invalid_dict_key(cols[3].as_ref(), &name),
             a_mz.values().iter().position(|x| !x.is_finite()),
             a_int.values().iter().position(|x| !x.is_finite()),
         ]
@@ -986,11 +1675,94 @@ impl<'a> FragBatch<'a> {
                 1 => require_no_nulls(a_mz, "mz", fragments, row_base)?,
                 2 => require_no_nulls(a_int, "predicted_intensity", fragments, row_base)?,
                 3 => require_no_nulls(cols[3].as_ref(), "name", fragments, row_base)?,
-                4 => anyhow::bail!(
+                4 | 5 => anyhow::bail!(
                     "fragment column 'name' has a NULL dictionary value at row {} in {fragments}",
                     row_base + k
                 ),
-                5 => anyhow::bail!(
+                6 => anyhow::bail!(
+                    "library column 'mz' has a non-finite value ({}) for candidate_id {} in \
+                     {fragments}; a Parquet NULL decodes to NaN, and a NaN here silently \
+                     means \"matches everything\" downstream rather than an error. Fix or \
+                     drop the row",
+                    a_mz.value(k),
+                    a_cid.value(k)
+                ),
+                _ => anyhow::bail!(
+                    "library column 'predicted_intensity' has a non-finite value ({}) for \
+                     candidate_id {} in {fragments}; a Parquet NULL decodes to NaN, and a \
+                     NaN here sorts ahead of every real intensity. Fix or drop the row",
+                    a_int.value(k),
+                    a_cid.value(k)
+                ),
+            }
+        }
+        Ok(FragBatch {
+            cid: a_cid,
+            mz: a_mz,
+            int: a_int,
+            name,
+        })
+    }
+
+    /// Unified single-pass validator for full (`!partial`) loads: checks out-of-range
+    /// `candidate_id` together with NULL/dict/finiteness defects, returning the earliest
+    /// bad row in file order.
+    fn of_full(
+        cols: &'a [ArrayRef],
+        ncand: usize,
+        fragments: &str,
+        row_base: usize,
+    ) -> Result<FragBatch<'a>> {
+        let a_cid = cols[0]
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| anyhow::anyhow!("fragment column 'candidate_id' is not u32"))?;
+        let a_mz = cols[1]
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| anyhow::anyhow!("fragment column 'mz' is not f64"))?;
+        let a_int = cols[2]
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .ok_or_else(|| anyhow::anyhow!("fragment column 'predicted_intensity' is not f32"))?;
+        let name = StrBatch::of(&cols[3])
+            .ok_or_else(|| anyhow::anyhow!("fragment column 'name' is not utf8"))?;
+        let null_cid = first_null(a_cid);
+        let clean_cid = null_cid.unwrap_or(a_cid.len());
+        let oor_cid = a_cid.values()[..clean_cid]
+            .iter()
+            .position(|&c| (c as usize) >= ncand);
+        let first = [
+            null_cid,
+            oor_cid,
+            first_null(a_mz),
+            first_null(a_int),
+            first_null(cols[3].as_ref()),
+            first_null_dict_value(cols[3].as_ref(), &name),
+            first_invalid_dict_key(cols[3].as_ref(), &name),
+            a_mz.values().iter().position(|x| !x.is_finite()),
+            a_int.values().iter().position(|x| !x.is_finite()),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(check, row)| row.map(|row| (row, check)))
+        .min();
+        if let Some((k, check)) = first {
+            match check {
+                0 => require_no_nulls(a_cid, "candidate_id", fragments, row_base)?,
+                1 => anyhow::bail!(
+                    "fragment row {} references candidate_id {} >= precursor count {ncand}",
+                    row_base + k,
+                    a_cid.value(k)
+                ),
+                2 => require_no_nulls(a_mz, "mz", fragments, row_base)?,
+                3 => require_no_nulls(a_int, "predicted_intensity", fragments, row_base)?,
+                4 => require_no_nulls(cols[3].as_ref(), "name", fragments, row_base)?,
+                5 | 6 => anyhow::bail!(
+                    "fragment column 'name' has a NULL dictionary value at row {} in {fragments}",
+                    row_base + k
+                ),
+                7 => anyhow::bail!(
                     "library column 'mz' has a non-finite value ({}) for candidate_id {} in \
                      {fragments}; a Parquet NULL decodes to NaN, and a NaN here silently \
                      means \"matches everything\" downstream rather than an error. Fix or \
@@ -1017,22 +1789,6 @@ impl<'a> FragBatch<'a> {
 
     fn len(&self) -> usize {
         self.cid.len()
-    }
-
-    /// Interned id of row `k`'s fragment name.
-    fn name_id(
-        &self,
-        names: &mut mumdia_io::table::StrInterner,
-        k: usize,
-        fragments: &str,
-        row_base: usize,
-    ) -> Result<u32> {
-        names.row(&self.name, k).ok_or_else(|| {
-            anyhow::anyhow!(
-                "fragment column 'name' has a NULL dictionary value at row {} in {fragments}",
-                row_base + k
-            )
-        })
     }
 }
 
@@ -1135,12 +1891,21 @@ impl Library {
     pub fn precursor_row_span(precursors: &str, mz_lo: f64, mz_hi: f64) -> Result<(usize, usize)> {
         let pt = TableFile::open(precursors)?;
         let stats = pt.row_group_stats("precursor_mz")?;
+        Self::precursor_row_span_fallback(&pt, &stats, mz_lo, mz_hi)
+    }
+
+    fn precursor_row_span_fallback(
+        pt: &TableFile,
+        stats: &[mumdia_io::table::RowGroupStats],
+        mz_lo: f64,
+        mz_hi: f64,
+    ) -> Result<(usize, usize)> {
         // Candidate row groups: those whose [min, max] overlaps the range. With statistics
         // this is a contiguous run for a sorted table; without, every group.
         let mut start = 0usize;
         let mut span_start = None;
         let mut span_end = 0usize;
-        for s in &stats {
+        for s in stats {
             let overlaps = match (s.min, s.max) {
                 (Some(min), Some(max)) => max >= mz_lo && min <= mz_hi,
                 _ => true,
@@ -1156,17 +1921,117 @@ impl Library {
         let Some(span_start) = span_start else {
             return Ok((0, 0));
         };
-        let scan = TableFile::open_rows(precursors, span_start, span_end - span_start)?;
+        let scan = pt.span(span_start, span_end - span_start)?;
         let mz = scan.f64("precursor_mz")?;
         if mz.windows(2).any(|w| w[1] < w[0]) {
             anyhow::bail!(
-                "library precursors in {precursors} are not ascending by precursor_mz; a \
-                 range load needs the sorted order the decoy builders produce"
+                "library precursors in {} are not ascending by precursor_mz; a \
+                 range load needs the sorted order the decoy builders produce",
+                pt.path()
             );
         }
         let lo = mz.partition_point(|&v| v < mz_lo);
         let hi = mz.partition_point(|&v| v <= mz_hi);
-        Ok((span_start + lo, hi.saturating_sub(lo)))
+        let n = hi.saturating_sub(lo);
+        Ok((if n == 0 { 0 } else { span_start + lo }, n))
+    }
+
+    /// Compute `(first_row, n)` for every `(mz_lo, mz_hi)` band in one pass over an
+    /// already-open precursor handle and its cached `precursor_mz` row-group stats.
+    /// When `stats` is row-group sorted with finite bounds, decodes `precursor_mz` ONLY
+    /// on the distinct boundary row groups (`<= 2 * ranges.len()`) instead of all interior
+    /// row groups. Falls back to whole-span scan when stats are missing, non-finite, or unsorted.
+    pub fn precursor_row_spans_from(
+        pt: &TableFile,
+        stats: &[mumdia_io::table::RowGroupStats],
+        ranges: &[(f64, f64)],
+    ) -> Result<Vec<(usize, usize)>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rg_starts = Vec::with_capacity(stats.len());
+        let mut off = 0usize;
+        for s in stats {
+            rg_starts.push(off);
+            off += s.rows;
+        }
+        let nonempty: Vec<usize> = stats
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.rows > 0).then_some(i))
+            .collect();
+        if nonempty.is_empty() {
+            return Ok(vec![(0, 0); ranges.len()]);
+        }
+        let rg_sorted = mumdia_io::table::RowGroupStats::sorted_by_column(stats)
+            && stats.iter().all(|s| {
+                s.rows == 0
+                    || (s.min.is_some_and(f64::is_finite) && s.max.is_some_and(f64::is_finite))
+            });
+        if !rg_sorted {
+            return ranges
+                .iter()
+                .map(|&(mz_lo, mz_hi)| Self::precursor_row_span_fallback(pt, stats, mz_lo, mz_hi))
+                .collect();
+        }
+        enum BandRgs {
+            Boundary(usize, usize),
+            Empty,
+            Fallback(usize, usize),
+        }
+        let mut band_rgs = Vec::with_capacity(ranges.len());
+        let mut needed: Vec<usize> = Vec::new();
+        for &(mz_lo, mz_hi) in ranges {
+            if !mz_lo.is_finite() || !mz_hi.is_finite() || mz_lo > mz_hi {
+                let (lo, n) = Self::precursor_row_span_fallback(pt, stats, mz_lo, mz_hi)?;
+                band_rgs.push(BandRgs::Fallback(lo, n));
+                continue;
+            }
+            let p_lo = nonempty.partition_point(|&rg| stats[rg].max.unwrap() < mz_lo);
+            let p_hi = nonempty
+                .partition_point(|&rg| stats[rg].min.unwrap() <= mz_hi)
+                .checked_sub(1);
+            match p_hi {
+                Some(hi_pos) if p_lo <= hi_pos => {
+                    let g_lo = nonempty[p_lo];
+                    let g_hi = nonempty[hi_pos];
+                    needed.push(g_lo);
+                    needed.push(g_hi);
+                    band_rgs.push(BandRgs::Boundary(g_lo, g_hi));
+                }
+                _ => band_rgs.push(BandRgs::Empty),
+            }
+        }
+        needed.sort_unstable();
+        needed.dedup();
+        let mut cache: std::collections::BTreeMap<usize, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        for rg in needed {
+            let mz = pt
+                .span(rg_starts[rg], stats[rg].rows)?
+                .f64("precursor_mz")?;
+            if mz.windows(2).any(|w| w[1] < w[0]) {
+                anyhow::bail!(
+                    "library precursors in {} are not ascending by precursor_mz; a \
+                     range load needs the sorted order the decoy builders produce",
+                    pt.path()
+                );
+            }
+            cache.insert(rg, mz);
+        }
+        let mut out = Vec::with_capacity(ranges.len());
+        for (&(mz_lo, mz_hi), rgs) in ranges.iter().zip(band_rgs) {
+            match rgs {
+                BandRgs::Boundary(g_lo, g_hi) => {
+                    let lo = rg_starts[g_lo] + cache[&g_lo].partition_point(|&v| v < mz_lo);
+                    let hi = rg_starts[g_hi] + cache[&g_hi].partition_point(|&v| v <= mz_hi);
+                    out.push((lo, hi.saturating_sub(lo)));
+                }
+                BandRgs::Empty => out.push((0, 0)),
+                BandRgs::Fallback(lo, n) => out.push((lo, n)),
+            }
+        }
+        Ok(out)
     }
 
     /// Open the fragment table for the local candidates `[offset, offset + ncand)` of the
@@ -1266,22 +2131,20 @@ impl Library {
         // check whose purpose is to stop `partition_point` running on a slice that is not
         // partitioned by its predicate. Keeping both means neither guard is load-bearing
         // alone.
-        for c in 1..ncand {
-            if prec_mz[c] < prec_mz[c - 1] || prec_mz[c].is_nan() {
-                anyhow::bail!(
-                    "library precursors must be ascending by precursor_mz (row {c} m/z \
-                     {} < row {} m/z {}); sort/reindex the library (the decoy-builder \
-                     scripts do this)",
-                    prec_mz[c],
-                    c - 1,
-                    prec_mz[c - 1]
-                );
-            }
+        if let Some(c) = pc.pmz_first_unsorted {
+            anyhow::bail!(
+                "library precursors must be ascending by precursor_mz (row {c} m/z \
+                 {} < row {} m/z {}); sort/reindex the library (the decoy-builder \
+                 scripts do this)",
+                prec_mz[c],
+                c - 1,
+                prec_mz[c - 1]
+            );
         }
         // A missing class makes downstream target-decoy q-values meaningless.
         // Fail at library load rather than completing a long search with a
         // plausible-looking but invalid FDR estimate.
-        let n_decoy = pc.is_decoy.iter().filter(|&&d| d).count();
+        let n_decoy = pc.is_decoy.count_ones();
         let n_target = ncand - n_decoy;
         if n_target == 0 || n_decoy == 0 {
             anyhow::bail!(
@@ -1377,20 +2240,20 @@ impl Library {
         frag_name_dict: Vec<String>,
     ) -> Library {
         let n = cands.len();
-        let mut pform_offsets = Vec::with_capacity(n + 1);
-        pform_offsets.push(0usize);
+        let mut pform_offsets: Vec<u64> = Vec::with_capacity(n + 1);
+        pform_offsets.push(0);
         let mut pform_data = String::new();
-        let mut proteins = mumdia_io::table::StrInterner::new();
+        let mut proteins = StrInterner::new();
         let mut protein_id = Vec::with_capacity(n);
         let mut frag_offsets: Vec<u64> = Vec::with_capacity(n + 1);
         frag_offsets.push(0);
         let mut prec_mz = Vec::with_capacity(n);
-        let (mut base, mut charge, mut irt, mut dec) = (
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-        );
+        let mut base = Vec::with_capacity(n);
+        let mut charge_u8: Vec<u8> = Vec::with_capacity(n);
+        let mut charge_i32: Vec<i32> = Vec::new();
+        let mut charge_wide = false;
+        let mut irt = Vec::with_capacity(n);
+        let mut dec = DecoyBits::with_capacity(n);
         for (c, cd) in cands.into_iter().enumerate() {
             assert_eq!(
                 cd.candidate_id as usize, c,
@@ -1403,12 +2266,24 @@ impl Library {
                 "from_candidates: fragments must tile the arrays in candidate order"
             );
             base.push(cd.base_peptide_id);
-            charge.push(cd.charge);
+            if !charge_wide {
+                if (0..=255).contains(&cd.charge) {
+                    charge_u8.push(cd.charge as u8);
+                } else {
+                    charge_i32 = Vec::with_capacity(n);
+                    charge_i32.extend(charge_u8.iter().map(|&v| v as i32));
+                    charge_u8 = Vec::new();
+                    charge_i32.push(cd.charge);
+                    charge_wide = true;
+                }
+            } else {
+                charge_i32.push(cd.charge);
+            }
             irt.push(cd.predicted_irt);
             dec.push(cd.is_decoy);
             prec_mz.push(cd.precursor_mz);
             pform_data.push_str(&cd.peptidoform);
-            pform_offsets.push(pform_data.len());
+            pform_offsets.push(pform_data.len() as u64);
             protein_id.push(proteins.intern(&cd.protein));
             frag_offsets.push((cd.frag_start + cd.n_frag) as u64);
         }
@@ -1417,12 +2292,17 @@ impl Library {
             frag_mz.len(),
             "from_candidates: fragments must tile the arrays in candidate order"
         );
+        let charge = if charge_wide {
+            ChargeCol::I32(charge_i32)
+        } else {
+            ChargeCol::U8(charge_u8)
+        };
         Library {
             base_peptide_id: base,
             charge,
             predicted_irt: irt,
             is_decoy: dec,
-            pform_offsets,
+            pform_offsets: crate::offsets::Offsets::from_values(pform_offsets),
             pform_data,
             protein_id,
             protein_dict: proteins.into_values(),
@@ -1445,11 +2325,20 @@ impl Library {
         self.prec_mz.len()
     }
 
+    #[inline]
+    pub fn charge(&self, cid: u32) -> i32 {
+        self.charge.get(cid as usize)
+    }
+
+    #[inline]
+    pub fn is_decoy(&self, cid: u32) -> bool {
+        self.is_decoy.get(cid as usize)
+    }
+
     /// Candidate `cid`'s peptidoform, as the precursor table spells it.
     #[inline]
     pub fn peptidoform(&self, cid: u32) -> &str {
-        let c = cid as usize;
-        &self.pform_data[self.pform_offsets[c]..self.pform_offsets[c + 1]]
+        &self.pform_data[self.pform_offsets.range(cid as usize)]
     }
 
     /// Candidate `cid`'s protein (group); an empty value in the file reads as `UNASSIGNED`.
@@ -1472,10 +2361,10 @@ impl Library {
         CandInfo {
             base_peptide_id: self.base_peptide_id[c],
             peptidoform: self.peptidoform(cid),
-            charge: self.charge[c],
+            charge: self.charge.get(c),
             precursor_mz: self.prec_mz[c],
             predicted_irt: self.predicted_irt[c],
-            is_decoy: self.is_decoy[c],
+            is_decoy: self.is_decoy.get(c),
             protein: self.protein(cid),
         }
     }
@@ -1502,10 +2391,10 @@ impl Library {
     /// Bytes held by the per-candidate columns (for the memory log).
     fn precursor_bytes(&self) -> usize {
         crate::memlog::bytes_of(&self.base_peptide_id)
-            + crate::memlog::bytes_of(&self.charge)
+            + self.charge.bytes()
             + crate::memlog::bytes_of(&self.predicted_irt)
-            + crate::memlog::bytes_of(&self.is_decoy)
-            + crate::memlog::bytes_of(&self.pform_offsets)
+            + self.is_decoy.bytes()
+            + self.pform_offsets.bytes()
             + self.pform_data.capacity()
             + crate::memlog::bytes_of(&self.protein_id)
             + self

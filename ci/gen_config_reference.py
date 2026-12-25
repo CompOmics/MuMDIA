@@ -1492,7 +1492,13 @@ def scan_rust_env(
             )
 
         # Closures that read env from a parameter: resolved at their call sites.
-        env_closures = {m.group(1): m.group(2) for m in RUST_ENV_CLOSURE.finditer(text)}
+        env_closures: dict[str, str] = {}
+        for m in RUST_ENV_CLOSURE.finditer(text):
+            open_at = text.find("{", m.end())
+            close_at = match_brace(text, open_at) if open_at != -1 else None
+            body = text[open_at:close_at] if close_at else ""
+            if RUST_READ.search(body):
+                env_closures[m.group(1)] = m.group(2)
         closure_params = set(env_closures.values())
 
         # `for <var> in [ "A", "B" ] { ... }` scopes, with their line range.
