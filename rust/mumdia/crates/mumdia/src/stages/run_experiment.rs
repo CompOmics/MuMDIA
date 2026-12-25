@@ -3791,7 +3791,9 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         };
 
     let reads_q1 = cfg.quant.reads_q1_sweep() || cfg.quant.widens_trace_tol();
-    if retain == mumdia_core::config::Retain::Evidence {
+    // Defer MS2 thinning/removal until after `quant` when `reads_q1` is true, because
+    // `quant.trace_tol_scale > 1` and Q1 sweeps re-read full unthinned `spectra_ms2.parquet`.
+    if retain == mumdia_core::config::Retain::Evidence && !reads_q1 {
         crate::retain::thin_early(
             std::path::Path::new(p.out_dir),
             retain,
@@ -4081,7 +4083,15 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             Ok((pq, gq, qf, written))
         },
     )?;
-    if retain == mumdia_core::config::Retain::Results && reads_q1 {
+    if retain == mumdia_core::config::Retain::Evidence && reads_q1 {
+        crate::retain::thin_early(
+            std::path::Path::new(p.out_dir),
+            retain,
+            &names,
+            "scored.parquet",
+            &retain_inputs,
+        )?;
+    } else if retain == mumdia_core::config::Retain::Results && reads_q1 {
         for nm in &names {
             let rel = format!("{nm}/spectra/spectra_ms2.parquet");
             if !retain_inputs.contains(&rel) {
