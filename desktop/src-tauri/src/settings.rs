@@ -321,6 +321,38 @@ fn strip_not_offered(root: &mut serde_json::Value) {
     }
 }
 
+const VALIDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ValidateKey {
+    engine: (PathBuf, Option<std::time::SystemTime>, u64),
+    config_sha256: [u8; 32],
+}
+
+static VALIDATE_CACHE: std::sync::OnceLock<
+    crate::predictors::SingleFlightCache<ValidateKey, Result<(), String>>,
+> = std::sync::OnceLock::new();
+
+fn validate_cache() -> &'static crate::predictors::SingleFlightCache<ValidateKey, Result<(), String>>
+{
+    VALIDATE_CACHE.get_or_init(crate::predictors::SingleFlightCache::new)
+}
+
+fn validate_with<F>(
+    cache: &crate::predictors::SingleFlightCache<ValidateKey, Result<(), String>>,
+    key: ValidateKey,
+    run: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> (Result<(), String>, bool),
+{
+    cache.get_or_run(
+        key,
+        Err("configuration check stopped unexpectedly".into()),
+        run,
+    )
+}
+
 /// Ask the engine whether a configuration file is acceptable.
 ///
 /// `doctor` loads the configuration through the same path a run does, so a value the
@@ -329,31 +361,51 @@ fn strip_not_offered(root: &mut serde_json::Value) {
 /// screen and the preflight component check are for, and conflating the two would
 /// make every configuration look invalid until the components are installed.
 pub fn validate(config_path: &str) -> Result<(), String> {
+    use crate::predictors::RunTimeoutError;
+
     let (exe, _) = crate::engine::resolve()?;
-    // The same environment every other engine invocation gets. This was the one
-    // spawn site that omitted it, which breaks the invariant `stamp_env`'s own doc
-    // states: validating a configuration against an engine that cannot see the
-    // managed interpreters answers a different question from the one the run will
-    // ask, and would report a perfectly good sidecar configuration as unusable.
-    let mut cmd = crate::engine::command(&exe);
-    crate::components::stamp_env(&mut cmd);
-    crate::components::skip_doctor_import_check(&mut cmd);
-    let out = cmd
-        .args(["doctor", "--config", config_path, "--json"])
-        .output()
-        .map_err(|e| format!("could not run the engine: {e}"))?;
-    // A configuration the engine cannot even parse produces no JSON at all; that is
-    // the case worth reporting, and stderr carries the reason.
-    if serde_json::from_slice::<serde_json::Value>(&out.stdout).is_err() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let line = err
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty() && !l.contains("INFO") && !l.contains("WARN"))
-            .unwrap_or("the engine rejected this configuration");
-        return Err(line.trim().to_string());
-    }
-    Ok(())
+    let bytes =
+        std::fs::read(config_path).map_err(|e| format!("could not read {config_path}: {e}"))?;
+    let key = ValidateKey {
+        engine: crate::predictors::file_sig(&exe),
+        config_sha256: crate::predictors::sha256_bytes(&bytes),
+    };
+    validate_with(validate_cache(), key, || {
+        // The same environment every other engine invocation gets. This was the one
+        // spawn site that omitted it, which breaks the invariant `stamp_env`'s own doc
+        // states: validating a configuration against an engine that cannot see the
+        // managed interpreters answers a different question from the one the run will
+        // ask, and would report a perfectly good sidecar configuration as unusable.
+        let mut cmd = crate::engine::command(&exe);
+        crate::components::stamp_env(&mut cmd);
+        crate::components::skip_doctor_import_check(&mut cmd);
+        cmd.args(["doctor", "--config", config_path, "--json"]);
+        let out = match crate::predictors::run_output_within(&mut cmd, VALIDATE_TIMEOUT) {
+            Ok(out) => out,
+            Err(RunTimeoutError::Spawn(e)) => {
+                return (Err(format!("could not run the engine: {e}")), false);
+            }
+            Err(RunTimeoutError::TimedOut) => {
+                return (
+                    Err("the engine did not finish checking this configuration within 30 s".into()),
+                    false,
+                );
+            }
+        };
+        // A configuration the engine cannot even parse produces no JSON at all; that is
+        // the case worth reporting, and stderr carries the reason.
+        if serde_json::from_slice::<serde_json::Value>(&out.stdout).is_err() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let line = err
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty() && !l.contains("INFO") && !l.contains("WARN"))
+                .unwrap_or("the engine rejected this configuration");
+            let cacheable = out.status.code() == Some(1) && !err.trim().is_empty();
+            return (Err(line.trim().to_string()), cacheable);
+        }
+        (Ok(()), true)
+    })
 }
 
 #[cfg(test)]
@@ -688,5 +740,57 @@ mod tests {
             s.fields.iter().any(|f| !f.gates.is_empty()),
             "some settings are documented as gated and should be marked"
         );
+    }
+
+    #[test]
+    fn validate_cache_hits_across_different_scratch_paths_with_same_content() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = crate::predictors::SingleFlightCache::<ValidateKey, Result<(), String>>::new();
+        let calls = AtomicUsize::new(0);
+        let bytes = br#"{"threads": 4}"#;
+        let engine = (PathBuf::from("mumdia"), None, 100);
+        let k1 = ValidateKey {
+            engine: engine.clone(),
+            config_sha256: crate::predictors::sha256_bytes(bytes),
+        };
+        let k2 = ValidateKey {
+            engine,
+            config_sha256: crate::predictors::sha256_bytes(bytes),
+        };
+        assert!(validate_with(&cache, k1, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (Ok(()), true)
+        })
+        .is_ok());
+        assert!(validate_with(&cache, k2, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (Err("should hit cache".into()), true)
+        })
+        .is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn validate_does_not_cache_timeout_or_spawn_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = crate::predictors::SingleFlightCache::<ValidateKey, Result<(), String>>::new();
+        let calls = AtomicUsize::new(0);
+        let key = ValidateKey {
+            engine: (PathBuf::from("mumdia"), None, 100),
+            config_sha256: crate::predictors::sha256_bytes(br#"{"threads": 8}"#),
+        };
+        assert!(validate_with(&cache, key.clone(), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (Err("timed out".into()), false)
+        })
+        .is_err());
+        assert!(validate_with(&cache, key, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (Ok(()), true)
+        })
+        .is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -151,6 +151,46 @@ fn save_to(root: &Path, b: &Bootstrap) -> Result<(), String> {
     })
 }
 
+/// Process-wide cache of `storage.json` keyed by `default_root`, avoiding disk reads and
+/// JSON parsing on every `layout()` / `storage_dir()` / `tools_dir()` call while staying
+/// linearizable with `set()`.
+struct BootstrapCache(std::sync::RwLock<Option<(PathBuf, Bootstrap)>>);
+
+impl BootstrapCache {
+    const fn new() -> Self {
+        Self(std::sync::RwLock::new(None))
+    }
+
+    fn load(&self, root: &Path) -> Bootstrap {
+        {
+            let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_root, b)) = guard.as_ref() {
+                if cached_root.as_path() == root {
+                    return b.clone();
+                }
+            }
+        }
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_root, b)) = guard.as_ref() {
+            if cached_root.as_path() == root {
+                return b.clone();
+            }
+        }
+        let b = load_from(root);
+        *guard = Some((root.to_path_buf(), b.clone()));
+        b
+    }
+
+    fn save(&self, root: &Path, b: &Bootstrap) -> Result<(), String> {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        save_to(root, b)?;
+        *guard = Some((root.to_path_buf(), b.clone()));
+        Ok(())
+    }
+}
+
+static BOOTSTRAP_CACHE: BootstrapCache = BootstrapCache::new();
+
 /// The folders for the default folder `default_root`, the setting `b`, and `machine`, the
 /// program folder's components folder in the machine scope (`crate::scope`).
 ///
@@ -191,11 +231,11 @@ fn layout_of(default_root: PathBuf, b: &Bootstrap, machine: Option<PathBuf>) -> 
     }
 }
 
-/// The folders of this process, read from `storage.json` on every call so a change on the
-/// Setup screen applies to the next thing started.
+/// The folders of this process, using the cached `storage.json` setting (updated by
+/// [`set`], so a change on the Setup screen applies immediately to the next thing started).
 pub fn layout() -> Layout {
     let root = default_root();
-    let b = load_from(&root);
+    let b = BOOTSTRAP_CACHE.load(&root);
     layout_of(root, &b, crate::scope::machine_components_dir())
 }
 
@@ -249,6 +289,52 @@ fn child_env_of(l: &Layout, present: &dyn Fn(&str) -> bool) -> Vec<(&'static str
 pub fn apply(cmd: &mut std::process::Command) {
     let l = layout();
     for (k, v) in child_env_of(&l, &|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())) {
+        cmd.env(k, v);
+    }
+}
+
+/// Return `TMP`, `TEMP`, and `TMPDIR` pointing at `dir` for every name `present` reports
+/// as unset or empty. Empty when `l.configured` is false.
+fn temp_env_of(
+    l: &Layout,
+    dir: &Path,
+    present: &dyn Fn(&str) -> bool,
+) -> Vec<(&'static str, PathBuf)> {
+    if !l.configured {
+        return Vec::new();
+    }
+    ["TMP", "TEMP", "TMPDIR"]
+        .into_iter()
+        .filter(|k| !present(k))
+        .map(|k| (k, dir.to_path_buf()))
+        .collect()
+}
+
+/// Apply [`apply`] plus `TMP`/`TEMP`/`TMPDIR` for children (visDIA/DuckDB) that do not
+/// translate `MUMDIA_TEMP_DIR` themselves. Creates the directory only when `l.configured`
+/// is true and at least one temp variable is unset/empty; honors an existing `MUMDIA_TEMP_DIR`.
+pub fn apply_with_temp(cmd: &mut std::process::Command) {
+    let l = layout();
+    let is_set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    for (k, v) in child_env_of(&l, &is_set) {
+        cmd.env(k, v);
+    }
+    let dir = std::env::var_os("MUMDIA_TEMP_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| l.storage.join(TEMP_SUBDIR));
+    let vars = temp_env_of(&l, &dir, &is_set);
+    if vars.is_empty() {
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!(
+            "warning: could not create temporary directory {}: {e}",
+            dir.display()
+        );
+        return;
+    }
+    for (k, v) in vars {
         cmd.env(k, v);
     }
 }
@@ -442,7 +528,7 @@ pub fn set(folder: Option<&str>, move_environments: bool) -> Result<Layout, Stri
         }
         _ => Bootstrap::default(),
     };
-    save_to(&root, &b)?;
+    BOOTSTRAP_CACHE.save(&root, &b)?;
     Ok(layout_of(root, &b, machine))
 }
 
@@ -832,5 +918,89 @@ mod tests {
             blockers.iter().all(|b| !b.contains("results folder")),
             "{blockers:?}"
         );
+    }
+
+    #[test]
+    fn bootstrap_cache_hits_on_same_root_refreshes_on_save_and_invalidates_on_root_change() {
+        let root1 = scratch("cache-root1");
+        let root2 = scratch("cache-root2");
+        let chosen1 = scratch("cache-chosen1");
+        let chosen2 = scratch("cache-chosen2");
+        let cache = BootstrapCache::new();
+
+        // Cold load reads disk (missing file -> default).
+        assert_eq!(cache.load(&root1), Bootstrap::default());
+
+        // A behind-the-back edit for the same root is not observed on a cached hit.
+        let b1 = Bootstrap {
+            folder: Some(chosen1.clone()),
+            move_environments: false,
+        };
+        save_to(&root1, &b1).unwrap();
+        assert_eq!(cache.load(&root1), Bootstrap::default());
+
+        // `save` updates both disk and subsequent cached loads immediately.
+        let b2 = Bootstrap {
+            folder: Some(chosen2.clone()),
+            move_environments: true,
+        };
+        cache.save(&root1, &b2).unwrap();
+        assert_eq!(load_from(&root1), b2);
+        assert_eq!(cache.load(&root1), b2);
+
+        // Switching roots misses the cache and loads the second root's `storage.json`.
+        let b3 = Bootstrap {
+            folder: Some(chosen1.clone()),
+            move_environments: true,
+        };
+        save_to(&root2, &b3).unwrap();
+        assert_eq!(cache.load(&root2), b3);
+
+        // A failed save must not overwrite the cached setting.
+        std::fs::remove_file(root2.join(BOOTSTRAP_NAME)).unwrap();
+        std::fs::create_dir_all(root2.join(BOOTSTRAP_NAME)).unwrap();
+        assert!(cache.save(&root2, &b1).is_err());
+        assert_eq!(cache.load(&root2), b3);
+
+        let _ = std::fs::remove_dir_all(&root1);
+        let _ = std::fs::remove_dir_all(&root2);
+        let _ = std::fs::remove_dir_all(&chosen1);
+        let _ = std::fs::remove_dir_all(&chosen2);
+    }
+
+    #[test]
+    fn temp_env_of_sets_only_unset_vars_when_configured() {
+        let root = PathBuf::from(if cfg!(windows) { r"C:\d" } else { "/d" });
+        let chosen = PathBuf::from(if cfg!(windows) { r"E:\s" } else { "/s" });
+        let temp = chosen.join(TEMP_SUBDIR);
+        let none = |_: &str| false;
+
+        let unconfigured = layout_of(root.clone(), &Bootstrap::default(), None);
+        assert!(temp_env_of(&unconfigured, &temp, &none).is_empty());
+
+        let configured = layout_of(
+            root,
+            &Bootstrap {
+                folder: Some(chosen),
+                move_environments: false,
+            },
+            None,
+        );
+        let all = temp_env_of(&configured, &temp, &none);
+        assert_eq!(
+            all.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec!["TMP", "TEMP", "TMPDIR"]
+        );
+        assert!(all.iter().all(|(_, v)| v == &temp));
+
+        let tmpdir_set = |k: &str| k == "TMPDIR";
+        let partial = temp_env_of(&configured, &temp, &tmpdir_set);
+        assert_eq!(
+            partial.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec!["TMP", "TEMP"]
+        );
+
+        let all_set = |_: &str| true;
+        assert!(temp_env_of(&configured, &temp, &all_set).is_empty());
     }
 }

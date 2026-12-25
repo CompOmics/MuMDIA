@@ -50,10 +50,13 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # `ShellExecuteExW` with the `runas` verb, then a wait for its exit code (its
 # `SHELLEXECUTEINFOW` needs `Win32_System_Registry`), and `GetSystemDirectoryW`
 # (`Win32_System_SystemInformation`), so that System32 is never taken from a variable.
-# Already in the lockfile through Tauri, so this adds features, not a crate.
+# `Win32_Storage_FileSystem` provides `GetDiskFreeSpaceExW`, `GetVolumePathNameW` and
+# `GetVolumeNameForVolumeMountPointW` for native free-space and volume grouping in
+# `preflight`. Already in the lockfile through Tauri, so this adds features, not a crate.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",

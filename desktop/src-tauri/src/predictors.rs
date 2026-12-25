@@ -23,7 +23,13 @@
 //! settings, [`Plan::warning`] says what that costs, and the interface asks before it
 //! starts.
 
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -271,24 +277,314 @@ pub fn plan(
     )
 }
 
+/// Maximum time allowed for a full `mumdia doctor --json --config` role/import check.
+pub const DOCTOR_ROLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Split-stream output of a bounded subprocess invocation.
+pub struct CommandOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub status: ExitStatus,
+}
+
+/// Failure modes of [`run_output_within`].
+#[derive(Debug)]
+pub enum RunTimeoutError {
+    Spawn(std::io::Error),
+    TimedOut,
+}
+
+/// Run `cmd` with stdin closed and stdout/stderr drained on separate threads so JSON on
+/// stdout stays separate from tracing lines on stderr. Kills the process tree on timeout.
+pub fn run_output_within(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<CommandOutput, RunTimeoutError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(RunTimeoutError::Spawn)?;
+
+    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+    let mut readers = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let buf = Arc::clone(&stdout_buf);
+        readers.push(std::thread::spawn(move || {
+            let mut local = Vec::new();
+            let _ = stdout.read_to_end(&mut local);
+            if let Ok(mut g) = buf.lock() {
+                *g = local;
+            }
+        }));
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let buf = Arc::clone(&stderr_buf);
+        readers.push(std::thread::spawn(move || {
+            let mut local = Vec::new();
+            let _ = stderr.read_to_end(&mut local);
+            if let Ok(mut g) = buf.lock() {
+                *g = local;
+            }
+        }));
+    }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                crate::run::kill_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunTimeoutError::TimedOut);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
+                crate::run::kill_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunTimeoutError::Spawn(e));
+            }
+        }
+    };
+    crate::childio::join_within(readers, crate::childio::DRAIN_GRACE);
+    let stdout = stdout_buf
+        .lock()
+        .map(|mut b| std::mem::take(&mut *b))
+        .unwrap_or_default();
+    let stderr = stderr_buf
+        .lock()
+        .map(|mut b| std::mem::take(&mut *b))
+        .unwrap_or_default();
+    Ok(CommandOutput {
+        stdout,
+        stderr,
+        status,
+    })
+}
+
+/// File identity tuple used in cache keys: `(path, mtime, length)`.
+pub fn file_sig(path: &Path) -> (PathBuf, Option<SystemTime>, u64) {
+    let meta = std::fs::metadata(path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    (path.to_path_buf(), mtime, len)
+}
+
+/// Raw SHA-256 digest of `bytes`.
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// Deterministic snapshot of the environment variables that affect engine probing:
+/// process `PATH`, `VIRTUAL_ENV`, `CONDA_PREFIX` overlaid with `cmd.get_envs()`.
+pub fn env_snapshot(cmd: &Command) -> Vec<(String, Option<String>)> {
+    let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for name in ["PATH", "VIRTUAL_ENV", "CONDA_PREFIX"] {
+        map.insert(
+            name.to_string(),
+            std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()),
+        );
+    }
+    for (k, v) in cmd.get_envs() {
+        map.insert(
+            k.to_string_lossy().into_owned(),
+            v.map(|val| val.to_string_lossy().into_owned()),
+        );
+    }
+    map.into_iter().collect()
+}
+
+type Gate<V> = Arc<(Mutex<Option<V>>, Condvar)>;
+
+enum Flight<V> {
+    InFlight(Gate<V>),
+    Done(V),
+}
+
+/// Thread-safe single-flight cache with `Arc::ptr_eq` invalidation protection so a stale
+/// in-flight probe cannot repopulate a cache that was cleared while it ran.
+pub struct SingleFlightCache<K, V> {
+    entries: Mutex<HashMap<K, Flight<V>>>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> Default for SingleFlightCache<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct FlightGuard<'a, K: Eq + Hash + Clone, V: Clone> {
+    cache: &'a SingleFlightCache<K, V>,
+    key: K,
+    gate: Gate<V>,
+    fallback: V,
+    done: bool,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> FlightGuard<'_, K, V> {
+    fn finish(mut self, val: V, cacheable: bool) {
+        self.done = true;
+        {
+            let mut map = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(Flight::InFlight(g)) = map.get(&self.key) {
+                if Arc::ptr_eq(g, &self.gate) {
+                    if cacheable {
+                        map.insert(self.key.clone(), Flight::Done(val.clone()));
+                    } else {
+                        map.remove(&self.key);
+                    }
+                }
+            }
+        }
+        let mut slot = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(val);
+        drop(slot);
+        self.gate.1.notify_all();
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> Drop for FlightGuard<'_, K, V> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        {
+            let mut map = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(Flight::InFlight(g)) = map.get(&self.key) {
+                if Arc::ptr_eq(g, &self.gate) {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        let mut slot = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(self.fallback.clone());
+        drop(slot);
+        self.gate.1.notify_all();
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> SingleFlightCache<K, V> {
+    pub fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Return a cached value, wait for an in-flight leader with the same key, or run `run`
+    /// outside the map lock. `run` returns `(value, cacheable)`. On panic waiters wake with
+    /// `fallback_on_panic` and the slot is cleared.
+    pub fn get_or_run<F>(&self, key: K, fallback_on_panic: V, run: F) -> V
+    where
+        F: FnOnce() -> (V, bool),
+    {
+        let gate = {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(&key) {
+                Some(Flight::Done(v)) => return v.clone(),
+                Some(Flight::InFlight(g)) => {
+                    let g = Arc::clone(g);
+                    drop(map);
+                    let mut slot = g.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while slot.is_none() {
+                        slot = g.1.wait(slot).unwrap_or_else(|e| e.into_inner());
+                    }
+                    return slot.clone().unwrap_or(fallback_on_panic);
+                }
+                None => {
+                    let g = Arc::new((Mutex::new(None), Condvar::new()));
+                    map.insert(key.clone(), Flight::InFlight(Arc::clone(&g)));
+                    g
+                }
+            }
+        };
+        let guard = FlightGuard {
+            cache: self,
+            key,
+            gate,
+            fallback: fallback_on_panic,
+            done: false,
+        };
+        let (val, cacheable) = run();
+        guard.finish(val.clone(), cacheable);
+        val
+    }
+
+    /// Drop all cached and in-flight slots. Existing waiters finish cleanly, and stale
+    /// finishers cannot overwrite the cleared map (`Arc::ptr_eq`).
+    pub fn invalidate(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DoctorKey {
+    engine: (PathBuf, Option<SystemTime>, u64),
+    config_sha256: [u8; 32],
+    env: Vec<(String, Option<String>)>,
+}
+
+static DOCTOR_OK_CACHE: OnceLock<SingleFlightCache<DoctorKey, bool>> = OnceLock::new();
+
+fn doctor_cache() -> &'static SingleFlightCache<DoctorKey, bool> {
+    DOCTOR_OK_CACHE.get_or_init(SingleFlightCache::new)
+}
+
+/// Clear the cached `doctor_ok` verdicts after component/storage changes.
+pub fn invalidate_doctor_cache() {
+    if let Some(cache) = DOCTOR_OK_CACHE.get() {
+        cache.invalidate();
+    }
+}
+
+fn doctor_ok_with<F>(cache: &SingleFlightCache<DoctorKey, bool>, key: DoctorKey, probe: F) -> bool
+where
+    F: FnOnce() -> (bool, bool),
+{
+    cache.get_or_run(key, false, probe)
+}
+
 /// Whether the engine finds and can import every interpreter `config` requires: `mumdia
 /// doctor --json`'s own verdict, in the environment a run gets.
 pub fn doctor_ok(engine: &Path, config: &Path) -> bool {
     let mut cmd = crate::engine::command(engine);
     crate::components::stamp_env(&mut cmd);
-    let Ok(out) = cmd
-        .arg("doctor")
-        .arg("--json")
-        .arg("--config")
-        .arg(config)
-        .output()
-    else {
+    let Ok(bytes) = std::fs::read(config) else {
         return false;
     };
-    serde_json::from_slice::<Value>(&out.stdout)
-        .ok()
-        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
-        .unwrap_or(false)
+    let key = DoctorKey {
+        engine: file_sig(engine),
+        config_sha256: sha256_bytes(&bytes),
+        env: env_snapshot(&cmd),
+    };
+    doctor_ok_with(doctor_cache(), key, || {
+        cmd.arg("doctor").arg("--json").arg("--config").arg(config);
+        match run_output_within(&mut cmd, DOCTOR_ROLE_TIMEOUT) {
+            Err(_) => (false, false),
+            Ok(out) => {
+                let ok = serde_json::from_slice::<Value>(&out.stdout)
+                    .ok()
+                    .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                    .unwrap_or(false);
+                (ok, true)
+            }
+        }
+    })
 }
 
 /// Read a preset's content, or an empty object for the engine defaults.
@@ -532,5 +828,166 @@ mod tests {
             serde_json::from_str(include_str!("../../../configs/examples/diann-library.json"))
                 .unwrap();
         assert!(!names_fragment_predictor(&lib));
+    }
+
+    fn test_key(tag: u8) -> DoctorKey {
+        DoctorKey {
+            engine: (PathBuf::from("mumdia"), None, 1),
+            config_sha256: [tag; 32],
+            env: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn single_flight_cache_coalesces_concurrent_callers_and_hits_after() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let cache = Arc::new(SingleFlightCache::<DoctorKey, bool>::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let results: Vec<bool> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let cache = Arc::clone(&cache);
+                let calls = Arc::clone(&calls);
+                let barrier = Arc::clone(&barrier);
+                handles.push(s.spawn(move || {
+                    barrier.wait();
+                    doctor_ok_with(&cache, test_key(1), || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(80));
+                        (true, true)
+                    })
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results, vec![true, true, true, true]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent call hits cache without running probe again.
+        let hit = doctor_ok_with(&cache, test_key(1), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (false, true)
+        });
+        assert!(hit);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn invalidating_mid_flight_prevents_stale_probe_from_repopulating() {
+        use std::sync::mpsc;
+
+        let cache = Arc::new(SingleFlightCache::<DoctorKey, bool>::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let leader = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                doctor_ok_with(&cache, test_key(2), || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    (false, true)
+                })
+            })
+        };
+        entered_rx.recv().unwrap();
+
+        let waiter = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || doctor_ok_with(&cache, test_key(2), || (true, true)))
+        };
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Clear while leader is still running; stale result must not repopulate cache.
+        cache.invalidate();
+        let _ = release_tx.send(());
+        assert!(!leader.join().unwrap());
+        assert!(!waiter.join().unwrap());
+
+        let fresh = doctor_ok_with(&cache, test_key(2), || (true, true));
+        assert!(fresh);
+    }
+
+    #[test]
+    fn uncacheable_error_or_panic_is_not_cached_and_wakes_waiters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let cache = Arc::new(SingleFlightCache::<DoctorKey, bool>::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        assert!(!doctor_ok_with(&cache, test_key(3), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (false, false)
+        }));
+        assert!(doctor_ok_with(&cache, test_key(3), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (true, true)
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let panicker = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                let _ = doctor_ok_with(&cache, test_key(4), || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    panic!("simulated probe panic");
+                });
+            })
+        };
+        entered_rx.recv().unwrap();
+        let waiter = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || doctor_ok_with(&cache, test_key(4), || (true, true)))
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = release_tx.send(());
+        assert!(panicker.join().is_err());
+        assert!(!waiter.join().unwrap());
+
+        // Slot was cleared on panic, so next caller probes cleanly.
+        assert!(doctor_ok_with(&cache, test_key(4), || (true, true)));
+    }
+
+    #[test]
+    fn run_output_within_splits_stdout_stderr_and_times_out() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args([
+                "-NoProfile",
+                "-Command",
+                "Write-Output ('{' + [char]34 + 'ok' + [char]34 + ':true}'); [Console]::Error.WriteLine('warn')",
+            ]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", r#"printf '{"ok":true}\n'; printf 'warn\n' >&2"#]);
+            c
+        };
+        let out = run_output_within(&mut cmd, Duration::from_secs(10)).expect("command succeeds");
+        assert!(out.status.success());
+        let parsed: Value = serde_json::from_slice(&out.stdout).expect("stdout must be pure JSON");
+        assert_eq!(parsed["ok"], json!(true));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("warn"), "stderr={err:?}");
+
+        let mut slow = if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        let started = Instant::now();
+        let res = run_output_within(&mut slow, Duration::from_millis(200));
+        assert!(matches!(res, Err(RunTimeoutError::TimedOut)));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }
