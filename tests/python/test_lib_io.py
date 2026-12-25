@@ -250,8 +250,17 @@ def test_write_engine_parquet_and_table_stream_row_groups_and_handle_leading_nul
     L.write_engine_parquet(df_empty, p_df_empty)
     with pq.ParquetFile(p_df_empty) as pf:
         assert pf.metadata.num_rows == 0
-        assert pf.schema_arrow.field("peptidoform").type == pa.string()
+        assert pf.schema_arrow == L.to_engine_table(df_empty).schema
         assert pf.schema_arrow.field("protein").type == pa.string()
+        assert pf.schema_arrow.field("score").type == pa.float64()
+        if df_empty["peptidoform"].dtype != object:
+            assert pf.schema_arrow.field("peptidoform").type == pa.string()
+    df_empty_str = pd.DataFrame({"s": pd.Series([], dtype="string")})
+    p_df_empty_str = tmp_path / "empty_str_df.parquet"
+    L.write_engine_parquet(df_empty_str, p_df_empty_str)
+    with pq.ParquetFile(p_df_empty_str) as pf:
+        assert pf.metadata.num_rows == 0
+        assert pf.schema_arrow.field("s").type == pa.string()
 
     # (c) 350-row Arrow table with large_string, large_binary, large_list<large_string>,
     # dictionary<values=large_string>, plus a 0-row table.

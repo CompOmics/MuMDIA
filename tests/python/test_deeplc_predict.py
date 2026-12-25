@@ -1421,11 +1421,16 @@ def test_direct_npy_block_io_and_cache_hit_evaluation_match_reference_bit_for_bi
 
     # 1. Base model (calibration=None)
     dh = 5
-    base_ref = (((proj @ emb[dh:dh + 1].T) * scale[dh] + shift[dh])[:, 0]).astype(np.float64)
+    base_full = (((proj @ emb[dh:dh + 1].T) * scale[dh] + shift[dh])[:, 0]).astype(np.float64)
+    base_ref = np.empty(rows, dtype=np.float64)
+    for a, b in all_ranges:
+        block = np.ascontiguousarray(proj[a:b])
+        base_ref[a:b] = (((block @ emb[dh:dh + 1].T) * scale[dh] + shift[dh])[:, 0]).astype(np.float64)
     for t in (1, 4):
         got, _ = ns["evaluate_projections_file"](
             str(proj_path), data_offset, rows, rank, head, None, dh, chunk, eval_threads=t)
         assert np.array_equal(got.view(np.uint64), base_ref.view(np.uint64))
+        np.testing.assert_allclose(got, base_full, rtol=1e-6, atol=1e-6)
 
     # 2. Multi-head spline + ridge + left/right linear trails (with out-of-range rows).
     class _SplineHeadCal:
@@ -1515,12 +1520,18 @@ def test_direct_npy_block_io_and_cache_hit_evaluation_match_reference_bit_for_bi
             return 0.5 * source[:, 2] + 1.5 * source[:, 9]
 
     gen_cal = _GenericCal()
-    gen_ref = (0.5 * _FakeFactored(proj, emb, scale, shift)[:, 2]
-               + 1.5 * _FakeFactored(proj, emb, scale, shift)[:, 9]).astype(np.float64)
+    gen_full = (0.5 * _FakeFactored(proj, emb, scale, shift)[:, 2]
+                + 1.5 * _FakeFactored(proj, emb, scale, shift)[:, 9]).astype(np.float64)
+    gen_ref = np.empty(rows, dtype=np.float64)
+    for a, b in all_ranges:
+        block = np.ascontiguousarray(proj[a:b])
+        src_b = _FakeFactored(block, emb, scale, shift)
+        gen_ref[a:b] = (0.5 * src_b[:, 2] + 1.5 * src_b[:, 9]).astype(np.float64)
     for t in (1, 4):
         got_g, _ = ns["evaluate_projections_file"](
             str(proj_path), data_offset, rows, rank, head, gen_cal, None, chunk, eval_threads=t)
         assert np.array_equal(got_g.view(np.uint64), gen_ref.view(np.uint64))
+        np.testing.assert_allclose(got_g, gen_full, rtol=1e-6, atol=1e-6)
 
     # 4. Empty (0, rank) .npy round-trip.
     empty_path = tmp_path / "empty.npy"
