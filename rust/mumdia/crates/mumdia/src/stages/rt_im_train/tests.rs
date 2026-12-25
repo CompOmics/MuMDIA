@@ -1451,14 +1451,22 @@ fn fallback_windows_bound_a_run_without_anchors() {
     cal_auto["rt_fallback"]["fallback_windows"] = "library".into();
     assert_eq!(cal_auto, cal_lib);
 
-    // Default `auto` on a run without 1/K0: unbounded, byte for byte.
+    // Default `auto` on a run without 1/K0: library windows, byte for byte, with no IM windows.
     let empty_3d = seed("empty_3d", false, false);
-    let (kept, cal_auto, bytes_auto) = run_with("auto_3d", &empty_3d, &default).unwrap();
-    let (_, cal_unb, bytes_unb) = run_with("unbounded_3d", &empty_3d, &unbounded).unwrap();
-    assert_eq!(cal_auto["calibration_status"], INSUFFICIENT_ANCHORS_STATUS);
-    assert!(cal_auto.get("rt_fallback").is_none());
-    assert!(kept.rt_lo.iter().all(|v| *v == f64::NEG_INFINITY));
-    assert_eq!((bytes_auto, cal_auto), (bytes_unb, cal_unb));
+    let (kept, mut cal_auto, bytes_auto) = run_with("auto_3d", &empty_3d, &default).unwrap();
+    let (_, cal_lib_3d, bytes_lib_3d) = run_with("library_3d", &empty_3d, &library).unwrap();
+    assert_eq!(cal_auto["calibration_status"], FALLBACK_LIBRARY_STATUS);
+    assert!(!kept.has_im());
+    assert_eq!(bytes_auto, bytes_lib_3d);
+    assert_eq!(cal_auto["rt_fallback"]["fallback_windows"], "auto");
+    cal_auto["rt_fallback"]["fallback_windows"] = "library".into();
+    assert_eq!(cal_auto, cal_lib_3d);
+
+    // Explicit `unbounded` on a run without 1/K0: unbounded, byte for byte.
+    let (kept_unb, cal_unb, _bytes_unb) = run_with("unbounded_3d", &empty_3d, &unbounded).unwrap();
+    assert_eq!(cal_unb["calibration_status"], INSUFFICIENT_ANCHORS_STATUS);
+    assert!(cal_unb.get("rt_fallback").is_none());
+    assert!(kept_unb.rt_lo.iter().all(|v| *v == f64::NEG_INFINITY));
 
     // Refuse: the stage fails and names the key.
     let refuse = RtImTrainConfig {

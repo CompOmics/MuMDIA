@@ -1602,7 +1602,7 @@
       "optional": false,
       "default": "auto",
       "default_text": "`auto`",
-      "help": "What a run gets when its seed leaves it without a calibration (docs/08_rt_im_train.md section 4i). `auto` (the default) is `library` on a run whose spectra carry per-peak 1/K0 and `unbounded` otherwise. `unbounded`: fewer than two RT anchors search every candidate over the whole gradient, and a run with 1/K0 but no ion-mobility calibration has no 1/K0 window, as before the key existed. `library`: such a run is searched in bounded windows from the library instead. The RT window is the library's `predicted_irt`, its 1st to 99th percentile mapped linearly onto the 1st to 99th percentile of the seed's observed retention times, with a half-width of `fallback_rt_gradient_fraction` of that span (`calibration_status` `fallback_library`); the 1/K0 window, on a run with 1/K0 whose ion mobility could not be calibrated (too few anchors at the seed's cut), is the library's `predicted_im` plus or minus `fallback_im_window`. Both are recorded in `cal.json`. `refuse`: a run with fewer than two RT anchors fails at `rt-im-train` rather than being searched over the whole gradient. Neither applies to a grouped run (`groups.window_groups > 1`), whose unbounded windows `groups.allow_unbounded_rt` governs. On by default on diaPASEF only (after 0.15.1): on single-cell HeLa diaPASEF plates whose seed left most cells without anchors it held precursors per run (1,282 -> 1,352 and 1,454 -> 1,453) and took the process-tree peak from 193 to 48 GB and 182 to 44 GB, one NN seed; no low-input entrapment set exists yet. Measured on 18 calibrated single-cell diaPASEF runs: the confident anchors' residual to the map had a 99th percentile of 0.10-0.26 of the span, and their uncalibrated 1/K0 residual one of 0.054-0.081 (up to 0.145 on runs with 99-196 anchors). Omitted from the canonical configuration at its default.",
+      "help": "What a run gets when its seed leaves it without a calibration (docs/08_rt_im_train.md section 4i). `auto` (the default) resolves to `library` on both 3D and 4D runs. `unbounded`: fewer than two RT anchors search every candidate over the whole gradient, and a run with 1/K0 but no ion-mobility calibration has no 1/K0 window, as before the key existed. `library`: such a run is searched in bounded windows from the library instead. The RT window is the library's `predicted_irt`, its 1st to 99th percentile mapped linearly onto the 1st to 99th percentile of the seed's observed retention times, with a half-width of `fallback_rt_gradient_fraction` of that span (`calibration_status` `fallback_library`); the 1/K0 window, on a run with 1/K0 whose ion mobility could not be calibrated (too few anchors at the seed's cut), is the library's `predicted_im` plus or minus `fallback_im_window`. Both are recorded in `cal.json`. `refuse`: a run with fewer than two RT anchors fails at `rt-im-train` rather than being searched over the whole gradient. Neither applies to a grouped run (`groups.window_groups > 1`), whose unbounded windows `groups.allow_unbounded_rt` governs. On by default on diaPASEF only (after 0.15.1): on single-cell HeLa diaPASEF plates whose seed left most cells without anchors it held precursors per run (1,282 -> 1,352 and 1,454 -> 1,453) and took the process-tree peak from 193 to 48 GB and 182 to 44 GB, one NN seed; no low-input entrapment set exists yet. Measured on 18 calibrated single-cell diaPASEF runs: the confident anchors' residual to the map had a 99th percentile of 0.10-0.26 of the span, and their uncalibrated 1/K0 residual one of 0.054-0.081 (up to 0.145 on runs with 99-196 anchors). Omitted from the canonical configuration at its default.",
       "gates": [],
       "source_struct": "RtImTrainConfig",
       "choices": [
@@ -3270,7 +3270,7 @@
       "optional": false,
       "default": "auto",
       "default_text": "`auto`",
-      "help": "Refuse a rescore whose in-memory feature matrix would exceed this many GiB. Unset is `\"auto\"` (the default since 0.16.0): the ceiling is the memory the process can count on (what it holds plus what the system or its cgroup still has), so only a matrix that cannot fit by itself is refused, and nothing is without a memory reading. `0` or `null`: no ceiling, the behaviour before 0.16.0. The matrix is a flat f32 `FeatureMatrix`: four bytes per value. Without a ceiling an experiment-wide rescore over enough runs was simply killed by the OS after however long it took to get there. `native_tda` fits its folds one at a time and holds one standardised training copy, `(folds - 1) / folds` of the matrix, so its peak is `1 + (folds - 1) / folds` times this figure: 1.67x at the default 3 folds, 1.80x at 5, approaching 2x and never above it. It does not grow with `folds`. Setting a ceiling converts that into an error at startup, naming the estimate and the two ways out. It is not a batching implementation: sub-batching changes which PSMs share a pooled `q_value`, so it is the operator's decision, not a silent one. It decides whether the stage runs, not what it computes: the canonical configuration writes `\"auto\"` as the `0.0` it wrote before the key had it, so no hash moves.",
+      "help": "Refuse a rescore whose in-memory feature matrix would exceed this many GiB. Unset is `\"auto\"` (the default since 0.16.0): the ceiling is the memory the process can count on (what it holds plus what the system or its cgroup still has), so only a matrix that cannot fit by itself is refused, and nothing is without a memory reading. `0` or `null`: no ceiling, the behaviour before 0.16.0. The matrix is a flat f32 `FeatureMatrix`: four bytes per value. Without a ceiling an experiment-wide rescore over enough runs was simply killed by the OS after however long it took to get there. `native_tda` fits its folds in place on the `FeatureMatrix` without holding a separate standardised training copy, so its peak is `1.0x` this figure regardless of `folds`. Setting a ceiling converts that into an error at startup, naming the estimate and the two ways out. It is not a batching implementation: sub-batching changes which PSMs share a pooled `q_value`, so it is the operator's decision, not a silent one. It decides whether the stage runs, not what it computes: the canonical configuration writes `\"auto\"` as the `0.0` it wrote before the key had it, so no hash moves.",
       "gates": [],
       "source_struct": "RescoreConfig",
       "numeric": true
@@ -4616,7 +4616,7 @@
       "optional": false,
       "default": 1,
       "default_text": "1",
-      "help": "Number of window groups. `1` (the default) is the ordinary single-library search. Groups are contiguous bands of isolation windows balanced by the number of library precursors they select, read from the precursor table's row-group statistics.",
+      "help": "Number of window groups. `1` (the default) is the ordinary single-library search. `0` or `\"auto\"` lets `run` and `run-experiment` pick a band count from library size and available memory when no incompatible feature is active. Groups are contiguous bands of isolation windows balanced by the number of library precursors they select, read from the precursor table's row-group statistics.",
       "gates": [],
       "source_struct": "GroupsConfig"
     },
@@ -5110,6 +5110,32 @@
       {
         "path": "extract.apex_rt_prior_s",
         "value": "120.0"
+      }
+    ],
+    "diapasef": [
+      {
+        "path": "features.set",
+        "value": "FeatureSet::Extended"
+      },
+      {
+        "path": "extract.apex_count_window",
+        "value": "0"
+      },
+      {
+        "path": "extract.apex_rt_prior_s",
+        "value": "120.0"
+      },
+      {
+        "path": "extract.im_gate",
+        "value": "ImGate::Auto"
+      },
+      {
+        "path": "features.im_features",
+        "value": "ImFeatures::Auto"
+      },
+      {
+        "path": "predict_frag.im_predictor",
+        "value": "ImPredictorKind::Auto"
       }
     ]
   }

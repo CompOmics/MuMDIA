@@ -42,6 +42,9 @@ rusqlite.workspace = true
 # names explicitly. Costs a large slowdown, so profile a truncated input.
 dhat = { version = "0.3", optional = true }
 
+[target.'cfg(windows)'.dependencies]
+winsafe.workspace = true
+
 [features]
 dhat-heap = ["dep:dhat"]
 # Read Thermo .raw files directly (`convert.thermo_native`), through mzdata and Thermo's

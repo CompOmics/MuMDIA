@@ -2518,8 +2518,8 @@ fn trace_window(psms: &TableFile, chromatograms: &str) -> Result<Option<(Vec<f64
 const MAIN_LOADER_EXTRAS: usize = 4;
 
 /// Extra main-pass loaders of the [`MAIN_LOADER_EXTRAS`] pool not currently leased.
-static MAIN_LOADER_BUDGET: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(MAIN_LOADER_EXTRAS);
+static MAIN_LOADER_BUDGET: crate::sched::BudgetPool =
+    crate::sched::BudgetPool::new(MAIN_LOADER_EXTRAS);
 
 /// Grow the main-pass loader pool so that `chains` concurrent passes can each take the
 /// `chrom_loaders - 1` extra loaders a pass alone takes, until the guard drops; `None` when

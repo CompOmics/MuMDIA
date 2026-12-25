@@ -1,3 +1,7 @@
+// MODIFIED BY MUMDIA (Apache-2.0 section 4(b)): added `TdfBlob::validate_len`
+// so `TdfBlobReader` can validate decompressed slice lengths in place without
+// constructing an owned `TdfBlob`.
+
 const BLOB_TYPE_SIZE: usize = std::mem::size_of::<u32>();
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -11,6 +15,14 @@ impl TdfBlob {
             Err(TdfBlobError(bytes.len()))
         } else {
             Ok(Self { bytes })
+        }
+    }
+
+    pub(crate) fn validate_len(byte_len: usize) -> Result<usize, TdfBlobError> {
+        if byte_len % BLOB_TYPE_SIZE != 0 {
+            Err(TdfBlobError(byte_len))
+        } else {
+            Ok(byte_len / BLOB_TYPE_SIZE)
         }
     }
 

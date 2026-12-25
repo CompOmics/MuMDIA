@@ -172,6 +172,13 @@ fn thin_list<O: arrow::array::OffsetSizeTrait>(
 /// file beside `path` with the engine's writer defaults and the source's row-group size and
 /// list offset width, and renamed over it. The footer gains [`THINNED_KEY`], which
 /// [`load_ms2`] refuses.
+/// [`thin_ms2`] over a flat slice of apex `rt_seconds` bit patterns (compatibility shim
+/// until the sorted streaming implementation lands in the follow-up engine PR).
+pub(crate) fn thin_ms2_sorted(path: &str, apex_rt_bits: &[u64]) -> Result<Thinned> {
+    let set: std::collections::BTreeSet<u64> = apex_rt_bits.iter().copied().collect();
+    thin_ms2(path, &set)
+}
+
 pub fn thin_ms2(path: &str, apex_rt_bits: &std::collections::BTreeSet<u64>) -> Result<Thinned> {
     use mumdia_io::table::{BatchWriter, WriteOptions};
     let t = TableFile::open(path).with_context(|| format!("thinning {path}"))?;

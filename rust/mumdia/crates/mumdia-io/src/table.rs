@@ -9,9 +9,11 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
+#[cfg(test)]
+use arrow::array::LargeListBuilder;
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float32Array, Float32Builder, Float64Array, Int32Array,
-    Int64Array, LargeListArray, LargeListBuilder, ListArray, ListBuilder, StringArray, UInt32Array,
+    Int64Array, LargeListArray, ListArray, ListBuilder, StringArray, UInt32Array,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -95,6 +97,11 @@ pub enum Col {
     /// limit of the 32-bit `ListArray` offset buffer (e.g. per-fragment
     /// chromatograms when extraction accepts a very large candidate set).
     LargeListF32(String, Vec<Vec<f32>>),
+    /// Like `LargeListF32`, already packed into flat Arrow `LargeList` buffers:
+    /// `offsets` has `nrows + 1` monotonically non-decreasing `i64` entries starting at `0`
+    /// with `*offsets.last() == values.len() as i64`, and `values` holds all `f32` elements
+    /// contiguously. Moves both `Vec`s directly into Arrow without a builder copy (`ZTS-08`).
+    LargeListF32Flat(String, Vec<i64>, Vec<f32>),
 }
 
 impl Col {
@@ -113,11 +120,12 @@ impl Col {
             | Col::OptStr(n, _)
             | Col::ListF32(n, _)
             | Col::ListF64(n, _)
-            | Col::LargeListF32(n, _) => n,
+            | Col::LargeListF32(n, _)
+            | Col::LargeListF32Flat(n, _, _) => n,
         }
     }
 
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match self {
             Col::I64(_, v) => v.len(),
             Col::I32(_, v) => v.len(),
@@ -133,7 +141,12 @@ impl Col {
             Col::ListF32(_, v) => v.len(),
             Col::ListF64(_, v) => v.len(),
             Col::LargeListF32(_, v) => v.len(),
+            Col::LargeListF32Flat(_, offsets, _) => offsets.len().saturating_sub(1),
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     fn field(&self) -> Field {
@@ -153,7 +166,9 @@ impl Col {
             Col::OptStr(n, _) => Field::new(n, DataType::Utf8, true),
             Col::ListF32(n, _) => Field::new(n, DataType::List(item32()), true),
             Col::ListF64(n, _) => Field::new(n, DataType::List(item64()), true),
-            Col::LargeListF32(n, _) => Field::new(n, DataType::LargeList(item32()), true),
+            Col::LargeListF32(n, _) | Col::LargeListF32Flat(n, _, _) => {
+                Field::new(n, DataType::LargeList(item32()), true)
+            }
         }
     }
 
@@ -203,15 +218,28 @@ impl Col {
             Col::LargeListF32(_, v) => {
                 // Same as ListF32, and this is the variant that carries the very large
                 // chromatogram columns (tens of millions of rows), so the reserve and the
-                // progressive free matter most here.
+                // progressive free matter most here. Build the flat Arrow buffers directly
+                // to skip `LargeListBuilder` / `NullBufferBuilder` overhead.
+                use arrow::buffer::{OffsetBuffer, ScalarBuffer};
                 let total: usize = v.iter().map(|r| r.len()).sum();
-                let mut b =
-                    LargeListBuilder::with_capacity(Float32Builder::with_capacity(total), v.len());
+                let mut offsets = Vec::with_capacity(v.len() + 1);
+                offsets.push(0i64);
+                let mut values = Vec::with_capacity(total);
                 for row in v {
-                    b.values().append_slice(&row);
-                    b.append(true);
+                    values.extend_from_slice(&row);
+                    offsets.push(values.len() as i64);
                 }
-                Arc::new(b.finish())
+                let field = Arc::new(Field::new("item", DataType::Float32, true));
+                let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+                let values: ArrayRef = Arc::new(Float32Array::from(values));
+                Arc::new(LargeListArray::new(field, offsets, values, None))
+            }
+            Col::LargeListF32Flat(_, offsets, values) => {
+                use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+                let field = Arc::new(Field::new("item", DataType::Float32, true));
+                let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+                let values: ArrayRef = Arc::new(Float32Array::from(values));
+                Arc::new(LargeListArray::new(field, offsets, values, None))
             }
         }
     }
@@ -236,6 +264,29 @@ fn validate_cols(path: &str, cols: &[Col]) -> Result<usize> {
                 "write_table: duplicate column '{}' for {path}",
                 c.name()
             ));
+        }
+    }
+    for c in cols {
+        if let Col::LargeListF32Flat(name, offsets, values) = c {
+            if offsets.first() != Some(&0) {
+                return Err(anyhow!(
+                    "write_table: column '{name}' for {path} has invalid flat list offsets \
+                     (must be non-empty and start at 0)"
+                ));
+            }
+            if !offsets.windows(2).all(|w| w[0] <= w[1]) {
+                return Err(anyhow!(
+                    "write_table: column '{name}' for {path} has non-monotonic flat list offsets"
+                ));
+            }
+            let last = *offsets.last().expect("non-empty checked above");
+            if usize::try_from(last).ok() != Some(values.len()) {
+                return Err(anyhow!(
+                    "write_table: column '{name}' for {path} has flat list offset tail {last} \
+                     but {} values",
+                    values.len()
+                ));
+            }
         }
     }
     let nrows = cols[0].len();
@@ -388,6 +439,15 @@ const PLAN_PLAIN_ABOVE_DISTINCT: f64 = 0.8;
 /// dictionary: the distinct fraction of a handful of values says little about a row group.
 const PLAN_MIN_VALUES: usize = 4_096;
 
+/// Maximum values sampled per list leaf by [`EncodingPlan::with_threshold`] (ZTS-02).
+///
+/// A dense list leaf (MS1 peak lists, wide chromatograms) can hold tens of millions of
+/// values inside `plan_sample_rows` rows. Capping the distinctness sample to 65,536 evenly
+/// spaced values across the full sample keeps planning memory to ~2 MB per leaf while
+/// preserving exact `LeafPlan::values` (and therefore `values_per_row()` and the
+/// dictionary limit) and chunk-independence.
+const PLAN_LIST_MAX_VALUES: usize = 65_536;
+
 /// A capped writer plans its float encodings from the first `cap / PLAN_SAMPLE_FRACTION`
 /// rows it is given, whatever the chunks they arrive in.
 const PLAN_SAMPLE_FRACTION: usize = 4;
@@ -510,22 +570,38 @@ impl EncodingPlan {
             }
         }
         use rayon::prelude::*;
+        let leaves_in = float_leaves(schema);
         // One leaf's count is independent of the others', and `collect` keeps leaf order.
-        let leaves = float_leaves(schema)
-            .into_par_iter()
-            .filter_map(|leaf| {
-                let mut bits: Vec<u64> = Vec::new();
-                for b in &sample {
-                    push_float_bits(b.column(leaf.root), &mut bits)?;
-                }
-                Some(LeafPlan {
-                    path: leaf.path,
-                    rows,
-                    values: bits.len(),
-                    near_unique: near_unique(&bits, threshold),
+        // Route through the bounded codec pool rather than hijacking the global rayon pool.
+        let pool = codec_pool();
+        let leaves = match crate::codec::claim(&pool) {
+            Some(turn) => turn.run(move || {
+                leaves_in
+                    .into_par_iter()
+                    .filter_map(|leaf| {
+                        let (values, bits) = sample_float_bits(&sample, leaf.root)?;
+                        Some(LeafPlan {
+                            path: leaf.path,
+                            rows,
+                            values,
+                            near_unique: near_unique(&bits, threshold),
+                        })
+                    })
+                    .collect()
+            }),
+            None => leaves_in
+                .into_iter()
+                .filter_map(|leaf| {
+                    let (values, bits) = sample_float_bits(&sample, leaf.root)?;
+                    Some(LeafPlan {
+                        path: leaf.path,
+                        rows,
+                        values,
+                        near_unique: near_unique(&bits, threshold),
+                    })
                 })
-            })
-            .collect();
+                .collect(),
+        };
         EncodingPlan { leaves }
     }
 
@@ -534,37 +610,136 @@ impl EncodingPlan {
     }
 }
 
-/// Append the bit patterns of the non-null float values under `col` (a Float32 or Float64
-/// array, or a List or LargeList of one) to `out`. `None` for any other shape, whose leaf
-/// then keeps the unplanned rule.
-fn push_float_bits(col: &ArrayRef, out: &mut Vec<u64>) -> Option<()> {
-    fn flat(values: &ArrayRef, out: &mut Vec<u64>) -> Option<()> {
-        match values.data_type() {
-            DataType::Float64 => {
-                let a = values.as_any().downcast_ref::<Float64Array>()?;
-                out.extend(a.iter().flatten().map(f64::to_bits));
-            }
-            DataType::Float32 => {
-                let a = values.as_any().downcast_ref::<Float32Array>()?;
-                out.extend(a.iter().flatten().map(|v| u64::from(v.to_bits())));
-            }
-            _ => return None,
+/// Append the bit patterns of all non-null values of a flat Float32 or Float64 array to
+/// `out`. `None` for any other type.
+fn push_flat_bits(values: &ArrayRef, out: &mut Vec<u64>) -> Option<()> {
+    match values.data_type() {
+        DataType::Float64 => {
+            let a = values.as_any().downcast_ref::<Float64Array>()?;
+            out.extend(a.iter().flatten().map(f64::to_bits));
         }
-        Some(())
+        DataType::Float32 => {
+            let a = values.as_any().downcast_ref::<Float32Array>()?;
+            out.extend(a.iter().flatten().map(|v| u64::from(v.to_bits())));
+        }
+        _ => return None,
     }
+    Some(())
+}
+
+/// The child values slice spanned by a `List` or `LargeList` column.
+fn list_child_slice(col: &ArrayRef) -> Option<ArrayRef> {
     match col.data_type() {
-        DataType::Float64 | DataType::Float32 => flat(col, out),
         DataType::List(_) => {
             let l = col.as_any().downcast_ref::<ListArray>()?;
             let offsets = l.value_offsets();
-            let (lo, hi) = (*offsets.first()? as usize, *offsets.last()? as usize);
-            flat(&l.values().slice(lo, hi - lo), out)
+            let lo = usize::try_from(*offsets.first()?).ok()?;
+            let hi = usize::try_from(*offsets.last()?).ok()?;
+            Some(l.values().slice(lo, hi.checked_sub(lo)?))
         }
         DataType::LargeList(_) => {
             let l = col.as_any().downcast_ref::<LargeListArray>()?;
             let offsets = l.value_offsets();
-            let (lo, hi) = (*offsets.first()? as usize, *offsets.last()? as usize);
-            flat(&l.values().slice(lo, hi - lo), out)
+            let lo = usize::try_from(*offsets.first()?).ok()?;
+            let hi = usize::try_from(*offsets.last()?).ok()?;
+            Some(l.values().slice(lo, hi.checked_sub(lo)?))
+        }
+        _ => None,
+    }
+}
+
+/// Collect `(total_non_null_values, sampled_bit_patterns)` for float root column `root`
+/// across `sample`. Scalar columns sample every non-null value; list columns (`List` /
+/// `LargeList`) count every non-null value for `LeafPlan::values_per_row` while capping the
+/// distinctness sample to at most [`PLAN_LIST_MAX_VALUES`] evenly spaced slots across the
+/// full sample (chunk-invariant). `None` for any other shape, whose leaf keeps the
+/// unplanned rule.
+fn sample_float_bits(sample: &[RecordBatch], root: usize) -> Option<(usize, Vec<u64>)> {
+    let Some(first) = sample.first() else {
+        return Some((0, Vec::new()));
+    };
+    match first.column(root).data_type() {
+        DataType::Float64 | DataType::Float32 => {
+            let mut bits = Vec::new();
+            for b in sample {
+                push_flat_bits(b.column(root), &mut bits)?;
+            }
+            Some((bits.len(), bits))
+        }
+        DataType::List(_) | DataType::LargeList(_) => {
+            let mut slices: Vec<ArrayRef> = Vec::with_capacity(sample.len());
+            let mut total_slots = 0usize;
+            let mut total_non_null = 0usize;
+            for b in sample {
+                let child = list_child_slice(b.column(root))?;
+                if !matches!(child.data_type(), DataType::Float32 | DataType::Float64) {
+                    return None;
+                }
+                total_slots += child.len();
+                total_non_null += child.len() - child.null_count();
+                slices.push(child);
+            }
+            if total_slots <= PLAN_LIST_MAX_VALUES {
+                let mut bits = Vec::with_capacity(total_non_null);
+                for child in &slices {
+                    push_flat_bits(child, &mut bits)?;
+                }
+                return Some((total_non_null, bits));
+            }
+            // Evenly spaced rational stride `g = (m * total_slots) / PLAN_LIST_MAX_VALUES`
+            // over the concatenated list-child stream: strictly ascending, visits every
+            // region of the sample regardless of batch boundaries, and avoids period-aliasing
+            // with integer strides.
+            let mut bits = Vec::with_capacity(PLAN_LIST_MAX_VALUES);
+            let mut base = 0usize;
+            let mut m = 0usize;
+            for child in &slices {
+                if m >= PLAN_LIST_MAX_VALUES {
+                    break;
+                }
+                let end = base + child.len();
+                match child.data_type() {
+                    DataType::Float64 => {
+                        let a = child.as_any().downcast_ref::<Float64Array>()?;
+                        let vals: &[f64] = a.values();
+                        let has_nulls = a.null_count() > 0;
+                        while m < PLAN_LIST_MAX_VALUES {
+                            let g = ((m as u128 * total_slots as u128)
+                                / PLAN_LIST_MAX_VALUES as u128)
+                                as usize;
+                            if g >= end {
+                                break;
+                            }
+                            let local = g - base;
+                            if !has_nulls || a.is_valid(local) {
+                                bits.push(vals[local].to_bits());
+                            }
+                            m += 1;
+                        }
+                    }
+                    DataType::Float32 => {
+                        let a = child.as_any().downcast_ref::<Float32Array>()?;
+                        let vals: &[f32] = a.values();
+                        let has_nulls = a.null_count() > 0;
+                        while m < PLAN_LIST_MAX_VALUES {
+                            let g = ((m as u128 * total_slots as u128)
+                                / PLAN_LIST_MAX_VALUES as u128)
+                                as usize;
+                            if g >= end {
+                                break;
+                            }
+                            let local = g - base;
+                            if !has_nulls || a.is_valid(local) {
+                                bits.push(u64::from(vals[local].to_bits()));
+                            }
+                            m += 1;
+                        }
+                    }
+                    _ => return None,
+                }
+                base = end;
+            }
+            Some((total_non_null, bits))
         }
         _ => None,
     }
@@ -745,12 +920,11 @@ fn data_page_rows(row_group_rows: usize) -> usize {
     row_group_rows.clamp(1, MAX_DATA_PAGE_ROWS)
 }
 
-/// The buffer in front of the hasher of a hashed artifact. parquet hands its sink page
-/// headers of a few dozen bytes between page bodies, and blake3 is several times faster on
-/// large contiguous inputs than on many small ones, so the hashed sink collects 1 MB before
-/// it hashes and writes. An unhashed sink has no buffer of its own (capacity 0 passes every
-/// write straight through), so it issues exactly the writes it always did.
-const HASH_BUFFER_BYTES: usize = 1 << 20;
+/// Write buffer in front of the output file (and optional hasher) (IO-04). parquet hands
+/// its sink page headers and Thrift framing in small writes of a few dozen bytes between
+/// page bodies; always buffering 1 MiB coalesces those OS write syscalls for both hashed
+/// and unhashed artifacts and feeds blake3 large contiguous chunks when hashing is on.
+const SINK_BUFFER_BYTES: usize = 1 << 20;
 
 /// The file an artifact is written to, optionally hashed on the way (docs/03_io_layer.md,
 /// "Hash on write").
@@ -766,9 +940,8 @@ impl Sink {
     fn create(path: &std::path::Path, hash: bool) -> Result<Sink> {
         let file =
             std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-        let cap = if hash { HASH_BUFFER_BYTES } else { 0 };
         Ok(Sink(std::io::BufWriter::with_capacity(
-            cap,
+            SINK_BUFFER_BYTES,
             crate::hash::HashingWrite::new(file, hash),
         )))
     }
@@ -1240,18 +1413,52 @@ pub const WRITE_TABLE_CHUNK_ROWS: usize = 1 << 16;
 /// into Arrow in full while the source is still resident.
 macro_rules! col_chunks {
     ($($v:ident => $t:ty),+ $(,)?) => {
-        enum ColChunks { $($v(String, std::vec::IntoIter<$t>)),+ }
+        enum ColChunks {
+            $($v(String, std::vec::IntoIter<$t>),)+
+            LargeListF32Flat {
+                name: String,
+                offsets: Vec<i64>,
+                values: Vec<f32>,
+                row: usize,
+            },
+        }
 
         impl ColChunks {
             fn of(c: Col) -> ColChunks {
-                match c { $(Col::$v(n, v) => ColChunks::$v(n, v.into_iter())),+ }
+                match c {
+                    $(Col::$v(n, v) => ColChunks::$v(n, v.into_iter()),)+
+                    Col::LargeListF32Flat(name, offsets, values) => ColChunks::LargeListF32Flat {
+                        name,
+                        offsets,
+                        values,
+                        row: 0,
+                    },
+                }
             }
 
             /// The next `k` rows as a `Col` of the same variant and name. Fewer than `k`
             /// only when the column is exhausted, which `write_table` never asks for.
             fn take(&mut self, k: usize) -> Col {
                 match self {
-                    $(ColChunks::$v(n, it) => Col::$v(n.clone(), it.by_ref().take(k).collect())),+
+                    $(ColChunks::$v(n, it) => Col::$v(n.clone(), it.by_ref().take(k).collect()),)+
+                    ColChunks::LargeListF32Flat {
+                        name,
+                        offsets,
+                        values,
+                        row,
+                    } => {
+                        let nrows = offsets.len().saturating_sub(1);
+                        let start = (*row).min(nrows);
+                        let end = start.saturating_add(k).min(nrows);
+                        let base = offsets[start];
+                        let v_start = base as usize;
+                        let v_end = offsets[end] as usize;
+                        let sub_offsets: Vec<i64> =
+                            offsets[start..=end].iter().map(|&o| o - base).collect();
+                        let sub_values = values[v_start..v_end].to_vec();
+                        *row = end;
+                        Col::LargeListF32Flat(name.clone(), sub_offsets, sub_values)
+                    }
                 }
             }
         }
@@ -2037,6 +2244,18 @@ fn push_str(out: &mut Vec<String>, col: &ArrayRef, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Minimum trailing slack before shrinking a flat decoded buffer, so a near-exact
+/// Parquet footer hint never triggers a needless multi-GB realloc-copy.
+const FLAT_SHRINK_MIN_SLACK_BYTES: usize = 1 << 20; // 1 MiB
+/// Shrink when trailing slack exceeds 1 / 16 (6.25%) of allocated capacity.
+const FLAT_SHRINK_RATIO_DIV: usize = 16;
+
+#[inline]
+fn should_shrink_flat(len_bytes: usize, cap_bytes: usize) -> bool {
+    let slack = cap_bytes.saturating_sub(len_bytes);
+    slack > FLAT_SHRINK_MIN_SLACK_BYTES && slack.saturating_mul(FLAT_SHRINK_RATIO_DIV) > cap_bytes
+}
+
 /// Flat layout: one `String` of concatenated values plus `offsets` (row `r` is
 /// `data[offsets[r]..offsets[r + 1]]`). One allocation instead of one per row. Same null
 /// policy as `push_str`: a NULL in a required column is an error.
@@ -2050,7 +2269,47 @@ fn push_str_flat(
     if offsets.is_empty() {
         offsets.push(0);
     }
-    for k in 0..a.len() {
+    let len = a.len();
+    if len == 0 {
+        return Ok(());
+    }
+    if a.null_count() == 0 {
+        let offs = a.value_offsets();
+        let start = usize::try_from(offs[0]);
+        let end = usize::try_from(offs[len]);
+        if let (Ok(s), Ok(e)) = (start, end) {
+            if s <= e {
+                if let Some(raw) = a.value_data().get(s..e) {
+                    // Check monotonicity before mutating buffers; fall through on malformed Arrow.
+                    if let Ok(chunk) = std::str::from_utf8(raw) {
+                        let base = data.len();
+                        let old_off_len = offsets.len();
+                        offsets.reserve(len);
+                        let mut prev = s;
+                        let mut monotonic = true;
+                        for &raw_o in &offs[1..=len] {
+                            match usize::try_from(raw_o) {
+                                Ok(cur) if cur >= prev && cur <= e => {
+                                    offsets.push(base + (cur - s));
+                                    prev = cur;
+                                }
+                                _ => {
+                                    monotonic = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if monotonic {
+                            data.push_str(chunk);
+                            return Ok(());
+                        }
+                        offsets.truncate(old_off_len);
+                    }
+                }
+            }
+        }
+    }
+    for k in 0..len {
         if a.is_null(k) {
             // `offsets` holds one entry per row pushed plus the leading 0, so this is the
             // same absolute row `push_str` would name.
@@ -2132,11 +2391,57 @@ fn push_list_f32_flat(
     if offsets.is_empty() {
         offsets.push(0);
     }
-    offsets.reserve(col.len());
-    for_each_list_f32(col, name, |row| {
+    let list = ListF32::of(col, name)?;
+    let len = list.len();
+    if len == 0 {
+        return Ok(());
+    }
+    offsets.reserve(len);
+    let all_valid = list.nulls.is_none_or(|n| n.null_count() == 0);
+    if all_valid {
+        let base = values.len();
+        let old_off_len = offsets.len();
+        let vlen = list.values.len();
+        let first_lo = match &list.offsets {
+            ListOffsets::Small(o) => usize::try_from(o[0]).ok(),
+            ListOffsets::Large(o) => usize::try_from(o[0]).ok(),
+        };
+        if let Some(first_lo) = first_lo.filter(|&x| x <= vlen) {
+            let mut prev = first_lo;
+            let mut contiguous = true;
+            for k in 0..len {
+                let pair = match &list.offsets {
+                    ListOffsets::Small(o) => {
+                        (usize::try_from(o[k]).ok(), usize::try_from(o[k + 1]).ok())
+                    }
+                    ListOffsets::Large(o) => {
+                        (usize::try_from(o[k]).ok(), usize::try_from(o[k + 1]).ok())
+                    }
+                };
+                match pair {
+                    (Some(lo), Some(hi)) if lo == prev && hi >= lo && hi <= vlen => {
+                        offsets.push(base + (hi - first_lo));
+                        prev = hi;
+                    }
+                    _ => {
+                        contiguous = false;
+                        break;
+                    }
+                }
+            }
+            if contiguous {
+                values.extend_from_slice(&list.values[first_lo..prev]);
+                return Ok(());
+            }
+            offsets.truncate(old_off_len);
+        }
+    }
+    for k in 0..len {
+        let row = list.row_slice(k, name)?;
         values.extend_from_slice(row);
         offsets.push(values.len());
-    })
+    }
+    Ok(())
 }
 
 /// The 32- or 64-bit offset buffer of a list column, already sliced to the array's own
@@ -2461,12 +2766,20 @@ impl Iterator for BatchReader {
         }
         use rayon::prelude::*;
         // Every group reader has the same row groups, selection and batch size, so each
-        // yields the same rows per batch; only the columns differ. From inside a rayon pool,
-        // or while the codec pool is saturated, the groups are decoded in turn on this
+        // yields the same rows per batch; only the columns differ. From inside the codec
+        // pool, or while the codec pool is saturated, the groups are decoded in turn on this
         // thread (`crate::codec::claim`).
         type Part = Option<std::result::Result<RecordBatch, arrow::error::ArrowError>>;
         let parts: Vec<Part> = match crate::codec::claim(pool) {
-            Some(turn) => turn.install(|| readers.par_iter_mut().map(|r| r.next()).collect()),
+            Some(turn) => {
+                let mut moved = std::mem::take(readers);
+                let (returned, parts) = turn.run(move || {
+                    let parts = moved.par_iter_mut().map(|r| r.next()).collect();
+                    (moved, parts)
+                });
+                *readers = returned;
+                parts
+            }
             None => readers.iter_mut().map(|r| r.next()).collect(),
         };
         if parts.iter().all(|p| p.is_none()) {
@@ -2514,10 +2827,10 @@ impl Iterator for BatchReader {
 pub const MIN_DECODE_GROUP_BYTES: u64 = 4 << 20;
 
 /// Column groups of an automatic scan ([`ScanOptions::decode_threads`] `None`) over
-/// `bytes()` of compressed data: one reader from inside a rayon pool (see `crate::codec`),
+/// `bytes()` of compressed data: one reader from inside the codec pool (see `crate::codec`),
 /// else [`crate::codec::codec_threads`] groups of at least [`MIN_DECODE_GROUP_BYTES`] each.
 fn automatic_decode_groups(bytes: impl FnOnce() -> u64) -> usize {
-    if rayon::current_thread_index().is_some() {
+    if crate::codec::in_codec_pool() {
         return 1;
     }
     crate::codec::codec_threads().min((bytes() / MIN_DECODE_GROUP_BYTES).max(1) as usize)
@@ -2532,7 +2845,7 @@ pub struct ScanOptions {
     /// column-wise. The batches are the single reader's batches exactly, so this is on by
     /// default: `None` picks [`crate::codec::codec_threads`] groups, fewer when the
     /// projection has fewer root columns or less than [`MIN_DECODE_GROUP_BYTES`] of data
-    /// per group, and the single reader from inside a rayon pool. `Some(1)` is the single
+    /// per group, and the single reader from inside the codec pool. `Some(1)` is the single
     /// reader always; `Some(k)` asks for k groups whatever the size.
     /// `MUMDIA_PARQUET_DECODE_THREADS=k` replaces `None` with `Some(k)` process-wide.
     pub decode_threads: Option<usize>,
@@ -2783,6 +3096,26 @@ impl RowGroupStats {
     pub fn sorted_by_column(stats: &[RowGroupStats]) -> bool {
         stats.iter().all(|s| s.min.is_some() && s.max.is_some())
             && stats.windows(2).all(|w| w[0].max <= w[1].min)
+    }
+}
+
+/// Per-row-group footer statistics for a list-of-float root column, read with zero extra
+/// disk I/O from the handle's cached Parquet metadata.
+#[derive(Clone, Copy, Debug)]
+pub struct ListRowGroupStats {
+    pub rows: usize,
+    pub num_values: u64,
+    pub null_count: Option<u64>,
+    pub min_f32: Option<f32>,
+    pub max_f32: Option<f32>,
+}
+
+impl ListRowGroupStats {
+    /// Footer estimate of non-null leaf values in this row group.
+    #[inline]
+    pub fn non_null_est(&self) -> u64 {
+        let nulls = self.null_count.unwrap_or(0).min(self.num_values);
+        self.num_values.saturating_sub(nulls)
     }
 }
 
@@ -3090,6 +3423,47 @@ impl TableFile {
         Ok(out)
     }
 
+    /// Value count, null count, and float min/max statistics of a list-of-float root column
+    /// per row group, in file order, from the footer this handle already holds (zero extra
+    /// disk I/O).
+    ///
+    /// On a span handle these are the statistics of the WHOLE file.
+    pub fn row_group_list_stats(&self, root_name: &str) -> Result<Vec<ListRowGroupStats>> {
+        let meta: &ParquetMetaData = self.meta.metadata();
+        let descr = meta.file_metadata().schema_descr();
+        let roots = descr.root_schema().get_fields();
+        let root_idx = roots
+            .iter()
+            .position(|f| f.name() == root_name)
+            .ok_or_else(|| missing_column(root_name, &self.path, &self.column_names()))?;
+        let leaf_idx = (0..descr.num_columns())
+            .find(|&c| descr.get_column_root_idx(c) == root_idx)
+            .ok_or_else(|| missing_column(root_name, &self.path, &self.column_names()))?;
+        let mut out = Vec::with_capacity(meta.num_row_groups());
+        for i in 0..meta.num_row_groups() {
+            let rg = meta.row_group(i);
+            let col = rg.column(leaf_idx);
+            let num_values = col.num_values().max(0) as u64;
+            let (null_count, min_f32, max_f32) = match col.statistics() {
+                Some(Statistics::Float(s)) => (
+                    s.null_count_opt(),
+                    s.min_opt().copied(),
+                    s.max_opt().copied(),
+                ),
+                Some(s) => (s.null_count_opt(), None, None),
+                None => (None, None, None),
+            };
+            out.push(ListRowGroupStats {
+                rows: rg.num_rows().max(0) as usize,
+                num_values,
+                null_count,
+                min_f32,
+                max_f32,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -3121,6 +3495,54 @@ impl TableFile {
             .columns()
             .iter()
             .all(|c| c.max_def_level() == 0)
+    }
+
+    /// Whether column `name` exists in this file and cannot contain a NULL in any row
+    /// covered by this handle: either every Parquet leaf descriptor of `name` is `REQUIRED`
+    /// (`max_def_level() == 0`), this handle covers zero rows, or every covered row group
+    /// records `null_count == 0` in its footer statistics. Returns `Ok(false)` when the
+    /// column is absent or any covered row group lacks a zero null count.
+    pub fn column_proven_non_null(&self, name: &str) -> Result<bool> {
+        let meta = self.meta.metadata();
+        let descr = meta.file_metadata().schema_descr();
+        let Some(root_idx) = descr
+            .root_schema()
+            .get_fields()
+            .iter()
+            .position(|f| f.name() == name)
+        else {
+            return Ok(false);
+        };
+        let mut found_leaf = false;
+        for c in 0..descr.num_columns() {
+            if descr.get_column_root_idx(c) != root_idx {
+                continue;
+            }
+            found_leaf = true;
+            if self.nrows == 0 || descr.column(c).max_def_level() == 0 {
+                continue;
+            }
+            let leaf_non_null = match &self.selection {
+                Some(span) => span.row_groups.iter().all(|&g| {
+                    meta.row_group(g)
+                        .column(c)
+                        .statistics()
+                        .and_then(|s| s.null_count_opt())
+                        == Some(0)
+                }),
+                None => (0..meta.num_row_groups()).all(|g| {
+                    meta.row_group(g)
+                        .column(c)
+                        .statistics()
+                        .and_then(|s| s.null_count_opt())
+                        == Some(0)
+                }),
+            };
+            if !leaf_non_null {
+                return Ok(false);
+            }
+        }
+        Ok(found_leaf)
     }
 
     pub fn has_column(&self, name: &str) -> bool {
@@ -3168,11 +3590,22 @@ impl TableFile {
         batch_size: usize,
         dict: &[&str],
     ) -> Result<BatchReader> {
+        self.scan_dict(columns, batch_size, dict, &ScanOptions::default())
+    }
+
+    /// [`TableFile::batches_dict`] under explicit read options.
+    pub fn scan_dict(
+        &self,
+        columns: Option<&[&str]>,
+        batch_size: usize,
+        dict: &[&str],
+        opts: &ScanOptions,
+    ) -> Result<BatchReader> {
         let mut spec = self.read_spec(columns, batch_size)?;
         if let Some(meta) = self.dict_meta(dict)? {
             spec.meta = meta;
         }
-        self.scan_spec(spec, &ScanOptions::default())
+        self.scan_spec(spec, opts)
     }
 
     /// The footer with the `dict` columns' arrow type switched to a dictionary, or `None`
@@ -3219,10 +3652,21 @@ impl TableFile {
         batch_size: usize,
         runs: &[(usize, bool)],
     ) -> Result<BatchReader> {
+        self.scan_selected(columns, batch_size, runs, &ScanOptions::default())
+    }
+
+    /// [`TableFile::batches_selected`] under explicit read options.
+    pub fn scan_selected(
+        &self,
+        columns: Option<&[&str]>,
+        batch_size: usize,
+        runs: &[(usize, bool)],
+        opts: &ScanOptions,
+    ) -> Result<BatchReader> {
         let covered: usize = runs.iter().map(|r| r.0).sum();
         if covered != self.nrows {
             anyhow::bail!(
-                "TableFile::batches_selected: the selection covers {covered} rows of {}, which \
+                "TableFile::scan_selected: the selection covers {covered} rows of {}, which \
                  has {}",
                 self.path,
                 self.nrows
@@ -3241,7 +3685,7 @@ impl TableFile {
         let mut spec = self.read_spec(columns, batch_size)?;
         spec.meta = meta;
         spec.runs = Some(runs.to_vec());
-        self.scan_spec(spec, &ScanOptions::default())
+        self.scan_spec(spec, opts)
     }
 
     /// The footer of this handle's file with its offset index loaded.
@@ -3536,6 +3980,147 @@ impl TableFile {
         self.decode(name, LIST_BATCH_ROWS, push_list_f32)
     }
 
+    /// Estimated total decoded UTF-8 byte length of column `name` across the rows covered
+    /// by this handle, from the cached Parquet footer metadata (zero extra disk I/O).
+    ///
+    /// Sums `uncompressed_size` across covered row groups, subtracting `4 * rg_rows` when
+    /// `dictionary_page_offset().is_none()` to strip plain `BYTE_ARRAY` length prefixes, and
+    /// scales by `self.nrows / covered_rows` on spans (saturating safely). Returns `Ok(0)`
+    /// for empty handles or non-UTF-8 columns so callers such as [`TableFile::str_flat`] can
+    /// pass the result straight to `String::with_capacity`.
+    pub fn utf8_uncompressed_bytes_hint(&self, name: &str) -> Result<usize> {
+        let col_idx = self.idx(name)?;
+        let dt = self.schema.field(col_idx).data_type();
+        let is_utf8 = match dt {
+            DataType::Utf8 | DataType::LargeUtf8 => true,
+            DataType::Dictionary(_, v) => {
+                matches!(v.as_ref(), DataType::Utf8 | DataType::LargeUtf8)
+            }
+            _ => false,
+        };
+        if self.nrows == 0 || !is_utf8 {
+            return Ok(0);
+        }
+        let meta = self.meta.metadata();
+        let descr = meta.file_metadata().schema_descr();
+        let root_idx = descr
+            .root_schema()
+            .get_fields()
+            .iter()
+            .position(|f| f.name() == name)
+            .ok_or_else(|| missing_column(name, &self.path, &self.column_names()))?;
+        let leaf_idx = (0..descr.num_columns())
+            .find(|&c| descr.get_column_root_idx(c) == root_idx)
+            .ok_or_else(|| missing_column(name, &self.path, &self.column_names()))?;
+        let mut total_bytes = 0u64;
+        let mut covered_rows = 0u64;
+        let mut add_rg = |g: usize| {
+            let rg = meta.row_group(g);
+            let rg_rows = rg.num_rows().max(0) as u64;
+            let col = rg.column(leaf_idx);
+            let raw = col.uncompressed_size().max(0) as u64;
+            let adj = if col.dictionary_page_offset().is_none() {
+                raw.saturating_sub(rg_rows.saturating_mul(4))
+            } else {
+                raw
+            };
+            total_bytes = total_bytes.saturating_add(adj);
+            covered_rows = covered_rows.saturating_add(rg_rows);
+        };
+        match &self.selection {
+            Some(span) => {
+                for &g in &span.row_groups {
+                    add_rg(g);
+                }
+            }
+            None => {
+                for g in 0..meta.num_row_groups() {
+                    add_rg(g);
+                }
+            }
+        }
+        if covered_rows == 0 {
+            return Ok(0);
+        }
+        let nrows = self.nrows as u128;
+        let covered = u128::from(covered_rows);
+        let scaled = if nrows < covered {
+            u128::from(total_bytes).saturating_mul(nrows) / covered
+        } else {
+            u128::from(total_bytes)
+        };
+        Ok(usize::try_from(scaled).unwrap_or(usize::MAX))
+    }
+
+    /// Estimated total decoded `f32` element count of a `List<Float32>` or
+    /// `LargeList<Float32>` root column across the rows covered by this handle, from the
+    /// cached Parquet footer metadata (zero extra disk I/O).
+    ///
+    /// Sums `num_values - null_count` (or `num_values` when null statistics are absent)
+    /// over covered row groups, scaling by `self.nrows / covered_rows` on spans. Returns
+    /// `Ok(0)` for empty handles or non-f32-list columns; errors on missing columns.
+    pub fn list_f32_values_hint(&self, name: &str) -> Result<usize> {
+        let col_idx = self.idx(name)?;
+        let dt = self.schema.field(col_idx).data_type();
+        let is_list_f32 = match dt {
+            DataType::List(item) | DataType::LargeList(item) => {
+                matches!(item.data_type(), DataType::Float32)
+            }
+            _ => false,
+        };
+        if self.nrows == 0 || !is_list_f32 {
+            return Ok(0);
+        }
+        let meta = self.meta.metadata();
+        let descr = meta.file_metadata().schema_descr();
+        let root_idx = descr
+            .root_schema()
+            .get_fields()
+            .iter()
+            .position(|f| f.name() == name)
+            .ok_or_else(|| missing_column(name, &self.path, &self.column_names()))?;
+        let leaf_idx = (0..descr.num_columns())
+            .find(|&c| descr.get_column_root_idx(c) == root_idx)
+            .ok_or_else(|| missing_column(name, &self.path, &self.column_names()))?;
+        let mut total_vals = 0u64;
+        let mut covered_rows = 0u64;
+        let mut add_rg = |g: usize| {
+            let rg = meta.row_group(g);
+            let rg_rows = rg.num_rows().max(0) as u64;
+            let col = rg.column(leaf_idx);
+            let num_values = col.num_values().max(0) as u64;
+            let non_null = match col.statistics().and_then(|s| s.null_count_opt()) {
+                Some(nulls) => num_values.saturating_sub(nulls.min(num_values)),
+                None => num_values,
+            };
+            total_vals = total_vals.saturating_add(non_null);
+            covered_rows = covered_rows.saturating_add(rg_rows);
+        };
+        match &self.selection {
+            Some(span) => {
+                for &g in &span.row_groups {
+                    add_rg(g);
+                }
+            }
+            None => {
+                for g in 0..meta.num_row_groups() {
+                    add_rg(g);
+                }
+            }
+        }
+        if covered_rows == 0 {
+            return Ok(0);
+        }
+        let nrows = self.nrows as u128;
+        let covered = u128::from(covered_rows);
+        let scaled = if nrows < covered {
+            u128::from(total_vals).saturating_mul(nrows) / covered
+        } else {
+            u128::from(total_vals)
+        };
+        Ok(usize::try_from(scaled).unwrap_or(usize::MAX))
+    }
+
     /// Read a string column into one buffer plus `nrows + 1` byte offsets (row `r` is
     /// `data[offsets[r]..offsets[r + 1]]`, always a char boundary because whole values are
     /// concatenated): one allocation for the column instead of one `String` per row.
@@ -3547,12 +4132,15 @@ impl TableFile {
     /// `Vec` and one `String`. Same null policy as `str`.
     pub fn str_flat(&self, name: &str) -> Result<(Vec<usize>, String)> {
         let mut offsets = Vec::with_capacity(self.nrows + 1);
-        let mut data = String::new();
+        let mut data = String::with_capacity(self.utf8_uncompressed_bytes_hint(name)?);
         for b in self.column(name, SCALAR_BATCH_ROWS)? {
             push_str_flat(&mut offsets, &mut data, b?.column(0), name)?;
         }
         if offsets.is_empty() {
             offsets.push(0);
+        }
+        if should_shrink_flat(data.len(), data.capacity()) {
+            data.shrink_to_fit();
         }
         Ok((offsets, data))
     }
@@ -3625,18 +4213,37 @@ impl TableFile {
     /// `data[offsets[j]..offsets[j + 1]]`). Two allocations for the picked rows instead of
     /// one per row, and nothing for the rows not picked. Same null policy as `str_rows`.
     pub fn str_flat_rows(&self, name: &str, rows: &[usize]) -> Result<(Vec<usize>, String)> {
-        let mut data = String::new();
-        let ends = self.gather_rows(name, rows, |col, k, out: &mut Vec<usize>| {
+        if rows.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(anyhow!(
+                "{}: rows to read from column '{name}' must be strictly ascending",
+                self.path
+            ));
+        }
+        let data_hint = if rows.is_empty() || self.nrows == 0 {
+            0
+        } else {
+            let whole = self.utf8_uncompressed_bytes_hint(name)?;
+            let scaled = (whole as u128).saturating_mul(rows.len() as u128) / (self.nrows as u128);
+            usize::try_from(scaled).unwrap_or(usize::MAX)
+        };
+        let mut data = String::with_capacity(data_hint);
+        let mut offsets = Vec::with_capacity(rows.len() + 1);
+        offsets.push(0);
+        self.gather_rows(name, rows, |col, k, _out: &mut Vec<()>| {
             let a: &StringArray = downcast(col, name, "utf8")?;
-            for &k in k {
-                data.push_str(a.value(k));
-                out.push(data.len());
+            if !k.is_empty() {
+                let batch_bytes: usize = k.iter().map(|&idx| a.value(idx).len()).sum();
+                data.reserve(batch_bytes);
+                for &idx in k {
+                    data.push_str(a.value(idx));
+                    offsets.push(data.len());
+                }
             }
             Ok(())
         })?;
-        let mut offsets = Vec::with_capacity(ends.len() + 1);
-        offsets.push(0);
-        offsets.extend(ends);
+        if should_shrink_flat(data.len(), data.capacity()) {
+            data.shrink_to_fit();
+        }
         Ok((offsets, data))
     }
 
@@ -3699,12 +4306,19 @@ impl TableFile {
     /// of millions of short traces affordable to hold.
     pub fn list_f32_flat(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
         let mut offsets = Vec::with_capacity(self.nrows + 1);
-        let mut values = Vec::new();
+        let mut values = Vec::with_capacity(self.list_f32_values_hint(name)?);
         for b in self.column(name, LIST_BATCH_ROWS)? {
             push_list_f32_flat(&mut offsets, &mut values, b?.column(0), name)?;
         }
         if offsets.is_empty() {
             offsets.push(0);
+        }
+        let elem = std::mem::size_of::<f32>();
+        if should_shrink_flat(
+            values.len().saturating_mul(elem),
+            values.capacity().saturating_mul(elem),
+        ) {
+            values.shrink_to_fit();
         }
         Ok((offsets, values))
     }

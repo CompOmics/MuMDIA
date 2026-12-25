@@ -3408,8 +3408,7 @@ fn allow_unbounded_rt_defaults_off_and_leaves_the_default_config_hash_alone() {
 /// `rt_im_train.fallback_windows` and its two widths are omitted from the canonical
 /// configuration at their defaults, so the config hash of every configuration that does not
 /// set them is unchanged; a set value is part of the identity, and bad widths are refused.
-/// The default `auto` is `library` on spectra with 1/K0 and `unbounded` without, so a 3D
-/// run keeps the behaviour (and the canonical configuration) it had before the key.
+/// The default `auto` resolves to `library` on both 3D and 4D runs.
 #[test]
 fn fallback_windows_default_auto_and_leave_the_default_config_hash_alone() {
     let d = Config::default();
@@ -3420,7 +3419,7 @@ fn fallback_windows_default_auto_and_leave_the_default_config_hash_alone() {
     );
     assert_eq!(
         d.rt_im_train.fallback_windows.resolve(false),
-        FallbackWindows::Unbounded
+        FallbackWindows::Library
     );
     for v in [
         FallbackWindows::Unbounded,
@@ -3808,4 +3807,127 @@ fn second_pass_empirical_rt_defaults_and_validation() {
         "{c}"
     );
     assert!(c.contains(r#""second_pass_apex_count_tol":null"#), "{c}");
+}
+
+#[test]
+fn window_groups_parses_auto_and_integers_backwards_compat() {
+    let d = Config::default();
+    assert_eq!(d.groups.window_groups, 1);
+
+    for (json, want) in [
+        (r#"{"groups":{"window_groups":"auto"}}"#, WINDOW_GROUPS_AUTO),
+        (
+            r#"{"groups":{"window_groups":" AUTO "}}"#,
+            WINDOW_GROUPS_AUTO,
+        ),
+        (r#"{"groups":{"window_groups":0}}"#, WINDOW_GROUPS_AUTO),
+        (r#"{"groups":{"window_groups":1}}"#, 1),
+        (r#"{"groups":{"window_groups":4}}"#, 4),
+        (r#"{"groups":{"window_groups":16}}"#, 16),
+    ] {
+        let c = Config::from_json(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+        assert_eq!(c.groups.window_groups, want, "{json}");
+    }
+    for bad in [
+        r#"{"groups":{"window_groups":"many"}}"#,
+        r#"{"groups":{"window_groups":-1}}"#,
+    ] {
+        assert!(Config::from_json(bad).is_err(), "{bad} must be rejected");
+    }
+
+    // auto_window_groups_count threshold and scaling.
+    assert_eq!(Config::auto_window_groups_count(0, Some(16_000_000_000)), 1);
+    assert_eq!(
+        Config::auto_window_groups_count(30_000_000, Some(16_000_000_000)),
+        1
+    );
+    assert_eq!(Config::auto_window_groups_count(30_000_000, None), 1);
+    // 40M with 200 GB available: budget = 130 GB, unbanded = 84 GB -> 1.
+    assert_eq!(
+        Config::auto_window_groups_count(40_000_000, Some(200_000_000_000)),
+        1
+    );
+    // 40M with 64 GB available: budget = 41.6 GB, unbanded = 84 GB -> ceil(80 / 37.6) = 3.
+    assert_eq!(
+        Config::auto_window_groups_count(40_000_000, Some(64_000_000_000)),
+        3
+    );
+    // Without memory reading: (n / 15M).max(2).min(64).
+    assert_eq!(Config::auto_window_groups_count(40_000_000, None), 2);
+    assert_eq!(Config::auto_window_groups_count(60_000_000, None), 4);
+    assert_eq!(Config::auto_window_groups_count(2_000_000_000, None), 64);
+
+    // window_groups_auto_blocked_reason.
+    let base = Config::default();
+    assert_eq!(base.window_groups_auto_blocked_reason(false, false), None);
+    assert!(base
+        .window_groups_auto_blocked_reason(true, false)
+        .is_some());
+    assert!(base
+        .window_groups_auto_blocked_reason(false, true)
+        .is_some());
+
+    let mut c = Config::default();
+    c.rt_im_train.q1_calibrate = ZtSwitch::On;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.retrace.enabled = true;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.prescreen.enabled = true;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.rt_im_train.finetune_deeplc = true;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.rt_im_train.multihead_anchors = MultiheadAnchors::Search;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.search_seed.rt_prior = SeedRtPrior::Soft;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let c = Config::from_json(r#"{"quant":{"fragment_selection":"pattern_fit"}}"#).unwrap();
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let c = Config::from_json(r#"{"quant":{"fragment_selection":"cross_run"}}"#).unwrap();
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let c =
+        Config::from_json(r#"{"quant":{"baseline_subtract":true,"baseline_source":"experiment"}}"#)
+            .unwrap();
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.quant.fixed_scan_halfwidth_scale = 1.5;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+}
+
+#[test]
+fn mbr_explicit_gate_min_score_and_diapasef_profile() {
+    let omitted = Config::from_json("{}").unwrap();
+    assert!(!omitted.mbr.explicit_gate_min_score);
+    assert_eq!(omitted.mbr.second_pass_gate_min_score, Some(0.0));
+    assert_eq!(omitted.mbr.second_pass_gate_support_min, None);
+
+    let explicit = Config::from_json(r#"{"mbr":{"second_pass_gate_min_score":0.0}}"#).unwrap();
+    assert!(explicit.mbr.explicit_gate_min_score);
+    assert_eq!(explicit.mbr.second_pass_gate_min_score, Some(0.0));
+
+    let mut p = Config::default();
+    p.apply_profile("diapasef").unwrap();
+    assert_eq!(p.features.set, FeatureSet::Extended);
+    assert_eq!(p.extract.apex_count_window, 0);
+    assert_eq!(p.extract.apex_rt_prior_s, 120.0);
+    assert_eq!(p.extract.im_gate, ImGate::Auto);
+    assert_eq!(p.features.im_features, ImFeatures::Auto);
+    assert_eq!(p.predict_frag.im_predictor, ImPredictorKind::Auto);
+    assert!(!p.convert.tdf_ms1_denoise);
+
+    let err = p.apply_profile("unknown").unwrap_err().to_string();
+    assert!(err.contains("dia, diapasef"), "{err}");
 }

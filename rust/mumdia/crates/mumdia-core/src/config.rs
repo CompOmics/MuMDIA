@@ -632,8 +632,7 @@ fn is_default_fallback_im_window(v: &f64) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FallbackWindows {
-    /// `library` on a run whose spectra carry per-peak 1/K0 (its seed records `observed_im`),
-    /// `unbounded` otherwise, so a run without 1/K0 is unchanged. The default.
+    /// `library` on both 3D and 4D runs (since CFG-02). The default.
     #[default]
     Auto,
     /// Fewer than two RT anchors: every candidate is searched over the whole gradient; no
@@ -652,11 +651,10 @@ impl FallbackWindows {
         matches!(self, FallbackWindows::Auto)
     }
 
-    /// The value a run uses: `auto` is `library` on spectra with 1/K0, `unbounded` without.
-    pub fn resolve(self, has_im: bool) -> FallbackWindows {
+    /// The value a run uses: `auto` resolves to `library` on both 3D and 4D runs.
+    pub fn resolve(self, _has_im: bool) -> FallbackWindows {
         match self {
-            FallbackWindows::Auto if has_im => FallbackWindows::Library,
-            FallbackWindows::Auto => FallbackWindows::Unbounded,
+            FallbackWindows::Auto => FallbackWindows::Library,
             v => v,
         }
     }
@@ -1974,8 +1972,8 @@ pub struct RtImTrainConfig {
     /// Fallback fixed RT window in seconds when calibration cannot be fit.
     pub fallback_rt_window_s: f64,
     /// What a run gets when its seed leaves it without a calibration
-    /// (docs/08_rt_im_train.md section 4i). `auto` (the default) is `library` on a run whose
-    /// spectra carry per-peak 1/K0 and `unbounded` otherwise. `unbounded`: fewer than two RT
+    /// (docs/08_rt_im_train.md section 4i). `auto` (the default) resolves to `library` on both
+    /// 3D and 4D runs. `unbounded`: fewer than two RT
     /// anchors search every candidate over the whole gradient, and a run with 1/K0 but no
     /// ion-mobility calibration has no 1/K0 window, as before the key existed. `library`:
     /// such a run is searched in bounded windows from the library instead. The RT window is
@@ -4812,6 +4810,10 @@ pub struct MbrConfig {
     /// `(n_obs * emp + c * pred) / (n_obs + c)`. Default `1.0`; omitted from canonical config.
     #[serde(skip_serializing_if = "is_one_f64")]
     pub second_pass_empirical_spectra_prior: f64,
+    /// Whether the parsed JSON configuration explicitly set `mbr.second_pass_gate_min_score`.
+    /// Populated by [`Config::from_json`]; never serialized.
+    #[serde(skip)]
+    pub explicit_gate_min_score: bool,
     /// Under `strategy = second_pass`: fit each run's second-pass `consensus_irt -> run_rt`
     /// mapping directly from first-pass confident target anchors (`run_psm_q <= q_anchor`,
     /// preferring precursors observed in >= 2 runs when at least 200 are available) using an
@@ -4897,6 +4899,7 @@ impl Default for MbrConfig {
             second_pass_reuse_mass_cal: true,
             second_pass_empirical_spectra: EmpiricalSpectra::Off,
             second_pass_empirical_spectra_prior: 1.0,
+            explicit_gate_min_score: false,
             second_pass_empirical_rt: true,
             second_pass_rt_window_min_s: 6.0,
             second_pass_apex_rt_prior_sigma: 2.0,
@@ -4921,10 +4924,9 @@ pub struct RescoreConfig {
     ///
     /// The matrix is a flat f32 `FeatureMatrix`: four bytes per value. Without a ceiling an
     /// experiment-wide rescore over enough runs was simply killed by the
-    /// OS after however long it took to get there. `native_tda` fits its folds one at a
-    /// time and holds one standardised training copy, `(folds - 1) / folds` of the matrix,
-    /// so its peak is `1 + (folds - 1) / folds` times this figure: 1.67x at the default 3
-    /// folds, 1.80x at 5, approaching 2x and never above it. It does not grow with `folds`.
+    /// OS after however long it took to get there. `native_tda` fits its folds in place on
+    /// the `FeatureMatrix` without holding a separate standardised training copy, so its peak
+    /// is `1.0x` this figure regardless of `folds`.
     ///
     /// Setting a ceiling converts that into an error at startup, naming the estimate and
     /// the two ways out. It is not a batching implementation: sub-batching changes which
@@ -5664,6 +5666,30 @@ pub enum GroupRtAdaptation {
     OncePerRun,
 }
 
+/// Stored sentinel for `groups.window_groups = "auto"` (or `0`), keeping the canonical
+/// configuration numeric and existing defaults unchanged.
+pub const WINDOW_GROUPS_AUTO: usize = 0;
+
+/// `groups.window_groups`: a positive group count, `0`, or `"auto"` (case-insensitive).
+fn de_window_groups<'de, D>(d: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WindowGroups {
+        Count(usize),
+        Word(String),
+    }
+    match WindowGroups::deserialize(d)? {
+        WindowGroups::Count(n) => Ok(n),
+        WindowGroups::Word(w) if w.trim().eq_ignore_ascii_case("auto") => Ok(WINDOW_GROUPS_AUTO),
+        WindowGroups::Word(w) => Err(serde::de::Error::custom(format!(
+            "groups.window_groups must be a positive integer, 0, or \"auto\" (got \"{w}\")"
+        ))),
+    }
+}
+
 /// Searching a run one isolation-window group at a time.
 ///
 /// A group of isolation windows can only select precursors whose m/z lies in the group's
@@ -5678,8 +5704,11 @@ pub enum GroupRtAdaptation {
 #[serde(default, deny_unknown_fields)]
 pub struct GroupsConfig {
     /// Number of window groups. `1` (the default) is the ordinary single-library search.
+    /// `0` or `"auto"` lets `run` and `run-experiment` pick a band count from library size
+    /// and available memory when no incompatible feature is active.
     /// Groups are contiguous bands of isolation windows balanced by the number of library
     /// precursors they select, read from the precursor table's row-group statistics.
+    #[serde(deserialize_with = "de_window_groups")]
     pub window_groups: usize,
     /// Anchors for the RT calibration of each group; see [`GroupCalibration`].
     pub calibration: GroupCalibration,
@@ -6391,6 +6420,67 @@ impl Config {
         }
     }
 
+    /// Return the first reason `groups.window_groups = "auto"` must fall back to `1`, or
+    /// `None` if automatic window grouping is allowed for this configuration and input set.
+    pub fn window_groups_auto_blocked_reason(
+        &self,
+        any_im: bool,
+        any_ztscan: bool,
+    ) -> Option<&'static str> {
+        if any_im {
+            return Some("ion-mobility inputs do not use auto window_groups");
+        }
+        if any_ztscan || self.rt_im_train.q1_calibrate.on() {
+            return Some("ZT Scan / q1_calibrate requires window_groups = 1");
+        }
+        if self.retrace.enabled {
+            return Some("retrace.enabled requires window_groups = 1");
+        }
+        if self.prescreen.enabled {
+            return Some("prescreen.enabled requires window_groups = 1");
+        }
+        if self.rt_im_train.finetune_deeplc {
+            return Some("rt_im_train.finetune_deeplc requires window_groups = 1");
+        }
+        if self.rt_im_train.multihead_anchors == MultiheadAnchors::Search {
+            return Some("rt_im_train.multihead_anchors = search requires window_groups = 1");
+        }
+        if !self.search_seed.rt_prior.is_off() && self.search_seed.rt_prior != SeedRtPrior::Auto {
+            return Some("explicit search_seed.rt_prior requires window_groups = 1");
+        }
+        if (self.quant.explicit.fragment_selection
+            && self.quant.fragment_selection.uses_pattern_fit())
+            || self.quant.fragment_selection.uses_cross_run_weights()
+            || self.quant.baseline_source == BaselineSource::Experiment
+            || self.quant.fixed_scan_halfwidth_scale > 0.0
+        {
+            return Some("explicit cross-run quant settings require window_groups = 1");
+        }
+        None
+    }
+
+    /// Choose a band count for `groups.window_groups = "auto"` from the estimated precursor
+    /// count and available process memory budget. Libraries at or below 30M precursors stay
+    /// ungrouped (`1`).
+    pub fn auto_window_groups_count(n_precursors: u64, avail_bytes: Option<u64>) -> usize {
+        if n_precursors <= 30_000_000 {
+            return 1;
+        }
+        match avail_bytes {
+            Some(avail) => {
+                let budget_gb = (0.65 * (avail as f64 / 1e9)).max(8.0);
+                let m = n_precursors as f64 / 1e6;
+                let unbanded = 4.0 + 2.0 * m;
+                if unbanded <= budget_gb {
+                    1
+                } else {
+                    ((2.0 * m / (budget_gb - 4.0).max(2.0)).ceil() as usize).clamp(2, 64)
+                }
+            }
+            None => ((n_precursors / 15_000_000).max(2) as usize).min(64),
+        }
+    }
+
     /// The keys that ask for the ZT Scan analysis explicitly: an automatic key set to `true`
     /// (a number above 0 for `quant.q1_cycle_halfwidth`, a count other than the default for
     /// `retrace.q1_repick_peaks`), and the opt-in key that reads the Q1 sweep as well
@@ -6712,6 +6802,7 @@ impl Config {
         let mut c: Config = serde_json::from_value(v)
             .map_err(|e| crate::error::ConfigError::Parse(e.to_string()))?;
         c.quant.explicit = quant_explicit_keys(s);
+        c.mbr.explicit_gate_min_score = mbr_explicit_keys(s);
         c.resolve_quant_recipe();
         c.validate()?;
         Ok(c)
@@ -7964,7 +8055,6 @@ impl Config {
                 self.convert.parallel_conversions,
             ),
             ("rescore.seeds", self.rescore.seeds),
-            ("groups.window_groups", self.groups.window_groups),
             ("groups.parallel", self.groups.parallel),
         ] {
             if value == 0 {
@@ -8605,9 +8695,17 @@ impl Config {
                 self.extract.apex_count_window = 0; // APEX_COUNT_WINDOW_AUTO
                 self.extract.apex_rt_prior_s = 120.0;
             }
+            "diapasef" => {
+                self.features.set = FeatureSet::Extended;
+                self.extract.apex_count_window = 0; // APEX_COUNT_WINDOW_AUTO
+                self.extract.apex_rt_prior_s = 120.0;
+                self.extract.im_gate = ImGate::Auto;
+                self.features.im_features = ImFeatures::Auto;
+                self.predict_frag.im_predictor = ImPredictorKind::Auto;
+            }
             other => {
                 return Err(crate::error::ConfigError::Invalid(format!(
-                    "unknown --profile '{other}' (known profiles: dia)"
+                    "unknown --profile '{other}' (known profiles: dia, diapasef)"
                 )));
             }
         }
@@ -8712,6 +8810,15 @@ fn quant_explicit_keys(s: &str) -> QuantExplicit {
         quant_confidence: has("quant_confidence"),
         pattern_frag_cal: has("pattern_frag_cal"),
     }
+}
+
+/// Whether the JSON configuration `s` explicitly sets `mbr.second_pass_gate_min_score`
+/// ([`MbrConfig::explicit_gate_min_score`]). Called on text that already parsed as a [`Config`].
+fn mbr_explicit_keys(s: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_str(s).unwrap_or(serde_json::Value::Null);
+    v.get("mbr")
+        .and_then(|m| m.get("second_pass_gate_min_score"))
+        .is_some()
 }
 
 #[cfg(test)]
