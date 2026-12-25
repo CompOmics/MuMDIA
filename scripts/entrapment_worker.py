@@ -20,6 +20,7 @@ Input columns: candidate_id, base_peptide_id, is_entrapment (0/1), is_decoy
 (0/1), and one column per feature. Output columns: candidate_id, score. Run with
 an env that has scikit-learn + pyarrow (py312_mumdia).
 """
+import gc
 import os
 import sys
 
@@ -30,6 +31,12 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.model_selection import GroupKFold
 
 from _lib_io import atomic_output
+
+META_COLS = ("row_id", "candidate_id", "base_peptide_id", "is_entrapment", "is_decoy")
+RG_MEM_CAP_BYTES = 256 << 20
+TILE_ROWS = 4096
+SCORE_CHUNK = 200_000
+OUT_CHUNK_ROWS = 2_000_000
 
 
 def _new_model():
@@ -67,36 +74,149 @@ def _new_model():
     return HistGradientBoostingClassifier(random_state=0, early_stopping=False)
 
 
+def _col_to_numpy(col):
+    """Convert an Arrow Column/ChunkedArray to numpy, turning nulls into NaN (PA 11+25)."""
+    if pa.types.is_floating(col.type):
+        return col.combine_chunks().to_numpy(zero_copy_only=False)
+    if col.null_count > 0:
+        return col.cast(pa.float64()).combine_chunks().to_numpy(zero_copy_only=False)
+    return col.combine_chunks().to_numpy(zero_copy_only=False)
+
+
+def _score_decoys_streaming(inp, feat_cols, is_dec, model, scores, chunk_rows=SCORE_CHUNK):
+    """Score decoy rows row-group by row-group after training matrix `Xt` is dropped."""
+    n_feats = len(feat_cols)
+    chunk_rows = max(1, int(chunk_rows))
+    with pq.ParquetFile(inp) as pf:
+        row_off = 0
+        for rg in range(pf.num_row_groups):
+            rg_rows = int(pf.metadata.row_group(rg).num_rows)
+            if rg_rows == 0:
+                continue
+            rg_dec_local = np.flatnonzero(is_dec[row_off : row_off + rg_rows])
+            if rg_dec_local.size == 0:
+                row_off += rg_rows
+                continue
+            if rg_rows * max(1, n_feats) * 4 <= RG_MEM_CAP_BYTES:
+                rg_tbl = pf.read_row_group(rg, columns=feat_cols)
+                col_arrays = [_col_to_numpy(rg_tbl.column(j)) for j in range(n_feats)]
+                for s0 in range(0, rg_dec_local.size, chunk_rows):
+                    sub = rg_dec_local[s0 : s0 + chunk_rows]
+                    X_dec = np.empty((sub.size, n_feats), dtype=np.float64)
+                    for j in range(n_feats):
+                        X_dec[:, j] = col_arrays[j][sub]
+                    scores[row_off + sub] = model.predict_proba(X_dec)[:, 1]
+                    del X_dec
+                del rg_tbl, col_arrays
+                pa.default_memory_pool().release_unused()
+            else:
+                for s0 in range(0, rg_dec_local.size, chunk_rows):
+                    sub = rg_dec_local[s0 : s0 + chunk_rows]
+                    X_dec = np.empty((sub.size, n_feats), dtype=np.float64)
+                    for j, col_name in enumerate(feat_cols):
+                        col_tbl = pf.read_row_group(rg, columns=[col_name])
+                        arr = _col_to_numpy(col_tbl.column(0))
+                        X_dec[:, j] = arr[sub]
+                        del col_tbl, arr
+                        pa.default_memory_pool().release_unused()
+                    scores[row_off + sub] = model.predict_proba(X_dec)[:, 1]
+                    del X_dec
+            row_off += rg_rows
+
+
 def main():
     inp, outp = sys.argv[1], sys.argv[2]
     folds = int(sys.argv[3]) if len(sys.argv) > 3 else 3
 
-    t = pq.read_table(inp).to_pandas()
-    meta = ["row_id", "candidate_id", "base_peptide_id", "is_entrapment", "is_decoy"]
-    feat_cols = [c for c in t.columns if c not in meta]
+    with pq.ParquetFile(inp) as pf:
+        schema_names = pf.schema_arrow.names
+        n_rows = int(pf.metadata.num_rows)
+        meta_present = [c for c in META_COLS if c in schema_names]
+        feat_cols = [c for c in schema_names if c not in META_COLS]
+        n_feats = len(feat_cols)
 
-    X = t[feat_cols].to_numpy(dtype=np.float64)
-    # The engine refuses a non-finite feature before it writes a handoff, so one here is a
-    # corrupt table; scoring it as 0 would hide that.
-    bad = ~np.isfinite(X)
-    if bad.any():
-        cols = [c for c, b in zip(feat_cols, bad.any(axis=0)) if b]
+        meta_tbl = pf.read(columns=meta_present)
+        cid = _col_to_numpy(meta_tbl.column("candidate_id")).astype(np.uint32, copy=False)
+        # Unique flat row id for collision-free score readback (candidate_id repeats
+        # across competed runs). Fall back to positional index if absent.
+        rid = (
+            _col_to_numpy(meta_tbl.column("row_id")).astype(np.uint32, copy=False)
+            if "row_id" in meta_present
+            else np.arange(n_rows, dtype=np.uint32)
+        )
+        grp = _col_to_numpy(meta_tbl.column("base_peptide_id"))
+        is_ent = _col_to_numpy(meta_tbl.column("is_entrapment")) != 0
+        is_dec = _col_to_numpy(meta_tbl.column("is_decoy")) != 0
+        del meta_tbl
+        pa.default_memory_pool().release_unused()
+
+        # y = 1 for real targets, 0 for entrapment; decoys excluded from training.
+        train = ~is_dec
+        idx = np.flatnonzero(train)
+        n_train = int(idx.size)
+        n_ent = int(is_ent.sum())
+        n_real = int((train & ~is_ent).sum())
+        yt = np.where(is_ent[train], 0, 1).astype(int)
+        gt = grp[train]
+        dec_idx = np.flatnonzero(is_dec)
+        del grp, is_ent
+        if dec_idx.size == 0:
+            del is_dec
+
+        # Stream finiteness validation across ALL rows (including decoys) while
+        # materializing only non-decoy rows into C-contiguous float64 `Xt`.
+        # The engine refuses a non-finite feature before it writes a handoff, so
+        # one here is a corrupt table; scoring it as 0 would hide that.
+        Xt = np.empty((n_train, n_feats), dtype=np.float64)
+        bad_total = 0
+        bad_cols = [False] * n_feats
+        row_off = 0
+        tr_off = 0
+        for rg in range(pf.num_row_groups):
+            rg_rows = int(pf.metadata.row_group(rg).num_rows)
+            if rg_rows == 0:
+                continue
+            rg_tr_idx = np.flatnonzero(train[row_off : row_off + rg_rows])
+            k_tr = int(rg_tr_idx.size)
+            if rg_rows * max(1, n_feats) * 4 <= RG_MEM_CAP_BYTES:
+                rg_tbl = pf.read_row_group(rg, columns=feat_cols)
+                col_arrays = [_col_to_numpy(rg_tbl.column(j)) for j in range(n_feats)]
+                for j, arr in enumerate(col_arrays):
+                    finite = np.isfinite(arr)
+                    if not bool(finite.all()):
+                        bad_total += int(rg_rows - int(finite.sum()))
+                        bad_cols[j] = True
+                if k_tr > 0 and bad_total == 0:
+                    for t0 in range(0, k_tr, TILE_ROWS):
+                        t1 = min(k_tr, t0 + TILE_ROWS)
+                        sub_idx = rg_tr_idx[t0:t1]
+                        for j in range(n_feats):
+                            Xt[tr_off + t0 : tr_off + t1, j] = col_arrays[j][sub_idx]
+                del rg_tbl, col_arrays
+                pa.default_memory_pool().release_unused()
+            else:
+                for j, col_name in enumerate(feat_cols):
+                    col_tbl = pf.read_row_group(rg, columns=[col_name])
+                    arr = _col_to_numpy(col_tbl.column(0))
+                    for c0 in range(0, rg_rows, 1_000_000):
+                        c1 = min(rg_rows, c0 + 1_000_000)
+                        finite = np.isfinite(arr[c0:c1])
+                        if not bool(finite.all()):
+                            bad_total += int((c1 - c0) - int(finite.sum()))
+                            bad_cols[j] = True
+                    if k_tr > 0 and bad_total == 0:
+                        Xt[tr_off : tr_off + k_tr, j] = arr[rg_tr_idx]
+                    del col_tbl, arr
+                    pa.default_memory_pool().release_unused()
+            row_off += rg_rows
+            tr_off += k_tr
+
+    if bad_total > 0:
+        cols = [c for c, b in zip(feat_cols, bad_cols) if b]
         raise SystemExit(
-            f"entrapment_worker: {int(bad.sum())} non-finite feature value(s) in "
-            f"{len(cols)} column(s), e.g. {', '.join(cols[:5])}")
-    cid = t["candidate_id"].to_numpy()
-    # Unique flat row id for collision-free score readback (candidate_id repeats
-    # across competed runs). Fall back to positional index if absent.
-    rid = t["row_id"].to_numpy() if "row_id" in t.columns else np.arange(len(t), dtype=np.uint32)
-    grp = t["base_peptide_id"].to_numpy()
-    is_ent = t["is_entrapment"].to_numpy() != 0
-    is_dec = t["is_decoy"].to_numpy() != 0
-
-    # y = 1 for real targets, 0 for entrapment; decoys excluded from training.
-    train = ~is_dec
-    y = np.where(is_ent, 0, 1).astype(int)
-    Xt, yt, gt = X[train], y[train], grp[train]
-    idx = np.where(train)[0]
+            f"entrapment_worker: {bad_total} non-finite feature value(s) in "
+            f"{len(cols)} column(s), e.g. {', '.join(cols[:5])}"
+        )
 
     if len(np.unique(yt)) < 2:
         raise SystemExit("entrapment_worker: need both real-target and entrapment PSMs to train")
@@ -104,7 +224,7 @@ def main():
     n_groups = len(np.unique(gt))
     k = max(2, min(folds, n_groups))
 
-    scores = np.full(len(t), np.nan, dtype=np.float64)
+    scores = np.full(n_rows, np.nan, dtype=np.float64)
     gkf = GroupKFold(n_splits=k)
     for fold_no, (tr, te) in enumerate(gkf.split(Xt, yt, gt)):
         classes = np.unique(yt[tr])
@@ -119,7 +239,10 @@ def main():
             )
         m = _new_model()
         m.fit(Xt[tr], yt[tr])
-        scores[idx[te]] = m.predict_proba(Xt[te])[:, 1]
+        for s0 in range(0, len(te), SCORE_CHUNK):
+            te_sub = te[s0 : s0 + SCORE_CHUNK]
+            scores[idx[te_sub]] = m.predict_proba(Xt[te_sub])[:, 1]
+        del m
 
     # Every non-decoy row now carries an out-of-fold score; anything else is a fold
     # construction bug, not a data condition.
@@ -129,25 +252,60 @@ def main():
             f"entrapment_worker: {int(gap.sum())} non-decoy rows received no out-of-fold "
             "score; GroupKFold did not cover the training set"
         )
+    del train, idx
 
     # Final model on all non-decoy PSMs scores the decoys, which took no part in
-    # training and have no fold.
-    mf = _new_model()
-    mf.fit(Xt, yt)
-    dec_idx = np.where(is_dec)[0]
+    # training and have no fold. Skip when there are no decoys to score.
     if len(dec_idx):
-        scores[dec_idx] = mf.predict_proba(X[dec_idx])[:, 1]
+        mf = _new_model()
+        mf.fit(Xt, yt)
+        del Xt, yt, gt
+        gc.collect()
+        _score_decoys_streaming(
+            inp, feat_cols, is_dec, mf, scores, chunk_rows=SCORE_CHUNK
+        )
+        del mf, is_dec, dec_idx
+    else:
+        del Xt, yt, gt, dec_idx
 
-    out = pa.table({
-        "row_id": pa.array(rid.astype("uint32")),
-        "candidate_id": pa.array(cid.astype("uint32")),
-        "score": pa.array(scores.astype(np.float64)),
-    })
+    out_schema = pa.schema(
+        [
+            ("row_id", pa.uint32()),
+            ("candidate_id", pa.uint32()),
+            ("score", pa.float64()),
+        ]
+    )
+    chunk_rows = max(1, int(OUT_CHUNK_ROWS))
     with atomic_output(outp) as tmp:
-        pq.write_table(out, tmp, compression="snappy")
+        with pq.ParquetWriter(tmp, out_schema, compression="snappy") as writer:
+            if n_rows == 0:
+                writer.write_table(
+                    pa.table(
+                        {
+                            "row_id": pa.array([], type=pa.uint32()),
+                            "candidate_id": pa.array([], type=pa.uint32()),
+                            "score": pa.array([], type=pa.float64()),
+                        },
+                        schema=out_schema,
+                    )
+                )
+            else:
+                for s0 in range(0, n_rows, chunk_rows):
+                    s1 = min(n_rows, s0 + chunk_rows)
+                    tbl = pa.table(
+                        {
+                            "row_id": pa.array(rid[s0:s1], type=pa.uint32()),
+                            "candidate_id": pa.array(cid[s0:s1], type=pa.uint32()),
+                            "score": pa.array(scores[s0:s1], type=pa.float64()),
+                        },
+                        schema=out_schema,
+                    )
+                    writer.write_table(tbl)
+                    del tbl
+                    pa.default_memory_pool().release_unused()
     print(
-        f"entrapment_worker: {len(cid)} PSMs scored, "
-        f"{int(is_ent.sum())} entrapment negatives, {int((train & (y == 1)).sum())} real positives, k={k}"
+        f"entrapment_worker: {n_rows} PSMs scored, "
+        f"{n_ent} entrapment negatives, {n_real} real positives, k={k}"
     )
 
 

@@ -51,6 +51,7 @@ os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
 import argparse
+import concurrent.futures
 import contextlib
 import gc
 import hashlib
@@ -69,6 +70,7 @@ import sys
 from _deeplc_common import (  # noqa: E402  (after deeplc, as every import here)
     MIN_DEEPLC,
     MOD_RE,
+    indexed_standard_bases,
     library_bases,
     load_base_model,
     quiet_deeplc_progress,
@@ -100,6 +102,17 @@ PREDICT_CHUNK = 100_000
 # recommended layout on a 64-core host (K = 8 shards of 8 threads) and the per-shard rate
 # docs/32 measured with 12 shards; not swept.
 SHARD_AUTO_THREADS = 8
+# Deterministic static-RAM shard cap parameters (PS-12):
+# Reserve SHARD_RAM_FRACTION of total/cgroup RAM for this worker tree, subtract
+# SHARD_PARENT_RESERVE_GB for parent/OS overhead, and budget
+# SHARD_BASE_MEM_GB (Python + torch + DeepLC) + SHARD_CHUNK_MEM_GB * (chunk / 100k)
+# per concurrent child (= 2.00 GiB/shard at the default 100k chunk).
+SHARD_RAM_FRACTION = 0.70
+SHARD_PARENT_RESERVE_GB = 1.5
+SHARD_BASE_MEM_GB = 0.65
+SHARD_CHUNK_MEM_GB = 1.35
+# Transient scratch ceiling (bytes) for in-process parallel head evaluation (PS-13).
+EVAL_SCRATCH_CAP_BYTES = 2 << 30
 # Exit status of a prediction shard that noticed its parent had gone
 # (`_exit_when_the_parent_exits`).
 SHARD_ORPHANED_STATUS = 3
@@ -232,7 +245,7 @@ def output_range_bounds(anchor_rt):
     return lo - span, hi + span
 
 
-def guard_output_range(values, bounds):
+def guard_output_range(values, bounds, in_place=False):
     """`values` (float64 predictions) with every finite value outside `bounds` clamped to it,
     and a record of what was done.
 
@@ -240,28 +253,59 @@ def guard_output_range(values, bounds):
     is not finite (`index.rs`), and a non-finite prediction would make `rewrite_irt` keep
     the imported value, on another scale. When nothing is out of range the array is returned
     as it came, so the written library is byte-identical to one written without the guard.
+    Scans in 1Mi-row chunks so temporary masks stay small; pass `in_place=True` to clamp
+    directly without allocating a copy of `values`.
     """
     n = int(len(values))
     if bounds is None:
         return values, {"bounds": None, "n_out_of_range": 0, "fraction": 0.0,
                         "predicted": n, "action": "none"}
     lo, hi = bounds
-    finite = np.isfinite(values)
-    out = finite & ((values < lo) | (values > hi))
-    n_out = int(out.sum())
+    step = 1 << 20
+    n_out = 0
+    if in_place:
+        for s in range(0, n, step):
+            sl = values[s:s + step]
+            fin = np.isfinite(sl)
+            below = fin & (sl < lo)
+            above = fin & (sl > hi)
+            nb = int(below.sum())
+            na = int(above.sum())
+            if nb:
+                sl[below] = lo
+                n_out += nb
+            if na:
+                sl[above] = hi
+                n_out += na
+        out = values
+    else:
+        for s in range(0, n, step):
+            sl = values[s:s + step]
+            fin = np.isfinite(sl)
+            n_out += int((fin & ((sl < lo) | (sl > hi))).sum())
+        if not n_out:
+            out = values
+        else:
+            out = np.array(values, dtype=np.float64, copy=True)
+            for s in range(0, n, step):
+                sl = out[s:s + step]
+                fin = np.isfinite(sl)
+                below = fin & (sl < lo)
+                above = fin & (sl > hi)
+                if below.any():
+                    sl[below] = lo
+                if above.any():
+                    sl[above] = hi
     record = {"bounds": [lo, hi], "n_out_of_range": n_out,
               "fraction": (n_out / n) if n else 0.0, "predicted": n,
               "action": "clamped" if n_out else "none"}
-    if not n_out:
-        return values, record
-    guarded = np.array(values, dtype=np.float64, copy=True)
-    guarded[out] = np.clip(guarded[out], lo, hi)
-    return guarded, record
+    return out, record
 
 
-def apply_output_range_guard(values, anchor_rt, label=""):
+def apply_output_range_guard(values, anchor_rt, label="", in_place=False):
     """`guard_output_range` with the bounds of `anchor_rt`, saying on stdout what it did."""
-    guarded, record = guard_output_range(values, output_range_bounds(anchor_rt))
+    guarded, record = guard_output_range(values, output_range_bounds(anchor_rt),
+                                         in_place=in_place)
     if record["n_out_of_range"]:
         prefix = f"[{label}] " if label else ""
         print(f"{prefix}WARNING: {record['n_out_of_range']} of {record['predicted']} calibrated "
@@ -572,29 +616,16 @@ def main():
 
     # Wall time per phase, in seconds, for the summary (survey P0). None where a phase did
     # not run or could not be measured.
-    timings = {}
-    band_pairs = read_band_pairs(args) if args.bands else None
-    t_phase = time.perf_counter()
-    if band_pairs is None:
-        # Only the two columns the prediction reads: the whole table is streamed through
-        # when it is written (`write_library`), so it is never held.
-        lib = pq.read_table(args.lib_in, columns=["peptidoform", "predicted_irt"])
-        orig = np.asarray(lib.column("predicted_irt"), dtype=np.float32)
-    else:
-        # Only the sequences now; each band's whole table is read when it is written.
-        lib = orig = None
-        band_bases = [
-            library_bases(pq.read_table(src, columns=["peptidoform"]).column("peptidoform"))
-            for src, _ in band_pairs
-        ]
-    timings["read_library"] = round(time.perf_counter() - t_phase, 3)
-
     if args.multihead and args.no_finetune:
         raise SystemExit("--multihead and --no-finetune are alternatives: the first "
                          "calibrates the base model against this run, the second predicts "
                          "from it uncalibrated")
     if args.multihead < 0:
         raise SystemExit(f"--multihead must be >= 0, got {args.multihead}")
+    if args.predict_chunk < 1:
+        raise SystemExit(f"--predict-chunk must be >= 1, got {args.predict_chunk}")
+    timings = {}
+    band_pairs = read_band_pairs(args) if args.bands else None
 
     calibration = None
     base_model = None
@@ -617,6 +648,8 @@ def main():
         ref_rts = [psm.retention_time for psm in ref_psms]
         n_ref = len(ref_psms)
         del ref_psms
+        gc.collect()
+        pa.default_memory_pool().release_unused()
     elif args.no_finetune:
         ft_model = None
         print("no-finetune: predicting with the DeepLC base model (seed ignored)", flush=True)
@@ -630,6 +663,19 @@ def main():
         ft_model = build_finetuned_model(args, ref_psms, train_threads)
         timings["fit"] = round(time.perf_counter() - t_phase, 3)
         del ref_psms
+        gc.collect()
+        pa.default_memory_pool().release_unused()
+
+    t_phase = time.perf_counter()
+    if band_pairs is None:
+        # Only `peptidoform` now: the whole table is streamed in `write_library_positions`,
+        # so `predicted_irt` is never held across prediction or materialized whole.
+        lib = pq.read_table(args.lib_in, columns=["peptidoform"])
+    else:
+        # Only the sequences now; each band's whole table is streamed when it is written.
+        lib = None
+        band_bases = [_read_band_bases(src) for src, _ in band_pairs]
+    timings["read_library"] = round(time.perf_counter() - t_phase, 3)
 
     # Deduplicate and predict on the DECOY_-stripped underlying sequence so decoys are
     # fine-tuned onto the same iRT scale as targets (shift-decoys reuse their target's
@@ -637,11 +683,10 @@ def main():
     t_phase = time.perf_counter()
     if band_pairs is None:
         bases = library_bases(lib.column("peptidoform"))
-        lib = None
-        uniq = unique_standard_bases(bases)
-        # Each row's position in `uniq` now, as --bands does, so the row sequences are not
-        # held through the prediction; the rewrite only needs the positions.
-        row_pos = row_positions(bases, uniq)
+        del lib
+        # Single-pass dictionary encoding yields both `uniq` and each row's int32 position
+        # in it, so the row sequences are not held through prediction.
+        uniq, row_pos = indexed_standard_bases(bases)
         del bases
         band_pos = None
     else:
@@ -651,12 +696,16 @@ def main():
         # predicted once instead of once per band.
         uniq, band_pos = union_positions(band_bases)
         del band_bases
+        row_pos = None
+    gc.collect()
+    pa.default_memory_pool().release_unused()
     timings["unique"] = round(time.perf_counter() - t_phase, 3)
-    if args.predict_chunk < 1:
-        raise SystemExit(f"--predict-chunk must be >= 1, got {args.predict_chunk}")
+    n_uniq = len(uniq)
     chunk = args.predict_chunk
+    ram_bytes = static_memory_bytes()
     n_shards, shard_threads, shard_note = shard_plan(
-        args.shards, predict_threads, len(uniq), chunk, predict_device == "cuda")
+        args.shards, predict_threads, n_uniq, chunk, predict_device == "cuda",
+        ram_bytes=ram_bytes)
     which = (
         f"the base model calibrated over {args.multihead} heads"
         if calibration is not None
@@ -671,6 +720,7 @@ def main():
         "chunk": chunk,
         "plan": shard_note,
         "device": predict_device,
+        "ram_cap_gib": round(ram_bytes / float(1 << 30), 2) if ram_bytes is not None else None,
     }
     t_pred0 = time.time()
     cache_record = None
@@ -692,15 +742,18 @@ def main():
             torch.set_num_threads(predict_threads)
         # Handed over in a holder, as `predict_sharded` takes the fine-tuned model, so a
         # sharded miss can release this process's copy while the children project.
-        held = {"model": base_model}
-        base_model = None
+        held = {"model": base_model, "uniq": uniq}
+        base_model = uniq = None
         values, cache_record, timers = predict_from_projections(
-            uniq, held, calibration, chunk, args.projection_cache,
+            held, calibration, chunk, args.projection_cache,
             default_dir=args.projection_cache_default, shards=n_shards,
             shard_threads=shard_threads,
             scratch_base=os.path.dirname(os.path.abspath(
-                args.lib_out if band_pairs is None else band_pairs[0][1])))
-        base_model = held["model"]
+                args.lib_out if band_pairs is None else band_pairs[0][1])),
+            eval_threads=predict_threads, ram_bytes=ram_bytes)
+        base_model = held.get("model")
+        uniq = held.get("uniq")
+        del held
         if values is not None:
             n_shards = max(1, cache_record.get("shards") or 1)
             shard_record["used"] = n_shards
@@ -716,6 +769,19 @@ def main():
                                     else round(sum(parts), 3))
             else:
                 timings["featurisation"], timings["forward"] = timers.totals()
+    if values is None and uniq is None:
+        if band_pairs is None:
+            _b = library_bases(pq.read_table(args.lib_in, columns=["peptidoform"]).column("peptidoform"))
+            uniq = unique_standard_bases(_b)
+            del _b
+        else:
+            _bb = [_read_band_bases(src) for src, _ in band_pairs]
+            _chunks = [c for b in _bb for c in b.chunks]
+            uniq = (unique_standard_bases(pa.chunked_array(_chunks, type=pa.large_string()))
+                    if _chunks else pa.array([], pa.large_string()))
+            del _bb, _chunks
+        gc.collect()
+        pa.default_memory_pool().release_unused()
     if values is not None:
         pass  # predicted from the projection cache
     elif n_shards == 1:
@@ -726,23 +792,27 @@ def main():
         model = ft_model if ft_model is not None else base_model
         if shard_threads != torch.get_num_threads():
             torch.set_num_threads(shard_threads)
-        print(f"predicting {len(uniq)} unique standard peptidoforms with {which} "
+        print(f"predicting {n_uniq} unique standard peptidoforms with {which} "
               f"(torch threads={torch.get_num_threads()})", flush=True)
         values, timers = predict_values(uniq, model, calibration, chunk)
         timings["featurisation"], timings["forward"] = timers.totals()
+        uniq = model = None
+        gc.collect()
+        pa.default_memory_pool().release_unused()
     else:
-        print(f"predicting {len(uniq)} unique standard peptidoforms with {which} in "
+        print(f"predicting {n_uniq} unique standard peptidoforms with {which} in "
               f"{n_shards} processes of {shard_threads} torch threads ({shard_note})",
               flush=True)
         # The parent predicts nothing while it shards and every child loads its own model,
         # so this process lets go of its copies before the children start: the base model
         # the multi-head fit used, and the fine-tuned model once `predict_sharded` has
         # saved it for the children (it is handed over in `fitted` for that reason).
-        fitted = {"model": ft_model, "calibration": calibration}
-        ft_model = base_model = None
+        fitted = {"model": ft_model, "calibration": calibration, "uniq": uniq}
+        ft_model = base_model = uniq = None
         gc.collect()
+        pa.default_memory_pool().release_unused()
         values, per_shard = predict_sharded(
-            uniq, n_shards, shard_threads, chunk, fitted,
+            n_shards, shard_threads, chunk, fitted,
             args.lib_out if band_pairs is None else band_pairs[0][1])
         shard_record["per_shard"] = per_shard
         # Summed over the shards, so these are process-seconds rather than wall time.
@@ -750,34 +820,46 @@ def main():
             parts = [p.get(key) for p in per_shard]
             timings[key] = None if any(v is None for v in parts) else round(sum(parts), 3)
     timings["predict"] = round(time.time() - t_pred0, 3)
+    ft_model = base_model = uniq = None
+    gc.collect()
+    pa.default_memory_pool().release_unused()
     # The multi-head output-range guard: one place after every prediction path (one process,
     # the projection cache and the shards), before the library is rewritten.
     range_record = None
     if calibration is not None:
-        values, range_record = apply_output_range_guard(values, ref_rts)
+        values, range_record = apply_output_range_guard(values, ref_rts, in_place=True)
     print(f"prediction phase: {time.time() - t_pred0:.1f}s total "
           f"(featurisation {_fmt_s(timings['featurisation'])}, "
           f"forward pass {_fmt_s(timings['forward'])}"
           f"{', summed over shards' if n_shards > 1 else ''})", flush=True)
 
+    # Check finiteness on float64 before narrowing to float32, then release float64 `values`
+    # (8*U -> 5*U bytes) before streaming the output table(s).
+    val_finite = np.isfinite(values)
+    val_f32 = values.astype(np.float32)
+    del values
+    gc.collect()
+    pa.default_memory_pool().release_unused()
+
     if band_pairs is not None:
-        write_bands(band_pairs, band_pos, uniq, values, which, thread_record, shard_record,
-                    timings,
+        write_bands(band_pairs, band_pos, n_uniq, val_f32, val_finite, which, thread_record,
+                    shard_record, timings,
                     multihead_record(calibration, args.multihead, n_ref, range_record)
                     if calibration is not None else None,
                     cache_record)
         return
 
-    t_phase = time.perf_counter()
-    new, summary = rewrite_positions(orig, row_pos, values, len(uniq))
-    timings["rewrite"] = round(time.perf_counter() - t_phase, 3)
-    t_phase = time.perf_counter()
-    write_library(args.lib_in, args.lib_out, new)
-    timings["write"] = round(time.perf_counter() - t_phase, 3)
+    summary, dt_rewrite, dt_write = write_library_positions(
+        args.lib_in, args.lib_out, row_pos, val_f32, val_finite, n_uniq)
+    del row_pos, val_f32, val_finite
+    gc.collect()
+    pa.default_memory_pool().release_unused()
+    timings["rewrite"] = round(dt_rewrite, 3)
+    timings["write"] = round(dt_write, 3)
     summary["model"] = which
     summary["lib_in"] = args.lib_in
     summary["lib_out"] = args.lib_out
-    summary["unique_predicted"] = len(uniq)
+    summary["unique_predicted"] = n_uniq
     summary["torch_threads"] = thread_record
     summary["shards"] = shard_record
     summary["timings_s"] = timings
@@ -855,64 +937,71 @@ def read_band_pairs(args):
     return pairs
 
 
+def _read_band_bases(src):
+    """Read one band's DECOY_-stripped `peptidoform` column as `pa.large_string()`.
+
+    Casting chunk-by-chunk on read prevents `union_positions` from duplicating every band
+    together when widening `string` arrays past the 2 GiB offset limit.
+    """
+    col = pq.read_table(src, columns=["peptidoform"]).column("peptidoform")
+    b = library_bases(col)
+    del col
+    if pa.types.is_large_string(b.type):
+        return b
+    chunks = [c.cast(pa.large_string()) for c in b.chunks]
+    del b
+    return pa.chunked_array(chunks, type=pa.large_string())
+
+
 def union_positions(band_bases):
     """The union of the bands' standard sequences and each band row's position in it.
 
     `band_bases` holds each band's DECOY_-stripped sequences (`library_bases`). The union
     is `unique_standard_bases` over the bands' rows in band order, so for a single band it
     is exactly the set, in exactly the order, a single-table call predicts. Positions come
-    from one `index_in` over all the rows against the union, rather than one hash table per
-    band, and are split back by band: -1 where a row's sequence is not in the union
-    (non-standard residues), which is what `rewrite_irt` calls not found.
+    from one dictionary encoding over all the rows, rather than one hash table per band,
+    and are written directly into independent per-band `int32` arrays: -1 where a row's
+    sequence is not in the union (non-standard residues), which is what `rewrite_irt`
+    calls not found.
     """
-    chunks = [c.cast(pa.large_string()) for b in band_bases for c in b.chunks]
+    chunks = [
+        c if pa.types.is_large_string(c.type) else c.cast(pa.large_string())
+        for b in band_bases
+        for c in b.chunks
+    ]
+    lengths = [len(b) for b in band_bases]
     if not chunks:
-        return pa.array([], pa.large_string()), [np.empty(0, dtype=np.int64)
-                                                  for _ in band_bases]
+        return pa.array([], pa.large_string()), [np.empty(n, dtype=np.int32) for n in lengths]
     all_bases = pa.chunked_array(chunks, type=pa.large_string())
-    uniq = unique_standard_bases(all_bases)
-    pos = pc.fill_null(pc.index_in(all_bases, value_set=uniq), -1)
-    pos = np.asarray(pos.to_numpy(), dtype=np.int64)
-    out, start = [], 0
-    for b in band_bases:
-        out.append(pos[start:start + len(b)])
-        start += len(b)
-    return uniq, out
+    return indexed_standard_bases(all_bases, lengths=lengths)
 
 
-def write_bands(band_pairs, band_pos, uniq, values, which, thread_record, shard_record,
-                timings, multihead, cache_record=None):
+def write_bands(band_pairs, band_pos, n_uniq, val_f32, val_finite, which, thread_record,
+                shard_record, timings, multihead, cache_record=None):
     """Rewrite and write every band of a `--bands` call, each with its own summary.
 
-    Each band's table is read whole, its `predicted_irt` rewritten from the union's
-    predictions by the same rule as a single table (`rewrite_positions`), and written with
-    the same writer. Each `<lib_out>.summary.json` carries the band's own counts and the
-    shared model, thread, shard and timing records, plus `bands` (how many, which one, and
-    the size of the union that was predicted).
+    Each band is streamed through `write_library_positions`, rewriting its `predicted_irt`
+    from the union's predictions by the same rule as a single table. Each
+    `<lib_out>.summary.json` carries the band's own counts and the shared model, thread,
+    shard and timing records, plus `bands` (how many, which one, and the size of the union
+    that was predicted).
     """
     t_rewrite = t_write = 0.0
     totals = {"rows": 0, "repredicted": 0, "retained_imported": 0}
     summaries = []
     for j, ((src, dst), pos) in enumerate(zip(band_pairs, band_pos)):
-        t_phase = time.perf_counter()
-        lib = pq.read_table(src)
-        orig = np.asarray(lib.column("predicted_irt"), dtype=np.float32)
-        if len(orig) != len(pos):
-            raise SystemExit(f"{src} changed while it was being predicted: {len(orig)} rows "
-                             f"now, {len(pos)} when its sequences were read")
-        new, summary = rewrite_positions(orig, pos, values, len(uniq))
-        t_rewrite += time.perf_counter() - t_phase
-        t_phase = time.perf_counter()
-        idx = lib.schema.get_field_index("predicted_irt")
-        lib = lib.set_column(idx, "predicted_irt", pa.array(new, pa.float32()))
-        pq.write_table(lib, dst)
-        del lib
-        t_write += time.perf_counter() - t_phase
+        summary, dt_rewrite, dt_write = write_library_positions(
+            src, dst, pos, val_f32, val_finite, n_uniq)
+        band_pos[j] = None
+        del pos
+        pa.default_memory_pool().release_unused()
+        t_rewrite += dt_rewrite
+        t_write += dt_write
         summary["model"] = which
         summary["lib_in"] = src
         summary["lib_out"] = dst
-        summary["unique_predicted"] = len(uniq)
-        summary["bands"] = {"count": len(band_pairs), "index": j, "union_unique": len(uniq)}
+        summary["unique_predicted"] = n_uniq
+        summary["bands"] = {"count": len(band_pairs), "index": j, "union_unique": n_uniq}
         summaries.append(summary)
         for k in totals:
             totals[k] += summary[k]
@@ -929,7 +1018,7 @@ def write_bands(band_pairs, band_pos, uniq, values, which, thread_record, shard_
         with open(summary["lib_out"] + ".summary.json", "w", encoding="utf-8") as fh:
             json.dump(summary, fh, indent=2)
     print(f"wrote {len(band_pairs)} band libraries with re-predicted iRT ({which}), "
-          f"{len(uniq)} unique sequences predicted once for all of them")
+          f"{n_uniq} unique sequences predicted once for all of them")
     print(f"  rows={totals['rows']} repredicted={totals['repredicted']} "
           f"retained_imported={totals['retained_imported']}")
     if totals["retained_imported"]:
@@ -1005,7 +1094,7 @@ def _sequence_digest(uniq, h):
             part.offset:part.offset + len(part) + 1]
         data = part.buffers()[2]
         start, stop = int(offsets[0]), int(offsets[-1])
-        h.update((offsets - start).tobytes())
+        h.update(offsets - start)
         if data is not None and stop > start:
             h.update(memoryview(data)[start:stop])
 
@@ -1034,135 +1123,407 @@ def mark_used(entry_dir):
         pass
 
 
-def compute_projections(uniq, model, chunk, proj, start=0, timers=None, label=""):
-    """Write the base model's trunk projection of `uniq` into rows `start:` of `proj`.
+def create_npy_file(path, shape, dtype=np.float32):
+    """Create a `.npy` file with a v1.0 header and pre-sized data region; return header length."""
+    dt = np.dtype(dtype)
+    rows, cols = int(shape[0]), int(shape[1])
+    header = {
+        "descr": np.lib.format.dtype_to_descr(dt),
+        "fortran_order": False,
+        "shape": (rows, cols),
+    }
+    with open(path, "wb") as fh:
+        np.lib.format.write_array_header_1_0(fh, header)
+        header_len = fh.tell()
+        fh.truncate(header_len + rows * cols * dt.itemsize)
+    return header_len
 
-    The same `chunk`-sized `deeplc.predict(..., return_matrix=True)` calls the plain
-    prediction makes; `proj` is a float32 (rows, rank) array or memory map. Used in this
-    process for a one-shard plan and in each shard child for a sharded one.
+
+def read_npy_header(path):
+    """Read and size-validate a `.npy` header without memory-mapping."""
+    with open(path, "rb") as fh:
+        major, minor = np.lib.format.read_magic(fh)
+        if (major, minor) == (1, 0):
+            shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(fh)
+        elif (major, minor) == (2, 0):
+            shape, fortran_order, dtype = np.lib.format.read_array_header_2_0(fh)
+        elif (major, minor) == (3, 0):
+            shape, fortran_order, dtype = np.lib.format._read_array_header(fh, version=(3, 0))
+        else:
+            raise ValueError(f"unsupported .npy format version {(major, minor)}")
+        data_offset = fh.tell()
+        fh.seek(0, os.SEEK_END)
+        file_size = fh.tell()
+    n_elems = 1
+    for dim in shape:
+        n_elems *= int(dim)
+    expected_bytes = data_offset + n_elems * dtype.itemsize
+    if file_size < expected_bytes:
+        raise ValueError(
+            f"truncated .npy file: {file_size} bytes, expected at least {expected_bytes}")
+    return shape, dtype, bool(fortran_order), data_offset
+
+
+def write_npy_block(fh, data_offset, row_start, rank, block):
+    """Write a contiguous `(rows, rank)` float32 block at `row_start` using direct file I/O."""
+    buf = np.ascontiguousarray(block, dtype=np.float32)
+    if buf.ndim != 2 or buf.shape[1] != rank:
+        raise ValueError(f"expected block of shape (rows, {rank}), got {buf.shape}")
+    if buf.shape[0] == 0:
+        return
+    fh.seek(data_offset + int(row_start) * int(rank) * 4)
+    fh.write(memoryview(buf).cast("B"))
+
+
+def read_npy_block(fh, data_offset, row_start, row_count, rank, dtype=np.float32, buf=None):
+    """Read `(row_count, rank)` rows starting at `row_start` using direct file I/O."""
+    dt = np.dtype(dtype)
+    shape = (int(row_count), int(rank))
+    if (buf is not None and buf.shape == shape and buf.dtype == dt
+            and buf.flags.c_contiguous):
+        arr = buf
+    else:
+        arr = np.empty(shape, dtype=dt)
+    nbytes = shape[0] * shape[1] * dt.itemsize
+    if nbytes == 0:
+        return arr
+    offset = data_offset + int(row_start) * int(rank) * dt.itemsize
+    fh.seek(offset)
+    mv = memoryview(arr).cast("B")
+    got = 0
+    while got < nbytes:
+        n = fh.readinto(mv[got:])
+        if not n:
+            raise EOFError(f"unexpected EOF reading .npy block at byte {offset + got}")
+        got += n
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        try:
+            os.posix_fadvise(fh.fileno(), offset, nbytes, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+    return arr
+
+
+def write_uniq_ipc(uniq, path, chunk):
+    """Write `uniq` to one uncompressed Arrow IPC file split into `chunk`-row batches."""
+    schema = pa.schema([("seq", uniq.type)])
+    with pa.OSFile(path, "wb") as sink:
+        with pa.ipc.new_file(sink, schema) as writer:
+            for a in range(0, len(uniq), chunk):
+                part = uniq.slice(a, chunk)
+                if isinstance(part, pa.ChunkedArray):
+                    part = part.combine_chunks()
+                writer.write_batch(pa.record_batch([part], schema=schema))
+
+
+def _compile_multihead_calibration(calibration, head):
+    """Compile a fitted `MultiHeadRidgeCalibration` into GIL-free per-head spline specs.
+
+    Returns `None` for any calibration that does not match the exact `SplineTransformer`
+    (`extrapolation="constant"`, `include_bias=True`, dense output, `handle_missing != "zeros"`)
+    + `LinearRegression` + left/right trail + `ridge` layout, falling back transparently to
+    `FactoredPredictionMatrix`.
     """
+    if calibration is None or not getattr(calibration, "is_fitted", False):
+        return None
+    head_idx = getattr(calibration, "_head_idx", None)
+    head_cals = getattr(calibration, "_head_calibrations", None)
+    ridge = getattr(calibration, "_ridge", None)
+    if (head_idx is None or head_cals is None or len(head_idx) == 0
+            or len(head_idx) != len(head_cals)
+            or ridge is None or not callable(getattr(ridge, "predict", None))):
+        return None
+    heads = []
+    max_nb = 0
+    for hc in head_cals:
+        model_main = getattr(hc, "_model_main", None)
+        model_left = getattr(hc, "_model_left", None)
+        model_right = getattr(hc, "_model_right", None)
+        cmin = getattr(hc, "_calibrate_min", None)
+        cmax = getattr(hc, "_calibrate_max", None)
+        if (model_main is None or model_left is None or model_right is None
+                or not callable(getattr(model_left, "predict", None))
+                or not callable(getattr(model_right, "predict", None))
+                or cmin is None or cmax is None):
+            return None
+        try:
+            cmin_f = float(cmin)
+            cmax_f = float(cmax)
+        except (TypeError, ValueError):
+            return None
+        if not (np.isfinite(cmin_f) and np.isfinite(cmax_f) and cmin_f < cmax_f):
+            return None
+        steps = getattr(model_main, "steps", None)
+        if steps is None or len(steps) != 2:
+            return None
+        st = steps[0][1]
+        lr = steps[1][1]
+        bsplines = getattr(st, "bsplines_", None)
+        deg = getattr(st, "degree", None)
+        if (bsplines is None or len(bsplines) != 1
+                or isinstance(deg, bool) or not isinstance(deg, (int, np.integer)) or int(deg) < 1
+                or getattr(st, "extrapolation", None) != "constant"
+                or getattr(st, "include_bias", None) is not True
+                or getattr(st, "sparse_output", False)
+                or getattr(st, "handle_missing", "error") == "zeros"):
+            return None
+        deg_i = int(deg)
+        t_k = np.asarray(bsplines[0].t, dtype=np.float64)
+        if t_k.ndim != 1:
+            return None
+        nb = len(t_k) - deg_i - 1
+        if nb <= 0 or not (t_k[nb] > t_k[deg_i]):
+            return None
+        coef = getattr(lr, "coef_", None)
+        ic = getattr(lr, "intercept_", None)
+        if (not isinstance(coef, np.ndarray) or coef.ndim != 1 or coef.shape != (nb,)
+                or coef.dtype not in (np.dtype(np.float32), np.dtype(np.float64))
+                or not np.isscalar(ic)):
+            return None
+        if nb > max_nb:
+            max_nb = nb
+        heads.append((t_k, deg_i, nb, coef, ic, cmin_f, cmax_f, model_left, model_right, hc))
+    idx = np.asarray(head_idx, dtype=np.intp)
+    emb_s = np.ascontiguousarray(head[0][idx], dtype=np.float32)
+    scale_s = np.ascontiguousarray(head[1][idx], dtype=np.float32)
+    shift_s = np.ascontiguousarray(head[2][idx], dtype=np.float32)
+    return {
+        "emb_s": emb_s,
+        "scale_s": scale_s,
+        "shift_s": shift_s,
+        "heads": heads,
+        "ridge": ridge,
+        "max_nb": max_nb,
+    }
+
+
+def _eval_compiled_head(x32, hspec, rows_idx):
+    """Evaluate one compiled B-spline + linear trail head bit-identically without the GIL."""
+    t_k, deg, nb, coef, ic, cmin, cmax, model_left, model_right, hc = hspec
+    n = len(x32)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    if not np.isfinite(x32).all():
+        return np.asarray(hc.transform(x32), dtype=np.float64)
+    x64 = np.clip(x32.astype(np.float64), t_k[deg], t_k[nb])
+    j = np.searchsorted(t_k, x64, side="right") - 1
+    np.clip(j, deg, nb - 1, out=j)
+    b = np.zeros((deg + 1, n), dtype=np.float64)
+    b[0] = 1.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for d in range(1, deg + 1):
+            saved = np.zeros(n, dtype=np.float64)
+            for r in range(d):
+                left = x64 - t_k[j + 1 + r - d]
+                right = t_k[j + 1 + r] - x64
+                denom = right + left
+                term = np.where(denom != 0.0, b[r] / denom, 0.0)
+                b[r] = saved + right * term
+                saved = left * term
+            b[d] = saved
+    xbs = np.zeros((n, nb), dtype=np.float32)
+    b32 = b.astype(np.float32)
+    for r in range(deg + 1):
+        xbs[rows_idx, j - deg + r] = b32[r]
+    y = np.asarray(xbs @ coef + ic, dtype=np.float64)
+    below = x32 < cmin
+    if below.any():
+        y[below] = model_left.predict(x32[below].reshape(-1, 1))
+    above = x32 > cmax
+    if above.any():
+        y[above] = model_right.predict(x32[above].reshape(-1, 1))
+    return y
+
+
+def _resolve_eval_workers(eval_threads, compiled, block_rows, n_blocks,
+                          ram_bytes=None, scratch_cap=EVAL_SCRATCH_CAP_BYTES):
+    """Bound in-process evaluation threads by cores, heads/blocks, and transient scratch RAM."""
+    t = max(1, int(eval_threads or 1))
+    if compiled is not None:
+        per_thread = max(1, int(block_rows)) * (int(compiled["max_nb"]) * 4 + 9 * 8)
+        cap = int(scratch_cap)
+        if ram_bytes is not None:
+            cap = min(cap, max(256 << 20, int(ram_bytes * 0.25)))
+        mem_w = max(1, cap // per_thread)
+        return max(1, min(t, len(compiled["heads"]), mem_w))
+    return max(1, min(t, max(1, int(n_blocks))))
+
+
+def evaluate_projection_block(block, head, calibration, default_head, compiled=None, pool=None):
+    """Evaluate one contiguous `(rows, rank)` projection block into float64 predictions."""
+    if calibration is None:
+        emb_d = np.atleast_2d(np.asarray(head[0][default_head], dtype=np.float32))
+        scale_d = np.atleast_1d(np.asarray(head[1][default_head], dtype=np.float32))
+        shift_d = np.atleast_1d(np.asarray(head[2][default_head], dtype=np.float32))
+        p = np.asarray(((block @ emb_d.T) * scale_d + shift_d)[:, 0], dtype=np.float64)
+    elif compiled is not None:
+        cols32 = (block @ compiled["emb_s"].T) * compiled["scale_s"] + compiled["shift_s"]
+        rows_idx = np.arange(len(block), dtype=np.intp)
+        n_heads = len(compiled["heads"])
+        out_c = np.empty((len(block), n_heads), dtype=np.float64)
+        if pool is not None:
+            def _run_head(i):
+                out_c[:, i] = _eval_compiled_head(cols32[:, i], compiled["heads"][i], rows_idx)
+            list(pool.map(_run_head, range(n_heads)))
+        else:
+            for i in range(n_heads):
+                out_c[:, i] = _eval_compiled_head(cols32[:, i], compiled["heads"][i], rows_idx)
+        p = np.asarray(compiled["ridge"].predict(out_c), dtype=np.float64)
+    else:
+        from deeplc._factored import FactoredPredictionMatrix
+
+        source = FactoredPredictionMatrix(block, head[0], head[1], head[2])
+        p = agg(calibration.transform(source))
+    if len(p) != len(block):
+        raise SystemExit(f"the cached projection gave {len(p)} values for {len(block)} "
+                         f"sequences")
+    return p
+
+
+def evaluate_projections_file(proj_path, data_offset, rows, rank, head, calibration,
+                              default_head, chunk, eval_threads=1, ram_bytes=None):
+    """Evaluate a cached `.npy` projection file in-process using direct block I/O."""
+    if rows <= 0:
+        return np.empty(0, dtype=np.float64), 1
+    compiled = _compile_multihead_calibration(calibration, head)
+    n_blocks = -(-rows // chunk)
+    workers = _resolve_eval_workers(
+        eval_threads, compiled, min(chunk, rows), n_blocks, ram_bytes=ram_bytes)
+    values = np.empty(rows, dtype=np.float64)
+    with open(proj_path, "rb") as fh:
+        if compiled is not None and workers > 1:
+            read_buf = np.empty((min(chunk, rows), rank), dtype=np.float32)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for s in range(0, rows, chunk):
+                    m = min(chunk, rows - s)
+                    block = read_npy_block(
+                        fh, data_offset, s, m, rank, np.float32, buf=read_buf[:m])
+                    values[s:s + m] = evaluate_projection_block(
+                        block, head, calibration, default_head, compiled=compiled, pool=pool)
+        elif compiled is None and calibration is not None and workers > 1 and n_blocks > 1:
+            pending = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for s in range(0, rows, chunk):
+                    m = min(chunk, rows - s)
+                    block = read_npy_block(fh, data_offset, s, m, rank, np.float32)
+                    fut = pool.submit(
+                        evaluate_projection_block, block, head, calibration, default_head)
+                    pending[fut] = (s, m)
+                    if len(pending) >= workers:
+                        done, _ = concurrent.futures.wait(
+                            pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                        for d in done:
+                            ps, pm = pending.pop(d)
+                            values[ps:ps + pm] = d.result()
+                while pending:
+                    done, _ = concurrent.futures.wait(
+                        pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                    for d in done:
+                        ps, pm = pending.pop(d)
+                        values[ps:ps + pm] = d.result()
+        else:
+            read_buf = np.empty((min(chunk, rows), rank), dtype=np.float32)
+            for s in range(0, rows, chunk):
+                m = min(chunk, rows - s)
+                block = read_npy_block(
+                    fh, data_offset, s, m, rank, np.float32, buf=read_buf[:m])
+                values[s:s + m] = evaluate_projection_block(
+                    block, head, calibration, default_head, compiled=compiled, pool=None)
+    return values, workers
+
+
+def evaluate_projections(proj, start, rows, head, calibration, default_head, chunk,
+                         eval_threads=1, ram_bytes=None):
+    """In-memory wrapper over `evaluate_projection_block` for rows `start:start + rows`."""
+    if rows <= 0:
+        return np.empty(0, dtype=np.float64)
+    compiled = _compile_multihead_calibration(calibration, head)
+    n_blocks = -(-rows // chunk)
+    workers = _resolve_eval_workers(
+        eval_threads, compiled, min(chunk, rows), n_blocks, ram_bytes=ram_bytes)
+    values = np.empty(rows, dtype=np.float64)
+    pool_cm = (concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+               if compiled is not None and workers > 1
+               else contextlib.nullcontext())
+    with pool_cm as pool:
+        for s in range(0, rows, chunk):
+            block = np.ascontiguousarray(proj[start + s:start + min(s + chunk, rows)])
+            values[s:s + len(block)] = evaluate_projection_block(
+                block, head, calibration, default_head, compiled=compiled, pool=pool)
+    return values
+
+
+def compute_projections(uniq, model, chunk, proj_path, header_len, rank, head=None,
+                        calibration=None, default_head=None, timers=None, label="",
+                        eval_threads=1, ram_bytes=None):
+    """Write trunk projections via direct block I/O and optionally evaluate heads inline."""
     from deeplc._factored import FactoredPredictionMatrix
 
-    rank = proj.shape[1]
+    n_uniq = len(uniq)
+    values = np.empty(n_uniq, dtype=np.float64) if head is not None else None
+    t_eval = 0.0
+    compiled = _compile_multihead_calibration(calibration, head) if head is not None else None
+    if head is not None and n_uniq > 0:
+        workers = _resolve_eval_workers(
+            eval_threads, compiled, min(chunk, n_uniq), -(-n_uniq // chunk),
+            ram_bytes=ram_bytes)
+    else:
+        workers = 1
     install = timers.install(model) if timers is not None else contextlib.nullcontext()
-    with quiet_deeplc_progress(), install:
-        for s in range(0, len(uniq), chunk):
+    pool_cm = (concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+               if compiled is not None and workers > 1
+               else contextlib.nullcontext())
+    with open(proj_path, "r+b") as proj_fh, quiet_deeplc_progress(), install, pool_cm as pool:
+        for s in range(0, n_uniq, chunk):
             batch = uniq.slice(s, chunk).to_pylist()
             m = deeplc.predict(batch, model=model, return_matrix=True)
             if not isinstance(m, FactoredPredictionMatrix):
                 raise TypeError("predict(return_matrix=True) returned %s, not factors"
                                 % type(m).__name__)
-            block = np.asarray(m._projections, dtype=np.float32)
+            block = np.ascontiguousarray(m._projections, dtype=np.float32)
             if block.shape != (len(batch), rank):
                 raise SystemExit(f"DeepLC returned projections of shape {block.shape} "
                                  f"for {len(batch)} sequences")
-            proj[start + s:start + s + len(batch)] = block
-            print(f"  {label}projection {min(s + chunk, len(uniq))}/{len(uniq)}", flush=True)
+            write_npy_block(proj_fh, header_len, s, rank, block)
+            if head is not None:
+                te = time.perf_counter()
+                values[s:s + len(batch)] = evaluate_projection_block(
+                    block, head, calibration, default_head, compiled=compiled, pool=pool)
+                t_eval += time.perf_counter() - te
+            print(f"  {label}projection {min(s + chunk, n_uniq)}/{n_uniq}", flush=True)
+    return values, t_eval
 
 
-def project_sharded(uniq, shards, threads, chunk, proj_path, work):
-    """Compute the projection of `uniq` in `shards` child processes of `threads` each.
-
-    `proj_path` is the entry's `projections.npy`, already created at its full size; each
-    child opens it for writing and fills its own row range (`shard_bounds`, whole chunks),
-    so the slices never overlap and nothing is copied afterwards. The children are started,
-    watched and stopped by `_run_shards`, as `predict_sharded`'s are, and a failing child
-    fails the stage. Their sequence and spec files go into `work`, the entry's temporary directory,
-    and are removed before it is published. Returns the per-shard timing records.
-    """
-    bounds = shard_bounds(len(uniq), shards, chunk)
+def project_sharded(held, shards, threads, chunk, proj_path, header_len, rank, work,
+                    head, calibration, default_head, ram_bytes=None):
+    """Compute projections and inline head evaluations in `shards` child processes."""
+    uniq = held.pop("uniq")
+    n_uniq = len(uniq)
+    chunk_lists = shard_chunks(n_uniq, shards, chunk)
     token = f"tmp-{os.getpid()}"
+    ipc_path = os.path.join(work, f"uniq.{token}.arrow")
+    head_path = os.path.join(work, f"head.{token}.npz")
+    cal_path = os.path.join(work, f"calibration.{token}.pkl") if calibration is not None else None
     specs = []
     with exit_on_termination_signals():
         try:
-            for j, (a, b) in enumerate(bounds):
+            write_uniq_ipc(uniq, ipc_path, chunk)
+            np.savez(head_path, embedding=head[0], scale=head[1], shift=head[2])
+            if cal_path is not None:
+                with open(cal_path, "wb") as fh:
+                    pickle.dump(calibration, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            for j, chunk_list in enumerate(chunk_lists):
                 stem = os.path.join(work, f"shard_{j:03d}.{token}")
-                pq.write_table(pa.table({"seq": uniq.slice(a, b - a)}), stem + ".seqs.parquet")
                 spec = {
                     "mode": "projections",
                     "shard": j,
-                    "label": f"projection shard {j + 1}/{len(bounds)}",
-                    "seqs": stem + ".seqs.parquet",
+                    "label": f"projection shard {j + 1}/{len(chunk_lists)}",
+                    "seqs_ipc": ipc_path,
+                    "chunks": [[a // chunk, a, b] for a, b in chunk_list],
+                    "rows": sum(b - a for a, b in chunk_list),
                     "proj": proj_path,
-                    "start": a,
-                    "rows": b - a,
-                    "timings": stem + ".timings.json",
-                    "spec": stem + ".spec.json",
-                    "threads": threads,
-                    "chunk": chunk,
-                    "watch_parent": True,
-                }
-                specs.append(spec)
-            per_shard = _run_shards(specs)
-        finally:
-            for spec in specs:
-                for key in ("seqs", "timings", "spec"):
-                    try:
-                        os.remove(spec[key])
-                    except OSError:
-                        pass
-    return per_shard
-
-
-def evaluate_projections(proj, start, rows, head, calibration, default_head, chunk):
-    """The prediction for rows `start:start + rows` of the projection `proj`: the multi-head
-    calibration's transform, or the base model's default head.
-
-    Evaluated in `chunk`-sized blocks from `start`. Each row's value depends on that row
-    alone, and a shard's slice starts at a multiple of `chunk`, so K shards reproduce the
-    one-process evaluation bit for bit. `head` is `(embedding, scale, shift)`.
-    """
-    from deeplc._factored import FactoredPredictionMatrix
-
-    emb, scale, shift = head
-    values = np.empty(rows, dtype=np.float64)
-    for s in range(0, rows, chunk):
-        block = np.ascontiguousarray(proj[start + s:start + min(s + chunk, rows)])
-        source = FactoredPredictionMatrix(block, emb, scale, shift)
-        if calibration is not None:
-            p = agg(calibration.transform(source))
-        else:
-            p = np.asarray(source[:, default_head], dtype=np.float64)
-        if len(p) != len(block):
-            raise SystemExit(f"the cached projection gave {len(p)} values for {len(block)} "
-                             f"sequences")
-        values[s:s + len(block)] = p
-    return values
-
-
-def evaluate_sharded(proj_path, n, shards, threads, chunk, head, calibration, default_head,
-                     scratch_base):
-    """`evaluate_projections` over the `n` rows of `proj_path` in `shards` child processes.
-
-    The head evaluation of a hit, and of a miss once its projection is written, is numpy
-    work on one BLAS thread (the worker pins them), 34 s on 2.9M sequences and 79 s on
-    4.9M in one process, which a hit was otherwise mostly made of. The children read
-    their slices of the entry's file and write their values; the calibration is pickled
-    and the head parameters saved once, beside the library being written, in a scratch
-    directory that is removed on every exit Python sees. Returns `(values, per_shard)`.
-    """
-    bounds = shard_bounds(n, shards, chunk)
-    token = f"tmp-{os.getpid()}"
-    specs = []
-    with exit_on_termination_signals():
-        work = tempfile.mkdtemp(prefix=f"projection-evaluate.{token}.", dir=scratch_base)
-        try:
-            head_path = os.path.join(work, f"head.{token}.npz")
-            np.savez(head_path, embedding=head[0], scale=head[1], shift=head[2])
-            cal_path = None
-            if calibration is not None:
-                cal_path = os.path.join(work, f"calibration.{token}.pkl")
-                with open(cal_path, "wb") as fh:
-                    pickle.dump(calibration, fh, protocol=pickle.HIGHEST_PROTOCOL)
-            for j, (a, b) in enumerate(bounds):
-                stem = os.path.join(work, f"evaluate_{j:03d}.{token}")
-                spec = {
-                    "mode": "evaluate",
-                    "shard": j,
-                    "label": f"evaluation shard {j + 1}/{len(bounds)}",
-                    "proj": proj_path,
-                    "start": a,
-                    "rows": b - a,
+                    "header_len": header_len,
+                    "rank": rank,
                     "head": head_path,
                     "calibration": cal_path,
                     "default_head": default_head,
@@ -1171,44 +1532,57 @@ def evaluate_sharded(proj_path, n, shards, threads, chunk, head, calibration, de
                     "spec": stem + ".spec.json",
                     "threads": threads,
                     "chunk": chunk,
+                    "total_shards": len(chunk_lists),
+                    "ram_bytes": (ram_bytes // len(chunk_lists)) if ram_bytes is not None else None,
                     "watch_parent": True,
                 }
                 specs.append(spec)
+            del uniq
+            gc.collect()
+            pa.default_memory_pool().release_unused()
             per_shard = _run_shards(specs)
-            parts = []
+            values = np.empty(n_uniq, dtype=np.float64)
             for spec in specs:
                 v = np.load(spec["values"])
                 if v.shape != (spec["rows"],):
-                    raise SystemExit(f"{spec['label']} returned {v.shape[0]} values for "
-                                     f"{spec['rows']} sequences")
-                parts.append(v)
-            values = np.concatenate(parts) if parts else np.empty(0, dtype=np.float64)
+                    raise SystemExit(
+                        f"{spec['label']} returned {v.shape[0]} values for "
+                        f"{spec['rows']} sequences")
+                off = 0
+                for _, a, b in spec["chunks"]:
+                    take = b - a
+                    values[a:b] = v[off:off + take]
+                    off += take
+                del v
+            t_eval = max((p.get("evaluate", 0.0) for p in per_shard), default=0.0)
         finally:
-            shutil.rmtree(work, ignore_errors=True)
-    return values, per_shard
+            for extra in (ipc_path, head_path, cal_path):
+                if extra is not None:
+                    try:
+                        os.remove(extra)
+                    except OSError:
+                        pass
+            for spec in specs:
+                for key in ("values", "timings", "spec"):
+                    try:
+                        os.remove(spec[key])
+                    except OSError:
+                        pass
+    return values, per_shard, t_eval
 
 
-def predict_from_projections(uniq, held, calibration, chunk, cache_dir, default_dir=False,
-                             shards=1, shard_threads=None, scratch_base=None):
-    """Predict `uniq` from the base model's cached trunk projection, computing it once.
+def predict_from_projections(held, calibration, chunk, cache_dir, default_dir=False,
+                             shards=1, shard_threads=None, scratch_base=None,
+                             eval_threads=None, ram_bytes=None):
+    """Predict `held["uniq"]` from the base model's cached trunk projection, computing it once.
 
     Calibrated RT is `ridge(spline_h(head_h(proj(trunk(x)))))` over the selected heads, and
     only the head selection, the splines and the ridge depend on a run; `proj(trunk(x))`, 64
-    float32 per sequence, depends on the sequence and the model alone. So the projection is
-    computed on the first call over a sequence list (the same forward pass a plain
-    prediction makes), stored as `<cache_dir>/<key>/projections.npy`, and every later call
-    over the same list evaluates only the heads it needs from the factors: the multi-head
-    calibration's transform, or the default head for the base model. The key covers the
-    DeepLC version, the model file's bytes and the exact sequence list.
-
-    Returns `(values, record, timers)`, or `(None, record, None)` when the model has no
-    factored head, in which case the caller predicts as usual. Private DeepLC API:
-    `deeplc._factored.FactoredPredictionMatrix._projections` and
-    `_model_ops.supports_factored` were added in DeepLC 4.5.0 (`core._default_task_idx` is
-    older). DeepLC 4.4.x has neither; 4.5.0 is the engine's floor, so that is only a release
-    that moves them, and there the cache records why and the caller predicts as usual.
-    That is a warning when the configuration named the directory, and a plain line when it
-    is the engine's default (`default_dir`), which asks for the cache only where it works.
+    float32 per sequence, depends on the sequence and the model alone. On a miss, projections
+    are written via direct binary block I/O and heads are evaluated inline while each block
+    is hot in cache; on a hit, the `.npy` header is validated and heads are evaluated
+    in-process via direct block I/O with GIL-free compiled B-splines (no subprocesses, no
+    memory mapping).
     """
     notice = "projection cache (the engine's default, rt_im_train.deeplc_projection_cache = " \
              "\"auto\")" if default_dir else "WARNING: projection cache"
@@ -1226,6 +1600,10 @@ def predict_from_projections(uniq, held, calibration, chunk, cache_dir, default_
         print("%s: this model has no factored head; predicting as usual" % notice,
               flush=True)
         return None, {"used": False, "why": "no factored head"}, None
+    uniq = held["uniq"]
+    n_uniq = len(uniq)
+    eval_threads_resolved = max(
+        1, int(eval_threads if eval_threads is not None else (shards * (shard_threads or 1))))
     t0 = time.perf_counter()
     key = projection_cache_key(uniq, DEFAULT_MODEL)
     t_key = time.perf_counter() - t0
@@ -1246,21 +1624,25 @@ def predict_from_projections(uniq, held, calibration, chunk, cache_dir, default_
     timers = PredictTimers()
     hit = os.path.exists(path)
     t1 = time.perf_counter()
+
     def unusable(why):
         # The cache is an optimisation: whatever is wrong with it, predict as usual.
         print("%s: %s; predicting as usual" % (notice, why), flush=True)
         return None, {"used": False, "why": why}, None
 
     per_shard = None
+    values = None
+    t_eval = 0.0
+    t_proj = 0.0
+    eval_workers_used = 1
+    data_offset = 0
     if not hit:
-        need = len(uniq) * rank * 4 + 4096
+        need = n_uniq * rank * 4 + 4096
         try:
             os.makedirs(cache_dir, exist_ok=True)
             free = shutil.disk_usage(cache_dir).free
         except OSError as exc:
             return unusable("cannot use the directory %s (%s)" % (cache_dir, exc))
-        # Checked before the file exists: a memory-mapped write that runs out of disk
-        # kills the process (SIGBUS) instead of raising, so it must not be attempted.
         if free < need + (1 << 30):
             return unusable("%s has %.2f GB free and the projection needs %.2f GB plus 1 GB "
                             "of headroom" % (cache_dir, free / 1e9, need / 1e9))
@@ -1270,23 +1652,26 @@ def predict_from_projections(uniq, held, calibration, chunk, cache_dir, default_
             return unusable("cannot write to %s (%s)" % (cache_dir, exc))
         try:
             proj_path = os.path.join(work, "projections.npy")
-            proj = np.lib.format.open_memmap(proj_path, mode="w+", dtype=np.float32,
-                                             shape=(len(uniq), rank))
+            header_len = create_npy_file(proj_path, (n_uniq, rank), np.float32)
             if shards > 1:
-                # The file exists at its full size; the children fill it in place.
-                proj.flush()
-                del proj
-                print(f"projection cache miss: computing the projection of {len(uniq)} "
+                print(f"projection cache miss: computing the projection of {n_uniq} "
                       f"sequences in {shards} processes of {shard_threads} torch threads",
                       flush=True)
-                per_shard = project_sharded(uniq, shards, shard_threads, chunk, proj_path,
-                                            work)
+                uniq = None
+                values, per_shard, t_eval = project_sharded(
+                    held, shards, shard_threads, chunk, proj_path, header_len, rank, work,
+                    (emb, scale, shift), calibration, default_head, ram_bytes=ram_bytes)
             else:
-                compute_projections(uniq, model, chunk, proj, timers=timers)
-                proj.flush()
-                del proj
+                values, t_eval = compute_projections(
+                    uniq, model, chunk, proj_path, header_len=header_len, rank=rank,
+                    head=(emb, scale, shift), calibration=calibration,
+                    default_head=default_head, timers=timers,
+                    eval_threads=eval_threads_resolved, ram_bytes=ram_bytes)
+                uniq = model = None
+                gc.collect()
+                pa.default_memory_pool().release_unused()
             with open(os.path.join(work, "meta.json"), "w", encoding="utf-8") as fh:
-                json.dump({"key": key, "sequences": len(uniq), "rank": int(rank),
+                json.dump({"key": key, "sequences": n_uniq, "rank": int(rank),
                            "deeplc": getattr(deeplc, "__version__", ""),
                            "model": str(DEFAULT_MODEL), "chunk": chunk,
                            "shards": shards,
@@ -1305,35 +1690,39 @@ def predict_from_projections(uniq, held, calibration, chunk, cache_dir, default_
         except BaseException:
             shutil.rmtree(work, ignore_errors=True)
             raise
-    t_proj = time.perf_counter() - t1
-    if hit:
-        mark_used(final)
-    try:
-        proj = np.load(path, mmap_mode="r")
-        shape = proj.shape
-    except (OSError, ValueError) as exc:
-        proj, shape = None, "unreadable (%s)" % exc
-    if proj is None or shape != (len(uniq), rank):
-        # The key covers the exact sequence list, so this is a damaged entry. Set it aside
-        # (a later store rewrites the key; the engine's cache bound removes the leftover)
-        # and predict as usual rather than failing the run.
-        del proj
-        try:
-            os.replace(final, "%s.broken-%d-%d" % (final, os.getpid(), time.time_ns()))
-        except OSError:
-            pass
-        return unusable("%s holds %s, expected (%d, %d)" % (path, shape, len(uniq), rank))
-    t2 = time.perf_counter()
-    per_eval = None
-    if shards > 1:
-        del proj
-        values, per_eval = evaluate_sharded(
-            path, len(uniq), shards, shard_threads, chunk, (emb, scale, shift), calibration,
-            default_head, scratch_base or tempfile.gettempdir())
+        t_proj = max(0.0, (time.perf_counter() - t1) - t_eval)
     else:
-        values = evaluate_projections(proj, 0, len(uniq), (emb, scale, shift), calibration,
-                                      default_head, chunk)
-    t_eval = time.perf_counter() - t2
+        mark_used(final)
+        try:
+            shape, dtype, fortran_order, data_offset = read_npy_header(path)
+        except (OSError, ValueError) as exc:
+            shape, dtype, fortran_order, data_offset = "unreadable (%s)" % exc, None, False, 0
+        if shape != (n_uniq, rank) or dtype != np.dtype(np.float32) or fortran_order:
+            try:
+                os.replace(final, "%s.broken-%d-%d" % (final, os.getpid(), time.time_ns()))
+            except OSError:
+                pass
+            return unusable("%s holds %s, expected (%d, %d)" % (path, shape, n_uniq, rank))
+    # Cache entry is validated (or already evaluated inline on a miss); no fallback to plain
+    # prediction will occur. Release `uniq` and the base model copy before hit evaluation.
+    held["uniq"] = None
+    held["model"] = None
+    uniq = model = None
+    gc.collect()
+    pa.default_memory_pool().release_unused()
+    if hit:
+        t2 = time.perf_counter()
+        try:
+            values, eval_workers_used = evaluate_projections_file(
+                path, data_offset, n_uniq, rank, (emb, scale, shift), calibration,
+                default_head, chunk, eval_threads=eval_threads_resolved, ram_bytes=ram_bytes)
+        except (OSError, EOFError) as exc:
+            try:
+                os.replace(final, "%s.broken-%d-%d" % (final, os.getpid(), time.time_ns()))
+            except OSError:
+                pass
+            return unusable(str(exc))
+        t_eval = time.perf_counter() - t2
     record = {
         "used": True,
         "hit": bool(hit),
@@ -1346,42 +1735,128 @@ def predict_from_projections(uniq, held, calibration, chunk, cache_dir, default_
         # The processes a miss computed the projection in (0 on a hit), and their timings.
         "shards": 0 if hit else (shards if per_shard else 1),
         "per_shard": per_shard,
-        # The processes the heads were evaluated in, and their timings.
-        "evaluate_shards": shards if per_eval else 1,
-        "per_evaluate_shard": per_eval,
+        # In-process on a hit (1); inline in each projection shard on a sharded miss.
+        "evaluate_shards": 1 if hit else (shards if per_shard else 1),
+        "evaluate_threads": int(
+            eval_workers_used if hit else (shard_threads if per_shard else eval_threads_resolved)),
+        "per_evaluate_shard": None,
     }
     print(f"projection cache {'hit' if hit else 'written'}: {path} "
-          f"({len(uniq)} sequences; evaluate {t_eval:.1f}s)", flush=True)
+          f"({n_uniq} sequences; evaluate {t_eval:.1f}s)", flush=True)
     return values, record, timers
 
 
-def shard_plan(requested, budget, n_items, chunk, gpu):
+def _cgroup_memory_limit_bytes(cgroup_v2="/sys/fs/cgroup/memory.max",
+                               cgroup_v1="/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+    """Return the cgroup memory limit in bytes, or None when absent or uncapped."""
+    for path in (cgroup_v2, cgroup_v1):
+        try:
+            with open(path, encoding="ascii") as fh:
+                raw = fh.read().strip()
+        except OSError:
+            continue
+        if not raw or raw == "max":
+            continue
+        try:
+            val = int(raw)
+        except ValueError:
+            continue
+        if 0 < val < (1 << 60):
+            return val
+    return None
+
+
+def static_memory_bytes():
+    """Detect static host physical / cgroup RAM in bytes (never volatile free RAM)."""
+    phys = None
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MemoryStatusEx()
+            st.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                phys = int(st.ullTotalPhys) or None
+        except (AttributeError, OSError, ValueError):
+            phys = None
+    else:
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                phys = int(pages * page_size)
+        except (AttributeError, OSError, ValueError):
+            phys = None
+    cg = _cgroup_memory_limit_bytes()
+    if phys is not None and cg is not None:
+        return min(phys, cg)
+    return phys if phys is not None else cg
+
+
+def max_shards_for_ram(ram_bytes, chunk=PREDICT_CHUNK, n_items=None):
+    """Maximum concurrent shard processes allowed by static RAM `ram_bytes`."""
+    if ram_bytes is None:
+        return None
+    eff_chunk = min(int(chunk), int(n_items)) if n_items is not None else int(chunk)
+    eff_chunk = max(0, eff_chunk)
+    per_shard_gb = SHARD_BASE_MEM_GB + SHARD_CHUNK_MEM_GB * (eff_chunk / float(PREDICT_CHUNK))
+    ram_gb = float(ram_bytes) / float(1 << 30)
+    usable_gb = ram_gb * SHARD_RAM_FRACTION - SHARD_PARENT_RESERVE_GB
+    return max(1, int(usable_gb // per_shard_gb))
+
+
+def shard_plan(requested, budget, n_items, chunk, gpu, ram_bytes=None):
     """`(shards, threads per shard, why)` for the whole-library prediction.
 
     A deterministic function of the request, the thread budget (the prediction threads
-    after the cap) and the library, never of free memory, so two runs of one configuration
-    on one host split the same way. K = `requested`, or budget / SHARD_AUTO_THREADS when it
-    is 0, bounded by the budget (at least one thread per shard); each shard gets budget / K
-    threads, rounded down. The slices are whole chunks, so a library of fewer chunks than K
-    uses fewer shards at the same threads each, and a library of one chunk is predicted in
-    this process with the whole budget. A GPU is one device, so it always gets one process.
+    after the cap), the library, and optionally static host/cgroup RAM (`ram_bytes`),
+    never of free memory, so two runs of one configuration on one host split the same way.
+    K = `requested`, or budget / SHARD_AUTO_THREADS when it is 0, bounded by the budget
+    (at least one thread per shard) and static RAM; threads per shard are recomputed from
+    `used = min(k, n_chunks)` so cores are not stranded when fewer chunks than shards exist.
+    A GPU is one device, so it always gets one process.
     """
     if requested < 0:
         raise SystemExit(f"--shards must be >= 0, got {requested}")
     budget = max(1, int(budget))
     if gpu:
         return 1, budget, "a GPU is available, so one process"
-    k = requested if requested > 0 else max(1, budget // SHARD_AUTO_THREADS)
-    k = max(1, min(k, budget))
+    k_raw = requested if requested > 0 else max(1, budget // SHARD_AUTO_THREADS)
+    k = max(1, min(k_raw, budget))
+    why = (f"{k} requested" if requested > 0
+           else f"automatic: budget {budget} / {SHARD_AUTO_THREADS}")
+    k_ram = max_shards_for_ram(ram_bytes, chunk=chunk, n_items=n_items)
+    ram_capped = False
+    if k_ram is not None and k > k_ram:
+        k = max(1, k_ram)
+        ram_capped = True
     if k == 1:
+        if ram_capped:
+            ram_gb = float(ram_bytes) / float(1 << 30)
+            return 1, budget, f"one process (RAM cap: {ram_gb:.1f} GiB)"
         return 1, budget, "one process"
-    threads = max(1, budget // k)
     n_chunks = max(1, -(-n_items // chunk))
-    per = -(-n_chunks // min(k, n_chunks))
-    used = -(-n_chunks // per)
+    used = min(k, n_chunks)
     if used == 1:
         return 1, budget, f"{n_chunks} chunk(s) of {chunk}, so one process"
-    why = f"{k} requested" if requested > 0 else f"automatic: budget {budget} / {SHARD_AUTO_THREADS}"
+    # Recompute threads from `used` (PS-19): avoids stranding cores when used < k.
+    threads = max(1, budget // used)
+    if ram_capped:
+        ram_gb = float(ram_bytes) / float(1 << 30)
+        why += f", capped to {k} for {ram_gb:.1f} GiB RAM"
     if used < k:
         why += f", {used} used for {n_chunks} chunks of {chunk}"
     return used, threads, why
@@ -1389,34 +1864,49 @@ def shard_plan(requested, budget, n_items, chunk, gpu):
 
 def shard_bounds(n_items, shards, chunk):
     """Contiguous `(start, stop)` slices of `n_items`, every start a multiple of `chunk`."""
+    if n_items <= 0:
+        return [(0, 0)]
     n_chunks = max(1, -(-n_items // chunk))
-    per = -(-n_chunks // shards) * chunk
-    return [(a, min(a + per, n_items)) for a in range(0, n_items, per)]
+    used = max(1, min(int(shards), n_chunks))
+    base, extra = divmod(n_chunks, used)
+    out, c = [], 0
+    for j in range(used):
+        take = base + (1 if j < extra else 0)
+        out.append((c * chunk, min((c + take) * chunk, n_items)))
+        c += take
+    return out
 
 
-def predict_sharded(uniq, shards, threads, chunk, fitted, lib_out):
-    """Predict `uniq` in `shards` child processes and join the slices in order.
+def shard_chunks(n_items, shards, chunk):
+    """Round-robin `(start, stop)` chunk lists across `min(shards, n_chunks)` workers.
 
-    `fitted` holds the fitted `calibration` and the fine-tuned `model`, either of them None.
-    The calibration (pickled) or the model (`torch.save` of the module) is written once
-    and every child reads it, so no shard refits: a refit could select a different head at
-    rank 80 from last-bit differences in the reference predictions. The model is taken out
-    of `fitted` and released once it is on disk, so the parent does not hold a copy next
-    to the children's (the caller keeps no other reference). Each
-    child's slice starts at a multiple of `chunk` and it predicts in `chunk`-sized calls
-    from there, which are the calls the one process would have made. A child that exits
-    non-zero stops the others and fails the stage; nothing is written then.
-
-    The scratch directory beside `lib_out` is removed on every exit Python sees, and
-    SIGTERM (a Stop in the desktop application, a `kill`) is made one of them
-    (`exit_on_termination_signals`). A kill Python cannot see (SIGKILL, `taskkill /F`)
-    leaves it behind, so the directory and every file in it carry a `.tmp-<pid>` token,
-    which the desktop application's sweep of a stopped run removes. Each child watches a
-    pipe the parent holds on its stdin and ends itself when the parent is gone, whatever
-    ended it (`_exit_when_the_parent_exits`), so no shard keeps predicting for nobody.
-    There is no timeout: a slow shard on a large library cannot be told from a hung one.
+    Chunk `c` (`[c*chunk, min((c+1)*chunk, n_items))`) goes to shard `c % used`. Every
+    chunk matches single-process `range(0, n_items, chunk)` identically (preserving
+    DeepLC's per-chunk length bucketing bit-for-bit at equal threads/shard), while
+    interleaving short (low m/z) and long (high m/z) peptides across all shards to
+    eliminate peptide-length stragglers.
     """
-    bounds = shard_bounds(len(uniq), shards, chunk)
+    if n_items <= 0:
+        return [[]]
+    all_chunks = [(a, min(a + chunk, n_items)) for a in range(0, n_items, chunk)]
+    used = max(1, min(int(shards), len(all_chunks)))
+    return [all_chunks[j::used] for j in range(used)]
+
+
+def predict_sharded(shards, threads, chunk, fitted, lib_out):
+    """Predict `fitted["uniq"]` in `shards` child processes and scatter the slices in order.
+
+    `fitted` holds `uniq`, the fitted `calibration` and the fine-tuned `model`, either of
+    the last two None. The calibration (pickled) or the model (`torch.save` of the module)
+    is written once and every child reads it, so no shard refits. Sequences are written once
+    to a shared uncompressed Arrow IPC file (`write_uniq_ipc`) and assigned round-robin
+    (`shard_chunks`), so each child streams only its own `chunk`-sized batches. The model is
+    taken out of `fitted` and released once it is on disk, and `uniq` is taken out and
+    released once the shared IPC file is written, before any child starts.
+    """
+    uniq = fitted.pop("uniq")
+    n_uniq = len(uniq)
+    chunk_lists = shard_chunks(n_uniq, shards, chunk)
     base_dir = os.path.dirname(os.path.abspath(lib_out))
     token = f"tmp-{os.getpid()}"
     with exit_on_termination_signals():
@@ -1435,14 +1925,16 @@ def predict_sharded(uniq, shards, threads, chunk, fitted, lib_out):
                 torch.save(ft_model, model_path)
                 ft_model = None
                 gc.collect()
+            ipc_path = os.path.join(work, f"uniq.{token}.arrow")
+            write_uniq_ipc(uniq, ipc_path, chunk)
             specs = []
-            for j, (a, b) in enumerate(bounds):
+            for j, chunk_list in enumerate(chunk_lists):
                 stem = os.path.join(work, f"shard_{j:03d}.{token}")
-                pq.write_table(pa.table({"seq": uniq.slice(a, b - a)}), stem + ".seqs.parquet")
                 spec = {
                     "shard": j,
-                    "label": f"shard {j + 1}/{len(bounds)}",
-                    "seqs": stem + ".seqs.parquet",
+                    "label": f"shard {j + 1}/{len(chunk_lists)}",
+                    "seqs_ipc": ipc_path,
+                    "chunks": [[a // chunk, a, b] for a, b in chunk_list],
                     "out": stem + ".values.npy",
                     "timings": stem + ".timings.json",
                     "spec": stem + ".spec.json",
@@ -1450,20 +1942,27 @@ def predict_sharded(uniq, shards, threads, chunk, fitted, lib_out):
                     "chunk": chunk,
                     "calibration": cal_path,
                     "model": model_path,
-                    "rows": b - a,
+                    "rows": sum(b - a for a, b in chunk_list),
                     "watch_parent": True,
                 }
                 specs.append(spec)
+            del uniq
+            gc.collect()
+            pa.default_memory_pool().release_unused()
             per_shard = _run_shards(specs)
-            parts = []
+            values = np.empty(n_uniq, dtype=np.float64)
             for spec in specs:
                 v = np.load(spec["out"])
                 if v.shape != (spec["rows"],):
                     raise SystemExit(
                         f"prediction {spec['label']} returned {v.shape[0]} values for "
                         f"{spec['rows']} sequences; refusing to rewrite the library")
-                parts.append(v)
-            values = np.concatenate(parts) if parts else np.empty(0, dtype=np.float64)
+                off = 0
+                for _, a, b in spec["chunks"]:
+                    take = b - a
+                    values[a:b] = v[off:off + take]
+                    off += take
+                del v
         finally:
             shutil.rmtree(work, ignore_errors=True)
     return values, per_shard
@@ -1595,42 +2094,70 @@ def shard_main(spec_path):
         pass
     t0 = time.perf_counter()
     if spec.get("mode") == "projections":
-        # The base model's projection of this shard's rows, written into the parent's
-        # entry file at the shard's offset.
+        # The base model's projection of this shard's chunks, written directly to canonical
+        # row offsets in the parent's entry file, with inline head evaluation per chunk.
+        from deeplc._factored import FactoredPredictionMatrix
+
         model = load_base_model()
         t_load = time.perf_counter() - t0
-        uniq = pq.read_table(spec["seqs"]).column("seq").combine_chunks()
-        proj = np.load(spec["proj"], mmap_mode="r+")
-        timers = PredictTimers()
-        t1 = time.perf_counter()
-        compute_projections(uniq, model, int(spec["chunk"]), proj, start=int(spec["start"]),
-                            timers=timers, label=spec["label"] + ": ")
-        proj.flush()
-        del proj
-        featurisation, forward = timers.totals()
-        with open(spec["timings"], "w", encoding="utf-8") as fh:
-            json.dump({"shard": spec["shard"], "rows": len(uniq),
-                       "threads": torch.get_num_threads(), "model_load": round(t_load, 3),
-                       "project": round(time.perf_counter() - t1, 3),
-                       "featurisation": featurisation, "forward": forward}, fh)
-        return
-    if spec.get("mode") == "evaluate":
-        # The heads over this shard's rows of the entry's projection; no model is loaded.
-        h = np.load(spec["head"])
+        with np.load(spec["head"]) as h:
+            head = (h["embedding"], h["scale"], h["shift"])
         calibration = None
         if spec.get("calibration"):
             with open(spec["calibration"], "rb") as fh:
                 calibration = pickle.load(fh)
-        proj = np.load(spec["proj"], mmap_mode="r")
-        values = evaluate_projections(
-            proj, int(spec["start"]), int(spec["rows"]),
-            (h["embedding"], h["scale"], h["shift"]), calibration, spec.get("default_head"),
-            int(spec["chunk"]))
-        del proj
-        np.save(spec["values"], values)
+        default_head = spec.get("default_head")
+        compiled = _compile_multihead_calibration(calibration, head)
+        chunk = int(spec["chunk"])
+        chunks = spec["chunks"]
+        rank = int(spec["rank"])
+        header_len = int(spec["header_len"])
+        n_rows = int(spec["rows"])
+        total_shards = max(1, int(spec.get("total_shards", 1)))
+        eval_workers = _resolve_eval_workers(
+            int(spec["threads"]), compiled, min(chunk, max(1, n_rows)), max(1, len(chunks)),
+            ram_bytes=spec.get("ram_bytes"),
+            scratch_cap=max(256 << 20, EVAL_SCRATCH_CAP_BYTES // total_shards))
+        pool_cm = (concurrent.futures.ThreadPoolExecutor(max_workers=eval_workers)
+                   if compiled is not None and eval_workers > 1
+                   else contextlib.nullcontext())
+        shard_values = np.empty(n_rows, dtype=np.float64)
+        timers = PredictTimers()
+        t_eval = 0.0
+        off = 0
+        t1 = time.perf_counter()
+        with pa.OSFile(spec["seqs_ipc"], "rb") as ipc_src, \
+                open(spec["proj"], "r+b") as proj_fh, \
+                quiet_deeplc_progress(), timers.install(model), pool_cm as pool:
+            reader = pa.ipc.open_file(ipc_src)
+            for chunk_idx, row_start, _ in chunks:
+                batch = reader.get_batch(int(chunk_idx)).column(0).to_pylist()
+                m = deeplc.predict(batch, model=model, return_matrix=True)
+                if not isinstance(m, FactoredPredictionMatrix):
+                    raise TypeError("predict(return_matrix=True) returned %s, not factors"
+                                    % type(m).__name__)
+                block = np.ascontiguousarray(m._projections, dtype=np.float32)
+                if block.shape != (len(batch), rank):
+                    raise SystemExit(f"DeepLC returned projections of shape {block.shape} "
+                                     f"for {len(batch)} sequences")
+                write_npy_block(proj_fh, header_len, int(row_start), rank, block)
+                te = time.perf_counter()
+                shard_values[off:off + len(batch)] = evaluate_projection_block(
+                    block, head, calibration, default_head, compiled=compiled, pool=pool)
+                t_eval += time.perf_counter() - te
+                off += len(batch)
+                print(f"  {spec['label']}: projection {off}/{n_rows}", flush=True)
+                del batch, m, block
+                pa.default_memory_pool().release_unused()
+        t_project = max(0.0, (time.perf_counter() - t1) - t_eval)
+        np.save(spec["values"], shard_values)
+        featurisation, forward = timers.totals()
         with open(spec["timings"], "w", encoding="utf-8") as fh:
-            json.dump({"shard": spec["shard"], "rows": int(spec["rows"]),
-                       "evaluate": round(time.perf_counter() - t0, 3)}, fh)
+            json.dump({"shard": spec["shard"], "rows": off,
+                       "threads": torch.get_num_threads(), "model_load": round(t_load, 3),
+                       "project": round(t_project, 3),
+                       "evaluate": round(t_eval, 3),
+                       "featurisation": featurisation, "forward": forward}, fh)
         return
     if spec.get("model"):
         # A module saved whole by the parent from its own fine-tune; shards run only
@@ -1643,17 +2170,59 @@ def shard_main(spec_path):
     if spec.get("calibration"):
         with open(spec["calibration"], "rb") as fh:
             calibration = pickle.load(fh)
-    uniq = pq.read_table(spec["seqs"]).column("seq").combine_chunks()
+    ref_for_transform = ref_psms_for_transform(calibration, None)
+    n_rows = int(spec["rows"])
+    chunk = int(spec["chunk"])
+    values = np.empty(n_rows, dtype=np.float64)
+    timers = PredictTimers()
+    prefix = f"[{spec['label']}] " if spec.get("label") else ""
+    off = 0
     t1 = time.perf_counter()
-    values, timers = predict_values(uniq, model, calibration, int(spec["chunk"]),
-                                    label=spec["label"])
+
+    def _run_batch(batch):
+        nonlocal off
+        t_c = time.time()
+        if calibration is not None:
+            p = agg(deeplc.predict_and_calibrate(
+                batch, psm_list_reference=ref_for_transform, calibration=calibration,
+                model=model))
+        else:
+            p = agg(deeplc.predict(batch, model=model))
+        if len(p) != len(batch):
+            raise SystemExit(
+                f"DeepLC returned {len(p)} predictions for {len(batch)} peptidoforms in one "
+                f"batch; refusing to rewrite the library from a malformed response")
+        values[off:off + len(batch)] = p
+        off += len(batch)
+        dt = time.time() - t_c
+        rate = len(batch) / dt if dt > 0 else float("inf")
+        eta = (n_rows - off) / rate if rate > 0 else float("nan")
+        print(f"  {prefix}{off}/{n_rows}  {dt:.1f}s for this chunk "
+              f"({rate:.0f} peptidoforms/s, ETA {eta / 60:.1f} min)", flush=True)
+        del p
+        pa.default_memory_pool().release_unused()
+
+    with quiet_deeplc_progress(), timers.install(model):
+        if "seqs_ipc" in spec:
+            with pa.OSFile(spec["seqs_ipc"], "rb") as ipc_src:
+                reader = pa.ipc.open_file(ipc_src)
+                for chunk_idx, _, _ in spec["chunks"]:
+                    batch = reader.get_batch(int(chunk_idx)).column(0).to_pylist()
+                    _run_batch(batch)
+                    del batch
+        else:
+            pf = pq.ParquetFile(spec["seqs"])
+            for rb in pf.iter_batches(batch_size=chunk, columns=["seq"]):
+                batch = rb.column(0).to_pylist()
+                _run_batch(batch)
+                del batch
     t_predict = time.perf_counter() - t1
     np.save(spec["out"], values)
     featurisation, forward = timers.totals()
     with open(spec["timings"], "w", encoding="utf-8") as fh:
         json.dump({
             "shard": spec["shard"],
-            "rows": len(uniq),
+            "rows": off,
             "threads": torch.get_num_threads(),
             "model_load": round(t_load, 3),
             "predict": round(t_predict, 3),
@@ -1740,6 +2309,77 @@ def write_library(lib_in, lib_out, new):
                 flush(WRITE_ROW_GROUP)
         if n_buf:
             flush(n_buf)
+
+
+def write_library_positions(lib_in, lib_out, pos, val_f32, val_finite, n_uniq):
+    """Stream `lib_in` to `lib_out`, rewriting `predicted_irt` from `pos` and compact arrays.
+
+    Fuses `rewrite_positions` and `write_library` so neither `orig`, `new`, nor the full
+    table is materialized whole: only one `WRITE_ROW_GROUP` buffer and the scanner's
+    read-ahead live in memory at once. Byte-identical to `write_library(lib_in, lib_out,
+    rewrite_positions(...)[0])`. `val_finite` carries the float64 finiteness mask computed
+    before `val_f32 = values.astype(np.float32)` so extreme uncalibrated values (`1e40`)
+    retain the exact same classification and `float32` bits (`+inf`, counted as repredicted).
+    """
+    import pyarrow.dataset as ds
+
+    dset = ds.dataset(lib_in, format="parquet")
+    idx = dset.schema.get_field_index("predicted_irt")
+    n_rows = dset.count_rows()
+    if n_rows != len(pos):
+        raise SystemExit(f"{lib_in} changed while it was being predicted: "
+                         f"{n_rows} rows now, {len(pos)} when its sequences were read")
+    buf, n_buf, start = [], 0, 0
+    repredicted = no_prediction = non_standard = 0
+    t_rewrite = t_write = 0.0
+    with pq.ParquetWriter(lib_out, dset.schema.set(
+            idx, pa.field("predicted_irt", pa.float32()))) as writer:
+        def flush(rows):
+            nonlocal buf, n_buf, start, repredicted, no_prediction, non_standard
+            nonlocal t_rewrite, t_write
+            t0 = time.perf_counter()
+            table = pa.Table.from_batches(buf, schema=dset.schema)
+            rest = table.slice(rows)
+            head = table.slice(0, rows)
+            orig_col = head.column(idx).combine_chunks().to_numpy(zero_copy_only=False)
+            new_chunk = np.array(orig_col, dtype=np.float32, copy=True)
+            pos_chunk = pos[start:start + rows]
+            valid_pos = (pos_chunk >= 0) & (pos_chunk < n_uniq)
+            found_idx = np.flatnonzero(valid_pos)
+            n_found = int(found_idx.size)
+            if n_found:
+                p_found = pos_chunk[found_idx]
+                fin = val_finite[p_found]
+                n_good = int(fin.sum())
+                if n_good:
+                    new_chunk[found_idx[fin]] = val_f32[p_found[fin]]
+                repredicted += n_good
+                no_prediction += n_found - n_good
+            non_standard += rows - n_found
+            t1 = time.perf_counter()
+            t_rewrite += t1 - t0
+            writer.write_table(head.set_column(
+                idx, "predicted_irt", pa.array(new_chunk, pa.float32())))
+            t_write += time.perf_counter() - t1
+            start += rows
+            buf, n_buf = rest.to_batches(), rest.num_rows
+
+        for batch in dset.to_batches(batch_readahead=1, fragment_readahead=1,
+                                     use_threads=False):
+            buf.append(batch)
+            n_buf += batch.num_rows
+            while n_buf >= WRITE_ROW_GROUP:
+                flush(WRITE_ROW_GROUP)
+        if n_buf:
+            flush(n_buf)
+    summary = {
+        "rows": n_rows,
+        "repredicted": repredicted,
+        "retained_imported": non_standard + no_prediction,
+        "retained_non_standard": non_standard,
+        "retained_no_prediction": no_prediction,
+    }
+    return summary, t_rewrite, t_write
 
 
 def rewrite_positions(orig, pos, values, n_uniq):

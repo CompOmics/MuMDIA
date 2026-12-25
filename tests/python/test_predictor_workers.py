@@ -136,7 +136,7 @@ def test_ms2pip_worker_defers_its_heavy_imports_into_main():
 
 
 @pytest.mark.parametrize(
-    "script", ["ms2pip_worker.py", "deeplc_worker.py", "deeplc_finetune.py"]
+    "script", ["ms2pip_worker.py", "deeplc_worker.py", "deeplc_finetune.py", "peptdeep_worker.py"]
 )
 def test_workers_guard_main_for_the_windows_spawn_start_method(script):
     """Every predictor worker needs an `if __name__ == "__main__"` guard.
@@ -205,20 +205,19 @@ def test_ms2pip_worker_flattens_predictions_like_the_per_fragment_loop():
         Res("13", {"b": np.array([]), "y": None}),
     ]
     ids, ions, ords, chgs, ints = module.fragment_rows(results)
-    assert ids.tolist() == [7, 7, 7, 9]
-    assert ions.tolist() == [0, 0, 1, 1]
-    assert ords.tolist() == [1, 2, 1, 1]
-    assert chgs.tolist() == [1, 1, 1, 1]
+    assert ids.tolist() == [7, 7, 9]
+    assert ions.tolist() == [0, 0, 1]
+    assert ords.tolist() == [1, 2, 1]
+    assert chgs.tolist() == [1, 1, 1]
     expected = np.clip(
-        np.power(2.0, np.array([-1.0, 0.0, -20.0, 2.0])) - 0.001, 0.0, None
+        np.power(2.0, np.array([-1.0, 0.0, 2.0])) - 0.001, 0.0, None
     ).astype(np.float32)
     assert ints.dtype == np.float32
     assert np.array_equal(ints, expected)
-    assert ints[2] == 0.0, "2**-20 - 0.001 is negative and must clip to 0"
 
     tbl = module.to_table(ids, ions, ords, chgs, ints)
     assert tbl.schema.field("ion_type").type == pa.string()
-    assert tbl.column("ion_type").to_pylist() == ["b", "b", "y", "y"]
+    assert tbl.column("ion_type").to_pylist() == ["b", "b", "y"]
     assert tbl.schema.field("id").type == pa.uint32()
     assert tbl.schema.field("frag_charge").type == pa.int32()
     assert tbl.schema.field("intensity").type == pa.float32()
@@ -373,8 +372,9 @@ def test_peptdeep_worker_translates_proforma_to_alphabase():
 
 
 def _fragment_rows_reference(module, precursor_df, intensity_df):
-    """The per-precursor loop `fragment_rows` replaced, kept as the definition of its
-    output order: precursor, then the four series, then position."""
+    """Per-precursor reference for the PS-21 filtering contract: drop finite <= 0.0, keep
+    > 0.0 and non-finite intensities, and emit one (b, 1, 2, +0.0) sentinel per width > 0
+    precursor lacking any kept charge-2 row."""
     np = pytest.importorskip("numpy")
     ids, ions, ords, chgs, ints = [], [], [], [], []
     vals = {c: intensity_df[c].to_numpy(dtype=np.float32) for c in module.FRAG_TYPES}
@@ -386,18 +386,49 @@ def _fragment_rows_reference(module, precursor_df, intensity_df):
         if width <= 0:
             continue
         pos = np.arange(width, dtype=np.int32)
+        has_z2 = False
         for col, code, charge in module.SERIES:
-            ids.append(np.full(width, rid, dtype=np.uint32))
-            ions.append(np.full(width, code, dtype=np.int8))
-            ords.append(pos + 1 if code == 0 else np.int32(n_aa) - 1 - pos)
-            chgs.append(np.full(width, charge, dtype=np.int32))
-            ints.append(vals[col][int(start):int(stop)])
+            sl = vals[col][int(start):int(stop)]
+            keep = (sl > 0.0) | ~np.isfinite(sl)
+            if not keep.any():
+                continue
+            if charge == 2:
+                has_z2 = True
+            k = np.flatnonzero(keep)
+            ids.append(np.full(k.size, rid, dtype=np.uint32))
+            ions.append(np.full(k.size, code, dtype=np.int8))
+            ords.append(pos[k] + 1 if code == 0 else np.int32(n_aa) - 1 - pos[k])
+            chgs.append(np.full(k.size, charge, dtype=np.int32))
+            ints.append(sl[k])
+        if not has_z2:
+            ids.append(np.array([rid], dtype=np.uint32))
+            ions.append(np.array([0], dtype=np.int8))
+            ords.append(np.array([1], dtype=np.int32))
+            chgs.append(np.array([2], dtype=np.int32))
+            ints.append(np.array([0.0], dtype=np.float32))
     return tuple(np.concatenate(x) for x in (ids, ions, ords, chgs, ints))
 
 
+def _rows_bit_map(parts):
+    """Map (id, ion, ordinal, charge) -> float32 uint32 bit pattern, asserting uniqueness."""
+    import numpy as np
+
+    ids, ions, ords, chgs, ints = parts
+    bits = ints.view(np.uint32)
+    out = {}
+    for rid, ion, ordinal, charge, b in zip(
+        ids.tolist(), ions.tolist(), ords.tolist(), chgs.tolist(), bits.tolist()
+    ):
+        key = (rid, ion, ordinal, charge)
+        assert key not in out, f"duplicate key {key}"
+        out[key] = b
+    return out
+
+
 def test_peptdeep_fragment_rows_matches_the_per_precursor_loop():
-    """The vectorised flattening writes exactly the rows, order and dtypes of the loop,
-    on shuffled slices and precursors without fragments."""
+    """The vectorised flattening matches the PS-21 reference on dtypes, row count, key
+    uniqueness, and exact float32 bit patterns across zeros, negatives, non-finite values,
+    zero-z2, all-zero, shuffled slices, and zero-width precursors."""
     np = pytest.importorskip("numpy")
     pd = pytest.importorskip("pandas")
     module = _load_peptdeep_worker()
@@ -417,12 +448,242 @@ def test_peptdeep_fragment_rows_matches_the_per_precursor_loop():
         "frag_start_idx": start,
         "frag_stop_idx": start + width,
     })
-    inten = pd.DataFrame({c: rng.random(cur).astype(np.float32) for c in module.FRAG_TYPES})
+    data = {c: rng.random(cur).astype(np.float32) for c in module.FRAG_TYPES}
+    # Seed exact 0.0, -0.0, negative finite, NaN, +inf, -inf across series.
+    for c in module.FRAG_TYPES:
+        r = rng.random(cur)
+        data[c][r < 0.15] = np.float32(0.0)
+        data[c][(r >= 0.15) & (r < 0.20)] = np.float32(-0.0)
+        data[c][(r >= 0.20) & (r < 0.25)] = np.float32(-0.5)
+        data[c][(r >= 0.25) & (r < 0.255)] = np.float32(np.nan)
+        data[c][(r >= 0.255) & (r < 0.26)] = np.float32(np.inf)
+        data[c][(r >= 0.26) & (r < 0.265)] = np.float32(-np.inf)
+    # Seed explicit zero-z2 and all-zero precursors among width > 0 rows.
+    nonzero_idx = np.flatnonzero(width > 0)
+    for i in nonzero_idx[:20]:
+        s, e = int(start[i]), int(start[i] + width[i])
+        data["b_z2"][s:e] = np.float32(0.0)
+        data["y_z2"][s:e] = np.float32(-0.25)
+    for i in nonzero_idx[20:40]:
+        s, e = int(start[i]), int(start[i] + width[i])
+        for c in module.FRAG_TYPES:
+            data[c][s:e] = np.float32(0.0)
+    inten = pd.DataFrame(data)
     got = module.fragment_rows(pre, inten)
     want = _fragment_rows_reference(module, pre, inten)
+    assert got[0].size == want[0].size
     for g, w in zip(got, want):
         assert g.dtype == w.dtype
-        np.testing.assert_array_equal(g, w)
+    assert _rows_bit_map(got) == _rows_bit_map(want)
+
+
+def test_peptdeep_fragment_rows_drops_nonpositive_preserves_nonfinite_and_emits_z2_sentinel():
+    """PS-21 contract on both contiguous and shuffled slices for the five edge classes."""
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+    module = _load_peptdeep_worker()
+
+    # Five precursors: widths 2, 2, 2, 2, 0 -> 8 total intensity rows.
+    base_rows = {
+        "b_z1": np.array([0.2, -0.0, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        "b_z2": np.array([-0.5, 0.4, -0.5, 0.0, 0.0, 0.0, np.nan, 0.0], dtype=np.float32),
+        "y_z1": np.array([0.0, 0.6, 0.7, -0.2, 0.0, 0.0, -np.inf, 0.0], dtype=np.float32),
+        "y_z2": np.array([0.0, 0.0, 0.0, -0.0, 0.0, 0.0, 0.0, np.inf], dtype=np.float32),
+    }
+    base_pre = [
+        (10, 3, 0, 2),  # 1: normal positive z1 & z2, finite <= 0 dropped, no sentinel
+        (20, 3, 2, 4),  # 2: zero-z2 (with negative b_z2[0]), single (b, 1, 2, +0.0) sentinel
+        (30, 3, 4, 6),  # 3: all-zero width > 0, ONLY (b, 1, 2, +0.0) sentinel
+        (40, 3, 6, 8),  # 4: non-finite (b1^2=NaN, y2^1=-inf, y1^2=+inf), NO duplicate sentinel
+        (50, 1, 8, 8),  # 5: width == 0, 0 rows
+    ]
+    pos_zero = np.float32(0.0).view(np.uint32).item()
+
+    for shuffled in (False, True):
+        if not shuffled:
+            pre = pd.DataFrame(base_pre, columns=["mumdia_id", "nAA", "frag_start_idx", "frag_stop_idx"])
+            inten = pd.DataFrame(base_rows)
+        else:
+            perm = [3, 0, 4, 2, 1]
+            cur = 0
+            new_pre = []
+            new_inten = {c: np.empty(8, dtype=np.float32) for c in module.FRAG_TYPES}
+            for idx in perm:
+                rid, naa, s, e = base_pre[idx]
+                w = e - s
+                for c in module.FRAG_TYPES:
+                    new_inten[c][cur:cur + w] = base_rows[c][s:e]
+                new_pre.append((rid, naa, cur, cur + w))
+                cur += w
+            pre = pd.DataFrame(new_pre, columns=["mumdia_id", "nAA", "frag_start_idx", "frag_stop_idx"])
+            inten = pd.DataFrame(new_inten)
+
+        got = module.fragment_rows(pre, inten)
+        m = _rows_bit_map(got)
+        # 1: normal precursor
+        assert m[(10, 0, 1, 1)] == np.float32(0.2).view(np.uint32).item()
+        assert m[(10, 0, 2, 2)] == np.float32(0.4).view(np.uint32).item()
+        assert m[(10, 1, 1, 1)] == np.float32(0.6).view(np.uint32).item()
+        assert {k for k in m if k[0] == 10} == {(10, 0, 1, 1), (10, 0, 2, 2), (10, 1, 1, 1)}
+        # 2: zero-z2 precursor -> single +0.0 sentinel at (b, 1, 2)
+        assert {k for k in m if k[0] == 20} == {(20, 0, 1, 1), (20, 1, 2, 1), (20, 0, 1, 2)}
+        assert m[(20, 0, 1, 2)] == pos_zero == 0
+        # 3: all-zero precursor -> ONLY +0.0 sentinel
+        assert {k for k in m if k[0] == 30} == {(30, 0, 1, 2)}
+        assert m[(30, 0, 1, 2)] == pos_zero == 0
+        # 4: non-finite precursor -> all 3 non-finite rows preserved, no duplicate sentinel
+        assert {k for k in m if k[0] == 40} == {(40, 0, 1, 2), (40, 1, 2, 1), (40, 1, 1, 2)}
+        assert np.isnan(np.uint32(m[(40, 0, 1, 2)]).view(np.float32))
+        assert np.uint32(m[(40, 1, 2, 1)]).view(np.float32) == np.float32(-np.inf)
+        assert np.uint32(m[(40, 1, 1, 2)]).view(np.float32) == np.float32(np.inf)
+        # 5: width == 0 -> 0 rows
+        assert not any(k[0] == 50 for k in m)
+
+
+def test_peptdeep_worker_main_uses_atomic_output_and_handles_zero_kept_and_mixed_supported(
+    monkeypatch, tmp_path
+):
+    """Stubbed peptdeep/alphabase/torch test of `main()` atomic output, empty-kept table,
+    mixed supported/unsupported `int32` `take`, and error cleanup."""
+    import sys
+    import types
+
+    import numpy as np
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    module = _load_peptdeep_worker()
+    behavior = {"fail": False}
+
+    class FakeModelManager:
+        def __init__(self, device="gpu"):
+            self.ms2_model = types.SimpleNamespace(device="cpu")
+
+        def load_installed_models(self, model):
+            pass
+
+        def predict_all(self, df, predict_items, frag_types, multiprocessing, process_num):
+            if behavior["fail"]:
+                raise RuntimeError("boom inside predict_all")
+            pre_rows = []
+            inten_rows = {c: [] for c in frag_types}
+            cur = 0
+            for idx, row in df.iterrows():
+                n_aa = len(row["sequence"])
+                w = n_aa - 1
+                pre_rows.append((int(row["mumdia_id"]), n_aa, cur, cur + w))
+                if int(row["mumdia_id"]) == 11:
+                    # Positive z1, all zero z2 -> expects sentinel (b, 1, 2, 0.0).
+                    inten_rows["b_z1"].extend([0.5] + [0.0] * (w - 1))
+                    inten_rows["b_z2"].extend([0.0] * w)
+                    inten_rows["y_z1"].extend([0.0] * w)
+                    inten_rows["y_z2"].extend([0.0] * w)
+                else:
+                    # Positive z1 & z2 -> zeros dropped, no sentinel.
+                    inten_rows["b_z1"].extend([0.2] + [0.0] * (w - 1))
+                    inten_rows["b_z2"].extend([0.0] * w)
+                    inten_rows["y_z1"].extend([0.3] + [0.0] * (w - 1))
+                    inten_rows["y_z2"].extend([0.4] + [0.0] * (w - 1))
+                cur += w
+            pre = pd.DataFrame(
+                pre_rows, columns=["mumdia_id", "nAA", "frag_start_idx", "frag_stop_idx"]
+            )
+            return {
+                "precursor_df": pre,
+                "fragment_intensity_df": pd.DataFrame(inten_rows, dtype=np.float32),
+            }
+
+    fake_torch = types.SimpleNamespace(
+        __version__="0.0-stub", cuda=types.SimpleNamespace(is_available=lambda: False)
+    )
+    fake_mod_df = pd.DataFrame(index=["Carbamidomethyl@C"])
+    fake_settings = {"model_mgr": {"instrument_group": ["Lumos"]}}
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "alphabase", types.ModuleType("alphabase"))
+    monkeypatch.setitem(sys.modules, "alphabase.constants", types.ModuleType("alphabase.constants"))
+    monkeypatch.setitem(
+        sys.modules,
+        "alphabase.constants.modification",
+        types.SimpleNamespace(MOD_DF=fake_mod_df),
+    )
+    monkeypatch.setitem(sys.modules, "peptdeep", types.ModuleType("peptdeep"))
+    monkeypatch.setitem(
+        sys.modules,
+        "peptdeep.pretrained_models",
+        types.SimpleNamespace(ModelManager=FakeModelManager),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "peptdeep.settings",
+        types.SimpleNamespace(global_settings=fake_settings),
+    )
+    monkeypatch.setenv("MUMDIA_PEPTDEEP_DEVICE", "cpu")
+    monkeypatch.delenv("MUMDIA_MODEL_DIR", raising=False)
+
+    # (a) All-unsupported input writes valid 0-row OUT_SCHEMA parquet atomically.
+    inp_empty = tmp_path / "all_bad.parquet"
+    out_empty = tmp_path / "all_bad_out.parquet"
+    pq.write_table(
+        pa.table({
+            "id": pa.array([1, 2], pa.uint32()),
+            "peptidoform": pa.array(["PEPT[+79.96]IDE", "BAD["], pa.string()),
+            "charge": pa.array([2, 3], pa.int32()),
+        }),
+        inp_empty,
+    )
+    monkeypatch.setattr(sys, "argv", ["peptdeep_worker.py", str(inp_empty), str(out_empty)])
+    module.main()
+    empty_tbl = pq.read_table(out_empty)
+    assert empty_tbl.num_rows == 0
+    assert empty_tbl.schema == module.OUT_SCHEMA
+    assert not list(tmp_path.glob(f"{out_empty.name}.tmp-*"))
+
+    # (b) Mixed supported/unsupported input exercises int32 kept + take + PS-21 filter.
+    inp_mix = tmp_path / "mix.parquet"
+    out_mix = tmp_path / "mix_out.parquet"
+    pq.write_table(
+        pa.table({
+            "id": pa.array([10, 11, 12], pa.uint32()),
+            "peptidoform": pa.array(["PEPT[+57.02]K", "ACDE", "FGHI"], pa.string()),
+            "charge": pa.array([2, 2, 3], pa.int32()),
+        }),
+        inp_mix,
+    )
+    monkeypatch.setattr(sys, "argv", ["peptdeep_worker.py", str(inp_mix), str(out_mix)])
+    module.main()
+    mix_tbl = pq.read_table(out_mix)
+    assert mix_tbl.schema == module.OUT_SCHEMA
+    rows = {
+        (rid, ion, ordinal, chg): val
+        for rid, ion, ordinal, chg, val in zip(
+            mix_tbl.column("id").to_pylist(),
+            mix_tbl.column("ion_type").to_pylist(),
+            mix_tbl.column("ordinal").to_pylist(),
+            mix_tbl.column("frag_charge").to_pylist(),
+            mix_tbl.column("intensity").to_pylist(),
+        )
+    }
+    assert set(rows) == {
+        (11, "b", 1, 1),
+        (11, "b", 1, 2),
+        (12, "b", 1, 1),
+        (12, "y", 3, 1),
+        (12, "y", 3, 2),
+    }
+    assert rows[(11, "b", 1, 2)] == 0.0
+    assert 10 not in {k[0] for k in rows}
+    assert not list(tmp_path.glob(f"{out_mix.name}.tmp-*"))
+
+    # (c) Exception inside predict_all leaves no output file and no .tmp-* leftover.
+    out_fail = tmp_path / "fail_out.parquet"
+    behavior["fail"] = True
+    monkeypatch.setattr(sys, "argv", ["peptdeep_worker.py", str(inp_mix), str(out_fail)])
+    with pytest.raises(RuntimeError, match="boom inside predict_all"):
+        module.main()
+    assert not out_fail.exists()
+    assert not list(tmp_path.glob(f"{out_fail.name}.tmp-*"))
 
 
 def test_peptdeep_worker_refuses_a_mass_delta_rather_than_guessing():
@@ -497,10 +758,10 @@ def test_peptdeep_worker_maps_fragment_rows_to_ordinals():
     # y counts from the other end: row 0 is y(n-1) = y4, row 3 is y1.
     assert table[("y", 4, 1)] == 0.5 and table[("y", 1, 1)] == 0.8
     assert table[("y", 4, 2)] == 0.9
-    # Zeros are kept: dropping a precursor's whole charge-2 series would make the
-    # engine treat the model as charge-1-only.
-    assert table[("b", 1, 2)] == 0.0
-    assert len(table) == 4 * width
+    # Finite <= 0.0 rows are dropped; y4^2 = 0.9 already supplies charge-2 coverage, so
+    # no (b, 1, 2, 0.0) sentinel is emitted.
+    assert ("b", 1, 2) not in table
+    assert len(table) == 9
 
     arrow = module.to_table((ids, ions, ords, chgs, ints))
     assert arrow.schema.field("ion_type").type == pa.string(), "utf8, not dictionary"
@@ -937,3 +1198,1389 @@ def test_ms2pip_worker_writes_the_predictions_chunk_by_chunk(monkeypatch, tmp_pa
     assert got.num_rows == 3 * 7 + 3 * 8
     assert got.equals(want)
     assert got.schema.equals(module.to_table(*module.fragment_rows([])).schema)
+
+
+# ------------------------------------------------ PS-20 / PS-23 sizing & pools
+
+
+def test_peptdeep_worker_plan_cpu_execution_bounds_workers_by_cores_and_ram():
+    """`plan_cpu_execution` caps workers by both physical cores and available RAM and
+    guarantees `workers * threads_per_worker <= core_budget`."""
+    module = _load_peptdeep_worker()
+    gib = 1 << 30
+    assert module.plan_cpu_execution(1, phys_cores=64, avail_ram_bytes=256 * gib) == (1, 1, 1)
+    assert module.plan_cpu_execution(4, phys_cores=4, avail_ram_bytes=16 * gib) == (1, 4, 4)
+    assert module.plan_cpu_execution(128, phys_cores=64, avail_ram_bytes=256 * gib) == (8, 8, 64)
+    assert module.plan_cpu_execution(128, phys_cores=64, avail_ram_bytes=6 * gib) == (2, 32, 64)
+    assert module.plan_cpu_execution(64, phys_cores=64, avail_ram_bytes=3 * gib) == (1, 64, 64)
+    assert module.plan_cpu_execution(32, phys_cores=32, avail_ram_bytes=None) == (4, 8, 32)
+    for asked in (1, 2, 3, 4, 7, 8, 16, 32, 64, 128):
+        for phys in (1, 2, 4, 8, 16, 64):
+            for ram in (None, 1 * gib, 4 * gib, 8 * gib, 64 * gib):
+                w, tpw, budget = module.plan_cpu_execution(asked, phys_cores=phys, avail_ram_bytes=ram)
+                assert 1 <= w <= module.PEPTDEEP_MAX_CPU_WORKERS
+                assert tpw >= 1
+                assert w * tpw <= budget
+
+
+def test_peptdeep_worker_persistent_cpu_pool_reused_across_chunks_and_pins_threads(
+    monkeypatch, tmp_path
+):
+    """One persistent pool is created across all chunks, thread env vars are overwritten
+    before spawn, `torch.set_num_threads` is pinned, `predict_all` never spawns internal
+    pools, PS-21 output is exact, and failures terminate/join the pool and clean up."""
+    import os
+    import sys
+    import types
+
+    import numpy as np
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from _lib_io import THREAD_ENV_VARS
+
+    module = _load_peptdeep_worker()
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        monkeypatch.setenv(var, "128")
+
+    state = {"fail": False, "torch_intra": [], "torch_interop": [], "predict_calls": []}
+
+    class FakeModelManager:
+        def __init__(self, device="gpu"):
+            self.ms2_model = types.SimpleNamespace(device="cpu")
+
+        def load_installed_models(self, model):
+            pass
+
+        def predict_all(self, df, predict_items, frag_types, multiprocessing, process_num):
+            state["predict_calls"].append((multiprocessing, process_num, len(df)))
+            if state["fail"]:
+                raise RuntimeError("boom in worker predict_all")
+            pre_rows = []
+            inten_rows = {c: [] for c in frag_types}
+            cur = 0
+            for _, row in df.iterrows():
+                rid = int(row["mumdia_id"])
+                n_aa = len(row["sequence"])
+                w = n_aa - 1
+                pre_rows.append((rid, n_aa, cur, cur + w))
+                if rid % 3 == 0:
+                    # Zero z2 -> expects single (b, 1, 2, 0.0) sentinel.
+                    inten_rows["b_z1"].extend([0.5] + [0.0] * (w - 1))
+                    inten_rows["b_z2"].extend([0.0] * w)
+                    inten_rows["y_z1"].extend([0.0] * w)
+                    inten_rows["y_z2"].extend([0.0] * w)
+                else:
+                    inten_rows["b_z1"].extend([0.2] + [0.0] * (w - 1))
+                    inten_rows["b_z2"].extend([0.0] * w)
+                    inten_rows["y_z1"].extend([0.3] + [0.0] * (w - 1))
+                    inten_rows["y_z2"].extend([0.4] + [0.0] * (w - 1))
+                cur += w
+            pre = pd.DataFrame(
+                pre_rows, columns=["mumdia_id", "nAA", "frag_start_idx", "frag_stop_idx"]
+            )
+            return {
+                "precursor_df": pre,
+                "fragment_intensity_df": pd.DataFrame(inten_rows, dtype=np.float32),
+            }
+
+    fake_torch = types.SimpleNamespace(
+        __version__="0.0-stub",
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        set_num_threads=lambda n: state["torch_intra"].append(n),
+        set_num_interop_threads=lambda n: state["torch_interop"].append(n),
+    )
+    fake_mod_df = pd.DataFrame(index=["Carbamidomethyl@C"])
+    fake_settings = {"model_mgr": {"instrument_group": ["Lumos"]}}
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "alphabase", types.ModuleType("alphabase"))
+    monkeypatch.setitem(sys.modules, "alphabase.constants", types.ModuleType("alphabase.constants"))
+    monkeypatch.setitem(
+        sys.modules,
+        "alphabase.constants.modification",
+        types.SimpleNamespace(MOD_DF=fake_mod_df),
+    )
+    monkeypatch.setitem(sys.modules, "peptdeep", types.ModuleType("peptdeep"))
+    monkeypatch.setitem(
+        sys.modules,
+        "peptdeep.pretrained_models",
+        types.SimpleNamespace(ModelManager=FakeModelManager),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "peptdeep.settings",
+        types.SimpleNamespace(global_settings=fake_settings),
+    )
+    monkeypatch.setenv("MUMDIA_PEPTDEEP_DEVICE", "cpu")
+    monkeypatch.delenv("MUMDIA_MODEL_DIR", raising=False)
+    monkeypatch.setattr(module, "CHUNK_ROWS", 10)
+    monkeypatch.setattr(module, "MIN_MP_ROWS", 5)
+    monkeypatch.setattr(module, "MIN_SLICE_ROWS", 2)
+    monkeypatch.setattr(module, "plan_cpu_execution", lambda asked: (3, 2, 6))
+
+    pools = []
+
+    class FakePool:
+        def __init__(self, init_fn, initargs):
+            self.closed = 0
+            self.joined = 0
+            self.terminated = 0
+            self.inits = 1
+            init_fn(*initargs)
+
+        def imap(self, fn, tasks):
+            for task in tasks:
+                yield fn(task)
+
+        def close(self):
+            self.closed += 1
+
+        def join(self):
+            self.joined += 1
+
+        def terminate(self):
+            self.terminated += 1
+
+    def fake_create_pool(workers, model, nce, instrument, threads_per_worker, model_home):
+        assert workers == 3 and threads_per_worker == 2
+        for var in THREAD_ENV_VARS:
+            assert os.environ[var] == "2", f"{var} was {os.environ.get(var)!r}"
+        p = FakePool(
+            module._peptdeep_worker_init,
+            (model, nce, instrument, threads_per_worker, model_home),
+        )
+        pools.append(p)
+        return p
+
+    monkeypatch.setattr(module, "_create_cpu_pool", fake_create_pool)
+
+    # 25 rows: 2 unsupported (ids 1, 14) -> 23 supported -> 3 chunks (10, 10, 3).
+    pforms = [
+        "PEPT[+57.02]K" if i in (1, 14) else ("ACDE" if i % 2 == 0 else "FGHI")
+        for i in range(25)
+    ]
+    inp = tmp_path / "mp_in.parquet"
+    out = tmp_path / "mp_out.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array(list(range(25)), pa.uint32()),
+                "peptidoform": pa.array(pforms, pa.string()),
+                "charge": pa.array([2] * 25, pa.int32()),
+            }
+        ),
+        inp,
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["peptdeep_worker.py", str(inp), str(out), "generic", "30", "Lumos", "6"]
+    )
+    module.main()
+
+    assert len(pools) == 1
+    assert pools[0].inits == 1
+    assert pools[0].closed == 1 and pools[0].joined == 1 and pools[0].terminated == 0
+    assert 2 in state["torch_intra"]
+    assert state["torch_interop"] == [1]
+    assert all(mp is False and pn == 1 for mp, pn, _ in state["predict_calls"])
+
+    got = pq.read_table(out)
+    assert got.schema == module.OUT_SCHEMA
+    row_map = {
+        (rid, ion, ordinal, chg): val
+        for rid, ion, ordinal, chg, val in zip(
+            got.column("id").to_pylist(),
+            got.column("ion_type").to_pylist(),
+            got.column("ordinal").to_pylist(),
+            got.column("frag_charge").to_pylist(),
+            got.column("intensity").to_pylist(),
+        )
+    }
+    supported_ids = [i for i in range(25) if i not in (1, 14)]
+    assert {k[0] for k in row_map} == set(supported_ids)
+    for rid in supported_ids:
+        if rid % 3 == 0:
+            assert {k for k in row_map if k[0] == rid} == {(rid, "b", 1, 1), (rid, "b", 1, 2)}
+            assert row_map[(rid, "b", 1, 2)] == 0.0
+        else:
+            assert {k for k in row_map if k[0] == rid} == {
+                (rid, "b", 1, 1),
+                (rid, "y", 3, 1),
+                (rid, "y", 3, 2),
+            }
+    assert not list(tmp_path.glob(f"{out.name}.tmp-*"))
+
+    # Failure inside worker predict_all terminates and joins the pool, leaving no output/tmp.
+    pools.clear()
+    state["fail"] = True
+    out_fail = tmp_path / "mp_fail.parquet"
+    monkeypatch.setattr(
+        sys, "argv", ["peptdeep_worker.py", str(inp), str(out_fail), "generic", "30", "Lumos", "6"]
+    )
+    with pytest.raises(RuntimeError, match="boom in worker predict_all"):
+        module.main()
+    assert len(pools) == 1
+    assert pools[0].terminated == 1 and pools[0].joined == 1
+    assert not out_fail.exists()
+    assert not list(tmp_path.glob(f"{out_fail.name}.tmp-*"))
+
+
+def test_peptdeep_worker_single_process_pins_threads_and_never_uses_internal_mp(
+    monkeypatch, tmp_path
+):
+    """Single-process CPU execution (`asked=1`, `n_kept >= MIN_MP_ROWS`) never spawns a pool,
+    pins BLAS/OMP env and torch threads to 1, and always passes `multiprocessing=False`."""
+    import os
+    import sys
+    import types
+
+    import numpy as np
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from _lib_io import THREAD_ENV_VARS
+
+    module = _load_peptdeep_worker()
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        monkeypatch.setenv(var, "64")
+
+    calls = []
+    torch_intra = []
+
+    class FakeModelManager:
+        def __init__(self, device="gpu"):
+            self.ms2_model = types.SimpleNamespace(device="cpu")
+
+        def load_installed_models(self, model):
+            pass
+
+        def predict_all(self, df, predict_items, frag_types, multiprocessing, process_num):
+            calls.append((multiprocessing, process_num))
+            pre_rows = []
+            inten_rows = {c: [] for c in frag_types}
+            cur = 0
+            for _, row in df.iterrows():
+                n_aa = len(row["sequence"])
+                w = n_aa - 1
+                pre_rows.append((int(row["mumdia_id"]), n_aa, cur, cur + w))
+                inten_rows["b_z1"].extend([0.5] * w)
+                inten_rows["b_z2"].extend([0.0] * w)
+                inten_rows["y_z1"].extend([0.0] * w)
+                inten_rows["y_z2"].extend([0.2] * w)
+                cur += w
+            pre = pd.DataFrame(
+                pre_rows, columns=["mumdia_id", "nAA", "frag_start_idx", "frag_stop_idx"]
+            )
+            return {
+                "precursor_df": pre,
+                "fragment_intensity_df": pd.DataFrame(inten_rows, dtype=np.float32),
+            }
+
+    fake_torch = types.SimpleNamespace(
+        __version__="0.0-stub",
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        set_num_threads=lambda n: torch_intra.append(n),
+    )
+    fake_settings = {"model_mgr": {"instrument_group": ["Lumos"]}}
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "alphabase", types.ModuleType("alphabase"))
+    monkeypatch.setitem(sys.modules, "alphabase.constants", types.ModuleType("alphabase.constants"))
+    monkeypatch.setitem(
+        sys.modules,
+        "alphabase.constants.modification",
+        types.SimpleNamespace(MOD_DF=pd.DataFrame(index=["Carbamidomethyl@C"])),
+    )
+    monkeypatch.setitem(sys.modules, "peptdeep", types.ModuleType("peptdeep"))
+    monkeypatch.setitem(
+        sys.modules,
+        "peptdeep.pretrained_models",
+        types.SimpleNamespace(ModelManager=FakeModelManager),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "peptdeep.settings",
+        types.SimpleNamespace(global_settings=fake_settings),
+    )
+    monkeypatch.setenv("MUMDIA_PEPTDEEP_DEVICE", "cpu")
+    monkeypatch.delenv("MUMDIA_MODEL_DIR", raising=False)
+    monkeypatch.setattr(module, "MIN_MP_ROWS", 2)
+    monkeypatch.setattr(
+        module,
+        "_create_cpu_pool",
+        lambda *a, **kw: pytest.fail("single-process path must not create a pool"),
+    )
+
+    inp = tmp_path / "single_in.parquet"
+    out = tmp_path / "single_out.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array(list(range(6)), pa.uint32()),
+                "peptidoform": pa.array(["ACDE"] * 6, pa.string()),
+                "charge": pa.array([2] * 6, pa.int32()),
+            }
+        ),
+        inp,
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["peptdeep_worker.py", str(inp), str(out), "generic", "30", "Lumos", "1"]
+    )
+    module.main()
+
+    assert calls == [(False, 1)]
+    assert torch_intra and torch_intra[-1] == 1
+    for var in THREAD_ENV_VARS:
+        assert os.environ[var] == "1", f"{var} was {os.environ.get(var)!r}"
+    assert pq.read_table(out).schema == module.OUT_SCHEMA
+
+
+def test_ms2pip_worker_plan_workers_bounds_by_cores_and_ram_and_decouples_chunk():
+    """`plan_workers` caps workers by cores, RAM, and `MS2PIP_MAX_WORKERS`, and chunk sizes
+    are fixed constants decoupled from the worker count."""
+    module = _load_ms2pip_worker()
+    gib = 1 << 30
+    assert module.plan_workers(1, phys_cores=32, avail_ram_bytes=64 * gib) == (1, 1)
+    assert module.plan_workers(32, phys_cores=32, avail_ram_bytes=64 * gib) == (32, 32)
+    assert module.plan_workers(128, phys_cores=64, avail_ram_bytes=256 * gib) == (32, 64)
+    assert module.plan_workers(128, phys_cores=64, avail_ram_bytes=4 * gib) == (5, 64)
+    assert module.plan_workers(128, phys_cores=64, avail_ram_bytes=1 * gib) == (1, 64)
+    assert module.plan_workers(32, phys_cores=32, avail_ram_bytes=None) == (8, 32)
+    assert module.TASK_ROWS <= 100_000
+    assert module.SINGLE_PROC_CHUNK_ROWS <= 100_000
+
+
+def test_ms2pip_worker_persistent_pool_reused_across_chunks_pins_threads_and_aggregates_nonfinite(
+    monkeypatch, tmp_path
+):
+    """One persistent spawn pool handles all streaming batches with BLAS/OMP pinned to 1,
+    bounded in-flight deque, exact FIFO order matching single-process output, aggregated
+    `NONFINITE` count, and proper terminate/join cleanup on worker error."""
+    import os
+    import sys
+    import types
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from _lib_io import THREAD_ENV_VARS
+
+    module = _load_ms2pip_worker()
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        monkeypatch.setenv(var, "128")
+
+    state = {"fail": False, "calls": []}
+
+    class PSM:
+        def __init__(self, peptidoform, spectrum_id):
+            self.peptidoform = peptidoform
+            self.spectrum_id = spectrum_id
+
+    class PSMList:
+        def __init__(self, psm_list):
+            self.psm_list = psm_list
+
+    class Result:
+        def __init__(self, psm):
+            self.psm = psm
+            rid = int(psm.spectrum_id)
+            if rid == 5:
+                self.predicted_intensity = None
+            else:
+                n = len(psm.peptidoform.split("/")[0]) - 1
+                b = np.linspace(-3.0, 0.5, n) + rid * 0.01
+                if rid == 12:
+                    b[0] = np.nan
+                self.predicted_intensity = {
+                    "b": b,
+                    "y": np.full(n, 0.25 + rid * 0.01),
+                    "b2": np.linspace(-6.0, -1.0, n),
+                }
+
+    def predict_batch(psms, **kwargs):
+        state["calls"].append((len(psms.psm_list), dict(kwargs)))
+        if state["fail"] and any(int(p.spectrum_id) >= 10 for p in psms.psm_list):
+            raise RuntimeError("boom in ms2pip worker batch")
+        return [Result(p) for p in psms.psm_list]
+
+    monkeypatch.setitem(sys.modules, "psm_utils", types.SimpleNamespace(PSM=PSM, PSMList=PSMList))
+    monkeypatch.setitem(sys.modules, "ms2pip", types.SimpleNamespace(predict_batch=predict_batch))
+    monkeypatch.setenv("MUMDIA_MODEL_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(module, "TASK_ROWS", 5)
+    monkeypatch.setattr(module, "plan_workers", lambda asked: (3, 6))
+
+    pools = []
+
+    class _FakeAsyncResult:
+        def __init__(self, pool, fn, args):
+            self._pool = pool
+            self._fn = fn
+            self._args = args
+            self._pool.in_flight += 1
+            self._pool.max_in_flight = max(self._pool.max_in_flight, self._pool.in_flight)
+
+        def get(self):
+            self._pool.in_flight -= 1
+            return self._fn(*self._args)
+
+    class FakePool:
+        def __init__(self, init_fn, initargs):
+            self.closed = 0
+            self.joined = 0
+            self.terminated = 0
+            self.inits = 1
+            self.in_flight = 0
+            self.max_in_flight = 0
+            init_fn(*initargs)
+
+        def apply_async(self, fn, args):
+            return _FakeAsyncResult(self, fn, args)
+
+        def close(self):
+            self.closed += 1
+
+        def join(self):
+            self.joined += 1
+
+        def terminate(self):
+            self.terminated += 1
+
+    def fake_create_pool(workers, model, where):
+        assert workers == 3
+        for var in THREAD_ENV_VARS:
+            assert os.environ[var] == "1", f"{var} was {os.environ.get(var)!r}"
+        p = FakePool(module._ms2pip_worker_init, (model, where))
+        pools.append(p)
+        return p
+
+    monkeypatch.setattr(module, "_create_ms2pip_pool", fake_create_pool)
+
+    pforms = ["PEPTIDEK" if i % 2 == 0 else "ACDEFGHIK" for i in range(18)]
+    charges = [2 if i % 3 == 0 else 3 for i in range(18)]
+    inp = tmp_path / "ms2pip_mp_in.parquet"
+    out = tmp_path / "ms2pip_mp_out.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array(list(range(18)), pa.uint32()),
+                "peptidoform": pa.array(pforms, pa.string()),
+                "charge": pa.array(charges, pa.int32()),
+            }
+        ),
+        inp,
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["ms2pip_worker.py", str(inp), str(out), "HCDch2", "6"]
+    )
+    module.main()
+
+    assert len(pools) == 1
+    assert pools[0].inits == 1
+    assert pools[0].closed == 1 and pools[0].joined == 1 and pools[0].terminated == 0
+    assert 1 <= pools[0].max_in_flight <= 6
+    expected_model_dir = str(tmp_path / "models" / "ms2pip")
+    for batch_len, kw in state["calls"]:
+        assert kw["processes"] == 1
+        assert kw["model_dir"] == expected_model_dir
+        assert batch_len <= module.TASK_ROWS
+    assert module.NONFINITE[0] == 1
+
+    # Single-process reference over ids 0..17.
+    ref_psms = PSMList(
+        [PSM(f"{pf}/{z}", str(i)) for i, (pf, z) in enumerate(zip(pforms, charges))]
+    )
+    saved_nf = module.NONFINITE[0]
+    module.NONFINITE[0] = 0
+    want = module.to_table(*module.fragment_rows([Result(p) for p in ref_psms.psm_list]))
+    assert module.NONFINITE[0] == 1
+    module.NONFINITE[0] = saved_nf
+    got = pq.read_table(out)
+    assert got.equals(want)
+    assert not list(tmp_path.glob(f"{out.name}.tmp-*"))
+
+    # Exception inside a worker batch terminates and joins pool, leaving no output/tmp.
+    pools.clear()
+    state["fail"] = True
+    out_fail = tmp_path / "ms2pip_mp_fail.parquet"
+    monkeypatch.setattr(
+        sys, "argv", ["ms2pip_worker.py", str(inp), str(out_fail), "HCDch2", "6"]
+    )
+    with pytest.raises(RuntimeError, match="boom in ms2pip worker batch"):
+        module.main()
+    assert len(pools) == 1
+    assert pools[0].terminated == 1 and pools[0].joined == 1
+    assert not out_fail.exists()
+    assert not list(tmp_path.glob(f"{out_fail.name}.tmp-*"))
+
+
+def test_ms2pip_worker_single_process_streams_fixed_chunks_and_handles_empty(
+    monkeypatch, tmp_path
+):
+    """Single-process mode streams `SINGLE_PROC_CHUNK_ROWS` batches with `processes=1`,
+    never spawns a pool, and handles 0-row inputs cleanly even when `procs=8`."""
+    import sys
+    import types
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    module = _load_ms2pip_worker()
+    calls = []
+
+    class PSM:
+        def __init__(self, peptidoform, spectrum_id):
+            self.peptidoform = peptidoform
+            self.spectrum_id = spectrum_id
+
+    class PSMList:
+        def __init__(self, psm_list):
+            self.psm_list = psm_list
+
+    class Result:
+        def __init__(self, psm):
+            self.psm = psm
+            n = len(psm.peptidoform.split("/")[0]) - 1
+            self.predicted_intensity = {"b": np.zeros(n), "y": np.ones(n)}
+
+    def predict_batch(psms, **kwargs):
+        calls.append((len(psms.psm_list), kwargs["processes"]))
+        return [Result(p) for p in psms.psm_list]
+
+    monkeypatch.setitem(sys.modules, "psm_utils", types.SimpleNamespace(PSM=PSM, PSMList=PSMList))
+    monkeypatch.setitem(sys.modules, "ms2pip", types.SimpleNamespace(predict_batch=predict_batch))
+    monkeypatch.delenv("MUMDIA_MODEL_DIR", raising=False)
+    monkeypatch.setattr(module, "SINGLE_PROC_CHUNK_ROWS", 4)
+    monkeypatch.setattr(
+        module,
+        "_create_ms2pip_pool",
+        lambda *a, **kw: pytest.fail("must not spawn a pool here"),
+    )
+
+    pforms = ["PEPTK"] * 10
+    inp = tmp_path / "single10.parquet"
+    out = tmp_path / "single10_out.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array(list(range(10)), pa.uint32()),
+                "peptidoform": pa.array(pforms, pa.string()),
+                "charge": pa.array([2] * 10, pa.int32()),
+            }
+        ),
+        inp,
+    )
+    monkeypatch.setattr(sys, "argv", ["ms2pip_worker.py", str(inp), str(out), "HCD", "1"])
+    module.main()
+    assert calls == [(4, 1), (4, 1), (2, 1)]
+    ref = module.to_table(
+        *module.fragment_rows([Result(PSM(f"{pf}/2", str(i))) for i, pf in enumerate(pforms)])
+    )
+    assert pq.read_table(out).equals(ref)
+
+    calls.clear()
+    inp_empty = tmp_path / "empty.parquet"
+    out_empty = tmp_path / "empty_out.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([], pa.uint32()),
+                "peptidoform": pa.array([], pa.string()),
+                "charge": pa.array([], pa.int32()),
+            }
+        ),
+        inp_empty,
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["ms2pip_worker.py", str(inp_empty), str(out_empty), "HCD", "8"]
+    )
+    module.main()
+    assert calls == []
+    got_empty = pq.read_table(out_empty)
+    assert got_empty.num_rows == 0
+    assert got_empty.schema.equals(module.to_table(*module.fragment_rows([])).schema)
+
+
+# ------------------------------------------------ PS-22 / PS-24 / PS-28
+
+
+def test_peptdeep_parse_peptidoform_fast_path_and_edge_cases():
+    """ASCII unmodified fast path matches the char-by-char reference on all edge cases."""
+    module = _load_peptdeep_worker()
+
+    def _ref_parse(pform):
+        seq, mods, sites = [], [], []
+        i, n = 0, len(pform)
+        if i < n and pform[i] == "[":
+            close = pform.find("]", i)
+            if close < 0 or close + 1 >= n or pform[close + 1] != "-":
+                return None
+            if module._is_mass_delta(pform[i + 1:close]):
+                return None
+            mods.append(f"{pform[i + 1:close]}@Any_N-term")
+            sites.append(0)
+            i = close + 2
+        while i < n:
+            c = pform[i]
+            if c == "-":
+                if i + 1 >= n or pform[i + 1] != "[":
+                    return None
+                close = pform.find("]", i + 1)
+                if close < 0 or close != n - 1:
+                    return None
+                if module._is_mass_delta(pform[i + 2:close]):
+                    return None
+                mods.append(f"{pform[i + 2:close]}@Any_C-term")
+                sites.append(-1)
+                break
+            if not c.isalpha():
+                return None
+            seq.append(c.upper())
+            i += 1
+            if i < n and pform[i] == "[":
+                close = pform.find("]", i)
+                if close < 0:
+                    return None
+                name = pform[i + 1:close]
+                if module._is_mass_delta(name):
+                    return None
+                mods.append(f"{name}@{seq[-1]}")
+                sites.append(len(seq))
+                i = close + 1
+        if not seq:
+            return None
+        return "".join(seq), ";".join(mods), ";".join(str(s) for s in sites)
+
+    cases = [
+        "",
+        "PEPTIDEK",
+        "peptidek",
+        "PEPTÏDE",
+        "PEP1TIDE",
+        "PEP TIDE",
+        "PEPTIDE\n",
+        "PEP-TIDE",
+        "[Acetyl]-PEPK",
+        "PEPK-[Amidated]",
+        "PEC[Carbamidomethyl]TIDE",
+        "M[Oxidation]PEC[Carbamidomethyl]K",
+        "[+42.0]-PEPK",
+        "PEPK-[-1.0]",
+        "PEPT[Oxidation",
+    ]
+    for s in cases:
+        assert module.parse_peptidoform(s) == _ref_parse(s), repr(s)
+
+
+def test_peptdeep_worker_streams_large_string_dict_and_multi_rg_with_exact_unsupported_summary(
+    monkeypatch, tmp_path, capsys
+):
+    """Two-pass streaming handles string, large_string, dictionary, and 0-row inputs across
+    uneven row groups without calling `pq.read_table`, emits exact CHUNK_ROWS-aligned
+    supported batches, and prints the exact count and lexicographically smallest 5 samples."""
+    import sys
+    import types
+
+    import numpy as np
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    module = _load_peptdeep_worker()
+    orig_read_table = pq.read_table
+    chunk_sizes = []
+
+    class FakeModelManager:
+        def __init__(self, device="gpu"):
+            self.ms2_model = types.SimpleNamespace(device="cpu")
+
+        def load_installed_models(self, model):
+            pass
+
+        def predict_all(self, df, predict_items, frag_types, multiprocessing, process_num):
+            chunk_sizes.append(len(df))
+            pre_rows = []
+            inten_rows = {c: [] for c in frag_types}
+            cur = 0
+            for _, row in df.iterrows():
+                n_aa = len(row["sequence"])
+                w = n_aa - 1
+                pre_rows.append((int(row["mumdia_id"]), n_aa, cur, cur + w))
+                inten_rows["b_z1"].extend([0.5] + [0.0] * (w - 1))
+                inten_rows["b_z2"].extend([0.0] * w)
+                inten_rows["y_z1"].extend([0.0] * w)
+                inten_rows["y_z2"].extend([0.25] + [0.0] * (w - 1))
+                cur += w
+            return {
+                "precursor_df": pd.DataFrame(
+                    pre_rows, columns=["mumdia_id", "nAA", "frag_start_idx", "frag_stop_idx"]
+                ),
+                "fragment_intensity_df": pd.DataFrame(inten_rows, dtype=np.float32),
+            }
+
+    fake_torch = types.SimpleNamespace(
+        __version__="0.0-stub", cuda=types.SimpleNamespace(is_available=lambda: False)
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "alphabase", types.ModuleType("alphabase"))
+    monkeypatch.setitem(sys.modules, "alphabase.constants", types.ModuleType("alphabase.constants"))
+    monkeypatch.setitem(
+        sys.modules,
+        "alphabase.constants.modification",
+        types.SimpleNamespace(MOD_DF=pd.DataFrame(index=["Carbamidomethyl@C"])),
+    )
+    monkeypatch.setitem(sys.modules, "peptdeep", types.ModuleType("peptdeep"))
+    monkeypatch.setitem(
+        sys.modules,
+        "peptdeep.pretrained_models",
+        types.SimpleNamespace(ModelManager=FakeModelManager),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "peptdeep.settings",
+        types.SimpleNamespace(
+            global_settings={"model_mgr": {"instrument_group": ["Lumos"]}}
+        ),
+    )
+    monkeypatch.setenv("MUMDIA_PEPTDEEP_DEVICE", "cpu")
+    monkeypatch.delenv("MUMDIA_MODEL_DIR", raising=False)
+    monkeypatch.setattr(module, "CHUNK_ROWS", 5)
+    monkeypatch.setattr(
+        pq,
+        "read_table",
+        lambda *a, **kw: pytest.fail("peptdeep_worker must not call pq.read_table"),
+    )
+
+    # 23 rows across uneven row groups [6, 9, 8]: 9 unsupported (8 distinct, "A_BAD[" dup)
+    # and 14 supported (including duplicate modified peptidoform across z=2, 3) -> [5, 5, 4].
+    pforms = [
+        # RG 0 (6 rows: 2 bad, 4 good)
+        "Z_BAD[",
+        "ACDE",
+        "PEC[Carbamidomethyl]TIDE",
+        "A_BAD[",
+        "acde",
+        "PEC[Carbamidomethyl]TIDE",
+        # RG 1 (9 rows: 4 bad, 5 good)
+        "M_BAD[",
+        "FGHI",
+        "B_BAD[",
+        "KLMN",
+        "F_BAD[",
+        "PEC[Carbamidomethyl]TIDE",
+        "C_BAD[",
+        "PEPTIDEK",
+        "ACDE",
+        # RG 2 (8 rows: 3 bad, 5 good)
+        "A_BAD[",
+        "D_BAD[",
+        "FGHI",
+        "E_BAD[",
+        "acde",
+        "KLMN",
+        "PEPTIDEK",
+        "PEC[Carbamidomethyl]TIDE",
+    ]
+    charges = [2 if i % 2 == 0 else 3 for i in range(len(pforms))]
+    ids = list(range(len(pforms)))
+
+    # Direct dictionary-decode smoke check even if a Parquet version decodes on read.
+    dict_col = pa.array(["ACDE", "FGHI"], pa.string()).dictionary_encode()
+    assert module._decode_if_dict(dict_col).type == pa.string()
+    parsed_ids, parsed_seqs, parsed_mods, parsed_sites, parsed_chgs = module._parse_batch(
+        dict_col,
+        np.array([0, 1], dtype=np.uint32),
+        np.array([2, 3], dtype=np.int32),
+        False,
+    )
+    assert parsed_ids.tolist() == [0, 1]
+    assert parsed_seqs == ["ACDE", "FGHI"]
+    assert parsed_mods == ["", ""]
+    assert parsed_sites == ["", ""]
+    assert parsed_chgs.tolist() == [2, 3]
+
+    variants = [
+        ("string", pa.array(pforms, pa.string())),
+        ("large_string", pa.array(pforms, pa.large_string())),
+        ("dict", pa.array(pforms, pa.string()).dictionary_encode()),
+    ]
+    expected_bad_ids = {i for i, p in enumerate(pforms) if p.endswith("[")}
+    expected_good_ids = set(ids) - expected_bad_ids
+
+    for label, pf_arr in variants:
+        inp = tmp_path / f"in_{label}.parquet"
+        out = tmp_path / f"out_{label}.parquet"
+        tbl = pa.table(
+            {
+                "id": pa.array(ids, pa.uint32()),
+                "peptidoform": pf_arr,
+                "charge": pa.array(charges, pa.int32()),
+            }
+        )
+        with pq.ParquetWriter(str(inp), tbl.schema, compression="snappy") as writer:
+            writer.write_table(tbl.slice(0, 6))
+            writer.write_table(tbl.slice(6, 9))
+            writer.write_table(tbl.slice(15, 8))
+        chunk_sizes.clear()
+        capsys.readouterr()
+        monkeypatch.setattr(sys, "argv", ["peptdeep_worker.py", str(inp), str(out)])
+        module.main()
+        stdout = capsys.readouterr().out
+        assert "9 of 23 peptidoforms are not" in stdout
+        assert "e.g. A_BAD[, B_BAD[, C_BAD[, D_BAD[, E_BAD[" in stdout
+        assert chunk_sizes == [5, 5, 4], label
+        got = orig_read_table(out)
+        assert got.schema == module.OUT_SCHEMA
+        assert set(got.column("id").to_pylist()) == expected_good_ids
+        assert not (set(got.column("id").to_pylist()) & expected_bad_ids)
+        assert not list(tmp_path.glob(f"{out.name}.tmp-*"))
+
+    # 0-row input writes valid 0-row OUT_SCHEMA parquet with no leftover tmp files.
+    inp_empty = tmp_path / "in_empty.parquet"
+    out_empty = tmp_path / "out_empty.parquet"
+    in_schema = pa.schema(
+        [("id", pa.uint32()), ("peptidoform", pa.string()), ("charge", pa.int32())]
+    )
+    with pq.ParquetWriter(str(inp_empty), in_schema, compression="snappy"):
+        pass
+    chunk_sizes.clear()
+    monkeypatch.setattr(sys, "argv", ["peptdeep_worker.py", str(inp_empty), str(out_empty)])
+    module.main()
+    assert chunk_sizes == []
+    got_empty = orig_read_table(out_empty)
+    assert got_empty.num_rows == 0
+    assert got_empty.schema == module.OUT_SCHEMA
+    assert not list(tmp_path.glob(f"{out_empty.name}.tmp-*"))
+
+
+def test_peptdeep_worker_gpu_prefetch_preserves_order_and_propagates_errors(
+    monkeypatch, tmp_path
+):
+    """`_prefetch_one` preserves FIFO order, propagates producer errors, stops cleanly on
+    early consumer exit without leaking threads, and `main()` enables it only on CUDA."""
+    import sys
+    import threading
+    import types
+
+    import numpy as np
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    module = _load_peptdeep_worker()
+
+    # (a) Normal FIFO order and empty iterable.
+    assert list(module._prefetch_one(range(5))) == [0, 1, 2, 3, 4]
+    assert list(module._prefetch_one([])) == []
+    assert [t for t in threading.enumerate() if t.name == "peptdeep-prefetch"] == []
+
+    # (b) Producer exception is re-raised on the consumer thread and thread is joined.
+    def _boom_gen():
+        yield 0
+        yield 1
+        raise ValueError("prefetch boom")
+
+    got = []
+    with pytest.raises(ValueError, match="prefetch boom"):
+        for x in module._prefetch_one(_boom_gen()):
+            got.append(x)
+    assert got == [0, 1]
+    assert [t for t in threading.enumerate() if t.name == "peptdeep-prefetch"] == []
+
+    # (c) Early consumer break halts producer via stop event, closes generator, and joins.
+    state = {"closed": False}
+
+    def _long_gen():
+        try:
+            for i in range(1000):
+                yield i
+        finally:
+            state["closed"] = True
+
+    gen = module._prefetch_one(_long_gen())
+    first = next(gen)
+    gen.close()
+    assert first == 0
+    assert state["closed"] is True
+    assert [t for t in threading.enumerate() if t.name == "peptdeep-prefetch"] == []
+
+    # (d) `main()` uses `_prefetch_one` on CUDA and stays synchronous on CPU.
+    dev_state = {"device": "cuda"}
+    prefetch_calls = []
+    orig_prefetch = module._prefetch_one
+
+    def _spy_prefetch(it):
+        prefetch_calls.append(1)
+        return orig_prefetch(it)
+
+    class FakeModelManager:
+        def __init__(self, device="gpu"):
+            self.ms2_model = types.SimpleNamespace(device=dev_state["device"])
+
+        def load_installed_models(self, model):
+            pass
+
+        def predict_all(self, df, predict_items, frag_types, multiprocessing, process_num):
+            pre_rows = []
+            inten_rows = {c: [] for c in frag_types}
+            cur = 0
+            for _, row in df.iterrows():
+                n_aa = len(row["sequence"])
+                w = n_aa - 1
+                pre_rows.append((int(row["mumdia_id"]), n_aa, cur, cur + w))
+                inten_rows["b_z1"].extend([0.4] + [0.0] * (w - 1))
+                inten_rows["b_z2"].extend([0.0] * w)
+                inten_rows["y_z1"].extend([0.0] * w)
+                inten_rows["y_z2"].extend([0.2] + [0.0] * (w - 1))
+                cur += w
+            return {
+                "precursor_df": pd.DataFrame(
+                    pre_rows, columns=["mumdia_id", "nAA", "frag_start_idx", "frag_stop_idx"]
+                ),
+                "fragment_intensity_df": pd.DataFrame(inten_rows, dtype=np.float32),
+            }
+
+    fake_torch = types.SimpleNamespace(
+        __version__="0.0-stub", cuda=types.SimpleNamespace(is_available=lambda: True)
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "alphabase", types.ModuleType("alphabase"))
+    monkeypatch.setitem(sys.modules, "alphabase.constants", types.ModuleType("alphabase.constants"))
+    monkeypatch.setitem(
+        sys.modules,
+        "alphabase.constants.modification",
+        types.SimpleNamespace(MOD_DF=pd.DataFrame(index=["Carbamidomethyl@C"])),
+    )
+    monkeypatch.setitem(sys.modules, "peptdeep", types.ModuleType("peptdeep"))
+    monkeypatch.setitem(
+        sys.modules,
+        "peptdeep.pretrained_models",
+        types.SimpleNamespace(ModelManager=FakeModelManager),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "peptdeep.settings",
+        types.SimpleNamespace(
+            global_settings={"model_mgr": {"instrument_group": ["Lumos"]}}
+        ),
+    )
+    monkeypatch.delenv("MUMDIA_MODEL_DIR", raising=False)
+    monkeypatch.setattr(module, "CHUNK_ROWS", 2)
+    monkeypatch.setattr(module, "_prefetch_one", _spy_prefetch)
+
+    inp = tmp_path / "pf_in.parquet"
+    out_cuda = tmp_path / "pf_cuda.parquet"
+    out_cpu = tmp_path / "pf_cpu.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([0, 1, 2, 3, 4], pa.uint32()),
+                "peptidoform": pa.array(["ACDE", "FGHI", "KLMN", "PEPTK", "ACDE"], pa.string()),
+                "charge": pa.array([2, 3, 2, 3, 2], pa.int32()),
+            }
+        ),
+        inp,
+    )
+
+    dev_state["device"] = "cuda"
+    monkeypatch.setenv("MUMDIA_PEPTDEEP_DEVICE", "auto")
+    monkeypatch.setattr(sys, "argv", ["peptdeep_worker.py", str(inp), str(out_cuda)])
+    module.main()
+    assert len(prefetch_calls) == 1
+
+    prefetch_calls.clear()
+    dev_state["device"] = "cpu"
+    monkeypatch.setenv("MUMDIA_PEPTDEEP_DEVICE", "cpu")
+    monkeypatch.setattr(sys, "argv", ["peptdeep_worker.py", str(inp), str(out_cpu)])
+    module.main()
+    assert prefetch_calls == []
+
+    assert pq.read_table(out_cuda).equals(pq.read_table(out_cpu))
+    assert not list(tmp_path.glob("*.tmp-*"))
+
+
+def test_ms2pip_fragment_rows_filters_zeros_and_emits_charge_aware_sentinels():
+    """PS-24 drops exact `0.0` float32 intensities after clipping and non-finite zeroing,
+    emits charge-aware sentinels, consumes generators single-pass, and keeps keys unique."""
+    import numpy as np
+
+    module = _load_ms2pip_worker()
+
+    class Psm:
+        def __init__(self, sid):
+            self.spectrum_id = sid
+
+    class Res:
+        def __init__(self, sid, pred):
+            self.psm = Psm(sid)
+            self.predicted_intensity = pred
+
+    cases = [
+        # 1: normal *ch2 with positives, clipped zeros (-20, -10, -15, -inf), and non-finites.
+        Res(
+            "1",
+            {
+                "b": np.array([-1.0, -20.0, np.nan, 2000.0]),
+                "y": np.array([-2.0, np.inf, -np.inf, -10.0]),
+                "b2": np.array([-3.0, -20.0]),
+                "y2": np.array([-15.0]),
+            },
+        ),
+        # 2: *ch2 with positive z=1 and all z=2 <= -10 or NaN -> single (b, 1, 2, +0.0).
+        Res("2", {"b": np.array([-1.0]), "b2": np.array([-10.0, -20.0]), "y2": np.array([np.nan])}),
+        # 3: *ch2 with all z=1 and all z=2 <= -10 -> ONLY single (b, 1, 2, +0.0).
+        Res(
+            "3",
+            {
+                "b": np.array([-20.0]),
+                "y": np.array([-1000.0]),
+                "b2": np.array([-15.0]),
+                "y2": np.array([-30.0]),
+            },
+        ),
+        # 4: charge-1-only with all z=1 <= -10 -> single (b, 1, 1, +0.0), NEVER charge 2.
+        Res("4", {"b": np.array([-20.0]), "y": np.array([-10.0])}),
+        # 5: charge-1-only with all z=1 non-finite -> single (b, 1, 1, +0.0), NEVER charge 2.
+        Res("5", {"b": np.array([np.nan]), "y": np.array([np.inf])}),
+        # 6: empty predictions -> 0 rows.
+        Res("6", None),
+        Res("7", {}),
+        Res("8", {"b": [], "y": None}),
+    ]
+
+    module.NONFINITE[0] = 0
+    got = module.fragment_rows(r for r in cases)
+    assert module.NONFINITE[0] == 6
+    m = _rows_bit_map(got)
+    pos_zero = np.float32(0.0).view(np.uint32).item()
+
+    def _f32_bits(x):
+        return np.float32(np.clip(np.power(2.0, np.float64(x)) - 0.001, 0.0, None)).view(
+            np.uint32
+        ).item()
+
+    assert {k for k in m if k[0] == 1} == {(1, 0, 1, 1), (1, 1, 1, 1), (1, 0, 1, 2)}
+    assert m[(1, 0, 1, 1)] == _f32_bits(-1.0)
+    assert m[(1, 1, 1, 1)] == _f32_bits(-2.0)
+    assert m[(1, 0, 1, 2)] == _f32_bits(-3.0)
+    assert {k for k in m if k[0] == 2} == {(2, 0, 1, 1), (2, 0, 1, 2)}
+    assert m[(2, 0, 1, 1)] == _f32_bits(-1.0)
+    assert m[(2, 0, 1, 2)] == pos_zero == 0
+    assert {k for k in m if k[0] == 3} == {(3, 0, 1, 2)}
+    assert m[(3, 0, 1, 2)] == pos_zero == 0
+    assert {k for k in m if k[0] == 4} == {(4, 0, 1, 1)}
+    assert m[(4, 0, 1, 1)] == pos_zero == 0
+    assert {k for k in m if k[0] == 5} == {(5, 0, 1, 1)}
+    assert m[(5, 0, 1, 1)] == pos_zero == 0
+    assert not any(k[0] in (6, 7, 8) for k in m)
+
+
+def test_ms2pip_fragment_rows_matches_reference_across_block_flushes_and_long_series(
+    monkeypatch,
+):
+    """Bit-exact parity against per-fragment reference across forced block flushes,
+    series longer than `_BLOCK_ELEMS` and `_ORD_LUT`, mixed input types, and the
+    single-block fast path."""
+    import numpy as np
+
+    module = _load_ms2pip_worker()
+
+    class Psm:
+        def __init__(self, sid):
+            self.spectrum_id = sid
+
+    class Res:
+        def __init__(self, sid, pred):
+            self.psm = Psm(sid)
+            self.predicted_intensity = pred
+
+    def _ref(results):
+        ids, ions, ords, chgs, ints = [], [], [], [], []
+        n_bad = 0
+        for r in results:
+            pred = r.predicted_intensity
+            if not pred:
+                continue
+            rid = int(r.psm.spectrum_id)
+            saw_z1 = saw_z2 = has_z1 = has_z2 = False
+            for key, code, charge in module.SERIES:
+                arr = pred.get(key)
+                if arr is None:
+                    continue
+                arr = np.asarray(arr, dtype=np.float64).ravel()
+                if arr.size == 0:
+                    continue
+                if charge == 1:
+                    saw_z1 = True
+                else:
+                    saw_z2 = True
+                with np.errstate(over="ignore", invalid="ignore"):
+                    lin = np.clip(np.power(2.0, arr) - 0.001, 0.0, None).astype(np.float32)
+                bad = ~np.isfinite(lin)
+                if bad.any():
+                    n_bad += int(bad.sum())
+                    lin[bad] = 0.0
+                for idx, val in enumerate(lin, 1):
+                    if val > 0.0:
+                        if charge == 1:
+                            has_z1 = True
+                        else:
+                            has_z2 = True
+                        ids.append(rid)
+                        ions.append(code)
+                        ords.append(idx)
+                        chgs.append(charge)
+                        ints.append(val)
+            if saw_z2 and not has_z2:
+                ids.append(rid)
+                ions.append(0)
+                ords.append(1)
+                chgs.append(2)
+                ints.append(np.float32(0.0))
+            elif (not saw_z2) and saw_z1 and not has_z1:
+                ids.append(rid)
+                ions.append(0)
+                ords.append(1)
+                chgs.append(1)
+                ints.append(np.float32(0.0))
+        return (
+            (
+                np.asarray(ids, dtype=np.uint32),
+                np.asarray(ions, dtype=np.int8),
+                np.asarray(ords, dtype=np.int32),
+                np.asarray(chgs, dtype=np.int32),
+                np.asarray(ints, dtype=np.float32),
+            ),
+            n_bad,
+        )
+
+    # Single-block fast path (`len(p_ids) == 1`): exact dtypes and values.
+    simple = [
+        Res("1", {"b": np.array([0.0, 1.0]), "y": np.array([-1.0])}),
+        Res("2", {"b": np.array([2.0]), "b2": np.array([0.5])}),
+    ]
+    module.NONFINITE[0] = 0
+    got_single = module.fragment_rows(simple)
+    want_single, bad_single = _ref(simple)
+    assert module.NONFINITE[0] == bad_single == 0
+    for g, w in zip(got_single, want_single):
+        assert g.dtype == w.dtype
+    assert _rows_bit_map(got_single) == _rows_bit_map(want_single)
+
+    # Forced block flushes, long series, float32, list of ints, 0-d array, and empty array.
+    monkeypatch.setattr(module, "_BLOCK_ELEMS", 64)
+    monkeypatch.setattr(module, "_BLOCK_PRECS", 3)
+    monkeypatch.setattr(module, "_ORD_LUT", np.arange(1, 5, dtype=np.int32))
+
+    rng = np.random.default_rng(42)
+    cases = [
+        Res(
+            "100",
+            {
+                "b": rng.uniform(-15.0, 2.0, 100),
+                "y": np.array([], dtype=np.float64),
+                "b2": np.array([-20.0, 0.0, 2.0], dtype=np.float32),
+            },
+        ),
+        Res("101", {"b": [-1, 0, 2, -20], "y": np.array(-1.0)}),
+    ]
+    for rid in range(102, 130):
+        pred = {}
+        keys = ("b", "y", "b2", "y2") if rid % 2 == 0 else ("b", "y")
+        for key in keys:
+            arr = rng.uniform(-14.0, 1.5, int(rng.integers(1, 12)))
+            r = rng.random(arr.size)
+            arr[r < 0.05] = np.nan
+            arr[(r >= 0.05) & (r < 0.08)] = np.inf
+            arr[(r >= 0.08) & (r < 0.11)] = -np.inf
+            arr[(r >= 0.11) & (r < 0.14)] = 2000.0
+            if rid % 5 == 0 and key in ("b2", "y2"):
+                arr[:] = -20.0
+            if rid % 7 == 0:
+                arr[:] = -20.0
+            pred[key] = arr.astype(np.float32) if rid % 3 == 0 else arr
+        cases.append(Res(str(rid), pred))
+
+    module.NONFINITE[0] = 0
+    got = module.fragment_rows(cases)
+    want, want_bad = _ref(cases)
+    assert module.NONFINITE[0] == want_bad
+    for g, w in zip(got, want):
+        assert g.dtype == w.dtype
+    assert _rows_bit_map(got) == _rows_bit_map(want)
+
+
+def test_im2deep_worker_streams_multiple_chunks_handles_empty_and_cleans_up_on_chunk_error(
+    tmp_path,
+):
+    """Streaming IM2Deep worker runs bounded chunks releasing each `PSMList` before the next
+    chunk, handles 0-row inputs, and removes `.tmp-*` cleanly when a later chunk fails."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from conftest import assert_engine_readable_parquet, read_columns
+
+    def _make_stubs(root, ccs_expr):
+        stubs = {
+            "im2deep/__init__.py": (
+                "import numpy as np\n"
+                "__version__ = '2.0.2'\n"
+                "SUMMARY, GAS, TEMP = 18509.8632163405, 28.013, 31.85 + 273.15\n"
+                "CALLS = []\n"
+                "SIDS = []\n"
+                "LIVE = 0\n"
+                "MAX_LIVE = 0\n"
+                "def predict(psm_list, predict_kwargs=None):\n"
+                "    assert predict_kwargs['num_threads'] >= 1\n"
+                "    CALLS.append(len(psm_list))\n"
+                "    SIDS.extend(p.spectrum_id for p in psm_list)\n"
+                "    out = []\n"
+                "    for psm in psm_list:\n"
+                "        seq, z = psm.peptidoform.rsplit('/', 1)\n"
+                f"        out.append({ccs_expr})\n"
+                "    return np.asarray(out)\n"
+                "def ccs2im(ccs, mz, charge):\n"
+                "    m = mz * charge\n"
+                "    reduced = m * GAS / (m + GAS)\n"
+                "    return ccs / (SUMMARY * charge / np.sqrt(reduced * TEMP))\n"
+            ),
+            "psm_utils/__init__.py": (
+                "import im2deep\n"
+                "class PSM:\n"
+                "    def __init__(self, peptidoform, spectrum_id):\n"
+                "        self.peptidoform, self.spectrum_id = peptidoform, spectrum_id\n"
+                "class PSMList(list):\n"
+                "    def __init__(self, psm_list):\n"
+                "        super().__init__(psm_list)\n"
+                "        im2deep.LIVE += 1\n"
+                "        im2deep.MAX_LIVE = max(im2deep.MAX_LIVE, im2deep.LIVE)\n"
+                "    def __del__(self):\n"
+                "        im2deep.LIVE -= 1\n"
+            ),
+            "torch/__init__.py": "def get_num_threads():\n    return 4\n",
+        }
+        for rel, body in stubs.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        return root
+
+    def _run_chunked(stub_root, inp, out, chunk_size=2):
+        runner = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "import im2deep_worker as m\n"
+            f"m._CHUNK = {chunk_size}\n"
+            "sys.argv = ['im2deep_worker.py', sys.argv[1], sys.argv[2], '2']\n"
+            "m.main()\n"
+            "print('STATS:' + json.dumps({"
+            "'calls': m.im2deep.CALLS, "
+            "'sids': m.im2deep.SIDS, "
+            "'max_live': m.im2deep.MAX_LIVE, "
+            "'live': m.im2deep.LIVE}))\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(stub_root)
+        return subprocess.run(
+            [sys.executable, "-c", runner, str(inp), str(out)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=120,
+        )
+
+    out_schema = pa.schema(
+        [("id", pa.uint32()), ("ccs", pa.float32()), ("predicted_im", pa.float64())]
+    )
+
+    # (a) 5 rows across chunks [2, 2, 1].
+    pforms = ["PEPTIDEK", "ACDEFGHK", "SAM[Oxidation]PLER", "KLMNPQR", "GGGGK"]
+    charges = [2, 2, 3, 2, 2]
+    mzs = [465.73, 450.20, 409.20, 420.50, 300.15]
+    inp5 = tmp_path / "in5.parquet"
+    out5 = tmp_path / "out5.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([0, 1, 2, 3, 4], pa.uint32()),
+                "peptidoform": pa.array(pforms, pa.string()),
+                "charge": pa.array(charges, pa.int32()),
+                "precursor_mz": pa.array(mzs, pa.float64()),
+            }
+        ),
+        str(inp5),
+    )
+    ok_stubs = _make_stubs(tmp_path / "ok_stubs", "300.0 + 10.0 * int(z) + len(seq)")
+    proc = _run_chunked(ok_stubs, inp5, out5, chunk_size=2)
+    assert proc.returncode == 0, proc.stderr
+    stats_line = next(ln for ln in proc.stdout.splitlines() if ln.startswith("STATS:"))
+    stats = json.loads(stats_line[len("STATS:"):])
+    assert stats == {
+        "calls": [2, 2, 1],
+        "sids": ["0", "1", "2", "3", "4"],
+        "max_live": 1,
+        "live": 0,
+    }
+    assert "2/5 precursors predicted" in proc.stdout
+    assert "4/5 precursors predicted" in proc.stdout
+    assert "5/5 precursors predicted" in proc.stdout
+    assert "5 precursors written" in proc.stdout
+    assert_engine_readable_parquet(out5)
+    assert pq.read_schema(str(out5)) == out_schema
+    got = read_columns(out5)
+    assert got["id"].tolist() == [0, 1, 2, 3, 4]
+    want_ccs = np.array(
+        [300.0 + 10.0 * z + len(pf) for pf, z in zip(pforms, charges)], dtype=np.float64
+    )
+    got_ccs = pq.read_table(str(out5)).column("ccs").combine_chunks().to_numpy()
+    assert got_ccs.dtype == np.float32
+    assert np.array_equal(got_ccs.view(np.uint32), want_ccs.astype(np.float32).view(np.uint32))
+    mz_arr, z_arr = np.asarray(mzs, dtype=np.float64), np.asarray(charges, dtype=np.int64)
+    m = mz_arr * z_arr
+    factor = 18509.8632163405 * z_arr / np.sqrt(m * 28.013 / (m + 28.013) * (31.85 + 273.15))
+    assert np.allclose(got["predicted_im"], want_ccs / factor, rtol=0, atol=1e-12)
+    assert not list(tmp_path.glob(f"{out5.name}.tmp-*"))
+
+    # (b) 0-row input writes valid 0-row OUT_SCHEMA parquet with no leftover tmp files.
+    inp0 = tmp_path / "in0.parquet"
+    out0 = tmp_path / "out0.parquet"
+    in_schema = pa.schema(
+        [
+            ("id", pa.uint32()),
+            ("peptidoform", pa.string()),
+            ("charge", pa.int32()),
+            ("precursor_mz", pa.float64()),
+        ]
+    )
+    with pq.ParquetWriter(str(inp0), in_schema, compression="snappy"):
+        pass
+    proc0 = _run_chunked(ok_stubs, inp0, out0, chunk_size=2)
+    assert proc0.returncode == 0, proc0.stderr
+    assert "0 precursors written" in proc0.stdout
+    got0 = pq.read_table(str(out0))
+    assert got0.num_rows == 0
+    assert got0.schema == out_schema
+    assert not list(tmp_path.glob(f"{out0.name}.tmp-*"))
+
+    # (c) Invalid prediction in chunk 2 (row 2 has z=3) aborts and cleans up tmp file.
+    bad_stubs = _make_stubs(
+        tmp_path / "bad_stubs",
+        "-1.0 if int(z) == 3 else 300.0 + 10.0 * int(z) + len(seq)",
+    )
+    out_bad = tmp_path / "out_bad.parquet"
+    proc_bad = _run_chunked(bad_stubs, inp5, out_bad, chunk_size=2)
+    assert proc_bad.returncode != 0
+    assert "not a finite positive 1/K0" in proc_bad.stderr
+    assert not out_bad.exists()
+    assert not list(tmp_path.glob(f"{out_bad.name}.tmp-*"))

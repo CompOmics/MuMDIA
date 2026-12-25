@@ -31,15 +31,17 @@ from per-decoy cumulative residue masses with array lookups, so a library of
 hundreds of millions of fragment rows is a matter of minutes and a few GB rather
 than a per-fragment Python loop over a table that must fit in RAM.
 """
-import sys, re
+import array, gc, sys, re
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 # The engine rejects `large_string` parquet columns ("column 'peptidoform' is not
 # utf8"), and `to_parquet` picks the width itself: pandas 3.x chooses the large
 # variant, so this helper silently emitted libraries the engine would not load.
-from _lib_io import (FRAGMENT_SCHEMA, NTERM, embed_annotations, il_key, narrow_table,
+from _lib_io import (FRAGMENT_SCHEMA, NTERM, WRITE_ROW_GROUP, atomic_output,
+                    embed_annotations, il_key, narrow_table, narrow_type,
                     retire_side_table, sort_fragments_by_candidate, strip_decoy,
                     write_engine_parquet)
 from _unimod import MASS_BY_NAME
@@ -57,6 +59,11 @@ WATER=18.010564684; PROTON=1.007276466812
 TOK=re.compile(r'([A-Z])(\[[^\]]*\])?')
 # A whole residue string: residues, each optionally followed by one bracketed modification.
 RESIDUES=re.compile(r'(?:[A-Z](?:\[[^\]]*\])?)*')
+# Fast-path matcher for unmodified peptides made strictly of the 20 standard residues.
+_SIMPLE_AA = re.compile(r'^[ACDEFGHIKLMNPQRSTVWY]+$')
+_RES_MASS_LUT = np.zeros(128, dtype=np.float64)
+for _aa, _m in RES.items():
+    _RES_MASS_LUT[ord(_aa)] = _m
 MAX_TRIES=30
 
 def split_nterm(pform):
@@ -226,6 +233,74 @@ def _fragment_mz(cum, length, rows, ion_is_b, ordinal, z):
     return (s + z * PROTON) / z
 
 
+def _fragment_mz_csr(cum_flat, cum_off, cum_len, u_idx, ion_is_b, ordinal, z):
+    """Vectorised `frag_mz` over flat 1D CSR cumulative masses indexed by unique peptidoform `u_idx`."""
+    lengths = cum_len[u_idx].astype(np.int64)
+    base = cum_off[u_idx]
+    k = np.minimum(ordinal, lengths)
+    total = cum_flat[base + lengths]
+    b = cum_flat[base + k]
+    y = total - cum_flat[base + lengths - k] + WATER
+    s = np.where(ion_is_b, b, y)
+    return (s + z * PROTON) / z
+
+
+_CAST_COL_TYPES = {
+    "candidate_id": pa.uint32(),
+    "peptidoform_id": pa.uint32(),
+    "base_peptide_id": pa.uint32(),
+    "charge": pa.int32(),
+    "predicted_irt": pa.float32(),
+    "n_fragments": pa.int32(),
+    "label": pa.string(),
+    "protein": pa.string(),
+    "peptidoform": pa.string(),
+}
+
+
+_BASE_FRAG_SCHEMA = pa.schema(list(FRAGMENT_SCHEMA)[1:])
+
+
+def _build_pair_tables(tbl, tgt_new, dec_new, dmz):
+    base_cols = {
+        "predicted_intensity": tbl.column("predicted_intensity"),
+        "name": tbl.column("name"),
+        "ion_type": tbl.column("ion_type"),
+        "ordinal": tbl.column("ordinal"),
+        "frag_charge": tbl.column("frag_charge"),
+        "cardinality": tbl.column("cardinality"),
+    }
+    tgt_tbl = pa.table({
+        "candidate_id": pa.array(tgt_new.astype(np.uint32, copy=False), pa.uint32()),
+        "mz": tbl.column("mz"),
+        **base_cols,
+    }, schema=FRAGMENT_SCHEMA)
+    dec_tbl = pa.table({
+        "candidate_id": pa.array(dec_new.astype(np.uint32, copy=False), pa.uint32()),
+        "mz": pa.array(dmz, pa.float64()),
+        **base_cols,
+    }, schema=FRAGMENT_SCHEMA)
+    return tgt_tbl, dec_tbl
+
+
+def _emit_merged_sorted(tbl, tgt_new, dec_new, dmz, writer):
+    tgt_tbl, dec_tbl = _build_pair_tables(tbl, tgt_new, dec_new, dmz)
+    combined = pa.concat_tables([tgt_tbl, dec_tbl])
+    del tgt_tbl, dec_tbl
+    comb_cid = np.concatenate([tgt_new, dec_new])
+    idx_dtype = np.int32 if comb_cid.size <= 0x7FFF_FFFF else np.int64
+    order = np.argsort(comb_cid, kind="stable").astype(idx_dtype, copy=False)
+    n_comb = comb_cid.size
+    del comb_cid
+    for s0 in range(0, n_comb, WRITE_ROW_GROUP):
+        s1 = min(s0 + WRITE_ROW_GROUP, n_comb)
+        chunk = combined.take(pa.array(order[s0:s1]))
+        writer.write_table(chunk, row_group_size=WRITE_ROW_GROUP)
+        del chunk
+    del combined, order
+    return n_comb
+
+
 def main():
     inp, inf, outp, outf = sys.argv[1:5]
     prec = pd.read_parquet(inp)
@@ -233,167 +308,429 @@ def main():
     # a copy of its target's row, so it carries its target's values; a library from before
     # the columns existed gets them from the side table beside it.
     prec, _ = embed_annotations(prec, inp)
-    tprec = prec[prec.label == 'target'].copy().reset_index(drop=True)
-    tids = tprec.candidate_id.to_numpy().astype(np.int64)
-    tgt_toks = {cid: parse(pf) for cid, pf in zip(tprec.candidate_id, tprec.peptidoform)}
-    tgt_nterm = {cid: nterm(pf) for cid, pf in zip(tprec.candidate_id, tprec.peptidoform)}
-    target_stripped = {il_key(stripped(t)) for t in tgt_toks.values()}
-
-    # Name the modifications this script cannot model, before anything is written.
-    # `valid()` excludes these precursors below, so they get no decoy; without the
-    # message the only symptom would be a smaller decoy population than target
-    # population, which is easy to miss and biases every q-value that depends on it.
-    unmapped = {}
-    for cid, t in tgt_toks.items():
-        for m in unknown_mods(t, tgt_nterm[cid]):
-            unmapped[m] = unmapped.get(m, 0) + 1
-    if unmapped:
-        listed = ", ".join(f"{k!r} x{v}" for k, v in sorted(unmapped.items()))
-        print(f"WARNING: {sum(unmapped.values())} precursors carry a modification with no "
-              f"mass in this script's table and will get NO decoy: {listed}", flush=True)
-        print("         Add the modification to mumdia-core/src/modifications.json and "
-              "regenerate scripts/_unimod.py, or use a library whose modifications are "
-              "written as numeric deltas.", flush=True)
+    is_tgt = (prec["label"] == "target").to_numpy()
+    if is_tgt.all():
+        tprec = prec.reset_index(drop=True)
+    else:
+        tprec = prec.loc[is_tgt].copy().reset_index(drop=True)
+    del prec, is_tgt
+    gc.collect()
+    pa.default_memory_pool().release_unused()
+    if len(tprec) == 0:
+        sys.exit("ABORT: no target precursors found in input library")
+    tids = tprec["candidate_id"].to_numpy(dtype=np.int64)
+    off = int(tids.max()) + 1
 
     # --- validate m/z calculator against library target fragments ---
-    # Up to 500 target precursors from the first row group of the fragment table.
-    pf = pq.ParquetFile(inf)
-    sample = pf.read_row_group(0).to_pandas()
-    sample = sample[sample.candidate_id.isin(set(tids.tolist()))]
-    first500 = set(sample.candidate_id.drop_duplicates().head(500).tolist())
-    sample = sample[sample.candidate_id.isin(first500)]
-    err = []
-    for cid, g in sample.groupby('candidate_id', sort=True):
-        t = tgt_toks.get(int(cid))
-        nt = tgt_nterm.get(int(cid), '')
-        if t is None or not valid(t, nt):
-            continue
-        for x in g.itertuples():
-            err.append(1e6 * abs(frag_mz(t, x.ion_type, int(x.ordinal), int(x.frag_charge), nt) - x.mz) / x.mz)
-    err = np.array(err)
-    if len(err) == 0:
-        sys.exit("ABORT: no target fragments found to validate the m/z calculator against")
-    p99 = np.percentile(err, 99)
-    print(f"calculator vs library: median {np.median(err):.2f} ppm, 99th {p99:.2f} ppm, max {err.max():.2f} ppm", flush=True)
-    if p99 > 5.0:
-        sys.exit(f"ABORT: m/z calculator inconsistent (99th {p99:.1f} ppm > 5)")
+    # Up to 500 target precursors from the first row group of the fragment table,
+    # before reversal and before creating any output file.
+    with pq.ParquetFile(inf) as pf:
+        if pf.num_row_groups == 0:
+            sys.exit("ABORT: no target fragments found to validate the m/z calculator against")
+        rg0 = pf.read_row_group(0, columns=["candidate_id", "ion_type", "ordinal", "frag_charge", "mz"])
+        cid_to_trow = np.full(off, -1, dtype=np.int32 if len(tprec) < (1 << 31) else np.int64)
+        cid_to_trow[tids] = np.arange(len(tprec), dtype=cid_to_trow.dtype)
+        rg_cid = rg0.column("candidate_id").combine_chunks().to_numpy(zero_copy_only=False).astype(np.int64)
+        sel_t = (rg_cid >= 0) & (rg_cid < off)
+        if sel_t.any():
+            sel_t[sel_t] = cid_to_trow[rg_cid[sel_t]] >= 0
+        tgt_rg_cids = rg_cid[sel_t]
+        first500_arr = pd.unique(tgt_rg_cids)[:500]
+        if len(first500_arr) == 0:
+            sys.exit("ABORT: no target fragments found to validate the m/z calculator against")
+        sel_500 = np.isin(rg_cid, first500_arr)
+        sample = rg0.filter(pa.array(sel_500)).to_pandas()
+        del rg0, rg_cid, sel_t, tgt_rg_cids, first500_arr, sel_500
+        err = []
+        pform_col = tprec["peptidoform"]
+        for cid, g in sample.groupby("candidate_id", sort=True):
+            trow = int(cid_to_trow[int(cid)])
+            if trow < 0:
+                continue
+            pf_str = str(pform_col.iat[trow])
+            t = parse(pf_str)
+            nt = nterm(pf_str)
+            if not valid(t, nt):
+                continue
+            for x in g.itertuples():
+                err.append(1e6 * abs(frag_mz(t, x.ion_type, int(x.ordinal), int(x.frag_charge), nt) - x.mz) / x.mz)
+        del sample, cid_to_trow, pform_col
+        err = np.array(err)
+        if len(err) == 0:
+            sys.exit("ABORT: no target fragments found to validate the m/z calculator against")
+        p99 = np.percentile(err, 99)
+        print(f"calculator vs library: median {np.median(err):.2f} ppm, 99th {p99:.2f} ppm, max {err.max():.2f} ppm", flush=True)
+        if p99 > 5.0:
+            sys.exit(f"ABORT: m/z calculator inconsistent (99th {p99:.1f} ppm > 5)")
+        del err
 
-    # --- reversed decoys with no-overlap invariant ---
-    rev = {}; palin = 0; scr = 0; drop = 0; invalid = 0
-    # Different target base sequences must not collapse onto the same decoy
-    # sequence. Repeated charge/modification rows of one base sequence may reuse
-    # that sequence, which preserves the precursor-level library structure.
-    decoy_owner = {}
-    for cid in sorted(tgt_toks):
-        t = tgt_toks[cid]
-        if not valid(t, tgt_nterm[cid]):
-            rev[cid] = None; invalid += 1; continue
-        source = stripped(t)
-        gen = splitmix(stable_seed(source) ^ 0xD1CE)
-        cand = reverse_keep_cterm(t); tries = 0
-        def conflicts(sequence):
+        # --- deduplicate by unique peptidoform in ascending first-cid order ---
+        pf_codes, uniq_pfs_idx = pd.factorize(tprec["peptidoform"].astype(str), sort=False)
+        uniq_pfs = uniq_pfs_idx.tolist()
+        n_uniq = len(uniq_pfs)
+        pf_counts = np.bincount(pf_codes, minlength=n_uniq)
+        if len(tids) <= 1 or bool(np.all(tids[1:] >= tids[:-1])):
+            u_order = range(n_uniq)
+        else:
+            first_cid = np.full(n_uniq, np.iinfo(np.int64).max, dtype=np.int64)
+            np.minimum.at(first_cid, pf_codes, tids)
+            u_order = np.argsort(first_cid, kind="mergesort")
+            del first_cid
+        del uniq_pfs_idx
+
+        # Pass A: target stripped I/L key set over unique peptidoforms.
+        target_stripped = set()
+        simple_match = _SIMPLE_AA.match
+        for pf_s in uniq_pfs:
+            if simple_match(pf_s):
+                target_stripped.add(il_key(pf_s))
+            else:
+                target_stripped.add(il_key(stripped(parse(pf_s))))
+
+        # Pass B: validate, warn unmapped mods (weighted by charge/row count), reverse/scramble
+        # in ascending first-cid order, and populate CSR cumulative residue+mod masses.
+        unmapped = {}
+        decoy_owner = {}
+        uniq_decoy_pf = np.empty(n_uniq, dtype=object)
+        uniq_kept = np.zeros(n_uniq, dtype=bool)
+        cum_off = np.full(n_uniq, -1, dtype=np.int64)
+        cum_len = np.zeros(n_uniq, dtype=np.int32)
+        cum_buf = array.array("d")
+        palin = scr = drop = invalid = 0
+        res_lut = _RES_MASS_LUT
+
+        def conflicts(sequence, source):
             key = il_key(sequence)
             owner = decoy_owner.get(key)
             return key in target_stripped or (owner is not None and owner != source)
-        while conflicts(stripped(cand)) and tries < MAX_TRIES:
-            if tries == 0: palin += 1
-            cand = scramble(t, gen); tries += 1
-        if conflicts(stripped(cand)):
-            rev[cid] = None; drop += 1
-        else:
-            if tries > 0: scr += 1
-            rev[cid] = cand
-            decoy_owner.setdefault(il_key(stripped(cand)), source)
-    print(f"reverse: target-collisions={palin} resolved-by-scramble={scr} dropped={drop} skipped-nonstd={invalid}", flush=True)
 
-    off = int(tprec.candidate_id.max()) + 1
-    keep = [cid for cid in tprec.candidate_id if rev[cid] is not None]
-    keepset = set(keep)
-    # Keep target and decoy populations paired. Retaining a target whose decoy
-    # could not be generated biases the null, even when the unresolved set is
-    # small, so remove its target precursor and fragments too.
-    tprec_out = tprec[tprec.candidate_id.isin(keepset)].copy()
-    dprec = tprec_out.copy()
-    dprec['candidate_id'] = dprec['candidate_id'] + off
-    dprec['label'] = 'decoy'
-    dprec['protein'] = 'DECOY_' + dprec['protein'].astype(str)
-    # The decoy keeps its target's N-terminal group at its own N-terminus.
-    dprec['peptidoform'] = dprec['candidate_id'].map(
-        lambda nc: 'DECOY_' + to_pform(rev[nc - off], tgt_nterm[nc - off]))
+        for u in u_order:
+            u_i = int(u)
+            pf_s = uniq_pfs[u_i]
+            cnt = int(pf_counts[u_i])
+            if simple_match(pf_s):
+                source = pf_s
+                cand_s = pf_s[:-1][::-1] + pf_s[-1:] if len(pf_s) >= 2 else pf_s
+                tries = 0
+                if conflicts(cand_s, source):
+                    palin += cnt
+                    gen = splitmix(stable_seed(source) ^ 0xD1CE)
+                    chars = list(pf_s)
+                    cand_chars = scramble(chars, gen)
+                    cand_s = "".join(cand_chars)
+                    tries = 1
+                    while conflicts(cand_s, source) and tries < MAX_TRIES:
+                        cand_chars = scramble(chars, gen)
+                        cand_s = "".join(cand_chars)
+                        tries += 1
+                if conflicts(cand_s, source):
+                    drop += cnt
+                    continue
+                if tries > 0:
+                    scr += cnt
+                decoy_owner.setdefault(il_key(cand_s), source)
+                uniq_decoy_pf[u_i] = "DECOY_" + cand_s
+                uniq_kept[u_i] = True
+                cum_off[u_i] = len(cum_buf)
+                cum_len[u_i] = len(cand_s)
+                acc = 0.0
+                cum_buf.append(acc)
+                for ch in cand_s:
+                    acc += float(res_lut[ord(ch)])
+                    cum_buf.append(acc)
+            else:
+                nt, _ = split_nterm(pf_s)
+                t = parse(pf_s)
+                um = unknown_mods(t, nt)
+                if um:
+                    for m in um:
+                        unmapped[m] = unmapped.get(m, 0) + cnt
+                if not valid(t, nt):
+                    invalid += cnt
+                    continue
+                source = stripped(t)
+                cand = reverse_keep_cterm(t)
+                cand_seq = stripped(cand)
+                tries = 0
+                if conflicts(cand_seq, source):
+                    palin += cnt
+                    gen = splitmix(stable_seed(source) ^ 0xD1CE)
+                    cand = scramble(t, gen)
+                    cand_seq = stripped(cand)
+                    tries = 1
+                    while conflicts(cand_seq, source) and tries < MAX_TRIES:
+                        cand = scramble(t, gen)
+                        cand_seq = stripped(cand)
+                        tries += 1
+                if conflicts(cand_seq, source):
+                    drop += cnt
+                    continue
+                if tries > 0:
+                    scr += cnt
+                decoy_owner.setdefault(il_key(cand_seq), source)
+                uniq_decoy_pf[u_i] = "DECOY_" + to_pform(cand, nt)
+                uniq_kept[u_i] = True
+                cum_off[u_i] = len(cum_buf)
+                cum_len[u_i] = len(cand)
+                acc = mod_mass(nt)
+                cum_buf.append(acc)
+                for tok in cand:
+                    acc += tmass(tok)
+                    cum_buf.append(acc)
 
-    allp = pd.concat([tprec_out, dprec], ignore_index=True).sort_values('precursor_mz', kind='mergesort').reset_index(drop=True)
-    # old candidate_id -> new, as an array: the ids are 0..2*off, so a lookup table
-    # replaces the dict and lets every fragment batch be remapped in one indexing op.
-    o2n = np.full(2 * off + 1, -1, dtype=np.int64)
-    o2n[allp['candidate_id'].to_numpy().astype(np.int64)] = np.arange(len(allp), dtype=np.int64)
-    allp['candidate_id'] = np.arange(len(allp), dtype=np.uint32)
-    for c, dt in [('peptidoform_id', 'uint32'), ('base_peptide_id', 'uint32'), ('charge', 'int32'), ('predicted_irt', 'float32'), ('n_fragments', 'int32')]:
-        if c in allp.columns: allp[c] = allp[c].astype(dt)
+        if unmapped:
+            listed = ", ".join(f"{k!r} x{v}" for k, v in sorted(unmapped.items()))
+            print(f"WARNING: {sum(unmapped.values())} precursors carry a modification with no "
+                  f"mass in this script's table and will get NO decoy: {listed}", flush=True)
+            print("         Add the modification to mumdia-core/src/modifications.json and "
+                  "regenerate scripts/_unimod.py, or use a library whose modifications are "
+                  "written as numeric deltas.", flush=True)
+        print(f"reverse: target-collisions={palin} resolved-by-scramble={scr} dropped={drop} skipped-nonstd={invalid}", flush=True)
 
-    # Per-decoy cumulative masses, indexed by the TARGET's old candidate_id.
-    kept_mask = np.zeros(off, dtype=bool)
-    kept_mask[np.array(keep, dtype=np.int64)] = True
-    rev_toks = [rev[cid] for cid in keep]
-    width = max((len(t) for t in rev_toks), default=0)
-    cum, length = _cumulative_masses(rev_toks, width, [tgt_nterm[cid] for cid in keep])
-    row_of = np.full(off, -1, dtype=np.int64)
-    row_of[np.array(keep, dtype=np.int64)] = np.arange(len(keep), dtype=np.int64)
+        ov_cnt = sum(1 for k in decoy_owner if k in target_stripped)
+        print(f"FINAL overlap decoy-vs-target stripped = {ov_cnt} (must be 0)", flush=True)
+        assert ov_cnt == 0, f"overlap invariant violated: {ov_cnt}"
+        assert len(decoy_owner) == len(set(decoy_owner.values())), "distinct targets share a decoy sequence"
+        del target_stripped, decoy_owner, pf_counts
+        cum_flat = np.frombuffer(cum_buf, dtype=np.float64)
 
-    dstr = {il_key(stripped(parse(s))) for s in allp[allp.label == 'decoy'].peptidoform}
-    ov = dstr & target_stripped
-    print(f"FINAL overlap decoy-vs-target stripped = {len(ov)} (must be 0)", flush=True)
-    assert len(ov) == 0, f"overlap invariant violated: {len(ov)}"
-    paired = {stripped(tgt_toks[cid]): il_key(stripped(rev[cid])) for cid in keep}
-    assert len(set(paired.values())) == len(paired), "distinct targets share a decoy sequence"
+        # --- keep target/decoy populations paired and stream outp in WRITE_ROW_GROUP chunks ---
+        row_kept = uniq_kept[pf_codes]
+        kept_row_idx = np.flatnonzero(row_kept)
+        M = len(kept_row_idx)
+        u_of_cid = np.full(off, -1, dtype=np.int32)
+        u_of_cid[tids[kept_row_idx]] = pf_codes[kept_row_idx].astype(np.int32)
 
-    write_engine_parquet(allp, outp)
+        raw_schema = pa.Schema.from_pandas(tprec, preserve_index=False)
+        out_schema = pa.schema([
+            pa.field(f.name, _CAST_COL_TYPES.get(f.name, narrow_type(f.type)), f.nullable)
+            for f in raw_schema
+        ])
 
-    # --- fragments: one row group in, target rows plus their decoy twins out ---
-    n_out = 0
-    writer = pq.ParquetWriter(str(outf), FRAGMENT_SCHEMA, compression="snappy")
-    try:
-        for rg in range(pf.num_row_groups):
-            g = pf.read_row_group(rg).to_pandas()
-            old = g['candidate_id'].to_numpy().astype(np.int64)
-            sel = (old < off) & kept_mask[np.minimum(old, off - 1)]
-            g = g[sel]
-            if not len(g):
-                continue
-            old = g['candidate_id'].to_numpy().astype(np.int64)
-            rows = row_of[old]
-            ion_is_b = (g['ion_type'].astype(str).to_numpy() == 'b')
-            ordinal = g['ordinal'].to_numpy().astype(np.int64)
-            z = g['frag_charge'].to_numpy().astype(np.float64)
-            dmz = _fragment_mz(cum, length, rows, ion_is_b, ordinal, z)
-            tgt_new = o2n[old]
-            dec_new = o2n[old + off]
-            assert (tgt_new >= 0).all() and (dec_new >= 0).all()
-            cid = np.concatenate([tgt_new, dec_new]).astype(np.uint32)
-            mz = np.concatenate([g['mz'].to_numpy(dtype=np.float64), dmz])
-            def twice(col, dtype):
-                v = g[col].to_numpy()
-                return np.concatenate([v, v]).astype(dtype)
-            table = pa.table({
-                "candidate_id": pa.array(cid, pa.uint32()),
-                "mz": pa.array(mz, pa.float64()),
-                "predicted_intensity": pa.array(twice('predicted_intensity', np.float32), pa.float32()),
-                "name": pa.array(twice('name', object).astype(str), pa.string()),
-                "ion_type": pa.array(twice('ion_type', object).astype(str), pa.string()),
-                "ordinal": pa.array(twice('ordinal', np.int32), pa.int32()),
-                "frag_charge": pa.array(twice('frag_charge', np.int32), pa.int32()),
-                "cardinality": pa.array(twice('cardinality', np.int32), pa.int32()),
-            }, schema=FRAGMENT_SCHEMA)
-            writer.write_table(narrow_table(table))
-            n_out += table.num_rows
-    finally:
-        writer.close()
-    # Targets were streamed first and decoys after, while the precursor order interleaves
-    # them; restore candidate order so the engine can read one id range of the table.
-    sort_fragments_by_candidate(outf)
+        o2n = np.full(2 * off + 1, -1, dtype=np.int64)
+        t_mz_mono = True
+        t_cids_mono = True
+        if M > 0:
+            t_mz = tprec["precursor_mz"].to_numpy(dtype=np.float64)[kept_row_idx]
+            kept_tids = tids[kept_row_idx]
+            t_cids_mono = M <= 1 or bool(np.all(kept_tids[1:] >= kept_tids[:-1]))
+            del kept_tids
+            t_mz_mono = M <= 1 or bool(np.all(t_mz[1:] >= t_mz[:-1]))
+            if t_mz_mono:
+                t_order = np.arange(M, dtype=np.int64)
+                s_mz = t_mz
+            else:
+                t_order = np.argsort(t_mz, kind="mergesort")
+                s_mz = t_mz[t_order]
+            del t_mz
+            is_new = np.empty(M, dtype=bool)
+            is_new[0] = True
+            is_new[1:] = s_mz[1:] != s_mz[:-1]
+            run_starts = np.flatnonzero(is_new)
+            run_lens = np.diff(np.append(run_starts, M))
+            run_id = np.cumsum(is_new) - 1
+            idx_m = np.arange(M, dtype=np.int64)
+            out_t_pos = run_starts[run_id] + idx_m
+            out_d_pos = out_t_pos + run_lens[run_id]
+
+            kept_sorted_rows = kept_row_idx[t_order]
+            sorted_orig_cids = tids[kept_sorted_rows]
+            o2n[sorted_orig_cids] = out_t_pos
+            o2n[sorted_orig_cids + off] = out_d_pos
+
+            src_row = np.empty(2 * M, dtype=np.int32 if len(tprec) < (1 << 31) else np.int64)
+            is_dec = np.empty(2 * M, dtype=bool)
+            src_row[out_t_pos] = kept_sorted_rows
+            is_dec[out_t_pos] = False
+            src_row[out_d_pos] = kept_sorted_rows
+            is_dec[out_d_pos] = True
+            del out_t_pos, out_d_pos, kept_sorted_rows, sorted_orig_cids
+            del t_order, s_mz, is_new, run_starts, run_lens, run_id, idx_m
+
+        uniq_pfs_arr = np.asarray(uniq_pfs, dtype=object)
+        n_targets_in = len(tprec)
+        with atomic_output(outp) as tmp_outp:
+            if M == 0:
+                empty_df = tprec.iloc[:0].copy()
+                for c, dt in [("candidate_id", "uint32"), ("peptidoform_id", "uint32"),
+                              ("base_peptide_id", "uint32"), ("charge", "int32"),
+                              ("predicted_irt", "float32"), ("n_fragments", "int32")]:
+                    if c in empty_df.columns:
+                        empty_df[c] = empty_df[c].astype(dt)
+                write_engine_parquet(empty_df, tmp_outp)
+                del empty_df
+            else:
+                with pq.ParquetWriter(tmp_outp, out_schema, compression="snappy") as pwriter:
+                    for start in range(0, 2 * M, WRITE_ROW_GROUP):
+                        end = min(start + WRITE_ROW_GROUP, 2 * M)
+                        rows_c = src_row[start:end]
+                        dec_c = is_dec[start:end]
+                        chunk = tprec.iloc[rows_c].copy()
+                        chunk["candidate_id"] = np.arange(start, end, dtype=np.uint32)
+                        chunk["label"] = np.where(dec_c, "decoy", "target")
+                        prot_c = chunk["protein"].astype(str).to_numpy(dtype=object)
+                        d_local = np.flatnonzero(dec_c)
+                        if d_local.size:
+                            prot_c = prot_c.copy()
+                            prot_c[d_local] = ["DECOY_" + p for p in prot_c[d_local]]
+                        chunk["protein"] = prot_c
+                        u_c = pf_codes[rows_c]
+                        chunk["peptidoform"] = np.where(dec_c, uniq_decoy_pf[u_c], uniq_pfs_arr[u_c])
+                        for c, dt in [("peptidoform_id", "uint32"), ("base_peptide_id", "uint32"),
+                                      ("charge", "int32"), ("predicted_irt", "float32"),
+                                      ("n_fragments", "int32")]:
+                            if c in chunk.columns:
+                                chunk[c] = chunk[c].astype(dt)
+                        part = narrow_table(pa.Table.from_pandas(chunk, preserve_index=False))
+                        if part.schema != out_schema:
+                            part = part.cast(out_schema)
+                        pwriter.write_table(part, row_group_size=WRITE_ROW_GROUP)
+                        del chunk, part, rows_c, dec_c, prot_c, d_local, u_c
+                        pa.default_memory_pool().release_unused()
+
+        # Release all precursor memory before streaming fragments.
+        del tprec, tids, pf_codes, uniq_pfs, uniq_pfs_arr, uniq_decoy_pf, uniq_kept
+        del row_kept, kept_row_idx
+        if M > 0:
+            del src_row, is_dec
+        gc.collect()
+        pa.default_memory_pool().release_unused()
+
+        # --- fragments: zero-copy Arrow streaming with exact tie-group carry when monotonic ---
+        n_out = 0
+        stream_sorted = t_mz_mono and t_cids_mono
+        carry = None
+        prev_max_emitted_cid = None
+        with atomic_output(outf) as tmp_outf:
+            with pq.ParquetWriter(tmp_outf, FRAGMENT_SCHEMA, compression="snappy") as writer:
+                for rg in range(pf.num_row_groups):
+                    rg_tbl = pf.read_row_group(rg)
+                    if rg_tbl.num_rows == 0:
+                        del rg_tbl
+                        continue
+                    old = rg_tbl.column("candidate_id").combine_chunks().to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+                    in_range = (old >= 0) & (old < off)
+                    u = np.full(old.size, -1, dtype=np.int32)
+                    if in_range.any():
+                        u[in_range] = u_of_cid[old[in_range]]
+                    sel = u >= 0
+                    if not sel.any():
+                        del rg_tbl, old, in_range, u, sel
+                        continue
+                    if not sel.all():
+                        rg_tbl = rg_tbl.filter(pa.array(sel))
+                        old = old[sel]
+                        u = u[sel]
+                    mz_col = rg_tbl.column("mz")
+                    if mz_col.type != pa.float64():
+                        mz_col = mz_col.cast(pa.float64())
+                    int_col = rg_tbl.column("predicted_intensity")
+                    if int_col.type != pa.float32():
+                        int_col = int_col.cast(pa.float32())
+                    ion_col = rg_tbl.column("ion_type")
+                    if ion_col.type != pa.string():
+                        ion_col = ion_col.cast(pa.string())
+                    name_col = rg_tbl.column("name")
+                    if name_col.type != pa.string():
+                        name_col = name_col.cast(pa.string())
+                    ord_col = rg_tbl.column("ordinal")
+                    if ord_col.type != pa.int32():
+                        ord_col = ord_col.cast(pa.int32())
+                    fc_col = rg_tbl.column("frag_charge")
+                    if fc_col.type != pa.int32():
+                        fc_col = fc_col.cast(pa.int32())
+                    card_col = rg_tbl.column("cardinality")
+                    if card_col.type != pa.int32():
+                        card_col = card_col.cast(pa.int32())
+                    ion_is_b = pc.fill_null(pc.equal(ion_col, "b"), False).combine_chunks().to_numpy(zero_copy_only=False)
+                    ordinal = ord_col.combine_chunks().to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+                    z = fc_col.combine_chunks().to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+                    dmz = _fragment_mz_csr(cum_flat, cum_off, cum_len, u, ion_is_b, ordinal, z)
+                    tgt_new = o2n[old]
+                    dec_new = o2n[old + off]
+                    assert (tgt_new >= 0).all() and (dec_new >= 0).all()
+
+                    tbl = pa.table({
+                        "mz": mz_col,
+                        "predicted_intensity": int_col,
+                        "name": name_col,
+                        "ion_type": ion_col,
+                        "ordinal": ord_col,
+                        "frag_charge": fc_col,
+                        "cardinality": card_col,
+                    }, schema=_BASE_FRAG_SCHEMA)
+                    del rg_tbl, old, in_range, u, sel, ion_is_b, ordinal, z
+                    if carry is not None:
+                        c_tbl, c_tgt, c_dec, c_dmz = carry
+                        tbl = pa.concat_tables([c_tbl, tbl])
+                        tgt_new = np.concatenate([c_tgt, tgt_new])
+                        dec_new = np.concatenate([c_dec, dec_new])
+                        dmz = np.concatenate([c_dmz, dmz])
+                        carry = None
+                        del c_tbl, c_tgt, c_dec, c_dmz
+                    if stream_sorted:
+                        is_mono = (
+                            (tgt_new.size <= 1 or not np.any(tgt_new[1:] < tgt_new[:-1]))
+                            and (prev_max_emitted_cid is None or int(tgt_new[0]) >= prev_max_emitted_cid)
+                            and (tbl.num_rows <= 2 * WRITE_ROW_GROUP)
+                        )
+                        if not is_mono:
+                            stream_sorted = False
+                            tgt_tbl, dec_tbl = _build_pair_tables(tbl, tgt_new, dec_new, dmz)
+                            writer.write_table(tgt_tbl)
+                            writer.write_table(dec_tbl)
+                            n_out += tgt_tbl.num_rows + dec_tbl.num_rows
+                            del tgt_tbl, dec_tbl
+                        else:
+                            last_tgt = int(tgt_new[-1])
+                            split = int(np.searchsorted(dec_new, last_tgt, side="right"))
+                            if split > 0:
+                                n_out += _emit_merged_sorted(
+                                    tbl.slice(0, split),
+                                    tgt_new[:split],
+                                    dec_new[:split],
+                                    dmz[:split],
+                                    writer,
+                                )
+                                prev_max_emitted_cid = max(
+                                    int(tgt_new[split - 1]), int(dec_new[split - 1])
+                                )
+                            if split < tgt_new.size:
+                                carry = (
+                                    tbl.slice(split),
+                                    tgt_new[split:],
+                                    dec_new[split:],
+                                    dmz[split:],
+                                )
+                    else:
+                        tgt_tbl, dec_tbl = _build_pair_tables(tbl, tgt_new, dec_new, dmz)
+                        writer.write_table(tgt_tbl)
+                        writer.write_table(dec_tbl)
+                        n_out += tgt_tbl.num_rows + dec_tbl.num_rows
+                        del tgt_tbl, dec_tbl
+                    del tbl, dmz, tgt_new, dec_new
+                    pa.default_memory_pool().release_unused()
+                if carry is not None:
+                    if stream_sorted:
+                        n_out += _emit_merged_sorted(*carry, writer)
+                    else:
+                        tgt_tbl, dec_tbl = _build_pair_tables(*carry)
+                        writer.write_table(tgt_tbl)
+                        writer.write_table(dec_tbl)
+                        n_out += tgt_tbl.num_rows + dec_tbl.num_rows
+                        del tgt_tbl, dec_tbl
+                    carry = None
+
+    del o2n, u_of_cid, cum_flat, cum_buf, cum_off, cum_len
+    gc.collect()
+    pa.default_memory_pool().release_unused()
+    # Fall back to external sort only when input order/tie-group cap prevented streaming merge.
+    if not stream_sorted:
+        sort_fragments_by_candidate(outf)
 
     # A side table beside the output belongs to another library: this one carries its own.
     retire_side_table(inp, outp)
-    print(f"targets_in={len(tprec)} targets_out={len(tprec_out)} decoys={len(dprec)} total_prec={len(allp)} total_frag={n_out}", flush=True)
+    print(f"targets_in={n_targets_in} targets_out={M} decoys={M} total_prec={2 * M} total_frag={n_out}", flush=True)
     print("NOTE: decoy intensities are copied from the targets; run predict_decoys.py build "
           "on this output before a search", file=sys.stderr, flush=True)
 
