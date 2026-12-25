@@ -650,14 +650,16 @@ done
 
 # The run's spectra are decoded ONCE PER PHASE, not once per band. Before the buffers were
 # shared each band's search-seed and each band's extract opened the artifact itself, which
-# on three bands was six MS2 decodes and three MS1 decodes; the counts below are what
-# regresses if a band is ever handed its own copy again.
+# on three bands was six MS2 decodes and three MS1 decodes. When no DeepLC sidecar runs
+# between seeding and extraction (`rt_predictor: Native`), `run_groups` retains the single
+# decoded `Ms2Run` across both phases (`LPL-30`), so three bands perform one MS2 decode and
+# one MS1 decode (vs two MS2 decodes when DeepLC adapts the bands).
 # No `$` anchor: the engine's log lines end CRLF on a Windows runner, so an
 # end-of-line anchor after the stage name matches nothing there. Both names are
 # unique substrings in the log as it is.
 n_ms2=$(grep -c 'stage=load-ms2' "$work/grouped.log" || true)
 n_ms1=$(grep -c 'stage=load-ms1' "$work/grouped.log" || true)
-[ "$n_ms2" = "2" ] || { echo "expected 2 MS2 decodes for 3 bands, saw $n_ms2"; exit 1; }
+[ "$n_ms2" = "1" ] || { echo "expected 1 MS2 decode for 3 bands, saw $n_ms2"; exit 1; }
 [ "$n_ms1" = "1" ] || { echo "expected 1 MS1 decode for 3 bands, saw $n_ms1"; exit 1; }
 
 # The grouped path identifies peptides, and does so reproducibly. Not compared against the
