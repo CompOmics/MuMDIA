@@ -820,21 +820,31 @@ struct GroupMembers {
 }
 
 #[cfg(unix)]
-fn parse_live_group_members(pid: u32, stdout: &str) -> GroupMembers {
+fn parse_live_group_members(pgid: u32, stdout: &str) -> GroupMembers {
     let mut leader_present = false;
     let mut has_live = false;
     for line in stdout.lines() {
         let mut parts = line.split_whitespace();
-        let Some(member_str) = parts.next() else {
+        let Some(pid_str) = parts.next() else {
             continue;
         };
-        let Ok(member_pid) = member_str.parse::<u32>() else {
+        let Some(pgid_str) = parts.next() else {
             continue;
         };
-        if member_pid == pid {
+        let Some(stat) = parts.next() else {
+            continue;
+        };
+        let (Ok(member_pid), Ok(member_pgid)) = (pid_str.parse::<u32>(), pgid_str.parse::<u32>())
+        else {
+            continue;
+        };
+        if member_pgid != pgid {
+            continue;
+        }
+        if member_pid == pgid {
             leader_present = true;
         }
-        if parts.next().is_some_and(|stat| !stat.starts_with('Z')) {
+        if !stat.starts_with('Z') {
             has_live = true;
         }
     }
@@ -846,8 +856,9 @@ fn parse_live_group_members(pid: u32, stdout: &str) -> GroupMembers {
 
 #[cfg(unix)]
 fn live_group_members(pgid: u32) -> Option<GroupMembers> {
+    // Filter by PGID column rather than `ps -g`, which selects by session ID on Linux procps.
     let out = std::process::Command::new("ps")
-        .args(["-o", "pid=,stat=", "-g", &pgid.to_string()])
+        .args(["-eo", "pid=,pgid=,stat="])
         .output()
         .ok()?;
     Some(parse_live_group_members(
@@ -3197,21 +3208,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn parse_live_group_members_excludes_zombies_and_detects_leader() {
-        let mixed = parse_live_group_members(5000, "5000 Z\n5001 S\n");
+        let mixed = parse_live_group_members(5000, "5000 5000 Z\n5001 5000 S\n6000 6000 S\n");
         assert!(mixed.leader_present);
         assert!(mixed.has_live);
 
-        let only_zombie = parse_live_group_members(5000, "5000 Z\n5001 Z+\n");
+        let only_zombie =
+            parse_live_group_members(5000, "5000 5000 Z\n5001 5000 Z+\n6000 6000 S\n");
         assert!(only_zombie.leader_present);
         assert!(!only_zombie.has_live);
 
-        let recycled = parse_live_group_members(5000, "5000 Ss\n");
+        let recycled = parse_live_group_members(5000, "5000 5000 Ss\n");
         assert!(recycled.leader_present);
         assert!(recycled.has_live);
 
-        let orphan = parse_live_group_members(5000, "5001 S\n");
+        let orphan = parse_live_group_members(5000, "5001 5000 S\n6000 6000 S\n");
         assert!(!orphan.leader_present);
         assert!(orphan.has_live);
+
+        let other_group_only = parse_live_group_members(5000, "6000 6000 S\n6001 5001 R\n");
+        assert!(!other_group_only.leader_present);
+        assert!(!other_group_only.has_live);
 
         let empty = parse_live_group_members(5000, "");
         assert!(!empty.leader_present);
