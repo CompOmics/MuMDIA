@@ -34,9 +34,12 @@
 //! installed only on request, and it is needed only for FASTA-mode library building
 //! with predicted intensities.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 
@@ -232,10 +235,55 @@ pub fn scope() -> crate::scope::Scope {
 /// and this process cannot write there. Never inside the elevated helper itself, which
 /// checked that it can write before it started, so an installation cannot ask for
 /// elevation from an elevated process in a loop.
+const ADMIN_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type AdminCacheEntry = (PathBuf, crate::scope::Scope, bool, Instant);
+
+fn admin_cache() -> &'static Mutex<Option<AdminCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<AdminCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn invalidate_admin_cache() {
+    if let Ok(mut g) = admin_cache().lock() {
+        *g = None;
+    }
+}
+
+fn needs_administrator_cached(
+    cache: &Mutex<Option<AdminCacheEntry>>,
+    layout: &crate::storage::Layout,
+    in_helper: bool,
+    now: Instant,
+    probe_not_writable: &dyn Fn(&Path) -> bool,
+) -> bool {
+    if layout.scope != crate::scope::Scope::Machine || in_helper {
+        return false;
+    }
+    {
+        let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref tools, scope, val, checked_at)) = *g {
+            if *tools == layout.tools
+                && scope == layout.scope
+                && now.saturating_duration_since(checked_at) < ADMIN_CACHE_TTL
+            {
+                return val;
+            }
+        }
+    }
+    let val = probe_not_writable(&layout.tools);
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some((layout.tools.clone(), layout.scope, val, now));
+    val
+}
+
 pub fn needs_administrator(layout: &crate::storage::Layout) -> bool {
-    layout.scope == crate::scope::Scope::Machine
-        && !crate::elevate::in_helper()
-        && crate::storage::writable_without_creating(&layout.tools).is_err()
+    if layout.scope != crate::scope::Scope::Machine || crate::elevate::in_helper() {
+        return false;
+    }
+    needs_administrator_cached(admin_cache(), layout, false, Instant::now(), &|tools| {
+        crate::storage::writable_without_creating(tools).is_err()
+    })
 }
 
 /// The folder in the program folder that keeps the elevated helper's logs, which every
@@ -374,15 +422,78 @@ fn uv_env(cmd: &mut std::process::Command, tools: &Path, machine: bool) {
     }
 }
 
-/// The folder of the interpreter an environment was created from: the `home` line of its
-/// `pyvenv.cfg`, which `uv venv` writes. `None` when the file or the line is missing.
-pub fn interpreter_home(venv: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(venv.join("pyvenv.cfg")).ok()?;
+const INTERPRETER_HOME_CACHE_CAP: usize = 64;
+type InterpreterHomeKey = (PathBuf, Option<SystemTime>, Option<u64>);
+type InterpreterHomeMap = (
+    HashMap<InterpreterHomeKey, Option<PathBuf>>,
+    VecDeque<InterpreterHomeKey>,
+);
+
+struct InterpreterHomeCache {
+    cap: usize,
+    inner: Mutex<InterpreterHomeMap>,
+}
+
+impl InterpreterHomeCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            inner: Mutex::new((HashMap::new(), VecDeque::new())),
+        }
+    }
+
+    fn get_or_parse(
+        &self,
+        venv: &Path,
+        parse: &dyn Fn(&Path) -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        let cfg = venv.join("pyvenv.cfg");
+        let md = std::fs::metadata(&cfg).ok()?;
+        let key: InterpreterHomeKey = (venv.to_path_buf(), md.modified().ok(), Some(md.len()));
+        {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = g.0.get(&key) {
+                return hit.clone();
+            }
+        }
+        let parsed = parse(&cfg);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (ref mut map, ref mut order) = *g;
+        if !map.contains_key(&key) {
+            while map.len() >= self.cap {
+                if let Some(oldest) = order.pop_front() {
+                    map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            order.push_back(key.clone());
+        }
+        map.insert(key, parsed.clone());
+        parsed
+    }
+}
+
+fn interpreter_home_from_file(cfg: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(cfg).ok()?;
     text.lines().find_map(|line| {
         let (key, value) = line.split_once('=')?;
         (key.trim().eq_ignore_ascii_case("home") && !value.trim().is_empty())
             .then(|| PathBuf::from(value.trim()))
     })
+}
+
+fn interpreter_home_cached(venv: &Path) -> Option<PathBuf> {
+    static CACHE: OnceLock<InterpreterHomeCache> = OnceLock::new();
+    CACHE
+        .get_or_init(|| InterpreterHomeCache::new(INTERPRETER_HOME_CACHE_CAP))
+        .get_or_parse(venv, &interpreter_home_from_file)
+}
+
+/// The folder of the interpreter an environment was created from: the `home` line of its
+/// `pyvenv.cfg`, which `uv venv` writes. `None` when the file or the line is missing.
+pub fn interpreter_home(venv: &Path) -> Option<PathBuf> {
+    interpreter_home_from_file(&venv.join("pyvenv.cfg"))
 }
 
 /// Why the environment `venv` cannot start although its `python.exe` exists, or `None`.
@@ -396,7 +507,7 @@ pub fn base_interpreter_gone(venv: &Path) -> Option<String> {
     if !cfg!(windows) {
         return None;
     }
-    let home = interpreter_home(venv)?;
+    let home = interpreter_home_cached(venv)?;
     (!home.join("python.exe").is_file()).then(|| {
         format!(
             "The Python this environment was made from ({}) is gone, so the environment              cannot start. Press Install to repair it.",
@@ -526,18 +637,26 @@ pub fn reset_permissions(dir: &Path) -> Result<(), String> {
     }
 }
 
-pub fn venv_dir(env: Env) -> PathBuf {
-    tools_dir().join(env.dir_name())
+fn venv_dir_in(tools: &Path, env: Env) -> PathBuf {
+    tools.join(env.dir_name())
 }
 
-/// The interpreter inside a managed environment, whether or not it exists yet.
-pub fn managed_python(env: Env) -> PathBuf {
-    let v = venv_dir(env);
+fn managed_python_in(tools: &Path, env: Env) -> PathBuf {
+    let v = venv_dir_in(tools, env);
     if cfg!(windows) {
         v.join("Scripts").join("python.exe")
     } else {
         v.join("bin").join("python")
     }
+}
+
+pub fn venv_dir(env: Env) -> PathBuf {
+    venv_dir_in(&tools_dir(), env)
+}
+
+/// The interpreter inside a managed environment, whether or not it exists yet.
+pub fn managed_python(env: Env) -> PathBuf {
+    managed_python_in(&tools_dir(), env)
 }
 
 /// Point an engine child process at every tool this application manages.
@@ -560,10 +679,12 @@ pub fn managed_python(env: Env) -> PathBuf {
 /// application asks one question of an engine that can see the environment and
 /// another of one that cannot, and gets inconsistent answers.
 pub fn stamp_env(cmd: &mut std::process::Command) {
+    let layout = crate::storage::layout();
     // Per-role rather than the blanket `MUMDIA_PYTHON`, because the two
     // environments are not interchangeable: MS2PIP cannot share the primary one.
-    let primary = managed_python(Env::Primary);
-    if primary.is_file() && base_interpreter_gone(&venv_dir(Env::Primary)).is_none() {
+    let primary_venv = venv_dir_in(&layout.tools, Env::Primary);
+    let primary = managed_python_in(&layout.tools, Env::Primary);
+    if primary.is_file() && base_interpreter_gone(&primary_venv).is_none() {
         // IM2Deep is installed into the primary environment (`console-requirements.txt`).
         for var in [
             "MUMDIA_PYTHON_RESCORE",
@@ -573,8 +694,9 @@ pub fn stamp_env(cmd: &mut std::process::Command) {
             cmd.env(var, &primary);
         }
     }
-    let ms2pip = managed_python(Env::Ms2pip);
-    if ms2pip.is_file() && base_interpreter_gone(&venv_dir(Env::Ms2pip)).is_none() {
+    let ms2pip_venv = venv_dir_in(&layout.tools, Env::Ms2pip);
+    let ms2pip = managed_python_in(&layout.tools, Env::Ms2pip);
+    if ms2pip.is_file() && base_interpreter_gone(&ms2pip_venv).is_none() {
         cmd.env("MUMDIA_PYTHON_MS2PIP", &ms2pip);
     }
     // The Thermo .raw converter -- but only if it RUNS.
@@ -586,7 +708,7 @@ pub fn stamp_env(cmd: &mut std::process::Command) {
     // fallback unreachable and killed the run inside a converter that never worked --
     // while `ConvertConfig::msconvert`'s own documentation promises it is "the Thermo
     // fallback when no ThermoRawFileParser is found".
-    if let Some(p) = runnable_thermo_parser() {
+    if let Some(p) = runnable_thermo_parser_in(&layout.tools) {
         cmd.env("MUMDIA_THERMO_PARSER", p);
     }
     // The engine's Python workers inherit its stdout and stderr, which this application
@@ -621,28 +743,29 @@ pub fn thermo_dir() -> PathBuf {
 /// Shared with `inventory`, which offers to remove this directory.
 pub const THERMO_DIR_NAME: &str = "ThermoRawFileParser";
 
+fn runnable_thermo_parser_with(tools: &Path, installing: bool) -> Option<PathBuf> {
+    if installing {
+        return None;
+    }
+    let p = thermo_parser_in(&tools.join(THERMO_DIR_NAME))?;
+    crate::thermo::runs(&p).then_some(p)
+}
+
+fn runnable_thermo_parser_in(tools: &Path) -> Option<PathBuf> {
+    runnable_thermo_parser_with(tools, crate::thermo::is_installing())
+}
+
 /// The managed ThermoRawFileParser, but only when it actually executes.
 ///
 /// `thermo_parser` answers "is it on disk", which is the right question for showing
 /// install state. This answers "will it convert", which is the only question worth
 /// putting in an environment variable the engine treats as an explicit choice.
 ///
-/// Every engine call asks, so a success is remembered for the same file and modified
-/// time; a failure is not, so a one-off timeout is probed again.
+/// Every engine call asks, so probing is routed through the shared single-flight
+/// positive/negative TTL cache in `thermo.rs`, and skipped while ThermoRawFileParser
+/// is being installed.
 pub fn runnable_thermo_parser() -> Option<PathBuf> {
-    static OK: std::sync::Mutex<Option<(PathBuf, std::time::SystemTime)>> =
-        std::sync::Mutex::new(None);
-    let p = thermo_parser()?;
-    let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
-    let mut ok = OK.lock().unwrap_or_else(|e| e.into_inner());
-    if modified.is_some() && ok.as_ref().map(|(q, t)| (q, Some(*t))) == Some((&p, modified)) {
-        return Some(p);
-    }
-    if !crate::thermo::runs(&p) {
-        return None;
-    }
-    *ok = modified.map(|t| (p.clone(), t));
-    Some(p)
+    runnable_thermo_parser_in(&tools_dir())
 }
 
 /// The managed ThermoRawFileParser executable, if it is installed.
@@ -668,8 +791,46 @@ pub fn thermo_parser_in(dir: &Path) -> Option<PathBuf> {
 /// use it would mean nobody could test this without building a bundle. Never in a
 /// process that may be installing into the program folder (`hardened`): PATH is the
 /// user's, and the `uv` found there would run as the administrator.
+const UV_MISSING_TTL: Duration = Duration::from_secs(30);
+
+struct UvCacheEntry {
+    resource_dir: Option<PathBuf>,
+    hardened: bool,
+    found: Option<PathBuf>,
+    checked_at: Instant,
+}
+
 pub fn find_uv() -> Option<PathBuf> {
-    find_uv_on(std::env::var_os("PATH").filter(|_| !hardened()).as_deref())
+    static CACHE: OnceLock<Mutex<Option<UvCacheEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let res = crate::engine::resource_dir();
+    let is_hardened = hardened();
+    {
+        let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref e) = *g {
+            if e.resource_dir.as_ref() == res && e.hardened == is_hardened {
+                match &e.found {
+                    Some(p) if p.is_file() => return Some(p.clone()),
+                    Some(_) => {}
+                    None if Instant::now().saturating_duration_since(e.checked_at)
+                        < UV_MISSING_TTL =>
+                    {
+                        return None;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    let found = find_uv_on(std::env::var_os("PATH").filter(|_| !is_hardened).as_deref());
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(UvCacheEntry {
+        resource_dir: res.cloned(),
+        hardened: is_hardened,
+        found: found.clone(),
+        checked_at: Instant::now(),
+    });
+    found
 }
 
 /// [`find_uv`] with the PATH to fall back on, or `None` for the bundled `uv` alone.
@@ -770,29 +931,133 @@ pub fn requirements(env: Env) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Ask an interpreter which of `modules` it cannot import.
-///
-/// One process for the whole list: nine separate probes cost about a second each on
-/// Windows, which is long enough to be visible on a screen that exists to feel
-/// responsive.
-fn missing_modules(python: &Path, modules: &[&str]) -> Result<Vec<String>, String> {
-    let script = format!(
-        "import importlib.util as u\n\
-         print('\\n'.join(m for m in {:?} if u.find_spec(m) is None))",
-        modules
-    );
-    let out = python_command(python)
-        .args(["-c", &script])
-        .output()
+const STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Run `python -c script` with stdin closed and bounded wall time, draining stdout and
+/// stderr separately so warnings on stderr never corrupt JSON on stdout.
+fn run_python_stdout(python: &Path, script: &str, timeout: Duration) -> Result<String, String> {
+    let mut child = python_command(python)
+        .args(["-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("could not run {}: {e}", python.display()))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    let stdout = Arc::new(Mutex::new(String::new()));
+    let stderr = Arc::new(Mutex::new(String::new()));
+    let mut readers = Vec::new();
+    if let Some(stream) = child.stdout.take() {
+        let buf = Arc::clone(&stdout);
+        readers.push(std::thread::spawn(move || {
+            crate::childio::for_each_line_lossy(stream, |line| {
+                if let Ok(mut b) = buf.lock() {
+                    b.push_str(&line);
+                    b.push('\n');
+                }
+            });
+        }));
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
+    if let Some(stream) = child.stderr.take() {
+        let buf = Arc::clone(&stderr);
+        readers.push(std::thread::spawn(move || {
+            crate::childio::for_each_line_lossy(stream, |line| {
+                if let Ok(mut b) = buf.lock() {
+                    b.push_str(&line);
+                    b.push('\n');
+                }
+            });
+        }));
+    }
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("timed out after {} s", timeout.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => return Err(format!("could not wait for {}: {e}", python.display())),
+        }
+    };
+    crate::childio::join_within(readers, crate::childio::DRAIN_GRACE);
+    if !status.success() {
+        let err = stderr
+            .lock()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        return Err(err);
+    }
+    Ok(stdout.lock().map(|s| s.clone()).unwrap_or_default())
+}
+
+fn needs_direct_urls(requirements: &str) -> bool {
+    requirements
         .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect())
+        .any(|line| line.split('#').next().unwrap_or("").trim().contains(" @ "))
+}
+
+fn build_status_probe_script(modules: &[&str], version_pkgs: &[&str], check_urls: bool) -> String {
+    let mods = serde_json::to_string(modules).unwrap_or_else(|_| "[]".into());
+    let pkgs = serde_json::to_string(version_pkgs).unwrap_or_else(|_| "[]".into());
+    let url_block = if check_urls {
+        "        try:\n\
+         \x20           d = m.distribution(name).read_text('direct_url.json')\n\
+         \x20           if d:\n\
+         \x20               v = json.loads(d).get('url')\n\
+         \x20               if isinstance(v, str) and v:\n\
+         \x20                   urls[name] = v\n\
+         \x20       except Exception:\n\
+         \x20           pass\n"
+    } else {
+        ""
+    };
+    format!(
+        "import importlib.util as u, json\n\
+         missing = [name for name in {mods} if u.find_spec(name) is None]\n\
+         versions = {{}}\n\
+         urls = {{}}\n\
+         if not missing:\n\
+         \x20   import importlib.metadata as m\n\
+         \x20   for name in {pkgs}:\n\
+         \x20       try:\n\
+         \x20           versions[name] = m.version(name)\n\
+         \x20       except Exception:\n\
+         \x20           pass\n\
+         {url_block}\
+         print(json.dumps({{\"missing\": missing, \"versions\": versions, \"urls\": urls}}, ensure_ascii=True))\n"
+    )
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct EnvProbe {
+    missing: Vec<String>,
+    versions: BTreeMap<String, String>,
+    urls: BTreeMap<String, String>,
+}
+
+fn parse_env_probe(stdout: &str) -> Result<EnvProbe, String> {
+    serde_json::from_str(stdout.trim())
+        .or_else(|_| {
+            let last = stdout
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("");
+            serde_json::from_str(last)
+        })
+        .map_err(|e| format!("could not parse environment probe output: {e}"))
+}
+
+fn probe_env(python: &Path, env: Env) -> Result<EnvProbe, String> {
+    let script = build_status_probe_script(
+        env.modules(),
+        REPORT_VERSIONS,
+        needs_direct_urls(requirements_text(env)),
+    );
+    let stdout = run_python_stdout(python, &script, STATUS_PROBE_TIMEOUT)?;
+    parse_env_probe(&stdout)
 }
 
 /// A source URL as the user can read it: the commit of a GitHub archive or `@`-pinned
@@ -807,76 +1072,24 @@ fn short_source(url: &str) -> String {
     }
 }
 
-/// The source URL each of `packages` was installed from, as its `direct_url.json` records
-/// it (a package installed from an index has none and is left out).
-fn direct_urls(python: &Path, packages: &[&str]) -> std::collections::BTreeMap<String, String> {
-    let script = format!(
-        "import importlib.metadata as m, json\n\
-         for name in {:?}:\n\
-         \x20   try:\n\
-         \x20       d = m.distribution(name).read_text('direct_url.json')\n\
-         \x20       if d: print(name, json.loads(d).get('url', ''))\n\
-         \x20   except Exception: pass",
-        packages
-    );
-    let mut out = std::collections::BTreeMap::new();
-    if let Ok(o) = python_command(python).args(["-c", &script]).output() {
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            if let Some((k, v)) = line.trim().split_once(' ') {
-                if !v.is_empty() {
-                    out.insert(k.to_string(), v.to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
-fn versions(python: &Path, modules: &[&str]) -> std::collections::BTreeMap<String, String> {
-    let script = format!(
-        "import importlib.metadata as m\n\
-         for name in {:?}:\n\
-         \x20   try: print(name, m.version(name))\n\
-         \x20   except Exception: pass",
-        modules
-    );
-    let mut out = std::collections::BTreeMap::new();
-    if let Ok(o) = python_command(python).args(["-c", &script]).output() {
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            if let Some((k, v)) = line.trim().split_once(' ') {
-                out.insert(k.to_string(), v.to_string());
-            }
-        }
-    }
-    out
-}
-
-/// Inspect a managed environment as it stands.
-pub fn status_of(env: Env) -> Status {
+fn status_of_at(env: Env, py: &Path) -> Status {
     let mut s = Status {
         install_status: "idle".into(),
         uv: find_uv().map(|p| p.display().to_string()),
+        python: Some(py.display().to_string()),
         ..Default::default()
     };
-    let py = managed_python(env);
-    let gone = base_interpreter_gone(&venv_dir(env));
-    if !py.is_file() || gone.is_some() {
-        s.missing = env.modules().iter().map(|m| m.to_string()).collect();
-        s.error = gone;
-        return s;
-    }
-    s.python = Some(py.display().to_string());
-    match missing_modules(&py, env.modules()) {
-        Ok(missing) => {
-            s.complete = missing.is_empty();
-            s.missing = missing;
-            if s.complete {
+    match probe_env(py, env) {
+        Ok(p) => {
+            s.missing = p.missing;
+            if s.missing.is_empty() {
                 // `sklearn` is imported as `sklearn` but distributed as
                 // `scikit-learn`, so ask metadata for the name pip knows.
-                s.versions = versions(&py, REPORT_VERSIONS);
-                let urls = direct_urls(&py, REPORT_VERSIONS);
-                s.outdated = outdated_pins(requirements_text(env), &s.versions, &urls);
+                s.versions = p.versions;
+                s.outdated = outdated_pins(requirements_text(env), &s.versions, &p.urls);
                 s.complete = s.outdated.is_empty();
+            } else {
+                s.complete = false;
             }
         }
         Err(e) => {
@@ -885,6 +1098,24 @@ pub fn status_of(env: Env) -> Status {
         }
     }
     s
+}
+
+/// Inspect a managed environment as it stands.
+pub fn status_of(env: Env) -> Status {
+    let tools = tools_dir();
+    let venv = venv_dir_in(&tools, env);
+    let py = managed_python_in(&tools, env);
+    let gone = base_interpreter_gone(&venv);
+    if !py.is_file() || gone.is_some() {
+        return Status {
+            install_status: "idle".into(),
+            uv: find_uv().map(|p| p.display().to_string()),
+            missing: env.modules().iter().map(|m| m.to_string()).collect(),
+            error: gone,
+            ..Default::default()
+        };
+    }
+    status_of_at(env, &py)
 }
 
 /// Why a search cannot start on `s`, an environment that is not `complete`: the sentence
@@ -987,7 +1218,155 @@ fn run_probe(env: Env, python: &Path) -> crate::loadcheck::Outcome {
     )
 }
 
+fn env_index(env: Env) -> usize {
+    match env {
+        Env::Primary => 0,
+        Env::Ms2pip => 1,
+        Env::Visdia => 2,
+    }
+}
+
+fn site_packages_dir(venv: &Path, env: Env) -> PathBuf {
+    if cfg!(windows) {
+        venv.join("Lib").join("site-packages")
+    } else {
+        venv.join("lib")
+            .join(format!("python{}", env.python_version()))
+            .join("site-packages")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StatusCacheKey {
+    python: PathBuf,
+    py_modified: Option<SystemTime>,
+    py_len: Option<u64>,
+    cfg_modified: Option<SystemTime>,
+    cfg_len: Option<u64>,
+    site_modified: Option<SystemTime>,
+    base_exists: bool,
+}
+
+impl StatusCacheKey {
+    fn of(venv: &Path, env: Env, python: &Path, base_exists: bool) -> Self {
+        let py_md = std::fs::metadata(python).ok();
+        let cfg_md = std::fs::metadata(venv.join("pyvenv.cfg")).ok();
+        let site_md = std::fs::metadata(site_packages_dir(venv, env)).ok();
+        Self {
+            python: python.to_path_buf(),
+            py_modified: py_md.as_ref().and_then(|m| m.modified().ok()),
+            py_len: py_md.as_ref().map(|m| m.len()),
+            cfg_modified: cfg_md.as_ref().and_then(|m| m.modified().ok()),
+            cfg_len: cfg_md.as_ref().map(|m| m.len()),
+            site_modified: site_md.as_ref().and_then(|m| m.modified().ok()),
+            base_exists,
+        }
+    }
+}
+
+const STATUS_ERROR_TTL: Duration = Duration::from_secs(30);
+
+struct CachedStatus {
+    key: StatusCacheKey,
+    /// Raw `status_of` output BEFORE `apply_probe` (so `complete` reflects find_spec + pins).
+    raw: Status,
+    checked_at: Instant,
+}
+
+impl CachedStatus {
+    fn fresh_for(&self, key: &StatusCacheKey, now: Instant) -> bool {
+        if self.key != *key {
+            return false;
+        }
+        self.raw.error.is_none()
+            || now.saturating_duration_since(self.checked_at) < STATUS_ERROR_TTL
+    }
+}
+
+#[derive(Default)]
+struct FlightState {
+    next_id: u64,
+    in_flight: Option<(u64, u64)>, // (flight_id, start_gen)
+    last: Option<(u64, Status)>,   // (flight_id, result)
+}
+
+#[derive(Default)]
+struct SingleFlight {
+    mu: Mutex<FlightState>,
+    cv: Condvar,
+}
+
+impl SingleFlight {
+    fn run(&self, current_gen: &AtomicU64, work: impl FnOnce(u64) -> Status) -> Status {
+        let (flight_id, start_gen) = loop {
+            let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut displaced_stale = false;
+            if let Some((fid, fg)) = st.in_flight {
+                if fg == current_gen.load(Ordering::Acquire) {
+                    let st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    if st.in_flight != Some((fid, fg)) {
+                        if let Some((last_id, ref res)) = st.last {
+                            if last_id == fid && fg == current_gen.load(Ordering::Acquire) {
+                                return res.clone();
+                            }
+                        }
+                    }
+                    continue;
+                }
+                displaced_stale = true;
+            }
+            let g = current_gen.load(Ordering::Acquire);
+            st.next_id = st.next_id.wrapping_add(1);
+            let fid = st.next_id;
+            st.in_flight = Some((fid, g));
+            if displaced_stale {
+                self.cv.notify_all();
+            }
+            break (fid, g);
+        };
+
+        struct FlightGuard<'a> {
+            sf: &'a SingleFlight,
+            fid: u64,
+            done: bool,
+        }
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    let mut st = self.sf.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.in_flight.map(|(id, _)| id) == Some(self.fid) {
+                        st.in_flight = None;
+                        self.sf.cv.notify_all();
+                    }
+                }
+            }
+        }
+        let mut guard = FlightGuard {
+            sf: self,
+            fid: flight_id,
+            done: false,
+        };
+        let res = work(start_gen);
+        {
+            let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if st.in_flight.map(|(id, _)| id) == Some(flight_id) {
+                st.in_flight = None;
+                if current_gen.load(Ordering::Acquire) == start_gen {
+                    st.last = Some((flight_id, res.clone()));
+                }
+                guard.done = true;
+                self.cv.notify_all();
+            }
+        }
+        res
+    }
+}
+
 /// Shared, mutable install state so the interface can poll while it runs.
+///
+/// Strict lock hierarchy (never violate):
+/// `flights[idx]` (dropped before any I/O or other lock) -> `slot(env)` -> `probes` ->
+/// `probe_tokens`; `status_cache[idx]` is a leaf lock.
 #[derive(Default)]
 pub struct Installer {
     primary: Mutex<Status>,
@@ -996,7 +1375,13 @@ pub struct Installer {
     /// The real-import results, by environment directory name. Shared with the threads
     /// that compute them, and kept for the session: the import costs seconds, so it runs
     /// once per environment and version set rather than on every refresh.
-    probes: Arc<Mutex<std::collections::BTreeMap<&'static str, Probe>>>,
+    probes: Arc<Mutex<BTreeMap<&'static str, Probe>>>,
+    /// Monotonic token per spawned probe thread, so a stale thread never overwrites a newer one.
+    probe_tokens: Arc<Mutex<BTreeMap<&'static str, u64>>>,
+    gens: [Arc<AtomicU64>; 3],
+    status_cache: [Mutex<Option<CachedStatus>>; 3],
+    flights: [SingleFlight; 3],
+    probe_seq: AtomicU64,
 }
 
 impl Installer {
@@ -1006,6 +1391,14 @@ impl Installer {
             Env::Ms2pip => &self.ms2pip,
             Env::Visdia => &self.visdia,
         }
+    }
+
+    /// Current `load_check` state for `env` without probing the disk or cloning the slot.
+    pub fn load_check(&self, env: Env) -> String {
+        self.slot(env)
+            .lock()
+            .map(|s| s.load_check.clone())
+            .unwrap_or_default()
     }
 
     /// Add one line to `env`'s installation log, dropping the oldest beyond 2000.
@@ -1034,14 +1427,25 @@ impl Installer {
     ///
     /// `refresh` preserves a terminal `done` or `failed` on purpose (see below), so
     /// without this a removed environment would keep reporting itself installed until
-    /// the application restarted.
+    /// the application restarted. Non-blocking: resets in-memory state and caches without
+    /// spawning Python.
     pub fn forget(&self, env: Env) {
-        if let Ok(mut p) = self.probes.lock() {
-            p.remove(env.dir_name());
-        }
+        let idx = env_index(env);
         if let Ok(mut s) = self.slot(env).lock() {
-            *s = status_of(env);
+            self.gens[idx].fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut p) = self.probes.lock() {
+                p.remove(env.dir_name());
+                if let Ok(mut t) = self.probe_tokens.lock() {
+                    t.remove(env.dir_name());
+                }
+            }
+            *s = Status::default();
+            s.install_status = "idle".into();
         }
+        if let Ok(mut c) = self.status_cache[idx].lock() {
+            *c = None;
+        }
+        invalidate_admin_cache();
     }
 
     /// Test again whether an environment's packages load, after the user changed
@@ -1050,54 +1454,103 @@ impl Installer {
     /// Forgets the last result and the failure it caused; the next `refresh` starts a new
     /// import in the background.
     pub fn recheck(&self, env: Env) -> Result<(), String> {
-        if self.busy(env) {
-            return Err("an installation is running; it tests the packages when it ends".into());
-        }
-        if let Ok(mut p) = self.probes.lock() {
-            p.remove(env.dir_name());
-        }
-        if let Ok(mut s) = self.slot(env).lock() {
+        let idx = env_index(env);
+        {
+            let mut s = self
+                .slot(env)
+                .lock()
+                .map_err(|_| "internal state is poisoned".to_string())?;
+            if s.install_status == "installing" {
+                return Err(
+                    "an installation is running; it tests the packages when it ends".into(),
+                );
+            }
+            self.gens[idx].fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut p) = self.probes.lock() {
+                p.remove(env.dir_name());
+                if let Ok(mut t) = self.probe_tokens.lock() {
+                    t.remove(env.dir_name());
+                }
+            }
             *s = Status::default();
             s.install_status = "idle".into();
+        }
+        if let Ok(mut c) = self.status_cache[idx].lock() {
+            *c = None;
         }
         Ok(())
     }
 
-    /// Fold the real-import result into `fresh`, starting the import on a thread of its
-    /// own when this interpreter has none yet. Never blocks on Python.
-    fn with_probe(&self, env: Env, fresh: &mut Status) {
-        let Ok(mut probes) = self.probes.lock() else {
-            return;
-        };
-        if !apply_probe(fresh, probes.get(env.dir_name())) {
-            return;
-        }
-        let key = probe_key(fresh);
-        let python = PathBuf::from(fresh.python.clone().unwrap_or_default());
-        probes.insert(
-            env.dir_name(),
-            Probe {
-                key: key.clone(),
-                outcome: None,
-            },
-        );
-        drop(probes);
-        let shared = Arc::clone(&self.probes);
-        std::thread::spawn(move || {
-            let outcome = run_probe(env, &python);
-            if let Ok(mut p) = shared.lock() {
-                // Recorded only if nothing newer replaced the entry meanwhile.
-                if p.get(env.dir_name()).is_some_and(|e| e.key == key) {
-                    p.insert(
+    /// Commit `fresh` and fold the real-import result atomically under `slot(env) -> probes`,
+    /// aborting without spawning or overwriting if `gen` changed or an install began.
+    fn with_probe_locked(&self, env: Env, expected_gen: u64, mut fresh: Status) -> Status {
+        let idx = env_index(env);
+        let (out, spawn_info) = {
+            let Ok(mut s) = self.slot(env).lock() else {
+                return fresh;
+            };
+            if self.gens[idx].load(Ordering::Acquire) != expected_gen
+                || s.install_status == "installing"
+            {
+                return s.clone();
+            }
+            let spawn_info = if let Ok(mut probes) = self.probes.lock() {
+                if apply_probe(&mut fresh, probes.get(env.dir_name())) {
+                    let key = probe_key(&fresh);
+                    let python = PathBuf::from(fresh.python.clone().unwrap_or_default());
+                    let token = self.probe_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    probes.insert(
                         env.dir_name(),
                         Probe {
-                            key,
-                            outcome: Some(outcome),
+                            key: key.clone(),
+                            outcome: None,
                         },
                     );
+                    if let Ok(mut tokens) = self.probe_tokens.lock() {
+                        tokens.insert(env.dir_name(), token);
+                    }
+                    Some((key, python, token))
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            *s = carry_outcome(&s, fresh);
+            (s.clone(), spawn_info)
+        };
+        if let Some((key, python, token)) = spawn_info {
+            if self.gens[idx].load(Ordering::Acquire) == expected_gen {
+                let gen = Arc::clone(&self.gens[idx]);
+                let shared_probes = Arc::clone(&self.probes);
+                let shared_tokens = Arc::clone(&self.probe_tokens);
+                std::thread::spawn(move || {
+                    if gen.load(Ordering::Acquire) != expected_gen {
+                        return;
+                    }
+                    let outcome = run_probe(env, &python);
+                    if let Ok(mut p) = shared_probes.lock() {
+                        // Recorded only if nothing newer replaced the entry meanwhile.
+                        let matches_key = p.get(env.dir_name()).is_some_and(|e| e.key == key);
+                        let matches_token = shared_tokens
+                            .lock()
+                            .ok()
+                            .and_then(|t| t.get(env.dir_name()).copied())
+                            == Some(token);
+                        if matches_key && matches_token {
+                            p.insert(
+                                env.dir_name(),
+                                Probe {
+                                    key,
+                                    outcome: Some(outcome),
+                                },
+                            );
+                        }
+                    }
+                });
             }
-        });
+        }
+        out
     }
 
     /// Whether an installation is running, without probing the interpreter.
@@ -1114,26 +1567,77 @@ impl Installer {
     /// Refresh one environment from disk. Cheap enough to call whenever the screen
     /// is shown.
     pub fn refresh(&self, env: Env) -> Status {
+        let idx = env_index(env);
         // An installation tests the packages itself when it ends (`record_outcome`);
         // starting the environment's Python underneath it would test a half-written one.
-        if self.busy(env) {
-            if let Ok(s) = self.slot(env).lock() {
+        // Skip re-probing while a background load check is still running.
+        {
+            let Ok(s) = self.slot(env).lock() else {
+                return status_of(env);
+            };
+            if s.install_status == "installing" {
                 return s.clone();
             }
+            if s.load_check == "running" {
+                if let Ok(probes) = self.probes.lock() {
+                    if probes
+                        .get(env.dir_name())
+                        .is_some_and(|p| p.outcome.is_none())
+                    {
+                        return s.clone();
+                    }
+                }
+            }
         }
-        let mut fresh = status_of(env);
-        self.with_probe(env, &mut fresh);
-        if let Ok(mut s) = self.slot(env).lock() {
-            *s = carry_outcome(&s, fresh);
-            return s.clone();
-        }
-        fresh
+        self.flights[idx].run(&self.gens[idx], |expected_gen| {
+            let tools = tools_dir();
+            let venv = venv_dir_in(&tools, env);
+            let py = managed_python_in(&tools, env);
+            let gone = base_interpreter_gone(&venv);
+            let fresh = if !py.is_file() || gone.is_some() {
+                Status {
+                    install_status: "idle".into(),
+                    uv: find_uv().map(|p| p.display().to_string()),
+                    missing: env.modules().iter().map(|m| m.to_string()).collect(),
+                    error: gone,
+                    ..Default::default()
+                }
+            } else {
+                let key = StatusCacheKey::of(&venv, env, &py, true);
+                let cached = self.status_cache[idx].lock().ok().and_then(|c| {
+                    c.as_ref()
+                        .filter(|entry| entry.fresh_for(&key, Instant::now()))
+                        .map(|entry| entry.raw.clone())
+                });
+                match cached {
+                    Some(mut raw) => {
+                        raw.uv = find_uv().map(|p| p.display().to_string());
+                        raw
+                    }
+                    None => {
+                        let raw = status_of_at(env, &py);
+                        if self.gens[idx].load(Ordering::Acquire) == expected_gen {
+                            if let Ok(mut c) = self.status_cache[idx].lock() {
+                                *c = Some(CachedStatus {
+                                    key,
+                                    raw: raw.clone(),
+                                    checked_at: Instant::now(),
+                                });
+                            }
+                        }
+                        raw
+                    }
+                }
+            };
+            self.with_probe_locked(env, expected_gen, fresh)
+        })
     }
 
     /// Mark `env` as installing before `install` returns to the interface, so the first
     /// status poll after the click already says "installing", for every environment
     /// alike. Refuses a second installation of the same environment.
     fn begin(&self, env: Env) -> Result<(), String> {
+        let idx = env_index(env);
         {
             let mut s = self
                 .slot(env)
@@ -1145,11 +1649,18 @@ impl Installer {
             s.install_status = "installing".into();
             s.install_log.clear();
             s.error = None;
+            self.gens[idx].fetch_add(1, Ordering::AcqRel);
+            // The environment is about to change, so the last real-import result no longer
+            // describes it.
+            if let Ok(mut p) = self.probes.lock() {
+                p.remove(env.dir_name());
+                if let Ok(mut t) = self.probe_tokens.lock() {
+                    t.remove(env.dir_name());
+                }
+            }
         }
-        // The environment is about to change, so the last real-import result no longer
-        // describes it.
-        if let Ok(mut p) = self.probes.lock() {
-            p.remove(env.dir_name());
+        if let Ok(mut c) = self.status_cache[idx].lock() {
+            *c = None;
         }
         Ok(())
     }
@@ -1412,6 +1923,7 @@ fn install_as_administrator(installer: Arc<Installer>, env: Env) -> Result<(), S
 /// After the packages were installed: check that they are all there and that they load,
 /// and publish the outcome.
 fn record_outcome(installer: &Installer, env: Env) {
+    let idx = env_index(env);
     let log = |installer: &Installer, line: String| installer.push_log(env, line);
     // Verify rather than assume: uv exiting zero says the packages resolved, not
     // that the interpreter can load them. That takes two checks. `status_of` asks
@@ -1421,7 +1933,30 @@ fn record_outcome(installer: &Installer, env: Env) {
     // of the Visual C++ runtime) passes it, and the first search then stops minutes
     // in. The real import (`loadcheck`) is the second check, and it is the one that
     // catches that.
-    let mut fresh = status_of(env);
+    let tools = tools_dir();
+    let venv = venv_dir_in(&tools, env);
+    let py = managed_python_in(&tools, env);
+    let gone = base_interpreter_gone(&venv);
+    let mut fresh = if !py.is_file() || gone.is_some() {
+        Status {
+            install_status: "idle".into(),
+            uv: find_uv().map(|p| p.display().to_string()),
+            missing: env.modules().iter().map(|m| m.to_string()).collect(),
+            error: gone,
+            ..Default::default()
+        }
+    } else {
+        let raw = status_of_at(env, &py);
+        let key = StatusCacheKey::of(&venv, env, &py, true);
+        if let Ok(mut c) = installer.status_cache[idx].lock() {
+            *c = Some(CachedStatus {
+                key,
+                raw: raw.clone(),
+                checked_at: Instant::now(),
+            });
+        }
+        raw
+    };
     if fresh.complete {
         log(
             installer,
@@ -1430,6 +1965,7 @@ fn record_outcome(installer: &Installer, env: Env) {
         let python = PathBuf::from(fresh.python.clone().unwrap_or_default());
         let outcome = run_probe(env, &python);
         if let Ok(mut p) = installer.probes.lock() {
+            let token = installer.probe_seq.fetch_add(1, Ordering::AcqRel) + 1;
             p.insert(
                 env.dir_name(),
                 Probe {
@@ -1437,6 +1973,9 @@ fn record_outcome(installer: &Installer, env: Env) {
                     outcome: Some(outcome.clone()),
                 },
             );
+            if let Ok(mut t) = installer.probe_tokens.lock() {
+                t.insert(env.dir_name(), token);
+            }
         }
         match crate::loadcheck::report(&outcome) {
             None => {
@@ -1455,6 +1994,7 @@ fn record_outcome(installer: &Installer, env: Env) {
         }
     }
     if let Ok(mut s) = installer.slot(env).lock() {
+        installer.gens[idx].fetch_add(1, Ordering::AcqRel);
         let log_so_far = s.install_log.clone();
         let seq = s.log_seq;
         *s = fresh;
@@ -1536,28 +2076,49 @@ fn size_on_disk(p: &Path) -> u64 {
         return 0;
     };
     if md.file_type().is_symlink() {
-        0
-    } else if md.is_dir() {
-        std::fs::read_dir(p)
-            .map(|rd| rd.flatten().map(|e| size_on_disk(&e.path())).sum())
-            .unwrap_or(0)
-    } else {
-        md.len()
+        return 0;
     }
+    if !md.is_dir() {
+        return md.len();
+    }
+    let mut total = 0u64;
+    let mut stack = vec![p.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if let Ok(md) = entry.metadata() {
+                total = total.saturating_add(md.len());
+            }
+        }
+    }
+    total
 }
 
-/// What this application has created under `root`, as removable items.
-///
-/// Only paths it writes itself are listed, each through the constant the module that
-/// owns it exports, so a renamed directory cannot quietly become unremovable. An item
-/// with nothing on disk is omitted: the interface shows what exists rather than a
-/// catalogue of what could.
-///
-/// The environments and the downloaded tools are under `tools`, what the application
-/// builds and saves under `data` (the storage folder), and the DIA-NN state under
-/// `user_tools` (`crate::storage::Layout::user_tools`); without a storage folder and in the
-/// user scope the three are the same directory.
-fn inventory(tools: &Path, data: &Path, user_tools: &Path) -> Vec<Removable> {
+struct ItemSpec {
+    id: &'static str,
+    label: &'static str,
+    detail: &'static str,
+    costly: bool,
+    paths: Vec<PathBuf>,
+}
+
+/// Build the removable-item definitions without walking or sizing any directory.
+fn item_specs(
+    tools: &Path,
+    data: &Path,
+    user_tools: &Path,
+    components_only: bool,
+) -> Vec<ItemSpec> {
     let root = tools;
     // The interpreter the environments were created from, where uv put it beside them
     // (always in the machine scope; in the user scope when they moved with the storage
@@ -1577,110 +2138,153 @@ fn inventory(tools: &Path, data: &Path, user_tools: &Path) -> Vec<Removable> {
             root.join(LOGS_DIR_NAME),
         ]
     };
-    let items: Vec<(&str, &str, &str, bool, Vec<PathBuf>)> = vec![
-        (
-            "primary",
-            "Required components",
-            "The managed Python environment for retention-time modelling and rescoring. \
-             Reinstalling it downloads a few hundred megabytes again.",
-            false,
-            vec![
+    let mut specs = vec![
+        ItemSpec {
+            id: "primary",
+            label: "Required components",
+            detail: "The managed Python environment for retention-time modelling and rescoring. \
+                     Reinstalling it downloads a few hundred megabytes again.",
+            costly: false,
+            paths: vec![
                 root.join(Env::Primary.dir_name()),
                 root.join(Env::Primary.requirements_name()),
             ],
-        ),
-        (
-            "ms2pip",
-            "MS2PIP environment",
-            "The optional second Python environment, needed only to build a library from \
-             a FASTA with predicted fragment intensities.",
-            false,
-            vec![
+        },
+        ItemSpec {
+            id: "ms2pip",
+            label: "MS2PIP environment",
+            detail: "The optional second Python environment, needed only to build a library from \
+                     a FASTA with predicted fragment intensities.",
+            costly: false,
+            paths: vec![
                 root.join(Env::Ms2pip.dir_name()),
                 root.join(Env::Ms2pip.requirements_name()),
             ],
-        ),
-        (
-            "visdia",
-            "visDIA results viewer",
-            "The optional Python environment behind \"Open in visDIA\". Your results are \
-             not affected; the viewer only reads them.",
-            false,
-            vec![
+        },
+        ItemSpec {
+            id: "visdia",
+            label: "visDIA results viewer",
+            detail: "The optional Python environment behind \"Open in visDIA\". Your results are \
+                     not affected; the viewer only reads them.",
+            costly: false,
+            paths: vec![
                 root.join(Env::Visdia.dir_name()),
                 root.join(Env::Visdia.requirements_name()),
             ],
-        ),
-        (
-            "thermo",
-            "Thermo .raw converter",
-            "ThermoRawFileParser, downloaded to convert Thermo .raw files to mzML. mzML \
-             files it already produced are not affected.",
-            false,
-            vec![root.join(THERMO_DIR_NAME)],
-        ),
-        (
-            "diann",
-            "DIA-NN 1.8.1",
-            "The copy of DIA-NN 1.8.1 that earlier versions of this application \
-             downloaded. No feature uses it. A DIA-NN you installed yourself lives \
-             elsewhere and is not touched.",
-            false,
-            vec![root.join(crate::diann::MANAGED_DIR_NAME)],
-        ),
-        (
-            "runtime",
-            "Python interpreter",
-            "The Python the environments were created from, the downloaded packages kept \
-             for the next installation, and the installation logs. Offered once no \
-             environment uses it; installing an environment downloads it again.",
-            false,
-            runtime,
-        ),
-        (
-            "libraries",
-            "Predicted spectral libraries",
-            "Libraries DIA-NN predicted from your FASTA files, kept so that the same \
-             library is not predicted twice. Rebuilding one means running the prediction \
-             again, which takes hours on a whole proteome.",
-            true,
-            vec![data.join(crate::diann::LIBRARY_CACHE_NAME)],
-        ),
-        (
-            "settings",
-            "Saved settings",
-            "Configurations saved from the Settings screen, and the path of the DIA-NN you \
-             located. A few kilobytes; searches and their results are untouched.",
-            false,
-            vec![
+        },
+        ItemSpec {
+            id: "thermo",
+            label: "Thermo .raw converter",
+            detail: "ThermoRawFileParser, downloaded to convert Thermo .raw files to mzML. mzML \
+                     files it already produced are not affected.",
+            costly: false,
+            paths: vec![root.join(THERMO_DIR_NAME)],
+        },
+        ItemSpec {
+            id: "diann",
+            label: "DIA-NN 1.8.1",
+            detail: "The copy of DIA-NN 1.8.1 that earlier versions of this application \
+                     downloaded. No feature uses it. A DIA-NN you installed yourself lives \
+                     elsewhere and is not touched.",
+            costly: false,
+            paths: vec![root.join(crate::diann::MANAGED_DIR_NAME)],
+        },
+        ItemSpec {
+            id: "runtime",
+            label: "Python interpreter",
+            detail: "The Python the environments were created from, the downloaded packages kept \
+                     for the next installation, and the installation logs. Offered once no \
+                     environment uses it; installing an environment downloads it again.",
+            costly: false,
+            paths: runtime,
+        },
+    ];
+    if !components_only {
+        specs.push(ItemSpec {
+            id: "libraries",
+            label: "Predicted spectral libraries",
+            detail: "Libraries DIA-NN predicted from your FASTA files, kept so that the same \
+                     library is not predicted twice. Rebuilding one means running the prediction \
+                     again, which takes hours on a whole proteome.",
+            costly: true,
+            paths: vec![data.join(crate::diann::LIBRARY_CACHE_NAME)],
+        });
+        specs.push(ItemSpec {
+            id: "settings",
+            label: "Saved settings",
+            detail:
+                "Configurations saved from the Settings screen, and the path of the DIA-NN you \
+                     located. A few kilobytes; searches and their results are untouched.",
+            costly: false,
+            paths: vec![
                 data.join(crate::settings::CONFIG_DIR_NAME),
                 user_tools.join(crate::diann::STATE_FILE_NAME),
             ],
-        ),
-    ];
+        });
+    }
+    specs
+}
 
-    items
+fn build_removable(spec: ItemSpec) -> Option<Removable> {
+    // `symlink_metadata` rather than `exists`, so a broken link is still
+    // reported and can still be removed.
+    let paths: Vec<PathBuf> = spec
+        .paths
         .into_iter()
-        .filter_map(|(id, label, detail, costly, paths)| {
-            // `symlink_metadata` rather than `exists`, so a broken link is still
-            // reported and can still be removed.
-            let paths: Vec<PathBuf> = paths
-                .into_iter()
-                .filter(|p| std::fs::symlink_metadata(p).is_ok())
-                .collect();
-            if paths.is_empty() {
-                return None;
-            }
-            Some(Removable {
-                id: id.into(),
-                label: label.into(),
-                detail: detail.into(),
-                bytes: paths.iter().map(|p| size_on_disk(p)).sum(),
-                paths: paths.iter().map(|p| p.display().to_string()).collect(),
-                costly,
-                shared: false,
-            })
-        })
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    Some(Removable {
+        id: spec.id.into(),
+        label: spec.label.into(),
+        detail: spec.detail.into(),
+        bytes: paths
+            .iter()
+            .map(|p| size_on_disk(p))
+            .fold(0u64, u64::saturating_add),
+        paths: paths.iter().map(|p| p.display().to_string()).collect(),
+        costly: spec.costly,
+        shared: false,
+    })
+}
+
+fn size_of_item_in(tools: &Path, data: &Path, user_tools: &Path, id: &str) -> Option<u64> {
+    let spec = item_specs(tools, data, user_tools, false)
+        .into_iter()
+        .find(|s| s.id == id)?;
+    let paths: Vec<PathBuf> = spec
+        .paths
+        .into_iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    Some(
+        paths
+            .iter()
+            .map(|p| size_on_disk(p))
+            .fold(0u64, u64::saturating_add),
+    )
+}
+
+/// What this application has created under `root`, as removable items.
+///
+/// Only paths it writes itself are listed, each through the constant the module that
+/// owns it exports, so a renamed directory cannot quietly become unremovable. An item
+/// with nothing on disk is omitted: the interface shows what exists rather than a
+/// catalogue of what could.
+///
+/// The environments and the downloaded tools are under `tools`, what the application
+/// builds and saves under `data` (the storage folder), and the DIA-NN state under
+/// `user_tools` (`crate::storage::Layout::user_tools`); without a storage folder and in the
+/// user scope the three are the same directory.
+fn inventory(tools: &Path, data: &Path, user_tools: &Path) -> Vec<Removable> {
+    item_specs(tools, data, user_tools, false)
+        .into_iter()
+        .filter_map(build_removable)
         .collect()
 }
 
@@ -1695,9 +2299,10 @@ fn inventory_of(l: &crate::storage::Layout) -> Vec<Removable> {
     for it in items.iter_mut() {
         it.shared = COMPONENT_IDS.contains(&it.id.as_str());
     }
-    let leftovers = inventory(&l.default_root, &l.storage, &l.default_root)
+    let leftovers = item_specs(&l.default_root, &l.storage, &l.default_root, true)
         .into_iter()
-        .filter(|r| COMPONENT_IDS.contains(&r.id.as_str()))
+        .filter(|s| COMPONENT_IDS.contains(&s.id))
+        .filter_map(build_removable)
         .map(|mut r| {
             r.id = format!("{USER_COPY_PREFIX}{}", r.id);
             r.label = format!("{} (your own copy, no longer used)", r.label);
@@ -1721,10 +2326,20 @@ pub(crate) fn remove_in(
     user_tools: &Path,
     id: &str,
 ) -> Result<u64, String> {
-    let item = inventory(tools, data, user_tools)
+    let spec = item_specs(tools, data, user_tools, false)
         .into_iter()
-        .find(|r| r.id == id)
+        .find(|s| s.id == id)
         .ok_or_else(|| format!("`{id}` is not a removable component, or is not installed"))?;
+    let paths: Vec<PathBuf> = spec
+        .paths
+        .into_iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .collect();
+    if paths.is_empty() {
+        return Err(format!(
+            "`{id}` is not a removable component, or is not installed"
+        ));
+    }
 
     // A recursive delete driven by a string from the interface, so containment is
     // checked before anything is touched -- and checked on the real PARENT directory,
@@ -1736,8 +2351,8 @@ pub(crate) fn remove_in(
         .filter_map(|r| r.canonicalize().ok())
         .collect();
     let mut freed = 0u64;
-    for path in &item.paths {
-        let p = PathBuf::from(path);
+    for p in &paths {
+        let path = p.display().to_string();
         let parent = p
             .parent()
             .ok_or_else(|| format!("{path} has no parent directory"))?
@@ -1750,19 +2365,18 @@ pub(crate) fn remove_in(
                 data.display()
             ));
         }
-        let md =
-            std::fs::symlink_metadata(&p).map_err(|e| format!("cannot inspect {path}: {e}"))?;
+        let md = std::fs::symlink_metadata(p).map_err(|e| format!("cannot inspect {path}: {e}"))?;
         if md.file_type().is_symlink() {
             return Err(format!(
                 "refusing to remove {path}: it is a link, and this application creates none \
                  here, so what it points at is not this application's to delete"
             ));
         }
-        freed += size_on_disk(&p);
+        freed = freed.saturating_add(size_on_disk(p));
         let done = if md.is_dir() {
-            std::fs::remove_dir_all(&p)
+            std::fs::remove_dir_all(p)
         } else {
-            std::fs::remove_file(&p)
+            std::fs::remove_file(p)
         };
         done.map_err(|e| {
             format!(
@@ -1822,13 +2436,14 @@ pub fn removal_needs_administrator(id: &str) -> bool {
 /// [`remove`], through the elevated helper when the item is in the program folder and
 /// this process cannot write there (`crate::elevate`). Returns the bytes freed.
 pub fn remove_as_needed(id: &str) -> Result<u64, String> {
-    if !removal_needs_administrator(id) {
-        return remove(id);
+    if id == ENGINE_CACHES_ID {
+        return clear_engine_caches();
     }
-    let before = removable()
-        .into_iter()
-        .find(|r| r.id == id)
-        .map(|r| r.bytes)
+    let l = crate::storage::layout();
+    if !(COMPONENT_IDS.contains(&id) && needs_administrator(&l)) {
+        return remove_with(&l, id);
+    }
+    let before = size_of_item_in(&l.tools, &l.storage, &l.user_tools, id)
         .ok_or_else(|| format!("`{id}` is not a removable component, or is not installed"))?;
     crate::elevate::run_helper(&[crate::elevate::REMOVE_FLAG, id], &mut |_| {})?;
     Ok(before)
@@ -1848,7 +2463,7 @@ pub const ENGINE_CACHES_ID: &str = "engine_caches";
 fn engine_cache_json(args: &[&str]) -> Result<serde_json::Value, String> {
     let (exe, _) = crate::engine::resolve()?;
     let mut cmd = crate::engine::command(&exe);
-    stamp_env(&mut cmd);
+    crate::storage::apply(&mut cmd);
     let out = cmd
         .args(args)
         .output()
@@ -3028,5 +3643,409 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn status_probe_script_skips_direct_urls_unless_requested_and_parses_json() {
+        assert!(!needs_direct_urls(REQUIREMENTS_PRIMARY));
+        assert!(!needs_direct_urls(REQUIREMENTS_MS2PIP));
+        assert!(needs_direct_urls(REQUIREMENTS_VISDIA));
+        assert!(!needs_direct_urls(
+            "# comment pkg @ https://example.com/a.zip\npkg==1.0\n"
+        ));
+
+        let no_urls = build_status_probe_script(&["numpy"], &["numpy"], false);
+        assert!(!no_urls.contains("direct_url.json"), "{no_urls}");
+        assert!(no_urls.contains("ensure_ascii=True"), "{no_urls}");
+
+        let with_urls = build_status_probe_script(&["mumdia_viewer"], &["mumdia-viewer"], true);
+        assert!(with_urls.contains("direct_url.json"), "{with_urls}");
+        assert!(with_urls.contains("ensure_ascii=True"), "{with_urls}");
+
+        let parsed = parse_env_probe(
+            "sitecustomize noise\n\
+             {\"missing\":[],\"versions\":{\"numpy\":\"2.0.0\"},\"urls\":{}}\n",
+        )
+        .unwrap();
+        assert!(parsed.missing.is_empty());
+        assert_eq!(
+            parsed.versions.get("numpy").map(String::as_str),
+            Some("2.0.0")
+        );
+        assert!(parsed.urls.is_empty());
+    }
+
+    #[test]
+    fn status_cache_key_detects_mtime_size_and_base_interpreter_changes() {
+        let base = StatusCacheKey {
+            python: PathBuf::from("/env/bin/python"),
+            py_modified: Some(SystemTime::UNIX_EPOCH),
+            py_len: Some(10),
+            cfg_modified: Some(SystemTime::UNIX_EPOCH),
+            cfg_len: Some(20),
+            site_modified: Some(SystemTime::UNIX_EPOCH),
+            base_exists: true,
+        };
+        let later = SystemTime::UNIX_EPOCH + Duration::from_secs(5);
+        assert_eq!(base, base.clone());
+        let mut k = base.clone();
+        k.py_modified = Some(later);
+        assert_ne!(base, k);
+        let mut k = base.clone();
+        k.py_len = Some(11);
+        assert_ne!(base, k);
+        let mut k = base.clone();
+        k.cfg_modified = Some(later);
+        assert_ne!(base, k);
+        let mut k = base.clone();
+        k.cfg_len = Some(21);
+        assert_ne!(base, k);
+        let mut k = base.clone();
+        k.site_modified = Some(later);
+        assert_ne!(base, k);
+        let mut k = base.clone();
+        k.base_exists = false;
+        assert_ne!(base, k);
+
+        let t0 = Instant::now();
+        let ok_entry = CachedStatus {
+            key: base.clone(),
+            raw: complete_status(),
+            checked_at: t0,
+        };
+        assert!(ok_entry.fresh_for(&base, t0 + STATUS_ERROR_TTL + Duration::from_secs(60)));
+        assert!(!ok_entry.fresh_for(&k, t0));
+
+        let err_raw = Status {
+            error: Some("boom".into()),
+            ..Status::default()
+        };
+        let err_entry = CachedStatus {
+            key: base.clone(),
+            raw: err_raw,
+            checked_at: t0,
+        };
+        assert!(err_entry.fresh_for(&base, t0 + Duration::from_secs(10)));
+        assert!(!err_entry.fresh_for(&base, t0 + STATUS_ERROR_TTL));
+    }
+
+    #[test]
+    fn refresh_aborts_and_spawns_no_probe_when_begin_races_mid_refresh() {
+        let installer = Installer::default();
+        let env = Env::Primary;
+        let idx = env_index(env);
+        let expected_gen = installer.gens[idx].load(Ordering::Acquire);
+        installer.begin(env).unwrap();
+
+        let out = installer.with_probe_locked(env, expected_gen, complete_status());
+        assert_eq!(out.install_status, "installing");
+        assert_eq!(
+            installer.slot(env).lock().unwrap().install_status,
+            "installing"
+        );
+        assert!(installer.probes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn forget_and_recheck_reset_state_without_blocking_and_clear_caches() {
+        let installer = Installer::default();
+        let env = Env::Primary;
+        let idx = env_index(env);
+        let seed = |inst: &Installer| {
+            {
+                let mut s = inst.slot(env).lock().unwrap();
+                s.install_status = "done".into();
+                s.complete = true;
+            }
+            inst.probes.lock().unwrap().insert(
+                env.dir_name(),
+                Probe {
+                    key: "k".into(),
+                    outcome: Some(crate::loadcheck::Outcome::Loaded),
+                },
+            );
+            inst.probe_tokens.lock().unwrap().insert(env.dir_name(), 7);
+            *inst.status_cache[idx].lock().unwrap() = Some(CachedStatus {
+                key: StatusCacheKey {
+                    python: PathBuf::from("py"),
+                    py_modified: None,
+                    py_len: None,
+                    cfg_modified: None,
+                    cfg_len: None,
+                    site_modified: None,
+                    base_exists: true,
+                },
+                raw: complete_status(),
+                checked_at: Instant::now(),
+            });
+        };
+
+        seed(&installer);
+        let g0 = installer.gens[idx].load(Ordering::Acquire);
+        installer.forget(env);
+        let g1 = installer.gens[idx].load(Ordering::Acquire);
+        assert!(g1 > g0);
+        assert_eq!(installer.slot(env).lock().unwrap().install_status, "idle");
+        assert!(installer.probes.lock().unwrap().is_empty());
+        assert!(installer.probe_tokens.lock().unwrap().is_empty());
+        assert!(installer.status_cache[idx].lock().unwrap().is_none());
+
+        seed(&installer);
+        installer.recheck(env).unwrap();
+        let g2 = installer.gens[idx].load(Ordering::Acquire);
+        assert!(g2 > g1);
+        assert_eq!(installer.slot(env).lock().unwrap().install_status, "idle");
+        assert!(installer.probes.lock().unwrap().is_empty());
+        assert!(installer.probe_tokens.lock().unwrap().is_empty());
+        assert!(installer.status_cache[idx].lock().unwrap().is_none());
+
+        installer.begin(env).unwrap();
+        let g_inst = installer.gens[idx].load(Ordering::Acquire);
+        assert!(installer.recheck(env).is_err());
+        assert_eq!(installer.gens[idx].load(Ordering::Acquire), g_inst);
+    }
+
+    #[test]
+    fn load_check_accessor_reads_slot_without_cloning_or_probing() {
+        let installer = Installer::default();
+        installer.slot(Env::Primary).lock().unwrap().load_check = "failed".into();
+        assert_eq!(installer.load_check(Env::Primary), "failed");
+        assert_eq!(installer.load_check(Env::Ms2pip), "");
+    }
+
+    #[test]
+    fn single_flight_coalesces_concurrent_calls_and_releases_on_panic() {
+        use std::sync::atomic::AtomicBool;
+
+        let sf = Arc::new(SingleFlight::default());
+        let gen = Arc::new(AtomicU64::new(0));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let sf = Arc::clone(&sf);
+            let gen = Arc::clone(&gen);
+            let calls = Arc::clone(&calls);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            handles.push(std::thread::spawn(move || {
+                sf.run(&gen, |_| {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    {
+                        let mut g = entered.0.lock().unwrap();
+                        *g = true;
+                        entered.1.notify_all();
+                    }
+                    let mut r = release.0.lock().unwrap();
+                    while !*r {
+                        r = release.1.wait(r).unwrap();
+                    }
+                    Status {
+                        install_status: "ok".into(),
+                        ..Default::default()
+                    }
+                })
+            }));
+        }
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap().install_status, "ok");
+        }
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // Panicking leader releases waiters cleanly via Drop guard.
+        let sf2 = SingleFlight::default();
+        let gen2 = AtomicU64::new(0);
+        let boom = AtomicBool::new(true);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sf2.run(&gen2, |_| {
+                if boom.swap(false, Ordering::AcqRel) {
+                    panic!("leader panic");
+                }
+                Status::default()
+            })
+        }));
+        assert!(panicked.is_err());
+        let recovered = sf2.run(&gen2, |_| Status {
+            install_status: "recovered".into(),
+            ..Default::default()
+        });
+        assert_eq!(recovered.install_status, "recovered");
+    }
+
+    #[test]
+    fn size_on_disk_is_iterative_and_ignores_symlinks() {
+        let d = scratch("deep-size");
+        let root = d.join("tree");
+        let mut cur = root.clone();
+        for i in 0..120 {
+            cur = cur.join(format!("d{i}"));
+        }
+        file(&root.join("top.bin"), 3);
+        file(&cur.join("leaf.bin"), 3);
+
+        #[cfg(unix)]
+        {
+            let outside = d.join("outside.bin");
+            file(&outside, 100);
+            std::os::unix::fs::symlink(&outside, root.join("link_to_outside")).unwrap();
+            std::os::unix::fs::symlink(d.join("nonexistent"), root.join("broken_link")).unwrap();
+        }
+
+        assert_eq!(size_on_disk(&root), 6);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn item_specs_components_only_excludes_user_data_items() {
+        let d = scratch("item-specs");
+        file(&d.join("python").join("pyvenv.cfg"), 12);
+        file(&d.join(crate::storage::UV_PYTHON_SUBDIR).join("py"), 20);
+        file(
+            &d.join(crate::diann::LIBRARY_CACHE_NAME).join("lib.parquet"),
+            50,
+        );
+        file(
+            &d.join(crate::settings::CONFIG_DIR_NAME).join("cfg.json"),
+            8,
+        );
+
+        let comps = item_specs(&d, &d, &d, true);
+        let ids: Vec<&str> = comps.iter().map(|s| s.id).collect();
+        assert_eq!(ids, COMPONENT_IDS);
+        assert!(!ids.contains(&"libraries"));
+        assert!(!ids.contains(&"settings"));
+        assert!(
+            comps
+                .iter()
+                .find(|s| s.id == "runtime")
+                .unwrap()
+                .paths
+                .is_empty(),
+            "runtime omitted while an env dir exists"
+        );
+        assert_eq!(size_of_item_in(&d, &d, &d, "primary"), Some(12));
+        assert_eq!(size_of_item_in(&d, &d, &d, "thermo"), None);
+        assert_eq!(size_of_item_in(&d, &d, &d, "nope"), None);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn admin_cache_hits_within_ttl_and_invalidates() {
+        let cache = Mutex::new(None);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let probe = |_: &Path| {
+            calls.fetch_add(1, Ordering::AcqRel);
+            true
+        };
+        let machine = crate::storage::Layout {
+            default_root: PathBuf::from("u"),
+            storage: PathBuf::from("s"),
+            tools: PathBuf::from("t"),
+            user_tools: PathBuf::from("u"),
+            configured: false,
+            move_environments: false,
+            scope: crate::scope::Scope::Machine,
+        };
+        let mut user = machine.clone();
+        user.scope = crate::scope::Scope::User;
+
+        let t0 = Instant::now();
+        assert!(!needs_administrator_cached(
+            &cache, &user, false, t0, &probe
+        ));
+        assert!(!needs_administrator_cached(
+            &cache, &machine, true, t0, &probe
+        ));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+
+        assert!(needs_administrator_cached(
+            &cache, &machine, false, t0, &probe
+        ));
+        assert!(needs_administrator_cached(
+            &cache,
+            &machine,
+            false,
+            t0 + Duration::from_secs(10),
+            &probe
+        ));
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // Invalidation forces a second probe within TTL.
+        *cache.lock().unwrap() = None;
+        assert!(needs_administrator_cached(
+            &cache,
+            &machine,
+            false,
+            t0 + Duration::from_secs(11),
+            &probe
+        ));
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn interpreter_home_cache_reuses_parse_until_pyvenv_cfg_changes() {
+        let d = scratch("pyvenv-cache");
+        let venv = d.join("python");
+        let home_a = d.join("home-a");
+        let home_b = d.join("home-b-longer");
+        std::fs::create_dir_all(&venv).unwrap();
+        std::fs::write(
+            venv.join("pyvenv.cfg"),
+            format!("home = {}\n", home_a.display()),
+        )
+        .unwrap();
+
+        let cache = InterpreterHomeCache::new(4);
+        let parses = std::sync::atomic::AtomicUsize::new(0);
+        let parse = |cfg: &Path| {
+            parses.fetch_add(1, Ordering::AcqRel);
+            interpreter_home_from_file(cfg)
+        };
+        assert_eq!(cache.get_or_parse(&venv, &parse), Some(home_a.clone()));
+        assert_eq!(cache.get_or_parse(&venv, &parse), Some(home_a));
+        assert_eq!(parses.load(Ordering::Acquire), 1);
+
+        std::fs::write(
+            venv.join("pyvenv.cfg"),
+            format!("home = {}\n", home_b.display()),
+        )
+        .unwrap();
+        assert_eq!(cache.get_or_parse(&venv, &parse), Some(home_b.clone()));
+        assert_eq!(parses.load(Ordering::Acquire), 2);
+
+        if cfg!(windows) {
+            assert!(base_interpreter_gone(&venv).is_some());
+            std::fs::create_dir_all(&home_b).unwrap();
+            std::fs::write(home_b.join("python.exe"), b"").unwrap();
+            assert!(base_interpreter_gone(&venv).is_none());
+            std::fs::remove_file(home_b.join("python.exe")).unwrap();
+            assert!(base_interpreter_gone(&venv).is_some());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stamp_env_uses_layout_and_skips_when_thermo_installing() {
+        let d = scratch("thermo-installing");
+        file(&d.join(THERMO_DIR_NAME).join("ThermoRawFileParser.exe"), 0);
+        assert_eq!(runnable_thermo_parser_with(&d, true), None);
+        let mut cmd = std::process::Command::new("never-run");
+        stamp_env(&mut cmd);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

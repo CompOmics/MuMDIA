@@ -94,7 +94,11 @@ fn a_fasta_search_runs_to_completion_and_reports_itself() {
         "done",
         "run failed: {:?}\n{}",
         s.error,
-        s.log.join("\n")
+        s.log
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     assert_eq!(s.exit_code, Some(0));
 
