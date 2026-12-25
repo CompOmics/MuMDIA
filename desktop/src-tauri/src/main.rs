@@ -7,25 +7,146 @@ use mumdia_console::{
     thermo, viewer,
 };
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use tauri::Manager;
 
+type EnvSig = (bool, bool, String, String);
+
 #[derive(Default)]
 struct AppState {
-    runs: Mutex<HashMap<String, Arc<run::Run>>>,
+    runs: Arc<Mutex<HashMap<String, Arc<run::Run>>>>,
     next_id: AtomicU64,
     installer: Arc<components::Installer>,
     diann: Arc<diann::Builder>,
     thermo: Arc<thermo::Installer>,
     viewers: Arc<viewer::Viewers>,
     vcruntime: Arc<mumdia_console::vcruntime::Installer>,
+    last_env_sig: Arc<Mutex<Option<EnvSig>>>,
     /// Opened by the installer's Finish button to install the components
     /// (`--install-components-on-start`); answered once by `startup_request`.
     install_on_start: AtomicBool,
+}
+
+const DOCTOR_LIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+
+static PRESET_DIR_CACHE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn preset_cache() -> &'static Mutex<Option<PathBuf>> {
+    PRESET_DIR_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SnapshotKey {
+    engine: (PathBuf, Option<SystemTime>, u64),
+    has_config: bool,
+    config_sha256: [u8; 32],
+    env: Vec<(String, Option<String>)>,
+}
+
+static DOCTOR_SNAPSHOT_CACHE: OnceLock<
+    predictors::SingleFlightCache<SnapshotKey, Result<serde_json::Value, String>>,
+> = OnceLock::new();
+
+fn doctor_snapshot_cache(
+) -> &'static predictors::SingleFlightCache<SnapshotKey, Result<serde_json::Value, String>> {
+    DOCTOR_SNAPSHOT_CACHE.get_or_init(predictors::SingleFlightCache::new)
+}
+
+fn invalidate_doctor_caches() {
+    predictors::invalidate_doctor_cache();
+    preset_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    doctor_snapshot_cache().invalidate();
+}
+
+/// Shared cached `mumdia doctor --json [--config ...]` probe (with import checks skipped).
+/// Caches valid JSON reports even when `doctor` exits non-zero; never caches spawn errors,
+/// timeouts, or malformed output.
+fn doctor_snapshot_cached(exe: &Path, config: Option<&str>) -> Result<serde_json::Value, String> {
+    let cfg = config.map(str::trim).filter(|c| !c.is_empty());
+    let (has_config, config_sha256) = match cfg {
+        Some(c) => {
+            let bytes = std::fs::read(c).map_err(|e| format!("could not read {c}: {e}"))?;
+            (true, predictors::sha256_bytes(&bytes))
+        }
+        None => (false, [0u8; 32]),
+    };
+    let mut cmd = engine::command(exe);
+    components::stamp_env(&mut cmd);
+    components::skip_doctor_import_check(&mut cmd);
+    let key = SnapshotKey {
+        engine: predictors::file_sig(exe),
+        has_config,
+        config_sha256,
+        env: predictors::env_snapshot(&cmd),
+    };
+    doctor_snapshot_cache().get_or_run(
+        key,
+        Err("configuration report stopped unexpectedly".into()),
+        || {
+            cmd.arg("doctor").arg("--json");
+            if let Some(c) = cfg {
+                cmd.arg("--config").arg(c);
+            }
+            match predictors::run_output_within(&mut cmd, DOCTOR_LIGHT_TIMEOUT) {
+                Err(predictors::RunTimeoutError::Spawn(e)) => (
+                    Err(format!(
+                        "could not ask the engine what this configuration needs: {e}"
+                    )),
+                    false,
+                ),
+                Err(predictors::RunTimeoutError::TimedOut) => {
+                    (Err("the engine did not answer within 30 s".into()), false)
+                }
+                Ok(out) => match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    Ok(v) => (Ok(v), true),
+                    Err(e) => (
+                        Err(format!(
+                            "could not read the engine's configuration report: {e}"
+                        )),
+                        false,
+                    ),
+                },
+            }
+        },
+    )
+}
+
+fn needs_no_sidecar_of(v: &serde_json::Value) -> Result<bool, String> {
+    let roles = v
+        .get("roles")
+        .and_then(|r| r.as_array())
+        .ok_or_else(|| "the engine's configuration report has no roles section".to_string())?;
+    Ok(!roles
+        .iter()
+        .any(|r| r.get("required").and_then(|b| b.as_bool()).unwrap_or(false)))
+}
+
+fn converter_of(v: Option<&serde_json::Value>) -> thermo::Converter {
+    let field = |k: &str| {
+        v.and_then(|c| c.get(k))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string())
+    };
+    thermo::Converter {
+        configured: field("configured").unwrap_or_default(),
+        path: field("path"),
+        detail: field("detail"),
+    }
+}
+
+fn converters_of(v: &serde_json::Value) -> thermo::Converters {
+    thermo::Converters {
+        thermo: converter_of(v.get("thermo")),
+        msconvert: converter_of(v.get("msconvert")),
+    }
 }
 
 /// Show a results folder in visDIA, starting the viewer if needed, and return its
@@ -62,40 +183,59 @@ async fn diann_status() -> Result<serde_json::Value, String> {
 }
 
 /// Remember a DIA-NN the user pointed at, or forget it when `path` is absent.
-#[tauri::command(async)]
-fn diann_set_path(path: Option<String>) -> Result<diann::Status, String> {
-    diann::set_path(path.as_deref())
+#[tauri::command]
+async fn diann_set_path(path: Option<String>) -> Result<diann::Status, String> {
+    tauri::async_runtime::spawn_blocking(move || diann::set_path(path.as_deref()))
+        .await
+        .map_err(|e| format!("the DIA-NN path update stopped unexpectedly: {e}"))?
 }
 
 /// Record that the licence notice was read and accepted. Nothing runs before it is.
-#[tauri::command(async)]
-fn diann_acknowledge(accepted: bool) -> Result<diann::Status, String> {
-    diann::acknowledge_licence(accepted)
+#[tauri::command]
+async fn diann_acknowledge(accepted: bool) -> Result<diann::Status, String> {
+    tauri::async_runtime::spawn_blocking(move || diann::acknowledge_licence(accepted))
+        .await
+        .map_err(|e| format!("the DIA-NN acknowledgement stopped unexpectedly: {e}"))?
 }
 
 /// Predict a spectral library from a FASTA with the user's DIA-NN, then convert it
 /// into the two tables a search consumes.
-#[tauri::command(async)]
-fn diann_build(state: tauri::State<'_, AppState>, req: diann::BuildRequest) -> Result<(), String> {
-    diann::build(Arc::clone(&state.diann), req)
+#[tauri::command]
+async fn diann_build(
+    state: tauri::State<'_, AppState>,
+    req: diann::BuildRequest,
+) -> Result<(), String> {
+    let diann = Arc::clone(&state.diann);
+    tauri::async_runtime::spawn_blocking(move || diann::build(diann, req))
+        .await
+        .map_err(|e| format!("the DIA-NN build task failed: {e}"))?
 }
 
 /// Convert a DIA-NN library the user already has (`.parquet` or `.speclib`) into the two
 /// tables a search consumes, with DIA-NN predicting the decoys' spectra. Progress is the
 /// library build's (`diann_build_state`).
-#[tauri::command(async)]
-fn diann_import(
+#[tauri::command]
+async fn diann_import(
     state: tauri::State<'_, AppState>,
     req: diann::ImportRequest,
 ) -> Result<(), String> {
-    diann::import(Arc::clone(&state.diann), req)
+    let diann = Arc::clone(&state.diann);
+    tauri::async_runtime::spawn_blocking(move || diann::import(diann, req))
+        .await
+        .map_err(|e| format!("the DIA-NN import task failed: {e}"))?
 }
 
 /// Merge an empirical MS2 library into a predicted MuMDIA library without requiring DIA-NN.
 /// Progress is the library build's (`diann_build_state`).
-#[tauri::command(async)]
-fn diann_merge(state: tauri::State<'_, AppState>, req: diann::MergeRequest) -> Result<(), String> {
-    diann::merge(Arc::clone(&state.diann), req)
+#[tauri::command]
+async fn diann_merge(
+    state: tauri::State<'_, AppState>,
+    req: diann::MergeRequest,
+) -> Result<(), String> {
+    let diann = Arc::clone(&state.diann);
+    tauri::async_runtime::spawn_blocking(move || diann::merge(diann, req))
+        .await
+        .map_err(|e| format!("the library merge task failed: {e}"))?
 }
 
 /// Progress of the library build, polled while it runs.
@@ -119,8 +259,17 @@ async fn thermo_status(state: tauri::State<'_, AppState>) -> Result<thermo::Stat
 ///
 /// Unlike DIA-NN this needs no licence gate: it is Apache-2.0 and redistributable.
 #[tauri::command]
-fn thermo_install(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    thermo::install(Arc::clone(&state.thermo))
+async fn thermo_install(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let thermo = Arc::clone(&state.thermo);
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = thermo::install(thermo);
+        if res.is_ok() {
+            invalidate_doctor_caches();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("the converter install task failed: {e}"))?
 }
 
 /// Open one of a fixed set of project URLs in the user's browser.
@@ -152,36 +301,75 @@ fn open_url(url: String) -> Result<(), String> {
         .map_err(|e| format!("could not open {url}: {e}"))
 }
 
+/// Classify a spectra path once via `thermo::classify` (single SQLite probe for a `.d` directory).
+fn classify_vendor(path: &str) -> (&'static str, &'static str) {
+    let (label, needs) = thermo::classify(path);
+    let needs_s = match needs {
+        thermo::Needs::Nothing => "Nothing",
+        thermo::Needs::ThermoParser => "ThermoParser",
+        thermo::Needs::Msconvert => "Msconvert",
+    };
+    (label, needs_s)
+}
+
 /// What a chosen spectra path is, and which converter it needs.
 ///
 /// Answered in the backend because the file-versus-directory distinction decides it
 /// -- a `.raw` file is Thermo, a `.raw` directory is Waters -- and the webview
 /// cannot stat a path.
 #[tauri::command]
-fn vendor_of(path: String) -> serde_json::Value {
-    serde_json::json!({
-        "label": thermo::label(&path),
-        "needs": match thermo::needs(&path) {
-            thermo::Needs::Nothing => "Nothing",
-            thermo::Needs::ThermoParser => "ThermoParser",
-            thermo::Needs::Msconvert => "Msconvert",
-        },
+async fn vendor_of(path: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (label, needs) = classify_vendor(&path);
+        serde_json::json!({
+            "label": label,
+            "needs": needs,
+        })
     })
+    .await
+    .map_err(|e| format!("the vendor check stopped unexpectedly: {e}"))
+}
+
+/// Batched vendor classification for multiple paths (deduplicated, one SQLite probe per `.d`).
+#[tauri::command]
+async fn vendors_of(paths: Vec<String>) -> Result<Vec<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for path in paths {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let (label, needs) = classify_vendor(&path);
+            out.push(serde_json::json!({
+                "path": path,
+                "label": label,
+                "needs": needs,
+            }));
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("the vendor check stopped unexpectedly: {e}"))
 }
 
 /// Path to msconvert, if the engine can find one.
-#[tauri::command(async)]
-fn msconvert_status() -> Option<String> {
-    thermo::msconvert_available()
+#[tauri::command]
+async fn msconvert_status() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(thermo::msconvert_available)
+        .await
+        .map_err(|e| format!("the msconvert check stopped unexpectedly: {e}"))
 }
 
 /// What a FASTA-mode search would do about its library: reuse one, or build it.
 ///
 /// Asked before the search starts, so the interface can say "already built" or "this
 /// takes a while" instead of the user discovering which after pressing Start.
-#[tauri::command(async)]
-fn diann_library_plan(req: diann::BuildRequest) -> Result<serde_json::Value, String> {
-    diann::library_plan(req)
+#[tauri::command]
+async fn diann_library_plan(req: diann::BuildRequest) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || diann::library_plan(req))
+        .await
+        .map_err(|e| format!("the library plan task failed: {e}"))?
 }
 
 /// Stop a running library build.
@@ -189,15 +377,20 @@ fn diann_library_plan(req: diann::BuildRequest) -> Result<serde_json::Value, Str
 /// Separate from `cancel_run`, which only knows about engine runs: a DIA-NN
 /// prediction is not one, so before this a multi-hour build could not be stopped. Off the
 /// interface thread: the kill waits for the process tree.
-#[tauri::command(async)]
-fn diann_cancel(state: tauri::State<'_, AppState>) {
-    state.diann.cancel();
+#[tauri::command]
+async fn diann_cancel(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let diann = Arc::clone(&state.diann);
+    tauri::async_runtime::spawn_blocking(move || diann.cancel())
+        .await
+        .map_err(|e| format!("the DIA-NN cancel task failed: {e}"))
 }
 
 /// Which engine will be used, and does it execute.
-#[tauri::command(async)]
-fn engine_info() -> Result<engine::Info, String> {
-    engine::info()
+#[tauri::command]
+async fn engine_info() -> Result<engine::Info, String> {
+    tauri::async_runtime::spawn_blocking(engine::info)
+        .await
+        .map_err(|e| format!("the engine check stopped unexpectedly: {e}"))?
 }
 
 /// The state of the managed Python environment.
@@ -211,13 +404,43 @@ fn engine_info() -> Result<engine::Info, String> {
 async fn components_status(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     let installer = Arc::clone(&state.installer);
     let vcruntime = Arc::clone(&state.vcruntime);
+    let last_env_sig = Arc::clone(&state.last_env_sig);
     tauri::async_runtime::spawn_blocking(move || {
-        let primary = installer.refresh(components::Env::Primary);
-        // Reported separately because it is optional and cannot share the primary
-        // environment: MS2PIP and DeepLC pin incompatible sqlalchemy majors.
-        let ms2pip = installer.refresh(components::Env::Ms2pip);
-        // Optional, for "Open in visDIA" on the Results and History screens.
-        let visdia = installer.refresh(components::Env::Visdia);
+        // Refresh all three environments in parallel (independent venvs, bounded probes).
+        let (primary, ms2pip, visdia) = std::thread::scope(|s| {
+            let p = s.spawn(|| installer.refresh(components::Env::Primary));
+            // Reported separately because it is optional and cannot share the primary
+            // environment: MS2PIP and DeepLC pin incompatible sqlalchemy majors.
+            let m = s.spawn(|| installer.refresh(components::Env::Ms2pip));
+            // Optional, for "Open in visDIA" on the Results and History screens.
+            let v = s.spawn(|| installer.refresh(components::Env::Visdia));
+            (
+                p.join()
+                    .unwrap_or_else(|_| installer.refresh(components::Env::Primary)),
+                m.join()
+                    .unwrap_or_else(|_| installer.refresh(components::Env::Ms2pip)),
+                v.join()
+                    .unwrap_or_else(|_| installer.refresh(components::Env::Visdia)),
+            )
+        });
+        let sig = (
+            primary.complete,
+            ms2pip.complete,
+            primary.load_check.clone(),
+            ms2pip.load_check.clone(),
+        );
+        let changed = {
+            let mut prev = last_env_sig.lock().unwrap_or_else(|e| e.into_inner());
+            if prev.as_ref() != Some(&sig) {
+                *prev = Some(sig);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            invalidate_doctor_caches();
+        }
         // Whether to offer "Install Visual C++ runtime": on Windows, when a real import
         // failed on a torch DLL. Read from the statuses above, so it cannot disagree with
         // the cards.
@@ -254,14 +477,21 @@ async fn components_status(state: tauri::State<'_, AppState>) -> Result<serde_js
 /// Returns as soon as the work is under way; the interface polls
 /// `components_status` for the log and the outcome.
 #[tauri::command]
-fn components_install(
+async fn components_install(
     state: tauri::State<'_, AppState>,
     env: Option<components::Env>,
 ) -> Result<(), String> {
-    components::install(
-        Arc::clone(&state.installer),
-        env.unwrap_or(components::Env::Primary),
-    )
+    let installer = Arc::clone(&state.installer);
+    let target = env.unwrap_or(components::Env::Primary);
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = components::install(installer, target);
+        if res.is_ok() {
+            invalidate_doctor_caches();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("the component install task failed: {e}"))?
 }
 
 /// Whether this window was opened by the installer's Finish button to install the
@@ -282,9 +512,13 @@ fn components_recheck(
     state: tauri::State<'_, AppState>,
     env: Option<components::Env>,
 ) -> Result<(), String> {
-    state
+    let res = state
         .installer
-        .recheck(env.unwrap_or(components::Env::Primary))
+        .recheck(env.unwrap_or(components::Env::Primary));
+    if res.is_ok() {
+        invalidate_doctor_caches();
+    }
+    res
 }
 
 /// Download Microsoft's Visual C++ x64 runtime installer, check that it is signed by
@@ -301,7 +535,7 @@ fn vcruntime_install(state: tauri::State<'_, AppState>) -> Result<(), String> {
             components::Env::Ms2pip,
             components::Env::Visdia,
         ] {
-            if installer.refresh(env).load_check == "failed" {
+            if installer.load_check(env) == "failed" {
                 let _ = installer.recheck(env);
             }
         }
@@ -319,31 +553,36 @@ fn vcruntime_state(state: tauri::State<'_, AppState>) -> mumdia_console::vcrunti
 /// Every answer names something the user can see and wait for, because that is what
 /// the message asks them to do. A poisoned lock counts as busy: refusing a delete is
 /// the safe reading of "the state cannot be established".
-fn managed_work_in_progress(state: &AppState) -> Option<String> {
-    let searching = state
-        .runs
+fn managed_work_in_progress_arc(
+    runs: &Mutex<HashMap<String, Arc<run::Run>>>,
+    installer: &components::Installer,
+    thermo: &thermo::Installer,
+    diann: &diann::Builder,
+    viewers: &viewer::Viewers,
+) -> Option<String> {
+    let searching = runs
         .lock()
         .map(|r| r.values().any(|run| run.is_active()))
         .unwrap_or(true);
     if searching {
         return Some("a search is running".into());
     }
-    if state.installer.busy(components::Env::Primary) {
+    if installer.busy(components::Env::Primary) {
         return Some("the required components are being installed".into());
     }
-    if state.installer.busy(components::Env::Ms2pip) {
+    if installer.busy(components::Env::Ms2pip) {
         return Some("MS2PIP is being installed".into());
     }
-    if state.installer.busy(components::Env::Visdia) {
+    if installer.busy(components::Env::Visdia) {
         return Some("visDIA is being installed".into());
     }
-    if state.viewers.any_running() {
+    if viewers.any_running() {
         return Some("visDIA is showing results (close the application to stop it)".into());
     }
-    if state.thermo.busy() {
+    if thermo.busy() {
         return Some("the Thermo converter is being installed".into());
     }
-    if state.diann.snapshot().status == "running" {
+    if diann.snapshot().status == "running" {
         return Some("a spectral library is being built".into());
     }
     None
@@ -372,9 +611,11 @@ async fn components_removable() -> Result<serde_json::Value, String> {
 
 /// The storage folder: where it is, how much room it has, and whether it can be written
 /// (`storage::info`).
-#[tauri::command(async)]
-fn storage_info() -> mumdia_console::storage::Info {
-    mumdia_console::storage::info()
+#[tauri::command]
+async fn storage_info() -> Result<mumdia_console::storage::Info, String> {
+    tauri::async_runtime::spawn_blocking(mumdia_console::storage::info)
+        .await
+        .map_err(|e| format!("reading the storage folder stopped unexpectedly: {e}"))
 }
 
 /// Choose the storage folder (`folder: null` goes back to the default) and whether the
@@ -385,32 +626,46 @@ fn storage_info() -> mumdia_console::storage::Info {
 /// would carry on in the old place. Nothing is copied: the caches, libraries and models
 /// are rebuilt or downloaded again where the new folder is, and the old folder can be
 /// cleared from the Managed data card before the change or removed by hand.
-#[tauri::command(async)]
-fn storage_set(
+#[tauri::command]
+async fn storage_set(
     state: tauri::State<'_, AppState>,
     folder: Option<String>,
     move_environments: bool,
 ) -> Result<mumdia_console::storage::Info, String> {
-    if let Some(busy) = managed_work_in_progress(&state) {
-        return Err(format!(
-            "{busy}. Wait for it to finish, or stop it, before changing the storage folder."
-        ));
-    }
-    // Off the window thread now, so two clicks could otherwise interleave their writes.
-    static SET: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = SET.lock().unwrap_or_else(|e| e.into_inner());
-    mumdia_console::storage::set(folder.as_deref(), move_environments)?;
-    // The install trackers keep a terminal state that describes the old folders.
-    for env in [
-        components::Env::Primary,
-        components::Env::Ms2pip,
-        components::Env::Visdia,
-    ] {
-        state.installer.forget(env);
-    }
-    state.thermo.forget();
-    state.diann.forget();
-    Ok(mumdia_console::storage::info())
+    let runs = Arc::clone(&state.runs);
+    let installer = Arc::clone(&state.installer);
+    let thermo = Arc::clone(&state.thermo);
+    let diann = Arc::clone(&state.diann);
+    let viewers = Arc::clone(&state.viewers);
+    tauri::async_runtime::spawn_blocking(move || {
+        // Off the window thread now, so two clicks could otherwise interleave their writes.
+        // Lock order: `SET` -> (`runs`, `installer`, `thermo`, `diann`, `viewers`) ->
+        // `BOOTSTRAP_CACHE` -> cache invalidations.
+        static SET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = SET.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(busy) =
+            managed_work_in_progress_arc(&runs, &installer, &thermo, &diann, &viewers)
+        {
+            return Err(format!(
+                "{busy}. Wait for it to finish, or stop it, before changing the storage folder."
+            ));
+        }
+        mumdia_console::storage::set(folder.as_deref(), move_environments)?;
+        // The install trackers keep a terminal state that describes the old folders.
+        for env in [
+            components::Env::Primary,
+            components::Env::Ms2pip,
+            components::Env::Visdia,
+        ] {
+            installer.forget(env);
+        }
+        thermo.forget();
+        diann.forget();
+        invalidate_doctor_caches();
+        Ok(mumdia_console::storage::info())
+    })
+    .await
+    .map_err(|e| format!("updating the storage folder stopped unexpectedly: {e}"))?
 }
 
 /// Delete one managed component's data, and return the bytes freed with the new list.
@@ -425,177 +680,171 @@ async fn components_remove(
     state: tauri::State<'_, AppState>,
     id: String,
 ) -> Result<serde_json::Value, String> {
-    if let Some(busy) = managed_work_in_progress(&state) {
-        return Err(format!(
-            "{busy}. Wait for it to finish, or stop it, before removing anything."
-        ));
-    }
-    let target = id.clone();
-    let freed = tauri::async_runtime::spawn_blocking(move || components::remove_as_needed(&target))
-        .await
-        .map_err(|e| format!("the removal stopped unexpectedly: {e}"))??;
-    // The install trackers keep a terminal `done` on purpose, so without this a removed
-    // component would go on reporting itself installed until the application restarted.
-    match id.strip_prefix(components::USER_COPY_PREFIX).unwrap_or(&id) {
-        "primary" => state.installer.forget(components::Env::Primary),
-        "ms2pip" => state.installer.forget(components::Env::Ms2pip),
-        "visdia" => state.installer.forget(components::Env::Visdia),
-        "thermo" => state.thermo.forget(),
-        "libraries" => state.diann.forget(),
-        _ => {}
-    }
-    Ok(serde_json::json!({
-        "freed_bytes": freed,
-        "dir": components::data_dir().display().to_string(),
-        "items": components::removable(),
-    }))
+    let runs = Arc::clone(&state.runs);
+    let installer = Arc::clone(&state.installer);
+    let thermo = Arc::clone(&state.thermo);
+    let diann = Arc::clone(&state.diann);
+    let viewers = Arc::clone(&state.viewers);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(busy) =
+            managed_work_in_progress_arc(&runs, &installer, &thermo, &diann, &viewers)
+        {
+            return Err(format!(
+                "{busy}. Wait for it to finish, or stop it, before removing anything."
+            ));
+        }
+        let freed = components::remove_as_needed(&id)?;
+        // The install trackers keep a terminal `done` on purpose, so without this a removed
+        // component would go on reporting itself installed until the application restarted.
+        match id.strip_prefix(components::USER_COPY_PREFIX).unwrap_or(&id) {
+            "primary" => installer.forget(components::Env::Primary),
+            "ms2pip" => installer.forget(components::Env::Ms2pip),
+            "visdia" => installer.forget(components::Env::Visdia),
+            "thermo" => thermo.forget(),
+            "libraries" => diann.forget(),
+            _ => {}
+        }
+        invalidate_doctor_caches();
+        Ok(serde_json::json!({
+            "freed_bytes": freed,
+            "dir": components::data_dir().display().to_string(),
+            "items": components::removable(),
+        }))
+    })
+    .await
+    .map_err(|e| format!("the removal stopped unexpectedly: {e}"))?
 }
 
 /// Everything that must be true before a search can start.
 ///
 /// Checked here rather than at the moment of starting, so the interface can explain
 /// and offer a fix instead of reporting a failure.
-#[tauri::command(async)]
-fn preflight(
+#[tauri::command]
+async fn preflight(
     state: tauri::State<'_, AppState>,
     req: run::Request,
 ) -> Result<serde_json::Value, String> {
-    let (exe, _) = engine::resolve()?;
-    let mut blockers: Vec<String> = Vec::new();
+    let installer = Arc::clone(&state.installer);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (exe, _) = engine::resolve()?;
+        let mut blockers: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
 
-    // The minimal path is not offered. See `run::needs_no_sidecar` for why the
-    // predicate is "needs no sidecar at all" rather than anything about the
-    // rescorer.
-    match run::needs_no_sidecar(&exe, req.config.as_deref()) {
-        Ok(true) => blockers.push(
-            "This configuration would run without any of the analysis components, which \
-             identifies far fewer peptides. Choose a preset that uses retention-time \
-             modelling, or install the components."
-                .into(),
-        ),
-        Ok(false) => {}
-        // A configuration the engine cannot even read is a real problem, but it is
-        // the engine's message that says what is wrong with it.
-        Err(e) => blockers.push(e),
-    }
-
-    // A FASTA search predicts its library with whatever the configuration names, and the
-    // engine default is the native models, which the engine refuses. Blocked here too, not
-    // only by `builtin_plan`, so a configuration from the settings editor or a batch is
-    // covered as well; the missing-1/K0 warning likewise.
-    let mut warnings: Vec<String> = Vec::new();
-    if req.fasta.is_some() {
-        if let Ok(cfg) = predictors::read_preset(req.config.as_deref()) {
-            let diapasef = predictors::any_diapasef(&req.mzml);
-            let p = predictors::Predictors::of(&cfg);
-            if let Some(b) = predictors::blocked(&p, diapasef) {
-                blockers.push(b);
-            } else if let Some(w) = predictors::warning(&p, diapasef) {
-                warnings.push(w);
+        // One shared cached `doctor --json --config` answers both the sidecar requirement
+        // and the vendor-converter verdict (2 -> 1 spawn cold, 868 -> 1 across a batch).
+        match doctor_snapshot_cached(&exe, req.config.as_deref()) {
+            Ok(v) => {
+                match needs_no_sidecar_of(&v) {
+                    Ok(true) => blockers.push(
+                        "This configuration would run without any of the analysis components, which \
+                         identifies far fewer peptides. Choose a preset that uses retention-time \
+                         modelling, or install the components."
+                            .into(),
+                    ),
+                    Ok(false) => {}
+                    Err(e) => blockers.push(e),
+                }
+                let conv = converters_of(&v);
+                let (b, notes) = thermo::converter_verdict(&req.mzml, &conv);
+                blockers.extend(b);
+                warnings.extend(notes);
+            }
+            Err(e) => {
+                blockers.push(e);
+                if req
+                    .mzml
+                    .iter()
+                    .any(|m| thermo::needs(m) != thermo::Needs::Nothing)
+                {
+                    warnings.push(
+                        "Could not ask the engine which vendor converters it would use; the \
+                         selected vendor files will be converted when the search starts, or \
+                         fail there."
+                            .into(),
+                    );
+                }
             }
         }
-    }
 
-    let comp = state.installer.refresh(components::Env::Primary);
-    if !comp.complete {
-        blockers.push(components::blocker(&comp));
-    }
-
-    // Where the search writes: the results folder and a chosen storage folder must take a
-    // write and a rename; a network or OneDrive location, or a nearly full storage folder,
-    // is a warning (`storage::preflight`).
-    let (b, w) = mumdia_console::storage::preflight(&req.out_dir);
-    blockers.extend(b);
-    warnings.extend(w);
-
-    // A vendor file with no converter fails inside the engine, after the run has been
-    // launched and the interface has switched to the progress screen. Caught here it is
-    // a sentence on the screen the user is already looking at, for every selected file,
-    // so a mixed selection cannot fail mid-experiment after the other runs were
-    // searched. The answer comes from the engine's own search (`doctor --json`) FOR
-    // THIS REQUEST'S CONFIGURATION, and the rule that turns it into a blocker or a note
-    // is the engine's (`thermo::converter_verdict`).
-    match thermo::converters(req.config.as_deref()) {
-        Some(conv) => {
-            let (b, notes) = thermo::converter_verdict(&req.mzml, &conv);
-            blockers.extend(b);
-            warnings.extend(notes);
-        }
-        // The engine resolved a moment ago, so this is not "no engine". Refusing on it
-        // would block a search over a probe failure; the engine reports its own
-        // conversion errors, so let it be the judge and say the check did not run.
-        None => {
-            if req
-                .mzml
-                .iter()
-                .any(|m| thermo::needs(m) != thermo::Needs::Nothing)
-            {
-                warnings.push(
-                    "Could not ask the engine which vendor converters it would use; the \
-                     selected vendor files will be converted when the search starts, or \
-                     fail there."
-                        .into(),
-                );
+        // A FASTA search predicts its library with whatever the configuration names, and the
+        // engine default is the native models, which the engine refuses. Blocked here too, not
+        // only by `builtin_plan`, so a configuration from the settings editor or a batch is
+        // covered as well; the missing-1/K0 warning likewise.
+        if req.fasta.is_some() {
+            if let Ok(cfg) = predictors::read_preset(req.config.as_deref()) {
+                let diapasef = predictors::any_diapasef(&req.mzml);
+                let p = predictors::Predictors::of(&cfg);
+                if let Some(b) = predictors::blocked(&p, diapasef) {
+                    blockers.push(b);
+                } else if let Some(w) = predictors::warning(&p, diapasef) {
+                    warnings.push(w);
+                }
             }
         }
-    }
 
-    // Room on disk. The engine cannot resume, so filling the volume at hour three
-    // loses the whole search; this is the cheapest possible moment to notice.
-    // One run scales with its own file. A pooled experiment keeps every run's
-    // intermediates under one output directory, so the relevant input size is the
-    // total: estimating from a single file would understate an eight-run experiment
-    // roughly eightfold, and the engine cannot resume.
-    let disk = if req.experiment && req.mzml.len() > 1 {
-        pf::disk_multi(&req.mzml, &req.out_dir)
-    } else {
-        pf::disk(
-            req.mzml.first().map(|s| s.as_str()).unwrap_or(""),
-            &req.out_dir,
-        )
-    };
+        let comp = installer.refresh(components::Env::Primary);
+        if !comp.complete {
+            blockers.push(components::blocker(&comp));
+        }
 
-    // The INPUT volume, separately. `raw::ensure_mzml` writes the converted mzML
-    // beside the input whenever that directory is writable, typically two to four
-    // times the vendor file, but the estimate above only ever asked about the output
-    // volume. A vendor file on a nearly-full acquisition drive with results aimed at a
-    // roomy one passed preflight and then filled the acquisition drive mid-conversion,
-    // and the engine cannot resume.
-    let conversion = pf::conversion_space(&req.mzml);
-    for w in conversion {
-        warnings.push(w);
-    }
-    if !disk.unknown && !disk.enough {
-        let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
-        warnings.push(format!(
-            "This search may need about {} and the drive has {} free. A search cannot \
-             resume, so running out part-way loses all of it.",
-            gb(disk.estimated_output_bytes),
-            gb(disk.free_bytes)
-        ));
-    }
+        // Where the search writes: the results folder and a chosen storage folder must take a
+        // write and a rename; a network or OneDrive location, or a nearly full storage folder,
+        // is a warning (`storage::preflight`).
+        let (b, w) = mumdia_console::storage::preflight(&req.out_dir);
+        blockers.extend(b);
+        warnings.extend(w);
 
-    Ok(serde_json::json!({
-        "ok": blockers.is_empty(),
-        "blockers": blockers,
-        "warnings": warnings,
-        "disk": disk,
-        "components_complete": comp.complete,
-    }))
+        // Room on disk. The engine cannot resume, so filling the volume at hour three
+        // loses the whole search; this is the cheapest possible moment to notice.
+        // One run scales with its own file. A pooled experiment keeps every run's
+        // intermediates under one output directory, so the relevant input size is the
+        // total: estimating from a single file would understate an eight-run experiment
+        // roughly eightfold, and the engine cannot resume.
+        let disk = if req.experiment && req.mzml.len() > 1 {
+            pf::disk_multi(&req.mzml, &req.out_dir)
+        } else {
+            pf::disk(
+                req.mzml.first().map(|s| s.as_str()).unwrap_or(""),
+                &req.out_dir,
+            )
+        };
+
+        // The INPUT volume, separately. `raw::ensure_mzml` writes the converted mzML
+        // beside the input whenever that directory is writable, typically two to four
+        // times the vendor file, but the estimate above only ever asked about the output
+        // volume. A vendor file on a nearly-full acquisition drive with results aimed at a
+        // roomy one passed preflight and then filled the acquisition drive mid-conversion,
+        // and the engine cannot resume.
+        let conversion = pf::conversion_space(&req.mzml);
+        for w in conversion {
+            warnings.push(w);
+        }
+        if !disk.unknown && !disk.enough {
+            let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+            warnings.push(format!(
+                "This search may need about {} and the drive has {} free. A search cannot \
+                 resume, so running out part-way loses all of it.",
+                gb(disk.estimated_output_bytes),
+                gb(disk.free_bytes)
+            ));
+        }
+
+        Ok(serde_json::json!({
+            "ok": blockers.is_empty(),
+            "blockers": blockers,
+            "warnings": warnings,
+            "disk": disk,
+            "components_complete": comp.complete,
+        }))
+    })
+    .await
+    .map_err(|e| format!("preflight stopped unexpectedly: {e}"))?
 }
 
 /// The output folders of searches this application is running now.
-fn running_dirs(state: &AppState) -> Vec<String> {
-    state
-        .runs
-        .lock()
-        .map(|r| {
-            r.values()
-                .map(|h| h.snapshot())
-                .filter(|s| s.status == "running" || s.status == "starting")
-                .map(|s| s.out_dir)
-                .collect()
-        })
+fn running_dirs(runs: &Mutex<HashMap<String, Arc<run::Run>>>) -> Vec<String> {
+    runs.lock()
+        .map(|r| r.values().filter_map(|h| h.active_out_dir()).collect())
         .unwrap_or_default()
 }
 
@@ -606,25 +855,41 @@ fn running_dirs(state: &AppState) -> Vec<String> {
 /// a search moved on disk, one that failed or one still running is listed with the
 /// reason rather than silently left out (#282): completed searches first, newest first,
 /// then the others.
-#[tauri::command(async)]
-fn history(state: tauri::State<'_, AppState>, dirs: Vec<String>) -> Vec<run::HistoryItem> {
-    run::history_list(&dirs, &running_dirs(&state))
+#[tauri::command]
+async fn history(
+    state: tauri::State<'_, AppState>,
+    dirs: Vec<String>,
+) -> Result<Vec<run::HistoryItem>, String> {
+    let runs = Arc::clone(&state.runs);
+    tauri::async_runtime::spawn_blocking(move || run::history_list(&dirs, &running_dirs(&runs)))
+        .await
+        .map_err(|e| format!("reading history stopped unexpectedly: {e}"))
 }
 
 /// Classify one folder the user picked with "Add an existing output folder", so the
 /// interface can add it to History or say why it does not.
-#[tauri::command(async)]
-fn history_check(state: tauri::State<'_, AppState>, dir: String) -> run::HistoryItem {
-    let key = run::dir_key(&dir);
-    let running = running_dirs(&state).iter().any(|d| run::dir_key(d) == key);
-    run::history_item(Path::new(&dir), running)
+#[tauri::command]
+async fn history_check(
+    state: tauri::State<'_, AppState>,
+    dir: String,
+) -> Result<run::HistoryItem, String> {
+    let runs = Arc::clone(&state.runs);
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = run::dir_key(&dir);
+        let running = running_dirs(&runs).iter().any(|d| run::dir_key(d) == key);
+        run::history_item(Path::new(&dir), running)
+    })
+    .await
+    .map_err(|e| format!("checking the folder stopped unexpectedly: {e}"))
 }
 
 /// Peaks per MS2 spectrum for a chosen file, so the peak cap can be set from the
 /// file rather than from another acquisition.
-#[tauri::command(async)]
-fn peak_census(mzml: String) -> Result<serde_json::Value, String> {
-    pf::peak_census(&mzml)
+#[tauri::command]
+async fn peak_census(mzml: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || pf::peak_census(&mzml))
+        .await
+        .map_err(|e| format!("the peak census stopped unexpectedly: {e}"))?
 }
 
 /// How the engine would read the isolation windows of each selected mzML
@@ -658,12 +923,16 @@ fn config_schema() -> Result<settings::Schema, String> {
 /// reject is reported next to the field while it is being edited. The engine is asked
 /// before the file is replaced (`settings::derive_checked`), so a refused edit leaves the
 /// saved settings as they were. Off the interface thread: the check runs the engine.
-#[tauri::command(async)]
-fn save_settings(
+#[tauri::command]
+async fn save_settings(
     name: String,
     overrides: std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<String, String> {
-    settings::derive_checked(&name, None, overrides, &settings::validate)
+    tauri::async_runtime::spawn_blocking(move || {
+        settings::derive_checked(&name, None, overrides, &settings::validate)
+    })
+    .await
+    .map_err(|e| format!("saving settings stopped unexpectedly: {e}"))?
 }
 
 /// Ask the engine whether an override set (the Settings screen's values, relative to the
@@ -671,68 +940,96 @@ fn save_settings(
 /// setup is checked before its summary is shown, so a setup the engine refuses changes
 /// nothing (#297). Written to a scratch file of its own, never to the file a search uses,
 /// and under a name no other check has, so two checks at once do not remove each other's.
-#[tauri::command(async)]
-fn check_settings(
+#[tauri::command]
+async fn check_settings(
     overrides: std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<(), String> {
-    settings::check_with(None, &overrides, &settings::validate)
+    tauri::async_runtime::spawn_blocking(move || {
+        settings::check_with(None, &overrides, &settings::validate)
+    })
+    .await
+    .map_err(|e| format!("checking settings stopped unexpectedly: {e}"))?
 }
 
 /// The named setups (`setups::list_in`) and the folder they are kept in.
 #[tauri::command]
-fn setups_list() -> serde_json::Value {
-    let dir = setups::dir();
-    serde_json::json!({
-        "dir": dir.display().to_string(),
-        "items": setups::list_in(&dir),
+async fn setups_list() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dir = setups::dir();
+        serde_json::json!({
+            "dir": dir.display().to_string(),
+            "items": setups::list_in(&dir),
+        })
     })
+    .await
+    .map_err(|e| format!("listing setups stopped unexpectedly: {e}"))
 }
 
 /// Keep a setup under a name. One already saved under that name is replaced only with
 /// `overwrite`; otherwise its name comes back, for the interface to ask.
 #[tauri::command]
-fn setups_save(
+async fn setups_save(
     name: String,
     settings: serde_json::Value,
     overwrite: bool,
 ) -> Result<setups::SaveOutcome, String> {
-    setups::save_in(&setups::dir(), &name, &settings, overwrite)
+    tauri::async_runtime::spawn_blocking(move || {
+        setups::save_in(&setups::dir(), &name, &settings, overwrite)
+    })
+    .await
+    .map_err(|e| format!("saving the setup stopped unexpectedly: {e}"))?
 }
 
 /// One named setup, read and brought up to the current format, for the interface to check
 /// and show before it is applied.
 #[tauri::command]
-fn setups_read(id: String) -> Result<setups::Document, String> {
-    setups::read_in(&setups::dir(), &id)
+async fn setups_read(id: String) -> Result<setups::Document, String> {
+    tauri::async_runtime::spawn_blocking(move || setups::read_in(&setups::dir(), &id))
+        .await
+        .map_err(|e| format!("reading the setup stopped unexpectedly: {e}"))?
 }
 
 #[tauri::command]
-fn setups_rename(id: String, name: String) -> Result<setups::Item, String> {
-    setups::rename_in(&setups::dir(), &id, &name)
+async fn setups_rename(id: String, name: String) -> Result<setups::Item, String> {
+    tauri::async_runtime::spawn_blocking(move || setups::rename_in(&setups::dir(), &id, &name))
+        .await
+        .map_err(|e| format!("renaming the setup stopped unexpectedly: {e}"))?
 }
 
 #[tauri::command]
-fn setups_delete(id: String) -> Result<(), String> {
-    setups::delete_in(&setups::dir(), &id)
+async fn setups_delete(id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || setups::delete_in(&setups::dir(), &id))
+        .await
+        .map_err(|e| format!("deleting the setup stopped unexpectedly: {e}"))?
 }
 
 /// Write a named setup to a file the user chose, exactly as it is kept.
 #[tauri::command]
-fn setups_export(id: String, path: String) -> Result<String, String> {
-    setups::export_in(&setups::dir(), &id, &path)
+async fn setups_export(id: String, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || setups::export_in(&setups::dir(), &id, &path))
+        .await
+        .map_err(|e| format!("exporting the setup stopped unexpectedly: {e}"))?
 }
 
 /// Write the current setup to a file the user chose ("Save to a file").
 #[tauri::command]
-fn setup_write(path: String, name: String, settings: serde_json::Value) -> Result<String, String> {
-    setups::write_file(&path, &name, &settings)
+async fn setup_write(
+    path: String,
+    name: String,
+    settings: serde_json::Value,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || setups::write_file(&path, &name, &settings))
+        .await
+        .map_err(|e| format!("writing the setup stopped unexpectedly: {e}"))?
 }
 
 /// Read a settings file the user chose ("Load from a file"), for the interface to check and
 /// show before it is applied.
 #[tauri::command]
-fn setup_read(path: String) -> Result<setups::Document, String> {
-    setups::read_file(&path)
+async fn setup_read(path: String) -> Result<setups::Document, String> {
+    tauri::async_runtime::spawn_blocking(move || setups::read_file(&path))
+        .await
+        .map_err(|e| format!("reading the setup file stopped unexpectedly: {e}"))?
 }
 
 /// The run configuration for the built-in library path: the chosen preset (or the
@@ -742,21 +1039,25 @@ fn setup_read(path: String) -> Result<setups::Document, String> {
 /// `other` writes the configuration of the files of a batch searched separately that take
 /// other bands than its diaPASEF files, to a file of its own: the batch reads both, one run
 /// after another, so neither may replace the other.
-#[tauri::command(async)]
-fn derive_config(
+#[tauri::command]
+async fn derive_config(
     base: Option<String>,
     overrides: std::collections::BTreeMap<String, serde_json::Value>,
     other: Option<bool>,
 ) -> Result<String, String> {
-    // The Search screen's m/z limits, before a configuration is written: a highest
-    // fragment m/z of 1 is a positive number the engine would accept, and an empty library.
-    mumdia_console::mzlimits::MzLimits::of_overrides(&overrides)?.check()?;
-    let name = if other.unwrap_or(false) {
-        "search-derived-other"
-    } else {
-        "search-derived"
-    };
-    settings::derive_checked(name, base.as_deref(), overrides, &settings::validate)
+    tauri::async_runtime::spawn_blocking(move || {
+        // The Search screen's m/z limits, before a configuration is written: a highest
+        // fragment m/z of 1 is a positive number the engine would accept, and an empty library.
+        mumdia_console::mzlimits::MzLimits::of_overrides(&overrides)?.check()?;
+        let name = if other.unwrap_or(false) {
+            "search-derived-other"
+        } else {
+            "search-derived"
+        };
+        settings::derive_checked(name, base.as_deref(), overrides, &settings::validate)
+    })
+    .await
+    .map_err(|e| format!("deriving the configuration stopped unexpectedly: {e}"))?
 }
 
 /// What a FASTA search on the built-in path will predict its library with, and the
@@ -832,9 +1133,10 @@ fn enzymes() -> Vec<mumdia_console::enzymes::Preset> {
 /// Reading a whole proteome takes a moment, so it runs off the interface thread.
 #[tauri::command]
 async fn search_space(req: sizing::SpaceRequest) -> Result<serde_json::Value, String> {
+    let gen = sizing::next_estimate_generation();
     tauri::async_runtime::spawn_blocking(move || {
         let engine = engine::resolve().ok().map(|(p, _)| p);
-        sizing::estimate(&req, engine.as_deref())
+        sizing::estimate_with_cancel(&req, engine.as_deref(), Some(gen))
     })
     .await
     .map_err(|e| e.to_string())
@@ -844,23 +1146,28 @@ async fn search_space(req: sizing::SpaceRequest) -> Result<serde_json::Value, St
 /// The override set a preset file amounts to, so the settings editor can start from
 /// the preset selected on the Search screen instead of from the engine defaults.
 #[tauri::command]
-fn config_overrides(
+async fn config_overrides(
     path: String,
 ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, String> {
-    settings::overrides_of(&path)
+    tauri::async_runtime::spawn_blocking(move || settings::overrides_of(&path))
+        .await
+        .map_err(|e| format!("reading preset overrides stopped unexpectedly: {e}"))?
 }
 
 /// Start a search. Returns the run id used by every subsequent call.
 #[tauri::command]
-fn start_run(state: tauri::State<'_, AppState>, req: run::Request) -> Result<String, String> {
+async fn start_run(state: tauri::State<'_, AppState>, req: run::Request) -> Result<String, String> {
+    let runs = Arc::clone(&state.runs);
     let id = format!("run-{}", state.next_id.fetch_add(1, Ordering::SeqCst) + 1);
-    let handle = run::start(id.clone(), req)?;
-    state
-        .runs
-        .lock()
-        .map_err(|_| "internal state is poisoned".to_string())?
-        .insert(id.clone(), handle);
-    Ok(id)
+    tauri::async_runtime::spawn_blocking(move || {
+        let handle = run::start(id.clone(), req)?;
+        runs.lock()
+            .map_err(|_| "internal state is poisoned".to_string())?
+            .insert(id.clone(), handle);
+        Ok(id)
+    })
+    .await
+    .map_err(|e| format!("starting the run stopped unexpectedly: {e}"))?
 }
 
 /// Poll one run. The interface calls this on a timer; everything it displays is here.
@@ -894,8 +1201,12 @@ fn cancel_run(state: tauri::State<'_, AppState>, id: String) -> Result<(), Strin
 /// The engine's `library.json` beside a precursor table, when it describes that table:
 /// a library `build-library` wrote. `None` for any other table.
 #[tauri::command]
-fn library_info(precursors: String) -> Option<serde_json::Value> {
-    mumdia_console::library::info_for(Path::new(&precursors))
+async fn library_info(precursors: String) -> Result<Option<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        mumdia_console::library::info_for(Path::new(&precursors))
+    })
+    .await
+    .map_err(|e| format!("reading library metadata stopped unexpectedly: {e}"))
 }
 
 /// Copy a library's tables (with their reports and `library.json`) into a folder the user
@@ -920,22 +1231,26 @@ async fn copy_library(
 
 /// Open a folder in the platform file manager.
 #[tauri::command]
-fn reveal(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
-    // A folder only: opening a file would start whatever program it is.
-    if !p.is_dir() {
-        return Err(format!("{path} is not a folder"));
-    }
-    #[cfg(windows)]
-    let r = std::process::Command::new("explorer").arg(p).spawn();
-    #[cfg(target_os = "macos")]
-    let r = std::process::Command::new("open").arg(p).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let r = std::process::Command::new("xdg-open").arg(p).spawn();
-    // `explorer` returns a non-zero exit code even on success, so only the spawn
-    // itself is checked.
-    r.map(|_| ())
-        .map_err(|e| format!("could not open {path}: {e}"))
+async fn reveal(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&path);
+        // A folder only: opening a file would start whatever program it is.
+        if !p.is_dir() {
+            return Err(format!("{path} is not a folder"));
+        }
+        #[cfg(windows)]
+        let r = std::process::Command::new("explorer").arg(p).spawn();
+        #[cfg(target_os = "macos")]
+        let r = std::process::Command::new("open").arg(p).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let r = std::process::Command::new("xdg-open").arg(p).spawn();
+        // `explorer` returns a non-zero exit code even on success, so only the spawn
+        // itself is checked.
+        r.map(|_| ())
+            .map_err(|e| format!("could not open {path}: {e}"))
+    })
+    .await
+    .map_err(|e| format!("opening the folder stopped unexpectedly: {e}"))?
 }
 
 /// Configuration presets shipped beside the engine, for the input screen.
@@ -943,8 +1258,14 @@ fn reveal(path: String) -> Result<(), String> {
 /// Found rather than hard-coded: the release archive carries `configs/examples/`, and
 /// listing what is actually there means a preset cannot be offered that does not
 /// exist. An empty list is a valid answer and the interface says so.
-#[tauri::command(async)]
-fn presets() -> Vec<serde_json::Value> {
+#[tauri::command]
+async fn presets() -> Result<Vec<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(presets_sync)
+        .await
+        .map_err(|e| format!("listing presets stopped unexpectedly: {e}"))
+}
+
+fn presets_sync() -> Vec<serde_json::Value> {
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
 
     // Materialised copies first: in a packaged build this is the only place they
@@ -1004,15 +1325,34 @@ fn presets() -> Vec<serde_json::Value> {
             .filter(|p| !shipped_only || is_shipped_preset(p))
             .collect();
         found.sort();
-        for p in found {
-            let path = p.display().to_string();
-            if let Some(exe) = &engine {
-                // Only a definite "needs nothing" excludes a preset. An engine that
-                // cannot answer must not silently empty the list.
-                if run::needs_no_sidecar(exe, Some(&path)) == Ok(true) {
-                    continue;
-                }
+        let needs_no_sidecar: Vec<Option<bool>> = if let Some(exe) = &engine {
+            let paths: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();
+            std::thread::scope(|s| {
+                let handles: Vec<_> = paths
+                    .iter()
+                    .map(|path| {
+                        s.spawn(move || {
+                            doctor_snapshot_cached(exe, Some(path.as_str()))
+                                .ok()
+                                .and_then(|v| needs_no_sidecar_of(&v).ok())
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().ok().flatten())
+                    .collect()
+            })
+        } else {
+            vec![None; found.len()]
+        };
+        for (i, p) in found.into_iter().enumerate() {
+            // Only a definite "needs nothing" excludes a preset. An engine that
+            // cannot answer must not silently empty the list.
+            if needs_no_sidecar.get(i).copied().flatten() == Some(true) {
+                continue;
             }
+            let path = p.display().to_string();
             let name = p
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1090,8 +1430,14 @@ fn is_shipped_preset(path: &Path) -> bool {
 /// application updates the configurations it ships. A file the user edited in place
 /// is therefore overwritten, which is why `save_settings` writes elsewhere and why
 /// the interface never offers these as editable.
-fn materialise_presets() -> Result<std::path::PathBuf, String> {
+fn materialise_presets() -> Result<PathBuf, String> {
     let dir = components::data_dir().join("configs");
+    {
+        let guard = preset_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref() == Some(&dir) {
+            return Ok(dir);
+        }
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     for (name, body) in PRESET_FILES {
         let path = dir.join(name);
@@ -1103,6 +1449,7 @@ fn materialise_presets() -> Result<std::path::PathBuf, String> {
                 .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         }
     }
+    *preset_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
     Ok(dir)
 }
 
@@ -1197,6 +1544,7 @@ fn main() {
             thermo_install,
             open_url,
             vendor_of,
+            vendors_of,
             msconvert_status,
             diann_library_plan,
             diann_cancel,
@@ -1303,7 +1651,7 @@ mod tests {
             eprintln!("no engine resolvable; skipping");
             return;
         }
-        let names: Vec<String> = presets()
+        let names: Vec<String> = presets_sync()
             .into_iter()
             .map(|p| p["name"].as_str().unwrap_or_default().to_string())
             .collect();
@@ -1324,7 +1672,7 @@ mod tests {
         let dir = materialise_presets().expect("presets must materialise");
         let stray = dir.join(format!("zz-not-a-preset-{}.json", std::process::id()));
         std::fs::write(&stray, r#"{"rescore": {"classifier": "nn_torch"}}"#).unwrap();
-        let listed: Vec<String> = presets()
+        let listed: Vec<String> = presets_sync()
             .into_iter()
             .filter_map(|p| p["path"].as_str().map(str::to_string))
             .collect();
@@ -1342,7 +1690,7 @@ mod tests {
     fn presets_lists_something() {
         // The end-to-end version of the above, through the command the interface
         // actually calls. An empty list here is the blocker.
-        let list = presets();
+        let list = presets_sync();
         assert!(
             !list.is_empty(),
             "the interface must be offered at least one preset"
@@ -1354,5 +1702,71 @@ mod tests {
                 "{path} is offered but does not exist"
             );
         }
+    }
+
+    #[test]
+    fn classify_vendor_matches_thermo_label_and_needs() {
+        let base = std::env::temp_dir().join(format!("mumdia-classify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let raw_dir = base.join("waters.raw");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        let raw_file = base.join("thermo.raw");
+        std::fs::write(&raw_file, b"").unwrap();
+        let plain_d = base.join("plain.d");
+        std::fs::create_dir_all(&plain_d).unwrap();
+        let agilent_d = base.join("agilent.d");
+        std::fs::create_dir_all(agilent_d.join("AcqData")).unwrap();
+        let wiff = base.join("sciex.wiff");
+        let wiff2 = base.join("sciex.wiff2");
+        let mzml = base.join("run.mzML");
+
+        for path in [mzml, wiff, wiff2, raw_file, raw_dir, plain_d, agilent_d] {
+            let s = path.display().to_string();
+            let expected_needs = match thermo::needs(&s) {
+                thermo::Needs::Nothing => "Nothing",
+                thermo::Needs::ThermoParser => "ThermoParser",
+                thermo::Needs::Msconvert => "Msconvert",
+            };
+            assert_eq!(
+                classify_vendor(&s),
+                (thermo::label(&s), expected_needs),
+                "{s}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn needs_no_sidecar_of_and_converters_of_parse_one_doctor_report() {
+        let native_only = serde_json::json!({
+            "roles": [{"name": "deeplc", "required": false}],
+            "thermo": {"configured": "auto", "path": "/usr/bin/trfp", "detail": null},
+            "msconvert": {"configured": "/opt/msconvert", "path": null, "detail": "missing"}
+        });
+        assert_eq!(needs_no_sidecar_of(&native_only), Ok(true));
+        let conv = converters_of(&native_only);
+        assert_eq!(conv.thermo.configured, "auto");
+        assert_eq!(conv.thermo.path.as_deref(), Some("/usr/bin/trfp"));
+        assert!(!conv.thermo.explicit());
+        assert_eq!(conv.msconvert.configured, "/opt/msconvert");
+        assert_eq!(conv.msconvert.path, None);
+        assert_eq!(conv.msconvert.detail.as_deref(), Some("missing"));
+        assert!(conv.msconvert.explicit());
+
+        let with_sidecar = serde_json::json!({
+            "roles": [
+                {"name": "rescore", "required": false},
+                {"name": "deeplc", "required": true}
+            ]
+        });
+        assert_eq!(needs_no_sidecar_of(&with_sidecar), Ok(false));
+        let missing_conv = converters_of(&with_sidecar);
+        assert_eq!(missing_conv.thermo.configured, "");
+        assert_eq!(missing_conv.msconvert.path, None);
+
+        let missing_roles = serde_json::json!({});
+        assert!(needs_no_sidecar_of(&missing_roles).is_err());
     }
 }

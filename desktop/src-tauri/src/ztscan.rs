@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The ZT Scan recipe, compiled in like the other presets (see `main.rs`).
 pub const RECIPE: &str = include_str!("../../../configs/examples/ztscan.json");
@@ -25,8 +25,10 @@ pub const RECIPE: &str = include_str!("../../../configs/examples/ztscan.json");
 /// The imported-library recipe the ZT Scan recipe extends.
 pub const LIBRARY_RECIPE: &str = include_str!("../../../configs/examples/diann-library.json");
 
-/// Files probed at once. Each probe is an engine process that reads the mzML's index (about
-/// 0.7 GB for a 42 GB ZT Scan run) and its first [`PROBE_SPECTRA`] spectra (about 2 s).
+/// Files probed at once by [`probe_all_with`] (and the legacy-engine fallback when an older
+/// `mumdia` binary predates `--isolation-only`). Each legacy probe is an engine process that
+/// reads the mzML's index (about 0.7 GB for a 42 GB ZT Scan run) and its first
+/// [`PROBE_SPECTRA`] spectra (about 2 s).
 const PROBES_AT_ONCE: usize = 4;
 
 /// Spectra the probe reads from the head of each file: the sample `convert` decides its
@@ -35,14 +37,16 @@ const PROBES_AT_ONCE: usize = 4;
 pub const PROBE_SPECTRA: usize = 10_000;
 
 /// What the engine's isolation census says about one selected file.
-#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Probe {
     pub path: String,
     /// The `isolation` block of `mumdia peak-census` (`convert_refuses`,
     /// `scanning_quadrupole`, `suggested_half_width`, `layout`, ...); `None` for a file that
     /// was not probed (not an mzML) or could not be read.
+    #[serde(default)]
     pub isolation: Option<serde_json::Value>,
     /// Why the engine could not read the file, when it could not.
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -109,10 +113,176 @@ pub fn probe_all_with(
     out
 }
 
-/// Probe every selected mzML through the engine.
+/// Conservative character budget for one `mumdia peak-census --isolation-only` command line,
+/// leaving headroom below Windows' 32,767-character `CreateProcessW` limit. Any normal
+/// experiment fits in a single engine invocation.
+const MAX_BATCH_CMD_CHARS: usize = 24_000;
+
+/// Split `indices` (into `paths`) into chunks whose combined `--mzml <path>` arguments stay
+/// within `budget` characters, always placing at least one index in each chunk.
+fn batch_chunks<'a>(indices: &'a [usize], paths: &[String], budget: usize) -> Vec<&'a [usize]> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut used = 0usize;
+    for (pos, &idx) in indices.iter().enumerate() {
+        // Account for ` --mzml "<path>"` (flag, spaces, quotes, and path length).
+        let cost = paths[idx].len().saturating_add(12);
+        if pos > start && used.saturating_add(cost) > budget {
+            chunks.push(&indices[start..pos]);
+            start = pos;
+            used = cost;
+        } else {
+            used = used.saturating_add(cost);
+        }
+    }
+    if start < indices.len() {
+        chunks.push(&indices[start..]);
+    }
+    chunks
+}
+
+type BatchProbeFn<'a> = &'a dyn Fn(&[&str]) -> Result<Vec<Probe>, String>;
+
+/// Probe every mzML in `paths` by calling `batch` on each command-line-sized chunk of mzML
+/// paths, leaving non-mzML entries unprobed and preserving `paths` order.
+fn probe_all_batch_with(paths: &[String], budget: usize, batch: BatchProbeFn<'_>) -> Vec<Probe> {
+    let mut out: Vec<Probe> = paths
+        .iter()
+        .map(|p| Probe {
+            path: p.clone(),
+            ..Probe::default()
+        })
+        .collect();
+    let mzml_indices: Vec<usize> = paths
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| is_mzml(p))
+        .map(|(i, _)| i)
+        .collect();
+    if mzml_indices.is_empty() {
+        return out;
+    }
+    for chunk in batch_chunks(&mzml_indices, paths, budget) {
+        let chunk_paths: Vec<&str> = chunk.iter().map(|&i| paths[i].as_str()).collect();
+        match batch(&chunk_paths) {
+            Ok(results) if results.len() == chunk.len() => {
+                for (&idx, mut res) in chunk.iter().zip(results) {
+                    res.path = paths[idx].clone();
+                    out[idx] = res;
+                }
+            }
+            Ok(results) => {
+                let mut by_path: std::collections::HashMap<String, Probe> =
+                    results.into_iter().map(|r| (r.path.clone(), r)).collect();
+                for &idx in chunk {
+                    if let Some(mut res) = by_path.remove(&paths[idx]) {
+                        res.path = paths[idx].clone();
+                        out[idx] = res;
+                    } else {
+                        out[idx].error =
+                            Some("the engine returned an incomplete isolation census".into());
+                    }
+                }
+            }
+            Err(e) => {
+                for &idx in chunk {
+                    out[idx].error = Some(e.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fallback per-file `peak-census` for an older engine binary that predates
+/// `--isolation-only`, without `components::stamp_env` (mzML inputs need no managed Python
+/// environment or vendor converter).
+fn peak_census_no_env(
+    exe: &std::path::Path,
+    mzml: &str,
+    max_spectra: usize,
+) -> Result<serde_json::Value, String> {
+    let out = crate::engine::command(exe)
+        .args(["peak-census", "--mzml", mzml, "--max-spectra"])
+        .arg(max_spectra.to_string())
+        .output()
+        .map_err(|e| format!("could not run the engine: {e}"))?;
+    serde_json::from_slice(&out.stdout).map_err(|_| {
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("the engine could not read this mzML")
+            .trim()
+            .to_string()
+    })
+}
+
+/// Run one batched `mumdia peak-census --isolation-only` invocation without
+/// `components::stamp_env`: the head-only isolation census reads mzML files directly and
+/// touches no Python environment, vendor converter, cache, or temporary folder.
+fn probe_batch_engine(exe: &std::path::Path, mzmls: &[&str]) -> Result<Vec<Probe>, String> {
+    let mut cmd = crate::engine::command(exe);
+    cmd.args([
+        "peak-census",
+        "--isolation-only",
+        "--max-spectra",
+        &PROBE_SPECTRA.to_string(),
+    ]);
+    for p in mzmls {
+        cmd.arg("--mzml").arg(p);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("could not run the engine: {e}"))?;
+    if out.status.success() {
+        return serde_json::from_slice::<Vec<Probe>>(&out.stdout)
+            .map_err(|e| format!("could not parse engine isolation census: {e}"));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("--isolation-only") && stderr.contains("unexpected argument") {
+        let owned: Vec<String> = mzmls.iter().map(|s| (*s).to_string()).collect();
+        return Ok(probe_all_with(&owned, &|p: &str| {
+            peak_census_no_env(exe, p, PROBE_SPECTRA)
+        }));
+    }
+    Err(stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("the engine could not read these mzML files")
+        .trim()
+        .to_string())
+}
+
+/// Probe every selected mzML through the engine in a single batched `--isolation-only`
+/// invocation (chunked only if the command line would approach Windows' length limit),
+/// without stamping the Python/converter environment.
 pub fn probe_all(paths: &[String]) -> Vec<Probe> {
-    probe_all_with(paths, &|p: &str| {
-        crate::preflight::peak_census_of(p, PROBE_SPECTRA)
+    if !paths.iter().any(|p| is_mzml(p)) {
+        return paths
+            .iter()
+            .map(|p| Probe {
+                path: p.clone(),
+                ..Probe::default()
+            })
+            .collect();
+    }
+    let (exe, _) = match crate::engine::resolve() {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            return paths
+                .iter()
+                .map(|p| Probe {
+                    path: p.clone(),
+                    isolation: None,
+                    error: is_mzml(p).then(|| e.clone()),
+                })
+                .collect();
+        }
+    };
+    probe_all_batch_with(paths, MAX_BATCH_CMD_CHARS, &|chunk| {
+        probe_batch_engine(&exe, chunk)
     })
 }
 
@@ -272,5 +442,114 @@ mod tests {
             }
         );
         assert!(is_mzml("x.MZML") && !is_mzml("x.wiff2") && !is_mzml("x"));
+    }
+
+    #[test]
+    fn batch_probe_filters_mzmls_preserves_order_chunks_long_lists_and_propagates_errors() {
+        let paths: Vec<String> = [
+            "/d/v1.raw",
+            "/d/a.mzML",
+            "/d/b.mzml",
+            "/d/v2.d",
+            "/d/bad.mzML",
+            "/d/a.mzML",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mzml_indices = [1usize, 2, 4, 5];
+
+        let single_chunk = batch_chunks(&mzml_indices, &paths, MAX_BATCH_CMD_CHARS);
+        assert_eq!(single_chunk, vec![&mzml_indices[..]]);
+
+        // Costs: a.mzML=21, b.mzml=21, bad.mzML=23, a.mzML=21.
+        let split_chunks = batch_chunks(&mzml_indices, &paths, 42);
+        assert_eq!(
+            split_chunks,
+            vec![&[1usize, 2][..], &[4usize][..], &[5usize][..]]
+        );
+
+        let calls: std::cell::RefCell<Vec<Vec<String>>> = std::cell::RefCell::new(Vec::new());
+        let tag = std::cell::Cell::new(0u64);
+        let got = probe_all_batch_with(&paths, MAX_BATCH_CMD_CHARS, &|chunk| {
+            calls
+                .borrow_mut()
+                .push(chunk.iter().map(|s| (*s).to_string()).collect());
+            Ok(chunk
+                .iter()
+                .map(|&p| {
+                    if p.contains("bad") {
+                        Probe {
+                            path: p.to_string(),
+                            isolation: None,
+                            error: Some("no MS2 spectra".into()),
+                        }
+                    } else {
+                        let n = tag.get() + 1;
+                        tag.set(n);
+                        Probe {
+                            path: p.to_string(),
+                            isolation: Some(json!({"tag": n})),
+                            error: None,
+                        }
+                    }
+                })
+                .collect())
+        });
+        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(
+            calls.borrow()[0],
+            vec!["/d/a.mzML", "/d/b.mzml", "/d/bad.mzML", "/d/a.mzML"]
+        );
+        assert_eq!(
+            got.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
+            paths.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert!(got[0].isolation.is_none() && got[0].error.is_none());
+        assert_eq!(got[1].isolation.as_ref().unwrap()["tag"], 1);
+        assert_eq!(got[2].isolation.as_ref().unwrap()["tag"], 2);
+        assert!(got[3].isolation.is_none() && got[3].error.is_none());
+        assert!(got[4].isolation.is_none());
+        assert_eq!(got[4].error.as_deref(), Some("no MS2 spectra"));
+        assert_eq!(got[5].isolation.as_ref().unwrap()["tag"], 3);
+
+        // Multi-chunk run: error on the first chunk affects only its entries.
+        let chunk_calls = std::cell::Cell::new(0usize);
+        let chunked = probe_all_batch_with(&paths, 42, &|chunk| {
+            let i = chunk_calls.get();
+            chunk_calls.set(i + 1);
+            if i == 0 {
+                return Err("batch failed".into());
+            }
+            Ok(chunk
+                .iter()
+                .map(|&p| Probe {
+                    path: p.to_string(),
+                    isolation: Some(json!({"ok": true})),
+                    error: None,
+                })
+                .collect())
+        });
+        assert_eq!(chunk_calls.get(), 3);
+        assert_eq!(chunked[1].error.as_deref(), Some("batch failed"));
+        assert_eq!(chunked[2].error.as_deref(), Some("batch failed"));
+        assert_eq!(chunked[4].isolation.as_ref().unwrap()["ok"], true);
+        assert_eq!(chunked[5].isolation.as_ref().unwrap()["ok"], true);
+
+        // Incomplete result length falls back to path lookup and marks missing entries.
+        let short_paths = vec!["/d/a.mzML".to_string(), "/d/b.mzml".to_string()];
+        let incomplete = probe_all_batch_with(&short_paths, MAX_BATCH_CMD_CHARS, &|_| {
+            Ok(vec![Probe {
+                path: "/d/b.mzml".into(),
+                isolation: Some(json!({"ok": true})),
+                error: None,
+            }])
+        });
+        assert!(incomplete[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("incomplete"));
+        assert_eq!(incomplete[1].isolation.as_ref().unwrap()["ok"], true);
     }
 }

@@ -21,11 +21,12 @@
 //! feed that costs the engine nothing and works identically for a run this
 //! application started and one it is merely looking at.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -34,8 +35,25 @@ use crate::engine;
 
 /// How often the output directory is rescanned for stage reports.
 const POLL: Duration = Duration::from_millis(700);
+/// Upper bound for adaptive backoff when scanning a slow filesystem.
+const MAX_POLL: Duration = Duration::from_secs(10);
+/// Read buffer size for streaming stage report JSON files.
+const REPORT_BUF_BYTES: usize = 8 * 1024;
 /// Log lines kept in memory. The pane shows the tail; the full log is on disk.
 const LOG_TAIL: usize = 4000;
+/// Maximum byte budget for lines retained in memory in `Snapshot::log`.
+const LOG_TAIL_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum byte length of a single line kept in `Snapshot::log` (full line goes to disk).
+const UI_LOG_LINE_MAX_BYTES: usize = 16 * 1024;
+const UI_LOG_TRUNC_SUFFIX: &str = " …[line truncated; see mumdia-console.log]";
+/// Buffer size for `mumdia-console.log`.
+const RUN_LOG_BUF_BYTES: usize = 64 * 1024;
+/// Maximum interval between flushes of `mumdia-console.log`.
+const RUN_LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_millis(1500);
+#[cfg(unix)]
+const TERM_POLL: Duration = Duration::from_millis(50);
 
 /// The engine's whole output for a search, written into its results folder.
 ///
@@ -45,14 +63,66 @@ const LOG_TAIL: usize = 4000;
 /// found no training signal) was readable only by reproducing the run.
 pub const RUN_LOG_NAME: &str = "mumdia-console.log";
 
+/// Buffered writer for `mumdia-console.log` with periodic flushing and explicit close.
+///
+/// Wrapping the file in `Option` lets the waiter release the OS handle immediately once
+/// the child exits and `join_within` finishes (or times out), so a detached reader stuck
+/// on an orphaned pipe cannot keep the log file locked on Windows.
+struct RunLog {
+    writer: Option<BufWriter<std::fs::File>>,
+    last_flush: Instant,
+}
+
+impl RunLog {
+    fn write_line(&mut self, line: &str) {
+        let Some(w) = self.writer.as_mut() else {
+            return;
+        };
+        let _ = writeln!(w, "{line}");
+        if self.last_flush.elapsed() >= RUN_LOG_FLUSH_INTERVAL {
+            let _ = w.flush();
+            self.last_flush = Instant::now();
+        }
+    }
+
+    fn flush_if_due(&mut self) {
+        if self.last_flush.elapsed() < RUN_LOG_FLUSH_INTERVAL {
+            return;
+        }
+        if let Some(w) = self.writer.as_mut() {
+            let _ = w.flush();
+            self.last_flush = Instant::now();
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(mut w) = self.writer.take() {
+            let _ = w.flush();
+        }
+    }
+}
+
+/// Cap a single line kept in memory for the UI log pane; the full line goes to disk.
+fn truncate_ui_line(mut line: String) -> String {
+    if line.len() <= UI_LOG_LINE_MAX_BYTES {
+        return line;
+    }
+    let mut end = UI_LOG_LINE_MAX_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line.truncate(end);
+    line.push_str(UI_LOG_TRUNC_SUFFIX);
+    line
+}
+
 /// Open the run log for appending and write its header.
 ///
 /// An error when the results folder cannot take it. That used to be silent (`None`, and
 /// the search went on), but a folder that refuses a log file refuses the engine's
 /// artifacts too, and the engine then failed minutes in naming one artifact, with no log
 /// left to read. Refusing here says which folder, before anything starts.
-fn open_run_log(out_dir: &Path, command: &str) -> Result<Arc<Mutex<std::fs::File>>, String> {
-    use std::io::Write;
+fn open_run_log(out_dir: &Path, command: &str) -> Result<Arc<Mutex<RunLog>>, String> {
     let path = out_dir.join(RUN_LOG_NAME);
     let cannot = |e: std::io::Error| {
         format!(
@@ -60,21 +130,26 @@ fn open_run_log(out_dir: &Path, command: &str) -> Result<Arc<Mutex<std::fs::File
             path.display()
         )
     };
-    let mut f = std::fs::OpenOptions::new()
+    let f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .map_err(cannot)?;
+    let mut w = BufWriter::with_capacity(RUN_LOG_BUF_BYTES, f);
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     writeln!(
-        f,
+        w,
         "==== MuMDIA console run, started at unix time {started}\n==== {command}"
     )
     .map_err(cannot)?;
-    Ok(Arc::new(Mutex::new(f)))
+    w.flush().map_err(cannot)?;
+    Ok(Arc::new(Mutex::new(RunLog {
+        writer: Some(w),
+        last_flush: Instant::now(),
+    })))
 }
 
 /// The results folders of the runs in flight, by canonical path, each with the id of
@@ -303,7 +378,11 @@ pub struct Snapshot {
     /// Stages recorded at the experiment root rather than inside a run: the pooled
     /// rescore, quant and report that follow every per-file chain.
     pub root_stages: Vec<Stage>,
-    pub log: Vec<String>,
+    pub log: VecDeque<String>,
+    /// Monotonic count of lines pushed into `log` since the run started.
+    pub log_seq: u64,
+    #[serde(skip)]
+    log_bytes: usize,
     pub out_dir: String,
     /// The exact command line, so it can be shown, copied and reproduced.
     pub command: String,
@@ -333,14 +412,59 @@ pub struct Snapshot {
     pub run_names: Vec<String>,
 }
 
+impl Snapshot {
+    fn push_log(&mut self, line: String) {
+        self.log_bytes = self.log_bytes.saturating_add(line.len());
+        self.log_seq = self.log_seq.saturating_add(1);
+        self.log.push_back(line);
+        while self.log.len() > LOG_TAIL || (self.log_bytes > LOG_TAIL_BYTES && self.log.len() > 1) {
+            if let Some(evicted) = self.log.pop_front() {
+                self.log_bytes = self.log_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Delta view of a run's observable state for incremental polling.
+#[derive(Serialize, Clone, Debug)]
+pub struct SnapshotDelta {
+    pub id: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+    pub stages: Vec<Stage>,
+    pub runs_completed: usize,
+    pub active_run: Option<RunProgress>,
+    pub root_stages: Vec<Stage>,
+    pub log: Vec<String>,
+    pub log_seq: u64,
+    pub log_reset: bool,
+    pub out_dir: String,
+    pub command: String,
+    pub started_unix_ms: u64,
+    pub elapsed_ms: u64,
+    pub results: Option<Results>,
+    pub library_mode: bool,
+    pub experiment: bool,
+    pub cancel_requested: bool,
+    pub build_library: bool,
+    pub library: Option<serde_json::Value>,
+}
+
 pub struct Run {
     pub snapshot: Mutex<Snapshot>,
     /// Process id of the engine. On Unix this is also its process-group id, because
     /// it is spawned into a new group.
     pid: Mutex<Option<u32>>,
+    /// True once Unix `cmd.process_group(0)` took effect for the spawned child.
+    own_process_group: AtomicBool,
     cancelled: AtomicBool,
     /// The results-folder reservation, until `publish_exit` releases it.
     reservation: Mutex<Option<String>>,
+    /// Wakes the poller thread immediately once `publish_exit` publishes a terminal state.
+    exit_signal: (Mutex<bool>, Condvar),
 }
 
 impl Run {
@@ -355,6 +479,50 @@ impl Run {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    /// Return a delta snapshot containing only log lines appended after `since_log_seq`,
+    /// or the full retained tail with `log_reset = true` when the cursor is `None` or fell
+    /// behind ring-buffer eviction.
+    pub fn snapshot_since(&self, since_log_seq: Option<u64>) -> SnapshotDelta {
+        let s = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let (log, log_reset) = match since_log_seq {
+            None => (s.log.iter().cloned().collect(), true),
+            Some(cursor) if cursor >= s.log_seq => (Vec::new(), false),
+            Some(cursor) => {
+                let fresh = s.log_seq - cursor;
+                let len = s.log.len();
+                if fresh <= len as u64 {
+                    let skip = len - (fresh as usize);
+                    (s.log.iter().skip(skip).cloned().collect(), false)
+                } else {
+                    (s.log.iter().cloned().collect(), true)
+                }
+            }
+        };
+        SnapshotDelta {
+            id: s.id.clone(),
+            status: s.status.clone(),
+            exit_code: s.exit_code,
+            error: s.error.clone(),
+            stages: s.stages.clone(),
+            runs_completed: s.runs.len(),
+            active_run: s.runs.last().cloned(),
+            root_stages: s.root_stages.clone(),
+            log,
+            log_seq: s.log_seq,
+            log_reset,
+            out_dir: s.out_dir.clone(),
+            command: s.command.clone(),
+            started_unix_ms: s.started_unix_ms,
+            elapsed_ms: s.elapsed_ms,
+            results: s.results.clone(),
+            library_mode: s.library_mode,
+            experiment: s.experiment,
+            cancel_requested: s.cancel_requested,
+            build_library: s.build_library,
+            library: s.library.clone(),
+        }
     }
 
     /// Stop the run: record the intent, kill the process tree, then remove the rubble.
@@ -386,13 +554,35 @@ impl Run {
         // that arrives after the reap finds no pid.
         let guard = self.pid.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pid) = *guard {
-            kill_tree(pid);
+            let own_group = self.own_process_group.load(Ordering::SeqCst);
+            kill_tree_group(pid, own_group, false);
         }
         drop(guard);
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(self.snapshot().status.as_str(), "running" | "starting")
+        let s = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(s.status.as_str(), "running" | "starting")
+    }
+
+    pub fn active_out_dir(&self) -> Option<String> {
+        let s = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(s.status.as_str(), "running" | "starting").then(|| s.out_dir.clone())
+    }
+
+    fn run_names(&self) -> Vec<String> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run_names
+            .clone()
+    }
+
+    fn is_build_library(&self) -> bool {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .build_library
     }
 
     /// Forget the process id, under the lock a stop takes before it kills.
@@ -445,11 +635,11 @@ impl Run {
             // ownership of the folder.
             sweep_temp_files(out_dir);
         }
-        let stages = scan_stages(out_dir);
-        let runs = scan_runs(out_dir, &self.snapshot().run_names);
-        let root_stages = scan_root_stages(out_dir);
+        let order = self.run_names();
+        let order_index = build_order_index(&order);
+        let scan = scan_progress(out_dir, &order_index, &mut ProgressCache::default());
         let results = read_results(out_dir);
-        let library = if self.snapshot().build_library {
+        let library = if self.is_build_library() {
             crate::library::read(out_dir)
         } else {
             None
@@ -459,9 +649,9 @@ impl Run {
         // can start another into the same folder without being refused.
         self.release_reservation();
         self.set(|s| {
-            s.stages = stages;
-            s.runs = runs;
-            s.root_stages = root_stages;
+            s.stages = scan.stages;
+            s.runs = scan.runs;
+            s.root_stages = scan.root_stages;
             s.results = results;
             s.library = library;
             s.exit_code = outcome.as_ref().ok().and_then(|st| st.code());
@@ -474,6 +664,11 @@ impl Run {
             };
             s.status = status.into();
         });
+        {
+            let mut done = self.exit_signal.0.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            self.exit_signal.1.notify_all();
+        }
     }
 
     fn release_reservation(&self) {
@@ -509,7 +704,9 @@ fn new_run(id: &str, req: &Request, command: String, reservation: Option<String>
             stages: Vec::new(),
             runs: Vec::new(),
             root_stages: Vec::new(),
-            log: Vec::new(),
+            log: VecDeque::new(),
+            log_seq: 0,
+            log_bytes: 0,
             out_dir: req.out_dir.clone(),
             command,
             started_unix_ms: now_ms(),
@@ -527,8 +724,10 @@ fn new_run(id: &str, req: &Request, command: String, reservation: Option<String>
             },
         }),
         pid: Mutex::new(None),
+        own_process_group: AtomicBool::new(false),
         cancelled: AtomicBool::new(false),
         reservation: Mutex::new(reservation),
+        exit_signal: (Mutex::new(false), Condvar::new()),
     })
 }
 
@@ -539,8 +738,25 @@ fn new_run(id: &str, req: &Request, command: String, reservation: Option<String>
 /// tree at kill time and `kill` on a negative pid signals the whole group, so a
 /// Python worker the application never knew about is included either way.
 pub fn kill_tree(pid: u32) {
+    kill_tree_group(pid, false, false);
+}
+
+/// Kill a process (and its process group on Unix when verified safe).
+///
+/// When `own_group` is true, Unix knows the child was spawned with `process_group(0)`.
+/// When `leader_reaped` is true (post-`wait()` cleanup), Windows returns immediately
+/// because `taskkill /PID` is unsafe after PID reuse, and Unix checks `ps` to ensure
+/// `pid` has not been recycled as a new leader and at least one non-zombie member remains.
+pub(crate) fn kill_tree_group(pid: u32, own_group: bool, leader_reaped: bool) {
     #[cfg(windows)]
     {
+        let _ = own_group;
+        if leader_reaped {
+            // Never run taskkill after child.wait() returns: the PID may be reused
+            // (docs/31 F8). Windows Job Object cleanup requires Win32 FFI `unsafe`
+            // (`Win32_System_JobObjects` is not enabled) and remains gated.
+            return;
+        }
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("taskkill")
@@ -550,24 +766,34 @@ pub fn kill_tree(pid: u32) {
     }
     #[cfg(unix)]
     {
+        // Reject invalid/init/kernel pids and ourselves unconditionally.
+        if pid <= 1 || pid == std::process::id() {
+            return;
+        }
         // Signalling a process group is how the engine's Python workers get
         // included, and it is also how you kill everything you are running inside
         // if the group turns out to be your own. That is not hypothetical: an
         // earlier version of this function, exercised by its own test, terminated a
         // CI runner.
-        //
-        // So the group is verified before it is signalled. `Command::process_group`
-        // is asked for at spawn time, but if it did not take effect the child sits
-        // in OUR group, and a group kill would take down the application, the shell
-        // that started it, and on a shared machine whatever else shares that group.
-        // When the guard trips the child is still killed, just individually.
-        let target_pgid = pgid_of(pid);
         let own_pgid = pgid_of(std::process::id());
-        let group_is_safe = match (target_pgid, own_pgid) {
-            // A group of its own: signal the group, which is the whole point.
-            (Some(t), Some(o)) => t != o && t == pid,
-            // Unknown either way: do not guess with SIGKILL.
-            _ => false,
+        let group_is_safe = if leader_reaped {
+            if !own_group || own_pgid.is_none() || own_pgid == Some(pid) {
+                return;
+            }
+            let Some(members) = live_group_members(pid) else {
+                return;
+            };
+            // If `pid` itself appears as a member, the PID was recycled; if no live
+            // (non-zombie) members remain, there is nothing left to signal.
+            if members.leader_present || !members.has_live {
+                return;
+            }
+            true
+        } else {
+            match own_pgid {
+                Some(o) if o != pid => own_group || pgid_of(pid).is_some_and(|t| t == pid),
+                _ => false,
+            }
         };
         let target = if group_is_safe {
             format!("-{pid}")
@@ -579,10 +805,97 @@ pub fn kill_tree(pid: u32) {
         let _ = std::process::Command::new("kill")
             .args(["-TERM", &target])
             .status();
-        std::thread::sleep(Duration::from_millis(1500));
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &target])
-            .status();
+        if wait_for_exit(pid, group_is_safe, leader_reaped, TERM_GRACE) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &target])
+                .status();
+        }
+    }
+}
+
+#[cfg(unix)]
+struct GroupMembers {
+    leader_present: bool,
+    has_live: bool,
+}
+
+#[cfg(unix)]
+fn parse_live_group_members(pid: u32, stdout: &str) -> GroupMembers {
+    let mut leader_present = false;
+    let mut has_live = false;
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(member_str) = parts.next() else {
+            continue;
+        };
+        let Ok(member_pid) = member_str.parse::<u32>() else {
+            continue;
+        };
+        if member_pid == pid {
+            leader_present = true;
+        }
+        if parts.next().is_some_and(|stat| !stat.starts_with('Z')) {
+            has_live = true;
+        }
+    }
+    GroupMembers {
+        leader_present,
+        has_live,
+    }
+}
+
+#[cfg(unix)]
+fn live_group_members(pgid: u32) -> Option<GroupMembers> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "pid=,stat=", "-g", &pgid.to_string()])
+        .output()
+        .ok()?;
+    Some(parse_live_group_members(
+        pgid,
+        &String::from_utf8_lossy(&out.stdout),
+    ))
+}
+
+#[cfg(unix)]
+fn is_pid_live(pid: u32) -> bool {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+/// Poll until the target process or process group exits, up to `grace`.
+/// Returns `true` if live target(s) still remain and SIGKILL should be sent.
+#[cfg(unix)]
+fn wait_for_exit(pid: u32, is_group: bool, leader_reaped: bool, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        std::thread::sleep(TERM_POLL);
+        let still_live = if is_group {
+            match live_group_members(pid) {
+                Some(members) => {
+                    if leader_reaped && members.leader_present {
+                        // PID was recycled; abort immediately without sending SIGKILL.
+                        return false;
+                    }
+                    members.has_live
+                }
+                None => false,
+            }
+        } else {
+            is_pid_live(pid)
+        };
+        if !still_live {
+            return false;
+        }
+        if Instant::now() >= deadline {
+            return true;
+        }
     }
 }
 
@@ -890,12 +1203,22 @@ pub fn start(id: String, req: Request) -> Result<Arc<Run>, String> {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            if let Some(rl) = &run_log {
+                if let Ok(mut g) = rl.lock() {
+                    g.close();
+                }
+            }
             run.release_reservation();
             return Err(format!("could not start {}: {e}", exe.display()));
         }
     };
 
     let pid = child.id();
+    #[cfg(unix)]
+    let own_group = true;
+    #[cfg(not(unix))]
+    let own_group = false;
+    run.own_process_group.store(own_group, Ordering::SeqCst);
     {
         let mut p = run.pid.lock().unwrap_or_else(|e| e.into_inner());
         *p = Some(pid);
@@ -903,7 +1226,7 @@ pub fn start(id: String, req: Request) -> Result<Arc<Run>, String> {
         // kill. It is read here, under the lock `cancel` kills under, so the engine does
         // not run on behind a stop that was asked for.
         if run.cancelled.load(Ordering::SeqCst) {
-            kill_tree(pid);
+            kill_tree_group(pid, own_group, false);
         }
     }
     run.set(|s| s.status = "running".into());
@@ -921,7 +1244,7 @@ pub fn start(id: String, req: Request) -> Result<Arc<Run>, String> {
             .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
     ] {
         let Some(stream) = stream else { continue };
-        let run = Arc::clone(&run);
+        let run_weak = Arc::downgrade(&run);
         let run_log = run_log.clone();
         readers.push(std::thread::spawn(move || {
             // Lossy and to the end of the stream: the engine's Python workers inherit
@@ -929,18 +1252,14 @@ pub fn start(id: String, req: Request) -> Result<Arc<Run>, String> {
             // loop, close the pipe and make the worker's next write fail (issue #281).
             crate::childio::for_each_line_lossy(stream, |line| {
                 if let Some(f) = &run_log {
-                    use std::io::Write;
                     if let Ok(mut f) = f.lock() {
-                        let _ = writeln!(f, "{line}");
+                        f.write_line(&line);
                     }
                 }
-                run.set(|s| {
-                    s.log.push(line);
-                    if s.log.len() > LOG_TAIL {
-                        let drop = s.log.len() - LOG_TAIL;
-                        s.log.drain(0..drop);
-                    }
-                });
+                if let Some(run) = run_weak.upgrade() {
+                    let ui_line = truncate_ui_line(line);
+                    run.set(|s| s.push_log(ui_line));
+                }
             });
         }));
     }
@@ -949,21 +1268,24 @@ pub fn start(id: String, req: Request) -> Result<Arc<Run>, String> {
     {
         let run = Arc::clone(&run);
         let out_dir = PathBuf::from(&req.out_dir);
+        let run_log = run_log.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let order = run.snapshot().run_names;
+            let order = run.run_names();
+            let order_index = build_order_index(&order);
+            let mut cache = ProgressCache::default();
             loop {
-                let stages = scan_stages(&out_dir);
-                let runs = scan_runs(&out_dir, &order);
-                let root_stages = scan_root_stages(&out_dir);
+                let scan_started = Instant::now();
+                let scan = scan_progress(&out_dir, &order_index, &mut cache);
+                let scan_elapsed = scan_started.elapsed();
                 // Written only while the run is still active, under the snapshot lock:
                 // once `publish_exit` has published, a scan that was in flight must not
                 // replace the finished snapshot's stages with whatever the folder holds
                 // now, which may already be a later run's contents (docs/30).
                 let still_active = run.set_if_active(|s| {
-                    s.stages = stages;
-                    s.runs = runs;
-                    s.root_stages = root_stages;
+                    s.stages = scan.stages;
+                    s.runs = scan.runs;
+                    s.root_stages = scan.root_stages;
                     s.elapsed_ms = started.elapsed().as_millis() as u64;
                 });
                 if !still_active {
@@ -973,7 +1295,24 @@ pub fn start(id: String, req: Request) -> Result<Arc<Run>, String> {
                     // have not been filled in yet.
                     break;
                 }
-                std::thread::sleep(POLL);
+                if let Some(rl) = &run_log {
+                    if let Ok(mut g) = rl.lock() {
+                        g.flush_if_due();
+                    }
+                }
+                let sleep_for = POLL.max(scan_elapsed.saturating_mul(4)).min(MAX_POLL);
+                let done = run.exit_signal.0.lock().unwrap_or_else(|e| e.into_inner());
+                if *done {
+                    break;
+                }
+                let (done, _) = run
+                    .exit_signal
+                    .1
+                    .wait_timeout(done, sleep_for)
+                    .unwrap_or_else(|e| e.into_inner());
+                if *done {
+                    break;
+                }
             }
         });
     }
@@ -982,15 +1321,31 @@ pub fn start(id: String, req: Request) -> Result<Arc<Run>, String> {
     {
         let run = Arc::clone(&run);
         let out_dir = PathBuf::from(&req.out_dir);
+        let run_log_closer = run_log;
         std::thread::spawn(move || {
             let outcome = child.wait();
             // Before anything else: the pid is reusable from here (docs/31 F8).
             run.retire_pid();
+            let abnormal =
+                run.cancelled.load(Ordering::SeqCst) || !matches!(&outcome, Ok(st) if st.success());
+            #[cfg(unix)]
+            if abnormal {
+                let own_group = run.own_process_group.load(Ordering::SeqCst);
+                kill_tree_group(pid, own_group, true);
+            }
+            #[cfg(not(unix))]
+            let _ = abnormal;
             // Then the readers, briefly: a failed run's error is the last line of its
             // log, and the engine's last line can still be in the pipe when `wait`
             // returns. Bounded, because a worker the engine left behind holds the pipe
             // open for as long as it lives.
             crate::childio::join_within(readers, crate::childio::DRAIN_GRACE);
+            // Flush and drop the log file handle before marking the run terminal so
+            // `mumdia-console.log` is never left locked on Windows by a detached reader.
+            if let Some(rl) = &run_log_closer {
+                let mut g = rl.lock().unwrap_or_else(|e| e.into_inner());
+                g.close();
+            }
             run.publish_exit(outcome, &out_dir);
         });
     }
@@ -1261,50 +1616,333 @@ pub fn history_list(dirs: &[String], running: &[String]) -> Vec<HistoryItem> {
     out
 }
 
-/// Fold every `*.report.json` under `dir` into one row per producing stage.
-/// Per-file progress for an experiment, or an empty list for a single run.
-///
-/// A subdirectory counts as a run when it holds at least one artifact report. Ordering
-/// is the engine's own: the names in `order` (the experiment's run names, in input order)
-/// first, in that order; then `r0`, `r1`, ... numerically rather than lexically, so `r10`
-/// does not land between `r1` and `r2` (an experiment under `experiment.run_naming =
-/// "index"`); then any other name (`first_pass`, `second_pass`) by itself, so the pass that
-/// follows the per-file chains stays last.
-fn scan_runs(dir: &Path, order: &[String]) -> Vec<RunProgress> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut runs: Vec<RunProgress> = Vec::new();
-    for e in entries.flatten() {
-        let path = e.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let stages = scan_stages(&path);
-        if stages.is_empty() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        runs.push(RunProgress {
-            name: name.to_string(),
-            stages,
-        });
-    }
-    runs.sort_by_key(|r| run_order(&r.name, order));
-    runs
+/// Minimal streaming projection of `<artifact>.report.json`.
+/// Skips `params`, `stats`, and large nested arrays without building a JSON DOM.
+#[derive(Deserialize)]
+struct StageReport {
+    #[serde(default)]
+    stage: Option<String>,
+    #[serde(default, deserialize_with = "lenient_u64")]
+    rows: u64,
+    #[serde(default, deserialize_with = "lenient_u64")]
+    elapsed_ms: u64,
 }
 
-/// Sort key for a run directory: its position in `order`, then the numeric suffix of
-/// `r<N>`, then the name.
-fn run_order(name: &str, order: &[String]) -> (usize, u64, String) {
-    let at = order.iter().position(|o| o == name).unwrap_or(usize::MAX);
+/// Deserialize a JSON field as `u64`, matching `serde_json::Value::as_u64().unwrap_or(0)`
+/// except saturating `u128` values (the engine writes `elapsed_ms: u128`) to `u64::MAX`.
+fn lenient_u64<'de, D>(de: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON value convertible to u64")
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<u64, E> {
+            Ok(v)
+        }
+
+        fn visit_u128<E>(self, v: u128) -> Result<u64, E> {
+            Ok(u64::try_from(v).unwrap_or(u64::MAX))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<u64, E> {
+            Ok(u64::try_from(v).unwrap_or(0))
+        }
+
+        fn visit_i128<E>(self, v: i128) -> Result<u64, E> {
+            Ok(u64::try_from(v).unwrap_or(0))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<u64, E> {
+            // `serde_json` without `arbitrary_precision` delivers JSON integers > u64::MAX
+            // via `visit_f64`; saturate those to `u64::MAX`, while keeping normal floats as 0.
+            if v.is_finite() && v >= (u64::MAX as f64) {
+                Ok(u64::MAX)
+            } else {
+                Ok(0)
+            }
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> Result<u64, E> {
+            Ok(0)
+        }
+
+        fn visit_str<E>(self, _v: &str) -> Result<u64, E> {
+            Ok(0)
+        }
+
+        fn visit_bytes<E>(self, _v: &[u8]) -> Result<u64, E> {
+            Ok(0)
+        }
+
+        fn visit_unit<E>(self) -> Result<u64, E> {
+            Ok(0)
+        }
+
+        fn visit_none<E>(self) -> Result<u64, E> {
+            Ok(0)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<u64, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(0)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<u64, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(0)
+        }
+    }
+
+    de.deserialize_any(Visitor)
+}
+
+#[derive(Clone)]
+struct StageEntry {
+    stage: String,
+    rows: u64,
+    elapsed_ms: u64,
+}
+
+struct CachedReport {
+    modified: SystemTime,
+    len: u64,
+    entry: Option<StageEntry>,
+    gen: u64,
+}
+
+#[derive(Default)]
+struct ProgressCache {
+    reports: HashMap<PathBuf, CachedReport>,
+    gen: u64,
+}
+
+#[derive(Default)]
+struct ProgressScan {
+    stages: Vec<Stage>,
+    runs: Vec<RunProgress>,
+    root_stages: Vec<Stage>,
+}
+
+fn is_report_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".report.json"))
+}
+
+/// Read and parse one `*.report.json`, reusing the cached entry when `(mtime, len)`
+/// matches. Transient I/O errors are never cached so the next poll retries them.
+fn read_report_cached(
+    path: &Path,
+    entry_meta: Option<std::fs::Metadata>,
+    cache: &mut ProgressCache,
+) -> Option<StageEntry> {
+    if !is_report_file(path) {
+        return None;
+    }
+    let stamp = entry_meta
+        .or_else(|| std::fs::metadata(path).ok())
+        .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+    if let Some((mtime, len)) = stamp {
+        if let Some(cached) = cache.reports.get_mut(path) {
+            if cached.modified == mtime && cached.len == len {
+                cached.gen = cache.gen;
+                return cached.entry.clone();
+            }
+        }
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::with_capacity(REPORT_BUF_BYTES, file);
+    let entry = match serde_json::from_reader::<_, StageReport>(reader) {
+        Err(e) if e.is_io() => return None,
+        Err(_) => None,
+        Ok(StageReport {
+            stage: Some(stage),
+            rows,
+            elapsed_ms,
+        }) => Some(StageEntry {
+            stage,
+            rows,
+            elapsed_ms,
+        }),
+        Ok(StageReport { stage: None, .. }) => None,
+    };
+    if let Some((mtime, len)) = stamp {
+        cache.reports.insert(
+            path.to_path_buf(),
+            CachedReport {
+                modified: mtime,
+                len,
+                entry: entry.clone(),
+                gen: cache.gen,
+            },
+        );
+    }
+    entry
+}
+
+fn accumulate_entry(entry: &StageEntry, by_stage: &mut BTreeMap<String, Stage>) {
+    if let Some(st) = by_stage.get_mut(&entry.stage) {
+        st.rows += entry.rows;
+        st.elapsed_ms += entry.elapsed_ms;
+        st.artifacts += 1;
+        return;
+    }
+    by_stage.insert(
+        entry.stage.clone(),
+        Stage {
+            name: entry.stage.clone(),
+            rows: entry.rows,
+            elapsed_ms: entry.elapsed_ms,
+            artifacts: 1,
+        },
+    );
+}
+
+fn build_order_index(order: &[String]) -> HashMap<&str, usize> {
+    let mut idx = HashMap::with_capacity(order.len());
+    for (i, name) in order.iter().enumerate() {
+        idx.entry(name.as_str()).or_insert(i);
+    }
+    idx
+}
+
+/// Sort key for a run directory: its position in `order_index`, then the numeric suffix
+/// of `r<N>`, then the name.
+fn run_order_key<'a>(name: &'a str, order_index: &HashMap<&str, usize>) -> (usize, u64, &'a str) {
+    let at = order_index.get(name).copied().unwrap_or(usize::MAX);
     let n = name
         .strip_prefix('r')
         .and_then(|rest| rest.parse::<u64>().ok())
         .unwrap_or(u64::MAX);
-    (at, n, name.to_string())
+    (at, n, name)
+}
+
+/// Fold every `*.report.json` under `dir` in a single pass into overall stages,
+/// per-file run progress, and root stages, reusing unchanged reports from `cache`.
+///
+/// A subdirectory counts as a run when it holds at least one artifact report. Ordering
+/// is the engine's own: the names in `order_index` (the experiment's run names, in input
+/// order) first, in that order; then `r0`, `r1`, ... numerically rather than lexically,
+/// so `r10` does not land between `r1` and `r2` (an experiment under
+/// `experiment.run_naming = "index"`); then any other name (`first_pass`, `second_pass`)
+/// by itself, so the pass that follows the per-file chains stays last.
+fn scan_progress(
+    dir: &Path,
+    order_index: &HashMap<&str, usize>,
+    cache: &mut ProgressCache,
+) -> ProgressScan {
+    cache.gen = cache.gen.wrapping_add(1);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return ProgressScan::default();
+    };
+    let mut had_dir_error = false;
+    let mut all_by_stage: BTreeMap<String, Stage> = BTreeMap::new();
+    let mut root_by_stage: BTreeMap<String, Stage> = BTreeMap::new();
+    let mut runs: Vec<RunProgress> = Vec::new();
+
+    for e in entries {
+        let Ok(e) = e else {
+            had_dir_error = true;
+            continue;
+        };
+        let path = e.path();
+        let (is_dir, is_file, is_symlink) = match e.file_type() {
+            Ok(ft) if ft.is_symlink() => (path.is_dir(), path.is_file(), true),
+            Ok(ft) => (ft.is_dir(), ft.is_file(), false),
+            Err(_) => {
+                had_dir_error = true;
+                continue;
+            }
+        };
+        if is_file && is_report_file(&path) {
+            let meta = if is_symlink { None } else { e.metadata().ok() };
+            if let Some(entry) = read_report_cached(&path, meta, cache) {
+                accumulate_entry(&entry, &mut root_by_stage);
+                accumulate_entry(&entry, &mut all_by_stage);
+            }
+        } else if is_dir {
+            let mut run_by_stage: BTreeMap<String, Stage> = BTreeMap::new();
+            let mut stack = vec![path.clone()];
+            while let Some(d) = stack.pop() {
+                let Ok(sub_entries) = std::fs::read_dir(&d) else {
+                    had_dir_error = true;
+                    continue;
+                };
+                for se in sub_entries {
+                    let Ok(se) = se else {
+                        had_dir_error = true;
+                        continue;
+                    };
+                    let sp = se.path();
+                    let (sub_is_dir, sub_is_file, sub_is_symlink) = match se.file_type() {
+                        Ok(ft) if ft.is_symlink() => (sp.is_dir(), sp.is_file(), true),
+                        Ok(ft) => (ft.is_dir(), ft.is_file(), false),
+                        Err(_) => {
+                            had_dir_error = true;
+                            continue;
+                        }
+                    };
+                    if sub_is_dir {
+                        stack.push(sp);
+                    } else if sub_is_file && is_report_file(&sp) {
+                        let meta = if sub_is_symlink {
+                            None
+                        } else {
+                            se.metadata().ok()
+                        };
+                        if let Some(entry) = read_report_cached(&sp, meta, cache) {
+                            accumulate_entry(&entry, &mut run_by_stage);
+                            accumulate_entry(&entry, &mut all_by_stage);
+                        }
+                    }
+                }
+            }
+            if !run_by_stage.is_empty() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    runs.push(RunProgress {
+                        name: name.to_string(),
+                        stages: run_by_stage.into_values().collect(),
+                    });
+                }
+            }
+        }
+    }
+
+    runs.sort_by(|a, b| {
+        run_order_key(&a.name, order_index).cmp(&run_order_key(&b.name, order_index))
+    });
+    if !had_dir_error {
+        let gen = cache.gen;
+        cache.reports.retain(|_, v| v.gen == gen);
+    }
+
+    ProgressScan {
+        stages: all_by_stage.into_values().collect(),
+        runs,
+        root_stages: root_by_stage.into_values().collect(),
+    }
+}
+
+#[cfg(test)]
+fn scan_runs(dir: &Path, order: &[String]) -> Vec<RunProgress> {
+    let order_index = build_order_index(order);
+    scan_progress(dir, &order_index, &mut ProgressCache::default()).runs
 }
 
 /// Names the engine's experiment root reserves; a derived name that matches gets `_run`.
@@ -1436,54 +2074,14 @@ fn default_run_names(inputs: &[String]) -> Vec<String> {
 }
 
 /// Stages whose reports sit directly in `dir`, not inside a run subdirectory.
+#[cfg(test)]
 fn scan_root_stages(dir: &Path) -> Vec<Stage> {
-    let mut by_stage: BTreeMap<String, Stage> = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    for e in entries.flatten() {
-        let f = e.path();
-        if !f.is_file() {
-            continue;
-        }
-        accumulate_stage(&f, &mut by_stage);
-    }
-    by_stage.into_values().collect()
+    scan_progress(dir, &HashMap::new(), &mut ProgressCache::default()).root_stages
 }
 
-/// Fold one `*.report.json` into `by_stage`, ignoring anything unreadable.
-fn accumulate_stage(f: &Path, by_stage: &mut BTreeMap<String, Stage>) {
-    if !f
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".report.json"))
-    {
-        return;
-    }
-    let Ok(text) = std::fs::read_to_string(f) else {
-        return;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return;
-    };
-    let Some(stage) = v.get("stage").and_then(|s| s.as_str()) else {
-        return;
-    };
-    let e = by_stage.entry(stage.to_string()).or_insert_with(|| Stage {
-        name: stage.to_string(),
-        ..Default::default()
-    });
-    e.rows += v.get("rows").and_then(|r| r.as_u64()).unwrap_or(0);
-    e.elapsed_ms += v.get("elapsed_ms").and_then(|r| r.as_u64()).unwrap_or(0);
-    e.artifacts += 1;
-}
-
+#[cfg(test)]
 fn scan_stages(dir: &Path) -> Vec<Stage> {
-    let mut by_stage: BTreeMap<String, Stage> = BTreeMap::new();
-    for f in walk(dir) {
-        accumulate_stage(&f, &mut by_stage);
-    }
-    by_stage.into_values().collect()
+    scan_progress(dir, &HashMap::new(), &mut ProgressCache::default()).stages
 }
 
 /// Read the results panel out of the scored table's report.
@@ -1634,7 +2232,7 @@ mod tests {
         // anything. The waiter used to publish `failed` here, with the last log line
         // as the error, and `cancel` then left that terminal status alone.
         let (run, dir) = running("cancel_first");
-        run.set(|s| s.log.push("thread 'main' panicked".into()));
+        run.set(|s| s.push_log("thread 'main' panicked".into()));
         run.cancelled.store(true, Ordering::SeqCst);
         run.publish_exit(Ok(exit_status(1)), &dir);
         let s = run.snapshot();
@@ -1646,7 +2244,7 @@ mod tests {
     #[test]
     fn a_run_that_failed_on_its_own_stays_failed_when_stop_arrives_late() {
         let (run, dir) = running("failed_first");
-        run.set(|s| s.log.push("Error: no such file".into()));
+        run.set(|s| s.push_log("Error: no such file".into()));
         run.publish_exit(Ok(exit_status(1)), &dir);
         run.cancel();
         let s = run.snapshot();
@@ -2259,6 +2857,377 @@ mod tests {
         assert!(!kill.is_file(), "the temp file must go");
         assert!(!kill_nested.is_file(), "the sweep must recurse");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_cache_reuses_unchanged_reports_and_reloads_on_change() {
+        let dir = scratch("progress_cache");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let report_path = dir.join("a.parquet.report.json");
+        std::fs::write(
+            &report_path,
+            r#"{"stage":"extract","rows":10,"elapsed_ms":1}"#,
+        )
+        .unwrap();
+
+        let mut cache = ProgressCache::default();
+        let s1 = scan_progress(&dir, &HashMap::new(), &mut cache);
+        assert_eq!(s1.root_stages.len(), 1);
+        assert_eq!(s1.root_stages[0].rows, 10);
+        assert_eq!(cache.reports.len(), 1);
+
+        // Mutate cached entry in memory to prove unchanged `(mtime, len)` skips reparsing.
+        cache
+            .reports
+            .get_mut(&report_path)
+            .unwrap()
+            .entry
+            .as_mut()
+            .unwrap()
+            .rows = 777;
+        let s2 = scan_progress(&dir, &HashMap::new(), &mut cache);
+        assert_eq!(s2.root_stages[0].rows, 777);
+
+        // Overwrite with different length so the cache must reload from disk.
+        std::fs::write(
+            &report_path,
+            r#"{"stage":"extract","rows":123456,"elapsed_ms":99}"#,
+        )
+        .unwrap();
+        let s3 = scan_progress(&dir, &HashMap::new(), &mut cache);
+        assert_eq!(s3.root_stages[0].rows, 123456);
+        assert_eq!(s3.root_stages[0].elapsed_ms, 99);
+
+        // Missing root returns empty without evicting previously cached reports.
+        let missing = dir.join("does_not_exist");
+        let sm = scan_progress(&missing, &HashMap::new(), &mut cache);
+        assert!(sm.stages.is_empty() && sm.runs.is_empty() && sm.root_stages.is_empty());
+        assert_eq!(cache.reports.len(), 1);
+
+        // Deleting the report file drops its stale cache entry on the next clean scan.
+        std::fs::remove_file(&report_path).unwrap();
+        let s4 = scan_progress(&dir, &HashMap::new(), &mut cache);
+        assert!(s4.stages.is_empty());
+        assert!(cache.reports.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_report_deserialization_matches_value_semantics() {
+        let dir = scratch("stage_report_de");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let parse = |name: &str, body: &str| -> Option<StageEntry> {
+            let p = dir.join(format!("{name}.report.json"));
+            std::fs::write(&p, body).unwrap();
+            let mut cache = ProgressCache::default();
+            read_report_cached(&p, None, &mut cache)
+        };
+
+        assert!(parse("empty", "{}").is_none());
+        assert!(parse("bad_stage", r#"{"stage": 123}"#).is_none());
+
+        let e = parse(
+            "null_and_bad",
+            r#"{"stage": "extract", "rows": null, "elapsed_ms": "bad"}"#,
+        )
+        .expect("valid stage with lenient numbers");
+        assert_eq!((e.stage.as_str(), e.rows, e.elapsed_ms), ("extract", 0, 0));
+
+        let e = parse(
+            "seq_and_map",
+            r#"{"stage": "extract", "rows": [1, 2, {"k": "v"}], "elapsed_ms": {"nested": true}}"#,
+        )
+        .expect("seq/map drained safely");
+        assert_eq!((e.stage.as_str(), e.rows, e.elapsed_ms), ("extract", 0, 0));
+
+        let e = parse(
+            "neg_and_float",
+            r#"{"stage": "extract", "rows": -5, "elapsed_ms": 1.5}"#,
+        )
+        .expect("negative/float coerce to 0");
+        assert_eq!((e.stage.as_str(), e.rows, e.elapsed_ms), ("extract", 0, 0));
+
+        let e = parse(
+            "u128_and_extras",
+            r#"{"stage": "extract", "rows": 42, "elapsed_ms": 999999999999999999999, "params": {"a": 1}, "stats": {"b": 2}, "competed_inputs": [1, 2, 3]}"#,
+        )
+        .expect("u128 saturates and extras ignored");
+        assert_eq!(
+            (e.stage.as_str(), e.rows, e.elapsed_ms),
+            ("extract", 42, u64::MAX)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_pass_scan_matches_root_runs_and_all_stages() {
+        let dir = scratch("single_pass_scan");
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |rel: &str, body: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        write(
+            "r0/a.report.json",
+            r#"{"stage":"convert","rows":5,"elapsed_ms":2}"#,
+        );
+        write(
+            "r2/a.report.json",
+            r#"{"stage":"extract","rows":7,"elapsed_ms":3}"#,
+        );
+        write(
+            "r10/a.report.json",
+            r#"{"stage":"extract","rows":11,"elapsed_ms":4}"#,
+        );
+        write(
+            "Z_sample/a.report.json",
+            r#"{"stage":"compete","rows":13,"elapsed_ms":5}"#,
+        );
+        write(
+            "first_pass/a.report.json",
+            r#"{"stage":"rescore","rows":17,"elapsed_ms":6}"#,
+        );
+        write(
+            "second_pass/Z_sample/a.report.json",
+            r#"{"stage":"extract","rows":19,"elapsed_ms":7}"#,
+        );
+        write(
+            "scored_combined.parquet.report.json",
+            r#"{"stage":"rescore","rows":23,"elapsed_ms":8}"#,
+        );
+        write("empty_sub/bad.report.json", "{}");
+
+        // Duplicate entry in `order`: first index (0) wins.
+        let order = vec![
+            "Z_sample".to_string(),
+            "r10".to_string(),
+            "Z_sample".to_string(),
+        ];
+        let idx = build_order_index(&order);
+        let scan = scan_progress(&dir, &idx, &mut ProgressCache::default());
+
+        fn stage_tuples(xs: &[Stage]) -> Vec<(&str, u64, u64, usize)> {
+            xs.iter()
+                .map(|s| (s.name.as_str(), s.rows, s.elapsed_ms, s.artifacts))
+                .collect()
+        }
+        type StageTuple<'a> = (&'a str, u64, u64, usize);
+        type RunTuple<'a> = (&'a str, Vec<StageTuple<'a>>);
+        fn run_tuples(xs: &[RunProgress]) -> Vec<RunTuple<'_>> {
+            xs.iter()
+                .map(|r| (r.name.as_str(), stage_tuples(&r.stages)))
+                .collect()
+        }
+
+        assert_eq!(stage_tuples(&scan.stages), stage_tuples(&scan_stages(&dir)));
+        assert_eq!(
+            stage_tuples(&scan.root_stages),
+            stage_tuples(&scan_root_stages(&dir))
+        );
+        assert_eq!(run_tuples(&scan.runs), run_tuples(&scan_runs(&dir, &order)));
+        assert_eq!(
+            scan.runs
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Z_sample", "r10", "r0", "r2", "first_pass", "second_pass"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_ring_buffer_enforces_line_cap_byte_budget_and_truncates_long_lines() {
+        let (run, dir) = running("ring_buffer");
+        run.set(|s| {
+            for i in 0..(LOG_TAIL + 5) {
+                s.push_log(format!("l{i}"));
+            }
+            assert_eq!(s.log.len(), LOG_TAIL);
+            assert_eq!(s.log.front().map(String::as_str), Some("l5"));
+            assert_eq!(s.log_seq, (LOG_TAIL + 5) as u64);
+        });
+
+        let (run2, dir2) = running("ring_bytes");
+        let half = "a".repeat(LOG_TAIL_BYTES / 2);
+        run2.set(|s| {
+            for _ in 0..4 {
+                s.push_log(half.clone());
+            }
+            assert!(s.log_bytes <= LOG_TAIL_BYTES);
+            assert_eq!(s.log.len(), 2);
+            assert_eq!(s.log_seq, 4);
+        });
+
+        // A single oversized line is kept so `publish_exit` never loses the final error line.
+        let (run3, dir3) = running("ring_single_big");
+        let big = "b".repeat(LOG_TAIL_BYTES + 100);
+        run3.set(|s| {
+            s.push_log(big.clone());
+            assert_eq!(s.log.len(), 1);
+            assert_eq!(s.log_bytes, big.len());
+            assert_eq!(s.log_seq, 1);
+        });
+
+        // Multi-byte UTF-8 (`µ`, `é`) straddling the 16 KiB boundary truncates cleanly.
+        let mut utf8 = "x".repeat(UI_LOG_LINE_MAX_BYTES - 1);
+        utf8.push('µ');
+        utf8.push('é');
+        utf8.push_str("tail");
+        let truncated = truncate_ui_line(utf8);
+        assert!(truncated.ends_with(UI_LOG_TRUNC_SUFFIX));
+        let prefix = truncated.strip_suffix(UI_LOG_TRUNC_SUFFIX).unwrap();
+        assert!(prefix.len() <= UI_LOG_LINE_MAX_BYTES);
+        assert!(!prefix.contains('µ'));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn snapshot_since_returns_deltas_and_signals_reset_on_eviction() {
+        let (run, dir) = running("snapshot_since");
+        assert!(run.is_active());
+        assert_eq!(
+            run.active_out_dir().as_deref(),
+            Some(dir.display().to_string().as_str())
+        );
+
+        run.set(|s| {
+            s.runs.push(RunProgress {
+                name: "r0".into(),
+                stages: Vec::new(),
+            });
+            s.runs.push(RunProgress {
+                name: "r1".into(),
+                stages: Vec::new(),
+            });
+            for i in 0..3 {
+                s.push_log(format!("line-{i}"));
+            }
+        });
+
+        let d0 = run.snapshot_since(None);
+        assert!(d0.log_reset);
+        assert_eq!(d0.log, vec!["line-0", "line-1", "line-2"]);
+        assert_eq!(d0.log_seq, 3);
+        assert_eq!(d0.runs_completed, 2);
+        assert_eq!(d0.active_run.as_ref().map(|r| r.name.as_str()), Some("r1"));
+
+        let d_same = run.snapshot_since(Some(d0.log_seq));
+        assert!(!d_same.log_reset);
+        assert!(d_same.log.is_empty());
+        assert_eq!(d_same.log_seq, 3);
+
+        run.set(|s| {
+            for i in 3..6 {
+                s.push_log(format!("line-{i}"));
+            }
+        });
+        let d_inc = run.snapshot_since(Some(3));
+        assert!(!d_inc.log_reset);
+        assert_eq!(d_inc.log, vec!["line-3", "line-4", "line-5"]);
+        assert_eq!(d_inc.log_seq, 6);
+
+        // Line-cap eviction resets cursor.
+        run.set(|s| {
+            for i in 0..(LOG_TAIL + 5) {
+                s.push_log(format!("evict-{i}"));
+            }
+        });
+        let d_evict = run.snapshot_since(Some(6));
+        assert!(d_evict.log_reset);
+        assert_eq!(d_evict.log.len(), LOG_TAIL);
+        assert_eq!(d_evict.log_seq, (6 + LOG_TAIL + 5) as u64);
+
+        // Byte-budget eviction also resets cursor.
+        let (run2, dir2) = running("snapshot_since_bytes");
+        let chunk = "c".repeat(LOG_TAIL_BYTES / 2);
+        run2.set(|s| {
+            for _ in 0..4 {
+                s.push_log(chunk.clone());
+            }
+        });
+        let d_bytes = run2.snapshot_since(Some(1));
+        assert!(d_bytes.log_reset);
+        assert_eq!(d_bytes.log.len(), 2);
+        assert_eq!(d_bytes.log_seq, 4);
+
+        run.publish_exit(Ok(exit_status(0)), &dir);
+        assert!(!run.is_active());
+        assert_eq!(run.active_out_dir(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn run_log_flushes_and_closes_handle_for_reading_and_deletion() {
+        let dir = scratch("run_log_close");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(RUN_LOG_NAME);
+        let long_line = "L".repeat(UI_LOG_LINE_MAX_BYTES + 200);
+
+        let rl = open_run_log(&dir, "mumdia run --test").unwrap();
+        {
+            let mut g = rl.lock().unwrap();
+            g.write_line("short line");
+            g.write_line(&long_line);
+            g.close();
+            // Writes after close are safe no-ops.
+            g.write_line("after close");
+        }
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("short line"));
+        assert!(content.contains(&long_line));
+        assert!(!content.contains("after close"));
+        // File handle must already be released (important on Windows).
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_live_group_members_excludes_zombies_and_detects_leader() {
+        let mixed = parse_live_group_members(5000, "5000 Z\n5001 S\n");
+        assert!(mixed.leader_present);
+        assert!(mixed.has_live);
+
+        let only_zombie = parse_live_group_members(5000, "5000 Z\n5001 Z+\n");
+        assert!(only_zombie.leader_present);
+        assert!(!only_zombie.has_live);
+
+        let recycled = parse_live_group_members(5000, "5000 Ss\n");
+        assert!(recycled.leader_present);
+        assert!(recycled.has_live);
+
+        let orphan = parse_live_group_members(5000, "5001 S\n");
+        assert!(!orphan.leader_present);
+        assert!(orphan.has_live);
+
+        let empty = parse_live_group_members(5000, "");
+        assert!(!empty.leader_present);
+        assert!(!empty.has_live);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_tree_group_reaps_orphan_check_is_safe_on_own_pgid() {
+        // Must return immediately without issuing any signal.
+        kill_tree_group(0, true, false);
+        kill_tree_group(1, true, false);
+        kill_tree_group(std::process::id(), true, false);
+        if let Some(own_pgid) = pgid_of(std::process::id()) {
+            kill_tree_group(own_pgid, true, true);
+        }
     }
 }
 

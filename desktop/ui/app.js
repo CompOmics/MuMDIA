@@ -62,6 +62,9 @@ const state = {
   conditionTyped: {},
   diannTimer: null,
   thermoTimer: null,
+  thermoSeq: 0,
+  thermoErrors: 0,
+  thermoActive: false,
   thermoReady: false,
   msconvert: null,
   // DIA-NN by default: it is far more sensitive than the built-in predictors. Falls
@@ -83,6 +86,10 @@ const state = {
   runId: null,
   timer: null,
   lastStatus: null,
+  pollSeq: 0,
+  pollInFlight: false,
+  pollErrors: 0,
+  pollActive: false,
   outDir: "",
   // Where the application keeps its downloaded and generated files, for the button
   // that opens it. Reported by the backend rather than guessed here.
@@ -93,8 +100,14 @@ const state = {
   // A Start is in progress: library build, derived configuration, preflight, launch.
   starting: false,
   setupTimer: null,
+  setupSeq: 0,
+  setupErrors: 0,
+  setupActive: false,
   // Polls the Visual C++ runtime installation while it runs.
   vcrtTimer: null,
+  vcrtSeq: 0,
+  vcrtErrors: 0,
+  vcrtInFlight: false,
   schema: null,
   overrides: {},
   savedConfig: null,
@@ -153,9 +166,13 @@ const state = {
   // answered: the list shows it, and the band plan and the search problems need to know
   // which inputs are diaPASEF (`diapasefInputs`).
   vendors: {},
-  // Whether the last band plan was asked for diaPASEF input, so the list re-plans when the
-  // answer changes.
-  spaceDiapasef: false,
+  mzmlRenderSeq: 0,
+  rawNoteSeq: 0,
+  condInputTimer: null,
+  lastCondLabelsSig: "",
+  // Signature of the last band-plan request (`diapasef|ztscan|n_runs|experiment`), so the
+  // list and controls re-plan when any of those inputs changes.
+  spaceSig: "",
 };
 
 function readStored(key, fallback) {
@@ -334,6 +351,20 @@ async function init() {
         refreshSetups();
       }
       if (b.dataset.screen === "history") loadHistory();
+      if (b.dataset.screen === "progress" && state.pollActive && state.runId && !state.pollInFlight) {
+        clearTimeout(state.timer);
+        state.timer = null;
+        poll(state.pollSeq);
+      }
+    });
+  }
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (!isDocHidden() && state.pollActive && state.runId && !state.pollInFlight) {
+        clearTimeout(state.timer);
+        state.timer = null;
+        poll(state.pollSeq);
+      }
     });
   }
   for (const t of document.querySelectorAll(".tab")) {
@@ -346,6 +377,7 @@ async function init() {
     r.addEventListener("change", () => {
       state.runMode = r.value;
       refreshNormOptions();
+      scheduleSpace();
     });
   }
   $("norm-scope").addEventListener("change", refreshNormOptions);
@@ -2096,12 +2128,76 @@ function refreshComponents() {
   return oneAtATime("components", refreshComponentsNow);
 }
 
+const POLL_MS = 700;
+const POLL_BG_SCREEN_MS = 3000;
+const POLL_HIDDEN_MS = 5000;
+const POLL_MAX_BACKOFF_MS = 10000;
+const MAX_POLL_ERRORS = 10;
+const MAX_SETUP_POLL_ERRORS = 5;
+const MAX_LIBRARY_POLL_ERRORS = 5;
+
+function isDocHidden() {
+  return typeof document !== "undefined" && !!document.hidden;
+}
+
+function isScreenActive(name) {
+  return !!$("screen-" + name)?.classList?.contains?.("on");
+}
+
+function runPollDelayMs() {
+  const base = isDocHidden()
+    ? POLL_HIDDEN_MS
+    : !isScreenActive("progress")
+      ? POLL_BG_SCREEN_MS
+      : POLL_MS;
+  return Math.min(base * 2 ** Math.min(state.pollErrors, 4), POLL_MAX_BACKOFF_MS);
+}
+
+function stopPolling() {
+  state.pollSeq++;
+  state.pollActive = false;
+  state.pollInFlight = false;
+  state.pollErrors = 0;
+  clearTimeout(state.timer);
+  state.timer = null;
+}
+
+function scheduleNextPoll(seq, delay) {
+  if (seq !== state.pollSeq || !state.pollActive || !state.runId) return;
+  clearTimeout(state.timer);
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    return poll(seq);
+  }, delay);
+}
+
+function startPolling() {
+  stopPolling();
+  state.pollActive = true;
+  const seq = state.pollSeq;
+  return poll(seq);
+}
+
 async function refreshComponentsNow() {
+  clearTimeout(state.setupTimer);
+  state.setupTimer = null;
   let c;
   try {
     c = await invoke("components_status");
+    state.setupErrors = 0;
   } catch (e) {
+    state.setupErrors++;
     banner($("setup-error"), String(e));
+    if (state.setupActive && state.setupErrors < MAX_SETUP_POLL_ERRORS) {
+      const delay = Math.min(900 * 2 ** Math.min(state.setupErrors, 4), POLL_MAX_BACKOFF_MS);
+      const seq = ++state.setupSeq;
+      state.setupTimer = setTimeout(() => {
+        state.setupTimer = null;
+        return seq === state.setupSeq ? refreshComponents() : undefined;
+      }, delay);
+    } else {
+      state.setupActive = false;
+    }
     return;
   }
   try {
@@ -2115,14 +2211,20 @@ async function refreshComponentsNow() {
   // Decided from the status alone, after rendering, so even a rendering fault keeps
   // polling while an installation runs.
   const busy = componentsBusy(c);
-  if (busy && !state.setupTimer) {
-    state.setupTimer = setInterval(refreshComponents, 900);
-  } else if (!busy && state.setupTimer) {
-    clearInterval(state.setupTimer);
-    state.setupTimer = null;
-    // An installation just finished, so the managed-data sizes are stale. Once, on
-    // the transition: walking a Python environment is too slow for the poll itself.
-    refreshManaged();
+  if (busy) {
+    state.setupActive = true;
+    const seq = ++state.setupSeq;
+    state.setupTimer = setTimeout(() => {
+      state.setupTimer = null;
+      return seq === state.setupSeq ? refreshComponents() : undefined;
+    }, isDocHidden() ? POLL_HIDDEN_MS : 900);
+  } else {
+    if (state.setupActive) {
+      // An installation just finished, so the managed-data sizes are stale. Once, on
+      // the transition: walking a Python environment is too slow for the poll itself.
+      refreshManaged();
+    }
+    state.setupActive = false;
   }
 }
 
@@ -2225,6 +2327,23 @@ async function recheckComponents(env) {
 // failed on a torch DLL, and only ever run on this click. The backend downloads
 // Microsoft's installer, refuses it unless its signature is valid and Microsoft's, runs it
 // elevated (Windows asks for permission), and tests the packages again afterwards.
+function stopVcRuntimePoll() {
+  state.vcrtSeq++;
+  clearTimeout(state.vcrtTimer);
+  state.vcrtTimer = null;
+  state.vcrtInFlight = false;
+  state.vcrtErrors = 0;
+}
+
+function scheduleVcRuntimePoll(delay) {
+  clearTimeout(state.vcrtTimer);
+  const seq = ++state.vcrtSeq;
+  state.vcrtTimer = setTimeout(() => {
+    state.vcrtTimer = null;
+    return pollVcRuntime(seq);
+  }, delay);
+}
+
 function renderVcRuntime(vc) {
   if (!vc) return;
   const s = vc.state || {};
@@ -2239,29 +2358,42 @@ function renderVcRuntime(vc) {
   bar.classList.toggle("pct", s.phase === "downloading" && s.percent > 0);
   bar.firstElementChild.style.width =
     s.phase === "downloading" && s.percent > 0 ? `${s.percent}%` : "";
-  if (busy && !state.vcrtTimer) {
-    state.vcrtTimer = setInterval(pollVcRuntime, 700);
-  } else if (!busy && state.vcrtTimer) {
-    clearInterval(state.vcrtTimer);
-    state.vcrtTimer = null;
+  if (busy && !state.vcrtTimer && !state.vcrtInFlight) {
+    scheduleVcRuntimePoll(isDocHidden() ? POLL_HIDDEN_MS : 700);
+  } else if (!busy) {
+    stopVcRuntimePoll();
   }
 }
 
-async function pollVcRuntime() {
+async function pollVcRuntime(seq = state.vcrtSeq) {
+  if (seq !== state.vcrtSeq || state.vcrtInFlight) return;
+  state.vcrtInFlight = true;
   let s;
   try {
     s = await invoke("vcruntime_state");
+    state.vcrtErrors = 0;
   } catch {
+    state.vcrtInFlight = false;
+    if (seq !== state.vcrtSeq) return;
+    state.vcrtErrors++;
+    if (state.vcrtErrors >= MAX_SETUP_POLL_ERRORS) {
+      stopVcRuntimePoll();
+      banner($("setup-error"), "Lost connection while installing the Visual C++ runtime.");
+      return;
+    }
+    scheduleVcRuntimePoll(Math.min(700 * 2 ** Math.min(state.vcrtErrors, 4), POLL_MAX_BACKOFF_MS));
     return;
   }
+  state.vcrtInFlight = false;
+  if (seq !== state.vcrtSeq) return;
   const busy = ["downloading", "verifying", "installing"].includes(s.phase);
   if (busy) {
     renderVcRuntime({ available: true, needed: true, state: s });
+    scheduleVcRuntimePoll(isDocHidden() ? POLL_HIDDEN_MS : 700);
   } else {
     // Finished: the backend has asked for the packages to be tested again, so the whole
     // screen is refreshed, which shows "testing..." and then the new result.
-    clearInterval(state.vcrtTimer);
-    state.vcrtTimer = null;
+    stopVcRuntimePoll();
     refreshComponents();
   }
 }
@@ -2600,11 +2732,27 @@ function refreshThermo() {
 }
 
 async function refreshThermoNow() {
+  clearTimeout(state.thermoTimer);
+  state.thermoTimer = null;
+  const prevThermoReady = state.thermoReady;
+  const prevMsconvert = state.msconvert;
   let t;
   try {
     t = await invoke("thermo_status");
+    state.thermoErrors = 0;
   } catch (e) {
+    state.thermoErrors++;
     banner($("setup-error"), String(e));
+    if (state.thermoActive && state.thermoErrors < MAX_SETUP_POLL_ERRORS) {
+      const delay = Math.min(700 * 2 ** Math.min(state.thermoErrors, 4), POLL_MAX_BACKOFF_MS);
+      const seq = ++state.thermoSeq;
+      state.thermoTimer = setTimeout(() => {
+        state.thermoTimer = null;
+        return seq === state.thermoSeq ? refreshThermo() : undefined;
+      }, delay);
+    } else {
+      state.thermoActive = false;
+    }
     return;
   }
   state.thermoReady = !!t.ready;
@@ -2669,16 +2817,22 @@ async function refreshThermoNow() {
       "mobility-separated acquisition loses the separation that makes it selective."
   );
 
-  if (installing && !state.thermoTimer) {
-    state.thermoTimer = setInterval(refreshThermo, 700);
-  } else if (!installing && state.thermoTimer) {
-    clearInterval(state.thermoTimer);
-    state.thermoTimer = null;
+  if (installing) {
+    state.thermoActive = true;
+    const seq = ++state.thermoSeq;
+    state.thermoTimer = setTimeout(() => {
+      state.thermoTimer = null;
+      return seq === state.thermoSeq ? refreshThermo() : undefined;
+    }, isDocHidden() ? POLL_HIDDEN_MS : 700);
+  } else {
+    state.thermoActive = false;
   }
-  // Files may already be selected on the search screen, and whether they can be
-  // searched has just changed -- both the note and the per-file tags.
-  updateRawNote();
-  renderMzmlList();
+  // Files may already be selected on the search screen; refresh the note and per-file
+  // tags only when converter availability actually changed.
+  if (state.thermoReady !== prevThermoReady || state.msconvert !== prevMsconvert) {
+    updateRawNote();
+    renderMzmlList();
+  }
 }
 
 async function installThermo() {
@@ -2715,12 +2869,9 @@ async function updateRawNote() {
 
   // The backend owns the file-versus-directory distinction, so it decides which
   // converter this needs and what to call the format.
-  let v;
-  try {
-    v = await invoke("vendor_of", { path });
-  } catch {
-    return;
-  }
+  const seq = ++state.rawNoteSeq;
+  const v = await vendorOf(path, false);
+  if (seq !== state.rawNoteSeq || !v) return;
   $("raw-note-title").textContent = v.label;
   const body = $("raw-note-body");
   const common =
@@ -2821,6 +2972,7 @@ const DIR_PICKS = new Set(["out_dir", "lib_out", "mzml_dir", "diann_lib_out", "m
 // of eight files is a Bruker directory that needs a converter, and that is exactly
 // what preflight will refuse on.
 async function renderMzmlList() {
+  const seq = ++state.mzmlRenderSeq;
   const list = $("mzml-list");
   const files = state.picks.mzml;
   show(list, files.length > 0);
@@ -2836,17 +2988,39 @@ async function renderMzmlList() {
     label.classList.add("set");
   }
 
-  list.innerHTML = "";
   // The condition of each file: what the user typed, else the suggestion from the names.
   const suggested = suggestConditions(files);
   for (const [i, f] of files.entries()) {
     if (!state.conditionTyped[f]) state.picks.conditions[f] = suggested[i];
   }
-  // The experiment's options follow the file count now, not after each file's vendor
-  // check below; the call after the list also shows its new condition fields.
-  refreshNormOptions();
-  let anyDiapasef = false;
-  for (const [i, f] of files.entries()) {
+
+  const syncTag = (slot, v) => {
+    if (!v || v.needs === "Nothing") {
+      if (slot.tag) {
+        if (slot.tag.parentNode && typeof slot.tag.parentNode.removeChild === "function") {
+          slot.tag.parentNode.removeChild(slot.tag);
+        } else if (typeof slot.tag.remove === "function") {
+          slot.tag.remove();
+        }
+        slot.tag = null;
+      }
+      return;
+    }
+    const ok = v.needs === "ThermoParser" ? state.thermoReady : !!state.msconvert;
+    const cls = ok ? "hint inline" : "fbad";
+    const text = ok ? v.label : `${v.label} — converter missing`;
+    if (!slot.tag) {
+      slot.tag = document.createElement("span");
+      if (typeof slot.li.insertBefore === "function") slot.li.insertBefore(slot.tag, slot.drop);
+      else slot.li.appendChild(slot.tag);
+    }
+    if (slot.tag.className !== cls) slot.tag.className = cls;
+    if (slot.tag.textContent !== text) slot.tag.textContent = text;
+  };
+
+  const frag = document.createDocumentFragment();
+  const tagSlots = new Map();
+  for (const f of files) {
     const li = document.createElement("li");
 
     const name = document.createElement("span");
@@ -2866,7 +3040,11 @@ async function renderMzmlList() {
       cond.addEventListener("input", () => {
         state.picks.conditions[f] = cond.value;
         state.conditionTyped[f] = true;
-        refreshNormOptions();
+        clearTimeout(state.condInputTimer);
+        state.condInputTimer = setTimeout(() => {
+          state.condInputTimer = null;
+          refreshNormOptions();
+        }, 100);
       });
       li.appendChild(cond);
     }
@@ -2877,19 +3055,6 @@ async function renderMzmlList() {
     path.title = f;
     li.appendChild(path);
 
-    // Say which files need something that is not installed, per file, here rather
-    // than as one aggregate blocker after Start.
-    const v = await vendorOf(f, true);
-    if (v && v.label === DIAPASEF_LABEL) anyDiapasef = true;
-    if (v && v.needs !== "Nothing") {
-      const ok =
-        v.needs === "ThermoParser" ? state.thermoReady : !!state.msconvert;
-      const tag = document.createElement("span");
-      tag.className = ok ? "hint inline" : "fbad";
-      tag.textContent = ok ? v.label : `${v.label} — converter missing`;
-      li.appendChild(tag);
-    }
-
     const drop = document.createElement("button");
     drop.className = "fdrop";
     drop.type = "button";
@@ -2897,26 +3062,46 @@ async function renderMzmlList() {
     drop.title = "Remove";
     drop.setAttribute("aria-label", `Remove ${baseName(f)}`);
     drop.addEventListener("click", () => {
-      state.picks.mzml.splice(i, 1);
+      const idx = state.picks.mzml.indexOf(f);
+      if (idx !== -1) state.picks.mzml.splice(idx, 1);
       delete state.picks.conditions[f];
       delete state.conditionTyped[f];
       delete state.vendors[f];
+      delete state.ztscan.probes[f];
       renderMzmlList();
       updateRawNote();
     });
     li.appendChild(drop);
 
-    list.appendChild(li);
+    const slot = { li, drop, tag: null };
+    tagSlots.set(f, slot);
+    if (f in state.vendors) syncTag(slot, state.vendors[f]);
+
+    frag.appendChild(li);
   }
+  list.innerHTML = "";
+  list.appendChild(frag);
   refreshNormOptions();
+
+  // Probe only uncached entries in one batched IPC; patch only affected tags if still current.
+  const todo = files.filter((f) => !(f in state.vendors));
+  if (todo.length) {
+    await vendorsOf(todo);
+    if (seq !== state.mzmlRenderSeq) return;
+    for (const f of todo) {
+      const slot = tagSlots.get(f);
+      if (slot) syncTag(slot, state.vendors[f]);
+    }
+  }
+  const anyDiapasef = files.some((f) => state.vendors[f]?.label === DIAPASEF_LABEL);
   // The library is for the spectra that are selected, when there are any; the user may
   // still change it.
   if (files.length) {
     $("lib-for").value = anyDiapasef ? "diapasef" : "other";
     refreshLibForNote();
   }
-  // diaPASEF input is planned in one piece, so the band plan follows the selection.
-  if (anyDiapasef !== state.spaceDiapasef) scheduleSpace();
+  // diaPASEF, ZT Scan and multi-run experiment shape the band plan.
+  if (spaceSigOf(spaceRequest(undefined, anyDiapasef)) !== state.spaceSig) scheduleSpace();
   // Which of them the engine would refuse for want of a Q1 half-width; asked once per file.
   refreshZtscanNote();
 }
@@ -2990,15 +3175,20 @@ function ztscanAllowedOffMissing() {
 }
 
 function renderZtscanNote() {
+  const prevZtscan = state.ztscan.lastOn;
   const refused = ztscanFiles();
   show($("ztscan-note"), refused.length > 0);
   renderZtscanModsNote();
   if (!refused.length) {
     syncZtscanLibrary();
+    const curZtscan = ztscanAnalysisOn();
+    state.ztscan.lastOn = curZtscan;
+    if (prevZtscan !== undefined && curZtscan !== prevZtscan) scheduleSpace();
     return;
   }
   const scanning = ztscanScanning();
-  const other = refused.filter((f) => !scanning.includes(f));
+  const scanningSet = new Set(scanning);
+  const other = refused.filter((f) => !scanningSet.has(f));
   const n = state.picks.mzml.length;
   const parts = [];
   if (scanning.length) {
@@ -3057,6 +3247,9 @@ function renderZtscanNote() {
       "the half-width and leaves the analysis out. Search the ZT Scan files on their own to " +
       "use it.";
   syncZtscanLibrary();
+  const curZtscan = ztscanAnalysisOn();
+  state.ztscan.lastOn = curZtscan;
+  if (prevZtscan !== undefined && curZtscan !== prevZtscan) scheduleSpace();
 }
 
 // On ZT Scan the Q1 window passes a precursor's whole isotope envelope, so deamidation of N or
@@ -3223,6 +3416,24 @@ async function vendorOf(f, fresh = false) {
   return v || state.vendors[f] || null;
 }
 
+// Batched vendor check for many paths in one IPC; keeps prior cached answers on failure.
+async function vendorsOf(paths, fresh = false) {
+  const unique = [...new Set(paths || [])].filter(Boolean);
+  const todo = fresh ? unique : unique.filter((f) => !(f in state.vendors));
+  if (!todo.length) return state.vendors;
+  try {
+    const rows = await invoke("vendors_of", { paths: todo });
+    if (Array.isArray(rows)) {
+      for (const r of rows) {
+        if (r && r.path) state.vendors[r.path] = { label: r.label, needs: r.needs };
+      }
+    }
+  } catch {
+    /* Advisory: keep any prior cached value. */
+  }
+  return state.vendors;
+}
+
 // The selected inputs the engine reads as diaPASEF (`raw::Vendor::BrukerTdf`), by the
 // vendor checks made so far. The engine refuses bands on them (docs/35_diapasef.md), so the
 // band plan searches them in one piece and a custom band count is a search problem.
@@ -3359,22 +3570,32 @@ function refreshNormOptions() {
   show($("norm-options"), several);
   $("norm-scope").disabled = !several;
   $("suggest-conditions").disabled = !several;
-  for (const el of document.querySelectorAll("#mzml-list .fcond")) show(el, several);
+  $("mzml-list").classList.toggle("show-conds", several);
   if (!several) return;
   const scope = $("norm-scope").value;
   const conds = runConditions();
-  const labels = [...new Set(conds.filter(Boolean))];
-  $("condition-labels").innerHTML = labels
-    .map((c) => `<option value="${escHtml(c)}"></option>`)
-    .join("");
+  const counts = new Map();
+  let missing = 0;
+  for (const c of conds) {
+    if (!c) {
+      missing++;
+    } else {
+      counts.set(c, (counts.get(c) || 0) + 1);
+    }
+  }
+  const labels = [...counts.keys()];
+  const sig = JSON.stringify(labels);
+  if (sig !== state.lastCondLabelsSig) {
+    state.lastCondLabelsSig = sig;
+    $("condition-labels").innerHTML = labels
+      .map((c) => `<option value="${escHtml(c)}"></option>`)
+      .join("");
+  }
   let note = NORM_NOTES[scope] || "";
   if (scope === "condition") {
-    const missing = conds.filter((c) => !c).length;
     if (missing) note += ` ${missing} file(s) have no condition yet.`;
     else {
-      note += ` Conditions: ${labels
-        .map((c) => `${c} (${conds.filter((x) => x === c).length})`)
-        .join(", ")}.`;
+      note += ` Conditions: ${labels.map((c) => `${c} (${counts.get(c)})`).join(", ")}.`;
     }
   }
   $("norm-note").textContent = note;
@@ -3412,8 +3633,12 @@ async function pick(what) {
     // Silently dropping a duplicate is right: the backend refuses the same path
     // twice (it would search one file twice and pool the result with itself), and a
     // user who picks a file again means "have it", not "have it twice".
+    const existing = new Set(state.picks.mzml);
     for (const f of added) {
-      if (!state.picks.mzml.includes(f)) state.picks.mzml.push(f);
+      if (!existing.has(f)) {
+        existing.add(f);
+        state.picks.mzml.push(f);
+      }
     }
     await renderMzmlList();
     updateRawNote();
@@ -4123,12 +4348,23 @@ function prescreenKeep() {
     : 1;
 }
 
+function spaceSigOf(req) {
+  return `${req.diapasef}|${req.ztscan}|${req.n_runs}|${req.experiment}`;
+}
+
+function bandSkew(bands) {
+  if (bands <= 1) return 1.0;
+  return Math.min(1.0 + 0.65 * Math.log(bands), 3.75);
+}
+
 // `diapasef` says whether to plan for diaPASEF input: by default whether any selected file
 // is diaPASEF; a batch searched separately plans its other files without it.
 function spaceRequest(libPrecursors, diapasef = diapasefInputs().length > 0) {
   const d = libraryParams("");
   const threads = parseInt($("threads").value, 10);
   const library = libPrecursors || (state.mode === "library" ? state.picks.lib_precursors : "");
+  const isExp = state.picks.mzml.length > 1 && currentRunMode() === "experiment";
+  const ztscan = !diapasef && ztscanAnalysisOn();
   return {
     mode: library ? "library" : "fasta",
     fasta: state.picks.fasta || null,
@@ -4148,6 +4384,9 @@ function spaceRequest(libPrecursors, diapasef = diapasefInputs().length > 0) {
     keep_fraction: prescreenKeep(),
     threads: Number.isFinite(threads) && threads > 0 ? threads : null,
     diapasef,
+    ztscan,
+    n_runs: isExp ? state.picks.mzml.length : 1,
+    experiment: isExp,
   };
 }
 
@@ -4159,7 +4398,7 @@ function scheduleSpace() {
 async function refreshSpace() {
   const seq = ++state.spaceSeq;
   const req = spaceRequest();
-  state.spaceDiapasef = req.diapasef;
+  state.spaceSig = spaceSigOf(req);
   let s = null;
   try {
     s = await invoke("search_space", { req });
@@ -4212,53 +4451,71 @@ function renderSpace() {
   } else if (mode === "off") {
     parts.push(
       plan?.unbanded_gb != null
-        ? `Everything at once: about ${plan.unbanded_gb.toFixed(0)} GB estimated, on a ` +
-            `machine that can give a search about ${plan.budget_gb.toFixed(0)} GB.`
+        ? `Everything at once: about ${plan.unbanded_gb.toFixed(0)} GiB estimated, on a ` +
+            `machine that can give a search about ${plan.budget_gb.toFixed(0)} GiB.`
         : "Everything at once."
     );
   } else {
     const c = customBands();
     let line = `${c.bands} band${c.bands === 1 ? "" : "s"}, ${c.parallel} at a time.`;
     if (plan?.unbanded_gb != null) {
-      const per = 4 + (plan.unbanded_gb - 4) / c.bands;
-      line += ` About ${(per * c.parallel).toFixed(0)} GB in flight against a budget of ${plan.budget_gb.toFixed(0)} GB.`;
+      const noSplit = diapasefInputs().length || ztscanAnalysisOn();
+      const inFlight = noSplit
+        ? plan.unbanded_gb
+        : (4 + bandSkew(c.bands) * Math.max(0, plan.unbanded_gb - 4) / c.bands) * c.parallel;
+      line += ` About ${inFlight.toFixed(0)} GiB in flight against a budget of ${plan.budget_gb.toFixed(0)} GiB.`;
     }
     if (c.bands > 1 && diapasefInputs().length) {
       line += " diaPASEF spectra cannot be split into bands: choose Automatic or Off.";
+    }
+    if (c.bands > 1 && ztscanAnalysisOn()) {
+      line += " ZT Scan analysis cannot be split into bands: choose Automatic or Off.";
     }
     parts.push(line);
   }
   const m = s?.machine;
   if (m?.total_memory_bytes) {
-    parts.push(`This machine: ${(m.total_memory_bytes / 1e9).toFixed(0)} GB of memory, ${m.threads} threads.`);
+    const totalGib = (m.total_memory_bytes / 1024 ** 3).toFixed(0);
+    let memText = `${totalGib} GiB of memory`;
+    if (m.cgroup_limited) memText += " (cgroup limit)";
+    if (m.available_memory_bytes != null && m.available_memory_bytes < 0.85 * m.total_memory_bytes) {
+      const availGib = (m.available_memory_bytes / 1024 ** 3).toFixed(0);
+      memText += `, ${availGib} GiB available`;
+    }
+    parts.push(`This machine: ${memText}, ${m.threads} threads.`);
   }
   $("bands-note").textContent = parts.join(" ");
 }
 
 // The band count this search uses. Automatic sizes the inputs being started now, so a
-// stale plan from before the last change cannot decide it. On diaPASEF input Automatic is
-// one band (the plan says why, `sizing::in_one_piece`), written out so that a preset with
-// bands of its own cannot split the search either: the engine refuses bands there.
+// stale plan from before the last change cannot decide it. On diaPASEF or ZT Scan input
+// Automatic is one band (the plan says why, `sizing::in_one_piece`), written out so that a
+// preset with bands of its own cannot split the search either: the engine refuses bands there.
 // `diapasef` overrides whether to plan for diaPASEF input (`separateRestBands`), and such a
 // plan is not shown: the note keeps describing the selection.
 async function resolveBands(libPrecursors, diapasef = undefined) {
   const mode = $("bands").value;
-  if (mode === "off") return { bands: 1, parallel: 1, explicit: true };
-  if (mode === "custom") return { ...customBands(), explicit: true };
+  if (mode === "off") return { bands: 1, parallel: 1, explicit: true, overrides: {} };
+  if (mode === "custom") return { ...customBands(), explicit: true, overrides: {} };
   const shown = diapasef === undefined;
   const req = shown ? spaceRequest(libPrecursors) : spaceRequest(libPrecursors, diapasef);
-  const onePiece = { bands: 1, parallel: 1, explicit: true };
+  const onePiece = { bands: 1, parallel: 1, explicit: true, overrides: {} };
   try {
     const s = await invoke("search_space", { req });
     if (shown) {
       state.space = s;
-      state.spaceDiapasef = req.diapasef;
+      state.spaceSig = spaceSigOf(req);
       renderSpace();
     }
-    if (req.diapasef) return onePiece;
-    return { bands: s.plan.bands, parallel: s.plan.parallel, explicit: false };
+    const overrides = s?.plan?.overrides || {};
+    if (req.diapasef || req.ztscan) {
+      return { bands: 1, parallel: 1, explicit: true, overrides };
+    }
+    return { bands: s.plan.bands, parallel: s.plan.parallel, explicit: false, overrides };
   } catch {
-    return req.diapasef ? onePiece : { bands: 1, parallel: 1, explicit: false };
+    return req.diapasef || req.ztscan
+      ? onePiece
+      : { bands: 1, parallel: 1, explicit: false, overrides: {} };
   }
 }
 
@@ -4301,11 +4558,13 @@ function runOverrides({ bands, built = null, libraryIrt = null }) {
 }
 
 function bandOverrides(b) {
+  const out = { ...(b.overrides || {}) };
   // Automatic with one band leaves whatever the preset says; Off and Custom are explicit.
   if (b.bands > 1 || b.explicit) {
-    return { "groups.window_groups": b.bands, "groups.parallel": b.parallel };
+    out["groups.window_groups"] = b.bands;
+    out["groups.parallel"] = b.parallel;
   }
-  return {};
+  return out;
 }
 
 // A semi-specific digest reaches the built-in predictors only.
@@ -4331,7 +4590,8 @@ function searchProblems() {
     );
   }
   if (experimentWithSeveral() && $("norm-scope").value === "condition") {
-    const missing = state.picks.mzml.filter((f, i) => !runConditions()[i]);
+    const conds = runConditions();
+    const missing = state.picks.mzml.filter((f, i) => !conds[i]);
     if (missing.length) {
       out.push(
         "Normalisation within each condition needs the condition of every file. Without " +
@@ -4615,12 +4875,21 @@ function enterLibraryPhase(title, sub) {
 // end: its two tables, or null after showing its error in `errorEl` on the input screen.
 async function followLibraryBuild(errorEl) {
   // Poll to completion, mirroring the build log onto the progress screen.
+  let errors = 0;
   for (;;) {
-    await new Promise((r) => setTimeout(r, 1000));
+    await new Promise((r) => setTimeout(r, isDocHidden() ? POLL_HIDDEN_MS : 1000));
     let b;
     try {
       b = await invoke("diann_build_state");
-    } catch {
+      errors = 0;
+    } catch (e) {
+      errors++;
+      if (errors >= MAX_LIBRARY_POLL_ERRORS) {
+        banner(errorEl, `Lost connection to the library build: ${e}`);
+        leaveLibraryPhase();
+        screen("input");
+        return null;
+      }
       continue;
     }
     const logEl = $("log");
@@ -4647,6 +4916,23 @@ async function followLibraryBuild(errorEl) {
     if (b.status === "done" && b.precursors) {
       leaveLibraryPhase();
       return [b.precursors, b.fragments];
+    }
+    if (
+      b.status === "cancelled" ||
+      b.status === "idle" ||
+      !b.status ||
+      (b.status === "done" && !b.precursors)
+    ) {
+      banner(
+        errorEl,
+        b.error ||
+          (b.status === "cancelled"
+            ? "The library build was cancelled."
+            : "The library build stopped before producing a library.")
+      );
+      leaveLibraryPhase();
+      screen("input");
+      return null;
     }
   }
 }
@@ -4944,12 +5230,13 @@ function awaitRun() {
       } catch (e) {
         return resolve({ error: String(e) });
       }
+      if (!s) return resolve({ error: "Run state disappeared." });
       render(s);
       if (s.status === "done") return resolve({ results: s.results });
       if (s.status === "failed" || s.status === "cancelled") {
         return resolve({ error: s.error || s.status });
       }
-      setTimeout(tick, 1000);
+      setTimeout(tick, isDocHidden() ? POLL_HIDDEN_MS : 1000);
     };
     tick();
   });
@@ -5144,9 +5431,7 @@ async function startLibraryBuild() {
   $("log").textContent = "";
   banner($("run-error"), "");
   screen("progress");
-  clearInterval(state.timer);
-  state.timer = setInterval(poll, 700);
-  poll();
+  startPolling();
 }
 
 // The folder a file is in.
@@ -5371,10 +5656,10 @@ async function startSearch() {
     return;
   }
 
-  // Which inputs are diaPASEF decides the bands: every file is checked again here, before
-  // the problems are read and the bands resolved, so neither a check the list has not
-  // finished nor an answer from before a copy completed decides them.
-  await Promise.all(p.mzml.map((f) => vendorOf(f, true)));
+  // Which inputs are diaPASEF decides the bands: uncached files and `.d` folders (which may
+  // finish copying `analysis.tdf_bin`) are checked in one batched IPC before problems are read.
+  const toCheck = p.mzml.filter((f) => !(f in state.vendors) || /\.d$/i.test(f));
+  if (toCheck.length) await vendorsOf(toCheck, true);
   const problems = searchProblems();
   if (problems.length) {
     banner($("start-error"), problems.join("\n\n"));
@@ -5495,6 +5780,7 @@ async function startSearch() {
     return runBatch(p, built, threads, config, (f) => (diapasef.has(f) ? config : restConfig));
   }
 
+  const conds = currentRunMode() === "experiment" ? runConditions() : [];
   const req = {
     // A sequence: `run::Request.mzml` is `Vec<String>`. Sending the bare string made
     // serde reject every payload, so preflight AND start_run both failed and the Start
@@ -5504,8 +5790,7 @@ async function startSearch() {
     experiment: currentRunMode() === "experiment",
     // One per file, recorded in the manifest and read by the normalisation within each
     // condition; empty when no file has one.
-    conditions:
-      currentRunMode() === "experiment" && runConditions().some(Boolean) ? runConditions() : [],
+    conditions: conds.some(Boolean) ? conds : [],
     out_dir: p.out_dir,
     fasta: state.mode === "fasta" && !built ? p.fasta || null : null,
     lib_precursors: built ? built[0] : state.mode === "library" ? p.lib_precursors || null : null,
@@ -5560,9 +5845,7 @@ async function startSearch() {
   banner($("run-error"), "");
   screen("progress");
 
-  clearInterval(state.timer);
-  state.timer = setInterval(poll, 700);
-  poll();
+  startPolling();
 }
 
 async function stop() {
@@ -5592,23 +5875,42 @@ async function stop() {
   }
 }
 
-async function poll() {
-  if (!state.runId) return;
+async function poll(seq = state.pollSeq) {
+  if (seq !== state.pollSeq || !state.pollActive || !state.runId || state.pollInFlight) return;
+  state.pollInFlight = true;
   let s;
   try {
     s = await invoke("run_state", { id: state.runId });
+    state.pollErrors = 0;
   } catch {
+    state.pollInFlight = false;
+    if (seq !== state.pollSeq || !state.pollActive) return;
+    state.pollErrors++;
+    if (state.pollErrors >= MAX_POLL_ERRORS) {
+      stopPolling();
+      banner($("run-error"), "Lost connection to the running search.");
+      return;
+    }
+    scheduleNextPoll(seq, runPollDelayMs());
     return;
   }
-  if (!s) return;
+  state.pollInFlight = false;
+  if (seq !== state.pollSeq || !state.pollActive) return;
+  if (!s) {
+    stopPolling();
+    state.runId = null;
+    return;
+  }
   render(s);
+  const prevStatus = state.lastStatus;
+  state.lastStatus = s.status;
 
   if (s.status !== "running" && s.status !== "starting") {
-    clearInterval(state.timer);
-    state.timer = null;
+    stopPolling();
+    state.runId = null;
     $("stop").disabled = true;
     $("stop").textContent = "Stop";
-    if (s.status === "done") {
+    if (s.status === "done" && prevStatus !== "done") {
       $("nav-results").disabled = false;
       if (s.build_library) {
         renderLibraryResult(libraryOfBuild(s));
@@ -5617,7 +5919,9 @@ async function poll() {
       }
       screen("results");
     }
+    return;
   }
+  scheduleNextPoll(seq, runPollDelayMs());
 }
 
 // ── visDIA ──────────────────────────────────────────────────────────────────
