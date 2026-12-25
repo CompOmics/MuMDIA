@@ -15,7 +15,9 @@ use crate::stats::fin;
 use std::borrow::Cow;
 
 use super::Evidence;
-use crate::stats::{cosine, loo_ref_corr, pearson_vs, Centered, LooRef};
+use crate::stats::{
+    cosine, loo_ref_corr, pearson, pearson_centered_vs_raw, pearson_vs, Centered, LooRef,
+};
 
 pub const NAMES: &[&str] = &[
     "explained_variance_ref",
@@ -49,8 +51,33 @@ pub const NAMES: &[&str] = &[
 // Ref-corr thresholds used across features.
 const COHERENT_THR: f64 = 0.7;
 const IFS_MIN_CORR: f64 = 0.6;
+const STACK_LOO_LEN: usize = 128;
 
+fn weighted_reference_full_into(
+    traces_full: &[Vec<f64>],
+    pred: &[f64],
+    t: usize,
+    out: &mut Vec<f64>,
+) {
+    out.clear();
+    out.resize(t, 0.0);
+    for (f, x) in traces_full.iter().enumerate().take(pred.len()) {
+        let w = pred[f];
+        for (dst, v) in out.iter_mut().zip(x.iter()) {
+            *dst += w * v;
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn values(e: &Evidence) -> Vec<f64> {
+    let mut out = vec![0.0; NAMES.len()];
+    let mut scratch = super::FamilyScratch::default();
+    values_into(e, &mut scratch, &mut out);
+    out
+}
+
+pub(super) fn values_into(e: &Evidence, scratch: &mut super::FamilyScratch, out: &mut [f64]) {
     let k = e.pred.len();
     let tp = e.ref_profile.len();
     let tf = e.axis_full.len();
@@ -63,7 +90,9 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     };
 
     // Per-fragment least-squares scale onto R.
-    let mut rf = vec![0.0f64; k];
+    let rf = &mut scratch.f0;
+    rf.clear();
+    rf.resize(k, 0.0);
     if ssr > 0.0 {
         for (f, scale) in rf.iter_mut().enumerate().take(k) {
             if f < e.traces.len() {
@@ -72,58 +101,43 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         }
     }
 
-    // Reference profile over the full extraction window (pred-weighted sum), built once
-    // in the Evidence build (`PeakTraces::new`, handed on by `evidence_from`) rather than
-    // here and again in `coelution`; the inline loop this
-    // replaces is reproduced term for term by `super::weighted_reference_full`.
-    //
-    // `full_apex` below is a position on `axis_full` and indexes this profile, which the
-    // inline build made `tf` long by construction. A `debug_assert` would not hold that
-    // in a release build: `Evidence` is `pub` with `pub` fields, `evidence_from` is only
-    // today's sole production constructor, and a shorter profile degrades SILENTLY here --
-    // `sum_full_profile` becomes 0, the `rfull.len() >= 2` and `>= 3` guards below skip
-    // `peak_bounds` and the second-peak scan, and `pearson` correlates over the shorter
-    // overlap. So the length is checked and the profile rebuilt rather than trusted; on
-    // the one constructor the check is a comparison and the rebuild never runs.
-    let rfull_owned: Cow<[f64]> = if e.ref_profile_full.len() == tf {
+    // Full-window reference profile: borrow cached profile when length matches tf.
+    let is_rfull_borrowed = e.ref_profile_full.len() == tf;
+    let rfull: Cow<[f64]> = if is_rfull_borrowed {
         Cow::Borrowed(&e.ref_profile_full)
     } else {
-        Cow::Owned(super::weighted_reference_full(&e.traces_full, &e.pred, tf))
+        weighted_reference_full_into(&e.traces_full, &e.pred, tf, &mut scratch.f2);
+        Cow::Borrowed(&scratch.f2)
     };
-    let rfull: &[f64] = &rfull_owned;
 
     // Matched fragment set (observed apex intensity present, trace available).
-    let matched: Vec<usize> = (0..k)
-        .filter(|&f| f < e.obs_apex.len() && e.obs_apex[f] > 0.0 && f < e.traces.len())
-        .collect();
+    let matched = &mut scratch.idx0;
+    matched.clear();
+    for f in 0..k {
+        if f < e.obs_apex.len() && e.obs_apex[f] > 0.0 && f < e.traces.len() {
+            matched.push(f);
+        }
+    }
 
-    // pearson(trace_f, R) for every fragment, computed ONCE. Features 15, 16, 17 and 18
-    // each asked for this same (trace, reference) pair in their own loop, so the identical
-    // correlation was recomputed four times per fragment per PSM. Hoisting is exactly
-    // value-preserving: `pearson` is pure, and the guards below mean the `0.0` filler for
-    // an absent trace is never read (features 15-17 iterate `matched`, which already
-    // requires `f < e.traces.len()`, and feature 18 keeps its own bounds check).
-    //
-    // `r` is centred once for all of them (`pearson_vs` is `pearson` bit for bit).
-    // With the PSM's shared statistics (`super::PairStats`) the values are read, not
-    // recomputed: they come from the same `pearson_vs` calls on the same traces.
     let stats = e
         .pair_stats
         .as_ref()
         .filter(|s| e.traces.len() == k && s.fits(k, tp));
-    // Centred on first use: with the shared statistics the fallbacks below seldom run.
-    let r_c = std::cell::LazyCell::new(|| Centered::new(r));
-    let corr_ref: Vec<f64> = match stats {
-        Some(s) => s.ref_corr().to_vec(),
-        None => (0..k)
-            .map(|f| {
-                if f < e.traces.len() {
+    let corr_ref: Cow<[f64]> = match stats {
+        Some(s) => Cow::Borrowed(s.ref_corr()),
+        None => {
+            let r_c = Centered::new(r);
+            let buf = &mut scratch.f1;
+            buf.clear();
+            for f in 0..k {
+                buf.push(if f < e.traces.len() {
                     pearson_vs(&e.traces[f], r, &r_c)
                 } else {
                     0.0
-                }
-            })
-            .collect(),
+                });
+            }
+            Cow::Borrowed(&buf[..])
+        }
     };
 
     // ---- 1. explained_variance_ref ----
@@ -171,7 +185,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     }
 
     // ---- 4. corrected_vs_raw_cos ----
-    let corrected_vs_raw_cos = cosine(&rf, &e.pred) - cosine(&e.obs_apex, &e.pred);
+    let corrected_vs_raw_cos = cosine(rf, &e.pred) - cosine(&e.obs_apex, &e.pred);
 
     // ---- 5. corrected_vs_raw_ratio ----
     let mut num5 = 0.0;
@@ -189,7 +203,17 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let corrected_vs_raw_ratio = if den5 > 0.0 { num5 / den5 } else { 0.0 };
 
     // ---- 6-10. remove_ifs iterative prune ----
-    let (s_set, removed, ifs_corr_gain) = ifs_prune(e, &matched, tp);
+    let s_set = &mut scratch.idx1;
+    let removed = &mut scratch.idx2;
+    let ifs_corr_gain = ifs_prune_with(
+        e,
+        matched,
+        tp,
+        s_set,
+        removed,
+        &mut scratch.f8,
+        &mut scratch.f9,
+    );
     let ifs_removed_count = removed.len() as f64;
 
     let matched_int_sum: f64 = matched.iter().map(|&f| e.obs_apex[f]).sum();
@@ -261,18 +285,24 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let mut sp_corr = 0.0;
     let mut sf_corr = 0.0;
     let mut c_corr = 0usize;
-    // The shared full-window correlations are of `ref_profile_full` itself, so they
-    // answer only when `rfull` is that profile rather than a rebuild.
-    let full_stats = matches!(rfull_owned, Cow::Borrowed(_))
+    let full_stats = is_rfull_borrowed
         .then(|| stats.and_then(|s| s.ref_corr_full()))
         .flatten();
-    let rfull_c = Centered::new(rfull);
-    for &f in &matched {
+    let rfull_c: Option<Centered> = if full_stats.is_none() && !matched.is_empty() {
+        Some(Centered::new(&rfull))
+    } else {
+        None
+    };
+    for &f in matched.iter() {
         sp_corr += corr_ref[f];
         let full_corr = if f < e.traces_full.len() {
             match full_stats {
                 Some(v) => v[f],
-                None => pearson_vs(&e.traces_full[f], rfull, &rfull_c),
+                None => pearson_vs(
+                    &e.traces_full[f],
+                    &rfull,
+                    rfull_c.as_ref().expect("rfull_c built"),
+                ),
             }
         } else {
             0.0
@@ -288,7 +318,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
 
     // ---- 16. frac_frag_ref_corr_below_0_5 ----
     let mut below = 0.0;
-    for &f in &matched {
+    for &f in matched.iter() {
         if corr_ref[f] < 0.5 {
             below += 1.0;
         }
@@ -302,7 +332,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     // ---- 17. explained_apex_intensity_frac ----
     let mut num17 = 0.0;
     let mut den17 = 0.0;
-    for &f in &matched {
+    for &f in matched.iter() {
         let a = e.obs_apex[f];
         den17 += a;
         if corr_ref[f] >= COHERENT_THR {
@@ -344,7 +374,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     }
     let interference_apex_residual_fraction = if den19 > 0.0 { num19 / den19 } else { 0.0 };
 
-    // ---- 20. dominant_frag_ref_corr ----
+    // ---- 20. dominant_frag_ref_corr (reusing dead `s_set` buffer as `all`) ----
     let mut best = 0usize;
     let mut best_pred = f64::NEG_INFINITY;
     for f in 0..k {
@@ -354,8 +384,14 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         }
     }
     let dominant_frag_ref_corr = if k > 0 && best < e.traces.len() {
-        let all: Vec<usize> = (0..k).filter(|&g| g < e.traces.len()).collect();
-        loo_corr(e, &all, best, tp)
+        let all = s_set;
+        all.clear();
+        for g in 0..k {
+            if g < e.traces.len() {
+                all.push(g);
+            }
+        }
+        loo_corr(e, all, best, tp)
     } else {
         0.0
     };
@@ -364,9 +400,9 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let m = matched.len();
     let (mut explained_variance_ratio, mut second_component_fraction) = (0.0, 0.0);
     if m >= 1 {
-        // Gram matrix G = X X^T over matched fragment peak traces (m x m), row-major in
-        // one buffer: `g[i * m + j]`. One allocation instead of m.
-        let mut g = vec![0.0f64; m * m];
+        let g = &mut scratch.f3;
+        g.clear();
+        g.resize(m * m, 0.0);
         for i in 0..m {
             for j in i..m {
                 let d = dot(&e.traces[matched[i]], &e.traces[matched[j]]);
@@ -379,15 +415,18 @@ pub fn values(e: &Evidence) -> Vec<f64> {
             trace += g[i * m + i];
         }
         if trace > 0.0 {
-            let (lam1, v1) = power_top(&g, m);
+            let v1 = &mut scratch.f4;
+            let nv = &mut scratch.f5;
+            let prev = &mut scratch.f6;
+            let gv = &mut scratch.f7;
+            let lam1 = power_top_into(g, m, v1, nv, prev, gv);
             explained_variance_ratio = (lam1 / trace).clamp(0.0, 1.0);
-            // Deflate and extract the second eigenvalue.
             for i in 0..m {
                 for j in 0..m {
                     g[i * m + j] -= lam1 * v1[i] * v1[j];
                 }
             }
-            let (lam2, _) = power_top(&g, m);
+            let lam2 = power_top_into(g, m, v1, nv, prev, gv);
             second_component_fraction = (lam2.max(0.0) / trace).clamp(0.0, 1.0);
         }
     }
@@ -409,7 +448,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     };
     let max_peak = r.iter().cloned().fold(0.0f64, f64::max);
     let (lo, hi) = if rfull.len() >= 2 {
-        super::peak_bounds(rfull, full_apex, 0.5, 0)
+        super::peak_bounds(&rfull, full_apex, 0.5, 0)
     } else {
         (0, 0)
     };
@@ -454,7 +493,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         0.0
     };
 
-    let out = vec![
+    let vals = [
         explained_variance_ref,
         profile_residual_fraction,
         n_interfered,
@@ -482,8 +521,9 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         matched_pred_intensity_fraction,
         top_pred_frag_matched,
     ];
-    debug_assert_eq!(out.len(), NAMES.len());
-    out.into_iter().map(fin).collect()
+    for (dst, v) in out[..NAMES.len()].iter_mut().zip(vals) {
+        *dst = fin(v);
+    }
 }
 
 // ---- private helpers ----
@@ -513,39 +553,112 @@ fn ss(a: &[f64]) -> f64 {
 /// `matched` and the round that stops on the threshold sees the final set, so both means
 /// are taken from those values ([`mean_of_loo`]) rather than computed again; `mean_loo` runs
 /// only for a set no round scored.
+#[cfg(test)]
 pub(super) fn ifs_prune(
     e: &Evidence,
     matched: &[usize],
     tp: usize,
 ) -> (Vec<usize>, Vec<usize>, f64) {
-    let mut s_set = matched.to_vec();
-    let mut removed: Vec<usize> = Vec::new();
-    let mut loo_vals: Vec<f64> = Vec::new();
+    let mut s_set = Vec::new();
+    let mut removed = Vec::new();
+    let mut prefix_fallback = Vec::new();
+    let mut loo_fallback = Vec::new();
+    let gain = ifs_prune_with(
+        e,
+        matched,
+        tp,
+        &mut s_set,
+        &mut removed,
+        &mut prefix_fallback,
+        &mut loo_fallback,
+    );
+    (s_set, removed, gain)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ifs_prune_with(
+    e: &Evidence,
+    matched: &[usize],
+    tp: usize,
+    s_set: &mut Vec<usize>,
+    removed: &mut Vec<usize>,
+    prefix_fallback: &mut Vec<f64>,
+    loo_fallback: &mut Vec<f64>,
+) -> f64 {
+    s_set.clear();
+    s_set.extend_from_slice(matched);
+    removed.clear();
     let mut first_round: Option<f64> = None;
     let mut last_round: Option<f64> = None;
-    loop {
-        if s_set.len() <= 3 {
-            break;
-        }
-        let mut min_corr = f64::INFINITY;
-        let mut min_f = usize::MAX;
-        loo_vals.clear();
-        for &f in &s_set {
-            let c = loo_corr(e, &s_set, f, tp);
-            loo_vals.push(c);
-            if c < min_corr {
-                min_corr = c;
-                min_f = f;
-            }
-        }
-        let round_mean = mean_of_loo(&loo_vals);
-        first_round.get_or_insert(round_mean);
-        if min_f != usize::MAX && min_corr < IFS_MIN_CORR {
-            s_set.retain(|&x| x != min_f);
-            removed.push(min_f);
+
+    let strictly_increasing = matched.windows(2).all(|w| w[0] < w[1]);
+    if matched.len() > 3 && strictly_increasing {
+        let pre_c: Vec<Option<Centered>> = matched
+            .iter()
+            .map(|&f| {
+                if f < e.traces.len() && e.traces[f].len() == tp {
+                    Some(Centered::new(&e.traces[f]))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut s_pos: Vec<usize> = (0..matched.len()).collect();
+        if tp <= STACK_LOO_LEN {
+            let mut prefix = [0.0f64; STACK_LOO_LEN];
+            let mut loo_buf = [0.0f64; STACK_LOO_LEN];
+            ifs_prune_fast_loop(
+                e,
+                s_set,
+                removed,
+                &mut s_pos,
+                &pre_c,
+                &mut prefix[..tp],
+                &mut loo_buf[..tp],
+                &mut first_round,
+                &mut last_round,
+            );
         } else {
-            last_round = Some(round_mean);
-            break;
+            prefix_fallback.resize(tp, 0.0);
+            loo_fallback.resize(tp, 0.0);
+            ifs_prune_fast_loop(
+                e,
+                s_set,
+                removed,
+                &mut s_pos,
+                &pre_c,
+                &mut prefix_fallback[..tp],
+                &mut loo_fallback[..tp],
+                &mut first_round,
+                &mut last_round,
+            );
+        }
+    } else if matched.len() > 3 {
+        // Fallback when `matched` is unsorted or contains duplicates.
+        loop {
+            if s_set.len() <= 3 {
+                break;
+            }
+            let mut min_corr = f64::INFINITY;
+            let mut min_f = usize::MAX;
+            let mut round_sum = 0.0;
+            for &f in s_set.iter() {
+                let c = loo_corr(e, s_set, f, tp);
+                round_sum += c;
+                if c < min_corr {
+                    min_corr = c;
+                    min_f = f;
+                }
+            }
+            let round_mean = round_sum / s_set.len() as f64;
+            first_round.get_or_insert(round_mean);
+            if min_f != usize::MAX && min_corr < IFS_MIN_CORR {
+                s_set.retain(|&x| x != min_f);
+                removed.push(min_f);
+            } else {
+                last_round = Some(round_mean);
+                break;
+            }
         }
     }
     let mean_matched = first_round.unwrap_or_else(|| mean_loo(e, matched, tp));
@@ -553,9 +666,73 @@ pub(super) fn ifs_prune(
         Some(m) => m,
         // No round ran, so nothing was removed and the kept set is `matched`.
         None if removed.is_empty() => mean_matched,
-        None => mean_loo(e, &s_set, tp),
+        None => mean_loo(e, s_set, tp),
     };
-    (s_set, removed, mean_kept - mean_matched)
+    mean_kept - mean_matched
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ifs_prune_fast_loop(
+    e: &Evidence,
+    s_set: &mut Vec<usize>,
+    removed: &mut Vec<usize>,
+    s_pos: &mut Vec<usize>,
+    pre_c: &[Option<Centered>],
+    prefix: &mut [f64],
+    loo_buf: &mut [f64],
+    first_round: &mut Option<f64>,
+    last_round: &mut Option<f64>,
+) {
+    loop {
+        let slen = s_set.len();
+        if slen <= 3 {
+            break;
+        }
+        let mut min_corr = f64::INFINITY;
+        let mut min_f = usize::MAX;
+        let mut min_j = 0usize;
+        let mut round_sum = 0.0;
+        prefix.fill(0.0);
+        for j in 0..slen {
+            let f = s_set[j];
+            loo_buf.copy_from_slice(prefix);
+            for &g in &s_set[(j + 1)..slen] {
+                if g >= e.traces.len() {
+                    continue;
+                }
+                let wg = e.pred[g];
+                for (a, &v) in loo_buf.iter_mut().zip(e.traces[g].iter()) {
+                    *a += wg * v;
+                }
+            }
+            let c = match &pre_c[s_pos[j]] {
+                Some(ac) => pearson_centered_vs_raw(ac, loo_buf),
+                None => pearson(&e.traces[f], loo_buf),
+            };
+            round_sum += c;
+            if c < min_corr {
+                min_corr = c;
+                min_f = f;
+                min_j = j;
+            }
+            if f < e.traces.len() {
+                let wf = e.pred[f];
+                for (p, &v) in prefix.iter_mut().zip(e.traces[f].iter()) {
+                    *p += wf * v;
+                }
+            }
+        }
+        let round_mean = round_sum / slen as f64;
+        first_round.get_or_insert(round_mean);
+        if min_f != usize::MAX && min_corr < IFS_MIN_CORR {
+            s_set.remove(min_j);
+            s_pos.remove(min_j);
+            removed.push(min_f);
+        } else {
+            *last_round = Some(round_mean);
+            break;
+        }
+    }
 }
 
 /// Leave-one-out reference correlation of fragment `f` against the
@@ -586,71 +763,66 @@ fn mean_loo(e: &Evidence, set: &[usize], tp: usize) -> f64 {
     }
 }
 
-/// [`mean_loo`] of a set from its members' `loo_corr` values, in set order: the same sum
-/// in the same order, divided by the same count. Only for sets of at least two members, all
-/// with a trace (the prune's sets are subsets of `matched`, which requires one).
-fn mean_of_loo(vals: &[f64]) -> f64 {
-    debug_assert!(vals.len() >= 2);
-    let mut s = 0.0;
-    for &v in vals {
-        s += v;
-    }
-    s / vals.len() as f64
+/// Top eigenvalue and (normalized) eigenvector of a symmetric `m x m` matrix stored
+/// row-major in one buffer, via power iteration.
+#[cfg(test)]
+fn power_top(g: &[f64], m: usize) -> (f64, Vec<f64>) {
+    let mut v = Vec::new();
+    let mut nv = Vec::new();
+    let mut prev = Vec::new();
+    let mut gv = Vec::new();
+    let lam = power_top_into(g, m, &mut v, &mut nv, &mut prev, &mut gv);
+    (lam, v)
 }
 
-/// Top eigenvalue and (normalized) eigenvector of a symmetric `m x m` matrix stored
-/// row-major in one buffer, via power iteration. Returns (0.0, zeros) for an empty or
-/// degenerate matrix.
-///
-/// The result is the Rayleigh quotient of the 100th iterate, as it always was, but the
-/// iteration stops as soon as the 100th iterate is KNOWN. One step is a deterministic
-/// function of the current vector, so once a step returns its input bit for bit, every
-/// later step returns it too; and once a step returns the vector of two steps before, the
-/// sequence alternates between those two for good, and the 100th iterate is whichever of
-/// them has its parity. Both tests are exact bit-pattern comparisons, never a tolerance,
-/// so the returned pair is the one the full 100 iterations return.
-fn power_top(g: &[f64], m: usize) -> (f64, Vec<f64>) {
+fn power_top_into(
+    g: &[f64],
+    m: usize,
+    v: &mut Vec<f64>,
+    nv: &mut Vec<f64>,
+    prev: &mut Vec<f64>,
+    gv: &mut Vec<f64>,
+) -> f64 {
     const ITERATIONS: usize = 100;
+    v.clear();
     if m == 0 {
-        return (0.0, Vec::new());
+        return 0.0;
     }
     let same = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-    // `prev` is the iterate before `v`, `nv` the one being computed. Three buffers reused
-    // across the iterations; `nv` used to be a fresh allocation on every one of them.
-    let mut v = vec![1.0 / (m as f64).sqrt(); m];
-    let mut nv = vec![0.0f64; m];
-    let mut prev: Vec<f64> = vec![0.0f64; m];
+    v.resize(m, 1.0 / (m as f64).sqrt());
+    nv.clear();
+    nv.resize(m, 0.0f64);
+    prev.clear();
+    prev.resize(m, 0.0f64);
     let mut have_prev = false;
     for t in 1..=ITERATIONS {
-        mat_vec(g, m, &v, &mut nv);
-        let norm = ss(&nv).sqrt();
+        mat_vec(g, m, v, nv);
+        let norm = ss(nv).sqrt();
         if norm <= 0.0 {
-            return (0.0, vec![0.0; m]);
+            v.fill(0.0);
+            return 0.0;
         }
         for x in nv.iter_mut() {
             *x /= norm;
         }
-        // nv is iterate t, v is iterate t - 1, prev is iterate t - 2.
-        if same(&nv, &v) {
-            std::mem::swap(&mut v, &mut nv);
+        if same(nv, v) {
+            std::mem::swap(v, nv);
             break;
         }
-        if have_prev && same(&nv, &prev) {
-            // Period two from here: iterate s is iterate t when s - t is even and
-            // iterate t - 1 otherwise.
+        if have_prev && same(nv, prev) {
             if (ITERATIONS - t).is_multiple_of(2) {
-                std::mem::swap(&mut v, &mut nv);
+                std::mem::swap(v, nv);
             }
             break;
         }
-        std::mem::swap(&mut prev, &mut v);
-        std::mem::swap(&mut v, &mut nv);
+        std::mem::swap(prev, v);
+        std::mem::swap(v, nv);
         have_prev = true;
     }
-    // Rayleigh quotient: v is unit-norm, so lambda = v^T G v.
-    let mut gv = vec![0.0f64; m];
-    mat_vec(g, m, &v, &mut gv);
-    (dot(&v, &gv), v)
+    gv.clear();
+    gv.resize(m, 0.0f64);
+    mat_vec(g, m, v, gv);
+    dot(v, gv)
 }
 
 /// `out[i] = sum_j g[i * m + j] * v[j]`, each sum accumulated over ascending `j` from
@@ -779,5 +951,182 @@ mod tests {
             }
         }
         assert_eq!(cases, 14 * 6);
+    }
+
+    fn old_ifs_prune(e: &Evidence, matched: &[usize], tp: usize) -> (Vec<usize>, Vec<usize>, f64) {
+        let mut s_set = matched.to_vec();
+        let mut removed: Vec<usize> = Vec::new();
+        let mut first_round: Option<f64> = None;
+        let mut last_round: Option<f64> = None;
+        loop {
+            if s_set.len() <= 3 {
+                break;
+            }
+            let mut min_corr = f64::INFINITY;
+            let mut min_f = usize::MAX;
+            let mut round_sum = 0.0;
+            for &f in &s_set {
+                let c = loo_corr(e, &s_set, f, tp);
+                round_sum += c;
+                if c < min_corr {
+                    min_corr = c;
+                    min_f = f;
+                }
+            }
+            let round_mean = round_sum / s_set.len() as f64;
+            first_round.get_or_insert(round_mean);
+            if min_f != usize::MAX && min_corr < IFS_MIN_CORR {
+                s_set.retain(|&x| x != min_f);
+                removed.push(min_f);
+            } else {
+                last_round = Some(round_mean);
+                break;
+            }
+        }
+        let mean_matched = first_round.unwrap_or_else(|| mean_loo(e, matched, tp));
+        let mean_kept = match last_round {
+            Some(m) => m,
+            None if removed.is_empty() => mean_matched,
+            None => mean_loo(e, &s_set, tp),
+        };
+        (s_set, removed, mean_kept - mean_matched)
+    }
+
+    fn make_ev(
+        traces: Vec<Vec<f64>>,
+        pred: Vec<f64>,
+        obs_apex: Vec<f64>,
+        ref_profile: Vec<f64>,
+    ) -> Evidence {
+        let tp = ref_profile.len();
+        Evidence {
+            axis: (0..tp).map(|i| i as f64).collect(),
+            traces: traces.clone(),
+            axis_full: (0..tp).map(|i| i as f64).collect(),
+            traces_full: traces,
+            pred,
+            obs_apex,
+            is_b: vec![],
+            ordinal: vec![],
+            frag_charge: vec![],
+            frag_mz: vec![],
+            frag_obs_mz: vec![],
+            mass_err_ppm: vec![],
+            apex_idx: tp / 2,
+            ref_profile: ref_profile.clone(),
+            ref_profile_full: ref_profile,
+            pair_stats: None,
+            apex_rt: (tp / 2) as f64,
+            rt_pred_cal: 0.0,
+            rt_lo: f64::NAN,
+            rt_hi: f64::NAN,
+            rt_w_global: f64::NAN,
+            rt_err: 0.0,
+            gradient: 1.0,
+            precursor_mz: 0.0,
+            charge: 2,
+            seq_len: 8,
+            n_matched: 0,
+            n_predicted: 0,
+            seed_score: 0.0,
+            seed_identified: 0.0,
+            apex_intensity: 0.0,
+            ms1_mono: None,
+            ms1_iso1: None,
+            ms1_iso2: None,
+            ms1_isom1: None,
+            ms1_xic: vec![],
+            ms1_precursor_features: false,
+            deconv_explained: 0.0,
+            deconv_active: 0.0,
+            deconv_share: 0.0,
+            deconv_max_collin: 0.0,
+            deconv_shadow: 0.0,
+            apex_im: None,
+            apex_im_mad: None,
+            ms1_apex_im: None,
+            im_pred_cal: None,
+            im_traces: Vec::new(),
+            frag_tol_ppm: 20.0,
+        }
+    }
+
+    #[test]
+    fn ifs_prune_fast_path_matches_reference_bit_for_bit() {
+        for &npts in &[127usize, 128, 129] {
+            let mut traces: Vec<Vec<f64>> = (0..6)
+                .map(|f| {
+                    (0..npts)
+                        .map(|t| {
+                            let x = t as f64 / npts as f64;
+                            if f < 4 {
+                                (-(x - 0.5).powi(2) / 0.05).exp() * (f + 1) as f64
+                            } else {
+                                (-(x - 0.15 - (f - 4) as f64 * 0.7).powi(2) / 0.02).exp() * 2.0
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let pred = vec![2.0, 1.5, 1.0, 0.8, 0.6, 0.5];
+            let obs = vec![2.0, 1.5, 1.0, 0.8, 0.6, 0.5];
+            let refp = super::super::weighted_reference_full(&traces, &pred, npts);
+            let e = make_ev(traces.clone(), pred.clone(), obs.clone(), refp.clone());
+            for matched in [
+                vec![],
+                vec![0, 1, 2],
+                vec![0, 1, 2, 3, 4, 5],
+                vec![0, 1, 1, 2, 4, 5],
+            ] {
+                let (gk, gr, gg) = ifs_prune(&e, &matched, npts);
+                let (wk, wr, wg) = old_ifs_prune(&e, &matched, npts);
+                assert_eq!(
+                    (gk, gr, gg.to_bits()),
+                    (wk, wr, wg.to_bits()),
+                    "npts={npts} matched={matched:?}"
+                );
+            }
+            // Ragged trace lengths.
+            traces[2].truncate(npts - 5);
+            traces[4].push(0.5);
+            let e_rag = make_ev(traces, pred, obs, refp);
+            let matched = vec![0, 1, 2, 3, 4, 5];
+            let (gk, gr, gg) = ifs_prune(&e_rag, &matched, npts);
+            let (wk, wr, wg) = old_ifs_prune(&e_rag, &matched, npts);
+            assert_eq!(
+                (gk, gr, gg.to_bits()),
+                (wk, wr, wg.to_bits()),
+                "ragged npts={npts}"
+            );
+        }
+    }
+
+    #[test]
+    fn interference_values_into_matches_wrapper_and_overwrites_out() {
+        let npts = 10usize;
+        let traces: Vec<Vec<f64>> = (0..5)
+            .map(|f| {
+                (0..npts)
+                    .map(|t| (-(t as f64 - 5.0).powi(2) / 4.0).exp() * (f + 1) as f64)
+                    .collect()
+            })
+            .collect();
+        let pred = vec![3.0, 2.0, 1.0, 0.5, 0.2];
+        let obs = pred.clone();
+        let refp = super::super::weighted_reference_full(&traces, &pred, npts);
+        let mut e = make_ev(traces.clone(), pred, obs, refp.clone());
+        let mut scratch = super::super::FamilyScratch::default();
+        let mut out_a = vec![99.0; NAMES.len()];
+        values_into(&e, &mut scratch, &mut out_a);
+        assert!(out_a.iter().all(|x| x.is_finite()));
+        e.pair_stats = Some(super::super::PairStats::new(
+            &traces, npts, &refp, &traces, &refp,
+        ));
+        let mut out_b = vec![-7.0; NAMES.len()];
+        values_into(&e, &mut scratch, &mut out_b);
+        assert_eq!(
+            out_a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            out_b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
     }
 }

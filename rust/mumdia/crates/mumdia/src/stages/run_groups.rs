@@ -32,8 +32,7 @@ use tracing::{info, warn};
 use super::{compete, convert, extract, features, pool, rt_im_train, search_seed, seed_pool};
 use crate::groups;
 use crate::index::Library;
-use crate::spectra::{load_ms1, load_ms2, Ms1Scan};
-use mumdia_core::types::Ms2Scan;
+use crate::spectra::{load_ms1_run, load_ms2_run, Ms1Run, Ms2Run};
 
 pub struct GroupRun<'a> {
     pub cfg: &'a Config,
@@ -68,6 +67,16 @@ pub struct GroupRun<'a> {
     /// the multi-head calibration replaces (`predict_frag.defer_deeplc_to_multihead`): every
     /// band's calibrated table must then have re-predicted every row.
     pub irt_placeholder: bool,
+    /// `true` when the caller runs multiple chains concurrently on the **same** global
+    /// Rayon pool (explicit `experiment.parallel_runs > 1`), so `groups.parallel` must
+    /// divide `rayon::current_num_threads()` by `sched::chains_in_flight()`.
+    /// `false` for single runs and private-pool modes, avoiding double-division (`LPL-29`).
+    pub pool_shared: bool,
+    /// `true` when this run may delete its own `gNN/lib_precursors.parquet` slices right
+    /// after DeepLC adaptation (`true` for single `run`; `false` for `run-experiment`, which
+    /// chooses `slice_source` dynamically as the first completed run and deletes after the
+    /// grouped loop, `LPL-28`).
+    pub may_delete_slices: bool,
 }
 
 /// Paths the pooled stages continue with.
@@ -88,6 +97,9 @@ struct BandExtract {
 pub struct Pooled {
     pub seed: String,
     pub psms: String,
+    /// Per-band `psms_extracted.parquet` paths in band order (read by `audit::run_multi` and
+    /// deleted afterward when `groups.delete_band_intermediates` is on, `LPL-27`).
+    pub psms_bands: Vec<String>,
     /// The chromatogram tables quant reads for this run, in row order: the pooled
     /// `chromatograms.parquet`, or, when it was not written (`groups.pool_chromatograms =
     /// false`), the bands' own tables in band order, each with the overlap losers it does
@@ -95,9 +107,12 @@ pub struct Pooled {
     pub chromatograms: Vec<super::quant::ChromTable>,
     /// The competed tables rescore reads for this run, in row order: the pooled
     /// `psms_competed.parquet`, or, when it was not written (`groups.pool_competed =
-    /// false`), the bands' own tables in band order. Always one table, the pooled one,
-    /// when the candidate audit or match-between-runs is on.
+    /// false`), the bands' own tables in band order (with overlap losers in
+    /// [`Pooled::competed_drops`]).
     pub competed: Vec<String>,
+    /// Per-table overlap-loser `candidate_id` sets parallel to [`Pooled::competed`]. Empty
+    /// vecs when `competed` is pooled or the bands are disjoint (`LPL-27`).
+    pub competed_drops: Vec<Vec<u32>>,
     /// One RT-model identity string for the manifest, e.g. `multihead-80` per group.
     pub rt_model: String,
 }
@@ -351,52 +366,155 @@ fn refuse_unbounded_rt(
     }
 }
 
-/// Content fingerprint of the scans lent to the bands. FNV-1a over every field the
-/// stages read, so any change to any peak changes it.
+/// Whether a grouped run must write band precursor slices and invoke a DeepLC sidecar.
+/// Pure function of config and run flags (zero dependency on seeding), so `run_groups` can
+/// decide before seeding whether to retain the decoded `Ms2Run` across seed-pool and rt-fit
+/// (`LPL-30`).
+fn should_adapt_bands(
+    shared_bands: Option<&str>,
+    keep_caller_irt: bool,
+    mh_heads: usize,
+    repredict: bool,
+) -> bool {
+    shared_bands.is_none() && !keep_caller_irt && (mh_heads > 0 || repredict)
+}
+
+/// Bound `groups.parallel` by the thread pool (leaving one worker free), the number of
+/// concurrent `run-experiment` chains (`sched::chains_in_flight()`), and free memory
+/// headroom (`AUTO_MEMORY_FRACTION` of `avail_bytes` divided by `est_band_bytes *
+/// SAFETY_FACTOR`). When `pool_shared` is `true`, divides `threads` by `chains_in_flight`
+/// before reserving one worker; when `false`, each chain already owns a private pool.
+/// Never returns below `1`.
+fn bound_group_parallel(
+    requested: usize,
+    threads: usize,
+    chains_in_flight: usize,
+    pool_shared: bool,
+    avail_bytes: Option<u64>,
+    est_band_bytes: u64,
+) -> usize {
+    let want = requested.max(1);
+    let chains = chains_in_flight.max(1);
+    let eff_threads = if pool_shared {
+        threads / chains
+    } else {
+        threads
+    };
+    let most_threads = eff_threads.saturating_sub(1).max(1);
+    let mut bound = want.min(most_threads);
+    if est_band_bytes > 0 {
+        if let Some(avail) = avail_bytes {
+            let budget = avail as f64 * crate::sched::AUTO_MEMORY_FRACTION;
+            let per_band = est_band_bytes as f64 * crate::sched::SAFETY_FACTOR;
+            if per_band.is_finite() && per_band > 0.0 {
+                let total_fit = (budget / per_band).floor().max(1.0) as usize;
+                let per_chain_fit = (total_fit / chains).max(1);
+                bound = bound.min(per_chain_fit);
+            }
+        }
+    }
+    bound.max(1)
+}
+
+/// Rough per-band resident memory estimate from precursor and fragment parquet footers only.
+fn est_band_bytes_from_footers(
+    lib_p: &str,
+    lib_f: &str,
+    n_bands: usize,
+    bytes_per_prec: u64,
+    bytes_per_frag: u64,
+) -> u64 {
+    let n_bands = n_bands.max(1) as u64;
+    let n_prec = mumdia_io::table::nrows(lib_p).unwrap_or(0);
+    let n_frag = mumdia_io::table::nrows(lib_f).unwrap_or(0);
+    let prec_band = n_prec.div_ceil(n_bands);
+    let frag_band = n_frag.div_ceil(n_bands);
+    bytes_per_prec
+        .saturating_mul(prec_band)
+        .saturating_add(bytes_per_frag.saturating_mul(frag_band))
+}
+
+/// Total MS2 peaks per isolation window on a flat [`Ms2Run`] (mirrors
+/// `groups::peaks_per_window` bit-for-bit).
+fn peaks_per_window_run(ms2: &Ms2Run) -> BTreeMap<(u64, u64), u64> {
+    let mut peaks: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    for si in 0..ms2.len() {
+        let w = ms2.window(si);
+        *peaks
+            .entry((w.lower_mz.to_bits(), w.upper_mz.to_bits()))
+            .or_default() += ms2.n_peaks(si) as u64;
+    }
+    peaks
+}
+
+/// Allocated buffer capacity (in bytes) of the lent flat spectrum runs.
+fn runs_cap_bytes(ms2: &Ms2Run, ms1: Option<&Ms1Run>) -> (usize, usize) {
+    (ms2.capacity_bytes(), ms1.map_or(0, Ms1Run::capacity_bytes))
+}
+
+/// Content fingerprint of the flat spectrum runs lent to the bands. FNV-1a over every field
+/// the stages read (`scan_index`, `rt`, `window.{lower_mz,upper_mz}`, `n_peaks`, `mz`,
+/// `intensity`, and `im` when present), so any change to any peak changes it.
 ///
-/// Sharing one buffer across bands rests on "no band writes to it", and most of that is
-/// discharged by the type system rather than by this: the stages take `&[Ms2Scan]` and
-/// `&[Ms1Scan]`, so a band that wanted to write would have to change the signature to
-/// `&mut`, which does not compile. What the borrow checker does NOT cover is a write
-/// through interior mutability or `unsafe`, and it says nothing at all about the second
-/// decode of the same artifact returning something different from the first, which this
-/// module now relies on. Both are checked here, in debug builds only: the assertions
-/// below are `debug_assert!`, and in a release build this function returns a constant
-/// that the optimiser deletes along with its call sites.
+/// Sharing one buffer across bands rests on "no band writes to it": the stages take `&Ms2Run`
+/// and `Option<&Ms1Run>`, so writing would not compile. Checking in debug builds also guards
+/// against the second decode of the same artifact differing from the first. In release builds
+/// this returns a constant so the optimizer deletes it along with its call sites.
 #[cfg(debug_assertions)]
-fn scan_fingerprint(ms2: &[Ms2Scan], ms1: &[Ms1Scan]) -> u64 {
+fn scan_fingerprint(ms2: &Ms2Run, ms1: Option<&Ms1Run>) -> u64 {
     #[inline]
     fn mix(h: u64, x: u64) -> u64 {
         (h ^ x).wrapping_mul(0x0000_0100_0000_01b3)
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     h = mix(h, ms2.len() as u64);
-    for s in ms2 {
-        h = mix(h, s.scan_index as u64);
-        h = mix(h, s.rt_seconds.to_bits());
-        h = mix(h, s.window.lower_mz.to_bits());
-        h = mix(h, s.window.upper_mz.to_bits());
-        h = mix(h, s.peaks.len() as u64);
-        for p in &s.peaks {
-            h = mix(h, p.mz.to_bits() as u64);
-            h = mix(h, p.intensity.to_bits() as u64);
-        }
-    }
-    h = mix(h, ms1.len() as u64);
-    for s in ms1 {
-        h = mix(h, s.scan_index as u64);
-        h = mix(h, s.rt_seconds.to_bits());
-        h = mix(h, s.mz.len() as u64);
-        for (m, i) in s.mz.iter().zip(&s.intensity) {
+    for si in 0..ms2.len() {
+        h = mix(h, ms2.scan_index(si) as u64);
+        h = mix(h, ms2.rt(si).to_bits());
+        let w = ms2.window(si);
+        h = mix(h, w.lower_mz.to_bits());
+        h = mix(h, w.upper_mz.to_bits());
+        h = mix(h, ms2.n_peaks(si) as u64);
+        for (&m, &i) in ms2.mz(si).iter().zip(ms2.intensity(si)) {
             h = mix(h, m.to_bits() as u64);
             h = mix(h, i.to_bits() as u64);
         }
+        if let Some(im) = ms2.im(si) {
+            h = mix(h, 1);
+            for k in im.iter() {
+                h = mix(h, k.to_bits() as u64);
+            }
+        } else {
+            h = mix(h, 0);
+        }
+    }
+    if let Some(ms1) = ms1 {
+        h = mix(h, ms1.len() as u64);
+        for si in 0..ms1.len() {
+            h = mix(h, ms1.scan_index(si) as u64);
+            h = mix(h, ms1.rt(si).to_bits());
+            h = mix(h, ms1.n_peaks(si) as u64);
+            for (&m, &i) in ms1.mz(si).iter().zip(ms1.intensity(si)) {
+                h = mix(h, m.to_bits() as u64);
+                h = mix(h, i.to_bits() as u64);
+            }
+            if let Some(im) = ms1.im(si) {
+                h = mix(h, 1);
+                for k in im.iter() {
+                    h = mix(h, k.to_bits() as u64);
+                }
+            } else {
+                h = mix(h, 0);
+            }
+        }
+    } else {
+        h = mix(h, 0);
     }
     h
 }
 
 #[cfg(not(debug_assertions))]
-fn scan_fingerprint(_ms2: &[Ms2Scan], _ms1: &[Ms1Scan]) -> u64 {
+fn scan_fingerprint(_ms2: &Ms2Run, _ms1: Option<&Ms1Run>) -> u64 {
     0
 }
 
@@ -408,26 +526,43 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
     // is a multi-head calibration, a base-model re-prediction or the library's own.
     let d = |name: &str| format!("{}/{}", g.out_dir, name);
     let gd = |i: usize, name: &str| format!("{}/groups/g{i:02}/{name}", g.out_dir);
+    let has_deeplc = cfg.predict_frag.deeplc_python.is_some();
+    let repredict = cfg
+        .rt_im_train
+        .repredicts_library_irt(g.library_input, has_deeplc);
+    let rt_model = if g.mh_heads > 0 {
+        format!("multihead-{}", g.mh_heads)
+    } else if repredict {
+        "base".to_string()
+    } else {
+        "library".to_string()
+    };
+    let keep_caller_irt = repredict && g.library_irt_repredicted;
+    let adapt_bands = should_adapt_bands(g.shared_bands, keep_caller_irt, g.mh_heads, repredict);
 
     // --- the run's MS2, decoded once for the whole seeding phase
     //
     // Each band searches the whole run and differs only in its slice of the library, so
-    // the scans are the same bytes for all of them, and one decode serves the lot. The
-    // buffer is dropped at the end of the seeding phase rather than held to the end of the
-    // run. Nothing between here and extract reads the spectra, and what sits in between is
-    // the retention-time phase, where the DeepLC sidecar runs. Holding ~1 GB of
-    // decoded MS2 across that is exactly the resident set the banding exists to bound, so
-    // the extraction phase below decodes it a second time instead. Two decodes per run
-    // against the 2m this replaces (m = bands), and `run.rs` refuses to share for the same
-    // reason in the ungrouped single-run case. It is decoded before the plan because the
-    // band costs, and under `groups.balance = cost` the cuts, count its peaks per window.
+    // the scans are the same bytes for all of them, and one decode serves the lot. When a
+    // DeepLC sidecar runs between seeding and extraction (`adapt_bands`), the buffer is
+    // dropped after seeding so it does not add to the sidecar's peak RSS, and extraction
+    // decodes it a second time. When `!adapt_bands`, no DeepLC sidecar runs and the buffer
+    // is retained across `seed-pool` and `rt-fit`, skipping the second decode (`LPL-30`).
+    // It is decoded before the plan because the band costs, and under
+    // `groups.balance = cost` the cuts, count its peaks per window.
     info!(stage = %"load-ms2", "run: stage start");
-    let ms2_scans: Vec<Ms2Scan> = load_ms2(&g.converted.ms2)?;
-    let peaks = groups::peaks_per_window(&ms2_scans);
+    let ms2_run: Ms2Run = load_ms2_run(&g.converted.ms2)?;
+    let (ms2_seed_cap, _) = runs_cap_bytes(&ms2_run, None);
+    crate::memlog::report("run_groups:seed_ms2_loaded", &[("ms2_cap", ms2_seed_cap)]);
+    let peaks = peaks_per_window_run(&ms2_run);
 
     // --- plan
     let windows = windows_of(&g.converted.isolation_windows)?;
-    let stats = TableFile::open(g.lib_precursors)?.row_group_stats("precursor_mz")?;
+    let mut lib_pt = Some(TableFile::open(g.lib_precursors)?);
+    let stats = lib_pt
+        .as_ref()
+        .expect("lib_pt opened")
+        .row_group_stats("precursor_mz")?;
     let cost_weight = |lo: f64, hi: f64| -> f64 {
         groups::est_precursors(&stats, lo, hi)
             * peaks
@@ -521,15 +656,23 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
     // kept because lifting it changes how many bands are resident at once and no other
     // blocking wait of a band was re-checked. Leave at least one worker free.
     let threads = rayon::current_num_threads();
+    let chains = crate::sched::chains_in_flight();
     let par = {
         let want = cfg.groups.parallel.max(1);
-        let most = threads.saturating_sub(1).max(1);
+        let eff_threads = if g.pool_shared {
+            threads / chains.max(1)
+        } else {
+            threads
+        };
+        let most = eff_threads.saturating_sub(1).max(1);
         if want > most {
             tracing::warn!(
                 requested = want,
                 used = most,
                 threads,
-                "groups.parallel is at least the thread count, which would deadlock: every band in flight parks a worker on its accumulation channel. Using one fewer band than there are threads; raise --threads to run more at once"
+                chains_in_flight = chains,
+                pool_shared = g.pool_shared,
+                "groups.parallel exceeds available thread share; leaving one worker free. Raise --threads to run more at once"
             );
             most
         } else {
@@ -543,27 +686,80 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
     // and under `run-experiment` (no manifest) the record was then dropped.
     let keep_records = g.man.is_some();
     let ms2_fingerprint = {
+        let avail_seed = crate::sched::memory_reading().map(|m| m.available);
+        let seed_frag_b = if matches!(
+            cfg.search_seed.matcher,
+            mumdia_core::config::MatcherKind::Fragindex
+        ) {
+            12u64
+                + if cfg.search_seed.count_fragments_once {
+                    2
+                } else {
+                    0
+                }
+        } else {
+            28u64
+        };
+        let est_seed_band = est_band_bytes_from_footers(
+            g.lib_precursors,
+            g.lib_fragments,
+            plan.bands.len(),
+            56,
+            seed_frag_b,
+        );
+        let par_seed = bound_group_parallel(
+            par,
+            threads,
+            chains,
+            g.pool_shared,
+            avail_seed,
+            est_seed_band,
+        );
+        if par_seed < par {
+            warn!(
+                requested = par,
+                used = par_seed,
+                chains_in_flight = chains,
+                available_bytes = avail_seed.unwrap_or(0),
+                est_band_bytes = est_seed_band,
+                "groups: clamping seeding groups.parallel to fit free memory headroom"
+            );
+        }
         info!(
-            scans = ms2_scans.len(),
+            scans = ms2_run.len(),
             bands = plan.bands.len(),
+            parallel = par_seed,
             "groups: MS2 decoded once for the seeding phase and shared"
         );
-        let fp = scan_fingerprint(&ms2_scans, &[]);
+        let fp = scan_fingerprint(&ms2_run, None);
         // Each band's estimated cost, its windows' precursors times their MS2 peaks, so the
         // band queues below start the longest bands first (`groups::window_costs`).
         let window_cost = groups::window_costs(&plan.windows, &stats, &peaks);
         for b in &plan.bands {
             band_cost.insert(b.index, b.windows.iter().map(|&w| window_cost[w]).sum());
         }
+        // Compute all band row spans once from the single open precursor handle (`LPL-28`).
+        let band_ranges: Vec<(f64, f64)> = plan.bands.iter().map(|b| (b.mz_lo, b.mz_hi)).collect();
+        let band_spans = Library::precursor_row_spans_from(
+            lib_pt.as_ref().expect("lib_pt opened"),
+            &stats,
+            &band_ranges,
+        )?;
+        drop(peaks);
+        drop(stats);
+        if !adapt_bands {
+            lib_pt.take();
+        }
 
-        // Bands are independent, so `groups.parallel` of them are sliced and seeded at once,
+        // Bands are independent, so `par_seed` of them are sliced and seeded at once,
         // through a bounded queue: at most that many in flight, which bounds how many
         // working sets are resident (the whole point of banding), and a free slot takes the
         // next band at once instead of waiting for a chunk's slowest band. Results do not
         // depend on the schedule, and the records below are merged in band order.
-        let slice_one =
-        |b: &groups::Band| -> Result<Option<(Band, Vec<mumdia_core::manifest::ArtifactRecord>)>> {
-            let (first, n) = Library::precursor_row_span(g.lib_precursors, b.mz_lo, b.mz_hi)?;
+        let slice_one = |&(pos, b): &(usize, &groups::Band)| -> Result<
+            Option<(Band, Vec<mumdia_core::manifest::ArtifactRecord>)>,
+        > {
+            let (first, n) = band_spans[pos];
             if n == 0 {
                 info!(
                     group = b.index,
@@ -581,25 +777,28 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
             // sidecar rewrites the band (below).
             let seed = gd(b.index, "seed_psms.parquet");
             info!(stage = %"search-seed", group = b.index, "run: stage start");
-            let written = search_seed::run_hashed(search_seed::SearchSeedParams {
-            observed_im_q: cfg.rt_im_train.seed_observed_im_q(),
-            // A band seeds for `seed-pool`, which pools its calibrants at the pooled q.
-            anchor_ladder: None,
-                precursor_span: Some((first, n)),
-                ms2: &g.converted.ms2,
-                library_precursors: g.lib_precursors,
-                library_fragments: g.lib_fragments,
-                out: &seed,
-                cfg: &cfg.search_seed,
-                bucket_size: cfg.extract.bucket_size,
-                fragment_offset: None,
-                ms2_scans: Some(&ms2_scans),
-                // The band writes its calibrant deviations so `seed-pool` can fit the
-                // mass calibration once over the whole run rather than average the
-                // bands' fitted scalars (see `crate::masscal`).
-                emit_calibrants: true,
-                library: None,
-            })?;
+            let written = search_seed::run_with_ms2_run(
+                search_seed::SearchSeedParams {
+                    observed_im_q: cfg.rt_im_train.seed_observed_im_q(),
+                    // A band seeds for `seed-pool`, which pools its calibrants at the pooled q.
+                    anchor_ladder: None,
+                    precursor_span: Some((first, n)),
+                    ms2: &g.converted.ms2,
+                    library_precursors: g.lib_precursors,
+                    library_fragments: g.lib_fragments,
+                    out: &seed,
+                    cfg: &cfg.search_seed,
+                    bucket_size: cfg.extract.bucket_size,
+                    fragment_offset: None,
+                    ms2_scans: None,
+                    // The band writes its calibrant deviations so `seed-pool` can fit the
+                    // mass calibration once over the whole run rather than average the
+                    // bands' fitted scalars (see `crate::masscal`).
+                    emit_calibrants: true,
+                    library: None,
+                },
+                &ms2_run,
+            )?;
             let rec: Vec<mumdia_core::manifest::ArtifactRecord> = if keep_records {
                 vec![written.record(
                     &format!("{}[g{:02}]", artifact::SEED_PSMS.0, b.index),
@@ -630,7 +829,8 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
                 .map(|b| band_cost[&b.index])
                 .collect::<Vec<f64>>(),
         );
-        let done = groups::run_bounded(&plan.bands, par, &seed_order, slice_one)?;
+        let indexed_bands: Vec<(usize, &groups::Band)> = plan.bands.iter().enumerate().collect();
+        let done = groups::run_bounded(&indexed_bands, par_seed, &seed_order, slice_one)?;
         for (band, recs) in done.into_iter().flatten() {
             for r in recs {
                 record_opt(g.man.as_deref_mut(), r);
@@ -639,13 +839,23 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
         }
         debug_assert_eq!(
             fp,
-            scan_fingerprint(&ms2_scans, &[]),
+            scan_fingerprint(&ms2_run, None),
             "a band's seed search modified the shared MS2 buffer"
         );
         fp
     };
-    drop(ms2_scans);
-    drop(peaks);
+    let kept_ms2 = if adapt_bands {
+        drop(ms2_run);
+        crate::memlog::report("run_groups:seed_ms2_dropped", &[("ms2_cap", 0)]);
+        None
+    } else {
+        info!(
+            scans = ms2_run.len(),
+            "groups: no DeepLC sidecar runs; retaining MS2 buffer across seed-pool and rt-fit"
+        );
+        crate::memlog::report("run_groups:seed_ms2_retained", &[("ms2_cap", ms2_seed_cap)]);
+        Some(ms2_run)
+    };
     if bands.is_empty() {
         bail!("groups: no band selects any precursor of the library");
     }
@@ -683,6 +893,18 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
         cfg: &cfg.search_seed,
         out: &pooled_seed,
     })?;
+    if cfg.groups.delete_band_intermediates {
+        let (mut files, mut bytes) = (0u64, 0u64);
+        for cal_path in &calibrants {
+            let (f, b) = crate::stages::delete_intermediate(cal_path, "band seed calibrants")?;
+            files += f;
+            bytes += b;
+        }
+        info!(
+            groups = calibrants.len(),
+            files, bytes, "groups: deleted band seed calibrant files after seed-pool"
+        );
+    }
     record_hashing(
         g.man.as_deref_mut(),
         artifact::SEED_PSMS.0,
@@ -722,26 +944,14 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
         Some(n)
     };
     // --- RT model for every band, against the pooled anchors
-    let has_deeplc = cfg.predict_frag.deeplc_python.is_some();
     let python = cfg.predict_frag.deeplc_python.as_deref();
     let script =
         crate::sidecar::resolve_script(&cfg.predict_frag.sidecar_script_dir, "deeplc_finetune.py");
-    let repredict = cfg
-        .rt_im_train
-        .repredicts_library_irt(g.library_input, has_deeplc);
-    let rt_model = if g.mh_heads > 0 {
-        format!("multihead-{}", g.mh_heads)
-    } else if repredict {
-        "base".to_string()
-    } else {
-        "library".to_string()
-    };
     let mut repredicted: Vec<(String, u32)> = Vec::new();
     // One DeepLC worker for all the bands (`groups.rt_adaptation = once_per_run`).
     // The caller re-predicted the library with the base model already, and the bands are
     // slices of that table: re-predicting them again only recomputes the same model's
     // values in different company.
-    let keep_caller_irt = repredict && g.library_irt_repredicted;
     if let Some(shared) = g.shared_bands {
         // Take a previous run's adapted bands wholesale: same ids, same row order, which is
         // what `fragment_offset` and the per-band seed views key on. Only the retention
@@ -779,12 +989,12 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
     // A previous run of the same experiment that planned the same bands under the same
     // library wrote the same bytes (a slice is a deterministic function of the library and
     // the row span), so its slices are taken instead where `slices_from` offers them.
-    let adapt_bands = g.shared_bands.is_none() && !keep_caller_irt && (g.mh_heads > 0 || repredict);
     if adapt_bands {
         let reuse_dir = g
             .slices_from
             .filter(|dir| same_plan(&format!("{dir}/plan.json"), &d("groups/plan.json")));
-        let write_one = |b: &Band| -> Result<String> {
+        let lib_pt_ref = lib_pt.as_ref().expect("lib_pt retained for adapt_bands");
+        let write_one = |b: &Band| -> Result<(String, bool)> {
             let (first, n) = b.span.expect("bands are read by span until adapted");
             if let Some(dir) = reuse_dir {
                 let from = format!("{dir}/g{:02}/lib_precursors.parquet", b.index);
@@ -798,22 +1008,23 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
                         reused = %from,
                         "run: stage skipped"
                     );
-                    return Ok(from);
+                    return Ok((from, false));
                 }
             }
             let out = gd(b.index, "lib_precursors.parquet");
             info!(stage = %"band-slice", group = b.index, rows = n, "run: stage start");
-            groups::write_band_slice(g.lib_precursors, first, n, &out)?;
-            Ok(out)
+            groups::write_band_slice_from(lib_pt_ref, first, n, &out)?;
+            Ok((out, true))
         };
         let order: Vec<usize> = (0..bands.len()).collect();
         let files = groups::run_bounded(&bands, par, &order, write_one)?;
-        for (b, file) in bands.iter_mut().zip(files) {
+        lib_pt.take();
+        let mut own_slices: Vec<Option<String>> = Vec::with_capacity(files.len());
+        for (b, (file, is_own)) in bands.iter_mut().zip(files) {
+            own_slices.push(is_own.then(|| file.clone()));
             b.prec = file;
             b.span = None;
         }
-    }
-    if adapt_bands {
         let name = band_lib_name(&rt_model);
         let pairs: Vec<(String, String)> = bands
             .iter()
@@ -866,6 +1077,21 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
             b.prec = out;
             b.span = None;
         }
+        if cfg.groups.delete_band_intermediates && g.may_delete_slices {
+            let (mut files_del, mut bytes_del) = (0u64, 0u64);
+            for path in own_slices.iter().flatten() {
+                let (f, b) = crate::stages::delete_intermediate(path, "band precursor slice")?;
+                files_del += f;
+                bytes_del += b;
+            }
+            if files_del > 0 {
+                info!(
+                    files = files_del,
+                    bytes = bytes_del,
+                    "groups: deleted own band precursor slices after DeepLC adaptation"
+                );
+            }
+        }
     }
     // The pooled anchors carry the library's iRT as it was when seeded; after a
     // re-prediction each anchor takes its band's new value, so rt-im-train can read the
@@ -911,49 +1137,93 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
     // --- windows, extract, features, compete per band
     let mut arts: Vec<pool::BandArtifacts> = Vec::new();
     let mut cals: Vec<(usize, String)> = Vec::new();
-    // --- the run's spectra, decoded once for the whole extraction phase
+    // --- the run's spectra for the whole extraction phase
     //
-    // Both are decoded here, after the retention-time phase and its per-band DeepLC
-    // sidecars, and both are dropped at the end of this block, before the pooling that
-    // reads and rewrites the run's largest artifacts. Neither is resident anywhere else.
-    // The MS2 is a second decode of the artifact the seeding phase already read; see the
-    // note there for why that is cheaper than holding it. `extract` itself loaded both
-    // from these paths, so the failure on a missing or unreadable artifact is the same
-    // one, raised a moment earlier.
+    // MS2 is reused from the seeding phase when no DeepLC sidecar ran (`!adapt_bands`) and
+    // decoded a second time only when it was dropped for DeepLC (`LPL-30`). MS1 is decoded
+    // here, after the retention-time phase, and both are dropped at the end of this block,
+    // before pooling reads and rewrites the run's largest artifacts.
     {
-        info!(stage = %"load-ms2", "run: stage start");
-        let ms2_scans: Vec<Ms2Scan> = load_ms2(&g.converted.ms2)?;
+        let ms2_run: Ms2Run = match kept_ms2 {
+            Some(r) => {
+                info!(
+                    scans = r.len(),
+                    "groups: reusing retained MS2 buffer for extraction (second decode skipped)"
+                );
+                r
+            }
+            None => {
+                info!(stage = %"load-ms2", "run: stage start");
+                load_ms2_run(&g.converted.ms2)?
+            }
+        };
         info!(stage = %"load-ms1", "run: stage start");
-        let ms1_scans: Vec<Ms1Scan> = load_ms1(&g.converted.ms1)?;
+        let ms1_run: Ms1Run = load_ms1_run(&g.converted.ms1)?;
+        let (ms2_cap, ms1_cap) = runs_cap_bytes(&ms2_run, Some(&ms1_run));
+        crate::memlog::report(
+            "run_groups:extract_spectra_loaded",
+            &[("ms2_cap", ms2_cap), ("ms1_cap", ms1_cap)],
+        );
         // The seeded and the extracted band tables are joined by candidate id and scored on
         // one q scale, so the two phases have to have searched the same spectra. They are the
         // same file read twice by a deterministic loader, which is why this is a
         // debug_assert and not a run-time check.
         debug_assert_eq!(
             ms2_fingerprint,
-            scan_fingerprint(&ms2_scans, &[]),
+            scan_fingerprint(&ms2_run, None),
             "the extraction phase decoded a different MS2 than the seeding phase"
         );
-        let extract_fingerprint = scan_fingerprint(&ms2_scans, &ms1_scans);
+        let extract_fingerprint = scan_fingerprint(&ms2_run, Some(&ms1_run));
+        let avail_extract = crate::sched::memory_reading().map(|m| m.available);
+        let est_extract_band =
+            est_band_bytes_from_footers(g.lib_precursors, g.lib_fragments, bands.len(), 56, 28);
+        let par_extract = bound_group_parallel(
+            par,
+            threads,
+            chains,
+            g.pool_shared,
+            avail_extract,
+            est_extract_band,
+        );
+        if par_extract < par {
+            warn!(
+                requested = par,
+                used = par_extract,
+                chains_in_flight = chains,
+                available_bytes = avail_extract.unwrap_or(0),
+                est_band_bytes = est_extract_band,
+                "groups: clamping extraction groups.parallel to fit free memory headroom"
+            );
+        }
         info!(
-            ms2 = ms2_scans.len(),
-            ms1 = ms1_scans.len(),
+            ms2 = ms2_run.len(),
+            ms1 = ms1_run.len(),
             bands = bands.len(),
+            parallel = par_extract,
             "groups: spectra decoded once for the extraction phase and shared"
         );
         // The MS1 offset is one per run, so it is learned once from the pooled seed rather
         // than per band (a band holds too few anchors for a stable median), on these scans.
-        let ext_cfg = crate::stages::ms1cal::extract_cfg_scans(
+        let ext_cfg = crate::stages::ms1cal::extract_cfg_run(
             &cfg.extract,
             &pooled_seed,
-            &ms1_scans,
+            &ms1_run,
             cfg.rt_im_train.q_train,
         )?;
-        // `groups.parallel` bands at a time, through the same bounded queue as the seeding
+        // `par_extract` bands at a time, through the same bounded queue as the seeding
         // phase, most expensive first. Each band in flight holds its own extraction working
         // set, so that bound is what the stage's memory scales with; the artifacts are pooled
         // in band order regardless of which band finishes first.
         // Phase 1 of two: retention-time windows and extraction for every band.
+        // Hoist `spectra_has_im` once instead of parsing the report JSON per band (`LPL-31`).
+        let chrom_im = cfg
+            .features
+            .im_features
+            .on(crate::instrument::spectra_has_im(&g.converted.ms2));
+        let win_opts = rt_im_train::WindowWriteOpts {
+            hash_output: keep_records,
+            write_file: keep_records,
+        };
         let band_extract = |b: &Band| -> Result<BandExtract> {
             let mut recs: Vec<mumdia_core::manifest::ArtifactRecord> = Vec::new();
             let windows = gd(b.index, "run_windows.parquet");
@@ -962,7 +1232,7 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
             info!(stage = %"rt-im-train", group = b.index, "run: stage start");
             // Handed to this band's extract in memory; see `rt_im_train::RtWindows`.
             // The run's one fit, applied to this band's table.
-            let (windows_written, fitted_windows) = rt_im_train::apply_in_memory(
+            let (windows_written, fitted_windows) = rt_im_train::apply_in_memory_with(
                 &shared_rt_fit,
                 &rt_im_train::ApplyParams {
                     precursor_span: b.span,
@@ -974,6 +1244,7 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
                     im_window_floor: None,
                     im_psms: None,
                 },
+                win_opts,
             )?;
             if keep_records {
                 recs.push(windows_written.record(
@@ -987,36 +1258,39 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
             let psms = gd(b.index, "psms_extracted.parquet");
             let chrom = gd(b.index, "chromatograms.parquet");
             info!(stage = %"extract", group = b.index, candidates = b.n, "run: stage start");
-            let (psms_written, chrom_written) = extract::run_hashed(extract::ExtractParams {
-                precursor_span: b.span,
-                ms2: &g.converted.ms2,
-                library_precursors: &b.prec,
-                library_fragments: g.lib_fragments,
-                run_windows: &windows,
-                ms1: Some(&g.converted.ms1),
-                mass_cal: Some(&mass_cal),
-                out_psms: &psms,
-                out_chrom: &chrom,
-                restrict_candidates: None,
-                cfg: &ext_cfg,
-                config_hash: ch,
-                // A band file carries local ids with its fragments at the band's offset; a
-                // span implies it.
-                fragment_offset: b.span.is_none().then_some(b.offset),
-                sibling_bands: par,
-                rt_windows: fitted_windows,
-                scans: Some(extract::SharedScans {
-                    ms2: &ms2_scans,
-                    ms1: Some(&ms1_scans),
-                }),
-                trace_pad: None,
-                retrace_skeleton: None,
-                library: None,
-                chrom_im: cfg
-                    .features
-                    .im_features
-                    .on(crate::instrument::spectra_has_im(&g.converted.ms2)),
-            })?;
+            let (psms_written, chrom_written) = extract::run_hashed_with_runs(
+                extract::ExtractParams {
+                    precursor_span: b.span,
+                    ms2: &g.converted.ms2,
+                    library_precursors: &b.prec,
+                    library_fragments: g.lib_fragments,
+                    run_windows: &windows,
+                    ms1: Some(&g.converted.ms1),
+                    mass_cal: Some(&mass_cal),
+                    out_psms: &psms,
+                    out_chrom: &chrom,
+                    restrict_candidates: None,
+                    cfg: &ext_cfg,
+                    config_hash: ch,
+                    // A band file carries local ids with its fragments at the band's offset; a
+                    // span implies it.
+                    fragment_offset: b.span.is_none().then_some(b.offset),
+                    sibling_bands: par_extract,
+                    rt_windows: fitted_windows,
+                    scans: None,
+                    trace_pad: None,
+                    retrace_skeleton: None,
+                    library: None,
+                    chrom_im,
+                },
+                extract::SharedRuns {
+                    ms2: Some(&ms2_run),
+                    ms1: Some(&ms1_run),
+                },
+            )?;
+            if keep_records && cfg.groups.delete_band_intermediates {
+                crate::stages::delete_intermediate(&windows, "band run_windows")?;
+            }
             if keep_records {
                 recs.push(psms_written.record(
                     &format!("{}[g{:02}]", artifact::PSMS_EXTRACTED.0, b.index),
@@ -1049,16 +1323,26 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
                 .collect::<Vec<f64>>(),
         );
         let extracted: Vec<BandExtract> =
-            groups::run_bounded(&bands, par, &extract_order, band_extract)?;
+            groups::run_bounded(&bands, par_extract, &extract_order, band_extract)?;
         debug_assert_eq!(
             extract_fingerprint,
-            scan_fingerprint(&ms2_scans, &ms1_scans),
+            scan_fingerprint(&ms2_run, Some(&ms1_run)),
             "a band's extract modified the shared scan buffers"
         );
-        drop(ms2_scans);
-        drop(ms1_scans);
+        drop(shared_rt_fit);
+        drop(ms2_run);
+        drop(ms1_run);
+        crate::memlog::report(
+            "run_groups:extract_spectra_dropped",
+            &[("ms2_cap", 0), ("ms1_cap", 0)],
+        );
 
         // Phase 2 of two: features and competition.
+        // Hoist audit/pool decisions so `band_features` knows whether `gNN/psms_extracted.parquet`
+        // can be deleted immediately after `compete` (`LPL-27`, `LPL-28`).
+        let audit = cfg.extract.emit_candidate_audit && keep_records;
+        let pool_psms = false;
+        let seed_corrob = features::SeedCorroboration::load(&pooled_seed)?;
         let band_features = |e: &BandExtract| -> Result<(
             pool::BandArtifacts,
             (usize, String),
@@ -1068,18 +1352,21 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
             let feats = gd(e.index, "features.parquet");
             let pin = gd(e.index, "run.pin");
             info!(stage = %"features", group = e.index, "run: stage start");
-            let features_written = features::run_hashed(features::FeaturesParams {
-                psms: &e.psms,
-                chromatograms: &e.chrom,
-                // Corroboration keys on the seed by candidate id, and the band's tables
-                // carry library-wide ids, so the pooled seed is the one that matches.
-                // Its q is the pooled one either way.
-                seed: Some(&pooled_seed),
-                out: &feats,
-                out_pin: &pin,
-                cfg: &cfg.features,
-                q1_tolerances: None,
-            })?;
+            let features_written = features::run_hashed_with_seed(
+                features::FeaturesParams {
+                    psms: &e.psms,
+                    chromatograms: &e.chrom,
+                    // Corroboration keys on the seed by candidate id, and the band's tables
+                    // carry library-wide ids, so the pooled seed is the one that matches.
+                    // Its q is the pooled one either way.
+                    seed: Some(&pooled_seed),
+                    out: &feats,
+                    out_pin: &pin,
+                    cfg: &cfg.features,
+                    q1_tolerances: None,
+                },
+                Some(&seed_corrob),
+            )?;
             if keep_records {
                 recs.push(features_written.record(
                     &format!("{}[g{:02}]", artifact::FEATURES.0, e.index),
@@ -1106,6 +1393,25 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
                     ch,
                 ));
             }
+            if cfg.groups.delete_band_intermediates {
+                let mut del = vec![feats.as_str(), pin.as_str()];
+                // Keep gNN/psms_extracted.parquet until audit::run_multi finishes in `run.rs`.
+                if !pool_psms && !audit {
+                    del.push(e.psms.as_str());
+                }
+                let (mut f_del, mut b_del) = (0u64, 0u64);
+                for path in del {
+                    let (f, b) = crate::stages::delete_intermediate(path, "band intermediate")?;
+                    f_del += f;
+                    b_del += b;
+                }
+                info!(
+                    group = e.index,
+                    files = f_del,
+                    bytes = b_del,
+                    "groups: deleted band intermediates immediately after compete"
+                );
+            }
             Ok((
                 pool::BandArtifacts {
                     psms: e.psms.clone(),
@@ -1124,7 +1430,17 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
                 .map(|e| e.npsm as f64)
                 .collect::<Vec<f64>>(),
         );
-        let done = groups::run_bounded(&extracted, par, &features_order, band_features)?;
+        // Decouple Phase 2 concurrency from `groups.parallel` (`LPL-29`): `features` already
+        // saturates CPU/IO internally and sizes its chunk store by `chains_in_flight()`.
+        let par_features = 1usize;
+        info!(
+            bands = extracted.len(),
+            parallel = par_features,
+            requested = par,
+            "groups: running Phase 2 (features + compete) sequentially per run to bound ChromChunk RSS and thread contention"
+        );
+        let done = groups::run_bounded(&extracted, par_features, &features_order, band_features)?;
+        drop(seed_corrob);
         for (art, cal, recs) in done {
             for r in recs {
                 record_opt(g.man.as_deref_mut(), r);
@@ -1146,29 +1462,23 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
 
     // --- pool into the single-run artifacts
     //
-    // The competed rows are left per band only where rescore then reads exactly the rows
-    // the pooled table would hold, in its order, and nothing else reads that table: see
-    // `groups.pool_competed`.
-    let pooled_competed_path = d("psms_competed.parquet");
-    // The candidate audit reads the pooled extracted and competed tables, and only a single
-    // `run` (the caller with a manifest) runs it; `run-experiment` says so once.
+    // The competed rows stay per band whenever `groups.pool_competed = false`: rescore
+    // streams the band tables directly and drops overlap losers from `competed_drops`, and
+    // `audit::run_multi` scans the per-band extracted and competed tables (`LPL-27`).
     let audit = cfg.extract.emit_candidate_audit && keep_records;
-    let pool_competed = cfg.groups.pool_competed || !bands_disjoint || audit;
-    if !cfg.groups.pool_competed {
-        if pool_competed {
-            info!(
-                bands_disjoint,
-                audit,
-                "groups: groups.pool_competed is off, but the competed table is pooled: the \
-                 bands overlap, or the candidate audit reads it"
-            );
-        } else {
-            info!(
-                groups = arts.len(),
-                "groups: the competed rows stay per band and rescore reads the band tables \
-                 (groups.pool_competed = false)"
-            );
-        }
+    let pool_competed = cfg.groups.pool_competed;
+    let pool_psms = false;
+    let pooled_competed_path = d("psms_competed.parquet");
+    let competed_losers_path = d("groups/overlap_losers_competed.parquet");
+    let write_competed_losers = !pool_competed && !bands_disjoint;
+    if !pool_competed {
+        info!(
+            groups = arts.len(),
+            bands_disjoint,
+            audit,
+            "groups: the competed rows stay per band and rescore reads the band tables with \
+             overlap losers (groups.pool_competed = false)"
+        );
     }
     // The chromatograms have one reader, quant, which can read the band tables itself with
     // the overlap losers (`groups.pool_chromatograms`).
@@ -1183,22 +1493,17 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
              overlap losers (groups.pool_chromatograms = false)"
         );
     }
-    // The pooled extracted table has exactly one reader, the candidate audit, and that is
-    // off by default. Pooling it anyway read and rewrote every band's extracted rows for a
-    // file nothing opens; the per-band tables stay where they are either way.
-    let pool_psms = audit;
-    if !pool_psms {
-        info!(
-            groups = arts.len(),
-            "groups: psms_extracted stays per band (nothing but the candidate audit of a single run reads the pooled table)"
-        );
-    }
+    info!(
+        groups = arts.len(),
+        audit, "groups: psms_extracted stays per band (audit scans the band tables directly)"
+    );
     let psms_path = d("psms_extracted.parquet");
     // A pooled table (or loser sets) an earlier run left here under other settings is not
     // this run's, and nothing would say so: take it away with its companions, so that neither
     // a later standalone stage nor a reader of the directory mistakes it for this run's.
     let stale = [
         (!pool_competed).then_some(&pooled_competed_path),
+        (!write_competed_losers).then_some(&competed_losers_path),
         Some(if pool_chromatograms {
             &losers_path
         } else {
@@ -1212,6 +1517,7 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
     let mut out = Pooled {
         seed: pooled_seed,
         psms: psms_path,
+        psms_bands: arts.iter().map(|a| a.psms.clone()).collect(),
         // Filled in below, once the pool has found the overlap losers.
         chromatograms: Vec::new(),
         competed: if pool_competed {
@@ -1219,18 +1525,27 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
         } else {
             arts.iter().map(|a| a.competed.clone()).collect()
         },
+        competed_drops: Vec::new(),
         rt_model,
     };
     info!(stage = %"pool", groups = arts.len(), "run: stage start");
-    let stats = pool::run(pool::PoolParams {
-        bands: &arts,
-        out_psms: pool_psms.then_some(out.psms.as_str()),
-        out_chromatograms: pool_chromatograms.then_some(pooled_chrom_path.as_str()),
-        out_losers: (!pool_chromatograms).then_some(losers_path.as_str()),
-        out_competed: pool_competed.then_some(pooled_competed_path.as_str()),
-        bands_disjoint,
-    })
+    let stats = pool::run_with_competed_losers(
+        pool::PoolParams {
+            bands: &arts,
+            out_psms: pool_psms.then_some(out.psms.as_str()),
+            out_chromatograms: pool_chromatograms.then_some(pooled_chrom_path.as_str()),
+            out_losers: (!pool_chromatograms).then_some(losers_path.as_str()),
+            out_competed: pool_competed.then_some(pooled_competed_path.as_str()),
+            bands_disjoint,
+        },
+        write_competed_losers.then_some(competed_losers_path.as_str()),
+    )
     .context("pooling the window groups")?;
+    out.competed_drops = if pool_competed {
+        vec![Vec::new()]
+    } else {
+        stats.competed_losers
+    };
     out.chromatograms = if pool_chromatograms {
         vec![super::quant::ChromTable::whole(&pooled_chrom_path)]
     } else {
@@ -1342,30 +1657,10 @@ pub fn run(mut g: GroupRun) -> Result<Pooled> {
                 .with_context(|| format!("copying {src} beside the pooled table"))?;
         }
     }
-    // Opt-in: the bands' extracted and feature tables are read by nothing once the pool is
-    // written (features are carried by the competed table; the extracted table's one
-    // reader, the candidate audit, reads the pooled copy), and on a large run they are the
-    // bulk of the band directories. Chromatograms and competed tables stay: the pooled
-    // copies are what later stages read, but the band copies are what `mumdia pool
-    // --groups-dir` re-pools from.
-    if cfg.groups.delete_band_intermediates {
-        let (mut files, mut bytes) = (0u64, 0u64);
-        for (index, _) in &cals {
-            for name in ["psms_extracted.parquet", "features.parquet", "run.pin"] {
-                let (f, b) =
-                    crate::stages::delete_intermediate(&gd(*index, name), "band intermediate")?;
-                files += f;
-                bytes += b;
-            }
-        }
-        info!(
-            groups = cals.len(),
-            files,
-            bytes,
-            "groups: deleted the bands' psms_extracted and features tables after pooling \
-             (groups.delete_band_intermediates); the manifest still lists them"
-        );
-    }
+    // Band intermediates (`features.parquet`, `run.pin`, and `psms_extracted.parquet` when
+    // `!audit`) are deleted immediately after `compete` inside `band_features` (`LPL-28`);
+    // when `audit` is on, `run.rs` deletes `pooled.psms_bands` immediately after
+    // `audit::run_multi` completes (`LPL-27`).
     info!(
         groups = arts.len(),
         duplicates = stats.duplicates,
@@ -1560,5 +1855,113 @@ mod tests {
             })
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bound_group_parallel_respects_threads_chains_and_memory_headroom() {
+        const GIB: u64 = 1 << 30;
+        // Thread cap leaves one worker free.
+        assert_eq!(bound_group_parallel(16, 8, 1, false, None, 0), 7);
+        assert_eq!(bound_group_parallel(4, 1, 1, false, None, 0), 1);
+        // Private pool (`pool_shared = false`): no double-division of threads across chains.
+        assert_eq!(bound_group_parallel(8, 16, 4, false, None, 0), 8);
+        // Shared global pool (`pool_shared = true`): divides threads by chains before leaving 1 free.
+        assert_eq!(bound_group_parallel(8, 16, 4, true, None, 0), 3);
+        assert_eq!(bound_group_parallel(8, 8, 4, true, None, 0), 1);
+        // Memory headroom: floor(20 * 0.7 / (2 * 1.35)) = floor(14 / 2.7) = 5.
+        assert_eq!(
+            bound_group_parallel(8, 32, 1, false, Some(20 * GIB), 2 * GIB),
+            5
+        );
+        // Chains in flight divide the fitted band count across concurrent runs in both modes.
+        assert_eq!(
+            bound_group_parallel(8, 32, 2, false, Some(20 * GIB), 2 * GIB),
+            2
+        );
+        assert_eq!(
+            bound_group_parallel(8, 32, 2, true, Some(20 * GIB), 2 * GIB),
+            2
+        );
+        // Never drops below 1 even when memory is tight.
+        assert_eq!(bound_group_parallel(8, 32, 4, true, Some(GIB), 10 * GIB), 1);
+        // Unreadable memory or zero estimate keeps thread-capped request.
+        assert_eq!(bound_group_parallel(8, 16, 2, false, None, 2 * GIB), 8);
+        assert_eq!(bound_group_parallel(8, 16, 2, false, Some(20 * GIB), 0), 8);
+    }
+
+    #[test]
+    fn should_adapt_bands_truth_table() {
+        assert!(!should_adapt_bands(Some("prev/groups"), false, 8, true));
+        assert!(!should_adapt_bands(None, true, 8, true));
+        assert!(!should_adapt_bands(None, false, 0, false));
+        assert!(should_adapt_bands(None, false, 8, false));
+        assert!(should_adapt_bands(None, false, 0, true));
+        assert!(should_adapt_bands(None, false, 8, true));
+    }
+
+    #[test]
+    fn scans_cap_bytes_counts_allocated_capacity_over_len() {
+        use crate::spectra::Ms1Scan;
+        use mumdia_core::types::{IsolationWindow, Ms2Scan, Peak};
+
+        let mut peaks = Vec::with_capacity(16);
+        peaks.push(Peak {
+            mz: 400.0,
+            intensity: 100.0,
+        });
+        assert!(crate::memlog::bytes_of_cap(&peaks) > crate::memlog::bytes_of(&peaks));
+
+        let ms2 = Ms2Run::from_scans(&[Ms2Scan {
+            scan_index: 0,
+            rt_seconds: 10.0,
+            window: IsolationWindow {
+                lower_mz: 400.0,
+                upper_mz: 425.0,
+                target_mz: 412.5,
+                im_lower: None,
+                im_upper: None,
+            },
+            peaks,
+            im: Some(vec![0.9]),
+        }]);
+        let ms1 = Ms1Run::from_scans(&[Ms1Scan {
+            scan_index: 0,
+            rt_seconds: 10.0,
+            mz: vec![500.0, 501.0],
+            intensity: vec![10.0, 20.0],
+            im: Some(vec![0.8, 0.85]),
+        }]);
+
+        let (ms2_cap, ms1_cap) = runs_cap_bytes(&ms2, Some(&ms1));
+        assert_eq!(ms2_cap, ms2.capacity_bytes());
+        assert_eq!(ms1_cap, ms1.capacity_bytes());
+        assert!(ms2_cap >= ms2.bytes_used());
+        assert!(ms1_cap >= ms1.bytes_used());
+        assert_eq!(runs_cap_bytes(&ms2, None), (ms2_cap, 0));
+
+        // Debug fingerprint changes when im payload differs.
+        #[cfg(debug_assertions)]
+        {
+            let ms2_im_changed = Ms2Run::from_scans(&[Ms2Scan {
+                scan_index: 0,
+                rt_seconds: 10.0,
+                window: IsolationWindow {
+                    lower_mz: 400.0,
+                    upper_mz: 425.0,
+                    target_mz: 412.5,
+                    im_lower: None,
+                    im_upper: None,
+                },
+                peaks: vec![Peak {
+                    mz: 400.0,
+                    intensity: 100.0,
+                }],
+                im: Some(vec![0.95]),
+            }]);
+            assert_ne!(
+                scan_fingerprint(&ms2, Some(&ms1)),
+                scan_fingerprint(&ms2_im_changed, Some(&ms1))
+            );
+        }
     }
 }

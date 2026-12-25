@@ -29,15 +29,15 @@ pub const NAMES: &[&str] = &[
     "apex_frac_of_window", // apex position within the window [0,1] (edge = mis-centered)
 ];
 
-fn mean(v: &[f64]) -> f64 {
-    if v.is_empty() {
-        0.0
-    } else {
-        v.iter().sum::<f64>() / v.len() as f64
-    }
+#[cfg(test)]
+pub fn values(e: &Evidence) -> Vec<f64> {
+    let mut out = vec![0.0; NAMES.len()];
+    let mut scratch = super::FamilyScratch::default();
+    values_into(e, &mut scratch, &mut out);
+    out
 }
 
-pub fn values(e: &Evidence) -> Vec<f64> {
+pub(super) fn values_into(e: &Evidence, scratch: &mut super::FamilyScratch, out: &mut [f64]) {
     let axis = &e.axis;
     let n = axis.len();
     let consensus_rt = if e.apex_idx < n {
@@ -52,7 +52,8 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     };
 
     // Per-fragment apex RTs (only fragments that carry signal on the axis).
-    let mut apex_rts: Vec<f64> = Vec::new();
+    let apex_rts = &mut scratch.f0;
+    apex_rts.clear();
     for tr in &e.traces {
         if let Some(pos) = argmax_pos(tr) {
             if pos < n {
@@ -60,16 +61,29 @@ pub fn values(e: &Evidence) -> Vec<f64> {
             }
         }
     }
-    let devs: Vec<f64> = apex_rts.iter().map(|r| (r - consensus_rt).abs()).collect();
-    let frag_apex_rt_std = std_sample(&apex_rts);
-    let frag_apex_rt_mad = mad(&apex_rts);
-    let frag_apex_max_dev = devs.iter().cloned().fold(0.0, f64::max);
-    let frag_apex_mean_dev = mean(&devs);
-    let frag_apex_agree_frac = if devs.is_empty() {
+    let frag_apex_rt_std = std_sample(apex_rts);
+    let frag_apex_rt_mad = mad(apex_rts);
+    let mut frag_apex_max_dev = 0.0f64;
+    let mut sum_dev = 0.0f64;
+    let mut agree_cnt = 0usize;
+    let tol = mean_scan_dt.max(1e-9);
+    for &r in apex_rts.iter() {
+        let d = (r - consensus_rt).abs();
+        frag_apex_max_dev = frag_apex_max_dev.max(d);
+        sum_dev += d;
+        if d <= tol {
+            agree_cnt += 1;
+        }
+    }
+    let frag_apex_mean_dev = if apex_rts.is_empty() {
         0.0
     } else {
-        let tol = mean_scan_dt.max(1e-9);
-        devs.iter().filter(|d| **d <= tol).count() as f64 / devs.len() as f64
+        sum_dev / apex_rts.len() as f64
+    };
+    let frag_apex_agree_frac = if apex_rts.is_empty() {
+        0.0
+    } else {
+        agree_cnt as f64 / apex_rts.len() as f64
     };
 
     // Precursor (MS1 mono) vs fragment consensus apex.
@@ -83,7 +97,6 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         .unwrap_or(0.0);
 
     // Consensus profile shape (predicted-intensity-weighted reference profile).
-    let prof = &e.ref_profile;
     let (
         peak_symmetry,
         peak_tailing,
@@ -91,7 +104,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         peak_truncation,
         peak_n_local_maxima,
         peak_shoulder_score,
-    ) = profile_shape(prof, e.apex_idx);
+    ) = profile_shape(&e.ref_profile, e.apex_idx);
 
     let apex_frac_of_window = if n >= 2 {
         e.apex_idx as f64 / (n as f64 - 1.0)
@@ -99,7 +112,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         0.0
     };
 
-    let out = vec![
+    let vals = [
         frag_apex_rt_std,
         frag_apex_rt_mad,
         frag_apex_max_dev,
@@ -114,10 +127,9 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         peak_truncation,
         apex_frac_of_window,
     ];
-    // Guarantee finiteness.
-    out.into_iter()
-        .map(|x| if x.is_finite() { x } else { 0.0 })
-        .collect()
+    for (dst, x) in out[..NAMES.len()].iter_mut().zip(vals) {
+        *dst = if x.is_finite() { x } else { 0.0 };
+    }
 }
 
 /// Shape descriptors of a consensus elution profile around `apex_idx`.
@@ -168,22 +180,27 @@ fn profile_shape(prof: &[f64], apex_idx: usize) -> (f64, f64, f64, f64, f64, f64
         0.0
     };
 
-    // Local maxima + shoulder (2nd-highest local max relative to apex).
-    let mut maxima: Vec<f64> = Vec::new();
+    // Local maxima + shoulder (2nd-highest local max relative to apex), single-pass top-2.
+    let mut n_max = 0usize;
+    let mut m0 = f64::NEG_INFINITY;
+    let mut m1 = f64::NEG_INFINITY;
     for k in 0..n {
         let l = if k == 0 { 0.0 } else { prof[k - 1] };
         let r = if k + 1 == n { 0.0 } else { prof[k + 1] };
         if prof[k] > 0.0 && prof[k] >= l && prof[k] >= r && prof[k] > l {
-            maxima.push(prof[k]);
+            let v = prof[k];
+            n_max += 1;
+            if v.total_cmp(&m0).is_gt() {
+                m1 = m0;
+                m0 = v;
+            } else if v.total_cmp(&m1).is_gt() {
+                m1 = v;
+            }
         }
     }
-    let n_local = maxima.len().max(1) as f64;
-    maxima.sort_by(|a, b| b.total_cmp(a));
-    // Bounded + apex-height guarded: a ~0 apex height otherwise sends this to
-    // ~1e14. The shoulder score is a fraction of apex height (physically [0,1]);
-    // clamp to 2 to absorb the case where the passed-in apex is not the profile max.
-    let shoulder = if maxima.len() >= 2 && apex_h > 0.0 {
-        (maxima[1] / apex_h).clamp(0.0, 2.0)
+    let n_local = n_max.max(1) as f64;
+    let shoulder = if n_max >= 2 && apex_h > 0.0 {
+        (m1 / apex_h).clamp(0.0, 2.0)
     } else {
         0.0
     };
@@ -303,5 +320,22 @@ mod tests {
         let v = values(&ev(axis, tr, prof, 0));
         let trunc_i = NAMES.iter().position(|n| *n == "peak_truncation").unwrap();
         assert_eq!(v[trunc_i], 1.0);
+    }
+
+    #[test]
+    fn values_into_tracks_top2_shoulder_and_reuses_scratch() {
+        let axis = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let tr = vec![vec![0.0, 3.0, 0.5, 5.0, 0.5, 4.0, 0.0]];
+        let prof = vec![0.0, 3.0, 0.5, 5.0, 0.5, 4.0, 0.0];
+        let e = ev(axis, tr, prof, 3);
+        let mut scratch = super::super::FamilyScratch::default();
+        let mut out = vec![99.0; NAMES.len()];
+        values_into(&e, &mut scratch, &mut out);
+        assert_eq!(out[8], 3.0);
+        assert_eq!(out[9].to_bits(), (4.0_f64 / 5.0).clamp(0.0, 2.0).to_bits());
+        assert_eq!(
+            out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            values(&e).iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
     }
 }

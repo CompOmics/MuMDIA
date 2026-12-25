@@ -338,18 +338,20 @@ fn first_pass_ids_of_run_maps_second_pass_ids_through_their_entries() {
     // New ids 0..5: targets 0 (entry 7), 1 (entry 9), 3 (entry 12); decoys 2 (pair of 9)
     // and 4 (pair of 12).
     let entry_of = vec![7u32, 9, 9, 12, 12];
-    let accepted: BTreeSet<(u32, u32)> = [(0, 7), (0, 12), (1, 9), (2, 99)].into();
+    let accepted_0 = [7u32, 12];
+    let accepted_1 = [9u32];
+    let accepted_2 = [99u32];
     assert_eq!(
-        first_pass_ids_of_run(&entry_of, &accepted, 0),
+        first_pass_ids_of_run(&entry_of, &accepted_0),
         [0u32, 3, 4].into()
     );
     assert_eq!(
-        first_pass_ids_of_run(&entry_of, &accepted, 1),
+        first_pass_ids_of_run(&entry_of, &accepted_1),
         [1u32, 2].into()
     );
-    assert!(first_pass_ids_of_run(&entry_of, &accepted, 2).is_empty());
-    assert!(first_pass_ids_of_run(&entry_of, &accepted, 3).is_empty());
-    assert!(first_pass_ids_of_run(&[], &accepted, 0).is_empty());
+    assert!(first_pass_ids_of_run(&entry_of, &accepted_2).is_empty());
+    assert!(first_pass_ids_of_run(&entry_of, &[]).is_empty());
+    assert!(first_pass_ids_of_run(&[], &accepted_0).is_empty());
 }
 
 /// `first_pass_ids` adds the column `first_pass_id` (last) and moves the table to
@@ -1422,11 +1424,11 @@ fn the_cross_run_step_applies_one_fit_to_every_run() {
         .map(|(i, r)| cross_run_quant(&format!("p1_{i}"), r, &cfg, None, true)[2].clone())
         .collect();
     let fit = fit_cross_run(&pass1, &cfg).unwrap();
-    assert_eq!(fit.halfwidth.as_ref().unwrap()[&1], 4);
-    let w = &fit.weights.as_ref().unwrap()[&1];
-    assert_eq!(w.keys().collect::<Vec<_>>(), ["b2", "y3", "y4"]);
+    assert_eq!(fit.halfwidth.as_ref().unwrap().get(1), Some(4));
+    let w = fit.weights.as_ref().unwrap().candidate_map(1).unwrap();
+    assert_eq!(w.keys().copied().collect::<Vec<_>>(), ["b2", "y3", "y4"]);
     assert!(w.values().all(|&x| (x - 10.0).abs() < 1e-9), "{w:?}");
-    let bg = &fit.background.as_ref().unwrap()[&1];
+    let bg = fit.background.as_ref().unwrap().candidate_map(1).unwrap();
     assert_eq!(bg.len(), 4, "the zero-area fragment has a background too");
     assert!(bg.values().all(|&b| b == 0.0));
     // Deterministic: the same tables give the same fit.
@@ -1784,12 +1786,13 @@ fn the_account_selects_what_the_quantity_sums_on_arbitrary_fragments() {
             }
         }
         if let Some((q, used, _)) = weighted_quantity(&areas, name_refs.iter().copied(), &weights) {
+            let fl = FragmentLevels::from_nested(BTreeMap::from([(1u32, weights)]));
             let acc = fragment_account(
                 &FragmentAccountInput {
                     areas: &areas,
                     preds: &preds,
                     names: &name_refs,
-                    weights: Some(&weights),
+                    weights: Some((&fl, 1)),
                     eligible: &[],
                     masked: &[],
                 },
@@ -2159,11 +2162,11 @@ fn the_chromatogram_store_returns_the_rows_it_was_given() {
     s.push(8, "y1", 0.6, &grid, &[4.0; 5]).unwrap();
     assert_eq!(s.nrows(), 5);
     assert_eq!(s.rt(0), grid.as_slice());
-    assert_eq!(s.inten(1), &[0.0, 1.0, 2.0, 1.0, 0.0]);
+    assert_eq!(s.trace(1).to_dense(), &[0.0, 1.0, 2.0, 1.0, 0.0]);
     assert_eq!(s.name(2), "b3");
     assert_eq!(s.pred[4], 0.6);
     assert_eq!(s.rt(3), &[] as &[f32]);
-    assert_eq!(s.inten(3), &[] as &[f32]);
+    assert_eq!(s.trace(3).to_dense(), &[] as &[f32]);
     // One stored axis per distinct grid within a candidate, and the interned name
     // table holds one string per distinct name.
     assert_eq!(s.axis_id[0], s.axis_id[1]);
@@ -2568,7 +2571,7 @@ fn store_rows(s: &ChromStore) -> Vec<StoredRow> {
                 s.name(r).to_string(),
                 s.pred[r].to_bits(),
                 s.rt(r).iter().map(|v| v.to_bits()).collect(),
-                s.inten(r).iter().map(|v| v.to_bits()).collect(),
+                s.trace(r).to_dense().iter().map(|v| v.to_bits()).collect(),
             )
         })
         .collect()
@@ -2588,8 +2591,10 @@ struct StoreSnapshot {
     axis_vals: Vec<u32>,
     axis_strict: Vec<bool>,
     int_off: Vec<usize>,
+    trace_off: Vec<u32>,
+    trace_len: Vec<u32>,
     names: Vec<String>,
-    name_id: Vec<u32>,
+    name_id: Vec<u16>,
     rt_sorted: bool,
     open_cid: Option<u32>,
     open_axis_lo: usize,
@@ -2603,6 +2608,8 @@ fn snapshot(s: &ChromStore) -> StoreSnapshot {
         axis_vals: s.axis_vals.iter().map(|v| v.to_bits()).collect(),
         axis_strict: s.axis_strict.clone(),
         int_off: s.int_off.clone(),
+        trace_off: s.trace_off.clone(),
+        trace_len: s.trace_len.clone(),
         names: s.names.names.clone(),
         name_id: s.name_id.clone(),
         rt_sorted: s.rt_sorted,
@@ -2656,6 +2663,7 @@ fn one_pass(tf: &TableFile, wanted: &CidSet, path: &str) -> ChromStore {
         cols: &CHROM_COLS,
         has_pred: true,
         has_mz: false,
+        has_frag_mz: false,
         keep_all: false,
         wanted,
         drop: &CidSet::empty(),
@@ -2785,8 +2793,18 @@ fn reading_row_group_by_row_group_reproduces_the_single_pass() {
     }
     assert_eq!(snapshot(&by_span), snapshot(&single));
     // And the planner's own result, whichever path it chose on this machine.
-    let planned =
-        load_chromatograms(&ch, true, false, false, &wanted, &CidSet::empty(), &path, 4).unwrap();
+    let planned = load_chromatograms(
+        &ch,
+        true,
+        false,
+        false,
+        false,
+        &wanted,
+        &CidSet::empty(),
+        &path,
+        4,
+    )
+    .unwrap();
     assert_eq!(snapshot(&planned), snapshot(&single));
 
     // The comparison only proves something if a candidate really does straddle a seam,
@@ -2965,6 +2983,7 @@ fn the_row_group_plan_builds_the_single_passes_store_exactly() {
             cols: &CHROM_COLS,
             has_pred: true,
             has_mz: false,
+            has_frag_mz: false,
             keep_all: false,
             wanted: &wanted,
             drop: &none,
@@ -2983,6 +3002,7 @@ fn the_row_group_plan_builds_the_single_passes_store_exactly() {
             let planned = load_chromatograms(
                 &plain,
                 true,
+                false,
                 false,
                 false,
                 &wanted,
@@ -3180,6 +3200,7 @@ fn band_tables_read_in_order_rebuild_the_pooled_tables_store() {
             cols: &CHROM_COLS,
             has_pred: true,
             has_mz: false,
+            has_frag_mz: false,
             keep_all,
             wanted: &wanted,
             drop: &CidSet::empty(),
@@ -3189,7 +3210,7 @@ fn band_tables_read_in_order_rebuild_the_pooled_tables_store() {
         .unwrap();
         for threads in [1, 4] {
             let (store, ends) =
-                load_chrom_tables(&tables, true, false, keep_all, &wanted, threads).unwrap();
+                load_chrom_tables(&tables, true, false, false, keep_all, &wanted, threads).unwrap();
             assert_eq!(
                 snapshot(&store),
                 snapshot(&reference),
@@ -3201,7 +3222,7 @@ fn band_tables_read_in_order_rebuild_the_pooled_tables_store() {
         }
     }
     // The straddling candidate keeps ONE axis across the file seam.
-    let (store, _) = load_chrom_tables(&tables, true, false, false, &wanted, 1).unwrap();
+    let (store, _) = load_chrom_tables(&tables, true, false, false, false, &wanted, 1).unwrap();
     let axes: std::collections::HashSet<u32> = (0..store.nrows())
         .filter(|&r| store.cid[r] == 6)
         .map(|r| store.axis_id[r])
@@ -3214,7 +3235,7 @@ fn band_tables_read_in_order_rebuild_the_pooled_tables_store() {
     // Without the losers, the overlap candidates' second copies come back (quant then
     // refuses the run: `quant_from_the_band_tables_writes_the_pooled_runs_bytes`).
     let no_drop: Vec<ChromTable> = tables.iter().map(|t| ChromTable::whole(&t.path)).collect();
-    let (all, _) = load_chrom_tables(&no_drop, true, false, false, &wanted, 1).unwrap();
+    let (all, _) = load_chrom_tables(&no_drop, true, false, false, false, &wanted, 1).unwrap();
     assert_eq!(
         all.nrows(),
         store.nrows() + 6,
@@ -3677,6 +3698,7 @@ fn a_v2_chromatogram_table_builds_the_v1_store_and_quantities_at_every_group_siz
                     &ch,
                     true,
                     false,
+                    false,
                     keep_all,
                     &wanted,
                     &CidSet::empty(),
@@ -3751,6 +3773,7 @@ fn the_row_selection_reads_the_kept_rows_of_both_layouts_across_pages_and_groups
             cols: &CHROM_COLS,
             has_pred: true,
             has_mz: false,
+            has_frag_mz: false,
             keep_all: false,
             wanted: &wanted,
             drop: &CidSet::empty(),
@@ -3774,6 +3797,7 @@ fn the_row_selection_reads_the_kept_rows_of_both_layouts_across_pages_and_groups
             let planned = load_chromatograms(
                 &plain,
                 true,
+                false,
                 false,
                 false,
                 &wanted,
@@ -3978,8 +4002,18 @@ fn a_row_group_outside_the_accepted_ids_is_never_opened() {
 
     // Pruning is a read plan, not a filter: the store is what the full read would
     // have produced.
-    let pruned =
-        load_chromatograms(&ch, true, false, false, &wanted, &CidSet::empty(), &path, 4).unwrap();
+    let pruned = load_chromatograms(
+        &ch,
+        true,
+        false,
+        false,
+        false,
+        &wanted,
+        &CidSet::empty(),
+        &path,
+        4,
+    )
+    .unwrap();
     let full = one_pass(&ch, &wanted, &path);
     assert_eq!(snapshot(&pruned), snapshot(&full));
     assert_eq!(pruned.nrows(), 2);
@@ -4007,8 +4041,18 @@ fn a_row_group_outside_the_accepted_ids_is_never_opened() {
         "one group, not four, and not the whole file"
     );
     assert_eq!(probe[0].nrows, 4);
-    let empty =
-        load_chromatograms(&ch, true, false, false, &none, &CidSet::empty(), &path, 4).unwrap();
+    let empty = load_chromatograms(
+        &ch,
+        true,
+        false,
+        false,
+        false,
+        &none,
+        &CidSet::empty(),
+        &path,
+        4,
+    )
+    .unwrap();
     assert_eq!(snapshot(&empty), snapshot(&one_pass(&ch, &none, &path)));
     assert_eq!(empty.nrows(), 0);
     // And the projection is still checked: a multi-group table missing `rt` fails even
@@ -4023,9 +4067,18 @@ fn a_row_group_outside_the_accepted_ids_is_never_opened() {
     w.close().unwrap();
     let bt = TableFile::open(&bad).unwrap();
     assert_eq!(bt.row_group_stats("candidate_id").unwrap().len(), 2);
-    assert!(
-        load_chromatograms(&bt, false, false, false, &none, &CidSet::empty(), &bad, 4).is_err()
-    );
+    assert!(load_chromatograms(
+        &bt,
+        false,
+        false,
+        false,
+        false,
+        &none,
+        &CidSet::empty(),
+        &bad,
+        4
+    )
+    .is_err());
 }
 
 #[test]
@@ -4160,6 +4213,7 @@ fn chromatogram_read_arms() {
                     true,
                     false,
                     false,
+                    false,
                     wanted,
                     &CidSet::empty(),
                     &path,
@@ -4242,4 +4296,1020 @@ fn accepted_candidate_probe_arms() {
         probes.len(),
         ids.len(),
     );
+}
+
+#[test]
+fn trimmed_chrom_store_matches_dense_across_margins_negative_zero_and_nan() {
+    use crate::chromatograms::{Encoder, Layout, Optional, Rows};
+
+    let rt: Vec<f32> = (0..10).map(|i| i as f32).collect();
+    let cases: Vec<Vec<f32>> = vec![
+        vec![0.0; 10],
+        vec![0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![-0.0, 0.0, 3.0, 7.0, 0.0, -0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![0.0, f32::NAN, 0.0, 4.0, 2.0, f32::NAN, 0.0, 0.0, 0.0, 0.0],
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+    ];
+    let dense_zero_counts = |it: &[f32], lo: usize, hi: usize, flank: usize| -> (u16, u16) {
+        let left = &it[lo.saturating_sub(flank)..lo];
+        let right = &it[hi..(hi + flank).min(it.len())];
+        let (mut z, mut n) = (0u16, 0u16);
+        for &x in left.iter().chain(right) {
+            if x.is_finite() {
+                n = n.saturating_add(1);
+                if x == 0.0 {
+                    z = z.saturating_add(1);
+                }
+            }
+        }
+        (z, n)
+    };
+    let dense_flank_mean = |it: &[f32], lo: usize, hi: usize, flank: usize| -> f64 {
+        let left = &it[lo.saturating_sub(flank)..lo];
+        let right = &it[hi..(hi + flank).min(it.len())];
+        let n = left.len() + right.len();
+        if n == 0 {
+            f64::NAN
+        } else {
+            left.iter().chain(right).map(|&x| x as f64).sum::<f64>() / n as f64
+        }
+    };
+    let dense_flank_base = |it: &[f32], lo: usize, hi: usize, flank: usize, q: f64| -> f32 {
+        let mut v: Vec<f32> = Vec::new();
+        v.extend_from_slice(&it[lo.saturating_sub(flank)..lo]);
+        let fh = (hi + flank).min(it.len());
+        if hi < fh {
+            v.extend_from_slice(&it[hi..fh]);
+        }
+        v.retain(|x| x.is_finite());
+        if v.is_empty() {
+            return 0.0;
+        }
+        let last = v.len() - 1;
+        let pos = (last as f64 * q.clamp(0.0, 1.0)).round() as usize;
+        *v.select_nth_unstable_by(pos.min(last), |a, b| a.total_cmp(b))
+            .1
+    };
+    let dense_trap = |r: &[f32], it: &[f32], lo: f64, hi: f64, env: bool| -> f64 {
+        let a = r.partition_point(|&x| (x as f64) < lo);
+        let b = a + r[a..].partition_point(|&x| (x as f64) <= hi);
+        if a == b {
+            return 0.0;
+        }
+        if !env {
+            return trapezoid(&r[a..b], &it[a..b]);
+        }
+        let mut wi = it[a..b].to_vec();
+        center_envelope_1d(&mut wi);
+        trapezoid(&r[a..b], &wi)
+    };
+
+    for dense in &cases {
+        let tr = TrimmedTrace::from_dense(dense);
+        assert_eq!(
+            tr.to_dense()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            dense.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        for (i, &val) in dense.iter().enumerate() {
+            assert_eq!(tr.at(i).to_bits(), val.to_bits());
+            assert_eq!(tr.get(i).unwrap().to_bits(), val.to_bits());
+        }
+        assert_eq!(tr.get(dense.len()), None);
+        for lo in 0..dense.len() {
+            for hi in lo..=dense.len() {
+                let mut w_got = Vec::new();
+                tr.copy_range_into(lo, hi, &mut w_got);
+                assert_eq!(
+                    w_got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    dense[lo..hi]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                );
+                let sub = tr.slice(lo, hi);
+                assert_eq!(
+                    sub.to_dense()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    dense[lo..hi]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    trapezoid_trimmed(&rt[lo..hi], sub).to_bits(),
+                    trapezoid(&rt[lo..hi], &dense[lo..hi]).to_bits()
+                );
+                for flank in [0usize, 2, 5] {
+                    assert_eq!(
+                        flank_zero_counts_trimmed(tr, lo, hi, flank),
+                        dense_zero_counts(dense, lo, hi, flank)
+                    );
+                    assert_eq!(
+                        flank_mean(tr, lo, hi, flank).to_bits(),
+                        dense_flank_mean(dense, lo, hi, flank).to_bits()
+                    );
+                    for q in [0.0, 0.25, 0.5, 1.0] {
+                        assert_eq!(
+                            flank_baseline_trimmed(tr, lo, hi, flank, q).to_bits(),
+                            dense_flank_base(dense, lo, hi, flank, q).to_bits()
+                        );
+                    }
+                    let mut bw = Vec::new();
+                    baseline_window(&mut bw, tr, lo, hi, Some((flank, 0.5)));
+                    let b_ref = dense_flank_base(dense, lo, hi, flank, 0.5);
+                    let w_ref: Vec<f32> = dense[lo..hi]
+                        .iter()
+                        .map(|&x| (x - b_ref).max(0.0))
+                        .collect();
+                    assert_eq!(
+                        bw.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        w_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        for &(lo, hi) in &[(0.0, 9.0), (2.0, 5.0), (6.0, 9.0), (15.0, 20.0)] {
+            for env in [false, true] {
+                assert_eq!(
+                    trapezoid_window_trimmed(&rt, tr, lo, hi, env, true).to_bits(),
+                    dense_trap(&rt, dense, lo, hi, env).to_bits()
+                );
+            }
+        }
+    }
+
+    // peak_window bit-identical between shared-axis and merged-sample paths on trimmed traces.
+    let rts = vec![rt.clone(); cases.len()];
+    let row_idx: Vec<usize> = (0..cases.len()).collect();
+    peak_window_both(&row_idx, &rts, &cases, 0.1, 1, Some(3.0));
+
+    // v2 table where `ms1_0` carries the first `rt_axis` of candidate 7 matches v1 snapshot.
+    let v1_path = quant_test_path("ms1_axis_v1.parquet");
+    let v2_path = quant_test_path("ms1_axis_v2.parquet");
+    let mut r1 = Rows::default();
+    let mut r2 = Rows::default();
+    let mut enc = Encoder::new(64);
+    let frags: [(&str, Vec<f32>); 4] = [
+        (
+            "ms1_0",
+            vec![0.0, 10.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ),
+        ("y1", cases[2].clone()),
+        ("y2", cases[0].clone()),
+        ("y3", cases[3].clone()),
+    ];
+    for (nm, it) in frags {
+        let er = enc.encode(7, rt.clone(), it.clone()).unwrap();
+        r1.cid.push(7);
+        r1.name.push(nm.to_string());
+        r1.frag_mz.push(400.0);
+        r1.frag_obs_mz.push(400.0);
+        r1.predicted_intensity.push(1.0);
+        r1.rt.push(rt.clone());
+        r1.intensity.push(it);
+
+        r2.cid.push(7);
+        r2.name.push(nm.to_string());
+        r2.frag_mz.push(400.0);
+        r2.frag_obs_mz.push(400.0);
+        r2.predicted_intensity.push(1.0);
+        r2.rt.push(er.rt);
+        r2.intensity.push(er.intensity);
+        r2.trace_offset.push(er.trace_offset);
+        r2.trace_len.push(er.trace_len);
+    }
+    write_table(&v1_path, r1.into_cols(Layout::V1, Optional::ALL)).unwrap();
+    write_table(&v2_path, r2.into_cols(Layout::V2, Optional::ALL)).unwrap();
+    let wanted = CidSet::from_ids(&[7]);
+    let s1 = load_chromatograms(
+        &TableFile::open(&v1_path).unwrap(),
+        true,
+        false,
+        false,
+        false,
+        &wanted,
+        &CidSet::empty(),
+        &v1_path,
+        1,
+    )
+    .unwrap();
+    let s2 = load_chromatograms(
+        &TableFile::open(&v2_path).unwrap(),
+        true,
+        false,
+        false,
+        false,
+        &wanted,
+        &CidSet::empty(),
+        &v2_path,
+        1,
+    )
+    .unwrap();
+    assert_eq!(snapshot(&s1), snapshot(&s2));
+    assert_eq!(s2.nrows(), 3);
+}
+
+#[test]
+fn chunked_quant_outputs_are_byte_identical_across_chunk_boundaries() {
+    let n_cands = 5_600u32; // 5,600 * 12 = 67,200 rows (> WRITE_TABLE_CHUNK_ROWS = 65,536)
+    let mut scored_ids: Vec<u32> = (0..n_cands).collect();
+    // Add 10 scored candidates with no chromatogram rows (empty-slot edge case).
+    scored_ids.extend(n_cands..n_cands + 10);
+    let scored = scored_fixture("chunked_scored.parquet", &scored_ids);
+    let chrom = quant_test_path("chunked_chrom.parquet");
+
+    let n_rows = n_cands as usize * 12;
+    let mut c_cid = Vec::with_capacity(n_rows);
+    let mut c_name = Vec::with_capacity(n_rows);
+    let mut c_rt = Vec::with_capacity(n_rows);
+    let mut c_int = Vec::with_capacity(n_rows);
+    let mut c_pred = Vec::with_capacity(n_rows);
+    let axis = vec![4.0f32, 5.0, 6.0];
+    for c in 0..n_cands {
+        let zero_cand = c % 100 == 0;
+        for f in 0..12usize {
+            c_cid.push(c);
+            c_name.push(format!("y{f}"));
+            c_rt.push(axis.clone());
+            let v = if zero_cand {
+                0.0
+            } else {
+                (f + 1) as f32 * (1.0 + (c % 5) as f32)
+            };
+            c_int.push(vec![0.0, v, 0.0]);
+            c_pred.push(1.0 / (f + 1) as f32);
+        }
+    }
+    write_table(
+        &chrom,
+        vec![
+            Col::U32("candidate_id".into(), c_cid),
+            Col::Str("frag_name".into(), c_name),
+            Col::ListF32("rt".into(), c_rt),
+            Col::ListF32("intensity".into(), c_int),
+            Col::F32("predicted_intensity".into(), c_pred),
+        ],
+    )
+    .unwrap();
+
+    for (tag, export) in [("v1", false), ("v5", true)] {
+        let pep = quant_test_path(&format!("chunked_{tag}_pep.parquet"));
+        let prot = quant_test_path(&format!("chunked_{tag}_prot.parquet"));
+        let frag = quant_test_path(&format!("chunked_{tag}_frag.parquet"));
+        let detail = quant_test_path(&format!("chunked_{tag}_detail.parquet"));
+        let written = run_hashed(QuantParams {
+            psms_scored: &scored,
+            chromatograms: &[ChromTable::whole(&chrom)],
+            out_peptide: Some(&pep),
+            out_protein: Some(&prot),
+            out_fragment: Some(&frag),
+            out_peak_bounds: None,
+            out_quant_fragments: Some(&detail),
+            cfg: &QuantConfig::previous_defaults(),
+            config_hash: "test",
+            cross_run: None,
+            export_cross_run: export,
+            first_pass_ids: None,
+            confidence_first_pass_ids: None,
+            pattern_fragments: None,
+            q1: None,
+        })
+        .unwrap();
+        let w_pep = written.peptide.unwrap();
+        let w_prot = written.protein.unwrap();
+        let w_frag = written.fragment.unwrap();
+        let w_det = written.quant_fragments.unwrap();
+        assert_eq!(w_pep.rows, scored_ids.len() as u64);
+        let expected_frag_rows = if export {
+            n_cands as u64 * 12
+        } else {
+            (n_cands - n_cands.div_ceil(100)) as u64 * 12
+        };
+        assert_eq!(w_frag.rows, expected_frag_rows);
+        assert!(w_frag.rows > mumdia_io::table::WRITE_TABLE_CHUNK_ROWS as u64);
+        assert_eq!(w_det.rows, n_cands as u64 * 12);
+
+        for (path, w) in [
+            (&pep, &w_pep),
+            (&prot, &w_prot),
+            (&frag, &w_frag),
+            (&detail, &w_det),
+        ] {
+            let disk_hash = mumdia_io::hash::blake3_file(path).unwrap();
+            assert_eq!(w.content_hash, disk_hash, "{path}");
+            let rep = report_of(path);
+            assert_eq!(rep["content_hash"].as_str().unwrap(), disk_hash, "{path}");
+        }
+
+        // Verify exact byte identity against single-call `write_table`.
+        let tf = TableFile::open(&frag).unwrap();
+        let mut ref_cols = vec![
+            Col::U32("candidate_id".into(), tf.u32("candidate_id").unwrap()),
+            Col::Str("peptidoform".into(), tf.str("peptidoform").unwrap()),
+            Col::I32("charge".into(), tf.i32("charge").unwrap()),
+            Col::Str("protein_group".into(), tf.str("protein_group").unwrap()),
+            Col::Str("fragment_name".into(), tf.str("fragment_name").unwrap()),
+            Col::F64("quantity".into(), tf.f64("quantity").unwrap()),
+        ];
+        if export {
+            ref_cols.push(Col::F64("apex_corr".into(), tf.f64("apex_corr").unwrap()));
+            ref_cols.push(Col::F64("flank_mean".into(), tf.f64("flank_mean").unwrap()));
+            for h in CROSS_RUN_HALFWIDTH_MIN..=CROSS_RUN_HALFWIDTH_MAX {
+                let cn = format!("flank_mean_h{h}");
+                ref_cols.push(Col::F64(cn.clone(), tf.f64(&cn).unwrap()));
+            }
+            ref_cols.push(Col::F64("peak_hwhm".into(), tf.f64("peak_hwhm").unwrap()));
+        }
+        let frag_ref = quant_test_path(&format!("chunked_{tag}_frag_ref.parquet"));
+        write_table(&frag_ref, ref_cols).unwrap();
+        assert_eq!(
+            std::fs::read(&frag).unwrap(),
+            std::fs::read(&frag_ref).unwrap(),
+            "fragment_quant byte mismatch ({tag})"
+        );
+
+        let dt = TableFile::open(&detail).unwrap();
+        let det_ref = quant_test_path(&format!("chunked_{tag}_det_ref.parquet"));
+        write_table(
+            &det_ref,
+            vec![
+                Col::U32("candidate_id".into(), dt.u32("candidate_id").unwrap()),
+                Col::Str("fragment_name".into(), dt.str("fragment_name").unwrap()),
+                Col::F64("area".into(), dt.f64("area").unwrap()),
+                Col::Bool("selected".into(), dt.bool("selected").unwrap()),
+                Col::F64("weight".into(), dt.f64("weight").unwrap()),
+                Col::I32("rank".into(), dt.i32("rank").unwrap()),
+                Col::F64("background".into(), dt.f64("background").unwrap()),
+                Col::Str("rule".into(), dt.str("rule").unwrap()),
+                Col::OptF64(
+                    "apex_intensity".into(),
+                    dt.opt_f64("apex_intensity").unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&detail).unwrap(),
+            std::fs::read(&det_ref).unwrap(),
+            "quant_fragments byte mismatch ({tag})"
+        );
+    }
+}
+
+#[test]
+fn chrom_byte_readers_ignores_unprojected_4d_im_and_scales_by_chains_in_flight() {
+    use mumdia_io::table::TableWriter;
+
+    let n_rows = 200usize;
+    let rg_rows = 100usize;
+    let small_path = quant_test_path("q5_small_v2.parquet");
+    let big_im_path = quant_test_path("q5_big_im_v2.parquet");
+    let rt_axis: Vec<f32> = (0..10).map(|k| 10.0 + k as f32).collect();
+    let it_vals: Vec<f32> = (0..10).map(|k| k as f32 + 1.0).collect();
+    let big_im: Vec<f32> = (0..2000).map(|k| 0.8 + k as f32 * 1e-4).collect();
+
+    let mut w1 = TableWriter::new(&small_path).with_row_group_rows(rg_rows);
+    w1.write_cols(vec![
+        Col::U32("candidate_id".into(), (0..n_rows as u32).collect()),
+        Col::Str("frag_name".into(), vec!["y1".to_string(); n_rows]),
+        Col::F32("predicted_intensity".into(), vec![1.0; n_rows]),
+        Col::ListF32("rt_axis".into(), vec![rt_axis.clone(); n_rows]),
+        Col::ListF32("intensity_trimmed".into(), vec![it_vals.clone(); n_rows]),
+        Col::U32("trace_offset".into(), vec![0; n_rows]),
+        Col::U32("trace_len".into(), vec![10; n_rows]),
+    ])
+    .unwrap();
+    w1.close().unwrap();
+
+    let mut w2 = TableWriter::new(&big_im_path).with_row_group_rows(rg_rows);
+    w2.write_cols(vec![
+        Col::U32("candidate_id".into(), (0..n_rows as u32).collect()),
+        Col::Str("frag_name".into(), vec!["y1".to_string(); n_rows]),
+        Col::F32("predicted_intensity".into(), vec![1.0; n_rows]),
+        Col::ListF32("rt_axis".into(), vec![rt_axis; n_rows]),
+        Col::ListF32("intensity_trimmed".into(), vec![it_vals; n_rows]),
+        Col::U32("trace_offset".into(), vec![0; n_rows]),
+        Col::U32("trace_len".into(), vec![10; n_rows]),
+        Col::ListF32("im_trimmed".into(), vec![big_im; n_rows]),
+    ])
+    .unwrap();
+    w2.close().unwrap();
+
+    let t1 = TableFile::open(&small_path).unwrap();
+    let t2 = TableFile::open(&big_im_path).unwrap();
+    assert_eq!(
+        chrom_byte_readers(&t1, Layout::V2, rg_rows, 1),
+        chrom_byte_readers(&t2, Layout::V2, rg_rows, 1),
+        "unprojected 4D im_trimmed must not affect projected byte estimate"
+    );
+
+    // Large projected traces so the budget gives distinct reader counts for chains = 1, 4, 8.
+    let wide_path = quant_test_path("q5_wide_v2.parquet");
+    let wide_rt: Vec<f32> = (0..10_000).map(|k| k as f32).collect();
+    let wide_it: Vec<f32> = (0..10_000).map(|k| k as f32).collect();
+    let mut ww = TableWriter::new(&wide_path).with_row_group_rows(200);
+    ww.write_cols(vec![
+        Col::U32("candidate_id".into(), (0..400u32).collect()),
+        Col::Str("frag_name".into(), vec!["y1".to_string(); 400]),
+        Col::F32("predicted_intensity".into(), vec![1.0; 400]),
+        Col::ListF32("rt_axis".into(), vec![wide_rt; 400]),
+        Col::ListF32("intensity_trimmed".into(), vec![wide_it; 400]),
+        Col::U32("trace_offset".into(), vec![0; 400]),
+        Col::U32("trace_len".into(), vec![10_000; 400]),
+    ])
+    .unwrap();
+    ww.close().unwrap();
+    let tw = TableFile::open(&wide_path).unwrap();
+    let r1 = chrom_byte_readers(&tw, Layout::V2, 200, 1);
+    let r4 = chrom_byte_readers(&tw, Layout::V2, 200, 4);
+    let r8 = chrom_byte_readers(&tw, Layout::V2, 200, 8);
+    assert!(r1 > r4 && r4 >= r8 && r8 >= 1, "r1={r1}, r4={r4}, r8={r8}");
+    // Pure chrom_spans_for respects `chains` without touching global atomic state.
+    let wanted = CidSet::from_ids(&[0]);
+    let (_, p1) = chrom_spans_for(&tw, true, &wanted, 64, 1).unwrap();
+    let (_, p8) = chrom_spans_for(&tw, true, &wanted, 64, 8).unwrap();
+    assert!(p1 > p8, "p1={p1}, p8={p8}");
+}
+
+#[test]
+fn load_chromatograms_dense_kept_ratio_and_zero_kept_match_sparse_selection() {
+    use mumdia_io::table::TableWriter;
+
+    let n_cand = 40u32;
+    let per_cand = 3usize;
+    let rg_rows = 12usize;
+    let axis: Vec<f32> = (0..8).map(|k| 10.0 + k as f32).collect();
+    let (mut cid, mut nm, mut pr, mut rt, mut it, mut off, mut len) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    for c in 0..n_cand {
+        for f in 0..per_cand {
+            cid.push(c * 2);
+            nm.push(format!("y{}", f + 1));
+            pr.push(1.0 / (f as f32 + 1.0));
+            rt.push(if f == 0 { axis.clone() } else { Vec::new() });
+            it.push((0..8).map(|k| (c + k) as f32 + f as f32).collect());
+            off.push(0);
+            len.push(8);
+        }
+    }
+    let v1_path = quant_test_path("q5_ratio_v1.parquet");
+    let v2_path = quant_test_path("q5_ratio_v2.parquet");
+    let v1_rt: Vec<Vec<f32>> = vec![axis; n_cand as usize * per_cand];
+    let mut w1 = TableWriter::new(&v1_path).with_row_group_rows(rg_rows);
+    w1.write_cols(vec![
+        Col::U32("candidate_id".into(), cid.clone()),
+        Col::Str("frag_name".into(), nm.clone()),
+        Col::F32("predicted_intensity".into(), pr.clone()),
+        Col::ListF32("rt".into(), v1_rt),
+        Col::ListF32("intensity".into(), it.clone()),
+    ])
+    .unwrap();
+    w1.close().unwrap();
+
+    let mut w2 = TableWriter::new(&v2_path).with_row_group_rows(rg_rows);
+    w2.write_cols(vec![
+        Col::U32("candidate_id".into(), cid),
+        Col::Str("frag_name".into(), nm),
+        Col::F32("predicted_intensity".into(), pr),
+        Col::ListF32("rt_axis".into(), rt),
+        Col::ListF32("intensity_trimmed".into(), it),
+        Col::U32("trace_offset".into(), off),
+        Col::U32("trace_len".into(), len),
+    ])
+    .unwrap();
+    w2.close().unwrap();
+
+    // 0% kept (odd id 1 lies inside RG0's [0, 6] so RG0 is NOT pruned), 10%, 40%, 100%.
+    let sets: [(&str, Vec<u32>); 4] = [
+        ("zero", vec![1]),
+        ("sparse_10pct", vec![2, 24, 46, 68]),
+        (
+            "dense_40pct",
+            (0..n_cand).filter(|c| c % 5 < 2).map(|c| c * 2).collect(),
+        ),
+        ("all_100pct", (0..n_cand).map(|c| c * 2).collect()),
+    ];
+    for path in [&v1_path, &v2_path] {
+        let ch = TableFile::open(path).unwrap();
+        for (label, ids) in &sets {
+            let wanted = CidSet::from_ids(ids);
+            let ref_store = one_pass(&ch, &wanted, path);
+            for threads in [1, 4] {
+                let got = load_chromatograms(
+                    &ch,
+                    true,
+                    false,
+                    false,
+                    false,
+                    &wanted,
+                    &CidSet::empty(),
+                    path,
+                    threads,
+                )
+                .unwrap();
+                assert_eq!(
+                    snapshot(&got),
+                    snapshot(&ref_store),
+                    "{path} {label} threads={threads}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn chrom_store_append_bulk_axis_copy_matches_single_pass_across_seams() {
+    let ax_a = [1.0f32, 2.0, 3.0];
+    let ax_b = [1.0f32, 2.5, 4.0];
+    let ax_c = [5.0f32, 6.0, 7.0];
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(u32, &str, f32, &[f32], [f32; 3], f64)> = vec![
+        (1, "y1", 1.0, &ax_a, [0.0, 2.0, 0.0], 500.1),
+        (1, "y2", 0.8, &ax_b, [1.0, 3.0, 1.0], 600.2),
+        // Seam between row 1 and row 2: prefix_axes > 0 (candidate 1 continues with ax_a & ax_c).
+        (1, "y3", 0.7, &ax_a, [2.0, 4.0, 2.0], 700.3),
+        (1, "y4", 0.6, &ax_c, [0.0, 5.0, 0.0], 800.4),
+        (2, "y1", 0.9, &ax_a, [1.0, 1.0, 1.0], 510.1),
+        // Seam between row 4 and row 5: prefix_axes == 0 (candidate 3 starts fresh).
+        (3, "y1", 0.5, &ax_b, [3.0, 2.0, 1.0], 520.2),
+        (3, "y2", 0.4, &ax_c, [0.0, 0.0, 9.0], 620.3),
+    ];
+    let mut single = ChromStore::new();
+    for &(c, nm, pr, rt, it, mz) in &rows {
+        single
+            .push_with_mz(c, nm, pr, None, Some(mz), rt, &it)
+            .unwrap();
+    }
+    let mut s1 = ChromStore::new();
+    for &(c, nm, pr, rt, it, mz) in &rows[..2] {
+        s1.push_with_mz(c, nm, pr, None, Some(mz), rt, &it).unwrap();
+    }
+    let mut s2 = ChromStore::new();
+    for &(c, nm, pr, rt, it, mz) in &rows[2..5] {
+        s2.push_with_mz(c, nm, pr, None, Some(mz), rt, &it).unwrap();
+    }
+    let mut s3 = ChromStore::new();
+    for &(c, nm, pr, rt, it, mz) in &rows[5..] {
+        s3.push_with_mz(c, nm, pr, None, Some(mz), rt, &it).unwrap();
+    }
+    s1.append(s2).unwrap();
+    s1.append(s3).unwrap();
+    assert_eq!(snapshot(&s1), snapshot(&single));
+    assert_eq!(
+        s1.frag_mz.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        single
+            .frag_mz
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn fast_fixed_apex_and_no_cnt_peak_window_are_bit_identical_to_full_peak_window() {
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(&str, Vec<Vec<f32>>, Vec<Vec<f32>>, Option<f64>)> = vec![
+        (
+            "uniform_strict_finite",
+            vec![vec![1.0, 2.0, 3.0, 4.0, 5.0]; 2],
+            vec![vec![0.0, 1.0, 5.0, 1.0, 0.0], vec![0.0, 2.0, 4.0, 2.0, 0.0]],
+            Some(3.2),
+        ),
+        (
+            "single_sample",
+            vec![vec![7.5]],
+            vec![vec![12.0]],
+            Some(7.0),
+        ),
+        (
+            "all_no_axis",
+            vec![vec![], vec![]],
+            vec![vec![], vec![]],
+            Some(5.0),
+        ),
+        (
+            "trailing_pos_inf",
+            vec![vec![1.0, 2.0, f32::INFINITY]],
+            vec![vec![1.0, 3.0, 0.0]],
+            Some(2.0),
+        ),
+        (
+            "leading_neg_zero",
+            vec![vec![-0.0, 1.0, 2.0, 3.0]],
+            vec![vec![1.0, 5.0, 2.0, 0.0]],
+            Some(1.1),
+        ),
+        (
+            "multi_axis",
+            vec![vec![1.0, 2.0, 3.0], vec![1.5, 2.5, 3.5]],
+            vec![vec![1.0, 4.0, 1.0], vec![2.0, 5.0, 2.0]],
+            Some(2.0),
+        ),
+        (
+            "nan_apex_hint",
+            vec![vec![1.0, 2.0, 3.0, 4.0]],
+            vec![vec![0.0, 3.0, 8.0, 1.0]],
+            Some(f64::NAN),
+        ),
+        (
+            "missing_apex_hint",
+            vec![vec![1.0, 2.0, 3.0, 4.0]],
+            vec![vec![0.0, 3.0, 8.0, 1.0]],
+            None,
+        ),
+    ];
+    let bits = |w: (f64, f64, f64)| (w.0.to_bits(), w.1.to_bits(), w.2.to_bits());
+    let mut sc = PeakWindowScratch::default();
+    for (label, rts, its, hint) in &cases {
+        let mut store = ChromStore::new();
+        let mut row_ids = Vec::new();
+        for (k, (rt, it)) in rts.iter().zip(its).enumerate() {
+            store.push(1, &format!("y{k}"), 1.0, rt, it).unwrap();
+            row_ids.push(k);
+        }
+        let full = peak_window(&row_ids, &store, 1.0 / 6.0, 1, *hint);
+        let with_sc = peak_window_with_scratch(&row_ids, &store, 1.0 / 6.0, 1, *hint, &mut sc);
+        assert_eq!(bits(with_sc), bits(full), "{label}: scratch mismatch");
+        if let Some((_, _, fast_apex, fh)) = fast_fixed_apex(&row_ids, &store, *hint) {
+            assert_eq!(
+                fast_apex.to_bits(),
+                full.2.to_bits(),
+                "{label}: fast_fixed_apex mismatch"
+            );
+            if let Some((a, ai)) = fh {
+                assert_eq!(store.axis(a)[ai] as f64, fast_apex, "{label}: hint index");
+            }
+        }
+    }
+
+    // End-to-end fixed_scan_only with `out_peak_bounds = Some(...)` vs `fixed_window_s > 0`.
+    let scored = quant_test_path("q6_e2e_scored.parquet");
+    let chrom = quant_test_path("q6_e2e_chrom.parquet");
+    let ax: Vec<f32> = (0..11).map(|k| 10.0 + k as f32).collect();
+    write_table(
+        &scored,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 2]),
+            Col::U32("base_peptide_id".into(), vec![1, 2]),
+            Col::Str("peptidoform".into(), vec!["P1".into(), "P2".into()]),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::Str("label".into(), vec!["target".into(); 2]),
+            Col::Str("protein_group".into(), vec!["PG".into(); 2]),
+            Col::F64("peptide_q_value".into(), vec![0.0, 0.0]),
+            Col::F64("apex_rt".into(), vec![15.2, f64::NAN]),
+        ],
+    )
+    .unwrap();
+    write_table(
+        &chrom,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 1, 2, 2]),
+            Col::Str(
+                "frag_name".into(),
+                vec!["y1".into(), "y2".into(), "y1".into(), "y2".into()],
+            ),
+            Col::F32("predicted_intensity".into(), vec![1.0, 0.5, 1.0, 0.5]),
+            Col::ListF32("rt".into(), vec![ax; 4]),
+            Col::ListF32(
+                "intensity".into(),
+                vec![
+                    vec![0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 8.0, 4.0, 2.0, 1.0, 0.0],
+                    vec![0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 4.0, 2.0, 1.0, 0.5, 0.0],
+                    vec![0.0, 0.0, 1.0, 5.0, 12.0, 6.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+                    vec![0.0, 0.0, 2.0, 4.0, 10.0, 5.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                ],
+            ),
+        ],
+    )
+    .unwrap();
+    let cfg_scan = QuantConfig {
+        bound_peak: true,
+        fixed_scan_halfwidth: 2,
+        fixed_window_s: 0.0,
+        ..QuantConfig::previous_defaults()
+    };
+    let cfg_wide_s = QuantConfig {
+        bound_peak: true,
+        fixed_scan_halfwidth: 2,
+        fixed_window_s: 2.0,
+        ..QuantConfig::previous_defaults()
+    };
+    let p_a = quant_test_path("q6_scan_pep.parquet");
+    let b_a = quant_test_path("q6_scan_bounds.parquet");
+    let p_b = quant_test_path("q6_wides_pep.parquet");
+    let b_b = quant_test_path("q6_wides_bounds.parquet");
+    run(QuantParams {
+        psms_scored: &scored,
+        chromatograms: &[ChromTable::whole(&chrom)],
+        out_peptide: Some(&p_a),
+        out_protein: Some(&quant_test_path("q6_scan_prot.parquet")),
+        out_fragment: None,
+        out_peak_bounds: Some(&b_a),
+        out_quant_fragments: None,
+        cfg: &cfg_scan,
+        config_hash: "test",
+        cross_run: None,
+        export_cross_run: false,
+        first_pass_ids: None,
+        confidence_first_pass_ids: None,
+        pattern_fragments: None,
+        q1: None,
+    })
+    .unwrap();
+    run(QuantParams {
+        psms_scored: &scored,
+        chromatograms: &[ChromTable::whole(&chrom)],
+        out_peptide: Some(&p_b),
+        out_protein: Some(&quant_test_path("q6_wides_prot.parquet")),
+        out_fragment: None,
+        out_peak_bounds: Some(&b_b),
+        out_quant_fragments: None,
+        cfg: &cfg_wide_s,
+        config_hash: "test",
+        cross_run: None,
+        export_cross_run: false,
+        first_pass_ids: None,
+        confidence_first_pass_ids: None,
+        pattern_fragments: None,
+        q1: None,
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&p_a).unwrap(), std::fs::read(&p_b).unwrap());
+    assert_eq!(std::fs::read(&b_a).unwrap(), std::fs::read(&b_b).unwrap());
+}
+
+#[test]
+fn window_correlations_scratch_and_peak_hwhm_match_reference_bit_for_bit() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || -> u64 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut sc = CorrScratch::default();
+    for case in 0..256usize {
+        let nf = (next_u64() as usize % 8) + 1;
+        let mut windows: Vec<Option<Vec<f32>>> = Vec::with_capacity(nf);
+        sc.clear();
+        for f in 0..nf {
+            let mode = next_u64() % 10;
+            if mode == 0 {
+                windows.push(None);
+                sc.push_none();
+            } else {
+                let len = (next_u64() as usize % 9) + 1;
+                let w: Vec<f32> = if mode == 1 {
+                    vec![3.5; len]
+                } else if mode == 2 && f == 0 {
+                    vec![f32::NAN; len]
+                } else {
+                    (0..len)
+                        .map(|_| (next_u64() % 1000) as f32 * 0.25)
+                        .collect()
+                };
+                sc.push_some(&w);
+                windows.push(Some(w));
+            }
+        }
+        let ref_corr = window_correlations(&windows);
+        let mut got_corr = vec![0.0f64; nf];
+        window_correlations_into(&mut sc, &mut got_corr);
+        assert_eq!(
+            got_corr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref_corr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "case {case}"
+        );
+
+        let mut s = [0.0f64; 2 * CROSS_RUN_HALFWIDTH_MAX + 1];
+        for v in &mut s {
+            *v = (next_u64() % 500) as f64;
+        }
+        s[CROSS_RUN_HALFWIDTH_MAX] = (next_u64() % 500 + 1) as f64;
+        let got_h = peak_hwhm(&s);
+        let half = s[CROSS_RUN_HALFWIDTH_MAX] / 2.0;
+        let side = |m: &[f64]| -> f64 {
+            match m.iter().position(|&v| v < half) {
+                None => m.len() as f64,
+                Some(k) => {
+                    let kk = k.clamp(1, m.len() - 1);
+                    let (y0, y1) = (m[kk - 1], m[kk]);
+                    let frac = if y0 > y1 {
+                        (y0 - half) / (y0 - y1).max(1e-12)
+                    } else {
+                        0.0
+                    };
+                    k as f64 - 1.0 + frac
+                }
+            }
+        };
+        let right_ref: Vec<f64> = s[CROSS_RUN_HALFWIDTH_MAX..].to_vec();
+        let left_ref: Vec<f64> = s[..=CROSS_RUN_HALFWIDTH_MAX]
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        let ref_h = (side(&right_ref) + side(&left_ref)) / 2.0;
+        assert_eq!(got_h.to_bits(), ref_h.to_bits(), "hwhm case {case}");
+    }
+}
+
+#[test]
+fn psms_scored_streamed_filter_and_selected_identity_preserve_nulls_and_rejected_apex() {
+    use mumdia_io::table::TableWriter;
+
+    let n = 40usize;
+    let scored_sparse = quant_test_path("q8_sparse_scored.parquet");
+    let scored_dense = quant_test_path("q8_dense_scored.parquet");
+    let scored_zero = quant_test_path("q8_zero_scored.parquet");
+    let chrom = quant_test_path("q8_chrom.parquet");
+    let ax: Vec<f32> = (0..6).map(|k| k as f32).collect();
+
+    let make_scored = |p: &str, keep_pred: fn(usize) -> bool| {
+        let mut w = TableWriter::new(p).with_row_group_rows(10);
+        w.write_cols(vec![
+            Col::U32(
+                "candidate_id".into(),
+                (0..n as u32).map(|i| i % 20).collect(),
+            ),
+            Col::U32(
+                "base_peptide_id".into(),
+                (0..n as u32).map(|i| 100 + i).collect(),
+            ),
+            Col::Str(
+                "peptidoform".into(),
+                (0..n).map(|i| format!("PF{i}")).collect(),
+            ),
+            Col::I32(
+                "charge".into(),
+                (0..n).map(|i| 2 + (i % 2) as i32).collect(),
+            ),
+            Col::Str("label".into(), vec!["target".to_string(); n]),
+            Col::Str(
+                "protein_group".into(),
+                (0..n).map(|i| format!("PG{}", i % 3)).collect(),
+            ),
+            Col::F64(
+                "peptide_q_value".into(),
+                (0..n)
+                    .map(|i| if keep_pred(i) { 0.0 } else { 0.5 })
+                    .collect(),
+            ),
+            // First row for cid=1 (index 1) has finite apex 3.0 even when rejected; row 21 has 5.0.
+            Col::F64(
+                "apex_rt".into(),
+                (0..n).map(|i| if i == 1 { 3.0 } else { 5.0 }).collect(),
+            ),
+        ])
+        .unwrap();
+        w.close().unwrap();
+    };
+    // Sparse: 1 row out of 40 (2.5% < 25%, hits batches_selected).
+    make_scored(&scored_sparse, |i| i == 21);
+    // Dense: 24 rows out of 40 (60% >= 25%, hits dense batches bypass).
+    make_scored(&scored_dense, |i| i >= 16);
+    // Zero accepted.
+    make_scored(&scored_zero, |_| false);
+
+    let mut wc = TableWriter::new(&chrom).with_row_group_rows(10);
+    wc.write_cols(vec![
+        Col::U32("candidate_id".into(), (0..20u32).collect()),
+        Col::Str("frag_name".into(), vec!["y1".to_string(); 20]),
+        Col::F32("predicted_intensity".into(), vec![1.0; 20]),
+        Col::ListF32("rt".into(), vec![ax; 20]),
+        Col::ListF32(
+            "intensity".into(),
+            vec![vec![0.0, 1.0, 3.0, 8.0, 3.0, 1.0]; 20],
+        ),
+    ])
+    .unwrap();
+    wc.close().unwrap();
+
+    let cfg = QuantConfig::previous_defaults();
+    for (tag, sp, want_rows) in [
+        ("sparse", &scored_sparse, 1u64),
+        ("dense", &scored_dense, 24u64),
+        ("zero", &scored_zero, 0u64),
+    ] {
+        let pep = quant_test_path(&format!("q8_{tag}_pep.parquet"));
+        let prot = quant_test_path(&format!("q8_{tag}_prot.parquet"));
+        let got = run(QuantParams {
+            psms_scored: sp,
+            chromatograms: &[ChromTable::whole(&chrom)],
+            out_peptide: Some(&pep),
+            out_protein: Some(&prot),
+            out_fragment: None,
+            out_peak_bounds: None,
+            out_quant_fragments: None,
+            cfg: &cfg,
+            config_hash: "test",
+            cross_run: None,
+            export_cross_run: false,
+            first_pass_ids: None,
+            confidence_first_pass_ids: None,
+            pattern_fragments: None,
+            q1: None,
+        })
+        .unwrap();
+        assert_eq!(got.0, want_rows, "{tag}");
+        if tag == "sparse" {
+            let t = Table::read(&pep).unwrap();
+            assert_eq!(t.u32("candidate_id").unwrap(), vec![1]);
+            assert_eq!(t.opt_f64("integration_apex_rt").unwrap(), vec![Some(3.0)]);
+            let rep = report_of(&pep);
+            assert_eq!(rep["params"]["candidates_with_scored_apex"], 20);
+        }
+    }
+
+    // Streaming apex helper (>512k code path) matches inline apex bit-for-bit.
+    let ps = TableFile::open(&scored_sparse).unwrap();
+    let wanted = CidSet::from_ids(&[1]);
+    let (stream_map, stream_total) =
+        load_scored_apex_streaming(&ps, 0, 19, false, &wanted).unwrap();
+    assert_eq!(stream_total, 20);
+    assert_eq!(stream_map.len(), 1);
+    assert_eq!(stream_map.get(&1).copied(), Some(3.0));
+
+    // Nullable psms_scored with NULL in a REJECTED row of peptidoform/charge MUST still error.
+    let null_pf = quant_test_path("q8_null_pf_scored.parquet");
+    write_table(
+        &null_pf,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 2]),
+            Col::U32("base_peptide_id".into(), vec![10, 11]),
+            Col::OptStr("peptidoform".into(), vec![Some("OK".into()), None]),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::Str("label".into(), vec!["target".into(); 2]),
+            Col::Str("protein_group".into(), vec!["PG".into(); 2]),
+            Col::F64("peptide_q_value".into(), vec![0.0, 0.9]),
+            Col::F64("apex_rt".into(), vec![3.0, 3.0]),
+        ],
+    )
+    .unwrap();
+    let err = run(QuantParams {
+        psms_scored: &null_pf,
+        chromatograms: &[ChromTable::whole(&chrom)],
+        out_peptide: Some(&quant_test_path("q8_null_pf_pep.parquet")),
+        out_protein: Some(&quant_test_path("q8_null_pf_prot.parquet")),
+        out_fragment: None,
+        out_peak_bounds: None,
+        out_quant_fragments: None,
+        cfg: &cfg,
+        config_hash: "test",
+        cross_run: None,
+        export_cross_run: false,
+        first_pass_ids: None,
+        confidence_first_pass_ids: None,
+        pattern_fragments: None,
+        q1: None,
+    })
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("peptidoform"), "{err:#}");
+
+    let null_z = quant_test_path("q8_null_z_scored.parquet");
+    write_table(
+        &null_z,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 2]),
+            Col::U32("base_peptide_id".into(), vec![10, 11]),
+            Col::Str("peptidoform".into(), vec!["OK".into(), "REJ".into()]),
+            Col::OptI32("charge".into(), vec![Some(2), None]),
+            Col::Str("label".into(), vec!["target".into(); 2]),
+            Col::Str("protein_group".into(), vec!["PG".into(); 2]),
+            Col::F64("peptide_q_value".into(), vec![0.0, 0.9]),
+            Col::F64("apex_rt".into(), vec![3.0, 3.0]),
+        ],
+    )
+    .unwrap();
+    let err = run(QuantParams {
+        psms_scored: &null_z,
+        chromatograms: &[ChromTable::whole(&chrom)],
+        out_peptide: Some(&quant_test_path("q8_null_z_pep.parquet")),
+        out_protein: Some(&quant_test_path("q8_null_z_prot.parquet")),
+        out_fragment: None,
+        out_peak_bounds: None,
+        out_quant_fragments: None,
+        cfg: &cfg,
+        config_hash: "test",
+        cross_run: None,
+        export_cross_run: false,
+        first_pass_ids: None,
+        confidence_first_pass_ids: None,
+        pattern_fragments: None,
+        q1: None,
+    })
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("charge"), "{err:#}");
 }

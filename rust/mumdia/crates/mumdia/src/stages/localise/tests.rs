@@ -760,11 +760,15 @@ fn the_placement_ratio_counts_wrong_placements() {
     // `k` sites on `real` real and `decoy` decoy-residue positions (the decoy ones last)
     let peak = |real: usize, decoy: usize, k: usize| {
         let positions: Vec<usize> = (0..real + decoy).collect();
-        let hyps = hypotheses::enumerate(&positions, k, usize::MAX).unwrap();
-        let on_decoy: Vec<bool> = hyps.iter().map(|h| h.iter().any(|&i| i >= real)).collect();
+        let (hyps_flat, _) = hypotheses::enumerate_flat(&positions, k, usize::MAX).unwrap();
+        let on_decoy: Vec<bool> = hyps_flat
+            .chunks_exact(k)
+            .map(|h| h.iter().any(|&i| (i as usize) >= real))
+            .collect();
         PeakResult {
             n_real: on_decoy.iter().filter(|&&d| !d).count(),
-            hyps,
+            hyps_flat,
+            k: k as u16,
             on_decoy,
             ..Default::default()
         }
@@ -988,4 +992,944 @@ fn ions_outside_the_recorded_range_are_no_evidence() {
     // b1, b6..b8, y1..y3, y8 are common to the placements on S2, A5 and T6
     assert_eq!(common("range_all", 0.0), (8, 8, "localised".to_string()));
     assert_eq!(common("range_cut", 150.0), (6, 6, "localised".to_string()));
+}
+
+#[test]
+fn auto_temperature_multi_run_experiment_matches_single_run_at_fitted_temperature() {
+    let planted: Vec<(f64, &str, &str, Vec<usize>)> = planted()
+        .into_iter()
+        .map(|(apex, pf, sites)| (apex, pf, "Phospho", sites))
+        .collect();
+    let r0 = rows();
+    let r1: Vec<FixtureRow> = rows()
+        .into_iter()
+        .filter(|x| !x.0.starts_with("VADGS"))
+        .collect();
+    let f0 = fixture_full("xauto_r0", &r0, &planted, 0, None);
+    let f1 = fixture_full("xauto_r1", &r1, &planted, 1, None);
+    let cfg: LocaliseConfig = serde_json::from_value(serde_json::json!({
+        "temperature": "auto"
+    }))
+    .unwrap();
+    assert_eq!(cfg.fixed_temperature(), None);
+    let phospho: Vec<ResidueMod> = "STY"
+        .chars()
+        .map(|c| rule(c, "Phospho", ModPosition::Anywhere))
+        .collect();
+    let base = Config::default();
+    let out0 = f0.dir.join("loc0.parquet").to_str().unwrap().to_string();
+    let out1 = f1.dir.join("loc1.parquet").to_str().unwrap().to_string();
+    let outx = f0.dir.join("loc_x.parquet").to_str().unwrap().to_string();
+    let inputs = [
+        (f0.scored.clone(), f0.spectra.clone(), out0.clone(), 0u32),
+        (f1.scored.clone(), f1.spectra.clone(), out1.clone(), 1u32),
+    ];
+    let run_exp = |x_out: &str| {
+        run_experiment(ExperimentLocaliseParams {
+            runs: inputs
+                .iter()
+                .map(|(scored, spectra, out, src)| LocaliseParams {
+                    scored,
+                    spectra_ms2: spectra,
+                    mass_cal: None,
+                    psms_extracted: None,
+                    source: Some(*src),
+                    out,
+                    cfg: &cfg,
+                    variable_mods: &phospho,
+                    fasta: None,
+                    n_term_met_excision: true,
+                    fallback_tol_ppm: base.extract.frag_tol_ppm,
+                    config_hash: "test",
+                })
+                .collect(),
+            out: Some(x_out),
+            config_hash: "test",
+        })
+        .unwrap()
+    };
+    let s1 = run_exp(&outx);
+    let outx2 = f0.dir.join("loc_x2.parquet").to_str().unwrap().to_string();
+    let s2 = run_exp(&outx2);
+    assert_eq!(s1.temperature, s2.temperature);
+    assert_eq!(
+        s1.runs[0].written.content_hash,
+        s2.runs[0].written.content_hash
+    );
+    assert_eq!(
+        s1.runs[1].written.content_hash,
+        s2.runs[1].written.content_hash
+    );
+    assert_eq!(
+        s1.combined.as_ref().unwrap().written.content_hash,
+        s2.combined.as_ref().unwrap().written.content_hash
+    );
+
+    // Each per-run table written via DeferredRun + write_deferred must be byte-identical to
+    // single-run `localise::run` at the exact fitted temperature.
+    let fixed_cfg = LocaliseConfig {
+        temperature: s1.temperature,
+        ..cfg.clone()
+    };
+    for (idx, (scored, spectra, _, src)) in inputs.iter().enumerate() {
+        let alone = f0
+            .dir
+            .join(format!("alone_{idx}.parquet"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let sr = run(LocaliseParams {
+            scored,
+            spectra_ms2: spectra,
+            mass_cal: None,
+            psms_extracted: None,
+            source: Some(*src),
+            out: &alone,
+            cfg: &fixed_cfg,
+            variable_mods: &phospho,
+            fasta: None,
+            n_term_met_excision: true,
+            fallback_tol_ppm: base.extract.frag_tol_ppm,
+            config_hash: "test",
+        })
+        .unwrap();
+        assert_eq!(
+            s1.runs[idx].written.content_hash, sr.written.content_hash,
+            "run {idx} byte mismatch"
+        );
+    }
+
+    let o0 = read(&out0);
+    assert_eq!(o0.status[row_of(&o0, "LS[Phospho]DGATPEK")], "localised");
+    assert_eq!(
+        o0.best[row_of(&o0, "VT[Phospho]DGNSPEK")],
+        "VT[Phospho]DGNSPEK"
+    );
+    assert_eq!(
+        o0.best[row_of(&o0, "VTDGNS[Phospho]PEK")],
+        "VTDGNS[Phospho]PEK"
+    );
+    assert_eq!(
+        o0.status[row_of(&o0, "VADGS[Phospho]PTLK")],
+        "decoy_residue"
+    );
+    assert_eq!(o0.status[row_of(&o0, "GDPS[Phospho]LK")], "unambiguous");
+    assert!(o0
+        .label
+        .iter()
+        .zip(&o0.status)
+        .filter(|(l, _)| *l == "decoy")
+        .all(|(_, st)| st == "not_attempted_q"));
+
+    let _ = std::fs::remove_dir_all(&f0.dir);
+    let _ = std::fs::remove_dir_all(&f1.dir);
+}
+
+#[test]
+fn fixed_temperature_and_single_run_experiment_paths_are_consistent() {
+    let planted: Vec<(f64, &str, &str, Vec<usize>)> = planted()
+        .into_iter()
+        .map(|(apex, pf, sites)| (apex, pf, "Phospho", sites))
+        .collect();
+    let r = rows();
+    let f0 = fixture_full("xpaths_r0", &r, &planted, 0, None);
+    let f1 = fixture_full("xpaths_r1", &r, &planted, 1, None);
+    let phospho: Vec<ResidueMod> = "STY"
+        .chars()
+        .map(|c| rule(c, "Phospho", ModPosition::Anywhere))
+        .collect();
+    let base = Config::default();
+
+    // Fixed temperature with combine_runs = false across two runs.
+    let fixed_cfg = LocaliseConfig {
+        temperature: 1.5,
+        combine_runs: false,
+        ..LocaliseConfig::default()
+    };
+    let out0 = f0.dir.join("f0.parquet").to_str().unwrap().to_string();
+    let out1 = f1.dir.join("f1.parquet").to_str().unwrap().to_string();
+    let outx = f0.dir.join("fx.parquet").to_str().unwrap().to_string();
+    let s_fixed = run_experiment(ExperimentLocaliseParams {
+        runs: vec![
+            LocaliseParams {
+                scored: &f0.scored,
+                spectra_ms2: &f0.spectra,
+                mass_cal: None,
+                psms_extracted: None,
+                source: Some(0),
+                out: &out0,
+                cfg: &fixed_cfg,
+                variable_mods: &phospho,
+                fasta: None,
+                n_term_met_excision: true,
+                fallback_tol_ppm: base.extract.frag_tol_ppm,
+                config_hash: "test",
+            },
+            LocaliseParams {
+                scored: &f1.scored,
+                spectra_ms2: &f1.spectra,
+                mass_cal: None,
+                psms_extracted: None,
+                source: Some(1),
+                out: &out1,
+                cfg: &fixed_cfg,
+                variable_mods: &phospho,
+                fasta: None,
+                n_term_met_excision: true,
+                fallback_tol_ppm: base.extract.frag_tol_ppm,
+                config_hash: "test",
+            },
+        ],
+        out: Some(&outx),
+        config_hash: "test",
+    })
+    .unwrap();
+    assert!(s_fixed.combined.is_none());
+    assert_eq!(s_fixed.temperature, 1.5);
+    let alone0 = f0.dir.join("alone0.parquet").to_str().unwrap().to_string();
+    let sr0 = run_on(&f0, &alone0, &fixed_cfg);
+    assert_eq!(
+        s_fixed.runs[0].written.content_hash,
+        sr0.written.content_hash
+    );
+
+    // Single run under "auto": never combines, matches single-run `localise::run`.
+    let auto_cfg: LocaliseConfig = serde_json::from_value(serde_json::json!({
+        "temperature": "auto"
+    }))
+    .unwrap();
+    let out_s = f0
+        .dir
+        .join("single_exp.parquet")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let s_single = run_experiment(ExperimentLocaliseParams {
+        runs: vec![LocaliseParams {
+            scored: &f0.scored,
+            spectra_ms2: &f0.spectra,
+            mass_cal: None,
+            psms_extracted: None,
+            source: Some(0),
+            out: &out_s,
+            cfg: &auto_cfg,
+            variable_mods: &phospho,
+            fasta: None,
+            n_term_met_excision: true,
+            fallback_tol_ppm: base.extract.frag_tol_ppm,
+            config_hash: "test",
+        }],
+        out: Some(&outx),
+        config_hash: "test",
+    })
+    .unwrap();
+    assert!(s_single.combined.is_none());
+    let alone_auto = f0
+        .dir
+        .join("alone_auto.parquet")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let sr_auto = run_on(&f0, &alone_auto, &auto_cfg);
+    assert_eq!(s_single.temperature, sr_auto.temperature);
+    assert_eq!(
+        s_single.runs[0].written.content_hash,
+        sr_auto.written.content_hash
+    );
+
+    let _ = std::fs::remove_dir_all(&f0.dir);
+    let _ = std::fs::remove_dir_all(&f1.dir);
+}
+
+#[test]
+fn compact_formatters_and_flat_hyp_search_match_legacy() {
+    let s = hypotheses::split("[Acetyl]-SAKPEDLTGR", "Acetyl").unwrap();
+    let positions = vec![1usize, 2, s.n_term_slot()];
+    let positions_u16: Vec<u16> = positions.iter().map(|&p| p as u16).collect();
+    let hyps = hypotheses::enumerate(&positions, 1, 100).unwrap();
+    let hyp_sites: Vec<u16> = hyps
+        .iter()
+        .flat_map(|h| h.iter().map(|&p| p as u16))
+        .collect();
+    let legacy_hyps = hyps
+        .iter()
+        .map(|h| {
+            h.iter()
+                .map(|&i| s.slot_label(i))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    assert_eq!(hypothesis_text(&s, &hyps), legacy_hyps);
+    assert_eq!(hypothesis_text_flat(&s, &hyp_sites, 1), legacy_hyps);
+
+    let mut sp = vec![0.0; s.n_slots()];
+    sp[1] = 0.05;
+    sp[2] = 0.25;
+    sp[s.n_term_slot()] = 0.70;
+    let legacy_sites = positions
+        .iter()
+        .map(|&i| format!("{}:{:.4}", s.slot_label(i), sp[i]))
+        .collect::<Vec<_>>()
+        .join(";");
+    assert_eq!(site_string(&s, &positions, &sp), legacy_sites);
+    assert_eq!(site_string_u16(&s, &positions_u16, &sp), legacy_sites);
+
+    let hyps2 = hypotheses::enumerate(&positions, 2, 100).unwrap();
+    let hyp_sites2: Vec<u16> = hyps2
+        .iter()
+        .flat_map(|h| h.iter().map(|&p| p as u16))
+        .collect();
+    let legacy_hyps2 = hyps2
+        .iter()
+        .map(|h| {
+            h.iter()
+                .map(|&i| s.slot_label(i))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    assert_eq!(hypothesis_text(&s, &hyps2), legacy_hyps2);
+    assert_eq!(hypothesis_text_flat(&s, &hyp_sites2, 2), legacy_hyps2);
+
+    let pk = CombinePeak {
+        modi: 0,
+        base: "SAKPEDLTGR".into(),
+        n_sites: 2,
+        decoy: false,
+        charge: 2,
+        apex_rt: 100.0,
+        score: 0.9,
+        pform: "[Acetyl]-SAKPEDLTGR".into(),
+        protein: "P1".into(),
+        split: s,
+        bounds: None,
+        im: None,
+        hyp_sites: hyp_sites2,
+        on_decoy: vec![false; hyps2.len()],
+        positions: positions_u16,
+        ll: vec![0.0; hyps2.len()],
+        n_sdi: 0,
+        n_sdi_observed: 0,
+        n_real: hyps2.len(),
+        unscored: None,
+    };
+    for (idx, h) in hyps2.iter().enumerate() {
+        let q: Vec<u16> = h.iter().map(|&p| p as u16).collect();
+        assert_eq!(pk.find_hyp_flat(&q), Some(idx));
+    }
+    assert_eq!(pk.find_hyp_flat(&[0, 1]), None);
+    assert_eq!(pk.find_hyp_flat(&[1]), None);
+    assert_eq!(pk.find_hyp_flat(&[]), None);
+}
+
+#[test]
+fn streaming_ms2_and_unsorted_fallback_match_full_load() {
+    let dir = scratch("stream_vs_unsorted");
+    let scored = dir.join("scored.parquet").to_str().unwrap().to_string();
+    let extracted = dir
+        .join("psms_extracted.parquet")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let sorted_ms2 = dir
+        .join("spectra_sorted.parquet")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let unsorted_ms2 = dir
+        .join("spectra_unsorted.parquet")
+        .to_str()
+        .unwrap()
+        .to_string();
+    // Row 0 & 1: wide elution-bound pair sharing b/y ions; row 2 has missing apex_im (triggers
+    // `apex_im_of_scans` fallback); row 3 is unaccepted (excluded from `wanted`).
+    let r: Vec<FixtureRow> = vec![
+        ("LS[Phospho]DGATPEK", "target", 1, 100.0, 0.9, 0.001),
+        ("LSDGAT[Phospho]PEK", "target", 1, 108.0, 0.7, 0.002),
+        ("VT[Phospho]DGNSPEK", "target", 2, 200.0, 0.85, 0.001),
+        ("VTDGNS[Phospho]PEK", "target", 2, 200.5, 0.3, 0.5),
+    ];
+    write_table(
+        &scored,
+        vec![
+            Col::U32("candidate_id".into(), (0..r.len() as u32).collect()),
+            Col::Str(
+                "peptidoform".into(),
+                r.iter().map(|x| x.0.to_string()).collect(),
+            ),
+            Col::I32("charge".into(), vec![2; r.len()]),
+            Col::Str("label".into(), r.iter().map(|x| x.1.to_string()).collect()),
+            Col::Str("protein".into(), vec!["P1".to_string(); r.len()]),
+            Col::U32("base_peptide_id".into(), r.iter().map(|x| x.2).collect()),
+            Col::F64("apex_rt".into(), r.iter().map(|x| x.3).collect()),
+            Col::F64("elution_lo".into(), r.iter().map(|x| x.3 - 12.0).collect()),
+            Col::F64("elution_hi".into(), r.iter().map(|x| x.3 + 12.0).collect()),
+            Col::F64("score".into(), r.iter().map(|x| x.4).collect()),
+            Col::F64("run_psm_q".into(), r.iter().map(|x| x.5).collect()),
+            Col::U32("source".into(), vec![0; r.len()]),
+            Col::I32("selected_peak_rank".into(), vec![0; r.len()]),
+        ],
+    )
+    .unwrap();
+    write_table(
+        &extracted,
+        vec![
+            Col::U32("candidate_id".into(), vec![0, 1, 2, 3]),
+            Col::I32("peak_rank".into(), vec![0, 0, 0, 0]),
+            Col::OptF64(
+                "apex_im".into(),
+                vec![Some(0.85), Some(0.85), None, Some(1.05)],
+            ),
+        ],
+    )
+    .unwrap();
+    let lad_ls = ladder_of("LS[Phospho]DGATPEK", "Phospho", &[1]);
+    let lad_vt = ladder_of("VT[Phospho]DGNSPEK", "Phospho", &[1]);
+    struct ScanSpec {
+        rt: f64,
+        lo: f64,
+        hi: f64,
+        target: f64,
+        im_lo: f32,
+        im_hi: f32,
+        mz: Vec<f32>,
+        it: Vec<f32>,
+        im: Vec<f32>,
+    }
+    let mut specs: Vec<ScanSpec> = Vec::new();
+    for t in [96.0, 100.0, 104.0, 108.0, 112.0, 198.0, 200.0, 202.0] {
+        let mut pk_a: Vec<(f32, f32, f32)> = vec![(180.0, 25.0, 0.85)];
+        if t == 100.0 || t == 108.0 {
+            for &m in &lad_ls {
+                pk_a.push((m as f32, 1000.0, 0.85));
+            }
+        }
+        if t == 200.0 {
+            for &m in &lad_vt {
+                pk_a.push((m as f32, 1200.0, 0.86));
+            }
+        }
+        pk_a.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Slot A (0.75-0.92) and tied-RT Slot B (0.95-1.15), plus an unrelated window.
+        specs.push(ScanSpec {
+            rt: t,
+            lo: 300.0,
+            hi: 1500.0,
+            target: 900.0,
+            im_lo: 0.75,
+            im_hi: 0.92,
+            mz: pk_a.iter().map(|p| p.0).collect(),
+            it: pk_a.iter().map(|p| p.1).collect(),
+            im: pk_a.iter().map(|p| p.2).collect(),
+        });
+        let mut pk_b: Vec<(f32, f32, f32)> = if t == 104.0 {
+            // Empty scan exercises empty-list handling in stats and streaming reader.
+            Vec::new()
+        } else {
+            vec![(220.0, 40.0, 1.05)]
+        };
+        pk_b.sort_by(|a, b| a.0.total_cmp(&b.0));
+        specs.push(ScanSpec {
+            rt: t,
+            lo: 300.0,
+            hi: 1500.0,
+            target: 900.0,
+            im_lo: 0.95,
+            im_hi: 1.15,
+            mz: pk_b.iter().map(|p| p.0).collect(),
+            it: pk_b.iter().map(|p| p.1).collect(),
+            im: pk_b.iter().map(|p| p.2).collect(),
+        });
+    }
+    let write_ms2 = |path: &str, order: &[usize]| {
+        write_table(
+            path,
+            vec![
+                Col::U32("scan_index".into(), (0..order.len() as u32).collect()),
+                Col::F64(
+                    "rt_seconds".into(),
+                    order.iter().map(|&i| specs[i].rt).collect(),
+                ),
+                Col::F64(
+                    "window_lower".into(),
+                    order.iter().map(|&i| specs[i].lo).collect(),
+                ),
+                Col::F64(
+                    "window_upper".into(),
+                    order.iter().map(|&i| specs[i].hi).collect(),
+                ),
+                Col::F64(
+                    "window_target".into(),
+                    order.iter().map(|&i| specs[i].target).collect(),
+                ),
+                Col::OptF32(
+                    "window_im_lower".into(),
+                    order.iter().map(|&i| Some(specs[i].im_lo)).collect(),
+                ),
+                Col::OptF32(
+                    "window_im_upper".into(),
+                    order.iter().map(|&i| Some(specs[i].im_hi)).collect(),
+                ),
+                Col::ListF32(
+                    "mz".into(),
+                    order.iter().map(|&i| specs[i].mz.clone()).collect(),
+                ),
+                Col::ListF32(
+                    "intensity".into(),
+                    order.iter().map(|&i| specs[i].it.clone()).collect(),
+                ),
+                Col::ListF32(
+                    "im".into(),
+                    order.iter().map(|&i| specs[i].im.clone()).collect(),
+                ),
+            ],
+        )
+        .unwrap();
+    };
+    let asc: Vec<usize> = (0..specs.len()).collect();
+    let rev: Vec<usize> = (0..specs.len()).rev().collect();
+    write_ms2(&sorted_ms2, &asc);
+    write_ms2(&unsorted_ms2, &rev);
+
+    let phospho: Vec<ResidueMod> = "STY"
+        .chars()
+        .map(|c| rule(c, "Phospho", ModPosition::Anywhere))
+        .collect();
+    let base = Config::default();
+    for rule_name in ["apex_tolerance", "elution_bounds"] {
+        let cfg: LocaliseConfig = serde_json::from_value(serde_json::json!({
+            "peak_rule": rule_name
+        }))
+        .unwrap();
+        let out_s = dir
+            .join(format!("sorted_{rule_name}.parquet"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let out_u = dir
+            .join(format!("unsorted_{rule_name}.parquet"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let ss = run(LocaliseParams {
+            scored: &scored,
+            spectra_ms2: &sorted_ms2,
+            mass_cal: None,
+            psms_extracted: Some(&extracted),
+            source: Some(0),
+            out: &out_s,
+            cfg: &cfg,
+            variable_mods: &phospho,
+            fasta: None,
+            n_term_met_excision: true,
+            fallback_tol_ppm: base.extract.frag_tol_ppm,
+            config_hash: "test",
+        })
+        .unwrap();
+        let su = run(LocaliseParams {
+            scored: &scored,
+            spectra_ms2: &unsorted_ms2,
+            mass_cal: None,
+            psms_extracted: Some(&extracted),
+            source: Some(0),
+            out: &out_u,
+            cfg: &cfg,
+            variable_mods: &phospho,
+            fasta: None,
+            n_term_met_excision: true,
+            fallback_tol_ppm: base.extract.frag_tol_ppm,
+            config_hash: "test",
+        })
+        .unwrap();
+        assert_eq!(
+            ss.written.content_hash, su.written.content_hash,
+            "byte mismatch for {rule_name}"
+        );
+    }
+
+    // Also verify mz_range_from_stats_or_scan on normal, all-empty, and zero-row files.
+    let t_norm = TableFile::open(&sorted_ms2).unwrap();
+    let got_norm = mz_range_from_stats_or_scan(&t_norm).unwrap();
+    let full_scans = crate::spectra::load_ms2(&sorted_ms2).unwrap();
+    assert_eq!(got_norm, xic::mz_range(&full_scans));
+
+    let empty_scans_path = dir
+        .join("empty_scans.parquet")
+        .to_str()
+        .unwrap()
+        .to_string();
+    write_table(
+        &empty_scans_path,
+        vec![Col::ListF32("mz".into(), vec![Vec::new(), Vec::new()])],
+    )
+    .unwrap();
+    assert_eq!(
+        mz_range_from_stats_or_scan(&TableFile::open(&empty_scans_path).unwrap()).unwrap(),
+        None
+    );
+
+    let zero_rows_path = dir.join("zero_rows.parquet").to_str().unwrap().to_string();
+    write_table(&zero_rows_path, vec![Col::ListF32("mz".into(), Vec::new())]).unwrap();
+    assert_eq!(
+        mz_range_from_stats_or_scan(&TableFile::open(&zero_rows_path).unwrap()).unwrap(),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_apex_im_filters_to_accepted_rows_and_keeps_last_finite() {
+    let dir = scratch("apex_im_filter");
+    let path = dir
+        .join("psms_extracted.parquet")
+        .to_str()
+        .unwrap()
+        .to_string();
+    write_table(
+        &path,
+        vec![
+            Col::U32("candidate_id".into(), vec![10, 10, 10, 10, 20, 30]),
+            Col::I32("peak_rank".into(), vec![0, 0, 0, 0, 0, 1]),
+            Col::OptF64(
+                "apex_im".into(),
+                vec![
+                    Some(0.81),
+                    Some(f64::NAN),
+                    None,
+                    Some(0.89),
+                    Some(1.02),
+                    Some(0.95),
+                ],
+            ),
+        ],
+    )
+    .unwrap();
+    let mk_row = |cid: u32, rank: i32, q: f64| Row {
+        idx: 0,
+        candidate_id: cid,
+        source: 0,
+        pform: "LS[Phospho]DGATPEK".into(),
+        charge: 2,
+        decoy: false,
+        protein: "P1".into(),
+        base_peptide_id: 1,
+        apex_rt: 100.0,
+        elution: None,
+        score: 0.9,
+        run_psm_q: q,
+        peak_rank: rank,
+        modi: 0,
+        split: hypotheses::split("LS[Phospho]DGATPEK", "Phospho").unwrap(),
+        base: "LSDGATPEK".into(),
+    };
+    let rows = vec![
+        mk_row(10, 0, 0.001), // accepted -> last finite 0.89
+        mk_row(20, 0, 0.5),   // unaccepted -> ignored
+        mk_row(30, 1, 0.01),  // accepted -> 0.95
+    ];
+    let got = load_apex_im(&path, &rows, 0.01).unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got.get(&(10, 0)), Some(&0.89));
+    assert_eq!(got.get(&(20, 0)), None);
+    assert_eq!(got.get(&(30, 1)), Some(&0.95));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analyse_single_pass_source_checks() {
+    let dir = scratch("single_pass_checks");
+    let planted = vec![(100.0, "LS[Phospho]DGATPEK", "Phospho", vec![1])];
+    let base_f = fixture_full("single_pass_ms2", &rows(), &planted, 0, None);
+    let phospho: Vec<ResidueMod> = "STY"
+        .chars()
+        .map(|c| rule(c, "Phospho", ModPosition::Anywhere))
+        .collect();
+    let cfg = LocaliseConfig::default();
+    let base = Config::default();
+
+    // 1. Multi-source table: Some(1) succeeds; None fails with "holds 2 sources".
+    let multi = dir.join("multi.parquet").to_str().unwrap().to_string();
+    write_table(
+        &multi,
+        vec![
+            Col::U32("candidate_id".into(), vec![0, 1]),
+            Col::Str(
+                "peptidoform".into(),
+                vec!["LS[Phospho]DGATPEK".into(), "GDPS[Phospho]LK".into()],
+            ),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::Str("label".into(), vec!["target".into(), "target".into()]),
+            Col::Str("protein".into(), vec!["P1".into(), "P1".into()]),
+            Col::U32("base_peptide_id".into(), vec![1, 2]),
+            Col::F64("apex_rt".into(), vec![100.0, 200.0]),
+            Col::F64("score".into(), vec![0.9, 0.8]),
+            Col::F64("run_psm_q".into(), vec![0.001, 0.001]),
+            Col::U32("source".into(), vec![0, 1]),
+        ],
+    )
+    .unwrap();
+    let out_ok = dir.join("multi_ok.parquet").to_str().unwrap().to_string();
+    let s = run(LocaliseParams {
+        scored: &multi,
+        spectra_ms2: &base_f.spectra,
+        mass_cal: None,
+        psms_extracted: None,
+        source: Some(1),
+        out: &out_ok,
+        cfg: &cfg,
+        variable_mods: &phospho,
+        fasta: None,
+        n_term_met_excision: true,
+        fallback_tol_ppm: base.extract.frag_tol_ppm,
+        config_hash: "test",
+    })
+    .unwrap();
+    assert_eq!(s.rows, 1);
+    let err = run(LocaliseParams {
+        scored: &multi,
+        spectra_ms2: &base_f.spectra,
+        mass_cal: None,
+        psms_extracted: None,
+        source: None,
+        out: dir.join("multi_err.parquet").to_str().unwrap(),
+        cfg: &cfg,
+        variable_mods: &phospho,
+        fasta: None,
+        n_term_met_excision: true,
+        fallback_tol_ppm: base.extract.frag_tol_ppm,
+        config_hash: "test",
+    })
+    .err()
+    .expect("multi-source without --source must fail");
+    assert!(
+        err.to_string().contains("holds 2 sources"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Single-source without `source` column + NULL Float64 treated as NaN.
+    let nosrc = dir.join("nosrc.parquet").to_str().unwrap().to_string();
+    write_table(
+        &nosrc,
+        vec![
+            Col::U32("candidate_id".into(), vec![0]),
+            Col::Str("peptidoform".into(), vec!["LS[Phospho]DGATPEK".into()]),
+            Col::I32("charge".into(), vec![2]),
+            Col::Str("label".into(), vec!["target".into()]),
+            Col::Str("protein".into(), vec!["P1".into()]),
+            Col::U32("base_peptide_id".into(), vec![1]),
+            Col::OptF64("apex_rt".into(), vec![None]),
+            Col::OptF64("score".into(), vec![None]),
+            Col::OptF64("run_psm_q".into(), vec![None]),
+        ],
+    )
+    .unwrap();
+    let out_ns = dir.join("nosrc_out.parquet").to_str().unwrap().to_string();
+    let sns = run(LocaliseParams {
+        scored: &nosrc,
+        spectra_ms2: &base_f.spectra,
+        mass_cal: None,
+        psms_extracted: None,
+        source: None,
+        out: &out_ns,
+        cfg: &cfg,
+        variable_mods: &phospho,
+        fasta: None,
+        n_term_met_excision: true,
+        fallback_tol_ppm: base.extract.frag_tol_ppm,
+        config_hash: "test",
+    })
+    .unwrap();
+    assert_eq!(sns.rows, 1);
+    let tns = TableFile::open(&out_ns).unwrap();
+    assert!(tns.f64("apex_rt").unwrap()[0].is_nan());
+    assert!(tns.f64("score").unwrap()[0].is_nan());
+    assert!(tns.f64("run_psm_q").unwrap()[0].is_nan());
+    assert_eq!(tns.str("status").unwrap()[0], "not_attempted_q");
+
+    // 3. NULL required column rejected even on an unkept (unmodified) row.
+    let bad = dir.join("bad_null.parquet").to_str().unwrap().to_string();
+    write_table(
+        &bad,
+        vec![
+            Col::U32("candidate_id".into(), vec![0]),
+            Col::Str("peptidoform".into(), vec!["PEPTIDEK".into()]),
+            Col::OptI32("charge".into(), vec![None]),
+            Col::Str("label".into(), vec!["target".into()]),
+            Col::Str("protein".into(), vec!["P1".into()]),
+            Col::U32("base_peptide_id".into(), vec![1]),
+            Col::F64("apex_rt".into(), vec![100.0]),
+            Col::F64("score".into(), vec![0.9]),
+            Col::F64("run_psm_q".into(), vec![0.001]),
+        ],
+    )
+    .unwrap();
+    let bad_err = run(LocaliseParams {
+        scored: &bad,
+        spectra_ms2: &base_f.spectra,
+        mass_cal: None,
+        psms_extracted: None,
+        source: None,
+        out: dir.join("bad_out.parquet").to_str().unwrap(),
+        cfg: &cfg,
+        variable_mods: &phospho,
+        fasta: None,
+        n_term_met_excision: true,
+        fallback_tol_ppm: base.extract.frag_tol_ppm,
+        config_hash: "test",
+    })
+    .err()
+    .expect("NULL required column must be rejected even on unkept rows");
+    let bad_msg = format!("{bad_err:#}");
+    assert!(bad_msg.contains("charge"), "unexpected error: {bad_msg}");
+
+    let _ = std::fs::remove_dir_all(&base_f.dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn experiment_parallel_auto_and_fixed_match_serial_byte_for_byte() {
+    let dir = scratch("exp_par4");
+    let fasta = dir.join("prot.fasta").to_str().unwrap().to_string();
+    std::fs::write(&fasta, ">P1\nMGVKDLPETRSAKPEDLTGR\n").unwrap();
+    let base_rows: Vec<FixtureRow> = vec![
+        ("[Acetyl]-SAKPEDLTGR", "target", 1, 100.0, 0.9, 0.001),
+        ("SAK[Acetyl]PEDLTGR", "target", 1, 100.4, 0.6, 0.002),
+        ("GVK[Acetyl]DLPETR", "target", 2, 250.0, 0.85, 0.001),
+    ];
+    let planted = vec![
+        (100.0, "[Acetyl]-SAKPEDLTGR", "Acetyl", vec![10]),
+        (250.0, "GVK[Acetyl]DLPETR", "Acetyl", vec![2]),
+    ];
+    let rules = vec![
+        rule('*', "Acetyl", ModPosition::ProteinNTerm),
+        rule('K', "Acetyl", ModPosition::Anywhere),
+    ];
+    let fixtures: Vec<Fixture> = (0..4u32)
+        .map(|src| {
+            let r: Vec<FixtureRow> = if src == 2 {
+                base_rows
+                    .iter()
+                    .copied()
+                    .filter(|x| !x.0.starts_with("GVK"))
+                    .collect()
+            } else {
+                base_rows.clone()
+            };
+            fixture_full(&format!("exp_par4_r{src}"), &r, &planted, src, None)
+        })
+        .collect();
+    let base = Config::default();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+
+    for (tag, cfg) in [
+        (
+            "auto",
+            serde_json::from_value::<LocaliseConfig>(serde_json::json!({
+                "mods": ["Acetyl"],
+                "temperature": "auto"
+            }))
+            .unwrap(),
+        ),
+        (
+            "fixed",
+            LocaliseConfig {
+                mods: vec!["Acetyl".into()],
+                temperature: 1.3,
+                ..LocaliseConfig::default()
+            },
+        ),
+    ] {
+        let outs: Vec<String> = (0..4)
+            .map(|i| {
+                dir.join(format!("{tag}_{i}.parquet"))
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        let x_out = dir
+            .join(format!("{tag}_x.parquet"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let x_out2 = dir
+            .join(format!("{tag}_x2.parquet"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let run_exp = |out_x: &str| {
+            pool.install(|| {
+                run_experiment(ExperimentLocaliseParams {
+                    runs: (0..4)
+                        .map(|i| LocaliseParams {
+                            scored: &fixtures[i].scored,
+                            spectra_ms2: &fixtures[i].spectra,
+                            mass_cal: None,
+                            psms_extracted: None,
+                            source: Some(i as u32),
+                            out: &outs[i],
+                            cfg: &cfg,
+                            variable_mods: &rules,
+                            fasta: Some(&fasta),
+                            n_term_met_excision: true,
+                            fallback_tol_ppm: base.extract.frag_tol_ppm,
+                            config_hash: "test",
+                        })
+                        .collect(),
+                    out: Some(out_x),
+                    config_hash: "test",
+                })
+                .unwrap()
+            })
+        };
+        let s1 = run_exp(&x_out);
+        let s2 = run_exp(&x_out2);
+        assert_eq!(s1.temperature.to_bits(), s2.temperature.to_bits(), "{tag}");
+        assert_eq!(
+            s1.combined.as_ref().unwrap().written.content_hash,
+            s2.combined.as_ref().unwrap().written.content_hash,
+            "{tag} combined determinism"
+        );
+        let serial_cfg = LocaliseConfig {
+            temperature: s1.temperature,
+            ..cfg.clone()
+        };
+        for (i, fixture) in fixtures.iter().enumerate().take(4) {
+            let alone = dir
+                .join(format!("{tag}_alone_{i}.parquet"))
+                .to_str()
+                .unwrap()
+                .to_string();
+            let sr = run(LocaliseParams {
+                scored: &fixture.scored,
+                spectra_ms2: &fixture.spectra,
+                mass_cal: None,
+                psms_extracted: None,
+                source: Some(i as u32),
+                out: &alone,
+                cfg: &serial_cfg,
+                variable_mods: &rules,
+                fasta: Some(&fasta),
+                n_term_met_excision: true,
+                fallback_tol_ppm: base.extract.frag_tol_ppm,
+                config_hash: "test",
+            })
+            .unwrap();
+            assert_eq!(
+                s1.runs[i].written.content_hash, sr.written.content_hash,
+                "{tag} run {i} byte mismatch"
+            );
+        }
+    }
+
+    for f in fixtures {
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

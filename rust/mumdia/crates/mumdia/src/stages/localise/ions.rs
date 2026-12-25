@@ -67,8 +67,48 @@ fn key(mz: f64) -> i64 {
 /// b1..b(n-1) and y1..y(n-1) at charges 1..=`zmax` for `s` under each of `hyps`, their
 /// and the impossible variants.
 pub(crate) fn build(s: &Split, hyps: &[Vec<usize>], zmax: u8) -> IonSet {
-    let n = s.residues.len();
     let h = hyps.len();
+    let k = hyps.first().map_or(0, Vec::len);
+    build_from(s, h, k, zmax, |hi, is_y, o| {
+        if is_y {
+            hyps[hi].iter().filter(|&&i| s.in_suffix(i, o)).count()
+        } else {
+            hyps[hi].iter().filter(|&&i| s.in_prefix(i, o)).count()
+        }
+    })
+}
+
+/// Flat `u16` counterpart of [`build`], avoiding a temporary `Vec<Vec<usize>>`.
+pub(crate) fn build_flat(s: &Split, hyps_flat: &[u16], k: usize, zmax: u8) -> IonSet {
+    if k == 0 || hyps_flat.is_empty() {
+        return build_from(s, 0, 0, zmax, |_, _, _| 0);
+    }
+    debug_assert_eq!(hyps_flat.len() % k, 0);
+    let h = hyps_flat.len() / k;
+    build_from(s, h, k, zmax, |hi, is_y, o| {
+        let slice = &hyps_flat[hi * k..(hi + 1) * k];
+        if is_y {
+            slice
+                .iter()
+                .filter(|&&i| s.in_suffix(i as usize, o))
+                .count()
+        } else {
+            slice
+                .iter()
+                .filter(|&&i| s.in_prefix(i as usize, o))
+                .count()
+        }
+    })
+}
+
+fn build_from(
+    s: &Split,
+    h: usize,
+    k: usize,
+    zmax: u8,
+    mut count_fn: impl FnMut(usize, bool, usize) -> usize,
+) -> IonSet {
+    let n = s.residues.len();
     // Base prefix masses (no localised modification): pre[o] = mass of the first o residues.
     let mut pre = vec![s.n_term; n + 1];
     for i in 0..n {
@@ -76,7 +116,6 @@ pub(crate) fn build(s: &Split, hyps: &[Vec<usize>], zmax: u8) -> IonSet {
             pre[i] + residue_mass(s.residues[i]).expect("validated residue") + s.base_mods[i];
     }
     let total = pre[n] + s.c_term;
-    let k = hyps.first().map_or(0, |x| x.len());
     let mz_of = |base: f64, c: usize, lost: f64, z: u8| {
         (base + c as f64 * s.delta - lost + f64::from(z) * PROTON) / f64::from(z)
     };
@@ -92,6 +131,8 @@ pub(crate) fn build(s: &Split, hyps: &[Vec<usize>], zmax: u8) -> IonSet {
     };
     // per position: the modification counts hypotheses give it
     let mut positions: Vec<Position> = Vec::new();
+    let mut counts = vec![0usize; h];
+    let mut taken = vec![false; k + 1];
     for is_y in [false, true] {
         for o in 1..n {
             let base = if is_y {
@@ -99,26 +140,18 @@ pub(crate) fn build(s: &Split, hyps: &[Vec<usize>], zmax: u8) -> IonSet {
             } else {
                 pre[o]
             };
-            let in_frag = |i: usize| {
-                if is_y {
-                    s.in_suffix(i, o)
-                } else {
-                    s.in_prefix(i, o)
-                }
-            };
+            for (hi, c) in counts.iter_mut().enumerate() {
+                *c = count_fn(hi, is_y, o);
+            }
+            taken.fill(false);
+            for &c in &counts {
+                taken[c] = true;
+            }
             for z in 1..=zmax {
-                let mut taken = vec![false; k + 1];
-                let counts: Vec<usize> = hyps
-                    .iter()
-                    .map(|sites| sites.iter().filter(|&&i| in_frag(i)).count())
-                    .collect();
-                for &c in &counts {
-                    taken[c] = true;
-                }
                 for (hi, &c) in counts.iter().enumerate() {
                     add(mz_of(base, c, 0.0, z), class_of(is_y, z, false), hi);
                 }
-                positions.push((is_y, z, base, taken));
+                positions.push((is_y, z, base, taken.clone()));
             }
         }
     }

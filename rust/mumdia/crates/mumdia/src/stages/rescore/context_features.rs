@@ -115,7 +115,7 @@ fn load_helper_cols(
         .collect();
     let mut map: HashMap<String, Vec<f32>> = HashMap::new();
     if !present.is_empty() && total_rows > 0 {
-        let m = load_feature_matrix(competed, &present, total_rows, None)?;
+        let (m, _) = load_feature_matrix(competed, &present, total_rows, None)?;
         let nrows = m.rows();
         for (j, name) in present.iter().enumerate() {
             let mut v = Vec::with_capacity(nrows);

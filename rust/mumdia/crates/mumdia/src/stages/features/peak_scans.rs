@@ -19,12 +19,13 @@ pub const NAMES: &[&str] = &["n_peak_scans", "peak_window_degenerate"];
 /// (mirrors order_consistency::MIN_SCANS).
 const MIN_SCANS: usize = 3;
 
-pub fn values(e: &Evidence) -> Vec<f64> {
+pub(super) fn values_into(e: &Evidence, _scratch: &mut super::FamilyScratch, out: &mut [f64]) {
     // Number of scan positions where any fragment carries observed intensity.
     let np = e.traces.iter().map(|t| t.len()).min().unwrap_or(0);
     let n_scans = (0..np)
         .filter(|&j| e.traces.iter().any(|t| t[j] > 0.0))
         .count();
     let degenerate = if n_scans < MIN_SCANS { 1.0 } else { 0.0 };
-    vec![n_scans as f64, degenerate]
+    out[0] = n_scans as f64;
+    out[1] = degenerate;
 }

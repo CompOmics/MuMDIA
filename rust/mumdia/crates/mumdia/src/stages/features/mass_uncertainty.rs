@@ -46,12 +46,19 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
 
 /// Fraction of the top-`k` predicted fragments (by predicted intensity) that are
 /// actually observed at the apex (obs_apex > 0). Breadth of the STRONG ions.
+#[cfg(test)]
 fn frac_top_pred_observed(pred: &[f64], obs: &[f64], k: usize) -> f64 {
+    let mut idx = Vec::new();
+    frac_top_pred_observed_into(pred, obs, k, &mut idx)
+}
+
+fn frac_top_pred_observed_into(pred: &[f64], obs: &[f64], k: usize, idx: &mut Vec<usize>) -> f64 {
     let n = pred.len().min(obs.len());
     if n == 0 {
         return 0.0;
     }
-    let mut idx: Vec<usize> = (0..n).collect();
+    idx.clear();
+    idx.extend(0..n);
     idx.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f64(pred[a], pred[b]));
     let take = k.min(n);
     if take == 0 {
@@ -61,49 +68,62 @@ fn frac_top_pred_observed(pred: &[f64], obs: &[f64], k: usize) -> f64 {
     hit as f64 / take as f64
 }
 
+#[cfg(test)]
 pub fn values(e: &Evidence) -> Vec<f64> {
-    // Mass errors are meaningful only for observed (matched) fragments.
-    let errs: Vec<f64> = e
-        .mass_err_ppm
-        .iter()
-        .zip(&e.obs_apex)
-        // Finite only: one NaN or infinite error made the range and the IQR non-finite.
-        .filter(|(m, &o)| o > 0.0 && m.is_finite())
-        .map(|(&m, _)| m)
-        .collect();
+    let mut out = vec![0.0; NAMES.len()];
+    let mut scratch = super::FamilyScratch::default();
+    values_into(e, &mut scratch, &mut out);
+    out
+}
+
+pub(super) fn values_into(e: &Evidence, scratch: &mut super::FamilyScratch, out: &mut [f64]) {
+    let errs = &mut scratch.f0;
+    let abs_errs = &mut scratch.f1;
+    errs.clear();
+    for (&m, &o) in e.mass_err_ppm.iter().zip(&e.obs_apex) {
+        if o > 0.0 && m.is_finite() {
+            errs.push(m);
+        }
+    }
+    let err_std = std_sample(errs);
 
     let (median, abs_median, iqr, max_abs, range) = if errs.is_empty() {
         (0.0, 0.0, 0.0, 0.0, 0.0)
     } else {
-        let mut s = errs.clone();
-        s.sort_by(|a, b| a.total_cmp(b));
-        let med = percentile(&s, 0.5);
-        let mut a: Vec<f64> = errs.iter().map(|x| x.abs()).collect();
-        a.sort_by(|x, y| x.total_cmp(y));
-        let abs_med = percentile(&a, 0.5);
-        let iqr = percentile(&s, 0.75) - percentile(&s, 0.25);
-        let max_abs = a[a.len() - 1];
-        let range = s[s.len() - 1] - s[0];
+        abs_errs.clear();
+        abs_errs.extend(errs.iter().map(|x| x.abs()));
+        errs.sort_by(|a, b| a.total_cmp(b));
+        abs_errs.sort_by(|x, y| x.total_cmp(y));
+        let med = percentile(errs, 0.5);
+        let abs_med = percentile(abs_errs, 0.5);
+        let iqr = percentile(errs, 0.75) - percentile(errs, 0.25);
+        let max_abs = abs_errs[abs_errs.len() - 1];
+        let range = errs[errs.len() - 1] - errs[0];
         (med, abs_med, iqr, max_abs, range)
     };
-    let err_std = std_sample(&errs);
 
-    // Evidence spread over observed intensity.
-    let obs_pos: Vec<f64> = e.obs_apex.iter().cloned().filter(|&x| x > 0.0).collect();
-    let sum: f64 = obs_pos.iter().sum();
-    let sum_sq: f64 = obs_pos.iter().map(|x| x * x).sum();
+    // Evidence spread over observed intensity (scalar pass, zero alloc).
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut max_obs = 0.0f64;
+    for &x in &e.obs_apex {
+        if x > 0.0 {
+            sum += x;
+            sum_sq += x * x;
+            max_obs = max_obs.max(x);
+        }
+    }
     let effective_frag_count = if sum_sq > 0.0 {
         sum * sum / sum_sq
     } else {
         0.0
     };
-    let evidence_concentration = if sum > 0.0 {
-        obs_pos.iter().cloned().fold(0.0, f64::max) / sum
-    } else {
-        0.0
-    };
+    let evidence_concentration = if sum > 0.0 { max_obs / sum } else { 0.0 };
 
-    let out = vec![
+    let top3 = frac_top_pred_observed_into(&e.pred, &e.obs_apex, 3, &mut scratch.idx0);
+    let top5 = frac_top_pred_observed_into(&e.pred, &e.obs_apex, 5, &mut scratch.idx0);
+
+    let vals = [
         median,
         abs_median,
         err_std,
@@ -112,12 +132,12 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         range,
         effective_frag_count,
         evidence_concentration,
-        frac_top_pred_observed(&e.pred, &e.obs_apex, 3),
-        frac_top_pred_observed(&e.pred, &e.obs_apex, 5),
+        top3,
+        top5,
     ];
-    out.into_iter()
-        .map(|x| if x.is_finite() { x } else { 0.0 })
-        .collect()
+    for (dst, x) in out[..NAMES.len()].iter_mut().zip(vals) {
+        *dst = if x.is_finite() { x } else { 0.0 };
+    }
 }
 
 #[cfg(test)]
@@ -251,5 +271,24 @@ mod tests {
             .position(|n| *n == "evidence_concentration")
             .unwrap();
         assert!(v[conc] > 0.9);
+    }
+
+    #[test]
+    fn values_into_overwrites_and_reuses_scratch() {
+        let mut scratch = super::super::FamilyScratch::default();
+        let mut out = vec![99.0; NAMES.len()];
+        values_into(&ev(vec![], vec![], vec![]), &mut scratch, &mut out);
+        assert!(out.iter().all(|&x| x.to_bits() == 0.0_f64.to_bits()));
+        let e = ev(
+            vec![9.0, 5.0, 3.0, 1.0],
+            vec![8.0, 4.0, 0.0, 2.0],
+            vec![1.0, -3.0, 50.0, 2.0],
+        );
+        out.fill(-7.0);
+        values_into(&e, &mut scratch, &mut out);
+        assert_eq!(
+            out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            values(&e).iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
     }
 }

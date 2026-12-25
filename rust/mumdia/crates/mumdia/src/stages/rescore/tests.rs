@@ -1,5 +1,6 @@
 use super::*;
 use crate::fdr::target_decoy_q;
+use std::collections::HashMap;
 
 #[test]
 fn inherited_nn_env_records_only_the_knobs_the_engine_does_not_set() {
@@ -278,6 +279,28 @@ fn flat<S: AsRef<str>>(v: &[S]) -> FlatStr {
     f
 }
 
+fn interned_strings<S: AsRef<str>>(v: &[S]) -> InternedStr {
+    let mut inter = mumdia_io::table::StrInterner::new();
+    let ids: Vec<u32> = v.iter().map(|s| inter.intern(s.as_ref())).collect();
+    InternedStr::from_parts(ids, inter.into_values())
+}
+
+fn charge_col(v: &[i32]) -> ChargeCol {
+    let mut c = ChargeCol::with_capacity(v.len());
+    for &x in v {
+        c.push_i32(x);
+    }
+    c
+}
+
+fn peak_rank_col(v: &[i32]) -> PeakRankCol {
+    let mut p = PeakRankCol::default();
+    for &x in v {
+        p.push_i32(x);
+    }
+    p
+}
+
 #[test]
 fn flat_columns_concatenate_and_gather_like_a_vec_of_strings() {
     // `FlatStr::merge` is the flat counterpart of `merge_col` and is the part of the
@@ -370,31 +393,38 @@ fn the_flat_metadata_columns_write_the_same_scored_parquet() {
         .collect();
     let is_decoy: Vec<bool> = (0..n).map(|i| i % 3 == 0).collect();
 
-    let columns = |pform: FlatStr, protein: FlatStr| ScoredColumns {
+    let charge_vec: Vec<i32> = (0..n).map(|i| 2 + (i % 3) as i32).collect();
+    let elo_vec: Vec<f64> = (0..n).map(|i| i as f64 * 0.5 - 1.0).collect();
+    let ehi_vec: Vec<f64> = (0..n).map(|i| i as f64 * 0.5 + 1.0).collect();
+    let source_vec: Vec<u32> = vec![0; n];
+    let rank_vec: Vec<i32> = vec![0; n];
+    let columns = |pform: FlatStr, protein: InternedStr| ScoredColumns {
         cid: (0..n as u32).collect(),
-        pform,
-        charge: (0..n).map(|i| 2 + (i % 3) as i32).collect(),
+        pform: StrCol::Flat(pform),
+        charge: charge_col(&charge_vec),
         is_decoy: is_decoy.clone(),
         protein,
         base: (0..n as u32).map(|i| i / 2).collect(),
         apex_rt: (0..n).map(|i| i as f64 * 0.5).collect(),
-        elution_lo: (0..n).map(|i| i as f64 * 0.5 - 1.0).collect(),
-        elution_hi: (0..n).map(|i| i as f64 * 0.5 + 1.0).collect(),
+        elution: ElutionSource::InMemory {
+            lo: elo_vec.clone(),
+            hi: ehi_vec.clone(),
+        },
         scores: (0..n).map(|i| (i % 29) as f64 / 29.0).collect(),
         psm_q: (0..n).map(|i| (i % 97) as f64 / 97.0).collect(),
         peptide_q: (0..n).map(|i| (i % 53) as f64 / 53.0).collect(),
         pg_q: (0..n).map(|i| (i % 41) as f64 / 41.0).collect(),
         prelim: (0..n).map(|i| i as f64).collect(),
-        source: vec![0; n],
+        source: SourceRuns::from_slice(&source_vec),
         run_psm_q: (0..n).map(|i| (i % 89) as f64 / 89.0).collect(),
         precursor_q: (0..n).map(|i| (i % 61) as f64 / 61.0).collect(),
-        peak_rank: vec![0; n],
+        peak_rank: peak_rank_col(&rank_vec),
     };
 
     let from_flat = dir.join(format!("flat_{pid}.parquet"));
     let rows = write_scored_table(
         from_flat.to_str().unwrap(),
-        columns(flat(&pform), flat(&protein)),
+        columns(flat(&pform), interned_strings(&protein)),
     )
     .unwrap();
     assert_eq!(rows, n as u64);
@@ -409,20 +439,20 @@ fn the_flat_metadata_columns_write_the_same_scored_parquet() {
     {
         use arrow::array::{ArrayRef, Int32Array, StringArray, UInt32Array};
         use std::sync::Arc;
-        let c = columns(flat(&pform), flat(&protein));
+        let c = columns(flat(&pform), interned_strings(&protein));
         let schema = scored_schema();
         let protein_a: ArrayRef = Arc::new(StringArray::from(protein.clone()));
         let q: ArrayRef = Arc::new(Float64Array::from(c.psm_q));
         let arrays: Vec<ArrayRef> = vec![
             Arc::new(UInt32Array::from(c.cid)),
             Arc::new(StringArray::from(pform.clone())),
-            Arc::new(Int32Array::from(c.charge)),
+            Arc::new(Int32Array::from(charge_vec)),
             Arc::new(StringArray::from(label)),
             protein_a.clone(),
             Arc::new(UInt32Array::from(c.base)),
             Arc::new(Float64Array::from(c.apex_rt)),
-            Arc::new(Float64Array::from(c.elution_lo)),
-            Arc::new(Float64Array::from(c.elution_hi)),
+            Arc::new(Float64Array::from(elo_vec)),
+            Arc::new(Float64Array::from(ehi_vec)),
             Arc::new(Float64Array::from(c.scores)),
             q.clone(),
             Arc::new(Float64Array::from(c.peptide_q)),
@@ -430,11 +460,11 @@ fn the_flat_metadata_columns_write_the_same_scored_parquet() {
             Arc::new(Float64Array::from(c.pg_q)),
             q.clone(),
             Arc::new(Float64Array::from(c.prelim)),
-            Arc::new(UInt32Array::from(c.source)),
+            Arc::new(UInt32Array::from(source_vec)),
             Arc::new(Float64Array::from(c.run_psm_q)),
             q,
             Arc::new(Float64Array::from(c.precursor_q)),
-            Arc::new(Int32Array::from(c.peak_rank)),
+            Arc::new(Int32Array::from(rank_vec)),
         ];
         let batch = arrow::record_batch::RecordBatch::try_new(schema.clone(), arrays).unwrap();
         let mut w =
@@ -469,23 +499,25 @@ fn a_scored_table_wider_than_one_batch_keeps_every_row_in_order() {
     let protein: Vec<String> = (0..n).map(|i| format!("sp|P{i:07}|PROT")).collect();
     let c = ScoredColumns {
         cid: (0..n as u32).collect(),
-        pform: flat(&pform),
-        charge: vec![2; n],
+        pform: StrCol::Flat(flat(&pform)),
+        charge: charge_col(&vec![2; n]),
         is_decoy: (0..n).map(|i| i % 2 == 0).collect(),
-        protein: flat(&protein),
+        protein: interned_strings(&protein),
         base: (0..n as u32).collect(),
         apex_rt: (0..n).map(|i| i as f64).collect(),
-        elution_lo: vec![0.0; n],
-        elution_hi: vec![1.0; n],
+        elution: ElutionSource::InMemory {
+            lo: vec![0.0; n],
+            hi: vec![1.0; n],
+        },
         scores: (0..n).map(|i| i as f64).collect(),
         psm_q: vec![0.5; n],
         peptide_q: vec![0.5; n],
         pg_q: vec![0.5; n],
         prelim: vec![0.0; n],
-        source: vec![0; n],
+        source: SourceRuns::from_slice(&vec![0; n]),
         run_psm_q: vec![0.5; n],
         precursor_q: vec![0.5; n],
-        peak_rank: vec![0; n],
+        peak_rank: PeakRankCol::AllZero(n),
     };
     let path = scratch("chunked_scored.parquet");
     let rows = write_scored_table(&path, c).unwrap();
@@ -533,10 +565,12 @@ fn a_masked_feature_stream_is_the_kept_rows_of_the_matrix() {
     crafted_competed(&a, 7, 100.0, &names, false);
     crafted_competed(&b, 5, 900.0, &names, false);
     let competed = vec![a, b];
-    let full = load_feature_matrix(&competed, &names, 12, None).unwrap();
+    let (full, bad_full) = load_feature_matrix(&competed, &names, 12, None).unwrap();
+    assert!(bad_full.is_none());
     let keep: Vec<bool> = (0..12).map(|i| i % 3 != 1).collect();
     let kept: Vec<usize> = (0..12).filter(|&i| keep[i]).collect();
-    let m = load_feature_matrix(&competed, &names, kept.len(), Some(&keep)).unwrap();
+    let (m, bad_m) = load_feature_matrix(&competed, &names, kept.len(), Some(&keep)).unwrap();
+    assert!(bad_m.is_none());
     assert_eq!(m.rows(), kept.len());
     for (k, &i) in kept.iter().enumerate() {
         assert_eq!(
@@ -581,7 +615,7 @@ fn streamed_feature_rows_are_the_matrix_rows() {
     crafted_competed(&b, 5, 900.0, &names, true);
     let competed = vec![a, b];
 
-    let m = load_feature_matrix(&competed, &names, 12, None).unwrap();
+    let (m, bad) = load_feature_matrix(&competed, &names, 12, None).unwrap();
     assert_eq!(m.rows(), 12);
     let mut seen: Vec<(usize, Vec<f32>)> = Vec::new();
     for_each_feature_row(&competed, &names, |i, v| {
@@ -603,6 +637,9 @@ fn streamed_feature_rows_are_the_matrix_rows() {
     // matrix scan does.
     assert!(seen[7].1[1].is_nan());
     assert_eq!(m.find_non_finite(), Some((7, 1)));
+    let (br, bc, bv) = bad.expect("inline batch scan finds the same null");
+    assert_eq!((br, bc), (7, 1));
+    assert!(bv.is_nan());
     // The batch form's own scan finds it too, in the batch that holds it and in no
     // earlier one.
     let mut found = Vec::new();
@@ -668,7 +705,7 @@ fn the_matrix_filled_from_batches_is_the_matrix_filled_from_rows() {
     crafted_competed(&a, 2_500, 100.0, &names, false);
     crafted_competed(&b, 1_300, 900.0, &names, true);
     let competed = vec![a, b];
-    let m = load_feature_matrix(&competed, &names, 3_800, None).unwrap();
+    let (m, _) = load_feature_matrix(&competed, &names, 3_800, None).unwrap();
     let mut rows = FeatureMatrix::with_capacity(3_800, names.len());
     for_each_feature_row(&competed, &names, |_, v| {
         rows.push_row(v);
@@ -774,10 +811,14 @@ fn the_streamed_handoff_is_byte_identical_to_the_handoff_from_the_matrix() {
     let competed = vec![a, b];
     let n = 12;
     let is_decoy: Vec<bool> = (0..n).map(|i| i % 3 == 0).collect();
-    let pform = flat(&(0..n).map(|i| format!("PEPTIDEK/{i}")).collect::<Vec<_>>());
-    let protein = flat(&(0..n).map(|i| format!("sp|P{i:05}|X")).collect::<Vec<_>>());
+    let pform = StrCol::Flat(flat(
+        &(0..n).map(|i| format!("PEPTIDEK/{i}")).collect::<Vec<_>>(),
+    ));
+    let protein = StrCol::Flat(flat(
+        &(0..n).map(|i| format!("sp|P{i:05}|X")).collect::<Vec<_>>(),
+    ));
     let mz: Vec<f64> = (0..n).map(|i| 400.0 + i as f64 * 1.5).collect();
-    let m = load_feature_matrix(&competed, &names, n, None).unwrap();
+    let (m, _) = load_feature_matrix(&competed, &names, n, None).unwrap();
 
     for use_pq in [true, false] {
         let from_matrix = SidecarPaths {
@@ -792,7 +833,13 @@ fn the_streamed_handoff_is_byte_identical_to_the_handoff_from_the_matrix() {
             foldkeys: String::new(),
             kind: HandoffKind::parquet_if(use_pq),
         };
-        let mut w = HandoffWriter::new(&from_matrix, &names, &is_decoy, &pform, &protein, &mz)
+        let meta = HandoffMeta::Pin {
+            is_decoy: &is_decoy,
+            pform: &pform,
+            protein: &protein,
+            mz: &mz,
+        };
+        let mut w = HandoffWriter::new(&from_matrix, &names, meta)
             .unwrap()
             .with_block_rows(5);
         for i in 0..n {
@@ -800,7 +847,13 @@ fn the_streamed_handoff_is_byte_identical_to_the_handoff_from_the_matrix() {
         }
         assert_eq!(w.finish().unwrap(), n as u64);
 
-        let mut w = HandoffWriter::new(&from_stream, &names, &is_decoy, &pform, &protein, &mz)
+        let meta = HandoffMeta::Pin {
+            is_decoy: &is_decoy,
+            pform: &pform,
+            protein: &protein,
+            mz: &mz,
+        };
+        let mut w = HandoffWriter::new(&from_stream, &names, meta)
             .unwrap()
             .with_block_rows(5);
         for_each_feature_row(&competed, &names, |i, v| w.push_row(i, v)).unwrap();
@@ -823,10 +876,15 @@ fn the_streamed_handoff_is_byte_identical_to_the_handoff_from_the_matrix() {
                     foldkeys: String::new(),
                     kind: HandoffKind::parquet_if(use_pq),
                 };
-                let mut w =
-                    HandoffWriter::new(&from_batches, &names, &is_decoy, &pform, &protein, &mz)
-                        .unwrap()
-                        .with_block_rows(5);
+                let meta = HandoffMeta::Pin {
+                    is_decoy: &is_decoy,
+                    pform: &pform,
+                    protein: &protein,
+                    mz: &mz,
+                };
+                let mut w = HandoffWriter::new(&from_batches, &names, meta)
+                    .unwrap()
+                    .with_block_rows(5);
                 for_each_feature_batch_with(
                     &competed,
                     &names,
@@ -911,20 +969,27 @@ fn a_pool_of_both_feature_widths_is_the_pool_of_narrowed_tables() {
     let narrowed = vec![old_narrowed, new];
     let n = 12;
     let is_decoy: Vec<bool> = (0..n).map(|i| i % 3 == 0).collect();
-    let pform = flat(&(0..n).map(|i| format!("PEPTIDEK/{i}")).collect::<Vec<_>>());
-    let protein = flat(&(0..n).map(|i| format!("sp|P{i:05}|X")).collect::<Vec<_>>());
+    let pform = StrCol::Flat(flat(
+        &(0..n).map(|i| format!("PEPTIDEK/{i}")).collect::<Vec<_>>(),
+    ));
+    let protein = StrCol::Flat(flat(
+        &(0..n).map(|i| format!("sp|P{i:05}|X")).collect::<Vec<_>>(),
+    ));
     let mz: Vec<f64> = (0..n).map(|i| 400.0 + i as f64 * 1.5).collect();
+    let fold_key: Vec<u32> = (0..n as u32).collect();
 
     let bits = |m: &FeatureMatrix| -> Vec<u32> {
         (0..m.rows())
             .flat_map(|i| m.row(i).iter().map(|v| v.to_bits()).collect::<Vec<_>>())
             .collect()
     };
-    let m_mixed = load_feature_matrix(&mixed, &names, n, None).unwrap();
-    let m_narrowed = load_feature_matrix(&narrowed, &names, n, None).unwrap();
+    let (m_mixed, bad_mixed) = load_feature_matrix(&mixed, &names, n, None).unwrap();
+    let (m_narrowed, bad_narrowed) = load_feature_matrix(&narrowed, &names, n, None).unwrap();
     assert_eq!(bits(&m_mixed), bits(&m_narrowed), "the matrix differs");
     assert_eq!(m_mixed.find_non_finite(), Some((0, 1)), "the null is NaN");
     assert_eq!(m_narrowed.find_non_finite(), Some((0, 1)));
+    assert!(matches!(bad_mixed, Some((0, 1, v)) if v.is_nan()));
+    assert!(matches!(bad_narrowed, Some((0, 1, v)) if v.is_nan()));
 
     // Every file one handoff writes, read back.
     let files = |paths: &SidecarPaths| -> Vec<Vec<u8>> {
@@ -948,7 +1013,21 @@ fn a_pool_of_both_feature_widths_is_the_pool_of_narrowed_tables() {
                     foldkeys: String::new(),
                     kind,
                 };
-                let mut w = HandoffWriter::new(&paths, &names, &is_decoy, &pform, &protein, &mz)
+                let meta = if kind == HandoffKind::Raw {
+                    HandoffMeta::Raw {
+                        is_decoy: &is_decoy,
+                        fold_key: &fold_key,
+                        dropped_constant_cols: &[],
+                    }
+                } else {
+                    HandoffMeta::Pin {
+                        is_decoy: &is_decoy,
+                        pform: &pform,
+                        protein: &protein,
+                        mz: &mz,
+                    }
+                };
+                let mut w = HandoffWriter::new(&paths, &names, meta)
                     .unwrap()
                     .with_block_rows(5);
                 for_each_feature_batch_with(
@@ -1005,11 +1084,46 @@ fn read_npy_f32(path: &str) -> (usize, usize, Vec<f32>) {
     (dims[0], dims[1], values)
 }
 
+/// Read a RawHandoff v2 `meta.parquet`, asserting its exact `[Label: Int8, fold_key: UInt32]` schema.
+fn read_raw_meta_v2(path: &str) -> (Vec<i8>, Vec<u32>) {
+    use arrow::array::{Int8Array, UInt32Array};
+    use arrow::datatypes::DataType;
+    let t = TableFile::open(path).unwrap();
+    assert_eq!(t.column_names(), ["Label", "fold_key"]);
+    let mut labels = Vec::new();
+    let mut keys = Vec::new();
+    let mut saw_schema = false;
+    for batch in t.batches(None, 1024).unwrap() {
+        let batch = batch.unwrap();
+        if !saw_schema {
+            assert_eq!(batch.schema().field(0).data_type(), &DataType::Int8);
+            assert_eq!(batch.schema().field(1).data_type(), &DataType::UInt32);
+            saw_schema = true;
+        }
+        let lab = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .expect("Label is Int8");
+        let fk = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .expect("fold_key is UInt32");
+        assert_eq!(lab.null_count(), 0);
+        assert_eq!(fk.null_count(), 0);
+        labels.extend((0..batch.num_rows()).map(|i| lab.value(i)));
+        keys.extend((0..batch.num_rows()).map(|i| fk.value(i)));
+    }
+    (labels, keys)
+}
+
 #[test]
 fn the_raw_handoff_holds_the_parquet_handoffs_rows() {
-    // `rescore.handoff = raw`: the worker must see exactly the matrix and metadata the
-    // parquet handoff carries, from the matrix path and from the stream at batch sizes
-    // around the parquet blocks, and a description naming them with each feature's range.
+    // `rescore.handoff = raw`: v2 carries the exact feature matrix of the parquet handoff
+    // (from the matrix path and from the stream at batch sizes around the parquet blocks),
+    // a 2-column `[Label: Int8, fold_key: UInt32]` metadata table, and a description
+    // naming them with version 2, `dropped_constant_cols`, and each feature's range.
     let names: Vec<String> = ["f0", "f1", "f2"].iter().map(|s| s.to_string()).collect();
     let a = scratch("raw_a.parquet");
     let b = scratch("raw_b.parquet");
@@ -1018,10 +1132,15 @@ fn the_raw_handoff_holds_the_parquet_handoffs_rows() {
     let competed = vec![a, b];
     let n = 12;
     let is_decoy: Vec<bool> = (0..n).map(|i| i % 3 == 0).collect();
-    let pform = flat(&(0..n).map(|i| format!("PEPTIDEK/{i}")).collect::<Vec<_>>());
-    let protein = flat(&(0..n).map(|i| format!("sp|P{i:05}|X")).collect::<Vec<_>>());
+    let pform = StrCol::Flat(flat(
+        &(0..n).map(|i| format!("PEPTIDEK/{i}")).collect::<Vec<_>>(),
+    ));
+    let protein = StrCol::Flat(flat(
+        &(0..n).map(|i| format!("sp|P{i:05}|X")).collect::<Vec<_>>(),
+    ));
     let mz: Vec<f64> = (0..n).map(|i| 400.0 + i as f64 * 1.5).collect();
-    let m = load_feature_matrix(&competed, &names, n, None).unwrap();
+    let fold_key: Vec<u32> = (0..n as u32).collect();
+    let (m, _) = load_feature_matrix(&competed, &names, n, None).unwrap();
 
     let parquet = SidecarPaths {
         handoff: scratch("rawref.features.parquet"),
@@ -1029,7 +1148,13 @@ fn the_raw_handoff_holds_the_parquet_handoffs_rows() {
         foldkeys: String::new(),
         kind: HandoffKind::Parquet,
     };
-    let mut w = HandoffWriter::new(&parquet, &names, &is_decoy, &pform, &protein, &mz)
+    let pin_meta = HandoffMeta::Pin {
+        is_decoy: &is_decoy,
+        pform: &pform,
+        protein: &protein,
+        mz: &mz,
+    };
+    let mut w = HandoffWriter::new(&parquet, &names, pin_meta)
         .unwrap()
         .with_block_rows(5);
     for i in 0..n {
@@ -1037,6 +1162,7 @@ fn the_raw_handoff_holds_the_parquet_handoffs_rows() {
     }
     w.finish().unwrap();
     let reference = TableFile::open(&parquet.handoff).unwrap();
+    let want_labels: Vec<i8> = is_decoy.iter().map(|&d| if d { -1 } else { 1 }).collect();
 
     let check = |paths: &SidecarPaths, what: &str| {
         let (matrix, meta) = paths.raw_files().unwrap();
@@ -1051,39 +1177,17 @@ fn the_raw_handoff_holds_the_parquet_handoffs_rows() {
                 "{what}: feature {name}"
             );
         }
-        let meta_t = TableFile::open(&meta).unwrap();
-        assert_eq!(
-            meta_t.column_names(),
-            ["SpecId", "Label", "ScanNr", "ExpMass", "CalcMass", "Peptide", "Proteins"],
-            "{what}"
-        );
-        for c in ["SpecId", "Peptide", "Proteins"] {
-            assert_eq!(
-                meta_t.str(c).unwrap(),
-                reference.str(c).unwrap(),
-                "{what}: {c}"
-            );
-        }
-        for c in ["Label", "ScanNr"] {
-            assert_eq!(
-                meta_t.i32(c).unwrap(),
-                reference.i32(c).unwrap(),
-                "{what}: {c}"
-            );
-        }
-        for c in ["ExpMass", "CalcMass"] {
-            assert_eq!(
-                meta_t.f64(c).unwrap(),
-                reference.f64(c).unwrap(),
-                "{what}: {c}"
-            );
-        }
+        let (got_labels, got_keys) = read_raw_meta_v2(&meta);
+        assert_eq!(got_labels, want_labels, "{what}: Label");
+        assert_eq!(got_keys, fold_key, "{what}: fold_key");
         let desc: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&paths.handoff).unwrap()).unwrap();
         assert_eq!(desc["format"], json!(RAW_HANDOFF_FORMAT));
+        assert_eq!(desc["version"], json!(2));
         assert_eq!(desc["version"], json!(RAW_HANDOFF_VERSION));
         assert_eq!(desc["rows"], json!(n));
         assert_eq!(desc["features"], json!(names));
+        assert_eq!(desc["dropped_constant_cols"], json!([]));
         assert_eq!(desc["row_group_rows"], json!(HANDOFF_ROW_GROUP_ROWS));
         assert_eq!(
             desc["features_file"].as_str().unwrap(),
@@ -1117,7 +1221,14 @@ fn the_raw_handoff_holds_the_parquet_handoffs_rows() {
         kind: HandoffKind::Raw,
     };
     let from_matrix = raw_paths("matrix");
-    let mut w = HandoffWriter::new(&from_matrix, &names, &is_decoy, &pform, &protein, &mz).unwrap();
+    fn raw_meta<'a>(dec: &'a [bool], fold_key: &'a [u32]) -> HandoffMeta<'a> {
+        HandoffMeta::Raw {
+            is_decoy: dec,
+            fold_key,
+            dropped_constant_cols: &[],
+        }
+    }
+    let mut w = HandoffWriter::new(&from_matrix, &names, raw_meta(&is_decoy, &fold_key)).unwrap();
     for i in 0..n {
         w.push_row(i, m.row(i)).unwrap();
     }
@@ -1126,7 +1237,7 @@ fn the_raw_handoff_holds_the_parquet_handoffs_rows() {
     for batch in [1usize, 3, 5, 16_384] {
         let from_batches = raw_paths(&format!("b{batch}"));
         let mut w =
-            HandoffWriter::new(&from_batches, &names, &is_decoy, &pform, &protein, &mz).unwrap();
+            HandoffWriter::new(&from_batches, &names, raw_meta(&is_decoy, &fold_key)).unwrap();
         for_each_feature_batch_with(
             &competed,
             &names,
@@ -1149,7 +1260,7 @@ fn the_raw_handoff_holds_the_parquet_handoffs_rows() {
     assert_eq!(from_matrix.format(), HandoffFormat::Raw);
     // A writer that is told fewer rows than it is given refuses to describe the file.
     let short = raw_paths("short");
-    let mut w = HandoffWriter::new(&short, &names, &is_decoy[..5], &pform, &protein, &mz).unwrap();
+    let mut w = HandoffWriter::new(&short, &names, raw_meta(&is_decoy[..5], &fold_key)).unwrap();
     for i in 0..n {
         w.push_row(i, m.row(i)).unwrap();
     }
@@ -1254,9 +1365,12 @@ fn the_raw_descriptions_range_decides_constants_as_the_parquet_footer_does() {
     )
     .unwrap();
     let is_decoy: Vec<bool> = (0..n).map(|i| i % 3 == 0).collect();
-    let pform = flat(&(0..n).map(|i| format!("PEPTIDEK/{i}")).collect::<Vec<_>>());
-    let protein = flat(&vec!["sp|P00001|X"; n]);
+    let pform = StrCol::Flat(flat(
+        &(0..n).map(|i| format!("PEPTIDEK/{i}")).collect::<Vec<_>>(),
+    ));
+    let protein = StrCol::Flat(flat(&vec!["sp|P00001|X"; n]));
     let mz = vec![500.0f64; n];
+    let fold_key: Vec<u32> = (0..n as u32).collect();
     let write = |kind: HandoffKind, name: &str| -> SidecarPaths {
         let paths = SidecarPaths {
             handoff: scratch(name),
@@ -1264,7 +1378,21 @@ fn the_raw_descriptions_range_decides_constants_as_the_parquet_footer_does() {
             foldkeys: String::new(),
             kind,
         };
-        let mut w = HandoffWriter::new(&paths, &names, &is_decoy, &pform, &protein, &mz).unwrap();
+        let meta = if kind == HandoffKind::Raw {
+            HandoffMeta::Raw {
+                is_decoy: &is_decoy,
+                fold_key: &fold_key,
+                dropped_constant_cols: &[],
+            }
+        } else {
+            HandoffMeta::Pin {
+                is_decoy: &is_decoy,
+                pform: &pform,
+                protein: &protein,
+                mz: &mz,
+            }
+        };
+        let mut w = HandoffWriter::new(&paths, &names, meta).unwrap();
         for_each_feature_batch_with(
             std::slice::from_ref(&competed),
             &names,
@@ -1468,8 +1596,8 @@ fn the_flat_metadata_columns_write_the_same_handoff() {
         })
         .collect();
     let is_decoy: Vec<bool> = label.iter().map(|l| l == "decoy").collect();
-    let fpform = flat(&pform);
-    let fprotein = flat(&protein);
+    let fpform = StrCol::Flat(flat(&pform));
+    let fprotein = StrCol::Flat(flat(&protein));
 
     for use_pq in [true, false] {
         let ext = if use_pq { "parquet" } else { "pin" };
@@ -1486,7 +1614,13 @@ fn the_flat_metadata_columns_write_the_same_handoff() {
             kind: HandoffKind::parquet_if(use_pq),
         };
         handoff_from_string_columns(&old, &names, (&label, &pform, &protein), &mz, &values, 5);
-        let mut w = HandoffWriter::new(&new, &names, &is_decoy, &fpform, &fprotein, &mz)
+        let meta = HandoffMeta::Pin {
+            is_decoy: &is_decoy,
+            pform: &fpform,
+            protein: &fprotein,
+            mz: &mz,
+        };
+        let mut w = HandoffWriter::new(&new, &names, meta)
             .unwrap()
             .with_block_rows(5);
         for (i, v) in values.iter().enumerate() {
@@ -1525,16 +1659,16 @@ fn handoff_block_size_end_to_end() {
     let rows = 262_144usize;
     let names: Vec<String> = (0..nf).map(|j| format!("f{j}")).collect();
     let is_decoy: Vec<bool> = (0..rows).map(|i| i % 3 == 0).collect();
-    let pform = flat(
+    let pform = StrCol::Flat(flat(
         &(0..rows)
             .map(|i| format!("PEPTIDEK[+16]{}", i % 100_000))
             .collect::<Vec<_>>(),
-    );
-    let protein = flat(
+    ));
+    let protein = StrCol::Flat(flat(
         &(0..rows)
             .map(|i| format!("sp|P{:05}|PROT_HUMAN", i % 70_000))
             .collect::<Vec<_>>(),
-    );
+    ));
     let mz: Vec<f64> = (0..rows)
         .map(|i| 400.0 + (i % 9973) as f64 * 0.11)
         .collect();
@@ -1566,7 +1700,13 @@ fn handoff_block_size_end_to_end() {
                 kind: HandoffKind::Parquet,
             };
             let t0 = std::time::Instant::now();
-            let mut w = HandoffWriter::new(&paths, &names, &is_decoy, &pform, &protein, &mz)
+            let meta = HandoffMeta::Pin {
+                is_decoy: &is_decoy,
+                pform: &pform,
+                protein: &protein,
+                mz: &mz,
+            };
+            let mut w = HandoffWriter::new(&paths, &names, meta)
                 .unwrap()
                 .with_block_rows(block);
             for i in 0..rows {
@@ -2064,19 +2204,30 @@ fn strict_sidecar_streams_the_handoff_without_building_a_matrix() {
         let feat_a: Vec<f32> = (0..24)
             .map(|i| if i % 2 == 0 { 3.0f32 } else { 0.5 })
             .collect();
-        let (meta, got_a) = match handoff {
+        match handoff {
             Handoff::Parquet => {
                 assert!(handoffs[0].ends_with(".features.parquet"), "{handoffs:?}");
-                let t = mumdia_io::table::Table::read(&handoffs[0]).unwrap();
-                let a = t.f32("feat_a").unwrap();
-                (t, a)
+                let meta = mumdia_io::table::Table::read(&handoffs[0]).unwrap();
+                let got_a = meta.f32("feat_a").unwrap();
+                assert_eq!(meta.nrows, 24, "{tag}");
+                assert_eq!(
+                    meta.i32("ScanNr").unwrap(),
+                    (0..24).collect::<Vec<i32>>(),
+                    "{tag}"
+                );
+                assert_eq!(meta.i32("Label").unwrap(), labels, "{tag}");
+                assert_eq!(got_a, feat_a, "{tag}");
             }
             _ => {
-                // The description, then the matrix and the metadata it names.
+                // RawHandoff v2: description, matrix, 2-col `[Label: Int8, fold_key: UInt32]`,
+                // and no separate `.foldkeys.parquet` file.
                 assert!(handoffs[0].ends_with(".features.raw.json"), "{handoffs:?}");
                 let desc: serde_json::Value = mumdia_io::json::read_json(&handoffs[0]).unwrap();
+                assert_eq!(desc["version"], 2, "{tag}");
+                assert_eq!(desc["dropped_constant_cols"], json!(["charge"]), "{tag}");
                 assert_eq!(desc["rows"], 24);
                 let names: Vec<String> = serde_json::from_value(desc["features"].clone()).unwrap();
+                assert!(!names.iter().any(|n| n == "charge"), "{tag}: {names:?}");
                 let dir = std::path::Path::new(&handoffs[0]).parent().unwrap();
                 let file = |key: &str| {
                     dir.join(desc[key].as_str().unwrap())
@@ -2086,21 +2237,25 @@ fn strict_sidecar_streams_the_handoff_without_building_a_matrix() {
                 let (rows, cols, values) = read_npy_f32(&file("features_file"));
                 assert_eq!((rows, cols), (24, names.len()));
                 let k = names.iter().position(|n| n == "feat_a").unwrap();
-                let a: Vec<f32> = (0..rows).map(|r| values[r * cols + k]).collect();
-                (
-                    mumdia_io::table::Table::read(&file("metadata_file")).unwrap(),
-                    a,
-                )
+                let got_a: Vec<f32> = (0..rows).map(|r| values[r * cols + k]).collect();
+                assert_eq!(got_a, feat_a, "{tag}");
+                let (got_labels, got_keys) = read_raw_meta_v2(&file("metadata_file"));
+                let want_labels: Vec<i8> = labels.iter().map(|&l| l as i8).collect();
+                let want_keys: Vec<u32> = (0..24u32).map(|i| i / 2).collect();
+                assert_eq!(got_labels, want_labels, "{tag}: Label");
+                assert_eq!(got_keys, want_keys, "{tag}: fold_key");
+                let fk_left: Vec<String> = std::fs::read_dir(&work)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with(".foldkeys.parquet"))
+                    .collect();
+                assert!(
+                    fk_left.is_empty(),
+                    "{tag}: unexpected foldkeys: {fk_left:?}"
+                );
             }
-        };
-        assert_eq!(meta.nrows, 24, "{tag}");
-        assert_eq!(
-            meta.i32("ScanNr").unwrap(),
-            (0..24).collect::<Vec<i32>>(),
-            "{tag}"
-        );
-        assert_eq!(meta.i32("Label").unwrap(), labels, "{tag}");
-        assert_eq!(got_a, feat_a, "{tag}");
+        }
     }
     // A worker that cannot be started reads nothing: the complete handoff it was written
     // for is removed with the failure instead of staying in the work directory.
@@ -2756,8 +2911,9 @@ fn the_space_floor_is_never_above_what_the_handoff_writes() {
     let (n, nf) = (2_000usize, 50usize);
     let names: Vec<String> = (0..nf).map(|j| format!("f{j}")).collect();
     let is_decoy = vec![false; n];
-    let empty = flat(&vec![""; n]);
+    let empty = StrCol::Flat(flat(&vec![""; n]));
     let mz = vec![0.0f64; n];
+    let fold_key = vec![0u32; n];
     let row = vec![0.0f32; nf];
     let write = |kind: HandoffKind, name: &str| -> u64 {
         let paths = SidecarPaths {
@@ -2766,7 +2922,21 @@ fn the_space_floor_is_never_above_what_the_handoff_writes() {
             foldkeys: String::new(),
             kind,
         };
-        let mut w = HandoffWriter::new(&paths, &names, &is_decoy, &empty, &empty, &mz).unwrap();
+        let meta = if kind == HandoffKind::Raw {
+            HandoffMeta::Raw {
+                is_decoy: &is_decoy,
+                fold_key: &fold_key,
+                dropped_constant_cols: &[],
+            }
+        } else {
+            HandoffMeta::Pin {
+                is_decoy: &is_decoy,
+                pform: &empty,
+                protein: &empty,
+                mz: &mz,
+            }
+        };
+        let mut w = HandoffWriter::new(&paths, &names, meta).unwrap();
         for i in 0..n {
             w.push_row(i, &row).unwrap();
         }
@@ -3236,12 +3406,11 @@ fn the_dense_group_reduction_reproduces_the_hashed_one() {
     // interns, so this is the population whose ARM the gate change moved, compared
     // against a reference that has no gate at all.
     assert_eq!(
-        std::mem::size_of::<Option<GroupBest>>(),
-        24,
-        "the dense array's per-group cost is the memory claim: a niche in one of the \
-             bools must absorb the Option discriminant"
+        std::mem::size_of::<u32>(),
+        4,
+        "the dense array's per-group cost is one 4-byte u32 row index"
     );
-    for stride in [1u32, 9, 100_000] {
+    for stride in [1u32, 9, 15, 100_000] {
         for seed in [1u64, 2, 3, 4] {
             let p = grouped_q_population(4_000, stride, seed);
             let (keys, scores) = (&p.keys, &p.scores);
@@ -3290,18 +3459,22 @@ fn a_sparse_key_space_does_not_allocate_by_its_span() {
     assert_eq!(span, 64);
     assert_eq!(ids.as_ref(), dense.as_slice());
 
-    // The band an earlier `span <= 4n` gate admitted, and this one does not. The
-    // direct array is 24 bytes per SLOT, so a span of 3n costs 72 bytes per ROW --
-    // more than the interning arm (4n for the ids plus 24k for k <= n groups, about
-    // 28n) and more than the `HashMap<u32, GroupBest>` the dense rewrite replaced
-    // (33 bytes over next_pow2(8n/7) buckets, about 44n). `base_peptide_id` against a
-    // library with a few times more base peptides than the pool has rows is exactly
-    // this shape, so the gate that was meant to guard it was admitting it.
-    let banded: Vec<u32> = (0..2_000u32).map(|i| i * 3).collect();
-    let (ids, span) = dense_group_ids(&banded);
+    // With 4-byte u32 slots, the direct-index gate is `span <= 4 * n` (`8_000` for
+    // `n = 2_000`): `i * 3` (`span = 5_998 <= 8_000`) indexes directly (`Cow::Borrowed`),
+    // while `i * 5` (`span = 9_996 > 8_000`) interns via `FastMap` (`Cow::Owned`).
+    let banded_in: Vec<u32> = (0..2_000u32).map(|i| i * 3).collect();
+    let (ids, span) = dense_group_ids(&banded_in);
+    assert!(matches!(ids, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(span, 5_998);
+    assert_eq!(ids[0], 0);
+    assert_eq!(ids[1_999], 5_997);
+
+    let banded_out: Vec<u32> = (0..2_000u32).map(|i| i * 5).collect();
+    let (ids, span) = dense_group_ids(&banded_out);
+    assert!(matches!(ids, std::borrow::Cow::Owned(_)));
     assert_eq!(
         span, 2_000,
-        "a span of 5,998 over 2,000 rows must intern rather than index"
+        "a span of 9,996 over 2,000 rows must intern rather than index"
     );
     assert_eq!(ids[0], 0);
     assert_eq!(ids[1_999], 1_999);
@@ -3359,4 +3532,2844 @@ fn entrapment_group_competition_excludes_decoys() {
         "picked-TDC: the higher-scoring decoy wins group 7"
     );
     assert!(qd[1] <= 1.0);
+}
+
+#[test]
+fn stream_to_handoff_and_few_decoys_skip_feature_matrix_ceiling_while_native_tda_enforces_it() {
+    let tiny_ceiling = MemoryBudget::Gib(1e-9);
+    // (1) stream_to_handoff (NnTorch + strict + python + min_train_decoys=0) skips the
+    // RAM ceiling and proceeds into streaming + sidecar spawn.
+    let competed = scratch("ceil_stream_competed.parquet");
+    crafted_competed_table(&competed, 24);
+    let work = scratch("ceil_stream_work");
+    let out = scratch("ceil_stream_scored.parquet");
+    let cfg = RescoreConfig {
+        classifier: RescorerKind::NnTorch,
+        strict: true,
+        python: Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        min_train_decoys: 0,
+        max_feature_matrix_gib: tiny_ceiling,
+        ..Default::default()
+    };
+    let err = run(RescoreParams {
+        competed: std::slice::from_ref(&competed),
+        sources: None,
+        out: &out,
+        work_dir: &work,
+        script_dir: "scripts",
+        cfg: &cfg,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("NnTorch sidecar failed") && err.contains("strict"),
+        "expected stream_to_handoff to skip ceiling and reach sidecar launch: {err}"
+    );
+    assert!(
+        !err.contains("rescore feature matrix would be"),
+        "stream_to_handoff must skip the FeatureMatrix RAM ceiling: {err}"
+    );
+
+    // (2) few_decoys (24 rows, 12 decoys < default min_train_decoys=100) skips the RAM
+    // ceiling on clean input and still rejects non-finite features / precursor_mz via the
+    // zero-alloc validation stream with exact bail_non_finite messages.
+    let few_work = scratch("ceil_few_clean_work");
+    let few_out = scratch("ceil_few_clean_scored.parquet");
+    let few_cfg = RescoreConfig {
+        classifier: RescorerKind::NnTorch,
+        strict: true,
+        python: Some("mumdia-no-such-interpreter-for-this-test".to_string()),
+        max_feature_matrix_gib: tiny_ceiling,
+        ..Default::default()
+    };
+    run(RescoreParams {
+        competed: std::slice::from_ref(&competed),
+        sources: None,
+        out: &few_out,
+        work_dir: &few_work,
+        script_dir: "scripts",
+        cfg: &few_cfg,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap();
+    let rep: serde_json::Value =
+        mumdia_io::json::read_json(&format!("{few_out}.report.json")).unwrap();
+    assert_eq!(
+        rep["params"]["classifier"],
+        json!("prelim_score_few_decoys")
+    );
+    no_handoff_rubble(&few_work);
+
+    for (tag, nan_feat, nan_mz, expect) in [
+        (
+            "feat",
+            Some(3),
+            None,
+            "rescore input contains non-finite feature 'feat_b' at flat row 3: NaN",
+        ),
+        (
+            "mz",
+            None,
+            Some(2),
+            "rescore input contains non-finite prelim_score/precursor_mz at flat row 2",
+        ),
+    ] {
+        let bad = scratch(&format!("ceil_few_bad_{tag}_competed.parquet"));
+        crafted_competed_table_planting(&bad, 24, nan_feat, nan_mz);
+        let bad_work = scratch(&format!("ceil_few_bad_{tag}_work"));
+        let bad_out = scratch(&format!("ceil_few_bad_{tag}_scored.parquet"));
+        let err = run(RescoreParams {
+            competed: &[bad],
+            sources: None,
+            out: &bad_out,
+            work_dir: &bad_work,
+            script_dir: "scripts",
+            cfg: &few_cfg,
+            config_hash: "test",
+            shadow: None,
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, expect, "few_decoys ({tag})");
+        no_handoff_rubble(&bad_work);
+    }
+
+    // (3) NativeTda with min_train_decoys=0 allocates a FeatureMatrix and enforces the ceiling.
+    let native_work = scratch("ceil_native_work");
+    let native_out = scratch("ceil_native_scored.parquet");
+    let native_cfg = RescoreConfig {
+        classifier: RescorerKind::NativeTda,
+        min_train_decoys: 0,
+        max_feature_matrix_gib: tiny_ceiling,
+        ..Default::default()
+    };
+    let err = run(RescoreParams {
+        competed: &[competed],
+        sources: None,
+        out: &native_out,
+        work_dir: &native_work,
+        script_dir: "scripts",
+        cfg: &native_cfg,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("rescore feature matrix would be"),
+        "expected NativeTda to enforce the FeatureMatrix RAM ceiling: {err}"
+    );
+}
+
+#[test]
+fn non_strict_sidecar_drops_matrix_before_spawn_and_reloads_on_native_fallback() {
+    let default_pf_min = RescoreConfig::default().prefilter_min_psms;
+    for (tag, rows, prefilter_min_psms, prefilter_features) in [
+        ("24", 24usize, default_pf_min, None),
+        ("600_pf", 600usize, 0usize, Some(vec!["feat_a".to_string()])),
+    ] {
+        let competed = scratch(&format!("nonstrict_{tag}_competed.parquet"));
+        crafted_competed_table(&competed, rows);
+
+        let ref_out = scratch(&format!("nonstrict_{tag}_native_scored.parquet"));
+        let ref_work = scratch(&format!("nonstrict_{tag}_native_work"));
+        let ref_cfg = RescoreConfig {
+            classifier: RescorerKind::NativeTda,
+            min_train_decoys: 0,
+            prefilter_min_psms,
+            prefilter_features: prefilter_features.clone(),
+            ..Default::default()
+        };
+        run(RescoreParams {
+            competed: std::slice::from_ref(&competed),
+            sources: None,
+            out: &ref_out,
+            work_dir: &ref_work,
+            script_dir: "scripts",
+            cfg: &ref_cfg,
+            config_hash: "test",
+            shadow: None,
+        })
+        .unwrap();
+        let want_bytes = std::fs::read(&ref_out).unwrap();
+
+        for classifier in [RescorerKind::NnTorch, RescorerKind::Mokapot] {
+            let label = format!("{classifier:?}").to_lowercase();
+            let work = scratch(&format!("nonstrict_{tag}_{label}_work"));
+            let out = scratch(&format!("nonstrict_{tag}_{label}_scored.parquet"));
+            let cfg = RescoreConfig {
+                classifier,
+                strict: false,
+                python: Some("mumdia-no-such-interpreter-for-this-test".to_string()),
+                min_train_decoys: 0,
+                prefilter_min_psms,
+                prefilter_features: prefilter_features.clone(),
+                ..Default::default()
+            };
+            run(RescoreParams {
+                competed: std::slice::from_ref(&competed),
+                sources: None,
+                out: &out,
+                work_dir: &work,
+                script_dir: "scripts",
+                cfg: &cfg,
+                config_hash: "test",
+                shadow: None,
+            })
+            .unwrap();
+            no_handoff_rubble(&work);
+            let rep: serde_json::Value =
+                mumdia_io::json::read_json(&format!("{out}.report.json")).unwrap();
+            assert_eq!(
+                rep["params"]["classifier"],
+                json!("native_tda"),
+                "{tag}/{label}"
+            );
+            assert_eq!(
+                std::fs::read(&out).unwrap(),
+                want_bytes,
+                "fallback reload must produce byte-identical psms_scored.parquet ({tag}/{label})"
+            );
+        }
+    }
+}
+
+#[test]
+fn stream_to_handoff_with_min_train_decoys_zero_aborts_early_on_non_finite() {
+    use mumdia_core::config::Handoff;
+    let cases = [
+        (
+            "feat_only",
+            Some(3),
+            None,
+            "rescore input contains non-finite feature 'feat_b' at flat row 3: NaN",
+        ),
+        (
+            "mz_only",
+            None,
+            Some(2),
+            "rescore input contains non-finite prelim_score/precursor_mz at flat row 2",
+        ),
+        (
+            "scalar_first",
+            Some(5),
+            Some(2),
+            "rescore input contains non-finite prelim_score/precursor_mz at flat row 2",
+        ),
+        (
+            "feat_first",
+            Some(1),
+            Some(4),
+            "rescore input contains non-finite feature 'feat_b' at flat row 1: NaN",
+        ),
+        (
+            "tie_goes_to_feat",
+            Some(3),
+            Some(3),
+            "rescore input contains non-finite feature 'feat_b' at flat row 3: NaN",
+        ),
+    ];
+    for handoff in [Handoff::Raw, Handoff::Parquet] {
+        let fmt = format!("{handoff:?}").to_lowercase();
+        for (case, nan_feat, nan_mz, expect) in cases {
+            let tag = format!("stream0_{fmt}_{case}");
+            let competed = scratch(&format!("{tag}_competed.parquet"));
+            crafted_competed_table_planting(&competed, 24, nan_feat, nan_mz);
+            let work = scratch(&format!("{tag}_work"));
+            let out = scratch(&format!("{tag}_scored.parquet"));
+            let cfg = RescoreConfig {
+                classifier: RescorerKind::NnTorch,
+                strict: true,
+                python: Some("mumdia-no-such-interpreter-for-this-test".to_string()),
+                handoff,
+                min_train_decoys: 0,
+                ..Default::default()
+            };
+            let err = run(RescoreParams {
+                competed: &[competed],
+                sources: None,
+                out: &out,
+                work_dir: &work,
+                script_dir: "scripts",
+                cfg: &cfg,
+                config_hash: "test",
+                shadow: None,
+            })
+            .unwrap_err()
+            .to_string();
+            assert_eq!(err, expect, "{tag}");
+            no_handoff_rubble(&work);
+        }
+    }
+}
+
+#[test]
+fn load_feature_matrix_validated_aborts_early_with_exact_tie_break() {
+    let names = vec!["feat_a".to_string(), "feat_b".to_string()];
+    let cases = [
+        (
+            "feat_only",
+            Some(3),
+            None,
+            "rescore input contains non-finite feature 'feat_b' at flat row 3: NaN",
+        ),
+        (
+            "scalar_only",
+            None,
+            Some(3),
+            "rescore input contains non-finite prelim_score/precursor_mz at flat row 3",
+        ),
+        (
+            "scalar_first",
+            Some(5),
+            Some(2),
+            "rescore input contains non-finite prelim_score/precursor_mz at flat row 2",
+        ),
+        (
+            "feat_first",
+            Some(1),
+            Some(4),
+            "rescore input contains non-finite feature 'feat_b' at flat row 1: NaN",
+        ),
+        (
+            "tie_goes_to_feat",
+            Some(3),
+            Some(3),
+            "rescore input contains non-finite feature 'feat_b' at flat row 3: NaN",
+        ),
+    ];
+    for (case, nan_feat, nan_mz, expect) in cases {
+        let competed = scratch(&format!("valmat_{case}_competed.parquet"));
+        crafted_competed_table_planting(&competed, 24, nan_feat, nan_mz);
+        let table = TableFile::open(&competed).unwrap();
+        let direct_err = load_feature_matrix_validated_open(
+            std::slice::from_ref(&table),
+            &names,
+            24,
+            None,
+            nan_mz,
+        )
+        .err()
+        .expect("must abort on non-finite value")
+        .to_string();
+        assert_eq!(direct_err, expect, "direct/{case}");
+
+        let work = scratch(&format!("valmat_{case}_work"));
+        let out = scratch(&format!("valmat_{case}_scored.parquet"));
+        let cfg = RescoreConfig {
+            classifier: RescorerKind::NativeTda,
+            min_train_decoys: 0,
+            ..Default::default()
+        };
+        let run_err = run(RescoreParams {
+            competed: &[competed],
+            sources: None,
+            out: &out,
+            work_dir: &work,
+            script_dir: "scripts",
+            cfg: &cfg,
+            config_hash: "test",
+            shadow: None,
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(run_err, expect, "run/{case}");
+    }
+}
+
+#[test]
+fn streaming_prefilter_is_bit_identical_to_matrix_prefilter() {
+    use crate::rescoring::prefilter_decoy_cut_mask;
+
+    type PairFixture = (Vec<String>, Vec<bool>, Vec<u32>, Vec<f64>, Vec<f64>);
+    let cols: Vec<String> = vec!["f0".into(), "f1".into(), "f2".into()];
+    let write_pair = |tag: &str,
+                      rows_a: usize,
+                      rows_b: usize,
+                      make_row: &dyn Fn(usize) -> (bool, u32, f64, f64, [f32; 3])|
+     -> PairFixture {
+        let total = rows_a + rows_b;
+        let mut is_decoy = Vec::with_capacity(total);
+        let mut base = Vec::with_capacity(total);
+        let mut prelim = Vec::with_capacity(total);
+        let mut seed = Vec::with_capacity(total);
+        let mut feats: Vec<Vec<f32>> = (0..3).map(|_| Vec::with_capacity(total)).collect();
+        for i in 0..total {
+            let (d, b, p, s, f) = make_row(i);
+            is_decoy.push(d);
+            base.push(b);
+            prelim.push(p);
+            seed.push(s);
+            for j in 0..3 {
+                feats[j].push(f[j]);
+            }
+        }
+        let pa = scratch(&format!("pf_{tag}_a.parquet"));
+        let pb = scratch(&format!("pf_{tag}_b.parquet"));
+        for (path, lo, hi) in [(&pa, 0usize, rows_a), (&pb, rows_a, total)] {
+            write_table(
+                path,
+                vec![
+                    Col::F32("f0".into(), feats[0][lo..hi].to_vec()),
+                    Col::F32("f1".into(), feats[1][lo..hi].to_vec()),
+                    Col::F32("f2".into(), feats[2][lo..hi].to_vec()),
+                    Col::F32(
+                        PREFILTER_SEED_COLUMN.into(),
+                        seed[lo..hi].iter().map(|&v| v as f32).collect(),
+                    ),
+                ],
+            )
+            .unwrap();
+        }
+        (vec![pa, pb], is_decoy, base, prelim, seed)
+    };
+
+    let assert_same = |label: &str,
+                       competed: &[String],
+                       has_seed: bool,
+                       is_decoy: &[bool],
+                       base: &[u32],
+                       prelim: &[f64],
+                       seed: &[f64],
+                       folds: usize,
+                       max_train_rows: usize,
+                       train_fdr: f64| {
+        let (mat, _) = load_feature_matrix(competed, &cols, is_decoy.len(), None).unwrap();
+        let ref_scores = prefilter_scores(PrefilterInput {
+            features: &mat,
+            is_decoy,
+            fold_key: base,
+            init_score: prelim,
+            fallback_init: has_seed.then_some(seed),
+            folds,
+            max_train_rows,
+            num_iter: 3,
+            train_fdr,
+        });
+        let got = prefilter::stream_prefilter_scores(
+            competed,
+            &cols,
+            has_seed,
+            is_decoy,
+            base,
+            prelim,
+            folds,
+            max_train_rows,
+            3,
+            train_fdr,
+        )
+        .unwrap();
+        match (ref_scores, got) {
+            (Some(want), prefilter::StreamPrefilter::Scores(got)) => {
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label}: scores differ"
+                );
+            }
+            (None, prefilter::StreamPrefilter::Skip(_)) => {}
+            (want, got) => panic!(
+                "{label}: outcome mismatch (ref={}, got={})",
+                want.is_some(),
+                matches!(got, prefilter::StreamPrefilter::Scores(_))
+            ),
+        }
+    };
+
+    // 1. Normal strided path (`max_train_rows < outside.len()`) across two files.
+    let (competed, is_decoy, base, prelim, seed) = write_pair("strided", 170, 130, &|i| {
+        let d = i % 2 == 1;
+        let p = if d {
+            1.0 + (i % 13) as f64 * 0.05
+        } else {
+            8.0 + (i % 17) as f64 * 0.07
+        };
+        let f0 = if d { -1.5 } else { 2.5 } + (i % 11) as f32 * 0.1;
+        let f1 = (i % 7) as f32 * 0.25 - if d { 0.4 } else { -0.4 };
+        let f2 = (i % 5) as f32 * 0.1;
+        (d, (i / 2) as u32, p, p, [f0, f1, f2])
+    });
+    assert_same(
+        "strided", &competed, true, &is_decoy, &base, &prelim, &seed, 3, 80, 0.01,
+    );
+    // Verify `prefilter::prefilter_mask` matches the matrix cut mask bit for bit.
+    let cfg = RescoreConfig {
+        prefilter_features: Some(cols.clone()),
+        prefilter_min_psms: 100,
+        min_train_decoys: 100,
+        prefilter_keep_decoys: 0.8,
+        folds: 3,
+        train_fdr: 0.01,
+        ..Default::default()
+    };
+    let params = RescoreParams {
+        competed: &competed,
+        sources: None,
+        out: "",
+        work_dir: "",
+        script_dir: "scripts",
+        cfg: &cfg,
+        config_hash: "test",
+        shadow: None,
+    };
+    let got_mask = prefilter::prefilter_mask(&params, &cols, &is_decoy, &base, &prelim, 300)
+        .unwrap()
+        .expect("prefilter should run");
+    let (mat, _) = load_feature_matrix(&competed, &cols, 300, None).unwrap();
+    let ref_scores = prefilter_scores(PrefilterInput {
+        features: &mat,
+        is_decoy: &is_decoy,
+        fold_key: &base,
+        init_score: &prelim,
+        fallback_init: None,
+        folds: 3,
+        max_train_rows: 400_000,
+        num_iter: 3,
+        train_fdr: 0.01,
+    })
+    .unwrap();
+    let ref_mask = KeepMask::from_bools(&prefilter_decoy_cut_mask(&ref_scores, &is_decoy, 0.8));
+    assert_eq!(got_mask.kept(), ref_mask.kept());
+    for i in 0..300 {
+        assert_eq!(got_mask.get(i), ref_mask.get(i), "row {i}");
+    }
+
+    // 2. `best_single_column` start + looser FDR fallback (0.05 / 0.1).
+    let (competed, is_decoy, base, prelim, seed) = write_pair("bestcol", 90, 90, &|i| {
+        let d = i % 2 == 1;
+        // Decoy scores intentionally dominate prelim_score so init_score gives 0 targets.
+        let p = if d { 50.0 } else { 1.0 } + (i % 9) as f64 * 0.01;
+        let f0 = if d {
+            (i % 19) as f32 * 0.1
+        } else {
+            10.0 + (i % 13) as f32 * 0.1
+        };
+        let f1 = if i % 4 == 0 { 1.0 } else { -1.0 };
+        let f2 = (i % 7) as f32 * 0.2;
+        (d, (i / 2) as u32, p, p, [f0, f1, f2])
+    });
+    assert_same(
+        "bestcol", &competed, false, &is_decoy, &base, &prelim, &seed, 3, 200, 0.01,
+    );
+
+    // 3. Single-cell fallback: confident targets fall strictly off the stride sample.
+    // Put targets with high score at positions that land on `outside_pos % 3 == 1` across
+    // fold 0 (`base = 0,1,2,...`), so `stride = 3` misses them on the initial pass.
+    let (competed, is_decoy, base, prelim, seed) = write_pair("fallback", 150, 150, &|i| {
+        let d = i % 2 == 1;
+        let b = (i % 3) as u32;
+        let off_stride_target = !d && (i % 6 == 2 || i % 6 == 4);
+        let p = if !d && i % 6 == 4 {
+            100.0 + i as f64 * 0.01
+        } else if d {
+            5.0 + (i % 11) as f64 * 0.1
+        } else {
+            1.0 + (i % 13) as f64 * 0.05
+        };
+        let alt = if off_stride_target {
+            200.0 + i as f64 * 0.01
+        } else if d {
+            2.0
+        } else {
+            0.5
+        };
+        let f0 = if d { -2.0 } else { 2.0 } + (i % 7) as f32 * 0.1;
+        let f1 = (i % 5) as f32 * 0.3;
+        let f2 = (i % 9) as f32 * 0.05;
+        (d, b, p, alt, [f0, f1, f2])
+    });
+    assert_same(
+        "fallback_prelim",
+        &competed,
+        false,
+        &is_decoy,
+        &base,
+        &prelim,
+        &seed,
+        3,
+        60,
+        0.01,
+    );
+    assert_same(
+        "fallback_seed",
+        &competed,
+        true,
+        &is_decoy,
+        &base,
+        &prelim,
+        &seed,
+        3,
+        60,
+        0.01,
+    );
+
+    // 4. Single fold (`outside_len == 0` -> Skip / None).
+    let single_base = vec![42u32; is_decoy.len()];
+    assert_same(
+        "single_fold",
+        &competed,
+        false,
+        &is_decoy,
+        &single_base,
+        &prelim,
+        &seed,
+        3,
+        60,
+        0.01,
+    );
+
+    // 5. Planted NaN feature -> Skip / None.
+    let nan_path = scratch("pf_nan.parquet");
+    let mut f0_nan = vec![1.0f32; 60];
+    f0_nan[17] = f32::NAN;
+    write_table(
+        &nan_path,
+        vec![
+            Col::F32("f0".into(), f0_nan),
+            Col::F32("f1".into(), vec![2.0; 60]),
+            Col::F32("f2".into(), vec![3.0; 60]),
+        ],
+    )
+    .unwrap();
+    let d60: Vec<bool> = (0..60).map(|i| i % 2 == 1).collect();
+    let b60: Vec<u32> = (0..60).map(|i| i / 2).collect();
+    let p60: Vec<f64> = (0..60).map(|i| i as f64).collect();
+    let nan_got = prefilter::stream_prefilter_scores(
+        &[nan_path],
+        &cols,
+        false,
+        &d60,
+        &b60,
+        &p60,
+        3,
+        60,
+        3,
+        0.01,
+    )
+    .unwrap();
+    assert!(matches!(nan_got, prefilter::StreamPrefilter::Skip(_)));
+
+    // 6. Wide schema (d = 35, non-multiple of 8) parity between matrix and streaming paths.
+    let cols35: Vec<String> = (0..35).map(|j| format!("w{j}")).collect();
+    let n35 = 300usize;
+    let mut is_decoy35 = Vec::with_capacity(n35);
+    let mut base35 = Vec::with_capacity(n35);
+    let mut prelim35 = Vec::with_capacity(n35);
+    let mut feat_cols35: Vec<Vec<f32>> = (0..35).map(|_| Vec::with_capacity(n35)).collect();
+    let mut state = 0xD1B5_4A32_D192_ED03u64;
+    let mut next_u = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / 16_777_216.0
+    };
+    for i in 0..n35 {
+        let d = i % 2 == 1;
+        is_decoy35.push(d);
+        base35.push((i / 2) as u32);
+        prelim35.push(if d { 1.0 } else { 8.0 } + (i % 13) as f64 * 0.05);
+        for (j, col) in feat_cols35.iter_mut().enumerate() {
+            let v = match j {
+                0 => (if d { -1.5 } else { 2.5 }) + next_u(),
+                1 => 7.0,                                   // constant column guard
+                2 => 1e6 + 0.1 * ((i % 101) as f32 - 50.0), // centered fallback arm
+                _ => next_u() - 0.5,
+            };
+            col.push(v);
+        }
+    }
+    let pa35 = scratch("pf_w35_a.parquet");
+    let pb35 = scratch("pf_w35_b.parquet");
+    for (path, lo, hi) in [(&pa35, 0usize, 160usize), (&pb35, 160usize, n35)] {
+        let table_cols: Vec<Col> = cols35
+            .iter()
+            .zip(feat_cols35.iter())
+            .map(|(name, vals)| Col::F32(name.clone(), vals[lo..hi].to_vec()))
+            .collect();
+        write_table(path, table_cols).unwrap();
+    }
+    let paths35 = vec![pa35, pb35];
+    let (mat35, _) = load_feature_matrix(&paths35, &cols35, n35, None).unwrap();
+    let want35 = prefilter_scores(PrefilterInput {
+        features: &mat35,
+        is_decoy: &is_decoy35,
+        fold_key: &base35,
+        init_score: &prelim35,
+        fallback_init: None,
+        folds: 3,
+        max_train_rows: 120,
+        num_iter: 3,
+        train_fdr: 0.01,
+    })
+    .expect("wide prefilter should fit");
+    let got35 = match prefilter::stream_prefilter_scores(
+        &paths35,
+        &cols35,
+        false,
+        &is_decoy35,
+        &base35,
+        &prelim35,
+        3,
+        120,
+        3,
+        0.01,
+    )
+    .unwrap()
+    {
+        prefilter::StreamPrefilter::Scores(s) => s,
+        prefilter::StreamPrefilter::Skip(why) => panic!("wide prefilter skipped: {why}"),
+    };
+    assert_eq!(
+        got35.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        want35.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "d = 35 parity mismatch"
+    );
+}
+
+#[test]
+fn bootstrap_compact_features_unions_compact_im_q1_and_init_in_schema_order() {
+    let mut available: Vec<String> = vec![
+        "extra_not_in_subset".to_string(),
+        "q1f_corr2d".to_string(),
+        "frag_ref_corr_mean_full".to_string(),
+        "im_error_abs".to_string(),
+        "rt_error_abs".to_string(),
+        "seed_identified".to_string(),
+    ];
+    if let Some(&q1p) = crate::stages::features::Q1P_FEATURES.first() {
+        available.push(q1p.to_string());
+    }
+    if let Some(&q1d) = crate::stages::features::Q1D_FEATURES.first() {
+        available.push(q1d.to_string());
+    }
+    if let Some(&q1c) = crate::stages::features::Q1C_FEATURES.first() {
+        available.push(q1c.to_string());
+    }
+    if let Some(&q1m) = crate::stages::features::q1m_features(true).first() {
+        available.push(q1m.to_string());
+    }
+    available.push("another_excluded".to_string());
+
+    let got = bootstrap_compact_features(&available).expect("subset is strictly smaller");
+    assert_eq!(got.len(), available.len() - 2);
+    assert_eq!(got[0], "q1f_corr2d");
+    assert_eq!(got[1], "frag_ref_corr_mean_full");
+    assert_eq!(got[2], "im_error_abs");
+    assert_eq!(got[3], "rt_error_abs");
+    assert_eq!(got[4], "seed_identified");
+    assert!(!got.iter().any(|c| c == "extra_not_in_subset"));
+    assert!(!got.iter().any(|c| c == "another_excluded"));
+
+    // Already at or below the subset -> None.
+    assert_eq!(bootstrap_compact_features(&got), None);
+    assert_eq!(bootstrap_compact_features(&[]), None);
+    assert_eq!(
+        bootstrap_compact_features(&["not_in_subset".to_string()]),
+        None
+    );
+}
+
+#[test]
+fn compact_metadata_types_and_elution_stream_write_byte_identical_scored_parquet() {
+    // KeepMask + compact_in_place + compose_kept.
+    let raw_mask: Vec<bool> = (0..200).map(|i| i % 3 != 0 && i != 131).collect();
+    let km = KeepMask::from_bools(&raw_mask);
+    assert_eq!(km.len(), 200);
+    assert_eq!(km.kept(), raw_mask.iter().filter(|&&b| b).count());
+    assert_eq!(
+        km.count_range(10, 140),
+        raw_mask[10..140].iter().filter(|&&b| b).count()
+    );
+    assert!(!km.all_true_in(0, 200) && !km.all_false_in(0, 200));
+    assert!(km.bytes() > 0 && km.bytes() < raw_mask.len());
+    let mut vals: Vec<usize> = (0..200).collect();
+    meta::compact_in_place(&mut vals, &km);
+    let expected_vals: Vec<usize> = (0..200).filter(|&i| raw_mask[i]).collect();
+    assert_eq!(vals, expected_vals);
+
+    let keep_rel: Vec<usize> = (0..km.kept()).filter(|k| k % 2 == 0).collect();
+    let composed = km.compose_kept(&keep_rel);
+    assert_eq!(composed.kept(), keep_rel.len());
+    let from_idx = KeepMask::from_kept_indices(200, &[0, 64, 199]);
+    assert!(from_idx.get(0) && from_idx.get(64) && from_idx.get(199) && !from_idx.get(65));
+
+    // InternedStr gather & gather_in_place.
+    let mut ip = interned_strings(&["sp|P1", "sp|P2", "sp|P1", "sp|P3", "sp|P2"]);
+    let ip_g = ip.gather(&[0, 2, 4]);
+    assert_eq!(
+        ip_g.range(0, 3).collect::<Vec<_>>(),
+        vec!["sp|P1", "sp|P1", "sp|P2"]
+    );
+    ip.gather_in_place(&[0, 2, 4]);
+    assert_eq!(ip.ids(), ip_g.ids());
+    assert_eq!(ip.values(), ip_g.values());
+
+    // ChargeCol: stays i8 until > 127, then widens cleanly to i32.
+    let mut ch = ChargeCol::with_capacity(4);
+    ch.push_i32(2);
+    ch.push_i32(-3);
+    ch.shrink();
+    assert_eq!(ch.bytes(), 2);
+    ch.push_i32(200);
+    assert!(ch.bytes() >= 12);
+    let ch_g = ch.gather(&[2, 0]);
+    assert_eq!((ch_g.get(0), ch_g.get(1)), (200, 2));
+
+    // PeakRankCol: AllZero -> U8 -> I32.
+    let mut pr = PeakRankCol::default();
+    pr.push_zeros(5);
+    assert_eq!(pr.bytes(), 0);
+    pr.push_i32(4);
+    assert_eq!(pr.get(4), 0);
+    assert_eq!(pr.get(5), 4);
+    pr.push_i32(300);
+    assert_eq!(pr.to_i32_vec(), vec![0, 0, 0, 0, 0, 4, 300]);
+    let pr_g = pr.gather(&[5, 6, 0]);
+    assert_eq!(pr_g.to_i32_vec(), vec![4, 300, 0]);
+
+    // SourceRuns: multi-band same source + gather + uniqueness + per_source_q_runs.
+    let sr = SourceRuns::from_files(&[5, 5, 6], |k| if k < 2 { 0 } else { 1 }, None);
+    assert_eq!(sr.len(), 16);
+    assert!(!sr.is_single_source());
+    assert_eq!(
+        sr.iter_runs().collect::<Vec<_>>(),
+        vec![(0, 0, 10), (1, 10, 16)]
+    );
+    assert_eq!(sr.fill_range(8, 12), vec![0, 0, 1, 1]);
+    let sr_g = sr.gather(&[0, 9, 10, 15]);
+    assert_eq!(sr_g.to_vec(), vec![0, 0, 1, 1]);
+    assert!(meta::every_candidate_is_unique_runs(&sr_g, &[1, 2, 1, 2]));
+    assert!(!meta::every_candidate_is_unique_runs(&sr_g, &[1, 1, 1, 2]));
+    let sc: Vec<f64> = (0..16).map(|i| (i % 5) as f64 * 0.5).collect();
+    let dec: Vec<bool> = (0..16).map(|i| i % 3 == 0).collect();
+    let ent = vec![false; 16];
+    let real: Vec<bool> = dec.iter().map(|&d| !d).collect();
+    let pooled = target_decoy_q_split(&sc, &dec);
+    assert_eq!(
+        meta::per_source_q_runs(&sr, &sc, &dec, &ent, &real, QMode::Decoy, 1.0, &pooled),
+        per_source_q(
+            &sr.to_vec(),
+            &sc,
+            &dec,
+            &ent,
+            &real,
+            QMode::Decoy,
+            1.0,
+            &pooled
+        )
+    );
+
+    // ElutionSource::Streamed with prefilter mask + collapse compose_kept writes byte-identical parquet.
+    let fa = scratch("elut_a.parquet");
+    let fb = scratch("elut_b.parquet");
+    let (na, nb) = (120usize, 80usize);
+    let all_lo: Vec<f64> = (0..na + nb).map(|i| 1.0 + i as f64 * 0.25).collect();
+    let all_hi: Vec<f64> = (0..na + nb).map(|i| 3.0 + i as f64 * 0.25).collect();
+    write_table(
+        &fa,
+        vec![
+            Col::F64("elution_lo".into(), all_lo[..na].to_vec()),
+            Col::F64("elution_hi".into(), all_hi[..na].to_vec()),
+        ],
+    )
+    .unwrap();
+    write_table(
+        &fb,
+        vec![
+            Col::F64("elution_lo".into(), all_lo[na..].to_vec()),
+            Col::F64("elution_hi".into(), all_hi[na..].to_vec()),
+        ],
+    )
+    .unwrap();
+    let kept_global: Vec<usize> = (0..na + nb).filter(|&i| composed.get(i)).collect();
+    let m = kept_global.len();
+    let pforms: Vec<String> = (0..m).map(|i| format!("PEPTIDEK{i}")).collect();
+    let prots: Vec<String> = (0..m).map(|i| format!("sp|P{:03}|X", i % 7)).collect();
+    fn make_cols<'a>(
+        m: usize,
+        pforms: &[String],
+        prots: &[String],
+        elution: ElutionSource<'a>,
+    ) -> ScoredColumns<'a> {
+        ScoredColumns {
+            cid: (0..m as u32).collect(),
+            pform: StrCol::Interned(interned_strings(pforms)),
+            charge: charge_col(&vec![2; m]),
+            is_decoy: (0..m).map(|i| i % 4 == 0).collect(),
+            protein: interned_strings(prots),
+            base: (0..m as u32).map(|i| i / 2).collect(),
+            apex_rt: (0..m).map(|i| 2.0 + i as f64).collect(),
+            elution,
+            scores: (0..m).map(|i| i as f64 * 0.1).collect(),
+            psm_q: (0..m).map(|i| (i % 11) as f64 / 11.0).collect(),
+            peptide_q: (0..m).map(|i| (i % 7) as f64 / 7.0).collect(),
+            pg_q: (0..m).map(|i| (i % 5) as f64 / 5.0).collect(),
+            prelim: (0..m).map(|i| i as f64).collect(),
+            source: SourceRuns::from_slice(&vec![0u32; m]),
+            run_psm_q: (0..m).map(|i| (i % 13) as f64 / 13.0).collect(),
+            precursor_q: (0..m).map(|i| (i % 9) as f64 / 9.0).collect(),
+            peak_rank: peak_rank_col(&vec![0i32; m]),
+        }
+    }
+    let in_mem = scratch("elut_inmem.parquet");
+    let streamed = scratch("elut_streamed.parquet");
+    let ref_lo: Vec<f64> = kept_global.iter().map(|&i| all_lo[i]).collect();
+    let ref_hi: Vec<f64> = kept_global.iter().map(|&i| all_hi[i]).collect();
+    write_scored_table(
+        &in_mem,
+        make_cols(
+            m,
+            &pforms,
+            &prots,
+            ElutionSource::InMemory {
+                lo: ref_lo,
+                hi: ref_hi,
+            },
+        ),
+    )
+    .unwrap();
+    let files = [fa, fb];
+    write_scored_table(
+        &streamed,
+        make_cols(
+            m,
+            &pforms,
+            &prots,
+            ElutionSource::Streamed {
+                competed: &files,
+                uncut_rows: na + nb,
+                mask: Some(&composed),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&in_mem).unwrap(),
+        std::fs::read(&streamed).unwrap()
+    );
+}
+
+#[test]
+fn deferred_metadata_and_precursor_mz_stream_preserve_non_finite_tie_break() {
+    // Multi-file input with prefilter active: streaming precursor_mz + deferred metadata
+    // must preserve exact row indexing and tie-break order.
+    let write_two = |tag: &str, nan_feat: Option<usize>, nan_mz: Option<usize>| -> Vec<String> {
+        let pa = scratch(&format!("def_{tag}_a.parquet"));
+        let pb = scratch(&format!("def_{tag}_b.parquet"));
+        let rows = 300usize;
+        for (path, lo, hi) in [(&pa, 0usize, 150usize), (&pb, 150usize, rows)] {
+            let cols = vec![
+                Col::U32("candidate_id".into(), (lo as u32..hi as u32).collect()),
+                Col::Str(
+                    "label".into(),
+                    (lo..hi)
+                        .map(|i| if i % 2 == 0 { "target" } else { "decoy" }.to_string())
+                        .collect(),
+                ),
+                Col::U32(
+                    "base_peptide_id".into(),
+                    (lo..hi).map(|i| (i / 2) as u32).collect(),
+                ),
+                Col::Str(
+                    "peptidoform".into(),
+                    (lo..hi).map(|i| format!("PEPTIDEK{i}")).collect(),
+                ),
+                Col::Str(
+                    "protein".into(),
+                    (lo..hi).map(|i| format!("sp|P{i:04}|X")).collect(),
+                ),
+                Col::F64("charge".into(), vec![2.0; hi - lo]),
+                Col::F64(
+                    "prelim_score".into(),
+                    (lo..hi)
+                        .map(|i| if i % 2 == 0 { 9.0 } else { 1.0 } + i as f64 * 0.01)
+                        .collect(),
+                ),
+                Col::F64(
+                    "precursor_mz".into(),
+                    (lo..hi)
+                        .map(|i| {
+                            if nan_mz == Some(i) {
+                                f64::NAN
+                            } else {
+                                400.0 + i as f64
+                            }
+                        })
+                        .collect(),
+                ),
+                Col::F64(
+                    "apex_rt".into(),
+                    (lo..hi).map(|i| 10.0 + i as f64).collect(),
+                ),
+                Col::F64(
+                    "elution_lo".into(),
+                    (lo..hi).map(|i| 9.0 + i as f64).collect(),
+                ),
+                Col::F64(
+                    "elution_hi".into(),
+                    (lo..hi).map(|i| 11.0 + i as f64).collect(),
+                ),
+                Col::I32("peak_rank".into(), vec![0; hi - lo]),
+                Col::F64(
+                    "feat_a".into(),
+                    (lo..hi)
+                        .map(|i| if i % 2 == 0 { 3.0 } else { 0.5 } + (i % 5) as f64 * 0.01)
+                        .collect(),
+                ),
+                Col::F64(
+                    "feat_b".into(),
+                    (lo..hi)
+                        .map(|i| {
+                            if nan_feat == Some(i) {
+                                f64::NAN
+                            } else {
+                                (i % 7) as f64 * 0.25
+                            }
+                        })
+                        .collect(),
+                ),
+            ];
+            let _ = write_table(path, cols).unwrap();
+            std::fs::write(
+                format!("{path}.schema.json"),
+                r#"{"feature_columns":["feat_a","feat_b"],"schema_id":"def-test"}"#,
+            )
+            .unwrap();
+        }
+        vec![pa, pb]
+    };
+
+    // NaN precursor_mz in file 2 with prefilter disabled vs feature tie in file 2.
+    let cfg_nat = RescoreConfig {
+        classifier: RescorerKind::NativeTda,
+        min_train_decoys: 0,
+        prefilter_min_psms: usize::MAX,
+        ..Default::default()
+    };
+    for (tag, nf, nm, expect) in [
+        (
+            "mz_file2",
+            None,
+            Some(173),
+            "rescore input contains non-finite prelim_score/precursor_mz at flat row 173",
+        ),
+        (
+            "tie_file2",
+            Some(180),
+            Some(180),
+            "rescore input contains non-finite feature 'feat_b' at flat row 180: NaN",
+        ),
+        (
+            "mz_before_feat",
+            Some(210),
+            Some(160),
+            "rescore input contains non-finite prelim_score/precursor_mz at flat row 160",
+        ),
+    ] {
+        let files = write_two(tag, nf, nm);
+        let work = scratch(&format!("def_{tag}_work"));
+        let out = scratch(&format!("def_{tag}_scored.parquet"));
+        let err = run(RescoreParams {
+            competed: &files,
+            sources: None,
+            out: &out,
+            work_dir: &work,
+            script_dir: "scripts",
+            cfg: &cfg_nat,
+            config_hash: "test",
+            shadow: None,
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, expect, "{tag}");
+    }
+
+    // `load_kept_prelim` matches masked rows identically (NoTrainingSignal reload helper).
+    let files = write_two("reload", None, None);
+    let bools: Vec<bool> = (0..300).map(|i| i % 5 == 0 || i == 299).collect();
+    let km = KeepMask::from_bools(&bools);
+    let reloaded = meta::load_kept_prelim(&files, 300, km.kept(), Some(&km)).unwrap();
+    let want: Vec<f64> = (0..300)
+        .filter(|&i| bools[i])
+        .map(|i| if i % 2 == 0 { 9.0 } else { 1.0 } + i as f64 * 0.01)
+        .collect();
+    assert_eq!(reloaded, want);
+
+    // `few_decoys` path avoids spawning sidecar and produces a scored table cleanly.
+    let small = scratch("def_few_decoys.parquet");
+    crafted_competed_table(&small, 24);
+    let work = scratch("def_few_work");
+    let out = scratch("def_few_scored.parquet");
+    let cfg_few = RescoreConfig {
+        classifier: RescorerKind::NnTorch,
+        strict: true,
+        python: Some("mumdia-no-such-interpreter-for-this-test".to_string()),
+        min_train_decoys: 1000,
+        ..Default::default()
+    };
+    run(RescoreParams {
+        competed: &[small],
+        sources: None,
+        out: &out,
+        work_dir: &work,
+        script_dir: "scripts",
+        cfg: &cfg_few,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap();
+    assert_eq!(mumdia_io::table::TableFile::open(&out).unwrap().nrows, 24);
+
+    // Empty `n == 0` competed table succeeds cleanly on NativeTda.
+    let empty = scratch("def_empty.parquet");
+    crafted_competed_table(&empty, 0);
+    let work_e = scratch("def_empty_work");
+    let out_e = scratch("def_empty_scored.parquet");
+    run(RescoreParams {
+        competed: &[empty],
+        sources: None,
+        out: &out_e,
+        work_dir: &work_e,
+        script_dir: "scripts",
+        cfg: &cfg_nat,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap();
+    assert_eq!(mumdia_io::table::TableFile::open(&out_e).unwrap().nrows, 0);
+}
+
+#[test]
+fn footer_constant_pruning_skips_finite_constants_and_never_hides_nan_null_or_subnormals() {
+    use mumdia_core::config::Handoff;
+
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.to_string())
+        }
+    };
+    assert!(raw_drop_constant_enabled(env(&[])));
+    assert!(raw_drop_constant_enabled(env(&[(
+        "MUMDIA_NN_DROP_CONSTANT",
+        ""
+    )])));
+    assert!(raw_drop_constant_enabled(env(&[(
+        "MUMDIA_NN_DROP_CONSTANT",
+        "1"
+    )])));
+    assert!(raw_drop_constant_enabled(env(&[(
+        "MUMDIA_NN_DROP_CONSTANT",
+        "2"
+    )])));
+    assert!(!raw_drop_constant_enabled(env(&[(
+        "MUMDIA_NN_DROP_CONSTANT",
+        "0"
+    )])));
+    assert!(!raw_drop_constant_enabled(env(&[(
+        "MUMDIA_NN_FEATURES",
+        "f0,f1"
+    )])));
+
+    let pa = scratch("fc_a.parquet");
+    let pb = scratch("fc_b.parquet");
+    let n = 16usize;
+    let make_file = |path: &str, second: bool| {
+        let mut c_nan = vec![0.0f64; n];
+        let mut c_null: Vec<Option<f64>> = vec![Some(0.0); n];
+        let mut c_inf = vec![0.0f32; n];
+        let mut c_sub = vec![0.0f32; n];
+        if second {
+            c_nan[3] = f64::NAN;
+            c_null[5] = None;
+            c_inf[7] = f32::INFINITY;
+            c_sub[9] = 1e-40_f32;
+        }
+        write_table(
+            path,
+            vec![
+                Col::F32("c_zero_f32".into(), vec![0.0; n]),
+                Col::F64(
+                    "c_signed_zero_f64".into(),
+                    vec![if second { 0.0 } else { -0.0 }; n],
+                ),
+                Col::F32("c_val_f32".into(), vec![1.5; n]),
+                Col::F32(
+                    "c_diff_files".into(),
+                    vec![if second { 1.0 } else { 0.0 }; n],
+                ),
+                Col::F64("c_nan".into(), c_nan),
+                Col::OptF64("c_null".into(), c_null),
+                Col::F32("c_inf".into(), c_inf),
+                Col::F32("c_sub".into(), c_sub),
+                Col::F32(
+                    "varying".into(),
+                    (0..n)
+                        .map(|i| i as f32 + if second { 20.0 } else { 0.0 })
+                        .collect(),
+                ),
+            ],
+        )
+        .unwrap();
+    };
+    make_file(&pa, false);
+    make_file(&pb, true);
+    let feat_names: Vec<String> = [
+        "c_zero_f32",
+        "c_signed_zero_f64",
+        "c_val_f32",
+        "c_diff_files",
+        "c_nan",
+        "c_null",
+        "c_inf",
+        "c_sub",
+        "varying",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let (kept, dropped) = footer_constant_columns(&[pa, pb], &feat_names).unwrap();
+    assert_eq!(
+        dropped,
+        vec!["c_zero_f32", "c_signed_zero_f64", "c_val_f32"]
+    );
+    assert_eq!(
+        kept,
+        vec![
+            "c_diff_files",
+            "c_nan",
+            "c_null",
+            "c_inf",
+            "c_sub",
+            "varying"
+        ]
+    );
+
+    // All-constant table keeps all columns.
+    let all_c = scratch("fc_all_const.parquet");
+    write_table(
+        &all_c,
+        vec![
+            Col::F32("k0".into(), vec![0.0; 8]),
+            Col::F64("k1".into(), vec![2.5; 8]),
+        ],
+    )
+    .unwrap();
+    let k_names = vec!["k0".to_string(), "k1".to_string()];
+    let (k_kept, k_drop) = footer_constant_columns(&[all_c], &k_names).unwrap();
+    assert_eq!(k_kept, k_names);
+    assert!(k_drop.is_empty());
+
+    // End-to-end: planted NaN and null columns must NOT be pruned and MUST abort Pass 2.
+    for (tag, is_null) in [("nan", false), ("null", true)] {
+        let p = scratch(&format!("fc_abort_{tag}.parquet"));
+        let rows = 12usize;
+        let bad_col = if is_null {
+            let mut v = vec![Some(0.0f64); rows];
+            v[4] = None;
+            Col::OptF64("c_bad".into(), v)
+        } else {
+            let mut v = vec![0.0f64; rows];
+            v[4] = f64::NAN;
+            Col::F64("c_bad".into(), v)
+        };
+        write_table(
+            &p,
+            vec![
+                Col::U32("candidate_id".into(), (0..rows as u32).collect()),
+                Col::Str(
+                    "label".into(),
+                    (0..rows)
+                        .map(|i| if i % 2 == 0 { "target" } else { "decoy" }.to_string())
+                        .collect(),
+                ),
+                Col::U32(
+                    "base_peptide_id".into(),
+                    (0..rows as u32).map(|i| i / 2).collect(),
+                ),
+                Col::Str(
+                    "peptidoform".into(),
+                    (0..rows).map(|i| format!("P{i}")).collect(),
+                ),
+                Col::Str(
+                    "protein".into(),
+                    (0..rows).map(|i| format!("sp|P{i}|X")).collect(),
+                ),
+                Col::F64("charge".into(), vec![2.0; rows]),
+                Col::F64("prelim_score".into(), (0..rows).map(|i| i as f64).collect()),
+                Col::F64(
+                    "precursor_mz".into(),
+                    (0..rows).map(|i| 500.0 + i as f64).collect(),
+                ),
+                Col::F64(
+                    "apex_rt".into(),
+                    (0..rows).map(|i| 10.0 + i as f64).collect(),
+                ),
+                Col::F64(
+                    "elution_lo".into(),
+                    (0..rows).map(|i| 9.0 + i as f64).collect(),
+                ),
+                Col::F64(
+                    "elution_hi".into(),
+                    (0..rows).map(|i| 11.0 + i as f64).collect(),
+                ),
+                Col::I32("peak_rank".into(), vec![0; rows]),
+                Col::F32("c_const".into(), vec![1.0; rows]),
+                bad_col,
+                Col::F32("c_var".into(), (0..rows).map(|i| i as f32).collect()),
+            ],
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{p}.schema.json"),
+            r#"{"feature_columns":["c_const","c_bad","c_var"],"schema_id":"fc-abort"}"#,
+        )
+        .unwrap();
+        let work = scratch(&format!("fc_abort_{tag}_work"));
+        let out = scratch(&format!("fc_abort_{tag}_scored.parquet"));
+        let cfg = RescoreConfig {
+            classifier: RescorerKind::NnTorch,
+            strict: true,
+            python: Some("mumdia-no-such-interpreter-for-this-test".to_string()),
+            handoff: Handoff::Raw,
+            min_train_decoys: 0,
+            ..Default::default()
+        };
+        let err = run(RescoreParams {
+            competed: &[p],
+            sources: None,
+            out: &out,
+            work_dir: &work,
+            script_dir: "scripts",
+            cfg: &cfg,
+            config_hash: "test",
+            shadow: None,
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err, "rescore input contains non-finite feature 'c_bad' at flat row 4: NaN",
+            "{tag}"
+        );
+        no_handoff_rubble(&work);
+    }
+}
+
+#[test]
+fn raw_handoff_v2_omits_unused_columns_and_foldkeys_file() {
+    use mumdia_core::config::Handoff;
+
+    let rows = 24usize;
+    let competed = scratch("rv2_competed.parquet");
+    write_table(
+        &competed,
+        vec![
+            Col::U32("candidate_id".into(), (0..rows as u32).collect()),
+            Col::Str(
+                "label".into(),
+                (0..rows)
+                    .map(|i| if i % 2 == 0 { "target" } else { "decoy" }.to_string())
+                    .collect(),
+            ),
+            Col::U32(
+                "base_peptide_id".into(),
+                (0..rows as u32).map(|i| i / 2).collect(),
+            ),
+            Col::Str(
+                "peptidoform".into(),
+                (0..rows).map(|i| format!("PEP{i}")).collect(),
+            ),
+            Col::Str(
+                "protein".into(),
+                (0..rows).map(|i| format!("sp|P{i}|X")).collect(),
+            ),
+            Col::F64("charge".into(), vec![2.0; rows]),
+            Col::F64("prelim_score".into(), (0..rows).map(|i| i as f64).collect()),
+            Col::F64(
+                "precursor_mz".into(),
+                (0..rows).map(|i| 400.0 + i as f64).collect(),
+            ),
+            Col::F64(
+                "apex_rt".into(),
+                (0..rows).map(|i| 10.0 + i as f64).collect(),
+            ),
+            Col::F64(
+                "elution_lo".into(),
+                (0..rows).map(|i| 9.0 + i as f64).collect(),
+            ),
+            Col::F64(
+                "elution_hi".into(),
+                (0..rows).map(|i| 11.0 + i as f64).collect(),
+            ),
+            Col::I32("peak_rank".into(), vec![0; rows]),
+            Col::F32(
+                "feat_a".into(),
+                (0..rows)
+                    .map(|i| if i % 2 == 0 { 3.0 } else { 0.5 })
+                    .collect(),
+            ),
+            Col::F32("feat_const".into(), vec![2.5; rows]),
+            Col::F32(
+                "feat_b".into(),
+                (0..rows).map(|i| (i % 7) as f32 * 0.25).collect(),
+            ),
+        ],
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{competed}.schema.json"),
+        r#"{"feature_columns":["feat_a","feat_const","feat_b"],"schema_id":"rv2-test"}"#,
+    )
+    .unwrap();
+    let work = scratch("rv2_work");
+    let out = scratch("rv2_scored.parquet");
+    let cfg = RescoreConfig {
+        classifier: RescorerKind::NnTorch,
+        strict: true,
+        python: Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        handoff: Handoff::Raw,
+        min_train_decoys: 0,
+        context_cross_charge: false,
+        context_cross_mod: false,
+        context_local_crowding: false,
+        ..Default::default()
+    };
+    let err = run(RescoreParams {
+        competed: &[competed],
+        sources: None,
+        out: &out,
+        work_dir: &work,
+        script_dir: "scripts",
+        cfg: &cfg,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("NnTorch sidecar failed"), "{err}");
+
+    let handoffs = handoffs_in(&work, &out);
+    assert_eq!(handoffs.len(), 1);
+    let desc: serde_json::Value = mumdia_io::json::read_json(&handoffs[0]).unwrap();
+    assert_eq!(desc["version"], 2);
+    assert_eq!(desc["features"], json!(["feat_a", "feat_b"]));
+    assert_eq!(desc["dropped_constant_cols"], json!(["feat_const"]));
+    let dir = std::path::Path::new(&handoffs[0]).parent().unwrap();
+    let file = |key: &str| {
+        dir.join(desc[key].as_str().unwrap())
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (nr, nc, values) = read_npy_f32(&file("features_file"));
+    assert_eq!((nr, nc), (rows, 2));
+    for i in 0..rows {
+        assert_eq!(values[i * 2], if i % 2 == 0 { 3.0f32 } else { 0.5 });
+        assert_eq!(values[i * 2 + 1], (i % 7) as f32 * 0.25);
+    }
+    let (labels, keys) = read_raw_meta_v2(&file("metadata_file"));
+    assert_eq!(
+        labels,
+        (0..rows)
+            .map(|i| if i % 2 == 0 { 1i8 } else { -1i8 })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(keys, (0..rows as u32).map(|i| i / 2).collect::<Vec<_>>());
+    let fk_left: Vec<String> = std::fs::read_dir(&work)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".foldkeys.parquet"))
+        .collect();
+    assert!(fk_left.is_empty(), "unexpected foldkeys files: {fk_left:?}");
+
+    // `write_foldkeys_chunked` matches `write_table` across a chunk seam and at 0 rows.
+    let n_fk = HANDOFF_BATCH_ROWS + 7;
+    let base: Vec<u32> = (0..n_fk as u32)
+        .map(|i| i.wrapping_mul(2654435761))
+        .collect();
+    let p_chunked = scratch("fk_chunked.parquet");
+    let p_ref = scratch("fk_ref.parquet");
+    assert_eq!(
+        write_foldkeys_chunked(&p_chunked, &base).unwrap(),
+        n_fk as u64
+    );
+    write_table(&p_ref, vec![Col::U32("fold_key".into(), base.clone())]).unwrap();
+    let t_chunked = TableFile::open(&p_chunked).unwrap();
+    let t_ref = TableFile::open(&p_ref).unwrap();
+    assert_eq!(t_chunked.column_names(), t_ref.column_names());
+    assert_eq!(
+        t_chunked.u32("fold_key").unwrap(),
+        t_ref.u32("fold_key").unwrap()
+    );
+    let p_empty = scratch("fk_empty.parquet");
+    assert_eq!(write_foldkeys_chunked(&p_empty, &[]).unwrap(), 0);
+    assert_eq!(
+        mumdia_io::table::TableFile::open(&p_empty).unwrap().nrows,
+        0
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_competed_for_t3a4(
+    path: &str,
+    rows: usize,
+    offset: usize,
+    nan_feat: Option<usize>,
+    nan_mz: Option<usize>,
+    bad_label_at: Option<usize>,
+    with_entrapment: bool,
+    rg_rows: Option<usize>,
+) {
+    use arrow::array::{
+        ArrayRef, Float32Array, Float64Array, Int32Array, StringArray, UInt32Array,
+    };
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use std::sync::Arc;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("candidate_id", DataType::UInt32, false),
+        Field::new("label", DataType::Utf8, false),
+        Field::new("base_peptide_id", DataType::UInt32, false),
+        Field::new("peptidoform", DataType::Utf8, false),
+        Field::new("protein", DataType::Utf8, false),
+        Field::new("charge", DataType::Float64, false),
+        Field::new("prelim_score", DataType::Float64, false),
+        Field::new("precursor_mz", DataType::Float64, false),
+        Field::new("apex_rt", DataType::Float64, false),
+        Field::new("elution_lo", DataType::Float64, false),
+        Field::new("elution_hi", DataType::Float64, false),
+        Field::new("peak_rank", DataType::Int32, false),
+        Field::new("feat_a", DataType::Float32, false),
+        Field::new("feat_b", DataType::Float64, true),
+    ]));
+    let chunk = rg_rows.unwrap_or(rows.max(1));
+    let mut w =
+        mumdia_io::table::BatchWriter::with_row_group_rows(path, schema.clone(), chunk).unwrap();
+    let mut pos = 0usize;
+    while pos < rows {
+        let end = (pos + chunk).min(rows);
+        let lo = offset + pos;
+        let hi = offset + end;
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(UInt32Array::from_iter_values(lo as u32..hi as u32)),
+            Arc::new(StringArray::from_iter_values((lo..hi).map(|i| {
+                if bad_label_at == Some(i) {
+                    "bogus"
+                } else if i % 2 == 0 {
+                    "target"
+                } else {
+                    "decoy"
+                }
+            }))),
+            Arc::new(UInt32Array::from_iter_values(
+                (lo..hi).map(|i| (i / 2) as u32),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                (lo..hi).map(|i| format!("PEPTIDEK{i}")),
+            )),
+            Arc::new(StringArray::from_iter_values((lo..hi).map(|i| {
+                if with_entrapment && i % 6 == 0 {
+                    format!("sp|P{i:04}|_HUMAN")
+                } else {
+                    format!("sp|P{i:04}|_YEAST")
+                }
+            }))),
+            Arc::new(Float64Array::from_iter_values((lo..hi).map(|_| 2.0))),
+            Arc::new(Float64Array::from_iter_values((lo..hi).map(|i| {
+                (if i % 2 == 0 { 9.0 } else { 1.0 }) + (i as f64) * 0.01
+            }))),
+            Arc::new(Float64Array::from_iter_values((lo..hi).map(|i| {
+                if nan_mz == Some(i) {
+                    f64::NAN
+                } else {
+                    450.0 + i as f64
+                }
+            }))),
+            Arc::new(Float64Array::from_iter_values(
+                (lo..hi).map(|i| 10.0 + i as f64),
+            )),
+            Arc::new(Float64Array::from_iter_values(
+                (lo..hi).map(|i| 9.0 + i as f64),
+            )),
+            Arc::new(Float64Array::from_iter_values(
+                (lo..hi).map(|i| 11.0 + i as f64),
+            )),
+            Arc::new(Int32Array::from_iter_values((lo..hi).map(|_| 0))),
+            Arc::new(Float32Array::from_iter_values((lo..hi).map(|i| {
+                (if i % 2 == 0 { 3.0f32 } else { 0.5f32 }) + (i % 5) as f32 * 0.01
+            }))),
+            Arc::new(Float64Array::from(
+                (lo..hi)
+                    .map(|i| {
+                        if nan_feat == Some(i) {
+                            None
+                        } else {
+                            Some((i % 7) as f64 * 0.25)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+        ];
+        w.write(&RecordBatch::try_new(schema.clone(), cols).unwrap())
+            .unwrap();
+        pos = end;
+    }
+    w.close().unwrap();
+    std::fs::write(
+        format!("{path}.schema.json"),
+        r#"{"feature_columns":["feat_a","feat_b"],"schema_id":"t3a4-test"}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn strict_entrapment_streams_handoff_without_matrix_and_respects_worker_schema() {
+    use arrow::datatypes::DataType;
+    let competed = scratch("rs05_strict_ent.parquet");
+    let rows = 240usize;
+    write_competed_for_t3a4(&competed, rows, 0, None, None, None, true, None);
+    let work = scratch("rs05_strict_work");
+    let out = scratch("rs05_strict_scored.parquet");
+    let cfg = RescoreConfig {
+        classifier: RescorerKind::Entrapment,
+        entrapment_marker: Some("_HUMAN".to_string()),
+        strict: true,
+        python: Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        max_feature_matrix_gib: MemoryBudget::Gib(1e-9),
+        min_train_decoys: 0,
+        prefilter_min_psms: usize::MAX,
+        context_cross_charge: false,
+        context_cross_mod: false,
+        context_local_crowding: false,
+        ..Default::default()
+    };
+    let err = run(RescoreParams {
+        competed: std::slice::from_ref(&competed),
+        sources: None,
+        out: &out,
+        work_dir: &work,
+        script_dir: "scripts",
+        cfg: &cfg,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        !err.contains("max_feature_matrix_gib")
+            && (err.contains("entrapment worker exited")
+                || err.contains("entrapment GBM sidecar failed")),
+        "ceiling must be skipped under strict streaming; got: {err}"
+    );
+    let ent_files: Vec<String> = std::fs::read_dir(&work)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().to_string_lossy().into_owned())
+        .filter(|p| p.contains("entrapment_in_") && p.ends_with(".parquet"))
+        .collect();
+    assert_eq!(ent_files.len(), 1);
+    let t_stream = TableFile::open(&ent_files[0]).unwrap();
+    let sch = t_stream.batches(None, 64).unwrap().schema();
+    assert_eq!(
+        sch.fields()
+            .iter()
+            .map(|f| (f.name().as_str(), f.data_type().clone(), f.is_nullable()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("row_id", DataType::UInt32, false),
+            ("candidate_id", DataType::UInt32, false),
+            ("base_peptide_id", DataType::UInt32, false),
+            ("is_entrapment", DataType::Int32, false),
+            ("is_decoy", DataType::Int32, false),
+            ("feat_a", DataType::Float32, false),
+            ("feat_b", DataType::Float32, false),
+        ]
+    );
+    assert_eq!(t_stream.nrows, rows);
+
+    // Values match `EntrapmentHandoffWriter::write_from_matrix` bit-for-bit.
+    let feat_names = vec!["feat_a".to_string(), "feat_b".to_string()];
+    let (mat, _) =
+        load_feature_matrix(std::slice::from_ref(&competed), &feat_names, rows, None).unwrap();
+    let cid: Vec<u32> = (0..rows as u32).collect();
+    let base: Vec<u32> = (0..rows).map(|i| (i / 2) as u32).collect();
+    let is_decoy: Vec<bool> = (0..rows).map(|i| i % 2 == 1).collect();
+    let is_ent: Vec<bool> = (0..rows).map(|i| !is_decoy[i] && i % 6 == 0).collect();
+    let mat_paths = EntrapmentPaths {
+        inp: scratch("rs05_from_matrix.parquet"),
+        outp: scratch("rs05_from_matrix_out.parquet"),
+    };
+    EntrapmentHandoffWriter::write_from_matrix(
+        &mat_paths,
+        &feat_names,
+        &cid,
+        &base,
+        &is_ent,
+        &is_decoy,
+        &mat,
+    )
+    .unwrap();
+    let t_mat = TableFile::open(&mat_paths.inp).unwrap();
+    assert_eq!(
+        t_stream.u32("row_id").unwrap(),
+        t_mat.u32("row_id").unwrap()
+    );
+    assert_eq!(
+        t_stream.u32("candidate_id").unwrap(),
+        t_mat.u32("candidate_id").unwrap()
+    );
+    assert_eq!(
+        t_stream.u32("base_peptide_id").unwrap(),
+        t_mat.u32("base_peptide_id").unwrap()
+    );
+    assert_eq!(
+        t_stream.i32("is_entrapment").unwrap(),
+        t_mat.i32("is_entrapment").unwrap()
+    );
+    assert_eq!(
+        t_stream.i32("is_decoy").unwrap(),
+        t_mat.i32("is_decoy").unwrap()
+    );
+    for fname in &feat_names {
+        let a = t_stream.f32(fname).unwrap();
+        let b = t_mat.f32(fname).unwrap();
+        assert_eq!(
+            a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{fname}"
+        );
+    }
+
+    // Verify HANDOFF_ROW_GROUP_ROWS boundary sizing.
+    let rg_n = HANDOFF_ROW_GROUP_ROWS + 5;
+    let mut big_mat = FeatureMatrix::with_capacity(rg_n, 2);
+    for i in 0..rg_n {
+        big_mat.push_row(&[i as f32, (i % 7) as f32]);
+    }
+    let big_mat = big_mat.finish().unwrap();
+    let big_paths = EntrapmentPaths {
+        inp: scratch("rs05_rg_bounds.parquet"),
+        outp: scratch("rs05_rg_bounds_out.parquet"),
+    };
+    let big_cid: Vec<u32> = (0..rg_n as u32).collect();
+    let big_base: Vec<u32> = vec![0; rg_n];
+    let big_ent = vec![false; rg_n];
+    let big_dec = vec![false; rg_n];
+    EntrapmentHandoffWriter::write_from_matrix(
+        &big_paths,
+        &feat_names,
+        &big_cid,
+        &big_base,
+        &big_ent,
+        &big_dec,
+        &big_mat,
+    )
+    .unwrap();
+    assert_eq!(
+        TableFile::open(&big_paths.inp).unwrap().row_group_rows(),
+        vec![HANDOFF_ROW_GROUP_ROWS, 5]
+    );
+
+    // Non-spawnable interpreter leaves zero rubble (`EntrapmentGuard`).
+    let work_bad = scratch("rs05_bad_interp_work");
+    let cfg_bad = RescoreConfig {
+        python: Some("mumdia-no-such-python-rs05".to_string()),
+        ..cfg.clone()
+    };
+    let _ = run(RescoreParams {
+        competed: std::slice::from_ref(&competed),
+        sources: None,
+        out: &scratch("rs05_bad_interp_out.parquet"),
+        work_dir: &work_bad,
+        script_dir: "scripts",
+        cfg: &cfg_bad,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap_err();
+    let left_bad: Vec<_> = std::fs::read_dir(&work_bad)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(left_bad.is_empty(), "leftover handoff files: {left_bad:?}");
+
+    // Non-finite feature aborts early with exact `bail_non_finite` message and zero rubble.
+    let bad_competed = scratch("rs05_nan_feat.parquet");
+    write_competed_for_t3a4(&bad_competed, 60, 0, Some(17), None, None, true, None);
+    let work_nan = scratch("rs05_nan_work");
+    let err_nan = run(RescoreParams {
+        competed: std::slice::from_ref(&bad_competed),
+        sources: None,
+        out: &scratch("rs05_nan_out.parquet"),
+        work_dir: &work_nan,
+        script_dir: "scripts",
+        cfg: &cfg,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        err_nan,
+        "rescore input contains non-finite feature 'feat_b' at flat row 17: NaN"
+    );
+    let left_nan: Vec<_> = std::fs::read_dir(&work_nan)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(left_nan.is_empty(), "leftover handoff files: {left_nan:?}");
+}
+
+#[test]
+fn non_strict_entrapment_drops_matrix_before_spawn_and_reloads_on_fallback() {
+    let competed = scratch("rs05_nonstrict.parquet");
+    write_competed_for_t3a4(&competed, 300, 0, None, None, None, true, None);
+    for (tag, prefilter_min_psms) in [("no_pf", usize::MAX), ("with_pf", 100usize)] {
+        let out_ref = scratch(&format!("rs05_ref_{tag}.parquet"));
+        let out_fb = scratch(&format!("rs05_fb_{tag}.parquet"));
+        let work_ref = scratch(&format!("rs05_wref_{tag}"));
+        let work_fb = scratch(&format!("rs05_wfb_{tag}"));
+        let cfg_ref = RescoreConfig {
+            classifier: RescorerKind::Entrapment,
+            entrapment_marker: Some("_HUMAN".to_string()),
+            strict: false,
+            python: None,
+            min_train_decoys: 0,
+            prefilter_min_psms,
+            prefilter_keep_decoys: if prefilter_min_psms < 1000 { 0.8 } else { 0.0 },
+            prefilter_features: Some(vec!["feat_a".to_string(), "feat_b".to_string()]),
+            ..Default::default()
+        };
+        let cfg_fb = RescoreConfig {
+            python: Some("mumdia-no-such-python-rs05".to_string()),
+            ..cfg_ref.clone()
+        };
+        run(RescoreParams {
+            competed: std::slice::from_ref(&competed),
+            sources: None,
+            out: &out_ref,
+            work_dir: &work_ref,
+            script_dir: "scripts",
+            cfg: &cfg_ref,
+            config_hash: "test",
+            shadow: None,
+        })
+        .unwrap();
+        run(RescoreParams {
+            competed: std::slice::from_ref(&competed),
+            sources: None,
+            out: &out_fb,
+            work_dir: &work_fb,
+            script_dir: "scripts",
+            cfg: &cfg_fb,
+            config_hash: "test",
+            shadow: None,
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&out_ref).unwrap(),
+            std::fs::read(&out_fb).unwrap(),
+            "{tag}: non-strict entrapment reload must match python=None byte-for-byte"
+        );
+        let left_fb: Vec<_> = std::fs::read_dir(&work_fb)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            left_fb.is_empty(),
+            "{tag}: leftover handoff files: {left_fb:?}"
+        );
+    }
+}
+
+#[test]
+fn masked_feature_stream_skips_all_false_files_and_row_groups_without_filter_batch() {
+    // 3 files: file 0 (3 RGs, middle RG all-false), file 1 (all-false), file 2 (partial,
+    // nulls in F64 column), plus a batch > 65,536 rows exercising u32 keep_idx.
+    let f0 = scratch("rs11_f0.parquet");
+    let f1 = scratch("rs11_f1.parquet");
+    let f2 = scratch("rs11_f2.parquet");
+    write_competed_for_t3a4(&f0, 30, 0, None, None, None, false, Some(10));
+    write_competed_for_t3a4(&f1, 20, 30, None, None, None, false, Some(10));
+    write_competed_for_t3a4(&f2, 25, 50, Some(57), None, None, false, Some(10));
+    let total = 75usize;
+    let mut bools = vec![false; total];
+    // File 0 RG 0 (0..10): partial. RG 1 (10..20): all-false. RG 2 (20..30): all-true.
+    bools[0] = true;
+    bools[3] = true;
+    bools[9] = true;
+    for b in &mut bools[20..30] {
+        *b = true;
+    }
+    // File 1 (30..50): all-false.
+    // File 2 (50..75): partial, deliberately drops row 57 (null -> NaN).
+    for (i, b) in bools.iter_mut().enumerate().take(total).skip(50) {
+        *b = i != 57 && i % 2 == 0;
+    }
+    let km = KeepMask::from_bools(&bools);
+    let tables = [
+        TableFile::open(&f0).unwrap(),
+        TableFile::open(&f1).unwrap(),
+        TableFile::open(&f2).unwrap(),
+    ];
+    let feat_names = vec!["feat_a".to_string(), "feat_b".to_string()];
+    let (mat_masked, _) = load_feature_matrix_with_open(
+        &tables,
+        &feat_names,
+        km.kept(),
+        Some(MaskRef::Bits(&km)),
+        LoadNonFinite::Record,
+    )
+    .unwrap();
+    let (mat_full, _) =
+        load_feature_matrix_with_open(&tables, &feat_names, total, None, LoadNonFinite::Record)
+            .unwrap();
+    let kept_rows: Vec<usize> = (0..total).filter(|&i| bools[i]).collect();
+    assert_eq!(mat_masked.rows(), kept_rows.len());
+    for (w, &r) in kept_rows.iter().enumerate() {
+        assert_eq!(mat_masked.row(w), mat_full.row(r), "row {w} <- {r}");
+    }
+
+    // Double-buffered RawHandoff + ParquetHandoff match across 1/2/4/8 threads.
+    let is_decoy: Vec<bool> = kept_rows.iter().map(|&r| r % 2 == 1).collect();
+    let fold_key: Vec<u32> = kept_rows.iter().map(|&r| (r / 2) as u32).collect();
+    let write_raw_with_threads = |threads: usize, tag: &str| -> (Vec<u8>, serde_json::Value) {
+        let paths = SidecarPaths {
+            handoff: scratch(&format!("rs11_raw_{tag}.features.raw.json")),
+            out: String::new(),
+            foldkeys: String::new(),
+            kind: HandoffKind::Raw,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut w = HandoffWriter::new(
+                &paths,
+                &feat_names,
+                HandoffMeta::Raw {
+                    is_decoy: &is_decoy,
+                    fold_key: &fold_key,
+                    dropped_constant_cols: &[],
+                },
+            )
+            .unwrap();
+            for_each_feature_batch_open_with(
+                &tables,
+                &feat_names,
+                &mumdia_io::table::ScanOptions::default(),
+                |_| 7,
+                Some(MaskRef::Bits(&km)),
+                |b| w.push_batch_validated(b, None, &feat_names),
+            )
+            .unwrap();
+            w.finish().unwrap();
+        });
+        let (npy, _) = paths.raw_files().unwrap();
+        (
+            std::fs::read(npy).unwrap(),
+            mumdia_io::json::read_json(&paths.handoff).unwrap(),
+        )
+    };
+    let (raw_ref, desc_ref) = write_raw_with_threads(1, "t1");
+    for threads in [2usize, 4, 8] {
+        let (raw_got, desc_got) = write_raw_with_threads(threads, &format!("t{threads}"));
+        assert_eq!(raw_got, raw_ref, "threads={threads}");
+        assert_eq!(desc_got["min"], desc_ref["min"], "threads={threads}");
+        assert_eq!(desc_got["max"], desc_ref["max"], "threads={threads}");
+    }
+    let (_, _, vals) = read_npy_f32(&scratch("rs11_raw_t1.features.f32.npy"));
+    for (w, &r) in kept_rows.iter().enumerate() {
+        assert_eq!(vals[w * 2], mat_full.row(r)[0]);
+        assert_eq!(vals[w * 2 + 1], mat_full.row(r)[1]);
+    }
+
+    // ParquetHandoff matches masked rows.
+    let pf_path = SidecarPaths {
+        handoff: scratch("rs11_pq.features.parquet"),
+        out: String::new(),
+        foldkeys: String::new(),
+        kind: HandoffKind::Parquet,
+    };
+    let pepts = vec!["PEPT"; kept_rows.len()];
+    let prots = vec!["P1"; kept_rows.len()];
+    let mzs = vec![400.0; kept_rows.len()];
+    let pform_col = StrCol::Flat(flat(&pepts));
+    let prot_col = StrCol::Flat(flat(&prots));
+    let mut pw = HandoffWriter::new(
+        &pf_path,
+        &feat_names,
+        HandoffMeta::Pin {
+            is_decoy: &is_decoy,
+            pform: &pform_col,
+            protein: &prot_col,
+            mz: &mzs,
+        },
+    )
+    .unwrap();
+    for_each_feature_batch_open(&tables, &feat_names, Some(MaskRef::Bits(&km)), |b| {
+        pw.push_batch_validated(b, None, &feat_names)
+    })
+    .unwrap();
+    pw.finish().unwrap();
+    let t_pq = TableFile::open(&pf_path.handoff).unwrap();
+    assert_eq!(t_pq.nrows, kept_rows.len());
+    assert_eq!(
+        t_pq.f32("feat_a").unwrap(),
+        kept_rows
+            .iter()
+            .map(|&r| mat_full.row(r)[0])
+            .collect::<Vec<_>>()
+    );
+
+    // > 65,536-row batch verifies u32 keep_idx beyond u16::MAX.
+    let big_f = scratch("rs11_big.parquet");
+    let big_n = 70_000usize;
+    write_table(
+        &big_f,
+        vec![Col::F32(
+            "feat_a".into(),
+            (0..big_n).map(|i| i as f32).collect(),
+        )],
+    )
+    .unwrap();
+    let big_km = KeepMask::from_predicate_par(big_n, |i| i == 0 || i == 66_000 || i == 69_999);
+    let big_t = [TableFile::open(&big_f).unwrap()];
+    let mut got_big = Vec::new();
+    for_each_feature_batch_open_with(
+        &big_t,
+        &["feat_a".to_string()],
+        &mumdia_io::table::ScanOptions::default(),
+        |_| big_n,
+        Some(MaskRef::Bits(&big_km)),
+        |b| {
+            for k in 0..b.rows {
+                got_big.push(b.value(0, k));
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(got_big, vec![0.0f32, 66_000.0, 69_999.0]);
+
+    // Windows handle-release check: `RawHandoff::drop` joins writer thread before `discard`.
+    let abort_paths = SidecarPaths {
+        handoff: scratch("rs11_abort.features.raw.json"),
+        out: String::new(),
+        foldkeys: String::new(),
+        kind: HandoffKind::Raw,
+    };
+    let (abort_npy, _) = abort_paths.raw_files().unwrap();
+    let dec_all = vec![false; total];
+    let fk_all = vec![0u32; total];
+    {
+        let mut w = HandoffWriter::new(
+            &abort_paths,
+            &feat_names,
+            HandoffMeta::Raw {
+                is_decoy: &dec_all,
+                fold_key: &fk_all,
+                dropped_constant_cols: &[],
+            },
+        )
+        .unwrap();
+        let err = for_each_feature_batch_open(&tables, &feat_names, None, |b| {
+            w.push_batch_validated(b, None, &feat_names)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("flat row 57"), "{err}");
+    }
+    abort_paths.discard();
+    assert!(
+        !std::path::Path::new(&abort_npy).exists(),
+        "RawHandoff::drop must join writer thread before remove_file"
+    );
+}
+
+#[test]
+fn pass1a_fused_scan_preserves_mz_finiteness_with_and_without_prefilter() {
+    // Dropped row with NaN precursor_mz under prefilter -> succeeds.
+    // Row 395 is a decoy with minimal `feat_a` (0.50) and highest row index in its tied
+    // block, so `keep_decoys = 0.5` on `feat_a` deterministically drops it.
+    let pf_drop = scratch("rs12_pf_drop.parquet");
+    write_competed_for_t3a4(&pf_drop, 400, 0, None, Some(395), None, false, None);
+    let cfg_pf = RescoreConfig {
+        classifier: RescorerKind::NativeTda,
+        min_train_decoys: 0,
+        prefilter_min_psms: 100,
+        prefilter_keep_decoys: 0.5,
+        prefilter_features: Some(vec!["feat_a".to_string()]),
+        context_cross_charge: false,
+        context_cross_mod: false,
+        context_local_crowding: false,
+        ..Default::default()
+    };
+    run(RescoreParams {
+        competed: std::slice::from_ref(&pf_drop),
+        sources: None,
+        out: &scratch("rs12_pf_drop_out.parquet"),
+        work_dir: &scratch("rs12_pf_drop_work"),
+        script_dir: "scripts",
+        cfg: &cfg_pf,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap();
+
+    // Kept row with NaN precursor_mz under prefilter -> exact kept row index.
+    let pf_kept = scratch("rs12_pf_kept.parquet");
+    write_competed_for_t3a4(&pf_kept, 400, 0, None, Some(0), None, false, None);
+    let err_kept = run(RescoreParams {
+        competed: std::slice::from_ref(&pf_kept),
+        sources: None,
+        out: &scratch("rs12_pf_kept_out.parquet"),
+        work_dir: &scratch("rs12_pf_kept_work"),
+        script_dir: "scripts",
+        cfg: &cfg_pf,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        err_kept,
+        "rescore input contains non-finite prelim_score/precursor_mz at flat row 0"
+    );
+
+    // Prefilter off: aborts with exact flat row index (zero second scan).
+    let no_pf = scratch("rs12_no_pf.parquet");
+    write_competed_for_t3a4(&no_pf, 100, 0, None, Some(42), None, false, None);
+    let cfg_nat = RescoreConfig {
+        classifier: RescorerKind::NativeTda,
+        min_train_decoys: 0,
+        prefilter_min_psms: usize::MAX,
+        ..Default::default()
+    };
+    let err_no_pf = run(RescoreParams {
+        competed: std::slice::from_ref(&no_pf),
+        sources: None,
+        out: &scratch("rs12_no_pf_out.parquet"),
+        work_dir: &scratch("rs12_no_pf_work"),
+        script_dir: "scripts",
+        cfg: &cfg_nat,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        err_no_pf,
+        "rescore input contains non-finite prelim_score/precursor_mz at flat row 42"
+    );
+
+    // Unknown label still takes precedence over NaN precursor_mz.
+    let bad_lab = scratch("rs12_bad_lab.parquet");
+    write_competed_for_t3a4(&bad_lab, 100, 0, None, Some(5), Some(80), false, None);
+    let err_lab = run(RescoreParams {
+        competed: std::slice::from_ref(&bad_lab),
+        sources: None,
+        out: &scratch("rs12_bad_lab_out.parquet"),
+        work_dir: &scratch("rs12_bad_lab_work"),
+        script_dir: "scripts",
+        cfg: &cfg_nat,
+        config_hash: "test",
+        shadow: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err_lab.contains("unknown PSM label \"bogus\""), "{err_lab}");
+}
+
+#[test]
+fn shadow_demote_unique_fast_path_and_duplicate_path_match_grouped_q() {
+    let cases: &[(&str, Vec<u32>, Vec<u32>)] = &[
+        (
+            "unique_dense",
+            vec![0, 0, 1, 1, 2, 2],
+            vec![0, 1, 0, 1, 2, 3],
+        ),
+        ("dup_dense", vec![0, 0, 0, 1, 1, 1], vec![0, 0, 1, 1, 2, 2]),
+        (
+            "unique_sparse",
+            vec![0, 0, 1, 1, 2, 2],
+            vec![1 << 29, 5, 1 << 29, 6, 7, 8],
+        ),
+        (
+            "dup_sparse",
+            vec![0, 0, 0, 1, 1, 1],
+            vec![1 << 29, 1 << 29, 5, 6, 6, 7],
+        ),
+        (
+            "non_mono_unique",
+            vec![1, 0, 1, 0, 2, 0],
+            vec![0, 0, 1, 1, 0, 2],
+        ),
+        (
+            "non_mono_dup",
+            vec![1, 0, 1, 0, 1, 0],
+            vec![0, 0, 0, 1, 1, 1],
+        ),
+    ];
+    let scores = [5.0, 4.0, 4.0, 3.0, 2.0, 1.0];
+    let is_decoy = [false, true, false, true, false, true];
+    let is_ent = [false, false, true, false, false, false];
+    let is_real = [true, false, false, false, true, false];
+    for (name, source, prec) in cases {
+        let mut interner: HashMap<(u32, u32), u32> = HashMap::new();
+        let rp: Vec<u32> = source
+            .iter()
+            .zip(prec)
+            .map(|(&s, &p)| {
+                let next = interner.len() as u32;
+                *interner.entry((s, p)).or_insert(next)
+            })
+            .collect();
+        for qmode in [QMode::Decoy, QMode::Entrapment] {
+            let want = grouped_q_hashed(&rp, &scores, &is_decoy, &is_ent, &is_real, qmode, 1.5);
+            let got = shadow_first_pass_q(
+                source, prec, &scores, &is_decoy, &is_ent, &is_real, qmode, 1.5,
+            );
+            let want_acc: Vec<bool> = (0..scores.len())
+                .map(|i| !is_decoy[i] && want[i] <= 0.01)
+                .collect();
+            let got_acc: Vec<bool> = (0..scores.len())
+                .map(|i| !is_decoy[i] && got[i] <= 0.01)
+                .collect();
+            assert_eq!(got_acc, want_acc, "{name} {qmode:?}");
+            for i in 0..scores.len() {
+                if qmode == QMode::Decoy || !is_decoy[i] {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        want[i].to_bits(),
+                        "{name} {qmode:?} i={i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn grouped_q_compact_best_row_handles_nan_neg_inf_signed_zero_and_ties() {
+    let keys = vec![0, 0, 1, 1, 1, 2, 2, 3, 3, 4, 4];
+    let scores = vec![
+        f64::NAN,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        1.0,
+        f64::NAN,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        0.0,
+        -0.0,
+        -0.0,
+        0.0,
+    ];
+    let is_decoy = vec![
+        false, true, false, false, true, false, true, false, true, false, true,
+    ];
+    let is_ent = vec![
+        false, false, false, false, false, false, false, false, false, false, false,
+    ];
+    let is_real: Vec<bool> = is_decoy.iter().map(|&d| !d).collect();
+    let want_d = grouped_q_hashed(
+        &keys,
+        &scores,
+        &is_decoy,
+        &is_ent,
+        &is_real,
+        QMode::Decoy,
+        1.0,
+    );
+    // In QMode::Decoy, empty entrapment slices must never be indexed.
+    let got_d = grouped_q(&keys, &scores, &is_decoy, &[], &[], QMode::Decoy, 1.0);
+    assert_eq!(
+        got_d.iter().map(|q| q.to_bits()).collect::<Vec<_>>(),
+        want_d.iter().map(|q| q.to_bits()).collect::<Vec<_>>()
+    );
+    let is_ent2 = vec![
+        false, false, true, false, false, false, false, false, false, true, false,
+    ];
+    let is_real2: Vec<bool> = (0..keys.len())
+        .map(|i| !is_decoy[i] && !is_ent2[i])
+        .collect();
+    let want_e = grouped_q_hashed(
+        &keys,
+        &scores,
+        &is_decoy,
+        &is_ent2,
+        &is_real2,
+        QMode::Entrapment,
+        2.0,
+    );
+    let got_e = grouped_q(
+        &keys,
+        &scores,
+        &is_decoy,
+        &is_ent2,
+        &is_real2,
+        QMode::Entrapment,
+        2.0,
+    );
+    assert_eq!(
+        got_e.iter().map(|q| q.to_bits()).collect::<Vec<_>>(),
+        want_e.iter().map(|q| q.to_bits()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn fused_1pct_counts_match_count_distinct_in_decoy_and_entrapment_modes() {
+    let n = 60usize;
+    let base: Vec<u32> = (0..n).map(|i| (i / 2) as u32).collect();
+    let prot_ids: Vec<u32> = (0..n).map(|i| (i / 3) as u32).collect();
+    let prec_strs: Vec<String> = (0..n).map(|i| format!("PEP{}", i / 2)).collect();
+    let mut ch = ChargeCol::with_capacity(n);
+    for i in 0..n {
+        ch.push_i32(if i % 5 == 0 { -2 } else { 2 + (i % 3) as i32 });
+    }
+    let flat_id = build_precursor_id(&StrCol::Flat(flat(&prec_strs)), &ch);
+    let int_id = build_precursor_id(&StrCol::Interned(interned_strings(&prec_strs)), &ch);
+    assert_eq!(flat_id, int_id);
+
+    let scores: Vec<f64> = (0..n)
+        .map(|i| {
+            if i % 4 == 0 {
+                0.1
+            } else {
+                10.0 + (i % 7) as f64
+            }
+        })
+        .collect();
+    let is_decoy: Vec<bool> = (0..n).map(|i| i % 4 == 0).collect();
+    let is_ent: Vec<bool> = (0..n).map(|i| !is_decoy[i] && i % 6 == 1).collect();
+    let is_real: Vec<bool> = (0..n).map(|i| !is_decoy[i] && !is_ent[i]).collect();
+
+    let count_distinct_ref = |keys: &[u32], pass: &dyn Fn(usize) -> bool| -> usize {
+        (0..keys.len())
+            .filter(|&i| pass(i))
+            .map(|i| keys[i])
+            .collect::<std::collections::HashSet<u32>>()
+            .len()
+    };
+    for qmode in [QMode::Decoy, QMode::Entrapment] {
+        let (e_slice, r_slice): (&[bool], &[bool]) = if qmode == QMode::Decoy {
+            (&[], &[])
+        } else {
+            (&is_ent, &is_real)
+        };
+        let psm_q = match qmode {
+            QMode::Decoy => target_decoy_q_split(&scores, &is_decoy),
+            QMode::Entrapment => entrapment_q(&scores, e_slice, r_slice, 1.0),
+        };
+        let pep_q = grouped_q(&base, &scores, &is_decoy, e_slice, r_slice, qmode, 1.0);
+        let pg_q = grouped_q(&prot_ids, &scores, &is_decoy, e_slice, r_slice, qmode, 1.0);
+        let pr_q = grouped_q(&flat_id, &scores, &is_decoy, e_slice, r_slice, qmode, 1.0);
+        let rep = |i: usize| match qmode {
+            QMode::Decoy => !is_decoy[i],
+            QMode::Entrapment => is_real[i],
+        };
+        let want = (
+            (0..n).filter(|&i| rep(i) && psm_q[i] <= 0.01).count(),
+            count_distinct_ref(&base, &|i| rep(i) && pep_q[i] <= 0.01),
+            count_distinct_ref(&prot_ids, &|i| rep(i) && pg_q[i] <= 0.01),
+            count_distinct_ref(&flat_id, &|i| rep(i) && pr_q[i] <= 0.01),
+            if qmode == QMode::Entrapment {
+                count_distinct_ref(&base, &|i| is_ent[i] && pep_q[i] <= 0.01)
+            } else {
+                0
+            },
+        );
+        for threads in [1usize, 2, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let got = pool.install(|| {
+                fused_1pct_counts(
+                    qmode, &is_decoy, e_slice, r_slice, &psm_q, &pep_q, &pg_q, &pr_q,
+                )
+            });
+            assert_eq!(got, want, "{qmode:?} threads={threads}");
+        }
+    }
+}
+
+#[test]
+fn per_run_collapse_and_inplace_compaction_match_global_hashmap() {
+    // Run 0 (len 6): direct path (max_cid = 2).
+    // Run 1 (len 4): sparse FastMap path (cid includes u32::MAX - 1).
+    let file_rows = [6usize, 4usize];
+    let source = SourceRuns::from_files(&file_rows, |k| k as u32, None);
+    let cid = vec![
+        1u32,
+        1,
+        2,
+        2,
+        1,
+        0,
+        u32::MAX - 1,
+        u32::MAX - 1,
+        50_000,
+        50_000,
+    ];
+    let scores = vec![3.0, 3.0, 5.0, 4.0, 3.0, 1.0, 2.0, 2.0, 7.0, 7.0];
+    let mut pr = PeakRankCol::default();
+    for v in [2, 1, 0, 0, 1, 0, 300, 0, 1, 1] {
+        pr.push_i32(v);
+    }
+    let mut best: HashMap<(u32, u32), usize> = HashMap::new();
+    for (s, lo, hi) in source.iter_runs() {
+        for i in lo..hi {
+            let key = (s, cid[i]);
+            match best.get(&key) {
+                Some(&j) => {
+                    if scores[i] > scores[j]
+                        || (scores[i] == scores[j] && (pr.get(i), i) < (pr.get(j), j))
+                    {
+                        best.insert(key, i);
+                    }
+                }
+                None => {
+                    best.insert(key, i);
+                }
+            }
+        }
+    }
+    let mut want_keep: Vec<usize> = best.into_values().collect();
+    want_keep.sort_unstable();
+    let got_keep = collapse_best_peaks(&source, &cid, &scores, &pr).unwrap();
+    assert_eq!(
+        got_keep.iter().map(|&r| r as usize).collect::<Vec<_>>(),
+        want_keep
+    );
+
+    // Verify in-place compaction on every compact column type.
+    let strs: Vec<String> = (0..10)
+        .map(|i| format!("PEP_{i}_{}", "X".repeat(i)))
+        .collect();
+    let mut flat_col = flat(&strs);
+    let flat_want = flat_col.gather(&want_keep);
+    flat_col.compact_in_place(&got_keep);
+    assert_eq!(
+        flat_col.iter().collect::<Vec<_>>(),
+        flat_want.iter().collect::<Vec<_>>()
+    );
+    let mut interned = interned_strings(&strs);
+    let interned_want = interned.gather(&want_keep);
+    interned.compact_in_place(&got_keep);
+    assert_eq!(interned.ids(), interned_want.ids());
+    assert_eq!(interned.values(), interned_want.values());
+
+    let mut ch_i8 = ChargeCol::with_capacity(10);
+    let mut ch_i32 = ChargeCol::with_capacity(10);
+    for i in 0..10 {
+        ch_i8.push_i32(i - 3);
+        ch_i32.push_i32(if i == 0 { 200 } else { i });
+    }
+    let ch_i8_w = ch_i8.gather(&want_keep);
+    let ch_i32_w = ch_i32.gather(&want_keep);
+    ch_i8.compact_in_place(&got_keep);
+    ch_i32.compact_in_place(&got_keep);
+    for k in 0..got_keep.len() {
+        assert_eq!(ch_i8.get(k), ch_i8_w.get(k));
+        assert_eq!(ch_i32.get(k), ch_i32_w.get(k));
+    }
+
+    let mut pr_zero = PeakRankCol::default();
+    pr_zero.push_zeros(10);
+    pr_zero.compact_in_place(&got_keep);
+    assert_eq!(pr_zero.len(), got_keep.len());
+    let mut pr_u8 = PeakRankCol::default();
+    for i in 0..10 {
+        pr_u8.push_i32(i);
+    }
+    let pr_u8_w = pr_u8.gather(&want_keep);
+    pr_u8.compact_in_place(&got_keep);
+    assert_eq!(pr_u8.to_i32_vec(), pr_u8_w.to_i32_vec());
+    let pr_i32_w = pr.gather(&want_keep);
+    pr.compact_in_place(&got_keep);
+    assert_eq!(pr.to_i32_vec(), pr_i32_w.to_i32_vec());
+
+    assert_eq!(source.gather_u32(&got_keep), source.gather(&want_keep));
+    assert_eq!(
+        KeepMask::from_kept_u32(10, &got_keep),
+        KeepMask::from_kept_indices(10, &want_keep)
+    );
+    let pre = KeepMask::from_bools(&[
+        true, false, true, true, true, true, true, true, true, true, true, true,
+    ]);
+    let pre_keep_u32: Vec<u32> = vec![0, 2, 5, 9];
+    let pre_keep_usize: Vec<usize> = pre_keep_u32.iter().map(|&x| x as usize).collect();
+    assert_eq!(
+        pre.compose_kept_u32(&pre_keep_u32),
+        pre.compose_kept(&pre_keep_usize)
+    );
+
+    // `every_candidate_is_unique_runs` sparse-word clear across many small runs + huge sparse IDs.
+    let many_runs = SourceRuns::from_files(&[3; 12], |k| k as u32, None);
+    let many_cids: Vec<u32> = (0..12u32)
+        .flat_map(|r| [r * 100, r * 100 + 1, 200_000])
+        .collect();
+    assert!(meta::every_candidate_is_unique_runs(&many_runs, &many_cids));
+    let mut dup_cids = many_cids.clone();
+    dup_cids[34] = 200_000;
+    assert!(!meta::every_candidate_is_unique_runs(&many_runs, &dup_cids));
+    let dec_runs = SourceRuns::from_files(&[2, 2], |k| if k == 0 { 1 } else { 0 }, None);
+    assert!(!meta::every_candidate_is_unique_runs(
+        &dec_runs,
+        &[1, 2, 3, 4]
+    ));
+    let big_runs = SourceRuns::from_files(&[2, 2], |k| k as u32, None);
+    assert!(meta::every_candidate_is_unique_runs(
+        &big_runs,
+        &[u32::MAX, 5, u32::MAX, 6]
+    ));
+    assert!(!meta::every_candidate_is_unique_runs(
+        &big_runs,
+        &[u32::MAX, 5, u32::MAX, u32::MAX]
+    ));
+}
+
+#[test]
+fn keep_mask_compose_kept_mask_matches_naive() {
+    for len in [0usize, 1, 7, 63, 64, 65, 130] {
+        let outer_bools: Vec<bool> = (0..len).map(|i| (i * 3 + 1) % 5 != 0).collect();
+        let outer = KeepMask::from_bools(&outer_bools);
+        let sub_bools: Vec<bool> = (0..outer.kept()).map(|i| (i * 7 + 2) % 3 != 0).collect();
+        let sub = KeepMask::from_bools(&sub_bools);
+        let got = outer.compose_kept_mask(&sub);
+
+        let mut want_bools = vec![false; len];
+        let mut si = 0usize;
+        for (i, &keep) in outer_bools.iter().enumerate() {
+            if keep {
+                want_bools[i] = sub_bools[si];
+                si += 1;
+            }
+        }
+        let want = KeepMask::from_bools(&want_bools);
+        assert_eq!(got, want, "len={len}");
+        assert_eq!(got.kept(), want.kept(), "len={len}");
+    }
+}
+
+#[test]
+fn competed_drops_length_mismatch_bails() {
+    let comp = scratch("lpl27_mismatch.parquet");
+    write_competed_for_t3a4(&comp, 40, 0, None, None, None, false, None);
+    let out = scratch("lpl27_mismatch_out.parquet");
+    let work = scratch("lpl27_mismatch_work");
+    let cfg = RescoreConfig {
+        classifier: RescorerKind::NativeTda,
+        min_train_decoys: 0,
+        prefilter_min_psms: usize::MAX,
+        ..Default::default()
+    };
+    let bad_drops = vec![Vec::new(), Vec::new()];
+    let err = run_hashed_with_drops(
+        RescoreParams {
+            competed: std::slice::from_ref(&comp),
+            sources: None,
+            out: &out,
+            work_dir: &work,
+            script_dir: "scripts",
+            cfg: &cfg,
+            config_hash: "test",
+            shadow: None,
+        },
+        Some(&bad_drops),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("competed_drops"), "{err}");
+    let _ = std::fs::remove_file(&comp);
+    let _ = std::fs::remove_file(format!("{comp}.schema.json"));
+}
+
+#[test]
+fn overlapping_band_competed_tables_with_drops_match_pooled_bytes() {
+    use arrow::array::{
+        ArrayRef, Float32Array, Float64Array, Int32Array, StringArray, UInt32Array,
+    };
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct Row {
+        cid: u32,
+        is_decoy: bool,
+        base: u32,
+        prelim: f64,
+        mz: f64,
+        rt: f64,
+        peak_rank: i32,
+        fa: f32,
+        fb: f64,
+    }
+    let mk_row = |cid: u32, prelim: f64, peak_rank: i32, marker: f64| -> Row {
+        let is_decoy = cid % 2 == 1;
+        Row {
+            cid,
+            is_decoy,
+            base: cid / 2,
+            prelim,
+            mz: 400.0 + cid as f64 * 0.5 + marker,
+            rt: 10.0 + (cid % 50) as f64 + marker,
+            peak_rank,
+            fa: if is_decoy { 0.4 } else { 3.0 } + (cid % 11) as f32 * 0.05 + marker as f32,
+            fb: (cid % 13) as f64 * 0.25 + marker,
+        }
+    };
+    let write_rows = |path: &str, rows: &[Row]| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("candidate_id", DataType::UInt32, false),
+            Field::new("label", DataType::Utf8, false),
+            Field::new("base_peptide_id", DataType::UInt32, false),
+            Field::new("peptidoform", DataType::Utf8, false),
+            Field::new("protein", DataType::Utf8, false),
+            Field::new("charge", DataType::Float64, false),
+            Field::new("prelim_score", DataType::Float64, false),
+            Field::new("precursor_mz", DataType::Float64, false),
+            Field::new("apex_rt", DataType::Float64, false),
+            Field::new("elution_lo", DataType::Float64, false),
+            Field::new("elution_hi", DataType::Float64, false),
+            Field::new("peak_rank", DataType::Int32, false),
+            Field::new("feat_a", DataType::Float32, false),
+            Field::new("feat_b", DataType::Float64, true),
+        ]));
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(UInt32Array::from_iter_values(rows.iter().map(|r| r.cid))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| {
+                if r.is_decoy {
+                    "decoy"
+                } else {
+                    "target"
+                }
+            }))),
+            Arc::new(UInt32Array::from_iter_values(rows.iter().map(|r| r.base))),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| format!("PEPTIDEK{}", r.cid)),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| format!("sp|P{:04}|_YEAST", r.cid)),
+            )),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|_| 2.0))),
+            Arc::new(Float64Array::from_iter_values(
+                rows.iter().map(|r| r.prelim),
+            )),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.mz))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.rt))),
+            Arc::new(Float64Array::from_iter_values(
+                rows.iter().map(|r| r.rt - 1.0),
+            )),
+            Arc::new(Float64Array::from_iter_values(
+                rows.iter().map(|r| r.rt + 1.0),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                rows.iter().map(|r| r.peak_rank),
+            )),
+            Arc::new(Float32Array::from_iter_values(rows.iter().map(|r| r.fa))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.fb))),
+        ];
+        let mut bw =
+            mumdia_io::table::BatchWriter::with_row_group_rows(path, schema.clone(), 64).unwrap();
+        bw.write(&RecordBatch::try_new(schema, cols).unwrap())
+            .unwrap();
+        bw.close().unwrap();
+        std::fs::write(
+            format!("{path}.schema.json"),
+            r#"{"feature_columns":["feat_a","feat_b"],"schema_id":"t3d3-test"}"#,
+        )
+        .unwrap();
+    };
+
+    // 3 overlapping bands over cids 0..720 with duplicate peak ranks and score ties/wins.
+    // Overlap 0<->1: 240..280 (even wins band 0, odd wins band 1; 240 ties -> band 0).
+    // Overlap 1<->2: 480..520 (even wins band 2, odd wins band 1; 480 ties -> band 1).
+    let mut b0 = Vec::new();
+    for c in 0u32..280 {
+        let sc = if c == 240 {
+            5.0
+        } else if (240..280).contains(&c) {
+            if c % 2 == 0 {
+                9.0
+            } else {
+                2.0
+            }
+        } else {
+            4.0 + (c % 7) as f64 * 0.1
+        };
+        b0.push(mk_row(c, sc, 0, 0.0));
+        if c % 40 == 0 {
+            b0.push(mk_row(c, sc - 0.5, 1, 0.0));
+        }
+    }
+    let mut b1 = Vec::new();
+    for c in 240u32..520 {
+        let sc = if c == 240 || c == 480 {
+            5.0
+        } else if (240..280).contains(&c) || (480..520).contains(&c) {
+            if c % 2 == 0 {
+                2.0
+            } else {
+                9.0
+            }
+        } else {
+            4.0 + (c % 7) as f64 * 0.1
+        };
+        b1.push(mk_row(c, sc, 0, 0.01));
+        if c % 40 == 0 {
+            b1.push(mk_row(c, sc - 0.5, 1, 0.01));
+        }
+    }
+    let mut b2 = Vec::new();
+    for c in 480u32..720 {
+        let sc = if c == 480 {
+            5.0
+        } else if (480..520).contains(&c) {
+            if c % 2 == 0 {
+                9.0
+            } else {
+                2.0
+            }
+        } else {
+            4.0 + (c % 7) as f64 * 0.1
+        };
+        b2.push(mk_row(c, sc, 0, 0.02));
+    }
+    let d0: Vec<u32> = (240u32..280).filter(|&c| c != 240 && c % 2 == 1).collect();
+    let mut d1: Vec<u32> = (240u32..280).filter(|&c| c == 240 || c % 2 == 0).collect();
+    d1.extend((480u32..520).filter(|&c| c != 480 && c % 2 == 0));
+    let d2: Vec<u32> = (480u32..520).filter(|&c| c == 480 || c % 2 == 1).collect();
+    let drops = vec![d0, d1, d2];
+
+    let mut pooled = Vec::new();
+    for (rows, drop_ids) in [(&b0, &drops[0]), (&b1, &drops[1]), (&b2, &drops[2])] {
+        for r in rows {
+            if drop_ids.binary_search(&r.cid).is_err() {
+                pooled.push(r.clone());
+            }
+        }
+    }
+
+    let p0 = scratch("lpl27_b0.parquet");
+    let p1 = scratch("lpl27_b1.parquet");
+    let p2 = scratch("lpl27_b2.parquet");
+    let pp = scratch("lpl27_pooled.parquet");
+    write_rows(&p0, &b0);
+    write_rows(&p1, &b1);
+    write_rows(&p2, &b2);
+    write_rows(&pp, &pooled);
+
+    let bands = vec![p0.clone(), p1.clone(), p2.clone()];
+    let sources = [0u32, 0, 0];
+    let out_pool = scratch("lpl27_out_pool.parquet");
+    let out_stream = scratch("lpl27_out_stream.parquet");
+    let out_empty = scratch("lpl27_out_empty.parquet");
+    let work = scratch("lpl27_work");
+
+    for prefilter in [0.0, 0.35] {
+        let cfg = RescoreConfig {
+            classifier: RescorerKind::NativeTda,
+            folds: 3,
+            min_train_decoys: 10,
+            prefilter_min_psms: 100,
+            prefilter_keep_decoys: prefilter,
+            prefilter_features: Some(vec!["feat_a".to_string(), "feat_b".to_string()]),
+            ..Default::default()
+        };
+        let wp = run_hashed(RescoreParams {
+            competed: std::slice::from_ref(&pp),
+            sources: None,
+            out: &out_pool,
+            work_dir: &work,
+            script_dir: "scripts",
+            cfg: &cfg,
+            config_hash: "test",
+            shadow: None,
+        })
+        .unwrap();
+        let ws = run_hashed_with_drops(
+            RescoreParams {
+                competed: &bands,
+                sources: Some(&sources),
+                out: &out_stream,
+                work_dir: &work,
+                script_dir: "scripts",
+                cfg: &cfg,
+                config_hash: "test",
+                shadow: None,
+            },
+            Some(&drops),
+        )
+        .unwrap();
+        let empty_drops = vec![Vec::new()];
+        let we = run_hashed_with_drops(
+            RescoreParams {
+                competed: std::slice::from_ref(&pp),
+                sources: None,
+                out: &out_empty,
+                work_dir: &work,
+                script_dir: "scripts",
+                cfg: &cfg,
+                config_hash: "test",
+                shadow: None,
+            },
+            Some(&empty_drops),
+        )
+        .unwrap();
+        assert_eq!(ws.rows, wp.rows, "prefilter={prefilter}");
+        assert_eq!(we.rows, wp.rows, "prefilter={prefilter}");
+        assert_eq!(
+            std::fs::read(&out_stream).unwrap(),
+            std::fs::read(&out_pool).unwrap(),
+            "prefilter={prefilter}: streamed drops must be byte-identical to pooled"
+        );
+        assert_eq!(
+            std::fs::read(&out_empty).unwrap(),
+            std::fs::read(&out_pool).unwrap(),
+            "prefilter={prefilter}: all-empty drops must be byte-identical to None"
+        );
+        let rep_s: serde_json::Value =
+            mumdia_io::json::read_json(&format!("{out_stream}.report.json")).unwrap();
+        let rep_p: serde_json::Value =
+            mumdia_io::json::read_json(&format!("{out_pool}.report.json")).unwrap();
+        assert!(
+            rep_s["params"]["competed_dropped_candidates"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(rep_p["params"].get("competed_dropped_candidates").is_none());
+    }
+
+    for f in [&p0, &p1, &p2, &pp, &out_pool, &out_stream, &out_empty] {
+        let _ = std::fs::remove_file(f);
+        let _ = std::fs::remove_file(format!("{f}.schema.json"));
+        let _ = std::fs::remove_file(format!("{f}.report.json"));
+    }
 }

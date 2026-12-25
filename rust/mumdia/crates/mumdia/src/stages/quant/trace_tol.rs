@@ -120,11 +120,11 @@ fn widen_store(
                 return (None, 0, 0);
             };
             let (lo, hi) = (store.axis_off[a as usize], store.axis_off[a as usize + 1]);
-            let cur = store.inten(r);
+            let tr = store.trace(r);
             let target = frag_mz[r] * factor;
             let (mut out, mut filled, mut unlocated) = (None::<Vec<f32>>, 0u64, 0u64);
             for k in 0..hi - lo {
-                if cur.get(k).is_some_and(|&v| v != 0.0) {
+                if tr.get(k).is_some_and(|v| v != 0.0) {
                     continue;
                 }
                 let Some(s) = scan_of[lo + k] else {
@@ -133,11 +133,11 @@ fn widen_store(
                 };
                 if let Some(v) = wide_peak(&scans[s as usize].peaks, target, tol_ppm, wide) {
                     let o = out.get_or_insert_with(|| {
-                        if cur.is_empty() {
-                            vec![0.0; hi - lo]
-                        } else {
-                            cur.to_vec()
+                        let mut buf = vec![0.0f32; hi - lo];
+                        if tr.len > 0 {
+                            buf[tr.offset..tr.offset + tr.vals.len()].copy_from_slice(tr.vals);
                         }
+                        buf
                     });
                     o[k] = v;
                     filled += 1;
@@ -153,18 +153,29 @@ fn widen_store(
         ..Default::default()
     };
     let mut out = ChromStore::new();
+    let mut dense_tmp: Vec<f32> = Vec::new();
     for (r, (trace, filled, unlocated)) in per.iter().enumerate() {
         w.samples_filled += filled;
         w.samples_unlocated += unlocated;
-        let (rt, it) = match (trace, axis_of(r)) {
+        match (trace, axis_of(r)) {
             (Some(t), Some(a)) => {
                 w.rows_filled += 1;
                 w.rows_given_a_trace += u64::from(store.axis_id[r] == NO_AXIS);
-                (store.axis(a), &t[..])
+                out.push(store.cid[r], store.name(r), store.pred[r], store.axis(a), t)?;
             }
-            _ => (store.rt(r), store.inten(r)),
-        };
-        out.push(store.cid[r], store.name(r), store.pred[r], rt, it)?;
+            _ => {
+                let rt = store.rt(r);
+                let tr = store.trace(r);
+                dense_tmp.clear();
+                if !rt.is_empty() {
+                    dense_tmp.resize(rt.len(), 0.0);
+                    if tr.len > 0 {
+                        dense_tmp[tr.offset..tr.offset + tr.vals.len()].copy_from_slice(tr.vals);
+                    }
+                }
+                out.push(store.cid[r], store.name(r), store.pred[r], rt, &dense_tmp)?;
+            }
+        }
     }
     Ok((out, w))
 }
@@ -432,7 +443,9 @@ mod tests {
             scan(12.0, &[(at(2.0 + 13.0), 99.0)]),
         ];
         let fmz = [500.0, 600.0, 500.0];
-        let (out, w) = widen_store(&store, &fmz, &scans, 10.0, 2.0, 1.5, &BTreeSet::new()).unwrap();
+        let (mut out, w) =
+            widen_store(&store, &fmz, &scans, 10.0, 2.0, 1.5, &BTreeSet::new()).unwrap();
+        out.expand_trimmed_in_place();
         // y1: the zero at 11 s takes the +13 ppm peak; 5.0 and 6.0 stay.
         assert_eq!(out.inten(0), &[5.0, 8.0, 6.0]);
         // y2: a trace on the candidate's grid, its one peak inside 15 ppm at 11 s.

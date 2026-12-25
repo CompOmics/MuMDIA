@@ -307,11 +307,10 @@ pub fn run(p: RunParams) -> Result<()> {
     // `features.im_features = auto` resolves on the one TIMS predicate, decided from the
     // raw dispatch before anything is converted, as the library-build keys are. Every stage
     // then sees `on` or `off`, and the manifest records what ran.
-    resolved.resolve_im_features(crate::instrument::input_has_im(p.mzml));
+    let has_im = crate::instrument::input_has_im(p.mzml);
+    resolved.resolve_im_features(has_im);
     // `extract.prec_tol_ppm` unset is 10 ppm on a diaPASEF `.d`, recorded as such.
-    resolved.resolve_prec_tol_ppm(crate::instrument::input_has_im(p.mzml));
-    // `search_seed.rt_prior = auto` is `soft` on a diaPASEF `.d`, `off` otherwise.
-    resolved.resolve_seed_rt_prior(crate::instrument::input_has_im(p.mzml));
+    resolved.resolve_prec_tol_ppm(has_im);
     // `convert.tdf_min_points = "auto"` resolves on the run's MS2 load, before hashing.
     let tdf_min_points_auto = crate::stages::convert::resolve_tdf_min_points(
         &mut resolved,
@@ -329,6 +328,17 @@ pub fn run(p: RunParams) -> Result<()> {
         p.lib_precursors.is_some(),
         "run",
     )?;
+    // `groups.window_groups = "auto"` resolves before `resolve_seed_rt_prior` so an
+    // automatically grouped run turns off the default seed RT prior cleanly.
+    crate::groups::resolve_window_groups(
+        &mut resolved,
+        &[p.mzml.to_string()],
+        p.lib_precursors,
+        p.fasta,
+        "run",
+    )?;
+    // `search_seed.rt_prior = auto` is `soft` on an ungrouped diaPASEF `.d`, `off` otherwise.
+    resolved.resolve_seed_rt_prior(has_im);
     crate::stages::retrace::refuse_inputs_without_raw_events(&resolved, &[p.mzml])?;
     // `quant.trace_tol_scale = "auto"` resolves after the scanning-quadrupole analysis and
     // before the refusals and the hash: 1.4 for a 3D experiment under the signal-to-noise
@@ -627,165 +637,167 @@ pub fn run(p: RunParams) -> Result<()> {
     // search's under `rt_im_train.bootstrap_im_mass_anchors`), for localise; `None`: the
     // seed's.
     let mut extract_mass_cal: Option<String> = None;
-    let (seed, lib_p, psms, chrom, competed, grouped_rt_model) = if cfg.groups.window_groups > 1 {
-        let pooled = run_groups::run(run_groups::GroupRun {
-            cfg,
-            config_hash: &ch,
-            converted: &co,
-            lib_precursors: &lib_p,
-            lib_fragments: &lib_f,
-            out_dir: p.out_dir,
-            man: Some(&mut man),
-            shared_bands: None,
-            mh_heads,
-            library_input: p.lib_precursors.is_some(),
-            // A single run re-predicts nothing before banding.
-            library_irt_repredicted: false,
-            slices_from: None,
-            irt_placeholder: rt_placeholder,
-        })?;
-        (
-            pooled.seed,
-            lib_p.clone(),
-            pooled.psms,
-            pooled.chromatograms,
-            pooled.competed,
-            Some(pooled.rt_model),
-        )
-    } else {
-        let seed = d("seed_psms.parquet");
-        // Ungrouped: the seed and the extract below are the only readers of the
-        // spectra. Whether the seed's MS2 decode is lent on to extract depends on what
-        // runs between them. A DeepLC step (multi-head calibration, fine-tune or
-        // re-prediction) is where the tallest sidecar of a single run sits, and holding
-        // the scans (~1 GB) across it would add them to the process-tree peak, so then
-        // each stage decodes its own and drops it. Without one, only rt-im-train runs in
-        // between, which holds far less than extract does with the scans resident
-        // anyway, so the decode is kept and lent: one MS2 decode per run instead of two.
-        let rt_sidecar = mh_heads > 0
-            || cfg.rt_im_train.finetune_deeplc
-            || cfg.rt_im_train.repredicts_library_irt(
-                p.lib_precursors.is_some(),
-                cfg.predict_frag.deeplc_python.is_some(),
-            );
-        info!(stage = %"search-seed", "run: stage start");
-        let (w, seed_ms2) = search_seed::run_returning_scans(search_seed::SearchSeedParams {
-            observed_im_q: cfg.rt_im_train.seed_observed_im_q(),
-            anchor_ladder: cfg.rt_im_train.seed_anchor_ladder(),
-            precursor_span: None,
-            fragment_offset: None,
-            ms2_scans: None,
-            emit_calibrants: false,
-            library: None,
-            ms2: &co.ms2,
-            library_precursors: &lib_p,
-            library_fragments: &lib_f,
-            out: &seed,
-            cfg: &cfg.search_seed,
-            bucket_size: cfg.extract.bucket_size,
-        })?;
-        man.record(w.record(
-            artifact::SEED_PSMS.0,
-            search_seed::seed_schema(&seed)?,
-            &seed,
-            "search-seed",
-            &ch,
-        ));
-        // Consumed here either way: kept for extract, or freed now, before any sidecar.
-        // (A conditional move would leave the scans alive to the end of this block.)
-        // Only on extract's fragindex matcher: the bucketed one builds a sorted copy of
-        // every library fragment in its load, and extract keeps its decode out of that
-        // transient for the same reason, so scans held from the seed would put it back.
-        let lend = !rt_sidecar
-            && matches!(
-                cfg.extract.matcher,
-                mumdia_core::config::MatcherKind::Fragindex
-            );
-        let lent_ms2: Option<Vec<mumdia_core::types::Ms2Scan>> = seed_ms2.filter(|_| lend);
+    let (seed, lib_p, psms, psms_bands, chrom, competed, competed_drops, grouped_rt_model) =
+        if cfg.groups.window_groups > 1 {
+            let pooled = run_groups::run(run_groups::GroupRun {
+                cfg,
+                config_hash: &ch,
+                converted: &co,
+                lib_precursors: &lib_p,
+                lib_fragments: &lib_f,
+                out_dir: p.out_dir,
+                man: Some(&mut man),
+                shared_bands: None,
+                mh_heads,
+                library_input: p.lib_precursors.is_some(),
+                // A single run re-predicts nothing before banding.
+                library_irt_repredicted: false,
+                slices_from: None,
+                irt_placeholder: rt_placeholder,
+                pool_shared: false,
+                may_delete_slices: true,
+            })?;
+            (
+                pooled.seed,
+                lib_p.clone(),
+                pooled.psms,
+                pooled.psms_bands,
+                pooled.chromatograms,
+                pooled.competed,
+                pooled.competed_drops,
+                Some(pooled.rt_model),
+            )
+        } else {
+            let seed = d("seed_psms.parquet");
+            // Ungrouped: the seed and the extract below are the only readers of the
+            // spectra. Whether the seed's MS2 decode is lent on to extract depends on what
+            // runs between them and on the footer-estimated MS2 footprint (`chain::should_lend_ms2`).
+            // A DeepLC step (multi-head calibration, fine-tune or re-prediction) is where the
+            // tallest sidecar of a single run sits, and holding the scans across it would add them
+            // to the process-tree peak, so then each stage streams/decodes its own and drops it.
+            // Decided before `search-seed` so non-lending runs stream MS2 without retaining an
+            // `Ms2Run`.
+            let rt_sidecar = mh_heads > 0
+                || cfg.rt_im_train.finetune_deeplc
+                || cfg.rt_im_train.repredicts_library_irt(
+                    p.lib_precursors.is_some(),
+                    cfg.predict_frag.deeplc_python.is_some(),
+                );
+            let lend = chain::should_lend_ms2(cfg, &co.ms2, rt_sidecar);
+            info!(stage = %"search-seed", "run: stage start");
+            let seed_params = search_seed::SearchSeedParams {
+                observed_im_q: cfg.rt_im_train.seed_observed_im_q(),
+                anchor_ladder: cfg.rt_im_train.seed_anchor_ladder(),
+                precursor_span: None,
+                fragment_offset: None,
+                ms2_scans: None,
+                emit_calibrants: false,
+                library: None,
+                ms2: &co.ms2,
+                library_precursors: &lib_p,
+                library_fragments: &lib_f,
+                out: &seed,
+                cfg: &cfg.search_seed,
+                bucket_size: cfg.extract.bucket_size,
+            };
+            let (w, lent_ms2) = if lend {
+                search_seed::run_returning_run(seed_params)?
+            } else {
+                (search_seed::run_hashed(seed_params)?, None)
+            };
+            man.record(w.record(
+                artifact::SEED_PSMS.0,
+                search_seed::seed_schema(&seed)?,
+                &seed,
+                "search-seed",
+                &ch,
+            ));
 
-        // The RT library: a multi-head calibration or fine-tune of the base library on
-        // this run's seed, or the base-model re-prediction of an imported library
-        // (`chain::adapt_rt_library`, shared with `run-experiment`). The seed is
-        // iRT-independent, so it was computed above on the base library.
-        let base_irt = p
-            .lib_precursors
-            .is_some()
-            .then(|| chain::BaseIrt::new(d("fragment_library_precursors_deeplc.parquet")));
-        let adapted = chain::adapt_rt_library(chain::AdaptParams {
-            cfg,
-            config_hash: &ch,
-            lib_p_base: &lib_p,
-            lib_f: &lib_f,
-            converted: &co,
-            seed: &seed,
-            out_dir: p.out_dir,
-            mh_heads,
-            shared_rt_lib: None,
-            irt_placeholder: rt_placeholder,
-            threads: rayon::current_num_threads(),
-            base_irt: base_irt.as_ref(),
-        })?;
-        if let Some((rows, path)) = &adapted.refit_anchors {
-            search_refit = true;
-            man.record(record_artifact(
-                artifact::RT_BOOTSTRAP_ANCHORS.0,
-                artifact::RT_BOOTSTRAP_ANCHORS,
-                path,
-                *rows,
-                "rt-bootstrap",
-                &ch,
-            )?);
-        }
-        // The adapted precursor table is what RT calibration and extraction read, so it
-        // replaces the library's manifest entry.
-        if let Some(step) = adapted.step {
-            man.record(record_artifact(
-                artifact::FRAGMENT_LIBRARY_PRECURSORS.0,
-                crate::stages::predict_frag::precursors_schema(&adapted.lib)?,
-                &adapted.lib,
-                mumdia_io::table::nrows(&adapted.lib)?,
-                step.stage(),
-                &ch,
-            )?);
-        }
-        rt_step = adapted.step;
-        if p.lib_precursors.is_some()
-            && cfg.rt_im_train.library_irt == mumdia_core::config::LibraryIrt::Auto
-            && cfg.predict_frag.deeplc_python.is_none()
-        {
-            warn!(
-                "run: keeping the imported library iRT because no predict_frag.deeplc_python \
+            // The RT library: a multi-head calibration or fine-tune of the base library on
+            // this run's seed, or the base-model re-prediction of an imported library
+            // (`chain::adapt_rt_library`, shared with `run-experiment`). The seed is
+            // iRT-independent, so it was computed above on the base library.
+            let base_irt = p
+                .lib_precursors
+                .is_some()
+                .then(|| chain::BaseIrt::new(d("fragment_library_precursors_deeplc.parquet")));
+            let adapted = chain::adapt_rt_library(chain::AdaptParams {
+                cfg,
+                config_hash: &ch,
+                lib_p_base: &lib_p,
+                lib_f: &lib_f,
+                converted: &co,
+                seed: &seed,
+                out_dir: p.out_dir,
+                mh_heads,
+                shared_rt_lib: None,
+                irt_placeholder: rt_placeholder,
+                threads: rayon::current_num_threads(),
+                base_irt: base_irt.as_ref(),
+            })?;
+            if let Some((rows, path)) = &adapted.refit_anchors {
+                search_refit = true;
+                man.record(record_artifact(
+                    artifact::RT_BOOTSTRAP_ANCHORS.0,
+                    artifact::RT_BOOTSTRAP_ANCHORS,
+                    path,
+                    *rows,
+                    "rt-bootstrap",
+                    &ch,
+                )?);
+            }
+            // The adapted precursor table is what RT calibration and extraction read, so it
+            // replaces the library's manifest entry.
+            if let Some(step) = adapted.step {
+                man.record(record_artifact(
+                    artifact::FRAGMENT_LIBRARY_PRECURSORS.0,
+                    crate::stages::predict_frag::precursors_schema(&adapted.lib)?,
+                    &adapted.lib,
+                    mumdia_io::table::nrows(&adapted.lib)?,
+                    step.stage(),
+                    &ch,
+                )?);
+            }
+            rt_step = adapted.step;
+            if p.lib_precursors.is_some()
+                && cfg.rt_im_train.library_irt == mumdia_core::config::LibraryIrt::Auto
+                && cfg.predict_frag.deeplc_python.is_none()
+            {
+                warn!(
+                    "run: keeping the imported library iRT because no predict_frag.deeplc_python \
                      is configured; configure one to re-predict with DeepLC, or set \
                      rt_im_train.library_irt = library to silence this"
-            );
-        }
-        let lib_p = adapted.lib;
+                );
+            }
+            let lib_p = adapted.lib;
 
-        let out = chain::extract_to_compete(chain::ChainParams {
-            cfg,
-            config_hash: &ch,
-            lib_p: &lib_p,
-            lib_f: &lib_f,
-            converted: &co,
-            seed: &seed,
-            out_dir: p.out_dir,
-            lent_ms2,
-            library: None,
-            manifest: Some(&mut man),
-            retrace: true,
-            extras: Default::default(),
-        })?;
-        let chrom = vec![quant::ChromTable::whole(&out.chromatograms)];
-        extract_mass_cal = Some(out.mass_cal);
-        (
-            seed,
-            lib_p,
-            out.psms_extracted,
-            chrom,
-            vec![out.competed],
-            None,
-        )
-    };
+            let out = chain::extract_to_compete(chain::ChainParams {
+                cfg,
+                config_hash: &ch,
+                lib_p: &lib_p,
+                lib_f: &lib_f,
+                converted: &co,
+                seed: &seed,
+                out_dir: p.out_dir,
+                lent_ms2,
+                library: None,
+                manifest: Some(&mut man),
+                retrace: true,
+                extras: Default::default(),
+            })?;
+            let chrom = vec![quant::ChromTable::whole(&out.chromatograms)];
+            extract_mass_cal = Some(out.mass_cal);
+            (
+                seed,
+                lib_p,
+                out.psms_extracted.clone(),
+                vec![out.psms_extracted],
+                chrom,
+                vec![out.competed],
+                vec![Vec::new()],
+                None,
+            )
+        };
 
     let scored = d("psms_scored.parquet");
     info!(stage = %"rescore", "run: stage start");
@@ -795,19 +807,25 @@ pub fn run(p: RunParams) -> Result<()> {
     let shadow_windows = vec![d("spectra/isolation_windows.parquet")];
     // The run's extracted rows, for the shadow test's 1/K0 term (`rescore.shadow_im_tolerance`).
     let shadow_psms = vec![psms.clone()];
-    let w = rescore::run_hashed(rescore::RescoreParams {
-        competed: &competed,
-        sources: (competed.len() > 1).then_some(sources.as_slice()),
-        out: &scored,
-        work_dir: &rescore::sidecar_work_dir(&d("sidecar_work")),
-        script_dir: &cfg.predict_frag.sidecar_script_dir,
-        cfg: &cfg.rescore,
-        config_hash: &ch,
-        shadow: Some(
-            crate::stages::shadow::ShadowInputs::new(&lib_f, &shadow_windows)
-                .with_psms_extracted(&shadow_psms),
-        ),
-    })?;
+    let w = rescore::run_hashed_with_drops(
+        rescore::RescoreParams {
+            competed: &competed,
+            sources: (competed.len() > 1).then_some(sources.as_slice()),
+            out: &scored,
+            work_dir: &rescore::sidecar_work_dir(&d("sidecar_work")),
+            script_dir: &cfg.predict_frag.sidecar_script_dir,
+            cfg: &cfg.rescore,
+            config_hash: &ch,
+            shadow: Some(
+                crate::stages::shadow::ShadowInputs::new(&lib_f, &shadow_windows)
+                    .with_psms_extracted(&shadow_psms),
+            ),
+        },
+        competed_drops
+            .iter()
+            .any(|d| !d.is_empty())
+            .then_some(competed_drops.as_slice()),
+    )?;
     man.record(w.record(
         artifact::PSMS_SCORED.0,
         artifact::PSMS_SCORED,
@@ -836,18 +854,13 @@ pub fn run(p: RunParams) -> Result<()> {
     // default (gated on extract.emit_candidate_audit); adds one cheap join pass.
     if cfg.extract.emit_candidate_audit {
         let audit_out = d("candidate_audit.parquet");
-        if competed.len() != 1 {
-            anyhow::bail!(
-                "the candidate audit reads one competed table, and this run has {}",
-                competed.len()
-            );
-        }
+        let psms_refs: Vec<&str> = psms_bands.iter().map(String::as_str).collect();
+        let comp_refs: Vec<&str> = competed.iter().map(String::as_str).collect();
         info!(stage = %"audit", "run: stage start");
-        audit::run(audit::AuditParams {
+        audit::run_multi(audit::AuditMultiParams {
             library_precursors: &lib_p,
-            psms: &psms,
-            // The audit keeps the grouped run's competed table pooled (`run_groups`).
-            competed: &competed[0],
+            psms: &psms_refs,
+            competed: &comp_refs,
             scored: &scored,
             out: &audit_out,
             // The report's threshold, so `reported` agrees with the TSVs of the same run.
@@ -855,6 +868,19 @@ pub fn run(p: RunParams) -> Result<()> {
             run_id: p.out_dir,
             entrapment_substr: "",
         })?;
+        if cfg.groups.window_groups > 1 && cfg.groups.delete_band_intermediates {
+            let (mut files, mut bytes) = (0u64, 0u64);
+            for path in &psms_bands {
+                let (f, b) =
+                    crate::stages::delete_intermediate(path, "band extracted table after audit")?;
+                files += f;
+                bytes += b;
+            }
+            info!(
+                groups = psms_bands.len(),
+                files, bytes, "groups: deleted band psms_extracted tables after candidate audit"
+            );
+        }
     }
 
     // Modification site localisation (`localise.enabled`, experimental): reporting only,

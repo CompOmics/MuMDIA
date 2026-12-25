@@ -14762,41 +14762,6 @@ pub fn run_with_runs_and_hash(
     Ok((psms, chrom))
 }
 
-/// Compatibility shim for `stages::shadow` (removed in PR 5 once `shadow` is updated).
-pub(crate) fn apex_im_by_peak(path: &str) -> Result<std::collections::BTreeMap<(u32, i32), f64>> {
-    apex_im_where(path, |_, _| true)
-}
-
-/// Compatibility shim for `stages::second_pass` (removed in PR 5 once `second_pass` is updated).
-pub(crate) fn apex_im_where(
-    path: &str,
-    keep: impl Fn(u32, i32) -> bool,
-) -> Result<std::collections::BTreeMap<(u32, i32), f64>> {
-    let t = TableFile::open(path)?;
-    let mut out = std::collections::BTreeMap::new();
-    if !t.has_column("apex_im") {
-        return Ok(out);
-    }
-    let im = t.opt_f64("apex_im")?;
-    if im.iter().all(Option::is_none) {
-        return Ok(out);
-    }
-    let cid = t.u32("candidate_id")?;
-    let rank = if t.has_column("peak_rank") {
-        t.i32("peak_rank")?
-    } else {
-        vec![0; t.nrows]
-    };
-    for i in 0..t.nrows {
-        if let Some(v) = im[i] {
-            if keep(cid[i], rank[i]) {
-                out.insert((cid[i], rank[i]), v);
-            }
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod grid_slot_tests;
 

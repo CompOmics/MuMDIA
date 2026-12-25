@@ -46,16 +46,25 @@ pub const PREFILTER: [&str; 8] = [
 ];
 
 /// The family's values, in [`NAMES`] order.
+#[cfg(test)]
 pub fn values(e: &Evidence) -> Vec<f64> {
-    let mut v = Vec::with_capacity(NAMES.len());
-    v.extend(scalars(
-        e.apex_im,
+    let mut out = vec![0.0; NAMES.len()];
+    let mut scratch = super::FamilyScratch::default();
+    values_into(e, &mut scratch, &mut out);
+    out
+}
+
+pub(super) fn values_into(e: &Evidence, scratch: &mut super::FamilyScratch, out: &mut [f64]) {
+    let sc = scalars(e.apex_im, e.im_pred_cal, e.apex_im_mad, e.ms1_apex_im);
+    let el = elution_into(
+        &e.traces,
+        &e.im_traces,
         e.im_pred_cal,
-        e.apex_im_mad,
-        e.ms1_apex_im,
-    ));
-    v.extend(elution(&e.traces, &e.im_traces, e.im_pred_cal));
-    v
+        &mut scratch.pts_0,
+        &mut scratch.pts_1,
+    );
+    out[..N_SCALAR].copy_from_slice(&sc);
+    out[N_SCALAR..NAMES.len()].copy_from_slice(&el);
 }
 
 /// `NAMES[..N_SCALAR]`: the apex 1/K0 against the calibrated prediction, the fragment 1/K0
@@ -93,13 +102,26 @@ pub fn scalars(
 /// zero intensity or no 1/K0: |weighted mean 1/K0 - `im_cal`|, the weighted SD of all
 /// points, and the SD of the per-fragment mean 1/K0 weighted by each fragment's summed
 /// intensity (0 with fewer than two fragments). All 0 without per-point 1/K0.
+#[cfg(test)]
 pub fn elution(
     traces: &[Vec<f64>],
     im_traces: &[Vec<f64>],
     im_cal: Option<f64>,
 ) -> [f64; N_ELUTION] {
-    let mut pts: Vec<(f64, f64)> = Vec::new(); // (im, w), all fragments
-    let mut frags: Vec<(f64, f64)> = Vec::new(); // (mean im, summed w), per fragment
+    let mut pts = Vec::new();
+    let mut frags = Vec::new();
+    elution_into(traces, im_traces, im_cal, &mut pts, &mut frags)
+}
+
+fn elution_into(
+    traces: &[Vec<f64>],
+    im_traces: &[Vec<f64>],
+    im_cal: Option<f64>,
+    pts: &mut Vec<(f64, f64)>,
+    frags: &mut Vec<(f64, f64)>,
+) -> [f64; N_ELUTION] {
+    pts.clear(); // (im, w), all fragments
+    frags.clear(); // (mean im, summed w), per fragment
     for (inten, im) in traces.iter().zip(im_traces) {
         let (mut sw, mut swx) = (0.0, 0.0);
         for (&w, &x) in inten.iter().zip(im) {
@@ -116,11 +138,11 @@ pub fn elution(
             frags.push((swx / sw, sw));
         }
     }
-    let Some((mean, sd)) = crate::stats::weighted_mean_sd(&pts) else {
+    let Some((mean, sd)) = crate::stats::weighted_mean_sd(pts) else {
         return [0.0; N_ELUTION];
     };
     let frag_sd = if frags.len() >= 2 {
-        crate::stats::weighted_mean_sd(&frags).map_or(0.0, |m| m.1)
+        crate::stats::weighted_mean_sd(frags).map_or(0.0, |m| m.1)
     } else {
         0.0
     };

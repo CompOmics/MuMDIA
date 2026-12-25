@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use mumdia_core::types::{Ms2Scan, WindowKey};
+use mumdia_core::types::{IsolationWindow, Ms2Scan, WindowKey};
 
 use crate::masscal::MassOffset;
 
@@ -38,14 +38,22 @@ pub(crate) struct ScanIndex {
 impl ScanIndex {
     /// Group `scans` (RT-sorted, as `spectra::load_ms2` returns them) by window.
     pub(crate) fn new(scans: &[Ms2Scan]) -> ScanIndex {
+        ScanIndex::from_meta(scans.len(), |i| &scans[i].window)
+    }
+
+    /// Group `n` scans (RT-sorted) by the isolation window returned by `window(i)`.
+    pub(crate) fn from_meta<'a>(
+        n: usize,
+        window: impl Fn(usize) -> &'a IsolationWindow,
+    ) -> ScanIndex {
         let mut by: BTreeMap<WindowKey, Vec<usize>> = BTreeMap::new();
-        for (i, s) in scans.iter().enumerate() {
-            by.entry(s.window.key()).or_default().push(i);
+        for i in 0..n {
+            by.entry(window(i).key()).or_default().push(i);
         }
         let slots = by
             .into_values()
             .map(|v| {
-                let w = scans[v[0]].window;
+                let w = window(v[0]);
                 Slot {
                     lower_mz: w.lower_mz,
                     upper_mz: w.upper_mz,
@@ -69,11 +77,40 @@ impl ScanIndex {
         apex_im: Option<f64>,
         apex_scans: usize,
     ) -> Vec<usize> {
+        self.apex_scans_with(
+            |i| scans[i].rt_seconds,
+            prec_mz,
+            apex_rt,
+            apex_im,
+            apex_scans,
+        )
+    }
+
+    /// [`ScanIndex::apex_scans`] reading retention times from scalar slice `rts`.
+    pub(crate) fn apex_scans_by_rt(
+        &self,
+        rts: &[f64],
+        prec_mz: f64,
+        apex_rt: f64,
+        apex_im: Option<f64>,
+        apex_scans: usize,
+    ) -> Vec<usize> {
+        self.apex_scans_with(|i| rts[i], prec_mz, apex_rt, apex_im, apex_scans)
+    }
+
+    fn apex_scans_with(
+        &self,
+        rt: impl Fn(usize) -> f64,
+        prec_mz: f64,
+        apex_rt: f64,
+        apex_im: Option<f64>,
+        apex_scans: usize,
+    ) -> Vec<usize> {
         let reach = apex_scans + 1;
         let mut pool: Vec<usize> = Vec::new();
         for slot in self.holding(prec_mz, apex_im) {
             let idx = &slot.scans;
-            let at = idx.partition_point(|&i| scans[i].rt_seconds < apex_rt);
+            let at = idx.partition_point(|&i| rt(i) < apex_rt);
             let from = at.saturating_sub(reach);
             let to = (at + reach).min(idx.len());
             pool.extend_from_slice(&idx[from..to]);
@@ -81,11 +118,11 @@ impl ScanIndex {
         if pool.is_empty() {
             return pool;
         }
-        by_rt(scans, &mut pool);
+        by_rt_fn(&rt, &mut pool);
         let mut k0 = 0;
         let mut best = f64::INFINITY;
         for (k, &i) in pool.iter().enumerate() {
-            let d = (scans[i].rt_seconds - apex_rt).abs();
+            let d = (rt(i) - apex_rt).abs();
             if d < best {
                 best = d;
                 k0 = k;
@@ -107,18 +144,39 @@ impl ScanIndex {
         rt_lo: f64,
         rt_hi: f64,
     ) -> Vec<usize> {
+        self.window_scans_with(|i| scans[i].rt_seconds, prec_mz, apex_im, rt_lo, rt_hi)
+    }
+
+    /// [`ScanIndex::window_scans`] reading retention times from scalar slice `rts`.
+    pub(crate) fn window_scans_by_rt(
+        &self,
+        rts: &[f64],
+        prec_mz: f64,
+        apex_im: Option<f64>,
+        rt_lo: f64,
+        rt_hi: f64,
+    ) -> Vec<usize> {
+        self.window_scans_with(|i| rts[i], prec_mz, apex_im, rt_lo, rt_hi)
+    }
+
+    fn window_scans_with(
+        &self,
+        rt: impl Fn(usize) -> f64,
+        prec_mz: f64,
+        apex_im: Option<f64>,
+        rt_lo: f64,
+        rt_hi: f64,
+    ) -> Vec<usize> {
         let mut pool: Vec<usize> = Vec::new();
         for slot in self.holding(prec_mz, apex_im) {
             let idx = &slot.scans;
-            let from = idx
-                .partition_point(|&i| scans[i].rt_seconds < rt_lo)
-                .saturating_sub(1);
-            let to = (idx.partition_point(|&i| scans[i].rt_seconds <= rt_hi) + 1).min(idx.len());
+            let from = idx.partition_point(|&i| rt(i) < rt_lo).saturating_sub(1);
+            let to = (idx.partition_point(|&i| rt(i) <= rt_hi) + 1).min(idx.len());
             if from < to {
                 pool.extend_from_slice(&idx[from..to]);
             }
         }
-        by_rt(scans, &mut pool);
+        by_rt_fn(&rt, &mut pool);
         pool
     }
 
@@ -139,13 +197,8 @@ impl ScanIndex {
 
 /// Sort scan indices by retention time, then scan position, so slots sharing a frame order
 /// deterministically, and drop repeats.
-fn by_rt(scans: &[Ms2Scan], pool: &mut Vec<usize>) {
-    pool.sort_by(|&a, &b| {
-        scans[a]
-            .rt_seconds
-            .total_cmp(&scans[b].rt_seconds)
-            .then(a.cmp(&b))
-    });
+fn by_rt_fn(rt: impl Fn(usize) -> f64, pool: &mut Vec<usize>) {
+    pool.sort_by(|&a, &b| rt(a).total_cmp(&rt(b)).then(a.cmp(&b)));
     pool.dedup();
 }
 
@@ -174,10 +227,22 @@ fn peaks_within(s: &Ms2Scan, (lo, hi): (f64, f64)) -> impl Iterator<Item = usize
     (from..s.peaks.len()).take_while(move |&j| (s.peaks[j].mz as f64) <= hi)
 }
 
+#[inline]
+fn peak_range(mz: &[f32], (lo, hi): (f64, f64)) -> std::ops::Range<usize> {
+    let from = mz.partition_point(|&p| (p as f64) < lo);
+    let len = mz[from..].iter().take_while(|&&p| (p as f64) <= hi).count();
+    from..from + len
+}
+
 /// Whether peak `j` of `s` lies inside the 1/K0 band `im` (centre, half-width): always without
 /// a band or without per-peak 1/K0.
 fn in_band(s: &Ms2Scan, j: usize, im: Option<(f64, f64)>) -> bool {
-    match (im, s.im.as_deref()) {
+    in_band_slice(s.im.as_deref(), j, im)
+}
+
+#[inline]
+fn in_band_slice(im: Option<&[f32]>, j: usize, band: Option<(f64, f64)>) -> bool {
+    match (band, im) {
         (Some((c, half)), Some(pim)) => ((pim[j] as f64) - c).abs() <= half,
         _ => true,
     }
@@ -197,6 +262,19 @@ pub(crate) fn intensity(
     peaks_within(s, mz_bounds(mz, mass, tol_ppm))
         .filter(|&j| in_band(s, j, im))
         .fold(0.0f64, |best, j| best.max(f64::from(s.peaks[j].intensity)))
+}
+
+/// Slice-based counterpart of [`intensity`] using precomputed `(lo, hi)` bounds.
+pub(crate) fn intensity_scan(
+    mz: &[f32],
+    intensity: &[f32],
+    im: Option<&[f32]>,
+    bounds: (f64, f64),
+    band: Option<(f64, f64)>,
+) -> f64 {
+    peak_range(mz, bounds)
+        .filter(|&j| in_band_slice(im, j, band))
+        .fold(0.0f64, |best, j| best.max(f64::from(intensity[j])))
 }
 
 /// Whether the profile `trace` (one value per scan, in retention-time order, at `rts`) falls
@@ -249,8 +327,33 @@ pub(crate) fn has_valley(trace: &[f64], rts: &[f64], rt_a: f64, rt_b: f64, ratio
     valley < ratio * low
 }
 
+/// Whether any peak of `scans[sel]` lies within precomputed `bounds`, and inside `im`.
+pub(crate) fn present_bounds(
+    scans: &[Ms2Scan],
+    sel: &[usize],
+    bounds: (f64, f64),
+    im: Option<(f64, f64)>,
+) -> bool {
+    sel.iter().any(|&i| {
+        let s = &scans[i];
+        peaks_within(s, bounds).any(|j| s.peaks[j].intensity > 0.0 && in_band(s, j, im))
+    })
+}
+
+/// Slice-based counterpart of [`present`] using precomputed `(lo, hi)` bounds.
+pub(crate) fn present_scan(
+    mz: &[f32],
+    intensity: &[f32],
+    im: Option<&[f32]>,
+    bounds: (f64, f64),
+    band: Option<(f64, f64)>,
+) -> bool {
+    peak_range(mz, bounds).any(|j| intensity[j] > 0.0 && in_band_slice(im, j, band))
+}
+
 /// Whether any peak of `scans[sel]` lies within `tol_ppm` of `mz` after the mass offset,
 /// and inside `im +/- im_half` when a 1/K0 is given and the scan carries per-peak 1/K0.
+#[cfg(test)]
 pub(crate) fn present(
     scans: &[Ms2Scan],
     sel: &[usize],
@@ -259,11 +362,23 @@ pub(crate) fn present(
     tol_ppm: f64,
     im: Option<(f64, f64)>,
 ) -> bool {
-    let bounds = mz_bounds(mz, mass, tol_ppm);
-    sel.iter().any(|&i| {
-        let s = &scans[i];
-        peaks_within(s, bounds).any(|j| s.peaks[j].intensity > 0.0 && in_band(s, j, im))
-    })
+    present_bounds(scans, sel, mz_bounds(mz, mass, tol_ppm), im)
+}
+
+fn weighted_median_im(mut pts: Vec<(f64, f64)>) -> Option<f64> {
+    if pts.is_empty() {
+        return None;
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: f64 = pts.iter().map(|p| p.1).sum();
+    let mut acc = 0.0;
+    for (v, w) in &pts {
+        acc += w;
+        if acc >= total / 2.0 {
+            return Some(*v);
+        }
+    }
+    pts.last().map(|p| p.0)
 }
 
 /// The intensity-weighted median 1/K0 of the peaks matching `mzs` in `scans[sel]`, for a
@@ -291,19 +406,31 @@ pub(crate) fn apex_im_of(
             );
         }
     }
-    if pts.is_empty() {
-        return None;
-    }
-    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let total: f64 = pts.iter().map(|p| p.1).sum();
-    let mut acc = 0.0;
-    for (v, w) in &pts {
-        acc += w;
-        if acc >= total / 2.0 {
-            return Some(*v);
+    weighted_median_im(pts)
+}
+
+/// Slice-based counterpart of [`apex_im_of`], preserving exact outer-`mzs` / inner-`sel` order.
+pub(crate) fn apex_im_of_scans<'a>(
+    sel_scans: impl Iterator<Item = (&'a [f32], &'a [f32], Option<&'a [f32]>)> + Clone,
+    mzs: &[f64],
+    mass: &MassOffset,
+    tol_ppm: f64,
+) -> Option<f64> {
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for &mz_t in mzs {
+        let bounds = mz_bounds(mz_t, mass, tol_ppm);
+        for (mz, intensity, im) in sel_scans.clone() {
+            let Some(pim) = im else {
+                continue;
+            };
+            for j in peak_range(mz, bounds) {
+                if intensity[j] > 0.0 && pim[j] > 0.0 {
+                    pts.push((pim[j] as f64, intensity[j] as f64));
+                }
+            }
         }
     }
-    pts.last().map(|p| p.0)
+    weighted_median_im(pts)
 }
 
 #[cfg(test)]

@@ -1270,7 +1270,6 @@ impl RtWindows {
         }
     }
 
-    #[allow(dead_code)] // Used by PR 5
     pub(crate) fn all_rt_lo_neg_inf(&self) -> bool {
         match &self.bounds {
             WindowBounds::D3(v) => v.iter().all(|b| b[0] == f64::NEG_INFINITY),
@@ -1583,7 +1582,6 @@ pub fn run_in_memory_with_empirical(
 /// [`run_in_memory`] with explicit file-emission and content-hashing options (used by
 /// `chain` to elide `run_windows.parquet` under `retain = results` / bootstrap passes and
 /// skip BLAKE3 hashing on bootstrap scratch).
-#[allow(dead_code)] // Used by PR 5 (`stages/chain.rs`)
 pub(crate) fn run_in_memory_with(
     p: RtImTrainParams,
     opts: WindowWriteOpts,
@@ -1881,7 +1879,6 @@ pub fn apply_in_memory(fit: &RtFit, p: &ApplyParams) -> Result<(Written, Option<
 
 /// [`apply_in_memory`] with explicit file-emission and content-hashing options (used by
 /// `run_groups` to elide `gNN/run_windows.parquet` when the run keeps no manifest, `LPL-28`).
-#[allow(dead_code)] // Used by PR 5 (`stages/run_groups.rs`)
 pub(crate) fn apply_in_memory_with(
     fit: &RtFit,
     p: &ApplyParams,

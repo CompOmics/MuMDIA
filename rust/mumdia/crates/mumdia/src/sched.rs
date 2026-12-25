@@ -1204,7 +1204,6 @@ impl BudgetPool {
     }
 
     /// Base permits plus active `BudgetGrowth` additions.
-    #[allow(dead_code)] // Used by follow-up engine PRs
     pub(crate) fn capacity(&self) -> usize {
         self.capacity.load(std::sync::atomic::Ordering::Acquire)
     }

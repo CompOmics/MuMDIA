@@ -21,10 +21,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
+use arrow::array::{Array, Float32Array, Float64Array, UInt32Array};
 use mumdia_core::config::Config;
 use mumdia_core::schema::artifact;
-use mumdia_core::types::Peak;
-use mumdia_io::table::{Col, TableFile};
+use mumdia_io::table::{require_no_nulls, Col, TableFile};
+use rayon::prelude::*;
 use serde_json::json;
 use tracing::{info, warn};
 
@@ -443,19 +444,142 @@ impl ScanIndex {
     }
 }
 
-/// Every library fragment m/z of `want`, in the file's order per candidate, narrowed to the
-/// library's own f32 width as the seed holds it. Only the row groups whose `candidate_id`
-/// statistics can hold one of them are read.
-fn fragments(lib_f: &str, want: &BTreeSet<u32>) -> Result<BTreeMap<u32, Vec<f32>>> {
+const FRAG_BITSET_MAX_SPAN: u64 = 512_000_000;
+
+fn holds_any_sorted(want_sorted: &[u32], min: f64, max: f64) -> bool {
+    let lo = min.max(0.0).floor() as u64;
+    let hi = max.min(u32::MAX as f64).ceil() as u64;
+    if lo > hi {
+        return false;
+    }
+    let lo32 = lo as u32;
+    let hi32 = hi as u32;
+    let idx = want_sorted.partition_point(|&c| c < lo32);
+    idx < want_sorted.len() && want_sorted[idx] <= hi32
+}
+
+/// Every library fragment m/z of `want_sorted` (strictly ascending and unique), in the file's
+/// order per candidate, narrowed to the library's own f32 width as the seed holds it. Only the
+/// row groups whose `candidate_id` statistics can hold one of them are streamed.
+fn fragments(lib_f: &str, want_sorted: &[u32]) -> Result<Vec<Vec<f32>>> {
+    let mut out: Vec<Vec<f32>> = vec![Vec::new(); want_sorted.len()];
+    if want_sorted.is_empty() {
+        return Ok(out);
+    }
+    debug_assert!(want_sorted.windows(2).all(|w| w[0] < w[1]));
+    let min_cid = want_sorted[0];
+    let max_cid = want_sorted[want_sorted.len() - 1];
+    let span_len = (max_cid as u64) - (min_cid as u64) + 1;
+    let bits: Option<Vec<u64>> = if span_len <= FRAG_BITSET_MAX_SPAN {
+        let n_words = (span_len as usize).div_ceil(64);
+        let mut b = vec![0u64; n_words];
+        for &c in want_sorted {
+            let off = (c - min_cid) as usize;
+            b[off >> 6] |= 1u64 << (off & 63);
+        }
+        Some(b)
+    } else {
+        None
+    };
+
     let t = TableFile::open(lib_f)?;
-    let mut out: BTreeMap<u32, Vec<f32>> = BTreeMap::new();
-    for span in crate::stages::mobilogram::candidate_spans(&t, want)? {
-        let cid = span.u32("candidate_id")?;
-        let mz = span.f64_widening("mz")?;
-        for i in 0..cid.len() {
-            if want.contains(&cid[i]) {
-                out.entry(cid[i]).or_default().push(mz[i] as f32);
+    let stats = t.row_group_stats("candidate_id")?;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut first = 0usize;
+    for s in &stats {
+        let hit = match (s.min, s.max) {
+            (Some(a), Some(b)) if a <= b => holds_any_sorted(want_sorted, a, b),
+            (Some(_), Some(_)) => false,
+            _ => true,
+        };
+        if hit && s.rows > 0 {
+            match spans.last_mut() {
+                Some(l) if l.0 + l.1 == first => l.1 += s.rows,
+                _ => spans.push((first, s.rows)),
             }
+        }
+        first += s.rows;
+    }
+
+    let lookup = |c: u32| -> Option<usize> {
+        if c < min_cid || c > max_cid {
+            return None;
+        }
+        if let Some(b) = &bits {
+            let off = (c - min_cid) as usize;
+            if (b[off >> 6] & (1u64 << (off & 63))) == 0 {
+                return None;
+            }
+        }
+        want_sorted.binary_search(&c).ok()
+    };
+
+    for (start, nrows) in spans {
+        let span = t.span(start, nrows)?;
+        let reader = span.batches(Some(&["candidate_id", "mz"]), 1 << 16)?;
+        let schema = reader.schema();
+        let i_cid = schema.index_of("candidate_id")?;
+        let i_mz = schema.index_of("mz")?;
+        let mut row_offset = start;
+        let mut last_cid: Option<u32> = None;
+        let mut last_slot: Option<usize> = None;
+        for batch in reader {
+            let batch = batch?;
+            let len = batch.num_rows();
+            let a_cid = batch
+                .column(i_cid)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| anyhow::anyhow!("column 'candidate_id' is not u32"))?;
+            require_no_nulls(a_cid, "candidate_id", lib_f, row_offset)?;
+            let cids = a_cid.values();
+            let mz_col = batch.column(i_mz);
+            if let Some(a_mz) = mz_col.as_any().downcast_ref::<Float32Array>() {
+                let has_nulls = a_mz.null_count() > 0;
+                let vals = a_mz.values();
+                for (i, &c) in cids.iter().enumerate() {
+                    let slot = if last_cid == Some(c) {
+                        last_slot
+                    } else {
+                        let s = lookup(c);
+                        last_cid = Some(c);
+                        last_slot = s;
+                        s
+                    };
+                    if let Some(s) = slot {
+                        let v = if has_nulls && a_mz.is_null(i) {
+                            f32::NAN
+                        } else {
+                            vals[i]
+                        };
+                        out[s].push(v);
+                    }
+                }
+            } else if let Some(a_mz) = mz_col.as_any().downcast_ref::<Float64Array>() {
+                let has_nulls = a_mz.null_count() > 0;
+                let vals = a_mz.values();
+                for (i, &c) in cids.iter().enumerate() {
+                    let slot = if last_cid == Some(c) {
+                        last_slot
+                    } else {
+                        let s = lookup(c);
+                        last_cid = Some(c);
+                        last_slot = s;
+                        s
+                    };
+                    if let Some(s) = slot {
+                        let v = if has_nulls && a_mz.is_null(i) {
+                            f32::NAN
+                        } else {
+                            vals[i] as f32
+                        };
+                        out[s].push(v);
+                    }
+                }
+            } else {
+                anyhow::bail!("column 'mz' in {lib_f} is not f32 or f64");
+            }
+            row_offset += len;
         }
     }
     Ok(out)
@@ -464,9 +588,10 @@ fn fragments(lib_f: &str, want: &BTreeSet<u32>) -> Result<BTreeMap<u32, Vec<f32>
 /// The seed's calibrant rule on one PSM: for every library fragment, the ppm deviation of
 /// the nearest peak of `peaks` within `collect_ppm` (`spectra::nearest_peak`), appended to
 /// `devs` with the fragment m/z in `dev_mz`.
+#[cfg(test)]
 fn deviations(
     frags: &[f32],
-    peaks: &[Peak],
+    peaks: &[mumdia_core::types::Peak],
     collect_ppm: f64,
     devs: &mut Vec<f64>,
     dev_mz: &mut Vec<f64>,
@@ -504,12 +629,11 @@ pub fn write(p: &RecalParams) -> Result<RecalSummary> {
     // `seed_decoy_corrected`, every PSM up to `im_window_sizing_q` for the window.
     let q_max = rt.seed_observed_im_q().unwrap_or(q_train).max(q_train);
     let hash = seed_hash(p.seed).context("the seed table has no report with a content hash")?;
-    let t = scored_rows(p.scored, q_max)
+    let mut t = scored_rows(p.scored, q_max)
         .with_context(|| format!("reading the bootstrap scored table {}", p.scored))?;
-    let (cid, score, q, apex, rank) = (&t.cid, &t.score, &t.q, &t.apex, &t.rank);
     let is_target: Vec<bool> = t.label.iter().map(|l| l == "target").collect();
-    let best = select(cid, score, q, apex, q_max);
-    let want: BTreeSet<(u32, i32)> = best.iter().map(|(&c, &i)| (c, rank[i])).collect();
+    let best = select(&t.cid, &t.score, &t.q, &t.apex, q_max);
+    let want: BTreeSet<(u32, i32)> = best.iter().map(|(&c, &i)| (c, t.rank[i])).collect();
     let ext = extracted_rows(p.psms_extracted, &want)?;
     let scans = ScanIndex::read(p.ms2)?;
     // (scored row, extracted row, apex file row), ascending in candidate.
@@ -517,11 +641,16 @@ pub fn write(p: &RecalParams) -> Result<RecalSummary> {
         .iter()
         .filter_map(|(c, &i)| {
             let e = *ext.get(c)?;
-            Some((i, e, scans.apex(e.mz, e.im, apex[i])?))
+            Some((i, e, scans.apex(e.mz, e.im, t.apex[i])?))
         })
         .collect();
+    let row_scan_index: Vec<u32> = rows.iter().map(|r| scans.scan_index[r.2]).collect();
+    drop(want);
+    drop(ext);
+    drop(scans);
+
     let anchor = |&(i, e, _): &(usize, Ext, usize)| {
-        is_target[i] && q[i] <= q_train && e.im.is_some_and(|v| v.is_finite() && v > 0.0)
+        is_target[i] && t.q[i] <= q_train && e.im.is_some_and(|v| v.is_finite() && v > 0.0)
     };
     let im_anchors = rows.iter().filter(|r| anchor(r)).count();
     // The threshold is in distinct base peptides, the unit `rt_im_train::plan_anchors` counts
@@ -543,17 +672,26 @@ pub fn write(p: &RecalParams) -> Result<RecalSummary> {
         );
     }
 
-    // The mass calibrants: every target at `q_train`, with or without a 1/K0.
-    let cal_rows: Vec<&(usize, Ext, usize)> = rows
-        .iter()
-        .filter(|(i, _, _)| is_target[*i] && q[*i] <= q_train)
-        .collect();
-    let want_c: BTreeSet<u32> = cal_rows.iter().map(|(i, _, _)| cid[*i]).collect();
+    // The mass calibrants: every target at `q_train`, with or without a 1/K0. `rows` is
+    // strictly ascending in candidate_id (from `best: BTreeMap`), so `want_c` is strictly
+    // ascending and unique, 1-to-1 with `cal_idx`.
+    let mut want_c: Vec<u32> = Vec::new();
+    let mut cal_entries: Vec<(u32, u32)> = Vec::new();
+    for &(i, _, scan_row) in &rows {
+        if is_target[i] && t.q[i] <= q_train {
+            let cal_idx = u32::try_from(want_c.len())
+                .context("too many calibration targets for u32 index")?;
+            want_c.push(t.cid[i]);
+            cal_entries.push((
+                u32::try_from(scan_row).context("apex scan row exceeds u32")?,
+                cal_idx,
+            ));
+        }
+    }
     let frags = fragments(p.lib_f, &want_c)?;
-    let mut scan_rows: Vec<u32> = cal_rows.iter().map(|r| r.2 as u32).collect();
-    scan_rows.sort_unstable();
-    scan_rows.dedup();
-    let peaks = crate::spectra::read_ms2_rows(p.ms2, &scan_rows)?;
+    drop(want_c);
+    cal_entries.sort_unstable();
+
     // The bootstrap extraction matched at the seed's offset plus or minus its tolerance, so
     // the collection window holds both; at least 50 ppm, the seed's own floor.
     let (offset, tol) = crate::masscal::read_mass_cal(
@@ -561,63 +699,148 @@ pub fn write(p: &RecalParams) -> Result<RecalSummary> {
         p.cfg.search_seed.fragment_tol_ppm,
     )?;
     let collect_ppm = collection_ppm(tol, &offset);
-    let (mut devs, mut dev_mz) = (Vec::new(), Vec::new());
-    for (i, _, r) in &cal_rows {
-        let (Some(f), Ok(k)) = (frags.get(&cid[*i]), scan_rows.binary_search(&(*r as u32))) else {
-            continue;
-        };
-        deviations(f, &peaks[k], collect_ppm, &mut devs, &mut dev_mz);
+
+    let mut raw_devs: Vec<(u32, u32, f64, f64)> = if cal_entries.is_empty() {
+        Vec::new()
+    } else {
+        let ms2_tf = TableFile::open(p.ms2)?;
+        crate::spectra::refuse_thinned(&ms2_tf)?;
+        let parts = ms2_tf.row_parts(rayon::current_num_threads().min(8))?;
+        let mut first = Vec::with_capacity(parts.len());
+        let mut acc = 0usize;
+        for part in &parts {
+            first.push(acc);
+            acc += part.nrows;
+        }
+        type RecalPartRows = Vec<(u32, u32, f64, f64)>;
+        let part_results: Vec<Result<RecalPartRows>> = parts
+            .into_par_iter()
+            .zip(first.into_par_iter())
+            .map(|(part, f0)| -> Result<RecalPartRows> {
+                let f_lo = u32::try_from(f0).context("ms2 part start exceeds u32")?;
+                let f_hi = u32::try_from(f0 + part.nrows).context("ms2 part end exceeds u32")?;
+                let a = cal_entries.partition_point(|&(sr, _)| sr < f_lo);
+                let b = cal_entries.partition_point(|&(sr, _)| sr < f_hi);
+                if a == b {
+                    return Ok(Vec::new());
+                }
+                let slice = &cal_entries[a..b];
+                let mut cursor = 0usize;
+                let mut batch_start = f0;
+                let mut local: Vec<(u32, u32, f64, f64)> = Vec::new();
+                part.for_each_batch(Some(&["mz"]), 1024, |batch| {
+                    let n_rows = batch.num_rows();
+                    let batch_end = batch_start + n_rows;
+                    if cursor < slice.len() && (slice[cursor].0 as usize) < batch_end {
+                        let mza = crate::spectra::list_col(batch, "mz")?;
+                        while cursor < slice.len() && (slice[cursor].0 as usize) < batch_end {
+                            let sr = slice[cursor].0;
+                            let local_row = sr as usize - batch_start;
+                            let mz_slice = mza.row_slice(local_row, "mz")?;
+                            while cursor < slice.len() && slice[cursor].0 == sr {
+                                let cal_idx = slice[cursor].1;
+                                for (frag_idx, &f) in frags[cal_idx as usize].iter().enumerate() {
+                                    let fmz = f as f64;
+                                    if let Some(j) =
+                                        crate::spectra::nearest_mz(mz_slice, fmz, collect_ppm)
+                                    {
+                                        local.push((
+                                            cal_idx,
+                                            frag_idx as u32,
+                                            mumdia_core::constants::ppm_diff(
+                                                mz_slice[j] as f64,
+                                                fmz,
+                                            ),
+                                            fmz,
+                                        ));
+                                    }
+                                }
+                                cursor += 1;
+                            }
+                        }
+                    }
+                    batch_start = batch_end;
+                    Ok(())
+                })?;
+                Ok(local)
+            })
+            .collect();
+        drop(ms2_tf);
+        let mut all = Vec::new();
+        for res in part_results {
+            all.extend(res?);
+        }
+        all
+    };
+    drop(frags);
+    drop(cal_entries);
+    // Reproduce exact sequential `(cal_idx, frag_idx)` deviation order for deterministic LOESS.
+    raw_devs.sort_unstable_by_key(|&(cal_idx, frag_idx, _, _)| (cal_idx, frag_idx));
+    let mut devs = Vec::with_capacity(raw_devs.len());
+    let mut dev_mz = Vec::with_capacity(raw_devs.len());
+    for (_, _, d, m) in raw_devs {
+        devs.push(d);
+        dev_mz.push(m);
     }
     let cal = crate::masscal::MassCal::fit_from(&devs, &dev_mz, &p.cfg.search_seed);
+    let n_dev = devs.len();
+    drop((devs, dev_mz));
 
     let out = format!("{}/{RECAL_PSMS}", p.dir);
-    let (peptidoform, charge, protein, base, label) =
-        (&t.pform, &t.charge, &t.protein, &t.base, &t.label);
-    let col_f64 = |f: &dyn Fn(&(usize, Ext, usize)) -> f64| rows.iter().map(f).collect::<Vec<_>>();
-    mumdia_io::table::write_table(
-        &out,
-        vec![
-            Col::U32(
-                "candidate_id".into(),
-                rows.iter().map(|r| cid[r.0]).collect(),
-            ),
-            Col::Str(
-                "peptidoform".into(),
-                rows.iter().map(|r| peptidoform[r.0].clone()).collect(),
-            ),
-            Col::I32("charge".into(), rows.iter().map(|r| charge[r.0]).collect()),
-            Col::F64("precursor_mz".into(), col_f64(&|r| r.1.mz)),
-            Col::U32(
-                "base_peptide_id".into(),
-                rows.iter().map(|r| base[r.0]).collect(),
-            ),
-            Col::Str(
-                "protein".into(),
-                rows.iter().map(|r| protein[r.0].clone()).collect(),
-            ),
-            Col::Str(
-                "label".into(),
-                rows.iter().map(|r| label[r.0].clone()).collect(),
-            ),
-            Col::F64("score".into(), col_f64(&|r| score[r.0])),
-            Col::F64("spectrum_q".into(), col_f64(&|r| q[r.0])),
-            Col::F64("observed_rt".into(), col_f64(&|r| apex[r.0])),
-            Col::F32(
-                "predicted_irt".into(),
-                rows.iter().map(|r| r.1.irt).collect(),
-            ),
-            Col::I32(
-                "matched_peaks".into(),
-                rows.iter().map(|r| r.1.matched).collect(),
-            ),
-            Col::U32(
-                "scan_index".into(),
-                rows.iter().map(|r| scans.scan_index[r.2]).collect(),
-            ),
-            Col::OptF64("observed_im".into(), rows.iter().map(|r| r.1.im).collect()),
-        ],
-    )
-    .with_context(|| format!("writing {out}"))?;
+    let out_rows = rows.len();
+    let out_cols = vec![
+        Col::U32(
+            "candidate_id".into(),
+            rows.iter().map(|r| t.cid[r.0]).collect(),
+        ),
+        Col::Str(
+            "peptidoform".into(),
+            rows.iter()
+                .map(|r| std::mem::take(&mut t.pform[r.0]))
+                .collect(),
+        ),
+        Col::I32(
+            "charge".into(),
+            rows.iter().map(|r| t.charge[r.0]).collect(),
+        ),
+        Col::F64("precursor_mz".into(), rows.iter().map(|r| r.1.mz).collect()),
+        Col::U32(
+            "base_peptide_id".into(),
+            rows.iter().map(|r| t.base[r.0]).collect(),
+        ),
+        Col::Str(
+            "protein".into(),
+            rows.iter()
+                .map(|r| std::mem::take(&mut t.protein[r.0]))
+                .collect(),
+        ),
+        Col::Str(
+            "label".into(),
+            rows.iter()
+                .map(|r| std::mem::take(&mut t.label[r.0]))
+                .collect(),
+        ),
+        Col::F64("score".into(), rows.iter().map(|r| t.score[r.0]).collect()),
+        Col::F64("spectrum_q".into(), rows.iter().map(|r| t.q[r.0]).collect()),
+        Col::F64(
+            "observed_rt".into(),
+            rows.iter().map(|r| t.apex[r.0]).collect(),
+        ),
+        Col::F32(
+            "predicted_irt".into(),
+            rows.iter().map(|r| r.1.irt).collect(),
+        ),
+        Col::I32(
+            "matched_peaks".into(),
+            rows.iter().map(|r| r.1.matched).collect(),
+        ),
+        Col::U32("scan_index".into(), row_scan_index),
+        Col::OptF64("observed_im".into(), rows.iter().map(|r| r.1.im).collect()),
+    ];
+    drop(is_target);
+    drop(t);
+    drop(rows);
+    mumdia_io::table::write_table(&out, out_cols).with_context(|| format!("writing {out}"))?;
     // Fewer than `masscal::MIN_CALIBRANTS` deviations fit nothing: the seed's stays.
     let mass_cal = (cal.cal_passes > 0).then(|| crate::masscal::json_path(&out));
     if let Some(m) = &mass_cal {
@@ -626,9 +849,9 @@ pub fn write(p: &RecalParams) -> Result<RecalSummary> {
         mumdia_io::json::write_json(m, &j)?;
     }
     let summary = RecalSummary {
-        rows: rows.len(),
+        rows: out_rows,
         im_anchors,
-        n_dev: devs.len(),
+        n_dev,
         mass_cal: mass_cal.is_some(),
     };
     mumdia_io::json::write_json(
@@ -666,6 +889,7 @@ pub fn write(p: &RecalParams) -> Result<RecalSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mumdia_core::types::Peak;
     use mumdia_io::table::write_table;
 
     fn tmp(name: &str) -> String {
@@ -1148,5 +1372,252 @@ mod tests {
         assert_eq!((s.n_dev, s.mass_cal), (0, false));
         let r = recalibration(&c, &x.dir, &x.seed, true, true).unwrap();
         assert_eq!(r.mass_cal, None);
+    }
+
+    #[test]
+    fn recal_streaming_fragments_and_parallel_mz_matches_sequential_reference() {
+        let write_rgs = |path: &str, rg_rows: usize, cols: Vec<Col>| {
+            let nrows = cols.first().map_or(0, Col::len);
+            let mut w = mumdia_io::table::TableWriter::new(path).with_row_group_rows(rg_rows);
+            let slice_col = |c: &Col, s: usize, e: usize| -> Col {
+                match c {
+                    Col::U32(n, v) => Col::U32(n.clone(), v[s..e].to_vec()),
+                    Col::F32(n, v) => Col::F32(n.clone(), v[s..e].to_vec()),
+                    Col::F64(n, v) => Col::F64(n.clone(), v[s..e].to_vec()),
+                    Col::ListF32(n, v) => Col::ListF32(n.clone(), v[s..e].to_vec()),
+                    Col::LargeListF32(n, v) => Col::LargeListF32(n.clone(), v[s..e].to_vec()),
+                    _ => panic!("unexpected col variant"),
+                }
+            };
+            let mut s = 0usize;
+            while s < nrows {
+                let e = (s + rg_rows).min(nrows);
+                w.write_cols(cols.iter().map(|c| slice_col(c, s, e)).collect())
+                    .unwrap();
+                s = e;
+            }
+            w.close().unwrap();
+        };
+
+        let d = tmp("stream_par");
+        let f = |n: &str| format!("{d}/{n}");
+        let n_targets = 20usize;
+        // Non-contiguous candidate IDs with unwanted gaps and a sparse u32::MAX entry.
+        let mut cids: Vec<u32> = (0..n_targets as u32).map(|k| 10 + k * 7).collect();
+        cids[n_targets - 1] = u32::MAX - 5;
+
+        // Multiple targets share the same apex scan (scan_row = 1, 3, 5, 7).
+        let n_scans = 10usize;
+        let mut ms2_mzs: Vec<Vec<f32>> = vec![vec![999.0]; n_scans];
+        let mut ms2_ints: Vec<Vec<f32>> = vec![vec![1.0]; n_scans];
+        let mut lib_cid_f32 = Vec::new();
+        let mut lib_mz_f32 = Vec::new();
+        let mut lib_cid_f64 = Vec::new();
+        let mut lib_mz_f64 = Vec::new();
+        let mut scan_frags: Vec<Vec<f32>> = vec![Vec::new(); n_scans];
+        let mut frag_map: BTreeMap<u32, Vec<f32>> = BTreeMap::new();
+        for (k, &c) in cids.iter().enumerate() {
+            // Insert unwanted decoy/gap candidate rows before/after real targets.
+            if k % 3 == 0 {
+                let gap_c = c.saturating_sub(2);
+                for g in 0..4 {
+                    lib_cid_f32.push(gap_c);
+                    lib_mz_f32.push(150.0 + g as f32);
+                    lib_cid_f64.push(gap_c);
+                    lib_mz_f64.push(150.0 + g as f64);
+                }
+            }
+            let sr = 1 + (k % 4) * 2;
+            let mut frags = Vec::with_capacity(6);
+            for j in 0..6 {
+                let m = 200.0 + k as f32 * 13.0 + j as f32 * 17.5;
+                frags.push(m);
+                lib_cid_f32.push(c);
+                lib_mz_f32.push(m);
+                lib_cid_f64.push(c);
+                lib_mz_f64.push(m as f64);
+                let ppm_off = ((k as f64 * 1.7 + j as f64 * 0.9) % 9.0) - 2.0;
+                scan_frags[sr].push((m as f64 * (1.0 + ppm_off * 1e-6)) as f32);
+            }
+            frag_map.insert(c, frags);
+        }
+        for sr in 0..n_scans {
+            if !scan_frags[sr].is_empty() {
+                scan_frags[sr].sort_by(f32::total_cmp);
+                ms2_ints[sr] = vec![10.0; scan_frags[sr].len()];
+                ms2_mzs[sr] = std::mem::take(&mut scan_frags[sr]);
+            }
+        }
+        let lib_f32 = f("lib_f32.parquet");
+        let lib_f64 = f("lib_f64.parquet");
+        write_rgs(
+            &lib_f32,
+            19,
+            vec![
+                Col::U32("candidate_id".into(), lib_cid_f32),
+                Col::F32("mz".into(), lib_mz_f32),
+            ],
+        );
+        write_rgs(
+            &lib_f64,
+            19,
+            vec![
+                Col::U32("candidate_id".into(), lib_cid_f64),
+                Col::F64("mz".into(), lib_mz_f64),
+            ],
+        );
+
+        let got_f32 = fragments(&lib_f32, &cids).unwrap();
+        let got_f64 = fragments(&lib_f64, &cids).unwrap();
+        assert_eq!(got_f32, got_f64);
+        let got_dense = fragments(&lib_f32, &cids[..n_targets - 1]).unwrap();
+        assert_eq!(got_dense, got_f32[..n_targets - 1]);
+        for (slot, &c) in cids.iter().enumerate() {
+            assert_eq!(got_f32[slot], frag_map[&c]);
+        }
+
+        // Write both ListF32 and LargeListF32 multi-RG MS2 fixtures.
+        let ms2_list = f("ms2_list.parquet");
+        let ms2_large = f("ms2_large.parquet");
+        write_rgs(
+            &ms2_list,
+            3,
+            vec![
+                Col::U32("scan_index".into(), (0..n_scans as u32).collect()),
+                Col::F64(
+                    "rt_seconds".into(),
+                    (0..n_scans).map(|i| 100.0 + i as f64).collect(),
+                ),
+                Col::F64("window_lower".into(), vec![400.0; n_scans]),
+                Col::F64("window_upper".into(), vec![500.0; n_scans]),
+                Col::F64("window_target".into(), vec![450.0; n_scans]),
+                Col::ListF32("mz".into(), ms2_mzs.clone()),
+                Col::ListF32("intensity".into(), ms2_ints.clone()),
+            ],
+        );
+        write_rgs(
+            &ms2_large,
+            3,
+            vec![
+                Col::U32("scan_index".into(), (0..n_scans as u32).collect()),
+                Col::F64(
+                    "rt_seconds".into(),
+                    (0..n_scans).map(|i| 100.0 + i as f64).collect(),
+                ),
+                Col::F64("window_lower".into(), vec![400.0; n_scans]),
+                Col::F64("window_upper".into(), vec![500.0; n_scans]),
+                Col::F64("window_target".into(), vec![450.0; n_scans]),
+                Col::LargeListF32("mz".into(), ms2_mzs),
+                Col::LargeListF32("intensity".into(), ms2_ints),
+            ],
+        );
+
+        let scored = f("scored.parquet");
+        let ext = f("ext.parquet");
+        let seed = f("seed_psms.parquet");
+        write_table(
+            &scored,
+            vec![
+                Col::U32("candidate_id".into(), cids.clone()),
+                Col::Str(
+                    "peptidoform".into(),
+                    (0..n_targets).map(|k| format!("PEPT{k}K")).collect(),
+                ),
+                Col::I32("charge".into(), vec![2; n_targets]),
+                Col::Str("label".into(), vec!["target".to_string(); n_targets]),
+                Col::Str("protein".into(), vec!["P1".to_string(); n_targets]),
+                Col::U32("base_peptide_id".into(), (0..n_targets as u32).collect()),
+                Col::F64(
+                    "score".into(),
+                    (0..n_targets).map(|k| 10.0 + k as f64).collect(),
+                ),
+                Col::F64("q_value".into(), vec![0.001; n_targets]),
+                Col::F64(
+                    "apex_rt".into(),
+                    (0..n_targets)
+                        .map(|k| 100.0 + (1 + (k % 4) * 2) as f64)
+                        .collect(),
+                ),
+                Col::I32("selected_peak_rank".into(), vec![0; n_targets]),
+            ],
+        )
+        .unwrap();
+        write_table(
+            &ext,
+            vec![
+                Col::U32("candidate_id".into(), cids.clone()),
+                Col::I32("peak_rank".into(), vec![0; n_targets]),
+                Col::F64("precursor_mz".into(), vec![450.0; n_targets]),
+                Col::OptF64("apex_im".into(), vec![Some(0.9); n_targets]),
+                Col::F32(
+                    "predicted_irt".into(),
+                    (0..n_targets).map(|k| k as f32).collect(),
+                ),
+                Col::I32("n_matched_fragments".into(), vec![6; n_targets]),
+            ],
+        )
+        .unwrap();
+        mumdia_io::json::write_json(
+            &format!("{seed}.report.json"),
+            &json!({"content_hash": "abc"}),
+        )
+        .unwrap();
+        mumdia_io::json::write_json(
+            &crate::masscal::json_path(&seed),
+            &json!({"frag_ppm_offset": 0.0, "frag_tol_ppm": 20.0}),
+        )
+        .unwrap();
+
+        let c = cfg(2);
+        let run_case = |tag: &str, lib: &str, ms2: &str, threads: usize| {
+            let out_dir = f(tag);
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let summary = pool
+                .install(|| {
+                    write(&RecalParams {
+                        cfg: &c,
+                        scored: &scored,
+                        psms_extracted: &ext,
+                        ms2,
+                        lib_f: lib,
+                        seed: &seed,
+                        dir: &out_dir,
+                    })
+                })
+                .unwrap();
+            let psms_bytes = std::fs::read(format!("{out_dir}/{RECAL_PSMS}")).unwrap();
+            let mc_bytes = std::fs::read(crate::masscal::json_path(&format!(
+                "{out_dir}/{RECAL_PSMS}"
+            )))
+            .ok();
+            let recal_bytes = std::fs::read(format!("{out_dir}/{RECAL_JSON}")).unwrap();
+            (summary, psms_bytes, mc_bytes, recal_bytes)
+        };
+
+        let r_ref = run_case("t1_f32_list", &lib_f32, &ms2_list, 1);
+        assert_eq!(r_ref.0.n_dev, n_targets * 6);
+        assert!(r_ref.0.mass_cal);
+        for (tag, lib, ms2, nt) in [
+            ("t4_f32_list", &lib_f32, &ms2_list, 4),
+            ("t4_f64_large", &lib_f64, &ms2_large, 4),
+            ("t1_f64_large", &lib_f64, &ms2_large, 1),
+        ] {
+            let r = run_case(tag, lib, ms2, nt);
+            assert_eq!(r.0, r_ref.0, "{tag} summary");
+            assert_eq!(r.1, r_ref.1, "{tag} recal_psms bytes");
+            assert_eq!(r.2, r_ref.2, "{tag} masscal.json bytes");
+            let mut j_ref: serde_json::Value = serde_json::from_slice(&r_ref.3).unwrap();
+            let mut j_got: serde_json::Value = serde_json::from_slice(&r.3).unwrap();
+            j_ref.as_object_mut().unwrap().remove("psms");
+            j_ref.as_object_mut().unwrap().remove("mass_cal");
+            j_got.as_object_mut().unwrap().remove("psms");
+            j_got.as_object_mut().unwrap().remove("mass_cal");
+            assert_eq!(j_got, j_ref, "{tag} recal.json");
+        }
+        std::fs::remove_dir_all(&d).ok();
     }
 }

@@ -367,7 +367,6 @@ pub fn from_library(t: &TableFile) -> Result<BTreeMap<String, Annotation>> {
 }
 
 const LINEAR_UNIQUE_THRESHOLD: usize = 16;
-#[allow(dead_code)] // Used by follow-up engine PRs
 const ANNOTATION_CACHE_MAX_BYTES: usize = 64 << 20;
 
 /// Deduplicates `;`-separated tokens in exact first-occurrence order directly into `out`.
@@ -381,7 +380,6 @@ struct DedupField<'a> {
 }
 
 impl<'a> DedupField<'a> {
-    #[allow(dead_code)] // Used by follow-up engine PRs
     fn clear(&mut self) {
         self.out.clear();
         self.small.clear();
@@ -635,7 +633,6 @@ impl ProteinAnnotations {
 }
 
 /// Bounded memo cache for `;`-joined multi-protein annotation cells across report TSVs.
-#[allow(dead_code)] // Used by follow-up engine PRs
 pub(crate) struct AnnotationCache<'a> {
     ann: &'a ProteinAnnotations,
     multi: HashMap<String, String>,
@@ -645,7 +642,6 @@ pub(crate) struct AnnotationCache<'a> {
     dedup: [DedupField<'a>; 3],
 }
 
-#[allow(dead_code)] // Used by follow-up engine PRs
 impl<'a> AnnotationCache<'a> {
     pub(crate) fn new(ann: &'a ProteinAnnotations) -> Self {
         Self::with_max_bytes(ann, ANNOTATION_CACHE_MAX_BYTES)
