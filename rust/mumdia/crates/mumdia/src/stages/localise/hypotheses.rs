@@ -8,13 +8,19 @@
 //! the localised modification's count on the candidate slots; the hypotheses of a peptide are
 //! every such placement, in lexicographic order of their sorted slots.
 
-use mumdia_core::mass::{parse_peptidoform, unimod_mass, ParsedPeptidoform};
+#[cfg(test)]
+use mumdia_core::mass::parse_peptidoform;
+use mumdia_core::mass::{parse_peptidoform_into, unimod_mass, ParsedPeptidoform};
 
 /// The modification composition of a peptidoform, without its residues: the sorted deltas
 /// in 1e-4 Da, terminal ones included. Positional isomers share it, and so do a target and
 /// its paired decoy, which is what the picked isomer-group competition keys on.
+#[cfg(test)]
 pub(crate) fn composition_key(pf: &str) -> Option<Vec<i64>> {
-    parse_peptidoform(bare(pf)).ok().map(|p| deltas(&p))
+    let p = parse_peptidoform(bare(pf)).ok()?;
+    let mut out = Vec::new();
+    deltas_into(&p, &mut out);
+    Some(out)
 }
 
 /// `pf` without the marker an imported library's decoys carry before their sequence
@@ -24,17 +30,17 @@ pub(crate) fn bare(pf: &str) -> &str {
     mumdia_core::constants::strip_decoy_prefix(pf)
 }
 
-/// The sorted modification deltas of `p` in 1e-4 Da, terminal ones included.
-fn deltas(p: &ParsedPeptidoform) -> Vec<i64> {
-    let mut d: Vec<i64> = p
-        .mods
-        .iter()
-        .chain([&p.n_term_mod, &p.c_term_mod])
-        .filter(|&&x| x != 0.0)
-        .map(|&x| (x * 1e4).round() as i64)
-        .collect();
-    d.sort_unstable();
-    d
+/// Fill `out` with the sorted modification deltas of `p` in 1e-4 Da, terminal ones included.
+fn deltas_into(p: &ParsedPeptidoform, out: &mut Vec<i64>) {
+    out.clear();
+    out.extend(
+        p.mods
+            .iter()
+            .chain([&p.n_term_mod, &p.c_term_mod])
+            .filter(|&&x| x != 0.0)
+            .map(|&x| (x * 1e4).round() as i64),
+    );
+    out.sort_unstable();
 }
 
 /// A peptidoform split for localisation of one modification.
@@ -89,6 +95,7 @@ impl Split {
     }
 
     /// `S3` (residue and 1-based position) or `N-term`, as `site_probabilities` writes it.
+    #[cfg(test)]
     pub fn slot_label(&self, i: usize) -> String {
         match self.residue_at(i) {
             Some(r) => format!("{}{}", r as char, i + 1),
@@ -112,11 +119,41 @@ pub(crate) fn parse_slot_label(label: &str, n_residues: usize) -> Option<usize> 
 
 /// Whether the bracket text `t` names the modification `name` of mass `delta`: its name, or
 /// a signed mass within 1e-3 Da of it.
+#[inline]
 fn names_mod(t: &str, name: &str, delta: f64) -> bool {
-    t == name
-        || t.trim_start_matches('+')
-            .parse::<f64>()
-            .is_ok_and(|v| (v - delta).abs() < 1e-3)
+    if t == name {
+        return true;
+    }
+    // Skip f64::parse on non-numeric UniMod names like "Carbamidomethyl" / "Oxidation".
+    if !matches!(t.as_bytes().first(), Some(b'0'..=b'9' | b'+' | b'-' | b'.')) {
+        return false;
+    }
+    t.trim_start_matches('+')
+        .parse::<f64>()
+        .is_ok_and(|v| (v - delta).abs() < 1e-3)
+}
+
+/// True if `pf_bare` contains any `[...]` group matching `(name, delta)`.
+/// Conservative (may return true for a C-terminal `[name]`, which `split_with_delta_and_comp`
+/// then rejects), never false-negative on any valid ProForma-lite input.
+#[inline]
+fn has_mod_bracket(pf_bare: &str, name: &str, delta: f64) -> bool {
+    let bytes = pf_bare.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let Some(off) = pf_bare[i..].find(']') else {
+                return false;
+            };
+            if names_mod(&pf_bare[i + 1..i + off], name, delta) {
+                return true;
+            }
+            i += off + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// The bracket text of the N-terminal group `[X]-` of `pf`, if it has one.
@@ -130,9 +167,9 @@ fn n_term_text(pf: &str) -> Option<&str> {
 
 /// The bracketed modification texts of each residue of a ProForma-lite peptidoform, in
 /// residue order (`None` for an unmodified residue). Terminal groups are skipped.
-fn residue_brackets(pf: &str) -> Vec<Option<String>> {
+fn residue_brackets(pf: &str) -> Vec<Option<&str>> {
     let b = pf.as_bytes();
-    let mut out: Vec<Option<String>> = Vec::new();
+    let mut out: Vec<Option<&str>> = Vec::new();
     let mut i = 0;
     // An N-terminal group `[X]-`.
     if b.first() == Some(&b'[') {
@@ -150,7 +187,7 @@ fn residue_brackets(pf: &str) -> Vec<Option<String>> {
         if c == b'[' {
             let Some(off) = pf[i..].find(']') else { break };
             if let Some(last) = out.last_mut() {
-                *last = Some(pf[i + 1..i + off].to_string());
+                *last = Some(&pf[i + 1..i + off]);
             }
             i += off + 1;
             continue;
@@ -163,44 +200,93 @@ fn residue_brackets(pf: &str) -> Vec<Option<String>> {
     out
 }
 
+/// Single-parse split reusing caller-owned `parsed` and filling `comp_out` with the
+/// unmodified composition key (identical to `composition_key(pf)`, including approximate
+/// signed mass strings like `S[+79.9660]`). On `None`, `comp_out` may hold stale or
+/// partial state and must not be read.
+pub(crate) fn split_with_delta_and_comp(
+    pf: &str,
+    name: &str,
+    delta: f64,
+    parsed: &mut ParsedPeptidoform,
+    comp_out: &mut Vec<i64>,
+) -> Option<Split> {
+    let pf = bare(pf);
+    if !has_mod_bracket(pf, name, delta) {
+        return None;
+    }
+    parse_peptidoform_into(pf, parsed).ok()?;
+    // Compute comp BEFORE zeroing localised sites.
+    deltas_into(parsed, comp_out);
+    // Walk residue brackets inline with zero Vec<Option<&str>> allocation.
+    let b = pf.as_bytes();
+    let mut i = 0usize;
+    let mut n_term_mod_text: Option<&str> = None;
+    if b.first() == Some(&b'[') {
+        if let Some(close) = pf.find(']') {
+            if b.get(close + 1) == Some(&b'-') {
+                n_term_mod_text = Some(&pf[1..close]);
+                i = close + 2;
+            }
+        }
+    }
+    let mut sites = Vec::new();
+    let mut base_mods = parsed.mods.clone();
+    let mut res_count = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'-' {
+            break;
+        }
+        if c == b'[' {
+            let Some(off) = pf[i..].find(']') else { break };
+            let text = &pf[i + 1..i + off];
+            if res_count > 0 && names_mod(text, name, delta) {
+                let ridx = res_count - 1;
+                sites.push(ridx);
+                base_mods[ridx] = 0.0;
+            }
+            i += off + 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() {
+            res_count += 1;
+        }
+        i += 1;
+    }
+    if res_count != parsed.residues.len() {
+        return None;
+    }
+    let mut n_term = parsed.n_term_mod;
+    if let Some(t) = n_term_mod_text {
+        if names_mod(t, name, delta) {
+            sites.push(parsed.residues.len());
+            n_term = 0.0;
+        }
+    }
+    if sites.is_empty() {
+        return None;
+    }
+    Some(Split {
+        residues: parsed.residues.clone(),
+        base_mods,
+        n_term,
+        c_term: parsed.c_term_mod,
+        sites,
+        delta,
+    })
+}
+
 /// Split `pf` for the localisation of `name` (a catalogue modification, written as its name
 /// or as a mass within 1e-3 Da of it). `None` when the peptidoform does not parse (a residue
 /// or the N-terminus with two modifications does not) or does not carry the modification.
 /// The modification in the N-terminal group (`[name]-`) is a site on the N-terminal slot.
 /// A decoy marker before the sequence is skipped.
 pub(crate) fn split(pf: &str, name: &str) -> Option<Split> {
-    let pf = bare(pf);
     let delta = unimod_mass(name)?;
-    let p = parse_peptidoform(pf).ok()?;
-    let brackets = residue_brackets(pf);
-    if brackets.len() != p.residues.len() {
-        return None;
-    }
-    let is_mod = |t: &str| names_mod(t, name, delta);
-    let mut sites = Vec::new();
-    let mut base_mods = p.mods.clone();
-    for (i, b) in brackets.iter().enumerate() {
-        if b.as_deref().is_some_and(is_mod) {
-            sites.push(i);
-            base_mods[i] = 0.0;
-        }
-    }
-    let mut n_term = p.n_term_mod;
-    if n_term_text(pf).is_some_and(is_mod) {
-        sites.push(p.residues.len());
-        n_term = 0.0;
-    }
-    if sites.is_empty() {
-        return None;
-    }
-    Some(Split {
-        residues: p.residues,
-        base_mods,
-        n_term,
-        c_term: p.c_term_mod,
-        sites,
-        delta,
-    })
+    let mut parsed = ParsedPeptidoform::default();
+    let mut comp = Vec::new();
+    split_with_delta_and_comp(pf, name, delta, &mut parsed, &mut comp)
 }
 
 /// The slots a placement may use: residues in `candidates` (the modification's residue
@@ -233,7 +319,7 @@ pub(crate) fn candidate_positions(
     out
 }
 
-/// n choose k, saturating.
+/// n choose k, saturating at `u128::MAX`.
 fn choose(n: usize, k: usize) -> u128 {
     if k > n {
         return 0;
@@ -241,13 +327,22 @@ fn choose(n: usize, k: usize) -> u128 {
     let k = k.min(n - k);
     let mut c: u128 = 1;
     for i in 0..k {
-        c = c.saturating_mul((n - i) as u128) / (i + 1) as u128;
+        match c.checked_mul((n - i) as u128) {
+            Some(v) => c = v / (i + 1) as u128,
+            None => return u128::MAX,
+        }
     }
     c
 }
 
+/// Number of `k`-combinations of `n` elements, saturating at `u128::MAX`.
+pub(crate) fn count(n: usize, k: usize) -> u128 {
+    choose(n, k)
+}
+
 /// Every placement of `k` modifications on `positions`, each ascending, in lexicographic
 /// order. `None` when there are more than `cap`.
+#[cfg(test)]
 pub(crate) fn enumerate(positions: &[usize], k: usize, cap: usize) -> Option<Vec<Vec<usize>>> {
     if choose(positions.len(), k) > cap as u128 {
         return None;
@@ -265,6 +360,52 @@ pub(crate) fn enumerate(positions: &[usize], k: usize, cap: usize) -> Option<Vec
         loop {
             if j == 0 {
                 return Some(out);
+            }
+            j -= 1;
+            if idx[j] < n - k + j {
+                break;
+            }
+        }
+        idx[j] += 1;
+        for t in j + 1..k {
+            idx[t] = idx[t - 1] + 1;
+        }
+    }
+}
+
+/// Every placement of `k` modifications on `positions` (ascending, all `<= u16::MAX`),
+/// flattened into `n_hyps * k` `u16` slots in lexicographic order.
+/// Returns `None` if `count(positions.len(), k) > cap`.
+/// Returns `Some((Vec::new(), 0))` when `k == 0 || k > positions.len()`.
+pub(crate) fn enumerate_flat(
+    positions: &[usize],
+    k: usize,
+    cap: usize,
+) -> Option<(Vec<u16>, usize)> {
+    let total = choose(positions.len(), k);
+    if total > cap as u128 {
+        return None;
+    }
+    let n = positions.len();
+    if k == 0 || k > n {
+        return Some((Vec::new(), 0));
+    }
+    let n_hyps = total as usize;
+    let pos_u16: Vec<u16> = positions
+        .iter()
+        .map(|&p| u16::try_from(p).expect("caller verified positions fit in u16"))
+        .collect();
+    let mut out = Vec::with_capacity(n_hyps.saturating_mul(k));
+    let mut idx: Vec<usize> = (0..k).collect();
+    loop {
+        for &i in &idx {
+            out.push(pos_u16[i]);
+        }
+        let mut j = k;
+        loop {
+            if j == 0 {
+                debug_assert_eq!(out.len(), n_hyps * k);
+                return Some((out, n_hyps));
             }
             j -= 1;
             if idx[j] < n - k + j {
@@ -305,11 +446,10 @@ pub(crate) fn render(original: &str, s: &Split, name: &str, sites: &[usize]) -> 
     }
     for (i, &r) in s.residues.iter().enumerate() {
         out.push(r as char);
-        let own = brackets.get(i).cloned().flatten();
-        let keeps_other = own.as_deref().is_some_and(|t| !names_mod(t, name, s.delta));
-        if keeps_other {
+        let own = brackets.get(i).copied().flatten();
+        if let Some(t) = own.filter(|t| !names_mod(t, name, s.delta)) {
             out.push('[');
-            out.push_str(own.as_deref().unwrap_or(""));
+            out.push_str(t);
             out.push(']');
         } else if sites.contains(&i) {
             out.push('[');
@@ -499,5 +639,102 @@ mod tests {
         );
         // a target is untouched
         assert_eq!(bare(target), target);
+    }
+
+    #[test]
+    fn split_with_delta_and_comp_matches_split_and_composition_key() {
+        let cases = [
+            ("PEPTIDEK", "Phospho"),
+            ("AC[Carbamidomethyl]M[Oxidation]K", "Phospho"),
+            (
+                "AS[Phospho]M[Oxidation]C[Carbamidomethyl]T[Phospho]K",
+                "Phospho",
+            ),
+            ("PEPS[+79.9660]K", "Phospho"),
+            ("[Acetyl]-AK[Acetyl]PEPK", "Acetyl"),
+            ("S[Phospho]TK-[+10]", "Phospho"),
+            ("DECOY_[Acetyl]-KEPS[Phospho]L", "Phospho"),
+            ("PEPTIDEK-[Phospho]", "Phospho"),
+            ("A[Phospho]X[Bad]K", "Phospho"),
+            ("A[Carbamidomethyl]X[Bad]K", "Phospho"),
+            ("A[Phospho", "Phospho"),
+            ("A[Oxidation", "Phospho"),
+            ("S[+79.9660]T[+15.9949]K-[+10]", "Phospho"),
+        ];
+        let mut parsed = ParsedPeptidoform::default();
+        let mut comp_out = Vec::new();
+        for (pf, name) in cases {
+            let delta = unimod_mass(name).unwrap();
+            let want = split(pf, name);
+            comp_out.clear();
+            let got = split_with_delta_and_comp(pf, name, delta, &mut parsed, &mut comp_out);
+            assert_eq!(got, want, "pf={pf} name={name}");
+            if got.is_some() {
+                assert_eq!(
+                    comp_out,
+                    composition_key(pf).unwrap(),
+                    "comp mismatch for pf={pf} name={name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enumerate_flat_matches_enumerate_and_count_gates_before_alloc() {
+        let pos = [1usize, 3, 5, 7, 11];
+        assert_eq!(enumerate_flat(&pos, 0, 100), Some((Vec::new(), 0)));
+        assert_eq!(enumerate_flat(&pos, 6, 100), Some((Vec::new(), 0)));
+        assert_eq!(count(pos.len(), 2), 10);
+        assert_eq!(enumerate_flat(&pos, 2, 9), None);
+        let (flat, n) = enumerate_flat(&pos, 2, 10).unwrap();
+        let legacy = enumerate(&pos, 2, 10).unwrap();
+        assert_eq!(n, legacy.len());
+        let expected_flat: Vec<u16> = legacy
+            .iter()
+            .flat_map(|h| h.iter().map(|&x| x as u16))
+            .collect();
+        assert_eq!(flat, expected_flat);
+        // Huge combinatorial space must be rejected via count() with zero allocation.
+        let huge: Vec<usize> = (0..100).collect();
+        assert!(count(100, 10) > 1_000_000);
+        assert_eq!(enumerate_flat(&huge, 10, 1_000_000), None);
+    }
+
+    #[test]
+    fn render_borrowed_brackets_matches_special_cases() {
+        let cases = [
+            (
+                "[Acetyl]-S[Phospho]M[Oxidation]TK-[+10]",
+                "Phospho",
+                vec![2usize],
+            ),
+            ("[Acetyl]-AK[Acetyl]PEPK", "Acetyl", vec![5, 6]),
+            ("DECOY_[Acetyl]-KEPS[Phospho]L", "Phospho", vec![3]),
+            ("DECOY_KEPT[Phospho]AGDSL", "Phospho", vec![7]),
+            ("PEPS[+79.9660]C[Carbamidomethyl]K", "Phospho", vec![0]),
+        ];
+        for (pf, name, sites) in cases {
+            let s = split(pf, name).unwrap();
+            let got = render(pf, &s, name, &sites);
+            assert_eq!(split(&got, name).unwrap().sites, sites, "pf={pf} -> {got}");
+        }
+        assert_eq!(
+            render(
+                "[Acetyl]-S[Phospho]M[Oxidation]TK-[+10]",
+                &split("[Acetyl]-S[Phospho]M[Oxidation]TK-[+10]", "Phospho").unwrap(),
+                "Phospho",
+                &[2]
+            ),
+            "[Acetyl]-SM[Oxidation]T[Phospho]K-[+10]"
+        );
+        assert_eq!(
+            render(
+                "DECOY_[Acetyl]-KEPS[Phospho]L",
+                &split("DECOY_[Acetyl]-KEPS[Phospho]L", "Phospho").unwrap(),
+                "Phospho",
+                &[]
+            ),
+            "DECOY_[Acetyl]-KEPSL"
+        );
     }
 }

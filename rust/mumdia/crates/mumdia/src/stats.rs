@@ -67,6 +67,27 @@ pub fn pearson(a: &[f64], b: &[f64]) -> f64 {
     cov / (va.sqrt() * vb.sqrt())
 }
 
+const INLINE_CENTER_LEN: usize = 64; // 512 B stack; covers typical peak & full windows
+
+#[allow(clippy::large_enum_variant)]
+enum CenterBuf {
+    Inline {
+        data: [f64; INLINE_CENTER_LEN],
+        len: usize,
+    },
+    Heap(Vec<f64>),
+}
+
+impl CenterBuf {
+    #[inline]
+    fn as_slice(&self) -> &[f64] {
+        match self {
+            Self::Inline { data, len } => &data[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 /// One vector centred once, for many Pearson correlations against partners of its own
 /// length: its deviations from its mean and their sum of squares, computed with exactly
 /// the operations [`pearson`] performs on it (the mean by the same `iter().sum::<f64>()`
@@ -75,8 +96,9 @@ pub fn pearson(a: &[f64], b: &[f64]) -> f64 {
 /// in a Pearson correlation, this one's mean and variance are then done once instead of
 /// once per partner.
 pub struct Centered {
-    d: Vec<f64>,
+    d: CenterBuf,
     va: f64,
+    sd: f64,
 }
 
 /// Write the deviations of `a` from its mean into `out` (as long as `a`) and return their
@@ -98,17 +120,27 @@ fn centre_into(a: &[f64], out: &mut [f64]) -> f64 {
 
 impl Centered {
     pub fn new(a: &[f64]) -> Centered {
-        let mut d = vec![0.0f64; a.len()];
-        let va = centre_into(a, &mut d);
-        Centered { d, va }
+        let (d, va) = if a.len() <= INLINE_CENTER_LEN {
+            let mut data = [0.0f64; INLINE_CENTER_LEN];
+            let va = centre_into(a, &mut data[..a.len()]);
+            (CenterBuf::Inline { data, len: a.len() }, va)
+        } else {
+            let mut v = vec![0.0f64; a.len()];
+            let va = centre_into(a, &mut v);
+            (CenterBuf::Heap(v), va)
+        };
+        // CRITICAL NaN guard: `NaN <= 0.0` is `false`, so NaN executes `NaN.sqrt()` and
+        // preserves exact NaN propagation (do NOT write `if va > 0.0 { va.sqrt() } else { 0.0 }`).
+        let sd = if va <= 0.0 { 0.0 } else { va.sqrt() };
+        Centered { d, va, sd }
     }
 
     pub fn len(&self) -> usize {
-        self.d.len()
+        self.d.as_slice().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.d.is_empty()
+        self.len() == 0
     }
 }
 
@@ -121,20 +153,109 @@ pub fn pearson_vs(a: &[f64], r: &[f64], rc: &Centered) -> f64 {
     if n != r.len() || rc.len() != n {
         return pearson(a, r);
     }
-    if n < 2 {
+    if n < 2 || rc.va <= 0.0 {
         return 0.0;
     }
     let ma = a.iter().sum::<f64>() / n as f64;
     let (mut cov, mut va) = (0.0, 0.0);
-    for (&x, &db) in a.iter().zip(&rc.d) {
+    for (&x, &db) in a.iter().zip(rc.d.as_slice()) {
         let da = x - ma;
         cov += da * db;
         va += da * da;
     }
-    if va <= 0.0 || rc.va <= 0.0 {
+    if va <= 0.0 {
         return 0.0;
     }
-    cov / (va.sqrt() * rc.va.sqrt())
+    cov / (va.sqrt() * rc.sd)
+}
+
+/// Correlate pre-centered `ac` against raw `b` (for `interference::ifs_prune`).
+/// Caller guarantees `ac.len() == b.len()`. Bit-identical to `pearson(a, b)`.
+#[inline]
+pub(crate) fn pearson_centered_vs_raw(ac: &Centered, b: &[f64]) -> f64 {
+    let n = b.len();
+    debug_assert_eq!(ac.len(), n);
+    if n < 2 || ac.va <= 0.0 {
+        return 0.0;
+    }
+    let mb = b.iter().sum::<f64>() / n as f64;
+    let (mut cov, mut vb) = (0.0, 0.0);
+    for (&da, &y) in ac.d.as_slice().iter().zip(b) {
+        let db = y - mb;
+        cov += da * db;
+        vb += db * db;
+    }
+    if vb <= 0.0 {
+        return 0.0;
+    }
+    cov / (ac.sd * vb.sqrt())
+}
+
+const STACK_PAIR_D: usize = 512; // 4 KiB
+const STACK_PAIR_K: usize = 32; // 512 B for `va` + `sd`
+
+fn pearson_pairs_with_buf<R: AsRef<[f64]>>(
+    rows: &[R],
+    n: usize,
+    d: &mut [f64],
+    va: &mut [f64],
+    sd: &mut [f64],
+    out: &mut Vec<f64>,
+) {
+    let k = rows.len();
+    for (i, row) in rows.iter().enumerate() {
+        let v = centre_into(row.as_ref(), &mut d[i * n..(i + 1) * n]);
+        va[i] = v;
+        sd[i] = if v <= 0.0 { 0.0 } else { v.sqrt() };
+    }
+    for a in 0..k {
+        let rem = k - 1 - a;
+        let base_len = out.len();
+        out.resize(base_len + rem, 0.0);
+        if va[a] <= 0.0 {
+            continue;
+        }
+        let da = &d[a * n..(a + 1) * n];
+        let sd_a = sd[a];
+        let mut grp = [0usize; 4];
+        let mut glen = 0usize;
+        for (b, &vb) in va.iter().enumerate().take(k).skip(a + 1) {
+            if vb <= 0.0 {
+                continue;
+            }
+            grp[glen] = b;
+            glen += 1;
+            if glen == 4 {
+                let (d0, d1, d2, d3) = (
+                    &d[grp[0] * n..(grp[0] + 1) * n],
+                    &d[grp[1] * n..(grp[1] + 1) * n],
+                    &d[grp[2] * n..(grp[2] + 1) * n],
+                    &d[grp[3] * n..(grp[3] + 1) * n],
+                );
+                let mut acc = [0.0f64; 4];
+                for t in 0..n {
+                    let x = da[t];
+                    acc[0] += x * d0[t];
+                    acc[1] += x * d1[t];
+                    acc[2] += x * d2[t];
+                    acc[3] += x * d3[t];
+                }
+                for (j, &cov) in acc.iter().enumerate() {
+                    let bj = grp[j];
+                    out[base_len + (bj - a - 1)] = cov / (sd_a * sd[bj]);
+                }
+                glen = 0;
+            }
+        }
+        for &b in &grp[..glen] {
+            let db = &d[b * n..(b + 1) * n];
+            let mut cov = 0.0;
+            for (&x, &y) in da.iter().zip(db) {
+                cov += x * y;
+            }
+            out[base_len + (b - a - 1)] = cov / (sd_a * sd[b]);
+        }
+    }
 }
 
 /// `pearson(rows[a], rows[b])` for every pair `a < b`, appended to `out` in `(a, b)`
@@ -166,50 +287,16 @@ pub fn pearson_pairs<R: AsRef<[f64]>>(rows: &[R], out: &mut Vec<f64>) {
         out.extend(std::iter::repeat_n(0.0, k * (k - 1) / 2));
         return;
     }
-    let mut d = vec![0.0f64; k * n];
-    let mut va = vec![0.0f64; k];
-    for (i, row) in rows.iter().enumerate() {
-        va[i] = centre_into(row.as_ref(), &mut d[i * n..(i + 1) * n]);
-    }
-    let corr = |a: usize, b: usize, cov: f64| -> f64 {
-        if va[a] <= 0.0 || va[b] <= 0.0 {
-            0.0
-        } else {
-            cov / (va[a].sqrt() * va[b].sqrt())
-        }
-    };
-    for a in 0..k {
-        let da = &d[a * n..(a + 1) * n];
-        let mut b = a + 1;
-        while b + 4 <= k {
-            let (d0, d1, d2, d3) = (
-                &d[b * n..(b + 1) * n],
-                &d[(b + 1) * n..(b + 2) * n],
-                &d[(b + 2) * n..(b + 3) * n],
-                &d[(b + 3) * n..(b + 4) * n],
-            );
-            let mut acc = [0.0f64; 4];
-            for t in 0..n {
-                let x = da[t];
-                acc[0] += x * d0[t];
-                acc[1] += x * d1[t];
-                acc[2] += x * d2[t];
-                acc[3] += x * d3[t];
-            }
-            for (j, &cov) in acc.iter().enumerate() {
-                out.push(corr(a, b + j, cov));
-            }
-            b += 4;
-        }
-        while b < k {
-            let db = &d[b * n..(b + 1) * n];
-            let mut cov = 0.0;
-            for (&x, &y) in da.iter().zip(db) {
-                cov += x * y;
-            }
-            out.push(corr(a, b, cov));
-            b += 1;
-        }
+    if k <= STACK_PAIR_K && k.checked_mul(n).is_some_and(|kn| kn <= STACK_PAIR_D) {
+        let mut d = [0.0f64; STACK_PAIR_D];
+        let mut va = [0.0f64; STACK_PAIR_K];
+        let mut sd = [0.0f64; STACK_PAIR_K];
+        pearson_pairs_with_buf(rows, n, &mut d[..k * n], &mut va[..k], &mut sd[..k], out);
+    } else {
+        let mut d = vec![0.0f64; k * n];
+        let mut va = vec![0.0f64; k];
+        let mut sd = vec![0.0f64; k];
+        pearson_pairs_with_buf(rows, n, &mut d, &mut va, &mut sd, out);
     }
 }
 
@@ -317,32 +404,48 @@ pub enum LooRef<'a> {
     SumOthers { set: &'a [usize], len: usize },
 }
 
-/// Member `f`'s leave-one-out reference ([`LooRef`]), from the members' `traces` and their
-/// weights `w` (the predicted intensities).
-pub fn loo_reference<T: AsRef<[f64]>>(traces: &[T], w: &[f64], f: usize, r: LooRef) -> Vec<f64> {
+fn loo_reference_into<T: AsRef<[f64]>>(
+    traces: &[T],
+    w: &[f64],
+    f: usize,
+    r: LooRef,
+    out: &mut [f64],
+) {
     match r {
         LooRef::Subtract(total) => {
-            let mut out = total.to_vec();
+            debug_assert_eq!(out.len(), total.len());
+            out.copy_from_slice(total);
             let wf = w[f];
             for (v, x) in out.iter_mut().zip(traces[f].as_ref()) {
                 *v -= wf * x;
             }
-            out
         }
         LooRef::SumOthers { set, len } => {
-            let mut acc = vec![0.0f64; len];
+            debug_assert_eq!(out.len(), len);
+            out.fill(0.0);
             for &g in set {
                 if g == f || g >= traces.len() {
                     continue;
                 }
                 let wg = w[g];
-                for (a, v) in acc.iter_mut().zip(traces[g].as_ref()) {
+                for (a, v) in out.iter_mut().zip(traces[g].as_ref()) {
                     *a += wg * v;
                 }
             }
-            acc
         }
     }
+}
+
+/// Member `f`'s leave-one-out reference ([`LooRef`]), from the members' `traces` and their
+/// weights `w` (the predicted intensities).
+pub fn loo_reference<T: AsRef<[f64]>>(traces: &[T], w: &[f64], f: usize, r: LooRef) -> Vec<f64> {
+    let len = match &r {
+        LooRef::Subtract(total) => total.len(),
+        LooRef::SumOthers { len, .. } => *len,
+    };
+    let mut out = vec![0.0f64; len];
+    loo_reference_into(traces, w, f, r, &mut out);
+    out
 }
 
 /// The leave-one-out reference correlation of member `f`: the [`pearson`] correlation of
@@ -350,7 +453,18 @@ pub fn loo_reference<T: AsRef<[f64]>>(traces: &[T], w: &[f64], f: usize, r: LooR
 /// leave-one-out reference correlation goes through: the co-elution and interference
 /// families on elution traces.
 pub fn loo_ref_corr<T: AsRef<[f64]>>(traces: &[T], w: &[f64], f: usize, r: LooRef) -> f64 {
-    pearson(traces[f].as_ref(), &loo_reference(traces, w, f, r))
+    const STACK_LOO_LEN: usize = 128; // 1 KiB stack
+    let len = match &r {
+        LooRef::Subtract(total) => total.len(),
+        LooRef::SumOthers { len, .. } => *len,
+    };
+    if len <= STACK_LOO_LEN {
+        let mut buf = [0.0f64; STACK_LOO_LEN];
+        loo_reference_into(traces, w, f, r, &mut buf[..len]);
+        pearson(traces[f].as_ref(), &buf[..len])
+    } else {
+        pearson(traces[f].as_ref(), &loo_reference(traces, w, f, r))
+    }
 }
 
 /// Population standard deviation (denominator `n`); 0 below two values and wherever the
@@ -727,5 +841,103 @@ mod tests {
         assert!((cosine(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-9);
         assert!((spectral_angle(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-9);
         assert_eq!(cosine(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
+    }
+
+    #[test]
+    fn pearson_centered_and_pairs_preserve_nan_and_zero_variance_bits() {
+        for len in [63usize, 64, 65] {
+            let mut nan_vec: Vec<f64> = (0..len).map(|i| i as f64 + 0.5).collect();
+            nan_vec[len / 2] = f64::NAN;
+            let mut inf_vec: Vec<f64> = (0..len).map(|i| (i % 7) as f64).collect();
+            inf_vec[0] = f64::INFINITY;
+            let neg_zero = vec![-0.0f64; len];
+            let pos_zero = vec![0.0f64; len];
+            let constant = vec![3.25f64; len];
+            let ramp: Vec<f64> = (0..len).map(|i| (i as f64) * 1.5 - 3.0).collect();
+            let mixed: Vec<f64> = (0..len)
+                .map(|i| if i % 2 == 0 { -0.0 } else { (i as f64) * 0.25 })
+                .collect();
+            let vecs = [
+                &nan_vec, &inf_vec, &neg_zero, &pos_zero, &constant, &ramp, &mixed,
+            ];
+            for &r in &vecs {
+                let rc = Centered::new(r);
+                for &a in &vecs {
+                    assert_eq!(
+                        pearson_vs(a, r, &rc).to_bits(),
+                        pearson(a, r).to_bits(),
+                        "pearson_vs len={len}"
+                    );
+                    assert_eq!(
+                        pearson_centered_vs_raw(&rc, a).to_bits(),
+                        pearson(r, a).to_bits(),
+                        "pearson_centered_vs_raw len={len}"
+                    );
+                }
+            }
+        }
+        // `pearson_pairs` inline (`k=32, n=16` -> `k*n=512`) vs heap (`k=33, n=16` and `k=3, n=171`).
+        for (k, n) in [(32usize, 16usize), (33, 16), (3, 171)] {
+            let mut rows = rows_of(n, k, (k * 97 + n) as u64);
+            for (r, row) in rows.iter_mut().enumerate() {
+                match r % 5 {
+                    0 => row.fill(7.0), // flat
+                    1 => row.fill(0.0), // zero
+                    2 if n > 1 => {
+                        row[1] = f64::NAN; // NaN row
+                    }
+                    _ => {} // active
+                }
+            }
+            let mut got = vec![42.0]; // verify append preserves existing elements
+            pearson_pairs(&rows, &mut got);
+            assert_eq!(got[0], 42.0);
+            let mut want = Vec::new();
+            for a in 0..k {
+                for b in (a + 1)..k {
+                    want.push(pearson(&rows[a], &rows[b]));
+                }
+            }
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got[1..]), bits(&want), "pairs k={k}, n={n}");
+        }
+    }
+
+    #[test]
+    fn loo_ref_corr_matches_loo_reference_across_stack_boundary() {
+        let mut u = stream(0xC0FF_EE42_1337_BABEu64);
+        for len in [127usize, 128, 129, 200] {
+            let k = 6usize;
+            let traces: Vec<Vec<f64>> = (0..k)
+                .map(|i| {
+                    let n = if i == 2 { len.saturating_sub(5) } else { len };
+                    (0..n).map(|_| u() * 1e3).collect()
+                })
+                .collect();
+            let w: Vec<f64> = (0..k).map(|_| u() + 0.1).collect();
+            let total: Vec<f64> = (0..len)
+                .map(|t| {
+                    (0..k)
+                        .filter_map(|i| traces[i].get(t).map(|&x| w[i] * x))
+                        .sum()
+                })
+                .collect();
+            let set: Vec<usize> = (0..k + 1).collect();
+            for f in 0..k {
+                let got_sub = loo_ref_corr(&traces, &w, f, LooRef::Subtract(&total));
+                let want_sub = pearson(
+                    &traces[f],
+                    &loo_reference(&traces, &w, f, LooRef::Subtract(&total)),
+                );
+                assert_eq!(got_sub.to_bits(), want_sub.to_bits(), "sub len={len} f={f}");
+
+                let got_sum = loo_ref_corr(&traces, &w, f, LooRef::SumOthers { set: &set, len });
+                let want_sum = pearson(
+                    &traces[f],
+                    &loo_reference(&traces, &w, f, LooRef::SumOthers { set: &set, len }),
+                );
+                assert_eq!(got_sum.to_bits(), want_sum.to_bits(), "sum len={len} f={f}");
+            }
+        }
     }
 }

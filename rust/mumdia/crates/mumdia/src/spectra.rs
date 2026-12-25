@@ -2317,7 +2317,7 @@ fn decode_ms2(t: &TableFile, batch_rows: usize, single_decode: bool) -> Result<V
 /// The full peak lists of the rows `rows` (file row positions, ascending, distinct) of the
 /// spectra table `ms2`, in that order. Cut and decoded in parallel as [`load_ms2`] cuts it;
 /// a part without one of the rows is not decoded.
-// Minimal PR-5 shim: `stages/rt_bootstrap/recal.rs` calls `read_ms2_rows` until PR 5.
+#[cfg(test)]
 pub(crate) fn read_ms2_rows(ms2: &str, rows: &[u32]) -> Result<Vec<Vec<Peak>>> {
     let t = TableFile::open(ms2)?;
     refuse_thinned(&t)?;

@@ -10,19 +10,21 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
-use arrow::array::{Array, ArrayRef, Float32Array, Float64Array, UInt32Array};
+use arrow::array::{Array, ArrayRef, Float32Array, Float64Array, Int32Array, UInt32Array};
 use arrow::record_batch::RecordBatch;
 use mumdia_core::config::{FeatureSet, FeaturesConfig, ImFeatures, Q1FragTolerances};
 use mumdia_core::constants::{ppm_diff, strip_decoy_prefix, PROTON};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
-use mumdia_io::table::{Col, ListF32, StrBatch, TableFile, TableWriter};
+use mumdia_io::table::{
+    require_no_nulls, Col, ListF32, ScanOptions, StrBatch, StrInterner, TableFile, TableWriter,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{info, warn};
 
 use crate::chromatograms::{Decoder, Layout, TraceCols};
-use crate::stats::{cosine, pearson, pearson_pairs, pearson_vs, spectral_angle, Centered};
+use crate::stats::{cosine, pearson, pearson_pairs, pearson_vs, Centered};
 use rayon::prelude::*;
 
 // Extended feature battery (FeatureSet::Extended). One module per family; each
@@ -51,27 +53,51 @@ mod rt_window;
 mod similarity;
 mod window;
 
-type FamilyFn = fn(&Evidence) -> Vec<f64>;
+#[derive(Default)]
+pub(super) struct FamilyScratch {
+    pub(super) f0: Vec<f64>,
+    pub(super) f1: Vec<f64>,
+    pub(super) f2: Vec<f64>,
+    pub(super) f3: Vec<f64>,
+    pub(super) f4: Vec<f64>,
+    pub(super) f5: Vec<f64>,
+    pub(super) f6: Vec<f64>,
+    pub(super) f7: Vec<f64>,
+    pub(super) f8: Vec<f64>,
+    pub(super) f9: Vec<f64>,
+    pub(super) idx0: Vec<usize>,
+    pub(super) idx1: Vec<usize>,
+    pub(super) idx2: Vec<usize>,
+    pub(super) u32_0: Vec<u32>,
+    pub(super) u32_1: Vec<u32>,
+    pub(super) i64_0: Vec<i64>,
+    pub(super) items_0: Vec<(u32, f64, f64)>,
+    pub(super) pts_0: Vec<(f64, f64)>,
+    pub(super) pts_1: Vec<(f64, f64)>,
+    pub(super) rows_tmp: Vec<Vec<f64>>,
+}
+
+type FamilyFn = fn(&Evidence, &mut FamilyScratch, &mut [f64]);
 
 /// Ordered family registry. Order is part of the frozen feature schema; append
 /// only. Each entry is (feature names, value function).
 const FAMILIES: &[(&[&str], FamilyFn)] = &[
-    (similarity::NAMES, similarity::values),
-    (entropy::NAMES, entropy::values),
-    (coelution::NAMES, coelution::values),
-    (interference::NAMES, interference::values),
-    (chromatographic::NAMES, chromatographic::values),
-    (mass_accuracy::NAMES, mass_accuracy::values),
-    (ion_series::NAMES, ion_series::values),
-    (ms1::NAMES, ms1::values),
-    (rt::NAMES, rt::values),
-    (novel::NAMES, novel::values),
-    (nonzero::NAMES, nonzero::values),
-    (order_consistency::NAMES, order_consistency::values),
-    (peak_scans::NAMES, peak_scans::values),
-    (apex_dispersion::NAMES, apex_dispersion::values),
-    (mass_uncertainty::NAMES, mass_uncertainty::values),
-    (demix::NAMES, demix::values),
+    (similarity::NAMES, similarity::values_into),
+    (entropy::NAMES, entropy::values_into),
+    (coelution::NAMES, coelution::values_into),
+    (interference::NAMES, interference::values_into),
+    (chromatographic::NAMES, chromatographic::values_into),
+    (mass_accuracy::NAMES, mass_accuracy::values_into),
+    (ion_series::NAMES, ion_series::values_into),
+    (ms1::NAMES, ms1::values_into),
+    (rt::NAMES, rt::values_into),
+    (novel::NAMES, novel::values_into),
+    (nonzero::NAMES, nonzero::values_into),
+    (order_consistency::NAMES, order_consistency::values_into),
+    (peak_scans::NAMES, peak_scans::values_into),
+    (apex_dispersion::NAMES, apex_dispersion::values_into),
+    (mass_uncertainty::NAMES, mass_uncertainty::values_into),
+    (demix::NAMES, demix::values_into),
 ];
 
 /// The registry ([`FAMILIES`]) with the fixed-window integrated family ([`window`]) and the
@@ -85,10 +111,10 @@ fn env_families() -> &'static [(&'static [&'static str], FamilyFn)] {
     F.get_or_init(|| {
         let mut v = FAMILIES.to_vec();
         if std::env::var("MUMDIA_WINDOW_FEATURES").map_or(true, |x| x != "0") {
-            v.push((window::NAMES, window::values));
+            v.push((window::NAMES, window::values_into));
         }
         if std::env::var("MUMDIA_RTW_FEATURES").map_or(true, |x| x != "0") {
-            v.push((rt_window::NAMES, rt_window::values));
+            v.push((rt_window::NAMES, rt_window::values_into));
         }
         v
     })
@@ -138,7 +164,7 @@ fn families(im: impl Into<ImFamily>) -> &'static [(&'static [&'static str], Fami
         ImFamily::Off => env_families(),
         ImFamily::On => WITH_IM.get_or_init(|| {
             let mut v = env_families().to_vec();
-            v.push((im::NAMES, im::values));
+            v.push((im::NAMES, im::values_into));
             v
         }),
     }
@@ -206,27 +232,58 @@ fn extended_value_plan(im: impl Into<ImFamily>) -> &'static Vec<Vec<usize>> {
     })
 }
 
+fn max_family_len(im: impl Into<ImFamily>) -> usize {
+    families(im)
+        .iter()
+        .map(|(names, _)| names.len())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Compute the full extended battery for one PSM into `out`, reusing `family` and
+/// `family_out` (length >= `max_family_len(im)`). Truncates if `out` is shorter than the
+/// deduplicated count; pre-fills `family_out[..names.len()]` with `0.0` before each call.
+fn extended_values_into(
+    e: &Evidence,
+    im: impl Into<ImFamily>,
+    family: &mut FamilyScratch,
+    family_out: &mut [f64],
+    out: &mut [f64],
+) {
+    let im = im.into();
+    let plan = extended_value_plan(im);
+    let mut pos = 0usize;
+    for ((names, f), keep) in families(im).iter().zip(plan) {
+        if pos >= out.len() {
+            break;
+        }
+        let buf = &mut family_out[..names.len()];
+        buf.fill(0.0);
+        f(e, family, buf);
+        for &i in keep {
+            if pos >= out.len() {
+                break;
+            }
+            let v = buf[i];
+            out[pos] = if v.is_finite() { v } else { 0.0 };
+            pos += 1;
+        }
+    }
+}
+
 /// Compute the full extended battery for one PSM, in the same deduplicated order
 /// as [`extended_name_refs`]. Each family returns exactly `NAMES.len()` values;
 /// the registry applies the identical dedup predicate to values so names and
 /// values stay in lockstep.
+#[cfg(test)]
 fn extended_values(e: &Evidence, im: impl Into<ImFamily>) -> Vec<f64> {
     let im = im.into();
     let plan = extended_value_plan(im);
-    let mut out = Vec::with_capacity(plan.iter().map(|keep| keep.len()).sum());
-    for ((names, f), keep) in families(im).iter().zip(plan) {
-        let vals = f(e);
-        debug_assert_eq!(
-            vals.len(),
-            names.len(),
-            "extended feature family returned {} values for {} names",
-            vals.len(),
-            names.len()
-        );
-        for &i in keep {
-            out.push(if vals[i].is_finite() { vals[i] } else { 0.0 });
-        }
-    }
+    let total: usize = plan.iter().map(|keep| keep.len()).sum();
+    let mut out = vec![0.0; total];
+    let mut family = FamilyScratch::default();
+    let mut family_out = vec![0.0; max_family_len(im)];
+    extended_values_into(e, im, &mut family, &mut family_out, &mut out);
     out
 }
 
@@ -730,6 +787,24 @@ fn clip_rows<'a>(rows: &[ChromRow<'a>], lo: f64, hi: f64) -> Vec<ChromRow<'a>> {
         .collect()
 }
 
+#[inline]
+fn angle_from_cos(cos: f64) -> f64 {
+    let c = cos.clamp(-1.0, 1.0);
+    1.0 - 2.0 * c.acos() / std::f64::consts::PI
+}
+
+fn resize_vec2d_pooled(v: &mut Vec<Vec<f64>>, pool: &mut Vec<Vec<f64>>, k: usize) {
+    while v.len() > k {
+        if let Some(mut inner) = v.pop() {
+            inner.clear();
+            pool.push(inner);
+        }
+    }
+    while v.len() < k {
+        v.push(pool.pop().unwrap_or_default());
+    }
+}
+
 /// One PSM's fragment traces on a single union RT axis: `axis_full` ascending and
 /// deduplicated, `traces_full[i]` the intensities of row `i` sampled on it (zero where
 /// that row has no point).
@@ -737,18 +812,37 @@ fn clip_rows<'a>(rows: &[ChromRow<'a>], lo: f64, hi: f64) -> Vec<ChromRow<'a>> {
 /// Both feature paths need exactly this, and both used to rebuild it independently, each
 /// row through its own `HashMap<u32, f32>` keyed on the RT bit pattern -- two maps per
 /// fragment per PSM. It is built once per PSM now and handed to both.
+#[derive(Default)]
 struct TraceAlign {
     axis_full: Vec<f32>,
     traces_full: Vec<Vec<f64>>,
-    /// Each row's per-point 1/K0 sampled on `axis_full` (0.0 where it has none), or empty
-    /// when no row carries one (a 3D table, or the ion-mobility family off).
-    im_full: Vec<Vec<f32>>,
+    /// True when `axis_full` is every non-empty row's own strictly ascending RT axis, so
+    /// per-point 1/K0 can be sliced directly over the elution peak without a map or full copy.
+    shared_axis: bool,
+}
+
+/// Build the union alignment of a PSM's rows into `al`, reusing inner buffers from `pool`
+/// and `map`. Uses the shared-axis fast path when it applies and union-and-map otherwise.
+fn align_traces_into(
+    rows: &[ChromRow],
+    al: &mut TraceAlign,
+    pool: &mut Vec<Vec<f64>>,
+    map: &mut HashMap<u32, f32>,
+) {
+    if !align_shared_axis_into(rows, al, pool) {
+        align_union_into(rows, al, pool, map);
+    }
 }
 
 /// Build the union alignment of a PSM's rows, by the shared-axis fast path when it
 /// applies and by the union-and-map build otherwise.
+#[cfg(test)]
 fn align_traces(rows: &[ChromRow]) -> TraceAlign {
-    align_shared_axis(rows).unwrap_or_else(|| align_union(rows))
+    let mut al = TraceAlign::default();
+    let mut pool = Vec::new();
+    let mut map = HashMap::new();
+    align_traces_into(rows, &mut al, &mut pool, &mut map);
+    al
 }
 
 /// Fast path: every row with a trace samples the SAME stored axis, and that axis is
@@ -757,20 +851,19 @@ fn align_traces(rows: &[ChromRow]) -> TraceAlign {
 /// window grid -- and then the union axis IS that slice and every per-fragment map is
 /// the identity, so the sort, the dedup and the maps are all pure overhead.
 ///
-/// Returns `None` unless the precondition holds, and the two builds then agree bit for
+/// Returns `false` unless the precondition holds, and the two builds then agree bit for
 /// bit: sorting and deduplicating a strictly ascending axis returns it unchanged, and
 /// looking a row's own RT value up in its own map returns that row's intensity at the
 /// same position. A row with no trace at all gets zeros either way (its map is empty).
 ///
-/// "Same axis" is decided by VALUE, not by provenance. The pointer check is kept only as
-/// the cheap accept for the case the store actually produces; a `ptr::eq` + length test
-/// would otherwise make the fast path's correctness depend on an invariant of
-/// [`ChromChunk::axis_for`] -- that a shared slice is exactly the row's own trace grid --
-/// which nothing here can see, and any future store that handed out a longer shared buffer
-/// would move every extended feature of every PSM at once with no test failing. Comparing
-/// bit patterns rather than `==` keeps `-0.0` and `+0.0` distinct, so the accepted set is
-/// the one the union build reproduces exactly.
-fn align_shared_axis(rows: &[ChromRow]) -> Option<TraceAlign> {
+/// "Same axis" is decided by VALUE, not by provenance. Comparing bit patterns rather than
+/// `==` keeps `-0.0` and `+0.0` distinct, so the accepted set is the one the union build
+/// reproduces exactly.
+fn align_shared_axis_into(
+    rows: &[ChromRow],
+    al: &mut TraceAlign,
+    pool: &mut Vec<Vec<f64>>,
+) -> bool {
     let mut shared: Option<&[f32]> = None;
     for r in rows {
         if r.rt.is_empty() {
@@ -779,109 +872,95 @@ fn align_shared_axis(rows: &[ChromRow]) -> Option<TraceAlign> {
         // A row whose value count does not match its axis is aligned by the map build,
         // which truncates or zero-fills; that is rare enough not to be worth mirroring.
         if r.rt.len() != r.inten.len() {
-            return None;
+            return false;
         }
         match shared {
             None => shared = Some(r.rt),
             Some(a) => {
                 if a.len() != r.rt.len() {
-                    return None;
+                    return false;
                 }
                 if !std::ptr::eq(a.as_ptr(), r.rt.as_ptr())
                     && !a.iter().zip(r.rt).all(|(x, y)| x.to_bits() == y.to_bits())
                 {
-                    return None;
+                    return false;
                 }
             }
         }
     }
-    let axis = shared?;
+    let Some(axis) = shared else {
+        return false;
+    };
     // Strictly ascending rules out the two cases the sort-and-dedup build would change:
     // an out-of-order axis, and repeated RT values (where the map keeps the last).
     if !axis.windows(2).all(|w| w[0] < w[1]) {
-        return None;
+        return false;
     }
-    let traces_full = rows
-        .iter()
-        .map(|r| {
-            if r.rt.is_empty() {
-                vec![0.0; axis.len()]
-            } else {
-                r.inten.iter().map(|&v| v as f64).collect()
-            }
-        })
-        .collect();
-    // The per-point 1/K0 lies on the row's own axis, which is this one.
-    let im_full = if rows.iter().any(|r| !r.im.is_empty()) {
-        rows.iter()
-            .map(|r| {
-                if r.rt.is_empty() || r.im.len() != r.rt.len() {
-                    vec![0.0; axis.len()]
-                } else {
-                    r.im.to_vec()
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Some(TraceAlign {
-        axis_full: axis.to_vec(),
-        traces_full,
-        im_full,
-    })
+    al.axis_full.clear();
+    al.axis_full.extend_from_slice(axis);
+    resize_vec2d_pooled(&mut al.traces_full, pool, rows.len());
+    for (dst, r) in al.traces_full.iter_mut().zip(rows) {
+        dst.clear();
+        if r.rt.is_empty() {
+            dst.resize(axis.len(), 0.0);
+        } else {
+            dst.reserve(r.inten.len());
+            dst.extend(r.inten.iter().map(|&v| v as f64));
+        }
+    }
+    al.shared_axis = true;
+    true
+}
+
+#[cfg(test)]
+fn align_shared_axis(rows: &[ChromRow]) -> Option<TraceAlign> {
+    let mut al = TraceAlign::default();
+    let mut pool = Vec::new();
+    align_shared_axis_into(rows, &mut al, &mut pool).then_some(al)
 }
 
 /// General path: the sorted, deduplicated union of every row's RT values, with each row
 /// resampled onto it through a bit-pattern-keyed map.
-fn align_union(rows: &[ChromRow]) -> TraceAlign {
-    let mut axis_full: Vec<f32> = rows.iter().flat_map(|r| r.rt.iter().cloned()).collect();
-    axis_full.sort_by(|a, b| a.total_cmp(b));
-    // By bit pattern, the key of the maps below (and what `align_shared_axis` compares):
+fn align_union_into(
+    rows: &[ChromRow],
+    al: &mut TraceAlign,
+    pool: &mut Vec<Vec<f64>>,
+    map: &mut HashMap<u32, f32>,
+) {
+    al.axis_full.clear();
+    for r in rows {
+        al.axis_full.extend_from_slice(r.rt);
+    }
+    al.axis_full.sort_by(|a, b| a.total_cmp(b));
+    // By bit pattern, the key of the maps below (and what `align_shared_axis_into` compares):
     // `dedup()` uses `==`, under which -0.0 equals +0.0, so it kept -0.0 alone and every
     // row's point at +0.0 then missed its lookup, and under which a NaN equals nothing, so
     // every NaN stayed.
-    axis_full.dedup_by(|a, b| a.to_bits() == b.to_bits());
-    let traces_full: Vec<Vec<f64>> = rows
-        .iter()
-        .map(|r| {
-            let map: HashMap<u32, f32> =
-                r.rt.iter()
-                    .zip(r.inten.iter())
-                    .map(|(&t, &v)| (t.to_bits(), v))
-                    .collect();
-            axis_full
+    al.axis_full.dedup_by(|a, b| a.to_bits() == b.to_bits());
+    resize_vec2d_pooled(&mut al.traces_full, pool, rows.len());
+    for (dst, r) in al.traces_full.iter_mut().zip(rows) {
+        map.clear();
+        for (&t, &v) in r.rt.iter().zip(r.inten.iter()) {
+            map.insert(t.to_bits(), v);
+        }
+        dst.clear();
+        dst.reserve(al.axis_full.len());
+        dst.extend(
+            al.axis_full
                 .iter()
-                .map(|t| *map.get(&t.to_bits()).unwrap_or(&0.0) as f64)
-                .collect()
-        })
-        .collect();
-    // The per-point 1/K0 through the same map, keyed on the row's own RT values.
-    let im_full = if rows.iter().any(|r| !r.im.is_empty()) {
-        rows.iter()
-            .map(|r| {
-                let map: HashMap<u32, f32> = if r.im.len() == r.rt.len() {
-                    r.rt.iter()
-                        .zip(r.im.iter())
-                        .map(|(&t, &v)| (t.to_bits(), v))
-                        .collect()
-                } else {
-                    HashMap::new()
-                };
-                axis_full
-                    .iter()
-                    .map(|t| *map.get(&t.to_bits()).unwrap_or(&0.0))
-                    .collect()
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    TraceAlign {
-        axis_full,
-        traces_full,
-        im_full,
+                .map(|t| *map.get(&t.to_bits()).unwrap_or(&0.0) as f64),
+        );
     }
+    al.shared_axis = false;
+}
+
+#[cfg(test)]
+fn align_union(rows: &[ChromRow]) -> TraceAlign {
+    let mut al = TraceAlign::default();
+    let mut pool = Vec::new();
+    let mut map = HashMap::new();
+    align_union_into(rows, &mut al, &mut pool, &mut map);
+    al
 }
 
 /// Per-PSM evidence handed to the extended feature families. All arrays are
@@ -1033,38 +1112,47 @@ fn weighted_reference_full(traces_full: &[Vec<f64>], pred: &[f64], t: usize) -> 
 /// scans, by the strict `<`), widened to f64. `fragment_features` and the Evidence build
 /// each ran this K x T search over the same rows; the caller now runs it once per PSM and
 /// hands the result to both.
-fn apex_intensities(rows: &[ChromRow], apex_rt: f64) -> Vec<f64> {
-    rows.iter()
-        .map(|r| {
-            let mut best = 0.0f32;
-            let mut bestd = f64::MAX;
-            // Zipped: a row whose intensity list is shorter than its RT list ends there
-            // instead of indexing past it.
-            for (&rt, &inten) in r.rt.iter().zip(r.inten) {
-                let d = (rt as f64 - apex_rt).abs();
-                if d < bestd {
-                    bestd = d;
-                    best = inten;
-                }
+fn apex_intensities_into(rows: &[ChromRow], apex_rt: f64, out: &mut Vec<f64>) {
+    out.clear();
+    out.reserve(rows.len());
+    for r in rows {
+        let mut best = 0.0f32;
+        let mut bestd = f64::MAX;
+        // Zipped: a row whose intensity list is shorter than its RT list ends there
+        // instead of indexing past it.
+        for (&rt, &inten) in r.rt.iter().zip(r.inten) {
+            let d = (rt as f64 - apex_rt).abs();
+            if d < bestd {
+                bestd = d;
+                best = inten;
             }
-            best as f64
-        })
-        .collect()
+        }
+        out.push(best as f64);
+    }
+}
+
+#[cfg(test)]
+fn apex_intensities(rows: &[ChromRow], apex_rt: f64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(rows.len());
+    apex_intensities_into(rows, apex_rt, &mut out);
+    out
 }
 
 /// The elution-peak window `lo..=hi` on the union axis: the walk down the smoothed
 /// top-3-predicted profile from the apex-nearest scan; the whole axis below three points.
 /// An empty axis has no window: `0..=0` is what comes back, which no slice of it holds, so
 /// the callers return the default features before they get here.
-/// `fragment_features` (under `bound_features`) and the Evidence build each carried this
-/// block, identical term for term, and computed it twice per PSM.
-fn peak_window(
+#[allow(clippy::too_many_arguments)]
+fn peak_window_into(
     axis_full: &[f32],
     traces_full: &[Vec<f64>],
     pred: &[f64],
     apex_rt: f64,
     frac: f64,
     grace: usize,
+    ord: &mut Vec<usize>,
+    prof_raw: &mut Vec<f64>,
+    prof_smooth: &mut Vec<f64>,
 ) -> (usize, usize) {
     if axis_full.len() < 3 {
         return (0, axis_full.len().saturating_sub(1));
@@ -1079,37 +1167,63 @@ fn peak_window(
         })
         .map(|(i, _)| i)
         .unwrap_or(0);
-    let mut ord: Vec<usize> = (0..pred.len()).collect();
+    ord.clear();
+    ord.extend(0..pred.len());
     ord.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f64(pred[a], pred[b]));
-    let k3: Vec<usize> = ord.into_iter().take(3).collect();
-    let prof_raw: Vec<f64> = (0..axis_full.len())
-        .map(|k| k3.iter().map(|&i| traces_full[i][k]).sum::<f64>())
-        .collect();
-    let prof = smooth3(&prof_raw);
-    peak_bounds(&prof, ai, frac, grace)
+    let k3 = &ord[..ord.len().min(3)];
+    prof_raw.clear();
+    prof_raw
+        .extend((0..axis_full.len()).map(|k| k3.iter().map(|&i| traces_full[i][k]).sum::<f64>()));
+    smooth3_into(prof_raw, prof_smooth);
+    peak_bounds(prof_smooth, ai, frac, grace)
+}
+
+#[cfg(test)]
+fn peak_window(
+    axis_full: &[f32],
+    traces_full: &[Vec<f64>],
+    pred: &[f64],
+    apex_rt: f64,
+    frac: f64,
+    grace: usize,
+) -> (usize, usize) {
+    let mut ord = Vec::with_capacity(pred.len());
+    let mut prof_raw = Vec::with_capacity(axis_full.len());
+    let mut prof_smooth = Vec::with_capacity(axis_full.len());
+    peak_window_into(
+        axis_full,
+        traces_full,
+        pred,
+        apex_rt,
+        frac,
+        grace,
+        &mut ord,
+        &mut prof_raw,
+        &mut prof_smooth,
+    )
+}
+
+/// Compact upper-triangular index for `0 <= a < b < k` into a `k * (k - 1) / 2` slice.
+#[inline]
+fn tri_idx(a: usize, b: usize, k: usize) -> usize {
+    debug_assert!(a < b && b < k);
+    a * (2 * k - 1 - a) / 2 + (b - a - 1)
 }
 
 /// The pairwise and fragment-vs-reference statistics of one PSM's peak-window traces,
 /// computed once and read by `fragment_features` and the `coelution`, `interference`,
 /// `ion_series` and `nonzero` families.
 ///
-/// Each of them computed some of these itself, from the same traces: the pair Pearson
-/// matrix and the lag-optimised cross-correlation of every pair (in `fragment_features`
-/// and again in `coelution`, which docs/28 section 3.1 found bit-identical as columns),
-/// subsets of the same pair matrix (`ion_series` per series and for complementary pairs,
-/// `nonzero` when every scan carries signal), every fragment against the reference
-/// profile (four times per fragment) and every full-window trace against the full-window
-/// reference (twice). Every entry here is produced by the same kernel call the reader made
-/// (`pearson_pairs`, `best_xcorr_normed`, `pearson_vs`), on the same arguments in the same
-/// order, so a read is bit-identical to the computation it replaces. Pearson is exactly
-/// symmetric, so `corr(b, a)` serves a pair asked for the other way round; the
-/// cross-correlation is not, and is stored for `a < b` only, the one order every reader uses.
+/// Pearson is exactly symmetric, so `corr(b, a)` serves a pair asked for the other way
+/// round; the cross-correlation is not, and is stored packed upper-triangularly for `a < b`
+/// only (`tri_idx`), the one order every reader uses.
+#[derive(Default)]
 pub struct PairStats {
     k: usize,
     np: usize,
     /// `k x k` row-major, `pearson(traces[a], traces[b])` off the diagonal, 1.0 on it.
     corr: Vec<f64>,
-    /// `k x k` row-major, `best_xcorr_normed(traces[a], traces[b], 5, ..)` for `a < b`.
+    /// Upper triangle (`a < b`, indexed by [`tri_idx`]), `best_xcorr_normed(traces[a], traces[b], 5, ..)`.
     xcorr: Vec<(i32, f64)>,
     /// `xcorr_norm(traces[f])`.
     norms: Vec<f64>,
@@ -1121,6 +1235,66 @@ pub struct PairStats {
 }
 
 impl PairStats {
+    fn fill_from(
+        &mut self,
+        traces: &[Vec<f64>],
+        np: usize,
+        ref_profile: &[f64],
+        traces_full: &[Vec<f64>],
+        ref_profile_full: &[f64],
+        pairs_buf: &mut Vec<f64>,
+    ) {
+        let k = traces.len();
+        let n_pairs = k * k.saturating_sub(1) / 2;
+        self.k = k;
+        self.np = np;
+        pairs_buf.clear();
+        pairs_buf.reserve(n_pairs);
+        pearson_pairs(traces, pairs_buf);
+        debug_assert_eq!(pairs_buf.len(), n_pairs);
+        self.norms.clear();
+        self.norms.reserve(k);
+        self.norms.extend(traces.iter().map(|t| xcorr_norm(t)));
+        self.corr.clear();
+        self.corr.resize(k * k, 0.0f64);
+        self.xcorr.clear();
+        self.xcorr.resize(n_pairs, (0i32, 0.0f64));
+        let mut pi = 0usize;
+        for a in 0..k {
+            self.corr[a * k + a] = 1.0;
+            for b in (a + 1)..k {
+                let p = pairs_buf[pi];
+                pi += 1;
+                self.corr[a * k + b] = p;
+                self.corr[b * k + a] = p;
+                let idx = tri_idx(a, b, k);
+                self.xcorr[idx] = best_xcorr_normed(
+                    &traces[a],
+                    &traces[b],
+                    XCORR_MAXLAG as i32,
+                    self.norms[a],
+                    self.norms[b],
+                );
+            }
+        }
+        let rc = Centered::new(ref_profile);
+        self.ref_corr.clear();
+        self.ref_corr.reserve(k);
+        self.ref_corr
+            .extend(traces.iter().map(|t| pearson_vs(t, ref_profile, &rc)));
+        self.ref_corr_full.clear();
+        if traces_full.len() == k {
+            let rfc = Centered::new(ref_profile_full);
+            self.ref_corr_full.reserve(k);
+            self.ref_corr_full.extend(
+                traces_full
+                    .iter()
+                    .map(|t| pearson_vs(t, ref_profile_full, &rfc)),
+            );
+        }
+    }
+
+    #[cfg(test)]
     fn new(
         traces: &[Vec<f64>],
         np: usize,
@@ -1128,51 +1302,17 @@ impl PairStats {
         traces_full: &[Vec<f64>],
         ref_profile_full: &[f64],
     ) -> PairStats {
-        let k = traces.len();
-        let mut pairs: Vec<f64> = Vec::with_capacity(k * k.saturating_sub(1) / 2);
-        pearson_pairs(traces, &mut pairs);
-        let mut pairs = pairs.into_iter();
-        let norms: Vec<f64> = traces.iter().map(|t| xcorr_norm(t)).collect();
-        let mut corr = vec![0.0f64; k * k];
-        let mut xcorr = vec![(0i32, 0.0f64); k * k];
-        for a in 0..k {
-            corr[a * k + a] = 1.0;
-            for b in (a + 1)..k {
-                let p = pairs.next().expect("one correlation per pair");
-                corr[a * k + b] = p;
-                corr[b * k + a] = p;
-                xcorr[a * k + b] = best_xcorr_normed(
-                    &traces[a],
-                    &traces[b],
-                    XCORR_MAXLAG as i32,
-                    norms[a],
-                    norms[b],
-                );
-            }
-        }
-        let rc = Centered::new(ref_profile);
-        let ref_corr = traces
-            .iter()
-            .map(|t| pearson_vs(t, ref_profile, &rc))
-            .collect();
-        let ref_corr_full = if traces_full.len() == k {
-            let rfc = Centered::new(ref_profile_full);
-            traces_full
-                .iter()
-                .map(|t| pearson_vs(t, ref_profile_full, &rfc))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        PairStats {
-            k,
+        let mut st = PairStats::default();
+        let mut pairs_buf = Vec::new();
+        st.fill_from(
+            traces,
             np,
-            corr,
-            xcorr,
-            norms,
-            ref_corr,
-            ref_corr_full,
-        }
+            ref_profile,
+            traces_full,
+            ref_profile_full,
+            &mut pairs_buf,
+        );
+        st
     }
 
     /// Whether these statistics describe `k` fragments on an `np`-point peak window. A
@@ -1195,7 +1335,7 @@ impl PairStats {
     /// `best_xcorr(traces[a], traces[b], 5)` for `a < b`.
     pub(crate) fn xcorr(&self, a: usize, b: usize) -> (i32, f64) {
         debug_assert!(a < b, "the cross-correlation is stored for a < b only");
-        self.xcorr[a * self.k + b]
+        self.xcorr[tri_idx(a, b, self.k)]
     }
 
     pub(crate) fn norms(&self) -> &[f64] {
@@ -1213,11 +1353,10 @@ impl PairStats {
 }
 
 /// One PSM's elution-peak window and everything `fragment_features` and
-/// [`evidence_from`] both need from it: the window, the traces sliced to it, the
+/// [`evidence_from_into`] both need from it: the window, the traces sliced to it, the
 /// predicted-intensity-weighted reference profile over it (clamped weights) and over the
-/// whole window (raw weights), and the [`PairStats`]. Built once per PSM from the
-/// alignment; `fragment_features` borrows it when `bound_features` makes its window the
-/// same one, and the Evidence then takes it over.
+/// whole window (raw weights), and the [`PairStats`].
+#[derive(Default)]
 struct PeakTraces {
     lo: usize,
     hi: usize,
@@ -1228,188 +1367,81 @@ struct PeakTraces {
 }
 
 impl PeakTraces {
-    fn new(al: &TraceAlign, pred: &[f64], (lo, hi): (usize, usize)) -> PeakTraces {
+    fn fill_from(
+        &mut self,
+        al: &TraceAlign,
+        pred: &[f64],
+        (lo, hi): (usize, usize),
+        pool: &mut Vec<Vec<f64>>,
+        pairs_buf: &mut Vec<f64>,
+    ) {
+        self.lo = lo;
+        self.hi = hi;
+        resize_vec2d_pooled(&mut self.traces, pool, al.traces_full.len());
         // `get`: the window of an empty axis (`0..=0`) is past its end, and gives no points.
-        let traces: Vec<Vec<f64>> = al
-            .traces_full
-            .iter()
-            .map(|t| t.get(lo..=hi).unwrap_or(&[]).to_vec())
-            .collect();
+        for (dst, src) in self.traces.iter_mut().zip(&al.traces_full) {
+            dst.clear();
+            if let Some(sl) = src.get(lo..=hi) {
+                dst.extend_from_slice(sl);
+            }
+        }
         let np = al.axis_full.get(lo..=hi).map_or(0, |a| a.len());
-        let mut ref_profile = vec![0.0f64; np];
-        for (fi, tr) in traces.iter().enumerate() {
+        self.ref_profile.clear();
+        self.ref_profile.resize(np, 0.0f64);
+        for (fi, tr) in self.traces.iter().enumerate() {
             let w = pred[fi].max(0.0);
-            for k in 0..np {
-                ref_profile[k] += w * tr[k];
+            for (dst, &x) in self.ref_profile.iter_mut().zip(tr.iter()).take(np) {
+                *dst += w * x;
             }
         }
-        let ref_profile_full = weighted_reference_full(&al.traces_full, pred, al.axis_full.len());
-        let stats = PairStats::new(
-            &traces,
+        let tf = al.axis_full.len();
+        self.ref_profile_full.clear();
+        self.ref_profile_full.resize(tf, 0.0f64);
+        for (f, x) in al.traces_full.iter().enumerate().take(pred.len()) {
+            let w = pred[f];
+            for (dst, v) in self.ref_profile_full.iter_mut().zip(x.iter()) {
+                *dst += w * v;
+            }
+        }
+        self.stats.fill_from(
+            &self.traces,
             np,
-            &ref_profile,
+            &self.ref_profile,
             &al.traces_full,
-            &ref_profile_full,
+            &self.ref_profile_full,
+            pairs_buf,
         );
-        PeakTraces {
-            lo,
-            hi,
-            traces,
-            ref_profile,
-            ref_profile_full,
-            stats,
-        }
+    }
+
+    #[cfg(test)]
+    fn new(al: &TraceAlign, pred: &[f64], win: (usize, usize)) -> PeakTraces {
+        let mut pk = PeakTraces::default();
+        let mut pool = Vec::new();
+        let mut pairs_buf = Vec::new();
+        pk.fill_from(al, pred, win, &mut pool, &mut pairs_buf);
+        pk
     }
 }
 
-/// Build the trace-derived fields of [`Evidence`] from a PSM's chromatogram
-/// rows (scalar fields default; the caller fills them), in one call. The chunked pass
-/// builds the same parts itself ([`apex_intensities`], [`peak_window`], [`PeakTraces`])
-/// so that `fragment_features` can share them, then calls [`evidence_from`]; this is the
-/// one-call form the tests use.
-#[cfg(test)]
-fn build_evidence(
-    rows: &[ChromRow],
-    al: TraceAlign,
-    ms1_rows: &[ChromRow],
-    apex_rt: f64,
-    frac: f64,
-    grace: usize,
-) -> Evidence {
-    let obs = apex_intensities(rows, apex_rt);
-    let pred: Vec<f64> = rows.iter().map(|r| r.pred_int as f64).collect();
-    let win = peak_window(&al.axis_full, &al.traces_full, &pred, apex_rt, frac, grace);
-    let peak = PeakTraces::new(&al, &pred, win);
-    evidence_from(rows, al, obs, pred, peak, ms1_rows, apex_rt)
-}
-
-/// The trace-derived fields of [`Evidence`] from parts built once per PSM: the apex
-/// intensities, the predicted intensities, the alignment (moved in: the Evidence owns it)
-/// and the peak window with its statistics. The families therefore see the same elution
-/// peak the legacy features use.
-fn evidence_from(
-    rows: &[ChromRow],
-    al: TraceAlign,
-    obs_apex: Vec<f64>,
-    pred: Vec<f64>,
-    peak: PeakTraces,
-    ms1_rows: &[ChromRow],
-    apex_rt: f64,
-) -> Evidence {
-    let m = rows.len();
-    let mut is_b = Vec::with_capacity(m);
-    let mut ordinal = Vec::with_capacity(m);
-    let mut frag_charge = Vec::with_capacity(m);
-    let mut frag_mz = Vec::with_capacity(m);
-    let mut frag_obs_mz = Vec::with_capacity(m);
-    let mut mass_err_ppm = Vec::with_capacity(m);
-    for r in rows {
-        let (b, o, c) = parse_ion(r.frag_name);
-        is_b.push(b);
-        ordinal.push(o);
-        frag_charge.push(c);
-        frag_mz.push(r.frag_mz);
-        frag_obs_mz.push(r.frag_obs_mz);
-        mass_err_ppm.push(ppm_diff(r.frag_obs_mz, r.frag_mz));
-    }
-
-    // The alignment is built once per PSM by the caller and read by `fragment_features`
-    // first; [`Evidence`] then owns it, so it is moved in rather than rebuilt here.
-    let TraceAlign {
-        axis_full,
-        traces_full,
-        im_full,
-    } = al;
-    let PeakTraces {
-        lo: lo_i,
-        hi: hi_i,
-        traces,
-        ref_profile,
-        ref_profile_full,
-        stats,
-    } = peak;
-    let axis: Vec<f64> = axis_full[lo_i..=hi_i].iter().map(|&x| x as f64).collect();
-    let axis_full_f: Vec<f64> = axis_full.iter().map(|&x| x as f64).collect();
-    // The per-point 1/K0 sliced to the elution peak, as the traces are.
-    let im_traces: Vec<Vec<f64>> = im_full
-        .iter()
-        .map(|t| t[lo_i..=hi_i].iter().map(|&x| x as f64).collect())
-        .collect();
-
-    let apex_idx = axis
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| (*a - apex_rt).abs().total_cmp(&(*b - apex_rt).abs()))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-
-    // MS1 isotope XICs [mono, +1, +2] sampled on the same grid as the fragments,
-    // mapped onto axis_full then sliced to the elution peak. Present only when the
-    // extract stage emitted them (grid mode + MS1 data); else empty.
-    //
-    // Extract writes an MS1 row on the fragments' own window grid (the same `grid_rt` every
-    // fragment row carries), so the usual row samples `axis_full` itself and the map below
-    // is the identity. `ms1_on_axis` recognises that case and slices the row directly: the
-    // map built three SipHash tables and a full-window vector per PSM to return, at every
-    // position, the value already stored there. Bit-identical: on a strictly ascending axis
-    // every bit pattern is distinct, so `map[axis_full[k]]` is exactly `r.inten[k]`, and
-    // both paths widen the same f32 to f64. Any other row (another grid, a length
-    // mismatch, an axis that is not strictly ascending) still goes through the map.
-    let axis_ascending = axis_full.windows(2).all(|w| w[0] < w[1]);
-    let ms1_on_axis = |r: &ChromRow| -> bool {
-        axis_ascending
-            && r.rt.len() == axis_full.len()
-            && r.inten.len() == r.rt.len()
-            && r.rt
-                .iter()
-                .zip(&axis_full)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-    };
-    let ms1_xic: Vec<Vec<f64>> = {
-        let mut out = Vec::new();
-        for name in ["ms1_mono", "ms1_iso1", "ms1_iso2"] {
-            if let Some(r) = ms1_rows.iter().find(|r| r.frag_name == name) {
-                if ms1_on_axis(r) {
-                    out.push(r.inten[lo_i..=hi_i].iter().map(|&v| v as f64).collect());
-                    continue;
-                }
-                let map: HashMap<u32, f32> =
-                    r.rt.iter()
-                        .zip(r.inten.iter())
-                        .map(|(&t, &v)| (t.to_bits(), v))
-                        .collect();
-                let full: Vec<f64> = axis_full
-                    .iter()
-                    .map(|t| *map.get(&t.to_bits()).unwrap_or(&0.0) as f64)
-                    .collect();
-                out.push(full[lo_i..=hi_i].to_vec());
-            }
-        }
-        if out.len() == 3 {
-            out
-        } else {
-            Vec::new()
-        }
-    };
-
+fn empty_evidence() -> Evidence {
     Evidence {
-        axis,
-        traces,
-        axis_full: axis_full_f,
-        traces_full,
-        pred,
-        obs_apex,
-        is_b,
-        ordinal,
-        frag_charge,
-        frag_mz,
-        frag_obs_mz,
-        mass_err_ppm,
-        apex_idx,
-        ref_profile,
-        ref_profile_full,
-        pair_stats: Some(stats),
-        apex_rt,
+        axis: Vec::new(),
+        traces: Vec::new(),
+        axis_full: Vec::new(),
+        traces_full: Vec::new(),
+        pred: Vec::new(),
+        obs_apex: Vec::new(),
+        is_b: Vec::new(),
+        ordinal: Vec::new(),
+        frag_charge: Vec::new(),
+        frag_mz: Vec::new(),
+        frag_obs_mz: Vec::new(),
+        mass_err_ppm: Vec::new(),
+        apex_idx: 0,
+        ref_profile: Vec::new(),
+        ref_profile_full: Vec::new(),
+        pair_stats: None,
+        apex_rt: 0.0,
         rt_pred_cal: 0.0,
         rt_lo: f64::NAN,
         rt_hi: f64::NAN,
@@ -1428,7 +1460,7 @@ fn evidence_from(
         ms1_iso1: None,
         ms1_iso2: None,
         ms1_isom1: None,
-        ms1_xic,
+        ms1_xic: Vec::new(),
         ms1_precursor_features: false,
         deconv_explained: 0.0,
         deconv_active: 0.0,
@@ -1439,9 +1471,212 @@ fn evidence_from(
         apex_im_mad: None,
         ms1_apex_im: None,
         im_pred_cal: None,
-        im_traces,
+        im_traces: Vec::new(),
         frag_tol_ppm: 20.0,
     }
+}
+
+/// Populate the trace-derived fields of `ev` from `rows`, `axis_full`, `shared_axis`,
+/// `lo_i..=hi_i`, and `ms1_rows`, reusing `vec2d_pool`, `align_map`, and `ms1_map`.
+/// The caller swaps `traces_full`, `traces`, `ref_profile`, `ref_profile_full`, `pred`,
+/// `obs_apex`, and `pair_stats` into `ev` before calling and swaps them back after.
+#[allow(clippy::too_many_arguments)]
+fn fill_evidence_derived(
+    ev: &mut Evidence,
+    rows: &[ChromRow],
+    axis_full: &[f32],
+    shared_axis: bool,
+    lo_i: usize,
+    hi_i: usize,
+    ms1_rows: &[ChromRow],
+    apex_rt: f64,
+    vec2d_pool: &mut Vec<Vec<f64>>,
+    align_map: &mut HashMap<u32, f32>,
+    ms1_map: &mut HashMap<u32, f32>,
+) {
+    let m = rows.len();
+    ev.is_b.clear();
+    ev.ordinal.clear();
+    ev.frag_charge.clear();
+    ev.frag_mz.clear();
+    ev.frag_obs_mz.clear();
+    ev.mass_err_ppm.clear();
+    ev.is_b.reserve(m);
+    ev.ordinal.reserve(m);
+    ev.frag_charge.reserve(m);
+    ev.frag_mz.reserve(m);
+    ev.frag_obs_mz.reserve(m);
+    ev.mass_err_ppm.reserve(m);
+    for r in rows {
+        let (b, o, c) = parse_ion(r.frag_name);
+        ev.is_b.push(b);
+        ev.ordinal.push(o);
+        ev.frag_charge.push(c);
+        ev.frag_mz.push(r.frag_mz);
+        ev.frag_obs_mz.push(r.frag_obs_mz);
+        ev.mass_err_ppm.push(ppm_diff(r.frag_obs_mz, r.frag_mz));
+    }
+
+    let peak_len = hi_i + 1 - lo_i;
+    ev.axis.clear();
+    ev.axis.reserve(peak_len);
+    ev.axis
+        .extend(axis_full[lo_i..=hi_i].iter().map(|&x| x as f64));
+    ev.axis_full.clear();
+    ev.axis_full.reserve(axis_full.len());
+    ev.axis_full.extend(axis_full.iter().map(|&x| x as f64));
+
+    // Per-point 1/K0 over the elution peak only (no `im_full` copy).
+    if rows.iter().any(|r| !r.im.is_empty()) {
+        resize_vec2d_pooled(&mut ev.im_traces, vec2d_pool, rows.len());
+        if shared_axis {
+            for (dst, r) in ev.im_traces.iter_mut().zip(rows) {
+                dst.clear();
+                if r.rt.is_empty() || r.im.len() != r.rt.len() {
+                    dst.resize(peak_len, 0.0);
+                } else {
+                    dst.reserve(peak_len);
+                    dst.extend(r.im[lo_i..=hi_i].iter().map(|&x| x as f64));
+                }
+            }
+        } else {
+            for (dst, r) in ev.im_traces.iter_mut().zip(rows) {
+                dst.clear();
+                dst.reserve(peak_len);
+                if r.im.len() == r.rt.len() {
+                    align_map.clear();
+                    for (&t, &v) in r.rt.iter().zip(r.im.iter()) {
+                        align_map.insert(t.to_bits(), v);
+                    }
+                    dst.extend(
+                        axis_full[lo_i..=hi_i]
+                            .iter()
+                            .map(|t| *align_map.get(&t.to_bits()).unwrap_or(&0.0) as f64),
+                    );
+                } else {
+                    dst.resize(peak_len, 0.0);
+                }
+            }
+        }
+    } else {
+        resize_vec2d_pooled(&mut ev.im_traces, vec2d_pool, 0);
+    }
+
+    ev.apex_idx = ev
+        .axis
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - apex_rt).abs().total_cmp(&(*b - apex_rt).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+
+    // MS1 isotope XICs [mono, +1, +2] sampled onto the elution peak.
+    let axis_ascending = axis_full.windows(2).all(|w| w[0] < w[1]);
+    let ms1_on_axis = |r: &ChromRow| -> bool {
+        axis_ascending
+            && r.rt.len() == axis_full.len()
+            && r.inten.len() == r.rt.len()
+            && r.rt
+                .iter()
+                .zip(axis_full)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    };
+    resize_vec2d_pooled(&mut ev.ms1_xic, vec2d_pool, 0);
+    let mut ms1_count = 0usize;
+    for name in ["ms1_mono", "ms1_iso1", "ms1_iso2"] {
+        if let Some(r) = ms1_rows.iter().find(|r| r.frag_name == name) {
+            let mut slot = vec2d_pool.pop().unwrap_or_default();
+            slot.clear();
+            slot.reserve(peak_len);
+            if ms1_on_axis(r) {
+                slot.extend(r.inten[lo_i..=hi_i].iter().map(|&v| v as f64));
+            } else {
+                ms1_map.clear();
+                for (&t, &v) in r.rt.iter().zip(r.inten.iter()) {
+                    ms1_map.insert(t.to_bits(), v);
+                }
+                slot.extend(
+                    axis_full[lo_i..=hi_i]
+                        .iter()
+                        .map(|t| *ms1_map.get(&t.to_bits()).unwrap_or(&0.0) as f64),
+                );
+            }
+            ev.ms1_xic.push(slot);
+            ms1_count += 1;
+        }
+    }
+    if ms1_count != 3 {
+        resize_vec2d_pooled(&mut ev.ms1_xic, vec2d_pool, 0);
+    }
+    ev.apex_rt = apex_rt;
+}
+
+/// Build the trace-derived fields of [`Evidence`] from a PSM's chromatogram
+/// rows (scalar fields default; the caller fills them), in one call.
+#[cfg(test)]
+fn build_evidence(
+    rows: &[ChromRow],
+    al: TraceAlign,
+    ms1_rows: &[ChromRow],
+    apex_rt: f64,
+    frac: f64,
+    grace: usize,
+) -> Evidence {
+    let obs = apex_intensities(rows, apex_rt);
+    let pred: Vec<f64> = rows.iter().map(|r| r.pred_int as f64).collect();
+    let win = peak_window(&al.axis_full, &al.traces_full, &pred, apex_rt, frac, grace);
+    let peak = PeakTraces::new(&al, &pred, win);
+    evidence_from(rows, al, obs, pred, peak, ms1_rows, apex_rt)
+}
+
+#[cfg(test)]
+fn evidence_from(
+    rows: &[ChromRow],
+    al: TraceAlign,
+    obs_apex: Vec<f64>,
+    pred: Vec<f64>,
+    peak: PeakTraces,
+    ms1_rows: &[ChromRow],
+    apex_rt: f64,
+) -> Evidence {
+    let mut ev = empty_evidence();
+    let TraceAlign {
+        axis_full,
+        traces_full,
+        shared_axis,
+    } = al;
+    let PeakTraces {
+        lo: lo_i,
+        hi: hi_i,
+        traces,
+        ref_profile,
+        ref_profile_full,
+        stats,
+    } = peak;
+    ev.traces_full = traces_full;
+    ev.traces = traces;
+    ev.ref_profile = ref_profile;
+    ev.ref_profile_full = ref_profile_full;
+    ev.pair_stats = Some(stats);
+    ev.pred = pred;
+    ev.obs_apex = obs_apex;
+    let mut vec2d_pool = Vec::new();
+    let mut align_map = HashMap::new();
+    let mut ms1_map = HashMap::new();
+    fill_evidence_derived(
+        &mut ev,
+        rows,
+        &axis_full,
+        shared_axis,
+        lo_i,
+        hi_i,
+        ms1_rows,
+        apex_rt,
+        &mut vec2d_pool,
+        &mut align_map,
+        &mut ms1_map,
+    );
+    ev
 }
 
 pub struct FeaturesParams<'a> {
@@ -1494,15 +1729,34 @@ const CHUNK_CHROM_ROWS: usize = 1 << 20;
 /// of magnitude below 65,536 PSM rows, so it runs one chunk with the limit and without it.
 const CHUNK_PSM_ROWS: usize = 1 << 16;
 
+/// Single-run ceiling for one resident `ChromChunk`'s estimated payload (512 MiB).
+/// Standard 3D v2 chunks (<=65,536 PSMs) sit at ~170-430 MiB after compact trimmed storage,
+/// preserving standard 3D single-run boundaries while capping wide RT windows, ZT Scan,
+/// rt-bootstrap, and 4D ion-mobility runs.
+const CHUNK_TRACE_BYTES_MAX: usize = 512 << 20;
+
+/// Lower floor per chunk (32 MiB) to prevent excessive Parquet row-group overlap under high
+/// concurrency on tight hosts.
+const CHUNK_TRACE_BYTES_MIN: usize = 32 << 20;
+
+/// Maximum share of available RAM headroom (`sched::MemoryReading::available`) dedicated to
+/// all concurrent chains' resident chromatogram chunks (`chains * (loaders + 1)`).
+const CHROM_STORE_MEM_FRACTION: f64 = 0.25;
+
+/// Fixed per-row scalar/offset overhead in `ChromChunk::frag` (conservative upper bound for MS1).
+const CHROM_ROW_FIXED_BYTES: usize = 56;
+
 /// Rows per parquet row group of the features table: the encoder buffers
 /// `rows x n_features x 8` bytes, so 2^16 rows of the 387-feature Extended set is
 /// ~200 MB in flight instead of the writer default's ~3 GB.
 const FEATURE_ROW_GROUP_ROWS: usize = 1 << 16;
 
-/// Rows per block of the parallel assembly of a chunk's value columns: each block writes
-/// its own rows of every column, 2,048 x 8 bytes per column, so a block's slices of a few
-/// hundred columns stay in cache while its rows are written.
-const ASSEMBLE_BLOCK_ROWS: usize = 2048;
+/// Rows per column-major micro-block during fused compute+assembly (`64 * n_cols * 8` B,
+/// ~235 KiB at 459 columns, fits inside L2).
+const FUSE_BLOCK_ROWS: usize = 64;
+
+/// Maximum outer rayon stripe size for fused compute+assembly (matches previous block bound).
+const FUSE_STRIPE_MAX: usize = 2048;
 
 /// Rows per decoded chromatogram batch. Matches the list-column batch size of the IO
 /// layer, so a batch is tens of MB whatever the chunk size is.
@@ -1534,8 +1788,7 @@ impl NameTab {
 }
 
 /// One row's values as the chunk store receives them: a whole trace, or a v2 row's stored
-/// run, which [`crate::chromatograms::append_dense`] rebuilds with its `+0.0` margins
-/// straight into the store instead of through the decoder's buffer and a second copy.
+/// trimmed run kept compact until a worker expands it via [`crate::chromatograms::append_dense`].
 #[derive(Clone, Copy)]
 enum Trace<'a> {
     Whole(&'a [f32]),
@@ -1546,15 +1799,17 @@ enum Trace<'a> {
     },
 }
 
-impl Trace<'_> {
-    fn append_to(self, out: &mut Vec<f32>) {
+impl<'a> Trace<'a> {
+    /// Returns `(stored_slice, trace_offset, trace_len)` without expanding v2 zero margins.
+    #[inline]
+    fn stored_and_span(self) -> (&'a [f32], u32, u32) {
         match self {
-            Trace::Whole(v) => out.extend_from_slice(v),
+            Trace::Whole(v) => (v, 0, v.len() as u32),
             Trace::Run {
                 stored,
                 offset,
                 len,
-            } => crate::chromatograms::append_dense(stored, offset, len, out),
+            } => (stored, offset, len),
         }
     }
 }
@@ -1563,8 +1818,15 @@ impl Trace<'_> {
 /// trace, not a zero-filled one, for a predicted fragment that was never observed).
 const NO_AXIS: u32 = u32::MAX;
 
-/// One flat set of chromatogram rows (fragments, or the MS1 isotope XICs), grouped by
-/// candidate. One allocation per array instead of two `Vec`s per row.
+#[inline]
+fn reserve_total<T>(v: &mut Vec<T>, target: usize) {
+    if target > v.capacity() {
+        v.reserve_exact(target - v.len());
+    }
+}
+
+/// One flat set of fragment chromatogram rows, grouped by candidate. One allocation per
+/// array instead of two `Vec`s per row, storing v2 trimmed runs without zero-padding.
 #[derive(Default)]
 struct RowSet {
     name_id: Vec<u32>,
@@ -1573,20 +1835,28 @@ struct RowSet {
     pred_int: Vec<f32>,
     /// Index into [`ChromChunk::axis_off`], or [`NO_AXIS`] for an empty trace.
     axis_id: Vec<u32>,
-    /// Row `r`'s intensities are `int_vals[int_off[r]..int_off[r + 1]]`.
+    /// Row `r`'s stored (possibly trimmed) intensities are `int_vals[int_off[r]..int_off[r + 1]]`.
     int_off: Vec<usize>,
     int_vals: Vec<f32>,
-    /// Per-point 1/K0 on the same offsets as `int_vals`, or empty when not read.
+    /// Per-point 1/K0 on the same stored offsets as `int_vals` when `has_im` is true, else empty.
     im_vals: Vec<f32>,
+    /// True when the chunk stream decoded per-point 1/K0 for fragment rows (keeps `im_vals`
+    /// aligned with `int_vals` even when every stored v2 slice in the chunk is empty).
+    has_im: bool,
+    /// Start index of the stored run inside the full trace (0 for v1 / whole traces).
+    trace_offset: Vec<u32>,
+    /// Full (untrimmed) trace length in points.
+    trace_len: Vec<u32>,
     /// Candidate `c`'s rows are `cand_off[c]..cand_off[c + 1]`.
     cand_off: Vec<usize>,
 }
 
 impl RowSet {
-    fn new() -> RowSet {
+    fn new(has_im: bool) -> RowSet {
         RowSet {
             int_off: vec![0],
             cand_off: vec![0],
+            has_im,
             ..Default::default()
         }
     }
@@ -1604,8 +1874,125 @@ impl RowSet {
             + crate::memlog::bytes_of(&self.int_off)
             + crate::memlog::bytes_of(&self.int_vals)
             + crate::memlog::bytes_of(&self.im_vals)
+            + crate::memlog::bytes_of(&self.trace_offset)
+            + crate::memlog::bytes_of(&self.trace_len)
             + crate::memlog::bytes_of(&self.cand_off)
     }
+
+    fn reserve_totals(&mut self, cands: usize, rows: usize, vals: usize) {
+        reserve_total(&mut self.name_id, rows);
+        reserve_total(&mut self.frag_mz, rows);
+        reserve_total(&mut self.frag_obs_mz, rows);
+        reserve_total(&mut self.pred_int, rows);
+        reserve_total(&mut self.axis_id, rows);
+        reserve_total(&mut self.int_off, rows.saturating_add(1));
+        reserve_total(&mut self.int_vals, vals);
+        if self.has_im {
+            reserve_total(&mut self.im_vals, vals);
+        }
+        reserve_total(&mut self.trace_offset, rows);
+        reserve_total(&mut self.trace_len, rows);
+        reserve_total(&mut self.cand_off, cands.saturating_add(1));
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.name_id.shrink_to_fit();
+        self.frag_mz.shrink_to_fit();
+        self.frag_obs_mz.shrink_to_fit();
+        self.pred_int.shrink_to_fit();
+        self.axis_id.shrink_to_fit();
+        self.int_off.shrink_to_fit();
+        self.int_vals.shrink_to_fit();
+        self.im_vals.shrink_to_fit();
+        self.trace_offset.shrink_to_fit();
+        self.trace_len.shrink_to_fit();
+        self.cand_off.shrink_to_fit();
+    }
+}
+
+/// Minimal MS1 XIC row set: `evidence_from` reads only `frag_name`, `rt`, and `inten`, so
+/// MS1 rows never decode or store `im_vals`, `frag_mz`, `frag_obs_mz`, or `pred_int`.
+#[derive(Default)]
+struct Ms1RowSet {
+    name_id: Vec<u32>,
+    axis_id: Vec<u32>,
+    int_off: Vec<usize>,
+    int_vals: Vec<f32>,
+    trace_offset: Vec<u32>,
+    trace_len: Vec<u32>,
+    cand_off: Vec<usize>,
+}
+
+impl Ms1RowSet {
+    fn new() -> Ms1RowSet {
+        Ms1RowSet {
+            int_off: vec![0],
+            cand_off: vec![0],
+            ..Default::default()
+        }
+    }
+
+    fn nrows(&self) -> usize {
+        self.name_id.len()
+    }
+
+    fn payload_bytes(&self) -> usize {
+        crate::memlog::bytes_of(&self.name_id)
+            + crate::memlog::bytes_of(&self.axis_id)
+            + crate::memlog::bytes_of(&self.int_off)
+            + crate::memlog::bytes_of(&self.int_vals)
+            + crate::memlog::bytes_of(&self.trace_offset)
+            + crate::memlog::bytes_of(&self.trace_len)
+            + crate::memlog::bytes_of(&self.cand_off)
+    }
+
+    fn reserve_totals(&mut self, cands: usize, rows: usize, vals: usize) {
+        if rows == 0 {
+            return;
+        }
+        reserve_total(&mut self.name_id, rows);
+        reserve_total(&mut self.axis_id, rows);
+        reserve_total(&mut self.int_off, rows.saturating_add(1));
+        reserve_total(&mut self.int_vals, vals);
+        reserve_total(&mut self.trace_offset, rows);
+        reserve_total(&mut self.trace_len, rows);
+        reserve_total(&mut self.cand_off, cands.saturating_add(1));
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.name_id.shrink_to_fit();
+        self.axis_id.shrink_to_fit();
+        self.int_off.shrink_to_fit();
+        self.int_vals.shrink_to_fit();
+        self.trace_offset.shrink_to_fit();
+        self.trace_len.shrink_to_fit();
+        self.cand_off.shrink_to_fit();
+    }
+}
+
+/// Per-worker scratch buffer for expanding trimmed v2 rows into dense slices on demand.
+#[derive(Default)]
+struct TraceExpandBuf {
+    inten: Vec<f32>,
+    im: Vec<f32>,
+    /// `(lo, hi)` into `inten`/`im`, or `(usize::MAX, 0)` when the row is untrimmed and
+    /// borrows directly from `ChromChunk`.
+    spans: Vec<(usize, usize)>,
+}
+
+impl TraceExpandBuf {
+    fn clear(&mut self) {
+        self.inten.clear();
+        self.im.clear();
+        self.spans.clear();
+    }
+}
+
+/// Disjoint fragment and MS1 expansion buffers so both row views stay borrowed simultaneously.
+#[derive(Default)]
+struct ExpandScratch {
+    frag: TraceExpandBuf,
+    ms1: TraceExpandBuf,
 }
 
 /// One chunk of the chromatogram table: a contiguous run of candidates, with the RT axis
@@ -1618,7 +2005,7 @@ struct ChromChunk {
     cids: Vec<u32>,
     index: HashMap<u32, usize>,
     frag: RowSet,
-    ms1: RowSet,
+    ms1: Ms1RowSet,
     /// Axis `a` is `axis_vals[axis_off[a]..axis_off[a + 1]]`.
     axis_off: Vec<usize>,
     axis_vals: Vec<f32>,
@@ -1627,10 +2014,10 @@ struct ChromChunk {
 }
 
 impl ChromChunk {
-    fn new() -> ChromChunk {
+    fn new(has_im: bool) -> ChromChunk {
         ChromChunk {
-            frag: RowSet::new(),
-            ms1: RowSet::new(),
+            frag: RowSet::new(has_im),
+            ms1: Ms1RowSet::new(),
             axis_off: vec![0],
             ..Default::default()
         }
@@ -1665,9 +2052,8 @@ impl ChromChunk {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_row(
+    fn push_frag_row(
         &mut self,
-        is_ms1: bool,
         name_id: u32,
         frag_mz: f64,
         frag_obs_mz: f64,
@@ -1677,24 +2063,66 @@ impl ChromChunk {
         im: Option<Trace>,
     ) {
         let axis_id = self.axis_for(rt);
-        let set = if is_ms1 {
-            &mut self.ms1
-        } else {
-            &mut self.frag
-        };
-        set.name_id.push(name_id);
-        set.frag_mz.push(frag_mz);
-        set.frag_obs_mz.push(frag_obs_mz);
-        set.pred_int.push(pred_int);
-        set.axis_id.push(axis_id);
-        inten.append_to(&mut set.int_vals);
-        if let Some(im) = im {
+        let (stored, offset, len) = inten.stored_and_span();
+        self.frag.name_id.push(name_id);
+        self.frag.frag_mz.push(frag_mz);
+        self.frag.frag_obs_mz.push(frag_obs_mz);
+        self.frag.pred_int.push(pred_int);
+        self.frag.axis_id.push(axis_id);
+        self.frag.int_vals.extend_from_slice(stored);
+        self.frag.trace_offset.push(offset);
+        self.frag.trace_len.push(len);
+        if self.frag.has_im {
+            if let Some(im_trace) = im {
+                let (im_stored, _, _) = im_trace.stored_and_span();
+                self.frag.im_vals.extend_from_slice(im_stored);
+            }
             // An absent fragment has an empty 1/K0 list beside its empty trace; any other is
             // parallel to the intensities, so the two share `int_off`.
-            im.append_to(&mut set.im_vals);
-            set.im_vals.resize(set.int_vals.len(), 0.0);
+            self.frag.im_vals.resize(self.frag.int_vals.len(), 0.0);
         }
-        set.int_off.push(set.int_vals.len());
+        self.frag.int_off.push(self.frag.int_vals.len());
+    }
+
+    fn push_ms1_row(&mut self, name_id: u32, rt: &[f32], inten: Trace) {
+        let axis_id = self.axis_for(rt);
+        let (stored, offset, len) = inten.stored_and_span();
+        self.ms1.name_id.push(name_id);
+        self.ms1.axis_id.push(axis_id);
+        self.ms1.int_vals.extend_from_slice(stored);
+        self.ms1.trace_offset.push(offset);
+        self.ms1.trace_len.push(len);
+        self.ms1.int_off.push(self.ms1.int_vals.len());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_totals(
+        &mut self,
+        cands: usize,
+        frag_rows: usize,
+        frag_vals: usize,
+        ms1_rows: usize,
+        ms1_vals: usize,
+        axes: usize,
+        axis_vals: usize,
+    ) {
+        reserve_total(&mut self.cids, cands);
+        if cands > self.index.capacity() {
+            self.index.reserve(cands - self.index.len());
+        }
+        reserve_total(&mut self.axis_off, axes.saturating_add(1));
+        reserve_total(&mut self.axis_vals, axis_vals);
+        self.frag.reserve_totals(cands, frag_rows, frag_vals);
+        self.ms1.reserve_totals(cands, ms1_rows, ms1_vals);
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.cids.shrink_to_fit();
+        self.index.shrink_to_fit();
+        self.axis_off.shrink_to_fit();
+        self.axis_vals.shrink_to_fit();
+        self.frag.shrink_to_fit();
+        self.ms1.shrink_to_fit();
     }
 
     fn axis(&self, id: u32) -> &[f32] {
@@ -1705,20 +2133,126 @@ impl ChromChunk {
         &self.axis_vals[self.axis_off[a]..self.axis_off[a + 1]]
     }
 
-    /// Candidate `ci`'s rows of one set as the borrowed view the feature code takes.
-    fn rows<'a>(&'a self, set: &'a RowSet, ci: usize, names: &'a NameTab) -> Vec<ChromRow<'a>> {
-        (set.cand_off[ci]..set.cand_off[ci + 1])
-            .map(|r| ChromRow {
-                frag_name: names.get(set.name_id[r]),
-                frag_mz: set.frag_mz[r],
-                frag_obs_mz: set.frag_obs_mz[r],
-                pred_int: set.pred_int[r],
-                rt: self.axis(set.axis_id[r]),
-                inten: &set.int_vals[set.int_off[r]..set.int_off[r + 1]],
-                im: set
-                    .im_vals
-                    .get(set.int_off[r]..set.int_off[r + 1])
-                    .unwrap_or(&[]),
+    /// Candidate `ci`'s fragment rows as borrowed views, borrowing untrimmed rows directly
+    /// and expanding trimmed v2 runs into `buf`.
+    fn frag_rows<'a>(
+        &'a self,
+        ci: usize,
+        names: &'a NameTab,
+        buf: &'a mut TraceExpandBuf,
+    ) -> Vec<ChromRow<'a>> {
+        let set = &self.frag;
+        let range = set.cand_off[ci]..set.cand_off[ci + 1];
+        buf.clear();
+        buf.spans.reserve(range.len());
+        for r in range.clone() {
+            let (s_lo, s_hi) = (set.int_off[r], set.int_off[r + 1]);
+            let off = set.trace_offset[r];
+            let len = set.trace_len[r];
+            if off == 0 && (s_hi - s_lo) == len as usize {
+                buf.spans.push((usize::MAX, 0));
+            } else {
+                let start = buf.inten.len();
+                crate::chromatograms::append_dense(
+                    &set.int_vals[s_lo..s_hi],
+                    off,
+                    len,
+                    &mut buf.inten,
+                );
+                if set.has_im {
+                    crate::chromatograms::append_dense(
+                        &set.im_vals[s_lo..s_hi],
+                        off,
+                        len,
+                        &mut buf.im,
+                    );
+                }
+                buf.spans.push((start, buf.inten.len()));
+            }
+        }
+        let buf_int: &[f32] = &buf.inten;
+        let buf_im: &[f32] = &buf.im;
+        let buf_spans: &[(usize, usize)] = &buf.spans;
+        range
+            .zip(buf_spans)
+            .map(|(r, &(b_lo, b_hi))| {
+                let (s_lo, s_hi) = (set.int_off[r], set.int_off[r + 1]);
+                let (inten, im) = if b_lo == usize::MAX {
+                    (
+                        &set.int_vals[s_lo..s_hi],
+                        if set.has_im {
+                            &set.im_vals[s_lo..s_hi]
+                        } else {
+                            &[]
+                        },
+                    )
+                } else {
+                    (
+                        &buf_int[b_lo..b_hi],
+                        if set.has_im { &buf_im[b_lo..b_hi] } else { &[] },
+                    )
+                };
+                ChromRow {
+                    frag_name: names.get(set.name_id[r]),
+                    frag_mz: set.frag_mz[r],
+                    frag_obs_mz: set.frag_obs_mz[r],
+                    pred_int: set.pred_int[r],
+                    rt: self.axis(set.axis_id[r]),
+                    inten,
+                    im,
+                }
+            })
+            .collect()
+    }
+
+    /// Candidate `ci`'s MS1 rows as borrowed views (scalar metadata and `im` are empty).
+    fn ms1_rows<'a>(
+        &'a self,
+        ci: usize,
+        names: &'a NameTab,
+        buf: &'a mut TraceExpandBuf,
+    ) -> Vec<ChromRow<'a>> {
+        let set = &self.ms1;
+        let range = set.cand_off[ci]..set.cand_off[ci + 1];
+        buf.clear();
+        buf.spans.reserve(range.len());
+        for r in range.clone() {
+            let (s_lo, s_hi) = (set.int_off[r], set.int_off[r + 1]);
+            let off = set.trace_offset[r];
+            let len = set.trace_len[r];
+            if off == 0 && (s_hi - s_lo) == len as usize {
+                buf.spans.push((usize::MAX, 0));
+            } else {
+                let start = buf.inten.len();
+                crate::chromatograms::append_dense(
+                    &set.int_vals[s_lo..s_hi],
+                    off,
+                    len,
+                    &mut buf.inten,
+                );
+                buf.spans.push((start, buf.inten.len()));
+            }
+        }
+        let buf_int: &[f32] = &buf.inten;
+        let buf_spans: &[(usize, usize)] = &buf.spans;
+        range
+            .zip(buf_spans)
+            .map(|(r, &(b_lo, b_hi))| {
+                let (s_lo, s_hi) = (set.int_off[r], set.int_off[r + 1]);
+                let inten = if b_lo == usize::MAX {
+                    &set.int_vals[s_lo..s_hi]
+                } else {
+                    &buf_int[b_lo..b_hi]
+                };
+                ChromRow {
+                    frag_name: names.get(set.name_id[r]),
+                    frag_mz: 0.0,
+                    frag_obs_mz: 0.0,
+                    pred_int: 0.0,
+                    rt: self.axis(set.axis_id[r]),
+                    inten,
+                    im: &[],
+                }
             })
             .collect()
     }
@@ -1734,11 +2268,11 @@ impl ChromChunk {
 /// requested row count at a time. One decoded batch is resident beyond the chunk; a batch
 /// straddling a chunk boundary is sliced and its remainder kept for the next chunk.
 ///
-/// Reads either chromatogram layout ([`crate::chromatograms`]). A v2 row is turned back into
-/// its v1 row by the stream's [`Decoder`] before it reaches [`ChromChunk::push_row`], so the
-/// chunk, and every feature computed from it, is the one the v1 table gives. The decoder
-/// follows the rows in order, so a stream must start at a row group or at a candidate's
-/// first row.
+/// Reads either chromatogram layout ([`crate::chromatograms`]). A v2 row keeps its stored
+/// trimmed run inside [`ChromChunk`] and is expanded on demand in [`ChromChunk::frag_rows`]
+/// and [`ChromChunk::ms1_rows`], so every feature computed from it is identical to v1. The
+/// decoder follows the rows in order, so a stream must start at a row group or at a
+/// candidate's first row.
 ///
 /// Opened with `want_im` on a table that has the per-point 1/K0 list, the stream also
 /// reads each row's list, which the decoder rebuilds with the trace's `+0.0` margins
@@ -1767,12 +2301,17 @@ impl ChromStream {
     /// or on a table without the list, the projection is the one the stream always read.
     #[cfg(test)]
     fn open(ch: &TableFile, want_im: bool) -> Result<ChromStream> {
-        ChromStream::open_with(ch, want_im, false)
+        ChromStream::open_opts(ch, want_im, false, None)
     }
 
-    /// [`ChromStream::open`], with the batches decoded one ahead on a thread of their own
-    /// when `prefetch` is set ([`Batches::prefetch`]).
-    fn open_with(ch: &TableFile, want_im: bool, prefetch: bool) -> Result<ChromStream> {
+    /// [`ChromStream::open`], with optional single-batch prefetch and explicit decode-group
+    /// cap (`None` keeps automatic sizing and `MUMDIA_PARQUET_DECODE_THREADS`).
+    fn open_opts(
+        ch: &TableFile,
+        want_im: bool,
+        prefetch: bool,
+        decode_threads: Option<usize>,
+    ) -> Result<ChromStream> {
         let has_obs_mz = ch.has_column("frag_obs_mz");
         let layout = Layout::of(ch)?;
         let has_im = want_im && ch.has_column(layout.im_column());
@@ -1790,9 +2329,13 @@ impl ChromStream {
         if has_im {
             cols.push(layout.im_column());
         }
+        let opts = match decode_threads {
+            Some(t) => ScanOptions::default().with_decode_threads(t),
+            None => ScanOptions::default(),
+        };
         // `frag_name` through its dictionary: a few dozen distinct names over tens of
         // millions of rows, so a row is a key and each name is interned once per batch.
-        let reader = ch.batches_dict(Some(&cols), CHROM_BATCH_ROWS, &["frag_name"])?;
+        let reader = ch.scan_dict(Some(&cols), CHROM_BATCH_ROWS, &["frag_name"], &opts)?;
         Ok(ChromStream {
             inner: if prefetch {
                 Batches::prefetch(reader)?
@@ -1820,9 +2363,10 @@ impl ChromStream {
     /// Read exactly `want` rows into a chunk. `names` is shared across chunks so the same
     /// fragment name interns to the same id for the whole run.
     fn read_chunk(&mut self, want: usize, names: &mut NameTab) -> Result<ChromChunk> {
-        let mut chunk = ChromChunk::new();
+        let mut chunk = ChromChunk::new(self.has_im);
         let mut open: Option<u32> = None;
         let mut taken = 0usize;
+        let mut reserved = false;
         while taken < want {
             // Every caller asks for the rows its plan counted, so running out is an error: a
             // prefetch thread that panicked ends its channel exactly like the end of the table.
@@ -1884,12 +2428,8 @@ impl ChromStream {
                 Layout::V2 => Some(TraceCols::of(&b)?),
             };
             // Trace values are read as slices of the decoded batch and copied ONCE, by
-            // `push_row` (the axis is deduplicated against the candidate's earlier rows
-            // before it is stored, and the intensities are appended to the flat buffer).
-            // They used to go through a per-row scratch buffer, which was a second full
-            // copy of the payload plus an `Arc` allocation per row per column; see
-            // [`ListF32::row_slice`]. A v2 row's trace with its zero margins is rebuilt once, in the
-            // decoder's buffer, and borrowed from there the same way.
+            // `push_frag_row` / `push_ms1_row` (the axis is deduplicated against the candidate's
+            // earlier rows before it is stored, and stored runs stay compact until expanded).
             for k in 0..n {
                 let c = cid.value(k);
                 if open != Some(c) {
@@ -1899,14 +2439,40 @@ impl ChromStream {
                     chunk.open_candidate(c);
                     open = Some(c);
                 }
+                // A NULL name reads as "", as `StringArray::value` read it.
+                let (nm, id) = match &name {
+                    StrBatch::Dict { keys, values, .. } if !name_col.is_null(k) => {
+                        let key = keys[k] as usize;
+                        let nm = values.value(key);
+                        let id = match key_id[key] {
+                            u32::MAX => {
+                                let id = names.intern(nm);
+                                key_id[key] = id;
+                                id
+                            }
+                            id => id,
+                        };
+                        (nm, id)
+                    }
+                    StrBatch::Dict { .. } => ("", names.intern("")),
+                    StrBatch::Plain(a) => {
+                        let nm = a.value(k);
+                        (nm, names.intern(nm))
+                    }
+                };
+                let is_ms1 = nm.starts_with("ms1_");
                 let rt_row = rt.row_slice(k, rc)?;
                 let int_row = inten.row_slice(k, ic)?;
-                let im_row = match &im {
-                    Some(a) => Some(a.row_slice(k, mc)?),
-                    None => None,
+                let im_row = if is_ms1 {
+                    None
+                } else {
+                    match &im {
+                        Some(a) => Some(a.row_slice(k, mc)?),
+                        None => None,
+                    }
                 };
-                // A v1 1/K0 list is parallel to its trace as stored; a v2 one is rebuilt with
-                // the trace, `+0.0` outside the stored run, as `Decoder::row_im` rebuilds it.
+                // A v1 1/K0 list is parallel to its trace as stored; a v2 one keeps its stored
+                // run until `frag_rows` expands it with `+0.0` margins.
                 let (rt_row, int_row, im_row) = match &trace {
                     None => (rt_row, Trace::Whole(int_row), im_row.map(Trace::Whole)),
                     Some(t) => {
@@ -1929,43 +2495,43 @@ impl ChromStream {
                         (axis, run(int_row), im_row.map(run))
                     }
                 };
-                // A NULL name reads as "", as `StringArray::value` read it.
-                let (nm, id) = match &name {
-                    StrBatch::Dict { keys, values, .. } if !name_col.is_null(k) => {
-                        let key = keys[k] as usize;
-                        let nm = values.value(key);
-                        let id = match key_id[key] {
-                            u32::MAX => {
-                                let id = names.intern(nm);
-                                key_id[key] = id;
-                                id
-                            }
-                            id => id,
-                        };
-                        (nm, id)
-                    }
-                    StrBatch::Dict { .. } => ("", names.intern("")),
-                    StrBatch::Plain(a) => {
-                        let nm = a.value(k);
-                        (nm, names.intern(nm))
-                    }
-                };
-                chunk.push_row(
-                    nm.starts_with("ms1_"),
-                    id,
-                    fmz.value(k),
-                    obsmz.map(|a| a.value(k)).unwrap_or_else(|| fmz.value(k)),
-                    pint.value(k),
-                    rt_row,
-                    int_row,
-                    im_row,
-                );
+                if is_ms1 {
+                    chunk.push_ms1_row(id, rt_row, int_row);
+                } else {
+                    chunk.push_frag_row(
+                        id,
+                        fmz.value(k),
+                        obsmz.map(|a| a.value(k)).unwrap_or_else(|| fmz.value(k)),
+                        pint.value(k),
+                        rt_row,
+                        int_row,
+                        im_row,
+                    );
+                }
             }
             taken += n;
+            if !reserved && taken > 0 && taken < want {
+                let scale = |obs: usize| {
+                    let est = usize::try_from((obs as u128 * want as u128) / taken as u128)
+                        .unwrap_or(usize::MAX);
+                    est.saturating_add(est >> 4)
+                };
+                chunk.reserve_totals(
+                    scale(chunk.cids.len()).min(want),
+                    scale(chunk.frag.nrows()).min(want),
+                    scale(chunk.frag.int_vals.len()),
+                    scale(chunk.ms1.nrows()).min(want),
+                    scale(chunk.ms1.int_vals.len()),
+                    scale(chunk.axis_off.len().saturating_sub(1)),
+                    scale(chunk.axis_vals.len()),
+                );
+                reserved = true;
+            }
         }
         if open.is_some() {
             chunk.close_candidate();
         }
+        chunk.shrink_to_fit();
         Ok(chunk)
     }
 }
@@ -1974,24 +2540,31 @@ impl ChromStream {
 enum Batches {
     /// Decoded on the calling thread, when it asks for the next one.
     Direct(mumdia_io::table::BatchReader),
-    /// Decoded one ahead on a thread of its own, in order: while the stream copies batch `i`
-    /// into its chunk, the next is already being decoded.
-    Prefetch(std::sync::mpsc::Receiver<Result<RecordBatch>>),
+    /// Decoded one ahead on a joined thread of its own, in order.
+    Prefetch {
+        rx: Option<std::sync::mpsc::Receiver<Result<RecordBatch>>>,
+        join: Option<std::thread::JoinHandle<()>>,
+    },
+}
+
+impl Drop for Batches {
+    fn drop(&mut self) {
+        if let Batches::Prefetch { rx, join } = self {
+            // Disconnect first so a sender blocked in `tx.send` wakes immediately.
+            drop(rx.take());
+            if let Some(h) = join.take() {
+                let _ = h.join();
+            }
+        }
+    }
 }
 
 impl Batches {
-    /// Decode `reader` on a thread of its own, at most one batch ahead of the consumer
-    /// (the one in the channel) plus the one being decoded: two 4,096-row batches, a few MB.
-    ///
-    /// The main pass's loaders spent 73% of their time waiting for their own batch to
-    /// decode on the codec pool and 27% copying it into the chunk, one after the other
-    /// (gdb samples of a standalone features pass on a HYE diaPASEF run). The thread
-    /// overlaps the two. It mostly waits on the codec pool, which does the decoding, so it
-    /// adds little CPU. It stops at the end of the table, after an error, or when the stream
-    /// is dropped (the send fails).
+    /// Decode `reader` on a joined thread of its own, at most one batch ahead of the
+    /// consumer (the one in the channel) plus the one being decoded.
     fn prefetch(reader: mumdia_io::table::BatchReader) -> Result<Batches> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<RecordBatch>>(1);
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("mumdia-chrom-prefetch".into())
             .spawn(move || {
                 for b in reader {
@@ -2002,15 +2575,101 @@ impl Batches {
                 }
             })
             .context("spawning the chromatogram prefetch thread")?;
-        Ok(Batches::Prefetch(rx))
+        Ok(Batches::Prefetch {
+            rx: Some(rx),
+            join: Some(join),
+        })
     }
 
     fn next(&mut self) -> Option<Result<RecordBatch>> {
         match self {
             Batches::Direct(r) => r.next(),
-            Batches::Prefetch(rx) => rx.recv().ok(),
+            Batches::Prefetch { rx, join } => {
+                let r = rx.as_ref()?.recv().ok();
+                if r.is_none() {
+                    drop(rx.take());
+                    if let Some(h) = join.take() {
+                        if h.join().is_err() {
+                            return Some(Err(anyhow!("chromatograms: prefetch thread panicked")));
+                        }
+                    }
+                }
+                r
+            }
         }
     }
+}
+
+/// Per-row-group estimated decoded payload bytes per chromatogram row, derived from the
+/// Parquet footer alone (zero data pages decoded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowGroupBytes {
+    row_start: usize,
+    rows: usize,
+    bytes_per_row: usize,
+}
+
+fn chrom_row_group_bytes(path: &str, layout: Layout, want_im: bool) -> Result<Vec<RowGroupBytes>> {
+    use parquet::file::metadata::ParquetMetaDataReader;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {path}"))?;
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&file)
+        .with_context(|| format!("reading parquet footer {path}"))?;
+    let descr = meta.file_metadata().schema_descr();
+    let fields = descr.root_schema().get_fields();
+    let int_name = layout.intensity_column();
+    let rt_name = layout.rt_column();
+    let im_name = layout.im_column();
+    let mut int_col = None;
+    let mut rt_col = None;
+    let mut im_col = None;
+    for c in 0..descr.num_columns() {
+        let name = fields[descr.get_column_root_idx(c)].name();
+        if name == int_name {
+            int_col = Some(c);
+        } else if name == rt_name {
+            rt_col = Some(c);
+        } else if want_im && name == im_name {
+            im_col = Some(c);
+        }
+    }
+    let col_bytes = |rg: &parquet::file::metadata::RowGroupMetaData, col: Option<usize>| -> u64 {
+        let Some(c) = col else { return 0 };
+        let cc = rg.column(c);
+        let total = cc.num_values().max(0) as u64;
+        let nulls = cc
+            .statistics()
+            .and_then(|s| s.null_count_opt())
+            .unwrap_or(0)
+            .min(total);
+        total.saturating_sub(nulls).saturating_mul(4)
+    };
+    let mut out = Vec::with_capacity(meta.num_row_groups());
+    let mut row_start = 0usize;
+    for g in 0..meta.num_row_groups() {
+        let rg = meta.row_group(g);
+        let rows = rg.num_rows().max(0) as usize;
+        if rows == 0 {
+            continue;
+        }
+        let int_b = col_bytes(rg, int_col);
+        let im_b = col_bytes(rg, im_col);
+        let rt_raw_b = col_bytes(rg, rt_col);
+        let rt_b = match layout {
+            Layout::V2 => rt_raw_b,
+            Layout::V1 => rt_raw_b / 2,
+        };
+        let per_row =
+            usize::try_from(int_b.saturating_add(im_b).saturating_add(rt_b) / rows as u64)
+                .unwrap_or(usize::MAX);
+        out.push(RowGroupBytes {
+            row_start,
+            rows,
+            bytes_per_row: CHROM_ROW_FIXED_BYTES.saturating_add(per_row),
+        });
+        row_start = row_start.saturating_add(rows);
+    }
+    Ok(out)
 }
 
 /// One unit of work: a contiguous run of PSM rows and the chromatogram rows they own.
@@ -2019,6 +2678,7 @@ struct Chunk {
     psm_lo: usize,
     psm_hi: usize,
     chrom_rows: usize,
+    est_bytes: usize,
 }
 
 /// Split the run into chunks that never cut a candidate.
@@ -2029,17 +2689,328 @@ struct Chunk {
 /// it is verified here rather than assumed: a violation is a hard error naming the
 /// artifact, not a silently mis-joined feature table.
 ///
-/// A chunk closes when EITHER limit is reached: `chunk_rows` bounds the traces resident
-/// (what the loader holds) and `max_psm_rows` bounds the value buffers (what the compute
-/// and the writer hold). See `CHUNK_PSM_ROWS` for why one limit is not enough. Both are
-/// closed at the end of the current candidate's PSM rows, so neither ever cuts a
-/// candidate.
+/// A chunk closes when ANY limit is reached: `chunk_rows` bounds chromatogram row counts,
+/// `max_chunk_bytes` bounds estimated decoded payload bytes, and `max_psm_rows` bounds the
+/// value buffers (what the compute and writer hold). All are closed at the end of the
+/// current candidate's PSM rows, so none ever cuts a candidate.
+fn est_span_bytes_at(
+    rg_bytes: &[RowGroupBytes],
+    rg_i: &mut usize,
+    start: usize,
+    count: usize,
+) -> usize {
+    if count == 0 || rg_bytes.is_empty() {
+        return 0;
+    }
+    let end = start.saturating_add(count);
+    while *rg_i < rg_bytes.len()
+        && rg_bytes[*rg_i]
+            .row_start
+            .saturating_add(rg_bytes[*rg_i].rows)
+            <= start
+    {
+        *rg_i += 1;
+    }
+    let mut total = 0usize;
+    let mut k = *rg_i;
+    while k < rg_bytes.len() && rg_bytes[k].row_start < end {
+        let rg = rg_bytes[k];
+        let rg_end = rg.row_start.saturating_add(rg.rows);
+        let ov = end.min(rg_end).saturating_sub(start.max(rg.row_start));
+        total = total.saturating_add(ov.saturating_mul(rg.bytes_per_row));
+        if rg_end >= end {
+            break;
+        }
+        k += 1;
+    }
+    *rg_i = k;
+    total
+}
+
+fn contiguity_err(what: &str, chrom_path: &str, c: u32) -> anyhow::Error {
+    anyhow!(
+        "{what}: candidate {c} appears in more than one run; the chunked \
+         feature pass needs each candidate's rows contiguous. Re-run extract \
+         to regenerate {chrom_path} and psms_extracted.parquet."
+    )
+}
+
+/// Streaming run-length cursor over `chromatograms.candidate_id` with zero whole-file `Vec`
+/// and zero `HashSet` on strictly ascending inputs.
+struct ChromRunIter<'a> {
+    ch: &'a TableFile,
+    chrom_path: &'a str,
+    reader: mumdia_io::table::BatchReader,
+    cid_idx: usize,
+    batch: Option<RecordBatch>,
+    batch_base: usize,
+    pos: usize,
+    row_base: usize,
+    chrom_rows_total: usize,
+    pending: Option<(u32, usize, usize)>,
+    prev_c: Option<u32>,
+    seen: Option<std::collections::HashSet<u32>>,
+}
+
+impl<'a> ChromRunIter<'a> {
+    fn open(ch: &'a TableFile, chrom_path: &'a str) -> Result<ChromRunIter<'a>> {
+        let opts = ScanOptions::default().with_decode_threads(1);
+        let reader = ch.scan(Some(&["candidate_id"]), 65_536, &opts)?;
+        let cid_idx = reader.schema().index_of("candidate_id").map_err(|_| {
+            anyhow!("column 'candidate_id' missing from batch schema of {chrom_path}")
+        })?;
+        Ok(ChromRunIter {
+            ch,
+            chrom_path,
+            reader,
+            cid_idx,
+            batch: None,
+            batch_base: 0,
+            pos: 0,
+            row_base: 0,
+            chrom_rows_total: 0,
+            pending: None,
+            prev_c: None,
+            seen: None,
+        })
+    }
+
+    fn check_run(&mut self, run: (u32, usize, usize)) -> Result<(u32, usize, usize)> {
+        let (c, run_start, _) = run;
+        if self.seen.is_none() && self.prev_c.is_none_or(|p| c > p) {
+            self.prev_c = Some(c);
+            return Ok(run);
+        }
+        if self.seen.is_none() {
+            let mut s = std::collections::HashSet::new();
+            let opts = ScanOptions::default().with_decode_threads(1);
+            let prior = self
+                .ch
+                .span(0, run_start)?
+                .scan(Some(&["candidate_id"]), 65_536, &opts)?;
+            let idx = prior.schema().index_of("candidate_id").map_err(|_| {
+                anyhow!(
+                    "column 'candidate_id' missing from batch schema of {}",
+                    self.chrom_path
+                )
+            })?;
+            let mut base = 0usize;
+            for b in prior {
+                let b = b?;
+                let col = b.column(idx);
+                require_no_nulls(col.as_ref(), "candidate_id", self.chrom_path, base)?;
+                let arr = col
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .ok_or_else(|| anyhow!("column 'candidate_id' is not u32"))?;
+                for &v in arr.values() {
+                    s.insert(v);
+                }
+                base += b.num_rows();
+            }
+            self.seen = Some(s);
+        }
+        if !self.seen.as_mut().expect("just initialized").insert(c) {
+            return Err(contiguity_err(self.chrom_path, self.chrom_path, c));
+        }
+        Ok(run)
+    }
+
+    fn next_run(&mut self) -> Result<Option<(u32, usize, usize)>> {
+        loop {
+            if self.batch.is_none() {
+                match self.reader.next() {
+                    Some(Ok(b)) => {
+                        let col = b.column(self.cid_idx);
+                        require_no_nulls(
+                            col.as_ref(),
+                            "candidate_id",
+                            self.chrom_path,
+                            self.row_base,
+                        )?;
+                        if col.as_any().downcast_ref::<UInt32Array>().is_none() {
+                            return Err(anyhow!("column 'candidate_id' is not u32"));
+                        }
+                        self.batch_base = self.row_base;
+                        self.row_base += b.num_rows();
+                        self.chrom_rows_total += b.num_rows();
+                        self.pos = 0;
+                        if b.num_rows() > 0 {
+                            self.batch = Some(b);
+                        }
+                        continue;
+                    }
+                    Some(Err(e)) => return Err(e),
+                    None => {
+                        return match self.pending.take() {
+                            Some(run) => self.check_run(run).map(Some),
+                            None => Ok(None),
+                        };
+                    }
+                }
+            }
+            let (c, abs_pos, run_len, exhausted) = {
+                let b = self.batch.as_ref().expect("batch present");
+                let arr = b
+                    .column(self.cid_idx)
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .expect("validated u32");
+                let vals = arr.values();
+                let start = self.pos;
+                let c = vals[start];
+                let mut i = start + 1;
+                while i < vals.len() && vals[i] == c {
+                    i += 1;
+                }
+                self.pos = i;
+                (c, self.batch_base + start, i - start, i == vals.len())
+            };
+            if exhausted {
+                self.batch = None;
+            }
+            match self.pending {
+                Some((pc, plo, plen)) if pc == c => {
+                    self.pending = Some((pc, plo, plen + run_len));
+                }
+                Some(done) => {
+                    self.pending = Some((c, abs_pos, run_len));
+                    return self.check_run(done).map(Some);
+                }
+                None => {
+                    self.pending = Some((c, abs_pos, run_len));
+                }
+            }
+        }
+    }
+}
+
+/// Stream-plan chunk boundaries from `psm_cid` and `ch`'s `candidate_id` column without
+/// materialising `ch_cid`, `pg`, `cg`, or (on strictly ascending IDs) any `HashSet`.
+fn plan_chunks_streaming(
+    psm_cid: &[u32],
+    ch: &TableFile,
+    chrom_path: &str,
+    chunk_rows: usize,
+    max_psm_rows: usize,
+    max_chunk_bytes: usize,
+    rg_bytes: &[RowGroupBytes],
+) -> Result<(Vec<Chunk>, usize)> {
+    // 1. Verify `psm_cid` contiguity first (matches `plan_chunks_budgeted` error order).
+    let mut prev_pc: Option<u32> = None;
+    let mut seen_psm: Option<std::collections::HashSet<u32>> = None;
+    let mut pi = 0usize;
+    while pi < psm_cid.len() {
+        let pc = psm_cid[pi];
+        let plo = pi;
+        while pi < psm_cid.len() && psm_cid[pi] == pc {
+            pi += 1;
+        }
+        if seen_psm.is_none() && prev_pc.is_none_or(|p| pc > p) {
+            prev_pc = Some(pc);
+        } else {
+            let s = seen_psm.get_or_insert_with(|| {
+                let mut set = std::collections::HashSet::new();
+                for &v in &psm_cid[..plo] {
+                    set.insert(v);
+                }
+                set
+            });
+            if !s.insert(pc) {
+                return Err(contiguity_err("psms_extracted.parquet", chrom_path, pc));
+            }
+        }
+    }
+    drop(seen_psm);
+
+    // 2. Lockstep streaming merge against `ch`'s runs.
+    let mut ch_iter = ChromRunIter::open(ch, chrom_path)?;
+    let mut cur_ch = ch_iter.next_run()?;
+    let mut rg_i = 0usize;
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let (mut lo, mut acc, mut acc_bytes) = (0usize, 0usize, 0usize);
+    pi = 0;
+    while pi < psm_cid.len() {
+        let pc = psm_cid[pi];
+        let plo = pi;
+        while pi < psm_cid.len() && psm_cid[pi] == pc {
+            pi += 1;
+        }
+        let plen = pi - plo;
+        if let Some((cc, ch_lo, ch_len)) = cur_ch {
+            if cc == pc {
+                acc += ch_len;
+                acc_bytes =
+                    acc_bytes.saturating_add(est_span_bytes_at(rg_bytes, &mut rg_i, ch_lo, ch_len));
+                cur_ch = ch_iter.next_run()?;
+            }
+        }
+        let last = pi == psm_cid.len();
+        if acc >= chunk_rows
+            || acc_bytes >= max_chunk_bytes
+            || plo + plen - lo >= max_psm_rows
+            || last
+        {
+            chunks.push(Chunk {
+                psm_lo: lo,
+                psm_hi: plo + plen,
+                chrom_rows: acc,
+                est_bytes: acc_bytes,
+            });
+            lo = plo + plen;
+            acc = 0;
+            acc_bytes = 0;
+        }
+    }
+    if let Some((unmatched, _, _)) = cur_ch {
+        // Finish contiguity checking remaining chromatogram runs before reporting mismatch.
+        while ch_iter.next_run()?.is_some() {}
+        return Err(anyhow!(
+            "{chrom_path} holds candidate {unmatched} which is not in psms_extracted.parquet in \
+             table order; the chunked feature pass needs both tables emitted by the same \
+             extract run."
+        ));
+    }
+    let chrom_rows_total = ch_iter.chrom_rows_total;
+    if chunks.is_empty() {
+        chunks.push(Chunk {
+            psm_lo: 0,
+            psm_hi: psm_cid.len(),
+            chrom_rows: 0,
+            est_bytes: 0,
+        });
+    }
+    Ok((chunks, chrom_rows_total))
+}
+
+#[cfg(test)]
 fn plan_chunks(
     psm_cid: &[u32],
     ch_cid: &[u32],
     chrom_path: &str,
     chunk_rows: usize,
     max_psm_rows: usize,
+) -> Result<Vec<Chunk>> {
+    plan_chunks_budgeted(
+        psm_cid,
+        ch_cid,
+        chrom_path,
+        chunk_rows,
+        max_psm_rows,
+        usize::MAX,
+        &[],
+    )
+}
+
+#[cfg(test)]
+fn plan_chunks_budgeted(
+    psm_cid: &[u32],
+    ch_cid: &[u32],
+    chrom_path: &str,
+    chunk_rows: usize,
+    max_psm_rows: usize,
+    max_chunk_bytes: usize,
+    rg_bytes: &[RowGroupBytes],
 ) -> Result<Vec<Chunk>> {
     // Run-length groups of both tables, with a contiguity check on each.
     let groups = |v: &[u32], what: &str| -> Result<Vec<(u32, usize, usize)>> {
@@ -2053,11 +3024,7 @@ fn plan_chunks(
                 i += 1;
             }
             if !seen.insert(c) {
-                return Err(anyhow!(
-                    "{what}: candidate {c} appears in more than one run; the chunked \
-                     feature pass needs each candidate's rows contiguous. Re-run extract \
-                     to regenerate {chrom_path} and psms_extracted.parquet."
-                ));
+                return Err(contiguity_err(what, chrom_path, c));
             }
             out.push((c, lo, i - lo));
         }
@@ -2066,25 +3033,35 @@ fn plan_chunks(
     let pg = groups(psm_cid, "psms_extracted.parquet")?;
     let cg = groups(ch_cid, chrom_path)?;
 
+    let mut rg_i = 0usize;
     // The chromatogram candidates must be a subsequence of the PSM candidates, in order
     // (a PSM row can have no chromatogram rows; the reverse cannot happen).
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut ci = 0usize;
-    let (mut lo, mut acc) = (0usize, 0usize);
+    let (mut lo, mut acc, mut acc_bytes) = (0usize, 0usize, 0usize);
     for (gi, &(pc, plo, plen)) in pg.iter().enumerate() {
         if ci < cg.len() && cg[ci].0 == pc {
-            acc += cg[ci].2;
+            let (_, ch_lo, ch_len) = cg[ci];
+            acc += ch_len;
+            acc_bytes =
+                acc_bytes.saturating_add(est_span_bytes_at(rg_bytes, &mut rg_i, ch_lo, ch_len));
             ci += 1;
         }
         let last = gi + 1 == pg.len();
-        if acc >= chunk_rows || plo + plen - lo >= max_psm_rows || last {
+        if acc >= chunk_rows
+            || acc_bytes >= max_chunk_bytes
+            || plo + plen - lo >= max_psm_rows
+            || last
+        {
             chunks.push(Chunk {
                 psm_lo: lo,
                 psm_hi: plo + plen,
                 chrom_rows: acc,
+                est_bytes: acc_bytes,
             });
             lo = plo + plen;
             acc = 0;
+            acc_bytes = 0;
         }
     }
     if ci != cg.len() {
@@ -2100,6 +3077,7 @@ fn plan_chunks(
             psm_lo: 0,
             psm_hi: psm_cid.len(),
             chrom_rows: 0,
+            est_bytes: 0,
         });
     }
     Ok(chunks)
@@ -2124,45 +3102,95 @@ fn plan_chunks(
 /// buys is a whole matrix (hundreds of MB) not copied at every write. The trade is
 /// lopsided in favour of the columns; `value_matrix_columns_are_one_block_each` pins the
 /// count so a future widening cannot creep past it unnoticed.
+enum ValueCol {
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+}
+
 struct ValueMatrix {
-    cols: Vec<Vec<f64>>,
+    cols: Vec<ValueCol>,
 }
 
 impl ValueMatrix {
+    /// Allocate columns in parallel across rayon workers (avoids serial page-faulting).
+    /// `wide[c]` is computed on the calling thread (`emit_pin || writes_as_f64(name)`) so
+    /// the test-only thread-local `V1_LAYOUT` is observed.
+    fn new_typed(wide: &[bool], rows: usize) -> ValueMatrix {
+        let cols = wide
+            .par_iter()
+            .map(|&w| {
+                if w {
+                    ValueCol::F64(vec![0.0; rows])
+                } else {
+                    ValueCol::F32(vec![0.0; rows])
+                }
+            })
+            .collect();
+        ValueMatrix { cols }
+    }
+
+    #[cfg(test)]
     fn new(n_cols: usize, rows: usize) -> ValueMatrix {
         ValueMatrix {
-            cols: (0..n_cols).map(|_| vec![0.0; rows]).collect(),
+            cols: (0..n_cols)
+                .map(|_| ValueCol::F64(vec![0.0; rows]))
+                .collect(),
         }
     }
 
-    /// Set the column `c` (as resolved once by [`ColIx`]) for chunk-local row `r`. A
-    /// feature outside the active set resolves to `None` and is dropped. The pass assembles
-    /// its rows in parallel blocks instead; the tests build matrices with it.
     #[cfg(test)]
     fn set(&mut self, c: Option<usize>, r: usize, v: f64) {
         if let Some(c) = c {
-            self.cols[c][r] = v;
+            match &mut self.cols[c] {
+                ValueCol::F64(col) => col[r] = v,
+                ValueCol::F32(_) => panic!("ValueMatrix::set called on f32 column {c}"),
+            }
         }
     }
 
+    fn column_f64(&self, c: usize) -> &[f64] {
+        match &self.cols[c] {
+            ValueCol::F64(v) => v,
+            ValueCol::F32(_) => panic!("ValueMatrix column {c} is f32, expected f64"),
+        }
+    }
+
+    #[cfg(test)]
     fn column(&self, c: usize) -> &[f64] {
-        &self.cols[c]
+        self.column_f64(c)
     }
 
-    /// Move column `c` out, leaving an empty Vec behind. The matrix is dropped straight
-    /// after, so the emptied columns are never read again.
+    #[cfg(test)]
     fn take_column(&mut self, c: usize) -> Vec<f64> {
-        std::mem::take(&mut self.cols[c])
+        match &mut self.cols[c] {
+            ValueCol::F64(v) => std::mem::take(v),
+            ValueCol::F32(_) => panic!("ValueMatrix::take_column called on f32 column {c}"),
+        }
     }
 
-    /// What the columns actually hold, summed over them rather than computed from the
-    /// shape, so a column already moved out by [`ValueMatrix::take_column`] counts as the
-    /// zero it is. `vec![0.0; rows]` allocates capacity exactly `rows`, so on a full matrix
-    /// this equals `cols * rows * 8`.
+    /// Move column `c` out as its typed [`Col`], leaving an empty `Vec` behind.
+    /// When `emit_pin` widened a Float32 storage column to `ValueCol::F64` for `PinWriter`,
+    /// narrow it back to `Col::F32` here so `features.parquet` retains the exact v2 schema.
+    fn take_col(&mut self, c: usize, name: String, write_f64: bool) -> Col {
+        match &mut self.cols[c] {
+            ValueCol::F64(v) if write_f64 => Col::F64(name, std::mem::take(v)),
+            ValueCol::F64(v) => {
+                let raw = std::mem::take(v);
+                Col::F32(name, raw.into_iter().map(|x| x as f32).collect())
+            }
+            ValueCol::F32(v) => Col::F32(name, std::mem::take(v)),
+        }
+    }
+
+    /// Actual allocated capacity in bytes across all remaining columns (4 B/elem for F32,
+    /// 8 B/elem for F64).
     fn payload_bytes(&self) -> usize {
         self.cols
             .iter()
-            .map(|c| c.capacity() * std::mem::size_of::<f64>())
+            .map(|c| match c {
+                ValueCol::F64(v) => v.capacity() * std::mem::size_of::<f64>(),
+                ValueCol::F32(v) => v.capacity() * std::mem::size_of::<f32>(),
+            })
             .sum()
     }
 }
@@ -2327,7 +3355,7 @@ impl PinWriter {
                 cid[i], lab, cid[i], mz[i], mz[i]
             )?;
             for c in 0..n_cols {
-                let v = m.column(c)[i];
+                let v = m.column_f64(c)[i];
                 write!(self.w, "{v:.6}\t")?;
             }
             // A tab or a line break in either would shift every later column of the row.
@@ -2354,6 +3382,7 @@ impl PinWriter {
 /// Prefers the bitmask build and falls back to the set-per-peptidoform build, which is
 /// what this used to do for every run: one `HashSet<i32>` heap block per distinct
 /// peptidoform, about a million live for the whole run on a real library.
+#[cfg(test)]
 fn charge_states_per_row(pf_of_row: &[u32], n_pf: usize, charge: &[i32]) -> Vec<f64> {
     // Both builds zip the two columns, which TRUNCATES where the old `charge[i]` indexing
     // panicked. A short charge column is an artifact-shape error, so it stays loud rather
@@ -2370,6 +3399,7 @@ fn charge_states_per_row(pf_of_row: &[u32], n_pf: usize, charge: &[i32]) -> Vec<
 /// Bitmask build: exact for charges in `0..32`, which covers every real precursor charge.
 /// `None` when any charge falls outside that range, so the caller takes the set build and
 /// the count is provably the same either way.
+#[cfg(test)]
 fn charge_states_by_mask(pf_of_row: &[u32], n_pf: usize, charge: &[i32]) -> Option<Vec<f64>> {
     if !charge.iter().all(|&z| (0..32).contains(&z)) {
         return None;
@@ -2387,6 +3417,7 @@ fn charge_states_by_mask(pf_of_row: &[u32], n_pf: usize, charge: &[i32]) -> Opti
 }
 
 /// Reference build: one set of charges per peptidoform.
+#[cfg(test)]
 fn charge_states_by_set(pf_of_row: &[u32], n_pf: usize, charge: &[i32]) -> Vec<f64> {
     let mut sets: Vec<std::collections::HashSet<i32>> = vec![Default::default(); n_pf];
     for (&pf, &z) in pf_of_row.iter().zip(charge) {
@@ -2401,6 +3432,129 @@ fn charge_states_by_set(pf_of_row: &[u32], n_pf: usize, charge: &[i32]) -> Vec<f
 // The main-pass loader budget is leased through `crate::sched::DecoderLease`.
 use crate::sched::DecoderLease;
 
+/// Compact read-only seed corroboration table (`candidate_id` strictly ascending, unique).
+/// 13 B/entry (`4 + 8 + 1` in parallel Vecs) vs ~40 B/entry for two `HashMap<u32, f64>`s,
+/// loaded once and lent across all B bands of a grouped run.
+/// Preserves exact `f64` bit patterns (including `-0.0`, `NaN`) and last-row-wins
+/// semantics matching `HashMap::insert`.
+pub struct SeedCorroboration {
+    cids: Vec<u32>,
+    scores: Vec<f64>,
+    identified: Vec<u8>,
+}
+
+impl SeedCorroboration {
+    pub fn empty() -> Self {
+        Self {
+            cids: Vec::new(),
+            scores: Vec::new(),
+            identified: Vec::new(),
+        }
+    }
+
+    pub fn load(path: &str) -> Result<Self> {
+        let s = TableFile::open(path)?;
+        let mut cids = Vec::with_capacity(s.nrows);
+        let mut scores = Vec::with_capacity(s.nrows);
+        let mut identified = Vec::with_capacity(s.nrows);
+        let mut sorted_unique = true;
+        let mut prev: Option<u32> = None;
+        let reader = s.batches(Some(&["candidate_id", "score", "spectrum_q"]), 1 << 16)?;
+        let sch = reader.schema();
+        let cid_ix = sch.index_of("candidate_id")?;
+        let sc_ix = sch.index_of("score")?;
+        let q_ix = sch.index_of("spectrum_q")?;
+        for batch in reader {
+            let batch = batch?;
+            let c_arr = batch
+                .column(cid_ix)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| anyhow!("{path}: candidate_id is not u32"))?;
+            if c_arr.null_count() > 0 {
+                anyhow::bail!("{path}: candidate_id has nulls");
+            }
+            let sc_arr = batch
+                .column(sc_ix)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| anyhow!("{path}: score is not f64"))?;
+            let q_arr = batch
+                .column(q_ix)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| anyhow!("{path}: spectrum_q is not f64"))?;
+            for k in 0..batch.num_rows() {
+                let c = c_arr.value(k);
+                let sc = if sc_arr.is_null(k) {
+                    f64::NAN
+                } else {
+                    sc_arr.value(k)
+                };
+                let q = if q_arr.is_null(k) {
+                    f64::NAN
+                } else {
+                    q_arr.value(k)
+                };
+                let id = u8::from(q <= 0.01);
+                if let Some(p) = prev {
+                    if c < p {
+                        sorted_unique = false;
+                    } else if c == p {
+                        let last = scores.len() - 1;
+                        scores[last] = sc;
+                        identified[last] = id;
+                        continue;
+                    }
+                }
+                prev = Some(c);
+                cids.push(c);
+                scores.push(sc);
+                identified.push(id);
+            }
+        }
+        if !sorted_unique {
+            // Stable sort by `cid` so the last row for any duplicate `cid` lands last.
+            let mut ord: Vec<usize> = (0..cids.len()).collect();
+            ord.sort_by_key(|&i| cids[i]);
+            let mut nc = Vec::with_capacity(ord.len());
+            let mut ns = Vec::with_capacity(ord.len());
+            let mut ni = Vec::with_capacity(ord.len());
+            for idx in ord {
+                let c = cids[idx];
+                if nc.last() == Some(&c) {
+                    let last = ns.len() - 1;
+                    ns[last] = scores[idx];
+                    ni[last] = identified[idx];
+                } else {
+                    nc.push(c);
+                    ns.push(scores[idx]);
+                    ni.push(identified[idx]);
+                }
+            }
+            cids = nc;
+            scores = ns;
+            identified = ni;
+        }
+        cids.shrink_to_fit();
+        scores.shrink_to_fit();
+        identified.shrink_to_fit();
+        Ok(Self {
+            cids,
+            scores,
+            identified,
+        })
+    }
+
+    #[inline]
+    pub fn get(&self, cid: u32) -> (f64, f64) {
+        match self.cids.binary_search(&cid) {
+            Ok(i) => (self.scores[i], f64::from(self.identified[i])),
+            Err(_) => (0.0, 0.0),
+        }
+    }
+}
+
 pub fn run(p: FeaturesParams) -> Result<u64> {
     run_hashed(p).map(|w| w.rows)
 }
@@ -2410,6 +3564,27 @@ pub fn run(p: FeaturesParams) -> Result<u64> {
 /// The pass runs at the shipped chunk limits, once neither output is one of the inputs
 /// (docs/31 F6).
 pub fn run_hashed(p: FeaturesParams) -> Result<Written> {
+    run_hashed_with_seed(p, None)
+}
+
+/// [`run_hashed`], optionally reusing a preloaded [`SeedCorroboration`] table across
+/// bands of a grouped run instead of re-reading `p.seed` per band.
+pub fn run_hashed_with_seed(
+    p: FeaturesParams<'_>,
+    seed: Option<&SeedCorroboration>,
+) -> Result<Written> {
+    run_with_hash_seed(p, true, seed)
+}
+
+pub(crate) fn run_with_hash(p: FeaturesParams, hash_outputs: bool) -> Result<Written> {
+    run_with_hash_seed(p, hash_outputs, None)
+}
+
+fn run_with_hash_seed(
+    p: FeaturesParams<'_>,
+    hash_outputs: bool,
+    shared_seed: Option<&SeedCorroboration>,
+) -> Result<Written> {
     let mut inputs = vec![("--psms", p.psms), ("--chromatograms", p.chromatograms)];
     if let Some(seed) = p.seed {
         inputs.push(("--seed-psms", seed));
@@ -2418,12 +3593,15 @@ pub fn run_hashed(p: FeaturesParams) -> Result<Written> {
     if !p.out_pin.is_empty() {
         mumdia_io::refuse_output_over_input(p.out_pin, &inputs)?;
     }
-    run_chunked(
+    run_chunked_budgeted(
         p,
         CHUNK_CHROM_ROWS,
         CHUNK_PSM_ROWS,
+        None,
         PinFinish::Normal,
         LoaderSource::Leased,
+        hash_outputs,
+        shared_seed,
     )
 }
 
@@ -2431,12 +3609,36 @@ pub fn run_hashed(p: FeaturesParams) -> Result<Written> {
 /// Both limits only move chunk boundaries, which move no value.
 #[cfg(test)]
 fn run_with_chunk_limits(p: FeaturesParams, chunk_rows: usize, max_psm_rows: usize) -> Result<u64> {
-    run_chunked(
+    run_chunked_budgeted(
         p,
         chunk_rows,
         max_psm_rows,
+        Some(usize::MAX),
         PinFinish::Normal,
         LoaderSource::Leased,
+        true,
+        None,
+    )
+    .map(|w| w.rows)
+}
+
+/// [`run_with_chunk_limits`] with an explicit chunk payload byte cap.
+#[cfg(test)]
+fn run_with_chunk_budget(
+    p: FeaturesParams,
+    chunk_rows: usize,
+    max_psm_rows: usize,
+    max_chunk_bytes: usize,
+) -> Result<u64> {
+    run_chunked_budgeted(
+        p,
+        chunk_rows,
+        max_psm_rows,
+        Some(max_chunk_bytes),
+        PinFinish::Normal,
+        LoaderSource::Leased,
+        true,
+        None,
     )
     .map(|w| w.rows)
 }
@@ -2482,23 +3684,26 @@ impl PinFinish {
 /// and on a grouped run the pooled competed table's. `psms_scored.parquet` and everything
 /// after it are unaffected.
 pub fn run_with_chunk_rows(p: FeaturesParams, chunk_rows: usize) -> Result<u64> {
-    run_chunked(
+    run_chunked_budgeted(
         p,
         chunk_rows,
         CHUNK_PSM_ROWS,
+        Some(usize::MAX),
         PinFinish::Normal,
         LoaderSource::Leased,
+        true,
+        None,
     )
     .map(|w| w.rows)
 }
 
-/// The PSM rows' RT windows (`rt_lo`, `rt_hi` of `psms`) when the chromatogram table's traces
-/// reach beyond them (a trace pad in its report, `chromatograms::recorded_trace_pad`);
-/// `None` for a table without a pad, which is every table but a padded second pass's.
-fn trace_window(psms: &TableFile, chromatograms: &str) -> Result<Option<(Vec<f64>, Vec<f64>)>> {
+/// Returns `true` when the chromatogram table's traces reach beyond the RT windows (a
+/// trace pad in its report, `chromatograms::recorded_trace_pad`), validating that `rt_lo`
+/// and `rt_hi` exist without reading the full columns up front.
+fn check_trace_pad(psms: &TableFile, chromatograms: &str) -> Result<bool> {
     let pad = crate::chromatograms::recorded_trace_pad(chromatograms);
     if pad <= 0.0 {
-        return Ok(None);
+        return Ok(false);
     }
     if !(psms.has_column("rt_lo") && psms.has_column("rt_hi")) {
         anyhow::bail!(
@@ -2506,7 +3711,7 @@ fn trace_window(psms: &TableFile, chromatograms: &str) -> Result<Option<(Vec<f64
              rows carry no rt_lo / rt_hi to cut them back to (extract.emit_rt_window)"
         );
     }
-    Ok(Some((psms.f64("rt_lo")?, psms.f64("rt_hi")?)))
+    Ok(true)
 }
 
 /// Main-pass loaders beyond each pass's first, PROCESS-WIDE: [`run`] is called from inside a rayon `par_iter` when
@@ -2521,20 +3726,94 @@ const MAIN_LOADER_EXTRAS: usize = 4;
 static MAIN_LOADER_BUDGET: crate::sched::BudgetPool =
     crate::sched::BudgetPool::new(MAIN_LOADER_EXTRAS);
 
-/// Grow the main-pass loader pool so that `chains` concurrent passes can each take the
-/// `chrom_loaders - 1` extra loaders a pass alone takes, until the guard drops; `None` when
-/// the pool already holds that many. For the per-run chains of an automatic
-/// `run-experiment` plan, which were sized on the peak of a pass that had its loaders
-/// (`sched::BudgetGrowth`).
-pub(crate) fn grow_loaders_for_chains(
-    chrom_loaders: usize,
+/// Fair per-chain cap on extra loader permits so early chains cannot starve later chains to
+/// one loader when total pool capacity is below `want_extra * chains`.
+fn fair_extra_loaders_for_chain(
+    want_extra: usize,
+    total_extra_capacity: usize,
     chains: usize,
-) -> Option<crate::sched::BudgetGrowth> {
+) -> usize {
+    if chains <= 1 {
+        return want_extra;
+    }
+    want_extra.min(total_extra_capacity / chains)
+}
+
+/// Per-chunk payload byte budget given concurrent chains, per-chain loaders, and available RAM.
+fn chunk_byte_budget_for(
+    chains: usize,
+    loaders_per_chain: usize,
+    avail_bytes: Option<u64>,
+) -> usize {
+    let chains = chains.max(1);
+    let slots_per_chain = loaders_per_chain.max(1).saturating_add(1);
+    let by_chains = CHUNK_TRACE_BYTES_MAX / chains;
+    let cap = match avail_bytes {
+        Some(avail) if avail > 0 => {
+            let total_store_cap = (avail as f64 * CHROM_STORE_MEM_FRACTION) as u64;
+            let total_slots = (chains as u64)
+                .saturating_mul(slots_per_chain as u64)
+                .max(1);
+            let by_mem = usize::try_from(total_store_cap / total_slots).unwrap_or(usize::MAX);
+            by_chains.min(by_mem)
+        }
+        _ => by_chains,
+    };
+    cap.clamp(CHUNK_TRACE_BYTES_MIN, CHUNK_TRACE_BYTES_MAX)
+}
+
+/// Extra slots to add to [`MAIN_LOADER_BUDGET`] without pushing concurrent chunk stores
+/// past [`CHROM_STORE_MEM_FRACTION`] of available RAM (conservative `0` when unreadable).
+fn grow_loaders_addition(chrom_loaders: usize, chains: usize, avail_bytes: Option<u64>) -> usize {
     let need = chrom_loaders
         .max(1)
         .saturating_sub(1)
         .saturating_mul(chains);
-    let add = need.saturating_sub(MAIN_LOADER_EXTRAS);
+    if need <= MAIN_LOADER_EXTRAS {
+        return 0;
+    }
+    let Some(avail) = avail_bytes else {
+        return 0;
+    };
+    let slot_bytes = (CHUNK_TRACE_BYTES_MAX / chains.max(1))
+        .clamp(CHUNK_TRACE_BYTES_MIN, CHUNK_TRACE_BYTES_MAX) as u64;
+    let total_slots_fit = ((avail as f64 * CHROM_STORE_MEM_FRACTION) as u64 / slot_bytes) as usize;
+    let base_slots = chains.saturating_mul(2);
+    let max_extra_fit = total_slots_fit.saturating_sub(base_slots);
+    need.min(max_extra_fit).saturating_sub(MAIN_LOADER_EXTRAS)
+}
+
+/// Cap one pass's requested loader count so its resident slots (`loaders + 1`) stay within
+/// its share of [`CHROM_STORE_MEM_FRACTION`] of available RAM.
+fn loaders_capped_by_memory(
+    want: usize,
+    chains: usize,
+    est_chunk_bytes: usize,
+    avail_bytes: Option<u64>,
+) -> usize {
+    let want = want.max(1);
+    if want == 1 || est_chunk_bytes == 0 {
+        return want;
+    }
+    let Some(avail) = avail_bytes else {
+        return want;
+    };
+    let chain_store_cap = ((avail as f64 * CHROM_STORE_MEM_FRACTION) as u64) / chains.max(1) as u64;
+    let total_slots = (chain_store_cap / est_chunk_bytes as u64) as usize;
+    want.min(total_slots.saturating_sub(1).max(1))
+}
+
+/// Grow the main-pass loader pool so that `chains` concurrent passes can each take the
+/// `chrom_loaders - 1` extra loaders a pass alone takes, until the guard drops; `None` when
+/// the pool already holds that many or memory headroom does not permit expanding it. For the
+/// per-run chains of an automatic `run-experiment` plan, which were sized on the peak of a
+/// pass that had its loaders (`sched::BudgetGrowth`).
+pub(crate) fn grow_loaders_for_chains(
+    chrom_loaders: usize,
+    chains: usize,
+) -> Option<crate::sched::BudgetGrowth> {
+    let avail = crate::sched::memory_reading().map(|m| m.available);
+    let add = grow_loaders_addition(chrom_loaders, chains, avail);
     (add > 0).then(|| crate::sched::BudgetGrowth::add(&MAIN_LOADER_BUDGET, add))
 }
 
@@ -2589,8 +3868,8 @@ struct LoadFault {
 /// candidate grouping, the axis dedup and every stored value depend on those rows alone.
 /// The name ids do differ from a table shared across chunks, but nothing reads an id
 /// except to look its string up in the table the chunk travels with
-/// ([`ChromChunk::rows`]). A zero-row chunk (PSM rows with no chromatogram rows) is an
-/// empty chunk, as the sequential stream returned for it.
+/// ([`ChromChunk::frag_rows`], [`ChromChunk::ms1_rows`]). A zero-row chunk (PSM rows with
+/// no chromatogram rows) is an empty chunk, as the sequential stream returned for it.
 ///
 /// A span decodes whole row groups, so a chunk that starts or ends inside one decodes
 /// and discards the rest of it: at most one 65,536-row group at each end of a ~1M-row
@@ -2605,12 +3884,10 @@ fn load_chunk(
     n_rows: usize,
     want_im: bool,
 ) -> Result<(ChromChunk, NameTab)> {
-    load_chunk_with(ch, first, n_rows, want_im, false)
+    load_chunk_opts(ch, first, n_rows, want_im, false, None)
 }
 
-/// [`load_chunk`], with the chunk's batches decoded one ahead of the copy into the chunk
-/// when `prefetch` is set ([`Batches::prefetch`]). The chunk is the same either way: the
-/// batches arrive in order, and only when they are decoded changes.
+#[cfg(test)]
 fn load_chunk_with(
     ch: &TableFile,
     first: usize,
@@ -2618,12 +3895,24 @@ fn load_chunk_with(
     want_im: bool,
     prefetch: bool,
 ) -> Result<(ChromChunk, NameTab)> {
+    load_chunk_opts(ch, first, n_rows, want_im, prefetch, None)
+}
+
+/// [`load_chunk`], with optional single-batch prefetch and explicit decode-group cap.
+fn load_chunk_opts(
+    ch: &TableFile,
+    first: usize,
+    n_rows: usize,
+    want_im: bool,
+    prefetch: bool,
+    decode_threads: Option<usize>,
+) -> Result<(ChromChunk, NameTab)> {
     let mut names = NameTab::default();
     if n_rows == 0 {
-        return Ok((ChromChunk::new(), names));
+        return Ok((ChromChunk::new(want_im), names));
     }
     let span = ch.span(first, n_rows)?;
-    let mut stream = ChromStream::open_with(&span, want_im, prefetch)?;
+    let mut stream = ChromStream::open_opts(&span, want_im, prefetch, decode_threads)?;
     let chunk = stream.read_chunk(n_rows, &mut names)?;
     Ok((chunk, names))
 }
@@ -2650,8 +3939,10 @@ struct ChunkLoader<'a> {
     loaders: usize,
     /// Read the per-point 1/K0 as well ([`load_chunk`]).
     want_im: bool,
-    /// Decode each chunk's batches one ahead of the copy ([`load_chunk_with`]).
+    /// Decode each chunk's batches one ahead of the copy ([`load_chunk_opts`]).
     prefetch: bool,
+    /// Optional explicit decode-group cap passed to [`ChromStream::open_opts`].
+    decode_threads: Option<usize>,
     state: std::sync::Mutex<LoadState>,
     cv: std::sync::Condvar,
     #[cfg(test)]
@@ -2688,6 +3979,7 @@ impl<'a> ChunkLoader<'a> {
             loaders: loaders.max(1),
             want_im,
             prefetch: false,
+            decode_threads: None,
             state: std::sync::Mutex::new(LoadState {
                 next: 0,
                 taken: 0,
@@ -2705,6 +3997,11 @@ impl<'a> ChunkLoader<'a> {
     /// each loader's own ([`Batches::prefetch`]).
     fn with_prefetch(mut self, prefetch: bool) -> ChunkLoader<'a> {
         self.prefetch = prefetch;
+        self
+    }
+
+    fn with_decode_threads(mut self, decode_threads: Option<usize>) -> ChunkLoader<'a> {
+        self.decode_threads = decode_threads;
         self
     }
 
@@ -2791,6 +4088,7 @@ impl<'a> ChunkLoader<'a> {
             }
         }
         let _exit = Exit(self);
+        let mut seq_stream: Option<ChromStream> = None;
         loop {
             let j = {
                 let mut st = self.lock();
@@ -2814,22 +4112,59 @@ impl<'a> ChunkLoader<'a> {
             #[cfg(test)]
             self.inject_before(j);
             let busy = Instant::now();
-            let r = load_chunk_with(
-                self.ch,
-                self.first[j],
-                self.rows[j],
-                self.want_im,
-                self.prefetch,
-            );
+            let r = if self.loaders == 1 {
+                if self.rows[j] == 0 {
+                    Ok((ChromChunk::new(self.want_im), NameTab::default()))
+                } else {
+                    let mut names = NameTab::default();
+                    let opened = if seq_stream.is_none() {
+                        match ChromStream::open_opts(
+                            self.ch,
+                            self.want_im,
+                            self.prefetch,
+                            self.decode_threads,
+                        ) {
+                            Ok(s) => {
+                                seq_stream = Some(s);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    match opened {
+                        Err(e) => Err(e),
+                        Ok(()) => seq_stream
+                            .as_mut()
+                            .expect("sequential stream open")
+                            .read_chunk(self.rows[j], &mut names)
+                            .map(|chunk| (chunk, names)),
+                    }
+                }
+            } else {
+                load_chunk_opts(
+                    self.ch,
+                    self.first[j],
+                    self.rows[j],
+                    self.want_im,
+                    false,
+                    self.decode_threads,
+                )
+            };
             #[cfg(test)]
             let r = self.inject_after(j, r);
             timers.add(&timers.loader_busy_ns, busy);
+            let failed = r.is_err();
             let mut st = self.lock();
-            if r.is_err() {
+            if failed {
                 st.stop = true;
             }
             st.ready.insert(j, r);
             drop(st);
+            if failed {
+                drop(seq_stream.take());
+            }
             self.cv.notify_all();
         }
     }
@@ -2948,6 +4283,7 @@ impl PassTimers {
     }
 }
 
+#[cfg(test)]
 fn run_chunked(
     p: FeaturesParams,
     chunk_rows: usize,
@@ -2955,341 +4291,1182 @@ fn run_chunked(
     pin_finish: PinFinish,
     loaders: LoaderSource,
 ) -> Result<Written> {
-    let t0 = Instant::now();
-    let ps = TableFile::open(p.psms)?;
-    let cid = ps.u32("candidate_id")?;
-    // Top-K peak rank (#7), passed through untouched. Missing in pre-v2 extracted
-    // artifacts -> 0 (the selected apex), so old inputs behave exactly as before.
-    let peak_rank = ps.i32("peak_rank").unwrap_or_else(|_| vec![0; ps.nrows]);
-    // Demix features (D2), absent unless extract.emit_demix_features -> 0.
-    let deconv_expl = ps
-        .f32("deconv_explained_frac")
-        .unwrap_or_else(|_| vec![0.0; ps.nrows]);
-    let deconv_act = ps
-        .f32("deconv_active")
-        .unwrap_or_else(|_| vec![0.0; ps.nrows]);
-    let deconv_shr = ps
-        .f32("deconv_share")
-        .unwrap_or_else(|_| vec![0.0; ps.nrows]);
-    let deconv_col = ps
-        .f32("deconv_max_collinearity")
-        .unwrap_or_else(|_| vec![0.0; ps.nrows]);
-    let deconv_sha = ps
-        .f32("shadow_kept_frac")
-        .unwrap_or_else(|_| vec![0.0; ps.nrows]);
-    let apex_rt = ps.f64("apex_rt")?;
-    let apex_int = ps.f32("apex_intensity")?;
-    let n_matched = ps.i32("n_matched_fragments")?;
-    let n_pred = ps
-        .i32("n_predicted_fragments")
-        .unwrap_or_else(|_| vec![6; ps.nrows]);
-    let corun = ps.i32("coelution_run")?;
-    let rt_cal = ps.f64("rt_pred_cal")?;
-    // The candidates' RT windows, when extract wrote them (`extract.emit_rt_window`). The
-    // windows only ever widen from the global one, so the smallest half-width over all
-    // rows is the run's global `w_rt`.
-    let (win_lo, win_hi) = if ps.has_column("rt_lo") && ps.has_column("rt_hi") {
-        (ps.f64("rt_lo")?, ps.f64("rt_hi")?)
-    } else {
-        (vec![f64::NAN; ps.nrows], vec![f64::NAN; ps.nrows])
-    };
-    // A padded chromatogram table is cut back to these windows before any feature reads it.
-    let padded = trace_window(&ps, p.chromatograms)?.is_some();
-    let clip_window: Option<(&[f64], &[f64])> = padded.then_some((&win_lo[..], &win_hi[..]));
-    let w_global = (0..ps.nrows)
-        .map(|i| (rt_cal[i] - win_lo[i]).min(win_hi[i] - rt_cal[i]))
-        .filter(|w| w.is_finite() && *w > 0.0)
-        .fold(f64::INFINITY, f64::min);
-    let w_global = if w_global.is_finite() {
-        w_global
-    } else {
+    run_chunked_budgeted(
+        p,
+        chunk_rows,
+        max_psm_rows,
+        Some(usize::MAX),
+        pin_finish,
+        loaders,
+        true,
+        None,
+    )
+}
+
+type FlatList = (Vec<usize>, Vec<f32>);
+
+fn reject_str_null(name: &str, row: usize) -> anyhow::Error {
+    anyhow!(
+        "column '{name}' has a NULL at row {row}, but it is a required column. Nullable \
+         columns are written through the Opt* variants and read through the opt_* \
+         accessors; a NULL here would otherwise be substituted with 0 or an empty string. \
+         Fix or drop the row"
+    )
+}
+
+#[inline]
+fn opt_from_nan(v: f64) -> Option<f64> {
+    (!v.is_nan()).then_some(v)
+}
+
+#[inline]
+fn opt_f64_or(col: &Option<Vec<f64>>, r: usize, default: f64) -> f64 {
+    col.as_deref().map_or(default, |v| v[r])
+}
+
+#[inline]
+fn opt_f32_or(col: &Option<Vec<f32>>, r: usize, default: f32) -> f32 {
+    col.as_deref().map_or(default, |v| v[r])
+}
+
+#[inline]
+fn opt_i32_or(col: &Option<Vec<i32>>, r: usize, default: i32) -> i32 {
+    col.as_deref().map_or(default, |v| v[r])
+}
+
+#[inline]
+fn opt_nan_at(col: &Option<Vec<f64>>, r: usize) -> Option<f64> {
+    col.as_deref().and_then(|v| opt_from_nan(v[r]))
+}
+
+#[inline]
+fn f64_at(a: &Float64Array, k: usize) -> f64 {
+    if a.is_null(k) {
         f64::NAN
-    };
-    let charge = ps.i32("charge")?;
-    // The three string columns as one id per row and their distinct values (first-appearance
-    // order), read through the parquet dictionary: a `String` per distinct value instead of
-    // one per row. Each chunk rebuilds its rows' strings for the writer, as the per-row
-    // `to_vec` did.
-    let (label_id, label_val) = ps.str_interned("label")?;
-    let base = ps.u32("base_peptide_id")?;
-    let (pform_id, pform_val) = ps.str_interned("peptidoform")?;
-    let (protein_id, protein_val) = ps.str_interned("protein")?;
-    // Per distinct value: what the per-row features read off the strings.
-    let pform_len: Vec<i32> = pform_val.iter().map(|p| peptide_length(p)).collect();
-    let protein_n: Vec<usize> = protein_val
-        .iter()
-        .map(|p| p.matches(';').count() + 1)
-        .collect();
-    let seq_len = |i: usize| pform_len[pform_id[i] as usize];
-    let mz = ps.f64("precursor_mz")?;
-    // The optional families' psms_extracted columns, read by name in list order. The switch
-    // comes from the configuration, as the schema id the orchestrator records does, so with
-    // the family on a table without the columns is an error rather than a column of zeros.
-    let read_on = |on: bool, names: &[&str], key: &str, how: &str| -> Result<Vec<Vec<f64>>> {
-        if !on {
-            return Ok(Vec::new());
+    } else {
+        a.value(k)
+    }
+}
+
+fn push_f64_col(out: &mut Vec<f64>, col: &ArrayRef, name: &str) -> Result<()> {
+    let a = col
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or_else(|| anyhow!("column '{name}' is not f64"))?;
+    if a.null_count() == 0 {
+        out.extend_from_slice(a.values());
+    } else {
+        out.reserve(a.len());
+        for k in 0..a.len() {
+            out.push(f64_at(a, k));
         }
-        names
-            .iter()
-            .map(|c| {
+    }
+    Ok(())
+}
+
+fn push_f32_col(out: &mut Vec<f32>, col: &ArrayRef, name: &str) -> Result<()> {
+    let a = col
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .ok_or_else(|| anyhow!("column '{name}' is not f32"))?;
+    if a.null_count() == 0 {
+        out.extend_from_slice(a.values());
+    } else {
+        out.reserve(a.len());
+        for k in 0..a.len() {
+            out.push(if a.is_null(k) { f32::NAN } else { a.value(k) });
+        }
+    }
+    Ok(())
+}
+
+fn push_i32_col(
+    out: &mut Vec<i32>,
+    col: &ArrayRef,
+    name: &str,
+    path: &str,
+    row_base: usize,
+) -> Result<()> {
+    require_no_nulls(col.as_ref(), name, path, row_base)?;
+    let a = col
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| anyhow!("column '{name}' is not i32"))?;
+    out.extend_from_slice(a.values());
+    Ok(())
+}
+
+fn push_u32_col(
+    out: &mut Vec<u32>,
+    col: &ArrayRef,
+    name: &str,
+    path: &str,
+    row_base: usize,
+) -> Result<()> {
+    require_no_nulls(col.as_ref(), name, path, row_base)?;
+    let a = col
+        .as_any()
+        .downcast_ref::<UInt32Array>()
+        .ok_or_else(|| anyhow!("column '{name}' is not u32"))?;
+    out.extend_from_slice(a.values());
+    Ok(())
+}
+
+fn push_list_f32_flat_col(
+    offsets: &mut Vec<usize>,
+    values: &mut Vec<f32>,
+    col: &ArrayRef,
+    name: &str,
+) -> Result<()> {
+    if offsets.is_empty() {
+        offsets.push(0);
+    }
+    let list = ListF32::of(col, name)?;
+    offsets.reserve(list.len());
+    for k in 0..list.len() {
+        let row = list.row_slice(k, name)?;
+        values.extend_from_slice(row);
+        offsets.push(values.len());
+    }
+    Ok(())
+}
+
+fn push_str_col(out: &mut Vec<String>, col: &ArrayRef, name: &str, row_base: usize) -> Result<()> {
+    let view = StrBatch::of(col).ok_or_else(|| anyhow!("column '{name}' is not utf8"))?;
+    if col.null_count() > 0 {
+        let row = (0..col.len()).find(|&i| col.is_null(i)).unwrap_or(0);
+        return Err(reject_str_null(name, row_base + row));
+    }
+    out.reserve(col.len());
+    match view {
+        StrBatch::Plain(a) => {
+            for k in 0..a.len() {
+                if a.is_null(k) {
+                    return Err(reject_str_null(name, row_base + k));
+                }
+                out.push(a.value(k).to_string());
+            }
+        }
+        StrBatch::Dict {
+            keys,
+            key_nulls,
+            values,
+        } => {
+            for (k, &key_raw) in keys.iter().enumerate() {
+                if key_nulls.is_some_and(|n| n.is_null(k)) {
+                    return Err(reject_str_null(name, row_base + k));
+                }
+                let key = usize::try_from(key_raw)
+                    .ok()
+                    .filter(|&i| i < values.len())
+                    .ok_or_else(|| reject_str_null(name, row_base + k))?;
+                if values.is_null(key) {
+                    return Err(reject_str_null(name, row_base + k));
+                }
+                out.push(values.value(key).to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_str_memo_col<T: Copy + PartialEq>(
+    out: &mut Vec<String>,
+    meta: &mut Vec<T>,
+    col: &ArrayRef,
+    name: &str,
+    row_base: usize,
+    unset: T,
+    compute: fn(&str) -> T,
+) -> Result<()> {
+    let view = StrBatch::of(col).ok_or_else(|| anyhow!("column '{name}' is not utf8"))?;
+    if col.null_count() > 0 {
+        let row = (0..col.len()).find(|&i| col.is_null(i)).unwrap_or(0);
+        return Err(reject_str_null(name, row_base + row));
+    }
+    out.reserve(col.len());
+    meta.reserve(col.len());
+    match view {
+        StrBatch::Plain(a) => {
+            for k in 0..a.len() {
+                if a.is_null(k) {
+                    return Err(reject_str_null(name, row_base + k));
+                }
+                let s = a.value(k);
+                out.push(s.to_string());
+                meta.push(compute(s));
+            }
+        }
+        StrBatch::Dict {
+            keys,
+            key_nulls,
+            values,
+        } => {
+            let mut memo = vec![unset; values.len()];
+            for (k, &key_raw) in keys.iter().enumerate() {
+                if key_nulls.is_some_and(|n| n.is_null(k)) {
+                    return Err(reject_str_null(name, row_base + k));
+                }
+                let key = usize::try_from(key_raw)
+                    .ok()
+                    .filter(|&i| i < values.len())
+                    .ok_or_else(|| reject_str_null(name, row_base + k))?;
+                if values.is_null(key) {
+                    return Err(reject_str_null(name, row_base + k));
+                }
+                let s = values.value(key);
+                let v = if memo[key] == unset {
+                    let computed = compute(s);
+                    memo[key] = computed;
+                    computed
+                } else {
+                    memo[key]
+                };
+                out.push(s.to_string());
+                meta.push(v);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn protein_count(p: &str) -> usize {
+    p.matches(';').count() + 1
+}
+
+struct PsmSchema {
+    has_peak_rank: bool,
+    has_deconv_expl: bool,
+    has_deconv_act: bool,
+    has_deconv_shr: bool,
+    has_deconv_col: bool,
+    has_deconv_sha: bool,
+    has_n_pred: bool,
+    has_rt_window: bool,
+    has_contested: bool,
+    has_contested_count: bool,
+    has_apportioned: bool,
+    has_ms1_isom1: bool,
+    has_ms1_mono: bool,
+    has_ms1_iso1: bool,
+    has_ms1_iso2: bool,
+    has_ms1_mono_ppm: bool,
+    has_apex_im: bool,
+    has_apex_im_mad: bool,
+    has_ms1_apex_im: bool,
+    has_im_pred_cal: bool,
+    q1f_names: &'static [&'static str],
+    q1s_names: Vec<&'static str>,
+    q1c_tol: Option<Q1FragTolerances>,
+}
+
+impl PsmSchema {
+    fn inspect(
+        ps: &TableFile,
+        psms_path: &str,
+        cfg: &FeaturesConfig,
+        im_on: bool,
+        extended: bool,
+        q1_tolerances: Option<Q1FragTolerances>,
+    ) -> Result<PsmSchema> {
+        let check_cols = |names: &[&str], key: &str, how: &str| -> Result<()> {
+            for c in names {
                 if !ps.has_column(c) {
                     anyhow::bail!(
-                        "features: {key} is on, but {} has no {c} column; {how}",
-                        p.psms
+                        "features: {key} is on, but {psms_path} has no {c} column; {how}"
                     );
                 }
-                ps.f64(c)
-            })
-            .collect()
-    };
-    // The per-fragment Q1 decision family (`features.q1_fragment_features`) from
-    // psms_extracted v6.
-    let q1f_cols = read_on(
-        p.cfg.q1_fragment_features.on(),
-        Q1F_FEATURES,
-        "features.q1_fragment_features",
-        "extract writes the per-fragment Q1 decision columns under extract.q1_fragments",
-    )?;
-    // The unfragmented-precursor and multi-scale Q1 families (`features.q1_precursor`,
-    // `features.q1_multiscale`) from psms_extracted v8; empty with every key off.
-    let q1s_names = q1s_feature_names(p.cfg);
-    let q1s_cols = read_on(
-        true,
-        &q1s_names[..],
-        "features.q1_precursor / q1_multiscale / q1_deconvolved",
-        "extract writes it under the same key with extract.q1_fragments",
-    )?;
-    // The Q1-consistency family (`features.q1_consistency`): the per-fragment Q1 decision
-    // lists of psms_extracted v6, one flat buffer each, and the run's decision tolerances.
-    // Only the extended set carries the family. An error without the lists or the
-    // tolerances, as for the other Q1 families.
-    type FlatList = (Vec<usize>, Vec<f32>);
-    let q1c_in: Option<(Q1FragTolerances, Vec<FlatList>)> =
-        if p.cfg.q1_consistency.on() && matches!(p.cfg.set, FeatureSet::Extended) {
-            let tol = p.q1_tolerances.ok_or_else(|| {
+            }
+            Ok(())
+        };
+        let q1f_names: &'static [&'static str] = if cfg.q1_fragment_features.on() {
+            check_cols(
+                Q1F_FEATURES,
+                "features.q1_fragment_features",
+                "extract writes the per-fragment Q1 decision columns under extract.q1_fragments",
+            )?;
+            Q1F_FEATURES
+        } else {
+            &[]
+        };
+        let q1s_names = q1s_feature_names(cfg);
+        if !q1s_names.is_empty() {
+            check_cols(
+                &q1s_names,
+                "features.q1_precursor / q1_multiscale / q1_deconvolved",
+                "extract writes it under the same key with extract.q1_fragments",
+            )?;
+        }
+        let q1c_tol = if cfg.q1_consistency.on() && extended {
+            let tol = q1_tolerances.ok_or_else(|| {
                 anyhow!(
                     "features: features.q1_consistency reads the per-fragment Q1 decisions \
                      against the run's learned tolerances, and none were given; pass the \
                      run's cal.json (mumdia features --q1-cal)"
                 )
             })?;
-            let lists = super::q1consist::LISTS
-                .iter()
-                .map(|c| {
-                    if !ps.has_column(c) {
-                        anyhow::bail!(
-                            "features: features.q1_consistency is on, but {} has no {c} \
-                             column; extract writes the per-fragment Q1 decisions under \
-                             extract.q1_fragments",
-                            p.psms
-                        );
-                    }
-                    ps.list_f32_flat(c)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Some((tol, lists))
+            for c in super::q1consist::LISTS {
+                if !ps.has_column(c) {
+                    anyhow::bail!(
+                        "features: features.q1_consistency is on, but {psms_path} has no {c} \
+                         column; extract writes the per-fragment Q1 decisions under \
+                         extract.q1_fragments"
+                    );
+                }
+            }
+            Some(tol)
         } else {
             None
         };
-    let q1c_mismatch = std::sync::atomic::AtomicUsize::new(0);
-    let contested = ps
-        .f64("contested_frac")
-        .unwrap_or_else(|_| vec![0.0; ps.nrows]);
-    // Richer soft-competition columns (present only with emit_contested_features;
-    // default to 0 so the feature vector length is stable when absent).
-    let contested_count = ps
-        .f64("contested_count_frac")
-        .unwrap_or_else(|_| vec![0.0; ps.nrows]);
-    let apportioned = ps
-        .f64("apportioned_frac")
-        .unwrap_or_else(|_| vec![0.0; ps.nrows]);
-    let ms1_m1 = ps
-        .opt_f64("ms1_isom1")
-        .unwrap_or_else(|_| vec![None; ps.nrows]);
-    let ms1_mono = ps
-        .opt_f64("ms1_mono")
-        .unwrap_or_else(|_| vec![None; ps.nrows]);
-    let ms1_i1 = ps
-        .opt_f64("ms1_iso1")
-        .unwrap_or_else(|_| vec![None; ps.nrows]);
-    let ms1_i2 = ps
-        .opt_f64("ms1_iso2")
-        .unwrap_or_else(|_| vec![None; ps.nrows]);
-    let (eff_frag_tol, prec_tol_ppm) = if p.cfg.dynamic_mass_tol || p.cfg.ms1_mass_error {
-        read_extract_mass_tols(p.psms, p.cfg.dynamic_mass_tol)
-    } else {
-        (20.0, mumdia_core::config::PREC_TOL_PPM)
-    };
-    let ms1_mono_ppm: Vec<Option<f64>> = if p.cfg.ms1_mass_error {
-        if !ps.has_column("ms1_mono_ppm") {
-            warn!(
-                psms = %p.psms,
-                "features: features.ms1_mass_error is on, but {} has no ms1_mono_ppm column; \
-                 emitted neutral 0.0 MS1 mass-error features",
-                p.psms
-            );
-            vec![None; ps.nrows]
+        let has_ms1_mono_ppm = if cfg.ms1_mass_error {
+            if !ps.has_column("ms1_mono_ppm") {
+                warn!(
+                    psms = %psms_path,
+                    "features: features.ms1_mass_error is on, but {psms_path} has no ms1_mono_ppm column; \
+                     emitted neutral 0.0 MS1 mass-error features"
+                );
+                false
+            } else {
+                true
+            }
         } else {
-            ps.opt_f64("ms1_mono_ppm")?
+            false
+        };
+        Ok(PsmSchema {
+            has_peak_rank: ps.has_column("peak_rank"),
+            has_deconv_expl: ps.has_column("deconv_explained_frac"),
+            has_deconv_act: ps.has_column("deconv_active"),
+            has_deconv_shr: ps.has_column("deconv_share"),
+            has_deconv_col: ps.has_column("deconv_max_collinearity"),
+            has_deconv_sha: ps.has_column("shadow_kept_frac"),
+            has_n_pred: ps.has_column("n_predicted_fragments"),
+            has_rt_window: ps.has_column("rt_lo") && ps.has_column("rt_hi"),
+            has_contested: ps.has_column("contested_frac"),
+            has_contested_count: ps.has_column("contested_count_frac"),
+            has_apportioned: ps.has_column("apportioned_frac"),
+            has_ms1_isom1: ps.has_column("ms1_isom1"),
+            has_ms1_mono: ps.has_column("ms1_mono"),
+            has_ms1_iso1: ps.has_column("ms1_iso1"),
+            has_ms1_iso2: ps.has_column("ms1_iso2"),
+            has_ms1_mono_ppm,
+            has_apex_im: im_on && ps.has_column("apex_im"),
+            has_apex_im_mad: im_on && ps.has_column("apex_im_mad"),
+            has_ms1_apex_im: im_on && ps.has_column("ms1_apex_im"),
+            has_im_pred_cal: im_on && ps.has_column("im_pred_cal"),
+            q1f_names,
+            q1s_names,
+            q1c_tol,
+        })
+    }
+}
+
+enum PfChargeCount {
+    Empty,
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl PfChargeCount {
+    #[inline]
+    fn get(&self, pf: usize) -> u32 {
+        match self {
+            PfChargeCount::Empty => 0,
+            PfChargeCount::U16(v) => v[pf] as u32,
+            PfChargeCount::U32(v) => v[pf],
         }
+    }
+}
+
+struct PrepassSummary {
+    psm_cid: Vec<u32>,
+    gradient: f64,
+    w_global: f64,
+    pform_id: Vec<u32>,
+    pf_int: Vec<f64>,
+    pf_charge_count: PfChargeCount,
+}
+
+/// One streaming pre-pass over `psms_extracted.parquet`: collects `candidate_id` for chunk
+/// planning, `w_global` (if RT windows exist), `gradient` (only if Parquet row-group stats
+/// are missing/NaN), and cross-charge peptidoform aggregates (only when `extended`).
+fn run_prepass(
+    ps: &TableFile,
+    psms_path: &str,
+    has_rt_window: bool,
+    extended: bool,
+) -> Result<PrepassSummary> {
+    let rg_stats = ps.row_group_stats("apex_rt")?;
+    let stats_ok = rg_stats
+        .iter()
+        .all(|s| s.rows == 0 || s.max.is_some_and(|v| !v.is_nan()));
+    let mut pre_cols: Vec<&str> = vec!["candidate_id"];
+    if has_rt_window {
+        pre_cols.extend_from_slice(&["rt_pred_cal", "rt_lo", "rt_hi"]);
+    }
+    if !stats_ok {
+        pre_cols.push("apex_rt");
+    }
+    let dict_cols: &[&str] = if extended {
+        pre_cols.extend_from_slice(&["peptidoform", "charge", "apex_intensity"]);
+        &["peptidoform"]
+    } else {
+        &[]
+    };
+    let reader = ps.scan_dict(
+        Some(&pre_cols),
+        65_536,
+        dict_cols,
+        &ScanOptions::default().with_decode_threads(1),
+    )?;
+    let rschema = reader.schema();
+    let col_idx = |name: &str| -> Result<usize> {
+        rschema
+            .index_of(name)
+            .map_err(|_| anyhow!("column '{name}' missing from batch schema of {psms_path}"))
+    };
+    let idx_cid = col_idx("candidate_id")?;
+    let idx_rt_win = if has_rt_window {
+        Some((
+            col_idx("rt_pred_cal")?,
+            col_idx("rt_lo")?,
+            col_idx("rt_hi")?,
+        ))
+    } else {
+        None
+    };
+    let idx_apex_rt = if !stats_ok {
+        Some(col_idx("apex_rt")?)
+    } else {
+        None
+    };
+    let idx_ext = if extended {
+        Some((
+            col_idx("peptidoform")?,
+            col_idx("charge")?,
+            col_idx("apex_intensity")?,
+        ))
+    } else {
+        None
+    };
+
+    let mut psm_cid = Vec::with_capacity(ps.nrows);
+    let mut grad_acc = 0.0f64;
+    let mut w_min = f64::INFINITY;
+    let mut pform_id = if extended {
+        Vec::with_capacity(ps.nrows)
     } else {
         Vec::new()
     };
-    // The ion-mobility family, resolved once (`im_family_on`), and its inputs from
-    // psms_extracted v4, read only when it is on. A missing column reads as all null, which
-    // the family turns into zeros.
-    let im_on = im_family_on(p.cfg, p.chromatograms);
-    let im_col = |name: &str| -> Vec<Option<f64>> {
-        if im_on {
-            ps.opt_f64(name).unwrap_or_else(|_| vec![None; ps.nrows])
+    let mut interner = StrInterner::new();
+    let mut pf_int: Vec<f64> = Vec::new();
+    let mut pf_mask: Vec<u32> = Vec::new();
+    let mut pf_sets: Option<Vec<std::collections::HashSet<i32>>> = None;
+
+    let mut row_base = 0usize;
+    for b in reader {
+        let b = b?;
+        let nrows = b.num_rows();
+        push_u32_col(
+            &mut psm_cid,
+            b.column(idx_cid),
+            "candidate_id",
+            psms_path,
+            row_base,
+        )?;
+        if let Some((i_cal, i_lo, i_hi)) = idx_rt_win {
+            let a_cal = b
+                .column(i_cal)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| anyhow!("column 'rt_pred_cal' is not f64"))?;
+            let a_lo = b
+                .column(i_lo)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| anyhow!("column 'rt_lo' is not f64"))?;
+            let a_hi = b
+                .column(i_hi)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| anyhow!("column 'rt_hi' is not f64"))?;
+            for k in 0..nrows {
+                let rc = f64_at(a_cal, k);
+                let rl = f64_at(a_lo, k);
+                let rh = f64_at(a_hi, k);
+                let w = (rc - rl).min(rh - rc);
+                if w.is_finite() && w > 0.0 {
+                    w_min = w_min.min(w);
+                }
+            }
+        }
+        if let Some(i_art) = idx_apex_rt {
+            let a = b
+                .column(i_art)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| anyhow!("column 'apex_rt' is not f64"))?;
+            if a.null_count() == 0 {
+                for &v in a.values() {
+                    grad_acc = grad_acc.max(v);
+                }
+            } else {
+                for k in 0..nrows {
+                    if !a.is_null(k) {
+                        grad_acc = grad_acc.max(a.value(k));
+                    }
+                }
+            }
+        }
+        if let Some((i_pf, i_chg, i_aint)) = idx_ext {
+            let pf_col = b.column(i_pf);
+            let pf_view =
+                StrBatch::of(pf_col).ok_or_else(|| anyhow!("column 'peptidoform' is not utf8"))?;
+            if pf_col.null_count() > 0 {
+                let row = (0..pf_col.len()).find(|&i| pf_col.is_null(i)).unwrap_or(0);
+                return Err(reject_str_null("peptidoform", row_base + row));
+            }
+            let chg_col = b.column(i_chg);
+            require_no_nulls(chg_col.as_ref(), "charge", psms_path, row_base)?;
+            let chg_arr = chg_col
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| anyhow!("column 'charge' is not i32"))?;
+            let aint_arr = b
+                .column(i_aint)
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| anyhow!("column 'apex_intensity' is not f32"))?;
+            interner.begin(&pf_view);
+            for k in 0..nrows {
+                let pf = interner
+                    .row(&pf_view, k)
+                    .ok_or_else(|| reject_str_null("peptidoform", row_base + k))?;
+                pform_id.push(pf);
+                let pfu = pf as usize;
+                if pfu == pf_int.len() {
+                    pf_int.push(0.0);
+                    if let Some(sets) = pf_sets.as_mut() {
+                        sets.push(std::collections::HashSet::new());
+                    } else {
+                        pf_mask.push(0);
+                    }
+                }
+                let ai = if aint_arr.is_null(k) {
+                    f32::NAN
+                } else {
+                    aint_arr.value(k)
+                };
+                pf_int[pfu] += ai as f64;
+                let z = chg_arr.value(k);
+                if let Some(sets) = pf_sets.as_mut() {
+                    sets[pfu].insert(z);
+                } else if (0..32).contains(&z) {
+                    pf_mask[pfu] |= 1u32 << z;
+                } else {
+                    let mut sets: Vec<std::collections::HashSet<i32>> = pf_mask
+                        .iter()
+                        .map(|&m| {
+                            let mut s = std::collections::HashSet::new();
+                            let mut bits = m;
+                            while bits != 0 {
+                                s.insert(bits.trailing_zeros() as i32);
+                                bits &= bits - 1;
+                            }
+                            s
+                        })
+                        .collect();
+                    pf_mask = Vec::new();
+                    sets[pfu].insert(z);
+                    pf_sets = Some(sets);
+                }
+            }
+        }
+        row_base += nrows;
+    }
+    drop(interner);
+
+    let gradient = if stats_ok {
+        rg_stats
+            .iter()
+            .filter_map(|s| s.max)
+            .fold(0.0f64, f64::max)
+            .max(1.0)
+    } else {
+        grad_acc.max(1.0)
+    };
+    let w_global = if w_min.is_finite() { w_min } else { f64::NAN };
+    let pf_charge_count = if !extended {
+        PfChargeCount::Empty
+    } else if let Some(sets) = pf_sets {
+        PfChargeCount::U32(sets.into_iter().map(|s| s.len() as u32).collect())
+    } else {
+        PfChargeCount::U16(pf_mask.into_iter().map(|m| m.count_ones() as u16).collect())
+    };
+    Ok(PrepassSummary {
+        psm_cid,
+        gradient,
+        w_global,
+        pform_id,
+        pf_int,
+        pf_charge_count,
+    })
+}
+
+struct ChunkPsms {
+    cid: Vec<u32>,
+    peak_rank: Option<Vec<i32>>,
+    deconv_expl: Option<Vec<f32>>,
+    deconv_act: Option<Vec<f32>>,
+    deconv_shr: Option<Vec<f32>>,
+    deconv_col: Option<Vec<f32>>,
+    deconv_sha: Option<Vec<f32>>,
+    apex_rt: Vec<f64>,
+    apex_int: Vec<f32>,
+    n_matched: Vec<i32>,
+    n_pred: Option<Vec<i32>>,
+    corun: Vec<i32>,
+    rt_cal: Vec<f64>,
+    win_lo: Option<Vec<f64>>,
+    win_hi: Option<Vec<f64>>,
+    charge: Vec<i32>,
+    base: Vec<u32>,
+    mz: Vec<f64>,
+    label: Vec<String>,
+    pform: Vec<String>,
+    protein: Vec<String>,
+    pform_len: Vec<i32>,
+    protein_n: Vec<usize>,
+    contested: Option<Vec<f64>>,
+    contested_count: Option<Vec<f64>>,
+    apportioned: Option<Vec<f64>>,
+    // Nullable floats encoded with f64::NAN sentinel (None == NaN).
+    ms1_m1: Option<Vec<f64>>,
+    ms1_mono: Option<Vec<f64>>,
+    ms1_i1: Option<Vec<f64>>,
+    ms1_i2: Option<Vec<f64>>,
+    ms1_mono_ppm: Option<Vec<f64>>,
+    apex_im: Option<Vec<f64>>,
+    apex_im_mad: Option<Vec<f64>>,
+    ms1_apex_im: Option<Vec<f64>>,
+    im_cal: Option<Vec<f64>>,
+    q1f_cols: Vec<Vec<f64>>,
+    q1s_cols: Vec<Vec<f64>>,
+    q1c_lists: Vec<FlatList>,
+}
+
+fn read_chunk_psms(
+    ps: &TableFile,
+    psms_path: &str,
+    schema: &PsmSchema,
+    lo: usize,
+    hi: usize,
+) -> Result<ChunkPsms> {
+    let cap = hi - lo;
+    fn opt_vec<T>(present: bool, cap: usize) -> Option<Vec<T>> {
+        present.then(|| Vec::with_capacity(cap))
+    }
+    let mut out = ChunkPsms {
+        cid: Vec::with_capacity(cap),
+        peak_rank: opt_vec(schema.has_peak_rank, cap),
+        deconv_expl: opt_vec(schema.has_deconv_expl, cap),
+        deconv_act: opt_vec(schema.has_deconv_act, cap),
+        deconv_shr: opt_vec(schema.has_deconv_shr, cap),
+        deconv_col: opt_vec(schema.has_deconv_col, cap),
+        deconv_sha: opt_vec(schema.has_deconv_sha, cap),
+        apex_rt: Vec::with_capacity(cap),
+        apex_int: Vec::with_capacity(cap),
+        n_matched: Vec::with_capacity(cap),
+        n_pred: opt_vec(schema.has_n_pred, cap),
+        corun: Vec::with_capacity(cap),
+        rt_cal: Vec::with_capacity(cap),
+        win_lo: opt_vec(schema.has_rt_window, cap),
+        win_hi: opt_vec(schema.has_rt_window, cap),
+        charge: Vec::with_capacity(cap),
+        base: Vec::with_capacity(cap),
+        mz: Vec::with_capacity(cap),
+        label: Vec::with_capacity(cap),
+        pform: Vec::with_capacity(cap),
+        protein: Vec::with_capacity(cap),
+        pform_len: Vec::with_capacity(cap),
+        protein_n: Vec::with_capacity(cap),
+        contested: opt_vec(schema.has_contested, cap),
+        contested_count: opt_vec(schema.has_contested_count, cap),
+        apportioned: opt_vec(schema.has_apportioned, cap),
+        ms1_m1: opt_vec(schema.has_ms1_isom1, cap),
+        ms1_mono: opt_vec(schema.has_ms1_mono, cap),
+        ms1_i1: opt_vec(schema.has_ms1_iso1, cap),
+        ms1_i2: opt_vec(schema.has_ms1_iso2, cap),
+        ms1_mono_ppm: opt_vec(schema.has_ms1_mono_ppm, cap),
+        apex_im: opt_vec(schema.has_apex_im, cap),
+        apex_im_mad: opt_vec(schema.has_apex_im_mad, cap),
+        ms1_apex_im: opt_vec(schema.has_ms1_apex_im, cap),
+        im_cal: opt_vec(schema.has_im_pred_cal, cap),
+        q1f_cols: (0..schema.q1f_names.len())
+            .map(|_| Vec::with_capacity(cap))
+            .collect(),
+        q1s_cols: (0..schema.q1s_names.len())
+            .map(|_| Vec::with_capacity(cap))
+            .collect(),
+        q1c_lists: if schema.q1c_tol.is_some() {
+            super::q1consist::LISTS
+                .iter()
+                .map(|_| (Vec::with_capacity(cap + 1), Vec::new()))
+                .collect()
         } else {
             Vec::new()
+        },
+    };
+    if cap == 0 {
+        for (offsets, _) in &mut out.q1c_lists {
+            offsets.push(0);
+        }
+        return Ok(out);
+    }
+
+    let mut chunk_cols: Vec<&str> = vec![
+        "candidate_id",
+        "apex_rt",
+        "apex_intensity",
+        "n_matched_fragments",
+        "coelution_run",
+        "rt_pred_cal",
+        "charge",
+        "base_peptide_id",
+        "precursor_mz",
+        "label",
+        "peptidoform",
+        "protein",
+    ];
+    let push_opt = |cols: &mut Vec<&'static str>, present: bool, name: &'static str| {
+        if present {
+            cols.push(name);
         }
     };
-    let (apex_im, apex_im_mad, ms1_apex_im, im_cal) = (
-        im_col("apex_im"),
-        im_col("apex_im_mad"),
-        im_col("ms1_apex_im"),
-        im_col("im_pred_cal"),
+    push_opt(&mut chunk_cols, schema.has_peak_rank, "peak_rank");
+    push_opt(
+        &mut chunk_cols,
+        schema.has_deconv_expl,
+        "deconv_explained_frac",
     );
+    push_opt(&mut chunk_cols, schema.has_deconv_act, "deconv_active");
+    push_opt(&mut chunk_cols, schema.has_deconv_shr, "deconv_share");
+    push_opt(
+        &mut chunk_cols,
+        schema.has_deconv_col,
+        "deconv_max_collinearity",
+    );
+    push_opt(&mut chunk_cols, schema.has_deconv_sha, "shadow_kept_frac");
+    push_opt(&mut chunk_cols, schema.has_n_pred, "n_predicted_fragments");
+    if schema.has_rt_window {
+        chunk_cols.push("rt_lo");
+        chunk_cols.push("rt_hi");
+    }
+    push_opt(&mut chunk_cols, schema.has_contested, "contested_frac");
+    push_opt(
+        &mut chunk_cols,
+        schema.has_contested_count,
+        "contested_count_frac",
+    );
+    push_opt(&mut chunk_cols, schema.has_apportioned, "apportioned_frac");
+    push_opt(&mut chunk_cols, schema.has_ms1_isom1, "ms1_isom1");
+    push_opt(&mut chunk_cols, schema.has_ms1_mono, "ms1_mono");
+    push_opt(&mut chunk_cols, schema.has_ms1_iso1, "ms1_iso1");
+    push_opt(&mut chunk_cols, schema.has_ms1_iso2, "ms1_iso2");
+    push_opt(&mut chunk_cols, schema.has_ms1_mono_ppm, "ms1_mono_ppm");
+    push_opt(&mut chunk_cols, schema.has_apex_im, "apex_im");
+    push_opt(&mut chunk_cols, schema.has_apex_im_mad, "apex_im_mad");
+    push_opt(&mut chunk_cols, schema.has_ms1_apex_im, "ms1_apex_im");
+    push_opt(&mut chunk_cols, schema.has_im_pred_cal, "im_pred_cal");
+    chunk_cols.extend_from_slice(schema.q1f_names);
+    chunk_cols.extend_from_slice(&schema.q1s_names);
+    if schema.q1c_tol.is_some() {
+        chunk_cols.extend_from_slice(&super::q1consist::LISTS);
+    }
+
+    let batch_size = if schema.q1c_tol.is_some() {
+        4096
+    } else {
+        CHUNK_PSM_ROWS
+    };
+    let span = ps.span(lo, cap)?;
+    let reader = span.scan_dict(
+        Some(&chunk_cols),
+        batch_size,
+        &["label", "peptidoform", "protein"],
+        &ScanOptions::default().with_decode_threads(1),
+    )?;
+    // Batches arrive in file order, not projection order: resolve every column index once.
+    let rschema = reader.schema();
+    let idx = |name: &str| -> Result<usize> {
+        rschema
+            .index_of(name)
+            .map_err(|_| anyhow!("column '{name}' missing from batch schema of {psms_path}"))
+    };
+    let opt_idx = |present: bool, name: &str| -> Result<Option<usize>> {
+        if present {
+            idx(name).map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    let i_cid = idx("candidate_id")?;
+    let i_apex_rt = idx("apex_rt")?;
+    let i_apex_int = idx("apex_intensity")?;
+    let i_n_matched = idx("n_matched_fragments")?;
+    let i_corun = idx("coelution_run")?;
+    let i_rt_cal = idx("rt_pred_cal")?;
+    let i_charge = idx("charge")?;
+    let i_base = idx("base_peptide_id")?;
+    let i_mz = idx("precursor_mz")?;
+    let i_label = idx("label")?;
+    let i_pform = idx("peptidoform")?;
+    let i_protein = idx("protein")?;
+    let i_peak_rank = opt_idx(schema.has_peak_rank, "peak_rank")?;
+    let i_deconv_expl = opt_idx(schema.has_deconv_expl, "deconv_explained_frac")?;
+    let i_deconv_act = opt_idx(schema.has_deconv_act, "deconv_active")?;
+    let i_deconv_shr = opt_idx(schema.has_deconv_shr, "deconv_share")?;
+    let i_deconv_col = opt_idx(schema.has_deconv_col, "deconv_max_collinearity")?;
+    let i_deconv_sha = opt_idx(schema.has_deconv_sha, "shadow_kept_frac")?;
+    let i_n_pred = opt_idx(schema.has_n_pred, "n_predicted_fragments")?;
+    let i_win_lo = opt_idx(schema.has_rt_window, "rt_lo")?;
+    let i_win_hi = opt_idx(schema.has_rt_window, "rt_hi")?;
+    let i_contested = opt_idx(schema.has_contested, "contested_frac")?;
+    let i_contested_count = opt_idx(schema.has_contested_count, "contested_count_frac")?;
+    let i_apportioned = opt_idx(schema.has_apportioned, "apportioned_frac")?;
+    let i_ms1_m1 = opt_idx(schema.has_ms1_isom1, "ms1_isom1")?;
+    let i_ms1_mono = opt_idx(schema.has_ms1_mono, "ms1_mono")?;
+    let i_ms1_i1 = opt_idx(schema.has_ms1_iso1, "ms1_iso1")?;
+    let i_ms1_i2 = opt_idx(schema.has_ms1_iso2, "ms1_iso2")?;
+    let i_ms1_mono_ppm = opt_idx(schema.has_ms1_mono_ppm, "ms1_mono_ppm")?;
+    let i_apex_im = opt_idx(schema.has_apex_im, "apex_im")?;
+    let i_apex_im_mad = opt_idx(schema.has_apex_im_mad, "apex_im_mad")?;
+    let i_ms1_apex_im = opt_idx(schema.has_ms1_apex_im, "ms1_apex_im")?;
+    let i_im_cal = opt_idx(schema.has_im_pred_cal, "im_pred_cal")?;
+    let i_q1f: Vec<usize> = schema
+        .q1f_names
+        .iter()
+        .map(|n| idx(n))
+        .collect::<Result<_>>()?;
+    let i_q1s: Vec<usize> = schema
+        .q1s_names
+        .iter()
+        .map(|n| idx(n))
+        .collect::<Result<_>>()?;
+    let i_q1c: Vec<usize> = if schema.q1c_tol.is_some() {
+        super::q1consist::LISTS
+            .iter()
+            .map(|n| idx(n))
+            .collect::<Result<_>>()?
+    } else {
+        Vec::new()
+    };
+
+    let mut row_base = lo;
+    for b in reader {
+        let b = b?;
+        let nrows = b.num_rows();
+        push_u32_col(
+            &mut out.cid,
+            b.column(i_cid),
+            "candidate_id",
+            psms_path,
+            row_base,
+        )?;
+        if let (Some(i), Some(v)) = (i_peak_rank, out.peak_rank.as_mut()) {
+            push_i32_col(v, b.column(i), "peak_rank", psms_path, row_base)?;
+        }
+        if let (Some(i), Some(v)) = (i_deconv_expl, out.deconv_expl.as_mut()) {
+            push_f32_col(v, b.column(i), "deconv_explained_frac")?;
+        }
+        if let (Some(i), Some(v)) = (i_deconv_act, out.deconv_act.as_mut()) {
+            push_f32_col(v, b.column(i), "deconv_active")?;
+        }
+        if let (Some(i), Some(v)) = (i_deconv_shr, out.deconv_shr.as_mut()) {
+            push_f32_col(v, b.column(i), "deconv_share")?;
+        }
+        if let (Some(i), Some(v)) = (i_deconv_col, out.deconv_col.as_mut()) {
+            push_f32_col(v, b.column(i), "deconv_max_collinearity")?;
+        }
+        if let (Some(i), Some(v)) = (i_deconv_sha, out.deconv_sha.as_mut()) {
+            push_f32_col(v, b.column(i), "shadow_kept_frac")?;
+        }
+        push_f64_col(&mut out.apex_rt, b.column(i_apex_rt), "apex_rt")?;
+        push_f32_col(&mut out.apex_int, b.column(i_apex_int), "apex_intensity")?;
+        push_i32_col(
+            &mut out.n_matched,
+            b.column(i_n_matched),
+            "n_matched_fragments",
+            psms_path,
+            row_base,
+        )?;
+        if let (Some(i), Some(v)) = (i_n_pred, out.n_pred.as_mut()) {
+            push_i32_col(v, b.column(i), "n_predicted_fragments", psms_path, row_base)?;
+        }
+        push_i32_col(
+            &mut out.corun,
+            b.column(i_corun),
+            "coelution_run",
+            psms_path,
+            row_base,
+        )?;
+        push_f64_col(&mut out.rt_cal, b.column(i_rt_cal), "rt_pred_cal")?;
+        if let (Some(i), Some(v)) = (i_win_lo, out.win_lo.as_mut()) {
+            push_f64_col(v, b.column(i), "rt_lo")?;
+        }
+        if let (Some(i), Some(v)) = (i_win_hi, out.win_hi.as_mut()) {
+            push_f64_col(v, b.column(i), "rt_hi")?;
+        }
+        push_i32_col(
+            &mut out.charge,
+            b.column(i_charge),
+            "charge",
+            psms_path,
+            row_base,
+        )?;
+        push_u32_col(
+            &mut out.base,
+            b.column(i_base),
+            "base_peptide_id",
+            psms_path,
+            row_base,
+        )?;
+        push_f64_col(&mut out.mz, b.column(i_mz), "precursor_mz")?;
+        push_str_col(&mut out.label, b.column(i_label), "label", row_base)?;
+        push_str_memo_col(
+            &mut out.pform,
+            &mut out.pform_len,
+            b.column(i_pform),
+            "peptidoform",
+            row_base,
+            -1i32,
+            peptide_length,
+        )?;
+        push_str_memo_col(
+            &mut out.protein,
+            &mut out.protein_n,
+            b.column(i_protein),
+            "protein",
+            row_base,
+            0usize,
+            protein_count,
+        )?;
+        if let (Some(i), Some(v)) = (i_contested, out.contested.as_mut()) {
+            push_f64_col(v, b.column(i), "contested_frac")?;
+        }
+        if let (Some(i), Some(v)) = (i_contested_count, out.contested_count.as_mut()) {
+            push_f64_col(v, b.column(i), "contested_count_frac")?;
+        }
+        if let (Some(i), Some(v)) = (i_apportioned, out.apportioned.as_mut()) {
+            push_f64_col(v, b.column(i), "apportioned_frac")?;
+        }
+        if let (Some(i), Some(v)) = (i_ms1_m1, out.ms1_m1.as_mut()) {
+            push_f64_col(v, b.column(i), "ms1_isom1")?;
+        }
+        if let (Some(i), Some(v)) = (i_ms1_mono, out.ms1_mono.as_mut()) {
+            push_f64_col(v, b.column(i), "ms1_mono")?;
+        }
+        if let (Some(i), Some(v)) = (i_ms1_i1, out.ms1_i1.as_mut()) {
+            push_f64_col(v, b.column(i), "ms1_iso1")?;
+        }
+        if let (Some(i), Some(v)) = (i_ms1_i2, out.ms1_i2.as_mut()) {
+            push_f64_col(v, b.column(i), "ms1_iso2")?;
+        }
+        if let (Some(i), Some(v)) = (i_ms1_mono_ppm, out.ms1_mono_ppm.as_mut()) {
+            push_f64_col(v, b.column(i), "ms1_mono_ppm")?;
+        }
+        if let (Some(i), Some(v)) = (i_apex_im, out.apex_im.as_mut()) {
+            push_f64_col(v, b.column(i), "apex_im")?;
+        }
+        if let (Some(i), Some(v)) = (i_apex_im_mad, out.apex_im_mad.as_mut()) {
+            push_f64_col(v, b.column(i), "apex_im_mad")?;
+        }
+        if let (Some(i), Some(v)) = (i_ms1_apex_im, out.ms1_apex_im.as_mut()) {
+            push_f64_col(v, b.column(i), "ms1_apex_im")?;
+        }
+        if let (Some(i), Some(v)) = (i_im_cal, out.im_cal.as_mut()) {
+            push_f64_col(v, b.column(i), "im_pred_cal")?;
+        }
+        for ((&i, &name), dst) in i_q1f.iter().zip(schema.q1f_names).zip(&mut out.q1f_cols) {
+            push_f64_col(dst, b.column(i), name)?;
+        }
+        for ((&i, &name), dst) in i_q1s.iter().zip(&schema.q1s_names).zip(&mut out.q1s_cols) {
+            push_f64_col(dst, b.column(i), name)?;
+        }
+        for ((&i, &name), (offsets, values)) in i_q1c
+            .iter()
+            .zip(&super::q1consist::LISTS)
+            .zip(&mut out.q1c_lists)
+        {
+            push_list_f32_flat_col(offsets, values, b.column(i), name)?;
+        }
+        row_base += nrows;
+    }
+    for (offsets, _) in &mut out.q1c_lists {
+        if offsets.is_empty() {
+            offsets.push(0);
+        }
+    }
+    Ok(out)
+}
+
+enum ColPart<'b> {
+    F64(&'b mut [f64]),
+    F32(&'b mut [f32]),
+}
+
+#[inline]
+fn stage_put(stage: &mut [f64], bl: usize, c: Option<usize>, v: f64) {
+    if let Some(c) = c {
+        stage[c * FUSE_BLOCK_ROWS + bl] = v;
+    }
+}
+
+struct PsmScratch {
+    expand: ExpandScratch,
+    stage: Vec<f64>,
+    ext_row: Vec<f64>,
+    family_out: Vec<f64>,
+    family: FamilyScratch,
+    al: TraceAlign,
+    peak: PeakTraces,
+    ev: Evidence,
+    pred: Vec<f64>,
+    obs: Vec<f64>,
+    obs_peak: Vec<f64>,
+    ff_traces: Vec<Vec<f64>>,
+    vec2d_pool: Vec<Vec<f64>>,
+    align_map: HashMap<u32, f32>,
+    ms1_map: HashMap<u32, f32>,
+    frag: FragScratch,
+}
+
+impl PsmScratch {
+    fn new(n_cols: usize, n_buf: usize, fam_len: usize) -> PsmScratch {
+        PsmScratch {
+            expand: ExpandScratch::default(),
+            stage: vec![0.0; n_cols * FUSE_BLOCK_ROWS],
+            ext_row: vec![0.0; n_buf],
+            family_out: vec![0.0; fam_len],
+            family: FamilyScratch::default(),
+            al: TraceAlign::default(),
+            peak: PeakTraces::default(),
+            ev: empty_evidence(),
+            pred: Vec::new(),
+            obs: Vec::new(),
+            obs_peak: Vec::new(),
+            ff_traces: Vec::new(),
+            vec2d_pool: Vec::new(),
+            align_map: HashMap::new(),
+            ms1_map: HashMap::new(),
+            frag: FragScratch::default(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chunked_budgeted(
+    p: FeaturesParams,
+    chunk_rows: usize,
+    max_psm_rows: usize,
+    max_chunk_bytes: Option<usize>,
+    pin_finish: PinFinish,
+    loaders: LoaderSource,
+    hash_outputs: bool,
+    shared_seed: Option<&SeedCorroboration>,
+) -> Result<Written> {
+    let t0 = Instant::now();
+    let ps = TableFile::open(p.psms)?.with_offset_index()?;
+    let padded = check_trace_pad(&ps, p.chromatograms)?;
+    let extended = matches!(p.cfg.set, FeatureSet::Extended);
+    let im_on = im_family_on(p.cfg, p.chromatograms);
     let im_fam = ImFamily::from(im_on);
-    if im_on && !matches!(p.cfg.set, FeatureSet::Extended) {
+    if im_on && !extended {
         warn!(
             set = ?p.cfg.set,
             "features: im_features is on, but the ion-mobility family is part of the \
              extended set only; this set has no family battery and gets none of it"
         );
     }
-    if im_on
-        && matches!(p.cfg.set, FeatureSet::Extended)
-        && !apex_im
-            .iter()
-            .zip(&im_cal)
-            .any(|(a, c)| a.is_some() && c.is_some())
-    {
-        warn!(
-            psms = p.psms,
-            "features: im_features is on, but no row has both apex_im and im_pred_cal (3D \
-             data, no ion-mobility calibration, or psms_extracted older than v4); the \
-             ion-mobility features are zero"
-        );
-    }
+    let schema = PsmSchema::inspect(&ps, p.psms, p.cfg, im_on, extended, p.q1_tolerances)?;
+    let (eff_frag_tol, prec_tol_ppm) = if p.cfg.dynamic_mass_tol || p.cfg.ms1_mass_error {
+        read_extract_mass_tols(p.psms, p.cfg.dynamic_mass_tol)
+    } else {
+        (20.0, mumdia_core::config::PREC_TOL_PPM)
+    };
+    let PrepassSummary {
+        psm_cid,
+        gradient,
+        w_global,
+        pform_id,
+        pf_int,
+        pf_charge_count,
+    } = run_prepass(&ps, p.psms, schema.has_rt_window, extended)?;
+    let q1c_mismatch = std::sync::atomic::AtomicUsize::new(0);
 
-    // The chromatogram table is the largest artifact of the run: 62.7 GiB of traces at
-    // 2.6M candidates on the HYE benchmark, where the whole store used to be materialised
-    // before the first feature was computed. It is now processed in chunks of
-    // CHUNK_CHROM_ROWS rows, so what is resident is one chunk of traces (about 1 GiB) plus
-    // that chunk's feature values. The plan below fixes the chunk boundaries from the
-    // candidate_id column alone, which is the only part of the table read up front.
-    let ch = TableFile::open(p.chromatograms)?;
-    let ch_cid = ch.u32("candidate_id")?;
-    let chrom_rows_total = ch_cid.len();
-    let chunks = plan_chunks(
-        &cid,
-        &ch_cid,
+    // The chromatogram table is the largest artifact of the run. Plan chunks by streaming
+    // `candidate_id` with zero whole-file `Vec` and open with the offset index so chunk
+    // seam spans skip non-overlapping pages.
+    let ch = TableFile::open(p.chromatograms)?.with_offset_index()?;
+    let chains = crate::sched::chains_in_flight();
+    let avail = crate::sched::memory_reading().map(|m| m.available);
+    let byte_cap = max_chunk_bytes
+        .unwrap_or_else(|| chunk_byte_budget_for(chains, p.cfg.chrom_loaders.max(1), avail));
+    let rg_bytes = if byte_cap < usize::MAX || matches!(loaders, LoaderSource::Leased) {
+        chrom_row_group_bytes(p.chromatograms, Layout::of(&ch)?, im_on)?
+    } else {
+        Vec::new()
+    };
+    let (chunks, chrom_rows_total) = plan_chunks_streaming(
+        &psm_cid,
+        &ch,
         p.chromatograms,
         chunk_rows.max(1),
         max_psm_rows.max(1),
+        byte_cap,
+        &rg_bytes,
     )?;
-    drop(ch_cid);
+    drop(psm_cid);
 
-    // Seed corroboration maps (candidate_id -> seed score / identified flag).
-    let (seed_score_map, seed_id_map): (HashMap<u32, f64>, HashMap<u32, f64>) = match p.seed {
-        Some(path) => {
-            let s = TableFile::open(path)?;
-            let scid = s.u32("candidate_id")?;
-            let ssc = s.f64("score")?;
-            let sq = s.f64("spectrum_q")?;
-            let mut sm = HashMap::new();
-            let mut im = HashMap::new();
-            for i in 0..s.nrows {
-                sm.insert(scid[i], ssc[i]);
-                im.insert(scid[i], if sq[i] <= 0.01 { 1.0 } else { 0.0 });
-            }
-            (sm, im)
-        }
-        None => (HashMap::new(), HashMap::new()),
+    // Seed corroboration table (candidate_id -> seed score / identified flag).
+    let owned_seed: Option<SeedCorroboration> = match shared_seed {
+        Some(_) => None,
+        None => match p.seed {
+            Some(path) => Some(SeedCorroboration::load(path)?),
+            None => Some(SeedCorroboration::empty()),
+        },
     };
+    let seed_corr: &SeedCorroboration = shared_seed
+        .or(owned_seed.as_ref())
+        .expect("seed_corr initialized");
 
-    let gradient = apex_rt.iter().cloned().fold(0.0f64, f64::max).max(1.0);
     let mut cols_active = active_features_fam(p.cfg.set, im_fam, Q1Families::of(p.cfg));
     append_ms1_mass_err_features(&mut cols_active, p.cfg);
-    // The `q1p_*` / `q1m*` columns (psms_extracted v8) and their feature columns, resolved by
-    // name; empty with both keys off.
-    let q1s_ix: Vec<Option<usize>> = q1s_names
+    // Compute column storage widths on the calling thread so test-only thread-local
+    // `V1_LAYOUT` is observed; PIN output requires full f64 columns in memory while
+    // `features.parquet` still writes each column in `writes_as_f64(name)` width.
+    let store_f64: Vec<bool> = cols_active.iter().map(|name| writes_as_f64(name)).collect();
+    let wide: Vec<bool> = store_f64.iter().map(|&w| p.cfg.emit_pin || w).collect();
+    let n_cols = cols_active.len();
+    let q1s_ix: Vec<Option<usize>> = schema
+        .q1s_names
         .iter()
         .map(|n| cols_active.iter().position(|c| c == n))
         .collect();
-    let n = ps.nrows;
-
-    // --- Cross-candidate charge-state corroboration (Extended set) ---
-    // Group the extracted PSMs by peptidoform (the ProForma string is charge-
-    // independent; DECOY_ peptidoforms group among themselves, so this is not a
-    // target/decoy label leak). A real peptide co-occurs at multiple charge states
-    // more than a shift decoy, and this evidence axis is invisible to the per-PSM
-    // Evidence families since each charge is a separate candidate. It is a whole-run
-    // reduction over PSM columns only, so it is computed before the chunk loop.
-    //
-    // The grouping used to be a `HashMap<&str, HashSet<i32>>` plus a `HashMap<&str, f64>`:
-    // ONE HashSet heap block per distinct peptidoform, about a million of them, live for
-    // the whole run. Peptidoforms get a dense id here instead -- the same thing compete.rs
-    // does with `pform_id` -- and the two reductions become a `Vec<u32>` charge bitmask and
-    // a `Vec<f64>` of sums, three allocations in total. The sums are accumulated in the same
-    // row order as before, so the f64 addition order, and therefore the value, is unchanged.
-    // The peptidoform ids are the first-appearance ids of the interned column, which is
-    // the numbering the row-order map that built them here assigned.
-    let pf_of_row: &[u32] = &pform_id;
-    let n_pf = pform_val.len();
-    let mut pf_int: Vec<f64> = vec![0.0; n_pf];
-    for i in 0..n {
-        pf_int[pf_of_row[i] as usize] += apex_int[i] as f64;
-    }
-    let f_n_charge = charge_states_per_row(pf_of_row, n_pf, &charge);
-    let f_charge_multi: Vec<f64> = f_n_charge
-        .iter()
-        .map(|&c| if c >= 2.0 { 1.0 } else { 0.0 })
-        .collect();
-    // ln(1 + summed apex intensity of the OTHER charge states of this peptidoform):
-    // how much independent charge-state evidence reinforces this PSM (unbounded).
-    let f_cross_charge_int: Vec<f64> = (0..n)
-        .map(|i| (1.0 + (pf_int[pf_of_row[i] as usize] - apex_int[i] as f64).max(0.0)).ln())
-        .collect();
-    drop(pf_int);
-
-    let extended = matches!(p.cfg.set, FeatureSet::Extended);
     let ext_names = extended_name_refs(im_fam);
-
-    // The two expensive per-PSM computations (`fragment_features` and, when the
-    // extended set is active, `PeakTraces` + `evidence_from` + `extended_values`) are pure
-    // functions of that PSM's own inputs, so they are computed in parallel over the
-    // chunk and indexed by row. The serial assembly below reads them back by row and
-    // is otherwise unchanged, so the feature values are identical to the whole-run
-    // version this replaced.
-    //
-    // The extended values used to come back as one `Vec<f64>` PER PSM inside a
-    // `Vec<PerPsm>`: 337 f64 (2,696 B) in its own heap block, 70k-175k of them live
-    // from the `collect()` to the `drop` at the end of the chunk. That is the single
-    // largest producer of medium-sized live mappings in the stage, and mimalloc maps
-    // blocks of that size individually, so it counts against the kernel's per-process
-    // mapping limit (1,048,576) rather than against bytes. They are one flat
-    // `rows x n_ext` buffer now, filled by `par_chunks_mut` and addressed by offset;
-    // the values, their order and their row assignment are unchanged.
     let n_ext = if extended { ext_names.len() } else { 0 };
-    // The Q1-consistency values ride at the tail of each row's extended buffer.
-    let n_q1c = if q1c_in.is_some() {
+    let n_q1c = if schema.q1c_tol.is_some() {
         Q1C_FEATURES.len()
     } else {
         0
     };
     let n_buf = n_ext + n_q1c;
-    // The feature -> column permutation, taken once instead of once per value per row.
+    let fam_len = if extended { max_family_len(im_fam) } else { 0 };
     let ix = ColIx::new(&cols_active, &ext_names);
 
-    // Hashed as it is written, so the report's content hash needs no read-back of the table
-    // (docs/03_io_layer.md, "Hash on write").
-    let writer = TableWriter::new(p.out)
-        .with_row_group_rows(FEATURE_ROW_GROUP_ROWS)
-        .with_content_hash();
+    let mut writer = TableWriter::new(p.out).with_row_group_rows(FEATURE_ROW_GROUP_ROWS);
+    if hash_outputs {
+        writer = writer.with_content_hash();
+    }
     let mut pin = if p.cfg.emit_pin {
         Some(PinWriter::create(p.out_pin, &cols_active)?)
     } else {
@@ -3299,24 +5476,15 @@ fn run_chunked(
         );
         None
     };
-    // Accounting for the audit (docs/27): the largest chunk in flight against the run
-    // total streamed is exactly the quantity chunking changes.
+
     let (mut max_frag_bytes, mut max_ms1_bytes, mut max_matrix_bytes) = (0usize, 0usize, 0usize);
-    // Value-buffer high-water mark across the overlap, and the bytes the writer thread is
-    // holding right now (the previous chunk's moved columns; 0 before the first send).
     let (mut max_inflight_bytes, mut in_writer) = (0usize, 0usize);
     let (mut tot_frag_bytes, mut tot_ms1_bytes) = (0usize, 0usize);
     let (mut n_cand, mut n_frag_rows, mut n_ms1_rows) = (0usize, 0usize, 0usize);
+    let mut saw_im_pair = false;
 
-    // The chunk decode is single-threaded parquet work and it ran in series with the
-    // feature computation, which is what left a 24-thread features process at 1.6-2.8 cores
-    // (measured on the 8-12-mer immunopeptidomics run: 3.7 of a 4-minute stage were the
-    // load). It then moved onto one loader thread, one chunk ahead of the computation, so
-    // decode and compute overlapped but the decode itself stayed on one core. Now
-    // `chrom_loaders` threads each decode a whole chunk from that chunk's row span (see
-    // [`ChunkLoader`]), and the computation takes the chunks in table order.
-    let chunk_rows: Vec<usize> = chunks.iter().map(|c| c.chrom_rows).collect();
-    let chunk_first: Vec<usize> = chunk_rows
+    let chunk_rows_plan: Vec<usize> = chunks.iter().map(|c| c.chrom_rows).collect();
+    let chunk_first: Vec<usize> = chunk_rows_plan
         .iter()
         .scan(0usize, |acc, &n| {
             let first = *acc;
@@ -3331,22 +5499,29 @@ fn run_chunked(
                 chunks.len(),
                 rayon::current_num_threads(),
             );
-            // Loaders beyond the first come from the process-wide pool; this pass's own
-            // first loader is never leased, so a pass always runs even when the pool is
-            // empty.
-            let lease = DecoderLease::take_from(&MAIN_LOADER_BUDGET, want - 1);
+            let max_est = chunks.iter().map(|c| c.est_bytes).max().unwrap_or(0);
+            let want = loaders_capped_by_memory(want, chains, max_est, avail);
+            let want_extra =
+                fair_extra_loaders_for_chain(want - 1, MAIN_LOADER_BUDGET.capacity(), chains);
+            let lease = DecoderLease::take_from(&MAIN_LOADER_BUDGET, want_extra);
             let n = 1 + lease.granted();
             (Some(lease), n)
         }
         #[cfg(test)]
         LoaderSource::Exact { loaders, .. } => (None, loaders.max(1).min(chunks.len().max(1))),
     };
-    // The per-point 1/K0 is decoded only for the ion-mobility family; without it the
-    // loaders project exactly the columns they did before.
-    // Each loader decodes its chunk's next batch while it copies the current one, except
-    // on one thread (`--threads 1`), which adds no decode thread the budget did not grant.
-    let loader = ChunkLoader::new(&ch, &chunk_first, &chunk_rows, n_loaders, im_on)
-        .with_prefetch(rayon::current_num_threads() > 1);
+    let codec_threads = mumdia_io::codec::codec_threads();
+    let decode_threads = if n_loaders > 1 || chains > 1 {
+        Some((codec_threads / (chains.max(1) * n_loaders.max(1))).max(1))
+    } else {
+        None
+    };
+    // Single loader keeps one persistent prefetch thread across the whole pass; multiple
+    // loaders decode inline without spawning nested prefetch threads.
+    let prefetch = n_loaders == 1 && rayon::current_num_threads() > 1;
+    let loader = ChunkLoader::new(&ch, &chunk_first, &chunk_rows_plan, n_loaders, im_on)
+        .with_prefetch(prefetch)
+        .with_decode_threads(decode_threads);
     #[cfg(test)]
     let loader = loader.with_fault(match loaders {
         LoaderSource::Exact { fault, .. } => fault,
@@ -3355,23 +5530,7 @@ fn run_chunked(
     let timers = PassTimers::default();
     let pass_start = Instant::now();
     let written = std::thread::scope(|sc| -> Result<Written> {
-        // The queue is created outside the scope (the loaders borrow it), so its stop
-        // flag, not the drop of a channel, is what releases them when this closure returns
-        // early. The guard is declared FIRST so it drops LAST among this closure's locals,
-        // and it drops before the scope joins the loaders: an error return here therefore
-        // wakes every loader waiting for the window to open instead of leaving the scope
-        // to join threads that would never wake: the hang the rendezvous channel was
-        // once fixed for, in its new form.
         let _release = loader.release_on_drop();
-        // The parquet encode is single-threaded; on its own thread it overlaps with the
-        // next chunk's computation instead of stalling it. Rendezvous again, so the
-        // encoder never queues a backlog of value matrices.
-        //
-        // `None` is the commit marker: the writer publishes the artifact only after the
-        // chunk loop has sent every chunk. Without it, an error anywhere in this closure
-        // would drop `wtx`, end the writer's loop normally and publish a TRUNCATED table
-        // over the previous good one, where the old in-line write simply returned before
-        // `close` and let `AtomicPath` remove its temp file.
         let (wtx, wrx) = std::sync::mpsc::sync_channel::<Option<Vec<Col>>>(0);
         let timers_w = &timers;
         let wh = sc.spawn(move || -> Result<Written> {
@@ -3394,7 +5553,6 @@ fn run_chunked(
                 }
             }
             if !commit {
-                // Dropping the writer unpublished takes its temp file with it.
                 drop(writer);
                 return Err(anyhow!(
                     "features: the chunk loop stopped before the last chunk; \
@@ -3402,7 +5560,14 @@ fn run_chunked(
                 ));
             }
             let busy = Instant::now();
-            let written = writer.close_hashed();
+            let written = if hash_outputs {
+                writer.close_hashed()
+            } else {
+                writer.close().map(|rows| Written {
+                    rows,
+                    content_hash: String::new(),
+                })
+            };
             timers_w.add(&timers_w.writer_busy_ns, busy);
             written
         });
@@ -3422,6 +5587,19 @@ fn run_chunked(
             timers.add(&timers.wait_loader_ns, waited);
             let (lo, hi) = (chunk.psm_lo, chunk.psm_hi);
             let rows_in_chunk = hi - lo;
+            let chunk_psms = read_chunk_psms(&ps, p.psms, &schema, lo, hi)?;
+            if im_on && extended && !saw_im_pair {
+                if let (Some(aim), Some(ic)) = (&chunk_psms.apex_im, &chunk_psms.im_cal) {
+                    if aim
+                        .iter()
+                        .zip(ic)
+                        .any(|(&a, &c)| !a.is_nan() && !c.is_nan())
+                    {
+                        saw_im_pair = true;
+                    }
+                }
+            }
+
             let (fb, mb) = store.payload_bytes();
             max_frag_bytes = max_frag_bytes.max(fb);
             max_ms1_bytes = max_ms1_bytes.max(mb);
@@ -3431,430 +5609,503 @@ fn run_chunked(
             n_frag_rows += store.frag.nrows();
             n_ms1_rows += store.ms1.nrows();
 
-            // One PSM's work, writing its extended values into `ext` (already zeroed and
-            // exactly `n_ext` wide) rather than returning a fresh Vec.
-            let per_psm = |i: usize, ext: &mut [f64]| -> FragFeatures {
-                let ci = store.index.get(&cid[i]).copied();
+            let per_psm = |r: usize, rt_err: f64, scratch: &mut PsmScratch| -> FragFeatures {
+                let ci = store.index.get(&chunk_psms.cid[r]).copied();
                 let rows = ci
-                    .map(|c| store.rows(&store.frag, c, &names))
+                    .map(|c| store.frag_rows(c, &names, &mut scratch.expand.frag))
                     .unwrap_or_default();
-                let rows = match clip_window {
-                    Some((lo, hi)) => clip_rows(&rows, lo[i], hi[i]),
-                    None => rows,
+                let rows = if padded {
+                    clip_rows(
+                        &rows,
+                        opt_f64_or(&chunk_psms.win_lo, r, f64::NAN),
+                        opt_f64_or(&chunk_psms.win_hi, r, f64::NAN),
+                    )
+                } else {
+                    rows
                 };
                 if rows.is_empty() {
-                    // No chromatogram rows: default features and all-zero extended
-                    // values, as before.
+                    scratch.ext_row.fill(0.0);
                     return FragFeatures::default();
                 }
-                // One alignment and one apex-intensity search per PSM, read by
-                // `fragment_features` and then moved into the Evidence: they used to be
-                // rebuilt inside each of them.
-                let al = align_traces(&rows);
-                if al.axis_full.is_empty() {
-                    // Rows without a single point (every trace empty, or clipped to nothing
-                    // by the RT window): no chromatographic evidence, as with no rows. The
-                    // peak window of an empty axis is `0..=0` and slicing it panicked.
+                align_traces_into(
+                    &rows,
+                    &mut scratch.al,
+                    &mut scratch.vec2d_pool,
+                    &mut scratch.align_map,
+                );
+                if scratch.al.axis_full.is_empty() {
+                    scratch.ext_row.fill(0.0);
                     return FragFeatures::default();
                 }
-                let obs = apex_intensities(&rows, apex_rt[i]);
-                if ext.is_empty() {
-                    return fragment_features(
+                let apex_rt_r = chunk_psms.apex_rt[r];
+                apex_intensities_into(&rows, apex_rt_r, &mut scratch.obs);
+                scratch.pred.clear();
+                scratch.pred.reserve(rows.len());
+                scratch
+                    .pred
+                    .extend(rows.iter().map(|row| row.pred_int as f64));
+                if n_buf == 0 {
+                    return fragment_features_into(
                         &rows,
-                        &al,
-                        &obs,
+                        &scratch.al,
+                        &scratch.obs,
+                        &scratch.pred,
                         None,
-                        apex_rt[i],
+                        apex_rt_r,
                         p.cfg.coelution_corr_threshold,
                         p.cfg.bound_features,
                         p.cfg.bound_peak_fraction,
                         p.cfg.bound_peak_grace,
+                        &mut scratch.ff_traces,
+                        &mut scratch.vec2d_pool,
+                        &mut scratch.frag,
                     );
                 }
-                // The Extended set: the peak window, its traces, the reference profiles
-                // and the pair statistics once. `fragment_features` shares them when
-                // `bound_features` makes its window this one; without it, it scores the
-                // whole extracted window and computes its own.
-                let pred: Vec<f64> = rows.iter().map(|r| r.pred_int as f64).collect();
-                let win = peak_window(
-                    &al.axis_full,
-                    &al.traces_full,
-                    &pred,
-                    apex_rt[i],
+                scratch.ext_row.fill(0.0);
+                let win = peak_window_into(
+                    &scratch.al.axis_full,
+                    &scratch.al.traces_full,
+                    &scratch.pred,
+                    apex_rt_r,
                     p.cfg.bound_peak_fraction,
                     p.cfg.bound_peak_grace,
+                    &mut scratch.frag.ord,
+                    &mut scratch.frag.prof_raw,
+                    &mut scratch.frag.prof_smooth,
                 );
-                let peak = PeakTraces::new(&al, &pred, win);
-                if let Some((tol, lists)) = q1c_in.as_ref() {
-                    // Each fragment's observed intensity summed over the elution peak, in
-                    // the chromatogram rows' order, which is the library order of the lists.
-                    let obs_peak: Vec<f64> = al
-                        .traces_full
-                        .iter()
-                        .map(|t| t.get(win.0..=win.1).map_or(0.0, |s| s.iter().sum()))
-                        .collect();
-                    let row = |k: usize| -> &[f32] {
-                        let (o, v) = &lists[k];
-                        &v[o[i]..o[i + 1]]
+                scratch.peak.fill_from(
+                    &scratch.al,
+                    &scratch.pred,
+                    win,
+                    &mut scratch.vec2d_pool,
+                    &mut scratch.frag.pairs_buf,
+                );
+                if let Some(tol) = schema.q1c_tol {
+                    scratch.obs_peak.clear();
+                    scratch.obs_peak.reserve(scratch.al.traces_full.len());
+                    for t in &scratch.al.traces_full {
+                        scratch
+                            .obs_peak
+                            .push(t.get(win.0..=win.1).map_or(0.0, |s| s.iter().sum()));
+                    }
+                    let row_list = |k: usize| -> &[f32] {
+                        let (o, v) = &chunk_psms.q1c_lists[k];
+                        &v[o[r]..o[r + 1]]
                     };
                     let input = super::q1consist::Input {
-                        class: row(0),
-                        offset: row(1),
-                        corr2d: row(2),
-                        pred: &pred,
-                        obs: &obs_peak,
+                        class: row_list(0),
+                        offset: row_list(1),
+                        corr2d: row_list(2),
+                        pred: &scratch.pred,
+                        obs: &scratch.obs_peak,
                     };
                     if !input.lengths_agree() {
                         q1c_mismatch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    ext[n_ext..].copy_from_slice(&super::q1consist::values(&input, tol));
+                    scratch.ext_row[n_ext..]
+                        .copy_from_slice(&super::q1consist::compute(&input, &tol));
                 }
-                let ff = fragment_features(
+                let ff = fragment_features_into(
                     &rows,
-                    &al,
-                    &obs,
-                    p.cfg.bound_features.then_some(&peak),
-                    apex_rt[i],
+                    &scratch.al,
+                    &scratch.obs,
+                    &scratch.pred,
+                    p.cfg.bound_features.then_some(&scratch.peak),
+                    apex_rt_r,
                     p.cfg.coelution_corr_threshold,
                     p.cfg.bound_features,
                     p.cfg.bound_peak_fraction,
                     p.cfg.bound_peak_grace,
+                    &mut scratch.ff_traces,
+                    &mut scratch.vec2d_pool,
+                    &mut scratch.frag,
                 );
-                {
-                    let ms1_rows = ci
-                        .map(|c| store.rows(&store.ms1, c, &names))
-                        .unwrap_or_default();
-                    let ms1_rows = match clip_window {
-                        Some((lo, hi)) => clip_rows(&ms1_rows, lo[i], hi[i]),
-                        None => ms1_rows,
-                    };
-                    let mut ev = evidence_from(&rows, al, obs, pred, peak, &ms1_rows, apex_rt[i]);
-                    ev.rt_pred_cal = rt_cal[i];
-                    ev.rt_lo = win_lo[i];
-                    ev.rt_hi = win_hi[i];
-                    ev.rt_w_global = w_global;
-                    ev.rt_err = calibrated_rt_error(apex_rt[i], rt_cal[i]);
-                    ev.gradient = gradient;
-                    ev.precursor_mz = mz[i];
-                    ev.charge = charge[i];
-                    ev.seq_len = seq_len(i);
-                    ev.n_matched = n_matched[i];
-                    ev.n_predicted = n_pred[i];
-                    ev.seed_score = *seed_score_map.get(&cid[i]).unwrap_or(&0.0);
-                    ev.seed_identified = *seed_id_map.get(&cid[i]).unwrap_or(&0.0);
-                    ev.apex_intensity = apex_int[i] as f64;
-                    ev.ms1_mono = ms1_mono[i];
-                    ev.ms1_iso1 = ms1_i1[i];
-                    ev.ms1_iso2 = ms1_i2[i];
-                    ev.ms1_isom1 = ms1_m1[i];
-                    ev.ms1_precursor_features = p.cfg.ms1_precursor_features;
-                    ev.frag_tol_ppm = eff_frag_tol;
-                    ev.deconv_explained = deconv_expl[i] as f64;
-                    ev.deconv_active = deconv_act[i] as f64;
-                    ev.deconv_share = deconv_shr[i] as f64;
-                    ev.deconv_max_collin = deconv_col[i] as f64;
-                    ev.deconv_shadow = deconv_sha[i] as f64;
-                    if im_on {
-                        ev.apex_im = apex_im[i];
-                        ev.apex_im_mad = apex_im_mad[i];
-                        ev.ms1_apex_im = ms1_apex_im[i];
-                        ev.im_pred_cal = im_cal[i];
-                    }
-                    // Truncating zip, exactly as the name/value zip in the assembly
-                    // did: a family that returned fewer values leaves the tail at 0.0.
-                    for (dst, v) in ext[..n_ext].iter_mut().zip(extended_values(&ev, im_fam)) {
-                        *dst = v;
-                    }
+                let ms1_rows = ci
+                    .map(|c| store.ms1_rows(c, &names, &mut scratch.expand.ms1))
+                    .unwrap_or_default();
+                let ms1_rows = if padded {
+                    clip_rows(
+                        &ms1_rows,
+                        opt_f64_or(&chunk_psms.win_lo, r, f64::NAN),
+                        opt_f64_or(&chunk_psms.win_hi, r, f64::NAN),
+                    )
+                } else {
+                    ms1_rows
+                };
+                std::mem::swap(&mut scratch.ev.traces_full, &mut scratch.al.traces_full);
+                std::mem::swap(&mut scratch.ev.traces, &mut scratch.peak.traces);
+                std::mem::swap(&mut scratch.ev.ref_profile, &mut scratch.peak.ref_profile);
+                std::mem::swap(
+                    &mut scratch.ev.ref_profile_full,
+                    &mut scratch.peak.ref_profile_full,
+                );
+                std::mem::swap(&mut scratch.ev.pred, &mut scratch.pred);
+                std::mem::swap(&mut scratch.ev.obs_apex, &mut scratch.obs);
+                scratch.ev.pair_stats = Some(std::mem::take(&mut scratch.peak.stats));
+
+                fill_evidence_derived(
+                    &mut scratch.ev,
+                    &rows,
+                    &scratch.al.axis_full,
+                    scratch.al.shared_axis,
+                    scratch.peak.lo,
+                    scratch.peak.hi,
+                    &ms1_rows,
+                    apex_rt_r,
+                    &mut scratch.vec2d_pool,
+                    &mut scratch.align_map,
+                    &mut scratch.ms1_map,
+                );
+                scratch.ev.rt_pred_cal = chunk_psms.rt_cal[r];
+                scratch.ev.rt_lo = opt_f64_or(&chunk_psms.win_lo, r, f64::NAN);
+                scratch.ev.rt_hi = opt_f64_or(&chunk_psms.win_hi, r, f64::NAN);
+                scratch.ev.rt_w_global = w_global;
+                scratch.ev.rt_err = rt_err;
+                scratch.ev.gradient = gradient;
+                scratch.ev.precursor_mz = chunk_psms.mz[r];
+                scratch.ev.charge = chunk_psms.charge[r];
+                scratch.ev.seq_len = chunk_psms.pform_len[r];
+                scratch.ev.n_matched = chunk_psms.n_matched[r];
+                scratch.ev.n_predicted = opt_i32_or(&chunk_psms.n_pred, r, 6);
+                let (seed_score, seed_identified) = seed_corr.get(chunk_psms.cid[r]);
+                scratch.ev.seed_score = seed_score;
+                scratch.ev.seed_identified = seed_identified;
+                scratch.ev.apex_intensity = chunk_psms.apex_int[r] as f64;
+                scratch.ev.ms1_mono = opt_nan_at(&chunk_psms.ms1_mono, r);
+                scratch.ev.ms1_iso1 = opt_nan_at(&chunk_psms.ms1_i1, r);
+                scratch.ev.ms1_iso2 = opt_nan_at(&chunk_psms.ms1_i2, r);
+                scratch.ev.ms1_isom1 = opt_nan_at(&chunk_psms.ms1_m1, r);
+                scratch.ev.ms1_precursor_features = p.cfg.ms1_precursor_features;
+                scratch.ev.frag_tol_ppm = eff_frag_tol;
+                scratch.ev.deconv_explained = opt_f32_or(&chunk_psms.deconv_expl, r, 0.0) as f64;
+                scratch.ev.deconv_active = opt_f32_or(&chunk_psms.deconv_act, r, 0.0) as f64;
+                scratch.ev.deconv_share = opt_f32_or(&chunk_psms.deconv_shr, r, 0.0) as f64;
+                scratch.ev.deconv_max_collin = opt_f32_or(&chunk_psms.deconv_col, r, 0.0) as f64;
+                scratch.ev.deconv_shadow = opt_f32_or(&chunk_psms.deconv_sha, r, 0.0) as f64;
+                if im_on {
+                    scratch.ev.apex_im = opt_nan_at(&chunk_psms.apex_im, r);
+                    scratch.ev.apex_im_mad = opt_nan_at(&chunk_psms.apex_im_mad, r);
+                    scratch.ev.ms1_apex_im = opt_nan_at(&chunk_psms.ms1_apex_im, r);
+                    scratch.ev.im_pred_cal = opt_nan_at(&chunk_psms.im_cal, r);
                 }
+                extended_values_into(
+                    &scratch.ev,
+                    im_fam,
+                    &mut scratch.family,
+                    &mut scratch.family_out,
+                    &mut scratch.ext_row[..n_ext],
+                );
+                if let Some(st) = scratch.ev.pair_stats.take() {
+                    scratch.peak.stats = st;
+                }
+                std::mem::swap(&mut scratch.ev.traces_full, &mut scratch.al.traces_full);
+                std::mem::swap(&mut scratch.ev.traces, &mut scratch.peak.traces);
+                std::mem::swap(&mut scratch.ev.ref_profile, &mut scratch.peak.ref_profile);
+                std::mem::swap(
+                    &mut scratch.ev.ref_profile_full,
+                    &mut scratch.peak.ref_profile_full,
+                );
+                std::mem::swap(&mut scratch.ev.pred, &mut scratch.pred);
+                std::mem::swap(&mut scratch.ev.obs_apex, &mut scratch.obs);
                 ff
             };
 
-            let computing = Instant::now();
-            let mut frag_feats: Vec<FragFeatures> = vec![FragFeatures::default(); rows_in_chunk];
-            let mut ext_vals: Vec<f64> = vec![0.0; rows_in_chunk * n_buf];
-            if n_buf > 0 {
-                frag_feats
-                    .par_iter_mut()
-                    .zip(ext_vals.par_chunks_mut(n_buf))
-                    .enumerate()
-                    .for_each(|(r, (ff, ext))| *ff = per_psm(lo + r, ext));
-            } else {
-                frag_feats
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(|(r, ff)| *ff = per_psm(lo + r, &mut []));
-            }
-            timers.add(&timers.compute_ns, computing);
-
-            let assembling = Instant::now();
-            let mut m = ValueMatrix::new(cols_active.len(), rows_in_chunk);
+            let assembling_alloc = Instant::now();
+            let mut m = ValueMatrix::new_typed(&wide, rows_in_chunk);
             let mut prelim = vec![0.0f64; rows_in_chunk];
             let mut elu_lo = vec![0.0f64; rows_in_chunk];
             let mut elu_hi = vec![0.0f64; rows_in_chunk];
-            // The rows are independent, so they are assembled in blocks of
-            // ASSEMBLE_BLOCK_ROWS in parallel, each block writing its own rows of every
-            // column: the same values in the same places as the row loop it replaces, which
-            // took 20-31 s of one core per pass on a HYE diaPASEF run while the pass's pool
-            // waited (per row: string parses, hash lookups and a scattered write per column).
+            timers.add(&timers.assemble_ns, assembling_alloc);
+
+            let computing = Instant::now();
+            let n_threads = rayon::current_num_threads().max(1);
+            let stripe = (rows_in_chunk / (n_threads * 4))
+                .clamp(FUSE_BLOCK_ROWS, FUSE_STRIPE_MAX)
+                .div_ceil(FUSE_BLOCK_ROWS)
+                * FUSE_BLOCK_ROWS;
             {
-                type Block<'b> = (
+                type Stripe<'b> = (
                     usize,
-                    Vec<&'b mut [f64]>,
+                    Vec<ColPart<'b>>,
                     &'b mut [f64],
                     &'b mut [f64],
                     &'b mut [f64],
                 );
-                let mut blocks: Vec<Block<'_>> = prelim
-                    .chunks_mut(ASSEMBLE_BLOCK_ROWS)
-                    .zip(elu_lo.chunks_mut(ASSEMBLE_BLOCK_ROWS))
-                    .zip(elu_hi.chunks_mut(ASSEMBLE_BLOCK_ROWS))
+                let mut blocks: Vec<Stripe<'_>> = prelim
+                    .chunks_mut(stripe)
+                    .zip(elu_lo.chunks_mut(stripe))
+                    .zip(elu_hi.chunks_mut(stripe))
                     .enumerate()
-                    .map(|(k, ((p, l), h))| {
-                        (
-                            k * ASSEMBLE_BLOCK_ROWS,
-                            Vec::with_capacity(m.cols.len()),
-                            p,
-                            l,
-                            h,
-                        )
-                    })
+                    .map(|(k, ((pr, l), h))| (k * stripe, Vec::with_capacity(n_cols), pr, l, h))
                     .collect();
                 for col in m.cols.iter_mut() {
-                    for (blk, part) in blocks.iter_mut().zip(col.chunks_mut(ASSEMBLE_BLOCK_ROWS)) {
-                        blk.1.push(part);
+                    match col {
+                        ValueCol::F64(v) => {
+                            for (blk, part) in blocks.iter_mut().zip(v.chunks_mut(stripe)) {
+                                blk.1.push(ColPart::F64(part));
+                            }
+                        }
+                        ValueCol::F32(v) => {
+                            for (blk, part) in blocks.iter_mut().zip(v.chunks_mut(stripe)) {
+                                blk.1.push(ColPart::F32(part));
+                            }
+                        }
                     }
                 }
-                blocks.into_par_iter().for_each(|(r0, mut cs, pr, el, eh)| {
-                    for rl in 0..pr.len() {
-                        let r = r0 + rl;
-                        let i = lo + r;
-                        let ff = &frag_feats[r];
-                        el[rl] = ff.elution_lo;
-                        eh[rl] = ff.elution_hi;
-                        let put = &mut |c: Option<usize>, v: f64| {
-                            if let Some(c) = c {
-                                cs[c][rl] = v;
+                let stage_len = n_cols * FUSE_BLOCK_ROWS;
+                blocks.into_par_iter().for_each_init(
+                    || PsmScratch::new(n_cols, n_buf, fam_len),
+                    |scratch, (r0, mut cs, pr, el, eh)| {
+                        for b0 in (0..pr.len()).step_by(FUSE_BLOCK_ROWS) {
+                            let len = (pr.len() - b0).min(FUSE_BLOCK_ROWS);
+                            scratch.stage[..stage_len].fill(0.0);
+                            for bl in 0..len {
+                                let r = r0 + b0 + bl;
+                                let i = lo + r;
+                                let rt_err = calibrated_rt_error(
+                                    chunk_psms.apex_rt[r],
+                                    chunk_psms.rt_cal[r],
+                                );
+                                let ff = per_psm(r, rt_err, scratch);
+                                el[b0 + bl] = ff.elution_lo;
+                                eh[b0 + bl] = ff.elution_hi;
+                                let rt_err_rel = rt_err / gradient;
+                                let log_apex_int = (1.0 + chunk_psms.apex_int[r] as f64).ln();
+                                let neutral = chunk_psms.mz[r] * chunk_psms.charge[r] as f64
+                                    - chunk_psms.charge[r] as f64 * PROTON;
+                                let (iso_corr, isom1_ratio, log_mono, has_ms1) = isotope_features(
+                                    opt_nan_at(&chunk_psms.ms1_m1, r),
+                                    opt_nan_at(&chunk_psms.ms1_mono, r),
+                                    opt_nan_at(&chunk_psms.ms1_i1, r),
+                                    opt_nan_at(&chunk_psms.ms1_i2, r),
+                                    neutral,
+                                );
+                                let stage = &mut scratch.stage;
+                                stage_put(stage, bl, ix.rt_error_abs, rt_err);
+                                stage_put(stage, bl, ix.rt_error_rel, rt_err_rel);
+                                stage_put(
+                                    stage,
+                                    bl,
+                                    ix.n_matched_fragments,
+                                    chunk_psms.n_matched[r] as f64,
+                                );
+                                stage_put(stage, bl, ix.coelution_run, chunk_psms.corun[r] as f64);
+                                stage_put(stage, bl, ix.log_apex_intensity, log_apex_int);
+                                stage_put(stage, bl, ix.frag_corr, ff.frag_corr);
+                                stage_put(stage, bl, ix.frag_cosine, ff.frag_cosine);
+                                stage_put(stage, bl, ix.spectral_angle, ff.spectral_angle);
+                                stage_put(stage, bl, ix.coelution_mean, ff.coelution_mean);
+                                stage_put(stage, bl, ix.coelution_best, ff.coelution_best);
+                                stage_put(stage, bl, ix.n_coelution_above, ff.n_coelution_above);
+                                stage_put(stage, bl, ix.charge, chunk_psms.charge[r] as f64);
+                                stage_put(
+                                    stage,
+                                    bl,
+                                    ix.peptide_length,
+                                    chunk_psms.pform_len[r] as f64,
+                                );
+                                stage_put(stage, bl, ix.n_proteins, chunk_psms.protein_n[r] as f64);
+                                stage_put(stage, bl, ix.library_norm_manhattan, ff.norm_manhattan);
+                                stage_put(stage, bl, ix.library_rmsd, ff.rmsd);
+                                stage_put(stage, bl, ix.xcorr_coelution, ff.xcorr_coelution);
+                                stage_put(stage, bl, ix.xcorr_shape, ff.xcorr_shape);
+                                stage_put(stage, bl, ix.sum_b_intensity, ff.sum_b);
+                                stage_put(stage, bl, ix.sum_y_intensity, ff.sum_y);
+                                stage_put(stage, bl, ix.diff_by_intensity, ff.sum_b - ff.sum_y);
+                                stage_put(stage, bl, ix.n_b_ions, ff.n_b);
+                                stage_put(stage, bl, ix.n_y_ions, ff.n_y);
+                                stage_put(
+                                    stage,
+                                    bl,
+                                    ix.weighted_mass_error,
+                                    ff.weighted_mass_error,
+                                );
+                                stage_put(stage, bl, ix.mean_mass_error, ff.mean_mass_error);
+                                stage_put(stage, bl, ix.isotope_corr, iso_corr);
+                                stage_put(stage, bl, ix.ms1_isom1_ratio, isom1_ratio);
+                                stage_put(stage, bl, ix.log_mono_ms1, log_mono);
+                                stage_put(stage, bl, ix.has_ms1, has_ms1);
+                                stage_put(stage, bl, ix.log_sn, ff.log_sn);
+                                stage_put(stage, bl, ix.n_observations, ff.n_observations);
+                                stage_put(stage, bl, ix.base_width_rt, ff.base_width_rt);
+                                let cid_r = chunk_psms.cid[r];
+                                let (seed_score, seed_identified) = seed_corr.get(cid_r);
+                                stage_put(stage, bl, ix.seed_score, seed_score);
+                                stage_put(stage, bl, ix.seed_identified, seed_identified);
+                                stage_put(
+                                    stage,
+                                    bl,
+                                    ix.matched_fraction,
+                                    chunk_psms.n_matched[r] as f64
+                                        / (opt_i32_or(&chunk_psms.n_pred, r, 6).max(1) as f64),
+                                );
+                                stage_put(stage, bl, ix.profile_cos, ff.profile_cos);
+                                stage_put(stage, bl, ix.ref_corr, ff.ref_corr);
+                                stage_put(stage, bl, ix.best_ref_corr, ff.best_ref_corr);
+                                stage_put(stage, bl, ix.low_frag_coel, ff.low_frag_coel);
+                                stage_put(stage, bl, ix.evidence, ff.evidence);
+                                stage_put(stage, bl, ix.contrast_min, ff.contrast_min);
+                                stage_put(stage, bl, ix.resid_corr, ff.resid_corr);
+                                stage_put(stage, bl, ix.coel_clean, ff.coel_clean);
+                                stage_put(stage, bl, ix.shadow_frac, ff.shadow_frac);
+                                stage_put(
+                                    stage,
+                                    bl,
+                                    ix.peak_contested_frac,
+                                    opt_f64_or(&chunk_psms.contested, r, 0.0),
+                                );
+                                stage_put(
+                                    stage,
+                                    bl,
+                                    ix.peak_contested_count_frac,
+                                    opt_f64_or(&chunk_psms.contested_count, r, 0.0),
+                                );
+                                stage_put(
+                                    stage,
+                                    bl,
+                                    ix.peak_apportioned_frac,
+                                    opt_f64_or(&chunk_psms.apportioned, r, 0.0),
+                                );
+                                if n_ext > 0 {
+                                    for (c, &v) in ix.ext.iter().zip(&scratch.ext_row[..n_ext]) {
+                                        stage_put(stage, bl, *c, v);
+                                    }
+                                }
+                                if extended {
+                                    let pf = pform_id[i] as usize;
+                                    let n_chg = pf_charge_count.get(pf) as f64;
+                                    let chg_multi = if n_chg >= 2.0 { 1.0 } else { 0.0 };
+                                    let cross_log = (1.0
+                                        + (pf_int[pf] - chunk_psms.apex_int[r] as f64).max(0.0))
+                                    .ln();
+                                    stage_put(stage, bl, ix.n_charge_states, n_chg);
+                                    stage_put(stage, bl, ix.charge_multi_flag, chg_multi);
+                                    stage_put(stage, bl, ix.cross_charge_intensity_log, cross_log);
+                                }
+                                if p.cfg.ms1_mass_error {
+                                    let ppm = opt_nan_at(&chunk_psms.ms1_mono_ppm, r);
+                                    let [abs_ppm, signed_ppm, ms1_gauss] =
+                                        mass_accuracy::ms1_mass_err_values(ppm, prec_tol_ppm);
+                                    stage_put(stage, bl, ix.precursor_mass_error_ppm_abs, abs_ppm);
+                                    stage_put(
+                                        stage,
+                                        bl,
+                                        ix.precursor_mass_error_ppm_signed,
+                                        signed_ppm,
+                                    );
+                                    stage_put(stage, bl, ix.ms1_mass_evidence_gauss, ms1_gauss);
+                                }
+                                for (cs_ix, vals) in [
+                                    (&ix.q1f, &chunk_psms.q1f_cols),
+                                    (&q1s_ix, &chunk_psms.q1s_cols),
+                                ] {
+                                    for (c, col) in cs_ix.iter().zip(vals) {
+                                        stage_put(stage, bl, *c, col[r]);
+                                    }
+                                }
+                                if n_q1c > 0 {
+                                    for (c, &v) in ix.q1c.iter().zip(&scratch.ext_row[n_ext..n_buf])
+                                    {
+                                        stage_put(stage, bl, *c, v);
+                                    }
+                                }
+                                pr[b0 + bl] = chunk_psms.n_matched[r] as f64
+                                    * (0.5 + ff.frag_corr.max(0.0))
+                                    + ff.coelution_mean.max(0.0)
+                                    + log_apex_int * 0.1
+                                    - rt_err_rel;
                             }
-                        };
-                        let rt_err = calibrated_rt_error(apex_rt[i], rt_cal[i]);
-                        // MS1 isotope features.
-                        let neutral = mz[i] * charge[i] as f64 - charge[i] as f64 * PROTON;
-                        let (iso_corr, isom1_ratio, log_mono, has_ms1) =
-                            isotope_features(ms1_m1[i], ms1_mono[i], ms1_i1[i], ms1_i2[i], neutral);
-
-                        put(ix.rt_error_abs, rt_err);
-                        put(ix.rt_error_rel, rt_err / gradient);
-                        put(ix.n_matched_fragments, n_matched[i] as f64);
-                        put(ix.coelution_run, corun[i] as f64);
-                        put(ix.log_apex_intensity, (1.0 + apex_int[i] as f64).ln());
-                        put(ix.frag_corr, ff.frag_corr);
-                        put(ix.frag_cosine, ff.frag_cosine);
-                        put(ix.spectral_angle, ff.spectral_angle);
-                        put(ix.coelution_mean, ff.coelution_mean);
-                        put(ix.coelution_best, ff.coelution_best);
-                        put(ix.n_coelution_above, ff.n_coelution_above);
-                        put(ix.charge, charge[i] as f64);
-                        put(ix.peptide_length, seq_len(i) as f64);
-                        put(ix.n_proteins, protein_n[protein_id[i] as usize] as f64);
-                        put(ix.library_norm_manhattan, ff.norm_manhattan);
-                        put(ix.library_rmsd, ff.rmsd);
-                        put(ix.xcorr_coelution, ff.xcorr_coelution);
-                        put(ix.xcorr_shape, ff.xcorr_shape);
-                        put(ix.sum_b_intensity, ff.sum_b);
-                        put(ix.sum_y_intensity, ff.sum_y);
-                        put(ix.diff_by_intensity, ff.sum_b - ff.sum_y);
-                        put(ix.n_b_ions, ff.n_b);
-                        put(ix.n_y_ions, ff.n_y);
-                        put(ix.weighted_mass_error, ff.weighted_mass_error);
-                        put(ix.mean_mass_error, ff.mean_mass_error);
-                        put(ix.isotope_corr, iso_corr);
-                        put(ix.ms1_isom1_ratio, isom1_ratio);
-                        put(ix.log_mono_ms1, log_mono);
-                        put(ix.has_ms1, has_ms1);
-                        put(ix.log_sn, ff.log_sn);
-                        put(ix.n_observations, ff.n_observations);
-                        put(ix.base_width_rt, ff.base_width_rt);
-                        put(ix.seed_score, *seed_score_map.get(&cid[i]).unwrap_or(&0.0));
-                        put(
-                            ix.seed_identified,
-                            *seed_id_map.get(&cid[i]).unwrap_or(&0.0),
-                        );
-                        put(
-                            ix.matched_fraction,
-                            n_matched[i] as f64 / (n_pred[i].max(1) as f64),
-                        );
-                        put(ix.profile_cos, ff.profile_cos);
-                        put(ix.ref_corr, ff.ref_corr);
-                        put(ix.best_ref_corr, ff.best_ref_corr);
-                        put(ix.low_frag_coel, ff.low_frag_coel);
-                        put(ix.evidence, ff.evidence);
-                        put(ix.contrast_min, ff.contrast_min);
-                        put(ix.resid_corr, ff.resid_corr);
-                        put(ix.coel_clean, ff.coel_clean);
-                        put(ix.shadow_frac, ff.shadow_frac);
-                        put(ix.peak_contested_frac, contested[i]);
-                        put(ix.peak_contested_count_frac, contested_count[i]);
-                        put(ix.peak_apportioned_frac, apportioned[i]);
-
-                        // Extended battery (opt-in). Built once per PSM above and fanned
-                        // out to the family modules; written here under the fixed
-                        // registry-order columns.
-                        if n_ext > 0 {
-                            let row = &ext_vals[r * n_buf..r * n_buf + n_ext];
-                            for (c, v) in ix.ext.iter().zip(row) {
-                                put(*c, *v);
+                            for (c, dst) in cs.iter_mut().enumerate() {
+                                let src =
+                                    &scratch.stage[c * FUSE_BLOCK_ROWS..c * FUSE_BLOCK_ROWS + len];
+                                match dst {
+                                    ColPart::F64(slice) => {
+                                        slice[b0..b0 + len].copy_from_slice(src);
+                                    }
+                                    ColPart::F32(slice) => {
+                                        for (d, &s) in slice[b0..b0 + len].iter_mut().zip(src) {
+                                            *d = s as f32;
+                                        }
+                                    }
+                                }
                             }
                         }
-
-                        // Cross-charge corroboration features (whole-run reductions,
-                        // indexed by row).
-                        put(ix.n_charge_states, f_n_charge[i]);
-                        put(ix.charge_multi_flag, f_charge_multi[i]);
-                        put(ix.cross_charge_intensity_log, f_cross_charge_int[i]);
-                        if let Some(ppm) = ms1_mono_ppm.get(i).copied() {
-                            let [abs_ppm, signed_ppm, ms1_gauss] =
-                                mass_accuracy::ms1_mass_err_values(ppm, prec_tol_ppm);
-                            put(ix.precursor_mass_error_ppm_abs, abs_ppm);
-                            put(ix.precursor_mass_error_ppm_signed, signed_ppm);
-                            put(ix.ms1_mass_evidence_gauss, ms1_gauss);
-                        }
-                        // The families appended last, by name: value k under the k-th
-                        // column its list names (none while a family is off).
-                        for (cs_ix, vals) in [(&ix.q1f, &q1f_cols), (&q1s_ix, &q1s_cols)] {
-                            for (c, col) in cs_ix.iter().zip(vals) {
-                                put(*c, col[i]);
-                            }
-                        }
-                        if n_q1c > 0 {
-                            let q = &ext_vals[r * n_buf + n_ext..(r + 1) * n_buf];
-                            for (c, v) in ix.q1c.iter().zip(q) {
-                                put(*c, *v);
-                            }
-                        }
-
-                        pr[rl] = n_matched[i] as f64 * (0.5 + ff.frag_corr.max(0.0))
-                            + ff.coelution_mean.max(0.0)
-                            + (1.0 + apex_int[i] as f64).ln() * 0.1
-                            - rt_err / gradient;
-                    }
-                });
+                    },
+                );
             }
-            drop(frag_feats);
-            // `ext_vals` and the matrix are both live for the whole assembly above, so the
-            // stage's real high-water mark is not one matrix. Measure the three value-shaped
-            // buffers that overlap rather than asserting a multiple of one of them: this
-            // chunk's matrix, this chunk's extended buffer, and the PREVIOUS chunk's columns,
-            // which the writer thread still owns until it has encoded them.
-            let ext_bytes = crate::memlog::bytes_of(&ext_vals);
-            drop(ext_vals);
+            timers.add(&timers.compute_ns, computing);
+            drop(store);
+            drop(names);
+
+            let assembling = Instant::now();
             let matrix_bytes = m.payload_bytes();
             max_matrix_bytes = max_matrix_bytes.max(matrix_bytes);
-            max_inflight_bytes = max_inflight_bytes.max(matrix_bytes + ext_bytes + in_writer);
+            max_inflight_bytes = max_inflight_bytes.max(matrix_bytes + in_writer);
 
-            let strings = |ids: &[u32], vals: &[String]| -> Vec<String> {
-                ids[lo..hi]
-                    .iter()
-                    .map(|&k| vals[k as usize].clone())
-                    .collect()
-            };
-            let (label, pform, protein) = (
-                strings(&label_id, &label_val),
-                strings(&pform_id, &pform_val),
-                strings(&protein_id, &protein_val),
-            );
-            // PIN first: it reads the same values the columns below move into Arrow.
+            // PIN first: reads `m` (all f64 when `emit_pin`) and chunk strings before move.
             if let Some(w) = pin.as_mut() {
                 w.write_chunk(
-                    cols_active.len(),
+                    n_cols,
                     &m,
-                    &cid[lo..hi],
-                    &label,
-                    &pform,
-                    &protein,
-                    &mz[lo..hi],
+                    &chunk_psms.cid,
+                    &chunk_psms.label,
+                    &chunk_psms.pform,
+                    &chunk_psms.protein,
+                    &chunk_psms.mz,
                 )?;
             }
 
-            let mut cols: Vec<Col> = vec![
-                Col::U32("candidate_id".into(), cid[lo..hi].to_vec()),
-                Col::I32("peak_rank".into(), peak_rank[lo..hi].to_vec()),
-                Col::Str("label".into(), label),
-                Col::U32("base_peptide_id".into(), base[lo..hi].to_vec()),
-                Col::Str("peptidoform".into(), pform),
-                Col::Str("protein".into(), protein),
-                Col::F64("apex_rt".into(), apex_rt[lo..hi].to_vec()),
-                Col::F64("elution_lo".into(), elu_lo),
-                Col::F64("elution_hi".into(), elu_hi),
-                Col::F64("precursor_mz".into(), mz[lo..hi].to_vec()),
-                Col::F64("prelim_score".into(), prelim),
-            ];
-            // Moved, not copied: the matrix is dropped once its columns are taken, and
-            // copying every column is what made the matrix exist twice at this point. A
-            // feature is stored narrowed, `v as f32`, the conversion every classifier applies
-            // when it reads the value (`feature_stored_as_f64` has the few that stay f64), so
-            // the column the writer receives is half the matrix column's bytes. The PIN
-            // above was written from the f64 matrix, so its text does not change.
-            //
-            // The columns are independent, so they are narrowed on the pool; `collect` keeps
-            // their order. Each column's width is decided here, on this thread, because a
-            // test's v1 layout is a thread-local switch the pool's threads do not see.
-            let taken: Vec<(Vec<f64>, bool)> = cols_active
-                .iter()
-                .enumerate()
-                .map(|(c, name)| (m.take_column(c), writes_as_f64(name)))
-                .collect();
-            drop(m);
-            let narrowed: Vec<(Col, usize)> = taken
-                .into_par_iter()
-                .zip(cols_active.par_iter())
-                .map(|((v, wide), name)| {
-                    if wide {
-                        let b = crate::memlog::bytes_of(&v);
-                        (Col::F64(name.clone(), v), b)
-                    } else {
-                        let v: Vec<f32> = v.into_iter().map(|x| x as f32).collect();
-                        let b = crate::memlog::bytes_of(&v);
-                        (Col::F32(name.clone(), v), b)
-                    }
-                })
-                .collect();
+            let ChunkPsms {
+                cid,
+                peak_rank,
+                label,
+                base,
+                pform,
+                protein,
+                apex_rt,
+                mz,
+                ..
+            } = chunk_psms;
+            let mut cols: Vec<Col> = Vec::with_capacity(11 + n_cols);
+            cols.push(Col::U32("candidate_id".into(), cid));
+            cols.push(Col::I32(
+                "peak_rank".into(),
+                peak_rank.unwrap_or_else(|| vec![0; rows_in_chunk]),
+            ));
+            cols.push(Col::Str("label".into(), label));
+            cols.push(Col::U32("base_peptide_id".into(), base));
+            cols.push(Col::Str("peptidoform".into(), pform));
+            cols.push(Col::Str("protein".into(), protein));
+            cols.push(Col::F64("apex_rt".into(), apex_rt));
+            cols.push(Col::F64("elution_lo".into(), elu_lo));
+            cols.push(Col::F64("elution_hi".into(), elu_hi));
+            cols.push(Col::F64("precursor_mz".into(), mz));
+            cols.push(Col::F64("prelim_score".into(), prelim));
+
             let mut sent_bytes = 0usize;
-            for (col, b) in narrowed {
-                sent_bytes += b;
+            for (c, name) in cols_active.iter().enumerate() {
+                let col = m.take_col(c, name.clone(), store_f64[c]);
+                sent_bytes += match &col {
+                    Col::F64(_, v) => crate::memlog::bytes_of(v),
+                    Col::F32(_, v) => crate::memlog::bytes_of(v),
+                    _ => 0,
+                };
                 cols.push(col);
             }
+            drop(m);
             timers.add(&timers.assemble_ns, assembling);
-            // The parquet encode is single-threaded and ran here, between one chunk's
-            // computation and the next chunk's: the writer thread below takes it off the
-            // critical path, the way the loader thread took the decode off it. The
-            // channel is a rendezvous, so at most one chunk's columns wait behind the
-            // one being written.
+
             let handing = Instant::now();
             let sent = wtx.send(Some(cols)).is_ok();
             timers.add(&timers.wait_writer_ns, handing);
             if !sent {
-                // The writer failed; its error is the real one, so surface that.
                 break;
             }
-            // The send has returned, so the writer now owns this chunk's columns and holds
-            // them while the next chunk is assembled: the matrix's f64 columns, moved, and
-            // its narrowed f32 columns.
             in_writer = sent_bytes;
         }
-        // The PIN is flushed BEFORE the commit marker, because `writer.close()` publishes
-        // `features.parquet` over the previous good one and the PIN write is the last thing
-        // that can still fail. The in-line version ran `pin.finish()` and then
-        // `writer.close()`, so a PIN that failed at flush (a full disk, a lost permission on
-        // `out_pin`) left the previous features table untouched. Moving `close` onto the
-        // writer thread silently reversed that: the table was published and the stage then
-        // errored, leaving a published features table with no matching PIN. Failing here
-        // returns without sending the marker, so the writer drops unpublished exactly as it
-        // does for any other error in this closure.
         if let Some(w) = pin.take() {
             pin_finish.apply(w)?;
         }
-        // Commit only after every chunk went out AND the PIN is on disk; a `break` above
-        // leaves this send failing, and the writer's own error is what `join` then returns.
         let _ = wtx.send(None);
         drop(wtx);
         wh.join()
@@ -3862,6 +6113,16 @@ fn run_chunked(
     })?;
     let rows = written.rows;
     drop(extra_lease);
+    drop(ch);
+    drop(ps);
+    if im_on && extended && !saw_im_pair {
+        warn!(
+            psms = p.psms,
+            "features: im_features is on, but no row has both apex_im and im_pred_cal (3D \
+             data, no ion-mobility calibration, or psms_extracted older than v4); the \
+             ion-mobility features are zero"
+        );
+    }
     timers.log(pass_start.elapsed(), n_loaders, chunks.len());
     let q1c_mismatched = q1c_mismatch.into_inner();
     if q1c_mismatched > 0 {
@@ -3888,17 +6149,9 @@ fn run_chunked(
         chrom_rows = chrom_rows_total,
         "mem: features chromatogram store shape"
     );
-    // `in_flight_peak` is MEASURED, not a multiple of `largest_chunk`. The in-line write
-    // this replaced held one matrix plus the `column(c).to_vec()` copy of it, so 2x was the
-    // right figure for it; the writer thread holds no copy but does hold the previous
-    // chunk's columns while this chunk is assembled, and the assembly also has the extended
-    // buffer live (337 of 387 columns wide at Extended, so ~0.87x a matrix). The overlap
-    // peaked near 2.9x a matrix, ABOVE the 2x it replaced -- the encode came off the
-    // critical path at the cost of bytes, and the report says so rather than asserting the
-    // old figure. Since the feature columns are stored as f32 the writer's copy is about
-    // half a matrix, so the peak is nearer 2.4x. `max_inflight_bytes` covers only these
-    // three buffers; the chromatogram store is reported separately above and the Arrow
-    // encode's own buffers are the writer's.
+    // `in_flight_peak` tracks this chunk's typed value matrix overlapping with the
+    // previous chunk's moved columns held by the writer thread (fused assembly eliminates
+    // the separate `ext_vals` and `frag_feats` buffers).
     crate::memlog::report(
         "features value matrix",
         &[
@@ -3981,19 +6234,27 @@ struct FragFeatures {
 
 /// Fragment-intensity agreement, co-elution, ion-series, and mass-accuracy
 /// features for one PSM from its chromatogram rows.
+/// 3-point smooth into `out` (matches the extract/DIA-NN kernel) for boundary finding.
+fn smooth3_into(v: &[f64], out: &mut Vec<f64>) {
+    let n = v.len();
+    out.clear();
+    out.reserve(n);
+    if n < 3 {
+        out.extend_from_slice(v);
+        return;
+    }
+    out.push(2.0 / 3.0 * v[0] + 1.0 / 3.0 * v[1]);
+    for i in 1..n - 1 {
+        out.push(0.5 * v[i] + 0.25 * v[i - 1] + 0.25 * v[i + 1]);
+    }
+    out.push(2.0 / 3.0 * v[n - 1] + 1.0 / 3.0 * v[n - 2]);
+}
+
 /// 3-point smooth (matches the extract/DIA-NN kernel) for boundary finding.
 fn smooth3(v: &[f64]) -> Vec<f64> {
-    let n = v.len();
-    if n < 3 {
-        return v.to_vec();
-    }
-    let mut o = v.to_vec();
-    for i in 1..n - 1 {
-        o[i] = 0.5 * v[i] + 0.25 * v[i - 1] + 0.25 * v[i + 1];
-    }
-    o[0] = 2.0 / 3.0 * v[0] + 1.0 / 3.0 * v[1];
-    o[n - 1] = 2.0 / 3.0 * v[n - 1] + 1.0 / 3.0 * v[n - 2];
-    o
+    let mut out = Vec::with_capacity(v.len());
+    smooth3_into(v, &mut out);
+    out
 }
 
 /// Elution-peak boundary indices: descend from the apex until the profile drops
@@ -4065,14 +6326,327 @@ pub(crate) fn peak_bounds(prof: &[f64], ai: usize, frac: f64, grace: usize) -> (
     (lo, hi)
 }
 
+#[derive(Default)]
+struct FragScratch {
+    ord: Vec<usize>,
+    prof_raw: Vec<f64>,
+    prof_smooth: Vec<f64>,
+    on: Vec<f64>,
+    pn: Vec<f64>,
+    pairs_buf: Vec<f64>,
+    norms: Vec<f64>,
+    refp_owned: Vec<f64>,
+    obs_k: Vec<f64>,
+    rc: Vec<f64>,
+    order: Vec<usize>,
+    total: Vec<f64>,
+    others: Vec<f64>,
+    cleaned: Vec<Vec<f64>>,
+    residuals: Vec<Vec<f64>>,
+    clean_corrs: Vec<f64>,
+    res_corrs: Vec<f64>,
+    all_points: Vec<f64>,
+}
+
 // The peak-bounding knobs (`bound`, `frac`, `grace`) are passed through
-// from the config as they always were; the alignment, the apex intensities and the shared
-// peak window are the others.
-//
-// `shared` is the PSM's [`PeakTraces`] when the caller built one AND `bound` is set, which
-// is exactly when this function's own peak window is that one: both walk the same profile
-// with the same knobs (`peak_window`). Without `bound` it scores the whole extracted window
-// and must not share.
+// from the config as they always were; the alignment, the apex intensities, the predicted
+// intensities, and the shared peak window are built once per PSM.
+#[allow(clippy::too_many_arguments)]
+fn fragment_features_into(
+    rows: &[ChromRow],
+    al: &TraceAlign,
+    obs: &[f64],
+    pred: &[f64],
+    shared: Option<&PeakTraces>,
+    apex_rt: f64,
+    coel_thresh: f64,
+    bound: bool,
+    frac: f64,
+    grace: usize,
+    traces_tmp: &mut Vec<Vec<f64>>,
+    vec2d_pool: &mut Vec<Vec<f64>>,
+    frag: &mut FragScratch,
+) -> FragFeatures {
+    debug_assert!(
+        bound || shared.is_none(),
+        "the whole-window path must not share"
+    );
+    let mut f = FragFeatures::default();
+    if al.axis_full.is_empty() {
+        // No point on any trace: the window below would be `0..=0` of an empty axis.
+        return f;
+    }
+    let mut wsum = 0.0f64;
+    let mut pe_w_sum = 0.0f64;
+    let mut pe_sum = 0.0f64;
+    let mut pe_cnt = 0usize;
+    for (r, &best) in rows.iter().zip(obs) {
+        let pe = ppm_diff(r.frag_obs_mz, r.frag_mz).abs();
+        pe_sum += pe;
+        pe_w_sum += pe * best;
+        wsum += best;
+        pe_cnt += 1;
+        if r.frag_name.starts_with('b') {
+            f.sum_b += best;
+            f.n_b += 1.0;
+        } else {
+            f.sum_y += best;
+            f.n_y += 1.0;
+        }
+    }
+    f.frag_corr = pearson(obs, pred);
+    f.frag_cosine = cosine(obs, pred);
+    f.spectral_angle = angle_from_cos(f.frag_cosine);
+
+    // normalized manhattan + rmsd on sum-normalized vectors
+    normalize_sum_into(obs, &mut frag.on);
+    normalize_sum_into(pred, &mut frag.pn);
+    f.norm_manhattan = frag
+        .on
+        .iter()
+        .zip(&frag.pn)
+        .map(|(a, b)| (a - b).abs())
+        .sum();
+    let m = frag.on.len().max(1) as f64;
+    f.rmsd = (frag
+        .on
+        .iter()
+        .zip(&frag.pn)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        / m)
+        .sqrt();
+
+    // mass accuracy (intensity-weighted and unweighted mean |ppm|)
+    f.weighted_mass_error = if wsum > 0.0 { pe_w_sum / wsum } else { 0.0 };
+    f.mean_mass_error = if pe_cnt > 0 {
+        pe_sum / pe_cnt as f64
+    } else {
+        0.0
+    };
+
+    let axis_full = &al.axis_full;
+    let traces_full = &al.traces_full;
+    let (lo_i, hi_i) = match shared {
+        Some(pk) => (pk.lo, pk.hi),
+        None if bound => peak_window_into(
+            axis_full,
+            traces_full,
+            pred,
+            apex_rt,
+            frac,
+            grace,
+            &mut frag.ord,
+            &mut frag.prof_raw,
+            &mut frag.prof_smooth,
+        ),
+        None => (0, axis_full.len().saturating_sub(1)),
+    };
+    let axis: &[f32] = &axis_full[lo_i..=hi_i];
+    let traces: &[Vec<f64>] = match shared {
+        Some(pk) => &pk.traces,
+        None => {
+            resize_vec2d_pooled(traces_tmp, vec2d_pool, traces_full.len());
+            for (dst, src) in traces_tmp.iter_mut().zip(traces_full) {
+                dst.clear();
+                dst.extend_from_slice(&src[lo_i..=hi_i]);
+            }
+            &*traces_tmp
+        }
+    };
+    f.n_observations = axis.len() as f64;
+    f.elution_lo = axis.first().map(|&x| x as f64).unwrap_or(0.0);
+    f.elution_hi = axis.last().map(|&x| x as f64).unwrap_or(0.0);
+    f.base_width_rt = if axis.len() >= 2 {
+        (axis[axis.len() - 1] - axis[0]) as f64
+    } else {
+        0.0
+    };
+    let (mut corr_sum, mut corr_cnt) = (0.0f64, 0usize);
+    let mut corr_best = f64::MIN;
+    let mut n_above = 0usize;
+    let (mut lag_sum, mut shape_sum) = (0.0f64, 0.0f64);
+    if axis.len() >= 2 {
+        if let Some(pk) = shared {
+            let st = &pk.stats;
+            for a in 0..traces.len() {
+                for b in (a + 1)..traces.len() {
+                    let c = st.corr(a, b);
+                    corr_sum += c;
+                    corr_cnt += 1;
+                    corr_best = corr_best.max(c);
+                    if c >= coel_thresh {
+                        n_above += 1;
+                    }
+                    let (lag, shape) = st.xcorr(a, b);
+                    lag_sum += lag.abs() as f64;
+                    shape_sum += shape;
+                }
+            }
+        } else {
+            frag.pairs_buf.clear();
+            pearson_pairs(traces, &mut frag.pairs_buf);
+            frag.norms.clear();
+            frag.norms.reserve(traces.len());
+            frag.norms.extend(traces.iter().map(|t| xcorr_norm(t)));
+            let mut pi = 0usize;
+            for a in 0..traces.len() {
+                for b in (a + 1)..traces.len() {
+                    let c = frag.pairs_buf[pi];
+                    pi += 1;
+                    corr_sum += c;
+                    corr_cnt += 1;
+                    corr_best = corr_best.max(c);
+                    if c >= coel_thresh {
+                        n_above += 1;
+                    }
+                    let (lag, shape) =
+                        best_xcorr_normed(&traces[a], &traces[b], 5, frag.norms[a], frag.norms[b]);
+                    lag_sum += lag.abs() as f64;
+                    shape_sum += shape;
+                }
+            }
+        }
+    }
+    if corr_cnt > 0 {
+        let denom = corr_cnt as f64;
+        f.coelution_mean = corr_sum / denom;
+        f.coelution_best = corr_best.max(0.0);
+        f.xcorr_coelution = lag_sum / denom;
+        f.xcorr_shape = shape_sum / denom;
+    }
+    f.n_coelution_above = n_above as f64;
+
+    // --- DIA-NN-style profile features (pCos / pTimeCorr / pResCorr analogs) ---
+    if !traces.is_empty() && axis.len() >= 2 {
+        let np = axis.len();
+        let refp: &[f64] = match shared {
+            Some(pk) => &pk.ref_profile,
+            None => {
+                frag.refp_owned.clear();
+                frag.refp_owned.resize(np, 0.0f64);
+                for (fi, tr) in traces.iter().enumerate() {
+                    let w = pred[fi].max(0.0);
+                    for (dst, &x) in frag.refp_owned.iter_mut().zip(tr.iter()).take(np) {
+                        *dst += w * x;
+                    }
+                }
+                &frag.refp_owned
+            }
+        };
+        let (mut num, mut den) = (0.0, 0.0);
+        frag.obs_k.clear();
+        frag.obs_k.reserve(traces.len());
+        for k in 0..np {
+            let w = refp[k] * refp[k];
+            if w <= 0.0 {
+                continue;
+            }
+            frag.obs_k.clear();
+            frag.obs_k.extend(traces.iter().map(|tr| tr[k]));
+            num += cosine(&frag.obs_k, pred) * w;
+            den += w;
+        }
+        f.profile_cos = if den > 0.0 { num / den } else { 0.0 };
+        let rc: &[f64] = match shared {
+            Some(pk) => pk.stats.ref_corr(),
+            None => {
+                let refp_c = Centered::new(refp);
+                frag.rc.clear();
+                frag.rc.reserve(traces.len());
+                frag.rc
+                    .extend(traces.iter().map(|tr| pearson_vs(tr, refp, &refp_c)));
+                &frag.rc
+            }
+        };
+        f.ref_corr = mean(rc);
+        f.best_ref_corr = rc.iter().cloned().fold(f64::MIN, f64::max).max(0.0);
+        frag.order.clear();
+        frag.order.extend(0..pred.len());
+        frag.order.sort_by(|&a, &b| pred[a].total_cmp(&pred[b]));
+        let take = (frag.order.len() / 2).max(1);
+        let mut low_sum = 0.0f64;
+        let mut low_cnt = 0usize;
+        for &i in frag.order.iter().take(take) {
+            low_sum += rc[i];
+            low_cnt += 1;
+        }
+        f.low_frag_coel = if low_cnt > 0 {
+            low_sum / low_cnt as f64
+        } else {
+            0.0
+        };
+
+        // --- DIA-NN interference-correction-style features ---
+        f.evidence = rc.iter().sum();
+        frag.total.clear();
+        frag.total.reserve(np);
+        for k in 0..np {
+            frag.total.push(traces.iter().map(|tr| tr[k]).sum::<f64>());
+        }
+        frag.others.clear();
+        frag.others.reserve(np);
+        let mut contrast_min = f64::MAX;
+        for tr in traces {
+            frag.others.clear();
+            frag.others.extend((0..np).map(|k| frag.total[k] - tr[k]));
+            contrast_min = contrast_min.min(pearson(tr, &frag.others));
+        }
+        f.contrast_min = if contrast_min == f64::MAX {
+            0.0
+        } else {
+            contrast_min
+        };
+        let rr: f64 = refp.iter().map(|x| x * x).sum::<f64>().max(1e-9);
+        resize_vec2d_pooled(&mut frag.cleaned, vec2d_pool, traces.len());
+        resize_vec2d_pooled(&mut frag.residuals, vec2d_pool, traces.len());
+        let mut shadow_num = 0.0;
+        let mut total_int = 0.0;
+        for (fi, tr) in traces.iter().enumerate() {
+            let rk: f64 = tr.iter().zip(refp).map(|(a, b)| a * b).sum::<f64>() / rr;
+            let cl = &mut frag.cleaned[fi];
+            cl.clear();
+            cl.reserve(np);
+            let res = &mut frag.residuals[fi];
+            res.clear();
+            res.reserve(np);
+            for k in 0..np {
+                let cap = (1.5 * rk * refp[k]).max(0.0);
+                cl.push(tr[k].min(cap));
+                res.push(tr[k] - rk * refp[k]);
+                shadow_num += (tr[k] - (1.5 * rk * refp[k]).max(0.0)).max(0.0);
+                total_int += tr[k];
+            }
+        }
+        f.shadow_frac = if total_int > 0.0 {
+            shadow_num / total_int
+        } else {
+            0.0
+        };
+        frag.clean_corrs.clear();
+        frag.res_corrs.clear();
+        pearson_pairs(&frag.cleaned, &mut frag.clean_corrs);
+        pearson_pairs(&frag.residuals, &mut frag.res_corrs);
+        f.coel_clean = mean(&frag.clean_corrs);
+        f.resid_corr = mean(&frag.res_corrs);
+    }
+
+    // chromatographic log S/N: apex vs median trace point.
+    let apex_val = obs.iter().cloned().fold(0.0, f64::max);
+    frag.all_points.clear();
+    frag.all_points
+        .extend(traces.iter().flatten().copied().filter(|v| *v > 0.0));
+    let noise = if frag.all_points.is_empty() {
+        1.0
+    } else {
+        let mid = frag.all_points.len() / 2;
+        order_stat(&mut frag.all_points, mid).max(1.0)
+    };
+    f.log_sn = ((apex_val + 1.0) / (noise + 1.0)).ln();
+    f
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn fragment_features(
     rows: &[ChromRow],
@@ -4085,290 +6659,35 @@ fn fragment_features(
     frac: f64,
     grace: usize,
 ) -> FragFeatures {
-    debug_assert!(
-        bound || shared.is_none(),
-        "the whole-window path must not share"
-    );
-    let mut f = FragFeatures::default();
-    if al.axis_full.is_empty() {
-        // No point on any trace: the window below would be `0..=0` of an empty axis.
-        return f;
-    }
-    // Observed apex intensity per fragment (nearest scan to apex): `obs`, from
-    // `apex_intensities`, the f64 widening of the value this loop used to find itself.
-    let mut pred = Vec::with_capacity(rows.len());
-    let mut mass_err = Vec::new();
-    let mut mass_w = Vec::new();
-    for (r, &best) in rows.iter().zip(obs) {
-        pred.push(r.pred_int as f64);
-        let pe = ppm_diff(r.frag_obs_mz, r.frag_mz).abs();
-        mass_err.push(pe);
-        mass_w.push(best);
-        let is_b = r.frag_name.starts_with('b');
-        if is_b {
-            f.sum_b += best;
-            f.n_b += 1.0;
-        } else {
-            f.sum_y += best;
-            f.n_y += 1.0;
-        }
-    }
-    f.frag_corr = pearson(obs, &pred);
-    f.frag_cosine = cosine(obs, &pred);
-    f.spectral_angle = spectral_angle(obs, &pred);
-
-    // normalized manhattan + rmsd on sum-normalized vectors
-    let (on, pn) = (normalize_sum(obs), normalize_sum(&pred));
-    f.norm_manhattan = on.iter().zip(&pn).map(|(a, b)| (a - b).abs()).sum();
-    let m = on.len().max(1) as f64;
-    f.rmsd = (on
-        .iter()
-        .zip(&pn)
-        .map(|(a, b)| (a - b) * (a - b))
-        .sum::<f64>()
-        / m)
-        .sqrt();
-
-    // mass accuracy (intensity-weighted and unweighted mean |ppm|)
-    let wsum: f64 = mass_w.iter().sum();
-    f.weighted_mass_error = if wsum > 0.0 {
-        mass_err
-            .iter()
-            .zip(&mass_w)
-            .map(|(e, w)| e * w)
-            .sum::<f64>()
-            / wsum
-    } else {
-        0.0
-    };
-    f.mean_mass_error = if !mass_err.is_empty() {
-        mass_err.iter().sum::<f64>() / mass_err.len() as f64
-    } else {
-        0.0
-    };
-
-    // Traces aligned on the union RT axis (built once per PSM by the caller), then
-    // restricted to the elution PEAK so the trace-based features below are computed over
-    // the peak, not the whole extracted RT window (which spans +/- w_rt and would dilute
-    // co-elution/profile scores).
-    let axis_full = &al.axis_full;
-    let traces_full = &al.traces_full;
-    // boundary on the smoothed summed top-3-predicted-fragment profile, around apex
-    let (lo_i, hi_i) = match shared {
-        Some(pk) => (pk.lo, pk.hi),
-        None if bound => peak_window(axis_full, traces_full, &pred, apex_rt, frac, grace),
-        None => (0, axis_full.len().saturating_sub(1)),
-    };
-    let axis: &[f32] = &axis_full[lo_i..=hi_i];
-    let traces_owned: Vec<Vec<f64>>;
-    let traces: &[Vec<f64>] = match shared {
-        Some(pk) => &pk.traces,
-        None => {
-            traces_owned = traces_full
-                .iter()
-                .map(|t| t[lo_i..=hi_i].to_vec())
-                .collect();
-            &traces_owned
-        }
-    };
-    f.n_observations = axis.len() as f64;
-    f.elution_lo = axis.first().map(|&x| x as f64).unwrap_or(0.0);
-    f.elution_hi = axis.last().map(|&x| x as f64).unwrap_or(0.0);
-    f.base_width_rt = if axis.len() >= 2 {
-        (axis[axis.len() - 1] - axis[0]) as f64
-    } else {
-        0.0
-    };
-    let mut corrs = Vec::new();
-    let mut lags = Vec::new();
-    let mut shapes = Vec::new();
-    if axis.len() >= 2 {
-        if let Some(pk) = shared {
-            // The PSM's pair statistics, computed by the same calls on the same traces.
-            let st = &pk.stats;
-            for a in 0..traces.len() {
-                for b in (a + 1)..traces.len() {
-                    corrs.push(st.corr(a, b));
-                    let (lag, shape) = st.xcorr(a, b);
-                    lags.push(lag.abs() as f64);
-                    shapes.push(shape);
-                }
-            }
-        } else {
-            // Every pair's correlation from traces centred once (`pearson_pairs`,
-            // bit-identical to `pearson` pair by pair), in the (a, b) order below.
-            pearson_pairs(traces, &mut corrs);
-            // Each trace's norm once, not once per pair it is in.
-            let norms: Vec<f64> = traces.iter().map(|t| xcorr_norm(t)).collect();
-            for a in 0..traces.len() {
-                for b in (a + 1)..traces.len() {
-                    let (lag, shape) =
-                        best_xcorr_normed(&traces[a], &traces[b], 5, norms[a], norms[b]);
-                    lags.push(lag.abs() as f64);
-                    shapes.push(shape);
-                }
-            }
-        }
-    }
-    f.coelution_mean = mean(&corrs);
-    f.coelution_best = corrs.iter().cloned().fold(f64::MIN, f64::max).max(0.0);
-    if corrs.is_empty() {
-        f.coelution_best = 0.0;
-    }
-    f.n_coelution_above = corrs.iter().filter(|c| **c >= coel_thresh).count() as f64;
-    f.xcorr_coelution = mean(&lags); // ideal 0
-    f.xcorr_shape = mean(&shapes); // ideal 1
-
-    // --- DIA-NN-style profile features (pCos / pTimeCorr / pResCorr analogs) ---
-    // Reference elution profile = predicted-intensity-weighted sum of fragment XICs.
-    if !traces.is_empty() && axis.len() >= 2 {
-        let np = axis.len();
-        // The shared window's reference profile is this one, term for term.
-        let refp_owned: Vec<f64>;
-        let refp: &[f64] = match shared {
-            Some(pk) => &pk.ref_profile,
-            None => {
-                let mut r = vec![0.0f64; np];
-                for (fi, tr) in traces.iter().enumerate() {
-                    let w = pred[fi].max(0.0);
-                    for k in 0..np {
-                        r[k] += w * tr[k];
-                    }
-                }
-                refp_owned = r;
-                &refp_owned
-            }
-        };
-        // pCos: at each scan, cosine(observed fragment vector, predicted vector),
-        // weighted by reference-profile^2 (concentrates on the elution peak).
-        let (mut num, mut den) = (0.0, 0.0);
-        // One scratch vector for the whole scan loop; it used to be a fresh allocation
-        // per scan, tens of millions of them over a run.
-        let mut obs_k: Vec<f64> = Vec::with_capacity(traces.len());
-        for k in 0..np {
-            let w = refp[k] * refp[k];
-            if w <= 0.0 {
-                continue;
-            }
-            obs_k.clear();
-            obs_k.extend(traces.iter().map(|tr| tr[k]));
-            num += cosine(&obs_k, &pred) * w;
-            den += w;
-        }
-        f.profile_cos = if den > 0.0 { num / den } else { 0.0 };
-        // pTimeCorr: each fragment XIC correlated with the reference profile, which is
-        // centred once for all of them (or read from the shared statistics, which made
-        // the same calls).
-        let rc: Vec<f64> = match shared {
-            Some(pk) => pk.stats.ref_corr().to_vec(),
-            None => {
-                let refp_c = Centered::new(refp);
-                traces
-                    .iter()
-                    .map(|tr| pearson_vs(tr, refp, &refp_c))
-                    .collect()
-            }
-        };
-        f.ref_corr = mean(&rc);
-        f.best_ref_corr = rc.iter().cloned().fold(f64::MIN, f64::max).max(0.0);
-        // pResCorr proxy: co-elution of the low-predicted-intensity fragments.
-        // Real peptides show their minor fragments co-eluting; chimeras do not.
-        let mut order: Vec<usize> = (0..pred.len()).collect();
-        // `unwrap_or(Equal)`, matching the two other sorts of this same array in this file.
-        // The bare `unwrap()` here panicked on a non-finite predicted intensity, inside a
-        // rayon closure and after extract, so one NULL cell in a library discarded the most
-        // expensive stage in the pipeline with a message that named neither the column nor
-        // the row. Library load now rejects non-finite intensities, which is the real fix;
-        // this keeps the three sorts consistent so the next reader does not have to work
-        // out why one of them differed.
-        order.sort_by(|&a, &b| pred[a].total_cmp(&pred[b]));
-        let take = (order.len() / 2).max(1);
-        let low: Vec<f64> = order.iter().take(take).map(|&i| rc[i]).collect();
-        f.low_frag_coel = mean(&low);
-
-        // --- DIA-NN interference-correction-style features ---
-        // Evidence: summed fragment-vs-reference correlations (aggregate confidence).
-        f.evidence = rc.iter().sum();
-        // Contrast: each fragment vs the summed profile of the other fragments.
-        let total: Vec<f64> = (0..np)
-            .map(|k| traces.iter().map(|tr| tr[k]).sum::<f64>())
-            .collect();
-        let mut contrasts = Vec::with_capacity(traces.len());
-        // Scratch reused across fragments; the per-fragment allocation it replaces was
-        // one heap block per fragment per PSM.
-        let mut others: Vec<f64> = Vec::with_capacity(np);
-        for tr in traces {
-            others.clear();
-            others.extend((0..np).map(|k| total[k] - tr[k]));
-            contrasts.push(pearson(tr, &others));
-        }
-        f.contrast_min = contrasts.iter().cloned().fold(f64::MAX, f64::min);
-        // Empty contrasts fold to f64::MAX; treat "no contrast computed" as 0.0.
-        if f.contrast_min == f64::MAX {
-            f.contrast_min = 0.0;
-        }
-        // Interference capping (shadow removal): r_k = <f_k,ref>/<ref,ref>, cap at 1.5*r*ref.
-        let rr: f64 = refp.iter().map(|x| x * x).sum::<f64>().max(1e-9);
-        let mut cleaned: Vec<Vec<f64>> = Vec::with_capacity(traces.len());
-        let mut residuals: Vec<Vec<f64>> = Vec::with_capacity(traces.len());
-        let mut shadow_num = 0.0;
-        let mut total_int = 0.0;
-        for tr in traces {
-            let rk: f64 = tr.iter().zip(refp).map(|(a, b)| a * b).sum::<f64>() / rr;
-            let cl: Vec<f64> = (0..np)
-                .map(|k| {
-                    let cap = (1.5 * rk * refp[k]).max(0.0);
-                    tr[k].min(cap)
-                })
-                .collect();
-            let res: Vec<f64> = (0..np).map(|k| tr[k] - rk * refp[k]).collect();
-            for k in 0..np {
-                shadow_num += (tr[k] - (1.5 * rk * refp[k]).max(0.0)).max(0.0);
-                total_int += tr[k];
-            }
-            cleaned.push(cl);
-            residuals.push(res);
-        }
-        f.shadow_frac = if total_int > 0.0 {
-            shadow_num / total_int
-        } else {
-            0.0
-        };
-        // co-elution of cleaned traces and correlation of residuals (shared interferent),
-        // each a pair matrix over rows centred once, in the old (a, b) order.
-        let mut clean_corrs = Vec::new();
-        let mut res_corrs = Vec::new();
-        pearson_pairs(&cleaned, &mut clean_corrs);
-        pearson_pairs(&residuals, &mut res_corrs);
-        f.coel_clean = mean(&clean_corrs);
-        f.resid_corr = mean(&res_corrs);
-    }
-
-    // chromatographic log S/N: apex vs median trace point.
-    let apex_val = obs.iter().cloned().fold(0.0, f64::max);
-    let mut all_points: Vec<f64> = traces
-        .iter()
-        .flatten()
-        .cloned()
-        .filter(|v| *v > 0.0)
-        .collect();
-    let noise = if all_points.is_empty() {
-        1.0
-    } else {
-        // One order statistic, by selection: bit-identical to indexing the sorted copy.
-        let mid = all_points.len() / 2;
-        order_stat(&mut all_points, mid).max(1.0)
-    };
-    f.log_sn = ((apex_val + 1.0) / (noise + 1.0)).ln();
-    f
+    let pred: Vec<f64> = rows.iter().map(|r| r.pred_int as f64).collect();
+    let mut traces_tmp = Vec::new();
+    let mut vec2d_pool = Vec::new();
+    let mut frag = FragScratch::default();
+    fragment_features_into(
+        rows,
+        al,
+        obs,
+        &pred,
+        shared,
+        apex_rt,
+        coel_thresh,
+        bound,
+        frac,
+        grace,
+        &mut traces_tmp,
+        &mut vec2d_pool,
+        &mut frag,
+    )
 }
 
-fn normalize_sum(v: &[f64]) -> Vec<f64> {
+fn normalize_sum_into(v: &[f64], out: &mut Vec<f64>) {
+    out.clear();
+    out.reserve(v.len());
     let s: f64 = v.iter().sum();
     if s > 0.0 {
-        v.iter().map(|x| x / s).collect()
+        out.extend(v.iter().map(|x| x / s));
     } else {
-        v.to_vec()
+        out.extend_from_slice(v);
     }
 }
 
@@ -4416,6 +6735,7 @@ fn median_select(v: &mut [f64]) -> f64 {
 /// value to its right is at least `s[lo]`, so their minimum is `s[lo + 1]`. `v` is
 /// permuted, and two calls on the same buffer are as good as two sorted copies, because
 /// selection depends on the multiset only.
+#[cfg(test)]
 fn quantile_select(v: &mut [f64], q: f64) -> f64 {
     let n = v.len();
     if n == 0 {
@@ -4567,6 +6887,88 @@ fn isotope_features(
             (corr, ratio, (1.0 + mono).ln(), 1.0)
         }
         _ => (0.0, 0.0, 0.0, 0.0),
+    }
+}
+
+#[cfg(test)]
+mod t3d5_tests {
+    use super::*;
+    use mumdia_io::table::write_table;
+
+    #[test]
+    fn fair_extra_loaders_prevents_chain_starvation() {
+        assert_eq!(fair_extra_loaders_for_chain(2, 4, 4), 1);
+        assert_eq!(fair_extra_loaders_for_chain(2, 4, 6), 0);
+        assert_eq!(fair_extra_loaders_for_chain(2, 12, 4), 2);
+        assert_eq!(fair_extra_loaders_for_chain(2, 4, 1), 2);
+    }
+
+    #[test]
+    fn seed_corroboration_preserves_bits_and_last_row_wins() {
+        assert_eq!(
+            std::mem::size_of::<f64>() + std::mem::size_of::<u32>() + std::mem::size_of::<u8>(),
+            13
+        );
+        let empty = SeedCorroboration::empty();
+        assert_eq!(empty.get(0), (0.0, 0.0));
+        assert_eq!(empty.get(42), (0.0, 0.0));
+
+        let dir =
+            std::env::temp_dir().join(format!("mumdia_seed_corr_bits_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Sorted unique with -0.0, NaN, boundary q values.
+        let p_sorted = dir.join("sorted.parquet").to_string_lossy().into_owned();
+        write_table(
+            &p_sorted,
+            vec![
+                Col::U32("candidate_id".into(), vec![1, 2, 3, 4]),
+                Col::F64("score".into(), vec![-0.0, f64::NAN, 1.5, 2.5]),
+                Col::F64("spectrum_q".into(), vec![0.01, 0.010_000_1, f64::NAN, 0.0]),
+            ],
+        )
+        .unwrap();
+        let sc = SeedCorroboration::load(&p_sorted).unwrap();
+        let (s1, i1) = sc.get(1);
+        assert_eq!(s1.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(i1, 1.0);
+        let (s2, i2) = sc.get(2);
+        assert!(s2.is_nan());
+        assert_eq!(i2, 0.0);
+        assert_eq!(sc.get(3), (1.5, 0.0));
+        assert_eq!(sc.get(4), (2.5, 1.0));
+        assert_eq!(sc.get(99), (0.0, 0.0));
+
+        // Consecutive duplicates + non-consecutive out-of-order duplicates: last row wins.
+        let cids = vec![10u32, 10, 5, 10, 2, 5, 2, 2];
+        let scores = vec![1.0, 2.0, 3.0, -0.0, 5.0, 6.0, f64::NAN, 8.0];
+        let qs = vec![0.001, 0.5, 0.005, 0.01, 0.5, 0.2, 0.001, 0.02];
+        let p_dup = dir.join("dup.parquet").to_string_lossy().into_owned();
+        write_table(
+            &p_dup,
+            vec![
+                Col::U32("candidate_id".into(), cids.clone()),
+                Col::F64("score".into(), scores.clone()),
+                Col::F64("spectrum_q".into(), qs.clone()),
+            ],
+        )
+        .unwrap();
+        let mut ref_s = HashMap::new();
+        let mut ref_i = HashMap::new();
+        for ((&c, &s), &q) in cids.iter().zip(&scores).zip(&qs) {
+            ref_s.insert(c, s);
+            ref_i.insert(c, if q <= 0.01 { 1.0 } else { 0.0 });
+        }
+        let sd = SeedCorroboration::load(&p_dup).unwrap();
+        for c in [0u32, 2, 5, 10, 11] {
+            let (gs, gi) = sd.get(c);
+            let rs = *ref_s.get(&c).unwrap_or(&0.0);
+            let ri: f64 = *ref_i.get(&c).unwrap_or(&0.0);
+            assert_eq!(gs.to_bits(), rs.to_bits(), "score mismatch for cid {c}");
+            assert_eq!(gi.to_bits(), ri.to_bits(), "id mismatch for cid {c}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

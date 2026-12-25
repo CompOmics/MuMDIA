@@ -104,17 +104,30 @@ fn weighted_mean(x: &[f64], w: &[f64]) -> f64 {
     fin(sx / sw)
 }
 
+#[cfg(test)]
 pub fn values(e: &Evidence) -> Vec<f64> {
+    let mut out = vec![0.0; NAMES.len()];
+    let mut scratch = super::FamilyScratch::default();
+    values_into(e, &mut scratch, &mut out);
+    out
+}
+
+pub(super) fn values_into(e: &Evidence, scratch: &mut super::FamilyScratch, out: &mut [f64]) {
     let n = NAMES.len();
     let k = e.pred.len();
 
-    // Matched-fragment aligned arrays. Matched = observed at apex.
-    let mut ppm: Vec<f64> = Vec::new(); // signed ppm
-    let mut absppm: Vec<f64> = Vec::new();
-    let mut w_apex: Vec<f64> = Vec::new(); // apex intensity weights
-    let mut w_lib: Vec<f64> = Vec::new(); // library (predicted) weights
-    let mut theo_mz: Vec<f64> = Vec::new();
-    let mut da_err: Vec<f64> = Vec::new(); // |obs_mz - theo_mz|
+    let ppm = &mut scratch.f0;
+    let absppm = &mut scratch.f1;
+    let w_apex = &mut scratch.f2;
+    let w_lib = &mut scratch.f3;
+    let theo_mz = &mut scratch.f4;
+    let da_err = &mut scratch.f5;
+    ppm.clear();
+    absppm.clear();
+    w_apex.clear();
+    w_lib.clear();
+    theo_mz.clear();
+    da_err.clear();
 
     let have = k == e.mass_err_ppm.len()
         && k == e.obs_apex.len()
@@ -140,43 +153,19 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     }
 
     if ppm.is_empty() {
-        return vec![0.0; n];
+        out[..n].fill(0.0);
+        return;
     }
 
-    // Sorted copy of signed ppm for quantiles.
-    let mut sorted = ppm.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-
-    // 1. median absolute ppm
-    let median_abs = fin(crate::stats::median_or(&mut absppm.clone(), 0.0));
-
-    // 2. signed mean ppm
+    // All unsorted reads before in-place sorting of `ppm` and `absppm`.
     let signed_mean = fin(ppm.iter().sum::<f64>() / ppm.len() as f64);
-
-    // 3. population std of signed ppm
-    let ppm_std = pop_std(&ppm);
-
-    // 4. IQR of signed ppm
-    let q25 = quantile_sorted(&sorted, 0.25);
-    let q75 = quantile_sorted(&sorted, 0.75);
-    let ppm_iqr = fin(q75 - q25);
-
-    // 5. range of signed ppm
-    let ppm_range = fin(sorted[sorted.len() - 1] - sorted[0]);
-
-    // 6. max absolute ppm
+    let ppm_std = pop_std(ppm);
     let max_abs = fin(absppm
         .iter()
         .cloned()
         .fold(0.0_f64, |m, v| if v > m { v } else { m }));
-
-    // 7. intensity-weighted absolute ppm
-    let iw_abs = weighted_mean(&absppm, &w_apex);
-
-    // 8. intensity-weighted signed ppm
-    let iw_signed = weighted_mean(&ppm, &w_apex);
-
-    // 9. intensity-weighted ppm std
+    let iw_abs = weighted_mean(absppm, w_apex);
+    let iw_signed = weighted_mean(ppm, w_apex);
     let iw_std = {
         let sw: f64 = w_apex.iter().sum();
         if sw <= 0.0 {
@@ -185,7 +174,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
             let wm = iw_signed;
             let var: f64 = ppm
                 .iter()
-                .zip(&w_apex)
+                .zip(w_apex.iter())
                 .map(|(p, w)| w * (p - wm) * (p - wm))
                 .sum::<f64>()
                 / sw;
@@ -196,26 +185,19 @@ pub fn values(e: &Evidence) -> Vec<f64> {
             }
         }
     };
-
-    // 10. library-weighted absolute ppm
-    let lib_abs = weighted_mean(&absppm, &w_lib);
-
+    let lib_abs = weighted_mean(absppm, w_lib);
     let tol = if e.frag_tol_ppm.is_finite() && e.frag_tol_ppm > 0.0 {
         e.frag_tol_ppm
     } else {
         FRAG_TOL_PPM
     };
     let half_tol = 0.5 * tol;
-
-    // 11. fraction of matched frags within half tolerance
     let within = absppm.iter().filter(|&&v| v < half_tol).count();
     let frac_within = fin(within as f64 / absppm.len() as f64);
-
-    // 12. off-mass observed-intensity fraction (|ppm| > half tol)
     let total_int: f64 = w_apex.iter().sum();
     let high_int: f64 = absppm
         .iter()
-        .zip(&w_apex)
+        .zip(w_apex.iter())
         .filter(|(&p, _)| p > half_tol)
         .map(|(_, &a)| a)
         .sum();
@@ -224,22 +206,9 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     } else {
         0.0
     };
-
-    // 13. pearson(|ppm|, apex intensity); real matches trend negative
-    let ppm_int_anticorr = fin(pearson(&absppm, &w_apex));
-
-    // 14. |pearson(theo m/z, signed ppm)|; nonzero slope = mixed origins
-    let mz_trend = fin(pearson(&theo_mz, &ppm).abs());
-
-    // 15. mean absolute m/z error in Da
+    let ppm_int_anticorr = fin(pearson(absppm, w_apex));
+    let mz_trend = fin(pearson(theo_mz, ppm).abs());
     let mean_abs_da = fin(da_err.iter().sum::<f64>() / da_err.len() as f64);
-
-    // 16-17. POSITIVE mass-accuracy evidence (all above measure error/badness). A
-    // Gaussian kernel exp(-(ppm/sigma)^2/2) rewards fragments tightly on-mass; the
-    // offset is already removed upstream so real matches concentrate near 0 ppm and
-    // decoys spread across the tolerance. `mass_evidence_gauss` is the predicted-
-    // weighted concentration in [0,1]; `mass_log_evidence` is the intensity-
-    // accumulated, log-scaled (unbounded, granular) analog of DIA-NN `Mass.Evidence`.
     let sigma_ppm = half_tol;
     let (mut ev_num, mut ev_den, mut ev_acc) = (0.0f64, 0.0f64, 0.0f64);
     for i in 0..ppm.len() {
@@ -255,25 +224,31 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     };
     let mass_log_evidence = fin((1.0 + ev_acc).ln());
 
-    vec![
-        median_abs,
-        signed_mean,
-        ppm_std,
-        ppm_iqr,
-        ppm_range,
-        max_abs,
-        iw_abs,
-        iw_signed,
-        iw_std,
-        lib_abs,
-        frac_within,
-        high_ppm_frac,
-        ppm_int_anticorr,
-        mz_trend,
-        mean_abs_da,
-        mass_evidence_gauss,
-        mass_log_evidence,
-    ]
+    // Sort `ppm` and `absppm` in place (eliminating both `.clone()` allocations).
+    ppm.sort_by(|a, b| a.total_cmp(b));
+    let q25 = quantile_sorted(ppm, 0.25);
+    let q75 = quantile_sorted(ppm, 0.75);
+    let ppm_iqr = fin(q75 - q25);
+    let ppm_range = fin(ppm[ppm.len() - 1] - ppm[0]);
+    let median_abs = fin(crate::stats::median_or(absppm, 0.0));
+
+    out[0] = median_abs;
+    out[1] = signed_mean;
+    out[2] = ppm_std;
+    out[3] = ppm_iqr;
+    out[4] = ppm_range;
+    out[5] = max_abs;
+    out[6] = iw_abs;
+    out[7] = iw_signed;
+    out[8] = iw_std;
+    out[9] = lib_abs;
+    out[10] = frac_within;
+    out[11] = high_ppm_frac;
+    out[12] = ppm_int_anticorr;
+    out[13] = mz_trend;
+    out[14] = mean_abs_da;
+    out[15] = mass_evidence_gauss;
+    out[16] = mass_log_evidence;
 }
 
 #[cfg(test)]
@@ -357,5 +332,71 @@ mod tests {
         assert!((v[1] + 2.5).abs() < 1e-12);
         // sigma = 2.5 -> (-0.5 * (-2.5/2.5)^2).exp() = exp(-0.5)
         assert!((v[2] - (-0.5f64).exp()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mass_accuracy_values_into_overwrites_and_handles_empty() {
+        let make_ev = |ppm: Vec<f64>| Evidence {
+            axis: vec![],
+            traces: vec![],
+            axis_full: vec![],
+            traces_full: vec![],
+            pred: vec![1.0; ppm.len()],
+            obs_apex: vec![10.0; ppm.len()],
+            is_b: vec![false; ppm.len()],
+            ordinal: vec![1; ppm.len()],
+            frag_charge: vec![1; ppm.len()],
+            frag_mz: (0..ppm.len()).map(|i| 400.0 + i as f64 * 50.0).collect(),
+            frag_obs_mz: (0..ppm.len())
+                .map(|i| 400.0 + i as f64 * 50.0 + 0.002)
+                .collect(),
+            mass_err_ppm: ppm,
+            apex_idx: 0,
+            ref_profile: vec![],
+            ref_profile_full: vec![],
+            pair_stats: None,
+            apex_rt: 0.0,
+            rt_pred_cal: 0.0,
+            rt_lo: f64::NAN,
+            rt_hi: f64::NAN,
+            rt_w_global: f64::NAN,
+            rt_err: 0.0,
+            gradient: 1.0,
+            precursor_mz: 500.0,
+            charge: 2,
+            seq_len: 8,
+            n_matched: 0,
+            n_predicted: 0,
+            seed_score: 0.0,
+            seed_identified: 0.0,
+            apex_intensity: 0.0,
+            ms1_mono: None,
+            ms1_iso1: None,
+            ms1_iso2: None,
+            ms1_isom1: None,
+            ms1_xic: vec![],
+            ms1_precursor_features: false,
+            deconv_explained: 0.0,
+            deconv_active: 0.0,
+            deconv_share: 0.0,
+            deconv_max_collin: 0.0,
+            deconv_shadow: 0.0,
+            apex_im: None,
+            apex_im_mad: None,
+            ms1_apex_im: None,
+            im_pred_cal: None,
+            im_traces: Vec::new(),
+            frag_tol_ppm: 20.0,
+        };
+        let mut scratch = super::super::FamilyScratch::default();
+        let mut out = vec![42.0; NAMES.len()];
+        values_into(&make_ev(vec![]), &mut scratch, &mut out);
+        assert!(out.iter().all(|&x| x.to_bits() == 0.0_f64.to_bits()));
+        let e = make_ev(vec![3.0, -5.0, 1.0, 12.0, -2.0]);
+        out.fill(99.0);
+        values_into(&e, &mut scratch, &mut out);
+        assert!(out.iter().all(|x| x.is_finite()));
+        assert_eq!(out[0].to_bits(), 3.0_f64.to_bits());
+        assert_eq!(out[4].to_bits(), 17.0_f64.to_bits());
     }
 }

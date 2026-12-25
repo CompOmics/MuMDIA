@@ -38,10 +38,11 @@
 //! Determinism: every reduction runs in one thread over a fixed order, and every map is
 //! ordered.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 
-use anyhow::Result;
-use mumdia_io::table::TableFile;
+use anyhow::{anyhow, bail, Result};
+use arrow::array::{Array, BooleanArray, Float32Array, Float64Array, UInt32Array};
+use mumdia_io::table::{ListF32, StrBatch, StrInterner, TableFile};
 
 /// Extract `(is_y_ion, is_charge_2)` flags from a fragment name (e.g., `y7^2`, `b5`, `y4_2`).
 #[inline]
@@ -257,6 +258,11 @@ pub(crate) type FastMap<K, V> =
 pub(crate) type FastSet<K> =
     std::collections::HashSet<K, std::hash::BuildHasherDefault<FastIntHasher>>;
 
+#[inline]
+pub(crate) fn pack_cid_fid(cid: u32, fid: u16) -> u64 {
+    (u64::from(cid) << 16) | u64::from(fid)
+}
+
 /// Fragments whose summed trace places the profile-centred window.
 pub const PROFILE_FRAGMENTS: usize = 6;
 /// The profile-centred window moves by at most this many samples.
@@ -328,6 +334,104 @@ const CONF_TOTAL_WEIGHT: f64 = CONF_W_ID
     + CONF_W_HWHM
     + CONF_W_NEFF;
 
+/// Compact CSR set of fragments observed in at least one run per candidate.
+/// Fragment names are sorted ascending so `Debug` and `PartialEq` are 100% deterministic.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedFragments {
+    names: Vec<String>,
+    name_to_id: BTreeMap<String, u16>,
+    cids: Vec<u32>,
+    cand_off: Vec<u32>,
+    frag_ids: Vec<u16>,
+}
+
+impl ObservedFragments {
+    pub fn len(&self) -> usize {
+        self.cids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cids.is_empty()
+    }
+
+    pub fn frag_id_of(&self, name: &str) -> Option<u16> {
+        self.name_to_id.get(name).copied()
+    }
+
+    pub fn candidate_slice(&self, cid: u32) -> Option<&[u16]> {
+        let ci = self.cids.binary_search(&cid).ok()?;
+        let (lo, hi) = (self.cand_off[ci] as usize, self.cand_off[ci + 1] as usize);
+        Some(&self.frag_ids[lo..hi])
+    }
+
+    pub fn contains(&self, cid: u32, name: &str) -> bool {
+        let Some(fid) = self.frag_id_of(name) else {
+            return false;
+        };
+        self.contains_id(cid, fid)
+    }
+
+    pub fn contains_id(&self, cid: u32, fid: u16) -> bool {
+        self.candidate_slice(cid)
+            .is_some_and(|s| s.binary_search(&fid).is_ok())
+    }
+
+    fn from_acc(mut obs_acc: FastMap<u32, Vec<u16>>, raw_names: &[String]) -> Result<Self> {
+        let mut used = vec![false; raw_names.len()];
+        for fids in obs_acc.values() {
+            for &fid in fids {
+                used[fid as usize] = true;
+            }
+        }
+        let mut ordered: Vec<(u16, &str)> = used
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &u)| u.then_some((i as u16, raw_names[i].as_str())))
+            .collect();
+        ordered.sort_by(|a, b| a.1.cmp(b.1));
+
+        let mut names = Vec::with_capacity(ordered.len());
+        let mut name_to_id = BTreeMap::new();
+        let mut old_to_new = vec![u16::MAX; raw_names.len()];
+        for (new_idx, &(old_id, nm)) in ordered.iter().enumerate() {
+            let new_id = u16::try_from(new_idx).map_err(|_| {
+                anyhow!(
+                    "the pattern fit supports at most {} distinct fragment names",
+                    u16::MAX
+                )
+            })?;
+            names.push(nm.to_owned());
+            name_to_id.insert(nm.to_owned(), new_id);
+            old_to_new[old_id as usize] = new_id;
+        }
+
+        let mut cids: Vec<u32> = obs_acc.keys().copied().collect();
+        cids.sort_unstable();
+        let mut cand_off = Vec::with_capacity(cids.len() + 1);
+        cand_off.push(0);
+        let mut frag_ids = Vec::new();
+        for &c in &cids {
+            let mut fids = obs_acc.remove(&c).unwrap_or_default();
+            for fid in &mut fids {
+                *fid = old_to_new[*fid as usize];
+            }
+            fids.sort_unstable();
+            fids.dedup();
+            frag_ids.extend_from_slice(&fids);
+            let end = u32::try_from(frag_ids.len())
+                .map_err(|_| anyhow!("observed fragment table exceeds u32 offset capacity"))?;
+            cand_off.push(end);
+        }
+        Ok(ObservedFragments {
+            names,
+            name_to_id,
+            cids,
+            cand_off,
+            frag_ids,
+        })
+    }
+}
+
 /// What the cross-run step fits for the pattern rules: the experiment's dispersion, the
 /// median sample spacing, and per candidate the fragments observed in at least one run.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -338,7 +442,7 @@ pub struct PatternFit {
     /// `phi / dt`.
     pub dt: f64,
     /// Candidate -> names of its fragments observed (with a trace) in at least one run.
-    pub observed: BTreeMap<u32, BTreeSet<String>>,
+    pub observed: ObservedFragments,
     /// Cells that estimated `phi`, and the cells eligible before the quantile cut.
     pub n_cells: usize,
     pub n_cells_eligible: usize,
@@ -428,11 +532,18 @@ impl PatternFit {
     /// in slot order. `None` without a quantity in any run.
     pub fn snr_med(&self, cid: u32, frags: &[(&str, f32)]) -> Option<f64> {
         let runs = self.areas.get(&cid)?;
-        let seen = self.observed.get(&cid);
+        let seen = self.observed.candidate_slice(cid);
         let pred: Vec<f32> = frags.iter().map(|f| f.1).collect();
         let p = pattern_intensity(&pred);
         let ok: Vec<bool> = (0..p.len())
-            .map(|f| p[f] > 0.0 && seen.is_some_and(|s| s.contains(frags[f].0)))
+            .map(|f| {
+                p[f] > 0.0
+                    && seen.is_some_and(|s| {
+                        self.observed
+                            .frag_id_of(frags[f].0)
+                            .is_some_and(|fid| s.binary_search(&fid).is_ok())
+                    })
+            })
             .collect();
         let sel = top_mask(&p, &ok, PATTERN_FRAGMENTS);
         let top = top_mask(&p, &ok, PATTERN_SCALE_FRAGMENTS);
@@ -487,6 +598,48 @@ pub fn quantile_sorted(v: &[f64], q: f64) -> f64 {
 /// The slots of the `n` largest finite library intensities (descending, ties in slot
 /// order), returned in slot order.
 pub fn top_predicted_slots(preds: &[f32], n: usize) -> Vec<usize> {
+    const STACK_CAP: usize = 16;
+    if n == 0 {
+        return Vec::new();
+    }
+    if n <= STACK_CAP {
+        let mut buf = [(0.0f32, 0usize); STACK_CAP];
+        let mut len = 0usize;
+        for (i, &v) in preds.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            if len == n && !v.total_cmp(&buf[n - 1].0).is_gt() {
+                continue;
+            }
+            let mut pos = if len < n {
+                let p = len;
+                len += 1;
+                p
+            } else {
+                n - 1
+            };
+            while pos > 0 && v.total_cmp(&buf[pos - 1].0).is_gt() {
+                buf[pos] = buf[pos - 1];
+                pos -= 1;
+            }
+            buf[pos] = (v, i);
+        }
+        let mut slots = [0usize; STACK_CAP];
+        for (dst, &(_, idx)) in slots[..len].iter_mut().zip(&buf[..len]) {
+            *dst = idx;
+        }
+        for i in 1..len {
+            let key = slots[i];
+            let mut j = i;
+            while j > 0 && slots[j - 1] > key {
+                slots[j] = slots[j - 1];
+                j -= 1;
+            }
+            slots[j] = key;
+        }
+        return slots[..len].to_vec();
+    }
     let mut order: Vec<usize> = (0..preds.len()).filter(|&i| preds[i].is_finite()).collect();
     order.sort_by(|&a, &b| preds[b].total_cmp(&preds[a]).then(a.cmp(&b)));
     order.truncate(n);
@@ -516,20 +669,21 @@ pub fn profile_shift(p: &[f64; 2 * PROFILE_SPAN + 1]) -> isize {
 pub fn trapezoid_weights(rt: &[f64]) -> Vec<f64> {
     let n = rt.len();
     let mut w = vec![0.0f64; n];
-    let finite: Vec<bool> = rt.iter().map(|r| r.is_finite()).collect();
-    for c in 0..n.saturating_sub(1) {
-        let dt = if finite[c] && finite[c + 1] {
-            rt[c + 1] - rt[c]
-        } else {
-            0.0
-        };
-        w[c] += 0.5 * dt;
-        w[c + 1] += 0.5 * dt;
-    }
-    if finite.iter().filter(|&&f| f).count() == 1 {
-        for (wi, &f) in w.iter_mut().zip(&finite) {
-            *wi = if f { 1.0 } else { 0.0 };
+    let mut n_finite = 0usize;
+    let mut last_finite = 0usize;
+    for (c, &r_cur) in rt.iter().enumerate() {
+        if r_cur.is_finite() {
+            n_finite += 1;
+            last_finite = c;
+            if c + 1 < n && rt[c + 1].is_finite() {
+                let dt = rt[c + 1] - r_cur;
+                w[c] += 0.5 * dt;
+                w[c + 1] += 0.5 * dt;
+            }
         }
+    }
+    if n_finite == 1 {
+        w[last_finite] = 1.0;
     }
     w
 }
@@ -572,13 +726,43 @@ fn pattern_intensity(pred: &[f32]) -> Vec<f64> {
         .collect()
 }
 
+/// Select the [`PATTERN_FRAGMENTS`] eligible slots with the largest positive library
+/// intensity, ranked descending (ties in slot order).
+fn select_top_pattern_slots(
+    pred: &[f32],
+    eligible: &[bool],
+) -> ([(f32, usize); PATTERN_FRAGMENTS], usize) {
+    let mut top = [(0.0f32, 0usize); PATTERN_FRAGMENTS];
+    let mut len = 0usize;
+    for (f, &v) in pred.iter().enumerate() {
+        if !(v > 0.0 && eligible[f]) {
+            continue;
+        }
+        if len == PATTERN_FRAGMENTS && !v.total_cmp(&top[PATTERN_FRAGMENTS - 1].0).is_gt() {
+            continue;
+        }
+        let mut pos = if len < PATTERN_FRAGMENTS {
+            let p = len;
+            len += 1;
+            p
+        } else {
+            PATTERN_FRAGMENTS - 1
+        };
+        while pos > 0 && v.total_cmp(&top[pos - 1].0).is_gt() {
+            top[pos] = top[pos - 1];
+            pos -= 1;
+        }
+        top[pos] = (v, f);
+    }
+    (top, len)
+}
+
 /// The slots [`pattern_quantity`] fits (its set `S`), largest library intensity first: the
 /// [`PATTERN_FRAGMENTS`] eligible slots with a positive library intensity. The fragment
 /// account of quant reads it to say which fragments a pattern quantity came from.
 pub fn pattern_fragments(pred: &[f32], eligible: &[bool]) -> Vec<usize> {
-    let p = pattern_intensity(pred);
-    let ok: Vec<bool> = (0..p.len()).map(|f| p[f] > 0.0 && eligible[f]).collect();
-    top_order(&p, &ok, PATTERN_FRAGMENTS)
+    let (top, n_sel) = select_top_pattern_slots(pred, eligible);
+    top[..n_sel].iter().map(|&(_, f)| f).collect()
 }
 
 /// Symmetric Huber weight (`PATTERN_HUBER`) on the standardised residual `(x - mu) / sqrt(var)`.
@@ -591,6 +775,29 @@ fn huber_weight(x: f64, mu: f64, var: f64, two_sided: bool) -> f64 {
     let ra = if two_sided { r.abs() } else { r.max(0.0) };
     if ra > PATTERN_HUBER {
         PATTERN_HUBER / ra.max(1e-300)
+    } else {
+        1.0
+    }
+}
+
+/// Fast Huber weight matching [`huber_weight`] bit-for-bit across any `PATTERN_HUBER`,
+/// skipping `sqrt()` when `(x - mu)^2 < (PATTERN_HUBER^2 * 0.999) * var`.
+#[inline]
+fn huber_weight_fast(x: f64, mu: f64, var: f64, two_sided: bool) -> f64 {
+    if x.is_nan() || (!two_sided && x <= mu) {
+        return 1.0;
+    }
+    let dx = x - mu;
+    let d = if two_sided { dx.abs() } else { dx };
+    if d * d < (PATTERN_HUBER * PATTERN_HUBER * 0.999) * var {
+        return 1.0;
+    }
+    let r = d / var.sqrt();
+    if r.is_nan() {
+        return 1.0;
+    }
+    if r > PATTERN_HUBER {
+        PATTERN_HUBER / r.max(1e-300)
     } else {
         1.0
     }
@@ -925,65 +1132,45 @@ pub fn pattern_quantity_with_kernel(
     let nt = inp.rt.len();
     let nf = inp.pred.len();
     debug_assert_eq!(inp.x.len(), nf * nt);
-    let p = pattern_intensity(inp.pred);
-    let ok: Vec<bool> = (0..nf).map(|f| p[f] > 0.0 && inp.eligible[f]).collect();
-    let sel = top_mask(&p, &ok, PATTERN_FRAGMENTS);
-    let n_sel = sel.iter().filter(|&&s| s).count();
+    let (top, n_sel) = select_top_pattern_slots(inp.pred, inp.eligible);
     if n_sel == 0 {
         return (None, 0, "no_pattern_fragments");
     }
+    let mut sel = [(0usize, 0.0f64, false); PATTERN_FRAGMENTS];
+    for (rank, &(v, f)) in top[..n_sel].iter().enumerate() {
+        sel[rank] = (
+            f,
+            (v as f64).powf(PATTERN_GAMMA),
+            rank < PATTERN_SCALE_FRAGMENTS,
+        );
+    }
+    // Sort by ascending slot index so `scale`, `den`, `num`, `sp`, and `sa` sum in exact
+    // original slot order.
+    for i in 1..n_sel {
+        let key = sel[i];
+        let mut j = i;
+        while j > 0 && sel[j - 1].0 > key.0 {
+            sel[j] = sel[j - 1];
+            j -= 1;
+        }
+        sel[j] = key;
+    }
     let mut scale = 0.0f64;
-    for (f, &on) in top_mask(&p, &ok, PATTERN_SCALE_FRAGMENTS)
-        .iter()
-        .enumerate()
-    {
-        if on {
-            scale += p[f];
+    let mut fit_slots = [0usize; PATTERN_FRAGMENTS];
+    let mut p_fit = [0.0f64; PATTERN_FRAGMENTS];
+    let mut n_fit = 0usize;
+    for &(f, pf, in_scale) in &sel[..n_sel] {
+        if in_scale {
+            scale += pf;
+        }
+        if !inp.masked.get(f).copied().unwrap_or(false) {
+            fit_slots[n_fit] = f;
+            p_fit[n_fit] = pf;
+            n_fit += 1;
         }
     }
-    let pp: Vec<f64> = (0..nf).map(|f| if sel[f] { p[f] } else { 0.0 }).collect();
-    let tm: Vec<bool> = inp.rt.iter().map(|r| r.is_finite()).collect();
-    let tw = trapezoid_weights(inp.rt);
-    // The slots this run fits: `S` less the masked ones (all of `S` without a mask).
-    let fit: Vec<bool> = (0..nf)
-        .map(|f| sel[f] && !inp.masked.get(f).copied().unwrap_or(false))
-        .collect();
-    if !fit.iter().any(|&b| b) {
+    if n_fit == 0 {
         return (None, n_sel, "no_belonging_pattern_fragments");
-    }
-    // Level 1: the rank-1 cell model.
-    let mut w = vec![0.0f64; nf * nt];
-    for f in 0..nf {
-        for t in 0..nt {
-            if fit[f] && tm[t] {
-                w[f * nt + t] = 1.0;
-            }
-        }
-    }
-    let mut g = vec![0.0f64; nt];
-    for it in 0..=PATTERN_ITERATIONS {
-        for t in 0..nt {
-            let (mut den, mut num) = (0.0f64, 0.0f64);
-            for f in 0..nf {
-                den += w[f * nt + t] * pp[f];
-                num += w[f * nt + t] * inp.x[f * nt + t];
-            }
-            g[t] = if den > 0.0 { num / den } else { 0.0 };
-        }
-        if it == PATTERN_ITERATIONS {
-            break;
-        }
-        for f in 0..nf {
-            for t in 0..nt {
-                let i = f * nt + t;
-                w[i] = if fit[f] && tm[t] {
-                    let mu = pp[f] * g[t];
-                    huber_weight(inp.x[i], mu, noise_var(mu, phi_cell, floor), two_sided)
-                } else {
-                    0.0
-                };
-            }
-        }
     }
     let finish = |v: f64| -> PatternQuantity {
         let q = v * scale;
@@ -993,83 +1180,191 @@ pub fn pattern_quantity_with_kernel(
             (None, n_sel, "nonpositive_pattern_fit")
         }
     };
-    if profile {
-        return finish(weighted_area(&g, &tw));
-    }
-    // Optional cross-run symmetrised flat-top elution kernel, edge-baseline subtraction, and
-    // fixed fragment weights.
-    let (tw_eff, g_edge_sym, edge_lambda, frag_w): (Vec<f64>, Option<f64>, f64, &[f64]) =
-        match kernel {
-            Some(k) => {
-                let gbar_ok = k
-                    .gbar
-                    .filter(|gb| gb.len() == nt && gb.iter().any(|&v| v > 0.0));
-                match gbar_ok {
-                    Some(gb) => {
-                        let g_sym = symmetrise_profile(gb);
-                        let tw_k = if k.apply_kernel {
-                            let g_ft = flattop_core_profile(&g_sym);
-                            let kern: Vec<f64> = g_ft
-                                .iter()
-                                .map(|&v| (v.max(0.0) + ELUTION_KERNEL_EPS).powf(k.alpha))
-                                .collect();
-                            let mut num = 0.0f64;
-                            let mut den = 0.0f64;
-                            for (&kv, &gv) in kern.iter().zip(&g_ft) {
-                                let gp = gv.max(1e-6);
-                                num += kv * gp;
-                                den += gp;
-                            }
-                            let mean_k = (num / den.max(1e-6)).max(1e-6);
-                            tw.iter()
-                                .zip(&kern)
-                                .map(|(&w, &kv)| w * (kv / mean_k))
-                                .collect()
-                        } else {
-                            tw.clone()
-                        };
-                        (tw_k, Some(g_sym[0]), k.edge_lambda, k.frag_weight)
-                    }
-                    None => (tw.clone(), None, k.edge_lambda, k.frag_weight),
-                }
-            }
-            None => (tw, None, 0.0, &[]),
-        };
-    // Winsorise every cell of S at the model plus one standard deviation, and integrate.
-    let mut a = vec![0.0f64; nf];
-    let mut row = vec![0.0f64; nt];
-    for f in 0..nf {
-        for t in 0..nt {
-            let xi = inp.x[f * nt + t];
-            row[t] = if fit[f] && tm[t] {
-                let mu = pp[f] * g[t];
-                xi.min(mu + PATTERN_HUBER * noise_var(mu, phi_cell, floor).sqrt())
-            } else {
-                xi
-            };
-        }
-        if fit[f] {
-            if edge_lambda > 0.0 && nt >= 3 {
-                if let Some(g_edge) = g_edge_sym {
-                    let x_edge = row[0].min(row[nt - 1]);
-                    let x_peak = row.iter().copied().fold(0.0f64, f64::max);
-                    let b_hat = edge_lambda * (x_edge - g_edge * x_peak).max(0.0);
-                    if b_hat > 0.0 {
-                        for v in &mut row {
-                            *v = (*v - b_hat).max(0.0);
-                        }
-                    }
-                }
-            }
-            a[f] = weighted_area(&row, &tw_eff);
+    let den_0 = p_fit[..n_fit].iter().fold(0.0f64, |s, &pf| s + pf);
+    let n_finite = inp.rt.iter().filter(|r| r.is_finite()).count();
+    let tw_inline = |t: usize, rt_t: f64| -> f64 {
+        if n_finite == 1 {
+            1.0
         } else {
-            a[f] = 0.0;
+            let left = if t > 0 && inp.rt[t - 1].is_finite() {
+                0.5 * (rt_t - inp.rt[t - 1])
+            } else {
+                0.0
+            };
+            let right = if t + 1 < nt && inp.rt[t + 1].is_finite() {
+                0.5 * (inp.rt[t + 1] - rt_t)
+            } else {
+                0.0
+            };
+            left + right
+        }
+    };
+    let (tw_kernel, g_edge_sym, edge_lambda, frag_w): (Option<Vec<f64>>, Option<f64>, f64, &[f64]) =
+        if profile {
+            (None, None, 0.0, &[])
+        } else {
+            match kernel {
+                Some(k) => {
+                    let gbar_ok = k
+                        .gbar
+                        .filter(|gb| gb.len() == nt && gb.iter().any(|&v| v > 0.0));
+                    match gbar_ok {
+                        Some(gb) => {
+                            let g_sym = symmetrise_profile(gb);
+                            let tw_k = if k.apply_kernel {
+                                let tw = trapezoid_weights(inp.rt);
+                                let g_ft = flattop_core_profile(&g_sym);
+                                let kern: Vec<f64> = g_ft
+                                    .iter()
+                                    .map(|&v| (v.max(0.0) + ELUTION_KERNEL_EPS).powf(k.alpha))
+                                    .collect();
+                                let mut num = 0.0f64;
+                                let mut den = 0.0f64;
+                                for (&kv, &gv) in kern.iter().zip(&g_ft) {
+                                    let gp = gv.max(1e-6);
+                                    num += kv * gp;
+                                    den += gp;
+                                }
+                                let mean_k = (num / den.max(1e-6)).max(1e-6);
+                                Some(
+                                    tw.iter()
+                                        .zip(&kern)
+                                        .map(|(&w, &kv)| w * (kv / mean_k))
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            };
+                            (tw_k, Some(g_sym[0]), k.edge_lambda, k.frag_weight)
+                        }
+                        None => (None, None, k.edge_lambda, k.frag_weight),
+                    }
+                }
+                None => (None, None, 0.0, &[]),
+            }
+        };
+    let need_edge = !profile && edge_lambda > 0.0 && nt >= 3 && g_edge_sym.is_some();
+    let mut g_area = 0.0f64;
+    let mut a = [0.0f64; PATTERN_FRAGMENTS];
+    let mut x_t = [0.0f64; PATTERN_FRAGMENTS];
+    let mut g_buf: Vec<f64> = if need_edge {
+        vec![0.0f64; nt]
+    } else {
+        Vec::new()
+    };
+    for (t, &rt_t) in inp.rt.iter().enumerate() {
+        if !rt_t.is_finite() {
+            continue;
+        }
+        let mut num_0 = 0.0f64;
+        for (&slot, dst) in fit_slots[..n_fit].iter().zip(&mut x_t[..n_fit]) {
+            let xv = inp.x[slot * nt + t];
+            *dst = xv;
+            num_0 += xv;
+        }
+        let mut gt = if den_0 > 0.0 { num_0 / den_0 } else { 0.0 };
+        for _ in 0..PATTERN_ITERATIONS {
+            let (mut den, mut num) = (0.0f64, 0.0f64);
+            for (&pf, &xv) in p_fit[..n_fit].iter().zip(&x_t[..n_fit]) {
+                let wt =
+                    huber_weight_fast(xv, pf * gt, noise_var(pf * gt, phi_cell, floor), two_sided);
+                den += wt * pf;
+                num += wt * xv;
+            }
+            gt = if den > 0.0 { num / den } else { 0.0 };
+        }
+        if profile {
+            g_area += gt * tw_inline(t, rt_t);
+        } else if need_edge {
+            g_buf[t] = gt;
+        } else {
+            let tw_t = match &tw_kernel {
+                Some(twk) => twk[t],
+                None => tw_inline(t, rt_t),
+            };
+            for ((&pf, &xv), a_slot) in p_fit[..n_fit]
+                .iter()
+                .zip(&x_t[..n_fit])
+                .zip(&mut a[..n_fit])
+            {
+                let mu = pf * gt;
+                let wv = if xv <= mu {
+                    xv
+                } else {
+                    let sd = noise_var(mu, phi_cell, floor).sqrt();
+                    xv.min(mu + PATTERN_HUBER * sd)
+                };
+                *a_slot += wv * tw_t;
+            }
+        }
+    }
+    if profile {
+        return finish(g_area);
+    }
+    if need_edge {
+        let g_edge = g_edge_sym.expect("checked in need_edge");
+        let tw_eff_buf = if tw_kernel.is_none() {
+            Some(trapezoid_weights(inp.rt))
+        } else {
+            None
+        };
+        let tw_eff: &[f64] = tw_kernel
+            .as_deref()
+            .or(tw_eff_buf.as_deref())
+            .expect("tw_eff present");
+        let mut row = vec![0.0f64; nt];
+        for (i, &slot) in fit_slots[..n_fit].iter().enumerate() {
+            let pf = p_fit[i];
+            let base = slot * nt;
+            for (t, &rt_t) in inp.rt.iter().enumerate() {
+                let xi = inp.x[base + t];
+                row[t] = if rt_t.is_finite() {
+                    let mu = pf * g_buf[t];
+                    xi.min(mu + PATTERN_HUBER * noise_var(mu, phi_cell, floor).sqrt())
+                } else {
+                    xi
+                };
+            }
+            let x_edge = row[0].min(row[nt - 1]);
+            let x_peak = row.iter().copied().fold(0.0f64, f64::max);
+            let b_hat = edge_lambda * (x_edge - g_edge * x_peak).max(0.0);
+            if b_hat > 0.0 {
+                for v in &mut row {
+                    *v = (*v - b_hat).max(0.0);
+                }
+            }
+            a[i] = weighted_area(&row, tw_eff);
         }
     }
     // Level 2: the areas against the pattern.
-    finish(fit_areas_weighted(
-        &a, &pp, &fit, frag_w, phi, floor, two_sided,
-    ))
+    let mut bw_fit = [1.0f64; PATTERN_FRAGMENTS];
+    if !frag_w.is_empty() {
+        for (i, &slot) in fit_slots[..n_fit].iter().enumerate() {
+            bw_fit[i] = frag_w.get(slot).copied().unwrap_or(1.0);
+        }
+    }
+    let mut sp0 = 0.0f64;
+    let mut sa0 = 0.0f64;
+    for i in 0..n_fit {
+        let bw = bw_fit[i];
+        sp0 += bw * p_fit[i];
+        sa0 += bw * a[i];
+    }
+    let mut c = if sp0 > 0.0 { sa0 / sp0 } else { f64::NAN };
+    for _ in 0..PATTERN_ITERATIONS {
+        let cc = if c.is_nan() { 0.0 } else { c };
+        let (mut sp, mut sa) = (0.0f64, 0.0f64);
+        for i in 0..n_fit {
+            let pf = p_fit[i];
+            let av = a[i];
+            let mu = cc * pf;
+            let wt = huber_weight_fast(av, mu, noise_var(mu, phi, floor), two_sided) * bw_fit[i];
+            sp += wt * pf;
+            sa += wt * av;
+        }
+        c = if sp > 0.0 { sa / sp } else { f64::NAN };
+    }
+    finish(c)
 }
 
 /// One accepted candidate in one run, for [`dispersion_label_free`]: its fragment areas,
@@ -1083,82 +1378,178 @@ pub struct CandidateRun {
 /// with the number of cells that estimated it and the number eligible. `None` when no
 /// candidate has enough runs and fragments, or when `phi` is not positive (runs that do not
 /// vary, where the noise model has no scale).
-pub fn dispersion_label_free(runs: &[Vec<CandidateRun>]) -> Option<(f64, usize, usize)> {
-    // `quant.q1_fragments` exports the fragments it left out of a run with a NaN area: such a
-    // (candidate, fragment) cell is left out of the candidate in every run, totals included,
-    // so a run is normalised over the fragments every run measured. Without one the runs are
-    // read as they are.
-    let bad: BTreeSet<(u32, u32)> = runs
-        .iter()
-        .flatten()
-        .flat_map(|cr| {
-            cr.areas
-                .iter()
-                .filter(|(_, a)| !a.is_finite())
-                .map(move |&(f, _)| (cr.cid, f))
-        })
-        .collect();
-    if !bad.is_empty() {
-        let kept: Vec<Vec<CandidateRun>> = runs
-            .iter()
-            .map(|run| {
-                run.iter()
-                    .map(|cr| CandidateRun {
-                        cid: cr.cid,
-                        areas: cr
-                            .areas
-                            .iter()
-                            .copied()
-                            .filter(|&(f, _)| !bad.contains(&(cr.cid, f)))
-                            .collect(),
-                    })
-                    .collect()
-            })
-            .collect();
-        return dispersion_finite(&kept);
-    }
-    dispersion_finite(runs)
-}
-
-/// [`dispersion_label_free`] of runs whose every area is finite.
-fn dispersion_finite(runs: &[Vec<CandidateRun>]) -> Option<(f64, usize, usize)> {
-    // Per candidate: (runs, sum of the run totals), in run order.
-    let mut per_cand: BTreeMap<u32, (usize, f64)> = BTreeMap::new();
-    for run in runs {
-        for cr in run {
-            let tot = cr.areas.iter().fold(0.0f64, |s, &(_, a)| s + a);
-            let e = per_cand.entry(cr.cid).or_insert((0, 0.0));
-            e.0 += 1;
-            e.1 += tot;
+/// Exact O(n) median matching [`crate::stats::median_or`] bit-for-bit (`total_cmp`).
+#[inline]
+pub(crate) fn median_in_place_or(v: &mut [f64], empty: f64) -> f64 {
+    let n = v.len();
+    match n {
+        0 => empty,
+        1 => v[0],
+        2 => {
+            let (a, b) = if v[1].total_cmp(&v[0]).is_lt() {
+                (v[1], v[0])
+            } else {
+                (v[0], v[1])
+            };
+            (a + b) / 2.0
         }
-    }
-    // (candidate, fragment) -> (sum, sum of squares) of the run-normalised areas.
-    let mut cells: BTreeMap<(u32, u32), (f64, f64)> = BTreeMap::new();
-    for run in runs {
-        for cr in run {
-            let (nr, sum_tot) = per_cand[&cr.cid];
-            let mt = sum_tot / nr.max(1) as f64;
-            let tot = cr.areas.iter().fold(0.0f64, |s, &(_, a)| s + a);
-            let f = if tot > 0.0 { mt / tot } else { 0.0 };
-            for &(frag, a) in &cr.areas {
-                let an = a * f;
-                let e = cells.entry((cr.cid, frag)).or_insert((0.0, 0.0));
-                e.0 += an;
-                e.1 += an * an;
+        3 => {
+            let (mut a, mut b, mut c) = (v[0], v[1], v[2]);
+            if b.total_cmp(&a).is_lt() {
+                std::mem::swap(&mut a, &mut b);
+            }
+            if c.total_cmp(&b).is_lt() {
+                std::mem::swap(&mut b, &mut c);
+                if b.total_cmp(&a).is_lt() {
+                    std::mem::swap(&mut a, &mut b);
+                }
+            }
+            b
+        }
+        _ => {
+            let mid = n / 2;
+            let (left, &mut hi, _) = v.select_nth_unstable_by(mid, f64::total_cmp);
+            if n % 2 == 1 {
+                hi
+            } else {
+                let lo = left
+                    .iter()
+                    .copied()
+                    .max_by(f64::total_cmp)
+                    .expect("non-empty left half");
+                (lo + hi) / 2.0
             }
         }
     }
-    let mut npos: BTreeMap<u32, usize> = BTreeMap::new();
-    for (&(c, _), &(s1, _)) in &cells {
+}
+
+/// Exact linear quantile positions `(i, j, gamma)` matching [`quantile_sorted`].
+#[inline]
+fn quantile_pos(n: usize, q: f64) -> (usize, usize, f64) {
+    let virt = (n as f64 - 1.0) * q;
+    if virt >= (n - 1) as f64 {
+        (n - 1, n - 1, 0.0)
+    } else if virt < 0.0 {
+        (0, 0, 0.0)
+    } else {
+        let prev = virt.floor();
+        let gamma = virt - prev;
+        let i = prev as usize;
+        (i, (i + 1).min(n - 1), gamma)
+    }
+}
+
+/// Exact O(n) pair of quantiles `(q_lo, q_hi)` over `pairs[..].0`, bit-identical to
+/// sorting by `.0` with `f64::total_cmp` and calling [`quantile_sorted`].
+fn quantiles_in_place(pairs: &mut [(f64, f64)], q_lo: f64, q_hi: f64) -> (f64, f64) {
+    let n = pairs.len();
+    debug_assert!(n > 0 && q_lo <= q_hi);
+    let (i_lo, j_lo, g_lo) = quantile_pos(n, q_lo);
+    let (i_hi, j_hi, g_hi) = quantile_pos(n, q_hi);
+    debug_assert!(i_lo <= i_hi);
+
+    let (_, pivot_lo, right_lo) = pairs.select_nth_unstable_by(i_lo, |a, b| a.0.total_cmp(&b.0));
+    let a_lo = pivot_lo.0;
+    let b_lo = if j_lo == i_lo {
+        a_lo
+    } else {
+        right_lo
+            .iter()
+            .map(|p| p.0)
+            .min_by(f64::total_cmp)
+            .expect("non-empty right slice")
+    };
+    let (a_hi, b_hi) = if i_hi == i_lo {
+        let b = if j_hi == i_hi {
+            a_lo
+        } else if j_hi == j_lo {
+            b_lo
+        } else {
+            right_lo
+                .iter()
+                .map(|p| p.0)
+                .min_by(f64::total_cmp)
+                .expect("non-empty right slice")
+        };
+        (a_lo, b)
+    } else {
+        let (_, pivot_hi, right_hi) =
+            right_lo.select_nth_unstable_by(i_hi - (i_lo + 1), |a, b| a.0.total_cmp(&b.0));
+        let a = pivot_hi.0;
+        let b = if j_hi == i_hi {
+            a
+        } else {
+            right_hi
+                .iter()
+                .map(|p| p.0)
+                .min_by(f64::total_cmp)
+                .expect("non-empty right slice")
+        };
+        (a, b)
+    };
+    let interp = |i: usize, j: usize, a: f64, b: f64, gamma: f64| {
+        if j == i {
+            return a;
+        }
+        let diff = b - a;
+        if gamma >= 0.5 {
+            b - diff * (1.0 - gamma)
+        } else {
+            a + diff * gamma
+        }
+    };
+    (
+        interp(i_lo, j_lo, a_lo, b_lo, g_lo),
+        interp(i_hi, j_hi, a_hi, b_hi, g_hi),
+    )
+}
+
+/// Exact median from a bit-pattern histogram, bit-identical to [`crate::stats::median`].
+fn median_from_hist(hist: &FastMap<u64, u64>, total: u64) -> f64 {
+    if total == 0 {
+        return f64::NAN;
+    }
+    let mut items: Vec<(f64, u64)> = hist
+        .iter()
+        .map(|(&bits, &cnt)| (f64::from_bits(bits), cnt))
+        .collect();
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let pick = |pos: u64| -> f64 {
+        let mut acc = 0u64;
+        for &(v, cnt) in &items {
+            acc += cnt;
+            if acc > pos {
+                return v;
+            }
+        }
+        unreachable!("histogram position out of bounds")
+    };
+    let mid = total / 2;
+    if total % 2 == 1 {
+        pick(mid)
+    } else {
+        (pick(mid - 1) + pick(mid)) / 2.0
+    }
+}
+
+/// Shared O(N) exact dispersion finalizer over per-candidate `(runs, sum_tot, npos)` and
+/// per-cell `(sum, sum_sq)` accumulators.
+fn finalize_dispersion<K>(
+    mut per_cand: FastMap<u32, (usize, f64, usize)>,
+    cells: FastMap<K, (f64, f64)>,
+    cid_of: impl Fn(&K) -> u32,
+) -> Option<(f64, usize, usize)> {
+    for (k, &(s1, _)) in &cells {
         if s1 > 0.0 {
-            *npos.entry(c).or_default() += 1;
+            if let Some(p) = per_cand.get_mut(&cid_of(k)) {
+                p.2 += 1;
+            }
         }
     }
-    let mut mm: Vec<f64> = Vec::new();
-    let mut vv: Vec<f64> = Vec::new();
-    for (&(c, _), &(s1, s2)) in &cells {
-        let nr = per_cand[&c].0;
-        let np = npos.get(&c).copied().unwrap_or(0);
+    let mut pairs: Vec<(f64, f64)> = Vec::new();
+    for (k, &(s1, s2)) in &cells {
+        let c = cid_of(k);
+        let (nr, _, np) = per_cand[&c];
         if nr < DISPERSION_MIN_RUNS || s1 <= 0.0 || np < DISPERSION_MIN_FRAGMENTS {
             continue;
         }
@@ -1167,25 +1558,81 @@ fn dispersion_finite(runs: &[Vec<CandidateRun>]) -> Option<(f64, usize, usize)> 
         let v = (s2 / nrf - m * m) * (nrf / (nrf - 1.0).max(1.0));
         let npf = np as f64;
         let v = v * (npf / (npf - 1.0).max(1.0));
-        mm.push(m);
-        vv.push(v);
+        pairs.push((m, v));
     }
-    if mm.is_empty() {
+    drop(cells);
+    drop(per_cand);
+    let n_eligible = pairs.len();
+    if n_eligible == 0 {
         return None;
     }
-    let mut sorted = mm.clone();
-    sorted.sort_by(f64::total_cmp);
-    let ql = quantile_sorted(&sorted, DISPERSION_QUANTILES.0);
-    let qh = quantile_sorted(&sorted, DISPERSION_QUANTILES.1);
-    let mut ratio: Vec<f64> = mm
+    let (ql, qh) = quantiles_in_place(&mut pairs, DISPERSION_QUANTILES.0, DISPERSION_QUANTILES.1);
+    let mut ratio: Vec<f64> = pairs
         .iter()
-        .zip(&vv)
-        .filter(|(&m, _)| m >= ql && m <= qh)
-        .map(|(&m, &v)| v / m)
+        .filter(|&&(m, _)| m >= ql && m <= qh)
+        .map(|&(m, v)| v / m)
         .collect();
+    drop(pairs);
     let n_used = ratio.len();
-    let phi = median(&mut ratio);
-    (phi.is_finite() && phi > 0.0).then_some((phi, n_used, mm.len()))
+    let phi = median_in_place_or(&mut ratio, f64::NAN);
+    (phi.is_finite() && phi > 0.0).then_some((phi, n_used, n_eligible))
+}
+
+pub fn dispersion_label_free(runs: &[Vec<CandidateRun>]) -> Option<(f64, usize, usize)> {
+    // `quant.q1_fragments` exports the fragments it left out of a run with a NaN area: such a
+    // (candidate, fragment) cell is left out of the candidate in every run, totals included,
+    // so a run is normalised over the fragments every run measured. Without one the runs are
+    // read as they are.
+    let mut bad: FastSet<(u32, u32)> = FastSet::default();
+    for run in runs {
+        for cr in run {
+            for &(f, a) in &cr.areas {
+                if !a.is_finite() {
+                    bad.insert((cr.cid, f));
+                }
+            }
+        }
+    }
+    let has_bad = !bad.is_empty();
+    // Per candidate: (runs, sum of the run totals, positive cell count), in run order.
+    let mut per_cand: FastMap<u32, (usize, f64, usize)> = FastMap::default();
+    for run in runs {
+        for cr in run {
+            let tot = cr
+                .areas
+                .iter()
+                .filter(|&&(f, _)| !has_bad || !bad.contains(&(cr.cid, f)))
+                .fold(0.0f64, |s, &(_, a)| s + a);
+            let e = per_cand.entry(cr.cid).or_insert((0, 0.0, 0));
+            e.0 += 1;
+            e.1 += tot;
+        }
+    }
+    // (candidate, fragment) -> (sum, sum of squares) of the run-normalised areas.
+    let mut cells: FastMap<(u32, u32), (f64, f64)> = FastMap::default();
+    for run in runs {
+        for cr in run {
+            let (nr, sum_tot, _) = per_cand[&cr.cid];
+            let mt = sum_tot / nr.max(1) as f64;
+            let tot = cr
+                .areas
+                .iter()
+                .filter(|&&(f, _)| !has_bad || !bad.contains(&(cr.cid, f)))
+                .fold(0.0f64, |s, &(_, a)| s + a);
+            let f = if tot > 0.0 { mt / tot } else { 0.0 };
+            for &(frag, a) in &cr.areas {
+                if has_bad && bad.contains(&(cr.cid, frag)) {
+                    continue;
+                }
+                let an = a * f;
+                let e = cells.entry((cr.cid, frag)).or_insert((0.0, 0.0));
+                e.0 += an;
+                e.1 += an * an;
+            }
+        }
+    }
+    drop(bad);
+    finalize_dispersion(per_cand, cells, |&(c, _)| c)
 }
 
 /// Fit the pattern rules over the first-pass `fragment_quant` tables of every run (the
@@ -1225,10 +1672,65 @@ pub fn fit_pattern_with_elution(
     )
 }
 
+const DICT_MEMO_UNSET: u32 = u32::MAX;
+const DICT_MEMO_MISS: u32 = u32::MAX - 1;
+
+/// Resolve one row's fragment name to its Pass-1 id through a per-batch dictionary memo.
+#[inline]
+fn lookup_pass1_fid(
+    name_col: &StrBatch<'_>,
+    k: usize,
+    map: &HashMap<&str, u16>,
+    memo: &mut [u32],
+    path: &str,
+) -> Result<Option<u16>> {
+    match name_col {
+        StrBatch::Plain(a) => {
+            if a.is_null(k) {
+                bail!("column 'fragment_name' contains a null in {path}");
+            }
+            Ok(map.get(a.value(k)).copied())
+        }
+        StrBatch::Dict {
+            keys,
+            key_nulls,
+            values,
+        } => {
+            if key_nulls.is_some_and(|n| n.is_null(k)) {
+                bail!("column 'fragment_name' contains a null in {path}");
+            }
+            let key = usize::try_from(keys[k])
+                .ok()
+                .filter(|&i| i < values.len())
+                .ok_or_else(|| {
+                    anyhow!("column 'fragment_name' has an invalid dictionary key in {path}")
+                })?;
+            let cached = memo[key];
+            if cached != DICT_MEMO_UNSET {
+                return Ok((cached != DICT_MEMO_MISS).then_some(cached as u16));
+            }
+            if values.is_null(key) {
+                bail!("column 'fragment_name' contains a null in {path}");
+            }
+            match map.get(values.value(key)).copied() {
+                Some(id) => {
+                    memo[key] = u32::from(id);
+                    Ok(Some(id))
+                }
+                None => {
+                    memo[key] = DICT_MEMO_MISS;
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
 /// [`fit_pattern_with_elution`] with optional cross-run pooling for `quant.quant_confidence`
 /// (`read_confidence`: empirical fragment area sums `t_sum`, unnormalised pooled elution
 /// profile sums `gbar_sum`, and cross-run median `peak_hwhm`) and optional global label-free
 /// instrument fragment transfer calibration (`read_frag_cal`: `quant.pattern_frag_cal`).
+/// Uses a two-pass streaming scan over the v6 `fragment_quant` tables.
 pub fn fit_pattern_with_options(
     fragment_tables: &[String],
     keep_areas: bool,
@@ -1239,192 +1741,666 @@ pub fn fit_pattern_with_options(
 ) -> Result<Option<PatternFit>> {
     let want_coel = read_coelution || read_confidence;
     let want_prof = read_profile || read_confidence;
-    let mut names: BTreeMap<String, u32> = BTreeMap::new();
-    let mut runs: Vec<Vec<CandidateRun>> = Vec::with_capacity(fragment_tables.len());
-    let mut observed: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
-    let mut spacings: Vec<f64> = Vec::new();
-    let mut pc_acc: BTreeMap<u32, BTreeMap<String, (f64, f64)>> = BTreeMap::new();
-    let mut g_acc: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-    let mut t_acc: BTreeMap<u32, (f64, BTreeMap<String, f64>)> = BTreeMap::new();
-    let mut hwhm_acc: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-    // (cid -> fname -> (sum_area, pred, mz)) for label-free global fragment transfer calibration
-    let mut calib_acc: BTreeMap<u32, BTreeMap<String, (f64, f64, f64)>> = BTreeMap::new();
+    let need = |path: &str, col: &str| -> anyhow::Error {
+        anyhow!(
+            "the pattern fit reads `{col}` from {path}: pass the first-pass tables of the              cross-run export under quant.fragment_selection = pattern_fit or              pattern_profile (fragment_quant v6, quant --export-cross-run)"
+        )
+    };
+    // Footer validation first so even <3 tables report missing v6 columns.
     for path in fragment_tables {
         let t = TableFile::open(path)?;
-        let need = |col: &str| -> anyhow::Error {
-            anyhow::anyhow!(
-                "the pattern fit reads `{col}` from {path}: pass the first-pass tables of the \
-                 cross-run export under quant.fragment_selection = pattern_fit or \
-                 pattern_profile (fragment_quant v6, quant --export-cross-run)"
-            )
-        };
-        let cid = t.u32("candidate_id")?;
-        let name = t.str("fragment_name")?;
-        let area = t.f64("pattern_area").map_err(|_| need("pattern_area"))?;
-        let obs = t.bool("observed").map_err(|_| need("observed"))?;
-        let (off, vals) = t
-            .list_f32_flat("window_rt")
-            .map_err(|_| need("window_rt"))?;
-        let coel_cols = if want_coel {
-            let rw = t
-                .f64("elution_run_weight")
-                .map_err(|_| need("elution_run_weight"))?;
-            let ec = t.f64("elution_corr").map_err(|_| need("elution_corr"))?;
-            Some((rw, ec))
-        } else {
-            None
-        };
-        let prof_cols = if want_prof {
-            let ep = t
-                .list_f32_flat("elution_profile")
-                .map_err(|_| need("elution_profile"))?;
-            let ga = t
-                .f64("elution_g_area")
-                .map_err(|_| need("elution_g_area"))?;
-            Some((ep, ga))
-        } else {
-            None
-        };
-        let hwhm_col = if read_confidence && t.has_column("peak_hwhm") {
-            Some(t.f64("peak_hwhm")?)
-        } else {
-            None
-        };
-        let calib_cols =
-            if read_frag_cal && t.has_column("predicted_intensity") && t.has_column("frag_mz") {
-                Some((t.f32("predicted_intensity")?, t.f32("frag_mz")?))
-            } else {
-                None
-            };
-        // One block per candidate: a candidate's rows are contiguous, and a repeated
-        // candidate (a second scored row of it) is read once.
-        let mut run: Vec<CandidateRun> = Vec::new();
-        let mut seen: BTreeSet<u32> = BTreeSet::new();
-        let mut i = 0usize;
-        while i < t.nrows {
-            let c = cid[i];
-            let mut j = i;
-            while j < t.nrows && cid[j] == c {
-                j += 1;
+        if !t.has_column("candidate_id") {
+            bail!("{path} has no column 'candidate_id'");
+        }
+        if !t.has_column("fragment_name") {
+            bail!("{path} has no column 'fragment_name'");
+        }
+        for col in ["pattern_area", "observed", "window_rt"] {
+            if !t.has_column(col) {
+                return Err(need(path, col));
             }
-            if seen.insert(c) {
-                let mut areas: Vec<(u32, f64)> = Vec::with_capacity(j - i);
-                let mut frags: BTreeSet<u32> = BTreeSet::new();
-                let mut uniq_pos: Vec<(usize, f64)> = Vec::new();
-                let mut sum_a = 0.0f64;
-                for r in i..j {
-                    let next = names.len() as u32;
-                    let id = *names.entry(name[r].clone()).or_insert(next);
-                    if !frags.insert(id) {
-                        continue;
-                    }
-                    areas.push((id, area[r]));
-                    if obs[r] {
-                        observed.entry(c).or_default().insert(name[r].clone());
-                    }
-                    if read_confidence && area[r].is_finite() && area[r] > 0.0 {
-                        sum_a += area[r];
-                        uniq_pos.push((r, area[r]));
-                    }
-                    if let Some((cp, cmz)) = &calib_cols {
-                        if obs[r] && area[r].is_finite() && area[r] > 0.0 {
-                            let pv = cp[r] as f64;
-                            let mv = cmz[r] as f64;
-                            if pv > 0.0 && pv.is_finite() && mv.is_finite() {
-                                let cmap = calib_acc.entry(c).or_default();
-                                cmap.entry(name[r].clone())
-                                    .and_modify(|e| e.0 += area[r])
-                                    .or_insert((area[r], pv, mv));
-                            }
+        }
+        if want_coel {
+            for col in ["elution_run_weight", "elution_corr"] {
+                if !t.has_column(col) {
+                    return Err(need(path, col));
+                }
+            }
+        }
+        if want_prof {
+            for col in ["elution_profile", "elution_g_area"] {
+                if !t.has_column(col) {
+                    return Err(need(path, col));
+                }
+            }
+        }
+    }
+    if fragment_tables.len() < DISPERSION_MIN_RUNS {
+        return Ok(None);
+    }
+
+    // Pass 1: spacing histogram, observed fragment sets, bad (NaN/inf) cells, per-candidate run
+    // totals, and any optional v0.22.0 summaries in strict run & row order.
+    let mut interner = StrInterner::new();
+    let mut spacing_hist: FastMap<u64, u64> = FastMap::default();
+    let mut total_spacings = 0u64;
+    let mut obs_acc: FastMap<u32, Vec<u16>> = FastMap::default();
+    let mut bad: FastSet<u64> = FastSet::default();
+    let mut per_cand: FastMap<u32, (usize, f64, usize)> = FastMap::default();
+    let mut pc_acc_ids: FastMap<u32, FastMap<u16, (f64, f64)>> = FastMap::default();
+    let mut g_acc: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
+    let mut t_acc_ids: FastMap<u32, (f64, FastMap<u16, f64>)> = FastMap::default();
+    let mut hwhm_acc: FastMap<u32, Vec<f64>> = FastMap::default();
+    let mut calib_acc_ids: FastMap<u32, FastMap<u16, (f64, f64, f64)>> = FastMap::default();
+    let mut kept_runs: Vec<Vec<CandidateRun>> = if keep_areas {
+        Vec::with_capacity(fragment_tables.len())
+    } else {
+        Vec::new()
+    };
+    let mut cur_frags: Vec<u16> = Vec::new();
+    let mut cur_uniq_pos: Vec<(u16, f64)> = Vec::new();
+    let mut cur_run_areas: Vec<(u32, f64)> = Vec::new();
+
+    for path in fragment_tables {
+        let t = TableFile::open(path)?;
+        let has_hwhm = read_confidence && t.has_column("peak_hwhm");
+        let has_calib =
+            read_frag_cal && t.has_column("predicted_intensity") && t.has_column("frag_mz");
+        let mut cols = vec![
+            "candidate_id",
+            "fragment_name",
+            "pattern_area",
+            "observed",
+            "window_rt",
+        ];
+        if want_coel {
+            cols.push("elution_run_weight");
+            cols.push("elution_corr");
+        }
+        if want_prof {
+            cols.push("elution_profile");
+            cols.push("elution_g_area");
+        }
+        if has_hwhm {
+            cols.push("peak_hwhm");
+        }
+        if has_calib {
+            cols.push("predicted_intensity");
+            cols.push("frag_mz");
+        }
+        let reader = t.batches_dict(Some(&cols), 1 << 12, &["fragment_name"])?;
+        let sch = reader.schema();
+        let i_cid = sch.index_of("candidate_id")?;
+        let i_name = sch.index_of("fragment_name")?;
+        let i_area = sch.index_of("pattern_area")?;
+        let i_obs = sch.index_of("observed")?;
+        let i_wrt = sch.index_of("window_rt")?;
+        let i_rw = want_coel
+            .then(|| sch.index_of("elution_run_weight"))
+            .transpose()?;
+        let i_ec = want_coel
+            .then(|| sch.index_of("elution_corr"))
+            .transpose()?;
+        let i_ep = want_prof
+            .then(|| sch.index_of("elution_profile"))
+            .transpose()?;
+        let i_ga = want_prof
+            .then(|| sch.index_of("elution_g_area"))
+            .transpose()?;
+        let i_hwhm = has_hwhm.then(|| sch.index_of("peak_hwhm")).transpose()?;
+        let i_cpred = has_calib
+            .then(|| sch.index_of("predicted_intensity"))
+            .transpose()?;
+        let i_cmz = has_calib.then(|| sch.index_of("frag_mz")).transpose()?;
+
+        let mut run_areas_out: Vec<CandidateRun> = Vec::new();
+        let mut seen_cids: FastSet<u32> = FastSet::default();
+        let mut cur_cid: Option<u32> = None;
+        let mut cur_keep = false;
+        let mut cur_first_row = false;
+        let mut cur_tot = 0.0f64;
+        let mut cur_sum_a = 0.0f64;
+        let mut cur_coel_w: Option<f64> = None;
+
+        #[allow(clippy::too_many_arguments)]
+        let flush_p1 = |prev: u32,
+                        cur_tot: f64,
+                        cur_sum_a: f64,
+                        cur_uniq_pos: &mut Vec<(u16, f64)>,
+                        cur_run_areas: &mut Vec<(u32, f64)>,
+                        per_cand: &mut FastMap<u32, (usize, f64, usize)>,
+                        t_acc_ids: &mut FastMap<u32, (f64, FastMap<u16, f64>)>,
+                        run_areas_out: &mut Vec<CandidateRun>| {
+            let e = per_cand.entry(prev).or_insert((0, 0.0, 0));
+            e.0 += 1;
+            e.1 += cur_tot;
+            if read_confidence && cur_sum_a > 0.0 {
+                let rw = cur_sum_a.sqrt();
+                let entry = t_acc_ids.entry(prev).or_default();
+                entry.0 += rw;
+                for &(fid, a_pos) in cur_uniq_pos.iter() {
+                    *entry.1.entry(fid).or_insert(0.0) += rw * (a_pos / cur_sum_a);
+                }
+            }
+            cur_uniq_pos.clear();
+            if keep_areas {
+                run_areas_out.push(CandidateRun {
+                    cid: prev,
+                    areas: std::mem::take(cur_run_areas),
+                });
+            }
+        };
+
+        for b in reader {
+            let b = b?;
+            let cid_col = b
+                .column(i_cid)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| anyhow!("column 'candidate_id' is not u32 in {path}"))?;
+            let name_col = StrBatch::of(b.column(i_name))
+                .ok_or_else(|| anyhow!("column 'fragment_name' is not utf8 in {path}"))?;
+            interner.begin(&name_col);
+            let area_col = b
+                .column(i_area)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| need(path, "pattern_area"))?;
+            let obs_col = b
+                .column(i_obs)
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| need(path, "observed"))?;
+            let wrt_col =
+                ListF32::of(b.column(i_wrt), "window_rt").map_err(|_| need(path, "window_rt"))?;
+            let rw_col = i_rw
+                .map(|idx| {
+                    b.column(idx)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .ok_or_else(|| need(path, "elution_run_weight"))
+                })
+                .transpose()?;
+            let ec_col = i_ec
+                .map(|idx| {
+                    b.column(idx)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .ok_or_else(|| need(path, "elution_corr"))
+                })
+                .transpose()?;
+            let ep_col = i_ep
+                .map(|idx| {
+                    ListF32::of(b.column(idx), "elution_profile")
+                        .map_err(|_| need(path, "elution_profile"))
+                })
+                .transpose()?;
+            let ga_col = i_ga
+                .map(|idx| {
+                    b.column(idx)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .ok_or_else(|| need(path, "elution_g_area"))
+                })
+                .transpose()?;
+            let hwhm_col = i_hwhm
+                .map(|idx| {
+                    b.column(idx)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .ok_or_else(|| anyhow!("column 'peak_hwhm' is not f64 in {path}"))
+                })
+                .transpose()?;
+            let cpred_col = i_cpred
+                .map(|idx| {
+                    b.column(idx)
+                        .as_any()
+                        .downcast_ref::<Float32Array>()
+                        .ok_or_else(|| anyhow!("column 'predicted_intensity' is not f32 in {path}"))
+                })
+                .transpose()?;
+            let cmz_col = i_cmz
+                .map(|idx| {
+                    b.column(idx)
+                        .as_any()
+                        .downcast_ref::<Float32Array>()
+                        .ok_or_else(|| anyhow!("column 'frag_mz' is not f32 in {path}"))
+                })
+                .transpose()?;
+
+            let cid_nulls = cid_col.null_count() > 0;
+            let area_nulls = area_col.null_count() > 0;
+            let obs_nulls = obs_col.null_count() > 0;
+            let rw_nulls = rw_col.is_some_and(|c| c.null_count() > 0);
+            let ec_nulls = ec_col.is_some_and(|c| c.null_count() > 0);
+            let ga_nulls = ga_col.is_some_and(|c| c.null_count() > 0);
+            let hwhm_nulls = hwhm_col.is_some_and(|c| c.null_count() > 0);
+            let cpred_nulls = cpred_col.is_some_and(|c| c.null_count() > 0);
+            let cmz_nulls = cmz_col.is_some_and(|c| c.null_count() > 0);
+
+            for k in 0..b.num_rows() {
+                if cid_nulls && cid_col.is_null(k) {
+                    bail!("column 'candidate_id' contains a null in {path}");
+                }
+                let c = cid_col.value(k);
+                if cur_cid != Some(c) {
+                    if cur_keep {
+                        if let Some(prev) = cur_cid {
+                            flush_p1(
+                                prev,
+                                cur_tot,
+                                cur_sum_a,
+                                &mut cur_uniq_pos,
+                                &mut cur_run_areas,
+                                &mut per_cand,
+                                &mut t_acc_ids,
+                                &mut run_areas_out,
+                            );
                         }
                     }
+                    cur_cid = Some(c);
+                    cur_keep = seen_cids.insert(c);
+                    cur_first_row = true;
+                    cur_tot = 0.0;
+                    cur_sum_a = 0.0;
+                    cur_coel_w = None;
+                    cur_frags.clear();
+                    cur_uniq_pos.clear();
+                    cur_run_areas.clear();
                 }
-                observed.entry(c).or_default();
-                if read_confidence && sum_a > 0.0 {
-                    let rw = sum_a.sqrt();
-                    let entry = t_acc.entry(c).or_default();
-                    entry.0 += rw;
-                    for (r, a_pos) in uniq_pos {
-                        *entry.1.entry(name[r].clone()).or_insert(0.0) += rw * (a_pos / sum_a);
+                if !cur_keep {
+                    continue;
+                }
+                if cur_first_row {
+                    cur_first_row = false;
+                    obs_acc.entry(c).or_default();
+                    let rt = wrt_col
+                        .row_slice(k, "window_rt")
+                        .map_err(|_| need(path, "window_rt"))?;
+                    for w in rt.windows(2) {
+                        let d = w[1] as f64 - w[0] as f64;
+                        *spacing_hist.entry(d.to_bits()).or_insert(0) += 1;
+                        total_spacings += 1;
                     }
-                }
-                if let Some(hc) = &hwhm_col {
-                    let h = hc[i];
-                    if h.is_finite() && h > 0.0 {
-                        hwhm_acc.entry(c).or_default().push(h);
-                    }
-                }
-                let rt = &vals[off[i]..off[i + 1]];
-                for w in rt.windows(2) {
-                    spacings.push(w[1] as f64 - w[0] as f64);
-                }
-                if let Some((rw, ec)) = &coel_cols {
-                    let run_w = rw[i];
-                    if run_w.is_finite() && run_w > 0.0 {
-                        let w = run_w.sqrt();
-                        let cmap = pc_acc.entry(c).or_default();
-                        for r in i..j {
-                            let cv = ec[r];
-                            if cv.is_finite() {
-                                let e = cmap.entry(name[r].clone()).or_insert((0.0, 0.0));
-                                e.0 += w * cv;
-                                e.1 += w;
-                            }
+                    if let Some(rw) = rw_col {
+                        if rw_nulls && rw.is_null(k) {
+                            bail!("column 'elution_run_weight' contains a null in {path}");
                         }
+                        let run_w = rw.value(k);
+                        cur_coel_w = (run_w.is_finite() && run_w > 0.0).then(|| run_w.sqrt());
                     }
-                }
-                if let Some(((ep_off, ep_vals), ga)) = &prof_cols {
-                    let g_area = ga[i];
-                    let ep = &ep_vals[ep_off[i]..ep_off[i + 1]];
-                    if g_area.is_finite() && g_area > 0.0 && !ep.is_empty() {
-                        let gw = g_area.sqrt();
-                        let acc = g_acc.entry(c).or_insert_with(|| vec![0.0; ep.len()]);
-                        if acc.len() == ep.len() {
-                            for (a_t, &v_t) in acc.iter_mut().zip(ep) {
-                                if v_t.is_finite() {
-                                    *a_t += gw * (v_t as f64);
+                    if let (Some(ep_c), Some(ga_c)) = (&ep_col, ga_col) {
+                        if ga_nulls && ga_c.is_null(k) {
+                            bail!("column 'elution_g_area' contains a null in {path}");
+                        }
+                        let g_area = ga_c.value(k);
+                        let ep = ep_c
+                            .row_slice(k, "elution_profile")
+                            .map_err(|_| need(path, "elution_profile"))?;
+                        if g_area.is_finite() && g_area > 0.0 && !ep.is_empty() {
+                            let gw = g_area.sqrt();
+                            let acc = g_acc.entry(c).or_insert_with(|| vec![0.0; ep.len()]);
+                            if acc.len() == ep.len() {
+                                for (a_t, &v_t) in acc.iter_mut().zip(ep) {
+                                    if v_t.is_finite() {
+                                        *a_t += gw * (v_t as f64);
+                                    }
                                 }
                             }
                         }
                     }
+                    if let Some(hc) = hwhm_col {
+                        if hwhm_nulls && hc.is_null(k) {
+                            bail!("column 'peak_hwhm' contains a null in {path}");
+                        }
+                        let h = hc.value(k);
+                        if h.is_finite() && h > 0.0 {
+                            hwhm_acc.entry(c).or_default().push(h);
+                        }
+                    }
                 }
-                run.push(CandidateRun { cid: c, areas });
+                let fid_u32 = interner
+                    .row(&name_col, k)
+                    .ok_or_else(|| anyhow!("column 'fragment_name' contains a null in {path}"))?;
+                let fid = u16::try_from(fid_u32).map_err(|_| {
+                    anyhow!(
+                        "the pattern fit supports at most {} distinct fragment names",
+                        u16::MAX
+                    )
+                })?;
+                if let (Some(w), Some(ec)) = (cur_coel_w, ec_col) {
+                    if ec_nulls && ec.is_null(k) {
+                        bail!("column 'elution_corr' contains a null in {path}");
+                    }
+                    let cv = ec.value(k);
+                    if cv.is_finite() {
+                        let cmap = pc_acc_ids.entry(c).or_default();
+                        let e = cmap.entry(fid).or_insert((0.0, 0.0));
+                        e.0 += w * cv;
+                        e.1 += w;
+                    }
+                }
+                if cur_frags.contains(&fid) {
+                    continue;
+                }
+                cur_frags.push(fid);
+                let a = if area_nulls && area_col.is_null(k) {
+                    f64::NAN
+                } else {
+                    area_col.value(k)
+                };
+                if keep_areas {
+                    cur_run_areas.push((u32::from(fid), a));
+                }
+                if !a.is_finite() {
+                    bad.insert(pack_cid_fid(c, fid));
+                }
+                cur_tot += a;
+                if obs_nulls && obs_col.is_null(k) {
+                    bail!("column 'observed' contains a null in {path}");
+                }
+                let is_obs = obs_col.value(k);
+                if is_obs {
+                    let v = obs_acc.entry(c).or_default();
+                    if !v.contains(&fid) {
+                        v.push(fid);
+                    }
+                }
+                if read_confidence && a.is_finite() && a > 0.0 {
+                    cur_sum_a += a;
+                    cur_uniq_pos.push((fid, a));
+                }
+                if let (Some(cp), Some(cmz)) = (cpred_col, cmz_col) {
+                    if is_obs && a.is_finite() && a > 0.0 {
+                        if cpred_nulls && cp.is_null(k) {
+                            bail!("column 'predicted_intensity' contains a null in {path}");
+                        }
+                        if cmz_nulls && cmz.is_null(k) {
+                            bail!("column 'frag_mz' contains a null in {path}");
+                        }
+                        let pv = cp.value(k) as f64;
+                        let mv = cmz.value(k) as f64;
+                        if pv > 0.0 && pv.is_finite() && mv.is_finite() {
+                            let cmap = calib_acc_ids.entry(c).or_default();
+                            cmap.entry(fid)
+                                .and_modify(|e| e.0 += a)
+                                .or_insert((a, pv, mv));
+                        }
+                    }
+                }
             }
-            i = j;
         }
-        runs.push(run);
+        if cur_keep {
+            if let Some(prev) = cur_cid {
+                flush_p1(
+                    prev,
+                    cur_tot,
+                    cur_sum_a,
+                    &mut cur_uniq_pos,
+                    &mut cur_run_areas,
+                    &mut per_cand,
+                    &mut t_acc_ids,
+                    &mut run_areas_out,
+                );
+            }
+        }
+        if keep_areas {
+            kept_runs.push(run_areas_out);
+        }
+        drop(seen_cids);
     }
-    let dt = median(&mut spacings);
-    let Some((phi, n_cells, n_cells_eligible)) = dispersion_label_free(&runs) else {
-        return Ok(None);
-    };
+
+    let dt = median_from_hist(&spacing_hist, total_spacings);
+    drop(spacing_hist);
     if !(dt.is_finite() && dt > 0.0) {
         return Ok(None);
     }
+
+    let pass1_names = interner.into_values();
+    let observed = ObservedFragments::from_acc(obs_acc, &pass1_names)?;
+    let pass1_name_to_id: HashMap<&str, u16> = pass1_names
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i as u16))
+        .collect();
+
+    let scalar_cols = ["candidate_id", "fragment_name", "pattern_area"];
+    let mut dict_memo: Vec<u32> = Vec::new();
+    let has_bad = !bad.is_empty();
+
+    // Rare `q1_fragments` NaN masking case: recompute per-candidate totals without `bad` cells
+    // in one fast 3-column scalar streaming pass (zero `kept` clone!).
+    if has_bad {
+        per_cand.clear();
+        for path in fragment_tables {
+            let t = TableFile::open(path)?;
+            let reader = t.batches_dict(Some(&scalar_cols), 1 << 16, &["fragment_name"])?;
+            let sch = reader.schema();
+            let i_cid = sch.index_of("candidate_id")?;
+            let i_name = sch.index_of("fragment_name")?;
+            let i_area = sch.index_of("pattern_area")?;
+            let mut seen_cids: FastSet<u32> = FastSet::default();
+            let mut cur_cid: Option<u32> = None;
+            let mut cur_keep = false;
+            let mut cur_tot = 0.0f64;
+
+            for b in reader {
+                let b = b?;
+                let cid_col = b
+                    .column(i_cid)
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .ok_or_else(|| anyhow!("column 'candidate_id' is not u32 in {path}"))?;
+                let name_col = StrBatch::of(b.column(i_name))
+                    .ok_or_else(|| anyhow!("column 'fragment_name' is not utf8 in {path}"))?;
+                if let StrBatch::Dict { values, .. } = &name_col {
+                    dict_memo.clear();
+                    dict_memo.resize(values.len(), DICT_MEMO_UNSET);
+                }
+                let area_col = b
+                    .column(i_area)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| need(path, "pattern_area"))?;
+                let cid_nulls = cid_col.null_count() > 0;
+                let area_nulls = area_col.null_count() > 0;
+
+                for k in 0..b.num_rows() {
+                    if cid_nulls && cid_col.is_null(k) {
+                        bail!("column 'candidate_id' contains a null in {path}");
+                    }
+                    let c = cid_col.value(k);
+                    if cur_cid != Some(c) {
+                        if cur_keep {
+                            if let Some(prev) = cur_cid {
+                                let e = per_cand.entry(prev).or_insert((0, 0.0, 0));
+                                e.0 += 1;
+                                e.1 += cur_tot;
+                            }
+                        }
+                        cur_cid = Some(c);
+                        cur_keep = seen_cids.insert(c);
+                        cur_tot = 0.0;
+                        cur_frags.clear();
+                    }
+                    if !cur_keep {
+                        continue;
+                    }
+                    let Some(fid) =
+                        lookup_pass1_fid(&name_col, k, &pass1_name_to_id, &mut dict_memo, path)?
+                    else {
+                        continue;
+                    };
+                    if cur_frags.contains(&fid) {
+                        continue;
+                    }
+                    cur_frags.push(fid);
+                    if bad.contains(&pack_cid_fid(c, fid)) {
+                        continue;
+                    }
+                    let a = if area_nulls && area_col.is_null(k) {
+                        f64::NAN
+                    } else {
+                        area_col.value(k)
+                    };
+                    cur_tot += a;
+                }
+            }
+            if cur_keep {
+                if let Some(prev) = cur_cid {
+                    let e = per_cand.entry(prev).or_insert((0, 0.0, 0));
+                    e.0 += 1;
+                    e.1 += cur_tot;
+                }
+            }
+        }
+    }
+
+    if !per_cand
+        .values()
+        .any(|&(nr, _, _)| nr >= DISPERSION_MIN_RUNS)
+    {
+        return Ok(None);
+    }
+
+    // Pass 2: scalar-only streaming cell accumulation in exact run & row order.
+    let mut cells: FastMap<u64, (f64, f64)> = FastMap::default();
+    let mut block_areas: Vec<(u16, f64)> = Vec::new();
+    let flush_block = |prev: u32,
+                       block_areas: &mut Vec<(u16, f64)>,
+                       per_cand: &FastMap<u32, (usize, f64, usize)>,
+                       cells: &mut FastMap<u64, (f64, f64)>| {
+        let (nr, sum_tot, _) = per_cand[&prev];
+        let mt = sum_tot / nr.max(1) as f64;
+        let tot = block_areas.iter().fold(0.0f64, |s, &(_, a)| s + a);
+        let f = if tot > 0.0 { mt / tot } else { 0.0 };
+        for &(fid, a) in block_areas.iter() {
+            let an = a * f;
+            let e = cells.entry(pack_cid_fid(prev, fid)).or_insert((0.0, 0.0));
+            e.0 += an;
+            e.1 += an * an;
+        }
+        block_areas.clear();
+    };
+
+    for path in fragment_tables {
+        let t = TableFile::open(path)?;
+        let reader = t.batches_dict(Some(&scalar_cols), 1 << 16, &["fragment_name"])?;
+        let sch = reader.schema();
+        let i_cid = sch.index_of("candidate_id")?;
+        let i_name = sch.index_of("fragment_name")?;
+        let i_area = sch.index_of("pattern_area")?;
+        let mut seen_cids: FastSet<u32> = FastSet::default();
+        let mut cur_cid: Option<u32> = None;
+        let mut cur_keep = false;
+
+        for b in reader {
+            let b = b?;
+            let cid_col = b
+                .column(i_cid)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| anyhow!("column 'candidate_id' is not u32 in {path}"))?;
+            let name_col = StrBatch::of(b.column(i_name))
+                .ok_or_else(|| anyhow!("column 'fragment_name' is not utf8 in {path}"))?;
+            if let StrBatch::Dict { values, .. } = &name_col {
+                dict_memo.clear();
+                dict_memo.resize(values.len(), DICT_MEMO_UNSET);
+            }
+            let area_col = b
+                .column(i_area)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| need(path, "pattern_area"))?;
+            let cid_nulls = cid_col.null_count() > 0;
+            let area_nulls = area_col.null_count() > 0;
+
+            for k in 0..b.num_rows() {
+                if cid_nulls && cid_col.is_null(k) {
+                    bail!("column 'candidate_id' contains a null in {path}");
+                }
+                let c = cid_col.value(k);
+                if cur_cid != Some(c) {
+                    if cur_keep {
+                        if let Some(prev) = cur_cid {
+                            flush_block(prev, &mut block_areas, &per_cand, &mut cells);
+                        }
+                    }
+                    cur_cid = Some(c);
+                    cur_keep = seen_cids.insert(c)
+                        && per_cand.get(&c).is_some_and(|p| p.0 >= DISPERSION_MIN_RUNS);
+                    cur_frags.clear();
+                    block_areas.clear();
+                }
+                if !cur_keep {
+                    continue;
+                }
+                let Some(fid) =
+                    lookup_pass1_fid(&name_col, k, &pass1_name_to_id, &mut dict_memo, path)?
+                else {
+                    continue;
+                };
+                if cur_frags.contains(&fid) {
+                    continue;
+                }
+                cur_frags.push(fid);
+                if has_bad && bad.contains(&pack_cid_fid(c, fid)) {
+                    continue;
+                }
+                let a = if area_nulls && area_col.is_null(k) {
+                    f64::NAN
+                } else {
+                    area_col.value(k)
+                };
+                block_areas.push((fid, a));
+            }
+        }
+        if cur_keep {
+            if let Some(prev) = cur_cid {
+                flush_block(prev, &mut block_areas, &per_cand, &mut cells);
+            }
+        }
+    }
+    drop(bad);
+    drop(pass1_name_to_id);
+
+    let Some((phi, n_cells, n_cells_eligible)) =
+        finalize_dispersion(per_cand, cells, |&key| (key >> 16) as u32)
+    else {
+        return Ok(None);
+    };
+
     let mut areas: BTreeMap<u32, Vec<Vec<(u32, f64)>>> = BTreeMap::new();
-    let mut ids: Vec<String> = Vec::new();
-    if keep_areas {
-        for run in runs {
+    let ids: Vec<String> = if keep_areas {
+        for run in kept_runs {
             for cr in run {
                 areas.entry(cr.cid).or_default().push(cr.areas);
             }
         }
-        ids = vec![String::new(); names.len()];
-        for (n, i) in names {
-            ids[i as usize] = n;
-        }
-    }
+        pass1_names.clone()
+    } else {
+        Vec::new()
+    };
+
     let mut pc_bar: BTreeMap<u32, BTreeMap<String, f64>> = BTreeMap::new();
-    for (c, m) in pc_acc {
+    for (c, m) in pc_acc_ids {
         let mut out_m = BTreeMap::new();
-        for (nm, (num, den)) in m {
+        for (fid, (num, den)) in m {
             if den > 0.0 {
-                out_m.insert(nm, num / den);
+                out_m.insert(pass1_names[fid as usize].clone(), num / den);
             }
         }
         if !out_m.is_empty() {
             pc_bar.insert(c, out_m);
         }
+    }
+    let mut t_sum: BTreeMap<u32, (f64, BTreeMap<String, f64>)> = BTreeMap::new();
+    for (c, (rw, m)) in t_acc_ids {
+        let mut out_m = BTreeMap::new();
+        for (fid, v) in m {
+            out_m.insert(pass1_names[fid as usize].clone(), v);
+        }
+        t_sum.insert(c, (rw, out_m));
     }
     let gbar_sum: BTreeMap<u32, Vec<f64>> = if read_confidence {
         g_acc.clone()
@@ -1446,25 +2422,36 @@ pub fn fit_pattern_with_options(
     let mut med_hwhm: BTreeMap<u32, f64> = BTreeMap::new();
     for (c, mut vals) in hwhm_acc {
         if vals.len() >= 2 {
-            let m = median(&mut vals);
+            let m = median_in_place_or(&mut vals, f64::NAN);
             if m.is_finite() && m > 0.0 {
                 med_hwhm.insert(c, m);
             }
         }
     }
-    let frag_cal = if read_frag_cal && !calib_acc.is_empty() {
-        let grouped: Vec<Vec<FragCalObs>> = calib_acc
-            .into_values()
-            .filter(|m| m.len() >= 5)
-            .map(|m| {
-                m.into_iter()
+    let frag_cal = if read_frag_cal && !calib_acc_ids.is_empty() {
+        let mut cids: Vec<u32> = calib_acc_ids.keys().copied().collect();
+        cids.sort_unstable();
+        let mut grouped: Vec<Vec<FragCalObs>> = Vec::new();
+        for c in cids {
+            let m = calib_acc_ids.remove(&c).unwrap_or_default();
+            if m.len() < 5 {
+                continue;
+            }
+            let mut items: Vec<(&str, (f64, f64, f64))> = m
+                .into_iter()
+                .map(|(fid, v)| (pass1_names[fid as usize].as_str(), v))
+                .collect();
+            items.sort_by(|a, b| a.0.cmp(b.0));
+            grouped.push(
+                items
+                    .into_iter()
                     .map(|(nm, (a, p, mz))| {
-                        let (iy, iz2) = frag_flags(&nm);
+                        let (iy, iz2) = frag_flags(nm);
                         (a, p, mz, iy, iz2)
                     })
-                    .collect()
-            })
-            .collect();
+                    .collect(),
+            );
+        }
         match fit_global_frag_cal(&grouped) {
             Some((beta, nc, nf)) => {
                 tracing::info!(
@@ -1484,6 +2471,7 @@ pub fn fit_pattern_with_options(
     } else {
         None
     };
+
     Ok(Some(PatternFit {
         phi,
         dt,
@@ -1494,7 +2482,7 @@ pub fn fit_pattern_with_options(
         names: ids,
         pc_bar,
         gbar,
-        t_sum: t_acc,
+        t_sum,
         gbar_sum,
         med_hwhm,
         frag_cal,
@@ -1910,6 +2898,7 @@ pub fn aggregate_precursor_confidence(values: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn numpy_quantile() {
@@ -2038,9 +3027,11 @@ mod tests {
         let fit = PatternFit {
             phi: 10.0,
             dt: 1.0,
-            observed: [(7u32, names.iter().cloned().collect())]
-                .into_iter()
-                .collect(),
+            observed: ObservedFragments::from_acc(
+                [(7u32, vec![0u16, 1, 2])].into_iter().collect(),
+                &names,
+            )
+            .unwrap(),
             areas: [(7u32, vec![run(80.0), run(160.0), run(320.0)])]
                 .into_iter()
                 .collect(),
@@ -2704,5 +3695,774 @@ mod tests {
             .unwrap();
         assert!((extreme_cal[0] - extreme_cal[1]).abs() < 1e-6);
         assert!((extreme_cal[2] - extreme_cal[3]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn quantiles_in_place_and_median_from_hist_are_bit_identical_to_sorted() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let specials = [
+            0.0f64,
+            -0.0,
+            1.0,
+            -1.0,
+            f64::MIN_POSITIVE,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for n in 1..=64usize {
+            let mut base: Vec<f64> = (0..n)
+                .map(|i| match next() % 10 {
+                    0 => specials[(next() as usize) % specials.len()],
+                    1 => (i % 5) as f64,
+                    _ => ((next() >> 11) as f64 / (1u64 << 53) as f64) * 100.0 - 50.0,
+                })
+                .collect();
+            if n == 2 {
+                base = vec![-0.0, 0.0];
+            }
+            let mut sorted = base.clone();
+            sorted.sort_by(f64::total_cmp);
+            for &(q_lo, q_hi) in &[
+                (0.0, 0.0),
+                (0.0, 1.0),
+                (0.2, 0.6),
+                (0.25, 0.75),
+                (0.5, 0.5),
+                (0.95, 1.0),
+            ] {
+                let mut pairs: Vec<(f64, f64)> = base
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (v, i as f64))
+                    .collect();
+                let (gl, gh) = quantiles_in_place(&mut pairs, q_lo, q_hi);
+                let wl = quantile_sorted(&sorted, q_lo);
+                let wh = quantile_sorted(&sorted, q_hi);
+                assert_eq!(gl.to_bits(), wl.to_bits(), "n={n} q_lo={q_lo}");
+                assert_eq!(gh.to_bits(), wh.to_bits(), "n={n} q_hi={q_hi}");
+            }
+            let mut m_in = base.clone();
+            let mut m_ref = base.clone();
+            assert_eq!(
+                median_in_place_or(&mut m_in, f64::NAN).to_bits(),
+                median(&mut m_ref).to_bits(),
+                "median_in_place_or n={n}"
+            );
+            let mut hist: FastMap<u64, u64> = FastMap::default();
+            for &v in &base {
+                *hist.entry(v.to_bits()).or_insert(0) += 1;
+            }
+            assert_eq!(
+                median_from_hist(&hist, base.len() as u64).to_bits(),
+                median(&mut m_ref).to_bits(),
+                "median_from_hist n={n}"
+            );
+        }
+        assert_eq!(
+            median_from_hist(&FastMap::default(), 0).to_bits(),
+            f64::NAN.to_bits()
+        );
+    }
+
+    #[test]
+    fn streaming_fit_pattern_matches_in_memory_dispersion_across_batch_seams_and_nans() {
+        use mumdia_io::table::{write_table, Col};
+        let dir = std::env::temp_dir().join(format!("mumdia_qp_stream_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        let mut ref_names: BTreeMap<String, u32> = BTreeMap::new();
+        let mut ref_runs: Vec<Vec<CandidateRun>> = Vec::new();
+        let mut ref_obs: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+        let mut ref_spacings: Vec<f64> = Vec::new();
+
+        for r in 0..4usize {
+            let mut cid = Vec::new();
+            let mut fname = Vec::new();
+            let mut parea = Vec::new();
+            let mut obs = Vec::new();
+            let mut wrt: Vec<Vec<f32>> = Vec::new();
+            let scale = [1.0, 1.25, 0.85, 1.15][r];
+            let mut push_cand = |c: u32, frags: &[(&str, f64, bool)], rt: Vec<f32>| {
+                for (i, &(nm, a, o)) in frags.iter().enumerate() {
+                    cid.push(c);
+                    fname.push(nm.to_string());
+                    parea.push(a);
+                    obs.push(o);
+                    wrt.push(if i == 0 { rt.clone() } else { Vec::new() });
+                }
+            };
+            // 1,023 candidates * 4 fragments = 4,092 rows, then candidate 5,000 (8 rows)
+            // straddles the 4,096-row batch boundary!
+            for c in 0..1023u32 {
+                let b = (c % 5 + 1) as f64;
+                push_cand(
+                    c,
+                    &[
+                        ("f0", (100.0 + b) * scale, true),
+                        ("f1", 50.0 + r as f64 * 3.0, c % 10 != 0),
+                        ("f2", 25.0 + b, true),
+                        ("f3", 10.0, false),
+                    ],
+                    vec![10.0, 12.0, 14.0],
+                );
+            }
+            // Candidate 5,000 straddles row 4,096, with duplicate fragment row `f1` and NaN on `f4` in run 2.
+            let nan_f4 = if r == 2 { f64::NAN } else { 15.0 };
+            push_cand(
+                5000,
+                &[
+                    ("f0", 120.0 * scale, true),
+                    ("f1", 60.0, true),
+                    ("f1", 999.0, false), // duplicate inside block: ignored
+                    ("f2", 30.0, true),
+                    ("f3", 20.0 + r as f64 * 4.0, true),
+                    ("f4", nan_f4, true),
+                    ("f5", 8.0, false),
+                    ("f6", 6.0, false),
+                ],
+                vec![20.0, 22.5, 25.0],
+            );
+            // Candidate 6,000 with 0 observed fragments (still in `observed` map).
+            push_cand(
+                6000,
+                &[
+                    ("f0", 80.0 * scale, false),
+                    ("f1", 40.0, false),
+                    ("f2", 20.0, false),
+                ],
+                vec![30.0, 32.0],
+            );
+            // Repeated block of candidate 5,000 (must be ignored).
+            push_cand(
+                5000,
+                &[("f0", 9999.0, true), ("f1", 9999.0, true)],
+                vec![100.0, 200.0],
+            );
+            // Candidate 7,000 appears in <3 runs (runs 0 and 1 only).
+            if r < 2 {
+                push_cand(
+                    7000,
+                    &[
+                        ("f0", 50.0 * scale, true),
+                        ("f1", 25.0, true),
+                        ("f2", 12.0, true),
+                    ],
+                    vec![40.0, 42.0],
+                );
+            }
+            assert!(cid.len() > 4096);
+            let p = dir
+                .join(format!("run{r}.parquet"))
+                .to_string_lossy()
+                .into_owned();
+            write_table(
+                &p,
+                vec![
+                    Col::U32("candidate_id".into(), cid.clone()),
+                    Col::Str("fragment_name".into(), fname.clone()),
+                    Col::F64("pattern_area".into(), parea.clone()),
+                    Col::Bool("observed".into(), obs.clone()),
+                    Col::ListF32("window_rt".into(), wrt.clone()),
+                ],
+            )
+            .unwrap();
+            // Build exact in-memory reference.
+            let mut run = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut i = 0;
+            while i < cid.len() {
+                let c = cid[i];
+                let mut j = i;
+                while j < cid.len() && cid[j] == c {
+                    j += 1;
+                }
+                if seen.insert(c) {
+                    let mut areas = Vec::new();
+                    let mut frags = BTreeSet::new();
+                    for row in i..j {
+                        let next = ref_names.len() as u32;
+                        let id = *ref_names.entry(fname[row].clone()).or_insert(next);
+                        if !frags.insert(id) {
+                            continue;
+                        }
+                        areas.push((id, parea[row]));
+                        if obs[row] {
+                            ref_obs.entry(c).or_default().insert(fname[row].clone());
+                        }
+                    }
+                    ref_obs.entry(c).or_default();
+                    for w in wrt[i].windows(2) {
+                        ref_spacings.push(w[1] as f64 - w[0] as f64);
+                    }
+                    run.push(CandidateRun { cid: c, areas });
+                }
+                i = j;
+            }
+            ref_runs.push(run);
+            paths.push(p);
+        }
+
+        let got = fit_pattern(&paths, false)
+            .unwrap()
+            .expect("dispersion estimable");
+        let want_dt = median(&mut ref_spacings);
+        let (want_phi, want_used, want_elig) = dispersion_label_free(&ref_runs).unwrap();
+        assert_eq!(got.phi.to_bits(), want_phi.to_bits());
+        assert_eq!(got.dt.to_bits(), want_dt.to_bits());
+        assert_eq!(got.n_cells, want_used);
+        assert_eq!(got.n_cells_eligible, want_elig);
+        assert_eq!(got.observed.len(), ref_obs.len());
+        for (c, want_set) in &ref_obs {
+            assert!(got.observed.candidate_slice(*c).is_some(), "cid {c}");
+            for nm in ref_names.keys() {
+                assert_eq!(
+                    got.observed.contains(*c, nm),
+                    want_set.contains(nm),
+                    "cid {c} frag {nm}"
+                );
+            }
+        }
+        assert!(got.observed.contains(5000, "f4"));
+        assert!(!got.observed.contains(5000, "f5"));
+        assert_eq!(got.observed.candidate_slice(6000), Some(&[][..]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fit_pattern_short_circuits_under_min_runs_while_checking_schema() {
+        use mumdia_io::table::{write_table, Col};
+        let dir = std::env::temp_dir().join(format!("mumdia_qp_short_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_v6 = |name: &str| {
+            let p = dir.join(name).to_string_lossy().into_owned();
+            write_table(
+                &p,
+                vec![
+                    Col::U32("candidate_id".into(), vec![1]),
+                    Col::Str("fragment_name".into(), vec!["f0".into()]),
+                    Col::F64("pattern_area".into(), vec![10.0]),
+                    Col::Bool("observed".into(), vec![true]),
+                    Col::ListF32("window_rt".into(), vec![vec![1.0, 2.0]]),
+                ],
+            )
+            .unwrap();
+            p
+        };
+        let v6a = make_v6("v6a.parquet");
+        let v6b = make_v6("v6b.parquet");
+        assert_eq!(fit_pattern(&[], false).unwrap(), None);
+        assert_eq!(
+            fit_pattern(std::slice::from_ref(&v6a), false).unwrap(),
+            None
+        );
+        assert_eq!(fit_pattern(&[v6a, v6b], false).unwrap(), None);
+
+        let v1 = dir.join("v1.parquet").to_string_lossy().into_owned();
+        write_table(
+            &v1,
+            vec![
+                Col::U32("candidate_id".into(), vec![1]),
+                Col::Str("fragment_name".into(), vec!["f0".into()]),
+                Col::F64("quantity".into(), vec![10.0]),
+            ],
+        )
+        .unwrap();
+        let err = format!("{:#}", fit_pattern(&[v1], false).unwrap_err());
+        assert!(err.contains("pattern_area") && err.contains("v6"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn ref_top_order(p: &[f64], ok: &[bool], k: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..p.len()).filter(|&i| ok[i]).collect();
+        order.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+        order.truncate(k);
+        order
+    }
+
+    fn ref_top_mask(p: &[f64], ok: &[bool], k: usize) -> Vec<bool> {
+        let mut m = vec![false; p.len()];
+        for i in ref_top_order(p, ok, k) {
+            m[i] = true;
+        }
+        m
+    }
+
+    fn ref_pattern_intensity(pred: &[f32]) -> Vec<f64> {
+        pred.iter()
+            .map(|&v| {
+                let v = v as f64;
+                let v = if v.is_nan() { 0.0 } else { v };
+                v.powf(PATTERN_GAMMA)
+            })
+            .collect()
+    }
+
+    fn ref_trapezoid_weights(rt: &[f64]) -> Vec<f64> {
+        let n = rt.len();
+        let mut w = vec![0.0f64; n];
+        let finite: Vec<bool> = rt.iter().map(|r| r.is_finite()).collect();
+        for c in 0..n.saturating_sub(1) {
+            let dt = if finite[c] && finite[c + 1] {
+                rt[c + 1] - rt[c]
+            } else {
+                0.0
+            };
+            w[c] += 0.5 * dt;
+            w[c + 1] += 0.5 * dt;
+        }
+        if finite.iter().filter(|&&f| f).count() == 1 {
+            for (wi, &f) in w.iter_mut().zip(&finite) {
+                *wi = if f { 1.0 } else { 0.0 };
+            }
+        }
+        w
+    }
+
+    fn ref_huber_weight(x: f64, mu: f64, var: f64, h: f64, two_sided: bool) -> f64 {
+        let r = (x - mu) / var.sqrt();
+        if r.is_nan() {
+            return 1.0;
+        }
+        let ra = if two_sided { r.abs() } else { r.max(0.0) };
+        if ra > h {
+            h / ra.max(1e-300)
+        } else {
+            1.0
+        }
+    }
+
+    fn reference_pattern_quantity(
+        inp: &PatternInput,
+        phi: f64,
+        phi_cell: f64,
+        profile: bool,
+        floor: f64,
+        two_sided: bool,
+    ) -> PatternQuantity {
+        let nt = inp.rt.len();
+        let nf = inp.pred.len();
+        let p = ref_pattern_intensity(inp.pred);
+        let ok: Vec<bool> = (0..nf).map(|f| p[f] > 0.0 && inp.eligible[f]).collect();
+        let sel = ref_top_mask(&p, &ok, PATTERN_FRAGMENTS);
+        let n_sel = sel.iter().filter(|&&s| s).count();
+        if n_sel == 0 {
+            return (None, 0, "no_pattern_fragments");
+        }
+        let mut scale = 0.0f64;
+        for (f, &on) in ref_top_mask(&p, &ok, PATTERN_SCALE_FRAGMENTS)
+            .iter()
+            .enumerate()
+        {
+            if on {
+                scale += p[f];
+            }
+        }
+        let pp: Vec<f64> = (0..nf).map(|f| if sel[f] { p[f] } else { 0.0 }).collect();
+        let tm: Vec<bool> = inp.rt.iter().map(|r| r.is_finite()).collect();
+        let tw = ref_trapezoid_weights(inp.rt);
+        let fit: Vec<bool> = (0..nf)
+            .map(|f| sel[f] && !inp.masked.get(f).copied().unwrap_or(false))
+            .collect();
+        if !fit.iter().any(|&b| b) {
+            return (None, n_sel, "no_belonging_pattern_fragments");
+        }
+        let mut w = vec![0.0f64; nf * nt];
+        for f in 0..nf {
+            for t in 0..nt {
+                if fit[f] && tm[t] {
+                    w[f * nt + t] = 1.0;
+                }
+            }
+        }
+        let mut g = vec![0.0f64; nt];
+        for it in 0..=PATTERN_ITERATIONS {
+            for t in 0..nt {
+                let (mut den, mut num) = (0.0f64, 0.0f64);
+                for f in 0..nf {
+                    den += w[f * nt + t] * pp[f];
+                    num += w[f * nt + t] * inp.x[f * nt + t];
+                }
+                g[t] = if den > 0.0 { num / den } else { 0.0 };
+            }
+            if it == PATTERN_ITERATIONS {
+                break;
+            }
+            for f in 0..nf {
+                for t in 0..nt {
+                    let i = f * nt + t;
+                    w[i] = if fit[f] && tm[t] {
+                        let mu = pp[f] * g[t];
+                        ref_huber_weight(
+                            inp.x[i],
+                            mu,
+                            noise_var(mu, phi_cell, floor),
+                            PATTERN_HUBER,
+                            two_sided,
+                        )
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        }
+        let finish = |v: f64| -> PatternQuantity {
+            let q = v * scale;
+            if q.is_finite() && q > 0.0 {
+                (Some(q), n_sel, "quantified")
+            } else {
+                (None, n_sel, "nonpositive_pattern_fit")
+            }
+        };
+        if profile {
+            return finish(weighted_area(&g, &tw));
+        }
+        let mut a = vec![0.0f64; nf];
+        let mut row = vec![0.0f64; nt];
+        for f in 0..nf {
+            for t in 0..nt {
+                let xi = inp.x[f * nt + t];
+                row[t] = if fit[f] && tm[t] {
+                    let mu = pp[f] * g[t];
+                    xi.min(mu + PATTERN_HUBER * noise_var(mu, phi_cell, floor).sqrt())
+                } else {
+                    xi
+                };
+            }
+            a[f] = if fit[f] {
+                weighted_area(&row, &tw)
+            } else {
+                0.0
+            };
+        }
+        let mut wf: Vec<f64> = fit.iter().map(|&s| if s { 1.0 } else { 0.0 }).collect();
+        let mut c = f64::NAN;
+        for it in 0..=PATTERN_ITERATIONS {
+            let (mut sp, mut sa) = (0.0f64, 0.0f64);
+            for f in 0..nf {
+                sp += wf[f] * pp[f];
+                sa += wf[f] * a[f];
+            }
+            c = if sp > 0.0 { sa / sp } else { f64::NAN };
+            if it == PATTERN_ITERATIONS {
+                break;
+            }
+            let cc = if c.is_nan() { 0.0 } else { c };
+            for f in 0..nf {
+                wf[f] = if fit[f] {
+                    let mu = cc * pp[f];
+                    ref_huber_weight(
+                        a[f],
+                        mu,
+                        noise_var(mu, phi, floor),
+                        PATTERN_HUBER,
+                        two_sided,
+                    )
+                } else {
+                    0.0
+                };
+            }
+        }
+        finish(c)
+    }
+
+    #[test]
+    fn pattern_quantity_stack_fused_is_bit_identical_to_reference() {
+        let mut state = 0x243F_6A88_85A3_08D3u64;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let u01 = |u: u64| -> f64 { (u >> 11) as f64 / (1u64 << 53) as f64 };
+        let pred_specials = [
+            0.0f32,
+            -0.0,
+            -1.5,
+            f32::NAN,
+            f32::from_bits(1),
+            f32::MAX,
+            0.5,
+            0.5,
+            1.0,
+        ];
+        let check = |label: &str, inp: &PatternInput, phi: f64, phi_cell: f64| {
+            let got_tw = trapezoid_weights(inp.rt);
+            let want_tw = ref_trapezoid_weights(inp.rt);
+            assert_eq!(
+                got_tw.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want_tw.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label}: trapezoid_weights mismatch"
+            );
+            for profile in [false, true] {
+                for two_sided in [false, true] {
+                    for floor in [0.5, 1.0] {
+                        let (gq, gn, gs) =
+                            pattern_quantity(inp, phi, phi_cell, profile, floor, two_sided);
+                        let (wq, wn, ws) = reference_pattern_quantity(
+                            inp, phi, phi_cell, profile, floor, two_sided,
+                        );
+                        assert_eq!(
+                            (gq.map(f64::to_bits), gn, gs),
+                            (wq.map(f64::to_bits), wn, ws),
+                            "{label} profile={profile} two_sided={two_sided} floor={floor}"
+                        );
+                    }
+                }
+            }
+        };
+
+        let mut cases = 0usize;
+        for &nf in &[0usize, 1, 3, 10, 11, 24, 40] {
+            for &nt in &[0usize, 1, 2, 5, 9, 41] {
+                for rep in 0..5usize {
+                    let pred: Vec<f32> = (0..nf)
+                        .map(|f| match (rep, next_u64() % 10) {
+                            (0, 0..=4) => {
+                                pred_specials[(next_u64() as usize) % pred_specials.len()]
+                            }
+                            (1, _) => ((f % 4) as f32) * 0.25,
+                            (2, 0) => f32::from_bits(1),
+                            (2, 1) => 0.0,
+                            _ => (u01(next_u64()) * 10.0) as f32,
+                        })
+                        .collect();
+                    let eligible: Vec<bool> = (0..nf)
+                        .map(|_| match rep {
+                            3 => false,
+                            4 => next_u64() % 3 != 0,
+                            _ => next_u64() % 5 != 0,
+                        })
+                        .collect();
+                    let masked: Vec<bool> = match rep {
+                        0 => Vec::new(),
+                        1 => (0..nf).map(|f| f < 1).collect(),
+                        2 => (0..nf).map(|f| f < 3).collect(),
+                        3 => vec![true; nf],
+                        _ => (0..nf).map(|_| next_u64() % 4 == 0).collect(),
+                    };
+                    let mut rt: Vec<f64> = Vec::with_capacity(nt);
+                    let mut t_acc = 10.0f64;
+                    for t in 0..nt {
+                        let v = match rep {
+                            0 if t == 0 || t + 1 == nt => f64::NAN,
+                            1 => {
+                                if t == nt / 2 {
+                                    5.0
+                                } else {
+                                    f64::NAN
+                                }
+                            }
+                            2 => f64::NAN,
+                            3 if t % 3 == 1 => t_acc,
+                            4 if t == 0 => -0.0,
+                            4 if t == 1 => 0.0,
+                            _ if next_u64() % 7 == 0 => f64::NAN,
+                            _ => {
+                                t_acc += 0.5 + u01(next_u64());
+                                t_acc
+                            }
+                        };
+                        rt.push(v);
+                    }
+                    let phi = [1e-12, 1.0, 1e6][rep % 3];
+                    let phi_cell = [1e-12, 0.5, 1e6][(rep + 1) % 3];
+                    let mut x = vec![0.0f64; nf * nt];
+                    if rep != 2 {
+                        for f in 0..nf {
+                            for t in 0..nt {
+                                x[f * nt + t] = match next_u64() % 6 {
+                                    0 => 0.0,
+                                    1 => (u01(next_u64()) * 5.0).max(0.0),
+                                    2 => (u01(next_u64()) * 500.0).max(0.0),
+                                    _ => u01(next_u64()) * 50.0,
+                                };
+                            }
+                        }
+                    }
+                    let inp = PatternInput {
+                        x: &x,
+                        rt: &rt,
+                        pred: &pred,
+                        eligible: &eligible,
+                        masked: &masked,
+                    };
+                    check(&format!("nf={nf} nt={nt} rep={rep}"), &inp, phi, phi_cell);
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases >= 200);
+
+        // Explicit boundary stress for `huber_weight_fast` and winsorization.
+        let mu = 100.0f64;
+        for &phi in &[1e-12, 1.0, 1e6] {
+            for &floor in &[0.5, 1.0] {
+                let var = noise_var(mu, phi, floor);
+                let sd = var.sqrt();
+                let hsd = PATTERN_HUBER * sd;
+                let edge_x = [
+                    0.0,
+                    -0.0,
+                    mu - hsd * 2.0,
+                    mu - hsd,
+                    mu - sd,
+                    mu,
+                    f64::from_bits(mu.to_bits() + 1),
+                    mu + sd * 0.5,
+                    f64::from_bits((mu + hsd).to_bits() - 1),
+                    mu + hsd,
+                    f64::from_bits((mu + hsd).to_bits() + 1),
+                    mu + hsd * 2.0,
+                ];
+                for &two_sided in &[false, true] {
+                    for &xv in &edge_x {
+                        assert_eq!(
+                            huber_weight_fast(xv, mu, var, two_sided).to_bits(),
+                            ref_huber_weight(xv, mu, var, PATTERN_HUBER, two_sided).to_bits(),
+                            "huber phi={phi} floor={floor} two_sided={two_sided} xv={xv}"
+                        );
+                    }
+                }
+                if floor == 1.0 {
+                    let n_x = edge_x.len();
+                    let pred = [1.0f32, 0.9, 0.8, 0.7];
+                    let eligible = [true; 4];
+                    let rt: Vec<f64> = (0..n_x).map(|t| 10.0 + t as f64).collect();
+                    let mut x = vec![0.0f64; 4 * n_x];
+                    for f in 0..4 {
+                        let pf = (pred[f] as f64).powf(PATTERN_GAMMA);
+                        for (t, &ex) in edge_x.iter().enumerate() {
+                            x[f * n_x + t] = pf * ex;
+                        }
+                    }
+                    let inp = PatternInput {
+                        x: &x,
+                        rt: &rt,
+                        pred: &pred,
+                        eligible: &eligible,
+                        masked: &[],
+                    };
+                    check(&format!("boundary phi={phi}"), &inp, phi, phi);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_predicted_slots_and_pattern_fragments_match_sort_reference() {
+        let mut state = 0xB7E1_5162_8AED_2A6Au64;
+        let mut next = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let specials = [
+            0.0f32,
+            -0.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            1.0,
+            1.0,
+            2.5,
+        ];
+        for len in [0usize, 1, 3, 6, 10, 16, 20, 35] {
+            let preds: Vec<f32> = (0..len)
+                .map(|_| {
+                    if next() % 2 == 0 {
+                        specials[(next() as usize) % specials.len()]
+                    } else {
+                        ((next() >> 40) as f32) * 0.01 - 50.0
+                    }
+                })
+                .collect();
+            let mut full: Vec<usize> = (0..len).filter(|&i| preds[i].is_finite()).collect();
+            full.sort_by(|&a, &b| preds[b].total_cmp(&preds[a]).then(a.cmp(&b)));
+            for &n in &[0usize, 1, 3, 6, 10, 16, 20] {
+                let mut want = full.clone();
+                want.truncate(n);
+                want.sort_unstable();
+                assert_eq!(
+                    top_predicted_slots(&preds, n),
+                    want,
+                    "top_predicted_slots len={len} n={n}"
+                );
+            }
+            // Exclude NEG_INFINITY for pattern_fragments (positive finite intensities + +inf).
+            let pos_preds: Vec<f32> = preds
+                .iter()
+                .map(|&v| if v == f32::NEG_INFINITY { -1.0 } else { v })
+                .collect();
+            let eligible: Vec<bool> = (0..len).map(|_| next() % 3 != 0).collect();
+            let p = ref_pattern_intensity(&pos_preds);
+            let ok: Vec<bool> = (0..len).map(|f| p[f] > 0.0 && eligible[f]).collect();
+            assert_eq!(
+                pattern_fragments(&pos_preds, &eligible),
+                ref_top_order(&p, &ok, PATTERN_FRAGMENTS),
+                "pattern_fragments len={len}"
+            );
+        }
+
+        let m_specials = [
+            0.0f64,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            1.0,
+            2.0,
+            -3.0,
+        ];
+        for len in 0..=5usize {
+            if len == 0 {
+                assert_eq!(
+                    median_in_place_or(&mut [], -7.0).to_bits(),
+                    (-7.0f64).to_bits()
+                );
+                continue;
+            }
+            for _ in 0..40 {
+                let mut a: Vec<f64> = (0..len)
+                    .map(|_| {
+                        if next() % 2 == 0 {
+                            m_specials[(next() as usize) % m_specials.len()]
+                        } else {
+                            ((next() >> 11) as f64 / (1u64 << 53) as f64) * 10.0 - 5.0
+                        }
+                    })
+                    .collect();
+                let mut b = a.clone();
+                assert_eq!(
+                    median_in_place_or(&mut a, f64::NAN).to_bits(),
+                    crate::stats::median_or(&mut b, f64::NAN).to_bits(),
+                    "median_in_place_or len={len}"
+                );
+            }
+        }
+        assert_eq!(
+            median_in_place_or(&mut [-0.0, 0.0], f64::NAN).to_bits(),
+            0.0f64.to_bits()
+        );
+        assert_eq!(
+            median_in_place_or(&mut [-0.0, -0.0, 0.0], f64::NAN).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            median_in_place_or(&mut [0.0, -0.0, 0.0], f64::NAN).to_bits(),
+            0.0f64.to_bits()
+        );
     }
 }

@@ -30,6 +30,7 @@
 //! fitted on the top quarter it was 1.40, against 1.29 fitted on the synthesised peptides
 //! alone.
 
+use rayon::prelude::*;
 use serde::Serialize;
 
 use super::{model, status, PeakResult, RunAnalysis, Temperature};
@@ -90,7 +91,9 @@ pub(crate) struct Fit {
 /// One peak the fit may use.
 pub(crate) struct CalPeak<'a> {
     pub ll: &'a [f64],
-    pub hyps: &'a [Vec<usize>],
+    pub max_ll: f64,
+    pub hyps_flat: &'a [u16],
+    pub k: usize,
     pub on_decoy: &'a [bool],
     pub n_slots: usize,
     /// Of the placements a wrong call can land on, the share off and the share on the decoy
@@ -102,6 +105,12 @@ pub(crate) struct CalPeak<'a> {
     /// The factor on the temperature for this peak: 1 for a run's peak, the square root of
     /// the runs summed for a consensus peak, whose log-likelihoods grow with them.
     pub scale: f64,
+}
+
+/// Maximum log-likelihood in `ll` (`NEG_INFINITY` when empty).
+#[inline]
+pub(crate) fn max_ll_of(ll: &[f64]) -> f64 {
+    ll.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
 }
 
 /// Whether a scored peak may enter the population: a choice of site, the population of the
@@ -125,7 +134,9 @@ impl<'a> CalPeak<'a> {
         let (wrong_real, wrong_decoy) = res.error_shares();
         CalPeak {
             ll,
-            hyps: &res.hyps,
+            max_ll: max_ll_of(ll),
+            hyps_flat: &res.hyps_flat,
+            k: res.k as usize,
             on_decoy: &res.on_decoy,
             n_slots,
             wrong_real,
@@ -163,18 +174,32 @@ pub(crate) fn fit_runs(runs: &[&RunAnalysis], prior: f64) -> Temperature {
 /// binomial variance among the real calls. A call's error is one minus the posterior of its
 /// placement, the unit the decoy residue counts in: a call is a decoy win when any of its
 /// sites is on the decoy residue. For a single site that is one minus the site probability.
-fn tally(peaks: &[&CalPeak], t: f64) -> (usize, usize, f64, f64) {
+fn tally_with(
+    peaks: &[&CalPeak],
+    t: f64,
+    w: &mut Vec<f64>,
+    sp: &mut Vec<f64>,
+) -> (usize, usize, f64, f64) {
     let (mut real, mut decoy, mut err, mut var) = (0usize, 0usize, 0.0f64, 0.0f64);
     for p in peaks {
-        let c = model::call(p.ll, p.hyps, p.n_slots, t * p.scale);
-        if c.min_site_prob < CAL_THRESHOLD {
+        let (best, best_post, min_site_prob) = model::call_tally_flat_into(
+            p.ll,
+            p.max_ll,
+            p.hyps_flat,
+            p.k,
+            p.n_slots,
+            t * p.scale,
+            w,
+            sp,
+        );
+        if min_site_prob < CAL_THRESHOLD {
             continue;
         }
-        if p.on_decoy[c.best] {
+        if p.on_decoy[best] {
             decoy += 1;
         } else {
             real += 1;
-            let q = 1.0 - c.post[c.best];
+            let q = 1.0 - best_post;
             err += q;
             var += q * (1.0 - q);
         }
@@ -182,22 +207,29 @@ fn tally(peaks: &[&CalPeak], t: f64) -> (usize, usize, f64, f64) {
     (real, decoy, err, var)
 }
 
+#[cfg(test)]
+fn tally(peaks: &[&CalPeak], t: f64) -> (usize, usize, f64, f64) {
+    let (mut w, mut sp) = (Vec::new(), Vec::new());
+    tally_with(peaks, t, &mut w, &mut sp)
+}
+
 /// Fit the temperature on the population of `peaks` (see the module documentation): the grid
 /// point of least objective, ties to the one nearest the prior.
 pub(crate) fn fit(peaks: &[CalPeak], prior: f64) -> Fit {
     // the population: the top SUBSET_SHARE by share of site-determining ions present
     let mut shares: Vec<f64> = peaks.iter().map(|p| p.sdi_share).collect();
-    shares.sort_by(|a, b| crate::stats::cmp_desc_nan_last_f64(*a, *b));
     let cut = if shares.is_empty() {
         0.0
     } else {
         let k = ((shares.len() as f64 * SUBSET_SHARE).ceil() as usize).clamp(1, shares.len());
-        shares[k - 1]
+        let (_, &mut val, _) = shares
+            .select_nth_unstable_by(k - 1, |a, b| crate::stats::cmp_desc_nan_last_f64(*a, *b));
+        val
     };
     let pop: Vec<&CalPeak> = peaks.iter().filter(|p| p.sdi_share >= cut).collect();
     let ratio = super::placement_ratio(pop.iter().map(|p| (p.wrong_real, p.wrong_decoy)));
-    let at = |t: f64| {
-        let (real, decoy, err, var) = tally(&pop, t);
+    let at = |t: f64, w: &mut Vec<f64>, sp: &mut Vec<f64>| {
+        let (real, decoy, err, var) = tally_with(&pop, t, w, sp);
         let e_decoy = decoy as f64 * ratio;
         let chi = if ratio.is_finite() {
             (err - e_decoy).powi(2) / (ratio * ratio * (decoy as f64 + 1.0) + var).max(1e-9)
@@ -207,7 +239,8 @@ pub(crate) fn fit(peaks: &[CalPeak], prior: f64) -> Fit {
         (chi, real, decoy, err, e_decoy)
     };
     let ln_prior = prior.ln();
-    let v0 = at(prior);
+    let (mut w0, mut sp0) = (Vec::new(), Vec::new());
+    let v0 = at(prior, &mut w0, &mut sp0);
     let z_at_prior = v0.0.sqrt();
     if z_at_prior <= GATE_Z {
         return Fit {
@@ -225,20 +258,29 @@ pub(crate) fn fit(peaks: &[CalPeak], prior: f64) -> Fit {
             fitted: false,
         };
     }
-    let mut best: Option<GridPoint> = None;
     let steps = ((LN_T_MAX.max(ln_prior + LN_T_MAX) - LN_T_MIN) / GRID_STEP).round() as usize;
-    for k in 0..=steps {
-        let ln_t = LN_T_MIN + k as f64 * GRID_STEP;
-        let v = at(ln_t.exp());
-        let obj = v.0 + (ln_t - ln_prior).powi(2) / (SIGMA * SIGMA);
+    let points: Vec<GridPoint> = (0..=steps)
+        .into_par_iter()
+        .map_init(
+            || (Vec::new(), Vec::new()),
+            |(w, sp), k| {
+                let ln_t = LN_T_MIN + k as f64 * GRID_STEP;
+                let v = at(ln_t.exp(), w, sp);
+                let obj = v.0 + (ln_t - ln_prior).powi(2) / (SIGMA * SIGMA);
+                (obj, ln_t, v)
+            },
+        )
+        .collect();
+    let mut best: Option<GridPoint> = None;
+    for gp in points {
         let better = match &best {
             None => true,
             Some((o, l, _)) => {
-                obj < *o || (obj == *o && (ln_t - ln_prior).abs() < (l - ln_prior).abs())
+                gp.0 < *o || (gp.0 == *o && (gp.1 - ln_prior).abs() < (l - ln_prior).abs())
             }
         };
         if better {
-            best = Some((obj, ln_t, v));
+            best = Some(gp);
         }
     }
     let (_, ln_t, v) = best.expect("the grid is not empty");
@@ -266,7 +308,7 @@ mod tests {
     /// with a third, decoy, placement; `wrong` of them have the decoy on top. The peaks stand
     /// for three real positions and one decoy position (two wrong real placements per decoy
     /// placement); the third real placement, never the best, is left out of the lists.
-    fn population(n: usize, margin: f64, wrong: usize) -> (Vec<Vec<f64>>, Vec<Vec<Vec<usize>>>) {
+    fn population(n: usize, margin: f64, wrong: usize) -> (Vec<Vec<f64>>, Vec<Vec<u16>>) {
         let mut ll = Vec::new();
         let mut hyps = Vec::new();
         for i in 0..n {
@@ -275,14 +317,14 @@ mod tests {
             } else {
                 ll.push(vec![margin, 0.0, -margin]);
             }
-            hyps.push(vec![vec![1], vec![3], vec![5]]);
+            hyps.push(vec![1u16, 3, 5]);
         }
         (ll, hyps)
     }
 
     fn peaks<'a>(
         ll: &'a [Vec<f64>],
-        hyps: &'a [Vec<Vec<usize>>],
+        hyps: &'a [Vec<u16>],
         dec: &'a [bool],
         share: impl Fn(usize) -> f64,
     ) -> Vec<CalPeak<'a>> {
@@ -291,7 +333,9 @@ mod tests {
             .enumerate()
             .map(|(i, (l, h))| CalPeak {
                 ll: l,
-                hyps: h,
+                max_ll: max_ll_of(l),
+                hyps_flat: h,
+                k: 1,
                 on_decoy: dec,
                 n_slots: 8,
                 wrong_real: 2.0 / 3.0,
@@ -429,5 +473,206 @@ mod tests {
         // all of them: the junk's decoy wins push the temperature up
         let g = fit(&peaks(&ll, &hyps, &dec, |_| 0.5), 1.0);
         assert!(g.temperature > 1.5, "{g:?}");
+    }
+
+    /// Naive sequential reference matching the pre-T3D-2 `fit` implementation.
+    fn fit_sequential_ref(peaks: &[CalPeak], prior: f64) -> Fit {
+        let mut shares: Vec<f64> = peaks.iter().map(|p| p.sdi_share).collect();
+        shares.sort_by(|a, b| crate::stats::cmp_desc_nan_last_f64(*a, *b));
+        let cut = if shares.is_empty() {
+            0.0
+        } else {
+            let k = ((shares.len() as f64 * SUBSET_SHARE).ceil() as usize).clamp(1, shares.len());
+            shares[k - 1]
+        };
+        let pop: Vec<&CalPeak> = peaks.iter().filter(|p| p.sdi_share >= cut).collect();
+        let ratio =
+            super::super::placement_ratio(pop.iter().map(|p| (p.wrong_real, p.wrong_decoy)));
+        let at = |t: f64| {
+            let (mut real, mut decoy, mut err, mut var) = (0usize, 0usize, 0.0f64, 0.0f64);
+            for p in &pop {
+                let hyps: Vec<Vec<usize>> = p
+                    .hyps_flat
+                    .chunks_exact(p.k)
+                    .map(|h| h.iter().map(|&x| x as usize).collect())
+                    .collect();
+                let c = model::call(p.ll, &hyps, p.n_slots, t * p.scale);
+                if c.min_site_prob < CAL_THRESHOLD {
+                    continue;
+                }
+                if p.on_decoy[c.best] {
+                    decoy += 1;
+                } else {
+                    real += 1;
+                    let q = 1.0 - c.post[c.best];
+                    err += q;
+                    var += q * (1.0 - q);
+                }
+            }
+            let e_decoy = decoy as f64 * ratio;
+            let chi = if ratio.is_finite() {
+                (err - e_decoy).powi(2) / (ratio * ratio * (decoy as f64 + 1.0) + var).max(1e-9)
+            } else {
+                0.0
+            };
+            (chi, real, decoy, err, e_decoy)
+        };
+        let ln_prior = prior.ln();
+        let v0 = at(prior);
+        let z_at_prior = v0.0.sqrt();
+        if z_at_prior <= GATE_Z {
+            return Fit {
+                temperature: prior,
+                prior,
+                eligible: peaks.len(),
+                peaks: pop.len(),
+                sdi_share_cut: cut,
+                real_calls: v0.1,
+                decoy_calls: v0.2,
+                model_errors: v0.3,
+                decoy_errors: v0.4,
+                ratio,
+                z_at_prior,
+                fitted: false,
+            };
+        }
+        let mut best: Option<GridPoint> = None;
+        let steps = ((LN_T_MAX.max(ln_prior + LN_T_MAX) - LN_T_MIN) / GRID_STEP).round() as usize;
+        for k in 0..=steps {
+            let ln_t = LN_T_MIN + k as f64 * GRID_STEP;
+            let v = at(ln_t.exp());
+            let obj = v.0 + (ln_t - ln_prior).powi(2) / (SIGMA * SIGMA);
+            let better = match &best {
+                None => true,
+                Some((o, l, _)) => {
+                    obj < *o || (obj == *o && (ln_t - ln_prior).abs() < (l - ln_prior).abs())
+                }
+            };
+            if better {
+                best = Some((obj, ln_t, v));
+            }
+        }
+        let (_, ln_t, v) = best.expect("the grid is not empty");
+        Fit {
+            temperature: ln_t.exp(),
+            prior,
+            eligible: peaks.len(),
+            peaks: pop.len(),
+            sdi_share_cut: cut,
+            real_calls: v.1,
+            decoy_calls: v.2,
+            model_errors: v.3,
+            decoy_errors: v.4,
+            ratio,
+            z_at_prior,
+            fitted: true,
+        }
+    }
+
+    #[test]
+    fn fit_parallel_and_select_nth_match_sequential_bit_for_bit() {
+        let dec1 = [false, false, true];
+        let dec2 = [false, false, false, true, true, true];
+        let hyps1: Vec<u16> = vec![1, 3, 5];
+        let hyps2: Vec<u16> = vec![1, 3, 1, 5, 1, 7, 3, 5, 3, 7, 5, 7];
+        let mut lls: Vec<Vec<f64>> = Vec::new();
+        for i in 0..160usize {
+            if i % 2 == 0 {
+                if i % 3 == 0 {
+                    lls.push(vec![0.0, -4.0, 45.0]);
+                } else {
+                    lls.push(vec![45.0 + (i % 3) as f64 * 0.5, 0.0, -4.0]);
+                }
+            } else if i % 3 == 0 {
+                lls.push(vec![0.0, 0.2, 0.5, 0.1, 0.3, 45.0]);
+            } else {
+                lls.push(vec![45.0, 0.4, 0.2, 0.1, 0.0, -3.0]);
+            }
+        }
+        let build_peaks = || -> Vec<CalPeak<'_>> {
+            lls.iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let sdi_share = ((i * 3) % 7) as f64 / 6.0;
+                    if i % 2 == 0 {
+                        CalPeak {
+                            ll: l,
+                            max_ll: max_ll_of(l),
+                            hyps_flat: &hyps1,
+                            k: 1,
+                            on_decoy: &dec1,
+                            n_slots: 8,
+                            wrong_real: 2.0 / 3.0,
+                            wrong_decoy: 1.0 / 3.0,
+                            sdi_share,
+                            scale: if i % 4 == 0 { 1.0 } else { 2.0f64.sqrt() },
+                        }
+                    } else {
+                        CalPeak {
+                            ll: l,
+                            max_ll: max_ll_of(l),
+                            hyps_flat: &hyps2,
+                            k: 2,
+                            on_decoy: &dec2,
+                            n_slots: 9,
+                            wrong_real: 2.0 / 5.0,
+                            wrong_decoy: 3.0 / 5.0,
+                            sdi_share,
+                            scale: if i % 3 == 0 { 1.0 } else { 3.0f64.sqrt() },
+                        }
+                    }
+                })
+                .collect()
+        };
+        let assert_same = |got: &Fit, want: &Fit, label: &str| {
+            assert_eq!(got.fitted, want.fitted, "{label}");
+            assert_eq!(got.eligible, want.eligible, "{label}");
+            assert_eq!(got.peaks, want.peaks, "{label}");
+            assert_eq!(got.real_calls, want.real_calls, "{label}");
+            assert_eq!(got.decoy_calls, want.decoy_calls, "{label}");
+            assert_eq!(
+                got.temperature.to_bits(),
+                want.temperature.to_bits(),
+                "{label}"
+            );
+            assert_eq!(
+                got.sdi_share_cut.to_bits(),
+                want.sdi_share_cut.to_bits(),
+                "{label}"
+            );
+            assert_eq!(
+                got.model_errors.to_bits(),
+                want.model_errors.to_bits(),
+                "{label}"
+            );
+            assert_eq!(
+                got.decoy_errors.to_bits(),
+                want.decoy_errors.to_bits(),
+                "{label}"
+            );
+            assert_eq!(got.ratio.to_bits(), want.ratio.to_bits(), "{label}");
+            assert_eq!(
+                got.z_at_prior.to_bits(),
+                want.z_at_prior.to_bits(),
+                "{label}"
+            );
+        };
+        let cohort = build_peaks();
+        for prior in [1.0, 9.0] {
+            let want = fit_sequential_ref(&cohort, prior);
+            assert!(want.fitted, "cohort must clear GATE_Z for prior={prior}");
+            let got1 = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap()
+                .install(|| fit(&cohort, prior));
+            let got4 = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap()
+                .install(|| fit(&cohort, prior));
+            assert_same(&got1, &want, &format!("1-thread prior={prior}"));
+            assert_same(&got4, &want, &format!("4-thread prior={prior}"));
+        }
     }
 }

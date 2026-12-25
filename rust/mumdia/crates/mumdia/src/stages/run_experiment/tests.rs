@@ -530,3 +530,630 @@ fn a_run_that_identified_nothing_yields_an_empty_table_not_an_error() {
     assert_eq!(Table::read(&outs[0]).unwrap().nrows, 2);
     assert_eq!(Table::read(&outs[1]).unwrap().nrows, 0);
 }
+
+#[test]
+fn first_pass_w_im_rejects_non_positive_and_non_finite() {
+    let p = tmp("first_pass_w_im.json");
+    std::fs::write(&p, br#"{"w_im": 0.035}"#).unwrap();
+    assert_eq!(first_pass_w_im(&p), Some(0.035));
+    for bad in [
+        br#"{"w_im": 0.0}"#.as_slice(),
+        br#"{"w_im": -0.01}"#.as_slice(),
+        br#"{}"#.as_slice(),
+        br#"not json"#.as_slice(),
+    ] {
+        std::fs::write(&p, bad).unwrap();
+        assert_eq!(
+            first_pass_w_im(&p),
+            None,
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn has_any_decoy_short_circuits_and_detects_absence() {
+    let targets_only = tmp("targets_only.parquet");
+    write_table(
+        &targets_only,
+        vec![Col::Str(
+            "label".into(),
+            vec!["target".into(), "target".into()],
+        )],
+    )
+    .unwrap();
+    assert!(!has_any_decoy(&targets_only).unwrap());
+
+    let with_decoy = tmp("with_decoy.parquet");
+    write_table(
+        &with_decoy,
+        vec![Col::Str(
+            "label".into(),
+            vec!["target".into(), "decoy".into(), "target".into()],
+        )],
+    )
+    .unwrap();
+    assert!(has_any_decoy(&with_decoy).unwrap());
+
+    let _ = std::fs::remove_file(&targets_only);
+    let _ = std::fs::remove_file(&with_decoy);
+}
+
+#[test]
+fn early_pass1_cleanup_respects_retain_tiers_inputs_and_fallback_safety() {
+    use mumdia_core::config::Retain;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    let root = tmp("early_pass1_cleanup");
+    let root_path = Path::new(&root);
+    let run_dir = format!("{root}/r0");
+    let run_dirs = vec![run_dir.clone()];
+    std::fs::create_dir_all(format!("{run_dir}/spectra")).unwrap();
+    std::fs::create_dir_all(format!("{root}/first_pass")).unwrap();
+    crate::retain::begin(root_path);
+
+    let touch = |p: &str| {
+        std::fs::write(p, b"data").unwrap();
+    };
+    for t in crate::retain::ROOT_INTERMEDIATE {
+        touch(&format!("{root}/{t}"));
+    }
+    for t in crate::retain::ROOT_LIBRARY {
+        touch(&format!("{root}/{t}"));
+    }
+    let first_scored = format!("{root}/first_pass/scored_combined.parquet");
+    touch(&first_scored);
+    for t in crate::retain::RUN_EVIDENCE {
+        touch(&format!("{run_dir}/{t}"));
+    }
+    let run_pin = format!("{run_dir}/run.pin");
+    let audit = format!("{run_dir}/candidate_audit.parquet");
+    let cal = format!("{run_dir}/cal.json");
+    let ms1 = format!("{run_dir}/spectra/spectra_ms1.parquet");
+    touch(&run_pin);
+    touch(&audit);
+    touch(&cal);
+    touch(&ms1);
+
+    let inputs: BTreeSet<String> = [
+        "peptides.parquet".to_string(),
+        "fragment_library_precursors.parquet".to_string(),
+    ]
+    .into_iter()
+    .collect();
+
+    // Retain::All leaves everything intact.
+    cleanup_pass1_unconditional_intermediates(Retain::All, &root, &run_dirs, &inputs);
+    cleanup_pass1_superseded_evidence(Retain::All, &root, &run_dirs, false, &inputs);
+    for t in crate::retain::ROOT_INTERMEDIATE {
+        assert!(Path::new(&format!("{root}/{t}")).exists(), "{t}");
+    }
+    for t in crate::retain::ROOT_LIBRARY {
+        assert!(Path::new(&format!("{root}/{t}")).exists(), "{t}");
+    }
+    for t in crate::retain::RUN_EVIDENCE {
+        assert!(Path::new(&format!("{run_dir}/{t}")).exists(), "{t}");
+    }
+    assert!(Path::new(&run_pin).exists());
+    assert!(Path::new(&audit).exists());
+    assert!(Path::new(&first_scored).exists());
+    assert!(Path::new(&cal).exists());
+    assert!(Path::new(&ms1).exists());
+
+    // Phase 1 under Retain::Evidence removes only unconditional intermediates not in inputs;
+    // all RUN_EVIDENCE, ROOT_LIBRARY, first_pass/scored_combined.parquet, cal.json stay.
+    cleanup_pass1_unconditional_intermediates(Retain::Evidence, &root, &run_dirs, &inputs);
+    assert!(Path::new(&format!("{root}/peptides.parquet")).exists());
+    assert!(!Path::new(&format!("{root}/peptidoforms.parquet")).exists());
+    assert!(!Path::new(&format!(
+        "{root}/fragment_library_precursors_deeplc.parquet"
+    ))
+    .exists());
+    assert!(!Path::new(&run_pin).exists());
+    assert!(!Path::new(&audit).exists());
+    for t in crate::retain::ROOT_LIBRARY {
+        assert!(Path::new(&format!("{root}/{t}")).exists(), "{t}");
+    }
+    for t in crate::retain::RUN_EVIDENCE {
+        assert!(Path::new(&format!("{run_dir}/{t}")).exists(), "{t}");
+    }
+    assert!(Path::new(&first_scored).exists());
+    assert!(Path::new(&cal).exists());
+    assert!(Path::new(&ms1).exists());
+
+    // Phase 2a under Retain::Evidence with library_input = true removes RUN_EVIDENCE while
+    // preserving ROOT_LIBRARY.
+    cleanup_pass1_superseded_evidence(Retain::Evidence, &root, &run_dirs, true, &inputs);
+    for t in crate::retain::RUN_EVIDENCE {
+        assert!(!Path::new(&format!("{run_dir}/{t}")).exists(), "{t}");
+    }
+    for t in crate::retain::ROOT_LIBRARY {
+        assert!(Path::new(&format!("{root}/{t}")).exists(), "{t}");
+    }
+    assert!(Path::new(&first_scored).exists());
+    assert!(Path::new(&cal).exists());
+
+    // Phase 2b with library_input = false removes FASTA-built ROOT_LIBRARY not in inputs.
+    cleanup_pass1_superseded_evidence(Retain::Evidence, &root, &run_dirs, false, &inputs);
+    assert!(Path::new(&format!("{root}/fragment_library_precursors.parquet")).exists());
+    assert!(!Path::new(&format!("{root}/fragment_library_fragments.parquet")).exists());
+    assert!(Path::new(&format!("{root}/peptides.parquet")).exists());
+    assert!(Path::new(&first_scored).exists());
+    assert!(Path::new(&cal).exists());
+
+    // Idempotent on repeat call: every removed path appears once in retain::plan.
+    cleanup_pass1_superseded_evidence(Retain::Evidence, &root, &run_dirs, false, &inputs);
+    let layout = crate::retain::Layout {
+        experiment: true,
+        runs: ["r0".to_string()].into_iter().collect(),
+        second_pass: true,
+        inputs,
+    };
+    let hashes = BTreeMap::new();
+    let planned = crate::retain::plan(root_path, Retain::Evidence, &layout, &hashes)
+        .unwrap()
+        .unwrap();
+    let paths: Vec<&str> = planned.removed.iter().map(|r| r.path.as_str()).collect();
+    let unique: BTreeSet<&str> = paths.iter().copied().collect();
+    assert_eq!(paths.len(), unique.len(), "duplicate entries: {paths:?}");
+    assert!(unique.contains("peptidoforms.parquet"));
+    assert!(unique.contains("fragment_library_precursors_deeplc.parquet"));
+    assert!(unique.contains("fragment_library_fragments.parquet"));
+    assert!(unique.contains("r0/run.pin"));
+    assert!(unique.contains("r0/candidate_audit.parquet"));
+    for t in crate::retain::RUN_EVIDENCE {
+        let rel = format!("r0/{t}");
+        assert!(unique.contains(rel.as_str()), "missing {rel}: {unique:?}");
+    }
+    assert!(!unique.contains("peptides.parquet"));
+    assert!(!unique.contains("fragment_library_precursors.parquet"));
+    // Early cleanup preserves `first_pass/scored_combined.parquet` on disk, while end-of-run
+    // `retain::plan` under Retain::Evidence removes `first_pass/` as Class::Intermediate.
+    assert!(unique.contains("first_pass/scored_combined.parquet"));
+    assert!(!unique.contains("r0/cal.json"));
+
+    crate::retain::begin(root_path);
+    let _ = std::fs::remove_dir_all(root_path);
+}
+
+#[test]
+fn estimate_overlap_bytes_scales_with_library_matcher_and_shards() {
+    const GIB: u64 = 1 << 30;
+    let base_fi = estimate_overlap_bytes_for(1_000, 10_000, true, false, 0, 32);
+    assert_eq!(base_fi, 56 * 1_000 + 12 * 10_000 + 9 * GIB);
+
+    let once_fi = estimate_overlap_bytes_for(1_000, 10_000, true, true, 0, 32);
+    assert_eq!(once_fi - base_fi, 2 * 10_000);
+
+    let bucketed = estimate_overlap_bytes_for(1_000, 10_000, false, true, 2, 64);
+    assert_eq!(bucketed, 56 * 1_000 + 28 * 10_000 + 5 * GIB);
+
+    let small_budget = estimate_overlap_bytes_for(10, 100, true, false, 0, 4);
+    assert_eq!(small_budget, 56 * 10 + 12 * 100 + 3 * GIB);
+
+    // Footer-only wrapper reads row counts without decoding payload columns.
+    let prec = tmp("est_prec.parquet");
+    let frag = tmp("est_frag.parquet");
+    write_table(&prec, vec![Col::U32("id".into(), vec![0, 1, 2])]).unwrap();
+    write_table(
+        &frag,
+        vec![Col::U32("id".into(), vec![0, 1, 2, 3, 4, 5, 6])],
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.search_seed.matcher = mumdia_core::config::MatcherKind::Fragindex;
+    cfg.search_seed.count_fragments_once = false;
+    cfg.rt_im_train.deeplc_predict_shards = 1;
+    assert_eq!(
+        estimate_overlap_bytes(&prec, &frag, &cfg, 16),
+        56 * 3 + 12 * 7 + 3 * GIB
+    );
+    let _ = std::fs::remove_file(&prec);
+    let _ = std::fs::remove_file(&frag);
+}
+
+#[test]
+fn effective_groups_par_is_one_unless_window_groups_exceeds_one() {
+    let mut cfg = Config::default();
+    cfg.groups.window_groups = 1;
+    cfg.groups.parallel = 8;
+    assert_eq!(effective_groups_par(&cfg), 1);
+
+    cfg.groups.window_groups = 4;
+    cfg.groups.parallel = 0;
+    assert_eq!(effective_groups_par(&cfg), 1);
+
+    cfg.groups.parallel = 3;
+    assert_eq!(effective_groups_par(&cfg), 3);
+}
+
+#[test]
+fn incomplete_bootstrap_chain_triggers_on_retrace_or_skipped_q1_calibrate() {
+    use mumdia_core::config::ZtSwitch;
+
+    let mut cfg = Config::default();
+    cfg.retrace.enabled = false;
+    cfg.rt_im_train.q1_calibrate = ZtSwitch::Off;
+    cfg.extract.q1_fragments = ZtSwitch::Off;
+    cfg.features.q1_deconvolved = ZtSwitch::Off;
+    assert!(!incomplete_bootstrap_chain(&cfg));
+
+    cfg.retrace.enabled = true;
+    assert!(incomplete_bootstrap_chain(&cfg));
+
+    cfg.retrace.enabled = false;
+    cfg.rt_im_train.q1_calibrate = ZtSwitch::On;
+    assert!(incomplete_bootstrap_chain(&cfg));
+
+    cfg.extract.q1_fragments = ZtSwitch::On;
+    assert!(!incomplete_bootstrap_chain(&cfg));
+
+    cfg.extract.q1_fragments = ZtSwitch::Off;
+    cfg.features.q1_deconvolved = ZtSwitch::On;
+    assert!(!incomplete_bootstrap_chain(&cfg));
+}
+
+#[test]
+fn should_grow_retrace_readers_gates_on_enabled_chains_and_headroom() {
+    const GIB: u64 = 1 << 30;
+    assert!(!should_grow_retrace_readers(false, 4, Some(100 * GIB)));
+    assert!(!should_grow_retrace_readers(true, 1, Some(100 * GIB)));
+    assert!(!should_grow_retrace_readers(true, 4, None));
+    assert!(!should_grow_retrace_readers(true, 4, Some(4 * GIB - 1)));
+    assert!(should_grow_retrace_readers(true, 4, Some(4 * GIB)));
+    assert!(grow_retrace_readers(false, 4).is_none());
+    assert!(grow_retrace_readers(true, 1).is_none());
+}
+
+#[test]
+fn measure_pinned_bytes_takes_max_of_logical_and_rss_delta() {
+    assert_eq!(measure_pinned_bytes(Some(100), Some(150), 80), 80);
+    assert_eq!(measure_pinned_bytes(Some(100), Some(250), 80), 150);
+    assert_eq!(measure_pinned_bytes(Some(250), Some(100), 80), 80);
+    assert_eq!(measure_pinned_bytes(None, Some(250), 80), 80);
+    assert_eq!(measure_pinned_bytes(Some(100), None, 80), 80);
+}
+
+#[test]
+fn second_pass_seed_slot_releases_on_last_seed_completion() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct Tracked(Arc<AtomicBool>);
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let slot = CountdownSlot::new(Tracked(Arc::clone(&dropped)), 3);
+    let h1 = slot.take_ref();
+    let h2 = slot.take_ref();
+    let h3 = slot.take_ref();
+    assert!(!dropped.load(Ordering::SeqCst));
+    assert!(!slot.is_empty());
+
+    assert!(!slot.release(h1));
+    assert!(!dropped.load(Ordering::SeqCst));
+    assert!(!slot.is_empty());
+
+    assert!(!slot.release(h2));
+    assert!(!dropped.load(Ordering::SeqCst));
+    assert!(!slot.is_empty());
+
+    assert!(slot.release(h3));
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(slot.is_empty());
+    assert!(slot.take_ref().is_none());
+}
+
+#[test]
+fn fit_cross_run_opts_skips_discarded_pattern_fit_and_matches_full_fit() {
+    const N_AX: usize = 21;
+    const LOAD: [u32; 3] = [10, 13, 8];
+    const PRED: [f32; 5] = [1.0, 0.85, 0.7, 0.55, 0.4];
+    const SHAPE: [u32; 5] = [100, 80, 45, 18, 5];
+    const CANDS: [u32; 4] = [10, 20, 30, 40];
+
+    let mut qcfg = Config::default().quant;
+    qcfg.fragment_selection = mumdia_core::config::FragmentSelection::PatternFit;
+    qcfg.fixed_scan_halfwidth = 2;
+    qcfg.q_filter = QuantQColumn::PsmQ;
+    qcfg.baseline_subtract = mumdia_core::config::BaselineSubtract::Auto;
+
+    let axis: Vec<f32> = (0..N_AX).map(|t| (100.0 + 2.0 * t as f64) as f32).collect();
+    let mut paths: Vec<String> = Vec::with_capacity(3);
+    let mut cleanup: Vec<String> = Vec::new();
+    for (r, &load) in LOAD.iter().enumerate() {
+        let scored = tmp(&format!("pat_scored_{r}.parquet"));
+        let chrom = tmp(&format!("pat_chrom_{r}.parquet"));
+        let frag = tmp(&format!("pat_frag_{r}.parquet"));
+        let n = CANDS.len();
+        write_table(
+            &scored,
+            vec![
+                Col::U32("candidate_id".into(), CANDS.to_vec()),
+                Col::U32("base_peptide_id".into(), CANDS.to_vec()),
+                Col::Str(
+                    "peptidoform".into(),
+                    CANDS.iter().map(|c| format!("P{c}")).collect(),
+                ),
+                Col::I32("charge".into(), vec![2; n]),
+                Col::Str("label".into(), vec!["target".into(); n]),
+                Col::Str("protein_group".into(), vec!["PG".into(); n]),
+                Col::F64("q_value".into(), vec![0.0; n]),
+                Col::F64("peptide_q_value".into(), vec![0.0; n]),
+                Col::F64("apex_rt".into(), vec![120.0; n]),
+            ],
+        )
+        .unwrap();
+        let (mut cid, mut name, mut rt, mut it, mut pr) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for &c in &CANDS {
+            for (f, &pred) in PRED.iter().enumerate() {
+                let p = (pred as f64 * 100.0).round() as u32;
+                let vals: Vec<f32> = (0..N_AX)
+                    .map(|t| {
+                        let d = t.abs_diff(10);
+                        let h = SHAPE.get(d).copied().unwrap_or(0);
+                        let mut v = load * p * h;
+                        v += 10 + ((r as u32 * 7 + f as u32 * 13 + t as u32 * 3 + c) % 11) * 10;
+                        v as f32
+                    })
+                    .collect();
+                cid.push(c);
+                name.push(format!("f{f}"));
+                rt.push(axis.clone());
+                it.push(vals);
+                pr.push(pred);
+            }
+        }
+        write_table(
+            &chrom,
+            vec![
+                Col::U32("candidate_id".into(), cid),
+                Col::Str("frag_name".into(), name),
+                Col::ListF32("rt".into(), rt),
+                Col::ListF32("intensity".into(), it),
+                Col::F32("predicted_intensity".into(), pr),
+            ],
+        )
+        .unwrap();
+        quant::run(quant::QuantParams {
+            psms_scored: &scored,
+            chromatograms: &[ChromTable::whole(&chrom)],
+            out_peptide: None,
+            out_protein: None,
+            out_fragment: Some(&frag),
+            out_peak_bounds: None,
+            out_quant_fragments: None,
+            cfg: &qcfg,
+            config_hash: "test",
+            cross_run: None,
+            export_cross_run: true,
+            first_pass_ids: None,
+            confidence_first_pass_ids: None,
+            pattern_fragments: None,
+            q1: None,
+        })
+        .unwrap();
+        cleanup.push(scored);
+        cleanup.push(chrom);
+        cleanup.push(format!("{frag}.report.json"));
+        cleanup.push(frag.clone());
+        paths.push(frag);
+    }
+
+    let full = quant::fit_cross_run(&paths, &qcfg).unwrap();
+    let mut no_pat = quant::fit_cross_run_opts(&paths, &qcfg, false).unwrap();
+    assert!(full.pattern.is_some());
+    assert!(no_pat.pattern.is_none());
+    assert_eq!(no_pat.weights, full.weights);
+    assert_eq!(no_pat.background, full.background);
+    assert_eq!(no_pat.halfwidth, full.halfwidth);
+    assert_eq!(no_pat.baseline_auto, full.baseline_auto);
+
+    no_pat.pattern = crate::stages::quant_pattern::fit_pattern_with_options(
+        &paths,
+        qcfg.snr_rule(),
+        qcfg.pattern_coelution_weight,
+        qcfg.uses_elution_kernel() || qcfg.pattern_edge_baseline,
+        qcfg.quant_confidence,
+        qcfg.pattern_frag_cal,
+    )
+    .unwrap();
+    assert_eq!(no_pat.pattern, full.pattern);
+
+    for p in cleanup {
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[test]
+fn apply_pass2_cohort_floor_respects_run_count_and_explicit_overrides() {
+    // 1) Small cohort (< 32 runs): untouched even if estimated rows > 25M.
+    let cfg = Config::from_json("{}").unwrap();
+    let mut cfg2 = cfg.clone();
+    cfg2.apply_second_pass_extract(true);
+    let (s, sup, adv) = apply_pass2_cohort_floor(&cfg, &mut cfg2, 3, 10_000_000, true);
+    assert_eq!((s, sup, adv), (false, false, true));
+    assert_eq!(cfg2.extract.gate_min_score, 0.0);
+    assert_eq!(cfg2.extract.gate_support_min, Some(0.0));
+
+    // 2) Small rows (<= 25M) on large cohort (>= 32 runs): untouched, no advisory.
+    let mut cfg2 = cfg.clone();
+    cfg2.apply_second_pass_extract(true);
+    let (s, sup, adv) = apply_pass2_cohort_floor(&cfg, &mut cfg2, 50, 500_000, true);
+    assert_eq!((s, sup, adv), (false, false, false));
+    assert_eq!(cfg2.extract.gate_min_score, 0.0);
+    assert_eq!(cfg2.extract.gate_support_min, Some(0.0));
+
+    // 3) >= 32 runs and > 25M rows, non-explicit defaults on IM data: floors applied.
+    let mut cfg2 = cfg.clone();
+    cfg2.apply_second_pass_extract(true);
+    let (s, sup, adv) = apply_pass2_cohort_floor(&cfg, &mut cfg2, 32, 1_000_000, true);
+    assert_eq!((s, sup, adv), (true, true, false));
+    assert_eq!(cfg2.extract.gate_min_score, 0.25);
+    assert_eq!(cfg2.extract.gate_support_min, Some(0.50));
+
+    // 4) >= 32 runs and > 25M rows, non-IM data: score floor applied, support floor untouched.
+    let mut cfg2 = cfg.clone();
+    cfg2.apply_second_pass_extract(false);
+    let (s, sup, adv) = apply_pass2_cohort_floor(&cfg, &mut cfg2, 32, 1_000_000, false);
+    assert_eq!((s, sup, adv), (true, false, false));
+    assert_eq!(cfg2.extract.gate_min_score, 0.25);
+
+    // 5) Explicit second_pass_gate_min_score = 0.0 and explicit support gate are preserved.
+    let explicit = Config::from_json(
+        r#"{"mbr":{"second_pass_gate_min_score":0.0,"second_pass_gate_support_min":0.1}}"#,
+    )
+    .unwrap();
+    let mut cfg2 = explicit.clone();
+    cfg2.apply_second_pass_extract(true);
+    let (s, sup, adv) = apply_pass2_cohort_floor(&explicit, &mut cfg2, 40, 1_000_000, true);
+    assert_eq!((s, sup, adv), (false, false, true));
+    assert_eq!(cfg2.extract.gate_min_score, 0.0);
+    assert_eq!(cfg2.extract.gate_support_min, Some(0.1));
+}
+
+#[test]
+fn build_first_pass_ids_matches_quant_first_pass_ids_of_run() {
+    use crate::stages::second_pass::AcceptedBySource;
+
+    let check = |n_runs: usize, entry_of: &[u32], pairs: &[(u32, u32)]| {
+        let mut sorted_pairs = pairs.to_vec();
+        sorted_pairs.sort_unstable();
+        sorted_pairs.dedup();
+        let accepted = AcceptedBySource::from_sorted_pairs(sorted_pairs.into_iter());
+        let got = build_first_pass_ids(n_runs, entry_of, &accepted);
+        let expected: Vec<std::collections::BTreeSet<u32>> = (0..n_runs)
+            .map(|i| quant::first_pass_ids_of_run(entry_of, accepted.of_source(i as u32)))
+            .collect();
+        assert_eq!(got, expected);
+    };
+
+    // Empty / n_runs == 0.
+    check(0, &[], &[]);
+    check(0, &[10, 20], &[(0, 10)]);
+    check(3, &[], &[(0, 10), (2, 20)]);
+    check(3, &[10, 20, 10], &[]);
+
+    // Out-of-range source >= n_runs, duplicate entries (target + decoy sharing `entry`),
+    // and multi-run non-contiguous hits.
+    check(
+        4,
+        &[10, 20, 10, 30, 20, 40, 30, 50],
+        &[
+            (0, 10),
+            (0, 30),
+            (0, 999),
+            (1, 20),
+            (1, 50),
+            (3, 10),
+            (3, 20),
+            (3, 30),
+            (3, 40),
+            (7, 10),
+        ],
+    );
+}
+
+#[test]
+fn release_second_pass_lookup_state_clears_heavy_fields_but_preserves_manifest_metadata() {
+    use crate::stages::second_pass::{AcceptedBySource, EmpiricalLibrary};
+
+    let lib = EmpiricalLibrary {
+        precursors: "lib/p.parquet".into(),
+        fragments: "lib/f.parquet".into(),
+        fragments_predicted: None,
+        entries: 42,
+        targets: 42,
+        decoys: 40,
+        fragment_rows: 500,
+        reference_source: Some(1),
+        runs_aligned: 3,
+        runs_unaligned: 0,
+        entries_from_winner: 2,
+        entries_without_decoy: 2,
+        median_observations: 2.0,
+        q: 0.01,
+        im: None,
+        diagnostics: None,
+        run_rt_summary: Default::default(),
+        run_rt: Default::default(),
+        run_im: Default::default(),
+        dir: "lib".into(),
+        entry_ids: vec![1, 2, 3],
+        entry_of: vec![1, 2, 1, 3],
+        first_pass_accepted: AcceptedBySource::from_sorted_pairs(
+            [(0u32, 1u32), (1, 2), (2, 3)].into_iter(),
+        ),
+    };
+    let before_json = serde_json::to_value(&lib).unwrap();
+    let mut second = Some(SecondPassOut {
+        competed: vec!["r0/comp.parquet".into(), "r1/comp.parquet".into()],
+        chroms: vec![ChromTable::whole("r0/chrom.parquet")],
+        library: lib,
+        psms_extracted: vec!["r0/psms.parquet".into()],
+        has_im: false,
+    });
+
+    release_second_pass_lookup_state(&mut second);
+    let sp = second.as_ref().expect("second remains Some");
+    assert!(sp.competed.is_empty());
+    assert!(sp.chroms.is_empty());
+    assert!(sp.psms_extracted.is_empty());
+    assert!(sp.library.entry_ids.is_empty());
+    assert!(sp.library.entry_of.is_empty());
+    assert!(sp.library.first_pass_accepted.is_empty());
+    assert_eq!(sp.library.precursors, "lib/p.parquet");
+    assert_eq!(sp.library.fragments, "lib/f.parquet");
+    assert_eq!(sp.library.targets, 42);
+    assert_eq!(sp.library.entries, 42);
+    assert_eq!(serde_json::to_value(&sp.library).unwrap(), before_json);
+}
+
+#[test]
+fn explicit_quant_plan_bounds_concurrency_from_memory_reading() {
+    const G: u64 = 1 << 30;
+    // Serial or single run always returns serial `(1, None)`.
+    assert_eq!(
+        explicit_quant_plan(1, 4, 64, Some((G, G, 64 * G))),
+        crate::sched::RunConcurrency {
+            par: 1,
+            pool_threads: None,
+        }
+    );
+    assert_eq!(
+        explicit_quant_plan(4, 1, 64, Some((G, G, 64 * G))),
+        crate::sched::RunConcurrency {
+            par: 1,
+            pool_threads: None,
+        }
+    );
+    // Unreadable memory reading falls back conservatively to serial.
+    assert_eq!(
+        explicit_quant_plan(4, 4, 64, None),
+        crate::sched::RunConcurrency {
+            par: 1,
+            pool_threads: None,
+        }
+    );
+    // Tight available headroom clamps explicit `par = 4` down to `1`.
+    let tight = explicit_quant_plan(4, 4, 64, Some((8 * G, 4 * G, 6 * G)));
+    assert_eq!(tight.par, 1);
+    assert_eq!(tight.pool_threads, Some(64));
+    // Generous headroom honours explicit `par = 4` with per-slot pool width `64 / 4 = 16`.
+    let generous = explicit_quant_plan(4, 8, 64, Some((G, G, 64 * G)));
+    assert_eq!(
+        generous,
+        crate::sched::RunConcurrency {
+            par: 4,
+            pool_threads: Some(16),
+        }
+    );
+}

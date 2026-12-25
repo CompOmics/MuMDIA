@@ -14,6 +14,8 @@
 //! struct in `stages/features.rs` for the available per-PSM evidence, and use
 //! the shared kernels `crate::stats::{pearson, cosine, spectral_angle}` plus the
 //! parent helpers `super::{mean, normalize_sum, best_xcorr, smooth3}`.
+use std::borrow::Cow;
+
 use super::Evidence;
 use crate::stats::cosine;
 use crate::stats::std_pop;
@@ -65,46 +67,73 @@ pub const NAMES: &[&str] = &[
 ];
 
 const EPS: f64 = 1e-12;
+const STACK_FIT: usize = 64;
 
+#[cfg(test)]
 pub fn values(e: &Evidence) -> Vec<f64> {
+    let mut out = vec![0.0; NAMES.len()];
+    let mut scratch = super::FamilyScratch::default();
+    values_into(e, &mut scratch, &mut out);
+    out
+}
+
+pub(super) fn values_into(e: &Evidence, scratch: &mut super::FamilyScratch, out: &mut [f64]) {
     let n_names = NAMES.len();
     let tp = e.axis.len();
     // Degenerate guard: no time axis -> all zeros.
     if tp == 0 {
-        return vec![0.0; n_names];
+        out[..n_names].fill(0.0);
+        return;
     }
     let x = &e.axis; // RT (s) over the elution peak
     let k = e.traces.len();
 
-    // Reference elution profile over the peak, rebuilt here with a fallback to
-    // an unweighted fragment sum when no predicted intensities are available,
-    // so the peak-shape features remain defined even without a library.
-    let r = weighted_profile(&e.traces, &e.pred, tp);
+    // Guarded borrow of precomputed reference profiles; fallback writes into scratch.
+    let pred_nonneg_finite = e.pred.iter().all(|&p| p.is_finite() && p >= 0.0);
+    let pred_any_pos = e.pred.iter().any(|&p| p > 0.0);
+    let can_borrow = |refp: &[f64], traces: &[Vec<f64>], t: usize| -> bool {
+        t > 0
+            && refp.len() == t
+            && traces.len() == e.pred.len()
+            && pred_nonneg_finite
+            && pred_any_pos
+            && traces.iter().zip(&e.pred).all(|(tr, &w)| {
+                tr.len() == t && (w > 0.0 || tr.iter().all(|&v| v.is_finite() && v >= 0.0))
+            })
+    };
+    let r: Cow<[f64]> = if can_borrow(&e.ref_profile, &e.traces, tp) {
+        Cow::Borrowed(&e.ref_profile)
+    } else {
+        weighted_profile_into(&e.traces, &e.pred, tp, &mut scratch.f0);
+        Cow::Borrowed(&scratch.f0)
+    };
     let a_peak = max_of(&r);
     let apex_r = argmax(&r);
     let apex_rt = x[apex_r];
 
-    // Full-window reference profile for baseline / out-of-peak statistics.
     let tf = e.axis_full.len();
-    let r_full = weighted_profile(&e.traces_full, &e.pred, tf);
-
-    // Unweighted sum trace over the peak.
-    let usum: Vec<f64> = (0..tp)
-        .map(|t| {
-            e.traces
-                .iter()
-                .map(|tr| tr.get(t).copied().unwrap_or(0.0))
-                .sum::<f64>()
-        })
-        .collect();
+    let r_full: Cow<[f64]> = if can_borrow(&e.ref_profile_full, &e.traces_full, tf) {
+        Cow::Borrowed(&e.ref_profile_full)
+    } else {
+        weighted_profile_into(&e.traces_full, &e.pred, tf, &mut scratch.f1);
+        Cow::Borrowed(&scratch.f1)
+    };
 
     // --- Gaussian moment-match fit of R over the peak ---
-    let (gfit, gr2) = gaussian_fit(x, &r);
+    let gfit = &mut scratch.f2;
+    gfit.resize(tp, 0.0);
+    let (gr2, mu_sigma) = gaussian_fit_into(
+        x,
+        &r,
+        Some(&mut gfit[..tp]),
+        &mut scratch.f8,
+        &mut scratch.f9,
+    );
     let gaussian_fit_r2 = gr2.clamp(0.0, 1.0);
-    let gaussian_cosine = cosine(&r, &gfit);
+    let gaussian_cosine = cosine(&r, &gfit[..tp]);
 
-    // --- EMG improvement over the Gaussian fit ---
-    let emg_fit_improvement = emg_improvement(x, &r, &gfit);
+    // --- EMG improvement over the Gaussian fit (gfit dead afterwards) ---
+    let emg_fit_improvement = emg_improvement(x, &r, &gfit[..tp], mu_sigma, &mut scratch.f8);
 
     // --- apex prominence ---
     let apex_prominence = if a_peak.abs() > EPS {
@@ -114,7 +143,14 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     };
 
     // --- profile peak S/N via MAD of R_full over out-of-peak scans ---
-    let profile_peak_snr = peak_snr(a_peak, &e.axis_full, &r_full, x[0], x[tp - 1]);
+    let profile_peak_snr = peak_snr_into(
+        a_peak,
+        &e.axis_full,
+        &r_full,
+        x[0],
+        x[tp - 1],
+        &mut scratch.f9,
+    );
 
     // --- width descriptors on R over the RT axis ---
     let (l50, r50, _) = crossings(x, &r, 0.5);
@@ -161,18 +197,21 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let right10 = (r10 - apex_rt).max(0.0);
     let asymmetry_factor_10pct = if left10 > EPS { right10 / left10 } else { 0.0 };
 
-    // --- apex sharpness / curvature over FWHM boundary indices ---
+    // --- apex sharpness / curvature over FWHM boundary indices (scalar) ---
     let (lb, ab, rb) = halfmax_bounds(&r);
     let apex_sharpness = {
-        let mut terms = Vec::new();
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
         if ab > lb {
-            terms.push((a_peak - r[lb]) / ((ab - lb) as f64));
+            sum += (a_peak - r[lb]) / ((ab - lb) as f64);
+            cnt += 1;
         }
         if rb > ab {
-            terms.push((a_peak - r[rb]) / ((rb - ab) as f64));
+            sum += (a_peak - r[rb]) / ((rb - ab) as f64);
+            cnt += 1;
         }
-        if !terms.is_empty() && a_peak > EPS {
-            (terms.iter().sum::<f64>() / terms.len() as f64) / a_peak
+        if cnt > 0 && a_peak > EPS {
+            (sum / cnt as f64) / a_peak
         } else {
             0.0
         }
@@ -186,9 +225,6 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let apex_to_boundary_ratio = {
         let edge = r[0].max(r[tp - 1]);
         if edge > EPS {
-            // Bounded: a near-zero boundary otherwise sends this to ~1e16. An apex
-            // more than 1000x the peak boundary is already fully isolated; the
-            // distinction beyond that carries no information for the rescorer.
             (a_peak / edge).min(1000.0)
         } else {
             0.0
@@ -210,10 +246,10 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let roughness_2nd_deriv = roughness2(&r);
 
     // --- multimodality on R_full ---
-    let (n_local_maxima, modality) = maxima_stats(&r_full);
+    let (n_local_maxima, modality) = maxima_stats_into(&r_full, &mut scratch.idx0);
 
     // --- RT moments (baseline-subtracted) ---
-    let (centroid, rt_std, rt_skew, rt_kurt) = moments(x, &r);
+    let (centroid, rt_std, rt_skew, rt_kurt) = moments_into(x, &r, &mut scratch.f9);
     let rt_skewness = rt_skew;
     let rt_excess_kurtosis = rt_kurt;
     let rt_std_seconds = rt_std;
@@ -241,15 +277,13 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     };
 
     // --- baseline / completeness / centering ---
-    let baseline_fraction = {
-        if tf > 0 {
-            let base = min_of(&r_full);
-            let amax = max_of(&r_full);
-            let thr = base + 0.1 * (amax - base);
-            r_full.iter().filter(|&&v| v < thr).count() as f64 / tf as f64
-        } else {
-            0.0
-        }
+    let baseline_fraction = if tf > 0 {
+        let base = min_of(&r_full);
+        let amax = max_of(&r_full);
+        let thr = base + 0.1 * (amax - base);
+        r_full.iter().filter(|&&v| v < thr).count() as f64 / tf as f64
+    } else {
+        0.0
     };
     let peak_completeness = {
         let base = min_of(&r);
@@ -280,11 +314,16 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let total_xic_log = (1.0 + sum_peak.max(0.0)).ln();
 
     // --- per-fragment descriptors over matched fragments ---
-    let mut frag_fwhm: Vec<f64> = Vec::new();
-    let mut frag_apex_rt: Vec<f64> = Vec::new();
-    let mut frag_gauss: Vec<f64> = Vec::new();
-    let mut frag_zig: Vec<f64> = Vec::new();
-    let mut frag_w: Vec<f64> = Vec::new();
+    let frag_fwhm = &mut scratch.f3;
+    let frag_apex_rt = &mut scratch.f4;
+    let frag_gauss = &mut scratch.f5;
+    let frag_zig = &mut scratch.f6;
+    let frag_w = &mut scratch.f7;
+    frag_fwhm.clear();
+    frag_apex_rt.clear();
+    frag_gauss.clear();
+    frag_zig.clear();
+    frag_w.clear();
     for fi in 0..k {
         let tr = &e.traces[fi];
         if tr.len() != tp || max_of(tr) <= 0.0 {
@@ -293,19 +332,19 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         let (fl, fr, fa) = crossings(x, tr, 0.5);
         frag_fwhm.push((fr - fl).max(0.0));
         frag_apex_rt.push(x[fa]);
-        let (_, r2) = gaussian_fit(x, tr);
+        let (r2, _) = gaussian_fit_into(x, tr, None, &mut scratch.f8, &mut scratch.f9);
         frag_gauss.push(r2.clamp(0.0, 1.0));
         frag_zig.push(zigzag(tr));
         frag_w.push(e.pred.get(fi).copied().unwrap_or(0.0).max(0.0));
     }
-    let frag_fwhm_mean = super::mean(&frag_fwhm);
+    let frag_fwhm_mean = super::mean(frag_fwhm);
     let frag_fwhm_cv = if frag_fwhm_mean > EPS {
-        std_pop(&frag_fwhm) / frag_fwhm_mean
+        std_pop(frag_fwhm) / frag_fwhm_mean
     } else {
         0.0
     };
-    let frag_apex_rt_dispersion = std_pop(&frag_apex_rt);
-    let frag_apex_rt_dispersion_weighted = weighted_std(&frag_apex_rt, &frag_w);
+    let frag_apex_rt_dispersion = std_pop(frag_apex_rt);
+    let frag_apex_rt_dispersion_weighted = weighted_std(frag_apex_rt, frag_w);
     let frag_apex_offset_from_profile_mean = if frag_apex_rt.is_empty() {
         0.0
     } else {
@@ -315,12 +354,22 @@ pub fn values(e: &Evidence) -> Vec<f64> {
             .sum::<f64>()
             / frag_apex_rt.len() as f64
     };
-    let frag_gaussianity_mean = super::mean(&frag_gauss);
-    let frag_gaussianity_weighted = weighted_mean(&frag_gauss, &frag_w);
-    let frag_zigzag_mean = super::mean(&frag_zig);
+    let frag_gaussianity_mean = super::mean(frag_gauss);
+    let frag_gaussianity_weighted = weighted_mean(frag_gauss, frag_w);
+    let frag_zigzag_mean = super::mean(frag_zig);
 
-    // --- unweighted sum-trace Gaussianity ---
-    let (_, ur2) = gaussian_fit(x, &usum);
+    // --- unweighted sum-trace Gaussianity (reusing dead gfit buffer `scratch.f2`) ---
+    let usum = &mut scratch.f2;
+    usum.clear();
+    for t in 0..tp {
+        usum.push(
+            e.traces
+                .iter()
+                .map(|tr| tr.get(t).copied().unwrap_or(0.0))
+                .sum::<f64>(),
+        );
+    }
+    let (ur2, _) = gaussian_fit_into(x, usum, None, &mut scratch.f8, &mut scratch.f9);
     let sumtrace_unweighted_gaussian_r2 = ur2.clamp(0.0, 1.0);
 
     // --- RT entropy of the reference profile ---
@@ -332,7 +381,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         0.0
     };
 
-    let out = vec![
+    let vals = [
         gaussian_fit_r2,
         gaussian_cosine,
         emg_fit_improvement,
@@ -377,11 +426,9 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         reference_profile_rt_entropy_peak,
         reference_profile_rt_entropy_ratio,
     ];
-    debug_assert_eq!(out.len(), n_names);
-    // Final finiteness guard.
-    out.into_iter()
-        .map(|v| if v.is_finite() { v } else { 0.0 })
-        .collect()
+    for (dst, v) in out[..n_names].iter_mut().zip(vals) {
+        *dst = if v.is_finite() { v } else { 0.0 };
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -390,25 +437,29 @@ pub fn values(e: &Evidence) -> Vec<f64> {
 
 /// Predicted-intensity-weighted sum of the fragment traces, falling back to an
 /// unweighted sum when the total predicted weight is zero.
-fn weighted_profile(traces: &[Vec<f64>], pred: &[f64], t: usize) -> Vec<f64> {
-    let mut r = vec![0.0f64; t];
+fn weighted_profile_into(traces: &[Vec<f64>], pred: &[f64], t: usize, out: &mut Vec<f64>) {
+    out.clear();
+    out.resize(t, 0.0);
     if t == 0 {
-        return r;
+        return;
     }
-    let wts: Vec<f64> = (0..traces.len())
-        .map(|i| pred.get(i).copied().unwrap_or(0.0).max(0.0))
-        .collect();
-    let sumw: f64 = wts.iter().sum();
+    let mut sumw = 0.0f64;
+    for i in 0..traces.len() {
+        sumw += pred.get(i).copied().unwrap_or(0.0).max(0.0);
+    }
     for (i, tr) in traces.iter().enumerate() {
-        let w = if sumw > 0.0 { wts[i] } else { 1.0 };
+        let w = if sumw > 0.0 {
+            pred.get(i).copied().unwrap_or(0.0).max(0.0)
+        } else {
+            1.0
+        };
         if w == 0.0 {
             continue;
         }
         for k in 0..t.min(tr.len()) {
-            r[k] += w * tr[k];
+            out[k] += w * tr[k];
         }
     }
-    r
 }
 
 fn argmax(v: &[f64]) -> usize {
@@ -465,15 +516,6 @@ fn weighted_std(vals: &[f64], w: &[f64]) -> f64 {
     }
 }
 
-/// Median by selection (`super::median_select`), bit-identical to the sorted copy it
-/// replaced; 0 for an empty `v`.
-fn median(mut v: Vec<f64>) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    super::median_select(&mut v)
-}
-
 fn trapz(x: &[f64], y: &[f64]) -> f64 {
     let n = x.len().min(y.len());
     if n < 2 {
@@ -487,18 +529,20 @@ fn trapz(x: &[f64], y: &[f64]) -> f64 {
 }
 
 /// Trapezoidal area of `y` over the RT points whose axis value lies within
-/// `[lo, hi]`.
+/// `[lo, hi]`, accumulated in a single streaming pass with no allocations.
 fn trapz_between(x: &[f64], y: &[f64], lo: f64, hi: f64) -> f64 {
     let n = x.len().min(y.len());
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
+    let mut prev: Option<(f64, f64)> = None;
+    let mut s = 0.0;
     for i in 0..n {
         if x[i] >= lo && x[i] <= hi {
-            xs.push(x[i]);
-            ys.push(y[i]);
+            if let Some((px, py)) = prev {
+                s += 0.5 * (py + y[i]) * (x[i] - px);
+            }
+            prev = Some((x[i], y[i]));
         }
     }
-    trapz(&xs, &ys)
+    s.max(0.0)
 }
 
 /// Shannon entropy of a non-negative profile normalized to sum 1 over RT.
@@ -541,30 +585,57 @@ fn r_squared(y: &[f64], fit: &[f64]) -> f64 {
     }
 }
 
-fn rmse(y: &[f64], fit: &[f64]) -> f64 {
-    let n = y.len();
-    if n == 0 {
-        return 0.0;
-    }
-    let s: f64 = y.iter().zip(fit).map(|(a, b)| (a - b) * (a - b)).sum();
-    (s / n as f64).sqrt()
-}
-
-/// Moment-matched Gaussian fit A*exp(-(x-mu)^2/2sigma^2). Returns (fitted, R^2).
-fn gaussian_fit(x: &[f64], y: &[f64]) -> (Vec<f64>, f64) {
+/// Moment-matched Gaussian fit A*exp(-(x-mu)^2/2sigma^2). Writes the fitted curve
+/// into `fit_out` when `Some`, and returns `(r2, Some((mu, sigma)))` when defined.
+fn gaussian_fit_into(
+    x: &[f64],
+    y: &[f64],
+    fit_out: Option<&mut [f64]>,
+    w_fallback: &mut Vec<f64>,
+    g_fallback: &mut Vec<f64>,
+) -> (f64, Option<(f64, f64)>) {
     let n = y.len();
     if n < 2 || x.len() < n {
-        return (vec![0.0; n], 0.0);
+        if let Some(fit) = fit_out {
+            fit.fill(0.0);
+        }
+        return (0.0, None);
     }
-    let w: Vec<f64> = y.iter().map(|v| v.max(0.0)).collect();
-    let sw: f64 = w.iter().sum();
+    if n <= STACK_FIT {
+        let mut w = [0.0f64; STACK_FIT];
+        let mut g = [0.0f64; STACK_FIT];
+        gaussian_fit_with_bufs(x, y, fit_out, &mut w[..n], &mut g[..n])
+    } else {
+        w_fallback.resize(n, 0.0);
+        g_fallback.resize(n, 0.0);
+        gaussian_fit_with_bufs(x, y, fit_out, &mut w_fallback[..n], &mut g_fallback[..n])
+    }
+}
+
+fn gaussian_fit_with_bufs(
+    x: &[f64],
+    y: &[f64],
+    fit_out: Option<&mut [f64]>,
+    w: &mut [f64],
+    g: &mut [f64],
+) -> (f64, Option<(f64, f64)>) {
+    let n = y.len();
+    let mut sw = 0.0f64;
+    for (dst, &v) in w.iter_mut().zip(y.iter()) {
+        let wv = v.max(0.0);
+        *dst = wv;
+        sw += wv;
+    }
     if sw <= EPS {
-        return (vec![0.0; n], 0.0);
+        if let Some(fit) = fit_out {
+            fit.fill(0.0);
+        }
+        return (0.0, None);
     }
-    let mu = x.iter().zip(&w).map(|(xi, wi)| xi * wi).sum::<f64>() / sw;
+    let mu = x.iter().zip(w.iter()).map(|(xi, wi)| xi * wi).sum::<f64>() / sw;
     let var = x
         .iter()
-        .zip(&w)
+        .zip(w.iter())
         .map(|(xi, wi)| wi * (xi - mu) * (xi - mu))
         .sum::<f64>()
         / sw;
@@ -576,22 +647,30 @@ fn gaussian_fit(x: &[f64], y: &[f64]) -> (Vec<f64>, f64) {
     };
     let s = var.sqrt();
     let sigma = if s.is_finite() && s > floor { s } else { floor };
-    let g: Vec<f64> = x
-        .iter()
-        .map(|xi| {
-            let z = (xi - mu) / sigma;
-            (-0.5 * z * z).exp()
-        })
-        .collect();
-    let gg: f64 = g.iter().map(|v| v * v).sum();
+    let mut gg = 0.0f64;
+    for (dst, &xi) in g.iter_mut().zip(x.iter().take(n)) {
+        let z = (xi - mu) / sigma;
+        let gv = (-0.5 * z * z).exp();
+        *dst = gv;
+        gg += gv * gv;
+    }
     let a = if gg > EPS {
-        y.iter().zip(&g).map(|(yi, gi)| yi * gi).sum::<f64>() / gg
+        y.iter().zip(g.iter()).map(|(yi, gi)| yi * gi).sum::<f64>() / gg
     } else {
         0.0
     };
-    let fit: Vec<f64> = g.iter().map(|gi| a * gi).collect();
-    let r2 = r_squared(y, &fit);
-    (fit, r2)
+    let r2 = if let Some(fit) = fit_out {
+        for (dst, &gi) in fit.iter_mut().zip(g.iter()) {
+            *dst = a * gi;
+        }
+        r_squared(y, fit)
+    } else {
+        for (dst, &gi) in w.iter_mut().zip(g.iter()) {
+            *dst = a * gi;
+        }
+        r_squared(y, w)
+    };
+    (r2, Some((mu, sigma)))
 }
 
 /// Complementary error function via Abramowitz-Stegun 7.1.26.
@@ -609,101 +688,128 @@ fn erfc(x: f64) -> f64 {
 }
 
 /// Fraction improvement in RMSE from a 4-parameter EMG over the Gaussian fit,
-/// clamped to [0,1]. The EMG time constant is grid-searched; the amplitude is
-/// least-squares per grid point. Gaussian mu/sigma from moments of `y`.
-fn emg_improvement(x: &[f64], y: &[f64], gfit: &[f64]) -> f64 {
+/// clamped to [0,1]. Reuses Gaussian moments `(mu, sigma)` and compares SSR directly
+/// before taking a single square root.
+fn emg_improvement(
+    x: &[f64],
+    y: &[f64],
+    gfit: &[f64],
+    mu_sigma: Option<(f64, f64)>,
+    shape_fallback: &mut Vec<f64>,
+) -> f64 {
     let n = y.len();
     if n < 3 {
         return 0.0;
     }
-    let rmse_g = rmse(y, gfit);
+    let ssr_g: f64 = y.iter().zip(gfit).map(|(a, b)| (a - b) * (a - b)).sum();
+    let rmse_g = (ssr_g / n as f64).sqrt();
     if rmse_g <= EPS {
         return 0.0;
     }
-    let w: Vec<f64> = y.iter().map(|v| v.max(0.0)).collect();
-    let sw: f64 = w.iter().sum();
-    if sw <= EPS {
+    let Some((mu, sigma)) = mu_sigma else {
         return 0.0;
-    }
-    let mu = x.iter().zip(&w).map(|(xi, wi)| xi * wi).sum::<f64>() / sw;
-    let var = x
-        .iter()
-        .zip(&w)
-        .map(|(xi, wi)| wi * (xi - mu) * (xi - mu))
-        .sum::<f64>()
-        / sw;
-    let span = x[n - 1] - x[0];
-    let floor = if span > 0.0 {
-        (span / n as f64).max(1e-6)
-    } else {
-        1e-6
     };
-    let s = var.sqrt();
-    let sigma = if s.is_finite() && s > floor { s } else { floor };
+    if n <= STACK_FIT {
+        let mut shape = [0.0f64; STACK_FIT];
+        emg_improvement_with_buf(x, y, ssr_g, rmse_g, mu, sigma, &mut shape[..n])
+    } else {
+        shape_fallback.resize(n, 0.0);
+        emg_improvement_with_buf(x, y, ssr_g, rmse_g, mu, sigma, &mut shape_fallback[..n])
+    }
+}
 
-    let mut best = rmse_g;
-    // One fit buffer for the grid, refilled per time constant.
-    let mut fit: Vec<f64> = Vec::with_capacity(n);
+fn emg_improvement_with_buf(
+    x: &[f64],
+    y: &[f64],
+    ssr_g: f64,
+    rmse_g: f64,
+    mu: f64,
+    sigma: f64,
+    shape: &mut [f64],
+) -> f64 {
+    let n = y.len();
+    let mut best_ssr = ssr_g;
     for &frac in &[0.1f64, 0.25, 0.5, 1.0, 2.0, 4.0] {
         let tau = frac * sigma;
         if tau <= EPS {
             continue;
         }
-        let shape = emg_shape(x, mu, sigma, tau);
+        emg_shape_into(x, mu, sigma, tau, shape);
         let ss: f64 = shape.iter().map(|v| v * v).sum();
         if ss <= EPS {
             continue;
         }
-        let a = y.iter().zip(&shape).map(|(yi, si)| yi * si).sum::<f64>() / ss;
-        fit.clear();
-        fit.extend(shape.iter().map(|si| a * si));
-        let e = rmse(y, &fit);
-        if e.is_finite() && e < best {
-            best = e;
+        let a = y
+            .iter()
+            .zip(shape.iter())
+            .map(|(yi, si)| yi * si)
+            .sum::<f64>()
+            / ss;
+        let ssr: f64 = y
+            .iter()
+            .zip(shape.iter())
+            .map(|(yi, si)| {
+                let d = yi - a * si;
+                d * d
+            })
+            .sum();
+        if ssr.is_finite() && ssr < best_ssr {
+            best_ssr = ssr;
         }
     }
+    let best = if best_ssr < ssr_g {
+        (best_ssr / n as f64).sqrt()
+    } else {
+        rmse_g
+    };
     let imp = (rmse_g - best) / (rmse_g + EPS);
     imp.clamp(0.0, 1.0)
 }
 
-/// Unit-amplitude exponentially-modified Gaussian shape (numerically guarded).
-fn emg_shape(x: &[f64], mu: f64, sigma: f64, tau: f64) -> Vec<f64> {
+/// Unit-amplitude exponentially-modified Gaussian shape (numerically guarded,
+/// hoisting loop invariants while preserving division rounding verbatim).
+fn emg_shape_into(x: &[f64], mu: f64, sigma: f64, tau: f64, out: &mut [f64]) {
     let sqrt2 = std::f64::consts::SQRT_2;
-    x.iter()
-        .map(|&t| {
-            let arg = (0.5 * (sigma / tau) * (sigma / tau) + (mu - t) / tau).clamp(-30.0, 30.0);
-            let z = (mu - t) / (sqrt2 * sigma) + sigma / (sqrt2 * tau);
-            let v = arg.exp() * erfc(z);
-            if v.is_finite() {
-                v.max(0.0)
-            } else {
-                0.0
-            }
-        })
-        .collect()
+    let sr = sigma / tau;
+    let base_arg = 0.5 * sr * sr;
+    let rt2_sigma = sqrt2 * sigma;
+    let base_z = sigma / (sqrt2 * tau);
+    for (dst, &t) in out.iter_mut().zip(x.iter()) {
+        let dt = mu - t;
+        let arg = (base_arg + dt / tau).clamp(-30.0, 30.0);
+        let z = dt / rt2_sigma + base_z;
+        let v = arg.exp() * erfc(z);
+        *dst = if v.is_finite() { v.max(0.0) } else { 0.0 };
+    }
 }
 
 /// Peak S/N: max peak profile / (1.4826 * MAD of the full profile over scans
-/// outside the peak RT bounds). Falls back to unit noise when no out-of-peak
-/// scans exist or the MAD is zero.
-fn peak_snr(a_peak: f64, axis_full: &[f64], r_full: &[f64], lo: f64, hi: f64) -> f64 {
+/// outside the peak RT bounds), reusing `buf` in place.
+fn peak_snr_into(
+    a_peak: f64,
+    axis_full: &[f64],
+    r_full: &[f64],
+    lo: f64,
+    hi: f64,
+    buf: &mut Vec<f64>,
+) -> f64 {
     let n = axis_full.len().min(r_full.len());
-    let out: Vec<f64> = (0..n)
-        .filter(|&i| axis_full[i] < lo || axis_full[i] > hi)
-        .map(|i| r_full[i])
-        .collect();
-    if out.len() < 2 {
+    buf.clear();
+    for i in 0..n {
+        if axis_full[i] < lo || axis_full[i] > hi {
+            buf.push(r_full[i]);
+        }
+    }
+    if buf.len() < 2 {
         return 0.0;
     }
-    // No clone: selecting the median permutes `out`, and the absolute deviations below do
-    // not depend on its order.
-    let mut out = out;
-    let med = super::median_select(&mut out);
-    let mad = median(out.iter().map(|v| (v - med).abs()).collect());
+    let med = super::median_select(buf);
+    for v in buf.iter_mut() {
+        *v = (*v - med).abs();
+    }
+    let mad = super::median_select(buf);
     let noise = crate::calibrate::MAD_TO_SIGMA * mad;
     let denom = if noise > EPS { noise } else { 1.0 };
-    // Bounded: a near-flat out-of-peak baseline gives noise ~ 1e-9 and otherwise
-    // sends S/N to ~1e15. A ratio above 1000 already means "essentially noiseless".
     (a_peak / denom).clamp(0.0, 1000.0)
 }
 
@@ -854,22 +960,27 @@ fn roughness2(y: &[f64]) -> f64 {
 }
 
 /// Baseline-subtracted RT moments of a profile: (centroid, std, skewness,
-/// excess kurtosis).
-fn moments(x: &[f64], y: &[f64]) -> (f64, f64, f64, f64) {
+/// excess kurtosis), reusing `w`.
+fn moments_into(x: &[f64], y: &[f64], w: &mut Vec<f64>) -> (f64, f64, f64, f64) {
     let n = y.len();
     if n < 2 || x.len() < n {
         return (if n > 0 { x[0] } else { 0.0 }, 0.0, 0.0, 0.0);
     }
     let base = min_of(y);
-    let w: Vec<f64> = y.iter().map(|v| (v - base).max(0.0)).collect();
-    let sw: f64 = w.iter().sum();
+    w.clear();
+    let mut sw = 0.0f64;
+    for &v in y {
+        let wv = (v - base).max(0.0);
+        w.push(wv);
+        sw += wv;
+    }
     if sw <= EPS {
         return (x[argmax(y)], 0.0, 0.0, 0.0);
     }
-    let c = x.iter().zip(&w).map(|(xi, wi)| xi * wi).sum::<f64>() / sw;
+    let c = x.iter().zip(w.iter()).map(|(xi, wi)| xi * wi).sum::<f64>() / sw;
     let m2 = x
         .iter()
-        .zip(&w)
+        .zip(w.iter())
         .map(|(xi, wi)| wi * (xi - c).powi(2))
         .sum::<f64>()
         / sw;
@@ -879,13 +990,13 @@ fn moments(x: &[f64], y: &[f64]) -> (f64, f64, f64, f64) {
     }
     let m3 = x
         .iter()
-        .zip(&w)
+        .zip(w.iter())
         .map(|(xi, wi)| wi * (xi - c).powi(3))
         .sum::<f64>()
         / sw;
     let m4 = x
         .iter()
-        .zip(&w)
+        .zip(w.iter())
         .map(|(xi, wi)| wi * (xi - c).powi(4))
         .sum::<f64>()
         / sw;
@@ -900,8 +1011,8 @@ fn moments(x: &[f64], y: &[f64]) -> (f64, f64, f64, f64) {
 }
 
 /// Multimodality descriptors on the full profile: (count of qualifying local
-/// maxima, modality valley depth between the two highest maxima).
-fn maxima_stats(y: &[f64]) -> (f64, f64) {
+/// maxima, modality valley depth between the two highest maxima), reusing `peaks`.
+fn maxima_stats_into(y: &[f64], peaks: &mut Vec<usize>) -> (f64, f64) {
     let n = y.len();
     if n < 3 {
         return (0.0, 0.0);
@@ -910,7 +1021,7 @@ fn maxima_stats(y: &[f64]) -> (f64, f64) {
     if amax <= EPS {
         return (0.0, 0.0);
     }
-    let mut peaks: Vec<usize> = Vec::new();
+    peaks.clear();
     for i in 1..n - 1 {
         if y[i] > y[i - 1] && y[i] > y[i + 1] {
             peaks.push(i);
@@ -922,13 +1033,22 @@ fn maxima_stats(y: &[f64]) -> (f64, f64) {
         .filter(|&&i| y[i] > 0.1 * amax && prominence(y, i) > 0.1 * amax)
         .count() as f64;
 
-    // Modality: two highest maxima, valley between them.
+    // Modality: two highest maxima via single linear scan, valley between them.
     let modality = if peaks.len() < 2 {
         0.0
     } else {
-        let mut sorted = peaks.clone();
-        sorted.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f64(y[a], y[b]));
-        let (p1, p2) = (sorted[0], sorted[1]);
+        let (mut p1, mut p2) = (peaks[0], peaks[1]);
+        if crate::stats::cmp_desc_nan_last_f64(y[p2], y[p1]).is_lt() {
+            std::mem::swap(&mut p1, &mut p2);
+        }
+        for &p in &peaks[2..] {
+            if crate::stats::cmp_desc_nan_last_f64(y[p], y[p1]).is_lt() {
+                p2 = p1;
+                p1 = p;
+            } else if crate::stats::cmp_desc_nan_last_f64(y[p], y[p2]).is_lt() {
+                p2 = p;
+            }
+        }
         let (lo, hi) = if p1 < p2 { (p1, p2) } else { (p2, p1) };
         let valley = y[lo..=hi].iter().cloned().fold(f64::MAX, f64::min);
         let minpk = y[p1].min(y[p2]);
@@ -1089,5 +1209,137 @@ mod tests {
         let idx = |name: &str| NAMES.iter().position(|&n| n == name).unwrap();
         assert!(v[idx("n_local_maxima")] >= 2.0);
         assert!(v[idx("modality")] > 0.0);
+    }
+
+    fn old_emg_shape(x: &[f64], mu: f64, sigma: f64, tau: f64) -> Vec<f64> {
+        let sqrt2 = std::f64::consts::SQRT_2;
+        x.iter()
+            .map(|&t| {
+                let arg = (0.5 * (sigma / tau) * (sigma / tau) + (mu - t) / tau).clamp(-30.0, 30.0);
+                let z = (mu - t) / (sqrt2 * sigma) + sigma / (sqrt2 * tau);
+                let v = arg.exp() * erfc(z);
+                if v.is_finite() {
+                    v.max(0.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn emg_shape_and_improvement_match_reference_bit_for_bit() {
+        let x: Vec<f64> = (0..25).map(|i| i as f64 * 0.5).collect();
+        let mut got = vec![0.0; x.len()];
+        for &sigma in &[1e-5, 0.2, 1.5, 10.0] {
+            for &frac in &[0.1f64, 0.25, 0.5, 1.0, 2.0, 4.0] {
+                let tau = frac * sigma;
+                emg_shape_into(&x, 6.0, sigma, tau, &mut got);
+                let want = old_emg_shape(&x, 6.0, sigma, tau);
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "sigma={sigma} frac={frac}"
+                );
+            }
+        }
+        let y: Vec<f64> = x
+            .iter()
+            .map(|&t| (-(t - 5.0).powi(2) / 3.0).exp() + 0.4 * (-(t - 7.0)).exp().min(1.0))
+            .collect();
+        let mut gfit = vec![0.0; x.len()];
+        let (mut wf, mut gf) = (Vec::new(), Vec::new());
+        let (_, mu_sigma) = gaussian_fit_into(&x, &y, Some(&mut gfit), &mut wf, &mut gf);
+        let (mu, sigma) = mu_sigma.unwrap();
+        let rmse_g = (y
+            .iter()
+            .zip(&gfit)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            / y.len() as f64)
+            .sqrt();
+        let mut best = rmse_g;
+        for &frac in &[0.1f64, 0.25, 0.5, 1.0, 2.0, 4.0] {
+            let tau = frac * sigma;
+            if tau <= EPS {
+                continue;
+            }
+            let shape = old_emg_shape(&x, mu, sigma, tau);
+            let ss: f64 = shape.iter().map(|v| v * v).sum();
+            if ss <= EPS {
+                continue;
+            }
+            let a = y.iter().zip(&shape).map(|(yi, si)| yi * si).sum::<f64>() / ss;
+            let e = (y
+                .iter()
+                .zip(&shape)
+                .map(|(yi, si)| (yi - a * si) * (yi - a * si))
+                .sum::<f64>()
+                / y.len() as f64)
+                .sqrt();
+            if e.is_finite() && e < best {
+                best = e;
+            }
+        }
+        let want_imp = ((rmse_g - best) / (rmse_g + EPS)).clamp(0.0, 1.0);
+        let got_imp = emg_improvement(&x, &y, &gfit, mu_sigma, &mut wf);
+        assert_eq!(got_imp.to_bits(), want_imp.to_bits());
+    }
+
+    #[test]
+    fn chromatographic_values_match_reference_bit_for_bit() {
+        let mut scratch = super::super::FamilyScratch::default();
+        let mut out = vec![99.0; NAMES.len()];
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for &tp in &[0usize, 1, 2, 3, 21, 64, 80] {
+            let axis: Vec<f64> = (0..tp).map(|i| i as f64).collect();
+            let t0: Vec<f64> = axis
+                .iter()
+                .map(|&t| (-(t - tp as f64 * 0.4).powi(2) / 6.0).exp() + 0.05)
+                .collect();
+            let t1: Vec<f64> = axis
+                .iter()
+                .map(|&t| (-(t - tp as f64 * 0.6).powi(2) / 8.0).exp() + 0.02)
+                .collect();
+            for pred in [
+                vec![2.0, 1.0],
+                vec![2.0, 0.0],
+                vec![-1.0, 2.0],
+                vec![0.0, 0.0],
+            ] {
+                let mut e_fast = ev(axis.clone(), vec![t0.clone(), t1.clone()], pred.clone());
+                let mut e_slow = ev(axis.clone(), vec![t0.clone(), t1.clone()], pred.clone());
+                if tp > 0 && pred.iter().all(|&p| p >= 0.0) && pred.iter().any(|&p| p > 0.0) {
+                    let mut rp = vec![0.0; tp];
+                    for (fi, tr) in e_fast.traces.iter().enumerate() {
+                        let w = pred[fi].max(0.0);
+                        for j in 0..tp {
+                            rp[j] += w * tr[j];
+                        }
+                    }
+                    e_fast.ref_profile = rp;
+                }
+                // Force fallback by emptying cached ref profiles on e_slow.
+                e_slow.ref_profile.clear();
+                e_slow.ref_profile_full.clear();
+                out.fill(99.0);
+                values_into(&e_fast, &mut scratch, &mut out);
+                let fast_bits = bits(&out);
+                out.fill(99.0);
+                values_into(&e_slow, &mut scratch, &mut out);
+                let slow_bits = bits(&out);
+                assert_eq!(fast_bits, slow_bits, "tp={tp} pred={pred:?}");
+            }
+        }
+        // Zero-weight NaN trace must fall back instead of trusting cached ref_profile.
+        let axis: Vec<f64> = (0..10).map(|i| i as f64).collect();
+        let mut e = ev(
+            axis,
+            vec![vec![1.0; 10], vec![f64::NAN; 10]],
+            vec![1.0, 0.0],
+        );
+        e.ref_profile = vec![f64::NAN; 10];
+        values_into(&e, &mut scratch, &mut out);
+        assert!(out.iter().all(|x| x.is_finite()));
     }
 }

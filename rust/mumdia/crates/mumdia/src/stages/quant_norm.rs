@@ -12,7 +12,7 @@
 //! appearance. A run's duplicate rows of one ion keep the largest quantity, the last of
 //! equal ones. `quantity_normalised = quantity / 2^shift`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use anyhow::{bail, Context as _, Result};
@@ -20,6 +20,7 @@ use mumdia_core::config::{CrossRunNormalisation, QuantConfig};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
 use mumdia_io::table::{write_table_hashed, Col, TableFile};
+use rayon::prelude::*;
 use serde_json::json;
 use tracing::{info, warn};
 
@@ -137,13 +138,139 @@ fn positive(q: Option<f64>) -> Option<f64> {
     q.filter(|v| v.is_finite() && *v > 0.0)
 }
 
+/// Dense ion id per charge state of one peptidoform, assigned in first-appearance order.
+enum ChargeIds {
+    One(i32, u32),
+    Many(Vec<(i32, u32)>),
+}
+
+fn intern_ion(
+    index: &mut HashMap<String, ChargeIds>,
+    next_id: &mut u32,
+    pform: &str,
+    charge: i32,
+) -> u32 {
+    if let Some(slots) = index.get_mut(pform) {
+        match slots {
+            ChargeIds::One(z, id) => {
+                if *z == charge {
+                    return *id;
+                }
+                let first = (*z, *id);
+                let new_id = *next_id;
+                *next_id = next_id
+                    .checked_add(1)
+                    .expect("quant-normalise: fewer than 2^32 distinct ions");
+                *slots = ChargeIds::Many(vec![first, (charge, new_id)]);
+                new_id
+            }
+            ChargeIds::Many(v) => {
+                if let Some(&(_, id)) = v.iter().find(|&&(z, _)| z == charge) {
+                    return id;
+                }
+                let new_id = *next_id;
+                *next_id = next_id
+                    .checked_add(1)
+                    .expect("quant-normalise: fewer than 2^32 distinct ions");
+                v.push((charge, new_id));
+                new_id
+            }
+        }
+    } else {
+        let new_id = *next_id;
+        *next_id = next_id
+            .checked_add(1)
+            .expect("quant-normalise: fewer than 2^32 distinct ions");
+        index.insert(pform.to_owned(), ChargeIds::One(charge, new_id));
+        new_id
+    }
+}
+
+/// Positive observations of one run collected in Pass 1 in `candidate_id` (or file) order.
+struct RunObs {
+    ion: Vec<u32>,
+    log2_q: Vec<f64>,
+    rt: Vec<f64>,
+}
+
+/// Pass 1 reader: reads only the 5 fitting columns for one run, interns every row's ion key in
+/// `candidate_id` (or file) order (including non-positive/null rows so `n_ions` matches the
+/// full-table pass), collects positive observations when `collect_obs` is true, and drops the
+/// run's raw columns on return.
+fn read_run_fit_pass(
+    path: &str,
+    collect_obs: bool,
+    ion_index: &mut HashMap<String, ChargeIds>,
+    next_ion_id: &mut u32,
+) -> Result<RunObs> {
+    let t = TableFile::open(path).with_context(|| format!("opening {path}"))?;
+    let cid = if t.has_column("candidate_id") {
+        Some(t.u32("candidate_id")?)
+    } else {
+        None
+    };
+    let (pform_off, pform_buf) = t.str_flat("peptidoform")?;
+    let charge = t.i32("charge")?;
+    let quantity = t.f64("quantity")?;
+    let apex_rt = if collect_obs && t.has_column("integration_apex_rt") {
+        Some(t.f64("integration_apex_rt")?)
+    } else {
+        None
+    };
+    let order: Option<Vec<u32>> = match &cid {
+        Some(c) if !c.windows(2).all(|w| w[0] <= w[1]) => {
+            let n_u32 = u32::try_from(t.nrows).with_context(|| {
+                format!(
+                    "quant-normalise: {path} has {} rows (exceeds u32::MAX)",
+                    t.nrows
+                )
+            })?;
+            let mut o: Vec<u32> = (0..n_u32).collect();
+            o.sort_by_key(|&i| c[i as usize]);
+            Some(o)
+        }
+        _ => None,
+    };
+    drop(cid);
+    let mut obs = RunObs {
+        ion: Vec::new(),
+        log2_q: Vec::new(),
+        rt: Vec::new(),
+    };
+    for step in 0..t.nrows {
+        let i = match &order {
+            Some(o) => o[step] as usize,
+            None => step,
+        };
+        let pf = &pform_buf[pform_off[i]..pform_off[i + 1]];
+        let ion_id = intern_ion(ion_index, next_ion_id, pf, charge[i]);
+        if collect_obs {
+            let q = quantity[i];
+            if q.is_finite() && q > 0.0 {
+                obs.ion.push(ion_id);
+                obs.log2_q.push(q.log2());
+                let rt_val = apex_rt.as_ref().map_or(f64::NAN, |v| {
+                    let x = v[i];
+                    if x.is_finite() {
+                        x
+                    } else {
+                        f64::NAN
+                    }
+                });
+                obs.rt.push(rt_val);
+            }
+        }
+    }
+    Ok(obs)
+}
+
 /// Normalise every run's `peptide_quant` and write the normalised tables and the shifts.
 ///
 /// The normalised table of a run is row-aligned with its `peptide_quant`: the key columns,
 /// `quant_status`, `n_fragments_used` and `integration_apex_rt` copied, the raw `quantity`,
 /// `quantity_normalised = quantity / 2^normalisation_log2_shift` and the shift at the row's
 /// apex. A row without a positive finite quantity keeps its value in both columns. The
-/// source's `candidate_id`, `base_peptide_id`, `first_pass_id` and `q1_quant` follow, each
+/// source's `candidate_id`, `base_peptide_id`, `first_pass_id`, `q1_quant` and `quant_confidence` follow, each
 /// when the source has it (`peptide_quant_normalised` v2), so a row is joined back to its
 /// candidate by key and not by its position.
 pub fn run(p: NormaliseParams) -> Result<NormaliseWritten> {
@@ -171,54 +298,52 @@ pub fn run(p: NormaliseParams) -> Result<NormaliseWritten> {
         warn!("quant-normalise: one run has no cross-run reference; its shift is 0");
     }
     check_rank(p.cfg.normalisation_rank, n)?;
-    let tables: Vec<QuantTable> = p
-        .inputs
-        .iter()
-        .map(|path| read_quant(path))
-        .collect::<Result<_>>()?;
-    let order_of = |t: &QuantTable| -> Vec<usize> {
-        let mut o: Vec<usize> = (0..t.pform.len()).collect();
-        if let Some(c) = &t.cid {
-            o.sort_by_key(|&i| c[i]);
-        }
-        o
-    };
-    let orders: Vec<Vec<usize>> = tables.iter().map(order_of).collect();
-    let mut ion_index: BTreeMap<(&str, i32), usize> = BTreeMap::new();
-    for (t, o) in tables.iter().zip(&orders) {
-        for &i in o {
-            let next = ion_index.len();
-            ion_index
-                .entry((t.pform[i].as_str(), t.charge[i]))
-                .or_insert(next);
+    let mut ion_index: HashMap<String, ChargeIds> = HashMap::new();
+    let mut next_ion_id = 0u32;
+    let mut run_obs: Vec<RunObs> = Vec::with_capacity(if n >= 2 { n } else { 0 });
+    for path in p.inputs {
+        let obs = read_run_fit_pass(path, n >= 2, &mut ion_index, &mut next_ion_id)?;
+        if n >= 2 {
+            run_obs.push(obs);
         }
     }
-    let n_ions = ion_index.len();
-    let mut y = vec![f64::NAN; n_ions * n];
-    let mut rt = vec![f64::NAN; n_ions * n];
-    for (r, (t, o)) in tables.iter().zip(&orders).enumerate() {
-        for &i in o {
-            let Some(q) = positive(t.quantity[i]) else {
-                continue;
-            };
-            let ion = ion_index[&(t.pform[i].as_str(), t.charge[i])];
-            let v = q.log2();
-            let cell = ion * n + r;
-            if y[cell].is_nan() || v >= y[cell] {
-                y[cell] = v;
-                rt[cell] = t.apex_rt[i].filter(|x| x.is_finite()).unwrap_or(f64::NAN);
+    let n_ions = next_ion_id as usize;
+    drop(ion_index);
+    let fit = if n < 2 {
+        quant_stable::fit(
+            &quant_stable::Matrix {
+                y: &[],
+                rt: &[],
+                n_ions,
+                runs: n,
+            },
+            p.cfg.normalisation_rank,
+        )
+    } else {
+        let mut y = vec![f64::NAN; n_ions * n];
+        let mut rt = vec![f64::NAN; n_ions * n];
+        for (r, obs) in run_obs.into_iter().enumerate() {
+            for ((ion, v), rt_val) in obs.ion.into_iter().zip(obs.log2_q).zip(obs.rt) {
+                let cell = (ion as usize) * n + r;
+                if y[cell].is_nan() || v >= y[cell] {
+                    y[cell] = v;
+                    rt[cell] = rt_val;
+                }
             }
         }
-    }
-    let fit = quant_stable::fit(
-        &quant_stable::Matrix {
-            y: &y,
-            rt: &rt,
-            n_ions,
-            runs: n,
-        },
-        p.cfg.normalisation_rank,
-    );
+        let fit = quant_stable::fit(
+            &quant_stable::Matrix {
+                y: &y,
+                rt: &rt,
+                n_ions,
+                runs: n,
+            },
+            p.cfg.normalisation_rank,
+        );
+        drop(y);
+        drop(rt);
+        fit
+    };
     for (pass, info) in fit.passes.iter().enumerate() {
         info!(
             pass = pass + 1,
@@ -237,108 +362,137 @@ pub fn run(p: NormaliseParams) -> Result<NormaliseWritten> {
              set)"
         );
     }
-    write_outputs(&p, &tables, &fit, n_ions, t0)
+    write_outputs(&p, &fit, n_ions, t0)
+}
+
+/// Fit ions of the last pass that estimated the shift; 0 when the run is not shifted.
+#[inline]
+fn n_estimation(c: &quant_stable::Curve) -> usize {
+    if c.fitted {
+        c.n_fit
+    } else {
+        0
+    }
+}
+
+/// Pass 2 worker: read one run's full `peptide_quant`, compute its shift and normalised
+/// quantities, move every column straight into `write_table_hashed` (zero clones), and write its
+/// sidecar report.
+fn write_one_run(
+    p: &NormaliseParams,
+    r: usize,
+    c: &quant_stable::Curve,
+    elapsed: u128,
+) -> Result<(Written, (&'static str, u32))> {
+    let t = read_quant(&p.inputs[r])?;
+    let shift: Vec<f64> = t.apex_rt.iter().map(|&rt| c.at(rt)).collect();
+    let normalised: Vec<Option<f64>> = t
+        .quantity
+        .iter()
+        .zip(&shift)
+        .map(|(&q, &d)| match positive(q) {
+            Some(v) => Some(v / d.exp2()),
+            None => q,
+        })
+        .collect();
+    let out = &p.outputs[r];
+    let mut cols = vec![
+        Col::Str("peptidoform".into(), t.pform),
+        Col::I32("charge".into(), t.charge),
+        Col::Str("protein_group".into(), t.protein_group),
+        Col::OptF64("quantity".into(), t.quantity),
+        Col::OptF64("quantity_normalised".into(), normalised),
+        Col::F64("normalisation_log2_shift".into(), shift),
+        Col::Str("quant_status".into(), t.status),
+        Col::I32("n_fragments_used".into(), t.n_fragments),
+        Col::OptF64("integration_apex_rt".into(), t.apex_rt),
+    ];
+    // The source's keys, appended last so every column of v1 keeps its position.
+    let v1_columns = cols.len();
+    if let Some(v) = t.cid {
+        cols.push(Col::U32("candidate_id".into(), v));
+    }
+    if let Some(v) = t.base {
+        cols.push(Col::U32("base_peptide_id".into(), v));
+    }
+    if let Some(v) = t.first_pass {
+        cols.push(Col::Bool(crate::stages::quant::FIRST_PASS_ID.into(), v));
+    }
+    if let Some(v) = t.q1_quant {
+        cols.push(Col::Str("q1_quant".into(), v));
+    }
+    if let Some(v) = t.quant_confidence {
+        cols.push(Col::OptF64(
+            crate::stages::quant::QUANT_CONFIDENCE.into(),
+            v,
+        ));
+    }
+    let schema = artifact::peptide_quant_normalised(cols.len() > v1_columns);
+    let w = write_table_hashed(out, cols)?;
+    let mut stats = BTreeMap::new();
+    stats.insert("global_log2_shift".to_string(), json!(c.global));
+    stats.insert("n_rt_bins".to_string(), json!(c.knot_rt.len()));
+    stats.insert("n_ions".to_string(), json!(c.n_fit));
+    stats.insert("n_estimation".to_string(), json!(n_estimation(c)));
+    let report = ArtifactReport {
+        logical_name: schema.0.to_string(),
+        schema_name: schema.0.to_string(),
+        schema_version: schema.1,
+        stage: "quant-normalise".to_string(),
+        rows: w.rows,
+        content_hash: w.content_hash.clone(),
+        params: json!({ "config_hash": p.config_hash, "run": r, "input": p.inputs[r] }),
+        stats,
+        model_identity: None,
+        elapsed_ms: elapsed,
+    };
+    report.write_for(out)?;
+    Ok((w, schema))
 }
 
 /// Write each run's normalised table and the shifts table of `fit`.
 fn write_outputs(
     p: &NormaliseParams,
-    tables: &[QuantTable],
     fit: &StableFit,
     n_ions: usize,
     t0: Instant,
 ) -> Result<NormaliseWritten> {
-    let n = tables.len();
+    let n = p.inputs.len();
     let elapsed = t0.elapsed().as_millis();
-    // Fit ions of the last pass that estimated the shift; 0 when the run is not shifted.
-    let n_estimation = |c: &quant_stable::Curve| if c.fitted { c.n_fit } else { 0 };
     let mut written: Vec<Written> = Vec::with_capacity(n);
     let mut schemas: Vec<(&'static str, u32)> = Vec::with_capacity(n);
-    for (r, t) in tables.iter().enumerate() {
-        let c = &fit.curves[r];
-        let shift: Vec<f64> = t.apex_rt.iter().map(|&rt| c.at(rt)).collect();
-        let normalised: Vec<Option<f64>> = t
-            .quantity
-            .iter()
-            .zip(&shift)
-            .map(|(&q, &d)| match positive(q) {
-                Some(v) => Some(v / d.exp2()),
-                None => q,
-            })
-            .collect();
-        let out = &p.outputs[r];
-        let mut cols = vec![
-            Col::Str("peptidoform".into(), t.pform.clone()),
-            Col::I32("charge".into(), t.charge.clone()),
-            Col::Str("protein_group".into(), t.protein_group.clone()),
-            Col::OptF64("quantity".into(), t.quantity.clone()),
-            Col::OptF64("quantity_normalised".into(), normalised),
-            Col::F64("normalisation_log2_shift".into(), shift),
-            Col::Str("quant_status".into(), t.status.clone()),
-            Col::I32("n_fragments_used".into(), t.n_fragments.clone()),
-            Col::OptF64("integration_apex_rt".into(), t.apex_rt.clone()),
-        ];
-        // The source's keys, appended last so every column of v1 keeps its position.
-        let v1_columns = cols.len();
-        if let Some(v) = &t.cid {
-            cols.push(Col::U32("candidate_id".into(), v.clone()));
-        }
-        if let Some(v) = &t.base {
-            cols.push(Col::U32("base_peptide_id".into(), v.clone()));
-        }
-        if let Some(v) = &t.first_pass {
-            cols.push(Col::Bool(
-                crate::stages::quant::FIRST_PASS_ID.into(),
-                v.clone(),
-            ));
-        }
-        if let Some(v) = &t.q1_quant {
-            cols.push(Col::Str("q1_quant".into(), v.clone()));
-        }
-        if let Some(v) = &t.quant_confidence {
-            cols.push(Col::OptF64(
-                crate::stages::quant::QUANT_CONFIDENCE.into(),
-                v.clone(),
-            ));
-        }
-        let schema = artifact::peptide_quant_normalised(cols.len() > v1_columns);
-        let w = write_table_hashed(out, cols)?;
-        let mut stats = BTreeMap::new();
-        stats.insert("global_log2_shift".to_string(), json!(c.global));
-        stats.insert("n_rt_bins".to_string(), json!(c.knot_rt.len()));
-        stats.insert("n_ions".to_string(), json!(c.n_fit));
-        stats.insert("n_estimation".to_string(), json!(n_estimation(c)));
-        let report = ArtifactReport {
-            logical_name: schema.0.to_string(),
-            schema_name: schema.0.to_string(),
-            schema_version: schema.1,
-            stage: "quant-normalise".to_string(),
-            rows: w.rows,
-            content_hash: w.content_hash.clone(),
-            params: json!({ "config_hash": p.config_hash, "run": r, "input": p.inputs[r] }),
-            stats,
-            model_identity: None,
-            elapsed_ms: elapsed,
+    let batch_size = rayon::current_num_threads().clamp(1, 4);
+    let run_ids: Vec<usize> = (0..n).collect();
+    for chunk in run_ids.chunks(batch_size) {
+        let batch_out: Vec<(Written, (&'static str, u32))> = if chunk.len() == 1 {
+            vec![write_one_run(p, chunk[0], &fit.curves[chunk[0]], elapsed)?]
+        } else {
+            chunk
+                .par_iter()
+                .map(|&r| write_one_run(p, r, &fit.curves[r], elapsed))
+                .collect::<Result<Vec<_>>>()?
         };
-        report.write_for(out)?;
-        if !c.fitted && n >= 2 {
-            warn!(
+        for (&r, (w, schema)) in chunk.iter().zip(batch_out) {
+            let c = &fit.curves[r];
+            if !c.fitted && n >= 2 {
+                warn!(
+                    run = r,
+                    n_ions = c.n_fit,
+                    min_ions_per_bin = quant_stable::MIN_IONS,
+                    "quant-normalise: too few estimation ions; the run is not shifted"
+                );
+            }
+            info!(
                 run = r,
+                global_log2_shift = c.global,
+                rt_bins = c.knot_rt.len(),
                 n_ions = c.n_fit,
-                min_ions_per_bin = quant_stable::MIN_IONS,
-                "quant-normalise: too few estimation ions; the run is not shifted"
+                n_estimation = n_estimation(c),
+                "quant-normalise: run shift"
             );
+            written.push(w);
+            schemas.push(schema);
         }
-        info!(
-            run = r,
-            global_log2_shift = c.global,
-            rt_bins = c.knot_rt.len(),
-            n_ions = c.n_fit,
-            n_estimation = n_estimation(c),
-            "quant-normalise: run shift"
-        );
-        written.push(w);
-        schemas.push(schema);
     }
     // The shifts: per run, one row for the global shift (bin -1, no retention time), then
     // one per retention-time bin.
@@ -964,5 +1118,468 @@ mod tests {
                 assert_eq!(t.str("q1_quant").unwrap(), q1);
             }
         }
+    }
+
+    /// Reference in-memory implementation matching the pre-`QN-1` `run` + `write_outputs` verbatim.
+    fn reference_run(p: NormaliseParams) -> Result<NormaliseWritten> {
+        let t0 = Instant::now();
+        let n = p.inputs.len();
+        check_rank(p.cfg.normalisation_rank, n)?;
+        let tables: Vec<QuantTable> = p
+            .inputs
+            .iter()
+            .map(|path| read_quant(path))
+            .collect::<Result<_>>()?;
+        let orders: Vec<Vec<usize>> = tables
+            .iter()
+            .map(|t| {
+                let mut o: Vec<usize> = (0..t.pform.len()).collect();
+                if let Some(c) = &t.cid {
+                    o.sort_by_key(|&i| c[i]);
+                }
+                o
+            })
+            .collect();
+        let mut ion_index: BTreeMap<(&str, i32), usize> = BTreeMap::new();
+        for (t, o) in tables.iter().zip(&orders) {
+            for &i in o {
+                let next = ion_index.len();
+                ion_index
+                    .entry((t.pform[i].as_str(), t.charge[i]))
+                    .or_insert(next);
+            }
+        }
+        let n_ions = ion_index.len();
+        let mut y = vec![f64::NAN; n_ions * n];
+        let mut rt = vec![f64::NAN; n_ions * n];
+        for (r, (t, o)) in tables.iter().zip(&orders).enumerate() {
+            for &i in o {
+                let Some(q) = positive(t.quantity[i]) else {
+                    continue;
+                };
+                let ion = ion_index[&(t.pform[i].as_str(), t.charge[i])];
+                let v = q.log2();
+                let cell = ion * n + r;
+                if y[cell].is_nan() || v >= y[cell] {
+                    y[cell] = v;
+                    rt[cell] = t.apex_rt[i].filter(|x| x.is_finite()).unwrap_or(f64::NAN);
+                }
+            }
+        }
+        let fit = quant_stable::fit(
+            &quant_stable::Matrix {
+                y: &y,
+                rt: &rt,
+                n_ions,
+                runs: n,
+            },
+            p.cfg.normalisation_rank,
+        );
+        let elapsed = t0.elapsed().as_millis();
+        let mut written = Vec::with_capacity(n);
+        let mut schemas = Vec::with_capacity(n);
+        for (r, t) in tables.iter().enumerate() {
+            let c = &fit.curves[r];
+            let shift: Vec<f64> = t.apex_rt.iter().map(|&rt| c.at(rt)).collect();
+            let normalised: Vec<Option<f64>> = t
+                .quantity
+                .iter()
+                .zip(&shift)
+                .map(|(&q, &d)| match positive(q) {
+                    Some(v) => Some(v / d.exp2()),
+                    None => q,
+                })
+                .collect();
+            let out = &p.outputs[r];
+            let mut cols = vec![
+                Col::Str("peptidoform".into(), t.pform.clone()),
+                Col::I32("charge".into(), t.charge.clone()),
+                Col::Str("protein_group".into(), t.protein_group.clone()),
+                Col::OptF64("quantity".into(), t.quantity.clone()),
+                Col::OptF64("quantity_normalised".into(), normalised),
+                Col::F64("normalisation_log2_shift".into(), shift),
+                Col::Str("quant_status".into(), t.status.clone()),
+                Col::I32("n_fragments_used".into(), t.n_fragments.clone()),
+                Col::OptF64("integration_apex_rt".into(), t.apex_rt.clone()),
+            ];
+            let v1_columns = cols.len();
+            if let Some(v) = &t.cid {
+                cols.push(Col::U32("candidate_id".into(), v.clone()));
+            }
+            if let Some(v) = &t.base {
+                cols.push(Col::U32("base_peptide_id".into(), v.clone()));
+            }
+            if let Some(v) = &t.first_pass {
+                cols.push(Col::Bool(
+                    crate::stages::quant::FIRST_PASS_ID.into(),
+                    v.clone(),
+                ));
+            }
+            if let Some(v) = &t.q1_quant {
+                cols.push(Col::Str("q1_quant".into(), v.clone()));
+            }
+            let schema = artifact::peptide_quant_normalised(cols.len() > v1_columns);
+            let w = write_table_hashed(out, cols)?;
+            let mut stats = BTreeMap::new();
+            stats.insert("global_log2_shift".to_string(), json!(c.global));
+            stats.insert("n_rt_bins".to_string(), json!(c.knot_rt.len()));
+            stats.insert("n_ions".to_string(), json!(c.n_fit));
+            stats.insert("n_estimation".to_string(), json!(n_estimation(c)));
+            ArtifactReport {
+                logical_name: schema.0.to_string(),
+                schema_name: schema.0.to_string(),
+                schema_version: schema.1,
+                stage: "quant-normalise".to_string(),
+                rows: w.rows,
+                content_hash: w.content_hash.clone(),
+                params: json!({ "config_hash": p.config_hash, "run": r, "input": p.inputs[r] }),
+                stats,
+                model_identity: None,
+                elapsed_ms: elapsed,
+            }
+            .write_for(out)?;
+            written.push(w);
+            schemas.push(schema);
+        }
+        let (mut c_run, mut c_bin, mut c_lo, mut c_hi, mut c_ctr) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut c_n, mut c_ne, mut c_median, mut c_shift) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (r, c) in fit.curves.iter().enumerate() {
+            c_run.push(r as i32);
+            c_bin.push(-1);
+            c_lo.push(None);
+            c_hi.push(None);
+            c_ctr.push(None);
+            c_n.push(c.n_fit as i32);
+            c_ne.push(n_estimation(c) as i32);
+            c_median.push(c.global);
+            c_shift.push(c.global);
+            for b in 0..c.knot_rt.len() {
+                c_run.push(r as i32);
+                c_bin.push(b as i32);
+                c_lo.push(Some(c.knot_lo[b]));
+                c_hi.push(Some(c.knot_hi[b]));
+                c_ctr.push(Some(c.knot_rt[b]));
+                c_n.push(c.knot_n[b] as i32);
+                c_ne.push(c.knot_n[b] as i32);
+                c_median.push(c.knot_median[b]);
+                c_shift.push(c.knot_shift[b]);
+            }
+        }
+        let sw = write_table_hashed(
+            p.shifts_out,
+            vec![
+                Col::I32("run".into(), c_run),
+                Col::I32("bin".into(), c_bin),
+                Col::OptF64("rt_lo".into(), c_lo),
+                Col::OptF64("rt_hi".into(), c_hi),
+                Col::OptF64("rt_center".into(), c_ctr),
+                Col::I32("n_ions".into(), c_n),
+                Col::I32("n_estimation".into(), c_ne),
+                Col::F64("log2_median".into(), c_median),
+                Col::F64("log2_shift".into(), c_shift),
+            ],
+        )?;
+        let mut stats = BTreeMap::new();
+        stats.insert("n_runs".to_string(), json!(n));
+        stats.insert("n_ions".to_string(), json!(n_ions));
+        stats.insert(
+            "global_log2_shift".to_string(),
+            json!(fit.curves.iter().map(|c| c.global).collect::<Vec<f64>>()),
+        );
+        stats.insert(
+            "stable_set".to_string(),
+            json!(fit
+                .passes
+                .iter()
+                .map(|i| json!({
+                    "k": i.k,
+                    "eigenvalues": i.eigenvalues,
+                    "sigma": i.sigma,
+                    "complete_ions": i.n_complete,
+                    "stable_ions": i.n_stable,
+                }))
+                .collect::<Vec<_>>()),
+        );
+        if fit.kept_earlier_curves {
+            stats.insert("stable_set_kept_earlier_curves".to_string(), json!(true));
+        }
+        ArtifactReport {
+            logical_name: artifact::QUANT_NORMALISATION.0.to_string(),
+            schema_name: artifact::QUANT_NORMALISATION.0.to_string(),
+            schema_version: artifact::QUANT_NORMALISATION.1,
+            stage: "quant-normalise".to_string(),
+            rows: sw.rows,
+            content_hash: sw.content_hash.clone(),
+            params: json!({
+                "method": format!("{:?}", CrossRunNormalisation::StableSet),
+                "rank": p.cfg.normalisation_rank.map_or(json!("auto"), |k| json!(k)),
+                "rt_bins": quant_stable::RT_BINS,
+                "min_ions_per_bin": quant_stable::MIN_IONS,
+                "min_runs": min_runs(n),
+                "iterations": quant_stable::ITERATIONS,
+                "inputs": p.inputs,
+                "config_hash": p.config_hash,
+            }),
+            stats,
+            model_identity: None,
+            elapsed_ms: elapsed,
+        }
+        .write_for(p.shifts_out)?;
+        let n_shift_rows = sw.rows;
+        Ok(NormaliseWritten {
+            tables: written,
+            schemas,
+            shifts: sw,
+            n_shift_rows,
+        })
+    }
+
+    #[test]
+    fn two_pass_normalisation_matches_in_memory_reference_byte_for_byte() {
+        let cfg = QuantConfig {
+            normalisation: CrossRunNormalisation::StableSet,
+            ..QuantConfig::default()
+        };
+        let check = |tag: &str, inputs: &[String]| {
+            let n = inputs.len();
+            let got_outs: Vec<String> = (0..n)
+                .map(|r| test_path(&format!("{tag}_got_{r}.parquet")))
+                .collect();
+            let ref_outs: Vec<String> = (0..n)
+                .map(|r| test_path(&format!("{tag}_ref_{r}.parquet")))
+                .collect();
+            let got_shifts = test_path(&format!("{tag}_got_shifts.parquet"));
+            let ref_shifts = test_path(&format!("{tag}_ref_shifts.parquet"));
+            let gw = run(NormaliseParams {
+                inputs,
+                outputs: &got_outs,
+                shifts_out: &got_shifts,
+                cfg: &cfg,
+                config_hash: "ref-check",
+            })
+            .unwrap();
+            let rw = reference_run(NormaliseParams {
+                inputs,
+                outputs: &ref_outs,
+                shifts_out: &ref_shifts,
+                cfg: &cfg,
+                config_hash: "ref-check",
+            })
+            .unwrap();
+            assert_eq!(gw.schemas, rw.schemas, "{tag}: schemas");
+            assert_eq!(gw.n_shift_rows, rw.n_shift_rows, "{tag}: n_shift_rows");
+            for r in 0..n {
+                assert_eq!(
+                    std::fs::read(&got_outs[r]).unwrap(),
+                    std::fs::read(&ref_outs[r]).unwrap(),
+                    "{tag}: run {r} bytes"
+                );
+                let mut g_rep: serde_json::Value =
+                    mumdia_io::json::read_json(&format!("{}.report.json", got_outs[r])).unwrap();
+                let mut r_rep: serde_json::Value =
+                    mumdia_io::json::read_json(&format!("{}.report.json", ref_outs[r])).unwrap();
+                g_rep["elapsed_ms"] = json!(0);
+                r_rep["elapsed_ms"] = json!(0);
+                assert_eq!(g_rep, r_rep, "{tag}: run {r} report");
+            }
+            assert_eq!(
+                std::fs::read(&got_shifts).unwrap(),
+                std::fs::read(&ref_shifts).unwrap(),
+                "{tag}: shifts bytes"
+            );
+            let mut gs_rep: serde_json::Value =
+                mumdia_io::json::read_json(&format!("{got_shifts}.report.json")).unwrap();
+            let mut rs_rep: serde_json::Value =
+                mumdia_io::json::read_json(&format!("{ref_shifts}.report.json")).unwrap();
+            gs_rep["elapsed_ms"] = json!(0);
+            rs_rep["elapsed_ms"] = json!(0);
+            assert_eq!(gs_rep, rs_rep, "{tag}: shifts report");
+        };
+
+        // (a) 4 runs with out-of-order candidate_id, duplicates (higher qty wins, equal qty keeps
+        // last in cid order), trailing null/zero/negative/NaN still counted in n_ions, non-finite
+        // and null apex RT, and all v2 key columns.
+        let mut rng = Rng(0x2A55_0102);
+        let inputs_a: Vec<String> = (0..4)
+            .map(|r| test_path(&format!("ref_a_{r}.parquet")))
+            .collect();
+        for (r, path) in inputs_a.iter().enumerate() {
+            let load = [0.0, 0.6, -0.4, 0.2][r];
+            let mut cid = Vec::new();
+            let mut base = Vec::new();
+            let mut pf = Vec::new();
+            let mut ch = Vec::new();
+            let mut pg = Vec::new();
+            let mut qty = Vec::new();
+            let mut status = Vec::new();
+            let mut nfrag = Vec::new();
+            let mut rt = Vec::new();
+            let mut fp = Vec::new();
+            let mut q1 = Vec::new();
+            // 500 ions with interleaved out-of-order candidate IDs (and charge 3 on every 3rd).
+            for i in 0..500u32 {
+                let z = if i.is_multiple_of(3) { 3 } else { 2 };
+                let q = (16.0 + 4.0 * rng.uniform() + load + 0.03 * rng.normal()).exp2();
+                cid.push(10_000 - i * 3);
+                base.push(i);
+                pf.push(format!("PEP{i}"));
+                ch.push(z);
+                pg.push("PG1".to_string());
+                qty.push(Some(q));
+                status.push("ok".to_string());
+                nfrag.push(3);
+                rt.push(if i.is_multiple_of(17) {
+                    None
+                } else if i.is_multiple_of(19) {
+                    Some(f64::INFINITY)
+                } else {
+                    Some(i as f64)
+                });
+                fp.push(i.is_multiple_of(2));
+                q1.push("belonging".to_string());
+            }
+            // Duplicate (PEP0, 3): higher qty at smaller cid, equal qty at larger cid with
+            // distinct apex RT (must keep the last equal in cid order), and trailing invalid rows.
+            for (c_val, q_val, rt_val) in [
+                (20_002u32, Some(1.0e7), Some(11.0)),
+                (20_001u32, Some(1.0e7), Some(22.0)),
+                (20_003u32, None, Some(33.0)),
+                (20_004u32, Some(0.0), Some(44.0)),
+                (20_005u32, Some(-5.0), Some(55.0)),
+                (20_006u32, Some(f64::NAN), Some(66.0)),
+            ] {
+                cid.push(c_val);
+                base.push(0);
+                pf.push("PEP0".to_string());
+                ch.push(3);
+                pg.push("PG1".to_string());
+                qty.push(q_val);
+                status.push("dup".to_string());
+                nfrag.push(2);
+                rt.push(rt_val);
+                fp.push(false);
+                q1.push("fallback".to_string());
+            }
+            // Distinct non-positive-only ions that still contribute to n_ions.
+            for (off, q_val) in [
+                (0u32, None),
+                (1, Some(0.0)),
+                (2, Some(-1.0)),
+                (3, Some(f64::NAN)),
+            ] {
+                cid.push(30_000 + off);
+                base.push(900 + off);
+                pf.push(format!("ONLYBAD{off}"));
+                ch.push(2);
+                pg.push("PG2".to_string());
+                qty.push(q_val);
+                status.push("missing".to_string());
+                nfrag.push(0);
+                rt.push(Some(1.0));
+                fp.push(false);
+                q1.push("no_traces".to_string());
+            }
+            mumdia_io::table::write_table(
+                path,
+                vec![
+                    Col::U32("candidate_id".into(), cid),
+                    Col::U32("base_peptide_id".into(), base),
+                    Col::Str("peptidoform".into(), pf),
+                    Col::I32("charge".into(), ch),
+                    Col::Str("protein_group".into(), pg),
+                    Col::OptF64("quantity".into(), qty),
+                    Col::Str("quant_status".into(), status),
+                    Col::I32("n_fragments_used".into(), nfrag),
+                    Col::OptF64("integration_apex_rt".into(), rt),
+                    Col::Bool(crate::stages::quant::FIRST_PASS_ID.into(), fp),
+                    Col::Str("q1_quant".into(), q1),
+                ],
+            )
+            .unwrap();
+        }
+        check("v2_unordered", &inputs_a);
+
+        // (b) Runs without candidate_id and without integration_apex_rt.
+        let inputs_b: Vec<String> = (0..3)
+            .map(|r| test_path(&format!("ref_b_{r}.parquet")))
+            .collect();
+        for (r, path) in inputs_b.iter().enumerate() {
+            let n_rows = 260usize;
+            let scale = [1.0, 2.0, 0.5][r];
+            mumdia_io::table::write_table(
+                path,
+                vec![
+                    Col::Str(
+                        "peptidoform".into(),
+                        (0..n_rows).map(|i| format!("B{i}")).collect(),
+                    ),
+                    Col::I32("charge".into(), vec![2; n_rows]),
+                    Col::Str("protein_group".into(), vec!["PG".into(); n_rows]),
+                    Col::OptF64(
+                        "quantity".into(),
+                        (0..n_rows)
+                            .map(|i| Some(1000.0 * scale * (1.0 + (i % 7) as f64)))
+                            .collect(),
+                    ),
+                    Col::Str("quant_status".into(), vec!["ok".into(); n_rows]),
+                    Col::I32("n_fragments_used".into(), vec![3; n_rows]),
+                ],
+            )
+            .unwrap();
+        }
+        check("no_cid_no_rt", &inputs_b);
+
+        // (c) Runs with strictly monotonic candidate_id (exercises sort-skip branch).
+        let inputs_c: Vec<String> = (0..3)
+            .map(|r| test_path(&format!("ref_c_{r}.parquet")))
+            .collect();
+        for (r, path) in inputs_c.iter().enumerate() {
+            let n_rows = 250usize;
+            let scale = [1.0, 1.5, 0.75][r];
+            mumdia_io::table::write_table(
+                path,
+                vec![
+                    Col::U32("candidate_id".into(), (0..n_rows as u32).collect()),
+                    Col::Str(
+                        "peptidoform".into(),
+                        (0..n_rows).map(|i| format!("C{i}")).collect(),
+                    ),
+                    Col::I32(
+                        "charge".into(),
+                        (0..n_rows).map(|i| 2 + (i % 3) as i32).collect(),
+                    ),
+                    Col::Str("protein_group".into(), vec!["PG".into(); n_rows]),
+                    Col::OptF64(
+                        "quantity".into(),
+                        (0..n_rows)
+                            .map(|i| Some(500.0 * scale * (1.0 + (i % 5) as f64)))
+                            .collect(),
+                    ),
+                    Col::Str("quant_status".into(), vec!["ok".into(); n_rows]),
+                    Col::I32("n_fragments_used".into(), vec![4; n_rows]),
+                    Col::OptF64(
+                        "integration_apex_rt".into(),
+                        (0..n_rows).map(|i| Some(i as f64)).collect(),
+                    ),
+                ],
+            )
+            .unwrap();
+        }
+        check("monotonic_cid", &inputs_c);
+
+        // (d) Single run (n == 1) including non-positive rows counted in n_ions.
+        let single_in = test_path("ref_d_0.parquet");
+        write_quant(
+            &single_in,
+            &[
+                ("P1", 2, Some(100.0), Some(1.0)),
+                ("P2", 2, None, Some(2.0)),
+                ("P3", 3, Some(0.0), None),
+                ("P1", 2, Some(50.0), Some(3.0)),
+            ],
+        );
+        check("single_run", &[single_in]);
     }
 }

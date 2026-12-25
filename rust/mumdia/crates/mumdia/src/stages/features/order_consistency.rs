@@ -40,6 +40,7 @@ const MIN_SCANS: usize = 3;
 
 /// Average (tie-corrected) ranks of `v`, ascending. Ties share the mean of the
 /// positions they span, so Spearman via `pearson` on ranks is exact.
+#[cfg(test)]
 fn avg_rank(v: &[f64]) -> Vec<f64> {
     let mut r = vec![0.0f64; v.len()];
     avg_rank_into(v, &mut Vec::with_capacity(v.len()), &mut r);
@@ -102,31 +103,44 @@ fn kendall(a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
+#[cfg(test)]
 pub fn values(e: &Evidence) -> Vec<f64> {
+    let mut out = vec![0.0; NAMES.len()];
+    let mut scratch = super::FamilyScratch::default();
+    values_into(e, &mut scratch, &mut out);
+    out
+}
+
+pub(super) fn values_into(e: &Evidence, scratch: &mut super::FamilyScratch, out: &mut [f64]) {
     let n = NAMES.len();
     let nfrag = e.traces.len();
     if nfrag < MIN_FRAGS {
-        return vec![0.0; n];
+        out[..n].fill(0.0);
+        return;
     }
     let np = e.traces[0].len();
     if np == 0 || e.traces.iter().any(|t| t.len() != np) {
-        return vec![0.0; n];
+        out[..n].fill(0.0);
+        return;
     }
 
-    // Fragments observed anywhere in the peak window.
-    let frag_ok: Vec<usize> = (0..nfrag)
-        .filter(|&i| e.traces[i].iter().any(|&x| x > 0.0))
-        .collect();
+    let frag_ok = &mut scratch.idx0;
+    frag_ok.clear();
+    for i in 0..nfrag {
+        if e.traces[i].iter().any(|&x| x > 0.0) {
+            frag_ok.push(i);
+        }
+    }
     if frag_ok.len() < MIN_FRAGS {
-        return vec![0.0; n];
+        out[..n].fill(0.0);
+        return;
     }
 
-    // Per-scan fragment vectors (restricted to observed fragments) and scan
-    // weights (total observed intensity at the scan). Keep only non-empty scans.
-    // One flat buffer, `nf` values per kept scan, instead of a `Vec` per scan.
     let nf = frag_ok.len();
-    let mut colbuf: Vec<f64> = Vec::with_capacity(np * nf);
-    let mut w: Vec<f64> = Vec::new();
+    let colbuf = &mut scratch.f0;
+    let w = &mut scratch.f1;
+    colbuf.clear();
+    w.clear();
     for k in 0..np {
         let start = colbuf.len();
         colbuf.extend(frag_ok.iter().map(|&i| e.traces[i][k]));
@@ -139,40 +153,49 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     }
     let ncols = w.len();
     if ncols < MIN_SCANS {
-        return vec![0.0; n];
+        out[..n].fill(0.0);
+        return;
     }
     let col = |c: usize| &colbuf[c * nf..(c + 1) * nf];
 
-    // Reference vector: apex-scan column if it has >= MIN_FRAGS non-zeros, else
-    // the max-total scan. `apex_idx` indexes the full peak axis; map to the
-    // filtered column if it survived, otherwise fall back.
-    // The bound comes first: `Evidence` has `pub` fields, and an `apex_idx` past the peak
-    // window indexed the traces before the check below could send it to the fallback.
-    let apex_col: Vec<f64> = if e.apex_idx < np {
-        frag_ok.iter().map(|&i| e.traces[i][e.apex_idx]).collect()
-    } else {
-        Vec::new()
-    };
+    let apex_col = &mut scratch.f2;
+    apex_col.clear();
+    if e.apex_idx < np {
+        apex_col.extend(frag_ok.iter().map(|&i| e.traces[i][e.apex_idx]));
+    }
     let apex_nz = apex_col.iter().filter(|&&x| x > 0.0).count();
-    let refv: Vec<f64> = if e.apex_idx < np && apex_nz >= MIN_FRAGS {
-        apex_col
+    let refv = &mut scratch.f3;
+    refv.clear();
+    if e.apex_idx < np && apex_nz >= MIN_FRAGS {
+        refv.extend_from_slice(apex_col);
     } else {
-        // max-total scan among the kept columns
         let mut bi = 0;
         for i in 1..ncols {
             if w[i] > w[bi] {
                 bi = i;
             }
         }
-        col(bi).to_vec()
-    };
-    let ref_argmax = argmax_pos(&refv);
-    // ref top-2 order (indices of largest, second largest)
-    let ref_top2: Option<(usize, usize)> = {
-        let mut order: Vec<usize> = (0..refv.len()).collect();
-        order.sort_by(|&i, &j| cmp_desc_nan_last_f64(refv[i], refv[j]));
-        if order.len() >= 2 && refv[order[0]] > 0.0 && refv[order[1]] > 0.0 {
-            Some((order[0], order[1]))
+        refv.extend_from_slice(col(bi));
+    }
+    let ref_argmax = argmax_pos(refv);
+    // Single-pass top-2 matching stable descending NaN-last sort.
+    let ref_top2: Option<(usize, usize)> = if refv.len() < 2 {
+        None
+    } else {
+        let (mut i0, mut i1) = (0usize, 1usize);
+        if cmp_desc_nan_last_f64(refv[1], refv[0]).is_lt() {
+            std::mem::swap(&mut i0, &mut i1);
+        }
+        for i in 2..refv.len() {
+            if cmp_desc_nan_last_f64(refv[i], refv[i0]).is_lt() {
+                i1 = i0;
+                i0 = i;
+            } else if cmp_desc_nan_last_f64(refv[i], refv[i1]).is_lt() {
+                i1 = i;
+            }
+        }
+        if refv[i0] > 0.0 && refv[i1] > 0.0 {
+            Some((i0, i1))
         } else {
             None
         }
@@ -180,35 +203,36 @@ pub fn values(e: &Evidence) -> Vec<f64> {
 
     let wsum: f64 = w.iter().sum();
 
-    // Every Spearman below is `pearson` of two average-rank vectors. The reference was
-    // ranked once per scan and every column up to three times (once against the reference,
-    // twice as an adjacent pair); each is ranked once now, and the reference ranks are
-    // centred once for the per-scan correlations (`pearson_vs` is `pearson` bit for bit).
-    // `avg_rank` is deterministic, so every rank vector and every correlation is unchanged.
-    let mut ranks = vec![0.0f64; ncols * nf];
-    let mut rank_scratch: Vec<usize> = Vec::with_capacity(nf);
+    let ranks = &mut scratch.f4;
+    ranks.clear();
+    ranks.resize(ncols * nf, 0.0f64);
+    let rank_scratch = &mut scratch.idx1;
     for c in 0..ncols {
-        avg_rank_into(col(c), &mut rank_scratch, &mut ranks[c * nf..(c + 1) * nf]);
+        avg_rank_into(col(c), rank_scratch, &mut ranks[c * nf..(c + 1) * nf]);
     }
     let rank = |c: usize| &ranks[c * nf..(c + 1) * nf];
-    let ref_rank = avg_rank(&refv);
-    let ref_rank_c = Centered::new(&ref_rank);
+    let ref_rank = &mut scratch.f5;
+    ref_rank.clear();
+    ref_rank.resize(nf, 0.0f64);
+    avg_rank_into(refv, rank_scratch, ref_rank);
+    let ref_rank_c = Centered::new(ref_rank);
 
-    // Per-scan statistics vs the reference vector, intensity-weighted.
-    let mut sp: Vec<f64> = Vec::with_capacity(ncols); // spearman per scan
-    let mut kd_acc = 0.0; // weighted kendall
-    let mut cos_acc = 0.0; // weighted self-cosine
-    let mut top1_acc = 0.0; // weighted top-1 persistence
-    let mut top2_num = 0.0; // weighted top-2 order matches
-    let mut top2_den = 0.0; // weighted scans where both top-2 frags present
-                            // argmax identity distribution (weighted) over fragment positions
-    let mut argmax_w = vec![0.0f64; frag_ok.len()];
+    let sp = &mut scratch.f6;
+    sp.clear();
+    let mut kd_acc = 0.0;
+    let mut cos_acc = 0.0;
+    let mut top1_acc = 0.0;
+    let mut top2_num = 0.0;
+    let mut top2_den = 0.0;
+    let argmax_w = &mut scratch.f7;
+    argmax_w.clear();
+    argmax_w.resize(nf, 0.0f64);
 
     for (c, &wk) in w.iter().enumerate() {
         let col = col(c);
-        sp.push(fin(pearson_vs(rank(c), &ref_rank, &ref_rank_c)));
-        kd_acc += wk * kendall(col, &refv);
-        cos_acc += wk * fin(cosine(col, &refv));
+        sp.push(fin(pearson_vs(rank(c), ref_rank, &ref_rank_c)));
+        kd_acc += wk * kendall(col, refv);
+        cos_acc += wk * fin(cosine(col, refv));
         if let (Some(a), Some(r)) = (argmax_pos(col), ref_argmax) {
             if a == r {
                 top1_acc += wk;
@@ -225,15 +249,14 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         }
     }
 
-    // Weighted mean / std of the per-scan Spearman.
     let sp_mean = {
-        let s: f64 = sp.iter().zip(&w).map(|(x, wk)| x * wk).sum();
+        let s: f64 = sp.iter().zip(w.iter()).map(|(x, wk)| x * wk).sum();
         fin(s / wsum)
     };
     let sp_std = {
         let v: f64 = sp
             .iter()
-            .zip(&w)
+            .zip(w.iter())
             .map(|(x, wk)| wk * (x - sp_mean) * (x - sp_mean))
             .sum::<f64>()
             / wsum;
@@ -244,8 +267,6 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         }
     };
 
-    // Adjacent-scan Spearman (consecutive kept columns), weighted by the mean of
-    // the two scan weights.
     let adj_mean = {
         let (mut num, mut den) = (0.0f64, 0.0f64);
         for i in 0..(ncols - 1) {
@@ -269,8 +290,6 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         0.0
     };
 
-    // Normalized Shannon entropy of the weighted argmax-fragment distribution.
-    // 0 = one fragment dominates every scan (clean), 1 = argmax uniform (noisy).
     let argmax_entropy = {
         let tot: f64 = argmax_w.iter().sum();
         if tot <= 0.0 {
@@ -278,7 +297,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         } else {
             let mut h = 0.0;
             let mut nz = 0usize;
-            for &a in &argmax_w {
+            for &a in argmax_w.iter() {
                 if a > 0.0 {
                     let p = a / tot;
                     h -= p * p.ln();
@@ -293,16 +312,14 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         }
     };
 
-    vec![
-        sp_mean,
-        sp_std,
-        adj_mean,
-        kendall_mean,
-        top1,
-        top2,
-        argmax_entropy,
-        self_cos_mean,
-    ]
+    out[0] = sp_mean;
+    out[1] = sp_std;
+    out[2] = adj_mean;
+    out[3] = kendall_mean;
+    out[4] = top1;
+    out[5] = top2;
+    out[6] = argmax_entropy;
+    out[7] = self_cos_mean;
 }
 
 #[cfg(test)]
@@ -624,5 +641,28 @@ mod tests {
         let idx = |name: &str| NAMES.iter().position(|&n| n == name).unwrap();
         assert!(v[idx("argmax_frag_entropy")] > 0.9, "entropy {:?}", v);
         assert!(v[idx("top1_frag_persistence")] < 0.5);
+    }
+
+    #[test]
+    fn values_into_overwrites_out_and_matches_old_values() {
+        let mut scratch = super::super::FamilyScratch::default();
+        let mut out = vec![42.0; NAMES.len()];
+        values_into(&ev(vec![], 0), &mut scratch, &mut out);
+        assert!(out.iter().all(|&x| x.to_bits() == 0.0_f64.to_bits()));
+        let traces = vec![
+            vec![3.0, 2.0, 1.0, 0.5],
+            vec![1.0, 3.0, 2.0, 1.0],
+            vec![2.0, 1.0, 3.0, 2.0],
+        ];
+        let e = ev(traces, 1);
+        out.fill(99.0);
+        values_into(&e, &mut scratch, &mut out);
+        assert_eq!(
+            out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            old_values(&e)
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
     }
 }

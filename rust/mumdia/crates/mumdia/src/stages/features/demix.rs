@@ -30,12 +30,10 @@ pub const NAMES: &[&str] = &[
     "shadow_kept_frac",
 ];
 
-pub fn values(e: &Evidence) -> Vec<f64> {
-    vec![
-        fin(e.deconv_explained).clamp(0.0, 1.0),
-        fin(e.deconv_active).clamp(0.0, 1.0),
-        fin(e.deconv_share).clamp(0.0, 1.0),
-        fin(e.deconv_max_collin).clamp(0.0, 1.0),
-        fin(e.deconv_shadow).clamp(0.0, 1.0),
-    ]
+pub(super) fn values_into(e: &Evidence, _scratch: &mut super::FamilyScratch, out: &mut [f64]) {
+    out[0] = fin(e.deconv_explained).clamp(0.0, 1.0);
+    out[1] = fin(e.deconv_active).clamp(0.0, 1.0);
+    out[2] = fin(e.deconv_share).clamp(0.0, 1.0);
+    out[3] = fin(e.deconv_max_collin).clamp(0.0, 1.0);
+    out[4] = fin(e.deconv_shadow).clamp(0.0, 1.0);
 }

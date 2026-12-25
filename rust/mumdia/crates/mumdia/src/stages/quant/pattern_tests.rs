@@ -296,14 +296,16 @@ fn the_experiment_background_is_subtracted_before_the_pattern_fit() {
     // experiment level of every (candidate, fragment).
     const FLOOR: u32 = 1000;
     let floored: Vec<(String, String)> = (0..3).map(|r| run_tables_floor(r, FLOOR)).collect();
-    let mut bg: FragmentLevels = BTreeMap::new();
+    let mut bg_map: BTreeMap<u32, BTreeMap<String, f64>> = BTreeMap::new();
     for c in CANDS {
         for f in 0..8 {
-            bg.entry(c.0)
+            bg_map
+                .entry(c.0)
                 .or_default()
                 .insert(format!("f{f}"), FLOOR as f64);
         }
     }
+    let bg = FragmentLevels::from_nested(bg_map);
     let with_bg = CrossRunFit {
         background: Some(bg),
         pattern: fit.pattern.clone(),
@@ -384,8 +386,8 @@ fn pattern_fit_with_the_profile_window_reproduces_the_prototype() {
     );
     assert_eq!(pf.dt, 2.0);
     // Candidate 10's f7 has no trace in any run; candidate 20's f5 has one in runs 1-2.
-    assert!(!pf.observed[&10].contains("f7"));
-    assert!(pf.observed[&20].contains("f5"));
+    assert!(!pf.observed.contains(10, "f7"));
+    assert!(pf.observed.contains(20, "f5"));
     assert_close(&quantities(&peps), &C2LF, 1e-9);
     let rep: serde_json::Value =
         mumdia_io::json::read_json(&format!("{}.report.json", peps[0])).unwrap();
@@ -673,4 +675,158 @@ fn quant_confidence_writes_v5_leaves_quantities_identical_and_gates_mbr() {
     assert_eq!(nw.schemas, vec![("peptide_quant_normalised", 2); 3]);
     let tn = Table::read(&norm_outs[0]).unwrap();
     assert_eq!(tn.opt_f64(QUANT_CONFIDENCE).unwrap(), c_on);
+}
+
+#[test]
+fn pattern_fit_pass2_skip_slot_areas_matches_detail_run_bit_for_bit() {
+    let cfg = QuantConfig {
+        fragment_selection: FragmentSelection::PatternFit,
+        window_centre: WindowCentre::Profile,
+        baseline_subtract: mumdia_core::config::BaselineSubtract::Auto,
+        ..QuantConfig::previous_defaults()
+    };
+    let tables: Vec<(String, String)> = (0..3).map(|r| run_tables_floor(r, 10)).collect();
+    let frags: Vec<String> = (0..3)
+        .map(|r| path(&format!("skip_exp{r}.parquet")))
+        .collect();
+    for (r, t) in tables.iter().enumerate() {
+        quantify(r, t, &cfg, None, Some(&frags[r]));
+    }
+    let fit = fit_cross_run(&frags, &cfg).unwrap();
+    assert!(fit.pattern.is_some());
+    assert!(fit.baseline_auto.as_ref().unwrap().applied);
+
+    // (a) skip_slot_areas = true (no fragment export, no viewer detail).
+    let pep_a = path("skip_a_pep.parquet");
+    let prot_a = path("skip_a_prot.parquet");
+    run(QuantParams {
+        psms_scored: &tables[0].0,
+        chromatograms: &[ChromTable::whole(&tables[0].1)],
+        out_peptide: Some(&pep_a),
+        out_protein: Some(&prot_a),
+        out_fragment: None,
+        out_peak_bounds: None,
+        out_quant_fragments: None,
+        cfg: &cfg,
+        config_hash: "test",
+        cross_run: Some(&fit),
+        export_cross_run: false,
+        first_pass_ids: None,
+        confidence_first_pass_ids: None,
+        pattern_fragments: None,
+        q1: None,
+    })
+    .unwrap();
+
+    // (b) skip_slot_areas = false (viewer detail requested).
+    let pep_b = path("skip_b_pep.parquet");
+    let prot_b = path("skip_b_prot.parquet");
+    let det_b = path("skip_b_det.parquet");
+    run(QuantParams {
+        psms_scored: &tables[0].0,
+        chromatograms: &[ChromTable::whole(&tables[0].1)],
+        out_peptide: Some(&pep_b),
+        out_protein: Some(&prot_b),
+        out_fragment: None,
+        out_peak_bounds: None,
+        out_quant_fragments: Some(&det_b),
+        cfg: &cfg,
+        config_hash: "test",
+        cross_run: Some(&fit),
+        export_cross_run: false,
+        first_pass_ids: None,
+        confidence_first_pass_ids: None,
+        pattern_fragments: None,
+        q1: None,
+    })
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(&pep_a).unwrap(),
+        std::fs::read(&pep_b).unwrap(),
+        "peptide_quant bytes must match"
+    );
+    assert_eq!(
+        std::fs::read(&prot_a).unwrap(),
+        std::fs::read(&prot_b).unwrap(),
+        "protein_group_quant bytes must match"
+    );
+    let mut rep_a: serde_json::Value =
+        mumdia_io::json::read_json(&format!("{pep_a}.report.json")).unwrap();
+    let mut rep_b: serde_json::Value =
+        mumdia_io::json::read_json(&format!("{pep_b}.report.json")).unwrap();
+    rep_a.as_object_mut().unwrap().remove("elapsed_ms");
+    rep_b.as_object_mut().unwrap().remove("elapsed_ms");
+    assert_eq!(
+        rep_a, rep_b,
+        "peptide report.json must match excluding elapsed_ms"
+    );
+}
+
+#[test]
+fn export_only_pass_skips_rollup_and_writes_identical_fragment_quant() {
+    let cfg = QuantConfig {
+        fragment_selection: FragmentSelection::PatternFit,
+        window_centre: WindowCentre::Profile,
+        ..QuantConfig::previous_defaults()
+    };
+    let t0 = run_tables(0);
+    let frag_only = path("exponly_frag.parquet");
+    run(QuantParams {
+        psms_scored: &t0.0,
+        chromatograms: &[ChromTable::whole(&t0.1)],
+        out_peptide: None,
+        out_protein: None,
+        out_fragment: Some(&frag_only),
+        out_peak_bounds: None,
+        out_quant_fragments: None,
+        cfg: &cfg,
+        config_hash: "test",
+        cross_run: None,
+        export_cross_run: true,
+        first_pass_ids: None,
+        confidence_first_pass_ids: None,
+        pattern_fragments: None,
+        q1: None,
+    })
+    .unwrap();
+
+    let frag_full = path("expfull_frag.parquet");
+    let pep_full = path("expfull_pep.parquet");
+    let prot_full = path("expfull_prot.parquet");
+    run(QuantParams {
+        psms_scored: &t0.0,
+        chromatograms: &[ChromTable::whole(&t0.1)],
+        out_peptide: Some(&pep_full),
+        out_protein: Some(&prot_full),
+        out_fragment: Some(&frag_full),
+        out_peak_bounds: None,
+        out_quant_fragments: None,
+        cfg: &cfg,
+        config_hash: "test",
+        cross_run: None,
+        export_cross_run: true,
+        first_pass_ids: None,
+        confidence_first_pass_ids: None,
+        pattern_fragments: None,
+        q1: None,
+    })
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(&frag_only).unwrap(),
+        std::fs::read(&frag_full).unwrap(),
+        "fragment_quant bytes must match"
+    );
+    let rep_only: serde_json::Value =
+        mumdia_io::json::read_json(&format!("{frag_only}.report.json")).unwrap();
+    let rep_full: serde_json::Value =
+        mumdia_io::json::read_json(&format!("{frag_full}.report.json")).unwrap();
+    assert_eq!(
+        rep_only["stats"]["peptide_rows"],
+        rep_full["stats"]["peptide_rows"]
+    );
+    assert_eq!(rep_only["stats"]["quantified_peptides"], 0);
+    assert_eq!(rep_only["stats"]["protein_group_rows"], 0);
+    assert_eq!(rep_only["stats"]["quantified_protein_groups"], 0);
 }
