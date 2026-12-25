@@ -15,6 +15,16 @@ Run with an env that has DeepLC 4.5.0 or newer (the engine's floor). Uses the
 default multitask model, uncalibrated (the per-run LOESS calibration in
 rt-im-train maps these predictions onto observed RT).
 """
+import os
+
+# --- thread caps MUST be set before deeplc / numpy / torch import ---
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+
 import sys
 import time
 # `deeplc` MUST be imported before numpy/pyarrow. DeepLC 4.x is torch-backed, and on Windows
@@ -56,7 +66,11 @@ def main():
     use = capped_threads(base, cap)
     if use != torch.get_num_threads():
         torch.set_num_threads(use)
-    print("deeplc_worker: torch threads=%d (asked %s; cap %s: %s)"
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass  # already initialized
+    print("deeplc_worker: torch threads=%d (asked %s; cap %s: %s; interop=1)"
           % (torch.get_num_threads(), asked if asked > 0 else "torch default %d" % base,
              cap if cap > 0 else "none", cap_why), flush=True)
 

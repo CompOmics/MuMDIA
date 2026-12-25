@@ -363,3 +363,202 @@ def test_single_run(tmp_path):
     rr = removed(prune.plan(out, "results", with_mzml=False))
     assert rr == {"peptides.parquet", "chromatograms.parquet", "features.parquet",
                   "spectra/spectra_ms2.parquet", "fragment_library_precursors.parquet"}
+
+
+def _make_multi_run_evidence(tmp: Path, n_runs: int = 6, *, vendor: bool = False):
+    pa = pytest.importorskip("pyarrow", reason="thinning spectra_ms2.parquet needs pyarrow")
+    import pyarrow.parquet as pq
+
+    out = tmp / "out"
+    runs = [f"r{i}" for i in range(n_runs)]
+    lists = pa.large_list(pa.float32())
+    expected_mz = {}
+    inputs = {}
+    cli = ["mumdia", "run", "--out-dir", "out"]
+    artifacts = {}
+    for i, r in enumerate(runs):
+        for f in RUN_FILES:
+            _write(out / r / f)
+        os.link(out / r / "features.parquet", out / r / "psms_competed.parquet")
+        _write(out / "second_pass" / r / "chromatograms.parquet", 3)
+        rts = [1.0 + i * 0.1, 2.0 + i * 0.1, 3.0 + i * 0.1, 4.0 + i * 0.1]
+        tbl = pa.table({
+            "scan_index": pa.array([0, 1, 2, 3], pa.uint32()),
+            "rt_seconds": pa.array(rts, pa.float64()),
+            "mz": pa.array([[10.0], [20.0, 21.0], [30.0], [40.0]], lists),
+            "intensity": pa.array([[1.0], [2.0, 3.0], [4.0], [5.0]], lists),
+        })
+        ms2 = out / r / "spectra" / "spectra_ms2.parquet"
+        pq.write_table(tbl, ms2, row_group_size=(i % 3) + 1)
+        _write(out / r / "spectra" / "spectra_ms1.parquet", 12)
+        (ms2.with_name(ms2.name + ".report.json")).write_text(
+            json.dumps({"content_hash": f"h_ms2_{i}", "stats": {}})
+        )
+        keep_rt = rts[1] if i % 2 == 0 else rts[2]
+        pq.write_table(pa.table({
+            "apex_rt": pa.array([keep_rt], pa.float64()),
+            "run_psm_q": pa.array([0.01], pa.float64()),
+        }), out / r / "scored.parquet")
+        expected_mz[r] = [[], [20.0, 21.0], [], []] if i % 2 == 0 else [[], [], [30.0], []]
+        artifacts[f"ms2_{r}"] = {"path": f"out/{r}/spectra/spectra_ms2.parquet", "content_hash": f"h_ms2_{i}"}
+        stem = f"in/run{i}"
+        if vendor:
+            _write(tmp / f"{stem}.raw")
+            cli += ["--mzml", f"{stem}.raw"]
+        else:
+            cli += ["--mzml", f"{stem}.mzML"]
+        _write(tmp / f"{stem}.mzML", 100)
+        inputs[f"mzml[{i}]"] = {"path": f"{stem}.mzML", "content_hash": f"hmz{i}"}
+
+    manifest = {
+        "artifacts": artifacts,
+        "cli_args": cli,
+        "inputs": inputs,
+        "experiment": {
+            "runs": runs,
+            "second_pass": {"runs": [f"out/second_pass/{r}" for r in runs]},
+        },
+    }
+    (out / "experiment_manifest.json").write_text(json.dumps(manifest))
+    return out, runs, expected_mz
+
+
+def test_evidence_parallel_thinning_deterministic_order_and_unique_tmp(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow", reason="thinning spectra_ms2.parquet needs pyarrow")
+    import threading
+    import time
+    import pyarrow.parquet as pq
+
+    out, runs, expected_mz = _make_multi_run_evidence(tmp_path / "api", n_runs=6)
+    p = prune.plan(out, "evidence", with_mzml=False)
+    assert len(p["thinned"]) == 6
+
+    real_thin = prune.thin_ms2
+    lock = threading.Lock()
+    seen_idx = []
+    active = 0
+    max_active = 0
+
+    def spy_thin(table, scored, *, tmp_idx=0):
+        nonlocal active, max_active
+        with lock:
+            seen_idx.append(tmp_idx)
+            active += 1
+            if active > max_active:
+                max_active = active
+        try:
+            time.sleep(0.05)
+            return real_thin(table, scored, tmp_idx=tmp_idx)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(prune, "thin_ms2", spy_thin)
+    prune.apply(out, p, jobs=3)
+    assert sorted(seen_idx) == list(range(6))
+    assert max_active >= 2
+
+    for r in runs:
+        ms2 = out / r / "spectra" / "spectra_ms2.parquet"
+        got = pq.read_table(ms2)
+        assert got["mz"].to_pylist() == expected_mz[r]
+        assert pq.read_metadata(ms2).metadata[b"mumdia.thinned"] == b"apex_scans"
+        assert not list(ms2.parent.glob("*.tmp-*"))
+        rep = json.loads(ms2.with_name(ms2.name + ".report.json").read_text())
+        assert rep["stats"]["thinned"] == "apex_scans"
+        assert rep["stats"]["thinned_scans"] == 4
+        assert rep["stats"]["thinned_scans_kept"] == 1
+
+    rec = json.loads((out / "pruned.json").read_text())["prunes"][0]
+    assert [e["path"] for e in rec["thinned"]] == [e["path"] for e in p["thinned"]]
+
+    # CLI --jobs 3 end-to-end check.
+    monkeypatch.setattr(prune, "thin_ms2", real_thin)
+    out2, runs2, expected_mz2 = _make_multi_run_evidence(tmp_path / "cli", n_runs=6)
+    rc = prune.main([str(out2), "--tier", "evidence", "--apply", "--jobs", "3"])
+    assert rc == 0
+    rec2 = json.loads((out2 / "pruned.json").read_text())["prunes"][0]
+    assert [e["path"] for e in rec2["thinned"]] == [f"{r}/spectra/spectra_ms2.parquet" for r in runs2]
+    for r in runs2:
+        assert pq.read_table(out2 / r / "spectra" / "spectra_ms2.parquet")["mz"].to_pylist() == expected_mz2[r]
+
+
+def test_evidence_parallel_failure_preserves_fail_before_delete_and_records_completed(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow", reason="thinning spectra_ms2.parquet needs pyarrow")
+    import threading
+
+    out, runs, _ = _make_multi_run_evidence(tmp_path, n_runs=4, vendor=True)
+    p = prune.plan(out, "evidence", with_mzml=True)
+    assert len(p["thinned"]) == 4
+    assert len(p["removed"]) > 0
+    assert len(p["converted_mzml"]) == 4
+
+    real_thin = prune.thin_ms2
+    lock = threading.Lock()
+    done_ok = 0
+    go_fail = threading.Event()
+
+    def flaky_thin(table, scored, *, tmp_idx=0):
+        nonlocal done_ok
+        if tmp_idx == 1:
+            go_fail.wait(timeout=10.0)
+            raise OSError("simulated failure")
+        res = real_thin(table, scored, tmp_idx=tmp_idx)
+        with lock:
+            done_ok += 1
+            if done_ok >= 3:
+                go_fail.set()
+        return res
+
+    monkeypatch.setattr(prune, "thin_ms2", flaky_thin)
+    with pytest.raises(OSError, match="simulated failure"):
+        prune.apply(out, p, jobs=4)
+
+    # Fail-before-delete: nothing in removed or converted_mzml was deleted.
+    for e in p["removed"]:
+        assert (out / e["path"]).exists(), e["path"]
+    for e in p["converted_mzml"]:
+        assert Path(e["path"]).exists(), e["path"]
+
+    rec = json.loads((out / "pruned.json").read_text())["prunes"][0]
+    expected_ok = [p["thinned"][i]["path"] for i in (0, 2, 3)]
+    assert [e["path"] for e in rec["thinned"]] == expected_ok
+    assert rec["removed"] == []
+    assert rec["converted_mzml"] == []
+    for r in runs:
+        assert not list((out / r / "spectra").glob("*.tmp-*"))
+
+
+def test_jobs_validation_and_no_pyarrow_on_other_tiers(tmp_path, monkeypatch):
+    out = make_experiment(tmp_path / "val", second_pass=True)
+    with pytest.raises(SystemExit, match="--jobs must be >= 1"):
+        prune.main([str(out), "--tier", "evidence", "--jobs", "0"])
+    with pytest.raises(ValueError, match="jobs must be >= 1"):
+        prune.apply(out, prune.plan(out, "all", with_mzml=False), jobs=0)
+
+    def missing():
+        raise SystemExit("needs pyarrow")
+
+    monkeypatch.setattr(prune, "_pyarrow", missing)
+    for tier in ("all", "viewer", "results"):
+        prune.plan(out, tier, with_mzml=False)
+    with pytest.raises(SystemExit, match="needs pyarrow"):
+        prune.main([str(out), "--tier", "evidence", "--jobs", "4"])
+
+    # Undo monkeypatch and verify report temp cleanup when report os.replace fails.
+    monkeypatch.undo()
+    pytest.importorskip("pyarrow", reason="thinning spectra_ms2.parquet needs pyarrow")
+    out2, _, _ = _make_multi_run_evidence(tmp_path / "repfail", n_runs=1)
+    ms2 = out2 / "r0" / "spectra" / "spectra_ms2.parquet"
+    scored = out2 / "r0" / "scored.parquet"
+    real_replace = os.replace
+
+    def bad_replace(src, dst):
+        if str(dst).endswith(".report.json"):
+            raise OSError("report locked")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(prune.os, "replace", bad_replace)
+    with pytest.raises(OSError, match="report locked"):
+        prune.thin_ms2(ms2, scored, tmp_idx=7)
+    assert not list(ms2.parent.glob("*.tmp-*"))

@@ -69,8 +69,10 @@ The output may be the input (written through a temporary file).
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
+import re
 import sys
 
 import numpy as np
@@ -78,9 +80,10 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from _lib_io import (NTERM, annotate_precursors, embed_annotations, fasta_annotations,
+from _lib_io import (NTERM, annotate_precursors, fasta_annotations, has_annotation_columns,
                      il_key, narrow_table, read_parquet_df, retire_side_table, strip_decoy,
-                     stripped, uniprot_fields, write_engine_parquet)
+                     stripped,
+                     uniprot_fields, write_engine_parquet)
 
 UNASSIGNED = "UNASSIGNED"
 
@@ -140,6 +143,25 @@ ENZYME_RULES = {
 }
 
 
+def _res_idx(ch: str) -> int:
+    if len(ch) == 1:
+        o = ord(ch)
+        if 65 <= o <= 90:
+            return o - 65
+    return 26
+
+
+def _char_class_from_mask(mask: int) -> str:
+    all_mask = (1 << 27) - 1
+    if mask == all_mask:
+        return "."
+    if mask & (1 << 26):
+        excluded = "".join(chr(65 + i) for i in range(26) if not (mask & (1 << i)))
+        return f"[^{excluded}]" if excluded else "."
+    included = "".join(chr(65 + i) for i in range(26) if mask & (1 << i))
+    return included if len(included) == 1 else f"[{included}]"
+
+
 class CleavageRule:
     """A residue-pair cleavage rule (`K*,R*,!*P`), as the engine's `cleavage::CleavageRule`
     parses and applies it: a bond is cut when a positive pair matches and no `!` pair does,
@@ -162,19 +184,48 @@ class CleavageRule:
         if not self.cut:
             raise SystemExit(f"cleavage rule {text!r} has no pair that cuts")
 
+        def _cut_raw(bi: int, ai: int) -> bool:
+            before = chr(65 + bi) if bi < 26 else ""
+            after = chr(65 + ai) if ai < 26 else ""
+            return (
+                any(self._matches(p, before, after) for p in self.cut)
+                and not any(self._matches(p, before, after) for p in self.never)
+            )
+
+        self._table = tuple(tuple(_cut_raw(bi, ai) for ai in range(27)) for bi in range(27))
+        after_masks: dict[int, int] = {}
+        for bi in range(27):
+            amask = 0
+            row = self._table[bi]
+            for ai in range(27):
+                if row[ai]:
+                    amask |= 1 << ai
+            if amask:
+                after_masks[amask] = after_masks.get(amask, 0) | (1 << bi)
+        if after_masks:
+            branches = [
+                f"{_char_class_from_mask(bmask)}(?={_char_class_from_mask(amask)})"
+                for amask, bmask in after_masks.items()
+            ]
+            self._site_re = re.compile("|".join(branches), re.DOTALL)
+        else:
+            self._site_re = None
+
     @staticmethod
     def _matches(pair, before, after):
         return (pair[0] is None or pair[0] == before) and (pair[1] is None or pair[1] == after)
 
     def cuts(self, before, after):
-        return (any(self._matches(p, before, after) for p in self.cut)
-                and not any(self._matches(p, before, after) for p in self.never))
+        return self._table[_res_idx(before)][_res_idx(after)]
 
     def sites(self, seq):
         """The engine's `CleavageRule::sites`: cut positions with both protein ends."""
-        out = [0] + [i for i in range(1, len(seq)) if self.cuts(seq[i - 1], seq[i])]
-        if out[-1] != len(seq):
-            out.append(len(seq))
+        n = len(seq)
+        out = [0]
+        if self._site_re is not None and n > 1:
+            out.extend(m.end() for m in self._site_re.finditer(seq))
+        if out[-1] != n:
+            out.append(n)
         return out
 
 
@@ -191,6 +242,17 @@ def cleavage_rule(enzyme="trypsin_p", rule_text=None):
     return None if enzyme == "non_specific" else CleavageRule(ENZYME_RULES[enzyme])
 
 
+def _record_hit(il_hits, k: str, ri: int, starts: bool) -> None:
+    lst = il_hits.get(k)
+    if lst is None:
+        il_hits[k] = [(ri, starts)]
+    elif lst[-1][0] == ri:
+        if starts and not lst[-1][1]:
+            lst[-1] = (ri, True)
+    else:
+        lst.append((ri, starts))
+
+
 def map_sequences(sequences, records, met_excision=True, rule=None):
     """Where each stripped sequence occurs in the FASTA, up to I/L.
 
@@ -204,65 +266,163 @@ def map_sequences(sequences, records, met_excision=True, rule=None):
     end or a cut, which is what the engine's digest produces at some number of missed
     cleavages.
 
-    Exhaustive and exact: every record is scanned once with a window of `k` residues, `k`
-    the length of the shortest sequence (at most 7); a window that is the first `k`
-    residues of some sequence is then compared in full. Every occurrence starts with a
-    window the index holds, so none is missed.
+    Exact and exhaustive: deduplicates I/L isomers once, then enumerates cleavage-bounded
+    spans when `rule` is set, exact-length sets for small length spans (e.g. HLA), or exact
+    short-length sets plus a fixed 7-mer prefix index for wide non-specific length spans.
     """
-    seqs = sorted({s for s in sequences if s})
-    if not seqs:
-        return {}
-    keys = {s: il_key(s) for s in seqs}
-    k = max(1, min(7, min(len(s) for s in seqs)))
-    by_prefix = {}
-    for s in seqs:
-        by_prefix.setdefault(keys[s][:k], []).append(s)
-    hits = {}
-    for ri, (_, protein) in enumerate(records):
-        p = il_key(protein)
-        n = len(p)
-        if n < k:
+    by_il: dict[str, str | list[str]] = {}
+    seen_s: set[str] = set()
+    for s in sequences:
+        if not s or s in seen_s:
             continue
-        get = by_prefix.get
-        for pos in range(n - k + 1):
-            cands = get(p[pos:pos + k])
-            if cands is None:
+        seen_s.add(s)
+        k = il_key(s)
+        prev = by_il.get(k)
+        if prev is None:
+            by_il[k] = s
+        elif isinstance(prev, str):
+            by_il[k] = [prev, s]
+        else:
+            prev.append(s)
+    del seen_s
+    if not by_il:
+        return {}
+
+    il_hits: dict[str, list[tuple[int, bool]]] = {}
+    if rule is not None:
+        valid_lens = {len(k) for k in by_il}
+        min_len = min(valid_lens)
+        max_len = max(valid_lens)
+        for ri, (_, protein) in enumerate(records):
+            n = len(protein)
+            if n < min_len:
                 continue
-            for s in cands:
-                if not p.startswith(keys[s], pos):
+            p = il_key(protein)
+            ends = rule.sites(protein)
+            met_start = met_excision and n > 1 and protein[:1] == "M"
+            starts_list = ends[:-1]
+            if met_start and (len(ends) < 2 or ends[1] != 1):
+                starts_list.insert(1, 1)
+            ei = 0
+            n_ends = len(ends)
+            for start in starts_list:
+                min_end = start + min_len
+                max_end = start + max_len
+                while ei < n_ends and ends[ei] < min_end:
+                    ei += 1
+                j = ei
+                is_start = start == 0 or (met_start and start == 1)
+                while j < n_ends:
+                    end = ends[j]
+                    if end > max_end:
+                        break
+                    if (end - start) in valid_lens:
+                        sub = p[start:end]
+                        if sub in by_il:
+                            _record_hit(il_hits, sub, ri, is_start)
+                    j += 1
+    else:
+        by_len: dict[int, set[str]] = {}
+        for k in by_il:
+            by_len.setdefault(len(k), set()).add(k)
+        if len(by_len) <= 16:
+            by_len_items = [(L, sset, sset.__contains__) for L, sset in sorted(by_len.items())]
+            for ri, (_, protein) in enumerate(records):
+                n = len(protein)
+                if n == 0:
                     continue
-                starts = pos == 0 or (met_excision and pos == 1 and protein[:1] == "M")
-                if rule is not None:
-                    end = pos + len(s)
-                    if not (starts or rule.cuts(protein[pos - 1], protein[pos])):
-                        continue
-                    if end < n and not rule.cuts(protein[end - 1], protein[end]):
-                        continue
-                lst = hits.setdefault(s, [])
-                if lst and lst[-1][0] == ri:
-                    if starts and not lst[-1][1]:
-                        lst[-1] = (ri, True)
-                else:
-                    lst.append((ri, starts))
+                p = il_key(protein)
+                met_start = met_excision and n > 1 and protein[:1] == "M"
+                for L, _, contains in by_len_items:
+                    if n < L:
+                        break
+                    for pos in range(n - L + 1):
+                        sub = p[pos:pos + L]
+                        if contains(sub):
+                            _record_hit(il_hits, sub, ri, pos == 0 or (met_start and pos == 1))
+        else:
+            short_items = [
+                (L, sset, sset.__contains__) for L, sset in sorted(by_len.items()) if L < 7
+            ]
+            long_by_prefix: dict[str, str | list[str]] = {}
+            for k in by_il:
+                if len(k) >= 7:
+                    pref = k[:7]
+                    prev = long_by_prefix.get(pref)
+                    if prev is None:
+                        long_by_prefix[pref] = k
+                    elif isinstance(prev, str):
+                        long_by_prefix[pref] = [prev, k]
+                    else:
+                        prev.append(k)
+            get_pref = long_by_prefix.get
+            for ri, (_, protein) in enumerate(records):
+                n = len(protein)
+                if n == 0:
+                    continue
+                p = il_key(protein)
+                met_start = met_excision and n > 1 and protein[:1] == "M"
+                for L, _, contains in short_items:
+                    if n < L:
+                        break
+                    for pos in range(n - L + 1):
+                        sub = p[pos:pos + L]
+                        if contains(sub):
+                            _record_hit(il_hits, sub, ri, pos == 0 or (met_start and pos == 1))
+                if n >= 7 and long_by_prefix:
+                    for pos in range(n - 6):
+                        cands = get_pref(p[pos:pos + 7])
+                        if cands is None:
+                            continue
+                        is_start = pos == 0 or (met_start and pos == 1)
+                        if isinstance(cands, str):
+                            if p.startswith(cands, pos):
+                                _record_hit(il_hits, cands, ri, is_start)
+                        else:
+                            for k in cands:
+                                if p.startswith(k, pos):
+                                    _record_hit(il_hits, k, ri, is_start)
+
+    hits = {}
+    for k, lst in il_hits.items():
+        val = by_il[k]
+        if isinstance(val, str):
+            hits[val] = lst
+        else:
+            for s in val:
+                hits[s] = list(lst)
     return hits
 
 
-def target_proteins(peptidoforms, records, key_kind="header", n_term_mods=("Acetyl",),
-                    met_excision=True, rule=None):
-    """The new protein string of each target peptidoform, '' for one the FASTA does not
-    contain (or, for a protein N-terminal group, does not contain at a protein start).
+def _pack_pair_keys(pfid, charge):
+    if (
+        len(pfid) == 0
+        or (
+            int(pfid.min()) >= 0
+            and int(pfid.max()) < (1 << 55)
+            and int(charge.min()) >= 0
+            and int(charge.max()) < 256
+        )
+    ):
+        return (pfid.astype(np.int64) << 8) | charge.astype(np.int64)
+    dt = np.dtype([("pfid", np.int64), ("charge", np.int64)])
+    out = np.empty(len(pfid), dtype=dt)
+    out["pfid"] = pfid
+    out["charge"] = charge
+    return out
 
-    Returns (proteins as a list aligned with `peptidoforms`, the number of distinct
-    FASTA records any of them matched)."""
-    pforms = [str(p) for p in peptidoforms]
-    uniq = pd.unique(pd.Series(pforms, dtype=object))
-    seq_of = {p: stripped(p) for p in uniq}
+
+def _target_proteins_factored(peptidoforms, records, key_kind="header", n_term_mods=("Acetyl",),
+                              met_excision=True, rule=None):
+    codes, uniq = pd.factorize(pd.Series(peptidoforms).astype(str), sort=False)
+    uniq_list = uniq.tolist()
+    seq_of = {p: stripped(p) for p in uniq_list}
     hits = map_sequences(seq_of.values(), records, met_excision, rule)
     names = [protein_key(key, key_kind) for key, _ in records]
     n_term_mods = set(n_term_mods)
-    cache = {}
+    uniq_prot = np.empty(len(uniq_list), dtype=object)
     used = set()
-    for p in uniq:
+    for idx, p in enumerate(uniq_list):
         occ = hits.get(seq_of[p], [])
         if n_term_group(p) in n_term_mods:
             occ = [o for o in occ if o[1]]
@@ -272,8 +432,21 @@ def target_proteins(peptidoforms, records, key_kind="header", n_term_mods=("Acet
             if name not in joined:
                 joined.append(name)
             used.add(ri)
-        cache[p] = ";".join(joined)
-    return [cache[p] for p in pforms], len(used)
+        uniq_prot[idx] = ";".join(joined)
+    return codes, uniq_prot, len(used)
+
+
+def target_proteins(peptidoforms, records, key_kind="header", n_term_mods=("Acetyl",),
+                    met_excision=True, rule=None):
+    """The new protein string of each target peptidoform, '' for one the FASTA does not
+    contain (or, for a protein N-terminal group, does not contain at a protein start).
+
+    Returns (proteins as a list aligned with `peptidoforms`, the number of distinct
+    FASTA records any of them matched)."""
+    codes, uniq_prot, n_used = _target_proteins_factored(
+        peptidoforms, records, key_kind, n_term_mods, met_excision, rule
+    )
+    return uniq_prot[codes].tolist(), n_used
 
 
 def annotation_table(records_path, key_kind):
@@ -302,64 +475,133 @@ def remap_precursors(prec, fasta, unmapped="drop", key_kind="header", n_term_mod
     label = prec["label"].astype(str).to_numpy()
     is_t = label == "target"
     is_d = label == "decoy"
-    old_protein = prec["protein"].astype(str).to_numpy()
     t_idx = np.flatnonzero(is_t)
-    new_t, n_records = target_proteins(prec["peptidoform"].to_numpy()[t_idx], records, key_kind,
-                                       n_term_mods, met_excision, rule)
-    new_t = np.asarray(new_t, dtype=object)
-    mapped = new_t != ""
-    protein = old_protein.astype(object).copy()
+    t_codes, uniq_prot, n_records = _target_proteins_factored(
+        prec["peptidoform"].iloc[t_idx], records, key_kind, n_term_mods, met_excision, rule
+    )
+    uniq_mapped = uniq_prot != ""
+    mapped = uniq_mapped[t_codes]
+    uniq_has_semi = np.array([";" in p for p in uniq_prot], dtype=bool)
+    shared = int((uniq_mapped & uniq_has_semi)[t_codes].sum())
+    uniq_out_prot = np.where(uniq_mapped, uniq_prot, UNASSIGNED)
+    p_codes_u, uniq_p_strs_idx = pd.factorize(uniq_out_prot, sort=False)
+    uniq_p_strs = uniq_p_strs_idx.tolist()
+    t_pcode = p_codes_u[t_codes]
+    del uniq_prot, uniq_mapped, uniq_has_semi, uniq_out_prot, p_codes_u, uniq_p_strs_idx, t_codes
+
+    changed = 0
+    old_prot_col = prec["protein"]
+    mapped_pos = np.flatnonzero(mapped)
+    uniq_p_arr = np.asarray(uniq_p_strs, dtype=object)
+    for start in range(0, len(mapped_pos), 1_000_000):
+        sl = mapped_pos[start:start + 1_000_000]
+        old_c = old_prot_col.iloc[t_idx[sl]].astype(str).to_numpy()
+        new_c = uniq_p_arr[t_pcode[sl]]
+        changed += int((old_c != new_c).sum())
+    del mapped_pos, old_prot_col, uniq_p_arr
+
     keep = np.ones(len(prec), dtype=bool)
     if unmapped == "drop":
         keep[t_idx[~mapped]] = False
-    new_t[~mapped] = UNASSIGNED
-    protein[t_idx] = new_t
 
-    # Decoys: their target's new protein, by (peptidoform_id, charge), else by base peptide.
+    prot_cats = list(uniq_p_strs)
+    cat_to_id = {s: i for i, s in enumerate(prot_cats)}
+    row_pcode = np.full(len(prec), -1, dtype=np.int32)
+    row_pcode[t_idx] = t_pcode.astype(np.int32)
+
+    # Decoys: their target's new protein, by (peptidoform_id, charge), else lazily by base peptide.
     n_decoy_pair = n_decoy_base = n_decoy_orphan = 0
     d_idx = np.flatnonzero(is_d)
     if len(d_idx):
-        pfid = prec["peptidoform_id"].astype(np.int64).to_numpy()
-        charge = prec["charge"].astype(np.int64).to_numpy()
-        base = prec["base_peptide_id"].astype(np.int64).to_numpy()
-        by_pair = {}
-        for i in t_idx:
-            by_pair.setdefault((pfid[i], charge[i]), i)
-        by_base = {}
-        for i in t_idx:
-            if keep[i]:
-                lst = by_base.setdefault(base[i], [])
-                for tok in str(protein[i]).split(";"):
-                    if tok not in lst:
-                        lst.append(tok)
-        for i in d_idx:
-            t = by_pair.get((pfid[i], charge[i]))
-            if t is not None:
-                n_decoy_pair += 1
-                if keep[t]:
-                    protein[i] = "DECOY_" + str(protein[t])
+        pfid = prec["peptidoform_id"].to_numpy(dtype=np.int64)
+        charge = prec["charge"].to_numpy(dtype=np.int64)
+        t_keys = _pack_pair_keys(pfid[t_idx], charge[t_idx])
+        d_keys = _pack_pair_keys(pfid[d_idx], charge[d_idx])
+        order = np.argsort(t_keys, kind="mergesort")
+        t_keys_s = t_keys[order]
+        t_pos_s = order
+        pos = np.searchsorted(t_keys_s, d_keys, side="left")
+        in_bounds = pos < len(t_keys_s)
+        pair_hit = np.zeros(len(d_idx), dtype=bool)
+        if in_bounds.any():
+            pair_hit[in_bounds] = t_keys_s[pos[in_bounds]] == d_keys[in_bounds]
+        del t_keys, d_keys, t_keys_s, order, in_bounds, pfid, charge
+
+        if pair_hit.any():
+            n_decoy_pair = int(pair_hit.sum())
+            matched_t_pos = t_pos_s[pos[pair_hit]]
+            matched_t_row = t_idx[matched_t_pos]
+            d_paired = d_idx[pair_hit]
+            t_is_kept = keep[matched_t_row]
+            keep[d_paired[~t_is_kept]] = False
+            if t_is_kept.any():
+                matched_tc = t_pcode[matched_t_pos[t_is_kept]]
+                decoy_code_of_tcode = np.full(len(uniq_p_strs), -1, dtype=np.int32)
+                for tc in np.unique(matched_tc):
+                    tc_i = int(tc)
+                    dp = "DECOY_" + uniq_p_strs[tc_i]
+                    cid_p = cat_to_id.get(dp)
+                    if cid_p is None:
+                        cid_p = len(prot_cats)
+                        prot_cats.append(dp)
+                        cat_to_id[dp] = cid_p
+                    decoy_code_of_tcode[tc_i] = cid_p
+                row_pcode[d_paired[t_is_kept]] = decoy_code_of_tcode[matched_tc]
+                del matched_tc, decoy_code_of_tcode
+            del matched_t_pos, matched_t_row, d_paired, t_is_kept
+
+        unmatched_pos = np.flatnonzero(~pair_hit)
+        if len(unmatched_pos):
+            base = prec["base_peptide_id"].to_numpy(dtype=np.int64)
+            needed_bases = set(base[d_idx[unmatched_pos]].tolist())
+            by_base = {}
+            for k, i in enumerate(t_idx):
+                if keep[i]:
+                    b = int(base[i])
+                    if b in needed_bases:
+                        lst = by_base.setdefault(b, [])
+                        for tok in uniq_p_strs[int(t_pcode[k])].split(";"):
+                            if tok not in lst:
+                                lst.append(tok)
+            for up in unmatched_pos:
+                i = int(d_idx[up])
+                toks = by_base.get(int(base[i]))
+                if toks:
+                    n_decoy_base += 1
+                    # A base peptide mapped somewhere and left UNASSIGNED elsewhere (a protein
+                    # N-terminal form) takes its mapped proteins.
+                    real = [t for t in toks if t != UNASSIGNED] or toks
+                    dp = "DECOY_" + ";".join(real)
+                    cid_p = cat_to_id.get(dp)
+                    if cid_p is None:
+                        cid_p = len(prot_cats)
+                        prot_cats.append(dp)
+                        cat_to_id[dp] = cid_p
+                    row_pcode[i] = cid_p
                 else:
+                    n_decoy_orphan += 1
                     keep[i] = False
-                continue
-            toks = by_base.get(base[i])
-            if toks:
-                n_decoy_base += 1
-                # A base peptide mapped somewhere and left UNASSIGNED elsewhere (a protein
-                # N-terminal form) takes its mapped proteins.
-                real = [t for t in toks if t != UNASSIGNED] or toks
-                protein[i] = "DECOY_" + ";".join(real)
-            else:
-                n_decoy_orphan += 1
-                keep[i] = False
+            del base, needed_bases, by_base
+        del pos, pair_hit, t_pos_s, unmatched_pos
+
+    other_idx = np.flatnonzero(~(is_t | is_d))
+    if len(other_idx):
+        for i in other_idx:
+            op = str(prec["protein"].iat[int(i)])
+            cid_p = cat_to_id.get(op)
+            if cid_p is None:
+                cid_p = len(prot_cats)
+                prot_cats.append(op)
+                cat_to_id[op] = cid_p
+            row_pcode[int(i)] = cid_p
 
     out = prec.loc[keep].copy()
-    out["protein"] = pd.Series(protein[keep], index=out.index, dtype=object).astype(str)
+    out["protein"] = pd.Categorical.from_codes(row_pcode[keep], categories=prot_cats)
+    del row_pcode, t_pcode, uniq_p_strs, cat_to_id
     if out.empty or not (out["label"].astype(str) == "target").any():
         raise SystemExit(f"no target peptide of the library occurs in {fasta}; nothing to write")
     annotate_precursors(out, annotation_table(fasta, key_kind))
 
-    changed = int((old_protein[t_idx][mapped] != new_t[mapped]).sum())
-    shared = int(sum(1 for p in new_t[mapped] if ";" in p))
     summary = {
         "fasta": os.path.abspath(fasta),
         "fasta_records": len(records),
@@ -421,10 +663,15 @@ def rewrite_fragments(in_frag, out_frag, lut):
     try:
         for rg in range(pf.num_row_groups):
             t = pf.read_row_group(rg, use_threads=False)
-            cid = t.column("candidate_id").to_numpy().astype(np.int64)
-            new = lut[cid]
+            cid = t.column("candidate_id").combine_chunks().to_numpy(zero_copy_only=False).astype(np.int64)
+            in_range = (cid >= 0) & (cid < len(lut))
+            new = np.full(cid.size, -1, dtype=np.int64)
+            if in_range.any():
+                new[in_range] = lut[cid[in_range]]
             sel = new >= 0
             if not sel.any():
+                del t, cid, in_range, new, sel
+                pa.default_memory_pool().release_unused()
                 continue
             t = t.filter(pa.array(sel))
             ci = t.schema.get_field_index("candidate_id")
@@ -432,6 +679,8 @@ def rewrite_fragments(in_frag, out_frag, lut):
                              pa.array(new[sel].astype(np.uint32)).cast(t.schema.field(ci).type))
             writer.write_table(narrow_table(t).cast(schema))
             written += t.num_rows
+            del t, cid, in_range, new, sel
+            pa.default_memory_pool().release_unused()
     finally:
         writer.close()
         pf.close()
@@ -451,28 +700,46 @@ def remap_files(in_prec, in_frag, out_prec, out_frag, fasta, unmapped="drop",
     cid = prec["candidate_id"].astype(np.int64).to_numpy()
     if not np.array_equal(cid, np.arange(n)):
         raise SystemExit(f"{in_prec}: candidate_id is not the row-aligned range 0..{n}")
+    has_annotation_columns(prec.columns)
     n_frag_in = pq.read_metadata(in_frag).num_rows
-    prec, _ = embed_annotations(prec, in_prec)
+    n_frag_sum_in = int(prec["n_fragments"].sum()) if "n_fragments" in prec.columns else None
+    cid_dtype = prec["candidate_id"].dtype
     out, keep, summary = remap_precursors(prec, fasta, unmapped, key_kind, n_term_mods,
                                           met_excision, rule, log)
     lut = _renumber(prec, keep)
-    out["candidate_id"] = lut[out["candidate_id"].astype(np.int64).to_numpy()].astype(
-        prec["candidate_id"].dtype)
+    del prec
+    gc.collect()
+    pa.default_memory_pool().release_unused()
+    out["candidate_id"] = lut[out["candidate_id"].astype(np.int64).to_numpy()].astype(cid_dtype)
     out = out.reset_index(drop=True)
     # Both tables are written and checked before either replaces its output: the output may be
     # the input, and a failure between the two must not leave renumbered fragments beside the
     # old precursor table.
     frag_tmp, prec_tmp = str(out_frag) + ".remap.tmp", str(out_prec) + ".remap.tmp"
-    n_frag = rewrite_fragments(in_frag, frag_tmp, lut)
-    write_engine_parquet(out, prec_tmp)
-    summary["fragments_out"] = int(n_frag)
-    if "n_fragments" in out.columns and int(out["n_fragments"].sum()) != n_frag:
-        # Only a disagreement the input did not already have is a remap error.
-        if int(prec["n_fragments"].sum()) == n_frag_in:
-            raise RuntimeError(f"fragment rows: n_fragments sums to "
-                               f"{int(out['n_fragments'].sum())}, {n_frag} written")
-    os.replace(frag_tmp, str(out_frag))
-    os.replace(prec_tmp, str(out_prec))
+    try:
+        n_frag = rewrite_fragments(in_frag, frag_tmp, lut)
+        del lut
+        pa.default_memory_pool().release_unused()
+        write_engine_parquet(out, prec_tmp)
+        summary["fragments_out"] = int(n_frag)
+        if n_frag_sum_in is not None and int(out["n_fragments"].sum()) != n_frag:
+            # Only a disagreement the input did not already have is a remap error.
+            if n_frag_sum_in == n_frag_in:
+                raise RuntimeError(f"fragment rows: n_fragments sums to "
+                                   f"{int(out['n_fragments'].sum())}, {n_frag} written")
+        del out
+        gc.collect()
+        pa.default_memory_pool().release_unused()
+        os.replace(frag_tmp, str(out_frag))
+        os.replace(prec_tmp, str(out_prec))
+    except BaseException:
+        for tmp in (frag_tmp, prec_tmp):
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        raise
     retire_side_table(in_prec, out_prec)
     log(f"remap: {n_frag} fragment rows -> {out_frag}")
     if summary_path:

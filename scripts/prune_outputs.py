@@ -1,7 +1,7 @@
 """Prune a finished MuMDIA output directory to a retention tier.
 
   python prune_outputs.py <out_dir> --tier results|evidence|viewer|all [--apply] [--converted-mzml]
-                          [--run-cwd DIR] [--json]
+                          [--jobs N] [--run-cwd DIR] [--json]
 
 Without ``--apply`` nothing is deleted: the script lists what the tier would remove and prints
 the size of every tier. With ``--apply`` it deletes those files and appends a record to
@@ -69,6 +69,7 @@ import json
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
 
 TIERS = ("results", "evidence", "viewer", "all")
@@ -197,7 +198,7 @@ def thin_state(table: Path, scored: Path) -> str:
     return "remove"
 
 
-def thin_ms2(table: Path, scored: Path) -> dict:
+def thin_ms2(table: Path, scored: Path, *, tmp_idx: int = 0) -> dict:
     """Thin the MS2 peak table `table` in place to the apex scans of `scored`.
 
     Every row and every scalar column is kept, in order. The peak lists of a row are kept when
@@ -214,52 +215,63 @@ def thin_ms2(table: Path, scored: Path) -> dict:
     def n_peaks(col):
         return pc.sum(pc.list_value_length(col)).as_py() or 0
 
-    q = _q_column(pq.read_schema(scored).names)
-    rows = pq.read_table(scored, columns=["apex_rt", q])
-    rows = rows.filter(pc.less_equal(rows.column(q), THIN_Q_MAX))
-    apex = bits(rows.column("apex_rt").drop_null()).unique()
-    st = {"scans": 0, "scans_kept": 0, "peaks_before": 0, "peaks_after": 0}
-    tmp = table.with_name(table.name + f".tmp-{os.getpid()}-0")
     try:
-        # Both closed before the rename: Windows does not replace an open file.
-        with pq.ParquetFile(table) as pf:
-            schema = pf.schema_arrow
-            schema = schema.with_metadata(
-                {**(schema.metadata or {}), THINNED_KEY.encode(): THINNED_APEX_SCANS.encode()})
-            with pq.ParquetWriter(tmp, schema) as w:
-                for g in range(pf.num_row_groups):
-                    t = pf.read_row_group(g)
-                    if t.num_rows == 0:
-                        continue
-                    keep = pc.is_in(bits(t.column("rt_seconds")), value_set=apex)
-                    st["scans"] += t.num_rows
-                    st["scans_kept"] += pc.sum(keep).as_py() or 0
-                    st["peaks_before"] += n_peaks(t.column("mz"))
-                    for name in (n for n in THIN_LISTS if n in schema.names):
-                        col = t.column(name)
-                        t = t.set_column(
-                            t.schema.get_field_index(name), schema.field(name),
-                            pc.if_else(keep, col, pa.scalar([], type=col.type)))
-                    st["peaks_after"] += n_peaks(t.column("mz"))
-                    # One row group per source row group, as the engine's thinning writes.
-                    w.write_table(
-                        t.replace_schema_metadata(schema.metadata), row_group_size=t.num_rows)
-        os.replace(tmp, table)
+        q = _q_column(pq.read_schema(scored).names)
+        rows = pq.read_table(scored, columns=["apex_rt", q])
+        rows = rows.filter(pc.less_equal(rows.column(q), THIN_Q_MAX))
+        apex = bits(rows.column("apex_rt").drop_null()).unique()
+        del rows
+        st = {"scans": 0, "scans_kept": 0, "peaks_before": 0, "peaks_after": 0}
+        tmp = table.with_name(table.name + f".tmp-{os.getpid()}-{tmp_idx}")
+        try:
+            # Both closed before the rename: Windows does not replace an open file.
+            with pq.ParquetFile(table) as pf:
+                schema = pf.schema_arrow
+                schema = schema.with_metadata(
+                    {**(schema.metadata or {}), THINNED_KEY.encode(): THINNED_APEX_SCANS.encode()})
+                with pq.ParquetWriter(tmp, schema) as w:
+                    for g in range(pf.num_row_groups):
+                        t = pf.read_row_group(g)
+                        if t.num_rows == 0:
+                            del t
+                            continue
+                        keep = pc.is_in(bits(t.column("rt_seconds")), value_set=apex)
+                        st["scans"] += t.num_rows
+                        st["scans_kept"] += pc.sum(keep).as_py() or 0
+                        st["peaks_before"] += n_peaks(t.column("mz"))
+                        for name in (n for n in THIN_LISTS if n in schema.names):
+                            col = t.column(name)
+                            t = t.set_column(
+                                t.schema.get_field_index(name), schema.field(name),
+                                pc.if_else(keep, col, pa.scalar([], type=col.type)))
+                        st["peaks_after"] += n_peaks(t.column("mz"))
+                        # One row group per source row group, as the engine's thinning writes.
+                        w.write_table(
+                            t.replace_schema_metadata(schema.metadata), row_group_size=t.num_rows)
+                        del t, keep
+            os.replace(tmp, table)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+        del apex
+        # The table's report keeps the full table's hash and gains what was done to it.
+        rep = table.with_name(table.name + ".report.json")
+        if rep.is_file():
+            with open(rep, encoding="utf-8") as fh:
+                j = json.load(fh)
+            j.setdefault("stats", {}).update(
+                {"thinned": THINNED_APEX_SCANS, **{f"thinned_{k}": v for k, v in st.items()}})
+            rtmp = rep.with_name(rep.name + f".tmp-{os.getpid()}-{tmp_idx}")
+            try:
+                with open(rtmp, "w", encoding="utf-8") as fh:
+                    json.dump(j, fh, indent=2)
+                os.replace(rtmp, rep)
+            finally:
+                if rtmp.exists():
+                    rtmp.unlink()
+        return st
     finally:
-        if tmp.exists():
-            tmp.unlink()
-    # The table's report keeps the full table's hash and gains what was done to it.
-    rep = table.with_name(table.name + ".report.json")
-    if rep.is_file():
-        with open(rep, encoding="utf-8") as fh:
-            j = json.load(fh)
-        j.setdefault("stats", {}).update(
-            {"thinned": THINNED_APEX_SCANS, **{f"thinned_{k}": v for k, v in st.items()}})
-        rtmp = rep.with_name(rep.name + f".tmp-{os.getpid()}-0")
-        with open(rtmp, "w", encoding="utf-8") as fh:
-            json.dump(j, fh, indent=2)
-        os.replace(rtmp, rep)
-    return st
+        pa.default_memory_pool().release_unused()
 
 
 def classify(rel: str, layout: dict) -> str:
@@ -572,20 +584,50 @@ def plan(out: Path, tier: str, *, with_mzml: bool, cwd: Path | None = None) -> d
     }
 
 
-def apply(out: Path, p: dict) -> None:
+def apply(out: Path, p: dict, *, jobs: int | None = None) -> None:
+    workers = min(4, os.cpu_count() or 1) if jobs is None else int(jobs)
+    if workers < 1:
+        raise ValueError("jobs must be >= 1")
     removed, mzml, thinned = [], [], []
     try:
         # Thinned first: a table that cannot be thinned stops the prune before anything goes.
-        for e in p["thinned"]:
-            st = thin_ms2(out / e["path"], out / e["scored"])
-            thinned.append({
-                "path": e["path"],
-                "bytes_before": e["bytes"],
-                "bytes_after": (out / e["path"]).stat().st_size,
-                "scans": st["scans"],
-                "scans_kept": st["scans_kept"],
-                "content_hash": e["content_hash"],
-            })
+        tasks = p["thinned"]
+        if tasks:
+            _pyarrow()
+
+            def _run_one(idx: int, e: dict) -> dict:
+                st = thin_ms2(out / e["path"], out / e["scored"], tmp_idx=idx)
+                return {
+                    "path": e["path"],
+                    "bytes_before": e["bytes"],
+                    "bytes_after": (out / e["path"]).stat().st_size,
+                    "scans": st["scans"],
+                    "scans_kept": st["scans_kept"],
+                    "content_hash": e["content_hash"],
+                }
+
+            if len(tasks) <= 1 or workers <= 1:
+                for idx, e in enumerate(tasks):
+                    thinned.append(_run_one(idx, e))
+            else:
+                done_by_idx: dict[int, dict] = {}
+                first_exc: BaseException | None = None
+                try:
+                    with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+                        futs = {pool.submit(_run_one, idx, e): idx for idx, e in enumerate(tasks)}
+                        for fut in as_completed(futs):
+                            idx = futs[fut]
+                            try:
+                                done_by_idx[idx] = fut.result()
+                            except BaseException as exc:
+                                if first_exc is None:
+                                    first_exc = exc
+                                    for other in futs:
+                                        other.cancel()
+                finally:
+                    thinned = [done_by_idx[idx] for idx in sorted(done_by_idx)]
+                if first_exc is not None:
+                    raise first_exc
         for e in p["removed"]:
             (out / e["path"]).unlink()
             removed.append(e)
@@ -647,9 +689,17 @@ def main(argv=None) -> int:
         action="store_true",
         help="also delete the mzML converted from each vendor input (outside out_dir)",
     )
+    ap.add_argument(
+        "--jobs",
+        type=int,
+        default=min(4, os.cpu_count() or 1),
+        help="concurrent spectra_ms2.parquet thinning jobs for --tier evidence (default: min(4, cpu_count))",
+    )
     ap.add_argument("--run-cwd", help="the directory the run was started in")
     ap.add_argument("--json", action="store_true", help="print the plan as JSON")
     a = ap.parse_args(argv)
+    if a.jobs < 1:
+        raise SystemExit("--jobs must be >= 1")
     out = Path(a.out_dir)
     if not out.is_dir():
         raise SystemExit(f"{out}: not a directory")
@@ -706,7 +756,7 @@ def main(argv=None) -> int:
             for r in p["unclassified_kept"]:
                 print(f"  ? {r}")
     if a.apply:
-        apply(out, p)
+        apply(out, p, jobs=a.jobs)
         print(f"pruned; recorded in {out / 'pruned.json'}")
     elif p["thinned"]:
         print("dry run: nothing deleted or thinned; pass --apply to do both")
