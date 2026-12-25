@@ -163,7 +163,68 @@ def library_bases(peptidoforms):
     gives it: a leading marker only."""
     import pyarrow.compute as pc
 
+    if not pc.any(pc.starts_with(peptidoforms, "DECOY_")).as_py():
+        return peptidoforms
     return pc.replace_substring_regex(peptidoforms, pattern=DECOY_PREFIX_RE, replacement="")
+
+
+def _standard_base_mask(arr, chunk_size=1_000_000):
+    """Return `(mask_pa_bool_or_None, any_dropped)` over `arr` (Array or ChunkedArray).
+
+    Returns `(None, False)` when 100% of rows are standard (including empty arrays) so
+    callers skip copying. Runs `MOD_RE` regex replacement only on rows containing `'['`,
+    in `chunk_size`-row `pa.Array` slices (using `pc.any`/`pc.all` rather than
+    `.true_count`/`.false_count` to avoid a PyArrow 11 Windows access violation).
+    Null rows evaluate to `False` (matching `STD_FULL_RE` rejection).
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if len(arr) == 0:
+        return None, False
+    raw_chunks = arr.chunks if isinstance(arr, pa.ChunkedArray) else [arr]
+    keep_parts = []
+    any_dropped = False
+    false_scalar = pa.scalar(False, pa.bool_())
+    for raw in raw_chunks:
+        for s in range(0, len(raw), chunk_size):
+            ch = raw.slice(s, min(chunk_size, len(raw) - s))
+            has_br = pc.match_substring(ch, "[")
+            if ch.null_count:
+                has_br = pc.fill_null(has_br, false_scalar)
+            if pc.any(has_br).as_py():
+                no_br = pc.fill_null(
+                    pc.match_substring_regex(ch, pattern=STD_FULL_RE), false_scalar
+                )
+                br_idx = pc.indices_nonzero(has_br)
+                br_stripped = pc.replace_substring_regex(
+                    ch.take(br_idx), pattern=MOD_RE, replacement=""
+                )
+                br_ok = pc.fill_null(
+                    pc.match_substring_regex(br_stripped, pattern=STD_FULL_RE), false_scalar
+                )
+                m_np = no_br.to_numpy(zero_copy_only=False).copy()
+                m_np[br_idx.to_numpy(zero_copy_only=False)] = br_ok.to_numpy(
+                    zero_copy_only=False
+                )
+                m = pa.array(m_np, type=pa.bool_())
+            else:
+                m = pc.fill_null(
+                    pc.match_substring_regex(ch, pattern=STD_FULL_RE), false_scalar
+                )
+            if not pc.all(m).as_py():
+                any_dropped = True
+            keep_parts.append(m)
+    if not any_dropped:
+        return None, False
+    mask = keep_parts[0] if len(keep_parts) == 1 else pa.concat_arrays(keep_parts)
+    return mask, True
+
+
+def filter_standard_bases(uniq, chunk_size=1_000_000):
+    """Filter `uniq` to standard-residue sequences; zero-copy return if all qualify."""
+    mask, any_dropped = _standard_base_mask(uniq, chunk_size=chunk_size)
+    return uniq if not any_dropped else uniq.filter(mask)
 
 
 def unique_standard_bases(bases):
@@ -186,6 +247,107 @@ def unique_standard_bases(bases):
         uniq = pc.unique(bases).cast(pa.large_string())
     else:
         parts = [pc.unique(chunk).cast(pa.large_string()) for chunk in bases.chunks]
-        uniq = parts[0] if len(parts) == 1 else pc.unique(pa.concat_arrays(parts))
-    stripped = pc.replace_substring_regex(uniq, pattern=MOD_RE, replacement="")
-    return uniq.filter(pc.match_substring_regex(stripped, pattern=STD_FULL_RE))
+        if len(parts) == 1:
+            uniq = parts[0]
+        else:
+            uniq = pc.unique(pa.chunked_array(parts, type=pa.large_string()))
+        del parts
+    return filter_standard_bases(uniq)
+
+
+def indexed_standard_bases(bases, lengths=None):
+    """Single-pass `(uniq, pos)` via `pc.dictionary_encode`.
+
+    `uniq` is a `pa.large_string()` Array of unique standard sequences in first-occurrence
+    order. If `lengths is None`, returns one `np.int32` array of length `len(bases)`.
+    If `lengths` is a sequence of band row counts summing to `len(bases)`, writes directly
+    into independent per-band `np.int32` arrays (zero monolithic copy or slice views).
+    Non-standard and null rows map to `-1`.
+    """
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    def _empty():
+        empty_u = pa.array([], pa.large_string())
+        if lengths is None:
+            return empty_u, np.empty(0, dtype=np.int32)
+        return empty_u, [np.empty(int(n), dtype=np.int32) for n in lengths]
+
+    if len(bases) == 0 or not bases.chunks:
+        return _empty()
+
+    src = bases
+    if not pa.types.is_large_string(src.type) and src.nbytes >= 2**31 - 1:
+        # Prevent 32-bit offset overflow inside the unified dictionary array.
+        src = pa.chunked_array(
+            [c.cast(pa.large_string()) for c in src.chunks], type=pa.large_string()
+        )
+    enc = pc.dictionary_encode(src)
+    del src
+    if enc.num_chunks == 0:
+        return _empty()
+
+    d_raw = enc.chunk(0).dictionary
+    if len(d_raw) > 0x7FFF_FFFF:
+        raise SystemExit(
+            f"library has {len(d_raw)} unique sequences, exceeding int32 index range"
+        )
+    d = d_raw if pa.types.is_large_string(d_raw.type) else d_raw.cast(pa.large_string())
+    del d_raw
+
+    mask, any_dropped = _standard_base_mask(d)
+    if any_dropped:
+        uniq = d.filter(mask)
+        mask_np = mask.to_numpy(zero_copy_only=False)  # guaranteed null-free
+        lut = np.full(len(d), -1, dtype=np.int32)
+        lut[mask_np] = np.arange(len(uniq), dtype=np.int32)
+        del mask, mask_np, d
+    else:
+        uniq = d
+        lut = None
+        del d
+
+    targets = (
+        [np.empty(len(bases), dtype=np.int32)]
+        if lengths is None
+        else [np.empty(int(n), dtype=np.int32) for n in lengths]
+    )
+    t_idx = 0
+    t_off = 0
+    while t_idx < len(targets) and len(targets[t_idx]) == 0:
+        t_idx += 1
+
+    for ch in enc.chunks:
+        idx_arr = ch.indices
+        if idx_arr.null_count:
+            vals = pc.fill_null(idx_arr, pa.scalar(-1, idx_arr.type)).to_numpy(
+                zero_copy_only=False
+            ).astype(np.int32, copy=False)
+        else:
+            vals = idx_arr.to_numpy(zero_copy_only=False).astype(np.int32, copy=False)
+        if lut is not None:
+            if idx_arr.null_count:
+                mapped = np.full(len(vals), -1, dtype=np.int32)
+                valid = vals >= 0
+                mapped[valid] = lut[vals[valid]]
+                vals = mapped
+            else:
+                vals = lut[vals]
+        c_off = 0
+        c_len = len(vals)
+        while c_off < c_len:
+            dst = targets[t_idx]
+            take = min(c_len - c_off, len(dst) - t_off)
+            dst[t_off:t_off + take] = vals[c_off:c_off + take]
+            c_off += take
+            t_off += take
+            if t_off == len(dst):
+                t_idx += 1
+                t_off = 0
+                while t_idx < len(targets) and len(targets[t_idx]) == 0:
+                    t_idx += 1
+        del vals
+
+    del enc, lut
+    return (uniq, targets[0]) if lengths is None else (uniq, targets)

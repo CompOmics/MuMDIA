@@ -1323,7 +1323,7 @@ moves to another function.
 | `MUMDIA_CHROM_ROW_GROUP_ROWS` | engine | none (unset means off) | `rust/mumdia/crates/mumdia/src/chromatograms.rs::row_group_rows` |
 | `MUMDIA_CONVERT_THREADS` | engine | none (unset means off) | `rust/mumdia/crates/mumdia/src/stages/convert.rs::convert_threads` |
 | `MUMDIA_DEEPLC_RAW_OUTPUT` | sidecar | `""` | `scripts/_deeplc_common.py::quiet_deeplc_progress` |
-| `MUMDIA_DEEPLC_THREAD_CAP` | both | `"auto"` | `rust/mumdia/crates/mumdia/src/sched.rs::deeplc_manual_thread_cap`, `scripts/deeplc_finetune.py::main`, `scripts/deeplc_worker.py::main` |
+| `MUMDIA_DEEPLC_THREAD_CAP` | both | `"auto"` | `rust/mumdia/crates/mumdia/src/sched.rs::deeplc_manual_thread_cap`, `scripts/deeplc_finetune.py::main`, `scripts/deeplc_worker.py::main`, +2 more |
 | `MUMDIA_DOCTOR_IMPORT_CHECK` | engine | computed: on when unset: `mumdia doctor` imports each used role's modules for real; `0` skips that import, as `--no-import-check` does (`main.rs` `real_main`) | `rust/mumdia/crates/mumdia/src/main.rs::real_main` |
 | `MUMDIA_ENTRAPMENT_MODEL` | both | `"gbm"` | `rust/mumdia/crates/mumdia/src/stages/rescore.rs::entrapment_model`, `scripts/entrapment_worker.py::_new_model` |
 | `MUMDIA_IM2DEEP_THREAD_CAP` | sidecar | `"auto"` | `scripts/im2deep_worker.py::main` |
@@ -1362,7 +1362,7 @@ moves to another function.
 | `MUMDIA_NN_NEG_RATIO` | sidecar | `0.0` | `scripts/nn_rescore_worker.py::main` |
 | `MUMDIA_NN_NEG_SELECT` | sidecar | `"random"` | `scripts/nn_rescore_worker.py::main` |
 | `MUMDIA_NN_PARALLEL` | sidecar | `"auto"` | `scripts/nn_rescore_worker.py::main` |
-| `MUMDIA_NN_PARALLEL_THREADS` | sidecar | `""` | `scripts/nn_rescore_worker.py::_train_in_processes` |
+| `MUMDIA_NN_PARALLEL_THREADS` | sidecar | `"auto"` | `scripts/nn_rescore_worker.py::resolve_parallel_threads` |
 | `MUMDIA_NN_PREGATHER_GB` | sidecar | `8` | `scripts/nn_rescore_worker.py::main` |
 | `MUMDIA_NN_PRE_BUFFER` | sidecar | `1` | `scripts/nn_rescore_worker.py::main` |
 | `MUMDIA_NN_READ_AHEAD` | sidecar | `1` | `scripts/nn_rescore_worker.py::main` |
@@ -1407,7 +1407,7 @@ moves to another function.
 | `MUMDIA_XGB_LR` | sidecar | `"0.1"` | `scripts/mokapot_worker.py::make_model` |
 | `MUMDIA_XGB_TREES` | sidecar | `"200"` | `scripts/mokapot_worker.py::make_model` |
 | `MZDATA_IGNORE_UNKNOWN_INSTRUMENT` | engine | none (unset means off) | `rust/mumdia/crates/mumdia/src/main.rs::main` |
-| `OMP_NUM_THREADS` | both | `16` | `rust/mumdia/crates/mumdia/src/main.rs::apply_threads`, `scripts/nn_rescore_worker.py::main` |
+| `OMP_NUM_THREADS` | both | `16` | `rust/mumdia/crates/mumdia/src/main.rs::apply_threads`, `scripts/mokapot_worker.py::main`, `scripts/nn_rescore_worker.py::main` |
 | `OneDrive` | engine | computed: set by the OneDrive client on Windows; a results, cache or temporary directory under it gets a location warning, never a refusal (`storage.rs` `location_notes`) | `rust/mumdia/crates/mumdia/src/storage.rs::onedrive_roots` |
 | `OneDriveCommercial` | engine | computed: set by the OneDrive client for a work or school account; as `OneDrive` (`storage.rs` `location_notes`) | `rust/mumdia/crates/mumdia/src/storage.rs::onedrive_roots` |
 | `OneDriveConsumer` | engine | computed: set by the OneDrive client for a personal account; as `OneDrive` (`storage.rs` `location_notes`) | `rust/mumdia/crates/mumdia/src/storage.rs::onedrive_roots` |
@@ -1428,8 +1428,8 @@ one exception noted in its own help text: it sets `MUMDIA_NN_THREADS` and
 
 | Variable | Set by | Value | Site |
 |---|---|---|---|
-| `KMP_DUPLICATE_LIB_OK` | sidecar | `"TRUE"` | `scripts/deeplc_finetune.py::<module>` |
-| `MKL_NUM_THREADS` | both | `"1"` in deeplc_finetune.py, sidecar.rs; `&t` in sidecar.rs | `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env`, `scripts/deeplc_finetune.py::<module>` |
+| `KMP_DUPLICATE_LIB_OK` | sidecar | `"TRUE"` | `scripts/deeplc_finetune.py::<module>`, `scripts/deeplc_worker.py::<module>`, `scripts/mh_shard_predict.py::<module>` |
+| `MKL_NUM_THREADS` | both | `"1"` in deeplc_finetune.py, deeplc_worker.py, mh_shard_predict.py, sidecar.rs; `&t` in sidecar.rs | `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env`, `scripts/deeplc_finetune.py::<module>`, `scripts/deeplc_worker.py::<module>` |
 | `MPLCONFIGDIR` | engine | `t.join("matplotlib")` | `rust/mumdia/crates/mumdia/src/storage.rs::apply` |
 | `MUMDIA_CACHE_DIR` | engine | `v` | `rust/mumdia/crates/mumdia/src/storage.rs::apply` |
 | `MUMDIA_FREE_SPACE_PATH` | engine | `plain_windows_path(&probe)` | `rust/mumdia/crates/mumdia/src/storage.rs::free_space` |
@@ -1448,15 +1448,15 @@ one exception noted in its own help text: it sets `MUMDIA_NN_THREADS` and
 | `MUMDIA_NN_WARM_START` | engine | `if p.cfg.train_warm_epochs > 0 { "1" } else { "0" }` | `rust/mumdia/crates/mumdia/src/stages/rescore.rs::run_pin_sidecar` |
 | `MUMDIA_TEMP_DIR` | engine | `t` | `rust/mumdia/crates/mumdia/src/storage.rs::apply` |
 | `MZDATA_IGNORE_UNKNOWN_INSTRUMENT` | engine | `"silent"` | `rust/mumdia/crates/mumdia/src/main.rs::main` |
-| `NUMEXPR_NUM_THREADS` | both | `"1"` | `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env`, `scripts/deeplc_finetune.py::<module>` |
-| `OMP_NUM_THREADS` | both | `"1"` in deeplc_finetune.py, sidecar.rs; `&t` in sidecar.rs; `n.to_string()` in main.rs | `rust/mumdia/crates/mumdia/src/main.rs::apply_threads`, `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env`, `scripts/deeplc_finetune.py::<module>` |
-| `OPENBLAS_NUM_THREADS` | both | `"1"` | `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env`, `scripts/deeplc_finetune.py::<module>` |
+| `NUMEXPR_NUM_THREADS` | both | `"1"` | `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env`, `scripts/deeplc_finetune.py::<module>`, `scripts/deeplc_worker.py::<module>` |
+| `OMP_NUM_THREADS` | both | `"1"` in deeplc_finetune.py, deeplc_worker.py, mh_shard_predict.py, sidecar.rs; `&t` in sidecar.rs; `n.to_string()` in main.rs | `rust/mumdia/crates/mumdia/src/main.rs::apply_threads`, `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env`, `scripts/deeplc_finetune.py::<module>` |
+| `OPENBLAS_NUM_THREADS` | both | `"1"` | `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env`, `scripts/deeplc_finetune.py::<module>`, `scripts/deeplc_worker.py::<module>` |
 | `PYTHONIOENCODING` | engine | `"utf-8"` | `rust/mumdia/crates/mumdia/src/python.rs::import_probe_command`, `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env` |
 | `PYTHONUTF8` | engine | `"1"` | `rust/mumdia/crates/mumdia/src/python.rs::import_probe_command`, `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env`, `rust/mumdia/crates/mumdia/src/stages/rescore.rs::run_entrapment_gbm` |
 | `TEMP` | engine | `t` | `rust/mumdia/crates/mumdia/src/storage.rs::apply` |
 | `TMP` | engine | `t` | `rust/mumdia/crates/mumdia/src/storage.rs::apply` |
 | `TMPDIR` | engine | `t` | `rust/mumdia/crates/mumdia/src/storage.rs::apply` |
-| `VECLIB_MAXIMUM_THREADS` | engine | `"1"` | `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env` |
+| `VECLIB_MAXIMUM_THREADS` | both | `"1"` | `rust/mumdia/crates/mumdia/src/sidecar.rs::apply_worker_env`, `scripts/deeplc_worker.py::<module>`, `scripts/mh_shard_predict.py::<module>` |
 
 ## Unresolved by the generator
 
