@@ -1200,6 +1200,35 @@ fn command_line(exe: &Path, args: &[String]) -> String {
         .join(" ")
 }
 
+const PYTHON_THREAD_ENV_VARS: &[&str] = &[
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+];
+
+fn apply_python_step_env(
+    cmd: &mut std::process::Command,
+    threads: u32,
+    is_linux: bool,
+    malloc_arena_max_set: bool,
+) {
+    let t = threads.max(1).to_string();
+    // Unconditionally overwrite (matching `_lib_io.py::pin_thread_env` and
+    // `rust/mumdia/crates/mumdia/src/sidecar.rs:2099-2118`) so a host-level
+    // OMP_NUM_THREADS=128 cannot bypass `req.threads`. Caps Arrow C++
+    // `ThreadPool::DefaultCapacity()` (which reads `OMP_NUM_THREADS`) and BLAS.
+    for var in PYTHON_THREAD_ENV_VARS {
+        cmd.env(var, &t);
+    }
+    // Cap glibc per-thread malloc arenas on Linux (avoids 2-8 GiB retained arena
+    // bloat on 64-128 core hosts) while respecting explicit user/HPC overrides.
+    if is_linux && !malloc_arena_max_set {
+        cmd.env("MALLOC_ARENA_MAX", "4");
+    }
+}
+
 /// Run one child, streaming both of its streams into the log.
 fn run_step(
     builder: &Arc<Builder>,
@@ -1210,6 +1239,7 @@ fn run_step(
     // not, and adding it for them would put a virtualenv's `bin` on
     // `LD_LIBRARY_PATH` for no reason.
     is_diann: bool,
+    threads: u32,
 ) -> Result<(), String> {
     let mut cmd = if is_diann {
         diann_command(exe)
@@ -1218,6 +1248,12 @@ fn run_step(
         // so a path with a non-ASCII character reaches the log as written (issue #281).
         let mut c = crate::engine::command(exe);
         crate::childio::python_utf8(&mut c);
+        apply_python_step_env(
+            &mut c,
+            threads,
+            cfg!(target_os = "linux"),
+            std::env::var_os("MALLOC_ARENA_MAX").is_some(),
+        );
         c
     };
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1469,6 +1505,7 @@ fn find_predicted_speclib(dir: &Path, stem: &str) -> Option<PathBuf> {
     if direct.is_file() {
         return Some(direct);
     }
+    let prefix = format!("{stem}.");
     let mut hits: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
         .flatten()
@@ -1476,11 +1513,92 @@ fn find_predicted_speclib(dir: &Path, stem: &str) -> Option<PathBuf> {
         .filter(|p| {
             p.extension().is_some_and(|e| e == "speclib")
                 && p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with(stem))
+                    .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
         })
         .collect();
     hits.sort();
     hits.pop()
+}
+
+fn is_owned_speclib(dir: &Path, stem: &str, path: &Path) -> bool {
+    if path.parent() != Some(dir) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == format!("{stem}.predicted.speclib")
+        || (name.starts_with(&format!("{stem}.")) && name.ends_with(".speclib"))
+}
+
+fn remove_file_quiet(p: &Path) {
+    let _ = std::fs::remove_file(p);
+}
+
+fn remove_dir_quiet(p: &Path) {
+    let _ = std::fs::remove_dir_all(p);
+}
+
+fn remove_partial_reexport_parquet(dir: &Path, stem: &str) {
+    for name in [
+        format!("{stem}.parquet"),
+        format!("{stem}.predicted.parquet"),
+    ] {
+        remove_file_quiet(&dir.join(name));
+    }
+}
+
+fn check_free_disk_with(
+    out_dir: &Path,
+    required: u64,
+    what: &str,
+    probe: &dyn Fn(&Path) -> Option<u64>,
+) -> Result<(), String> {
+    if required == 0 {
+        return Ok(());
+    }
+    let Some(free) = probe(out_dir) else {
+        return Ok(()); // Unknown free space never blocks (matches preflight.rs:29-31).
+    };
+    if free < required {
+        let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+        return Err(format!(
+            "not enough free disk space in {} to {what}: need roughly {}, \
+             but only {} is available. Free space or choose another folder.",
+            out_dir.display(),
+            gb(required),
+            gb(free),
+        ));
+    }
+    Ok(())
+}
+
+fn check_free_disk(out_dir: &Path, required: u64, what: &str) -> Result<(), String> {
+    check_free_disk_with(out_dir, required, what, &crate::preflight::free_space)
+}
+
+fn file_len(p: &Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+struct PredictionGuard<'a> {
+    out_dir: &'a Path,
+    stem: &'a str,
+    disarmed: bool,
+}
+
+impl Drop for PredictionGuard<'_> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        remove_partial_reexport_parquet(self.out_dir, self.stem);
+        remove_file_quiet(
+            &self
+                .out_dir
+                .join(format!("{}.predicted.speclib", self.stem)),
+        );
+    }
 }
 
 /// The DIA-NN command line for predicting a library from a FASTA.
@@ -1572,7 +1690,7 @@ fn predict_args(req: &BuildRequest, plan: &ModPlan, out_lib: &Path) -> Result<Ve
     args.push("--out-lib".into());
     args.push(out_lib.display().to_string());
     args.push("--threads".into());
-    args.push(req.threads.to_string());
+    args.push(req.threads.max(1).to_string());
     Ok(args)
 }
 
@@ -1614,6 +1732,17 @@ pub fn build(builder: Arc<Builder>, req: BuildRequest) -> Result<(), String> {
         return Err(format!("{} is not a file", fasta.display()));
     }
     let out_dir = PathBuf::from(&req.out_dir);
+    let required = file_len(&fasta).saturating_mul(20).max(1_000_000_000);
+    let free = crate::preflight::free_space(&out_dir);
+    check_free_disk_with(&out_dir, required, "build the library", &|_| free)?;
+    let low_disk_warning = free.filter(|&b| b < 10_000_000_000).map(|b| {
+        format!(
+            "== warning: only {:.1} GB free in {}; large proteomes, phospho, or HLA \
+             libraries can need tens of GB during prediction and conversion.",
+            b as f64 / 1e9,
+            out_dir.display()
+        )
+    });
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
 
@@ -1643,6 +1772,9 @@ pub fn build(builder: Arc<Builder>, req: BuildRequest) -> Result<(), String> {
 
         let version_for_cache = status.version.clone();
         builder.log(format!("== DIA-NN: {}", status.version.unwrap_or_default()));
+        if let Some(w) = low_disk_warning {
+            builder.log(w);
+        }
         builder.log(format!("== {} {}", exe.display(), args.join(" ")));
         // A failed or stopped earlier build in this folder may have left its Parquet,
         // which `library_parquet` would take before this run's `.speclib`: `lib.parquet`,
@@ -1651,14 +1783,25 @@ pub fn build(builder: Arc<Builder>, req: BuildRequest) -> Result<(), String> {
             builder.fail(e);
             return;
         }
-        if let Err(e) = run_step(&builder, &exe, &args, Some(&out_dir), true) {
+        let pred_err = {
+            let mut pred_guard = PredictionGuard {
+                out_dir: &out_dir,
+                stem,
+                disarmed: false,
+            };
+            if let Err(e) = run_step(&builder, &exe, &args, Some(&out_dir), true, req.threads) {
+                Some(e)
+            // DIA-NN exits 0 having generated nothing when the search space is empty; the
+            // re-export and the importer then failed on an empty library.
+            } else if generated_precursors(&builder.snapshot().log) == Some(0) {
+                Some(empty_build_message(&req))
+            } else {
+                pred_guard.disarmed = true;
+                None
+            }
+        };
+        if let Some(e) = pred_err {
             builder.fail(e);
-            return;
-        }
-        // DIA-NN exits 0 having generated nothing when the search space is empty; the
-        // re-export and the importer then failed on an empty library.
-        if generated_precursors(&builder.snapshot().log) == Some(0) {
-            builder.fail(empty_build_message(&req));
             return;
         }
 
@@ -1999,10 +2142,19 @@ fn reexport_args(speclib: &Path, target: &Path, threads: u32, mods: &[String]) -
         "--out-lib".to_string(),
         target.to_string_lossy().into_owned(),
         "--threads".to_string(),
-        threads.to_string(),
+        threads.max(1).to_string(),
     ];
     args.extend(mod_declaration_args(mods));
     args
+}
+
+fn reexport_thread_plan(requested: u32) -> Vec<u32> {
+    let t = requested.max(1);
+    if t > 8 {
+        vec![t, 8]
+    } else {
+        vec![t]
+    }
 }
 
 /// Re-export a `.speclib` as `<stem>.parquet` in the output folder, and find what
@@ -2022,9 +2174,34 @@ fn reexport(
         speclib.display()
     ));
     let target = c.out_dir.join(format!("{stem}.parquet"));
-    let args = reexport_args(speclib, &target, c.threads, &c.diann_mods);
-    builder.log(format!("== {} {}", c.exe.display(), args.join(" ")));
-    if let Err(e) = run_step(builder, &c.exe, &args, Some(&c.out_dir), true) {
+    let plan = reexport_thread_plan(c.threads);
+    let mut last_err: Option<String> = None;
+    for (attempt, &t) in plan.iter().enumerate() {
+        if attempt > 0 {
+            if builder.is_cancelled() {
+                break;
+            }
+            remove_partial_reexport_parquet(&c.out_dir, stem);
+            if let Some(prev) = last_err.as_deref() {
+                builder.log(format!(
+                    "== re-export failed ({prev}); retrying once with {t} threads"
+                ));
+            }
+        }
+        let args = reexport_args(speclib, &target, t, &c.diann_mods);
+        builder.log(format!("== {} {}", c.exe.display(), args.join(" ")));
+        match run_step(builder, &c.exe, &args, Some(&c.out_dir), true, t) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        remove_partial_reexport_parquet(&c.out_dir, stem);
         return Err(format!(
             "{e}\n\nThe prediction succeeded and {} exists, but converting \
              it to Parquet failed. Convert it by hand with:\n  {} --lib {} \
@@ -2055,12 +2232,18 @@ fn reexport(
     }
 }
 
+struct ResolvedLibrary {
+    path: PathBuf,
+    own_parquet: bool,
+    own_speclib: Option<PathBuf>,
+}
+
 /// The fragment-level Parquet library the importer reads, re-exporting when needed.
 fn library_parquet(
     builder: &Arc<Builder>,
     c: &Conversion,
     source: Source,
-) -> Result<PathBuf, String> {
+) -> Result<ResolvedLibrary, String> {
     match source {
         // DIA-NN writes a predicted library as its own binary `.speclib`, so a
         // second DIA-NN run is needed to re-export it as the Parquet the importer
@@ -2070,7 +2253,13 @@ fn library_parquet(
         Source::Predicted(stem) => match find_lib_parquet(&c.out_dir, stem) {
             Some(p) => {
                 builder.log(format!("== predicted library (Parquet): {}", p.display()));
-                Ok(p)
+                let own_speclib = find_predicted_speclib(&c.out_dir, stem)
+                    .filter(|s| is_owned_speclib(&c.out_dir, stem, s));
+                Ok(ResolvedLibrary {
+                    path: p,
+                    own_parquet: true,
+                    own_speclib,
+                })
             }
             None => {
                 let Some(speclib) = find_predicted_speclib(&c.out_dir, stem) else {
@@ -2081,16 +2270,35 @@ fn library_parquet(
                         c.out_dir.display()
                     ));
                 };
-                reexport(builder, c, &speclib, stem)
+                let own_speclib =
+                    Some(speclib.clone()).filter(|s| is_owned_speclib(&c.out_dir, stem, s));
+                let path = reexport(builder, c, &speclib, stem)?;
+                Ok(ResolvedLibrary {
+                    path,
+                    own_parquet: true,
+                    own_speclib,
+                })
             }
         },
         Source::Chosen(DiannLibrary::Parquet(p)) => {
             builder.log(format!("== DIA-NN library (Parquet): {}", p.display()));
-            Ok(p)
+            Ok(ResolvedLibrary {
+                path: p,
+                own_parquet: false,
+                own_speclib: None,
+            })
         }
         // Always re-exported, never a Parquet already in the folder: one left there by
         // an earlier import may be of another `.speclib`.
-        Source::Chosen(DiannLibrary::Speclib(s)) => reexport(builder, c, &s, IMPORT_REEXPORT_STEM),
+        Source::Chosen(DiannLibrary::Speclib(s)) => {
+            remove_stale_parquet(&c.out_dir, IMPORT_REEXPORT_STEM)?;
+            let path = reexport(builder, c, &s, IMPORT_REEXPORT_STEM)?;
+            Ok(ResolvedLibrary {
+                path,
+                own_parquet: true,
+                own_speclib: None,
+            })
+        }
     }
 }
 
@@ -2108,6 +2316,156 @@ fn keep_unimod_args(ids: Option<&[u32]>) -> Vec<String> {
     }
 }
 
+const FINAL_PRECURSORS: &str = "lib_precursors.parquet";
+const FINAL_FRAGMENTS: &str = "lib_fragments.parquet";
+const TARGET_PRECURSORS: &str = "lib_precursors_targets.parquet";
+const TARGET_FRAGMENTS: &str = "lib_fragments_targets.parquet";
+const COPIED_DECOY_PRECURSORS: &str = "lib_precursors_copied_decoys.parquet";
+const COPIED_DECOY_FRAGMENTS: &str = "lib_fragments_copied_decoys.parquet";
+const DECOY_WORK_DIR: &str = "decoy_prediction";
+const MERGE_WORK_DIR: &str = "merge_work";
+
+const CONVERT_SCRATCH_FILES: &[&str] = &[
+    TARGET_PRECURSORS,
+    TARGET_FRAGMENTS,
+    COPIED_DECOY_PRECURSORS,
+    COPIED_DECOY_FRAGMENTS,
+];
+
+const CONVERT_TEMP_STEMS: &[&str] = &[
+    FINAL_PRECURSORS,
+    FINAL_FRAGMENTS,
+    TARGET_PRECURSORS,
+    TARGET_FRAGMENTS,
+    COPIED_DECOY_PRECURSORS,
+    COPIED_DECOY_FRAGMENTS,
+    "lib.parquet",
+    "lib.predicted.parquet",
+    "diann_library.parquet",
+];
+
+const MERGE_TEMP_STEMS: &[&str] = &[FINAL_PRECURSORS, FINAL_FRAGMENTS];
+
+fn is_owned_temp_file(name: &str, stems: &[&str]) -> bool {
+    stems.iter().any(|stem| {
+        name.strip_prefix(stem).is_some_and(|rest| {
+            rest.starts_with(".tmp-") || rest == ".remap.tmp" || rest == ".sorted.tmp"
+        })
+    })
+}
+
+fn sweep_orphan_scratch(out_dir: &Path, stems: &[&str]) {
+    let Ok(entries) = std::fs::read_dir(out_dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let Some(name) = e.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_dir() && name.starts_with("sort_fragments_") {
+            // `ft.is_dir()` does not follow symlinks on Unix.
+            remove_dir_quiet(&e.path());
+        } else if ft.is_file() && is_owned_temp_file(&name, stems) {
+            remove_file_quiet(&e.path());
+        }
+    }
+}
+
+struct ConvertGuard<'a> {
+    out_dir: &'a Path,
+    predicted: Option<PathBuf>,
+    speclib: Option<PathBuf>,
+    preserve_predicted: bool,
+    preserve_speclib: bool,
+    remove_incomplete_finals: bool,
+    disarmed: bool,
+}
+
+impl ConvertGuard<'_> {
+    fn release_inputs(&mut self) {
+        if let Some(p) = self.speclib.take() {
+            remove_file_quiet(&p);
+        }
+        if let Some(p) = self.predicted.take() {
+            remove_file_quiet(&p);
+        }
+    }
+
+    fn finish_success(mut self) {
+        self.release_inputs();
+        for name in CONVERT_SCRATCH_FILES {
+            remove_file_quiet(&self.out_dir.join(name));
+        }
+        remove_dir_quiet(&self.out_dir.join(DECOY_WORK_DIR));
+        sweep_orphan_scratch(self.out_dir, CONVERT_TEMP_STEMS);
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ConvertGuard<'_> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        for name in CONVERT_SCRATCH_FILES {
+            remove_file_quiet(&self.out_dir.join(name));
+        }
+        remove_dir_quiet(&self.out_dir.join(DECOY_WORK_DIR));
+        if !self.preserve_predicted {
+            if let Some(p) = self.predicted.take() {
+                remove_file_quiet(&p);
+            }
+        }
+        if !self.preserve_speclib {
+            if let Some(p) = self.speclib.take() {
+                remove_file_quiet(&p);
+            }
+        }
+        sweep_orphan_scratch(self.out_dir, CONVERT_TEMP_STEMS);
+        if self.remove_incomplete_finals && !self.out_dir.join(CACHE_MARKER).is_file() {
+            let (p, f) = final_tables(self.out_dir);
+            remove_file_quiet(&p);
+            remove_file_quiet(&f);
+        }
+    }
+}
+
+struct MergeGuard<'a> {
+    out_dir: &'a Path,
+    remove_incomplete_finals: bool,
+    succeeded: bool,
+}
+
+impl Drop for MergeGuard<'_> {
+    fn drop(&mut self) {
+        remove_dir_quiet(&self.out_dir.join(MERGE_WORK_DIR));
+        sweep_orphan_scratch(self.out_dir, MERGE_TEMP_STEMS);
+        if !self.succeeded
+            && self.remove_incomplete_finals
+            && !self.out_dir.join(CACHE_MARKER).is_file()
+        {
+            let (p, f) = final_tables(self.out_dir);
+            remove_file_quiet(&p);
+            remove_file_quiet(&f);
+        }
+    }
+}
+
+fn check_convert_disk(out_dir: &Path, resolved: &ResolvedLibrary) -> Result<(), String> {
+    let s = file_len(&resolved.path);
+    let mult: u64 = if resolved.own_parquet && resolved.own_speclib.is_some() {
+        6
+    } else if resolved.own_parquet {
+        7
+    } else {
+        8
+    };
+    check_free_disk(out_dir, s.saturating_mul(mult), "convert the library")
+}
+
 /// The two tables a conversion writes into `out_dir`. The protein annotations (accessions,
 /// entry names, genes) are columns of `lib_precursors.parquet` itself, which the importer
 /// writes and the decoy steps keep (#299), so the library carries them wherever it is copied.
@@ -2117,8 +2475,8 @@ fn keep_unimod_args(ids: Option<&[u32]>) -> Vec<String> {
 /// empty.
 fn final_tables(out_dir: &Path) -> (PathBuf, PathBuf) {
     (
-        out_dir.join("lib_precursors.parquet"),
-        out_dir.join("lib_fragments.parquet"),
+        out_dir.join(FINAL_PRECURSORS),
+        out_dir.join(FINAL_FRAGMENTS),
     )
 }
 
@@ -2129,10 +2487,10 @@ fn final_tables(out_dir: &Path) -> (PathBuf, PathBuf) {
 fn conversion_steps(c: &Conversion, predicted: &Path) -> Vec<(&'static str, Vec<String>)> {
     let out_dir = &c.out_dir;
     let scripts = &c.scripts;
-    let tgt_prec = out_dir.join("lib_precursors_targets.parquet");
-    let tgt_frag = out_dir.join("lib_fragments_targets.parquet");
-    let rev_prec = out_dir.join("lib_precursors_copied_decoys.parquet");
-    let rev_frag = out_dir.join("lib_fragments_copied_decoys.parquet");
+    let tgt_prec = out_dir.join(TARGET_PRECURSORS);
+    let tgt_frag = out_dir.join(TARGET_FRAGMENTS);
+    let rev_prec = out_dir.join(COPIED_DECOY_PRECURSORS);
+    let rev_frag = out_dir.join(COPIED_DECOY_FRAGMENTS);
     let (prec, frag) = final_tables(out_dir);
     let keep = keep_unimod_args(c.keep_unimod.as_deref());
 
@@ -2182,9 +2540,9 @@ fn conversion_steps(c: &Conversion, predicted: &Path) -> Vec<(&'static str, Vec<
                 "--diann".into(),
                 c.exe.display().to_string(),
                 "--threads".into(),
-                c.threads.to_string(),
+                c.threads.max(1).to_string(),
                 "--work".into(),
-                out_dir.join("decoy_prediction").display().to_string(),
+                out_dir.join(DECOY_WORK_DIR).display().to_string(),
             ];
             a.extend(keep);
             a.extend(c.decoy_args.iter().cloned());
@@ -2201,35 +2559,71 @@ fn convert(
     c: &Conversion,
     source: Source,
 ) -> Result<(PathBuf, PathBuf), String> {
-    // The user's own Parquet library is never deleted; a prediction or re-export is ours.
-    let own = !matches!(source, Source::Chosen(DiannLibrary::Parquet(_)));
-    let predicted = library_parquet(builder, c, source)?;
+    // The user's own Parquet library or .speclib is never deleted; predicted or
+    // re-exported intermediates are ours.
+    let resolved = library_parquet(builder, c, source)?;
+    let has_cache_marker = c.out_dir.join(CACHE_MARKER).is_file();
+    if !has_cache_marker {
+        remove_dir_quiet(&c.out_dir.join(DECOY_WORK_DIR));
+        sweep_orphan_scratch(&c.out_dir, CONVERT_TEMP_STEMS);
+    }
+    let mut guard = ConvertGuard {
+        out_dir: &c.out_dir,
+        predicted: resolved.own_parquet.then(|| resolved.path.clone()),
+        speclib: resolved.own_speclib.clone(),
+        preserve_predicted: false,
+        preserve_speclib: false,
+        remove_incomplete_finals: !has_cache_marker,
+        disarmed: false,
+    };
     // An empty library made the importer fail with "no target b/y fragment rows survived
     // the filters", which says nothing about why. Only a footer that reads is trusted.
-    if parquet_num_rows(&predicted) == Some(0) {
+    if parquet_num_rows(&resolved.path) == Some(0) {
         return Err(c.empty.clone());
     }
-    for (title, args) in conversion_steps(c, &predicted) {
+    if let Err(mut e) = check_convert_disk(&c.out_dir, &resolved) {
+        guard.preserve_predicted = true;
+        guard.preserve_speclib = true;
+        let mut kept: Vec<String> = Vec::new();
+        if let Some(p) = &guard.predicted {
+            kept.push(p.display().to_string());
+        }
+        if let Some(p) = &guard.speclib {
+            kept.push(p.display().to_string());
+        }
+        if !kept.is_empty() {
+            e.push_str(&format!(
+                " Kept {} so you do not have to re-run DIA-NN.",
+                kept.join(" and ")
+            ));
+        }
+        return Err(e);
+    }
+    for (idx, (title, args)) in conversion_steps(c, &resolved.path).into_iter().enumerate() {
         if let Ok(mut s) = builder.state.lock() {
             s.step = title.into();
         }
         builder.log(format!("== {title}"));
-        run_step(builder, &c.python, &args, Some(&c.scripts), false)?;
+        run_step(
+            builder,
+            &c.python,
+            &args,
+            Some(&c.scripts),
+            false,
+            c.threads,
+        )?;
+        match idx {
+            0 => guard.release_inputs(),
+            1 => {
+                remove_file_quiet(&c.out_dir.join(TARGET_PRECURSORS));
+                remove_file_quiet(&c.out_dir.join(TARGET_FRAGMENTS));
+            }
+            _ => {}
+        }
     }
     // Each step's input is scratch once the two tables exist, about three times their
     // size. Delete errors are ignored: a finished library must not fail on cleanup.
-    for name in [
-        "lib_precursors_targets.parquet",
-        "lib_fragments_targets.parquet",
-        "lib_precursors_copied_decoys.parquet",
-        "lib_fragments_copied_decoys.parquet",
-    ] {
-        let _ = std::fs::remove_file(c.out_dir.join(name));
-    }
-    let _ = std::fs::remove_dir_all(c.out_dir.join("decoy_prediction"));
-    if own {
-        let _ = std::fs::remove_file(&predicted);
-    }
+    guard.finish_success();
     Ok(final_tables(&c.out_dir))
 }
 
@@ -2618,6 +3012,11 @@ pub fn import(builder: Arc<Builder>, req: ImportRequest) -> Result<(), String> {
     }
     let out_dir = PathBuf::from(&req.out_dir);
     check_import_out_dir(&out_dir)?;
+    let required = match &library {
+        DiannLibrary::Parquet(p) => file_len(p).saturating_mul(8),
+        DiannLibrary::Speclib(s) => file_len(s).saturating_mul(13),
+    };
+    check_free_disk(&out_dir, required, "import the library")?;
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
 
@@ -2900,6 +3299,13 @@ pub fn merge(builder: Arc<Builder>, req: MergeRequest) -> Result<(), String> {
     }
     let out_dir = PathBuf::from(&req.out_dir);
     check_import_out_dir(&out_dir)?;
+    let pred_bytes = file_len(&validated.predicted_precursors)
+        .saturating_add(file_len(&validated.predicted_fragments));
+    let merge_required = match &validated.empirical {
+        EmpiricalInput::Diann(emp) => pred_bytes.saturating_mul(2).saturating_add(file_len(emp)),
+        EmpiricalInput::Tables(_, _) => pred_bytes.saturating_mul(2),
+    };
+    check_free_disk(&out_dir, merge_required, "merge the libraries")?;
     let (python, scripts) = conversion_tools()?;
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
@@ -2908,6 +3314,13 @@ pub fn merge(builder: Arc<Builder>, req: MergeRequest) -> Result<(), String> {
 
     std::thread::spawn(move || {
         let _busy = busy;
+        remove_dir_quiet(&out_dir.join(MERGE_WORK_DIR));
+        sweep_orphan_scratch(&out_dir, MERGE_TEMP_STEMS);
+        let mut guard = MergeGuard {
+            out_dir: &out_dir,
+            remove_incomplete_finals: true,
+            succeeded: false,
+        };
         match &validated.empirical {
             EmpiricalInput::Diann(p) => {
                 builder.log(format!("== empirical DIA-NN library: {}", p.display()));
@@ -2933,8 +3346,10 @@ pub fn merge(builder: Arc<Builder>, req: MergeRequest) -> Result<(), String> {
             s.step = title.into();
         }
         builder.log(format!("== {title}"));
-        let result = run_step(&builder, &python, &args, Some(&scripts), false)
+        let result = run_step(&builder, &python, &args, Some(&scripts), false, req.threads)
             .map(|_| final_tables(&out_dir));
+        guard.succeeded = result.is_ok();
+        drop(guard);
         finish(&builder, result, |dir| mark_merge_complete(dir, &validated));
     });
 
@@ -3526,7 +3941,7 @@ mod tests {
         // both streams and exits successfully.
         let exe = std::env::current_exe().unwrap();
         let none = ["--exact".to_string(), "no::such::test".to_string()];
-        let ok = run_step(&b, &exe, &none, None, false);
+        let ok = run_step(&b, &exe, &none, None, false, 1);
         assert!(ok.is_ok(), "{ok:?}");
         assert_eq!(published(&b), None);
         assert_eq!(b.snapshot().commands.len(), 1);
@@ -3535,16 +3950,17 @@ mod tests {
             "its output was read to the end"
         );
         // One that exits non-zero is retired too, and says what it last wrote.
-        let err = run_step(&b, &exe, &["--no-such-option".to_string()], None, false).unwrap_err();
+        let err =
+            run_step(&b, &exe, &["--no-such-option".to_string()], None, false, 1).unwrap_err();
         assert!(err.contains("exited with"), "{err}");
         assert_eq!(published(&b), None);
         // A program that does not start publishes nothing.
-        assert!(run_step(&b, Path::new("mumdia-no-such-program"), &[], None, false).is_err());
+        assert!(run_step(&b, Path::new("mumdia-no-such-program"), &[], None, false, 1).is_err());
         assert_eq!(published(&b), None);
         // After a stop no further step starts.
         b.cancel();
         assert_eq!(
-            run_step(&b, &exe, &none, None, false).unwrap_err(),
+            run_step(&b, &exe, &none, None, false, 1).unwrap_err(),
             "cancelled"
         );
         assert_eq!(b.snapshot().commands.len(), 3);
@@ -3610,7 +4026,7 @@ mod tests {
         let args: Vec<String> = sleeper.1.iter().map(|s| s.to_string()).collect();
         let step = |b: &Arc<Builder>| {
             let (b, exe, args) = (Arc::clone(b), exe.clone(), args.clone());
-            std::thread::spawn(move || run_step(&b, &exe, &args, None, false))
+            std::thread::spawn(move || run_step(&b, &exe, &args, None, false, 1))
         };
         let wait_for = |what: &dyn Fn() -> bool| {
             let started = std::time::Instant::now();
@@ -4920,6 +5336,424 @@ PEPTIDEK
         assert!(bad_frags.validate().unwrap_err().contains("at least 1"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_guard_releases_inputs_on_success_and_cleans_all_scratch_on_drop() {
+        let root = scratch_dir("convert-guard");
+        let seed = |dir: &Path| {
+            std::fs::create_dir_all(dir.join(DECOY_WORK_DIR)).unwrap();
+            std::fs::create_dir_all(dir.join("sort_fragments_abc")).unwrap();
+            for name in [
+                "lib.predicted.speclib",
+                "lib.parquet",
+                TARGET_PRECURSORS,
+                TARGET_FRAGMENTS,
+                COPIED_DECOY_PRECURSORS,
+                COPIED_DECOY_FRAGMENTS,
+                "lib_fragments.parquet.tmp-1234",
+                "lib_fragments.parquet.remap.tmp",
+                "lib_fragments.parquet.sorted.tmp",
+                FINAL_PRECURSORS,
+                FINAL_FRAGMENTS,
+                "user_notes.txt",
+                "user_lib.parquet.tmp-99",
+            ] {
+                std::fs::write(dir.join(name), b"x").unwrap();
+            }
+            std::fs::write(dir.join(DECOY_WORK_DIR).join("x.tsv"), b"x").unwrap();
+            std::fs::write(
+                dir.join("sort_fragments_abc").join("bucket_0000.parquet"),
+                b"x",
+            )
+            .unwrap();
+        };
+        let assert_scratch_gone = |dir: &Path| {
+            for name in CONVERT_SCRATCH_FILES {
+                assert!(!dir.join(name).exists(), "{name}");
+            }
+            for name in [
+                DECOY_WORK_DIR,
+                "sort_fragments_abc",
+                "lib_fragments.parquet.tmp-1234",
+                "lib_fragments.parquet.remap.tmp",
+                "lib_fragments.parquet.sorted.tmp",
+            ] {
+                assert!(!dir.join(name).exists(), "{name}");
+            }
+        };
+
+        // (a) finish_success removes owned inputs and scratch, keeping finals and user files.
+        let a = root.join("a");
+        seed(&a);
+        ConvertGuard {
+            out_dir: &a,
+            predicted: Some(a.join("lib.parquet")),
+            speclib: Some(a.join("lib.predicted.speclib")),
+            preserve_predicted: false,
+            preserve_speclib: false,
+            remove_incomplete_finals: true,
+            disarmed: false,
+        }
+        .finish_success();
+        assert!(!a.join("lib.predicted.speclib").exists());
+        assert!(!a.join("lib.parquet").exists());
+        assert_scratch_gone(&a);
+        assert!(a.join(FINAL_PRECURSORS).is_file());
+        assert!(a.join(FINAL_FRAGMENTS).is_file());
+        assert!(a.join("user_notes.txt").is_file());
+        assert!(a.join("user_lib.parquet.tmp-99").is_file());
+
+        // (b) drop without finish_success and no CACHE_MARKER removes incomplete finals too.
+        let b = root.join("b");
+        seed(&b);
+        drop(ConvertGuard {
+            out_dir: &b,
+            predicted: Some(b.join("lib.parquet")),
+            speclib: Some(b.join("lib.predicted.speclib")),
+            preserve_predicted: false,
+            preserve_speclib: false,
+            remove_incomplete_finals: true,
+            disarmed: false,
+        });
+        assert!(!b.join("lib.predicted.speclib").exists());
+        assert!(!b.join("lib.parquet").exists());
+        assert_scratch_gone(&b);
+        assert!(!b.join(FINAL_PRECURSORS).exists());
+        assert!(!b.join(FINAL_FRAGMENTS).exists());
+        assert!(check_import_out_dir(&b).is_ok());
+        assert!(b.join("user_notes.txt").is_file());
+        assert!(b.join("user_lib.parquet.tmp-99").is_file());
+
+        // (c) drop when CACHE_MARKER exists preserves completed final tables.
+        let c = root.join("c");
+        seed(&c);
+        std::fs::write(c.join(CACHE_MARKER), b"{}").unwrap();
+        drop(ConvertGuard {
+            out_dir: &c,
+            predicted: Some(c.join("lib.parquet")),
+            speclib: Some(c.join("lib.predicted.speclib")),
+            preserve_predicted: false,
+            preserve_speclib: false,
+            remove_incomplete_finals: true,
+            disarmed: false,
+        });
+        assert!(!c.join("lib.predicted.speclib").exists());
+        assert!(!c.join("lib.parquet").exists());
+        assert_scratch_gone(&c);
+        assert!(c.join(FINAL_PRECURSORS).is_file());
+        assert!(c.join(FINAL_FRAGMENTS).is_file());
+        assert!(c.join(CACHE_MARKER).is_file());
+        assert!(c.join("user_notes.txt").is_file());
+        assert!(c.join("user_lib.parquet.tmp-99").is_file());
+
+        // (d) preserve_speclib / preserve_predicted keep owned inputs while cleaning scratch.
+        let d = root.join("d");
+        seed(&d);
+        drop(ConvertGuard {
+            out_dir: &d,
+            predicted: Some(d.join("lib.parquet")),
+            speclib: Some(d.join("lib.predicted.speclib")),
+            preserve_predicted: true,
+            preserve_speclib: true,
+            remove_incomplete_finals: true,
+            disarmed: false,
+        });
+        assert!(d.join("lib.predicted.speclib").is_file());
+        assert!(d.join("lib.parquet").is_file());
+        assert_scratch_gone(&d);
+
+        // (e) Source::Chosen(Parquet) never deletes user-owned Parquet inside or outside out_dir.
+        let e = root.join("e");
+        let ext = root.join("outside");
+        std::fs::create_dir_all(&e).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+        let inside = e.join("user_lib.parquet");
+        let outside = ext.join("ext.parquet");
+        std::fs::write(&inside, b"x").unwrap();
+        std::fs::write(&outside, b"x").unwrap();
+        ConvertGuard {
+            out_dir: &e,
+            predicted: None,
+            speclib: None,
+            preserve_predicted: false,
+            preserve_speclib: false,
+            remove_incomplete_finals: true,
+            disarmed: false,
+        }
+        .finish_success();
+        assert!(inside.is_file());
+        assert!(outside.is_file());
+        drop(ConvertGuard {
+            out_dir: &e,
+            predicted: None,
+            speclib: None,
+            preserve_predicted: false,
+            preserve_speclib: false,
+            remove_incomplete_finals: true,
+            disarmed: false,
+        });
+        assert!(inside.is_file());
+        assert!(outside.is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_guard_removes_merge_work_and_keeps_summary_and_handles_failure() {
+        let root = scratch_dir("merge-guard");
+        let seed = |dir: &Path| {
+            std::fs::create_dir_all(dir.join(MERGE_WORK_DIR)).unwrap();
+            std::fs::create_dir_all(dir.join("sort_fragments_m")).unwrap();
+            std::fs::write(
+                dir.join(MERGE_WORK_DIR).join("empirical_diann_tsv.parquet"),
+                b"x",
+            )
+            .unwrap();
+            std::fs::write(dir.join("sort_fragments_m").join("b.parquet"), b"x").unwrap();
+            for name in [
+                "lib_fragments.parquet.tmp-42",
+                "merge_summary.json",
+                FINAL_PRECURSORS,
+                FINAL_FRAGMENTS,
+                "user_file.txt",
+            ] {
+                std::fs::write(dir.join(name), b"x").unwrap();
+            }
+        };
+
+        // (a) succeeded = true removes merge_work and temp files, keeps summary and finals.
+        let a = root.join("ok");
+        seed(&a);
+        drop(MergeGuard {
+            out_dir: &a,
+            remove_incomplete_finals: true,
+            succeeded: true,
+        });
+        assert!(!a.join(MERGE_WORK_DIR).exists());
+        assert!(!a.join("sort_fragments_m").exists());
+        assert!(!a.join("lib_fragments.parquet.tmp-42").exists());
+        assert!(a.join("merge_summary.json").is_file());
+        assert!(a.join(FINAL_PRECURSORS).is_file());
+        assert!(a.join(FINAL_FRAGMENTS).is_file());
+        assert!(a.join("user_file.txt").is_file());
+
+        // (b) succeeded = false also removes incomplete final tables while keeping user files.
+        let b = root.join("fail");
+        seed(&b);
+        drop(MergeGuard {
+            out_dir: &b,
+            remove_incomplete_finals: true,
+            succeeded: false,
+        });
+        assert!(!b.join(MERGE_WORK_DIR).exists());
+        assert!(!b.join("sort_fragments_m").exists());
+        assert!(!b.join("lib_fragments.parquet.tmp-42").exists());
+        assert!(!b.join(FINAL_PRECURSORS).exists());
+        assert!(!b.join(FINAL_FRAGMENTS).exists());
+        assert!(check_import_out_dir(&b).is_ok());
+        assert!(b.join("user_file.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_owned_speclib_rejects_unanchored_prefix_and_foreign_dir() {
+        let dir = scratch_dir("owned-speclib");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(is_owned_speclib(
+            &dir,
+            "lib",
+            &dir.join("lib.predicted.speclib")
+        ));
+        assert!(is_owned_speclib(&dir, "lib", &dir.join("lib.v2.speclib")));
+        assert!(!is_owned_speclib(&dir, "lib", &dir.join("library.speclib")));
+        assert!(!is_owned_speclib(
+            &dir,
+            "lib",
+            &other.join("lib.predicted.speclib")
+        ));
+        assert!(!is_owned_speclib(
+            &dir,
+            "lib",
+            &dir.join("diann_library.speclib")
+        ));
+        std::fs::write(dir.join("library.speclib"), b"x").unwrap();
+        assert!(find_predicted_speclib(&dir, "lib").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speclib_import_clears_stale_reexport_parquet_and_refuses_foreign_parquet() {
+        let dir = scratch_dir("speclib-import-stale");
+        for name in [
+            "diann_library.parquet",
+            "diann_library.predicted.parquet",
+            "diann_library.mine.parquet",
+            "user.speclib",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let b = Arc::new(Builder::default());
+        let c = Conversion {
+            out_dir: dir.clone(),
+            exe: dir.join("no-such-diann"),
+            ..a_conversion(None)
+        };
+        let err = library_parquet(
+            &b,
+            &c,
+            Source::Chosen(DiannLibrary::Speclib(dir.join("user.speclib"))),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.contains("diann_library.mine.parquet") && err.contains("Move it"),
+            "{err}"
+        );
+        assert!(!dir.join("diann_library.parquet").exists());
+        assert!(!dir.join("diann_library.predicted.parquet").exists());
+        assert!(dir.join("diann_library.mine.parquet").is_file());
+        assert!(dir.join("user.speclib").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prediction_guard_cleans_speclib_and_parquet_unless_disarmed() {
+        let root = scratch_dir("pred-guard");
+        let seed = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            for name in [
+                "lib.predicted.speclib",
+                "lib.parquet",
+                "lib.predicted.parquet",
+                "library.speclib",
+            ] {
+                std::fs::write(dir.join(name), b"x").unwrap();
+            }
+        };
+
+        let armed = root.join("armed");
+        seed(&armed);
+        drop(PredictionGuard {
+            out_dir: &armed,
+            stem: "lib",
+            disarmed: false,
+        });
+        assert!(!armed.join("lib.predicted.speclib").exists());
+        assert!(!armed.join("lib.parquet").exists());
+        assert!(!armed.join("lib.predicted.parquet").exists());
+        assert!(armed.join("library.speclib").is_file());
+
+        let disarmed = root.join("disarmed");
+        seed(&disarmed);
+        drop(PredictionGuard {
+            out_dir: &disarmed,
+            stem: "lib",
+            disarmed: true,
+        });
+        for name in [
+            "lib.predicted.speclib",
+            "lib.parquet",
+            "lib.predicted.parquet",
+            "library.speclib",
+        ] {
+            assert!(disarmed.join(name).is_file(), "{name}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn free_disk_preflight_refuses_short_volume_and_allows_unknown() {
+        let dir = Path::new("/tmp/mumdia-disk-check");
+        let err = check_free_disk_with(dir, 100, "convert the library", &|_| Some(99)).unwrap_err();
+        assert!(
+            err.contains("GB")
+                && err.contains(&dir.display().to_string())
+                && err.contains("convert the library"),
+            "{err}"
+        );
+        assert!(check_free_disk_with(dir, 100, "convert the library", &|_| Some(100)).is_ok());
+        assert!(check_free_disk_with(dir, 100, "convert the library", &|_| None).is_ok());
+        assert!(check_free_disk_with(dir, 0, "convert the library", &|_| Some(0)).is_ok());
+    }
+
+    #[test]
+    fn python_step_env_pins_thread_vars_and_linux_malloc_arena_max() {
+        let envs_of = |threads: u32, is_linux: bool, malloc_set: bool| {
+            let mut cmd = std::process::Command::new("never-run");
+            apply_python_step_env(&mut cmd, threads, is_linux, malloc_set);
+            cmd.get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|s| s.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+
+        let linux_default = envs_of(0, true, false);
+        for var in PYTHON_THREAD_ENV_VARS {
+            assert_eq!(
+                linux_default.get(*var),
+                Some(&Some("1".to_string())),
+                "{var}"
+            );
+        }
+        assert_eq!(
+            linux_default.get("MALLOC_ARENA_MAX"),
+            Some(&Some("4".to_string()))
+        );
+
+        let linux_override = envs_of(6, true, true);
+        for var in PYTHON_THREAD_ENV_VARS {
+            assert_eq!(
+                linux_override.get(*var),
+                Some(&Some("6".to_string())),
+                "{var}"
+            );
+        }
+        assert!(!linux_override.contains_key("MALLOC_ARENA_MAX"));
+
+        let non_linux = envs_of(4, false, false);
+        for var in PYTHON_THREAD_ENV_VARS {
+            assert_eq!(non_linux.get(*var), Some(&Some("4".to_string())), "{var}");
+        }
+        assert!(!non_linux.contains_key("MALLOC_ARENA_MAX"));
+    }
+
+    #[test]
+    fn thread_counts_are_floored_at_one_and_reexport_retries_once_at_eight() {
+        let mut req = a_request("p.fasta");
+        req.threads = 0;
+        let plan = ModPlan::of(&req).unwrap();
+        let pred = predict_args(&req, &plan, Path::new("out/lib")).unwrap();
+        let pred_t = pred.iter().position(|a| a == "--threads").unwrap();
+        assert_eq!(pred.get(pred_t + 1).map(String::as_str), Some("1"));
+
+        let re = reexport_args(
+            Path::new("lib.predicted.speclib"),
+            Path::new("lib.parquet"),
+            0,
+            &[],
+        );
+        let re_t = re.iter().position(|a| a == "--threads").unwrap();
+        assert_eq!(re.get(re_t + 1).map(String::as_str), Some("1"));
+
+        let mut c = a_conversion(None);
+        c.threads = 0;
+        let steps = conversion_steps(&c, Path::new("/in/lib.parquet"));
+        let step2_t = steps[2].1.iter().position(|a| a == "--threads").unwrap();
+        assert_eq!(steps[2].1.get(step2_t + 1).map(String::as_str), Some("1"));
+
+        assert_eq!(reexport_thread_plan(0), vec![1]);
+        assert_eq!(reexport_thread_plan(1), vec![1]);
+        assert_eq!(reexport_thread_plan(8), vec![8]);
+        assert_eq!(reexport_thread_plan(9), vec![9, 8]);
+        assert_eq!(reexport_thread_plan(64), vec![64, 8]);
     }
 
     /// The footer check on a real DIA-NN library: `MUMDIA_TEST_DIANN_LIB=<lib.parquet>

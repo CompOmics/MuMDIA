@@ -22,7 +22,10 @@
 //! engine where the result is through `MUMDIA_THERMO_PARSER`
 //! (`components::stamp_env`).
 
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 
@@ -77,22 +80,183 @@ pub enum Needs {
     Msconvert,
 }
 
+enum ExtKind {
+    Raw,
+    D,
+    Wiff,
+    Other,
+}
+
+fn ext_kind(p: &std::path::Path) -> ExtKind {
+    let Some(ext) = p.extension() else {
+        return ExtKind::Other;
+    };
+    let classify_str = |s: &str| {
+        if s.eq_ignore_ascii_case("raw") {
+            ExtKind::Raw
+        } else if s.eq_ignore_ascii_case("d") {
+            ExtKind::D
+        } else if s.eq_ignore_ascii_case("wiff") || s.eq_ignore_ascii_case("wiff2") {
+            ExtKind::Wiff
+        } else {
+            ExtKind::Other
+        }
+    };
+    match ext.to_str() {
+        Some(s) => classify_str(s),
+        None => classify_str(&ext.to_string_lossy()),
+    }
+}
+
+fn d_label_non_native(p: &std::path::Path) -> &'static str {
+    if p.join("analysis.tdf").exists() || p.join("analysis.baf").exists() {
+        "Bruker .d"
+    } else if p.join("AcqData").exists() {
+        "Agilent .d"
+    } else {
+        "Bruker .d"
+    }
+}
+
+fn non_native_label(path: &str) -> &'static str {
+    let p = std::path::Path::new(path);
+    match ext_kind(p) {
+        ExtKind::Raw => "Waters .raw",
+        ExtKind::D => d_label_non_native(p),
+        ExtKind::Wiff => "SCIEX .wiff",
+        ExtKind::Other => "mzML",
+    }
+}
+
 /// Classify a spectra path the same way the engine does.
 ///
 /// The `.raw` collision is the part that matters: Thermo's `.raw` is a file and
 /// Waters' is a directory, and they route to different converters.
 pub fn needs(path: &str) -> Needs {
     let p = std::path::Path::new(path);
-    let ext = p
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "raw" if p.is_dir() => Needs::Msconvert,
-        "raw" => Needs::ThermoParser,
-        "d" if is_native_diapasef(p) => Needs::Nothing,
-        "d" | "wiff" | "wiff2" => Needs::Msconvert,
-        _ => Needs::Nothing,
+    match ext_kind(p) {
+        ExtKind::Raw if p.is_dir() => Needs::Msconvert,
+        ExtKind::Raw => Needs::ThermoParser,
+        ExtKind::D if is_native_diapasef(p) => Needs::Nothing,
+        ExtKind::D | ExtKind::Wiff => Needs::Msconvert,
+        ExtKind::Other => Needs::Nothing,
+    }
+}
+
+/// Return both the human label and the converter requirement for `path` in one pass.
+pub fn classify(path: &str) -> (&'static str, Needs) {
+    let p = std::path::Path::new(path);
+    match ext_kind(p) {
+        ExtKind::Raw if p.is_dir() => ("Waters .raw", Needs::Msconvert),
+        ExtKind::Raw => ("Thermo .raw", Needs::ThermoParser),
+        ExtKind::D => {
+            if is_native_diapasef(p) {
+                ("Bruker timsTOF diaPASEF .d", Needs::Nothing)
+            } else {
+                (d_label_non_native(p), Needs::Msconvert)
+            }
+        }
+        ExtKind::Wiff => ("SCIEX .wiff", Needs::Msconvert),
+        ExtKind::Other => ("mzML", Needs::Nothing),
+    }
+}
+
+const TDF_CACHE_CAP: usize = 2048;
+type TdfCacheKey = (std::path::PathBuf, SystemTime, u64);
+
+struct TdfCache {
+    cap: usize,
+    inner: Mutex<(HashMap<TdfCacheKey, bool>, VecDeque<TdfCacheKey>)>,
+}
+
+impl TdfCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            inner: Mutex::new((HashMap::new(), VecDeque::new())),
+        }
+    }
+
+    fn get(&self, key: &TdfCacheKey) -> Option<bool> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.0.get(key).copied()
+    }
+
+    fn insert(&self, key: TdfCacheKey, val: bool) {
+        if self.cap == 0 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (ref mut map, ref mut order) = *g;
+        if let Some(slot) = map.get_mut(&key) {
+            *slot = val;
+            return;
+        }
+        while map.len() >= self.cap {
+            if let Some(oldest) = order.pop_front() {
+                map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        order.push_back(key.clone());
+        map.insert(key, val);
+    }
+}
+
+fn tdf_cache() -> &'static TdfCache {
+    static CACHE: OnceLock<TdfCache> = OnceLock::new();
+    CACHE.get_or_init(|| TdfCache::new(TDF_CACHE_CAP))
+}
+
+fn is_transient_sqlite_err(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy
+                    | rusqlite::ErrorCode::DatabaseLocked
+                    | rusqlite::ErrorCode::SystemIoFailure
+            )
+    )
+}
+
+fn is_native_diapasef_with(
+    dir: &std::path::Path,
+    cache: &TdfCache,
+    probe: &dyn Fn(&std::path::Path) -> rusqlite::Result<bool>,
+) -> bool {
+    let tdf = dir.join("analysis.tdf");
+    let Ok(md) = std::fs::metadata(&tdf) else {
+        return false;
+    };
+    if !md.is_file() || !dir.join("analysis.tdf_bin").is_file() {
+        return false;
+    }
+    let key = md
+        .modified()
+        .ok()
+        .map(|mtime| (tdf.clone(), mtime, md.len()));
+    if let Some(ref k) = key {
+        if let Some(hit) = cache.get(k) {
+            return hit;
+        }
+    }
+    match probe(&tdf) {
+        Ok(v) => {
+            if let Some(k) = key {
+                cache.insert(k, v);
+            }
+            v
+        }
+        Err(ref e) if is_transient_sqlite_err(e) => false,
+        Err(_) => {
+            if let Some(k) = key {
+                cache.insert(k, false);
+            }
+            false
+        }
     }
 }
 
@@ -104,11 +268,7 @@ pub fn needs(path: &str) -> Needs {
 /// read-only SQLite probe of the metadata; the frame data is never touched. Every other
 /// `.d` goes to msconvert in the engine, so it does here too.
 pub fn is_native_diapasef(dir: &std::path::Path) -> bool {
-    let tdf = dir.join("analysis.tdf");
-    if !tdf.is_file() || !dir.join("analysis.tdf_bin").is_file() {
-        return false;
-    }
-    probe_tdf(&tdf).unwrap_or(false)
+    is_native_diapasef_with(dir, tdf_cache(), &probe_tdf)
 }
 
 /// The SQLite half of [`is_native_diapasef`].
@@ -118,16 +278,7 @@ fn probe_tdf(tdf: &std::path::Path) -> rusqlite::Result<bool> {
         tdf,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let has_frames_of = |msms_type: i64| -> rusqlite::Result<bool> {
-        con.query_row(
-            "SELECT EXISTS(SELECT 1 FROM Frames WHERE MsMsType = ?1)",
-            [msms_type],
-            |r| r.get(0),
-        )
-    };
-    if has_frames_of(8)? || !has_frames_of(9)? {
-        return Ok(false);
-    }
+    // Query the O(1) GlobalMetadata key before scanning Frames.
     let compression: Option<String> = con
         .query_row(
             "SELECT Value FROM GlobalMetadata WHERE Key = 'TimsCompressionType'",
@@ -135,33 +286,22 @@ fn probe_tdf(tdf: &std::path::Path) -> rusqlite::Result<bool> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(compression.as_deref().map(str::trim) == Some("2"))
+    if compression.as_deref().map(str::trim) != Some("2") {
+        return Ok(false);
+    }
+    let has_frames_of = |msms_type: i64| -> rusqlite::Result<bool> {
+        con.query_row(
+            "SELECT EXISTS(SELECT 1 FROM Frames WHERE MsMsType = ?1)",
+            [msms_type],
+            |r| r.get(0),
+        )
+    };
+    Ok(!has_frames_of(8)? && has_frames_of(9)?)
 }
 
 /// A human label for what the file is, for the note under the picker.
 pub fn label(path: &str) -> &'static str {
-    let p = std::path::Path::new(path);
-    let ext = p
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "raw" if p.is_dir() => "Waters .raw",
-        "raw" => "Thermo .raw",
-        "d" => {
-            if is_native_diapasef(p) {
-                "Bruker timsTOF diaPASEF .d"
-            } else if p.join("analysis.tdf").exists() || p.join("analysis.baf").exists() {
-                "Bruker .d"
-            } else if p.join("AcqData").exists() {
-                "Agilent .d"
-            } else {
-                "Bruker .d"
-            }
-        }
-        "wiff" | "wiff2" => "SCIEX .wiff",
-        _ => "mzML",
-    }
+    classify(path).0
 }
 
 /// Is this path a Thermo `.raw`?
@@ -274,19 +414,30 @@ fn converter_of(v: Option<&serde_json::Value>) -> Converter {
 pub fn converter_verdict(files: &[String], conv: &Converters) -> (Vec<String>, Vec<String>) {
     let mut blockers = Vec::new();
     let mut notes = Vec::new();
-    let thermo: Vec<&str> = files
-        .iter()
-        .filter(|m| needs(m) == Needs::ThermoParser)
-        .map(|s| s.as_str())
-        .collect();
-    let other: Vec<&str> = files
-        .iter()
-        .filter(|m| needs(m) == Needs::Msconvert)
-        .map(|s| s.as_str())
-        .collect();
+    let mut thermo_count = 0usize;
+    let mut thermo_first: Option<&str> = None;
+    let mut other_count = 0usize;
+    let mut other_first: Option<&str> = None;
+    for m in files {
+        match needs(m) {
+            Needs::ThermoParser => {
+                if thermo_first.is_none() {
+                    thermo_first = Some(m.as_str());
+                }
+                thermo_count += 1;
+            }
+            Needs::Msconvert => {
+                if other_first.is_none() {
+                    other_first = Some(m.as_str());
+                }
+                other_count += 1;
+            }
+            Needs::Nothing => {}
+        }
+    }
 
-    if let (Some(first), None) = (thermo.first(), &conv.thermo.path) {
-        let n = thermo.len();
+    if let (Some(first), None) = (thermo_first, &conv.thermo.path) {
+        let n = thermo_count;
         if conv.thermo.explicit() {
             let detail = conv
                 .thermo
@@ -315,12 +466,12 @@ pub fn converter_verdict(files: &[String], conv: &Converters) -> (Vec<String>, V
             ));
         }
     }
-    if let (Some(first), None) = (other.first(), &conv.msconvert.path) {
+    if let (Some(first), None) = (other_first, &conv.msconvert.path) {
         blockers.push(format!(
             "{} selected file(s) need ProteoWizard msconvert, which was not found.\n\
              MuMDIA does not install it; see the Setup screen.\nFirst: {first} ({})",
-            other.len(),
-            label(first)
+            other_count,
+            non_native_label(first)
         ));
     }
     (blockers, notes)
@@ -352,6 +503,7 @@ pub struct Status {
 #[derive(Default)]
 pub struct Installer {
     state: Mutex<Status>,
+    gen: AtomicU64,
 }
 
 impl Installer {
@@ -361,8 +513,10 @@ impl Installer {
     /// removed converter would keep reporting itself installed.
     pub fn forget(&self) {
         if let Ok(mut s) = self.state.lock() {
+            self.gen.fetch_add(1, Ordering::AcqRel);
             *s = Status::default();
         }
+        invalidate_probe_cache();
     }
 
     /// Whether an installation is running, without touching the disk.
@@ -379,41 +533,65 @@ impl Installer {
     /// `idle`, and letting that overwrite `done` or `failed` would lose the outcome
     /// a caller is watching for.
     pub fn refresh(&self) -> Status {
+        let expected_gen = {
+            let Ok(s) = self.state.lock() else {
+                return Status::default();
+            };
+            if s.install_status == "installing" {
+                return s.clone();
+            }
+            self.gen.load(Ordering::Acquire)
+        };
         let a = asset();
-        let mut fresh = Status {
+        let found = crate::components::thermo_parser();
+        let (path, ok, version) = match found {
+            Some(p) => {
+                let (ok, version) = probe_cache().get_or_probe(&p, &probe);
+                (Some(p.display().to_string()), ok, version)
+            }
+            None => (None, false, None),
+        };
+        self.commit_refresh(expected_gen, a, path, ok, version)
+    }
+
+    fn commit_refresh(
+        &self,
+        expected_gen: u64,
+        a: Option<Asset>,
+        path: Option<String>,
+        ok: bool,
+        version: Option<String>,
+    ) -> Status {
+        let fallback = Status {
             available: a.is_some(),
-            download_bytes: a.map(|x| x.size).unwrap_or(0),
+            download_bytes: a.as_ref().map(|x| x.size).unwrap_or(0),
+            path: path.clone(),
+            ready: ok,
+            version: version.clone(),
             install_status: "idle".into(),
             ..Default::default()
         };
-        if let Some(p) = crate::components::thermo_parser() {
-            fresh.path = Some(p.display().to_string());
-            let (ok, version) = probe(&p);
-            fresh.ready = ok;
-            fresh.version = version;
-        }
-        if let Ok(mut s) = self.state.lock() {
-            let keep = s.install_status.clone();
-            let log = s.log.clone();
-            let err = s.error.clone();
-            let step = s.step.clone();
-            let pct = s.percent;
-            fresh.log_seq = s.log_seq;
-            *s = fresh;
-            // An empty status is the state before the first refresh, not an outcome:
-            // carried over, the first answer said neither `idle` nor anything else.
-            if keep != "idle" && !keep.is_empty() {
-                s.install_status = keep;
-                s.log = log;
-                s.step = step;
-                s.percent = pct;
-                if s.error.is_none() {
-                    s.error = err;
-                }
-            }
+        let Ok(mut s) = self.state.lock() else {
+            return fallback;
+        };
+        if self.gen.load(Ordering::Acquire) != expected_gen || s.install_status == "installing" {
             return s.clone();
         }
-        fresh
+        s.available = a.is_some();
+        s.download_bytes = a.map(|x| x.size).unwrap_or(0);
+        s.path = path;
+        s.ready = ok;
+        s.version = version;
+        // An empty status is the state before the first refresh, not an outcome:
+        // carried over, the first answer said neither `idle` nor anything else.
+        if s.install_status.is_empty() || s.install_status == "idle" {
+            s.install_status = "idle".into();
+            s.log.clear();
+            s.step.clear();
+            s.percent = 0;
+            s.error = None;
+        }
+        s.clone()
     }
 
     /// The lines added to the log since `seen` (updated), and the state as it stands,
@@ -429,18 +607,22 @@ impl Installer {
 
     /// Mark an installation as started, refusing a second one.
     fn begin(&self) -> Result<(), String> {
-        let mut s = self
-            .state
-            .lock()
-            .map_err(|_| "internal state is poisoned".to_string())?;
-        if s.install_status == "installing" {
-            return Err("an install is already running".into());
+        {
+            let mut s = self
+                .state
+                .lock()
+                .map_err(|_| "internal state is poisoned".to_string())?;
+            if s.install_status == "installing" {
+                return Err("an install is already running".into());
+            }
+            self.gen.fetch_add(1, Ordering::AcqRel);
+            s.install_status = "installing".into();
+            s.step = "downloading ThermoRawFileParser".into();
+            s.percent = 0;
+            s.log.clear();
+            s.error = None;
         }
-        s.install_status = "installing".into();
-        s.step = "downloading ThermoRawFileParser".into();
-        s.percent = 0;
-        s.log.clear();
-        s.error = None;
+        invalidate_probe_cache();
         Ok(())
     }
 
@@ -457,10 +639,195 @@ impl Installer {
 
     fn fail(&self, msg: String) {
         if let Ok(mut s) = self.state.lock() {
+            self.gen.fetch_add(1, Ordering::AcqRel);
             s.install_status = "failed".into();
             s.error = Some(msg);
         }
     }
+}
+
+const NEGATIVE_PROBE_TTL: Duration = Duration::from_secs(60);
+const UNSTATTABLE_POSITIVE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProbeKey {
+    path: std::path::PathBuf,
+    modified: Option<SystemTime>,
+    len: Option<u64>,
+}
+
+impl ProbeKey {
+    fn of(exe: &std::path::Path) -> Self {
+        let md = std::fs::metadata(exe).ok();
+        Self {
+            path: exe.to_path_buf(),
+            modified: md.as_ref().and_then(|m| m.modified().ok()),
+            len: md.as_ref().map(|m| m.len()),
+        }
+    }
+
+    fn has_stat(&self) -> bool {
+        self.modified.is_some() || self.len.is_some()
+    }
+}
+
+struct CachedProbe {
+    key: ProbeKey,
+    ok: bool,
+    version: Option<String>,
+    checked_at: Instant,
+}
+
+impl CachedProbe {
+    fn fresh_for(&self, key: &ProbeKey, now: Instant) -> bool {
+        if self.key != *key {
+            return false;
+        }
+        let age = now.saturating_duration_since(self.checked_at);
+        if self.ok {
+            key.has_stat() || age < UNSTATTABLE_POSITIVE_TTL
+        } else {
+            age < NEGATIVE_PROBE_TTL
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProbeCacheState {
+    generation: u64,
+    entry: Option<CachedProbe>,
+    in_flight: bool,
+}
+
+struct ProbeCache {
+    mu: Mutex<ProbeCacheState>,
+    cv: Condvar,
+}
+
+impl ProbeCache {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(ProbeCacheState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.entry = None;
+    }
+
+    fn record(&self, exe: &std::path::Path, ok: bool, version: Option<String>) {
+        self.record_with(ProbeKey::of(exe), ok, version, Instant::now());
+    }
+
+    fn record_with(&self, key: ProbeKey, ok: bool, version: Option<String>, now: Instant) {
+        let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.entry = Some(CachedProbe {
+            key,
+            ok,
+            version,
+            checked_at: now,
+        });
+    }
+
+    fn get_or_probe(
+        &self,
+        exe: &std::path::Path,
+        probe_fn: &dyn Fn(&std::path::Path) -> (bool, Option<String>),
+    ) -> (bool, Option<String>) {
+        self.get_or_probe_with(exe, ProbeKey::of(exe), probe_fn, &Instant::now)
+    }
+
+    fn get_or_probe_with(
+        &self,
+        exe: &std::path::Path,
+        key: ProbeKey,
+        probe_fn: &dyn Fn(&std::path::Path) -> (bool, Option<String>),
+        now_fn: &dyn Fn() -> Instant,
+    ) -> (bool, Option<String>) {
+        let started_gen = loop {
+            let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref e) = st.entry {
+                if e.fresh_for(&key, now_fn()) {
+                    return (e.ok, e.version.clone());
+                }
+            }
+            if st.in_flight {
+                drop(self.cv.wait(st));
+                continue;
+            }
+            st.in_flight = true;
+            break st.generation;
+        };
+
+        // Drop guard clears `in_flight` and wakes waiters even if `probe_fn` panics.
+        struct InFlightGuard<'a> {
+            cache: &'a ProbeCache,
+            cleared: bool,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.cleared {
+                    let mut st = self.cache.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_flight = false;
+                    self.cache.cv.notify_all();
+                }
+            }
+        }
+        let mut guard = InFlightGuard {
+            cache: self,
+            cleared: false,
+        };
+        let (ok, version) = probe_fn(exe);
+        {
+            let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if st.generation == started_gen {
+                st.entry = Some(CachedProbe {
+                    key,
+                    ok,
+                    version: version.clone(),
+                    checked_at: now_fn(),
+                });
+            }
+            st.in_flight = false;
+            guard.cleared = true;
+            self.cv.notify_all();
+        }
+        (ok, version)
+    }
+}
+
+fn probe_cache() -> &'static ProbeCache {
+    static CACHE: OnceLock<ProbeCache> = OnceLock::new();
+    CACHE.get_or_init(ProbeCache::new)
+}
+
+pub(crate) fn invalidate_probe_cache() {
+    probe_cache().invalidate();
+}
+
+static THERMO_INSTALLING: AtomicUsize = AtomicUsize::new(0);
+
+struct InstallingGuard;
+
+impl InstallingGuard {
+    fn enter() -> Self {
+        THERMO_INSTALLING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for InstallingGuard {
+    fn drop(&mut self) {
+        THERMO_INSTALLING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn is_installing() -> bool {
+    THERMO_INSTALLING.load(Ordering::Acquire) > 0
 }
 
 /// Run the converter with no arguments and read its version banner.
@@ -476,12 +843,12 @@ impl Installer {
 /// that is not a converter, and the difference decides whether the engine should be
 /// told about it at all (`components::runnable_thermo_parser`).
 pub fn runs(exe: &std::path::Path) -> bool {
-    probe(exe).0
+    probe_cache().get_or_probe(exe, &probe).0
 }
 
 /// How long a probe may take before the converter is assumed not to be a console
 /// program. Same reasoning and same value as `diann::PROBE_TIMEOUT`.
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn probe(exe: &std::path::Path) -> (bool, Option<String>) {
     // Bounded, and for the reason `diann.rs` already documents: `Command::output`
@@ -496,8 +863,10 @@ fn probe(exe: &std::path::Path) -> (bool, Option<String>) {
     // than the pipe holds: it blocks writing and is killed at the timeout as one that
     // does not run. The pinned release writes 4.6 kB of usage text, which the pipe held,
     // so this had not happened yet; a longer usage text would have been enough.
-    let Some(text) = crate::childio::output_within(&mut crate::engine::command(exe), PROBE_TIMEOUT)
-    else {
+    let Some(text) = crate::childio::output_within(
+        crate::engine::command(exe).stdin(std::process::Stdio::null()),
+        PROBE_TIMEOUT,
+    ) else {
         return (false, None);
     };
     let version = text
@@ -529,8 +898,10 @@ pub fn install(installer: Arc<Installer>) -> Result<(), String> {
     }
     let machine = layout.scope == crate::scope::Scope::Machine;
     installer.begin()?;
+    let installing = InstallingGuard::enter();
 
     std::thread::spawn(move || {
+        let _installing = installing;
         let dir = crate::components::tools_dir();
         if let Err(e) = std::fs::create_dir_all(&dir) {
             installer.fail(format!("cannot create {}: {e}", dir.display()));
@@ -552,6 +923,7 @@ pub fn install(installer: Arc<Installer>) -> Result<(), String> {
             installer.fail(e);
             return;
         }
+        invalidate_probe_cache();
 
         let Some(exe) = crate::components::thermo_parser() else {
             installer.fail(format!(
@@ -581,14 +953,23 @@ pub fn install(installer: Arc<Installer>) -> Result<(), String> {
 
         let (ok, version) = probe(&exe);
         if !ok {
+            probe_cache().record(&exe, false, None);
             installer.fail(format!(
                 "{} unpacked but did not run on this machine",
                 exe.display()
             ));
             return;
         }
-        installer.log(format!("== installed: {}", version.unwrap_or_default()));
+        probe_cache().record(&exe, true, version.clone());
+        installer.log(format!(
+            "== installed: {}",
+            version.as_deref().unwrap_or_default()
+        ));
         if let Ok(mut s) = installer.state.lock() {
+            installer.gen.fetch_add(1, Ordering::AcqRel);
+            s.path = Some(exe.display().to_string());
+            s.ready = true;
+            s.version = version;
             s.install_status = "done".into();
             s.step = "installed".into();
             s.percent = 100;
@@ -602,7 +983,9 @@ pub fn install(installer: Arc<Installer>) -> Result<(), String> {
 /// application (`crate::elevate`), then check that it runs for this user.
 fn install_as_administrator(installer: Arc<Installer>) -> Result<(), String> {
     installer.begin()?;
+    let installing = InstallingGuard::enter();
     std::thread::spawn(move || {
+        let _installing = installing;
         if let Ok(mut s) = installer.state.lock() {
             s.step = "installing as administrator".into();
         }
@@ -627,14 +1010,23 @@ fn install_as_administrator(installer: Arc<Installer>) -> Result<(), String> {
         };
         let (ok, version) = probe(&exe);
         if !ok {
+            probe_cache().record(&exe, false, None);
             installer.fail(format!(
                 "{} was installed but does not run for this user",
                 exe.display()
             ));
             return;
         }
-        installer.log(format!("== installed: {}", version.unwrap_or_default()));
+        probe_cache().record(&exe, true, version.clone());
+        installer.log(format!(
+            "== installed: {}",
+            version.as_deref().unwrap_or_default()
+        ));
         if let Ok(mut s) = installer.state.lock() {
+            installer.gen.fetch_add(1, Ordering::AcqRel);
+            s.path = Some(exe.display().to_string());
+            s.ready = true;
+            s.version = version;
             s.install_status = "done".into();
             s.step = "installed".into();
             s.percent = 100;
@@ -1242,5 +1634,432 @@ mod tests {
         let agent = crate::vcruntime::agent();
         let t = agent.config().timeouts();
         assert!(t.connect.is_some() && t.recv_response.is_some() && t.recv_body.is_some());
+    }
+
+    #[test]
+    fn probe_cache_caches_positive_and_negative_with_ttl_and_single_flight() {
+        use std::sync::atomic::AtomicBool;
+
+        let exe = std::path::Path::new("dummy-thermo.exe");
+        let stat_key = ProbeKey {
+            path: exe.to_path_buf(),
+            modified: Some(SystemTime::UNIX_EPOCH),
+            len: Some(123),
+        };
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let now = {
+            let clock = Arc::clone(&clock);
+            move || *clock.lock().unwrap()
+        };
+
+        // (a) Positive hit runs once across repeated calls.
+        let cache = ProbeCache::new();
+        let calls = AtomicUsize::new(0);
+        let pos_probe = |_: &std::path::Path| {
+            calls.fetch_add(1, Ordering::AcqRel);
+            (true, Some("ThermoRawFileParser 2.0".into()))
+        };
+        assert_eq!(
+            cache.get_or_probe_with(exe, stat_key.clone(), &pos_probe, &now),
+            (true, Some("ThermoRawFileParser 2.0".into()))
+        );
+        *clock.lock().unwrap() += Duration::from_secs(3600);
+        assert_eq!(
+            cache.get_or_probe_with(exe, stat_key.clone(), &pos_probe, &now),
+            (true, Some("ThermoRawFileParser 2.0".into()))
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // (b) Negative failure is cached within NEGATIVE_PROBE_TTL, re-probed after TTL.
+        let neg_cache = ProbeCache::new();
+        let neg_calls = AtomicUsize::new(0);
+        let neg_probe = |_: &std::path::Path| {
+            neg_calls.fetch_add(1, Ordering::AcqRel);
+            (false, None)
+        };
+        assert_eq!(
+            neg_cache.get_or_probe_with(exe, stat_key.clone(), &neg_probe, &now),
+            (false, None)
+        );
+        *clock.lock().unwrap() += Duration::from_secs(30);
+        assert_eq!(
+            neg_cache.get_or_probe_with(exe, stat_key.clone(), &neg_probe, &now),
+            (false, None)
+        );
+        assert_eq!(neg_calls.load(Ordering::Acquire), 1);
+        *clock.lock().unwrap() += NEGATIVE_PROBE_TTL;
+        assert_eq!(
+            neg_cache.get_or_probe_with(exe, stat_key.clone(), &neg_probe, &now),
+            (false, None)
+        );
+        assert_eq!(neg_calls.load(Ordering::Acquire), 2);
+
+        // (c) 4 concurrent threads against a slow failing probe invoke probe_fn once.
+        let sf_cache = Arc::new(ProbeCache::new());
+        let sf_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let sf_cache = Arc::clone(&sf_cache);
+            let sf_calls = Arc::clone(&sf_calls);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let k = stat_key.clone();
+            handles.push(std::thread::spawn(move || {
+                sf_cache.get_or_probe_with(
+                    std::path::Path::new("dummy-thermo.exe"),
+                    k,
+                    &|_| {
+                        sf_calls.fetch_add(1, Ordering::AcqRel);
+                        {
+                            let mut g = entered.0.lock().unwrap();
+                            *g = true;
+                            entered.1.notify_all();
+                        }
+                        let mut r = release.0.lock().unwrap();
+                        while !*r {
+                            r = release.1.wait(r).unwrap();
+                        }
+                        (false, None)
+                    },
+                    &Instant::now,
+                )
+            }));
+        }
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), (false, None));
+        }
+        assert_eq!(sf_calls.load(Ordering::Acquire), 1);
+
+        // (d) invalidate() and record_with() discard stale in-flight writes.
+        let race_cache = Arc::new(ProbeCache::new());
+        let r_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let r_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let h = {
+            let race_cache = Arc::clone(&race_cache);
+            let r_entered = Arc::clone(&r_entered);
+            let r_release = Arc::clone(&r_release);
+            let k = stat_key.clone();
+            std::thread::spawn(move || {
+                race_cache.get_or_probe_with(
+                    std::path::Path::new("dummy-thermo.exe"),
+                    k,
+                    &|_| {
+                        {
+                            let mut g = r_entered.0.lock().unwrap();
+                            *g = true;
+                            r_entered.1.notify_all();
+                        }
+                        let mut r = r_release.0.lock().unwrap();
+                        while !*r {
+                            r = r_release.1.wait(r).unwrap();
+                        }
+                        (false, None)
+                    },
+                    &Instant::now,
+                )
+            })
+        };
+        {
+            let mut g = r_entered.0.lock().unwrap();
+            while !*g {
+                g = r_entered.1.wait(g).unwrap();
+            }
+        }
+        race_cache.invalidate();
+        race_cache.record_with(stat_key.clone(), true, Some("fresh".into()), Instant::now());
+        {
+            let mut r = r_release.0.lock().unwrap();
+            *r = true;
+            r_release.1.notify_all();
+        }
+        assert_eq!(h.join().unwrap(), (false, None));
+        assert_eq!(
+            race_cache.get_or_probe_with(exe, stat_key.clone(), &neg_probe, &Instant::now),
+            (true, Some("fresh".into()))
+        );
+
+        // (e) has_stat() == false expires positive after UNSTATTABLE_POSITIVE_TTL.
+        let unstat_cache = ProbeCache::new();
+        let unstat_key = ProbeKey {
+            path: exe.to_path_buf(),
+            modified: None,
+            len: None,
+        };
+        let unstat_calls = AtomicUsize::new(0);
+        let unstat_probe = |_: &std::path::Path| {
+            unstat_calls.fetch_add(1, Ordering::AcqRel);
+            (true, Some("v".into()))
+        };
+        assert!(!unstat_key.has_stat());
+        assert_eq!(
+            unstat_cache.get_or_probe_with(exe, unstat_key.clone(), &unstat_probe, &now),
+            (true, Some("v".into()))
+        );
+        *clock.lock().unwrap() += Duration::from_secs(30);
+        assert_eq!(
+            unstat_cache.get_or_probe_with(exe, unstat_key.clone(), &unstat_probe, &now),
+            (true, Some("v".into()))
+        );
+        assert_eq!(unstat_calls.load(Ordering::Acquire), 1);
+        *clock.lock().unwrap() += UNSTATTABLE_POSITIVE_TTL;
+        assert_eq!(
+            unstat_cache.get_or_probe_with(exe, unstat_key, &unstat_probe, &now),
+            (true, Some("v".into()))
+        );
+        assert_eq!(unstat_calls.load(Ordering::Acquire), 2);
+
+        // (f) Panicking probe_fn clears in_flight so the next call succeeds.
+        let panic_cache = Arc::new(ProbeCache::new());
+        let first = AtomicBool::new(true);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic_cache.get_or_probe_with(
+                exe,
+                stat_key.clone(),
+                &|_| {
+                    if first.swap(false, Ordering::AcqRel) {
+                        panic!("boom");
+                    }
+                    (true, Some("ok".into()))
+                },
+                &Instant::now,
+            )
+        }));
+        assert!(res.is_err());
+        assert_eq!(
+            panic_cache.get_or_probe_with(exe, stat_key, &pos_probe, &Instant::now),
+            (true, Some("ThermoRawFileParser 2.0".into()))
+        );
+    }
+
+    #[test]
+    fn installer_refresh_skips_probe_while_installing_and_discards_stale_probe() {
+        let inst = Installer::default();
+        inst.begin().unwrap();
+        let s = inst.refresh();
+        assert_eq!(s.install_status, "installing");
+        assert!(inst.busy());
+
+        // Capture gen before transition to done, then commit a stale refresh result.
+        let stale_gen = inst.gen.load(Ordering::Acquire);
+        {
+            let mut st = inst.state.lock().unwrap();
+            inst.gen.fetch_add(1, Ordering::AcqRel);
+            st.install_status = "done".into();
+            st.ready = true;
+            st.path = Some("/ok/ThermoRawFileParser".into());
+            st.version = Some("2.0".into());
+        }
+        let after = inst.commit_refresh(stale_gen, asset(), None, false, None);
+        assert_eq!(after.install_status, "done");
+        assert!(after.ready);
+        assert_eq!(after.path.as_deref(), Some("/ok/ThermoRawFileParser"));
+        assert_eq!(after.version.as_deref(), Some("2.0"));
+    }
+
+    #[test]
+    fn installer_refresh_preserves_log_and_clears_on_idle() {
+        let inst = Installer::default();
+        inst.log("step one".into());
+        inst.fail("no network".into());
+        {
+            let mut st = inst.state.lock().unwrap();
+            st.step = "downloading".into();
+            st.percent = 42;
+        }
+        let expected_gen = inst.gen.load(Ordering::Acquire);
+        let s = inst.commit_refresh(expected_gen, asset(), None, false, None);
+        assert_eq!(s.install_status, "failed");
+        assert_eq!(s.log, vec!["step one".to_string()]);
+        assert_eq!(s.log_seq, 1);
+        assert_eq!(s.step, "downloading");
+        assert_eq!(s.percent, 42);
+        assert_eq!(s.error.as_deref(), Some("no network"));
+
+        // Idle clears transient fields cleanly.
+        let idle = Installer::default();
+        {
+            let mut st = idle.state.lock().unwrap();
+            st.install_status = "idle".into();
+            st.log.push("stale".into());
+            st.step = "old".into();
+            st.percent = 99;
+            st.error = Some("old err".into());
+        }
+        let eg = idle.gen.load(Ordering::Acquire);
+        let cleared = idle.commit_refresh(eg, asset(), None, false, None);
+        assert_eq!(cleared.install_status, "idle");
+        assert!(cleared.log.is_empty());
+        assert!(cleared.step.is_empty());
+        assert_eq!(cleared.percent, 0);
+        assert!(cleared.error.is_none());
+    }
+
+    #[test]
+    fn tdf_cache_shares_probe_invalidates_on_change_evicts_at_cap_and_skips_transient_errors() {
+        let d = std::env::temp_dir().join(format!("mumdia-thermo-tdfcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let dir = d.join("sample.d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tdf = dir.join("analysis.tdf");
+        std::fs::write(&tdf, b"abc").unwrap();
+
+        let cache = TdfCache::new(2);
+        let calls = AtomicUsize::new(0);
+        let ok_probe = |_: &std::path::Path| {
+            calls.fetch_add(1, Ordering::AcqRel);
+            Ok(true)
+        };
+
+        // Missing analysis.tdf_bin -> 0 probes, returns false.
+        assert!(!is_native_diapasef_with(&dir, &cache, &ok_probe));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+
+        // Two calls with identical (path, mtime, len) -> 1 probe.
+        std::fs::write(dir.join("analysis.tdf_bin"), b"").unwrap();
+        assert!(is_native_diapasef_with(&dir, &cache, &ok_probe));
+        assert!(is_native_diapasef_with(&dir, &cache, &ok_probe));
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // Changing analysis.tdf len triggers a 2nd probe.
+        std::fs::write(&tdf, b"abcdef012345").unwrap();
+        assert!(is_native_diapasef_with(&dir, &cache, &ok_probe));
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+
+        // Inserting cap + 1 distinct keys evicts oldest without clearing the map.
+        let k1 = (std::path::PathBuf::from("1"), SystemTime::UNIX_EPOCH, 1);
+        let k2 = (std::path::PathBuf::from("2"), SystemTime::UNIX_EPOCH, 2);
+        let k3 = (std::path::PathBuf::from("3"), SystemTime::UNIX_EPOCH, 3);
+        let evict_cache = TdfCache::new(2);
+        evict_cache.insert(k1.clone(), true);
+        evict_cache.insert(k2.clone(), false);
+        evict_cache.insert(k3.clone(), true);
+        assert_eq!(evict_cache.get(&k1), None);
+        assert_eq!(evict_cache.get(&k2), Some(false));
+        assert_eq!(evict_cache.get(&k3), Some(true));
+
+        // Transient DatabaseBusy is NOT cached; NotADatabase IS cached as false.
+        let busy_cache = TdfCache::new(4);
+        let busy_calls = AtomicUsize::new(0);
+        let busy_probe = |_: &std::path::Path| {
+            busy_calls.fetch_add(1, Ordering::AcqRel);
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))
+        };
+        assert!(!is_native_diapasef_with(&dir, &busy_cache, &busy_probe));
+        assert!(!is_native_diapasef_with(&dir, &busy_cache, &busy_probe));
+        assert_eq!(busy_calls.load(Ordering::Acquire), 2);
+
+        let corrupt_cache = TdfCache::new(4);
+        let corrupt_calls = AtomicUsize::new(0);
+        let corrupt_probe = |_: &std::path::Path| {
+            corrupt_calls.fetch_add(1, Ordering::AcqRel);
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOTADB),
+                None,
+            ))
+        };
+        assert!(!is_native_diapasef_with(
+            &dir,
+            &corrupt_cache,
+            &corrupt_probe
+        ));
+        assert!(!is_native_diapasef_with(
+            &dir,
+            &corrupt_cache,
+            &corrupt_probe
+        ));
+        assert_eq!(corrupt_calls.load(Ordering::Acquire), 1);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn probe_tdf_checks_global_metadata_before_frames() {
+        let d =
+            std::env::temp_dir().join(format!("mumdia-thermo-shortcircuit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let tdf = d.join("analysis.tdf");
+        let con = rusqlite::Connection::open(&tdf).unwrap();
+        con.execute_batch(
+            "CREATE TABLE GlobalMetadata (Key TEXT PRIMARY KEY, Value TEXT);
+             INSERT INTO GlobalMetadata VALUES ('TimsCompressionType', '1');",
+        )
+        .unwrap();
+        drop(con);
+        // No Frames table exists: returning Ok(false) proves GlobalMetadata short-circuited.
+        assert!(!probe_tdf(&tdf).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn classify_and_single_pass_converter_verdict_agree() {
+        let d = std::env::temp_dir().join(format!("mumdia-thermo-classify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+
+        let waters = d.join("waters.raw");
+        std::fs::create_dir_all(&waters).unwrap();
+        let dia = d.join("dia.d");
+        tdf_fixture(&dia, &[0, 9], "2");
+        let dda = d.join("dda.d");
+        tdf_fixture(&dda, &[0, 8], "2");
+        let ag = d.join("ag.d");
+        std::fs::create_dir_all(ag.join("AcqData")).unwrap();
+
+        for p in [
+            "a.mzML",
+            "a.raw",
+            waters.to_str().unwrap(),
+            dia.to_str().unwrap(),
+            dda.to_str().unwrap(),
+            ag.to_str().unwrap(),
+            "s.wiff",
+            "s.wiff2",
+            "noextension",
+        ] {
+            assert_eq!(classify(p), (label(p), needs(p)), "{p}");
+        }
+
+        let (blockers, notes) = converter_verdict(
+            &files(&["a.raw", "b.d", "c.raw", "d.mzML"]),
+            &conv(("auto", None), None),
+        );
+        assert!(notes.is_empty());
+        assert_eq!(blockers.len(), 2, "{blockers:?}");
+        assert!(
+            blockers[0].starts_with("2 selected file(s) are Thermo .raw"),
+            "{}",
+            blockers[0]
+        );
+        assert!(blockers[0].contains("First: a.raw"), "{}", blockers[0]);
+        assert!(
+            blockers[1].starts_with("1 selected file(s) need ProteoWizard msconvert"),
+            "{}",
+            blockers[1]
+        );
+        assert!(
+            blockers[1].contains("First: b.d (Bruker .d)"),
+            "{}",
+            blockers[1]
+        );
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

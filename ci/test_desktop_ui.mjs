@@ -60,10 +60,17 @@ function htmlTree(html) {
   return { ancestors, order };
 }
 
-function element(id) {
+function element(id, tagName = "") {
   const attrs = new Map();
-  return {
+  const classes = new Set();
+  const listeners = new Map();
+  const children = [];
+  let html = "";
+  const el = {
     id,
+    tagName: tagName.toUpperCase(),
+    parentNode: null,
+    children,
     textContent: "",
     className: "",
     disabled: false,
@@ -74,26 +81,85 @@ function element(id) {
     style: {},
     dataset: {},
     firstElementChild: { style: {} },
-    classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+    classList: {
+      toggle(name, force) {
+        const on = force === undefined ? !classes.has(name) : !!force;
+        if (on) classes.add(name);
+        else classes.delete(name);
+        return on;
+      },
+      add: (...names) => names.forEach((n) => classes.add(n)),
+      remove: (...names) => names.forEach((n) => classes.delete(n)),
+      contains: (name) => classes.has(name),
+    },
     selectedOptions: [],
     setAttribute: (k, v) => attrs.set(k, v),
     removeAttribute: (k) => attrs.delete(k),
     hasAttribute: (k) => attrs.has(k),
-    addEventListener() {},
-    appendChild() {},
-    append() {},
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatch(type, ev = {}) {
+      for (const fn of listeners.get(type) || []) fn(ev);
+    },
+    appendChild(child) {
+      if (!child) return child;
+      if (child._isFragment) {
+        for (const c of child.children) el.appendChild(c);
+        child.children.length = 0;
+        return child;
+      }
+      if (typeof child === "object") child.parentNode = el;
+      children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (!child) return child;
+      if (child._isFragment) {
+        for (const c of child.children) el.insertBefore(c, ref);
+        child.children.length = 0;
+        return child;
+      }
+      if (typeof child === "object") child.parentNode = el;
+      const idx = ref ? children.indexOf(ref) : -1;
+      if (idx === -1) children.push(child);
+      else children.splice(idx, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = children.indexOf(child);
+      if (idx !== -1) children.splice(idx, 1);
+      if (child && typeof child === "object") child.parentNode = null;
+      return child;
+    },
+    remove() {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    },
+    append(...nodes) {
+      for (const n of nodes) el.appendChild(n);
+    },
     focus() {},
     querySelectorAll: () => [],
+    get innerHTML() {
+      return html;
+    },
+    set innerHTML(v) {
+      html = String(v);
+      if (html === "") children.length = 0;
+    },
     get hidden() {
       return attrs.has("hidden");
     },
   };
+  return el;
 }
 
 // A fresh frontend: its own document, timers and backend answers.
 function load({ fireTimeouts = false } = {}) {
   const els = new Map();
   const timers = new Set();
+  const timeouts = new Set();
   const calls = [];
   // A working, acknowledged DIA-NN: the Search screen asks for it whenever the library
   // settings change (the ZT Scan analysis sets them).
@@ -104,12 +170,22 @@ function load({ fireTimeouts = false } = {}) {
   // The dialog plugin: a test sets `save`, `open` or `ask` when it needs one.
   const dialog = {};
   const document = {
+    hidden: false,
+    addEventListener() {},
     getElementById(id) {
       if (!els.has(id)) els.set(id, element(id));
       return els.get(id);
     },
     querySelectorAll: () => [],
-    createElement: () => element(""),
+    createElement: (tag) => element("", tag || ""),
+    createDocumentFragment: () => ({
+      _isFragment: true,
+      children: [],
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+    }),
   };
   const ctx = {
     window: {
@@ -127,14 +203,33 @@ function load({ fireTimeouts = false } = {}) {
     document,
     navigator: {},
     console,
-    setInterval: (fn) => {
-      const t = { fn };
+    setInterval: (fn, ms) => {
+      const t = { fn, ms };
       timers.add(t);
       return t;
     },
     clearInterval: (t) => timers.delete(t),
-    setTimeout: fireTimeouts ? (fn) => { queueMicrotask(fn); return 0; } : () => 0,
-    clearTimeout() {},
+    setTimeout: (fn, ms) => {
+      if (fireTimeouts) {
+        queueMicrotask(fn);
+        return 0;
+      }
+      const t = {
+        fn: () => {
+          timers.delete(t);
+          timeouts.delete(t);
+          return fn();
+        },
+        ms,
+      };
+      timers.add(t);
+      timeouts.add(t);
+      return t;
+    },
+    clearTimeout: (t) => {
+      timers.delete(t);
+      timeouts.delete(t);
+    },
   };
   vm.createContext(ctx);
   // Everything but the start-up call, which would wire the whole window.
@@ -202,10 +297,18 @@ function load({ fireTimeouts = false } = {}) {
     "mergeLibraries",
     "clearMergeReport",
     "clearMergeRemapFasta",
+    "startPolling",
+    "stopPolling",
+    "poll",
+    "refreshThermo",
+    "followLibraryBuild",
+    "renderMzmlList",
+    "vendorsOf",
+    "updateRawNote",
   ];
   const exported = names.map((n) => `${n}: typeof ${n} === "undefined" ? undefined : ${n}`);
   const api = vm.runInContext(`${body}\n;({ ${exported.join(", ")} });`, ctx);
-  return { api, el: (id) => document.getElementById(id), timers, calls, answers, dialog };
+  return { api, el: (id) => document.getElementById(id), document, timers, timeouts, calls, answers, dialog };
 }
 
 function env(over = {}) {
@@ -280,8 +383,11 @@ test("the poll follows the installation through the load check to installed", as
   f.answers.components_status = () => status({ visdia: phases[Math.min(i, phases.length - 1)] });
   await f.api.refreshComponents();
   assert.equal(f.timers.size, 1);
-  const [timer] = f.timers;
-  for (i = 1; i < phases.length; i++) await timer.fn();
+  for (i = 1; i < phases.length; i++) {
+    const timer = [...f.timers].at(-1);
+    assert.ok(timer, `expected chained timer for phase ${i}`);
+    await timer.fn();
+  }
   assert.equal(f.el("visdia-pill").textContent, "installed");
   assert.equal(f.el("install-visdia").textContent, "Installed");
   assert.equal(f.el("install-visdia").disabled, true);
@@ -1575,13 +1681,13 @@ test("a batch searched separately keeps Automatic's bands for its files that are
   };
   // A .d with an mzML: the selection is one band, the mzML keeps the plan's four.
   await select(["/d/run.d", "/d/REP01.mzML"]);
-  assert.deepEqual({ ...(await p.api.resolveBands(null)) }, { bands: 1, parallel: 1, explicit: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(await p.api.resolveBands(null))), { bands: 1, parallel: 1, explicit: true, overrides: {} });
   const shown = p.api.state.space;
-  assert.deepEqual({ ...(await p.api.separateRestBands(null)) }, { bands: 4, parallel: 1, explicit: false });
+  assert.deepEqual(JSON.parse(JSON.stringify(await p.api.separateRestBands(null))), { bands: 4, parallel: 1, explicit: false, overrides: {} });
   assert.deepEqual(asked, [true, false]);
   // Planning the other files does not change what the Bands note describes.
   assert.equal(p.api.state.space, shown);
-  assert.equal(p.api.state.spaceDiapasef, true);
+  assert.equal(p.api.state.spaceSig.startsWith("true|"), true);
   // Nothing to separate when every file, or no file, is diaPASEF, or Bands is not Automatic.
   await select(["/d/run.d", "/d/run2.d"]);
   assert.equal(await p.api.separateRestBands(null), null);
@@ -1786,6 +1892,311 @@ test("Spectral library + predicted library panel validates, sends diann_merge, a
   assert.equal(calls2[1][1].req.empirical_fragments, "/emp/lib_fragments.parquet");
   assert.equal(calls2[1][1].req.emp_report, undefined);
   assert.equal(calls2[1][1].req.remap_fasta, undefined);
+});
+
+test("poll stops and clears runId on null snapshot and renders results only once on done", async () => {
+  const f = load();
+  f.api.state.runId = "run-1";
+  f.answers.run_state = () => null;
+  await f.api.startPolling();
+  assert.equal(f.api.state.runId, null);
+  assert.equal(f.timeouts.size, 0);
+
+  // Repeated/overlapping done snapshots render results only once via state.lastStatus.
+  const f2 = load();
+  let resultCalls = 0;
+  f2.api.state.runId = "run-2";
+  f2.answers.run_state = () => ({
+    status: "done",
+    stages: [],
+    runs: [],
+    root_stages: [],
+    results: { peptides_1pct: 10, precursors_1pct: 10, protein_groups_1pct: 5, psms: 20 },
+    elapsed_ms: 1000,
+    command: "",
+    log: [],
+  });
+  const kpisEl = f2.el("kpis");
+  let html = "";
+  Object.defineProperty(kpisEl, "innerHTML", {
+    get() {
+      return html;
+    },
+    set(v) {
+      resultCalls++;
+      html = String(v);
+    },
+  });
+  await f2.api.startPolling();
+  assert.equal(resultCalls, 1);
+  assert.equal(f2.api.state.lastStatus, "done");
+  assert.equal(f2.api.state.runId, null);
+  assert.equal(f2.timeouts.size, 0);
+  // Simulate a duplicate done snapshot arriving after status is already done.
+  f2.api.state.runId = "run-2";
+  f2.api.state.pollActive = true;
+  await f2.api.poll(f2.api.state.pollSeq);
+  assert.equal(resultCalls, 1);
+  assert.equal(f2.timeouts.size, 0);
+});
+
+test("poll backs off and stops after consecutive IPC errors", async () => {
+  const f = load();
+  f.el("screen-progress").classList.add("on");
+  f.api.state.runId = "run-err";
+  let fail = true;
+  f.answers.run_state = () => {
+    if (fail) throw "ipc down";
+    return { status: "running", stages: [], runs: [], root_stages: [], elapsed_ms: 0, command: "", log: [] };
+  };
+  await f.api.startPolling();
+  const d1 = [...f.timeouts].at(-1).ms;
+  assert.equal(d1, 1400);
+  await [...f.timeouts].at(-1).fn();
+  const d2 = [...f.timeouts].at(-1).ms;
+  assert.equal(d2, 2800);
+  // Recovery resets error count and delay back to 700 ms.
+  fail = false;
+  await [...f.timeouts].at(-1).fn();
+  assert.equal(f.api.state.pollErrors, 0);
+  assert.equal([...f.timeouts].at(-1).ms, 700);
+  // 10 consecutive errors stop polling and show banner.
+  fail = true;
+  for (let i = 0; i < 10; i++) {
+    const t = [...f.timeouts].at(-1);
+    assert.ok(t, `expected timer before error ${i + 1}`);
+    await t.fn();
+  }
+  assert.equal(f.timeouts.size, 0);
+  assert.match(f.el("run-error").textContent, /Lost connection/);
+});
+
+test("poll throttles to 5000 ms when hidden and 3000 ms off Progress screen", async () => {
+  const f = load();
+  f.api.state.runId = "run-t";
+  f.answers.run_state = () => ({
+    status: "running", stages: [], runs: [], root_stages: [], elapsed_ms: 0, command: "", log: [],
+  });
+  // Off progress screen, visible -> 3000 ms.
+  await f.api.startPolling();
+  assert.equal([...f.timeouts].at(-1).ms, 3000);
+  // On progress screen, visible -> 700 ms.
+  f.el("screen-progress").classList.add("on");
+  await [...f.timeouts].at(-1).fn();
+  assert.equal([...f.timeouts].at(-1).ms, 700);
+  // Hidden (even on progress screen) -> 5000 ms.
+  f.document.hidden = true;
+  await [...f.timeouts].at(-1).fn();
+  assert.equal([...f.timeouts].at(-1).ms, 5000);
+});
+
+test("refreshComponents uses chained setTimeout and does not spin at 0 ms or leak on error", async () => {
+  // Initial error when setupActive is false must not start a poll timer.
+  const f = load();
+  f.answers.components_status = () => {
+    throw "offline";
+  };
+  await f.api.refreshComponents();
+  assert.equal(f.timeouts.size, 0);
+  assert.equal(f.api.state.setupActive, false);
+
+  // While busy, only one chained timer exists after awaiting, with >=900 ms delay.
+  let release;
+  let mode = "busy";
+  f.answers.components_status = () => {
+    if (mode === "busy") {
+      return status({ visdia: { install_status: "installing", install_log: ["step"] } });
+    }
+    if (mode === "defer") return new Promise((r) => (release = r));
+    throw "transient";
+  };
+  await f.api.refreshComponents();
+  assert.equal(f.timeouts.size, 1);
+  assert.equal([...f.timeouts].at(-1).ms, 900);
+
+  // Timer is cancelled before awaiting the next RPC, so no second timer exists while in-flight.
+  mode = "defer";
+  const pending = [...f.timeouts].at(-1).fn();
+  assert.equal(f.timeouts.size, 0);
+  release(status({ visdia: { install_status: "installing", install_log: ["step2"] } }));
+  await pending;
+  assert.equal(f.timeouts.size, 1);
+
+  // Repeated errors while active back off and stop after 5 consecutive failures.
+  mode = "error";
+  for (let i = 0; i < 5; i++) {
+    const t = [...f.timeouts].at(-1);
+    assert.ok(t, `expected backoff timer ${i + 1}`);
+    await t.fn();
+  }
+  assert.equal(f.timeouts.size, 0);
+  assert.equal(f.api.state.setupActive, false);
+});
+
+test("followLibraryBuild exits cleanly on cancelled, idle, done-without-precursors, and repeated IPC errors", async () => {
+  for (const b of [
+    { status: "cancelled" },
+    { status: "idle" },
+    { status: "done" },
+  ]) {
+    const f = load({ fireTimeouts: true });
+    f.answers.diann_build_state = () => b;
+    const out = await f.api.followLibraryBuild(f.el("start-error"));
+    assert.equal(out, null, b.status);
+    assert.equal(f.el("start-error").hidden, false, b.status);
+    assert.equal(f.api.state.buildingLibrary, false, b.status);
+  }
+  const f = load({ fireTimeouts: true });
+  let count = 0;
+  f.answers.diann_build_state = () => {
+    count++;
+    throw "bridge failed";
+  };
+  const out = await f.api.followLibraryBuild(f.el("start-error"));
+  assert.equal(out, null);
+  assert.equal(count, 5);
+  assert.match(f.el("start-error").textContent, /Lost connection/);
+});
+
+test("renderMzmlList ignores stale renders, batches uncached vendors_of, and deletes by path including ztscan probes", async () => {
+  const f = load();
+  let releaseFirst;
+  let callNum = 0;
+  f.answers.vendors_of = ({ paths }) => {
+    callNum++;
+    if (callNum === 1) {
+      return new Promise((resolve) => {
+        releaseFirst = resolve;
+      });
+    }
+    return paths.map((p) =>
+      p.endsWith(".raw")
+        ? { path: p, label: "Thermo .raw", needs: "ThermoParser" }
+        : p.endsWith(".d")
+          ? { path: p, label: "Bruker .d", needs: "Msconvert" }
+          : { path: p, label: "mzML", needs: "Nothing" }
+    );
+  };
+  f.answers.scanning_probe = () => [];
+
+  f.api.state.picks.mzml = ["/d/a.d", "/d/b.mzML"];
+  const r1 = f.api.renderMzmlList();
+  assert.equal(f.el("mzml-list").children.length, 2);
+  assert.equal(f.calls.filter(([n]) => n === "vendors_of").length, 1);
+
+  f.api.state.picks.mzml = ["/d/b.mzML", "/d/c.raw"];
+  f.api.state.ztscan.probes = { "/d/c.raw": { path: "/d/c.raw" }, "/d/b.mzML": { path: "/d/b.mzML" } };
+  await f.api.renderMzmlList();
+  assert.equal(f.el("mzml-list").children.length, 2);
+  assert.equal(f.calls.filter(([n]) => n === "vendors_of").length, 2);
+
+  // Resolve stale render A after render B: DOM must stay at B's 2 rows without duplicates.
+  releaseFirst([
+    { path: "/d/a.d", label: "Bruker .d", needs: "Msconvert" },
+    { path: "/d/b.mzML", label: "mzML", needs: "Nothing" },
+  ]);
+  await r1;
+  const rows = f.el("mzml-list").children;
+  assert.equal(rows.length, 2);
+  const cRow = rows.find((li) => li.children.some((c) => c.className === "fpath" && c.textContent === "/d/c.raw"));
+  assert.ok(cRow, "expected /d/c.raw row");
+  assert.ok(cRow.children.some((c) => c.className === "fbad" && /converter missing/.test(c.textContent)));
+
+  // Reorder picks without re-rendering and click /d/c.raw's delete button: deletes by path + probe.
+  f.api.state.picks.mzml = ["/d/b.mzML", "/d/c.raw"];
+  f.api.state.picks.mzml.reverse(); // ["/d/c.raw", "/d/b.mzML"]
+  const dropBtn = cRow.children.find((c) => c.className === "fdrop");
+  dropBtn.dispatch("click");
+  assert.deepEqual([...f.api.state.picks.mzml], ["/d/b.mzML"]);
+  assert.equal("/d/c.raw" in f.api.state.ztscan.probes, false);
+  assert.equal("/d/b.mzML" in f.api.state.ztscan.probes, true);
+});
+
+test("refreshThermoNow skips renderMzmlList when thermoReady and msconvert are unchanged", async () => {
+  const f = load();
+  f.api.state.picks.mzml = ["/d/a.raw"];
+  f.api.state.thermoReady = true;
+  f.api.state.msconvert = "/bin/msconvert";
+  f.answers.thermo_status = () => ({ available: true, ready: true, install_status: "done", percent: 100, path: "/bin/trfp" });
+  f.answers.msconvert_status = () => "/bin/msconvert";
+  f.answers.vendors_of = ({ paths }) => paths.map((p) => ({ path: p, label: "Thermo .raw", needs: "ThermoParser" }));
+  f.answers.vendor_of = () => ({ label: "Thermo .raw", needs: "ThermoParser" });
+
+  await f.api.refreshThermo();
+  assert.equal(f.calls.filter(([n]) => n === "vendors_of").length, 0);
+
+  // Flip thermoReady -> false triggers renderMzmlList (one batched vendors_of call).
+  f.answers.thermo_status = () => ({ available: true, ready: false, install_status: "idle", percent: 0, download_bytes: 1e7 });
+  await f.api.refreshThermo();
+  assert.equal(f.calls.filter(([n]) => n === "vendors_of").length, 1);
+});
+
+test("startSearch batches only uncached and .d paths via vendors_of", async () => {
+  const f = load();
+  f.api.state.picks.mzml = ["/d/cached.mzML", "/d/uncached.mzML", "/d/run.d"];
+  f.api.state.picks.out_dir = "/res";
+  f.api.state.vendors = {
+    "/d/cached.mzML": { label: "mzML", needs: "Nothing" },
+    "/d/run.d": { label: "Bruker .d", needs: "Msconvert" },
+  };
+  let requested = null;
+  f.answers.vendors_of = ({ paths }) => {
+    requested = [...paths];
+    return paths.map((p) =>
+      p.endsWith(".d")
+        ? { path: p, label: "Bruker timsTOF diaPASEF .d", needs: "Nothing" }
+        : { path: p, label: "mzML", needs: "Nothing" }
+    );
+  };
+  // Stop right after vendor check via missing FASTA / searchProblems.
+  f.api.state.mode = "fasta";
+  f.api.state.picks.fasta = "";
+  await f.api.startSearch();
+  assert.deepEqual(requested, ["/d/uncached.mzML", "/d/run.d"]);
+  assert.equal(f.calls.filter(([n]) => n === "vendor_of").length, 0);
+  assert.equal(f.api.state.vendors["/d/run.d"].label, "Bruker timsTOF diaPASEF .d");
+});
+
+test("refreshNormOptions counts conditions in one pass and skips condition-labels rebuild when unique labels are unchanged", () => {
+  const f = load();
+  const { state } = f.api;
+  state.picks.mzml = ["/d/a.mzML", "/d/b.mzML", "/d/c.mzML"];
+  state.picks.conditions = { "/d/a.mzML": "ctrl", "/d/b.mzML": "ctrl", "/d/c.mzML": "treat" };
+  state.runMode = "experiment";
+  f.el("norm-scope").value = "condition";
+
+  const dl = f.el("condition-labels");
+  let writes = 0;
+  let html = "";
+  Object.defineProperty(dl, "innerHTML", {
+    get() {
+      return html;
+    },
+    set(v) {
+      writes++;
+      html = String(v);
+    },
+  });
+
+  f.api.refreshNormOptions();
+  assert.equal(writes, 1);
+  assert.equal(f.el("mzml-list").classList.contains("show-conds"), true);
+  assert.match(f.el("norm-note").textContent, /Conditions: ctrl \(2\), treat \(1\)\./);
+
+  // Changing counts without changing unique label set must not rebuild #condition-labels.
+  state.picks.conditions["/d/b.mzML"] = "treat";
+  f.api.refreshNormOptions();
+  assert.equal(writes, 1);
+  assert.match(f.el("norm-note").textContent, /Conditions: ctrl \(1\), treat \(2\)\./);
+
+  // Adding a new unique label rebuilds #condition-labels once.
+  state.picks.conditions["/d/b.mzML"] = "mock";
+  f.api.refreshNormOptions();
+  assert.equal(writes, 2);
+
+  state.runMode = "separate";
+  f.api.refreshNormOptions();
+  assert.equal(f.el("mzml-list").classList.contains("show-conds"), false);
 });
 
 let failed = 0;
