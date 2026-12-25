@@ -177,11 +177,45 @@ impl RunConcurrency {
         }
     }
 
+    /// Clamp `par` to `items_len` and widen `pool_threads` proportionally so small or tail
+    /// waves do not leave allocated CPU budget idle. Preserves `total = par * width`.
+    pub fn effective_for(self, items_len: usize) -> Self {
+        if items_len == 0 {
+            return self;
+        }
+        let Some(w) = self.pool_threads else {
+            return Self {
+                par: self.par.min(items_len).max(1),
+                pool_threads: None,
+            };
+        };
+        let eff_par = self.par.min(items_len).max(1);
+        if eff_par == self.par {
+            return self;
+        }
+        let total = self.par.max(1).saturating_mul(w.max(1));
+        Self {
+            par: eff_par,
+            pool_threads: Some((total / eff_par).max(1)),
+        }
+    }
+
+    /// Build a per-slot pooled plan for explicit `experiment.parallel_runs = N` (`N >= 1`).
+    /// Avoids chunk barriers, global-pool oversubscription in `extract.rs`, and Torch thread
+    /// oversubscription in `sidecar.rs` (`EI-24.4`).
+    pub fn explicit_pooled(par: usize, items_len: usize, threads_budget: usize) -> Self {
+        let eff_par = par.max(1).min(items_len.max(1));
+        let width = (threads_budget.max(1) / eff_par).max(1);
+        Self {
+            par: eff_par,
+            pool_threads: Some(width),
+        }
+    }
+
     /// Run `f` for every item under this plan and return the results in item order, or
     /// the first failure in item order.
     ///
-    /// For the automatic plan (the explicit plan keeps the orchestrator's own chunk
-    /// loops): each item runs inside a rayon pool of `pool_threads`, so
+    /// Each item runs inside a rayon pool of `pool_threads`, so
     /// `rayon::current_num_threads()` inside it is the chain's share, and a chain starts
     /// as soon as a slot is free. One chain at a time whose share is the calling pool's
     /// whole width needs no pool of its own: it runs on the calling thread, exactly as the
@@ -192,16 +226,71 @@ impl RunConcurrency {
         R: Send,
         F: Fn(&T) -> Result<R> + Sync,
     {
-        let width = self.pool_threads.unwrap_or_else(rayon::current_num_threads);
-        if self.par <= 1 && width == rayon::current_num_threads() {
+        PoolBank::new().map_pooled(*self, items, f)
+    }
+}
+
+/// Reusable bank of per-run Rayon thread pools shared across all phases of one
+/// `run-experiment` invocation, eliminating repeated thread-stack and mimalloc arena churn.
+#[derive(Default)]
+pub struct PoolBank {
+    idle: std::sync::Mutex<Vec<(usize, rayon::ThreadPool)>>,
+}
+
+struct PoolSlot<'a> {
+    bank: &'a PoolBank,
+    width: usize,
+    pool: Option<rayon::ThreadPool>,
+}
+
+impl Drop for PoolSlot<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            if let Some(pool) = self.pool.take() {
+                self.bank
+                    .idle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((self.width, pool));
+            }
+        }
+    }
+}
+
+impl PoolBank {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn map_pooled<T, R, F>(&self, plan: RunConcurrency, items: &[T], f: F) -> Result<Vec<R>>
+    where
+        T: Sync,
+        R: Send,
+        F: Fn(&T) -> Result<R> + Sync,
+    {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let eff = plan.effective_for(items.len());
+        let calling_width = rayon::current_num_threads();
+        let width = eff.pool_threads.unwrap_or(calling_width);
+        if eff.par <= 1 && width >= calling_width {
             return map_bounded(items, 1, f);
         }
-        let _chains = ChainsInFlight::declare(self.par.min(items.len()));
-        // A pool an item has finished with serves the next one: at most `par` are ever
-        // built, instead of one (and its threads) per item.
-        let idle: std::sync::Mutex<Vec<rayon::ThreadPool>> = std::sync::Mutex::new(Vec::new());
-        map_bounded(items, self.par, |item| {
-            let waiting = idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let _chains = ChainsInFlight::declare(eff.par);
+        // Drop any cached pools of a different width up front before building new ones so peak
+        // OS threads and mimalloc arenas never hold two phase widths simultaneously.
+        {
+            let mut g = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|(w, _)| *w == width);
+        }
+        map_bounded(items, eff.par, |item| {
+            let waiting = {
+                let mut g = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                g.iter()
+                    .position(|(w, _)| *w == width)
+                    .map(|idx| g.swap_remove(idx).1)
+            };
             let pool = match waiting {
                 Some(pool) => pool,
                 None => rayon::ThreadPoolBuilder::new()
@@ -209,11 +298,17 @@ impl RunConcurrency {
                     .thread_name(|i| format!("mumdia-run-{i}"))
                     .stack_size(WORKER_STACK_BYTES)
                     .build()
-                    .context("building a per-run thread pool (experiment.parallel_runs = auto)")?,
+                    .context("building a per-run thread pool")?,
             };
-            let r = pool.install(|| f(item));
-            idle.lock().unwrap_or_else(|e| e.into_inner()).push(pool);
-            r
+            let slot = PoolSlot {
+                bank: self,
+                width,
+                pool: Some(pool),
+            };
+            slot.pool
+                .as_ref()
+                .expect("pool held until drop")
+                .install(|| f(item))
         })
     }
 }
@@ -251,6 +346,37 @@ fn resolve_with_reading(
     plan
 }
 
+fn deeplc_manual_thread_cap() -> bool {
+    std::env::var("MUMDIA_DEEPLC_THREAD_CAP")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "auto"))
+        .unwrap_or(false)
+}
+
+/// Pure core of [`auto_overlap_threads_for`], testable on every platform.
+fn auto_overlap_threads_with(
+    threads: usize,
+    physical_cores: Option<usize>,
+    manual_cap: bool,
+    available_bytes: Option<u64>,
+    estimated_overlap_bytes: u64,
+) -> usize {
+    if manual_cap {
+        return 0;
+    }
+    let spare = match physical_cores {
+        Some(cores) if threads > cores => threads - cores,
+        _ => return 0,
+    };
+    if estimated_overlap_bytes > 0 {
+        let need = estimated_overlap_bytes.saturating_mul(2);
+        match available_bytes {
+            Some(avail) if avail >= need => {}
+            _ => return 0,
+        }
+    }
+    spare
+}
+
 /// The threads `experiment.overlap_front_threads = "auto"` gives the fronts of runs 2..N:
 /// the budget beyond the physical cores the process may run on, which the DeepLC worker's
 /// default thread cap leaves idle.
@@ -261,16 +387,34 @@ fn resolve_with_reading(
 /// cannot be read ([`physical_cores`], Linux only), the budget does not exceed them, or
 /// `MUMDIA_DEEPLC_THREAD_CAP` sets the worker's cap by hand.
 pub fn auto_overlap_threads(threads: usize) -> usize {
-    let manual_cap = std::env::var("MUMDIA_DEEPLC_THREAD_CAP")
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "auto"))
-        .unwrap_or(false);
-    if manual_cap {
-        return 0;
+    auto_overlap_threads_for(threads, 0)
+}
+
+/// Like [`auto_overlap_threads`], but also requires free memory headroom
+/// (`memory_reading().available >= 2 * estimated_overlap_bytes`) when
+/// `estimated_overlap_bytes > 0`. Returns `0` if headroom is unreadable or below 2x.
+pub fn auto_overlap_threads_for(threads: usize, estimated_overlap_bytes: u64) -> usize {
+    let manual_cap = deeplc_manual_thread_cap();
+    let cores = physical_cores();
+    let needs_mem =
+        !manual_cap && cores.is_some_and(|c| threads > c) && estimated_overlap_bytes > 0;
+    let avail = if needs_mem {
+        memory_reading().map(|m| m.available)
+    } else {
+        None
+    };
+    let overlap =
+        auto_overlap_threads_with(threads, cores, manual_cap, avail, estimated_overlap_bytes);
+    if overlap == 0 && needs_mem {
+        info!(
+            available_bytes = avail.unwrap_or(0),
+            required_bytes = estimated_overlap_bytes.saturating_mul(2),
+            estimated_overlap_bytes,
+            "overlap_front_threads = auto: disabling front overlap because free memory \
+             headroom is below 2x the estimated overlap footprint"
+        );
     }
-    match physical_cores() {
-        Some(cores) if threads > cores => threads - cores,
-        _ => 0,
-    }
+    overlap
 }
 
 /// The physical cores this process may run on: Linux only, the distinct cores behind the
@@ -329,8 +473,8 @@ fn parse_cpu_list(text: &str) -> Option<Vec<usize>> {
     Some(out)
 }
 
-/// What the process can count on, read where the platform exposes it without a system
-/// call the workspace would need `unsafe` for.
+/// What the process can count on: Linux `/proc` + cgroup, or Windows `winsafe`
+/// (`GetProcessMemoryInfo` + `GlobalMemoryStatusEx`), with zero `unsafe` in workspace code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryReading {
     /// The process's resident high-water mark (`VmHWM`), since start or since the last
@@ -345,14 +489,60 @@ pub struct MemoryReading {
     pub cgroup_limited: bool,
 }
 
-/// The process's memory: Linux only, from `/proc/self/status` (`VmHWM`, `VmRSS`),
+/// Validate raw `(peak, resident, available)` byte counts from a host memory query.
+/// A zero resident set or a peak below what is currently resident is rejected.
+#[cfg(any(windows, test))]
+fn validated_memory_reading(peak: u64, resident: u64, available: u64) -> Option<MemoryReading> {
+    if resident == 0 || peak < resident {
+        return None;
+    }
+    Some(MemoryReading {
+        peak,
+        resident,
+        available,
+        cgroup_limited: false,
+    })
+}
+
+/// Native Windows memory reading via `winsafe` (`GetProcessMemoryInfo` +
+/// `GlobalMemoryStatusEx`), avoiding a PowerShell subprocess while respecting
+/// `[workspace.lints.rust] unsafe_code = "forbid"`.
+#[cfg(windows)]
+fn windows_memory_reading() -> Option<MemoryReading> {
+    let pmc = winsafe::HPROCESS::GetCurrentProcess()
+        .GetProcessMemoryInfo()
+        .ok()?;
+    let mem = winsafe::GlobalMemoryStatusEx().ok()?;
+    validated_memory_reading(
+        pmc.PeakWorkingSetSize as u64,
+        pmc.WorkingSetSize as u64,
+        mem.ullAvailPhys,
+    )
+}
+
+/// The process's memory: on Linux from `/proc/self/status` (`VmHWM`, `VmRSS`),
 /// `/proc/meminfo` (`MemAvailable`) and the memory cgroup the process runs in (v2
-/// `memory.max`, v1 `memory.limit_in_bytes`). `None` elsewhere, or when a value is
-/// missing.
+/// `memory.max`, v1 `memory.limit_in_bytes`); on Windows from `GetProcessMemoryInfo`
+/// (`PeakWorkingSetSize`, `WorkingSetSize`) and `GlobalMemoryStatusEx` (`ullAvailPhys`)
+/// via `winsafe` (no `unsafe` in workspace code, no subprocess). `None` elsewhere, or when
+/// a value is missing.
 ///
-/// The cgroup matters because `/proc/meminfo` is not namespaced: inside a Docker container
-/// or a SLURM or Kubernetes job with a memory limit, `MemAvailable` is the HOST's free
-/// memory, and a 64 GB job on a 1 TB node would otherwise be sized as if it had the node.
+/// The cgroup matters on Linux because `/proc/meminfo` is not namespaced: inside a Docker
+/// container or a SLURM or Kubernetes job with a memory limit, `MemAvailable` is the HOST's
+/// free memory, and a 64 GB job on a 1 TB node would otherwise be sized as if it had the
+/// node.
+#[cfg(windows)]
+pub fn memory_reading() -> Option<MemoryReading> {
+    windows_memory_reading()
+}
+
+/// The process's memory: on Linux from `/proc/self/status` (`VmHWM`, `VmRSS`),
+/// `/proc/<pid>/smaps_rollup` (`Pss:`, falling back to `VmRSS:`) across the process tree,
+/// `/proc/meminfo` (`MemAvailable`) and the memory cgroup the process runs in (v2
+/// `memory.max` / `memory.high`, v1 `memory.limit_in_bytes`); on Windows from
+/// `GetProcessMemoryInfo` and `GlobalMemoryStatusEx` via `winsafe`. `None` elsewhere, or
+/// when a value is missing.
+#[cfg(not(windows))]
 pub fn memory_reading() -> Option<MemoryReading> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -370,61 +560,103 @@ pub fn memory_reading() -> Option<MemoryReading> {
         Some(h) if h < mem_available => (h, true),
         _ => (mem_available, false),
     };
+    let self_peak = kib_field(&status, "VmHWM:")?;
+    let self_rss = kib_field(&status, "VmRSS:")?;
+    let resident = process_tree_resident_in(Path::new("/proc"), std::process::id())
+        .filter(|&b| b > 0)
+        .unwrap_or(self_rss);
+    // Preserve `peak >= resident` invariant when live children push tree RSS above self VmHWM.
+    let peak = self_peak.max(resident);
     Some(MemoryReading {
-        peak: kib_field(&status, "VmHWM:")?,
-        resident: kib_field(&status, "VmRSS:")?,
+        peak,
+        resident,
         available,
         cgroup_limited,
     })
 }
 
-/// [`memory_reading`], or on Windows the same three figures from the system's own tool, for
-/// the orchestrator's plan of `parallel_runs = "auto"`. `None` elsewhere (macOS has no
-/// tool that reports a process's resident high-water mark).
+/// [`memory_reading`] for the orchestrator's plan of `parallel_runs = "auto"`: Linux and
+/// Windows both read in-process without starting a child process; `None` elsewhere (macOS
+/// has no safe non-FFI source for a process's resident high-water mark).
 ///
-/// The Windows query starts a PowerShell (about half a second), so this is for the few
-/// readings an experiment's plan takes, not for a per-batch log line: those keep
-/// [`memory_reading`]. The peak there is the process's lifetime `PeakWorkingSet64`, which
-/// nothing can reset ([`PeakWindow`]), so it includes what ran before the measured step and
-/// errs towards fewer chains.
+/// On Windows `peak` is the process's lifetime `PeakWorkingSetSize`, which nothing can
+/// reset ([`PeakWindow`]), so it includes what ran before the measured step and errs
+/// towards fewer chains.
 pub fn host_memory_reading() -> Option<MemoryReading> {
-    if !cfg!(windows) {
-        return memory_reading();
-    }
-    let script = format!(
-        "$p = Get-Process -Id {};          $o = Get-CimInstance -ClassName Win32_OperatingSystem;          \"$($p.PeakWorkingSet64) $($p.WorkingSet64) $([uint64]$o.FreePhysicalMemory * 1024)\"",
-        std::process::id()
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_windows_reading(&String::from_utf8_lossy(&out.stdout))
+    memory_reading()
 }
 
-/// `peak resident available`, in bytes, as [`host_memory_reading`]'s query prints them.
-fn parse_windows_reading(text: &str) -> Option<MemoryReading> {
-    let mut it = text.split_whitespace().map(|v| v.parse::<u64>().ok());
-    let (peak, resident, available) = (it.next()??, it.next()??, it.next()??);
-    if it.next().is_some() || resident == 0 || peak < resident {
-        return None;
+#[cfg(any(not(windows), test))]
+const MAX_PROCESS_TREE_NODES: usize = 4096;
+
+/// Single-process resident bytes under `<proc_root>/<pid>`: prefers `Pss:` from
+/// `smaps_rollup` (proportional set size, avoiding double-counting shared libraries
+/// like `libtorch.so` across forked Python workers) and falls back to `VmRSS:` from
+/// `status`.
+#[cfg(any(not(windows), test))]
+fn read_proc_resident(pid_dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(pid_dir.join("smaps_rollup"))
+        .ok()
+        .and_then(|t| kib_field(&t, "Pss:"))
+        .or_else(|| {
+            std::fs::read_to_string(pid_dir.join("status"))
+                .ok()
+                .and_then(|t| kib_field(&t, "VmRSS:"))
+        })
+}
+
+/// Full process-tree resident bytes starting at `root_pid` by BFS over
+/// `<proc_root>/<pid>/task/*/children`. Walking all `task/*` threads is required
+/// because children spawned from rayon/scoped threads appear under that thread's TID.
+/// Marks visited on enqueue to break cycles and caps traversal at `MAX_PROCESS_TREE_NODES`;
+/// ignores transient TOCTOU read errors on disappearing threads/children.
+#[cfg(any(not(windows), test))]
+fn process_tree_resident_in(proc_root: &Path, root_pid: u32) -> Option<u64> {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+
+    let mut total: u64 = 0;
+    let mut root_read = false;
+
+    while let Some(pid) = queue.pop_front() {
+        let pid_dir = proc_root.join(pid.to_string());
+        match read_proc_resident(&pid_dir) {
+            Some(bytes) => {
+                if pid == root_pid {
+                    root_read = true;
+                }
+                total = total.saturating_add(bytes);
+            }
+            None if pid == root_pid => return None,
+            None => continue, // Child exited mid-walk (TOCTOU).
+        }
+        if let Ok(tasks) = std::fs::read_dir(pid_dir.join("task")) {
+            for entry in tasks.flatten() {
+                if let Ok(children) = std::fs::read_to_string(entry.path().join("children")) {
+                    for child_pid in children
+                        .split_whitespace()
+                        .filter_map(|tok| tok.parse::<u32>().ok())
+                    {
+                        if visited.len() < MAX_PROCESS_TREE_NODES && visited.insert(child_pid) {
+                            queue.push_back(child_pid);
+                        }
+                    }
+                }
+            }
+        }
     }
-    Some(MemoryReading {
-        peak,
-        resident,
-        available,
-        cgroup_limited: false,
-    })
+
+    root_read.then_some(total)
 }
 
 /// A `Name:   123 kB` line of a `/proc` file, in bytes.
+#[cfg(any(not(windows), test))]
 fn kib_field(text: &str, name: &str) -> Option<u64> {
     let line = text.lines().find(|l| l.starts_with(name))?;
     let kib: u64 = line[name.len()..].split_whitespace().next()?.parse().ok()?;
-    Some(kib * 1024)
+    kib.checked_mul(1024)
 }
 
 /// A cgroup memory limit file: `Some(None)` for no limit (v2 `max`, or v1's page-counter
@@ -451,19 +683,22 @@ fn stat_field(text: &str, name: &str) -> Option<u64> {
     })
 }
 
-/// The memory cgroup a process is in and its ancestors, each with the files of its hierarchy:
-/// `(dir, [limit file, usage file, inactive-cache key of memory.stat])`.
+/// One memory cgroup directory along the process's hierarchy path.
+struct CgroupDir {
+    dir: std::path::PathBuf,
+    is_v2: bool,
+    usage_file: &'static str,
+    inactive_key: &'static str,
+}
+
+/// The memory cgroup a process is in and its ancestors, each described as a [`CgroupDir`].
 ///
 /// `proc_cgroup` is the text of `/proc/self/cgroup`; `v2_root` and `v1_root` are where the
 /// unified hierarchy and the v1 memory controller are mounted. Ancestors count because a
 /// batch system sets the limit on the job and runs the process in a step below it. When the
 /// process's own path is not visible (a cgroup namespace shows it as `/`), the mount root is
 /// read, which in a container is the container's own cgroup.
-fn memory_cgroup_dirs(
-    proc_cgroup: &str,
-    v2_root: &Path,
-    v1_root: &Path,
-) -> Vec<(std::path::PathBuf, [&'static str; 3])> {
+fn memory_cgroup_dirs(proc_cgroup: &str, v2_root: &Path, v1_root: &Path) -> Vec<CgroupDir> {
     let mut out = Vec::new();
     for line in proc_cgroup.lines() {
         let mut parts = line.splitn(3, ':');
@@ -471,16 +706,14 @@ fn memory_cgroup_dirs(
         else {
             continue;
         };
-        let (root, files) = if controllers.is_empty() {
-            (v2_root, ["memory.max", "memory.current", "inactive_file"])
+        let (root, is_v2, usage_file, inactive_key) = if controllers.is_empty() {
+            (v2_root, true, "memory.current", "inactive_file")
         } else if controllers.split(',').any(|c| c == "memory") {
             (
                 v1_root,
-                [
-                    "memory.limit_in_bytes",
-                    "memory.usage_in_bytes",
-                    "total_inactive_file",
-                ],
+                false,
+                "memory.usage_in_bytes",
+                "total_inactive_file",
             )
         } else {
             continue;
@@ -490,7 +723,12 @@ fn memory_cgroup_dirs(
             dir = root.to_path_buf();
         }
         loop {
-            out.push((dir.clone(), files));
+            out.push(CgroupDir {
+                dir: dir.clone(),
+                is_v2,
+                usage_file,
+                inactive_key,
+            });
             if dir.as_path() == root {
                 break;
             }
@@ -511,6 +749,23 @@ fn read_cgroup_limit(dir: &Path, limit_file: &str) -> Option<u64> {
         .flatten()
 }
 
+/// Effective limit of a cgroup directory: on v2 takes `min(memory.max, memory.high)`
+/// whenever either or both are finite (exceeding `memory.high` triggers severe kernel
+/// reclaim throttling even when `memory.max` is `"max"` or larger); on v1 reads
+/// `memory.limit_in_bytes`.
+fn read_cgroup_effective_limit(dir: &Path, is_v2: bool) -> Option<u64> {
+    if is_v2 {
+        let max = read_cgroup_limit(dir, "memory.max");
+        let high = read_cgroup_limit(dir, "memory.high");
+        match (max, high) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    } else {
+        read_cgroup_limit(dir, "memory.limit_in_bytes")
+    }
+}
+
 /// The smallest headroom (limit minus working set) of the memory cgroup a process is in and
 /// of its ancestors (`memory_cgroup_dirs`), or `None` when none of them has a limit.
 ///
@@ -519,19 +774,18 @@ fn read_cgroup_limit(dir: &Path, limit_file: &str) -> Option<u64> {
 /// that cache as used would call a container that has read a large file full.
 pub fn cgroup_headroom_in(proc_cgroup: &str, v2_root: &Path, v1_root: &Path) -> Option<u64> {
     let mut best: Option<u64> = None;
-    for (dir, [limit_file, usage_file, inactive_key]) in
-        memory_cgroup_dirs(proc_cgroup, v2_root, v1_root)
-    {
-        let limit = read_cgroup_limit(&dir, limit_file);
-        let usage = std::fs::read_to_string(dir.join(usage_file))
+    for cg in memory_cgroup_dirs(proc_cgroup, v2_root, v1_root) {
+        let limit = read_cgroup_effective_limit(&cg.dir, cg.is_v2);
+        let usage = std::fs::read_to_string(cg.dir.join(cg.usage_file))
             .ok()
             .and_then(|t| t.trim().parse::<u64>().ok());
         if let (Some(limit), Some(usage)) = (limit, usage) {
-            let inactive = std::fs::read_to_string(dir.join("memory.stat"))
+            let inactive = std::fs::read_to_string(cg.dir.join("memory.stat"))
                 .ok()
-                .and_then(|t| stat_field(&t, inactive_key))
+                .and_then(|t| stat_field(&t, cg.inactive_key))
                 .unwrap_or(0);
-            let headroom = limit.saturating_sub(usage.saturating_sub(inactive));
+            let working_set = usage.saturating_sub(inactive);
+            let headroom = limit.saturating_sub(working_set);
             best = Some(best.map_or(headroom, |b| b.min(headroom)));
         }
     }
@@ -543,7 +797,7 @@ pub fn cgroup_headroom_in(proc_cgroup: &str, v2_root: &Path, v1_root: &Path) -> 
 fn cgroup_memory_limit_in(proc_cgroup: &str, v2_root: &Path, v1_root: &Path) -> Option<u64> {
     memory_cgroup_dirs(proc_cgroup, v2_root, v1_root)
         .iter()
-        .filter_map(|(dir, [limit_file, ..])| read_cgroup_limit(dir, limit_file))
+        .filter_map(|cg| read_cgroup_effective_limit(&cg.dir, cg.is_v2))
         .min()
 }
 
@@ -558,15 +812,75 @@ pub(crate) fn cgroup_memory_limit() -> Option<u64> {
     )
 }
 
-/// How many chains of `peak` bytes fit at once in [`AUTO_MEMORY_FRACTION`] of what the
-/// process can count on: what it holds now plus what the system still has available.
-/// Never below one.
-pub fn chains_that_fit(peak: u64, resident: u64, available: u64) -> usize {
-    if peak == 0 {
+/// Run-to-run peak variance and allocator-overhead safety multiplier for
+/// `experiment.parallel_runs = "auto"`.
+pub const SAFETY_FACTOR: f64 = 1.35;
+
+/// How many concurrent chains fit in [`AUTO_MEMORY_FRACTION`] of `reading.available`,
+/// reserving one-time `pinned_shared_bytes` (e.g., `extract::SharedLibrary` or
+/// `search_seed::SeedLibrary`), applying `safety_factor` (typically [`SAFETY_FACTOR`]) to
+/// each chain's incremental peak `per_run_delta_peak`, and capping `par` against
+/// `groups_parallel` so `par * groups_parallel.max(1) <= max_concurrent_units`.
+///
+/// Uses `reading.available` directly (NOT `resident + available`) so clean reclaimable
+/// page cache is never double-counted and baseline/pinned resident memory is not treated
+/// as free headroom. Never returns below `1` (returns `usize::MAX` only when
+/// `peak_bytes == 0` and `budget > pinned_shared_bytes`).
+pub fn chains_that_fit_with_shared(
+    reading: &MemoryReading,
+    peak_bytes: u64,
+    pinned_shared_bytes: u64,
+    safety_factor: f64,
+    groups_parallel: usize,
+) -> usize {
+    let gp = groups_parallel.max(1);
+    let sf = if safety_factor.is_finite() && safety_factor > 0.0 {
+        safety_factor.max(1.0)
+    } else {
+        SAFETY_FACTOR
+    };
+    let budget = reading.available as f64 * AUTO_MEMORY_FRACTION;
+    let remaining = budget - pinned_shared_bytes as f64;
+    if remaining <= 0.0 {
+        return 1;
+    }
+    if peak_bytes == 0 {
         return usize::MAX;
     }
-    let room = resident.saturating_add(available) as f64 * AUTO_MEMORY_FRACTION;
-    ((room / peak as f64).floor() as usize).max(1)
+    // Remove the one shared copy included in the single-run peak, floored at 10% of
+    // `peak_bytes` to prevent near-zero denominator explosions when `pinned ≈ peak`.
+    // If `pinned >= peak`, `peak_bytes` cannot contain `pinned` plus a positive delta,
+    // so fall back conservatively to `peak_bytes`.
+    let per_run_delta_peak = if pinned_shared_bytes < peak_bytes {
+        (peak_bytes - pinned_shared_bytes)
+            .max(peak_bytes / 10)
+            .max(1)
+    } else {
+        peak_bytes
+    };
+    let per_unit = per_run_delta_peak as f64 * sf;
+    if !per_unit.is_finite() || per_unit <= 0.0 {
+        return 1;
+    }
+    let max_concurrent_units = (remaining / per_unit).floor() as usize;
+    (max_concurrent_units / gp).max(1)
+}
+
+/// How many chains of `peak` bytes fit at once in [`AUTO_MEMORY_FRACTION`] of `available`
+/// with [`SAFETY_FACTOR`] headroom. Never below one.
+pub fn chains_that_fit(peak: u64, resident: u64, available: u64) -> usize {
+    chains_that_fit_with_shared(
+        &MemoryReading {
+            peak,
+            resident,
+            available,
+            cgroup_limited: false,
+        },
+        peak,
+        0,
+        SAFETY_FACTOR,
+        1,
+    )
 }
 
 /// How much larger than a measured step a whole chain may peak before a plan sized on that
@@ -578,10 +892,23 @@ pub const UNMEASURED_MARGIN: u64 = 2;
 /// that step. When it does, the part left out would have to more than double the peak to
 /// lower the plan, and measuring a whole chain alone would only cost time.
 pub fn fits_unmeasured_part(plan: RunConcurrency, m: MemoryReading) -> bool {
-    chains_that_fit(
+    fits_unmeasured_part_with_shared(plan, m, 0, 1)
+}
+
+/// Like [`fits_unmeasured_part`], accounting for one-time `pinned_shared_bytes` and
+/// `groups_parallel` concurrency inside each chain.
+pub fn fits_unmeasured_part_with_shared(
+    plan: RunConcurrency,
+    m: MemoryReading,
+    pinned_shared_bytes: u64,
+    groups_parallel: usize,
+) -> bool {
+    chains_that_fit_with_shared(
+        &m,
         m.peak.saturating_mul(UNMEASURED_MARGIN),
-        m.resident,
-        m.available,
+        pinned_shared_bytes,
+        SAFETY_FACTOR,
+        groups_parallel,
     ) >= plan.par
 }
 
@@ -616,7 +943,8 @@ impl PeakWindow {
 /// Bound an automatic plan by the peak memory of `step`, which ran alone since `window`
 /// opened, and log the plan. An explicit plan is returned unchanged.
 ///
-/// The peak counts only this process: a sidecar's memory is not in it (see
+/// The peak counts only this process on Windows (and the process tree on Linux): a
+/// sidecar's memory is not in a single-process reading (see
 /// [`one_at_a_time_for_sidecars`]). Without a reading ([`host_memory_reading`]) the plan
 /// stays the thread-sized one and the log says so.
 pub fn bound_by_measured_peak(
@@ -626,12 +954,28 @@ pub fn bound_by_measured_peak(
     step: &str,
     window: PeakWindow,
 ) -> RunConcurrency {
+    bound_by_measured_peak_with_shared(plan, threads, what, step, window, 0, 1)
+}
+
+/// Like [`bound_by_measured_peak`], accounting for one-time `pinned_shared_bytes` and
+/// `groups_parallel` concurrency inside each chain.
+pub fn bound_by_measured_peak_with_shared(
+    plan: RunConcurrency,
+    threads: usize,
+    what: &str,
+    step: &str,
+    window: PeakWindow,
+    pinned_shared_bytes: u64,
+    groups_parallel: usize,
+) -> RunConcurrency {
     if !plan.is_auto() {
         return plan;
     }
+    let gp = groups_parallel.max(1);
     match host_memory_reading() {
         Some(m) => {
-            let fit = chains_that_fit(m.peak, m.resident, m.available);
+            let fit =
+                chains_that_fit_with_shared(&m, m.peak, pinned_shared_bytes, SAFETY_FACTOR, gp);
             let bounded = plan.bounded(fit, threads);
             let note = if window.reset {
                 ""
@@ -645,6 +989,9 @@ pub fn bound_by_measured_peak(
                 available_bytes = m.available,
                 cgroup_limited = m.cgroup_limited,
                 peak_reset = window.reset,
+                pinned_shared_bytes,
+                groups_parallel = gp,
+                safety_factor = SAFETY_FACTOR,
                 chains_that_fit = fit,
                 parallel_runs = bounded.par,
                 pool_threads = bounded.pool_threads.unwrap_or(0),
@@ -682,9 +1029,34 @@ pub fn run_first_alone<T, R>(
     one: impl FnOnce(&T) -> Result<R>,
     rest: impl FnOnce(RunConcurrency, &[T]) -> Result<Vec<R>>,
 ) -> Result<Vec<R>> {
+    run_first_alone_with_shared(plan, threads, what, step, 0, 1, items, one, rest)
+}
+
+/// Like [`run_first_alone`], bounding the remaining items via
+/// [`bound_by_measured_peak_with_shared`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_first_alone_with_shared<T, R>(
+    plan: RunConcurrency,
+    threads: usize,
+    what: &str,
+    step: &str,
+    pinned_shared_bytes: u64,
+    groups_parallel: usize,
+    items: &[T],
+    one: impl FnOnce(&T) -> Result<R>,
+    rest: impl FnOnce(RunConcurrency, &[T]) -> Result<Vec<R>>,
+) -> Result<Vec<R>> {
     let measurable = plan.is_auto() && host_memory_reading().is_some();
     first_alone_then(plan, measurable, items, one, rest, |p, window| {
-        bound_by_measured_peak(p, threads, what, step, window)
+        bound_by_measured_peak_with_shared(
+            p,
+            threads,
+            what,
+            step,
+            window,
+            pinned_shared_bytes,
+            groups_parallel,
+        )
     })
 }
 
@@ -756,19 +1128,111 @@ pub fn one_at_a_time_for_sidecars(
 /// The bound this gives is `B + (C - 1)` concurrent threads for a budget of `B` and `C`
 /// concurrent calls: the budget covers the first `B`, and every call that got nothing still
 /// runs one thread of its own.
+/// Lock-free permit pool with exact unwind-safe restoration (`avail - debt` is invariant
+/// modulo active `BudgetGrowth` guards).
+pub(crate) struct BudgetPool {
+    /// Low 32 bits = currently available permits; high 32 bits = reclamation debt from
+    /// `BudgetGrowth` guards that dropped while a `DecoderLease` was still checked out.
+    state: std::sync::atomic::AtomicU64,
+    /// Configured base capacity plus currently active `BudgetGrowth` additions.
+    capacity: std::sync::atomic::AtomicUsize,
+}
+
+impl BudgetPool {
+    pub(crate) const fn new(initial: usize) -> Self {
+        assert!(initial <= u32::MAX as usize);
+        Self {
+            state: std::sync::atomic::AtomicU64::new(initial as u64),
+            capacity: std::sync::atomic::AtomicUsize::new(initial),
+        }
+    }
+
+    #[inline]
+    fn unpack(raw: u64) -> (u64, u64) {
+        (raw & 0xffff_ffff, raw >> 32)
+    }
+
+    #[inline]
+    fn pack(avail: u64, debt: u64) -> u64 {
+        assert!(avail <= u32::MAX as u64 && debt <= u32::MAX as u64);
+        (debt << 32) | avail
+    }
+
+    fn return_permits(&self, n: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let n = n as u64;
+        let mut cur = self.state.load(Acquire);
+        loop {
+            let (avail, debt) = Self::unpack(cur);
+            let pay = n.min(debt);
+            let avail_next = avail
+                .checked_add(n - pay)
+                .expect("BudgetPool avail overflow");
+            let next = Self::pack(avail_next, debt - pay);
+            match self.state.compare_exchange_weak(cur, next, AcqRel, Acquire) {
+                Ok(_) => return,
+                Err(seen) => cur = seen,
+            }
+        }
+    }
+
+    fn grow(&self, n: usize) {
+        assert!(n <= u32::MAX as usize, "BudgetPool growth exceeds u32::MAX");
+        // Cancel existing debt first before raising `avail`, then advertise added capacity.
+        self.return_permits(n);
+        self.capacity
+            .fetch_add(n, std::sync::atomic::Ordering::Release);
+    }
+
+    fn shrink(&self, n: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        self.capacity.fetch_sub(n, Release);
+        let n = n as u64;
+        let mut cur = self.state.load(Acquire);
+        loop {
+            let (avail, debt) = Self::unpack(cur);
+            let take = n.min(avail);
+            let debt_next = debt
+                .checked_add(n - take)
+                .expect("BudgetPool debt overflow");
+            let next = Self::pack(avail - take, debt_next);
+            match self.state.compare_exchange_weak(cur, next, AcqRel, Acquire) {
+                Ok(_) => return,
+                Err(seen) => cur = seen,
+            }
+        }
+    }
+
+    /// Base permits plus active `BudgetGrowth` additions.
+    #[allow(dead_code)] // Used by follow-up engine PRs
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available(&self) -> usize {
+        Self::unpack(self.state.load(std::sync::atomic::Ordering::SeqCst)).0 as usize
+    }
+}
+
 pub(crate) struct DecoderLease {
-    budget: &'static std::sync::atomic::AtomicUsize,
+    budget: &'static BudgetPool,
     n: usize,
 }
 
 impl DecoderLease {
     /// Take up to `want` threads from `budget`, however many it still holds. Never blocks.
-    pub(crate) fn take_from(budget: &'static std::sync::atomic::AtomicUsize, want: usize) -> Self {
+    pub(crate) fn take_from(budget: &'static BudgetPool, want: usize) -> Self {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        let mut cur = budget.load(Acquire);
+        let mut cur = budget.state.load(Acquire);
         loop {
-            let n = want.min(cur);
-            match budget.compare_exchange_weak(cur, cur - n, AcqRel, Acquire) {
+            let (avail, debt) = BudgetPool::unpack(cur);
+            let n = want.min(avail as usize);
+            let next = BudgetPool::pack(avail - n as u64, debt);
+            match budget
+                .state
+                .compare_exchange_weak(cur, next, AcqRel, Acquire)
+            {
                 Ok(_) => return DecoderLease { budget, n },
                 Err(seen) => cur = seen,
             }
@@ -783,8 +1247,7 @@ impl DecoderLease {
 
 impl Drop for DecoderLease {
     fn drop(&mut self) {
-        self.budget
-            .fetch_add(self.n, std::sync::atomic::Ordering::Release);
+        self.budget.return_permits(self.n);
     }
 }
 
@@ -797,29 +1260,21 @@ impl Drop for DecoderLease {
 /// three of five feature passes did, for 280-295 s against 95-104 s for the two that got
 /// their loaders.
 pub(crate) struct BudgetGrowth {
-    budget: &'static std::sync::atomic::AtomicUsize,
+    budget: &'static BudgetPool,
     n: usize,
 }
 
 impl BudgetGrowth {
     /// Add `n` threads to `budget` until the guard drops.
-    pub(crate) fn add(budget: &'static std::sync::atomic::AtomicUsize, n: usize) -> Self {
-        budget.fetch_add(n, std::sync::atomic::Ordering::Release);
+    pub(crate) fn add(budget: &'static BudgetPool, n: usize) -> Self {
+        budget.grow(n);
         BudgetGrowth { budget, n }
     }
 }
 
 impl Drop for BudgetGrowth {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        // Every lease of the phase that grew the budget has returned by the time the phase
-        // ends, so what was added is free again. Should one still be out, only what is free
-        // is taken back rather than wrapping the counter, and the budget stays that much
-        // larger.
-        let n = self.n;
-        let _ = self
-            .budget
-            .fetch_update(AcqRel, Acquire, |v| Some(v.saturating_sub(n)));
+        self.budget.shrink(self.n);
     }
 }
 
@@ -948,17 +1403,24 @@ mod tests {
     }
 
     #[test]
-    fn the_memory_bound_counts_what_the_process_holds_and_what_is_free() {
+    fn the_memory_bound_counts_available_headroom_with_safety_factor() {
         const G: u64 = 1 << 30;
-        // 10 GB peak, 2 GB held, 98 GB free: 0.7 x 100 / 10 = 7.
-        assert_eq!(chains_that_fit(10 * G, 2 * G, 98 * G), 7);
+        // 10 GB peak, 98 GB available: floor(0.7 * 98 / (10 * 1.35)) = 5.
+        assert_eq!(chains_that_fit(10 * G, 2 * G, 98 * G), 5);
+        // Resident memory is NOT added to available (avoids double-counting page cache).
+        assert_eq!(chains_that_fit(10 * G, 50 * G, 98 * G), 5);
         // Never below one: a run that barely fit alone still runs.
         assert_eq!(chains_that_fit(100 * G, G, G), 1);
+        assert_eq!(chains_that_fit(0, 2 * G, 98 * G), usize::MAX);
         assert_eq!(
             kib_field("Name:\tx\nVmHWM:\t  2048 kB\n", "VmHWM:"),
             Some(2048 * 1024)
         );
         assert_eq!(kib_field("VmRSS: 1 kB\n", "VmHWM:"), None);
+        assert_eq!(
+            kib_field(&format!("VmHWM:\t{} kB\n", u64::MAX), "VmHWM:"),
+            None
+        );
     }
 
     #[test]
@@ -974,9 +1436,9 @@ mod tests {
             par,
             pool_threads: Some(16),
         };
-        // 0.7 x 100 GB room: a 10 GB step fits 7 chains, 3 at twice its peak.
-        assert!(fits_unmeasured_part(plan(3), m(10)));
-        assert!(!fits_unmeasured_part(plan(4), m(10)));
+        // 0.7 * 98 GB room: at 2x peak (20 GB) and 1.35x safety (27 GB), floor(68.6 / 27) = 2.
+        assert!(fits_unmeasured_part(plan(2), m(10)));
+        assert!(!fits_unmeasured_part(plan(3), m(10)));
         // A step that only just fits once leaves no room for anything it left out.
         assert!(!fits_unmeasured_part(plan(2), m(40)));
         assert!(fits_unmeasured_part(plan(1), m(40)));
@@ -1008,7 +1470,7 @@ mod tests {
     #[test]
     fn the_windows_reading_is_three_byte_counts() {
         assert_eq!(
-            parse_windows_reading("2000 1000 5000\r\n"),
+            validated_memory_reading(2000, 1000, 5000),
             Some(MemoryReading {
                 peak: 2000,
                 resident: 1000,
@@ -1016,16 +1478,19 @@ mod tests {
                 cgroup_limited: false,
             })
         );
-        // An error message, a missing figure, or a peak below what is resident is no reading.
-        for bad in [
-            "",
-            "Get-Process : denied",
-            "2000 1000",
-            "1 2 3 4",
-            "500 1000 5000",
-        ] {
-            assert_eq!(parse_windows_reading(bad), None, "{bad:?}");
-        }
+        assert_eq!(
+            validated_memory_reading(1000, 1000, 0),
+            Some(MemoryReading {
+                peak: 1000,
+                resident: 1000,
+                available: 0,
+                cgroup_limited: false,
+            })
+        );
+        // Zero resident memory, or a peak below what is resident, is no reading.
+        assert_eq!(validated_memory_reading(2000, 0, 5000), None);
+        assert_eq!(validated_memory_reading(0, 0, 5000), None);
+        assert_eq!(validated_memory_reading(500, 1000, 5000), None);
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -1033,6 +1498,11 @@ mod tests {
     fn this_host_has_a_memory_reading() {
         let m = host_memory_reading().expect("a memory reading on Linux and Windows");
         assert!(m.peak >= m.resident && m.resident > 0, "{m:?}");
+        let direct = memory_reading().expect("in-process memory reading on Linux and Windows");
+        assert!(
+            direct.peak >= direct.resident && direct.resident > 0,
+            "{direct:?}"
+        );
     }
 
     #[test]
@@ -1267,14 +1737,14 @@ mod tests {
 
     #[test]
     fn a_grown_budget_grants_more_while_the_guard_lives_and_returns_to_its_size() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static BUDGET: AtomicUsize = AtomicUsize::new(4);
+        static BUDGET: BudgetPool = BudgetPool::new(4);
         let a = DecoderLease::take_from(&BUDGET, 3);
         let b = DecoderLease::take_from(&BUDGET, 3);
         assert_eq!((a.granted(), b.granted()), (3, 1));
         drop((a, b));
         {
             let _grown = BudgetGrowth::add(&BUDGET, 8);
+            assert_eq!(BUDGET.capacity(), 12);
             let leases: Vec<DecoderLease> = (0..4)
                 .map(|_| DecoderLease::take_from(&BUDGET, 3))
                 .collect();
@@ -1283,15 +1753,514 @@ mod tests {
                 vec![3, 3, 3, 3]
             );
         }
-        assert_eq!(BUDGET.load(Ordering::SeqCst), 4);
-        // A lease still out when the guard drops (the chain phase cannot leave one: it
-        // returns only after every chain has) does not wrap the counter; the room it holds
-        // comes back with it.
+        assert_eq!(BUDGET.available(), 4);
+        assert_eq!(BUDGET.capacity(), 4);
+        // A lease still out when the guard drops creates reclamation debt instead of
+        // wrapping or leaking: returning the lease pays the debt first and restores 4.
         let grown = BudgetGrowth::add(&BUDGET, 2);
         let held = DecoderLease::take_from(&BUDGET, 6);
         drop(grown);
-        assert_eq!(BUDGET.load(Ordering::SeqCst), 0);
+        assert_eq!(BUDGET.available(), 0);
+        assert_eq!(BUDGET.capacity(), 4);
         drop(held);
-        assert_eq!(BUDGET.load(Ordering::SeqCst), 6);
+        assert_eq!(BUDGET.available(), 4);
+        assert_eq!(BUDGET.capacity(), 4);
+    }
+
+    #[test]
+    fn budget_pool_nested_growth_and_panic_unwind_restore_exact_initial() {
+        static BUDGET: BudgetPool = BudgetPool::new(4);
+        let grown1 = BudgetGrowth::add(&BUDGET, 3);
+        let held = DecoderLease::take_from(&BUDGET, 7);
+        assert_eq!(held.granted(), 7);
+        drop(grown1);
+        assert_eq!(BUDGET.available(), 0);
+        let grown2 = BudgetGrowth::add(&BUDGET, 2);
+        // Adding 2 cancels 2 of the 3 debt before raising `avail`, so `avail` stays 0.
+        assert_eq!(BUDGET.available(), 0);
+        assert_eq!(BUDGET.capacity(), 6);
+        drop(held);
+        // Returning 7 pays the remaining 1 debt, leaving `avail == 6 == 4 + 2`.
+        assert_eq!(BUDGET.available(), 6);
+        drop(grown2);
+        assert_eq!(BUDGET.available(), 4);
+        assert_eq!(BUDGET.capacity(), 4);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = BudgetGrowth::add(&BUDGET, 5);
+            let _l = DecoderLease::take_from(&BUDGET, 8);
+            panic!("simulated unwind");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(BUDGET.available(), 4);
+        assert_eq!(BUDGET.capacity(), 4);
+    }
+
+    #[test]
+    fn effective_for_clamps_par_and_widens_pool_without_breaking_full_waves() {
+        let p = RunConcurrency {
+            par: 4,
+            pool_threads: Some(16),
+        };
+        assert_eq!(
+            p.effective_for(2),
+            RunConcurrency {
+                par: 2,
+                pool_threads: Some(32),
+            }
+        );
+        assert_eq!(
+            p.effective_for(1),
+            RunConcurrency {
+                par: 1,
+                pool_threads: Some(64),
+            }
+        );
+        assert_eq!(p.effective_for(4), p);
+        assert_eq!(p.effective_for(0), p);
+        let small = RunConcurrency {
+            par: 2,
+            pool_threads: Some(3),
+        };
+        assert_eq!(small.effective_for(4), small);
+    }
+
+    #[test]
+    fn explicit_pooled_divides_threads_without_oversubscription() {
+        assert_eq!(
+            RunConcurrency::explicit_pooled(4, 2, 64),
+            RunConcurrency {
+                par: 2,
+                pool_threads: Some(32),
+            }
+        );
+        assert_eq!(
+            RunConcurrency::explicit_pooled(4, 8, 64),
+            RunConcurrency {
+                par: 4,
+                pool_threads: Some(16),
+            }
+        );
+        assert_eq!(
+            RunConcurrency::explicit_pooled(1, 4, 64),
+            RunConcurrency {
+                par: 1,
+                pool_threads: Some(64),
+            }
+        );
+        assert_eq!(
+            RunConcurrency::explicit_pooled(8, 8, 4),
+            RunConcurrency {
+                par: 8,
+                pool_threads: Some(1),
+            }
+        );
+    }
+
+    #[test]
+    fn pool_bank_reuses_pools_across_phases_and_drops_mismatched_width() {
+        use std::collections::HashSet;
+        let bank = PoolBank::new();
+        let plan = RunConcurrency {
+            par: 2,
+            pool_threads: Some(2),
+        };
+        let ids1: HashSet<_> = bank
+            .map_pooled(
+                plan,
+                &[0usize, 1, 2, 3],
+                |_| Ok(std::thread::current().id()),
+            )
+            .unwrap()
+            .into_iter()
+            .collect();
+        let n_idle = bank.idle.lock().unwrap().len();
+        assert!((1..=2).contains(&n_idle), "unexpected idle len {n_idle}");
+        assert!(bank.idle.lock().unwrap().iter().all(|(w, _)| *w == 2));
+
+        let ids2: HashSet<_> = bank
+            .map_pooled(
+                plan,
+                &[0usize, 1, 2, 3],
+                |_| Ok(std::thread::current().id()),
+            )
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(
+            ids1.intersection(&ids2).next().is_some(),
+            "expected phase 2 to reuse pooled threads from phase 1"
+        );
+        assert!(bank.idle.lock().unwrap().iter().all(|(w, _)| *w == 2));
+
+        // An error in item 1 still returns its pool cleanly and reports the first error in order.
+        let err = bank
+            .map_pooled(plan, &[0usize, 1, 2, 3], |&i| {
+                if i == 1 {
+                    bail!("item 1 failed");
+                }
+                if i == 2 {
+                    bail!("item 2 failed");
+                }
+                Ok(i)
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "item 1 failed");
+        assert!(bank.idle.lock().unwrap().iter().all(|(w, _)| *w == 2));
+
+        // Switching width drops the cached width-2 pools before allocating width-3 pools.
+        let wider = RunConcurrency {
+            par: 2,
+            pool_threads: Some(3),
+        };
+        let widths = bank
+            .map_pooled(wider, &[0usize, 1, 2], |_| Ok(rayon::current_num_threads()))
+            .unwrap();
+        assert_eq!(widths, vec![3, 3, 3]);
+        assert!(bank.idle.lock().unwrap().iter().all(|(w, _)| *w == 3));
+
+        // One chain at full calling width executes directly on the calling thread.
+        let whole = RunConcurrency {
+            par: 1,
+            pool_threads: Some(rayon::current_num_threads()),
+        };
+        let caller = std::thread::current().id();
+        let on_caller = bank
+            .map_pooled(whole, &[0usize, 1], |_| Ok(std::thread::current().id()))
+            .unwrap();
+        assert!(on_caller.iter().all(|&id| id == caller));
+    }
+
+    #[test]
+    fn cgroup_v2_headroom_and_limit_respect_memory_high_and_inactive_file_saturation() {
+        let root = scratch("cg_v2_high");
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+
+        // 1. memory.high < memory.max: high=750, max=1000, current=700, inactive_file=300
+        //    -> working_set = 400, headroom = 350, limit = 750.
+        let v2_1 = root.join("case1");
+        write(
+            &v2_1,
+            &[
+                ("memory.max", "1000\n"),
+                ("memory.high", "750\n"),
+                ("memory.current", "700\n"),
+                ("memory.stat", "anon 400\ninactive_file 300\n"),
+            ],
+        );
+        assert_eq!(cgroup_headroom_in("0::/\n", &v2_1, &empty), Some(350));
+        assert_eq!(cgroup_memory_limit_in("0::/\n", &v2_1, &empty), Some(750));
+
+        // 2. memory.max = max + finite memory.high = 600.
+        let v2_2 = root.join("case2");
+        write(
+            &v2_2,
+            &[
+                ("memory.max", "max\n"),
+                ("memory.high", "600\n"),
+                ("memory.current", "500\n"),
+                ("memory.stat", "inactive_file 100\n"),
+            ],
+        );
+        assert_eq!(cgroup_headroom_in("0::/\n", &v2_2, &empty), Some(200));
+        assert_eq!(cgroup_memory_limit_in("0::/\n", &v2_2, &empty), Some(600));
+
+        // 3. memory.max < memory.high: max=500 wins.
+        let v2_3 = root.join("case3");
+        write(
+            &v2_3,
+            &[
+                ("memory.max", "500\n"),
+                ("memory.high", "800\n"),
+                ("memory.current", "200\n"),
+                ("memory.stat", "inactive_file 0\n"),
+            ],
+        );
+        assert_eq!(cgroup_headroom_in("0::/\n", &v2_3, &empty), Some(300));
+        assert_eq!(cgroup_memory_limit_in("0::/\n", &v2_3, &empty), Some(500));
+
+        // 4. memory.high = max + finite memory.max = 1000.
+        let v2_4 = root.join("case4");
+        write(
+            &v2_4,
+            &[
+                ("memory.max", "1000\n"),
+                ("memory.high", "max\n"),
+                ("memory.current", "250\n"),
+            ],
+        );
+        assert_eq!(cgroup_headroom_in("0::/\n", &v2_4, &empty), Some(750));
+        assert_eq!(cgroup_memory_limit_in("0::/\n", &v2_4, &empty), Some(1000));
+
+        // 5. inactive_file > memory.current saturates working_set to 0.
+        let v2_5 = root.join("case5");
+        write(
+            &v2_5,
+            &[
+                ("memory.max", "1000\n"),
+                ("memory.high", "max\n"),
+                ("memory.current", "200\n"),
+                ("memory.stat", "inactive_file 500\n"),
+            ],
+        );
+        assert_eq!(cgroup_headroom_in("0::/\n", &v2_5, &empty), Some(1000));
+
+        // 6. working_set > memory.high saturates headroom to 0.
+        let v2_6 = root.join("case6");
+        write(
+            &v2_6,
+            &[
+                ("memory.max", "1000\n"),
+                ("memory.high", "300\n"),
+                ("memory.current", "600\n"),
+                ("memory.stat", "inactive_file 100\n"),
+            ],
+        );
+        assert_eq!(cgroup_headroom_in("0::/\n", &v2_6, &empty), Some(0));
+        assert_eq!(cgroup_memory_limit_in("0::/\n", &v2_6, &empty), Some(300));
+
+        // 7. Ancestor memory.high tighter than child memory.max: ancestor wins.
+        let v2_7 = root.join("case7");
+        write(
+            &v2_7.join("slice"),
+            &[
+                ("memory.max", "2000\n"),
+                ("memory.high", "400\n"),
+                ("memory.current", "250\n"),
+                ("memory.stat", "inactive_file 50\n"),
+            ],
+        );
+        write(
+            &v2_7.join("slice/app"),
+            &[
+                ("memory.max", "900\n"),
+                ("memory.high", "max\n"),
+                ("memory.current", "250\n"),
+                ("memory.stat", "inactive_file 50\n"),
+            ],
+        );
+        assert_eq!(
+            cgroup_headroom_in("0::/slice/app\n", &v2_7, &empty),
+            Some(200)
+        );
+        assert_eq!(
+            cgroup_memory_limit_in("0::/slice/app\n", &v2_7, &empty),
+            Some(400)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn process_tree_resident_sums_pss_with_vmrss_fallback_breaks_cycles_and_tolerates_toctou() {
+        let root = scratch("proctree");
+        // Root 100: Pss 1000 kB (ignoring Pss_Dirty 900 kB), two task threads listing
+        // children "200 201" and "202 999" (999 missing -> TOCTOU).
+        write(
+            &root.join("100"),
+            &[("smaps_rollup", "Pss:\t  1000 kB\nPss_Dirty:\t  900 kB\n")],
+        );
+        write(&root.join("100/task/100"), &[("children", "200 201\n")]);
+        write(&root.join("100/task/101"), &[("children", "202 999\n")]);
+        // Child 200: Pss 2000 kB, child 300.
+        write(&root.join("200"), &[("smaps_rollup", "Pss: 2000 kB\n")]);
+        write(&root.join("200/task/200"), &[("children", "300\n")]);
+        // Child 201: no smaps_rollup -> falls back to status VmRSS 500 kB.
+        write(
+            &root.join("201"),
+            &[("status", "Name:\tchild201\nVmRSS:\t  500 kB\n")],
+        );
+        // Child 202: smaps_rollup without Pss: -> falls back to status VmRSS 300 kB.
+        write(
+            &root.join("202"),
+            &[
+                ("smaps_rollup", "Rss: 9999 kB\nPss_Anon: 100 kB\n"),
+                ("status", "Name:\tchild202\nVmRSS:\t  300 kB\n"),
+            ],
+        );
+        // Grandchild 300: Pss 400 kB, cyclic children "100 200".
+        write(&root.join("300"), &[("smaps_rollup", "Pss: 400 kB\n")]);
+        write(&root.join("300/task/300"), &[("children", "100 200\n")]);
+
+        assert_eq!(
+            process_tree_resident_in(&root, 100),
+            Some((1000 + 2000 + 500 + 300 + 400) * 1024)
+        );
+        assert_eq!(process_tree_resident_in(&root, 404), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chains_that_fit_with_shared_subtracts_pinned_applies_safety_and_caps_groups_parallel() {
+        const M: u64 = 1 << 20;
+        const G: u64 = 1 << 30;
+        let reading = |resident, available| MemoryReading {
+            peak: 0,
+            resident,
+            available,
+            cgroup_limited: false,
+        };
+
+        // Non-double-counting: resident does not inflate result.
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(2 * G, 100 * G), 20 * G, 10 * G, SAFETY_FACTOR, 1),
+            chains_that_fit_with_shared(
+                &reading(80 * G, 100 * G),
+                20 * G,
+                10 * G,
+                SAFETY_FACTOR,
+                1
+            )
+        );
+
+        // Shared library + SAFETY_FACTOR = 1.35:
+        // budget = 70G, remaining = 60G, delta = 10G, per_unit = 13.5G -> floor(60 / 13.5) = 4.
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(2 * G, 100 * G), 20 * G, 10 * G, SAFETY_FACTOR, 1),
+            4
+        );
+        // groups_parallel cap.
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(2 * G, 100 * G), 20 * G, 10 * G, SAFETY_FACTOR, 2),
+            2
+        );
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(2 * G, 100 * G), 20 * G, 10 * G, SAFETY_FACTOR, 3),
+            1
+        );
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(2 * G, 100 * G), 20 * G, 10 * G, SAFETY_FACTOR, 8),
+            1
+        );
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(2 * G, 100 * G), 20 * G, 10 * G, SAFETY_FACTOR, 0),
+            4
+        );
+
+        // pinned_shared_bytes >= budget -> 1 even when peak == 0.
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(G, 10 * G), 0, 7 * G, SAFETY_FACTOR, 1),
+            1
+        );
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(G, 10 * G), 0, 12 * G, SAFETY_FACTOR, 1),
+            1
+        );
+        // available == 0 -> 1; peak == 0 with pinned < budget -> usize::MAX.
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(G, 0), 10 * G, 0, SAFETY_FACTOR, 1),
+            1
+        );
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(G, 10 * G), 0, G, SAFETY_FACTOR, 1),
+            usize::MAX
+        );
+
+        // pinned >= peak > 0 falls back conservatively to delta = peak.
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(2 * G, 100 * G), 10 * G, 10 * G, SAFETY_FACTOR, 1),
+            4
+        );
+
+        // Near-equal pinned ~ peak: 10% floor keeps delta at 10 MiB (5302, not 53022).
+        assert_eq!(
+            chains_that_fit_with_shared(
+                &reading(2 * G, 100 * G),
+                100 * M,
+                99 * M,
+                SAFETY_FACTOR,
+                1
+            ),
+            5302
+        );
+
+        // Invalid safety_factor sanitized safely.
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                chains_that_fit_with_shared(&reading(2 * G, 100 * G), 20 * G, 10 * G, bad, 1),
+                4
+            );
+        }
+        // safety_factor < 1.0 clamped to 1.0 -> floor(60 / 10) = 6.
+        assert_eq!(
+            chains_that_fit_with_shared(&reading(2 * G, 100 * G), 20 * G, 10 * G, 0.5, 1),
+            6
+        );
+
+        // fits_unmeasured_part_with_shared respects pinned_shared_bytes and groups_parallel.
+        let plan = |par| RunConcurrency {
+            par,
+            pool_threads: Some(16),
+        };
+        let m_shared = MemoryReading {
+            peak: 20 * G,
+            resident: 2 * G,
+            available: 100 * G,
+            cgroup_limited: false,
+        };
+        // 2 * peak = 40G, remaining = 60G, delta = 30G, per_unit = 40.5G -> 1.
+        assert!(fits_unmeasured_part_with_shared(
+            plan(1),
+            m_shared,
+            10 * G,
+            1
+        ));
+        assert!(!fits_unmeasured_part_with_shared(
+            plan(2),
+            m_shared,
+            10 * G,
+            1
+        ));
+        let m_gp = MemoryReading {
+            peak: 10 * G,
+            resident: 2 * G,
+            available: 100 * G,
+            cgroup_limited: false,
+        };
+        // 2 * peak = 20G, remaining = 70G, per_unit = 27G -> 2 units / gp 2 = 1.
+        assert!(fits_unmeasured_part_with_shared(plan(1), m_gp, 0, 2));
+        assert!(!fits_unmeasured_part_with_shared(plan(2), m_gp, 0, 2));
+    }
+
+    #[test]
+    fn auto_overlap_threads_gates_on_memory_headroom() {
+        // Exact 2x headroom passes.
+        assert_eq!(
+            auto_overlap_threads_with(32, Some(16), false, Some(200), 100),
+            16
+        );
+        // One byte below 2x returns 0.
+        assert_eq!(
+            auto_overlap_threads_with(32, Some(16), false, Some(199), 100),
+            0
+        );
+        // Unreadable headroom with estimated_overlap_bytes > 0 returns 0.
+        assert_eq!(auto_overlap_threads_with(32, Some(16), false, None, 100), 0);
+        // Unreadable headroom with estimated_overlap_bytes == 0 preserves legacy behavior.
+        assert_eq!(auto_overlap_threads_with(32, Some(16), false, None, 0), 16);
+        // Manual cap, no spare cores, or unknown core count returns 0.
+        assert_eq!(
+            auto_overlap_threads_with(32, Some(16), true, Some(1000), 100),
+            0
+        );
+        assert_eq!(
+            auto_overlap_threads_with(16, Some(16), false, Some(1000), 100),
+            0
+        );
+        assert_eq!(
+            auto_overlap_threads_with(8, Some(16), false, Some(1000), 100),
+            0
+        );
+        assert_eq!(
+            auto_overlap_threads_with(32, None, false, Some(1000), 100),
+            0
+        );
+        // Saturating multiply avoids overflow on huge estimates.
+        assert_eq!(
+            auto_overlap_threads_with(32, Some(16), false, Some(u64::MAX - 1), u64::MAX / 2 + 1),
+            0
+        );
     }
 }

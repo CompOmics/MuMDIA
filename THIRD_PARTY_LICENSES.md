@@ -25,7 +25,7 @@ Licence identifiers by crate count:
 | SPDX identifier | crates |
 |---|---|
 | `MIT` | 180 |
-| `Apache-2.0` | 165 |
+| `Apache-2.0` | 164 |
 | `Unlicense` | 9 |
 | `BSD-3-Clause` | 5 |
 | `Apache-2.0 WITH LLVM-exception` | 4 |
@@ -153,7 +153,6 @@ Licence identifiers by crate count:
 | `log` | 0.4.33 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/log](https://github.com/rust-lang/log) |
 | `matchers` | 0.2.0 | MIT | - | [https://github.com/hawkw/matchers](https://github.com/hawkw/matchers) |
 | `memchr` | 2.8.2 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/memchr](https://github.com/BurntSushi/memchr) |
-| `memmap2` | 0.9.11 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/RazrFalcon/memmap2-rs](https://github.com/RazrFalcon/memmap2-rs) |
 | `mimalloc` | 0.1.52 | MIT | - | [https://github.com/purpleprotocol/mimalloc_rust](https://github.com/purpleprotocol/mimalloc_rust) |
 | `miniz_oxide` | 0.8.9 | MIT OR Zlib OR Apache-2.0 | `Apache-2.0` | [https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) |
 | `mzdata` | 0.69.1 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
@@ -247,6 +246,7 @@ Licence identifiers by crate count:
 | `windows-result` | 0.4.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-strings` | 0.5.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/microsoft/windows-rs](https://github.com/microsoft/windows-rs) |
+| `winsafe` | 0.0.29 | MIT | - | [https://github.com/rodrigocfd/winsafe](https://github.com/rodrigocfd/winsafe) |
 | `wit-bindgen` | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/bytecodealliance/wit-bindgen](https://github.com/bytecodealliance/wit-bindgen) |
 | `zerocopy` | 0.8.52 | BSD-2-Clause OR Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/google/zerocopy](https://github.com/google/zerocopy) |
 | `zerocopy-derive` | 0.8.52 | BSD-2-Clause OR Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/google/zerocopy](https://github.com/google/zerocopy) |
@@ -263,7 +263,7 @@ published on crates.io. Each remains the upstream authors' work under the licenc
 listed above, and its notices below are read from that copy; the modification is
 MuMDIA's, and the modified files say so.
 
-- `timsrust` 0.4.2 (`rust/mumdia/vendor/timsrust`): Vendored copy of timsrust 0.4.2 from crates.io (upstream commit 50d5c5ce); MuMDIA changed only its Cargo.toml, raising rusqlite from 0.32 to 0.41 (with fallible_uint) so the bundled SQLite is fixed for RUSTSEC-2026-0459, and zstd from 0.13 to 0.14.3 for RUSTSEC-2026-0391 and -0395 to -0406. The Rust sources are unmodified.
+- `timsrust` 0.4.2 (`rust/mumdia/vendor/timsrust`): Vendored copy of timsrust 0.4.2 from crates.io (upstream commit 50d5c5ce); MuMDIA updated Cargo.toml (rusqlite 0.32 -> 0.41 with fallible_uint for RUSTSEC-2026-0459, zstd 0.13 -> 0.14.3 for RUSTSEC-2026-0391 and -0395 to -0406, dropped memmap2, added unsafe_code = forbid) and modified src/io/readers/file_readers/tdf_blob_reader.rs to replace unsafe whole-file Mmap::map with safe positional File reads (read_exact_at on Unix, seek_read loop on Windows). All other Rust sources are unmodified.
 
 ## Licence texts
 
@@ -754,11 +754,6 @@ Notices recovered for 152 of 213 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2015 Andrew Gallant
 
-**memmap2 0.9.11**
-
-- Copyright (c) 2020 Yevhenii Reizner
-- Copyright (c) 2015 Dan Burkert
-
 **mimalloc 0.1.52**
 
 - Copyright 2019 Octavian Oncescu
@@ -1011,6 +1006,10 @@ Notices recovered for 152 of 213 crates (the remainder ship no copyright line in
 **windows-sys 0.61.2**
 
 - Copyright (c) Microsoft Corporation.
+
+**winsafe 0.0.29**
+
+- Copyright (c) 2019-present, Rodrigo Cesar de Freitas Dias
 
 **zerocopy 0.8.52**
 

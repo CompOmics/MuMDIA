@@ -384,7 +384,7 @@ pub fn run_hashed(p: PredictFragParams) -> Result<(Written, Written)> {
             ),
             Col::I32(
                 "frag_charge".into(),
-                frags.iter().map(|fr| fr.charge).collect(),
+                frags.iter().map(|fr| i32::from(fr.charge)).collect(),
             ),
             Col::I32("cardinality".into(), f_card[rows].to_vec()),
         ])
@@ -978,8 +978,17 @@ impl FragRequest {
         let covered: Vec<(bool, bool)> = raws
             .par_iter_mut()
             .enumerate()
-            .map(|(i, r)| match map.get(&(i as u32)) {
+            .map(|(i, r)| match map.get(i as u32) {
                 Some(per) if !per.is_empty() => {
+                    let per_map: HashMap<(u8, u16, u8), f32> = per
+                        .iter()
+                        .map(|p| {
+                            (
+                                (p.key.ion_byte(), p.key.ordinal(), p.key.charge()),
+                                p.intensity,
+                            )
+                        })
+                        .collect();
                     let mut heuristic = false;
                     keep_fragments(r, p.cfg, |parsed, frags| {
                         let keys: Vec<(u8, u16, u8)> = frags
@@ -993,7 +1002,7 @@ impl FragRequest {
                             })
                             .collect();
                         let (vals, h) =
-                            ms2pip_values(&keys, per, || native_intensities(parsed, frags));
+                            ms2pip_values(&keys, &per_map, || native_intensities(parsed, frags));
                         heuristic = h;
                         vals
                     });
@@ -1107,7 +1116,10 @@ fn fragments_of(parsed: &ParsedPeptidoform, z: i32, cfg: &PredictFragConfig) -> 
         let max_z = (1 + parsed.basic_residue_count() as i32).min(z).max(1);
         let all_charges: Vec<i32> = (1..=max_z).collect();
         let mut fr = parsed.fragments(&all_charges);
-        fr.retain(|f| f.charge <= 1 + parsed.fragment_basic_sites(f.ion_type, f.ordinal) as i32);
+        fr.retain(|f| {
+            i32::from(f.charge)
+                <= 1 + parsed.fragment_basic_sites(f.ion_type, f.ordinal as usize) as i32
+        });
         fr
     } else {
         let mut frag_charges = vec![1];

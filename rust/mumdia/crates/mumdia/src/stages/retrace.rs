@@ -40,7 +40,7 @@
 //! (`convert::tims_frames::TofFrame`); the chromatograms are then streamed one row group at
 //! a time, so memory does not grow with the number of trace points.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -98,7 +98,8 @@ const READER_EXTRAS: usize = 7;
 const READER_CALLS: usize = 4;
 
 /// Extra readers of the process-wide pool not currently leased.
-static READER_BUDGET: AtomicUsize = AtomicUsize::new(READER_EXTRAS * READER_CALLS);
+static READER_BUDGET: crate::sched::BudgetPool =
+    crate::sched::BudgetPool::new(READER_EXTRAS * READER_CALLS);
 
 /// Grow the reader pool so that `chains` concurrent retrace calls can each take all
 /// [`READER_EXTRAS`], until the guard drops; `None` when the pool already holds that many.

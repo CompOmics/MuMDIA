@@ -354,3 +354,113 @@ fn write_table_validates_the_whole_column_set_before_writing() {
         .to_string()
         .contains("no columns"));
 }
+
+fn flat_from_nested(name: &str, rows: &[Vec<f32>]) -> Col {
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    offsets.push(0i64);
+    let mut values = Vec::new();
+    for row in rows {
+        values.extend_from_slice(row);
+        offsets.push(values.len() as i64);
+    }
+    Col::LargeListF32Flat(name.into(), offsets, values)
+}
+
+#[test]
+fn large_list_f32_flat_writes_identical_bytes_to_large_list_f32() {
+    let dir = std::env::temp_dir().join(format!("mumdia_flat_list_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |name: &str| dir.join(name).to_str().unwrap().to_string();
+
+    let make_rows = |n: usize| -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|i| (0..(i % 7)).map(|k| i as f32 * 0.25 + k as f32).collect())
+            .collect()
+    };
+
+    for n in [0usize, 1, WRITE_TABLE_CHUNK_ROWS + 17] {
+        let rows = make_rows(n);
+        let a = p(&format!("nested_{n}.parquet"));
+        let b = p(&format!("flat_{n}.parquet"));
+        let wa = write_table_hashed(
+            &a,
+            vec![
+                Col::U32("id".into(), (0..n as u32).collect()),
+                Col::LargeListF32("vals".into(), rows.clone()),
+            ],
+        )
+        .unwrap();
+        let wb = write_table_hashed(
+            &b,
+            vec![
+                Col::U32("id".into(), (0..n as u32).collect()),
+                flat_from_nested("vals", &rows),
+            ],
+        )
+        .unwrap();
+        assert_eq!(wa.rows, wb.rows);
+        assert_eq!(wa.content_hash, wb.content_hash, "n={n}");
+        assert_eq!(
+            std::fs::read(&a).unwrap(),
+            std::fs::read(&b).unwrap(),
+            "n={n}"
+        );
+    }
+
+    let n = 64 * 6 + 17;
+    let rows = make_rows(n);
+    let a = p("rg_nested.parquet");
+    let b = p("rg_flat.parquet");
+    let mut wa = TableWriter::new(&a)
+        .with_row_group_rows(64)
+        .with_row_groups_in_flight(4)
+        .with_content_hash();
+    let mut wb = TableWriter::new(&b)
+        .with_row_group_rows(64)
+        .with_row_groups_in_flight(4)
+        .with_content_hash();
+    for start in (0..n).step_by(64) {
+        let end = (start + 64).min(n);
+        let ids: Vec<u32> = (start as u32..end as u32).collect();
+        wa.write_cols(vec![
+            Col::U32("id".into(), ids.clone()),
+            Col::LargeListF32("vals".into(), rows[start..end].to_vec()),
+        ])
+        .unwrap();
+        wb.write_cols(vec![
+            Col::U32("id".into(), ids),
+            flat_from_nested("vals", &rows[start..end]),
+        ])
+        .unwrap();
+    }
+    let wa = wa.close_hashed().unwrap();
+    let wb = wb.close_hashed().unwrap();
+    assert_eq!(wa.rows, wb.rows);
+    assert_eq!(wa.content_hash, wb.content_hash);
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_list_f32_flat_rejects_malformed_offsets() {
+    let dir = std::env::temp_dir().join(format!("mumdia_flat_bad_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("bad.parquet");
+    let ps = p.to_str().unwrap();
+
+    let cases = [
+        ("empty offsets", vec![], vec![]),
+        ("non-zero start", vec![1, 2], vec![1.0]),
+        ("non-monotonic", vec![0, 2, 1], vec![1.0, 2.0]),
+        ("short values", vec![0, 2], vec![1.0]),
+        ("extra values", vec![0, 2], vec![1.0, 2.0, 3.0]),
+    ];
+    for (label, offsets, values) in cases {
+        let res = write_table(ps, vec![Col::LargeListF32Flat("x".into(), offsets, values)]);
+        assert!(res.is_err(), "{label} should be rejected");
+        assert!(!p.exists(), "{label} must not publish a file");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

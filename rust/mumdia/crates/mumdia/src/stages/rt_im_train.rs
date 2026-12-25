@@ -133,16 +133,21 @@ struct LibraryRangeMap {
 /// percentile of the seed's observed retention times, with a half-width of `fraction` of that
 /// span. Non-finite values are ignored. `None` when either side has no spread. The slope is
 /// positive whenever it is `Some`, so the map keeps the predicted elution order.
-fn library_range_map(lib_irt: &[f32], seed_rt: &[f64], fraction: f64) -> Option<LibraryRangeMap> {
-    fn p01_p99(mut v: Vec<f64>) -> Option<(f64, f64)> {
-        if v.is_empty() {
-            return None;
-        }
-        v.sort_unstable_by(f64::total_cmp);
-        // The rank rule of `calibrate::percentile`, on one sort.
-        let at = |p: f64| v[(p * (v.len() - 1) as f64).round() as usize];
-        Some((at(0.01), at(0.99)))
+fn p01_p99(mut v: Vec<f64>) -> Option<(f64, f64)> {
+    if v.is_empty() {
+        return None;
     }
+    v.sort_unstable_by(f64::total_cmp);
+    // The rank rule of `calibrate::percentile`, on one sort.
+    let at = |p: f64| v[(p * (v.len() - 1) as f64).round() as usize];
+    Some((at(0.01), at(0.99)))
+}
+
+fn library_range_map_from_span(
+    lib_irt: &[f32],
+    rt: (f64, f64),
+    fraction: f64,
+) -> Option<LibraryRangeMap> {
     let (x0, x1) = p01_p99(
         lib_irt
             .iter()
@@ -150,7 +155,7 @@ fn library_range_map(lib_irt: &[f32], seed_rt: &[f64], fraction: f64) -> Option<
             .filter(|v| v.is_finite())
             .collect(),
     )?;
-    let (y0, y1) = p01_p99(seed_rt.iter().copied().filter(|v| v.is_finite()).collect())?;
+    let (y0, y1) = rt;
     if !(x1 > x0 && y1 > y0) {
         return None;
     }
@@ -162,6 +167,11 @@ fn library_range_map(lib_irt: &[f32], seed_rt: &[f64], fraction: f64) -> Option<
         intercept: y0 - slope * x0,
         half_width: fraction * (y1 - y0),
     })
+}
+
+fn library_range_map(lib_irt: &[f32], seed_rt: &[f64], fraction: f64) -> Option<LibraryRangeMap> {
+    let rt = p01_p99(seed_rt.iter().copied().filter(|v| v.is_finite()).collect())?;
+    library_range_map_from_span(lib_irt, rt, fraction)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -579,6 +589,10 @@ pub struct RtFit {
     /// The library-range map that stands in for a calibration under `fallback_windows =
     /// library` (its slope and intercept are the fit's); `None` everywhere else.
     rt_fallback: Option<LibraryRangeMap>,
+    /// Deferred seed RT `(p01, p99)` span recorded by [`fit_from_seed`] when
+    /// `fallback_windows` resolves to `library` without a library table, so
+    /// [`apply_in_memory`] builds the same `LibraryRangeMap` as [`run`].
+    pending_fallback_rt: Option<(f64, f64)>,
     /// Empirical first-pass-anchored RT curve (`consensus_irt -> run_rt`) for the second pass;
     /// `None` for standard seed-based `rt-im-train`.
     empirical_curve: Option<crate::stages::second_pass::Curve>,
@@ -955,6 +969,7 @@ fn run_impl(
             im_psms: p.im_psms,
         },
         lib,
+        None,
         t0,
         keep_windows,
     )
@@ -1207,7 +1222,31 @@ fn apply_impl(
         mumdia_io::refuse_output_over_input(out, &[("--lib-precursors", p.library_precursors)])?;
     }
     let lib = library_irt(p.library_precursors, p.precursor_span, fit.im.is_some())?;
-    write_windows(fit, p, lib, t0, keep_windows)
+    let deferred_fallback = if let Some(sp) = fit.pending_fallback_rt {
+        let m = library_range_map_from_span(&lib.irt, sp, p.cfg.fallback_rt_gradient_fraction);
+        if let Some(ref map) = m {
+            warn!(
+                n_train = fit.n_train,
+                half_width_s = map.half_width,
+                rt_p01_s = map.rt.0,
+                rt_p99_s = map.rt.1,
+                fallback_windows = p.cfg.fallback_windows.as_str(),
+                "rt-im-train: fewer than two target anchors; using the library's iRT \
+                 range mapped onto the gradient (rt_im_train.fallback_windows resolved to \
+                 library)"
+            );
+        } else {
+            warn!(
+                "rt-im-train: fallback_windows = library, but there is no library iRT to \
+                 map, or it or the seed's retention times have no spread; the RT windows stay \
+                 unbounded"
+            );
+        }
+        m
+    } else {
+        None
+    };
+    write_windows(fit, p, lib, deferred_fallback, t0, keep_windows)
 }
 
 /// Build an [`RtFit`] from a pre-fitted first-pass empirical RT curve (`consensus_irt -> run_rt`),
@@ -1316,6 +1355,7 @@ fn fit_empirical_rt(
         im_reported,
         n_rt_outliers_removed: 0,
         rt_fallback: None,
+        pending_fallback_rt: None,
         empirical_curve: Some(emp.curve.clone()),
         empirical_rt_info: Some(s),
     })
@@ -1433,13 +1473,11 @@ fn fit_anchors(
             .as_ref()
             .is_some_and(|t| t.has_column("observed_im"));
     // `fallback_windows`: a run that cannot define a mapping is refused, or mapped by the
-    // library's iRT range onto its gradient. Without the library (anchors read from the seed)
-    // there is nothing to map, and the windows stay unbounded. `auto` is `library` on a run
-    // with 1/K0 and `unbounded` otherwise, so a 3D run is unchanged.
+    // library's iRT range onto its gradient. `auto` resolves to `library` on both 3D and 4D runs.
     let fallback = cfg.fallback_windows.resolve(im_reported);
-    let rt_fallback = match fallback {
-        _ if !windows_unbounded(n_train) => None,
-        FallbackWindows::Unbounded | FallbackWindows::Auto => None,
+    let (rt_fallback, pending_fallback_rt) = match fallback {
+        _ if !windows_unbounded(n_train) => (None, None),
+        FallbackWindows::Unbounded | FallbackWindows::Auto => (None, None),
         FallbackWindows::Refuse => anyhow::bail!(
             "rt-im-train: {seed_psms} gives {n_train} target anchor(s), fewer than the two a \
              retention-time calibration needs, and rt_im_train.fallback_windows = refuse, so \
@@ -1448,15 +1486,20 @@ fn fit_anchors(
              docs/17_troubleshooting.md, \"Seed: no confident targets\"."
         ),
         FallbackWindows::Library => {
-            let m = library_range_map(lib_irt, &s_rt, cfg.fallback_rt_gradient_fraction);
-            if m.is_none() {
-                warn!(
-                    "rt-im-train: fallback_windows = library, but there is no library iRT to \
-                     map (a grouped run reads its anchors from the seed), or it or the seed's \
-                     retention times have no spread; the RT windows stay unbounded"
-                );
+            if lib_irt.is_empty() && matches!(join, CidJoin::Unused) {
+                let sp = p01_p99(s_rt.iter().copied().filter(|v| v.is_finite()).collect());
+                (None, sp)
+            } else {
+                let m = library_range_map(lib_irt, &s_rt, cfg.fallback_rt_gradient_fraction);
+                if m.is_none() {
+                    warn!(
+                        "rt-im-train: fallback_windows = library, but there is no library iRT to \
+                         map (a grouped run reads its anchors from the seed), or it or the seed's \
+                         retention times have no spread; the RT windows stay unbounded"
+                    );
+                }
+                (m, None)
             }
-            m
         }
     };
     // The ion-mobility calibration, on a seed with 1/K0 only.
@@ -1547,6 +1590,7 @@ fn fit_anchors(
         im_reported,
         n_rt_outliers_removed,
         rt_fallback,
+        pending_fallback_rt,
         empirical_curve: None,
         empirical_rt_info: None,
     };
@@ -1640,6 +1684,9 @@ fn fit_anchors(
                      library)"
                 );
                 (Some(m.half_width), FALLBACK_LIBRARY_STATUS.to_string())
+            }
+            None if fit.pending_fallback_rt.is_some() => {
+                (None, INSUFFICIENT_ANCHORS_STATUS.to_string())
             }
             None => {
                 warn!(
@@ -1823,10 +1870,22 @@ fn write_windows(
     fit: &RtFit,
     p: &ApplyParams,
     lib: LibraryRows,
+    deferred_fallback: Option<LibraryRangeMap>,
     t0: Instant,
     keep_windows: bool,
 ) -> Result<(Written, Option<RtWindows>)> {
-    // Apply to every library candidate, streamed: each 65,536-row chunk of the window
+    let rt_fallback = deferred_fallback.as_ref().or(fit.rt_fallback.as_ref());
+    let calibration_available = fit.calibration_available || deferred_fallback.is_some();
+    let slope_val = deferred_fallback.as_ref().map_or(fit.slope, |m| m.slope);
+    let intercept_val = deferred_fallback
+        .as_ref()
+        .map_or(fit.intercept, |m| m.intercept);
+    let w_rt = deferred_fallback
+        .as_ref()
+        .map_or(fit.w_rt, |m| Some(m.half_width));
+    let status = deferred_fallback
+        .as_ref()
+        .map_or(fit.status.as_str(), |_| FALLBACK_LIBRARY_STATUS);
     // table is computed and written before the next, through the same writer and the same
     // chunk sequence `write_table` uses, so the file is byte-identical to writing the seven
     // whole columns at once. Holding them whole was 76 bytes per candidate (three
@@ -1918,17 +1977,21 @@ fn write_windows(
             if !usable_irt {
                 n_nonfinite_irt += 1;
             }
-            let calibrated_rt = (fit.calibration_available && usable_irt)
-                .then(|| fit.predict(irt[i] as f64) + shift.as_ref().map_or(0.0, |s| s[i]));
+            let calibrated_rt = (calibration_available && usable_irt).then(|| {
+                let pred = if let Some(m) = &deferred_fallback {
+                    m.slope * irt[i] as f64 + m.intercept
+                } else {
+                    fit.predict(irt[i] as f64)
+                };
+                pred + shift.as_ref().map_or(0.0, |s| s[i])
+            });
             let width = calibrated_rt.map(|cal| match &fit.adaptive {
                 Some((rt_min, span, widths)) => {
                     let nb = widths.len();
                     let frac = ((cal - rt_min) / span).clamp(0.0, 0.999_999);
                     widths[(frac * nb as f64) as usize]
                 }
-                None => fit
-                    .w_rt
-                    .expect("available RT calibration requires a bounded window"),
+                None => w_rt.expect("available RT calibration requires a bounded window"),
             });
             let (cal, lo, hi) = match (&fit.local, calibrated_rt) {
                 (Some(lw), Some(c)) => {
@@ -1999,11 +2062,11 @@ fn write_windows(
     })?;
     let rows = windows.rows;
 
-    let method = if !fit.calibration_available {
+    let method = if !calibration_available {
         "unavailable"
     } else if fit.empirical_curve.is_some() {
         "empirical_pass1"
-    } else if fit.rt_fallback.is_some() {
+    } else if rt_fallback.is_some() {
         "library_range"
     } else if fit.use_loess {
         "loess"
@@ -2011,14 +2074,12 @@ fn write_windows(
         "linear"
     };
     let slope_report =
-        (fit.calibration_available && fit.empirical_curve.is_none()).then_some(fit.slope);
+        (calibration_available && fit.empirical_curve.is_none()).then_some(slope_val);
     let intercept_report =
-        (fit.calibration_available && fit.empirical_curve.is_none()).then_some(fit.intercept);
+        (calibration_available && fit.empirical_curve.is_none()).then_some(intercept_val);
     let (rt_residual_median_s, rt_residual_abs_median_s, rt_residual_mad_s) = fit.residuals;
     let holdout_sizing = &fit.holdout_sizing;
     let holdout_frac = fit.holdout_frac;
-    let w_rt = fit.w_rt;
-    let status = fit.status.as_str();
     let n_train = fit.n_train;
 
     // cal.json
@@ -2068,7 +2129,7 @@ fn write_windows(
     }
     // Only under `fallback_windows = library` on a run without anchors, so every other
     // `cal.json` is unchanged.
-    if let Some(m) = &fit.rt_fallback {
+    if let Some(m) = rt_fallback {
         cal_json["rt_fallback"] = json!({
             "mode": "library",
             "fallback_windows": p.cfg.fallback_windows.as_str(),
@@ -2210,7 +2271,7 @@ fn write_windows(
         report.written(),
         kept.and_then(|b| b.finish(p.library_precursors, p.out_windows))
             .map(|w| RtWindows {
-                library_fallback: fit.rt_fallback.is_some(),
+                library_fallback: rt_fallback.is_some(),
                 ..w
             }),
     ))

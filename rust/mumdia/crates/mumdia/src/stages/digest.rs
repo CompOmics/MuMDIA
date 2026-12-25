@@ -5,6 +5,7 @@
 //! (docs/14_build_test_deploy_gotchas.md).
 
 use std::collections::{HashMap, HashSet};
+use std::io::BufRead;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -21,12 +22,126 @@ use tracing::{info, warn};
 /// Proteins digested in parallel before their peptides are merged in FASTA order: bounds
 /// the enumerated peptides held at once (a semi-specific human protein gives thousands).
 const DIGEST_BLOCK_PROTEINS: usize = 256;
+const FASTA_BUF_BYTES: usize = 256 << 10; // 256 KiB BufReader
 
 /// A bounded retry count keeps decoy construction deterministic and prevents a
 /// pathological low-complexity peptide from looping forever. If no collision-free
 /// permutation exists, the target/decoy pair is dropped together so the emitted
 /// library retains a one-to-one target-decoy population.
 const MAX_DECOY_ATTEMPTS: usize = 64;
+
+/// Stream a FASTA file one record at a time using one reusable line buffer and
+/// one reusable sequence buffer.
+///
+/// Callback arguments: `(accession, header_after_gt, uppercased_seq_bytes)`.
+/// - `accession`: first whitespace-delimited token of `header_after_gt` (non-empty;
+///   bails with 1-based line number on empty headers).
+/// - `header_after_gt`: raw line after `>` with trailing `\r`/`\n` stripped,
+///   validated as UTF-8; directly accepted by
+///   `crate::protein_annotations::from_fasta_header`.
+/// - `uppercased_seq_bytes`: concatenated trimmed sequence lines with ASCII
+///   lowercase letters uppercased in place (UTF-8 validated on any non-ASCII line).
+///
+/// Preserves UTF-8 BOM stripping on line 1, headerless-line warning at EOF,
+/// CRLF/`\n`/no-trailing-newline handling, and empty-sequence records.
+pub(crate) fn for_each_fasta_record(
+    path: &str,
+    mut on_record: impl FnMut(&str, &str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let file = std::fs::File::open(path).with_context(|| format!("reading fasta {path}"))?;
+    let reader = std::io::BufReader::with_capacity(FASTA_BUF_BYTES, file);
+    for_each_fasta_reader(reader, &mut on_record).with_context(|| format!("reading fasta {path}"))
+}
+
+fn for_each_fasta_reader(
+    mut reader: impl BufRead,
+    on_record: &mut impl FnMut(&str, &str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut cur_acc = String::new();
+    let mut cur_header = String::new();
+    let mut cur_seq: Vec<u8> = Vec::new();
+    let mut headerless = 0usize;
+    let mut line_no = 0usize;
+
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        let mut line = line_buf.as_slice();
+        if line_no == 1 {
+            // A UTF-8 byte order mark, which Windows editors write: with it the first line
+            // does not start with `>`, so the first protein's sequence would be read under
+            // no accession and dropped at the second header.
+            if let Some(rest) = line.strip_prefix(b"\xEF\xBB\xBF") {
+                line = rest;
+            }
+        }
+        if let Some(rest) = line.strip_suffix(b"\n") {
+            line = rest;
+        }
+        if let Some(rest) = line.strip_suffix(b"\r") {
+            line = rest;
+        }
+        if let Some(after_gt) = line.strip_prefix(b">") {
+            if !cur_acc.is_empty() {
+                on_record(&cur_acc, &cur_header, &cur_seq)?;
+            }
+            let header = std::str::from_utf8(after_gt)
+                .with_context(|| format!("line {line_no}: FASTA header is not valid UTF-8"))?;
+            let acc = header.split_whitespace().next().unwrap_or("");
+            // A header without an accession has no name to report its protein under.
+            if acc.is_empty() {
+                anyhow::bail!(
+                    "line {line_no}: a '>' header without an accession; every protein needs a name"
+                );
+            }
+            cur_acc.clear();
+            cur_acc.push_str(acc);
+            cur_header.clear();
+            cur_header.push_str(header);
+            cur_seq.clear();
+        } else if cur_acc.is_empty() {
+            // Before the first header: nothing to attach it to.
+            let is_non_empty = if line.is_ascii() && !line.contains(&0x0B) {
+                !line.trim_ascii().is_empty()
+            } else {
+                !std::str::from_utf8(line)
+                    .with_context(|| format!("line {line_no}: FASTA line is not valid UTF-8"))?
+                    .trim()
+                    .is_empty()
+            };
+            headerless += usize::from(is_non_empty);
+        } else if line.is_ascii() && !line.contains(&0x0B) {
+            // FASTA sequence case is not biologically meaningful. Normalizing here avoids
+            // silently discarding otherwise valid lowercase proteins in `digest_spans`.
+            let trimmed = line.trim_ascii();
+            let start = cur_seq.len();
+            cur_seq.extend_from_slice(trimmed);
+            cur_seq[start..].make_ascii_uppercase();
+        } else {
+            let s = std::str::from_utf8(line)
+                .with_context(|| format!("line {line_no}: FASTA sequence is not valid UTF-8"))?;
+            let trimmed = s.trim();
+            let start = cur_seq.len();
+            cur_seq.extend_from_slice(trimmed.as_bytes());
+            cur_seq[start..].make_ascii_uppercase();
+        }
+    }
+    if !cur_acc.is_empty() {
+        on_record(&cur_acc, &cur_header, &cur_seq)?;
+    }
+    if headerless > 0 {
+        warn!(
+            lines = headerless,
+            "fasta: text before the first '>' header was ignored"
+        );
+    }
+    Ok(())
+}
 
 /// Parse a FASTA file into (accession, sequence) pairs.
 pub fn read_fasta(path: &str) -> Result<Vec<(String, String)>> {

@@ -38,12 +38,17 @@
 //! (the `UNASSIGNED` group of an imported library) has empty cells.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::BufRead;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use arrow::datatypes::DataType;
-use mumdia_io::table::{write_table, Col, StrBatch, StrInterner, TableFile};
+use arrow::array::{ArrayRef, StringBuilder};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+use mumdia_io::table::{
+    BatchWriter, StrBatch, StrInterner, TableFile, WriteOptions, WRITE_TABLE_CHUNK_ROWS,
+};
 
 /// The table's file name, beside a library's precursor table and in an output directory.
 pub const FILE_NAME: &str = "protein_annotations.parquet";
@@ -125,40 +130,87 @@ pub fn from_fasta_header(header: &str) -> Option<(String, Annotation)> {
 /// Write the annotation table of every protein of `fasta` to `out`, one row per header key
 /// (the first header of a repeated key wins), ascending by key. Returns the row count.
 pub fn write_from_fasta(fasta: &str, out: &str) -> Result<u64> {
-    let f = std::fs::File::open(fasta).with_context(|| format!("reading fasta {fasta}"))?;
     let mut rows: BTreeMap<String, Annotation> = BTreeMap::new();
-    for line in std::io::BufReader::new(f).lines() {
-        let line = line.with_context(|| format!("reading fasta {fasta}"))?;
-        if let Some(h) = line.strip_prefix('>') {
-            if let Some((key, a)) = from_fasta_header(h) {
-                rows.entry(key).or_insert(a);
-            }
+    crate::stages::digest::for_each_fasta_record(fasta, |_acc, header_after_gt, _seq_bytes| {
+        if let Some((key, a)) = from_fasta_header(header_after_gt) {
+            rows.entry(key).or_insert(a);
         }
-    }
+        Ok(())
+    })?;
     write(&rows, out)
 }
 
 /// Write `rows` as the annotation table at `out` (keys ascend, as a `BTreeMap` iterates).
 pub fn write(rows: &BTreeMap<String, Annotation>, out: &str) -> Result<u64> {
-    let mut cols: [Vec<String>; 5] = Default::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("protein", DataType::Utf8, false),
+        Field::new("protein_ids", DataType::Utf8, false),
+        Field::new("protein_names", DataType::Utf8, false),
+        Field::new("genes", DataType::Utf8, false),
+        Field::new("description", DataType::Utf8, false),
+    ]));
+    let mut writer = BatchWriter::with_options(out, schema.clone(), WriteOptions::new())?;
+    let init_cap = rows.len().min(WRITE_TABLE_CHUNK_ROWS);
+    let mut builders = [
+        StringBuilder::with_capacity(init_cap, init_cap * 16),
+        StringBuilder::with_capacity(init_cap, init_cap * 16),
+        StringBuilder::with_capacity(init_cap, init_cap * 16),
+        StringBuilder::with_capacity(init_cap, init_cap * 8),
+        StringBuilder::with_capacity(init_cap, init_cap * 16),
+    ];
+    let mut byte_lens = [0usize; 5];
+    let mut chunk_rows = 0usize;
+    let max_bytes = i32::MAX as usize;
+
+    let flush = |writer: &mut BatchWriter,
+                 builders: &mut [StringBuilder; 5],
+                 byte_lens: &mut [usize; 5],
+                 chunk_rows: &mut usize|
+     -> Result<()> {
+        let cols: Vec<ArrayRef> = builders
+            .iter_mut()
+            .map(|b| Arc::new(b.finish()) as ArrayRef)
+            .collect();
+        let batch = RecordBatch::try_new(schema.clone(), cols)
+            .with_context(|| format!("building protein annotations batch for {out}"))?;
+        writer.write(&batch)?;
+        *byte_lens = [0; 5];
+        *chunk_rows = 0;
+        Ok(())
+    };
+
     for (k, a) in rows {
-        cols[0].push(k.clone());
-        cols[1].push(a.protein_ids.clone());
-        cols[2].push(a.protein_names.clone());
-        cols[3].push(a.genes.clone());
-        cols[4].push(a.description.clone());
+        let vals = [
+            k.as_str(),
+            a.protein_ids.as_str(),
+            a.protein_names.as_str(),
+            a.genes.as_str(),
+            a.description.as_str(),
+        ];
+        for (j, v) in vals.iter().enumerate() {
+            if v.len() > max_bytes {
+                bail!("{out}: annotation value in column {j} exceeds {max_bytes} bytes");
+            }
+        }
+        let overflows = chunk_rows >= WRITE_TABLE_CHUNK_ROWS
+            || vals
+                .iter()
+                .zip(byte_lens.iter())
+                .any(|(v, &cur)| cur.saturating_add(v.len()) > max_bytes);
+        if chunk_rows > 0 && overflows {
+            flush(&mut writer, &mut builders, &mut byte_lens, &mut chunk_rows)?;
+        }
+        for (j, v) in vals.iter().enumerate() {
+            builders[j].append_value(v);
+            byte_lens[j] += v.len();
+        }
+        chunk_rows += 1;
     }
-    let [p, i, n, g, d] = cols;
-    write_table(
-        out,
-        vec![
-            Col::Str("protein".into(), p),
-            Col::Str("protein_ids".into(), i),
-            Col::Str("protein_names".into(), n),
-            Col::Str("genes".into(), g),
-            Col::Str("description".into(), d),
-        ],
-    )
+    // Always write at least one batch (0 rows when empty) to preserve the 5-column schema.
+    if chunk_rows > 0 || rows.is_empty() {
+        flush(&mut writer, &mut builders, &mut byte_lens, &mut chunk_rows)?;
+    }
+    writer.close()
 }
 
 /// Whether the precursor table `t` carries the library annotation columns
@@ -281,9 +333,9 @@ pub fn from_library(t: &TableFile) -> Result<BTreeMap<String, Annotation>> {
             }
         }
     }
-    let mut rows: BTreeMap<String, Annotation> = BTreeMap::new();
+    let mut by_prot: BTreeMap<&str, [DedupField<'_>; 3]> = BTreeMap::new();
     for [p, i, n, g] in order {
-        let protein = &interners[1].values()[p as usize];
+        let protein = interners[1].values()[p as usize].as_str();
         let (ids, names, genes) = (
             interners[2].values()[i as usize].as_str(),
             interners[3].values()[n as usize].as_str(),
@@ -292,38 +344,104 @@ pub fn from_library(t: &TableFile) -> Result<BTreeMap<String, Annotation>> {
         if protein.is_empty() || (ids.is_empty() && names.is_empty() && genes.is_empty()) {
             continue;
         }
-        match rows.get_mut(protein) {
-            Some(a) => {
-                a.protein_ids = join_unique([a.protein_ids.as_str(), ids]);
-                a.protein_names = join_unique([a.protein_names.as_str(), names]);
-                a.genes = join_unique([a.genes.as_str(), genes]);
-            }
-            None => {
-                rows.insert(
-                    protein.clone(),
-                    Annotation {
-                        protein_ids: join_unique([ids]),
-                        protein_names: join_unique([names]),
-                        genes: join_unique([genes]),
-                        description: String::new(),
-                    },
-                );
+        let acc = by_prot.entry(protein).or_default();
+        acc[0].push_split(ids);
+        acc[1].push_split(names);
+        acc[2].push_split(genes);
+    }
+    let rows = by_prot
+        .into_iter()
+        .map(|(protein, [d0, d1, d2])| {
+            (
+                protein.to_owned(),
+                Annotation {
+                    protein_ids: d0.finish(),
+                    protein_names: d1.finish(),
+                    genes: d2.finish(),
+                    description: String::new(),
+                },
+            )
+        })
+        .collect();
+    Ok(rows)
+}
+
+const LINEAR_UNIQUE_THRESHOLD: usize = 16;
+#[allow(dead_code)] // Used by follow-up engine PRs
+const ANNOTATION_CACHE_MAX_BYTES: usize = 64 << 20;
+
+/// Deduplicates `;`-separated tokens in exact first-occurrence order directly into `out`.
+/// Uses a linear scan over `small` for <= 16 distinct tokens, spilling to `set` for O(k)
+/// worst-case behavior on large protein families.
+#[derive(Default)]
+struct DedupField<'a> {
+    out: String,
+    small: Vec<&'a str>,
+    set: Option<HashSet<&'a str>>,
+}
+
+impl<'a> DedupField<'a> {
+    #[allow(dead_code)] // Used by follow-up engine PRs
+    fn clear(&mut self) {
+        self.out.clear();
+        self.small.clear();
+        if let Some(s) = &mut self.set {
+            if s.capacity() > 4096 {
+                self.set = None;
+            } else {
+                s.clear();
             }
         }
     }
-    Ok(rows)
+
+    fn push_split(&mut self, s: &'a str) {
+        for v in s.split(';') {
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            let is_new = match &mut self.set {
+                Some(set) => set.insert(v),
+                None => {
+                    if self.small.contains(&v) {
+                        false
+                    } else if self.small.len() < LINEAR_UNIQUE_THRESHOLD {
+                        self.small.push(v);
+                        true
+                    } else {
+                        let mut set: HashSet<&'a str> = self.small.iter().copied().collect();
+                        set.insert(v);
+                        self.small.clear();
+                        self.set = Some(set);
+                        true
+                    }
+                }
+            };
+            if is_new {
+                if !self.out.is_empty() {
+                    self.out.push(';');
+                }
+                self.out.push_str(v);
+            }
+        }
+    }
+
+    fn push_items(&mut self, items: impl IntoIterator<Item = &'a str>) {
+        for s in items {
+            self.push_split(s);
+        }
+    }
+
+    fn finish(self) -> String {
+        self.out
+    }
 }
 
 /// `items`, each non-empty value once, in first-occurrence order, `;`-joined.
 fn join_unique<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
-    let mut seen: Vec<&str> = Vec::new();
-    for v in items.into_iter().flat_map(|s| s.split(';')) {
-        let v = v.trim();
-        if !v.is_empty() && !seen.contains(&v) {
-            seen.push(v);
-        }
-    }
-    seen.join(";")
+    let mut d = DedupField::default();
+    d.push_items(items);
+    d.finish()
 }
 
 /// A cell for a TSV: tabs and line breaks would split the row, so they become spaces. The
@@ -379,25 +497,56 @@ impl ProteinAnnotations {
                 );
             }
         }
-        let key = t.str("protein")?;
-        let ids = t.str("protein_ids")?;
-        let names = t.str("protein_names")?;
-        let genes = t.str("genes")?;
-        let mut rows: HashMap<String, Annotation> = HashMap::with_capacity(key.len());
-        for (((k, i), n), g) in key.into_iter().zip(ids).zip(names).zip(genes) {
-            match rows.get_mut(&k) {
-                Some(a) => {
-                    a.protein_ids = join_unique([a.protein_ids.as_str(), i.as_str()]);
-                    a.protein_names = join_unique([a.protein_names.as_str(), n.as_str()]);
-                    a.genes = join_unique([a.genes.as_str(), g.as_str()]);
-                }
-                None => {
+        enum RowSlots {
+            One(usize),
+            Many(Vec<usize>),
+        }
+        let mut key = t.str("protein")?;
+        let mut ids = t.str("protein_ids")?;
+        let mut names = t.str("protein_names")?;
+        let mut genes = t.str("genes")?;
+        let mut idx: HashMap<&str, RowSlots> = HashMap::with_capacity(key.len());
+        for (r, k) in key.iter().enumerate() {
+            idx.entry(k.as_str())
+                .and_modify(|slot| match slot {
+                    RowSlots::One(first) => {
+                        let first = *first;
+                        *slot = RowSlots::Many(vec![first, r]);
+                    }
+                    RowSlots::Many(rs) => rs.push(r),
+                })
+                .or_insert(RowSlots::One(r));
+        }
+        let slots: Vec<RowSlots> = idx.into_values().collect();
+        let mut rows: HashMap<String, Annotation> = HashMap::with_capacity(slots.len());
+        for slot in slots {
+            match slot {
+                RowSlots::One(r) => {
                     rows.insert(
-                        k,
+                        std::mem::take(&mut key[r]),
                         Annotation {
-                            protein_ids: i,
-                            protein_names: n,
-                            genes: g,
+                            protein_ids: std::mem::take(&mut ids[r]),
+                            protein_names: std::mem::take(&mut names[r]),
+                            genes: std::mem::take(&mut genes[r]),
+                            description: String::new(),
+                        },
+                    );
+                }
+                RowSlots::Many(rs) => {
+                    let mut d0 = DedupField::default();
+                    let mut d1 = DedupField::default();
+                    let mut d2 = DedupField::default();
+                    for &r in &rs {
+                        d0.push_split(ids[r].as_str());
+                        d1.push_split(names[r].as_str());
+                        d2.push_split(genes[r].as_str());
+                    }
+                    rows.insert(
+                        std::mem::take(&mut key[rs[0]]),
+                        Annotation {
+                            protein_ids: d0.finish(),
+                            protein_names: d1.finish(),
+                            genes: d2.finish(),
                             description: String::new(),
                         },
                     );
@@ -440,6 +589,39 @@ impl ProteinAnnotations {
         }
     }
 
+    /// Write the three cells [`TSV_HEADER`] names, each with its leading tab, directly to `w`.
+    pub fn write_cells(&self, w: &mut impl std::io::Write, protein: &str) -> std::io::Result<()> {
+        if let Some(a) = self.rows.get(protein) {
+            return write!(
+                w,
+                "\t{}\t{}\t{}",
+                tsv_safe(&a.protein_ids),
+                tsv_safe(&a.protein_names),
+                tsv_safe(&a.genes)
+            );
+        }
+        if !protein.contains(';') {
+            return w.write_all(b"\t\t\t");
+        }
+        let mut d0 = DedupField::default();
+        let mut d1 = DedupField::default();
+        let mut d2 = DedupField::default();
+        for m in protein.split(';') {
+            if let Some(a) = self.rows.get(m.trim()) {
+                d0.push_split(a.protein_ids.as_str());
+                d1.push_split(a.protein_names.as_str());
+                d2.push_split(a.genes.as_str());
+            }
+        }
+        write!(
+            w,
+            "\t{}\t{}\t{}",
+            tsv_safe(&d0.out),
+            tsv_safe(&d1.out),
+            tsv_safe(&d2.out)
+        )
+    }
+
     /// The three cells [`TSV_HEADER`] names, each with its leading tab.
     pub fn cells(&self, protein: &str) -> String {
         let a = self.lookup(protein);
@@ -449,6 +631,83 @@ impl ProteinAnnotations {
             tsv_safe(&a.protein_names),
             tsv_safe(&a.genes)
         )
+    }
+}
+
+/// Bounded memo cache for `;`-joined multi-protein annotation cells across report TSVs.
+#[allow(dead_code)] // Used by follow-up engine PRs
+pub(crate) struct AnnotationCache<'a> {
+    ann: &'a ProteinAnnotations,
+    multi: HashMap<String, String>,
+    bytes: usize,
+    max_bytes: usize,
+    buf: String,
+    dedup: [DedupField<'a>; 3],
+}
+
+#[allow(dead_code)] // Used by follow-up engine PRs
+impl<'a> AnnotationCache<'a> {
+    pub(crate) fn new(ann: &'a ProteinAnnotations) -> Self {
+        Self::with_max_bytes(ann, ANNOTATION_CACHE_MAX_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(ann: &'a ProteinAnnotations, max_bytes: usize) -> Self {
+        Self {
+            ann,
+            multi: HashMap::new(),
+            bytes: 0,
+            max_bytes,
+            buf: String::new(),
+            dedup: Default::default(),
+        }
+    }
+
+    pub(crate) fn write_cells(
+        &mut self,
+        w: &mut impl std::io::Write,
+        protein: &str,
+    ) -> std::io::Result<()> {
+        if let Some(a) = self.ann.rows.get(protein) {
+            return write!(
+                w,
+                "\t{}\t{}\t{}",
+                tsv_safe(&a.protein_ids),
+                tsv_safe(&a.protein_names),
+                tsv_safe(&a.genes)
+            );
+        }
+        if !protein.contains(';') {
+            return w.write_all(b"\t\t\t");
+        }
+        if let Some(cached) = self.multi.get(protein) {
+            return w.write_all(cached.as_bytes());
+        }
+        for d in &mut self.dedup {
+            d.clear();
+        }
+        self.buf.clear();
+        for m in protein.split(';') {
+            if let Some(a) = self.ann.rows.get(m.trim()) {
+                self.dedup[0].push_split(a.protein_ids.as_str());
+                self.dedup[1].push_split(a.protein_names.as_str());
+                self.dedup[2].push_split(a.genes.as_str());
+            }
+        }
+        write!(
+            self.buf,
+            "\t{}\t{}\t{}",
+            tsv_safe(&self.dedup[0].out),
+            tsv_safe(&self.dedup[1].out),
+            tsv_safe(&self.dedup[2].out)
+        )
+        .expect("writing to String cannot fail");
+        w.write_all(self.buf.as_bytes())?;
+        let add = protein.len().saturating_add(self.buf.len());
+        if self.bytes.saturating_add(add) <= self.max_bytes {
+            self.multi.insert(protein.to_owned(), self.buf.clone());
+            self.bytes += add;
+        }
+        Ok(())
     }
 }
 
@@ -659,6 +918,7 @@ fn publish_from(src: &str, out_dir: &str) -> Result<(String, u64, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mumdia_io::table::{write_table, Col};
 
     fn tmp(name: &str) -> String {
         let d = std::env::temp_dir().join(format!("mumdia_pa_{}_{name}", std::process::id()));
@@ -1086,5 +1346,222 @@ mod tests {
         let gap = missing_gap(&plain);
         assert_eq!(gap.lib_precursors, plain);
         assert_eq!(gap.warning, w);
+    }
+
+    #[test]
+    fn dedup_field_spills_past_16_preserving_first_occurrence_order() {
+        let mut tokens: Vec<String> = Vec::new();
+        for i in 0..220 {
+            tokens.push(format!("T{i:03}"));
+            if i % 5 == 0 {
+                tokens.push(format!("T{:03}", i / 5));
+            }
+            if i % 7 == 0 {
+                tokens.push("  ".into());
+            }
+        }
+        let chunk_a = format!(" ;  ; {} ; ", tokens[..120].join(" ; "));
+        let chunk_b = format!(";{};  ;", tokens[120..].join(";"));
+        let mut expected: Vec<&str> = Vec::new();
+        for s in [chunk_a.as_str(), chunk_b.as_str()] {
+            for v in s.split(';') {
+                let v = v.trim();
+                if !v.is_empty() && !expected.contains(&v) {
+                    expected.push(v);
+                }
+            }
+        }
+        let got = join_unique([chunk_a.as_str(), chunk_b.as_str()]);
+        assert_eq!(got, expected.join(";"));
+    }
+
+    #[test]
+    fn load_keeps_single_row_verbatim_and_merges_multi_row_duplicates_in_o_k() {
+        let d = tmp("load_dedup");
+        let path = format!("{d}/{FILE_NAME}");
+        let mut keys = vec!["SINGLE".to_string()];
+        let mut ids = vec!["P1; P2; P1;;".to_string()];
+        let mut names = vec![" N1;;N1 ".to_string()];
+        let mut genes = vec!["G1; G2;".to_string()];
+        let mut expected_ids: Vec<String> = Vec::new();
+        for r in 0..30 {
+            keys.push("MULTI".into());
+            let row_ids: Vec<String> = (r..r + 25).map(|i| format!("ID{i:02}")).collect();
+            let joined = format!(" {} ; ; {} ", row_ids.join(";"), row_ids[0]);
+            for v in joined.split(';') {
+                let v = v.trim();
+                if !v.is_empty() && !expected_ids.iter().any(|x| x == v) {
+                    expected_ids.push(v.to_string());
+                }
+            }
+            ids.push(joined);
+            names.push(format!("NAME_{}", r % 10));
+            genes.push(if r % 2 == 0 {
+                format!("G_{}", r % 20)
+            } else {
+                String::new()
+            });
+        }
+        write_table(
+            &path,
+            vec![
+                Col::Str("protein".into(), keys),
+                Col::Str("protein_ids".into(), ids),
+                Col::Str("protein_names".into(), names),
+                Col::Str("genes".into(), genes),
+            ],
+        )
+        .unwrap();
+        let ann = ProteinAnnotations::load(&path).unwrap();
+        assert_eq!(ann.cells("SINGLE"), "\tP1; P2; P1;;\t N1;;N1 \tG1; G2;");
+        assert_eq!(ann.lookup("MULTI").protein_ids, expected_ids.join(";"));
+        assert_eq!(
+            ann.lookup("MULTI").protein_names,
+            (0..10)
+                .map(|i| format!("NAME_{i}"))
+                .collect::<Vec<_>>()
+                .join(";")
+        );
+        assert_eq!(
+            ann.lookup("MULTI").genes,
+            (0..20)
+                .step_by(2)
+                .map(|i| format!("G_{i}"))
+                .collect::<Vec<_>>()
+                .join(";")
+        );
+    }
+
+    #[test]
+    fn from_library_merges_many_duplicate_rows_and_preserves_whitespace_only_entry() {
+        let d = tmp("from_lib_dedup");
+        let path = format!("{d}/lib.parquet");
+        let mut labels = Vec::new();
+        let mut prots = Vec::new();
+        let mut ids = Vec::new();
+        let mut names = Vec::new();
+        let mut genes = Vec::new();
+        for r in 0..25 {
+            labels.push("target".to_string());
+            prots.push("HLA_FAM".to_string());
+            ids.push(format!("A{r:02};A{:02}", r + 1));
+            names.push(format!("N{r:02}"));
+            genes.push(format!("G{r:02}"));
+        }
+        // Raw whitespace-only non-empty string passes the non-empty check and yields empty fields.
+        labels.push("target".to_string());
+        prots.push("WS_ONLY".to_string());
+        ids.push(" ; ".to_string());
+        names.push(String::new());
+        genes.push(String::new());
+        write_table(
+            &path,
+            vec![
+                Col::Str("label".into(), labels),
+                Col::Str("protein".into(), prots),
+                Col::Str("protein_ids".into(), ids),
+                Col::Str("protein_names".into(), names),
+                Col::Str("genes".into(), genes),
+            ],
+        )
+        .unwrap();
+        let t = TableFile::open(&path).unwrap();
+        let rows = from_library(&t).unwrap();
+        assert_eq!(
+            rows["HLA_FAM"].protein_ids,
+            (0..26)
+                .map(|i| format!("A{i:02}"))
+                .collect::<Vec<_>>()
+                .join(";")
+        );
+        assert_eq!(rows["WS_ONLY"], Annotation::default());
+    }
+
+    #[test]
+    fn write_cells_and_cache_match_cells_for_direct_multi_missing_and_tsv_unsafe() {
+        let mut rows = BTreeMap::new();
+        for i in 0..100 {
+            rows.insert(
+                format!("P{i:03}"),
+                Annotation {
+                    protein_ids: format!("ID{i:03};ID{:03}", i % 10),
+                    protein_names: format!("NM\t{i}"),
+                    genes: format!("GN\n{i}\r"),
+                    description: "ignored".into(),
+                },
+            );
+        }
+        rows.insert(
+            "A;B".into(),
+            Annotation {
+                protein_ids: "WHOLE".into(),
+                protein_names: "AB".into(),
+                genes: "GAB".into(),
+                description: String::new(),
+            },
+        );
+        let ann = ProteinAnnotations::from_rows(rows);
+        let mut cache = AnnotationCache::new(&ann);
+        let mut tiny_cache = AnnotationCache::with_max_bytes(&ann, 0);
+        let big_group = (0..100)
+            .map(|i| format!("P{i:03}"))
+            .chain(["MISSING".to_string(), "P001".to_string()])
+            .collect::<Vec<_>>()
+            .join(";");
+        for key in [
+            "P001",
+            "A;B",
+            "UNASSIGNED",
+            "",
+            "P001;P002;P001",
+            &big_group,
+        ] {
+            let want = ann.cells(key);
+            let mut b1 = Vec::new();
+            ann.write_cells(&mut b1, key).unwrap();
+            let mut b2 = Vec::new();
+            cache.write_cells(&mut b2, key).unwrap();
+            let mut b3 = Vec::new();
+            cache.write_cells(&mut b3, key).unwrap();
+            let mut b4 = Vec::new();
+            tiny_cache.write_cells(&mut b4, key).unwrap();
+            assert_eq!(String::from_utf8(b1).unwrap(), want, "write_cells {key}");
+            assert_eq!(String::from_utf8(b2).unwrap(), want, "cache miss {key}");
+            assert_eq!(String::from_utf8(b3).unwrap(), want, "cache hit {key}");
+            assert_eq!(String::from_utf8(b4).unwrap(), want, "capped cache {key}");
+        }
+        assert_eq!(tiny_cache.bytes, 0);
+    }
+
+    #[test]
+    fn write_empty_preserves_schema_and_write_from_fasta_strips_utf8_bom() {
+        let d = tmp("stream_write");
+        let empty_out = format!("{d}/empty.parquet");
+        let empty: BTreeMap<String, Annotation> = BTreeMap::new();
+        assert_eq!(write(&empty, &empty_out).unwrap(), 0);
+        let t = TableFile::open(&empty_out).unwrap();
+        assert_eq!(t.nrows, 0);
+        assert_eq!(
+            t.column_names(),
+            vec![
+                "protein",
+                "protein_ids",
+                "protein_names",
+                "genes",
+                "description"
+            ]
+        );
+
+        let fasta = format!("{d}/bom.fasta");
+        std::fs::write(
+            &fasta,
+            "\u{feff}>sp|P1|A_HUMAN Alpha OS=Homo sapiens GN=GA\r\nPEPTIDEK\r\n\
+             >sp|P1|A_HUMAN Second GN=GB\r\nMYPEPTIDER\r\n",
+        )
+        .unwrap();
+        let bom_out = format!("{d}/bom.parquet");
+        assert_eq!(write_from_fasta(&fasta, &bom_out).unwrap(), 1);
+        let ann = ProteinAnnotations::load(&bom_out).unwrap();
+        assert_eq!(ann.cells("sp|P1|A_HUMAN"), "\tP1\tA_HUMAN\tGA");
     }
 }
