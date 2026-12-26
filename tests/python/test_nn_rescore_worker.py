@@ -697,7 +697,7 @@ def _raw_handoff_of(tmp_path, features, version=1):
     n = tbl.num_rows
     mat = np.empty((n, len(feats)), np.float32)
     for j, c in enumerate(feats):
-        mat[:, j] = tbl.column(c).to_numpy(zero_copy_only=False)
+        mat[:, j] = tbl.column(c).combine_chunks().to_numpy(zero_copy_only=False)
     stem = "identity"
     np.save(tmp_path / (stem + ".features.f32.npy"), mat)
     pq.write_table(tbl.select(list(_HANDOFF_META)), str(tmp_path / (stem + ".features.meta.parquet")))
@@ -769,7 +769,8 @@ def test_a_raw_handoff_of_another_version_is_refused(tmp_path):
     # Without flush-to-zero in this process, f12's subnormal range is not one value.
     assert mod.raw_constant_columns(info, info["features"]) == ["f07"]
     desc = json.loads(raw.read_text(encoding="utf-8"))
-    for key, value, message in [("version", 2, "version 2"),
+    for key, value, message in [("version", 99, "version 99"),
+                                ("version", 3, "version 3"),
                                 ("format", "something-else", "not a raw rescore handoff"),
                                 ("rows", n + 1, "expected a C-order")]:
         bad = dict(desc, **{key: value})
@@ -1245,3 +1246,1353 @@ def test_an_in_place_raw_handoff_scores_as_the_copied_one(torch_available, tmp_p
     assert "standardising the raw matrix in place" in stdout, stdout
     _assert_same_scores(ref, new, n, "the in-place raw handoff (%s)" % mode)
     assert not [p.name for p in tmp_path.iterdir() if p.name.endswith(".feat.mm")]
+
+
+def test_parallel_threads_accepts_auto_and_rejects_invalid(monkeypatch):
+    """`resolve_parallel_threads` accepts unset/empty/`auto` and rejects invalid values."""
+    w = _import_worker()
+    for raw in (None, "", "   ", "auto", "AUTO", "  Auto  "):
+        if raw is None:
+            monkeypatch.delenv("MUMDIA_NN_PARALLEL_THREADS", raising=False)
+        else:
+            monkeypatch.setenv("MUMDIA_NN_PARALLEL_THREADS", raw)
+        assert w.resolve_parallel_threads(8) == 8
+        assert w.resolve_parallel_threads(0) == 1
+    for raw, want in (("1", 1), ("4", 4), ("4.0", 4), ("0", 1)):
+        monkeypatch.setenv("MUMDIA_NN_PARALLEL_THREADS", raw)
+        assert w.resolve_parallel_threads(8) == want
+    for bad in ("inf", "-inf", "nan", "eight"):
+        monkeypatch.setenv("MUMDIA_NN_PARALLEL_THREADS", bad)
+        with pytest.raises(ValueError, match="MUMDIA_NN_PARALLEL_THREADS"):
+            w.resolve_parallel_threads(8)
+    monkeypatch.setenv("MUMDIA_NN_PARALLEL_THREADS", "auto")
+    monkeypatch.setattr(w, "performance_cores", lambda: None)
+    monkeypatch.setattr(w, "physical_cores", lambda: 16)
+    monkeypatch.setattr(w, "available_ram_bytes", lambda: 256 * 1024 ** 3)
+    workers, threads, sizing = w.resolve_parallel_plan(
+        -1, 3, 8, 1_000_000, 377, 3, 8, "cpu")
+    assert workers == 2 and threads == 8 and "MUMDIA_NN_PARALLEL=auto:" in sizing
+    assert w.resolve_parallel_plan(0, 3, 8, 1_000_000, 377, 3, 8, "cpu") == (0, 0, None)
+
+
+def test_scan_init_features_column_blocked_matches_full_scan_and_caps_block_width(tmp_path):
+    """`scan_init_features` matches `n_targets_at_many` and caps every gathered block."""
+    w = _import_worker()
+    rng = np.random.default_rng(7)
+    n_rows, n_cols = 20_000, 17
+    y = np.zeros(n_rows, dtype=np.float32)
+    y[:4_000] = 1.0
+    rng.shuffle(y)
+    base = rng.standard_normal((n_rows, n_cols), dtype=np.float32)
+    signal = (y * 3.0 + rng.standard_normal(n_rows)).astype(np.float32)
+    # Earlier exact duplicate (col 2 == col 5) verifies lowest-column tie-break;
+    # col 8 mirrors -signal; col 11 has heavy rounding ties.
+    base[:, 5] = signal
+    base[:, 2] = signal
+    base[:, 8] = -signal
+    base[:, 11] = np.round(signal, 0)
+    mirror_pos = np.zeros((n_rows, n_cols), dtype=np.float32)
+    mirror_pos[:, 4] = np.where(y == 1.0, 1.0, -1.0)
+    mirror_tie = np.zeros((n_rows, n_cols), dtype=np.float32)
+    # Symmetric +/-1 values around zero yield identical target counts for both signs.
+    sym = rng.standard_normal(n_rows).astype(np.float32)
+    mirror_tie[:, 3] = sym * (2.0 * (np.arange(n_rows) % 2) - 1.0)
+    zero_sig = np.zeros((n_rows, n_cols), dtype=np.float32)
+
+    mm_path = tmp_path / "init_scan.mm"
+    mm = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=base.shape)
+    mm[:] = base
+    mm.flush()
+    row_idx = np.arange(0, n_rows, 2, dtype=np.int64)
+    ysamp = y[row_idx]
+    row_bytes = len(row_idx) * 4
+
+    class _BlockSpy:
+        def __init__(self, arr, max_cols, max_nbytes):
+            self._arr = arr
+            self.shape = arr.shape
+            self.dtype = arr.dtype
+            self.max_cols = max_cols
+            self.max_nbytes = max_nbytes
+            self.calls = 0
+
+        def __getitem__(self, key):
+            blk = self._arr[key]
+            self.calls += 1
+            assert blk.ndim == 2
+            assert blk.shape[1] <= self.max_cols
+            assert blk.nbytes <= self.max_nbytes
+            return blk
+
+    for mat in (base, mm, zero_sig, mirror_pos, mirror_tie):
+        for workers in (1, 3):
+            for topk in (0, 500):
+                want = w.n_targets_at_many(
+                    np.ascontiguousarray(mat[row_idx]), ysamp, 0.05,
+                    topk=topk, workers=workers,
+                )
+                for max_bytes in (512 << 20, row_bytes * 3, row_bytes, 1):
+                    block_cols = max(1, max_bytes // row_bytes)
+                    if len(row_idx) * n_cols * 4 <= max_bytes:
+                        spy_cols, spy_bytes = n_cols, max_bytes
+                    else:
+                        spy_cols = block_cols
+                        spy_bytes = max(max_bytes, row_bytes)
+                    spy = _BlockSpy(mat, spy_cols, spy_bytes)
+                    got = w.scan_init_features(
+                        spy, row_idx, ysamp, 0.05, topk=topk, workers=workers,
+                        max_bytes=max_bytes,
+                    )
+                    assert got == want
+                    assert spy.calls >= 1
+    del mm
+
+
+def test_auto_parallel_processes_per_child_accounts_for_per_row_and_pregather_bounds(
+    monkeypatch,
+):
+    """`per_child` includes per-row arrays and the disjoint init-scan / pregather cap."""
+    w = _import_worker()
+    gib = 1024 ** 3
+    monkeypatch.setattr(w, "performance_cores", lambda: None)
+    monkeypatch.setattr(w, "physical_cores", lambda: 64)
+    # 50M x 377 matrix = 70.22 GiB; 100 GiB avail leaves 29.78 GiB.
+    # per_child = 1 GiB + 50M*48 B + 8 GiB = 11.24 GiB -> k=2 (old 9 GiB gave 3).
+    monkeypatch.setattr(w, "available_ram_bytes", lambda: 100 * gib)
+    k, why = w.auto_parallel_processes(6, 1, 50_000_000, 377, 3, 8, "cpu")
+    assert k == 2 and "bounded by" in why, why
+    # 30M x 100 matrix = 11.18 GiB; 16 GiB avail leaves 4.82 GiB.
+    # per_child = 1 GiB + 30M*48 B + 512 MiB = 2.84 GiB -> k=1 (old 1 GiB gave 4).
+    monkeypatch.setattr(w, "available_ram_bytes", lambda: 16 * gib)
+    k, why = w.auto_parallel_processes(6, 1, 30_000_000, 100, 3, 0, "cpu")
+    assert k == 1 and "bounded by" in why, why
+    # Non-positive and non-finite pregather_gb never raise.
+    monkeypatch.setattr(w, "available_ram_bytes", lambda: 200 * gib)
+    assert w.auto_parallel_processes(3, 1, 1_000_000, 377, 3, -5, "cpu")[0] >= 1
+    assert w.auto_parallel_processes(3, 1, 1_000_000, 377, 3, float("inf"), "cpu")[0] >= 1
+
+
+def test_workers_one_runs_in_process_skips_memmap_and_accepts_auto_parallel_threads(
+    torch_available, tmp_path
+):
+    """`workers == 1` trains in-process, leaves raw files untouched, and matches k=2."""
+    features, keys, n = _identity_pool_f32(tmp_path)
+    raw = _raw_handoff_of(tmp_path, features)
+    _mark_in_place(raw)
+    matrix = tmp_path / "identity.features.f32.npy"
+    orig_bytes = matrix.read_bytes()
+
+    base_env = dict(IDENTITY_ENV, MUMDIA_NN_FOLD_KEYS=str(keys), MUMDIA_NN_STREAM="0")
+    out_one_auto = tmp_path / "one_auto.parquet"
+    stdout_one, _ = run_worker_ok(
+        "nn_rescore_worker.py", raw, out_one_auto,
+        env=dict(base_env, MUMDIA_NN_PARALLEL="1", MUMDIA_NN_PARALLEL_THREADS="auto"),
+    )
+    assert "(in-process)" in stdout_one
+    assert "trained in child" not in stdout_one
+    assert "6_parallel_folds_wall" not in stdout_one
+    assert "init_feature_scan" in stdout_one and "train" in stdout_one
+    assert matrix.read_bytes() == orig_bytes
+    assert not [p.name for p in tmp_path.iterdir()
+                if p.name.endswith(".feat.mm") or ".par." in p.name]
+
+    out_two_auto = tmp_path / "two_auto.parquet"
+    run_worker_ok(
+        "nn_rescore_worker.py", raw, out_two_auto,
+        env=dict(base_env, MUMDIA_NN_PARALLEL="2", MUMDIA_NN_PARALLEL_THREADS="auto"),
+    )
+    _assert_same_scores(out_one_auto, out_two_auto, n, "workers=1 in-process (auto threads)")
+
+    # Recreate pristine raw bytes (the k=2 in-place run above standardised `matrix`).
+    matrix.write_bytes(orig_bytes)
+    out_one_t1 = tmp_path / "one_t1.parquet"
+    out_two_t1 = tmp_path / "two_t1.parquet"
+    run_worker_ok(
+        "nn_rescore_worker.py", raw, out_one_t1,
+        env=dict(base_env, MUMDIA_NN_PARALLEL="1", MUMDIA_NN_PARALLEL_THREADS="1"),
+    )
+    assert matrix.read_bytes() == orig_bytes
+    run_worker_ok(
+        "nn_rescore_worker.py", raw, out_two_t1,
+        env=dict(base_env, MUMDIA_NN_PARALLEL="2", MUMDIA_NN_PARALLEL_THREADS="1"),
+    )
+    _assert_same_scores(out_one_t1, out_two_t1, n, "workers=1 in-process (threads=1)")
+
+
+def test_run_fold_releases_init_sample_before_training(torch_available, monkeypatch):
+    """`run_fold` must not retain init-scan locals once training epochs begin."""
+    import inspect
+    import torch
+
+    w = _import_worker()
+    rng = np.random.default_rng(11)
+    n, nf = 400, 8
+    y = np.zeros(n, dtype=np.float32)
+    y[:200] = 1.0
+    rng.shuffle(y)
+    X = rng.standard_normal((n, nf), dtype=np.float32)
+    X[:, 0] = (y * 4.0 + rng.standard_normal(n)).astype(np.float32)
+    fold = (np.arange(n) % 2).astype(np.int16)
+    feat_cols = [f"f{j}" for j in range(nf)]
+    cfg = w._TrainConfig(
+        FOLDS=2, TRAIN_SUB=0.0, WARM=False, WARM_EPOCHS=0,
+        NEG_RATIO=0.0, NEG_SELECT="random", MARGIN_FRAC=0.5, ITERS=1,
+        EPOCHS=3, HIDDEN=[8], DROPOUT=0.0, LR=1e-3, WD=0.0, BATCH=64,
+        TRAIN_FDR=0.05, INIT_FDR_MAX=0.05, EARLY_STOP=False,
+        EARLY_STOP_TOL=0.0, PREGATHER_GB=1.0, CLAMP_TINY=1e-20,
+        FINAL_POOL_SCORE=False, SELECT="window", GATHER="torch", DEVICE="cpu",
+        DEBUG_DENORMALS=False, SCAN_THREADS=1,
+        SCAN_ROWS_PER_THREAD=20_000, SCAN_MEM_BYTES=1 << 20,
+        INIT_SAMPLE=100,
+    )
+    leaked = []
+    real_clamp = w._clamp_tiny
+
+    def _spy_clamp(model, threshold, opt=None):
+        frame = inspect.currentframe()
+        try:
+            while frame is not None:
+                if frame.f_code.co_name == "run_fold":
+                    leaked.append(
+                        {"Xsamp", "ysamp", "init_idx", "positions"} & set(frame.f_locals)
+                    )
+                    break
+                frame = frame.f_back
+        finally:
+            del frame
+        return real_clamp(model, threshold, opt)
+
+    monkeypatch.setattr(w, "_clamp_tiny", _spy_clamp)
+    for cap in (512 << 20, 1024):
+        leaked.clear()
+        monkeypatch.setattr(w, "_INIT_SCAN_CAP_BYTES", cap)
+        run_fold = w._build_trainer(torch, cfg, X, False, y, fold, feat_cols, keyed_shuffle=True)
+        run_fold(0, 0)
+        assert leaked and all(not s for s in leaked), leaked
+
+
+def test_parallel_parent_unmaps_memmap_and_skips_temp_flush(
+    torch_available, tmp_path, monkeypatch
+):
+    """Parent unmaps `Xs`/`X` before spawning children and never calls memmap `.flush()`."""
+    import inspect
+    import nn_rescore_worker as w
+
+    features, keys, n = _identity_pool(tmp_path)
+    out_par = tmp_path / "par_noflush.parquet"
+    env = dict(IDENTITY_ENV, MUMDIA_NN_FOLD_KEYS=str(keys),
+               MUMDIA_NN_STREAM="0", MUMDIA_NN_PARALLEL="2",
+               MUMDIA_NN_PARALLEL_THREADS="1")
+    for k, v in env.items():
+        monkeypatch.setenv(k, str(v))
+    monkeypatch.setattr(sys, "argv", [str(SCRIPTS / "nn_rescore_worker.py"), str(features), str(out_par)])
+
+    def _forbid_flush(self):
+        raise AssertionError("temp memmap must not call synchronous flush()")
+
+    monkeypatch.setattr(np.memmap, "flush", _forbid_flush)
+    saw_unmapped = []
+    real_train = w._train_in_processes
+
+    def _spy_train(*args, **kwargs):
+        frame = inspect.currentframe()
+        try:
+            while frame is not None:
+                if frame.f_code.co_name == "main":
+                    assert frame.f_locals["Xs"] is None and frame.f_locals["X"] is None
+                    saw_unmapped.append(True)
+                    break
+                frame = frame.f_back
+        finally:
+            del frame
+        return real_train(*args, **kwargs)
+
+    monkeypatch.setattr(w, "_train_in_processes", _spy_train)
+    w._LEFTOVERS.clear()
+    w.main()
+    assert saw_unmapped == [True]
+    assert_complete_finite_coverage(out_par, n, sidecar="nn_rescore_worker[parent_unmap]")
+
+    tsv = _identity_tsv(tmp_path, features)
+    out_tsv = tmp_path / "tsv_stream_noflush.parquet"
+    monkeypatch.setenv("MUMDIA_NN_STREAM", "1")
+    monkeypatch.setenv("MUMDIA_NN_PARALLEL", "1")
+    monkeypatch.setattr(sys, "argv", [str(SCRIPTS / "nn_rescore_worker.py"), str(tsv), str(out_tsv)])
+    w._LEFTOVERS.clear()
+    w.main()
+    assert_complete_finite_coverage(out_tsv, n, sidecar="nn_rescore_worker[tsv_stream_noflush]")
+
+
+def _raw_handoff_v2_of(tmp_path, features, keys_path, *, drop_cols=(), in_place=False, stem="v2"):
+    """Build a RawHandoff v2 directory entry: `[Label: int8, fold_key: uint32]` metadata."""
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    tbl = pq.read_table(str(features))
+    all_feats = [c for c in tbl.column_names if c not in _HANDOFF_META]
+    drop_set = set(drop_cols)
+    feats = [c for c in all_feats if c not in drop_set]
+    n = tbl.num_rows
+    mat = np.empty((n, len(feats)), np.float32)
+    for j, c in enumerate(feats):
+        mat[:, j] = tbl.column(c).combine_chunks().to_numpy(zero_copy_only=False)
+    mat_path = tmp_path / (stem + ".features.f32.npy")
+    meta_path = tmp_path / (stem + ".features.meta.parquet")
+    np.save(mat_path, mat)
+    labels = tbl.column("Label").to_numpy().astype(np.int8)
+    fold_keys = pq.read_table(str(keys_path)).column("fold_key").to_numpy().astype(np.uint32)
+    pq.write_table(
+        pa.table({
+            "Label": pa.array(labels, type=pa.int8()),
+            "fold_key": pa.array(fold_keys, type=pa.uint32()),
+        }),
+        str(meta_path),
+    )
+    md = pq.ParquetFile(str(features)).metadata
+    names = pq.read_schema(str(features)).names
+    lo, hi = [], []
+    for c in feats:
+        j = names.index(c)
+        mins = [md.row_group(g).column(j).statistics.min for g in range(md.num_row_groups)]
+        maxs = [md.row_group(g).column(j).statistics.max for g in range(md.num_row_groups)]
+        lo.append(float(min(mins)))
+        hi.append(float(max(maxs)))
+    desc = tmp_path / (stem + ".features.raw.json")
+    desc.write_text(json.dumps({
+        "format": "mumdia-raw-f32",
+        "version": 2,
+        "rows": n,
+        "features": feats,
+        "dropped_constant_cols": [c for c in all_feats if c in drop_set],
+        "features_file": mat_path.name,
+        "metadata_file": meta_path.name,
+        "row_group_rows": md.row_group(0).num_rows,
+        "in_place": bool(in_place),
+        "min": lo,
+        "max": hi,
+    }), encoding="utf-8")
+    return desc, n
+
+
+@pytest.mark.parametrize("backend", ["in-memory", "stream"])
+@pytest.mark.parametrize("in_place", [False, True])
+def test_raw_handoff_v2_with_prepruned_constants_scores_bit_identical_to_parquet_and_v1(
+    torch_available, tmp_path, monkeypatch, backend, in_place
+):
+    """RawHandoff v2 (`RS-09` + `RS-10`) matches parquet & v1 byte for byte."""
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import nn_rescore_worker as w
+
+    features, keys, n = _identity_pool_f32(tmp_path)
+    raw_v1 = _raw_handoff_of(tmp_path, features, version=1)
+    raw_v2, _ = _raw_handoff_v2_of(
+        tmp_path, features, keys, drop_cols=("f07",), in_place=in_place, stem="v2_main"
+    )
+    # Disable FTZ on all three when checking `col_idx is None` so `f12` stays non-constant
+    # and zero extra constant columns remain after `f07` was pre-pruned.
+    base_env = dict(
+        IDENTITY_ENV,
+        MUMDIA_NN_STREAM="1" if backend == "stream" else "0",
+        MUMDIA_NN_FLUSH_DENORMAL="0" if in_place else "1",
+    )
+    env_ref = dict(base_env, MUMDIA_NN_FOLD_KEYS=str(keys))
+    env_v2 = dict(base_env)
+    env_v2.pop("MUMDIA_NN_FOLD_KEYS", None)
+    if in_place and backend == "in-memory":
+        env_ref["MUMDIA_NN_PARALLEL"] = "2"
+        env_v2["MUMDIA_NN_PARALLEL"] = "2"
+
+    ref_pq = tmp_path / "ref_pq.parquet"
+    ref_v1 = tmp_path / "ref_v1.parquet"
+    out_v2 = tmp_path / "out_v2.parquet"
+    out_pq, _ = run_worker_ok("nn_rescore_worker.py", features, ref_pq, env=env_ref)
+    out_v1_txt, _ = run_worker_ok("nn_rescore_worker.py", raw_v1, ref_v1, env=env_ref)
+    out_v2_txt, _ = run_worker_ok("nn_rescore_worker.py", raw_v2, out_v2, env=env_v2)
+
+    assert "no fold-key file" not in out_v2_txt
+    drop_pq = [ln for ln in out_pq.splitlines() if "constant feature column" in ln]
+    drop_v1 = [ln for ln in out_v1_txt.splitlines() if "constant feature column" in ln]
+    drop_v2 = [ln for ln in out_v2_txt.splitlines() if "constant feature column" in ln]
+    assert drop_v2 == drop_pq == drop_v1 and drop_v2 and "f07" in drop_v2[0], (
+        drop_pq, drop_v1, drop_v2
+    )
+    _assert_same_scores(ref_pq, out_v2, n, f"raw v2 vs parquet ({backend}, in_place={in_place})")
+    _assert_same_scores(ref_v1, out_v2, n, f"raw v2 vs v1 ({backend}, in_place={in_place})")
+
+    if in_place and backend == "stream":
+        # Verify `fill_raw_in_place` receives `col_idx is None` (zero repack/rewrite pass).
+        # Pre-prune both `f07` and FTZ-constant `f12` under the default `FLUSH_DENORMAL=1`
+        # so zero extra constants remain regardless of prior in-process MXCSR FTZ state.
+        raw_v2_spy, _ = _raw_handoff_v2_of(
+            tmp_path, features, keys, drop_cols=("f07", "f12"), in_place=True, stem="v2_spy"
+        )
+        env_spy = dict(env_v2, MUMDIA_NN_FLUSH_DENORMAL="1", MUMDIA_NN_PARALLEL="1")
+        ref_spy = tmp_path / "ref_spy.parquet"
+        run_worker_ok(
+            "nn_rescore_worker.py",
+            features,
+            ref_spy,
+            env=dict(env_spy, MUMDIA_NN_FOLD_KEYS=str(keys)),
+        )
+        seen_col_idx = []
+        real_fill = w.fill_raw_in_place
+
+        def _spy_fill(matrix, col_idx, *args, **kwargs):
+            seen_col_idx.append(col_idx)
+            return real_fill(matrix, col_idx, *args, **kwargs)
+
+        monkeypatch.setattr(w, "fill_raw_in_place", _spy_fill)
+        for k, v in env_spy.items():
+            monkeypatch.setenv(k, str(v))
+        monkeypatch.delenv("MUMDIA_NN_FOLD_KEYS", raising=False)
+        out_spy = tmp_path / "out_v2_spy.parquet"
+        monkeypatch.setattr(
+            sys, "argv", [str(SCRIPTS / "nn_rescore_worker.py"), str(raw_v2_spy), str(out_spy)]
+        )
+        w._LEFTOVERS.clear()
+        w.main()
+        assert len(seen_col_idx) == 1 and seen_col_idx[0] is None, seen_col_idx
+        _assert_same_scores(ref_spy, out_spy, n, "raw v2 in-place spy")
+
+    if not in_place and backend == "stream":
+        # External `MUMDIA_NN_FOLD_KEYS` override on v2 works cleanly.
+        fk_override = tmp_path / "override_fk.parquet"
+        alt_keys = (np.arange(n, dtype=np.uint32) * 3 + 1) % 7
+        pq.write_table(pa.table({"fold_key": pa.array(alt_keys, pa.uint32())}), str(fk_override))
+        out_ovr = tmp_path / "out_v2_ovr.parquet"
+        out_v1_ovr = tmp_path / "out_v1_ovr.parquet"
+        env_ovr = dict(base_env, MUMDIA_NN_FOLD_KEYS=str(fk_override))
+        run_worker_ok("nn_rescore_worker.py", raw_v1, out_v1_ovr, env=env_ovr)
+        run_worker_ok("nn_rescore_worker.py", raw_v2, out_ovr, env=env_ovr)
+        _assert_same_scores(out_v1_ovr, out_ovr, n, "raw v2 external fold_keys override")
+
+        # Corrupt v2 missing `fold_key` in meta parquet is refused.
+        bad_meta = tmp_path / "corrupt_v2.features.meta.parquet"
+        pq.write_table(pa.table({"Label": pa.array(np.ones(n, np.int8), pa.int8())}), str(bad_meta))
+        desc = json.loads(raw_v2.read_text(encoding="utf-8"))
+        desc["metadata_file"] = bad_meta.name
+        bad_desc = tmp_path / "corrupt_v2.features.raw.json"
+        bad_desc.write_text(json.dumps(desc), encoding="utf-8")
+        with pytest.raises(ValueError, match="fold_key"):
+            w.read_raw_handoff(bad_desc)
+
+
+@pytest.mark.parametrize("stream", ["0", "1"])
+@pytest.mark.parametrize("parallel", ["0", "1", "2"])
+def test_sorted_superbatch_training_is_bit_identical_to_pregather(
+    torch_available, tmp_path, stream, parallel
+):
+    """Sorted super-batch training matches full pregather byte for byte."""
+    import nn_rescore_worker as w
+
+    features, _keys, n = _identity_pool(tmp_path)
+    nf = 14
+    batch = int(IDENTITY_ENV["MUMDIA_NN_BATCH"])
+    # Pick a tiny `PREGATHER_GB` so `sb_rows` is strictly between `batch` and `n_use` (~2*batch).
+    sb_target_bytes = 2 * batch * nf * 4 * 4  # divided by 4 inside `_superbatch_rows`
+    mid_gb = sb_target_bytes / (1024 ** 3)
+    sb_check = w._superbatch_rows(n // 2, nf, batch, mid_gb)
+    assert batch < sb_check < n // 2, (batch, sb_check, n // 2)
+
+    base_env = dict(
+        IDENTITY_ENV,
+        MUMDIA_NN_STREAM=stream,
+        MUMDIA_NN_PARALLEL=parallel,
+        MUMDIA_NN_PARALLEL_THREADS="1",
+    )
+    outs = {}
+    for label, pg in [("pg8", "8"), ("pg0", "0"), ("mid", repr(mid_gb))]:
+        out = tmp_path / f"sb_{stream}_{parallel}_{label}.parquet"
+        run_worker_ok(
+            "nn_rescore_worker.py",
+            features,
+            out,
+            env=dict(base_env, MUMDIA_NN_PREGATHER_GB=pg),
+        )
+        outs[label] = out
+    _assert_same_scores(outs["pg8"], outs["pg0"], n, f"pg8 vs pg0 ({stream}/{parallel})")
+    _assert_same_scores(outs["pg8"], outs["mid"], n, f"pg8 vs mid ({stream}/{parallel})")
+
+
+def test_sorted_superbatch_spy_gathers_ascending_and_preserves_perm_order(
+    torch_available, monkeypatch
+):
+    """Non-pregather super-batching reads `X` in strictly ascending order and feeds `perm` order."""
+    import torch
+    import nn_rescore_worker as w
+
+    rng = np.random.default_rng(7)
+    n, nf, batch = 128, 6, 16
+    raw_X = rng.standard_normal((n, nf), dtype=np.float32)
+    # Alternate pairs so BOTH folds (even & odd rows) have 50% targets and 50% decoys.
+    y = ((np.arange(n) // 2) % 2 == 0).astype(np.float32)
+    # Unique marker in column 0 lets us identify exact row order inside every minibatch.
+    raw_X[:, 0] = np.arange(n, dtype=np.float32) * 10.0 + y
+    raw_X[:, 1] = y * 5.0
+    fold = (np.arange(n) % 2).astype(np.int16)
+    gather_calls = []
+
+    class _SpyMatrix:
+        shape = raw_X.shape
+        dtype = raw_X.dtype
+
+        def __getitem__(self, idx):
+            if isinstance(idx, tuple):
+                return raw_X[idx]
+            arr = np.asarray(idx, dtype=np.int64)
+            gather_calls.append(arr.copy())
+            return raw_X[arr]
+
+    seen_first_col = []
+    real_linear_forward = torch.nn.Linear.forward
+
+    def _spy_linear_forward(self, inp):
+        if self.in_features == nf:
+            seen_first_col.append(inp[:, 0].detach().cpu().numpy().copy())
+        return real_linear_forward(self, inp)
+
+    sb_perms = []
+    real_argsort = np.argsort
+
+    def _spy_argsort(arr, *args, **kwargs):
+        a = np.asarray(arr)
+        if a.ndim == 1 and a.dtype.kind in ("i", "u"):
+            sb_perms.append(a.copy())
+        return real_argsort(arr, *args, **kwargs)
+
+    monkeypatch.setattr(torch.nn.Linear, "forward", _spy_linear_forward)
+    monkeypatch.setattr(np, "argsort", _spy_argsort)
+    # Size `PREGATHER_GB` so `pregather=False` and `sb_rows == 2 * batch` (< training size).
+    cfg = w._TrainConfig(
+        FOLDS=2, TRAIN_SUB=0.0, WARM=False, WARM_EPOCHS=0,
+        NEG_RATIO=0.0, NEG_SELECT="random", MARGIN_FRAC=0.5, ITERS=1,
+        EPOCHS=2, HIDDEN=[8], DROPOUT=0.0, LR=1e-3, WD=0.0, BATCH=batch,
+        TRAIN_FDR=0.05, INIT_FDR_MAX=0.05, EARLY_STOP=False,
+        EARLY_STOP_TOL=0.0, PREGATHER_GB=0.0, CLAMP_TINY=1e-20,
+        FINAL_POOL_SCORE=False, SELECT="window", GATHER="torch", DEVICE="cpu",
+        DEBUG_DENORMALS=False, SCAN_THREADS=1,
+        SCAN_ROWS_PER_THREAD=20_000, SCAN_MEM_BYTES=1 << 20,
+        INIT_SAMPLE=100,
+    )
+    np.random.seed(0)
+    run_fold = w._build_trainer(
+        torch, cfg, _SpyMatrix(), False, y, fold, [f"f{j}" for j in range(nf)]
+    )
+    gather_calls.clear()
+    seen_first_col.clear()
+    sb_perms.clear()
+    run_fold(0, 0)
+    assert sb_perms, "expected super-batch argsort calls in train_model"
+    assert gather_calls, "expected super-batch gathers on _SpyMatrix"
+    for idx_arr in gather_calls:
+        assert np.all(idx_arr[:-1] <= idx_arr[1:]), f"gather not ascending: {idx_arr}"
+    # Every super-batch `sb_perm` captured by `np.argsort` was gathered sorted and fed
+    # to the first linear layer in its exact unsorted `sb_perm` row order.
+    expected_batches = [
+        raw_X[sp[j:j + batch], 0]
+        for sp in sb_perms
+        for j in range(0, len(sp), batch)
+    ]
+    for want in expected_batches:
+        assert any(np.array_equal(got, want) for got in seen_first_col), (
+            f"minibatch order did not match exact perm order: {want}"
+        )
+
+
+def test_cuda_pregather_vram_cap_and_superbatch_sizing():
+    """Unit test CUDA VRAM cap (65% of free) and `_superbatch_rows` rounding (CPU-safe)."""
+    import nn_rescore_worker as w
+
+    gib = 1024 ** 3
+    assert w._pregather_budget_bytes(8, "cpu") == 8 * gib
+    assert w._pregather_budget_bytes(0, "cpu") == 0
+    assert w._pregather_budget_bytes(-1, "cpu") == 0
+    assert w._pregather_budget_bytes(float("nan"), "cpu") == 0
+    assert w._pregather_budget_bytes(float("inf"), "cpu") == 1 << 60
+    assert w._pregather_budget_bytes(8, "cuda", lambda: (8 * gib, 8 * gib)) == int(8 * gib * 0.65)
+    assert w._pregather_budget_bytes(8, "cuda", lambda: (24 * gib, 24 * gib)) == 8 * gib
+    assert w._pregather_budget_bytes(0, "cuda", lambda: (24 * gib, 24 * gib)) == 0
+    assert w._pregather_budget_bytes(float("inf"), "cuda", lambda: (8 * gib, 8 * gib)) == int(
+        8 * gib * 0.65
+    )
+
+    cap = 2 << 30
+    assert w._superbatch_rows(1_000_000, 100, 4096, 0) == 4096
+    assert w._superbatch_rows(1_000_000, 100, 4096, -1) == 4096
+    assert w._superbatch_rows(1_000_000, 100, 4096, float("nan")) == 4096
+    assert w._superbatch_rows(100, 100, 4096, 0) == 100
+    sb_inf = w._superbatch_rows(10_000_000, 100, 4096, float("inf"), cap_bytes=cap)
+    assert sb_inf % 4096 == 0 and sb_inf * 100 * 4 <= cap
+    sb_mid = w._superbatch_rows(10_000_000, 100, 4096, 1.0, cap_bytes=cap)
+    assert sb_mid % 4096 == 0 and sb_mid * 100 * 4 <= int(gib // 4)
+    sb_cap = w._superbatch_rows(10_000_000, 100, 4096, 100.0, cap_bytes=cap)
+    assert sb_cap == sb_inf
+
+
+def test_stream_true_uses_torch_index_select_and_madvise_is_safe(torch_available, tmp_path):
+    """`stream=True, GATHER='torch'` builds a non-None `X_t` over a memmap and matches numpy."""
+    import torch
+    import nn_rescore_worker as w
+
+    rng = np.random.default_rng(19)
+    n, nf = 512, 10
+    mm_path = tmp_path / "stream_xt.mm"
+    mm = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(n, nf))
+    y = np.zeros(n, dtype=np.float32)
+    y[:n // 2] = 1.0
+    rng.shuffle(y)
+    data = rng.standard_normal((n, nf), dtype=np.float32)
+    data[:, 0] += y * 8.0
+    mm[:] = data
+    mm.flush()
+    del mm
+    mm_ro = np.memmap(mm_path, dtype=np.float32, mode="r", shape=(n, nf))
+    try:
+        w._madvise_memmap(mm_ro, "sequential")
+        w._madvise_memmap(mm_ro, "random")
+        w._madvise_memmap(data, "sequential")
+        w._madvise_memmap(data, "random")
+        fold = (np.arange(n) % 2).astype(np.int16)
+        feats = [f"f{j}" for j in range(nf)]
+        make_cfg = lambda gather: w._TrainConfig(
+            FOLDS=2, TRAIN_SUB=0.0, WARM=False, WARM_EPOCHS=0,
+            NEG_RATIO=0.0, NEG_SELECT="random", MARGIN_FRAC=0.5, ITERS=2,
+            EPOCHS=12, HIDDEN=[8], DROPOUT=0.0, LR=1e-2, WD=0.0, BATCH=64,
+            TRAIN_FDR=0.05, INIT_FDR_MAX=0.05, EARLY_STOP=False,
+            EARLY_STOP_TOL=0.0, PREGATHER_GB=1.0, CLAMP_TINY=1e-20,
+            FINAL_POOL_SCORE=False, SELECT="window", GATHER=gather, DEVICE="cpu",
+            DEBUG_DENORMALS=False, SCAN_THREADS=1,
+            SCAN_ROWS_PER_THREAD=20_000, SCAN_MEM_BYTES=1 << 20,
+            INIT_SAMPLE=100,
+        )
+        run_torch = w._build_trainer(
+            torch, make_cfg("torch"), mm_ro, True, y, fold, feats, keyed_shuffle=True
+        )
+        run_numpy = w._build_trainer(
+            torch, make_cfg("numpy"), mm_ro, True, y, fold, feats, keyed_shuffle=True
+        )
+        assert run_torch.__closure__ is not None
+        x_t_cells = []
+        for fn_name, fn_cell in zip(run_torch.__code__.co_freevars, run_torch.__closure__):
+            if fn_name in ("train_model", "score_idx"):
+                fn = fn_cell.cell_contents
+                for nm, c in zip(fn.__code__.co_freevars, fn.__closure__ or ()):
+                    if nm == "X_t":
+                        x_t_cells.append(c.cell_contents)
+        assert x_t_cells and all(x is not None for x in x_t_cells)
+        idx_t, s_t = run_torch(0, 0)
+        idx_n, s_n = run_numpy(0, 0)
+        assert np.array_equal(idx_t, idx_n)
+        assert np.array_equal(s_t, s_n)
+    finally:
+        run_torch = run_numpy = x_t_cells = None
+        del mm_ro
+
+
+# ----------------------------------------- Wave 3E T3E-1 tests (PS-04..PS-08, PS-10)
+
+def test_read_raw_handoff_header_only_and_fill_raw_matrix_file(tmp_path):
+    """Header-only raw read omits `matrix`, rejects truncation, and `fill_raw_matrix_file`
+    matches `fill_raw_matrix` byte-for-byte across layouts, threads, and buffer sizes."""
+    w = _import_worker()
+    features, _keys, n = _identity_pool_f32(tmp_path)
+    raw = _raw_handoff_of(tmp_path, features)
+
+    info_nomap = w.read_raw_handoff(raw, map_matrix=False)
+    assert "data_offset" in info_nomap and info_nomap["data_offset"] > 0
+    assert "matrix" not in info_nomap
+
+    # Truncated `.npy` payload must raise ValueError without mapping.
+    import json
+
+    desc = json.loads(raw.read_text(encoding="utf-8"))
+    npy_src = tmp_path / desc["features_file"]
+    npy_trunc = tmp_path / "trunc.features.f32.npy"
+    npy_trunc.write_bytes(npy_src.read_bytes()[:-8])
+    bad_desc = tmp_path / "trunc.features.raw.json"
+    bad_desc.write_text(
+        json.dumps(dict(desc, features_file=npy_trunc.name)), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="expected a C-order"):
+        w.read_raw_handoff(bad_desc, map_matrix=False)
+
+    info_map = w.read_raw_handoff(raw, map_matrix=True)
+    mat = info_map["matrix"]
+    all_nf = len(info_map["features"])
+    data_offset = info_nomap["data_offset"]
+    row_bytes = all_nf * 4
+
+    for col_idx in (None, np.asarray([0, 2, 3, 5, 9], dtype=np.intp)):
+        nf = all_nf if col_idx is None else len(col_idx)
+        for group_rows, chunk in ((32, 70), (200, 64)):
+            want = np.empty((n, nf), np.float32)
+            w1, w2 = w.fill_raw_matrix(mat, col_idx, n, chunk, want, group_rows, threads=1)
+            for threads in (1, 3):
+                for max_buf in (w._RAW_READ_BUF_BYTES, 48 * row_bytes, 1):
+                    got = np.empty((n, nf), np.float32)
+                    g1, g2 = w.fill_raw_matrix_file(
+                        str(npy_src), data_offset, n, all_nf, col_idx, chunk, got,
+                        group_rows, threads=threads, max_buf_bytes=max_buf,
+                    )
+                    assert got.tobytes() == want.tobytes(), (col_idx, group_rows, chunk, threads, max_buf)
+                    assert g1.tobytes() == w1.tobytes() and g2.tobytes() == w2.tobytes()
+
+    # Empty n=0 returns zero moments cleanly.
+    empty = np.empty((0, all_nf), np.float32)
+    e1, e2 = w.fill_raw_matrix_file(
+        str(npy_src), data_offset, 0, all_nf, None, 64, empty, 128, threads=2
+    )
+    assert np.array_equal(e1, np.zeros(all_nf, np.float64))
+    assert np.array_equal(e2, np.zeros(all_nf, np.float64))
+    del mat, info_map
+
+
+def test_truncate_raw_in_place_reclaims_trailing_bytes(tmp_path):
+    """After closing `source` and `out`, `truncate_raw_in_place` shrinks a subset `.npy`."""
+    import os
+
+    w = _import_worker()
+    features, _keys, n = _identity_pool_f32(tmp_path)
+    raw = _raw_handoff_of(tmp_path, features)
+    info = w.read_raw_handoff(raw, map_matrix=True)
+    idx = np.asarray([0, 2, 3, 5, 9], dtype=np.intp)
+    nf = len(idx)
+    data_offset = info["data_offset"]
+    want = np.empty((n, nf), np.float32)
+    w1, w2 = w.fill_raw_matrix(info["matrix"], idx, n, 7, want, 64, threads=2)
+    del info["matrix"]
+
+    source, out = w.open_raw_in_place(info, nf)
+    path = info["features_file"]
+    orig_size = os.path.getsize(path)
+    g1, g2 = w.fill_raw_in_place(
+        source, idx, n, 7, out, 64, threads=2,
+        path=path, data_offset=data_offset, stream=True,
+    )
+    del source, out
+    w.truncate_raw_in_place(path, data_offset, n, nf)
+    want_size = data_offset + n * nf * 4
+    assert os.path.getsize(path) == want_size < orig_size
+    reopened = np.memmap(path, dtype=np.float32, mode="r", offset=data_offset, shape=(n, nf))
+    try:
+        assert np.asarray(reopened).tobytes() == want.tobytes()
+        assert g1.tobytes() == w1.tobytes() and g2.tobytes() == w2.tobytes()
+    finally:
+        del reopened
+
+
+def test_fill_and_standardise_raw_matrix_file_matches_two_step(tmp_path):
+    """Fused 2-pass raw loader+standardiser matches `fill_raw_matrix` + `standardise_matrix`."""
+    w = _import_worker()
+    features, _keys, n = _identity_pool_f32(tmp_path)
+    raw = _raw_handoff_of(tmp_path, features)
+    info = w.read_raw_handoff(raw, map_matrix=True)
+    mat = info["matrix"]
+    all_nf = len(info["features"])
+    data_offset = info["data_offset"]
+    npy_path = info["features_file"]
+    row_bytes = all_nf * 4
+
+    for col_idx in (None, np.asarray([0, 2, 3, 5, 9, 10, 11, 12], dtype=np.intp)):
+        nf = all_nf if col_idx is None else len(col_idx)
+        want = np.empty((n, nf), np.float32)
+        w1, w2 = w.fill_raw_matrix(mat, col_idx, n, 700, want, 1500, threads=1)
+        wmean, wstd = w.moments_to_mean_std(w1, w2, n)
+        w.standardise_matrix(want, wmean, wstd, 700, threads=1)
+        for threads in (1, 3):
+            for avail in (1, 10 ** 12):
+                for max_buf in (w._RAW_READ_BUF_BYTES, 40 * row_bytes, 1):
+                    mm_path = tmp_path / f"fused_{nf}_{threads}_{avail}_{max_buf}.mm"
+                    mm = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(n, nf))
+                    try:
+                        g1, g2 = w.fill_and_standardise_raw_matrix_file(
+                            npy_path, data_offset, n, all_nf, col_idx, 700, mm, 1500,
+                            threads=threads, avail_bytes=avail, max_buf_bytes=max_buf,
+                        )
+                        assert g1.tobytes() == w1.tobytes() and g2.tobytes() == w2.tobytes()
+                        assert np.asarray(mm).tobytes() == want.tobytes()
+                    finally:
+                        del mm
+    del mat, info
+
+
+def test_auto_stream_threshold_respects_swap_and_pagefile(monkeypatch):
+    """`auto_stream_threshold_gb` caps by Linux swap or Windows commit limit."""
+    w = _import_worker()
+    gib = 1024 ** 3
+
+    monkeypatch.setattr(w, "available_memory_bytes", lambda: (64 * gib, 0, None))
+    assert w.available_ram_bytes() == 64 * gib
+    gb, why = w.auto_stream_threshold_gb(4)
+    assert gb == pytest.approx(51.2) and "swap" in why
+
+    monkeypatch.setattr(w, "available_memory_bytes", lambda: (64 * gib, 20 * gib, None))
+    gb, why = w.auto_stream_threshold_gb(4)
+    assert gb == pytest.approx(64.4) and "swap" in why
+
+    monkeypatch.setattr(w, "available_memory_bytes", lambda: (64 * gib, None, 40 * gib))
+    gb, why = w.auto_stream_threshold_gb(4)
+    assert gb == pytest.approx(34.0) and "commit" in why
+
+    monkeypatch.setattr(w, "available_memory_bytes", lambda: (64 * gib, None, None))
+    gb, why = w.auto_stream_threshold_gb(4)
+    assert gb == pytest.approx(128.0) and "2x" in why
+
+    monkeypatch.setattr(w, "available_memory_bytes", lambda: (64 * gib, 0, None))
+    gb, _why = w.auto_stream_threshold_gb(99)
+    assert gb == 99
+
+    monkeypatch.setattr(w, "available_memory_bytes", lambda: (None, None, None))
+    assert w.available_ram_bytes() is None
+    assert w.auto_stream_threshold_gb(4)[0] == 4
+
+
+def test_row_ids_uint32_and_folds_arrow_peptides_parity():
+    """`_row_ids` yields `uint32` with overflow check; `_folds_arrow_peptides` matches scalar."""
+    import pyarrow as pa
+
+    w = _import_worker()
+    ids = w._row_ids(pa.array(["psm_0", "runA_42", "x_4294967295"], type=pa.string()))
+    assert ids.dtype == np.uint32
+    assert ids.tolist() == [0, 42, 4294967295]
+    with pytest.raises(pa.ArrowInvalid):
+        w._row_ids(pa.array(["psm_4294967296"], type=pa.string()))
+
+    peps = [
+        "[Acetyl]-PEPK",
+        "R.PEPTIDEK.G",
+        "-.PEPK.-",
+        "[Acetyl]-PEPK",
+        "R.PE[UNIMOD:21]PTIDEK.G",
+        "-.DECOY_KEDITPEP.-",
+    ]
+    for folds in (2, 3, 5):
+        arr = pa.array(peps, type=pa.string())
+        got = w._folds_arrow_peptides(arr, folds)
+        want = np.array([w.peptide_fold(p, folds) for p in peps], dtype=np.int16)
+        assert got.dtype == np.int16 and np.array_equal(got, want)
+
+        peps_null = peps + [None, "-.PEPK.-"]
+        arr_null = pa.array(peps_null, type=pa.string())
+        got_null = w._folds_arrow_peptides(arr_null, folds)
+        want_null = np.array([w.peptide_fold(p, folds) for p in peps_null], dtype=np.int16)
+        assert got_null.dtype == np.int16 and np.array_equal(got_null, want_null)
+
+        empty = w._folds_arrow_peptides(pa.array([], type=pa.string()), folds)
+        assert empty.dtype == np.int16 and empty.shape == (0,)
+
+
+def test_n_targets_at_col_certified_window_matches_argsort_exactly():
+    """Certified-window `n_targets_at_col` and tiled `n_targets_at_many` match naive argsort."""
+    w = _import_worker()
+    rng = np.random.default_rng(23)
+
+    def naive_col(col, tgt, fdr):
+        order = np.argsort(-col, kind="stable")
+        return w._count_at_fdr_sorted(tgt[order], fdr)[0]
+
+    for kind in ("ties", "coarse", "normal"):
+        for fdr in (0.0, 0.001, 0.01, 0.05, 0.2):
+            for _ in range(15):
+                n = int(rng.integers(20, 4000))
+                tgt = rng.random(n) < rng.uniform(0.2, 0.8)
+                col = _awkward_scores(rng, n, kind)
+                col[tgt] += np.float32(rng.uniform(0.0, 2.5))
+                orig = col.copy()
+                assert w.n_targets_at_col(col, tgt, fdr) == naive_col(col, tgt, fdr)
+                assert col.view(np.uint32).tobytes() == orig.view(np.uint32).tobytes()
+                col_nan = col.copy()
+                col_nan[int(rng.integers(0, n))] = np.float32(np.nan)
+                assert w.n_targets_at_col(col_nan, tgt, fdr) == naive_col(col_nan, tgt, fdr)
+
+    # Boundary case where `(cd + 1) / ct <= fdr` and `(cd + 1) <= fdr * ct` can differ by 1 ULP.
+    for ct in (7, 10, 49, 100, 333):
+        for cd in (0, 1, 2, 3, 5):
+            fdr = (cd + 1) / ct
+            tgt_b = np.array([True] * ct + [False] * (cd + 3), dtype=bool)
+            scores_b = np.zeros(len(tgt_b), dtype=np.float32)
+            scores_b[:ct] = np.float32(2.0)
+            scores_b[ct:ct + cd] = np.float32(1.5)
+            scores_b[ct + cd] = np.float32(1.0)
+            for f in (fdr, float(np.nextafter(fdr, 0.0)), float(np.nextafter(fdr, 1.0))):
+                assert w.n_targets_at_col(scores_b, tgt_b, f) == naive_col(scores_b, tgt_b, f)
+
+    # Tiled `n_targets_at_many` across 1, 15, 16, 17, 35 columns without mutating X.
+    n = 1500
+    tgt_m = rng.random(n) < 0.4
+    for ncol in (1, 15, 16, 17, 35):
+        X = np.column_stack([_awkward_scores(rng, n, "ties" if j % 2 == 0 else "normal")
+                             for j in range(ncol)]).astype(np.float32)
+        X[tgt_m, ncol // 2] += np.float32(1.8)
+        if ncol >= 17:
+            X[:, 16] = -X[:, 0]
+        X_copy = X.copy()
+        best_j, best_s, best_n = 0, 1, -1
+        for j in range(ncol):
+            for sign, c in ((1, naive_col(X[:, j], tgt_m, 0.05)),
+                            (-1, naive_col(-X[:, j], tgt_m, 0.05))):
+                if c > best_n:
+                    best_n, best_j, best_s = c, j, sign
+        want = (best_j, best_s, best_n)
+        for workers in (1, 4):
+            assert w.n_targets_at_many(X, tgt_m, 0.05, workers=workers) == want
+            assert X.view(np.uint32).tobytes() == X_copy.view(np.uint32).tobytes()
+
+
+def test_tda_q_inplace_matches_reference_exact():
+    """In-place `tda_q` reproduces the float64 reference formula byte-for-byte."""
+    w = _import_worker()
+    rng = np.random.default_rng(31)
+
+    def ref_tda_q(scores, is_target):
+        order = np.argsort(-scores, kind="stable")
+        t = is_target[order].astype(float)
+        ct = np.cumsum(t)
+        cd = np.cumsum(1 - t)
+        fdr = (cd + 1) / np.maximum(ct, 1)
+        q = np.minimum.accumulate(fdr[::-1])[::-1]
+        out = np.empty_like(q)
+        out[order] = q
+        return out
+
+    assert w.tda_q(np.zeros(0, np.float32), np.zeros(0, np.uint8)).tobytes() == (
+        np.empty(0, dtype=np.float64).tobytes()
+    )
+    for kind in ("ties", "coarse", "normal"):
+        for n in (1, 2, 17, 4000):
+            s = _awkward_scores(rng, n, kind)
+            s_nan = s.copy()
+            s_nan[0] = -np.float32(np.nan)
+            for arr in (s, s_nan):
+                for tgt in (
+                    (rng.random(n) < 0.5).astype(np.uint8),
+                    np.ones(n, np.uint8),
+                    np.zeros(n, np.uint8),
+                ):
+                    got_u8 = w.tda_q(arr, tgt)
+                    got_f32 = w.tda_q(arr, tgt.astype(np.float32))
+                    want = ref_tda_q(arr, tgt.astype(np.float32))
+                    assert got_u8.dtype == np.float64
+                    assert got_u8.tobytes() == want.tobytes(), (kind, n)
+                    assert got_f32.tobytes() == want.tobytes(), (kind, n)
+
+
+def test_mix_fold_keys_and_fold_keys_to_folds_parity():
+    """Chunked `mix_fold_keys` and `_fold_keys_to_folds` match the one-shot definitions."""
+    w = _import_worker()
+
+    def ref_mix(keys):
+        z = keys.astype(np.uint64) + np.uint64(0x9E3779B97F4A7C15)
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        return z ^ (z >> np.uint64(31))
+
+    keys_u32 = np.array(
+        [0, 1, 2, 3, 7, 42, 65535, 2 ** 31 - 1, 2 ** 32 - 2, 2 ** 32 - 1] * 3,
+        dtype=np.uint32,
+    )
+    keys_u64 = np.array(
+        [0, 1, 2 ** 32 - 1, 2 ** 32, 2 ** 63 - 1, 2 ** 64 - 1] * 4,
+        dtype=np.uint64,
+    )
+    for arr in (keys_u32, keys_u64, np.zeros(0, np.uint32)):
+        with np.errstate(over="ignore"):
+            want_mix = ref_mix(arr)
+        assert w.mix_fold_keys(arr, chunk=7).tobytes() == want_mix.tobytes()
+
+    even_keys = np.arange(0, 100, 2, dtype=np.uint32)
+    balanced_keys = np.arange(0, 100, dtype=np.uint32)
+    for keys in (balanced_keys, even_keys, keys_u32, keys_u64, np.zeros(0, np.uint32)):
+        for folds in (1, 2, 3, 4):
+            want = (w.fold_keys_for(keys, folds) % folds).astype(np.int16)
+            got = w._fold_keys_to_folds(keys, folds, chunk=7)
+            assert got.dtype == np.int16 and got.tobytes() == want.tobytes()
+
+
+def test_rank_average_norm_into_matches_pandas_exact():
+    """Chunked pure-NumPy average-tie rank norm matches `pd.Series.rank` byte-for-byte."""
+    pd = pytest.importorskip("pandas")
+    w = _import_worker()
+    rng = np.random.default_rng(41)
+
+    cases = [
+        np.zeros(0, np.float32),
+        np.array([3.5], np.float32),
+        np.array([2.0, 1.0], np.float32),
+        np.array([1.0, 1.0], np.float32),
+        np.full(25, 4.0, np.float32),
+        np.arange(25, dtype=np.float32),
+        np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0,
+                  -0.0, +0.0, np.inf, np.inf, -np.inf, -np.inf, 0.0, 0.0, 0.0], np.float32),
+        _awkward_scores(rng, 2500, "ties"),
+        _awkward_scores(rng, 2500, "coarse"),
+        _awkward_scores(rng, 2500, "normal"),
+    ]
+    nan_case = _awkward_scores(rng, 300, "ties")
+    nan_case[[0, 17, 299]] = np.float32(np.nan)
+    cases.append(nan_case)
+
+    for s in cases:
+        if len(s) == 0:
+            acc = np.zeros(0, np.float64)
+            w._rank_average_norm_into(s, acc, chunk=7)
+            assert acc.shape == (0,)
+            continue
+        want = pd.Series(s).rank(method="average").to_numpy() / len(s)
+        for chunk in (1, 3, 7, 1000):
+            if len(s) > 100 and chunk < 7:
+                continue
+            acc = np.zeros(len(s), np.float64)
+            w._rank_average_norm_into(s, acc, chunk=chunk)
+            assert acc.tobytes() == want.tobytes(), (len(s), chunk)
+        # Accumulation onto nonzero buffer matches addition.
+        base = np.full(len(s), 0.25, np.float64)
+        got = base.copy()
+        w._rank_average_norm_into(s, got, chunk=7)
+        assert got.tobytes() == (base + want).tobytes()
+
+
+def test_block_moments_16col_tile_and_zero_nonfinite_fast_path(monkeypatch):
+    """16-column `_block_moments` matches full float64 buffer; `_zero_nonfinite_moments`
+    skips `np.isfinite(dst)` on finite blocks and zeroes non-finite cells accurately."""
+    w = _import_worker()
+    rng = np.random.default_rng(53)
+
+    for nf in (1, 13, 16, 17, 387):
+        ks = (0, 1, 700, 32768) if nf in (13, 387) else (0, 1, 700)
+        for k in ks:
+            dst = rng.normal(0.0, 1.0, (k, nf)).astype(np.float32)
+            if k > 0:
+                dst[0, 0] = np.float32(1e20)
+                if k > 1:
+                    dst[1, -1] = np.float32(1e-40)
+            full = dst.astype(np.float64)
+            want1 = full.sum(axis=0)
+            np.square(full, out=full)
+            want2 = full.sum(axis=0)
+            g1, g2 = w._block_moments(dst)
+            assert g1.tobytes() == want1.tobytes(), (k, nf)
+            assert g2.tobytes() == want2.tobytes(), (k, nf)
+            if k > 0:
+                assert w._TLS.moments.shape[1] == min(16, nf)
+    vars(w._TLS).pop("moments", None)
+
+    # Spy `np.isfinite` on finite block: must only be called on `p2` (1D length nf).
+    finite_dst = rng.normal(0.0, 1.0, (64, 17)).astype(np.float32)
+    seen_shapes = []
+    real_isfinite = np.isfinite
+
+    def _spy_isfinite(x, *args, **kwargs):
+        seen_shapes.append(np.asarray(x).shape)
+        return real_isfinite(x, *args, **kwargs)
+
+    monkeypatch.setattr(np, "isfinite", _spy_isfinite)
+    p1, p2 = w._zero_nonfinite_moments(finite_dst)
+    assert seen_shapes == [(17,)], seen_shapes
+    full_f = finite_dst.astype(np.float64)
+    assert p1.tobytes() == full_f.sum(axis=0).tobytes()
+    assert p2.tobytes() == np.square(full_f).sum(axis=0).tobytes()
+
+    # Non-finite cells (`inf`, `-inf`, `nan`) are zeroed and moments match cleaned block.
+    bad_dst = finite_dst.copy()
+    bad_dst[0, 0] = np.float32(np.inf)
+    bad_dst[1, 5] = np.float32(-np.inf)
+    bad_dst[2, 16] = np.float32(np.nan)
+    seen_shapes.clear()
+    b1, b2 = w._zero_nonfinite_moments(bad_dst)
+    assert (64, 17) in seen_shapes
+    assert np.isfinite(bad_dst).all()
+    assert bad_dst[0, 0] == 0.0 and bad_dst[1, 5] == 0.0 and bad_dst[2, 16] == 0.0
+    cleaned = bad_dst.astype(np.float64)
+    assert b1.tobytes() == cleaned.sum(axis=0).tobytes()
+    assert b2.tobytes() == np.square(cleaned).sum(axis=0).tobytes()
+    vars(w._TLS).pop("moments", None)
+
+
+def test_main_passes_read_ahead_pre_buffer_and_legacy_loader(tmp_path, monkeypatch):
+    """`main()` forwards `READ_AHEAD`/`PRE_BUFFER` and dispatches `_fill_parquet_matrix_legacy`."""
+    import types
+
+    w = _import_worker()
+    features, keys, n = _identity_pool(tmp_path)
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.__version__ = "0.0-stub"
+    fake_cuda = types.SimpleNamespace(is_available=lambda: False)
+    fake_torch.cuda = fake_cuda
+    fake_torch.set_num_threads = lambda _t: None
+    fake_torch.get_num_threads = lambda: 2
+    fake_torch.set_flush_denormal = lambda _b: False
+    fake_torch.manual_seed = lambda _s: None
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    calls = []
+
+    def _spy_fill(pin_path, feat_cols, nrows, chunk, out, threads=1,
+                  read_ahead=True, pre_buffer=True, initializer=None):
+        calls.append(("fill", threads, read_ahead, pre_buffer))
+        out.fill(0.0)
+        nf = len(feat_cols)
+        return np.zeros(nf, np.float64), np.full(nf, float(nrows), np.float64)
+
+    def _spy_legacy(pin_path, feat_cols, nrows, chunk, out):
+        calls.append(("legacy",))
+        out.fill(0.0)
+        nf = len(feat_cols)
+        return np.zeros(nf, np.float64), np.full(nf, float(nrows), np.float64)
+
+    def _stub_trainer(_torch, _cfg, _X, _stream, _y, fold, _feat_cols, keyed_shuffle=False):
+        def _run(_seed, f):
+            idx = np.where(fold == f)[0]
+            return idx, np.arange(len(idx), dtype=np.float32)
+        return _run
+
+    monkeypatch.setattr(w, "fill_parquet_matrix", _spy_fill)
+    monkeypatch.setattr(w, "_fill_parquet_matrix_legacy", _spy_legacy)
+    monkeypatch.setattr(w, "_build_trainer", _stub_trainer)
+
+    base_env = {
+        "MUMDIA_NN_FOLDS": "2",
+        "MUMDIA_NN_ITERS": "1",
+        "MUMDIA_NN_EPOCHS": "1",
+        "MUMDIA_NN_SEEDS": "1",
+        "MUMDIA_NN_DEVICE": "cpu",
+        "MUMDIA_NN_STREAM": "0",
+        "MUMDIA_NN_PARALLEL": "0",
+        "MUMDIA_NN_FOLD_KEYS": str(keys),
+        "MUMDIA_NN_FLUSH_DENORMAL": "0",
+    }
+    for k, v in base_env.items():
+        monkeypatch.setenv(k, v)
+
+    for lt, ra, pb, want in (
+        ("2", "0", "0", ("fill", 2, False, False)),
+        ("2", "1", "0", ("fill", 2, True, False)),
+        ("0", "1", "1", ("legacy",)),
+    ):
+        calls.clear()
+        monkeypatch.setenv("MUMDIA_NN_LOAD_THREADS", lt)
+        monkeypatch.setenv("MUMDIA_NN_READ_AHEAD", ra)
+        monkeypatch.setenv("MUMDIA_NN_PRE_BUFFER", pb)
+        out = tmp_path / f"loader_{lt}_{ra}_{pb}.parquet"
+        monkeypatch.setattr(sys, "argv", [str(SCRIPTS / "nn_rescore_worker.py"), str(features), str(out)])
+        w._LEFTOVERS.clear()
+        w.PHASE.clear()
+        w.DETAIL.clear()
+        w.SELECT_COUNTS.clear()
+        w.main()
+        assert calls == [want], (lt, ra, pb, calls)
+        assert out.exists()
+
+
+@pytest.mark.parametrize(
+    "version,in_place,stream,parallel",
+    [
+        (1, False, "0", "0"),
+        (1, True, "1", "1"),
+        (1, True, "0", "2"),
+        (2, False, "1", "0"),
+        (2, True, "1", "1"),
+        (2, True, "0", "2"),
+    ],
+)
+def test_uint8_y_trains_and_in_place_subset_truncates_end_to_end(
+    torch_available, tmp_path, version, in_place, stream, parallel
+):
+    """`uint8 y` trains cleanly in `BCEWithLogitsLoss`, matches parquet, and truncates subsets."""
+    import os
+
+    w = _import_worker()
+    features, keys, n = _identity_pool_f32(tmp_path)
+    subset_cols = "f00,f02,f03,f05,f07,f09,f10,f12"
+    if version == 1:
+        raw = _raw_handoff_of(tmp_path, features, version=1)
+        if in_place:
+            _mark_in_place(raw)
+        env_raw = dict(
+            IDENTITY_ENV, MUMDIA_NN_FOLD_KEYS=str(keys), MUMDIA_NN_STREAM=stream,
+            MUMDIA_NN_PARALLEL=parallel, MUMDIA_NN_PARALLEL_THREADS="1",
+            MUMDIA_NN_FEATURES=subset_cols, MUMDIA_NN_FLUSH_DENORMAL="1",
+        )
+    else:
+        raw, _ = _raw_handoff_v2_of(tmp_path, features, keys, in_place=in_place, stem="v2_trunc")
+        env_raw = dict(
+            IDENTITY_ENV, MUMDIA_NN_STREAM=stream,
+            MUMDIA_NN_PARALLEL=parallel, MUMDIA_NN_PARALLEL_THREADS="1",
+            MUMDIA_NN_FEATURES=subset_cols, MUMDIA_NN_FLUSH_DENORMAL="1",
+        )
+        env_raw.pop("MUMDIA_NN_FOLD_KEYS", None)
+
+    info_before = w.read_raw_handoff(raw, map_matrix=False)
+    data_offset = info_before["data_offset"]
+    npy_path = info_before["features_file"]
+    orig_size = os.path.getsize(npy_path)
+
+    env_pq = dict(
+        IDENTITY_ENV, MUMDIA_NN_FOLD_KEYS=str(keys), MUMDIA_NN_STREAM=stream,
+        MUMDIA_NN_PARALLEL=parallel, MUMDIA_NN_PARALLEL_THREADS="1",
+        MUMDIA_NN_FEATURES=subset_cols, MUMDIA_NN_FLUSH_DENORMAL="1",
+    )
+    ref = tmp_path / "ref_pq.parquet"
+    out = tmp_path / "out_raw.parquet"
+    run_worker_ok("nn_rescore_worker.py", features, ref, env=env_pq)
+    stdout, _ = run_worker_ok("nn_rescore_worker.py", raw, out, env=env_raw)
+    _assert_same_scores(ref, out, n, f"v{version} in_place={in_place} s={stream} p={parallel}")
+
+    if in_place:
+        # f07 is constant; f12 is constant under FTZ -> 6 active features of 8 requested.
+        nf_kept = 6 if "flush subnormal floats to zero: on" in stdout else 7
+        assert os.path.getsize(npy_path) == data_offset + n * nf_kept * 4 < orig_size
+
+
+def test_init_scan_cache_and_scan_mem_division_across_seeds(
+    torch_available, tmp_path, monkeypatch
+):
+    """Per-fold init scan runs once per fold across seeds and children divide `SCAN_MEM_BYTES`."""
+    import torch
+
+    w = _import_worker()
+    rng = np.random.default_rng(29)
+    n, nf = 600, 8
+    y = np.zeros(n, dtype=np.uint8)
+    y[:300] = 1
+    rng.shuffle(y)
+    X = rng.standard_normal((n, nf), dtype=np.float32)
+    X[:, 0] += y.astype(np.float32) * 3.0
+    fold = (np.arange(n) % 2).astype(np.int16)
+    feat_cols = [f"f{j}" for j in range(nf)]
+    make_cfg = lambda: w._TrainConfig(
+        FOLDS=2, TRAIN_SUB=0.0, WARM=False, WARM_EPOCHS=0,
+        NEG_RATIO=0.0, NEG_SELECT="random", MARGIN_FRAC=0.5, ITERS=2,
+        EPOCHS=4, HIDDEN=[8], DROPOUT=0.0, LR=1e-2, WD=0.0, BATCH=64,
+        TRAIN_FDR=0.05, INIT_FDR_MAX=0.05, EARLY_STOP=False,
+        EARLY_STOP_TOL=0.0, PREGATHER_GB=1.0, CLAMP_TINY=1e-20,
+        FINAL_POOL_SCORE=False, SELECT="window", GATHER="torch", DEVICE="cpu",
+        DEBUG_DENORMALS=False, SCAN_THREADS=1,
+        SCAN_ROWS_PER_THREAD=20_000, SCAN_MEM_BYTES=1 << 30,
+        INIT_SAMPLE=1000,
+    )
+
+    scan_calls = []
+    real_scan = w.scan_init_features
+
+    def _spy_scan(*args, **kwargs):
+        scan_calls.append(len(args[1]))
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(w, "scan_init_features", _spy_scan)
+    cached_trainer = w._build_trainer(
+        torch, make_cfg(), X, False, y, fold, feat_cols, keyed_shuffle=True
+    )
+    cached_scores = {}
+    for sd in (0, 1, 2):
+        for f in (0, 1):
+            cached_scores[(sd, f)] = cached_trainer(sd, f)[1]
+    assert len(scan_calls) == 2, f"expected 1 init scan per fold, got {len(scan_calls)}"
+
+    # Uncached reference (fresh trainer per seed/fold) must match byte-for-byte.
+    for sd in (0, 1, 2):
+        for f in (0, 1):
+            fresh = w._build_trainer(
+                torch, make_cfg(), X, False, y, fold, feat_cols, keyed_shuffle=True
+            )
+            assert fresh(sd, f)[1].tobytes() == cached_scores[(sd, f)].tobytes()
+
+    # `_parallel_child_init` divides `cfg.SCAN_MEM_BYTES` across `workers`.
+    mm_path = tmp_path / "scan_mem.mm"
+    y_path = tmp_path / "scan_mem.y.npy"
+    fold_path = tmp_path / "scan_mem.fold.npy"
+    mm = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(n, nf))
+    mm[:] = X
+    mm.flush()
+    del mm
+    np.save(y_path, y)
+    np.save(fold_path, fold)
+    child_cfg = make_cfg()
+    spec = {
+        "cfg": child_cfg, "mm_path": str(mm_path), "offset": 0, "n": n, "nf": nf,
+        "stream": False, "y_path": str(y_path), "fold_path": str(fold_path),
+        "feat_cols": feat_cols, "threads": 1, "flush": False, "workers": 4,
+    }
+    saved_child = dict(w._CHILD)
+    try:
+        w._parallel_child_init(spec)
+        assert child_cfg.SCAN_MEM_BYTES == (1 << 30) // 4
+    finally:
+        w._CHILD.clear()
+        w._CHILD.update(saved_child)
+
+    # End-to-end 2-wave spawned run (N_SEEDS=3, FOLDS=2, PARALLEL=2) matches PARALLEL=1.
+    features, keys, n_pool = _identity_pool(tmp_path)
+    env_base = dict(
+        IDENTITY_ENV, MUMDIA_NN_FOLD_KEYS=str(keys), MUMDIA_NN_FOLDS="2",
+        MUMDIA_NN_SEEDS="3", MUMDIA_NN_PARALLEL_THREADS="1",
+    )
+    out_p1 = tmp_path / "cache_p1.parquet"
+    out_p2 = tmp_path / "cache_p2.parquet"
+    run_worker_ok("nn_rescore_worker.py", features, out_p1, env=dict(env_base, MUMDIA_NN_PARALLEL="1"))
+    run_worker_ok("nn_rescore_worker.py", features, out_p2, env=dict(env_base, MUMDIA_NN_PARALLEL="2"))
+    _assert_same_scores(out_p1, out_p2, n_pool, "2-wave init cache (PARALLEL=2 vs 1)")
+
+
+def test_early_stop_skips_redundant_tda_q_and_logs_exact_count(
+    torch_available, monkeypatch, capsys
+):
+    """On `EARLY_STOP`, `tda_q` is not re-run and logged target count is exact."""
+    import re
+    import torch
+
+    w = _import_worker()
+    rng = np.random.default_rng(37)
+    n, nf = 600, 6
+    y = np.zeros(n, dtype=np.uint8)
+    y[:150] = 1
+    rng.shuffle(y)
+    X = rng.normal(0.0, 0.2, (n, nf)).astype(np.float32)
+    X[:, 0] += y.astype(np.float32) * 10.0
+    fold = (np.arange(n) % 2).astype(np.int16)
+    feats = [f"f{j}" for j in range(nf)]
+    want_tr_targets = int(np.count_nonzero(y[fold != 0] == 1))
+
+    events = []
+    real_tda_q = w.tda_q
+
+    def _spy_tda_q(scores, is_target):
+        events.append("tda_q")
+        return real_tda_q(scores, is_target)
+
+    monkeypatch.setattr(w, "tda_q", _spy_tda_q)
+
+    for select_mode in ("window", "full"):
+        for neg_ratio, train_sub in ((0.0, 0.0), (2.0, 0.8), (0.5, 0.8)):
+            events.clear()
+            cfg = w._TrainConfig(
+                FOLDS=2, TRAIN_SUB=train_sub, WARM=False, WARM_EPOCHS=0,
+                NEG_RATIO=neg_ratio, NEG_SELECT="random", MARGIN_FRAC=0.5, ITERS=4,
+                EPOCHS=20, HIDDEN=[8], DROPOUT=0.0, LR=1e-2, WD=0.0, BATCH=64,
+                TRAIN_FDR=0.05, INIT_FDR_MAX=0.05, EARLY_STOP=True,
+                EARLY_STOP_TOL=0.05, PREGATHER_GB=1.0, CLAMP_TINY=1e-20,
+                FINAL_POOL_SCORE=False, SELECT=select_mode, GATHER="torch", DEVICE="cpu",
+                DEBUG_DENORMALS=False, SCAN_THREADS=1,
+                SCAN_ROWS_PER_THREAD=20_000, SCAN_MEM_BYTES=1 << 20,
+                INIT_SAMPLE=1000,
+            )
+            run_fold = w._build_trainer(torch, cfg, X, False, y, fold, feats, keyed_shuffle=True)
+            run_fold(0, 0)
+            out_txt = capsys.readouterr().out
+            mc = re.search(r"converged after (\d+) iteration", out_txt)
+            assert mc is not None, out_txt
+            stopped_iter = int(mc.group(1))
+            m = re.search(r"train targets@5% = (\d+)", out_txt)
+            assert m is not None, out_txt
+            assert int(m.group(1)) == want_tr_targets, (select_mode, neg_ratio, train_sub, out_txt)
+            if select_mode == "window":
+                assert not events, f"expected zero tda_q calls under window mode, got {events}"
+            else:
+                # Exactly one tda_q per selection (0..stopped_iter inclusive); none after break.
+                assert len(events) == stopped_iter + 1, (stopped_iter, len(events), out_txt)

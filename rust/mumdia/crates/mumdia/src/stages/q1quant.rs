@@ -34,14 +34,18 @@
 use std::collections::HashMap;
 
 use anyhow::{bail, Context, Result};
-use arrow::array::{Array, Int32Array, UInt32Array};
+use arrow::array::{Array, Float64Array, Int32Array, UInt32Array};
+use arrow::datatypes::DataType;
+use arrow::record_batch::RecordBatch;
 use mumdia_core::config::Q1FragModel;
-use mumdia_io::table::{ListF32, TableFile};
+use mumdia_io::table::{require_no_nulls, ListF32, TableFile};
+use rayon::prelude::*;
 
 use super::q1frag;
 
 /// What quant reads under `quant.q1_fragments` or `quant.q1_cycle_halfwidth` besides its
-/// usual inputs.
+/// usual inputs. `quant.trace_tol_scale` above 1, which excludes both, reads `spectra_ms2`
+/// too (any version: the peaks, not the sweep).
 #[derive(Clone, Copy, Debug)]
 pub struct Q1QuantInputs<'a> {
     /// The run's psms_extracted v6 (`extract.q1_fragments`); its report records the Q1 model.
@@ -213,45 +217,183 @@ pub fn load_rows(
     Ok(out)
 }
 
-/// The fragment rows of `wanted` candidates in a chromatogram table, in table order: name and
-/// library m/z, the MS1 pseudo-traces left out. Only the scalar columns are read.
-pub fn load_fragment_mz(
-    chromatograms: &str,
-    wanted: &HashMap<u32, i32>,
-) -> Result<HashMap<u32, Vec<(String, f64)>>> {
-    let t = TableFile::open(chromatograms)?;
-    let mut out: HashMap<u32, Vec<(String, f64)>> = HashMap::new();
-    t.for_each_batch(
-        Some(&["candidate_id", "frag_name", "frag_mz"]),
-        1 << 16,
-        |b| {
+const CID_BITSET_MAX_BYTES: usize = 64 << 20;
+
+enum IndexedCidBits {
+    Bits { base: u32, bits: Vec<u64> },
+    Search,
+}
+
+impl IndexedCidBits {
+    fn build(cids: &[u32]) -> Self {
+        let (base, top) = (cids[0], cids[cids.len() - 1]);
+        let span = u64::from(top - base) + 1;
+        if span.div_ceil(64) * 8 > CID_BITSET_MAX_BYTES as u64 {
+            return Self::Search;
+        }
+        let mut bits = vec![0u64; (span as usize).div_ceil(64)];
+        for &c in cids {
+            let k = (c - base) as usize;
+            bits[k >> 6] |= 1u64 << (k & 63);
+        }
+        Self::Bits { base, bits }
+    }
+
+    #[inline]
+    fn may_contain(&self, c: u32) -> bool {
+        match self {
+            Self::Bits { base, bits } => match c.checked_sub(*base) {
+                Some(k) => {
+                    let k = k as usize;
+                    bits.get(k >> 6).is_some_and(|w| (w >> (k & 63)) & 1 == 1)
+                }
+                None => false,
+            },
+            Self::Search => true,
+        }
+    }
+}
+
+fn any_in_range(sorted: &[u32], lo: f64, hi: f64) -> bool {
+    let at = sorted.partition_point(|&c| f64::from(c) < lo);
+    at < sorted.len() && f64::from(sorted[at]) <= hi
+}
+
+/// The psms_extracted rows for ascending, distinct `cids` paired with their `ranks`
+/// (`ranks[ci]` is the peak rank wanted for `cids[ci]`), with row-group pruning and
+/// bounded parallel waves. Merging in ascending row-group order preserves the exact
+/// last-write-wins semantics of [`load_rows`].
+pub fn load_rows_indexed(
+    psms_extracted: &str,
+    cids: &[u32],
+    ranks: &[i32],
+) -> Result<Vec<Option<CandRow>>> {
+    if cids.len() != ranks.len() {
+        bail!(
+            "quant.q1_fragments: cids ({}) and ranks ({}) differ in length",
+            cids.len(),
+            ranks.len()
+        );
+    }
+    if cids.windows(2).any(|w| w[0] >= w[1]) {
+        bail!("quant.q1_fragments: candidate ids must be strictly ascending");
+    }
+    let t = TableFile::open(psms_extracted)?;
+    for c in [
+        "q1f_frag_class",
+        "peak_rank",
+        "precursor_mz",
+        "charge",
+        "apex_rt",
+    ] {
+        if !t.has_column(c) {
+            bail!(
+                "quant.q1_fragments needs the per-fragment Q1 decisions, and {psms_extracted} \
+                 has no {c} column: extract the run with extract.q1_fragments"
+            );
+        }
+    }
+    if cids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stats = t.row_group_stats("candidate_id")?;
+    let mut kept_rgs: Vec<(usize, usize)> = Vec::with_capacity(stats.len());
+    let mut first = 0usize;
+    for s in &stats {
+        let start = first;
+        first += s.rows;
+        if s.rows == 0 {
+            continue;
+        }
+        if let (Some(gmin), Some(gmax)) = (s.min, s.max) {
+            if !any_in_range(cids, gmin, gmax) {
+                continue;
+            }
+        }
+        kept_rgs.push((start, s.rows));
+    }
+    let mut out: Vec<Option<CandRow>> = vec![None; cids.len()];
+    if kept_rgs.is_empty() {
+        return Ok(out);
+    }
+    let bits = IndexedCidBits::build(cids);
+    let proj = [
+        "candidate_id",
+        "peak_rank",
+        "precursor_mz",
+        "charge",
+        "apex_rt",
+        "q1f_frag_class",
+    ];
+    let read_rg = |span: &TableFile| -> Result<Vec<(usize, CandRow)>> {
+        let mut found: Vec<(usize, CandRow)> = Vec::new();
+        span.for_each_batch(Some(&proj), 1 << 16, |b| {
             let col = |n: &str| -> Result<&arrow::array::ArrayRef> {
                 Ok(b.column(b.schema().index_of(n)?))
+            };
+            let f64s = |n: &str| -> Result<&Float64Array> {
+                col(n)?
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .with_context(|| format!("psms_extracted.{n} is not f64"))
             };
             let cid = col("candidate_id")?
                 .as_any()
                 .downcast_ref::<UInt32Array>()
-                .context("chromatograms.candidate_id is not u32")?;
-            let name = col("frag_name")?
+                .context("psms_extracted.candidate_id is not u32")?;
+            let rank = col("peak_rank")?
                 .as_any()
-                .downcast_ref::<arrow::array::StringArray>()
-                .context("chromatograms.frag_name is not utf8")?;
-            let mz = col("frag_mz")?
+                .downcast_ref::<Int32Array>()
+                .context("psms_extracted.peak_rank is not i32")?;
+            let z = col("charge")?
                 .as_any()
-                .downcast_ref::<arrow::array::Float64Array>()
-                .context("chromatograms.frag_mz is not f64")?;
+                .downcast_ref::<Int32Array>()
+                .context("psms_extracted.charge is not i32")?;
+            let (pm, apex) = (f64s("precursor_mz")?, f64s("apex_rt")?);
+            let cls = ListF32::of(col("q1f_frag_class")?, "q1f_frag_class")?;
             for k in 0..b.num_rows() {
                 let c = cid.value(k);
-                if !wanted.contains_key(&c) || name.value(k).starts_with("ms1_") {
+                if !bits.may_contain(c) {
                     continue;
                 }
-                out.entry(c)
-                    .or_default()
-                    .push((name.value(k).to_string(), mz.value(k)));
+                let Ok(ci) = cids.binary_search(&c) else {
+                    continue;
+                };
+                if ranks[ci] != rank.value(k) {
+                    continue;
+                }
+                found.push((
+                    ci,
+                    CandRow {
+                        precursor_mz: pm.value(k),
+                        charge: z.value(k),
+                        apex_rt: apex.value(k),
+                        class: cls.row_slice(k, "q1f_frag_class")?.to_vec(),
+                    },
+                ));
             }
             Ok(())
-        },
-    )?;
+        })?;
+        Ok(found)
+    };
+    let readers = rayon::current_num_threads().clamp(1, 8);
+    for chunk in kept_rgs.chunks(readers) {
+        let parts: Vec<Result<Vec<(usize, CandRow)>>> = if chunk.len() == 1 {
+            let (start, rows) = chunk[0];
+            vec![t.span(start, rows).and_then(|sp| read_rg(&sp))]
+        } else {
+            let spans: Vec<TableFile> = chunk
+                .iter()
+                .map(|&(start, rows)| t.span(start, rows))
+                .collect::<Result<_>>()?;
+            spans.par_iter().map(read_rg).collect()
+        };
+        for part in parts {
+            for (ci, row) in part? {
+                out[ci] = Some(row);
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -288,35 +430,93 @@ impl SweepScans {
     }
 
     /// The sweep of a spectra_ms2 table, `None` for a table that records none (any version
-    /// but v3).
+    /// but v3). Opens the file once and streams only the columns needed in one pass.
     pub fn try_load(spectra_ms2: &str) -> Result<Option<SweepScans>> {
-        let Some(sweep) = crate::spectra::load_q1_sweep(spectra_ms2)? else {
+        let t =
+            TableFile::open(spectra_ms2).with_context(|| format!("loading ms2 {spectra_ms2}"))?;
+        if !(t.has_column("q1_cycle") && t.has_column("q1_step")) {
             return Ok(None);
-        };
-        let t = TableFile::open(spectra_ms2)?;
-        let (rt, target, lower, upper) = (
-            t.f64("rt_seconds")?,
-            t.f64("window_target")?,
-            t.f64("window_lower")?,
-            t.f64("window_upper")?,
-        );
-        let scan = &sweep.scan_index;
-        if [
-            rt.len(),
-            target.len(),
-            lower.len(),
-            upper.len(),
-            sweep.cycle.len(),
-        ]
-        .iter()
-        .any(|&n| n != scan.len())
-        {
-            bail!("quant.q1_fragments: the columns of {spectra_ms2} differ in length");
         }
-        let mut order: Vec<usize> = (0..rt.len()).collect();
-        order.sort_by(|&a, &b| rt[a].total_cmp(&rt[b]).then(scan[a].cmp(&scan[b])));
-        let pick = |v: &[f64]| -> Vec<f64> { order.iter().map(|&i| v[i]).collect() };
-        let rt_s = pick(&rt);
+        let step_idx = t.schema.index_of("q1_step")?;
+        if t.schema.field(step_idx).data_type() != &DataType::UInt32 {
+            bail!("column 'q1_step' in {spectra_ms2} is not u32");
+        }
+        let n = t.nrows;
+        let mut scan: Vec<u32> = Vec::with_capacity(n);
+        let mut cycle: Vec<u32> = Vec::with_capacity(n);
+        let mut rt: Vec<f64> = Vec::with_capacity(n);
+        let mut target: Vec<f64> = Vec::with_capacity(n);
+        let mut lower: Vec<f64> = Vec::with_capacity(n);
+        let mut upper: Vec<f64> = Vec::with_capacity(n);
+        let mut row_off = 0usize;
+        let push_f64_nan = |out: &mut Vec<f64>, a: &Float64Array| {
+            if a.null_count() == 0 {
+                out.extend_from_slice(a.values());
+            } else {
+                out.extend((0..a.len()).map(|k| if a.is_null(k) { f64::NAN } else { a.value(k) }));
+            }
+        };
+        let proj = [
+            "scan_index",
+            "q1_cycle",
+            "rt_seconds",
+            "window_target",
+            "window_lower",
+            "window_upper",
+        ];
+        t.for_each_batch(Some(&proj), 1 << 16, |b: &RecordBatch| {
+            let u32_col = |name: &str| -> Result<&UInt32Array> {
+                let idx = b.schema().index_of(name)?;
+                b.column(idx)
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .with_context(|| format!("column '{name}' is not u32"))
+            };
+            let f64_col = |name: &str| -> Result<&Float64Array> {
+                let idx = b.schema().index_of(name)?;
+                b.column(idx)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .with_context(|| format!("column '{name}' is not f64"))
+            };
+            let a_scan = u32_col("scan_index")?;
+            let a_cycle = u32_col("q1_cycle")?;
+            require_no_nulls(a_scan, "scan_index", spectra_ms2, row_off)?;
+            require_no_nulls(a_cycle, "q1_cycle", spectra_ms2, row_off)?;
+            let a_rt = f64_col("rt_seconds")?;
+            let a_target = f64_col("window_target")?;
+            let a_lower = f64_col("window_lower")?;
+            let a_upper = f64_col("window_upper")?;
+            scan.extend_from_slice(a_scan.values());
+            cycle.extend_from_slice(a_cycle.values());
+            push_f64_nan(&mut rt, a_rt);
+            push_f64_nan(&mut target, a_target);
+            push_f64_nan(&mut lower, a_lower);
+            push_f64_nan(&mut upper, a_upper);
+            row_off += b.num_rows();
+            Ok(())
+        })?;
+        let already_sorted = (1..rt.len()).all(|i| {
+            rt[i - 1]
+                .total_cmp(&rt[i])
+                .then(scan[i - 1].cmp(&scan[i]))
+                .is_le()
+        });
+        let (rt_s, cycle_s, target_s, lower_s, upper_s) = if already_sorted {
+            drop(scan);
+            (rt, cycle, target, lower, upper)
+        } else {
+            let mut order: Vec<usize> = (0..rt.len()).collect();
+            order.sort_by(|&a, &b| rt[a].total_cmp(&rt[b]).then(scan[a].cmp(&scan[b])));
+            drop(scan);
+            let pick_f64 = |v: &[f64]| -> Vec<f64> { order.iter().map(|&i| v[i]).collect() };
+            let rt_s = pick_f64(&rt);
+            let cycle_s: Vec<u32> = order.iter().map(|&i| cycle[i]).collect();
+            let target_s = pick_f64(&target);
+            let lower_s = pick_f64(&lower);
+            let upper_s = pick_f64(&upper);
+            (rt_s, cycle_s, target_s, lower_s, upper_s)
+        };
         let mut gaps: Vec<f64> = rt_s
             .windows(2)
             .map(|w| w[1] - w[0])
@@ -324,10 +524,10 @@ impl SweepScans {
             .collect();
         let med = super::quant_pattern::median(&mut gaps);
         Ok(Some(SweepScans {
-            cycle: order.iter().map(|&i| sweep.cycle[i]).collect(),
-            target: pick(&target),
-            lower: pick(&lower),
-            upper: pick(&upper),
+            cycle: cycle_s,
+            target: target_s,
+            lower: lower_s,
+            upper: upper_s,
             rt: rt_s,
             tol: if med.is_finite() { 0.45 * med } else { 0.0 },
         }))
@@ -478,6 +678,68 @@ pub fn cand_model(m: &Q1FragModel, row: &CandRow, frags: &[(String, f64)]) -> q1
         &ones,
         &|_| 1.0,
     )
+}
+
+/// Zero-allocation slice variant of [`cand_model`] for the parallel collapse path.
+pub fn cand_model_slices(
+    m: &Q1FragModel,
+    row: &CandRow,
+    mzs: &[f64],
+    zs: &[i32],
+    ones: &[f64],
+) -> q1frag::CandQ1 {
+    q1frag::CandQ1::new(
+        m,
+        row.precursor_mz,
+        row.charge,
+        row.apex_rt,
+        mzs,
+        zs,
+        ones,
+        &|_| 1.0,
+    )
+}
+
+/// Collapse an RT axis once per unique axis into mean retention times per cycle.
+/// Bit-identical to the RT output of [`collapse_trace`].
+pub fn collapse_rt(located: &[(u32, f64)], rt: &[f32]) -> Vec<f32> {
+    debug_assert_eq!(located.len(), rt.len());
+    let mut out_rt = Vec::new();
+    let mut i = 0usize;
+    while i < rt.len() {
+        let c = located[i].0;
+        let (mut srt, mut n) = (0.0f64, 0usize);
+        while i < rt.len() && located[i].0 == c {
+            srt += rt[i] as f64;
+            n += 1;
+            i += 1;
+        }
+        out_rt.push((srt / n as f64) as f32);
+    }
+    out_rt
+}
+
+/// Append one trace's collapsed per-cycle least-squares amplitudes into `out`, reading
+/// samples through `at(i)` so trimmed traces need no dense copy. Bit-identical to the
+/// intensity output of [`collapse_trace`].
+pub fn collapse_intensity_into(
+    located: &[(u32, f64)],
+    at: impl Fn(usize) -> f32,
+    weight: impl Fn(f64) -> f64,
+    out: &mut Vec<f32>,
+) {
+    let mut i = 0usize;
+    while i < located.len() {
+        let c = located[i].0;
+        let (mut swx, mut sww) = (0.0f64, 0.0f64);
+        while i < located.len() && located[i].0 == c {
+            let w = weight(located[i].1);
+            swx += w * at(i) as f64;
+            sww += w * w;
+            i += 1;
+        }
+        out.push(if sww > 0.0 { (swx / sww) as f32 } else { 0.0 });
+    }
 }
 
 /// One trace collapsed to one value per cycle: `located` is the cycle and target of every
@@ -902,6 +1164,7 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: cfg.reads_q1_sweep().then_some(Q1QuantInputs {
                 psms_extracted: Some(&fx.psms),
@@ -980,6 +1243,7 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })
@@ -1057,6 +1321,7 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: Some(Q1QuantInputs {
                 psms_extracted: None,
@@ -1083,10 +1348,445 @@ mod run_tests {
             cross_run: None,
             export_cross_run: false,
             first_pass_ids: None,
+            confidence_first_pass_ids: None,
             pattern_fragments: None,
             q1: None,
         })
         .unwrap_err();
         assert!(format!("{err:#}").contains("--spectra-ms2"), "{err:#}");
+    }
+
+    #[test]
+    fn q1_collapse_chunked_matches_dense_collapse_trace_bit_for_bit() {
+        let m = model();
+        let row = CandRow {
+            precursor_mz: target(12),
+            charge: 2,
+            apex_rt: rt_of(4, 12),
+            class: vec![1.0, 1.0, 1.0, 2.0],
+        };
+        let frags = vec![
+            ("y4".to_string(), 600.31),
+            ("y5^2".to_string(), 357.20),
+            ("y6".to_string(), 812.46),
+            ("b3".to_string(), 345.18),
+        ];
+        let mzs: Vec<f64> = frags.iter().map(|f| f.1).collect();
+        let zs: Vec<i32> = frags
+            .iter()
+            .map(|f| super::super::q1frag::frag_charge_of(&f.0))
+            .collect();
+        let ones = vec![1.0; frags.len()];
+        let c_ref = cand_model(&m, &row, &frags);
+        let c_sl = cand_model_slices(&m, &row, &mzs, &zs, &ones);
+
+        let pm = target(12);
+        let grid: Vec<(u32, u32)> = (0..CYCLES)
+            .flat_map(|c| (0..STEPS).map(move |s| (c, s)))
+            .filter(|&(_, s)| (target(s) - pm).abs() <= 1.9)
+            .collect();
+        let rt: Vec<f32> = grid.iter().map(|&(c, s)| rt_of(c, s) as f32).collect();
+        let fx = fixture("chunked_bits");
+        let sw = SweepScans::load(&fx.spectra).unwrap();
+        let located = sw.locate_axis(&rt, pm).unwrap();
+        let crt = collapse_rt(&located, &rt);
+
+        // Include leading zeros, trailing zeros, and -0.0 inside a trimmed trace.
+        let mut dense = vec![0.0f32; rt.len()];
+        if dense.len() >= 10 {
+            dense[3] = -0.0;
+            dense[4] = 12.5;
+            dense[7] = 44.25;
+            let dlen = dense.len();
+            dense[dlen - 4] = 3.0;
+        }
+        let tr = dense.clone();
+        // Trim leading/trailing +0.0 exactly as ChromStore does.
+        let mut lo = 0usize;
+        let mut hi = tr.len();
+        while lo < hi && tr[lo].to_bits() == 0 {
+            lo += 1;
+        }
+        while hi > lo && tr[hi - 1].to_bits() == 0 {
+            hi -= 1;
+        }
+        let trimmed = &tr[lo..hi];
+        let at = |idx: usize| {
+            if idx >= lo && idx < hi {
+                trimmed[idx - lo]
+            } else {
+                0.0
+            }
+        };
+        for f in 0..frags.len() {
+            let (ref_rt, ref_it) =
+                collapse_trace(&located, &rt, &dense, &|t| step_weight(&m, &c_ref, f, t));
+            let mut got_it = Vec::new();
+            collapse_intensity_into(&located, at, |t| step_weight(&m, &c_sl, f, t), &mut got_it);
+            assert_eq!(
+                crt.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                ref_rt.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "rt bits differ for frag {f}"
+            );
+            assert_eq!(
+                got_it.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                ref_it.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "intensity bits differ for frag {f}"
+            );
+        }
+
+        // End-to-end multi-axis + NO_AXIS + >Q1_COLLAPSE_CHUNK (4100 candidates).
+        let n_big = 4100u32;
+        let (mut s_cid, mut s_base, mut s_pf, mut s_z, mut s_lbl, mut s_pg, mut s_q, mut s_ax) = (
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let (mut c_cid, mut c_nm, mut c_mz, mut c_pr, mut c_rt, mut c_it) =
+            (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut e_cid, mut e_rk, mut e_ax, mut e_pm, mut e_z, mut e_c, mut e_w, mut e_cls) = (
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let rt_alt: Vec<f32> = rt.iter().step_by(2).copied().collect();
+        let grid_alt: Vec<(u32, u32)> = grid.iter().step_by(2).copied().collect();
+        for ci in 0..n_big {
+            let cid = ci + 1;
+            let is_multi = ci == 0 || ci == 4097;
+            let has_no_axis = ci == 1 || ci == 4096;
+            let cls = vec![1.0f32, 1.0, 1.0, 2.0];
+            s_cid.push(cid);
+            s_base.push(cid);
+            s_pf.push(format!("P{cid}"));
+            s_z.push(2);
+            s_lbl.push("target".to_string());
+            s_pg.push("PG".to_string());
+            s_q.push(0.0);
+            s_ax.push(rt_of(4, 12));
+            e_cid.push(cid);
+            e_rk.push(0);
+            e_ax.push(rt_of(4, 12));
+            e_pm.push(pm);
+            e_z.push(2);
+            e_c.push(0.0);
+            e_w.push(1.0);
+            e_cls.push(cls);
+            for (f, frag) in frags.iter().enumerate().take(4) {
+                c_cid.push(cid);
+                c_nm.push(frag.0.clone());
+                c_mz.push(frag.1);
+                c_pr.push(1.0f32 - 0.1 * f as f32);
+                if has_no_axis && f == 2 {
+                    c_rt.push(Vec::new());
+                    c_it.push(Vec::new());
+                } else if is_multi && f == 3 {
+                    c_rt.push(rt_alt.clone());
+                    c_it.push(
+                        grid_alt
+                            .iter()
+                            .map(|&(c, s)| {
+                                (50.0 * G[c as usize] * step_weight(&m, &c_ref, f, target(s)))
+                                    as f32
+                            })
+                            .collect(),
+                    );
+                } else {
+                    c_rt.push(rt.clone());
+                    c_it.push(
+                        grid.iter()
+                            .map(|&(c, s)| {
+                                (100.0 * G[c as usize] * step_weight(&m, &c_ref, f, target(s)))
+                                    as f32
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
+        let scored = path("big_q1_scored.parquet");
+        let chrom = path("big_q1_chrom.parquet");
+        let psms = path("big_q1_psms.parquet");
+        write_table(
+            &scored,
+            vec![
+                Col::U32("candidate_id".into(), s_cid),
+                Col::U32("base_peptide_id".into(), s_base),
+                Col::Str("peptidoform".into(), s_pf),
+                Col::I32("charge".into(), s_z),
+                Col::Str("label".into(), s_lbl),
+                Col::Str("protein_group".into(), s_pg),
+                Col::F64("peptide_q_value".into(), s_q),
+                Col::F64("apex_rt".into(), s_ax),
+            ],
+        )
+        .unwrap();
+        write_table(
+            &chrom,
+            vec![
+                Col::U32("candidate_id".into(), c_cid),
+                Col::Str("frag_name".into(), c_nm),
+                Col::F64("frag_mz".into(), c_mz),
+                Col::F32("predicted_intensity".into(), c_pr),
+                Col::ListF32("rt".into(), c_rt),
+                Col::ListF32("intensity".into(), c_it),
+            ],
+        )
+        .unwrap();
+        write_table(
+            &psms,
+            vec![
+                Col::U32("candidate_id".into(), e_cid),
+                Col::I32("peak_rank".into(), e_rk),
+                Col::F64("apex_rt".into(), e_ax),
+                Col::F64("precursor_mz".into(), e_pm),
+                Col::I32("charge".into(), e_z),
+                Col::F64("q1f_centre".into(), e_c),
+                Col::F64("q1f_width".into(), e_w),
+                Col::ListF32("q1f_frag_class".into(), e_cls),
+            ],
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{psms}.report.json"),
+            serde_json::to_string(&serde_json::json!({"params": {"q1_fragments": model()}}))
+                .unwrap(),
+        )
+        .unwrap();
+        let big_fx = Fixture {
+            scored,
+            chrom,
+            psms,
+            spectra: fx.spectra,
+        };
+        let cfg = QuantConfig {
+            q1_fragments: true,
+            ..QuantConfig::default()
+        };
+        let (t, rep) = quant(&big_fx, &cfg, "big_q1_out");
+        assert_eq!(t.nrows, n_big as usize);
+        assert_eq!(
+            rep["params"]["q1_fragments"]["candidates"]["belonging"],
+            n_big
+        );
+        assert_eq!(
+            rep["params"]["q1_fragments"]["candidates"]["uncollapsed_off_sweep"],
+            0
+        );
+        // Candidates 0 and 4097 share identical inputs across chunk boundary.
+        let qs = t.opt_f64("quantity").unwrap();
+        assert_eq!(qs[0].unwrap().to_bits(), qs[4097].unwrap().to_bits());
+        assert_eq!(qs[1].unwrap().to_bits(), qs[4096].unwrap().to_bits());
+    }
+
+    #[test]
+    fn q1_load_rows_indexed_prunes_row_groups_and_matches_full_scan() {
+        let p = path("q1_idx_psms.parquet");
+        let mut w = mumdia_io::table::TableWriter::new(&p).with_row_group_rows(3);
+        let cids = vec![1u32, 1, 5, 10, 10, 20, 30, 30, 40];
+        let ranks = vec![0i32, 1, 0, 0, 0, 2, 0, 1, 0];
+        let pmz: Vec<f64> = (0..cids.len()).map(|i| 500.0 + i as f64).collect();
+        let zs = vec![2i32; cids.len()];
+        let apex: Vec<f64> = (0..cids.len()).map(|i| 100.0 + i as f64).collect();
+        let cls: Vec<Vec<f32>> = (0..cids.len()).map(|i| vec![1.0, i as f32]).collect();
+        w.write_cols(vec![
+            Col::U32("candidate_id".into(), cids),
+            Col::I32("peak_rank".into(), ranks),
+            Col::F64("precursor_mz".into(), pmz),
+            Col::I32("charge".into(), zs),
+            Col::F64("apex_rt".into(), apex),
+            Col::ListF32("q1f_frag_class".into(), cls),
+        ])
+        .unwrap();
+        w.close().unwrap();
+
+        let want_cids = vec![1u32, 7, 10, 20, 30, 99];
+        let want_ranks = vec![1i32, 0, 0, 2, 5, 0];
+        let wanted_map: HashMap<u32, i32> = want_cids
+            .iter()
+            .copied()
+            .zip(want_ranks.iter().copied())
+            .collect();
+        let expected = load_rows(&p, &wanted_map).unwrap();
+        let got = load_rows_indexed(&p, &want_cids, &want_ranks).unwrap();
+        assert_eq!(got.len(), want_cids.len());
+        for (ci, &c) in want_cids.iter().enumerate() {
+            assert_eq!(got[ci].as_ref(), expected.get(&c), "cid {c}");
+        }
+        // Duplicate (cid=10, rank=0): last row wins (index 4, precursor_mz = 504.0).
+        assert_eq!(got[2].as_ref().unwrap().precursor_mz, 504.0);
+        // Non-zero selected_peak_rank (cid=1, rank=1 -> index 1, precursor_mz = 501.0).
+        assert_eq!(got[0].as_ref().unwrap().precursor_mz, 501.0);
+        assert_eq!(got[3].as_ref().unwrap().precursor_mz, 505.0);
+        assert!(got[4].is_none());
+        assert!(got[5].is_none());
+    }
+
+    #[test]
+    fn q1_cycle_window_reuses_sweep_when_some_uncollapsed_and_skips_when_all_collapsed() {
+        let fx = fixture("cyc_reuse");
+        let cfg = QuantConfig {
+            q1_fragments: true,
+            q1_cycle_halfwidth: Some(2),
+            ..QuantConfig::default()
+        };
+        // (a) All candidates collapsed (`kept == 0`).
+        let (ta, repa) = quant(&fx, &cfg, "cyc_reuse_all");
+        let wa = &repa["params"]["q1_cycle_window"];
+        assert_eq!(wa["applied"], true);
+        assert_eq!(wa["candidates"], 2);
+        assert_eq!(wa["collapsed"], 2);
+        assert_eq!(wa["measured"], 0);
+        assert_eq!(wa["fixed_scan_halfwidth_kept"], 0);
+        assert!(wa["samples_per_cycle_median"].is_null());
+        assert_eq!(wa["halfwidth_min"], 2.0);
+        assert_eq!(wa["halfwidth_median"], 2.0);
+        assert_eq!(wa["halfwidth_max"], 2.0);
+        assert_eq!(ta.str("q1_quant").unwrap(), ["belonging", "fallback"]);
+
+        // (b) Drop candidate 2 from psms_extracted so 1 candidate is uncollapsed (`kept == 1`).
+        let psms_one = path("cyc_reuse_one_psms.parquet");
+        write_table(
+            &psms_one,
+            vec![
+                Col::U32("candidate_id".into(), vec![1]),
+                Col::I32("peak_rank".into(), vec![0]),
+                Col::F64("apex_rt".into(), vec![rt_of(4, 12)]),
+                Col::F64("precursor_mz".into(), vec![target(12)]),
+                Col::I32("charge".into(), vec![2]),
+                Col::F64("q1f_centre".into(), vec![0.0]),
+                Col::F64("q1f_width".into(), vec![1.0]),
+                Col::ListF32("q1f_frag_class".into(), vec![vec![1.0, 1.0, 1.0, 2.0]]),
+            ],
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{psms_one}.report.json"),
+            serde_json::to_string(&serde_json::json!({"params": {"q1_fragments": model()}}))
+                .unwrap(),
+        )
+        .unwrap();
+        let fx_one = Fixture {
+            scored: fx.scored,
+            chrom: fx.chrom,
+            psms: psms_one,
+            spectra: fx.spectra,
+        };
+        let (tb, repb) = quant(&fx_one, &cfg, "cyc_reuse_one");
+        let wb = &repb["params"]["q1_cycle_window"];
+        assert_eq!(wb["applied"], true);
+        assert_eq!(wb["collapsed"], 1);
+        assert_eq!(wb["measured"], 1);
+        assert_eq!(wb["samples_per_cycle_median"], 5.0);
+        assert_eq!(wb["halfwidth_min"], 2.0);
+        assert_eq!(wb["halfwidth_max"], 10.0);
+        assert_eq!(tb.str("q1_quant").unwrap(), ["belonging", "uncollapsed"]);
+        // Candidate 1 is identical in both runs.
+        assert_eq!(
+            tb.opt_f64("quantity").unwrap()[0].unwrap().to_bits(),
+            ta.opt_f64("quantity").unwrap()[0].unwrap().to_bits()
+        );
+    }
+
+    #[test]
+    fn q1_fragments_missing_frag_mz_fails_before_collapse() {
+        let fx = fixture("no_fmz");
+        let bad_chrom = path("no_fmz_chrom.parquet");
+        let t = TableFile::open(&fx.chrom).unwrap();
+        let rt = t.list_f32("rt").unwrap();
+        let it = t.list_f32("intensity").unwrap();
+        write_table(
+            &bad_chrom,
+            vec![
+                Col::U32("candidate_id".into(), t.u32("candidate_id").unwrap()),
+                Col::Str("frag_name".into(), t.str("frag_name").unwrap()),
+                Col::F32(
+                    "predicted_intensity".into(),
+                    t.f32("predicted_intensity").unwrap(),
+                ),
+                Col::ListF32("rt".into(), rt),
+                Col::ListF32("intensity".into(), it),
+            ],
+        )
+        .unwrap();
+        let cfg = QuantConfig {
+            q1_fragments: true,
+            ..QuantConfig::default()
+        };
+        let err = run(QuantParams {
+            psms_scored: &fx.scored,
+            chromatograms: &[ChromTable::whole(&bad_chrom)],
+            out_peptide: Some(&path("no_fmz_pep.parquet")),
+            out_protein: Some(&path("no_fmz_prot.parquet")),
+            out_fragment: None,
+            out_peak_bounds: None,
+            out_quant_fragments: None,
+            cfg: &cfg,
+            config_hash: "test",
+            cross_run: None,
+            export_cross_run: false,
+            first_pass_ids: None,
+            confidence_first_pass_ids: None,
+            pattern_fragments: None,
+            q1: Some(Q1QuantInputs {
+                psms_extracted: Some(&fx.psms),
+                spectra_ms2: &fx.spectra,
+            }),
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("has no frag_mz column"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn sweep_scans_try_load_matches_unsorted_and_presorted_spectra() {
+        let fx = fixture("sweep_sort");
+        let sorted = SweepScans::try_load(&fx.spectra).unwrap().unwrap();
+        let t = TableFile::open(&fx.spectra).unwrap();
+        let n = t.nrows;
+        let si = t.u32("scan_index").unwrap();
+        let rt = t.f64("rt_seconds").unwrap();
+        let tg = t.f64("window_target").unwrap();
+        let lo = t.f64("window_lower").unwrap();
+        let hi = t.f64("window_upper").unwrap();
+        let cy = t.u32("q1_cycle").unwrap();
+        let st = t.u32("q1_step").unwrap();
+        let perm: Vec<usize> = (0..n).rev().collect();
+        let shuffled = path("sweep_sort_shuffled.parquet");
+        write_table(
+            &shuffled,
+            vec![
+                Col::U32("scan_index".into(), perm.iter().map(|&i| si[i]).collect()),
+                Col::F64("rt_seconds".into(), perm.iter().map(|&i| rt[i]).collect()),
+                Col::F64(
+                    "window_target".into(),
+                    perm.iter().map(|&i| tg[i]).collect(),
+                ),
+                Col::F64("window_lower".into(), perm.iter().map(|&i| lo[i]).collect()),
+                Col::F64("window_upper".into(), perm.iter().map(|&i| hi[i]).collect()),
+                Col::U32("q1_cycle".into(), perm.iter().map(|&i| cy[i]).collect()),
+                Col::U32("q1_step".into(), perm.iter().map(|&i| st[i]).collect()),
+            ],
+        )
+        .unwrap();
+        let unsorted = SweepScans::try_load(&shuffled).unwrap().unwrap();
+        assert_eq!(sorted.rt, unsorted.rt);
+        assert_eq!(sorted.cycle, unsorted.cycle);
+        assert_eq!(sorted.target, unsorted.target);
+        assert_eq!(sorted.lower, unsorted.lower);
+        assert_eq!(sorted.upper, unsorted.upper);
+        assert_eq!(sorted.tol.to_bits(), unsorted.tol.to_bits());
     }
 }

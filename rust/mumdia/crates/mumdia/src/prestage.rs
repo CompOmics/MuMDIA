@@ -16,6 +16,7 @@
 //! (perf survey P0 and critic item 15).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -34,7 +35,7 @@ struct Hashed {
 /// `(bytes, blake3)` of a directory input, the timsTOF `.d` that the native reader takes:
 /// the blake3 of one `<name>\t<blake3>\n` line per regular file directly inside it, in name
 /// order, and their summed size. One level, as the acquisition files sit there.
-fn hash_dir(path: &str) -> Result<(u64, String)> {
+fn hash_dir(path: &str, cancel: &AtomicBool) -> Result<Option<(u64, String)>> {
     let mut files: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(path)?
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
@@ -43,11 +44,17 @@ fn hash_dir(path: &str) -> Result<(u64, String)> {
     files.sort();
     let (mut bytes, mut listing) = (0u64, String::new());
     for (name, p) in files {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let p = p.to_string_lossy();
         bytes += std::fs::metadata(p.as_ref())?.len();
-        listing.push_str(&format!("{name}\t{}\n", mumdia_io::hash::blake3_file(&p)?));
+        let Some(digest) = mumdia_io::hash::blake3_file_cancellable(&p, cancel)? else {
+            return Ok(None);
+        };
+        listing.push_str(&format!("{name}\t{digest}\n"));
     }
-    Ok((bytes, mumdia_io::hash::blake3_str(&listing)))
+    Ok(Some((bytes, mumdia_io::hash::blake3_str(&listing))))
 }
 
 /// Which inputs the hash thread has read so far, so a caller can wait for one before it
@@ -88,28 +95,73 @@ impl Drop for FinishOnDrop {
     }
 }
 
-fn hash_all(what: &str, inputs: Vec<(String, String)>, progress: &HashProgress) -> Vec<Hashed> {
+/// Whether an input is a spectra/mzML input that should be hashed ahead of multi-GB
+/// spectral libraries so `raw::discard_converted` (`HashProgress::wait_for`) never blocks
+/// behind a 30 GB `lib_fragments` hash and so mzML reads stay page-cache warm with `convert`.
+fn is_mzml_input(role: &str, path: &str) -> bool {
+    role == "mzml" || role.starts_with("mzml[") || path.to_ascii_lowercase().ends_with(".mzml")
+}
+
+/// Stable partition placing all spectra/mzML inputs first while preserving relative order
+/// within each group. `Manifest::inputs` is a `BTreeMap` keyed by role, so hashing order
+/// does not change a byte of the manifest.
+fn prioritize_mzml(inputs: Vec<(String, String)>) -> Vec<(String, String)> {
+    let (mut mzmls, rest): (Vec<_>, Vec<_>) = inputs
+        .into_iter()
+        .partition(|(role, path)| is_mzml_input(role, path));
+    mzmls.extend(rest);
+    mzmls
+}
+
+fn hash_all(
+    what: &str,
+    inputs: Vec<(String, String)>,
+    progress: &HashProgress,
+    cancel: &AtomicBool,
+) -> Vec<Hashed> {
     let t0 = Instant::now();
     let mut bytes_total = 0u64;
-    let out: Vec<Hashed> = inputs
-        .into_iter()
-        .map(|(role, path)| {
-            let result = std::fs::metadata(&path)
-                .map_err(anyhow::Error::from)
-                .and_then(|m| {
-                    if m.is_dir() {
-                        hash_dir(&path)
-                    } else {
-                        Ok((m.len(), mumdia_io::hash::blake3_file(&path)?))
+    let mut out = Vec::with_capacity(inputs.len());
+    for (role, path) in inputs {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let outcome = std::fs::metadata(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|m| {
+                if m.is_dir() {
+                    hash_dir(&path, cancel)
+                } else {
+                    match mumdia_io::hash::blake3_file_cancellable(&path, cancel)? {
+                        Some(h) => Ok(Some((m.len(), h))),
+                        None => Ok(None),
                     }
-                });
-            if let Ok((b, _)) = &result {
+                }
+            });
+        match outcome {
+            Ok(Some((b, h))) => {
                 bytes_total += b;
+                progress.mark(&path);
+                out.push(Hashed {
+                    role,
+                    path,
+                    result: Ok((b, h)),
+                });
             }
-            progress.mark(&path);
-            Hashed { role, path, result }
-        })
-        .collect();
+            Ok(None) => return out,
+            Err(e) => {
+                progress.mark(&path);
+                out.push(Hashed {
+                    role,
+                    path,
+                    result: Err(e),
+                });
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return out;
+    }
     let secs = t0.elapsed().as_secs_f64();
     info!(
         inputs = out.len(),
@@ -135,8 +187,9 @@ fn hash_all(what: &str, inputs: Vec<(String, String)>, progress: &HashProgress) 
 /// thread's timing nor the order of the list reaches the manifest.
 pub struct InputHashes {
     what: &'static str,
-    state: State,
+    state: Option<State>,
     progress: Arc<HashProgress>,
+    cancel: Arc<AtomicBool>,
 }
 
 enum State {
@@ -146,28 +199,33 @@ enum State {
 }
 
 impl InputHashes {
-    /// Start hashing `(role, path)` pairs. `what` names the orchestrator in the log.
+    /// Start hashing `(role, path)` pairs, prioritizing mzML/spectra inputs ahead of
+    /// library tables. `what` names the orchestrator in the log.
     pub fn spawn(what: &'static str, inputs: Vec<(String, String)>) -> Self {
+        let inputs = prioritize_mzml(inputs);
         let for_thread = inputs.clone();
         let progress = Arc::new(HashProgress::default());
+        let cancel = Arc::new(AtomicBool::new(false));
         let p = Arc::clone(&progress);
+        let c = Arc::clone(&cancel);
         let state = match std::thread::Builder::new()
             .name("mumdia-input-hash".into())
             .spawn(move || {
                 let done = FinishOnDrop(p);
-                hash_all(what, for_thread, &done.0)
+                hash_all(what, for_thread, &done.0, &c)
             }) {
             Ok(h) => State::Running(h),
             Err(e) => {
                 warn!(error = %e, "{what}: cannot start the input-hash thread; hashing inline");
                 let done = FinishOnDrop(Arc::clone(&progress));
-                State::Done(hash_all(what, inputs, &done.0))
+                State::Done(hash_all(what, inputs, &done.0, &cancel))
             }
         };
         Self {
             what,
-            state,
+            state: Some(state),
             progress,
+            cancel,
         }
     }
 
@@ -182,10 +240,10 @@ impl InputHashes {
     /// An input that could not be read is left out of the manifest with a warning, as the
     /// serial loop did: a missing input is a preflight error, so one that became unreadable
     /// since then is better reported than turned into a failed run at the very end.
-    pub fn record(self, man: &mut Manifest) -> BTreeMap<String, String> {
+    pub fn record(mut self, man: &mut Manifest) -> BTreeMap<String, String> {
         let t_wait = Instant::now();
-        let hashed = match self.state {
-            State::Running(h) => match h.join() {
+        let hashed = match self.state.take() {
+            Some(State::Running(h)) => match h.join() {
                 Ok(v) => v,
                 Err(_) => {
                     warn!(
@@ -196,7 +254,8 @@ impl InputHashes {
                     Vec::new()
                 }
             },
-            State::Done(v) => v,
+            Some(State::Done(v)) => v,
+            None => Vec::new(),
         };
         let waited = t_wait.elapsed().as_millis();
         if waited > 1000 {
@@ -224,6 +283,18 @@ impl InputHashes {
             }
         }
         by_role
+    }
+}
+
+impl Drop for InputHashes {
+    fn drop(&mut self) {
+        if let Some(State::Running(h)) = self.state.take() {
+            self.cancel.store(true, Ordering::Relaxed);
+            // Wait for the worker to exit after its current <= 4 MiB chunk so an aborted
+            // orchestrator does not leave background disk I/O or open Windows file handles
+            // behind. `FinishOnDrop` on the worker wakes any `HashProgress::wait_for` waiter.
+            let _ = h.join();
+        }
     }
 }
 
@@ -364,5 +435,68 @@ mod tests {
         );
         assert_eq!(by_role.len(), 2);
         assert_eq!(by_role["mzml"], serial.inputs["mzml"].content_hash);
+    }
+
+    #[test]
+    fn prioritize_mzml_moves_all_mzml_inputs_ahead_of_libraries_stably() {
+        let inputs: Vec<(String, String)> = [
+            ("mzml[0]", "a.mzML"),
+            ("fasta", "f.fa"),
+            ("lib_fragments", "frag.parquet"),
+            ("mzml[1]", "b.d"),
+            ("lib_precursors", "prec.parquet"),
+            ("mzml[2]", "c.raw"),
+            ("extra", "x.MZML"),
+        ]
+        .into_iter()
+        .map(|(r, p)| (r.to_string(), p.to_string()))
+        .collect();
+        let roles: Vec<String> = prioritize_mzml(inputs)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                "mzml[0]",
+                "mzml[1]",
+                "mzml[2]",
+                "extra",
+                "fasta",
+                "lib_fragments",
+                "lib_precursors",
+            ]
+        );
+    }
+
+    #[test]
+    fn dropping_input_hashes_cancels_the_worker_and_wakes_waiters() {
+        let dir = std::env::temp_dir().join(format!("mumdia_prestage_drop_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.parquet");
+        std::fs::write(&big, vec![9u8; 12 << 20]).unwrap();
+        let small = dir.join("small.bin");
+        std::fs::write(&small, b"ok").unwrap();
+
+        let hashes = InputHashes::spawn(
+            "test",
+            vec![("lib_fragments".into(), big.to_str().unwrap().to_string())],
+        );
+        let progress = hashes.progress();
+        let cancel = Arc::clone(&hashes.cancel);
+        drop(hashes);
+        assert!(cancel.load(Ordering::Relaxed));
+        progress.wait_for("never_hashed.mzML");
+
+        let mut man = Manifest::new("{}".into(), "d".repeat(64));
+        let h2 = InputHashes::spawn(
+            "test",
+            vec![("fasta".into(), small.to_str().unwrap().to_string())],
+        );
+        let cancel2 = Arc::clone(&h2.cancel);
+        let _ = h2.record(&mut man);
+        assert!(!cancel2.load(Ordering::Relaxed));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

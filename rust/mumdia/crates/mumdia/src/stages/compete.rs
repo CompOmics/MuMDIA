@@ -5,6 +5,7 @@
 //! precursor competes only against its own alternative peaks and a target never against
 //! its decoy; the grouping is configurable (`compete.group_by`).
 
+#[cfg(test)]
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,11 +31,349 @@ use tracing::{info, warn};
 use crate::stages::features::{feature_storage_type, FeatureSchema};
 
 /// Competition group key: `(base-or-peptidoform id, label code, bucket, peak rank)`.
-/// Fixed size, so a whole run's keys are one flat buffer rather than a String per PSM.
+/// Kept for test reference comparisons against the compact/wide entry buffers.
+#[cfg(test)]
 type GroupKey = (u32, u8, i64, i32);
 
 /// Rows per streamed batch of a single key column.
 const KEY_BATCH_ROWS: usize = 1 << 16;
+
+const SLOT_EMPTY: u32 = u32::MAX;
+
+enum ArenaOffs {
+    U32(Vec<u32>),
+    U64(Vec<u64>),
+}
+
+impl ArenaOffs {
+    fn with_capacity(cap: usize) -> Self {
+        let mut v = Vec::with_capacity(cap.saturating_add(1));
+        v.push(0);
+        Self::U32(v)
+    }
+
+    #[inline]
+    fn range(&self, id: u32) -> std::ops::Range<usize> {
+        let i = id as usize;
+        match self {
+            Self::U32(v) => v[i] as usize..v[i + 1] as usize,
+            Self::U64(v) => v[i] as usize..v[i + 1] as usize,
+        }
+    }
+
+    #[inline]
+    fn push_end(&mut self, new_len: usize) {
+        match self {
+            Self::U32(v) => {
+                if let Ok(end) = u32::try_from(new_len) {
+                    v.push(end);
+                } else {
+                    let mut wide: Vec<u64> = v.iter().map(|&x| u64::from(x)).collect();
+                    wide.push(new_len as u64);
+                    *self = Self::U64(wide);
+                }
+            }
+            Self::U64(v) => v.push(new_len as u64),
+        }
+    }
+}
+
+/// Non-cryptographic SplitMix64-finalized byte hash (identical mixing to `FastIntHasher`).
+#[inline]
+fn hash_bytes_32(s: &[u8]) -> u32 {
+    use std::hash::Hasher;
+    let mut h = crate::stages::quant_pattern::FastIntHasher::default();
+    h.write(s);
+    let x = h.finish();
+    (x ^ (x >> 32)) as u32
+}
+
+struct PformInterner {
+    bytes: Vec<u8>,
+    offs: ArenaOffs,
+    hashes: Vec<u32>,
+    /// Power-of-two open-addressed table storing `id` or `SLOT_EMPTY`.
+    slots: Vec<u32>,
+    count: u32,
+}
+
+impl PformInterner {
+    fn for_rows(nrows: usize) -> Self {
+        let slot_cap = ((nrows as u64).saturating_mul(10) / 7)
+            .clamp(16, 1 << 25)
+            .next_power_of_two() as usize;
+        let est_distinct = nrows.min(1 << 22);
+        Self {
+            bytes: Vec::with_capacity(nrows.saturating_mul(16).min(64 * 1024 * 1024)),
+            offs: ArenaOffs::with_capacity(est_distinct),
+            hashes: Vec::with_capacity(est_distinct),
+            slots: vec![SLOT_EMPTY; slot_cap],
+            count: 0,
+        }
+    }
+
+    fn grow_slots(&mut self) {
+        let new_cap = self
+            .slots
+            .len()
+            .checked_mul(2)
+            .expect("interner slot table overflow");
+        let mut new_slots = vec![SLOT_EMPTY; new_cap];
+        let mask = new_cap - 1;
+        for (id, &h) in self.hashes.iter().enumerate() {
+            let mut idx = (h as usize) & mask;
+            while new_slots[idx] != SLOT_EMPTY {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = id as u32;
+        }
+        self.slots = new_slots;
+    }
+
+    fn intern(&mut self, s: &[u8]) -> Result<u32> {
+        if (self.count as usize).saturating_mul(10) >= self.slots.len().saturating_mul(7) {
+            self.grow_slots();
+        }
+        let h = hash_bytes_32(s);
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let cur = self.slots[idx];
+            if cur == SLOT_EMPTY {
+                if self.count == SLOT_EMPTY {
+                    anyhow::bail!("compete: distinct peptidoform count exceeds u32::MAX - 1");
+                }
+                let id = self.count;
+                self.bytes.extend_from_slice(s);
+                self.offs.push_end(self.bytes.len());
+                self.hashes.push(h);
+                self.slots[idx] = id;
+                self.count += 1;
+                return Ok(id);
+            }
+            if self.hashes[cur as usize] == h && &self.bytes[self.offs.range(cur)] == s {
+                return Ok(cur);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+/// 16 B exact (align 4): 4 + 1 + (1 pad) + 2 + 4 + 4 = 16 B.
+/// `Ord` field order `(id, label, charge, peak_rank, row)` matches `(GroupKey, row)`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CompactEntry {
+    id: u32,
+    label: u8,
+    charge: i16,
+    peak_rank: i32,
+    row: u32,
+}
+
+/// 24 B exact (repr(Rust) packs `i64` first, zero wasted trailing padding beyond 3 B).
+/// `Ord` compares in declaration order `(id, label, bucket, peak_rank, row)`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct WideEntry {
+    id: u32,
+    label: u8,
+    bucket: i64,
+    peak_rank: i32,
+    row: u32,
+}
+
+enum EntryBuf {
+    Compact(Vec<CompactEntry>),
+    Wide(Vec<WideEntry>),
+}
+
+impl EntryBuf {
+    fn push_pform_charge(&mut self, id: u32, label: u8, c64: i64, peak_rank: i32, row: u32) {
+        let promote = match self {
+            EntryBuf::Compact(v) => match i16::try_from(c64) {
+                Ok(c16) => {
+                    v.push(CompactEntry {
+                        id,
+                        label,
+                        charge: c16,
+                        peak_rank,
+                        row,
+                    });
+                    return;
+                }
+                Err(_) => true,
+            },
+            EntryBuf::Wide(v) => {
+                v.push(WideEntry {
+                    id,
+                    label,
+                    bucket: c64,
+                    peak_rank,
+                    row,
+                });
+                return;
+            }
+        };
+        if promote {
+            let old = std::mem::replace(self, EntryBuf::Wide(Vec::new()));
+            if let EntryBuf::Compact(v) = old {
+                let mut wide = Vec::with_capacity(v.len().saturating_add(1));
+                wide.extend(v.into_iter().map(|e| WideEntry {
+                    id: e.id,
+                    label: e.label,
+                    bucket: i64::from(e.charge),
+                    peak_rank: e.peak_rank,
+                    row: e.row,
+                }));
+                wide.push(WideEntry {
+                    id,
+                    label,
+                    bucket: c64,
+                    peak_rank,
+                    row,
+                });
+                *self = EntryBuf::Wide(wide);
+            }
+        }
+    }
+
+    fn sort_parallel(&mut self) {
+        match self {
+            EntryBuf::Compact(v) => rayon::slice::ParallelSliceMut::par_sort_unstable(&mut v[..]),
+            EntryBuf::Wide(v) => rayon::slice::ParallelSliceMut::par_sort_unstable(&mut v[..]),
+        }
+    }
+
+    fn all_keys_distinct(&self) -> bool {
+        match self {
+            EntryBuf::Compact(v) => v.windows(2).all(|w| {
+                (w[0].id, w[0].label, w[0].charge, w[0].peak_rank)
+                    != (w[1].id, w[1].label, w[1].charge, w[1].peak_rank)
+            }),
+            EntryBuf::Wide(v) => v.windows(2).all(|w| {
+                (w[0].id, w[0].label, w[0].bucket, w[0].peak_rank)
+                    != (w[1].id, w[1].label, w[1].bucket, w[1].peak_rank)
+            }),
+        }
+    }
+}
+
+enum KeptRows {
+    All(usize),
+    Bits {
+        n: usize,
+        words: Vec<u64>,
+        kept_count: usize,
+    },
+}
+
+impl KeptRows {
+    fn new_empty(n: usize) -> Self {
+        Self::Bits {
+            n,
+            words: vec![0u64; n.div_ceil(64)],
+            kept_count: 0,
+        }
+    }
+
+    #[inline]
+    fn mark_keep(&mut self, r: usize) {
+        if let Self::Bits {
+            n,
+            words,
+            kept_count,
+        } = self
+        {
+            debug_assert!(r < *n);
+            let wi = r >> 6;
+            let bit = 1u64 << (r & 63);
+            if (words[wi] & bit) == 0 {
+                words[wi] |= bit;
+                *kept_count += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn is_kept(&self, r: usize) -> bool {
+        match self {
+            Self::All(n) => r < *n,
+            Self::Bits { n, words, .. } => r < *n && ((words[r >> 6] >> (r & 63)) & 1) == 1,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::All(n) => *n,
+            Self::Bits { kept_count, .. } => *kept_count,
+        }
+    }
+
+    fn count_range(&self, start: usize, end: usize) -> usize {
+        match self {
+            Self::All(n) => end.min(*n).saturating_sub(start),
+            Self::Bits { n, words, .. } => {
+                let hi = end.min(*n);
+                if start >= hi {
+                    return 0;
+                }
+                let w0 = start >> 6;
+                let w1 = (hi - 1) >> 6;
+                let lo_mask = !0u64 << (start & 63);
+                let hi_rem = hi & 63;
+                let hi_mask = if hi_rem == 0 {
+                    !0u64
+                } else {
+                    (1u64 << hi_rem) - 1
+                };
+                if w0 == w1 {
+                    (words[w0] & lo_mask & hi_mask).count_ones() as usize
+                } else {
+                    let mut c = (words[w0] & lo_mask).count_ones() as usize;
+                    for &w in &words[(w0 + 1)..w1] {
+                        c += w.count_ones() as usize;
+                    }
+                    c + (words[w1] & hi_mask).count_ones() as usize
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn to_vec(&self) -> Vec<usize> {
+        match self {
+            Self::All(n) => (0..*n).collect(),
+            Self::Bits {
+                n,
+                words,
+                kept_count,
+            } => {
+                let mut out = Vec::with_capacity(*kept_count);
+                for (wi, &word) in words.iter().enumerate() {
+                    let mut w = word;
+                    while w != 0 {
+                        let tz = w.trailing_zeros() as usize;
+                        let r = (wi << 6) + tz;
+                        if r < *n {
+                            out.push(r);
+                        }
+                        w &= w - 1;
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn from_sorted(n: usize, keep: &[usize]) -> Self {
+        let mut kr = Self::new_empty(n);
+        for &r in keep {
+            kr.mark_keep(r);
+        }
+        kr
+    }
+}
 
 pub struct CompeteParams<'a> {
     pub features: &'a str,
@@ -54,167 +393,302 @@ pub fn run(p: CompeteParams) -> Result<u64> {
 /// [`run`], returning the output's row count and the content hash its report records, so
 /// an orchestrator can record the artifact without reading and hashing it again.
 pub fn run_hashed(p: CompeteParams) -> Result<Written> {
+    run_with_hash(p, true)
+}
+
+pub(crate) fn run_with_hash(p: CompeteParams, hash_outputs: bool) -> Result<Written> {
     let t0 = Instant::now();
     // `--out` must not be one of this stage's own inputs: every input is read
     // before the output is published, so writing over one replaces it and exits 0
     // (docs/31 F6). The shared guard existed and was wired into two stages.
     mumdia_io::refuse_output_over_input(p.out, &[("--features", p.features)])?;
-    // Footer-only open. The key columns below stream one at a time and the feature columns
-    // (hundreds of them) are never materialised: the previous path read the whole features
-    // table into Arrow and then copied every column into an owned Vec, so compete held two
-    // full copies of the widest artifact in the run. Now it holds the key columns plus one
-    // batch while the surviving rows are copied through to the output.
     let t = TableFile::open(p.features)?;
     let n = t.nrows;
+    if n > u32::MAX as usize {
+        anyhow::bail!("compete: {n} rows exceeds u32 row index");
+    }
     let audit = p.cfg.emit_competition_audit;
-    // The label is a one-byte code in the key and nowhere else, so it is read as codes.
-    // A `Vec<String>` here was one small heap block per PSM for a value only ever compared
-    // against two literals; the Strings are read back only for the opt-in audit sidecar,
-    // which is the one consumer that prints them.
-    let label_code = label_codes(&t)?;
-    let prelim = t.f64("prelim_score")?;
-    // Top-K peak rank (#7). Part of the competition key so peaks of one candidate
-    // compete only within their own rank (a lower-scoring peak of a candidate must
-    // not eliminate a sibling's better peak on prelim score before rescore picks).
-    // Missing -> 0 (single-apex), so the grouping is unchanged when promotion is off;
-    // the output then carries a synthesised all-zero column, as before.
-    let peak_rank_col = t.i32("peak_rank").ok();
-    let synth_peak_rank = peak_rank_col.is_none();
-    let peak_rank: Vec<i32> = peak_rank_col.unwrap_or_else(|| vec![0; n]);
     let schema = FeatureSchema::read(p.features)?;
     let feat_names = &schema.feature_columns;
-
+    let synth_peak_rank = !t.has_column("peak_rank");
     let by_pform_charge = matches!(p.cfg.group_by, CompeteGroupBy::PeptidoformCharge);
-    // Only read what the grouping (and the optional audit) needs. `base_peptide_id` is
-    // dead weight under the default peptidoform-charge grouping, and `candidate_id` is
-    // read by the audit sidecar alone; both columns are still required (and type-checked)
-    // by the pass-through copy below, which writes every bookkeeping column.
-    let base: Vec<u32> = if by_pform_charge {
-        Vec::new()
-    } else {
-        t.u32("base_peptide_id")?
-    };
-    let apex_rt: Vec<f64> = if matches!(p.cfg.group_by, CompeteGroupBy::Apex) {
-        t.f64("apex_rt")?
-    } else {
-        Vec::new()
-    };
-    // `charge` is a minimal feature column (present in every set), stored as f64
-    // (`F64_FEATURE_COLUMNS`); read widening, so an f32 column would serve as well.
-    // Only the peptidoform-charge grouping needs it.
-    let charge: Option<Vec<f64>> = if by_pform_charge {
-        Some(t.f64_widening("charge").map_err(|_| {
-            anyhow!("compete group_by=peptidoform_charge requires a 'charge' feature column")
-        })?)
-    } else {
-        None
-    };
-    // Dense peptidoform id by first appearance (deterministic) so the fixed-size
-    // tuple key can separate modforms without allocating a String per PSM. Built
-    // only for the peptidoform-charge grouping; empty otherwise. Streamed, so the
-    // peptidoform column is never materialised: the map holds one String per DISTINCT
-    // peptidoform, not one per row.
-    let pform_id: Vec<u32> = if by_pform_charge {
-        dense_peptidoform_ids(&t)?
-    } else {
-        Vec::new()
-    };
+    if by_pform_charge {
+        let charge_ok = t.schema.index_of("charge").ok().is_some_and(|i| {
+            matches!(
+                t.schema.field(i).data_type(),
+                DataType::Float32 | DataType::Float64
+            )
+        });
+        if !charge_ok {
+            return Err(anyhow!(
+                "compete group_by=peptidoform_charge requires a 'charge' feature column"
+            ));
+        }
+    }
 
-    // Competition group members. The label is part of the key so a target is NOT
-    // competed against its own decoy: the decoy population must survive for the
-    // rescorer/FDR to have a valid null (otherwise decoys are depleted and FDR is
-    // badly underestimated). Competition only arbitrates redundant charge/mod
-    // variants within targets and within decoys.
-    // Key is a fixed-size tuple (base-or-pform id, label_code, bucket) instead of a
-    // freshly-allocated String per PSM. Precursor grouping uses a constant bucket
-    // (0) so its equivalence classes are unchanged.
-    //
-    // The groups are a SORTED `(key, row)` array, not a `HashMap<key, Vec<row>>`. Under
-    // the shipped `group_by = peptidoform_charge` nearly every group is a singleton, so
-    // the map was about one small heap block per PSM and it was this stage's dominant
-    // memory term; a grouped search that holds several bands at once dies on the kernel's
-    // per-process mapping limit long before it runs out of bytes. The resolver walks
-    // contiguous runs of equal keys instead, which visits the same groups in the same
-    // sorted-key order with members in the same ascending row order.
-    let mut entries: Vec<(GroupKey, usize)> = Vec::with_capacity(n);
-    for i in 0..n {
-        let pk = peak_rank[i];
-        let key = match p.cfg.group_by {
-            CompeteGroupBy::BasePeptide => (base[i], label_code[i], 0i64, pk),
-            CompeteGroupBy::Apex => {
-                let bucket = (apex_rt[i] / p.cfg.apex_rt_tolerance_s).round() as i64;
-                (base[i], label_code[i], bucket, pk)
-            }
-            CompeteGroupBy::PeptidoformCharge => {
-                // pform_id separates modforms; charge in the bucket separates
-                // charges -> one group per peptidoform+charge (precursor-level).
-                let c = charge.as_ref().unwrap()[i].round() as i64;
-                (pform_id[i], label_code[i], c, pk)
+    let (keys_ms, resolve_ms, keep, removed, removed_count, prelim) = if matches!(
+        p.cfg.mode,
+        CompetitionMode::None
+    ) {
+        competed_schema(&t, feat_names, synth_peak_rank)?;
+        (
+            t0.elapsed().as_millis(),
+            0u128,
+            KeptRows::All(n),
+            Vec::new(),
+            0usize,
+            None,
+        )
+    } else {
+        let mut proj: Vec<&str> = match p.cfg.group_by {
+            CompeteGroupBy::BasePeptide => vec!["label", "base_peptide_id"],
+            CompeteGroupBy::Apex => vec!["label", "base_peptide_id", "apex_rt"],
+            CompeteGroupBy::PeptidoformCharge => vec!["label", "peptidoform", "charge"],
+        };
+        if !synth_peak_rank {
+            proj.push("peak_rank");
+        }
+        let mut interner = if by_pform_charge {
+            Some(PformInterner::for_rows(n))
+        } else {
+            None
+        };
+        let mut entries = match p.cfg.group_by {
+            CompeteGroupBy::Apex => EntryBuf::Wide(Vec::with_capacity(n)),
+            CompeteGroupBy::BasePeptide | CompeteGroupBy::PeptidoformCharge => {
+                EntryBuf::Compact(Vec::with_capacity(n))
             }
         };
-        entries.push((key, i));
-    }
-    // Every entry is distinct (the row index is part of it), so the parallel unstable
-    // sort has exactly one result, the serial one's.
-    rayon::slice::ParallelSliceMut::par_sort_unstable(&mut entries[..]);
-    // Phase timers (docs/11 "compete: cost"): key reads and the sort, the group
-    // resolution, the table write, the audit sidecar and the content hash. Log only.
-    let keys_ms = t0.elapsed().as_millis();
-    let t_resolve = Instant::now();
+        let mut row_offset = 0usize;
+        t.for_each_batch(Some(&proj), KEY_BATCH_ROWS, |b| {
+                let b_schema = b.schema();
+                let lbl_arr = b
+                    .column(b_schema.index_of("label")?)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| anyhow!("compete: column 'label' is not utf8"))?;
+                require_no_nulls(lbl_arr, "label", t.path(), row_offset)?;
+                let pk_arr = if synth_peak_rank {
+                    None
+                } else {
+                    let a = b
+                        .column(b_schema.index_of("peak_rank")?)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .ok_or_else(|| anyhow!("compete: column 'peak_rank' is not i32"))?;
+                    require_no_nulls(a, "peak_rank", t.path(), row_offset)?;
+                    Some(a)
+                };
+                match p.cfg.group_by {
+                    CompeteGroupBy::BasePeptide => {
+                        let base_arr = b
+                            .column(b_schema.index_of("base_peptide_id")?)
+                            .as_any()
+                            .downcast_ref::<UInt32Array>()
+                            .ok_or_else(|| {
+                                anyhow!("compete: column 'base_peptide_id' is not u32")
+                            })?;
+                        require_no_nulls(base_arr, "base_peptide_id", t.path(), row_offset)?;
+                        let dst = match &mut entries {
+                            EntryBuf::Compact(v) => v,
+                            EntryBuf::Wide(_) => unreachable!("BasePeptide stays compact"),
+                        };
+                        for k in 0..b.num_rows() {
+                            let lbl = match lbl_arr.value(k) {
+                                "target" => 0u8,
+                                "decoy" => 1u8,
+                                _ => 2u8,
+                            };
+                            let pk = pk_arr.map_or(0i32, |a| a.value(k));
+                            dst.push(CompactEntry {
+                                id: base_arr.value(k),
+                                label: lbl,
+                                charge: 0,
+                                peak_rank: pk,
+                                row: (row_offset + k) as u32,
+                            });
+                        }
+                    }
+                    CompeteGroupBy::Apex => {
+                        let base_arr = b
+                            .column(b_schema.index_of("base_peptide_id")?)
+                            .as_any()
+                            .downcast_ref::<UInt32Array>()
+                            .ok_or_else(|| {
+                                anyhow!("compete: column 'base_peptide_id' is not u32")
+                            })?;
+                        require_no_nulls(base_arr, "base_peptide_id", t.path(), row_offset)?;
+                        let apex_arr = b
+                            .column(b_schema.index_of("apex_rt")?)
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .ok_or_else(|| anyhow!("compete: column 'apex_rt' is not f64"))?;
+                        require_no_nulls(apex_arr, "apex_rt", t.path(), row_offset)?;
+                        let dst = match &mut entries {
+                            EntryBuf::Wide(v) => v,
+                            EntryBuf::Compact(_) => unreachable!("Apex uses wide entries"),
+                        };
+                        let tol = p.cfg.apex_rt_tolerance_s;
+                        for k in 0..b.num_rows() {
+                            let lbl = match lbl_arr.value(k) {
+                                "target" => 0u8,
+                                "decoy" => 1u8,
+                                _ => 2u8,
+                            };
+                            let pk = pk_arr.map_or(0i32, |a| a.value(k));
+                            let bucket = (apex_arr.value(k) / tol).round() as i64;
+                            dst.push(WideEntry {
+                                id: base_arr.value(k),
+                                label: lbl,
+                                bucket,
+                                peak_rank: pk,
+                                row: (row_offset + k) as u32,
+                            });
+                        }
+                    }
+                    CompeteGroupBy::PeptidoformCharge => {
+                        let pf_arr = b
+                            .column(b_schema.index_of("peptidoform")?)
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .ok_or_else(|| anyhow!("compete: column 'peptidoform' is not utf8"))?;
+                        require_no_nulls(pf_arr, "peptidoform", t.path(), row_offset)?;
+                        let charge_col = b.column(b_schema.index_of("charge")?);
+                        let intern = interner
+                            .as_mut()
+                            .expect("interner allocated for PeptidoformCharge");
+                        if let Some(a) = charge_col.as_any().downcast_ref::<Float64Array>() {
+                            let has_nulls = a.null_count() > 0;
+                            for k in 0..b.num_rows() {
+                                let lbl = match lbl_arr.value(k) {
+                                    "target" => 0u8,
+                                    "decoy" => 1u8,
+                                    _ => 2u8,
+                                };
+                                let pk = pk_arr.map_or(0i32, |a| a.value(k));
+                                let id = intern.intern(pf_arr.value(k).as_bytes())?;
+                                let c_val = if has_nulls && a.is_null(k) {
+                                    f64::NAN
+                                } else {
+                                    a.value(k)
+                                };
+                                entries.push_pform_charge(
+                                    id,
+                                    lbl,
+                                    c_val.round() as i64,
+                                    pk,
+                                    (row_offset + k) as u32,
+                                );
+                            }
+                        } else if let Some(a) = charge_col.as_any().downcast_ref::<Float32Array>() {
+                            let has_nulls = a.null_count() > 0;
+                            for k in 0..b.num_rows() {
+                                let lbl = match lbl_arr.value(k) {
+                                    "target" => 0u8,
+                                    "decoy" => 1u8,
+                                    _ => 2u8,
+                                };
+                                let pk = pk_arr.map_or(0i32, |a| a.value(k));
+                                let id = intern.intern(pf_arr.value(k).as_bytes())?;
+                                let c_val = if has_nulls && a.is_null(k) {
+                                    f64::NAN
+                                } else {
+                                    f64::from(a.value(k))
+                                };
+                                entries.push_pform_charge(
+                                    id,
+                                    lbl,
+                                    c_val.round() as i64,
+                                    pk,
+                                    (row_offset + k) as u32,
+                                );
+                            }
+                        } else {
+                            return Err(anyhow!(
+                                "compete group_by=peptidoform_charge requires a 'charge' feature column"
+                            ));
+                        }
+                    }
+                }
+                row_offset += b.num_rows();
+                Ok(())
+            })?;
+        // Free byte-arena interner immediately before sorting.
+        drop(interner);
+        // Every entry is distinct (the row index is part of it), so the parallel unstable
+        // sort has exactly one result, the serial one's.
+        entries.sort_parallel();
+        let keys_ms = t0.elapsed().as_millis();
+        let t_resolve = Instant::now();
 
-    // Per-candidate unique-fragment evidence for the `unique_evidence` mode: the
-    // matched-fragment count discounted by the contested fraction. None only for a table
-    // without `n_matched_fragments`, which every features set writes; the mode then falls
-    // back to winner-take-all. Read only in that mode: the other modes never consult it.
-    let unique_ev: Option<Vec<f64>> = if matches!(p.cfg.mode, CompetitionMode::UniqueEvidence) {
-        let unique_ev_src = unique_evidence_with_source(&t);
-        // The mode keeps any non-winner whose unique evidence >= unique_evidence_min_fragments.
-        // Warn when NOTHING in this run can fall below that threshold, because then the mode is
-        // silently identical to CompetitionMode::None.
-        //
-        // Tested on the VALUES, not on which column the estimate came from. Keying on the
-        // column name missed the common case: `peak_contested_frac` is part of the Extended
-        // feature set unconditionally, so the estimate always reports itself as
-        // "contested-discounted" even when that column is all zeros (competition features off),
-        // which discounts nothing and leaves the raw matched count -- exactly the no-op the
-        // warning exists to announce.
-        if let Some((ev, src)) = unique_ev_src.as_ref() {
-            let thr = p.cfg.unique_evidence_min_fragments as f64;
-            let below = ev.iter().filter(|v| **v < thr).count();
-            if below == 0 {
+        let all_singletons = entries.all_keys_distinct();
+
+        // Per-candidate unique-fragment evidence for `unique_evidence` mode. Run even on
+        // all-singleton inputs so the exact `below == 0` / missing-column warnings stay
+        // identical.
+        let unique_ev: Option<Vec<f64>> = if matches!(p.cfg.mode, CompetitionMode::UniqueEvidence) {
+            let unique_ev_src = unique_evidence_with_source(&t);
+            if let Some((ev, src)) = unique_ev_src.as_ref() {
+                let thr = p.cfg.unique_evidence_min_fragments as f64;
+                let below = ev.iter().filter(|v| **v < thr).count();
+                if below == 0 {
+                    warn!(
+                                source = src,
+                                threshold = thr,
+                                candidates = ev.len(),
+                                "compete mode=unique_evidence: no candidate's unique evidence falls below \
+                                 compete.unique_evidence_min_fragments, so NOTHING will be removed and this \
+                                 run is equivalent to mode=none. Enable the contested/competition features \
+                                 so the evidence is actually discounted, or raise the threshold."
+                            );
+                }
+            }
+            if unique_ev_src.is_none() {
                 warn!(
-                    source = src,
-                    threshold = thr,
-                    candidates = ev.len(),
-                    "compete mode=unique_evidence: no candidate's unique evidence falls below \
-                     compete.unique_evidence_min_fragments, so NOTHING will be removed and this \
-                     run is equivalent to mode=none. Enable the contested/competition features \
-                     so the evidence is actually discounted, or raise the threshold."
+                    "compete mode=unique_evidence: no n_matched_fragments column; \
+                             falling back to winner-take-all"
                 );
             }
-        }
-        if unique_ev_src.is_none() {
-            warn!(
-                "compete mode=unique_evidence: no n_matched_fragments column; \
-                 falling back to winner-take-all"
-            );
-        }
-        unique_ev_src.map(|(v, _)| v)
-    } else {
-        None
-    };
+            unique_ev_src.map(|(v, _)| v)
+        } else {
+            None
+        };
 
-    // Resolve each group under the configured competition mode.
-    let (keep, removed) = resolve_competition(
-        &entries,
-        &prelim,
-        p.cfg.mode,
-        p.cfg.margin,
-        p.cfg.unique_evidence_min_fragments,
-        unique_ev.as_deref(),
-    );
-    drop(entries);
-    let resolve_ms = t_resolve.elapsed().as_millis();
+        let (keep, removed, removed_count, prelim) = if all_singletons {
+            drop(entries);
+            drop(unique_ev);
+            (KeptRows::All(n), Vec::new(), 0usize, None)
+        } else {
+            let p_vec = t.f64("prelim_score")?;
+            let (keep, removed, removed_count) = resolve_competition_bits(
+                &entries,
+                n,
+                &p_vec,
+                p.cfg.mode,
+                p.cfg.margin,
+                p.cfg.unique_evidence_min_fragments,
+                unique_ev.as_deref(),
+                audit,
+            );
+            drop(entries);
+            drop(unique_ev);
+            let p_opt = if audit && removed_count > 0 {
+                Some(p_vec)
+            } else {
+                drop(p_vec);
+                None
+            };
+            (keep, removed, removed_count, p_opt)
+        };
+        (
+            keys_ms,
+            t_resolve.elapsed().as_millis(),
+            keep,
+            removed,
+            removed_count,
+            prelim,
+        )
+    };
     let t_write = Instant::now();
 
     let (rows, published, streamed_hash) = publish_competed(
@@ -225,75 +699,91 @@ pub fn run_hashed(p: CompeteParams) -> Result<Written> {
         synth_peak_rank,
         audit,
         &keep,
+        hash_outputs,
     )?;
     // Feature schema companion: unchanged feature list, so rescore validates the same schema.
     mumdia_io::json::write_json(&format!("{}.schema.json", p.out), &schema)?;
     let write_ms = t_write.elapsed().as_millis();
     let t_audit = Instant::now();
 
-    // Competition audit sidecar (opt-in): one row per removed PSM with its winner. Lets a
-    // post-hoc analysis see what competition removed without re-running the stage. This is
-    // the only consumer of the candidate_id / label / peptidoform columns as VALUES, so
-    // they are read here rather than held for the whole stage.
+    // Competition audit sidecar (opt-in): one row per removed PSM with its winner.
     if audit {
-        let cid = t.u32("candidate_id")?;
-        let label = t.str("label")?;
-        let pform = t.str("peptidoform")?;
-        let reason_of = |i: usize| {
-            if label_code[i] == 1 {
-                RejectionReason::OutcompetedByDecoy
-            } else {
-                RejectionReason::OutcompetedByTarget
-            }
-        };
         let audit_path = format!("{}.compete_audit.parquet", p.out);
-        write_table(
-            &audit_path,
-            vec![
-                Col::U32(
-                    "candidate_id".into(),
-                    removed.iter().map(|&(m, _)| cid[m]).collect(),
-                ),
-                Col::Str(
-                    "label".into(),
-                    removed.iter().map(|&(m, _)| label[m].clone()).collect(),
-                ),
-                Col::Str(
-                    "peptidoform".into(),
-                    removed.iter().map(|&(m, _)| pform[m].clone()).collect(),
-                ),
-                Col::U32(
-                    "winner_candidate_id".into(),
-                    removed.iter().map(|&(_, w)| cid[w]).collect(),
-                ),
-                Col::F64(
-                    "loser_prelim".into(),
-                    removed.iter().map(|&(m, _)| prelim[m]).collect(),
-                ),
-                Col::F64(
-                    "winner_prelim".into(),
-                    removed.iter().map(|&(_, w)| prelim[w]).collect(),
-                ),
-                Col::Str(
-                    "rejection_reason".into(),
-                    removed
-                        .iter()
-                        .map(|&(m, _)| reason_of(m).code().to_string())
-                        .collect(),
-                ),
-            ],
-        )?;
+        if removed_count == 0 {
+            write_table(
+                &audit_path,
+                vec![
+                    Col::U32("candidate_id".into(), Vec::new()),
+                    Col::Str("label".into(), Vec::new()),
+                    Col::Str("peptidoform".into(), Vec::new()),
+                    Col::U32("winner_candidate_id".into(), Vec::new()),
+                    Col::F64("loser_prelim".into(), Vec::new()),
+                    Col::F64("winner_prelim".into(), Vec::new()),
+                    Col::Str("rejection_reason".into(), Vec::new()),
+                ],
+            )?;
+        } else {
+            let prelim = prelim
+                .as_deref()
+                .expect("prelim loaded when removed_count > 0");
+            let cid = t.u32("candidate_id")?;
+            let label = t.str("label")?;
+            let pform = t.str("peptidoform")?;
+            let reason_of = |i: usize| {
+                if label[i] == "decoy" {
+                    RejectionReason::OutcompetedByDecoy
+                } else {
+                    RejectionReason::OutcompetedByTarget
+                }
+            };
+            write_table(
+                &audit_path,
+                vec![
+                    Col::U32(
+                        "candidate_id".into(),
+                        removed.iter().map(|&(m, _)| cid[m]).collect(),
+                    ),
+                    Col::Str(
+                        "label".into(),
+                        removed.iter().map(|&(m, _)| label[m].clone()).collect(),
+                    ),
+                    Col::Str(
+                        "peptidoform".into(),
+                        removed.iter().map(|&(m, _)| pform[m].clone()).collect(),
+                    ),
+                    Col::U32(
+                        "winner_candidate_id".into(),
+                        removed.iter().map(|&(_, w)| cid[w]).collect(),
+                    ),
+                    Col::F64(
+                        "loser_prelim".into(),
+                        removed.iter().map(|&(m, _)| prelim[m]).collect(),
+                    ),
+                    Col::F64(
+                        "winner_prelim".into(),
+                        removed.iter().map(|&(_, w)| prelim[w]).collect(),
+                    ),
+                    Col::Str(
+                        "rejection_reason".into(),
+                        removed
+                            .iter()
+                            .map(|&(m, _)| reason_of(m).code().to_string())
+                            .collect(),
+                    ),
+                ],
+            )?;
+        }
     }
     let audit_ms = t_audit.elapsed().as_millis();
     let t_hash = Instant::now();
-    // Published as the features file's bytes: its hash is the features hash, which the
-    // caller may already hold. Hashing the output again would read the widest artifact of
-    // the run for a value that is known.
-    // A rewritten table was hashed while it was written.
-    let content_hash = match (published, p.features_hash, streamed_hash) {
-        (Published::FeaturesFile(_), Some(h), _) => h.to_string(),
-        (_, _, Some(h)) => h,
-        _ => mumdia_io::hash::blake3_file(p.out)?,
+    let content_hash = if !hash_outputs {
+        String::new()
+    } else {
+        match (published, p.features_hash, streamed_hash) {
+            (Published::FeaturesFile(_), Some(h), _) => h.to_string(),
+            (_, _, Some(h)) => h,
+            _ => mumdia_io::hash::blake3_file(p.out)?,
+        }
     };
     let hash_ms = t_hash.elapsed().as_millis();
 
@@ -301,9 +791,7 @@ pub fn run_hashed(p: CompeteParams) -> Result<Written> {
     let mut stats = std::collections::BTreeMap::new();
     stats.insert("input_rows".to_string(), json!(n));
     stats.insert("kept".to_string(), json!(rows));
-    stats.insert("removed".to_string(), json!(removed.len()));
-    // How the table reached disk: `hard_link` / `byte_copy` (the features file's own bytes)
-    // or `rewritten`. The values are the same either way; the file bytes and hash are not.
+    stats.insert("removed".to_string(), json!(removed_count));
     stats.insert("publish".to_string(), json!(published.as_str()));
     let report = ArtifactReport {
         logical_name: artifact::PSMS_COMPETED.0.to_string(),
@@ -335,7 +823,7 @@ pub fn run_hashed(p: CompeteParams) -> Result<Written> {
     info!(
         input = n,
         kept = rows,
-        removed = removed.len(),
+        removed = removed_count,
         mode = ?p.cfg.mode,
         "compete: done"
     );
@@ -346,6 +834,7 @@ pub fn run_hashed(p: CompeteParams) -> Result<Written> {
 /// which is exactly the resolution the competition key applies. Streamed, so the peak is
 /// one byte per row plus one decoded batch. Nulls are refused, as `TableFile::str` refuses
 /// them for a required column.
+#[cfg(test)]
 fn label_codes(t: &TableFile) -> Result<Vec<u8>> {
     let mut out: Vec<u8> = Vec::with_capacity(t.nrows);
     t.for_each_batch(Some(&["label"]), KEY_BATCH_ROWS, |b| {
@@ -367,12 +856,11 @@ fn label_codes(t: &TableFile) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Dense peptidoform ids by first appearance, streamed. Same values as numbering a
-/// materialised `Vec<String>` of the column, without the String per row: the map holds one
-/// key per DISTINCT peptidoform, and row order (hence the numbering) is the file's.
+/// Dense peptidoform ids by first appearance, streamed through [`PformInterner`].
+#[cfg(test)]
 fn dense_peptidoform_ids(t: &TableFile) -> Result<Vec<u32>> {
     let mut ids: Vec<u32> = Vec::with_capacity(t.nrows);
-    let mut seen: HashMap<String, u32> = HashMap::new();
+    let mut interner = PformInterner::for_rows(t.nrows);
     t.for_each_batch(Some(&["peptidoform"]), KEY_BATCH_ROWS, |b| {
         let a = b
             .column(0)
@@ -381,15 +869,7 @@ fn dense_peptidoform_ids(t: &TableFile) -> Result<Vec<u32>> {
             .ok_or_else(|| anyhow!("compete: column 'peptidoform' is not utf8"))?;
         require_no_nulls(a, "peptidoform", t.path(), ids.len())?;
         for k in 0..a.len() {
-            let s = a.value(k);
-            match seen.get(s) {
-                Some(&id) => ids.push(id),
-                None => {
-                    let next = seen.len() as u32;
-                    seen.insert(s.to_string(), next);
-                    ids.push(next);
-                }
-            }
+            ids.push(interner.intern(a.value(k).as_bytes())?);
         }
         Ok(())
     })?;
@@ -521,6 +1001,7 @@ fn features_bytes_reusable(
 /// The competed file then has the features file's row groups (65,536 rows) and bytes, and
 /// so the features file's content hash. Every reader decodes the same values in the same
 /// order, which is what the downstream stages see. A table that lost rows is rewritten.
+#[allow(clippy::too_many_arguments)]
 fn publish_competed(
     t: &TableFile,
     features: &str,
@@ -528,11 +1009,12 @@ fn publish_competed(
     feat_names: &[String],
     synth_peak_rank: bool,
     audit: bool,
-    keep: &[usize],
+    keep: &KeptRows,
+    hash_outputs: bool,
 ) -> Result<(u64, Published, Option<String>)> {
     let n = t.nrows;
     match features_bytes_reusable(t, feat_names, synth_peak_rank, audit)? {
-        // `keep` is sorted and unique within 0..n, so n entries are every row.
+        // `keep` represents unique indices within 0..n, so `len() == n` means every row.
         Reuse::Yes if keep.len() == n => match link_or_copy(features, out) {
             Ok(how) => return Ok((n as u64, Published::FeaturesFile(how), None)),
             Err(e) => warn!(
@@ -547,16 +1029,11 @@ fn publish_competed(
             "compete: the features table's bytes cannot be reused; rewriting the rows"
         ),
     }
-    let (rows, hash) = copy_kept_rows_with(
-        t,
-        out,
-        feat_names,
-        synth_peak_rank,
-        keep,
-        WriteOptions::new()
-            .row_group_rows(COMPETED_ROW_GROUP_ROWS)
-            .content_hash(),
-    )?;
+    let mut opts = WriteOptions::new().row_group_rows(COMPETED_ROW_GROUP_ROWS);
+    if hash_outputs {
+        opts = opts.content_hash();
+    }
+    let (rows, hash) = copy_kept_rows_with(t, out, feat_names, synth_peak_rank, keep, opts)?;
     Ok((rows, Published::Rewritten, hash))
 }
 
@@ -659,7 +1136,7 @@ fn copy_kept_rows_with(
     out: &str,
     feat_names: &[String],
     synth_peak_rank: bool,
-    keep: &[usize],
+    keep: &KeptRows,
     opts: WriteOptions,
 ) -> Result<(u64, Option<String>)> {
     let (out_schema, source) = competed_schema(t, feat_names, synth_peak_rank)?;
@@ -679,30 +1156,19 @@ fn copy_kept_rows_with(
         })
         .collect();
     let mut w = BatchWriter::with_options(out, out_schema.clone(), opts)?;
-    let (mut row0, mut kp) = (0usize, 0usize);
+    let mut row0 = 0usize;
     for b in reader {
         let b = b?;
         let row1 = row0 + b.num_rows();
-        let start = kp;
-        while kp < keep.len() && keep[kp] < row1 {
-            kp += 1;
-        }
-        if kp > start {
-            // `keep` is sorted and unique and every index in `keep[start..kp]` lies in this
-            // batch, so when as many rows survive as the batch holds they ARE the batch, in
-            // order, and `take` would be an identity copy. Under the shipped grouping that
-            // is the normal case, and this batch is the widest artifact of the run: all
-            // ~398 columns were being rebuilt to reproduce themselves. Pass the column
-            // through (an Arc clone) instead. The synthesised peak_rank column has no
-            // source array to pass through and is still built.
-            let n_kept = kp - start;
+        let n_kept = keep.count_range(row0, row1);
+        if n_kept > 0 {
             let idx = if n_kept == b.num_rows() {
                 None
             } else {
                 Some(UInt32Array::from(
-                    keep[start..kp]
-                        .iter()
-                        .map(|&r| (r - row0) as u32)
+                    (0..b.num_rows())
+                        .filter(|&k| keep.is_kept(row0 + k))
+                        .map(|k| k as u32)
                         .collect::<Vec<u32>>(),
                 ))
             };
@@ -853,20 +1319,70 @@ fn densify(a: ArrayRef, f: &Field) -> Result<ArrayRef> {
 
 /// Per-candidate unique-evidence estimate plus the name of the column it came from. The
 /// Extended set carries the contested fraction as `peak_contested_frac`, older artifacts
-/// as `contested_frac`.
+/// as `contested_frac`. Discounts `n_matched_fragments` in place (`24n -> 8n`).
 fn unique_evidence_with_source(t: &TableFile) -> Option<(Vec<f64>, &'static str)> {
-    let nm = col_f64(t, "n_matched_fragments")?;
-    let contested = col_f64(t, "peak_contested_frac").or_else(|| col_f64(t, "contested_frac"));
-    match contested {
-        Some(cf) => Some((
-            nm.iter()
-                .zip(cf)
-                .map(|(n, c)| n * (1.0 - c).clamp(0.0, 1.0))
-                .collect(),
-            "contested-discounted n_matched_fragments",
-        )),
-        None => Some((nm, "n_matched_fragments")),
+    let mut nm = col_f64(t, "n_matched_fragments")?;
+    for cf_name in ["peak_contested_frac", "contested_frac"] {
+        let Ok(idx) = t.schema.index_of(cf_name) else {
+            continue;
+        };
+        match t.schema.field(idx).data_type() {
+            DataType::Float64 | DataType::Float32 => {
+                let mut row = 0usize;
+                let res = t.for_each_batch(Some(&[cf_name]), KEY_BATCH_ROWS, |b| {
+                    let col = b.column(0);
+                    if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
+                        if a.null_count() == 0 {
+                            let vals = a.values();
+                            for (k, &c) in vals.iter().enumerate() {
+                                nm[row + k] *= (1.0 - c).clamp(0.0, 1.0);
+                            }
+                        } else {
+                            for k in 0..a.len() {
+                                let c = if a.is_null(k) { f64::NAN } else { a.value(k) };
+                                nm[row + k] *= (1.0 - c).clamp(0.0, 1.0);
+                            }
+                        }
+                    } else if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+                        if a.null_count() == 0 {
+                            let vals = a.values();
+                            for (k, &c) in vals.iter().enumerate() {
+                                nm[row + k] *= (1.0 - f64::from(c)).clamp(0.0, 1.0);
+                            }
+                        } else {
+                            for k in 0..a.len() {
+                                let c = if a.is_null(k) {
+                                    f64::NAN
+                                } else {
+                                    f64::from(a.value(k))
+                                };
+                                nm[row + k] *= (1.0 - c).clamp(0.0, 1.0);
+                            }
+                        }
+                    } else {
+                        anyhow::bail!("compete: column '{cf_name}' is neither f64 nor f32");
+                    }
+                    row += b.num_rows();
+                    Ok(())
+                });
+                if res.is_ok() {
+                    return Some((nm, "contested-discounted n_matched_fragments"));
+                }
+                return Some((nm, "n_matched_fragments"));
+            }
+            DataType::Int32 => {
+                // `t.i32` rejects nulls before any mutation of `nm`, falling through cleanly.
+                if let Ok(cf) = t.i32(cf_name) {
+                    for (v, c) in nm.iter_mut().zip(cf) {
+                        *v *= (1.0 - c as f64).clamp(0.0, 1.0);
+                    }
+                    return Some((nm, "contested-discounted n_matched_fragments"));
+                }
+            }
+            _ => {}
+        }
     }
+    Some((nm, "n_matched_fragments"))
 }
 
 /// Read a column as f64, accepting an f32 or an i32 column (widened) as well. The columns
@@ -880,14 +1396,138 @@ fn col_f64(t: &TableFile, name: &str) -> Option<Vec<f64>> {
     })
 }
 
-/// Resolve within-group competition per [`CompetitionMode`]. Returns the
-/// sorted-unique kept row indices and the `(loser, winner)` removal pairs.
-///
-/// `entries` is `(key, row)` sorted ascending, so a group is a contiguous run of equal
-/// keys and its members are in ascending row order. That is the same visiting order the
-/// previous `HashMap<key, Vec<row>>` produced (keys sorted, members pushed in row order),
-/// so the winner, the kept set and the removal pairs are unchanged. Deterministic: the
-/// winner is the highest `prelim` (ties broken by smallest index).
+#[allow(clippy::too_many_arguments)]
+fn resolve_slice<T, K: Eq>(
+    entries: &[T],
+    n: usize,
+    key_of: impl Fn(&T) -> K,
+    row_of: impl Fn(&T) -> usize,
+    prelim: &[f64],
+    mode: CompetitionMode,
+    margin: f64,
+    unique_min: usize,
+    unique_ev: Option<&[f64]>,
+    audit: bool,
+) -> (KeptRows, Vec<(usize, usize)>, usize) {
+    if matches!(mode, CompetitionMode::None) {
+        return (KeptRows::All(n), Vec::new(), 0);
+    }
+    let mut keep = KeptRows::new_empty(n);
+    let mut removed: Vec<(usize, usize)> = Vec::new();
+    let mut removed_count = 0usize;
+    let mut g = 0usize;
+    while g < entries.len() {
+        let k0 = key_of(&entries[g]);
+        let mut h = g + 1;
+        while h < entries.len() && key_of(&entries[h]) == k0 {
+            h += 1;
+        }
+        let members = &entries[g..h];
+        g = h;
+        if members.len() == 1 {
+            keep.mark_keep(row_of(&members[0]));
+            continue;
+        }
+        let win = members
+            .iter()
+            .map(&row_of)
+            .min_by(|&a, &b| {
+                crate::stats::cmp_desc_nan_last_f64(prelim[a], prelim[b]).then(a.cmp(&b))
+            })
+            .expect("a run of equal keys is never empty");
+        keep.mark_keep(win);
+        match mode {
+            CompetitionMode::None => unreachable!("handled above"),
+            CompetitionMode::WinnerTakeAll => {
+                for mem in members {
+                    let m = row_of(mem);
+                    if m != win {
+                        if audit {
+                            removed.push((m, win));
+                        }
+                        removed_count += 1;
+                    }
+                }
+            }
+            CompetitionMode::UniqueEvidence => {
+                let thr = unique_min as f64;
+                for mem in members {
+                    let m = row_of(mem);
+                    if m == win {
+                        continue;
+                    }
+                    if unique_ev.map(|u| u[m] >= thr).unwrap_or(false) {
+                        keep.mark_keep(m);
+                    } else {
+                        if audit {
+                            removed.push((m, win));
+                        }
+                        removed_count += 1;
+                    }
+                }
+            }
+            CompetitionMode::MarginGated => {
+                for mem in members {
+                    let m = row_of(mem);
+                    if m == win {
+                        continue;
+                    }
+                    if prelim[win] - prelim[m] >= margin {
+                        if audit {
+                            removed.push((m, win));
+                        }
+                        removed_count += 1;
+                    } else {
+                        keep.mark_keep(m);
+                    }
+                }
+            }
+        }
+    }
+    (keep, removed, removed_count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_competition_bits(
+    entries: &EntryBuf,
+    n: usize,
+    prelim: &[f64],
+    mode: CompetitionMode,
+    margin: f64,
+    unique_min: usize,
+    unique_ev: Option<&[f64]>,
+    audit: bool,
+) -> (KeptRows, Vec<(usize, usize)>, usize) {
+    match entries {
+        EntryBuf::Compact(v) => resolve_slice(
+            v,
+            n,
+            |e| (e.id, e.label, e.charge, e.peak_rank),
+            |e| e.row as usize,
+            prelim,
+            mode,
+            margin,
+            unique_min,
+            unique_ev,
+            audit,
+        ),
+        EntryBuf::Wide(v) => resolve_slice(
+            v,
+            n,
+            |e| (e.id, e.label, e.bucket, e.peak_rank),
+            |e| e.row as usize,
+            prelim,
+            mode,
+            margin,
+            unique_min,
+            unique_ev,
+            audit,
+        ),
+    }
+}
+
+/// Test wrapper preserving the sorted-`Vec<usize>` contract over [`resolve_competition_bits`].
+#[cfg(test)]
 fn resolve_competition(
     entries: &[(GroupKey, usize)],
     prelim: &[f64],
@@ -896,76 +1536,23 @@ fn resolve_competition(
     unique_min: usize,
     unique_ev: Option<&[f64]>,
 ) -> (Vec<usize>, Vec<(usize, usize)>) {
-    let mut keep: Vec<usize> = Vec::new();
-    let mut removed: Vec<(usize, usize)> = Vec::new();
-    let mut g = 0usize;
-    while g < entries.len() {
-        let mut h = g + 1;
-        while h < entries.len() && entries[h].0 == entries[g].0 {
-            h += 1;
-        }
-        let members = &entries[g..h];
-        g = h;
-        let win = members
+    let n = entries.iter().map(|&(_, r)| r + 1).max().unwrap_or(0);
+    let buf = EntryBuf::Wide(
+        entries
             .iter()
-            .map(|&(_, i)| i)
-            // `total_cmp`, not `partial_cmp(..).unwrap_or(Equal)`: this picks the
-            // single row that survives competition, and treating every NaN
-            // prelim_score as equal to every other score made that choice depend on
-            // iteration order. `total_cmp` is a genuine total order, so the winner
-            // is well defined even then, and the `.then(a.cmp(&b))` index tiebreak
-            // keeps it deterministic. A NaN ranks last, not first as plain `total_cmp`
-            // has it, so it cannot win against a real score.
-            .min_by(|&a, &b| {
-                crate::stats::cmp_desc_nan_last_f64(prelim[a], prelim[b]).then(a.cmp(&b))
+            .map(|&((id, label, bucket, peak_rank), row)| WideEntry {
+                id,
+                label,
+                bucket,
+                peak_rank,
+                row: row as u32,
             })
-            .expect("a run of equal keys is never empty");
-        match mode {
-            CompetitionMode::None => {
-                keep.extend(members.iter().map(|&(_, i)| i));
-            }
-            CompetitionMode::WinnerTakeAll => {
-                keep.push(win);
-                removed.extend(
-                    members
-                        .iter()
-                        .map(|&(_, i)| i)
-                        .filter(|&m| m != win)
-                        .map(|m| (m, win)),
-                );
-            }
-            CompetitionMode::UniqueEvidence => {
-                keep.push(win);
-                let thr = unique_min as f64;
-                for &(_, m) in members {
-                    if m == win {
-                        continue;
-                    }
-                    if unique_ev.map(|u| u[m] >= thr).unwrap_or(false) {
-                        keep.push(m);
-                    } else {
-                        removed.push((m, win));
-                    }
-                }
-            }
-            CompetitionMode::MarginGated => {
-                keep.push(win);
-                for &(_, m) in members {
-                    if m == win {
-                        continue;
-                    }
-                    if prelim[win] - prelim[m] >= margin {
-                        removed.push((m, win));
-                    } else {
-                        keep.push(m);
-                    }
-                }
-            }
-        }
-    }
-    keep.sort_unstable();
-    keep.dedup();
-    (keep, removed)
+            .collect(),
+    );
+    let (keep, removed, removed_count) =
+        resolve_competition_bits(&buf, n, prelim, mode, margin, unique_min, unique_ev, true);
+    assert_eq!(removed.len(), removed_count);
+    (keep.to_vec(), removed)
 }
 
 #[cfg(test)]
@@ -1538,7 +2125,8 @@ mod tests {
         row_group_rows: usize,
     ) -> Result<u64> {
         let opts = WriteOptions::new().row_group_rows(row_group_rows);
-        Ok(copy_kept_rows_with(t, out, feat_names, synth_peak_rank, keep, opts)?.0)
+        let kept = KeptRows::from_sorted(t.nrows, keep);
+        Ok(copy_kept_rows_with(t, out, feat_names, synth_peak_rank, &kept, opts)?.0)
     }
 
     fn whole_table(path: &str) -> RecordBatch {
@@ -1997,6 +2585,420 @@ mod tests {
         assert!(
             msg.contains("'frag_corr' is Int32") && msg.contains("Float32 or Float64"),
             "{msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pform_interner_handles_growth_rehash_and_matches_hashmap() {
+        let mut interner = PformInterner::for_rows(8); // tiny initial slot table -> multiple rehashes
+        let mut ref_map: HashMap<String, u32> = HashMap::new();
+        let mut inputs: Vec<String> = vec![
+            "".to_string(),
+            "PEPTIDE".to_string(),
+            "M[+15.9949]ÄÖÜβ".to_string(),
+            "".to_string(),
+            "M[+15.9949]ÄÖÜβ".to_string(),
+        ];
+        for i in 0..12_000usize {
+            inputs.push(format!("PF{}_{}", i % 4_500, "K".repeat(i % 7)));
+        }
+        // Replay a subset in reverse to verify lookup after multiple rehashes.
+        for i in (0..4_500usize).step_by(3) {
+            inputs.push(format!("PF{}_{}", i, "K".repeat(i % 7)));
+        }
+        for s in &inputs {
+            let got = interner.intern(s.as_bytes()).unwrap();
+            let next_id = ref_map.len() as u32;
+            let want = *ref_map.entry(s.clone()).or_insert(next_id);
+            assert_eq!(got, want, "mismatch for {s:?}");
+        }
+        assert_eq!(interner.count as usize, ref_map.len());
+        assert!(interner.slots.len() > 16);
+    }
+
+    #[test]
+    fn compact_entry_promotes_to_wide_on_charge_overflow() {
+        let mut buf = EntryBuf::Compact(Vec::new());
+        let charges = [
+            2.0f64,
+            40_000.0,
+            -40_000.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for (i, &c) in charges.iter().enumerate() {
+            buf.push_pform_charge(0, 0, c.round() as i64, 0, i as u32);
+        }
+        assert!(matches!(buf, EntryBuf::Wide(_)));
+        buf.sort_parallel();
+        let ordered_rows: Vec<usize> = match &buf {
+            EntryBuf::Wide(v) => v.iter().map(|e| e.row as usize).collect(),
+            EntryBuf::Compact(_) => panic!("expected Wide after overflow"),
+        };
+        let mut ref_entries: Vec<(GroupKey, usize)> = charges
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| ((0u32, 0u8, c.round() as i64, 0i32), i))
+            .collect();
+        ref_entries.sort_unstable();
+        let ref_rows: Vec<usize> = ref_entries.iter().map(|&(_, r)| r).collect();
+        assert_eq!(ordered_rows, ref_rows);
+
+        // End-to-end `run_hashed` check with duplicate extreme charges.
+        let dir = tmp_dir("charge_overflow");
+        let feats = dir.join("features.parquet");
+        let feats_s = feats.to_str().unwrap();
+        let n = 6usize;
+        let cols = vec![
+            IoCol::U32("candidate_id".into(), (0..n as u32).collect()),
+            IoCol::I32("peak_rank".into(), vec![0; n]),
+            IoCol::Str("label".into(), vec!["target".to_string(); n]),
+            IoCol::U32("base_peptide_id".into(), (0..n as u32).collect()),
+            IoCol::Str(
+                "peptidoform".into(),
+                vec!["A", "A", "B", "C", "D", "E"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            ),
+            IoCol::Str("protein".into(), vec!["P".to_string(); n]),
+            IoCol::F64("apex_rt".into(), (0..n).map(|i| i as f64).collect()),
+            IoCol::F64(
+                "elution_lo".into(),
+                (0..n).map(|i| i as f64 - 1.0).collect(),
+            ),
+            IoCol::F64(
+                "elution_hi".into(),
+                (0..n).map(|i| i as f64 + 1.0).collect(),
+            ),
+            IoCol::F64("precursor_mz".into(), vec![500.0; n]),
+            IoCol::F64("prelim_score".into(), vec![0.1, 0.9, 0.5, 0.5, 0.5, 0.5]),
+            IoCol::F64(
+                "charge".into(),
+                vec![
+                    40_000.0,
+                    40_000.0,
+                    -40_000.0,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NAN,
+                ],
+            ),
+            IoCol::F64("n_matched_fragments".into(), vec![4.0; n]),
+            IoCol::F32("frag_corr".into(), vec![0.5; n]),
+        ];
+        let mut w = mumdia_io::table::TableWriter::new(feats_s).with_row_group_rows(16);
+        w.write_cols(cols).unwrap();
+        w.close().unwrap();
+        mumdia_io::json::write_json(
+            &format!("{feats_s}.schema.json"),
+            &FeatureSchema {
+                feature_columns: TABLE_FEATURES.iter().map(|s| s.to_string()).collect(),
+                schema_id: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let out = dir.join("out.parquet");
+        let cfg = CompeteConfig {
+            mode: CompetitionMode::WinnerTakeAll,
+            group_by: CompeteGroupBy::PeptidoformCharge,
+            ..CompeteConfig::default()
+        };
+        let (written, rep) = compete_with(feats_s, out.to_str().unwrap(), &cfg, None);
+        assert_eq!(written.rows, 5);
+        assert_eq!(rep.stats["removed"], json!(1));
+        assert_eq!(
+            TableFile::open(out.to_str().unwrap())
+                .unwrap()
+                .u32("candidate_id")
+                .unwrap(),
+            vec![1, 2, 3, 4, 5]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_none_and_all_singleton_fast_paths_preserve_output_and_warnings() {
+        let dir = tmp_dir("fast_paths");
+        let feats = dir.join("features.parquet");
+        let feats_s = feats.to_str().unwrap();
+        write_features_table(feats_s, 10, 4, &[4, 7], false, true, false);
+
+        // Mode::None keeps all rows (even duplicates) and publishes features bytes directly.
+        let out_none = dir.join("none.parquet");
+        let cfg_none = CompeteConfig {
+            mode: CompetitionMode::None,
+            ..CompeteConfig::default()
+        };
+        let (w_none, rep_none) = compete_with(feats_s, out_none.to_str().unwrap(), &cfg_none, None);
+        assert_eq!(w_none.rows, 10);
+        assert_eq!(rep_none.stats["removed"], json!(0));
+        let publish = rep_none.stats["publish"].as_str().unwrap();
+        assert!(
+            publish == "hard_link" || publish == "byte_copy",
+            "{publish}"
+        );
+        assert_eq!(
+            whole_table(out_none.to_str().unwrap()),
+            whole_table(feats_s)
+        );
+
+        // Mode::None with audit emits a 0-row audit sidecar.
+        let out_none_audit = dir.join("none_audit.parquet");
+        let cfg_none_audit = CompeteConfig {
+            mode: CompetitionMode::None,
+            emit_competition_audit: true,
+            ..CompeteConfig::default()
+        };
+        compete_with(
+            feats_s,
+            out_none_audit.to_str().unwrap(),
+            &cfg_none_audit,
+            None,
+        );
+        let audit_t = TableFile::open(&format!(
+            "{}.compete_audit.parquet",
+            out_none_audit.display()
+        ))
+        .unwrap();
+        assert_eq!(audit_t.nrows, 0);
+
+        // Mode::None still rejects missing/mistyped schema columns (here missing `charge`).
+        let no_charge = dir.join("no_charge.parquet");
+        let no_charge_s = no_charge.to_str().unwrap();
+        mumdia_io::table::write_table(
+            no_charge_s,
+            vec![
+                IoCol::U32("candidate_id".into(), vec![0]),
+                IoCol::I32("peak_rank".into(), vec![0]),
+                IoCol::Str("label".into(), vec!["target".into()]),
+                IoCol::U32("base_peptide_id".into(), vec![0]),
+                IoCol::Str("peptidoform".into(), vec!["A".into()]),
+                IoCol::Str("protein".into(), vec!["P".into()]),
+                IoCol::F64("apex_rt".into(), vec![1.0]),
+                IoCol::F64("elution_lo".into(), vec![0.0]),
+                IoCol::F64("elution_hi".into(), vec![2.0]),
+                IoCol::F64("precursor_mz".into(), vec![500.0]),
+                IoCol::F64("prelim_score".into(), vec![1.0]),
+            ],
+        )
+        .unwrap();
+        mumdia_io::json::write_json(
+            &format!("{no_charge_s}.schema.json"),
+            &FeatureSchema {
+                feature_columns: Vec::new(),
+                schema_id: "test".into(),
+            },
+        )
+        .unwrap();
+        assert!(run(CompeteParams {
+            features: no_charge_s,
+            out: dir.join("bad_out.parquet").to_str().unwrap(),
+            cfg: &cfg_none,
+            features_hash: None,
+        })
+        .is_err());
+
+        // All-singleton UniqueEvidence keeps every row (skipping prelim_score read) and succeeds.
+        let single = dir.join("single.parquet");
+        let single_s = single.to_str().unwrap();
+        write_features_table(single_s, 10, 4, &[], false, true, false);
+        let cfg_ue = CompeteConfig {
+            mode: CompetitionMode::UniqueEvidence,
+            unique_evidence_min_fragments: 0,
+            ..CompeteConfig::default()
+        };
+        let out_ue = dir.join("ue.parquet");
+        let (w_ue, rep_ue) = compete_with(single_s, out_ue.to_str().unwrap(), &cfg_ue, None);
+        assert_eq!(w_ue.rows, 10);
+        assert_eq!(rep_ue.stats["removed"], json!(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_evidence_in_place_matches_three_vec_formula_and_handles_invalid_preferred_col() {
+        let dir = tmp_dir("ue_inplace");
+        let ref_ev = |nm: &[f64], cf: &[f64]| -> Vec<f64> {
+            nm.iter()
+                .zip(cf)
+                .map(|(n, c)| n * (1.0 - c).clamp(0.0, 1.0))
+                .collect()
+        };
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let nm = vec![4.0, 5.0, 2.0, 0.0, f64::NAN];
+
+        // Float64 with null.
+        let p64 = dir.join("f64.parquet").display().to_string();
+        let cf64 = vec![Some(0.25), None, Some(1.5), Some(-0.2), Some(0.5)];
+        mumdia_io::table::write_table(
+            &p64,
+            vec![
+                IoCol::F64("n_matched_fragments".into(), nm.clone()),
+                IoCol::OptF64("peak_contested_frac".into(), cf64.clone()),
+            ],
+        )
+        .unwrap();
+        let want64 = ref_ev(&nm, &[0.25, f64::NAN, 1.5, -0.2, 0.5]);
+        assert_eq!(
+            bits(
+                &unique_evidence_with_source(&TableFile::open(&p64).unwrap())
+                    .unwrap()
+                    .0
+            ),
+            bits(&want64)
+        );
+
+        // Float32 with null.
+        let p32 = dir.join("f32.parquet").display().to_string();
+        let cf32 = vec![Some(0.25f32), None, Some(0.75), Some(0.0), Some(0.5)];
+        mumdia_io::table::write_table(
+            &p32,
+            vec![
+                IoCol::F64("n_matched_fragments".into(), nm.clone()),
+                IoCol::OptF32("peak_contested_frac".into(), cf32),
+            ],
+        )
+        .unwrap();
+        let want32 = ref_ev(&nm, &[0.25, f64::NAN, 0.75, 0.0, 0.5]);
+        assert_eq!(
+            bits(
+                &unique_evidence_with_source(&TableFile::open(&p32).unwrap())
+                    .unwrap()
+                    .0
+            ),
+            bits(&want32)
+        );
+
+        // Int32.
+        let pi32 = dir.join("i32.parquet").display().to_string();
+        mumdia_io::table::write_table(
+            &pi32,
+            vec![
+                IoCol::F64("n_matched_fragments".into(), vec![4.0, 5.0, 2.0]),
+                IoCol::I32("peak_contested_frac".into(), vec![0, 1, -1]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            bits(
+                &unique_evidence_with_source(&TableFile::open(&pi32).unwrap())
+                    .unwrap()
+                    .0
+            ),
+            bits(&ref_ev(&[4.0, 5.0, 2.0], &[0.0, 1.0, -1.0]))
+        );
+
+        // Invalid preferred `peak_contested_frac` (Utf8) and null-bearing OptI32 fall back cleanly
+        // to uncorrupted `contested_frac`.
+        let p_utf8 = dir.join("bad_pref_utf8.parquet").display().to_string();
+        mumdia_io::table::write_table(
+            &p_utf8,
+            vec![
+                IoCol::F64("n_matched_fragments".into(), vec![4.0, 6.0]),
+                IoCol::Str("peak_contested_frac".into(), vec!["x".into(), "y".into()]),
+                IoCol::F64("contested_frac".into(), vec![0.5, 0.25]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            unique_evidence_with_source(&TableFile::open(&p_utf8).unwrap())
+                .unwrap()
+                .0,
+            vec![2.0, 4.5]
+        );
+
+        let p_null_i32 = dir.join("bad_pref_null_i32.parquet").display().to_string();
+        mumdia_io::table::write_table(
+            &p_null_i32,
+            vec![
+                IoCol::F64("n_matched_fragments".into(), vec![4.0, 6.0]),
+                IoCol::OptI32("peak_contested_frac".into(), vec![Some(1), None]),
+                IoCol::F64("contested_frac".into(), vec![0.25, 0.5]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            unique_evidence_with_source(&TableFile::open(&p_null_i32).unwrap())
+                .unwrap()
+                .0,
+            vec![3.0, 3.0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_rows_bitset_matches_sorted_vec_across_batch_boundaries() {
+        let n = COPY_BATCH_ROWS + 137; // spans multiple 64-bit words + partial last word
+        let keep_vec: Vec<usize> = (0..n)
+            .filter(|&r| r % 3 == 0 || r == 63 || r == 64 || r == COPY_BATCH_ROWS - 1 || r == n - 1)
+            .collect();
+        let kept = KeptRows::from_sorted(n, &keep_vec);
+        assert_eq!(kept.len(), keep_vec.len());
+        assert_eq!(kept.to_vec(), keep_vec);
+        // Check `count_range` across word and batch boundaries against linear filter.
+        for &(s, e) in &[
+            (0usize, 0usize),
+            (0, 64),
+            (63, 65),
+            (0, 128),
+            (63, 195),
+            (COPY_BATCH_ROWS - 5, n),
+            (0, n),
+        ] {
+            let want = keep_vec.iter().filter(|&&r| r >= s && r < e).count();
+            assert_eq!(kept.count_range(s, e), want, "range {s}..{e}");
+        }
+        // Check `KeptRows::All` agrees with full bitset in `copy_kept_rows_with`.
+        let dir = tmp_dir("kept_bits");
+        let feats = dir.join("features.parquet").display().to_string();
+        write_features(feats.as_str(), 135);
+        let t = TableFile::open(&feats).unwrap();
+        let sub_keep: Vec<usize> = (0..135).filter(|&r| r % 2 == 1 || r == 64).collect();
+        let out_bits = dir.join("bits.parquet").display().to_string();
+        let out_all = dir.join("all.parquet").display().to_string();
+        let feat_names = vec!["charge".to_string(), "n_matched_fragments".to_string()];
+        let kb = KeptRows::from_sorted(135, &sub_keep);
+        assert_eq!(
+            copy_kept_rows_with(
+                &t,
+                &out_bits,
+                &feat_names,
+                false,
+                &kb,
+                WriteOptions::new().row_group_rows(32),
+            )
+            .unwrap()
+            .0 as usize,
+            sub_keep.len()
+        );
+        assert_eq!(
+            TableFile::open(&out_bits)
+                .unwrap()
+                .u32("candidate_id")
+                .unwrap(),
+            sub_keep.iter().map(|&r| r as u32).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            copy_kept_rows_with(
+                &t,
+                &out_all,
+                &feat_names,
+                false,
+                &KeptRows::All(135),
+                WriteOptions::new().row_group_rows(64),
+            )
+            .unwrap()
+            .0,
+            135
+        );
+        assert_eq!(
+            TableFile::open(&out_all)
+                .unwrap()
+                .u32("candidate_id")
+                .unwrap(),
+            (0..135u32).collect::<Vec<_>>()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

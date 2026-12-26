@@ -17,15 +17,24 @@
 //! are computed in the features stage from the emitted chromatograms.
 
 use crate::stats::fin as fin0;
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
+use arrow::array::{
+    Array, ArrayRef, Float32Array, Float64Array, Int32Array, ListArray, StringArray, UInt32Array,
+};
+use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
 use mumdia_core::config::{ExtractConfig, GateMode, GridSlots, MemoryBudget, PeakClaim};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
 use mumdia_io::table::{
-    write_table, write_table_hashed, Col, TableFile, TableWriter, WRITE_TABLE_CHUNK_ROWS,
+    BatchWriter, Col, TableFile, TableWriter, WriteOptions, WRITE_TABLE_CHUNK_ROWS,
 };
 use serde_json::json;
 use tracing::{debug, info, warn};
@@ -37,11 +46,16 @@ use crate::masscal::MassOffset;
 use crate::matchers::binning::LogBins;
 #[cfg(test)]
 use crate::matchers::fragindex::NarrowedProbe;
-use crate::matchers::fragindex::{BinnedProbe, FragIndex, LocalIndex, WindowNarrow};
-use crate::spectra::{load_ms1, load_ms2, Ms1Scan};
+use crate::matchers::fragindex::{
+    BinnedProbe, FragIndex, LocalIndex, LocalIndexSpec, LocalWindowFilter, WindowNarrow,
+};
+use crate::spectra::{
+    load_ms1_run, load_ms2_run, Ms1Run, Ms1Scan, Ms2Catalog, Ms2Run, Ms2View, ScanIm, ScanPeaks,
+};
 use crate::stages::q1frag;
 use crate::stages::q1trace;
-use crate::stages::rt_im_train::RtWindows;
+use crate::stages::quant_pattern::{FastMap, FastSet};
+use crate::stages::rt_im_train::{Bounds4D, RtWindows, WindowBounds, WindowHit};
 use mumdia_core::config::MatcherKind;
 use mumdia_core::types::{Ms2Scan, WindowKey};
 use rayon::prelude::*;
@@ -235,6 +249,21 @@ impl SharedLibrary {
             && self.build_bucketed == build_bucketed)
             .then(|| std::sync::Arc::clone(&self.lib))
     }
+
+    /// Owned heap capacity bytes held by the shared library.
+    pub fn resident_bytes(&self) -> usize {
+        self.lib.resident_bytes()
+    }
+}
+
+/// One run's flat SoA spectra ([`Ms2Run`] / [`Ms1Run`]), lent to a stage instead of being
+/// re-decoded by it. Each field is independent: `ms1: Some(&run)` works with `ms2: None`.
+/// An empty lent `&Ms2Run` or `&Ms1Run` never means "this run has no such spectra": extract
+/// falls back to decoding the named path with a warning, matching [`SharedScans`].
+#[derive(Clone, Copy, Default)]
+pub struct SharedRuns<'a> {
+    pub ms2: Option<&'a Ms2Run>,
+    pub ms1: Option<&'a Ms1Run>,
 }
 
 /// How far beyond `[rt_lo, rt_hi]` extract records a candidate's traces: `scans` samples at
@@ -341,10 +370,482 @@ struct Hit {
 
 const _: () = assert!(std::mem::size_of::<Hit>() == 16);
 
+/// Unified read-only view over MS1 spectra (AoS `&[Ms1Scan]` / `Vec<Ms1Scan>`, flat SoA
+/// `Ms1Run`, or [`Ms1Store`]).
+trait Ms1View {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn mz(&self, si: usize) -> &[f32];
+    fn intensity(&self, si: usize) -> &[f32];
+    fn im(&self, si: usize) -> Option<ScanIm<'_>>;
+    fn capacity_bytes(&self) -> usize;
+}
+
+impl Ms1View for [Ms1Scan] {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn mz(&self, si: usize) -> &[f32] {
+        &self[si].mz
+    }
+    #[inline]
+    fn intensity(&self, si: usize) -> &[f32] {
+        &self[si].intensity
+    }
+    #[inline]
+    fn im(&self, si: usize) -> Option<ScanIm<'_>> {
+        self[si].im.as_deref().map(ScanIm::F32)
+    }
+    fn capacity_bytes(&self) -> usize {
+        use crate::memlog::bytes_of_cap;
+        std::mem::size_of_val(self)
+            + self
+                .iter()
+                .map(|s| {
+                    bytes_of_cap(&s.mz)
+                        + bytes_of_cap(&s.intensity)
+                        + s.im.as_ref().map_or(0, bytes_of_cap)
+                })
+                .sum::<usize>()
+    }
+}
+
+impl Ms1View for Vec<Ms1Scan> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+    #[inline]
+    fn mz(&self, si: usize) -> &[f32] {
+        Ms1View::mz(self.as_slice(), si)
+    }
+    #[inline]
+    fn intensity(&self, si: usize) -> &[f32] {
+        Ms1View::intensity(self.as_slice(), si)
+    }
+    #[inline]
+    fn im(&self, si: usize) -> Option<ScanIm<'_>> {
+        Ms1View::im(self.as_slice(), si)
+    }
+    fn capacity_bytes(&self) -> usize {
+        self.capacity() * std::mem::size_of::<Ms1Scan>()
+            + self
+                .iter()
+                .map(|s| {
+                    crate::memlog::bytes_of_cap(&s.mz)
+                        + crate::memlog::bytes_of_cap(&s.intensity)
+                        + s.im.as_ref().map_or(0, crate::memlog::bytes_of_cap)
+                })
+                .sum::<usize>()
+    }
+}
+
+impl Ms1View for Ms1Run {
+    #[inline]
+    fn len(&self) -> usize {
+        Ms1Run::len(self)
+    }
+    #[inline]
+    fn mz(&self, si: usize) -> &[f32] {
+        Ms1Run::mz(self, si)
+    }
+    #[inline]
+    fn intensity(&self, si: usize) -> &[f32] {
+        Ms1Run::intensity(self, si)
+    }
+    #[inline]
+    fn im(&self, si: usize) -> Option<ScanIm<'_>> {
+        Ms1Run::im(self, si)
+    }
+    fn capacity_bytes(&self) -> usize {
+        Ms1Run::capacity_bytes(self)
+    }
+}
+
+/// Owned or borrowed MS1 spectrum backing for one extract call.
+enum Ms1Store<'a> {
+    Run(Ms1Run),
+    LentRun(&'a Ms1Run),
+    Slice(&'a [Ms1Scan]),
+}
+
+impl Ms1Store<'_> {
+    fn rts(&self) -> Cow<'_, [f64]> {
+        match self {
+            Ms1Store::Run(r) => Cow::Borrowed(r.rt_seconds()),
+            Ms1Store::LentRun(r) => Cow::Borrowed(r.rt_seconds()),
+            Ms1Store::Slice(s) => Cow::Owned(s.iter().map(|x| x.rt_seconds).collect()),
+        }
+    }
+
+    fn is_lent(&self) -> bool {
+        matches!(self, Ms1Store::LentRun(_) | Ms1Store::Slice(_))
+    }
+
+    fn peak_near_dir(
+        &self,
+        dir: &Ms1MzDir,
+        si: usize,
+        target: f64,
+        tol_ppm: f64,
+        near: Option<f64>,
+    ) -> Option<usize> {
+        let im = self.im(si)?;
+        let mz = self.mz(si);
+        let intensity = self.intensity(si);
+        let (lo, hi) = ppm_bounds(target, tol_ppm);
+        let mut i = dir.lower_bound(si, mz, lo);
+        let mut best: Option<(f64, usize)> = None;
+        while i < mz.len() && (mz[i] as f64) <= hi {
+            let cost = match near {
+                Some(n) => (im.get(i) as f64 - n).abs(),
+                None => -(intensity[i] as f64),
+            };
+            if best.is_none_or(|(bc, _)| cost < bc) {
+                best = Some((cost, i));
+            }
+            i += 1;
+        }
+        best.map(|b| b.1)
+    }
+}
+
+impl Ms1View for Ms1Store<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Ms1Store::Run(r) => r.len(),
+            Ms1Store::LentRun(r) => r.len(),
+            Ms1Store::Slice(s) => s.len(),
+        }
+    }
+    #[inline]
+    fn mz(&self, si: usize) -> &[f32] {
+        match self {
+            Ms1Store::Run(r) => r.mz(si),
+            Ms1Store::LentRun(r) => r.mz(si),
+            Ms1Store::Slice(s) => &s[si].mz,
+        }
+    }
+    #[inline]
+    fn intensity(&self, si: usize) -> &[f32] {
+        match self {
+            Ms1Store::Run(r) => r.intensity(si),
+            Ms1Store::LentRun(r) => r.intensity(si),
+            Ms1Store::Slice(s) => &s[si].intensity,
+        }
+    }
+    #[inline]
+    fn im(&self, si: usize) -> Option<ScanIm<'_>> {
+        match self {
+            Ms1Store::Run(r) => r.im(si),
+            Ms1Store::LentRun(r) => r.im(si),
+            Ms1Store::Slice(s) => s[si].im.as_deref().map(ScanIm::F32),
+        }
+    }
+    fn capacity_bytes(&self) -> usize {
+        match self {
+            Ms1Store::Run(r) => r.capacity_bytes(),
+            Ms1Store::LentRun(r) => r.capacity_bytes(),
+            Ms1Store::Slice(s) => Ms1View::capacity_bytes(*s),
+        }
+    }
+}
+
+/// Unified read-only view over MS2 spectra (AoS slices, flat SoA [`Ms2Run`], [`Ms2View`], or
+/// catalog-backed [`CatalogMs2Source`]).
+trait Ms2Source: Sync {
+    fn len(&self) -> usize;
+    fn rt(&self, si: usize) -> f64;
+    fn window(&self, si: usize) -> &mumdia_core::types::IsolationWindow;
+    fn im(&self, si: usize) -> Option<ScanIm<'_>>;
+    fn peaks(&self, si: usize) -> ScanPeaks<'_>;
+}
+
+impl Ms2Source for [Ms2Scan] {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn rt(&self, si: usize) -> f64 {
+        self[si].rt_seconds
+    }
+    #[inline]
+    fn window(&self, si: usize) -> &mumdia_core::types::IsolationWindow {
+        &self[si].window
+    }
+    #[inline]
+    fn im(&self, si: usize) -> Option<ScanIm<'_>> {
+        self[si].im.as_deref().map(ScanIm::F32)
+    }
+    #[inline]
+    fn peaks(&self, si: usize) -> ScanPeaks<'_> {
+        ScanPeaks::AoS(&self[si].peaks)
+    }
+}
+
+impl Ms2Source for Vec<Ms2Scan> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+    #[inline]
+    fn rt(&self, si: usize) -> f64 {
+        Ms2Source::rt(self.as_slice(), si)
+    }
+    #[inline]
+    fn window(&self, si: usize) -> &mumdia_core::types::IsolationWindow {
+        Ms2Source::window(self.as_slice(), si)
+    }
+    #[inline]
+    fn im(&self, si: usize) -> Option<ScanIm<'_>> {
+        Ms2Source::im(self.as_slice(), si)
+    }
+    #[inline]
+    fn peaks(&self, si: usize) -> ScanPeaks<'_> {
+        Ms2Source::peaks(self.as_slice(), si)
+    }
+}
+
+impl Ms2Source for Ms2Run {
+    #[inline]
+    fn len(&self) -> usize {
+        Ms2Run::len(self)
+    }
+    #[inline]
+    fn rt(&self, si: usize) -> f64 {
+        Ms2Run::rt(self, si)
+    }
+    #[inline]
+    fn window(&self, si: usize) -> &mumdia_core::types::IsolationWindow {
+        Ms2Run::window(self, si)
+    }
+    #[inline]
+    fn im(&self, si: usize) -> Option<ScanIm<'_>> {
+        Ms2Run::im(self, si)
+    }
+    #[inline]
+    fn peaks(&self, si: usize) -> ScanPeaks<'_> {
+        ScanPeaks::SoA {
+            mz: self.mz(si),
+            intensity: self.intensity(si),
+        }
+    }
+}
+
+impl Ms2Source for Ms2View<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        Ms2View::len(self)
+    }
+    #[inline]
+    fn rt(&self, si: usize) -> f64 {
+        Ms2View::rt(self, si)
+    }
+    #[inline]
+    fn window(&self, si: usize) -> &mumdia_core::types::IsolationWindow {
+        Ms2View::window(self, si)
+    }
+    #[inline]
+    fn im(&self, si: usize) -> Option<ScanIm<'_>> {
+        Ms2View::im(self, si)
+    }
+    #[inline]
+    fn peaks(&self, si: usize) -> ScanPeaks<'_> {
+        Ms2View::peaks(self, si)
+    }
+}
+
+const NO_CHUNK: u32 = u32::MAX;
+
+struct CachedChunk {
+    max_hi_cid: u32,
+    wids: Vec<u32>,
+    run: Ms2Run,
+}
+
+/// Active-window peak cache for catalog-backed MS2 streaming (`EI-02`).
+/// Indexed by global catalog scan index so `Hit::scan` is always the global catalog index.
+struct LoadedBatch {
+    scan_loc: Vec<(u32, u32)>,
+    wid_chunk: Vec<Option<u32>>,
+    chunks: Vec<Option<CachedChunk>>,
+}
+
+impl LoadedBatch {
+    fn new(n_scans: usize, n_windows: usize) -> Self {
+        Self {
+            scan_loc: vec![(NO_CHUNK, 0); n_scans],
+            wid_chunk: vec![None; n_windows],
+            chunks: Vec::new(),
+        }
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        use crate::memlog::bytes_of_cap;
+        let chunks_bytes: usize = self
+            .chunks
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(|c| c.run.capacity_bytes() + bytes_of_cap(&c.wids))
+            .sum();
+        bytes_of_cap(&self.scan_loc)
+            + bytes_of_cap(&self.wid_chunk)
+            + self.chunks.capacity() * std::mem::size_of::<Option<CachedChunk>>()
+            + chunks_bytes
+    }
+
+    fn prepare_batch(
+        &mut self,
+        catalog: &Ms2Catalog,
+        want_wids: &[u32],
+        wid_hi_cid: &[u32],
+        evict_le_cid: u32,
+    ) -> Result<()> {
+        let n_w = self.wid_chunk.len();
+        let mut wanted = vec![false; n_w];
+        for &w in want_wids {
+            if let Some(slot) = wanted.get_mut(w as usize) {
+                *slot = true;
+            }
+        }
+        for chunk_slot in 0..self.chunks.len() {
+            let evict = match &self.chunks[chunk_slot] {
+                Some(c) => {
+                    c.max_hi_cid <= evict_le_cid && c.wids.iter().all(|&w| !wanted[w as usize])
+                }
+                None => false,
+            };
+            if evict {
+                if let Some(c) = self.chunks[chunk_slot].take() {
+                    for &w in &c.wids {
+                        if self.wid_chunk[w as usize] == Some(chunk_slot as u32) {
+                            self.wid_chunk[w as usize] = None;
+                        }
+                    }
+                    let slot_u32 = chunk_slot as u32;
+                    for loc in &mut self.scan_loc {
+                        if loc.0 == slot_u32 {
+                            *loc = (NO_CHUNK, 0);
+                        }
+                    }
+                }
+            }
+        }
+        let mut missing_wids: Vec<u32> = want_wids
+            .iter()
+            .copied()
+            .filter(|&w| (w as usize) < n_w && self.wid_chunk[w as usize].is_none())
+            .collect();
+        missing_wids.sort_unstable();
+        missing_wids.dedup();
+        if missing_wids.is_empty() {
+            return Ok(());
+        }
+        let missing_sis = catalog.scan_indices_for_windows(&missing_wids);
+        let run = catalog.load_scans(&missing_sis)?;
+        debug_assert_eq!(run.len(), missing_sis.len());
+        let max_hi_cid = missing_wids
+            .iter()
+            .map(|&w| wid_hi_cid[w as usize])
+            .max()
+            .unwrap_or(0);
+        let slot_idx = match self.chunks.iter().position(Option::is_none) {
+            Some(i) => i,
+            None => {
+                self.chunks.push(None);
+                self.chunks.len() - 1
+            }
+        };
+        let slot_u32 = slot_idx as u32;
+        for (local_si, &global_si) in missing_sis.iter().enumerate() {
+            self.scan_loc[global_si] = (slot_u32, local_si as u32);
+        }
+        for &w in &missing_wids {
+            self.wid_chunk[w as usize] = Some(slot_u32);
+        }
+        self.chunks[slot_idx] = Some(CachedChunk {
+            max_hi_cid,
+            wids: missing_wids,
+            run,
+        });
+        Ok(())
+    }
+
+    #[inline]
+    fn locate(&self, si: usize) -> (&Ms2Run, usize) {
+        let (slot, local) = self.scan_loc[si];
+        debug_assert_ne!(
+            slot, NO_CHUNK,
+            "catalog scan {si} is not resident in active batch"
+        );
+        let chunk = self.chunks[slot as usize]
+            .as_ref()
+            .expect("active batch chunk slot");
+        (&chunk.run, local as usize)
+    }
+}
+
+struct CatalogStream {
+    catalog: Ms2Catalog,
+    loaded: LoadedBatch,
+    wid_hi_cid: Vec<u32>,
+    est_full_ms2_bytes: f64,
+    max_batch_bytes: usize,
+}
+
+struct CatalogMs2Source<'a> {
+    catalog: &'a Ms2Catalog,
+    loaded: &'a LoadedBatch,
+}
+
+impl Ms2Source for CatalogMs2Source<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.catalog.len()
+    }
+    #[inline]
+    fn rt(&self, si: usize) -> f64 {
+        self.catalog.rt(si)
+    }
+    #[inline]
+    fn window(&self, si: usize) -> &mumdia_core::types::IsolationWindow {
+        self.catalog.window(si)
+    }
+    #[inline]
+    fn im(&self, si: usize) -> Option<ScanIm<'_>> {
+        if !self.catalog.has_im() {
+            return None;
+        }
+        let (run, local) = self.loaded.locate(si);
+        run.im(local)
+    }
+    #[inline]
+    fn peaks(&self, si: usize) -> ScanPeaks<'_> {
+        let (run, local) = self.loaded.locate(si);
+        ScanPeaks::SoA {
+            mz: run.mz(local),
+            intensity: run.intensity(local),
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum Ms2Backing<'a> {
+    Lent(Ms2View<'a>),
+    FullRun(Ms2Run),
+    Catalog(Box<CatalogStream>),
+}
+
 /// The retention time of `h`: the RT of the scan it was observed in.
 #[inline]
-fn hit_rt(scans: &[Ms2Scan], h: &Hit) -> f64 {
-    scans[h.scan as usize].rt_seconds
+fn hit_rt<S: Ms2Source + ?Sized>(scans: &S, h: &Hit) -> f64 {
+    scans.rt(h.scan as usize)
 }
 
 /// One isolation window of the chromatogram grid: its m/z bounds and its sorted scan RTs.
@@ -354,12 +855,14 @@ type GridWindow = (f64, f64, Vec<f64>);
 /// bounds), those whose 1/K0 range overlaps `[lo, hi]`, or when none does, those at the
 /// smallest 1/K0 distance from it (ties all stay). A slot without 1/K0 bounds always stays,
 /// and `cover` comes back whole when none of its slots has bounds. Order is kept.
-fn im_matched_slots(
+fn im_matched_slots_into(
     cover: &[usize],
     slot_im: &[Option<(f32, f32)>],
     lo: f32,
     hi: f32,
-) -> Vec<usize> {
+    out: &mut Vec<usize>,
+) {
+    out.clear();
     let gap = |k: usize| -> Option<f32> {
         slot_im[k].map(|(a, b)| {
             if b < lo {
@@ -375,11 +878,24 @@ fn im_matched_slots(
         .iter()
         .filter_map(|&k| gap(k))
         .fold(f32::INFINITY, f32::min);
-    cover
-        .iter()
-        .copied()
-        .filter(|&k| gap(k).is_none_or(|g| g <= best))
-        .collect()
+    out.extend(
+        cover
+            .iter()
+            .copied()
+            .filter(|&k| gap(k).is_none_or(|g| g <= best)),
+    );
+}
+
+#[cfg(test)]
+fn im_matched_slots(
+    cover: &[usize],
+    slot_im: &[Option<(f32, f32)>],
+    lo: f32,
+    hi: f32,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    im_matched_slots_into(cover, slot_im, lo, hi, &mut out);
+    out
 }
 
 /// The run's cycle time: the median spacing, in seconds, of consecutive scans of one
@@ -387,13 +903,17 @@ fn im_matched_slots(
 /// of any window.
 ///
 /// [`IsolationWindow::key`]: mumdia_core::types::IsolationWindow::key
-fn cycle_time(scans: &[Ms2Scan]) -> f64 {
+fn cycle_time_from<'a>(
+    n_scans: usize,
+    rt_of: impl Fn(usize) -> f64,
+    window_of: impl Fn(usize) -> &'a mumdia_core::types::IsolationWindow,
+) -> f64 {
     let mut by_window: BTreeMap<WindowKey, Vec<f64>> = BTreeMap::new();
-    for s in scans {
+    for si in 0..n_scans {
         by_window
-            .entry(s.window.key())
+            .entry(window_of(si).key())
             .or_default()
-            .push(s.rt_seconds);
+            .push(rt_of(si));
     }
     let mut gaps: Vec<f64> = Vec::new();
     for (_, mut rts) in by_window {
@@ -416,8 +936,8 @@ fn hit_im(im: f32) -> u16 {
 
 /// The [`Hit::im`] of peak `j` of a scan whose per-peak 1/K0 is `sim`: 0 without one.
 #[inline]
-fn peak_hit_im(sim: Option<&[f32]>, j: usize) -> u16 {
-    sim.map_or(0, |v| hit_im(v[j]))
+fn peak_hit_im(sim: Option<ScanIm<'_>>, j: usize) -> u16 {
+    sim.map_or(0, |v| hit_im(v.get(j)))
 }
 
 /// The window test of every probe: the candidates' windows and whether the 1/K0 gate
@@ -432,12 +952,12 @@ struct Guard<'a> {
 }
 
 impl<'a> Guard<'a> {
-    /// The per-peak 1/K0 the test reads in `scan`: `Some` only when the gate is on and the
-    /// scan carries 1/K0, so on a 3D scan, and with the gate off, the test is the RT test.
+    /// The per-peak 1/K0 the test reads for a scan whose IM slice is `sim`: `Some` only when
+    /// the gate is on and the scan carries 1/K0.
     #[inline]
-    fn scan_im<'s>(&self, scan: &'s Ms2Scan) -> Option<&'s [f32]> {
+    fn scan_im<'s>(&self, sim: Option<ScanIm<'s>>) -> Option<ScanIm<'s>> {
         if self.im_gate {
-            scan.im.as_deref()
+            sim
         } else {
             None
         }
@@ -452,19 +972,54 @@ impl<'a> Guard<'a> {
     /// A peak the window does not admit but the trace pad does: it goes into the candidate's
     /// traces with its full intensity and takes no part in a peak claim, so the in-window
     /// hits of every candidate are what they are without the pad. Always false without one.
+    #[cfg(test)]
     #[inline]
     fn pads(&self, c: usize, rt: f64, pim: Option<f32>) -> bool {
         self.pad > 0.0 && self.win.admits_padded(c, rt, pim, self.pad)
     }
 
-    /// Whether candidate `c` claims peak `j` of `scan` on the two-pass paths: the window
-    /// admits the peak and the allowlist holds the candidate.
+    /// Single-load classification into `Reject | Inside | Pad`.
     #[inline]
-    fn claims(&self, restrict: Option<&CandMask>, c: u32, scan: &Ms2Scan, j: usize) -> bool {
-        let cu = c as usize;
-        self.admits(cu, scan.rt_seconds, self.scan_im(scan).map(|v| v[j]))
-            && restrict.is_none_or(|s| s.contains(c))
+    fn classify(&self, c: usize, rt: f64, pim: Option<f32>) -> WindowHit {
+        self.win.classify(c, rt, pim, self.pad)
     }
+
+    /// Whether candidate `c` claims a peak at `(rt, pim)` on the two-pass paths: checks the
+    /// L2-resident 1-bit `CandMask` before the DRAM-backed [`RtWindows`] bounds.
+    #[inline]
+    fn claims(&self, restrict: Option<&CandMask>, c: u32, rt: f64, pim: Option<f32>) -> bool {
+        restrict.is_none_or(|s| s.contains(c)) && self.admits(c as usize, rt, pim)
+    }
+}
+
+/// Monotonic cursor counterpart of [`MassOffset::factor_at`] for ascending-m/z peak lists
+/// (`grid_mz.len() >= 2`). Uses `total_cmp` to match `binary_search_by(|g| g.total_cmp(&mz))`
+/// bit-for-bit across `-0.0`, `+0.0`, `±inf`, `NaN`, and out-of-order peaks.
+#[inline]
+fn factor_at_cursor(mass_off: &MassOffset, mz: f64, idx: &mut usize) -> f64 {
+    let gm = &mass_off.grid_mz;
+    let gp = &mass_off.grid_ppm;
+    if !mz.is_finite() || (*idx > 0 && mz.total_cmp(&gm[*idx - 1]).is_lt()) {
+        return mass_off.factor_at(mz);
+    }
+    let n = gm.len();
+    while *idx < n && gm[*idx].total_cmp(&mz).is_lt() {
+        *idx += 1;
+    }
+    let ppm = if *idx < n && gm[*idx].total_cmp(&mz).is_eq() {
+        gp[*idx]
+    } else if *idx > 0 && gm[*idx - 1].total_cmp(&mz).is_eq() {
+        gp[*idx - 1]
+    } else if *idx == 0 {
+        gp[0]
+    } else if *idx >= n {
+        gp[n - 1]
+    } else {
+        let (x0, x1) = (gm[*idx - 1], gm[*idx]);
+        let (y0, y1) = (gp[*idx - 1], gp[*idx]);
+        y0 + (y1 - y0) * (mz - x0) / (x1 - x0)
+    };
+    1.0 + ppm * 1e-6
 }
 
 /// Hits for many candidates in one flat buffer with per-candidate offsets (CSR).
@@ -499,6 +1054,16 @@ impl Default for HitStore {
 }
 
 impl HitStore {
+    fn with_capacity(n_cands: usize, n_hits: usize) -> HitStore {
+        let mut offs = Vec::with_capacity(n_cands + 1);
+        offs.push(0);
+        HitStore {
+            cids: Vec::with_capacity(n_cands),
+            offs,
+            hits: Vec::with_capacity(n_hits),
+        }
+    }
+
     fn len(&self) -> usize {
         self.cids.len()
     }
@@ -519,6 +1084,30 @@ impl HitStore {
         self.offs.clear();
         self.offs.push(0);
         self.hits.clear();
+    }
+
+    /// Drop the first `consumed` candidates and their hits, reallocating to exact remaining
+    /// size so dead prefix memory is returned to the allocator.
+    fn trim_prefix(&mut self, consumed: usize) {
+        if consumed == 0 {
+            return;
+        }
+        if consumed >= self.len() {
+            self.clear();
+            return;
+        }
+        let cut = self.offs[consumed];
+        let rem_cands = self.cids.len() - consumed;
+        let rem_hits = self.hits.len() - cut;
+        let mut cids = Vec::with_capacity(rem_cands);
+        cids.extend_from_slice(&self.cids[consumed..]);
+        let mut offs = Vec::with_capacity(rem_cands + 1);
+        offs.extend(self.offs[consumed..].iter().map(|&o| o - cut));
+        let mut hits = Vec::with_capacity(rem_hits);
+        hits.extend_from_slice(&self.hits[cut..]);
+        self.cids = cids;
+        self.offs = offs;
+        self.hits = hits;
     }
 
     /// Candidate `i`'s hits.
@@ -580,6 +1169,7 @@ impl HitStore {
 /// buffer: a second buffer would double the stage's largest structure. `cid` is consumed
 /// as scratch (it becomes the destination slot of each hit). Every `cid` must lie in
 /// `[lo, hi)`.
+#[cfg(test)]
 fn group_hits_by_candidate(
     lo: u32,
     hi: u32,
@@ -596,6 +1186,38 @@ fn group_hits_by_candidate(
         "a single probing task produced {n} hits, past the u32 slot index"
     );
     let span = (hi - lo) as usize;
+    if n.saturating_mul(4) < span {
+        let mut order: Vec<(u32, u32)> = cid
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                debug_assert!(c >= lo && c < hi);
+                (c, i as u32)
+            })
+            .collect();
+        order.sort_unstable();
+        let mut n_occ = 1usize;
+        for w in order.windows(2) {
+            if w[0].0 != w[1].0 {
+                n_occ += 1;
+            }
+        }
+        let mut cids = Vec::with_capacity(n_occ);
+        let mut offs = Vec::with_capacity(n_occ + 1);
+        let mut out_hits = Vec::with_capacity(n);
+        let mut prev: Option<u32> = None;
+        for (c, idx) in order {
+            if prev != Some(c) {
+                cids.push(c);
+                offs.push(out_hits.len());
+                prev = Some(c);
+            }
+            out_hits.push(hits[idx as usize]);
+        }
+        offs.push(n);
+        hits.copy_from_slice(&out_hits);
+        return (cids, offs);
+    }
     // `cum[c]` is first candidate `lo + c`'s hit count, then (after the prefix sum) its
     // first slot, and finally -- the scatter having advanced it once per hit -- one past
     // its last, i.e. the cumulative count through `c`. One span-sized u32 array, 4 bytes
@@ -606,10 +1228,14 @@ fn group_hits_by_candidate(
         cum[(c - lo) as usize] += 1;
     }
     let mut running = 0u32;
+    let mut n_occ = 0usize;
     for v in cum.iter_mut() {
         let k = *v;
         *v = running;
-        running += k;
+        if k > 0 {
+            n_occ += 1;
+            running += k;
+        }
     }
     debug_assert_eq!(running as usize, n);
     // Walking in order is what makes the sort stable: `cid[i]` becomes the slot hit `i`
@@ -639,8 +1265,9 @@ fn group_hits_by_candidate(
     }
     // `cum[c]` now holds the cumulative count through candidate `c`, so a candidate is
     // occupied exactly where that count grew.
-    let mut cids: Vec<u32> = Vec::new();
-    let mut offs: Vec<usize> = vec![0];
+    let mut cids: Vec<u32> = Vec::with_capacity(n_occ);
+    let mut offs: Vec<usize> = Vec::with_capacity(n_occ + 1);
+    offs.push(0);
     let mut prev = 0u32;
     for (c, &end) in cum.iter().enumerate() {
         if end > prev {
@@ -650,6 +1277,176 @@ fn group_hits_by_candidate(
         prev = end;
     }
     (cids, offs)
+}
+
+struct HitBucket {
+    cids: Vec<u16>,
+    hits: Vec<Hit>,
+}
+
+/// 2-level coarse candidate bucketing (`EI-19`): stores 2-byte local candidate ids (`u16`,
+/// `shift` clamped to `<= 16`) and finalizes one bucket at a time into exact-capacity
+/// [`HitStore`] parts with zero doubling slack and zero cycle-following pointer chasing.
+struct BucketedHits {
+    lo: u32,
+    hi: u32,
+    shift: u32,
+    mask: u32,
+    buckets: Vec<HitBucket>,
+}
+
+impl BucketedHits {
+    fn new(lo: u32, hi: u32) -> Self {
+        let span = hi.saturating_sub(lo);
+        if span == 0 {
+            return Self {
+                lo,
+                hi,
+                shift: 12,
+                mask: (1u32 << 12) - 1,
+                buckets: Vec::new(),
+            };
+        }
+        let mut shift = if (4096..=16_384).contains(&span) {
+            10
+        } else {
+            12
+        };
+        while (span as u64).div_ceil(1u64 << shift) > 256 && shift < 16 {
+            shift += 1;
+        }
+        let n_buckets = (span as u64).div_ceil(1u64 << shift) as usize;
+        let mask = (1u32 << shift) - 1;
+        let buckets = (0..n_buckets)
+            .map(|_| HitBucket {
+                cids: Vec::new(),
+                hits: Vec::new(),
+            })
+            .collect();
+        Self {
+            lo,
+            hi,
+            shift,
+            mask,
+            buckets,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, cid: u32, hit: Hit) {
+        debug_assert!(cid >= self.lo && cid < self.hi);
+        let rel = cid - self.lo;
+        let b = (rel >> self.shift) as usize;
+        let bucket = &mut self.buckets[b];
+        bucket.cids.push((rel & self.mask) as u16);
+        bucket.hits.push(hit);
+    }
+
+    fn into_stores(self) -> Vec<HitStore> {
+        let mut parts = Vec::new();
+        let mut cum: Vec<u32> = Vec::new();
+        let zero_hit = Hit {
+            scan: 0,
+            frag: 0,
+            inten: 0.0,
+            obs_mz: 0.0,
+            im: 0,
+        };
+        for (bi, bucket) in self.buckets.into_iter().enumerate() {
+            let HitBucket {
+                cids: b_cids,
+                hits: b_hits,
+            } = bucket;
+            let bn = b_hits.len();
+            if bn == 0 {
+                continue;
+            }
+            assert!(
+                bn <= u32::MAX as usize,
+                "a single bucket produced {bn} hits, past the u32 slot index"
+            );
+            let b_lo = self.lo + ((bi as u32) << self.shift);
+            let b_span = (self.hi - b_lo).min(1u32 << self.shift) as usize;
+            if bn.saturating_mul(4) < b_span {
+                // Sparse path: skip touching `cum`. Tie-break on arrival index `i` for stability.
+                let mut order: Vec<(u16, u32)> = b_cids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &lc)| (lc, i as u32))
+                    .collect();
+                drop(b_cids);
+                order.sort_unstable();
+                let mut n_occ = 1usize;
+                for w in order.windows(2) {
+                    if w[0].0 != w[1].0 {
+                        n_occ += 1;
+                    }
+                }
+                let mut cids = Vec::with_capacity(n_occ);
+                let mut offs = Vec::with_capacity(n_occ + 1);
+                let mut out_hits = Vec::with_capacity(bn);
+                let mut prev_lc: Option<u16> = None;
+                for (lc, idx) in order {
+                    if prev_lc != Some(lc) {
+                        cids.push(b_lo + u32::from(lc));
+                        offs.push(out_hits.len());
+                        prev_lc = Some(lc);
+                    }
+                    out_hits.push(b_hits[idx as usize]);
+                }
+                drop(b_hits);
+                offs.push(bn);
+                parts.push(HitStore {
+                    cids,
+                    offs,
+                    hits: out_hits,
+                });
+            } else {
+                // Dense path: L1/L2-local counting scatter (zero pointer-chasing cycles).
+                cum.clear();
+                cum.resize(b_span, 0);
+                for &lc in &b_cids {
+                    cum[lc as usize] += 1;
+                }
+                let mut running = 0u32;
+                let mut n_occ = 0usize;
+                for v in cum.iter_mut() {
+                    let k = *v;
+                    *v = running;
+                    if k > 0 {
+                        n_occ += 1;
+                        running += k;
+                    }
+                }
+                debug_assert_eq!(running as usize, bn);
+                let mut out_hits = vec![zero_hit; bn];
+                for (&lc, &h) in b_cids.iter().zip(b_hits.iter()) {
+                    let slot = &mut cum[lc as usize];
+                    out_hits[*slot as usize] = h;
+                    *slot += 1;
+                }
+                drop(b_cids);
+                drop(b_hits);
+                let mut cids = Vec::with_capacity(n_occ);
+                let mut offs = Vec::with_capacity(n_occ + 1);
+                offs.push(0);
+                let mut prev = 0u32;
+                for (c, &end) in cum.iter().enumerate() {
+                    if end > prev {
+                        cids.push(b_lo + c as u32);
+                        offs.push(end as usize);
+                    }
+                    prev = end;
+                }
+                parts.push(HitStore {
+                    cids,
+                    offs,
+                    hits: out_hits,
+                });
+            }
+        }
+        parts
+    }
 }
 
 /// One probed window's stores read as a single ascending candidate sequence. The
@@ -717,6 +1514,32 @@ impl HitRun {
                         .sum::<usize>()
             }
         }
+    }
+
+    /// Candidates not yet gathered out of this run.
+    fn cands_left(&self) -> usize {
+        match self.parts.get(self.pi) {
+            None => 0,
+            Some(p) => {
+                (p.len() - self.ci)
+                    + self.parts[self.pi + 1..]
+                        .iter()
+                        .map(|q| q.len())
+                        .sum::<usize>()
+            }
+        }
+    }
+
+    /// Highest pending candidate id in this run, or `None` when exhausted.
+    #[cfg(test)]
+    fn last_cid(&self) -> Option<u32> {
+        for j in (self.pi..self.parts.len()).rev() {
+            let from = if j == self.pi { self.ci } else { 0 };
+            if self.parts[j].len() > from {
+                return self.parts[j].cids.last().copied();
+            }
+        }
+        None
     }
 
     /// Free the stores already fully gathered.
@@ -789,6 +1612,64 @@ fn gather_chunk(runs: &mut [HitRun], bound: u32, max_cands: usize, out: &mut Hit
             if r.peek() == Some(cid) {
                 out.push_segment(cid, r.current());
                 r.advance();
+            }
+        }
+    }
+}
+
+/// [`gather_chunk`] using a min-heap for wide merges and freeing each source part as soon
+/// as its last candidate is copied into `out`.
+fn gather_chunk_releasing(runs: &mut [HitRun], bound: u32, max_cands: usize, out: &mut HitStore) {
+    out.clear();
+    if runs.len() <= 2 {
+        while out.len() < max_cands {
+            let mut min_cid: Option<u32> = None;
+            for r in runs.iter() {
+                if let Some(c) = r.peek() {
+                    if min_cid.is_none_or(|m| c < m) {
+                        min_cid = Some(c);
+                    }
+                }
+            }
+            let cid = match min_cid {
+                Some(c) if c < bound => c,
+                _ => break,
+            };
+            for r in runs.iter_mut() {
+                if r.peek() == Some(cid) {
+                    out.push_segment(cid, r.current());
+                    r.advance();
+                    r.release_consumed();
+                }
+            }
+        }
+        return;
+    }
+    let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(runs.len());
+    for (ri, r) in runs.iter().enumerate() {
+        if let Some(c) = r.peek() {
+            if c < bound {
+                heap.push(Reverse((c, ri)));
+            }
+        }
+    }
+    while out.len() < max_cands {
+        let Some(Reverse((cid, _))) = heap.peek().copied() else {
+            break;
+        };
+        while let Some(Reverse((c, ri))) = heap.peek().copied() {
+            if c != cid {
+                break;
+            }
+            heap.pop();
+            let r = &mut runs[ri];
+            out.push_segment(cid, r.current());
+            r.advance();
+            r.release_consumed();
+            if let Some(next_cid) = r.peek() {
+                if next_cid < bound {
+                    heap.push(Reverse((next_cid, ri)));
+                }
             }
         }
     }
@@ -929,6 +1810,7 @@ fn flush_below(
             if let Some((r, m)) = single_run_span(runs, bound, max_cands) {
                 let ok = flush(runs[r].span_mut(m));
                 runs[r].advance_by(m);
+                runs[r].release_consumed();
                 if !ok {
                     return true;
                 }
@@ -936,6 +1818,9 @@ fn flush_below(
             }
         }
         gather_chunk(runs, bound, max_cands, chunk);
+        for r in runs.iter_mut() {
+            r.release_consumed();
+        }
         if chunk.is_empty() {
             return false;
         }
@@ -959,58 +1844,135 @@ impl HitAcc {
     /// Free what has been gathered and fold whatever is left into a single run, so the
     /// number of live runs stays bounded however much the windows overlap.
     ///
-    /// Runs that hold disjoint, ascending candidates, with nothing gathered yet out of any
-    /// but the first, are chained part by part instead of copied: a candidate's hits then
-    /// sit in one run, so the chain reads exactly as the merge would. That is what the hit
-    /// budget's pieces leave (a tail and the next piece's fresh stores), and copying the tail
-    /// at every piece made small pieces quadratic.
+    /// Part-level connected-component sweep-line (`EI-04`): every live part across all runs
+    /// is tagged with its original window order and grouped by overlapping `[first, last]`
+    /// candidate ranges. Disjoint carryover parts stay zero-copy (exact existing `HitStore`
+    /// allocation); only genuinely overlapping components are merged, in original window
+    /// order, into a single exact-capacity `HitStore`.
     fn compact(&mut self) {
+        const TRIM_PREFIX_MIN_BYTES: usize = 64 << 20;
         for r in self.runs.iter_mut() {
             r.release_consumed();
         }
         self.runs.retain(|r| r.peek().is_some());
-        if self.runs.len() > 1 {
-            // Window order is kept for the merge below; the chain reorders only runs that
-            // share no candidate, where the order cannot matter.
-            let mut order: Vec<usize> = (0..self.runs.len()).collect();
-            order.sort_by_key(|&i| self.runs[i].peek());
-            let last_cid = |r: &HitRun| {
-                r.parts
-                    .iter()
-                    .rev()
-                    .find_map(|p| p.cids.last().copied())
-                    .expect("a run with a pending candidate")
-            };
-            let chainable = order.windows(2).all(|w| {
-                let (a, b) = (&self.runs[w[0]], &self.runs[w[1]]);
-                b.ci == 0 && last_cid(a) < b.peek().expect("non-empty")
-            });
-            if chainable {
-                let mut runs: Vec<Option<HitRun>> = std::mem::take(&mut self.runs)
-                    .into_iter()
-                    .map(Some)
-                    .collect();
-                let mut first = runs[order[0]].take().expect("each run once");
-                for &i in &order[1..] {
-                    first
-                        .parts
-                        .extend(runs[i].take().expect("each run once").parts);
+        if self.runs.len() <= 1 {
+            if let Some(r) = self.runs.first_mut() {
+                if r.ci > 0 {
+                    let p = &mut r.parts[r.pi];
+                    let dead_hits = p.offs[r.ci];
+                    let total_hits = p.hits.len();
+                    if dead_hits * std::mem::size_of::<Hit>() >= TRIM_PREFIX_MIN_BYTES
+                        && dead_hits.saturating_mul(2) >= total_hits
+                    {
+                        p.trim_prefix(r.ci);
+                        r.ci = 0;
+                    }
                 }
-                self.runs = vec![first];
+            }
+            return;
+        }
+        struct LivePart {
+            order: usize,
+            first: u32,
+            last: u32,
+            store: HitStore,
+            ci: usize,
+        }
+        let mut live: Vec<Option<LivePart>> = Vec::new();
+        let mut order = 0usize;
+        for r in std::mem::take(&mut self.runs) {
+            let r_pi = r.pi;
+            let r_ci = r.ci;
+            for (idx, store) in r.parts.into_iter().enumerate() {
+                if idx < r_pi {
+                    continue;
+                }
+                let ci = if idx == r_pi { r_ci } else { 0 };
+                if ci >= store.len() {
+                    continue;
+                }
+                let first = store.cids[ci];
+                let last = *store.cids.last().expect("non-empty live part");
+                live.push(Some(LivePart {
+                    order,
+                    first,
+                    last,
+                    store,
+                    ci,
+                }));
+                order += 1;
             }
         }
-        if self.runs.len() > 1 {
-            let mut merged = HitStore::default();
-            gather_chunk(&mut self.runs, u32::MAX, usize::MAX, &mut merged);
-            self.runs = vec![HitRun::new(vec![merged])];
+        if live.is_empty() {
+            return;
+        }
+        let mut sorted: Vec<usize> = (0..live.len()).collect();
+        sorted.sort_by_key(|&i| {
+            let p = live[i].as_ref().expect("present");
+            (p.first, p.order)
+        });
+        let mut components: Vec<Vec<usize>> = Vec::new();
+        let mut cur_comp = vec![sorted[0]];
+        let mut cur_max = live[sorted[0]].as_ref().expect("present").last;
+        for &idx in &sorted[1..] {
+            let p = live[idx].as_ref().expect("present");
+            if p.first <= cur_max {
+                cur_comp.push(idx);
+                cur_max = cur_max.max(p.last);
+            } else {
+                components.push(cur_comp);
+                cur_comp = vec![idx];
+                cur_max = p.last;
+            }
+        }
+        components.push(cur_comp);
+
+        let mut out_parts: Vec<HitStore> = Vec::with_capacity(components.len());
+        let mut first_ci = 0usize;
+        for mut comp in components {
+            if comp.len() == 1 {
+                let mut part = live[comp[0]].take().expect("taken once");
+                if out_parts.is_empty() {
+                    first_ci = part.ci;
+                } else if part.ci > 0 {
+                    part.store.trim_prefix(part.ci);
+                }
+                out_parts.push(part.store);
+            } else {
+                comp.sort_by_key(|&i| live[i].as_ref().expect("present").order);
+                let mut comp_runs: Vec<HitRun> = Vec::with_capacity(comp.len());
+                let mut est_cands = 0usize;
+                let mut est_hits = 0usize;
+                for i in comp {
+                    let part = live[i].take().expect("taken once");
+                    let mut r = HitRun {
+                        parts: vec![part.store],
+                        pi: 0,
+                        ci: part.ci,
+                    };
+                    r.settle();
+                    est_cands += r.cands_left();
+                    est_hits += r.hits_left();
+                    comp_runs.push(r);
+                }
+                let mut merged = HitStore::with_capacity(est_cands, est_hits);
+                gather_chunk_releasing(&mut comp_runs, u32::MAX, usize::MAX, &mut merged);
+                if !merged.is_empty() {
+                    out_parts.push(merged);
+                }
+            }
+        }
+        let mut run = HitRun {
+            parts: out_parts,
+            pi: 0,
+            ci: first_ci,
+        };
+        run.settle();
+        if run.peek().is_some() {
+            self.runs = vec![run];
         }
     }
 }
-
-/// (cid, frag_name, frag_mz, frag_obs_mz, predicted_intensity, rt, intensity, im): `im` is
-/// the per-point 1/K0, as long as `intensity`, when the table carries it, and empty
-/// otherwise.
-type ChromOutputRow = (u32, String, f64, f64, f32, Vec<f32>, Vec<f32>, Vec<f32>);
 
 /// Candidates per parallel chunk of the per-candidate pass: large enough to keep every
 /// core busy within a chunk, small enough that a chunk's chromatogram rows are tens of MB.
@@ -1030,6 +1992,41 @@ struct ChromChunk {
 }
 
 impl ChromChunk {
+    /// Pre-sized chunk for `n` chromatogram rows (`EI-16`).
+    fn with_capacity(n: usize, is_v2: bool, with_im: bool, with_q1_class: bool) -> Self {
+        Self {
+            rows: crate::chromatograms::Rows {
+                cid: Vec::with_capacity(n),
+                name: Vec::with_capacity(n),
+                frag_mz: Vec::with_capacity(n),
+                frag_obs_mz: Vec::with_capacity(n),
+                predicted_intensity: Vec::with_capacity(n),
+                rt: Vec::with_capacity(n),
+                intensity: Vec::with_capacity(n),
+                trace_offset: if is_v2 {
+                    Vec::with_capacity(n)
+                } else {
+                    Vec::new()
+                },
+                trace_len: if is_v2 {
+                    Vec::with_capacity(n)
+                } else {
+                    Vec::new()
+                },
+                im: if with_im {
+                    Vec::with_capacity(n)
+                } else {
+                    Vec::new()
+                },
+                q1_class: if with_q1_class {
+                    Vec::with_capacity(n)
+                } else {
+                    Vec::new()
+                },
+            },
+        }
+    }
+
     /// `offset` is the library row of this band's local id 0 (`Library::global_offset`),
     /// so the table carries library-wide ids even when the stage searched one band.
     /// `with_im` adds the per-point 1/K0 list (`im` in v1, `im_trimmed` in v2); without it
@@ -1054,11 +2051,6 @@ impl ChromChunk {
         self.rows.into_cols(layout, opt)
     }
 }
-
-/// One observed peak for the per-scan demix: (observed intensity, observed m/z at the
-/// artifact's f32 width, claimants as (candidate_id, fragment_ordinal,
-/// predicted_intensity), the peak's 1/K0 as a [`Hit`] carries it).
-type DemixRow = (f32, f32, Vec<(u32, u16, f32)>, u16);
 
 /// Per-candidate contested-peak statistics from the co-elution arbitration
 /// (two-pass path). `won`/`lost` are the summed observed intensity of shared peaks
@@ -1213,6 +2205,12 @@ struct ScanGroups {
     bits: Vec<u64>,
 }
 
+impl Default for ScanGroups {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
 impl ScanGroups {
     /// No groups yet, room for ordinals `0..width`.
     fn new(width: usize) -> ScanGroups {
@@ -1226,6 +2224,7 @@ impl ScanGroups {
     }
 
     /// One empty group per RT of `rts`.
+    #[cfg(test)]
     fn empty_on(rts: &[f64], width: usize) -> ScanGroups {
         let words = width.div_ceil(64);
         ScanGroups {
@@ -1235,6 +2234,29 @@ impl ScanGroups {
             val: vec![0.0; rts.len() * width],
             bits: vec![0; rts.len() * words],
         }
+    }
+
+    /// Reuse existing capacities as an empty sparse container for ordinals `0..width`.
+    fn reset_sparse(&mut self, width: usize) {
+        self.rt.clear();
+        self.val.clear();
+        self.bits.clear();
+        self.width = width;
+        self.words = width.div_ceil(64);
+    }
+
+    /// Reuse existing capacities as one empty group per RT of `rts`.
+    fn reset_empty_on(&mut self, rts: &[f64], width: usize) {
+        let words = width.div_ceil(64);
+        let n = rts.len();
+        self.rt.clear();
+        self.rt.extend_from_slice(rts);
+        self.width = width;
+        self.words = words;
+        self.val.clear();
+        self.val.resize(n * width, 0.0);
+        self.bits.clear();
+        self.bits.resize(n * words, 0);
     }
 
     fn len(&self) -> usize {
@@ -1259,7 +2281,14 @@ impl ScanGroups {
 
     #[inline]
     fn present(&self, i: usize, f: usize) -> bool {
-        f < self.width && self.bits[i * self.words + f / 64] >> (f % 64) & 1 == 1
+        if f >= self.width {
+            return false;
+        }
+        if self.words == 1 {
+            (self.bits[i] >> f) & 1 == 1
+        } else {
+            (self.bits[i * self.words + f / 64] >> (f % 64)) & 1 == 1
+        }
     }
 
     /// Fragment `f`'s intensity in group `i`, if it was observed there.
@@ -1276,11 +2305,16 @@ impl ScanGroups {
     }
 
     /// Distinct fragments observed in group `i`.
+    #[inline]
     fn count(&self, i: usize) -> usize {
-        self.bits[i * self.words..(i + 1) * self.words]
-            .iter()
-            .map(|w| w.count_ones() as usize)
-            .sum()
+        if self.words == 1 {
+            self.bits[i].count_ones() as usize
+        } else {
+            self.bits[i * self.words..(i + 1) * self.words]
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum()
+        }
     }
 
     /// The fragments observed in group `i`, ascending.
@@ -1300,18 +2334,34 @@ impl ScanGroups {
 
     /// The observed intensities of group `i` summed in ascending fragment order: the tree's
     /// `values().sum()`.
+    #[inline]
     fn sum(&self, i: usize) -> f32 {
         let base = i * self.width;
-        self.frags(i)
-            .map(|f| self.val[base + f as usize])
-            .sum::<f32>()
+        if self.words == 1 {
+            let mut word = self.bits[i];
+            let mut acc = -0.0f32;
+            while word != 0 {
+                let b = word.trailing_zeros() as usize;
+                word &= word - 1;
+                acc += self.val[base + b];
+            }
+            acc
+        } else {
+            self.frags(i)
+                .map(|f| self.val[base + f as usize])
+                .sum::<f32>()
+        }
     }
 
     /// The first hit of a new group: the tree's `insert(frag, inten)`.
     #[inline]
     fn insert(&mut self, i: usize, f: u16, v: f32) {
         let f = f as usize;
-        self.bits[i * self.words + f / 64] |= 1u64 << (f % 64);
+        if self.words == 1 {
+            self.bits[i] |= 1u64 << f;
+        } else {
+            self.bits[i * self.words + f / 64] |= 1u64 << (f % 64);
+        }
         self.val[i * self.width + f] = v;
     }
 
@@ -1321,16 +2371,24 @@ impl ScanGroups {
     #[inline]
     fn merge_max(&mut self, i: usize, f: u16, v: f32) {
         let fu = f as usize;
-        if !self.present(i, fu) {
-            self.insert(i, f, 0.0);
+        let (bit_idx, mask) = if self.words == 1 {
+            (i, 1u64 << fu)
+        } else {
+            (i * self.words + fu / 64, 1u64 << (fu % 64))
+        };
+        let val_idx = i * self.width + fu;
+        if self.bits[bit_idx] & mask == 0 {
+            self.bits[bit_idx] |= mask;
+            self.val[val_idx] = 0.0;
         }
-        let e = &mut self.val[i * self.width + fu];
+        let e = &mut self.val[val_idx];
         if v > *e {
             *e = v;
         }
     }
 
     /// Replace group `j` with group `i` of `src` (same width).
+    #[cfg(test)]
     fn copy_group(&mut self, j: usize, src: &ScanGroups, i: usize) {
         debug_assert_eq!(self.width, src.width);
         let (w, k) = (self.width, self.words);
@@ -1340,14 +2398,90 @@ impl ScanGroups {
 
     /// Distinct fragments observed anywhere in groups `lo..=hi`.
     fn count_union(&self, lo: usize, hi: usize) -> usize {
-        (0..self.words)
-            .map(|w| {
-                (lo..=hi)
-                    .map(|i| self.bits[i * self.words + w])
-                    .fold(0u64, |a, b| a | b)
-                    .count_ones() as usize
-            })
-            .sum()
+        if self.words == 1 {
+            let mut u = 0u64;
+            for i in lo..=hi {
+                u |= self.bits[i];
+            }
+            u.count_ones() as usize
+        } else {
+            (0..self.words)
+                .map(|w| {
+                    (lo..=hi)
+                        .map(|i| self.bits[i * self.words + w])
+                        .fold(0u64, |a, b| a | b)
+                        .count_ones() as usize
+                })
+                .sum()
+        }
+    }
+
+    /// Single-read trimmed trace for fragment `frag`: returns `(lo, hi, values)` matching
+    /// `chromatograms::stored_run` over the dense `+0.0`-filled trace, or `(0, 0, vec![])`
+    /// when every point is absent or `+0.0`.
+    fn trimmed_trace(&self, frag: u16) -> (usize, usize, Vec<f32>) {
+        let fu = frag as usize;
+        let n = self.rt.len();
+        if n == 0 || fu >= self.width {
+            return (0, 0, Vec::new());
+        }
+        let width = self.width;
+        let (lo, hi) = if self.words == 1 {
+            let mask = 1u64 << fu;
+            let mut lo = None;
+            for gi in 0..n {
+                if (self.bits[gi] & mask) != 0 && self.val[gi * width + fu].to_bits() != 0 {
+                    lo = Some(gi);
+                    break;
+                }
+            }
+            let Some(lo) = lo else {
+                return (0, 0, Vec::new());
+            };
+            let mut hi = lo + 1;
+            for gi in (lo + 1..n).rev() {
+                if (self.bits[gi] & mask) != 0 && self.val[gi * width + fu].to_bits() != 0 {
+                    hi = gi + 1;
+                    break;
+                }
+            }
+            (lo, hi)
+        } else {
+            let words = self.words;
+            let word_off = fu / 64;
+            let mask = 1u64 << (fu % 64);
+            let mut lo = None;
+            for gi in 0..n {
+                if (self.bits[gi * words + word_off] & mask) != 0
+                    && self.val[gi * width + fu].to_bits() != 0
+                {
+                    lo = Some(gi);
+                    break;
+                }
+            }
+            let Some(lo) = lo else {
+                return (0, 0, Vec::new());
+            };
+            let mut hi = lo + 1;
+            for gi in (lo + 1..n).rev() {
+                if (self.bits[gi * words + word_off] & mask) != 0
+                    && self.val[gi * width + fu].to_bits() != 0
+                {
+                    hi = gi + 1;
+                    break;
+                }
+            }
+            (lo, hi)
+        };
+        let mut ints = Vec::with_capacity(hi - lo);
+        for gi in lo..hi {
+            ints.push(if self.present(gi, fu) {
+                self.val[gi * width + fu]
+            } else {
+                0.0
+            });
+        }
+        (lo, hi, ints)
     }
 
     /// Build from `(rt, [(frag, intensity)])` rows, each fragment inserted once: the
@@ -1387,19 +2521,20 @@ struct CycleGroups {
 /// profile at each group's step target and the expected centre (`cand`, `model`), and it is
 /// present when it is present in any of them. The cycle's group sits at the retention time of
 /// its step nearest the expected centre. `None` when a group is not a scan of the sweep.
-fn cycle_groups(
+fn cycle_groups<'a>(
     groups: &ScanGroups,
-    scans: &[Ms2Scan],
+    scans: impl Into<Ms2View<'a>>,
     grid: &q1frag::Q1Grid,
     pm: f64,
     cand: &q1frag::CandQ1,
     model: &mumdia_core::config::Q1FragModel,
 ) -> Option<CycleGroups> {
+    let scans = scans.into();
     let mut place: Vec<(u32, f64)> = Vec::with_capacity(groups.len());
     for i in 0..groups.len() {
-        let si = scan_at_rt(scans, groups.rt(i), pm)?;
+        let si = scans.scan_at_rt(groups.rt(i), pm)?;
         let c = *grid.scan_cycle.get(si)?;
-        place.push((c, scans[si].window.target_mz));
+        place.push((c, scans.window(si).target_mz));
     }
     let spans = q1trace::CycleSpans::of(&place, cand.centre)?;
     let width = groups.width;
@@ -1422,7 +2557,8 @@ fn cycle_groups(
         }
     }
     let rt: Vec<f64> = spans.rep.iter().map(|&i| groups.rt(i)).collect();
-    let mut out = ScanGroups::empty_on(&rt, width);
+    let mut out = ScanGroups::default();
+    out.reset_empty_on(&rt, width);
     for (k, &(a, b)) in spans.spans.iter().enumerate() {
         for f in 0..width {
             let mut any = false;
@@ -1517,7 +2653,7 @@ pub(crate) fn nearest_index(rts: &[f64], t: f64) -> usize {
 /// exchangeability is preserved.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn claim_cue_multiplier(
+fn claim_cue_multiplier<M: Ms1View + ?Sized>(
     cfg: &ExtractConfig,
     lib: &Library,
     cid: u32,
@@ -1525,7 +2661,7 @@ fn claim_cue_multiplier(
     obs_mz: f64,
     rt: f64,
     rt_cal: &[f64],
-    ms1_scans: &[Ms1Scan],
+    ms1_scans: &M,
     ms1_rts: &[f64],
 ) -> f32 {
     let mut w = 1.0f32;
@@ -1556,15 +2692,24 @@ fn claim_cue_multiplier(
         // precursor m/z is well-defined but has no real co-eluting MS1 signal.
         let cand = lib.cand(cid);
         let j = nearest_index(ms1_rts, rt);
-        let s = &ms1_scans[j];
         let z = (cand.charge.max(1)) as f64;
         let sp = ISOTOPE_SPACING / z;
         let tol = prec_tol(cfg);
-        let mono = sum_near(&s.mz, &s.intensity, cand.precursor_mz, tol);
+        let mono = sum_near(
+            ms1_scans.mz(j),
+            ms1_scans.intensity(j),
+            cand.precursor_mz,
+            tol,
+        );
         if mono <= 0.0 {
             w *= 0.5;
         } else {
-            let i1 = sum_near(&s.mz, &s.intensity, cand.precursor_mz + sp, tol);
+            let i1 = sum_near(
+                ms1_scans.mz(j),
+                ms1_scans.intensity(j),
+                cand.precursor_mz + sp,
+                tol,
+            );
             let ratio = i1 / mono;
             if !(0.05..=2.0).contains(&ratio) {
                 w *= 0.75;
@@ -1593,13 +2738,22 @@ fn claim_cue_multiplier(
 /// reductions.
 struct DemixScan {
     /// candidate id -> design-matrix column, ascending by id.
-    col_of: std::collections::BTreeMap<u32, usize>,
-    /// Row-major `m x n` design matrix.
-    a: Vec<f64>,
+    col_of: FastMap<u32, usize>,
     /// Observed intensity per row.
     y: Vec<f64>,
+    #[allow(dead_code)]
     m: usize,
     n: usize,
+    /// CSR sparse representation (strictly ascending col per row, entries > 0).
+    row_offs: Vec<usize>,
+    row_cols: Vec<u32>,
+    row_vals: Vec<f64>,
+    /// CSC sparse representation (strictly ascending row per col, entries > 0).
+    col_offs: Vec<usize>,
+    col_rows: Vec<u32>,
+    col_vals: Vec<f64>,
+    /// Precomputed L2 norm of each column (`sqrt(sum v*v)` in ascending row order).
+    col_norm: Vec<f64>,
     /// NNLS solution, one coefficient per column.
     beta: Vec<f64>,
     sum_beta: f64,
@@ -1610,58 +2764,182 @@ struct DemixScan {
     a_p: Vec<f64>,
 }
 
+impl DemixScan {
+    #[inline]
+    fn row_range(&self, r: usize) -> std::ops::Range<usize> {
+        self.row_offs[r]..self.row_offs[r + 1]
+    }
+
+    #[inline]
+    fn col_range(&self, c: usize) -> std::ops::Range<usize> {
+        self.col_offs[c]..self.col_offs[c + 1]
+    }
+}
+
+#[derive(Default)]
+struct DemixScratch {
+    nnls: crate::solve::NnlsScratch,
+    nw_cache: Option<(u32, u32, WindowNarrow)>,
+    a: Vec<f64>,
+    y: Vec<f64>,
+    col_set: FastSet<u32>,
+    cols: Vec<u32>,
+    claimants: Vec<(u32, u16, f32)>,
+    row_meta: Vec<(f64, usize, usize)>,
+    row_ents: Vec<(u32, f32)>,
+    ratios: Vec<Vec<f64>>,
+    dot_acc: Vec<f64>,
+    touched: Vec<usize>,
+}
+
+/// Zero-alloc index mapping scan RT bit-patterns to acquisition scan indices (`EI-15`).
+enum RtScanIndex<'a> {
+    Empty,
+    /// Non-decreasing under `f64::total_cmp`; equal-bit RTs are contiguous.
+    Sorted(Cow<'a, [f64]>),
+    /// Fallback for unsorted `SharedScans`: `(rt_bits, si)` sorted stably by `rt_bits`
+    /// (ascending `si` on ties), single flat Vec (zero inner Vecs).
+    Unsorted(Vec<(u64, u32)>),
+}
+
+impl<'a> RtScanIndex<'a> {
+    fn from_rts(rts: Cow<'a, [f64]>) -> Self {
+        if rts.is_empty() {
+            return Self::Empty;
+        }
+        if rts.windows(2).all(|w| w[0].total_cmp(&w[1]).is_le()) {
+            Self::Sorted(rts)
+        } else {
+            let mut pairs: Vec<(u64, u32)> = rts
+                .iter()
+                .enumerate()
+                .map(|(si, &rt)| (rt.to_bits(), si as u32))
+                .collect();
+            pairs.sort_by_key(|&(b, _)| b);
+            Self::Unsorted(pairs)
+        }
+    }
+
+    fn from_ms2_view(v: Ms2View<'a>) -> Self {
+        match v {
+            Ms2View::Run(r) => Self::from_rts(Cow::Borrowed(r.rt_seconds())),
+            Ms2View::Scans(s) => {
+                if s.is_empty() {
+                    return Self::Empty;
+                }
+                if s.windows(2)
+                    .all(|w| w[0].rt_seconds.total_cmp(&w[1].rt_seconds).is_le())
+                {
+                    Self::Sorted(Cow::Owned(s.iter().map(|x| x.rt_seconds).collect()))
+                } else {
+                    let mut pairs: Vec<(u64, u32)> = s
+                        .iter()
+                        .enumerate()
+                        .map(|(si, x)| (x.rt_seconds.to_bits(), si as u32))
+                        .collect();
+                    pairs.sort_by_key(|&(b, _)| b);
+                    Self::Unsorted(pairs)
+                }
+            }
+        }
+    }
+}
+
 /// The acquisition scan at `apex_rt` whose isolation window covers `prec_mz`, if any.
 /// Two candidates sharing an apex RT but sitting in different windows resolve to
 /// different scans, so this index -- not the RT -- is what a solved problem is keyed by.
-fn demix_apex_scan(
-    scans: &[Ms2Scan],
-    rt_scan: &HashMap<u64, Vec<u32>>,
+fn demix_apex_scan<S: Ms2Source + ?Sized>(
+    scans: &S,
+    rt_scan: &RtScanIndex<'_>,
     apex_rt: f64,
     prec_mz: f64,
 ) -> Option<usize> {
-    rt_scan.get(&apex_rt.to_bits()).and_then(|v| {
-        v.iter()
-            .copied()
-            .find(|&s| {
-                let w = &scans[s as usize].window;
-                w.lower_mz <= prec_mz && prec_mz <= w.upper_mz
-            })
-            .map(|s| s as usize)
-    })
+    let target_bits = apex_rt.to_bits();
+    match rt_scan {
+        RtScanIndex::Empty => None,
+        RtScanIndex::Sorted(rts) => {
+            let mut i = rts.partition_point(|r| r.total_cmp(&apex_rt).is_lt());
+            while i < rts.len() && rts[i].to_bits() == target_bits {
+                let w = scans.window(i);
+                if w.lower_mz <= prec_mz && prec_mz <= w.upper_mz {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            None
+        }
+        RtScanIndex::Unsorted(pairs) => {
+            let mut i = pairs.partition_point(|&(b, _)| b < target_bits);
+            while i < pairs.len() && pairs[i].0 == target_bits {
+                let s = pairs[i].1 as usize;
+                let w = scans.window(s);
+                if w.lower_mz <= prec_mz && prec_mz <= w.upper_mz {
+                    return Some(s);
+                }
+                i += 1;
+            }
+            None
+        }
+    }
 }
 
-/// Assemble and solve the demix problem for one apex scan. `None` when the scan yields no
-/// usable channels or columns.
+/// Assemble and solve the demix problem for one apex scan using reusable per-worker
+/// [`DemixScratch`] buffers (`EI-25`). `None` when the scan yields no usable channels or columns.
 #[allow(clippy::too_many_arguments)]
-fn demix_solve_scan(
+fn demix_solve_scan_with<S: Ms2Source + ?Sized>(
     idx: Option<&FragIndex>,
     lib: &Library,
-    scan: &Ms2Scan,
+    scans: &S,
+    si: usize,
     mass_off: &MassOffset,
     frag_tol: f64,
     apex_rt: f64,
     guard: Guard<'_>,
     cfg: &ExtractConfig,
+    scratch: &mut DemixScratch,
 ) -> Option<DemixScan> {
     let pr = Prober {
         fidx: idx,
         lib,
         frag_tol,
     };
-    let (lo, hi) = lib.candidate_range(scan.window.lower_mz, scan.window.upper_mz);
-    // Column set (candidates), deterministic by sorted cid. Rows carry (obs, claimants).
-    let mut col_of: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
-    let mut rows: Vec<(f64, Vec<(u32, f32)>)> = Vec::new();
-    let mut claimants: Vec<(u32, u16, f32)> = Vec::new();
-    let gim = guard.scan_im(scan);
-    for (j, peak) in scan.peaks.iter().enumerate() {
-        let pim = gim.map(|v| v[j]);
+    let w = scans.window(si);
+    let (lo, hi) = lib.candidate_range(w.lower_mz, w.upper_mz);
+    let mut nw: Option<&mut WindowNarrow> = match idx {
+        Some(fidx) => {
+            let needs_rebuild = match scratch.nw_cache.as_ref() {
+                Some((clo, chi, _)) => *clo != lo || *chi != hi,
+                None => true,
+            };
+            if needs_rebuild {
+                scratch.nw_cache = Some((lo, hi, fidx.window_narrow(lo, hi)));
+            }
+            scratch.nw_cache.as_mut().map(|(_, _, n)| n)
+        }
+        None => None,
+    };
+    scratch.col_set.clear();
+    scratch.row_meta.clear();
+    scratch.row_ents.clear();
+    let gim = guard.scan_im(scans.im(si));
+    let peaks = scans.peaks(si);
+    let use_grid = mass_off.grid_mz.len() >= 2;
+    let scalar_factor = 1.0 + mass_off.scalar_ppm * 1e-6;
+    let mut g_idx = 0usize;
+    for j in 0..peaks.len() {
+        let pim = gim.map(|v| v.get(j));
         // Peaks are stored at the artifact's f32 width; widen once per peak. Exact, so
         // `mz` is the value the peak used to carry in an f64 field.
-        let mz = peak.mz as f64;
-        let q_mz = mz / mass_off.factor_at(mz);
-        claimants.clear();
+        let mz = peaks.mz(j) as f64;
+        let factor = if use_grid {
+            factor_at_cursor(mass_off, mz, &mut g_idx)
+        } else {
+            scalar_factor
+        };
+        let q_mz = mz / factor;
+        scratch.claimants.clear();
         {
+            let claimants = &mut scratch.claimants;
             let mut push = |c: u32, frag: u16, pi: f32| {
                 let cc = c as usize;
                 if !guard.admits(cc, apex_rt, pim) {
@@ -1669,39 +2947,49 @@ fn demix_solve_scan(
                 }
                 claimants.push((c, frag, pi));
             };
-            pr.probe(None, q_mz, lo, hi, &mut push);
+            pr.probe(nw.as_deref_mut(), q_mz, lo, hi, &mut push);
         }
-        if claimants.is_empty() {
+        if scratch.claimants.is_empty() {
             continue;
         }
-        let mut entry: Vec<(u32, f32)> = Vec::with_capacity(claimants.len());
-        for &(c, _f, pi) in &claimants {
-            if col_of.len() < cfg.demix_max_candidates || col_of.contains_key(&c) {
-                col_of.entry(c).or_insert(0);
-                entry.push((c, pi));
+        let start = scratch.row_ents.len();
+        for &(c, _f, pi) in &scratch.claimants {
+            if scratch.col_set.len() < cfg.demix_max_candidates || scratch.col_set.contains(&c) {
+                scratch.col_set.insert(c);
+                scratch.row_ents.push((c, pi));
             }
         }
-        if !entry.is_empty() {
-            rows.push((peak.intensity as f64, entry));
+        let end = scratch.row_ents.len();
+        if end > start {
+            scratch
+                .row_meta
+                .push((peaks.intensity(j) as f64, start, end));
         }
     }
-    let n = col_of.len();
-    let m = rows.len();
+    let n = scratch.col_set.len();
+    let m = scratch.row_meta.len();
     if n == 0 || m == 0 {
         return None;
     }
-    for (k, v) in col_of.values_mut().enumerate() {
-        *v = k;
+    scratch.cols.clear();
+    scratch.cols.extend(scratch.col_set.iter().copied());
+    scratch.cols.sort_unstable();
+    let mut col_of: FastMap<u32, usize> = FastMap::with_capacity_and_hasher(n, Default::default());
+    for (k, &c) in scratch.cols.iter().enumerate() {
+        col_of.insert(c, k);
     }
-    let mut a = vec![0.0f64; m * n];
-    let mut y = vec![0.0f64; m];
-    for (r, (obs, ents)) in rows.iter().enumerate() {
-        y[r] = *obs;
-        for &(c, pi) in ents {
+    scratch.a.clear();
+    scratch.a.resize(m * n, 0.0);
+    scratch.y.clear();
+    scratch.y.resize(m, 0.0);
+    for (r, &(obs, start, end)) in scratch.row_meta.iter().enumerate() {
+        scratch.y[r] = obs;
+        let row_base = r * n;
+        for &(c, pi) in &scratch.row_ents[start..end] {
             if let Some(&col) = col_of.get(&c) {
                 // A candidate matching a peak via >1 fragment keeps its largest predicted
                 // intensity for that channel (deterministic, order-independent).
-                let cell = &mut a[r * n + col];
+                let cell = &mut scratch.a[row_base + col];
                 if (pi as f64) > *cell {
                     *cell = pi as f64;
                 }
@@ -1709,14 +2997,72 @@ fn demix_solve_scan(
         }
     }
     let lambda = cfg.demix_lambda.max(1e-9);
-    let beta = crate::solve::nnls(&a, m, n, &y, lambda, 200 * n.max(1));
+    let beta = crate::solve::nnls_with(
+        &mut scratch.nnls,
+        &scratch.a,
+        m,
+        n,
+        &scratch.y,
+        lambda,
+        200 * n.max(1),
+    );
     let sum_beta: f64 = beta.iter().sum();
-    // Explained fraction = 1 - ||y - A beta||^2 / ||y||^2.
+    // Build CSR (strictly ascending col per row, entries > 0).
+    let mut row_offs = Vec::with_capacity(m + 1);
+    row_offs.push(0);
+    let mut row_cols: Vec<u32> = Vec::new();
+    let mut row_vals: Vec<f64> = Vec::new();
+    for r in 0..m {
+        let row_base = r * n;
+        for col in 0..n {
+            let v = scratch.a[row_base + col];
+            if v > 0.0 {
+                row_cols.push(col as u32);
+                row_vals.push(v);
+            }
+        }
+        row_offs.push(row_vals.len());
+    }
+    // Build CSC (strictly ascending row per col, entries > 0) and column norms.
+    let mut col_counts = vec![0usize; n];
+    for &col in &row_cols {
+        col_counts[col as usize] += 1;
+    }
+    let mut col_offs = Vec::with_capacity(n + 1);
+    col_offs.push(0);
+    let mut acc_off = 0usize;
+    for &cnt in &col_counts {
+        acc_off += cnt;
+        col_offs.push(acc_off);
+    }
+    let nnz = row_vals.len();
+    let mut col_rows = vec![0u32; nnz];
+    let mut col_vals = vec![0.0f64; nnz];
+    let mut cursor = col_offs[..n].to_vec();
+    for r in 0..m {
+        for k in row_offs[r]..row_offs[r + 1] {
+            let col = row_cols[k] as usize;
+            let dst = cursor[col];
+            col_rows[dst] = r as u32;
+            col_vals[dst] = row_vals[k];
+            cursor[col] = dst + 1;
+        }
+    }
+    let mut col_norm = vec![0.0f64; n];
+    for j in 0..n {
+        let mut s = 0.0f64;
+        for &v in &col_vals[col_offs[j]..col_offs[j + 1]] {
+            s += v * v;
+        }
+        col_norm[j] = s.sqrt();
+    }
+    // Explained fraction = 1 - ||y - A beta||^2 / ||y||^2 (from CSR, O(nnz)).
+    let y = scratch.y.clone();
     let (mut num, mut den) = (0.0f64, 0.0f64);
     for (r, &yr) in y.iter().enumerate() {
         let mut pred = 0.0;
-        for col in 0..n {
-            pred += a[r * n + col] * beta[col];
+        for k in row_offs[r]..row_offs[r + 1] {
+            pred += row_vals[k] * beta[row_cols[k] as usize];
         }
         let d = yr - pred;
         num += d * d;
@@ -1727,37 +3073,42 @@ fn demix_solve_scan(
     } else {
         0.0
     };
-    // Per-column abundance from the rows it claims ALONE: collect the unique-row ratios per
-    // column, then take the median deterministically.
+    // Per-column abundance from the rows it claims ALONE (from CSR, O(nnz)).
     let mut a_p = vec![f64::NAN; n];
-    {
-        let mut ratios: Vec<Vec<f64>> = vec![Vec::new(); n];
-        for r in 0..m {
-            let mut nz = 0usize;
-            let mut col = 0usize;
-            for j in 0..n {
-                if a[r * n + j] > 0.0 {
-                    nz += 1;
-                    col = j;
-                }
-            }
-            if nz == 1 && a[r * n + col] > 0.0 {
-                ratios[col].push(y[r] / a[r * n + col]);
+    if scratch.ratios.len() < n {
+        scratch.ratios.resize_with(n, Vec::new);
+    }
+    for rs in &mut scratch.ratios[..n] {
+        rs.clear();
+    }
+    for r in 0..m {
+        if row_offs[r + 1] - row_offs[r] == 1 {
+            let k = row_offs[r];
+            let col = row_cols[k] as usize;
+            let v = row_vals[k];
+            if v > 0.0 {
+                scratch.ratios[col].push(y[r] / v);
             }
         }
-        for (j, rs) in ratios.iter_mut().enumerate() {
-            if !rs.is_empty() {
-                rs.sort_by(|x, z| x.total_cmp(z));
-                a_p[j] = rs[rs.len() / 2];
-            }
+    }
+    for (j, rs) in scratch.ratios[..n].iter_mut().enumerate() {
+        if !rs.is_empty() {
+            rs.sort_by(|x, z| x.total_cmp(z));
+            a_p[j] = rs[rs.len() / 2];
         }
     }
     Some(DemixScan {
         col_of,
-        a,
         y,
         m,
         n,
+        row_offs,
+        row_cols,
+        row_vals,
+        col_offs,
+        col_rows,
+        col_vals,
+        col_norm,
         beta,
         sum_beta,
         explained,
@@ -1769,15 +3120,19 @@ fn demix_solve_scan(
 /// shadow_kept_frac)` for one candidate.
 type DemixFeatures = (f64, f64, f64, f64, f64);
 
-/// Read candidate `cid`'s demix features out of its apex scan's solved problem:
-/// `(deconv_explained_frac, deconv_active, deconv_share, deconv_max_collinearity,
-/// shadow_kept_frac)`. Zeros when the candidate is not one of the scan's columns.
-fn demix_features_for(d: &DemixScan, cid: u32) -> DemixFeatures {
+/// Read candidate `cid`'s demix features out of its apex scan's solved sparse problem using
+/// reusable `dot_acc`/`touched` scratch buffers (`EI-25`). Bit-identical to the dense O(m*n)
+/// reference in `O(nnz_c * avg_row_deg)`.
+fn demix_features_for_with(
+    d: &DemixScan,
+    cid: u32,
+    dot_acc: &mut Vec<f64>,
+    touched: &mut Vec<usize>,
+) -> DemixFeatures {
     let c_col = match d.col_of.get(&cid) {
         Some(&c) => c,
         None => return (0.0, 0.0, 0.0, 0.0, 0.0),
     };
-    let (a, y, m, n) = (&d.a, &d.y, d.m, d.n);
     let coef = d.beta[c_col].max(0.0);
     let share = if d.sum_beta > 0.0 {
         coef / d.sum_beta
@@ -1785,26 +3140,20 @@ fn demix_features_for(d: &DemixScan, cid: u32) -> DemixFeatures {
         0.0
     };
     let active = if coef > 1e-6 { 1.0 } else { 0.0 };
-    // D1 shadow-spectrum: subtract every OTHER candidate's unique-ion-seeded contribution
-    // from candidate c's channels and measure how much of c's observed intensity survives.
-    // A real second peptide keeps most of its signal; a pure borrower is subtracted away.
-    // This sidesteps the shared-peak circularity by seeding abundances from unique ions
-    // only. 1.0 (kept all) when c has no interfering neighbor with unique ions.
+    // D1 shadow-spectrum: iterate ascending rows of c_col and ascending cols of each row.
     let shadow_kept = {
         let (mut kept, mut total) = (0.0f64, 0.0f64);
-        for r in 0..m {
-            let dc = a[r * n + c_col];
-            if dc <= 0.0 {
-                continue;
-            }
-            total += y[r];
+        for kr in d.col_range(c_col) {
+            let r = d.col_rows[kr] as usize;
+            total += d.y[r];
             let mut sub = 0.0;
-            for j in 0..n {
+            for kj in d.row_range(r) {
+                let j = d.row_cols[kj] as usize;
                 if j != c_col && d.a_p[j].is_finite() {
-                    sub += d.a_p[j] * a[r * n + j];
+                    sub += d.a_p[j] * d.row_vals[kj];
                 }
             }
-            kept += (y[r] - sub).max(0.0);
+            kept += (d.y[r] - sub).max(0.0);
         }
         if total > 0.0 {
             (kept / total).clamp(0.0, 1.0)
@@ -1812,32 +3161,32 @@ fn demix_features_for(d: &DemixScan, cid: u32) -> DemixFeatures {
             1.0
         }
     };
-    // Identifiability (D3): the maximum cosine similarity of candidate c's design column
-    // with any other column. Near 1 = c is near-degenerate with a rival, so its
-    // coefficient is an essentially arbitrary split (distrust the demix). No incumbent
-    // engine emits this. O(m n), reuses the assembled matrix.
-    let norm_c = {
-        let mut s = 0.0;
-        for r in 0..m {
-            let v = a[r * n + c_col];
-            s += v * v;
-        }
-        s.sqrt()
-    };
+    // Identifiability (D3): sparse column dot products in ascending row order.
+    let norm_c = d.col_norm[c_col];
     let mut max_collin = 0.0f64;
     if norm_c > 0.0 {
-        for j in 0..n {
-            if j == c_col {
-                continue;
+        if dot_acc.len() < d.n {
+            dot_acc.resize(d.n, 0.0);
+        }
+        touched.clear();
+        for kr in d.col_range(c_col) {
+            let r = d.col_rows[kr] as usize;
+            let vc = d.col_vals[kr];
+            for kj in d.row_range(r) {
+                let j = d.row_cols[kj] as usize;
+                if j == c_col {
+                    continue;
+                }
+                if dot_acc[j] == 0.0 {
+                    touched.push(j);
+                }
+                dot_acc[j] += vc * d.row_vals[kj];
             }
-            let (mut dot, mut nj) = (0.0f64, 0.0f64);
-            for r in 0..m {
-                let vc = a[r * n + c_col];
-                let vj = a[r * n + j];
-                dot += vc * vj;
-                nj += vj * vj;
-            }
-            let nj = nj.sqrt();
+        }
+        for &j in &*touched {
+            let dot = dot_acc[j];
+            dot_acc[j] = 0.0;
+            let nj = d.col_norm[j];
             if nj > 0.0 {
                 max_collin = max_collin.max(dot / (norm_c * nj));
             }
@@ -1850,6 +3199,13 @@ fn demix_features_for(d: &DemixScan, cid: u32) -> DemixFeatures {
         max_collin.clamp(0.0, 1.0),
         shadow_kept,
     )
+}
+
+#[cfg(test)]
+fn demix_features_for(d: &DemixScan, cid: u32) -> DemixFeatures {
+    let mut dot_acc = Vec::new();
+    let mut touched = Vec::new();
+    demix_features_for_with(d, cid, &mut dot_acc, &mut touched)
 }
 
 /// Weights of the apex intensity and MS1 terms of the support gate
@@ -1883,35 +3239,279 @@ fn prec_tol(cfg: &ExtractConfig) -> f64 {
         .unwrap_or(mumdia_core::config::PREC_TOL_PPM)
 }
 
+/// MS1 isotope envelope intensities, optional mono ppm error, and nearest MS1 scan index
+/// returned by a single [`ms1_at_for`] lookup (`EI-12`).
+#[derive(Clone, Copy, Default)]
+struct Ms1Apex {
+    m1: Option<f64>,
+    mono: Option<f64>,
+    i1: Option<f64>,
+    i2: Option<f64>,
+    mono_ppm: Option<f64>,
+    /// Nearest MS1 scan index `j` at the queried RT (reused by `apex_im_stats`).
+    scan_idx: Option<usize>,
+}
+
+const MS1_DIR_BIN_DA: f64 = 4.0;
+const MS1_DIR_INV_BIN: f64 = 0.25; // exact 2^-2
+const MS1_DIR_MAX_BINS: usize = 512; // covers 2048 Da -> <= 2052 B/scan
+const MS1_RING_CAP: usize = 16; // power of 2; covers half <= 7 (2*7 + 1 = 15 <= 16)
+
+/// Coarse 4-Da per-scan m/z offset directory accelerating MS1 binary searches (`EI-12`).
+struct Ms1MzDir {
+    base_mz: f64,
+    n_bins: usize,
+    stride: usize,  // n_bins + 1
+    offs: Vec<u32>, // flat n_scans * stride
+}
+
+impl Ms1MzDir {
+    fn empty() -> Self {
+        Self {
+            base_mz: 0.0,
+            n_bins: 0,
+            stride: 0,
+            offs: Vec::new(),
+        }
+    }
+
+    fn build<M: Ms1View + Sync + ?Sized>(scans: &M) -> Self {
+        let n_scans = scans.len();
+        if n_scans == 0 {
+            return Self::empty();
+        }
+        let mut min_mz = f64::INFINITY;
+        let mut max_mz = f64::NEG_INFINITY;
+        let mut max_len = 0usize;
+        for si in 0..n_scans {
+            let mz = scans.mz(si);
+            max_len = max_len.max(mz.len());
+            if let Some(&f) = mz.first() {
+                let f = f as f64;
+                if f.is_finite() {
+                    min_mz = min_mz.min(f);
+                }
+            }
+            if let Some(&l) = mz.last() {
+                let l = l as f64;
+                if l.is_finite() {
+                    max_mz = max_mz.max(l);
+                }
+            }
+        }
+        if min_mz > max_mz || max_len > u32::MAX as usize {
+            return Self::empty();
+        }
+        let base_mz = (min_mz * MS1_DIR_INV_BIN).floor() * MS1_DIR_BIN_DA;
+        let n_bins =
+            (((max_mz - base_mz) * MS1_DIR_INV_BIN).ceil() as usize).clamp(1, MS1_DIR_MAX_BINS);
+        let stride = n_bins + 1;
+        let Some(total) = n_scans.checked_mul(stride) else {
+            return Self::empty();
+        };
+        let mut offs = vec![0u32; total];
+        offs.par_chunks_mut(stride)
+            .enumerate()
+            .for_each(|(si, row)| {
+                let mz = scans.mz(si);
+                let mut i = 0usize;
+                if mz.len() <= 2048 {
+                    for (b, slot) in row.iter_mut().enumerate() {
+                        let edge = base_mz + (b as f64) * MS1_DIR_BIN_DA;
+                        while i < mz.len() && (mz[i] as f64) < edge {
+                            i += 1;
+                        }
+                        *slot = i as u32;
+                    }
+                } else {
+                    for (b, slot) in row.iter_mut().enumerate() {
+                        let edge = base_mz + (b as f64) * MS1_DIR_BIN_DA;
+                        i += mz[i..].partition_point(|&m| (m as f64) < edge);
+                        *slot = i as u32;
+                    }
+                }
+            });
+        Self {
+            base_mz,
+            n_bins,
+            stride,
+            offs,
+        }
+    }
+
+    /// Exact `mz.partition_point(|&m| (m as f64) < lo)`, narrowed via the 4-Da directory.
+    #[inline]
+    fn lower_bound(&self, si: usize, mz: &[f32], lo: f64) -> usize {
+        if self.n_bins == 0 || !lo.is_finite() {
+            return mz.partition_point(|&m| (m as f64) < lo);
+        }
+        let row = &self.offs[si * self.stride..(si + 1) * self.stride];
+        let top_edge = self.base_mz + (self.n_bins as f64) * MS1_DIR_BIN_DA;
+        let (a, z) = if lo < self.base_mz {
+            (0, row[0] as usize)
+        } else if lo >= top_edge {
+            (row[self.n_bins] as usize, mz.len())
+        } else {
+            let b = (((lo - self.base_mz) * MS1_DIR_INV_BIN) as usize).min(self.n_bins - 1);
+            let a = if lo >= self.base_mz + (b as f64) * MS1_DIR_BIN_DA {
+                row[b] as usize
+            } else {
+                0
+            };
+            let z = if lo <= self.base_mz + ((b + 1) as f64) * MS1_DIR_BIN_DA {
+                row[b + 1] as usize
+            } else {
+                mz.len()
+            };
+            (a, z)
+        };
+        a + mz[a..z].partition_point(|&m| (m as f64) < lo)
+    }
+
+    /// O(1) upper bound guaranteed `>= mz.partition_point(|&m| (m as f64) <= hi)`.
+    #[inline]
+    fn upper_cap(&self, si: usize, mz_len: usize, hi: f64) -> usize {
+        if self.n_bins == 0 || !hi.is_finite() {
+            return mz_len;
+        }
+        let row = &self.offs[si * self.stride..(si + 1) * self.stride];
+        if hi < self.base_mz {
+            return row[0] as usize;
+        }
+        let top_edge = self.base_mz + (self.n_bins as f64) * MS1_DIR_BIN_DA;
+        if hi >= top_edge {
+            return mz_len;
+        }
+        let b = (((hi - self.base_mz) * MS1_DIR_INV_BIN) as usize).saturating_add(1);
+        if b <= self.n_bins && hi < self.base_mz + (b as f64) * MS1_DIR_BIN_DA {
+            row[b] as usize
+        } else if b < self.n_bins && hi < self.base_mz + ((b + 1) as f64) * MS1_DIR_BIN_DA {
+            row[b + 1] as usize
+        } else {
+            mz_len
+        }
+    }
+}
+
 /// [`sum_near`] in the MS1 scan nearest `j` and its `half` neighbours either side: the
 /// maximum over those scans (`extract.ms1_scan_halfwidth`; 0 reads scan `j` only).
-fn ms1_near(scans: &[Ms1Scan], j: usize, half: usize, target: f64, tol_ppm: f64) -> f32 {
+#[cfg(test)]
+fn ms1_near_view<M: Ms1View + ?Sized>(
+    scans: &M,
+    j: usize,
+    half: usize,
+    target: f64,
+    tol_ppm: f64,
+) -> f32 {
     ms1_neighbours(j, half, scans.len())
-        .map(|k| sum_near(&scans[k].mz, &scans[k].intensity, target, tol_ppm))
+        .map(|k| sum_near(scans.mz(k), scans.intensity(k), target, tol_ppm))
         .fold(0.0f32, f32::max)
 }
 
-/// [`ms1_near`] of one target at each MS1 scan of `js` (the scan nearest each point of a
+#[cfg(test)]
+fn ms1_near(scans: &[Ms1Scan], j: usize, half: usize, target: f64, tol_ppm: f64) -> f32 {
+    ms1_near_view(scans, j, half, target, tol_ppm)
+}
+
+/// [`ms1_near_view`] of one target at each MS1 scan of `js` (the scan nearest each point of a
 /// trace): the same values, with every scan summed once. Neighbouring points read
-/// overlapping scans (`2 * half + 1` each), which `ms1_near` per point summed again.
-fn ms1_xic(scans: &[Ms1Scan], js: &[usize], half: usize, target: f64, tol_ppm: f64) -> Vec<f32> {
-    let (Some(&j_min), Some(&j_max)) = (js.iter().min(), js.iter().max()) else {
+/// overlapping scans (`2 * half + 1` each), which `ms1_near_view` per point summed again.
+#[cfg(test)]
+fn ms1_xic<M: Ms1View + ?Sized>(
+    scans: &M,
+    js: &[usize],
+    half: usize,
+    target: f64,
+    tol_ppm: f64,
+) -> Vec<f32> {
+    if js.is_empty() {
         return Vec::new();
-    };
-    let base = *ms1_neighbours(j_min, half, scans.len()).start();
-    let top = *ms1_neighbours(j_max, half, scans.len()).end();
-    let mut memo: Vec<Option<f32>> = vec![None; (top + 1).saturating_sub(base)];
-    js.iter()
-        .map(|&j| {
-            ms1_neighbours(j, half, scans.len())
-                .map(|k| {
-                    *memo[k - base].get_or_insert_with(|| {
-                        sum_near(&scans[k].mz, &scans[k].intensity, target, tol_ppm)
-                    })
-                })
-                .fold(0.0f32, f32::max)
-        })
-        .collect()
+    }
+    if scans.is_empty() {
+        return vec![0.0; js.len()];
+    }
+    let mut out = Vec::with_capacity(js.len());
+    let mut prev_j = usize::MAX;
+    let mut prev_val = 0.0f32;
+    if half <= (MS1_RING_CAP - 1) / 2 {
+        let mut ring: [(usize, f32); MS1_RING_CAP] = [(usize::MAX, 0.0); MS1_RING_CAP];
+        for &j in js {
+            if j == prev_j {
+                out.push(prev_val);
+                continue;
+            }
+            let mut best = 0.0f32;
+            for k in ms1_neighbours(j, half, scans.len()) {
+                let slot = &mut ring[k & (MS1_RING_CAP - 1)];
+                if slot.0 != k {
+                    *slot = (
+                        k,
+                        sum_near(scans.mz(k), scans.intensity(k), target, tol_ppm),
+                    );
+                }
+                best = best.max(slot.1);
+            }
+            prev_j = j;
+            prev_val = best;
+            out.push(best);
+        }
+    } else {
+        let (Some(&j_min), Some(&j_max)) = (js.iter().min(), js.iter().max()) else {
+            return Vec::new();
+        };
+        let base = *ms1_neighbours(j_min, half, scans.len()).start();
+        let top = *ms1_neighbours(j_max, half, scans.len()).end();
+        let mut memo: Vec<Option<f32>> = vec![None; (top + 1).saturating_sub(base)];
+        for &j in js {
+            if j == prev_j {
+                out.push(prev_val);
+                continue;
+            }
+            let mut best = 0.0f32;
+            for k in ms1_neighbours(j, half, scans.len()) {
+                let v = *memo[k - base].get_or_insert_with(|| {
+                    sum_near(scans.mz(k), scans.intensity(k), target, tol_ppm)
+                });
+                best = best.max(v);
+            }
+            prev_j = j;
+            prev_val = best;
+            out.push(best);
+        }
+    }
+    out
+}
+
+/// Monotonic cursor version of mapping `rts` to nearest indices in ascending `ms1_rts`.
+fn nearest_indices_monotonic(ms1_rts: &[f64], rts: &[f64], out: &mut Vec<usize>) {
+    out.clear();
+    if ms1_rts.is_empty() || rts.is_empty() {
+        return;
+    }
+    out.reserve(rts.len());
+    let n = ms1_rts.len();
+    let mut p = ms1_rts.partition_point(|&m| m < rts[0]);
+    let mut prev_r = rts[0];
+    for &r in rts {
+        if r < prev_r || r.is_nan() || prev_r.is_nan() {
+            p = ms1_rts.partition_point(|&m| m < r);
+        } else {
+            while p < n && ms1_rts[p] < r {
+                p += 1;
+            }
+        }
+        prev_r = r;
+        let idx = if p == 0 {
+            0
+        } else if p >= n {
+            n - 1
+        } else if (r - ms1_rts[p - 1]).abs() <= (ms1_rts[p] - r).abs() {
+            p - 1
+        } else {
+            p
+        };
+        out.push(idx);
+    }
 }
 
 /// The MS1 scans an MS1 read takes the maximum over: scan `j`, the one nearest the time
@@ -1957,13 +3557,62 @@ fn gaussian_smoothed(counts: &[usize], sigma: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Sum intensities of peaks within `tol_ppm` of `target` (m/z-sorted arrays).
+/// Sum intensities of peaks within `tol_ppm` of `target` (m/z-sorted arrays), pure `f32`.
+#[inline]
 fn sum_near(mz: &[f32], inten: &[f32], target: f64, tol_ppm: f64) -> f32 {
-    sum_near_with_ppm(mz, inten, target, tol_ppm).0
+    if mz.is_empty() || !(target.is_finite() && target > 0.0) {
+        return 0.0;
+    }
+    let (lo, hi) = ppm_bounds(target, tol_ppm);
+    // MS1 m/z is stored as f32 (the artifact's precision); widening at the comparison
+    // yields exactly the values the previous `Vec<f64>` copy held.
+    let mut i = mz.partition_point(|&m| (m as f64) < lo);
+    let mut acc = 0.0f32;
+    while i < mz.len() && (mz[i] as f64) <= hi {
+        acc += inten[i];
+        i += 1;
+    }
+    acc
+}
+
+/// Directory-narrowed pure-`f32` [`sum_near`].
+#[inline]
+fn sum_near_dir(
+    dir: &Ms1MzDir,
+    si: usize,
+    mz: &[f32],
+    inten: &[f32],
+    target: f64,
+    tol_ppm: f64,
+) -> f32 {
+    if mz.is_empty() || !(target.is_finite() && target > 0.0) {
+        return 0.0;
+    }
+    let (lo, hi) = ppm_bounds(target, tol_ppm);
+    let mut i = dir.lower_bound(si, mz, lo);
+    let mut acc = 0.0f32;
+    while i < mz.len() && (mz[i] as f64) <= hi {
+        acc += inten[i];
+        i += 1;
+    }
+    acc
+}
+
+/// Hybrid linear+binary cursor advance inside `mz[cur..hi_cap]` to first peak `>= lo`.
+#[inline]
+fn advance_to_lo(mz: &[f32], mut cur: usize, hi_cap: usize, lo: f64) -> usize {
+    for _ in 0..8 {
+        if cur >= hi_cap || (mz[cur] as f64) >= lo {
+            return cur;
+        }
+        cur += 1;
+    }
+    cur + mz[cur..hi_cap].partition_point(|&m| (m as f64) < lo)
 }
 
 /// [`sum_near`] plus the intensity-weighted signed ppm error `(obs_mz - target) / target * 1e6`
 /// over matched peaks when the summed intensity is positive.
+#[cfg(test)]
 fn sum_near_with_ppm(mz: &[f32], inten: &[f32], target: f64, tol_ppm: f64) -> (f32, Option<f64>) {
     if mz.is_empty() || !(target.is_finite() && target > 0.0) {
         return (0.0, None);
@@ -1990,9 +3639,308 @@ fn sum_near_with_ppm(mz: &[f32], inten: &[f32], target: f64, tol_ppm: f64) -> (f
     (acc, ppm)
 }
 
+/// Directory-narrowed [`sum_near_with_ppm`].
+#[inline]
+fn sum_near_with_ppm_dir(
+    dir: &Ms1MzDir,
+    si: usize,
+    mz: &[f32],
+    inten: &[f32],
+    target: f64,
+    tol_ppm: f64,
+) -> (f32, Option<f64>) {
+    if mz.is_empty() || !(target.is_finite() && target > 0.0) {
+        return (0.0, None);
+    }
+    let (lo, hi) = ppm_bounds(target, tol_ppm);
+    let mut i = dir.lower_bound(si, mz, lo);
+    let mut acc = 0.0f32;
+    let mut wsum = 0.0f64;
+    let mut wzsum = 0.0f64;
+    while i < mz.len() && (mz[i] as f64) <= hi {
+        let inten_f32 = inten[i];
+        let inten_f64 = inten_f32 as f64;
+        acc += inten_f32;
+        if inten_f64 > 0.0 {
+            wsum += inten_f64;
+            wzsum += (mz[i] as f64) * inten_f64;
+        }
+        i += 1;
+    }
+    let ppm = (wsum > 0.0).then(|| (wzsum / wsum - target) / target * 1e6);
+    (acc, ppm)
+}
+
+/// Joint 4-isotope MS1 lookup (`-1, mono, +1, +2`) with optional `mono_ppm` on isotope 1.
+#[allow(clippy::too_many_arguments)]
+fn sum_near_4_dir(
+    dir: &Ms1MzDir,
+    si: usize,
+    mz: &[f32],
+    inten: &[f32],
+    targets: [f64; 4],
+    tol_ppm: f64,
+    emit_ppm: bool,
+) -> ([f32; 4], Option<f64>) {
+    if mz.is_empty() {
+        return ([0.0; 4], None);
+    }
+    let bounds = [
+        ppm_bounds(targets[0], tol_ppm),
+        ppm_bounds(targets[1], tol_ppm),
+        ppm_bounds(targets[2], tol_ppm),
+        ppm_bounds(targets[3], tol_ppm),
+    ];
+    let fast = tol_ppm.is_finite()
+        && tol_ppm >= 0.0
+        && targets.iter().all(|&t| t.is_finite() && t > 0.0)
+        && bounds.iter().all(|&(l, h)| l.is_finite() && h.is_finite())
+        && bounds[0].0 <= bounds[1].0
+        && bounds[1].0 <= bounds[2].0
+        && bounds[2].0 <= bounds[3].0;
+    if !fast {
+        let s0 = sum_near_dir(dir, si, mz, inten, targets[0], tol_ppm);
+        let (s1, ppm1) = if emit_ppm {
+            sum_near_with_ppm_dir(dir, si, mz, inten, targets[1], tol_ppm)
+        } else {
+            (sum_near_dir(dir, si, mz, inten, targets[1], tol_ppm), None)
+        };
+        let s2 = sum_near_dir(dir, si, mz, inten, targets[2], tol_ppm);
+        let s3 = sum_near_dir(dir, si, mz, inten, targets[3], tol_ppm);
+        return ([s0, s1, s2, s3], ppm1);
+    }
+    let hi_cap = dir.upper_cap(si, mz.len(), bounds[3].1);
+    let mut out = [0.0f32; 4];
+    let mut ppm1 = None;
+    let s0 = dir.lower_bound(si, mz, bounds[0].0);
+    let mut i0 = s0;
+    let mut acc0 = 0.0f32;
+    while i0 < mz.len() && (mz[i0] as f64) <= bounds[0].1 {
+        acc0 += inten[i0];
+        i0 += 1;
+    }
+    out[0] = acc0;
+    let mut prev_s = s0;
+    let mut prev_end = i0;
+    for m in 1..4 {
+        let (lo, hi) = bounds[m];
+        let start = if lo > bounds[m - 1].1 {
+            prev_end
+        } else {
+            prev_s
+        };
+        let sm = advance_to_lo(mz, start, hi_cap, lo);
+        let mut acc = 0.0f32;
+        let mut i = sm;
+        if m == 1 && emit_ppm {
+            let mut wsum = 0.0f64;
+            let mut wzsum = 0.0f64;
+            while i < mz.len() && (mz[i] as f64) <= hi {
+                let inten_f32 = inten[i];
+                let inten_f64 = inten_f32 as f64;
+                acc += inten_f32;
+                if inten_f64 > 0.0 {
+                    wsum += inten_f64;
+                    wzsum += (mz[i] as f64) * inten_f64;
+                }
+                i += 1;
+            }
+            ppm1 = (wsum > 0.0).then(|| (wzsum / wsum - targets[1]) / targets[1] * 1e6);
+        } else {
+            while i < mz.len() && (mz[i] as f64) <= hi {
+                acc += inten[i];
+                i += 1;
+            }
+        }
+        out[m] = acc;
+        prev_s = sm;
+        prev_end = i;
+    }
+    (out, ppm1)
+}
+
+/// Joint 3-isotope MS1 lookup (`mono, +1, +2`) honoring `active_mask` bits `0..3`.
+#[allow(clippy::too_many_arguments)]
+fn sum_near_3_dir(
+    dir: &Ms1MzDir,
+    si: usize,
+    mz: &[f32],
+    inten: &[f32],
+    targets: [f64; 3],
+    tol_ppm: f64,
+    active_mask: u8,
+) -> [f32; 3] {
+    let mut out = [0.0f32; 3];
+    if mz.is_empty() || active_mask == 0 {
+        return out;
+    }
+    let bounds = [
+        ppm_bounds(targets[0], tol_ppm),
+        ppm_bounds(targets[1], tol_ppm),
+        ppm_bounds(targets[2], tol_ppm),
+    ];
+    let fast = tol_ppm.is_finite()
+        && tol_ppm >= 0.0
+        && targets.iter().all(|&t| t.is_finite() && t > 0.0)
+        && bounds.iter().all(|&(l, h)| l.is_finite() && h.is_finite())
+        && bounds[0].0 <= bounds[1].0
+        && bounds[1].0 <= bounds[2].0;
+    if !fast {
+        for m in 0..3 {
+            if (active_mask & (1 << m)) != 0 {
+                out[m] = sum_near_dir(dir, si, mz, inten, targets[m], tol_ppm);
+            }
+        }
+        return out;
+    }
+    let hi_cap = dir.upper_cap(si, mz.len(), bounds[2].1);
+    let mut prev: Option<(usize, usize, f64)> = None;
+    for m in 0..3 {
+        if (active_mask & (1 << m)) == 0 {
+            continue;
+        }
+        let (lo, hi) = bounds[m];
+        let sm = match prev {
+            None => dir.lower_bound(si, mz, lo),
+            Some((prev_s, prev_end, prev_hi)) => {
+                let start = if lo > prev_hi { prev_end } else { prev_s };
+                advance_to_lo(mz, start, hi_cap, lo)
+            }
+        };
+        let mut acc = 0.0f32;
+        let mut i = sm;
+        while i < mz.len() && (mz[i] as f64) <= hi {
+            acc += inten[i];
+            i += 1;
+        }
+        out[m] = acc;
+        prev = Some((sm, i, hi));
+    }
+    out
+}
+
+/// Joint 3-isotope MS1 XICs written into reusable `out` buffers with stack ring memoization
+/// and repeat-`j` short-circuiting (`EI-12`).
+#[allow(clippy::too_many_arguments)]
+fn ms1_xic_3_into<M: Ms1View + ?Sized>(
+    scans: &M,
+    dir: &Ms1MzDir,
+    js: &[usize],
+    half: usize,
+    targets: [f64; 3],
+    tol_ppm: f64,
+    active_mask: u8,
+    memo: &mut Vec<Option<[f32; 3]>>,
+    out: &mut [Vec<f32>; 3],
+) {
+    for buf in out.iter_mut() {
+        buf.clear();
+    }
+    if active_mask == 0 || js.is_empty() {
+        return;
+    }
+    for (m, buf) in out.iter_mut().enumerate() {
+        if (active_mask & (1 << m)) != 0 {
+            buf.reserve(js.len());
+        }
+    }
+    if scans.is_empty() {
+        for (m, buf) in out.iter_mut().enumerate() {
+            if (active_mask & (1 << m)) != 0 {
+                buf.resize(js.len(), 0.0);
+            }
+        }
+        return;
+    }
+    let mut prev_j = usize::MAX;
+    let mut prev_vals = [0.0f32; 3];
+    if half <= (MS1_RING_CAP - 1) / 2 {
+        let mut ring: [(usize, [f32; 3]); MS1_RING_CAP] = [(usize::MAX, [0.0; 3]); MS1_RING_CAP];
+        for &j in js {
+            let vals = if j == prev_j {
+                prev_vals
+            } else {
+                let mut best = [0.0f32; 3];
+                for k in ms1_neighbours(j, half, scans.len()) {
+                    let slot = &mut ring[k & (MS1_RING_CAP - 1)];
+                    if slot.0 != k {
+                        *slot = (
+                            k,
+                            sum_near_3_dir(
+                                dir,
+                                k,
+                                scans.mz(k),
+                                scans.intensity(k),
+                                targets,
+                                tol_ppm,
+                                active_mask,
+                            ),
+                        );
+                    }
+                    for (m, bslot) in best.iter_mut().enumerate() {
+                        if (active_mask & (1 << m)) != 0 {
+                            *bslot = (*bslot).max(slot.1[m]);
+                        }
+                    }
+                }
+                prev_j = j;
+                prev_vals = best;
+                best
+            };
+            for (m, buf) in out.iter_mut().enumerate() {
+                if (active_mask & (1 << m)) != 0 {
+                    buf.push(vals[m]);
+                }
+            }
+        }
+    } else {
+        let (Some(&j_min), Some(&j_max)) = (js.iter().min(), js.iter().max()) else {
+            return;
+        };
+        let base = *ms1_neighbours(j_min, half, scans.len()).start();
+        let top = *ms1_neighbours(j_max, half, scans.len()).end();
+        memo.clear();
+        memo.resize((top + 1).saturating_sub(base), None);
+        for &j in js {
+            let vals = if j == prev_j {
+                prev_vals
+            } else {
+                let mut best = [0.0f32; 3];
+                for k in ms1_neighbours(j, half, scans.len()) {
+                    let v = *memo[k - base].get_or_insert_with(|| {
+                        sum_near_3_dir(
+                            dir,
+                            k,
+                            scans.mz(k),
+                            scans.intensity(k),
+                            targets,
+                            tol_ppm,
+                            active_mask,
+                        )
+                    });
+                    for m in 0..3 {
+                        if (active_mask & (1 << m)) != 0 {
+                            best[m] = best[m].max(v[m]);
+                        }
+                    }
+                }
+                prev_j = j;
+                prev_vals = best;
+                best
+            };
+            for (m, buf) in out.iter_mut().enumerate() {
+                if (active_mask & (1 << m)) != 0 {
+                    buf.push(vals[m]);
+                }
+            }
+        }
+    }
+}
+
 /// Max-scan [`sum_near_with_ppm`] across `j` and its `half` neighbours either side.
-fn ms1_near_with_ppm(
-    scans: &[Ms1Scan],
+#[cfg(test)]
+fn ms1_near_with_ppm<M: Ms1View + ?Sized>(
+    scans: &M,
     j: usize,
     half: usize,
     target: f64,
@@ -2001,7 +3949,7 @@ fn ms1_near_with_ppm(
     let mut best_sum = 0.0f32;
     let mut best_ppm = None;
     for k in ms1_neighbours(j, half, scans.len()) {
-        let (s, p) = sum_near_with_ppm(&scans[k].mz, &scans[k].intensity, target, tol_ppm);
+        let (s, p) = sum_near_with_ppm(scans.mz(k), scans.intensity(k), target, tol_ppm);
         if s > best_sum {
             best_sum = s;
             best_ppm = p;
@@ -2149,70 +4097,381 @@ fn pick_apex(
     apex
 }
 
-/// The spectrum summed over the apex +-2 scans of the acquisition grid `grid` (empty scans
-/// included in the count), one value per predicted fragment (`n_frag`), from the hit groups:
-/// what the window gates read. Without a grid, the groups at the apex RT.
-fn window_summed(groups: &ScanGroups, grid: &[f64], apex_rt: f64, n_frag: usize) -> Vec<f64> {
-    let (lo_rt, hi_rt) = if grid.is_empty() {
-        (apex_rt, apex_rt)
-    } else {
-        let j = grid.partition_point(|&r| r < apex_rt).min(grid.len() - 1);
-        let ia = if j > 0 && (apex_rt - grid[j - 1]).abs() < (grid[j] - apex_rt).abs() {
-            j - 1
+const GATE_STACK_FRAGS: usize = 32;
+
+/// Predicted-spectrum statistics precomputed once per candidate for zero-alloc window scoring
+/// (`EI-15`). Uses inline stack arrays for `<= 32` fragments and spills to reusable `Vec<f64>`
+/// buffers otherwise.
+struct PredWindowStats {
+    n: usize,
+    sp_stack: [f64; GATE_STACK_FRAGS],
+    ln_stack: [f64; GATE_STACK_FRAGS],
+    psum: f64,
+    nb: f64,
+    has_l: bool,
+    h_l: f64,
+}
+
+impl PredWindowStats {
+    fn from_f32(fints0: &[f32], sp_spill: &mut Vec<f64>, ln_spill: &mut Vec<f64>) -> Self {
+        Self::build(fints0.len(), |k| fints0[k] as f64, sp_spill, ln_spill)
+    }
+
+    #[cfg(test)]
+    fn from_f64(pred: &[f64], sp_spill: &mut Vec<f64>, ln_spill: &mut Vec<f64>) -> Self {
+        Self::build(pred.len(), |k| pred[k], sp_spill, ln_spill)
+    }
+
+    fn build(
+        n: usize,
+        pred_at: impl Fn(usize) -> f64,
+        sp_spill: &mut Vec<f64>,
+        ln_spill: &mut Vec<f64>,
+    ) -> Self {
+        let mut sp_stack = [0.0f64; GATE_STACK_FRAGS];
+        let mut ln_stack = [0.0f64; GATE_STACK_FRAGS];
+        let sp: &mut [f64] = if n <= GATE_STACK_FRAGS {
+            &mut sp_stack[..n]
         } else {
-            j
+            sp_spill.clear();
+            sp_spill.resize(n, 0.0);
+            sp_spill.as_mut_slice()
+        };
+        let ln: &mut [f64] = if n <= GATE_STACK_FRAGS {
+            &mut ln_stack[..n]
+        } else {
+            ln_spill.clear();
+            ln_spill.resize(n, 0.0);
+            ln_spill.as_mut_slice()
+        };
+        let mut psum = 0.0f64;
+        let mut nb = 0.0f64;
+        let mut sl_sum = 0.0f64;
+        for (k, slot) in sp.iter_mut().enumerate() {
+            let x = pred_at(k);
+            let xm = x.max(0.0);
+            psum += xm;
+            let s = xm.sqrt();
+            *slot = s;
+            nb += s * s;
+            if s.is_finite() && s > 0.0 {
+                sl_sum += s;
+            }
+        }
+        let has_l = sl_sum > 0.0;
+        let mut h_l = 0.0f64;
+        if has_l {
+            for (slot, &s) in ln.iter_mut().zip(sp.iter()) {
+                let lk = if s.is_finite() && s > 0.0 {
+                    s / sl_sum
+                } else {
+                    0.0
+                };
+                *slot = lk;
+                if lk > 0.0 {
+                    h_l -= lk * lk.ln();
+                }
+            }
+            h_l = fin0(h_l);
+        }
+        Self {
+            n,
+            sp_stack,
+            ln_stack,
+            psum,
+            nb,
+            has_l,
+            h_l,
+        }
+    }
+
+    #[inline]
+    fn sp_slice<'a>(&'a self, sp_spill: &'a [f64]) -> &'a [f64] {
+        if self.n <= GATE_STACK_FRAGS {
+            &self.sp_stack[..self.n]
+        } else {
+            &sp_spill[..self.n]
+        }
+    }
+
+    #[inline]
+    fn ln_slice<'a>(&'a self, ln_spill: &'a [f64]) -> &'a [f64] {
+        if self.n <= GATE_STACK_FRAGS {
+            &self.ln_stack[..self.n]
+        } else {
+            &ln_spill[..self.n]
+        }
+    }
+}
+
+#[inline]
+fn entropy_from_sqrt(so: &[f64], so_sum: f64, ln: &[f64], h_l: f64) -> f64 {
+    let ln4 = 4.0_f64.ln();
+    if ln4 <= 0.0 {
+        return 0.0;
+    }
+    let mut h_o = 0.0f64;
+    let mut h_m = 0.0f64;
+    for (&sk, &lk) in so.iter().zip(ln.iter()) {
+        let ok = if sk.is_finite() && sk > 0.0 {
+            sk / so_sum
+        } else {
+            0.0
+        };
+        let mk = 0.5 * (ok + lk);
+        if mk > 0.0 {
+            h_m -= mk * mk.ln();
+        }
+        if ok > 0.0 {
+            h_o -= ok * ok.ln();
+        }
+    }
+    fin0(1.0 - (2.0 * fin0(h_m) - fin0(h_o) - h_l) / ln4).clamp(0.0, 1.0)
+}
+
+/// Zero-alloc `spectral_entropy_similarity_sqrt` reusing precomputed [`PredWindowStats`].
+fn spectral_entropy_similarity_sqrt_fast(
+    obs: &[f64],
+    pred_stats: &PredWindowStats,
+    pred_ln_spill: &[f64],
+    obs_so_spill: &mut Vec<f64>,
+) -> f64 {
+    let n = obs.len();
+    if n == 0 || n != pred_stats.n || !pred_stats.has_l {
+        return 0.0;
+    }
+    let mut so_stack = [0.0f64; GATE_STACK_FRAGS];
+    let so: &mut [f64] = if n <= GATE_STACK_FRAGS {
+        &mut so_stack[..n]
+    } else {
+        obs_so_spill.clear();
+        obs_so_spill.resize(n, 0.0);
+        obs_so_spill.as_mut_slice()
+    };
+    let mut so_sum = 0.0f64;
+    for (slot, &v) in so.iter_mut().zip(obs.iter()) {
+        let s = if v > 0.0 { v.sqrt() } else { 0.0 };
+        *slot = s;
+        if s.is_finite() && s > 0.0 {
+            so_sum += s;
+        }
+    }
+    if so_sum <= 0.0 {
+        return 0.0;
+    }
+    entropy_from_sqrt(
+        so,
+        so_sum,
+        pred_stats.ln_slice(pred_ln_spill),
+        pred_stats.h_l,
+    )
+}
+
+/// Zero-alloc top-`k_sig` fragment ordinals sorted descending (NaN last, ascending ordinal
+/// on ties), matching stable `sort_by(cmp_desc_nan_last_f32)`.
+fn top_k_sig(fints0: &[f32], k_sig: usize, ord_spill: &mut Vec<usize>, out: &mut Vec<u16>) {
+    out.clear();
+    let k = k_sig.min(fints0.len());
+    if k == 0 {
+        return;
+    }
+    if k <= 8 {
+        let mut top = [0u16; 8];
+        let mut len = 0usize;
+        for (idx, &v) in fints0.iter().enumerate() {
+            let mut pos = len;
+            if len < k {
+                len += 1;
+            } else if !crate::stats::cmp_desc_nan_last_f32(v, fints0[top[k - 1] as usize]).is_lt() {
+                continue;
+            } else {
+                pos = k - 1;
+            }
+            while pos > 0
+                && crate::stats::cmp_desc_nan_last_f32(v, fints0[top[pos - 1] as usize]).is_lt()
+            {
+                top[pos] = top[pos - 1];
+                pos -= 1;
+            }
+            top[pos] = idx as u16;
+        }
+        out.extend_from_slice(&top[..len]);
+    } else {
+        ord_spill.clear();
+        ord_spill.extend(0..fints0.len());
+        ord_spill.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f32(fints0[a], fints0[b]));
+        out.extend(ord_spill.iter().take(k).map(|&o| o as u16));
+    }
+}
+
+/// Fill `summed` with the spectrum summed over the apex +-2 scans of the acquisition grid
+/// `grid` (empty scans included in the count). Uses O(1) indexing when `groups` is aligned
+/// to `grid` and `known_gi` matches `apex_rt`.
+fn window_summed_into(
+    groups: &ScanGroups,
+    grid: &[f64],
+    apex_rt: f64,
+    known_gi: Option<usize>,
+    summed: &mut [f64],
+) {
+    summed.fill(0.0);
+    let (lo_rt, hi_rt, ia_opt) = if grid.is_empty() {
+        (apex_rt, apex_rt, None)
+    } else {
+        let ia = match known_gi {
+            Some(gi)
+                if groups.len() == grid.len()
+                    && gi < grid.len()
+                    && grid[gi].to_bits() == apex_rt.to_bits()
+                    && (gi == 0 || grid[gi - 1] < apex_rt) =>
+            {
+                gi
+            }
+            _ => {
+                let j = grid.partition_point(|&r| r < apex_rt).min(grid.len() - 1);
+                if j > 0 && (apex_rt - grid[j - 1]).abs() < (grid[j] - apex_rt).abs() {
+                    j - 1
+                } else {
+                    j
+                }
+            }
         };
         (
             grid[ia.saturating_sub(2)],
             grid[(ia + 2).min(grid.len() - 1)],
+            Some(ia),
         )
     };
-    let mut summed = vec![0.0f64; n_frag];
-    for i in 0..groups.len() {
+    let lo_lim = lo_rt - 1e-9;
+    let hi_lim = hi_rt + 1e-9;
+    if lo_lim.is_nan() || hi_lim.is_nan() || groups.is_empty() {
+        return;
+    }
+    let (start, end) = match ia_opt {
+        Some(ia) if groups.len() == grid.len() => {
+            let l0 = ia.saturating_sub(2);
+            let h0 = (ia + 2).min(groups.len() - 1);
+            if groups.rt(l0) >= lo_lim && groups.rt(h0) <= hi_lim {
+                let mut lo_i = l0;
+                while lo_i > 0 && groups.rt(lo_i - 1) >= lo_lim {
+                    lo_i -= 1;
+                }
+                let mut hi_i = h0;
+                while hi_i + 1 < groups.len() && groups.rt(hi_i + 1) <= hi_lim {
+                    hi_i += 1;
+                }
+                (lo_i, hi_i + 1)
+            } else {
+                let s = groups.rt.partition_point(|&rt| rt < lo_lim);
+                let mut e = s;
+                while e < groups.len() && groups.rt(e) <= hi_lim {
+                    e += 1;
+                }
+                (s, e)
+            }
+        }
+        _ => {
+            let s = groups.rt.partition_point(|&rt| rt < lo_lim);
+            let mut e = s;
+            while e < groups.len() && groups.rt(e) <= hi_lim {
+                e += 1;
+            }
+            (s, e)
+        }
+    };
+    for i in start..end {
         let rt = groups.rt(i);
-        if rt >= lo_rt - 1e-9 && rt <= hi_rt + 1e-9 {
+        if rt >= lo_lim && rt <= hi_lim {
             for (k, s) in summed.iter_mut().enumerate() {
                 *s += groups.or_zero(i, k as u16) as f64;
             }
         }
     }
+}
+
+/// The spectrum summed over the apex +-2 scans of the acquisition grid `grid` (empty scans
+/// included in the count), one value per predicted fragment (`n_frag`), from the hit groups:
+/// what the window gates read. Without a grid, the groups at the apex RT.
+#[cfg(test)]
+fn window_summed(groups: &ScanGroups, grid: &[f64], apex_rt: f64, n_frag: usize) -> Vec<f64> {
+    let mut summed = vec![0.0f64; n_frag];
+    window_summed_into(groups, grid, apex_rt, None, &mut summed);
     summed
 }
 
-/// The window-mean gate score (`extract.gate_mode = window_mean`, the default gate): the mean
-/// of the sqrt entropy similarity, the observed share of the predicted intensity and the
-/// cosine of the square-rooted spectra, between the window-summed spectrum `summed`
-/// ([`window_summed`]) and the prediction `pred`, less `rt_weight` times the apex RT error
-/// over the RT window's half-width on its side of `rt_cal` (capped at 1; no RT term when the
-/// window or the apex is not finite). 0 when nothing was observed.
-fn window_mean_score(
+/// Fused zero-alloc window-mean gate score reusing [`PredWindowStats`] (`EI-15`).
+#[allow(clippy::too_many_arguments)]
+fn window_mean_score_fast(
     summed: &[f64],
-    pred: &[f64],
+    pred_at: impl Fn(usize) -> f64,
+    pred_stats: &PredWindowStats,
+    pred_sp_spill: &[f64],
+    pred_ln_spill: &[f64],
+    obs_so_spill: &mut Vec<f64>,
     apex_rt: f64,
     rt_cal: f64,
     rt_lo: f64,
     rt_hi: f64,
     rt_weight: f64,
 ) -> f64 {
-    if summed.iter().all(|&v| v <= 0.0) {
+    let n = summed.len();
+    let mut any_not_le0 = false;
+    for &v in summed {
+        if v > 0.0 || v.is_nan() {
+            any_not_le0 = true;
+            break;
+        }
+    }
+    if !any_not_le0 {
         return 0.0;
     }
-    let ent = crate::stages::features::entropy::spectral_entropy_similarity_sqrt(summed, pred);
-    let psum: f64 = pred.iter().map(|x| x.max(0.0)).sum();
-    let cov = if psum > 0.0 {
-        summed
-            .iter()
-            .zip(pred)
-            .filter(|(o, _)| **o > 0.0)
-            .map(|(_, p)| p.max(0.0))
-            .sum::<f64>()
-            / psum
+    let mut so_stack = [0.0f64; GATE_STACK_FRAGS];
+    let so: &mut [f64] = if n <= GATE_STACK_FRAGS {
+        &mut so_stack[..n]
+    } else {
+        obs_so_spill.clear();
+        obs_so_spill.resize(n, 0.0);
+        obs_so_spill.as_mut_slice()
+    };
+    let sp = pred_stats.sp_slice(pred_sp_spill);
+    let mut so_sum = 0.0f64;
+    let mut cov_num = 0.0f64;
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    for k in 0..n {
+        let v = summed[k];
+        let s = v.max(0.0).sqrt();
+        so[k] = s;
+        if s.is_finite() && s > 0.0 {
+            so_sum += s;
+        }
+        if v > 0.0 {
+            cov_num += pred_at(k).max(0.0);
+        }
+        let spk = sp[k];
+        dot += s * spk;
+        na += s * s;
+    }
+    let ent = if n == pred_stats.n && so_sum > 0.0 && pred_stats.has_l {
+        entropy_from_sqrt(
+            so,
+            so_sum,
+            pred_stats.ln_slice(pred_ln_spill),
+            pred_stats.h_l,
+        )
     } else {
         0.0
     };
-    let so: Vec<f64> = summed.iter().map(|x| x.max(0.0).sqrt()).collect();
-    let sp: Vec<f64> = pred.iter().map(|x| x.max(0.0).sqrt()).collect();
-    let cos = crate::stats::cosine(&so, &sp);
+    let cov = if pred_stats.psum > 0.0 {
+        cov_num / pred_stats.psum
+    } else {
+        0.0
+    };
+    let cos = if na <= 0.0 || pred_stats.nb <= 0.0 {
+        0.0
+    } else {
+        dot / (na.sqrt() * pred_stats.nb.sqrt())
+    };
     let mean = (fin0(ent) + fin0(cov) + fin0(cos)) / 3.0;
     let rtw = if apex_rt.is_finite() && rt_cal.is_finite() && rt_lo.is_finite() && rt_hi.is_finite()
     {
@@ -2231,6 +4490,41 @@ fn window_mean_score(
         0.0
     };
     mean - rt_weight * rtw
+}
+
+/// The window-mean gate score (`extract.gate_mode = window_mean`, the default gate): the mean
+/// of the sqrt entropy similarity, the observed share of the predicted intensity and the
+/// cosine of the square-rooted spectra, between the window-summed spectrum `summed`
+/// ([`window_summed`]) and the prediction `pred`, less `rt_weight` times the apex RT error
+/// over the RT window's half-width on its side of `rt_cal` (capped at 1; no RT term when the
+/// window or the apex is not finite). 0 when nothing was observed.
+#[cfg(test)]
+fn window_mean_score(
+    summed: &[f64],
+    pred: &[f64],
+    apex_rt: f64,
+    rt_cal: f64,
+    rt_lo: f64,
+    rt_hi: f64,
+    rt_weight: f64,
+) -> f64 {
+    let mut sp_spill = Vec::new();
+    let mut ln_spill = Vec::new();
+    let mut so_spill = Vec::new();
+    let ps = PredWindowStats::from_f64(pred, &mut sp_spill, &mut ln_spill);
+    window_mean_score_fast(
+        summed,
+        |k| pred[k],
+        &ps,
+        &sp_spill,
+        &ln_spill,
+        &mut so_spill,
+        apex_rt,
+        rt_cal,
+        rt_lo,
+        rt_hi,
+        rt_weight,
+    )
 }
 
 /// Expected averagine `+1 / mono` MS1 isotope ratio band `(lo, hi)` for a peptide of neutral
@@ -2258,15 +4552,46 @@ fn ms1_has_support(mono: Option<f64>, i1: Option<f64>, precursor_mz: f64, charge
     (lo..=hi).contains(&r)
 }
 
-/// Re-evaluate the active `gate_min_score` criterion across up to `max_peaks` peaks of the
-/// distinct-fragment count profile when the initially selected apex failed `gate_min_score`.
-/// Returns `Some((group_idx, score))` for the passing alternate peak with the highest score.
+/// Lazily enumerate count-profile peaks once at `k = k_need.max(k_max)` and return the first
+/// `k_need` entries (`EI-26`; `peaks::enumerate_peaks` is strictly prefix-monotonic in `k`).
+fn ensure_count_peaks<'a>(
+    cache: &'a mut crate::peaks::PeakCache,
+    scratch: &mut crate::peaks::PeakScratch,
+    count_prof: &mut Vec<f32>,
+    count_prof_ready: &mut bool,
+    counts: &[usize],
+    k_need: usize,
+    k_max: usize,
+) -> &'a [crate::peaks::PeakGroup] {
+    if k_need == 0 || counts.is_empty() {
+        return &[];
+    }
+    let target = k_need.max(k_max);
+    if cache.k().is_none_or(|kc| kc < k_need) {
+        if !*count_prof_ready {
+            count_prof.clear();
+            count_prof.extend(counts.iter().map(|&n| n as f32));
+            *count_prof_ready = true;
+        }
+        cache.refill(count_prof, target, 1.0 / 3.0, 0.1, scratch);
+    }
+    let peaks = cache.as_slice();
+    &peaks[..k_need.min(peaks.len())]
+}
+
+/// Re-evaluate the active `gate_min_score` criterion across pre-enumerated count-profile
+/// peaks using reusable buffers (`EI-15`, `EI-26`).
 #[allow(clippy::too_many_arguments)]
-fn rescue_gate_min_score_peak(
+fn rescue_gate_min_score_with_peaks(
     groups: &ScanGroups,
     grid: &[f64],
-    counts: &[usize],
-    pred_f64: &[f64],
+    fints0: &[f32],
+    pred_stats: &PredWindowStats,
+    pred_sp_spill: &[f64],
+    pred_ln_spill: &[f64],
+    obs_so_spill: &mut Vec<f64>,
+    summed: &mut [f64],
+    pred_f64: &mut Vec<f64>,
     apex_rt: f64,
     rt_cal: f64,
     rt_lo: f64,
@@ -2274,51 +4599,73 @@ fn rescue_gate_min_score_peak(
     gate_mode: GateMode,
     gate_min_score: f64,
     gate_rt_weight: f64,
-    max_peaks: usize,
+    peaks: &[crate::peaks::PeakGroup],
 ) -> Option<(usize, f64)> {
-    if max_peaks <= 1 || groups.is_empty() {
+    if groups.is_empty()
+        || peaks.is_empty()
+        || matches!(
+            gate_mode,
+            GateMode::PeakSpectral | GateMode::Coelution | GateMode::Combined
+        )
+    {
         return None;
     }
-    let count_prof: Vec<f32> = counts.iter().map(|&n| n as f32).collect();
     let mut best: Option<(usize, f64)> = None;
-    for pk in crate::peaks::enumerate_peaks(&count_prof, max_peaks, 1.0 / 3.0, 0.1) {
+    for pk in peaks {
         let (gi, rt) = (pk.apex_idx, groups.rt(pk.apex_idx));
         if rt.to_bits() == apex_rt.to_bits() {
             continue;
         }
         let sc: Option<f64> = match gate_mode {
-            GateMode::WindowMean => Some(window_mean_score(
-                &window_summed(groups, grid, rt, pred_f64.len()),
-                pred_f64,
-                rt,
-                rt_cal,
-                rt_lo,
-                rt_hi,
-                gate_rt_weight,
-            )),
+            GateMode::WindowMean => {
+                window_summed_into(groups, grid, rt, Some(gi), summed);
+                Some(window_mean_score_fast(
+                    summed,
+                    |k| fints0[k] as f64,
+                    pred_stats,
+                    pred_sp_spill,
+                    pred_ln_spill,
+                    obs_so_spill,
+                    rt,
+                    rt_cal,
+                    rt_lo,
+                    rt_hi,
+                    gate_rt_weight,
+                ))
+            }
             GateMode::WindowEntropy => {
-                let s = window_summed(groups, grid, rt, pred_f64.len());
-                Some(if s.iter().all(|&v| v <= 0.0) {
+                window_summed_into(groups, grid, rt, Some(gi), summed);
+                Some(if summed.iter().all(|&v| v <= 0.0) {
                     0.0
                 } else {
-                    crate::stages::features::entropy::spectral_entropy_similarity_sqrt(&s, pred_f64)
+                    spectral_entropy_similarity_sqrt_fast(
+                        summed,
+                        pred_stats,
+                        pred_ln_spill,
+                        obs_so_spill,
+                    )
                 })
             }
             GateMode::ApexPearson => {
-                let obs: Vec<f64> = (0..pred_f64.len())
-                    .map(|k| groups.or_zero(gi, k as u16) as f64)
-                    .collect();
-                Some(crate::stats::pearson(&obs, pred_f64))
+                if pred_f64.len() != fints0.len() {
+                    pred_f64.clear();
+                    pred_f64.extend(fints0.iter().map(|&x| x as f64));
+                }
+                for (k, slot) in summed.iter_mut().enumerate() {
+                    *slot = groups.or_zero(gi, k as u16) as f64;
+                }
+                Some(crate::stats::pearson(summed, pred_f64))
             }
             GateMode::SpectralEntropy => {
-                let obs: Vec<f64> = (0..pred_f64.len())
-                    .map(|k| groups.or_zero(gi, k as u16) as f64)
-                    .collect();
-                Some(
-                    crate::stages::features::entropy::spectral_entropy_similarity_sqrt(
-                        &obs, pred_f64,
-                    ),
-                )
+                for (k, slot) in summed.iter_mut().enumerate() {
+                    *slot = groups.or_zero(gi, k as u16) as f64;
+                }
+                Some(spectral_entropy_similarity_sqrt_fast(
+                    summed,
+                    pred_stats,
+                    pred_ln_spill,
+                    obs_so_spill,
+                ))
             }
             GateMode::PeakSpectral | GateMode::Coelution | GateMode::Combined => None,
         };
@@ -2335,6 +4682,65 @@ fn rescue_gate_min_score_peak(
     best
 }
 
+/// Re-evaluate the active `gate_min_score` criterion across up to `max_peaks` peaks of the
+/// distinct-fragment count profile when the initially selected apex failed `gate_min_score`.
+/// Returns `Some((group_idx, score))` for the passing alternate peak with the highest score.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn rescue_gate_min_score_peak(
+    groups: &ScanGroups,
+    grid: &[f64],
+    counts: &[usize],
+    pred_f64: &[f64],
+    apex_rt: f64,
+    rt_cal: f64,
+    rt_lo: f64,
+    rt_hi: f64,
+    gate_mode: GateMode,
+    gate_min_score: f64,
+    gate_rt_weight: f64,
+    max_peaks: usize,
+) -> Option<(usize, f64)> {
+    if max_peaks <= 1
+        || groups.is_empty()
+        || matches!(
+            gate_mode,
+            GateMode::PeakSpectral | GateMode::Coelution | GateMode::Combined
+        )
+    {
+        return None;
+    }
+    let fints0: Vec<f32> = pred_f64.iter().map(|&x| x as f32).collect();
+    let mut sp_spill = Vec::new();
+    let mut ln_spill = Vec::new();
+    let mut so_spill = Vec::new();
+    let mut summed = vec![0.0f64; pred_f64.len()];
+    let mut count_prof: Vec<f32> = counts.iter().map(|&n| n as f32).collect();
+    let peaks = crate::peaks::enumerate_peaks(&count_prof, max_peaks, 1.0 / 3.0, 0.1);
+    count_prof.clear();
+    let mut pred_buf = pred_f64.to_vec();
+    let ps = PredWindowStats::from_f64(pred_f64, &mut sp_spill, &mut ln_spill);
+    rescue_gate_min_score_with_peaks(
+        groups,
+        grid,
+        &fints0,
+        &ps,
+        &sp_spill,
+        &ln_spill,
+        &mut so_spill,
+        &mut summed,
+        &mut pred_buf,
+        apex_rt,
+        rt_cal,
+        rt_lo,
+        rt_hi,
+        gate_mode,
+        gate_min_score,
+        gate_rt_weight,
+        &peaks,
+    )
+}
+
 // fragindex non-two-pass accumulation over isolation-window groups, in parallel.
 // Each scan belongs to exactly one window, so the groups are independent; the
 // per-candidate hit lists are merged by concatenating in (window-sorted) group
@@ -2348,26 +4754,26 @@ fn rescue_gate_min_score_peak(
 /// window can match. Ascending by window m/z, which (precursors being sorted by m/z)
 /// makes the candidate ranges ascending too: that is what lets the driver decide a
 /// candidate is final and flush it (see `GROUPS_IN_FLIGHT`).
+#[derive(Clone)]
 struct WinGroup {
     lo_cid: u32,
     hi_cid: u32,
     scans: Vec<usize>,
 }
 
-/// Group the run's scans by isolation window ([`IsolationWindow::key`]), ascending in m/z.
-/// diaPASEF slots that share an m/z range are separate groups, adjacent in the order.
-///
-/// [`IsolationWindow::key`]: mumdia_core::types::IsolationWindow::key
-fn window_groups(lib: &Library, scans: &[Ms2Scan]) -> Vec<WinGroup> {
-    use std::collections::BTreeMap;
+fn window_groups_from<'a>(
+    lib: &Library,
+    n_scans: usize,
+    window_of: impl Fn(usize) -> &'a mumdia_core::types::IsolationWindow,
+) -> Vec<WinGroup> {
     let mut groups: BTreeMap<WindowKey, Vec<usize>> = BTreeMap::new();
-    for (si, scan) in scans.iter().enumerate() {
-        groups.entry(scan.window.key()).or_default().push(si);
+    for si in 0..n_scans {
+        groups.entry(window_of(si).key()).or_default().push(si);
     }
     groups
         .into_values()
         .filter_map(|ids| {
-            let w = &scans[*ids.first()?].window;
+            let w = window_of(*ids.first()?);
             let (lo, hi) = lib.candidate_range(w.lower_mz, w.upper_mz);
             (hi > lo).then_some(WinGroup {
                 lo_cid: lo,
@@ -2376,6 +4782,85 @@ fn window_groups(lib: &Library, scans: &[Ms2Scan]) -> Vec<WinGroup> {
             })
         })
         .collect()
+}
+
+/// Group the run's scans by isolation window ([`IsolationWindow::key`]), ascending in m/z.
+/// diaPASEF slots that share an m/z range are separate groups, adjacent in the order.
+///
+/// [`IsolationWindow::key`]: mumdia_core::types::IsolationWindow::key
+fn window_groups<S: Ms2Source + ?Sized>(lib: &Library, scans: &S) -> Vec<WinGroup> {
+    window_groups_from(lib, scans.len(), |si| scans.window(si))
+}
+
+fn window_groups_catalog(lib: &Library, catalog: &Ms2Catalog) -> Vec<WinGroup> {
+    window_groups_from(lib, catalog.len(), |si| catalog.window(si))
+}
+
+/// Coalesce consecutive window groups sharing identical `(lower_mz.to_bits(),
+/// upper_mz.to_bits())` (`EI-06`), summing their parallel `WindowLoad`s and sorting merged
+/// scan lists by `(rt(si).total_cmp, window(si).key(), si)`.
+fn coalesce_slot_groups_with_loads<'a>(
+    groups: Vec<WinGroup>,
+    loads: Vec<WindowLoad>,
+    rt_of: impl Fn(usize) -> f64,
+    window_of: impl Fn(usize) -> &'a mumdia_core::types::IsolationWindow,
+) -> (Vec<WinGroup>, Vec<WindowLoad>) {
+    let mut out_g: Vec<WinGroup> = Vec::with_capacity(groups.len());
+    let mut out_l: Vec<WindowLoad> = Vec::with_capacity(loads.len());
+    let mut merged_flags: Vec<bool> = Vec::with_capacity(groups.len());
+    let mut cur_key: Option<(u64, u64)> = None;
+    for (g, l) in groups.into_iter().zip(loads) {
+        let Some(&first) = g.scans.first() else {
+            continue;
+        };
+        let w = window_of(first);
+        let key = (w.lower_mz.to_bits(), w.upper_mz.to_bits());
+        if cur_key == Some(key) {
+            if let (Some(prev_g), Some(prev_l), Some(flag)) =
+                (out_g.last_mut(), out_l.last_mut(), merged_flags.last_mut())
+            {
+                debug_assert_eq!(prev_g.lo_cid, g.lo_cid);
+                debug_assert_eq!(prev_g.hi_cid, g.hi_cid);
+                prev_g.scans.extend(g.scans);
+                prev_l.scans += l.scans;
+                prev_l.hits += l.hits;
+                *flag = true;
+                continue;
+            }
+        }
+        cur_key = Some(key);
+        out_g.push(g);
+        out_l.push(l);
+        merged_flags.push(false);
+    }
+    for (g, was_merged) in out_g.iter_mut().zip(merged_flags) {
+        if was_merged && g.scans.len() > 1 {
+            g.scans.sort_by(|&a, &b| {
+                rt_of(a)
+                    .total_cmp(&rt_of(b))
+                    .then_with(|| window_of(a).key().cmp(&window_of(b).key()))
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+    }
+    (out_g, out_l)
+}
+
+/// Number of batches produced by stepping `groups` by `step` with the equal-`lo_cid`
+/// batch-boundary advance guard.
+fn count_batches(groups: &[WinGroup], step: usize) -> usize {
+    let step = step.max(1);
+    let mut gi = 0usize;
+    let mut n = 0usize;
+    while gi < groups.len() {
+        let mut upto = (gi + step).min(groups.len());
+        while upto < groups.len() && groups[upto].lo_cid == groups[gi].lo_cid {
+            upto += 1;
+        }
+        gi = upto;
+        n += 1;
+    }
+    n
 }
 
 /// Fewest distinct isolation windows a scanning-quadrupole layout has (a ZT Scan DIA method
@@ -2389,23 +4874,6 @@ pub(crate) const Q1_MIN_OVERLAP: f64 = 1.5;
 /// Fewest fragments that belong at the chosen peak for `retrace.q1_repick` to move the apex:
 /// a candidate with fewer has no 2D apex of its own to move to.
 const Q1_REPICK_MIN_BELONG: usize = 3;
-
-/// The scan at retention time `rt` (exactly) whose isolation window covers `pm`, or the
-/// first scan at that RT. The scans are RT-sorted.
-fn scan_at_rt(scans: &[Ms2Scan], rt: f64, pm: f64) -> Option<usize> {
-    let a = scans.partition_point(|s| s.rt_seconds < rt);
-    let mut first = None;
-    for (i, s) in scans.iter().enumerate().skip(a) {
-        if s.rt_seconds.to_bits() != rt.to_bits() {
-            break;
-        }
-        first.get_or_insert(i);
-        if s.window.lower_mz <= pm && pm <= s.window.upper_mz {
-            return Some(i);
-        }
-    }
-    first
-}
 
 /// The scan group at retention time `rt` (exactly), on RT-ascending groups.
 fn group_at(groups: &ScanGroups, rt: f64) -> Option<usize> {
@@ -2421,9 +4889,9 @@ fn group_at(groups: &ScanGroups, rt: f64) -> Option<usize> {
     (lo < groups.len() && groups.rt(lo).to_bits() == rt.to_bits()).then_some(lo)
 }
 
-/// Bytes a fragment-peak match costs while a probing task holds it: the 16-byte [`Hit`]
-/// and its 4-byte candidate id, which the task keeps beside it until it groups its hits.
-const FOOTPRINT_HIT_BYTES: f64 = 20.0;
+/// Bytes a fragment-peak match costs while a probing task holds it: the 16-byte [`Hit`],
+/// its 4-byte candidate id, and allocator / compaction working slack (`EI-05`).
+const FOOTPRINT_HIT_BYTES: f64 = 28.0;
 /// Candidates per window the footprint estimate reads at most; past it every k-th is read
 /// and the sum scaled by k.
 const FOOTPRINT_CANDIDATES: usize = 1 << 16;
@@ -2464,6 +4932,8 @@ const GIB: f64 = (1u64 << 30) as f64;
 struct WindowLoad {
     lower_mz: f64,
     upper_mz: f64,
+    lo_cid: u32,
+    hi_cid: u32,
     scans: usize,
     candidates: u32,
     /// Estimated fragment-peak matches the window collects over the run.
@@ -2482,9 +4952,9 @@ struct WindowLoad {
 /// excludes. The fragments of the peptides present match their own peaks more often than
 /// chance, so this still reads low on a dense run, which is the side a guard for 100-fold
 /// excesses can afford.
-fn window_loads(
+fn window_loads<S: Ms2Source + ?Sized>(
     groups: &[WinGroup],
-    scans: &[Ms2Scan],
+    scans: &S,
     lib: &Library,
     guard: Guard<'_>,
     restrict: Option<&CandMask>,
@@ -2494,12 +4964,12 @@ fn window_loads(
     groups
         .par_iter()
         .map(|g| {
-            let w = &scans[g.scans[0]].window;
+            let w = scans.window(g.scans[0]);
             // The window's scans on the RT axis, with the peaks before each.
             let mut by_rt: Vec<(f64, usize)> = g
                 .scans
                 .iter()
-                .map(|&si| (scans[si].rt_seconds, scans[si].peaks.len()))
+                .map(|&si| (scans.rt(si), scans.peaks(si).len()))
                 .collect();
             if !by_rt.windows(2).all(|p| p[0].0 <= p[1].0) {
                 by_rt.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2512,12 +4982,13 @@ fn window_loads(
             }
             // The chance that a peak meets a fragment, counted on samples of both.
             let step = (g.scans.len() / FOOTPRINT_SAMPLE_SCANS).max(1);
-            let peaks: Vec<f32> = g
-                .scans
-                .iter()
-                .step_by(step)
-                .flat_map(|&si| scans[si].peaks.iter().map(|pk| pk.mz))
-                .collect();
+            let mut peaks: Vec<f32> = Vec::new();
+            for &si in g.scans.iter().step_by(step) {
+                match scans.peaks(si) {
+                    ScanPeaks::AoS(p) => peaks.extend(p.iter().map(|pk| pk.mz)),
+                    ScanPeaks::SoA { mz, .. } => peaks.extend_from_slice(mz),
+                }
+            }
             let fstep = ((g.hi_cid - g.lo_cid) as usize / FOOTPRINT_FRAG_CANDIDATES).max(1);
             let mut frags: Vec<f32> = (g.lo_cid..g.hi_cid)
                 .step_by(fstep)
@@ -2529,9 +5000,9 @@ fn window_loads(
             } else {
                 0.0
             };
-            let slot_im = match (w.im_lower, w.im_upper, &win.im_lo, &win.im_hi) {
-                (Some(a), Some(b), Some(lo), Some(hi)) if guard.im_gate && b > a => {
-                    Some((a, b, lo, hi))
+            let slot_im = match (w.im_lower, w.im_upper, win.bounds()) {
+                (Some(a), Some(b), WindowBounds::D4(d4)) if guard.im_gate && b > a => {
+                    Some((a, b, d4))
                 }
                 _ => None,
             };
@@ -2543,15 +5014,16 @@ fn window_loads(
                     continue;
                 }
                 let ci = c as usize;
-                let (t0, t1) = (win.rt_lo[ci] - guard.pad, win.rt_hi[ci] + guard.pad);
+                let (rlo, rhi) = win.rt_bounds(ci);
+                let (t0, t1) = (rlo - guard.pad, rhi + guard.pad);
                 let a = rts.partition_point(|&t| t < t0);
                 let b = rts.partition_point(|&t| t <= t1);
                 if b <= a {
                     continue;
                 }
                 let im_share = match slot_im {
-                    Some((s0, s1, lo, hi)) if lo[ci].is_finite() && hi[ci].is_finite() => {
-                        let o = hi[ci].min(s1) - lo[ci].max(s0);
+                    Some((s0, s1, d4)) if d4[ci].im_lo.is_finite() && d4[ci].im_hi.is_finite() => {
+                        let o = d4[ci].im_hi.min(s1) - d4[ci].im_lo.max(s0);
                         (o.max(0.0) / (s1 - s0)) as f64
                     }
                     _ => 1.0,
@@ -2562,12 +5034,194 @@ fn window_loads(
             WindowLoad {
                 lower_mz: w.lower_mz,
                 upper_mz: w.upper_mz,
+                lo_cid: g.lo_cid,
+                hi_cid: g.hi_cid,
                 scans: g.scans.len(),
                 candidates: g.hi_cid - g.lo_cid,
                 hits: hits * stride as f64,
             }
         })
         .collect()
+}
+
+/// Sampled [`window_loads`] over an [`Ms2Catalog`] without decoding the full spectra table:
+/// loads `FOOTPRINT_SAMPLE_SCANS` strided scans per `WinGroup` in one selective Parquet read
+/// and returns `(loads, est_full_ms2_bytes)`.
+fn window_loads_catalog(
+    groups: &[WinGroup],
+    catalog: &Ms2Catalog,
+    lib: &Library,
+    guard: Guard<'_>,
+    restrict: Option<&CandMask>,
+    frag_tol_ppm: f64,
+) -> Result<(Vec<WindowLoad>, f64)> {
+    if groups.is_empty() || catalog.is_empty() {
+        return Ok((Vec::new(), 0.0));
+    }
+    let mut all_sis: Vec<usize> = Vec::new();
+    for g in groups {
+        let step = (g.scans.len() / FOOTPRINT_SAMPLE_SCANS).max(1);
+        all_sis.extend(g.scans.iter().step_by(step).copied());
+    }
+    all_sis.sort_unstable();
+    all_sis.dedup();
+    let sample_run = catalog.load_scans(&all_sis)?;
+    let win = guard.win;
+    let results: Vec<(WindowLoad, f64)> = groups
+        .par_iter()
+        .map(|g| {
+            let w = catalog.window(g.scans[0]);
+            let step = (g.scans.len() / FOOTPRINT_SAMPLE_SCANS).max(1);
+            let mut peaks: Vec<f32> = Vec::new();
+            let mut sample_peaks = 0usize;
+            let mut sample_scans = 0usize;
+            for &si in g.scans.iter().step_by(step) {
+                let local = all_sis.binary_search(&si).expect("sampled scan");
+                let mz = sample_run.mz(local);
+                peaks.extend_from_slice(mz);
+                sample_peaks += mz.len();
+                sample_scans += 1;
+            }
+            let avg_peaks = if sample_scans > 0 {
+                sample_peaks as f64 / sample_scans as f64
+            } else {
+                0.0
+            };
+            let est_group_peaks = avg_peaks * g.scans.len() as f64;
+            let mut rts: Vec<f64> = g.scans.iter().map(|&si| catalog.rt(si)).collect();
+            if !rts.windows(2).all(|p| p[0] <= p[1]) {
+                rts.sort_by(f64::total_cmp);
+            }
+            let fstep = ((g.hi_cid - g.lo_cid) as usize / FOOTPRINT_FRAG_CANDIDATES).max(1);
+            let mut frags: Vec<f32> = (g.lo_cid..g.hi_cid)
+                .step_by(fstep)
+                .flat_map(|c| lib.cand_frag_mz(c).iter().copied())
+                .collect();
+            let (matches, pairs) = sampled_collision_rate(&mut frags, &peaks, frag_tol_ppm);
+            let rate = if pairs > 0.0 {
+                matches as f64 / pairs
+            } else {
+                0.0
+            };
+            let slot_im = match (w.im_lower, w.im_upper, win.bounds()) {
+                (Some(a), Some(b), WindowBounds::D4(d4)) if guard.im_gate && b > a => {
+                    Some((a, b, d4))
+                }
+                _ => None,
+            };
+            let n = (g.hi_cid - g.lo_cid) as usize;
+            let stride = n.div_ceil(FOOTPRINT_CANDIDATES).max(1);
+            let mut hits = 0.0f64;
+            for c in (g.lo_cid..g.hi_cid).step_by(stride) {
+                if restrict.is_some_and(|m| !m.contains(c)) {
+                    continue;
+                }
+                let ci = c as usize;
+                let (rlo, rhi) = win.rt_bounds(ci);
+                let (t0, t1) = (rlo - guard.pad, rhi + guard.pad);
+                let a = rts.partition_point(|&t| t < t0);
+                let b = rts.partition_point(|&t| t <= t1);
+                if b <= a {
+                    continue;
+                }
+                let im_share = match slot_im {
+                    Some((s0, s1, d4)) if d4[ci].im_lo.is_finite() && d4[ci].im_hi.is_finite() => {
+                        let o = d4[ci].im_hi.min(s1) - d4[ci].im_lo.max(s0);
+                        (o.max(0.0) / (s1 - s0)) as f64
+                    }
+                    _ => 1.0,
+                };
+                let est_peaks = (b - a) as f64 * avg_peaks;
+                hits += lib.frag_range(c).len() as f64 * est_peaks * rate * im_share;
+            }
+            (
+                WindowLoad {
+                    lower_mz: w.lower_mz,
+                    upper_mz: w.upper_mz,
+                    lo_cid: g.lo_cid,
+                    hi_cid: g.hi_cid,
+                    scans: g.scans.len(),
+                    candidates: g.hi_cid - g.lo_cid,
+                    hits: hits * stride as f64,
+                },
+                est_group_peaks,
+            )
+        })
+        .collect();
+    let mut loads = Vec::with_capacity(results.len());
+    let mut est_total_peaks = 0.0f64;
+    for (l, p) in results {
+        loads.push(l);
+        est_total_peaks += p;
+    }
+    let bytes_per_peak = if catalog.has_im() { 12.0 } else { 8.0 };
+    let est_full_ms2_bytes = catalog.len() as f64 * 20.0 + est_total_peaks * bytes_per_peak;
+    Ok((loads, est_full_ms2_bytes))
+}
+
+/// Sweep-line peak estimated hit density per candidate across overlapping `[lo_cid, hi_cid)`
+/// window loads (`EI-05`). Degenerate loads (`hi_cid <= lo_cid`) contribute standalone.
+fn max_overlapping_hits_per_cand(loads: &[WindowLoad], scale: f64) -> f64 {
+    let mut events: Vec<(u32, i8, f64)> = Vec::with_capacity(loads.len() * 2);
+    let mut standalone = 0.0f64;
+    for l in loads {
+        let per_cand = l.hits / l.candidates.max(1) as f64;
+        if per_cand <= 0.0 {
+            continue;
+        }
+        if l.hi_cid <= l.lo_cid {
+            standalone = standalone.max(per_cand);
+            continue;
+        }
+        events.push((l.lo_cid, 1, per_cand));
+        events.push((l.hi_cid, -1, per_cand));
+    }
+    events.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut cur = 0.0f64;
+    let mut peak = standalone;
+    for (_, kind, d) in events {
+        if kind > 0 {
+            cur += d;
+            if cur > peak {
+                peak = cur;
+            }
+        } else {
+            cur = (cur - d).max(0.0);
+        }
+    }
+    scale * peak
+}
+
+/// Peak carryover hits from earlier batches into any batch across `loads` stepped by
+/// `in_flight` (with equal-`lo_cid` advance guard).
+fn max_carryover_hits(loads: &[WindowLoad], in_flight: usize) -> f64 {
+    let step = in_flight.max(1);
+    let mut gi = 0usize;
+    let mut peak = 0.0f64;
+    while gi < loads.len() {
+        let mut upto = (gi + step).min(loads.len());
+        while upto < loads.len()
+            && loads[upto].hi_cid > loads[upto].lo_cid
+            && loads[gi].hi_cid > loads[gi].lo_cid
+            && loads[upto].lo_cid == loads[gi].lo_cid
+        {
+            upto += 1;
+        }
+        let bound_prev = loads[gi].lo_cid;
+        let carry: f64 = loads[..gi]
+            .iter()
+            .filter(|l| l.hi_cid > bound_prev && l.hi_cid > l.lo_cid)
+            .map(|l| {
+                let ov = l.hi_cid - bound_prev.max(l.lo_cid);
+                l.hits * ov as f64 / l.candidates.max(1) as f64
+            })
+            .sum();
+        if carry > peak {
+            peak = carry;
+        }
+        gi = upto;
+    }
+    peak
 }
 
 /// What extract's hit store is estimated to hold ([`window_loads`]), and the whole stage
@@ -2610,25 +5264,47 @@ fn resident_hits_of(
     if !streamed {
         return scale * loads.iter().map(|l| l.hits).sum::<f64>();
     }
-    loads
-        .chunks(in_flight.max(1))
-        .map(|b| {
-            let sum = scale * b.iter().map(|l| l.hits).sum::<f64>();
-            match budget_hits {
-                Some(h) if sum > h => {
-                    let per_cand = |l: &WindowLoad| l.hits / l.candidates.max(1) as f64;
-                    let widest = if per_peak_claim {
-                        b.iter().map(|l| l.hits).fold(0.0, f64::max)
-                    } else {
-                        0.0
-                    };
-                    let tail = CAND_CHUNK as f64 * b.iter().map(per_cand).fold(0.0, f64::max);
-                    h.max(scale * widest) + scale * tail
-                }
-                _ => sum,
+    let step = in_flight.max(1);
+    let mut gi = 0usize;
+    let mut peak = 0.0f64;
+    while gi < loads.len() {
+        let mut upto = (gi + step).min(loads.len());
+        while upto < loads.len()
+            && loads[upto].hi_cid > loads[upto].lo_cid
+            && loads[gi].hi_cid > loads[gi].lo_cid
+            && loads[upto].lo_cid == loads[gi].lo_cid
+        {
+            upto += 1;
+        }
+        let b = &loads[gi..upto];
+        let bound_prev = b[0].lo_cid;
+        let carry: f64 = loads[..gi]
+            .iter()
+            .filter(|l| l.hi_cid > bound_prev && l.hi_cid > l.lo_cid)
+            .map(|l| {
+                let ov = l.hi_cid - bound_prev.max(l.lo_cid);
+                l.hits * ov as f64 / l.candidates.max(1) as f64
+            })
+            .sum();
+        let sum = scale * (b.iter().map(|l| l.hits).sum::<f64>() + carry);
+        let held = match budget_hits {
+            Some(h) if sum > h => {
+                let widest = if per_peak_claim {
+                    b.iter().map(|l| l.hits).fold(0.0, f64::max)
+                } else {
+                    0.0
+                };
+                let tail = CAND_CHUNK as f64 * max_overlapping_hits_per_cand(b, 1.0);
+                h.max(scale * widest) + scale * (tail + carry)
             }
-        })
-        .fold(0.0, f64::max)
+            _ => sum,
+        };
+        if held > peak {
+            peak = held;
+        }
+        gi = upto;
+    }
+    peak
 }
 
 impl Footprint {
@@ -2694,14 +5370,99 @@ fn footprint_ceiling(cfg: &ExtractConfig, estimate: f64) -> Option<(f64, String)
         Some(v) => Some((v * GIB, format!("extract.max_footprint_gib ({v} GiB)"))),
         None if estimate < FOOTPRINT_AUTO_FLOOR_GIB * GIB => None,
         None => crate::memlog::total_memory().map(|b| {
+            let chains = crate::sched::chains_in_flight();
+            let share = b as f64 / chains as f64;
+            let note = if chains > 1 {
+                format!(", share of {chains} chains in flight")
+            } else {
+                String::new()
+            };
             (
-                b as f64,
+                share,
                 format!(
-                    "this machine's memory ({:.1} GiB; extract.max_footprint_gib unset)",
+                    "this machine's memory ({:.1} GiB{note}; extract.max_footprint_gib unset)",
                     b as f64 / GIB
                 ),
             )
         }),
+    }
+}
+
+/// Dynamic step-down of `windows_in_flight` (`16 -> 8 -> 4 -> 2 -> 1`) under a tight memory
+/// budget before hitting the `0.5 GiB` hit-store floor (`EI-05`). Never overrides an explicit
+/// `extract.windows_in_flight`.
+fn effective_windows_in_flight(
+    cfg: &ExtractConfig,
+    base_in_flight: usize,
+    loads: &[WindowLoad],
+    loaded: f64,
+    memory: Option<f64>,
+    per_peak_claim: bool,
+) -> usize {
+    if cfg.windows_in_flight.is_some() {
+        return base_in_flight;
+    }
+    let Some(budget) = memory else {
+        return base_in_flight;
+    };
+    let headroom = budget - loaded;
+    let tail = FOOTPRINT_UNDERREAD * CAND_CHUNK as f64 * max_overlapping_hits_per_cand(loads, 1.0);
+    let fits = |w: usize| -> bool {
+        let hits = resident_hits_of(loads, true, w, None, per_peak_claim, FOOTPRINT_UNDERREAD);
+        (hits + tail) * FOOTPRINT_HIT_BYTES <= headroom
+    };
+    let mut cur = base_in_flight.max(1);
+    if fits(cur) {
+        return cur;
+    }
+    for cand in [16usize, 8, 4, 2, 1] {
+        if cand >= cur {
+            continue;
+        }
+        cur = cand;
+        if fits(cur) {
+            return cur;
+        }
+    }
+    cur
+}
+
+const SEEN_SCALE_MIN_EST_HITS: f64 = 100_000.0;
+const SEEN_SCALE_MAX: f64 = 8.0;
+const SEEN_SCALE_ALPHA_UP: f64 = 0.50;
+const SEEN_SCALE_ALPHA_DOWN: f64 = 0.25;
+
+/// Asymmetric EWMA tracker for observed-to-estimated hit-count ratio (`EI-05`).
+struct ScaleTracker {
+    prior: f64,
+    scale: Option<f64>,
+}
+
+impl ScaleTracker {
+    fn new(prior: f64) -> Self {
+        Self { prior, scale: None }
+    }
+
+    fn current(&self) -> f64 {
+        self.scale.unwrap_or(self.prior).max(1.0)
+    }
+
+    fn observe(&mut self, est_hits: f64, actual_hits: u64) {
+        if est_hits < SEEN_SCALE_MIN_EST_HITS {
+            return;
+        }
+        let r = (actual_hits as f64 / est_hits).clamp(1.0, SEEN_SCALE_MAX);
+        self.scale = Some(match self.scale {
+            None => r,
+            Some(s) => {
+                let alpha = if r > s {
+                    SEEN_SCALE_ALPHA_UP
+                } else {
+                    SEEN_SCALE_ALPHA_DOWN
+                };
+                alpha * r + (1.0 - alpha) * s
+            }
+        });
     }
 }
 
@@ -2748,12 +5509,18 @@ const MEMORY_BUDGET_AUTO_SHARE: f64 = crate::sched::AUTO_MEMORY_FRACTION;
 /// `"auto"`: the budget is the process's extractions together, so this extraction takes its
 /// share of the run-experiment chains and the `groups.parallel` bands in flight. `"auto"` is
 /// [`MEMORY_BUDGET_AUTO_SHARE`] of what the process holds plus what the system (or its
-/// cgroup) still has, the machine's memory where that cannot be read. `None` when off, or
-/// `"auto"` with no reading.
+/// cgroup) still has (clamped to `total_memory()`), the machine's memory where that cannot
+/// be read. `None` when off, or `"auto"` with no reading.
 fn memory_budget(cfg: &ExtractConfig, sibling_bands: usize) -> Option<(f64, bool)> {
-    let countable = || match crate::sched::memory_reading() {
-        Some(m) => Some(m.resident.saturating_add(m.available)),
-        None => crate::memlog::total_memory(),
+    let countable = || {
+        let total = crate::memlog::total_memory();
+        match crate::sched::host_memory_reading() {
+            Some(m) => {
+                let sum = m.resident.saturating_add(m.available);
+                Some(total.map_or(sum, |t| sum.min(t)))
+            }
+            None => total,
+        }
     };
     memory_budget_of(
         cfg.memory_budget_gib,
@@ -2778,35 +5545,109 @@ fn memory_budget_of(
     }
 }
 
-/// What the extraction holds before it probes a peak, in payload bytes: the library, the
-/// MS2 and MS1 spectra, the RT and 1/K0 windows and the allowlist. Spectra lent to several
-/// bands are counted by each, which errs towards a smaller hit budget.
+/// Bounded row groups in flight for chromatogram writers (`EI-07`), shared across chains
+/// and bands in flight on all modes (3D, 4D, and ZT Scan).
+fn chrom_in_flight(sibling_bands: usize) -> usize {
+    let denom = (crate::sched::chains_in_flight() * sibling_bands.max(1)).max(1);
+    (4 / denom).max(1)
+}
+
+struct LoadedBytesCtx<'a, M: Ms1View + ?Sized> {
+    lib: &'a Library,
+    shared_library: bool,
+    ms2_capacity_bytes: usize,
+    ms2_lent: bool,
+    ms2_extra_bytes: usize,
+    ms2_scan_count: usize,
+    ms1: &'a M,
+    ms1_lent: bool,
+    sibling_bands: usize,
+    win: &'a RtWindows,
+    restrict: Option<&'a CandMask>,
+    q1_dec: Option<&'a crate::stages::q1dec::Q1Dec>,
+    q1f_grid: Option<&'a q1frag::Q1Grid>,
+    fidx: Option<&'a FragIndex>,
+    grid_windows_bytes: usize,
+    has_rt_scan: bool,
+    writer_flight_bytes: usize,
+    local_index_slots_bytes: usize,
+}
+
+/// Full resident-memory accounting before probing begins (`EI-05`), using allocated `Vec`
+/// capacities (`bytes_of_cap`).
+fn loaded_bytes_full<M: Ms1View + ?Sized>(ctx: LoadedBytesCtx<'_, M>) -> f64 {
+    use crate::memlog::bytes_of_cap;
+    let bands = ctx.sibling_bands.max(1);
+    let chains = crate::sched::chains_in_flight();
+    let lib_bytes = if ctx.shared_library {
+        ctx.lib.resident_bytes() / chains
+    } else {
+        ctx.lib.resident_bytes()
+    };
+    let ms2_bytes = if ctx.ms2_lent {
+        ctx.ms2_capacity_bytes / bands
+    } else {
+        ctx.ms2_capacity_bytes
+    } + ctx.ms2_extra_bytes;
+    let ms1_bytes = if ctx.ms1_lent {
+        ctx.ms1.capacity_bytes() / bands
+    } else {
+        ctx.ms1.capacity_bytes()
+    };
+    let windows = ctx.win.capacity_bytes();
+    let mask = ctx.restrict.map_or(0, |m| bytes_of_cap(&m.bits));
+    let q1 = ctx.q1_dec.map_or(0, |d| d.resident_bytes()) + ctx.q1f_grid.map_or(0, |g| g.bytes());
+    let fidx = ctx.fidx.map_or(0, |f| f.resident_bytes());
+    let rt_scan = if ctx.has_rt_scan {
+        ctx.ms2_scan_count
+            .saturating_mul(std::mem::size_of::<f64>())
+    } else {
+        0
+    };
+    (lib_bytes
+        + ms2_bytes
+        + ms1_bytes
+        + windows
+        + mask
+        + q1
+        + fidx
+        + ctx.grid_windows_bytes
+        + rt_scan
+        + ctx.writer_flight_bytes
+        + ctx.local_index_slots_bytes) as f64
+}
+
+/// Legacy 7-arg wrapper kept for `q1_tests.rs`.
+#[cfg(test)]
 fn loaded_bytes(
     lib: &Library,
     scans: &[Ms2Scan],
     ms1: &[Ms1Scan],
     win: &RtWindows,
     restrict: Option<&CandMask>,
+    q1_dec: Option<&crate::stages::q1dec::Q1Dec>,
+    q1f_grid: Option<&q1frag::Q1Grid>,
 ) -> f64 {
-    use crate::memlog::bytes_of;
-    let ms2: usize = scans
-        .iter()
-        .map(|s| bytes_of(&s.peaks) + s.im.as_deref().map_or(0, bytes_of))
-        .sum::<usize>()
-        + bytes_of(scans);
-    let ms1: usize = ms1
-        .iter()
-        .map(|s| bytes_of(&s.mz) + bytes_of(&s.intensity) + s.im.as_deref().map_or(0, bytes_of))
-        .sum::<usize>()
-        + bytes_of(ms1);
-    let windows = bytes_of(&win.rt_cal)
-        + bytes_of(&win.rt_lo)
-        + bytes_of(&win.rt_hi)
-        + win.im_lo.as_deref().map_or(0, bytes_of)
-        + win.im_hi.as_deref().map_or(0, bytes_of)
-        + win.im_cal.as_deref().map_or(0, bytes_of);
-    let mask = restrict.map_or(0, |m| bytes_of(&m.bits));
-    (lib.resident_bytes() + ms2 + ms1 + windows + mask) as f64
+    loaded_bytes_full(LoadedBytesCtx {
+        lib,
+        shared_library: false,
+        ms2_capacity_bytes: Ms2View::Scans(scans).capacity_bytes(),
+        ms2_lent: false,
+        ms2_extra_bytes: 0,
+        ms2_scan_count: scans.len(),
+        ms1,
+        ms1_lent: false,
+        sibling_bands: 1,
+        win,
+        restrict,
+        q1_dec,
+        q1f_grid,
+        fidx: None,
+        grid_windows_bytes: 0,
+        has_rt_scan: false,
+        writer_flight_bytes: 0,
+        local_index_slots_bytes: 0,
+    })
 }
 
 /// The isolation-window groups remedy, which the refusals below name only on spectra without
@@ -3005,19 +5846,195 @@ fn apply_claim(
     }
 }
 
+const RT_SLAB_SAMPLE: usize = 256;
+const RT_SLAB_MIN_SCANS: usize = 32;
+const RT_SLAB_F_THRESHOLD: f64 = 0.35;
+const RT_SLAB_MIN_BUCKETS: usize = 4;
+const RT_SLAB_MAX_BUCKETS: usize = 32;
+
+/// Recall-safe inclusive 1/K0 bounds observed across every peak of `ids` in `scans` (`EI-08`).
+/// Returns `None` if `ids` is empty, ANY scan lacks per-peak 1/K0 (`im.is_none()`), or ANY
+/// peak 1/K0 value is `NaN`. Never reads nominal `IsolationWindow::im_lower`/`im_upper`.
+fn observed_slot_im<S: Ms2Source + ?Sized>(scans: &S, ids: &[usize]) -> Option<(f64, f64)> {
+    if ids.is_empty() {
+        return None;
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &si in ids {
+        let im = scans.im(si)?;
+        for v in im.iter() {
+            if v.is_nan() {
+                return None;
+            }
+            let vf = v as f64;
+            if vf < lo {
+                lo = vf;
+            }
+            if vf > hi {
+                hi = vf;
+            }
+        }
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// Partition `ids` into adaptive contiguous RT slabs (`B` in `4..=32`) when mean candidate
+/// RT coverage `f_rt < 0.35` and `ids` has at least 32 finite monotonically non-decreasing
+/// scan times (`EI-08`). Returns empty `Vec` when a single unfiltered/slot-wide index is better.
+fn plan_rt_slabs<S: Ms2Source + ?Sized>(
+    ids: &[usize],
+    scans: &S,
+    lo: u32,
+    hi: u32,
+    filter: &LocalWindowFilter<'_>,
+    restrict: Option<&CandMask>,
+) -> Vec<(std::ops::Range<usize>, (f64, f64))> {
+    if ids.len() < RT_SLAB_MIN_SCANS || hi <= lo {
+        return Vec::new();
+    }
+    let mut prev = scans.rt(ids[0]);
+    if !prev.is_finite() {
+        return Vec::new();
+    }
+    for &si in &ids[1..] {
+        let cur = scans.rt(si);
+        if !cur.is_finite() || cur < prev {
+            return Vec::new();
+        }
+        prev = cur;
+    }
+    let rt_lo = scans.rt(ids[0]);
+    let rt_hi = prev;
+    let span = rt_hi - rt_lo;
+    if !(span > 0.0 && span.is_finite()) {
+        return Vec::new();
+    }
+    let n_cand = (hi - lo) as usize;
+    let stride = n_cand.div_ceil(RT_SLAB_SAMPLE).max(1);
+    let mut frac_sum = 0.0f64;
+    let mut sampled = 0usize;
+    for c in (lo..hi).step_by(stride) {
+        if restrict.is_some_and(|m| !m.contains(c)) || !filter.admits_im(c) {
+            continue;
+        }
+        let (eff_lo, eff_hi) = filter.effective_rt_bounds(c);
+        let frac = if !eff_lo.is_finite() || !eff_hi.is_finite() {
+            1.0
+        } else {
+            let ov = (eff_hi.min(rt_hi) - eff_lo.max(rt_lo)).max(0.0);
+            (ov / span).clamp(0.0, 1.0)
+        };
+        frac_sum += frac;
+        sampled += 1;
+    }
+    if sampled == 0 {
+        return Vec::new();
+    }
+    let f_rt = frac_sum / sampled as f64;
+    if f_rt >= RT_SLAB_F_THRESHOLD {
+        return Vec::new();
+    }
+    let b = ((1.0 / f_rt.max(1.0 / RT_SLAB_MAX_BUCKETS as f64)).round() as usize)
+        .clamp(RT_SLAB_MIN_BUCKETS, RT_SLAB_MAX_BUCKETS)
+        .min(ids.len() / 8)
+        .max(RT_SLAB_MIN_BUCKETS);
+    let mut out = Vec::with_capacity(b);
+    for k in 0..b {
+        let a = k * ids.len() / b;
+        let z = (k + 1) * ids.len() / b;
+        if z > a {
+            out.push((a..z, (scans.rt(ids[a]), scans.rt(ids[z - 1]))));
+        }
+    }
+    out
+}
+
+/// Conditional bin-only hoist shared across `>= 16` tasks of one window group (`EI-19`).
+struct PrecomputedBins {
+    scan_offs: Vec<usize>,
+    bins: Vec<u32>,
+}
+
+impl PrecomputedBins {
+    fn build<S: Ms2Source + ?Sized>(
+        ids: &[usize],
+        scans: &S,
+        mass_off: &MassOffset,
+        bins_geo: &LogBins,
+    ) -> Self {
+        let mut scan_offs = Vec::with_capacity(ids.len() + 1);
+        scan_offs.push(0);
+        let mut total = 0usize;
+        for &si in ids {
+            total += scans.peaks(si).len();
+            scan_offs.push(total);
+        }
+        let mut bins = vec![0u32; total];
+        let mut slices: Vec<&mut [u32]> = Vec::with_capacity(ids.len());
+        let mut rest: &mut [u32] = &mut bins;
+        for w in scan_offs.windows(2) {
+            let len = w[1] - w[0];
+            let (head, tail) = rest.split_at_mut(len);
+            slices.push(head);
+            rest = tail;
+        }
+        let use_grid = mass_off.grid_mz.len() >= 2;
+        let scalar_factor = 1.0 + mass_off.scalar_ppm * 1e-6;
+        slices
+            .into_par_iter()
+            .zip(ids.par_iter())
+            .for_each(|(dst, &si)| {
+                let pks = scans.peaks(si);
+                let mut g_idx = 0usize;
+                match pks {
+                    ScanPeaks::AoS(ps) => {
+                        for (j, p) in ps.iter().enumerate() {
+                            let mz = p.mz as f64;
+                            let factor = if use_grid {
+                                factor_at_cursor(mass_off, mz, &mut g_idx)
+                            } else {
+                                scalar_factor
+                            };
+                            dst[j] = bins_geo.bin(mz / factor) as u32;
+                        }
+                    }
+                    ScanPeaks::SoA { mz, .. } => {
+                        for (j, &m) in mz.iter().enumerate() {
+                            let mzf = m as f64;
+                            let factor = if use_grid {
+                                factor_at_cursor(mass_off, mzf, &mut g_idx)
+                            } else {
+                                scalar_factor
+                            };
+                            dst[j] = bins_geo.bin(mzf / factor) as u32;
+                        }
+                    }
+                }
+            });
+        Self { scan_offs, bins }
+    }
+
+    #[inline]
+    fn scan_bins(&self, idx: usize) -> &[u32] {
+        &self.bins[self.scan_offs[idx]..self.scan_offs[idx + 1]]
+    }
+}
+
 /// One probing task of the streamed accumulation: the scans of one window against the
 /// candidates of one sub-range `[lo, hi)`.
-#[derive(Clone, Copy)]
-struct ProbeTask<'a> {
+struct ProbeTask<'a, S: Ms2Source + ?Sized> {
     ids: &'a [usize],
-    scans: &'a [Ms2Scan],
+    scans: &'a S,
     guard: Guard<'a>,
     mass_off: &'a MassOffset,
     cfg: &'a ExtractConfig,
     restrict: Option<&'a CandMask>,
     /// The whole-library bin geometry the index `run` is handed was built with.
     bins: &'a LogBins,
+    #[cfg(test)]
     lo: u32,
+    #[cfg(test)]
     hi: u32,
     /// Collect each peak's claimants before handing them out: needed by a per-peak claim
     /// only. Without one every match is pushed as the probe reports it, which reorders hits
@@ -3026,12 +6043,236 @@ struct ProbeTask<'a> {
     per_peak: bool,
 }
 
-impl ProbeTask<'_> {
-    /// Probe every peak of the task's scans through `ix` and return the task's hits grouped
-    /// by candidate. Generic over the index so the production [`LocalIndex`] and the
-    /// reference [`NarrowedProbe`] run the same code, monomorphised, with nothing but the
-    /// index between them.
-    fn run<I: BinnedProbe>(&self, ix: &mut I) -> HitStore {
+impl<S: Ms2Source + ?Sized> Clone for ProbeTask<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: Ms2Source + ?Sized> Copy for ProbeTask<'_, S> {}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn probe_peak_no_per_peak<I: BinnedProbe, F: FnMut(u32) -> bool>(
+    ix: &mut I,
+    q_mz: f64,
+    bin: u32,
+    hs: u32,
+    inten: f32,
+    obs_mz: f32,
+    sim: Option<ScanIm<'_>>,
+    j: usize,
+    restrict: Option<&CandMask>,
+    buckets: &mut BucketedHits,
+    mut admits: F,
+) {
+    let mut him_opt: Option<u16> = if sim.is_none() { Some(0) } else { None };
+    ix.probe_binned(q_mz, bin, |cid, _pmz, _pint, frag| {
+        if restrict.is_some_and(|s| !s.contains(cid)) {
+            return;
+        }
+        if !admits(cid) {
+            return;
+        }
+        let im = *him_opt.get_or_insert_with(|| peak_hit_im(sim, j));
+        buckets.push(
+            cid,
+            Hit {
+                scan: hs,
+                frag,
+                inten,
+                obs_mz,
+                im,
+            },
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_scan_no_per_peak<I: BinnedProbe>(
+    ix: &mut I,
+    pks: ScanPeaks<'_>,
+    setup: &[(f64, u32)],
+    pre_bins: Option<&[u32]>,
+    mass_off: &MassOffset,
+    use_grid: bool,
+    scalar_factor: f64,
+    hs: u32,
+    rt: f64,
+    sim: Option<ScanIm<'_>>,
+    gim: Option<ScanIm<'_>>,
+    guard: Guard<'_>,
+    restrict: Option<&CandMask>,
+    buckets: &mut BucketedHits,
+) {
+    let n_peaks = pks.len();
+    let pad = guard.pad;
+    let has_pad = pad > 0.0;
+    let mut g_idx = 0usize;
+    macro_rules! for_each_peak {
+        (|$j:ident, $q_mz:ident, $bin:ident| $body:block) => {
+            if let Some(sb) = pre_bins {
+                for $j in 0..n_peaks {
+                    let mz = pks.mz($j) as f64;
+                    let factor = if use_grid {
+                        factor_at_cursor(mass_off, mz, &mut g_idx)
+                    } else {
+                        scalar_factor
+                    };
+                    let $q_mz = mz / factor;
+                    let $bin = sb[$j];
+                    $body
+                }
+            } else {
+                for ($j, &($q_mz, $bin)) in setup.iter().enumerate() {
+                    $body
+                }
+            }
+        };
+    }
+    match (guard.win.bounds(), gim, has_pad) {
+        (WindowBounds::D3(d3), _, false) => {
+            for_each_peak!(|j, q_mz, bin| {
+                probe_peak_no_per_peak(
+                    ix,
+                    q_mz,
+                    bin,
+                    hs,
+                    pks.intensity(j),
+                    pks.mz(j),
+                    sim,
+                    j,
+                    restrict,
+                    buckets,
+                    |cid| {
+                        let [rlo, rhi] = d3[cid as usize];
+                        !(rt < rlo || rt > rhi)
+                    },
+                );
+            });
+        }
+        (WindowBounds::D4(d4), None, false) => {
+            for_each_peak!(|j, q_mz, bin| {
+                probe_peak_no_per_peak(
+                    ix,
+                    q_mz,
+                    bin,
+                    hs,
+                    pks.intensity(j),
+                    pks.mz(j),
+                    sim,
+                    j,
+                    restrict,
+                    buckets,
+                    |cid| {
+                        let b = d4[cid as usize];
+                        !(rt < b.rt_lo || rt > b.rt_hi)
+                    },
+                );
+            });
+        }
+        (WindowBounds::D4(d4), Some(im_slice), false) => {
+            for_each_peak!(|j, q_mz, bin| {
+                let pim = im_slice.get(j);
+                probe_peak_no_per_peak(
+                    ix,
+                    q_mz,
+                    bin,
+                    hs,
+                    pks.intensity(j),
+                    pks.mz(j),
+                    sim,
+                    j,
+                    restrict,
+                    buckets,
+                    |cid| {
+                        let b = d4[cid as usize];
+                        !(rt < b.rt_lo || rt > b.rt_hi || pim < b.im_lo || pim > b.im_hi)
+                    },
+                );
+            });
+        }
+        (WindowBounds::D3(d3), _, true) => {
+            for_each_peak!(|j, q_mz, bin| {
+                probe_peak_no_per_peak(
+                    ix,
+                    q_mz,
+                    bin,
+                    hs,
+                    pks.intensity(j),
+                    pks.mz(j),
+                    sim,
+                    j,
+                    restrict,
+                    buckets,
+                    |cid| {
+                        let [rlo, rhi] = d3[cid as usize];
+                        !(rt < rlo - pad || rt > rhi + pad)
+                    },
+                );
+            });
+        }
+        (WindowBounds::D4(d4), None, true) => {
+            for_each_peak!(|j, q_mz, bin| {
+                probe_peak_no_per_peak(
+                    ix,
+                    q_mz,
+                    bin,
+                    hs,
+                    pks.intensity(j),
+                    pks.mz(j),
+                    sim,
+                    j,
+                    restrict,
+                    buckets,
+                    |cid| {
+                        let b = d4[cid as usize];
+                        !(rt < b.rt_lo - pad || rt > b.rt_hi + pad)
+                    },
+                );
+            });
+        }
+        (WindowBounds::D4(d4), Some(im_slice), true) => {
+            for_each_peak!(|j, q_mz, bin| {
+                let pim = im_slice.get(j);
+                probe_peak_no_per_peak(
+                    ix,
+                    q_mz,
+                    bin,
+                    hs,
+                    pks.intensity(j),
+                    pks.mz(j),
+                    sim,
+                    j,
+                    restrict,
+                    buckets,
+                    |cid| {
+                        let b = d4[cid as usize];
+                        !(rt < b.rt_lo - pad
+                            || rt > b.rt_hi + pad
+                            || pim < b.im_lo
+                            || pim > b.im_hi)
+                    },
+                );
+            });
+        }
+    }
+}
+
+impl<S: Ms2Source + ?Sized> ProbeTask<'_, S> {
+    /// Probe every peak of `self.ids` through `ix` and append admitted `(cid, hit)` pairs into
+    /// `buckets` (`EI-18`, `EI-19`).
+    #[allow(clippy::too_many_arguments)]
+    fn run_into<I: BinnedProbe>(
+        &self,
+        ix: &mut I,
+        buckets: &mut BucketedHits,
+        claimants: &mut Vec<(u32, u16, f32)>,
+        trace_only: &mut Vec<(u32, u16)>,
+        setup: &mut Vec<(f64, u32)>,
+        pre_bins: Option<&PrecomputedBins>,
+        scan_slice_offset: usize,
+    ) {
         let ProbeTask {
             ids,
             scans,
@@ -3040,112 +6281,112 @@ impl ProbeTask<'_> {
             cfg,
             restrict,
             bins,
-            lo,
-            hi,
             per_peak,
+            ..
         } = *self;
-        // Flat `(cid, hit)` pairs in probe order, grouped by candidate at the end of
-        // the task with a stable counting sort. The task-local `HashMap<u32,
-        // Vec<Hit>>` this replaces was one of the two populations of medium heap
-        // blocks that exhausted the mapping table.
-        let mut flat_cid: Vec<u32> = Vec::new();
-        let mut flat_hit: Vec<Hit> = Vec::new();
-        let mut claimants: Vec<(u32, u16, f32)> = Vec::new();
-        // The peak's candidates in a trace pad only (`Guard::pads`): empty without a pad.
-        let mut trace_only: Vec<(u32, u16)> = Vec::new();
-        // One scan's `(q_mz, bin)`, refilled per scan and reused. A few KB at 300-2000
-        // peaks a scan, task-local, so it is not the per-window buffer that the comment in
-        // `accumulate_groups` records as tried and reverted: nothing
-        // is shared, nothing is filled before the pool starts, and no thread waits.
-        //
-        // It still pays, with exactly the same number of `ln()` calls the probe made
-        // per peak, because a separate pass takes the `ln()` off the dependency chain
-        // that the bin-cache load and then the posting loads hang from. Measured over
-        // rayon at this task shape (`tests/bench_fragindex.rs` `bench_wall`, 32
-        // threads, min of 9, two independent passes): -11.7 / -6.4% on the default
-        // shape, -15.1 / -17.9% with smaller windows, -17.4 / -18.6% with one wide
-        // window in the batch. Single thread, sorted production-shaped peaks
-        // (`bench_probe`): -9.1 / -12.7 / -6.7% for a narrow / medium / wide
-        // candidate window.
-        //
-        // It carries `q_mz` and not just the bin so `factor_at` still runs ONCE per
-        // peak. That is free here and is not free for the caller: under
-        // `search_seed.mass_cal_loess` the offset is a ~74-point grid and `factor_at`
-        // is a binary search plus an interpolation, measured 8.3 ns/peak against
-        // 0.725 for the scalar default, and a bin-only scratch (which recomputes
-        // `q_mz` in the peak loop) turned that arm from -1.7% into +5.6%.
-        let mut setup: Vec<(f64, u32)> = Vec::new();
-        for &si in ids {
-            let scan = &scans[si];
-            // The 1/K0 the window test reads (`None` with the gate off or on a 3D scan), and
-            // the 1/K0 each hit carries.
-            let (gim, sim) = (guard.scan_im(scan), scan.im.as_deref());
-            let rt = scan.rt_seconds;
+        let use_grid = mass_off.grid_mz.len() >= 2;
+        let scalar_factor = 1.0 + mass_off.scalar_ppm * 1e-6;
+        for (i_in_ids, &si) in ids.iter().enumerate() {
+            let raw_im = scans.im(si);
+            let (gim, sim) = (guard.scan_im(raw_im), raw_im);
+            let rt = scans.rt(si);
             let hs = si as u32;
-            setup.clear();
-            setup.extend(scan.peaks.iter().map(|p| {
-                let mz = p.mz as f64;
-                let q = mz / mass_off.factor_at(mz);
-                (q, bins.bin(q) as u32)
-            }));
-            for (j, (peak, &(q_mz, bin))) in scan.peaks.iter().zip(&setup).enumerate() {
-                let pim = gim.map(|v| v[j]);
+            let pks = scans.peaks(si);
+            let scan_pre_bins = pre_bins.map(|pb| pb.scan_bins(scan_slice_offset + i_in_ids));
+            if scan_pre_bins.is_none() {
+                setup.clear();
+                let mut g_idx = 0usize;
+                match pks {
+                    ScanPeaks::AoS(ps) => {
+                        setup.extend(ps.iter().map(|p| {
+                            let mz = p.mz as f64;
+                            let factor = if use_grid {
+                                factor_at_cursor(mass_off, mz, &mut g_idx)
+                            } else {
+                                scalar_factor
+                            };
+                            let q = mz / factor;
+                            (q, bins.bin(q) as u32)
+                        }));
+                    }
+                    ScanPeaks::SoA { mz, .. } => {
+                        setup.extend(mz.iter().map(|&m| {
+                            let mzf = m as f64;
+                            let factor = if use_grid {
+                                factor_at_cursor(mass_off, mzf, &mut g_idx)
+                            } else {
+                                scalar_factor
+                            };
+                            let q = mzf / factor;
+                            (q, bins.bin(q) as u32)
+                        }));
+                    }
+                }
+            }
+            if !per_peak {
+                probe_scan_no_per_peak(
+                    ix,
+                    pks,
+                    setup,
+                    scan_pre_bins,
+                    mass_off,
+                    use_grid,
+                    scalar_factor,
+                    hs,
+                    rt,
+                    sim,
+                    gim,
+                    guard,
+                    restrict,
+                    buckets,
+                );
+                continue;
+            }
+            let n_peaks = pks.len();
+            let mut g_idx = 0usize;
+            for j in 0..n_peaks {
+                let (q_mz, bin) = match scan_pre_bins {
+                    Some(sb) => {
+                        let mz = pks.mz(j) as f64;
+                        let factor = if use_grid {
+                            factor_at_cursor(mass_off, mz, &mut g_idx)
+                        } else {
+                            scalar_factor
+                        };
+                        (mz / factor, sb[j])
+                    }
+                    None => setup[j],
+                };
+                let pim = gim.map(|v| v.get(j));
+                let inten = pks.intensity(j);
+                let obs_mz = pks.mz(j);
+                claimants.clear();
+                trace_only.clear();
+                ix.probe_binned(q_mz, bin, |cid, _pmz, pint, frag| {
+                    if restrict.is_some_and(|s| !s.contains(cid)) {
+                        return;
+                    }
+                    match guard.classify(cid as usize, rt, pim) {
+                        WindowHit::Reject => {}
+                        WindowHit::Inside => claimants.push((cid, frag, pint)),
+                        WindowHit::Pad => trace_only.push((cid, frag)),
+                    }
+                });
+                if trace_only.is_empty() && claimants.is_empty() {
+                    continue;
+                }
                 let him = peak_hit_im(sim, j);
-                let inten = peak.intensity;
-                let obs_mz = peak.mz;
-                if !per_peak {
-                    // What `apply_claim` hands out without a claim, pushed as it is found.
-                    ix.probe_binned(q_mz, bin, |cid, _pmz, _pint, frag| {
-                        let c = cid as usize;
-                        if !guard.admits(c, rt, pim) && !guard.pads(c, rt, pim) {
-                            return;
-                        }
-                        if restrict.is_some_and(|s| !s.contains(cid)) {
-                            return;
-                        }
-                        flat_cid.push(cid);
-                        flat_hit.push(Hit {
+                for &(cid, frag) in trace_only.iter() {
+                    buckets.push(
+                        cid,
+                        Hit {
                             scan: hs,
                             frag,
                             inten,
                             obs_mz,
                             im: him,
-                        });
-                    });
-                    continue;
-                }
-                claimants.clear();
-                trace_only.clear();
-                ix.probe_binned(q_mz, bin, |cid, _pmz, pint, frag| {
-                    let c = cid as usize;
-                    let inside = guard.admits(c, rt, pim);
-                    if !inside && !guard.pads(c, rt, pim) {
-                        return;
-                    }
-                    // The allowlist is applied here, before the claim, exactly where the
-                    // serial path applies it: a candidate outside the list neither
-                    // collects hits nor competes for a shared peak.
-                    if let Some(s) = restrict {
-                        if !s.contains(cid) {
-                            return;
-                        }
-                    }
-                    if inside {
-                        claimants.push((cid, frag, pint));
-                    } else {
-                        trace_only.push((cid, frag));
-                    }
-                });
-                // Peaks in a trace pad only: full intensity, no claim.
-                for &(cid, frag) in &trace_only {
-                    flat_cid.push(cid);
-                    flat_hit.push(Hit {
-                        scan: hs,
-                        frag,
-                        inten,
-                        obs_mz,
-                        im: him,
-                    });
+                        },
+                    );
                 }
                 if claimants.is_empty() {
                     continue;
@@ -3157,23 +6398,50 @@ impl ProbeTask<'_> {
                     obs_mz,
                     im: him,
                 };
-                apply_claim(cfg.peak_claim, &claimants, hit, |cid, h| {
-                    flat_cid.push(cid);
-                    flat_hit.push(h);
+                apply_claim(cfg.peak_claim, claimants, hit, |cid, h| {
+                    buckets.push(cid, h);
                 });
             }
         }
-        let (cids, offs) = group_hits_by_candidate(lo, hi, &mut flat_cid, &mut flat_hit);
-        drop(flat_cid);
-        // Not shrunk: the buffer's doubling slack is the same slack the per-candidate
-        // vectors carried, and `shrink_to_fit` here measured 2,520-2,560 MB of peak
-        // RSS against 2,456-2,505 MB without it on the AIF fixture, i.e. its copy
-        // costs more than the slack it returns.
-        HitStore {
-            cids,
-            offs,
-            hits: flat_hit,
+    }
+
+    /// Probe every peak of the task's scans through `ix` and return the task's hits grouped
+    /// by candidate (via the production [`BucketedHits`] path).
+    #[cfg(test)]
+    fn run<I: BinnedProbe>(&self, ix: &mut I) -> HitStore {
+        let mut buckets = BucketedHits::new(self.lo, self.hi);
+        let mut claimants: Vec<(u32, u16, f32)> = Vec::new();
+        let mut trace_only: Vec<(u32, u16)> = Vec::new();
+        let mut setup: Vec<(f64, u32)> = Vec::new();
+        self.run_into(
+            ix,
+            &mut buckets,
+            &mut claimants,
+            &mut trace_only,
+            &mut setup,
+            None,
+            0,
+        );
+        let parts = buckets.into_stores();
+        if parts.is_empty() {
+            return HitStore::default();
         }
+        if parts.len() == 1 {
+            return parts.into_iter().next().expect("single part");
+        }
+        let n_cands: usize = parts.iter().map(|p| p.cids.len()).sum();
+        let n_hits: usize = parts.iter().map(|p| p.hits.len()).sum();
+        let mut cids = Vec::with_capacity(n_cands);
+        let mut offs = Vec::with_capacity(n_cands + 1);
+        offs.push(0);
+        let mut hits = Vec::with_capacity(n_hits);
+        for p in parts {
+            let base = hits.len();
+            cids.extend_from_slice(&p.cids);
+            offs.extend(p.offs[1..].iter().map(|&o| base + o));
+            hits.extend_from_slice(&p.hits);
+        }
+        HitStore { cids, offs, hits }
     }
 }
 
@@ -3194,11 +6462,11 @@ enum TaskProbe<'a> {
     Global(&'a FragIndex),
 }
 
+#[cfg(test)]
 impl TaskProbe<'_> {
     fn bins(&self) -> &LogBins {
         match self {
             TaskProbe::Local { bins, .. } => bins,
-            #[cfg(test)]
             TaskProbe::Global(idx) => idx.bins(),
         }
     }
@@ -3288,11 +6556,11 @@ struct HitBudget<'a> {
 /// Returns true when `flush` asked to stop (the chromatogram writer went away), and the
 /// call's [`HitBacklog`].
 #[allow(clippy::too_many_arguments)]
-fn accumulate_groups(
+fn accumulate_groups<S: Ms2Source + ?Sized>(
     probe: TaskProbe<'_>,
     sibling_bands: usize,
     groups: &[WinGroup],
-    scans: &[Ms2Scan],
+    scans: &S,
     guard: Guard<'_>,
     mass_off: &MassOffset,
     cfg: &ExtractConfig,
@@ -3364,8 +6632,8 @@ fn accumulate_groups(
     let mut units: Vec<(u32, u32, bool)> = Vec::with_capacity(n_sub);
     for k in 0..n_sub {
         let (s, e) = sub_bounds(k);
-        let pieces = match piece_hits {
-            Some(ph) if !per_peak => {
+        let pieces = match (over, piece_hits) {
+            (Some(b), Some(ph)) if !per_peak => {
                 let sub_est: f64 = (0..groups.len())
                     .map(|gi| {
                         let g = &groups[gi];
@@ -3377,7 +6645,15 @@ fn accumulate_groups(
                         }
                     })
                     .sum();
-                ((sub_est / ph).ceil() as u64).clamp(1, (e - s).max(1) as u64)
+                let span = (e - s).max(1) as u64;
+                let raw_pieces = ((sub_est / ph).ceil() as u64).clamp(1, span);
+                let max_by_chunk = span.div_ceil(CAND_CHUNK as u64).max(1);
+                let chunk_est = sub_est / max_by_chunk as f64;
+                if chunk_est <= b.hits {
+                    raw_pieces.min(max_by_chunk)
+                } else {
+                    raw_pieces
+                }
             }
             _ => 1,
         };
@@ -3386,59 +6662,84 @@ fn accumulate_groups(
             units.push((cut(p), cut(p + 1), p + 1 == pieces));
         }
     }
-    // One task per (unit, window) pair that actually intersects, unit-major so the pool
-    // starts on the units that will be flushed first. `expected[u]` is how many windows
-    // must report before unit `u` is final.
-    //
-    // A task's index is a function of its candidate range alone, and the mobility slots of a
-    // diaPASEF window group share one m/z range, so 2-4 tasks would build the same index and
-    // hold it at once. Each distinct range of a unit gets one slot instead (the last element
-    // of a task): the first task to reach it builds the index, the others probe the same one,
-    // and the last to finish drops it, in whichever wave that is.
+    // Recall-safe observed 1/K0 bounds per group (computed only when IM gate is active).
+    let use_slot_im = guard.im_gate && guard.win.has_im();
+    let group_slot_im: Vec<Option<(f64, f64)>> = groups
+        .iter()
+        .map(|g| {
+            if use_slot_im {
+                observed_slot_im(scans, &g.scans)
+            } else {
+                None
+            }
+        })
+        .collect();
+    // Slot key: `(lo, hi, observed_slot_im_bits)`. Unshared slots (`slot_users[slot] == 1`)
+    // skip `Mutex`/`Arc` and stream adaptive RT slabs (`EI-08`); shared slots keep an `Arc`
+    // built once via `build_for_windows`.
+    type SlotKey = (u32, u32, Option<(u64, u64)>);
     let mut tasks: Vec<(usize, usize, u32, u32, usize)> = Vec::new();
     let mut task_est: Vec<f64> = Vec::new();
-    let mut slot_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut slot_ranges: Vec<SlotKey> = Vec::new();
     let mut slot_users: Vec<usize> = Vec::new();
     let mut expected: Vec<usize> = vec![0; units.len()];
+    let mut unit_spans: Vec<(usize, usize, f64)> = Vec::new();
     for (u, exp) in expected.iter_mut().enumerate() {
         let (s, e, _) = units[u];
         let first_slot = slot_ranges.len();
+        let u_start = tasks.len();
+        let mut u_est = 0.0f64;
         for (gi, g) in groups.iter().enumerate() {
             let (lo, hi) = (g.lo_cid.max(s), g.hi_cid.min(e));
             if hi > lo {
-                let slot = match slot_ranges[first_slot..]
-                    .iter()
-                    .position(|&r| r == (lo, hi))
-                {
+                let im_bits = group_slot_im[gi].map(|(a, b)| (a.to_bits(), b.to_bits()));
+                let key = (lo, hi, im_bits);
+                let slot = match slot_ranges[first_slot..].iter().position(|&r| r == key) {
                     Some(i) => first_slot + i,
                     None => {
-                        slot_ranges.push((lo, hi));
+                        slot_ranges.push(key);
                         slot_users.push(0);
                         slot_ranges.len() - 1
                     }
                 };
                 slot_users[slot] += 1;
+                let t_est = est(gi, lo, hi);
                 tasks.push((u, gi, lo, hi, slot));
-                task_est.push(est(gi, lo, hi));
+                task_est.push(t_est);
+                u_est += t_est;
                 *exp += 1;
             }
         }
+        if tasks.len() > u_start {
+            unit_spans.push((u_start, tasks.len(), u_est));
+        }
     }
-    // The waves: consecutive tasks whose estimates fit the budget (at least one task each),
-    // each probed and flushed before the next starts. Without the budget, one wave.
+    let mut shared_slot_idx: Vec<Option<usize>> = vec![None; slot_users.len()];
+    let mut shared_inits: Vec<usize> = Vec::new();
+    for (slot, &users) in slot_users.iter().enumerate() {
+        if users > 1 {
+            shared_slot_idx[slot] = Some(shared_inits.len());
+            shared_inits.push(users);
+        }
+    }
+    // Whole-unit aligned waves: cuts strictly between units so no partial unit or shared
+    // `Arc<LocalIndex>` ever crosses a wave barrier (`EI-14`).
     let mut waves: Vec<std::ops::Range<usize>> = Vec::new();
     match over {
         None => waves.push(0..tasks.len()),
         Some(b) => {
-            let (mut start, mut sum) = (0usize, 0.0f64);
-            for (i, &t) in task_est.iter().enumerate() {
-                if i > start && sum + t > b.hits {
-                    waves.push(start..i);
-                    (start, sum) = (i, 0.0);
+            let (mut wave_start, mut wave_sum) = (0usize, 0.0f64);
+            for &(u_start, _u_end, u_est) in &unit_spans {
+                if u_start > wave_start && wave_sum + u_est > b.hits {
+                    waves.push(wave_start..u_start);
+                    wave_start = u_start;
+                    wave_sum = 0.0;
                 }
-                sum += t;
+                wave_sum += u_est;
             }
-            waves.push(start..tasks.len());
+            if wave_start < tasks.len() {
+                waves.push(wave_start..tasks.len());
+            }
             info!(
                 estimated_hits = task_est.iter().sum::<f64>().round() as u64,
                 budget_hits = b.hits.round() as u64,
@@ -3449,12 +6750,6 @@ fn accumulate_groups(
             );
         }
     }
-    // (index, tasks still to probe it)
-    type Slot = std::sync::Mutex<(Option<std::sync::Arc<LocalIndex>>, usize)>;
-    let slots: Vec<Slot> = slot_users
-        .into_iter()
-        .map(|n| std::sync::Mutex::new((None, n)))
-        .collect();
     // Note on the per-peak setup `(peak.mz / mass_off.factor_at(peak.mz), bin_of(q_mz))`:
     // the tasks of one window each recompute it for every peak of the window, so a window
     // split into `t` tasks computes it `t` times. Hoisting it into a PER-WINDOW buffer,
@@ -3499,183 +6794,473 @@ fn accumulate_groups(
     // a shared slice; do not reach for `&mut` to get around that.
     // Capacity bytes handed off and not yet merged (`HitBacklog`): added by the worker before
     // it sends, taken off when the consumer moves the store into the accumulator.
+    // Conditional bin-only hoisting (`EI-19`): only when a group has `>= 16` tasks AND at most
+    // `8_000_000` peaks (capping side memory at <= 32 MB/group).
+    let mut group_task_count = vec![0usize; groups.len()];
+    for &(_, gi, _, _, _) in &tasks {
+        group_task_count[gi] += 1;
+    }
+    let pre_bins_by_group: Vec<Option<PrecomputedBins>> = match probe {
+        TaskProbe::Local { bins, .. } => (0..groups.len())
+            .map(|gi| {
+                if group_task_count[gi] < 16 {
+                    return None;
+                }
+                let total_peaks: usize = groups[gi]
+                    .scans
+                    .iter()
+                    .map(|&si| scans.peaks(si).len())
+                    .sum();
+                if total_peaks == 0 || total_peaks > 8_000_000 {
+                    return None;
+                }
+                Some(PrecomputedBins::build(
+                    &groups[gi].scans,
+                    scans,
+                    mass_off,
+                    bins,
+                ))
+            })
+            .collect(),
+        #[cfg(test)]
+        TaskProbe::Global(_) => (0..groups.len()).map(|_| None).collect(),
+    };
+    let pre_bins_by_group = &pre_bins_by_group;
     let waiting = std::sync::atomic::AtomicUsize::new(0);
     let waiting_max = std::sync::atomic::AtomicUsize::new(0);
     let largest_store = std::sync::atomic::AtomicUsize::new(0);
     let (waiting, waiting_max, largest_store) = (&waiting, &waiting_max, &largest_store);
     let stopped = {
-        let probe_range = |gi: usize, lo: u32, hi: u32, slot: usize| -> HitStore {
-            let task = ProbeTask {
-                ids: &groups[gi].scans,
-                scans,
-                guard,
-                mass_off,
-                cfg,
-                restrict,
-                bins: probe.bins(),
-                lo,
-                hi,
-                per_peak,
-            };
+        let is_local = matches!(probe, TaskProbe::Local { .. });
+        let build_slot = |gi: usize, lo: u32, hi: u32| -> std::sync::Arc<LocalIndex> {
             match probe {
-                // The task indexes its own sub-range: the postings the narrowed global
-                // index would have handed it, in the same order, and nothing else.
                 TaskProbe::Local {
                     lib,
                     bins,
                     tol_ppm,
                     stats,
                 } => {
-                    let ix = {
-                        let mut s = slots[slot].lock().expect("index slot");
-                        match &s.0 {
-                            Some(ix) => ix.clone(),
-                            None => {
-                                let ix = std::sync::Arc::new(LocalIndex::build(
-                                    lib, bins, tol_ppm, lo, hi, per_peak,
-                                ));
-                                stats.record(&ix);
-                                s.0 = Some(ix.clone());
-                                ix
-                            }
-                        }
+                    let spec = LocalIndexSpec {
+                        lib,
+                        bins,
+                        tol_ppm,
+                        cand_lo: lo,
+                        cand_hi: hi,
+                        with_intensity: per_peak,
                     };
-                    stats
-                        .tasks
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let store = task.run(&mut &*ix);
-                    {
-                        let mut s = slots[slot].lock().expect("index slot");
-                        s.1 -= 1;
-                        if s.1 == 0 {
-                            s.0 = None;
-                        }
-                    }
-                    stats.hits.fetch_add(
-                        store.hits.len() as u64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    store
+                    let filter = LocalWindowFilter {
+                        windows: guard.win,
+                        im_gate: guard.im_gate,
+                        pad: guard.pad,
+                        slot_im: group_slot_im[gi],
+                    };
+                    let restrict_keep = |c: u32| restrict.is_none_or(|m| m.contains(c));
+                    let ix = std::sync::Arc::new(LocalIndex::build_for_windows(
+                        spec,
+                        &filter,
+                        None,
+                        restrict_keep,
+                    ));
+                    stats.record(&ix);
+                    ix
                 }
                 #[cfg(test)]
-                TaskProbe::Global(idx) => task.run(&mut NarrowedProbe {
-                    idx,
-                    nw: idx.window_narrow(lo, hi),
-                }),
+                TaskProbe::Global(_) => unreachable!("BuildSlot is only spawned for Local probes"),
             }
         };
+        let probe_range = |gi: usize,
+                           lo: u32,
+                           hi: u32,
+                           shared_ix: Option<std::sync::Arc<LocalIndex>>|
+         -> Vec<HitStore> {
+            match probe {
+                TaskProbe::Local {
+                    lib,
+                    bins,
+                    tol_ppm,
+                    stats,
+                } => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let spec = LocalIndexSpec {
+                        lib,
+                        bins,
+                        tol_ppm,
+                        cand_lo: lo,
+                        cand_hi: hi,
+                        with_intensity: per_peak,
+                    };
+                    let filter = LocalWindowFilter {
+                        windows: guard.win,
+                        im_gate: guard.im_gate,
+                        pad: guard.pad,
+                        slot_im: group_slot_im[gi],
+                    };
+                    let restrict_keep = |c: u32| restrict.is_none_or(|m| m.contains(c));
+                    // `restrict` is already enforced by `build_for_windows` /
+                    // `for_each_rt_slab_for_windows`, so `ProbeTask` skips checking it per hit.
+                    let task = ProbeTask {
+                        ids: &groups[gi].scans,
+                        scans,
+                        guard,
+                        mass_off,
+                        cfg,
+                        restrict: None,
+                        bins,
+                        #[cfg(test)]
+                        lo,
+                        #[cfg(test)]
+                        hi,
+                        per_peak,
+                    };
+                    let pre_bins = pre_bins_by_group[gi].as_ref();
+                    let mut buckets = BucketedHits::new(lo, hi);
+                    let mut claimants: Vec<(u32, u16, f32)> = Vec::new();
+                    let mut trace_only: Vec<(u32, u16)> = Vec::new();
+                    let mut setup: Vec<(f64, u32)> = Vec::new();
+                    match shared_ix {
+                        None => {
+                            let slabs = plan_rt_slabs(task.ids, scans, lo, hi, &filter, restrict);
+                            if slabs.len() > 1 {
+                                let rt_slabs: Vec<(f64, f64)> =
+                                    slabs.iter().map(|&(_, r)| r).collect();
+                                let mut max_bytes = 0usize;
+                                let mut max_postings = 0u64;
+                                LocalIndex::for_each_rt_slab_for_windows(
+                                    spec,
+                                    &rt_slabs,
+                                    &filter,
+                                    restrict_keep,
+                                    |s, ix| {
+                                        max_bytes = max_bytes.max(ix.heap_bytes());
+                                        max_postings = max_postings.max(ix.len() as u64);
+                                        let slab_range = slabs[s].0.clone();
+                                        let slab_off = slab_range.start;
+                                        let sub_task = ProbeTask {
+                                            ids: &task.ids[slab_range],
+                                            ..task
+                                        };
+                                        sub_task.run_into(
+                                            &mut &ix,
+                                            &mut buckets,
+                                            &mut claimants,
+                                            &mut trace_only,
+                                            &mut setup,
+                                            pre_bins,
+                                            slab_off,
+                                        );
+                                    },
+                                );
+                                stats.builds.fetch_add(1, Relaxed);
+                                stats.postings.fetch_add(max_postings, Relaxed);
+                                stats.largest_bytes.fetch_max(max_bytes, Relaxed);
+                            } else {
+                                let ix = LocalIndex::build_for_windows(
+                                    spec,
+                                    &filter,
+                                    None,
+                                    restrict_keep,
+                                );
+                                stats.record(&ix);
+                                task.run_into(
+                                    &mut &ix,
+                                    &mut buckets,
+                                    &mut claimants,
+                                    &mut trace_only,
+                                    &mut setup,
+                                    pre_bins,
+                                    0,
+                                );
+                            }
+                            stats.tasks.fetch_add(1, Relaxed);
+                        }
+                        Some(ix) => {
+                            stats.tasks.fetch_add(1, Relaxed);
+                            task.run_into(
+                                &mut &*ix,
+                                &mut buckets,
+                                &mut claimants,
+                                &mut trace_only,
+                                &mut setup,
+                                pre_bins,
+                                0,
+                            );
+                        }
+                    }
+                    let parts = buckets.into_stores();
+                    let n_hits: u64 = parts.iter().map(|s| s.hits.len() as u64).sum();
+                    stats.hits.fetch_add(n_hits, Relaxed);
+                    parts
+                }
+                #[cfg(test)]
+                TaskProbe::Global(idx) => {
+                    let task = ProbeTask {
+                        ids: &groups[gi].scans,
+                        scans,
+                        guard,
+                        mass_off,
+                        cfg,
+                        restrict,
+                        bins: probe.bins(),
+                        lo,
+                        hi,
+                        per_peak,
+                    };
+                    vec![task.run(&mut NarrowedProbe {
+                        idx,
+                        nw: idx.window_narrow(lo, hi),
+                    })]
+                }
+            }
+        };
+        let build_slot = &build_slot;
         let probe_range = &probe_range;
+        let shared_slot_idx = &shared_slot_idx;
+        let shared_inits = &shared_inits;
+        enum WaveMsg {
+            Store(usize, usize, Vec<HitStore>),
+            SlotReady(usize, std::sync::Arc<LocalIndex>),
+            Panicked,
+        }
+        enum SlotState {
+            Unbuilt,
+            Building,
+            Ready(std::sync::Arc<LocalIndex>),
+            Done,
+        }
         // Stores wait here, keyed by `(unit, window)`, until their whole unit has reported.
         // `next_u` is the lowest unit not yet flushed, so the map's first keys are always
         // that unit's.
-        let mut pending: std::collections::BTreeMap<(usize, usize), HitStore> =
+        let mut pending: std::collections::BTreeMap<(usize, usize), Vec<HitStore>> =
             std::collections::BTreeMap::new();
         let mut arrived: Vec<usize> = vec![0; units.len()];
         let mut next_u = 0usize;
         let mut stopped = false;
+        let in_flight_cap = threads.max(1);
+        let outstanding_cap = (2 * threads).max(2);
         for wave in waves {
             if stopped {
                 break;
             }
             let wave_tasks = &tasks[wave];
             let n = wave_tasks.len();
-            // `None` from a task that panicked.
-            let (tx, rx) = std::sync::mpsc::channel::<(usize, usize, Option<HitStore>)>();
+            if n == 0 {
+                continue;
+            }
+            // Bounded to `in_flight_cap`: every spawned job sends at most one message and
+            // `in_flight < in_flight_cap` gates spawning, so `tx.send(...)` never blocks.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<WaveMsg>(in_flight_cap);
             let (pending, arrived, next_u, stopped) =
                 (&mut pending, &mut arrived, &mut next_u, &mut stopped);
             let (acc, chunk, flush) = (&mut *acc, &mut *chunk, &mut *flush);
             let (units, expected) = (&units, &expected);
-            // `move`: the receiver is Send but not Sync, so it has to be owned by the scope
-            // closure (the consumer) rather than borrowed into it.
+            let n_shared = shared_inits.len();
             rayon::scope(move |sc| {
-                // The workers run under rayon; this thread is the single consumer. A task is
-                // released only once its unit is fewer than `lookahead` past the lowest one
-                // not yet merged (`release`), because a store waits for every unit below it:
-                // released all at once, a diaPASEF batch held every store of the batch at the
-                // same time (`HitBacklog`). The tasks, their stores and the merge below are
-                // what they were; only when a task starts moves.
-                let lookahead = threads;
-                let mut tx = Some(tx);
+                let mut slot_state: Vec<SlotState> =
+                    (0..n_shared).map(|_| SlotState::Unbuilt).collect();
+                let mut waiters: Vec<Vec<usize>> = (0..n_shared).map(|_| Vec::new()).collect();
+                let mut remaining_users: Vec<usize> = shared_inits.clone();
+                let mut ready_queue: std::collections::VecDeque<usize> =
+                    std::collections::VecDeque::new();
+                let mut in_flight = 0usize;
+                let mut queued_waiting = 0usize;
                 let mut cursor = 0usize;
-                // `received`: stores taken so far. With none outstanding the next task goes
-                // whatever its unit, so a run of units no window reaches cannot stall.
-                let mut release = |upto: usize, received: usize| {
-                    let upto = match wave_tasks.get(cursor) {
-                        Some(t) if cursor == received => upto.max(t.0 + lookahead),
-                        _ => upto,
-                    };
-                    while cursor < n && wave_tasks[cursor].0 < upto {
-                        let (u, gi, lo, hi, slot) = wave_tasks[cursor];
-                        let tx = tx.clone().expect("the sender lives until the last release");
+                let mut stores_received = 0usize;
+                let spawn_probe =
+                    |u: usize,
+                     gi: usize,
+                     lo: u32,
+                     hi: u32,
+                     ix: Option<std::sync::Arc<LocalIndex>>| {
+                        let tx = tx.clone();
                         sc.spawn(move |_| {
                             use std::sync::atomic::Ordering::Relaxed;
                             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                probe_range(gi, lo, hi, slot)
+                                probe_range(gi, lo, hi, ix)
                             }));
-                            // A closed receiver only happens if the consumer panicked.
                             match r {
-                                Ok(store) => {
-                                    let b = store.capacity_bytes();
+                                Ok(parts) => {
+                                    let b: usize = parts.iter().map(HitStore::capacity_bytes).sum();
                                     largest_store.fetch_max(b, Relaxed);
                                     waiting_max
                                         .fetch_max(waiting.fetch_add(b, Relaxed) + b, Relaxed);
-                                    let _ = tx.send((u, gi, Some(store)));
+                                    let _ = tx.send(WaveMsg::Store(u, gi, parts));
                                 }
-                                // Tell the consumer, which would otherwise wait forever.
                                 Err(e) => {
-                                    let _ = tx.send((u, gi, None));
+                                    let _ = tx.send(WaveMsg::Panicked);
                                     std::panic::resume_unwind(e);
                                 }
                             }
                         });
-                        cursor += 1;
+                    };
+                let release = |cur_next_u: usize,
+                               pending_len: usize,
+                               in_flight: &mut usize,
+                               cursor: &mut usize,
+                               queued_waiting: &mut usize,
+                               slot_state: &mut [SlotState],
+                               waiters: &mut [Vec<usize>],
+                               ready_queue: &mut std::collections::VecDeque<usize>,
+                               remaining_users: &mut [usize]| {
+                    while *in_flight < in_flight_cap {
+                        let Some(ti) = ready_queue.pop_front() else {
+                            break;
+                        };
+                        *queued_waiting -= 1;
+                        let (u, gi, lo, hi, slot) = wave_tasks[ti];
+                        let si = shared_slot_idx[slot].expect("ready_queue holds shared slots");
+                        let arc = match &slot_state[si] {
+                            SlotState::Ready(a) => std::sync::Arc::clone(a),
+                            _ => unreachable!("ready_queue task slot must be Ready"),
+                        };
+                        remaining_users[si] -= 1;
+                        if remaining_users[si] == 0 {
+                            slot_state[si] = SlotState::Done;
+                        }
+                        spawn_probe(u, gi, lo, hi, Some(arc));
+                        *in_flight += 1;
                     }
-                    if cursor == n {
-                        tx = None;
+                    while *cursor < n && *in_flight < in_flight_cap {
+                        let (u, gi, lo, hi, slot) = wave_tasks[*cursor];
+                        let allow = (*in_flight == 0 && ready_queue.is_empty())
+                            || u <= cur_next_u
+                            || (*in_flight + pending_len + *queued_waiting) < outstanding_cap;
+                        if !allow {
+                            break;
+                        }
+                        let ti = *cursor;
+                        *cursor += 1;
+                        if is_local {
+                            if let Some(si) = shared_slot_idx[slot] {
+                                match &slot_state[si] {
+                                    SlotState::Unbuilt => {
+                                        slot_state[si] = SlotState::Building;
+                                        waiters[si].push(ti);
+                                        *queued_waiting += 1;
+                                        let tx = tx.clone();
+                                        sc.spawn(move |_| {
+                                            let r = std::panic::catch_unwind(
+                                                std::panic::AssertUnwindSafe(|| {
+                                                    build_slot(gi, lo, hi)
+                                                }),
+                                            );
+                                            match r {
+                                                Ok(ix) => {
+                                                    let _ = tx.send(WaveMsg::SlotReady(si, ix));
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx.send(WaveMsg::Panicked);
+                                                    std::panic::resume_unwind(e);
+                                                }
+                                            }
+                                        });
+                                        *in_flight += 1;
+                                    }
+                                    SlotState::Building => {
+                                        waiters[si].push(ti);
+                                        *queued_waiting += 1;
+                                    }
+                                    SlotState::Ready(a) => {
+                                        let arc = std::sync::Arc::clone(a);
+                                        remaining_users[si] -= 1;
+                                        if remaining_users[si] == 0 {
+                                            slot_state[si] = SlotState::Done;
+                                        }
+                                        spawn_probe(u, gi, lo, hi, Some(arc));
+                                        *in_flight += 1;
+                                    }
+                                    SlotState::Done => {
+                                        unreachable!("shared slot Done before last user")
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        spawn_probe(u, gi, lo, hi, None);
+                        *in_flight += 1;
                     }
                 };
-                release(*next_u + lookahead, 0);
-                for received in 1..=n {
-                    let (u, gi, store) = recv_participating(&rx);
-                    let store = store.expect("a probing task panicked");
-                    arrived[u] += 1;
-                    pending.insert((u, gi), store);
-                    while *next_u < units.len() && arrived[*next_u] == expected[*next_u] {
-                        let mut runs = std::mem::take(&mut acc.runs);
-                        for _ in 0..expected[*next_u] {
-                            let key = *pending.keys().next().expect("the unit is complete");
-                            debug_assert_eq!(key.0, *next_u);
-                            let store = pending.remove(&key).expect("key came from the map");
-                            waiting.fetch_sub(
-                                store.capacity_bytes(),
-                                std::sync::atomic::Ordering::Relaxed,
+                release(
+                    *next_u,
+                    pending.len(),
+                    &mut in_flight,
+                    &mut cursor,
+                    &mut queued_waiting,
+                    &mut slot_state,
+                    &mut waiters,
+                    &mut ready_queue,
+                    &mut remaining_users,
+                );
+                while stores_received < n {
+                    match recv_participating(&rx) {
+                        WaveMsg::Panicked => panic!("a probing task panicked"),
+                        WaveMsg::SlotReady(si, arc) => {
+                            in_flight -= 1;
+                            slot_state[si] = SlotState::Ready(arc);
+                            ready_queue.extend(waiters[si].drain(..));
+                            release(
+                                *next_u,
+                                pending.len(),
+                                &mut in_flight,
+                                &mut cursor,
+                                &mut queued_waiting,
+                                &mut slot_state,
+                                &mut waiters,
+                                &mut ready_queue,
+                                &mut remaining_users,
                             );
-                            // One run per window, appended in window order, after whatever
-                            // earlier windows already left in the accumulator.
-                            runs.push(HitRun::new(vec![store]));
                         }
-                        // Everything this unit owns is final, except what a later batch can
-                        // still reach. A piece that does not close its sub-range flushes
-                        // full batches only, so the batches are the sub-range's.
-                        let (_, hi, last) = units[*next_u];
-                        if !*stopped
-                            && flush_below(
-                                &mut runs,
-                                hi.min(bound),
-                                CAND_CHUNK,
-                                !last,
-                                true,
-                                chunk,
-                                flush,
-                            )
-                        {
-                            *stopped = true;
+                        WaveMsg::Store(u, gi, parts) => {
+                            in_flight -= 1;
+                            stores_received += 1;
+                            arrived[u] += 1;
+                            pending.insert((u, gi), parts);
+                            while *next_u < units.len() && arrived[*next_u] == expected[*next_u] {
+                                let mut runs = std::mem::take(&mut acc.runs);
+                                for _ in 0..expected[*next_u] {
+                                    let key = *pending.keys().next().expect("the unit is complete");
+                                    debug_assert_eq!(key.0, *next_u);
+                                    let parts =
+                                        pending.remove(&key).expect("key came from the map");
+                                    let b: usize = parts.iter().map(HitStore::capacity_bytes).sum();
+                                    waiting.fetch_sub(b, std::sync::atomic::Ordering::Relaxed);
+                                    // One run per window, appended in window order, after whatever
+                                    // earlier windows already left in the accumulator.
+                                    runs.push(HitRun::new(parts));
+                                }
+                                // Everything this unit owns is final, except what a later batch can
+                                // still reach. A piece that does not close its sub-range flushes
+                                // full batches only, so the batches are the sub-range's.
+                                let (_, hi, last) = units[*next_u];
+                                if !*stopped
+                                    && flush_below(
+                                        &mut runs,
+                                        hi.min(bound),
+                                        CAND_CHUNK,
+                                        !last,
+                                        true,
+                                        chunk,
+                                        flush,
+                                    )
+                                {
+                                    *stopped = true;
+                                }
+                                acc.runs = runs;
+                                acc.compact();
+                                *next_u += 1;
+                            }
+                            release(
+                                *next_u,
+                                pending.len(),
+                                &mut in_flight,
+                                &mut cursor,
+                                &mut queued_waiting,
+                                &mut slot_state,
+                                &mut waiters,
+                                &mut ready_queue,
+                                &mut remaining_users,
+                            );
                         }
-                        acc.runs = runs;
-                        acc.compact();
-                        *next_u += 1;
                     }
-                    release(*next_u + lookahead, received);
                 }
             });
         }
@@ -3772,14 +7357,14 @@ fn groups_in_flight(cfg: &ExtractConfig, has_im: bool, library_fallback: bool) -
 /// (extend/sum is overlap-safe if windows ever overlap in m/z). `groups` are the run's
 /// [`window_groups`].
 #[allow(clippy::too_many_arguments)]
-fn extract_twopass_windows(
+fn extract_twopass_windows<S: Ms2Source + ?Sized, M: Ms1View + Sync + ?Sized>(
     idx: Option<&FragIndex>,
     lib: &Library,
-    scans: &[Ms2Scan],
+    scans: &S,
     groups: &[WinGroup],
     guard: Guard<'_>,
     rt_cal: &[f64],
-    ms1_scans: &[Ms1Scan],
+    ms1_scans: &M,
     ms1_rts: &[f64],
     mass_off: &MassOffset,
     frag_tol: f64,
@@ -3793,6 +7378,19 @@ fn extract_twopass_windows(
         lib,
         frag_tol,
     };
+    let demix_mode = matches!(cfg.peak_claim, PeakClaim::CoelutionDemix);
+    let shadow_mode = matches!(cfg.peak_claim, PeakClaim::CoelutionShadow);
+    let multicue = matches!(cfg.peak_claim, PeakClaim::CoelutionMultiCue);
+    let skip_pass1 = reassign && (demix_mode || shadow_mode);
+    let use_grid = mass_off.grid_mz.len() >= 2;
+    let scalar_factor = 1.0 + mass_off.scalar_ppm * 1e-6;
+    let em_iters = if multicue {
+        cfg.claim_cues.apportion_em_iters
+    } else {
+        0
+    };
+    let demix_stride = cfg.demix_scan_stride.max(1);
+    let pack_key = |cid: u32, rt_id: u32| (u64::from(cid) << 32) | u64::from(rt_id);
 
     type Part = (Vec<(u32, Vec<Hit>)>, Vec<(u32, Contested)>);
     let partials: Vec<Part> = groups
@@ -3800,72 +7398,46 @@ fn extract_twopass_windows(
         .map(|g| {
             let (ids, lo, hi) = (&g.scans, g.lo_cid, g.hi_cid);
             let mut claimants: Vec<(u32, u16, f32)> = Vec::new();
-            // `(lo, hi)` is fixed for this whole isolation window and both passes
-            // reprobe the same bins across every scan of it, so narrow each bin once.
+            let mut weights: Vec<f32> = Vec::new();
             let mut nw = idx.map(|i| i.window_narrow(lo, hi));
-            // PASS 1: base accumulation (full peak intensity) for elution profiles.
-            let mut acc1: HashMap<u32, Vec<Hit>> = HashMap::new();
+            let mut rt_id_of: FastMap<u64, u32> = FastMap::default();
+            let mut scan_rt_id: Vec<u32> = Vec::with_capacity(ids.len());
             for &si in ids {
-                let scan = &scans[si];
-                let sim = scan.im.as_deref();
-                let hs = si as u32;
-                for (j, peak) in scan.peaks.iter().enumerate() {
-                    let him = peak_hit_im(sim, j);
-                    let inten = peak.intensity;
-                    let obs_mz = peak.mz;
-                    let q_mz = obs_mz as f64 / mass_off.factor_at(obs_mz as f64);
-                    claimants.clear();
-                    {
-                        let mut push = |cid: u32, frag: u16, pi: f32| {
-                            if guard.claims(restrict, cid, scan, j) {
-                                claimants.push((cid, frag, pi));
-                            }
+                let rtb = scans.rt(si).to_bits();
+                let next_id = rt_id_of.len() as u32;
+                let id = *rt_id_of.entry(rtb).or_insert(next_id);
+                scan_rt_id.push(id);
+            }
+            drop(rt_id_of);
+            // PASS 1: base accumulation (full peak intensity) for elution profiles.
+            // Skipped entirely for reassigning Demix/Shadow; writes directly into flat `profile`
+            // (zero `acc1`) when `reassign == true` for co-elution modes (`EI-25`).
+            let mut acc1: FastMap<u32, Vec<Hit>> = FastMap::default();
+            let mut profile: FastMap<u64, f32> = FastMap::default();
+            if !skip_pass1 {
+                for (i_in_ids, &si) in ids.iter().enumerate() {
+                    let sim = scans.im(si);
+                    let gim = guard.scan_im(sim);
+                    let rt = scans.rt(si);
+                    let rt_id = scan_rt_id[i_in_ids];
+                    let pks = scans.peaks(si);
+                    let hs = si as u32;
+                    let mut g_idx = 0usize;
+                    for j in 0..pks.len() {
+                        let pim = gim.map(|v| v.get(j));
+                        let inten = pks.intensity(j);
+                        let obs_mz = pks.mz(j);
+                        let obs_mz_f64 = obs_mz as f64;
+                        let factor = if use_grid {
+                            factor_at_cursor(mass_off, obs_mz_f64, &mut g_idx)
+                        } else {
+                            scalar_factor
                         };
-                        pr.probe(nw.as_mut(), q_mz, lo, hi, &mut push);
-                    }
-                    for &(cid, frag, _) in &claimants {
-                        acc1.entry(cid).or_default().push(Hit {
-                            scan: hs,
-                            frag,
-                            inten,
-                            obs_mz,
-                            im: him,
-                        });
-                    }
-                }
-            }
-            let mut profile: HashMap<u32, HashMap<u64, f32>> = HashMap::new();
-            for (cid, hits) in &acc1 {
-                let m = profile.entry(*cid).or_default();
-                for h in hits {
-                    *m.entry(hit_rt(scans, h).to_bits()).or_insert(0.0) += h.inten;
-                }
-            }
-            // S2 uniqueness-seeded EM: re-seed each candidate's elution profile from its
-            // cue-weighted APPORTIONED intensity (not the full peak) for a fixed number of
-            // iterations, so a borrowing candidate's profile is no longer inflated by the
-            // peaks it borrows. A single-claimant (uncontested) peak contributes its full
-            // intensity every iteration -> an immovable anchor. Deterministic (fixed N,
-            // ordered f32 reductions). Only under CoelutionMultiCue; 0 iters = no-op.
-            let em_iters = if matches!(cfg.peak_claim, PeakClaim::CoelutionMultiCue) {
-                cfg.claim_cues.apportion_em_iters
-            } else {
-                0
-            };
-            for _ in 0..em_iters {
-                let mut next: HashMap<u32, HashMap<u64, f32>> = HashMap::new();
-                for &si in ids {
-                    let scan = &scans[si];
-                    let rt = scan.rt_seconds;
-                    let rtb = rt.to_bits();
-                    for (j, peak) in scan.peaks.iter().enumerate() {
-                        let inten = peak.intensity;
-                        let obs_mz = peak.mz as f64;
-                        let q_mz = obs_mz / mass_off.factor_at(obs_mz);
+                        let q_mz = obs_mz_f64 / factor;
                         claimants.clear();
                         {
                             let mut push = |cid: u32, frag: u16, pi: f32| {
-                                if guard.claims(restrict, cid, scan, j) {
+                                if guard.claims(restrict, cid, rt, pim) {
                                     claimants.push((cid, frag, pi));
                                 }
                             };
@@ -3874,67 +7446,132 @@ fn extract_twopass_windows(
                         if claimants.is_empty() {
                             continue;
                         }
-                        let weights: Vec<f32> = claimants
-                            .iter()
-                            .map(|&(cid, frag, _)| {
-                                let h = profile
-                                    .get(&cid)
-                                    .and_then(|m| m.get(&rtb))
-                                    .copied()
-                                    .unwrap_or(0.0);
-                                if h > 0.0 {
-                                    h * claim_cue_multiplier(
-                                        cfg, lib, cid, frag, obs_mz, rt, rt_cal, ms1_scans, ms1_rts,
-                                    )
-                                } else {
-                                    h
+                        if reassign {
+                            for &(cid, _, _) in &claimants {
+                                *profile.entry(pack_key(cid, rt_id)).or_insert(0.0) += inten;
+                            }
+                        } else {
+                            let him = peak_hit_im(sim, j);
+                            let need_prof = !(demix_mode || shadow_mode);
+                            for &(cid, frag, _) in &claimants {
+                                if need_prof {
+                                    *profile.entry(pack_key(cid, rt_id)).or_insert(0.0) += inten;
                                 }
-                            })
-                            .collect();
-                        let sum_w: f32 = weights.iter().copied().sum();
-                        for (i, &(cid, _, _)) in claimants.iter().enumerate() {
-                            let share = if sum_w > 0.0 {
-                                inten * (weights[i] / sum_w)
-                            } else {
-                                inten / claimants.len() as f32
-                            };
-                            *next.entry(cid).or_default().entry(rtb).or_insert(0.0) += share;
+                                acc1.entry(cid).or_default().push(Hit {
+                                    scan: hs,
+                                    frag,
+                                    inten,
+                                    obs_mz,
+                                    im: him,
+                                });
+                            }
                         }
                     }
                 }
-                profile = next;
+                if !(demix_mode || shadow_mode) && em_iters > 0 {
+                    let mut next_profile: FastMap<u64, f32> = FastMap::default();
+                    for _ in 0..em_iters {
+                        next_profile.clear();
+                        for (i_in_ids, &si) in ids.iter().enumerate() {
+                            let gim = guard.scan_im(scans.im(si));
+                            let rt = scans.rt(si);
+                            let rt_id = scan_rt_id[i_in_ids];
+                            let pks = scans.peaks(si);
+                            let mut g_idx = 0usize;
+                            for j in 0..pks.len() {
+                                let pim = gim.map(|v| v.get(j));
+                                let inten = pks.intensity(j);
+                                let obs_mz = pks.mz(j) as f64;
+                                let factor = if use_grid {
+                                    factor_at_cursor(mass_off, obs_mz, &mut g_idx)
+                                } else {
+                                    scalar_factor
+                                };
+                                let q_mz = obs_mz / factor;
+                                claimants.clear();
+                                {
+                                    let mut push = |cid: u32, frag: u16, pi: f32| {
+                                        if guard.claims(restrict, cid, rt, pim) {
+                                            claimants.push((cid, frag, pi));
+                                        }
+                                    };
+                                    pr.probe(nw.as_mut(), q_mz, lo, hi, &mut push);
+                                }
+                                if claimants.is_empty() {
+                                    continue;
+                                }
+                                weights.clear();
+                                weights.extend(claimants.iter().map(|&(cid, frag, _)| {
+                                    let h =
+                                        profile.get(&pack_key(cid, rt_id)).copied().unwrap_or(0.0);
+                                    if h > 0.0 {
+                                        h * claim_cue_multiplier(
+                                            cfg, lib, cid, frag, obs_mz, rt, rt_cal, ms1_scans,
+                                            ms1_rts,
+                                        )
+                                    } else {
+                                        h
+                                    }
+                                }));
+                                let sum_w: f32 = weights.iter().copied().sum();
+                                for (i, &(cid, _, _)) in claimants.iter().enumerate() {
+                                    let share = if sum_w > 0.0 {
+                                        inten * (weights[i] / sum_w)
+                                    } else {
+                                        inten / claimants.len() as f32
+                                    };
+                                    *next_profile.entry(pack_key(cid, rt_id)).or_insert(0.0) +=
+                                        share;
+                                }
+                            }
+                        }
+                        std::mem::swap(&mut profile, &mut next_profile);
+                    }
+                }
             }
             // PASS 2: arbitrate each shared peak by which claimant is most eluting.
-            let mut acc2: HashMap<u32, Vec<Hit>> = HashMap::new();
-            let mut contested: HashMap<u32, Contested> = HashMap::new();
-            let demix_mode = matches!(cfg.peak_claim, PeakClaim::CoelutionDemix);
-            let shadow_mode = matches!(cfg.peak_claim, PeakClaim::CoelutionShadow);
-            let demix_stride = cfg.demix_scan_stride.max(1);
-            let mut demix_abund: BTreeMap<u32, f64> = BTreeMap::new();
+            let mut acc2: FastMap<u32, Vec<Hit>> = FastMap::default();
+            let mut contested: FastMap<u32, Contested> = FastMap::default();
+            let mut demix_abund: FastMap<u32, f64> = FastMap::default();
             let mut demix_scratch = crate::solve::NnlsScratch::new();
             let mut demix_ctr = 0usize;
-            for &si in ids {
-                let scan = &scans[si];
-                let sim = scan.im.as_deref();
-                let rt = scan.rt_seconds;
-                let rtb = rt.to_bits();
+            let mut cand_set: FastSet<u32> = FastSet::default();
+            let mut cols: Vec<u32> = Vec::new();
+            let mut col_of: FastMap<u32, usize> = FastMap::default();
+            let mut amat: Vec<f64> = Vec::new();
+            let mut yv: Vec<f64> = Vec::new();
+            let mut prow_meta: Vec<(f32, f32, u16, usize, usize)> = Vec::new();
+            let mut prow_claimants: Vec<(u32, u16, f32)> = Vec::new();
+            let mut uniq_buf: Vec<(u32, f64)> = Vec::new();
+            let mut a_p_map: FastMap<u32, f64> = FastMap::default();
+            let mut cl_contrib: Vec<f64> = Vec::new();
+            for (i_in_ids, &si) in ids.iter().enumerate() {
+                let sim = scans.im(si);
+                let gim = guard.scan_im(sim);
+                let rt = scans.rt(si);
+                let rt_id = scan_rt_id[i_in_ids];
+                let pks = scans.peaks(si);
                 let hs = si as u32;
-                // Spectrum-centric demix redistribution (CoelutionDemix): solve one NNLS
-                // over this scan's co-isolated candidate x fragment matrix and split each
-                // shared peak by beta_c * D[peak,c] (smooth joint deconvolution) rather than
-                // the per-peak profile-height arbitration below.
+                let mut g_idx = 0usize;
                 if demix_mode {
-                    let mut cand: std::collections::BTreeSet<u32> =
-                        std::collections::BTreeSet::new();
-                    let mut prows: Vec<DemixRow> = Vec::new();
-                    for (j, peak) in scan.peaks.iter().enumerate() {
-                        let him = peak_hit_im(sim, j);
-                        let obs_mz = peak.mz as f64;
-                        let q_mz = obs_mz / mass_off.factor_at(obs_mz);
+                    cand_set.clear();
+                    prow_meta.clear();
+                    prow_claimants.clear();
+                    for j in 0..pks.len() {
+                        let pim = gim.map(|v| v.get(j));
+                        let pk_mz = pks.mz(j);
+                        let pk_int = pks.intensity(j);
+                        let obs_mz = pk_mz as f64;
+                        let factor = if use_grid {
+                            factor_at_cursor(mass_off, obs_mz, &mut g_idx)
+                        } else {
+                            scalar_factor
+                        };
+                        let q_mz = obs_mz / factor;
                         claimants.clear();
                         {
                             let mut push = |cid: u32, frag: u16, pi: f32| {
-                                if guard.claims(restrict, cid, scan, j) {
+                                if guard.claims(restrict, cid, rt, pim) {
                                     claimants.push((cid, frag, pi));
                                 }
                             };
@@ -3943,39 +7580,45 @@ fn extract_twopass_windows(
                         if claimants.is_empty() {
                             continue;
                         }
-                        // At most `demix_max_candidates` columns, as in the features' solve
-                        // (`demix_solve_scan`): a claimant past the cap gets no abundance.
+                        let him = peak_hit_im(sim, j);
                         for &(cid, _, _) in &claimants {
-                            if cand.len() < cfg.demix_max_candidates || cand.contains(&cid) {
-                                cand.insert(cid);
+                            if cand_set.len() < cfg.demix_max_candidates || cand_set.contains(&cid)
+                            {
+                                cand_set.insert(cid);
                             }
                         }
-                        prows.push((peak.intensity, peak.mz, claimants.clone(), him));
+                        let start = prow_claimants.len();
+                        prow_claimants.extend_from_slice(&claimants);
+                        let end = prow_claimants.len();
+                        prow_meta.push((pk_int, pk_mz, him, start, end));
                     }
-                    if prows.is_empty() {
+                    if prow_meta.is_empty() {
                         continue;
                     }
-                    // Solve the NNLS every `demix_stride` scans or whenever a new candidate
-                    // enters the co-isolated set; reuse the stored abundances otherwise. The
-                    // abundances change slowly across a few scans (elution is gradual), while
-                    // each scan's own peaks + predicted intensities still drive the split.
-                    let new_cand = cand.iter().any(|c| !demix_abund.contains_key(c));
+                    let new_cand = cand_set.iter().any(|c| !demix_abund.contains_key(c));
                     if demix_abund.is_empty() || demix_ctr.is_multiple_of(demix_stride) || new_cand
                     {
-                        let cols: Vec<u32> = cand.iter().copied().collect();
+                        cols.clear();
+                        cols.extend(cand_set.iter().copied());
+                        cols.sort_unstable();
                         let n = cols.len();
-                        let col_of: BTreeMap<u32, usize> =
-                            cols.iter().enumerate().map(|(i, &c)| (c, i)).collect();
-                        let m = prows.len();
-                        let mut amat = vec![0.0f64; m * n];
-                        let mut yv = vec![0.0f64; m];
-                        for (r, (obs, _, cl, _)) in prows.iter().enumerate() {
-                            yv[r] = *obs as f64;
-                            for &(cid, _, pi) in cl {
+                        col_of.clear();
+                        for (i, &c) in cols.iter().enumerate() {
+                            col_of.insert(c, i);
+                        }
+                        let m = prow_meta.len();
+                        amat.clear();
+                        amat.resize(m * n, 0.0);
+                        yv.clear();
+                        yv.resize(m, 0.0);
+                        for (r, &(obs, _, _, start, end)) in prow_meta.iter().enumerate() {
+                            yv[r] = obs as f64;
+                            let row_base = r * n;
+                            for &(cid, _, pi) in &prow_claimants[start..end] {
                                 let Some(&col) = col_of.get(&cid) else {
                                     continue;
                                 };
-                                let cell = &mut amat[r * n + col];
+                                let cell = &mut amat[row_base + col];
                                 if (pi as f64) > *cell {
                                     *cell = pi as f64;
                                 }
@@ -3996,8 +7639,8 @@ fn extract_twopass_windows(
                         }
                     }
                     demix_ctr += 1;
-                    // Apportion each peak by abundance_c * predicted_c (the joint split).
-                    for (obs, obs_mz, cl, him) in &prows {
+                    for &(obs, obs_mz, him, start, end) in &prow_meta {
+                        let cl = &prow_claimants[start..end];
                         let mut denom = 0.0f64;
                         let mut winner = cl[0].0;
                         let mut best_bd = f64::NEG_INFINITY;
@@ -4012,44 +7655,50 @@ fn extract_twopass_windows(
                         for &(cid, frag, pi) in cl {
                             let bd = demix_abund.get(&cid).copied().unwrap_or(0.0) * pi as f64;
                             let share = if denom > 0.0 {
-                                *obs as f64 * (bd / denom)
+                                obs as f64 * (bd / denom)
                             } else {
-                                *obs as f64 / cl.len() as f64
+                                obs as f64 / cl.len() as f64
                             };
                             let e = contested.entry(cid).or_default();
                             e.apportioned += share;
                             if cid == winner {
-                                e.won += *obs as f64;
+                                e.won += obs as f64;
                                 e.n_won += 1;
                             } else {
-                                e.lost += *obs as f64;
+                                e.lost += obs as f64;
                                 e.n_lost += 1;
                             }
-                            acc2.entry(cid).or_default().push(Hit {
-                                scan: hs,
-                                frag,
-                                inten: share as f32,
-                                obs_mz: *obs_mz,
-                                im: *him,
-                            });
+                            if reassign {
+                                acc2.entry(cid).or_default().push(Hit {
+                                    scan: hs,
+                                    frag,
+                                    inten: share as f32,
+                                    obs_mz,
+                                    im: him,
+                                });
+                            }
                         }
                     }
                     continue;
                 }
                 if shadow_mode {
-                    // Shadow subtraction: estimate each candidate's abundance from its UNIQUE
-                    // channels, then clean every candidate's channels by subtracting the other
-                    // claimants' estimated contributions. No solve; several real co-eluters can
-                    // both keep signal at a shared peak.
-                    let mut prows: Vec<DemixRow> = Vec::new();
-                    for (j, peak) in scan.peaks.iter().enumerate() {
-                        let him = peak_hit_im(sim, j);
-                        let obs_mz = peak.mz as f64;
-                        let q_mz = obs_mz / mass_off.factor_at(obs_mz);
+                    prow_meta.clear();
+                    prow_claimants.clear();
+                    for j in 0..pks.len() {
+                        let pim = gim.map(|v| v.get(j));
+                        let pk_mz = pks.mz(j);
+                        let pk_int = pks.intensity(j);
+                        let obs_mz = pk_mz as f64;
+                        let factor = if use_grid {
+                            factor_at_cursor(mass_off, obs_mz, &mut g_idx)
+                        } else {
+                            scalar_factor
+                        };
+                        let q_mz = obs_mz / factor;
                         claimants.clear();
                         {
                             let mut push = |cid: u32, frag: u16, pi: f32| {
-                                if guard.claims(restrict, cid, scan, j) {
+                                if guard.claims(restrict, cid, rt, pim) {
                                     claimants.push((cid, frag, pi));
                                 }
                             };
@@ -4058,66 +7707,87 @@ fn extract_twopass_windows(
                         if claimants.is_empty() {
                             continue;
                         }
-                        prows.push((peak.intensity, peak.mz, claimants.clone(), him));
+                        let him = peak_hit_im(sim, j);
+                        let start = prow_claimants.len();
+                        prow_claimants.extend_from_slice(&claimants);
+                        let end = prow_claimants.len();
+                        prow_meta.push((pk_int, pk_mz, him, start, end));
                     }
-                    if prows.is_empty() {
+                    if prow_meta.is_empty() {
                         continue;
                     }
-                    // Per-candidate abundance from unique (single-claimant) channels, median of
-                    // observed/predicted. Deterministic (sorted cid, median of sorted ratios).
-                    let mut uniq: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-                    for (obs, _, cl, _) in &prows {
-                        if cl.len() == 1 {
-                            let (cid, _, pi) = cl[0];
+                    uniq_buf.clear();
+                    for &(obs, _, _, start, end) in &prow_meta {
+                        if end - start == 1 {
+                            let (cid, _, pi) = prow_claimants[start];
                             if pi > 0.0 {
-                                uniq.entry(cid).or_default().push(*obs as f64 / pi as f64);
+                                uniq_buf.push((cid, obs as f64 / pi as f64));
                             }
                         }
                     }
-                    let mut a_p: BTreeMap<u32, f64> = BTreeMap::new();
-                    for (cid, mut v) in uniq {
-                        v.sort_by(|x, z| x.total_cmp(z));
-                        a_p.insert(cid, v[v.len() / 2]);
+                    uniq_buf.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+                    a_p_map.clear();
+                    let mut s = 0usize;
+                    while s < uniq_buf.len() {
+                        let cid = uniq_buf[s].0;
+                        let mut e = s + 1;
+                        while e < uniq_buf.len() && uniq_buf[e].0 == cid {
+                            e += 1;
+                        }
+                        a_p_map.insert(cid, uniq_buf[s + (e - s) / 2].1);
+                        s = e;
                     }
-                    for (obs, obs_mz, cl, him) in &prows {
+                    for &(obs, obs_mz, him, start, end) in &prow_meta {
+                        let cl = &prow_claimants[start..end];
+                        cl_contrib.clear();
+                        cl_contrib.extend(cl.iter().map(|&(pj, _, pij)| {
+                            a_p_map.get(&pj).copied().unwrap_or(0.0) * pij as f64
+                        }));
                         for &(cid, frag, _) in cl {
                             let mut sub = 0.0f64;
-                            for &(pj, _, pij) in cl {
+                            for (k, &(pj, _, _)) in cl.iter().enumerate() {
                                 if pj != cid {
-                                    sub += a_p.get(&pj).copied().unwrap_or(0.0) * pij as f64;
+                                    sub += cl_contrib[k];
                                 }
                             }
-                            let cleaned = (*obs as f64 - sub).max(0.0);
+                            let cleaned = (obs as f64 - sub).max(0.0);
                             let e = contested.entry(cid).or_default();
                             e.apportioned += cleaned;
-                            if cleaned >= 0.5 * *obs as f64 {
-                                e.won += *obs as f64;
+                            if cleaned >= 0.5 * obs as f64 {
+                                e.won += obs as f64;
                                 e.n_won += 1;
                             } else {
-                                e.lost += *obs as f64;
+                                e.lost += obs as f64;
                                 e.n_lost += 1;
                             }
-                            acc2.entry(cid).or_default().push(Hit {
-                                scan: hs,
-                                frag,
-                                inten: cleaned as f32,
-                                obs_mz: *obs_mz,
-                                im: *him,
-                            });
+                            if reassign {
+                                acc2.entry(cid).or_default().push(Hit {
+                                    scan: hs,
+                                    frag,
+                                    inten: cleaned as f32,
+                                    obs_mz,
+                                    im: him,
+                                });
+                            }
                         }
                     }
                     continue;
                 }
-                for (j, peak) in scan.peaks.iter().enumerate() {
-                    let him = peak_hit_im(sim, j);
-                    let inten = peak.intensity;
-                    let obs_mz = peak.mz as f64;
-                    let hit_mz = peak.mz;
-                    let q_mz = obs_mz / mass_off.factor_at(obs_mz);
+                for j in 0..pks.len() {
+                    let pim = gim.map(|v| v.get(j));
+                    let inten = pks.intensity(j);
+                    let hit_mz = pks.mz(j);
+                    let obs_mz = hit_mz as f64;
+                    let factor = if use_grid {
+                        factor_at_cursor(mass_off, obs_mz, &mut g_idx)
+                    } else {
+                        scalar_factor
+                    };
+                    let q_mz = obs_mz / factor;
                     claimants.clear();
                     {
                         let mut push = |cid: u32, frag: u16, pi: f32| {
-                            if guard.claims(restrict, cid, scan, j) {
+                            if guard.claims(restrict, cid, rt, pim) {
                                 claimants.push((cid, frag, pi));
                             }
                         };
@@ -4126,32 +7796,18 @@ fn extract_twopass_windows(
                     if claimants.is_empty() {
                         continue;
                     }
-                    let ph = |cid: u32| -> f32 {
-                        profile
-                            .get(&cid)
-                            .and_then(|m| m.get(&rtb))
-                            .copied()
-                            .unwrap_or(0.0)
-                    };
-                    // Modular per-claimant competition weight (fragment-competition
-                    // framework): the elution profile height, optionally multiplied by
-                    // the composable ClaimCues under CoelutionMultiCue. For every other
-                    // method the cue is 1.0, so `weights` reduces EXACTLY to `ph` and the
-                    // arbitration below is bit-identical to the profile-height version.
-                    let multicue = matches!(cfg.peak_claim, PeakClaim::CoelutionMultiCue);
-                    let weights: Vec<f32> = claimants
-                        .iter()
-                        .map(|&(cid, frag, _pi)| {
-                            let h = ph(cid);
-                            if multicue && h > 0.0 {
-                                h * claim_cue_multiplier(
-                                    cfg, lib, cid, frag, obs_mz, rt, rt_cal, ms1_scans, ms1_rts,
-                                )
-                            } else {
-                                h
-                            }
-                        })
-                        .collect();
+                    let him = peak_hit_im(sim, j);
+                    weights.clear();
+                    weights.extend(claimants.iter().map(|&(cid, frag, _pi)| {
+                        let h = profile.get(&pack_key(cid, rt_id)).copied().unwrap_or(0.0);
+                        if multicue && h > 0.0 {
+                            h * claim_cue_multiplier(
+                                cfg, lib, cid, frag, obs_mz, rt, rt_cal, ms1_scans, ms1_rts,
+                            )
+                        } else {
+                            h
+                        }
+                    }));
                     let mut best = 0usize;
                     for i in 1..claimants.len() {
                         let (ci, _, pii) = claimants[i];
@@ -4174,8 +7830,6 @@ fn extract_twopass_windows(
                         top_w > 0.0 && (second_w <= 0.0 || top_w >= claim_margin * second_w);
                     for (i, &(cid, frag, _pi)) in claimants.iter().enumerate() {
                         let e = contested.entry(cid).or_default();
-                        // Weight-proportional share (retained intensity under a
-                        // proportional split), tracked for every claimant.
                         let share = if sum_w > 0.0 {
                             inten * (weights[i] / sum_w)
                         } else {
@@ -4191,10 +7845,6 @@ fn extract_twopass_windows(
                         }
                         if reassign {
                             match cfg.peak_claim {
-                                // Destructive MultiCue: winner-take-all on the composite
-                                // cue weight (only the best-cue-weighted claimant keeps
-                                // the peak). CoelutionWinner is the same rule on the plain
-                                // profile height.
                                 PeakClaim::CoelutionWinner | PeakClaim::CoelutionMultiCue => {
                                     if cid == win {
                                         acc2.entry(cid).or_default().push(Hit {
@@ -4242,7 +7892,14 @@ fn extract_twopass_windows(
     let mut contested: HashMap<u32, Contested> = HashMap::new();
     for (a, c) in partials {
         for (cid, hits) in a {
-            acc.entry(cid).or_default().extend(hits);
+            match acc.entry(cid) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(hits);
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    o.get_mut().extend(hits);
+                }
+            }
         }
         for (cid, s) in c {
             let e = contested.entry(cid).or_default();
@@ -4256,65 +7913,105 @@ fn extract_twopass_windows(
     (acc, contested)
 }
 
-/// Decode the spectra the caller did not lend: `(ms2, ms1)`, each `None` when the lent
-/// buffer is used instead.
-///
-/// An empty lent slice is never believed over a named path. A caller that lends
-/// `SharedScans { ms2, ms1: Some(&[]) }` while still passing `ms1: Some(path)` would
-/// otherwise lose every MS1 feature and every MS1 chromatogram row with no error and no
-/// warning, because both are guarded on `!ms1_scans.is_empty()` and simply write nothing.
-/// Decoding the named artifact instead costs nothing when the run really has no MS1 rows
-/// (the decode is then empty too) and makes the silent version impossible. A lent MS1 of
-/// `None` is the caller saying it lends the MS2 only; the MS1 is then decoded without a
-/// warning.
-#[allow(clippy::type_complexity)]
-fn decode_unlent(p: &ExtractParams) -> Result<(Option<Vec<Ms2Scan>>, Option<Vec<Ms1Scan>>)> {
-    match p.scans {
-        Some(shared) => {
-            let ms2 = if shared.ms2.is_empty() {
-                let owned = load_ms2(p.ms2)?;
-                if !owned.is_empty() {
-                    warn!(
-                        ms2 = p.ms2,
-                        scans = owned.len(),
-                        "extract: the caller lent an empty MS2 buffer for a run that has \
-                         scans; decoding the artifact instead of searching nothing"
-                    );
-                }
-                Some(owned)
-            } else {
-                None
-            };
-            let ms1 = match (p.ms1, shared.ms1) {
-                (Some(path), None) => Some(load_ms1(path)?),
-                (Some(path), Some([])) => {
-                    let owned = load_ms1(path)?;
-                    if !owned.is_empty() {
-                        warn!(
-                            ms1 = path,
-                            scans = owned.len(),
-                            "extract: the caller lent an empty MS1 buffer while naming an \
-                             MS1 artifact; decoding it instead of dropping every MS1 feature"
-                        );
-                    }
-                    Some(owned)
-                }
-                _ => None,
-            };
-            Ok((ms2, ms1))
+enum PreloopMs2<'a> {
+    Lent(Ms2View<'a>),
+    FullRun(Ms2Run),
+    Catalog(Ms2Catalog),
+}
+
+/// Open/decode the spectra the caller did not lend (`SharedScans` or `SharedRuns`).
+/// Empty lent buffers never suppress reading the named artifact path (preserving exact
+/// warning semantics), and `runs.ms1` works independently of `runs.ms2`.
+fn open_spectra<'a>(
+    p: &ExtractParams<'a>,
+    runs: SharedRuns<'a>,
+    prefer_catalog: bool,
+) -> Result<(PreloopMs2<'a>, Ms1Store<'a>)> {
+    let (ms2_lent, ms2_empty_warn, ms1_lent, ms1_empty_warn): (
+        Option<Ms2View<'a>>,
+        bool,
+        Option<Ms1Store<'a>>,
+        bool,
+    ) = if let Some(shared) = p.scans {
+        let m2 = (!shared.ms2.is_empty()).then_some(Ms2View::Scans(shared.ms2));
+        let m2_warn = shared.ms2.is_empty();
+        let (m1, m1_warn) = match (p.ms1, shared.ms1) {
+            (Some(_), None) => (None, false),
+            (Some(_), Some([])) => (None, true),
+            (_, Some(s)) => (Some(Ms1Store::Slice(s)), false),
+            (None, None) => (Some(Ms1Store::Run(Ms1Run::empty())), false),
+        };
+        (m2, m2_warn, m1, m1_warn)
+    } else {
+        let (m2, m2_warn) = match runs.ms2 {
+            Some(r) if !r.is_empty() => (Some(Ms2View::Run(r)), false),
+            Some(_) => (None, true),
+            None => (None, false),
+        };
+        let (m1, m1_warn) = match (p.ms1, runs.ms1) {
+            (Some(_), None) => (None, false),
+            (Some(_), Some(r)) if r.is_empty() => (None, true),
+            (_, Some(r)) => (Some(Ms1Store::LentRun(r)), false),
+            (None, None) => (Some(Ms1Store::Run(Ms1Run::empty())), false),
+        };
+        (m2, m2_warn, m1, m1_warn)
+    };
+
+    let both_unlent = ms2_lent.is_none() && ms1_lent.is_none();
+
+    let load_m2 = || -> Result<PreloopMs2<'a>> {
+        if let Some(v) = ms2_lent {
+            return Ok(PreloopMs2::Lent(v));
         }
-        None => {
-            // The two artifacts are independent; the MS2 error, if any, is reported first.
-            let (ms2, ms1) = rayon::join(
-                || load_ms2(p.ms2),
-                || match p.ms1 {
-                    Some(path) => load_ms1(path),
-                    None => Ok(Vec::new()),
-                },
+        if prefer_catalog {
+            let cat = Ms2Catalog::open(p.ms2)?;
+            if ms2_empty_warn && !cat.is_empty() {
+                warn!(
+                    ms2 = p.ms2,
+                    scans = cat.len(),
+                    "extract: the caller lent an empty MS2 buffer for a run that has \
+                     scans; decoding the artifact instead of searching nothing"
+                );
+            }
+            Ok(PreloopMs2::Catalog(cat))
+        } else {
+            let owned = load_ms2_run(p.ms2)?;
+            if ms2_empty_warn && !owned.is_empty() {
+                warn!(
+                    ms2 = p.ms2,
+                    scans = owned.len(),
+                    "extract: the caller lent an empty MS2 buffer for a run that has \
+                     scans; decoding the artifact instead of searching nothing"
+                );
+            }
+            Ok(PreloopMs2::FullRun(owned))
+        }
+    };
+
+    let load_m1 = || -> Result<Ms1Store<'a>> {
+        if let Some(s) = ms1_lent {
+            return Ok(s);
+        }
+        let path = p.ms1.expect("ms1 path present when unlent");
+        let owned = load_ms1_run(path)?;
+        if ms1_empty_warn && !owned.is_empty() {
+            warn!(
+                ms1 = path,
+                scans = owned.len(),
+                "extract: the caller lent an empty MS1 buffer while naming an \
+                 MS1 artifact; decoding it instead of dropping every MS1 feature"
             );
-            let ms2 = ms2?;
-            Ok((Some(ms2), Some(ms1?)))
         }
+        Ok(Ms1Store::Run(owned))
+    };
+
+    if both_unlent {
+        let (m2, m1) = rayon::join(load_m2, load_m1);
+        let m2 = m2?;
+        Ok((m2, m1?))
+    } else {
+        let m2 = load_m2()?;
+        Ok((m2, load_m1()?))
     }
 }
 
@@ -4336,47 +8033,6 @@ pub fn psms_schema(path: &str) -> Result<(&'static str, u32)> {
     ))
 }
 
-/// The apex 1/K0 of every row of a `psms_extracted` table that has one, keyed by
-/// `(candidate_id, peak_rank)`: the key a scored row's `(candidate_id, selected_peak_rank)`
-/// finds its extracted row by. An ordered map, so any walk over it is deterministic. Empty
-/// for a table without the 1/K0 evidence (v2, every 3D run). The shadow demotion's 1/K0 term
-/// reads it, and the second pass's consensus 1/K0 reads its filtered form
-/// ([`apex_im_where`]).
-pub(crate) fn apex_im_by_peak(path: &str) -> Result<BTreeMap<(u32, i32), f64>> {
-    apex_im_where(path, |_, _| true)
-}
-
-/// [`apex_im_by_peak`] restricted to the keys `keep` accepts, so a caller that needs a few
-/// rows of a large table holds only those.
-pub(crate) fn apex_im_where(
-    path: &str,
-    keep: impl Fn(u32, i32) -> bool,
-) -> Result<BTreeMap<(u32, i32), f64>> {
-    let t = TableFile::open(path)?;
-    let mut out = BTreeMap::new();
-    if !t.has_column("apex_im") {
-        return Ok(out);
-    }
-    let im = t.opt_f64("apex_im")?;
-    if im.iter().all(Option::is_none) {
-        return Ok(out);
-    }
-    let cid = t.u32("candidate_id")?;
-    let rank = if t.has_column("peak_rank") {
-        t.i32("peak_rank")?
-    } else {
-        vec![0; t.nrows]
-    };
-    for i in 0..t.nrows {
-        if let Some(v) = im[i] {
-            if keep(cid[i], rank[i]) {
-                out.insert((cid[i], rank[i]), v);
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// Read `run_windows` and scatter it into the dense per-candidate arrays extract uses,
 /// `rt_cal[c]`, `rt_lo[c]` and `rt_hi[c]`, for a library of `ncand` candidates, and on a
 /// run with 1/K0 windows the same for `im_lo`, `im_hi` and `im_pred_cal` (the one reader of
@@ -4386,102 +8042,216 @@ pub(crate) fn apex_im_where(
 /// row) are dropped when this returns, rather than living until the end of the stage
 /// beside the 24-byte-per-candidate dense copy they were scattered into. On an unbounded
 /// 203M-candidate library that is 5.7 GB that used to sit through the whole extraction.
+/// Single-pass streaming reader for `run_windows` (`EI-18`): populates `rt_cal`, packed
+/// `WindowBounds` (`D3` = 24 B/cand total, `D4` = 40 B/cand total with NaN-sentinel `im_cal`),
+/// upgrading `D3 -> D4` lazily on the first non-null `(im_lo, im_hi)` row so 3D files and
+/// all-null IM columns never allocate 4D arrays.
 pub(crate) fn read_run_windows(path: &str, ncand: usize) -> Result<RtWindows> {
+    enum FloatCol<'a> {
+        F64(&'a Float64Array),
+        F32(&'a Float32Array),
+    }
+    impl<'a> FloatCol<'a> {
+        fn new(col: &'a ArrayRef, name: &str) -> Result<Self> {
+            if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
+                Ok(Self::F64(a))
+            } else if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+                Ok(Self::F32(a))
+            } else {
+                anyhow::bail!(
+                    "run_windows column '{name}' is {:?}, expected f64 or f32",
+                    col.data_type()
+                );
+            }
+        }
+
+        #[inline]
+        fn get_f64_or_nan(&self, k: usize) -> f64 {
+            match self {
+                Self::F64(a) => {
+                    if a.is_null(k) {
+                        f64::NAN
+                    } else {
+                        a.value(k)
+                    }
+                }
+                Self::F32(a) => {
+                    if a.is_null(k) {
+                        f64::NAN
+                    } else {
+                        f64::from(a.value(k))
+                    }
+                }
+            }
+        }
+
+        #[inline]
+        fn get_opt_f64(&self, k: usize) -> Option<f64> {
+            match self {
+                Self::F64(a) => (!a.is_null(k)).then(|| a.value(k)),
+                Self::F32(a) => (!a.is_null(k)).then(|| f64::from(a.value(k))),
+            }
+        }
+    }
+
     let rw = TableFile::open(path)?;
-    let rw_cid = rw.u32("candidate_id")?;
-    let rw_cal = rw.f64_widening("rt_pred_cal")?;
-    let rw_lo = rw.f64_widening("rt_lo")?;
-    let rw_hi = rw.f64_widening("rt_hi")?;
-    let mut rt_lo = vec![f64::NEG_INFINITY; ncand];
-    let mut rt_hi = vec![f64::INFINITY; ncand];
-    // NaN, not 0.0, for a candidate with no `run_windows` row. Stage B already uses NaN
-    // as the explicit "calibration unavailable" sentinel (`candidate_window`), and
-    // `calibrated_rt_error` maps a non-finite value to 0.0, i.e. no RT evidence. A 0.0
-    // here is *finite*, so it used to produce `rt_error_abs = apex_rt`, the worst possible
-    // value, for exactly the candidates the other path gives the best value to. That made
-    // the feature a proxy for "was this candidate in the window table", which is not a
-    // property of the spectrum. One sentinel, one meaning.
+    let has_im_cols =
+        rw.has_column("im_lo") && rw.has_column("im_hi") && rw.has_column("im_pred_cal");
+    let cols: &[&str] = if has_im_cols {
+        &[
+            "candidate_id",
+            "rt_pred_cal",
+            "rt_lo",
+            "rt_hi",
+            "im_lo",
+            "im_hi",
+            "im_pred_cal",
+        ]
+    } else {
+        &["candidate_id", "rt_pred_cal", "rt_lo", "rt_hi"]
+    };
     let mut rt_cal = vec![f64::NAN; ncand];
-    for i in 0..rw.nrows {
-        let c = rw_cid[i] as usize;
-        if c < ncand {
-            // The eight RT-window guards downstream are all `rt < rt_lo || rt > rt_hi`,
-            // which is false for NaN, so a NaN bound does not reject the scan, it accepts
-            // *every* scan: the candidate is searched across the whole gradient with no RT
-            // prior and no warning. The legitimate unbounded case is written as explicit
-            // -inf/+inf by `candidate_window`, so a NaN here can only mean a corrupt or
-            // externally-written window table. Reject it while the row can be named.
-            if rw_lo[i].is_nan() || rw_hi[i].is_nan() {
+    let mut bounds = WindowBounds::D3(vec![[f64::NEG_INFINITY, f64::INFINITY]; ncand]);
+    let mut im_cal: Option<Vec<f64>> = None;
+    let mut seen_im_window = false;
+    let mut row_base = 0usize;
+    rw.for_each_batch(Some(cols), WRITE_TABLE_CHUNK_ROWS, |batch| {
+        let cid_col = batch.column_by_name("candidate_id").ok_or_else(|| {
+            anyhow::anyhow!("run_windows missing column 'candidate_id' in {path}")
+        })?;
+        let cid_arr = cid_col
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "run_windows column 'candidate_id' is {:?}, expected u32",
+                    cid_col.data_type()
+                )
+            })?;
+        let cal_col = FloatCol::new(
+            batch.column_by_name("rt_pred_cal").ok_or_else(|| {
+                anyhow::anyhow!("run_windows missing column 'rt_pred_cal' in {path}")
+            })?,
+            "rt_pred_cal",
+        )?;
+        let lo_col = FloatCol::new(
+            batch
+                .column_by_name("rt_lo")
+                .ok_or_else(|| anyhow::anyhow!("run_windows missing column 'rt_lo' in {path}"))?,
+            "rt_lo",
+        )?;
+        let hi_col = FloatCol::new(
+            batch
+                .column_by_name("rt_hi")
+                .ok_or_else(|| anyhow::anyhow!("run_windows missing column 'rt_hi' in {path}"))?,
+            "rt_hi",
+        )?;
+        let im_cols = if has_im_cols {
+            Some((
+                FloatCol::new(
+                    batch.column_by_name("im_lo").ok_or_else(|| {
+                        anyhow::anyhow!("run_windows missing column 'im_lo' in {path}")
+                    })?,
+                    "im_lo",
+                )?,
+                FloatCol::new(
+                    batch.column_by_name("im_hi").ok_or_else(|| {
+                        anyhow::anyhow!("run_windows missing column 'im_hi' in {path}")
+                    })?,
+                    "im_hi",
+                )?,
+                FloatCol::new(
+                    batch.column_by_name("im_pred_cal").ok_or_else(|| {
+                        anyhow::anyhow!("run_windows missing column 'im_pred_cal' in {path}")
+                    })?,
+                    "im_pred_cal",
+                )?,
+            ))
+        } else {
+            None
+        };
+        let n_rows = batch.num_rows();
+        for k in 0..n_rows {
+            let i = row_base + k;
+            if cid_arr.is_null(k) {
+                anyhow::bail!("run_windows row {i} has a NULL candidate_id in {path}");
+            }
+            let c = cid_arr.value(k) as usize;
+            let (im_lo_k, im_hi_k, im_pred_k) = match &im_cols {
+                Some((ilo, ihi, ipred)) => {
+                    (ilo.get_opt_f64(k), ihi.get_opt_f64(k), ipred.get_opt_f64(k))
+                }
+                None => (None, None, None),
+            };
+            // Check before `c >= ncand` to match prior `read_im_windows` semantics.
+            if !seen_im_window && im_lo_k.is_some() && im_hi_k.is_some() {
+                seen_im_window = true;
+                if let WindowBounds::D3(v) =
+                    std::mem::replace(&mut bounds, WindowBounds::D3(Vec::new()))
+                {
+                    let d4 = v
+                        .into_iter()
+                        .map(|[rt_lo, rt_hi]| Bounds4D {
+                            rt_lo,
+                            rt_hi,
+                            im_lo: f32::NEG_INFINITY,
+                            im_hi: f32::INFINITY,
+                        })
+                        .collect();
+                    bounds = WindowBounds::D4(d4);
+                }
+            }
+            if c >= ncand {
+                continue;
+            }
+            let lo = lo_col.get_f64_or_nan(k);
+            let hi = hi_col.get_f64_or_nan(k);
+            if lo.is_nan() || hi.is_nan() {
                 anyhow::bail!(
                     "run_windows row {i} (candidate_id {c}) has a NaN RT bound \
-                     (rt_lo={}, rt_hi={}); an unbounded window must be written as \
+                     (rt_lo={lo}, rt_hi={hi}); an unbounded window must be written as \
                      -inf/+inf, because a NaN bound silently matches every scan instead \
-                     of being rejected. Re-run rt-im-train to regenerate {}",
-                    rw_lo[i],
-                    rw_hi[i],
-                    path
+                     of being rejected. Re-run rt-im-train to regenerate {path}"
                 );
             }
-            rt_lo[c] = rw_lo[i];
-            rt_hi[c] = rw_hi[i];
-            rt_cal[c] = rw_cal[i];
-        }
-    }
-    let (im_lo, im_hi, im_cal) = read_im_windows(&rw, &rw_cid, ncand, path)?;
-    Ok(RtWindows {
-        rt_cal,
-        rt_lo,
-        rt_hi,
-        im_lo,
-        im_hi,
-        im_cal,
-        fitted_for: None,
-        library_fallback: false,
-    })
-}
-
-/// The 1/K0 half of [`read_run_windows`]: `im_lo`, `im_hi` (`-inf`/`+inf` without a window)
-/// and `im_pred_cal` per candidate, scattered as the RT columns are, last row winning. All
-/// three are `None` when the table has no such columns (written before they existed) or
-/// no row carries a 1/K0 window, which is every 3D run, so a 3D extract holds nothing for
-/// them. A NaN bound is refused with its row named, as a NaN RT bound is.
-#[allow(clippy::type_complexity)]
-fn read_im_windows(
-    rw: &TableFile,
-    rw_cid: &[u32],
-    ncand: usize,
-    path: &str,
-) -> Result<(Option<Vec<f32>>, Option<Vec<f32>>, Option<Vec<Option<f64>>>)> {
-    if !(rw.has_column("im_lo") && rw.has_column("im_hi") && rw.has_column("im_pred_cal")) {
-        return Ok((None, None, None));
-    }
-    let (lo, hi) = (rw.opt_f64_widening("im_lo")?, rw.opt_f64_widening("im_hi")?);
-    if !lo.iter().zip(&hi).any(|(l, h)| l.is_some() && h.is_some()) {
-        return Ok((None, None, None));
-    }
-    let pred = rw.opt_f64_widening("im_pred_cal")?;
-    let mut im_lo = vec![f32::NEG_INFINITY; ncand];
-    let mut im_hi = vec![f32::INFINITY; ncand];
-    let mut im_cal = vec![None; ncand];
-    for (i, &cid) in rw_cid.iter().enumerate() {
-        let c = cid as usize;
-        if c >= ncand {
-            continue;
-        }
-        im_cal[c] = pred[i];
-        if let (Some(l), Some(h)) = (lo[i], hi[i]) {
-            // A NaN bound would admit every peak, as a NaN RT bound would.
-            if l.is_nan() || h.is_nan() {
-                anyhow::bail!(
-                    "run_windows row {i} (candidate_id {c}) has a NaN 1/K0 bound (im_lo={l}, \
-                     im_hi={h}); re-run rt-im-train to regenerate {path}"
-                );
+            rt_cal[c] = cal_col.get_f64_or_nan(k);
+            match &mut bounds {
+                WindowBounds::D3(v) => v[c] = [lo, hi],
+                WindowBounds::D4(v) => {
+                    v[c].rt_lo = lo;
+                    v[c].rt_hi = hi;
+                }
             }
-            im_lo[c] = l as f32;
-            im_hi[c] = h as f32;
+            if has_im_cols {
+                if im_pred_k.is_some() && im_cal.is_none() {
+                    im_cal = Some(vec![f64::NAN; ncand]);
+                }
+                if let Some(v) = im_cal.as_mut() {
+                    v[c] = im_pred_k.unwrap_or(f64::NAN);
+                }
+                if let (Some(il), Some(ih)) = (im_lo_k, im_hi_k) {
+                    if il.is_nan() || ih.is_nan() {
+                        anyhow::bail!(
+                            "run_windows row {i} (candidate_id {c}) has a NaN 1/K0 bound \
+                             (im_lo={il}, im_hi={ih}); re-run rt-im-train to regenerate {path}"
+                        );
+                    }
+                    if let WindowBounds::D4(v) = &mut bounds {
+                        v[c].im_lo = il as f32;
+                        v[c].im_hi = ih as f32;
+                    }
+                }
+            }
         }
+        row_base += n_rows;
+        Ok(())
+    })?;
+    if !seen_im_window {
+        im_cal = None;
+    } else if im_cal.is_none() {
+        im_cal = Some(vec![f64::NAN; ncand]);
     }
-    Ok((Some(im_lo), Some(im_hi), Some(im_cal)))
+    Ok(RtWindows::from_parts(rt_cal, bounds, im_cal))
 }
 
 /// Extract's ion-mobility evidence for one `psms_extracted` row (v4), every one `None`
@@ -4520,11 +8290,12 @@ struct ApexIm {
 /// intense, because at low load the most intense in-tolerance MS1 peak is often another ion
 /// in another mobility band.
 #[allow(clippy::too_many_arguments)]
-fn apex_im_stats(
+fn apex_im_stats<S: Ms2Source + ?Sized>(
     lib: &Library,
-    scans: &[Ms2Scan],
-    rt_scan: &HashMap<u64, Vec<u32>>,
-    ms1_scans: &[Ms1Scan],
+    scans: &S,
+    rt_scan: &RtScanIndex<'_>,
+    ms1_scans: &Ms1Store<'_>,
+    ms1_dir: &Ms1MzDir,
     ms1_rts: &[f64],
     guard: Guard<'_>,
     mass_off: &MassOffset,
@@ -4533,41 +8304,66 @@ fn apex_im_stats(
     cid: u32,
     apex_rt: f64,
     prec_mz: f64,
+    known_ms1_j: Option<usize>,
+    pts: &mut Vec<(f64, f64)>,
 ) -> ApexIm {
     let c = cid as usize;
-    let (med, mad) = demix_apex_scan(scans, rt_scan, apex_rt, prec_mz)
-        .and_then(|si| {
-            let scan = &scans[si];
-            let im = scan.im.as_deref()?;
-            let gim = guard.scan_im(scan);
-            let mut pts: Vec<(f64, f64)> = Vec::new();
-            for &f in lib.cand_frag_mz(cid) {
-                let f = f as f64;
-                let target = f * mass_off.factor_at(f);
-                // The nearest peak the window admits: an interferent nearer in m/z in
-                // another mobility band must not cost the fragment its own peak. With the
-                // gate off every peak is admitted alike and this is `nearest_peak`.
-                let Some(j) =
-                    crate::spectra::nearest_peak_where(&scan.peaks, target, frag_tol, |j| {
-                        guard.admits(c, apex_rt, gim.map(|v| v[j]))
-                    })
-                else {
-                    continue;
-                };
-                pts.push((im[j] as f64, scan.peaks[j].intensity as f64));
-            }
-            let med = crate::stats::weighted_median(&mut pts);
-            let mad = med.and_then(|m| crate::stats::weighted_mean_abs_dev(&pts, m));
-            Some((med, mad))
-        })
-        .unwrap_or((None, None));
+    let (rlo, rhi) = guard.win.rt_bounds(c);
+    let rt_ok = !(apex_rt < rlo || apex_rt > rhi);
+    let (med, mad) = if rt_ok {
+        demix_apex_scan(scans, rt_scan, apex_rt, prec_mz)
+            .and_then(|si| {
+                let im = scans.im(si)?;
+                let gim = guard.scan_im(Some(im));
+                let im_bounds = gim
+                    .zip(guard.win.im_bounds(c))
+                    .map(|(v, (ilo, ihi))| (v, ilo, ihi));
+                let pks = scans.peaks(si);
+                pts.clear();
+                for &f in lib.cand_frag_mz(cid) {
+                    let f = f as f64;
+                    let target = f * mass_off.factor_at(f);
+                    let j_opt = match (pks, im_bounds) {
+                        (ScanPeaks::AoS(ps), Some((v, ilo, ihi))) => {
+                            crate::spectra::nearest_peak_where(ps, target, frag_tol, |j| {
+                                let x = v.get(j);
+                                !(x < ilo || x > ihi)
+                            })
+                        }
+                        (ScanPeaks::AoS(ps), None) => {
+                            crate::spectra::nearest_peak(ps, target, frag_tol)
+                        }
+                        (ScanPeaks::SoA { mz, .. }, Some((v, ilo, ihi))) => {
+                            crate::spectra::nearest_mz_where(mz, target, frag_tol, |j| {
+                                let x = v.get(j);
+                                !(x < ilo || x > ihi)
+                            })
+                        }
+                        (ScanPeaks::SoA { mz, .. }, None) => {
+                            crate::spectra::nearest_mz(mz, target, frag_tol)
+                        }
+                    };
+                    let Some(j) = j_opt else {
+                        continue;
+                    };
+                    pts.push((im.get(j) as f64, pks.intensity(j) as f64));
+                }
+                let med = crate::stats::weighted_median(pts);
+                let mad = med.and_then(|m| crate::stats::weighted_mean_abs_dev(pts, m));
+                Some((med, mad))
+            })
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
     let ms1_apex_im = if ms1_scans.is_empty() {
         None
     } else {
-        let s1 = &ms1_scans[nearest_index(ms1_rts, apex_rt)];
+        let j1 = known_ms1_j.unwrap_or_else(|| nearest_index(ms1_rts, apex_rt));
         let target = prec_mz * cfg.ms1_shift();
-        crate::spectra::ms1_peak_near(s1, target, prec_tol(cfg), med)
-            .and_then(|k| s1.im.as_ref().map(|v| v[k] as f64))
+        ms1_scans
+            .peak_near_dir(ms1_dir, j1, target, prec_tol(cfg), med)
+            .and_then(|k| ms1_scans.im(j1).map(|v| v.get(k) as f64))
     };
     ApexIm {
         apex_im: med,
@@ -4577,8 +8373,129 @@ fn apex_im_stats(
     }
 }
 
+/// Deferred fragment-name token stored in [`ChromRow`] so worker threads do zero `String`
+/// allocations (`EI-16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FragName {
+    Lib(u16),
+    Ms1Mono,
+    Ms1Iso1,
+    Ms1Iso2,
+}
+
+impl FragName {
+    #[inline]
+    fn as_str(self, lib: &Library) -> &str {
+        match self {
+            FragName::Lib(id) => lib.frag_name_str(id),
+            FragName::Ms1Mono => "ms1_mono",
+            FragName::Ms1Iso1 => "ms1_iso1",
+            FragName::Ms1Iso2 => "ms1_iso2",
+        }
+    }
+}
+
+struct SparseTrace {
+    own_rt: Vec<f32>,
+    intensity: Vec<f32>,
+    im: Vec<f32>,
+    trace_offset: u32,
+    trace_len: u32,
+}
+
+enum ChromTrace {
+    /// Unobserved (`trace_len == 0`) or V2/V1 grid skeleton / all-`+0.0` (`uses_shared_axis = true`).
+    Empty {
+        uses_shared_axis: bool,
+        trace_len: u32,
+    },
+    /// Grid-mode row sharing `CandOut::chrom_axis` (or `chrom_q1_axis`).
+    Grid {
+        intensity: Vec<f32>,
+        im: Vec<f32>,
+        trace_offset: u32,
+        trace_len: u32,
+    },
+    /// Sparse-mode row (`emit_window_grid = false`), boxed so `ChromTrace` stays 56 B.
+    Sparse(Box<SparseTrace>),
+}
+
+/// One compact chromatogram row produced by `per_candidate` (`EI-16`).
+struct ChromRow {
+    name: FragName,
+    frag_mz: f64,
+    frag_obs_mz: f64,
+    predicted_intensity: f32,
+    trace: ChromTrace,
+}
+
+/// Row-group cap for `psms_extracted.parquet` (`EI-17`), matching `rescore::HANDOFF_ROW_GROUP_ROWS`.
+const PSM_ROW_GROUP_ROWS: usize = 131_072;
+
+fn psm_write_options(hash_outputs: bool) -> WriteOptions {
+    let opts = WriteOptions::new().row_group_rows(PSM_ROW_GROUP_ROWS);
+    if hash_outputs {
+        opts.content_hash()
+    } else {
+        opts
+    }
+}
+
+/// Inline small buffer for weighted fragment observed-m/z sums (`<= 16` fragments zero heap alloc).
+#[allow(clippy::large_enum_variant)]
+enum FragWSum {
+    Inline([(f64, f64); 16]),
+    Heap(Vec<(f64, f64)>),
+}
+
+impl Default for FragWSum {
+    fn default() -> Self {
+        Self::Inline([(0.0, 0.0); 16])
+    }
+}
+
+impl FragWSum {
+    fn reset(&mut self, len: usize) {
+        if len <= 16 {
+            match self {
+                Self::Inline(arr) => arr[..len].fill((0.0, 0.0)),
+                Self::Heap(v) => {
+                    v.clear();
+                    v.resize(len, (0.0, 0.0));
+                }
+            }
+        } else {
+            match self {
+                Self::Heap(v) => {
+                    v.clear();
+                    v.resize(len, (0.0, 0.0));
+                }
+                Self::Inline(_) => *self = Self::Heap(vec![(0.0, 0.0); len]),
+            }
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self, len: usize) -> &[(f64, f64)] {
+        match self {
+            Self::Inline(arr) => &arr[..len],
+            Self::Heap(v) => &v[..len],
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self, len: usize) -> &mut [(f64, f64)] {
+        match self {
+            Self::Inline(arr) => &mut arr[..len],
+            Self::Heap(v) => &mut v[..len],
+        }
+    }
+}
+
 /// One accepted candidate peak of `extract::run`: its `psms_extracted` row, its
-/// chromatogram rows and its retained alternative peaks.
+/// chromatogram rows and its retained alternative peaks. Static library metadata
+/// (`label`, `peptidoform`, `protein`, `base_peptide_id`, `precursor_mz`, `charge`,
+/// `predicted_irt`) is resolved directly from `&Library` at Arrow batch construction (`EI-17`).
 struct CandOut {
     cid: u32,
     /// Chromatographic peak rank (0 = selected apex). Top-K promotion (#7).
@@ -4591,36 +8508,22 @@ struct CandOut {
     calrt: f64,
     win_lo: f64,
     win_hi: f64,
-    mz: f64,
     contested: f64,
     contested_count_frac: f64,
     apportioned_frac: f64,
-    z: i32,
-    label: String,
-    base: u32,
-    pform: String,
-    prot: String,
-    irt: f32,
     ms1_m1: Option<f64>,
     ms1_mono: Option<f64>,
     ms1_i1: Option<f64>,
     ms1_i2: Option<f64>,
     ms1_mono_ppm: Option<f64>,
     /// Gate diagnostic scores, computed for EVERY accepted candidate regardless
-    /// of `gate_mode` (sensitivity program): the single-apex-scan intensity
-    /// Pearson, the peak-integrated spectral Pearson, and the temporal co-elution
-    /// score. Emitted so an offline analysis can compare gate metrics (and their
-    /// combination) at matched pool size, without re-extraction.
+    /// of `gate_mode` (sensitivity program).
     gate_apex: f32,
     gate_peak_spectral: f32,
     gate_coelution: f32,
     gate_spectral_entropy: f32,
-    /// The window-mean score (`GateMode::WindowMean`) of the candidate, whatever the gate
-    /// mode, for the offline design of a gate (`emit_gate_diagnostics` only).
     gate_window_mean: f32,
-    /// Spectrum-centric demix features (D2), all 0 unless `emit_demix_features`:
-    /// residual-explained fraction, active-set survival flag, and this candidate's
-    /// fraction of the total demixed abundance at its apex.
+    /// Spectrum-centric demix features (D2), all 0 unless `emit_demix_features`.
     deconv_explained: f32,
     deconv_active: f32,
     deconv_share: f32,
@@ -4630,40 +8533,113 @@ struct CandOut {
     im: ApexIm,
     /// The per-fragment Q1 decision (psms_extracted v6, `extract.q1_fragments`).
     q1f: Option<q1frag::Q1fRow>,
-    /// (cid, frag_name, frag_mz, frag_obs_mz, predicted_intensity, rt, intensity, im)
-    chrom: Vec<ChromOutputRow>,
-    /// Under `extract.q1_traces`: the same rows on Q1 cycles (`chromatograms_q1.parquet`), and
-    /// one Q1 class per row (the fragment's decision at the row's apex, NaN on the MS1 rows);
-    /// empty otherwise.
-    chrom_q1: Vec<ChromOutputRow>,
+    /// Shared RT axis for grid-mode rows in `chrom` (empty in sparse mode or when absent).
+    chrom_axis: Vec<f32>,
+    /// Chromatogram rows (pre-trimmed on V2; full traces with optional shared axis on V1).
+    chrom: Vec<ChromRow>,
+    /// Shared RT axis for rows in `chrom_q1` (`extract.q1_traces`).
+    chrom_q1_axis: Vec<f32>,
+    /// Under `extract.q1_traces`: the same rows on Q1 cycles (`chromatograms_q1.parquet`).
+    chrom_q1: Vec<ChromRow>,
     chrom_q1_class: Vec<f32>,
-    /// Top-K retained peak groups (sensitivity_plan P1.1/P1.2), populated only
-    /// when `retain_top_peaks > 1`. Each: (rank, apex_rt, start_rt, end_rt,
-    /// evidence_count, area). Ranked by co-eluting fragment breadth (not
-    /// intensity). The main PSM above still reports the single selected apex,
-    /// so FDR is unaffected; these are candidate peaks for an offline peak-
-    /// selection model. Empty for K=1.
+    /// Top-K retained peak groups, populated only when `retain_top_peaks > 1`.
     peaks: Vec<(u8, f64, f64, f64, f64, f64)>,
 }
 
-/// The `psms_extracted` rows not yet written, as the columns the table has always had.
-///
-/// The table used to be held whole, 21 to 32 column vectors for every accepted row, and
-/// written once at the end through `write_table`, which cut it into 65,536-row chunks.
-/// Now `PsmStream` writes a full chunk as soon as it fills, through the same writer, so
-/// the writer sees the same chunks and the file is byte-identical (`write_table_chunked_hashed`
-/// states why the chunk sequence is what matters). Only the demix features need the
-/// whole table, because they are patched in after the loop; with
-/// `emit_demix_features` the rows are kept and written at the end as before.
-///
-/// On spectra that carry 1/K0 (`has_im`) the rows also keep their [`ApexIm`], and the table
-/// is v4: `apex_im` filled, then `apex_im_mad`, `ms1_apex_im` and `im_pred_cal`. Otherwise it
-/// is the v2 table with its always-null `apex_im`, byte for byte.
+const _: () = assert!(crate::stages::q1score::Q1P_COLUMNS.len() == 8);
+
+/// SoA storage for `extract.q1_fragments` / `q1_precursor` / `q1_multiscale` / `q1_dec_features`
+/// columns (`EI-17`). Immediately flattens each row's 4 `Vec<f32>` fragment lists into Arrow
+/// offset/value buffers on push, avoiding 65,536 × 4 live heap blocks and transpose passes.
+#[derive(Default)]
+struct Q1fCols {
+    n_present: Vec<f64>,
+    n_belong: Vec<f64>,
+    n_interfered: Vec<f64>,
+    belong_share: Vec<f64>,
+    interfered_share: Vec<f64>,
+    offset_median: Vec<f64>,
+    offset_mad: Vec<f64>,
+    corr2d: Vec<f64>,
+    fit_resid: Vec<f64>,
+    centre: Vec<f64>,
+    width: Vec<f64>,
+    apex_shift_cycles: Vec<f64>,
+    moved_s: Vec<f64>,
+    class_offs: Vec<i32>,
+    class_vals: Vec<f32>,
+    offset_offs: Vec<i32>,
+    offset_vals: Vec<f32>,
+    resid_offs: Vec<i32>,
+    resid_vals: Vec<f32>,
+    corr2d_offs: Vec<i32>,
+    corr2d_vals: Vec<f32>,
+    list_overflow: Option<&'static str>,
+    q1p: [Vec<f64>; 8],
+    q1m: Vec<Vec<f64>>,
+    q1d: [Vec<f64>; 5],
+}
+
+fn push_list_f32_col(
+    offs: &mut Vec<i32>,
+    vals: &mut Vec<f32>,
+    overflow: &mut Option<&'static str>,
+    name: &'static str,
+    row: &[f32],
+) {
+    if offs.is_empty() {
+        offs.push(0);
+    }
+    vals.extend_from_slice(row);
+    match i32::try_from(vals.len()) {
+        Ok(end) => offs.push(end),
+        Err(_) => {
+            if overflow.is_none() {
+                *overflow = Some(name);
+            }
+            offs.push(i32::MAX);
+        }
+    }
+}
+
+fn replace_offs(offs: &mut Vec<i32>, next_cap: usize) -> Vec<i32> {
+    let mut fresh = if next_cap > 0 {
+        let mut v = Vec::with_capacity(next_cap + 1);
+        v.push(0);
+        v
+    } else {
+        Vec::new()
+    };
+    std::mem::swap(offs, &mut fresh);
+    if fresh.is_empty() {
+        fresh.push(0);
+    }
+    fresh
+}
+
+fn check_utf8_len(col: &str, bytes: usize) -> Result<()> {
+    if bytes > i32::MAX as usize {
+        anyhow::bail!(
+            "psms_extracted: column '{col}' holds {bytes} bytes of text in one chunk, \
+             over the 2 GiB a utf8 chunk can hold"
+        );
+    }
+    Ok(())
+}
+
+/// SoA pending rows for `psms_extracted`, materialized directly into Arrow `RecordBatch`es
+/// for [`BatchWriter`] (`EI-17`). Static library columns are read from `&Library` with zero
+/// per-row `String` allocations.
 #[derive(Default)]
 struct PsmRows {
-    /// The spectra carry 1/K0: `im` holds one [`ApexIm`] per row.
+    /// The spectra carry 1/K0: the 4 IM columns are populated (v4).
     has_im: bool,
-    im: Vec<ApexIm>,
+    /// Capacity reserved lazily on the first push of a chunk (0 when unstreamed).
+    next_cap: usize,
+    im_apex: Vec<Option<f64>>,
+    im_mad: Vec<Option<f64>>,
+    im_ms1: Vec<Option<f64>>,
+    im_pred_cal: Vec<Option<f64>>,
     cid: Vec<u32>,
     peak_rank: Vec<i32>,
     apex_rt: Vec<f64>,
@@ -4674,13 +8650,6 @@ struct PsmRows {
     calrt: Vec<f64>,
     win_lo: Vec<f64>,
     win_hi: Vec<f64>,
-    mz: Vec<f64>,
-    z: Vec<i32>,
-    label: Vec<String>,
-    base: Vec<u32>,
-    pform: Vec<String>,
-    prot: Vec<String>,
-    irt: Vec<f32>,
     contested: Vec<f64>,
     ms1_m1: Vec<Option<f64>>,
     ms1_mono: Vec<Option<f64>>,
@@ -4699,8 +8668,7 @@ struct PsmRows {
     deconv_share: Vec<f32>,
     deconv_collin: Vec<f32>,
     deconv_shadow: Vec<f32>,
-    /// One per row under `extract.q1_fragments`, empty otherwise.
-    q1f: Vec<q1frag::Q1fRow>,
+    q1f: Q1fCols,
 }
 
 impl PsmRows {
@@ -4708,10 +8676,95 @@ impl PsmRows {
         self.cid.len()
     }
 
+    fn reserve_first(&mut self, cfg: &ExtractConfig) {
+        let cap = self.next_cap;
+        if cap == 0 || !self.cid.is_empty() {
+            return;
+        }
+        if self.has_im {
+            self.im_apex.reserve(cap);
+            self.im_mad.reserve(cap);
+            self.im_ms1.reserve(cap);
+            self.im_pred_cal.reserve(cap);
+        }
+        self.cid.reserve(cap);
+        self.peak_rank.reserve(cap);
+        self.apex_rt.reserve(cap);
+        self.apex_int.reserve(cap);
+        self.n_match.reserve(cap);
+        self.npred.reserve(cap);
+        self.corun.reserve(cap);
+        self.calrt.reserve(cap);
+        if cfg.emit_rt_window {
+            self.win_lo.reserve(cap);
+            self.win_hi.reserve(cap);
+        }
+        self.contested.reserve(cap);
+        self.ms1_m1.reserve(cap);
+        self.ms1_mono.reserve(cap);
+        self.ms1_i1.reserve(cap);
+        self.ms1_i2.reserve(cap);
+        if cfg.emit_ms1_mass_error {
+            self.ms1_mono_ppm.reserve(cap);
+        }
+        if cfg.emit_contested_features {
+            self.contested_count.reserve(cap);
+            self.apportioned.reserve(cap);
+        }
+        if cfg.emit_gate_diagnostics {
+            self.gate_apex.reserve(cap);
+            self.gate_peakspec.reserve(cap);
+            self.gate_coel.reserve(cap);
+            self.gate_se.reserve(cap);
+            self.gate_wm.reserve(cap);
+        }
+        if cfg.emit_demix_features {
+            self.deconv_expl.reserve(cap);
+            self.deconv_act.reserve(cap);
+            self.deconv_share.reserve(cap);
+            self.deconv_collin.reserve(cap);
+            self.deconv_shadow.reserve(cap);
+        }
+        if cfg.q1_fragments.on() {
+            let q = &mut self.q1f;
+            q.n_present.reserve(cap);
+            q.n_belong.reserve(cap);
+            q.n_interfered.reserve(cap);
+            q.belong_share.reserve(cap);
+            q.interfered_share.reserve(cap);
+            q.offset_median.reserve(cap);
+            q.offset_mad.reserve(cap);
+            q.corr2d.reserve(cap);
+            q.fit_resid.reserve(cap);
+            q.centre.reserve(cap);
+            q.width.reserve(cap);
+            q.apex_shift_cycles.reserve(cap);
+            if cfg.q1_repick {
+                q.moved_s.reserve(cap);
+            }
+            if cfg.q1_precursor {
+                for v in &mut q.q1p {
+                    v.reserve(cap);
+                }
+            }
+            if cfg.q1_dec_features {
+                for v in &mut q.q1d {
+                    v.reserve(cap);
+                }
+            }
+        }
+    }
+
     /// Append one row; its chromatogram rows are the caller's.
     fn push(&mut self, r: CandOut, cfg: &ExtractConfig) {
+        if self.cid.is_empty() && self.next_cap > 0 {
+            self.reserve_first(cfg);
+        }
         if self.has_im {
-            self.im.push(r.im);
+            self.im_apex.push(r.im.apex_im);
+            self.im_mad.push(r.im.apex_im_mad);
+            self.im_ms1.push(r.im.ms1_apex_im);
+            self.im_pred_cal.push(r.im.im_pred_cal);
         }
         self.cid.push(r.cid);
         self.peak_rank.push(r.peak_rank as i32);
@@ -4725,18 +8778,11 @@ impl PsmRows {
             self.win_lo.push(r.win_lo);
             self.win_hi.push(r.win_hi);
         }
-        self.mz.push(r.mz);
         self.contested.push(r.contested);
         if cfg.emit_contested_features {
             self.contested_count.push(r.contested_count_frac);
             self.apportioned.push(r.apportioned_frac);
         }
-        self.z.push(r.z);
-        self.label.push(r.label);
-        self.base.push(r.base);
-        self.pform.push(r.pform);
-        self.prot.push(r.prot);
-        self.irt.push(r.irt);
         self.ms1_m1.push(r.ms1_m1);
         self.ms1_mono.push(r.ms1_mono);
         self.ms1_i1.push(r.ms1_i1);
@@ -4759,318 +8805,3868 @@ impl PsmRows {
             self.deconv_shadow.push(r.deconv_shadow);
         }
         if cfg.q1_fragments.on() {
-            self.q1f.push(r.q1f.unwrap_or_default());
+            let row = r.q1f.unwrap_or_default();
+            let q = &mut self.q1f;
+            q.n_present.push(row.summary.n_present);
+            q.n_belong.push(row.summary.n_belong);
+            q.n_interfered.push(row.summary.n_interfered);
+            q.belong_share.push(row.summary.belong_share);
+            q.interfered_share.push(row.summary.interfered_share);
+            q.offset_median.push(row.summary.offset_median);
+            q.offset_mad.push(row.summary.offset_mad);
+            q.corr2d.push(row.summary.corr2d);
+            q.fit_resid.push(row.summary.fit_resid);
+            q.centre.push(row.summary.centre);
+            q.width.push(row.summary.width);
+            q.apex_shift_cycles.push(row.apex_shift_cycles);
+            if cfg.q1_repick {
+                q.moved_s.push(row.moved_s);
+            }
+            push_list_f32_col(
+                &mut q.class_offs,
+                &mut q.class_vals,
+                &mut q.list_overflow,
+                "q1f_frag_class",
+                &row.class,
+            );
+            push_list_f32_col(
+                &mut q.offset_offs,
+                &mut q.offset_vals,
+                &mut q.list_overflow,
+                "q1f_frag_offset",
+                &row.offset,
+            );
+            push_list_f32_col(
+                &mut q.resid_offs,
+                &mut q.resid_vals,
+                &mut q.list_overflow,
+                "q1f_frag_resid",
+                &row.resid,
+            );
+            push_list_f32_col(
+                &mut q.corr2d_offs,
+                &mut q.corr2d_vals,
+                &mut q.list_overflow,
+                "q1f_frag_corr2d",
+                &row.corr2d,
+            );
+            if cfg.q1_precursor {
+                for (col, v) in q.q1p.iter_mut().zip(row.q1p.iter().copied()) {
+                    col.push(v);
+                }
+            }
+            if cfg.q1_multiscale {
+                let n_q1m = if cfg.q1_precursor { 12 } else { 9 };
+                if q.q1m.is_empty() {
+                    q.q1m = (0..n_q1m)
+                        .map(|_| Vec::with_capacity(self.next_cap))
+                        .collect();
+                }
+                for (col, v) in q.q1m.iter_mut().zip(row.q1m.iter().copied()) {
+                    col.push(v);
+                }
+            }
+            if cfg.q1_dec_features {
+                for (col, v) in q.q1d.iter_mut().zip(row.q1d) {
+                    col.push(v);
+                }
+            }
         }
     }
 
-    /// Move the pending rows out as the table's columns, in the table's column order,
-    /// with library-wide candidate ids (`offset` is `Library::global_offset`).
-    fn take_cols(&mut self, offset: u32, cfg: &ExtractConfig) -> Vec<Col> {
-        use std::mem::take;
-        let n = self.len();
-        // The 1/K0 columns: read off the stored rows on 4D data (v4); on 3D data the one
-        // always-null `apex_im` of v2.
-        let im = take(&mut self.im);
-        debug_assert!(
-            !self.has_im || im.len() == n,
-            "one ApexIm per row on 4D data"
-        );
-        let im_col =
-            |f: fn(&ApexIm) -> Option<f64>| -> Vec<Option<f64>> { im.iter().map(f).collect() };
-        let mut im_cols = if self.has_im {
-            vec![
-                Col::OptF64("apex_im".into(), im_col(|a| a.apex_im)),
-                Col::OptF64("apex_im_mad".into(), im_col(|a| a.apex_im_mad)),
-                Col::OptF64("ms1_apex_im".into(), im_col(|a| a.ms1_apex_im)),
-                Col::OptF64("im_pred_cal".into(), im_col(|a| a.im_pred_cal)),
-            ]
-        } else {
-            vec![Col::OptF64("apex_im".into(), vec![None; n])]
-        };
-        let mut cols = vec![
-            Col::U32(
-                "candidate_id".into(),
-                self.cid.iter().map(|c| c + offset).collect(),
-            ),
-            Col::I32("peak_rank".into(), take(&mut self.peak_rank)),
-            Col::F64("apex_rt".into(), take(&mut self.apex_rt)),
-        ];
-        cols.append(&mut im_cols);
-        cols.extend([
-            Col::F32("apex_intensity".into(), take(&mut self.apex_int)),
-            Col::I32("n_matched_fragments".into(), take(&mut self.n_match)),
-            Col::I32("n_predicted_fragments".into(), take(&mut self.npred)),
-            Col::I32("coelution_run".into(), take(&mut self.corun)),
-            Col::F64("rt_pred_cal".into(), take(&mut self.calrt)),
-            Col::F64("precursor_mz".into(), take(&mut self.mz)),
-            Col::I32("charge".into(), take(&mut self.z)),
-            Col::Str("label".into(), take(&mut self.label)),
-            Col::U32("base_peptide_id".into(), take(&mut self.base)),
-            Col::Str("peptidoform".into(), take(&mut self.pform)),
-            Col::Str("protein".into(), take(&mut self.prot)),
-            Col::F32("predicted_irt".into(), take(&mut self.irt)),
-            Col::F64("contested_frac".into(), take(&mut self.contested)),
-            Col::OptF64("ms1_isom1".into(), take(&mut self.ms1_m1)),
-            Col::OptF64("ms1_mono".into(), take(&mut self.ms1_mono)),
-            Col::OptF64("ms1_iso1".into(), take(&mut self.ms1_i1)),
-            Col::OptF64("ms1_iso2".into(), take(&mut self.ms1_i2)),
-        ]);
-        self.cid.clear();
-        // Richer soft-competition columns only when emit_contested_features (default-off
-        // keeps the schema byte-identical; contested_frac above is the pre-existing one).
-        if cfg.emit_contested_features {
-            cols.push(Col::F64(
-                "contested_count_frac".into(),
-                take(&mut self.contested_count),
-            ));
-            cols.push(Col::F64(
-                "apportioned_frac".into(),
-                take(&mut self.apportioned),
-            ));
+    fn build_lib_cols(cid_local: &[u32], lib: &Library) -> Result<[ArrayRef; 7]> {
+        let n = cid_local.len();
+        let mut prec_mz = Vec::with_capacity(n);
+        let mut charge = Vec::with_capacity(n);
+        let mut base = Vec::with_capacity(n);
+        let mut irt = Vec::with_capacity(n);
+        let mut label_bytes = 0usize;
+        let mut pform_bytes = 0usize;
+        let mut prot_bytes = 0usize;
+        for &c in cid_local {
+            let cand = lib.cand(c);
+            prec_mz.push(cand.precursor_mz);
+            charge.push(cand.charge);
+            base.push(cand.base_peptide_id);
+            irt.push(cand.predicted_irt);
+            label_bytes += if cand.is_decoy { 5 } else { 6 };
+            pform_bytes += cand.peptidoform.len();
+            prot_bytes += cand.protein.len();
         }
-        // Diagnostic gate-score columns only when enabled (default-off keeps the schema
-        // byte-identical to the production chain).
+        check_utf8_len("label", label_bytes)?;
+        check_utf8_len("peptidoform", pform_bytes)?;
+        check_utf8_len("protein", prot_bytes)?;
+        let label = StringArray::from_iter_values(cid_local.iter().map(|&c| {
+            if lib.cand(c).is_decoy {
+                "decoy"
+            } else {
+                "target"
+            }
+        }));
+        let pform =
+            StringArray::from_iter_values(cid_local.iter().map(|&c| lib.cand(c).peptidoform));
+        let prot = StringArray::from_iter_values(cid_local.iter().map(|&c| lib.cand(c).protein));
+        Ok([
+            Arc::new(Float64Array::from(prec_mz)),
+            Arc::new(Int32Array::from(charge)),
+            Arc::new(label),
+            Arc::new(UInt32Array::from(base)),
+            Arc::new(pform),
+            Arc::new(prot),
+            Arc::new(Float32Array::from(irt)),
+        ])
+    }
+
+    /// Move pending rows directly into an Arrow `RecordBatch` in the exact schema order of
+    /// `psms_extracted`, pre-allocating column buffers with `next_cap` (`EI-17`).
+    fn take_batch(
+        &mut self,
+        offset: u32,
+        lib: &Library,
+        cfg: &ExtractConfig,
+        next_cap: usize,
+    ) -> Result<RecordBatch> {
+        if let Some(name) = self.q1f.list_overflow {
+            anyhow::bail!(
+                "psms_extracted: list column '{name}' exceeded i32::MAX elements in one chunk"
+            );
+        }
+        let n = self.len();
+        let mut cid = std::mem::replace(&mut self.cid, Vec::with_capacity(next_cap));
+        let [prec_mz_arr, charge_arr, label_arr, base_arr, pform_arr, prot_arr, irt_arr] =
+            Self::build_lib_cols(&cid, lib)?;
+        if offset != 0 {
+            for c in &mut cid {
+                *c += offset;
+            }
+        }
+        let take_f64 = |v: &mut Vec<f64>| std::mem::replace(v, Vec::with_capacity(next_cap));
+        let take_f32 = |v: &mut Vec<f32>| std::mem::replace(v, Vec::with_capacity(next_cap));
+        let take_i32 = |v: &mut Vec<i32>| std::mem::replace(v, Vec::with_capacity(next_cap));
+        let take_opt_f64 =
+            |v: &mut Vec<Option<f64>>| std::mem::replace(v, Vec::with_capacity(next_cap));
+
+        let mut fields: Vec<Field> = Vec::with_capacity(48);
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(48);
+        let mut push_col = |name: &str, dt: DataType, nullable: bool, arr: ArrayRef| {
+            fields.push(Field::new(name, dt, nullable));
+            arrays.push(arr);
+        };
+
+        push_col(
+            "candidate_id",
+            DataType::UInt32,
+            false,
+            Arc::new(UInt32Array::from(cid)),
+        );
+        push_col(
+            "peak_rank",
+            DataType::Int32,
+            false,
+            Arc::new(Int32Array::from(take_i32(&mut self.peak_rank))),
+        );
+        push_col(
+            "apex_rt",
+            DataType::Float64,
+            false,
+            Arc::new(Float64Array::from(take_f64(&mut self.apex_rt))),
+        );
+        if self.has_im {
+            let im_apex = take_opt_f64(&mut self.im_apex);
+            debug_assert_eq!(im_apex.len(), n, "one apex_im per row on 4D data");
+            push_col(
+                "apex_im",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::from(im_apex)),
+            );
+            push_col(
+                "apex_im_mad",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::from(take_opt_f64(&mut self.im_mad))),
+            );
+            push_col(
+                "ms1_apex_im",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::from(take_opt_f64(&mut self.im_ms1))),
+            );
+            push_col(
+                "im_pred_cal",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::from(take_opt_f64(&mut self.im_pred_cal))),
+            );
+        } else {
+            push_col(
+                "apex_im",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::new_null(n)),
+            );
+        }
+        push_col(
+            "apex_intensity",
+            DataType::Float32,
+            false,
+            Arc::new(Float32Array::from(take_f32(&mut self.apex_int))),
+        );
+        push_col(
+            "n_matched_fragments",
+            DataType::Int32,
+            false,
+            Arc::new(Int32Array::from(take_i32(&mut self.n_match))),
+        );
+        push_col(
+            "n_predicted_fragments",
+            DataType::Int32,
+            false,
+            Arc::new(Int32Array::from(take_i32(&mut self.npred))),
+        );
+        push_col(
+            "coelution_run",
+            DataType::Int32,
+            false,
+            Arc::new(Int32Array::from(take_i32(&mut self.corun))),
+        );
+        push_col(
+            "rt_pred_cal",
+            DataType::Float64,
+            false,
+            Arc::new(Float64Array::from(take_f64(&mut self.calrt))),
+        );
+        push_col("precursor_mz", DataType::Float64, false, prec_mz_arr);
+        push_col("charge", DataType::Int32, false, charge_arr);
+        push_col("label", DataType::Utf8, false, label_arr);
+        push_col("base_peptide_id", DataType::UInt32, false, base_arr);
+        push_col("peptidoform", DataType::Utf8, false, pform_arr);
+        push_col("protein", DataType::Utf8, false, prot_arr);
+        push_col("predicted_irt", DataType::Float32, false, irt_arr);
+        push_col(
+            "contested_frac",
+            DataType::Float64,
+            false,
+            Arc::new(Float64Array::from(take_f64(&mut self.contested))),
+        );
+        push_col(
+            "ms1_isom1",
+            DataType::Float64,
+            true,
+            Arc::new(Float64Array::from(take_opt_f64(&mut self.ms1_m1))),
+        );
+        push_col(
+            "ms1_mono",
+            DataType::Float64,
+            true,
+            Arc::new(Float64Array::from(take_opt_f64(&mut self.ms1_mono))),
+        );
+        push_col(
+            "ms1_iso1",
+            DataType::Float64,
+            true,
+            Arc::new(Float64Array::from(take_opt_f64(&mut self.ms1_i1))),
+        );
+        push_col(
+            "ms1_iso2",
+            DataType::Float64,
+            true,
+            Arc::new(Float64Array::from(take_opt_f64(&mut self.ms1_i2))),
+        );
+        if cfg.emit_contested_features {
+            push_col(
+                "contested_count_frac",
+                DataType::Float64,
+                false,
+                Arc::new(Float64Array::from(take_f64(&mut self.contested_count))),
+            );
+            push_col(
+                "apportioned_frac",
+                DataType::Float64,
+                false,
+                Arc::new(Float64Array::from(take_f64(&mut self.apportioned))),
+            );
+        }
         if cfg.emit_gate_diagnostics {
-            cols.push(Col::F32("gate_apex".into(), take(&mut self.gate_apex)));
-            cols.push(Col::F32(
-                "gate_peak_spectral".into(),
-                take(&mut self.gate_peakspec),
-            ));
-            cols.push(Col::F32("gate_coelution".into(), take(&mut self.gate_coel)));
-            cols.push(Col::F32(
-                "gate_spectral_entropy".into(),
-                take(&mut self.gate_se),
-            ));
-            cols.push(Col::F32("gate_window_mean".into(), take(&mut self.gate_wm)));
+            push_col(
+                "gate_apex",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(take_f32(&mut self.gate_apex))),
+            );
+            push_col(
+                "gate_peak_spectral",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(take_f32(&mut self.gate_peakspec))),
+            );
+            push_col(
+                "gate_coelution",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(take_f32(&mut self.gate_coel))),
+            );
+            push_col(
+                "gate_spectral_entropy",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(take_f32(&mut self.gate_se))),
+            );
+            push_col(
+                "gate_window_mean",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(take_f32(&mut self.gate_wm))),
+            );
         }
         if cfg.emit_rt_window {
-            cols.push(Col::F64("rt_lo".into(), take(&mut self.win_lo)));
-            cols.push(Col::F64("rt_hi".into(), take(&mut self.win_hi)));
+            push_col(
+                "rt_lo",
+                DataType::Float64,
+                false,
+                Arc::new(Float64Array::from(take_f64(&mut self.win_lo))),
+            );
+            push_col(
+                "rt_hi",
+                DataType::Float64,
+                false,
+                Arc::new(Float64Array::from(take_f64(&mut self.win_hi))),
+            );
         }
         if cfg.emit_ms1_mass_error {
-            cols.push(Col::OptF64(
-                "ms1_mono_ppm".into(),
-                take(&mut self.ms1_mono_ppm),
-            ));
+            push_col(
+                "ms1_mono_ppm",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::from(take_opt_f64(&mut self.ms1_mono_ppm))),
+            );
         }
         if cfg.emit_demix_features {
-            cols.push(Col::F32(
-                "deconv_explained_frac".into(),
-                take(&mut self.deconv_expl),
-            ));
-            cols.push(Col::F32("deconv_active".into(), take(&mut self.deconv_act)));
-            cols.push(Col::F32(
-                "deconv_share".into(),
-                take(&mut self.deconv_share),
-            ));
-            cols.push(Col::F32(
-                "deconv_max_collinearity".into(),
-                take(&mut self.deconv_collin),
-            ));
-            cols.push(Col::F32(
-                "shadow_kept_frac".into(),
-                take(&mut self.deconv_shadow),
-            ));
-        }
-        // The unfragmented-precursor and multi-scale Q1 values of the rows (v8), taken out of
-        // the decision rows below and written last.
-        let mut q1p_rows: Vec<Vec<f64>> = Vec::new();
-        let mut q1m_rows: Vec<Vec<f64>> = Vec::new();
-        let mut q1d_rows: Vec<Vec<f64>> = Vec::new();
-        // psms_extracted v6: the per-fragment Q1 decision, appended last, only under
-        // `extract.q1_fragments`: the row's summary, then one list per decision with an entry
-        // per library fragment.
-        if cfg.q1_fragments.on() {
-            let q = take(&mut self.q1f);
-            let col = |f: fn(&q1frag::Q1fRow) -> f64| -> Vec<f64> { q.iter().map(f).collect() };
-            cols.push(Col::F64(
-                "q1f_n_present".into(),
-                col(|r| r.summary.n_present),
-            ));
-            cols.push(Col::F64("q1f_n_belong".into(), col(|r| r.summary.n_belong)));
-            cols.push(Col::F64(
-                "q1f_n_interfered".into(),
-                col(|r| r.summary.n_interfered),
-            ));
-            cols.push(Col::F64(
-                "q1f_belong_share".into(),
-                col(|r| r.summary.belong_share),
-            ));
-            cols.push(Col::F64(
-                "q1f_interfered_share".into(),
-                col(|r| r.summary.interfered_share),
-            ));
-            cols.push(Col::F64(
-                "q1f_offset_median".into(),
-                col(|r| r.summary.offset_median),
-            ));
-            cols.push(Col::F64(
-                "q1f_offset_mad".into(),
-                col(|r| r.summary.offset_mad),
-            ));
-            cols.push(Col::F64("q1f_corr2d".into(), col(|r| r.summary.corr2d)));
-            cols.push(Col::F64(
-                "q1f_fit_resid".into(),
-                col(|r| r.summary.fit_resid),
-            ));
-            cols.push(Col::F64("q1f_centre".into(), col(|r| r.summary.centre)));
-            cols.push(Col::F64("q1f_width".into(), col(|r| r.summary.width)));
-            cols.push(Col::F64(
-                "q1f_apex_shift_cycles".into(),
-                col(|r| r.apex_shift_cycles),
-            ));
-            if cfg.q1_repick {
-                cols.push(Col::F64("q1f_apex_moved_s".into(), col(|r| r.moved_s)));
-            }
-            let (mut cl, mut of, mut rs, mut cr) = (
-                Vec::with_capacity(q.len()),
-                Vec::with_capacity(q.len()),
-                Vec::with_capacity(q.len()),
-                Vec::with_capacity(q.len()),
+            push_col(
+                "deconv_explained_frac",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(take_f32(&mut self.deconv_expl))),
             );
-            for r in q {
-                cl.push(r.class);
-                of.push(r.offset);
-                rs.push(r.resid);
-                cr.push(r.corr2d);
-                if cfg.q1_precursor {
-                    q1p_rows.push(r.q1p);
-                }
-                if cfg.q1_multiscale {
-                    q1m_rows.push(r.q1m);
-                }
-                if cfg.q1_dec_features {
-                    q1d_rows.push(r.q1d);
-                }
-            }
-            cols.push(Col::ListF32("q1f_frag_class".into(), cl));
-            cols.push(Col::ListF32("q1f_frag_offset".into(), of));
-            cols.push(Col::ListF32("q1f_frag_resid".into(), rs));
-            cols.push(Col::ListF32("q1f_frag_corr2d".into(), cr));
+            push_col(
+                "deconv_active",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(take_f32(&mut self.deconv_act))),
+            );
+            push_col(
+                "deconv_share",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(take_f32(&mut self.deconv_share))),
+            );
+            push_col(
+                "deconv_max_collinearity",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(take_f32(&mut self.deconv_collin))),
+            );
+            push_col(
+                "shadow_kept_frac",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(take_f32(&mut self.deconv_shadow))),
+            );
         }
-        // psms_extracted v8: the unfragmented-precursor evidence and the multi-scale Q1
-        // scores, appended last, each only under its key (`stages::q1score`).
+        if cfg.q1_fragments.on() {
+            let q = &mut self.q1f;
+            let take_qf = |v: &mut Vec<f64>| std::mem::replace(v, Vec::with_capacity(next_cap));
+            for (name, v) in [
+                ("q1f_n_present", &mut q.n_present),
+                ("q1f_n_belong", &mut q.n_belong),
+                ("q1f_n_interfered", &mut q.n_interfered),
+                ("q1f_belong_share", &mut q.belong_share),
+                ("q1f_interfered_share", &mut q.interfered_share),
+                ("q1f_offset_median", &mut q.offset_median),
+                ("q1f_offset_mad", &mut q.offset_mad),
+                ("q1f_corr2d", &mut q.corr2d),
+                ("q1f_fit_resid", &mut q.fit_resid),
+                ("q1f_centre", &mut q.centre),
+                ("q1f_width", &mut q.width),
+                ("q1f_apex_shift_cycles", &mut q.apex_shift_cycles),
+            ] {
+                push_col(
+                    name,
+                    DataType::Float64,
+                    false,
+                    Arc::new(Float64Array::from(take_qf(v))),
+                );
+            }
+            if cfg.q1_repick {
+                push_col(
+                    "q1f_apex_moved_s",
+                    DataType::Float64,
+                    false,
+                    Arc::new(Float64Array::from(take_qf(&mut q.moved_s))),
+                );
+            }
+            let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+            let list_dt = DataType::List(item_field.clone());
+            for (name, offs_v, vals_v) in [
+                ("q1f_frag_class", &mut q.class_offs, &mut q.class_vals),
+                ("q1f_frag_offset", &mut q.offset_offs, &mut q.offset_vals),
+                ("q1f_frag_resid", &mut q.resid_offs, &mut q.resid_vals),
+                ("q1f_frag_corr2d", &mut q.corr2d_offs, &mut q.corr2d_vals),
+            ] {
+                let prev_vals = vals_v.len();
+                let offs = replace_offs(offs_v, next_cap);
+                let vals = std::mem::replace(
+                    vals_v,
+                    Vec::with_capacity(if next_cap > 0 { prev_vals } else { 0 }),
+                );
+                let arr = ListArray::new(
+                    item_field.clone(),
+                    OffsetBuffer::new(ScalarBuffer::from(offs)),
+                    Arc::new(Float32Array::from(vals)),
+                    None,
+                );
+                push_col(name, list_dt.clone(), true, Arc::new(arr));
+            }
+        }
         if cfg.q1_precursor && cfg.q1_fragments.on() {
-            for (k, name) in crate::stages::q1score::Q1P_COLUMNS.iter().enumerate() {
-                cols.push(Col::F64(
-                    (*name).into(),
-                    q1p_rows.iter().map(|v| v[k]).collect(),
-                ));
+            for (k, &name) in crate::stages::q1score::Q1P_COLUMNS.iter().enumerate() {
+                let v = std::mem::replace(&mut self.q1f.q1p[k], Vec::with_capacity(next_cap));
+                push_col(
+                    name,
+                    DataType::Float64,
+                    false,
+                    Arc::new(Float64Array::from(v)),
+                );
             }
         }
         if cfg.q1_multiscale && cfg.q1_fragments.on() {
             let names = crate::stages::q1score::q1m_columns(cfg.q1_precursor);
-            for (k, name) in names.iter().enumerate() {
-                cols.push(Col::F64(
-                    (*name).into(),
-                    q1m_rows.iter().map(|v| v[k]).collect(),
-                ));
+            for (k, &name) in names.iter().enumerate() {
+                let v = match self.q1f.q1m.get_mut(k) {
+                    Some(slot) => std::mem::replace(slot, Vec::with_capacity(next_cap)),
+                    None => Vec::new(),
+                };
+                push_col(
+                    name,
+                    DataType::Float64,
+                    false,
+                    Arc::new(Float64Array::from(v)),
+                );
             }
         }
         if cfg.q1_dec_features && cfg.q1_fragments.on() {
-            for (k, name) in crate::stages::q1dec::Q1D_COLUMNS.iter().enumerate() {
-                cols.push(Col::F64(
-                    (*name).into(),
-                    q1d_rows.iter().map(|v| v[k]).collect(),
-                ));
+            for (k, &name) in crate::stages::q1dec::Q1D_COLUMNS.iter().enumerate() {
+                let v = std::mem::replace(&mut self.q1f.q1d[k], Vec::with_capacity(next_cap));
+                push_col(
+                    name,
+                    DataType::Float64,
+                    false,
+                    Arc::new(Float64Array::from(v)),
+                );
             }
         }
-        cols
+        let schema = Arc::new(Schema::new(fields));
+        Ok(RecordBatch::try_new(schema, arrays)?)
+    }
+
+    /// Build an Arrow `RecordBatch` for rows `range` without consuming `self` (used by the
+    /// unstreamed `emit_demix_features` finish path in `WRITE_TABLE_CHUNK_ROWS` chunks).
+    fn slice_batch(
+        &self,
+        range: std::ops::Range<usize>,
+        offset: u32,
+        lib: &Library,
+        cfg: &ExtractConfig,
+    ) -> Result<RecordBatch> {
+        if let Some(name) = self.q1f.list_overflow {
+            anyhow::bail!(
+                "psms_extracted: list column '{name}' exceeded i32::MAX elements in one chunk"
+            );
+        }
+        let n = range.len();
+        let cid_local = &self.cid[range.clone()];
+        let [prec_mz_arr, charge_arr, label_arr, base_arr, pform_arr, prot_arr, irt_arr] =
+            Self::build_lib_cols(cid_local, lib)?;
+        let cid: Vec<u32> = cid_local.iter().map(|&c| c + offset).collect();
+
+        let mut fields: Vec<Field> = Vec::with_capacity(48);
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(48);
+        let mut push_col = |name: &str, dt: DataType, nullable: bool, arr: ArrayRef| {
+            fields.push(Field::new(name, dt, nullable));
+            arrays.push(arr);
+        };
+
+        push_col(
+            "candidate_id",
+            DataType::UInt32,
+            false,
+            Arc::new(UInt32Array::from(cid)),
+        );
+        push_col(
+            "peak_rank",
+            DataType::Int32,
+            false,
+            Arc::new(Int32Array::from(self.peak_rank[range.clone()].to_vec())),
+        );
+        push_col(
+            "apex_rt",
+            DataType::Float64,
+            false,
+            Arc::new(Float64Array::from(self.apex_rt[range.clone()].to_vec())),
+        );
+        if self.has_im {
+            push_col(
+                "apex_im",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::from(self.im_apex[range.clone()].to_vec())),
+            );
+            push_col(
+                "apex_im_mad",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::from(self.im_mad[range.clone()].to_vec())),
+            );
+            push_col(
+                "ms1_apex_im",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::from(self.im_ms1[range.clone()].to_vec())),
+            );
+            push_col(
+                "im_pred_cal",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::from(self.im_pred_cal[range.clone()].to_vec())),
+            );
+        } else {
+            push_col(
+                "apex_im",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::new_null(n)),
+            );
+        }
+        push_col(
+            "apex_intensity",
+            DataType::Float32,
+            false,
+            Arc::new(Float32Array::from(self.apex_int[range.clone()].to_vec())),
+        );
+        push_col(
+            "n_matched_fragments",
+            DataType::Int32,
+            false,
+            Arc::new(Int32Array::from(self.n_match[range.clone()].to_vec())),
+        );
+        push_col(
+            "n_predicted_fragments",
+            DataType::Int32,
+            false,
+            Arc::new(Int32Array::from(self.npred[range.clone()].to_vec())),
+        );
+        push_col(
+            "coelution_run",
+            DataType::Int32,
+            false,
+            Arc::new(Int32Array::from(self.corun[range.clone()].to_vec())),
+        );
+        push_col(
+            "rt_pred_cal",
+            DataType::Float64,
+            false,
+            Arc::new(Float64Array::from(self.calrt[range.clone()].to_vec())),
+        );
+        push_col("precursor_mz", DataType::Float64, false, prec_mz_arr);
+        push_col("charge", DataType::Int32, false, charge_arr);
+        push_col("label", DataType::Utf8, false, label_arr);
+        push_col("base_peptide_id", DataType::UInt32, false, base_arr);
+        push_col("peptidoform", DataType::Utf8, false, pform_arr);
+        push_col("protein", DataType::Utf8, false, prot_arr);
+        push_col("predicted_irt", DataType::Float32, false, irt_arr);
+        push_col(
+            "contested_frac",
+            DataType::Float64,
+            false,
+            Arc::new(Float64Array::from(self.contested[range.clone()].to_vec())),
+        );
+        push_col(
+            "ms1_isom1",
+            DataType::Float64,
+            true,
+            Arc::new(Float64Array::from(self.ms1_m1[range.clone()].to_vec())),
+        );
+        push_col(
+            "ms1_mono",
+            DataType::Float64,
+            true,
+            Arc::new(Float64Array::from(self.ms1_mono[range.clone()].to_vec())),
+        );
+        push_col(
+            "ms1_iso1",
+            DataType::Float64,
+            true,
+            Arc::new(Float64Array::from(self.ms1_i1[range.clone()].to_vec())),
+        );
+        push_col(
+            "ms1_iso2",
+            DataType::Float64,
+            true,
+            Arc::new(Float64Array::from(self.ms1_i2[range.clone()].to_vec())),
+        );
+        if cfg.emit_contested_features {
+            push_col(
+                "contested_count_frac",
+                DataType::Float64,
+                false,
+                Arc::new(Float64Array::from(
+                    self.contested_count[range.clone()].to_vec(),
+                )),
+            );
+            push_col(
+                "apportioned_frac",
+                DataType::Float64,
+                false,
+                Arc::new(Float64Array::from(self.apportioned[range.clone()].to_vec())),
+            );
+        }
+        if cfg.emit_gate_diagnostics {
+            push_col(
+                "gate_apex",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(self.gate_apex[range.clone()].to_vec())),
+            );
+            push_col(
+                "gate_peak_spectral",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(
+                    self.gate_peakspec[range.clone()].to_vec(),
+                )),
+            );
+            push_col(
+                "gate_coelution",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(self.gate_coel[range.clone()].to_vec())),
+            );
+            push_col(
+                "gate_spectral_entropy",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(self.gate_se[range.clone()].to_vec())),
+            );
+            push_col(
+                "gate_window_mean",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(self.gate_wm[range.clone()].to_vec())),
+            );
+        }
+        if cfg.emit_rt_window {
+            push_col(
+                "rt_lo",
+                DataType::Float64,
+                false,
+                Arc::new(Float64Array::from(self.win_lo[range.clone()].to_vec())),
+            );
+            push_col(
+                "rt_hi",
+                DataType::Float64,
+                false,
+                Arc::new(Float64Array::from(self.win_hi[range.clone()].to_vec())),
+            );
+        }
+        if cfg.emit_ms1_mass_error {
+            push_col(
+                "ms1_mono_ppm",
+                DataType::Float64,
+                true,
+                Arc::new(Float64Array::from(
+                    self.ms1_mono_ppm[range.clone()].to_vec(),
+                )),
+            );
+        }
+        if cfg.emit_demix_features {
+            push_col(
+                "deconv_explained_frac",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(self.deconv_expl[range.clone()].to_vec())),
+            );
+            push_col(
+                "deconv_active",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(self.deconv_act[range.clone()].to_vec())),
+            );
+            push_col(
+                "deconv_share",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(
+                    self.deconv_share[range.clone()].to_vec(),
+                )),
+            );
+            push_col(
+                "deconv_max_collinearity",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(
+                    self.deconv_collin[range.clone()].to_vec(),
+                )),
+            );
+            push_col(
+                "shadow_kept_frac",
+                DataType::Float32,
+                false,
+                Arc::new(Float32Array::from(
+                    self.deconv_shadow[range.clone()].to_vec(),
+                )),
+            );
+        }
+        if cfg.q1_fragments.on() {
+            let q = &self.q1f;
+            for (name, v) in [
+                ("q1f_n_present", &q.n_present),
+                ("q1f_n_belong", &q.n_belong),
+                ("q1f_n_interfered", &q.n_interfered),
+                ("q1f_belong_share", &q.belong_share),
+                ("q1f_interfered_share", &q.interfered_share),
+                ("q1f_offset_median", &q.offset_median),
+                ("q1f_offset_mad", &q.offset_mad),
+                ("q1f_corr2d", &q.corr2d),
+                ("q1f_fit_resid", &q.fit_resid),
+                ("q1f_centre", &q.centre),
+                ("q1f_width", &q.width),
+                ("q1f_apex_shift_cycles", &q.apex_shift_cycles),
+            ] {
+                push_col(
+                    name,
+                    DataType::Float64,
+                    false,
+                    Arc::new(Float64Array::from(v[range.clone()].to_vec())),
+                );
+            }
+            if cfg.q1_repick {
+                push_col(
+                    "q1f_apex_moved_s",
+                    DataType::Float64,
+                    false,
+                    Arc::new(Float64Array::from(q.moved_s[range.clone()].to_vec())),
+                );
+            }
+            let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+            let list_dt = DataType::List(item_field.clone());
+            for (name, offs_s, vals_s) in [
+                ("q1f_frag_class", &q.class_offs, &q.class_vals),
+                ("q1f_frag_offset", &q.offset_offs, &q.offset_vals),
+                ("q1f_frag_resid", &q.resid_offs, &q.resid_vals),
+                ("q1f_frag_corr2d", &q.corr2d_offs, &q.corr2d_vals),
+            ] {
+                let (sub_offs, sub_vals) = if n == 0 || offs_s.is_empty() {
+                    (vec![0i32], Vec::new())
+                } else {
+                    let base = offs_s[range.start];
+                    let start = base as usize;
+                    let end = offs_s[range.end] as usize;
+                    let mut so = Vec::with_capacity(n + 1);
+                    for &o in &offs_s[range.start..=range.end] {
+                        so.push(o - base);
+                    }
+                    (so, vals_s[start..end].to_vec())
+                };
+                let arr = ListArray::new(
+                    item_field.clone(),
+                    OffsetBuffer::new(ScalarBuffer::from(sub_offs)),
+                    Arc::new(Float32Array::from(sub_vals)),
+                    None,
+                );
+                push_col(name, list_dt.clone(), true, Arc::new(arr));
+            }
+        }
+        if cfg.q1_precursor && cfg.q1_fragments.on() {
+            for (k, &name) in crate::stages::q1score::Q1P_COLUMNS.iter().enumerate() {
+                push_col(
+                    name,
+                    DataType::Float64,
+                    false,
+                    Arc::new(Float64Array::from(self.q1f.q1p[k][range.clone()].to_vec())),
+                );
+            }
+        }
+        if cfg.q1_multiscale && cfg.q1_fragments.on() {
+            let names = crate::stages::q1score::q1m_columns(cfg.q1_precursor);
+            for (k, &name) in names.iter().enumerate() {
+                let v = match self.q1f.q1m.get(k) {
+                    Some(slot) if !slot.is_empty() => slot[range.clone()].to_vec(),
+                    _ => Vec::new(),
+                };
+                push_col(
+                    name,
+                    DataType::Float64,
+                    false,
+                    Arc::new(Float64Array::from(v)),
+                );
+            }
+        }
+        if cfg.q1_dec_features && cfg.q1_fragments.on() {
+            for (k, &name) in crate::stages::q1dec::Q1D_COLUMNS.iter().enumerate() {
+                push_col(
+                    name,
+                    DataType::Float64,
+                    false,
+                    Arc::new(Float64Array::from(self.q1f.q1d[k][range.clone()].to_vec())),
+                );
+            }
+        }
+        let schema = Arc::new(Schema::new(fields));
+        Ok(RecordBatch::try_new(schema, arrays)?)
     }
 }
 
-/// `psms_extracted` as the candidate loop produces it (X7).
+fn close_table_writer(w: TableWriter, hash_outputs: bool) -> Result<Written> {
+    if hash_outputs {
+        w.close_hashed()
+    } else {
+        Ok(Written {
+            rows: w.close()?,
+            content_hash: String::new(),
+        })
+    }
+}
+
+fn close_batch_writer(w: BatchWriter, hash_outputs: bool) -> Result<Written> {
+    if hash_outputs {
+        w.close_hashed()
+    } else {
+        Ok(Written {
+            rows: w.close()?,
+            content_hash: String::new(),
+        })
+    }
+}
+
+/// `psms_extracted` writer using [`BatchWriter`] with `PSM_ROW_GROUP_ROWS = 131_072` (`EI-17`).
 ///
-/// Streamed, every `WRITE_TABLE_CHUNK_ROWS` pushed rows are written as one chunk through a
-/// `TableWriter` opened as `write_table_hashed` opens it, and `finish` writes the short
-/// tail, or the one empty chunk that fixes the schema of an empty table, then the footer.
-/// That is the chunk sequence `write_table` cuts from the whole table, so the file is the
-/// `write_table` file (`the_streamed_psms_table_is_the_write_table_file`). Unstreamed, the
-/// rows are kept whole and `finish` hands them to `write_table_hashed`; the demix pass
-/// needs that, because it patches rows after the loop. Either way the file is hashed as it
-/// is written, so its report needs no read-back (docs/03_io_layer.md, "Hash on write").
+/// Opens the writer lazily on the first `write_batch` so a chunk write fails on the push that
+/// filled it. Streamed and unstreamed both emit `WRITE_TABLE_CHUNK_ROWS` batches with
+/// identical schemas and row-group framing.
 struct PsmStream {
-    /// The rows not yet written; unstreamed, every row.
     rows: PsmRows,
-    /// `None` on the unstreamed path.
-    writer: Option<TableWriter>,
+    streamed: bool,
+    hash_outputs: bool,
+    writer: Option<BatchWriter>,
+    rows_written: u64,
     path: String,
-    /// `Library::global_offset`, added to every written candidate id.
     offset: u32,
-    /// Time spent writing, for the `extract: psms_extracted writer` log line.
     busy: std::time::Duration,
 }
 
 impl PsmStream {
-    /// `has_im`: the spectra carry 1/K0, so the rows keep their 1/K0 columns ([`PsmRows`]).
-    fn new(path: &str, streamed: bool, offset: u32, has_im: bool) -> PsmStream {
+    fn new(path: &str, streamed: bool, offset: u32, has_im: bool, hash_outputs: bool) -> PsmStream {
         PsmStream {
             rows: PsmRows {
                 has_im,
+                next_cap: if streamed { WRITE_TABLE_CHUNK_ROWS } else { 0 },
                 ..PsmRows::default()
             },
-            writer: streamed.then(|| TableWriter::new(path).with_content_hash()),
+            streamed,
+            hash_outputs,
+            writer: None,
+            rows_written: 0,
             path: path.to_string(),
             offset,
             busy: std::time::Duration::ZERO,
         }
     }
 
-    /// Append one row, and write the pending rows when they make a full chunk. An error is
-    /// the chunk's write failing; the rows it held are gone, so the caller stops.
-    fn push(&mut self, r: CandOut, cfg: &ExtractConfig) -> Result<()> {
+    fn push(&mut self, r: CandOut, lib: &Library, cfg: &ExtractConfig) -> Result<()> {
         self.rows.push(r, cfg);
-        if let Some(w) = self.writer.as_mut() {
-            if self.rows.len() == WRITE_TABLE_CHUNK_ROWS {
-                let t = Instant::now();
-                let written = w.write_cols(self.rows.take_cols(self.offset, cfg));
-                self.busy += t.elapsed();
-                written?;
-            }
+        if self.streamed && self.rows.len() == WRITE_TABLE_CHUNK_ROWS {
+            let t = Instant::now();
+            let batch = self
+                .rows
+                .take_batch(self.offset, lib, cfg, WRITE_TABLE_CHUNK_ROWS)?;
+            let res = (|| -> Result<()> {
+                let w = match self.writer.as_mut() {
+                    Some(existing) => existing,
+                    None => {
+                        let opened = BatchWriter::with_options(
+                            &self.path,
+                            batch.schema(),
+                            psm_write_options(self.hash_outputs),
+                        )?;
+                        self.writer.insert(opened)
+                    }
+                };
+                if batch.num_rows() > 0 {
+                    w.write(&batch)?;
+                    self.rows_written += batch.num_rows() as u64;
+                }
+                Ok(())
+            })();
+            self.busy += t.elapsed();
+            res?;
         }
         Ok(())
     }
 
-    /// Write what is pending and publish the table: its rows and content hash, and the
-    /// total write time.
-    fn finish(mut self, cfg: &ExtractConfig) -> Result<(Written, std::time::Duration)> {
+    fn finish(
+        mut self,
+        lib: &Library,
+        cfg: &ExtractConfig,
+    ) -> Result<(Written, std::time::Duration)> {
         let t = Instant::now();
         let n = match self.writer.take() {
             Some(mut w) => {
-                // The tail, unless the rows were an exact multiple of the chunk, whose last
-                // full chunk was written by `push`; an empty table still writes its one
-                // empty chunk.
-                if self.rows.len() > 0 || w.rows() == 0 {
-                    w.write_cols(self.rows.take_cols(self.offset, cfg))?;
+                if self.rows.len() > 0 || self.rows_written == 0 {
+                    let batch = self.rows.take_batch(self.offset, lib, cfg, 0)?;
+                    if batch.num_rows() > 0 {
+                        w.write(&batch)?;
+                        self.rows_written += batch.num_rows() as u64;
+                    }
                 }
-                w.close_hashed()?
+                close_batch_writer(w, self.hash_outputs)?
             }
-            None => write_table_hashed(&self.path, self.rows.take_cols(self.offset, cfg))?,
+            None => {
+                let total = self.rows.len();
+                let w = if total == 0 || self.streamed {
+                    let batch = self.rows.take_batch(self.offset, lib, cfg, 0)?;
+                    let mut opened = BatchWriter::with_options(
+                        &self.path,
+                        batch.schema(),
+                        psm_write_options(self.hash_outputs),
+                    )?;
+                    if batch.num_rows() > 0 {
+                        opened.write(&batch)?;
+                    }
+                    opened
+                } else {
+                    let mut opened: Option<BatchWriter> = None;
+                    let mut start = 0usize;
+                    while start < total {
+                        let end = (start + WRITE_TABLE_CHUNK_ROWS).min(total);
+                        let batch = self.rows.slice_batch(start..end, self.offset, lib, cfg)?;
+                        let w = match opened.as_mut() {
+                            Some(existing) => existing,
+                            None => {
+                                let w0 = BatchWriter::with_options(
+                                    &self.path,
+                                    batch.schema(),
+                                    psm_write_options(self.hash_outputs),
+                                )?;
+                                opened.insert(w0)
+                            }
+                        };
+                        w.write(&batch)?;
+                        start = end;
+                    }
+                    opened.expect("total > 0 opens writer")
+                };
+                close_batch_writer(w, self.hash_outputs)?
+            }
         };
         self.busy += t.elapsed();
         Ok((n, self.busy))
     }
 }
 
-/// Publish the chromatogram table the writer thread was fed once the `psms_extracted` table
-/// it belongs with is published, or abandon it.
-///
-/// `psms` is how the `psms_extracted` write ended ([`PsmStream::finish`]). After a failure
-/// the table is not published: the writer is dropped unclosed, which removes its temporary
-/// file (`AtomicPath`), and a chromatograms table already at the path stays as it was, as
-/// the `psms_extracted` one does. Publishing it would put a new table beside an older
-/// `psms_extracted`, a pair no extract wrote together. A chunk write that fails inside the
-/// candidate loop abandons it the same way, where the loop stops. Published, the table's
-/// rows and content hash are returned beside the psms outcome; the writer must have been
-/// built [`TableWriter::with_content_hash`].
-fn close_chromatograms<T>(w: TableWriter, psms: Result<T>) -> Result<(T, Written)> {
+fn close_chromatograms_opt<T>(
+    w: TableWriter,
+    psms: Result<T>,
+    hash_outputs: bool,
+) -> Result<(T, Written)> {
     match psms {
-        Ok(t) => Ok((t, w.close_hashed()?)),
+        Ok(t) => Ok((t, close_table_writer(w, hash_outputs)?)),
         Err(e) => {
             drop(w);
             Err(e)
         }
     }
+}
+
+#[cfg(test)]
+fn close_chromatograms<T>(w: TableWriter, psms: Result<T>) -> Result<(T, Written)> {
+    close_chromatograms_opt(w, psms, true)
+}
+
+/// Streaming writer for `psms_extracted.parquet.peaks.parquet` (`retain_top_peaks > 1`, `EI-07`).
+/// Lazily opens its uncapped `TableWriter` on first flush (preserving `.peaks.parquet` byte
+/// identity and creating no file if 0 peaks are emitted), lazily pre-sizes its 7 column `Vec`s
+/// with `WRITE_TABLE_CHUNK_ROWS` across flushes (`EI-26`), and removes its temp file if dropped
+/// unclosed.
+struct PeakStream {
+    path: String,
+    offset: u32,
+    writer: Option<TableWriter>,
+    cid: Vec<u32>,
+    rank: Vec<i32>,
+    apex: Vec<f64>,
+    start: Vec<f64>,
+    end: Vec<f64>,
+    ev: Vec<f64>,
+    area: Vec<f64>,
+}
+
+impl PeakStream {
+    fn new(path: String, offset: u32) -> Self {
+        Self {
+            path,
+            offset,
+            writer: None,
+            cid: Vec::new(),
+            rank: Vec::new(),
+            apex: Vec::new(),
+            start: Vec::new(),
+            end: Vec::new(),
+            ev: Vec::new(),
+            area: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, cid: u32, pk: &(u8, f64, f64, f64, f64, f64)) -> Result<()> {
+        if self.cid.is_empty() && self.cid.capacity() == 0 {
+            let cap = WRITE_TABLE_CHUNK_ROWS;
+            self.cid.reserve(cap);
+            self.rank.reserve(cap);
+            self.apex.reserve(cap);
+            self.start.reserve(cap);
+            self.end.reserve(cap);
+            self.ev.reserve(cap);
+            self.area.reserve(cap);
+        }
+        self.cid.push(cid + self.offset);
+        self.rank.push(pk.0 as i32);
+        self.apex.push(pk.1);
+        self.start.push(pk.2);
+        self.end.push(pk.3);
+        self.ev.push(pk.4);
+        self.area.push(pk.5);
+        if self.cid.len() == WRITE_TABLE_CHUNK_ROWS {
+            self.flush(true)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, reallocate: bool) -> Result<()> {
+        if self.cid.is_empty() {
+            return Ok(());
+        }
+        let cap = if reallocate {
+            WRITE_TABLE_CHUNK_ROWS
+        } else {
+            0
+        };
+        let w = self
+            .writer
+            .get_or_insert_with(|| TableWriter::new(&self.path));
+        w.write_cols(vec![
+            Col::U32(
+                "candidate_id".into(),
+                std::mem::replace(&mut self.cid, Vec::with_capacity(cap)),
+            ),
+            Col::I32(
+                "peak_rank".into(),
+                std::mem::replace(&mut self.rank, Vec::with_capacity(cap)),
+            ),
+            Col::F64(
+                "apex_rt".into(),
+                std::mem::replace(&mut self.apex, Vec::with_capacity(cap)),
+            ),
+            Col::F64(
+                "start_rt".into(),
+                std::mem::replace(&mut self.start, Vec::with_capacity(cap)),
+            ),
+            Col::F64(
+                "end_rt".into(),
+                std::mem::replace(&mut self.end, Vec::with_capacity(cap)),
+            ),
+            Col::F64(
+                "evidence_count".into(),
+                std::mem::replace(&mut self.ev, Vec::with_capacity(cap)),
+            ),
+            Col::F64(
+                "area".into(),
+                std::mem::replace(&mut self.area, Vec::with_capacity(cap)),
+            ),
+        ])?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Option<u64>> {
+        if self.writer.is_none() && self.cid.is_empty() {
+            return Ok(None);
+        }
+        self.flush(false)?;
+        match self.writer.take() {
+            Some(w) => Ok(Some(w.close()?)),
+            None => Ok(None),
+        }
+    }
+}
+
+struct ExtractEvalCtx<'a, 'q> {
+    cfg: &'a ExtractConfig,
+    retrace_skeleton: Option<crate::stages::retrace::Skeleton>,
+    lib: &'a Library,
+    win: &'a RtWindows,
+    guard: Guard<'a>,
+    mass_off: &'a MassOffset,
+    frag_tol: f64,
+    has_im: bool,
+    chrom_im: bool,
+    is_v2: bool,
+    support_min: f64,
+    trace_pad_s: f64,
+    scan_window: usize,
+    ms1_scans: &'a Ms1Store<'a>,
+    ms1_dir: &'a Ms1MzDir,
+    ms1_rts: &'a [f64],
+    rt_scan: &'a RtScanIndex<'a>,
+    windows: &'a [GridWindow],
+    window_im: &'a [Option<(f32, f32)>],
+    window_max_width: f64,
+    grid_slots: GridSlots,
+    grid_slots_on: bool,
+    q1f_ctx: Option<&'a q1frag::DecideAt<'q>>,
+    q1t: bool,
+    q1t_failed: &'a std::sync::atomic::AtomicU64,
+    q1_dec_ctx: Option<crate::stages::q1dec::Q1DecCtx<'q>>,
+    frag_dict_charge: &'a [u8],
+    frag_dict_has_over_u8: bool,
+    contested: &'a HashMap<u32, Contested>,
+    skeleton_rows: &'a std::sync::atomic::AtomicU64,
+    support_moved: &'a std::sync::atomic::AtomicU64,
+    gate_score_moved: &'a std::sync::atomic::AtomicU64,
+}
+
+impl ExtractEvalCtx<'_, '_> {
+    fn grid_slot_im(&self, cid: u32) -> Option<(f32, f32)> {
+        if !self.grid_slots_on {
+            return None;
+        }
+        let c = cid as usize;
+        let point = match self.grid_slots {
+            GridSlots::ImPoint => self.win.im_cal(c).map(|x| (x as f32, x as f32)),
+            _ => None,
+        };
+        point.or_else(|| {
+            let (lo, hi) = self.win.im_bounds(c)?;
+            (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+        })
+    }
+}
+
+/// Single-pass grid/sparse grouping into reusable buffers (`EI-15`). Skips `group_im`, which
+/// is built lazily in [`eval_finish_from`] only when `ctx.chrom_im` actually needs it.
+#[allow(clippy::too_many_arguments)]
+fn eval_scan_groups_into<S: Ms2Source + ?Sized>(
+    ctx: &ExtractEvalCtx<'_, '_>,
+    scans: &S,
+    cid: u32,
+    hits: &mut [Hit],
+    lo: f64,
+    hi: f64,
+    out_groups: &mut ScanGroups,
+    out_grid: &mut Vec<f64>,
+    cover_slots: &mut Vec<usize>,
+    keep_slots: &mut Vec<usize>,
+) -> usize {
+    if !hits
+        .windows(2)
+        .all(|w| hit_rt(scans, &w[0]) <= hit_rt(scans, &w[1]))
+    {
+        hits.sort_by(|a, b| hit_rt(scans, a).total_cmp(&hit_rt(scans, b)));
+    }
+    let width = hits.iter().map(|h| h.frag as usize + 1).max().unwrap_or(0);
+    out_grid.clear();
+    if !ctx.windows.is_empty() {
+        let pm = ctx.lib.prec_mz[cid as usize];
+        let s = ctx
+            .windows
+            .partition_point(|w| w.0 < pm - ctx.window_max_width);
+        let e = ctx.windows.partition_point(|w| w.0 <= pm);
+        let mut covering = 0usize;
+        let use_slots = match ctx.grid_slot_im(cid) {
+            Some((ilo, ihi)) => {
+                cover_slots.clear();
+                for (k, w) in ctx.windows[s..e].iter().enumerate() {
+                    if w.0 <= pm && pm <= w.1 {
+                        cover_slots.push(s + k);
+                    }
+                }
+                im_matched_slots_into(cover_slots, ctx.window_im, ilo, ihi, keep_slots);
+                true
+            }
+            None => false,
+        };
+        for (k, (wl, wu, rts)) in ctx.windows[s..e].iter().enumerate() {
+            let keep = if use_slots {
+                keep_slots.contains(&(s + k))
+            } else {
+                *wl <= pm && pm <= *wu
+            };
+            if keep {
+                let a = rts.partition_point(|&r| r < lo);
+                let b = rts.partition_point(|&r| r <= hi);
+                out_grid.extend_from_slice(&rts[a..b]);
+                covering += 1;
+            }
+        }
+        if covering > 1 {
+            out_grid.sort_by(|a, b| a.total_cmp(b));
+        }
+        out_grid.dedup_by(|a, b| a.to_bits() == b.to_bits());
+    }
+    if !out_grid.is_empty() {
+        out_groups.reset_empty_on(out_grid, width);
+        let mut cur_group_rt: Option<f64> = None;
+        let mut cur_grid_idx: Option<usize> = None;
+        let mut grid_j = 0usize;
+        for h in hits.iter() {
+            let h_rt = hit_rt(scans, h);
+            match cur_group_rt {
+                Some(rt) if (rt - h_rt).abs() < 1e-9 => {
+                    if let Some(gj) = cur_grid_idx {
+                        out_groups.merge_max(gj, h.frag, h.inten);
+                    }
+                }
+                _ => {
+                    cur_group_rt = Some(h_rt);
+                    while grid_j < out_grid.len() && out_grid[grid_j].total_cmp(&h_rt).is_lt() {
+                        grid_j += 1;
+                    }
+                    if grid_j < out_grid.len() && out_grid[grid_j].to_bits() == h_rt.to_bits() {
+                        let gj = grid_j;
+                        cur_grid_idx = Some(gj);
+                        grid_j += 1;
+                        out_groups.insert(gj, h.frag, h.inten);
+                    } else {
+                        cur_grid_idx = None;
+                    }
+                }
+            }
+        }
+    } else {
+        out_groups.reset_sparse(width);
+        for h in hits.iter() {
+            let h_rt = hit_rt(scans, h);
+            match out_groups.rt.last() {
+                Some(&rt) if (rt - h_rt).abs() < 1e-9 => {
+                    let i = out_groups.len() - 1;
+                    out_groups.merge_max(i, h.frag, h.inten);
+                }
+                _ => {
+                    out_groups.push_group(h_rt);
+                    let i = out_groups.len() - 1;
+                    out_groups.insert(i, h.frag, h.inten);
+                }
+            }
+        }
+    }
+    width
+}
+
+/// Lazy per-(group, fragment) quantized 1/K0 builder invoked at most once per accepted
+/// candidate when `ctx.chrom_im` actually emits a non-skeleton fragment row (`EI-15`).
+/// `hits` must already be RT-sorted (guaranteed by [`eval_scan_groups_into`]).
+fn build_group_im<S: Ms2Source + ?Sized>(
+    scans: &S,
+    hits: &[Hit],
+    grid: &[f64],
+    n_groups: usize,
+    width: usize,
+    out_im: &mut Vec<u16>,
+    cur_max: &mut Vec<f32>,
+) {
+    out_im.clear();
+    if n_groups == 0 || width == 0 {
+        return;
+    }
+    out_im.resize(n_groups * width, 0);
+    cur_max.clear();
+    cur_max.resize(width, 0.0);
+    let mut cur_group_rt: Option<f64> = None;
+    let mut cur_gi: Option<usize> = None;
+    let mut next_sparse_gi = 0usize;
+    let mut grid_j = 0usize;
+    for h in hits {
+        let h_rt = hit_rt(scans, h);
+        match cur_group_rt {
+            Some(rt) if (rt - h_rt).abs() < 1e-9 => {
+                if let Some(gi) = cur_gi {
+                    let fu = h.frag as usize;
+                    if h.inten > cur_max[fu] {
+                        cur_max[fu] = h.inten;
+                        out_im[gi * width + fu] = h.im;
+                    }
+                }
+            }
+            _ => {
+                cur_group_rt = Some(h_rt);
+                let gi_opt = if !grid.is_empty() {
+                    while grid_j < grid.len() && grid[grid_j].total_cmp(&h_rt).is_lt() {
+                        grid_j += 1;
+                    }
+                    if grid_j < grid.len() && grid[grid_j].to_bits() == h_rt.to_bits() {
+                        let g = grid_j;
+                        grid_j += 1;
+                        Some(g)
+                    } else {
+                        None
+                    }
+                } else {
+                    let g = next_sparse_gi;
+                    next_sparse_gi += 1;
+                    Some(g)
+                };
+                cur_gi = gi_opt;
+                if let Some(gi) = gi_opt {
+                    cur_max.fill(0.0);
+                    let fu = h.frag as usize;
+                    cur_max[fu] = h.inten;
+                    out_im[gi * width + fu] = h.im;
+                }
+            }
+        }
+    }
+}
+
+/// Trim `ints` (and parallel `ims`) to `chromatograms::stored_run(&ints)`, zero-copy when
+/// the whole slice is kept and empty without reallocating when all values are `+0.0`.
+#[inline]
+fn trim_trace_v2(ints: Vec<f32>, ims: Vec<f32>, chrom_im: bool) -> (Vec<f32>, Vec<f32>, u32, u32) {
+    let n = ints.len();
+    let (lo, hi) = crate::chromatograms::stored_run(&ints);
+    let intensity = if lo == 0 && hi == n {
+        ints
+    } else if lo == hi {
+        Vec::new()
+    } else {
+        ints[lo..hi].to_vec()
+    };
+    let im = if !chrom_im {
+        Vec::new()
+    } else if lo == 0 && hi == n {
+        ims
+    } else if lo == hi {
+        Vec::new()
+    } else {
+        ims[lo..hi].to_vec()
+    };
+    (intensity, im, lo as u32, n as u32)
+}
+
+const Q1_SCAN_BATCH: usize = 64;
+
+#[inline]
+fn ms1_at_for(ctx: &ExtractEvalCtx<'_, '_>, precursor_mz: f64, charge: i32, rt: f64) -> Ms1Apex {
+    if ctx.ms1_scans.is_empty() {
+        return Ms1Apex::default();
+    }
+    let j = nearest_index(ctx.ms1_rts, rt);
+    let h = ctx.cfg.ms1_scan_halfwidth;
+    let z = charge as f64;
+    let sp = ISOTOPE_SPACING / z;
+    let sh = ctx.cfg.ms1_shift();
+    let tol = prec_tol(ctx.cfg);
+    let targets = [
+        (precursor_mz - sp) * sh,
+        precursor_mz * sh,
+        (precursor_mz + sp) * sh,
+        (precursor_mz + 2.0 * sp) * sh,
+    ];
+    let emit_ppm = ctx.cfg.emit_ms1_mass_error;
+    let mut best = [0.0f32; 4];
+    let mut best_ppm: Option<f64> = None;
+    for k in ms1_neighbours(j, h, ctx.ms1_scans.len()) {
+        let (s, p) = sum_near_4_dir(
+            ctx.ms1_dir,
+            k,
+            ctx.ms1_scans.mz(k),
+            ctx.ms1_scans.intensity(k),
+            targets,
+            tol,
+            emit_ppm,
+        );
+        best[0] = best[0].max(s[0]);
+        if s[1] > best[1] {
+            best[1] = s[1];
+            best_ppm = p;
+        }
+        best[2] = best[2].max(s[2]);
+        best[3] = best[3].max(s[3]);
+    }
+    Ms1Apex {
+        m1: Some(best[0] as f64),
+        mono: Some(best[1] as f64),
+        i1: Some(best[2] as f64),
+        i2: Some(best[3] as f64),
+        mono_ppm: best_ppm,
+        scan_idx: Some(j),
+    }
+}
+
+#[inline]
+fn im_at_for<S: Ms2Source + ?Sized>(
+    ctx: &ExtractEvalCtx<'_, '_>,
+    scans: &S,
+    cid: u32,
+    precursor_mz: f64,
+    rt: f64,
+    known_ms1_j: Option<usize>,
+    pts: &mut Vec<(f64, f64)>,
+) -> ApexIm {
+    if !ctx.has_im {
+        return ApexIm::default();
+    }
+    ApexIm {
+        im_pred_cal: ctx.win.im_cal(cid as usize),
+        ..apex_im_stats(
+            ctx.lib,
+            scans,
+            ctx.rt_scan,
+            ctx.ms1_scans,
+            ctx.ms1_dir,
+            ctx.ms1_rts,
+            ctx.guard,
+            ctx.mass_off,
+            ctx.frag_tol,
+            ctx.cfg,
+            cid,
+            rt,
+            precursor_mz,
+            known_ms1_j,
+            pts,
+        )
+    }
+}
+
+/// Per-Rayon-worker reusable buffers for `EI-12`, `EI-15`, and `EI-16`.
+#[derive(Default)]
+struct CandScratch {
+    // EI-15: scan grouping & MBR inner filter
+    inner_hits: Vec<Hit>,
+    groups: ScanGroups,
+    grid: Vec<f64>,
+    padded_groups: ScanGroups,
+    padded_grid: Vec<f64>,
+    group_im: Vec<u16>,
+    im_cur_max: Vec<f32>,
+    cover_slots: Vec<usize>,
+    keep_slots: Vec<usize>,
+    // EI-15: apex & gate scoring
+    counts: Vec<usize>,
+    smoothed: Vec<f64>,
+    sig_ord: Vec<usize>,
+    sig_buf: Vec<u16>,
+    pred_f64: Vec<f64>,
+    pred_sp: Vec<f64>,
+    pred_lnorm: Vec<f64>,
+    obs_so: Vec<f64>,
+    summed: Vec<f64>,
+    count_prof: Vec<f32>,
+    peak_scratch: crate::peaks::PeakScratch,
+    enum_peaks: crate::peaks::PeakCache,
+    im_pts: Vec<(f64, f64)>,
+    wsum: FragWSum,
+    // EI-12: MS1 XIC workspace
+    ms1_js: Vec<usize>,
+    ms1_xic_bufs: [Vec<f32>; 3],
+    ms1_memo: Vec<Option<[f32; 3]>>,
+}
+
+/// Disjoint mutable scratch slice bundle passed into [`eval_finish_from`].
+struct FinishScratch<'s> {
+    padded_groups: &'s mut ScanGroups,
+    padded_grid: &'s mut Vec<f64>,
+    group_im: &'s mut Vec<u16>,
+    im_cur_max: &'s mut Vec<f32>,
+    cover_slots: &'s mut Vec<usize>,
+    keep_slots: &'s mut Vec<usize>,
+    count_prof: &'s mut Vec<f32>,
+    peak_scratch: &'s mut crate::peaks::PeakScratch,
+    im_pts: &'s mut Vec<(f64, f64)>,
+    ms1_js: &'s mut Vec<usize>,
+    ms1_xic_bufs: &'s mut [Vec<f32>; 3],
+    ms1_memo: &'s mut Vec<Option<[f32; 3]>>,
+}
+
+/// Recycled heap buffers carried across Q1 microbatch items (`EI-15`).
+#[derive(Default)]
+struct PreQ1Buf {
+    groups: ScanGroups,
+    grid: Vec<f64>,
+    counts: Vec<usize>,
+    wsum: FragWSum,
+    enum_peaks: crate::peaks::PeakCache,
+}
+
+fn cand_peaks_k_max(ctx: &ExtractEvalCtx<'_, '_>) -> usize {
+    let cfg = ctx.cfg;
+    let mut k = 0usize;
+    if cfg.gate_min_score > 0.0 && cfg.gate_min_score_peaks > 1 {
+        k = k.max(cfg.gate_min_score_peaks);
+    }
+    if ctx.support_min > 0.0 && cfg.gate_support_peaks > 1 {
+        k = k.max(cfg.gate_support_peaks);
+    }
+    if cfg.q1_fragments.on() && cfg.q1_repick {
+        k = k.max(cfg.q1_repick_peaks);
+    }
+    if cfg.retain_top_peaks > 1 {
+        k = k.max(cfg.retain_top_peaks);
+    }
+    if cfg.promote_top_peaks > 1 {
+        k = k.max(cfg.promote_top_peaks);
+    }
+    k
+}
+
+/// `Copy` scalar metadata returned by [`eval_pre_q1_into`].
+#[derive(Clone, Copy)]
+struct PreQ1Meta {
+    cid: u32,
+    lo_c: f64,
+    hi_c: f64,
+    n_distinct: usize,
+    best_run: usize,
+    fmzs0_len: usize,
+    width: usize,
+    apex_rt: f64,
+    apex_sum: f32,
+    apex_gi: Option<usize>,
+    o_ms1: Ms1Apex,
+    im0: ApexIm,
+    gate_apex: f64,
+    gate_peak_spectral: f64,
+    gate_coelution: f64,
+    gate_spectral_entropy: f64,
+    gate_window_mean: f64,
+    is_padded: bool,
+    count_prof_ready: bool,
+}
+
+struct Q1WorkerScratch {
+    cand: CandScratch,
+    pre_pool: Vec<PreQ1Buf>,
+    frag_z: Vec<u8>,
+    cand_q1t: q1frag::CandQ1,
+    decide_scratch: q1frag::DecideScratch,
+    cand_tables: q1frag::CandTables,
+    patch_cache: q1frag::PatchCache,
+    own_patch: q1frag::Patch,
+    own_dec: q1frag::Decision,
+    best_patch: q1frag::Patch,
+    best_dec: q1frag::Decision,
+    tmp_patch: q1frag::Patch,
+    tmp_dec: q1frag::Decision,
+    prec_patch: q1frag::Patch,
+    qf_buf: Vec<f64>,
+    q1d_centres: Vec<f64>,
+    q1d_scratch: crate::stages::q1dec::Q1DecScratch,
+    cycles_buf: Vec<u32>,
+}
+
+impl Default for Q1WorkerScratch {
+    fn default() -> Self {
+        let mut q1d_scratch = crate::stages::q1dec::Q1DecScratch::new();
+        q1d_scratch.clear_cache();
+        Self {
+            cand: CandScratch::default(),
+            pre_pool: Vec::new(),
+            frag_z: Vec::new(),
+            cand_q1t: q1frag::CandQ1 {
+                sp: 0.0,
+                centre: 0.0,
+                frags: Vec::new(),
+            },
+            decide_scratch: q1frag::DecideScratch::default(),
+            cand_tables: q1frag::CandTables::default(),
+            patch_cache: q1frag::PatchCache::default(),
+            own_patch: q1frag::Patch::default(),
+            own_dec: q1frag::Decision::default(),
+            best_patch: q1frag::Patch::default(),
+            best_dec: q1frag::Decision::default(),
+            tmp_patch: q1frag::Patch::default(),
+            tmp_dec: q1frag::Decision::default(),
+            prec_patch: q1frag::Patch::default(),
+            qf_buf: Vec::new(),
+            q1d_centres: Vec::new(),
+            q1d_scratch,
+            cycles_buf: Vec::new(),
+        }
+    }
+}
+
+struct Q1BatchItem<'h> {
+    meta: PreQ1Meta,
+    buf: PreQ1Buf,
+    orig_hits: &'h mut [Hit],
+    q1f_cand: q1frag::CandQ1,
+    q1p_cand: Option<q1frag::CandQ1>,
+    own_si: Option<usize>,
+    own_c0: Option<u32>,
+    s0: u32,
+    ns: usize,
+    alts: Vec<(usize, u32)>,
+    union_cycles: Vec<u32>,
+}
+
+fn eval_pre_q1_into<S: Ms2Source + ?Sized>(
+    ctx: &ExtractEvalCtx<'_, '_>,
+    scans: &S,
+    cid: u32,
+    hits: &mut [Hit],
+    sc: &mut CandScratch,
+) -> Option<PreQ1Meta> {
+    let cfg = ctx.cfg;
+    let lib = ctx.lib;
+    sc.enum_peaks.clear();
+    let rt_cal = &ctx.win.rt_cal[..];
+    let (lo_c, hi_c) = ctx.win.rt_bounds(cid as usize);
+    let min_matched = cfg.presence_min_matched.max(1);
+    let mut distinct = FragSet::default();
+    let is_padded = ctx.trace_pad_s > 0.0;
+    let n_distinct = if is_padded {
+        for h in hits.iter() {
+            let t = hit_rt(scans, h);
+            if !(t < lo_c || t > hi_c) {
+                distinct.insert(h.frag);
+            }
+        }
+        let n = distinct.len();
+        if n < min_matched {
+            return None;
+        }
+        sc.inner_hits.clear();
+        sc.inner_hits.extend(
+            hits.iter()
+                .filter(|h| {
+                    let t = hit_rt(scans, h);
+                    !(t < lo_c || t > hi_c)
+                })
+                .copied(),
+        );
+        n
+    } else {
+        for h in hits.iter() {
+            distinct.insert(h.frag);
+        }
+        let n = distinct.len();
+        if n < min_matched {
+            return None;
+        }
+        n
+    };
+    let active_hits: &mut [Hit] = if is_padded {
+        &mut sc.inner_hits[..]
+    } else {
+        hits
+    };
+    let width = eval_scan_groups_into(
+        ctx,
+        scans,
+        cid,
+        active_hits,
+        lo_c,
+        hi_c,
+        &mut sc.groups,
+        &mut sc.grid,
+        &mut sc.cover_slots,
+        &mut sc.keep_slots,
+    );
+    let (fmzs0, fints0, _) = lib.cand_frags(cid);
+    sc.counts.clear();
+    sc.counts
+        .extend((0..sc.groups.len()).map(|i| sc.groups.count(i)));
+    let w = cfg.apex_count_window.max(1);
+    let r = w / 2;
+    let sigma = cfg.apex_gaussian_sigma_scans;
+    let smoothed: Vec<f64>;
+    let smoothed_slice: &[f64] = if sigma > 0.0 {
+        smoothed = gaussian_smoothed(&sc.counts, sigma);
+        &smoothed
+    } else if w <= 1 {
+        sc.smoothed.clear();
+        sc.smoothed.extend(sc.counts.iter().map(|&c| c as f64));
+        &sc.smoothed
+    } else {
+        sc.smoothed.clear();
+        sc.smoothed.reserve(sc.counts.len());
+        let n_c = sc.counts.len();
+        for i in 0..n_c {
+            let lo = i.saturating_sub(r);
+            let hi = (i + r).min(n_c - 1);
+            sc.smoothed
+                .push(sc.counts[lo..=hi].iter().sum::<usize>() as f64);
+        }
+        &sc.smoothed
+    };
+    let maxc = smoothed_slice.iter().copied().fold(0.0f64, f64::max);
+    let thresh = (maxc - cfg.apex_count_tol as f64).max(0.0);
+    let rt_prior_sigma = cfg.apex_rt_prior_s;
+    let rt_cal_c = rt_cal[cid as usize];
+    let use_prior = rt_prior_sigma > 0.0 && rt_cal_c > 0.0;
+    let k_sig = if cfg.apex_top_fragments > 0 {
+        cfg.apex_top_fragments
+    } else {
+        3
+    };
+    top_k_sig(fints0, k_sig, &mut sc.sig_ord, &mut sc.sig_buf);
+    let prior_at = |i: usize| -> f32 {
+        if use_prior {
+            (-0.5 * ((sc.groups.rt(i) - rt_cal_c) / rt_prior_sigma).powi(2)).exp() as f32
+        } else {
+            1.0
+        }
+    };
+    let (apex_rt, apex_sum, apex_gi) = match pick_apex(
+        &sc.counts,
+        smoothed_slice,
+        thresh,
+        |i| sc.sig_buf.iter().map(|&o| sc.groups.or_zero(i, o)).sum(),
+        prior_at,
+        cfg.apex_refine_intensity.then_some(r),
+    ) {
+        Some(i) => {
+            let rt = sc.groups.rt(i);
+            let mut gi = i;
+            while gi > 0 && (sc.groups.rt(gi - 1) - rt).abs() < 1e-9 {
+                gi -= 1;
+            }
+            (rt, sc.groups.sum(i), Some(gi))
+        }
+        None => {
+            let rt = sc.groups.rt(0);
+            (rt, 0.0, ((sc.groups.rt(0) - rt).abs() < 1e-9).then_some(0))
+        }
+    };
+
+    let mut best_run = 0usize;
+    let mut cur = 0usize;
+    let min_coel = cfg.presence_min_coelution.max(1);
+    for &n_here in &sc.counts {
+        if n_here >= min_coel {
+            cur += 1;
+            best_run = best_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let matched_fraction = n_distinct as f64 / (fmzs0.len().max(1) as f64);
+    if n_distinct < cfg.presence_min_fragments.max(1)
+        || best_run < ctx.scan_window
+        || best_run < cfg.min_coelution_run
+        || matched_fraction < cfg.min_matched_fraction
+    {
+        return None;
+    }
+    let c = lib.cand(cid);
+    let ms1_at = |rt: f64| ms1_at_for(ctx, c.precursor_mz, c.charge, rt);
+    let need_pred_stats = (cfg.gate_min_score > 0.0
+        && matches!(
+            cfg.gate_mode,
+            GateMode::WindowMean
+                | GateMode::WindowEntropy
+                | GateMode::SpectralEntropy
+                | GateMode::ApexPearson
+        ))
+        || ctx.support_min > 0.0
+        || cfg.emit_gate_diagnostics;
+    let pred_stats_opt = need_pred_stats
+        .then(|| PredWindowStats::from_f32(fints0, &mut sc.pred_sp, &mut sc.pred_lnorm));
+    let need_summed = need_pred_stats || matches!(cfg.gate_mode, GateMode::ApexPearson);
+    if need_summed {
+        sc.summed.clear();
+        sc.summed.resize(fints0.len(), 0.0);
+    }
+    let need_pred_f64 = (cfg.gate_min_score > 0.0 && cfg.gate_mode == GateMode::ApexPearson)
+        || cfg.emit_gate_diagnostics;
+    if need_pred_f64 {
+        sc.pred_f64.clear();
+        sc.pred_f64.extend(fints0.iter().map(|&x| x as f64));
+    }
+    let mut count_prof_ready = false;
+    let below = |score: f64, min: f64| {
+        !matches!(
+            score.partial_cmp(&min),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        )
+    };
+    let mut wm_cache: Option<f64> = None;
+    let compute_wm =
+        |rt: f64, known_gi: Option<usize>, summed: &mut [f64], obs_so: &mut Vec<f64>| -> f64 {
+            window_summed_into(&sc.groups, &sc.grid, rt, known_gi, summed);
+            let ps = pred_stats_opt.as_ref().expect("pred_stats built");
+            window_mean_score_fast(
+                summed,
+                |k| fints0[k] as f64,
+                ps,
+                &sc.pred_sp,
+                &sc.pred_lnorm,
+                obs_so,
+                rt,
+                rt_cal[cid as usize],
+                lo_c,
+                hi_c,
+                cfg.gate_rt_weight,
+            )
+        };
+    let (apex_rt, apex_sum, apex_gi, o_ms1, gate_moved_wm) = if cfg.gate_min_score > 0.0 {
+        let rejected = match cfg.gate_mode {
+            GateMode::ApexPearson => match apex_gi {
+                Some(gi) => {
+                    for (k, slot) in sc.summed.iter_mut().enumerate() {
+                        *slot = sc.groups.or_zero(gi, k as u16) as f64;
+                    }
+                    below(
+                        crate::stats::pearson(&sc.summed, &sc.pred_f64),
+                        cfg.gate_min_score,
+                    )
+                }
+                None => below(1.0, cfg.gate_min_score),
+            },
+            GateMode::PeakSpectral => below(
+                peak_spectral_score(&sc.groups, &sc.sig_buf, fints0),
+                cfg.gate_min_score,
+            ),
+            GateMode::SpectralEntropy => match apex_gi {
+                Some(gi) => {
+                    for (k, slot) in sc.summed.iter_mut().enumerate() {
+                        *slot = sc.groups.or_zero(gi, k as u16) as f64;
+                    }
+                    let ps = pred_stats_opt.as_ref().expect("pred_stats built");
+                    let e = spectral_entropy_similarity_sqrt_fast(
+                        &sc.summed,
+                        ps,
+                        &sc.pred_lnorm,
+                        &mut sc.obs_so,
+                    );
+                    below(e, cfg.gate_min_score)
+                }
+                None => below(1.0, cfg.gate_min_score),
+            },
+            GateMode::Coelution => {
+                let dvec = distinct.to_vec();
+                below(
+                    coelution_gate_score(&sc.groups, &dvec, &sc.sig_buf, fints0),
+                    cfg.gate_min_score,
+                )
+            }
+            GateMode::WindowEntropy => {
+                window_summed_into(&sc.groups, &sc.grid, apex_rt, apex_gi, &mut sc.summed);
+                let e = if sc.summed.iter().all(|&v| v <= 0.0) {
+                    0.0
+                } else {
+                    let ps = pred_stats_opt.as_ref().expect("pred_stats built");
+                    spectral_entropy_similarity_sqrt_fast(
+                        &sc.summed,
+                        ps,
+                        &sc.pred_lnorm,
+                        &mut sc.obs_so,
+                    )
+                };
+                below(e, cfg.gate_min_score)
+            }
+            GateMode::WindowMean => {
+                let wm = compute_wm(apex_rt, apex_gi, &mut sc.summed, &mut sc.obs_so);
+                wm_cache = Some(wm);
+                below(wm, cfg.gate_min_score)
+            }
+            GateMode::Combined => {
+                let ps_sc = peak_spectral_score(&sc.groups, &sc.sig_buf, fints0);
+                if below(ps_sc, cfg.gate_min_score) {
+                    true
+                } else {
+                    let dvec = distinct.to_vec();
+                    below(
+                        coelution_gate_score(&sc.groups, &dvec, &sc.sig_buf, fints0),
+                        cfg.gate_coelution_min,
+                    )
+                }
+            }
+        };
+        if !rejected {
+            (apex_rt, apex_sum, apex_gi, ms1_at(apex_rt), None)
+        } else {
+            let rescued_by_ms1 = if cfg.ms1_rescue {
+                let ms1 = ms1_at(apex_rt);
+                if ms1_has_support(ms1.mono, ms1.i1, c.precursor_mz, c.charge) {
+                    Some(ms1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(ms1) = rescued_by_ms1 {
+                (apex_rt, apex_sum, apex_gi, ms1, None)
+            } else if let Some(ps) = pred_stats_opt.as_ref() {
+                if cfg.gate_min_score_peaks <= 1
+                    || sc.groups.is_empty()
+                    || matches!(
+                        cfg.gate_mode,
+                        GateMode::PeakSpectral | GateMode::Coelution | GateMode::Combined
+                    )
+                {
+                    return None;
+                }
+                let peaks_k_max = cand_peaks_k_max(ctx);
+                let rescue_peaks = ensure_count_peaks(
+                    &mut sc.enum_peaks,
+                    &mut sc.peak_scratch,
+                    &mut sc.count_prof,
+                    &mut count_prof_ready,
+                    &sc.counts,
+                    cfg.gate_min_score_peaks,
+                    peaks_k_max,
+                );
+                if let Some((best_gi, best_sc)) = rescue_gate_min_score_with_peaks(
+                    &sc.groups,
+                    &sc.grid,
+                    fints0,
+                    ps,
+                    &sc.pred_sp,
+                    &sc.pred_lnorm,
+                    &mut sc.obs_so,
+                    &mut sc.summed,
+                    &mut sc.pred_f64,
+                    apex_rt,
+                    rt_cal[cid as usize],
+                    lo_c,
+                    hi_c,
+                    cfg.gate_mode,
+                    cfg.gate_min_score,
+                    cfg.gate_rt_weight,
+                    rescue_peaks,
+                ) {
+                    ctx.gate_score_moved
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let new_rt = sc.groups.rt(best_gi);
+                    let new_ms1 = ms1_at(new_rt);
+                    let wm = if cfg.gate_mode == GateMode::WindowMean {
+                        best_sc
+                    } else {
+                        compute_wm(new_rt, Some(best_gi), &mut sc.summed, &mut sc.obs_so)
+                    };
+                    (
+                        new_rt,
+                        sc.groups.sum(best_gi),
+                        Some(best_gi),
+                        new_ms1,
+                        Some(wm),
+                    )
+                } else {
+                    return None;
+                }
+            } else {
+                // `PeakSpectral`, `Coelution`, and `Combined` always return `None` from rescue.
+                return None;
+            }
+        }
+    } else {
+        (apex_rt, apex_sum, apex_gi, ms1_at(apex_rt), None)
+    };
+    let mut im0_cached: Option<ApexIm> = None;
+    let mut im0_of = |pts: &mut Vec<(f64, f64)>| -> ApexIm {
+        *im0_cached.get_or_insert_with(|| {
+            im_at_for(
+                ctx,
+                scans,
+                cid,
+                c.precursor_mz,
+                apex_rt,
+                o_ms1.scan_idx,
+                pts,
+            )
+        })
+    };
+    let support_base = |wm: f64, sum: f32, mono: Option<f64>, i1: Option<f64>, i2: Option<f64>| {
+        let ms1 = match (mono, i1, i2) {
+            (Some(mono), Some(_), Some(_)) => (1.0 + mono.max(0.0)).ln(),
+            _ => 0.0,
+        };
+        let ln_apex = (1.0 + (sum as f64).max(0.0)).ln();
+        if ctx.has_im {
+            wm + GATE_IM_INTENSITY_WEIGHT * ln_apex + GATE_IM_MS1_WEIGHT * ms1
+        } else {
+            wm + GATE_SUPPORT_INTENSITY_WEIGHT * ln_apex + GATE_SUPPORT_MS1_WEIGHT * ms1
+        }
+    };
+    let support_im = |base: f64, e: &ApexIm| {
+        let abs_diff = |a: Option<f64>, b: Option<f64>, missing: f64| match (a, b) {
+            (Some(a), Some(b)) if (a - b).is_finite() => (a - b).abs(),
+            _ => missing,
+        };
+        base - GATE_IM_ERR_WEIGHT * abs_diff(e.apex_im, e.im_pred_cal, GATE_IM_ERR_MISSING)
+            - GATE_IM_MAD_WEIGHT
+                * e.apex_im_mad
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(GATE_IM_MAD_MISSING)
+            - GATE_IM_MS1_ERR_WEIGHT * abs_diff(e.ms1_apex_im, e.apex_im, GATE_IM_MS1_ERR_MISSING)
+    };
+    type Moved = (usize, Ms1Apex, ApexIm);
+    let mut moved: Option<Moved> = None;
+    if ctx.support_min > 0.0 {
+        let wm0 = match gate_moved_wm {
+            Some(wm) => wm,
+            None => match wm_cache {
+                Some(wm) => wm,
+                None => {
+                    let wm = compute_wm(apex_rt, apex_gi, &mut sc.summed, &mut sc.obs_so);
+                    wm_cache = Some(wm);
+                    wm
+                }
+            },
+        };
+        let base = support_base(wm0, apex_sum, o_ms1.mono, o_ms1.i1, o_ms1.i2);
+        let failed = if below(base, ctx.support_min) {
+            true
+        } else if ctx.has_im {
+            below(support_im(base, &im0_of(&mut sc.im_pts)), ctx.support_min)
+        } else {
+            false
+        };
+        if failed {
+            if cfg.gate_support_peaks <= 1 || sc.groups.is_empty() {
+                return None;
+            }
+            let peaks_k_max = cand_peaks_k_max(ctx);
+            let support_peaks = ensure_count_peaks(
+                &mut sc.enum_peaks,
+                &mut sc.peak_scratch,
+                &mut sc.count_prof,
+                &mut count_prof_ready,
+                &sc.counts,
+                cfg.gate_support_peaks,
+                peaks_k_max,
+            );
+            let mut best: Option<(f64, Moved)> = None;
+            for pk in support_peaks {
+                let (gi, rt) = (pk.apex_idx, sc.groups.rt(pk.apex_idx));
+                if rt.to_bits() == apex_rt.to_bits() {
+                    continue;
+                }
+                let wm = compute_wm(rt, Some(gi), &mut sc.summed, &mut sc.obs_so);
+                if below(wm, cfg.gate_min_score) {
+                    continue;
+                }
+                let ms1 = ms1_at(rt);
+                let base = support_base(wm, sc.groups.sum(gi), ms1.mono, ms1.i1, ms1.i2);
+                if below(base, ctx.support_min) {
+                    continue;
+                }
+                let e = im_at_for(
+                    ctx,
+                    scans,
+                    cid,
+                    c.precursor_mz,
+                    rt,
+                    ms1.scan_idx,
+                    &mut sc.im_pts,
+                );
+                let score = if ctx.has_im {
+                    support_im(base, &e)
+                } else {
+                    base
+                };
+                if score >= ctx.support_min && best.as_ref().is_none_or(|b| score > b.0) {
+                    best = Some((score, (gi, ms1, e)));
+                }
+            }
+            match best {
+                Some((_, m)) => moved = Some(m),
+                None => return None,
+            }
+            ctx.support_moved
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let (apex_rt, apex_sum, apex_gi, o_ms1) = match &moved {
+        Some((gi, ms1, _)) => (sc.groups.rt(*gi), sc.groups.sum(*gi), Some(*gi), *ms1),
+        None => (apex_rt, apex_sum, apex_gi, o_ms1),
+    };
+    let (gate_apex, gate_peak_spectral, gate_coelution, gate_spectral_entropy, gate_window_mean) =
+        if cfg.emit_gate_diagnostics {
+            let (ga, ge) = match apex_gi {
+                Some(gi) => {
+                    for (k, slot) in sc.summed.iter_mut().enumerate() {
+                        *slot = sc.groups.or_zero(gi, k as u16) as f64;
+                    }
+                    let ps = pred_stats_opt.as_ref().expect("pred_stats built");
+                    (
+                        crate::stats::pearson(&sc.summed, &sc.pred_f64),
+                        spectral_entropy_similarity_sqrt_fast(
+                            &sc.summed,
+                            ps,
+                            &sc.pred_lnorm,
+                            &mut sc.obs_so,
+                        ),
+                    )
+                }
+                None => (1.0, 1.0),
+            };
+            let gps = peak_spectral_score(&sc.groups, &sc.sig_buf, fints0);
+            let dvec = distinct.to_vec();
+            let gc = coelution_gate_score(&sc.groups, &dvec, &sc.sig_buf, fints0);
+            let wm = match wm_cache {
+                Some(wm) => wm,
+                None => compute_wm(apex_rt, apex_gi, &mut sc.summed, &mut sc.obs_so),
+            };
+            (ga, gps, gc, ge, wm)
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+    let im0 = match moved {
+        Some((_, _, e)) => e,
+        None => im0_of(&mut sc.im_pts),
+    };
+    sc.wsum.reset(fmzs0.len());
+    let wslice = sc.wsum.as_mut_slice(fmzs0.len());
+    for h in active_hits.iter() {
+        if let Some(e) = wslice.get_mut(h.frag as usize) {
+            e.0 += h.obs_mz as f64 * h.inten as f64;
+            e.1 += h.inten as f64;
+        }
+    }
+    Some(PreQ1Meta {
+        cid,
+        lo_c,
+        hi_c,
+        n_distinct,
+        best_run,
+        fmzs0_len: fmzs0.len(),
+        width,
+        apex_rt,
+        apex_sum,
+        apex_gi,
+        o_ms1,
+        im0,
+        gate_apex,
+        gate_peak_spectral,
+        gate_coelution,
+        gate_spectral_entropy,
+        gate_window_mean,
+        is_padded,
+        count_prof_ready,
+    })
+}
+
+struct Q1FinishCtx<'w, 'q> {
+    x: &'w q1frag::DecideAt<'q>,
+    q1f_cand: &'w q1frag::CandQ1,
+    q1p_cand: Option<&'w q1frag::CandQ1>,
+    frag_z: &'w mut Vec<u8>,
+    cand_q1t: &'w mut q1frag::CandQ1,
+    decide_scratch: &'w mut q1frag::DecideScratch,
+    cand_tables: &'w mut q1frag::CandTables,
+    patch_cache: &'w mut q1frag::PatchCache,
+    tmp_patch: &'w mut q1frag::Patch,
+    tmp_dec: &'w mut q1frag::Decision,
+    prec_patch: &'w mut q1frag::Patch,
+    qf_buf: &'w mut Vec<f64>,
+    q1d_centres: &'w mut Vec<f64>,
+    q1d_scratch: &'w mut crate::stages::q1dec::Q1DecScratch,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_finish_from<S: Ms2Source + ?Sized>(
+    ctx: &ExtractEvalCtx<'_, '_>,
+    scans: &S,
+    meta: PreQ1Meta,
+    groups: &ScanGroups,
+    grid: &[f64],
+    counts: &[usize],
+    wsum: &[(f64, f64)],
+    orig_hits: &mut [Hit],
+    row_apex_rt: f64,
+    row_apex_sum: f32,
+    row_ms1: Ms1Apex,
+    q1f_out: Option<q1frag::Q1fRow>,
+    mut q1_ctx: Option<Q1FinishCtx<'_, '_>>,
+    fs: &mut FinishScratch<'_>,
+    mut count_prof_ready: bool,
+    enum_peaks: &mut crate::peaks::PeakCache,
+    out: &mut Vec<CandOut>,
+) {
+    let cfg = ctx.cfg;
+    let lib = ctx.lib;
+    let rt_cal = &ctx.win.rt_cal[..];
+    let PreQ1Meta {
+        cid,
+        lo_c,
+        hi_c,
+        n_distinct,
+        best_run,
+        fmzs0_len,
+        width,
+        apex_rt,
+        apex_gi,
+        im0,
+        gate_apex,
+        gate_peak_spectral,
+        gate_coelution,
+        gate_spectral_entropy,
+        gate_window_mean,
+        is_padded,
+        ..
+    } = meta;
+    let c = lib.cand(cid);
+    let cst = ctx.contested.get(&cid).copied().unwrap_or_default();
+    let contested_val = {
+        let t = cst.won + cst.lost;
+        if t > 0.0 {
+            cst.lost / t
+        } else {
+            0.0
+        }
+    };
+    let contested_count_frac = {
+        let n = cst.n_won + cst.n_lost;
+        if n > 0 {
+            cst.n_lost as f64 / n as f64
+        } else {
+            0.0
+        }
+    };
+    let apportioned_frac = {
+        let t = cst.won + cst.lost;
+        if t > 0.0 {
+            cst.apportioned / t
+        } else {
+            0.0
+        }
+    };
+    let (fmzs, fints, fnames) = lib.cand_frags(cid);
+    let skel_centre = match im0.apex_im.filter(|v| v.is_finite()) {
+        Some(v) => v,
+        None => im0.im_pred_cal.unwrap_or(f64::NAN),
+    };
+    let mut skel_rows = 0u64;
+    let mut chrom_rows: Vec<ChromRow> = Vec::with_capacity(
+        fmzs.len()
+            + if !ctx.ms1_scans.is_empty() && !grid.is_empty() {
+                3
+            } else {
+                0
+            },
+    );
+    let t_width = if is_padded {
+        eval_scan_groups_into(
+            ctx,
+            scans,
+            cid,
+            orig_hits,
+            lo_c - ctx.trace_pad_s,
+            hi_c + ctx.trace_pad_s,
+            fs.padded_groups,
+            fs.padded_grid,
+            fs.cover_slots,
+            fs.keep_slots,
+        )
+    } else {
+        width
+    };
+    let (t_groups, t_grid): (&ScanGroups, &[f64]) = if is_padded {
+        (&*fs.padded_groups, fs.padded_grid.as_slice())
+    } else {
+        (groups, grid)
+    };
+    let mut group_im_ready = false;
+    let mut observed = FragSet::default();
+    for i in 0..groups.len() {
+        for f in groups.frags(i) {
+            observed.insert(f);
+        }
+    }
+    let chrom_axis: Vec<f32> = t_grid
+        .iter()
+        .map(|&r| trace_rt(r, lo_c, hi_c, is_padded))
+        .collect();
+    for fi in 0..fmzs.len() {
+        let frag = fi as u16;
+        let (sm, sw) = wsum[fi];
+        let obs_mz = if sw > 0.0 { sm / sw } else { fmzs[fi] as f64 };
+        let is_obs = observed.contains(frag);
+        let skeleton_grid = is_obs
+            && !t_grid.is_empty()
+            && ctx.retrace_skeleton.is_some_and(|k| {
+                k.zeroes(
+                    true,
+                    c.precursor_mz,
+                    skel_centre,
+                    fmzs[fi] as f64,
+                    lib.frag_name_str(fnames[fi]),
+                    fints[fi],
+                )
+            });
+        let trace = if !is_obs {
+            ChromTrace::Empty {
+                uses_shared_axis: false,
+                trace_len: 0,
+            }
+        } else if skeleton_grid {
+            skel_rows += 1;
+            ChromTrace::Empty {
+                uses_shared_axis: true,
+                trace_len: t_groups.len() as u32,
+            }
+        } else if !t_grid.is_empty() {
+            let n = t_groups.len();
+            if ctx.is_v2 {
+                let (lo, hi, ints) = t_groups.trimmed_trace(frag);
+                if lo == hi {
+                    ChromTrace::Empty {
+                        uses_shared_axis: true,
+                        trace_len: n as u32,
+                    }
+                } else {
+                    let ims = if ctx.chrom_im {
+                        if !group_im_ready {
+                            build_group_im(
+                                scans,
+                                orig_hits,
+                                t_grid,
+                                n,
+                                t_width,
+                                fs.group_im,
+                                fs.im_cur_max,
+                            );
+                            group_im_ready = true;
+                        }
+                        let mut v = Vec::with_capacity(ints.len());
+                        for (k, &val) in ints.iter().enumerate() {
+                            v.push(if val.to_bits() == 0 {
+                                0.0
+                            } else {
+                                fs.group_im[(lo + k) * t_width + fi] as f32 * 1e-4
+                            });
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    ChromTrace::Grid {
+                        intensity: ints,
+                        im: ims,
+                        trace_offset: lo as u32,
+                        trace_len: n as u32,
+                    }
+                }
+            } else {
+                let ints: Vec<f32> = (0..n).map(|i| t_groups.or_zero(i, frag)).collect();
+                let ims = if ctx.chrom_im {
+                    if !group_im_ready {
+                        build_group_im(
+                            scans,
+                            orig_hits,
+                            t_grid,
+                            n,
+                            t_width,
+                            fs.group_im,
+                            fs.im_cur_max,
+                        );
+                        group_im_ready = true;
+                    }
+                    let mut v = Vec::with_capacity(n);
+                    for (gi, &val) in ints.iter().enumerate() {
+                        v.push(if val.to_bits() == 0 {
+                            0.0
+                        } else {
+                            fs.group_im[gi * t_width + fi] as f32 * 1e-4
+                        });
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+                ChromTrace::Grid {
+                    intensity: ints,
+                    im: ims,
+                    trace_offset: 0,
+                    trace_len: n as u32,
+                }
+            }
+        } else if let Some(k) = ctx.retrace_skeleton {
+            let mut rts: Vec<f32> = Vec::new();
+            for i in 0..t_groups.len() {
+                if t_groups.present(i, fi) {
+                    rts.push(trace_rt(t_groups.rt(i), lo_c, hi_c, is_padded));
+                }
+            }
+            let name = lib.frag_name_str(fnames[fi]);
+            if k.zeroes(
+                !rts.is_empty(),
+                c.precursor_mz,
+                skel_centre,
+                fmzs[fi] as f64,
+                name,
+                fints[fi],
+            ) {
+                skel_rows += 1;
+                let n = rts.len();
+                if ctx.is_v2 {
+                    ChromTrace::Sparse(Box::new(SparseTrace {
+                        own_rt: rts,
+                        intensity: Vec::new(),
+                        im: Vec::new(),
+                        trace_offset: 0,
+                        trace_len: n as u32,
+                    }))
+                } else {
+                    ChromTrace::Sparse(Box::new(SparseTrace {
+                        own_rt: rts,
+                        intensity: vec![0.0; n],
+                        im: if ctx.chrom_im {
+                            vec![0.0; n]
+                        } else {
+                            Vec::new()
+                        },
+                        trace_offset: 0,
+                        trace_len: n as u32,
+                    }))
+                }
+            } else {
+                let mut ints: Vec<f32> = Vec::with_capacity(rts.len());
+                let mut ims: Vec<f32> = if ctx.chrom_im {
+                    if !group_im_ready {
+                        build_group_im(
+                            scans,
+                            orig_hits,
+                            t_grid,
+                            t_groups.len(),
+                            t_width,
+                            fs.group_im,
+                            fs.im_cur_max,
+                        );
+                        group_im_ready = true;
+                    }
+                    Vec::with_capacity(rts.len())
+                } else {
+                    Vec::new()
+                };
+                for i in 0..t_groups.len() {
+                    if let Some(v) = t_groups.get(i, frag) {
+                        ints.push(v);
+                        if ctx.chrom_im {
+                            ims.push(if v.to_bits() == 0 {
+                                0.0
+                            } else {
+                                fs.group_im[i * t_width + fi] as f32 * 1e-4
+                            });
+                        }
+                    }
+                }
+                let (ints, ims, off, len) = if ctx.is_v2 {
+                    trim_trace_v2(ints, ims, ctx.chrom_im)
+                } else {
+                    let n = ints.len() as u32;
+                    (ints, ims, 0, n)
+                };
+                ChromTrace::Sparse(Box::new(SparseTrace {
+                    own_rt: rts,
+                    intensity: ints,
+                    im: ims,
+                    trace_offset: off,
+                    trace_len: len,
+                }))
+            }
+        } else {
+            let mut rts: Vec<f32> = Vec::new();
+            let mut ints: Vec<f32> = Vec::new();
+            let mut ims: Vec<f32> = Vec::new();
+            if ctx.chrom_im && !group_im_ready {
+                build_group_im(
+                    scans,
+                    orig_hits,
+                    t_grid,
+                    t_groups.len(),
+                    t_width,
+                    fs.group_im,
+                    fs.im_cur_max,
+                );
+                group_im_ready = true;
+            }
+            for i in 0..t_groups.len() {
+                if let Some(v) = t_groups.get(i, frag) {
+                    rts.push(trace_rt(t_groups.rt(i), lo_c, hi_c, is_padded));
+                    ints.push(v);
+                    if ctx.chrom_im {
+                        ims.push(if v.to_bits() == 0 {
+                            0.0
+                        } else {
+                            fs.group_im[i * t_width + fi] as f32 * 1e-4
+                        });
+                    }
+                }
+            }
+            let (ints, ims, off, len) = if ctx.is_v2 {
+                trim_trace_v2(ints, ims, ctx.chrom_im)
+            } else {
+                let n = ints.len() as u32;
+                (ints, ims, 0, n)
+            };
+            ChromTrace::Sparse(Box::new(SparseTrace {
+                own_rt: rts,
+                intensity: ints,
+                im: ims,
+                trace_offset: off,
+                trace_len: len,
+            }))
+        };
+        chrom_rows.push(ChromRow {
+            name: FragName::Lib(fnames[fi]),
+            frag_mz: fmzs[fi] as f64,
+            frag_obs_mz: obs_mz,
+            predicted_intensity: fints[fi],
+            trace,
+        });
+    }
+    if !ctx.ms1_scans.is_empty() && !t_grid.is_empty() {
+        let sp = ISOTOPE_SPACING / c.charge as f64;
+        let tol = prec_tol(cfg);
+        let sh = cfg.ms1_shift();
+        let meta3 = [
+            (FragName::Ms1Mono, "ms1_mono", c.precursor_mz * sh),
+            (FragName::Ms1Iso1, "ms1_iso1", (c.precursor_mz + sp) * sh),
+            (
+                FragName::Ms1Iso2,
+                "ms1_iso2",
+                (c.precursor_mz + 2.0 * sp) * sh,
+            ),
+        ];
+        let mut skel = [false; 3];
+        let mut active_mask = 0u8;
+        for (m, &(_, nm, mz)) in meta3.iter().enumerate() {
+            let s = ctx
+                .retrace_skeleton
+                .is_some_and(|k| k.zeroes(true, c.precursor_mz, skel_centre, mz, nm, 0.0));
+            skel[m] = s;
+            if !s {
+                active_mask |= 1 << m;
+            }
+        }
+        if active_mask != 0 {
+            nearest_indices_monotonic(ctx.ms1_rts, t_grid, fs.ms1_js);
+            let targets = [meta3[0].2, meta3[1].2, meta3[2].2];
+            ms1_xic_3_into(
+                ctx.ms1_scans,
+                ctx.ms1_dir,
+                fs.ms1_js,
+                cfg.ms1_scan_halfwidth,
+                targets,
+                tol,
+                active_mask,
+                fs.ms1_memo,
+                fs.ms1_xic_bufs,
+            );
+        }
+        let n = t_grid.len();
+        for (m, &(fname, _, mz)) in meta3.iter().enumerate() {
+            let trace = if skel[m] {
+                skel_rows += 1;
+                ChromTrace::Empty {
+                    uses_shared_axis: true,
+                    trace_len: n as u32,
+                }
+            } else {
+                let buf = &fs.ms1_xic_bufs[m];
+                if ctx.is_v2 {
+                    let (lo, hi) = crate::chromatograms::stored_run(buf);
+                    if lo == hi {
+                        ChromTrace::Empty {
+                            uses_shared_axis: true,
+                            trace_len: n as u32,
+                        }
+                    } else {
+                        ChromTrace::Grid {
+                            intensity: buf[lo..hi].to_vec(),
+                            im: if ctx.chrom_im {
+                                vec![0.0; hi - lo]
+                            } else {
+                                Vec::new()
+                            },
+                            trace_offset: lo as u32,
+                            trace_len: n as u32,
+                        }
+                    }
+                } else {
+                    ChromTrace::Grid {
+                        intensity: buf.clone(),
+                        im: if ctx.chrom_im {
+                            vec![0.0; buf.len()]
+                        } else {
+                            Vec::new()
+                        },
+                        trace_offset: 0,
+                        trace_len: buf.len() as u32,
+                    }
+                }
+            };
+            chrom_rows.push(ChromRow {
+                name: fname,
+                frag_mz: mz,
+                frag_obs_mz: mz,
+                predicted_intensity: 0.0,
+                trace,
+            });
+        }
+    }
+    let (mut chrom_q1_axis, mut chrom_q1, mut chrom_q1_class): (Vec<f32>, Vec<ChromRow>, Vec<f32>) =
+        (Vec::new(), Vec::new(), Vec::new());
+    if ctx.q1t {
+        if let Some(qc) = q1_ctx.as_mut() {
+            let (fm, fi, fnm) = lib.cand_frags(cid);
+            let rc = rt_cal[cid as usize];
+            let rt_ref = if rc.is_finite() && rc > 0.0 {
+                rc
+            } else {
+                0.5 * (lo_c + hi_c)
+            };
+            let cw_owned: q1frag::CandQ1;
+            let cw: &q1frag::CandQ1 = if !ctx.frag_dict_has_over_u8 {
+                qc.frag_z.clear();
+                qc.frag_z.extend(
+                    fnm.iter()
+                        .map(|&n| ctx.frag_dict_charge.get(n as usize).copied().unwrap_or(1)),
+                );
+                qc.cand_q1t.fill_from_charges(
+                    qc.x.model,
+                    c.precursor_mz,
+                    c.charge,
+                    rt_ref,
+                    fm,
+                    qc.frag_z,
+                    fi,
+                    |mz| ctx.mass_off.factor_at(mz),
+                );
+                qc.cand_q1t
+            } else {
+                let mzs: Vec<f64> = fm.iter().map(|&v| v as f64).collect();
+                let preds: Vec<f64> = fi.iter().map(|&v| v as f64).collect();
+                let zs: Vec<i32> = fnm
+                    .iter()
+                    .map(|&n| q1frag::frag_charge_of(lib.frag_name_str(n)))
+                    .collect();
+                cw_owned = q1frag::CandQ1::new(
+                    qc.x.model,
+                    c.precursor_mz,
+                    c.charge,
+                    rt_ref,
+                    &mzs,
+                    &zs,
+                    &preds,
+                    &|mz| ctx.mass_off.factor_at(mz),
+                );
+                &cw_owned
+            };
+            match cycle_groups(
+                t_groups,
+                qc.x.scans,
+                qc.x.grid,
+                c.precursor_mz,
+                cw,
+                qc.x.model,
+            ) {
+                Some(cg) => {
+                    chrom_q1_axis = cg
+                        .rt
+                        .iter()
+                        .map(|&r| trace_rt(r, lo_c, hi_c, is_padded))
+                        .collect();
+                    let cap = fmzs.len() + if !ctx.ms1_scans.is_empty() { 3 } else { 0 };
+                    chrom_q1.reserve(cap);
+                    chrom_q1_class.reserve(cap);
+                    let cls = q1f_out.as_ref().map(|r| &r.class);
+                    let n_cg = cg.groups.len();
+                    for fi in 0..fmzs.len() {
+                        let frag = fi as u16;
+                        let (sm, sw) = wsum[fi];
+                        let obs_mz = if sw > 0.0 { sm / sw } else { fmzs[fi] as f64 };
+                        let trace = if !observed.contains(frag) {
+                            ChromTrace::Empty {
+                                uses_shared_axis: false,
+                                trace_len: 0,
+                            }
+                        } else if ctx.is_v2 {
+                            let (lo, hi, ints) = cg.groups.trimmed_trace(frag);
+                            if lo == hi {
+                                ChromTrace::Empty {
+                                    uses_shared_axis: true,
+                                    trace_len: n_cg as u32,
+                                }
+                            } else {
+                                ChromTrace::Grid {
+                                    intensity: ints,
+                                    im: Vec::new(),
+                                    trace_offset: lo as u32,
+                                    trace_len: n_cg as u32,
+                                }
+                            }
+                        } else {
+                            ChromTrace::Grid {
+                                intensity: (0..n_cg).map(|i| cg.groups.or_zero(i, frag)).collect(),
+                                im: Vec::new(),
+                                trace_offset: 0,
+                                trace_len: n_cg as u32,
+                            }
+                        };
+                        chrom_q1.push(ChromRow {
+                            name: FragName::Lib(fnames[fi]),
+                            frag_mz: fmzs[fi] as f64,
+                            frag_obs_mz: obs_mz,
+                            predicted_intensity: fints[fi],
+                            trace,
+                        });
+                        chrom_q1_class
+                            .push(cls.and_then(|v| v.get(fi).copied()).unwrap_or(f32::NAN));
+                    }
+                    if !ctx.ms1_scans.is_empty() {
+                        let sp = ISOTOPE_SPACING / c.charge as f64;
+                        let tol = prec_tol(cfg);
+                        let sh = cfg.ms1_shift();
+                        let meta3 = [
+                            (FragName::Ms1Mono, c.precursor_mz * sh),
+                            (FragName::Ms1Iso1, (c.precursor_mz + sp) * sh),
+                            (FragName::Ms1Iso2, (c.precursor_mz + 2.0 * sp) * sh),
+                        ];
+                        nearest_indices_monotonic(ctx.ms1_rts, &cg.rt, fs.ms1_js);
+                        ms1_xic_3_into(
+                            ctx.ms1_scans,
+                            ctx.ms1_dir,
+                            fs.ms1_js,
+                            cfg.ms1_scan_halfwidth,
+                            [meta3[0].1, meta3[1].1, meta3[2].1],
+                            tol,
+                            0b111,
+                            fs.ms1_memo,
+                            fs.ms1_xic_bufs,
+                        );
+                        for (m, &(fname, mz)) in meta3.iter().enumerate() {
+                            let buf = &fs.ms1_xic_bufs[m];
+                            let trace = if ctx.is_v2 {
+                                let (lo, hi) = crate::chromatograms::stored_run(buf);
+                                if lo == hi {
+                                    ChromTrace::Empty {
+                                        uses_shared_axis: true,
+                                        trace_len: n_cg as u32,
+                                    }
+                                } else {
+                                    ChromTrace::Grid {
+                                        intensity: buf[lo..hi].to_vec(),
+                                        im: Vec::new(),
+                                        trace_offset: lo as u32,
+                                        trace_len: n_cg as u32,
+                                    }
+                                }
+                            } else {
+                                ChromTrace::Grid {
+                                    intensity: buf.clone(),
+                                    im: Vec::new(),
+                                    trace_offset: 0,
+                                    trace_len: n_cg as u32,
+                                }
+                            };
+                            chrom_q1.push(ChromRow {
+                                name: fname,
+                                frag_mz: mz,
+                                frag_obs_mz: mz,
+                                predicted_intensity: 0.0,
+                                trace,
+                            });
+                            chrom_q1_class.push(f32::NAN);
+                        }
+                    }
+                }
+                None => {
+                    ctx.q1t_failed
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    let peaks_k_max = cand_peaks_k_max(ctx);
+    let peaks: Vec<(u8, f64, f64, f64, f64, f64)> =
+        if cfg.retain_top_peaks > 1 && !groups.is_empty() {
+            // Under second-pass empirical RT targeting (`cfg.empirical_rt_prior`),
+            // weight the fragment-count profile by a floor-protected heavy-tailed prior so
+            // the true peak near the empirical RT enters the top-K candidate list passed
+            // to `retrace.repick` without eliminating distant real peaks. Leave the cached
+            // unweighted `count_prof` / `enum_peaks` untouched for other peak consumers.
+            let rt_prior_sigma = cfg.apex_rt_prior_s;
+            let rt_cal_c = rt_cal[cid as usize];
+            let use_prior = rt_prior_sigma > 0.0 && rt_cal_c > 0.0;
+            if use_prior && cfg.empirical_rt_prior {
+                let count_prof: Vec<f32> = counts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| {
+                        let u = (groups.rt(i) - rt_cal_c) / rt_prior_sigma;
+                        let pr = (0.25 + 0.75 * (1.0 + 0.5 * u * u).powf(-1.5)) as f32;
+                        c as f32 * pr
+                    })
+                    .collect();
+                crate::peaks::enumerate_peaks(&count_prof, cfg.retain_top_peaks, 1.0 / 3.0, 0.1)
+                    .into_iter()
+                    .map(|pk| {
+                        (
+                            pk.rank as u8,
+                            groups.rt(pk.apex_idx),
+                            groups.rt(pk.start_idx),
+                            groups.rt(pk.end_idx),
+                            counts[pk.apex_idx] as f64,
+                            pk.area as f64,
+                        )
+                    })
+                    .collect()
+            } else {
+                let pk_slice = ensure_count_peaks(
+                    enum_peaks,
+                    fs.peak_scratch,
+                    fs.count_prof,
+                    &mut count_prof_ready,
+                    counts,
+                    cfg.retain_top_peaks,
+                    peaks_k_max,
+                );
+                let mut v = Vec::with_capacity(pk_slice.len());
+                for pk in pk_slice {
+                    v.push((
+                        pk.rank as u8,
+                        groups.rt(pk.apex_idx),
+                        groups.rt(pk.start_idx),
+                        groups.rt(pk.end_idx),
+                        counts[pk.apex_idx] as f64,
+                        pk.area as f64,
+                    ));
+                }
+                v
+            }
+        } else {
+            Vec::new()
+        };
+    let rank0 = CandOut {
+        cid,
+        peak_rank: 0,
+        apex_rt: row_apex_rt,
+        apex_int: row_apex_sum,
+        n_match: n_distinct as i32,
+        corun: best_run as i32,
+        npred: fmzs.len() as i32,
+        calrt: rt_cal[cid as usize],
+        win_lo: lo_c,
+        win_hi: hi_c,
+        contested: contested_val,
+        contested_count_frac,
+        apportioned_frac,
+        ms1_m1: row_ms1.m1,
+        ms1_mono: row_ms1.mono,
+        ms1_i1: row_ms1.i1,
+        ms1_i2: row_ms1.i2,
+        ms1_mono_ppm: row_ms1.mono_ppm,
+        gate_apex: gate_apex as f32,
+        gate_peak_spectral: gate_peak_spectral as f32,
+        gate_coelution: gate_coelution as f32,
+        gate_spectral_entropy: gate_spectral_entropy as f32,
+        gate_window_mean: gate_window_mean as f32,
+        deconv_explained: 0.0,
+        deconv_active: 0.0,
+        deconv_share: 0.0,
+        deconv_collin: 0.0,
+        deconv_shadow: 0.0,
+        im: im0,
+        q1f: q1f_out,
+        chrom_axis,
+        chrom: chrom_rows,
+        chrom_q1_axis,
+        chrom_q1,
+        chrom_q1_class,
+        peaks,
+    };
+    ctx.skeleton_rows
+        .fetch_add(skel_rows, std::sync::atomic::Ordering::Relaxed);
+    out.push(rank0);
+    if cfg.promote_top_peaks <= 1 || groups.is_empty() {
+        return;
+    }
+    let alt_peaks = ensure_count_peaks(
+        enum_peaks,
+        fs.peak_scratch,
+        fs.count_prof,
+        &mut count_prof_ready,
+        counts,
+        cfg.promote_top_peaks,
+        peaks_k_max,
+    );
+    let rank0_area = apex_gi
+        .and_then(|gi| {
+            alt_peaks
+                .iter()
+                .find(|pk| pk.start_idx <= gi && gi <= pk.end_idx)
+        })
+        .map(|pk| pk.area as f64)
+        .unwrap_or(0.0);
+    let mut emitted_for_cand = 1usize;
+    let mut rank: u8 = 1;
+    for pk in alt_peaks {
+        if emitted_for_cand >= cfg.promote_top_peaks {
+            break;
+        }
+        if let Some(gi) = apex_gi {
+            if pk.start_idx <= gi && gi <= pk.end_idx {
+                continue;
+            }
+        }
+        let alt_apex_rt = groups.rt(pk.apex_idx);
+        if (alt_apex_rt - apex_rt).abs() < cfg.alt_peak_min_separation_s {
+            continue;
+        }
+        if rank0_area > 0.0 && (pk.area as f64) < cfg.alt_peak_min_area_frac * rank0_area {
+            continue;
+        }
+        let alt_distinct = groups.count_union(pk.start_idx, pk.end_idx);
+        if alt_distinct < cfg.presence_min_matched.max(1) {
+            continue;
+        }
+        let alt_apex_int: f32 = groups.sum(pk.apex_idx);
+        let a_ms1 = ms1_at_for(ctx, c.precursor_mz, c.charge, alt_apex_rt);
+        let a_q1f = q1_ctx.as_mut().map(|qc| {
+            let alt_sel =
+                qc.x.scans
+                    .scan_at_rt(alt_apex_rt, c.precursor_mz)
+                    .and_then(|asi| {
+                        qc.x.at_into(
+                            qc.q1f_cand,
+                            asi,
+                            lo_c,
+                            hi_c,
+                            qc.decide_scratch,
+                            qc.cand_tables,
+                            Some(qc.patch_cache),
+                            cfg.q1_dec_features,
+                            qc.tmp_patch,
+                            qc.tmp_dec,
+                        )
+                        .map(|()| (&*qc.tmp_patch, &*qc.tmp_dec, asi))
+                    });
+            build_q1f_row(
+                ctx,
+                qc.x,
+                cid,
+                c.precursor_mz,
+                qc.q1f_cand,
+                qc.q1p_cand,
+                alt_sel,
+                None,
+                0.0,
+                qc.qf_buf,
+                qc.prec_patch,
+                qc.q1d_centres,
+                qc.q1d_scratch,
+            )
+        });
+        out.push(CandOut {
+            cid,
+            peak_rank: rank,
+            apex_rt: alt_apex_rt,
+            apex_int: alt_apex_int,
+            n_match: alt_distinct as i32,
+            corun: best_run as i32,
+            npred: fmzs0_len as i32,
+            calrt: rt_cal[cid as usize],
+            win_lo: lo_c,
+            win_hi: hi_c,
+            contested: contested_val,
+            contested_count_frac,
+            apportioned_frac,
+            ms1_m1: a_ms1.m1,
+            ms1_mono: a_ms1.mono,
+            ms1_i1: a_ms1.i1,
+            ms1_i2: a_ms1.i2,
+            ms1_mono_ppm: a_ms1.mono_ppm,
+            gate_apex: gate_apex as f32,
+            gate_peak_spectral: gate_peak_spectral as f32,
+            gate_coelution: gate_coelution as f32,
+            gate_spectral_entropy: gate_spectral_entropy as f32,
+            gate_window_mean: gate_window_mean as f32,
+            deconv_explained: 0.0,
+            deconv_active: 0.0,
+            deconv_share: 0.0,
+            deconv_collin: 0.0,
+            deconv_shadow: 0.0,
+            im: im_at_for(
+                ctx,
+                scans,
+                cid,
+                c.precursor_mz,
+                alt_apex_rt,
+                a_ms1.scan_idx,
+                fs.im_pts,
+            ),
+            q1f: a_q1f,
+            chrom_axis: Vec::new(),
+            chrom: Vec::new(),
+            chrom_q1_axis: Vec::new(),
+            chrom_q1: Vec::new(),
+            chrom_q1_class: Vec::new(),
+            peaks: Vec::new(),
+        });
+        emitted_for_cand += 1;
+        rank += 1;
+    }
+}
+
+fn eval_candidate_into<S: Ms2Source + ?Sized>(
+    ctx: &ExtractEvalCtx<'_, '_>,
+    scans: &S,
+    cid: u32,
+    hits: &mut [Hit],
+    sc: &mut CandScratch,
+    out: &mut Vec<CandOut>,
+) {
+    let Some(meta) = eval_pre_q1_into(ctx, scans, cid, hits, sc) else {
+        return;
+    };
+    let mut fs = FinishScratch {
+        padded_groups: &mut sc.padded_groups,
+        padded_grid: &mut sc.padded_grid,
+        group_im: &mut sc.group_im,
+        im_cur_max: &mut sc.im_cur_max,
+        cover_slots: &mut sc.cover_slots,
+        keep_slots: &mut sc.keep_slots,
+        count_prof: &mut sc.count_prof,
+        peak_scratch: &mut sc.peak_scratch,
+        im_pts: &mut sc.im_pts,
+        ms1_js: &mut sc.ms1_js,
+        ms1_xic_bufs: &mut sc.ms1_xic_bufs,
+        ms1_memo: &mut sc.ms1_memo,
+    };
+    eval_finish_from(
+        ctx,
+        scans,
+        meta,
+        &sc.groups,
+        &sc.grid,
+        &sc.counts,
+        sc.wsum.as_slice(meta.fmzs0_len),
+        hits,
+        meta.apex_rt,
+        meta.apex_sum,
+        meta.o_ms1,
+        None,
+        None,
+        &mut fs,
+        meta.count_prof_ready,
+        &mut sc.enum_peaks,
+        out,
+    );
+}
+
+fn prepare_q1_item<'h>(
+    ctx: &ExtractEvalCtx<'_, '_>,
+    x: &q1frag::DecideAt<'_>,
+    ws: &mut Q1WorkerScratch,
+    meta: PreQ1Meta,
+    orig_hits: &'h mut [Hit],
+) -> Q1BatchItem<'h> {
+    let cfg = ctx.cfg;
+    let lib = ctx.lib;
+    let c = lib.cand(meta.cid);
+    let (fm, fi, fnm) = lib.cand_frags(meta.cid);
+    let q1f_cand = if !ctx.frag_dict_has_over_u8 {
+        ws.frag_z.clear();
+        ws.frag_z.extend(
+            fnm.iter()
+                .map(|&n| ctx.frag_dict_charge.get(n as usize).copied().unwrap_or(1)),
+        );
+        q1frag::CandQ1::new_from_charges(
+            x.model,
+            c.precursor_mz,
+            c.charge,
+            meta.apex_rt,
+            fm,
+            &ws.frag_z,
+            fi,
+            |mz| ctx.mass_off.factor_at(mz),
+        )
+    } else {
+        let mzs: Vec<f64> = fm.iter().map(|&v| v as f64).collect();
+        let preds: Vec<f64> = fi.iter().map(|&v| v as f64).collect();
+        let zs: Vec<i32> = fnm
+            .iter()
+            .map(|&n| q1frag::frag_charge_of(lib.frag_name_str(n)))
+            .collect();
+        q1frag::CandQ1::new(
+            x.model,
+            c.precursor_mz,
+            c.charge,
+            meta.apex_rt,
+            &mzs,
+            &zs,
+            &preds,
+            &|mz| ctx.mass_off.factor_at(mz),
+        )
+    };
+    let q1p_cand = cfg.q1_precursor.then(|| {
+        q1frag::CandQ1::precursor(
+            x.model,
+            c.precursor_mz,
+            c.charge,
+            meta.apex_rt,
+            crate::stages::q1score::PREC_ISOTOPES,
+            &|mz| ctx.mass_off.factor_at(mz),
+        )
+    });
+    let own_si = x.scans.scan_at_rt(meta.apex_rt, c.precursor_mz);
+    let own_c0 = own_si.and_then(|si| x.cycle_of_scan(si));
+    let (s0, ns) = q1frag::patch_steps(x.grid, x.model, &q1f_cand);
+    let mid = if ns > 0 {
+        x.grid.nearest_step(q1f_cand.centre)
+    } else {
+        0
+    };
+    let mut union_cycles: Vec<u32> = Vec::new();
+    let mut alts: Vec<(usize, u32)> = Vec::new();
+    if let Some(c0) = own_c0 {
+        if ns > 0 {
+            if x.patch_cycles_into(c0, s0, ns, mid, meta.lo_c, meta.hi_c, &mut ws.cycles_buf)
+                .is_some()
+            {
+                union_cycles.extend_from_slice(&ws.cycles_buf);
+            }
+            if cfg.q1_repick {
+                if let Some(gi0) = meta.apex_gi {
+                    let mut count_prof_ready = meta.count_prof_ready;
+                    let peaks_k_max = cand_peaks_k_max(ctx);
+                    let peaks = ensure_count_peaks(
+                        &mut ws.cand.enum_peaks,
+                        &mut ws.cand.peak_scratch,
+                        &mut ws.cand.count_prof,
+                        &mut count_prof_ready,
+                        &ws.cand.counts,
+                        cfg.q1_repick_peaks,
+                        peaks_k_max,
+                    );
+                    let mut seen_c0: Vec<u32> = Vec::with_capacity(peaks.len() + 1);
+                    seen_c0.push(c0);
+                    for pk in peaks {
+                        if pk.start_idx <= gi0 && gi0 <= pk.end_idx {
+                            continue;
+                        }
+                        if let Some(alt_si) = x
+                            .scans
+                            .scan_at_rt(ws.cand.groups.rt(pk.apex_idx), c.precursor_mz)
+                        {
+                            if let Some(alt_c0) = x.cycle_of_scan(alt_si) {
+                                if !seen_c0.contains(&alt_c0) {
+                                    seen_c0.push(alt_c0);
+                                    alts.push((alt_si, alt_c0));
+                                    if x.patch_cycles_into(
+                                        alt_c0,
+                                        s0,
+                                        ns,
+                                        mid,
+                                        meta.lo_c,
+                                        meta.hi_c,
+                                        &mut ws.cycles_buf,
+                                    )
+                                    .is_some()
+                                    {
+                                        union_cycles.extend_from_slice(&ws.cycles_buf);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            union_cycles.sort_unstable();
+            union_cycles.dedup();
+        }
+    }
+    let mut buf = ws.pre_pool.pop().unwrap_or_default();
+    std::mem::swap(&mut buf.groups, &mut ws.cand.groups);
+    std::mem::swap(&mut buf.grid, &mut ws.cand.grid);
+    std::mem::swap(&mut buf.counts, &mut ws.cand.counts);
+    std::mem::swap(&mut buf.wsum, &mut ws.cand.wsum);
+    std::mem::swap(&mut buf.enum_peaks, &mut ws.cand.enum_peaks);
+    Q1BatchItem {
+        meta,
+        buf,
+        orig_hits,
+        q1f_cand,
+        q1p_cand,
+        own_si,
+        own_c0,
+        s0,
+        ns,
+        alts,
+        union_cycles,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_q1f_row(
+    ctx: &ExtractEvalCtx<'_, '_>,
+    x: &q1frag::DecideAt<'_>,
+    cid: u32,
+    pm: f64,
+    cand: &q1frag::CandQ1,
+    q1p_cand: Option<&q1frag::CandQ1>,
+    selected: Option<(&q1frag::Patch, &q1frag::Decision, usize)>,
+    precomputed_prec: Option<&q1frag::Patch>,
+    moved_s: f64,
+    qf_buf: &mut Vec<f64>,
+    prec_patch: &mut q1frag::Patch,
+    q1d_centres: &mut Vec<f64>,
+    q1d_scratch: &mut crate::stages::q1dec::Q1DecScratch,
+) -> q1frag::Q1fRow {
+    use crate::stages::q1score;
+    let cfg = ctx.cfg;
+    match selected {
+        Some((pt, d, final_si)) => {
+            let mut row = q1frag::Q1fRow::of(d, cand, pt, x.grid.scan_cycle[final_si]);
+            row.moved_s = moved_s;
+            if q1p_cand.is_some() || cfg.q1_multiscale {
+                q1frag::profiles_into(pt, d.apex_ci, qf_buf);
+            }
+            let env = q1p_cand.map(|pc| {
+                let pp: &q1frag::Patch = match precomputed_prec {
+                    Some(pp) => pp,
+                    None => {
+                        q1frag::read_patch_into(
+                            x.grid,
+                            x.scans,
+                            pc,
+                            &pt.cycles,
+                            pt.s0,
+                            pt.ns(),
+                            x.tol_ppm,
+                            false,
+                            prec_patch,
+                        );
+                        prec_patch
+                    }
+                };
+                let (v, env) =
+                    q1score::precursor_scores_with_profiles(pt, d, pp, pc, x.model, qf_buf);
+                row.q1p = v;
+                env
+            });
+            if cfg.q1_multiscale {
+                row.q1m =
+                    q1score::multiscale_with_profiles(pt, cand, d, x.model, env.as_deref(), qf_buf);
+            }
+            if cfg.q1_dec_features {
+                if let Some(dctx) = ctx.q1_dec_ctx.as_ref() {
+                    let (fm, _, _) = ctx.lib.cand_frags(cid);
+                    crate::stages::q1dec::candidate_fragment_centres_into(
+                        x.model,
+                        cand,
+                        pm,
+                        ctx.lib.cand(cid).charge,
+                        ctx.win.rt_cal[cid as usize],
+                        fm,
+                        dctx.step_mz,
+                        q1d_centres,
+                    );
+                    row.q1d = match pt.as_patch_matches() {
+                        Some(pm_src) => crate::stages::q1dec::row_evidence_cand_from_patch_cached(
+                            dctx,
+                            &pm_src,
+                            final_si,
+                            pm,
+                            &cand.frags,
+                            q1d_centres,
+                            q1d_scratch,
+                        ),
+                        None => {
+                            let targets: Vec<f64> =
+                                cand.frags.iter().map(|f| f.target_mz).collect();
+                            let preds: Vec<f64> = cand.frags.iter().map(|f| f.pred).collect();
+                            crate::stages::q1dec::row_evidence_on_demand(
+                                dctx,
+                                final_si,
+                                pm,
+                                crate::stages::q1dec::CandEvidence {
+                                    targets: &targets,
+                                    centres: q1d_centres,
+                                    preds: &preds,
+                                },
+                                q1d_scratch,
+                            )
+                        }
+                    };
+                }
+            }
+            row
+        }
+        None => {
+            let mut row = q1frag::Q1fRow::empty(cand.frags.len(), cand);
+            row.moved_s = moved_s;
+            if cfg.q1_precursor {
+                row.q1p = q1score::empty_precursor();
+            }
+            if cfg.q1_multiscale {
+                row.q1m = q1score::empty_multiscale(cfg.q1_precursor);
+            }
+            if cfg.q1_dec_features {
+                row.q1d = crate::stages::q1dec::EMPTY_EVIDENCE;
+            }
+            row
+        }
+    }
+}
+
+fn flush_q1_microbatch<'h, S: Ms2Source + ?Sized>(
+    ctx: &ExtractEvalCtx<'_, '_>,
+    x: &q1frag::DecideAt<'_>,
+    scans: &S,
+    ws: &mut Q1WorkerScratch,
+    batch: &mut Vec<Q1BatchItem<'h>>,
+    out: &mut Vec<CandOut>,
+) {
+    let cfg = ctx.cfg;
+    let reqs: Vec<q1frag::PatchRequest<'_>> = batch
+        .iter_mut()
+        .map(|it| q1frag::PatchRequest {
+            cand: &it.q1f_cand,
+            prec: (!cfg.q1_repick).then_some(it.q1p_cand.as_ref()).flatten(),
+            cycles: std::mem::take(&mut it.union_cycles),
+            s0: it.s0,
+            ns: it.ns,
+        })
+        .collect();
+    let batch_patches =
+        q1frag::read_patches_scan_major(x.grid, x.scans, &reqs, x.tol_ppm, cfg.q1_dec_features);
+    drop(reqs);
+
+    for (mut it, (batch_pt, batch_prec)) in batch.drain(..).zip(batch_patches) {
+        // Clear per-candidate caches unconditionally to prevent cross-candidate leakage.
+        ws.cand_tables.clear();
+        ws.patch_cache.clear();
+        ws.patch_cache.seed_from_patch(&batch_pt);
+        drop(batch_pt);
+
+        let own_ok = match it.own_si {
+            Some(si) => x
+                .at_into(
+                    &it.q1f_cand,
+                    si,
+                    it.meta.lo_c,
+                    it.meta.hi_c,
+                    &mut ws.decide_scratch,
+                    &mut ws.cand_tables,
+                    Some(&mut ws.patch_cache),
+                    cfg.q1_dec_features,
+                    &mut ws.own_patch,
+                    &mut ws.own_dec,
+                )
+                .is_some(),
+            None => false,
+        };
+        let c = ctx.lib.cand(it.meta.cid);
+        let (mut row_apex_rt, mut row_apex_sum, mut row_ms1) =
+            (it.meta.apex_rt, it.meta.apex_sum, it.meta.o_ms1);
+        let mut moved_s = 0.0f64;
+        // 1 = own, 2 = best, 3 = tmp.
+        let mut final_sel: Option<(u8, usize)> = own_ok.then(|| (1u8, it.own_si.expect("own_ok")));
+        if cfg.q1_repick && own_ok {
+            if let (Some(own_si), Some(own_c0)) = (it.own_si, it.own_c0) {
+                if it.meta.apex_gi.is_some() {
+                    let mut best_score =
+                        q1frag::repick_score(&ws.own_patch, &ws.own_dec, &it.q1f_cand);
+                    let mut best_info: Option<(usize, u32)> = None;
+                    for &(alt_si, alt_c0) in &it.alts {
+                        if x.at_into(
+                            &it.q1f_cand,
+                            alt_si,
+                            it.meta.lo_c,
+                            it.meta.hi_c,
+                            &mut ws.decide_scratch,
+                            &mut ws.cand_tables,
+                            Some(&mut ws.patch_cache),
+                            cfg.q1_dec_features,
+                            &mut ws.tmp_patch,
+                            &mut ws.tmp_dec,
+                        )
+                        .is_some()
+                        {
+                            let sc = q1frag::repick_score(&ws.tmp_patch, &ws.tmp_dec, &it.q1f_cand);
+                            if sc > best_score {
+                                best_score = sc;
+                                std::mem::swap(&mut ws.best_patch, &mut ws.tmp_patch);
+                                std::mem::swap(&mut ws.best_dec, &mut ws.tmp_dec);
+                                best_info = Some((alt_si, alt_c0));
+                            }
+                        }
+                    }
+                    let (chosen_p, chosen_d, chosen_si, chosen_c0) = match best_info {
+                        Some((asi, ac0)) => (&ws.best_patch, &ws.best_dec, asi, ac0),
+                        None => (&ws.own_patch, &ws.own_dec, own_si, own_c0),
+                    };
+                    let belong = chosen_d
+                        .class
+                        .iter()
+                        .filter(|&&k| k == q1frag::BELONGS)
+                        .count();
+                    let target = (belong >= Q1_REPICK_MIN_BELONG)
+                        .then(|| x.apex_scan(&it.q1f_cand, chosen_p, chosen_d, c.precursor_mz))
+                        .flatten()
+                        .map(|si| x.scans.rt(si))
+                        .and_then(|rt| group_at(&it.buf.groups, rt).map(|gi| (rt, gi)));
+                    if let Some((rt, gi)) = target {
+                        if rt.to_bits() != it.meta.apex_rt.to_bits() {
+                            row_apex_rt = rt;
+                            row_apex_sum = it.buf.groups.sum(gi);
+                            row_ms1 = ms1_at_for(ctx, c.precursor_mz, c.charge, rt);
+                            moved_s = rt - it.meta.apex_rt;
+                            let new_si = x.scans.scan_at_rt(rt, c.precursor_mz);
+                            let new_c0 = new_si.and_then(|s| x.cycle_of_scan(s));
+                            final_sel = match (new_si, new_c0) {
+                                (Some(nsi), Some(nc0)) if nc0 == chosen_c0 => {
+                                    let tag = if best_info.is_some() { 2u8 } else { 1u8 };
+                                    Some((tag, nsi))
+                                }
+                                (Some(nsi), Some(nc0)) if nc0 == own_c0 => Some((1u8, nsi)),
+                                (Some(nsi), Some(_))
+                                    if x.at_into(
+                                        &it.q1f_cand,
+                                        nsi,
+                                        it.meta.lo_c,
+                                        it.meta.hi_c,
+                                        &mut ws.decide_scratch,
+                                        &mut ws.cand_tables,
+                                        Some(&mut ws.patch_cache),
+                                        cfg.q1_dec_features,
+                                        &mut ws.tmp_patch,
+                                        &mut ws.tmp_dec,
+                                    )
+                                    .is_some() =>
+                                {
+                                    Some((3u8, nsi))
+                                }
+                                _ => {
+                                    let tag = if best_info.is_some() { 2u8 } else { 1u8 };
+                                    Some((tag, chosen_si))
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        let selected: Option<(&q1frag::Patch, &q1frag::Decision, usize)> =
+            final_sel.map(|(tag, si)| match tag {
+                1 => (&ws.own_patch, &ws.own_dec, si),
+                2 => (&ws.best_patch, &ws.best_dec, si),
+                _ => (&ws.tmp_patch, &ws.tmp_dec, si),
+            });
+        let q1f_out = build_q1f_row(
+            ctx,
+            x,
+            it.meta.cid,
+            c.precursor_mz,
+            &it.q1f_cand,
+            it.q1p_cand.as_ref(),
+            selected,
+            if !cfg.q1_repick {
+                batch_prec.as_ref()
+            } else {
+                None
+            },
+            moved_s,
+            &mut ws.qf_buf,
+            &mut ws.prec_patch,
+            &mut ws.q1d_centres,
+            &mut ws.q1d_scratch,
+        );
+        let mut fs = FinishScratch {
+            padded_groups: &mut ws.cand.padded_groups,
+            padded_grid: &mut ws.cand.padded_grid,
+            group_im: &mut ws.cand.group_im,
+            im_cur_max: &mut ws.cand.im_cur_max,
+            cover_slots: &mut ws.cand.cover_slots,
+            keep_slots: &mut ws.cand.keep_slots,
+            count_prof: &mut ws.cand.count_prof,
+            peak_scratch: &mut ws.cand.peak_scratch,
+            im_pts: &mut ws.cand.im_pts,
+            ms1_js: &mut ws.cand.ms1_js,
+            ms1_xic_bufs: &mut ws.cand.ms1_xic_bufs,
+            ms1_memo: &mut ws.cand.ms1_memo,
+        };
+        let q1_finish = Q1FinishCtx {
+            x,
+            q1f_cand: &it.q1f_cand,
+            q1p_cand: it.q1p_cand.as_ref(),
+            frag_z: &mut ws.frag_z,
+            cand_q1t: &mut ws.cand_q1t,
+            decide_scratch: &mut ws.decide_scratch,
+            cand_tables: &mut ws.cand_tables,
+            patch_cache: &mut ws.patch_cache,
+            tmp_patch: &mut ws.tmp_patch,
+            tmp_dec: &mut ws.tmp_dec,
+            prec_patch: &mut ws.prec_patch,
+            qf_buf: &mut ws.qf_buf,
+            q1d_centres: &mut ws.q1d_centres,
+            q1d_scratch: &mut ws.q1d_scratch,
+        };
+        eval_finish_from(
+            ctx,
+            scans,
+            it.meta,
+            &it.buf.groups,
+            &it.buf.grid,
+            &it.buf.counts,
+            it.buf.wsum.as_slice(it.meta.fmzs0_len),
+            it.orig_hits,
+            row_apex_rt,
+            row_apex_sum,
+            row_ms1,
+            Some(q1f_out),
+            Some(q1_finish),
+            &mut fs,
+            false,
+            &mut it.buf.enum_peaks,
+            out,
+        );
+        it.buf.enum_peaks.clear();
+        ws.pre_pool.push(it.buf);
+    }
+}
+
+fn eval_q1_subchunk<S: Ms2Source + ?Sized>(
+    ctx: &ExtractEvalCtx<'_, '_>,
+    x: &q1frag::DecideAt<'_>,
+    scans: &S,
+    ws: &mut Q1WorkerScratch,
+    sub: &mut [(u32, &mut [Hit])],
+) -> Vec<CandOut> {
+    let mut out = Vec::new();
+    let mut batch: Vec<Q1BatchItem<'_>> = Vec::with_capacity(Q1_SCAN_BATCH);
+    for (cid, hits) in sub.iter_mut() {
+        let Some(meta) = eval_pre_q1_into(ctx, scans, *cid, hits, &mut ws.cand) else {
+            continue;
+        };
+        let item = prepare_q1_item(ctx, x, ws, meta, hits);
+        batch.push(item);
+        if batch.len() == Q1_SCAN_BATCH {
+            flush_q1_microbatch(ctx, x, scans, ws, &mut batch, &mut out);
+        }
+    }
+    if !batch.is_empty() {
+        flush_q1_microbatch(ctx, x, scans, ws, &mut batch, &mut out);
+    }
+    out
+}
+
+struct EmitState<'a> {
+    chrom_layout: crate::chromatograms::Layout,
+    chrom_im: bool,
+    chrom_offset: u32,
+    q1t: bool,
+    psms: &'a mut PsmStream,
+    ptx: Option<&'a std::sync::mpsc::SyncSender<RecordBatch>>,
+    psm_sent_any: bool,
+    peak_stream: Option<&'a mut PeakStream>,
+    chrom_encoder: &'a mut crate::chromatograms::Encoder,
+    q1t_encoder: &'a mut crate::chromatograms::Encoder,
+    tx: &'a std::sync::mpsc::SyncSender<Vec<Col>>,
+    qtx: &'a std::sync::mpsc::SyncSender<Vec<Col>>,
+    err: Option<anyhow::Error>,
+    n_accepted: u64,
+    q1f_classes: [u64; 3],
+    q1f_moved: u64,
+    chrom_bytes_total: usize,
+    chrom_bytes_max_chunk: usize,
+    chrom_send_blocked: std::time::Duration,
+    chrom_chunks_sent: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_chrom_row(
+    rows: &mut crate::chromatograms::Rows,
+    encoder: &mut crate::chromatograms::Encoder,
+    rcid: u32,
+    axis: &[f32],
+    row: ChromRow,
+    lib: &Library,
+    is_v2: bool,
+    with_im: bool,
+) -> Result<()> {
+    rows.cid.push(rcid);
+    rows.name.push(row.name.as_str(lib).to_string());
+    rows.frag_mz.push(row.frag_mz);
+    rows.frag_obs_mz.push(row.frag_obs_mz);
+    rows.predicted_intensity.push(row.predicted_intensity);
+    if is_v2 {
+        match row.trace {
+            ChromTrace::Empty {
+                uses_shared_axis,
+                trace_len,
+            } => {
+                let full_rt = if uses_shared_axis { axis } else { &[] };
+                let rt = encoder.encode_pretrimmed_axis(rcid, full_rt, trace_len)?;
+                rows.rt.push(rt);
+                rows.intensity.push(Vec::new());
+                rows.trace_offset.push(0);
+                rows.trace_len.push(trace_len);
+                if with_im {
+                    rows.im.push(Vec::new());
+                }
+            }
+            ChromTrace::Grid {
+                intensity,
+                im,
+                trace_offset,
+                trace_len,
+            } => {
+                let rt = encoder.encode_pretrimmed_axis(rcid, axis, trace_len)?;
+                rows.rt.push(rt);
+                rows.intensity.push(intensity);
+                rows.trace_offset.push(trace_offset);
+                rows.trace_len.push(trace_len);
+                if with_im {
+                    rows.im.push(im);
+                }
+            }
+            ChromTrace::Sparse(sp) => {
+                let rt = encoder.encode_pretrimmed_axis(rcid, &sp.own_rt, sp.trace_len)?;
+                rows.rt.push(rt);
+                rows.intensity.push(sp.intensity);
+                rows.trace_offset.push(sp.trace_offset);
+                rows.trace_len.push(sp.trace_len);
+                if with_im {
+                    rows.im.push(sp.im);
+                }
+            }
+        }
+    } else {
+        match row.trace {
+            ChromTrace::Empty {
+                uses_shared_axis,
+                trace_len,
+            } => {
+                if uses_shared_axis {
+                    let n = trace_len as usize;
+                    rows.rt.push(axis.to_vec());
+                    rows.intensity.push(vec![0.0; n]);
+                    if with_im {
+                        rows.im.push(vec![0.0; n]);
+                    }
+                } else {
+                    rows.rt.push(Vec::new());
+                    rows.intensity.push(Vec::new());
+                    if with_im {
+                        rows.im.push(Vec::new());
+                    }
+                }
+            }
+            ChromTrace::Grid { intensity, im, .. } => {
+                rows.rt.push(axis.to_vec());
+                rows.intensity.push(intensity);
+                if with_im {
+                    rows.im.push(im);
+                }
+            }
+            ChromTrace::Sparse(sp) => {
+                rows.rt.push(sp.own_rt);
+                rows.intensity.push(sp.intensity);
+                if with_im {
+                    rows.im.push(sp.im);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_chunk(
+    state: &mut EmitState<'_>,
+    lib: &Library,
+    cfg: &ExtractConfig,
+    is_v2: bool,
+    outs: Vec<Vec<CandOut>>,
+) -> bool {
+    let mut n_chrom_rows = 0usize;
+    let mut n_q1_rows = 0usize;
+    for batch in &outs {
+        for r in batch {
+            n_chrom_rows += r.chrom.len();
+            if state.q1t {
+                n_q1_rows += r.chrom_q1.len();
+            }
+        }
+    }
+    let mut ch = ChromChunk::with_capacity(n_chrom_rows, is_v2, state.chrom_im, false);
+    let mut chq = if state.q1t {
+        ChromChunk::with_capacity(n_q1_rows, is_v2, false, true)
+    } else {
+        ChromChunk::default()
+    };
+    for mut r in outs.into_iter().flatten() {
+        state.n_accepted += 1;
+        let rcid = r.cid;
+        if let Some(ps) = state.peak_stream.as_deref_mut() {
+            for pk in &r.peaks {
+                if let Err(e) = ps.push(rcid, pk) {
+                    state.err = Some(e);
+                    return false;
+                }
+            }
+        }
+        if let Some(q) = &r.q1f {
+            for &c in &q.class {
+                if let Some(n) = state.q1f_classes.get_mut(c as usize) {
+                    *n += 1;
+                }
+            }
+            if q.moved_s != 0.0 {
+                state.q1f_moved += 1;
+            }
+        }
+        let chrom_axis = std::mem::take(&mut r.chrom_axis);
+        let chrom = std::mem::take(&mut r.chrom);
+        let chrom_q1_axis = std::mem::take(&mut r.chrom_q1_axis);
+        let chrom_q1 = std::mem::take(&mut r.chrom_q1);
+        let chrom_q1_class = std::mem::take(&mut r.chrom_q1_class);
+        if let Some(ptx) = state.ptx {
+            state.psms.rows.push(r, cfg);
+            if state.psms.rows.len() == WRITE_TABLE_CHUNK_ROWS {
+                let batch = match state.psms.rows.take_batch(
+                    state.chrom_offset,
+                    lib,
+                    cfg,
+                    WRITE_TABLE_CHUNK_ROWS,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        state.err = Some(e);
+                        return false;
+                    }
+                };
+                state.psm_sent_any = true;
+                if ptx.send(batch).is_err() {
+                    return false;
+                }
+            }
+        } else if let Err(e) = state.psms.push(r, lib, cfg) {
+            state.err = Some(e);
+            return false;
+        }
+        let qrows = &mut chq.rows;
+        for (row, cl) in chrom_q1.into_iter().zip(chrom_q1_class) {
+            if let Err(e) = push_chrom_row(
+                qrows,
+                state.q1t_encoder,
+                rcid,
+                &chrom_q1_axis,
+                row,
+                lib,
+                is_v2,
+                false,
+            ) {
+                state.err = Some(e);
+                return false;
+            }
+            qrows.q1_class.push(cl);
+        }
+        let rows = &mut ch.rows;
+        for row in chrom {
+            if let Err(e) = push_chrom_row(
+                rows,
+                state.chrom_encoder,
+                rcid,
+                &chrom_axis,
+                row,
+                lib,
+                is_v2,
+                state.chrom_im,
+            ) {
+                state.err = Some(e);
+                return false;
+            }
+        }
+    }
+    let r = &ch.rows;
+    let chunk_bytes = r.trace_bytes()
+        + crate::memlog::bytes_of(&r.cid)
+        + crate::memlog::bytes_of(&r.frag_mz)
+        + crate::memlog::bytes_of(&r.frag_obs_mz)
+        + crate::memlog::bytes_of(&r.predicted_intensity)
+        + crate::memlog::bytes_of(&r.trace_offset)
+        + crate::memlog::bytes_of(&r.trace_len)
+        + r.name.iter().map(|s| s.len()).sum::<usize>();
+    state.chrom_bytes_total += chunk_bytes;
+    state.chrom_bytes_max_chunk = state.chrom_bytes_max_chunk.max(chunk_bytes);
+    if state.q1t {
+        let qcols = chq.cols(state.chrom_offset, state.chrom_layout, false, true);
+        if state.qtx.send(qcols).is_err() {
+            return false;
+        }
+    }
+    let cols = ch.cols(
+        state.chrom_offset,
+        state.chrom_layout,
+        state.chrom_im,
+        false,
+    );
+    let t_send = Instant::now();
+    let sent = state.tx.send(cols);
+    state.chrom_send_blocked += t_send.elapsed();
+    state.chrom_chunks_sent += 1;
+    sent.is_ok()
+}
+
+fn emit_batch_with<S: Ms2Source + ?Sized>(
+    state: &mut EmitState<'_>,
+    eval: &ExtractEvalCtx<'_, '_>,
+    scans: &S,
+    cand_hits: &mut [(u32, &mut [Hit])],
+) -> bool {
+    let is_v2 = state.chrom_layout == crate::chromatograms::Layout::V2;
+    let n_threads = rayon::current_num_threads().max(1);
+    let Some(x) = eval.q1f_ctx else {
+        for chunk in cand_hits.chunks_mut(CAND_CHUNK) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let sub_len = chunk.len().div_ceil(n_threads).clamp(64, 512);
+            let outs: Vec<Vec<CandOut>> = chunk
+                .par_chunks_mut(sub_len)
+                .map_init(CandScratch::default, |sc, sub| {
+                    let mut out = Vec::new();
+                    for (cid, hits) in sub.iter_mut() {
+                        eval_candidate_into(eval, scans, *cid, hits, sc, &mut out);
+                    }
+                    out
+                })
+                .collect();
+            if !emit_chunk(state, eval.lib, eval.cfg, is_v2, outs) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for chunk in cand_hits.chunks_mut(CAND_CHUNK) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sub_len = chunk.len().div_ceil(n_threads).clamp(64, 512);
+        let outs: Vec<Vec<CandOut>> = chunk
+            .par_chunks_mut(sub_len)
+            .map_init(Q1WorkerScratch::default, |ws, sub| {
+                eval_q1_subchunk(eval, x, scans, ws, sub)
+            })
+            .collect();
+        if !emit_chunk(state, eval.lib, eval.cfg, is_v2, outs) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn run(p: ExtractParams) -> Result<(u64, u64)> {
@@ -5081,14 +12677,31 @@ pub fn run(p: ExtractParams) -> Result<(u64, u64)> {
 /// (`psms_extracted`, then `chromatograms`), so an orchestrator can record both artifacts
 /// without reading and hashing them again.
 pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
+    run_hashed_with_runs(p, SharedRuns::default())
+}
+
+/// [`run_hashed`] accepting flat SoA [`SharedRuns`] (`ms1` independent of `ms2`).
+pub fn run_hashed_with_runs(
+    p: ExtractParams<'_>,
+    runs: SharedRuns<'_>,
+) -> Result<(Written, Written)> {
+    run_with_runs_and_hash(p, runs, true)
+}
+
+/// [`run_hashed_with_runs`] with opt-in output content hashing (`hash_outputs == false` skips
+/// BLAKE3 hashing on `psms_extracted`, `chromatograms`, and `chromatograms_q1` and leaves
+/// `Written::content_hash` empty).
+pub fn run_with_runs_and_hash(
+    p: ExtractParams<'_>,
+    runs: SharedRuns<'_>,
+    hash_outputs: bool,
+) -> Result<(Written, Written)> {
     let t0 = Instant::now();
     // Settings left to the engine are resolved here, from the instrument `convert` recorded
     // beside the spectra, so every orchestrator and a standalone `extract` agree.
     let instrument = crate::instrument::recorded(p.ms2);
     let astral = instrument.as_ref().is_some_and(|i| i.is_astral());
     let apex_count_window = p.cfg.apex_count_window_for(astral);
-    // `extract.prec_tol_ppm` unset: 10 ppm on spectra `convert` read with per-peak 1/K0,
-    // 3 otherwise (`run` and `run-experiment` have usually resolved it already).
     let prec_tol_ppm = p
         .cfg
         .prec_tol_ppm_for(crate::instrument::spectra_has_im(p.ms2));
@@ -5109,9 +12722,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         };
         p.cfg = &resolved_cfg;
     }
-    // Taken out before the closures below borrow `p`; consumed where the file is read.
     let handed_windows = p.rt_windows.take();
-    // Neither output may be one of the inputs (docs/31 F6).
     let inputs = [
         ("--ms2", p.ms2),
         ("--lib-precursors", p.library_precursors),
@@ -5119,13 +12730,13 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
     ];
     mumdia_io::refuse_output_over_input(p.out_psms, &inputs)?;
     mumdia_io::refuse_output_over_input(p.out_chrom, &inputs)?;
-    // Skip the bucketed page_search index when the fragindex backend is selected (the
-    // default): it is never read on that path and costs a full sort plus several full
-    // copies of every library fragment.
+    if p.scans.is_some() && (runs.ms2.is_some() || runs.ms1.is_some()) {
+        anyhow::bail!(
+            "extract: caller passed both ExtractParams::scans and SharedRuns; pass at most one"
+        );
+    }
     let fragindex = matches!(p.cfg.matcher, MatcherKind::Fragindex);
     let build_bucketed = !fragindex;
-    // The two co-elution strategies and the contested feature need a first pass to
-    // build per-candidate elution profiles before shared peaks can be arbitrated.
     let two_pass = matches!(
         p.cfg.peak_claim,
         PeakClaim::CoelutionWinner
@@ -5135,19 +12746,19 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             | PeakClaim::CoelutionDemix
             | PeakClaim::CoelutionShadow
     ) || p.cfg.emit_contested_features;
-    // The GLOBAL fragment index is needed only by the paths that probe arbitrary candidate
-    // windows through it: the two-pass arbitration and the per-apex-scan demix. The
-    // default streamed accumulation gives each probing task a `LocalIndex` of its own
-    // sub-range instead, and needs only the whole library's bin geometry.
     let global_index = fragindex && (two_pass || p.cfg.emit_demix_features);
-    // The mass calibration is read FIRST: it is one small JSON file, and its learned
-    // tolerance is what the fragment index is built at, so building the index while the
-    // spectra decode needs it up front. Its errors and its log lines stay where they were,
-    // after the spectra (`mass?` below).
+    let q1_active = p.cfg.q1_fragments.on();
+    let streamed_candidate = fragindex && !two_pass;
+    let prefer_catalog = streamed_candidate && !p.cfg.emit_demix_features && !q1_active;
     let mass = crate::masscal::read_mass_cal(p.mass_cal, p.cfg.frag_tol_ppm);
+    let mut used_shared_library = false;
+    let shared_lib_match = p.library.and_then(|s| s.for_extract(&p, build_bucketed));
+    if shared_lib_match.is_some() {
+        used_shared_library = true;
+    }
     let load_indexed =
         || -> Result<(std::sync::Arc<Library>, Option<FragIndex>, Option<LogBins>)> {
-            let lib = match p.library.and_then(|s| s.for_extract(&p, build_bucketed)) {
+            let lib = match shared_lib_match {
                 Some(lib) => {
                     info!("extract: searching the library the orchestrator loaded for its runs");
                     lib
@@ -5161,11 +12772,6 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                     build_bucketed,
                 )?),
             };
-            // fragindex backend, built once at the learned fragment tolerance when a path
-            // needs the global index; otherwise the bucketed `Library::page_search` path is
-            // used. `Prober::probe` dispatches on this per peak. The geometry is the global
-            // index's own when it is built, and computed on its own when it is not; either
-            // way it is `FragIndex::geometry` at the learned tolerance.
             let (fidx, bins) = match (&mass, fragindex, global_index) {
                 (Ok((_, tol)), true, true) => {
                     let f = FragIndex::build(&lib, *tol);
@@ -5177,29 +12783,18 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             };
             Ok((lib, fidx, bins))
         };
-    // On the fragindex path the spectra decode runs concurrently with the library load and
-    // the index build: they are independent, and the scans are resident during the index
-    // build either way, so the overlap does not raise the peak. The bucketed path keeps them
-    // in sequence, because its library load builds a full sorted copy of every fragment and
-    // holding the scans through that transient would. Errors are reported in the old order:
-    // the library's, then the allowlist's and the RT windows', then the spectra's.
     let (loaded, decoded) = if fragindex {
-        let (l, d) = rayon::join(load_indexed, || decode_unlent(&p));
+        let (l, d) = rayon::join(load_indexed, || open_spectra(&p, runs, prefer_catalog));
         (l, Some(d))
     } else {
         (load_indexed(), None)
     };
     let (lib, prebuilt_fidx, prebuilt_bins) = loaded?;
 
-    // Optional candidate allowlist (gate-first-then-compete): restrict extraction to
-    // the accepted survivors of a prior gate-on run so the two-pass peak-claim profile
-    // map stays small.
     let restrict: Option<CandMask> = match p.restrict_candidates {
         Some(path) => {
             let t = TableFile::open(path)?;
             let mut s = CandMask::new(lib.n_candidates());
-            // The file's ids are library-wide, as every table extract writes; a band
-            // (`--fragment-offset`) masks its own, band-local ids.
             for c in t.u32("candidate_id")? {
                 if let Some(c) = c.checked_sub(lib.global_offset) {
                     s.insert(c);
@@ -5214,9 +12809,6 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         None => None,
     };
 
-    // run windows indexed by candidate_id: the orchestrator's in-memory copy when it was
-    // fitted for this library and this run_windows file (`rt_im_train::RtWindows` says why
-    // that is the same arrays), the file otherwise.
     let ncand = lib.n_candidates();
     let handed_windows = match handed_windows {
         Some(w) => match w.mismatch(p.library_precursors, p.run_windows, ncand) {
@@ -5244,38 +12836,29 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         }
         None => read_run_windows(p.run_windows, ncand)?,
     };
-    let (rt_cal, rt_lo, rt_hi) = (&win.rt_cal[..], &win.rt_lo[..], &win.rt_hi[..]);
-
-    // Decoded here unless the caller lent its own copies (see `ExtractParams::scans` and
-    // `decode_unlent`); on the fragindex path the decode already ran, concurrently with the
-    // library load.
-    let (owned_ms2, owned_ms1) = match decoded {
+    let (preloop_ms2, ms1_store) = match decoded {
         Some(d) => d?,
-        None => decode_unlent(&p)?,
+        None => open_spectra(&p, runs, prefer_catalog)?,
     };
-    let (scans, ms1_scans): (&[Ms2Scan], &[Ms1Scan]) = (
-        owned_ms2
-            .as_deref()
-            .unwrap_or_else(|| p.scans.map(|s| s.ms2).unwrap_or(&[])),
-        owned_ms1
-            .as_deref()
-            .unwrap_or_else(|| p.scans.and_then(|s| s.ms1).unwrap_or(&[])),
-    );
-    let ms1_rts: Vec<f64> = ms1_scans.iter().map(|s| s.rt_seconds).collect();
+    let ms1_rts: Cow<'_, [f64]> = ms1_store.rts();
+    let ms1_dir = Ms1MzDir::build(&ms1_store);
+    let ms2_scan_count = match &preloop_ms2 {
+        PreloopMs2::Lent(v) => v.len(),
+        PreloopMs2::FullRun(r) => r.len(),
+        PreloopMs2::Catalog(c) => c.len(),
+    };
     info!(
         candidates = ncand,
-        scans = scans.len(),
-        ms1 = ms1_scans.len(),
+        scans = ms2_scan_count,
+        ms1 = ms1_store.len(),
         "extract: loaded; probing peaks"
     );
-    // 4D data: the spectra carry per-peak 1/K0, which is what `instrument::spectra_has_im`
-    // reads from convert's record, decided here on the scans themselves so lent scans answer
-    // for themselves. Every 1/K0 path below is keyed on it or on the resolved gate, so a 3D
-    // run takes main's path unchanged.
-    let has_im = scans.iter().any(|s| s.im.is_some());
+    let has_im = match &preloop_ms2 {
+        PreloopMs2::Lent(v) => v.has_im(),
+        PreloopMs2::FullRun(r) => r.has_im(),
+        PreloopMs2::Catalog(c) => c.has_im(),
+    };
     let support_min = support_gate_min(p.cfg, has_im);
-    // `extract.im_gate`: `auto` takes the gate when both the spectra and the windows carry
-    // 1/K0. An explicit `fragments` without either runs ungated and says so.
     let mut im_gate = p.cfg.im_gate.resolve(has_im, win.has_im());
     if im_gate && !(has_im && win.has_im()) {
         warn!(
@@ -5288,14 +12871,9 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         im_gate = false;
     }
     if im_gate {
-        let gated = win
-            .im_lo
-            .as_ref()
-            .map_or(0, |lo| lo.iter().filter(|v| v.is_finite()).count());
+        let gated = win.count_im_gated();
         info!(gated_candidates = gated, "extract: 1/K0 gate on");
     }
-    // `ExtractParams::trace_pad` in seconds at this run's cycle time. The two-pass claims
-    // build their elution profiles from the guarded hits, so they take no pad.
     let trace_pad_s = match p.trace_pad {
         Some(_) if two_pass => {
             warn!(
@@ -5305,7 +12883,11 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             0.0
         }
         Some(tp) => {
-            let cycle = cycle_time(scans);
+            let cycle = match &preloop_ms2 {
+                PreloopMs2::Lent(v) => cycle_time_from(v.len(), |i| v.rt(i), |i| v.window(i)),
+                PreloopMs2::FullRun(r) => cycle_time_from(r.len(), |i| r.rt(i), |i| r.window(i)),
+                PreloopMs2::Catalog(c) => cycle_time_from(c.len(), |i| c.rt(i), |i| c.window(i)),
+            };
             let v = tp.scans as f64 * cycle + tp.seconds;
             let v = if v.is_finite() && v > 0.0 { v } else { 0.0 };
             info!(
@@ -5319,104 +12901,53 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         }
         None => 0.0,
     };
-    // The features stage cuts padded traces back to the window, and reads the window from
-    // `psms_extracted`'s `rt_lo` and `rt_hi`.
     if trace_pad_s > 0.0 && !p.cfg.emit_rt_window {
         anyhow::bail!(
             "extract: a trace pad needs extract.emit_rt_window, which tells the features stage \
              where each candidate's RT window ends"
         );
     }
-    // The sweep's Q1 grid, built once for the gate below and the per-fragment decision.
     let mut q1_grid: Option<q1frag::Q1Grid> = None;
-    // `features.q1_deconvolved`: every MS2 peak's Q1 centroid (`stages::q1dec`) and each
-    // candidate's calibrated expected centre, which the evidence at each row's apex reads.
-    let q1_gate: Option<crate::stages::q1dec::Q1Gate> = if p.cfg.q1_dec_features
-        && p.cfg.q1_fragments.on()
-    {
+    let q1_dec_meta: Option<(f64, f64)> = if p.cfg.q1_dec_features && p.cfg.q1_fragments.on() {
         if has_im {
             anyhow::bail!(
                 "extract: features.q1_deconvolved reads a scanning \
-                 quadrupole's Q1 steps, and these spectra carry 1/K0 (diaPASEF); unset it"
+                     quadrupole's Q1 steps, and these spectra carry 1/K0 (diaPASEF); unset it"
             );
         }
-        let (Some(m), Some(tol_steps)) = (p.cfg.q1_model.as_ref(), p.cfg.q1_dec_tol_steps) else {
+        let (Some(_), Some(tol_steps)) = (p.cfg.q1_model.as_ref(), p.cfg.q1_dec_tol_steps) else {
             anyhow::bail!(
                 "extract: features.q1_deconvolved needs the run's Q1 calibration with its \
-                 deconvolution tolerance (cal.json q1_calibration.deconvolution, from \
-                 rt_im_train.q1_calibrate); `mumdia run` reads it, `mumdia extract` takes it \
-                 as --q1-cal"
+                     deconvolution tolerance (cal.json q1_calibration.deconvolution, from \
+                     rt_im_train.q1_calibrate); `mumdia run` reads it, `mumdia extract` takes it \
+                     as --q1-cal"
             );
         };
         let sweep = crate::spectra::load_q1_sweep(p.ms2)?.ok_or_else(|| {
             anyhow::anyhow!(
                 "extract: features.q1_deconvolved needs the Q1 sweep spectra_ms2 v3 records \
-                 (q1_cycle, q1_step), and {} has none: convert it again with \
-                 convert.isolation_half_width",
+                     (q1_cycle, q1_step), and {} has none: convert it again with \
+                     convert.isolation_half_width",
                 p.ms2
             )
         })?;
-        let t0 = std::time::Instant::now();
-        let grid = q1frag::Q1Grid::build(scans, &sweep)?;
-        // Peaks of adjacent steps link within the run's learned fragment tolerance (the
-        // mass calibration is resolved below; an error there is reported there).
-        let link_tol = match &mass {
-            Ok((_, t)) => *t,
-            Err(_) => p.cfg.frag_tol_ppm,
+        let mv: Ms2View<'_> = match &preloop_ms2 {
+            PreloopMs2::Lent(v) => *v,
+            PreloopMs2::FullRun(r) => Ms2View::Run(r),
+            PreloopMs2::Catalog(_) => unreachable!("q1_active disables catalog pre-loop"),
         };
-        let dec = crate::stages::q1dec::Q1Dec::build(scans, &grid, link_tol);
+        let grid = q1frag::Q1Grid::build(mv, &sweep)?;
+        let step_mz = crate::stages::q1dec::grid_step(&grid.target);
+        let tol_mz = tol_steps * step_mz;
         q1_grid = Some(grid);
-        let centre: Vec<f32> = (0..ncand)
-            .map(|c| {
-                let cd = lib.cand(c as u32);
-                crate::stages::q1dec::expected_centre(
-                    Some(m),
-                    cd.precursor_mz,
-                    cd.charge,
-                    win.rt_cal[c],
-                ) as f32
-            })
-            .collect();
-        // Each library fragment's expected centre against its candidate's (the isotopes that
-        // keep it monoisotopic), so a hit is compared with where that fragment is expected.
-        let step = dec.step_mz;
-        let frag_first: Vec<u32> = (0..ncand)
-            .map(|c| lib.frag_range(c as u32).start as u32)
-            .collect();
-        let frag_shift: Vec<i8> = (0..ncand)
-            .into_par_iter()
-            .flat_map_iter(|c| {
-                let cd = lib.cand(c as u32);
-                let (pm, z, rt) = (cd.precursor_mz, cd.charge, win.rt_cal[c]);
-                let cc = crate::stages::q1dec::expected_centre(Some(m), pm, z, rt);
-                let (fm, _, fnm) = lib.cand_frags(c as u32);
-                fm.iter()
-                    .zip(fnm)
-                    .map(|(&fmz, &n)| {
-                        let fz = q1frag::frag_charge_of(lib.frag_name_str(n));
-                        let cf =
-                            crate::stages::q1dec::fragment_centre(m, pm, z, fmz as f64, fz, rt);
-                        crate::stages::q1dec::encode_shift(cf - cc, step)
-                    })
-                    .collect::<Vec<i8>>()
-            })
-            .collect();
-        let tol_mz = tol_steps * dec.step_mz;
         info!(
-            elapsed_ms = t0.elapsed().as_millis() as u64,
-            bytes = dec.bytes(),
-            moved_share = dec.moved_share(),
+            mode = "on_demand",
+            step_mz,
             tol_steps,
             tol_mz,
-            "extract: Q1-deconvolved evidence (per-peak Q1 centroids)"
+            "extract: Q1-deconvolved evidence (on-demand per-peak Q1 centroids)"
         );
-        Some(crate::stages::q1dec::Q1Gate {
-            dec,
-            centre,
-            frag_first,
-            frag_shift,
-            tol_mz,
-        })
+        Some((step_mz, tol_mz))
     } else {
         None
     };
@@ -5425,29 +12956,30 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         im_gate,
         pad: trace_pad_s,
     };
-    // The per-point 1/K0 of the traces is written only on 4D data with a consumer on.
     let chrom_im = has_im && p.chrom_im;
-
-    // Isolation-window -> sorted scan RTs, for zero-filled chromatogram grids. An ordered
-    // map on the window key ([`IsolationWindow::key`]), so the windows come out ascending
-    // by lower then upper m/z (then by 1/K0 bounds for diaPASEF slots) with no hash order
-    // left to break a tie: a 3D grid is the one the previous lower-bound sort produced,
-    // and slots that share an m/z range keep a fixed order. The coverage test below is on
-    // m/z, so every slot covering a precursor contributes its scan times, unless
-    // `extract.grid_slots` keeps only the slots that match the candidate's 1/K0
-    // (`grid_slot_im`, with each slot's 1/K0 bounds in `window_im`).
-    //
-    // [`IsolationWindow::key`]: mumdia_core::types::IsolationWindow::key
     let (windows, window_im): (Vec<GridWindow>, Vec<Option<(f32, f32)>>) = if p.cfg.emit_window_grid
     {
         let mut tmp: std::collections::BTreeMap<WindowKey, Vec<f64>> = Default::default();
-        for s in scans {
-            tmp.entry(s.window.key()).or_default().push(s.rt_seconds);
+        match &preloop_ms2 {
+            PreloopMs2::Lent(v) => {
+                for si in 0..v.len() {
+                    tmp.entry(v.window(si).key()).or_default().push(v.rt(si));
+                }
+            }
+            PreloopMs2::FullRun(r) => {
+                for si in 0..r.len() {
+                    tmp.entry(r.window(si).key()).or_default().push(r.rt(si));
+                }
+            }
+            PreloopMs2::Catalog(c) => {
+                for si in 0..c.len() {
+                    tmp.entry(c.window(si).key()).or_default().push(c.rt(si));
+                }
+            }
         }
         tmp.into_iter()
             .map(|((lb, ub, il, iu), mut v)| {
                 v.sort_by(|a, b| a.total_cmp(b));
-                // `u32::MAX` is the key's "no 1/K0 bound" ([`IsolationWindow::key`]).
                 let im = (il != u32::MAX && iu != u32::MAX)
                     .then(|| (f32::from_bits(il), f32::from_bits(iu)));
                 ((f64::from_bits(lb), f64::from_bits(ub), v), im)
@@ -5456,9 +12988,6 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
     } else {
         (Vec::new(), Vec::new())
     };
-    // `extract.grid_slots`: the per-candidate 1/K0 interval the grid's slots are matched
-    // against, or `None` where every covering slot stays (the default, 3D data, windows
-    // without 1/K0).
     let grid_slots = p.cfg.grid_slots;
     let grid_slots_on =
         !grid_slots.is_all() && has_im && win.has_im() && window_im.iter().any(|w| w.is_some());
@@ -5472,37 +13001,11 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             );
         }
     }
-    let grid_slot_im = |cid: u32| -> Option<(f32, f32)> {
-        if !grid_slots_on {
-            return None;
-        }
-        let c = cid as usize;
-        let point = match grid_slots {
-            GridSlots::ImPoint => win
-                .im_cal
-                .as_ref()
-                .and_then(|v| v[c])
-                .map(|x| (x as f32, x as f32)),
-            _ => None,
-        };
-        point.or_else(|| {
-            let (lo, hi) = (win.im_lo.as_ref()?[c], win.im_hi.as_ref()?[c]);
-            (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
-        })
-    };
-    // Widest isolation window, so the per-candidate scan over `windows` (sorted by lower
-    // m/z) can binary-search the span that can possibly cover a precursor instead of
-    // walking all of them: a window covering `pm` has `lower_mz <= pm` and
-    // `lower_mz >= upper_mz - max_width >= pm - max_width`.
     let window_max_width =
         windows
             .iter()
             .map(|w| w.1 - w.0)
             .fold(0.0f64, |a, b| if b > a { b } else { a });
-
-    // Per-run mass recalibration (optional): the scalar offset + learned tolerance, plus
-    // an optional m/z-dependent correction grid (mass_cal_loess), read at the top of the
-    // stage (`read_mass_cal`) and reported here, where it always was.
     let (mass_off, frag_tol) = mass?;
     let frag_offset = mass_off.scalar_ppm;
     if let Some(path) = crate::masscal::existing(p.mass_cal) {
@@ -5512,13 +13015,6 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             mz_cal_grid = mass_off.grid_len(),
             "extract: using mass recalibration"
         );
-        // `extract.frag_tol_ppm` is a FALLBACK, not a setting, in any orchestrated
-        // run: search-seed always writes `frag_tol_ppm` into masscal.json --
-        // including in its calibration-failure branch, where it writes
-        // `search_seed.fragment_tol_ppm` -- and both orchestrators always pass
-        // `--mass-cal`. So a config carrying `extract.frag_tol_ppm = 40` extracted at
-        // the learned value with nothing said about it. Say it, because a config key
-        // that is read and then ignored is worse than one that is absent.
         if (frag_tol - p.cfg.frag_tol_ppm).abs() > 1e-9 {
             warn!(
                 configured_frag_tol_ppm = p.cfg.frag_tol_ppm,
@@ -5530,17 +13026,12 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             );
         }
     }
-
-    // The unfragmented-precursor and multi-scale Q1 scores (`features.q1_precursor`,
-    // `features.q1_multiscale`) are read on the per-fragment decision's patches.
     if (p.cfg.q1_precursor || p.cfg.q1_multiscale) && !p.cfg.q1_fragments.on() {
         anyhow::bail!(
             "extract: features.q1_precursor and features.q1_multiscale are read on the RT x \
              step patches of extract.q1_fragments; set it as well"
         );
     }
-    // The per-fragment Q1 decision (`extract.q1_fragments`): the sweep spectra_ms2 v3
-    // recorded as a cycle x step grid of this stage's scans, and the run's calibrated model.
     let q1f_grid: Option<q1frag::Q1Grid> = if p.cfg.q1_fragments.on() {
         if has_im {
             anyhow::bail!(
@@ -5566,7 +13057,12 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                         p.ms2
                     )
                 })?;
-                q1frag::Q1Grid::build(scans, &sweep)?
+                let mv: Ms2View<'_> = match &preloop_ms2 {
+                    PreloopMs2::Lent(v) => *v,
+                    PreloopMs2::FullRun(r) => Ms2View::Run(r),
+                    PreloopMs2::Catalog(_) => unreachable!("q1_active disables catalog pre-loop"),
+                };
+                q1frag::Q1Grid::build(mv, &sweep)?
             }
         };
         let m = p.cfg.q1_model.as_ref().expect("checked above");
@@ -5586,32 +13082,19 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
     } else {
         None
     };
-    let q1f_ctx: Option<q1frag::DecideAt> = q1f_grid.as_ref().map(|grid| q1frag::DecideAt {
-        grid,
-        model: p.cfg.q1_model.as_ref().expect("checked above"),
-        scans,
-        tol_ppm: frag_tol,
-    });
-    // `extract.q1_traces` (`stages::q1trace`): every accepted candidate's traces once more on Q1
-    // cycles, into `chromatograms_q1.parquet`, collapsed with the decision's calibrated model
-    // and grid.
-    if p.cfg.q1_traces.on() && q1f_ctx.is_none() {
+    let q1t = p.cfg.q1_traces.on();
+    if q1t && q1f_grid.is_none() {
         anyhow::bail!(
             "extract: extract.q1_traces reads the Q1 sweep through the \
              per-fragment decision's grid and calibrated model; set extract.q1_fragments as well"
         );
     }
-    let q1t = p.cfg.q1_traces.on();
     let q1t_path = q1_trace_path(p.out_chrom);
     if q1t {
         mumdia_io::refuse_output_over_input(&q1t_path, &inputs)?;
         info!(path = %q1t_path, "extract: traces on Q1 cycles (extract.q1_traces)");
     }
     let q1t_failed = std::sync::atomic::AtomicU64::new(0);
-
-    // The fragment index, built with the library above at this same learned tolerance,
-    // when a path needs the global one; and the geometry the streamed path's task-local
-    // indexes bin with.
     let fidx = match (global_index, prebuilt_fidx) {
         (true, Some(f)) => Some(f),
         (true, None) => Some(FragIndex::build(&lib, frag_tol)),
@@ -5626,50 +13109,269 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         (false, _) => None,
     };
     let local_stats = LocalIndexStats::default();
-
-    // The window groups, for the footprint guard and, on the streamed path, for the driver.
-    let mut wgroups = Some(window_groups(&lib, scans));
     let streamed = !two_pass && stream_bins.is_some();
-    // The footprint guard (`extract.max_footprint_gib`): estimate what the hit store will
-    // hold at once, and refuse a layout that cannot fit before anything is probed.
-    // The streamed path's hit budget (`extract.hit_budget_gib`, or what the memory budget
-    // `extract.memory_budget_gib` leaves beside what is loaded) and the estimate per window it
-    // plans the batches with.
+    let per_peak_claim = matches!(
+        p.cfg.peak_claim,
+        PeakClaim::WinnerPredictedIntensity | PeakClaim::Proportional
+    );
     let memory = memory_budget(p.cfg, p.sibling_bands);
-    let (budget_hits, load_hits) = {
-        let groups = wgroups.as_deref().expect("just built");
-        let loads = window_loads(groups, scans, &lib, guard, restrict.as_ref(), frag_tol);
-        if win.library_fallback && p.cfg.windows_in_flight.is_none() {
-            info!(
-                windows_in_flight = groups_in_flight(p.cfg, has_im, true),
-                "extract: the RT windows are the library fallback of a run without anchors; \
-                 half the default windows in flight"
-            );
+    let rg_in_flight = chrom_in_flight(p.sibling_bands);
+    let writer_flight_bytes = rg_in_flight
+        .saturating_mul(32 << 20)
+        .saturating_mul(1 + usize::from(q1t))
+        .saturating_add(2 * (16 << 20));
+    let grid_windows_bytes = windows.capacity() * std::mem::size_of::<GridWindow>()
+        + windows
+            .iter()
+            .map(|w| crate::memlog::bytes_of_cap(&w.2))
+            .sum::<usize>();
+    let has_rt_scan = (p.cfg.emit_demix_features || has_im)
+        && matches!(preloop_ms2, PreloopMs2::Lent(Ms2View::Scans(_)));
+    let avg_frags_per_cand = if lib.n_candidates() > 0 {
+        lib.frag_mz.len() as f64 / lib.n_candidates() as f64
+    } else {
+        0.0
+    };
+    let posting_bytes = if per_peak_claim { 14.0 } else { 10.0 };
+    let local_slots_est = |loads: &[WindowLoad], w_in_flight: usize| -> usize {
+        if !streamed {
+            return 0;
         }
-        let in_flight = groups_in_flight(p.cfg, has_im, win.library_fallback);
-        let loaded = loaded_bytes(&lib, scans, ms1_scans, &win, restrict.as_ref());
-        // The short tail a piece leaves for the next (`Footprint::of`) sits beside the bounded
-        // waves, so a memory budget reserves it with the loaded bytes.
+        let max_cands = loads.iter().map(|l| l.candidates).max().unwrap_or(0) as f64;
+        let threads = (rayon::current_num_threads() / p.sibling_bands.max(1)).max(1);
+        let conc = threads.min(w_in_flight.max(1));
+        (conc as f64 * max_cands * avg_frags_per_cand * posting_bytes).round() as usize
+    };
+    let max_batch_scans_of = |groups: &[WinGroup], step: usize| -> usize {
+        let step = step.max(1);
+        let mut gi = 0usize;
+        let mut best = 0usize;
+        while gi < groups.len() {
+            let mut upto = (gi + step).min(groups.len());
+            while upto < groups.len() && groups[upto].lo_cid == groups[gi].lo_cid {
+                upto += 1;
+            }
+            let sum: usize = groups[gi..upto].iter().map(|g| g.scans.len()).sum();
+            best = best.max(sum);
+            gi = upto;
+        }
+        best
+    };
+
+    // Build window groups + loads, coalesce consecutive identical m/z slots on the streamed
+    // path (`EI-06`), decide `CatalogStream` vs `FullRun` (`EI-02`), and run footprint +
+    // dynamic `windows_in_flight` step-down (`EI-05`).
+    let (wgroups, raw_loads, est_full_ms2_opt) = match &preloop_ms2 {
+        PreloopMs2::Lent(v) => {
+            let g = window_groups(&lib, v);
+            let l = window_loads(&g, v, &lib, guard, restrict.as_ref(), frag_tol);
+            (g, l, None)
+        }
+        PreloopMs2::FullRun(r) => {
+            let g = window_groups(&lib, r);
+            let l = window_loads(&g, r, &lib, guard, restrict.as_ref(), frag_tol);
+            (g, l, None)
+        }
+        PreloopMs2::Catalog(cat) => {
+            let g = window_groups_catalog(&lib, cat);
+            let (l, est_bytes) =
+                window_loads_catalog(&g, cat, &lib, guard, restrict.as_ref(), frag_tol)?;
+            (g, l, Some(est_bytes))
+        }
+    };
+    let (wgroups, loads) = if streamed {
+        let (cg, cl) = match &preloop_ms2 {
+            PreloopMs2::Lent(v) => {
+                coalesce_slot_groups_with_loads(wgroups, raw_loads, |i| v.rt(i), |i| v.window(i))
+            }
+            PreloopMs2::FullRun(r) => {
+                coalesce_slot_groups_with_loads(wgroups, raw_loads, |i| r.rt(i), |i| r.window(i))
+            }
+            PreloopMs2::Catalog(c) => {
+                coalesce_slot_groups_with_loads(wgroups, raw_loads, |i| c.rt(i), |i| c.window(i))
+            }
+        };
+        (cg, cl)
+    } else {
+        (wgroups, raw_loads)
+    };
+    let base_in_flight = groups_in_flight(p.cfg, has_im, win.library_fallback);
+    if win.library_fallback && p.cfg.windows_in_flight.is_none() {
+        info!(
+            windows_in_flight = base_in_flight,
+            "extract: the RT windows are the library fallback of a run without anchors; \
+             half the default windows in flight"
+        );
+    }
+    let ms2_lent = matches!(preloop_ms2, PreloopMs2::Lent(_));
+    let ms1_lent = ms1_store.is_lent();
+    let base_ms2_cap = match &preloop_ms2 {
+        PreloopMs2::Lent(v) => v.capacity_bytes(),
+        PreloopMs2::FullRun(r) => r.capacity_bytes(),
+        PreloopMs2::Catalog(_) => 0,
+    };
+    let base_ms2_extra = |w_in_flight: usize| -> usize {
+        match (&preloop_ms2, est_full_ms2_opt) {
+            (PreloopMs2::Catalog(cat), Some(est_full)) => {
+                let max_b = max_batch_scans_of(&wgroups, w_in_flight);
+                let frac = if cat.is_empty() {
+                    0.0
+                } else {
+                    (max_b as f64 / cat.len() as f64).min(1.0)
+                };
+                let mult = if has_im { 2.0 } else { 1.0 };
+                let active = (est_full * frac * mult).min(est_full).round() as usize;
+                cat.bytes_used().saturating_add(active)
+            }
+            _ => 0,
+        }
+    };
+    let loaded_init = loaded_bytes_full(LoadedBytesCtx {
+        lib: &lib,
+        shared_library: used_shared_library,
+        ms2_capacity_bytes: base_ms2_cap,
+        ms2_lent,
+        ms2_extra_bytes: base_ms2_extra(base_in_flight),
+        ms2_scan_count,
+        ms1: &ms1_store,
+        ms1_lent,
+        sibling_bands: p.sibling_bands,
+        win: &win,
+        restrict: restrict.as_ref(),
+        q1_dec: None,
+        q1f_grid: q1f_grid.as_ref(),
+        fidx: fidx.as_ref(),
+        grid_windows_bytes,
+        has_rt_scan,
+        writer_flight_bytes,
+        local_index_slots_bytes: local_slots_est(&loads, base_in_flight),
+    });
+    let in_flight = if streamed {
+        effective_windows_in_flight(
+            p.cfg,
+            base_in_flight,
+            &loads,
+            loaded_init,
+            memory.map(|m| m.0),
+            per_peak_claim,
+        )
+    } else {
+        base_in_flight
+    };
+    if in_flight < base_in_flight {
+        info!(
+            from = base_in_flight,
+            to = in_flight,
+            "extract: windows_in_flight stepped down to fit extract.memory_budget_gib"
+        );
+    }
+    // Upgrade small/single-batch catalog pre-loop to `FullRun(load_ms2_run)` (`EI-02`).
+    let mut ms2_backing: Ms2Backing<'_> = match preloop_ms2 {
+        PreloopMs2::Lent(v) => Ms2Backing::Lent(v),
+        PreloopMs2::FullRun(r) => Ms2Backing::FullRun(r),
+        PreloopMs2::Catalog(cat) => {
+            let est_full = est_full_ms2_opt.unwrap_or(0.0);
+            let n_batches = count_batches(&wgroups, in_flight);
+            let per_chain_budget = memory
+                .map(|m| m.0)
+                .or_else(|| {
+                    crate::memlog::total_memory()
+                        .map(|b| b as f64 / crate::sched::chains_in_flight() as f64)
+                })
+                .unwrap_or(f64::INFINITY);
+            let use_full_run =
+                n_batches <= 1 || (est_full <= 2.0 * GIB && est_full <= 0.25 * per_chain_budget);
+            if use_full_run {
+                info!(
+                    n_batches,
+                    est_ms2_gib = format!("{:.2}", est_full / GIB),
+                    "extract: loading full MS2 run (below catalog-streaming threshold)"
+                );
+                let run = load_ms2_run(p.ms2)?;
+                drop(cat);
+                Ms2Backing::FullRun(run)
+            } else {
+                info!(
+                    n_batches,
+                    est_ms2_gib = format!("{:.2}", est_full / GIB),
+                    "extract: streaming MS2 windows from catalog on demand"
+                );
+                let wid_hi_cid: Vec<u32> = cat
+                    .windows()
+                    .iter()
+                    .map(|w| lib.candidate_range(w.lower_mz, w.upper_mz).1)
+                    .collect();
+                let loaded = LoadedBatch::new(cat.len(), cat.windows().len());
+                Ms2Backing::Catalog(Box::new(CatalogStream {
+                    catalog: cat,
+                    loaded,
+                    wid_hi_cid,
+                    est_full_ms2_bytes: est_full,
+                    max_batch_bytes: 0,
+                }))
+            }
+        }
+    };
+    let (ms2_cap_final, ms2_extra_final) = match &ms2_backing {
+        Ms2Backing::Lent(v) => (v.capacity_bytes(), 0),
+        Ms2Backing::FullRun(r) => (r.capacity_bytes(), 0),
+        Ms2Backing::Catalog(cs) => {
+            let max_b = max_batch_scans_of(&wgroups, in_flight);
+            let frac = if cs.catalog.is_empty() {
+                0.0
+            } else {
+                (max_b as f64 / cs.catalog.len() as f64).min(1.0)
+            };
+            let mult = if has_im { 2.0 } else { 1.0 };
+            let active = (cs.est_full_ms2_bytes * frac * mult)
+                .min(cs.est_full_ms2_bytes)
+                .round() as usize;
+            (0, cs.catalog.bytes_used().saturating_add(active))
+        }
+    };
+    let loaded = loaded_bytes_full(LoadedBytesCtx {
+        lib: &lib,
+        shared_library: used_shared_library,
+        ms2_capacity_bytes: ms2_cap_final,
+        ms2_lent,
+        ms2_extra_bytes: ms2_extra_final,
+        ms2_scan_count,
+        ms1: &ms1_store,
+        ms1_lent,
+        sibling_bands: p.sibling_bands,
+        win: &win,
+        restrict: restrict.as_ref(),
+        q1_dec: None,
+        q1f_grid: q1f_grid.as_ref(),
+        fidx: fidx.as_ref(),
+        grid_windows_bytes,
+        has_rt_scan,
+        writer_flight_bytes,
+        local_index_slots_bytes: local_slots_est(&loads, in_flight),
+    });
+    let (budget_hits, load_hits) = {
         let tail = FOOTPRINT_UNDERREAD
             * CAND_CHUNK as f64
-            * loads
-                .iter()
-                .map(|l| l.hits / l.candidates.max(1) as f64)
-                .fold(0.0, f64::max)
+            * max_overlapping_hits_per_cand(&loads, 1.0)
             * FOOTPRINT_HIT_BYTES;
+        let carry_reserve =
+            FOOTPRINT_UNDERREAD * max_carryover_hits(&loads, in_flight) * FOOTPRINT_HIT_BYTES;
         let budget_hits = streamed
-            .then(|| hit_budget(p.cfg, p.sibling_bands, memory.map(|m| m.0), loaded + tail))
+            .then(|| {
+                hit_budget(
+                    p.cfg,
+                    p.sibling_bands,
+                    memory.map(|m| m.0),
+                    loaded + tail + carry_reserve,
+                )
+            })
             .flatten();
         let load_hits: Vec<f64> = loads.iter().map(|l| l.hits).collect();
-        let per_peak_claim = matches!(
-            p.cfg.peak_claim,
-            PeakClaim::WinnerPredictedIntensity | PeakClaim::Proportional
-        );
         let fp = Footprint::of(
             loads,
             streamed,
             in_flight,
-            scans.len(),
+            ms2_scan_count,
             budget_hits,
             per_peak_claim,
             loaded,
@@ -5678,118 +13380,108 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         check_footprint(&fp, p.cfg, p.sibling_bands, has_im)?;
         (budget_hits, load_hits)
     };
-    if !streamed && !two_pass {
-        wgroups = None;
-    }
+    let mut wgroups = if !streamed && !two_pass {
+        Vec::new()
+    } else {
+        wgroups
+    };
 
-    // Peak-major accumulation. The fast path (single pass, fragment index, no candidate
-    // allowlist) leaves `acc` empty and fills `stream_groups` instead; every other path
-    // materialises the whole run here and is handed to the driver as one batch.
     let mut acc: HashMap<u32, Vec<Hit>> = HashMap::new();
     let mut stream_groups: Option<Vec<WinGroup>> = None;
-    // Reused per-peak buffer of (candidate_id, local_frag_index, predicted_intensity).
-    let mut claimants: Vec<(u32, u16, f32)> = Vec::new();
-    // The same peak's candidates in a trace pad only (`Guard::pads`): empty without a pad.
-    let mut trace_only: Vec<(u32, u16)> = Vec::new();
-    // Per-candidate contested-peak stats under the co-elution arbitration, for the
-    // non-destructive soft competition features. Populated only on the two-pass path.
+    let mut tw_groups_opt: Option<Vec<WinGroup>> = None;
+    let mut tw_reassign = false;
     let mut contested: HashMap<u32, Contested> = HashMap::new();
     let claim_margin = p.cfg.peak_claim_margin as f32;
 
     if !two_pass {
         if stream_bins.is_some() {
-            // Parallel across isolation-window groups (bit-identical to serial: the
-            // cascade rt-sorts each candidate's hits before summing), with or without a
-            // candidate allowlist: the allowlist is applied inside the probe, before the
-            // peak claim, as on the serial path. Until 2026-09-18 an allowlist routed to
-            // the serial path below, whose whole-run accumulator ignores
-            // `windows_in_flight`; on a 35M-candidate immunopeptidomics library that was
-            // a 325 GB, 2-hour extract, and on 83M candidates it aborted at 471 GB.
-            // Streamed: the driver below probes the windows in batches and writes each
-            // candidate out as soon as no later window can add a hit to it, so the whole
-            // run's hits are never resident. Measured at 1.6 billion hits (35.9 GiB of
-            // payload) on the HYE benchmark, which was 60% of extract's 61.3 GiB peak.
-            stream_groups = wgroups.take();
+            stream_groups = Some(std::mem::take(&mut wgroups));
         } else {
             let pr = Prober {
                 fidx: fidx.as_ref(),
                 lib: &lib,
                 frag_tol,
             };
-            for (si, scan) in scans.iter().enumerate() {
-                let (lo, hi) = lib.candidate_range(scan.window.lower_mz, scan.window.upper_mz);
-                if hi <= lo {
-                    continue;
-                }
-                let (gim, sim) = (guard.scan_im(scan), scan.im.as_deref());
-                let rt = scan.rt_seconds;
-                let hs = si as u32;
-                for (j, peak) in scan.peaks.iter().enumerate() {
-                    let pim = gim.map(|v| v[j]);
-                    let him = peak_hit_im(sim, j);
-                    let inten = peak.intensity;
-                    let obs_mz = peak.mz;
-                    let q_mz = obs_mz as f64 / mass_off.factor_at(obs_mz as f64);
-                    // Collect every co-isolated, in-RT-window candidate matching this
-                    // peak, then apportion per the claim strategy. In wide DIA one peak
-                    // matches many candidates (~98% of fragments collide).
-                    claimants.clear();
-                    trace_only.clear();
-                    {
-                        let mut push = |cid: u32, frag: u16, pi: f32| {
-                            let c = cid as usize;
-                            let inside = guard.admits(c, rt, pim);
-                            if !inside && !guard.pads(c, rt, pim) {
-                                return;
-                            }
-                            if let Some(s) = &restrict {
-                                if !s.contains(cid) {
+            let use_grid = mass_off.grid_mz.len() >= 2;
+            let scalar_factor = 1.0 + mass_off.scalar_ppm * 1e-6;
+            let mut claimants: Vec<(u32, u16, f32)> = Vec::new();
+            let mut trace_only: Vec<(u32, u16)> = Vec::new();
+            let mut bucketed_loop = |scans: &dyn Ms2Source| {
+                for si in 0..scans.len() {
+                    let w = scans.window(si);
+                    let (lo, hi) = lib.candidate_range(w.lower_mz, w.upper_mz);
+                    if hi <= lo {
+                        continue;
+                    }
+                    let raw_im = scans.im(si);
+                    let (gim, sim) = (guard.scan_im(raw_im), raw_im);
+                    let rt = scans.rt(si);
+                    let pks = scans.peaks(si);
+                    let hs = si as u32;
+                    let mut g_idx = 0usize;
+                    for j in 0..pks.len() {
+                        let pim = gim.map(|v| v.get(j));
+                        let inten = pks.intensity(j);
+                        let obs_mz = pks.mz(j);
+                        let obs_mz_f64 = obs_mz as f64;
+                        let factor = if use_grid {
+                            factor_at_cursor(&mass_off, obs_mz_f64, &mut g_idx)
+                        } else {
+                            scalar_factor
+                        };
+                        let q_mz = obs_mz_f64 / factor;
+                        claimants.clear();
+                        trace_only.clear();
+                        {
+                            let mut push = |cid: u32, frag: u16, pi: f32| {
+                                if restrict.as_ref().is_some_and(|s| !s.contains(cid)) {
                                     return;
                                 }
-                            }
-                            if inside {
-                                claimants.push((cid, frag, pi));
-                            } else {
-                                trace_only.push((cid, frag));
-                            }
-                        };
-                        pr.probe(None, q_mz, lo, hi, &mut push);
-                    }
-                    // Peaks in a trace pad only: full intensity, no claim.
-                    for &(cid, frag) in &trace_only {
-                        acc.entry(cid).or_default().push(Hit {
+                                match guard.classify(cid as usize, rt, pim) {
+                                    WindowHit::Reject => {}
+                                    WindowHit::Inside => claimants.push((cid, frag, pi)),
+                                    WindowHit::Pad => trace_only.push((cid, frag)),
+                                }
+                            };
+                            pr.probe(None, q_mz, lo, hi, &mut push);
+                        }
+                        if trace_only.is_empty() && claimants.is_empty() {
+                            continue;
+                        }
+                        let him = peak_hit_im(sim, j);
+                        for &(cid, frag) in &trace_only {
+                            acc.entry(cid).or_default().push(Hit {
+                                scan: hs,
+                                frag,
+                                inten,
+                                obs_mz,
+                                im: him,
+                            });
+                        }
+                        if claimants.is_empty() {
+                            continue;
+                        }
+                        let hit = Hit {
                             scan: hs,
-                            frag,
+                            frag: 0,
                             inten,
                             obs_mz,
                             im: him,
+                        };
+                        apply_claim(p.cfg.peak_claim, &claimants, hit, |cid, h| {
+                            acc.entry(cid).or_default().push(h)
                         });
                     }
-                    if claimants.is_empty() {
-                        continue;
-                    }
-                    let hit = Hit {
-                        scan: hs,
-                        frag: 0,
-                        inten,
-                        obs_mz,
-                        im: him,
-                    };
-                    apply_claim(p.cfg.peak_claim, &claimants, hit, |cid, h| {
-                        acc.entry(cid).or_default().push(h)
-                    });
                 }
+            };
+            match &ms2_backing {
+                Ms2Backing::Lent(v) => bucketed_loop(v),
+                Ms2Backing::FullRun(r) => bucketed_loop(r),
+                Ms2Backing::Catalog(_) => unreachable!("bucketed path never uses catalog"),
             }
         }
     } else {
-        // Two-pass co-elution peak-claim, parallelized across isolation windows
-        // (each window's candidates interact only within it, so the two expensive
-        // probing passes fan out over the ~150 windows).
-        // CoelutionMultiCue ships non-destructive by default (cue-weighted split flows
-        // into the contested/apportioned FEATURES only). It becomes destructive, rewriting
-        // the extracted intensities so ALL downstream features recompute on the competed
-        // evidence, only when `claim_cues.reassign` is set (entrapment-gated).
-        let reassign = matches!(
+        tw_reassign = matches!(
             p.cfg.peak_claim,
             PeakClaim::CoelutionWinner
                 | PeakClaim::CoelutionProportional
@@ -5798,37 +13490,14 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 | PeakClaim::CoelutionShadow
         ) || (matches!(p.cfg.peak_claim, PeakClaim::CoelutionMultiCue)
             && p.cfg.claim_cues.reassign);
-        let (a, c) = extract_twopass_windows(
-            fidx.as_ref(),
-            &lib,
-            scans,
-            &wgroups.take().expect("kept for the two-pass path"),
-            guard,
-            rt_cal,
-            ms1_scans,
-            &ms1_rts,
-            &mass_off,
-            frag_tol,
-            p.cfg,
-            restrict.as_ref(),
-            reassign,
-            claim_margin,
-        );
-        acc = a;
-        contested = c;
+        tw_groups_opt = Some(std::mem::take(&mut wgroups));
     }
-    if stream_groups.is_none() {
+    drop(wgroups);
+    if stream_groups.is_none() && tw_groups_opt.is_none() {
         info!(
             materialized = acc.len(),
             "extract: candidates with evidence"
         );
-    }
-    if stream_groups.is_none() {
-        // The whole-run hit accumulator is the largest unattributed structure of the
-        // stage: extract's sampled peak was 61.38 GiB against 3.8 GiB of named buffers
-        // (docs/27 section 0). Payload, growth slack and the per-candidate spine are
-        // reported apart because every hit arrives through `entry().or_default().push()`,
-        // which grows geometrically, so the slack is not a rounding error.
         let (mut hits, mut cap) = (0usize, 0usize);
         for v in acc.values() {
             hits += v.len();
@@ -5856,16 +13525,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         );
     }
 
-    // Cascade + apex per candidate.
     let scan_window = p.cfg.fixed_scan_window.max(1);
-
-    // Chromatogram rows stream to parquet chunk by chunk (see the candidate loop below).
-    // Hashed as it is written: the report's content hash then needs no read-back of the
-    // run's largest artifact (docs/03_io_layer.md, "Hash on write"). The layout and the
-    // encodings are the shared ones ([`crate::chromatograms::writer`]: the axis PLAIN).
-    // Under v2 every row passes through one `Encoder` in table order, which counts the rows
-    // to know where each row group starts, so it and the writer take the same row-group
-    // size.
     let chrom_layout =
         crate::chromatograms::Layout::from_schema_version(p.cfg.chromatogram_schema)?;
     let chrom_rg_rows = crate::chromatograms::row_group_rows();
@@ -5876,1675 +13536,156 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             crate::chromatograms::ROW_GROUP_ROWS_ENV
         );
     }
-    // On 4D data the writer encodes whole row groups as codec-pool jobs while the next fills
-    // (`TableWriter::with_row_groups_in_flight`, bounded by the codec pool; same bytes): the
-    // one writer thread was the whole of a HYE diaPASEF extract after its first 20 s
-    // (docs/35_diapasef.md). A 3D table is written as it always was.
-    let mut chrom_writer =
-        crate::chromatograms::writer(p.out_chrom, chrom_rg_rows, chrom_layout).with_content_hash();
-    if has_im {
-        chrom_writer =
-            chrom_writer.with_row_groups_in_flight(crate::chromatograms::ROW_GROUPS_IN_FLIGHT);
+    // Bounded row-group encoding on ALL modes (`EI-07`).
+    let mut chrom_writer = crate::chromatograms::writer(p.out_chrom, chrom_rg_rows, chrom_layout)
+        .with_row_groups_in_flight(rg_in_flight);
+    if hash_outputs {
+        chrom_writer = chrom_writer.with_content_hash();
     }
     let mut chrom_encoder = crate::chromatograms::Encoder::new(chrom_rg_rows);
-    // `extract.q1_traces`: the cycle-trace table, in the same layout, through its own writer
-    // and encoder.
     let q1t_writer = q1t.then(|| {
-        crate::chromatograms::writer(&q1t_path, chrom_rg_rows, chrom_layout).with_content_hash()
+        let w = crate::chromatograms::writer(&q1t_path, chrom_rg_rows, chrom_layout)
+            .with_row_groups_in_flight(rg_in_flight);
+        if hash_outputs {
+            w.with_content_hash()
+        } else {
+            w
+        }
     });
     let mut q1t_encoder = crate::chromatograms::Encoder::new(chrom_rg_rows);
 
-    // Deterministic output order (a HashMap's iteration order is randomized,
-    // and downstream floating-point sums in the rescorer are order-sensitive).
-    // Empty on the streamed path, where the driver gathers each flush's candidates out of
-    // the CSR accumulator in ascending order instead.
     let mut cand_ids: Vec<u32> = acc.keys().cloned().collect();
     cand_ids.sort_unstable();
 
-    // The eager accumulator is drained into CSR stores of `CAND_CHUNK` candidates at a
-    // time, in the deterministic sorted order, and candidates are then processed in
-    // parallel. Each candidate's work depends only on its own hits plus read-only
-    // library/window/MS1 data, and every float reduction (apex sum, wsum, chromatogram
-    // grids) is self-contained, so collecting the results in cand_ids order and appending
-    // them serially below yields output (PSM rows and chromatogram rows) byte-identical to
-    // the serial loop. The optional Pearson gate now allocates its two scratch vectors per
-    // candidate (was a hoisted reused buffer) because buffers cannot be shared across
-    // parallel candidates.
-
-    // psms_extracted rows, streamed in `write_table`'s own chunks unless the demix pass
-    // needs the whole table (see `PsmStream`). A chunk write that fails inside the loop
-    // stops it; the error is kept here and returned once the chromatogram writer has been
-    // stopped without publishing (`close_chromatograms`).
+    // Stream `psms_extracted` asynchronously on a dedicated OS thread unless demix needs all
+    // rows resident (`EI-07`). `PsmStream` itself remains synchronous for `psms_stream_tests`.
     let stream_psms = !p.cfg.emit_demix_features;
-    let mut psms = PsmStream::new(p.out_psms, stream_psms, lib.global_offset, has_im);
-    let mut psms_err: Option<anyhow::Error> = None;
-
-    // Apex-scan lookup for spectrum-centric demixing (D2) and, on 4D data, for the apex
-    // 1/K0 evidence (`apex_im_stats`): rt_bits -> scan indices. A lookup-only map, never
-    // iterated. Built only when one of them needs it, so the default 3D path pays nothing.
-    let rt_scan: HashMap<u64, Vec<u32>> = if p.cfg.emit_demix_features || has_im {
-        let mut m: HashMap<u64, Vec<u32>> = HashMap::new();
-        for (si, s) in scans.iter().enumerate() {
-            m.entry(s.rt_seconds.to_bits()).or_default().push(si as u32);
-        }
-        m
-    } else {
-        HashMap::new()
-    };
-
-    // The scan groups of one candidate's hits, projected onto the covering windows' scan grid
-    // within `[lo, hi]` when there is a grid: `(groups, their per-point 1/K0, grid, width)`.
-    // Called once on the hits inside the candidate's RT window, which every score reads, and
-    // under a trace pad once more on all its hits over the padded range, which only the
-    // chromatogram traces read.
-    let scan_groups =
-        |cid: u32, hits: &mut [Hit], lo: f64, hi: f64| -> (ScanGroups, Vec<u16>, Vec<f64>, usize) {
-            // Group hits into scan groups by RT (dedupe same fragment in a scan by max).
-            // Probing walks a window's scans in ascending index, so the hits of a candidate are
-            // already rt-ascending in the ordinary case; the sort then allocates scratch as large
-            // as the vector itself for nothing. Equal-rt hits collapse to `max` per (rt, frag)
-            // below either way, so skipping a sort that would not move anything is exact.
-            if !hits
-                .windows(2)
-                .all(|w| hit_rt(scans, &w[0]) <= hit_rt(scans, &w[1]))
-            {
-                hits.sort_by(|a, b| hit_rt(scans, a).total_cmp(&hit_rt(scans, b)));
-            }
-            // Scan groups, dense (`ScanGroups`): per group its RT and each fragment's max
-            // observed intensity. The per-group fragment order is the ordinal order, as the
-            // `BTreeMap` per group this replaces fixed it, so the f32 apex sum is
-            // deterministic and unchanged.
-            let width = hits.iter().map(|h| h.frag as usize + 1).max().unwrap_or(0);
-            let mut groups = ScanGroups::new(width);
-            // With the per-point 1/K0 written: the 1/K0 (`Hit::im`, x 1e4) of the hit each
-            // (scan group, fragment) intensity came from, `groups x width`, laid out as the group
-            // values and moved with them, 0 where no hit set it. Empty otherwise, and nothing
-            // below touches it.
-            let mut group_im: Vec<u16> = Vec::new();
-            for h in hits.iter() {
-                let h_rt = hit_rt(scans, h);
-                match groups.rt.last() {
-                    Some(&rt) if (rt - h_rt).abs() < 1e-9 => {
-                        let i = groups.len() - 1;
-                        // The 1/K0 follows the kept intensity: it is replaced exactly when
-                        // `merge_max` replaces the value, which for a fragment first seen in this
-                        // group means against 0.0.
-                        if chrom_im && h.inten > groups.or_zero(i, h.frag) {
-                            group_im[i * width + h.frag as usize] = h.im;
-                        }
-                        groups.merge_max(i, h.frag, h.inten);
-                    }
-                    _ => {
-                        groups.push_group(h_rt);
-                        let i = groups.len() - 1;
-                        groups.insert(i, h.frag, h.inten);
-                        if chrom_im {
-                            group_im.resize(group_im.len() + width, 0);
-                            group_im[i * width + h.frag as usize] = h.im;
-                        }
-                    }
-                }
-            }
-
-            // Acquisition scan grid: the covering isolation-window scans within the
-            // RT window. Project the sparse hit-groups onto it so apex counting and
-            // the co-elution run see MISSING acquisition scans (count 0, and they
-            // break a run) rather than only scans that happened to carry a hit. When
-            // no covering-window grid is available, fall back to the sparse groups.
-            let grid: Vec<f64> = if !windows.is_empty() {
-                let pm = lib.prec_mz[cid as usize];
-                // `windows` is sorted by lower m/z, so a covering window has
-                // `lower_mz <= pm` AND, since its width is at most `window_max_width`,
-                // `lower_mz >= pm - window_max_width`. Binary-search that span instead of
-                // scanning all ~150 windows per candidate; the membership test inside the
-                // span is unchanged, so the same windows contribute in the same order.
-                let s = windows.partition_point(|w| w.0 < pm - window_max_width);
-                let e = windows.partition_point(|w| w.0 <= pm);
-                let mut g: Vec<f64> = Vec::new();
-                let mut covering = 0usize;
-                let slots = grid_slot_im(cid).map(|(ilo, ihi)| {
-                    let cover: Vec<usize> = (s..e)
-                        .filter(|&k| windows[k].0 <= pm && pm <= windows[k].1)
-                        .collect();
-                    im_matched_slots(&cover, &window_im, ilo, ihi)
-                });
-                for (k, (wl, wu, rts)) in windows[s..e].iter().enumerate() {
-                    let keep = match &slots {
-                        Some(keep) => keep.contains(&(s + k)),
-                        None => *wl <= pm && pm <= *wu,
-                    };
-                    if keep {
-                        let a = rts.partition_point(|&r| r < lo);
-                        let b = rts.partition_point(|&r| r <= hi);
-                        g.extend_from_slice(&rts[a..b]);
-                        covering += 1;
-                    }
-                }
-                // One covering window contributes one already-ascending slice of its own
-                // sorted scan RTs, which is the overwhelmingly common case; only an overlap
-                // of two windows needs the merge sorting.
-                if covering > 1 {
-                    g.sort_by(|a, b| a.total_cmp(b));
-                }
-                // By bit pattern, which is what the merge below matches on: `dedup()` (`==`)
-                // dropped +0.0 after -0.0 and kept every NaN.
-                g.dedup_by(|a, b| a.to_bits() == b.to_bits());
-                g
-            } else {
-                Vec::new()
-            };
-            if !grid.is_empty() {
-                let mut aligned = ScanGroups::empty_on(&grid, width);
-                // The 1/K0 moves with its group, a whole row at a time.
-                let mut aligned_im: Vec<u16> = if chrom_im {
-                    vec![0; grid.len() * width]
-                } else {
-                    Vec::new()
-                };
-                // Both sides are ascending (`grid` is sorted and deduplicated; the scan groups
-                // were built from rt-sorted hits), so this is a merge rather than a per-
-                // candidate `HashMap` of the grid. The match is still on the exact bit
-                // pattern, so a group whose RT is not a grid RT is dropped exactly as before.
-                let mut j = 0usize;
-                for i in 0..groups.len() {
-                    let rt = groups.rt(i);
-                    // `total_cmp`, the order `grid` is sorted in: `<` does not step from
-                    // -0.0 to +0.0 and never steps over a NaN.
-                    while j < grid.len() && grid[j].total_cmp(&rt).is_lt() {
-                        j += 1;
-                    }
-                    if j < grid.len() && grid[j].to_bits() == rt.to_bits() {
-                        aligned.copy_group(j, &groups, i);
-                        if chrom_im {
-                            aligned_im[j * width..(j + 1) * width]
-                                .copy_from_slice(&group_im[i * width..(i + 1) * width]);
-                        }
-                        j += 1;
-                    }
-                }
-                groups = aligned;
-                group_im = aligned_im;
-            }
-            (groups, group_im, grid, width)
-        };
-
-    // Rows of a skeleton table left as zeros for retrace (`ExtractParams::retrace_skeleton`).
-    let skeleton_rows = std::sync::atomic::AtomicU64::new(0);
-    // Candidates the support gate kept at another of their peaks (`extract.gate_support_peaks`).
-    let support_moved = std::sync::atomic::AtomicU64::new(0);
-    // Candidates the spectral acceptance gate rescued at another count peak (`extract.gate_min_score_peaks`).
-    let gate_score_moved = std::sync::atomic::AtomicU64::new(0);
-    let per_candidate = |cid: u32, hits: &mut [Hit]| -> Vec<CandOut> {
-        // Under a trace pad the candidate's hits reach `trace_pad_s` beyond its window. Every
-        // score below reads only the hits inside the window, which are exactly the hits the
-        // unpadded extraction collects (the pad admits no peak to a claim, `Guard::pads`);
-        // all of them are kept for the chromatogram traces.
-        let (lo_c, hi_c) = (rt_lo[cid as usize], rt_hi[cid as usize]);
-        let mut inner: Vec<Hit>;
-        let (hits, padded_hits): (&mut [Hit], Option<&mut [Hit]>) = if trace_pad_s > 0.0 {
-            inner = hits
-                .iter()
-                .filter(|h| {
-                    let t = hit_rt(scans, h);
-                    !(t < lo_c || t > hi_c)
-                })
-                .copied()
-                .collect();
-            (&mut inner[..], Some(hits))
-        } else {
-            (hits, None)
-        };
-        // distinct matched fragments (tier b), as a bitmask over the candidate's local
-        // fragment ordinals rather than a sorted, deduplicated `u16` per hit.
-        let mut distinct = FragSet::default();
-        for h in hits.iter() {
-            distinct.insert(h.frag);
-        }
-        let n_distinct = distinct.len();
-        if n_distinct < p.cfg.presence_min_matched.max(1) {
-            return Vec::new();
-        }
-
-        let (groups, group_im, grid, width) = scan_groups(cid, hits, lo_c, hi_c);
-
-        let (fmzs0, fints0, _) = lib.cand_frags(cid);
-
-        // Apex: the scan group with the most distinct matched fragments, allowing
-        // scans within `apex_count_tol` of that maximum (so a slightly-lower-count
-        // but much more intense scan can still win), then the one maximizing the
-        // summed intensity of its 3 most intense fragments. This is the diagnostic-
-        // plot apex; robust to a bright single-fragment interferent that would win a
-        // pure max-summed-intensity apex in chimeric DIA.
-        // Distinct-fragment count per scan group, optionally smoothed by a centered
-        // rolling SUM (`apex_count_window`). Low-intensity fragments flicker in/out
-        // scan-to-scan; a single-scan count then spikes at noise scans and misplaces
-        // the apex. The rolling sum makes the apex land in the region of *sustained*
-        // fragment presence. It is deliberately a sum, not a mean: the window is
-        // truncated at the profile edges, so interior positions accumulate more than
-        // edge positions, which center-weights the apex toward the RT-window centre
-        // (~= the predicted RT). That mild RT-prior steers off off-centre interfering
-        // peaks; measured, sum beats mean by ~+300 IDs on the AIF file. Window 1
-        // reproduces the exact per-scan-count behavior.
-        let counts: Vec<usize> = (0..groups.len()).map(|i| groups.count(i)).collect();
-        let w = p.cfg.apex_count_window.max(1);
-        let r = w / 2;
-        let sigma = p.cfg.apex_gaussian_sigma_scans;
-        // Smoothed per-scan fragment-count score. Default is the truncated
-        // rolling SUM (`apex_count_window`); with `apex_gaussian_sigma_scans` > 0
-        // a Gaussian matched filter (radius 3*sigma) is used instead. Both are
-        // deterministic and reduce to the raw per-scan count when disabled.
-        let smoothed: Vec<f64> = if sigma > 0.0 {
-            gaussian_smoothed(&counts, sigma)
-        } else if w <= 1 {
-            counts.iter().map(|&c| c as f64).collect()
-        } else {
-            (0..counts.len())
-                .map(|i| {
-                    let lo = i.saturating_sub(r);
-                    let hi = (i + r).min(counts.len() - 1);
-                    counts[lo..=hi].iter().sum::<usize>() as f64
-                })
-                .collect()
-        };
-        let maxc = smoothed.iter().copied().fold(0.0f64, f64::max);
-        let thresh = (maxc - p.cfg.apex_count_tol as f64).max(0.0);
-        // Optional Gaussian RT prior on the apex tiebreak: among count-qualified
-        // scans, multiply the top-3 intensity by exp(-0.5*((rt - rt_pred_cal)/sigma)^2)
-        // so a distant-from-prediction interferent inside a wide RT window cannot
-        // define the apex. sigma = `apex_rt_prior_s`; 0 (or an unset rt_cal) disables it.
-        let rt_prior_sigma = p.cfg.apex_rt_prior_s;
-        let rt_cal_c = rt_cal[cid as usize];
-        let use_prior = rt_prior_sigma > 0.0 && rt_cal_c > 0.0;
-        // Signature-ion apex tiebreak: sum the OBSERVED intensity of the top-K
-        // PREDICTED fragments (`apex_top_fragments`; 0 -> a default of 3) at each
-        // qualifying scan, instead of the 3 brightest observed peaks. A bright
-        // interferent on a non-signature ion can then no longer define the apex.
-        let k_sig = if p.cfg.apex_top_fragments > 0 {
-            p.cfg.apex_top_fragments
-        } else {
-            3
-        };
-        let sig: Vec<u16> = {
-            let mut ord: Vec<usize> = (0..fints0.len()).collect();
-            ord.sort_by(|&a, &b| crate::stats::cmp_desc_nan_last_f32(fints0[a], fints0[b]));
-            ord.into_iter().take(k_sig).map(|o| o as u16).collect()
-        };
-        let prior_at = |i: usize| -> f32 {
-            if use_prior {
-                (-0.5 * ((groups.rt(i) - rt_cal_c) / rt_prior_sigma).powi(2)).exp() as f32
-            } else {
-                1.0
-            }
-        };
-        // Breadth of evidence (`apex_evidence_rank`): a chimeric-intensity spike cannot
-        // outvote a scan where more of the peptide's own fragments co-elute. Under
-        // `apex_refine_intensity` the count picks the region and intensity the scan: on a
-        // tailing peak the rolling count peaks after the intensity maximum, so the count
-        // alone puts the apex a scan late (docs/09, section 4 "Apex selection").
-        let (apex_rt, apex_sum) = match pick_apex(
-            &counts,
-            &smoothed,
-            thresh,
-            |i| sig.iter().map(|&o| groups.or_zero(i, o)).sum(),
-            prior_at,
-            p.cfg.apex_refine_intensity.then_some(r),
-        ) {
-            // The apex reports the group's full intensity.
-            Some(i) => (groups.rt(i), groups.sum(i)),
-            None => (groups.rt(0), 0.0),
-        };
-
-        // Co-elution run: max consecutive scan groups with >= min_coelution frags.
-        let mut best_run = 0usize;
-        let mut cur = 0usize;
-        for &n_here in &counts {
-            if n_here >= p.cfg.presence_min_coelution.max(1) {
-                cur += 1;
-                best_run = best_run.max(cur);
-            } else {
-                cur = 0;
-            }
-        }
-
-        // Acceptance (tier c): presence, consecutive-scan run, and matched
-        // fraction of the predicted fragments (symmetric discriminator).
-        let matched_fraction = n_distinct as f64 / (fmzs0.len().max(1) as f64);
-        if n_distinct < p.cfg.presence_min_fragments.max(1)
-            || best_run < scan_window
-            || best_run < p.cfg.min_coelution_run
-            || matched_fraction < p.cfg.min_matched_fraction
-        {
-            return Vec::new();
-        }
-
-        let c = lib.cand(cid);
-
-        // MS1 apex isotope intensities at a given RT (nearest MS1 scan). Factored
-        // so both the selected apex (rank 0) and any promoted alternate peak (#7)
-        // compute their own MS1 evidence at their own apex RT. Computed BEFORE the
-        // acceptance gate so MS1 evidence can rescue a candidate the single-scan
-        // fragment-Pearson gate would otherwise reject.
-        let ms1_at = |rt: f64| -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
-            if ms1_scans.is_empty() {
-                return (None, None, None, None);
-            }
-            let j = nearest_index(&ms1_rts, rt);
-            let h = p.cfg.ms1_scan_halfwidth;
-            let z = c.charge as f64;
-            let sp = ISOTOPE_SPACING / z;
-            let tol = prec_tol(p.cfg);
-            let at = |mz: f64| Some(ms1_near(ms1_scans, j, h, mz * p.cfg.ms1_shift(), tol) as f64);
-            (
-                at(c.precursor_mz - sp),
-                at(c.precursor_mz),
-                at(c.precursor_mz + sp),
-                at(c.precursor_mz + 2.0 * sp),
-            )
-        };
-        let ms1_mono_ppm_at = |rt: f64| -> Option<f64> {
-            if !p.cfg.emit_ms1_mass_error || ms1_scans.is_empty() {
-                return None;
-            }
-            let j = nearest_index(&ms1_rts, rt);
-            ms1_near_with_ppm(
-                ms1_scans,
-                j,
-                p.cfg.ms1_scan_halfwidth,
-                c.precursor_mz * p.cfg.ms1_shift(),
-                prec_tol(p.cfg),
-            )
-            .1
-        };
-        let (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2) = ms1_at(apex_rt);
-        // Cheap MS1 support: mono present and the +1/mono ratio in a mass-dependent
-        // averagine band. Used only as the rescue signal for the acceptance gate.
-        let ms1_support = ms1_has_support(o_ms1_mono, o_ms1_i1, c.precursor_mz, c.charge);
-
-        // Optional tier-d Pearson gate (kept for configurability; matched fraction
-        // above is the primary symmetric discriminator). With `ms1_rescue`, a
-        // candidate that fails the single-scan fragment Pearson is kept when it has
-        // adequate matched fragments AND MS1 isotope-pattern support.
-        // The first group within 1e-9 s of the apex RT: the group the apex was read from.
-        let apex_gi: Option<usize> =
-            (0..groups.len()).find(|&i| (groups.rt(i) - apex_rt).abs() < 1e-9);
-        // Spectral-agreement score closures, evaluated lazily: the acceptance gate
-        // needs only the ACTIVE `gate_mode`'s score, and the four diagnostic scores
-        // are computed only when `emit_gate_diagnostics` is set (see below), so the
-        // default chain pays the same per-candidate cost as before this feature.
-        // Built on first use: the default `window_mean` gate reads neither score.
-        let apex_obs = std::cell::LazyCell::new(|| -> Option<Vec<f64>> {
-            apex_gi.map(|gi| {
-                (0..fmzs0.len())
-                    .map(|k| groups.or_zero(gi, k as u16) as f64)
-                    .collect()
-            })
-        });
-        let pred_f64: Vec<f64> = fints0.iter().map(|x| *x as f64).collect();
-        // Single-apex-scan intensity Pearson (1.0 when no apex scan resolved -> do
-        // not reject on spectral agreement).
-        let apex_pearson = || match &*apex_obs {
-            Some(obs) => crate::stats::pearson(obs, &pred_f64),
-            None => 1.0,
-        };
-        // spectral_entropy_similarity_sqrt of the apex spectrum (shared kernel in
-        // features::entropy; best single target/decoy gate discriminator).
-        let apex_entropy = || match &*apex_obs {
-            Some(obs) => {
-                crate::stages::features::entropy::spectral_entropy_similarity_sqrt(obs, &pred_f64)
-            }
-            None => 1.0,
-        };
-        let peak_spec = || peak_spectral_score(&groups, &sig, fints0);
-        // Entropy similarity of the spectrum summed over the apex +-2 scans.
-        let window_entropy = || {
-            let summed = window_summed(&groups, &grid, apex_rt, fints0.len());
-            if summed.iter().all(|&v| v <= 0.0) {
-                0.0
-            } else {
-                crate::stages::features::entropy::spectral_entropy_similarity_sqrt(
-                    &summed, &pred_f64,
-                )
-            }
-        };
-        let window_mean_at = |rt: f64| {
-            window_mean_score(
-                &window_summed(&groups, &grid, rt, fints0.len()),
-                &pred_f64,
-                rt,
-                rt_cal[cid as usize],
-                rt_lo[cid as usize],
-                rt_hi[cid as usize],
-                p.cfg.gate_rt_weight,
-            )
-        };
-        // Computed at most once: the acceptance gate and the support gate both read it.
-        let window_mean_once = std::cell::OnceCell::new();
-        let window_mean = || *window_mean_once.get_or_init(|| window_mean_at(apex_rt));
-        // `to_vec` only where the co-elution score is actually asked for (a non-default
-        // gate mode, or the diagnostics), so the default chain never materialises it.
-        let coel = || coelution_gate_score(&groups, &distinct.to_vec(), &sig, fints0);
-
-        // A gate passes on `score >= minimum` and on nothing else: `score < minimum` is false
-        // for a NaN score, which then passed every gate.
-        let below = |score: f64, min: f64| {
-            !matches!(
-                score.partial_cmp(&min),
-                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-            )
-        };
-        let (apex_rt, apex_sum, apex_gi, (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2), gate_moved_wm) =
-            if p.cfg.gate_min_score > 0.0 {
-                // Acceptance gate. `gate_min_score` thresholds the ACTIVE gate_mode's
-                // spectral-agreement score (plan Section 9): the legacy single-apex-scan
-                // Pearson (one chimeric scan can dominate), the peak-integrated spectral
-                // Pearson, the apex spectral-entropy similarity, the temporal co-elution
-                // score, or Combined (both, more specific). Only the active score computes.
-                let rejected = match p.cfg.gate_mode {
-                    GateMode::ApexPearson => below(apex_pearson(), p.cfg.gate_min_score),
-                    GateMode::PeakSpectral => below(peak_spec(), p.cfg.gate_min_score),
-                    GateMode::SpectralEntropy => below(apex_entropy(), p.cfg.gate_min_score),
-                    GateMode::Coelution => below(coel(), p.cfg.gate_min_score),
-                    GateMode::WindowEntropy => below(window_entropy(), p.cfg.gate_min_score),
-                    GateMode::WindowMean => below(window_mean(), p.cfg.gate_min_score),
-                    GateMode::Combined => {
-                        below(peak_spec(), p.cfg.gate_min_score)
-                            || below(coel(), p.cfg.gate_coelution_min)
-                    }
-                };
-                // The rescue needs no fragment floor of its own: `presence_min_fragments`
-                // already held at the acceptance above.
-                if rejected && !(p.cfg.ms1_rescue && ms1_support) {
-                    if let Some((best_gi, best_sc)) = rescue_gate_min_score_peak(
-                        &groups,
-                        &grid,
-                        &counts,
-                        &pred_f64,
-                        apex_rt,
-                        rt_cal[cid as usize],
-                        rt_lo[cid as usize],
-                        rt_hi[cid as usize],
-                        p.cfg.gate_mode,
-                        p.cfg.gate_min_score,
-                        p.cfg.gate_rt_weight,
-                        p.cfg.gate_min_score_peaks,
-                    ) {
-                        gate_score_moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let new_rt = groups.rt(best_gi);
-                        let new_ms1 = ms1_at(new_rt);
-                        let wm = if p.cfg.gate_mode == GateMode::WindowMean {
-                            best_sc
-                        } else {
-                            window_mean_at(new_rt)
-                        };
-                        (
-                            new_rt,
-                            groups.sum(best_gi),
-                            Some(best_gi),
-                            new_ms1,
-                            Some(wm),
-                        )
-                    } else {
-                        return Vec::new();
-                    }
-                } else {
-                    (
-                        apex_rt,
-                        apex_sum,
-                        apex_gi,
-                        (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2),
-                        None,
-                    )
-                }
-            } else {
-                (
-                    apex_rt,
-                    apex_sum,
-                    apex_gi,
-                    (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2),
-                    None,
-                )
-            };
-        // The 1/K0 evidence (psms_extracted v4) of a row with its apex at `rt`, the selected
-        // apex and every promoted alternative alike. It depends only on the candidate, the
-        // row's apex RT and the precursor m/z, so it is computed here, per accepted row,
-        // rather than in a pass over the finished table, which is streamed out in chunks.
-        // All `None` on 3D data.
-        let im_at = |rt: f64| -> ApexIm {
-            if !has_im {
-                return ApexIm::default();
-            }
-            ApexIm {
-                im_pred_cal: win
-                    .im_cal
-                    .as_ref()
-                    .and_then(|v| v.get(cid as usize).copied().flatten()),
-                ..apex_im_stats(
-                    &lib,
-                    scans,
-                    &rt_scan,
-                    ms1_scans,
-                    &ms1_rts,
-                    guard,
-                    &mass_off,
-                    frag_tol,
-                    p.cfg,
-                    cid,
-                    rt,
-                    c.precursor_mz,
-                )
-            }
-        };
-
-        // The selected apex's 1/K0 evidence, computed once: the support gate reads it on 1/K0
-        // data, and the rank-0 row carries it.
-        let im0_once = std::cell::OnceCell::new();
-        let im0_of = || *im0_once.get_or_init(|| im_at(apex_rt));
-
-        // The support gate (`extract.gate_support_min`): the window-mean score plus the
-        // apex intensity and MS1 terms the `log_apex_intensity` and `log_mono_ms1` features
-        // carry and, on spectra that carry 1/K0, three 1/K0 terms, without the MS1 rescue.
-        // `support_base` is the first part, `support_im` subtracts the 1/K0 terms in the order
-        // of the one expression they were, so the score keeps its bits; the 1/K0 terms are
-        // never negative, so `support_base` bounds the score from above.
-        let support_base =
-            |wm: f64, sum: f32, mono: Option<f64>, i1: Option<f64>, i2: Option<f64>| {
-                // `max(0.0)`: a negative or NaN intensity is no intensity, where
-                // `ln(1 + x)` made the whole score NaN. The expression is otherwise the one
-                // it was, so the score keeps its bits.
-                let ms1 = match (mono, i1, i2) {
-                    (Some(mono), Some(_), Some(_)) => (1.0 + mono.max(0.0)).ln(),
-                    _ => 0.0,
-                };
-                let ln_apex = (1.0 + (sum as f64).max(0.0)).ln();
-                if has_im {
-                    wm + GATE_IM_INTENSITY_WEIGHT * ln_apex + GATE_IM_MS1_WEIGHT * ms1
-                } else {
-                    wm + GATE_SUPPORT_INTENSITY_WEIGHT * ln_apex + GATE_SUPPORT_MS1_WEIGHT * ms1
-                }
-            };
-        let support_im = |base: f64, e: &ApexIm| {
-            let abs_diff = |a: Option<f64>, b: Option<f64>, missing: f64| match (a, b) {
-                (Some(a), Some(b)) if (a - b).is_finite() => (a - b).abs(),
-                _ => missing,
-            };
-            base - GATE_IM_ERR_WEIGHT * abs_diff(e.apex_im, e.im_pred_cal, GATE_IM_ERR_MISSING)
-                - GATE_IM_MAD_WEIGHT
-                    * e.apex_im_mad
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(GATE_IM_MAD_MISSING)
-                - GATE_IM_MS1_ERR_WEIGHT
-                    * abs_diff(e.ms1_apex_im, e.apex_im, GATE_IM_MS1_ERR_MISSING)
-        };
-        // The peak the support gate moved the apex to (`extract.gate_support_peaks`): its
-        // group, MS1 isotopes and 1/K0 evidence. `None` keeps the selected apex.
-        type Moved = (
-            usize,
-            (Option<f64>, Option<f64>, Option<f64>, Option<f64>),
-            ApexIm,
-        );
-        let mut moved: Option<Moved> = None;
-        if support_min > 0.0 {
-            let wm0 = gate_moved_wm.unwrap_or_else(window_mean);
-            let base = support_base(wm0, apex_sum, o_ms1_mono, o_ms1_i1, o_ms1_i2);
-            let support = if has_im {
-                support_im(base, &im0_of())
-            } else {
-                base
-            };
-            if below(support, support_min) {
-                if p.cfg.gate_support_peaks <= 1 || groups.is_empty() {
-                    return Vec::new();
-                }
-                // The K best peaks of the count profile, judged at their own apexes; each
-                // must pass the acceptance gate there as well, without the MS1 rescue.
-                let count_prof: Vec<f32> = counts.iter().map(|&n| n as f32).collect();
-                let mut best: Option<(f64, Moved)> = None;
-                for pk in crate::peaks::enumerate_peaks(
-                    &count_prof,
-                    p.cfg.gate_support_peaks,
-                    1.0 / 3.0,
-                    0.1,
-                ) {
-                    let (gi, rt) = (pk.apex_idx, groups.rt(pk.apex_idx));
-                    if rt.to_bits() == apex_rt.to_bits() {
-                        continue;
-                    }
-                    let wm = window_mean_score(
-                        &window_summed(&groups, &grid, rt, fints0.len()),
-                        &pred_f64,
-                        rt,
-                        rt_cal[cid as usize],
-                        rt_lo[cid as usize],
-                        rt_hi[cid as usize],
-                        p.cfg.gate_rt_weight,
-                    );
-                    if below(wm, p.cfg.gate_min_score) {
-                        continue;
-                    }
-                    let ms1 = ms1_at(rt);
-                    let base = support_base(wm, groups.sum(gi), ms1.1, ms1.2, ms1.3);
-                    if below(base, support_min) {
-                        continue;
-                    }
-                    let e = im_at(rt);
-                    let sc = if has_im { support_im(base, &e) } else { base };
-                    if sc >= support_min && best.as_ref().is_none_or(|b| sc > b.0) {
-                        best = Some((sc, (gi, ms1, e)));
-                    }
-                }
-                match best {
-                    Some((_, m)) => moved = Some(m),
-                    None => return Vec::new(),
-                }
-                support_moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        // Everything below reads the moved apex. The gate diagnostics
-        // (`emit_gate_diagnostics`) stay those of the selected apex the gates judged first.
-        let (apex_rt, apex_sum, apex_gi, (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2)) = match &moved
-        {
-            Some((gi, ms1, _)) => (groups.rt(*gi), groups.sum(*gi), Some(*gi), *ms1),
-            None => (
-                apex_rt,
-                apex_sum,
-                apex_gi,
-                (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2),
-            ),
-        };
-
-        // The per-fragment Q1 decision (`extract.q1_fragments`, `stages::q1frag`): the
-        // candidate's library fragments as the decision reads them, and the decision of a row
-        // with its apex at `rt` (the patch, the decision and the apex scan). `None` with the
-        // key off.
-        let q1f_cand: Option<q1frag::CandQ1> = q1f_ctx.as_ref().map(|x| {
-            let (fm, fi, fnm) = lib.cand_frags(cid);
-            let mzs: Vec<f64> = fm.iter().map(|&v| v as f64).collect();
-            let preds: Vec<f64> = fi.iter().map(|&v| v as f64).collect();
-            let zs: Vec<i32> = fnm
-                .iter()
-                .map(|&n| q1frag::frag_charge_of(lib.frag_name_str(n)))
-                .collect();
-            q1frag::CandQ1::new(
-                x.model,
-                c.precursor_mz,
-                c.charge,
-                apex_rt,
-                &mzs,
-                &zs,
-                &preds,
-                &|mz| mass_off.factor_at(mz),
-            )
-        });
-        // `features.q1_precursor`: the unfragmented precursor's isotopes as the decision reads
-        // them (`stages::q1score`).
-        let q1p_cand: Option<q1frag::CandQ1> =
-            q1f_ctx.as_ref().filter(|_| p.cfg.q1_precursor).map(|x| {
-                q1frag::CandQ1::precursor(
-                    x.model,
-                    c.precursor_mz,
-                    c.charge,
-                    apex_rt,
-                    crate::stages::q1score::PREC_ISOTOPES,
-                    &|mz| mass_off.factor_at(mz),
-                )
-            });
-        type Q1fAt = (q1frag::Patch, q1frag::Decision, usize);
-        let q1f_at = |rt: f64| -> Option<Q1fAt> {
-            let (x, cand) = (q1f_ctx.as_ref()?, q1f_cand.as_ref()?);
-            let si = scan_at_rt(scans, rt, c.precursor_mz)?;
-            let (pt, d) = x.at(cand, si, lo_c, hi_c)?;
-            Some((pt, d, si))
-        };
-        let q1f_row = |r: Option<&Q1fAt>| -> Option<q1frag::Q1fRow> {
-            let x = q1f_ctx.as_ref()?;
-            let cand = q1f_cand.as_ref()?;
-            use crate::stages::q1score;
-            Some(match r {
-                Some((pt, d, si)) => {
-                    let mut row = q1frag::Q1fRow::of(d, cand, pt, x.grid.scan_cycle[*si]);
-                    // The precursor's isotopes on the patch's own cells, then the scores.
-                    let env = q1p_cand.as_ref().map(|pc| {
-                        let pp = q1frag::read_patch(
-                            x.grid,
-                            x.scans,
-                            pc,
-                            pt.cycles.clone(),
-                            pt.s0,
-                            pt.ns(),
-                            x.tol_ppm,
-                        );
-                        let (v, env) = q1score::precursor_scores(pt, d, &pp, pc, x.model);
-                        row.q1p = v;
-                        env
-                    });
-                    if p.cfg.q1_multiscale {
-                        row.q1m = q1score::multiscale(pt, cand, d, x.model, env.as_deref());
-                    }
-                    // `features.q1_deconvolved`: the deconvolved evidence at the apex scan.
-                    if let (true, Some(g)) = (p.cfg.q1_dec_features, q1_gate.as_ref()) {
-                        let targets: Vec<f64> = cand.frags.iter().map(|f| f.target_mz).collect();
-                        let preds: Vec<f64> = cand.frags.iter().map(|f| f.pred).collect();
-                        row.q1d = crate::stages::q1dec::row_evidence(
-                            g,
-                            x.grid,
-                            x.scans,
-                            cid as usize,
-                            *si,
-                            c.precursor_mz,
-                            &targets,
-                            &preds,
-                            x.tol_ppm,
-                        );
-                    }
-                    row
-                }
-                None => {
-                    let mut row = q1frag::Q1fRow::empty(cand.frags.len(), cand);
-                    if p.cfg.q1_precursor {
-                        row.q1p = q1score::empty_precursor();
-                    }
-                    if p.cfg.q1_multiscale {
-                        row.q1m = q1score::empty_multiscale(p.cfg.q1_precursor);
-                    }
-                    if p.cfg.q1_dec_features {
-                        row.q1d = crate::stages::q1dec::empty_evidence();
-                    }
-                    row
-                }
-            })
-        };
-        let q1f_0 = q1f_at(apex_rt);
-        // `retrace.q1_repick`: extract's apex and the next peaks of the count profile (those
-        // whose envelope does not hold the apex) are scored by the fragments that belong at
-        // each (`q1frag::repick_score`), and the apex moves to the best one's 2D apex: the
-        // cycle where its fragments that belong peak, at the step nearest their fitted Q1
-        // centre whose window covers the precursor, when at least `Q1_REPICK_MIN_BELONG` of
-        // them belong there. The apex scalars are read again there.
-        let (mut row_apex_rt, mut row_apex_sum) = (apex_rt, apex_sum);
-        let mut row_ms1 = (o_ms1_m1, o_ms1_mono, o_ms1_i1, o_ms1_i2);
-        let mut q1f_out = q1f_row(q1f_0.as_ref());
-        if p.cfg.q1_repick {
-            if let (Some(x), Some(cand), Some(gi0), Some(own)) =
-                (q1f_ctx.as_ref(), q1f_cand.as_ref(), apex_gi, q1f_0.as_ref())
-            {
-                let count_prof: Vec<f32> = counts.iter().map(|&n| n as f32).collect();
-                // `retrace.q1_repick_peaks` peaks of the count profile (the `enumerate_peaks`
-                // that `retain_top_peaks` writes; 0 compares none).
-                let alts = crate::peaks::enumerate_peaks(
-                    &count_prof,
-                    p.cfg.q1_repick_peaks,
-                    1.0 / 3.0,
-                    0.1,
-                );
-                let mut best_score = q1frag::repick_score(&own.0, &own.1, cand);
-                let mut best: Option<Q1fAt> = None;
-                for pk in &alts {
-                    if pk.start_idx <= gi0 && gi0 <= pk.end_idx {
-                        continue;
-                    }
-                    if let Some(r) = q1f_at(groups.rt(pk.apex_idx)) {
-                        let sc = q1frag::repick_score(&r.0, &r.1, cand);
-                        if sc > best_score {
-                            best_score = sc;
-                            best = Some(r);
-                        }
-                    }
-                }
-                let chosen = best.as_ref().unwrap_or(own);
-                let belong = chosen
-                    .1
-                    .class
-                    .iter()
-                    .filter(|&&k| k == q1frag::BELONGS)
-                    .count();
-                let target = (belong >= Q1_REPICK_MIN_BELONG)
-                    .then(|| x.apex_scan(cand, &chosen.0, &chosen.1, c.precursor_mz))
-                    .flatten()
-                    .map(|si| scans[si].rt_seconds)
-                    .and_then(|rt| group_at(&groups, rt).map(|gi| (rt, gi)));
-                if let Some((rt, gi)) = target {
-                    if rt.to_bits() != apex_rt.to_bits() {
-                        row_apex_rt = rt;
-                        row_apex_sum = groups.sum(gi);
-                        row_ms1 = ms1_at(rt);
-                        // The decision at the new apex (the patch centred on it).
-                        let at_new = q1f_at(rt);
-                        q1f_out = q1f_row(at_new.as_ref().or(Some(chosen)));
-                        if let Some(r) = q1f_out.as_mut() {
-                            r.moved_s = rt - apex_rt;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Diagnostic scores (all four metrics, for the offline gate-metric
-        // comparison). Computed and emitted ONLY when `emit_gate_diagnostics` is set,
-        // so the default psms.parquet schema and per-candidate compute are unchanged
-        // (sensitivity-program: default-off, byte-identical). Zero when off (the four
-        // columns are not written).
-        let (gate_apex, gate_peak_spectral, gate_coelution, gate_spectral_entropy) =
-            if p.cfg.emit_gate_diagnostics {
-                (apex_pearson(), peak_spec(), coel(), apex_entropy())
-            } else {
-                (0.0, 0.0, 0.0, 0.0)
-            };
-        let gate_window_mean = if p.cfg.emit_gate_diagnostics {
-            window_mean()
-        } else {
-            0.0
-        };
-
-        // Soft competition features from the co-elution arbitration (all 0 when the
-        // two-pass path did not run). contested_frac: fraction of contested INTENSITY
-        // lost to better co-eluters. contested_count_frac: fraction of contested
-        // fragment-PEAKS lost. apportioned_frac: fraction of contested intensity the
-        // candidate retains under proportional apportionment (1 = keeps all, ~0 = a
-        // peak-borrower stripped by its co-eluting competitors).
-        let cst = contested.get(&cid).copied().unwrap_or_default();
-        let contested_val = {
-            let t = cst.won + cst.lost;
-            if t > 0.0 {
-                cst.lost / t
-            } else {
-                0.0
-            }
-        };
-        let contested_count_frac = {
-            let n = cst.n_won + cst.n_lost;
-            if n > 0 {
-                cst.n_lost as f64 / n as f64
-            } else {
-                0.0
-            }
-        };
-        let apportioned_frac = {
-            let t = cst.won + cst.lost;
-            if t > 0.0 {
-                cst.apportioned / t
-            } else {
-                0.0
-            }
-        };
-
-        let (fmzs, fints, fnames) = lib.cand_frags(cid);
-
-        // Per-fragment intensity-weighted observed m/z (for mass accuracy). Indexed by
-        // the candidate-local ordinal rather than hashed: a fragment ordinal is
-        // `0..n_frag` by construction, so the map was a hash table over a dense range.
-        // An untouched entry keeps `sum_w == 0`, which takes the same theoretical-m/z
-        // fallback the absent map entry took.
-        let mut wsum: Vec<(f64, f64)> = vec![(0.0, 0.0); fmzs.len()]; // (sum w*mz, sum w)
-        for h in hits.iter() {
-            if let Some(e) = wsum.get_mut(h.frag as usize) {
-                e.0 += h.obs_mz as f64 * h.inten as f64;
-                e.1 += h.inten as f64;
-            }
-        }
-
-        // The selected apex's 1/K0 evidence, computed once, before the traces: the rank-0 row
-        // carries it, and a skeleton table (`ExtractParams::retrace_skeleton`) needs the
-        // centre retrace will use to know which rows it rebuilds: this `apex_im`, or
-        // `im_pred_cal` where that is not finite (`retrace::Skeleton`).
-        let im0 = moved.map_or_else(im0_of, |m| m.2);
-        let skel_centre = match im0.apex_im.filter(|v| v.is_finite()) {
-            Some(v) => v,
-            None => im0.im_pred_cal.unwrap_or(f64::NAN),
-        };
-        let mut skel_rows = 0u64;
-
-        let mut chrom_rows: Vec<ChromOutputRow> = Vec::new();
-        // The traces: from every hit over the padded range under a trace pad, otherwise the
-        // groups every score read. Which fragments carry a trace is decided inside the window
-        // either way (`observed` below), so a fragment seen only in the pad keeps the empty
-        // trace of a never-observed one.
-        let padded =
-            padded_hits.map(|h| scan_groups(cid, h, lo_c - trace_pad_s, hi_c + trace_pad_s));
-        let (t_groups, t_group_im, t_grid, t_width) = match &padded {
-            Some((g, gi, gr, w)) => (g, &gi[..], &gr[..], *w),
-            None => (&groups, &group_im[..], &grid[..], width),
-        };
-
-        // Emit chromatograms. When emit_window_grid is set, each fragment is sampled
-        // on the full isolation-window scan grid (all scans of the covering window(s)
-        // within the RT window), with 0.0 where the fragment is absent, so the elution
-        // profile drops to zero between peaks (correct boundary calling downstream).
-        //
-        // The traces are read straight off the scan groups. In grid mode `groups` IS the
-        // grid (it was rebuilt on it above, one entry per grid RT in the same order), so a
-        // fragment's grid-sampled trace is its value in each group, and the RT axis is the
-        // grid itself and the same for every fragment and for the MS1 XICs below: one
-        // conversion instead of one per fragment. That replaces a `HashMap<u16,
-        // Vec<(f64, f32)>>` over the whole candidate plus a `HashMap<u64, f32>` per
-        // fragment, and produces the same values in the same order.
-        let mut observed = FragSet::default();
-        for i in 0..groups.len() {
-            for f in groups.frags(i) {
-                observed.insert(f);
-            }
-        }
-        // Pad points on the f32 window bound are stored just outside it (`trace_rt`).
-        let is_padded = padded.is_some();
-        let grid_rt: Vec<f32> = t_grid
-            .iter()
-            .map(|&r| trace_rt(r, lo_c, hi_c, is_padded))
-            .collect();
-        // Emit a row for EVERY predicted transition so the feature families see the
-        // full predicted set (a missing strong ion is penalized). An OBSERVED
-        // fragment carries its grid-sampled (or sorted) trace; a NEVER-OBSERVED one
-        // carries an EMPTY trace, NOT a grid-length zero vector. The empty trace
-        // still yields obs_apex = 0 downstream, and keeps the total chromatogram
-        // list-value count down (a grid-length zero per absent fragment would
-        // bloat it needlessly; the column itself is now a 64-bit LargeList, so the
-        // old ~2.1B 32-bit offset ceiling no longer applies).
-        // obs m/z falls back to theoretical; harmless since mass-accuracy counts
-        // only fragments with obs_apex > 0.
-        for fi in 0..fmzs.len() {
-            let frag = fi as u16;
-            let (sm, sw) = wsum[fi];
-            let obs_mz = if sw > 0.0 { sm / sw } else { fmzs[fi] as f64 };
-            // A grid row retrace rebuilds from the raw events keeps its axis and gets zeros:
-            // decided first, so its values are never read. The decision reads the row's
-            // identity only (its grid axis is never empty), so the row is the one reading
-            // then zeroing wrote. Sparse rows take the check below.
-            let skeleton_grid = observed.contains(frag)
-                && !t_grid.is_empty()
-                && p.retrace_skeleton.is_some_and(|k| {
-                    k.zeroes(
-                        true,
-                        c.precursor_mz,
-                        skel_centre,
-                        fmzs[fi] as f64,
-                        lib.frag_name_str(fnames[fi]),
-                        fints[fi],
-                    )
-                });
-            let (rts, mut ints): (Vec<f32>, Vec<f32>) = if !observed.contains(frag) {
-                (Vec::new(), Vec::new()) // absent predicted transition
-            } else if skeleton_grid {
-                (grid_rt.clone(), vec![0.0; t_groups.len()])
-            } else if !t_grid.is_empty() {
-                (
-                    grid_rt.clone(),
-                    (0..t_groups.len())
-                        .map(|i| t_groups.or_zero(i, frag))
-                        .collect(),
-                )
-            } else {
-                // Sparse mode: the groups are already ascending in RT, so the trace is
-                // the fragment's entries read in group order -- what the per-fragment
-                // vector held before its (already-sorted) stable sort.
-                let mut rts: Vec<f32> = Vec::new();
-                let mut ints: Vec<f32> = Vec::new();
-                for i in 0..t_groups.len() {
-                    if let Some(v) = t_groups.get(i, frag) {
-                        rts.push(trace_rt(t_groups.rt(i), lo_c, hi_c, is_padded));
-                        ints.push(v);
-                    }
-                }
-                (rts, ints)
-            };
-            // The per-point 1/K0, parallel to `ints` and read in the same group order in
-            // both modes: the 1/K0 of the hit each intensity came from, and +0.0 wherever the
-            // trace is +0.0 (an absent fragment in grid mode, or a hit of zero intensity), so
-            // the v2 trim of the trace loses no 1/K0 and both layouts decode to the same list.
-            // Empty for a never-observed fragment, as its trace is, and without `chrom_im`.
-            let mut ims: Vec<f32> = if !chrom_im || !observed.contains(frag) {
-                Vec::new()
-            } else if skeleton_grid {
-                vec![0.0; t_groups.len()]
-            } else {
-                let im_of = |gi: usize, v: f32| -> f32 {
-                    if v.to_bits() == 0 {
-                        0.0
-                    } else {
-                        t_group_im[gi * t_width + fi] as f32 * 1e-4
-                    }
-                };
-                if !t_grid.is_empty() {
-                    (0..t_groups.len())
-                        .map(|gi| im_of(gi, t_groups.or_zero(gi, frag)))
-                        .collect()
-                } else {
-                    (0..t_groups.len())
-                        .filter_map(|gi| t_groups.get(gi, frag).map(|v| im_of(gi, v)))
-                        .collect()
-                }
-            };
-            // A row retrace rebuilds from the raw events keeps its axis and gets zeros: the
-            // centroid values would be decoded only to be replaced.
-            if skeleton_grid {
-                skel_rows += 1;
-            } else if let Some(k) = p.retrace_skeleton {
-                let name = lib.frag_name_str(fnames[fi]);
-                if k.zeroes(
-                    !rts.is_empty(),
-                    c.precursor_mz,
-                    skel_centre,
-                    fmzs[fi] as f64,
-                    name,
-                    fints[fi],
-                ) {
-                    ints.iter_mut().for_each(|x| *x = 0.0);
-                    ims.iter_mut().for_each(|x| *x = 0.0);
-                    skel_rows += 1;
-                }
-            }
-            chrom_rows.push((
-                cid,
-                // Fragment names are interned in the library (a u16 dictionary id per
-                // fragment instead of a String); materialise the String only here, for
-                // the emitted chromatogram row.
-                lib.frag_name_str(fnames[fi]).to_string(),
-                fmzs[fi] as f64,
-                obs_mz,
-                fints[fi],
-                rts,
-                ints,
-                ims,
-            ));
-        }
-
-        // MS1 isotope XICs (mono/+1/+2) sampled on the same scan grid as the
-        // fragments, so the features stage can correlate the MS1 precursor
-        // envelope against the MS2 fragments over the elution peak (DIA-NN
-        // Ms1.Profile.Corr class). Grid mode only; nearest MS1 scan per grid RT.
-        if !ms1_scans.is_empty() && !t_grid.is_empty() {
-            let sp = ISOTOPE_SPACING / c.charge as f64;
-            let tol = prec_tol(p.cfg);
-            // The MS1 scan nearest each grid point, the same for the three isotopes.
-            let mut js: Option<Vec<usize>> = None;
-            for (nm, dmz) in [("ms1_mono", 0.0), ("ms1_iso1", sp), ("ms1_iso2", 2.0 * sp)] {
-                let lib_mz = c.precursor_mz + dmz;
-                let mz = lib_mz * p.cfg.ms1_shift();
-                // A row the retrace skeleton zeroes is rebuilt by retrace from the raw events
-                // and its centroid values are never read, so they are not summed: the MS1
-                // reads of these XICs were about half of extract's busy time on a HYE
-                // diaPASEF run (gdb samples in `ms1_near`), every one of them then zeroed.
-                // The decision reads the row's identity only, never its values, so the
-                // table is the one the summing-then-zeroing wrote.
-                let skeleton = p
-                    .retrace_skeleton
-                    .is_some_and(|k| k.zeroes(true, c.precursor_mz, skel_centre, mz, nm, 0.0));
-                let ints: Vec<f32> = if skeleton {
-                    skel_rows += 1;
-                    vec![0.0; t_grid.len()]
-                } else {
-                    let js = js.get_or_insert_with(|| {
-                        t_grid.iter().map(|&r| nearest_index(&ms1_rts, r)).collect()
-                    });
-                    ms1_xic(ms1_scans, js, p.cfg.ms1_scan_halfwidth, mz, tol)
-                };
-                // The MS1 XICs carry no per-point 1/K0. With the list written every row's list is
-                // as long as its trace, so these hold +0.0, "no 1/K0", at every point.
-                let ims: Vec<f32> = if chrom_im {
-                    vec![0.0; ints.len()]
-                } else {
-                    Vec::new()
-                };
-                chrom_rows.push((cid, nm.to_string(), mz, mz, 0.0, grid_rt.clone(), ints, ims));
-            }
-        }
-
-        // `extract.q1_traces`: the same rows on Q1 cycles (`chromatograms_q1.parquet`), from the
-        // groups the traces read (padded or not), with each fragment's Q1 class at the row's
-        // apex. The weights come from the candidate's calibrated model at its predicted
-        // retention time; a candidate whose grid is not in the sweep (none on a regular sweep)
-        // writes no cycle rows and is counted.
-        let (mut chrom_q1, mut chrom_q1_class): (Vec<ChromOutputRow>, Vec<f32>) =
-            (Vec::new(), Vec::new());
-        if let (true, Some(x)) = (q1t, q1f_ctx.as_ref()) {
-            let (fm, fi, fnm) = lib.cand_frags(cid);
-            let mzs: Vec<f64> = fm.iter().map(|&v| v as f64).collect();
-            let preds: Vec<f64> = fi.iter().map(|&v| v as f64).collect();
-            let zs: Vec<i32> = fnm
-                .iter()
-                .map(|&n| q1frag::frag_charge_of(lib.frag_name_str(n)))
-                .collect();
-            let rc = rt_cal[cid as usize];
-            let rt_ref = if rc.is_finite() && rc > 0.0 {
-                rc
-            } else {
-                0.5 * (lo_c + hi_c)
-            };
-            let cw = q1frag::CandQ1::new(
-                x.model,
-                c.precursor_mz,
-                c.charge,
-                rt_ref,
-                &mzs,
-                &zs,
-                &preds,
-                &|mz| mass_off.factor_at(mz),
-            );
-            match cycle_groups(t_groups, scans, x.grid, c.precursor_mz, &cw, x.model) {
-                Some(cg) => {
-                    let crt: Vec<f32> = cg
-                        .rt
-                        .iter()
-                        .map(|&r| trace_rt(r, lo_c, hi_c, is_padded))
-                        .collect();
-                    let cls = q1f_out.as_ref().map(|r| &r.class);
-                    for fi in 0..fmzs.len() {
-                        let frag = fi as u16;
-                        let (sm, sw) = wsum[fi];
-                        let obs_mz = if sw > 0.0 { sm / sw } else { fmzs[fi] as f64 };
-                        let (rts, ints): (Vec<f32>, Vec<f32>) = if observed.contains(frag) {
-                            (
-                                crt.clone(),
-                                (0..cg.groups.len())
-                                    .map(|i| cg.groups.or_zero(i, frag))
-                                    .collect(),
-                            )
-                        } else {
-                            (Vec::new(), Vec::new())
-                        };
-                        chrom_q1.push((
-                            cid,
-                            lib.frag_name_str(fnames[fi]).to_string(),
-                            fmzs[fi] as f64,
-                            obs_mz,
-                            fints[fi],
-                            rts,
-                            ints,
-                            Vec::new(),
-                        ));
-                        chrom_q1_class
-                            .push(cls.and_then(|v| v.get(fi).copied()).unwrap_or(f32::NAN));
-                    }
-                    if !ms1_scans.is_empty() {
-                        let sp = ISOTOPE_SPACING / c.charge as f64;
-                        let tol = prec_tol(p.cfg);
-                        let js: Vec<usize> =
-                            cg.rt.iter().map(|&r| nearest_index(&ms1_rts, r)).collect();
-                        for (nm, dmz) in
-                            [("ms1_mono", 0.0), ("ms1_iso1", sp), ("ms1_iso2", 2.0 * sp)]
-                        {
-                            let lib_mz = c.precursor_mz + dmz;
-                            let mz = lib_mz * p.cfg.ms1_shift();
-                            let ints = ms1_xic(ms1_scans, &js, p.cfg.ms1_scan_halfwidth, mz, tol);
-                            chrom_q1.push((
-                                cid,
-                                nm.to_string(),
-                                mz,
-                                mz,
-                                0.0,
-                                crt.clone(),
-                                ints,
-                                Vec::new(),
-                            ));
-                            chrom_q1_class.push(f32::NAN);
-                        }
-                    }
-                }
-                None => {
-                    q1t_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-        }
-
-        // Top-K peak retention (opt-in; sensitivity_plan P1.1/P1.2). Enumerate peak
-        // groups over the per-scan distinct-fragment COUNT profile (co-eluting
-        // breadth, interference-resistant per the intensity-is-chimeric argument),
-        // ranked by breadth-area. The PSM above still carries the selected apex, so
-        // FDR is unchanged; these are extra candidate peaks for an offline peak-
-        // selection model. Empty for K=1 (the default).
-        let peaks: Vec<(u8, f64, f64, f64, f64, f64)> =
-            if p.cfg.retain_top_peaks > 1 && !groups.is_empty() {
-                let count_prof: Vec<f32> = counts.iter().map(|&c| c as f32).collect();
-                crate::peaks::enumerate_peaks(&count_prof, p.cfg.retain_top_peaks, 1.0 / 3.0, 0.1)
-                    .into_iter()
-                    .map(|pk| {
-                        (
-                            pk.rank as u8,
-                            groups.rt(pk.apex_idx),
-                            groups.rt(pk.start_idx),
-                            groups.rt(pk.end_idx),
-                            counts[pk.apex_idx] as f64,
-                            pk.area as f64,
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-        // Spectrum-centric NNLS demixing at the selected apex (D2). Non-destructive:
-        // emits interference-corrected features only. Gated; zero when off.
-        //
-        // Filled in a second pass below, not here: the whole problem is a function of
-        // the apex SCAN, so solving it inside this per-candidate loop re-probed every
-        // peak of that scan and re-ran the NNLS once per candidate sharing it.
-        let (deconv_explained, deconv_active, deconv_share, deconv_collin, deconv_shadow) =
-            (0.0, 0.0, 0.0, 0.0, 0.0);
-
-        let rank0 = CandOut {
-            cid,
-            peak_rank: 0, // selected apex; ranks >= 1 added when promote_top_peaks > 1
-            apex_rt: row_apex_rt,
-            apex_int: row_apex_sum,
-            n_match: n_distinct as i32,
-            corun: best_run as i32,
-            npred: fmzs0.len() as i32,
-            calrt: rt_cal[cid as usize],
-            win_lo: rt_lo[cid as usize],
-            win_hi: rt_hi[cid as usize],
-            mz: c.precursor_mz,
-            contested: contested_val,
-            contested_count_frac,
-            apportioned_frac,
-            z: c.charge,
-            label: if c.is_decoy { "decoy" } else { "target" }.to_string(),
-            base: c.base_peptide_id,
-            pform: c.peptidoform.to_string(),
-            prot: c.protein.to_string(),
-            irt: c.predicted_irt,
-            ms1_m1: row_ms1.0,
-            ms1_mono: row_ms1.1,
-            ms1_i1: row_ms1.2,
-            ms1_i2: row_ms1.3,
-            ms1_mono_ppm: ms1_mono_ppm_at(row_apex_rt),
-            gate_apex: gate_apex as f32,
-            gate_peak_spectral: gate_peak_spectral as f32,
-            gate_coelution: gate_coelution as f32,
-            gate_spectral_entropy: gate_spectral_entropy as f32,
-            gate_window_mean: gate_window_mean as f32,
-            deconv_explained: deconv_explained as f32,
-            deconv_active: deconv_active as f32,
-            deconv_share: deconv_share as f32,
-            deconv_collin: deconv_collin as f32,
-            deconv_shadow: deconv_shadow as f32,
-            im: im0,
-            q1f: q1f_out,
-            chrom: chrom_rows,
-            chrom_q1,
-            chrom_q1_class,
-            peaks,
-        };
-        skeleton_rows.fetch_add(skel_rows, std::sync::atomic::Ordering::Relaxed);
-        if p.cfg.promote_top_peaks <= 1 || groups.is_empty() {
-            return vec![rank0];
-        }
-        // Promote alternate chromatographic peaks (#7). Enumerate on the same
-        // distinct-fragment COUNT profile as the diagnostic peaks (breadth of
-        // co-elution, interference-resistant), exclude the envelope holding the
-        // selected apex, gate each candidate peak by area fraction + apex-RT
-        // separation + matched-fragment floor, and emit up to promote_top_peaks - 1
-        // extra records. Each shares the candidate's chromatograms (emitted once on
-        // rank 0, looked up by candidate_id downstream) and re-slices only its own
-        // apex-dependent scalars + MS1; the features stage recomputes peak-shape and
-        // co-elution features from the shared chrom windowed to each row's own apex.
-        let count_prof: Vec<f32> = counts.iter().map(|&c| c as f32).collect();
-        let alt_peaks =
-            crate::peaks::enumerate_peaks(&count_prof, p.cfg.promote_top_peaks, 1.0 / 3.0, 0.1);
-        // Reference area for the area gate: the enumerated envelope holding the
-        // selected apex (0 disables the area gate if the apex is not a counted peak).
-        let rank0_area = apex_gi
-            .and_then(|gi| {
-                alt_peaks
-                    .iter()
-                    .find(|pk| pk.start_idx <= gi && gi <= pk.end_idx)
-            })
-            .map(|pk| pk.area as f64)
-            .unwrap_or(0.0);
-        let mut out = vec![rank0];
-        let mut rank: u8 = 1;
-        for pk in &alt_peaks {
-            if out.len() >= p.cfg.promote_top_peaks {
-                break;
-            }
-            // Exclude the envelope containing the selected apex (rank 0).
-            if let Some(gi) = apex_gi {
-                if pk.start_idx <= gi && gi <= pk.end_idx {
-                    continue;
-                }
-            }
-            let alt_apex_rt = groups.rt(pk.apex_idx);
-            if (alt_apex_rt - apex_rt).abs() < p.cfg.alt_peak_min_separation_s {
-                continue;
-            }
-            if rank0_area > 0.0 && (pk.area as f64) < p.cfg.alt_peak_min_area_frac * rank0_area {
-                continue;
-            }
-            // Distinct fragments across the alternate envelope: the size of the union of
-            // its groups' fragment sets.
-            let alt_distinct = groups.count_union(pk.start_idx, pk.end_idx);
-            if alt_distinct < p.cfg.presence_min_matched.max(1) {
-                continue;
-            }
-            let alt_apex_int: f32 = groups.sum(pk.apex_idx);
-            let (a_m1, a_mono, a_i1, a_i2) = ms1_at(alt_apex_rt);
-            let a_q1f = q1f_row(q1f_at(alt_apex_rt).as_ref());
-            out.push(CandOut {
-                cid,
-                peak_rank: rank,
-                apex_rt: alt_apex_rt,
-                apex_int: alt_apex_int,
-                n_match: alt_distinct as i32,
-                corun: best_run as i32,
-                npred: fmzs0.len() as i32,
-                calrt: rt_cal[cid as usize],
-                win_lo: rt_lo[cid as usize],
-                win_hi: rt_hi[cid as usize],
-                mz: c.precursor_mz,
-                contested: contested_val,
-                contested_count_frac,
-                apportioned_frac,
-                z: c.charge,
-                label: if c.is_decoy { "decoy" } else { "target" }.to_string(),
-                base: c.base_peptide_id,
-                pform: c.peptidoform.to_string(),
-                prot: c.protein.to_string(),
-                irt: c.predicted_irt,
-                ms1_m1: a_m1,
-                ms1_mono: a_mono,
-                ms1_i1: a_i1,
-                ms1_i2: a_i2,
-                ms1_mono_ppm: ms1_mono_ppm_at(alt_apex_rt),
-                gate_apex: gate_apex as f32,
-                gate_peak_spectral: gate_peak_spectral as f32,
-                gate_coelution: gate_coelution as f32,
-                gate_spectral_entropy: gate_spectral_entropy as f32,
-                gate_window_mean: gate_window_mean as f32,
-                // Demix is a rank-0 apex feature; alternate peaks carry 0.
-                deconv_explained: 0.0,
-                deconv_active: 0.0,
-                deconv_share: 0.0,
-                deconv_collin: 0.0,
-                deconv_shadow: 0.0,
-                im: im_at(alt_apex_rt),
-                q1f: a_q1f,
-                chrom: Vec::new(), // shared per-candidate via the rank-0 row
-                chrom_q1: Vec::new(),
-                chrom_q1_class: Vec::new(),
-                peaks: Vec::new(),
-            });
-            rank += 1;
-        }
-        out
-    };
-
-    // Process candidates in cid-ordered chunks: each chunk is parallel over its candidates
-    // and, once collected (order-preserving), appended serially -- PSM scalars to the column
-    // Vecs, chromatogram rows to a parquet writer running on its own thread. Output order is
-    // exactly the old "collect everything, then flatten" order, but a chunk's trace payload
-    // is freed as soon as it is encoded, instead of every trace of the run (plus a second
-    // copy in the Arrow builders) being resident at one final write. The bounded channel
-    // keeps at most a few chunks in flight between the extraction threads and the encoder.
-    let mut n_accepted = 0u64;
-    // The per-fragment Q1 decisions written (`extract.q1_fragments`): fragments by class, and
-    // the rows whose apex `retrace.q1_repick` moved.
-    let mut q1f_classes = [0u64; 3];
-    let mut q1f_moved = 0u64;
-    // Candidates that had at least one hit; counted as they are flushed on the streamed
-    // path, where no whole-run accumulator exists to size.
-    let mut n_materialized = 0u64;
-    // Trace payload accounting: what one chunk holds between extraction and encoding is
-    // the whole point of the incremental writer, so record the largest chunk alongside
-    // the run total that the old "accumulate everything, then write" path held at once.
-    let mut chrom_bytes_total = 0usize;
-    let mut chrom_bytes_max_chunk = 0usize;
-    // Top-K retained peaks (opt-in; empty for K=1).
-    let (mut pk_cid, mut pk_rank): (Vec<u32>, Vec<i32>) = (Vec::new(), Vec::new());
-    let (mut pk_apex, mut pk_start, mut pk_end): (Vec<f64>, Vec<f64>, Vec<f64>) =
-        (Vec::new(), Vec::new(), Vec::new());
-    let (mut pk_ev, mut pk_area): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
-    // The chromatogram writer runs on its own thread and cannot borrow the library, so the
-    // band's offset travels with the chunks.
+    let mut psms = PsmStream::new(p.out_psms, false, lib.global_offset, has_im, hash_outputs);
     let chrom_offset = lib.global_offset;
-    // Writer-side timing (P0 instrumentation, log lines only): how long the extraction
-    // side sat blocked in `tx.send` because both channel slots were full, against how long
-    // the writer thread spent encoding. A large blocked time with a writer busy for most of
-    // the stage means the serial encoder bounds extract; a small one means it does not.
-    let mut chrom_send_blocked = std::time::Duration::ZERO;
-    let mut chrom_chunks_sent = 0u64;
-    // The streamed path's largest hand-off backlog over every batch (`HitBacklog`).
-    let mut hit_backlog: Option<HitBacklog> = None;
-    let (chrom_w, q1t_w) = std::thread::scope(|sc| -> Result<_> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Col>>(2);
-        // `extract.q1_traces`: the cycle-trace table's writer, on a thread of its own.
-        let (qtx, qrx) = std::sync::mpsc::sync_channel::<Vec<Col>>(2);
-        let q1t_thread = q1t_writer.map(|w0| {
-            sc.spawn(move || -> Result<TableWriter> {
-                let mut w = w0;
-                for cols in qrx {
-                    w.write_cols(cols)?;
-                }
-                Ok(w)
-            })
-        });
-        // The writer is handed back unclosed: whether the table is published depends on
-        // how the loop ended (`close_chromatograms`), which only this side knows.
-        let writer = sc.spawn(move || -> Result<(TableWriter, std::time::Duration)> {
-            let mut w = chrom_writer;
-            let mut busy = std::time::Duration::ZERO;
-            for cols in rx {
-                let t = Instant::now();
-                w.write_cols(cols)?;
-                busy += t.elapsed();
-            }
-            Ok((w, busy))
-        });
-        // One flush of finished candidates: score them in parallel, append their PSM
-        // rows, and hand their chromatogram rows to the writer thread. Called once per
-        // window batch on the streamed path and once on the eager paths, so the code
-        // that produces a row is the same either way. Returns false when the writer has
-        // gone away; its error surfaces at the join below.
-        let mut emit_batch = |mut cand_hits: Vec<(u32, &mut [Hit])>| -> bool {
-            for chunk in cand_hits.chunks_mut(CAND_CHUNK) {
-                let outs: Vec<Vec<CandOut>> = chunk
-                    .par_iter_mut()
-                    .map(|(cid, hits)| per_candidate(*cid, hits))
-                    .collect();
-                let mut ch = ChromChunk::default();
-                let mut chq = ChromChunk::default();
-                for mut r in outs.into_iter().flatten() {
-                    n_accepted += 1;
-                    let rcid = r.cid;
-                    for (rank, apex, start, end, ev, area) in &r.peaks {
-                        pk_cid.push(rcid);
-                        pk_rank.push(*rank as i32);
-                        pk_apex.push(*apex);
-                        pk_start.push(*start);
-                        pk_end.push(*end);
-                        pk_ev.push(*ev);
-                        pk_area.push(*area);
-                    }
-                    if let Some(q) = &r.q1f {
-                        for &c in &q.class {
-                            if let Some(n) = q1f_classes.get_mut(c as usize) {
-                                *n += 1;
-                            }
-                        }
-                        if q.moved_s != 0.0 {
-                            q1f_moved += 1;
-                        }
-                    }
-                    let chrom = std::mem::take(&mut r.chrom);
-                    let chrom_q1 = std::mem::take(&mut r.chrom_q1);
-                    let chrom_q1_class = std::mem::take(&mut r.chrom_q1_class);
-                    if let Err(e) = psms.push(r, p.cfg) {
-                        psms_err = Some(e);
-                        return false;
-                    }
-                    // The cycle rows, in the sidecar's layout.
-                    let qrows = &mut chq.rows;
-                    for ((cc, nm, fmz, omz, pint, rt, it, _), cl) in
-                        chrom_q1.into_iter().zip(chrom_q1_class)
-                    {
-                        qrows.cid.push(cc);
-                        qrows.name.push(nm);
-                        qrows.frag_mz.push(fmz);
-                        qrows.frag_obs_mz.push(omz);
-                        qrows.predicted_intensity.push(pint);
-                        qrows.q1_class.push(cl);
-                        if chrom_layout == crate::chromatograms::Layout::V2 {
-                            match q1t_encoder.encode(cc, rt, it) {
-                                Ok(e) => {
-                                    qrows.rt.push(e.rt);
-                                    qrows.intensity.push(e.intensity);
-                                    qrows.trace_offset.push(e.trace_offset);
-                                    qrows.trace_len.push(e.trace_len);
-                                }
-                                Err(e) => {
-                                    psms_err = Some(e);
-                                    return false;
-                                }
-                            }
-                        } else {
-                            qrows.rt.push(rt);
-                            qrows.intensity.push(it);
-                        }
-                    }
-                    let rows = &mut ch.rows;
-                    for (cc, nm, fmz, omz, pint, rt, it, im) in chrom {
-                        rows.cid.push(cc);
-                        rows.name.push(nm);
-                        rows.frag_mz.push(fmz);
-                        rows.frag_obs_mz.push(omz);
-                        rows.predicted_intensity.push(pint);
-                        if chrom_layout == crate::chromatograms::Layout::V2 {
-                            // The band-local id: the offset is added to every row alike,
-                            // so it cannot change which rows share a candidate. With the
-                            // per-point 1/K0 it is cut to the run its trace keeps;
-                            // `encode_im(.., None)` is `encode`.
-                            let im = chrom_im.then_some(im);
-                            match chrom_encoder.encode_im(cc, rt, it, im) {
-                                Ok(e) => {
-                                    rows.rt.push(e.rt);
-                                    rows.intensity.push(e.intensity);
-                                    rows.trace_offset.push(e.trace_offset);
-                                    rows.trace_len.push(e.trace_len);
-                                    if chrom_im {
-                                        rows.im.push(e.im);
-                                    }
-                                }
-                                // A row the encoder refuses stops the loop like a failed
-                                // psms write, and the table is abandoned the same way.
-                                Err(e) => {
-                                    psms_err = Some(e);
-                                    return false;
-                                }
-                            }
-                        } else {
-                            rows.rt.push(rt);
-                            rows.intensity.push(it);
-                            if chrom_im {
-                                rows.im.push(im);
-                            }
-                        }
-                    }
-                }
-                let r = &ch.rows;
-                let chunk_bytes = r.trace_bytes()
-                    + crate::memlog::bytes_of(&r.cid)
-                    + crate::memlog::bytes_of(&r.frag_mz)
-                    + crate::memlog::bytes_of(&r.frag_obs_mz)
-                    + crate::memlog::bytes_of(&r.predicted_intensity)
-                    + crate::memlog::bytes_of(&r.trace_offset)
-                    + crate::memlog::bytes_of(&r.trace_len)
-                    + r.name.iter().map(|s| s.len()).sum::<usize>();
-                chrom_bytes_total += chunk_bytes;
-                chrom_bytes_max_chunk = chrom_bytes_max_chunk.max(chunk_bytes);
-                // Hand the chunk's chromatogram rows to the writer thread. A send error means
-                // the writer failed; its error surfaces at the join below. The columns are
-                // built before the clock starts, so the timer holds only the wait for a
-                // free channel slot.
-                if q1t {
-                    let qcols = chq.cols(chrom_offset, chrom_layout, false, true);
-                    if qtx.send(qcols).is_err() {
-                        return false;
-                    }
-                }
-                let cols = ch.cols(chrom_offset, chrom_layout, chrom_im, false);
-                let t_send = Instant::now();
-                let sent = tx.send(cols);
-                chrom_send_blocked += t_send.elapsed();
-                chrom_chunks_sent += 1;
-                if sent.is_err() {
-                    return false;
-                }
-            }
-            true
-        };
+    let build_rt_scan = p.cfg.emit_demix_features || has_im;
 
-        // Streamed path: probe a batch of windows, then flush everything the next batch
-        // cannot touch. `acc_stream` therefore holds the hits of the windows in flight
-        // rather than the hits of the run. `chunk` is the reusable gather buffer the
-        // candidates are flushed through; it grows to one chunk's hits and is then reused,
-        // so the flat accumulator is never copied whole.
-        let mut acc_stream = HitAcc::default();
-        let mut chunk = HitStore::default();
-        let mut open_hits_max = 0usize;
-        let mut batch_hits_max = 0u64;
-        if let Some(groups) = stream_groups.as_ref() {
-            // Counting the flushed candidates here rather than inside `emit_batch` keeps
-            // the eager path below able to borrow `emit_batch` on its own.
-            let mut flush = |c: Vec<(u32, &mut [Hit])>| -> bool {
-                n_materialized += c.len() as u64;
-                emit_batch(c)
+    let skeleton_rows = std::sync::atomic::AtomicU64::new(0);
+    let support_moved = std::sync::atomic::AtomicU64::new(0);
+    let gate_score_moved = std::sync::atomic::AtomicU64::new(0);
+    let pk_path = format!("{}.peaks.parquet", p.out_psms);
+    let mut peak_stream =
+        (p.cfg.retain_top_peaks > 1).then(|| PeakStream::new(pk_path.clone(), chrom_offset));
+    let is_v2 = chrom_layout == crate::chromatograms::Layout::V2;
+    let q1f_active = q1f_grid.is_some();
+    let (frag_dict_charge, frag_dict_has_over_u8): (Vec<u8>, bool) = if q1f_active {
+        let mut charges = Vec::with_capacity(lib.frag_name_dict.len());
+        let mut over = false;
+        for s in &lib.frag_name_dict {
+            let z = q1frag::frag_charge_of(s);
+            if z > u8::MAX as i32 {
+                over = true;
+            }
+            charges.push(z.clamp(1, u8::MAX as i32) as u8);
+        }
+        (charges, over)
+    } else {
+        (Vec::new(), false)
+    };
+    let lib_frag_len = lib.frag_mz.len();
+    let stream_groups_len = stream_groups.as_ref().map_or(0, Vec::len);
+    let tw_groups_len = tw_groups_opt.as_ref().map_or(0, Vec::len);
+    let stream_bins_count = stream_bins.as_ref().map_or(0, |b| b.n_bins);
+    let mut n_materialized = 0u64;
+    let mut hit_backlog: Option<HitBacklog> = None;
+    let mut catalog_max_batch_bytes: Option<usize> = None;
+    let mut open_hits_max = 0usize;
+    let mut batch_hits_max = 0u64;
+
+    struct DriveArgs<'a> {
+        stream_groups: Option<&'a [WinGroup]>,
+        tw_groups: Option<&'a [WinGroup]>,
+        tw_reassign: bool,
+        tw_fidx: Option<&'a FragIndex>,
+        tw_claim_margin: f32,
+        stream_bins: Option<&'a LogBins>,
+        local_stats: &'a LocalIndexStats,
+        sibling_bands: usize,
+        in_flight: usize,
+        guard: Guard<'a>,
+        mass_off: &'a MassOffset,
+        frag_tol: f64,
+        restrict: Option<&'a CandMask>,
+        budget_hits: Option<f64>,
+        load_hits: &'a [f64],
+        prior: f64,
+        cand_ids: &'a [u32],
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drive_resident<S: Ms2Source + ?Sized>(
+        args: &DriveArgs<'_>,
+        scans: &S,
+        eval: &ExtractEvalCtx<'_, '_>,
+        state: &mut EmitState<'_>,
+        acc: &mut HashMap<u32, Vec<Hit>>,
+        contested: &mut HashMap<u32, Contested>,
+        acc_stream: &mut HitAcc,
+        chunk: &mut HitStore,
+        n_materialized: &mut u64,
+        hit_backlog: &mut Option<HitBacklog>,
+        open_hits_max: &mut usize,
+        batch_hits_max: &mut u64,
+    ) -> bool {
+        let mut stopped = false;
+        if let Some(groups) = args.stream_groups {
+            let bins = args
+                .stream_bins
+                .expect("the streamed path implies the fragindex geometry");
+            let mut flush = |mut c: Vec<(u32, &mut [Hit])>| -> bool {
+                *n_materialized += c.len() as u64;
+                emit_batch_with(state, eval, scans, &mut c)
             };
-            let step = groups_in_flight(p.cfg, has_im, win.library_fallback);
+            let mut scale = ScaleTracker::new(args.prior);
             let mut gi = 0usize;
-            // Matches collected per estimated match: under a memory budget assumed
-            // `FOOTPRINT_UNDERREAD` until a batch has measured it, then the most seen so far
-            // (never below 1, as the hit budget alone has always read it).
-            let prior = if memory.is_some() {
-                FOOTPRINT_UNDERREAD
-            } else {
-                1.0
-            };
-            let mut seen_scale: Option<f64> = None;
             let mut batch_no = 0usize;
             while gi < groups.len() {
-                let est_scale = seen_scale.unwrap_or(prior).max(1.0);
-                let upto = (gi + step).min(groups.len());
-                // Everything below the next batch's first candidate is final: windows are
-                // processed in ascending m/z and precursors are sorted by m/z, so no later
-                // window can add a hit below `bound`. Within the batch, `accumulate_groups`
-                // flushes each candidate sub-range as soon as every window has passed it,
-                // so the accumulator holds a sub-range of the band rather than the band.
+                let est_scale = scale.current();
+                let mut upto = (gi + args.in_flight).min(groups.len());
+                while upto < groups.len() && groups[upto].lo_cid == groups[gi].lo_cid {
+                    upto += 1;
+                }
                 let bound = groups.get(upto).map(|g| g.lo_cid).unwrap_or(u32::MAX);
-                let hits_before = local_stats.hits.load(std::sync::atomic::Ordering::Relaxed);
-                let (mut stopped, backlog) = accumulate_groups(
+                let hits_before = args
+                    .local_stats
+                    .hits
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let (mut stop, backlog) = accumulate_groups(
                     TaskProbe::Local {
-                        lib: &lib,
-                        bins: stream_bins
-                            .as_ref()
-                            .expect("the streamed path implies the fragindex geometry"),
-                        tol_ppm: frag_tol,
-                        stats: &local_stats,
+                        lib: eval.lib,
+                        bins,
+                        tol_ppm: args.frag_tol,
+                        stats: args.local_stats,
                     },
-                    p.sibling_bands,
+                    args.sibling_bands,
                     &groups[gi..upto],
                     scans,
-                    guard,
-                    &mass_off,
-                    p.cfg,
-                    restrict.as_ref(),
+                    args.guard,
+                    args.mass_off,
+                    eval.cfg,
+                    args.restrict,
                     bound,
-                    budget_hits.map(|hits| HitBudget {
-                        loads: &load_hits[gi..upto],
+                    args.budget_hits.map(|hits| HitBudget {
+                        loads: &args.load_hits[gi..upto],
                         hits: hits / est_scale,
                     }),
-                    &mut acc_stream,
-                    &mut chunk,
+                    acc_stream,
+                    chunk,
                     &mut flush,
                 );
-                let batch_hits =
-                    local_stats.hits.load(std::sync::atomic::Ordering::Relaxed) - hits_before;
-                // The estimate reads low on dense spectra (0.39 on one diaPASEF run), so the
-                // budget is read against the most matches per estimated match seen so far.
-                let est: f64 = load_hits[gi..upto].iter().sum();
-                if est > 0.0 {
-                    let r = batch_hits as f64 / est;
-                    seen_scale = Some(seen_scale.map_or(r, |s| s.max(r)));
-                }
-                // Under a budget, per batch, what the estimate said against what the probing
-                // collected, and the process's resident memory after it (Linux): what the
-                // budget planned against what it held.
+                let batch_hits = args
+                    .local_stats
+                    .hits
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    - hits_before;
+                let est: f64 = args.load_hits[gi..upto].iter().sum();
+                scale.observe(est, batch_hits);
                 batch_no += 1;
-                if budget_hits.is_some() {
+                if args.budget_hits.is_some() {
                     let mem = crate::sched::memory_reading();
                     let gib = |b: u64| format!("{:.2}", b as f64 / GIB);
                     info!(
@@ -7552,217 +13693,836 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                         windows = upto - gi,
                         estimated_hits = est.round() as u64,
                         hits = batch_hits,
-                        hit_budget = budget_hits.map_or(0, |h| (h / est_scale).round() as u64),
+                        hit_budget = args
+                            .budget_hits
+                            .map_or(0, |h| (h / est_scale).round() as u64),
                         rss_gib = mem.map_or("-".to_string(), |m| gib(m.resident)),
                         peak_rss_gib = mem.map_or("-".to_string(), |m| gib(m.peak)),
                         "extract: batch probed"
                     );
                 }
-                // Per batch at debug; the run's largest goes to the info line below.
                 debug!(
                     windows = %format!("{gi}..{upto}"),
                     backlog_high_water_bytes = backlog.high_water_bytes,
                     largest_store_bytes = backlog.largest_store_bytes,
                     "extract: finished hit stores waiting to be merged, this batch"
                 );
-                hit_backlog = Some(hit_backlog.unwrap_or_default().max(backlog));
+                *hit_backlog = Some(hit_backlog.unwrap_or_default().max(backlog));
                 gi = upto;
-                open_hits_max = open_hits_max.max(acc_stream.n_hits());
-                batch_hits_max = batch_hits_max.max(batch_hits);
-                // Candidates past the batch's own sub-range grid (a window of this batch
-                // can reach past the last window's range when the windows differ in width)
-                // are final too, and the sub-range loop cannot have reached them.
-                if !stopped
+                *open_hits_max = (*open_hits_max).max(acc_stream.n_hits());
+                *batch_hits_max = (*batch_hits_max).max(batch_hits);
+                if !stop
                     && flush_below(
                         &mut acc_stream.runs,
                         bound,
                         CAND_CHUNK,
                         false,
                         true,
-                        &mut chunk,
+                        chunk,
                         &mut flush,
                     )
                 {
-                    stopped = true;
+                    stop = true;
                 }
                 acc_stream.compact();
+                if stop {
+                    stopped = true;
+                    break;
+                }
+            }
+        } else if let Some(groups) = args.tw_groups {
+            // Batched two-pass windows (`EI-25`): process `in_flight` windows at a time and
+            // emit/drop finalized candidates `< bound` immediately after each batch.
+            let mut gi = 0usize;
+            let mut ready_cids: Vec<u32> = Vec::new();
+            while gi < groups.len() {
+                let mut upto = (gi + args.in_flight.max(1)).min(groups.len());
+                while upto < groups.len() && groups[upto].lo_cid == groups[gi].lo_cid {
+                    upto += 1;
+                }
+                let bound = groups.get(upto).map(|g| g.lo_cid).unwrap_or(u32::MAX);
+                let (a, c) = extract_twopass_windows(
+                    args.tw_fidx,
+                    eval.lib,
+                    scans,
+                    &groups[gi..upto],
+                    args.guard,
+                    &eval.win.rt_cal,
+                    eval.ms1_scans,
+                    eval.ms1_rts,
+                    args.mass_off,
+                    args.frag_tol,
+                    eval.cfg,
+                    args.restrict,
+                    args.tw_reassign,
+                    args.tw_claim_margin,
+                );
+                for (cid, hits) in a {
+                    match acc.entry(cid) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(hits);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut o) => {
+                            o.get_mut().extend(hits);
+                        }
+                    }
+                }
+                for (cid, s) in c {
+                    let e = contested.entry(cid).or_default();
+                    e.won += s.won;
+                    e.lost += s.lost;
+                    e.n_won += s.n_won;
+                    e.n_lost += s.n_lost;
+                    e.apportioned += s.apportioned;
+                }
+                ready_cids.clear();
+                ready_cids.extend(acc.keys().copied().filter(|&cid| cid < bound));
+                ready_cids.sort_unstable();
+                *n_materialized += ready_cids.len() as u64;
+                {
+                    let tp_eval = ExtractEvalCtx {
+                        contested: &*contested,
+                        ..*eval
+                    };
+                    let mut i = 0usize;
+                    while i < ready_cids.len() {
+                        let end = (i + CAND_CHUNK).min(ready_cids.len());
+                        chunk.clear();
+                        for &cid in &ready_cids[i..end] {
+                            let hits = acc.remove(&cid).expect("id came from the map");
+                            chunk.push_segment(cid, &hits);
+                        }
+                        i = end;
+                        let mut slices = chunk.slices_mut();
+                        if !emit_batch_with(state, &tp_eval, scans, &mut slices) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                }
+                contested.retain(|&cid, _| cid >= bound);
+                gi = upto;
                 if stopped {
                     break;
                 }
             }
-            crate::memlog::report(
-                "extract hit accumulator (streamed)",
-                &[
-                    (
-                        "largest_open_payload",
-                        open_hits_max * std::mem::size_of::<Hit>(),
-                    ),
-                    (
-                        "largest_handoff_backlog",
-                        hit_backlog.unwrap_or_default().high_water_bytes,
-                    ),
-                ],
-            );
-            info!(
-                materialized = n_materialized,
-                windows = groups.len(),
-                windows_in_flight = step,
-                "extract: candidates with evidence"
-            );
-            {
-                use std::sync::atomic::Ordering::Relaxed;
-                info!(
-                    tasks = local_stats.tasks.load(Relaxed),
-                    index_builds = local_stats.builds.load(Relaxed),
-                    hits = local_stats.hits.load(Relaxed),
-                    largest_batch_hits = batch_hits_max,
-                    postings = local_stats.postings.load(Relaxed),
-                    library_fragments = lib.frag_mz.len(),
-                    largest_task_index_bytes = local_stats.largest_bytes.load(Relaxed),
-                    bins = stream_bins.as_ref().map(|b| b.n_bins).unwrap_or(0),
-                    "extract: task-local fragment indexes"
-                );
+            if !stopped {
+                acc.clear();
+                acc.shrink_to_fit();
+                contested.clear();
+                contested.shrink_to_fit();
             }
         } else {
-            // Eager paths: move each chunk of candidates out of the whole-run
-            // `HashMap<u32, Vec<Hit>>` into the CSR buffer in ascending id order, freeing
-            // the map's per-candidate vectors as they are consumed, so the flat copy never
-            // coexists with the whole map.
             let mut i = 0usize;
-            while i < cand_ids.len() {
-                let end = (i + CAND_CHUNK).min(cand_ids.len());
+            while i < args.cand_ids.len() {
+                let end = (i + CAND_CHUNK).min(args.cand_ids.len());
                 chunk.clear();
-                for &cid in &cand_ids[i..end] {
+                for &cid in &args.cand_ids[i..end] {
                     let hits = acc.remove(&cid).expect("id came from the map");
                     chunk.push_segment(cid, &hits);
                 }
                 i = end;
-                if !emit_batch(chunk.slices_mut()) {
+                let mut slices = chunk.slices_mut();
+                if !emit_batch_with(state, eval, scans, &mut slices) {
+                    stopped = true;
                     break;
                 }
             }
+            acc.clear();
+            acc.shrink_to_fit();
         }
-        // A final empty chunk fixes the schema when no candidate was accepted at all. Not
-        // after a failed psms_extracted write, whose table is abandoned below.
-        if psms_err.is_none() {
-            let _ = tx.send(ChromChunk::default().cols(0, chrom_layout, chrom_im, false));
-            if q1t {
-                let _ = qtx.send(ChromChunk::default().cols(0, chrom_layout, false, true));
-            }
-        }
-        drop(tx);
-        drop(qtx);
-        let (w, writer_busy) = writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("chromatogram writer thread panicked"))??;
-        // The cycle-trace table is published (or abandoned) exactly as the chromatograms are.
-        let qw = match q1t_thread {
-            Some(h) => Some(
-                h.join()
-                    .map_err(|_| anyhow::anyhow!("cycle-trace writer thread panicked"))??,
-            ),
-            None => None,
-        };
-        // Neither is published here (`close_chromatograms`): after a failed psms_extracted
-        // write both are dropped unclosed.
-        if let Some(e) = psms_err.take() {
-            return Err(e);
-        }
-        crate::memlog::report(
-            "extract chromatogram traces",
-            &[
-                ("largest_chunk_in_flight", chrom_bytes_max_chunk),
-                ("run_total_streamed", chrom_bytes_total),
-            ],
-        );
-        info!(
-            chunks = chrom_chunks_sent,
-            send_blocked_ms = chrom_send_blocked.as_millis() as u64,
-            writer_busy_ms = writer_busy.as_millis() as u64,
-            "extract: chromatogram writer"
-        );
-        Ok((w, qw))
-    })?;
-
-    // Spectrum-centric NNLS demixing (D2), second pass: solve ONCE PER APEX SCAN.
-    //
-    // The design matrix, the observed vector and the NNLS solution depend only on the apex
-    // scan; the candidate id merely selects a column. Solving inside the per-candidate loop
-    // above therefore re-probed every peak of a scan, and re-ran the NNLS, once for every
-    // candidate that apexed in it -- on a wide-window run that is a second full pass over
-    // the spectra. Grouping by resolved scan index collapses it to one solve per scan.
-    //
-    // Exactly the same numbers as the per-candidate version: `demix_solve_scan` reproduces
-    // the assembly verbatim, `demix_features_for` reproduces the per-candidate reads, and
-    // the group key is the same scan the old code resolved from `(apex_rt, precursor_mz)`.
-    // Rows are patched by candidate id in the output columns, so row order is untouched.
-    if p.cfg.emit_demix_features {
-        // Which candidates need a demix, grouped by the scan that serves them. BTreeMap so
-        // the scan iteration order is deterministic.
-        let mut by_scan: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-        for i in 0..psms.rows.len() {
-            if psms.rows.peak_rank[i] != 0 {
-                continue;
-            }
-            if let Some(si) =
-                demix_apex_scan(scans, &rt_scan, psms.rows.apex_rt[i], psms.rows.mz[i])
-            {
-                by_scan.entry(si).or_default().push(psms.rows.cid[i]);
-            }
-        }
-        let n_scans = by_scan.len();
-        let n_cands: usize = by_scan.values().map(|v| v.len()).sum();
-        let scan_jobs: Vec<(usize, Vec<u32>)> = by_scan.into_iter().collect();
-        let solved: Vec<Vec<(u32, DemixFeatures)>> = scan_jobs
-            .par_iter()
-            .map(|(si, cids)| {
-                let scan = &scans[*si];
-                match demix_solve_scan(
-                    fidx.as_ref(),
-                    &lib,
-                    scan,
-                    &mass_off,
-                    frag_tol,
-                    scan.rt_seconds,
-                    guard,
-                    p.cfg,
-                ) {
-                    Some(d) => cids
-                        .iter()
-                        .map(|&cid| (cid, demix_features_for(&d, cid)))
-                        .collect(),
-                    None => Vec::new(),
-                }
-            })
-            .collect();
-        let feats: HashMap<u32, (f64, f64, f64, f64, f64)> = solved.into_iter().flatten().collect();
-        info!(
-            scans_solved = n_scans,
-            candidates = n_cands,
-            "extract: demix features (one NNLS per apex scan)"
-        );
-        // Patch the rank-0 rows in place; the columns were filled in the chunk loop above.
-        for i in 0..psms.rows.len() {
-            if psms.rows.peak_rank[i] != 0 {
-                continue;
-            }
-            if let Some(&(expl, act, share, collin, shadow)) = feats.get(&psms.rows.cid[i]) {
-                psms.rows.deconv_expl[i] = expl as f32;
-                psms.rows.deconv_act[i] = act as f32;
-                psms.rows.deconv_share[i] = share as f32;
-                psms.rows.deconv_collin[i] = collin as f32;
-                psms.rows.deconv_shadow[i] = shadow as f32;
-            }
-        }
+        stopped
     }
 
-    // The last, short chunk (or the one empty chunk that fixes the schema of an empty
-    // table), then the footer. Unstreamed, the whole table goes through `write_table`,
-    // which cuts the same chunks. The chromatograms, streamed to `p.out_chrom` during the
-    // candidate loop, and the cycle traces are published after it (`close_chromatograms`).
-    let ((psms_written, psms_write_busy), chrom_written) =
-        close_chromatograms(chrom_w, psms.finish(p.cfg))?;
-    let q1t_written = q1t_w.map(TableWriter::close_hashed).transpose()?;
+    let prior = if memory.is_some() {
+        FOOTPRINT_UNDERREAD
+    } else {
+        1.0
+    };
+    let drive_args = DriveArgs {
+        stream_groups: stream_groups.as_deref(),
+        tw_groups: tw_groups_opt.as_deref(),
+        tw_reassign,
+        tw_fidx: fidx.as_ref(),
+        tw_claim_margin: claim_margin,
+        stream_bins: stream_bins.as_ref(),
+        local_stats: &local_stats,
+        sibling_bands: p.sibling_bands,
+        in_flight,
+        guard,
+        mass_off: &mass_off,
+        frag_tol,
+        restrict: restrict.as_ref(),
+        budget_hits,
+        load_hits: &load_hits,
+        prior,
+        cand_ids: &cand_ids,
+    };
+
+    let empty_contested: HashMap<u32, Contested> = HashMap::new();
+    let (chrom_w, q1t_w, psm_w, n_accepted, q1f_classes, q1f_moved) =
+        std::thread::scope(|sc| -> Result<_> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Col>>(2);
+            let (qtx, qrx) = std::sync::mpsc::sync_channel::<Vec<Col>>(2);
+            let q1t_thread = q1t_writer.map(|w0| {
+                sc.spawn(move || -> Result<TableWriter> {
+                    let mut w = w0;
+                    for cols in qrx {
+                        w.write_cols(cols)?;
+                    }
+                    Ok(w)
+                })
+            });
+            let (ptx, psm_thread) = if stream_psms {
+                let (ptx, prx) = std::sync::mpsc::sync_channel::<RecordBatch>(2);
+                let psm_path = p.out_psms;
+                let h = sc.spawn(
+                    move || -> Result<(Option<BatchWriter>, std::time::Duration)> {
+                        let mut w: Option<BatchWriter> = None;
+                        let mut busy = std::time::Duration::ZERO;
+                        for batch in prx {
+                            let t = Instant::now();
+                            let writer = match w.as_mut() {
+                                Some(existing) => existing,
+                                None => {
+                                    let opened = BatchWriter::with_options(
+                                        psm_path,
+                                        batch.schema(),
+                                        psm_write_options(hash_outputs),
+                                    )?;
+                                    w.insert(opened)
+                                }
+                            };
+                            if batch.num_rows() > 0 {
+                                writer.write(&batch)?;
+                            }
+                            busy += t.elapsed();
+                        }
+                        Ok((w, busy))
+                    },
+                );
+                (Some(ptx), Some(h))
+            } else {
+                (None, None)
+            };
+            let writer = sc.spawn(move || -> Result<(TableWriter, std::time::Duration)> {
+                let mut w = chrom_writer;
+                let mut busy = std::time::Duration::ZERO;
+                for cols in rx {
+                    let t = Instant::now();
+                    w.write_cols(cols)?;
+                    busy += t.elapsed();
+                }
+                Ok((w, busy))
+            });
+
+            let mut state = EmitState {
+                chrom_layout,
+                chrom_im,
+                chrom_offset,
+                q1t,
+                psms: &mut psms,
+                ptx: ptx.as_ref(),
+                psm_sent_any: false,
+                peak_stream: peak_stream.as_mut(),
+                chrom_encoder: &mut chrom_encoder,
+                q1t_encoder: &mut q1t_encoder,
+                tx: &tx,
+                qtx: &qtx,
+                err: None,
+                n_accepted: 0,
+                q1f_classes: [0; 3],
+                q1f_moved: 0,
+                chrom_bytes_total: 0,
+                chrom_bytes_max_chunk: 0,
+                chrom_send_blocked: std::time::Duration::ZERO,
+                chrom_chunks_sent: 0,
+            };
+
+            let mut acc_stream = HitAcc::default();
+            let mut chunk = HitStore::default();
+            let stopped = match &mut ms2_backing {
+                Ms2Backing::Catalog(cat) => {
+                    let groups = drive_args
+                        .stream_groups
+                        .expect("catalog path is always streamed");
+                    let bins = drive_args
+                        .stream_bins
+                        .expect("the streamed path implies the fragindex geometry");
+                    let rt_scan = if build_rt_scan {
+                        RtScanIndex::from_rts(Cow::Borrowed(cat.catalog.rt_seconds()))
+                    } else {
+                        RtScanIndex::Empty
+                    };
+                    let eval = ExtractEvalCtx {
+                        cfg: p.cfg,
+                        retrace_skeleton: p.retrace_skeleton,
+                        lib: &lib,
+                        win: &win,
+                        guard,
+                        mass_off: &mass_off,
+                        frag_tol,
+                        has_im,
+                        chrom_im,
+                        is_v2,
+                        support_min,
+                        trace_pad_s,
+                        scan_window,
+                        ms1_scans: &ms1_store,
+                        ms1_dir: &ms1_dir,
+                        ms1_rts: &ms1_rts,
+                        rt_scan: &rt_scan,
+                        windows: &windows,
+                        window_im: &window_im,
+                        window_max_width,
+                        grid_slots,
+                        grid_slots_on,
+                        q1f_ctx: None,
+                        q1t,
+                        q1t_failed: &q1t_failed,
+                        q1_dec_ctx: None,
+                        frag_dict_charge: &[],
+                        frag_dict_has_over_u8: false,
+                        contested: &contested,
+                        skeleton_rows: &skeleton_rows,
+                        support_moved: &support_moved,
+                        gate_score_moved: &gate_score_moved,
+                    };
+                    let mut scale = ScaleTracker::new(prior);
+                    let mut gi = 0usize;
+                    let mut prev_bound = 0u32;
+                    let mut batch_no = 0usize;
+                    let mut stop_all = false;
+                    let mut want_wids: Vec<u32> = Vec::new();
+                    while gi < groups.len() {
+                        let est_scale = scale.current();
+                        let mut upto = (gi + in_flight).min(groups.len());
+                        while upto < groups.len() && groups[upto].lo_cid == groups[gi].lo_cid {
+                            upto += 1;
+                        }
+                        let bound = groups.get(upto).map(|g| g.lo_cid).unwrap_or(u32::MAX);
+                        want_wids.clear();
+                        for g in &groups[gi..upto] {
+                            for &si in &g.scans {
+                                want_wids.push(cat.catalog.window_id(si));
+                            }
+                        }
+                        want_wids.sort_unstable();
+                        want_wids.dedup();
+                        let evict_le_cid = if has_im { prev_bound } else { u32::MAX };
+                        if let Err(e) = cat.loaded.prepare_batch(
+                            &cat.catalog,
+                            &want_wids,
+                            &cat.wid_hi_cid,
+                            evict_le_cid,
+                        ) {
+                            state.err = Some(e);
+                            stop_all = true;
+                            break;
+                        }
+                        cat.max_batch_bytes = cat.max_batch_bytes.max(cat.loaded.capacity_bytes());
+                        let src = CatalogMs2Source {
+                            catalog: &cat.catalog,
+                            loaded: &cat.loaded,
+                        };
+                        let mut flush = |mut c: Vec<(u32, &mut [Hit])>| -> bool {
+                            n_materialized += c.len() as u64;
+                            emit_batch_with(&mut state, &eval, &src, &mut c)
+                        };
+                        let hits_before =
+                            local_stats.hits.load(std::sync::atomic::Ordering::Relaxed);
+                        let (mut stop, backlog) = accumulate_groups(
+                            TaskProbe::Local {
+                                lib: &lib,
+                                bins,
+                                tol_ppm: frag_tol,
+                                stats: &local_stats,
+                            },
+                            p.sibling_bands,
+                            &groups[gi..upto],
+                            &src,
+                            guard,
+                            &mass_off,
+                            p.cfg,
+                            restrict.as_ref(),
+                            bound,
+                            budget_hits.map(|hits| HitBudget {
+                                loads: &load_hits[gi..upto],
+                                hits: hits / est_scale,
+                            }),
+                            &mut acc_stream,
+                            &mut chunk,
+                            &mut flush,
+                        );
+                        let batch_hits =
+                            local_stats.hits.load(std::sync::atomic::Ordering::Relaxed)
+                                - hits_before;
+                        let est: f64 = load_hits[gi..upto].iter().sum();
+                        scale.observe(est, batch_hits);
+                        batch_no += 1;
+                        if budget_hits.is_some() {
+                            let mem = crate::sched::memory_reading();
+                            let gib = |b: u64| format!("{:.2}", b as f64 / GIB);
+                            info!(
+                                batch = batch_no,
+                                windows = upto - gi,
+                                estimated_hits = est.round() as u64,
+                                hits = batch_hits,
+                                hit_budget =
+                                    budget_hits.map_or(0, |h| (h / est_scale).round() as u64),
+                                rss_gib = mem.map_or("-".to_string(), |m| gib(m.resident)),
+                                peak_rss_gib = mem.map_or("-".to_string(), |m| gib(m.peak)),
+                                "extract: batch probed"
+                            );
+                        }
+                        debug!(
+                            windows = %format!("{gi}..{upto}"),
+                            backlog_high_water_bytes = backlog.high_water_bytes,
+                            largest_store_bytes = backlog.largest_store_bytes,
+                            "extract: finished hit stores waiting to be merged, this batch"
+                        );
+                        hit_backlog = Some(hit_backlog.unwrap_or_default().max(backlog));
+                        gi = upto;
+                        open_hits_max = open_hits_max.max(acc_stream.n_hits());
+                        batch_hits_max = batch_hits_max.max(batch_hits);
+                        if !stop
+                            && flush_below(
+                                &mut acc_stream.runs,
+                                bound,
+                                CAND_CHUNK,
+                                false,
+                                true,
+                                &mut chunk,
+                                &mut flush,
+                            )
+                        {
+                            stop = true;
+                        }
+                        acc_stream.compact();
+                        prev_bound = bound;
+                        if stop {
+                            stop_all = true;
+                            break;
+                        }
+                    }
+                    catalog_max_batch_bytes = Some(cat.max_batch_bytes);
+                    stop_all
+                }
+                Ms2Backing::Lent(v) => {
+                    let mv = *v;
+                    let rt_scan = if build_rt_scan {
+                        RtScanIndex::from_ms2_view(mv)
+                    } else {
+                        RtScanIndex::Empty
+                    };
+                    let q1f_ctx_val = p
+                        .cfg
+                        .q1_model
+                        .as_ref()
+                        .zip(q1f_grid.as_ref())
+                        .map(|(m, g)| q1frag::DecideAt::new(g, m, mv, frag_tol));
+                    let q1_dec_ctx_val =
+                        q1f_ctx_val
+                            .as_ref()
+                            .zip(q1_dec_meta)
+                            .map(|(x, (step_mz, tol_mz))| {
+                                crate::stages::q1dec::Q1DecCtx::with_tol_mz(
+                                    x.grid, x.scans, step_mz, tol_mz, frag_tol,
+                                )
+                            });
+                    let eval = ExtractEvalCtx {
+                        cfg: p.cfg,
+                        retrace_skeleton: p.retrace_skeleton,
+                        lib: &lib,
+                        win: &win,
+                        guard,
+                        mass_off: &mass_off,
+                        frag_tol,
+                        has_im,
+                        chrom_im,
+                        is_v2,
+                        support_min,
+                        trace_pad_s,
+                        scan_window,
+                        ms1_scans: &ms1_store,
+                        ms1_dir: &ms1_dir,
+                        ms1_rts: &ms1_rts,
+                        rt_scan: &rt_scan,
+                        windows: &windows,
+                        window_im: &window_im,
+                        window_max_width,
+                        grid_slots,
+                        grid_slots_on,
+                        q1f_ctx: q1f_ctx_val.as_ref(),
+                        q1t,
+                        q1t_failed: &q1t_failed,
+                        q1_dec_ctx: q1_dec_ctx_val,
+                        frag_dict_charge: &frag_dict_charge,
+                        frag_dict_has_over_u8,
+                        contested: &empty_contested,
+                        skeleton_rows: &skeleton_rows,
+                        support_moved: &support_moved,
+                        gate_score_moved: &gate_score_moved,
+                    };
+                    drive_resident(
+                        &drive_args,
+                        &mv,
+                        &eval,
+                        &mut state,
+                        &mut acc,
+                        &mut contested,
+                        &mut acc_stream,
+                        &mut chunk,
+                        &mut n_materialized,
+                        &mut hit_backlog,
+                        &mut open_hits_max,
+                        &mut batch_hits_max,
+                    )
+                }
+                Ms2Backing::FullRun(r) => {
+                    let r_ref: &crate::spectra::Ms2Run = r;
+                    let rt_scan = if build_rt_scan {
+                        RtScanIndex::from_rts(Cow::Borrowed(r_ref.rt_seconds()))
+                    } else {
+                        RtScanIndex::Empty
+                    };
+                    let q1f_ctx_val = p
+                        .cfg
+                        .q1_model
+                        .as_ref()
+                        .zip(q1f_grid.as_ref())
+                        .map(|(m, g)| q1frag::DecideAt::new(g, m, Ms2View::Run(r_ref), frag_tol));
+                    let q1_dec_ctx_val =
+                        q1f_ctx_val
+                            .as_ref()
+                            .zip(q1_dec_meta)
+                            .map(|(x, (step_mz, tol_mz))| {
+                                crate::stages::q1dec::Q1DecCtx::with_tol_mz(
+                                    x.grid, x.scans, step_mz, tol_mz, frag_tol,
+                                )
+                            });
+                    let eval = ExtractEvalCtx {
+                        cfg: p.cfg,
+                        retrace_skeleton: p.retrace_skeleton,
+                        lib: &lib,
+                        win: &win,
+                        guard,
+                        mass_off: &mass_off,
+                        frag_tol,
+                        has_im,
+                        chrom_im,
+                        is_v2,
+                        support_min,
+                        trace_pad_s,
+                        scan_window,
+                        ms1_scans: &ms1_store,
+                        ms1_dir: &ms1_dir,
+                        ms1_rts: &ms1_rts,
+                        rt_scan: &rt_scan,
+                        windows: &windows,
+                        window_im: &window_im,
+                        window_max_width,
+                        grid_slots,
+                        grid_slots_on,
+                        q1f_ctx: q1f_ctx_val.as_ref(),
+                        q1t,
+                        q1t_failed: &q1t_failed,
+                        q1_dec_ctx: q1_dec_ctx_val,
+                        frag_dict_charge: &frag_dict_charge,
+                        frag_dict_has_over_u8,
+                        contested: &empty_contested,
+                        skeleton_rows: &skeleton_rows,
+                        support_moved: &support_moved,
+                        gate_score_moved: &gate_score_moved,
+                    };
+                    drive_resident(
+                        &drive_args,
+                        r_ref,
+                        &eval,
+                        &mut state,
+                        &mut acc,
+                        &mut contested,
+                        &mut acc_stream,
+                        &mut chunk,
+                        &mut n_materialized,
+                        &mut hit_backlog,
+                        &mut open_hits_max,
+                        &mut batch_hits_max,
+                    )
+                }
+            };
+
+            if tw_groups_opt.is_some() {
+                info!(
+                    materialized = n_materialized,
+                    windows = tw_groups_len,
+                    windows_in_flight = in_flight,
+                    "extract: candidates with evidence"
+                );
+            }
+            if stream_groups.is_some() {
+                crate::memlog::report(
+                    "extract hit accumulator (streamed)",
+                    &[
+                        (
+                            "largest_open_payload",
+                            open_hits_max * std::mem::size_of::<Hit>(),
+                        ),
+                        (
+                            "largest_handoff_backlog",
+                            hit_backlog.unwrap_or_default().high_water_bytes,
+                        ),
+                    ],
+                );
+                info!(
+                    materialized = n_materialized,
+                    windows = stream_groups_len,
+                    windows_in_flight = in_flight,
+                    "extract: candidates with evidence"
+                );
+                {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    if let Some(max_b) = catalog_max_batch_bytes {
+                        info!(
+                            tasks = local_stats.tasks.load(Relaxed),
+                            index_builds = local_stats.builds.load(Relaxed),
+                            hits = local_stats.hits.load(Relaxed),
+                            largest_batch_hits = batch_hits_max,
+                            postings = local_stats.postings.load(Relaxed),
+                            library_fragments = lib_frag_len,
+                            largest_task_index_bytes = local_stats.largest_bytes.load(Relaxed),
+                            bins = stream_bins_count,
+                            max_catalog_batch_bytes = max_b,
+                            "extract: task-local fragment indexes"
+                        );
+                    } else {
+                        info!(
+                            tasks = local_stats.tasks.load(Relaxed),
+                            index_builds = local_stats.builds.load(Relaxed),
+                            hits = local_stats.hits.load(Relaxed),
+                            largest_batch_hits = batch_hits_max,
+                            postings = local_stats.postings.load(Relaxed),
+                            library_fragments = lib_frag_len,
+                            largest_task_index_bytes = local_stats.largest_bytes.load(Relaxed),
+                            bins = stream_bins_count,
+                            "extract: task-local fragment indexes"
+                        );
+                    }
+                }
+            }
+
+            if !stopped && state.err.is_none() {
+                let _ = tx.send(ChromChunk::default().cols(0, chrom_layout, chrom_im, false));
+                if q1t {
+                    let _ = qtx.send(ChromChunk::default().cols(0, chrom_layout, false, true));
+                }
+                if let Some(ptx_ref) = ptx.as_ref() {
+                    if state.psms.rows.len() > 0 || !state.psm_sent_any {
+                        match state.psms.rows.take_batch(chrom_offset, &lib, p.cfg, 0) {
+                            Ok(batch) => {
+                                state.psm_sent_any = true;
+                                let _ = ptx_ref.send(batch);
+                            }
+                            Err(e) => {
+                                if state.err.is_none() {
+                                    state.err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let chrom_bytes_max_chunk = state.chrom_bytes_max_chunk;
+            let chrom_bytes_total = state.chrom_bytes_total;
+            let chrom_chunks_sent = state.chrom_chunks_sent;
+            let chrom_send_blocked = state.chrom_send_blocked;
+            let n_acc = state.n_accepted;
+            let q1f_cls = state.q1f_classes;
+            let q1f_mv = state.q1f_moved;
+            let mut loop_err = state.err.take();
+            drop(state);
+            drop(tx);
+            drop(qtx);
+            drop(ptx);
+            let (w, writer_busy) = writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("chromatogram writer thread panicked"))??;
+            let qw = match q1t_thread {
+                Some(h) => Some(
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("cycle-trace writer thread panicked"))??,
+                ),
+                None => None,
+            };
+            let pw = match psm_thread {
+                Some(h) => {
+                    let (pw_opt, pbusy) = h
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("psms_extracted writer thread panicked"))??;
+                    if let Some(e) = loop_err.take() {
+                        return Err(e);
+                    }
+                    let pw = pw_opt.ok_or_else(|| {
+                        anyhow::anyhow!("psms_extracted writer received no batches")
+                    })?;
+                    Some((pw, pbusy))
+                }
+                None => {
+                    if let Some(e) = loop_err.take() {
+                        return Err(e);
+                    }
+                    None
+                }
+            };
+            crate::memlog::report(
+                "extract chromatogram traces",
+                &[
+                    ("largest_chunk_in_flight", chrom_bytes_max_chunk),
+                    ("run_total_streamed", chrom_bytes_total),
+                ],
+            );
+            info!(
+                chunks = chrom_chunks_sent,
+                send_blocked_ms = chrom_send_blocked.as_millis() as u64,
+                writer_busy_ms = writer_busy.as_millis() as u64,
+                "extract: chromatogram writer"
+            );
+            Ok((w, qw, pw, n_acc, q1f_cls, q1f_mv))
+        })?;
+
+    // Release large resident structures before the final publish/report phase (`EI-02`).
+    // On `emit_demix_features`, keep `lib` alive until immediately after `psms.finish(&lib, p.cfg)`
+    // because static library columns are resolved directly from `&Library` (`EI-17`).
+    let ((psms_written, psms_write_busy), chrom_written) = if !p.cfg.emit_demix_features {
+        drop(q1f_grid);
+        drop(stream_groups);
+        drop(tw_groups_opt);
+        drop(fidx);
+        drop(restrict);
+        drop(win);
+        drop(windows);
+        drop(window_im);
+        drop(ms1_rts);
+        drop(ms1_dir);
+        drop(ms1_store);
+        drop(ms2_backing);
+        drop(lib);
+        drop(acc);
+        drop(cand_ids);
+        drop(contested);
+        let (pw, pbusy) = psm_w.expect("streamed PSM writer");
+        close_chromatograms_opt(
+            chrom_w,
+            close_batch_writer(pw, hash_outputs).map(|w| (w, pbusy)),
+            hash_outputs,
+        )?
+    } else {
+        drop(q1f_grid);
+        drop(stream_groups);
+        drop(tw_groups_opt);
+        drop(restrict);
+        drop(windows);
+        drop(window_im);
+        drop(ms1_rts);
+        drop(ms1_dir);
+        drop(ms1_store);
+        drop(acc);
+        drop(cand_ids);
+        drop(contested);
+
+        let rt_scan = match &ms2_backing {
+            Ms2Backing::Lent(v) => RtScanIndex::from_ms2_view(*v),
+            Ms2Backing::FullRun(r) => RtScanIndex::from_rts(Cow::Borrowed(r.rt_seconds())),
+            Ms2Backing::Catalog(_) => unreachable!("emit_demix_features disables catalog"),
+        };
+        let run_demix = |scans: &dyn Ms2Source, psms: &mut PsmStream| {
+            let mut by_scan: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+            for i in 0..psms.rows.len() {
+                if psms.rows.peak_rank[i] != 0 {
+                    continue;
+                }
+                let cid = psms.rows.cid[i];
+                if let Some(si) = demix_apex_scan(
+                    scans,
+                    &rt_scan,
+                    psms.rows.apex_rt[i],
+                    lib.cand(cid).precursor_mz,
+                ) {
+                    by_scan.entry(si).or_default().push(cid);
+                }
+            }
+            let n_scans = by_scan.len();
+            let n_cands: usize = by_scan.values().map(|v| v.len()).sum();
+            let scan_jobs: Vec<(usize, Vec<u32>)> = by_scan.into_iter().collect();
+            let solved: Vec<Vec<(u32, DemixFeatures)>> = scan_jobs
+                .par_iter()
+                .map_init(
+                    DemixScratch::default,
+                    |scratch, (si, cids)| match demix_solve_scan_with(
+                        fidx.as_ref(),
+                        &lib,
+                        scans,
+                        *si,
+                        &mass_off,
+                        frag_tol,
+                        scans.rt(*si),
+                        guard,
+                        p.cfg,
+                        scratch,
+                    ) {
+                        Some(d) => cids
+                            .iter()
+                            .map(|&cid| {
+                                (
+                                    cid,
+                                    demix_features_for_with(
+                                        &d,
+                                        cid,
+                                        &mut scratch.dot_acc,
+                                        &mut scratch.touched,
+                                    ),
+                                )
+                            })
+                            .collect(),
+                        None => Vec::new(),
+                    },
+                )
+                .collect();
+            let feats: FastMap<u32, DemixFeatures> = solved.into_iter().flatten().collect();
+            info!(
+                scans_solved = n_scans,
+                candidates = n_cands,
+                "extract: demix features (one NNLS per apex scan)"
+            );
+            for i in 0..psms.rows.len() {
+                if psms.rows.peak_rank[i] != 0 {
+                    continue;
+                }
+                if let Some(&(expl, act, share, collin, shadow)) = feats.get(&psms.rows.cid[i]) {
+                    psms.rows.deconv_expl[i] = expl as f32;
+                    psms.rows.deconv_act[i] = act as f32;
+                    psms.rows.deconv_share[i] = share as f32;
+                    psms.rows.deconv_collin[i] = collin as f32;
+                    psms.rows.deconv_shadow[i] = shadow as f32;
+                }
+            }
+        };
+        match &ms2_backing {
+            Ms2Backing::Lent(v) => run_demix(v, &mut psms),
+            Ms2Backing::FullRun(r) => run_demix(r, &mut psms),
+            Ms2Backing::Catalog(_) => unreachable!("emit_demix_features disables catalog"),
+        }
+        drop(fidx);
+        drop(rt_scan);
+        drop(ms2_backing);
+        drop(win);
+        let finished = psms.finish(&lib, p.cfg);
+        drop(lib);
+        close_chromatograms_opt(chrom_w, finished, hash_outputs)?
+    };
+    let q1t_written = q1t_w
+        .map(|w| close_table_writer(w, hash_outputs))
+        .transpose()?;
     info!(
         rows = psms_written.rows,
         streamed = stream_psms,
@@ -7770,34 +14530,16 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         "extract: psms_extracted writer"
     );
 
-    // Top-K retained peaks (opt-in, sensitivity_plan P1.1/P1.2). Written next to
-    // the psms table only when retain_top_peaks > 1; one row per (candidate, peak).
-    if !pk_cid.is_empty() {
-        let pk_path = format!("{}.peaks.parquet", p.out_psms);
-        let n_peaks = write_table(
-            &pk_path,
-            vec![
-                Col::U32(
-                    "candidate_id".into(),
-                    pk_cid.iter().map(|c| c + lib.global_offset).collect(),
-                ),
-                Col::I32("peak_rank".into(), pk_rank),
-                Col::F64("apex_rt".into(), pk_apex),
-                Col::F64("start_rt".into(), pk_start),
-                Col::F64("end_rt".into(), pk_end),
-                Col::F64("evidence_count".into(), pk_ev),
-                Col::F64("area".into(), pk_area),
-            ],
-        )?;
-        info!(peaks = n_peaks, path = %pk_path, "extract: wrote top-K peak table");
+    if let Some(ps) = peak_stream {
+        if let Some(n_peaks) = ps.finish()? {
+            info!(peaks = n_peaks, path = %pk_path, "extract: wrote top-K peak table");
+        }
     }
 
     let elapsed = t0.elapsed().as_millis();
     let mut stats = std::collections::BTreeMap::new();
     stats.insert("accepted".to_string(), json!(n_accepted));
     stats.insert("scan_window".to_string(), json!(scan_window));
-    // Timing-dependent, like `elapsed_ms`; absent on the eager paths, which hand nothing off,
-    // and on spectra without 1/K0, whose reports keep their keys (the log line has it).
     if let (Some(b), true) = (hit_backlog, has_im) {
         stats.insert(
             "hit_backlog".to_string(),
@@ -7807,7 +14549,7 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             }),
         );
     }
-    if q1f_ctx.is_some() {
+    if q1f_active {
         stats.insert(
             "q1_fragments".to_string(),
             json!({
@@ -7860,10 +14602,6 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             "apex_count_window": p.cfg.apex_count_window,
             "instrument": instrument,
         });
-        // On 4D data the reports carry convert's reader, so a stage that reads only these
-        // artifacts (features, quant) resolves the TIMS predicate from them
-        // (`instrument::spectra_has_im` on the artifact's path), and the resolved 1/K0
-        // gate. A 3D report is what it always was.
         if has_im {
             if let Some(obj) = params.as_object_mut() {
                 obj.insert("reader".into(), json!(crate::instrument::READER_TIMSRUST));
@@ -7871,76 +14609,68 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 obj.insert("prec_tol_ppm".into(), json!(prec_tol(p.cfg)));
             }
         }
-        // The per-fragment Q1 decision's model, only under `extract.q1_fragments`, so a report
-        // without it is unchanged; rescore's `shadow_q1` reads the reach, the step and the
-        // offset tolerance from here.
-        if let Some(x) = &q1f_ctx {
-            if let Some(obj) = params.as_object_mut() {
-                obj.insert(
-                    "q1_fragments".into(),
-                    json!({
-                        "step_mz": x.model.step_mz,
-                        "half_width_mz": x.model.half_width_mz,
-                        "edge_width_mz": x.model.edge_width_mz,
-                        "reach_mz": q1frag::reach_mz(x.model),
-                        "offset_terms": x.model.offset_terms,
-                        "tolerances": x.model.tolerances,
-                        "patch_cycles": 2 * q1frag::PATCH_CYCLES + 1,
-                        "profile_cycles": 2 * q1frag::PROFILE_CYCLES + 1,
-                        "margin_steps": q1frag::MARGIN_STEPS,
-                        "q1_repick": p.cfg.q1_repick,
-                        "repick_peaks": p.cfg.q1_repick_peaks,
-                    }),
-                );
-                // The unfragmented-precursor and multi-scale scores, only when one is on.
-                if p.cfg.q1_precursor || p.cfg.q1_multiscale || p.cfg.q1_dec_features {
+        if q1f_active {
+            if let Some(model) = p.cfg.q1_model.as_ref() {
+                if let Some(obj) = params.as_object_mut() {
                     obj.insert(
-                        "q1_scores".into(),
+                        "q1_fragments".into(),
                         json!({
-                            "precursor": p.cfg.q1_precursor,
-                            "precursor_isotopes": crate::stages::q1score::PREC_ISOTOPES,
-                            "multiscale": p.cfg.q1_multiscale,
-                            "scales_steps": crate::stages::q1score::SCALES,
-                            "deconvolved_evidence": p.cfg.q1_dec_features,
+                            "step_mz": model.step_mz,
+                            "half_width_mz": model.half_width_mz,
+                            "edge_width_mz": model.edge_width_mz,
+                            "reach_mz": q1frag::reach_mz(model),
+                            "offset_terms": model.offset_terms,
+                            "tolerances": model.tolerances,
+                            "patch_cycles": 2 * q1frag::PATCH_CYCLES + 1,
+                            "profile_cycles": 2 * q1frag::PROFILE_CYCLES + 1,
+                            "margin_steps": q1frag::MARGIN_STEPS,
+                            "q1_repick": p.cfg.q1_repick,
+                            "repick_peaks": p.cfg.q1_repick_peaks,
                         }),
                     );
-                }
-                // The cycle-trace table (`extract.q1_traces`), only when on.
-                if q1t {
-                    obj.insert(
-                        "q1_traces".into(),
-                        json!({
-                            "table": Q1_TRACE_TABLE,
-                            "candidates_without_cycles": q1t_failed
-                                .load(std::sync::atomic::Ordering::Relaxed),
-                        }),
-                    );
+                    if p.cfg.q1_precursor || p.cfg.q1_multiscale || p.cfg.q1_dec_features {
+                        obj.insert(
+                            "q1_scores".into(),
+                            json!({
+                                "precursor": p.cfg.q1_precursor,
+                                "precursor_isotopes": crate::stages::q1score::PREC_ISOTOPES,
+                                "multiscale": p.cfg.q1_multiscale,
+                                "scales_steps": crate::stages::q1score::SCALES,
+                                "deconvolved_evidence": p.cfg.q1_dec_features,
+                            }),
+                        );
+                    }
+                    if q1t {
+                        obj.insert(
+                            "q1_traces".into(),
+                            json!({
+                                "table": Q1_TRACE_TABLE,
+                                "candidates_without_cycles": q1t_failed
+                                    .load(std::sync::atomic::Ordering::Relaxed),
+                            }),
+                        );
+                    }
                 }
             }
         }
-        // The Q1-deconvolved evidence (`features.q1_deconvolved`),
-        // only then.
-        if let Some(g) = &q1_gate {
+        if let Some((step_mz, tol_mz)) = q1_dec_meta {
             if let Some(obj) = params.as_object_mut() {
                 obj.insert(
                     "q1_deconvolved".into(),
                     json!({
-                        // The hard count went in 0.15.0; the key stays so reports keep their bytes.
                         "gate": false,
                         "features": p.cfg.q1_dec_features,
-                        "tol_mz": g.tol_mz,
-                        "step_mz": g.dec.step_mz,
+                        "tol_mz": tol_mz,
+                        "step_mz": step_mz,
                         "valley": crate::stages::q1dec::VALLEY,
                         "evidence_cycles": 2 * crate::stages::q1dec::EVIDENCE_CYCLES + 1,
                     }),
                 );
             }
         }
-        // The support gate, only when it is on, so a report without it is unchanged.
         if support_min > 0.0 {
             if let Some(obj) = params.as_object_mut() {
                 obj.insert("gate_support_min".into(), json!(support_min));
-                // The peaks it judges and the candidates it moved, only when K > 1.
                 if p.cfg.gate_support_peaks > 1 {
                     obj.insert(
                         "gate_support_peaks".into(),
@@ -7963,8 +14693,6 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 );
             }
         }
-        // A skeleton table says so in its own report, with the rows it left for retrace;
-        // retrace refuses one it would not rebuild in full (`retrace::Skeleton`).
         if let (Some(k), true) = (p.retrace_skeleton, path == p.out_chrom) {
             if let Some(obj) = params.as_object_mut() {
                 obj.insert(
@@ -7976,9 +14704,6 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
                 );
             }
         }
-        // The traces reach this far beyond each candidate's RT window
-        // (`ExtractParams::trace_pad`); the features stage reads it from the chromatograms'
-        // report and cuts every trace back to the window. Absent without a pad.
         if trace_pad_s > 0.0 {
             if let Some(obj) = params.as_object_mut() {
                 obj.insert(
@@ -7993,7 +14718,6 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
             schema_version: schema.1,
             stage: "extract".to_string(),
             rows: file.rows,
-            // Both files were hashed while they were written.
             content_hash: file.content_hash,
             params,
             stats: stats.clone(),
@@ -8004,7 +14728,6 @@ pub fn run_hashed(p: ExtractParams) -> Result<(Written, Written)> {
         written.push(report.written());
     }
 
-    // `extract.q1_traces`: the cycle-trace table's report (chromatograms v5 or v6).
     if let Some(qw) = &q1t_written {
         let report = ArtifactReport {
             logical_name: "chromatograms_q1".to_string(),

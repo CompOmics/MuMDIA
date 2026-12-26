@@ -19,15 +19,30 @@ pub const NAMES: &[&str] = &[
     "rtw_widening",
 ];
 
-pub fn values(e: &Evidence) -> Vec<f64> {
-    scaled(e.apex_rt, e.rt_pred_cal, e.rt_lo, e.rt_hi, e.rt_w_global)
+pub(super) fn values_into(e: &Evidence, _scratch: &mut super::FamilyScratch, out: &mut [f64]) {
+    scaled_into(
+        e.apex_rt,
+        e.rt_pred_cal,
+        e.rt_lo,
+        e.rt_hi,
+        e.rt_w_global,
+        out,
+    );
 }
 
 /// The family's values for an apex at `apex`, predicted RT `cal`, window `[lo, hi]` and
 /// global half-width `w`; all 0 when any of them is missing.
+#[cfg(test)]
 fn scaled(apex: f64, cal: f64, lo: f64, hi: f64, w: f64) -> Vec<f64> {
+    let mut out = [0.0; 5];
+    scaled_into(apex, cal, lo, hi, w, &mut out);
+    out.to_vec()
+}
+
+fn scaled_into(apex: f64, cal: f64, lo: f64, hi: f64, w: f64, out: &mut [f64]) {
     if ![apex, cal, lo, hi, w].iter().all(|x| x.is_finite()) || w <= 0.0 {
-        return vec![0.0; NAMES.len()];
+        out[..NAMES.len()].fill(0.0);
+        return;
     }
     let err = apex - cal;
     let left = (cal - lo).max(1e-6);
@@ -40,9 +55,9 @@ fn scaled(apex: f64, cal: f64, lo: f64, hi: f64, w: f64) -> Vec<f64> {
         (err.abs() - w).max(0.0) / w,
         (left + right) / (2.0 * w),
     ];
-    v.iter()
-        .map(|x| if x.is_finite() { *x } else { 0.0 })
-        .collect()
+    for (dst, x) in out[..NAMES.len()].iter_mut().zip(v) {
+        *dst = if x.is_finite() { x } else { 0.0 };
+    }
 }
 
 #[cfg(test)]

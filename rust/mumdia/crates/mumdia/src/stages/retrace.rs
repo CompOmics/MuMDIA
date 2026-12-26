@@ -40,8 +40,11 @@
 //! (`convert::tims_frames::TofFrame`); the chromatograms are then streamed one row group at
 //! a time, so memory does not grow with the number of trace points.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -49,21 +52,27 @@ use arrow::array::{Array, ArrayRef, Float32Array, Float64Array, Int32Array, UInt
 use arrow::record_batch::RecordBatch;
 use mumdia_core::config::{Config, ExtractConfig, RetraceConfig};
 use mumdia_io::report::{ArtifactReport, Written};
-use mumdia_io::table::{write_table, BatchWriter, Col, TableFile, WriteOptions};
+use mumdia_io::table::{
+    write_table, BatchWriter, Col, ListF32, ScanOptions, StrBatch, StrInterner, TableFile,
+    WriteOptions,
+};
 use rayon::prelude::*;
 use serde_json::json;
-use timsrust::MSLevel;
+use timsrust::QuadrupoleSettings;
 use tracing::{info, warn};
 
-use crate::chromatograms::{self, Layout, Optional, Rows};
+#[cfg(test)]
+use crate::chromatograms::Rows;
+use crate::chromatograms::{self, Layout, Optional};
 use crate::masscal::{read_mass_cal, MassOffset};
 use crate::sched::DecoderLease;
 use crate::stages::convert::ms1_denoise::Ms1Denoise;
 use crate::stages::convert::tims_frames::{
-    raw_of_spectra, scan_band, slot_scans, sum_events, tof_window, FrameIndex, Sum, TofFrame,
+    raw_of_spectra, scan_band, slot_scans_small, sum_events, sum_events_inten_n, sum_events_no_tof,
+    sum_events_tof_n, tof_window, FrameIndex, SmallScans, Sum, TofFrame, MAX_TOF,
 };
 use crate::stages::convert::RawTdf;
-use crate::stages::extract::{ms1_neighbours, nearest_index, read_run_windows};
+use crate::stages::extract::{ms1_neighbours, nearest_index};
 
 /// The file extract writes its centroid traces to when retrace runs after it, beside
 /// `chromatograms.parquet`. Deleted once retrace has written the rebuilt table.
@@ -83,29 +92,34 @@ const RT_MATCH_S: f64 = 1e-3;
 const APEX_MZ_HALF_POINTS: usize = 2;
 
 /// Chromatogram readers a call takes beyond its first: up to its row-group count and its
-/// thread pool allow, so `--threads 1` reads on one thread; 1 + 7 is the eight readers the
-/// stage was measured with.
-const READER_EXTRAS: usize = 7;
+/// thread pool allow, so `--threads 1` reads on one thread; 1 + 2 bounds concurrent reader
+/// memory and avoids saturating the shared codec pool.
+const READER_EXTRAS: usize = 2;
 
-/// Concurrent retrace calls that each get all [`READER_EXTRAS`] from the process-wide
-/// budget ([`DecoderLease`]). Each reader holds about one decoded row group of traces
-/// (~0.1 GB), so the budget stays process-wide rather than multiplying freely with
-/// `experiment.parallel_runs`. With a budget of one call's extras, the first of five
-/// concurrent retraces on HYE diaPASEF took all seven, the others read on one thread, and
-/// the slowest spent 390 s of its 489 s reading: one call's readers then set the wall time
-/// of the whole parallel phase. An automatic `run-experiment` plan grows the budget to
-/// every concurrent chain's share while its chains run ([`grow_readers_for_chains`]).
-const READER_CALLS: usize = 4;
+/// Extra readers of the process-wide pool not currently leased. Bounded at
+/// [`READER_EXTRAS`] (`2`): concurrent chains divide the three readers and the writer's
+/// in-flight row groups evenly via [`readers_for_chains`] and [`row_groups_in_flight_for`]
+/// so memory stays capped under `experiment.parallel_runs`.
+static READER_BUDGET: crate::sched::BudgetPool = crate::sched::BudgetPool::new(READER_EXTRAS);
 
-/// Extra readers of the process-wide pool not currently leased.
-static READER_BUDGET: AtomicUsize = AtomicUsize::new(READER_EXTRAS * READER_CALLS);
+/// Readers a retrace call requests, dividing `1 + READER_EXTRAS` evenly across concurrent
+/// chains while staying within the span count, thread pool, and at least one reader.
+fn readers_for_chains(n_spans: usize, threads: usize, chains: usize) -> usize {
+    let per_chain = ((1 + READER_EXTRAS) / chains.max(1)).max(1);
+    n_spans.min(per_chain).min(threads).max(1)
+}
 
-/// Grow the reader pool so that `chains` concurrent retrace calls can each take all
-/// [`READER_EXTRAS`], until the guard drops; `None` when the pool already holds that many.
-/// For the per-run chains of an automatic `run-experiment` plan (`sched::BudgetGrowth`).
-pub(crate) fn grow_readers_for_chains(chains: usize) -> Option<crate::sched::BudgetGrowth> {
-    let add = (READER_EXTRAS * chains).saturating_sub(READER_EXTRAS * READER_CALLS);
-    (add > 0).then(|| crate::sched::BudgetGrowth::add(&READER_BUDGET, add))
+/// Writer row groups kept in flight per retrace call, dividing
+/// [`chromatograms::ROW_GROUPS_IN_FLIGHT`] evenly across concurrent chains (at least one).
+fn row_groups_in_flight_for(chains: usize) -> usize {
+    (chromatograms::ROW_GROUPS_IN_FLIGHT / chains.max(1)).max(1)
+}
+
+/// Kept as a no-op so `run_experiment` compiles unchanged while [`READER_BUDGET`] stays
+/// strictly bounded at [`READER_EXTRAS`] and concurrent chains scale via
+/// [`readers_for_chains`].
+pub(crate) fn grow_readers_for_chains(_chains: usize) -> Option<crate::sched::BudgetGrowth> {
+    None
 }
 
 // `retrace.repick`: the 1/K0 profile of each candidate peak is binned at REPICK_BIN over the
@@ -114,6 +128,14 @@ pub(crate) fn grow_readers_for_chains(chains: usize) -> Option<crate::sched::Bud
 const REPICK_BIN: f64 = 0.002;
 const REPICK_BAND_BINS: usize = 7;
 const REPICK_RT_HW_S: f64 = 1.5;
+
+const DEFAULT_MS1_SLAB_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+const MIN_MS1_SLAB_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+const MAX_MS1_SLABS: usize = 16;
+const MS1_SAMPLE_FRAMES: usize = 16;
+const MAX_WINDOWS_PER_SUBSPAN: usize = 2;
+const SPILL_DECODE_CHUNK: usize = 256;
+const APEX_MZ_SLOTS: usize = 2 * APEX_MZ_HALF_POINTS + 1;
 
 pub struct RetraceParams<'a> {
     /// The diaPASEF `.d` the run was converted from.
@@ -141,6 +163,13 @@ pub struct RetraceParams<'a> {
     /// `convert.tdf_ms1_denoise`: the MS1 frames held here pass the MS1 noise filter convert
     /// applied, so the rebuilt MS1 traces read the same MS1 events as extract's.
     pub ms1_denoise: bool,
+    /// Empirical Pass-2 RT prior scale (seconds) applied during `retrace.repick`; `0.0`
+    /// disables the RT prior. Passed explicitly by the second-pass chain so manual Pass-1
+    /// `extract.apex_rt_prior_s` settings do not affect `retrace.repick`.
+    pub repick_rt_prior_sigma: f64,
+    /// Empirical Pass-2 1/K0 prior scale (`2 * sigma_mad_im`, clamped to `[0.005, 0.015]`)
+    /// applied alongside the RT prior during `retrace.repick`; `0.0` disables the 1/K0 prior.
+    pub repick_im_prior_sigma: f64,
 }
 
 /// The two tables retrace wrote, with the hashes their reports carry.
@@ -203,6 +232,10 @@ pub struct ChainFiles<'a> {
     pub mass_cal: &'a str,
     /// `chromatograms.parquet`.
     pub out: &'a str,
+    /// Empirical Pass-2 RT prior scale for `retrace.repick` (`0.0` disables).
+    pub repick_rt_prior_sigma: f64,
+    /// Empirical Pass-2 1/K0 prior scale for `retrace.repick` (`0.0` disables).
+    pub repick_im_prior_sigma: f64,
 }
 
 /// The orchestrators' second hook, after extract and before features: rebuild the traces
@@ -232,6 +265,8 @@ pub fn run_if_enabled(
         cfg: &cfg.retrace,
         config_hash,
         ms1_denoise: cfg.convert.tdf_ms1_denoise,
+        repick_rt_prior_sigma: f.repick_rt_prior_sigma,
+        repick_im_prior_sigma: f.repick_im_prior_sigma,
     })?;
     // The centroid table is read by nothing once the rebuilt one is written (12-17 GB per
     // HYE diaPASEF run).
@@ -256,7 +291,7 @@ enum Kind {
 /// is an MS1 row under `retrace.ms1` or a fragment with a positive prediction. Extract
 /// evaluates the same rule when it writes a skeleton table ([`Skeleton`]), so a row it
 /// leaves as zeros is one this stage rebuilds. A fragment row without a grid of its own is
-/// asked about with its candidate's shared grid ([`shared_grid`]), which extract never
+/// asked about with its candidate's shared grid ([`shared_grid_id`]), which extract never
 /// zeroes: it wrote no trace there.
 fn row_kind(
     has_points: bool,
@@ -335,6 +370,7 @@ impl Skeleton {
 /// One rebuilt row: its kind, its intensity and 1/K0 lists, the raw events summed, the
 /// grid points without a decoded frame, and for a rebuilt `ms1_mono` row the
 /// intensity-weighted ppm residual of its raw events against the row's m/z.
+#[cfg(test)]
 struct RowOut {
     kind: Kind,
     /// The grid of a fragment row that had none and got a trace (its candidate's shared
@@ -351,6 +387,7 @@ struct RowOut {
     obs_mz: Option<f64>,
 }
 
+#[cfg(test)]
 impl RowOut {
     /// A row written as extract wrote it.
     fn copied(int: Vec<f32>, im: Vec<f32>) -> RowOut {
@@ -369,10 +406,11 @@ impl RowOut {
 }
 
 /// What one rebuilt row reads off the raw events of its planned grid points.
+#[cfg(test)]
 struct RawTrace {
     int: Vec<f32>,
     /// Per-point intensity-weighted 1/K0, `+0.0` wherever the trace is `+0.0`, as extract
-    /// writes it, so both layouts decode to the same list.
+    /// writes it, so both layouts decode to the same list. Empty for MS1 rows.
     im: Vec<f32>,
     events: u64,
     /// Grid points without a decoded frame.
@@ -390,6 +428,7 @@ struct RawTrace {
 /// [`Ms1Seen`]). `w`/`tofw` average the raw TOF index over the points within `tof_half` of
 /// `k_apex` (`None` for `tof_half`: every point, the MS1 mass residual's rule), and are
 /// empty without an apex point.
+#[cfg(test)]
 fn sum_row(
     points: &[Point],
     tof: (u32, u32),
@@ -400,7 +439,11 @@ fn sum_row(
 ) -> RawTrace {
     let mut t = RawTrace {
         int: Vec::with_capacity(points.len()),
-        im: Vec::with_capacity(points.len()),
+        im: if ms1 {
+            Vec::new()
+        } else {
+            Vec::with_capacity(points.len())
+        },
         events: 0,
         misses: 0,
         at_apex: Sum::default(),
@@ -418,11 +461,13 @@ fn sum_row(
         t.events += sum.n as u64;
         let hit = sum.inten > 0.0;
         t.int.push(if hit { sum.inten as f32 } else { 0.0 });
-        t.im.push(if hit {
-            (sum.imw / sum.inten) as f32
-        } else {
-            0.0
-        });
+        if !ms1 {
+            t.im.push(if hit {
+                (sum.imw / sum.inten) as f32
+            } else {
+                0.0
+            });
+        }
         if k_apex == Some(i) {
             t.at_apex = sum;
         }
@@ -443,45 +488,486 @@ fn sum_row(
 /// mode: its observed fragments and its MS1 rows), which a fragment row without a trace is
 /// rebuilt on. `None` when no row has a grid, or when the rows' axes differ (sparse mode,
 /// where an axis lists one fragment's own centroids and is no grid).
+#[cfg(test)]
 fn shared_grid(rts: &[Vec<f32>]) -> Option<&[f32]> {
     let mut grids = rts.iter().map(|g| &g[..]).filter(|g| !g.is_empty());
     let first = grids.next()?;
     grids.all(|g| g == first).then_some(first)
 }
 
+/// Sentinel `axis_id` for a row with an empty retention-time axis.
+const AXIS_EMPTY: u32 = u32::MAX;
+
+/// Whether two axes hold the same IEEE-754 bit patterns (distinguishing `-0.0` from `+0.0`
+/// and matching identical NaN payloads).
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ms1Role {
+    Mono,
+    Iso1,
+    Iso2,
+    Other,
+}
+
+fn ms1_role_of(name: &str) -> Ms1Role {
+    match name {
+        "ms1_mono" => Ms1Role::Mono,
+        "ms1_iso1" => Ms1Role::Iso1,
+        "ms1_iso2" => Ms1Role::Iso2,
+        _ => Ms1Role::Other,
+    }
+}
+
+#[inline]
+fn bit_set(bits: &mut [u64], i: usize) {
+    bits[i >> 6] |= 1u64 << (i & 63);
+}
+
+#[inline]
+fn bit_get(bits: &[u64], i: usize) -> bool {
+    let w = i >> 6;
+    w < bits.len() && (bits[w] & (1u64 << (i & 63))) != 0
+}
+
+/// Append dense slice `lo..hi` of a trace whose non-`+0.0` stored run starts at `in_off`,
+/// padding outside `in_off..in_off + stored.len()` with `+0.0`.
+fn append_dense_slice(stored: &[f32], in_off: usize, lo: usize, hi: usize, out: &mut Vec<f32>) {
+    if lo >= hi {
+        return;
+    }
+    let in_end = in_off + stored.len();
+    let ov_lo = lo.max(in_off);
+    let ov_hi = hi.min(in_end);
+    if ov_lo >= ov_hi {
+        out.resize(out.len() + (hi - lo), 0.0);
+    } else {
+        out.resize(out.len() + (ov_lo - lo), 0.0);
+        out.extend_from_slice(&stored[ov_lo - in_off..ov_hi - in_off]);
+        out.resize(out.len() + (hi - ov_hi), 0.0);
+    }
+}
+
 /// One planned grid point: the decoded frames to sum in (none: no frame at that RT; one for
 /// a fragment point; the [`ms1_neighbours`] for an MS1 point) and the scan ranges to sum.
+#[cfg(test)]
 type Point<'a> = (Vec<&'a TofFrame>, Vec<(usize, usize)>);
 
-/// One row group of the input chromatograms, in the v1 form.
+/// Zero-copy output of [`SpanIn::whole_candidates`]: the completed candidate carried from
+/// the preceding span (`head`, if any) plus the live slice `body_start..body_end` of `read`.
+struct WholeSpan {
+    /// Completed candidate carried from the previous span (~15 rows), if any.
+    head: Option<SpanIn>,
+    /// Uncopied `read` buffer; live rows are `body_start..body_end`.
+    body: SpanIn,
+    body_start: usize,
+    body_end: usize,
+}
+
+impl WholeSpan {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.head.as_ref().is_none_or(SpanIn::is_empty) && self.body_start >= self.body_end
+    }
+}
+
+/// One row group of the input chromatograms in flat skeleton-aware CSR form.
 #[derive(Default)]
 struct SpanIn {
     cid: Vec<u32>,
-    name: Vec<String>,
+    /// Interned fragment-name index into `names`.
+    name_id: Vec<u32>,
+    names: Vec<String>,
+    /// Precomputed `names[id].starts_with("ms1_")` (exact rule for `row_kind` and `lent`).
+    name_is_ms1_prefix: Vec<bool>,
+    /// Precomputed `names[id].starts_with("ms1")` (exact rule for `Apex` and `repick_subspan`).
+    name_is_ms1_broad: Vec<bool>,
+    /// Precomputed `Ms1Role` (`Mono`/`Iso1`/`Iso2`/`Other`).
+    name_ms1_role: Vec<Ms1Role>,
     fmz: Vec<f64>,
     obs: Vec<f64>,
     pint: Vec<f32>,
-    rt: Vec<Vec<f32>>,
-    int: Vec<Vec<f32>>,
-    im: Vec<Vec<f32>>,
+    /// Index into `rt_offs`, or `AXIS_EMPTY` (`u32::MAX`) when row has no RT axis.
+    axis_id: Vec<u32>,
+    /// Flat deduplicated RT axes: axis `a` is `&rt_vals[rt_offs[a]..rt_offs[a + 1]]`.
+    rt_offs: Vec<usize>,
+    rt_vals: Vec<f32>,
+    /// Precomputed per-axis flag: `true` if `axis(a)` contains any NaN (for O(1) `shared_grid_id`).
+    rt_has_nan: Vec<bool>,
+    /// Compact (unexpanded) stored intensity & IM runs per row:
+    /// `stored_int(r) = &int_vals[int_offs[r]..int_offs[r + 1]]`,
+    /// `stored_im(r)  = &im_vals[im_offs[r]..im_offs[r + 1]]`.
+    /// Separate `im_offs` keeps v1 inputs valid even if a synthetic v1 table has empty `im`.
+    int_offs: Vec<usize>,
+    int_vals: Vec<f32>,
+    im_offs: Vec<usize>,
+    im_vals: Vec<f32>,
+    /// v2 `trace_offset` / `trace_len` (v1: `0` and `int_slice.len() as u32`).
+    trace_offset: Vec<u32>,
+    trace_len: Vec<u32>,
+}
+
+/// The one retention-time axis ID every non-empty row of `range` shares, matching
+/// `shared_grid` semantics (including `-0.0 == 0.0` fallback and `NaN != NaN` rejection).
+fn shared_grid_id(span: &SpanIn, range: std::ops::Range<usize>) -> Option<u32> {
+    let mut first_aid = AXIS_EMPTY;
+    let mut n_non_empty = 0usize;
+    let mut all_same_id = true;
+    for r in range.clone() {
+        let aid = span.axis_id[r];
+        if aid == AXIS_EMPTY {
+            continue;
+        }
+        n_non_empty += 1;
+        if first_aid == AXIS_EMPTY {
+            first_aid = aid;
+        } else if aid != first_aid {
+            all_same_id = false;
+        }
+    }
+    if first_aid == AXIS_EMPTY {
+        return None;
+    }
+    if all_same_id {
+        return (!span.rt_has_nan[first_aid as usize] || n_non_empty == 1).then_some(first_aid);
+    }
+    let first = span.axis(first_aid);
+    for r in range {
+        let aid = span.axis_id[r];
+        if aid != AXIS_EMPTY && aid != first_aid && span.axis(aid) != first {
+            return None;
+        }
+    }
+    Some(first_aid)
 }
 
 impl SpanIn {
-    /// The rows `[first, first + n)`, a whole row group, decoded to their v1 form.
-    fn read(ch: &TableFile, first: usize, n: usize) -> Result<SpanIn> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.cid.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.cid.is_empty()
+    }
+
+    #[inline]
+    fn name(&self, r: usize) -> &str {
+        &self.names[self.name_id[r] as usize]
+    }
+
+    #[inline]
+    fn is_ms1_prefix(&self, r: usize) -> bool {
+        self.name_is_ms1_prefix[self.name_id[r] as usize]
+    }
+
+    #[inline]
+    fn is_ms1_broad(&self, r: usize) -> bool {
+        self.name_is_ms1_broad[self.name_id[r] as usize]
+    }
+
+    #[inline]
+    fn ms1_role(&self, r: usize) -> Ms1Role {
+        self.name_ms1_role[self.name_id[r] as usize]
+    }
+
+    #[inline]
+    fn axis(&self, aid: u32) -> &[f32] {
+        if aid == AXIS_EMPTY {
+            &[]
+        } else {
+            let a = aid as usize;
+            &self.rt_vals[self.rt_offs[a]..self.rt_offs[a + 1]]
+        }
+    }
+
+    #[inline]
+    fn rt_slice(&self, r: usize) -> &[f32] {
+        self.axis(self.axis_id[r])
+    }
+
+    #[inline]
+    fn stored_int(&self, r: usize) -> &[f32] {
+        &self.int_vals[self.int_offs[r]..self.int_offs[r + 1]]
+    }
+
+    #[inline]
+    fn stored_im(&self, r: usize) -> &[f32] {
+        &self.im_vals[self.im_offs[r]..self.im_offs[r + 1]]
+    }
+
+    fn push_axis(&mut self, axis: &[f32]) -> u32 {
+        if axis.is_empty() {
+            return AXIS_EMPTY;
+        }
+        if self.rt_offs.is_empty() {
+            self.rt_offs.push(0);
+        }
+        let aid = u32::try_from(self.rt_has_nan.len()).expect("fewer than 2^32 distinct axes");
+        self.rt_vals.extend_from_slice(axis);
+        self.rt_offs.push(self.rt_vals.len());
+        self.rt_has_nan.push(axis.iter().any(|x| x.is_nan()));
+        aid
+    }
+
+    #[cfg(test)]
+    fn intern_name(&mut self, map: &mut HashMap<String, u32>, s: &str) -> u32 {
+        if let Some(&id) = map.get(s) {
+            return id;
+        }
+        let id = u32::try_from(self.names.len()).expect("fewer than 2^32 distinct fragment names");
+        map.insert(s.to_owned(), id);
+        self.names.push(s.to_owned());
+        self.name_is_ms1_prefix.push(s.starts_with("ms1_"));
+        self.name_is_ms1_broad.push(s.starts_with("ms1"));
+        self.name_ms1_role.push(ms1_role_of(s));
+        id
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_test_row(
+        &mut self,
+        name_map: &mut HashMap<String, u32>,
+        cid: u32,
+        name: &str,
+        fmz: f64,
+        obs: f64,
+        pint: f32,
+        rt: &[f32],
+        int_stored: &[f32],
+        im_stored: &[f32],
+        trace_offset: u32,
+        trace_len: u32,
+    ) {
+        if self.int_offs.is_empty() {
+            self.int_offs.push(0);
+            self.im_offs.push(0);
+        }
+        let nid = self.intern_name(name_map, name);
+        let aid = if rt.is_empty() {
+            AXIS_EMPTY
+        } else if let Some(last) = self.rt_has_nan.len().checked_sub(1) {
+            if same_bits(self.axis(last as u32), rt) {
+                last as u32
+            } else {
+                self.push_axis(rt)
+            }
+        } else {
+            self.push_axis(rt)
+        };
+        self.cid.push(cid);
+        self.name_id.push(nid);
+        self.fmz.push(fmz);
+        self.obs.push(obs);
+        self.pint.push(pint);
+        self.axis_id.push(aid);
+        self.int_vals.extend_from_slice(int_stored);
+        self.int_offs.push(self.int_vals.len());
+        self.im_vals.extend_from_slice(im_stored);
+        self.im_offs.push(self.im_vals.len());
+        self.trace_offset.push(trace_offset);
+        self.trace_len.push(trace_len);
+    }
+
+    /// The rows `[first, first + n)`, a whole row group, kept compact without expanding v2
+    /// traces or allocating per-row `String` / `Vec<f32>` values. Uses a single decode thread
+    /// and keeps `frag_name` dictionary-encoded so reader threads never touch the codec pool.
+    fn read(
+        ch: &TableFile,
+        first: usize,
+        n: usize,
+        layout: Layout,
+        opt: Optional,
+    ) -> Result<SpanIn> {
+        if n == 0 {
+            return Ok(SpanIn::default());
+        }
         let t = ch.span(first, n)?;
-        let mut s = SpanIn::default();
-        chromatograms::for_each_row(&t, |r| {
-            s.cid.push(r.cid);
-            s.name.push(r.name.to_string());
-            s.fmz.push(r.frag_mz.unwrap_or(f64::NAN));
-            s.obs.push(r.frag_obs_mz.unwrap_or(0.0));
-            s.pint.push(r.predicted_intensity);
-            s.rt.push(r.rt.to_vec());
-            s.int.push(r.intensity.to_vec());
-            s.im.push(r.im.unwrap_or(&[]).to_vec());
-            Ok(())
-        })?;
+        let mut cols = vec!["candidate_id", "frag_name", "predicted_intensity"];
+        if opt.frag_mz {
+            cols.push("frag_mz");
+        }
+        if opt.frag_obs_mz {
+            cols.push("frag_obs_mz");
+        }
+        cols.extend_from_slice(layout.trace_columns());
+        if opt.im {
+            cols.push(layout.im_column());
+        }
+        let (rt_col_name, int_col_name, im_col_name) = (
+            layout.rt_column(),
+            layout.intensity_column(),
+            layout.im_column(),
+        );
+        let reader = t.scan_dict(
+            Some(&cols),
+            1 << 12,
+            &["frag_name"],
+            &ScanOptions::default().with_decode_threads(1),
+        )?;
+        let mut s = SpanIn {
+            cid: Vec::with_capacity(n),
+            name_id: Vec::with_capacity(n),
+            fmz: Vec::with_capacity(n),
+            obs: Vec::with_capacity(n),
+            pint: Vec::with_capacity(n),
+            axis_id: Vec::with_capacity(n),
+            rt_offs: Vec::with_capacity((n / 12).max(16) + 1),
+            int_offs: Vec::with_capacity(n + 1),
+            im_offs: Vec::with_capacity(n + 1),
+            trace_offset: Vec::with_capacity(n),
+            trace_len: Vec::with_capacity(n),
+            ..SpanIn::default()
+        };
+        s.rt_offs.push(0);
+        s.int_offs.push(0);
+        s.im_offs.push(0);
+        let mut dec = chromatograms::Decoder::new();
+        let mut interner = StrInterner::new();
+        let mut open_cid: Option<u32> = None;
+        let mut open_axis_id: u32 = AXIS_EMPTY;
+        for b in reader {
+            let b = b?;
+            let get_col = |name: &str| -> Result<&ArrayRef> {
+                let i = b
+                    .schema()
+                    .index_of(name)
+                    .map_err(|_| anyhow!("chromatograms batch has no column '{name}'"))?;
+                Ok(b.column(i))
+            };
+            let cid = get_col("candidate_id")?
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| anyhow!("chromatograms column 'candidate_id' is not u32"))?;
+            let name_view = StrBatch::of(get_col("frag_name")?)
+                .ok_or_else(|| anyhow!("chromatograms column 'frag_name' is not utf8"))?;
+            interner.begin(&name_view);
+            let fmz_col = if opt.frag_mz {
+                Some(
+                    get_col("frag_mz")?
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .ok_or_else(|| anyhow!("chromatograms column 'frag_mz' is not f64"))?,
+                )
+            } else {
+                None
+            };
+            let obs_col = if opt.frag_obs_mz {
+                Some(
+                    get_col("frag_obs_mz")?
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .ok_or_else(|| anyhow!("chromatograms column 'frag_obs_mz' is not f64"))?,
+                )
+            } else {
+                None
+            };
+            let pint = get_col("predicted_intensity")?
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| anyhow!("chromatograms column 'predicted_intensity' is not f32"))?;
+            let rt = ListF32::of(get_col(rt_col_name)?, rt_col_name)?;
+            let int = ListF32::of(get_col(int_col_name)?, int_col_name)?;
+            let im = if opt.im {
+                Some(ListF32::of(get_col(im_col_name)?, im_col_name)?)
+            } else {
+                None
+            };
+            let trace = match layout {
+                Layout::V1 => None,
+                Layout::V2 => Some(chromatograms::TraceCols::of(&b)?),
+            };
+            for k in 0..b.num_rows() {
+                let c = cid.value(k);
+                let nid = interner
+                    .row(&name_view, k)
+                    .unwrap_or_else(|| interner.intern(""));
+                if nid as usize == s.name_is_ms1_prefix.len() {
+                    let nm = &interner.values()[nid as usize];
+                    s.name_is_ms1_prefix.push(nm.starts_with("ms1_"));
+                    s.name_is_ms1_broad.push(nm.starts_with("ms1"));
+                    s.name_ms1_role.push(ms1_role_of(nm));
+                }
+                let rt_k = rt.row_slice(k, rt_col_name)?;
+                let int_k = int.row_slice(k, int_col_name)?;
+                let im_k = match &im {
+                    Some(a) => Some(a.row_slice(k, im_col_name)?),
+                    None => None,
+                };
+                let (aid, off, len) = match &trace {
+                    Some(tr) => {
+                        let (off, len) = (tr.offset(k), tr.len(k));
+                        if let Some(im_slice) = im_k {
+                            if im_slice.len() != int_k.len() {
+                                bail!(
+                                    "chromatogram row for candidate_id {c} stores {} mobility \
+                                     values beside {} intensity values",
+                                    im_slice.len(),
+                                    int_k.len()
+                                );
+                            }
+                        }
+                        let axis = dec.axis(c, rt_k, int_k, off, len)?;
+                        let aid = if len == 0 {
+                            AXIS_EMPTY
+                        } else if rt_k.is_empty()
+                            || (open_cid == Some(c)
+                                && open_axis_id != AXIS_EMPTY
+                                && same_bits(s.axis(open_axis_id), axis))
+                        {
+                            debug_assert_eq!(open_cid, Some(c));
+                            debug_assert_ne!(open_axis_id, AXIS_EMPTY);
+                            open_axis_id
+                        } else {
+                            let a = s.push_axis(axis);
+                            open_cid = Some(c);
+                            open_axis_id = a;
+                            a
+                        };
+                        (aid, off, len)
+                    }
+                    None => {
+                        let aid = if rt_k.is_empty() {
+                            AXIS_EMPTY
+                        } else if open_cid == Some(c)
+                            && open_axis_id != AXIS_EMPTY
+                            && same_bits(s.axis(open_axis_id), rt_k)
+                        {
+                            open_axis_id
+                        } else {
+                            let a = s.push_axis(rt_k);
+                            open_cid = Some(c);
+                            open_axis_id = a;
+                            a
+                        };
+                        let len = u32::try_from(int_k.len()).map_err(|_| {
+                            anyhow!(
+                                "chromatogram row for candidate_id {c} has {} points, above u32",
+                                int_k.len()
+                            )
+                        })?;
+                        (aid, 0, len)
+                    }
+                };
+                s.cid.push(c);
+                s.name_id.push(nid);
+                s.fmz.push(fmz_col.map_or(f64::NAN, |a| a.value(k)));
+                s.obs.push(obs_col.map_or(0.0, |a| a.value(k)));
+                s.pint.push(pint.value(k));
+                s.axis_id.push(aid);
+                s.int_vals.extend_from_slice(int_k);
+                s.int_offs.push(s.int_vals.len());
+                s.im_vals.extend_from_slice(im_k.unwrap_or(&[]));
+                s.im_offs.push(s.im_vals.len());
+                s.trace_offset.push(off);
+                s.trace_len.push(len);
+            }
+        }
+        s.names = interner.into_values();
         if s.cid.len() != n {
             bail!(
                 "{}: rows {first}..{} read back as {} rows",
@@ -493,49 +979,155 @@ impl SpanIn {
         Ok(s)
     }
 
-    /// Move the rows of the last candidate out, leaving the candidates before it. A
-    /// candidate's rows are rebuilt together (an unobserved fragment takes its siblings'
-    /// grid, the M-1 sum the MS1 rows' m/z), so the rows a row group ends on wait for the
-    /// rest of their candidate in the next one ([`SpanIn::append`]).
-    fn split_last_candidate(&mut self) -> SpanIn {
-        let at = match self.cid.last() {
-            Some(&c) => self.cid.iter().rposition(|&x| x != c).map_or(0, |i| i + 1),
-            None => 0,
+    /// Append rows `range` from `src`, remapping interned fragment names and axes.
+    /// Used only for the ~1..16 rows of a candidate split across a row-group seam.
+    fn append_rows_from(&mut self, src: &SpanIn, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        if self.int_offs.is_empty() {
+            self.int_offs.push(0);
+            self.im_offs.push(0);
+        }
+        let mut name_remap: Vec<(u32, u32)> = Vec::new();
+        let mut axis_remap: Vec<(u32, u32)> = Vec::new();
+        for r in range {
+            self.cid.push(src.cid[r]);
+            let src_nid = src.name_id[r];
+            let dst_nid = match name_remap.iter().find(|&&(k, _)| k == src_nid) {
+                Some(&(_, v)) => v,
+                None => {
+                    let nm = &src.names[src_nid as usize];
+                    let v = match self.names.iter().position(|x| x == nm) {
+                        Some(pos) => pos as u32,
+                        None => {
+                            let pos = u32::try_from(self.names.len())
+                                .expect("fewer than 2^32 distinct fragment names");
+                            self.names.push(nm.clone());
+                            self.name_is_ms1_prefix
+                                .push(src.name_is_ms1_prefix[src_nid as usize]);
+                            self.name_is_ms1_broad
+                                .push(src.name_is_ms1_broad[src_nid as usize]);
+                            self.name_ms1_role.push(src.name_ms1_role[src_nid as usize]);
+                            pos
+                        }
+                    };
+                    name_remap.push((src_nid, v));
+                    v
+                }
+            };
+            self.name_id.push(dst_nid);
+            self.fmz.push(src.fmz[r]);
+            self.obs.push(src.obs[r]);
+            self.pint.push(src.pint[r]);
+            let src_aid = src.axis_id[r];
+            let dst_aid = if src_aid == AXIS_EMPTY {
+                AXIS_EMPTY
+            } else {
+                match axis_remap.iter().find(|&&(k, _)| k == src_aid) {
+                    Some(&(_, v)) => v,
+                    None => {
+                        let ax = src.axis(src_aid);
+                        let v = if let Some(last) = self.rt_has_nan.len().checked_sub(1) {
+                            if same_bits(self.axis(last as u32), ax) {
+                                last as u32
+                            } else {
+                                self.push_axis(ax)
+                            }
+                        } else {
+                            self.push_axis(ax)
+                        };
+                        axis_remap.push((src_aid, v));
+                        v
+                    }
+                }
+            };
+            self.axis_id.push(dst_aid);
+            self.int_vals.extend_from_slice(src.stored_int(r));
+            self.int_offs.push(self.int_vals.len());
+            self.im_vals.extend_from_slice(src.stored_im(r));
+            self.im_offs.push(self.im_vals.len());
+            self.trace_offset.push(src.trace_offset[r]);
+            self.trace_len.push(src.trace_len[r]);
+        }
+    }
+
+    /// The rows to rebuild now without copying the body of `read`: the carried candidate
+    /// (completed with the matching prefix of `read`, if any) becomes `head`, the trailing
+    /// partial candidate (unless `last`) is copied into `carry`, and the remaining whole
+    /// candidates stay in place inside `body[body_start..body_end]`.
+    fn whole_candidates(carry: &mut SpanIn, read: SpanIn, last: bool) -> WholeSpan {
+        if read.is_empty() {
+            let head = (last && !carry.is_empty()).then(|| std::mem::take(carry));
+            return WholeSpan {
+                head,
+                body: read,
+                body_start: 0,
+                body_end: 0,
+            };
+        }
+        let k = if carry.is_empty() {
+            0
+        } else {
+            let c0 = carry.cid[0];
+            read.cid.iter().position(|&c| c != c0).unwrap_or(read.len())
         };
-        SpanIn {
-            cid: self.cid.split_off(at),
-            name: self.name.split_off(at),
-            fmz: self.fmz.split_off(at),
-            obs: self.obs.split_off(at),
-            pint: self.pint.split_off(at),
-            rt: self.rt.split_off(at),
-            int: self.int.split_off(at),
-            im: self.im.split_off(at),
+        if k == read.len() {
+            carry.append_rows_from(&read, 0..k);
+            let head = last.then(|| std::mem::take(carry));
+            return WholeSpan {
+                head,
+                body: SpanIn::default(),
+                body_start: 0,
+                body_end: 0,
+            };
         }
-    }
-
-    /// The rows to rebuild now: those carried from the span before, then `read`, less the
-    /// rows of the last candidate, which are carried on unless this is the `last` span. Every
-    /// candidate is therefore rebuilt whole, exactly once, and the rows keep their order.
-    fn whole_candidates(carry: &mut SpanIn, read: SpanIn, last: bool) -> SpanIn {
-        let mut span = std::mem::take(carry);
-        span.append(read);
-        if !last {
-            *carry = span.split_last_candidate();
+        let head = if !carry.is_empty() {
+            carry.append_rows_from(&read, 0..k);
+            Some(std::mem::take(carry))
+        } else {
+            None
+        };
+        if last {
+            let end = read.len();
+            return WholeSpan {
+                head,
+                body: read,
+                body_start: k,
+                body_end: end,
+            };
         }
-        span
-    }
-
-    /// The rows of `o` after these, in order.
-    fn append(&mut self, mut o: SpanIn) {
-        self.cid.append(&mut o.cid);
-        self.name.append(&mut o.name);
-        self.fmz.append(&mut o.fmz);
-        self.obs.append(&mut o.obs);
-        self.pint.append(&mut o.pint);
-        self.rt.append(&mut o.rt);
-        self.int.append(&mut o.int);
-        self.im.append(&mut o.im);
+        let last_cid = *read.cid.last().expect("read non-empty");
+        let tail_start = read
+            .cid
+            .iter()
+            .rposition(|&c| c != last_cid)
+            .map_or(0, |i| i + 1);
+        if k == 0 && tail_start == 0 {
+            *carry = read;
+            WholeSpan {
+                head,
+                body: SpanIn::default(),
+                body_start: 0,
+                body_end: 0,
+            }
+        } else if tail_start <= k {
+            carry.append_rows_from(&read, tail_start..read.len());
+            WholeSpan {
+                head,
+                body: SpanIn::default(),
+                body_start: 0,
+                body_end: 0,
+            }
+        } else {
+            carry.append_rows_from(&read, tail_start..read.len());
+            WholeSpan {
+                head,
+                body: read,
+                body_start: k,
+                body_end: tail_start,
+            }
+        }
     }
 }
 
@@ -568,14 +1160,110 @@ struct Apex {
 /// A finished candidate: id, the fragment scalars (`None`: not refreshed), the MS1 apex
 /// values, and the raw 1/K0 evidence at the apex (`im_mad` and `ms1_im`, each `None` without
 /// raw signal there).
+const APEX_HAS_FRAG: u8 = 1 << 0;
+const APEX_HAS_MS1_0: u8 = 1 << 1;
+const APEX_HAS_MS1_1: u8 = 1 << 2;
+const APEX_HAS_MS1_2: u8 = 1 << 3;
+const APEX_HAS_IM_MAD: u8 = 1 << 4;
+const APEX_HAS_MS1_IM: u8 = 1 << 5;
+const APEX_HAS_MS1_M1: u8 = 1 << 6;
+const APEX_MS1_FLAGS: [u8; 3] = [APEX_HAS_MS1_0, APEX_HAS_MS1_1, APEX_HAS_MS1_2];
+
+/// A finished candidate packed into 64 bytes exact via presence bitmask `flags`.
+/// Inactive float slots store `0.0` for canonical `PartialEq`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ApexRow {
-    cid: u32,
-    frag: Option<(f32, i32)>,
-    ms1: [Option<f64>; 3],
-    im_mad: Option<f64>,
-    ms1_im: Option<f64>,
-    ms1_m1: Option<f64>,
+    ms1: [f64; 3],       // 24 B
+    im_mad: f64,         //  8 B
+    ms1_im: f64,         //  8 B
+    ms1_m1: f64,         //  8 B
+    cid: u32,            //  4 B
+    frag_inten: f32,     //  4 B
+    frag_n_matched: i32, //  4 B
+    flags: u8,           //  1 B + 3 B pad => 64 B exact
+}
+
+impl ApexRow {
+    fn from_opts(
+        cid: u32,
+        frag: Option<(f32, i32)>,
+        ms1_opt: [Option<f64>; 3],
+        im_mad: Option<f64>,
+        ms1_im: Option<f64>,
+        ms1_m1: Option<f64>,
+    ) -> Self {
+        let mut flags = 0u8;
+        let (frag_inten, frag_n_matched) = match frag {
+            Some((a, k)) => {
+                flags |= APEX_HAS_FRAG;
+                (a, k)
+            }
+            None => (0.0, 0),
+        };
+        let mut ms1 = [0.0f64; 3];
+        for (j, v) in ms1_opt.into_iter().enumerate() {
+            if let Some(x) = v {
+                flags |= APEX_MS1_FLAGS[j];
+                ms1[j] = x;
+            }
+        }
+        let im_mad = match im_mad {
+            Some(x) => {
+                flags |= APEX_HAS_IM_MAD;
+                x
+            }
+            None => 0.0,
+        };
+        let ms1_im = match ms1_im {
+            Some(x) => {
+                flags |= APEX_HAS_MS1_IM;
+                x
+            }
+            None => 0.0,
+        };
+        let ms1_m1 = match ms1_m1 {
+            Some(x) => {
+                flags |= APEX_HAS_MS1_M1;
+                x
+            }
+            None => 0.0,
+        };
+        Self {
+            ms1,
+            im_mad,
+            ms1_im,
+            ms1_m1,
+            cid,
+            frag_inten,
+            frag_n_matched,
+            flags,
+        }
+    }
+
+    #[inline]
+    fn frag(&self) -> Option<(f32, i32)> {
+        ((self.flags & APEX_HAS_FRAG) != 0).then_some((self.frag_inten, self.frag_n_matched))
+    }
+
+    #[inline]
+    fn ms1(&self, i: usize) -> Option<f64> {
+        ((self.flags & APEX_MS1_FLAGS[i]) != 0).then_some(self.ms1[i])
+    }
+
+    #[inline]
+    fn im_mad(&self) -> Option<f64> {
+        ((self.flags & APEX_HAS_IM_MAD) != 0).then_some(self.im_mad)
+    }
+
+    #[inline]
+    fn ms1_im(&self) -> Option<f64> {
+        ((self.flags & APEX_HAS_MS1_IM) != 0).then_some(self.ms1_im)
+    }
+
+    #[inline]
+    fn ms1_m1(&self) -> Option<f64> {
+        ((self.flags & APEX_HAS_MS1_M1) != 0).then_some(self.ms1_m1)
+    }
 }
 
 impl Apex {
@@ -605,14 +1293,14 @@ impl Apex {
     }
 
     fn finish(self) -> ApexRow {
-        ApexRow {
-            cid: self.cid,
-            frag: (self.rebuilt > 0).then_some((self.inten as f32, self.n_matched)),
-            ms1: self.ms1,
-            im_mad: (self.im_w > 0.0).then(|| self.im_dev / self.im_w),
-            ms1_im: self.ms1_im,
-            ms1_m1: self.ms1_m1,
-        }
+        ApexRow::from_opts(
+            self.cid,
+            (self.rebuilt > 0).then_some((self.inten as f32, self.n_matched)),
+            self.ms1,
+            (self.im_w > 0.0).then(|| self.im_dev / self.im_w),
+            self.ms1_im,
+            self.ms1_m1,
+        )
     }
 
     fn merge(&mut self, o: Apex) {
@@ -636,8 +1324,9 @@ impl Apex {
 /// the fragments against the square-rooted predictions and `I` the prediction-weighted
 /// band intensity. Returns that band's `cos x ln(1 + I)` and its centre; (0, NaN) without
 /// signal. `wins` holds each fragment's TOF window, `pred` its predicted intensity.
+#[cfg(test)]
 fn joint_score(
-    fl: &[(&TofFrame, Vec<(usize, usize)>)],
+    fl: &[(&TofFrame, SmallScans)],
     wins: &[(u32, u32)],
     pred: &[f64],
     scan_im: &[f64],
@@ -647,10 +1336,12 @@ fn joint_score(
     let nb = ((b - a) / REPICK_BIN).ceil().max(1.0) as usize;
     let nf = wins.len();
     let mut prof = vec![0.0f64; nf * nb];
-    for (f, &(t_lo, t_hi)) in wins.iter().enumerate() {
-        let row = &mut prof[f * nb..(f + 1) * nb];
-        for (fr, scans) in fl {
-            fr.visit(scans, t_lo, t_hi, scan_im.len(), |sc, _, w| {
+    let mut one_buf = [(0usize, 0usize); 1];
+    for (fr, scans) in fl {
+        let sc_slice = scans.as_slice(&mut one_buf);
+        for (f, &(t_lo, t_hi)) in wins.iter().enumerate() {
+            let row = &mut prof[f * nb..(f + 1) * nb];
+            fr.visit(sc_slice, t_lo, t_hi, scan_im.len(), |sc, _, w| {
                 let k = ((scan_im[sc] - a) / REPICK_BIN) as isize;
                 row[k.clamp(0, nb as isize - 1) as usize] += w;
             });
@@ -703,20 +1394,209 @@ fn joint_score(
     (bcos * inten[bi].ln_1p(), sx / sw)
 }
 
+/// Largest integer exactly representable in IEEE-754 `f64` (`2^53`). Prefix-sum band
+/// differences are exact (0 ULP) whenever the row total stays at or below this bound.
+const EXACT_F64_INT: f64 = (1u64 << 53) as f64;
+
+#[derive(Default)]
+struct RepickScratch {
+    wins: Vec<(u32, u32)>,
+    pred: Vec<f64>,
+    sqrt_pred: Vec<f64>,
+    prof: Vec<f64>,
+    band: Vec<f64>,
+    pref: Vec<f64>,
+    inten: Vec<f64>,
+    active_frags: Vec<usize>,
+    fl: Vec<(usize, u32)>,
+    quad_cache: Vec<SmallScans>,
+    quad_gen: Vec<u32>,
+    gen: u32,
+}
+
+#[inline]
+fn band_sums_into(row: &[f64], k: usize, pref: &mut Vec<f64>, brow: &mut [f64]) {
+    let nb = row.len();
+    pref.clear();
+    pref.resize(nb + 1, 0.0);
+    let mut acc = 0.0f64;
+    for (j, &w) in row.iter().enumerate() {
+        acc += w;
+        pref[j + 1] = acc;
+    }
+    if acc <= EXACT_F64_INT {
+        for (i, slot) in brow.iter_mut().enumerate() {
+            let lo = i.saturating_sub(k);
+            let hi = (i + k + 1).min(nb);
+            *slot = pref[hi] - pref[lo];
+        }
+    } else {
+        for (i, slot) in brow.iter_mut().enumerate() {
+            let lo = i.saturating_sub(k);
+            let hi = (i + k + 1).min(nb);
+            *slot = row[lo..hi].iter().sum();
+        }
+    }
+}
+
+/// Optimized, bit-identical counterpart to `joint_score` reusing per-thread scratch buffers,
+/// skipping TOF reconstruction via `TofFrame::visit_no_tof`, skipping inactive fragments,
+/// using exact integer prefix sums (falling back to direct sums above `2^53`), and skipping
+/// zero-intensity bins and zero-band square roots.
+fn joint_score_scratch(
+    sc: &mut RepickScratch,
+    frames: &[Option<TofFrame>],
+    norm_p: f64,
+    scan_im: &[f64],
+    a: f64,
+    b: f64,
+) -> (f64, f64) {
+    let nb = ((b - a) / REPICK_BIN).ceil().max(1.0) as usize;
+    let nf = sc.wins.len();
+    let total = nf * nb;
+    sc.prof.clear();
+    sc.prof.resize(total, 0.0);
+    let mut one_buf = [(0usize, 0usize); 1];
+    for &(fi, qid) in &sc.fl {
+        let fr = frames[fi].as_ref().expect("checked before push");
+        let sc_slice = sc.quad_cache[qid as usize].as_slice(&mut one_buf);
+        for (f, &(t_lo, t_hi)) in sc.wins.iter().enumerate() {
+            let row = &mut sc.prof[f * nb..(f + 1) * nb];
+            fr.visit_no_tof(sc_slice, t_lo, t_hi, scan_im.len(), |scan, w| {
+                let k = ((scan_im[scan] - a) / REPICK_BIN) as isize;
+                row[k.clamp(0, nb as isize - 1) as usize] += w;
+            });
+        }
+    }
+    sc.active_frags.clear();
+    for f in 0..nf {
+        if sc.prof[f * nb..(f + 1) * nb].iter().any(|&w| w > 0.0) {
+            sc.active_frags.push(f);
+        }
+    }
+    if sc.active_frags.is_empty() {
+        return (0.0, f64::NAN);
+    }
+    let k = REPICK_BAND_BINS;
+    let active_nf = sc.active_frags.len();
+    sc.band.clear();
+    sc.band.resize(active_nf * nb, 0.0);
+    for (ai, &f) in sc.active_frags.iter().enumerate() {
+        let row = &sc.prof[f * nb..(f + 1) * nb];
+        let brow = &mut sc.band[ai * nb..(ai + 1) * nb];
+        band_sums_into(row, k, &mut sc.pref, brow);
+    }
+    sc.inten.clear();
+    sc.inten.resize(nb, 0.0);
+    for (ai, &f) in sc.active_frags.iter().enumerate() {
+        let pf = sc.pred[f];
+        let brow = &sc.band[ai * nb..(ai + 1) * nb];
+        for (i, slot) in sc.inten.iter_mut().enumerate() {
+            *slot += pf * brow[i];
+        }
+    }
+    let mx = sc.inten.iter().copied().fold(0.0, f64::max);
+    if mx <= 0.0 {
+        return (0.0, f64::NAN);
+    }
+    let (mut bi, mut bkey, mut bcos) = (0usize, 0.0f64, 0.0f64);
+    for (i, &v) in sc.inten.iter().enumerate() {
+        if v <= 0.0 {
+            continue;
+        }
+        let (mut dot, mut n2) = (0.0f64, 0.0f64);
+        for (ai, &f) in sc.active_frags.iter().enumerate() {
+            let w = sc.band[ai * nb + i];
+            if w > 0.0 {
+                dot += sc.sqrt_pred[f] * w.sqrt();
+                n2 += w;
+            }
+        }
+        let c = dot / (norm_p * n2.sqrt() + 1e-12);
+        let key = c * (v / mx).sqrt();
+        if key > bkey {
+            (bi, bkey, bcos) = (i, key, c);
+        }
+    }
+    let (j0, j1) = (bi.saturating_sub(k), (bi + k + 1).min(nb));
+    let (mut sw, mut sx) = (0.0f64, 0.0f64);
+    for j in j0..j1 {
+        let mut v = 0.0f64;
+        for &f in &sc.active_frags {
+            v += sc.pred[f] * sc.prof[f * nb + j];
+        }
+        sw += v;
+        sx += v * (a + (j as f64 + 0.5) * REPICK_BIN);
+    }
+    (bcos * sc.inten[bi].ln_1p(), sx / sw)
+}
+
+/// Monotonic-cursor counterpart to [`extract::nearest_index`], returning the exact same
+/// index for any query sequence (ascending, descending, out-of-range, ties, or NaN).
+fn nearest_index_cursor(rts: &[f64], t: f64, cursor: &mut usize) -> usize {
+    let n = rts.len();
+    if n == 0 {
+        *cursor = 0;
+        return 0;
+    }
+    let cur = (*cursor).min(n);
+    let p = if cur == 0 || rts[cur - 1] < t {
+        let mut lo = cur;
+        if lo < n && rts[lo] < t {
+            let mut step = 1usize;
+            while let Some(next) = lo.checked_add(step) {
+                if next < n && rts[next] < t {
+                    lo = next;
+                    step = step.saturating_mul(2);
+                } else {
+                    break;
+                }
+            }
+            let hi = lo.saturating_add(step).min(n);
+            lo + 1 + rts[lo + 1..hi].partition_point(|&r| r < t)
+        } else {
+            lo
+        }
+    } else {
+        rts.partition_point(|&r| r < t)
+    };
+    *cursor = p;
+    if p == 0 {
+        0
+    } else if p >= n {
+        n - 1
+    } else if (t - rts[p - 1]).abs() <= (rts[p] - t).abs() {
+        p - 1
+    } else {
+        p
+    }
+}
+
 /// Index of the trace point nearest `t` (the first on a tie); `None` for an empty trace or
 /// a non-finite `t`.
 fn nearest_at(rt: &[f32], t: f64) -> Option<usize> {
-    let mut best: Option<(f64, usize)> = None;
-    for (k, &r) in rt.iter().enumerate() {
-        let d = (r as f64 - t).abs();
-        if d < best.map_or(f64::MAX, |b| b.0) {
-            best = Some((d, k));
-        }
+    if rt.is_empty() || !t.is_finite() {
+        return None;
     }
-    best.map(|b| b.1)
+    let p = rt.partition_point(|&r| (r as f64) < t);
+    let best = if p == 0 {
+        0
+    } else if p >= rt.len() {
+        rt.len() - 1
+    } else if (rt[p - 1] as f64 - t).abs() <= (rt[p] as f64 - t).abs() {
+        p - 1
+    } else {
+        p
+    };
+    let mut k = best;
+    while k > 0 && rt[k - 1] == rt[best] {
+        k -= 1;
+    }
+    Some(k)
 }
 
 /// The value of the trace point nearest `t` (the first on a tie), 0 for an empty trace.
+#[cfg(test)]
 fn nearest_point(rt: &[f32], int: &[f32], t: f64) -> f64 {
     nearest_at(rt, t)
         .and_then(|k| int.get(k))
@@ -733,6 +1613,7 @@ fn isom1_mz(mono_mz: f64, iso1_mz: f64) -> f64 {
 /// The decoded MS1 frames an MS1 grid point at `t` sums: the frame nearest `t` and its
 /// `half` neighbours either side ([`ms1_neighbours`], extract's `ms1_scan_halfwidth`),
 /// those that were decoded. `half = 0` is the nearest frame alone.
+#[cfg(test)]
 fn ms1_frames<'a>(
     t: f64,
     half: usize,
@@ -748,6 +1629,7 @@ fn ms1_frames<'a>(
 /// The raw sum of one grid point: per frame the events in the TOF window and `scans`, and
 /// the frame with the largest sum kept (the first on a tie), as extract's MS1 read takes
 /// the maximum over its scans. A fragment point has one frame.
+#[cfg(test)]
 fn point_sum(
     frames: &[&TofFrame],
     scans: &[(usize, usize)],
@@ -771,12 +1653,14 @@ fn point_sum(
 /// of retrace's MS1 lookups. Every point of a row sums the same TOF window in the same scans,
 /// so a frame's sum does not depend on the point that asks, and [`Ms1Seen::point_sum`]
 /// returns bit for bit what [`point_sum`] returns.
+#[cfg(test)]
 #[derive(Default)]
 struct Ms1Seen {
     /// (frame address, its sum), oldest first.
     sums: Vec<(usize, Sum)>,
 }
 
+#[cfg(test)]
 impl Ms1Seen {
     /// The grid walks forward in retention time, so only the last few frames come back.
     const KEEP: usize = 16;
@@ -811,6 +1695,7 @@ impl Ms1Seen {
 }
 
 /// `rows` (raw v1 traces) in `layout`: unchanged for v1, through `enc` for v2.
+#[cfg(test)]
 fn encode_rows(enc: &mut chromatograms::Encoder, mut rows: Rows, layout: Layout) -> Result<Rows> {
     if layout == Layout::V1 {
         return Ok(rows);
@@ -842,12 +1727,34 @@ fn by_candidate(ids: &[u32], vals: impl Iterator<Item = f64>, n: usize) -> Vec<f
     v
 }
 
+/// Zero-copy fast path for `precursor_mz` when `lib_cid` is dense `0..n_cand`: drops
+/// `lib_cid` before allocating `precursor_mz`, falling back to [`by_candidate`] otherwise.
+fn load_pmz(lib: &TableFile, lib_cid: Vec<u32>) -> Result<(usize, Vec<f64>)> {
+    let dense = lib_cid.iter().enumerate().all(|(i, &c)| c as usize == i);
+    if dense {
+        let n_cand = lib_cid.len();
+        drop(lib_cid);
+        let pmz = lib.f64("precursor_mz")?;
+        if pmz.len() != n_cand {
+            bail!(
+                "{}: candidate_id has {n_cand} rows but precursor_mz has {}",
+                lib.path(),
+                pmz.len()
+            );
+        }
+        Ok((n_cand, pmz))
+    } else {
+        let n_cand = lib_cid.iter().map(|&c| c as usize + 1).max().unwrap_or(0);
+        let pmz = by_candidate(&lib_cid, lib.f64("precursor_mz")?.into_iter(), n_cand);
+        Ok((n_cand, pmz))
+    }
+}
+
 /// What the re-pick reads once per call of the stage (`retrace.repick`): extract's top-K
-/// peak sidecar `(candidate, rank, apex RT)` and every candidate's predicted fragment rows
-/// `(candidate, calibrated m/z, predicted intensity)`, both sorted by candidate.
+/// peak sidecar `(candidate, rank, apex RT)` sorted by `(candidate, rank)`. Fragment rows
+/// are read directly from each span's flat CSR `SpanIn`.
 struct RepickData {
     alt: Vec<(u32, i32, f64)>,
-    fr: Vec<(u32, f64, f64)>,
 }
 
 /// A re-pick: candidate, apex RT, 1/K0 centre.
@@ -857,7 +1764,7 @@ type Pick = (u32, f64, f64);
 type ScoredPeak = (u32, u32, f64, f64);
 
 impl RepickData {
-    fn load(p: &RetraceParams, ch: &TableFile, mass_off: &MassOffset) -> Result<RepickData> {
+    fn load(p: &RetraceParams) -> Result<RepickData> {
         let pk_path = format!("{}.peaks.parquet", p.psms_extracted);
         let pk = TableFile::open(&pk_path).with_context(|| {
             format!(
@@ -873,98 +1780,154 @@ impl RepickData {
             .map(|((c, r), t)| (c, r, t))
             .collect();
         alt.sort_by_key(|x| (x.0, x.1));
-        // Fragment rows (predicted, not MS1) by candidate: calibrated m/z and prediction.
-        // These are plain columns in both layouts.
-        let (name_id, names) = ch.str_interned("frag_name")?;
-        let is_ms1: Vec<bool> = names.iter().map(|n| n.starts_with("ms1")).collect();
-        let (f_cid, f_mz, f_pi) = (
-            ch.u32("candidate_id")?,
-            ch.f64("frag_mz")?,
-            ch.f32("predicted_intensity")?,
-        );
-        let mut fr: Vec<(u32, f64, f64)> = (0..ch.nrows)
-            .filter(|&r| f_pi[r] > 0.0 && !is_ms1[name_id[r] as usize])
-            .map(|r| {
-                (
-                    f_cid[r],
-                    f_mz[r] * mass_off.factor_at(f_mz[r]),
-                    f_pi[r] as f64,
-                )
-            })
-            .collect();
-        fr.sort_by_key(|x| x.0);
-        Ok(RepickData { alt, fr })
+        Ok(RepickData { alt })
     }
 }
 
-/// Re-choose the apex RT and 1/K0 centre of the rank-0 candidates of the psms_extracted
-/// `rows` on the raw events (`retrace.repick`): the picks `(candidate, apex RT, 1/K0 centre)`
-/// in the order of `rows`, and with `dump` every scored peak `(candidate, order 0 = extract's
-/// apex then the sidecar ranks, apex RT, score)`, which `MUMDIA_REPICK_DUMP` writes. Every
-/// frame that isolates a candidate's precursor within [`REPICK_RT_HW_S`] of its peaks must be
-/// decoded in `frames`.
+const REPICK_RT_PRIOR_FLOOR: f64 = 0.25;
+const REPICK_RT_PRIOR_SIGMA_MULT: f64 = 1.5;
+const REPICK_IM_PRIOR_FLOOR: f64 = 0.20;
+
+/// Floor-protected second-pass RT and 1/K0 prior multiplier for `retrace.repick`.
+///
+/// Active whenever positive empirical RT/1/K0 prior scales are passed by the second-pass
+/// chain. The non-zero floors prevent distant real peaks from being zeroed out while
+/// steering ambiguous ties toward the calibrated RT and 1/K0.
+#[inline]
+fn repick_prior_weight(
+    dt: f64,
+    rt_prior_sigma: f64,
+    d_im: Option<f64>,
+    im_prior_sigma: f64,
+) -> f64 {
+    let mut w = 1.0;
+    if rt_prior_sigma > 0.0 && dt.is_finite() {
+        let u = dt / (rt_prior_sigma * REPICK_RT_PRIOR_SIGMA_MULT);
+        w *= REPICK_RT_PRIOR_FLOOR + (1.0 - REPICK_RT_PRIOR_FLOOR) * (-0.5 * u * u).exp();
+    }
+    if im_prior_sigma > 0.0 {
+        if let Some(di) = d_im.filter(|v| v.is_finite()) {
+            let u = di / im_prior_sigma;
+            w *= REPICK_IM_PRIOR_FLOOR
+                + (1.0 - REPICK_IM_PRIOR_FLOOR) * (1.0 + 0.5 * u * u).powf(-1.5);
+        }
+    }
+    w
+}
+
+/// Re-choose the apex RT and 1/K0 centre of the rank-0 candidates in `sub_groups` directly
+/// from `span`, reusing per-thread scratch buffers and per-candidate `quad_id` caches.
 #[allow(clippy::too_many_arguments)]
-fn repick_rows(
-    raw: &RawTdf,
+fn repick_subspan(
+    span: &SpanIn,
+    sub_groups: &[(usize, usize)],
     data: &RepickData,
     frag_tol: f64,
-    rows: &[usize],
-    ex_cid: &[u32],
-    ex_rank: &[i32],
+    mass_off: &MassOffset,
+    rank0_bits: &[u64],
     apex_rt: &[f64],
     pmz: &[f64],
     (im_lo, im_hi): (&[f32], &[f32]),
+    rt_cal: &[f64],
+    im_cal: Option<&[f64]>,
+    rt_prior_sigma: f64,
+    im_prior_sigma: f64,
     ms2_rt: &[f64],
     ms2_fi: &[usize],
+    ms2_quad_id: &[u32],
+    quad_table: &[Arc<QuadrupoleSettings>],
     frames: &[Option<TofFrame>],
     scan_im: &[f64],
+    tof_win: &(impl Fn(f64, f64) -> (u32, u32) + Sync),
     dump: bool,
 ) -> (Vec<Pick>, Vec<ScoredPeak>) {
-    let (alt, fr) = (&data.alt, &data.fr);
+    let alt = &data.alt;
     let n_cand = pmz.len();
-    let range = |v: &[(u32, i32, f64)], c: u32| {
-        v.partition_point(|x| x.0 < c)..v.partition_point(|x| x.0 <= c)
-    };
-    let frange = |c: u32| fr.partition_point(|x| x.0 < c)..fr.partition_point(|x| x.0 <= c);
+    let n_quads = quad_table.len();
     let tol = frag_tol * 1e-6;
-    // (pick: candidate, apex RT, 1/K0 centre; dumped rows: candidate, order, apex RT, score)
     type Scored = (Option<Pick>, Vec<ScoredPeak>);
-    let scored: Vec<Scored> = rows
+    let scored: Vec<Scored> = sub_groups
         .par_iter()
-        .map(|&i| {
-            let (c, ci) = (ex_cid[i], ex_cid[i] as usize);
-            let mut dumped: Vec<ScoredPeak> = Vec::new();
-            if ex_rank[i] != 0 || ci >= n_cand {
-                return (None, dumped);
+        .map_init(RepickScratch::default, |sc, &(g0, g1)| {
+            let c = span.cid[g0];
+            let ci = c as usize;
+            if ci >= n_cand || !bit_get(rank0_bits, ci) {
+                return (None, Vec::new());
             }
             let (a, b) = (im_lo[ci] as f64, im_hi[ci] as f64);
-            let fs = &fr[frange(c)];
-            if !(a.is_finite() && b > a && pmz[ci].is_finite()) || fs.is_empty() {
-                return (None, dumped);
+            let pmz_c = pmz[ci];
+            if !(a.is_finite() && b > a && pmz_c.is_finite()) {
+                return (None, Vec::new());
             }
-            let wins: Vec<(u32, u32)> = fs
-                .iter()
-                .map(|&(_, m, _)| tof_window(raw, m * (1.0 - tol), m * (1.0 + tol)))
-                .collect();
-            let pred: Vec<f64> = fs.iter().map(|x| x.2).collect();
+            sc.wins.clear();
+            sc.pred.clear();
+            sc.sqrt_pred.clear();
+            for r in g0..g1 {
+                if span.pint[r] > 0.0 && !span.is_ms1_broad(r) {
+                    let m = span.fmz[r] * mass_off.factor_at(span.fmz[r]);
+                    let pv = span.pint[r] as f64;
+                    sc.wins.push(tof_win(m * (1.0 - tol), m * (1.0 + tol)));
+                    sc.pred.push(pv);
+                    sc.sqrt_pred.push(pv.sqrt());
+                }
+            }
+            if sc.wins.is_empty() {
+                return (None, Vec::new());
+            }
+            if sc.quad_gen.len() < n_quads {
+                sc.quad_cache.resize(n_quads, SmallScans::Empty);
+                sc.quad_gen.resize(n_quads, 0);
+            }
+            sc.gen = sc.gen.wrapping_add(1);
+            if sc.gen == 0 {
+                sc.quad_gen.fill(0);
+                sc.gen = 1;
+            }
+            let gen = sc.gen;
+            let norm_p = sc.pred.iter().sum::<f64>().sqrt();
             let band = scan_band(scan_im, a, b);
-            let peaks = std::iter::once(apex_rt[ci]).chain(alt[range(alt, c)].iter().map(|x| x.2));
-            // First maximum wins, so ties go to extract's apex, then to the lower rank.
+            let alt_lo = alt.partition_point(|x| x.0 < c);
+            let alt_hi = alt.partition_point(|x| x.0 <= c);
+            let peaks = std::iter::once(apex_rt[ci]).chain(alt[alt_lo..alt_hi].iter().map(|x| x.2));
+            let rcal = rt_cal.get(ci).copied().unwrap_or(f64::NAN);
+            let ical = im_cal
+                .and_then(|v| v.get(ci).copied())
+                .filter(|v| v.is_finite());
+            let mut dumped = Vec::new();
             let mut best = (0.0f64, f64::NAN, f64::NAN);
             for (order, t0) in peaks.enumerate().filter(|(_, t)| t.is_finite()) {
                 let lo = ms2_rt.partition_point(|&t| t < t0 - REPICK_RT_HW_S);
                 let hi = ms2_rt.partition_point(|&t| t < t0 + REPICK_RT_HW_S);
-                let fl: Vec<(&TofFrame, Vec<(usize, usize)>)> = (lo..hi)
-                    .filter_map(|j| frames[ms2_fi[j]].as_ref())
-                    .map(|f| (f, slot_scans(f.quad(), pmz[ci], band)))
-                    .filter(|(_, s)| !s.is_empty())
-                    .collect();
-                let (s, cen) = joint_score(&fl, &wins, &pred, scan_im, a, b);
-                if dump {
-                    dumped.push((c, order as u32, t0, s));
+                sc.fl.clear();
+                for j in lo..hi {
+                    if frames[ms2_fi[j]].is_none() {
+                        continue;
+                    }
+                    let qid = ms2_quad_id[j];
+                    let qi = qid as usize;
+                    if sc.quad_gen[qi] != gen {
+                        sc.quad_cache[qi] = slot_scans_small(&quad_table[qi], pmz_c, band);
+                        sc.quad_gen[qi] = gen;
+                    }
+                    if !sc.quad_cache[qi].is_empty() {
+                        sc.fl.push((ms2_fi[j], qid));
+                    }
                 }
-                if s > best.0 {
-                    best = (s, t0, cen);
+                let (mut score, cen) = joint_score_scratch(sc, frames, norm_p, scan_im, a, b);
+                if score > 0.0 {
+                    let dt = if rcal.is_finite() {
+                        t0 - rcal
+                    } else {
+                        f64::NAN
+                    };
+                    let d_im = ical.and_then(|ic| cen.is_finite().then_some(cen - ic));
+                    score *= repick_prior_weight(dt, rt_prior_sigma, d_im, im_prior_sigma);
+                }
+                if dump {
+                    dumped.push((c, order as u32, t0, score));
+                }
+                if score > best.0 {
+                    best = (score, t0, cen);
                 }
             }
             ((best.0 > 0.0).then_some((c, best.1, best.2)), dumped)
@@ -974,78 +1937,2702 @@ fn repick_rows(
     let mut dumped = Vec::new();
     for (pick, rows) in scored {
         picks.extend(pick);
-        dumped.extend(rows);
+        if dump {
+            dumped.extend(rows);
+        }
     }
     (picks, dumped)
 }
 
-/// The windows whose (inclusive) m/z bounds reach the precursors of candidates `lo..hi`,
-/// widened by a hair so a precursor on a window edge never misses its window.
+/// The windows whose (inclusive) m/z bounds reach any precursor in candidates `lo..hi`
+/// (per candidate, not the `[min_pmz, max_pmz]` bounding box), widened by a hair so a
+/// precursor on a window edge never misses its window.
+#[cfg(test)]
 fn windows_reaching(win_bounds: &[(f64, f64)], pmz: &[f64], lo: usize, hi: usize) -> Vec<bool> {
     const EDGE: f64 = 1e-6;
     let mut want = vec![false; win_bounds.len()];
-    let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
     for &m in &pmz[lo.min(pmz.len())..hi.min(pmz.len())] {
         if m.is_finite() {
-            (a, b) = (a.min(m), b.max(m));
-        }
-    }
-    if a <= b {
-        for (w, &(l, u)) in win_bounds.iter().enumerate() {
-            want[w] = l <= b + EDGE && u >= a - EDGE;
+            for (w, &(l, u)) in win_bounds.iter().enumerate() {
+                if (l - EDGE..=u + EDGE).contains(&m) {
+                    want[w] = true;
+                }
+            }
         }
     }
     want
+}
+
+/// The windows whose (inclusive) m/z bounds contain `pmz[c]` for the given candidate IDs,
+/// skipping consecutive duplicate IDs.
+fn windows_for_cids(
+    win_bounds: &[(f64, f64)],
+    pmz: &[f64],
+    cids: impl IntoIterator<Item = u32>,
+) -> Vec<bool> {
+    const EDGE: f64 = 1e-6;
+    let mut want = vec![false; win_bounds.len()];
+    let mut prev: Option<u32> = None;
+    for c in cids {
+        if prev == Some(c) {
+            continue;
+        }
+        prev = Some(c);
+        if let Some(&m) = pmz.get(c as usize) {
+            if m.is_finite() {
+                for (w, &(l, u)) in win_bounds.iter().enumerate() {
+                    if (l - EDGE..=u + EDGE).contains(&m) {
+                        want[w] = true;
+                    }
+                }
+            }
+        }
+    }
+    want
+}
+
+fn split_cids_by_windows(
+    n: usize,
+    cid_at: impl Fn(usize) -> u32,
+    win_bounds: &[(f64, f64)],
+    pmz: &[f64],
+    max_wins: usize,
+) -> Vec<std::ops::Range<usize>> {
+    const EDGE: f64 = 1e-6;
+    if n == 0 {
+        return Vec::new();
+    }
+    let max_wins = max_wins.max(1);
+    let mut out = Vec::new();
+    let mut active = vec![false; win_bounds.len()];
+    let mut active_count = 0usize;
+    let mut sub_start = 0usize;
+    let mut hits = Vec::new();
+    for idx in 0..n {
+        hits.clear();
+        if let Some(&m) = pmz.get(cid_at(idx) as usize) {
+            if m.is_finite() {
+                for (w, &(l, u)) in win_bounds.iter().enumerate() {
+                    if (l - EDGE..=u + EDGE).contains(&m) {
+                        hits.push(w);
+                    }
+                }
+            }
+        }
+        let added = hits.iter().filter(|&&w| !active[w]).count();
+        if idx > sub_start && active_count + added > max_wins {
+            out.push(sub_start..idx);
+            active.fill(false);
+            active_count = 0;
+            for &w in &hits {
+                active[w] = true;
+                active_count += 1;
+            }
+            sub_start = idx;
+        } else {
+            for &w in &hits {
+                if !active[w] {
+                    active[w] = true;
+                    active_count += 1;
+                }
+            }
+        }
+    }
+    out.push(sub_start..n);
+    out
+}
+
+/// Partition candidate `groups` into sub-spans covering at most `max_wins` isolation
+/// windows each (a single candidate straddling more than `max_wins` overlapping windows
+/// is never split). Returns index ranges into `groups`.
+fn split_groups_by_windows(
+    groups: &[(usize, usize)],
+    span_cid: &[u32],
+    win_bounds: &[(f64, f64)],
+    pmz: &[f64],
+    max_wins: usize,
+) -> Vec<(usize, usize)> {
+    split_cids_by_windows(
+        groups.len(),
+        |i| span_cid[groups[i].0],
+        win_bounds,
+        pmz,
+        max_wins,
+    )
+    .into_iter()
+    .map(|r| (r.start, r.end))
+    .collect()
 }
 
 /// The candidates of a span whose rows carry `cid`, given `next_lo`, one past the previous
 /// span's last: `lo..hi` need their windows' frames held and `next_lo..hi` are re-picked. A
 /// candidate split across the row-group boundary starts the span at `next_lo - 1`; its
 /// remaining rows are rebuilt here, so its windows are wanted too.
+#[cfg(test)]
 fn span_candidates(cid: &[u32], next_lo: usize) -> (usize, usize) {
     let hi = cid.last().map_or(next_lo, |&c| c as usize + 1).max(next_lo);
     let lo = cid.first().map_or(next_lo, |&c| (c as usize).min(next_lo));
     (lo, hi)
 }
 
-/// The MS2 frames that isolate a window in `want` (inside the RT range), decoded into
-/// `frames`, and every other decoded MS2 frame dropped: retrace holds the frames of the
-/// windows its current candidates sit in, not the run. Returns the frames decoded.
+enum Ms1Mode {
+    /// `retrace.ms1 == false` or no active MS1 frames in `rt_min..=rt_max`.
+    Disabled,
+    /// `p.ms1_denoise == true`: denoised MS1 is non-local in TOF and decoded once upfront.
+    DenoisedWholeRun,
+    /// Default (`!p.ms1_denoise`): on-demand quantile TOF-slabbed MS1 streaming.
+    Slabbed {
+        active_ms1: Vec<usize>,
+        global_tof_lo: u32,
+        /// Quantile upper TOF boundaries `[q_1, q_2, ..., global_tof_hi]`.
+        slab_ends: Vec<u32>,
+        loaded: Option<(u32, u32)>,
+        slabs_loaded: usize,
+    },
+}
+
+struct Ms1SlabManager {
+    mode: Ms1Mode,
+}
+
+impl Ms1SlabManager {
+    #[allow(clippy::too_many_arguments)]
+    fn init(
+        frames: &mut [Option<TofFrame>],
+        ms1_fi: &[usize],
+        ms1_rt: &[f64],
+        (rt_min, rt_max): (f64, f64),
+        ms1_enabled: bool,
+        ms1_denoise: Option<&Ms1Denoise>,
+        (pmz_min, pmz_max): (f64, f64),
+        n_scans: usize,
+        raw: &RawTdf,
+        path: &str,
+    ) -> Result<(Self, usize)> {
+        let active_ms1: Vec<usize> = ms1_fi
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| (rt_min..=rt_max).contains(&ms1_rt[k]))
+            .map(|(_, &fi)| fi)
+            .collect();
+        if !ms1_enabled || active_ms1.is_empty() {
+            return Ok((
+                Self {
+                    mode: Ms1Mode::Disabled,
+                },
+                0,
+            ));
+        }
+        if let Some(d) = ms1_denoise {
+            let decoded: Vec<(usize, TofFrame)> = active_ms1
+                .par_iter()
+                .map(|&fi| -> Result<(usize, TofFrame)> {
+                    let mut f = raw
+                        .frame(fi)
+                        .map_err(|e| anyhow!("{path}: frame {fi}: {e}"))?;
+                    d.apply_to_frame(&mut f);
+                    Ok((fi, TofFrame::new(f)?))
+                })
+                .collect::<Result<_>>()?;
+            let n = decoded.len();
+            for (fi, tf) in decoded {
+                frames[fi] = Some(tf);
+            }
+            return Ok((
+                Self {
+                    mode: Ms1Mode::DenoisedWholeRun,
+                },
+                n,
+            ));
+        }
+        let (global_tof_lo, global_tof_hi) = if pmz_min <= pmz_max {
+            let iso = mumdia_core::constants::ISOTOPE_SPACING;
+            let lo_mz = (pmz_min - iso - 1.0).max(0.0);
+            let hi_mz = pmz_max + 2.0 * iso + 1.0;
+            let (t0, t1) = tof_window(raw, lo_mz, hi_mz);
+            if t0 <= t1 {
+                (t0, t1.min(MAX_TOF))
+            } else {
+                (0, MAX_TOF)
+            }
+        } else {
+            (0, MAX_TOF)
+        };
+        let sampled_fis: Vec<usize> = if active_ms1.len() <= MS1_SAMPLE_FRAMES {
+            active_ms1.clone()
+        } else {
+            (0..MS1_SAMPLE_FRAMES)
+                .map(|i| active_ms1[(i * active_ms1.len()) / MS1_SAMPLE_FRAMES])
+                .collect()
+        };
+        let samples: Vec<(usize, Vec<u32>)> = sampled_fis
+            .par_iter()
+            .map(|&fi| -> Result<(usize, Vec<u32>)> {
+                let f = raw
+                    .frame(fi)
+                    .map_err(|e| anyhow!("{path}: frame {fi}: {e}"))?;
+                let n_ev = f.tof_indices.len();
+                let mut sub = Vec::with_capacity(n_ev / 16 + 1);
+                for &t in f.tof_indices.iter().step_by(16) {
+                    if (global_tof_lo..=global_tof_hi).contains(&t) {
+                        sub.push(t);
+                    }
+                }
+                Ok((n_ev, sub))
+            })
+            .collect::<Result<_>>()?;
+        let sampled_count = samples.len();
+        let mut total_sampled_events = 0usize;
+        let mut sample_tofs = Vec::new();
+        for (n_ev, mut sub) in samples {
+            total_sampled_events += n_ev;
+            sample_tofs.append(&mut sub);
+        }
+        let mean_events = total_sampled_events / sampled_count.max(1);
+        let event_bytes = if n_scans <= 1024 { 4u64 } else { 8u64 };
+        let est_ms1_bytes = active_ms1.len() as u64 * mean_events as u64 * event_bytes;
+        let slab_budget = match crate::sched::memory_reading() {
+            Some(m) => {
+                let chains = crate::sched::chains_in_flight().max(1) as u64;
+                let per_chain = m.available / chains;
+                (per_chain / 4).clamp(MIN_MS1_SLAB_BYTES, DEFAULT_MS1_SLAB_BYTES)
+            }
+            None => DEFAULT_MS1_SLAB_BYTES,
+        };
+        let n_slabs = (est_ms1_bytes.div_ceil(slab_budget) as usize).clamp(1, MAX_MS1_SLABS);
+        sample_tofs.sort_unstable();
+        let mut slab_ends = Vec::with_capacity(n_slabs);
+        if n_slabs > 1 && !sample_tofs.is_empty() {
+            for s in 1..n_slabs {
+                slab_ends.push(sample_tofs[(s * sample_tofs.len()) / n_slabs]);
+            }
+        }
+        slab_ends.push(global_tof_hi);
+        slab_ends.dedup();
+        Ok((
+            Self {
+                mode: Ms1Mode::Slabbed {
+                    active_ms1,
+                    global_tof_lo,
+                    slab_ends,
+                    loaded: None,
+                    slabs_loaded: 0,
+                },
+            },
+            sampled_count,
+        ))
+    }
+
+    fn ensure_range(
+        &mut self,
+        frames: &mut [Option<TofFrame>],
+        need: (u32, u32),
+        raw: &RawTdf,
+        path: &str,
+    ) -> Result<usize> {
+        if need.0 > need.1 {
+            return Ok(0);
+        }
+        let Ms1Mode::Slabbed {
+            active_ms1,
+            global_tof_lo,
+            slab_ends,
+            loaded,
+            slabs_loaded,
+        } = &mut self.mode
+        else {
+            return Ok(0);
+        };
+        if let Some((lo, hi)) = *loaded {
+            if need.0 >= lo && need.1 <= hi {
+                return Ok(0);
+            }
+        }
+        // Drop old MS1 frames in parallel before decoding the new slab (strict 1x peak RAM).
+        let old: Vec<TofFrame> = active_ms1
+            .iter()
+            .filter_map(|&fi| frames[fi].take())
+            .collect();
+        if !old.is_empty() {
+            old.into_par_iter().for_each(drop);
+        }
+        let (new_lo, new_hi) = if slab_ends.len() == 1 {
+            (need.0.min(*global_tof_lo), need.1.max(slab_ends[0]))
+        } else {
+            let idx = slab_ends.partition_point(|&q| q < need.1);
+            let hi = slab_ends.get(idx).copied().unwrap_or(u32::MAX).max(need.1);
+            (need.0, hi)
+        };
+        let decoded: Vec<(usize, TofFrame)> = active_ms1
+            .par_iter()
+            .map(|&fi| -> Result<(usize, TofFrame)> {
+                let f = raw
+                    .frame(fi)
+                    .map_err(|e| anyhow!("{path}: frame {fi}: {e}"))?;
+                Ok((fi, TofFrame::new_tof_band(f, new_lo, new_hi)?))
+            })
+            .collect::<Result<_>>()?;
+        let n = decoded.len();
+        for (fi, tf) in decoded {
+            frames[fi] = Some(tf);
+        }
+        *loaded = Some((new_lo, new_hi));
+        *slabs_loaded += 1;
+        Ok(n)
+    }
+
+    fn slabs_loaded(&self) -> usize {
+        match &self.mode {
+            Ms1Mode::Slabbed { slabs_loaded, .. } => *slabs_loaded,
+            _ => 0,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn hold_window_frames(
+fn subspan_ms1_tof_bounds_with(
+    span: &SpanIn,
+    sub_groups: &[(usize, usize)],
+    pmz: &[f64],
+    centre: &[f64],
+    apex_rt: &[f64],
+    tof_win: impl Fn(f64, f64) -> (u32, u32),
+    prec_tol: f64,
+    retrace_ms1: bool,
+) -> (u32, u32) {
+    if !retrace_ms1 {
+        return (1, 0);
+    }
+    let (mut need_lo, mut need_hi) = (u32::MAX, 0u32);
+    let mut found = false;
+    for &(g0, g1) in sub_groups {
+        let c0 = span.cid[g0] as usize;
+        let t_apex = apex_rt.get(c0).copied().unwrap_or(f64::NAN);
+        let (mut mono, mut iso1) = (None, None);
+        for r in g0..g1 {
+            let c = span.cid[r] as usize;
+            let kind = if c < pmz.len() {
+                row_kind(
+                    !span.rt_slice(r).is_empty(),
+                    pmz[c],
+                    centre[c],
+                    span.fmz[r],
+                    span.name(r),
+                    span.pint[r],
+                    retrace_ms1,
+                )
+            } else {
+                Kind::Copy
+            };
+            if kind != Kind::Ms1 {
+                continue;
+            }
+            let m = span.fmz[r];
+            let (t0, t1) = tof_win(m * (1.0 - prec_tol), m * (1.0 + prec_tol));
+            if t0 <= t1 {
+                need_lo = need_lo.min(t0);
+                need_hi = need_hi.max(t1);
+                found = true;
+            }
+            match span.ms1_role(r) {
+                Ms1Role::Mono => mono = Some(r),
+                Ms1Role::Iso1 => iso1 = Some(r),
+                _ => {}
+            }
+        }
+        if t_apex.is_finite() {
+            if let (Some(rm), Some(ri)) = (mono, iso1) {
+                if nearest_at(span.rt_slice(rm), t_apex).is_some() {
+                    let m = isom1_mz(span.fmz[rm], span.fmz[ri]);
+                    let (t0, t1) = tof_win(m * (1.0 - prec_tol), m * (1.0 + prec_tol));
+                    if t0 <= t1 {
+                        need_lo = need_lo.min(t0);
+                        need_hi = need_hi.max(t1);
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+    if found {
+        (need_lo, need_hi)
+    } else {
+        (1, 0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subspan_ms1_tof_bounds(
+    span: &SpanIn,
+    sub_groups: &[(usize, usize)],
+    pmz: &[f64],
+    centre: &[f64],
+    apex_rt: &[f64],
+    raw: &RawTdf,
+    prec_tol: f64,
+    retrace_ms1: bool,
+) -> (u32, u32) {
+    subspan_ms1_tof_bounds_with(
+        span,
+        sub_groups,
+        pmz,
+        centre,
+        apex_rt,
+        |lo, hi| tof_window(raw, lo, hi),
+        prec_tol,
+        retrace_ms1,
+    )
+}
+
+fn merge_scan_ranges(mut r: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    r.retain(|&(a, b)| a < b);
+    if r.len() <= 1 {
+        return r;
+    }
+    r.sort_unstable();
+    let mut write = 0usize;
+    for i in 1..r.len() {
+        let (x, y) = r[i];
+        if x <= r[write].1 {
+            r[write].1 = r[write].1.max(y);
+        } else {
+            write += 1;
+            r[write] = (x, y);
+        }
+    }
+    r.truncate(write + 1);
+    r
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct QuadKey {
+    scan_starts: Vec<usize>,
+    scan_ends: Vec<usize>,
+    isolation_mz_bits: Vec<u64>,
+    isolation_width_bits: Vec<u64>,
+}
+
+struct Ms2FrameMeta {
+    /// Distinct window IDs isolated by this MS2 frame, sorted ascending.
+    wins: Vec<u16>,
+    /// Merged scan ranges for each window in `wins` (parallel to `wins`).
+    win_scans: Vec<Vec<(usize, usize)>>,
+    /// True iff `wins.len() <= 64` and distinct windows have pairwise disjoint scan ranges.
+    can_spill: bool,
+    /// Structural index into `quad_table` returned by [`build_ms2_meta_from_quads`].
+    quad_id: u32,
+    /// Cloned handle from the frame header so `SlotSpill` never serializes `QuadrupoleSettings`.
+    quad: Arc<QuadrupoleSettings>,
+}
+
+type WinBoundsAndMeta = (
+    Vec<(f64, f64)>,
+    Vec<Ms2FrameMeta>,
+    Vec<Arc<QuadrupoleSettings>>,
+);
+type FallbackDecoded = (usize, usize, Vec<(usize, usize)>, TofFrame);
+type SpillReadJob = (usize, PathBuf, HashMap<u32, (usize, u8)>);
+
+fn build_ms2_meta_from_quads(
+    quads: &[Arc<QuadrupoleSettings>],
+    path: &str,
+) -> Result<WinBoundsAndMeta> {
+    let mut win_of: BTreeMap<(u64, u64), u16> = BTreeMap::new();
+    let mut win_bounds: Vec<(f64, f64)> = Vec::new();
+    let mut quad_ptr_map: HashMap<usize, u32> = HashMap::new();
+    let mut quad_key_map: HashMap<QuadKey, u32> = HashMap::new();
+    let mut quad_table: Vec<Arc<QuadrupoleSettings>> = Vec::new();
+    let mut meta: Vec<Ms2FrameMeta> = Vec::with_capacity(quads.len());
+    for q in quads {
+        let ptr = Arc::as_ptr(q) as usize;
+        let quad_id = if let Some(&qid) = quad_ptr_map.get(&ptr) {
+            qid
+        } else {
+            let key = QuadKey {
+                scan_starts: q.scan_starts.clone(),
+                scan_ends: q.scan_ends.clone(),
+                isolation_mz_bits: q.isolation_mz.iter().map(|v| v.to_bits()).collect(),
+                isolation_width_bits: q.isolation_width.iter().map(|v| v.to_bits()).collect(),
+            };
+            let qid = match quad_key_map.get(&key) {
+                Some(&qid) => qid,
+                None => {
+                    let qid = u32::try_from(quad_table.len())
+                        .map_err(|_| anyhow!("{path}: more than 2^32 distinct quad settings"))?;
+                    quad_table.push(q.clone());
+                    quad_key_map.insert(key, qid);
+                    qid
+                }
+            };
+            quad_ptr_map.insert(ptr, qid);
+            qid
+        };
+        let mut slot_wins: Vec<(u16, usize, usize)> = Vec::with_capacity(q.len());
+        let mut wins: Vec<u16> = Vec::with_capacity(q.len());
+        for k in 0..q.len() {
+            let key = (q.isolation_mz[k].to_bits(), q.isolation_width[k].to_bits());
+            let w = match win_of.get(&key) {
+                Some(&w) => w,
+                None => {
+                    let half = q.isolation_width[k] / 2.0;
+                    win_bounds.push((q.isolation_mz[k] - half, q.isolation_mz[k] + half));
+                    let w = u16::try_from(win_bounds.len() - 1)
+                        .map_err(|_| anyhow!("{path}: more than 65,535 isolation windows"))?;
+                    win_of.insert(key, w);
+                    w
+                }
+            };
+            wins.push(w);
+            if q.scan_starts[k] < q.scan_ends[k] {
+                slot_wins.push((w, q.scan_starts[k], q.scan_ends[k]));
+            }
+        }
+        wins.sort_unstable();
+        wins.dedup();
+        let mut win_scans: Vec<Vec<(usize, usize)>> = vec![Vec::new(); wins.len()];
+        for (w, a, b) in slot_wins {
+            if let Ok(p) = wins.binary_search(&w) {
+                win_scans[p].push((a, b));
+            }
+        }
+        let mut intervals: Vec<(usize, usize)> = Vec::new();
+        for sr in &mut win_scans {
+            let merged = merge_scan_ranges(std::mem::take(sr));
+            intervals.extend_from_slice(&merged);
+            *sr = merged;
+        }
+        intervals.sort_unstable();
+        let can_spill = wins.len() <= 64 && intervals.windows(2).all(|w| w[0].1 <= w[1].0);
+        meta.push(Ms2FrameMeta {
+            wins,
+            win_scans,
+            can_spill,
+            quad_id,
+            quad: q.clone(),
+        });
+    }
+    Ok((win_bounds, meta, quad_table))
+}
+
+static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct SlotSpill {
+    dir: Option<PathBuf>,
+    base_dir: PathBuf,
+    writers: Vec<Option<BufWriter<std::fs::File>>>,
+}
+
+impl SlotSpill {
+    fn new(n_windows: usize, out_path: &str) -> Self {
+        let base_dir = Path::new(out_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        Self {
+            dir: None,
+            base_dir,
+            writers: (0..n_windows).map(|_| None).collect(),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_in(n_windows: usize, base_dir: PathBuf) -> Self {
+        Self {
+            dir: None,
+            base_dir,
+            writers: (0..n_windows).map(|_| None).collect(),
+        }
+    }
+
+    fn ensure_dir(&mut self) -> Result<&Path> {
+        if self.dir.is_none() {
+            let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let d = self.base_dir.join(format!(
+                ".mumdia_retrace_spill_{}_{}",
+                std::process::id(),
+                seq
+            ));
+            std::fs::create_dir_all(&d)
+                .with_context(|| format!("retrace: creating spill directory {}", d.display()))?;
+            self.dir = Some(d);
+        }
+        Ok(self.dir.as_deref().expect("created above"))
+    }
+
+    fn win_path(dir: &Path, w: usize) -> PathBuf {
+        dir.join(format!("win_{w}.bin"))
+    }
+
+    fn append(&mut self, w: usize, fi: u32, payload: &[u8]) -> Result<()> {
+        let dir = self.ensure_dir()?.to_path_buf();
+        if self.writers[w].is_none() {
+            let path = Self::win_path(&dir, w);
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .with_context(|| format!("retrace: opening spill file {}", path.display()))?;
+            self.writers[w] = Some(BufWriter::with_capacity(256 * 1024, file));
+        }
+        let bw = self.writers[w].as_mut().expect("opened above");
+        let len = u32::try_from(payload.len())
+            .map_err(|_| anyhow!("retrace: spilled frame {fi} exceeds 4 GiB"))?;
+        bw.write_all(&fi.to_le_bytes())?;
+        bw.write_all(&len.to_le_bytes())?;
+        bw.write_all(payload)?;
+        Ok(())
+    }
+
+    fn flush_window(&mut self, w: usize) -> Result<()> {
+        if let Some(bw) = self.writers[w].as_mut() {
+            bw.flush()?;
+        }
+        Ok(())
+    }
+
+    fn window_file_path(&self, w: usize) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| Self::win_path(d, w))
+    }
+}
+
+impl Drop for SlotSpill {
+    fn drop(&mut self) {
+        // Close all file handles before removing the directory (required on Windows).
+        self.writers.clear();
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+struct Ms2FrameState {
+    loaded_mask: Vec<u64>,
+    spilled_mask: Vec<u64>,
+    fallback_scans: HashMap<usize, Vec<(usize, usize)>>,
+}
+
+impl Ms2FrameState {
+    fn new(n_ms2: usize) -> Self {
+        Self {
+            loaded_mask: vec![0; n_ms2],
+            spilled_mask: vec![0; n_ms2],
+            fallback_scans: HashMap::new(),
+        }
+    }
+}
+
+struct DecodedMs2 {
+    j: usize,
+    fi: usize,
+    need_mask: u64,
+    active: TofFrame,
+    spills: Vec<(u16, u8, Vec<u8>)>,
+}
+
+struct SpilledLoad {
+    fi: usize,
+    j: usize,
+    p: u8,
+    tf: TofFrame,
+}
+
+fn combined_win_scans(m: &Ms2FrameMeta, mask: u64) -> Vec<(usize, usize)> {
+    let mut scans = Vec::new();
+    for p in 0..m.wins.len() {
+        if (mask & (1u64 << p)) != 0 {
+            scans.extend_from_slice(&m.win_scans[p]);
+        }
+    }
+    scans
+}
+
+/// Hold the MS2 frames isolating any window in `want` (within `rt_min..=rt_max`) using
+/// single-decode per-slot spilling so disjoint diaPASEF frames are decoded from `.d` once.
+/// Returns the number of actual `decode_frame` calls performed.
+#[allow(clippy::too_many_arguments)]
+fn hold_window_frames_spilled_with(
     frames: &mut [Option<TofFrame>],
     want: &[bool],
-    ms2_wins: &[Vec<u16>],
+    meta: &[Ms2FrameMeta],
+    state: &mut Ms2FrameState,
+    spill: &mut SlotSpill,
     ms2_fi: &[usize],
     ms2_rt: &[f64],
     (rt_min, rt_max): (f64, f64),
+    decode_frame: &(impl Fn(usize) -> Result<timsrust::Frame> + Sync),
+) -> Result<usize> {
+    let mut evicted: Vec<TofFrame> = Vec::new();
+    let mut to_decode: Vec<(usize, u64)> = Vec::new();
+    let mut to_decode_fallback: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+    let mut from_spill: Vec<(usize, u64)> = Vec::new();
+    for (j, m) in meta.iter().enumerate() {
+        let fi = ms2_fi[j];
+        let in_rt = (rt_min..=rt_max).contains(&ms2_rt[j]);
+        if !in_rt {
+            if let Some(old) = frames[fi].take() {
+                evicted.push(old);
+            }
+            state.loaded_mask[j] = 0;
+            state.fallback_scans.remove(&j);
+            continue;
+        }
+        if m.can_spill {
+            let mut need_mask = 0u64;
+            for (p, &w) in m.wins.iter().enumerate() {
+                if want[w as usize] {
+                    need_mask |= 1u64 << p;
+                }
+            }
+            if need_mask == 0 {
+                if let Some(old) = frames[fi].take() {
+                    evicted.push(old);
+                }
+                state.loaded_mask[j] = 0;
+            } else if frames[fi].is_some() && (state.loaded_mask[j] & need_mask) == need_mask {
+                // Resident hit.
+            } else {
+                let resident = if frames[fi].is_some() {
+                    state.loaded_mask[j]
+                } else {
+                    0
+                };
+                let missing = need_mask & !resident;
+                if (state.spilled_mask[j] & missing) == missing {
+                    if resident != 0 && (resident & need_mask) == 0 {
+                        if let Some(old) = frames[fi].take() {
+                            evicted.push(old);
+                        }
+                        state.loaded_mask[j] = 0;
+                        from_spill.push((j, need_mask));
+                    } else {
+                        from_spill.push((j, missing));
+                    }
+                } else {
+                    if let Some(old) = frames[fi].take() {
+                        evicted.push(old);
+                    }
+                    state.loaded_mask[j] = 0;
+                    to_decode.push((j, need_mask));
+                }
+            }
+        } else {
+            let mut scans = Vec::new();
+            let mut any_wanted = false;
+            for (p, &w) in m.wins.iter().enumerate() {
+                if want[w as usize] {
+                    any_wanted = true;
+                    scans.extend_from_slice(&m.win_scans[p]);
+                }
+            }
+            if !any_wanted {
+                if let Some(old) = frames[fi].take() {
+                    evicted.push(old);
+                }
+                state.loaded_mask[j] = 0;
+                state.fallback_scans.remove(&j);
+            } else {
+                let merged = merge_scan_ranges(scans);
+                if frames[fi].is_some() && state.fallback_scans.get(&j) == Some(&merged) {
+                    // Resident hit.
+                } else {
+                    if let Some(old) = frames[fi].take() {
+                        evicted.push(old);
+                    }
+                    state.loaded_mask[j] = 0;
+                    state.fallback_scans.remove(&j);
+                    to_decode_fallback.push((j, merged));
+                }
+            }
+        }
+    }
+    if !evicted.is_empty() {
+        evicted.into_par_iter().for_each(drop);
+    }
+
+    let mut decoded_count = 0usize;
+    for chunk in to_decode.chunks(SPILL_DECODE_CHUNK) {
+        let items: Vec<DecodedMs2> = chunk
+            .par_iter()
+            .map(|&(j, need_mask)| -> Result<DecodedMs2> {
+                let fi = ms2_fi[j];
+                let m = &meta[j];
+                let already_spilled = state.spilled_mask[j];
+                let f = decode_frame(fi)?;
+                let active_scans = combined_win_scans(m, need_mask);
+                let active = TofFrame::from_frame_scans_ref(&f, &active_scans)?;
+                let mut spills = Vec::new();
+                for (p, &w) in m.wins.iter().enumerate() {
+                    let bit = 1u64 << p;
+                    if (need_mask & bit) == 0 && (already_spilled & bit) == 0 {
+                        let slot_tf = TofFrame::from_frame_scans_ref(&f, &m.win_scans[p])?;
+                        let mut buf = Vec::new();
+                        slot_tf.encode_to(&mut buf);
+                        spills.push((w, p as u8, buf));
+                    }
+                }
+                drop(f);
+                Ok(DecodedMs2 {
+                    j,
+                    fi,
+                    need_mask,
+                    active,
+                    spills,
+                })
+            })
+            .collect::<Result<_>>()?;
+        decoded_count += items.len();
+        for item in items {
+            for (w, p, buf) in item.spills {
+                spill.append(w as usize, item.fi as u32, &buf)?;
+                state.spilled_mask[item.j] |= 1u64 << p;
+            }
+            frames[item.fi] = Some(item.active);
+            state.loaded_mask[item.j] = item.need_mask;
+        }
+    }
+
+    if !to_decode_fallback.is_empty() {
+        let items: Vec<FallbackDecoded> = to_decode_fallback
+            .into_par_iter()
+            .map(|(j, merged)| -> Result<FallbackDecoded> {
+                let fi = ms2_fi[j];
+                let f = decode_frame(fi)?;
+                let tf = TofFrame::new_for_scans(f, &merged)?;
+                Ok((j, fi, merged, tf))
+            })
+            .collect::<Result<_>>()?;
+        decoded_count += items.len();
+        for (j, fi, merged, tf) in items {
+            frames[fi] = Some(tf);
+            state.fallback_scans.insert(j, merged);
+        }
+    }
+
+    if !from_spill.is_empty() {
+        let mut needed_wins: BTreeMap<usize, HashMap<u32, (usize, u8)>> = BTreeMap::new();
+        for (j, missing) in from_spill {
+            let fi = ms2_fi[j] as u32;
+            for (p, &w) in meta[j].wins.iter().enumerate() {
+                if (missing & (1u64 << p)) != 0 {
+                    needed_wins
+                        .entry(w as usize)
+                        .or_default()
+                        .insert(fi, (j, p as u8));
+                }
+            }
+        }
+        let mut read_jobs: Vec<SpillReadJob> = Vec::with_capacity(needed_wins.len());
+        for (w, wanted_map) in needed_wins {
+            spill.flush_window(w)?;
+            let path = spill
+                .window_file_path(w)
+                .ok_or_else(|| anyhow!("retrace: missing spill file for window {w}"))?;
+            read_jobs.push((w, path, wanted_map));
+        }
+        let loaded_batches: Vec<Vec<SpilledLoad>> = read_jobs
+            .into_par_iter()
+            .map(|(w, path, wanted_map)| -> Result<Vec<SpilledLoad>> {
+                let file = std::fs::File::open(&path)
+                    .with_context(|| format!("retrace: opening spill file {}", path.display()))?;
+                let mut br = BufReader::with_capacity(256 * 1024, file);
+                let mut hdr = [0u8; 8];
+                let mut buf = Vec::new();
+                let mut remaining = wanted_map.len();
+                let mut out = Vec::with_capacity(remaining);
+                while remaining > 0 {
+                    match br.read_exact(&mut hdr) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(e) => return Err(e.into()),
+                    }
+                    let fi = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                    let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+                    if let Some(&(j, p)) = wanted_map.get(&fi) {
+                        buf.resize(len, 0);
+                        br.read_exact(&mut buf)?;
+                        let (tf, consumed) = TofFrame::decode_from(&buf, meta[j].quad.clone())?;
+                        if consumed != len {
+                            bail!(
+                                "retrace: spill record length mismatch for frame {fi}: {consumed} != {len}"
+                            );
+                        }
+                        out.push(SpilledLoad {
+                            fi: fi as usize,
+                            j,
+                            p,
+                            tf,
+                        });
+                        remaining -= 1;
+                    } else {
+                        br.seek_relative(len as i64)?;
+                    }
+                }
+                if remaining > 0 {
+                    bail!(
+                        "retrace: spill file {} missing {remaining} frames for window {w}",
+                        path.display()
+                    );
+                }
+                Ok(out)
+            })
+            .collect::<Result<_>>()?;
+        for batch in loaded_batches {
+            for item in batch {
+                let merged = match frames[item.fi].take() {
+                    Some(existing) => TofFrame::merge(existing, item.tf),
+                    None => item.tf,
+                };
+                frames[item.fi] = Some(merged);
+                state.loaded_mask[item.j] |= 1u64 << item.p;
+            }
+        }
+    }
+
+    Ok(decoded_count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hold_window_frames_spilled(
+    frames: &mut [Option<TofFrame>],
+    want: &[bool],
+    meta: &[Ms2FrameMeta],
+    state: &mut Ms2FrameState,
+    spill: &mut SlotSpill,
+    ms2_fi: &[usize],
+    ms2_rt: &[f64],
+    rt_range: (f64, f64),
     raw: &RawTdf,
     path: &str,
 ) -> Result<usize> {
-    let mut to_load = Vec::new();
-    for (j, ws) in ms2_wins.iter().enumerate() {
-        let fi = ms2_fi[j];
-        let needed = (rt_min..=rt_max).contains(&ms2_rt[j]) && ws.iter().any(|&w| want[w as usize]);
-        match (needed, frames[fi].is_some()) {
-            (true, false) => to_load.push(fi),
-            (false, true) => frames[fi] = None,
-            _ => {}
+    hold_window_frames_spilled_with(
+        frames,
+        want,
+        meta,
+        state,
+        spill,
+        ms2_fi,
+        ms2_rt,
+        rt_range,
+        &|fi| {
+            raw.frame(fi)
+                .map_err(|e| anyhow!("{path}: frame {fi}: {e}"))
+        },
+    )
+}
+
+#[derive(Default)]
+struct FrameMajorScratch {
+    ms2_counts: Vec<u32>,
+    ms2_slot: Vec<u32>,
+    ms1_counts: Vec<u32>,
+    ms1_slot: Vec<u32>,
+    frag_pt_off: Vec<usize>,
+    frag_int_vals: Vec<f32>,
+    frag_im_vals: Vec<f32>,
+    frag_events: Vec<u64>,
+    frag_apex: Vec<[Sum; APEX_MZ_SLOTS]>,
+    mono_sums: Vec<Sum>,
+    iso1_sums: Vec<(f64, u32)>,
+    iso2_sums: Vec<(f64, u32)>,
+    isom1_vals: Vec<f64>,
+    extra_sums: Vec<Sum>,
+}
+
+#[derive(Default)]
+struct Phase4Scratch {
+    ms1_int_buf: Vec<f32>,
+    ms1_ranges: Vec<(usize, usize)>,
+}
+
+struct RowMeta {
+    kind: Kind,
+    out_axis_id: u32,
+    trace_offset: u32,
+    trace_len: u32,
+    stored_len: u32,
+    im_stored_len: u32,
+    obs_mz: Option<f64>,
+    ms1_residual_ppm: Option<f64>,
+    events: u64,
+    misses: u64,
+    recovered: bool,
+}
+
+struct CandOut {
+    rows: Vec<RowMeta>,
+    int_vals: Vec<f32>,
+    im_vals: Vec<f32>,
+    apex: Apex,
+}
+
+struct SpanOutPart {
+    span: SpanIn,
+    start: usize,
+    end: usize,
+    cands: Vec<CandOut>,
+}
+
+struct SpanOut {
+    parts: Vec<SpanOutPart>,
+}
+
+/// Streaming v2 `rt_axis` deduplicator writing pre-trimmed Phase 4 buffers directly into
+/// `Col::LargeListF32Flat` columns without per-row `Vec<f32>` allocations.
+struct FlatAxisEncoder {
+    row_group_rows: u64,
+    row: u64,
+    open_cid: Option<u32>,
+    open_part_aid: Option<(usize, u32)>,
+    open_axis: Vec<f32>,
+}
+
+impl FlatAxisEncoder {
+    fn new(row_group_rows: usize) -> Self {
+        Self {
+            row_group_rows: row_group_rows.max(1) as u64,
+            row: 0,
+            open_cid: None,
+            open_part_aid: None,
+            open_axis: Vec::new(),
         }
     }
-    let loaded: Vec<(usize, TofFrame)> = to_load
-        .par_iter()
-        .map(|&fi| -> Result<(usize, TofFrame)> {
-            let f = raw
-                .frame(fi)
-                .map_err(|e| anyhow!("{path}: frame {fi}: {e}"))?;
-            Ok((fi, TofFrame::new(f)?))
-        })
-        .collect::<Result<_>>()?;
-    let n = loaded.len();
-    for (fi, f) in loaded {
-        frames[fi] = Some(f);
+
+    fn encode_span(
+        &mut self,
+        span_out: SpanOut,
+        layout: Layout,
+        opt: Optional,
+    ) -> Result<Vec<Col>> {
+        self.open_part_aid = None;
+        let mut n_rows = 0usize;
+        let mut total_rt = 0usize;
+        let mut total_int = 0usize;
+        let mut total_im = 0usize;
+        let mut est_row = self.row;
+        let mut est_open_cid = self.open_cid;
+        let mut est_open_part_aid: Option<(usize, u32)> = None;
+        for (part_idx, part) in span_out.parts.iter().enumerate() {
+            let mut row = part.start;
+            for cand in &part.cands {
+                n_rows += cand.rows.len();
+                total_int += cand.int_vals.len();
+                if opt.im {
+                    total_im += cand.im_vals.len();
+                }
+                for rm in &cand.rows {
+                    let ax_len = part.span.axis(rm.out_axis_id).len();
+                    if layout == Layout::V1 {
+                        total_rt += ax_len;
+                    } else {
+                        if est_row.is_multiple_of(self.row_group_rows) {
+                            est_open_cid = None;
+                            est_open_part_aid = None;
+                        }
+                        est_row += 1;
+                        if rm.trace_len > 0 {
+                            let c = part.span.cid[row];
+                            if est_open_cid != Some(c)
+                                || est_open_part_aid != Some((part_idx, rm.out_axis_id))
+                            {
+                                total_rt += ax_len;
+                                est_open_cid = Some(c);
+                                est_open_part_aid = Some((part_idx, rm.out_axis_id));
+                            }
+                        }
+                    }
+                    row += 1;
+                }
+            }
+        }
+        let mut cid = Vec::with_capacity(n_rows);
+        let mut name = Vec::with_capacity(n_rows);
+        let mut fmz = if opt.frag_mz {
+            Vec::with_capacity(n_rows)
+        } else {
+            Vec::new()
+        };
+        let mut obs = if opt.frag_obs_mz {
+            Vec::with_capacity(n_rows)
+        } else {
+            Vec::new()
+        };
+        let mut pint = Vec::with_capacity(n_rows);
+        let mut rt_offsets = Vec::with_capacity(n_rows + 1);
+        rt_offsets.push(0i64);
+        let mut rt_values = Vec::with_capacity(total_rt);
+        let mut int_offsets = Vec::with_capacity(n_rows + 1);
+        int_offsets.push(0i64);
+        let mut int_values = Vec::with_capacity(total_int);
+        let mut trace_offset = if layout == Layout::V2 {
+            Vec::with_capacity(n_rows)
+        } else {
+            Vec::new()
+        };
+        let mut trace_len = if layout == Layout::V2 {
+            Vec::with_capacity(n_rows)
+        } else {
+            Vec::new()
+        };
+        let mut im_offsets = if opt.im {
+            let mut v = Vec::with_capacity(n_rows + 1);
+            v.push(0i64);
+            v
+        } else {
+            Vec::new()
+        };
+        let mut im_values = if opt.im {
+            Vec::with_capacity(total_im)
+        } else {
+            Vec::new()
+        };
+
+        for (part_idx, part) in span_out.parts.iter().enumerate() {
+            let mut row = part.start;
+            for cand in &part.cands {
+                let mut int_pos = 0usize;
+                let mut im_pos = 0usize;
+                for rm in &cand.rows {
+                    let c = part.span.cid[row];
+                    cid.push(c);
+                    name.push(part.span.name(row).to_string());
+                    if opt.frag_mz {
+                        fmz.push(part.span.fmz[row]);
+                    }
+                    if opt.frag_obs_mz {
+                        obs.push(part.span.obs[row]);
+                    }
+                    pint.push(part.span.pint[row]);
+                    let int_end = int_pos + rm.stored_len as usize;
+                    int_values.extend_from_slice(&cand.int_vals[int_pos..int_end]);
+                    int_offsets.push(int_values.len() as i64);
+                    int_pos = int_end;
+                    if opt.im {
+                        let im_end = im_pos + rm.im_stored_len as usize;
+                        im_values.extend_from_slice(&cand.im_vals[im_pos..im_end]);
+                        im_offsets.push(im_values.len() as i64);
+                        im_pos = im_end;
+                    }
+                    let ax = part.span.axis(rm.out_axis_id);
+                    if layout == Layout::V1 {
+                        rt_values.extend_from_slice(ax);
+                        rt_offsets.push(rt_values.len() as i64);
+                    } else {
+                        if self.row.is_multiple_of(self.row_group_rows) {
+                            self.open_cid = None;
+                            self.open_part_aid = None;
+                        }
+                        self.row += 1;
+                        let n = rm.trace_len as usize;
+                        if ax.len() != n {
+                            bail!(
+                                "chromatogram row for candidate_id {c} has {} retention-time \
+                                 points but {} intensity points; the v2 layout stores one trace \
+                                 length for both",
+                                ax.len(),
+                                rm.trace_len
+                            );
+                        }
+                        if n == 0
+                            || (self.open_cid == Some(c)
+                                && self.open_part_aid == Some((part_idx, rm.out_axis_id)))
+                        {
+                            rt_offsets.push(rt_values.len() as i64);
+                        } else if self.open_cid == Some(c) && same_bits(&self.open_axis, ax) {
+                            self.open_part_aid = Some((part_idx, rm.out_axis_id));
+                            rt_offsets.push(rt_values.len() as i64);
+                        } else {
+                            self.open_cid = Some(c);
+                            self.open_part_aid = Some((part_idx, rm.out_axis_id));
+                            self.open_axis.clear();
+                            self.open_axis.extend_from_slice(ax);
+                            rt_values.extend_from_slice(ax);
+                            rt_offsets.push(rt_values.len() as i64);
+                        }
+                        trace_offset.push(rm.trace_offset);
+                        trace_len.push(rm.trace_len);
+                    }
+                    row += 1;
+                }
+            }
+            debug_assert_eq!(row, part.end);
+        }
+
+        let mut cols = vec![
+            Col::U32("candidate_id".into(), cid),
+            Col::Str("frag_name".into(), name),
+        ];
+        if opt.frag_mz {
+            cols.push(Col::F64("frag_mz".into(), fmz));
+        }
+        if opt.frag_obs_mz {
+            cols.push(Col::F64("frag_obs_mz".into(), obs));
+        }
+        cols.extend([
+            Col::F32("predicted_intensity".into(), pint),
+            Col::LargeListF32Flat(layout.rt_column().into(), rt_offsets, rt_values),
+            Col::LargeListF32Flat(layout.intensity_column().into(), int_offsets, int_values),
+        ]);
+        if layout == Layout::V2 {
+            cols.push(Col::U32(chromatograms::TRACE_OFFSET.into(), trace_offset));
+            cols.push(Col::U32(chromatograms::TRACE_LEN.into(), trace_len));
+        }
+        if opt.im {
+            cols.push(Col::LargeListF32Flat(
+                layout.im_column().into(),
+                im_offsets,
+                im_values,
+            ));
+        }
+        Ok(cols)
     }
-    Ok(n)
+}
+
+struct SpanReorderInner {
+    next_claim: usize,
+    next_consume: usize,
+    n_spans: usize,
+    slots: Vec<Option<Result<SpanIn>>>,
+    aborted: bool,
+}
+
+/// Bounded work-stealing reorder buffer eliminating head-of-line round-robin reader stalls.
+/// Each claimed `idx` satisfies `next_consume <= idx < next_consume + cap`, so `idx % cap`
+/// is strictly injective and `finish` can never block or collide.
+struct SpanReorder {
+    inner: Mutex<SpanReorderInner>,
+    cv_space: Condvar,
+    cv_ready: Condvar,
+    cap: usize,
+}
+
+impl SpanReorder {
+    fn new(n_spans: usize, n_readers: usize) -> Self {
+        let cap = (n_readers + 1).max(2);
+        let mut slots = Vec::with_capacity(cap);
+        slots.resize_with(cap, || None);
+        Self {
+            inner: Mutex::new(SpanReorderInner {
+                next_claim: 0,
+                next_consume: 0,
+                n_spans,
+                slots,
+                aborted: false,
+            }),
+            cv_space: Condvar::new(),
+            cv_ready: Condvar::new(),
+            cap,
+        }
+    }
+
+    fn claim(&self) -> Option<usize> {
+        let mut g = self.inner.lock().expect("SpanReorder mutex poisoned");
+        loop {
+            if g.aborted || g.next_claim >= g.n_spans {
+                return None;
+            }
+            if g.next_claim < g.next_consume + self.cap {
+                let idx = g.next_claim;
+                g.next_claim += 1;
+                return Some(idx);
+            }
+            g = self.cv_space.wait(g).expect("SpanReorder mutex poisoned");
+        }
+    }
+
+    fn finish(&self, idx: usize, res: Result<SpanIn>) {
+        let mut g = self.inner.lock().expect("SpanReorder mutex poisoned");
+        let slot = idx % self.cap;
+        debug_assert!(g.slots[slot].is_none());
+        g.slots[slot] = Some(res);
+        if idx == g.next_consume {
+            self.cv_ready.notify_one();
+        }
+    }
+
+    fn recv(&self, idx: usize) -> Result<SpanIn> {
+        let mut g = self.inner.lock().expect("SpanReorder mutex poisoned");
+        let slot = idx % self.cap;
+        loop {
+            debug_assert_eq!(g.next_consume, idx);
+            if let Some(res) = g.slots[slot].take() {
+                g.next_consume += 1;
+                self.cv_space.notify_one();
+                return res;
+            }
+            if g.aborted {
+                bail!("retrace: reader aborted");
+            }
+            g = self.cv_ready.wait(g).expect("SpanReorder mutex poisoned");
+        }
+    }
+
+    fn abort(&self) {
+        let mut g = self.inner.lock().expect("SpanReorder mutex poisoned");
+        g.aborted = true;
+        self.cv_space.notify_all();
+        self.cv_ready.notify_all();
+    }
+}
+
+enum RowPlan {
+    Copy,
+    Frag {
+        local_group_idx: usize,
+        idx_in_group: usize,
+    },
+    Ms1 {
+        local_ms1_idx: usize,
+    },
+}
+
+struct FragPlan {
+    row_idx: usize,
+    tof: (u32, u32),
+    lent: bool,
+    k_apex: Option<usize>,
+    apex_lo: usize,
+    apex_hi: usize,
+    pts_len: usize,
+}
+
+struct LocalFragGroup {
+    grid_misses: u64,
+    visits: Vec<(u32, u32, bool)>,
+    single_scans: Option<SmallScans>,
+    frags: Vec<FragPlan>,
+}
+
+struct Ms1RowPlan {
+    row_idx: usize,
+    role: Ms1Role,
+    tof: (u32, u32),
+    k_apex: Option<usize>,
+    extra_idx: Option<usize>,
+}
+
+struct LocalMs1Cand {
+    uniq_ms1: Vec<u32>,
+    need_flags: Vec<u8>,
+    mono_tof: Option<(u32, u32)>,
+    iso1_tof: Option<(u32, u32)>,
+    iso2_tof: Option<(u32, u32)>,
+    isom1_plan: Option<(usize, usize, (u32, u32))>,
+    extra_tofs: Vec<(u32, u32)>,
+    rows: Vec<Ms1RowPlan>,
+    mono_row_pos: Option<usize>,
+    iso1_row_pos: Option<usize>,
+    iso2_row_pos: Option<usize>,
+}
+
+struct CandPlan {
+    g0: usize,
+    g1: usize,
+    c0: usize,
+    t_apex: f64,
+    centre_c: f64,
+    band: (usize, usize),
+    shared_axis_id: Option<u32>,
+    grid_k_apex: Option<usize>,
+    row_plans: Vec<RowPlan>,
+    frag_groups: Vec<LocalFragGroup>,
+    frag_base: usize,
+    ms1_base: usize,
+    ms1_extra_base: usize,
+    ms1: Option<LocalMs1Cand>,
+}
+
+struct FragGridGroup {
+    frag_lo: usize,
+    frag_hi: usize,
+    pmz: f64,
+    band: (usize, usize),
+    single_scans: Option<SmallScans>,
+}
+
+struct FragMeta {
+    tof: (u32, u32),
+    apex_lo: usize,
+}
+
+struct Ms2Visit {
+    group_id: u32,
+    point_idx: u32,
+    need_tof: bool,
+}
+
+struct FragPointHit {
+    frag_id: u32,
+    point_idx: u32,
+    int: f32,
+    im: f32,
+    n: u32,
+}
+
+struct FragApexHit {
+    frag_id: u32,
+    slot: u8,
+    sum: Sum,
+}
+
+struct Ms2WorkerOut {
+    pts: Vec<FragPointHit>,
+    apex: Vec<FragApexHit>,
+}
+
+struct Ms1CandMeta {
+    band: (usize, usize),
+    mono_tof: Option<(u32, u32)>,
+    iso1_tof: Option<(u32, u32)>,
+    iso2_tof: Option<(u32, u32)>,
+    isom1_tof: Option<(u32, u32)>,
+    extra_tofs: Vec<(usize, (u32, u32))>,
+    global_base: usize,
+}
+
+struct Ms1Visit {
+    cand_ms1_id: u32,
+    local_idx: u32,
+    flags: u8,
+}
+
+struct Ms1MonoHit {
+    global_idx: u32,
+    n: u32,
+    inten: f64,
+    imw: f64,
+    tofw: f64,
+}
+
+struct Ms1IsoHit {
+    global_idx: u32,
+    which: u8, // 1 = iso1, 2 = iso2, 3 = isom1
+    inten: f64,
+    n: u32,
+}
+
+struct Ms1ExtraHit {
+    extra_global_idx: u32,
+    sum: Sum,
+}
+
+struct Ms1WorkerOut {
+    mono: Vec<Ms1MonoHit>,
+    iso: Vec<Ms1IsoHit>,
+    extra: Vec<Ms1ExtraHit>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_copy_row(
+    span: &SpanIn,
+    r: usize,
+    pl: &CandPlan,
+    layout: Layout,
+    pad_win: Option<&(Vec<f64>, Vec<f64>)>,
+    shared_win_span: &std::ops::Range<usize>,
+    cand_int_vals: &mut Vec<f32>,
+    cand_im_vals: &mut Vec<f32>,
+    apex: &mut Apex,
+    rows: &mut Vec<RowMeta>,
+) {
+    let stored = span.stored_int(r);
+    let stored_im = span.stored_im(r);
+    let in_off = span.trace_offset[r];
+    let tlen = span.trace_len[r];
+    let (out_off, stored_len, im_stored_len) = match layout {
+        Layout::V1 => {
+            cand_int_vals.extend_from_slice(stored);
+            cand_im_vals.extend_from_slice(stored_im);
+            (0, stored.len() as u32, stored_im.len() as u32)
+        }
+        Layout::V2 => {
+            let (sub_lo, sub_hi) = chromatograms::stored_run(stored);
+            let out_off = if sub_lo == sub_hi {
+                0
+            } else {
+                in_off + sub_lo as u32
+            };
+            cand_int_vals.extend_from_slice(&stored[sub_lo..sub_hi]);
+            let im_len = if !stored_im.is_empty() {
+                cand_im_vals.extend_from_slice(&stored_im[sub_lo..sub_hi]);
+                (sub_hi - sub_lo) as u32
+            } else {
+                0
+            };
+            (out_off, (sub_hi - sub_lo) as u32, im_len)
+        }
+    };
+    if pl.t_apex.is_finite() && !span.is_ms1_broad(r) {
+        let row_aid = span.axis_id[r];
+        let rt_r = span.axis(row_aid);
+        let k_apex = if row_aid != AXIS_EMPTY && Some(row_aid) == pl.shared_axis_id {
+            pl.grid_k_apex
+        } else {
+            nearest_at(rt_r, pl.t_apex)
+        };
+        let in_off_usize = in_off as usize;
+        let v = k_apex
+            .filter(|&k| k >= in_off_usize && k < in_off_usize + stored.len())
+            .map_or(0.0, |k| stored[k - in_off_usize] as f64);
+        apex.inten += v;
+        let has_pos = match pad_win {
+            Some((lo, hi)) if tlen as usize == rt_r.len() && pl.c0 < lo.len() => {
+                let sp = if row_aid != AXIS_EMPTY && Some(row_aid) == pl.shared_axis_id {
+                    shared_win_span.clone()
+                } else {
+                    chromatograms::window_span(rt_r, lo[pl.c0], hi[pl.c0])
+                };
+                let ov_lo = sp.start.max(in_off_usize);
+                let ov_hi = sp.end.min(in_off_usize + stored.len());
+                ov_lo < ov_hi
+                    && stored[ov_lo - in_off_usize..ov_hi - in_off_usize]
+                        .iter()
+                        .any(|&x| x > 0.0)
+            }
+            _ => stored.iter().any(|&x| x > 0.0),
+        };
+        apex.n_matched += has_pos as i32;
+    }
+    rows.push(RowMeta {
+        kind: Kind::Copy,
+        out_axis_id: span.axis_id[r],
+        trace_offset: out_off,
+        trace_len: tlen,
+        stored_len,
+        im_stored_len,
+        obs_mz: None,
+        ms1_residual_ppm: None,
+        events: 0,
+        misses: 0,
+        recovered: false,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sum_subspan_frame_major_with(
+    span: &SpanIn,
+    sub_groups: &[(usize, usize)],
+    frames: &[Option<TofFrame>],
+    ms1_rt: &[f64],
+    ms1_fi: &[usize],
+    ms2_rt: &[f64],
+    ms2_fi: &[usize],
+    ms2_quad_id: &[u32],
+    quad_table: &[Arc<QuadrupoleSettings>],
+    scan_im: &[f64],
+    pmz: &[f64],
+    centre: &[f64],
+    apex_rt: &[f64],
+    tof_win: &(impl Fn(f64, f64) -> (u32, u32) + Sync),
+    mz_of: &(impl Fn(f64) -> f64 + Sync),
+    mass_off: &MassOffset,
+    ftol: f64,
+    prec_tol: f64,
+    hw: f64,
+    half1: usize,
+    retrace_ms1: bool,
+    layout: Layout,
+    skeleton: Option<Skeleton>,
+    lost_skeleton_rows: &AtomicU64,
+    pad_win: Option<&(Vec<f64>, Vec<f64>)>,
+    scratch: &mut FrameMajorScratch,
+) -> Vec<CandOut> {
+    if sub_groups.is_empty() {
+        return Vec::new();
+    }
+    let n_scans = scan_im.len();
+
+    // Phase 1: Parallel candidate planning.
+    let mut plans: Vec<CandPlan> = sub_groups
+        .par_iter()
+        .map(|&(g0, g1)| {
+            let c0 = span.cid[g0] as usize;
+            let pmz_c = if c0 < pmz.len() { pmz[c0] } else { f64::NAN };
+            let t_apex = apex_rt.get(c0).copied().unwrap_or(f64::NAN);
+            let centre_c = centre.get(c0).copied().unwrap_or(f64::NAN);
+            let band = if centre_c.is_finite() {
+                scan_band(scan_im, centre_c - hw, centre_c + hw)
+            } else {
+                (0, 0)
+            };
+            let shared_axis_id = shared_grid_id(span, g0..g1);
+            let grid_k_apex = shared_axis_id.and_then(|aid| nearest_at(span.axis(aid), t_apex));
+            let mut row_plans = Vec::with_capacity(g1 - g0);
+            let mut local_group_aids: Vec<u32> = Vec::new();
+            let mut frag_groups: Vec<LocalFragGroup> = Vec::new();
+            let mut ms1_rows: Vec<Ms1RowPlan> = Vec::new();
+            let mut mono_row_pos: Option<usize> = None;
+            let mut iso1_row_pos: Option<usize> = None;
+            let mut iso2_row_pos: Option<usize> = None;
+
+            for r in g0..g1 {
+                let own_aid = span.axis_id[r];
+                let own = span.axis(own_aid);
+                let c = span.cid[r] as usize;
+                let is_ms1_name = span.is_ms1_prefix(r);
+                let lent = own_aid == AXIS_EMPTY && !is_ms1_name;
+                let pts_aid = match shared_axis_id {
+                    Some(gaid) if lent => gaid,
+                    _ => own_aid,
+                };
+                let pts = span.axis(pts_aid);
+                let kind = if c < pmz.len() {
+                    row_kind(
+                        pts_aid != AXIS_EMPTY,
+                        pmz[c],
+                        centre[c],
+                        span.fmz[r],
+                        span.name(r),
+                        span.pint[r],
+                        retrace_ms1,
+                    )
+                } else {
+                    Kind::Copy
+                };
+                match kind {
+                    Kind::Copy => {
+                        if skeleton.is_some()
+                            && !own.is_empty()
+                            && !is_ms1_name
+                            && span.stored_int(r).iter().all(|&x| x == 0.0)
+                        {
+                            lost_skeleton_rows.fetch_add(1, Ordering::Relaxed);
+                        }
+                        row_plans.push(RowPlan::Copy);
+                    }
+                    Kind::Frag => {
+                        let m = span.fmz[r] * mass_off.factor_at(span.fmz[r]);
+                        let tof = tof_win(m * (1.0 - ftol), m * (1.0 + ftol));
+                        let k_apex = if shared_axis_id == Some(pts_aid) {
+                            grid_k_apex
+                        } else {
+                            nearest_at(pts, t_apex)
+                        };
+                        let apex_lo = k_apex.map_or(0, |k| k.saturating_sub(APEX_MZ_HALF_POINTS));
+                        let apex_hi =
+                            k_apex.map_or(0, |k| (k + APEX_MZ_HALF_POINTS + 1).min(pts.len()));
+                        let group_idx = match local_group_aids.iter().position(|&g| g == pts_aid) {
+                            Some(gi) => gi,
+                            None => {
+                                let gi = frag_groups.len();
+                                local_group_aids.push(pts_aid);
+                                let mut scan_first: Option<(u32, SmallScans)> = None;
+                                let mut scan_more: Vec<(u32, SmallScans)> = Vec::new();
+                                let mut single_scans: Option<SmallScans> = None;
+                                let mut same_scans = true;
+                                let mut grid_misses = 0u64;
+                                let mut visits = Vec::with_capacity(pts.len());
+                                let mut ms2_cur = 0usize;
+                                for (p, &tf) in pts.iter().enumerate() {
+                                    let t = tf as f64;
+                                    let j = nearest_index_cursor(ms2_rt, t, &mut ms2_cur);
+                                    if (ms2_rt[j] - t).abs() <= RT_MATCH_S
+                                        && frames[ms2_fi[j]].is_some()
+                                    {
+                                        let qid = ms2_quad_id[j];
+                                        let scans_ref = if let Some((fq, ref fs)) = scan_first {
+                                            if fq == qid {
+                                                fs
+                                            } else if let Some(pos) =
+                                                scan_more.iter().position(|(k, _)| *k == qid)
+                                            {
+                                                &scan_more[pos].1
+                                            } else {
+                                                let sc = slot_scans_small(
+                                                    &quad_table[qid as usize],
+                                                    pmz_c,
+                                                    band,
+                                                );
+                                                scan_more.push((qid, sc));
+                                                &scan_more.last().expect("pushed").1
+                                            }
+                                        } else {
+                                            let sc = slot_scans_small(
+                                                &quad_table[qid as usize],
+                                                pmz_c,
+                                                band,
+                                            );
+                                            scan_first = Some((qid, sc));
+                                            &scan_first.as_ref().expect("set").1
+                                        };
+                                        if !scans_ref.is_empty() {
+                                            match &single_scans {
+                                                None => single_scans = Some(scans_ref.clone()),
+                                                Some(prev) if same_scans && prev != scans_ref => {
+                                                    same_scans = false;
+                                                }
+                                                _ => {}
+                                            }
+                                            let need_tof = k_apex.is_some_and(|k| {
+                                                p.abs_diff(k) <= APEX_MZ_HALF_POINTS
+                                            });
+                                            visits.push((j as u32, p as u32, need_tof));
+                                        }
+                                    } else {
+                                        grid_misses += 1;
+                                    }
+                                }
+                                if !same_scans {
+                                    single_scans = None;
+                                }
+                                frag_groups.push(LocalFragGroup {
+                                    grid_misses,
+                                    visits,
+                                    single_scans,
+                                    frags: Vec::new(),
+                                });
+                                gi
+                            }
+                        };
+                        let idx_in_group = frag_groups[group_idx].frags.len();
+                        frag_groups[group_idx].frags.push(FragPlan {
+                            row_idx: r,
+                            tof,
+                            lent,
+                            k_apex,
+                            apex_lo,
+                            apex_hi,
+                            pts_len: pts.len(),
+                        });
+                        row_plans.push(RowPlan::Frag {
+                            local_group_idx: group_idx,
+                            idx_in_group,
+                        });
+                    }
+                    Kind::Ms1 => {
+                        let role = span.ms1_role(r);
+                        let m = span.fmz[r];
+                        let tof = tof_win(m * (1.0 - prec_tol), m * (1.0 + prec_tol));
+                        let k_apex = if shared_axis_id == Some(pts_aid) {
+                            grid_k_apex
+                        } else {
+                            nearest_at(pts, t_apex)
+                        };
+                        let local_ms1_idx = ms1_rows.len();
+                        match role {
+                            Ms1Role::Mono => mono_row_pos = Some(local_ms1_idx),
+                            Ms1Role::Iso1 => iso1_row_pos = Some(local_ms1_idx),
+                            Ms1Role::Iso2 => iso2_row_pos = Some(local_ms1_idx),
+                            Ms1Role::Other => {}
+                        }
+                        ms1_rows.push(Ms1RowPlan {
+                            row_idx: r,
+                            role,
+                            tof,
+                            k_apex,
+                            extra_idx: None,
+                        });
+                        row_plans.push(RowPlan::Ms1 { local_ms1_idx });
+                    }
+                }
+            }
+
+            let ms1 = if ms1_rows.is_empty() {
+                None
+            } else {
+                let isom1_plan = if t_apex.is_finite() {
+                    if let (Some(mi), Some(ii)) = (mono_row_pos, iso1_row_pos) {
+                        let rm = ms1_rows[mi].row_idx;
+                        let ri = ms1_rows[ii].row_idx;
+                        ms1_rows[mi].k_apex.map(|k| {
+                            let m = isom1_mz(span.fmz[rm], span.fmz[ri]);
+                            let tof = tof_win(m * (1.0 - prec_tol), m * (1.0 + prec_tol));
+                            (k, rm, tof)
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut uniq_ms1: Vec<u32> = Vec::new();
+                let mut last_aid: u32 = AXIS_EMPTY;
+                for mr in &ms1_rows {
+                    let aid = span.axis_id[mr.row_idx];
+                    if aid != last_aid {
+                        last_aid = aid;
+                        let mut ms1_cur = 0usize;
+                        for &tf in span.axis(aid) {
+                            for k in ms1_neighbours(
+                                nearest_index_cursor(ms1_rt, tf as f64, &mut ms1_cur),
+                                half1,
+                                ms1_rt.len(),
+                            ) {
+                                if frames[ms1_fi[k]].is_some() {
+                                    uniq_ms1.push(k as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((k_m1, rm, _)) = isom1_plan {
+                    for k in ms1_neighbours(
+                        nearest_index(ms1_rt, span.rt_slice(rm)[k_m1] as f64),
+                        half1,
+                        ms1_rt.len(),
+                    ) {
+                        if frames[ms1_fi[k]].is_some() {
+                            uniq_ms1.push(k as u32);
+                        }
+                    }
+                }
+                uniq_ms1.sort_unstable();
+                uniq_ms1.dedup();
+                let mut need_flags = vec![0u8; uniq_ms1.len()];
+                if let Some(mi) = mono_row_pos {
+                    if let Some(ka) = ms1_rows[mi].k_apex {
+                        let rm = ms1_rows[mi].row_idx;
+                        for k in ms1_neighbours(
+                            nearest_index(ms1_rt, span.rt_slice(rm)[ka] as f64),
+                            half1,
+                            ms1_rt.len(),
+                        ) {
+                            if let Ok(li) = uniq_ms1.binary_search(&(k as u32)) {
+                                need_flags[li] |= 1;
+                            }
+                        }
+                    }
+                }
+                if let Some((k_m1, rm, _)) = isom1_plan {
+                    for k in ms1_neighbours(
+                        nearest_index(ms1_rt, span.rt_slice(rm)[k_m1] as f64),
+                        half1,
+                        ms1_rt.len(),
+                    ) {
+                        if let Ok(li) = uniq_ms1.binary_search(&(k as u32)) {
+                            need_flags[li] |= 2;
+                        }
+                    }
+                }
+                let mono_tof = mono_row_pos.map(|i| ms1_rows[i].tof);
+                let iso1_tof = iso1_row_pos.map(|i| ms1_rows[i].tof);
+                let iso2_tof = iso2_row_pos.map(|i| ms1_rows[i].tof);
+                let mut extra_tofs = Vec::new();
+                for (pos, mr) in ms1_rows.iter_mut().enumerate() {
+                    if Some(pos) != mono_row_pos
+                        && Some(pos) != iso1_row_pos
+                        && Some(pos) != iso2_row_pos
+                    {
+                        mr.extra_idx = Some(extra_tofs.len());
+                        extra_tofs.push(mr.tof);
+                    }
+                }
+                Some(LocalMs1Cand {
+                    uniq_ms1,
+                    need_flags,
+                    mono_tof,
+                    iso1_tof,
+                    iso2_tof,
+                    isom1_plan,
+                    extra_tofs,
+                    rows: ms1_rows,
+                    mono_row_pos,
+                    iso1_row_pos,
+                    iso2_row_pos,
+                })
+            };
+
+            CandPlan {
+                g0,
+                g1,
+                c0,
+                t_apex,
+                centre_c,
+                band,
+                shared_axis_id,
+                grid_k_apex,
+                row_plans,
+                frag_groups,
+                frag_base: 0,
+                ms1_base: 0,
+                ms1_extra_base: 0,
+                ms1,
+            }
+        })
+        .collect();
+
+    // Prefix-sum global fragment groups, fragments, and MS1 slots into flat scratch buffers.
+    let mut frag_groups: Vec<FragGridGroup> = Vec::new();
+    let mut frag_meta: Vec<FragMeta> = Vec::new();
+    scratch.frag_pt_off.clear();
+    scratch.frag_pt_off.push(0);
+    let mut total_frag_pts = 0usize;
+
+    scratch.ms2_counts.clear();
+    scratch.ms2_counts.resize(ms2_fi.len(), 0);
+    scratch.ms2_slot.clear();
+    scratch.ms2_slot.resize(ms2_fi.len(), u32::MAX);
+    let mut total_ms2_visits = 0usize;
+
+    for pl in &mut plans {
+        pl.frag_base = frag_meta.len();
+        let pmz_c = if pl.c0 < pmz.len() {
+            pmz[pl.c0]
+        } else {
+            f64::NAN
+        };
+        for lfg in &mut pl.frag_groups {
+            let frag_lo = frag_meta.len();
+            for fp in &lfg.frags {
+                frag_meta.push(FragMeta {
+                    tof: fp.tof,
+                    apex_lo: fp.apex_lo,
+                });
+                total_frag_pts += fp.pts_len;
+                scratch.frag_pt_off.push(total_frag_pts);
+            }
+            let frag_hi = frag_meta.len();
+            frag_groups.push(FragGridGroup {
+                frag_lo,
+                frag_hi,
+                pmz: pmz_c,
+                band: pl.band,
+                single_scans: lfg.single_scans.take(),
+            });
+            for &(j, _, _) in &lfg.visits {
+                scratch.ms2_counts[j as usize] += 1;
+                total_ms2_visits += 1;
+            }
+        }
+    }
+    let total_frags = frag_meta.len();
+    scratch.frag_int_vals.clear();
+    scratch.frag_int_vals.resize(total_frag_pts, 0.0);
+    scratch.frag_im_vals.clear();
+    scratch.frag_im_vals.resize(total_frag_pts, 0.0);
+    scratch.frag_events.clear();
+    scratch.frag_events.resize(total_frags, 0);
+    scratch.frag_apex.clear();
+    scratch
+        .frag_apex
+        .resize(total_frags, [Sum::default(); APEX_MZ_SLOTS]);
+
+    // Phase 2: Frame-major MS2 pass.
+    if total_ms2_visits > 0 && !frag_groups.is_empty() {
+        let mut active_ms2: Vec<usize> = Vec::new();
+        let mut ms2_offsets: Vec<usize> = Vec::new();
+        let mut acc = 0usize;
+        for (j, &cnt) in scratch.ms2_counts.iter().enumerate() {
+            if cnt > 0 {
+                scratch.ms2_slot[j] = active_ms2.len() as u32;
+                active_ms2.push(j);
+                ms2_offsets.push(acc);
+                acc += cnt as usize;
+            }
+        }
+        ms2_offsets.push(acc);
+        let mut ms2_cursor = ms2_offsets[..active_ms2.len()].to_vec();
+        let mut ms2_visits: Vec<Ms2Visit> = Vec::with_capacity(acc);
+        ms2_visits.resize_with(acc, || Ms2Visit {
+            group_id: 0,
+            point_idx: 0,
+            need_tof: false,
+        });
+        let mut gid = 0u32;
+        for pl in &plans {
+            for lfg in &pl.frag_groups {
+                for &(j, p, need_tof) in &lfg.visits {
+                    let s = scratch.ms2_slot[j as usize] as usize;
+                    let pos = ms2_cursor[s];
+                    ms2_visits[pos] = Ms2Visit {
+                        group_id: gid,
+                        point_idx: p,
+                        need_tof,
+                    };
+                    ms2_cursor[s] = pos + 1;
+                }
+                gid += 1;
+            }
+        }
+        let ms2_hits: Vec<Ms2WorkerOut> = (0..active_ms2.len())
+            .into_par_iter()
+            .map(|a| {
+                let j = active_ms2[a];
+                let frame = frames[ms2_fi[j]].as_ref().expect("checked in Phase 1");
+                let mut one_buf = [(0usize, 0usize); 1];
+                let mut pts = Vec::new();
+                let mut apex = Vec::new();
+                for v in &ms2_visits[ms2_offsets[a]..ms2_offsets[a + 1]] {
+                    let fg = &frag_groups[v.group_id as usize];
+                    let dynamic_scans = if fg.single_scans.is_none() {
+                        Some(slot_scans_small(frame.quad(), fg.pmz, fg.band))
+                    } else {
+                        None
+                    };
+                    let scans_ref = fg
+                        .single_scans
+                        .as_ref()
+                        .or(dynamic_scans.as_ref())
+                        .expect("one set");
+                    if scans_ref.is_empty() {
+                        continue;
+                    }
+                    let sc = scans_ref.as_slice(&mut one_buf);
+                    for (off, fm) in frag_meta[fg.frag_lo..fg.frag_hi].iter().enumerate() {
+                        let fid = fg.frag_lo + off;
+                        if v.need_tof {
+                            let s = sum_events(frame, sc, fm.tof.0, fm.tof.1, scan_im);
+                            if s.inten > 0.0 {
+                                pts.push(FragPointHit {
+                                    frag_id: fid as u32,
+                                    point_idx: v.point_idx,
+                                    int: s.inten as f32,
+                                    im: (s.imw / s.inten) as f32,
+                                    n: s.n,
+                                });
+                                apex.push(FragApexHit {
+                                    frag_id: fid as u32,
+                                    slot: (v.point_idx as usize - fm.apex_lo) as u8,
+                                    sum: s,
+                                });
+                            }
+                        } else {
+                            let s = sum_events_no_tof(frame, sc, fm.tof.0, fm.tof.1, scan_im);
+                            if s.inten > 0.0 {
+                                pts.push(FragPointHit {
+                                    frag_id: fid as u32,
+                                    point_idx: v.point_idx,
+                                    int: s.inten as f32,
+                                    im: (s.imw / s.inten) as f32,
+                                    n: s.n,
+                                });
+                            }
+                        }
+                    }
+                }
+                Ms2WorkerOut { pts, apex }
+            })
+            .collect();
+        for out in ms2_hits {
+            for h in out.pts {
+                let fid = h.frag_id as usize;
+                let idx = scratch.frag_pt_off[fid] + h.point_idx as usize;
+                scratch.frag_int_vals[idx] = h.int;
+                scratch.frag_im_vals[idx] = h.im;
+                scratch.frag_events[fid] += h.n as u64;
+            }
+            for h in out.apex {
+                scratch.frag_apex[h.frag_id as usize][h.slot as usize] = h.sum;
+            }
+        }
+    }
+
+    // Phase 3: Frame-major MS1 pass.
+    scratch.ms1_counts.clear();
+    scratch.ms1_counts.resize(ms1_fi.len(), 0);
+    scratch.ms1_slot.clear();
+    scratch.ms1_slot.resize(ms1_fi.len(), u32::MAX);
+    let mut ms1_metas: Vec<Ms1CandMeta> = Vec::new();
+    let mut total_ms1_slots = 0usize;
+    let mut total_extra_slots = 0usize;
+    let mut total_ms1_visits = 0usize;
+    for pl in &mut plans {
+        if let Some(m) = &pl.ms1 {
+            let uniq_len = m.uniq_ms1.len();
+            let global_base = total_ms1_slots;
+            pl.ms1_base = global_base;
+            pl.ms1_extra_base = total_extra_slots;
+            total_ms1_slots += uniq_len;
+            let mut extra_tofs = Vec::with_capacity(m.extra_tofs.len());
+            for &tof in &m.extra_tofs {
+                extra_tofs.push((total_extra_slots, tof));
+                total_extra_slots += uniq_len;
+            }
+            for &k in &m.uniq_ms1 {
+                scratch.ms1_counts[k as usize] += 1;
+                total_ms1_visits += 1;
+            }
+            ms1_metas.push(Ms1CandMeta {
+                band: pl.band,
+                mono_tof: m.mono_tof,
+                iso1_tof: m.iso1_tof,
+                iso2_tof: m.iso2_tof,
+                isom1_tof: m.isom1_plan.map(|x| x.2),
+                extra_tofs,
+                global_base,
+            });
+        }
+    }
+    scratch.mono_sums.clear();
+    scratch.mono_sums.resize(total_ms1_slots, Sum::default());
+    scratch.iso1_sums.clear();
+    scratch.iso1_sums.resize(total_ms1_slots, (0.0, 0));
+    scratch.iso2_sums.clear();
+    scratch.iso2_sums.resize(total_ms1_slots, (0.0, 0));
+    scratch.isom1_vals.clear();
+    scratch.isom1_vals.resize(total_ms1_slots, 0.0);
+    scratch.extra_sums.clear();
+    scratch.extra_sums.resize(total_extra_slots, Sum::default());
+
+    if total_ms1_visits > 0 && !ms1_metas.is_empty() {
+        let mut active_ms1: Vec<usize> = Vec::new();
+        let mut ms1_offsets: Vec<usize> = Vec::new();
+        let mut acc = 0usize;
+        for (k, &cnt) in scratch.ms1_counts.iter().enumerate() {
+            if cnt > 0 {
+                scratch.ms1_slot[k] = active_ms1.len() as u32;
+                active_ms1.push(k);
+                ms1_offsets.push(acc);
+                acc += cnt as usize;
+            }
+        }
+        ms1_offsets.push(acc);
+        let mut ms1_cursor = ms1_offsets[..active_ms1.len()].to_vec();
+        let mut ms1_visits: Vec<Ms1Visit> = Vec::with_capacity(acc);
+        ms1_visits.resize_with(acc, || Ms1Visit {
+            cand_ms1_id: 0,
+            local_idx: 0,
+            flags: 0,
+        });
+        let mut cid_ms1 = 0u32;
+        for pl in &plans {
+            if let Some(m) = &pl.ms1 {
+                for (li, (&k, &flags)) in m.uniq_ms1.iter().zip(&m.need_flags).enumerate() {
+                    let s = scratch.ms1_slot[k as usize] as usize;
+                    let pos = ms1_cursor[s];
+                    ms1_visits[pos] = Ms1Visit {
+                        cand_ms1_id: cid_ms1,
+                        local_idx: li as u32,
+                        flags,
+                    };
+                    ms1_cursor[s] = pos + 1;
+                }
+                cid_ms1 += 1;
+            }
+        }
+        let ms1_hits: Vec<Ms1WorkerOut> = (0..active_ms1.len())
+            .into_par_iter()
+            .map(|a| {
+                let k = active_ms1[a];
+                let frame = frames[ms1_fi[k]].as_ref().expect("checked in Phase 1");
+                let mut mono = Vec::new();
+                let mut iso = Vec::new();
+                let mut extra = Vec::new();
+                for v in &ms1_visits[ms1_offsets[a]..ms1_offsets[a + 1]] {
+                    let cm = &ms1_metas[v.cand_ms1_id as usize];
+                    let band = [cm.band];
+                    let global_idx = (cm.global_base + v.local_idx as usize) as u32;
+                    if let Some(tof) = cm.mono_tof {
+                        if (v.flags & 1) != 0 {
+                            let s = sum_events(frame, &band, tof.0, tof.1, scan_im);
+                            if s.inten > 0.0 {
+                                mono.push(Ms1MonoHit {
+                                    global_idx,
+                                    n: s.n,
+                                    inten: s.inten,
+                                    imw: s.imw,
+                                    tofw: s.tofw,
+                                });
+                            }
+                        } else {
+                            let (inten, tofw, n) =
+                                sum_events_tof_n(frame, &band, tof.0, tof.1, n_scans);
+                            if inten > 0.0 {
+                                mono.push(Ms1MonoHit {
+                                    global_idx,
+                                    n,
+                                    inten,
+                                    imw: 0.0,
+                                    tofw,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(tof) = cm.iso1_tof {
+                        let (inten, n) = sum_events_inten_n(frame, &band, tof.0, tof.1, n_scans);
+                        if inten > 0.0 {
+                            iso.push(Ms1IsoHit {
+                                global_idx,
+                                which: 1,
+                                inten,
+                                n,
+                            });
+                        }
+                    }
+                    if let Some(tof) = cm.iso2_tof {
+                        let (inten, n) = sum_events_inten_n(frame, &band, tof.0, tof.1, n_scans);
+                        if inten > 0.0 {
+                            iso.push(Ms1IsoHit {
+                                global_idx,
+                                which: 2,
+                                inten,
+                                n,
+                            });
+                        }
+                    }
+                    if (v.flags & 2) != 0 {
+                        if let Some(tof) = cm.isom1_tof {
+                            let (inten, _) =
+                                sum_events_inten_n(frame, &band, tof.0, tof.1, n_scans);
+                            if inten > 0.0 {
+                                iso.push(Ms1IsoHit {
+                                    global_idx,
+                                    which: 3,
+                                    inten,
+                                    n: 0,
+                                });
+                            }
+                        }
+                    }
+                    for &(extra_base, tof) in &cm.extra_tofs {
+                        let s = sum_events(frame, &band, tof.0, tof.1, scan_im);
+                        if s.inten > 0.0 {
+                            extra.push(Ms1ExtraHit {
+                                extra_global_idx: (extra_base + v.local_idx as usize) as u32,
+                                sum: s,
+                            });
+                        }
+                    }
+                }
+                Ms1WorkerOut { mono, iso, extra }
+            })
+            .collect();
+        for out in ms1_hits {
+            for h in out.mono {
+                scratch.mono_sums[h.global_idx as usize] = Sum {
+                    inten: h.inten,
+                    imw: h.imw,
+                    tofw: h.tofw,
+                    n: h.n,
+                };
+            }
+            for h in out.iso {
+                let gi = h.global_idx as usize;
+                match h.which {
+                    1 => scratch.iso1_sums[gi] = (h.inten, h.n),
+                    2 => scratch.iso2_sums[gi] = (h.inten, h.n),
+                    3 => scratch.isom1_vals[gi] = h.inten,
+                    _ => {}
+                }
+            }
+            for h in out.extra {
+                scratch.extra_sums[h.extra_global_idx as usize] = h.sum;
+            }
+        }
+    }
+
+    // Phase 4: Parallel candidate finalization & v2 trimming borrowing flat scratch buffers.
+    let frag_pt_off = &scratch.frag_pt_off;
+    let frag_int_vals = &scratch.frag_int_vals;
+    let frag_im_vals = &scratch.frag_im_vals;
+    let frag_events = &scratch.frag_events;
+    let frag_apex = &scratch.frag_apex;
+    let mono_sums = &scratch.mono_sums;
+    let iso1_sums = &scratch.iso1_sums;
+    let iso2_sums = &scratch.iso2_sums;
+    let isom1_vals = &scratch.isom1_vals;
+    let extra_sums = &scratch.extra_sums;
+
+    plans
+        .par_iter()
+        .map_init(Phase4Scratch::default, |ps, pl| {
+            let shared_win_span = match (pad_win, pl.shared_axis_id) {
+                (Some((lo, hi)), Some(aid)) if pl.c0 < lo.len() => {
+                    chromatograms::window_span(span.axis(aid), lo[pl.c0], hi[pl.c0])
+                }
+                _ => 0..0,
+            };
+            let mut local_fg_base = Vec::with_capacity(pl.frag_groups.len());
+            let mut off = 0usize;
+            for lfg in &pl.frag_groups {
+                local_fg_base.push(off);
+                off += lfg.frags.len();
+            }
+            let mut rows = Vec::with_capacity(pl.g1 - pl.g0);
+            let mut cand_int_vals = Vec::new();
+            let mut cand_im_vals = Vec::new();
+            let mut apex = Apex::new(span.cid[pl.g0]);
+            let mut mono_found = false;
+            let mut iso1_found = false;
+            let mut ms1_ranges_aid: u32 = AXIS_EMPTY;
+
+            for rp in &pl.row_plans {
+                match *rp {
+                    RowPlan::Copy => {
+                        let r = pl.g0 + rows.len();
+                        emit_copy_row(
+                            span,
+                            r,
+                            pl,
+                            layout,
+                            pad_win,
+                            &shared_win_span,
+                            &mut cand_int_vals,
+                            &mut cand_im_vals,
+                            &mut apex,
+                            &mut rows,
+                        );
+                    }
+                    RowPlan::Frag {
+                        local_group_idx,
+                        idx_in_group,
+                    } => {
+                        let lfg = &pl.frag_groups[local_group_idx];
+                        let fp = &lfg.frags[idx_in_group];
+                        let fid = pl.frag_base + local_fg_base[local_group_idx] + idx_in_group;
+                        let (pt0, pt1) = (frag_pt_off[fid], frag_pt_off[fid + 1]);
+                        let f_int = &frag_int_vals[pt0..pt1];
+                        let f_im = &frag_im_vals[pt0..pt1];
+                        if fp.lent {
+                            let inside = match pad_win {
+                                Some((lo, _)) if pl.c0 < lo.len() => {
+                                    &f_int[shared_win_span.clone()]
+                                }
+                                _ => f_int,
+                            };
+                            if !inside.iter().any(|&x| x > 0.0) {
+                                emit_copy_row(
+                                    span,
+                                    fp.row_idx,
+                                    pl,
+                                    layout,
+                                    pad_win,
+                                    &shared_win_span,
+                                    &mut cand_int_vals,
+                                    &mut cand_im_vals,
+                                    &mut apex,
+                                    &mut rows,
+                                );
+                                continue;
+                            }
+                        }
+                        let out_aid = if fp.lent {
+                            pl.shared_axis_id.expect("lent requires shared grid")
+                        } else {
+                            span.axis_id[fp.row_idx]
+                        };
+                        let pts = span.axis(out_aid);
+                        let (mut w, mut tofw) = (0.0f64, 0.0f64);
+                        let mut at_apex = Sum::default();
+                        if let Some(k_apex) = fp.k_apex {
+                            let apex_arr = &frag_apex[fid];
+                            for (slot, &s) in
+                                apex_arr.iter().enumerate().take(fp.apex_hi - fp.apex_lo)
+                            {
+                                if s.inten > 0.0 {
+                                    w += s.inten;
+                                    tofw += s.tofw;
+                                }
+                                if fp.apex_lo + slot == k_apex {
+                                    at_apex = s;
+                                }
+                            }
+                        }
+                        let raw_mz = (w > 0.0).then(|| mz_of(tofw / w));
+                        if pl.t_apex.is_finite() && !span.is_ms1_broad(fp.row_idx) {
+                            let v = fp
+                                .k_apex
+                                .and_then(|k| f_int.get(k))
+                                .map_or(0.0, |&x| x as f64);
+                            apex.rebuilt += 1;
+                            apex.inten += v;
+                            apex.add_fragment_im(at_apex, pl.centre_c);
+                            let has_pos = match pad_win {
+                                Some((lo, hi)) if pl.c0 < lo.len() => {
+                                    let sp = if Some(out_aid) == pl.shared_axis_id {
+                                        shared_win_span.clone()
+                                    } else {
+                                        chromatograms::window_span(pts, lo[pl.c0], hi[pl.c0])
+                                    };
+                                    f_int[sp].iter().any(|&x| x > 0.0)
+                                }
+                                _ => f_int.iter().any(|&x| x > 0.0),
+                            };
+                            apex.n_matched += has_pos as i32;
+                        }
+                        let (trace_offset, trace_len, stored_len, im_stored_len) = match layout {
+                            Layout::V1 => {
+                                cand_int_vals.extend_from_slice(f_int);
+                                cand_im_vals.extend_from_slice(f_im);
+                                (0, pts.len() as u32, f_int.len() as u32, f_im.len() as u32)
+                            }
+                            Layout::V2 => {
+                                let (lo, hi) = chromatograms::stored_run(f_int);
+                                cand_int_vals.extend_from_slice(&f_int[lo..hi]);
+                                cand_im_vals.extend_from_slice(&f_im[lo..hi]);
+                                let slen = (hi - lo) as u32;
+                                (lo as u32, pts.len() as u32, slen, slen)
+                            }
+                        };
+                        rows.push(RowMeta {
+                            kind: Kind::Frag,
+                            out_axis_id: out_aid,
+                            trace_offset,
+                            trace_len,
+                            stored_len,
+                            im_stored_len,
+                            obs_mz: raw_mz.filter(|m| m.is_finite()),
+                            ms1_residual_ppm: None,
+                            events: frag_events[fid],
+                            misses: lfg.grid_misses,
+                            recovered: fp.lent,
+                        });
+                    }
+                    RowPlan::Ms1 { local_ms1_idx } => {
+                        let m = pl.ms1.as_ref().expect("Ms1 row requires Ms1 plan");
+                        let mr = &m.rows[local_ms1_idx];
+                        let aid = span.axis_id[mr.row_idx];
+                        let pts = span.axis(aid);
+                        let uniq = &m.uniq_ms1;
+                        let ul = uniq.len();
+                        let is_mono_slot = m.mono_row_pos == Some(local_ms1_idx);
+                        let is_iso1_slot = m.iso1_row_pos == Some(local_ms1_idx);
+                        let is_iso2_slot = m.iso2_row_pos == Some(local_ms1_idx);
+                        if aid != ms1_ranges_aid {
+                            ps.ms1_ranges.clear();
+                            ps.ms1_ranges.reserve(pts.len());
+                            let mut rt_cur = 0usize;
+                            let mut row_cursor = 0usize;
+                            for &tf in pts {
+                                let nb = ms1_neighbours(
+                                    nearest_index_cursor(ms1_rt, tf as f64, &mut rt_cur),
+                                    half1,
+                                    ms1_rt.len(),
+                                );
+                                if nb.is_empty() {
+                                    ps.ms1_ranges.push((0, 0));
+                                } else {
+                                    let (nb_lo, nb_hi) = (*nb.start(), *nb.end());
+                                    let mut pos = if row_cursor < ul
+                                        && (uniq[row_cursor] as usize) <= nb_lo
+                                    {
+                                        let mut idx = row_cursor;
+                                        while idx < ul && (uniq[idx] as usize) < nb_lo {
+                                            idx += 1;
+                                        }
+                                        idx
+                                    } else {
+                                        uniq.partition_point(|&k| (k as usize) < nb_lo)
+                                    };
+                                    row_cursor = pos;
+                                    let start = pos;
+                                    while pos < ul && (uniq[pos] as usize) <= nb_hi {
+                                        pos += 1;
+                                    }
+                                    ps.ms1_ranges.push((start, pos));
+                                }
+                            }
+                            ms1_ranges_aid = aid;
+                        }
+                        let ms_mono = &mono_sums[pl.ms1_base..pl.ms1_base + ul];
+                        let ms_iso1 = &iso1_sums[pl.ms1_base..pl.ms1_base + ul];
+                        let ms_iso2 = &iso2_sums[pl.ms1_base..pl.ms1_base + ul];
+                        let ms_extra = &extra_sums
+                            [pl.ms1_extra_base..pl.ms1_extra_base + m.extra_tofs.len() * ul];
+                        ps.ms1_int_buf.clear();
+                        ps.ms1_int_buf.reserve(pts.len());
+                        let mut events = 0u64;
+                        let (mut w, mut tofw) = (0.0f64, 0.0f64);
+                        let mut at_apex = Sum::default();
+                        for (p, &(pos_start, pos_end)) in ps.ms1_ranges.iter().enumerate() {
+                            let mut best_inten = 0.0f64;
+                            let mut best_n = 0u32;
+                            let mut best_tofw = 0.0f64;
+                            let mut best_imw = 0.0f64;
+                            for pos in pos_start..pos_end {
+                                let (inten, n, tw, iw) = if is_mono_slot {
+                                    let s = ms_mono[pos];
+                                    (s.inten, s.n, s.tofw, s.imw)
+                                } else if is_iso1_slot {
+                                    let (i, n) = ms_iso1[pos];
+                                    (i, n, 0.0, 0.0)
+                                } else if is_iso2_slot {
+                                    let (i, n) = ms_iso2[pos];
+                                    (i, n, 0.0, 0.0)
+                                } else {
+                                    let ei = mr.extra_idx.expect("extra row idx");
+                                    let s = ms_extra[ei * ul + pos];
+                                    (s.inten, s.n, s.tofw, s.imw)
+                                };
+                                if inten > best_inten {
+                                    best_inten = inten;
+                                    best_n = n;
+                                    best_tofw = tw;
+                                    best_imw = iw;
+                                }
+                            }
+                            events += best_n as u64;
+                            let hit = best_inten > 0.0;
+                            ps.ms1_int_buf
+                                .push(if hit { best_inten as f32 } else { 0.0 });
+                            if mr.k_apex == Some(p) {
+                                at_apex = Sum {
+                                    inten: best_inten,
+                                    imw: best_imw,
+                                    tofw: best_tofw,
+                                    n: best_n,
+                                };
+                            }
+                            if hit {
+                                w += best_inten;
+                                tofw += best_tofw;
+                            }
+                        }
+                        if pl.t_apex.is_finite() {
+                            let v = mr
+                                .k_apex
+                                .and_then(|k| ps.ms1_int_buf.get(k))
+                                .map_or(0.0, |&x| x as f64);
+                            match mr.role {
+                                Ms1Role::Mono => {
+                                    apex.ms1[0] = Some(v);
+                                    apex.ms1_im =
+                                        (at_apex.inten > 0.0).then(|| at_apex.imw / at_apex.inten);
+                                    mono_found = true;
+                                }
+                                Ms1Role::Iso1 => {
+                                    apex.ms1[1] = Some(v);
+                                    iso1_found = true;
+                                }
+                                Ms1Role::Iso2 => apex.ms1[2] = Some(v),
+                                Ms1Role::Other => {}
+                            }
+                        }
+                        let raw_mz = (w > 0.0).then(|| mz_of(tofw / w));
+                        let ms1_residual_ppm = raw_mz
+                            .filter(|_| mr.role == Ms1Role::Mono)
+                            .map(|mz| (mz - span.fmz[mr.row_idx]) / span.fmz[mr.row_idx] * 1e6);
+                        let stored_im = span.stored_im(mr.row_idx);
+                        let (trace_offset, trace_len, stored_len, im_stored_len) = match layout {
+                            Layout::V1 => {
+                                cand_int_vals.extend_from_slice(&ps.ms1_int_buf);
+                                cand_im_vals.extend_from_slice(stored_im);
+                                (
+                                    0,
+                                    pts.len() as u32,
+                                    ps.ms1_int_buf.len() as u32,
+                                    stored_im.len() as u32,
+                                )
+                            }
+                            Layout::V2 => {
+                                let (lo, hi) = chromatograms::stored_run(&ps.ms1_int_buf);
+                                cand_int_vals.extend_from_slice(&ps.ms1_int_buf[lo..hi]);
+                                let in_off = span.trace_offset[mr.row_idx] as usize;
+                                let im_len = if lo < hi {
+                                    append_dense_slice(
+                                        stored_im,
+                                        in_off,
+                                        lo,
+                                        hi,
+                                        &mut cand_im_vals,
+                                    );
+                                    (hi - lo) as u32
+                                } else {
+                                    0
+                                };
+                                (lo as u32, pts.len() as u32, (hi - lo) as u32, im_len)
+                            }
+                        };
+                        rows.push(RowMeta {
+                            kind: Kind::Ms1,
+                            out_axis_id: aid,
+                            trace_offset,
+                            trace_len,
+                            stored_len,
+                            im_stored_len,
+                            obs_mz: None,
+                            ms1_residual_ppm,
+                            events,
+                            misses: 0,
+                            recovered: false,
+                        });
+                    }
+                }
+            }
+
+            if pl.t_apex.is_finite() && mono_found && iso1_found {
+                if let Some(m) = &pl.ms1 {
+                    if let Some((k_m1, rm, _)) = m.isom1_plan {
+                        let ul = m.uniq_ms1.len();
+                        let nb = ms1_neighbours(
+                            nearest_index(ms1_rt, span.rt_slice(rm)[k_m1] as f64),
+                            half1,
+                            ms1_rt.len(),
+                        );
+                        let mut best = 0.0f64;
+                        if !nb.is_empty() {
+                            let (nb_lo, nb_hi) = (*nb.start(), *nb.end());
+                            let mut pos = m.uniq_ms1.partition_point(|&k| (k as usize) < nb_lo);
+                            let ms_isom1 = &isom1_vals[pl.ms1_base..pl.ms1_base + ul];
+                            while pos < ul && (m.uniq_ms1[pos] as usize) <= nb_hi {
+                                let val = ms_isom1[pos];
+                                if val > best {
+                                    best = val;
+                                }
+                                pos += 1;
+                            }
+                        }
+                        apex.ms1_m1 = Some(best);
+                    }
+                }
+            }
+
+            CandOut {
+                rows,
+                int_vals: cand_int_vals,
+                im_vals: cand_im_vals,
+                apex,
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sum_subspan_frame_major(
+    span: &SpanIn,
+    sub_groups: &[(usize, usize)],
+    frames: &[Option<TofFrame>],
+    ms1_rt: &[f64],
+    ms1_fi: &[usize],
+    ms2_rt: &[f64],
+    ms2_fi: &[usize],
+    ms2_quad_id: &[u32],
+    quad_table: &[Arc<QuadrupoleSettings>],
+    scan_im: &[f64],
+    pmz: &[f64],
+    centre: &[f64],
+    apex_rt: &[f64],
+    raw: &RawTdf,
+    mass_off: &MassOffset,
+    ftol: f64,
+    prec_tol: f64,
+    hw: f64,
+    half1: usize,
+    retrace_ms1: bool,
+    layout: Layout,
+    skeleton: Option<Skeleton>,
+    lost_skeleton_rows: &AtomicU64,
+    pad_win: Option<&(Vec<f64>, Vec<f64>)>,
+    scratch: &mut FrameMajorScratch,
+) -> Vec<CandOut> {
+    sum_subspan_frame_major_with(
+        span,
+        sub_groups,
+        frames,
+        ms1_rt,
+        ms1_fi,
+        ms2_rt,
+        ms2_fi,
+        ms2_quad_id,
+        quad_table,
+        scan_im,
+        pmz,
+        centre,
+        apex_rt,
+        &|lo, hi| tof_window(raw, lo, hi),
+        &|t| raw.mz_of(t),
+        mass_off,
+        ftol,
+        prec_tol,
+        hw,
+        half1,
+        retrace_ms1,
+        layout,
+        skeleton,
+        lost_skeleton_rows,
+        pad_win,
+        scratch,
+    )
 }
 
 /// What [`patch_psms`] changed.
@@ -1151,21 +4738,20 @@ fn patch_psms(
             Vec::with_capacity(n),
             Vec::with_capacity(n),
         );
-        let mut new_ms1: [Vec<Option<f64>>; 3] = Default::default();
-        let mut new_extra: [Vec<Option<f64>>; 3] = Default::default();
+        let mut new_ms1: [Vec<Option<f64>>; 3] = std::array::from_fn(|_| Vec::with_capacity(n));
+        let mut new_extra: [Vec<Option<f64>>; 3] = std::array::from_fn(|_| Vec::with_capacity(n));
         for r in 0..n {
             let c = cid.value(r);
             let old_im = im.is_valid(r).then(|| im.value(r));
-            let old_ms1: Vec<Option<f64>> = ms1
-                .iter()
-                .map(|a| a.is_valid(r).then(|| a.value(r)))
-                .collect();
+            let old_ms1: [Option<f64>; 3] =
+                std::array::from_fn(|j| ms1[j].is_valid(r).then(|| ms1[j].value(r)));
             let (mut t, mut m) = (rt.value(r), old_im);
             let (mut a, mut k) = (ai.value(r), nm.value(r));
-            let mut v_ms1 = old_ms1.clone();
+            let mut v_ms1 = old_ms1;
             // [apex_im_mad, ms1_apex_im, ms1_isom1], extract's unless patched below.
-            let mut v_extra: [Option<f64>; 3] =
-                std::array::from_fn(|j| extra[j].and_then(|a| a.is_valid(r).then(|| a.value(r))));
+            let mut v_extra: [Option<f64>; 3] = std::array::from_fn(|j| {
+                extra[j].and_then(|arr| arr.is_valid(r).then(|| arr.value(r)))
+            });
             if rank.value(r) == 0 {
                 let picked = pick_of(c);
                 if let Some((pt, pm)) = picked {
@@ -1175,33 +4761,34 @@ fn patch_psms(
                 }
                 match apex_of(c) {
                     Some(rec) => {
+                        let rec_frag = rec.frag();
+                        let rec_ms1_0 = rec.ms1(0);
                         if picked.is_some() {
-                            if rec.frag.is_some() {
-                                v_extra[0] = rec.im_mad;
+                            if rec_frag.is_some() {
+                                v_extra[0] = rec.im_mad();
                             }
-                            if rec.ms1[0].is_some() {
-                                v_extra[1] = rec.ms1_im;
+                            if rec_ms1_0.is_some() {
+                                v_extra[1] = rec.ms1_im();
                             }
                             st.refreshed_im_scalars +=
-                                (rec.frag.is_some() || rec.ms1[0].is_some()) as u64;
+                                (rec_frag.is_some() || rec_ms1_0.is_some()) as u64;
                         }
-                        if let Some(x) = rec.ms1_m1 {
+                        if let Some(x) = rec.ms1_m1() {
                             st.refreshed_isom1 += 1;
                             if v_extra[2].is_some() || x > 0.0 {
                                 v_extra[2] = Some(x);
                             }
                         }
-                        if let Some((ra, rk)) = rec.frag {
+                        if let Some((ra, rk)) = rec_frag {
                             (a, k) = (ra, rk);
                             st.refreshed_fragment_scalars += 1;
                         }
                         let mut any = false;
-                        for (slot, (raw, old)) in v_ms1.iter_mut().zip(rec.ms1.iter().zip(&old_ms1))
-                        {
-                            if let Some(x) = raw {
+                        for (j, slot) in v_ms1.iter_mut().enumerate() {
+                            if let Some(x) = rec.ms1(j) {
                                 any = true;
-                                if old.is_some() || *x > 0.0 {
-                                    *slot = Some(*x);
+                                if old_ms1[j].is_some() || x > 0.0 {
+                                    *slot = Some(x);
                                 }
                             }
                         }
@@ -1258,6 +4845,288 @@ fn patch_psms(
     Ok((w.close_hashed()?, st))
 }
 
+enum F64Col<'a> {
+    F64(&'a Float64Array),
+    F32(&'a Float32Array),
+}
+
+impl<'a> F64Col<'a> {
+    fn of(batch: &'a RecordBatch, name: &str) -> Result<Self> {
+        let i = batch
+            .schema()
+            .index_of(name)
+            .map_err(|_| anyhow!("run_windows has no column '{name}'"))?;
+        let col = batch.column(i);
+        if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
+            Ok(F64Col::F64(a))
+        } else if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+            Ok(F64Col::F32(a))
+        } else {
+            bail!("run_windows column '{name}' is neither f64 nor f32")
+        }
+    }
+
+    #[inline]
+    fn get_req(&self, k: usize) -> f64 {
+        match self {
+            F64Col::F64(a) if !a.is_null(k) => a.value(k),
+            F64Col::F32(a) if !a.is_null(k) => f64::from(a.value(k)),
+            _ => f64::NAN,
+        }
+    }
+
+    #[inline]
+    fn get_opt(&self, k: usize) -> Option<f64> {
+        match self {
+            F64Col::F64(a) if !a.is_null(k) => Some(a.value(k)),
+            F64Col::F32(a) if !a.is_null(k) => Some(f64::from(a.value(k))),
+            _ => None,
+        }
+    }
+}
+
+struct RetraceWindows {
+    rt_min: f64,
+    rt_max: f64,
+    pad_win: Option<(Vec<f64>, Vec<f64>)>,
+    centre_own: Vec<f64>,
+    im_bounds: Option<(Vec<f32>, Vec<f32>)>,
+    rt_cal: Vec<f64>,
+}
+
+/// Stream `run_windows.parquet` directly without decoding `rt_pred_cal`, allocating `rt_lo`/
+/// `rt_hi` only when `keep_rt_bounds` (`trace_pad > 0.0`) and `im_lo`/`im_hi` only when
+/// `keep_im_bounds` (`retrace.repick`). Preserves `f32` widening, duplicate last-row-wins,
+/// and NaN bound error checks.
+#[allow(clippy::too_many_arguments)]
+fn read_retrace_windows(
+    path: &str,
+    n_cand: usize,
+    ex_bits: &[u64],
+    unique_ex_in_range: usize,
+    any_ex_oob: bool,
+    keep_rt_bounds: bool,
+    keep_im_bounds: bool,
+    keep_rt_cal: bool,
+) -> Result<RetraceWindows> {
+    let rw = TableFile::open(path)?;
+    let has_im_cols =
+        rw.has_column("im_lo") && rw.has_column("im_hi") && rw.has_column("im_pred_cal");
+    let has_rt_cal = keep_rt_cal && rw.has_column("rt_pred_cal");
+    let mut cols = vec!["candidate_id", "rt_lo", "rt_hi"];
+    if has_rt_cal {
+        cols.push("rt_pred_cal");
+    }
+    if has_im_cols {
+        cols.extend(["im_lo", "im_hi", "im_pred_cal"]);
+    }
+    let (mut rt_lo, mut rt_hi) = if keep_rt_bounds {
+        (vec![f64::NEG_INFINITY; n_cand], vec![f64::INFINITY; n_cand])
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut seen_bits = if !keep_rt_bounds {
+        vec![0u64; n_cand.div_ceil(64)]
+    } else {
+        Vec::new()
+    };
+    let mut seen_ex = 0usize;
+    let mut dup_ex = false;
+    let (mut stream_rt_min, mut stream_rt_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut centre_own = vec![f64::NAN; n_cand];
+    let mut any_im_window = false;
+    let (mut im_lo, mut im_hi) = if has_im_cols && keep_im_bounds {
+        (vec![f32::NEG_INFINITY; n_cand], vec![f32::INFINITY; n_cand])
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut rt_cal = if has_rt_cal {
+        vec![f64::NAN; n_cand]
+    } else {
+        Vec::new()
+    };
+    let mut row_base = 0usize;
+    for b in rw.batches(Some(&cols), 1 << 16)? {
+        let b = b?;
+        let cid_idx = b
+            .schema()
+            .index_of("candidate_id")
+            .map_err(|_| anyhow!("run_windows has no column 'candidate_id'"))?;
+        let cid_col = b
+            .column(cid_idx)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| anyhow!("run_windows column 'candidate_id' is not u32"))?;
+        if cid_col.null_count() > 0 {
+            let r = (0..cid_col.len())
+                .find(|&k| cid_col.is_null(k))
+                .unwrap_or(0);
+            bail!(
+                "column 'candidate_id' in {path} has a null at row {}",
+                row_base + r
+            );
+        }
+        let lo_col = F64Col::of(&b, "rt_lo")?;
+        let hi_col = F64Col::of(&b, "rt_hi")?;
+        let rcal_col = if has_rt_cal {
+            Some(F64Col::of(&b, "rt_pred_cal")?)
+        } else {
+            None
+        };
+        let (ilo_col, ihi_col, ipred_col) = if has_im_cols {
+            (
+                Some(F64Col::of(&b, "im_lo")?),
+                Some(F64Col::of(&b, "im_hi")?),
+                Some(F64Col::of(&b, "im_pred_cal")?),
+            )
+        } else {
+            (None, None, None)
+        };
+        for k in 0..b.num_rows() {
+            let i = row_base + k;
+            let c = cid_col.value(k) as usize;
+            let (ilv, ihv) = match (ilo_col.as_ref(), ihi_col.as_ref()) {
+                (Some(il), Some(ih)) => {
+                    let pair = (il.get_opt(k), ih.get_opt(k));
+                    if pair.0.is_some() && pair.1.is_some() {
+                        any_im_window = true;
+                    }
+                    pair
+                }
+                _ => (None, None),
+            };
+            if c >= n_cand {
+                continue;
+            }
+            let rlo = lo_col.get_req(k);
+            let rhi = hi_col.get_req(k);
+            if rlo.is_nan() || rhi.is_nan() {
+                bail!(
+                    "run_windows row {i} (candidate_id {c}) has a NaN RT bound \
+                     (rt_lo={rlo}, rt_hi={rhi}); an unbounded window must be written as \
+                     -inf/+inf, because a NaN bound silently matches every scan instead \
+                     of being rejected. Re-run rt-im-train to regenerate {path}"
+                );
+            }
+            if keep_rt_bounds {
+                rt_lo[c] = rlo;
+                rt_hi[c] = rhi;
+            } else if bit_get(ex_bits, c) {
+                if !bit_get(&seen_bits, c) {
+                    bit_set(&mut seen_bits, c);
+                    seen_ex += 1;
+                } else {
+                    dup_ex = true;
+                }
+                if rlo.is_finite() && rhi.is_finite() {
+                    stream_rt_min = stream_rt_min.min(rlo);
+                    stream_rt_max = stream_rt_max.max(rhi);
+                } else {
+                    stream_rt_min = f64::NEG_INFINITY;
+                    stream_rt_max = f64::INFINITY;
+                }
+            }
+            if let Some(rc) = rcal_col.as_ref() {
+                rt_cal[c] = rc.get_opt(k).unwrap_or(f64::NAN);
+            }
+            if let Some(ip) = ipred_col.as_ref() {
+                centre_own[c] = ip.get_opt(k).unwrap_or(f64::NAN);
+            }
+            if let (Some(l), Some(h)) = (ilv, ihv) {
+                if l.is_nan() || h.is_nan() {
+                    bail!(
+                        "run_windows row {i} (candidate_id {c}) has a NaN 1/K0 bound (im_lo={l}, \
+                         im_hi={h}); re-run rt-im-train to regenerate {path}"
+                    );
+                }
+                if keep_im_bounds {
+                    im_lo[c] = l as f32;
+                    im_hi[c] = h as f32;
+                }
+            }
+        }
+        row_base += b.num_rows();
+    }
+    let (rt_min, rt_max) = if keep_rt_bounds {
+        if any_ex_oob {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            let (mut rmin, mut rmax) = (f64::INFINITY, f64::NEG_INFINITY);
+            'outer: for (wi, &word) in ex_bits.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let c = (wi << 6) + tz;
+                    let (lo, hi) = (rt_lo[c], rt_hi[c]);
+                    if lo.is_finite() && hi.is_finite() {
+                        rmin = rmin.min(lo);
+                        rmax = rmax.max(hi);
+                    } else {
+                        (rmin, rmax) = (f64::NEG_INFINITY, f64::INFINITY);
+                        break 'outer;
+                    }
+                }
+            }
+            (rmin, rmax)
+        }
+    } else if any_ex_oob || seen_ex < unique_ex_in_range {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    } else if dup_ex {
+        let mut map: HashMap<usize, (f64, f64)> = HashMap::with_capacity(unique_ex_in_range);
+        for b in rw.batches(Some(&["candidate_id", "rt_lo", "rt_hi"]), 1 << 16)? {
+            let b = b?;
+            let cid_idx = b
+                .schema()
+                .index_of("candidate_id")
+                .map_err(|_| anyhow!("run_windows has no column 'candidate_id'"))?;
+            let cid_col = b
+                .column(cid_idx)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| anyhow!("run_windows column 'candidate_id' is not u32"))?;
+            let lo_col = F64Col::of(&b, "rt_lo")?;
+            let hi_col = F64Col::of(&b, "rt_hi")?;
+            for k in 0..b.num_rows() {
+                let c = cid_col.value(k) as usize;
+                if c < n_cand && bit_get(ex_bits, c) {
+                    map.insert(c, (lo_col.get_req(k), hi_col.get_req(k)));
+                }
+            }
+        }
+        let (mut rmin, mut rmax) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &(lo, hi) in map.values() {
+            if lo.is_finite() && hi.is_finite() {
+                rmin = rmin.min(lo);
+                rmax = rmax.max(hi);
+            } else {
+                (rmin, rmax) = (f64::NEG_INFINITY, f64::INFINITY);
+                break;
+            }
+        }
+        (rmin, rmax)
+    } else {
+        (stream_rt_min, stream_rt_max)
+    };
+    let pad_win = keep_rt_bounds.then_some((rt_lo, rt_hi));
+    let im_bounds = if has_im_cols && any_im_window && keep_im_bounds {
+        Some((im_lo, im_hi))
+    } else {
+        if !any_im_window {
+            centre_own.fill(f64::NAN);
+        }
+        None
+    };
+    Ok(RetraceWindows {
+        rt_min,
+        rt_max,
+        pad_win,
+        centre_own,
+        im_bounds,
+        rt_cal,
+    })
+}
+
 /// Rebuild the chromatograms of one run from its raw events, and patch its
 /// `psms_extracted` (module docs). Returns both tables with their hashes.
 pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
@@ -1284,35 +5153,15 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         ms2: ms2_fi,
         ms2_rt,
     } = fx;
-    // The isolation windows of the MS2 frames, for holding them window by window below: the
-    // distinct (isolation m/z, width) of every slot as inclusive m/z bounds, and per MS2 frame
-    // (in `ms2_fi` order) the windows its slots isolate.
-    let mut win_of: std::collections::BTreeMap<(u64, u64), u16> = std::collections::BTreeMap::new();
-    let mut win_bounds: Vec<(f64, f64)> = Vec::new();
-    let mut ms2_wins: Vec<Vec<u16>> = Vec::with_capacity(ms2_fi.len());
-    for &i in &ms2_fi {
-        let q = &heads[i].quadrupole_settings;
-        let mut ws: Vec<u16> = Vec::with_capacity(q.isolation_mz.len());
-        for k in 0..q.isolation_mz.len() {
-            let key = (q.isolation_mz[k].to_bits(), q.isolation_width[k].to_bits());
-            let w = match win_of.get(&key) {
-                Some(&w) => w,
-                None => {
-                    let half = q.isolation_width[k] / 2.0;
-                    win_bounds.push((q.isolation_mz[k] - half, q.isolation_mz[k] + half));
-                    let w = u16::try_from(win_bounds.len() - 1)
-                        .map_err(|_| anyhow!("{}: more than 65,535 isolation windows", p.raw))?;
-                    win_of.insert(key, w);
-                    w
-                }
-            };
-            ws.push(w);
-        }
-        ws.sort_unstable();
-        ws.dedup();
-        ms2_wins.push(ws);
-    }
-    drop(win_of);
+    // Per-MS2-frame isolation window metadata, structural `quad_id` table, and disjointness
+    // check for single-decode per-slot spilling (`SlotSpill`).
+    let ms2_quads: Vec<Arc<QuadrupoleSettings>> = ms2_fi
+        .iter()
+        .map(|&i| heads[i].quadrupole_settings.clone())
+        .collect();
+    let (win_bounds, ms2_meta, quad_table) = build_ms2_meta_from_quads(&ms2_quads, p.raw)?;
+    let ms2_quad_id: Vec<u32> = ms2_meta.iter().map(|m| m.quad_id).collect();
+    drop(ms2_quads);
     // The MS1 noise filter convert applied (`convert.tdf_ms1_denoise`), on the MS1 frames
     // held here as well, built from the run's diaPASEF windows.
     let ms1_denoise = (p.ms1_denoise && p.cfg.ms1).then(|| {
@@ -1325,19 +5174,14 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         )
     });
 
-    // Per candidate: precursor m/z, the windows, and the band centre.
+    // Per candidate: precursor m/z (zero-copy when `candidate_id` is dense `0..n_cand`).
     let lib = TableFile::open(p.library_precursors)?;
     let lib_cid = lib.u32("candidate_id")?;
-    let n_cand = lib_cid.iter().map(|&c| c as usize + 1).max().unwrap_or(0);
-    let pmz = by_candidate(&lib_cid, lib.f64("precursor_mz")?.into_iter(), n_cand);
-    drop((lib, lib_cid));
-    let mut win = read_run_windows(p.run_windows, n_cand)?;
-    // Owned here and lent to each span in turn: the re-pick of a span's candidates moves
-    // their apex and centre just before their rows are rebuilt.
-    let mut centre_own: Vec<f64> = match &win.im_cal {
-        Some(v) => v.iter().map(|x| x.unwrap_or(f64::NAN)).collect(),
-        None => vec![f64::NAN; n_cand],
-    };
+    let (n_cand, pmz) = load_pmz(&lib, lib_cid)?;
+    drop(lib);
+
+    // Read `psms_extracted` before `run_windows` so `ex_*` can be dropped immediately after
+    // streaming windows and before decoding frames.
     let ex = TableFile::open(p.psms_extracted)?;
     let (ex_cid, ex_rank, ex_im, ex_rt) = (
         ex.u32("candidate_id")?,
@@ -1347,19 +5191,80 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
     );
     drop(ex);
     let mut apex_own = vec![f64::NAN; n_cand];
+    let mut ex_im_overrides: Vec<(u32, f64)> = Vec::new();
+    let mut ex_bits = vec![0u64; n_cand.div_ceil(64)];
+    let mut unique_ex_in_range = 0usize;
+    let mut any_ex_oob = false;
+    let mut rank0_bits = if p.cfg.repick {
+        vec![0u64; n_cand.div_ceil(64)]
+    } else {
+        Vec::new()
+    };
+    let mut n_rank0 = 0usize;
+    let (mut pmz_min, mut pmz_max) = (f64::INFINITY, f64::NEG_INFINITY);
     for i in 0..ex_cid.len() {
-        if ex_rank[i] != 0 {
-            continue;
+        let ci = ex_cid[i] as usize;
+        if ci < n_cand {
+            if !bit_get(&ex_bits, ci) {
+                bit_set(&mut ex_bits, ci);
+                unique_ex_in_range += 1;
+            }
+            let m = pmz[ci];
+            if m.is_finite() {
+                pmz_min = pmz_min.min(m);
+                pmz_max = pmz_max.max(m);
+            }
+        } else {
+            any_ex_oob = true;
         }
-        if let Some(slot) = apex_own.get_mut(ex_cid[i] as usize) {
-            *slot = ex_rt[i];
-        }
-        if let Some(v) = ex_im[i].filter(|v| v.is_finite()) {
-            if let Some(slot) = centre_own.get_mut(ex_cid[i] as usize) {
-                *slot = v;
+        if ex_rank[i] == 0 {
+            n_rank0 += 1;
+            if ci < n_cand {
+                apex_own[ci] = ex_rt[i];
+                if let Some(v) = ex_im[i].filter(|v| v.is_finite()) {
+                    ex_im_overrides.push((ex_cid[i], v));
+                }
+                if p.cfg.repick {
+                    bit_set(&mut rank0_bits, ci);
+                }
             }
         }
     }
+    drop((ex_cid, ex_rank, ex_im, ex_rt));
+
+    // Traces padded beyond the windows for quantification (`extract::TracePad`, recorded in
+    // the centroid table's report) reach this much further, and their points are rebuilt
+    // like any other.
+    let trace_pad = chromatograms::recorded_trace_pad(p.chromatograms);
+    let repick_rt_sigma = p.repick_rt_prior_sigma;
+    let repick_im_sigma = p.repick_im_prior_sigma;
+    let win = read_retrace_windows(
+        p.run_windows,
+        n_cand,
+        &ex_bits,
+        unique_ex_in_range,
+        any_ex_oob,
+        trace_pad > 0.0,
+        p.cfg.repick,
+        p.cfg.repick && repick_rt_sigma > 0.0,
+    )?;
+    // Owned here and lent to each span in turn: the re-pick of a span's candidates moves
+    // their apex and centre just before their rows are rebuilt. Preserve the un-overridden
+    // `run_windows.im_pred_cal` only when the Pass-2 repick IM prior is active.
+    let im_cal_own: Option<Vec<f64>> =
+        (p.cfg.repick && repick_im_sigma > 0.0 && win.im_bounds.is_some())
+            .then(|| win.centre_own.clone());
+    let rt_cal_own = win.rt_cal;
+    let mut centre_own = win.centre_own;
+    for (c, v) in ex_im_overrides {
+        centre_own[c as usize] = v;
+    }
+    drop(ex_bits);
+    let (rt_min, rt_max) = (
+        win.rt_min - RT_MARGIN_S - trace_pad,
+        win.rt_max + RT_MARGIN_S + trace_pad,
+    );
+    let pad_win = win.pad_win;
 
     let ch = TableFile::open(p.chromatograms)?;
     let layout = Layout::of(&ch)?;
@@ -1391,72 +5296,37 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         );
     }
 
-    // Decode, once, every frame inside the RT range of the candidates' windows (plus a
-    // margin, for the nearest-MS1-frame lookup) and hold them: about the raw size of that
-    // part of the run, whatever the number of trace points. A candidate without a finite
-    // window needs the whole run.
-    let (mut rt_min, mut rt_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &c in &ex_cid {
-        match (win.rt_lo.get(c as usize), win.rt_hi.get(c as usize)) {
-            (Some(&lo), Some(&hi)) if lo.is_finite() && hi.is_finite() => {
-                rt_min = rt_min.min(lo);
-                rt_max = rt_max.max(hi);
-            }
-            _ => {
-                (rt_min, rt_max) = (f64::NEG_INFINITY, f64::INFINITY);
-                break;
-            }
-        }
-    }
-    // Traces padded beyond the windows for quantification (`extract::TracePad`, recorded in
-    // the centroid table's report) reach this much further, and their points are rebuilt
-    // like any other.
-    let trace_pad = chromatograms::recorded_trace_pad(p.chromatograms);
-    let (rt_min, rt_max) = (
-        rt_min - RT_MARGIN_S - trace_pad,
-        rt_max + RT_MARGIN_S + trace_pad,
-    );
-    // The MS1 frames inside that range are decoded once and held: every MS1 trace reads them.
-    // The MS2 frames are held window by window in the span loop below
-    // (`hold_window_frames`): a span's candidates are consecutive in precursor m/z, so it
-    // needs only the frames of the windows that isolate that stretch, and retrace holds a
-    // window's frames instead of the run's (36-39 GB per HYE run when it held them all).
-    let mut frames_own: Vec<Option<TofFrame>> = heads
-        .par_iter()
-        .enumerate()
-        .map(|(i, h)| -> Result<Option<TofFrame>> {
-            // MS1 frames feed only the MS1 traces.
-            if h.ms_level != MSLevel::MS1
-                || !p.cfg.ms1
-                || !(rt_min..=rt_max).contains(&h.rt_in_seconds)
-            {
-                return Ok(None);
-            }
-            let mut f = raw
-                .frame(i)
-                .map_err(|e| anyhow!("{}: frame {i}: {e}", p.raw))?;
-            if let Some(d) = ms1_denoise.as_ref() {
-                d.apply_to_frame(&mut f);
-            }
-            Ok(Some(TofFrame::new(f)?))
-        })
-        .collect::<Result<_>>()?;
+    // Initialize MS1 streaming (`Ms1SlabManager`): denoised runs decode once upfront;
+    // default runs sample up to 16 frames to build quantile TOF slabs loaded on demand.
+    let mut frames_own: Vec<Option<TofFrame>> =
+        std::iter::repeat_with(|| None).take(heads.len()).collect();
     drop(heads);
-    let mut decoded = frames_own.iter().filter(|f| f.is_some()).count();
+    let (mut ms1_slab_mgr, mut decoded) = Ms1SlabManager::init(
+        &mut frames_own,
+        &ms1_fi,
+        &ms1_rt,
+        (rt_min, rt_max),
+        p.cfg.ms1,
+        ms1_denoise.as_ref(),
+        (pmz_min, pmz_max),
+        scan_im.len(),
+        &raw,
+        p.raw,
+    )?;
+    drop(ms1_denoise);
     info!(
-        ms1_frames = decoded,
-        rt_min, rt_max, "retrace: MS1 frames decoded"
+        ms1_frames_init = decoded,
+        rt_min, rt_max, "retrace: MS1 manager initialized"
     );
     let t_decoded = t0.elapsed().as_millis();
 
     // `retrace.repick`: each candidate's apex RT and 1/K0 centre are chosen again on the raw
-    // events, among extract's apex and the top-K sidecar peaks, before its rows are rebuilt.
-    // It runs per span, on the span's frames, over a contiguous range of candidates (rank-0
-    // psms_extracted rows ordered by candidate), so every candidate is re-picked once.
-    let repick_data = match (p.cfg.repick, &win.im_lo, &win.im_hi) {
-        (false, _, _) => None,
-        (true, Some(_), Some(_)) => Some(RepickData::load(&p, &ch, &mass_off)?),
-        (true, _, _) => {
+    // events directly from the span's fragment rows, among extract's apex and the top-K
+    // sidecar peaks, before its rows are rebuilt.
+    let repick_data = match (p.cfg.repick, &win.im_bounds) {
+        (false, _) => None,
+        (true, Some(_)) => Some(RepickData::load(&p)?),
+        (true, None) => {
             warn!(
                 run_windows = p.run_windows,
                 "retrace: retrace.repick needs the 1/K0 windows of run_windows, and this run \
@@ -1465,22 +5335,18 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
             None
         }
     };
-    let (im_lo_own, im_hi_own) = (
-        win.im_lo.take().unwrap_or_default(),
-        win.im_hi.take().unwrap_or_default(),
-    );
-    let mut ex_order: Vec<usize> = (0..ex_cid.len()).filter(|&i| ex_rank[i] == 0).collect();
-    ex_order.sort_by_key(|&i| ex_cid[i]);
+    let (im_lo_own, im_hi_own) = win.im_bounds.unwrap_or_default();
     let dump_path = std::env::var("MUMDIA_REPICK_DUMP").ok();
     let mut picks: Vec<(u32, f64, f64)> = Vec::new();
     let mut dumped: Vec<(u32, u32, f64, f64)> = Vec::new();
     let mut t_repick = 0u128;
     let mut t_windows = 0u128;
-    let want_windows = |lo: usize, hi: usize| windows_reaching(&win_bounds, &pmz, lo, hi);
-    // The windows' RT bounds stay only for padded traces, which are counted inside them.
-    let pad_win: Option<(Vec<f64>, Vec<f64>)> =
-        (trace_pad > 0.0).then(|| (win.rt_lo.clone(), win.rt_hi.clone()));
-    drop((ex_im, ex_rt, win));
+    let mut ms2_state = Ms2FrameState::new(ms2_fi.len());
+    let mut spill = SlotSpill::new(win_bounds.len(), p.out);
+    let mut scratch = FrameMajorScratch::default();
+    let (win_bounds, ms2_meta, ms2_quad_id, quad_table) =
+        (&win_bounds, &ms2_meta, &ms2_quad_id, &quad_table);
+    let rank0_bits_ref = &rank0_bits;
 
     let hw = p.cfg.im_half_width;
     let half1 = p.extract.ms1_scan_halfwidth;
@@ -1504,10 +5370,8 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
     }
     let n_spans = spans.len();
     let rg_rows = chromatograms::row_group_rows();
-    let want_readers = n_spans
-        .min(1 + READER_EXTRAS)
-        .min(rayon::current_num_threads())
-        .max(1);
+    let chains = crate::sched::chains_in_flight();
+    let want_readers = readers_for_chains(n_spans, rayon::current_num_threads(), chains);
     let lease = DecoderLease::take_from(&READER_BUDGET, want_readers - 1);
     let n_readers = 1 + lease.granted();
 
@@ -1515,43 +5379,44 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
     let (mut n_recovered, mut n_obs_mz) = (0u64, 0u64);
     let mut residuals: Vec<f64> = Vec::new();
     let mut t_sum = 0u128;
-    let (mut pending, mut apex_done): (Option<Apex>, Vec<ApexRow>) = (None, Vec::new());
+    let (mut pending, mut apex_done): (Option<Apex>, Vec<ApexRow>) =
+        (None, Vec::with_capacity(n_rank0));
     let writer_path = p.out.to_string();
-    // Three stages joined by bounded channels so read, sum and write overlap: the readers,
-    // the parallel sum on this thread's pool, and a writer thread whose `TableWriter`
-    // encodes whole row groups on the codec pool. Rows keep the input order. The writer
-    // publishes only on the explicit end marker (`None`); when the channel closes without
-    // it, after an error anywhere, the writer is dropped and its temporary file with it, so
-    // no partial table is left.
+    let tof_win = |lo: f64, hi: f64| tof_window(raw, lo, hi);
+    // Four stages joined by bounded channels so read, sum, encode and write overlap:
+    // work-stealing readers behind `SpanReorder`, the parallel sum on this thread's pool,
+    // `FlatAxisEncoder`, and `TableWriter`. The writer publishes only on the explicit end
+    // marker (`None`).
+    let reorder = SpanReorder::new(n_spans, n_readers);
     let (written, t_read, t_write) = std::thread::scope(|sc| -> Result<(Written, u128, u128)> {
         let ch = &ch;
         let spans = &spans;
-        let (mut rx_ins, mut readers) = (Vec::new(), Vec::new());
-        for j in 0..n_readers {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<SpanIn>>(1);
-            rx_ins.push(rx);
+        let reorder_ref = &reorder;
+        let mut readers = Vec::with_capacity(n_readers);
+        for _ in 0..n_readers {
             readers.push(sc.spawn(move || {
                 let mut t_read = 0u128;
-                for &(a, n) in spans.iter().skip(j).step_by(n_readers) {
+                while let Some(idx) = reorder_ref.claim() {
+                    let (a, n) = spans[idx];
                     let tp = Instant::now();
-                    let span = SpanIn::read(ch, a, n);
+                    let span = SpanIn::read(ch, a, n, layout, opt);
                     t_read += tp.elapsed().as_millis();
-                    if tx.send(span).is_err() {
+                    let is_err = span.is_err();
+                    reorder_ref.finish(idx, span);
+                    if is_err {
                         break;
                     }
                 }
                 t_read
             }));
         }
-        // The v2 encoder is sequential and gets its own thread between this one and the
-        // writer: on this thread every worker waited for it at the end of each span.
-        let (tx_out, rx_raw) = std::sync::mpsc::sync_channel::<Option<Rows>>(2);
-        let (tx_enc, rx_out) = std::sync::mpsc::sync_channel::<Option<Vec<Col>>>(2);
+        let (tx_out, rx_raw) = std::sync::mpsc::sync_channel::<Option<SpanOut>>(1);
+        let (tx_enc, rx_out) = std::sync::mpsc::sync_channel::<Option<Vec<Col>>>(1);
         let encoder = sc.spawn(move || -> Result<()> {
-            let mut enc = chromatograms::Encoder::new(rg_rows);
-            while let Ok(rows) = rx_raw.recv() {
-                let cols = match rows {
-                    Some(r) => Some(encode_rows(&mut enc, r, layout)?.into_cols(layout, opt)),
+            let mut enc = FlatAxisEncoder::new(rg_rows);
+            while let Ok(item) = rx_raw.recv() {
+                let cols = match item {
+                    Some(so) => Some(enc.encode_span(so, layout, opt)?),
                     None => None,
                 };
                 if tx_enc.send(cols).is_err() {
@@ -1562,7 +5427,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         });
         let writer = sc.spawn(move || -> Result<Option<(Written, u128)>> {
             let mut w = chromatograms::writer(&writer_path, rg_rows, layout)
-                .with_row_groups_in_flight(chromatograms::ROW_GROUPS_IN_FLIGHT)
+                .with_row_groups_in_flight(row_groups_in_flight_for(chains))
                 .with_content_hash();
             let mut t_write = 0u128;
             loop {
@@ -1582,372 +5447,214 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                 }
             }
         });
-        let mut sent_all = true;
-        let mut next_lo = 0usize;
-        // The rows of the previous span's last candidate, which wait for the rest of it.
-        let mut carry = SpanIn::default();
-        for i in 0..n_spans {
-            let read = rx_ins[i % n_readers]
-                .recv()
-                .map_err(|_| anyhow!("retrace: a reader stopped early"))??;
-            let span = SpanIn::whole_candidates(&mut carry, read, i + 1 == n_spans);
-            if span.cid.is_empty() {
-                continue;
-            }
-            // Every candidate up to this span's last: the frames of their windows held, then
-            // their re-pick, so `apex_rt` and `centre` are final for every row of the span.
-            let (lo, hi) = span_candidates(&span.cid, next_lo);
-            let tw = Instant::now();
-            decoded += hold_window_frames(
-                &mut frames_own,
-                &want_windows(lo, hi),
-                &ms2_wins,
-                ms2_fi,
-                ms2_rt,
-                (rt_min, rt_max),
-                raw,
-                p.raw,
-            )?;
-            t_windows += tw.elapsed().as_millis();
-            if let Some(data) = &repick_data {
-                let tr = Instant::now();
-                let a = ex_order.partition_point(|&r| (ex_cid[r] as usize) < next_lo);
-                let b = ex_order.partition_point(|&r| (ex_cid[r] as usize) < hi);
-                let (pk, rows) = repick_rows(
-                    raw,
-                    data,
-                    frag_tol,
-                    &ex_order[a..b],
-                    &ex_cid,
-                    &ex_rank,
-                    &apex_own,
-                    pmz,
-                    (&im_lo_own, &im_hi_own),
-                    ms2_rt,
-                    ms2_fi,
-                    &frames_own,
-                    scan_im,
-                    dump_path.is_some(),
-                );
-                for &(c, t, im) in &pk {
-                    apex_own[c as usize] = t;
-                    centre_own[c as usize] = im;
+
+        let loop_res = (|| -> Result<bool> {
+            let mut sent_all = true;
+            let mut carry = SpanIn::default();
+            for i in 0..n_spans {
+                let read = reorder_ref.recv(i)?;
+                let ws = SpanIn::whole_candidates(&mut carry, read, i + 1 == n_spans);
+                let mut segs: Vec<(SpanIn, usize, usize)> = Vec::with_capacity(2);
+                if let Some(h) = ws.head {
+                    if !h.is_empty() {
+                        let hlen = h.len();
+                        segs.push((h, 0, hlen));
+                    }
                 }
-                picks.extend(pk);
-                dumped.extend(rows);
-                t_repick += tr.elapsed().as_millis();
-            }
-            next_lo = hi;
-            let (frames, centre, apex_rt) = (&frames_own, &centre_own, &apex_own);
-            let tp = Instant::now();
-            let n = span.cid.len();
-            // Rows of one candidate are contiguous and share one grid, so the frames and the
-            // quad-slot scan ranges of every grid point are planned once per candidate (per
-            // distinct grid) and reused by each of its rows.
-            let mut groups: Vec<(usize, usize)> = Vec::new();
-            for r in 0..n {
-                match groups.last_mut() {
-                    Some(g) if span.cid[g.0] == span.cid[r] => g.1 = r + 1,
-                    _ => groups.push((r, r + 1)),
+                if ws.body_start < ws.body_end {
+                    segs.push((ws.body, ws.body_start, ws.body_end));
                 }
-            }
-            let plan = |pts: &[f32], frag: bool, c: usize| -> Vec<Point> {
-                let band = scan_band(scan_im, centre[c] - hw, centre[c] + hw);
-                pts.iter()
-                    .map(|&tf| {
-                        let t = tf as f64;
-                        if frag {
-                            let j = nearest_index(ms2_rt, t);
-                            let f = ((ms2_rt[j] - t).abs() <= RT_MATCH_S)
-                                .then(|| frames[ms2_fi[j]].as_ref())
-                                .flatten();
-                            match f {
-                                Some(f) => (vec![f], slot_scans(f.quad(), pmz[c], band)),
-                                None => (Vec::new(), Vec::new()),
-                            }
-                        } else {
-                            (ms1_frames(t, half1, ms1_rt, ms1_fi, frames), vec![band])
+                if segs.is_empty() {
+                    continue;
+                }
+                let mut parts: Vec<SpanOutPart> = Vec::with_capacity(segs.len());
+                for (mut part_span, start, end) in segs {
+                    let mut groups: Vec<(usize, usize)> = Vec::new();
+                    for r in start..end {
+                        match groups.last_mut() {
+                            Some(g) if part_span.cid[g.0] == part_span.cid[r] => g.1 = r + 1,
+                            _ => groups.push((r, r + 1)),
                         }
-                    })
-                    .collect()
-            };
-            let span_ref = &span;
-            let done: Vec<(Vec<RowOut>, Apex)> = groups
-                .par_iter()
-                .map(|&(g0, g1)| {
-                    let s = span_ref;
-                    let mut cache: [Option<(&[f32], Vec<Point>)>; 2] = [None, None];
-                    let c0 = s.cid[g0] as usize;
-                    let t_apex = apex_rt.get(c0).copied().unwrap_or(f64::NAN);
-                    let mut apex = Apex::new(s.cid[g0]);
-                    // The grid a fragment row without a trace of its own is rebuilt on.
-                    let grid = shared_grid(&s.rt[g0..g1]);
-                    let out: Vec<RowOut> = (g0..g1)
-                        .map(|r| {
-                            let own = &s.rt[r][..];
-                            let c = s.cid[r] as usize;
-                            // A fragment extract never observed (no centroid, so no axis)
-                            // is summed on its candidate's grid.
-                            let lent = own.is_empty() && !s.name[r].starts_with("ms1_");
-                            let pts = match grid {
-                                Some(g) if lent => g,
-                                _ => own,
-                            };
-                            let kind = if c < pmz.len() {
-                                row_kind(
-                                    !pts.is_empty(),
-                                    pmz[c],
-                                    centre[c],
-                                    s.fmz[r],
-                                    &s.name[r],
-                                    s.pint[r],
-                                    p.cfg.ms1,
-                                )
-                            } else {
-                                Kind::Copy
-                            };
-                            if kind == Kind::Copy {
-                                // In a skeleton table a fragment row with a grid and an
-                                // all-zero trace is one extract left for this stage to
-                                // rebuild (an observed fragment always has a non-zero
-                                // point). Copying it would publish zeros as the trace.
-                                if skeleton.is_some()
-                                    && !own.is_empty()
-                                    && !s.name[r].starts_with("ms1_")
-                                    && s.int[r].iter().all(|&x| x == 0.0)
-                                {
-                                    lost_skeleton_rows.fetch_add(1, Ordering::Relaxed);
-                                }
-                                return RowOut::copied(s.int[r].clone(), s.im[r].clone());
-                            }
-                            let frag = kind == Kind::Frag;
-                            let slot = &mut cache[frag as usize];
-                            if slot.as_ref().is_none_or(|(g, _)| *g != pts) {
-                                *slot = Some((pts, plan(pts, frag, c)));
-                            }
-                            let points = &slot.as_ref().expect("planned above").1;
-                            // A fragment's m/z is calibrated as extract matched it; an MS1
-                            // row's m/z already carries extract's MS1 offset, which is
-                            // therefore never applied again here.
-                            let tof = if frag {
-                                let m = s.fmz[r] * mass_off.factor_at(s.fmz[r]);
-                                tof_window(raw, m * (1.0 - ftol), m * (1.0 + ftol))
-                            } else {
-                                let m = s.fmz[r];
-                                tof_window(raw, m * (1.0 - prec_tol), m * (1.0 + prec_tol))
-                            };
-                            // A fragment's raw m/z is averaged around the apex, the MS1 mass
-                            // residual over the whole trace.
-                            let t = sum_row(
-                                points,
-                                tof,
+                    }
+                    let sub_ranges = split_groups_by_windows(
+                        &groups,
+                        &part_span.cid,
+                        win_bounds,
+                        pmz,
+                        MAX_WINDOWS_PER_SUBSPAN,
+                    );
+                    let mut cands: Vec<CandOut> = Vec::with_capacity(groups.len());
+                    for (sg0, sg1) in sub_ranges {
+                        let sub_groups = &groups[sg0..sg1];
+                        let sub_want = windows_for_cids(
+                            win_bounds,
+                            pmz,
+                            sub_groups.iter().map(|&(g0, _)| part_span.cid[g0]),
+                        );
+                        let tw = Instant::now();
+                        decoded += hold_window_frames_spilled(
+                            &mut frames_own,
+                            &sub_want,
+                            ms2_meta,
+                            &mut ms2_state,
+                            &mut spill,
+                            ms2_fi,
+                            ms2_rt,
+                            (rt_min, rt_max),
+                            raw,
+                            p.raw,
+                        )?;
+                        t_windows += tw.elapsed().as_millis();
+                        if let Some(data) = &repick_data {
+                            let tr = Instant::now();
+                            let (pk, rows) = repick_subspan(
+                                &part_span,
+                                sub_groups,
+                                data,
+                                frag_tol,
+                                mass_off,
+                                rank0_bits_ref,
+                                &apex_own,
+                                pmz,
+                                (&im_lo_own, &im_hi_own),
+                                &rt_cal_own,
+                                im_cal_own.as_deref(),
+                                repick_rt_sigma,
+                                repick_im_sigma,
+                                ms2_rt,
+                                ms2_fi,
+                                ms2_quad_id,
+                                quad_table,
+                                &frames_own,
                                 scan_im,
-                                !frag,
-                                nearest_at(pts, t_apex),
-                                frag.then_some(APEX_MZ_HALF_POINTS),
+                                &tof_win,
+                                dump_path.is_some(),
                             );
-                            // A lent grid stays only with raw signal inside the RT window: a
-                            // fragment seen in the trace pad alone keeps the empty trace of a
-                            // never-observed one, as extract decides it.
-                            if lent {
-                                let inside = match pad_win {
-                                    Some((lo, hi)) if c < lo.len() => {
-                                        &t.int[chromatograms::window_span(pts, lo[c], hi[c])]
-                                    }
-                                    _ => &t.int[..],
-                                };
-                                if !inside.iter().any(|&x| x > 0.0) {
-                                    return RowOut::copied(s.int[r].clone(), s.im[r].clone());
-                                }
+                            for &(c, t, im) in &pk {
+                                apex_own[c as usize] = t;
+                                centre_own[c as usize] = im;
                             }
-                            let raw_mz = (t.w > 0.0).then(|| raw.mz_of(t.tofw / t.w));
-                            RowOut {
-                                kind,
-                                rt: lent.then(|| pts.to_vec()),
-                                int: t.int,
-                                // The MS1 lists carry no per-point 1/K0 (+0.0 throughout).
-                                im: if frag { t.im } else { s.im[r].clone() },
-                                events: t.events,
-                                misses: if frag { t.misses } else { 0 },
-                                ms1_residual_ppm: raw_mz
-                                    .filter(|_| !frag && s.name[r] == "ms1_mono")
-                                    .map(|m| (m - s.fmz[r]) / s.fmz[r] * 1e6),
-                                at_apex: t.at_apex,
-                                obs_mz: raw_mz.filter(|m| frag && m.is_finite()),
+                            picks.extend(pk);
+                            if dump_path.is_some() {
+                                dumped.extend(rows);
                             }
-                        })
-                        .collect();
-                    // The scalars read the final rows of the candidate at its (re-picked)
-                    // apex: the fragment ones when a fragment row was rebuilt, an MS1 one
-                    // when its row was rebuilt.
-                    if t_apex.is_finite() {
-                        let centre_c = centre.get(c0).copied().unwrap_or(f64::NAN);
-                        let (mut mono, mut iso1) = (None, None);
-                        for (r, o) in (g0..g1).zip(&out) {
-                            let rt_r = o.rt.as_deref().unwrap_or(&s.rt[r]);
-                            let v = nearest_point(rt_r, &o.int, t_apex);
-                            match s.name[r].as_str() {
-                                "ms1_mono" if o.kind == Kind::Ms1 => {
-                                    apex.ms1[0] = Some(v);
-                                    apex.ms1_im = (o.at_apex.inten > 0.0)
-                                        .then(|| o.at_apex.imw / o.at_apex.inten);
-                                    mono = Some(r);
-                                }
-                                "ms1_iso1" if o.kind == Kind::Ms1 => {
-                                    apex.ms1[1] = Some(v);
-                                    iso1 = Some(r);
-                                }
-                                "ms1_iso2" if o.kind == Kind::Ms1 => apex.ms1[2] = Some(v),
-                                nm if nm.starts_with("ms1") => {}
+                            t_repick += tr.elapsed().as_millis();
+                        }
+                        // Ensure the resident MS1 TOF slab covers every MS1 query in this sub-span
+                        // (including `ms1_isom1` after re-pick has finalized `apex_own`/`centre_own`).
+                        let ms1_need = subspan_ms1_tof_bounds(
+                            &part_span,
+                            sub_groups,
+                            pmz,
+                            &centre_own,
+                            &apex_own,
+                            raw,
+                            prec_tol,
+                            p.cfg.ms1,
+                        );
+                        let tw_ms1 = Instant::now();
+                        decoded +=
+                            ms1_slab_mgr.ensure_range(&mut frames_own, ms1_need, raw, p.raw)?;
+                        t_windows += tw_ms1.elapsed().as_millis();
+
+                        let tp = Instant::now();
+                        let sub_done = sum_subspan_frame_major(
+                            &part_span,
+                            sub_groups,
+                            &frames_own,
+                            ms1_rt,
+                            ms1_fi,
+                            ms2_rt,
+                            ms2_fi,
+                            ms2_quad_id,
+                            quad_table,
+                            scan_im,
+                            pmz,
+                            &centre_own,
+                            &apex_own,
+                            raw,
+                            mass_off,
+                            ftol,
+                            prec_tol,
+                            hw,
+                            half1,
+                            p.cfg.ms1,
+                            layout,
+                            skeleton,
+                            &lost_skeleton_rows,
+                            pad_win.as_ref(),
+                            &mut scratch,
+                        );
+                        cands.extend(sub_done);
+                        t_sum += tp.elapsed().as_millis();
+                    }
+                    let tp_asm = Instant::now();
+                    let mut row = start;
+                    for cand in &mut cands {
+                        for rm in &cand.rows {
+                            match rm.kind {
+                                Kind::Frag => n_frag += 1,
+                                Kind::Ms1 => n_ms1 += 1,
+                                Kind::Copy => {}
+                            }
+                            events += rm.events;
+                            unmatched += rm.misses;
+                            if let Some(x) = rm.ms1_residual_ppm {
+                                residuals.push(x);
+                            }
+                            if rm.recovered {
+                                n_recovered += 1;
+                            }
+                            if let Some(m) = rm.obs_mz {
+                                part_span.obs[row] = m;
+                                n_obs_mz += 1;
+                            }
+                            row += 1;
+                        }
+                        let a = std::mem::replace(&mut cand.apex, Apex::new(0));
+                        if apex_own.get(a.cid as usize).is_some_and(|t| t.is_finite()) {
+                            match pending.as_mut() {
+                                Some(pa) if pa.cid == a.cid => pa.merge(a),
                                 _ => {
-                                    apex.rebuilt += (o.kind == Kind::Frag) as u32;
-                                    apex.inten += v;
-                                    if o.kind == Kind::Frag {
-                                        apex.add_fragment_im(o.at_apex, centre_c);
+                                    if let Some(pa) = pending.replace(a) {
+                                        apex_done.push(pa.finish());
                                     }
-                                    // A fragment counts as matched by its points inside the
-                                    // RT window, as extract counted it, also on padded traces.
-                                    let int: &[f32] = match pad_win {
-                                        Some((lo, hi))
-                                            if o.int.len() == rt_r.len() && c0 < lo.len() =>
-                                        {
-                                            let sp =
-                                                chromatograms::window_span(rt_r, lo[c0], hi[c0]);
-                                            &o.int[sp]
-                                        }
-                                        _ => &o.int,
-                                    };
-                                    apex.n_matched += int.iter().any(|&x| x > 0.0) as i32;
                                 }
                             }
                         }
-                        // M-1 has no trace: it is summed once, at the grid point nearest the
-                        // apex, in the frames and the 1/K0 band the `ms1_mono` point there
-                        // read, so `ms1_isom1 / ms1_mono` compares two sums of one band.
-                        if let (Some(rm), Some(ri)) = (mono, iso1) {
-                            if let Some(k) = nearest_at(&s.rt[rm], t_apex) {
-                                let m = isom1_mz(s.fmz[rm], s.fmz[ri]);
-                                let fs =
-                                    ms1_frames(s.rt[rm][k] as f64, half1, ms1_rt, ms1_fi, frames);
-                                let band = scan_band(scan_im, centre_c - hw, centre_c + hw);
-                                let tof =
-                                    tof_window(raw, m * (1.0 - prec_tol), m * (1.0 + prec_tol));
-                                apex.ms1_m1 = Some(point_sum(&fs, &[band], tof, scan_im).inten);
-                            }
-                        }
                     }
-                    (out, apex)
-                })
-                .collect();
-            let SpanIn {
-                cid,
-                name,
-                fmz,
-                mut obs,
-                pint,
-                mut rt,
-                ..
-            } = span;
-            let mut rows = Rows::default();
-            // The span row each output row replaces, in order.
-            let mut row = 0usize;
-            for (out, a) in done {
-                for o in out {
-                    match o.kind {
-                        Kind::Frag => n_frag += 1,
-                        Kind::Ms1 => n_ms1 += 1,
-                        Kind::Copy => {}
-                    }
-                    events += o.events;
-                    unmatched += o.misses;
-                    if let Some(x) = o.ms1_residual_ppm {
-                        residuals.push(x);
-                    }
-                    if let Some(grid) = o.rt {
-                        rt[row] = grid;
-                        n_recovered += 1;
-                    }
-                    if let Some(m) = o.obs_mz {
-                        obs[row] = m;
-                        n_obs_mz += 1;
-                    }
-                    rows.intensity.push(o.int);
-                    rows.im.push(o.im);
-                    row += 1;
+                    debug_assert_eq!(row, end);
+                    t_sum += tp_asm.elapsed().as_millis();
+                    parts.push(SpanOutPart {
+                        span: part_span,
+                        start,
+                        end,
+                        cands,
+                    });
                 }
-                if apex_rt.get(a.cid as usize).is_some_and(|t| t.is_finite()) {
-                    match pending.as_mut() {
-                        Some(pa) if pa.cid == a.cid => pa.merge(a),
-                        _ => {
-                            if let Some(pa) = pending.replace(a) {
-                                apex_done.push(pa.finish());
-                            }
-                        }
-                    }
+                if tx_out.send(Some(SpanOut { parts })).is_err() {
+                    sent_all = false;
+                    break;
                 }
             }
-            rows.rt = rt;
-            rows.cid = cid;
-            rows.name = name;
-            rows.frag_mz = fmz;
-            rows.frag_obs_mz = obs;
-            rows.predicted_intensity = pint;
-            t_sum += tp.elapsed().as_millis();
-            if tx_out.send(Some(rows)).is_err() {
+            // A skeleton row this stage did not rebuild would be published as zeros: nothing is
+            // published then (the writer drops its file without the end marker).
+            let lost = lost_skeleton_rows.load(Ordering::Relaxed);
+            if lost > 0 {
                 sent_all = false;
-                break;
             }
-        }
-        // Candidates after the last span carry no rows; they are re-picked for the
-        // psms_extracted patch, on the frames of their windows.
-        if let (Some(data), true) = (&repick_data, sent_all && next_lo < pmz.len()) {
-            let tw = Instant::now();
-            decoded += hold_window_frames(
-                &mut frames_own,
-                &want_windows(next_lo, pmz.len()),
-                &ms2_wins,
-                ms2_fi,
-                ms2_rt,
-                (rt_min, rt_max),
-                raw,
-                p.raw,
-            )?;
-            t_windows += tw.elapsed().as_millis();
-            let tr = Instant::now();
-            let a = ex_order.partition_point(|&r| (ex_cid[r] as usize) < next_lo);
-            let (pk, rows) = repick_rows(
-                raw,
-                data,
-                frag_tol,
-                &ex_order[a..],
-                &ex_cid,
-                &ex_rank,
-                &apex_own,
-                pmz,
-                (&im_lo_own, &im_hi_own),
-                ms2_rt,
-                ms2_fi,
-                &frames_own,
-                scan_im,
-                dump_path.is_some(),
-            );
-            picks.extend(pk);
-            dumped.extend(rows);
-            t_repick += tr.elapsed().as_millis();
-        }
-        // A skeleton row this stage did not rebuild would be published as zeros: nothing is
-        // published then (the writer drops its file without the end marker).
-        let lost = lost_skeleton_rows.load(Ordering::Relaxed);
-        if lost > 0 {
-            sent_all = false;
-        }
-        // The chunk that fixes the schema of a table without rows (empty otherwise), then
-        // the end marker.
-        if sent_all {
-            sent_all = tx_out.send(Some(Rows::default())).is_ok() && tx_out.send(None).is_ok();
+            // The chunk that fixes the schema of a table without rows (empty otherwise), then
+            // the end marker.
+            if sent_all {
+                sent_all = tx_out.send(Some(SpanOut { parts: Vec::new() })).is_ok()
+                    && tx_out.send(None).is_ok();
+            }
+            Ok(sent_all)
+        })();
+        if !matches!(loop_res, Ok(true)) {
+            reorder_ref.abort();
         }
         drop(tx_out);
-        drop(rx_ins);
         let mut t_read = 0u128;
         for r in readers {
             t_read += r
@@ -1960,6 +5667,8 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         let written = writer
             .join()
             .map_err(|_| anyhow!("retrace: the writer panicked"))??;
+        let sent_all = loop_res?;
+        let lost = lost_skeleton_rows.load(Ordering::Relaxed);
         match (sent_all, written) {
             (true, Some((written, t_write))) => Ok((written, t_read, t_write)),
             _ if lost > 0 => bail!(
@@ -1973,7 +5682,10 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         }
     })?;
     drop(lease);
+    drop(spill);
     drop(frames_own);
+    let ms1_slabs_loaded = ms1_slab_mgr.slabs_loaded();
+    drop(ms1_slab_mgr);
     picks.sort_by_key(|x| x.0);
     if repick_data.is_some() {
         info!(
@@ -1993,15 +5705,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         )?;
         info!(rows = dumped.len(), path, "retrace: re-pick scores dumped");
     }
-    drop((
-        repick_data,
-        ex_cid,
-        ex_rank,
-        ex_order,
-        im_lo_own,
-        im_hi_own,
-        dumped,
-    ));
+    drop((repick_data, im_lo_own, im_hi_own, dumped, rank0_bits));
     apex_done.extend(pending.map(Apex::finish));
     apex_done.sort_by_key(|a| a.cid);
     if unmatched > 0 {
@@ -2146,6 +5850,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         fragment_rows = n_frag,
         ms1_rows = n_ms1,
         frames = decoded,
+        ms1_slabs_loaded,
         repicked = st.repicked,
         moved = st.moved,
         elapsed_ms = t0.elapsed().as_millis() as u64,
@@ -2161,6 +5866,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
 mod tests {
     use super::*;
     use crate::stages::convert::tims_frames::tests::frame;
+    use std::sync::atomic::AtomicUsize;
     use timsrust::QuadrupoleSettings;
 
     #[test]
@@ -2184,11 +5890,11 @@ mod tests {
         // The 1/K0 deviation sums add, so the merged ratio is the whole candidate's.
         assert_eq!((a.im_w, a.im_dev), (8.0, 0.04));
         assert_eq!((a.ms1_im, a.ms1_m1), (Some(0.9), Some(5.0)));
-        assert_eq!(a.finish().im_mad, Some(0.005));
+        assert_eq!(a.finish().im_mad(), Some(0.005));
         // Without a rebuilt fragment row the fragment scalars are not refreshed.
         let mut none = rec();
         none.rebuilt = 0;
-        assert_eq!(none.finish().frag, None);
+        assert_eq!(none.finish().frag(), None);
     }
 
     #[test]
@@ -2216,7 +5922,7 @@ mod tests {
         f.scan_offsets = off;
         f.quadrupole_settings = Arc::new(QuadrupoleSettings::default());
         let fr = TofFrame::new(f).unwrap();
-        let fl = vec![(&fr, vec![(0usize, 60usize)])];
+        let fl = vec![(&fr, SmallScans::One(0usize, 60usize))];
         let (s, c) = joint_score(&fl, &[(100, 100), (200, 200)], &[4.0, 1.0], &im, 1.18, 1.30);
         assert!(s > 0.0);
         assert!((c - 1.278).abs() < 0.004, "centre {c}");
@@ -2404,24 +6110,17 @@ mod tests {
         .unwrap();
         let picks = vec![(5u32, 22.5, 0.95)];
         let apex = vec![
-            ApexRow {
-                cid: 3,
-                frag: Some((11.0, 7)),
+            ApexRow::from_opts(
+                3,
+                Some((11.0, 7)),
                 // A refreshed zero stays null where extract had none, and becomes 0.0 where
                 // it had a value.
-                ms1: [Some(0.0), Some(4.0), Some(0.0)],
-                im_mad: Some(0.004),
-                ms1_im: Some(0.93),
-                ms1_m1: Some(2.0),
-            },
-            ApexRow {
-                cid: 5,
-                frag: None,
-                ms1: [None, None, None],
-                im_mad: None,
-                ms1_im: None,
-                ms1_m1: None,
-            },
+                [Some(0.0), Some(4.0), Some(0.0)],
+                Some(0.004),
+                Some(0.93),
+                Some(2.0),
+            ),
+            ApexRow::from_opts(5, None, [None, None, None], None, None, None),
         ];
         let (w, st) = patch_psms(&path, &out, &picks, &apex).unwrap();
         assert_eq!(w.rows, 4);
@@ -2499,13 +6198,15 @@ mod tests {
         .unwrap();
         // Candidate 3 is re-picked onto its own apex RT, candidate 5 is moved.
         let picks = vec![(3u32, 10.0, 0.95), (5, 22.5, 0.96)];
-        let row = |cid, frag: bool, mono: bool, im_mad, ms1_im, ms1_m1| ApexRow {
-            cid,
-            frag: frag.then_some((1.0, 3)),
-            ms1: [mono.then_some(7.0), None, None],
-            im_mad,
-            ms1_im,
-            ms1_m1,
+        let row = |cid, frag: bool, mono: bool, im_mad, ms1_im, ms1_m1| {
+            ApexRow::from_opts(
+                cid,
+                frag.then_some((1.0, 3)),
+                [mono.then_some(7.0), None, None],
+                im_mad,
+                ms1_im,
+                ms1_m1,
+            )
         };
         let apex = vec![
             // Re-picked and rebuilt: the raw dispersion, no raw MS1 signal at the new apex
@@ -2575,8 +6276,8 @@ mod tests {
         );
         let want = crate::stats::weighted_mean_abs_dev(&pts, 1.0).unwrap();
         assert!((want - 0.008).abs() < 1e-12, "{want}");
-        assert!((a.finish().im_mad.unwrap() - want).abs() < 1e-12);
-        assert_eq!(Apex::new(2).finish().im_mad, None);
+        assert!((a.finish().im_mad().unwrap() - want).abs() < 1e-12);
+        assert_eq!(Apex::new(2).finish().im_mad(), None);
     }
 
     /// One rebuilt row off the raw events: the trace and its per-point 1/K0, the sum of the
@@ -2677,23 +6378,32 @@ mod tests {
 
     fn span_of(cids: &[u32], first: usize) -> SpanIn {
         let mut s = SpanIn::default();
+        let mut map = HashMap::new();
         for (i, &c) in cids.iter().enumerate() {
             let k = first + i;
-            s.cid.push(c);
-            s.name.push(format!("y{k}"));
-            s.fmz.push(k as f64);
-            s.obs.push(k as f64);
-            s.pint.push(1.0);
-            s.rt.push(vec![k as f32]);
-            s.int.push(vec![0.0]);
-            s.im.push(vec![0.0]);
+            let nm = format!("y{k}");
+            let rt = [k as f32];
+            s.push_test_row(
+                &mut map,
+                c,
+                &nm,
+                k as f64,
+                k as f64,
+                1.0,
+                &rt,
+                &[0.0],
+                &[0.0],
+                0,
+                1,
+            );
         }
         s
     }
 
     /// Wherever the row groups cut the table, every candidate is rebuilt whole and once, and
-    /// the rows keep their order: what a row gets (its siblings' grid, the M-1 sum) cannot
-    /// depend on `MUMDIA_CHROM_ROW_GROUP_ROWS`.
+    /// the rows keep their order and per-span combined batch size: what a row gets (its
+    /// siblings' grid, the M-1 sum) and Parquet batch boundaries cannot depend on
+    /// `MUMDIA_CHROM_ROW_GROUP_ROWS` or `WholeSpan`.
     #[test]
     fn a_candidate_is_rebuilt_whole_wherever_the_row_groups_cut_it() {
         let all = [1u32, 1, 2, 2, 2, 3, 5, 5];
@@ -2701,25 +6411,53 @@ mod tests {
         for rg in 1..=all.len() {
             let parts: Vec<&[u32]> = all.chunks(rg).collect();
             let mut carry = SpanIn::default();
+            let mut ref_carry: Vec<u32> = Vec::new();
             let (mut seen, mut names, mut first) = (Vec::new(), Vec::new(), 0);
             for (i, part) in parts.iter().enumerate() {
+                let last = i + 1 == parts.len();
                 let read = span_of(part, first);
                 first += part.len();
-                let span = SpanIn::whole_candidates(&mut carry, read, i + 1 == parts.len());
-                // Every column moves with its row.
-                for v in [
-                    span.name.len(),
-                    span.rt.len(),
-                    span.int.len(),
-                    span.im.len(),
-                ] {
-                    assert_eq!(v, span.cid.len());
+                let ws = SpanIn::whole_candidates(&mut carry, read, last);
+                // Legacy batch-size reference.
+                ref_carry.extend_from_slice(part);
+                let ref_batch = if last {
+                    std::mem::take(&mut ref_carry)
+                } else {
+                    let at = match ref_carry.last() {
+                        Some(&c) => ref_carry.iter().rposition(|&x| x != c).map_or(0, |j| j + 1),
+                        None => 0,
+                    };
+                    let tail = ref_carry.split_off(at);
+                    std::mem::replace(&mut ref_carry, tail)
+                };
+                let mut chunk_cids = Vec::new();
+                if let Some(h) = ws.head.as_ref() {
+                    for r in 0..h.len() {
+                        chunk_cids.push(h.cid[r]);
+                        names.push(h.name(r).to_string());
+                    }
+                    assert_eq!(h.name_id.len(), h.len());
+                    assert_eq!(h.axis_id.len(), h.len());
+                    assert_eq!(h.int_offs.len(), h.len() + 1);
+                    assert_eq!(h.im_offs.len(), h.len() + 1);
+                    assert_eq!(h.fmz.len() + h.obs.len(), 2 * h.pint.len());
                 }
-                assert_eq!(span.fmz.len() + span.obs.len(), 2 * span.pint.len());
-                names.extend(span.name);
-                seen.push(span.cid);
+                for r in ws.body_start..ws.body_end {
+                    chunk_cids.push(ws.body.cid[r]);
+                    names.push(ws.body.name(r).to_string());
+                }
+                assert_eq!(
+                    chunk_cids.len(),
+                    ref_batch.len(),
+                    "rg {rg} span {i} batch len"
+                );
+                assert_eq!(chunk_cids, ref_batch, "rg {rg} span {i} batch cids");
+                if ws.is_empty() {
+                    assert!(ref_batch.is_empty());
+                }
+                seen.push(chunk_cids);
             }
-            assert!(carry.cid.is_empty(), "rg {rg}: nothing is left behind");
+            assert!(carry.is_empty(), "rg {rg}: nothing is left behind");
             assert_eq!(seen.concat(), all, "rg {rg}");
             let want: Vec<String> = (0..all.len()).map(|k| format!("y{k}")).collect();
             assert_eq!(names, want, "rg {rg}");
@@ -2728,6 +6466,14 @@ mod tests {
                 assert_eq!(chunks, 1, "rg {rg}: candidate {c} in {chunks} chunks");
             }
         }
+        // Trailing empty read flushes `carry` only when `last == true`.
+        let mut carry = span_of(&[9, 9], 0);
+        let mid = SpanIn::whole_candidates(&mut carry, SpanIn::default(), false);
+        assert!(mid.is_empty());
+        assert_eq!(carry.len(), 2);
+        let end = SpanIn::whole_candidates(&mut carry, SpanIn::default(), true);
+        assert_eq!(end.head.as_ref().unwrap().cid, vec![9, 9]);
+        assert!(carry.is_empty());
     }
 
     /// A recovered row in the v2 layout: it carries its candidate's axis like any observed
@@ -2805,5 +6551,1997 @@ mod tests {
         // A span that opens on a new candidate, or holds none, starts at `next_lo`.
         assert_eq!(span_candidates(&[3, 4], 1), (1, 5));
         assert_eq!(span_candidates(&[], 2), (2, 2));
+    }
+
+    #[test]
+    fn windows_reaching_and_split_groups_avoid_bounding_box_blowup() {
+        let win_bounds: Vec<(f64, f64)> = (0..10)
+            .map(|w| (400.0 + 25.0 * w as f64, 425.0 + 25.0 * w as f64))
+            .collect();
+        let pmz = [410.0, 610.0];
+        let want = windows_reaching(&win_bounds, &pmz, 0, 2);
+        let mut expect = vec![false; 10];
+        expect[0] = true;
+        expect[8] = true;
+        assert_eq!(want, expect);
+        assert_eq!(windows_for_cids(&win_bounds, &pmz, [0, 0, 1, 1]), expect);
+
+        // Candidates spanning 6 distinct windows split into 3 sub-spans of <= 2 windows each.
+        let pmz6: Vec<f64> = (0..6).map(|i| 412.0 + 25.0 * i as f64).collect();
+        let span_cid = vec![0u32, 0, 1, 2, 3, 4, 4, 5];
+        let groups = vec![(0, 2), (2, 3), (3, 4), (4, 5), (5, 7), (7, 8)];
+        let subs = split_groups_by_windows(&groups, &span_cid, &win_bounds, &pmz6, 2);
+        assert_eq!(subs, vec![(0, 2), (2, 4), (4, 6)]);
+        // Row order preserved across sub-spans.
+        let flat: Vec<(usize, usize)> = subs
+            .iter()
+            .flat_map(|&(a, b)| groups[a..b].iter().copied())
+            .collect();
+        assert_eq!(flat, groups);
+
+        // A single candidate straddling 3 overlapping windows is never split.
+        let overlap = [
+            (400.0, 460.0),
+            (420.0, 480.0),
+            (440.0, 500.0),
+            (500.0, 550.0),
+        ];
+        let pmz_ov = [450.0, 520.0];
+        let cid_ov = [0u32, 0, 1];
+        let grp_ov = [(0, 2), (2, 3)];
+        assert_eq!(
+            split_groups_by_windows(&grp_ov, &cid_ov, &overlap, &pmz_ov, 2),
+            vec![(0, 1), (1, 2)]
+        );
+    }
+
+    #[test]
+    fn slot_spill_single_decode_and_merge_matches_unfiltered_frames() {
+        let dir =
+            std::env::temp_dir().join(format!("mumdia_slot_spill_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_disjoint_frame = |index: usize| {
+            let mut f = timsrust::Frame {
+                index,
+                ..Default::default()
+            };
+            let mut off = vec![0usize];
+            for sc in 0..8usize {
+                for t in [100u32, 200, 300] {
+                    f.tof_indices.push(t);
+                    f.intensities.push(if t == 200 {
+                        70_000 + (index as u32) * 10 + sc as u32
+                    } else {
+                        (sc as u32 + 1) * (index as u32 + 1)
+                    });
+                }
+                off.push(f.tof_indices.len());
+            }
+            f.scan_offsets = off;
+            f.quadrupole_settings = Arc::new(QuadrupoleSettings {
+                index,
+                scan_starts: vec![0, 2, 4, 6],
+                scan_ends: vec![2, 4, 6, 8],
+                isolation_mz: vec![410.0, 430.0, 450.0, 470.0],
+                isolation_width: vec![20.0, 20.0, 20.0, 20.0],
+                collision_energy: vec![0.0; 4],
+            });
+            f
+        };
+        let make_overlap_frame = |index: usize| {
+            let mut f = make_disjoint_frame(index);
+            f.quadrupole_settings = Arc::new(QuadrupoleSettings {
+                index,
+                scan_starts: vec![0, 1],
+                scan_ends: vec![5, 8],
+                isolation_mz: vec![410.0, 430.0],
+                isolation_width: vec![20.0, 20.0],
+                collision_energy: vec![0.0; 2],
+            });
+            f
+        };
+
+        let raw_frames = [
+            make_disjoint_frame(0),
+            make_disjoint_frame(1),
+            make_overlap_frame(2),
+        ];
+        let full: Vec<TofFrame> = raw_frames
+            .iter()
+            .map(|f| TofFrame::new_for_scans(make_disjoint_frame(f.index), &[(0, 8)]).unwrap())
+            .collect();
+        let quads: Vec<Arc<QuadrupoleSettings>> = raw_frames
+            .iter()
+            .map(|f| f.quadrupole_settings.clone())
+            .collect();
+        let (win_bounds, meta, _quad_table) = build_ms2_meta_from_quads(&quads, "test.d").unwrap();
+        assert!(meta[0].can_spill);
+        assert!(meta[1].can_spill);
+        assert!(!meta[2].can_spill);
+
+        let ms2_fi = [0usize, 1, 2];
+        let ms2_rt = [1.0, 2.0, 3.0];
+        let scan_im: Vec<f64> = (0..8).map(|s| 1.5 - 0.05 * s as f64).collect();
+        let mut frames: Vec<Option<TofFrame>> = vec![None, None, None];
+        let mut state = Ms2FrameState::new(3);
+        let decode_counts = [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ];
+
+        let decode = |fi: usize| -> Result<timsrust::Frame> {
+            decode_counts[fi].fetch_add(1, Ordering::Relaxed);
+            Ok(if fi == 2 {
+                make_overlap_frame(fi)
+            } else {
+                make_disjoint_frame(fi)
+            })
+        };
+
+        let spill_dir;
+        {
+            let mut spill = SlotSpill::new_in(win_bounds.len(), dir.clone());
+            // Walk w0 -> w1 -> w2 -> w3 -> boundary (w0, w1).
+            for w_set in [vec![0usize], vec![1], vec![2], vec![3], vec![0, 1]] {
+                let mut want = vec![false; win_bounds.len()];
+                for &w in &w_set {
+                    want[w] = true;
+                }
+                hold_window_frames_spilled_with(
+                    &mut frames,
+                    &want,
+                    &meta,
+                    &mut state,
+                    &mut spill,
+                    &ms2_fi,
+                    &ms2_rt,
+                    (0.0, 10.0),
+                    &decode,
+                )
+                .unwrap();
+                for &w in &w_set {
+                    let pmz = win_bounds[w].0 + 10.0;
+                    for fi in 0..3usize {
+                        let sc = crate::stages::convert::tims_frames::slot_scans(
+                            &quads[fi],
+                            pmz,
+                            (0, 8),
+                        );
+                        if sc.is_empty() {
+                            continue;
+                        }
+                        let got = sum_events(frames[fi].as_ref().unwrap(), &sc, 100, 300, &scan_im);
+                        let want_sum = if fi == 2 {
+                            let ov_full = TofFrame::new(make_overlap_frame(fi)).unwrap();
+                            sum_events(&ov_full, &sc, 100, 300, &scan_im)
+                        } else {
+                            sum_events(&full[fi], &sc, 100, 300, &scan_im)
+                        };
+                        assert_eq!(got.inten.to_bits(), want_sum.inten.to_bits());
+                        assert_eq!(got.imw.to_bits(), want_sum.imw.to_bits());
+                        assert_eq!(got.tofw.to_bits(), want_sum.tofw.to_bits());
+                        assert_eq!(got.n, want_sum.n);
+                    }
+                }
+            }
+            spill_dir = spill.dir.clone();
+            assert!(spill_dir.as_ref().is_some_and(|d| d.exists()));
+            // Disjoint frames were decoded at most once while walking w0..w3 (and only reloaded
+            // when non-monotonic w0 was requested after eviction).
+            assert_eq!(decode_counts[0].load(Ordering::Relaxed), 2);
+            assert_eq!(decode_counts[1].load(Ordering::Relaxed), 2);
+        }
+        // `SlotSpill::drop` must delete its temp directory (including on Windows).
+        assert!(spill_dir.is_some_and(|d| !d.exists()));
+
+        // Monotonic w0 -> (w0, w1) -> w1 -> w2 -> w3 decodes each disjoint frame exactly once.
+        let dc2 = [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ];
+        let decode2 = |fi: usize| -> Result<timsrust::Frame> {
+            dc2[fi].fetch_add(1, Ordering::Relaxed);
+            Ok(if fi == 2 {
+                make_overlap_frame(fi)
+            } else {
+                make_disjoint_frame(fi)
+            })
+        };
+        let mut frames2: Vec<Option<TofFrame>> = vec![None, None, None];
+        let mut state2 = Ms2FrameState::new(3);
+        let mut spill2 = SlotSpill::new_in(win_bounds.len(), dir.clone());
+        for w_set in [vec![0usize], vec![0, 1], vec![1], vec![2], vec![3]] {
+            let mut want = vec![false; win_bounds.len()];
+            for &w in &w_set {
+                want[w] = true;
+            }
+            hold_window_frames_spilled_with(
+                &mut frames2,
+                &want,
+                &meta,
+                &mut state2,
+                &mut spill2,
+                &ms2_fi,
+                &ms2_rt,
+                (0.0, 10.0),
+                &decode2,
+            )
+            .unwrap();
+        }
+        assert_eq!(dc2[0].load(Ordering::Relaxed), 1);
+        assert_eq!(dc2[1].load(Ordering::Relaxed), 1);
+        drop(spill2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_major_subspan_is_bit_identical_to_candidate_major_reference() {
+        let scan_im: Vec<f64> = (0..12).map(|s| 1.5 - 0.05 * s as f64).collect();
+        let make_frame = |index: usize, ms2: bool, inten_mul: u32, zero_at_300: bool| {
+            let mut f = timsrust::Frame {
+                index,
+                ..Default::default()
+            };
+            let mut off = vec![0usize];
+            for sc in 0..12usize {
+                for &(tof, base) in &[
+                    (100u32, 10u32),
+                    (200, 65_535),
+                    (300, 50),
+                    (500, 20),
+                    (502, 30),
+                ] {
+                    let inten = if zero_at_300 && tof == 300 {
+                        0
+                    } else if tof == 200 {
+                        base + (index as u32) * 100 + sc as u32
+                    } else {
+                        base.saturating_mul(inten_mul) + sc as u32
+                    };
+                    f.tof_indices.push(tof);
+                    f.intensities.push(inten);
+                }
+                off.push(f.tof_indices.len());
+            }
+            f.scan_offsets = off;
+            f.quadrupole_settings = Arc::new(if ms2 {
+                QuadrupoleSettings {
+                    index,
+                    scan_starts: vec![0, 6],
+                    scan_ends: vec![6, 12],
+                    isolation_mz: vec![500.0, 600.0],
+                    isolation_width: vec![20.0, 20.0],
+                    collision_energy: vec![0.0; 2],
+                }
+            } else {
+                QuadrupoleSettings::default()
+            });
+            f
+        };
+        // Frames 0..5: MS1 (frame 2 missing = None; frames 1 and 3 tie in intensity).
+        // Frames 5..10: MS2 (frame 7 has 0-intensity events at TOF 300).
+        let frames: Vec<Option<TofFrame>> = vec![
+            Some(TofFrame::new_tof_band(make_frame(0, false, 1, false), 90, 520).unwrap()),
+            Some(TofFrame::new_tof_band(make_frame(1, false, 3, false), 90, 520).unwrap()),
+            None,
+            Some(TofFrame::new_tof_band(make_frame(3, false, 3, false), 90, 520).unwrap()),
+            Some(TofFrame::new_tof_band(make_frame(4, false, 2, false), 90, 520).unwrap()),
+            Some(TofFrame::new(make_frame(5, true, 1, false)).unwrap()),
+            Some(TofFrame::new(make_frame(6, true, 2, false)).unwrap()),
+            Some(TofFrame::new(make_frame(7, true, 1, true)).unwrap()),
+            Some(TofFrame::new(make_frame(8, true, 4, false)).unwrap()),
+            Some(TofFrame::new(make_frame(9, true, 1, false)).unwrap()),
+        ];
+        let ms1_rt = vec![10.0, 11.0, 12.0, 13.0, 14.0];
+        let ms1_fi = vec![0usize, 1, 2, 3, 4];
+        let ms2_rt = vec![10.0, 11.0, 12.0, 13.0, 14.0];
+        let ms2_fi = vec![5usize, 6, 7, 8, 9];
+        let tof_win = |lo: f64, hi: f64| -> (u32, u32) {
+            if lo > hi || hi < 0.0 || !lo.is_finite() || !hi.is_finite() || lo > 900.0 {
+                (1, 0)
+            } else {
+                (lo.ceil().max(0.0) as u32, hi.floor() as u32)
+            }
+        };
+        let mz_of = |t: f64| t;
+        let mass_off = MassOffset {
+            scalar_ppm: 0.0,
+            grid_mz: Vec::new(),
+            grid_ppm: Vec::new(),
+        };
+        let (ftol, prec_tol, hw, half1) = (0.01, 0.01, 0.35, 1usize);
+        let pmz = vec![500.0, 600.0];
+        let centre = vec![1.25, 1.05];
+        let apex_rt = vec![12.0, 11.5];
+        let pad_win = (vec![11.0, 11.0], vec![13.0, 13.0]);
+
+        let ms2_quads: Vec<Arc<QuadrupoleSettings>> = ms2_fi
+            .iter()
+            .map(|&fi| Arc::new(frames[fi].as_ref().unwrap().quad().clone()))
+            .collect();
+        let (_, ms2_meta, quad_table) = build_ms2_meta_from_quads(&ms2_quads, "test.d").unwrap();
+        let ms2_quad_id: Vec<u32> = ms2_meta.iter().map(|m| m.quad_id).collect();
+        let mut span = SpanIn::default();
+        let mut name_map = HashMap::new();
+        let grid0 = vec![10.0f32, 11.0, 12.0, 13.0, 14.0, 15.0]; // 15.0 is an unmatched miss
+        let push_row = |s: &mut SpanIn,
+                        nm_map: &mut HashMap<String, u32>,
+                        cid: u32,
+                        name: &str,
+                        fmz: f64,
+                        pint: f32,
+                        rt: Vec<f32>,
+                        int: Vec<f32>| {
+            let im = vec![0.0f32; int.len()];
+            let tlen = int.len() as u32;
+            s.push_test_row(nm_map, cid, name, fmz, fmz, pint, &rt, &int, &im, 0, tlen);
+        };
+        // Candidate 0: window-grid with Frag (normal + lent recovered + lent unrecovered + empty TOF + zero-intensity event),
+        // Ms1 (mono, iso1, iso2 -> triggers isom1), and Copy (skeleton zero fragment with grid!).
+        push_row(
+            &mut span,
+            &mut name_map,
+            0,
+            "y1",
+            200.0,
+            1.0,
+            grid0.clone(),
+            vec![0.0; 6],
+        );
+        push_row(
+            &mut span,
+            &mut name_map,
+            0,
+            "y2",
+            300.0,
+            0.8,
+            grid0.clone(),
+            vec![0.0; 6],
+        );
+        push_row(
+            &mut span,
+            &mut name_map,
+            0,
+            "y3_lent_ok",
+            100.0,
+            0.5,
+            vec![],
+            vec![],
+        );
+        push_row(
+            &mut span,
+            &mut name_map,
+            0,
+            "y4_lent_empty",
+            800.0,
+            0.5,
+            vec![],
+            vec![],
+        );
+        push_row(
+            &mut span,
+            &mut name_map,
+            0,
+            "y5_empty_tof",
+            950.0,
+            0.5,
+            grid0.clone(),
+            vec![0.0; 6],
+        );
+        push_row(
+            &mut span,
+            &mut name_map,
+            0,
+            "ms1_mono",
+            500.0,
+            0.0,
+            grid0.clone(),
+            vec![0.0; 6],
+        );
+        push_row(
+            &mut span,
+            &mut name_map,
+            0,
+            "ms1_iso1",
+            501.0,
+            0.0,
+            grid0.clone(),
+            vec![0.0; 6],
+        );
+        push_row(
+            &mut span,
+            &mut name_map,
+            0,
+            "ms1_iso2",
+            502.0,
+            0.0,
+            grid0.clone(),
+            vec![0.0; 6],
+        );
+        push_row(
+            &mut span,
+            &mut name_map,
+            0,
+            "b1_copy_skel",
+            400.0,
+            0.0,
+            grid0.clone(),
+            vec![0.0; 6],
+        );
+        // Candidate 1: sparse mode (distinct per-row axes).
+        push_row(
+            &mut span,
+            &mut name_map,
+            1,
+            "y1",
+            100.0,
+            0.9,
+            vec![10.0, 12.0, 14.0],
+            vec![0.0; 3],
+        );
+        push_row(
+            &mut span,
+            &mut name_map,
+            1,
+            "y2",
+            200.0,
+            0.7,
+            vec![11.0, 13.0],
+            vec![0.0; 2],
+        );
+        push_row(
+            &mut span,
+            &mut name_map,
+            1,
+            "ms1_mono",
+            500.0,
+            0.0,
+            vec![10.0, 12.0],
+            vec![0.0; 2],
+        );
+        push_row(
+            &mut span,
+            &mut name_map,
+            1,
+            "ms1_iso1",
+            501.0,
+            0.0,
+            vec![11.0, 13.0],
+            vec![0.0; 2],
+        );
+        let groups = vec![(0, 9), (9, 13)];
+
+        // Reference candidate-major oracle (using `sum_row` + `point_sum` + `ms1_frames`).
+        let ref_lost = AtomicU64::new(0);
+        let ref_done: Vec<(Vec<RowOut>, Apex)> = groups
+            .iter()
+            .map(|&(g0, g1)| {
+                let c0 = span.cid[g0] as usize;
+                let t_apex = apex_rt[c0];
+                let rts: Vec<Vec<f32>> = (g0..g1).map(|r| span.rt_slice(r).to_vec()).collect();
+                let grid = shared_grid(&rts);
+                let mut apex = Apex::new(span.cid[g0]);
+                let out: Vec<RowOut> = (g0..g1)
+                    .map(|r| {
+                        let own = span.rt_slice(r);
+                        let c = span.cid[r] as usize;
+                        let lent = own.is_empty() && !span.is_ms1_prefix(r);
+                        let pts = match grid {
+                            Some(g) if lent => g,
+                            _ => own,
+                        };
+                        let kind = row_kind(
+                            !pts.is_empty(),
+                            pmz[c],
+                            centre[c],
+                            span.fmz[r],
+                            span.name(r),
+                            span.pint[r],
+                            true,
+                        );
+                        if kind == Kind::Copy {
+                            if !own.is_empty()
+                                && !span.is_ms1_prefix(r)
+                                && span.stored_int(r).iter().all(|&x| x == 0.0)
+                            {
+                                ref_lost.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return RowOut::copied(
+                                span.stored_int(r).to_vec(),
+                                span.stored_im(r).to_vec(),
+                            );
+                        }
+                        let frag = kind == Kind::Frag;
+                        let band = scan_band(&scan_im, centre[c] - hw, centre[c] + hw);
+                        let points: Vec<Point> = pts
+                            .iter()
+                            .map(|&tf| {
+                                let t = tf as f64;
+                                if frag {
+                                    let j = nearest_index(&ms2_rt, t);
+                                    let f = ((ms2_rt[j] - t).abs() <= RT_MATCH_S)
+                                        .then(|| frames[ms2_fi[j]].as_ref())
+                                        .flatten();
+                                    match f {
+                                        Some(f) => (
+                                            vec![f],
+                                            crate::stages::convert::tims_frames::slot_scans(
+                                                f.quad(),
+                                                pmz[c],
+                                                band,
+                                            ),
+                                        ),
+                                        None => (Vec::new(), Vec::new()),
+                                    }
+                                } else {
+                                    (ms1_frames(t, half1, &ms1_rt, &ms1_fi, &frames), vec![band])
+                                }
+                            })
+                            .collect();
+                        let tof = if frag {
+                            let m = span.fmz[r] * mass_off.factor_at(span.fmz[r]);
+                            tof_win(m * (1.0 - ftol), m * (1.0 + ftol))
+                        } else {
+                            let m = span.fmz[r];
+                            tof_win(m * (1.0 - prec_tol), m * (1.0 + prec_tol))
+                        };
+                        let t = sum_row(
+                            &points,
+                            tof,
+                            &scan_im,
+                            !frag,
+                            nearest_at(pts, t_apex),
+                            frag.then_some(APEX_MZ_HALF_POINTS),
+                        );
+                        if lent {
+                            let inside =
+                                &t.int[chromatograms::window_span(pts, pad_win.0[c], pad_win.1[c])];
+                            if !inside.iter().any(|&x| x > 0.0) {
+                                return RowOut::copied(
+                                    span.stored_int(r).to_vec(),
+                                    span.stored_im(r).to_vec(),
+                                );
+                            }
+                        }
+                        let raw_mz = (t.w > 0.0).then(|| mz_of(t.tofw / t.w));
+                        RowOut {
+                            kind,
+                            rt: lent.then(|| pts.to_vec()),
+                            int: t.int,
+                            im: if frag {
+                                t.im
+                            } else {
+                                span.stored_im(r).to_vec()
+                            },
+                            events: t.events,
+                            misses: if frag { t.misses } else { 0 },
+                            ms1_residual_ppm: raw_mz
+                                .filter(|_| !frag && span.name(r) == "ms1_mono")
+                                .map(|m| (m - span.fmz[r]) / span.fmz[r] * 1e6),
+                            at_apex: t.at_apex,
+                            obs_mz: raw_mz.filter(|m| frag && m.is_finite()),
+                        }
+                    })
+                    .collect();
+                if t_apex.is_finite() {
+                    let centre_c = centre[c0];
+                    let (mut mono, mut iso1) = (None, None);
+                    for (r, o) in (g0..g1).zip(&out) {
+                        let rt_r = o.rt.as_deref().unwrap_or(span.rt_slice(r));
+                        let v = nearest_point(rt_r, &o.int, t_apex);
+                        match span.name(r) {
+                            "ms1_mono" if o.kind == Kind::Ms1 => {
+                                apex.ms1[0] = Some(v);
+                                apex.ms1_im = (o.at_apex.inten > 0.0)
+                                    .then(|| o.at_apex.imw / o.at_apex.inten);
+                                mono = Some(r);
+                            }
+                            "ms1_iso1" if o.kind == Kind::Ms1 => {
+                                apex.ms1[1] = Some(v);
+                                iso1 = Some(r);
+                            }
+                            "ms1_iso2" if o.kind == Kind::Ms1 => apex.ms1[2] = Some(v),
+                            nm if nm.starts_with("ms1") => {}
+                            _ => {
+                                apex.rebuilt += (o.kind == Kind::Frag) as u32;
+                                apex.inten += v;
+                                if o.kind == Kind::Frag {
+                                    apex.add_fragment_im(o.at_apex, centre_c);
+                                }
+                                let sp =
+                                    chromatograms::window_span(rt_r, pad_win.0[c0], pad_win.1[c0]);
+                                apex.n_matched += o.int[sp].iter().any(|&x| x > 0.0) as i32;
+                            }
+                        }
+                    }
+                    if let (Some(rm), Some(ri)) = (mono, iso1) {
+                        if let Some(k) = nearest_at(span.rt_slice(rm), t_apex) {
+                            let m = isom1_mz(span.fmz[rm], span.fmz[ri]);
+                            let fs = ms1_frames(
+                                span.rt_slice(rm)[k] as f64,
+                                half1,
+                                &ms1_rt,
+                                &ms1_fi,
+                                &frames,
+                            );
+                            let band = scan_band(&scan_im, centre_c - hw, centre_c + hw);
+                            let tof = tof_win(m * (1.0 - prec_tol), m * (1.0 + prec_tol));
+                            apex.ms1_m1 = Some(point_sum(&fs, &[band], tof, &scan_im).inten);
+                        }
+                    }
+                }
+                (out, apex)
+            })
+            .collect();
+
+        let opt_bits = |o: Option<f64>| o.map(f64::to_bits);
+        let mut scratch = FrameMajorScratch::default();
+        for layout in [Layout::V1, Layout::V2] {
+            let got_lost = AtomicU64::new(0);
+            let got_done = sum_subspan_frame_major_with(
+                &span,
+                &groups,
+                &frames,
+                &ms1_rt,
+                &ms1_fi,
+                &ms2_rt,
+                &ms2_fi,
+                &ms2_quad_id,
+                &quad_table,
+                &scan_im,
+                &pmz,
+                &centre,
+                &apex_rt,
+                &tof_win,
+                &mz_of,
+                &mass_off,
+                ftol,
+                prec_tol,
+                hw,
+                half1,
+                true,
+                layout,
+                Some(Skeleton { ms1: true }),
+                &got_lost,
+                Some(&pad_win),
+                &mut scratch,
+            );
+            assert_eq!(
+                got_lost.load(Ordering::Relaxed),
+                ref_lost.load(Ordering::Relaxed)
+            );
+            assert_eq!(got_done.len(), ref_done.len());
+            for (ci, (got_cand, (want_rows, want_ap))) in
+                got_done.into_iter().zip(&ref_done).enumerate()
+            {
+                let (g0, _) = groups[ci];
+                assert_eq!(
+                    got_cand.rows.len(),
+                    want_rows.len(),
+                    "layout={layout:?} cand {ci}"
+                );
+                let mut int_pos = 0usize;
+                let mut im_pos = 0usize;
+                for (ri, (rm, w)) in got_cand.rows.iter().zip(want_rows).enumerate() {
+                    let stored_int = &got_cand.int_vals[int_pos..int_pos + rm.stored_len as usize];
+                    int_pos += rm.stored_len as usize;
+                    let stored_im = &got_cand.im_vals[im_pos..im_pos + rm.im_stored_len as usize];
+                    im_pos += rm.im_stored_len as usize;
+                    let mut dense_int = Vec::new();
+                    let mut dense_im = Vec::new();
+                    if layout == Layout::V2 {
+                        chromatograms::append_dense(
+                            stored_int,
+                            rm.trace_offset,
+                            rm.trace_len,
+                            &mut dense_int,
+                        );
+                        chromatograms::append_dense(
+                            stored_im,
+                            rm.trace_offset,
+                            rm.trace_len,
+                            &mut dense_im,
+                        );
+                    } else {
+                        dense_int.extend_from_slice(stored_int);
+                        dense_im.extend_from_slice(stored_im);
+                    }
+                    assert!(
+                        rm.kind == w.kind,
+                        "layout={layout:?} cand {ci} row {ri} kind"
+                    );
+                    let got_rt = span.axis(rm.out_axis_id);
+                    let want_rt = w.rt.as_deref().unwrap_or(span.rt_slice(g0 + ri));
+                    assert_eq!(got_rt, want_rt, "layout={layout:?} cand {ci} row {ri} rt");
+                    assert_eq!(
+                        dense_int.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        w.int.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "layout={layout:?} cand {ci} row {ri} int"
+                    );
+                    assert_eq!(
+                        dense_im.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        w.im.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "layout={layout:?} cand {ci} row {ri} im"
+                    );
+                    assert_eq!(rm.events, w.events, "cand {ci} row {ri} events");
+                    assert_eq!(rm.misses, w.misses, "cand {ci} row {ri} misses");
+                    assert_eq!(
+                        opt_bits(rm.ms1_residual_ppm),
+                        opt_bits(w.ms1_residual_ppm),
+                        "cand {ci} row {ri} ms1_residual_ppm"
+                    );
+                    assert_eq!(opt_bits(rm.obs_mz), opt_bits(w.obs_mz));
+                    assert_eq!(rm.recovered, w.rt.is_some());
+                }
+                let ga = got_cand.apex.finish();
+                let wa = Apex {
+                    cid: want_ap.cid,
+                    rebuilt: want_ap.rebuilt,
+                    inten: want_ap.inten,
+                    n_matched: want_ap.n_matched,
+                    ms1: want_ap.ms1,
+                    im_w: want_ap.im_w,
+                    im_dev: want_ap.im_dev,
+                    ms1_im: want_ap.ms1_im,
+                    ms1_m1: want_ap.ms1_m1,
+                }
+                .finish();
+                assert_eq!(ga.cid, wa.cid);
+                assert_eq!(
+                    ga.frag().map(|(a, n)| (a.to_bits(), n)),
+                    wa.frag().map(|(a, n)| (a.to_bits(), n))
+                );
+                assert_eq!(
+                    [ga.ms1(0), ga.ms1(1), ga.ms1(2)].map(opt_bits),
+                    [wa.ms1(0), wa.ms1(1), wa.ms1(2)].map(opt_bits)
+                );
+                assert_eq!(opt_bits(ga.im_mad()), opt_bits(wa.im_mad()));
+                assert_eq!(opt_bits(ga.ms1_im()), opt_bits(wa.ms1_im()));
+                assert_eq!(opt_bits(ga.ms1_m1()), opt_bits(wa.ms1_m1()));
+            }
+        }
+    }
+
+    #[test]
+    fn nearest_at_binary_search_matches_linear_scan_on_ties_duplicates_and_non_finite() {
+        let linear = |rt: &[f32], t: f64| -> Option<usize> {
+            let mut best: Option<(f64, usize)> = None;
+            for (k, &r) in rt.iter().enumerate() {
+                let d = (r as f64 - t).abs();
+                if d < best.map_or(f64::MAX, |b| b.0) {
+                    best = Some((d, k));
+                }
+            }
+            best.map(|b| b.1)
+        };
+        let slices: &[&[f32]] = &[
+            &[],
+            &[5.0],
+            &[1.0, 2.0, 3.0],
+            &[1.0, 1.0, 3.0],
+            &[1.0, 2.0, 2.0, 2.0, 4.0],
+            &[-3.0, -1.0, 0.0, 0.0, 2.5, 5.0],
+        ];
+        let queries = [
+            -10.0,
+            -2.0,
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            2.5,
+            3.0,
+            3.75,
+            5.0,
+            99.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for &rt in slices {
+            for &t in &queries {
+                assert_eq!(nearest_at(rt, t), linear(rt, t), "rt={rt:?} t={t}");
+            }
+        }
+    }
+
+    #[test]
+    fn ms1_slab_bounds_cover_isom1_iso2_and_mass_offset() {
+        let grid = vec![10.0f32, 11.0, 12.0];
+        let z1_mono = 500.0f64;
+        let sp = mumdia_core::constants::ISOTOPE_SPACING; // z = 1
+        let make_span = |shift: f64| {
+            let mut s = SpanIn::default();
+            let mut map = HashMap::new();
+            for (name, mz) in [
+                ("ms1_mono", z1_mono * shift),
+                ("ms1_iso1", (z1_mono + sp) * shift),
+                ("ms1_iso2", (z1_mono + 2.0 * sp) * shift),
+            ] {
+                s.push_test_row(
+                    &mut map, 0, name, mz, mz, 0.0, &grid, &[0.0; 3], &[0.0; 3], 0, 3,
+                );
+            }
+            s
+        };
+        // Simulate +/- 100 ppm MS1 mass offset baked into the MS1 rows' m/z.
+        for shift in [1.0 - 100e-6, 1.0 + 100e-6] {
+            let span = make_span(shift);
+            let prec_tol = 20e-6;
+            let tof_win = |lo: f64, hi: f64| -> (u32, u32) {
+                ((lo * 100.0).ceil() as u32, (hi * 100.0).floor() as u32)
+            };
+            let (lo, hi) = subspan_ms1_tof_bounds_with(
+                &span,
+                &[(0, 3)],
+                &[z1_mono],
+                &[1.0],
+                &[11.0],
+                tof_win,
+                prec_tol,
+                true,
+            );
+            let m1_mz = isom1_mz(span.fmz[0], span.fmz[1]);
+            let (m1_lo, m1_hi) = tof_win(m1_mz * (1.0 - prec_tol), m1_mz * (1.0 + prec_tol));
+            let (iso2_lo, iso2_hi) = tof_win(
+                span.fmz[2] * (1.0 - prec_tol),
+                span.fmz[2] * (1.0 + prec_tol),
+            );
+            assert!(
+                lo <= m1_lo && m1_hi <= hi,
+                "shift={shift}: [{lo}, {hi}] vs m1 [{m1_lo}, {m1_hi}]"
+            );
+            assert!(
+                lo <= iso2_lo && iso2_hi <= hi,
+                "shift={shift}: [{lo}, {hi}] vs iso2 [{iso2_lo}, {iso2_hi}]"
+            );
+        }
+        // Disabled MS1 returns empty range.
+        let span = make_span(1.0);
+        assert_eq!(
+            subspan_ms1_tof_bounds_with(
+                &span,
+                &[(0, 3)],
+                &[z1_mono],
+                &[1.0],
+                &[11.0],
+                |lo, hi| ((lo * 100.0).ceil() as u32, (hi * 100.0).floor() as u32),
+                20e-6,
+                false,
+            ),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn readers_and_row_groups_in_flight_scale_inversely_with_chains() {
+        assert_eq!(
+            [1, 2, 4, 8, 16].map(|c| readers_for_chains(64, 32, c)),
+            [3, 1, 1, 1, 1]
+        );
+        assert_eq!(readers_for_chains(2, 32, 1), 2);
+        assert_eq!(readers_for_chains(64, 3, 1), 3);
+        assert_eq!(readers_for_chains(0, 32, 1), 1);
+        assert_eq!(
+            [1, 2, 4, 8, 16].map(row_groups_in_flight_for),
+            [16, 8, 4, 2, 1]
+        );
+        assert!(grow_readers_for_chains(8).is_none());
+    }
+
+    #[test]
+    fn nearest_index_cursor_matches_nearest_index_ascending_descending_ties_and_nan() {
+        let grids: &[&[f64]] = &[
+            &[],
+            &[5.0],
+            &[1.0, 2.0, 3.0],
+            &[1.0, 1.0, 3.0, 3.0, 5.0],
+            &[-10.0, -5.0, 0.0, 0.0, 2.5, 5.0, 10.0, 100.0],
+        ];
+        let seq = [
+            -20.0,
+            -10.0,
+            -7.5,
+            -5.0,
+            0.0,
+            -0.0,
+            1.0,
+            1.5,
+            2.0,
+            2.5,
+            3.0,
+            4.0,
+            5.0,
+            7.5,
+            10.0,
+            55.0,
+            100.0,
+            200.0,
+            // Descending + jumps + NaN/Inf.
+            100.0,
+            2.5,
+            -20.0,
+            f64::NAN,
+            3.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            0.0,
+            10.0,
+        ];
+        for &rts in grids {
+            let mut cur = 0usize;
+            for &t in &seq {
+                let got = nearest_index_cursor(rts, t, &mut cur);
+                let want = nearest_index(rts, t);
+                assert_eq!(got, want, "rts={rts:?} t={t} cur={cur}");
+            }
+            // Start cursor at end of array.
+            let mut cur_end = rts.len();
+            for &t in &seq {
+                assert_eq!(
+                    nearest_index_cursor(rts, t, &mut cur_end),
+                    nearest_index(rts, t)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quad_id_dedup_groups_identical_quads_regardless_of_frame_index() {
+        let q0 = Arc::new(QuadrupoleSettings {
+            index: 1,
+            scan_starts: vec![0, 4],
+            scan_ends: vec![4, 8],
+            isolation_mz: vec![500.0, 600.0],
+            isolation_width: vec![20.0, 20.0],
+            collision_energy: vec![25.0, 35.0],
+        });
+        let q0_ptr = q0.clone();
+        let q0_struct = Arc::new(QuadrupoleSettings {
+            index: 99,
+            scan_starts: vec![0, 4],
+            scan_ends: vec![4, 8],
+            isolation_mz: vec![500.0, 600.0],
+            isolation_width: vec![20.0, 20.0],
+            collision_energy: vec![40.0, 50.0],
+        });
+        let q1 = Arc::new(QuadrupoleSettings {
+            index: 2,
+            scan_starts: vec![0, 4],
+            scan_ends: vec![4, 8],
+            isolation_mz: vec![500.0, 620.0],
+            isolation_width: vec![20.0, 20.0],
+            collision_energy: vec![25.0, 35.0],
+        });
+        let q_neg0 = Arc::new(QuadrupoleSettings {
+            index: 3,
+            scan_starts: vec![0, 4],
+            scan_ends: vec![4, 8],
+            isolation_mz: vec![500.0, 600.0],
+            isolation_width: vec![20.0, 20.0],
+            collision_energy: vec![0.0, 0.0],
+        });
+        let (_bounds, meta, table) =
+            build_ms2_meta_from_quads(&[q0, q0_ptr, q0_struct, q1, q_neg0], "test.d").unwrap();
+        assert_eq!(table.len(), 2);
+        assert_eq!(meta[0].quad_id, 0);
+        assert_eq!(meta[1].quad_id, 0);
+        assert_eq!(meta[2].quad_id, 0);
+        assert_eq!(meta[3].quad_id, 1);
+        assert_eq!(meta[4].quad_id, 0);
+    }
+
+    #[test]
+    fn flat_axis_encoder_and_parallel_trim_match_legacy_encode_rows_bits() {
+        let dir = std::env::temp_dir().join(format!("mumdia_flat_enc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let grid_a = [1.0f32, 2.0, 3.0, 4.0];
+        let grid_neg0 = [1.0f32, -0.0, 3.0, 4.0];
+        let nan1 = f32::from_bits(0x7fc0_0001);
+        let nan2 = f32::from_bits(0x7fc0_0002);
+        let grid_nan1 = [1.0f32, nan1, 3.0, 4.0];
+        let grid_nan2 = [1.0f32, nan2, 3.0, 4.0];
+
+        struct Spec {
+            cid: u32,
+            name: &'static str,
+            rt: Vec<f32>,
+            dense_int: Vec<f32>,
+            dense_im: Vec<f32>,
+            // Non-canonical stored v2 input overrides (`None` uses canonical `stored_run`).
+            stored_override: Option<(Vec<f32>, Vec<f32>, u32, u32)>,
+            kind: Kind,
+        }
+        let specs = [
+            Spec {
+                cid: 1,
+                name: "y1",
+                rt: vec![],
+                dense_int: vec![],
+                dense_im: vec![],
+                stored_override: None,
+                kind: Kind::Copy,
+            },
+            Spec {
+                cid: 1,
+                name: "y2_rec",
+                rt: grid_a.to_vec(),
+                dense_int: vec![0.0, 5.0, 0.0, 0.0],
+                dense_im: vec![0.0, 1.1, 0.0, 0.0],
+                stored_override: None,
+                kind: Kind::Frag,
+            },
+            Spec {
+                cid: 1,
+                name: "y3_skel_zero",
+                rt: grid_a.to_vec(),
+                dense_int: vec![0.0, 0.0, 0.0, 0.0],
+                dense_im: vec![0.0, 0.0, 0.0, 0.0],
+                stored_override: None,
+                kind: Kind::Copy,
+            },
+            Spec {
+                cid: 1,
+                name: "y4_neg0",
+                rt: grid_neg0.to_vec(),
+                dense_int: vec![0.0, -0.0, 2.0, 0.0],
+                dense_im: vec![0.0, 0.9, 1.0, 0.0],
+                stored_override: Some((vec![0.0, -0.0, 2.0, 0.0], vec![0.0, 0.9, 1.0, 0.0], 0, 4)),
+                kind: Kind::Copy,
+            },
+            Spec {
+                cid: 1,
+                name: "y5_nan1",
+                rt: grid_nan1.to_vec(),
+                dense_int: vec![0.0, nan1, 0.0, 0.0],
+                dense_im: vec![0.0, 0.8, 0.0, 0.0],
+                stored_override: None,
+                kind: Kind::Copy,
+            },
+            Spec {
+                cid: 1,
+                name: "y6_nan2",
+                rt: grid_nan2.to_vec(),
+                dense_int: vec![0.0, nan2, 0.0, 0.0],
+                dense_im: vec![0.0, 0.7, 0.0, 0.0],
+                stored_override: None,
+                kind: Kind::Copy,
+            },
+            Spec {
+                cid: 2,
+                name: "ms1_mono",
+                rt: grid_a.to_vec(),
+                dense_int: vec![0.0, 10.0, 20.0, 0.0],
+                dense_im: vec![0.5, 0.6, 0.7, 0.8],
+                stored_override: None,
+                kind: Kind::Ms1,
+            },
+            Spec {
+                cid: 2,
+                name: "b1_copy_noncanon",
+                rt: grid_a.to_vec(),
+                dense_int: vec![0.0, 0.0, 3.0, 0.0],
+                dense_im: vec![0.0, 0.0, 1.2, 0.0],
+                stored_override: Some((vec![0.0, 3.0, 0.0], vec![0.0, 1.2, 0.0], 1, 4)),
+                kind: Kind::Copy,
+            },
+        ];
+        let n = specs.len();
+        let opt = Optional {
+            frag_mz: true,
+            frag_obs_mz: true,
+            im: true,
+            q1_class: false,
+        };
+        for layout in [Layout::V1, Layout::V2] {
+            for rg in 1..=n + 1 {
+                let mut ref_rows = Rows::default();
+                for (i, sp) in specs.iter().enumerate() {
+                    ref_rows.cid.push(sp.cid);
+                    ref_rows.name.push(sp.name.to_string());
+                    ref_rows.frag_mz.push(100.0 + i as f64);
+                    ref_rows.frag_obs_mz.push(200.0 + i as f64);
+                    ref_rows.predicted_intensity.push(0.5);
+                    ref_rows.rt.push(sp.rt.clone());
+                    ref_rows.intensity.push(sp.dense_int.clone());
+                    ref_rows.im.push(sp.dense_im.clone());
+                }
+                let ref_path = dir.join(format!("ref_{layout:?}_{rg}.parquet"));
+                let ref_path_s = ref_path.to_str().unwrap();
+                let mut ref_enc = chromatograms::Encoder::new(rg);
+                let ref_encoded = encode_rows(&mut ref_enc, ref_rows, layout).unwrap();
+                let mut rw = chromatograms::writer(ref_path_s, rg, layout);
+                rw.write_cols(ref_encoded.into_cols(layout, opt)).unwrap();
+                rw.close().unwrap();
+
+                // Build `SpanOut` split into `head` (rows 0..3) and `body` (rows 3..n).
+                let build_part = |range: std::ops::Range<usize>| -> SpanOutPart {
+                    let mut span = SpanIn::default();
+                    let mut map = HashMap::new();
+                    let mut rows = Vec::new();
+                    let mut int_vals = Vec::new();
+                    let mut im_vals = Vec::new();
+                    for (local, i) in range.clone().enumerate() {
+                        let sp = &specs[i];
+                        let (in_int, in_im, in_off, tlen) = match (&sp.stored_override, layout) {
+                            (Some((si, sm, off, len)), Layout::V2) => {
+                                (si.clone(), sm.clone(), *off, *len)
+                            }
+                            _ => (
+                                sp.dense_int.clone(),
+                                sp.dense_im.clone(),
+                                0u32,
+                                sp.dense_int.len() as u32,
+                            ),
+                        };
+                        span.push_test_row(
+                            &mut map,
+                            sp.cid,
+                            sp.name,
+                            100.0 + i as f64,
+                            200.0 + i as f64,
+                            0.5,
+                            &sp.rt,
+                            &in_int,
+                            &in_im,
+                            in_off,
+                            tlen,
+                        );
+                        let (out_off, out_int, out_im) = if layout == Layout::V1 {
+                            (0u32, sp.dense_int.clone(), sp.dense_im.clone())
+                        } else {
+                            let (lo, hi) = chromatograms::stored_run(&in_int);
+                            let off = if lo == hi { 0 } else { in_off + lo as u32 };
+                            let mut om = Vec::new();
+                            if lo < hi {
+                                append_dense_slice(
+                                    &in_im,
+                                    in_off as usize,
+                                    in_off as usize + lo,
+                                    in_off as usize + hi,
+                                    &mut om,
+                                );
+                            }
+                            (off, in_int[lo..hi].to_vec(), om)
+                        };
+                        int_vals.extend_from_slice(&out_int);
+                        im_vals.extend_from_slice(&out_im);
+                        rows.push(RowMeta {
+                            kind: sp.kind,
+                            out_axis_id: span.axis_id[local],
+                            trace_offset: out_off,
+                            trace_len: sp.rt.len() as u32,
+                            stored_len: out_int.len() as u32,
+                            im_stored_len: out_im.len() as u32,
+                            obs_mz: None,
+                            ms1_residual_ppm: None,
+                            events: 0,
+                            misses: 0,
+                            recovered: false,
+                        });
+                    }
+                    let len = span.len();
+                    SpanOutPart {
+                        span,
+                        start: 0,
+                        end: len,
+                        cands: vec![CandOut {
+                            rows,
+                            int_vals,
+                            im_vals,
+                            apex: Apex::new(specs[range.start].cid),
+                        }],
+                    }
+                };
+                let got_path = dir.join(format!("got_{layout:?}_{rg}.parquet"));
+                let got_path_s = got_path.to_str().unwrap();
+                let mut fenc = FlatAxisEncoder::new(rg);
+                let cols = fenc
+                    .encode_span(
+                        SpanOut {
+                            parts: vec![build_part(0..3), build_part(3..n)],
+                        },
+                        layout,
+                        opt,
+                    )
+                    .unwrap();
+                let mut gw = chromatograms::writer(got_path_s, rg, layout);
+                gw.write_cols(cols).unwrap();
+                gw.close().unwrap();
+
+                type ReadAllRow = (u32, String, Vec<u32>, Vec<u32>, Vec<u32>);
+                let read_all = |p: &str| -> Vec<ReadAllRow> {
+                    let tf = TableFile::open(p).unwrap();
+                    let mut out = Vec::new();
+                    chromatograms::for_each_row(&tf, |r| {
+                        out.push((
+                            r.cid,
+                            r.name.to_string(),
+                            r.rt.iter().map(|x| x.to_bits()).collect(),
+                            r.intensity.iter().map(|x| x.to_bits()).collect(),
+                            r.im.unwrap_or(&[]).iter().map(|x| x.to_bits()).collect(),
+                        ));
+                        Ok(())
+                    })
+                    .unwrap();
+                    out
+                };
+                assert_eq!(
+                    read_all(got_path_s),
+                    read_all(ref_path_s),
+                    "layout={layout:?} rg={rg}"
+                );
+                if layout == Layout::V2 {
+                    let rt_f = TableFile::open(ref_path_s).unwrap();
+                    let gt_f = TableFile::open(got_path_s).unwrap();
+                    assert_eq!(
+                        gt_f.u32(chromatograms::TRACE_OFFSET).unwrap(),
+                        rt_f.u32(chromatograms::TRACE_OFFSET).unwrap()
+                    );
+                    assert_eq!(
+                        gt_f.u32(chromatograms::TRACE_LEN).unwrap(),
+                        rt_f.u32(chromatograms::TRACE_LEN).unwrap()
+                    );
+                    assert_eq!(
+                        gt_f.list_f32(chromatograms::RT_AXIS)
+                            .unwrap()
+                            .into_iter()
+                            .map(|v| v.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+                            .collect::<Vec<_>>(),
+                        rt_f.list_f32(chromatograms::RT_AXIS)
+                            .unwrap()
+                            .into_iter()
+                            .map(|v| v.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn span_in_read_flat_csr_matches_for_each_row_v1_v2_and_skeleton() {
+        let dir = std::env::temp_dir().join(format!("mumdia_span_in_csr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let grid = vec![1.0f32, 2.0, 3.0, 4.0];
+        let mut base = Rows::default();
+        let data = [
+            (
+                1u32,
+                "y1",
+                grid.clone(),
+                vec![0.0, 5.0, 0.0, 0.0],
+                vec![0.0, 1.1, 0.0, 0.0],
+            ),
+            (1u32, "y2_skel", grid.clone(), vec![0.0; 4], vec![0.0; 4]),
+            (1u32, "y3_empty", vec![], vec![], vec![]),
+            (1u32, "ms1_mono", grid.clone(), vec![0.0; 4], vec![0.0; 4]),
+            (2u32, "y1", vec![10.0, 20.0], vec![3.0, 0.0], vec![0.9, 0.0]),
+            (
+                2u32,
+                "y2_neg0",
+                vec![10.0, 20.0],
+                vec![-0.0, 4.0],
+                vec![0.8, 0.7],
+            ),
+        ];
+        for (i, (c, nm, rt, int, im)) in data.iter().enumerate() {
+            base.cid.push(*c);
+            base.name.push((*nm).to_string());
+            base.frag_mz.push(200.0 + i as f64);
+            base.frag_obs_mz.push(200.5 + i as f64);
+            base.predicted_intensity.push(0.5);
+            base.rt.push(rt.clone());
+            base.intensity.push(int.clone());
+            base.im.push(im.clone());
+        }
+        let opt = Optional {
+            frag_mz: true,
+            frag_obs_mz: true,
+            im: true,
+            q1_class: false,
+        };
+        for layout in [Layout::V1, Layout::V2] {
+            for rg in [1usize, 2, 3, 6] {
+                let path = dir.join(format!("tbl_{layout:?}_{rg}.parquet"));
+                let path_s = path.to_str().unwrap();
+                let mut rows = Rows {
+                    cid: base.cid.clone(),
+                    name: base.name.clone(),
+                    frag_mz: base.frag_mz.clone(),
+                    frag_obs_mz: base.frag_obs_mz.clone(),
+                    predicted_intensity: base.predicted_intensity.clone(),
+                    rt: base.rt.clone(),
+                    intensity: base.intensity.clone(),
+                    im: base.im.clone(),
+                    ..Rows::default()
+                };
+                if layout == Layout::V2 {
+                    let mut enc = chromatograms::Encoder::new(rg);
+                    rows = encode_rows(&mut enc, rows, Layout::V2).unwrap();
+                }
+                let mut w = chromatograms::writer(path_s, rg, layout);
+                w.write_cols(rows.into_cols(layout, opt)).unwrap();
+                w.close().unwrap();
+
+                let tf = TableFile::open(path_s).unwrap();
+                let mut want = Vec::new();
+                chromatograms::for_each_row(&tf, |r| {
+                    want.push((
+                        r.cid,
+                        r.name.to_string(),
+                        r.frag_mz.unwrap().to_bits(),
+                        r.frag_obs_mz.unwrap().to_bits(),
+                        r.predicted_intensity.to_bits(),
+                        r.rt.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        r.intensity.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        r.im.unwrap()
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .collect::<Vec<_>>(),
+                    ));
+                    Ok(())
+                })
+                .unwrap();
+
+                let mut got = Vec::new();
+                let mut first = 0usize;
+                for n in tf.row_group_rows() {
+                    let sp = SpanIn::read(&tf, first, n, layout, opt).unwrap();
+                    if layout == Layout::V2 && rg == 6 {
+                        assert_eq!(sp.rt_has_nan.len(), 2, "one deduped axis per candidate");
+                        assert!(
+                            sp.stored_int(1).is_empty(),
+                            "skeleton zero row stored empty"
+                        );
+                        assert!(sp.stored_im(1).is_empty(), "skeleton zero row stored empty");
+                    }
+                    for r in 0..sp.len() {
+                        let mut di = Vec::new();
+                        let mut dm = Vec::new();
+                        chromatograms::append_dense(
+                            sp.stored_int(r),
+                            sp.trace_offset[r],
+                            sp.trace_len[r],
+                            &mut di,
+                        );
+                        chromatograms::append_dense(
+                            sp.stored_im(r),
+                            sp.trace_offset[r],
+                            sp.trace_len[r],
+                            &mut dm,
+                        );
+                        got.push((
+                            sp.cid[r],
+                            sp.name(r).to_string(),
+                            sp.fmz[r].to_bits(),
+                            sp.obs[r].to_bits(),
+                            sp.pint[r].to_bits(),
+                            sp.rt_slice(r)
+                                .iter()
+                                .map(|x| x.to_bits())
+                                .collect::<Vec<_>>(),
+                            di.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            dm.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        ));
+                    }
+                    first += n;
+                }
+                assert_eq!(got, want, "layout={layout:?} rg={rg}");
+            }
+        }
+
+        // Reject mismatched `im_trimmed.len() != intensity_trimmed.len()` in v2.
+        let bad_path = dir.join("bad_v2_im.parquet");
+        let bad_s = bad_path.to_str().unwrap();
+        write_table(
+            bad_s,
+            vec![
+                Col::U32("candidate_id".into(), vec![0]),
+                Col::Str("frag_name".into(), vec!["y1".into()]),
+                Col::F64("frag_mz".into(), vec![200.0]),
+                Col::F64("frag_obs_mz".into(), vec![200.0]),
+                Col::F32("predicted_intensity".into(), vec![1.0]),
+                Col::LargeListF32(chromatograms::RT_AXIS.into(), vec![vec![1.0, 2.0]]),
+                Col::LargeListF32(chromatograms::INTENSITY_TRIMMED.into(), vec![vec![5.0]]),
+                Col::U32(chromatograms::TRACE_OFFSET.into(), vec![0]),
+                Col::U32(chromatograms::TRACE_LEN.into(), vec![2]),
+                Col::LargeListF32(chromatograms::IM_TRIMMED.into(), vec![vec![1.0, 1.1]]),
+            ],
+        )
+        .unwrap();
+        let bad_tf = TableFile::open(bad_s).unwrap();
+        let err = SpanIn::read(&bad_tf, 0, 1, Layout::V2, opt)
+            .err()
+            .expect("must reject mismatched im_trimmed length")
+            .to_string();
+        assert!(err.contains("mobility values beside"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn joint_score_optimized_is_bit_identical_to_naive_reference() {
+        let im: Vec<f64> = (0..64).map(|s| 1.32 - 0.002 * s as f64).collect();
+        let make_fr = |events: &[(usize, u32, u32)]| {
+            let mut by_scan = vec![Vec::new(); 64];
+            for &(sc, tof, inten) in events {
+                by_scan[sc].push((tof, inten));
+            }
+            let mut f = timsrust::Frame::default();
+            let mut off = vec![0usize];
+            for bucket in by_scan {
+                for (t, i) in bucket {
+                    f.tof_indices.push(t);
+                    f.intensities.push(i);
+                }
+                off.push(f.tof_indices.len());
+            }
+            f.scan_offsets = off;
+            f.quadrupole_settings = Arc::new(QuadrupoleSettings::default());
+            TofFrame::new(f).unwrap()
+        };
+        let frames = vec![
+            Some(make_fr(&[
+                (12, 100, 70_000),
+                (13, 100, 10),
+                (12, 200, 50),
+                (45, 300, 80_000),
+            ])),
+            Some(make_fr(&[(14, 100, 200), (14, 200, 100), (46, 200, 100)])),
+        ];
+        // Includes zero-hit fragment (TOF 900) and leaves bin 0 empty (`inten[0] == 0.0`).
+        let wins = [(100u32, 100), (200, 200), (300, 300), (900, 900)];
+        let pred = [0.8f64, 0.2, 0.5, 0.3];
+        let (a, b) = (1.18, 1.32);
+        let fl_ref = vec![
+            (frames[0].as_ref().unwrap(), SmallScans::One(0, 64)),
+            (frames[1].as_ref().unwrap(), SmallScans::One(0, 64)),
+        ];
+        let (ws, wc) = joint_score(&fl_ref, &wins, &pred, &im, a, b);
+        let mut sc = RepickScratch {
+            wins: wins.to_vec(),
+            pred: pred.to_vec(),
+            sqrt_pred: pred.iter().map(|p| p.sqrt()).collect(),
+            fl: vec![(0, 0), (1, 0)],
+            quad_cache: vec![SmallScans::One(0, 64)],
+            ..RepickScratch::default()
+        };
+        let norm_p = pred.iter().sum::<f64>().sqrt();
+        let (gs, gc) = joint_score_scratch(&mut sc, &frames, norm_p, &im, a, b);
+        assert_eq!(gs.to_bits(), ws.to_bits());
+        assert_eq!(gc.to_bits(), wc.to_bits());
+
+        // Tie case & all-zero case.
+        let mut sc_zero = RepickScratch {
+            wins: vec![(900, 900)],
+            pred: vec![1.0],
+            sqrt_pred: vec![1.0],
+            fl: vec![(0, 0)],
+            quad_cache: vec![SmallScans::One(0, 64)],
+            ..RepickScratch::default()
+        };
+        let (zs, zc) = joint_score_scratch(&mut sc_zero, &frames, 1.0, &im, a, b);
+        assert_eq!(zs.to_bits(), 0.0f64.to_bits());
+        assert!(zc.is_nan());
+
+        // Verify exact fallback path above `2^53`.
+        let big = [EXACT_F64_INT, 1.0, 1.0, 2.0, 3.0, 0.0, 5.0];
+        let mut pref = Vec::new();
+        let mut got_band = vec![0.0; big.len()];
+        band_sums_into(&big, 1, &mut pref, &mut got_band);
+        let want_band: Vec<f64> = (0..big.len())
+            .map(|i| {
+                big[i.saturating_sub(1)..(i + 2).min(big.len())]
+                    .iter()
+                    .sum()
+            })
+            .collect();
+        assert_eq!(
+            got_band.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            want_band.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn repick_subspan_from_span_matches_legacy_repick_data_bits() {
+        let im: Vec<f64> = (0..40).map(|s| 1.30 - 0.003 * s as f64).collect();
+        let make_ms2 = |index: usize, q: Arc<QuadrupoleSettings>, evs: &[(usize, u32, u32)]| {
+            let mut by_scan = vec![Vec::new(); 40];
+            for &(sc, t, i) in evs {
+                by_scan[sc].push((t, i));
+            }
+            let mut f = timsrust::Frame {
+                index,
+                ..Default::default()
+            };
+            let mut off = vec![0usize];
+            for b in by_scan {
+                for (t, i) in b {
+                    f.tof_indices.push(t);
+                    f.intensities.push(i);
+                }
+                off.push(f.tof_indices.len());
+            }
+            f.scan_offsets = off;
+            f.quadrupole_settings = q;
+            TofFrame::new(f).unwrap()
+        };
+        let q0 = Arc::new(QuadrupoleSettings {
+            index: 0,
+            scan_starts: vec![0, 20],
+            scan_ends: vec![20, 40],
+            isolation_mz: vec![500.0, 600.0],
+            isolation_width: vec![20.0, 20.0],
+            collision_energy: vec![0.0; 2],
+        });
+        let q1 = Arc::new(QuadrupoleSettings {
+            index: 1,
+            scan_starts: vec![0, 20],
+            scan_ends: vec![20, 40],
+            isolation_mz: vec![500.0, 600.0],
+            isolation_width: vec![20.0, 20.0],
+            collision_energy: vec![0.0; 2],
+        });
+        let frames = vec![
+            Some(make_ms2(0, q0.clone(), &[(5, 100, 50), (5, 200, 200)])),
+            Some(make_ms2(1, q1.clone(), &[(6, 100, 500), (6, 200, 100)])),
+        ];
+        let ms2_rt = [10.0, 20.0];
+        let ms2_fi = [0usize, 1];
+        let (_, meta, quad_table) = build_ms2_meta_from_quads(&[q0, q1], "test.d").unwrap();
+        let ms2_quad_id: Vec<u32> = meta.iter().map(|m| m.quad_id).collect();
+        let tof_win = |lo: f64, hi: f64| -> (u32, u32) { (lo.ceil() as u32, hi.floor() as u32) };
+        let mass_off = MassOffset {
+            scalar_ppm: 0.0,
+            grid_mz: Vec::new(),
+            grid_ppm: Vec::new(),
+        };
+        let mut span = SpanIn::default();
+        let mut map = HashMap::new();
+        // Candidate 0 (rank 0): valid fragments + excluded ms1 + excluded zero pint.
+        span.push_test_row(&mut map, 0, "y1", 100.0, 100.0, 0.8, &[], &[], &[], 0, 0);
+        span.push_test_row(&mut map, 0, "y2", 200.0, 200.0, 0.2, &[], &[], &[], 0, 0);
+        span.push_test_row(
+            &mut map,
+            0,
+            "ms1_mono",
+            500.0,
+            500.0,
+            1.0,
+            &[],
+            &[],
+            &[],
+            0,
+            0,
+        );
+        span.push_test_row(&mut map, 0, "b1", 150.0, 150.0, 0.0, &[], &[], &[], 0, 0);
+        // Candidate 1 (not rank 0): must be skipped.
+        span.push_test_row(&mut map, 1, "y1", 100.0, 100.0, 1.0, &[], &[], &[], 0, 0);
+        // Candidate 2 (rank 0, peak tie -> earlier peak wins).
+        span.push_test_row(&mut map, 2, "y1", 100.0, 100.0, 1.0, &[], &[], &[], 0, 0);
+        let sub_groups = [(0, 4), (4, 5), (5, 6)];
+        let pmz = [500.0, 500.0, 500.0];
+        let im_lo = [1.18f32; 3];
+        let im_hi = [1.30f32; 3];
+        let apex_rt = [10.0, 10.0, 10.0];
+        let data = RepickData {
+            alt: vec![(0, 1, 20.0), (2, 1, 10.0), (9, 1, 10.0)],
+        };
+        let mut rank0_bits = vec![0u64; 1];
+        bit_set(&mut rank0_bits, 0);
+        bit_set(&mut rank0_bits, 2);
+        let (got_picks, got_dump) = repick_subspan(
+            &span,
+            &sub_groups,
+            &data,
+            10.0,
+            &mass_off,
+            &rank0_bits,
+            &apex_rt,
+            &pmz,
+            (&im_lo, &im_hi),
+            &[],
+            None,
+            0.0,
+            0.0,
+            &ms2_rt,
+            &ms2_fi,
+            &ms2_quad_id,
+            &quad_table,
+            &frames,
+            &im,
+            &tof_win,
+            true,
+        );
+        // Legacy reference over same rows.
+        let mut want_picks = Vec::new();
+        let mut want_dump = Vec::new();
+        for &(g0, g1) in &sub_groups {
+            let c = span.cid[g0];
+            let ci = c as usize;
+            if ci == 1 {
+                continue;
+            }
+            let fs: Vec<(f64, f64)> = (g0..g1)
+                .filter(|&r| span.pint[r] > 0.0 && !span.name(r).starts_with("ms1"))
+                .map(|r| (span.fmz[r], span.pint[r] as f64))
+                .collect();
+            let tol = 10.0 * 1e-6;
+            let wins: Vec<(u32, u32)> = fs
+                .iter()
+                .map(|&(m, _)| tof_win(m * (1.0 - tol), m * (1.0 + tol)))
+                .collect();
+            let pred: Vec<f64> = fs.iter().map(|x| x.1).collect();
+            let band = scan_band(&im, im_lo[ci] as f64, im_hi[ci] as f64);
+            let mut best = (0.0f64, f64::NAN, f64::NAN);
+            let peaks = std::iter::once(apex_rt[ci])
+                .chain(data.alt.iter().filter(|x| x.0 == c).map(|x| x.2));
+            for (order, t0) in peaks.enumerate() {
+                let lo = ms2_rt.partition_point(|&t| t < t0 - REPICK_RT_HW_S);
+                let hi = ms2_rt.partition_point(|&t| t < t0 + REPICK_RT_HW_S);
+                let fl: Vec<(&TofFrame, SmallScans)> = (lo..hi)
+                    .filter_map(|j| frames[ms2_fi[j]].as_ref())
+                    .map(|f| (f, slot_scans_small(f.quad(), pmz[ci], band)))
+                    .filter(|(_, s)| !s.is_empty())
+                    .collect();
+                let (s, cen) =
+                    joint_score(&fl, &wins, &pred, &im, im_lo[ci] as f64, im_hi[ci] as f64);
+                want_dump.push((c, order as u32, t0, s));
+                if s > best.0 {
+                    best = (s, t0, cen);
+                }
+            }
+            if best.0 > 0.0 {
+                want_picks.push((c, best.1, best.2));
+            }
+        }
+        assert_eq!(got_picks.len(), want_picks.len());
+        for (g, w) in got_picks.iter().zip(&want_picks) {
+            assert_eq!(
+                (g.0, g.1.to_bits(), g.2.to_bits()),
+                (w.0, w.1.to_bits(), w.2.to_bits())
+            );
+        }
+        assert_eq!(got_dump.len(), want_dump.len());
+        for (g, w) in got_dump.iter().zip(&want_dump) {
+            assert_eq!(
+                (g.0, g.1, g.2.to_bits(), g.3.to_bits()),
+                (w.0, w.1, w.2.to_bits(), w.3.to_bits())
+            );
+        }
+        // Candidate 0 moves to t=20.0 (better match to 0.8:0.2 prediction); candidate 2 ties at 10.0.
+        assert_eq!(got_picks[0].1, 20.0);
+        assert_eq!(got_picks[1].1, 10.0);
+    }
+
+    #[test]
+    fn span_reorder_preserves_order_handles_errors_and_never_deadlocks() {
+        for n_readers in [1usize, 2, 3, 4] {
+            for n_spans in [0usize, 1, 2, 7, 50] {
+                let reorder = SpanReorder::new(n_spans, n_readers);
+                let rr = &reorder;
+                let got = std::thread::scope(|sc| {
+                    let mut handles = Vec::new();
+                    for tid in 0..n_readers {
+                        handles.push(sc.spawn(move || {
+                            while let Some(idx) = rr.claim() {
+                                if (idx + tid) % 3 == 0 {
+                                    std::thread::yield_now();
+                                }
+                                let s = SpanIn {
+                                    cid: vec![idx as u32],
+                                    ..SpanIn::default()
+                                };
+                                rr.finish(idx, Ok(s));
+                            }
+                        }));
+                    }
+                    let mut out = Vec::with_capacity(n_spans);
+                    for i in 0..n_spans {
+                        out.push(rr.recv(i).unwrap().cid[0]);
+                    }
+                    for h in handles {
+                        h.join().unwrap();
+                    }
+                    out
+                });
+                let want: Vec<u32> = (0..n_spans as u32).collect();
+                assert_eq!(got, want, "n_readers={n_readers} n_spans={n_spans}");
+            }
+        }
+        // Mid-stream error abort wakes blocked readers without deadlocking.
+        let reorder = SpanReorder::new(20, 3);
+        let rr = &reorder;
+        let err = std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            for _ in 0..3 {
+                handles.push(sc.spawn(move || {
+                    while let Some(idx) = rr.claim() {
+                        if idx == 3 {
+                            rr.finish(idx, Err(anyhow!("boom")));
+                            break;
+                        }
+                        rr.finish(
+                            idx,
+                            Ok(SpanIn {
+                                cid: vec![idx as u32],
+                                ..SpanIn::default()
+                            }),
+                        );
+                    }
+                }));
+            }
+            let mut seen_err = None;
+            for i in 0..20 {
+                if let Err(e) = rr.recv(i) {
+                    seen_err = Some(e.to_string());
+                    rr.abort();
+                    break;
+                }
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            seen_err
+        });
+        assert!(err.is_some_and(|m| m.contains("boom")));
+    }
+
+    #[test]
+    fn apex_row_compact_size_and_roundtrip() {
+        assert_eq!(std::mem::size_of::<ApexRow>(), 64);
+        let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+        let r = ApexRow::from_opts(
+            77,
+            Some((-0.0f32, 5)),
+            [Some(0.0), Some(-0.0), Some(nan)],
+            Some(0.0),
+            None,
+            Some(123.5),
+        );
+        assert_eq!(r.cid, 77);
+        assert_eq!(
+            r.frag().map(|(a, n)| (a.to_bits(), n)),
+            Some(((-0.0f32).to_bits(), 5))
+        );
+        assert_eq!(r.ms1(0).map(f64::to_bits), Some(0.0f64.to_bits()));
+        assert_eq!(r.ms1(1).map(f64::to_bits), Some((-0.0f64).to_bits()));
+        assert_eq!(r.ms1(2).map(f64::to_bits), Some(nan.to_bits()));
+        assert_eq!(r.im_mad().map(f64::to_bits), Some(0.0f64.to_bits()));
+        assert_eq!(r.ms1_im(), None);
+        assert_eq!(r.ms1_m1(), Some(123.5));
+
+        let empty = ApexRow::from_opts(3, None, [None; 3], None, None, None);
+        assert_eq!(empty.frag(), None);
+        assert_eq!([empty.ms1(0), empty.ms1(1), empty.ms1(2)], [None; 3]);
+        assert_eq!(
+            (empty.im_mad(), empty.ms1_im(), empty.ms1_m1()),
+            (None, None, None)
+        );
+        assert_eq!(
+            empty,
+            ApexRow::from_opts(3, None, [None; 3], None, None, None)
+        );
+    }
+
+    #[test]
+    fn read_retrace_windows_matches_reference_f64_f32_duplicates_and_errors() {
+        let dir = std::env::temp_dir().join(format!("mumdia_retrace_win_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let n_cand = 5usize;
+        let mut ex_bits = vec![0u64; 1];
+        bit_set(&mut ex_bits, 0);
+        bit_set(&mut ex_bits, 2);
+
+        // 1. f64 table with duplicate candidate 0 (last row wins: finite replaces -inf/+inf).
+        let f64_p = dir.join("win_f64.parquet");
+        let f64_s = f64_p.to_str().unwrap();
+        write_table(
+            f64_s,
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 0, 1, 2, 99]),
+                Col::F64("rt_pred_cal".into(), vec![1.0, 2.0, 3.0, 4.0, 5.0]),
+                Col::F64(
+                    "rt_lo".into(),
+                    vec![f64::NEG_INFINITY, 10.0, 1.0, 20.0, 0.0],
+                ),
+                Col::F64("rt_hi".into(), vec![f64::INFINITY, 15.0, 2.0, 30.0, 100.0]),
+                Col::OptF64(
+                    "im_lo".into(),
+                    vec![Some(0.8), Some(0.9), None, Some(1.0), None],
+                ),
+                Col::OptF64(
+                    "im_hi".into(),
+                    vec![Some(1.0), Some(1.1), None, Some(1.2), None],
+                ),
+                Col::OptF64(
+                    "im_pred_cal".into(),
+                    vec![Some(0.9), Some(1.0), None, Some(1.1), None],
+                ),
+            ],
+        )
+        .unwrap();
+        for keep_rt in [false, true] {
+            for keep_im in [false, true] {
+                let w = read_retrace_windows(
+                    f64_s, n_cand, &ex_bits, 2, false, keep_rt, keep_im, false,
+                )
+                .unwrap();
+                assert_eq!((w.rt_min, w.rt_max), (10.0, 30.0));
+                assert_eq!(w.pad_win.is_some(), keep_rt);
+                if let Some((lo, hi)) = &w.pad_win {
+                    assert_eq!((lo[0], hi[0]), (10.0, 15.0));
+                    assert_eq!((lo[2], hi[2]), (20.0, 30.0));
+                    assert!(lo[3] == f64::NEG_INFINITY && hi[3] == f64::INFINITY);
+                }
+                assert_eq!(w.centre_own[0], 1.0);
+                assert!(w.centre_own[1].is_nan());
+                assert_eq!(w.centre_own[2], 1.1);
+                assert_eq!(w.im_bounds.is_some(), keep_im);
+                if let Some((il, ih)) = &w.im_bounds {
+                    assert_eq!((il[0], ih[0]), (0.9f32, 1.1f32));
+                    assert_eq!((il[2], ih[2]), (1.0f32, 1.2f32));
+                }
+            }
+        }
+        // Absent `ex_cid` expands RT range to (-inf, +inf).
+        let mut ex_miss = ex_bits.clone();
+        bit_set(&mut ex_miss, 4);
+        let wm =
+            read_retrace_windows(f64_s, n_cand, &ex_miss, 3, false, false, false, false).unwrap();
+        assert_eq!((wm.rt_min, wm.rt_max), (f64::NEG_INFINITY, f64::INFINITY));
+
+        // 2. f32 table without IM columns.
+        let f32_p = dir.join("win_f32.parquet");
+        let f32_s = f32_p.to_str().unwrap();
+        write_table(
+            f32_s,
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 2]),
+                Col::F32("rt_lo".into(), vec![5.5, 8.25]),
+                Col::F32("rt_hi".into(), vec![12.0, 19.5]),
+            ],
+        )
+        .unwrap();
+        let w32 =
+            read_retrace_windows(f32_s, n_cand, &ex_bits, 2, false, false, true, false).unwrap();
+        assert_eq!((w32.rt_min, w32.rt_max), (5.5, 19.5));
+        assert!(w32.im_bounds.is_none());
+        assert!(w32.centre_own.iter().all(|v| v.is_nan()));
+
+        // 3. All-null IM columns clear `centre_own` and return `im_bounds = None`.
+        let null_im_p = dir.join("win_null_im.parquet");
+        let null_im_s = null_im_p.to_str().unwrap();
+        write_table(
+            null_im_s,
+            vec![
+                Col::U32("candidate_id".into(), vec![0, 2]),
+                Col::F64("rt_lo".into(), vec![1.0, 2.0]),
+                Col::F64("rt_hi".into(), vec![3.0, 4.0]),
+                Col::OptF64("im_lo".into(), vec![None, None]),
+                Col::OptF64("im_hi".into(), vec![None, None]),
+                Col::OptF64("im_pred_cal".into(), vec![Some(0.9), Some(1.0)]),
+            ],
+        )
+        .unwrap();
+        let wn = read_retrace_windows(null_im_s, n_cand, &ex_bits, 2, false, false, true, false)
+            .unwrap();
+        assert!(wn.im_bounds.is_none());
+        assert!(wn.centre_own.iter().all(|v| v.is_nan()));
+
+        // 4. NaN RT and IM bounds are rejected with row named.
+        let nan_rt_p = dir.join("win_nan_rt.parquet");
+        let nan_rt_s = nan_rt_p.to_str().unwrap();
+        write_table(
+            nan_rt_s,
+            vec![
+                Col::U32("candidate_id".into(), vec![0]),
+                Col::F64("rt_lo".into(), vec![f64::NAN]),
+                Col::F64("rt_hi".into(), vec![5.0]),
+            ],
+        )
+        .unwrap();
+        let err = read_retrace_windows(nan_rt_s, n_cand, &ex_bits, 1, false, false, false, false)
+            .err()
+            .expect("must reject NaN rt_lo")
+            .to_string();
+        assert!(err.contains("NaN RT bound"), "{err}");
+
+        let nan_im_p = dir.join("win_nan_im.parquet");
+        let nan_im_s = nan_im_p.to_str().unwrap();
+        write_table(
+            nan_im_s,
+            vec![
+                Col::U32("candidate_id".into(), vec![0]),
+                Col::F64("rt_lo".into(), vec![1.0]),
+                Col::F64("rt_hi".into(), vec![5.0]),
+                Col::OptF64("im_lo".into(), vec![Some(f64::NAN)]),
+                Col::OptF64("im_hi".into(), vec![Some(1.0)]),
+                Col::OptF64("im_pred_cal".into(), vec![Some(0.9)]),
+            ],
+        )
+        .unwrap();
+        let err = read_retrace_windows(nan_im_s, n_cand, &ex_bits, 1, false, false, true, false)
+            .err()
+            .expect("must reject NaN im_lo")
+            .to_string();
+        assert!(err.contains("NaN 1/K0 bound"), "{err}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn by_candidate_dense_fast_path_matches_scatter() {
+        let dir = std::env::temp_dir().join(format!("mumdia_dense_pmz_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (tag, cids, vals) in [
+            ("empty", vec![], vec![]),
+            (
+                "dense",
+                vec![0u32, 1, 2, 3],
+                vec![400.0, 500.0, 600.0, 700.0],
+            ),
+            ("unordered", vec![2u32, 0, 3], vec![600.0, 400.0, 700.0]),
+            ("duplicate", vec![0u32, 1, 1], vec![400.0, 500.0, 550.0]),
+        ] {
+            let p = dir.join(format!("{tag}.parquet"));
+            let ps = p.to_str().unwrap();
+            write_table(
+                ps,
+                vec![
+                    Col::U32("candidate_id".into(), cids.clone()),
+                    Col::F64("precursor_mz".into(), vals.clone()),
+                ],
+            )
+            .unwrap();
+            let tf = TableFile::open(ps).unwrap();
+            let (got_n, got_pmz) = load_pmz(&tf, cids.clone()).unwrap();
+            let want_n = cids.iter().map(|&c| c as usize + 1).max().unwrap_or(0);
+            let want_pmz = by_candidate(&cids, vals.into_iter(), want_n);
+            assert_eq!(got_n, want_n, "{tag}");
+            assert_eq!(
+                got_pmz.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                want_pmz.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "{tag}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn repick_prior_weight_applies_explicit_sigma_with_floors() {
+        // Inactive when both explicit prior sigmas are 0.
+        assert_eq!(repick_prior_weight(15.0, 0.0, Some(0.05), 0.0), 1.0);
+        // Positive RT prior sigma applies smoothly regardless of scale (no magic cutoff).
+        let w_wide = repick_prior_weight(60.0, 60.0, None, 0.0);
+        assert!(w_wide > REPICK_RT_PRIOR_FLOOR && w_wide < 1.0);
+        // Centered peak gets full weight 1.0.
+        assert!((repick_prior_weight(0.0, 2.0, Some(0.0), 0.008) - 1.0).abs() < 1e-12);
+        // Far-off peak decays smoothly to the non-zero floors (0.25 RT * 0.20 IM = 0.05).
+        let w_rt_far = repick_prior_weight(100.0, 2.0, None, 0.0);
+        assert!((w_rt_far - REPICK_RT_PRIOR_FLOOR).abs() < 1e-12);
+        let w_im_far = repick_prior_weight(0.0, 0.0, Some(1.0), 0.008);
+        assert!((REPICK_IM_PRIOR_FLOOR..REPICK_IM_PRIOR_FLOOR + 1e-4).contains(&w_im_far));
+        let w_both_far = repick_prior_weight(100.0, 2.0, Some(1.0), 0.008);
+        assert!(w_both_far >= REPICK_RT_PRIOR_FLOOR * REPICK_IM_PRIOR_FLOOR);
+        // Closer peak always beats a farther peak.
+        let w_near = repick_prior_weight(1.0, 2.0, Some(0.004), 0.008);
+        let w_mid = repick_prior_weight(6.0, 2.0, Some(0.016), 0.008);
+        assert!(w_near > w_mid && w_mid > w_both_far);
     }
 }

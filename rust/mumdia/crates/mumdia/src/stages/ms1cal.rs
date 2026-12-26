@@ -12,17 +12,241 @@
 //! an `observed_im` takes, over the same scans, the in-tolerance peak whose 1/K0 lies
 //! nearest it (`spectra::ms1_peak_near`, the rule extract's `ms1_apex_im` uses). Every other
 //! anchor, and every 3D run, keeps the most-intense rule.
+use std::collections::{hash_map::Entry, HashMap};
+
 use anyhow::Result;
 use mumdia_io::table::TableFile;
 
 use crate::calibrate::percentile;
-use crate::spectra::{load_ms1, Ms1Scan};
+use crate::spectra::{load_ms1_run, ms1_peak_near_slices, Ms1Run, Ms1Scan, ScanIm};
 
 /// Fewest anchors that still give a usable median.
 const MIN_ANCHORS: usize = 30;
 
 /// The window (ppm) each anchor's MS1 peak is searched in.
 const SEARCH_PPM: f64 = 15.0;
+
+#[derive(Clone, Copy)]
+struct SeedAnchor {
+    mz: f64,
+    rt: f64,
+    im: Option<f64>,
+}
+
+/// Decode only confident seed anchors (one per candidate, best-scoring row, first on a tie,
+/// in ascending seed row order) so every raw seed column is dropped before MS1 scanning.
+fn load_seed_anchors(seed_psms: &str, q_max: f64) -> Result<Vec<SeedAnchor>> {
+    let seed = TableFile::open(seed_psms)?;
+    // 1 B/row Vec<bool> instead of Vec<String> (24 B + heap alloc/row); identical NULL refusal.
+    let is_target = seed.str_eq("label", "target")?;
+    let q = seed.f64("spectrum_q")?;
+    let mz = seed.f64("precursor_mz")?;
+    let rt = seed.f64("observed_rt")?;
+    // 8 B/row Vec<f64> (NULL -> NaN) instead of 16 B/row Vec<Option<f64>>; filtered by is_finite().
+    let obs_im: Option<Vec<f64>> = if seed.has_column("observed_im") {
+        Some(seed.f64("observed_im")?)
+    } else {
+        None
+    };
+    // A precursor m/z of 0 has no ppm error (0 / 0).
+    let confident = |i: usize| {
+        is_target[i] && q[i] < q_max && mz[i].is_finite() && mz[i] > 0.0 && rt[i].is_finite()
+    };
+    // One anchor per candidate, its best-scoring row (the first on a tie), in seed order. The
+    // seed search writes one row per candidate already; a table that holds a candidate once
+    // per spectrum would otherwise reach `MIN_ANCHORS` on one abundant peptide and take the
+    // median of its error alone. A table without the columns keeps every row.
+    let rows: Vec<usize> = if seed.has_column("candidate_id") {
+        let cid = seed.u32("candidate_id")?;
+        let score: Option<Vec<f64>> = if seed.has_column("score") {
+            Some(seed.f64("score")?)
+        } else {
+            None
+        };
+        let s = |i: usize| score.as_ref().map_or(0.0, |v| v[i]);
+        let mut best: HashMap<u32, usize> = HashMap::new();
+        for i in (0..seed.nrows).filter(|&i| confident(i)) {
+            match best.entry(cid[i]) {
+                Entry::Vacant(e) => {
+                    e.insert(i);
+                }
+                Entry::Occupied(mut e) => {
+                    let j = *e.get();
+                    let si = s(i);
+                    let sj = s(j);
+                    // A score that is not a number never replaces one that is; a finite score
+                    // replaces a NaN or a smaller score; ties keep the first row seen.
+                    if !si.is_nan() && (sj.is_nan() || si > sj) {
+                        e.insert(i);
+                    }
+                }
+            }
+        }
+        let mut rows: Vec<usize> = best.into_values().collect();
+        rows.sort_unstable();
+        rows
+    } else {
+        (0..seed.nrows).filter(|&i| confident(i)).collect()
+    };
+    // A 1/K0 that is not a number (or NULL) is none: the most-intense rule, not the first
+    // peak in the window (every distance from NaN compares false).
+    Ok(rows
+        .into_iter()
+        .map(|i| SeedAnchor {
+            mz: mz[i],
+            rt: rt[i],
+            im: obs_im.as_ref().map(|v| v[i]).filter(|x| x.is_finite()),
+        })
+        .collect())
+}
+
+trait Ms1Source {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn mz(&self, i: usize) -> &[f32];
+    fn intensity(&self, i: usize) -> &[f32];
+    fn im(&self, i: usize) -> Option<ScanIm<'_>>;
+}
+
+impl Ms1Source for [Ms1Scan] {
+    #[inline]
+    fn len(&self) -> usize {
+        <[Ms1Scan]>::len(self)
+    }
+    #[inline]
+    fn mz(&self, i: usize) -> &[f32] {
+        &self[i].mz
+    }
+    #[inline]
+    fn intensity(&self, i: usize) -> &[f32] {
+        &self[i].intensity
+    }
+    #[inline]
+    fn im(&self, i: usize) -> Option<ScanIm<'_>> {
+        self[i].im.as_deref().map(ScanIm::F32)
+    }
+}
+
+impl Ms1Source for Ms1Run {
+    #[inline]
+    fn len(&self) -> usize {
+        Ms1Run::len(self)
+    }
+    #[inline]
+    fn mz(&self, i: usize) -> &[f32] {
+        Ms1Run::mz(self, i)
+    }
+    #[inline]
+    fn intensity(&self, i: usize) -> &[f32] {
+        Ms1Run::intensity(self, i)
+    }
+    #[inline]
+    fn im(&self, i: usize) -> Option<ScanIm<'_>> {
+        Ms1Run::im(self, i)
+    }
+}
+
+fn compute_anchor_errors<S: Ms1Source + ?Sized>(
+    anchors: &[SeedAnchor],
+    ms1: &S,
+    rts: &[f64],
+    search_ppm: f64,
+) -> Option<Vec<AnchorError>> {
+    if anchors.len() < MIN_ANCHORS || ms1.is_empty() {
+        return None;
+    }
+    let mut ppm = Vec::with_capacity(anchors.len());
+    for &anchor in anchors {
+        let (m, r, im) = (anchor.mz, anchor.rt, anchor.im);
+        let j = rts.partition_point(|&x| x < r).min(rts.len() - 1);
+        let j = if j > 0 && (r - rts[j - 1]).abs() < (rts[j] - r).abs() {
+            j - 1
+        } else {
+            j
+        };
+        let scan_range = j.saturating_sub(1)..=(j + 1).min(ms1.len() - 1);
+        // 4D: the in-tolerance peak nearest the anchor's 1/K0 over the same scans, the
+        // first scan winning a tie, as the most-intense rule below lets the first win.
+        if let Some(im_val) = im.filter(|_| scan_range.clone().any(|si| ms1.im(si).is_some())) {
+            let mut best: Option<(f64, f64)> = None; // (1/K0 distance, observed m/z)
+            for si in scan_range {
+                let Some(sim) = ms1.im(si) else {
+                    continue;
+                };
+                let smz = ms1.mz(si);
+                let sint = ms1.intensity(si);
+                let Some(k) =
+                    ms1_peak_near_slices(smz, sint, Some(sim), m, search_ppm, Some(im_val))
+                else {
+                    continue;
+                };
+                let d = (sim.get(k) as f64 - im_val).abs();
+                if best.is_none_or(|(b, _)| d < b) {
+                    best = Some((d, smz[k] as f64));
+                }
+            }
+            if let Some((_, obs)) = best {
+                ppm.push(AnchorError {
+                    mz: m,
+                    rt: r,
+                    ppm: (obs - m) / m * 1e6,
+                });
+            }
+            continue;
+        }
+        let (lo, hi) = (m * (1.0 - search_ppm * 1e-6), m * (1.0 + search_ppm * 1e-6));
+        let mut best: Option<(f32, f64)> = None;
+        for si in scan_range {
+            let smz = ms1.mz(si);
+            let sint = ms1.intensity(si);
+            let mut i = smz.partition_point(|&x| (x as f64) < lo);
+            while i < smz.len() && (smz[i] as f64) <= hi {
+                // A peak without a positive intensity is no signal, and one that is not a
+                // number, taken first, would keep every later peak out.
+                let it = sint[i];
+                if it.is_finite() && it > 0.0 && best.is_none_or(|(b, _)| it > b) {
+                    best = Some((it, smz[i] as f64));
+                }
+                i += 1;
+            }
+        }
+        if let Some((_, obs)) = best {
+            ppm.push(AnchorError {
+                mz: m,
+                rt: r,
+                ppm: (obs - m) / m * 1e6,
+            });
+        }
+    }
+    if ppm.len() < MIN_ANCHORS {
+        return None;
+    }
+    Some(ppm)
+}
+
+fn apply_estimate(
+    cfg: &mumdia_core::config::ExtractConfig,
+    est: Option<(f64, usize)>,
+) -> mumdia_core::config::ExtractConfig {
+    let mut out = cfg.clone();
+    match est {
+        Some((off, n)) => {
+            tracing::info!(
+                ms1_ppm_offset = off,
+                anchors = n,
+                "extract: MS1 mass offset learned from the seed"
+            );
+            out.ms1_ppm_offset = off;
+        }
+        None => tracing::warn!(
+            "extract: too few seed anchors with an MS1 peak; MS1 offset left at {}",
+            cfg.ms1_ppm_offset
+        ),
+    }
+    out
+}
 
 /// `(offset_ppm, anchors used)`, or `None` with fewer than `MIN_ANCHORS` anchors.
 pub fn estimate(
@@ -35,6 +259,21 @@ pub fn estimate(
         let ppm: Vec<f64> = e.iter().map(|a| a.ppm).collect();
         (percentile(&ppm, 0.5), ppm.len())
     }))
+}
+
+/// [`estimate`] over a flat [`Ms1Run`] (`DIAPASEF-18`).
+pub fn estimate_run(
+    seed_psms: &str,
+    ms1: &Ms1Run,
+    q_max: f64,
+    search_ppm: f64,
+) -> Result<Option<(f64, usize)>> {
+    Ok(
+        anchor_errors_run(seed_psms, ms1, q_max, search_ppm)?.map(|e| {
+            let ppm: Vec<f64> = e.iter().map(|a| a.ppm).collect();
+            (percentile(&ppm, 0.5), ppm.len())
+        }),
+    )
 }
 
 /// One anchor's MS1 error: its precursor m/z, its observed retention time and the signed ppm
@@ -54,127 +293,28 @@ pub fn anchor_errors(
     q_max: f64,
     search_ppm: f64,
 ) -> Result<Option<Vec<AnchorError>>> {
-    let seed = TableFile::open(seed_psms)?;
-    let label = seed.str("label")?;
-    let q = seed.f64("spectrum_q")?;
-    let mz = seed.f64("precursor_mz")?;
-    let rt = seed.f64("observed_rt")?;
-    // The seed's apex 1/K0 (seed v2), read only when the seed has it: a 3D seed has none.
-    let obs_im: Option<Vec<Option<f64>>> = if seed.has_column("observed_im") {
-        Some(seed.opt_f64("observed_im")?)
-    } else {
-        None
-    };
-    // A precursor m/z of 0 has no ppm error (0 / 0).
-    let confident = |i: usize| {
-        label[i] == "target"
-            && q[i] < q_max
-            && mz[i].is_finite()
-            && mz[i] > 0.0
-            && rt[i].is_finite()
-    };
-    // One anchor per candidate, its best-scoring row (the first on a tie), in seed order. The
-    // seed search writes one row per candidate already; a table that holds a candidate once
-    // per spectrum would otherwise reach `MIN_ANCHORS` on one abundant peptide and take the
-    // median of its error alone. A table without the columns keeps every row.
-    let rows: Vec<usize> = if seed.has_column("candidate_id") {
-        let cid = seed.u32("candidate_id")?;
-        let score: Option<Vec<f64>> = if seed.has_column("score") {
-            Some(seed.f64("score")?)
-        } else {
-            None
-        };
-        // A score that is not a number never replaces one that is.
-        let s = |i: usize| score.as_ref().map_or(0.0, |v| v[i]);
-        let mut best: std::collections::BTreeMap<u32, usize> = Default::default();
-        for i in (0..seed.nrows).filter(|&i| confident(i)) {
-            match best.get(&cid[i]) {
-                Some(&j) if s(i).is_nan() || s(i) <= s(j) => {}
-                _ => {
-                    best.insert(cid[i], i);
-                }
-            }
-        }
-        let mut rows: Vec<usize> = best.into_values().collect();
-        rows.sort_unstable();
-        rows
-    } else {
-        (0..seed.nrows).filter(|&i| confident(i)).collect()
-    };
-    // A 1/K0 that is not a number is none: the most-intense rule, not the first peak in
-    // the window (every distance from it compares false).
-    let anchors: Vec<(f64, f64, Option<f64>)> = rows
-        .into_iter()
-        .map(|i| {
-            let im = obs_im.as_ref().and_then(|v| v[i]).filter(|x| x.is_finite());
-            (mz[i], rt[i], im)
-        })
-        .collect();
-    if anchors.len() < MIN_ANCHORS {
-        return Ok(None);
-    }
-    if ms1.is_empty() {
+    let anchors = load_seed_anchors(seed_psms, q_max)?;
+    if anchors.len() < MIN_ANCHORS || ms1.is_empty() {
         return Ok(None);
     }
     let rts: Vec<f64> = ms1.iter().map(|s| s.rt_seconds).collect();
-    let mut ppm = Vec::with_capacity(anchors.len());
-    for &(m, r, im) in &anchors {
-        let j = rts.partition_point(|&x| x < r).min(rts.len() - 1);
-        let j = if j > 0 && (r - rts[j - 1]).abs() < (rts[j] - r).abs() {
-            j - 1
-        } else {
-            j
-        };
-        let scans = &ms1[j.saturating_sub(1)..=(j + 1).min(ms1.len() - 1)];
-        // 4D: the in-tolerance peak nearest the anchor's 1/K0 over the same scans, the
-        // first scan winning a tie, as the most-intense rule below lets the first win.
-        if let Some(im) = im.filter(|_| scans.iter().any(|s| s.im.is_some())) {
-            let mut best: Option<(f64, f64)> = None; // (1/K0 distance, observed m/z)
-            for s in scans {
-                let Some(k) = crate::spectra::ms1_peak_near(s, m, search_ppm, Some(im)) else {
-                    continue;
-                };
-                let d = (s.im.as_ref().expect("ms1_peak_near needs 1/K0")[k] as f64 - im).abs();
-                if best.is_none_or(|(b, _)| d < b) {
-                    best = Some((d, s.mz[k] as f64));
-                }
-            }
-            if let Some((_, obs)) = best {
-                ppm.push(AnchorError {
-                    mz: m,
-                    rt: r,
-                    ppm: (obs - m) / m * 1e6,
-                });
-            }
-            continue;
-        }
-        let (lo, hi) = (m * (1.0 - search_ppm * 1e-6), m * (1.0 + search_ppm * 1e-6));
-        let mut best: Option<(f32, f64)> = None;
-        for s in scans {
-            let a = s.mz.partition_point(|&x| (x as f64) < lo);
-            let mut i = a;
-            while i < s.mz.len() && (s.mz[i] as f64) <= hi {
-                // A peak without a positive intensity is no signal, and one that is not a
-                // number, taken first, would keep every later peak out.
-                let it = s.intensity[i];
-                if it.is_finite() && it > 0.0 && best.is_none_or(|(b, _)| it > b) {
-                    best = Some((it, s.mz[i] as f64));
-                }
-                i += 1;
-            }
-        }
-        if let Some((_, obs)) = best {
-            ppm.push(AnchorError {
-                mz: m,
-                rt: r,
-                ppm: (obs - m) / m * 1e6,
-            });
-        }
-    }
-    if ppm.len() < MIN_ANCHORS {
-        return Ok(None);
-    }
-    Ok(Some(ppm))
+    Ok(compute_anchor_errors(&anchors, ms1, &rts, search_ppm))
+}
+
+/// [`anchor_errors`] over a flat [`Ms1Run`], reusing `ms1.rt_seconds()` zero-copy.
+pub fn anchor_errors_run(
+    seed_psms: &str,
+    ms1: &Ms1Run,
+    q_max: f64,
+    search_ppm: f64,
+) -> Result<Option<Vec<AnchorError>>> {
+    let anchors = load_seed_anchors(seed_psms, q_max)?;
+    Ok(compute_anchor_errors(
+        &anchors,
+        ms1,
+        ms1.rt_seconds(),
+        search_ppm,
+    ))
 }
 
 /// `cfg` with `ms1_ppm_offset` learned from `seed_psms` when `ms1_calibrate` is set; `cfg`
@@ -186,10 +326,7 @@ pub fn extract_cfg(
     ms1_path: &str,
     q_max: f64,
 ) -> Result<mumdia_core::config::ExtractConfig> {
-    if !cfg.ms1_calibrate.is_on() {
-        return Ok(cfg.clone());
-    }
-    extract_cfg_scans(cfg, seed_psms, &load_ms1(ms1_path)?, q_max)
+    extract_cfg_with_run(cfg, seed_psms, ms1_path, q_max).map(|(c, _)| c)
 }
 
 /// [`extract_cfg`] on MS1 scans the caller has decoded already: the grouped run learns the
@@ -200,30 +337,54 @@ pub fn extract_cfg_scans(
     ms1: &[Ms1Scan],
     q_max: f64,
 ) -> Result<mumdia_core::config::ExtractConfig> {
-    let mut out = cfg.clone();
     if !cfg.ms1_calibrate.is_on() {
-        return Ok(out);
+        return Ok(cfg.clone());
     }
-    match estimate(seed_psms, ms1, q_max, SEARCH_PPM)? {
-        Some((off, n)) => {
-            tracing::info!(
-                ms1_ppm_offset = off,
-                anchors = n,
-                "extract: MS1 mass offset learned from the seed"
-            );
-            out.ms1_ppm_offset = off;
-        }
-        None => tracing::warn!(
-            "extract: too few seed anchors with an MS1 peak; MS1 offset left at {}",
-            cfg.ms1_ppm_offset
-        ),
+    Ok(apply_estimate(
+        cfg,
+        estimate(seed_psms, ms1, q_max, SEARCH_PPM)?,
+    ))
+}
+
+/// [`extract_cfg`] on a flat [`Ms1Run`] the caller has decoded already (`DIAPASEF-18`).
+pub fn extract_cfg_run(
+    cfg: &mumdia_core::config::ExtractConfig,
+    seed_psms: &str,
+    ms1: &Ms1Run,
+    q_max: f64,
+) -> Result<mumdia_core::config::ExtractConfig> {
+    if !cfg.ms1_calibrate.is_on() {
+        return Ok(cfg.clone());
     }
-    Ok(out)
+    Ok(apply_estimate(
+        cfg,
+        estimate_run(seed_psms, ms1, q_max, SEARCH_PPM)?,
+    ))
+}
+
+/// [`extract_cfg`] returning the decoded [`Ms1Run`] alongside the calibrated config so
+/// callers can hand the flat run directly to extraction without decoding MS1 twice. Returns
+/// `(cfg.clone(), None)` without opening `ms1_path` when `ms1_calibrate` is off, and
+/// `(_, None)` when the MS1 table has zero scans.
+pub fn extract_cfg_with_run(
+    cfg: &mumdia_core::config::ExtractConfig,
+    seed_psms: &str,
+    ms1_path: &str,
+    q_max: f64,
+) -> Result<(mumdia_core::config::ExtractConfig, Option<Ms1Run>)> {
+    if !cfg.ms1_calibrate.is_on() {
+        return Ok((cfg.clone(), None));
+    }
+    let ms1 = load_ms1_run(ms1_path)?;
+    let out = extract_cfg_run(cfg, seed_psms, &ms1, q_max)?;
+    Ok((out, (!ms1.is_empty()).then_some(ms1)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spectra::load_ms1;
+    use mumdia_core::config::{ExtractConfig, Ms1Calibrate};
     use mumdia_io::table::{write_table, Col};
 
     fn scratch(name: &str) -> String {
@@ -388,5 +549,305 @@ mod tests {
             .iter()
             .all(|a| a.ppm.is_finite() && (a.ppm - 2.0).abs() < 0.1));
         assert_eq!(e.iter().map(|a| a.rt).collect::<Vec<_>>(), rt);
+    }
+
+    fn anchor_bits(v: Option<Vec<AnchorError>>) -> Option<Vec<(u64, u64, u64)>> {
+        v.map(|xs| {
+            xs.into_iter()
+                .map(|a| (a.mz.to_bits(), a.rt.to_bits(), a.ppm.to_bits()))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn ms1_run_calibration_and_extract_cfg_with_run_match_scan_path_bit_for_bit() {
+        let n = 40usize;
+        let mz: Vec<f64> = (0..n).map(|i| 500.0 + i as f64 * 7.0).collect();
+        let rt: Vec<f64> = (0..n).map(|i| 100.0 + i as f64 * 10.0).collect();
+        let im: Vec<f64> = (0..n).map(|i| 0.8 + i as f64 * 0.005).collect();
+        let at = |m: f64, ppm: f64| (m * (1.0 + ppm * 1e-6)) as f32;
+        let mzs: Vec<Vec<f32>> = (0..n)
+            .map(|i| vec![at(mz[i], 2.0), at(mz[i], 6.0)])
+            .collect();
+        let ints: Vec<Vec<f32>> = vec![vec![10.0, 1000.0]; n];
+        let ims: Vec<Vec<f32>> = (0..n)
+            .map(|i| vec![im[i] as f32, im[i] as f32 + 0.2])
+            .collect();
+        let write_ms1 = |name: &str, with_im: bool, empty: bool| {
+            let path = scratch(name);
+            let k = if empty { 0 } else { n };
+            let mut cols = vec![
+                Col::U32("scan_index".into(), (0..k as u32).collect()),
+                Col::F64("rt_seconds".into(), rt[..k].to_vec()),
+                Col::LargeListF32("mz".into(), mzs[..k].to_vec()),
+                Col::LargeListF32("intensity".into(), ints[..k].to_vec()),
+            ];
+            if with_im {
+                cols.push(Col::LargeListF32("im".into(), ims[..k].to_vec()));
+            }
+            write_table(&path, cols).unwrap();
+            path
+        };
+        let ms1_3d_path = write_ms1("run_ms1_3d.parquet", false, false);
+        let ms1_4d_path = write_ms1("run_ms1_4d.parquet", true, false);
+        let ms1_empty_path = write_ms1("run_ms1_empty.parquet", true, true);
+        let ms1_3d = load_ms1(&ms1_3d_path).unwrap();
+        let ms1_4d = load_ms1(&ms1_4d_path).unwrap();
+        let run_3d = load_ms1_run(&ms1_3d_path).unwrap();
+        let run_4d = load_ms1_run(&ms1_4d_path).unwrap();
+
+        let seed3 = scratch("run_seed3.parquet");
+        write_table(
+            &seed3,
+            vec![
+                Col::Str("label".into(), vec!["target".to_string(); n]),
+                Col::F64("spectrum_q".into(), vec![0.001; n]),
+                Col::F64("precursor_mz".into(), mz.clone()),
+                Col::F64("observed_rt".into(), rt.clone()),
+            ],
+        )
+        .unwrap();
+        // 4D seed mixing finite observed_im, NULL, NaN, and +inf plus duplicate candidate_ids
+        // covering NaN->finite, finite->NaN, and tie score cases.
+        let mut cid: Vec<u32> = (0..n as u32).collect();
+        let mut smz = mz.clone();
+        let mut srt = rt.clone();
+        let mut sim: Vec<Option<f64>> = (0..n)
+            .map(|i| match i % 7 {
+                0 => None,
+                1 => Some(f64::NAN),
+                2 => Some(f64::INFINITY),
+                _ => Some(im[i]),
+            })
+            .collect();
+        let mut sscore: Vec<f64> = (0..n)
+            .map(|i| if i.is_multiple_of(5) { f64::NAN } else { 2.0 })
+            .collect();
+        // Duplicate rows: finite replaces NaN for i % 5 == 0; NaN never replaces finite; ties keep first.
+        for i in 0..n {
+            cid.push(i as u32);
+            smz.push(mz[i]);
+            srt.push(if i.is_multiple_of(5) {
+                rt[i]
+            } else {
+                rt[i] + 5000.0
+            });
+            sim.push(Some(im[i]));
+            sscore.push(if i.is_multiple_of(5) {
+                3.0
+            } else if i % 5 == 1 {
+                f64::NAN
+            } else {
+                2.0
+            });
+        }
+        let rows = cid.len();
+        let seed4 = scratch("run_seed4.parquet");
+        write_table(
+            &seed4,
+            vec![
+                Col::U32("candidate_id".into(), cid),
+                Col::Str("label".into(), vec!["target".to_string(); rows]),
+                Col::F64("spectrum_q".into(), vec![0.001; rows]),
+                Col::F64("precursor_mz".into(), smz),
+                Col::F64("observed_rt".into(), srt),
+                Col::OptF64("observed_im".into(), sim),
+                Col::F64("score".into(), sscore),
+            ],
+        )
+        .unwrap();
+
+        let cfg_off = ExtractConfig {
+            ms1_calibrate: Ms1Calibrate::Off,
+            ms1_ppm_offset: 1.25,
+            ..ExtractConfig::default()
+        };
+        let cfg_on = ExtractConfig {
+            ms1_calibrate: Ms1Calibrate::Offset,
+            ms1_ppm_offset: 1.25,
+            ..ExtractConfig::default()
+        };
+
+        for (ms1_path, ms1_scans, ms1_run) in [
+            (&ms1_3d_path, &ms1_3d, &run_3d),
+            (&ms1_4d_path, &ms1_4d, &run_4d),
+        ] {
+            for seed_path in [&seed3, &seed4] {
+                let want_e = anchor_errors(seed_path, ms1_scans, 0.01, 15.0).unwrap();
+                let got_e = anchor_errors_run(seed_path, ms1_run, 0.01, 15.0).unwrap();
+                assert_eq!(anchor_bits(got_e), anchor_bits(want_e));
+
+                let want_est = estimate(seed_path, ms1_scans, 0.01, 15.0).unwrap();
+                let got_est = estimate_run(seed_path, ms1_run, 0.01, 15.0).unwrap();
+                assert_eq!(
+                    got_est.map(|(v, c)| (v.to_bits(), c)),
+                    want_est.map(|(v, c)| (v.to_bits(), c))
+                );
+
+                let c_scans = extract_cfg_scans(&cfg_on, seed_path, ms1_scans, 0.01).unwrap();
+                let c_run = extract_cfg_run(&cfg_on, seed_path, ms1_run, 0.01).unwrap();
+                let c_path = extract_cfg(&cfg_on, seed_path, ms1_path, 0.01).unwrap();
+                assert_eq!(
+                    c_run.ms1_ppm_offset.to_bits(),
+                    c_scans.ms1_ppm_offset.to_bits()
+                );
+                assert_eq!(
+                    c_path.ms1_ppm_offset.to_bits(),
+                    c_scans.ms1_ppm_offset.to_bits()
+                );
+
+                let (c_with, returned) =
+                    extract_cfg_with_run(&cfg_on, seed_path, ms1_path, 0.01).unwrap();
+                assert_eq!(
+                    c_with.ms1_ppm_offset.to_bits(),
+                    c_scans.ms1_ppm_offset.to_bits()
+                );
+                let returned = returned.expect("non-empty MS1 returns Ms1Run");
+                assert_eq!(returned.len(), ms1_run.len());
+                assert_eq!(returned.total_peaks(), ms1_run.total_peaks());
+            }
+        }
+
+        // Off mode must not open ms1_path at all.
+        let missing = scratch("does_not_exist_ms1.parquet");
+        let (off_cfg, off_run) = extract_cfg_with_run(&cfg_off, &seed3, &missing, 0.01).unwrap();
+        assert_eq!(
+            off_cfg.ms1_ppm_offset.to_bits(),
+            cfg_off.ms1_ppm_offset.to_bits()
+        );
+        assert!(off_run.is_none());
+        assert_eq!(
+            extract_cfg_run(&cfg_off, &seed3, &run_3d, 0.01)
+                .unwrap()
+                .ms1_ppm_offset
+                .to_bits(),
+            cfg_off.ms1_ppm_offset.to_bits()
+        );
+
+        // Empty MS1 returns unchanged config and None.
+        let (empty_cfg, empty_run) =
+            extract_cfg_with_run(&cfg_on, &seed3, &ms1_empty_path, 0.01).unwrap();
+        assert_eq!(
+            empty_cfg.ms1_ppm_offset.to_bits(),
+            cfg_on.ms1_ppm_offset.to_bits()
+        );
+        assert!(empty_run.is_none());
+    }
+
+    #[test]
+    fn nan_score_is_replaced_by_finite_score_and_never_replaces_one() {
+        let n = 35usize;
+        let mz: Vec<f64> = (0..n).map(|i| 500.0 + i as f64 * 7.0).collect();
+        let rt: Vec<f64> = (0..n).map(|i| 100.0 + i as f64 * 10.0).collect();
+        let at = |m: f64, ppm: f64| (m * (1.0 + ppm * 1e-6)) as f32;
+        let ms1_path = scratch("nan_cases_ms1.parquet");
+        write_table(
+            &ms1_path,
+            vec![
+                Col::U32("scan_index".into(), (0..n as u32).collect()),
+                Col::F64("rt_seconds".into(), rt.clone()),
+                Col::LargeListF32("mz".into(), (0..n).map(|i| vec![at(mz[i], 2.0)]).collect()),
+                Col::LargeListF32("intensity".into(), vec![vec![100.0]; n]),
+            ],
+        )
+        .unwrap();
+        let ms1 = load_ms1_run(&ms1_path).unwrap();
+
+        // Five candidates cover every score-replacement transition; candidates 5..n fill MIN_ANCHORS.
+        // Expected winning row RT offset relative to rt[c]:
+        //   0: NaN -> NaN         => keeps first (0.0)
+        //   1: NaN -> finite      => replaces with second (if matched -> 2.0, else 0.0)
+        //   2: finite -> NaN      => keeps first (0.0)
+        //   3: equal finite tie   => keeps first (0.0)
+        //   4: lower -> higher    => replaces with second
+        // Give each candidate two MS1 peaks by encoding the row choice as +0 s (scan i) vs
+        // +1 s (still nearest scan i, exact rt recorded in AnchorError::rt).
+        let mut cid = Vec::new();
+        let mut smz = Vec::new();
+        let mut srt = Vec::new();
+        let mut sscore = Vec::new();
+        let mut expected_rt = Vec::with_capacity(n);
+        for i in 0..n {
+            match i {
+                0 => {
+                    cid.extend([0u32, 0u32]);
+                    smz.extend([mz[i], mz[i]]);
+                    srt.extend([rt[i], rt[i] + 1.0]);
+                    sscore.extend([f64::NAN, f64::NAN]);
+                    expected_rt.push(rt[i]);
+                }
+                1 => {
+                    cid.extend([1u32, 1u32]);
+                    smz.extend([mz[i], mz[i]]);
+                    srt.extend([rt[i], rt[i] + 1.0]);
+                    sscore.extend([f64::NAN, 1.0]);
+                    expected_rt.push(rt[i] + 1.0);
+                }
+                2 => {
+                    cid.extend([2u32, 2u32]);
+                    smz.extend([mz[i], mz[i]]);
+                    srt.extend([rt[i], rt[i] + 1.0]);
+                    sscore.extend([1.0, f64::NAN]);
+                    expected_rt.push(rt[i]);
+                }
+                3 => {
+                    cid.extend([3u32, 3u32]);
+                    smz.extend([mz[i], mz[i]]);
+                    srt.extend([rt[i], rt[i] + 1.0]);
+                    sscore.extend([5.0, 5.0]);
+                    expected_rt.push(rt[i]);
+                }
+                4 => {
+                    cid.extend([4u32, 4u32]);
+                    smz.extend([mz[i], mz[i]]);
+                    srt.extend([rt[i], rt[i] + 1.0]);
+                    sscore.extend([5.0, 6.0]);
+                    expected_rt.push(rt[i] + 1.0);
+                }
+                _ => {
+                    cid.push(i as u32);
+                    smz.push(mz[i]);
+                    srt.push(rt[i]);
+                    sscore.push(1.0);
+                    expected_rt.push(rt[i]);
+                }
+            }
+        }
+        let rows = cid.len();
+        let seed_path = scratch("nan_cases_seed.parquet");
+        write_table(
+            &seed_path,
+            vec![
+                Col::U32("candidate_id".into(), cid.clone()),
+                Col::Str("label".into(), vec!["target".to_string(); rows]),
+                Col::F64("spectrum_q".into(), vec![0.001; rows]),
+                Col::F64("precursor_mz".into(), smz),
+                Col::F64("observed_rt".into(), srt.clone()),
+                Col::F64("score".into(), sscore.clone()),
+            ],
+        )
+        .unwrap();
+
+        // Cross-check against the exact prior BTreeMap selection rule.
+        let mut ref_best: std::collections::BTreeMap<u32, usize> = Default::default();
+        for i in 0..rows {
+            match ref_best.get(&cid[i]) {
+                Some(&j) if sscore[i].is_nan() || sscore[i] <= sscore[j] => {}
+                _ => {
+                    ref_best.insert(cid[i], i);
+                }
+            }
+        }
+        let mut ref_rows: Vec<usize> = ref_best.into_values().collect();
+        ref_rows.sort_unstable();
+        let ref_rts: Vec<u64> = ref_rows.into_iter().map(|i| srt[i].to_bits()).collect();
+
+        let got = anchor_errors_run(&seed_path, &ms1, 0.01, 15.0)
+            .unwrap()
+            .unwrap();
+        let got_rts: Vec<u64> = got.iter().map(|a| a.rt.to_bits()).collect();
+        let want_rts: Vec<u64> = expected_rt.iter().map(|r| r.to_bits()).collect();
+        assert_eq!(got_rts, want_rts);
+        assert_eq!(got_rts, ref_rts);
     }
 }

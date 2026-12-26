@@ -731,7 +731,7 @@ Options:
           `quant.q1_fragments`: the run's psms_extracted v6 (`extract.q1_fragments`), whose per-fragment Q1 decisions select the fragments and whose report records the Q1 model. Required with the key on, read only then
 
       --spectra-ms2 <SPECTRA_MS2>
-          `quant.q1_fragments` / `quant.q1_cycle_halfwidth`: the run's spectra_ms2 (v3 records the Q1 step and cycle of every sample). Required with either key on, read only then
+          `quant.q1_fragments` / `quant.q1_cycle_halfwidth`: the run's spectra_ms2 (v3 records the Q1 step and cycle of every sample). Required with either key on, read only then. Also required, and read, under `quant.trace_tol_scale` above 1 (any version)
 
       --pattern-fragments <PATTERN_FRAGMENTS>
           `quant.pattern_source = predicted` (the default) or `blend`: a library fragments table (`candidate_id`, `name`, `predicted_intensity`) whose intensity replaces, or is blended with, each chromatogram row's for the same candidate and fragment name; a row without a match keeps its own. `run-experiment` passes the second pass's `second_pass/library/lib_fragments_predicted.parquet`. Give it to every pass of the cross-run step (`--export-cross-run` and `--cross-run-from`). Refused under `quant.pattern_source = extracted`
@@ -953,14 +953,18 @@ Usage: mumdia peak-census [OPTIONS] --mzml <MZML>
 
 Options:
       --mzml <MZML>
+          Input mzML (or vendor file in full peak-census mode). May be repeated with `--isolation-only` to probe several mzML files in one invocation
 
       --max-spectra <MAX_SPECTRA>
-          Stop after this many spectra from the head of the file (0 = all); for a diaPASEF `.d`, this many frames
+          Stop after this many spectra from the head of the file (0 = all in full mode; defaults to 10,000 in `--isolation-only` mode); for a diaPASEF `.d`, this many frames
 
           [default: 0]
 
       --config <CONFIG>
-          Configuration file, read for `convert.*` so a vendor file can be converted the same way `run` converts it
+          Configuration file, read for `convert.*` so a vendor file can be converted the same way `run` converts it (ignored with `--isolation-only`)
+
+      --isolation-only
+          Fast head-only isolation census (`stages::convert::census_of_head`): skips the mzML offset index and peak decoding on ordinary DIA files, accepts multiple `--mzml` arguments, and prints a JSON array of `{path, isolation, error}` objects in input order
 ```
 
 Plus the 7 repeated flags removed above: see "Global flags".

@@ -524,6 +524,150 @@ fn pooling_refuses_a_search_with_an_unfinished_band_and_names_it() {
 }
 
 #[test]
+fn peak_census_cli_accepts_single_file_and_batched_isolation_only() {
+    let single = Cli::parse_from(["mumdia", "peak-census", "--mzml", "a.mzML"]);
+    match single.cmd {
+        Cmd::PeakCensus {
+            mzml,
+            max_spectra,
+            config,
+            isolation_only,
+        } => {
+            assert_eq!(mzml, vec!["a.mzML"]);
+            assert_eq!(max_spectra, 0);
+            assert!(config.is_none());
+            assert!(!isolation_only);
+        }
+        _ => panic!("expected Cmd::PeakCensus"),
+    }
+
+    let batch = Cli::parse_from([
+        "mumdia",
+        "peak-census",
+        "--isolation-only",
+        "--max-spectra",
+        "10000",
+        "--mzml",
+        "a.mzML",
+        "--mzml",
+        "b.mzML",
+    ]);
+    match batch.cmd {
+        Cmd::PeakCensus {
+            mzml,
+            max_spectra,
+            config,
+            isolation_only,
+        } => {
+            assert_eq!(mzml, vec!["a.mzML", "b.mzML"]);
+            assert_eq!(max_spectra, 10_000);
+            assert!(config.is_none());
+            assert!(isolation_only);
+        }
+        _ => panic!("expected Cmd::PeakCensus"),
+    }
+
+    assert!(Cli::try_parse_from(["mumdia", "peak-census", "--isolation-only"]).is_err());
+}
+
+#[test]
+fn isolation_census_batch_probes_valid_missing_and_corrupt_files_in_order() {
+    let root = std::env::temp_dir().join(format!(
+        "mumdia_isolation_census_cli_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let valid = root.join("valid.mzML");
+    let missing = root.join("missing.mzML");
+    let corrupt = root.join("corrupt.mzML");
+    let valid_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">
+  <cvList count="1">
+    <cv id="MS" fullName="Proteomics Standards Initiative Mass Spectrometry Ontology" version="4.1.0" URI="https://raw.githubusercontent.com/HUPO-PSI/psi-ms-CV/master/psi-ms.obo"/>
+  </cvList>
+  <fileDescription>
+    <fileContent>
+      <cvParam cvRef="MS" accession="MS:1000580" name="MSn spectrum"/>
+    </fileContent>
+  </fileDescription>
+  <run id="test">
+    <spectrumList count="1">
+      <spectrum index="0" id="scan=1" defaultArrayLength="0">
+        <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="2"/>
+        <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum"/>
+        <scanList count="1">
+          <scan>
+            <cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="1.0" unitCvRef="UO" unitAccession="UO:0000031" unitName="minute"/>
+          </scan>
+        </scanList>
+        <precursorList count="1">
+          <precursor>
+            <isolationWindow>
+              <cvParam cvRef="MS" accession="MS:1000827" name="isolation window target m/z" value="500.0"/>
+              <cvParam cvRef="MS" accession="MS:1000828" name="isolation window lower offset" value="5.0"/>
+              <cvParam cvRef="MS" accession="MS:1000829" name="isolation window upper offset" value="5.0"/>
+            </isolationWindow>
+          </precursor>
+        </precursorList>
+        <binaryDataArrayList count="0"/>
+      </spectrum>
+    </spectrumList>
+  </run>
+</mzML>
+"#;
+    std::fs::write(&valid, valid_xml).unwrap();
+    std::fs::write(&corrupt, "not xml at all").unwrap();
+
+    let paths = vec![
+        valid.to_string_lossy().into_owned(),
+        missing.to_string_lossy().into_owned(),
+        corrupt.to_string_lossy().into_owned(),
+        root.to_string_lossy().into_owned(),
+    ];
+    let out = isolation_census_batch(&paths, 0);
+    assert_eq!(out.len(), 4);
+    for (entry, expected_path) in out.iter().zip(&paths) {
+        assert_eq!(entry["path"].as_str(), Some(expected_path.as_str()));
+    }
+
+    assert!(out[0]["error"].is_null(), "{}", out[0]);
+    assert_eq!(out[0]["isolation"]["ms2_spectra"], 1);
+    assert_eq!(out[0]["isolation"]["with_offsets"], 1);
+    assert_eq!(out[0]["isolation"]["convert_refuses"], false);
+
+    assert!(out[1]["isolation"].is_null());
+    assert!(
+        out[1]["error"].as_str().unwrap_or("").contains("opening"),
+        "{}",
+        out[1]
+    );
+
+    assert!(out[2]["isolation"].is_null());
+    assert!(
+        out[2]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("contains no MS2 spectra"),
+        "{}",
+        out[2]
+    );
+
+    assert!(out[3]["isolation"].is_null());
+    assert!(
+        out[3]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not a file"),
+        "{}",
+        out[3]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn long_run_table_prefers_verified_local_copy_and_flags_hash_mismatch() {
     let root = std::env::temp_dir().join(format!("mumdia-long-run-table-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

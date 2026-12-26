@@ -6,8 +6,74 @@
 //! explicit signed mass deltas; an unknown name is a typed error, never a silent
 //! drop.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+
 use crate::constants::{mass_to_mz, residue_mass, PROTON, WATER};
 use crate::error::MassError;
+
+const RESIDUE_MASS_LUT: [f64; 26] = [
+    71.037_113_805,  // A
+    f64::NAN,        // B
+    103.009_184_505, // C
+    115.026_943_065, // D
+    129.042_593_135, // E
+    147.068_413_945, // F
+    57.021_463_735,  // G
+    137.058_911_875, // H
+    113.084_064_015, // I
+    f64::NAN,        // J
+    128.094_963_050, // K
+    113.084_064_015, // L
+    131.040_484_645, // M
+    114.042_927_470, // N
+    f64::NAN,        // O
+    97.052_763_875,  // P
+    128.058_577_540, // Q
+    156.101_111_050, // R
+    87.032_028_435,  // S
+    101.047_678_505, // T
+    f64::NAN,        // U
+    99.068_413_945,  // V
+    186.079_312_980, // W
+    f64::NAN,        // X
+    163.063_328_575, // Y
+    f64::NAN,        // Z
+];
+
+#[inline]
+fn validated_residue_mass(r: u8) -> f64 {
+    let idx = r.wrapping_sub(b'A') as usize;
+    if idx < 26 {
+        let m = RESIDUE_MASS_LUT[idx];
+        if !m.is_nan() {
+            return m;
+        }
+    }
+    // Handles lowercase residues if a caller built `ParsedPeptidoform` directly,
+    // and preserves the exact panic message on unvalidated residues.
+    residue_mass(r).expect("validated")
+}
+
+#[inline]
+fn is_basic_residue(r: u8) -> bool {
+    matches!(r, b'R' | b'H' | b'K')
+}
+
+#[inline]
+fn ion_mz_fast(neutral_ion_mass: f64, z: i32) -> f64 {
+    match z {
+        1 => neutral_ion_mass + PROTON,
+        2 => (neutral_ion_mass + 2.0 * PROTON) * 0.5,
+        _ => (neutral_ion_mass + z as f64 * PROTON) / z as f64,
+    }
+}
+
+#[inline]
+fn clamp_frag_charge(z: i32) -> i16 {
+    z.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
 
 /// The modification catalogue, `modifications.json`: the one list both this mass table and
 /// the desktop Search tab read, so a name the app offers is always a name the engine accepts.
@@ -77,16 +143,26 @@ impl IonType {
             IonType::Y => 'y',
         }
     }
+
+    #[inline]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            IonType::B => "b",
+            IonType::Y => "y",
+        }
+    }
 }
 
-/// One theoretical fragment ion.
-#[derive(Clone, Debug)]
+/// One theoretical fragment ion (16 bytes, `Copy`).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fragment {
-    pub ion_type: IonType,
-    pub ordinal: usize,
-    pub charge: i32,
     pub mz: f64,
+    pub ordinal: u32,
+    pub charge: i16,
+    pub ion_type: IonType,
 }
+
+const _: () = assert!(std::mem::size_of::<Fragment>() == 16);
 
 impl Fragment {
     /// Stable name such as `b3` (charge 1) or `y5^2` (charge 2).
@@ -103,7 +179,7 @@ impl Fragment {
 }
 
 /// A parsed peptidoform: residues plus per-residue and terminal mass deltas.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ParsedPeptidoform {
     pub residues: Vec<u8>,
     pub mods: Vec<f64>,
@@ -112,12 +188,20 @@ pub struct ParsedPeptidoform {
 }
 
 impl ParsedPeptidoform {
+    /// True when this peptidoform yields at least one b/y fragment (at least `b2`,
+    /// which requires 3 or more residues since b1/y1/y2 are dropped) for any non-empty
+    /// fragment-charge set containing charge 1.
+    #[inline]
+    pub fn has_fragments(&self) -> bool {
+        self.residues.len() >= 3
+    }
+
     /// Neutral monoisotopic mass of the whole peptidoform.
     pub fn neutral_mass(&self) -> f64 {
         let mut m = WATER + self.n_term_mod + self.c_term_mod;
         for (r, md) in self.residues.iter().zip(&self.mods) {
             // residue mass validated at parse time
-            m += residue_mass(*r).expect("validated residue") + md;
+            m += validated_residue_mass(*r) + md;
         }
         m
     }
@@ -127,50 +211,174 @@ impl ParsedPeptidoform {
         mass_to_mz(self.neutral_mass(), charge)
     }
 
-    /// All b and y fragments at the requested fragment charges, dropping the
+    /// Reuse `out` to enumerate all b and y fragments at `frag_charges`, dropping the
     /// low-information b1/y1/y2 (docs/06_predict_frag_index_matchers.md).
-    pub fn fragments(&self, frag_charges: &[i32]) -> Vec<Fragment> {
+    /// Clears `out` before writing; preserves `out`'s heap capacity across calls.
+    pub fn fragments_into(&self, frag_charges: &[i32], out: &mut Vec<Fragment>) {
+        out.clear();
         let n = self.residues.len();
-        let mut out = Vec::new();
-        if n < 2 {
-            return out;
+        if n < 3 || frag_charges.is_empty() {
+            return;
         }
+        let n_b = n - 2;
+        let n_y = n - 3;
+        out.reserve((n_b + n_y) * frag_charges.len());
+
         // Prefix residue sums for b ions.
         let mut prefix = self.n_term_mod;
         for i in 0..n - 1 {
-            prefix += residue_mass(self.residues[i]).expect("validated") + self.mods[i];
+            prefix += validated_residue_mass(self.residues[i]) + self.mods[i];
             let ordinal = i + 1; // b1..b(n-1)
             if ordinal <= 1 {
                 continue; // drop b1
             }
-            for &z in frag_charges {
-                let mz = (prefix + z as f64 * PROTON) / z as f64;
-                out.push(Fragment {
+            let ord_u32 = u32::try_from(ordinal).expect("peptide ordinal fits in u32");
+            match frag_charges {
+                [1] => out.push(Fragment {
+                    mz: ion_mz_fast(prefix, 1),
+                    ordinal: ord_u32,
+                    charge: 1,
                     ion_type: IonType::B,
-                    ordinal,
-                    charge: z,
-                    mz,
-                });
+                }),
+                [1, 2] => {
+                    out.push(Fragment {
+                        mz: ion_mz_fast(prefix, 1),
+                        ordinal: ord_u32,
+                        charge: 1,
+                        ion_type: IonType::B,
+                    });
+                    out.push(Fragment {
+                        mz: ion_mz_fast(prefix, 2),
+                        ordinal: ord_u32,
+                        charge: 2,
+                        ion_type: IonType::B,
+                    });
+                }
+                _ => {
+                    for &z in frag_charges {
+                        out.push(Fragment {
+                            mz: ion_mz_fast(prefix, z),
+                            ordinal: ord_u32,
+                            charge: clamp_frag_charge(z),
+                            ion_type: IonType::B,
+                        });
+                    }
+                }
             }
         }
         // Suffix residue sums for y ions.
         let mut suffix = self.c_term_mod + WATER;
         for i in (1..n).rev() {
-            suffix += residue_mass(self.residues[i]).expect("validated") + self.mods[i];
+            suffix += validated_residue_mass(self.residues[i]) + self.mods[i];
             let ordinal = n - i; // y1..y(n-1)
             if ordinal <= 2 {
                 continue; // drop y1, y2
             }
-            for &z in frag_charges {
-                let mz = (suffix + z as f64 * PROTON) / z as f64;
-                out.push(Fragment {
+            let ord_u32 = u32::try_from(ordinal).expect("peptide ordinal fits in u32");
+            match frag_charges {
+                [1] => out.push(Fragment {
+                    mz: ion_mz_fast(suffix, 1),
+                    ordinal: ord_u32,
+                    charge: 1,
                     ion_type: IonType::Y,
-                    ordinal,
-                    charge: z,
-                    mz,
+                }),
+                [1, 2] => {
+                    out.push(Fragment {
+                        mz: ion_mz_fast(suffix, 1),
+                        ordinal: ord_u32,
+                        charge: 1,
+                        ion_type: IonType::Y,
+                    });
+                    out.push(Fragment {
+                        mz: ion_mz_fast(suffix, 2),
+                        ordinal: ord_u32,
+                        charge: 2,
+                        ion_type: IonType::Y,
+                    });
+                }
+                _ => {
+                    for &z in frag_charges {
+                        out.push(Fragment {
+                            mz: ion_mz_fast(suffix, z),
+                            ordinal: ord_u32,
+                            charge: clamp_frag_charge(z),
+                            ion_type: IonType::Y,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reuse `out` to enumerate b and y fragments (dropping b1/y1/y2) at every charge
+    /// `1..=min(precursor_charge, 1 + basic_sites_in_fragment)` in O(L + output) time.
+    /// Tracks running prefix and suffix R/H/K counts instead of rescanning slices.
+    pub fn fragments_by_basic_sites_into(&self, precursor_charge: i32, out: &mut Vec<Fragment>) {
+        out.clear();
+        let n = self.residues.len();
+        if n < 3 {
+            return;
+        }
+        let total_basic = self.basic_residue_count();
+        let max_z = 1usize.saturating_add(total_basic).min(i32::MAX as usize) as i32;
+        let max_z = max_z.min(precursor_charge).max(1);
+        // Exact lower bound for capacity: charge-1 b2..b(n-1) and y3..y(n-1).
+        let n_b = n - 2;
+        let n_y = n - 3;
+        out.reserve((n_b + n_y) * (max_z.min(2) as usize));
+
+        let mut prefix = self.n_term_mod;
+        let mut prefix_basic = 0usize;
+        for i in 0..n - 1 {
+            let r = self.residues[i];
+            prefix += validated_residue_mass(r) + self.mods[i];
+            prefix_basic += usize::from(is_basic_residue(r));
+            let ordinal = i + 1;
+            if ordinal <= 1 {
+                continue; // drop b1 (basic residue at i=0 IS counted for b2+)
+            }
+            let ord_u32 = u32::try_from(ordinal).expect("peptide ordinal fits in u32");
+            let ion_max_z =
+                max_z.min(1usize.saturating_add(prefix_basic).min(i32::MAX as usize) as i32);
+            for z in 1..=ion_max_z {
+                out.push(Fragment {
+                    mz: ion_mz_fast(prefix, z),
+                    ordinal: ord_u32,
+                    charge: clamp_frag_charge(z),
+                    ion_type: IonType::B,
                 });
             }
         }
+
+        let mut suffix = self.c_term_mod + WATER;
+        let mut suffix_basic = 0usize;
+        for i in (1..n).rev() {
+            let r = self.residues[i];
+            suffix += validated_residue_mass(r) + self.mods[i];
+            suffix_basic += usize::from(is_basic_residue(r));
+            let ordinal = n - i;
+            if ordinal <= 2 {
+                continue; // drop y1, y2 (basic residues at n-1, n-2 ARE counted for y3+)
+            }
+            let ord_u32 = u32::try_from(ordinal).expect("peptide ordinal fits in u32");
+            let ion_max_z =
+                max_z.min(1usize.saturating_add(suffix_basic).min(i32::MAX as usize) as i32);
+            for z in 1..=ion_max_z {
+                out.push(Fragment {
+                    mz: ion_mz_fast(suffix, z),
+                    ordinal: ord_u32,
+                    charge: clamp_frag_charge(z),
+                    ion_type: IonType::Y,
+                });
+            }
+        }
+    }
+
+    /// All b and y fragments at the requested fragment charges, dropping the
+    /// low-information b1/y1/y2 (docs/06_predict_frag_index_matchers.md).
+    pub fn fragments(&self, frag_charges: &[i32]) -> Vec<Fragment> {
+        let mut out = Vec::new();
+        self.fragments_into(frag_charges, &mut out);
         out
     }
 
@@ -203,7 +411,62 @@ impl ParsedPeptidoform {
     }
 }
 
-fn frag_name(t: IonType, ordinal: usize, charge: i32) -> String {
+const FRAG_NAME_MAX_ORD: usize = 127;
+const FRAG_NAME_MAX_CHG: usize = 8;
+const FRAG_NAME_SLOTS: usize = 2 * FRAG_NAME_MAX_ORD * FRAG_NAME_MAX_CHG;
+
+struct FragNameTable {
+    bytes: String,
+    offsets: [u16; FRAG_NAME_SLOTS + 1],
+}
+
+fn frag_name_table() -> &'static FragNameTable {
+    static TABLE: OnceLock<FragNameTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut bytes = String::with_capacity(10_240);
+        let mut offsets = [0u16; FRAG_NAME_SLOTS + 1];
+        for (ion_idx, ion) in [IonType::B, IonType::Y].iter().copied().enumerate() {
+            let sym = ion.symbol();
+            for chg in 1..=FRAG_NAME_MAX_CHG as i16 {
+                for ord in 1..=FRAG_NAME_MAX_ORD as u32 {
+                    let slot = (ion_idx * FRAG_NAME_MAX_CHG + (chg - 1) as usize)
+                        * FRAG_NAME_MAX_ORD
+                        + (ord - 1) as usize;
+                    offsets[slot] = u16::try_from(bytes.len())
+                        .expect("fragment-name table exceeds u16::MAX bytes");
+                    if chg == 1 {
+                        let _ = write!(&mut bytes, "{sym}{ord}");
+                    } else {
+                        let _ = write!(&mut bytes, "{sym}{ord}^{chg}");
+                    }
+                }
+            }
+        }
+        offsets[FRAG_NAME_SLOTS] =
+            u16::try_from(bytes.len()).expect("fragment-name table exceeds u16::MAX bytes");
+        FragNameTable { bytes, offsets }
+    })
+}
+
+#[inline]
+fn frag_name_slot(t: IonType, ordinal: u32, charge: i16) -> Option<usize> {
+    if (1..=FRAG_NAME_MAX_ORD as u32).contains(&ordinal)
+        && (1..=FRAG_NAME_MAX_CHG as i16).contains(&charge)
+    {
+        let ion_idx = match t {
+            IonType::B => 0usize,
+            IonType::Y => 1usize,
+        };
+        let chg_idx = (charge - 1) as usize;
+        let ord_idx = (ordinal - 1) as usize;
+        Some((ion_idx * FRAG_NAME_MAX_CHG + chg_idx) * FRAG_NAME_MAX_ORD + ord_idx)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn format_frag_name(t: IonType, ordinal: u32, charge: i16) -> String {
     if charge == 1 {
         format!("{}{}", t.symbol(), ordinal)
     } else {
@@ -211,25 +474,67 @@ fn frag_name(t: IonType, ordinal: usize, charge: i32) -> String {
     }
 }
 
-/// Parse a ProForma-lite peptidoform string.
-///
-/// Grammar (subset): optional `[Mod]-` N-terminal group, residues each
-/// optionally followed by `[Mod]`, optional trailing `-[Mod]` C-terminal group.
-/// A `[Mod]` is a UniMod name or a signed float such as `[+15.9949]`.
-pub fn parse_peptidoform(s: &str) -> Result<ParsedPeptidoform, MassError> {
+/// Stable fragment name such as `b3` (charge 1) or `y5^2` (charge 2), borrowed from a
+/// static table for `ordinal in 1..=127` and `charge in 1..=8`, formatted only outside.
+#[inline]
+pub fn frag_name_cow(t: IonType, ordinal: u32, charge: i16) -> Cow<'static, str> {
+    if let Some(slot) = frag_name_slot(t, ordinal, charge) {
+        let table = frag_name_table();
+        let start = table.offsets[slot] as usize;
+        let end = table.offsets[slot + 1] as usize;
+        Cow::Borrowed(&table.bytes[start..end])
+    } else {
+        Cow::Owned(format_frag_name(t, ordinal, charge))
+    }
+}
+
+/// Stable fragment name such as `b3` (charge 1) or `y5^2` (charge 2).
+pub fn frag_name(t: IonType, ordinal: u32, charge: i16) -> String {
+    frag_name_cow(t, ordinal, charge).into_owned()
+}
+
+/// Fast upper bound (exact for valid ProForma-lite strings) on residue count so
+/// `parse_peptidoform` allocates `residues` and `mods` once without 0->4->8->16->32 churn.
+fn count_residues_hint(bytes: &[u8]) -> usize {
+    if !bytes.contains(&b'[') {
+        return bytes.len();
+    }
+    let mut n = 0usize;
+    let mut in_bracket = false;
+    for &b in bytes {
+        match b {
+            b'[' => in_bracket = true,
+            b']' => in_bracket = false,
+            b'-' => {}
+            _ if !in_bracket => n += 1,
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Parse a ProForma-lite peptidoform into a caller-owned reusable [`ParsedPeptidoform`],
+/// avoiding per-row heap allocations on hot loops (`predict_frag`, `prescreen`, `localise`).
+/// Always clears `out` before parsing; on `Err`, `out` may contain partial state and must
+/// not be read until a subsequent `Ok` parse.
+pub fn parse_peptidoform_into(s: &str, out: &mut ParsedPeptidoform) -> Result<(), MassError> {
+    out.residues.clear();
+    out.mods.clear();
+    out.n_term_mod = 0.0;
+    out.c_term_mod = 0.0;
+
     let bytes = s.as_bytes();
     let mut i = 0;
     let n = bytes.len();
-    let mut residues = Vec::new();
-    let mut mods: Vec<f64> = Vec::new();
-    let mut n_term_mod = 0.0;
-    let mut c_term_mod = 0.0;
+    let hint = count_residues_hint(bytes);
+    out.residues.reserve(hint);
+    out.mods.reserve(hint);
 
     // Optional N-terminal group: `[Mod]-`
     if i < n && bytes[i] == b'[' {
         let (m, next) = parse_bracket(s, i)?;
         if next < n && bytes[next] == b'-' {
-            n_term_mod = m;
+            out.n_term_mod = m;
             i = next + 1;
         }
         // else: it was a residue-attached mod before any residue -> error below
@@ -244,13 +549,13 @@ pub fn parse_peptidoform(s: &str) -> Result<ParsedPeptidoform, MassError> {
                 // At the very end, and of a peptide: `PEP-[+10]TIDE` went on reading
                 // residues, `-[+10]PEP` had no terminus yet, and of `PEP-[+10]-[+20]` the
                 // first group was dropped without a word.
-                if residues.is_empty() || next != n {
+                if out.residues.is_empty() || next != n {
                     return Err(MassError::Parse(format!(
                         "the C-terminal group at position {i} must follow the last residue \
                          and end '{s}'"
                     )));
                 }
-                c_term_mod = m;
+                out.c_term_mod = m;
                 i = next;
                 continue;
             }
@@ -267,26 +572,32 @@ pub fn parse_peptidoform(s: &str) -> Result<ParsedPeptidoform, MassError> {
         if residue_mass(c).is_none() {
             return Err(MassError::AmbiguousResidue(c as char));
         }
-        residues.push(c.to_ascii_uppercase());
-        mods.push(0.0);
+        out.residues.push(c.to_ascii_uppercase());
+        out.mods.push(0.0);
         i += 1;
         // Optional residue-attached mod
         if i < n && bytes[i] == b'[' {
             let (m, next) = parse_bracket(s, i)?;
-            *mods.last_mut().unwrap() += m;
+            *out.mods.last_mut().unwrap() += m;
             i = next;
         }
     }
 
-    if residues.is_empty() {
+    if out.residues.is_empty() {
         return Err(MassError::Parse(format!("no residues in '{s}'")));
     }
-    Ok(ParsedPeptidoform {
-        residues,
-        mods,
-        n_term_mod,
-        c_term_mod,
-    })
+    Ok(())
+}
+
+/// Parse a ProForma-lite peptidoform string.
+///
+/// Grammar (subset): optional `[Mod]-` N-terminal group, residues each
+/// optionally followed by `[Mod]`, optional trailing `-[Mod]` C-terminal group.
+/// A `[Mod]` is a UniMod name or a signed float such as `[+15.9949]`.
+pub fn parse_peptidoform(s: &str) -> Result<ParsedPeptidoform, MassError> {
+    let mut out = ParsedPeptidoform::default();
+    parse_peptidoform_into(s, &mut out)?;
+    Ok(out)
 }
 
 /// Parse a `[...]` group starting at `open` (index of `[`). Returns the mass
@@ -594,7 +905,11 @@ mod tests {
         let get = |ion: IonType, ordinal: usize, charge: i32| -> f64 {
             frags
                 .iter()
-                .find(|f| f.ion_type == ion && f.ordinal == ordinal && f.charge == charge)
+                .find(|f| {
+                    f.ion_type == ion
+                        && f.ordinal as usize == ordinal
+                        && i32::from(f.charge) == charge
+                })
                 .unwrap_or_else(|| panic!("missing {ion:?}{ordinal} at charge {charge}"))
                 .mz
         };
@@ -812,6 +1127,220 @@ mod tests {
                     m.name,
                     r as char
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn fragment_size_is_16_bytes_and_copy() {
+        assert_eq!(std::mem::size_of::<Fragment>(), 16);
+        let f = Fragment {
+            mz: 324.155_397_352,
+            ordinal: 3,
+            charge: 1,
+            ion_type: IonType::B,
+        };
+        let f_copy = f;
+        assert_eq!(f, f_copy);
+        assert_eq!(frag_name(f.ion_type, f.ordinal, f.charge), f.name());
+        let f2 = Fragment {
+            mz: 352.160_876_674,
+            ordinal: 6,
+            charge: 2,
+            ion_type: IonType::Y,
+        };
+        assert_eq!(frag_name(f2.ion_type, f2.ordinal, f2.charge), f2.name());
+        assert_eq!(f2.name(), "y6^2");
+    }
+
+    #[test]
+    fn parse_peptidoform_into_reuses_buffers_and_matches_owned() {
+        let mut reusable = ParsedPeptidoform::default();
+        let mut frag_buf = Vec::new();
+        let samples = [
+            "PEPTIDEK",
+            "[Acetyl]-M[Oxidation]C[Carbamidomethyl]PEPTIDEK-[+10.5]",
+            "SAMPLER",
+        ];
+        // Parse the longest peptide first, then verify capacity does not shrink/grow
+        // for a shorter one and error recovery cleanly clears stale state.
+        let longest = samples[1];
+        parse_peptidoform_into(longest, &mut reusable).unwrap();
+        let cap_res = reusable.residues.capacity();
+        let cap_mods = reusable.mods.capacity();
+        assert!(cap_res >= 10 && cap_mods >= 10);
+
+        assert!(parse_peptidoform_into("PEP[NoSuchMod]TIDE", &mut reusable).is_err());
+
+        for s in samples {
+            parse_peptidoform_into(s, &mut reusable).unwrap();
+            let owned = parse_peptidoform(s).unwrap();
+            assert_eq!(reusable.residues, owned.residues, "{s}");
+            assert_eq!(reusable.mods.len(), owned.mods.len(), "{s}");
+            for (&a, &b) in reusable.mods.iter().zip(&owned.mods) {
+                assert_eq!(a.to_bits(), b.to_bits(), "{s}");
+            }
+            assert_eq!(
+                reusable.n_term_mod.to_bits(),
+                owned.n_term_mod.to_bits(),
+                "{s}"
+            );
+            assert_eq!(
+                reusable.c_term_mod.to_bits(),
+                owned.c_term_mod.to_bits(),
+                "{s}"
+            );
+            assert_eq!(
+                reusable.precursor_mz(2).to_bits(),
+                owned.precursor_mz(2).to_bits(),
+                "{s}"
+            );
+            reusable.fragments_into(&[1, 2], &mut frag_buf);
+            let owned_frags = owned.fragments(&[1, 2]);
+            assert_eq!(frag_buf.len(), owned_frags.len(), "{s}");
+            for (a, b) in frag_buf.iter().zip(&owned_frags) {
+                assert_eq!(a.mz.to_bits(), b.mz.to_bits(), "{s}");
+                assert_eq!(a.ordinal, b.ordinal, "{s}");
+                assert_eq!(a.charge, b.charge, "{s}");
+                assert_eq!(a.ion_type, b.ion_type, "{s}");
+            }
+            assert_eq!(reusable.residues.capacity(), cap_res);
+            assert_eq!(reusable.mods.capacity(), cap_mods);
+        }
+
+        // Empty charge list clears `frag_buf` cleanly.
+        reusable.fragments_into(&[], &mut frag_buf);
+        assert!(frag_buf.is_empty());
+    }
+
+    #[test]
+    fn residue_mass_lut_matches_constants_for_all_bytes() {
+        for b in 0u8..=255 {
+            if let Some(m) = crate::constants::residue_mass(b) {
+                assert_eq!(
+                    validated_residue_mass(b).to_bits(),
+                    m.to_bits(),
+                    "byte {b} ({:?})",
+                    b as char
+                );
+            }
+        }
+        for b in b'a'..=b'z' {
+            if let Some(m) = crate::constants::residue_mass(b) {
+                assert_eq!(validated_residue_mass(b).to_bits(), m.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn ion_mz_fast_is_bit_identical_to_formula() {
+        let masses = [
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            0.0,
+            -0.0,
+            100.0,
+            227.102_633_477,
+            799.359_964_289,
+            1500.5,
+            5000.0,
+            1e15,
+            f64::INFINITY,
+        ];
+        for m in masses {
+            for z in [1, 2, 3, 4, 5] {
+                let want = (m + z as f64 * PROTON) / z as f64;
+                assert_eq!(ion_mz_fast(m, z).to_bits(), want.to_bits(), "m={m} z={z}");
+            }
+        }
+    }
+
+    #[test]
+    fn has_fragments_and_fragments_into_agree_at_boundary_lengths() {
+        let cases = [
+            ParsedPeptidoform::default(),
+            parse_peptidoform("A").unwrap(),
+            parse_peptidoform("AK").unwrap(),
+            parse_peptidoform("AKR").unwrap(),
+            parse_peptidoform("AKRG").unwrap(),
+            parse_peptidoform("PEPTIDE").unwrap(),
+        ];
+        let mut buf = Vec::new();
+        for p in &cases {
+            let expected = p.residues.len() >= 3;
+            assert_eq!(p.has_fragments(), expected);
+            p.fragments_into(&[1], &mut buf);
+            assert_eq!(buf.is_empty(), !expected);
+            p.fragments_into(&[1, 2], &mut buf);
+            assert_eq!(buf.is_empty(), !expected);
+            p.fragments_into(&[], &mut buf);
+            assert!(buf.is_empty());
+        }
+    }
+
+    #[test]
+    fn fragments_by_basic_sites_into_matches_filter_reference() {
+        let peps = [
+            "A",
+            "AK",
+            "AKR",
+            "PEPTIDE",
+            "AAAKAAR",
+            "RHKRHK",
+            "[Acetyl]-H[+10]KRPEK-[+5]",
+        ];
+        let mut fast = Vec::new();
+        let mut ref_buf = Vec::new();
+        let mut charges = Vec::new();
+        // Start with the peptide with the most fragments ("RHKRHK" at z=6 yields 33)
+        // so buffer capacity reuse is verified across every subsequent call.
+        let largest = parse_peptidoform("RHKRHK").unwrap();
+        largest.fragments_by_basic_sites_into(6, &mut fast);
+        let cap_initial = fast.capacity();
+        for pep in peps {
+            let parsed = parse_peptidoform(pep).unwrap();
+            for z in [0, 1, 2, 3, 4, 6] {
+                parsed.fragments_by_basic_sites_into(z, &mut fast);
+                let max_z = (1 + parsed.basic_residue_count() as i32).min(z).max(1);
+                charges.clear();
+                charges.extend(1..=max_z);
+                parsed.fragments_into(&charges, &mut ref_buf);
+                ref_buf.retain(|f| {
+                    i32::from(f.charge)
+                        <= 1 + parsed.fragment_basic_sites(f.ion_type, f.ordinal as usize) as i32
+                });
+                assert_eq!(fast.len(), ref_buf.len(), "pep={pep} z={z}");
+                for (a, b) in fast.iter().zip(&ref_buf) {
+                    assert_eq!(a.ion_type, b.ion_type, "pep={pep} z={z}");
+                    assert_eq!(a.ordinal, b.ordinal, "pep={pep} z={z}");
+                    assert_eq!(a.charge, b.charge, "pep={pep} z={z}");
+                    assert_eq!(a.mz.to_bits(), b.mz.to_bits(), "pep={pep} z={z}");
+                }
+                assert_eq!(fast.capacity(), cap_initial, "capacity reused");
+            }
+        }
+    }
+
+    #[test]
+    fn frag_name_cow_matches_format_across_cache_and_fallback() {
+        assert_eq!(IonType::B.as_str(), "b");
+        assert_eq!(IonType::Y.as_str(), "y");
+        let ordinals = [0u32, 1, 2, 9, 10, 99, 100, 127, 128, 65_535];
+        let charges = [-1i16, 0, 1, 2, 8, 9, 32_767];
+        for ion in [IonType::B, IonType::Y] {
+            for &ord in &ordinals {
+                for &chg in &charges {
+                    let cow = frag_name_cow(ion, ord, chg);
+                    let want_borrowed = (1..=127).contains(&ord) && (1..=8).contains(&chg);
+                    assert_eq!(
+                        matches!(cow, Cow::Borrowed(_)),
+                        want_borrowed,
+                        "ion={ion:?} ord={ord} chg={chg}"
+                    );
+                    let want = format_frag_name(ion, ord, chg);
+                    assert_eq!(cow.as_ref(), want);
+                    assert_eq!(frag_name(ion, ord, chg), want);
+                }
             }
         }
     }

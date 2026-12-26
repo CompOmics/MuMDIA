@@ -1602,7 +1602,7 @@
       "optional": false,
       "default": "auto",
       "default_text": "`auto`",
-      "help": "What a run gets when its seed leaves it without a calibration (docs/08_rt_im_train.md section 4i). `auto` (the default) is `library` on a run whose spectra carry per-peak 1/K0 and `unbounded` otherwise. `unbounded`: fewer than two RT anchors search every candidate over the whole gradient, and a run with 1/K0 but no ion-mobility calibration has no 1/K0 window, as before the key existed. `library`: such a run is searched in bounded windows from the library instead. The RT window is the library's `predicted_irt`, its 1st to 99th percentile mapped linearly onto the 1st to 99th percentile of the seed's observed retention times, with a half-width of `fallback_rt_gradient_fraction` of that span (`calibration_status` `fallback_library`); the 1/K0 window, on a run with 1/K0 whose ion mobility could not be calibrated (too few anchors at the seed's cut), is the library's `predicted_im` plus or minus `fallback_im_window`. Both are recorded in `cal.json`. `refuse`: a run with fewer than two RT anchors fails at `rt-im-train` rather than being searched over the whole gradient. Neither applies to a grouped run (`groups.window_groups > 1`), whose unbounded windows `groups.allow_unbounded_rt` governs. On by default on diaPASEF only (after 0.15.1): on single-cell HeLa diaPASEF plates whose seed left most cells without anchors it held precursors per run (1,282 -> 1,352 and 1,454 -> 1,453) and took the process-tree peak from 193 to 48 GB and 182 to 44 GB, one NN seed; no low-input entrapment set exists yet. Measured on 18 calibrated single-cell diaPASEF runs: the confident anchors' residual to the map had a 99th percentile of 0.10-0.26 of the span, and their uncalibrated 1/K0 residual one of 0.054-0.081 (up to 0.145 on runs with 99-196 anchors). Omitted from the canonical configuration at its default.",
+      "help": "What a run gets when its seed leaves it without a calibration (docs/08_rt_im_train.md section 4i). `auto` (the default) resolves to `library` on both 3D and 4D runs. `unbounded`: fewer than two RT anchors search every candidate over the whole gradient, and a run with 1/K0 but no ion-mobility calibration has no 1/K0 window, as before the key existed. `library`: such a run is searched in bounded windows from the library instead. The RT window is the library's `predicted_irt`, its 1st to 99th percentile mapped linearly onto the 1st to 99th percentile of the seed's observed retention times, with a half-width of `fallback_rt_gradient_fraction` of that span (`calibration_status` `fallback_library`); the 1/K0 window, on a run with 1/K0 whose ion mobility could not be calibrated (too few anchors at the seed's cut), is the library's `predicted_im` plus or minus `fallback_im_window`. Both are recorded in `cal.json`. `refuse`: a run with fewer than two RT anchors fails at `rt-im-train` rather than being searched over the whole gradient. Neither applies to a grouped run (`groups.window_groups > 1`), whose unbounded windows `groups.allow_unbounded_rt` governs. On by default on diaPASEF only (after 0.15.1): on single-cell HeLa diaPASEF plates whose seed left most cells without anchors it held precursors per run (1,282 -> 1,352 and 1,454 -> 1,453) and took the process-tree peak from 193 to 48 GB and 182 to 44 GB, one NN seed; no low-input entrapment set exists yet. Measured on 18 calibrated single-cell diaPASEF runs: the confident anchors' residual to the map had a 99th percentile of 0.10-0.26 of the span, and their uncalibrated 1/K0 residual one of 0.054-0.081 (up to 0.145 on runs with 99-196 anchors). Omitted from the canonical configuration at its default.",
       "gates": [],
       "source_struct": "RtImTrainConfig",
       "choices": [
@@ -3270,7 +3270,7 @@
       "optional": false,
       "default": "auto",
       "default_text": "`auto`",
-      "help": "Refuse a rescore whose in-memory feature matrix would exceed this many GiB. Unset is `\"auto\"` (the default since 0.16.0): the ceiling is the memory the process can count on (what it holds plus what the system or its cgroup still has), so only a matrix that cannot fit by itself is refused, and nothing is without a memory reading. `0` or `null`: no ceiling, the behaviour before 0.16.0. The matrix is a flat f32 `FeatureMatrix`: four bytes per value. Without a ceiling an experiment-wide rescore over enough runs was simply killed by the OS after however long it took to get there. `native_tda` fits its folds one at a time and holds one standardised training copy, `(folds - 1) / folds` of the matrix, so its peak is `1 + (folds - 1) / folds` times this figure: 1.67x at the default 3 folds, 1.80x at 5, approaching 2x and never above it. It does not grow with `folds`. Setting a ceiling converts that into an error at startup, naming the estimate and the two ways out. It is not a batching implementation: sub-batching changes which PSMs share a pooled `q_value`, so it is the operator's decision, not a silent one. It decides whether the stage runs, not what it computes: the canonical configuration writes `\"auto\"` as the `0.0` it wrote before the key had it, so no hash moves.",
+      "help": "Refuse a rescore whose in-memory feature matrix would exceed this many GiB. Unset is `\"auto\"` (the default since 0.16.0): the ceiling is the memory the process can count on (what it holds plus what the system or its cgroup still has), so only a matrix that cannot fit by itself is refused, and nothing is without a memory reading. `0` or `null`: no ceiling, the behaviour before 0.16.0. The matrix is a flat f32 `FeatureMatrix`: four bytes per value. Without a ceiling an experiment-wide rescore over enough runs was simply killed by the OS after however long it took to get there. `native_tda` fits its folds in place on the `FeatureMatrix` without holding a separate standardised training copy, so its peak is `1.0x` this figure regardless of `folds`. Setting a ceiling converts that into an error at startup, naming the estimate and the two ways out. It is not a batching implementation: sub-batching changes which PSMs share a pooled `q_value`, so it is the operator's decision, not a silent one. It decides whether the stage runs, not what it computes: the canonical configuration writes `\"auto\"` as the `0.0` it wrote before the key had it, so no hash moves.",
       "gates": [],
       "source_struct": "RescoreConfig",
       "numeric": true
@@ -3678,9 +3678,9 @@
       "rust_type": "bool",
       "kind": "bool",
       "optional": false,
-      "default": true,
-      "default_text": "true",
-      "help": "Phase 5 contextual feature family F4: multi-run leave-one-run-out symmetric cross-run calibrated RT, intensity, and spectral consistency features (`n_runs >= 2`), computed on the full unfiltered competed pool before prefiltering. Default `true`. Note (follow-up refinement): on heterogeneous multi-condition or clinical cohorts (such as patient plasma), the run-count presence features (`xr_n_other_runs`, `xr_frac_runs`) can penalise genuine single-sample precursors at the experiment level while boosting per-run completeness. This family can and should be refined later (for example, dropping the presence-count penalty or restricting F4 to the MBR second pass).",
+      "default": false,
+      "default_text": "false",
+      "help": "Phase 5 contextual feature family F4: multi-run leave-one-run-out symmetric cross-run calibrated RT, intensity, and spectral consistency features (`n_runs >= 2`), computed on the full unfiltered competed pool before prefiltering. Default `false`. Opt-in only: cross-run presence features (`xr_n_other_runs`, `xr_frac_runs`) allow a target identified in other runs of a multi-condition or calibration-curve cohort to be accepted in absent/blank runs (~7-10x blank-run false-hit inflation) and can penalise genuine single-sample precursors on heterogeneous cohorts.",
       "gates": [],
       "source_struct": "RescoreConfig"
     },
@@ -4130,6 +4130,127 @@
       ]
     },
     {
+      "path": "quant.trace_tol_scale",
+      "name": "trace_tol_scale",
+      "section": "quant",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": 0.0,
+      "default_text": "0.0",
+      "help": "The fragment tolerance of the traces quantification integrates, as a multiple of the tolerance extraction matched them with (the run's learned fragment tolerance). Above 1, quant reads the run's spectra once more and, at every trace sample where extraction matched no peak, takes the peak nearest the fragment within `trace_tol_scale` times that tolerance; a fragment extraction never matched inside the window gets a trace on its candidate's grid when at least one such peak exists. Samples extraction matched are kept, and no identification artifact is read differently or rewritten: the search, the features and every q-value are those of the same configuration at 1 (docs/12, \"Trace tolerance\"). The mass error of a peak grows as its intensity falls, so a tolerance sized on the confident calibrants drops weak fragments from single runs. Needs 3D spectra read whole (`run` and `run-experiment` pass them; `mumdia quant` takes `--spectra-ms2`), one chromatogram table on the window grid and a scalar mass offset: refused on spectra with 1/K0, with `search_seed.mass_cal_loess`, with the Q1 keys of the scanning-quadrupole analysis and for a grouped run's band tables. 1 is off; at most 3. Alone it is worse: on three public known-ratio sets the replicate CV fell and the ratio compression rose on every set, and the ratio error rose on two of the three; it is meant with the signal-to-noise rule (`trace_tol_min_snr`). `\"auto\"` (the default, stored as 0) is resolved before the configuration is hashed: 1.4 (`TRACE_TOL_SCALE_AUTO`) in `run-experiment` when the signal-to-noise rule is on, the pattern fit quantifies, no input carries 1/K0, the scanning-quadrupole analysis is off, `groups.window_groups` is at most 1 and `search_seed.mass_cal_loess` is off; 1 otherwise, including a single `run`, which has no cross-run step to tell weak precursors from strong ones. A standalone stage reads `\"auto\"` as 1. Omitted from the canonical configuration at 1 and at `\"auto\"` (docs/12, \"Trace tolerance\").",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
+      "path": "quant.trace_tol_min_snr",
+      "name": "trace_tol_min_snr",
+      "section": "quant",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": 4.0,
+      "default_text": "4.0",
+      "help": "The signal-to-noise rule of the pattern fit: above 0, a precursor whose median over the runs of `log2(quantity / phi)` is below this value (a weak precursor) is fitted with the constant term of the noise variance at a quarter (`(0.5 phi)^2` for `phi^2`), and keeps the learned tolerance when `trace_tol_scale` is above 1; the other precursors take the wider tolerance. The quantity is a fit of the first pass's window areas to the pattern, so the rule needs the cross-run step of a `pattern_fit` or `pattern_profile` search; under it the first (export) pass reads the traces at the learned tolerance. A precursor without a quantity in any run counts as strong. The wider tolerance on weak precursors compressed the ratios of known-ratio mixtures (docs/12, \"Trace tolerance\"). 4 by default; 0 is off and omitted from the canonical configuration; at most 20. A configuration whose fragment rule is not a pattern rule and that does not set the key gets 0.",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
+      "path": "quant.huber_two_sided",
+      "name": "huber_two_sided",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "The pattern rules (`pattern_fit`, `pattern_profile`): down-weight a sample or a fragment area that lies more than one standard deviation from the model on either side. With `false` only signal above the model is down-weighted (interference adds, it does not remove), so a fragment that lost signal in one run pulls the quantity down at full weight. The winsorising stays one-sided. Default true; `false` is the rule before it and is omitted from the canonical configuration. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `false` (docs/12, \"Two-sided Huber\").",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
+      "path": "quant.profile_centre_scaled",
+      "name": "profile_centre_scaled",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "`quant.window_centre = profile`: accumulate `sqrt(pred) * inten^0.25` instead of raw intensity across the top-6 predicted fragments when choosing the profile window shift. Scale-invariant (needs no cross-run dispersion, so pass 1 and pass 2 centre identically) and prevents a single strongly interfered fragment from pulling the window onto an adjacent peak. Default `true`; `false` restores the unweighted intensity sum and is omitted from the canonical configuration. A configuration whose `window_centre` is not `profile` and that does not set the key gets `false` (docs/12, \"Scale-invariant profile window centering\").",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
+      "path": "quant.pattern_coelution_weight",
+      "name": "pattern_coelution_weight",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "The pattern rules (`pattern_fit`, `pattern_profile`): weight each fragment in Level 2 by `0.35 + 0.65 * clamp(pc_bar, 0, 1)`, where `pc_bar` is the `sqrt(area)`-weighted cross-run mean Pearson correlation between the fragment's winsorised pass-1 trace and the scale-free pass-1 elution profile (constant across runs per candidate and fragment, zero run-to-run weight jitter). Default `true`; `false` keeps unit fragment weights and is omitted from the canonical configuration. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `false` (docs/12, \"Cross-run co-elution fragment weights\").",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
+      "path": "quant.pattern_elution_kernel",
+      "name": "pattern_elution_kernel",
+      "section": "quant",
+      "rust_type": "PatternElutionKernel",
+      "kind": "enum",
+      "optional": false,
+      "default": "flat_top",
+      "default_text": "`flat_top`",
+      "help": "The pattern rules (`pattern_fit`, `pattern_profile`): integrate winsorised pass-2 traces with a symmetrised Nyquist-safe flat-top cross-run elution kernel (`flat_top`, default), or uniform trapezoid weights (`off`, omitted from canonical JSON). `flat_top` pools pass-1 scale-free elution profiles across runs with `sqrt(area)` weights, symmetrises around the window centre, fixes the 3-sample core (`mid-1..=mid+1`) to 1.0 to avoid discrete sampling-phase aliasing on narrow peaks, and attenuates outer flanks by `(g_ft + 0.05)^0.50` normalised to unit profile-weighted mean. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `off` (docs/12, \"Flat-top cross-run elution kernel\").",
+      "gates": [],
+      "source_struct": "QuantConfig",
+      "choices": [
+        "off",
+        "flat_top"
+      ]
+    },
+    {
+      "path": "quant.pattern_edge_baseline",
+      "name": "pattern_edge_baseline",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "The pattern rules (`pattern_fit`, `pattern_profile`): before integrating each winsorised pass-2 fragment trace, subtract a damped two-sided edge baseline adjusted for the symmetrised pooled peak height at the window edges: `b_hat = 0.30 * max(0, min(x[0], x[nt-1]) - g_sym[0] * max(x))`. Removes constant two-sided matrix background without OLS variance blowup and without over-subtracting wide peaks. Default `true`; `false` disables edge-baseline subtraction and is omitted from canonical JSON. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `false` (docs/12, \"Two-sided edge baseline subtraction\").",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
+      "path": "quant.quant_confidence",
+      "name": "quant_confidence",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "The pattern rules (`pattern_fit`, `pattern_profile`): compute a condition-blind per-cell quantification confidence score in `(0, 1]` (`quant_confidence` in `peptide_quant` v5, carried through `peptide_quant_normalised`, `precursors.tsv`, and `precursors_long`). Combines 10 pure-quantification diagnostics (identification q-value, fragment co-elution, leave-one-out empirical-template Huber sandwich RSE, co-elution- weighted square-root spectral cosine, LOO elution-profile cosine, peak prominence, flank contamination, co-elution drop, HWHM deviation, and effective fragment count) into a weighted geometric mean, then applies a Bayesian first-pass/MBR power gate (`c^1.60` for second-pass-only cells without a first-pass identification in that run). Does not modify any quantity, q-value, or protein rollup. Default `true`; `false` disables the column and is omitted from canonical JSON. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `false` (docs/12, \"Quantification confidence\").",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
+      "path": "quant.pattern_frag_cal",
+      "name": "pattern_frag_cal",
+      "section": "quant",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "The pattern rules (`pattern_fit`, `pattern_profile`): fit a label-free 5-parameter global instrument fragment transfer curve (`gamma * ln(pred) + b_mz * m + b_mz2 * m^2 + b_y * is_y + b_z2 * is_z2`, with `m = clamp((mz - 600) / 500, -0.8, 1.5)`, i.e. `200-1350 m/z`) over the first-pass cross-run fragment tables (within-candidate centred OLS, outlier-trimmed, ridge-stabilised; requires >= 100 candidates and >= 500 fragments) and transform library intensities into instrument-calibrated patterns before the pass-2 pattern fit. Corrects the systematic slope and mass/ion-type/charge transfer mismatch between library predictions and instrument response across Orbitrap, Astral, and timsTOF acquisitions. Default `true`; `false` disables global fragment calibration and is omitted from canonical JSON. A configuration whose fragment rule is not a pattern rule and that does not set the key gets `false`.",
+      "gates": [],
+      "source_struct": "QuantConfig"
+    },
+    {
       "path": "mbr.strategy",
       "name": "strategy",
       "section": "mbr",
@@ -4220,7 +4341,48 @@
       "optional": true,
       "default": "null",
       "default_text": "null",
-      "help": "Under `strategy = second_pass`: the `rescore.prefilter_keep_decoys` of the second-pass rescore only (0 = no prefilter there). Unset, the second pass uses `rescore.prefilter_keep_decoys` like the first. The first pass pools every candidate of every run (59M and 106M PSMs on 18- and 27-run Astral experiments) and needs the cut for memory; the second-pass pool holds the empirical library's candidates (6.6M and 4.1M PSMs on the same two), where the cut cost 4.2-4.8% of the precursors on a plate of single cells. Must be in [0, 1). Left out of the canonical configuration when unset.",
+      "help": "Under `strategy = second_pass`: the `rescore.prefilter_keep_decoys` of the second-pass rescore only (`0.0` disables the prefilter unconditionally there). Unset (`null`, the default), the second pass inherits `rescore.prefilter_keep_decoys` (0.35), gated by `mbr.second_pass_prefilter_min_psms` (default 5,000,000) so small and medium cohorts skip prefiltering while very large multi-hundred-run cohorts keep the memory ceiling. Must be in `[0, 1)`. Left out of the canonical configuration when unset.",
+      "gates": [
+        "gated"
+      ],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_prefilter_min_psms",
+      "name": "second_pass_prefilter_min_psms",
+      "section": "mbr",
+      "rust_type": "Option<usize>",
+      "kind": "integer",
+      "optional": true,
+      "default": 5000000,
+      "default_text": "5_000_000",
+      "help": "Under `strategy = second_pass`: the `rescore.prefilter_min_psms` of the second-pass rescore only (default `5_000_000`). The first pass pools the full library across every run and prefilters above 1,000,000 PSMs for memory; the second pass searches only the compact empirical library, where prefiltering 0.5-2M-PSM cohorts discarded real recoveries (+500 to +860 precursors/run across 3D and 4D acquisitions at unchanged blank/absent-species FDR). Raising the threshold to 5,000,000 PSMs lets typical small/medium cohorts pass whole while automatically preserving prefiltering and peak-RSS protection on large 50-500-run cohorts. Set to `null` to inherit `rescore.prefilter_min_psms`. Left out of the canonical configuration when `null`.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_train_fdr",
+      "name": "second_pass_train_fdr",
+      "section": "mbr",
+      "rust_type": "Option<f64>",
+      "kind": "float",
+      "optional": true,
+      "default": 0.02,
+      "default_text": "0.02",
+      "help": "Under `strategy = second_pass`: the `rescore.train_fdr` of the second-pass rescore only (first pass stays at `rescore.train_fdr`). Default `0.02`: the empirical library is enriched for genuinely present precursors, so selecting training positives at 2% FDR gives the semi-supervised classifier more weak/diluted true examples while keeping training-set noise low on sparse or blank-heavy cohorts (at unchanged reported 1% q-values and zero extra runtime). Set to `null` to inherit `rescore.train_fdr`. Must be finite and in `(0, 1]`. Left out of canonical configuration when `null`.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_seeds",
+      "name": "second_pass_seeds",
+      "section": "mbr",
+      "rust_type": "Option<usize>",
+      "kind": "integer",
+      "optional": true,
+      "default": "null",
+      "default_text": "null",
+      "help": "Under `strategy = second_pass`: the `rescore.seeds` of the second-pass rescore only. Unset (`null`, the default), the second pass inherits `rescore.seeds`. Setting e.g. `2` ensembles multiple NN seeds in the smaller second pass without multiplying first-pass training time. Must be >= 1. Left out of canonical configuration when unset.",
       "gates": [],
       "source_struct": "MbrConfig"
     },
@@ -4296,9 +4458,9 @@
       "rust_type": "EmpiricalSpectra",
       "kind": "enum",
       "optional": false,
-      "default": "shrink",
-      "default_text": "`shrink`",
-      "help": "Under `strategy = second_pass`: how to update library `predicted_intensity` in the empirical library from first-pass apex chromatograms (`off`, `shrink`, `replace`). Paired decoys receive the target's empirical intensity distribution sorted by decoy rank so target and decoy stay matched. Default `shrink`.",
+      "default": "off",
+      "default_text": "`off`",
+      "help": "Under `strategy = second_pass`: how to update library `predicted_intensity` in the empirical library from first-pass apex chromatograms (`off`, `shrink`, `replace`). Paired decoys receive the target's empirical intensity distribution sorted by decoy rank so target and decoy stay matched. Default `off`: raw uncleaned first-pass apex traces memorise persistent DIA background peaks and inflate absent-condition / blank-run false identifications by ~4x even under rank-matched decoy transfer.",
       "gates": [],
       "source_struct": "MbrConfig",
       "choices": [
@@ -4317,6 +4479,58 @@
       "default": 1.0,
       "default_text": "1.0",
       "help": "Empirical Bayes prior pseudo-count `c` for `second_pass_empirical_spectra = shrink`: `(n_obs * emp + c * pred) / (n_obs + c)`. Default `1.0`; omitted from canonical config.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_empirical_rt",
+      "name": "second_pass_empirical_rt",
+      "section": "mbr",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": true,
+      "default_text": "true",
+      "help": "Under `strategy = second_pass`: fit each run's second-pass `consensus_irt -> run_rt` mapping directly from first-pass confident target anchors (`run_psm_q <= q_anchor`, preferring precursors observed in >= 2 runs when at least 200 are available) using an adaptive monotone binned-median curve (`clamp(n / 150, 80, 400)` bins) refined over two consensus-RT iterations, with hard extraction half-width `max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))` and without re-fitting seed LOESS, composition correction, or widen-only local windows. Runs with fewer than 200 first-pass anchors fall back to `rt-im-train`. On 4D ion-mobility runs, also fits each run's empirical Pass-1 `consensus_im -> run_im` offset plus an adaptive 5-30 bin RT-dependent TIMS drift curve and supplies floor-protected RT and 1/K0 priors to top-K peak enumeration and `retrace.repick`. Default `true`.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_rt_window_min_s",
+      "name": "second_pass_rt_window_min_s",
+      "section": "mbr",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": 6.0,
+      "default_text": "6.0",
+      "help": "Minimum hard RT extraction half-width (seconds) under `second_pass_empirical_rt = true` (`w_rt = max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))`), preserving chromatographic peak flanks on tight/short gradients while eliminating ±120 s local-window blow-ups. Default `6.0`; omitted from canonical config at its default.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_apex_rt_prior_sigma",
+      "name": "second_pass_apex_rt_prior_sigma",
+      "section": "mbr",
+      "rust_type": "f64",
+      "kind": "float",
+      "optional": false,
+      "default": 2.0,
+      "default_text": "2.0",
+      "help": "Gaussian apex RT prior multiplier on `sigma_mad = 1.4826 * MAD` of each run's first-pass empirical RT residuals under `second_pass_empirical_rt = true` (`extract.apex_rt_prior_s = max(0.5, mult * sigma_mad)`). Set `0.0` to disable the empirical second-pass apex prior and keep `extract.apex_rt_prior_s`. Default `2.0`; omitted from canonical config at its default.",
+      "gates": [],
+      "source_struct": "MbrConfig"
+    },
+    {
+      "path": "mbr.second_pass_apex_count_tol",
+      "name": "second_pass_apex_count_tol",
+      "section": "mbr",
+      "rust_type": "Option<usize>",
+      "kind": "integer",
+      "optional": true,
+      "default": 3,
+      "default_text": "3",
+      "help": "Under `second_pass_empirical_rt = true` with a positive empirical apex RT prior: `extract.apex_count_tol` used during second-pass extraction so a weak peak near the empirical RT can outvote a distant chimera inside the tail-preserving hard window. Set `null` to keep `extract.apex_count_tol`. Default `3`; omitted from canonical config at its default.",
       "gates": [],
       "source_struct": "MbrConfig"
     },
@@ -4402,7 +4616,7 @@
       "optional": false,
       "default": 1,
       "default_text": "1",
-      "help": "Number of window groups. `1` (the default) is the ordinary single-library search. Groups are contiguous bands of isolation windows balanced by the number of library precursors they select, read from the precursor table's row-group statistics.",
+      "help": "Number of window groups. `1` (the default) is the ordinary single-library search. `0` or `\"auto\"` lets `run` and `run-experiment` pick a band count from library size and available memory when no incompatible feature is active. Groups are contiguous bands of isolation windows balanced by the number of library precursors they select, read from the precursor table's row-group statistics.",
       "gates": [],
       "source_struct": "GroupsConfig"
     },
@@ -4896,6 +5110,32 @@
       {
         "path": "extract.apex_rt_prior_s",
         "value": "120.0"
+      }
+    ],
+    "diapasef": [
+      {
+        "path": "features.set",
+        "value": "FeatureSet::Extended"
+      },
+      {
+        "path": "extract.apex_count_window",
+        "value": "0"
+      },
+      {
+        "path": "extract.apex_rt_prior_s",
+        "value": "120.0"
+      },
+      {
+        "path": "extract.im_gate",
+        "value": "ImGate::Auto"
+      },
+      {
+        "path": "features.im_features",
+        "value": "ImFeatures::Auto"
+      },
+      {
+        "path": "predict_frag.im_predictor",
+        "value": "ImPredictorKind::Auto"
       }
     ]
   }

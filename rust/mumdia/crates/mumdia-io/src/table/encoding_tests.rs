@@ -791,3 +791,130 @@ fn a_non_f32_list_is_refused() {
     let empty: ArrayRef = Arc::new(ListBuilder::new(Float32Builder::new()).finish());
     assert_eq!(ListF32::of(&empty, "trace").unwrap().len(), 0);
 }
+
+/// A dense list leaf above [`PLAN_LIST_MAX_VALUES`] caps distinctness sampling with
+/// chunk-invariant rational-stride indexing while preserving exact `values_per_row()` and
+/// handling inner null items.
+#[test]
+fn a_dense_list_leaf_caps_sampling_while_keeping_values_per_row_and_chunk_invariance() {
+    let rows = 64usize;
+    let per_row = 2_500usize;
+    let total = rows * per_row;
+    assert!(total > PLAN_LIST_MAX_VALUES);
+
+    let cols = vec![
+        Col::LargeListF32(
+            "uniq".into(),
+            (0..rows)
+                .map(|r| (0..per_row).map(|j| (r * per_row + j) as f32).collect())
+                .collect(),
+        ),
+        Col::ListF32(
+            "rep".into(),
+            (0..rows)
+                .map(|r| {
+                    (0..per_row)
+                        .map(|j| ((r * per_row + j) % 1_000) as f32)
+                        .collect()
+                })
+                .collect(),
+        ),
+    ];
+    let (schema, whole) = cols_to_batch("dense_list", cols).unwrap();
+    let mut pieces = Vec::new();
+    let mut at = 0usize;
+    for k in [0usize, 1, 13, 0, 29, 21] {
+        pieces.push(whole.slice(at, k));
+        at += k;
+    }
+    assert_eq!(at, rows);
+
+    let plan_whole = EncodingPlan::of(&schema, std::slice::from_ref(&whole), rows);
+    let plan_pieces = EncodingPlan::of(&schema, &pieces, rows);
+    assert_eq!(plan_whole, plan_pieces);
+
+    let uniq_path = ColumnPath::new(vec!["uniq".into(), "list".into(), "item".into()]);
+    let rep_path = ColumnPath::new(vec!["rep".into(), "list".into(), "item".into()]);
+    let uniq_leaf = plan_whole.leaf(&uniq_path).unwrap();
+    let rep_leaf = plan_whole.leaf(&rep_path).unwrap();
+    assert_eq!(uniq_leaf.values, total);
+    assert_eq!(rep_leaf.values, total);
+    assert_eq!(uniq_leaf.values_per_row(), per_row);
+    assert_eq!(rep_leaf.values_per_row(), per_row);
+    assert!(uniq_leaf.near_unique);
+    assert!(!rep_leaf.near_unique);
+
+    for idx in [0usize, 1] {
+        let (n_whole, b_whole) = sample_float_bits(std::slice::from_ref(&whole), idx).unwrap();
+        let (n_pieces, b_pieces) = sample_float_bits(&pieces, idx).unwrap();
+        assert_eq!(n_whole, total);
+        assert_eq!(n_pieces, total);
+        assert_eq!(b_whole.len(), PLAN_LIST_MAX_VALUES);
+        assert_eq!(b_whole, b_pieces);
+    }
+
+    // Inner null items inside a `LargeListArray` exceeding `PLAN_LIST_MAX_VALUES` slots:
+    // `total_non_null` excludes nulls and sampling agrees across whole vs sliced batches.
+    let null_per_row = 1_200usize;
+    assert!(rows * null_per_row > PLAN_LIST_MAX_VALUES);
+    let mut b = LargeListBuilder::new(Float32Builder::new());
+    let mut expected_non_null = 0usize;
+    for r in 0..rows {
+        for j in 0..null_per_row {
+            let slot = r * null_per_row + j;
+            if slot.is_multiple_of(5) {
+                b.values().append_null();
+            } else {
+                b.values().append_value((slot % 2_000) as f32);
+                expected_non_null += 1;
+            }
+        }
+        b.append(true);
+    }
+    let null_arr: ArrayRef = Arc::new(b.finish());
+    let null_schema = Arc::new(Schema::new(vec![Field::new(
+        "with_nulls",
+        null_arr.data_type().clone(),
+        true,
+    )]));
+    let null_whole = RecordBatch::try_new(null_schema, vec![null_arr]).unwrap();
+    let mut null_pieces = Vec::new();
+    let mut at = 0usize;
+    for k in [0usize, 1, 13, 0, 29, 21] {
+        null_pieces.push(null_whole.slice(at, k));
+        at += k;
+    }
+    assert_eq!(at, rows);
+    let (n_whole, b_whole) = sample_float_bits(std::slice::from_ref(&null_whole), 0).unwrap();
+    let (n_pieces, b_pieces) = sample_float_bits(&null_pieces, 0).unwrap();
+    assert_eq!(n_whole, expected_non_null);
+    assert_eq!(n_pieces, expected_non_null);
+    assert_eq!(b_whole, b_pieces);
+    assert!(b_whole.len() < PLAN_LIST_MAX_VALUES);
+}
+
+#[test]
+fn encoding_plan_matches_across_plain_external_rayon_and_codec_pool() {
+    let n = 4_096usize;
+    let (schema, batch) = cols_to_batch("pool_plan", planned_cols(n)).unwrap();
+    let sample = plan_sample_rows(n);
+
+    let plain = EncodingPlan::of(&schema, std::slice::from_ref(&batch), sample);
+
+    let ext_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let from_ext =
+        ext_pool.install(|| EncodingPlan::of(&schema, std::slice::from_ref(&batch), sample));
+    assert_eq!(plain, from_ext);
+
+    let codec = codec_pool();
+    if let Some(turn) = crate::codec::claim(&codec) {
+        let schema_c = Arc::clone(&schema);
+        let batch_c = batch.clone();
+        let from_codec =
+            turn.run(move || EncodingPlan::of(&schema_c, std::slice::from_ref(&batch_c), sample));
+        assert_eq!(plain, from_codec);
+    };
+}

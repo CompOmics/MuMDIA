@@ -4,15 +4,27 @@
 //! Experiment-wide.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
+use arrow::array::{
+    Array, BooleanArray, Int32Array, Int32Builder, StringArray, StringBuilder, UInt32Array,
+    UInt32Builder,
+};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
 use mumdia_core::config::{Config, ModPosition, PeptidoformsConfig, ResidueMod, UnknownModPolicy};
 use mumdia_core::constants::{mass_to_mz, residue_mass, WATER};
 use mumdia_core::mass::unimod_mass;
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
-use mumdia_io::table::{Col, TableFile, TableWriter, WRITE_TABLE_CHUNK_ROWS};
+#[cfg(test)]
+use mumdia_io::table::Col;
+use mumdia_io::table::{
+    require_no_nulls, BatchWriter, StrBatch, TableFile, WriteOptions, WRITE_TABLE_CHUNK_ROWS,
+};
+use rayon::prelude::*;
 use serde_json::json;
 use tracing::{info, warn};
 
@@ -26,46 +38,161 @@ fn residue_slot(i: usize) -> usize {
     i + 1
 }
 
+/// Pre-resolved modification entry: `(unimod_name, monoisotopic_mass)`.
+type ResolvedMod<'a> = (&'a str, f64);
+
+/// Write a ProForma-lite string from a stripped peptide and slot-sorted, unique-slot
+/// pre-resolved modification assignments into `out` (clears `out` first).
+fn write_proforma_resolved_into(pep: &str, mods: &[(usize, ResolvedMod<'_>)], out: &mut String) {
+    out.clear();
+    if mods.is_empty() {
+        out.push_str(pep);
+        return;
+    }
+    let extra: usize = mods
+        .iter()
+        .map(|&(slot, (name, _))| name.len() + if slot == N_TERM_SLOT { 3 } else { 2 })
+        .sum();
+    out.reserve(pep.len() + extra);
+    let mut m_idx = 0usize;
+    if let Some(&(slot, (name, _))) = mods.first() {
+        if slot == N_TERM_SLOT {
+            out.push('[');
+            out.push_str(name);
+            out.push_str("]-");
+            m_idx = 1;
+        }
+    }
+    if m_idx == mods.len() {
+        out.push_str(pep);
+        return;
+    }
+    if pep.is_ascii() {
+        let mut start = 0usize;
+        while let Some(&(m_slot, (name, _))) = mods.get(m_idx) {
+            if m_slot > pep.len() || m_slot <= start {
+                break;
+            }
+            out.push_str(&pep[start..m_slot]);
+            out.push('[');
+            out.push_str(name);
+            out.push(']');
+            start = m_slot;
+            m_idx += 1;
+        }
+        out.push_str(&pep[start..]);
+    } else {
+        for (i, c) in pep.chars().enumerate() {
+            out.push(c);
+            let slot = residue_slot(i);
+            if let Some(&(m_slot, (name, _))) = mods.get(m_idx) {
+                if m_slot == slot {
+                    out.push('[');
+                    out.push_str(name);
+                    out.push(']');
+                    m_idx += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Legacy char-by-char reference formatter kept for parity tests.
+#[cfg(test)]
+fn write_proforma_into(pep: &str, mods: &[(usize, &str)], out: &mut String) {
+    out.clear();
+    let mut m_idx = 0usize;
+    if let Some(&(slot, name)) = mods.first() {
+        if slot == N_TERM_SLOT {
+            out.push('[');
+            out.push_str(name);
+            out.push_str("]-");
+            m_idx = 1;
+        }
+    }
+    for (i, c) in pep.chars().enumerate() {
+        out.push(c);
+        let slot = residue_slot(i);
+        if let Some(&(m_slot, name)) = mods.get(m_idx) {
+            if m_slot == slot {
+                out.push('[');
+                out.push_str(name);
+                out.push(']');
+                m_idx += 1;
+            }
+        }
+    }
+}
+
 /// Build a ProForma-lite string from a stripped peptide and slot -> mod-name assignments
 /// ([`N_TERM_SLOT`] for the N-terminal group, written `[Name]-` before the first residue,
 /// and [`residue_slot`] for a residue).
+#[cfg(test)]
 fn proforma(pep: &str, mods: &[(usize, &str)]) -> String {
-    let mut s = String::with_capacity(pep.len() + mods.len() * 12);
-    if let Some((_, name)) = mods.iter().find(|(p, _)| *p == N_TERM_SLOT) {
-        s.push('[');
-        s.push_str(name);
-        s.push_str("]-");
-    }
-    for (i, c) in pep.chars().enumerate() {
-        s.push(c);
-        if let Some((_, name)) = mods.iter().find(|(p, _)| *p == residue_slot(i)) {
-            s.push('[');
-            s.push_str(name);
-            s.push(']');
-        }
-    }
+    let mut sorted: Vec<(usize, ResolvedMod<'_>)> = mods
+        .iter()
+        .map(|&(slot, name)| (slot, (name, 0.0)))
+        .collect();
+    sorted.sort_by_key(|(pos, _)| *pos);
+    let mut s = String::with_capacity(pep.len() + sorted.len() * 12);
+    write_proforma_resolved_into(pep, &sorted, &mut s);
     s
 }
 
 /// Expand the alternative modification choices for one selected set of residue
-/// sites. `selected` contains indices into `sites` in ascending position order.
-fn expand_site_choices<'a>(
-    sites: &[(usize, Vec<&'a str>)],
+/// sites, invoking `f` for each assignment without allocating per combination.
+fn expand_site_choices_cb<T: Copy>(
+    sites: &[(usize, &[T])],
     selected: &[usize],
     depth: usize,
-    current: &mut Vec<(usize, &'a str)>,
-    out: &mut Vec<Vec<(usize, &'a str)>>,
-) {
+    current: &mut Vec<(usize, T)>,
+    f: &mut impl FnMut(&[(usize, T)]) -> Result<()>,
+) -> Result<()> {
     if depth == selected.len() {
-        out.push(current.clone());
-        return;
+        return f(current);
     }
-    let (position, alternatives) = &sites[selected[depth]];
-    for &name in alternatives {
-        current.push((*position, name));
-        expand_site_choices(sites, selected, depth + 1, current, out);
+    let (position, alternatives) = sites[selected[depth]];
+    for &item in alternatives {
+        current.push((position, item));
+        expand_site_choices_cb(sites, selected, depth + 1, current, f)?;
         current.pop();
     }
+    Ok(())
+}
+
+/// Enumerate variable-mod combinations up to `max_var` modified residue sites via callback,
+/// reusing `current` and `idx` scratch buffers. Emits `k = 0`, then `k = 1..=max_var.min(n)`
+/// in exact residue/config order.
+fn for_each_variable_combo<T: Copy>(
+    sites: &[(usize, &[T])],
+    max_var: usize,
+    current: &mut Vec<(usize, T)>,
+    idx: &mut Vec<usize>,
+    f: &mut impl FnMut(&[(usize, T)]) -> Result<()>,
+) -> Result<()> {
+    f(&[])?;
+    let n = sites.len();
+    for k in 1..=max_var.min(n) {
+        idx.clear();
+        idx.extend(0..k);
+        loop {
+            current.clear();
+            expand_site_choices_cb(sites, idx, 0, current, f)?;
+            // advance combination
+            let mut i = k;
+            while i > 0 && idx[i - 1] == n - k + (i - 1) {
+                i -= 1;
+            }
+            if i == 0 {
+                break;
+            }
+            idx[i - 1] += 1;
+            for j in i..k {
+                idx[j] = idx[j - 1] + 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Enumerate variable-mod combinations up to `max_var` modified residue sites.
@@ -73,30 +200,23 @@ fn expand_site_choices<'a>(
 /// modifications can therefore never be stacked on the same residue. Forms are
 /// emitted by modified-site count and then by residue/config order, preserving
 /// the legacy order when each residue has one possible variable modification.
+#[cfg(test)]
 fn variable_combos<'a>(
     sites: &[(usize, Vec<&'a str>)],
     max_var: usize,
 ) -> Vec<Vec<(usize, &'a str)>> {
-    let mut out = vec![Vec::new()];
-    let n = sites.len();
-    for k in 1..=max_var.min(n) {
-        let mut idx: Vec<usize> = (0..k).collect();
-        loop {
-            expand_site_choices(sites, &idx, 0, &mut Vec::with_capacity(k), &mut out);
-            // advance combination
-            let mut i = k as isize - 1;
-            while i >= 0 && idx[i as usize] == n - k + i as usize {
-                i -= 1;
-            }
-            if i < 0 {
-                break;
-            }
-            idx[i as usize] += 1;
-            for j in (i as usize + 1)..k {
-                idx[j] = idx[j - 1] + 1;
-            }
-        }
-    }
+    let refs: Vec<(usize, &[&'a str])> = sites
+        .iter()
+        .map(|(pos, alts)| (*pos, alts.as_slice()))
+        .collect();
+    let mut out = Vec::new();
+    let mut current = Vec::new();
+    let mut idx = Vec::new();
+    for_each_variable_combo(&refs, max_var, &mut current, &mut idx, &mut |combo| {
+        out.push(combo.to_vec());
+        Ok(())
+    })
+    .expect("infallible collector");
     out
 }
 
@@ -323,10 +443,249 @@ fn composition_mass(peptide: &str) -> Option<f64> {
 /// `z`. Every row of a target/decoy pair (same base peptide, charge and modification
 /// multiset, the key predict-frag pairs on) gets the same value, so the pair is kept or
 /// dropped together even under a decoy scheme that changed the residue composition.
-fn decision_mz(target_composition: f64, mod_masses: &mut [f64], z: i32) -> f64 {
-    mod_masses.sort_by(f64::total_cmp);
-    let neutral = WATER + target_composition + mod_masses.iter().sum::<f64>();
-    mass_to_mz(neutral, z)
+const COMP_MISSING: f64 = f64::NEG_INFINITY;
+
+/// Lazy target-composition lookup used only when an input `peptides.parquet` places a
+/// decoy row whose target did not immediately precede it.
+enum TargetCompositions {
+    Dense(Vec<f64>),
+    Sparse(HashMap<u32, Option<f64>>),
+}
+
+impl TargetCompositions {
+    fn build(t: &TableFile, path: &str) -> Result<Self> {
+        let max_dense = t.nrows.saturating_mul(2).max(1 << 16);
+        let mut state = TargetCompositions::Dense(vec![COMP_MISSING; t.nrows]);
+        let cols = ["id", "peptide", "target_id"];
+        let reader = t.batches(Some(&cols), WRITE_TABLE_CHUNK_ROWS)?;
+        let schema = reader.schema();
+        let id_i = schema.index_of("id")?;
+        let pep_i = schema.index_of("peptide")?;
+        let tid_i = schema.index_of("target_id")?;
+        let mut row_offset = 0usize;
+        for batch in reader {
+            let batch = batch?;
+            let id_col = batch.column(id_i);
+            let pep_col = batch.column(pep_i);
+            let tid_col = batch.column(tid_i);
+            require_no_nulls(id_col.as_ref(), "id", path, row_offset)?;
+            require_no_nulls(pep_col.as_ref(), "peptide", path, row_offset)?;
+            require_no_nulls(tid_col.as_ref(), "target_id", path, row_offset)?;
+            let ids = id_col
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| anyhow::anyhow!("column 'id' is not u32 in {path}"))?;
+            let peps = pep_col
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| anyhow::anyhow!("column 'peptide' is not utf8 in {path}"))?;
+            let tids = tid_col
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| anyhow::anyhow!("column 'target_id' is not i32 in {path}"))?;
+            for k in 0..batch.num_rows() {
+                if tids.value(k) < 0 {
+                    state.insert(
+                        ids.value(k),
+                        composition_mass(peps.value(k)),
+                        max_dense,
+                        t.nrows,
+                    );
+                }
+            }
+            row_offset += batch.num_rows();
+        }
+        Ok(state)
+    }
+
+    fn insert(&mut self, id: u32, comp: Option<f64>, max_dense: usize, nrows: usize) {
+        let idx = id as usize;
+        if let TargetCompositions::Dense(v) = self {
+            if idx <= max_dense {
+                if idx >= v.len() {
+                    v.resize(idx + 1, COMP_MISSING);
+                }
+                v[idx] = comp.unwrap_or(f64::NAN);
+                return;
+            }
+            let mut map = HashMap::with_capacity(nrows / 2);
+            for (i, &val) in v.iter().enumerate() {
+                if val != COMP_MISSING {
+                    map.insert(i as u32, (!val.is_nan()).then_some(val));
+                }
+            }
+            *self = TargetCompositions::Sparse(map);
+        }
+        if let TargetCompositions::Sparse(map) = self {
+            map.insert(id, comp);
+        }
+    }
+
+    fn get(&self, id: u32) -> Option<Option<f64>> {
+        match self {
+            TargetCompositions::Dense(v) => {
+                let &val = v.get(id as usize)?;
+                if val == COMP_MISSING {
+                    None
+                } else if val.is_nan() {
+                    Some(None)
+                } else {
+                    Some(Some(val))
+                }
+            }
+            TargetCompositions::Sparse(map) => map.get(&id).copied(),
+        }
+    }
+}
+
+/// Borrow row `k` of a required string batch after `require_no_nulls` checked key validity,
+/// refusing out-of-bounds dictionary keys or NULL dictionary values.
+fn str_batch_value<'a>(
+    view: &StrBatch<'a>,
+    k: usize,
+    name: &str,
+    path: &str,
+    row_offset: usize,
+) -> Result<&'a str> {
+    match view {
+        StrBatch::Plain(a) => Ok(a.value(k)),
+        StrBatch::Dict { keys, values, .. } => {
+            let raw_key = keys[k];
+            let key = usize::try_from(raw_key)
+                .ok()
+                .filter(|&i| i < values.len())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "column '{name}' has out-of-bounds dictionary key {raw_key} at row {} in {path}",
+                        row_offset + k
+                    )
+                })?;
+            if values.is_null(key) {
+                return Err(anyhow::anyhow!(
+                    "column '{name}' has a NULL at row {} in {path}, but it is a required column",
+                    row_offset + k
+                ));
+            }
+            Ok(values.value(key))
+        }
+    }
+}
+
+fn peptidoforms_arrow_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt32, false),
+        Field::new("peptide_id", DataType::UInt32, false),
+        Field::new("base_peptide_id", DataType::UInt32, false),
+        Field::new("peptide", DataType::Utf8, false),
+        Field::new("peptidoform", DataType::Utf8, false),
+        Field::new("charge", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, false),
+        Field::new("protein", DataType::Utf8, false),
+    ]))
+}
+
+struct PeptidoformRow<'a> {
+    id: u32,
+    peptide_id: u32,
+    base_peptide_id: u32,
+    peptide: &'a str,
+    peptidoform: &'a str,
+    charge: i32,
+    label: &'a str,
+    protein: &'a str,
+}
+
+struct PeptidoformBatchBuilders {
+    id: UInt32Builder,
+    peptide_id: UInt32Builder,
+    base_peptide_id: UInt32Builder,
+    peptide: StringBuilder,
+    peptidoform: StringBuilder,
+    charge: Int32Builder,
+    label: StringBuilder,
+    protein: StringBuilder,
+    len: usize,
+}
+
+impl PeptidoformBatchBuilders {
+    fn new() -> Self {
+        let cap = WRITE_TABLE_CHUNK_ROWS;
+        Self {
+            id: UInt32Builder::with_capacity(cap),
+            peptide_id: UInt32Builder::with_capacity(cap),
+            base_peptide_id: UInt32Builder::with_capacity(cap),
+            peptide: StringBuilder::with_capacity(cap, cap * 16),
+            peptidoform: StringBuilder::with_capacity(cap, cap * 24),
+            charge: Int32Builder::with_capacity(cap),
+            label: StringBuilder::with_capacity(cap, cap * 6),
+            protein: StringBuilder::with_capacity(cap, cap * 16),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_row(&mut self, row: PeptidoformRow<'_>) {
+        self.id.append_value(row.id);
+        self.peptide_id.append_value(row.peptide_id);
+        self.base_peptide_id.append_value(row.base_peptide_id);
+        self.peptide.append_value(row.peptide);
+        self.peptidoform.append_value(row.peptidoform);
+        self.charge.append_value(row.charge);
+        self.label.append_value(row.label);
+        self.protein.append_value(row.protein);
+        self.len += 1;
+    }
+
+    fn flush(
+        &mut self,
+        writer: &mut Option<BatchWriter>,
+        out: &str,
+        schema: &Arc<Schema>,
+    ) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let cap = WRITE_TABLE_CHUNK_ROWS;
+        let id_arr = Arc::new(self.id.finish());
+        self.id = UInt32Builder::with_capacity(cap);
+        let peptide_id_arr = Arc::new(self.peptide_id.finish());
+        self.peptide_id = UInt32Builder::with_capacity(cap);
+        let base_peptide_id_arr = Arc::new(self.base_peptide_id.finish());
+        self.base_peptide_id = UInt32Builder::with_capacity(cap);
+        let peptide_arr = Arc::new(self.peptide.finish());
+        self.peptide = StringBuilder::with_capacity(cap, cap * 16);
+        let peptidoform_arr = Arc::new(self.peptidoform.finish());
+        self.peptidoform = StringBuilder::with_capacity(cap, cap * 24);
+        let charge_arr = Arc::new(self.charge.finish());
+        self.charge = Int32Builder::with_capacity(cap);
+        let label_arr = Arc::new(self.label.finish());
+        self.label = StringBuilder::with_capacity(cap, cap * 6);
+        let protein_arr = Arc::new(self.protein.finish());
+        self.protein = StringBuilder::with_capacity(cap, cap * 16);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                id_arr,
+                peptide_id_arr,
+                base_peptide_id_arr,
+                peptide_arr,
+                peptidoform_arr,
+                charge_arr,
+                label_arr,
+                protein_arr,
+            ],
+        )?;
+        if writer.is_none() {
+            *writer = Some(BatchWriter::with_options(
+                out,
+                schema.clone(),
+                WriteOptions::new().content_hash(),
+            )?);
+        }
+        writer.as_mut().expect("opened above").write(&batch)?;
+        self.len = 0;
+        Ok(())
+    }
 }
 
 pub struct PeptidoformsParams<'a> {
@@ -407,6 +766,380 @@ pub fn warn_if_windows_outside_range(cfg: &PeptidoformsConfig, isolation_windows
     }
 }
 
+const PAR_MIN_BATCH_ROWS: usize = 512;
+const PAR_SLICE_ROWS: usize = 256;
+
+struct CompiledRules<'a> {
+    all_ascii: bool,
+    fixed_lut: [Option<ResolvedMod<'a>>; 128],
+    var_lut: Vec<Vec<ResolvedMod<'a>>>,
+    non_ascii_fixed: BTreeMap<char, ResolvedMod<'a>>,
+    non_ascii_var: BTreeMap<char, Vec<ResolvedMod<'a>>>,
+    fixed_n_term: Option<(ModPosition, ResolvedMod<'a>)>,
+    n_term_alts_internal: Vec<ResolvedMod<'a>>,
+    n_term_alts_protein: Vec<ResolvedMod<'a>>,
+}
+
+impl<'a> CompiledRules<'a> {
+    fn from_rules(rules: &Rules<'a>) -> Self {
+        let resolve = |name: &'a str| -> ResolvedMod<'a> {
+            (name, unimod_mass(name).expect("validated by known_mods"))
+        };
+        let all_ascii = rules
+            .fixed
+            .iter()
+            .chain(&rules.variable)
+            .all(|&(c, _)| c.is_ascii());
+        let mut fixed_lut: [Option<ResolvedMod<'a>>; 128] = [None; 128];
+        let mut non_ascii_fixed: BTreeMap<char, ResolvedMod<'a>> = BTreeMap::new();
+        for &(residue, name) in &rules.fixed {
+            let r = resolve(name);
+            if residue.is_ascii() {
+                fixed_lut[residue as usize] = Some(r);
+            } else {
+                non_ascii_fixed.insert(residue, r);
+            }
+        }
+        let mut var_lut: Vec<Vec<ResolvedMod<'a>>> = vec![Vec::new(); 128];
+        let mut non_ascii_var: BTreeMap<char, Vec<ResolvedMod<'a>>> = BTreeMap::new();
+        for &(residue, name) in &rules.variable {
+            let r = resolve(name);
+            if residue.is_ascii() {
+                var_lut[residue as usize].push(r);
+            } else {
+                non_ascii_var.entry(residue).or_default().push(r);
+            }
+        }
+        let fixed_n_term = rules.fixed_n_term.map(|(pos, name)| (pos, resolve(name)));
+        // Order-preserving, deduplicated N-terminal alternatives per protein-start state.
+        let mut n_term_alts_internal: Vec<ResolvedMod<'a>> = Vec::new();
+        let mut n_term_alts_protein: Vec<ResolvedMod<'a>> = Vec::new();
+        for &(position, name) in &rules.variable_n_term {
+            let r = resolve(name);
+            if term_rule_applies(position, false)
+                && !n_term_alts_internal.iter().any(|&(n, _)| n == name)
+            {
+                n_term_alts_internal.push(r);
+            }
+            if term_rule_applies(position, true)
+                && !n_term_alts_protein.iter().any(|&(n, _)| n == name)
+            {
+                n_term_alts_protein.push(r);
+            }
+        }
+        Self {
+            all_ascii,
+            fixed_lut,
+            var_lut,
+            non_ascii_fixed,
+            non_ascii_var,
+            fixed_n_term,
+            n_term_alts_internal,
+            n_term_alts_protein,
+        }
+    }
+}
+
+#[inline]
+fn merge_sorted_mods<'a>(
+    fixed: &[(usize, ResolvedMod<'a>)],
+    combo: &[(usize, ResolvedMod<'a>)],
+    out: &mut Vec<(usize, ResolvedMod<'a>)>,
+) {
+    out.clear();
+    out.reserve(fixed.len() + combo.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < fixed.len() && j < combo.len() {
+        if fixed[i].0 <= combo[j].0 {
+            out.push(fixed[i]);
+            i += 1;
+        } else {
+            out.push(combo[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&fixed[i..]);
+    out.extend_from_slice(&combo[j..]);
+}
+
+#[inline]
+fn charge_bounds(cfg: &PeptidoformsConfig, pep: &str) -> (i32, i32) {
+    // Composition-based precursor charge range (opt-in). The maximum charge a peptide can
+    // physically hold is one proton on the N-terminus plus one per basic residue (Arg, His,
+    // Lys); when enabled, emit charges 1..=cap and ignore the fixed charge_min/charge_max.
+    if cfg.charge_by_basic_residues {
+        let n_basic = pep
+            .bytes()
+            .filter(|b| matches!(b, b'R' | b'H' | b'K'))
+            .count() as i32;
+        (1, 1 + n_basic)
+    } else {
+        (cfg.charge_min, cfg.charge_max)
+    }
+}
+
+fn resolve_pair_composition(
+    row_pep_id: u32,
+    pep: &str,
+    tid: i32,
+    last_target: &mut Option<(u32, Option<f64>)>,
+    fallback: &mut Option<TargetCompositions>,
+    table: &TableFile,
+    path: &str,
+) -> Result<Option<f64>> {
+    if tid < 0 {
+        let comp = composition_mass(pep);
+        *last_target = Some((row_pep_id, comp));
+        Ok(comp)
+    } else {
+        let want = tid as u32;
+        match *last_target {
+            Some((id, comp)) if id == want => Ok(comp),
+            _ => {
+                if fallback.is_none() {
+                    *fallback = Some(TargetCompositions::build(table, path)?);
+                }
+                Ok(fallback
+                    .as_ref()
+                    .expect("populated above")
+                    .get(want)
+                    .unwrap_or_else(|| composition_mass(pep)))
+            }
+        }
+    }
+}
+
+fn populate_sites<'c, 'r>(
+    compiled: &'r CompiledRules<'c>,
+    pep: &str,
+    row_starts_protein: bool,
+    fixed_buf: &mut Vec<(usize, ResolvedMod<'c>)>,
+    var_sites_buf: &mut Vec<(usize, &'r [ResolvedMod<'c>])>,
+) {
+    fixed_buf.clear();
+    if let Some((position, rmod)) = compiled.fixed_n_term {
+        if term_rule_applies(position, row_starts_protein) {
+            fixed_buf.push((N_TERM_SLOT, rmod));
+        }
+    }
+    var_sites_buf.clear();
+    let n_term_alts = if row_starts_protein {
+        compiled.n_term_alts_protein.as_slice()
+    } else {
+        compiled.n_term_alts_internal.as_slice()
+    };
+    if !n_term_alts.is_empty() {
+        var_sites_buf.push((N_TERM_SLOT, n_term_alts));
+    }
+    if compiled.all_ascii && pep.is_ascii() {
+        for (i, b) in pep.bytes().enumerate() {
+            let slot = residue_slot(i);
+            if let Some(rmod) = compiled.fixed_lut[b as usize] {
+                fixed_buf.push((slot, rmod));
+            }
+            let alts = compiled.var_lut[b as usize].as_slice();
+            if !alts.is_empty() {
+                var_sites_buf.push((slot, alts));
+            }
+        }
+    } else {
+        for (i, c) in pep.chars().enumerate() {
+            let slot = residue_slot(i);
+            if c.is_ascii() {
+                if let Some(rmod) = compiled.fixed_lut[c as usize] {
+                    fixed_buf.push((slot, rmod));
+                }
+                let alts = compiled.var_lut[c as usize].as_slice();
+                if !alts.is_empty() {
+                    var_sites_buf.push((slot, alts));
+                }
+            } else {
+                if let Some(&rmod) = compiled.non_ascii_fixed.get(&c) {
+                    fixed_buf.push((slot, rmod));
+                }
+                if let Some(alts) = compiled.non_ascii_var.get(&c) {
+                    var_sites_buf.push((slot, alts.as_slice()));
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn next_row_id(next: &mut u64) -> Result<u32> {
+    let id = u32::try_from(*next).map_err(|_| {
+        anyhow::anyhow!(
+            "peptidoforms: more than {} peptidoform rows, which their id \
+             column cannot number; narrow the search space (variable \
+             modifications, charge range, digest) or split the FASTA",
+            u32::MAX
+        )
+    })?;
+    *next += 1;
+    Ok(id)
+}
+
+struct FormRun {
+    /// Byte span in `SliceOut::pf_bytes`; `pf_len == 0` means unmodified (`pep`).
+    pf_start: u64,
+    pf_len: u32,
+    has_n_term: bool,
+    n_charges: u32,
+}
+
+struct PeptideRun {
+    /// Index of the input row within the current `RecordBatch`.
+    k: u32,
+    form_start: u32,
+    form_len: u32,
+}
+
+struct SliceOut {
+    runs: Vec<PeptideRun>,
+    forms: Vec<FormRun>,
+    charges: Vec<i32>,
+    pf_bytes: Vec<u8>,
+    n_enumerated: u64,
+    n_out_of_range: u64,
+}
+
+struct WorkerScratch<'c, 'r> {
+    fixed_buf: Vec<(usize, ResolvedMod<'c>)>,
+    var_sites_buf: Vec<(usize, &'r [ResolvedMod<'c>])>,
+    combo_buf: Vec<(usize, ResolvedMod<'c>)>,
+    combo_idx: Vec<usize>,
+    mods_buf: Vec<(usize, ResolvedMod<'c>)>,
+    form_buf: String,
+    mod_masses_buf: Vec<f64>,
+}
+
+impl<'c, 'r> WorkerScratch<'c, 'r> {
+    fn new() -> Self {
+        Self {
+            fixed_buf: Vec::new(),
+            var_sites_buf: Vec::new(),
+            combo_buf: Vec::new(),
+            combo_idx: Vec::new(),
+            mods_buf: Vec::new(),
+            form_buf: String::with_capacity(64),
+            mod_masses_buf: Vec::new(),
+        }
+    }
+}
+
+struct ExpandCtx<'c, 'r, 'b> {
+    compiled: &'r CompiledRules<'c>,
+    cfg: &'b PeptidoformsConfig,
+    mz_range: Option<MzRange>,
+    peps: &'b StringArray,
+    nterms: Option<&'b BooleanArray>,
+    pair_comps: &'b [Option<f64>],
+}
+
+fn expand_slice<'c, 'r>(
+    ctx: &ExpandCtx<'c, 'r, '_>,
+    range: std::ops::Range<usize>,
+    scratch: &mut WorkerScratch<'c, 'r>,
+) -> Result<SliceOut> {
+    let mut out = SliceOut {
+        runs: Vec::with_capacity(range.len()),
+        forms: Vec::new(),
+        charges: Vec::new(),
+        pf_bytes: Vec::new(),
+        n_enumerated: 0,
+        n_out_of_range: 0,
+    };
+    for k in range {
+        let pep = ctx.peps.value(k);
+        let row_starts_protein = ctx.nterms.is_some_and(|a| a.value(k));
+        let (z_lo, z_hi) = charge_bounds(ctx.cfg, pep);
+        let pair_comp = ctx.pair_comps.get(k).copied().flatten();
+        populate_sites(
+            ctx.compiled,
+            pep,
+            row_starts_protein,
+            &mut scratch.fixed_buf,
+            &mut scratch.var_sites_buf,
+        );
+        let run_form_start = out.forms.len();
+        let fixed_buf = &scratch.fixed_buf;
+        let mods_buf = &mut scratch.mods_buf;
+        let form_buf = &mut scratch.form_buf;
+        let mod_masses_buf = &mut scratch.mod_masses_buf;
+        for_each_variable_combo(
+            &scratch.var_sites_buf,
+            ctx.cfg.max_variable_mods,
+            &mut scratch.combo_buf,
+            &mut scratch.combo_idx,
+            &mut |combo| {
+                merge_sorted_mods(fixed_buf, combo, mods_buf);
+                let has_n_term = mods_buf
+                    .first()
+                    .is_some_and(|(slot, _)| *slot == N_TERM_SLOT);
+                let neutral_opt = pair_comp.map(|comp| {
+                    mod_masses_buf.clear();
+                    for &(_, (_, mass)) in mods_buf.iter() {
+                        mod_masses_buf.push(mass);
+                    }
+                    mod_masses_buf.sort_by(f64::total_cmp);
+                    WATER + comp + mod_masses_buf.iter().sum::<f64>()
+                });
+                let form_start_idx = out.charges.len();
+                let mut wrote_form = false;
+                let mut pf_start = 0u64;
+                let mut pf_len = 0u32;
+                for z in z_lo..=z_hi {
+                    if let Some(mz_r) = ctx.mz_range {
+                        out.n_enumerated += 1;
+                        if let Some(neutral) = neutral_opt {
+                            if !mz_r.contains(mass_to_mz(neutral, z)) {
+                                out.n_out_of_range += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    if !wrote_form && !mods_buf.is_empty() {
+                        write_proforma_resolved_into(pep, mods_buf, form_buf);
+                        pf_start = out.pf_bytes.len() as u64;
+                        pf_len = u32::try_from(form_buf.len()).map_err(|_| {
+                            anyhow::anyhow!(
+                                "peptidoforms: formatted peptidoform exceeds {} bytes",
+                                u32::MAX
+                            )
+                        })?;
+                        out.pf_bytes.extend_from_slice(form_buf.as_bytes());
+                        wrote_form = true;
+                    }
+                    out.charges.push(z);
+                }
+                let n_charges = (out.charges.len() - form_start_idx) as u32;
+                if n_charges > 0 {
+                    out.forms.push(FormRun {
+                        pf_start,
+                        pf_len,
+                        has_n_term,
+                        n_charges,
+                    });
+                }
+                Ok(())
+            },
+        )?;
+        let form_len = out.forms.len() - run_form_start;
+        if form_len > 0 {
+            out.runs.push(PeptideRun {
+                k: k as u32,
+                form_start: u32::try_from(run_form_start).map_err(|_| {
+                    anyhow::anyhow!("peptidoforms: slice form count exceeds u32::MAX")
+                })?,
+                form_len: u32::try_from(form_len).map_err(|_| {
+                    anyhow::anyhow!("peptidoforms: peptide form count exceeds u32::MAX")
+                })?,
+            });
+        }
+    }
+    Ok(out)
+}
+
 pub fn run(p: PeptidoformsParams) -> Result<u64> {
     run_hashed(p).map(|w| w.rows)
 }
@@ -416,222 +1149,296 @@ pub fn run(p: PeptidoformsParams) -> Result<u64> {
 pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
     let t0 = Instant::now();
     let rules = validated_rules(p.cfg)?;
-    let (fixed_rules, variable_rules) = (&rules.fixed, &rules.variable);
     let t = TableFile::open(p.peptides)?;
-    let pep_id = t.u32("id")?;
-    let peptide = t.str("peptide")?;
-    let protein = t.str("protein")?;
-    let label = t.str("label")?;
-    let target_id = t.i32("target_id")?;
     // The digest's protein N-terminus flag, needed only by a protein-N-terminal rule. A
     // table without it was digested without such a rule, and reading every peptide as
     // internal would silently search no terminal form at all.
-    let starts_protein: Option<Vec<bool>> = if rules.needs_protein_flag() {
-        if !t.has_column("protein_n_term") {
-            anyhow::bail!(
-                "{}: no protein_n_term column, so it was digested without a protein \
-                 N-terminal modification rule. Run digest again with this configuration \
-                 (a rule with position protein_n_term makes the digest record the flag)",
-                p.peptides
-            );
-        }
-        Some(t.bool("protein_n_term")?)
-    } else {
-        None
-    };
+    let need_protein_flag = rules.needs_protein_flag();
+    if need_protein_flag && !t.has_column("protein_n_term") {
+        anyhow::bail!(
+            "{}: no protein_n_term column, so it was digested without a protein \
+             N-terminal modification rule. Run digest again with this configuration \
+             (a rule with position protein_n_term makes the digest record the flag)",
+            p.peptides
+        );
+    }
     let mut n_term_rows = 0u64;
 
-    // The precursor m/z limits, when set. The decision uses each pair's target
-    // composition, so the targets' composition masses are collected first, by id.
+    // Precompute ASCII lookup tables, non-ASCII fallback maps, and monoisotopic masses once.
+    let compiled = CompiledRules::from_rules(&rules);
+
+    // The precursor m/z limits, when set. Normal paired inputs hit the 16-byte `last_target`
+    // cache; out-of-order inputs lazily build `fallback` once.
     let mz_range = MzRange::of(p.cfg);
-    let target_composition: HashMap<u32, Option<f64>> = if mz_range.is_some() {
-        (0..t.nrows)
-            .filter(|&row| target_id[row] < 0)
-            .map(|row| (pep_id[row], composition_mass(&peptide[row])))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    let mod_mass: HashMap<&str, f64> = if mz_range.is_some() {
-        rules
-            .fixed
-            .iter()
-            .chain(&rules.variable)
-            .map(|(_, name)| *name)
-            .chain(rules.fixed_n_term.iter().map(|(_, name)| *name))
-            .chain(rules.variable_n_term.iter().map(|(_, name)| *name))
-            .filter_map(|name| unimod_mass(name).map(|m| (name, m)))
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let mut last_target: Option<(u32, Option<f64>)> = None;
+    let mut fallback: Option<TargetCompositions> = None;
     let mut n_out_of_range = 0u64;
     let mut n_enumerated = 0u64;
 
-    let (mut id_c, mut pepid_c, mut base_c) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut pep_c, mut pform_c, mut charge_c) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut label_c, mut prot_c) = (Vec::new(), Vec::new());
-    let mut next: u64 = 0;
-    // Rows leave in the chunks `write_table` would cut the whole columns into, hashed as
-    // they are written, so the file and its hash are the ones the whole-table write gave
-    // while only one chunk of the output is held.
-    let mut writer = TableWriter::new(p.out).with_content_hash();
-    macro_rules! flush {
-        () => {
-            writer.write_cols(vec![
-                Col::U32("id".into(), std::mem::take(&mut id_c)),
-                Col::U32("peptide_id".into(), std::mem::take(&mut pepid_c)),
-                Col::U32("base_peptide_id".into(), std::mem::take(&mut base_c)),
-                Col::Str("peptide".into(), std::mem::take(&mut pep_c)),
-                Col::Str("peptidoform".into(), std::mem::take(&mut pform_c)),
-                Col::I32("charge".into(), std::mem::take(&mut charge_c)),
-                Col::Str("label".into(), std::mem::take(&mut label_c)),
-                Col::Str("protein".into(), std::mem::take(&mut prot_c)),
-            ])?
-        };
+    let mut cols = vec!["id", "peptide", "protein", "label", "target_id"];
+    if need_protein_flag {
+        cols.push("protein_n_term");
     }
+    let reader = t.batches_dict(Some(&cols), WRITE_TABLE_CHUNK_ROWS, &["label", "protein"])?;
+    let in_schema = reader.schema();
+    let id_i = in_schema.index_of("id")?;
+    let pep_i = in_schema.index_of("peptide")?;
+    let prot_i = in_schema.index_of("protein")?;
+    let label_i = in_schema.index_of("label")?;
+    let tid_i = in_schema.index_of("target_id")?;
+    let nterm_i = need_protein_flag
+        .then(|| in_schema.index_of("protein_n_term"))
+        .transpose()?;
 
-    for row in 0..t.nrows {
-        let pep = &peptide[row];
-        // Composition-based precursor charge range (opt-in). The maximum charge a
-        // peptide can physically hold is one proton on the N-terminus plus one per
-        // basic residue (Arg, His, Lys); when enabled, emit charges 1..=cap and
-        // ignore the fixed charge_min/charge_max. Otherwise use the fixed range.
-        let (z_lo, z_hi) = if p.cfg.charge_by_basic_residues {
-            let n_basic = pep
-                .bytes()
-                .filter(|b| matches!(b, b'R' | b'H' | b'K'))
-                .count() as i32;
-            (1, 1 + n_basic)
-        } else {
-            (p.cfg.charge_min, p.cfg.charge_max)
-        };
-        let base_pep_id = if target_id[row] >= 0 {
-            target_id[row] as u32
-        } else {
-            pep_id[row]
-        };
+    let arrow_schema = peptidoforms_arrow_schema();
+    let mut builders = PeptidoformBatchBuilders::new();
+    let mut writer: Option<BatchWriter> = None;
+    let mut next: u64 = 0;
 
-        // The composition the m/z decision uses: the target's, found by `target_id` for a
-        // decoy (its own when the target is not in the table). `None` without a range, or
-        // for a residue without a mass (the form is then kept).
-        let pair_composition: Option<f64> = match mz_range {
+    // Reusable per-row scratch buffers hoisted outside the batch loop for the serial path.
+    let mut serial_scratch = WorkerScratch::new();
+    let mut pair_comps: Vec<Option<f64>> = Vec::new();
+    let n_threads = rayon::current_num_threads();
+
+    let mut row_offset = 0usize;
+    for batch in reader {
+        let batch = batch?;
+        let id_col = batch.column(id_i);
+        let pep_col = batch.column(pep_i);
+        let prot_col = batch.column(prot_i);
+        let label_col = batch.column(label_i);
+        let tid_col = batch.column(tid_i);
+        require_no_nulls(id_col.as_ref(), "id", p.peptides, row_offset)?;
+        require_no_nulls(pep_col.as_ref(), "peptide", p.peptides, row_offset)?;
+        require_no_nulls(prot_col.as_ref(), "protein", p.peptides, row_offset)?;
+        require_no_nulls(label_col.as_ref(), "label", p.peptides, row_offset)?;
+        require_no_nulls(tid_col.as_ref(), "target_id", p.peptides, row_offset)?;
+        let ids = id_col
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| anyhow::anyhow!("column 'id' is not u32 in {}", p.peptides))?;
+        let peps = pep_col
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| anyhow::anyhow!("column 'peptide' is not utf8 in {}", p.peptides))?;
+        let prot_view = StrBatch::of(prot_col)
+            .ok_or_else(|| anyhow::anyhow!("column 'protein' is not utf8 in {}", p.peptides))?;
+        let label_view = StrBatch::of(label_col)
+            .ok_or_else(|| anyhow::anyhow!("column 'label' is not utf8 in {}", p.peptides))?;
+        let tids = tid_col
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or_else(|| anyhow::anyhow!("column 'target_id' is not i32 in {}", p.peptides))?;
+        let nterms = match nterm_i {
+            Some(i) => {
+                let col = batch.column(i);
+                require_no_nulls(col.as_ref(), "protein_n_term", p.peptides, row_offset)?;
+                Some(col.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
+                    anyhow::anyhow!("column 'protein_n_term' is not bool in {}", p.peptides)
+                })?)
+            }
             None => None,
-            Some(_) if target_id[row] >= 0 => target_composition
-                .get(&(target_id[row] as u32))
-                .copied()
-                .unwrap_or_else(|| composition_mass(pep)),
-            Some(_) => composition_mass(pep),
         };
 
-        let row_starts_protein = starts_protein.as_ref().is_some_and(|f| f[row]);
-        // Fixed mods: apply to every matching residue, and a fixed N-terminal group to
-        // every peptide its position covers. Sites are slots ([`residue_slot`]).
-        let mut fixed: Vec<(usize, &str)> = Vec::new();
-        if let Some((position, name)) = rules.fixed_n_term {
-            if term_rule_applies(position, row_starts_protein) {
-                fixed.push((N_TERM_SLOT, name));
-            }
-        }
-        for (i, c) in pep.chars().enumerate() {
-            for &(residue, name) in fixed_rules {
-                if c == residue {
-                    fixed.push((residue_slot(i), name));
-                }
-            }
-        }
-        // Variable-mod candidate sites, each with zero-or-one alternatives. The N-terminal
-        // group is one more site, before the residues, and counts toward
-        // `max_variable_mods` like any other.
-        let mut var_sites: Vec<(usize, Vec<&str>)> = Vec::new();
-        // One alternative per modification name, first rule first: a modification with both
-        // a `peptide_n_term` and a `protein_n_term` rule would otherwise be listed twice on a
-        // peptide that starts a protein, and the same `[Name]-` form emitted twice.
-        let mut n_term_alternatives: Vec<&str> = Vec::new();
-        for (position, name) in &rules.variable_n_term {
-            if term_rule_applies(*position, row_starts_protein)
-                && !n_term_alternatives.contains(name)
-            {
-                n_term_alternatives.push(*name);
-            }
-        }
-        if !n_term_alternatives.is_empty() {
-            var_sites.push((N_TERM_SLOT, n_term_alternatives));
-        }
-        for (i, c) in pep.chars().enumerate() {
-            let mut alternatives: Vec<&str> = variable_rules
-                .iter()
-                .filter_map(|&(residue, name)| (c == residue).then_some(name))
-                .collect();
-            // Deduplicate the per-site alternatives (order-preserving). A config that
-            // lists the same variable modification twice for one residue would otherwise
-            // generate the identical peptidoform more than once. This used to be caught
-            // downstream by hashing every emitted ProForma string into a `seen_forms`
-            // HashSet -- tens of millions of String clones and hashes to guard against a
-            // degenerate config. Deduping the handful of names per site is equivalent and
-            // free: `variable_combos` picks distinct position subsets and one alternative
-            // per chosen position, so once the alternatives are unique every emitted form
-            // is unique by construction.
-            let mut seen_alt = 0usize;
-            while seen_alt < alternatives.len() {
-                if alternatives[..seen_alt].contains(&alternatives[seen_alt]) {
-                    alternatives.remove(seen_alt);
+        let n_rows = batch.num_rows();
+        if n_threads <= 1 || n_rows < PAR_MIN_BATCH_ROWS {
+            for k in 0..n_rows {
+                let row_pep_id = ids.value(k);
+                let pep = peps.value(k);
+                let row_prot = str_batch_value(&prot_view, k, "protein", p.peptides, row_offset)?;
+                let row_label = str_batch_value(&label_view, k, "label", p.peptides, row_offset)?;
+                let tid = tids.value(k);
+                let row_starts_protein = nterms.is_some_and(|a| a.value(k));
+                let (z_lo, z_hi) = charge_bounds(p.cfg, pep);
+                let base_pep_id = if tid >= 0 { tid as u32 } else { row_pep_id };
+                let pair_comp = if mz_range.is_some() {
+                    resolve_pair_composition(
+                        row_pep_id,
+                        pep,
+                        tid,
+                        &mut last_target,
+                        &mut fallback,
+                        &t,
+                        p.peptides,
+                    )?
                 } else {
-                    seen_alt += 1;
+                    None
+                };
+
+                populate_sites(
+                    &compiled,
+                    pep,
+                    row_starts_protein,
+                    &mut serial_scratch.fixed_buf,
+                    &mut serial_scratch.var_sites_buf,
+                );
+                let fixed_buf = &serial_scratch.fixed_buf;
+                let mods_buf = &mut serial_scratch.mods_buf;
+                let form_buf = &mut serial_scratch.form_buf;
+                let mod_masses_buf = &mut serial_scratch.mod_masses_buf;
+                for_each_variable_combo(
+                    &serial_scratch.var_sites_buf,
+                    p.cfg.max_variable_mods,
+                    &mut serial_scratch.combo_buf,
+                    &mut serial_scratch.combo_idx,
+                    &mut |combo| {
+                        merge_sorted_mods(fixed_buf, combo, mods_buf);
+                        let has_n_term = mods_buf
+                            .first()
+                            .is_some_and(|(slot, _)| *slot == N_TERM_SLOT);
+                        let neutral_opt = pair_comp.map(|comp| {
+                            mod_masses_buf.clear();
+                            for &(_, (_, mass)) in mods_buf.iter() {
+                                mod_masses_buf.push(mass);
+                            }
+                            mod_masses_buf.sort_by(f64::total_cmp);
+                            WATER + comp + mod_masses_buf.iter().sum::<f64>()
+                        });
+                        let mut wrote_form = false;
+                        for z in z_lo..=z_hi {
+                            if let Some(range) = mz_range {
+                                n_enumerated += 1;
+                                if let Some(neutral) = neutral_opt {
+                                    if !range.contains(mass_to_mz(neutral, z)) {
+                                        n_out_of_range += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if !wrote_form && !mods_buf.is_empty() {
+                                write_proforma_resolved_into(pep, mods_buf, form_buf);
+                                wrote_form = true;
+                            }
+                            let id = next_row_id(&mut next)?;
+                            let form_str = if mods_buf.is_empty() {
+                                pep
+                            } else {
+                                form_buf.as_str()
+                            };
+                            builders.push_row(PeptidoformRow {
+                                id,
+                                peptide_id: row_pep_id,
+                                base_peptide_id: base_pep_id,
+                                peptide: pep,
+                                peptidoform: form_str,
+                                charge: z,
+                                label: row_label,
+                                protein: row_prot,
+                            });
+                            n_term_rows += u64::from(has_n_term);
+                            if builders.len == WRITE_TABLE_CHUNK_ROWS {
+                                builders.flush(&mut writer, p.out, &arrow_schema)?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+        } else {
+            // Validate dictionary keys and resolve paired target compositions serially in
+            // file order before dispatching bounded slices to Rayon.
+            let mut row_prots = Vec::with_capacity(n_rows);
+            let mut row_labels = Vec::with_capacity(n_rows);
+            pair_comps.clear();
+            if mz_range.is_some() {
+                pair_comps.reserve(n_rows);
+            }
+            for k in 0..n_rows {
+                let row_pep_id = ids.value(k);
+                let pep = peps.value(k);
+                row_prots.push(str_batch_value(
+                    &prot_view, k, "protein", p.peptides, row_offset,
+                )?);
+                row_labels.push(str_batch_value(
+                    &label_view,
+                    k,
+                    "label",
+                    p.peptides,
+                    row_offset,
+                )?);
+                if mz_range.is_some() {
+                    pair_comps.push(resolve_pair_composition(
+                        row_pep_id,
+                        pep,
+                        tids.value(k),
+                        &mut last_target,
+                        &mut fallback,
+                        &t,
+                        p.peptides,
+                    )?);
                 }
             }
-            if !alternatives.is_empty() {
-                var_sites.push((residue_slot(i), alternatives));
-            }
-        }
-
-        for combo in variable_combos(&var_sites, p.cfg.max_variable_mods) {
-            let mut mods = fixed.clone();
-            mods.extend(combo);
-            mods.sort_by_key(|(pos, _)| *pos);
-            let form = proforma(pep, &mods);
-            let has_n_term = mods.first().is_some_and(|(slot, _)| *slot == N_TERM_SLOT);
-            let mut mod_masses: Vec<f64> = if pair_composition.is_some() {
-                mods.iter()
-                    .map(|(_, name)| mod_mass.get(name).copied().unwrap_or(0.0))
-                    .collect()
-            } else {
-                Vec::new()
+            let ctx = ExpandCtx {
+                compiled: &compiled,
+                cfg: p.cfg,
+                mz_range,
+                peps,
+                nterms,
+                pair_comps: &pair_comps,
             };
-            for z in z_lo..=z_hi {
-                if let Some(range) = mz_range {
-                    n_enumerated += 1;
-                    if let Some(comp) = pair_composition {
-                        if !range.contains(decision_mz(comp, &mut mod_masses, z)) {
-                            n_out_of_range += 1;
-                            continue;
+            let sub_rows = (n_threads * 4 * PAR_SLICE_ROWS).min(n_rows);
+            for sub_start in (0..n_rows).step_by(sub_rows) {
+                let sub_end = (sub_start + sub_rows).min(n_rows);
+                let sub_len = sub_end - sub_start;
+                let slice_len = (sub_len / (n_threads * 4)).clamp(1, PAR_SLICE_ROWS);
+                let ranges: Vec<std::ops::Range<usize>> = (sub_start..sub_end)
+                    .step_by(slice_len)
+                    .map(|s| s..(s + slice_len).min(sub_end))
+                    .collect();
+                let slices: Vec<Result<SliceOut>> = ranges
+                    .into_par_iter()
+                    .map_init(WorkerScratch::new, |scratch, range| {
+                        expand_slice(&ctx, range, scratch)
+                    })
+                    .collect();
+                for slice_res in slices {
+                    let slice = slice_res?;
+                    n_enumerated += slice.n_enumerated;
+                    n_out_of_range += slice.n_out_of_range;
+                    let mut c_idx = 0usize;
+                    for run in &slice.runs {
+                        let k = run.k as usize;
+                        let row_pep_id = ids.value(k);
+                        let pep = peps.value(k);
+                        let tid = tids.value(k);
+                        let base_pep_id = if tid >= 0 { tid as u32 } else { row_pep_id };
+                        let row_prot = row_prots[k];
+                        let row_label = row_labels[k];
+                        let f_start = run.form_start as usize;
+                        let f_end = f_start + run.form_len as usize;
+                        for form in &slice.forms[f_start..f_end] {
+                            let form_str = if form.pf_len == 0 {
+                                pep
+                            } else {
+                                let s = form.pf_start as usize;
+                                let e = s + form.pf_len as usize;
+                                std::str::from_utf8(&slice.pf_bytes[s..e]).expect("valid utf8")
+                            };
+                            let n_z = form.n_charges as usize;
+                            for &z in &slice.charges[c_idx..c_idx + n_z] {
+                                let id = next_row_id(&mut next)?;
+                                builders.push_row(PeptidoformRow {
+                                    id,
+                                    peptide_id: row_pep_id,
+                                    base_peptide_id: base_pep_id,
+                                    peptide: pep,
+                                    peptidoform: form_str,
+                                    charge: z,
+                                    label: row_label,
+                                    protein: row_prot,
+                                });
+                                n_term_rows += u64::from(form.has_n_term);
+                                if builders.len == WRITE_TABLE_CHUNK_ROWS {
+                                    builders.flush(&mut writer, p.out, &arrow_schema)?;
+                                }
+                            }
+                            c_idx += n_z;
                         }
                     }
                 }
-                // The id is the row's global index across flushed chunks; never wraps u32.
-                let id = u32::try_from(next).map_err(|_| {
-                    anyhow::anyhow!(
-                        "peptidoforms: more than {} peptidoform rows, which their id column \
-                         cannot number; narrow the search space (variable modifications, \
-                         charge range, digest) or split the FASTA",
-                        u32::MAX
-                    )
-                })?;
-                next += 1;
-                id_c.push(id);
-                pepid_c.push(pep_id[row]);
-                base_c.push(base_pep_id);
-                pep_c.push(pep.clone());
-                pform_c.push(form.clone());
-                charge_c.push(z);
-                label_c.push(label[row].clone());
-                prot_c.push(protein[row].clone());
-                n_term_rows += u64::from(has_n_term);
-                if id_c.len() == WRITE_TABLE_CHUNK_ROWS {
-                    flush!();
-                }
             }
         }
+        row_offset += n_rows;
     }
 
     if let Some(range) = mz_range {
@@ -662,10 +1469,12 @@ pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
         );
     }
 
-    // The short last chunk, or the one empty chunk that gives an empty table its columns.
-    if !id_c.is_empty() || next == 0 {
-        flush!();
-    }
+    // Flush the trailing chunk, or open an empty file so a 0-row input keeps its 8-column schema.
+    builders.flush(&mut writer, p.out, &arrow_schema)?;
+    let writer = match writer {
+        Some(w) => w,
+        None => BatchWriter::with_options(p.out, arrow_schema, WriteOptions::new().content_hash())?,
+    };
     let file = writer.close_hashed()?;
     let rows = file.rows;
 
@@ -709,6 +1518,17 @@ pub fn run_hashed(p: PeptidoformsParams) -> Result<Written> {
     report.write_for(p.out)?;
 
     info!(rows, elapsed_ms = elapsed, "peptidoforms: done");
+    const LARGE_PEPTIDOFORMS_WARN: u64 = 30_000_000;
+    if rows > LARGE_PEPTIDOFORMS_WARN {
+        warn!(
+            rows,
+            threshold = LARGE_PEPTIDOFORMS_WARN,
+            "peptidoforms: library holds {rows} precursors (>{LARGE_PEPTIDOFORMS_WARN}); \
+             unbanded extraction may require large memory. Consider narrowing \
+             peptidoforms.precursor_mz_min/max, digest.min_len..max_len, \
+             peptidoforms.max_variable_mods, or setting groups.window_groups = \"auto\""
+        );
+    }
     Ok(report.written())
 }
 
@@ -1323,5 +2143,526 @@ mod tests {
         assert_eq!(composition_mass("PEPTIDEK"), composition_mass("peptidek"));
         assert_eq!(composition_mass("PEPXIDEK"), None);
         assert_eq!(composition_mass("PEP1"), None);
+    }
+
+    #[test]
+    fn streaming_peptidoforms_multi_chunk_and_out_of_order_mz_fallback() {
+        let dir = std::env::temp_dir().join(format!("mumdia_pfx_stream_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+
+        // (a) Multi-chunk (> 65_536 output rows): 16,500 peptides * 4 charges = 66,000 rows.
+        let n_peps = 16_500usize;
+        let big_in = path("big_peptides.parquet");
+        let big_out = path("big_pf.parquet");
+        let peps: Vec<String> = (0..n_peps).map(|i| format!("AA{}PEK", i % 10)).collect();
+        mumdia_io::table::write_table(
+            &big_in,
+            vec![
+                Col::U32("id".into(), (0..n_peps as u32).collect()),
+                Col::Str("peptide".into(), peps),
+                Col::Str("protein".into(), vec!["P1".to_string(); n_peps]),
+                Col::I32("start".into(), vec![0; n_peps]),
+                Col::I32("end".into(), vec![6; n_peps]),
+                Col::Str("label".into(), vec!["target".to_string(); n_peps]),
+                Col::I32("target_id".into(), vec![-1; n_peps]),
+                Col::Str("decoy_strategy".into(), vec!["none".to_string(); n_peps]),
+            ],
+        )
+        .unwrap();
+        let cfg_big = PeptidoformsConfig {
+            variable_mods: vec![],
+            charge_min: 1,
+            charge_max: 4,
+            ..PeptidoformsConfig::default()
+        };
+        let written = run_hashed(PeptidoformsParams {
+            peptides: &big_in,
+            out: &big_out,
+            cfg: &cfg_big,
+        })
+        .unwrap();
+        assert_eq!(written.rows, (n_peps * 4) as u64);
+        assert!(written.rows > WRITE_TABLE_CHUNK_ROWS as u64);
+        assert_eq!(
+            written.content_hash,
+            mumdia_io::hash::blake3_file(&big_out).unwrap()
+        );
+        let t_big = TableFile::open(&big_out).unwrap();
+        assert_eq!(
+            t_big.u32("id").unwrap(),
+            (0..written.rows as u32).collect::<Vec<_>>()
+        );
+
+        // (b) m/z filtering on paired, targets-then-decoys, decoys-before-targets, unknown
+        // residue `'X'` target whose decoy stays kept (`Some(None)`), absent `target_id`
+        // fallback, and sparse `target_id` promotion (`> 1 << 16`).
+        let mz2 = mz_of("PEPTIDEK", 2);
+        let cfg_mz = PeptidoformsConfig {
+            variable_mods: vec![],
+            charge_min: 2,
+            charge_max: 3,
+            precursor_mz_min: Some(mz2 - 0.5),
+            precursor_mz_max: Some(mz2 + 0.5),
+            ..PeptidoformsConfig::default()
+        };
+        let write_peps = |name: &str, rows: &[(u32, &str, &str, i32)]| -> String {
+            let p = path(name);
+            let n = rows.len();
+            mumdia_io::table::write_table(
+                &p,
+                vec![
+                    Col::U32("id".into(), rows.iter().map(|r| r.0).collect()),
+                    Col::Str(
+                        "peptide".into(),
+                        rows.iter().map(|r| r.1.to_string()).collect(),
+                    ),
+                    Col::Str("protein".into(), vec!["P1".to_string(); n]),
+                    Col::I32("start".into(), vec![0; n]),
+                    Col::I32("end".into(), vec![8; n]),
+                    Col::Str(
+                        "label".into(),
+                        rows.iter().map(|r| r.2.to_string()).collect(),
+                    ),
+                    Col::I32("target_id".into(), rows.iter().map(|r| r.3).collect()),
+                    Col::Str("decoy_strategy".into(), vec!["reverse".to_string(); n]),
+                ],
+            )
+            .unwrap();
+            p
+        };
+        let read_rows = |p: &str| -> Vec<(String, i32, String, u32)> {
+            let t = TableFile::open(p).unwrap();
+            let pf = t.str("peptidoform").unwrap();
+            let z = t.i32("charge").unwrap();
+            let l = t.str("label").unwrap();
+            let b = t.u32("base_peptide_id").unwrap();
+            (0..t.nrows)
+                .map(|i| (pf[i].clone(), z[i], l[i].clone(), b[i]))
+                .collect()
+        };
+        let paired = [
+            (0, "PEPTIDEK", "target", -1),
+            (1, "WWWWWWWK", "decoy", 0),   // kept with target mass (z=2)
+            (2, "PEPXIDEK", "target", -1), // unknown residue -> Some(None), kept for z=2,3
+            (3, "WWWWWWWR", "decoy", 2),   // must inherit Some(None), kept for z=2,3
+            (4, "EDITPEPK", "decoy", 99),  // absent target -> own mass (z=2)
+        ];
+        let targets_first = [paired[0], paired[2], paired[1], paired[3], paired[4]];
+        let decoys_first = [paired[1], paired[3], paired[4], paired[0], paired[2]];
+        let sparse = [
+            (70_000, "PEPTIDEK", "target", -1),
+            (70_001, "WWWWWWWK", "decoy", 70_000),
+            (70_002, "PEPXIDEK", "target", -1),
+            (70_003, "WWWWWWWR", "decoy", 70_002),
+            (70_004, "EDITPEPK", "decoy", 99),
+        ];
+        let out_paired = path("paired.parquet");
+        let out_tf = path("targets_first.parquet");
+        let out_df = path("decoys_first.parquet");
+        let out_sparse = path("sparse.parquet");
+        let p_paired = write_peps("paired.parquet.in", &paired);
+        let p_tf = write_peps("tf.parquet.in", &targets_first);
+        let p_df = write_peps("df.parquet.in", &decoys_first);
+        let p_sparse = write_peps("sparse.parquet.in", &sparse);
+        for (inp, outp) in [
+            (&p_paired, &out_paired),
+            (&p_tf, &out_tf),
+            (&p_df, &out_df),
+            (&p_sparse, &out_sparse),
+        ] {
+            run(PeptidoformsParams {
+                peptides: inp,
+                out: outp,
+                cfg: &cfg_mz,
+            })
+            .unwrap();
+        }
+        let mut r_paired = read_rows(&out_paired);
+        let mut r_tf = read_rows(&out_tf);
+        let mut r_df = read_rows(&out_df);
+        r_paired.sort();
+        r_tf.sort();
+        r_df.sort();
+        assert_eq!(r_paired, r_tf);
+        assert_eq!(r_paired, r_df);
+        assert!(r_paired.iter().any(|r| r.0 == "WWWWWWWR" && r.1 == 3));
+        assert!(r_paired.iter().any(|r| r.0 == "WWWWWWWK" && r.1 == 2));
+        assert!(!r_paired.iter().any(|r| r.0 == "WWWWWWWK" && r.1 == 3));
+        assert!(r_paired.iter().any(|r| r.0 == "EDITPEPK" && r.1 == 2));
+        let r_sparse = read_rows(&out_sparse);
+        assert_eq!(r_sparse.len(), r_paired.len());
+        assert!(r_sparse.iter().any(|r| r.0 == "WWWWWWWR" && r.1 == 3));
+
+        // (c) Empty 0-row input produces a valid 0-row 8-column table.
+        let empty_in = path("empty_peps.parquet");
+        let empty_out = path("empty_pf.parquet");
+        write_peps("empty_peps.parquet", &[]);
+        let w_empty = run_hashed(PeptidoformsParams {
+            peptides: &empty_in,
+            out: &empty_out,
+            cfg: &PeptidoformsConfig::default(),
+        })
+        .unwrap();
+        assert_eq!(w_empty.rows, 0);
+        let t_empty = TableFile::open(&empty_out).unwrap();
+        assert_eq!(t_empty.nrows, 0);
+        assert_eq!(
+            t_empty.column_names(),
+            vec![
+                "id",
+                "peptide_id",
+                "base_peptide_id",
+                "peptide",
+                "peptidoform",
+                "charge",
+                "label",
+                "protein"
+            ]
+        );
+
+        // (d) NULL in a required column is refused with column name and row number.
+        let null_in = path("null_peps.parquet");
+        let null_out = path("null_pf.parquet");
+        mumdia_io::table::write_table(
+            &null_in,
+            vec![
+                Col::U32("id".into(), vec![0, 1]),
+                Col::OptStr("peptide".into(), vec![Some("PEPTIDEK".into()), None]),
+                Col::Str("protein".into(), vec!["P1".into(), "P1".into()]),
+                Col::I32("start".into(), vec![0, 0]),
+                Col::I32("end".into(), vec![8, 8]),
+                Col::Str("label".into(), vec!["target".into(), "target".into()]),
+                Col::I32("target_id".into(), vec![-1, -1]),
+                Col::Str("decoy_strategy".into(), vec!["none".into(), "none".into()]),
+            ],
+        )
+        .unwrap();
+        let err = run(PeptidoformsParams {
+            peptides: &null_in,
+            out: &null_out,
+            cfg: &PeptidoformsConfig::default(),
+        })
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("peptide") && err.contains("row 1"), "{err}");
+
+        // Also test NULL in dictionary-decoded required column (`label`).
+        let null_dict_in = path("null_dict_peps.parquet");
+        let null_dict_out = path("null_dict_pf.parquet");
+        mumdia_io::table::write_table(
+            &null_dict_in,
+            vec![
+                Col::U32("id".into(), vec![0, 1]),
+                Col::Str("peptide".into(), vec!["PEPTIDEK".into(), "AAAPEK".into()]),
+                Col::Str("protein".into(), vec!["P1".into(), "P1".into()]),
+                Col::I32("start".into(), vec![0, 0]),
+                Col::I32("end".into(), vec![8, 6]),
+                Col::OptStr("label".into(), vec![Some("target".into()), None]),
+                Col::I32("target_id".into(), vec![-1, -1]),
+                Col::Str("decoy_strategy".into(), vec!["none".into(), "none".into()]),
+            ],
+        )
+        .unwrap();
+        let err = run(PeptidoformsParams {
+            peptides: &null_dict_in,
+            out: &null_dict_out,
+            cfg: &PeptidoformsConfig::default(),
+        })
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("label") && err.contains("row 1"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_sorted_mods_matches_sort_by_key() {
+        let mut out = Vec::new();
+        type ModSlice<'a> = &'a [(usize, ResolvedMod<'a>)];
+        let cases: &[(ModSlice<'_>, ModSlice<'_>)] = &[
+            (&[], &[]),
+            (&[(0, ("Acetyl", 42.0))], &[]),
+            (&[], &[(0, ("Acetyl", 42.0)), (3, ("Oxidation", 16.0))]),
+            (
+                &[(0, ("Propionyl", 56.0)), (4, ("Carbamidomethyl", 57.0))],
+                &[(2, ("Phospho", 80.0)), (5, ("Oxidation", 16.0))],
+            ),
+            (
+                &[
+                    (1, ("Carbamidomethyl", 57.0)),
+                    (3, ("Carbamidomethyl", 57.0)),
+                ],
+                &[
+                    (0, ("Acetyl", 42.0)),
+                    (2, ("Phospho", 80.0)),
+                    (4, ("Oxidation", 16.0)),
+                ],
+            ),
+        ];
+        for &(fixed, combo) in cases {
+            merge_sorted_mods(fixed, combo, &mut out);
+            let mut expected = Vec::new();
+            expected.extend_from_slice(fixed);
+            expected.extend_from_slice(combo);
+            expected.sort_by_key(|(pos, _)| *pos);
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn write_proforma_into_ascii_fast_path_matches_char_loop() {
+        let cases: &[(&str, &[(usize, &str)])] = &[
+            ("", &[]),
+            ("", &[(N_TERM_SLOT, "Acetyl")]),
+            ("PEPTIDEK", &[]),
+            ("SEK", &[(N_TERM_SLOT, "Acetyl")]),
+            ("SEK", &[(residue_slot(0), "Phospho")]),
+            ("PEPTIDEK", &[(residue_slot(3), "Phospho")]),
+            ("PEPTIDEK", &[(residue_slot(7), "Oxidation")]),
+            (
+                "PEPCM",
+                &[
+                    (residue_slot(3), "Carbamidomethyl"),
+                    (residue_slot(4), "Oxidation"),
+                ],
+            ),
+            (
+                "CMSK",
+                &[
+                    (N_TERM_SLOT, "Acetyl"),
+                    (residue_slot(0), "Carbamidomethyl"),
+                    (residue_slot(1), "Oxidation"),
+                    (residue_slot(2), "Phospho"),
+                    (residue_slot(3), "HCysThiolactone"),
+                ],
+            ),
+        ];
+        let mut fast = String::new();
+        let mut legacy = String::new();
+        for &(pep, mods) in cases {
+            let resolved: Vec<(usize, ResolvedMod<'_>)> = mods
+                .iter()
+                .map(|&(slot, name)| (slot, (name, 0.0)))
+                .collect();
+            write_proforma_resolved_into(pep, &resolved, &mut fast);
+            write_proforma_into(pep, mods, &mut legacy);
+            assert_eq!(fast, legacy, "pep={pep:?} mods={mods:?}");
+        }
+    }
+
+    #[test]
+    fn parallel_peptidoforms_matches_serial_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!("mumdia_pfx_par_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+
+        // 1,100 target rows followed by 1,100 out-of-order decoy rows (2,200 >= PAR_MIN_BATCH_ROWS),
+        // exercising fixed C, var M/S/T/Y, ProteinNTerm Acetyl, unknown residue X, and out-of-order
+        // TargetCompositions fallback across >65,536 emitted rows.
+        let half = 1_100usize;
+        let n = half * 2;
+        let mut ids = Vec::with_capacity(n);
+        let mut peps = Vec::with_capacity(n);
+        let mut labels = Vec::with_capacity(n);
+        let mut tids = Vec::with_capacity(n);
+        let mut flags = Vec::with_capacity(n);
+        for i in 0..half {
+            ids.push(i as u32);
+            peps.push(if i == 17 {
+                "MCAXSYSMK".to_string()
+            } else {
+                "MCATSYSMK".to_string()
+            });
+            labels.push("target".to_string());
+            tids.push(-1i32);
+            flags.push(i % 4 == 0);
+        }
+        for i in 0..half {
+            ids.push((half + i) as u32);
+            peps.push(if i == 17 {
+                "MSYSXACMK".to_string()
+            } else {
+                "MSYSTACMK".to_string()
+            });
+            labels.push("decoy".to_string());
+            tids.push(i as i32);
+            flags.push(i % 4 == 0);
+        }
+        let in_path = path("peps.parquet");
+        mumdia_io::table::write_table(
+            &in_path,
+            vec![
+                Col::U32("id".into(), ids),
+                Col::Str("peptide".into(), peps),
+                Col::Str("protein".into(), vec!["P1".to_string(); n]),
+                Col::I32("start".into(), vec![0; n]),
+                Col::I32("end".into(), vec![9; n]),
+                Col::Str("label".into(), labels),
+                Col::I32("target_id".into(), tids),
+                Col::Str("decoy_strategy".into(), vec!["reverse".to_string(); n]),
+                Col::Bool("protein_n_term".into(), flags),
+            ],
+        )
+        .unwrap();
+
+        let base_cfg = PeptidoformsConfig {
+            fixed_mods: vec![term("Carbamidomethyl", 'C', ModPosition::Anywhere)],
+            variable_mods: vec![
+                term("Oxidation", 'M', ModPosition::Anywhere),
+                term("Phospho", 'S', ModPosition::Anywhere),
+                term("Phospho", 'T', ModPosition::Anywhere),
+                term("Phospho", 'Y', ModPosition::Anywhere),
+                term("Acetyl", '*', ModPosition::ProteinNTerm),
+            ],
+            max_variable_mods: 2,
+            charge_min: 2,
+            charge_max: 4,
+            ..PeptidoformsConfig::default()
+        };
+        let mz_cfg = PeptidoformsConfig {
+            precursor_mz_min: Some(350.0),
+            precursor_mz_max: Some(650.0),
+            ..base_cfg.clone()
+        };
+
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for (tag, cfg) in [("nomz", &base_cfg), ("mz", &mz_cfg)] {
+            let out1 = path(&format!("{tag}_1.parquet"));
+            let out4 = path(&format!("{tag}_4.parquet"));
+            let w1 = pool1
+                .install(|| {
+                    run_hashed(PeptidoformsParams {
+                        peptides: &in_path,
+                        out: &out1,
+                        cfg,
+                    })
+                })
+                .unwrap();
+            let w4 = pool4
+                .install(|| {
+                    run_hashed(PeptidoformsParams {
+                        peptides: &in_path,
+                        out: &out4,
+                        cfg,
+                    })
+                })
+                .unwrap();
+            assert!(
+                w1.rows > WRITE_TABLE_CHUNK_ROWS as u64,
+                "{tag}: rows={}",
+                w1.rows
+            );
+            assert_eq!(w1.rows, w4.rows, "{tag}");
+            assert_eq!(w1.content_hash, w4.content_hash, "{tag}");
+            assert_eq!(
+                std::fs::read(&out1).unwrap(),
+                std::fs::read(&out4).unwrap(),
+                "{tag}"
+            );
+            let t1 = TableFile::open(&out1).unwrap();
+            assert_eq!(
+                t1.u32("id").unwrap(),
+                (0..w1.rows as u32).collect::<Vec<_>>()
+            );
+        }
+
+        // 0-row input under parallel pool keeps valid 8-column schema.
+        let empty_in = path("empty_par_in.parquet");
+        let empty_out = path("empty_par_out.parquet");
+        mumdia_io::table::write_table(
+            &empty_in,
+            vec![
+                Col::U32("id".into(), vec![]),
+                Col::Str("peptide".into(), vec![]),
+                Col::Str("protein".into(), vec![]),
+                Col::I32("start".into(), vec![]),
+                Col::I32("end".into(), vec![]),
+                Col::Str("label".into(), vec![]),
+                Col::I32("target_id".into(), vec![]),
+                Col::Str("decoy_strategy".into(), vec![]),
+                Col::Bool("protein_n_term".into(), vec![]),
+            ],
+        )
+        .unwrap();
+        let we = pool4
+            .install(|| {
+                run_hashed(PeptidoformsParams {
+                    peptides: &empty_in,
+                    out: &empty_out,
+                    cfg: &base_cfg,
+                })
+            })
+            .unwrap();
+        assert_eq!(we.rows, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mz_range_all_charges_dropped_skips_proforma_formatting() {
+        let dir = std::env::temp_dir().join(format!("mumdia_pfx_drop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let in_path = path("drop_in.parquet");
+        let out_all = path("all.parquet");
+        let out_lim = path("lim.parquet");
+        mumdia_io::table::write_table(
+            &in_path,
+            vec![
+                Col::U32("id".into(), vec![0, 1]),
+                Col::Str("peptide".into(), vec!["PEPTIDEK".into(), "MWWWWWK".into()]),
+                Col::Str("protein".into(), vec!["P1".into(), "P2".into()]),
+                Col::I32("start".into(), vec![0, 0]),
+                Col::I32("end".into(), vec![8, 7]),
+                Col::Str("label".into(), vec!["target".into(), "target".into()]),
+                Col::I32("target_id".into(), vec![-1, -1]),
+                Col::Str("decoy_strategy".into(), vec!["none".into(), "none".into()]),
+            ],
+        )
+        .unwrap();
+        let mz2 = mz_of("PEPTIDEK", 2);
+        let cfg_all = PeptidoformsConfig {
+            charge_min: 2,
+            charge_max: 3,
+            ..PeptidoformsConfig::default()
+        };
+        let cfg_lim = PeptidoformsConfig {
+            precursor_mz_min: Some(mz2 - 0.5),
+            precursor_mz_max: Some(mz2 + 0.5),
+            ..cfg_all.clone()
+        };
+        let w_all = run_hashed(PeptidoformsParams {
+            peptides: &in_path,
+            out: &out_all,
+            cfg: &cfg_all,
+        })
+        .unwrap();
+        let w_lim = run_hashed(PeptidoformsParams {
+            peptides: &in_path,
+            out: &out_lim,
+            cfg: &cfg_lim,
+        })
+        .unwrap();
+        let rep: serde_json::Value =
+            mumdia_io::json::read_json(&format!("{out_lim}.report.json")).unwrap();
+        assert_eq!(w_lim.rows, 1);
+        assert_eq!(
+            rep["stats"]["out_of_mz_range_rows"].as_u64().unwrap(),
+            w_all.rows - w_lim.rows
+        );
+        let t = TableFile::open(&out_lim).unwrap();
+        assert_eq!(t.str("peptidoform").unwrap(), vec!["PEPTIDEK"]);
+        assert_eq!(t.i32("charge").unwrap(), vec![2]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

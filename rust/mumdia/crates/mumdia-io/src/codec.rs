@@ -24,13 +24,15 @@
 //!
 //! The work runs on a DEDICATED rayon pool, never on the global one: a writer called from
 //! a global worker that queued its columns on the global pool and waited for them could wait
-//! forever at `--threads 1`. And a writer called from inside ANY rayon pool encodes on its
-//! own thread instead of waiting for the codec pool, because rayon lets a worker that waits
-//! on another pool steal jobs of its own pool meanwhile, and such a job could try to take a
-//! lock the waiting writer's caller holds. The parallel path is therefore taken from plain
-//! OS threads only: the main thread, extract's chromatogram writer thread, the features
-//! writer thread. A band or run already running on the global pool is parallel at that
-//! level. The codec pool's jobs never wait on anything but their own column.
+//! forever at `--threads 1`. Workers of the codec pool itself carry a thread-local marker
+//! (`IN_CODEC_POOL`) and always fall back to serial execution, so the wait-for graph is
+//! strictly acyclic (callers -> codec workers only). Workers of an external rayon pool (such
+//! as `map_pooled` chain pools) dispatch via `Claim::run`, which uses `pool.spawn` plus a
+//! blocking `sync_channel(1)` wait rather than `pool.install`: rayon's `in_worker_cross`
+//! path otherwise steals jobs from the caller's own pool while waiting, which could
+//! self-deadlock on a mutex held across a Parquet read or write. Plain OS threads use
+//! `pool.install` (`in_worker_cold`: pure condvar park, zero stealing). The codec pool's
+//! jobs never wait on anything but their own column.
 //!
 //! The pool is shared by every plain-thread writer and decoder of the process, so it counts
 //! the callers inside it. When as many callers are waiting on it as it has threads, the
@@ -49,8 +51,9 @@
 //! it, in the same order, so the file is the same bytes. The groups in flight are bounded by
 //! the codec pool: never more than it has threads, and none without a pool (`--threads 1`,
 //! `MUMDIA_PARQUET_THREADS` 0 or 1), so the setting adds no thread of its own. A writer
-//! called from inside a rayon pool encodes each group on its own thread, as above.
+//! called from inside the codec pool encodes each group on its own thread, as above.
 
+use std::cell::Cell;
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -67,34 +70,85 @@ use parquet::file::writer::SerializedFileWriter;
 use rayon::prelude::*;
 
 /// The codec pool's size when neither `MUMDIA_PARQUET_THREADS` nor [`set_codec_threads`]
-/// says otherwise, and the ceiling applied to the machine's parallelism. Encoding one row
-/// group is a few hundred column jobs of ~1-10 ms each, so a handful of threads takes most
-/// of the gain and more would only compete with the stage's own pool.
+/// says otherwise on machines with up to `2 * DEFAULT_CODEC_THREADS` cores. Larger machines
+/// scale at `cores / 2` up to [`MAX_CODEC_THREADS`].
 pub const DEFAULT_CODEC_THREADS: usize = 8;
+
+/// Upper bound on automatic codec-pool sizing for wide multi-core hosts.
+pub const MAX_CODEC_THREADS: usize = 16;
+
+const IN_FLIGHT_BYTES_PER_THREAD: usize = 128 << 20; // 128 MiB per codec thread
+const MAX_IN_FLIGHT_BYTES_CAP: usize = 1 << 30; // 1 GiB process-wide cap
+
+fn default_max_in_flight_bytes(threads: usize) -> usize {
+    threads
+        .saturating_mul(IN_FLIGHT_BYTES_PER_THREAD)
+        .clamp(IN_FLIGHT_BYTES_PER_THREAD, MAX_IN_FLIGHT_BYTES_CAP)
+}
+
+fn codec_threads_for_budget(ceiling: usize) -> usize {
+    if ceiling <= 1 {
+        return 1;
+    }
+    if ceiling <= 2 * DEFAULT_CODEC_THREADS {
+        ceiling.min(DEFAULT_CODEC_THREADS)
+    } else {
+        (ceiling / 2).min(MAX_CODEC_THREADS)
+    }
+}
+
+thread_local! {
+    /// `true` exclusively on worker threads owned by any [`CodecPool`].
+    static IN_CODEC_POOL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the calling thread is a worker of a [`CodecPool`].
+pub(crate) fn in_codec_pool() -> bool {
+    IN_CODEC_POOL.with(Cell::get)
+}
 
 /// Set by the CLI from `--threads` before any artifact is written; 0 means unset.
 static REQUESTED: AtomicUsize = AtomicUsize::new(0);
 
 static POOL: OnceLock<Option<Arc<CodecPool>>> = OnceLock::new();
 
-/// A rayon pool for column jobs, with a count of the plain-thread callers inside it.
+/// A rayon pool for column jobs, with CPU and byte admission control shared by all callers.
 pub(crate) struct CodecPool {
-    pool: rayon::ThreadPool,
-    /// Callers currently in [`Claim::install`], each a plain thread waiting on its own jobs.
+    pub(crate) pool: rayon::ThreadPool,
+    /// Active turns across BOTH synchronous [`Claim`]s and asynchronous
+    /// `ColumnEncoder::submit` jobs (`CallerPermit`).
     callers: AtomicUsize,
+    /// Total estimated Arrow bytes across all `ColumnEncoder::submit` jobs
+    /// currently in flight (encoding or awaiting append) on this pool.
+    in_flight_bytes: AtomicUsize,
+    /// Hard process-wide cap on `in_flight_bytes`.
+    max_in_flight_bytes: usize,
 }
 
 impl CodecPool {
     /// A codec pool of `threads` threads named `mumdia-codec-{i}`.
     pub(crate) fn new(threads: usize) -> Result<Arc<CodecPool>> {
+        Self::with_max_in_flight_bytes(threads, default_max_in_flight_bytes(threads))
+    }
+
+    /// A codec pool of `threads` threads with an explicit byte budget for in-flight
+    /// asynchronous row-group encodes.
+    pub(crate) fn with_max_in_flight_bytes(
+        threads: usize,
+        max_in_flight_bytes: usize,
+    ) -> Result<Arc<CodecPool>> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("mumdia-codec-{i}"))
+            .start_handler(|_| IN_CODEC_POOL.with(|c| c.set(true)))
+            .exit_handler(|_| IN_CODEC_POOL.with(|c| c.set(false)))
             .build()
             .map_err(|e| anyhow!("building the parquet codec pool: {e}"))?;
         Ok(Arc::new(CodecPool {
             pool,
             callers: AtomicUsize::new(0),
+            in_flight_bytes: AtomicUsize::new(0),
+            max_in_flight_bytes,
         }))
     }
 
@@ -102,15 +156,91 @@ impl CodecPool {
     pub(crate) fn threads(&self) -> usize {
         self.pool.current_num_threads()
     }
+
+    fn try_acquire_async(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> Option<(CallerPermit, Arc<BytesPermit>)> {
+        let limit = self.threads();
+        self.callers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()?;
+        let caller = CallerPermit(Arc::clone(self));
+        let reserve = bytes.max(1);
+        let max_bytes = self.max_in_flight_bytes;
+        if self
+            .in_flight_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(reserve).filter(|&next| next <= max_bytes)
+            })
+            .is_err()
+        {
+            // `caller` drops here, atomically rolling back `callers`.
+            return None;
+        }
+        let bytes_permit = Arc::new(BytesPermit {
+            pool: Arc::clone(self),
+            bytes: reserve,
+        });
+        Some((caller, bytes_permit))
+    }
+}
+
+struct CallerPermit(Arc<CodecPool>);
+
+impl Drop for CallerPermit {
+    fn drop(&mut self) {
+        self.0.callers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct BytesPermit {
+    pool: Arc<CodecPool>,
+    bytes: usize,
+}
+
+impl Drop for BytesPermit {
+    fn drop(&mut self) {
+        self.pool
+            .in_flight_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 /// One caller's turn on a [`CodecPool`]; releases its place when dropped.
 pub(crate) struct Claim<'a>(&'a CodecPool);
 
 impl Claim<'_> {
-    /// Run `op` on the pool and wait for it.
+    /// Run `op` on the pool and wait for it. Only for plain OS threads (where `install`
+    /// parks on `LockLatch` without work-stealing).
     pub(crate) fn install<R: Send>(&self, op: impl FnOnce() -> R + Send) -> R {
         self.0.pool.install(op)
+    }
+
+    /// Run `op` on the codec pool and wait for it WITHOUT stealing jobs from the
+    /// caller's own rayon pool.
+    ///
+    /// Plain OS threads use `pool.install` (`in_worker_cold`: pure condvar park, zero
+    /// allocation). Workers of an external rayon pool (e.g. `map_pooled` chain pools)
+    /// dispatch via `pool.spawn` + `sync_channel(1)` and park on `rx.recv()`, avoiding
+    /// rayon's `in_worker_cross` work-stealing completely. Panics propagate via
+    /// `resume_unwind`.
+    pub(crate) fn run<R: Send + 'static>(&self, op: impl FnOnce() -> R + Send + 'static) -> R {
+        if rayon::current_thread_index().is_none() {
+            return self.0.pool.install(op);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.0.pool.spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op));
+            let _ = tx.send(res);
+        });
+        match rx.recv() {
+            Ok(Ok(v)) => v,
+            Ok(Err(payload)) => std::panic::resume_unwind(payload),
+            Err(_) => panic!("parquet codec pool worker exited before returning a result"),
+        }
     }
 }
 
@@ -121,12 +251,13 @@ impl Drop for Claim<'_> {
 }
 
 /// A turn on `pool` for the calling thread, or `None` when the caller should do the work on
-/// its own thread: always from inside any rayon pool (module docs), and when as many callers
-/// already wait on the pool as it has threads, so that concurrent writers beyond the pool's
-/// size keep one core each instead of queueing (module docs).
+/// its own thread: always from inside a [`CodecPool`] worker (avoiding re-entrant deadlock),
+/// for 1-thread pools, and when as many callers already hold permits on the pool as it has
+/// threads, so that concurrent writers beyond the pool's size keep one core each instead of
+/// queueing (module docs).
 pub(crate) fn claim(pool: &Option<Arc<CodecPool>>) -> Option<Claim<'_>> {
     let pool = pool.as_deref()?;
-    if rayon::current_thread_index().is_some() {
+    if in_codec_pool() || pool.threads() <= 1 {
         return None;
     }
     let limit = pool.threads();
@@ -147,8 +278,9 @@ pub fn set_codec_threads(threads: usize) {
 
 /// The number of threads the codec pool has or will have; 1 means columns are encoded on
 /// the calling thread. `MUMDIA_PARQUET_THREADS` wins (0 and 1 both mean serial), then
-/// [`set_codec_threads`] capped at [`DEFAULT_CODEC_THREADS`], then the machine's
-/// parallelism capped at [`DEFAULT_CODEC_THREADS`].
+/// [`set_codec_threads`] scaled via `codec_threads_for_budget` (up to
+/// [`DEFAULT_CODEC_THREADS`] through 16 cores and `ceiling / 2` up to [`MAX_CODEC_THREADS`]
+/// above that), then the machine's parallelism under the same rule.
 pub fn codec_threads() -> usize {
     if let Some(n) = std::env::var("MUMDIA_PARQUET_THREADS")
         .ok()
@@ -162,7 +294,7 @@ pub fn codec_threads() -> usize {
     } else {
         std::thread::available_parallelism().map_or(1, |n| n.get())
     };
-    ceiling.clamp(1, DEFAULT_CODEC_THREADS)
+    codec_threads_for_budget(ceiling)
 }
 
 /// The process-wide codec pool, or `None` when the codec runs serially.
@@ -193,38 +325,82 @@ struct RowGroup {
     batches: Vec<RecordBatch>,
 }
 
-/// A full row group being encoded as one codec-pool job: its column chunks in schema order,
-/// sent back when the job is done.
-type InFlight = std::sync::mpsc::Receiver<Result<Vec<ArrowColumnChunk>>>;
+impl RowGroup {
+    fn memory_bytes(&self) -> usize {
+        self.batches
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum()
+    }
+}
 
-/// Encode a held row group: per root, each (split) batch in arrival order, which is the
-/// sequence of writes the serial path makes to every column writer, then close the writers.
+/// A full row group being encoded as one codec-pool job: its column chunks in schema order,
+/// sent back when the job is done, plus the shared byte-budget permit held until both the
+/// worker drops the uncompressed `RowGroup` and the writer appends/drops the chunks.
+struct InFlight {
+    rx: std::sync::mpsc::Receiver<Result<Vec<ArrowColumnChunk>>>,
+    _bytes: Arc<BytesPermit>,
+}
+
+/// Encode one root field's Arrow array into its leaf column writers.
+fn encode_root(
+    field: &arrow::datatypes::Field,
+    col: &arrow::array::ArrayRef,
+    writers: &mut [ArrowColumnWriter],
+) -> Result<()> {
+    let leaves = compute_leaves(field, col)?;
+    if leaves.len() != writers.len() {
+        return Err(anyhow!(
+            "column '{}' has {} parquet leaves, the writer {}",
+            field.name(),
+            leaves.len(),
+            writers.len()
+        ));
+    }
+    for (w, leaf) in writers.iter_mut().zip(&leaves) {
+        w.write(leaf)?;
+    }
+    Ok(())
+}
+
+/// Encode a held row group: transpose column `ArrayRef`s out of `batches` (dropping
+/// `batches` immediately), then per root feed & drop each column array and close that
+/// root's writers immediately before moving to the next root.
 fn encode_held(schema: &SchemaRef, rg: RowGroup) -> Result<Vec<ArrowColumnChunk>> {
-    let RowGroup {
-        mut roots, batches, ..
-    } = rg;
-    for (i, writers) in roots.iter_mut().enumerate() {
+    let RowGroup { roots, batches, .. } = rg;
+    let n_roots = roots.len();
+    let mut cols_by_root: Vec<Vec<arrow::array::ArrayRef>> = (0..n_roots)
+        .map(|_| Vec::with_capacity(batches.len()))
+        .collect();
+    for batch in batches {
+        for (i, col) in batch.columns().iter().enumerate() {
+            cols_by_root[i].push(Arc::clone(col));
+        }
+        // `batch` drops here; `cols_by_root[i]` now owns column `i`'s Arcs.
+    }
+    let mut out = Vec::with_capacity(roots.iter().map(Vec::len).sum());
+    for (i, (mut writers, col_arrays)) in roots.into_iter().zip(cols_by_root).enumerate() {
         let field = schema.field(i);
-        for batch in &batches {
-            let leaves = compute_leaves(field, batch.column(i))?;
-            if leaves.len() != writers.len() {
-                return Err(anyhow!(
-                    "column '{}' has {} parquet leaves, the writer {}",
-                    field.name(),
-                    leaves.len(),
-                    writers.len()
-                ));
-            }
-            for (w, leaf) in writers.iter_mut().zip(&leaves) {
-                w.write(leaf)?;
-            }
+        for col in col_arrays {
+            encode_root(field, &col, &mut writers)?;
+            // `col` drops here, releasing uncompressed memory column-by-column.
+        }
+        // Close this root's writers immediately so page/dictionary buffers free
+        // before the next root starts encoding.
+        for w in writers {
+            out.push(w.close().map_err(anyhow::Error::from)?);
         }
     }
-    roots
-        .into_iter()
-        .flatten()
-        .map(|w| w.close().map_err(anyhow::Error::from))
-        .collect()
+    Ok(out)
+}
+
+/// Copy only live elements of a sliced batch into fresh buffers so holding it across a
+/// row-group boundary never pins the parent batch's backing arrays. Passing two batches
+/// bypasses `arrow_select::concat`'s single-batch no-op slice fast path.
+fn compact_batch(schema: &SchemaRef, batch: &RecordBatch) -> Result<RecordBatch> {
+    let empty = RecordBatch::new_empty(schema.clone());
+    arrow::compute::concat_batches(schema, [batch, &empty])
+        .context("compacting a sliced record batch")
 }
 
 /// A parquet writer that encodes a row group's columns concurrently and writes the file the
@@ -328,22 +504,24 @@ impl<W: Write + Send> ColumnEncoder<W> {
     /// another on the rest, so a batch of many row groups went that many calls deep.
     pub(crate) fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         let mut rest = batch.clone();
+        let mut sliced = false;
         loop {
             let buffered = self.in_progress.as_ref().map_or(0, |rg| rg.rows);
             match self.max_rows {
                 Some(max) if buffered + rest.num_rows() > max => {
                     // `buffered < max`: a full group is closed by the write that filled it.
                     let to_write = max - buffered;
-                    self.write_part(&rest.slice(0, to_write))?;
+                    self.write_part(&rest.slice(0, to_write), true)?;
                     rest = rest.slice(to_write, rest.num_rows() - to_write);
+                    sliced = true;
                 }
-                _ => return self.write_part(&rest),
+                _ => return self.write_part(&rest, sliced),
             }
         }
     }
 
     /// Encode a batch that fits the row group in progress (or opens one).
-    fn write_part(&mut self, batch: &RecordBatch) -> Result<()> {
+    fn write_part(&mut self, batch: &RecordBatch, sliced: bool) -> Result<()> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
@@ -369,34 +547,27 @@ impl<W: Write + Send> ColumnEncoder<W> {
                 batches: Vec::new(),
             });
         }
-        let rg = self.in_progress.as_mut().expect("row group opened above");
-        rg.rows += batch.num_rows();
-        if self.in_flight > 1 {
-            // Held until the group is full, then encoded as one codec-pool job (`submit`).
-            rg.batches.push(batch.clone());
-            if self.max_rows.is_some_and(|max| rg.rows >= max) {
-                self.submit()?;
+        let should_flush = {
+            let rg = self.in_progress.as_mut().expect("row group opened above");
+            rg.rows += batch.num_rows();
+            if self.in_flight > 1 {
+                // Held until the group is full, then encoded as one codec-pool job (`submit`).
+                let held = if sliced {
+                    compact_batch(&self.schema, batch)?
+                } else {
+                    batch.clone()
+                };
+                rg.batches.push(held);
+                let full = self.max_rows.is_some_and(|max| rg.rows >= max);
+                if full {
+                    self.submit()?;
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let fields = self.schema.fields();
-        let columns = batch.columns();
-        let encode = |(i, writers): (usize, &mut Vec<ArrowColumnWriter>)| -> Result<()> {
-            let leaves = compute_leaves(fields[i].as_ref(), &columns[i])?;
-            if leaves.len() != writers.len() {
-                return Err(anyhow!(
-                    "column '{}' has {} parquet leaves, the writer {}",
-                    fields[i].name(),
-                    leaves.len(),
-                    writers.len()
-                ));
-            }
-            for (w, leaf) in writers.iter_mut().zip(&leaves) {
-                w.write(leaf)?;
-            }
-            Ok(())
+            self.max_rows.is_some_and(|max| rg.rows >= max)
         };
-        {
+        let mut rg = self.in_progress.take().expect("row group opened above");
+        let res = {
             // The turn is released before `flush`, which takes its own.
             let turn = if rg.roots.len() > 1 {
                 claim(&self.pool)
@@ -405,65 +576,133 @@ impl<W: Write + Send> ColumnEncoder<W> {
             };
             match turn {
                 Some(turn) => {
-                    turn.install(|| rg.roots.par_iter_mut().enumerate().try_for_each(encode))?
+                    let schema = self.schema.clone();
+                    let batch_owned = batch.clone();
+                    let (returned_rg, res) = turn.run(move || {
+                        let res =
+                            rg.roots
+                                .par_iter_mut()
+                                .enumerate()
+                                .try_for_each(|(i, writers)| {
+                                    encode_root(schema.field(i), batch_owned.column(i), writers)
+                                });
+                        (rg, res)
+                    });
+                    rg = returned_rg;
+                    res
                 }
-                None => rg.roots.iter_mut().enumerate().try_for_each(encode)?,
+                None => {
+                    let fields = self.schema.fields();
+                    let columns = batch.columns();
+                    rg.roots
+                        .iter_mut()
+                        .enumerate()
+                        .try_for_each(|(i, writers)| {
+                            encode_root(fields[i].as_ref(), &columns[i], writers)
+                        })
+                }
             }
-        }
-        if self.max_rows.is_some_and(|max| rg.rows >= max) {
+        };
+        self.in_progress = Some(rg);
+        res?;
+        if should_flush {
             self.flush()?;
         }
         Ok(())
     }
 
-    /// Start encoding the in-progress row group as one codec-pool job, and append the
-    /// oldest groups in flight while more than `in_flight` are. From inside a rayon pool the
-    /// group is encoded on the calling thread (module docs).
+    /// Start encoding the in-progress row group as one codec-pool job under shared CPU and
+    /// byte budgets, keeping `pending.len() + usize::from(in_progress.is_some()) <= in_flight`
+    /// at every point in time. From inside the codec pool (or when a single RG exceeds the
+    /// byte budget), drains older pending groups and encodes synchronously to preserve order.
     fn submit(&mut self) -> Result<()> {
         let Some(rg) = self.in_progress.take() else {
             return Ok(());
         };
-        let schema = self.schema.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        match self
+        let rg_bytes = rg.memory_bytes();
+        let can_async = self
             .pool
             .as_ref()
-            .filter(|_| rayon::current_thread_index().is_none())
-        {
-            Some(pool) => pool.pool.spawn(move || {
-                // A panic inside a pool job would abort the process; it is returned as the
-                // group's error instead, and surfaces where the group is appended.
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    encode_held(&schema, rg)
-                }))
-                .unwrap_or_else(|_| Err(anyhow!("parquet row-group encoder panicked")));
-                // The receiver is gone only when the writer was dropped unclosed.
-                let _ = tx.send(r);
-            }),
-            None => {
-                let _ = tx.send(encode_held(&schema, rg));
+            .filter(|p| p.threads() > 1 && !in_codec_pool())
+            .cloned();
+
+        let permit = match can_async.as_ref() {
+            Some(pool) => {
+                let mut acquired = pool.try_acquire_async(rg_bytes);
+                // If CPU or byte budget is full while we hold older in-flight RGs, drain
+                // our oldest RG one at a time (freeing its BytesPermit and allowing its
+                // CallerPermit to clear) before deciding whether to fall back to serial.
+                while acquired.is_none() && !self.pending.is_empty() {
+                    self.append_oldest()?;
+                    acquired = pool.try_acquire_async(rg_bytes);
+                }
+                acquired
             }
-        }
-        self.pending.push_back(rx);
-        while self.pending.len() > self.in_flight {
-            self.append_oldest()?;
+            None => None,
+        };
+
+        match (can_async, permit) {
+            (Some(pool), Some((caller_permit, bytes_permit))) => {
+                let schema = self.schema.clone();
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let worker_bytes = Arc::clone(&bytes_permit);
+                pool.pool.spawn(move || {
+                    // A panic inside a pool job would abort the process; it is returned as the
+                    // group's error instead, and surfaces where the group is appended.
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        encode_held(&schema, rg)
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow!("parquet row-group encoder panicked")));
+                    // Release the CPU slot and worker byte-permit ref before waking the
+                    // receiver so permits are settled the moment `rx.recv()` returns.
+                    drop(worker_bytes);
+                    drop(caller_permit);
+                    // The receiver is gone only when the writer was dropped unclosed.
+                    let _ = tx.send(r);
+                });
+                self.pending.push_back(InFlight {
+                    rx,
+                    _bytes: bytes_permit,
+                });
+                // Induction invariant: leave `pending.len() <= in_flight - 1` on return,
+                // so `pending.len() + usize::from(in_progress.is_some()) <= in_flight`
+                // holds at every point in time (never `in_flight + 1` or `in_flight + 2`).
+                while self.pending.len() >= self.in_flight {
+                    self.append_oldest()?;
+                }
+            }
+            _ => {
+                // Preserve strict RG order: drain any older pending RGs first (needed when
+                // `can_async` was `None`), then encode and append this RG synchronously.
+                while !self.pending.is_empty() {
+                    self.append_oldest()?;
+                }
+                let chunks = encode_held(&self.schema, rg)?;
+                self.append_chunks(chunks)?;
+            }
         }
         Ok(())
     }
 
-    /// Wait for the oldest row group in flight and append it.
-    fn append_oldest(&mut self) -> Result<()> {
-        let Some(rx) = self.pending.pop_front() else {
-            return Ok(());
-        };
-        let chunks = rx
-            .recv()
-            .map_err(|_| anyhow!("parquet row-group encoder job ended without a result"))??;
+    fn append_chunks(&mut self, chunks: Vec<ArrowColumnChunk>) -> Result<()> {
         let mut out = self.file.next_row_group()?;
         for chunk in chunks {
             chunk.append_to_row_group(&mut out)?;
         }
         out.close()?;
+        Ok(())
+    }
+
+    /// Wait for the oldest row group in flight and append it.
+    fn append_oldest(&mut self) -> Result<()> {
+        let Some(InFlight { rx, _bytes }) = self.pending.pop_front() else {
+            return Ok(());
+        };
+        let chunks = rx
+            .recv()
+            .map_err(|_| anyhow!("parquet row-group encoder job ended without a result"))??;
+        self.append_chunks(chunks)?;
+        drop(_bytes);
         Ok(())
     }
 
@@ -491,12 +730,10 @@ impl<W: Write + Send> ColumnEncoder<W> {
             None
         };
         let chunks: Vec<Vec<ArrowColumnChunk>> = match turn {
-            Some(turn) => turn.install(|| {
-                rg.roots
-                    .into_par_iter()
-                    .map(close)
-                    .collect::<Result<Vec<_>>>()
-            })?,
+            Some(turn) => {
+                let roots = rg.roots;
+                turn.run(move || roots.into_par_iter().map(close).collect::<Result<Vec<_>>>())?
+            }
             None => rg.roots.into_iter().map(close).collect::<Result<_>>()?,
         };
         let mut out = self.file.next_row_group()?;
@@ -748,8 +985,8 @@ mod tests {
         }
     }
 
-    /// From inside a rayon pool the encoder does not wait on the codec pool (module docs),
-    /// and the file is the same.
+    /// External rayon pools use the codec pool via `Claim::run` (executing on a codec worker),
+    /// while re-entrant calls from inside a codec worker fall back cleanly to serial.
     #[test]
     fn a_writer_inside_a_rayon_pool_encodes_on_its_own_thread() {
         let codec = Some(CodecPool::new(3).unwrap());
@@ -766,10 +1003,22 @@ mod tests {
         let want = serial(&batches, props());
         assert!(claim(&codec).is_some(), "a plain thread uses the pool");
         let got = outer.install(|| {
-            assert!(claim(&codec).is_none(), "a rayon worker does not");
+            let turn = claim(&codec).expect("an external rayon worker uses the codec pool");
+            assert!(
+                turn.run(in_codec_pool),
+                "Claim::run executes on a CodecPool worker"
+            );
+            drop(turn);
             parallel(&batches, props(), codec.clone())
         });
         assert!(got == want);
+        let reentrant = codec.as_ref().unwrap().pool.install(|| {
+            assert!(in_codec_pool());
+            assert!(claim(&codec).is_none(), "a codec-pool worker does not");
+            parallel(&batches, props(), codec.clone())
+        });
+        assert!(reentrant == want);
+        assert_eq!(codec.as_ref().unwrap().callers.load(Ordering::Acquire), 0);
     }
 
     /// A pool gives out as many turns as it has threads and no more, so a caller beyond
@@ -842,8 +1091,8 @@ mod tests {
             .set_max_row_group_row_count(None)
             .build();
         assert_eq!(enc(uncapped, Some(CodecPool::new(4).unwrap()), 16), 1);
-        // From inside a rayon pool every group is encoded on the calling thread, and the
-        // file is the same.
+        // From an external rayon pool groups dispatch through the codec pool; from inside
+        // the codec pool itself they encode serially; both write the exact same file.
         let batches = vec![wide(0, 9_000), wide(9_000, 2_000)];
         let props = || {
             WriterProperties::builder()
@@ -855,9 +1104,15 @@ mod tests {
             .num_threads(1)
             .build()
             .unwrap();
-        let got =
-            outer.install(|| in_flight(&batches, props(), Some(CodecPool::new(4).unwrap()), 4));
+        let codec = CodecPool::new(4).unwrap();
+        let got = outer.install(|| in_flight(&batches, props(), Some(Arc::clone(&codec)), 4));
         assert!(got == want);
+        let reentrant = codec
+            .pool
+            .install(|| in_flight(&batches, props(), Some(Arc::clone(&codec)), 4));
+        assert!(reentrant == want);
+        assert_eq!(codec.callers.load(Ordering::Acquire), 0);
+        assert_eq!(codec.in_flight_bytes.load(Ordering::Acquire), 0);
     }
 
     /// A batch that spans many row groups is split in a loop. The split used to call `write`
@@ -900,5 +1155,171 @@ mod tests {
             .build();
         let b = batch(0, 10);
         assert!(ColumnEncoder::try_new(Vec::new(), b.schema(), props, None).is_err());
+    }
+
+    /// A 1-thread external rayon pool running `rayon::join(task_a, task_b)` must not
+    /// self-deadlock when `task_a` holds a `MutexGuard` across a `CodecPool` write and
+    /// `task_b` locks the same `Mutex`. Proves `Claim::run` avoids `in_worker_cross` stealing.
+    #[test]
+    fn external_rayon_worker_holding_mutex_does_not_deadlock_via_work_stealing() {
+        let codec = Some(CodecPool::new(3).unwrap());
+        let batches = vec![wide(0, 3_000), wide(3_000, 1_500)];
+        let p = || {
+            WriterProperties::builder()
+                .set_max_row_group_row_count(Some(2_000))
+                .build()
+        };
+        let want = serial(&batches, p());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outer = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let lock = std::sync::Mutex::new(0usize);
+            let (got, seen) = outer.install(|| {
+                rayon::join(
+                    || {
+                        let mut guard = lock.lock().unwrap();
+                        let out = parallel(&batches, p(), codec.clone());
+                        *guard += 1;
+                        out
+                    },
+                    || {
+                        let mut guard = lock.lock().unwrap();
+                        *guard += 1;
+                        *guard
+                    },
+                )
+            });
+            let _ = tx.send((got, seen, *lock.lock().unwrap()));
+        });
+        let (got, seen, total) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("external rayon worker deadlocked via work-stealing");
+        assert!(got == want);
+        assert_eq!(seen, 2);
+        assert_eq!(total, 2);
+    }
+
+    #[test]
+    fn submit_enforces_exact_in_flight_cap_and_callers_and_byte_budget() {
+        let batches: Vec<RecordBatch> = [0usize, 1_200, 2_500, 700, 3_100]
+            .iter()
+            .scan(0usize, |first, &n| {
+                let b = batch(*first, n);
+                *first += n;
+                Some(b)
+            })
+            .collect();
+        let make_props = |cap| {
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_max_row_group_row_count(Some(cap))
+                .build()
+        };
+        let want = serial(&batches, make_props(1_000));
+        let pool = CodecPool::new(4).unwrap();
+        for cap_in_flight in [2usize, 4] {
+            let mut out = Vec::new();
+            let mut w = ColumnEncoder::try_new(
+                &mut out,
+                batches[0].schema(),
+                make_props(1_000),
+                Some(Arc::clone(&pool)),
+            )
+            .unwrap()
+            .with_row_groups_in_flight(cap_in_flight);
+            for b in &batches {
+                w.write(b).unwrap();
+                let live = w.pending.len() + usize::from(w.in_progress.is_some());
+                assert!(
+                    live <= w.in_flight,
+                    "cap {cap_in_flight}: live {live} exceeded in_flight {}",
+                    w.in_flight
+                );
+            }
+            w.into_inner().unwrap();
+            assert!(out == want, "cap {cap_in_flight} bytes differ");
+        }
+        assert_eq!(pool.callers.load(Ordering::Acquire), 0);
+        assert_eq!(pool.in_flight_bytes.load(Ordering::Acquire), 0);
+
+        let tight = CodecPool::with_max_in_flight_bytes(4, 16 * 1024).unwrap();
+        let files: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| in_flight(&batches, make_props(1_000), Some(Arc::clone(&tight)), 4))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for got in files {
+            assert!(got == want);
+        }
+        assert_eq!(tight.callers.load(Ordering::Acquire), 0);
+        assert_eq!(tight.in_flight_bytes.load(Ordering::Acquire), 0);
+
+        let big = batch(0, 1_000);
+        let schema = big.schema();
+        let compacted = compact_batch(&schema, &big.slice(100, 50)).unwrap();
+        assert!(
+            compacted.get_array_memory_size() < big.get_array_memory_size() / 4,
+            "compacted {} vs full {}",
+            compacted.get_array_memory_size(),
+            big.get_array_memory_size()
+        );
+
+        let multi_rg = vec![batch(0, 2_000)];
+        let split_want = serial(&multi_rg, make_props(300));
+        let split_got = in_flight(&multi_rg, make_props(300), Some(Arc::clone(&pool)), 4);
+        assert!(split_got == split_want);
+        assert_eq!(pool.callers.load(Ordering::Acquire), 0);
+        assert_eq!(pool.in_flight_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn codec_threads_for_budget_scales_above_16_and_preserves_serial_at_1() {
+        for (ceiling, expected) in [
+            (0usize, 1usize),
+            (1, 1),
+            (2, 2),
+            (8, 8),
+            (16, 8),
+            (24, 12),
+            (32, 16),
+            (64, 16),
+            (128, 16),
+        ] {
+            assert_eq!(
+                codec_threads_for_budget(ceiling),
+                expected,
+                "ceiling={ceiling}"
+            );
+        }
+    }
+
+    #[test]
+    fn claim_run_propagates_panics_and_releases_caller_permit() {
+        let pool = Some(CodecPool::new(2).unwrap());
+        let plain = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let turn = claim(&pool).expect("plain thread turn");
+            turn.run::<()>(|| panic!("boom plain"));
+        }));
+        assert!(plain.is_err());
+        assert_eq!(pool.as_ref().unwrap().callers.load(Ordering::Acquire), 0);
+
+        let outer = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let from_rayon = outer.install(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let turn = claim(&pool).expect("external rayon turn");
+                turn.run::<()>(|| panic!("boom rayon"));
+            }))
+        });
+        assert!(from_rayon.is_err());
+        assert_eq!(pool.as_ref().unwrap().callers.load(Ordering::Acquire), 0);
     }
 }

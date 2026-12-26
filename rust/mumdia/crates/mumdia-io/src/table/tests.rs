@@ -608,3 +608,92 @@ fn roundtrip_mixed_columns() {
     assert_eq!(t.list_f32("big").unwrap()[1], vec![6.0, 7.0]);
     assert!(t.list_f32("big").unwrap()[2].is_empty());
 }
+
+#[test]
+fn str_flat_rows_matches_str_rows_and_preserves_errors() {
+    let dir = std::env::temp_dir().join(format!("mumdia_str_flat_rows_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("multi.parquet").to_str().unwrap().to_string();
+    let n = SCALAR_BATCH_ROWS + 25;
+    let vals: Vec<String> = (0..n)
+        .map(|i| match i % 11 {
+            0 => String::new(),
+            3 => format!("π_{i}"),
+            _ => format!("row_{i:06}"),
+        })
+        .collect();
+    let mut w = TableWriter::new(&p).with_row_group_rows(5_000);
+    w.write_cols(vec![
+        Col::Str("s".into(), vals.clone()),
+        Col::U32("id".into(), (0..n as u32).collect()),
+    ])
+    .unwrap();
+    w.close().unwrap();
+
+    let t = TableFile::open(&p).unwrap();
+    let dense: Vec<usize> = (10..40).collect();
+    let spanning = [
+        0,
+        5,
+        SCALAR_BATCH_ROWS - 1,
+        SCALAR_BATCH_ROWS,
+        SCALAR_BATCH_ROWS + 12,
+        n - 1,
+    ];
+    for rows in [&[][..], &[7][..], &dense[..], &spanning[..]] {
+        let want = t.str_rows("s", rows).unwrap();
+        let (off, data) = t.str_flat_rows("s", rows).unwrap();
+        assert_eq!(off.len(), rows.len() + 1);
+        for &o in &off {
+            assert!(data.is_char_boundary(o), "offset {o}");
+        }
+        let got: Vec<&str> = (0..rows.len()).map(|j| &data[off[j]..off[j + 1]]).collect();
+        let want_refs: Vec<&str> = want.iter().map(String::as_str).collect();
+        assert_eq!(got, want_refs);
+    }
+
+    let sp = t.span(SCALAR_BATCH_ROWS - 5, 20).unwrap();
+    let sp_rows = [0, 4, 5, 19];
+    let (sp_off, sp_data) = sp.str_flat_rows("s", &sp_rows).unwrap();
+    assert_eq!(
+        (0..sp_rows.len())
+            .map(|j| sp_data[sp_off[j]..sp_off[j + 1]].to_string())
+            .collect::<Vec<_>>(),
+        sp.str_rows("s", &sp_rows).unwrap()
+    );
+
+    // Out-of-order error takes precedence over missing column, matching `gather_rows`.
+    let e = t.str_flat_rows("missing", &[3, 2]).unwrap_err().to_string();
+    assert!(e.contains("must be strictly ascending"), "{e}");
+    let e = t.str_flat_rows("missing", &[]).unwrap_err().to_string();
+    assert!(e.contains("missing"), "{e}");
+    let e = t.str_flat_rows("missing", &[0]).unwrap_err().to_string();
+    assert!(e.contains("missing"), "{e}");
+    let e = t.str_flat_rows("id", &[0]).unwrap_err().to_string();
+    assert!(e.contains("is not utf8"), "{e}");
+    let e = t.str_flat_rows("s", &[n]).unwrap_err().to_string();
+    assert!(e.contains("past the end"), "{e}");
+
+    // NULL in an unpicked row is refused with the exact same message as `TableFile::str`.
+    let q = dir
+        .join("null_unpicked.parquet")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let null_at = SCALAR_BATCH_ROWS + 7;
+    let mut w = TableWriter::new(&q).with_row_group_rows(5_000);
+    w.write_cols(vec![Col::OptStr(
+        "s".into(),
+        (0..n)
+            .map(|i| (i != null_at).then(|| vals[i].clone()))
+            .collect(),
+    )])
+    .unwrap();
+    w.close().unwrap();
+    let tq = TableFile::open(&q).unwrap();
+    let whole = tq.str("s").unwrap_err().to_string();
+    assert_eq!(tq.str_flat_rows("s", &[0]).unwrap_err().to_string(), whole);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

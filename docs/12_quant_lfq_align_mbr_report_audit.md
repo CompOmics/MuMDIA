@@ -730,6 +730,30 @@ Since 2026-11-07 four quant keys default to one recipe:
 | `normalisation` | `stable_set` | `off` |
 | `baseline_subtract` | `"auto"` | `false` |
 
+Since 2026-12-18 three more keys belong to it ([Trace tolerance](#trace-tolerance-quanttrace_tol_scale),
+[The signal-to-noise rule](#the-signal-to-noise-rule-quanttrace_tol_min_snr), [Two-sided
+Huber](#two-sided-huber-quanthuber_two_sided)):
+
+| key | default | previous default |
+|---|---|---|
+| `trace_tol_min_snr` | `4` | `0` (off) |
+| `trace_tol_scale` | `"auto"` (1.4 in a 3D `run-experiment`, else 1) | `1` (off) |
+| `huber_two_sided` | `true` | `false` |
+| `profile_centre_scaled` | `true` | `false` |
+| `pattern_coelution_weight` | `true` | `false` |
+| `pattern_elution_kernel` | `flat_top` | `off` |
+| `pattern_edge_baseline` | `true` | `false` |
+| `quant_confidence` | `true` | `false` |
+
+`{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false, "profile_centre_scaled": false, "pattern_coelution_weight": false, "pattern_elution_kernel": "off", "pattern_edge_baseline": false, "quant_confidence": false}`
+restores the quantities and the configuration hash of 0.20.1; setting only the last five keys
+off restores PR #468 byte for byte. A configuration that chooses a fragment rule other than a
+pattern rule and does not set `trace_tol_min_snr`, `huber_two_sided`,
+`pattern_coelution_weight`, `pattern_elution_kernel`, `pattern_edge_baseline`, or
+`quant_confidence` gets them off;
+one that chooses a `window_centre` other than `profile` and does not set
+`profile_centre_scaled` gets it off.
+
 The pieces are described below ([Profile-centred window and pattern
 fit](#profile-centred-window-and-pattern-fit), [Cross-run
 normalisation](#cross-run-normalisation-quant_normrs-quantnormalisation)). What the default
@@ -1050,7 +1074,8 @@ that `extract` copies from the searched library into `chromatograms.parquet`. It
 pattern `p[f] = predicted_intensity^1.5` of `pattern_fit` and `pattern_profile`, the ranking
 key of `predicted`, and what picks the six fragments of the profile-centred window. After a
 second pass the searched library is the empirical one, and under
-`mbr.second_pass_empirical_spectra = shrink` (the default) or `replace` its intensities are
+`mbr.second_pass_empirical_spectra = shrink` (the default from 0.20.0 to 0.20.1; `off` since
+0.21.0) or `replace` its intensities are
 the cross-run median of what the first pass observed. A fragment that carries interference in
 most runs then has the interference in its pattern, and the fit no longer down-weights it.
 
@@ -1092,6 +1117,398 @@ the fit can only down-weight a fragment that departs from its pattern. `extracte
 the quantities of 0.20.0, and it is omitted from the canonical configuration, so a
 configuration that sets it keeps the hash it had in 0.20.0. The identification tables are
 byte-identical under all three values. Measurement: the pull request that changed the default.
+
+#### Trace tolerance (`quant.trace_tol_scale`)
+
+`extract` matches a fragment within the run's learned fragment tolerance, which `search-seed`
+sizes on the mass deviations of confident calibrant peaks. Those are intense peaks, and the
+mass error of a peak grows as its intensity falls. A weak fragment therefore misses the
+tolerance in some scans, or in a whole run, and its trace holds zeros there (or is empty)
+while the same fragment has a trace in the other runs. For identification that is the right
+side to err on. For a quantity it removes signal from single runs.
+
+`quant.trace_tol_scale = s` above 1 makes quant read those samples again, and only quant.
+After the chromatogram table is loaded, and before anything reads a trace:
+
+1. the tolerance and the scalar mass offset the traces were matched with are read from the
+   chromatogram table's report (`effective_frag_tol_ppm`, `frag_ppm_offset`), so `s` scales
+   what the pass that wrote the table used;
+2. every axis point is located in the run's `spectra_ms2.parquet`: the one scan within two
+   f32 steps of its retention time (a point that is no single scan is left alone and counted);
+3. a sample that is zero takes the intensity of the peak nearest the fragment's library m/z
+   (shifted by the offset) within `s` times the tolerance, unless a peak lies within the
+   tolerance itself: `extract` saw that one and left the sample at zero;
+4. a fragment without a trace gets one on its candidate's axis when the candidate's traces
+   share one (the window grid) and at least one such peak is found.
+
+A sample `extract` matched is never changed, and nothing is written back: the chromatogram
+table, the features, the scored tables and every q-value are those of the same search at 1.
+Only the quantities, the quant tables and the quant reports differ; the report records the
+two tolerances and the counts (`params.trace_tol`). `run` and `run-experiment` pass the
+spectra to every quant pass; `mumdia quant` takes `--spectra-ms2` (the table as `convert`
+wrote it, so before the default retention tier thins it). 1 is off and absent from the
+canonical configuration.
+
+The default is `"auto"`, resolved by `run` and `run-experiment` before the configuration is
+hashed (`Config::resolve_trace_tol_scale`): 1.4 in `run-experiment` when the signal-to-noise
+rule and a pattern rule are on and no input carries 1/K0, the scanning-quadrupole analysis is
+off, `groups.window_groups` is at most 1 and `search_seed.mass_cal_loess` is off; 1 otherwise.
+A single `run` resolves to 1: it has no cross-run step, so the rule below cannot tell weak
+precursors from strong ones, and the wider tolerance alone is worse on the Astral sets. The
+refusals below therefore act only on an explicit number. A standalone `mumdia quant` reads
+`"auto"` as 1.
+
+Refused, before any stage in `run` and `run-experiment`: spectra with ion mobility
+(diaPASEF, where a trace sample is one of several spectra of a frame behind a 1/K0 gate),
+the Q1 keys of the ZT Scan analysis, `groups.window_groups > 1`, and
+`search_seed.mass_cal_loess` (the report records the scalar offset only).
+
+Measured as a quant-only sweep on three finished known-ratio searches (one seed, the
+identifications fixed; species-weighted median |eps| of precursors quantified in at least
+three runs and both conditions, median CV, median E. coli log2 error, where a positive value
+is ratio compression):
+
+| set (learned tolerance) | measure | 1 | 1.2 | 1.4 | 1.6 |
+|---|---|---|---|---|---|
+| ProteoBench Astral, 6 runs (5.9 ppm) | error | 0.277 | 0.278 | 0.282 | 0.287 |
+| | CV | 15.7% | 15.3% | 15.0% | 14.7% |
+| | E. coli | +0.309 | +0.342 | +0.365 | +0.388 |
+| ProteoBench AIF, 6 runs (20.2 ppm) | error | 0.275 | 0.268 | 0.262 | 0.263 |
+| | CV | 15.8% | 15.4% | 15.1% | 15.0% |
+| | E. coli | +0.095 | +0.132 | +0.160 | +0.192 |
+| ProteoBench Astral low input, 12 runs (7.0 ppm) | error | 0.287 | 0.294 | 0.301 | 0.313 |
+| | CV | 21.7% | 20.9% | 20.2% | 19.7% |
+| | E. coli | +0.318 | +0.357 | +0.401 | +0.441 |
+
+The wider tolerance lowers the replicate CV on every set and raises the ratio compression
+on every set. Which effect wins depends on the set. Where compression is already the larger
+part of the error (both Astral sets) the error rises, by 1.8% and 4.6% at 1.4; on the AIF
+set it falls by 4.8%. **Alone the key is worse on two of these three sets**; it is on by
+default only together with the signal-to-noise rule below. At 1 the sweep reproduces the tables of the full search byte for byte
+on all three sets.
+
+Why the compression rises (per-candidate counts at 1.4, over the whole stored trace). The
+share of zero samples that take a peak does not follow abundance: for E. coli on the Astral
+set 2.2% on the low side of the ratio and 2.6% on the high side, on the low input set 4.7%
+and 5.0%. The peaks are not weak either: 15% to 25% of the fills in a fragment that has a
+trace are larger than that fragment's largest matched sample. The same number of samples
+then adds a larger share where less was matched: 10.7% of the matched intensity on the low
+side of E. coli against 4.6% on the high side (Astral), 12.6% against 6.4% (low input),
+19.5% against 13.5% (AIF). On the two Astral sets 41% to 53% of the fills lie outside the
+fragment's matched span and 8% to 25% are in fragments without a trace, more of them on the
+low side.
+
+Four narrower rules were measured as experiment arms and are not in the engine: only
+fragments that have a trace, only samples next to a matched one, only samples between
+matched ones, and only peaks no larger than the fragment's largest matched sample. They lie
+on one trade-off, each removing compression and CV gain in proportion to the fills it
+drops, and at 1.4 none is non-negative on all three sets:
+
+| rule, 1.4 | Astral | AIF | Astral low input |
+|---|---|---|---|
+| every zero sample (the key) | +1.8% | -4.8% | +4.6% |
+| fragments with a trace | +0.8% | -3.8% | +3.2% |
+| next to a matched sample | -0.1% | -2.5% | +1.3% |
+| between matched samples | -0.2% | -1.7% | +1.1% |
+| between matched samples, no larger than the largest | -0.2% | -1.2% | +0.8% |
+
+Open: seeds, a rule that admits the wide peak only where it agrees with the fragment's
+other runs, and 4D data.
+
+##### The signal-to-noise rule (`quant.trace_tol_min_snr`)
+
+The fills compress the ratio where the precursor is weak, and lower the CV where it is not.
+`quant.trace_tol_min_snr = m` above 0 therefore decides per precursor:
+
+1. the cross-run fit keeps every candidate's window areas of the export pass, and quant
+   fits them to the pattern (the second level of the pattern fit, without the first level's
+   winsorising) in every run the candidate was exported from;
+2. `snr_med`, the median over those runs of `log2(quantity / phi)` (`phi` the experiment's
+   dispersion), places the precursor: below `m` it is weak;
+3. a weak precursor keeps the learned tolerance (no fills), and its pattern fit takes a
+   quarter of the constant term of the noise variance, `(0.5 phi)^2` for `phi^2`, in both
+   levels; the others take `quant.trace_tol_scale` as above and the fit's own variance. A
+   precursor without a quantity in any run counts as strong.
+
+Under the key the export pass reads the learned tolerance, so `phi` and `snr_med` come from
+the traces `extract` wrote. It needs the cross-run step of a `pattern_fit` or
+`pattern_profile` search (refused for any other `fragment_selection`); without that step (a
+single `run`) no precursor is weak and the key changes nothing. With `trace_tol_scale = 1`
+only the floor acts, which is the form for diaPASEF. The report records the threshold and
+the number of weak candidates (`params.trace_tol_snr_rule`). The default is 4 since 2026-12-18;
+0 is off and absent from the canonical configuration.
+
+Measured as a quant-only sweep with the engine on the four finished known-ratio searches
+(one seed; same metric as above; 1.4 for `trace_tol_scale`, 1 on diaPASEF, where only the
+floor acts):
+
+| set | 0.20.1 | `trace_tol_scale` 1.4 | `min_snr` 3.5 | 4 | 4.5 |
+|---|---|---|---|---|---|
+| ProteoBench Astral | 0.277 | 0.282 | 0.273 | 0.269 | 0.268 |
+| ProteoBench AIF | 0.275 | 0.262 | 0.262 | 0.264 | 0.273 |
+| ProteoBench Astral low input | 0.287 | 0.301 | 0.283 | 0.278 | 0.277 |
+| ProteoBench diaPASEF (floor only) | 0.217 | refused | 0.217 | 0.216 | 0.212 |
+
+At 4 the error falls on all four sets (-2.6%, -4.2%, -3.1%, -0.8%), and the E. coli
+compression falls on both Astral sets (Astral +0.309 -> +0.289) where the wider tolerance
+alone raised it; the CV changes by under 0.6 points. The threshold was chosen in an
+emulation of the fit before this sweep; 4.5 is better on three
+of the four public sets here and worse on AIF. Open: seeds, a second diaPASEF set, protein
+level.
+
+##### Two-sided Huber (`quant.huber_two_sided`)
+
+Both levels of the pattern fit weigh a sample, then a fragment area, by its standardised
+distance from the rank-1 model: one Huber step at one standard deviation of the noise model.
+With `huber_two_sided = false` only the distance above the model counts, because interference
+adds signal and does not remove it, and a sample or area below the model keeps full weight. A
+fragment that lost signal in one run (a missed tolerance, a peak split by the centroider, a
+fragment at the edge of its window) then pulls that run's quantity down at full weight. With
+`true`, the default since 2026-12-18, the distance on either side counts, so such a fragment is
+down-weighted as an interfered one is. The winsorising of the first level stays one-sided:
+it caps samples above the model only. `snr_med` of the signal-to-noise rule is fitted
+one-sided whatever the key, because its threshold was chosen on that fit. The report records
+`params.huber_two_sided` when a pattern rule quantified with it. It acts in the pattern rules
+only; a configuration on another fragment rule that does not set it gets `false`, and an
+explicit `true` there is refused.
+
+Measured with the engine as a quant-only rerun of the four finished public known-ratio
+searches of the 0.20.1 validation (one seed, identifications fixed; species-weighted median
+|eps| of precursors quantified in at least three runs and both conditions; E. coli log2 error,
+positive is compression; median replicate CV). Every arm writes its keys explicitly; diaPASEF
+takes `trace_tol_scale` 1 in every arm, as the default resolves there:
+
+| set | measure | 0.20.1 | signal-to-noise rule | + two-sided Huber (default) |
+|---|---|---|---|---|
+| ProteoBench Astral, 6 runs | error | 0.2767 | 0.2694 (-2.6%) | 0.2686 (-2.9%) |
+| | E. coli / CV | +0.309 / 15.7% | +0.289 / 15.8% | +0.294 / 15.8% |
+| ProteoBench AIF, 6 runs | error | 0.2754 | 0.2639 (-4.2%) | 0.2671 (-3.0%) |
+| | E. coli / CV | +0.095 / 15.8% | +0.132 / 15.3% | +0.146 / 15.2% |
+| Astral low input, 12 runs | error | 0.2872 | 0.2782 (-3.1%) | 0.2785 (-3.0%) |
+| | E. coli / CV | +0.318 / 21.7% | +0.317 / 21.7% | +0.324 / 21.5% |
+| ProteoBench diaPASEF, 6 runs | error | 0.2172 | 0.2155 (-0.8%) | 0.2181 (+0.4%) |
+| | E. coli / CV | +0.224 / 10.3% | +0.221 / 10.3% | +0.235 / 10.2% |
+
+The number of precursors with a ratio (146,582; 99,115; 27,261; 115,368) and of quantified
+cells is the same in every arm. On these four sets the two-sided Huber adds -0.3% on Astral and
+nothing on low input, and costs +1.2% on AIF and +1.2% on diaPASEF against the rule alone; on an
+unpublished Orbitrap known-ratio set (four experiments, two acquisition methods) it lowered the
+error on all four, which is why it is on by default. The 0.20.1 arm writes the per-run normalised
+tables of the 0.20.1 full searches byte for byte. Open: seeds, a second diaPASEF set, protein
+level.
+
+##### Scale-invariant profile window centering (`quant.profile_centre_scaled`)
+
+Under `quant.window_centre = profile`, the 7-sample integration window shifts by at most two
+samples to maximise the 3-sample block sum of the top six library fragments. Summing raw
+intensities lets a single strongly interfered fragment pull the window centre onto a
+neighbouring peak. With `profile_centre_scaled = true` (default since 2026-12-19), each sample
+accumulates `sqrt(pred) * max(v, 0)^0.25` instead of `v`. The score is scale-invariant (needs
+no cross-run dispersion, so pass 1 and pass 2 centre identically) and bounds single-fragment
+hijack. `false` restores the unweighted intensity sum and is omitted from canonical JSON; a
+configuration whose `window_centre` is not `profile` and that does not set the key gets `false`,
+and an explicit `true` there is refused. The report records `params.profile_centre_scaled` when
+applied.
+
+Measured as a quant-only rerun on the four finished public known-ratio searches (one seed,
+identifications fixed; species-weighted median |eps|, E. coli log2 error, median replicate CV):
+
+| set | measure | #468 default | + `profile_centre_scaled` |
+|---|---|---|---|
+| ProteoBench Astral, 6 runs | error | 0.2686 | 0.2684 (-0.1%) |
+| | E. coli / CV | +0.294 / 15.8% | +0.293 / 15.8% |
+| ProteoBench AIF, 6 runs | error | 0.2671 | 0.2659 (-0.4%) |
+| | E. coli / CV | +0.146 / 15.2% | +0.152 / 15.2% |
+| Astral low input, 12 runs | error | 0.2785 | 0.2776 (-0.3%) |
+| | E. coli / CV | +0.324 / 21.5% | +0.326 / 21.2% |
+| ProteoBench diaPASEF, 6 runs | error | 0.2181 | 0.2180 (-0.0%) |
+| | E. coli / CV | +0.235 / 10.2% | +0.241 / 10.2% |
+
+Precursors with a ratio are unchanged on every set (146,582; 99,115; 27,261; 115,368), replicate
+CV falls on all four public sets, and on an unpublished Orbitrap known-ratio set (four
+experiments, two acquisition methods) both ratio error and CV fall on all four experiments.
+Setting `profile_centre_scaled = false` reproduces the prior default tables byte for byte.
+
+##### Cross-run co-elution fragment weights (`quant.pattern_coelution_weight`)
+
+In the pattern fit, Level 2 weights fragments solely by library intensity `p` and area
+residuals, so a fragment carrying constant background or non-co-eluting interference keeps full
+weight whenever its integrated area happens to match `c * p`. With
+`pattern_coelution_weight = true` (default since 2026-12-19), pass 1 runs a scale-free Level-1
+fit (requiring no `phi`; relative noise floor 2% of the per-candidate peak) on its tight
+traces, computes each fragment's weighted Pearson correlation against the pass-1 elution profile
+`g`, and exports `elution_run_weight` and `elution_corr`. The cross-run fit pools the
+correlations across runs using `sqrt(run_weight)` weights into a single fixed value `pc_bar`
+per `(candidate, fragment)`. Pass 2 modulates each fragment's Level-2 weight by
+`0.35 + 0.65 * clamp(pc_bar, 0, 1)`. Keeping the weights fixed across runs avoids run-to-run
+weight jitter while down-weighting non-co-eluting fragments. `false` keeps unit weights, omits
+the pass-1 columns, and stays out of canonical JSON; a configuration on another fragment rule
+that does not set the key gets `false`, and an explicit `true` there is refused. The report
+records `params.pattern_coelution_weight` when applied.
+
+Quant-only rerun on the four finished public known-ratio searches (stacked on
+`profile_centre_scaled = true`, one seed, identifications and ratio counts unchanged):
+
+| set | measure | #468 default | + `profile_centre_scaled` | + `pattern_coelution_weight` |
+|---|---|---|---|---|
+| ProteoBench Astral, 6 runs | error | 0.2686 | 0.2684 (-0.1%) | 0.2635 (-1.9%) |
+| | E. coli / CV | +0.294 / 15.8% | +0.293 / 15.8% | +0.245 / 16.4% |
+| ProteoBench AIF, 6 runs | error | 0.2671 | 0.2659 (-0.4%) | 0.2664 (-0.3%) |
+| | E. coli / CV | +0.146 / 15.2% | +0.152 / 15.2% | +0.149 / 15.1% |
+| Astral low input, 12 runs | error | 0.2785 | 0.2776 (-0.3%) | 0.2754 (-1.1%) |
+| | E. coli / CV | +0.324 / 21.5% | +0.326 / 21.2% | +0.269 / 22.0% |
+| ProteoBench diaPASEF, 6 runs | error | 0.2181 | 0.2180 (-0.0%) | 0.2117 (-2.9%) |
+| | E. coli / CV | +0.235 / 10.2% | +0.241 / 10.2% | +0.213 / 10.3% |
+
+E. coli compression drops on all four sets, and on an unpublished Orbitrap known-ratio set
+(four experiments, two acquisition methods) both ratio error and CV fall on all four
+experiments. Setting `pattern_coelution_weight = false` reproduces the prior stage byte for
+byte.
+
+##### Flat-top cross-run elution kernel (`quant.pattern_elution_kernel`)
+
+Uniform 7-sample trapezoid integration weights the outer flank samples equally with the peak
+core, admitting flank interference and up to `6 * floor * phi` of background leak on narrow
+peaks. On the other hand, multiplying by a sharp cross-run profile `gbar^alpha` introduces
+Nyquist sampling-phase aliasing on undersampled peaks (1.5-2 scans wide), where discrete scan
+phase jitter places the peak apex at any of the three central samples `{mid-1, mid, mid+1}`.
+
+With `pattern_elution_kernel = flat_top` (default since 2026-12-19), pass 1 exports its
+peak-normalised scale-free elution profile (`elution_profile`) and area (`elution_g_area`),
+and `fit_pattern` pools `gbar` across runs using `sqrt(area)` weights (bounding dominance by
+the higher-abundance condition). In pass 2, `gbar` is symmetrised around the window centre
+(`g_sym[t] = 0.5 * (gbar[t] + gbar[nt-1-t])`, peak-normalised to 1), the 3-sample core
+`{mid-1, mid, mid+1}` is clamped to `1.0` (`g_ft`) for Nyquist phase invariance, and winsorised
+traces are integrated with unit-scaled `tw * (g_ft + 0.05)^0.50` weights. Narrow peaks strongly
+attenuate outer flanks while keeping the core flat; wide peaks automatically retain flank
+weight. `off` restores uniform trapezoid integration, omits `elution_profile` and
+`elution_g_area`, and stays out of canonical JSON. A configuration on another fragment rule
+that does not set the key gets `off`, and an explicit `flat_top` there is refused. The report
+records `params.pattern_elution_kernel` when applied.
+
+Quant-only rerun on the four finished public known-ratio searches (stacked on
+`profile_centre_scaled` and `pattern_coelution_weight`, one seed, identifications and ratio
+counts unchanged):
+
+| set | measure | #468 default | PR 1 + PR 2 | + `pattern_elution_kernel = flat_top` |
+|---|---|---|---|---|
+| ProteoBench Astral, 6 runs | error | 0.2686 | 0.2635 (-1.9%) | 0.2617 (-2.6%) |
+| | E. coli / CV | +0.294 / 15.8% | +0.245 / 16.4% | +0.217 / 16.8% |
+| ProteoBench AIF, 6 runs | error | 0.2671 | 0.2664 (-0.3%) | 0.2621 (-1.9%) |
+| | E. coli / CV | +0.146 / 15.2% | +0.149 / 15.1% | +0.155 / 15.0% |
+| Astral low input, 12 runs | error | 0.2785 | 0.2754 (-1.1%) | 0.2720 (-2.3%) |
+| | E. coli / CV | +0.324 / 21.5% | +0.269 / 22.0% | +0.236 / 22.5% |
+| ProteoBench diaPASEF, 6 runs | error | 0.2181 | 0.2117 (-2.9%) | 0.2030 (-6.9%) |
+| | E. coli / CV | +0.235 / 10.2% | +0.213 / 10.3% | +0.186 / 10.6% |
+
+Ratio error falls on all four public sets and on all four experiments of an unpublished
+Orbitrap known-ratio set (two acquisition methods, including long-cycle narrow peaks), without
+losing quantified precursors. Setting `pattern_elution_kernel = "off"` reproduces the prior
+stage byte for byte.
+
+##### Two-sided edge-baseline subtraction (`quant.pattern_edge_baseline`)
+
+Constant two-sided matrix background on a fragment trace compresses fold-changes without
+tripping Level-1 Huber weights when shared across the window. Ordinary least-squares `[gbar, 1]`
+subtraction inflates variance by `1 / Var(g)` on wide or noisy peaks. With
+`pattern_edge_baseline = true` (default since 2026-12-19), before integrating each winsorised
+pass-2 fragment trace `row`, the engine subtracts a damped two-sided edge baseline adjusted for
+the symmetrised cross-run elution height at the window edges:
+
+```text
+b_hat = 0.30 * max(0, min(row[0], row[nt - 1]) - g_sym[0] * max(row))
+row[t] <- max(0, row[t] - b_hat)
+```
+
+Subtracting `g_sym[0] * max(row)` prevents over-subtracting genuinely wide peaks whose tails are
+still elevated at `t = 0` and `t = nt - 1`, and the `0.30` damping factor avoids dividing by
+`Var(g)`. `false` disables edge-baseline subtraction and stays out of canonical JSON; a
+configuration on another fragment rule that does not set the key gets `false`, and an explicit
+`true` there is refused. The report records `params.pattern_edge_baseline` when applied.
+
+Quant-only rerun across the full four-stage stack on the four finished public known-ratio
+searches (one seed, identifications and ratio counts unchanged: 146,582; 99,115; 27,261;
+115,368):
+
+| set | measure | #468 default | PR 1 (`scaled`) | PR 2 (`+coel`) | PR 3 (`+flat_top`) | PR 4 (`+edge`, default) |
+|---|---|---|---|---|---|---|
+| ProteoBench Astral, 6 runs | error | 0.2686 | 0.2684 (-0.1%) | 0.2635 (-1.9%) | 0.2617 (-2.6%) | 0.2616 (-2.6%) |
+| | E. coli / CV | +0.294 / 15.8% | +0.293 / 15.8% | +0.245 / 16.4% | +0.217 / 16.8% | +0.216 / 16.9% |
+| ProteoBench AIF, 6 runs | error | 0.2671 | 0.2659 (-0.4%) | 0.2664 (-0.3%) | 0.2621 (-1.9%) | 0.2602 (-2.6%) |
+| | E. coli / CV | +0.146 / 15.2% | +0.152 / 15.2% | +0.149 / 15.1% | +0.155 / 15.0% | +0.155 / 15.0% |
+| Astral low input, 12 runs | error | 0.2785 | 0.2776 (-0.3%) | 0.2754 (-1.1%) | 0.2720 (-2.3%) | 0.2713 (-2.6%) |
+| | E. coli / CV | +0.324 / 21.5% | +0.326 / 21.2% | +0.269 / 22.0% | +0.236 / 22.5% | +0.235 / 22.6% |
+| ProteoBench diaPASEF, 6 runs | error | 0.2181 | 0.2180 (-0.0%) | 0.2117 (-2.9%) | 0.2030 (-6.9%) | 0.2032 (-6.8%) |
+| | E. coli / CV | +0.235 / 10.2% | +0.241 / 10.2% | +0.213 / 10.3% | +0.186 / 10.6% | +0.183 / 10.6% |
+
+The combined four-stage default lowers ratio error by -2.6% to -6.8% across all four public
+sets and lowers both ratio error and replicate CV on all four experiments of an unpublished
+Orbitrap known-ratio set (two acquisition methods), with zero loss of quantified precursors.
+Setting all four keys off reproduces PR #468 byte for byte (`tables_sha` verified). Open:
+seeds, a second diaPASEF set, protein level.
+
+##### Quantification confidence (`quant.quant_confidence`)
+
+Not every quantified precursor observation has the same measurement precision: co-eluting
+interferences, edge-elevated baselines, distorted peak widths, and second-pass-only (MBR)
+recoveries without a first-pass identification carry substantially higher fold-change error
+than clean first-pass peaks. With `quant_confidence = true` (default since 2026-12-19), the
+pattern rules compute a strictly condition-blind per-cell confidence score in `(0, 1]`
+(`quant_confidence` in `peptide_quant` v5, copied into `peptide_quant_normalised` v2 and
+reported in `precursors.tsv` and `precursors_long`). Enabling `quant_confidence` never alters
+any quantity, q-value, or protein rollup (`quantity` is bit-identical to
+`quant_confidence = false`).
+
+For each quantified `(candidate_id, run)` cell, ten pure-quantification diagnostics computed
+solely from the scored table, the pattern window traces, and pass-1 cross-run pools (no extra
+pass-1 export columns, no MS1 or `features.parquet` dependency) are combined by weighted
+geometric mean (`total_weight = 8.5`, each term clamped to `[1e-4, 1]` before `ln`):
+
+| term | weight | definition |
+|---|---|---|
+| `c_id` | 0.7 | `1 / (1 + clamp(run_psm_q, 0, 1) / 0.001)` |
+| `c_coel` | 1.0 | `clamp(q_coel_all, 0.01, 1)` (library-pattern-weighted pass-1 fragment co-elution) |
+| `c_rse` | 1.5 | `1 / (1 + clamp(emp_rse, 0, 5) / scale)` from 5-iter two-sided Huber IRLS on fixed-window fragment areas against the leave-one-out empirical template `T_loo` (`scale = 0.15`; single-run fallback against predicted pattern `P` with `scale = 0.25`) |
+| `c_csq` | 1.5 | `clamp(cos_sqrt(A_norm * FW, T_loo * FW), 0.01, 1)` (co-elution-weighted Hellinger affinity; falls back to predicted intensities when `!has_loo`) |
+| `c_prof` | 0.8 | `clamp(cos(g_norm, gbar_loo), 0.01, 1)` (LOO elution-profile cosine; `1.0` when `!has_gbar_loo`) |
+| `c_prom` | 0.7 | `clamp(1 - min(g_norm[0], g_norm[nt - 1]), 0.05, 1)` (elution peak prominence) |
+| `c_flank` | 0.6 | `1 / (1 + clamp(flank_ratio, 0, 10) / 0.20)`, `flank_ratio = sum(flank_mean) / (sum(a) / dt + phi / dt)` |
+| `c_coel_drop` | 0.5 | `1 / (1 + clamp(coel_xrun - q_coel_all, 0, 1) / 0.15)` (`1.0` without cross-run `pc_bar`) |
+| `c_hwhm` | 0.5 | `1 / (1 + clamp(|log2(hwhm / med_hwhm)|, 0, 5) / 0.50)` (`1.0` without multi-run `med_hwhm`) |
+| `c_neff` | 0.7 | `n_eff / (n_eff + 1.5)` where `n_eff = clamp((sum wp)^2 / sum(wp^2), 0.1, 10)` from the Huber weights |
+
+In multi-run `run-experiment` searches where a second pass ran, a Bayesian first-pass/MBR
+power gate adjusts second-pass-only recoveries (cells whose precursor was not accepted in the
+first pass of that run) without reading condition labels:
+
+```text
+quant_confidence = c_quant          if accepted in first pass of this run (or single-pass search)
+quant_confidence = c_quant ^ 1.60   otherwise (second-pass-only recovery)
+```
+
+Because `c^1.60` is concave near 1 and steep at low `c`, clean MBR recoveries keep high
+confidence (`0.95^1.60 = 0.921`) while noisy MBR recoveries are strongly suppressed
+(`0.40^1.60 = 0.231`). In experiment-wide `precursors.tsv`, `precursor_quant_confidence`
+summarises each precursor across runs via the condition-blind worst-half geometric mean
+(`botH_gmean`: geometric mean of the lowest `max(1, floor(n / 2))` finite per-run confidences),
+alongside per-run `quant_confidence_<run>` columns.
+
+Offline ProteoBench `0.19.1` accuracy/coverage trade-off across the four public HYE modules
+(species-weighted median absolute log2 fold-change error `eps_spw` and quantified ion count on
+`precursor_quant_confidence` filtering at 100%, 90%, 80%, and 70% precursor retention, plus
+per-cell masking at 95% retention):
+
+| ProteoBench module | unfiltered (100%) | `precursor_quant_confidence` @90% | `precursor_quant_confidence` @80% | `precursor_quant_confidence` @70% | per-cell `quant_confidence` @95% |
+|---|---|---|---|---|---|
+| DIA ion AIF | 0.2600 (106,525 ions) | 0.2178 (95,820) | 0.1847 (85,109) | 0.1571 (74,398) | 0.2002 (101,171) |
+| DIA ion Astral 2 Th | 0.2619 (148,749 ions) | 0.2356 (133,774) | 0.2152 (118,817) | 0.1954 (103,859) | 0.2481 (141,266) |
+| DIA ion diaPASEF | 0.2032 (115,130 ions) | 0.1722 (103,523) | 0.1528 (91,913) | 0.1386 (80,358) | 0.1881 (109,340) |
+| DIA ion Astral low-input | 0.2675 (26,343 ions) | 0.2445 (23,666) | 0.2252 (21,001) | 0.2091 (18,331) | 0.2585 (25,001) |
+
+`quant_confidence = false` omits the column, restores `peptide_quant` v2/v3/v4 bytes, and
+omits the key from canonical JSON; a configuration on a non-pattern fragment rule that does not
+set the key gets `false`, and an explicit `true` there is refused. The report records
+`params.quant_confidence` and `stats.quant_confidence_median` when applied.
 
 #### Quantification from the fragments that belong (`quant.q1_fragments`, ZT Scan DIA)
 
@@ -1860,6 +2277,32 @@ FDR/reporting); `audit.rs` tests the stages in that order and keeps the first lo
 - `normalisation_lfq` / `normalisation_scope` (`off` / `"all"`): whether `quant-lfq` reads normalised tables and which species/subset scope fits `stable_set`.
 - `pattern_source` (`predicted`): the fragment intensities read as the library pattern after
   a second pass ([Pattern source](#pattern-source-quantpattern_source)).
+- `trace_tol_scale` (`"auto"`: 1.4 in a 3D `run-experiment` under the signal-to-noise rule,
+  1 otherwise): the fragment tolerance of the traces quant integrates, as a multiple of the
+  one `extract` matched with; 3D spectra only, identifications unchanged
+  ([Trace tolerance](#trace-tolerance-quanttrace_tol_scale)).
+- `trace_tol_min_snr` (`4`; 0 is off): the signal-to-noise rule; weak precursors keep the
+  learned tolerance and take a lower noise floor in the pattern fit
+  ([The signal-to-noise rule](#the-signal-to-noise-rule-quanttrace_tol_min_snr)).
+- `huber_two_sided` (`true`): the pattern rules down-weight a sample or an area below the
+  model as one above it ([Two-sided Huber](#two-sided-huber-quanthuber_two_sided)).
+- `profile_centre_scaled` (`true`): `window_centre = profile` scores candidate shifts with
+  `sqrt(pred) * inten^0.25` instead of raw intensity
+  ([Scale-invariant profile window centering](#scale-invariant-profile-window-centering-quantprofile_centre_scaled)).
+- `pattern_coelution_weight` (`true`): modulates Level-2 fragment weights by fixed cross-run
+  co-elution correlation `0.35 + 0.65 * clamp(pc_bar, 0, 1)`
+  ([Cross-run co-elution fragment weights](#cross-run-co-elution-fragment-weights-quantpattern_coelution_weight)).
+- `pattern_elution_kernel` (`flat_top`; `off` for uniform trapezoid): integrates winsorised
+  pass-2 traces with a symmetrised Nyquist-safe flat-top 3-scan core elution kernel
+  ([Flat-top cross-run elution kernel](#flat-top-cross-run-elution-kernel-quantpattern_elution_kernel)).
+- `pattern_edge_baseline` (`true`): subtracts a damped two-sided edge baseline adjusted for
+  `g_sym[0]` from winsorised pass-2 traces before integration
+  ([Two-sided edge-baseline subtraction](#two-sided-edge-baseline-subtraction-quantpattern_edge_baseline)).
+- `quant_confidence` (`true`): writes per-cell `quant_confidence` in `(0, 1]` (`peptide_quant`
+  v5, `peptide_quant_normalised` v2, `precursors.tsv`, `precursors_long`) using 10
+  pure-quantification diagnostics and a Bayesian first-pass/MBR power gate without altering
+  quantities
+  ([Quantification confidence](#quantification-confidence-quantquant_confidence)).
 - `fragment_detail` (`false`) and `interference_envelope` (`false`): diagnostic `fragment_quant.parquet` export and opt-in apex-outward interference envelope.
 
 **`quant-lfq`** takes no config struct; `--method` (maxlfq/directlfq) and `--normalize`

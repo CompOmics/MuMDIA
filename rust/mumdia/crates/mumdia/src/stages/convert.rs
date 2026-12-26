@@ -31,7 +31,8 @@ use tracing::{debug, info, warn};
 
 /// Centroid a profile spectrum by local maxima with 3-point parabolic m/z
 /// refinement. Peaks below `noise_floor` (relative to the max) are dropped.
-fn centroid(mz: &[f64], inten: &[f32]) -> (Vec<f64>, Vec<f32>) {
+/// Returns `None` when the input is kept unchanged (fewer than 3 points or no maxima).
+fn centroid(mz: &[f64], inten: &[f32]) -> Option<(Vec<f64>, Vec<f32>)> {
     // `.min()`, not `mz.len()`. The two arrays are decoded independently from the file
     // and either decode is allowed to fail (`unwrap_or_default` in `peaks_of`), while
     // mzdata never checks `defaultArrayLength` on read. So a profile spectrum with at
@@ -41,12 +42,12 @@ fn centroid(mz: &[f64], inten: &[f32]) -> (Vec<f64>, Vec<f32>) {
     // a plain `mumdia convert` of a damaged file. `spectra.rs:68` already had this guard.
     let n = mz.len().min(inten.len());
     if n < 3 {
-        return (mz.to_vec(), inten.to_vec());
+        return None;
     }
     let max_i = inten.iter().cloned().fold(0.0f32, f32::max);
     let floor = max_i * 1e-4;
-    let mut out_mz = Vec::new();
-    let mut out_in = Vec::new();
+    let mut out_mz = Vec::with_capacity(n / 8);
+    let mut out_in = Vec::with_capacity(n / 8);
     for i in 1..n - 1 {
         let y0 = inten[i - 1];
         let y1 = inten[i];
@@ -67,71 +68,132 @@ fn centroid(mz: &[f64], inten: &[f32]) -> (Vec<f64>, Vec<f32>) {
         out_in.push(y1);
     }
     if out_mz.is_empty() {
-        (mz.to_vec(), inten.to_vec())
+        None
     } else {
-        (out_mz, out_in)
+        Some((out_mz, out_in))
     }
 }
 
 /// Extract (m/z, intensity) as centroided, m/z-sorted, non-zero peaks, capped
 /// to `top_n` most intense (0 = no cap).
 fn peaks_of<S: SpectrumLike>(spec: &S, top_n: usize) -> (Vec<f32>, Vec<f32>, usize) {
-    let (mut mz, mut inten): (Vec<f64>, Vec<f32>) = match spec.raw_arrays() {
-        Some(arrays) => {
-            let mut m = arrays.mzs().map(|c| c.to_vec()).unwrap_or_default();
-            let mut it = arrays.intensities().map(|c| c.to_vec()).unwrap_or_default();
-            // Truncate both to the shorter length rather than carrying a mismatch
-            // downstream. `zip` below would silently drop the tail anyway; doing it here
-            // means `centroid` and every later reader see a consistent pair.
-            let k = m.len().min(it.len());
-            m.truncate(k);
-            it.truncate(k);
-            (m, it)
-        }
-        None => (Vec::new(), Vec::new()),
+    use std::borrow::Cow;
+    let (mz_cow, in_cow): (Cow<'_, [f64]>, Cow<'_, [f32]>) = match spec.raw_arrays() {
+        Some(arrays) => (
+            arrays.mzs().unwrap_or(Cow::Borrowed(&[])),
+            arrays.intensities().unwrap_or(Cow::Borrowed(&[])),
+        ),
+        None => (Cow::Borrowed(&[]), Cow::Borrowed(&[])),
     };
+    let k = mz_cow.len().min(in_cow.len());
     // A reader that centroids on read (a Thermo `.raw` under `convert.thermo_native`) hands
     // over a centroid list and no signal arrays. An mzML spectrum always carries its arrays,
     // so this changes nothing there.
-    if mz.is_empty() {
+    let (mz_cow, in_cow): (Cow<'_, [f64]>, Cow<'_, [f32]>) = if k == 0 {
         if let mzdata::spectrum::RefPeakDataLevel::Centroid(peaks) = spec.peaks() {
-            mz = peaks.iter().map(|p| p.mz()).collect();
-            inten = peaks.iter().map(|p| p.intensity()).collect();
+            let mut m = Vec::with_capacity(peaks.len());
+            let mut it = Vec::with_capacity(peaks.len());
+            for p in peaks.iter() {
+                m.push(p.mz());
+                it.push(p.intensity());
+            }
+            (Cow::Owned(m), Cow::Owned(it))
+        } else {
+            (Cow::Borrowed(&[]), Cow::Borrowed(&[]))
+        }
+    } else {
+        (mz_cow, in_cow)
+    };
+    let k = mz_cow.len().min(in_cow.len());
+    let (mz_cow, in_cow) = if spec.signal_continuity() == SignalContinuity::Profile {
+        match centroid(&mz_cow[..k], &in_cow[..k]) {
+            Some((cm, ci)) => (Cow::Owned(cm), Cow::Owned(ci)),
+            None => (mz_cow, in_cow),
+        }
+    } else {
+        (mz_cow, in_cow)
+    };
+    let k = mz_cow.len().min(in_cow.len());
+    filter_cap_peaks(&mz_cow[..k], &in_cow[..k], top_n)
+}
+
+/// Filter zero/negative/non-finite/overflowing peaks, sort by m/z (with a single-pass
+/// sorted fast path for `top_n == 0`), and optionally keep the `top_n` most intense.
+fn filter_cap_peaks(mz: &[f64], inten: &[f32], top_n: usize) -> (Vec<f32>, Vec<f32>, usize) {
+    let k = mz.len().min(inten.len());
+    if top_n == 0 {
+        let mut out_mz = Vec::with_capacity(k);
+        let mut out_in = Vec::with_capacity(k);
+        let mut damaged = 0usize;
+        let mut sorted = true;
+        let mut prev = f64::NEG_INFINITY;
+        for (&m, &i) in mz[..k].iter().zip(&inten[..k]) {
+            let mf = m as f32;
+            if !(m.is_finite() && i.is_finite() && mf.is_finite() && m >= 0.0) {
+                damaged += 1;
+                continue;
+            }
+            if i > 0.0 {
+                if m.total_cmp(&prev).is_lt() {
+                    sorted = false;
+                }
+                prev = m;
+                out_mz.push(mf);
+                out_in.push(i);
+            }
+        }
+        if sorted {
+            // Release gross excess only on heavily zero-padded / profile spectra.
+            if out_mz.len() * 4 < k && k > 1024 {
+                out_mz.shrink_to_fit();
+                out_in.shrink_to_fit();
+            }
+            return (out_mz, out_in, damaged);
+        }
+        // Unsorted fallback: re-scan in `f64` (NOT `out_mz` in `f32`) so two distinct
+        // `f64` m/z values that round to the same `f32` sort in exact original `f64` order.
+        drop(out_mz);
+        drop(out_in);
+        let mut pairs: Vec<(f64, f32)> = Vec::with_capacity(k);
+        damaged = 0;
+        for (&m, &i) in mz[..k].iter().zip(&inten[..k]) {
+            let mf = m as f32;
+            if !(m.is_finite() && i.is_finite() && mf.is_finite() && m >= 0.0) {
+                damaged += 1;
+                continue;
+            }
+            if i > 0.0 {
+                pairs.push((m, i));
+            }
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let out_mz = pairs.iter().map(|&(m, _)| m as f32).collect();
+        let out_in = pairs.iter().map(|&(_, i)| i).collect();
+        return (out_mz, out_in, damaged);
+    }
+
+    // `top_n > 0`: collect usable `(f64, f32)` pairs once, select via O(P + K log K), sort by m/z.
+    let mut pairs: Vec<(f64, f32)> = Vec::with_capacity(k);
+    let mut damaged = 0usize;
+    for (&m, &i) in mz[..k].iter().zip(&inten[..k]) {
+        let mf = m as f32;
+        if !(m.is_finite() && i.is_finite() && mf.is_finite() && m >= 0.0) {
+            damaged += 1;
+            continue;
+        }
+        if i > 0.0 {
+            pairs.push((m, i));
         }
     }
-    if spec.signal_continuity() == SignalContinuity::Profile {
-        let (cm, ci) = centroid(&mz, &inten);
-        mz = cm;
-        inten = ci;
-    }
-    // Drop zero/negative intensity, and NON-FINITE m/z or intensity.
-    //
-    // The intensity filter `*i > 0.0` is already false for NaN, so a NaN intensity was
-    // dropped by accident. A NaN m/z with a positive intensity was not, and reached the
-    // sorts below, where `partial_cmp(...).unwrap()` panics: a single malformed value in
-    // an mzML aborted `mumdia convert` with an unwrap message naming neither the spectrum
-    // nor the value. An infinite m/z was worse than a panic -- it survived, and one
-    // non-finite fragment m/z collapses the whole fragment index range (see
-    // `FragIndex::build`).
-    //
-    // Dropping rather than erroring, because a peak list is a measurement and one bad
-    // peak in one spectrum is not a reason to refuse a whole run; the caller reports the
-    // count so the loss is visible rather than silent.
-    //
-    // The count is of DAMAGED peaks only: a value that is not a number, an m/z below zero,
-    // and an m/z that the artifact's f32 cannot hold (it would be written as infinity). A
-    // zero or negative intensity is a baseline point of an ordinary spectrum; it is dropped
-    // and not counted. Counting every dropped peak made each such spectrum warn about a
-    // damaged file.
-    let (pairs, dropped_nonfinite) = usable_pairs(mz, inten);
     let pairs = cap_by_mz(pairs, top_n);
-    let out_mz: Vec<f32> = pairs.iter().map(|(m, _)| *m as f32).collect();
-    let out_in: Vec<f32> = pairs.iter().map(|(_, i)| *i).collect();
-    (out_mz, out_in, dropped_nonfinite)
+    let out_mz = pairs.iter().map(|&(m, _)| m as f32).collect();
+    let out_in = pairs.iter().map(|&(_, i)| i).collect();
+    (out_mz, out_in, damaged)
 }
 
 /// The peaks of a decoded list that are kept, in its order, and the number of damaged ones
 /// among those dropped (see [`peaks_of`]).
+#[cfg(test)]
 fn usable_pairs(mz: Vec<f64>, inten: Vec<f32>) -> (Vec<(f64, f32)>, usize) {
     let mut damaged = 0usize;
     let pairs = mz
@@ -155,8 +217,7 @@ fn cap_by_mz(mut pairs: Vec<(f64, f32)>, top_n: usize) -> Vec<(f64, f32)> {
         // The kept peaks stay in the selection's order (intensity descending, the lower
         // index on ties) until the stable m/z sort below, so peaks of equal m/z keep the
         // order the cap left them in.
-        let inten: Vec<f32> = pairs.iter().map(|p| p.1).collect();
-        pairs = top_n_by_intensity(&inten, top_n)
+        pairs = top_n_by_intensity_key(|i| pairs[i].1, pairs.len(), top_n)
             .into_iter()
             .map(|k| pairs[k])
             .collect();
@@ -173,12 +234,41 @@ fn cap_by_mz(mut pairs: Vec<(f64, f32)>, top_n: usize) -> Vec<(f64, f32)> {
 /// `total_cmp` rather than `partial_cmp(..).unwrap()`: the mzML path filters non-finite
 /// values first, so the two agree there, and `total_cmp` is a genuine total order, so it
 /// cannot panic and cannot trip the "comparison function does not correctly implement a
-/// total order" check that `sort_by` has had since Rust 1.81. The sort is stable, which is
-/// what puts the lower index first on ties.
+/// total order" check that `sort_by` has had since Rust 1.81. Breaking ties by index
+/// gives a strict total order, so `select_nth_unstable_by` + `sort_unstable_by` matches
+/// a stable sort and truncate identically in `O(P + K log K)`.
 fn top_n_by_intensity(inten: &[f32], top: usize) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..inten.len()).collect();
-    idx.sort_by(|&a, &b| inten[b].total_cmp(&inten[a]));
-    idx.truncate(top);
+    top_n_by_intensity_key(|i| inten[i], inten.len(), top)
+}
+
+fn top_n_by_intensity_key<F>(intensity_at: F, len: usize, top: usize) -> Vec<usize>
+where
+    F: Fn(usize) -> f32,
+{
+    if top == 0 || len == 0 {
+        return Vec::new();
+    }
+    if len <= u32::MAX as usize {
+        let mut idx: Vec<u32> = (0..len as u32).collect();
+        let cmp = |a: &u32, b: &u32| {
+            intensity_at(*b as usize)
+                .total_cmp(&intensity_at(*a as usize))
+                .then(a.cmp(b))
+        };
+        if len > top {
+            idx.select_nth_unstable_by(top - 1, cmp);
+            idx.truncate(top);
+        }
+        idx.sort_unstable_by(cmp);
+        return idx.into_iter().map(|i| i as usize).collect();
+    }
+    let mut idx: Vec<usize> = (0..len).collect();
+    let cmp = |a: &usize, b: &usize| intensity_at(*b).total_cmp(&intensity_at(*a)).then(a.cmp(b));
+    if len > top {
+        idx.select_nth_unstable_by(top - 1, cmp);
+        idx.truncate(top);
+    }
+    idx.sort_unstable_by(cmp);
     idx
 }
 
@@ -307,13 +397,58 @@ impl ConvertSchemas {
     }
 }
 
-/// Spectra per flushed chunk and per parquet row group. The peak columns are
+/// MS2 spectra per flushed chunk and per parquet row group. The peak columns are
 /// `LargeListF32`: a 32-bit arrow list offset saturates above 2^31-1 values, and the
 /// readers accept either width.
 ///
 /// MS2 scans at ~2,000 peaks are ~8 MB per list column per chunk before compression, so
 /// the conversion's resident set is a few tens of MB regardless of run length.
 const SPECTRA_CHUNK: usize = 2048;
+
+/// MS1 spectra per flushed chunk and per parquet row group (ZTS-02).
+///
+/// MS1 scans routinely carry 10x-100x more peaks than MS2 scans (tens to hundreds of
+/// thousands of peaks each on timsTOF diaPASEF, Orbitrap Astral, and ZT Scan DIA). Flushing
+/// every 64 scans bounds `Ms1Chunk`, the Arrow `LargeListBuilder` buffer, and the Parquet
+/// row-group buffer to tens of MB while giving `spectra::load_ms1` many row groups for
+/// parallel decoding.
+const MS1_SPECTRA_CHUNK: usize = 64;
+
+/// Flat Arrow-ready `LargeList<Float32>` accumulator (`ZTS-08`).
+/// Always holds `offsets.len() == nrows + 1` with `offsets[0] == 0`.
+struct FlatF32Lists {
+    offsets: Vec<i64>,
+    values: Vec<f32>,
+}
+
+impl Default for FlatF32Lists {
+    fn default() -> Self {
+        Self {
+            offsets: vec![0],
+            values: Vec::new(),
+        }
+    }
+}
+
+impl FlatF32Lists {
+    #[inline]
+    fn push_slice(&mut self, slice: &[f32]) {
+        self.values.extend_from_slice(slice);
+        self.offsets.push(self.values.len() as i64);
+    }
+
+    /// Drain into `Col::LargeListF32Flat`, resetting to a fresh accumulator.
+    /// Pass `next_rows > 0` / `pre_size_vals = true` on mid-stream flushes to avoid
+    /// repeated Vec doubling; pass `(0, false)` on final flush to avoid unused allocations.
+    fn take_col(&mut self, name: &str, next_rows: usize, pre_size_vals: bool) -> Col {
+        let next_vals = if pre_size_vals { self.values.len() } else { 0 };
+        let mut next_offs = Vec::with_capacity(next_rows + 1);
+        next_offs.push(0);
+        let offsets = std::mem::replace(&mut self.offsets, next_offs);
+        let values = std::mem::replace(&mut self.values, Vec::with_capacity(next_vals));
+        Col::LargeListF32Flat(name.into(), offsets, values)
+    }
+}
 
 /// Column accumulators for one chunk of MS1 scans. `cols()` drains them into exactly the
 /// column set `spectra_ms1.parquet` has always had (v1), plus the per-peak `im` list for a
@@ -322,22 +457,41 @@ const SPECTRA_CHUNK: usize = 2048;
 struct Ms1Chunk {
     idx: Vec<u32>,
     rt: Vec<f64>,
-    mz: Vec<Vec<f32>>,
-    inten: Vec<Vec<f32>>,
-    im: Vec<Vec<f32>>,
+    mz: FlatF32Lists,
+    inten: FlatF32Lists,
+    im: FlatF32Lists,
 }
 
 impl Ms1Chunk {
     /// `has_im` is fixed per run, so every row group has the same columns.
     fn cols(&mut self, has_im: bool) -> Vec<Col> {
+        self.cols_with_capacity(has_im, 0, false)
+    }
+
+    fn take_chunk(&mut self, has_im: bool) -> Vec<Col> {
+        self.cols_with_capacity(has_im, MS1_SPECTRA_CHUNK, true)
+    }
+
+    fn cols_with_capacity(
+        &mut self,
+        has_im: bool,
+        next_rows: usize,
+        pre_size_vals: bool,
+    ) -> Vec<Col> {
         let mut c = vec![
-            Col::U32("scan_index".into(), std::mem::take(&mut self.idx)),
-            Col::F64("rt_seconds".into(), std::mem::take(&mut self.rt)),
-            Col::LargeListF32("mz".into(), std::mem::take(&mut self.mz)),
-            Col::LargeListF32("intensity".into(), std::mem::take(&mut self.inten)),
+            Col::U32(
+                "scan_index".into(),
+                std::mem::replace(&mut self.idx, Vec::with_capacity(next_rows)),
+            ),
+            Col::F64(
+                "rt_seconds".into(),
+                std::mem::replace(&mut self.rt, Vec::with_capacity(next_rows)),
+            ),
+            self.mz.take_col("mz", next_rows, pre_size_vals),
+            self.inten.take_col("intensity", next_rows, pre_size_vals),
         ];
         if has_im {
-            c.push(Col::LargeListF32("im".into(), std::mem::take(&mut self.im)));
+            c.push(self.im.take_col("im", next_rows, pre_size_vals));
         }
         c
     }
@@ -358,9 +512,9 @@ struct Ms2Chunk {
     pz: Vec<Option<i32>>,
     im_lo: Vec<Option<f32>>,
     im_hi: Vec<Option<f32>>,
-    mz: Vec<Vec<f32>>,
-    inten: Vec<Vec<f32>>,
-    im: Vec<Vec<f32>>,
+    mz: FlatF32Lists,
+    inten: FlatF32Lists,
+    im: FlatF32Lists,
     /// The Q1 sweep of v3 ([`Q1Sweep`]), filled only while it is recorded.
     q1_cycle: Vec<u32>,
     q1_step: Vec<u32>,
@@ -371,43 +525,83 @@ impl Ms2Chunk {
     /// window 1/K0 bounds and the per-peak `im` list of v2, or under a recorded Q1 sweep
     /// (`q1`, fixed per run) `q1_cycle` and `q1_step`, appended last (v3).
     fn cols(&mut self, has_im: bool, q1: bool) -> Vec<Col> {
+        self.cols_with_capacity(has_im, q1, 0, false)
+    }
+
+    fn take_chunk(&mut self, has_im: bool, q1: bool) -> Vec<Col> {
+        self.cols_with_capacity(has_im, q1, SPECTRA_CHUNK, true)
+    }
+
+    fn cols_with_capacity(
+        &mut self,
+        has_im: bool,
+        q1: bool,
+        next_rows: usize,
+        pre_size_vals: bool,
+    ) -> Vec<Col> {
+        let im_cap = if has_im { next_rows } else { 0 };
+        let q1_cap = if q1 { next_rows } else { 0 };
         let mut c = vec![
-            Col::U32("scan_index".into(), std::mem::take(&mut self.idx)),
-            Col::Str("id".into(), std::mem::take(&mut self.id)),
-            Col::F64("rt_seconds".into(), std::mem::take(&mut self.rt)),
-            Col::U32("window_id".into(), std::mem::take(&mut self.win_id)),
-            Col::F64("window_target".into(), std::mem::take(&mut self.wt)),
-            Col::F64("window_lower".into(), std::mem::take(&mut self.wl)),
-            Col::F64("window_upper".into(), std::mem::take(&mut self.wu)),
-            Col::OptF64("precursor_mz".into(), std::mem::take(&mut self.pmz)),
-            Col::OptI32("precursor_charge".into(), std::mem::take(&mut self.pz)),
+            Col::U32(
+                "scan_index".into(),
+                std::mem::replace(&mut self.idx, Vec::with_capacity(next_rows)),
+            ),
+            Col::Str(
+                "id".into(),
+                std::mem::replace(&mut self.id, Vec::with_capacity(next_rows)),
+            ),
+            Col::F64(
+                "rt_seconds".into(),
+                std::mem::replace(&mut self.rt, Vec::with_capacity(next_rows)),
+            ),
+            Col::U32(
+                "window_id".into(),
+                std::mem::replace(&mut self.win_id, Vec::with_capacity(next_rows)),
+            ),
+            Col::F64(
+                "window_target".into(),
+                std::mem::replace(&mut self.wt, Vec::with_capacity(next_rows)),
+            ),
+            Col::F64(
+                "window_lower".into(),
+                std::mem::replace(&mut self.wl, Vec::with_capacity(next_rows)),
+            ),
+            Col::F64(
+                "window_upper".into(),
+                std::mem::replace(&mut self.wu, Vec::with_capacity(next_rows)),
+            ),
+            Col::OptF64(
+                "precursor_mz".into(),
+                std::mem::replace(&mut self.pmz, Vec::with_capacity(next_rows)),
+            ),
+            Col::OptI32(
+                "precursor_charge".into(),
+                std::mem::replace(&mut self.pz, Vec::with_capacity(next_rows)),
+            ),
         ];
         if has_im {
             c.push(Col::OptF32(
                 "window_im_lower".into(),
-                std::mem::take(&mut self.im_lo),
+                std::mem::replace(&mut self.im_lo, Vec::with_capacity(im_cap)),
             ));
             c.push(Col::OptF32(
                 "window_im_upper".into(),
-                std::mem::take(&mut self.im_hi),
+                std::mem::replace(&mut self.im_hi, Vec::with_capacity(im_cap)),
             ));
         }
-        c.push(Col::LargeListF32("mz".into(), std::mem::take(&mut self.mz)));
-        c.push(Col::LargeListF32(
-            "intensity".into(),
-            std::mem::take(&mut self.inten),
-        ));
+        c.push(self.mz.take_col("mz", next_rows, pre_size_vals));
+        c.push(self.inten.take_col("intensity", next_rows, pre_size_vals));
         if has_im {
-            c.push(Col::LargeListF32("im".into(), std::mem::take(&mut self.im)));
+            c.push(self.im.take_col("im", next_rows, pre_size_vals));
         }
         if q1 {
             c.push(Col::U32(
                 "q1_cycle".into(),
-                std::mem::take(&mut self.q1_cycle),
+                std::mem::replace(&mut self.q1_cycle, Vec::with_capacity(q1_cap)),
             ));
             c.push(Col::U32(
                 "q1_step".into(),
-                std::mem::take(&mut self.q1_step),
+                std::mem::replace(&mut self.q1_step, Vec::with_capacity(q1_cap)),
             ));
         }
         c
@@ -549,6 +743,24 @@ struct Ms2Row {
     widened: bool,
 }
 
+/// Unboxed decode result for the mzML and Thermo paths (leaves `Decoded` / `Ms2Row`
+/// untouched for `tdf.rs`). Eliminates 1 heap `Box` alloc per MS2 spectrum and saves
+/// per-row memory for in-flight chunks.
+enum MzmlDecoded {
+    BadRt {
+        id: String,
+        rt_s: f64,
+    },
+    Ms1 {
+        rt_s: f64,
+        mz: Vec<f32>,
+        inten: Vec<f32>,
+        nonfinite_peaks: usize,
+    },
+    Ms2(Ms2Row),
+    Other,
+}
+
 /// How an MS2 spectrum's isolation window is read (`isolation_bounds`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Isolation {
@@ -619,10 +831,10 @@ fn decode_one<S: SpectrumLike>(
     top_ms1: usize,
     top_ms2: usize,
     half_width: Option<f64>,
-) -> Decoded {
+) -> MzmlDecoded {
     let rt_s = spec.start_time() * 60.0; // mzdata returns minutes
     if !rt_s.is_finite() {
-        return Decoded::BadRt {
+        return MzmlDecoded::BadRt {
             id: spec.id().to_string(),
             rt_s,
         };
@@ -630,11 +842,10 @@ fn decode_one<S: SpectrumLike>(
     match spec.ms_level() {
         1 => {
             let (mz, inten, nonfinite_peaks) = peaks_of(spec, top_ms1);
-            Decoded::Ms1 {
+            MzmlDecoded::Ms1 {
                 rt_s,
                 mz,
                 inten,
-                im: None,
                 nonfinite_peaks,
             }
         }
@@ -656,7 +867,7 @@ fn decode_one<S: SpectrumLike>(
                 Some(ion) => (Some(ion.mz), ion.charge),
                 None => (None, None),
             };
-            Decoded::Ms2(Box::new(Ms2Row {
+            MzmlDecoded::Ms2(Ms2Row {
                 rt_s,
                 id: spec.id().to_string(),
                 mz,
@@ -672,9 +883,9 @@ fn decode_one<S: SpectrumLike>(
                 im_hi: None,
                 target_only,
                 widened,
-            }))
+            })
         }
-        _ => Decoded::Other,
+        _ => MzmlDecoded::Other,
     }
 }
 
@@ -754,7 +965,7 @@ impl TargetLayout {
     /// The layout of a sweep, whatever its step: many distinct targets, repeating cycle
     /// after cycle. A scanning quadrupole's, and also that of a method of at least 50 stepped
     /// windows; with steps of [`FINE_STEP`] or more the spectra decide which
-    /// ([`IsolationCensus::scanning`]).
+    /// ([`IsolationCensus::is_scanning`]).
     fn is_sweep(&self) -> bool {
         self.distinct >= q1_profile::MIN_TARGETS && self.median_step > 0.0 && self.repeats >= 2.0
     }
@@ -830,7 +1041,7 @@ pub const SCANNING_HALF_WIDTH_STEPS: f64 = 2.5;
 /// `convert.isolation_half_width`, the layout of the targets, whether it is a scanning
 /// quadrupole (the rule the refusal names: at least 50 distinct targets repeating cycle after
 /// cycle in steps under 1.5 m/z; in coarser steps, a sweep whose spectra show a sliding
-/// window, `IsolationCensus::scanning`) and the half-width to suggest
+/// window, `IsolationCensus::is_scanning`) and the half-width to suggest
 /// ([`SCANNING_HALF_WIDTH_STEPS`] steps). [`IsolationCensus::record`] counts the windows and
 /// [`IsolationCensus::sample`] takes the peaks the measured [`Q1Profile`] needs.
 #[derive(Default)]
@@ -839,9 +1050,11 @@ pub struct IsolationCensus {
     with_offsets: usize,
     no_isolation: usize,
     target_only: TargetOnly,
+    /// The cycles of target-only MS2 spectra: caps `census_of_head` at `HEAD_OFFSET_CYCLES`.
+    target_only_cycles: q1_profile::Cycles,
     /// The spectra that state offsets, sampled like the target-only ones, and the widths of
     /// their written windows: a scanning quadrupole whose converter wrote each sweep bin as
-    /// a window of one step ([`IsolationCensus::offset_bins`]).
+    /// a window of one step ([`IsolationCensus::decision_and_layout`]).
     offset: TargetOnly,
     offset_widths: Vec<f64>,
     /// The cycles of the spectra that state offsets: what ends [`census_of_head`].
@@ -902,6 +1115,7 @@ impl IsolationCensus {
                     self.timed.clear();
                 }
                 self.target_only.record(spec.id(), t);
+                self.target_only_cycles.push(t);
                 if self.timed.len() < TARGET_ONLY_SAMPLE {
                     self.timed.push((t, spec.start_time() * 60.0));
                 }
@@ -947,11 +1161,9 @@ impl IsolationCensus {
         (w <= OFFSET_BIN_MAX_STEPS * l.median_step).then_some((l, w))
     }
 
-    /// The measured profile of a file whose layout is a sweep's, with enough fragment peaks
-    /// to decide.
-    fn measured(&self) -> Option<Q1Profile> {
-        let (l, _) = self.sweep()?;
-        if !l.is_sweep() {
+    /// The measured profile of `layout` when it is a sweep, with enough fragment peaks to decide.
+    fn measured_for(&self, layout: &TargetLayout) -> Option<Q1Profile> {
+        if !layout.is_sweep() {
             return None;
         }
         self.q1
@@ -970,12 +1182,12 @@ impl IsolationCensus {
     /// Without a measurement (too few fragment peaks at the head of the file) the layout
     /// decides alone, as before: fine sweeps are scanning quadrupoles and coarser ones are
     /// not.
-    fn scanning(&self, l: &TargetLayout, stated_width: f64) -> bool {
+    fn is_scanning(l: &TargetLayout, stated_width: f64, measured: Option<Q1Profile>) -> bool {
         if !l.is_sweep() {
             return false;
         }
         let fine = l.median_step < FINE_STEP;
-        match self.measured() {
+        match measured {
             Some(p) if fine => p.equivalent_width >= STEPPED_MAX_WIDTH,
             Some(p) => {
                 let stated = (stated_width / l.median_step).max(1.0);
@@ -988,19 +1200,11 @@ impl IsolationCensus {
 
     /// The five-step half-width holds for this sweep: taken as the method's for a fine one
     /// (the rule since 0.11), and checked against the measured width for a coarser one.
-    fn five_steps(&self, l: &TargetLayout) -> bool {
+    fn is_five_steps(l: &TargetLayout, measured: Option<Q1Profile>) -> bool {
         l.median_step < FINE_STEP
-            || self.measured().is_some_and(|p| {
+            || measured.is_some_and(|p| {
                 (FIVE_STEP_WIDTHS.0..=FIVE_STEP_WIDTHS.1).contains(&p.equivalent_width)
             })
-    }
-
-    /// A sweep too coarse for its layout to decide and with too few fragment peaks at the
-    /// head of the file to measure: read as stepped windows, unless another input of the
-    /// search has the same sweep and was measured (`ztscan::detect`).
-    fn unmeasured_sweep(&self) -> Option<TargetLayout> {
-        let (l, _) = self.sweep()?;
-        (l.is_sweep() && l.median_step >= FINE_STEP && self.measured().is_none()).then_some(l)
     }
 
     /// The median time between two spectra of one target: the cycle of a sweep that
@@ -1031,22 +1235,6 @@ impl IsolationCensus {
         w.get(w.len() / 2).copied().unwrap_or(0.0)
     }
 
-    /// The file's spectra state offsets, and those are the bins of a scanning quadrupole's
-    /// sweep rather than its windows: no target-only spectrum, the targets in the layout of
-    /// a scanning quadrupole, and written windows at most [`OFFSET_BIN_MAX_STEPS`] steps
-    /// wide. ProteoWizard msconvert writes a SCIEX ZT Scan DIA run this way (offsets of half
-    /// the step). `convert` reads such a file without a half-width, as hundreds of windows
-    /// one step wide, so it is not refused; a search reads it as a ZT Scan run.
-    fn offset_bins(&self) -> Option<TargetLayout> {
-        if self.target_only.n > 0 || self.offset.n == 0 {
-            return None;
-        }
-        let l = target_layout(&self.offset.sample);
-        let w = self.offset_width();
-        (w <= OFFSET_BIN_MAX_STEPS * l.median_step && self.scanning(&l, w) && self.five_steps(&l))
-            .then_some(l)
-    }
-
     /// The spectra with offsets could still be the bins of a sweep: none isolates nothing,
     /// the written windows are not wider than the steps between them, and no cycle of fewer
     /// than 50 targets has closed. What keeps [`census_of_head`] reading past the spectra
@@ -1066,36 +1254,82 @@ impl IsolationCensus {
         self.target_only.n == 0 && self.offset_cycles.closed >= HEAD_OFFSET_CYCLES
     }
 
-    /// What the census decides, typed: the fields of its JSON a search acts on
-    /// (`mumdia::ztscan`).
-    pub fn decision(&self) -> IsolationDecision {
+    /// Whether a target-only head could still turn out to be a sweep (>= `MIN_TARGETS` cycle).
+    fn maybe_target_only_sweep(&self) -> bool {
+        let c = &self.target_only_cycles;
+        self.target_only.n > 0
+            && !(c.closed > 0 && c.first_len < q1_profile::MIN_TARGETS)
+            && !(c.closed == 0 && c.open_len() > HEAD_MAX_CYCLE_TARGETS)
+    }
+
+    /// `census_of_head` has read enough cycles of a target-only file.
+    /// Requires `first_len >= 2` so a constant-target preamble (all-ion nominal target)
+    /// does not stop early at scan 9 before real differing targets appear.
+    fn target_only_layout_seen(&self) -> bool {
+        let c = &self.target_only_cycles;
+        self.target_only.n > 0 && c.first_len >= 2 && c.closed >= HEAD_OFFSET_CYCLES
+    }
+
+    fn decision_and_layout(&self) -> (IsolationDecision, Option<TargetLayout>) {
         let t = &self.target_only;
         let refused = t.differ;
-        let bins = self.offset_bins();
+        let sweep = self.sweep();
+        let measured = sweep.as_ref().and_then(|(l, _)| self.measured_for(l));
+        let bins = if t.n == 0 {
+            sweep
+                .as_ref()
+                .filter(|(l, w)| {
+                    Self::is_scanning(l, *w, measured) && Self::is_five_steps(l, measured)
+                })
+                .map(|(l, _)| l.clone())
+        } else {
+            None
+        };
         let offset_bins = bins.is_some();
-        let layout = bins.or_else(|| (t.n > 0).then(|| target_layout(&t.sample)));
-        let scanning =
-            offset_bins || (t.n > 0 && layout.as_ref().is_some_and(|l| self.scanning(l, 0.0)));
+        let layout = bins.or_else(|| {
+            if t.n > 0 {
+                sweep.as_ref().map(|(l, _)| l.clone())
+            } else {
+                None
+            }
+        });
+        let scanning = offset_bins
+            || (t.n > 0
+                && layout
+                    .as_ref()
+                    .is_some_and(|l| Self::is_scanning(l, 0.0, measured)));
         // Rounded to 0.05 m/z: the suggestion is a method's half-width, not a fit.
         let suggested_half_width = layout
             .as_ref()
-            .filter(|l| scanning && (refused || offset_bins) && self.five_steps(l))
+            .filter(|l| scanning && (refused || offset_bins) && Self::is_five_steps(l, measured))
             .map(|l| (SCANNING_HALF_WIDTH_STEPS * l.median_step * 20.0).round() / 20.0);
-        let unmeasured = self.unmeasured_sweep();
-        IsolationDecision {
-            ms2_spectra: self.ms2,
-            target_only: t.n,
-            convert_refuses: refused,
-            offset_bins,
-            scanning_quadrupole: scanning,
-            suggested_half_width,
-            positions: layout.as_ref().map_or(0, |l| l.distinct),
-            lowest_target: layout.as_ref().map(|l| l.lo),
-            highest_target: layout.as_ref().map(|l| l.hi),
-            median_step: layout.as_ref().map(|l| l.median_step),
-            q1_profile: self.measured(),
-            unmeasured_sweep: unmeasured.map(|l| (l.distinct, l.lo, l.hi, l.median_step)),
-        }
+        let unmeasured = sweep
+            .as_ref()
+            .filter(|(l, _)| l.is_sweep() && l.median_step >= FINE_STEP && measured.is_none())
+            .map(|(l, _)| (l.distinct, l.lo, l.hi, l.median_step));
+        (
+            IsolationDecision {
+                ms2_spectra: self.ms2,
+                target_only: t.n,
+                convert_refuses: refused,
+                offset_bins,
+                scanning_quadrupole: scanning,
+                suggested_half_width,
+                positions: layout.as_ref().map_or(0, |l| l.distinct),
+                lowest_target: layout.as_ref().map(|l| l.lo),
+                highest_target: layout.as_ref().map(|l| l.hi),
+                median_step: layout.as_ref().map(|l| l.median_step),
+                q1_profile: measured,
+                unmeasured_sweep: unmeasured,
+            },
+            layout,
+        )
+    }
+
+    /// What the census decides, typed: the fields of its JSON a search acts on
+    /// (`mumdia::ztscan`).
+    pub fn decision(&self) -> IsolationDecision {
+        self.decision_and_layout().0
     }
 
     /// The error `convert` refuses this file with, for a census that refuses it
@@ -1107,11 +1341,7 @@ impl IsolationCensus {
     /// The census as JSON (the `isolation` block of `mumdia peak-census`).
     pub fn to_json(&self) -> serde_json::Value {
         let t = &self.target_only;
-        let d = self.decision();
-        let sampled = match self.offset_bins() {
-            Some(l) => Some(l),
-            None => (t.n > 0).then(|| target_layout(&t.sample)),
-        };
+        let (d, sampled) = self.decision_and_layout();
         let layout = if let Some(l) = sampled {
             json!({
                 "distinct_targets": l.distinct,
@@ -1199,49 +1429,249 @@ pub fn census_of_head(path: &str, max_spectra: usize, plain_ms2: usize) -> Isola
         READER_BUFFER_BYTES,
         DetailLevel::MetadataOnly,
     );
+    let start_pos = reader.stream_position().ok();
+    let start_state = reader.state;
     let mut read = 0usize;
+    let mut need_profile_rewind = false;
     while read < max_spectra {
         let Some(spec) = reader.read_next() else {
             break;
         };
         read += 1;
         census.record(&spec);
-        if census.ms2 >= plain_ms2 && census.target_only.n == 0 && !census.maybe_offset_sweep() {
-            break;
+        if census.ms2 >= plain_ms2 {
+            if census.target_only.n == 0 && !census.maybe_offset_sweep() {
+                break;
+            }
+            if census.maybe_target_only_sweep() || census.maybe_offset_sweep() {
+                need_profile_rewind = true;
+                break;
+            }
         }
-        if census.offset_layout_seen() {
+        if census.offset_layout_seen() || census.target_only_layout_seen() {
             break;
         }
     }
-    if !census.wants_profile() {
-        return census;
+    // Fallback if caller passed `plain_ms2 > 2 * MIN_TARGETS` and loop exited before `plain_ms2`.
+    if !need_profile_rewind && census.wants_profile() {
+        need_profile_rewind = true;
     }
-    // A sweep: the peaks of its first cycles, in a second pass over the same head.
-    let Ok(file) = std::fs::File::open(path) else {
-        return census;
-    };
-    let mut reader = MzMLReaderType::<std::fs::File>::with_buffer_capacity_and_detail_level(
-        file,
-        READER_BUFFER_BYTES,
-        DetailLevel::Full,
-    );
-    for _ in 0..read {
-        if !census.q1.sampling() {
-            break;
-        }
-        let Some(spec) = reader.read_next() else {
-            break;
+    if need_profile_rewind {
+        let can_rewind =
+            start_pos.filter(|_| start_state == mzdata::io::mzml::MzMLParserState::SpectrumList);
+        let rewind_ok = if let Some(pos) = can_rewind {
+            reader.seek(SeekFrom::Start(pos)).is_ok()
+        } else {
+            false
         };
-        census.sample(&spec);
+        if rewind_ok {
+            reader.state = start_state;
+            reader.set_detail_level(DetailLevel::Lazy);
+        } else {
+            let Ok(file) = std::fs::File::open(path) else {
+                census.q1.discard();
+                return census;
+            };
+            reader = MzMLReaderType::<std::fs::File>::with_buffer_capacity_and_detail_level(
+                file,
+                READER_BUFFER_BYTES,
+                DetailLevel::Lazy,
+            );
+        }
+        census = IsolationCensus::default();
+        read = 0;
+        while read < max_spectra {
+            let Some(spec) = reader.read_next() else {
+                break;
+            };
+            read += 1;
+            census.record(&spec);
+            if census.q1.sampling() {
+                census.sample(&spec);
+                if !census.q1.sampling() {
+                    reader.set_detail_level(DetailLevel::MetadataOnly);
+                }
+            }
+            if census.ms2 >= plain_ms2 && census.target_only.n == 0 && !census.maybe_offset_sweep()
+            {
+                break;
+            }
+            if census.offset_layout_seen() || census.target_only_layout_seen() {
+                break;
+            }
+        }
+    }
+    if census.wants_profile() {
+        census.q1.finalize();
+    } else {
+        census.q1.discard();
     }
     census
+}
+
+/// Bounded chunk queue depth per convert background Parquet writer (`ZTS-08`).
+const CONVERT_WRITER_QUEUE: usize = 2;
+/// Pipelined MS1 row groups in flight on `CodecPool` (bounded by `CodecPool` threads & byte cap).
+const CONVERT_MS1_IN_FLIGHT: usize = 2;
+/// Pipelined MS2 row groups in flight on `CodecPool` (bounded by `CodecPool` threads & byte cap).
+const CONVERT_MS2_IN_FLIGHT: usize = 4;
+
+enum WriterMsg {
+    Chunk(Vec<Col>),
+    Close,
+}
+
+enum BgWriterState {
+    Idle(Box<TableWriter>),
+    Running {
+        tx: Option<std::sync::mpsc::SyncSender<WriterMsg>>,
+        handle: std::thread::JoinHandle<Result<Option<Written>>>,
+    },
+    Done,
+}
+
+struct BgTableWriter {
+    name: &'static str,
+    state: BgWriterState,
+    rows: u64,
+}
+
+impl BgTableWriter {
+    fn new(name: &'static str, writer: TableWriter) -> Self {
+        Self {
+            name,
+            state: BgWriterState::Idle(Box::new(writer)),
+            rows: 0,
+        }
+    }
+
+    fn ensure_started(&mut self) -> Result<&std::sync::mpsc::SyncSender<WriterMsg>> {
+        if matches!(self.state, BgWriterState::Idle(_)) {
+            let BgWriterState::Idle(mut writer) =
+                std::mem::replace(&mut self.state, BgWriterState::Done)
+            else {
+                unreachable!();
+            };
+            let (tx, rx) = std::sync::mpsc::sync_channel::<WriterMsg>(CONVERT_WRITER_QUEUE);
+            let handle = std::thread::Builder::new()
+                .name(self.name.to_string())
+                .spawn(move || {
+                    while let Ok(msg) = rx.recv() {
+                        match msg {
+                            WriterMsg::Chunk(cols) => writer.write_cols(cols)?,
+                            WriterMsg::Close => return Ok(Some(writer.close_hashed()?)),
+                        }
+                    }
+                    // Sender dropped without `Close`: drop `writer` so `AtomicPath` removes
+                    // its `.tmp` file without publishing.
+                    Ok(None)
+                })
+                .with_context(|| format!("spawning background writer '{}'", self.name))?;
+            self.state = BgWriterState::Running {
+                tx: Some(tx),
+                handle,
+            };
+        }
+        match &self.state {
+            BgWriterState::Running { tx: Some(tx), .. } => Ok(tx),
+            BgWriterState::Running { tx: None, .. } | BgWriterState::Done => {
+                anyhow::bail!("background writer '{}' is already closed", self.name)
+            }
+            BgWriterState::Idle(_) => unreachable!(),
+        }
+    }
+
+    fn join_error(&mut self) -> Result<()> {
+        if let BgWriterState::Running { tx, handle } =
+            std::mem::replace(&mut self.state, BgWriterState::Done)
+        {
+            drop(tx);
+            let res = handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("background writer '{}' panicked", self.name))?;
+            res?;
+        }
+        anyhow::bail!("background writer '{}' stopped unexpectedly", self.name)
+    }
+
+    fn write_cols(&mut self, cols: Vec<Col>) -> Result<()> {
+        let n = cols.first().map_or(0, Col::len) as u64;
+        let tx = self.ensure_started()?;
+        if tx.send(WriterMsg::Chunk(cols)).is_err() {
+            return self.join_error();
+        }
+        self.rows += n;
+        Ok(())
+    }
+
+    fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    fn begin_close(&mut self) -> Result<()> {
+        let sender = match &mut self.state {
+            BgWriterState::Running { tx, .. } => tx.take(),
+            BgWriterState::Idle(_) | BgWriterState::Done => None,
+        };
+        if let Some(sender) = sender {
+            if sender.send(WriterMsg::Close).is_err() {
+                drop(sender);
+                return self.join_error();
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_hashed(mut self) -> Result<Written> {
+        match std::mem::replace(&mut self.state, BgWriterState::Done) {
+            BgWriterState::Running { tx, handle } => {
+                drop(tx);
+                let res = handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("background writer '{}' panicked", self.name))?;
+                match res? {
+                    Some(written) => Ok(written),
+                    None => anyhow::bail!(
+                        "background writer '{}' closed without publishing",
+                        self.name
+                    ),
+                }
+            }
+            BgWriterState::Idle(writer) => writer.close_hashed(),
+            BgWriterState::Done => {
+                anyhow::bail!("background writer '{}' is already finished", self.name)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn close_hashed(mut self) -> Result<Written> {
+        self.begin_close()?;
+        self.finish_hashed()
+    }
+
+    #[cfg(test)]
+    fn close(self) -> Result<u64> {
+        Ok(self.close_hashed()?.rows)
+    }
+}
+
+impl Drop for BgTableWriter {
+    fn drop(&mut self) {
+        if let BgWriterState::Running { tx, handle } =
+            std::mem::replace(&mut self.state, BgWriterState::Done)
+        {
+            drop(tx);
+            let _ = handle.join();
+        }
+    }
 }
 
 /// The order-dependent half of the conversion: the accumulators, the parquet
 /// writers, and the four folds whose values depend on what came before.
 struct Fold {
-    ms1_w: TableWriter,
-    ms2_w: TableWriter,
+    ms1_w: BgTableWriter,
+    ms2_w: BgTableWriter,
     ms1: Ms1Chunk,
     ms2: Ms2Chunk,
     /// Whether the source carries ion mobility; fixes the column set of every chunk.
@@ -1275,12 +1705,20 @@ impl Fold {
             has_im,
             // Hashed as they are written, so the reports need no read-back of the spectra
             // (docs/03_io_layer.md, "Hash on write").
-            ms1_w: TableWriter::new(ms1_path)
-                .with_row_group_rows(SPECTRA_CHUNK)
-                .with_content_hash(),
-            ms2_w: TableWriter::new(ms2_path)
-                .with_row_group_rows(SPECTRA_CHUNK)
-                .with_content_hash(),
+            ms1_w: BgTableWriter::new(
+                "mumdia-conv-ms1",
+                TableWriter::new(ms1_path)
+                    .with_row_group_rows(MS1_SPECTRA_CHUNK)
+                    .with_row_groups_in_flight(CONVERT_MS1_IN_FLIGHT)
+                    .with_content_hash(),
+            ),
+            ms2_w: BgTableWriter::new(
+                "mumdia-conv-ms2",
+                TableWriter::new(ms2_path)
+                    .with_row_group_rows(SPECTRA_CHUNK)
+                    .with_row_groups_in_flight(CONVERT_MS2_IN_FLIGHT)
+                    .with_content_hash(),
+            ),
             ms1: Ms1Chunk::default(),
             ms2: Ms2Chunk::default(),
             uniq: Vec::new(),
@@ -1306,10 +1744,8 @@ impl Fold {
     fn absorb(&mut self, scan_index: u32, d: Decoded) -> Result<()> {
         match d {
             Decoded::BadRt { id, rt_s } => {
-                self.nonfinite_rt += 1;
-                if self.first_bad_rt.is_none() {
-                    self.first_bad_rt = Some(format!("{id} (rt={rt_s})"));
-                }
+                self.absorb_bad_rt(id, rt_s);
+                Ok(())
             }
             Decoded::Ms1 {
                 rt_s,
@@ -1317,106 +1753,143 @@ impl Fold {
                 inten,
                 im,
                 nonfinite_peaks,
-            } => {
-                self.nonfinite_peaks += nonfinite_peaks;
-                self.ms1.idx.push(scan_index);
-                self.ms1.rt.push(rt_s);
-                self.ms1.mz.push(mz);
-                self.ms1.inten.push(inten);
-                if self.has_im {
-                    self.ms1.im.push(im.unwrap_or_default());
-                }
-                self.last_ms1_index = Some(scan_index);
-                if self.ms1.idx.len() >= SPECTRA_CHUNK {
-                    self.ms1_w.write_cols(self.ms1.cols(self.has_im))?;
-                }
+            } => self.absorb_ms1(scan_index, rt_s, mz, inten, im, nonfinite_peaks),
+            Decoded::Ms2(r) => self.absorb_ms2(scan_index, *r),
+            Decoded::Other => Ok(()),
+        }
+    }
+
+    fn absorb_mzml(&mut self, scan_index: u32, d: MzmlDecoded) -> Result<()> {
+        match d {
+            MzmlDecoded::BadRt { id, rt_s } => {
+                self.absorb_bad_rt(id, rt_s);
+                Ok(())
             }
-            Decoded::Ms2(r) => {
-                let Ms2Row {
-                    rt_s,
-                    id,
-                    mz,
-                    inten,
-                    nonfinite_peaks,
-                    wt,
-                    wl,
-                    wu,
-                    pmz,
-                    pz,
-                    im,
-                    im_lo,
-                    im_hi,
-                    target_only,
-                    widened,
-                } = *r;
-                self.nonfinite_peaks += nonfinite_peaks;
-                // A target and no offsets: refused once a second target and enough of the
-                // file to describe its layout have been seen, not at the end of a 42 GB read.
-                if let Some(t) = target_only {
-                    self.target_only.record(&id, t);
-                    if self.target_only.decided() {
-                        return Err(target_only_refusal(&self.source, &self.target_only));
-                    }
-                }
-                // A key on a NaN bound would make every such scan a window of its own.
-                if ![wt, wl, wu].iter().all(|v| v.is_finite()) {
-                    anyhow::bail!(
-                        "convert: spectrum {id} has a non-finite isolation window (target \
-                         {wt}, {wl} to {wu} m/z), so its isolation window cannot be identified"
-                    );
-                }
-                if [im_lo, im_hi].into_iter().flatten().any(|v| !v.is_finite()) {
-                    anyhow::bail!(
-                        "convert: spectrum {id} has a non-finite 1/K0 window bound \
-                         ({im_lo:?} to {im_hi:?}), so its isolation window cannot be \
-                         identified"
-                    );
-                }
-                let window = IsolationWindow {
-                    target_mz: wt,
-                    lower_mz: wl,
-                    upper_mz: wu,
-                    im_lower: im_lo,
-                    im_upper: im_hi,
-                };
-                let uniq = &mut self.uniq;
-                let win_id = *self.seen.entry(window.key()).or_insert_with(|| {
-                    let id = uniq.len() as u32;
-                    uniq.push(window);
-                    id
-                });
-                self.ms2.idx.push(scan_index);
-                self.ms2.id.push(id);
-                self.ms2.rt.push(rt_s);
-                self.ms2.win_id.push(win_id);
-                self.ms2.wt.push(wt);
-                self.ms2.wl.push(wl);
-                self.ms2.wu.push(wu);
-                self.ms2.pmz.push(pmz);
-                self.ms2.pz.push(pz);
-                self.ms2.mz.push(mz);
-                self.ms2.inten.push(inten);
-                if self.has_im {
-                    self.ms2.im_lo.push(im_lo);
-                    self.ms2.im_hi.push(im_hi);
-                    self.ms2.im.push(im.unwrap_or_default());
-                }
-                // The Q1 sweep (v3), on a source without 1/K0 whose first MS2 spectrum the
-                // half-width widened.
-                if !self.has_im && self.q1.decide(widened) {
-                    let (c, k) = self.q1.next(wt);
-                    self.ms2.q1_cycle.push(c);
-                    self.ms2.q1_step.push(k);
-                }
-                self.map_ms2.push(scan_index);
-                self.map_ms1
-                    .push(self.last_ms1_index.map(|x| x as i32).unwrap_or(-1));
-                if self.ms2.idx.len() >= SPECTRA_CHUNK {
-                    self.ms2_w
-                        .write_cols(self.ms2.cols(self.has_im, self.q1.on()))?;
-                }
+            MzmlDecoded::Ms1 {
+                rt_s,
+                mz,
+                inten,
+                nonfinite_peaks,
+            } => self.absorb_ms1(scan_index, rt_s, mz, inten, None, nonfinite_peaks),
+            MzmlDecoded::Ms2(r) => self.absorb_ms2(scan_index, r),
+            MzmlDecoded::Other => Ok(()),
+        }
+    }
+
+    fn absorb_bad_rt(&mut self, id: String, rt_s: f64) {
+        self.nonfinite_rt += 1;
+        if self.first_bad_rt.is_none() {
+            self.first_bad_rt = Some(format!("{id} (rt={rt_s})"));
+        }
+    }
+
+    fn absorb_ms1(
+        &mut self,
+        scan_index: u32,
+        rt_s: f64,
+        mz: Vec<f32>,
+        inten: Vec<f32>,
+        im: Option<Vec<f32>>,
+        nonfinite_peaks: usize,
+    ) -> Result<()> {
+        self.nonfinite_peaks += nonfinite_peaks;
+        self.ms1.idx.push(scan_index);
+        self.ms1.rt.push(rt_s);
+        self.ms1.mz.push_slice(&mz);
+        self.ms1.inten.push_slice(&inten);
+        if self.has_im {
+            self.ms1.im.push_slice(im.as_deref().unwrap_or(&[]));
+        }
+        self.last_ms1_index = Some(scan_index);
+        if self.ms1.idx.len() >= MS1_SPECTRA_CHUNK {
+            self.ms1_w.write_cols(self.ms1.take_chunk(self.has_im))?;
+        }
+        Ok(())
+    }
+
+    fn absorb_ms2(&mut self, scan_index: u32, r: Ms2Row) -> Result<()> {
+        let Ms2Row {
+            rt_s,
+            id,
+            mz,
+            inten,
+            nonfinite_peaks,
+            wt,
+            wl,
+            wu,
+            pmz,
+            pz,
+            im,
+            im_lo,
+            im_hi,
+            target_only,
+            widened,
+        } = r;
+        self.nonfinite_peaks += nonfinite_peaks;
+        // A target and no offsets: refused once a second target and enough of the
+        // file to describe its layout have been seen, not at the end of a 42 GB read.
+        if let Some(t) = target_only {
+            self.target_only.record(&id, t);
+            if self.target_only.decided() {
+                return Err(target_only_refusal(&self.source, &self.target_only));
             }
-            Decoded::Other => {}
+        }
+        // A key on a NaN bound would make every such scan a window of its own.
+        if ![wt, wl, wu].iter().all(|v| v.is_finite()) {
+            anyhow::bail!(
+                "convert: spectrum {id} has a non-finite isolation window (target \
+                 {wt}, {wl} to {wu} m/z), so its isolation window cannot be identified"
+            );
+        }
+        if [im_lo, im_hi].into_iter().flatten().any(|v| !v.is_finite()) {
+            anyhow::bail!(
+                "convert: spectrum {id} has a non-finite 1/K0 window bound \
+                 ({im_lo:?} to {im_hi:?}), so its isolation window cannot be \
+                 identified"
+            );
+        }
+        let window = IsolationWindow {
+            target_mz: wt,
+            lower_mz: wl,
+            upper_mz: wu,
+            im_lower: im_lo,
+            im_upper: im_hi,
+        };
+        let uniq = &mut self.uniq;
+        let win_id = *self.seen.entry(window.key()).or_insert_with(|| {
+            let id = uniq.len() as u32;
+            uniq.push(window);
+            id
+        });
+        self.ms2.idx.push(scan_index);
+        self.ms2.id.push(id);
+        self.ms2.rt.push(rt_s);
+        self.ms2.win_id.push(win_id);
+        self.ms2.wt.push(wt);
+        self.ms2.wl.push(wl);
+        self.ms2.wu.push(wu);
+        self.ms2.pmz.push(pmz);
+        self.ms2.pz.push(pz);
+        self.ms2.mz.push_slice(&mz);
+        self.ms2.inten.push_slice(&inten);
+        if self.has_im {
+            self.ms2.im_lo.push(im_lo);
+            self.ms2.im_hi.push(im_hi);
+            self.ms2.im.push_slice(im.as_deref().unwrap_or(&[]));
+        }
+        // The Q1 sweep (v3), on a source without 1/K0 whose first MS2 spectrum the
+        // half-width widened.
+        if !self.has_im && self.q1.decide(widened) {
+            let (c, k) = self.q1.next(wt);
+            self.ms2.q1_cycle.push(c);
+            self.ms2.q1_step.push(k);
+        }
+        self.map_ms2.push(scan_index);
+        self.map_ms1
+            .push(self.last_ms1_index.map(|x| x as i32).unwrap_or(-1));
+        if self.ms2.idx.len() >= SPECTRA_CHUNK {
+            self.ms2_w
+                .write_cols(self.ms2.take_chunk(self.has_im, self.q1.on()))?;
         }
         Ok(())
     }
@@ -1466,12 +1939,12 @@ fn drive_thermo(
             }
         });
         for batch in rx.iter() {
-            let decoded: Vec<Decoded> = batch
+            let decoded: Vec<MzmlDecoded> = batch
                 .par_iter()
                 .map(|s| decode_one(s, p.top_peaks_ms1, p.top_peaks_ms2, p.isolation_half_width))
                 .collect();
             for d in decoded {
-                fold.absorb(read as u32, d)?;
+                fold.absorb_mzml(read as u32, d)?;
                 read += 1;
             }
         }
@@ -1511,7 +1984,7 @@ fn drive_sequential<S: SpectrumLike>(
         // and the previous iteration already set `read = N`, so `capped` in `run`
         // still evaluates exactly as it did.
         read = count + 1;
-        fold.absorb(
+        fold.absorb_mzml(
             scan_index,
             decode_one(
                 &spec,
@@ -1547,32 +2020,60 @@ impl Drop for LiveConvert {
     }
 }
 
+/// Ceiling on automatic per-conversion mzML decode workers (`ZTS-22`).
+/// Matches `sched::AUTO_THREADS_PER_RUN = 16`, so default `parallel_runs = "auto"`
+/// allocates `P * 16 == T` workers (1.00x) and single-run 128-core converts do not
+/// fan out to 128 duplicated headers and 384 queued chunks.
+/// Explicit `MUMDIA_CONVERT_THREADS` bypasses this ceiling verbatim.
+const MAX_AUTO_CONVERT_THREADS: usize = 16;
+
+fn convert_threads_with(
+    pool_threads: usize,
+    live: usize,
+    declared_par: Option<usize>,
+    env_override: Option<usize>,
+) -> usize {
+    if let Some(n) = env_override {
+        return n;
+    }
+    let par = declared_par.unwrap_or(live).max(1);
+    (pool_threads / par).clamp(1, MAX_AUTO_CONVERT_THREADS)
+}
+
 /// Decode threads for one conversion. `MUMDIA_CONVERT_THREADS` overrides, and
 /// `0` or `1` forces the sequential path.
-fn convert_threads(live: usize) -> usize {
-    if let Ok(v) = std::env::var("MUMDIA_CONVERT_THREADS") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            return n;
-        }
-    }
-    (rayon::current_num_threads() / live.max(1)).max(1)
+fn convert_threads(live: usize, declared_par: Option<usize>) -> usize {
+    let env_override = std::env::var("MUMDIA_CONVERT_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    convert_threads_with(
+        rayon::current_num_threads(),
+        live,
+        declared_par,
+        env_override,
+    )
 }
 
 /// A chunk is a contiguous run of spectra spanning about this many bytes of the
 /// mzML. Sizing in BYTES rather than in spectra keeps the decoded chunk (and so
 /// the in-flight memory) roughly constant whether a spectrum holds 100 peaks or
-/// 10,000, and keeps each worker's `seek` amortised over a useful read.
-const CHUNK_TARGET_BYTES: u64 = 1 << 20;
+/// 10,000, and keeps each worker's positional read amortised over a useful slice.
+const CHUNK_TARGET_BYTES: u64 = 4 << 20;
 /// Belt and braces for a file of very small spectra, so a chunk cannot become
 /// unboundedly many rows.
 const CHUNK_MAX_SPECTRA: usize = 4096;
-/// Chunks a worker may have produced but not yet handed over. Total in-flight
-/// decoded bytes are bounded by `threads x (QUEUE + 1) x CHUNK_TARGET_BYTES`-ish.
+/// In-flight chunk permits per worker (`max_in_flight = CHUNK_QUEUE * workers`).
 const CHUNK_QUEUE: usize = 2;
+/// Internal `BufReader` buffer over `ChunkWindowFile` (0 OS syscalls; must be > 0 for `quick_xml`).
+const MZML_PARSE_BUF_BYTES: usize = 1 << 16;
+/// Refill cap while `parse_metadata()` reads the mzML header.
+const HEADER_FILL_BYTES: usize = 1 << 16;
+/// Reusable positional read buffer cap per decode worker (bounds giant-spectrum RAM).
+const CHUNK_MAX_BUF_BYTES: usize = 8 << 20;
 
 /// One worker's output for one chunk.
 struct ChunkOut {
-    rows: Vec<Decoded>,
+    rows: Vec<MzmlDecoded>,
     /// The global index at which `read_next` gave up, if it did. Reproduces the
     /// sequential iterator's "a parse error ends the run" semantics: the consumer
     /// stops at the FIRST such index and everything after it is discarded, so a
@@ -1582,15 +2083,23 @@ struct ChunkOut {
 }
 
 fn plan_chunks(offsets: &[u64], n: usize) -> Vec<(usize, usize)> {
+    plan_chunks_with_target(offsets, n, CHUNK_TARGET_BYTES)
+}
+
+fn plan_chunks_with_target(offsets: &[u64], n: usize, target_bytes: u64) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start = 0usize;
     while start < n {
         let base = offsets[start];
         let mut end = start + 1;
-        while end < n
-            && end - start < CHUNK_MAX_SPECTRA
-            && offsets[end].saturating_sub(base) < CHUNK_TARGET_BYTES
-        {
+        while end < n && end - start < CHUNK_MAX_SPECTRA {
+            if let Some(&after) = offsets.get(end + 1) {
+                if after.saturating_sub(base) > target_bytes {
+                    break;
+                }
+            } else if offsets[end].saturating_sub(base) >= target_bytes {
+                break;
+            }
             end += 1;
         }
         out.push((start, end));
@@ -1599,18 +2108,175 @@ fn plan_chunks(offsets: &[u64], n: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// A decode reader: the header parsed (so `referenceableParamGroupRef` and the
-/// instrument configurations resolve exactly as they do for the sequential reader)
-/// and NO offset index built, because the byte offsets are handed to it.
-fn open_decode_reader(path: &str) -> Result<MzMLReaderType<std::fs::File>> {
-    let file = std::fs::File::open(path).with_context(|| format!("open {path}"))?;
-    Ok(
-        MzMLReaderType::<std::fs::File>::with_buffer_capacity_and_detail_level(
-            file,
-            READER_BUFFER_BYTES,
-            DetailLevel::Full,
-        ),
-    )
+#[cfg(unix)]
+fn read_at_once(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_at_once(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_at_once(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::io::{Read, Seek};
+    let mut f = file;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read(buf)
+}
+
+/// Read up to `buf.len()` bytes starting at `offset`, retrying on `Interrupted` and
+/// short reads until full or EOF (`Ok(0)`). Returns bytes read.
+fn read_up_to_at(file: &std::fs::File, buf: &mut [u8], mut offset: u64) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match read_at_once(file, &mut buf[filled..], offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                offset = offset.checked_add(n as u64).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "read offset overflow")
+                })?;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+struct ChunkWindowState {
+    file: std::fs::File,
+    file_len: u64,
+    file_pos: u64,
+    /// Active chunk byte window `[win_start, win_end)`. `None` during `parse_metadata()`.
+    window: Option<(u64, u64)>,
+    /// Reusable buffer holding file bytes `[buf_start, buf_start + buf_len)`.
+    buf: Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
+}
+
+/// Per-worker positional exact-slice reader backed by its own `std::fs::File`.
+/// Windows `FileExt::seek_read` updates the OS file object's position on synchronous
+/// handles, so every worker must open its own file handle (never share across threads).
+#[derive(Clone)]
+struct ChunkWindowFile(std::rc::Rc<std::cell::RefCell<ChunkWindowState>>);
+
+impl ChunkWindowFile {
+    fn open(path: &str) -> Result<Self> {
+        let file = std::fs::File::open(path).with_context(|| format!("open {path}"))?;
+        let file_len = file
+            .metadata()
+            .with_context(|| format!("stat {path}"))?
+            .len();
+        Ok(Self(std::rc::Rc::new(std::cell::RefCell::new(
+            ChunkWindowState {
+                file,
+                file_len,
+                file_pos: 0,
+                window: None,
+                buf: Vec::new(),
+                buf_start: 0,
+                buf_len: 0,
+            },
+        ))))
+    }
+
+    /// Set the active chunk window `[start, end)` without resetting `file_pos` or
+    /// invalidating buffered bytes (`parse_metadata()` buffers past `offsets[0]`).
+    fn set_window(&self, start: u64, end: u64) {
+        self.0.borrow_mut().window = Some((start, end));
+    }
+
+    fn file_len(&self) -> u64 {
+        self.0.borrow().file_len
+    }
+}
+
+impl std::io::Read for ChunkWindowFile {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let mut st = self.0.borrow_mut();
+        let limit = match st.window {
+            Some((_, end)) => end.min(st.file_len),
+            None => st.file_len,
+        };
+        if st.file_pos >= limit {
+            return Ok(0);
+        }
+        let buf_end = st.buf_start.saturating_add(st.buf_len as u64);
+        if st.file_pos < st.buf_start || st.file_pos >= buf_end {
+            let max_fill = if st.window.is_some() {
+                CHUNK_MAX_BUF_BYTES as u64
+            } else {
+                HEADER_FILL_BYTES as u64
+            };
+            let want = (limit - st.file_pos).min(max_fill) as usize;
+            if st.buf.len() < want {
+                st.buf.resize(want, 0);
+            }
+            let pos = st.file_pos;
+            let s = &mut *st;
+            let n = match read_up_to_at(&s.file, &mut s.buf[..want], pos) {
+                Ok(n) => n,
+                Err(e) => {
+                    s.buf_len = 0;
+                    return Err(e);
+                }
+            };
+            st.buf_start = pos;
+            st.buf_len = n;
+            if n == 0 {
+                return Ok(0);
+            }
+        }
+        let rel = (st.file_pos - st.buf_start) as usize;
+        let avail_buf = st.buf_len - rel;
+        let avail_lim = (limit - st.file_pos).min(dst.len() as u64) as usize;
+        let n = avail_buf.min(avail_lim);
+        dst[..n].copy_from_slice(&st.buf[rel..rel + n]);
+        st.file_pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for ChunkWindowFile {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let mut st = self.0.borrow_mut();
+        let next = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(d) => st.file_pos.checked_add_signed(d),
+            SeekFrom::End(d) => st.file_len.checked_add_signed(d),
+        };
+        let target = next.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to a negative or overflowing position",
+            )
+        })?;
+        st.file_pos = target;
+        Ok(target)
+    }
+}
+
+/// A decode reader: the header parsed once per worker (so `referenceableParamGroupRef`
+/// and instrument configurations resolve exactly as they do for the sequential reader),
+/// NO offset index built, and chunk reads served from exact positional slices via
+/// [`ChunkWindowFile`].
+fn open_decode_reader(path: &str) -> Result<(MzMLReaderType<ChunkWindowFile>, ChunkWindowFile)> {
+    let win = ChunkWindowFile::open(path)?;
+    let reader = MzMLReaderType::<ChunkWindowFile>::with_buffer_capacity_and_detail_level(
+        win.clone(),
+        MZML_PARSE_BUF_BYTES,
+        DetailLevel::Full,
+    );
+    Ok((reader, win))
 }
 
 /// Can the offset index drive a seek-based decode of this file?
@@ -1632,7 +2298,7 @@ fn offsets_are_trustworthy(path: &str, offsets: &[u64], p: &ConvertParams) -> bo
     if n == 0 {
         return false;
     }
-    let Ok(mut r) = open_decode_reader(path) else {
+    let Ok((mut r, win)) = open_decode_reader(path) else {
         return false;
     };
     let mut probes = vec![n - 1];
@@ -1640,7 +2306,7 @@ fn offsets_are_trustworthy(path: &str, offsets: &[u64], p: &ConvertParams) -> bo
         probes.push(n / 2);
     }
     for i in probes {
-        match produce_chunk(&mut r, offsets, (i, i + 1), p) {
+        match produce_chunk(&mut r, &win, offsets, (i, i + 1), p) {
             Ok(out) if out.failed_at.is_none() => {}
             _ => return false,
         }
@@ -1650,14 +2316,22 @@ fn offsets_are_trustworthy(path: &str, offsets: &[u64], p: &ConvertParams) -> bo
 
 /// Decode one chunk on a worker's own reader.
 fn produce_chunk(
-    reader: &mut MzMLReaderType<std::fs::File>,
+    reader: &mut MzMLReaderType<ChunkWindowFile>,
+    win: &ChunkWindowFile,
     offsets: &[u64],
     range: (usize, usize),
     p: &ConvertParams,
 ) -> Result<ChunkOut> {
     let (start, end) = range;
+    let win_start = offsets[start];
+    let win_end = if end < offsets.len() {
+        offsets[end]
+    } else {
+        win.file_len()
+    };
+    win.set_window(win_start, win_end);
     reader
-        .seek(SeekFrom::Start(offsets[start]))
+        .seek(SeekFrom::Start(win_start))
         .with_context(|| format!("seek to spectrum {start}"))?;
     let mut rows = Vec::with_capacity(end - start);
     for i in start..end {
@@ -1695,9 +2369,107 @@ fn produce_chunk(
     })
 }
 
+struct GateState {
+    in_flight: usize,
+    cancelled: bool,
+    fatal: Option<anyhow::Error>,
+}
+
+struct ChunkGate {
+    state: std::sync::Mutex<GateState>,
+    cvar: std::sync::Condvar,
+    max_in_flight: usize,
+    next_chunk: AtomicUsize,
+    earliest_stop: AtomicUsize,
+}
+
+struct Permit<'a>(&'a ChunkGate);
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        debug_assert!(st.in_flight > 0);
+        st.in_flight = st.in_flight.saturating_sub(1);
+        self.0.cvar.notify_one();
+    }
+}
+
+impl ChunkGate {
+    fn new(max_in_flight: usize, n_chunks: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(GateState {
+                in_flight: 0,
+                cancelled: false,
+                fatal: None,
+            }),
+            cvar: std::sync::Condvar::new(),
+            max_in_flight: max_in_flight.max(1),
+            next_chunk: AtomicUsize::new(0),
+            earliest_stop: AtomicUsize::new(n_chunks),
+        }
+    }
+
+    fn acquire(&self) -> Option<Permit<'_>> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while st.in_flight >= self.max_in_flight && !st.cancelled {
+            st = self.cvar.wait(st).unwrap_or_else(|p| p.into_inner());
+        }
+        if st.cancelled {
+            return None;
+        }
+        st.in_flight += 1;
+        Some(Permit(self))
+    }
+
+    fn cancel(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.cancelled = true;
+        self.cvar.notify_all();
+    }
+
+    fn fail_fatal(&self, err: anyhow::Error) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.fatal.is_none() {
+            st.fatal = Some(err);
+        }
+        st.cancelled = true;
+        self.cvar.notify_all();
+    }
+
+    fn take_fatal(&self) -> Option<anyhow::Error> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fatal
+            .take()
+    }
+}
+
+struct CancelOnPanic<'a> {
+    gate: &'a ChunkGate,
+    chunk: usize,
+    done: bool,
+}
+
+impl Drop for CancelOnPanic<'_> {
+    fn drop(&mut self) {
+        if !self.done && std::thread::panicking() {
+            self.gate.fail_fatal(anyhow::anyhow!(
+                "convert: mzML decode worker panicked on chunk {}",
+                self.chunk
+            ));
+        }
+    }
+}
+
 /// The many-thread decode. Returns the number of spectra the readers yielded
 /// contiguously from the start of the file, which is what `read` means on the
 /// sequential path too.
+///
+/// Uses work-stealing dispatch bounded by [`ChunkGate`]: each worker acquires a
+/// permit *before* claiming the next chunk index, so total chunks in flight
+/// (decoding, queued, buffered for reorder, and folding) never exceeds
+/// `CHUNK_QUEUE * workers` and chunk `next_c` can never starve behind later chunks.
 ///
 /// Equality: every float in `decode_one` is confined to one spectrum, so nothing
 /// is reordered; the consumer folds chunks in index order on one thread, so the
@@ -1713,82 +2485,123 @@ fn drive_parallel(
     fold: &mut Fold,
     p: &ConvertParams,
 ) -> Result<usize> {
+    if n_total == 0 {
+        return Ok(0);
+    }
     let chunks = plan_chunks(offsets, n_total);
+    if chunks.is_empty() {
+        return Ok(0);
+    }
     let workers = threads.min(chunks.len()).max(1);
+    let max_in_flight = (CHUNK_QUEUE * workers).max(workers);
+    let gate = ChunkGate::new(max_in_flight, chunks.len());
     let chunks = &chunks;
+    let gate = &gate;
 
     let mut read = 0usize;
     let mut err: Option<anyhow::Error> = None;
-    std::thread::scope(|scope| -> Result<()> {
-        // One bounded queue per worker, and worker `w` owns chunks
-        // `w, w + workers, w + 2 * workers, ...`. The consumer therefore always
-        // knows which queue the next chunk will arrive on and needs no reorder
-        // buffer, and a worker blocks once its queue is full, which is what bounds
-        // the memory. A single shared queue plus a reorder map does not bound it:
-        // the consumer has to keep draining to avoid deadlock, so one slow chunk
-        // lets every other worker run to the end of the file.
-        let mut txs = Vec::with_capacity(workers);
-        let mut rxs = Vec::with_capacity(workers);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<ChunkOut>, Permit<'_>)>();
         for _ in 0..workers {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<ChunkOut>>(CHUNK_QUEUE);
-            txs.push(tx);
-            rxs.push(rx);
-        }
-        for (w, tx) in txs.into_iter().enumerate() {
+            let tx = tx.clone();
             scope.spawn(move || {
-                let mut reader = match open_decode_reader(path) {
-                    Ok(r) => r,
+                let (mut reader, win) = match open_decode_reader(path) {
+                    Ok(v) => v,
                     Err(e) => {
-                        let _ = tx.send(Err(e));
+                        gate.fail_fatal(e);
                         return;
                     }
                 };
-                for c in (w..chunks.len()).step_by(workers) {
-                    let out = produce_chunk(&mut reader, offsets, chunks[c], p);
+                loop {
+                    // Acquire permit BEFORE claiming next chunk index (deadlock-free invariant).
+                    let Some(permit) = gate.acquire() else {
+                        return;
+                    };
+                    let c = gate.next_chunk.fetch_add(1, Ordering::AcqRel);
+                    if c >= chunks.len() || c >= gate.earliest_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let mut panic_guard = CancelOnPanic {
+                        gate,
+                        chunk: c,
+                        done: false,
+                    };
+                    let out = produce_chunk(&mut reader, &win, offsets, chunks[c], p);
+                    panic_guard.done = true;
                     let failed = matches!(&out, Ok(o) if o.failed_at.is_some()) || out.is_err();
-                    if tx.send(out).is_err() || failed {
+                    if failed {
+                        gate.earliest_stop.fetch_min(c, Ordering::AcqRel);
+                    }
+                    if tx.send((c, out, permit)).is_err() || failed {
                         return;
                     }
                 }
             });
         }
+        drop(tx);
 
-        for (c, &(start, end)) in chunks.iter().enumerate() {
-            let out = match rxs[c % workers].recv() {
-                Ok(Ok(out)) => out,
-                Ok(Err(e)) => {
-                    err = Some(e);
-                    break;
+        let mut reorder: std::collections::BTreeMap<usize, (Result<ChunkOut>, Permit<'_>)> =
+            std::collections::BTreeMap::new();
+        'consume: for (next_c, &(start, end)) in chunks.iter().enumerate() {
+            let (out_res, permit) = if let Some(entry) = reorder.remove(&next_c) {
+                entry
+            } else {
+                loop {
+                    match rx.recv() {
+                        Ok((c, out_res, permit)) => {
+                            if c == next_c {
+                                break (out_res, permit);
+                            }
+                            reorder.insert(c, (out_res, permit));
+                        }
+                        Err(_) => {
+                            err = gate.take_fatal().or_else(|| {
+                                Some(anyhow::anyhow!(
+                                    "convert: an mzML decode worker stopped unexpectedly"
+                                ))
+                            });
+                            break 'consume;
+                        }
+                    }
                 }
-                // A worker died without sending. Nothing sane to salvage.
-                Err(_) => {
-                    err = Some(anyhow::anyhow!(
-                        "convert: an mzML decode worker stopped unexpectedly"
-                    ));
-                    break;
+            };
+            let out = match out_res {
+                Ok(out) => out,
+                Err(e) => {
+                    err = Some(e);
+                    break 'consume;
                 }
             };
             debug_assert_eq!(
                 out.rows.len(),
                 end - start - out.failed_at.map_or(0, |f| end - f)
             );
+            let failed = out.failed_at.is_some();
             for (k, d) in out.rows.into_iter().enumerate() {
                 let i = start + k;
                 if p.max_spectra > 0 && i >= p.max_spectra {
                     break;
                 }
-                fold.absorb(i as u32, d)?;
+                if let Err(e) = fold.absorb_mzml(i as u32, d) {
+                    err = Some(e);
+                    break 'consume;
+                }
                 read = i + 1;
             }
-            if out.failed_at.is_some() || (p.max_spectra > 0 && read >= p.max_spectra) {
-                break;
+            drop(permit);
+            if failed || (p.max_spectra > 0 && read >= p.max_spectra) {
+                break 'consume;
             }
         }
-        // Release the workers still blocked on a full queue before the scope joins.
-        drop(rxs);
-        Ok(())
-    })?;
+        // Cancel and drop queued permits/receiver before scope join so workers exit immediately.
+        gate.cancel();
+        drop(reorder);
+        drop(rx);
+    });
     if let Some(e) = err {
+        return Err(e);
+    }
+    if let Some(e) = gate.take_fatal() {
         return Err(e);
     }
     Ok(read)
@@ -1815,7 +2628,14 @@ fn note_decode_path(parallel: bool) {
 fn note_decode_path(_parallel: bool) {}
 
 pub fn run(p: ConvertParams) -> Result<ConvertOutputs> {
-    run_inner(p, None)
+    run_inner(p, None, None)
+}
+
+/// Like [`run`], when the caller already knows how many conversions share the current
+/// rayon pool simultaneously (`declared_par`). Pass `1` when already executing inside a
+/// per-run pool (`RunConcurrency::map_pooled`).
+pub fn run_with_concurrency(p: ConvertParams, declared_par: usize) -> Result<ConvertOutputs> {
+    run_inner(p, None, Some(declared_par.max(1)))
 }
 
 /// Where `convert` reads its spectra from.
@@ -1913,6 +2733,8 @@ fn drive_mzml(
     declared: usize,
     p: &ConvertParams,
     force_threads: Option<usize>,
+    live: usize,
+    declared_par: Option<usize>,
     fold: &mut Fold,
 ) -> Result<usize> {
     // Decode on several threads when the file's own offset index makes it safe.
@@ -1920,18 +2742,19 @@ fn drive_mzml(
     // `MZReader::open_path` has ALREADY built or read that index (`new_indexed`), so the
     // byte offset of every spectrum is in hand and the cost is sunk whether or not it is
     // used. The parallel path is taken only when the index is initialised, is exactly as
-    // long as the header's `spectrumList count`, and the file is mzML: any disagreement
-    // means the index is stale, rebuilt over a short file, or absent, and then the
-    // sequential reader -- whose truncation behaviour the completeness check below is
-    // written against -- is both correct and the right thing to be running.
-    let (_live_guard, live) = LiveConvert::enter();
-    let threads = force_threads.unwrap_or_else(|| convert_threads(live));
+    // long as the header's `spectrumList count`, has strictly increasing offsets, and the
+    // file is mzML: any disagreement means the index is stale, rebuilt over a short file,
+    // or absent, and then the sequential reader -- whose truncation behaviour the
+    // completeness check below is written against -- is both correct and the right thing
+    // to be running.
+    let threads = force_threads.unwrap_or_else(|| convert_threads(live, declared_par));
     let offsets: Option<Vec<u64>> = if threads > 1 && declared > 0 {
         match &reader {
             MZReaderType::MzML(_) => {
                 let idx = reader.get_index();
                 if idx.init && idx.len() == declared {
-                    Some(idx.offsets.values().copied().collect())
+                    let vals: Vec<u64> = idx.offsets.values().copied().collect();
+                    vals.windows(2).all(|w| w[0] < w[1]).then_some(vals)
                 } else {
                     None
                 }
@@ -1970,7 +2793,12 @@ fn drive_mzml(
 /// `force_threads` exists so a test can run the same input down both decode paths
 /// and diff the artifacts, without an environment variable that every other test
 /// in the process would see.
-fn run_inner(mut p: ConvertParams, force_threads: Option<usize>) -> Result<ConvertOutputs> {
+fn run_inner(
+    mut p: ConvertParams,
+    force_threads: Option<usize>,
+    declared_par: Option<usize>,
+) -> Result<ConvertOutputs> {
+    let (_live_guard, live) = LiveConvert::enter();
     let t0 = Instant::now();
     std::fs::create_dir_all(p.out_dir).ok();
     // A diaPASEF `.d` is read natively and keeps its ion mobility; the routing decision is
@@ -2054,7 +2882,7 @@ fn run_inner(mut p: ConvertParams, force_threads: Option<usize>) -> Result<Conve
     let iw_path = format!("{}/isolation_windows.parquet", p.out_dir);
     let map_path = format!("{}/ms2_to_ms1.parquet", p.out_dir);
 
-    // Spectra stream to parquet in SPECTRA_CHUNK-scan row groups as they are decoded, so
+    // Spectra stream to parquet in MS1_SPECTRA_CHUNK- / SPECTRA_CHUNK-scan row groups as they are decoded, so
     // the run is never resident as a whole: the previous single `write_table` per MS level
     // held every peak of the run, plus the encoder's copy, before the first byte reached
     // disk. Rows and their order are unchanged; only the row-group layout differs.
@@ -2078,7 +2906,15 @@ fn run_inner(mut p: ConvertParams, force_threads: Option<usize>) -> Result<Conve
     let mut fold = Fold::new(&ms1_path, &ms2_path, native_tdf).with_source(p.mzml);
 
     let read = match source {
-        Source::Mzml(reader) => drive_mzml(*reader, declared, &p, force_threads, &mut fold)?,
+        Source::Mzml(reader) => drive_mzml(
+            *reader,
+            declared,
+            &p,
+            force_threads,
+            live,
+            declared_par,
+            &mut fold,
+        )?,
         #[cfg(feature = "thermo")]
         Source::Thermo(reader) => drive_thermo(*reader, &mut fold, &p)?,
         Source::Tdf => tdf::drive(
@@ -2189,8 +3025,10 @@ fn run_inner(mut p: ConvertParams, force_threads: Option<usize>) -> Result<Conve
         );
     }
 
-    let ms1_written = ms1_w.close_hashed()?;
-    let ms2_written = ms2_w.close_hashed()?;
+    ms1_w.begin_close()?;
+    ms2_w.begin_close()?;
+    let ms1_written = ms1_w.finish_hashed()?;
+    let ms2_written = ms2_w.finish_hashed()?;
     let (n_ms1, n_ms2) = (ms1_written.rows, ms2_written.rows);
 
     let mut iw_cols = vec![
@@ -2327,13 +3165,15 @@ pub fn tdf_min_points_record(d: &MinPointsAuto, runs: &[(String, TdfLoad)]) -> s
 }
 
 /// Why the search space alone makes `convert.tdf_min_points = "auto"` choose 2, if it does:
-/// an imported library of more than `tdf::AUTO_LIBRARY_PRECURSORS` (100 M) precursors (read from its
+/// an imported library of more than `tdf::AUTO_LIBRARY_PRECURSORS` (30 M) precursors (read from its
 /// parquet footer), or a library built from the FASTA with a non-specific or semi-specific
-/// digest. A semi-specific human digest (Trypsin/P, one missed cleavage, 7-30 residues,
+/// digest, or a FASTA whose estimated precursor count exceeds `tdf::AUTO_LIBRARY_PRECURSORS`.
+/// A semi-specific human digest (Trypsin/P, one missed cleavage, 7-30 residues,
 /// charges 2-3, oxidised Met) is 119 M precursors against 7.0 M specific, past that threshold.
 fn large_search_space(
     cfg: &mumdia_core::config::Config,
     lib_precursors: Option<&str>,
+    fasta: Option<&str>,
 ) -> Result<Option<String>> {
     Ok(match lib_precursors {
         Some(lib) => {
@@ -2350,10 +3190,21 @@ fn large_search_space(
         None if cfg.digest.rule().is_ok_and(|r| r.is_non_specific()) => {
             Some("the library is a non-specific digest".to_string())
         }
-        None => cfg
-            .digest
-            .semi_specific
-            .then(|| "the library is a semi-specific digest".to_string()),
+        None if cfg.digest.semi_specific => {
+            Some("the library is a semi-specific digest".to_string())
+        }
+        None => match fasta {
+            Some(path) => {
+                let limit = tdf::AUTO_LIBRARY_PRECURSORS;
+                let est = crate::stages::digest::estimate_fasta_precursors(path, cfg, Some(limit))?;
+                (est > limit).then(|| {
+                    format!(
+                        "the FASTA search space is estimated at >= {est} precursors, more than {limit}"
+                    )
+                })
+            }
+            None => None,
+        },
     })
 }
 
@@ -2361,7 +3212,7 @@ fn large_search_space(
 /// `run-experiment`), before the configuration is hashed: one value for every run, from the
 /// MS2 load of its diaPASEF runs and the size of the search space
 /// (`tdf::auto_min_points`, `large_search_space`; `lib_precursors` is the imported
-/// library, `None` for a FASTA search), logged with the measure, the threshold and the
+/// library, `fasta` the FASTA for a built library), logged with the measure, the threshold and the
 /// choice. Returns the manifest record, or `None` when the key is not
 /// `"auto"` or no input is a diaPASEF run. Without a diaPASEF input the key resolves to 1,
 /// which no other reader reads and the canonical configuration omits, so such a search
@@ -2370,6 +3221,7 @@ pub fn resolve_tdf_min_points(
     cfg: &mut mumdia_core::config::Config,
     paths: &[String],
     lib_precursors: Option<&str>,
+    fasta: Option<&str>,
     caller: &str,
 ) -> Result<Option<serde_json::Value>> {
     use rayon::prelude::*;
@@ -2398,7 +3250,7 @@ pub fn resolve_tdf_min_points(
         return Ok(None);
     }
     let loads: Vec<TdfLoad> = runs.iter().map(|r| r.1).collect();
-    let d = tdf::auto_min_points(&loads, large_search_space(cfg, lib_precursors)?);
+    let d = tdf::auto_min_points(&loads, large_search_space(cfg, lib_precursors, fasta)?);
     cfg.convert.tdf_min_points = d.min_points;
     let why = match (&d.large_search_space, d.min_points) {
         (Some(why), _) => format!(

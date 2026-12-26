@@ -3,7 +3,6 @@
 //! peptide level. MVP default is the native semi-supervised rescorer; Mokapot /
 //! percolator.exe are optional strategies over the same PIN/feature contract.
 
-use std::collections::HashMap;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
@@ -11,26 +10,40 @@ use arrow::array::{Array, Float32Array, Float64Array};
 use mumdia_core::config::{FeaturePreset, MemoryBudget, RescoreConfig, RescorerKind};
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
-use mumdia_io::table::{write_table, Col, TableFile};
+use mumdia_io::table::TableFile;
+#[cfg(test)]
+use mumdia_io::table::{write_table, Col};
 use rayon::prelude::*;
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::fdr::{entrapment_q, target_decoy_q_by, target_decoy_q_split};
+use crate::fdr::{entrapment_q, entrapment_q_by, target_decoy_q_by, target_decoy_q_split};
 use crate::rescoring::{
     percolator_lite, prefilter_decoy_cut_mask, prefilter_decoys_kept, prefilter_scores,
     FeatureMatrix, PrefilterInput, RescoreInput,
 };
 use crate::stages::features::FeatureSchema;
+use crate::stages::quant_pattern::{FastMap, FastSet};
+
+mod meta;
+mod prefilter;
+
+use meta::{
+    active_rg_spans, classify_entrapment_interned, compact_by_u32, compact_in_place,
+    decode_label_batch, every_candidate_is_unique_runs, load_interned_protein_open,
+    load_kept_cid_open, load_kept_prelim_open, load_pin_handoff_meta_open, load_post_meta_open,
+    per_source_q_runs, push_f64_allow_null, ChargeCol, ElutionReader, ElutionSource, InternedStr,
+    KeepMask, MaskRef, PeakRankCol, PinHandoffMeta, PostMetaNeed, SourceRuns, StrCol,
+};
 
 /// Rows per decoded batch while streaming the ~390 feature columns of a competed
 /// table (~16k rows x 387 f64 is about 50 MB per batch).
 const FEATURE_BATCH_ROWS: usize = 1 << 14;
 
-/// Payload bytes of the per-PSM metadata columns that stay resident beside the feature
-/// matrix for the whole stage.
-fn meta_bytes(cid: &[u32], is_decoy: &[bool], pform: &FlatStr, protein: &FlatStr) -> usize {
-    std::mem::size_of_val(cid) + std::mem::size_of_val(is_decoy) + pform.bytes() + protein.bytes()
+/// Payload bytes of an optional per-PSM `Vec`.
+fn opt_bytes<T>(slot: &Option<Vec<T>>) -> usize {
+    slot.as_ref()
+        .map_or(0, |v| std::mem::size_of_val(v.as_slice()))
 }
 
 /// A string column held as one text buffer plus one byte offset per row, rather than one
@@ -83,18 +96,36 @@ impl FlatStr {
     /// the iterator's upper size bound, so it PANICS on an unbounded one. Anything that
     /// wraps this in a `filter` before handing it to arrow turns a write into an abort;
     /// materialise the selection (see `gather`) instead.
+    #[cfg(test)]
     fn iter(&self) -> impl ExactSizeIterator<Item = &str> {
         (0..self.len()).map(|i| self.get(i))
     }
 
-    /// Rows `lo..hi`, with the same `ExactSizeIterator` contract as [`FlatStr::iter`].
-    ///
-    /// The writer needs this because an arrow `StringArray` addresses its values buffer
-    /// with i32 offsets: a column built from every row at once panics with `offset
-    /// overflow` once the concatenated text passes 2 GiB, which a pooled scored table
-    /// reaches at a few hundred million PSMs.
-    fn range(&self, lo: usize, hi: usize) -> impl ExactSizeIterator<Item = &str> {
-        (lo..hi).map(|i| self.get(i))
+    fn reserve_rows(&mut self, rows: usize) {
+        if self.offsets.is_empty() {
+            self.offsets.reserve(rows + 1);
+            self.offsets.push(0);
+        } else {
+            self.offsets.reserve(rows);
+        }
+    }
+
+    fn reserve_data(&mut self, bytes: usize) {
+        self.data.reserve(bytes);
+    }
+
+    fn push(&mut self, s: &str) {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        self.data.push_str(s);
+        self.offsets.push(self.data.len());
+    }
+
+    fn finish_init(&mut self) {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
     }
 
     /// Resident bytes: the offsets and the text buffer as ALLOCATED, not as filled. The
@@ -120,6 +151,7 @@ impl FlatStr {
     /// end of this buffer and its text appended. This is the part of the flat layout that
     /// is easiest to get subtly wrong, so `flat_columns_concatenate_like_merge_col` pins
     /// it against `merge_col` over the same inputs.
+    #[cfg(test)]
     fn merge(&mut self, (offsets, data): (Vec<usize>, String), total_rows: usize) {
         if self.offsets.is_empty() {
             self.offsets = offsets;
@@ -136,12 +168,44 @@ impl FlatStr {
         self.offsets.extend(offsets[1..].iter().map(|o| base + o));
     }
 
+    /// Compact a flat string column in place over strictly ascending `keep` row indices.
+    fn compact_in_place(&mut self, keep: &[u32]) {
+        if keep.is_empty() {
+            self.offsets.clear();
+            self.offsets.push(0);
+            self.offsets.shrink_to_fit();
+            self.data.clear();
+            self.data.shrink_to_fit();
+            return;
+        }
+        let mut bytes = std::mem::take(&mut self.data).into_bytes();
+        let mut dst = 0usize;
+        for (w, &r) in keep.iter().enumerate() {
+            let r = r as usize;
+            let src_lo = self.offsets[r];
+            let src_hi = self.offsets[r + 1];
+            debug_assert!(src_lo >= dst);
+            if src_lo != dst {
+                bytes.copy_within(src_lo..src_hi, dst);
+            }
+            dst += src_hi - src_lo;
+            self.offsets[w + 1] = dst;
+        }
+        self.offsets[0] = 0;
+        self.offsets.truncate(keep.len() + 1);
+        self.offsets.shrink_to_fit();
+        bytes.truncate(dst);
+        bytes.shrink_to_fit();
+        self.data = String::from_utf8(bytes).expect("valid utf8 slices");
+    }
+
     /// The named rows, in the given order: the flat counterpart of the `keep_rows!`
     /// gather in the top-K collapse.
     ///
     /// The text buffer is sized from the kept rows' own lengths rather than grown by
     /// doubling, so the gathered column does not carry the same slack the read does while
     /// it coexists with the source it was gathered from.
+    #[cfg(test)]
     fn gather(&self, keep: &[usize]) -> FlatStr {
         let need: usize = keep
             .iter()
@@ -161,7 +225,7 @@ impl FlatStr {
 }
 
 /// Which empirical null the q-values are computed against.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum QMode {
     /// Target-decoy competition (native / mokapot / percolator paths).
     Decoy,
@@ -242,22 +306,171 @@ fn feature_matrix_bytes(rows: usize, features: usize) -> Option<u64> {
         .checked_mul(std::mem::size_of::<f32>() as u64)
 }
 
+/// Peak engine-side feature-matrix RAM of `percolator_lite` (`native_tda`) as a multiple
+/// of `matrix_bytes` (`rows * n_features * 4`): `1.0x`, because `percolator_lite` operates
+/// in place with zero standardised `xtr` copy.
+fn native_tda_peak_multiplier(_folds: usize) -> f64 {
+    1.0
+}
+
+/// Peak engine-side feature-matrix RAM as a multiple of `matrix_bytes` when an in-memory
+/// `FeatureMatrix` is actually allocated (never called for `stream_to_handoff`, `few_decoys`,
+/// or empty pools).
+///
+/// - `NativeTda`: `1.0x` (`percolator_lite` operates in place with zero `xtr` copy).
+/// - `Entrapment` with Python and matched entrapment PSMs (`run_entrapment_gbm`): `1.0x`
+///   (`strict=true` streams directly into `EntrapmentHandoffWriter` with no `FeatureMatrix`;
+///   `strict=false` writes 65k-row chunks via `BatchWriter` + parallel tiled `transpose_block`
+///   and drops `FeatureMatrix` before spawning Python).
+/// - `Entrapment` running native (`python.is_none()`, or `!strict` fallback with no matched
+///   entrapment rows): `native_tda_peak_multiplier(cfg.folds)` (`1.0x`). Under `strict` with no
+///   entrapment rows, `run_hashed` bails before training (`1.0x`).
+/// - `Mokapot` / `NnTorch` without `python` under `!strict`: guaranteed fallback to
+///   `native_scores`, so `native_tda_peak_multiplier(cfg.folds)` (`1.0x`).
+/// - `Mokapot` / `NnTorch` otherwise (`!strict` with `python`, or `strict` without `python`):
+///   `1.0x` while writing the handoff; `run_pin_sidecar` drops the matrix before spawning the
+///   worker, and any `!strict` fallback to `native_tda` re-checks the ceiling with
+///   `native_tda_peak_multiplier` before reloading.
+fn matrix_peak_multiplier(cfg: &RescoreConfig, _has_entrapment: bool) -> f64 {
+    let native = native_tda_peak_multiplier(cfg.folds);
+    match cfg.classifier {
+        RescorerKind::NativeTda => native,
+        RescorerKind::Entrapment => {
+            if cfg.strict && cfg.python.is_none() {
+                1.0
+            } else {
+                native
+            }
+        }
+        RescorerKind::Mokapot | RescorerKind::NnTorch => {
+            if cfg.python.is_none() && !cfg.strict {
+                native
+            } else {
+                1.0
+            }
+        }
+    }
+}
+
+/// Additional bytes available for a new `FeatureMatrix` allocation on top of what this
+/// process already holds resident.
+///
+/// When a live [`crate::sched::MemoryReading`] exists (Linux), `m.available` is ALREADY the
+/// remaining headroom (system `MemAvailable` capped by cgroup `limit - working_set`), so it
+/// excludes `m.resident`: adding `m.resident` back double-counts memory already occupied by
+/// Pass 1's metadata columns, which stay resident for the whole stage. When no live reading
+/// exists (Windows / macOS), fall back to physical `total_memory` minus Pass 1's metadata.
+fn available_matrix_headroom(
+    reading: Option<crate::sched::MemoryReading>,
+    total_memory: impl FnOnce() -> Option<u64>,
+    resident_meta_bytes: u64,
+) -> Option<u64> {
+    match reading {
+        Some(m) => Some(m.available),
+        None => total_memory().map(|t| t.saturating_sub(resident_meta_bytes)),
+    }
+}
+
 /// `Some((ceiling in GiB, whether it is "auto"))` when `rescore.max_feature_matrix_gib` is
-/// exceeded by `matrix_bytes`. `"auto"` is the memory the process can count on
-/// (`countable`, bytes), so it refuses only a matrix that cannot fit by itself, and nothing
-/// without a reading.
+/// exceeded.
+///
+/// - `MemoryBudget::Off` or `MemoryBudget::Gib(v)` with `v <= 0.0`: ceiling disabled.
+/// - `MemoryBudget::Gib(v)` (`v > 0.0`): explicit cap on the `FeatureMatrix` itself
+///   (`matrix_bytes / GiB > v`).
+/// - `MemoryBudget::Auto`: compares the classifier's engine-side peak
+///   (`matrix_bytes * peak_multiplier.max(1.0)`) against the additional headroom available
+///   to this process (`countable`, bytes). Refuses `matrix_bytes > 0` even when `countable()`
+///   is `Some(0)` (exhausted cgroup); never refuses when `countable()` is `None`.
 fn matrix_ceiling_exceeded(
     matrix_bytes: u64,
+    peak_multiplier: f64,
     setting: MemoryBudget,
     countable: impl FnOnce() -> Option<u64>,
 ) -> Option<(f64, bool)> {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let (max_gib, auto) = match setting {
+    let (needed_gib, max_gib, auto) = match setting {
         MemoryBudget::Off => return None,
-        MemoryBudget::Gib(v) => (v, false),
-        MemoryBudget::Auto => (countable()? as f64 / GIB, true),
+        MemoryBudget::Gib(v) if !v.is_finite() || v <= 0.0 => return None,
+        MemoryBudget::Gib(v) => (matrix_bytes as f64 / GIB, v, false),
+        MemoryBudget::Auto => {
+            let mult = if peak_multiplier.is_finite() {
+                peak_multiplier.max(1.0)
+            } else {
+                1.0
+            };
+            (
+                (matrix_bytes as f64 * mult) / GIB,
+                countable()? as f64 / GIB,
+                true,
+            )
+        }
     };
-    (max_gib > 0.0 && matrix_bytes as f64 / GIB > max_gib).then_some((max_gib, auto))
+    (needed_gib > max_gib).then_some((max_gib, auto))
+}
+
+/// Check overflow, log pre-allocation matrix size, and enforce `rescore.max_feature_matrix_gib`.
+/// Called only when an in-memory `FeatureMatrix` is actually about to be allocated.
+fn check_feature_matrix_ceiling(
+    rows: usize,
+    n_features: usize,
+    cfg: &RescoreConfig,
+    peak_multiplier: f64,
+    classifier: RescorerKind,
+    resident_meta_bytes: u64,
+) -> Result<()> {
+    let matrix_bytes = feature_matrix_bytes(rows, n_features).ok_or_else(|| {
+        anyhow::anyhow!(
+            "rescore feature matrix size overflows: {rows} PSMs x {n_features} features"
+        )
+    })?;
+    info!(
+        psms = rows,
+        features = n_features,
+        feature_matrix = %human_bytes(matrix_bytes as f64),
+        peak_multiplier,
+        folds = cfg.folds,
+        "rescore: feature matrix size before allocation"
+    );
+    let countable = || {
+        available_matrix_headroom(
+            crate::sched::memory_reading(),
+            crate::memlog::total_memory,
+            resident_meta_bytes,
+        )
+    };
+    if let Some((ceiling, auto)) = matrix_ceiling_exceeded(
+        matrix_bytes,
+        peak_multiplier,
+        cfg.max_feature_matrix_gib,
+        countable,
+    ) {
+        let which = if auto {
+            "the available memory for this process (rescore.max_feature_matrix_gib = \"auto\"; \
+             0 removes the ceiling)"
+        } else {
+            "the configured rescore.max_feature_matrix_gib"
+        };
+        let peak_clause = if auto && peak_multiplier > 1.0 {
+            format!(
+                ", peaking at ~{} ({peak_multiplier:.2}x for {classifier:?})",
+                human_bytes(matrix_bytes as f64 * peak_multiplier)
+            )
+        } else {
+            String::new()
+        };
+        anyhow::bail!(
+            "rescore feature matrix would be {} ({rows} PSMs x {n_features} features x 4 bytes, \
+             f32){peak_clause}, over {which} of {ceiling:.2} GiB. This \
+             is the matrix alone: per-PSM metadata and the Python worker's own copy come on top \
+             (`native_tda` operates in place with zero standardised training copy, 1.00x; \
+             `entrapment` streams 65k-row chunks and drops the matrix before spawning, 1.00x). \
+             Either raise the ceiling, or rescore fewer runs \
+             per invocation -- `run_psm_q` is computed per source, so sub-batching costs no \
+             per-run FDR, though it does change which PSMs share the pooled q_value.",
+            human_bytes(matrix_bytes as f64),
+        );
+    }
+    Ok(())
 }
 
 /// A byte count in the largest unit that keeps it readable.
@@ -284,11 +497,12 @@ fn human_bytes(bytes: f64) -> String {
 /// total row count known from the parquet footers, so a multi-input concatenation
 /// reallocates once and every later input appends into spare capacity. For the common
 /// single-input rescore nothing is copied at all.
+#[cfg(test)]
 fn merge_col<T>(dst: &mut Vec<T>, mut src: Vec<T>, total_rows: usize) {
     if dst.is_empty() {
         *dst = src;
         if dst.len() < total_rows {
-            dst.reserve(total_rows - dst.len());
+            dst.reserve_exact(total_rows - dst.len());
         }
         return;
     }
@@ -324,15 +538,6 @@ fn strict_or_warn(strict: bool, failure: &str, fallback: &str) -> Result<()> {
     Ok(())
 }
 
-/// How many distinct `keys` the rows that `pass` accepts hold.
-fn count_distinct(keys: &[u32], pass: impl Fn(usize) -> bool) -> usize {
-    (0..keys.len())
-        .filter(|&i| pass(i))
-        .map(|i| keys[i])
-        .collect::<std::collections::HashSet<u32>>()
-        .len()
-}
-
 /// Refuse a rescore whose population cannot support target-decoy FDR.
 ///
 /// A one-sided population is not a hard rescore failure in any technical sense:
@@ -359,6 +564,115 @@ pub fn run(p: RescoreParams) -> Result<u64> {
 /// [`run`], returning the output's row count and the content hash its report records, so
 /// an orchestrator can record the artifact without reading and hashing it again.
 pub fn run_hashed(p: RescoreParams) -> Result<Written> {
+    run_hashed_with_drops(p, None)
+}
+
+/// [`run_hashed`], dropping per-table overlap-loser `candidate_id` sets while streaming
+/// (`LPL-27`), so overlapping band competed tables match pooled `psms_competed.parquet`.
+pub fn run_hashed_with_drops(
+    p: RescoreParams<'_>,
+    competed_drops: Option<&[Vec<u32>]>,
+) -> Result<Written> {
+    run_with_hash_and_drops(p, true, competed_drops)
+}
+
+pub(crate) fn run_with_hash(p: RescoreParams, hash_outputs: bool) -> Result<Written> {
+    run_with_hash_and_drops(p, hash_outputs, None)
+}
+
+/// Build a bit-packed [`KeepMask`] over `uncut_rows` marking every row NOT dropped by its
+/// table's overlap-loser list (`LPL-27`). Reads `candidate_id` only from row groups whose
+/// min/max statistics meet the table's sorted drop list. Returns `Ok(None)` when all drop
+/// lists are empty.
+fn build_overlap_keep_mask(
+    tables: &[TableFile],
+    drops: &[Vec<u32>],
+    uncut_rows: usize,
+) -> Result<Option<KeepMask>> {
+    if drops.iter().all(Vec::is_empty) {
+        return Ok(None);
+    }
+    let mut bits = vec![!0u64; uncut_rows.div_ceil(64)];
+    // Clear trailing padding bits in the final word so `kept` matches exactly.
+    let rem = uncut_rows % 64;
+    if rem != 0 {
+        if let Some(last) = bits.last_mut() {
+            *last = (1u64 << rem) - 1;
+        }
+    }
+    let mut kept = uncut_rows;
+    let mut file_base = 0usize;
+    for (t, drop_ids) in tables.iter().zip(drops.iter()) {
+        if !drop_ids.is_empty() {
+            let stats = t.row_group_stats("candidate_id")?;
+            let sorted = if drop_ids.windows(2).any(|w| w[0] > w[1]) {
+                let mut v = drop_ids.clone();
+                v.sort_unstable();
+                v.dedup();
+                std::borrow::Cow::Owned(v)
+            } else {
+                std::borrow::Cow::Borrowed(drop_ids.as_slice())
+            };
+            let mut rg_start = 0usize;
+            for s in &stats {
+                let start = rg_start;
+                rg_start += s.rows;
+                if s.rows == 0 {
+                    continue;
+                }
+                let dirty = match (s.min, s.max) {
+                    (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo <= hi => {
+                        let at = sorted.partition_point(|&d| f64::from(d) < lo);
+                        at < sorted.len() && f64::from(sorted[at]) <= hi
+                    }
+                    _ => true,
+                };
+                if !dirty {
+                    continue;
+                }
+                let span = t.span(start, s.rows)?;
+                let reader = span.batches(Some(&["candidate_id"]), 1 << 16)?;
+                let cid_ix = reader.schema().index_of("candidate_id")?;
+                let mut row = file_base + start;
+                for b in reader {
+                    let b = b?;
+                    let col = b.column(cid_ix);
+                    mumdia_io::table::require_no_nulls(
+                        col.as_ref(),
+                        "candidate_id",
+                        t.path(),
+                        row - file_base,
+                    )?;
+                    let cids = col
+                        .as_any()
+                        .downcast_ref::<arrow::array::UInt32Array>()
+                        .ok_or_else(|| {
+                            anyhow!("column 'candidate_id' is not u32 in {}", t.path())
+                        })?;
+                    for &c in cids.values() {
+                        if sorted.binary_search(&c).is_ok() {
+                            let word = row / 64;
+                            let bit = 1u64 << (row % 64);
+                            if (bits[word] & bit) != 0 {
+                                bits[word] &= !bit;
+                                kept -= 1;
+                            }
+                        }
+                        row += 1;
+                    }
+                }
+            }
+        }
+        file_base += t.nrows;
+    }
+    Ok(Some(KeepMask::from_raw_bits(bits, uncut_rows, kept)))
+}
+
+pub(crate) fn run_with_hash_and_drops(
+    p: RescoreParams<'_>,
+    hash_outputs: bool,
+    competed_drops: Option<&[Vec<u32>]>,
+) -> Result<Written> {
     let t0 = Instant::now();
     if p.competed.is_empty() {
         anyhow::bail!("rescore requires at least one competed input");
@@ -388,45 +702,20 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
             anyhow::bail!("rescore: the competed tables' sources must be non-decreasing");
         }
     }
+    if let Some(drops) = competed_drops {
+        if drops.len() != p.competed.len() {
+            anyhow::bail!(
+                "rescore: {} competed_drops sets for {} competed tables",
+                drops.len(),
+                p.competed.len()
+            );
+        }
+    }
     let source_of = |k: usize| p.sources.map_or(k as u32, |s| s[k]);
 
-    // Concatenate competed inputs.
-    //
-    // The three string columns are NOT `Vec<String>`. `label` is two-valued and every read
-    // of it in this stage is `== "decoy"`, so it is reduced to one bit per row as it is
-    // read; `peptidoform` and `protein` are flat (see `FlatStr`). Measured on the competed
-    // table this takes the resident metadata from 120 bytes and 3 live heap blocks per PSM
-    // to 1 + 29.7 + 21.8 = 52.5 bytes per row and 5 blocks for the whole stage (the bits,
-    // and offsets + text for each of the two flat columns), once `shrink` below has taken
-    // the read's growth slack back off the text buffers.
-    let (mut cid, mut is_decoy, mut base, mut charge, mut prelim) = (
-        Vec::new(),
-        Vec::<bool>::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    );
-    let mut pform = FlatStr::default();
-    let mut protein = FlatStr::default();
-    // The first label that is neither "target" nor "decoy", with its VALUE, so the message
-    // `fdr::validate_labels` produced can be reproduced verbatim at the point it was
-    // produced (below) rather than replaced by a bool that cannot name what it saw.
-    let mut bad_label: Option<String> = None;
-    let mut mz: Vec<f64> = Vec::new();
-    let mut apex_rt: Vec<f64> = Vec::new();
-    let mut elution_lo: Vec<f64> = Vec::new();
-    let mut elution_hi: Vec<f64> = Vec::new();
-    // `source` = index of the competed input each PSM came from (0..N). For a
-    // single-run rescore this is all-zero; for an experiment-wide rescore over
-    // several files it lets quant map each scored PSM back to its run, and it is
-    // why the Mokapot PIN below keys on a unique row index rather than
-    // candidate_id (which is the library index and repeats across runs).
-    let mut source: Vec<u32> = Vec::new();
-    // Top-K peak rank per row (#7), for the per-candidate best-peak collapse below.
-    let mut peak_rank: Vec<i32> = Vec::new();
-    // Feature list is taken from the schema companion of the first input. Every
-    // subsequent companion must match exactly: silently concatenating differing
-    // feature order/sets would train and score on semantically misaligned columns.
+    // Pass 1a (pre-prefilter): ONLY `label` (1 B/row), `base_peptide_id` (4 B/row), and
+    // `prelim_score` (8 B/row) = 13 B/uncut row. All other metadata columns are deferred
+    // until after the prefilter (or after the sidecar worker exits).
     let expected_schema = FeatureSchema::read(&p.competed[0])?;
     // The classifier's input columns. Without `rescore.features`/`features_file` this is
     // every feature the competed table carries; with them it is a projection of that list,
@@ -460,326 +749,494 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
             "rescore: feature subset active"
         );
     }
-    // Total rows across the inputs, from the parquet footers, so the flat matrix is
-    // allocated once at its final size.
-    let mut total_rows = 0usize;
-    for path in p.competed.iter() {
-        total_rows += TableFile::open(path)?.nrows;
-    }
-    // Pass 1: the per-PSM metadata columns of every input. Reading them in their own pass,
-    // separately from the ~390 feature columns, is what lets the feature pass below be
-    // skipped entirely, and it preserves the order of the checks: the labels and the
-    // target/decoy population are validated before anything reads a feature value, as they
-    // were when both were read together. The cost is one extra parquet footer read per
-    // input.
     let t_pass1 = Instant::now();
-    for (src, path) in p.competed.iter().enumerate() {
+    let mut file_rows: Vec<usize> = Vec::with_capacity(p.competed.len());
+    let mut tables: Vec<TableFile> = Vec::with_capacity(p.competed.len());
+    let mut uncut_rows = 0usize;
+    let mut bad_label: Option<String> = None;
+    let mut dec_memo: Vec<u8> = Vec::new();
+    // First validate schemas, cache footers, and sum row counts so Pass 1a reserves once.
+    for path in p.competed.iter() {
         let actual_schema = FeatureSchema::read(path)?;
         validate_feature_schema(&expected_schema, &actual_schema, path)?;
         let t = TableFile::open(path)?;
-        let c = t.u32("candidate_id")?;
-        // Read flat and reduced to one bit here. The full label text of an input is alive
-        // only for the length of this reduction (5.55 bytes per row, measured), and the
-        // scan is in flat row order across inputs, so `bad_label` holds the same first
-        // offending value the serial `validate_labels` below would have found.
-        let l = {
-            let (off, data) = t.str_flat("label")?;
-            let mut d = Vec::with_capacity(t.nrows);
-            for r in 0..off.len().saturating_sub(1) {
-                match &data[off[r]..off[r + 1]] {
-                    "decoy" => d.push(true),
-                    "target" => d.push(false),
-                    other => {
-                        d.push(false);
-                        if bad_label.is_none() {
-                            bad_label = Some(other.to_string());
+        file_rows.push(t.nrows);
+        uncut_rows += t.nrows;
+        tables.push(t);
+    }
+    let overlap_mask: Option<KeepMask> = match competed_drops {
+        Some(drops) => build_overlap_keep_mask(&tables, drops, uncut_rows)?,
+        None => None,
+    };
+    let overlap_kept = overlap_mask.as_ref().map_or(uncut_rows, KeepMask::kept);
+    let dropped_total = uncut_rows - overlap_kept;
+    let mut is_decoy: Vec<bool> = Vec::with_capacity(overlap_kept);
+    let mut base: Vec<u32> = Vec::with_capacity(overlap_kept);
+    let mut prelim: Vec<f64> = Vec::with_capacity(overlap_kept);
+    let mut bad_mz_uncut: Option<usize> = None;
+    let mut mz_uncut_read = 0usize;
+    // Single projected scan per file for `label`, `base_peptide_id`, `prelim_score`, and
+    // streaming finiteness check of `precursor_mz` (0 B retained for `precursor_mz`).
+    let mut file_base = 0usize;
+    for t in &tables {
+        let path = t.path();
+        let mut file_read = 0usize;
+        let reader = t.batches_dict(
+            Some(&["label", "base_peptide_id", "prelim_score", "precursor_mz"]),
+            SCORED_CHUNK_ROWS,
+            &["label"],
+        )?;
+        let sch = reader.schema();
+        let lab_i = sch.index_of("label")?;
+        let base_i = sch.index_of("base_peptide_id")?;
+        let pl_i = sch.index_of("prelim_score")?;
+        let mz_i = sch.index_of("precursor_mz")?;
+        for b in reader {
+            let b = b?;
+            let n_read = b.num_rows();
+            let flat_raw = file_base + file_read;
+            let row_mask = overlap_mask.as_ref().map(|om| (om, flat_raw));
+            decode_label_batch(
+                b.column(lab_i),
+                path,
+                file_read,
+                row_mask,
+                &mut dec_memo,
+                &mut is_decoy,
+                &mut bad_label,
+            )?;
+            let base_col = b.column(base_i);
+            mumdia_io::table::require_no_nulls(
+                base_col.as_ref(),
+                "base_peptide_id",
+                path,
+                file_read,
+            )?;
+            let base_arr = base_col
+                .as_any()
+                .downcast_ref::<arrow::array::UInt32Array>()
+                .ok_or_else(|| anyhow!("column 'base_peptide_id' is not u32"))?;
+            let pl_arr = b
+                .column(pl_i)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| anyhow!("column 'prelim_score' is not f64"))?;
+            let mz_arr = b
+                .column(mz_i)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| anyhow!("column 'precursor_mz' is not f64"))?;
+            match overlap_mask.as_ref() {
+                Some(om) if !om.all_true_in(flat_raw, flat_raw + n_read) => {
+                    for k in 0..n_read {
+                        if om.get(flat_raw + k) {
+                            base.push(base_arr.value(k));
+                            prelim.push(if pl_arr.is_null(k) {
+                                f64::NAN
+                            } else {
+                                pl_arr.value(k)
+                            });
+                            if bad_mz_uncut.is_none()
+                                && (mz_arr.is_null(k) || !mz_arr.value(k).is_finite())
+                            {
+                                bad_mz_uncut = Some(mz_uncut_read);
+                            }
+                            mz_uncut_read += 1;
                         }
                     }
                 }
+                _ => {
+                    base.extend_from_slice(base_arr.values());
+                    push_f64_allow_null(&mut prelim, pl_arr);
+                    if bad_mz_uncut.is_none() {
+                        if mz_arr.null_count() == 0 {
+                            if let Some(k) = mz_arr.values().iter().position(|v| !v.is_finite()) {
+                                bad_mz_uncut = Some(mz_uncut_read + k);
+                            }
+                        } else if let Some(k) = (0..n_read)
+                            .position(|k| mz_arr.is_null(k) || !mz_arr.value(k).is_finite())
+                        {
+                            bad_mz_uncut = Some(mz_uncut_read + k);
+                        }
+                    }
+                    mz_uncut_read += n_read;
+                }
             }
-            d
-        };
-        let b = t.u32("base_peptide_id")?;
-        let pf = t.str_flat("peptidoform")?;
-        let pr = t.str_flat("protein")?;
-        // Carried as an f64 feature (`F64_FEATURE_COLUMNS`), read widening so an f32
-        // column would serve too.
-        let z = t.f64_widening("charge")?;
-        let pl = t.f64("prelim_score")?;
-        let pm = t.f64("precursor_mz")?;
-        let ar = t.f64("apex_rt")?;
-        let elo = t.f64("elution_lo")?;
-        let ehi = t.f64("elution_hi")?;
-        let pkr = t.i32("peak_rank").unwrap_or_else(|_| vec![0; t.nrows]);
-        // Take the reader's columns rather than copying them row by row into a second set.
-        // The row loop this replaces cloned every metadata STRING -- label, peptidoform,
-        // protein -- into a fresh allocation while the source vector stayed alive until the
-        // end of the iteration, so at peak both copies existed: twice the string bytes and,
-        // more importantly, twice the live allocation count, three per PSM. `merge_col`
-        // moves the whole vector for the first (usually only) input and appends the rest,
-        // which copies `String` headers but never the heap blocks they own.
-        merge_col(&mut cid, c, total_rows);
-        merge_col(&mut peak_rank, pkr, total_rows);
-        merge_col(&mut is_decoy, l, total_rows);
-        merge_col(&mut base, b, total_rows);
-        pform.merge(pf, total_rows);
-        protein.merge(pr, total_rows);
-        merge_col(
-            &mut charge,
-            z.into_iter().map(|v| v as i32).collect(),
-            total_rows,
-        );
-        merge_col(&mut prelim, pl, total_rows);
-        merge_col(&mut mz, pm, total_rows);
-        merge_col(&mut apex_rt, ar, total_rows);
-        merge_col(&mut elution_lo, elo, total_rows);
-        merge_col(&mut elution_hi, ehi, total_rows);
-        merge_col(&mut source, vec![source_of(src); t.nrows], total_rows);
+            file_read += n_read;
+        }
+        file_base += t.nrows;
     }
-    // Both text buffers were grown by `String::push_str` one value at a time, inside
-    // `str_flat` and again in `merge`, so each ends with up to 2x its own length in unused
-    // capacity (measured 1.19x at 879,027 rows, 1.34x at 3.1M). Nothing appends to them
-    // after this point and they are resident until the stage ends, so give it back.
-    pform.shrink();
-    protein.shrink();
-    // The row loop this pass replaces was `for i in 0..t.nrows { cid.push(c[i]); ... }`,
-    // which could not produce columns of different lengths: it indexed every column at the
-    // footer's row count and panicked if one was short. `merge_col` appends whatever the
-    // reader returned, and `source` is still built from `t.nrows`, so a reader column that
-    // disagreed with the footer would row-misalign `source` -- the column quant splits the
-    // scored table on -- against `cid`, `label` and the feature rows, with nothing
-    // downstream able to detect it (`n` is taken as `cid.len()` below). `TableFile`
-    // concatenates all batches and so returns exactly `nrows` today; this keeps the
-    // invariant checked at the point that relies on it rather than assumed.
+    drop(dec_memo);
     for (name, len) in [
-        ("candidate_id", cid.len()),
-        ("peak_rank", peak_rank.len()),
         ("label", is_decoy.len()),
         ("base_peptide_id", base.len()),
-        ("peptidoform", pform.len()),
-        ("protein", protein.len()),
-        ("charge", charge.len()),
         ("prelim_score", prelim.len()),
-        ("precursor_mz", mz.len()),
-        ("apex_rt", apex_rt.len()),
-        ("elution_lo", elution_lo.len()),
-        ("elution_hi", elution_hi.len()),
-        ("source", source.len()),
+        ("precursor_mz", mz_uncut_read),
     ] {
-        refuse_row_disagreement(&format!("the competed column '{name}'"), len, total_rows)?;
+        refuse_row_disagreement(&format!("the competed column '{name}'"), len, overlap_kept)?;
     }
-    // What `fdr::validate_labels(&label)` reported, from the scan that ran during the read
-    // above. Same rule, same message, same position in the sequence of checks: an unknown
-    // or malformed label must not silently count as a target, because the target-decoy
-    // null depends on exact labelling (docs/18_findings_and_decisions.md).
     if let Some(l) = bad_label {
         anyhow::bail!("unknown PSM label {l:?}; expected \"target\" or \"decoy\"");
     }
     // Phase 5 contextual features (F1 cross-charge, F2 cross-mod, F3 local MS2 crowding,
-    // F4 cross-run consistency), computed on the FULL UNFILTERED competed pool before the
-    // linear prefilter so target and decoy distributions stay strictly symmetric.
-    let mut ctx_feats = context_features::compute(
-        &p,
-        &expected_schema.feature_columns,
-        &is_decoy,
-        &base,
-        &pform,
-        &charge,
-        &prelim,
-        &mz,
-        &apex_rt,
-        &source,
-        total_rows,
-    )?;
-    // `rescore.prefilter_keep_decoys`: drop the PSMs a quick out-of-fold linear model scores
-    // lowest, before anything reads the full feature set. Every per-row column is cut to the
-    // kept rows here, and the feature pass below skips the dropped ones, so the classifier,
-    // the q values and the scored table see the kept rows only.
-    let prefilter_on = p.cfg.prefilter_keep_decoys > 0.0;
-    let keep_mask: Option<Vec<bool>> = if prefilter_on && total_rows > 0 {
-        prefilter_mask(
+    // F4 cross-run consistency), computed on the FULL UNFILTERED overlap-surviving competed
+    // pool before the linear prefilter so target and decoy distributions stay strictly
+    // symmetric. Their metadata columns are loaded lazily only when a context family is on.
+    let mut ctx_feats = if p.cfg.any_context_features() && overlap_kept > 0 {
+        let (ctx_pform, ctx_charge, ctx_mz, ctx_apex_rt, ctx_source) = load_context_meta_open(
+            &tables,
+            source_of,
+            uncut_rows,
+            overlap_kept,
+            overlap_mask.as_ref(),
+        )?;
+        context_features::compute(
             &p,
             &expected_schema.feature_columns,
             &is_decoy,
             &base,
+            &ctx_pform,
+            &ctx_charge,
             &prelim,
-            total_rows,
-            ctx_feats.as_ref(),
+            &ctx_mz,
+            &ctx_apex_rt,
+            &ctx_source,
+            overlap_kept,
         )?
     } else {
         None
     };
-    let mut prefilter_report: Option<serde_json::Value> = None;
-    if let Some(mask) = &keep_mask {
-        let keep: Vec<usize> = (0..total_rows).filter(|&i| mask[i]).collect();
-        let (n_dec_all, n_dec_kept) = (
-            is_decoy.iter().filter(|&&d| d).count(),
-            keep.iter().filter(|&&i| is_decoy[i]).count(),
-        );
-        macro_rules! keep_rows {
-            ($($v:ident),+ $(,)?) => {$(
-                { let tmp: Vec<_> = keep.iter().map(|&i| $v[i].clone()).collect(); $v = tmp; }
-            )+};
+    // `rescore.prefilter_keep_decoys`: 2-pass streaming prefilter (`RS-01`), returning a
+    // bit-packed `KeepMask` (0.125 B/row) over the overlap-surviving rows without allocating
+    // an unfiltered matrix. When contextual features are enabled, run the context-aware
+    // prefilter so bounded contextual columns participate identically.
+    let prefilter_on = p.cfg.prefilter_keep_decoys > 0.0;
+    let pf_mask: Option<KeepMask> = if prefilter_on && overlap_kept > 0 {
+        match ctx_feats.as_ref() {
+            None => prefilter::prefilter_mask_open(
+                &tables,
+                &p,
+                &expected_schema.feature_columns,
+                &is_decoy,
+                &base,
+                &prelim,
+                overlap_kept,
+                overlap_mask.as_ref().map(MaskRef::Bits),
+            )?,
+            Some(cf) => prefilter_mask_with_ctx(
+                &tables,
+                &p,
+                &expected_schema.feature_columns,
+                &is_decoy,
+                &base,
+                &prelim,
+                overlap_kept,
+                overlap_mask.as_ref().map(MaskRef::Bits),
+                cf,
+            )?,
         }
-        pform = pform.gather(&keep);
-        protein = protein.gather(&keep);
+    } else {
+        None
+    };
+    let mut total_rows = overlap_kept;
+    let mut prefilter_report: Option<serde_json::Value> = None;
+    if let Some(ref pf_km) = pf_mask {
+        let n_dec_all = is_decoy.iter().filter(|&&d| d).count();
         if let Some(cf) = &mut ctx_feats {
+            let keep: Vec<usize> = (0..overlap_kept).filter(|&i| pf_km.get(i)).collect();
             *cf = cf.gather(&keep);
         }
-        keep_rows!(
-            cid, peak_rank, is_decoy, base, charge, prelim, mz, apex_rt, elution_lo, elution_hi,
-            source
-        );
+        compact_in_place(&mut is_decoy, pf_km);
+        compact_in_place(&mut base, pf_km);
+        compact_in_place(&mut prelim, pf_km);
+        let n_dec_kept = is_decoy.iter().filter(|&&d| d).count();
+        let kept = pf_km.kept();
         info!(
-            psms = total_rows,
-            kept = keep.len(),
+            psms = overlap_kept,
+            kept,
             decoys = n_dec_all,
             decoys_kept = n_dec_kept,
-            targets_kept = keep.len() - n_dec_kept,
+            targets_kept = kept - n_dec_kept,
             "rescore: prefilter kept {:.1}% of the PSMs by an out-of-fold linear score",
-            100.0 * keep.len() as f64 / total_rows.max(1) as f64
+            100.0 * kept as f64 / overlap_kept.max(1) as f64
         );
         prefilter_report = Some(serde_json::json!({
             "keep_decoys": p.cfg.prefilter_keep_decoys,
-            "psms": total_rows,
-            "kept": keep.len(),
+            "psms": overlap_kept,
+            "kept": kept,
             "decoys": n_dec_all,
             "decoys_kept": n_dec_kept,
         }));
-        total_rows = keep.len();
+        total_rows = kept;
     }
     let mut feat_names = disk_feat_names.clone();
     if let Some(cf) = &ctx_feats {
         feat_names.extend(cf.names.iter().cloned());
     }
-    // The matrix is one contiguous f32 buffer (`rescoring::FeatureMatrix`), so its size
-    // follows from the rows the prefilter kept and the selected feature count before a
-    // byte is allocated; the uncut pool would refuse a matrix that is never built. The ceiling used to be applied after the matrix had been filled, against
-    // an estimate of the old `Vec<Vec<f64>>` layout (8 bytes per value plus a 24-byte
-    // spine per PSM), so it could neither prevent the allocation it described nor
-    // describe the one that happened (docs/29 #11). It is a limit on the matrix alone.
-    let matrix_bytes = feature_matrix_bytes(total_rows, feat_names.len()).ok_or_else(|| {
-        anyhow::anyhow!(
-            "rescore feature matrix size overflows: {total_rows} PSMs x {} features",
-            feat_names.len()
-        )
-    })?;
-    info!(
-        psms = total_rows,
-        features = feat_names.len(),
-        feature_matrix = %human_bytes(matrix_bytes as f64),
-        folds = p.cfg.folds,
-        "rescore: feature matrix size before allocation"
-    );
-    // What `extract.memory_budget_gib = "auto"` counts on (`extract::memory_budget`).
-    let countable = || match crate::sched::memory_reading() {
-        Some(m) => Some(m.resident.saturating_add(m.available)),
-        None => crate::memlog::total_memory(),
+    let pf_ran = pf_mask.is_some();
+    let keep_mask: Option<KeepMask> = match (overlap_mask, pf_mask) {
+        (Some(om), Some(pf)) => Some(om.compose_kept_mask(&pf)),
+        (Some(om), None) => Some(om),
+        (None, pf) => pf,
     };
-    if let Some((ceiling, auto)) =
-        matrix_ceiling_exceeded(matrix_bytes, p.cfg.max_feature_matrix_gib, countable)
-    {
-        let which = if auto {
-            "the memory this process can count on (rescore.max_feature_matrix_gib = \"auto\"; \
-             0 removes the ceiling)"
-        } else {
-            "the configured rescore.max_feature_matrix_gib"
-        };
-        anyhow::bail!(
-            "rescore feature matrix would be {} ({total_rows} PSMs x {} features x 4 bytes, \
-             f32), over {which} of {ceiling:.2} GiB. This \
-             is the matrix alone: per-PSM metadata, the one standardised training copy \
-             native_tda holds (its peak is 1 + (folds - 1) / folds times this, 1.67x at \
-             the default 3 folds and never above 2x) and the Python worker's own copy come on top. \
-             Either raise the ceiling, or rescore fewer runs \
-             per invocation -- `run_psm_q` is computed per source, so sub-batching costs no \
-             per-run FDR, though it does change which PSMs share the pooled q_value.",
-            human_bytes(matrix_bytes as f64),
-            feat_names.len(),
-        );
-    }
-    let (mut is_entrapment, mut is_real_target) = classify_entrapment(p.cfg, &protein, &is_decoy);
-    let mut n = cid.len();
-    // First row with a non-finite prelim_score/precursor_mz, if any. Found here but NOT
-    // reported here: the serial validation this replaces checked a row's features before
-    // its scalars and stopped at the first offending ROW, so the two answers are combined
-    // once the feature scan has run (`bail_non_finite`).
-    let mut bad_scalar = None;
+    let mut n = is_decoy.len();
+    let n_train_decoys = is_decoy.iter().filter(|&&d| d).count();
+    let mut bad_scalar: Option<usize> = None;
     if n > 0 {
-        let n_decoys = is_decoy.iter().filter(|&&v| v).count();
-        let n_targets = n - n_decoys;
-        require_both_labels(n_targets, n_decoys)?;
-        bad_scalar = (0..n)
+        let n_targets = n - n_train_decoys;
+        require_both_labels(n_targets, n_train_decoys)?;
+        let bad_prelim = (0..n)
             .into_par_iter()
-            .find_first(|&row| !prelim[row].is_finite() || !mz[row].is_finite());
+            .find_first(|&row| !prelim[row].is_finite());
+        // Rescan `precursor_mz` only when prefilter dropped rows AND Pass 1a saw a non-finite
+        // value, to recover the exact first kept row index.
+        let bad_mz = if !pf_ran {
+            bad_mz_uncut
+        } else if bad_mz_uncut.is_none() {
+            None
+        } else {
+            let mut mz_read = 0usize;
+            let mut mz_kept = 0usize;
+            let mut first_bad: Option<usize> = None;
+            for t in &tables {
+                t.visit_f64("precursor_mz", |_, vals| {
+                    for &v in vals {
+                        if keep_mask.as_ref().is_none_or(|m| m.get(mz_read)) {
+                            if first_bad.is_none() && !v.is_finite() {
+                                first_bad = Some(mz_kept);
+                            }
+                            mz_kept += 1;
+                        }
+                        mz_read += 1;
+                    }
+                    Ok(())
+                })?;
+            }
+            refuse_row_disagreement("the competed column 'precursor_mz'", mz_read, uncut_rows)?;
+            refuse_row_disagreement("the kept 'precursor_mz' rows", mz_kept, n)?;
+            first_bad
+        };
+        bad_scalar = match (bad_prelim, bad_mz) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
+
+    // Pass 1b: load strictly the pre-classifier columns needed for this classifier/handoff,
+    // kept rows only. `NnTorch` + `Raw` v2, `NativeTda`, and `few_decoys` load ZERO extras.
+    let sidecar_script = match p.cfg.classifier {
+        RescorerKind::Mokapot => Some("mokapot_worker.py"),
+        RescorerKind::NnTorch => Some("nn_rescore_worker.py"),
+        _ => None,
+    };
+    let few_decoys = n_train_decoys < p.cfg.min_train_decoys;
+    let stream_to_handoff =
+        n > 0 && !few_decoys && p.cfg.strict && p.cfg.python.is_some() && sidecar_script.is_some();
+    let handoff_kind = sidecar_script.map(|s| resolve_handoff_kind(p.cfg, s));
+    let mut pin_meta_slot: Option<PinHandoffMeta> = None;
+    let mut entrapment_protein: Option<InternedStr> = None;
+    let mut entrapment_cid: Option<Vec<u32>> = None;
+    let mut entrapment_flags: Option<(Vec<bool>, Vec<bool>)> = None;
+    if n > 0 && !few_decoys {
+        if handoff_kind.is_some_and(|k| k != HandoffKind::Raw)
+            && (stream_to_handoff || p.cfg.python.is_some())
+        {
+            pin_meta_slot = Some(load_pin_handoff_meta_open(
+                &tables,
+                uncut_rows,
+                n,
+                keep_mask.as_ref(),
+            )?);
+        }
+        if p.cfg.classifier == RescorerKind::Entrapment {
+            let prot = load_interned_protein_open(&tables, uncut_rows, n, keep_mask.as_ref())?;
+            entrapment_flags = Some(classify_entrapment_interned(p.cfg, &prot, &is_decoy));
+            entrapment_protein = Some(prot);
+            if p.cfg.python.is_some() {
+                entrapment_cid = Some(load_kept_cid_open(
+                    &tables,
+                    uncut_rows,
+                    n,
+                    keep_mask.as_ref(),
+                )?);
+            }
+        }
+    }
+    let has_entrapment = entrapment_flags
+        .as_ref()
+        .is_some_and(|(ent, _)| ent.iter().any(|&b| b));
+    let stream_entrapment = n > 0
+        && !few_decoys
+        && p.cfg.classifier == RescorerKind::Entrapment
+        && p.cfg.strict
+        && p.cfg.python.is_some()
+        && p.cfg.entrapment_marker.is_some()
+        && has_entrapment;
+    let mut is_decoy_slot: Option<Vec<bool>> = Some(is_decoy);
+    let mut base_slot: Option<Vec<u32>> = Some(base);
+    let mut prelim_slot: Option<Vec<f64>> = Some(prelim);
+    let live_meta_bytes = |d: &Option<Vec<bool>>,
+                           b: &Option<Vec<u32>>,
+                           pl: &Option<Vec<f64>>,
+                           pm: &Option<PinHandoffMeta>,
+                           ep: &Option<InternedStr>,
+                           ec: &Option<Vec<u32>>,
+                           ef: &Option<(Vec<bool>, Vec<bool>)>,
+                           km: &Option<KeepMask>|
+     -> u64 {
+        (opt_bytes(d)
+            + opt_bytes(b)
+            + opt_bytes(pl)
+            + pm.as_ref().map_or(0, PinHandoffMeta::bytes)
+            + ep.as_ref().map_or(0, InternedStr::bytes)
+            + opt_bytes(ec)
+            + ef.as_ref().map_or(0, |(a, c)| {
+                std::mem::size_of_val(a.as_slice()) + std::mem::size_of_val(c.as_slice())
+            })
+            + km.as_ref().map_or(0, KeepMask::bytes)) as u64
+    };
+    let pass1_meta_bytes = live_meta_bytes(
+        &is_decoy_slot,
+        &base_slot,
+        &prelim_slot,
+        &pin_meta_slot,
+        &entrapment_protein,
+        &entrapment_cid,
+        &entrapment_flags,
+        &keep_mask,
+    );
+
+    if n > 0 && !stream_to_handoff && !stream_entrapment && !few_decoys {
+        let peak_multiplier = matrix_peak_multiplier(p.cfg, has_entrapment);
+        check_feature_matrix_ceiling(
+            total_rows,
+            feat_names.len(),
+            p.cfg,
+            peak_multiplier,
+            p.cfg.classifier,
+            pass1_meta_bytes,
+        )?;
+    }
+
     let mut timings = PhaseTimings {
         pass1_ms: t_pass1.elapsed().as_millis(),
         ..PhaseTimings::default()
     };
     let t_features = Instant::now();
 
-    // Pass 2: the feature values, either into the engine's own matrix or straight through
-    // to the sidecar's handoff file.
-    //
-    // Under `rescore.strict` with a PIN sidecar, nothing in this process ever reads that
-    // matrix. The handoff file is written FROM it and it is released immediately after
-    // (that release is itself measured: docs/28), and strict turns a sidecar failure into
-    // an error rather than a fall back to `native_tda`, so the native path that would read
-    // it is unreachable. It was still materialised in full first -- one allocation of
-    // `rows x features x 4` bytes, ~250 GB at experiment scale -- purely so that it could
-    // be copied to disk. Streaming the competed feature columns straight into the handoff
-    // removes it: what stays resident is one staging block of `HANDOFF_BATCH_ROWS` rows
-    // (387 MB of staged f32 at 387 features, plus what `flush_block` transposes out of it
-    // while a block is encoded, so call the transient roughly twice that), and the
-    // non-finite validation moves into the same pass, inline with the narrowing, while the
-    // row is still in cache.
-    let sidecar_script = match p.cfg.classifier {
-        RescorerKind::Mokapot => Some("mokapot_worker.py"),
-        RescorerKind::NnTorch => Some("nn_rescore_worker.py"),
-        _ => None,
-    };
-    // A pool with fewer decoys than `min_train_decoys` is ranked by prelim_score below.
-    let n_train_decoys = is_decoy.iter().filter(|&&d| d).count();
-    let few_decoys = n_train_decoys < p.cfg.min_train_decoys;
-    // `python.is_some()` and `few_decoys` belong in this condition: without an interpreter
-    // the sidecar fails before it reads anything, a few-decoy pool never starts it, and a
-    // streamed handoff would be work thrown away (and left in the work directory).
-    let stream_to_handoff =
-        n > 0 && !few_decoys && p.cfg.strict && p.cfg.python.is_some() && sidecar_script.is_some();
+    // Pass 2: stream into sidecar handoff (`stream_to_handoff` / `stream_entrapment`),
+    // validate with zero matrix allocation (`few_decoys || n == 0`), or load `FeatureMatrix`.
     let mut feats_slot: Option<FeatureMatrix> = None;
     let mut prewritten: Option<SidecarPaths> = None;
+    let mut prewritten_entrapment: Option<EntrapmentPaths> = None;
+    let extra_slices: Option<Vec<&[f32]>> = ctx_feats.as_ref().map(|cf| cf.all_slices());
     if stream_to_handoff {
-        let paths = sidecar_paths(&p, sidecar_script.expect("checked in the condition"));
+        let script = sidecar_script.expect("checked in the condition");
+        let paths = sidecar_paths(&p, script);
+        let (disk_stream_feat_names, dropped_const) = if paths.kind == HandoffKind::Raw {
+            raw_handoff_features(p.competed, &disk_feat_names)?
+        } else {
+            (disk_feat_names.clone(), Vec::new())
+        };
+        let mut stream_feat_names = disk_stream_feat_names.clone();
+        if let Some(cf) = &ctx_feats {
+            stream_feat_names.extend(cf.names.iter().cloned());
+        }
         check_sidecar_space(
             &paths.dir(),
             n,
-            feat_names.len(),
+            stream_feat_names.len(),
             paths.format(),
-            sidecar_script == Some("nn_rescore_worker.py"),
+            script == "nn_rescore_worker.py",
         )?;
-        // The validation aborts the stream on the first offending row rather than after the
-        // file is complete. A malformed competed table used to cost nothing: the serial
-        // scan ran before `run_pin_sidecar` was ever entered and nothing had been written.
-        // Deferring it until after `finish()` made the same failure cost a full handoff
-        // write, which at experiment scale is hundreds of GB of IO for a run that was
-        // always going to abort. The message is unchanged, because `bad_scalar` is already
-        // known here and `bail_non_finite` still makes the same choice between the two on
-        // the row index.
-        let extra_slices: Option<Vec<&[f32]>> = ctx_feats.as_ref().map(|cf| cf.all_slices());
         let streamed = {
-            let mut w = HandoffWriter::new(&paths, &feat_names, &is_decoy, &pform, &protein, &mz)?;
-            let scan = for_each_feature_batch_with_extra(
-                p.competed,
+            let is_decoy_ref = is_decoy_slot.as_deref().expect("present before spawn");
+            let base_ref = base_slot.as_deref().expect("present before spawn");
+            let meta = if paths.kind == HandoffKind::Raw {
+                HandoffMeta::Raw {
+                    is_decoy: is_decoy_ref,
+                    fold_key: base_ref,
+                    dropped_constant_cols: &dropped_const,
+                }
+            } else {
+                let pm = pin_meta_slot
+                    .as_ref()
+                    .expect("loaded for non-raw sidecar handoff");
+                HandoffMeta::Pin {
+                    is_decoy: is_decoy_ref,
+                    pform: &pm.pform,
+                    protein: &pm.protein,
+                    mz: &pm.mz,
+                }
+            };
+            let mut w = HandoffWriter::new(&paths, &stream_feat_names, meta)?;
+            let scan = for_each_feature_batch_open_with_extra(
+                &tables,
+                &disk_stream_feat_names,
+                keep_mask.as_ref().map(MaskRef::Bits),
+                extra_slices.as_deref(),
+                |b| w.push_batch_validated(b, bad_scalar, &stream_feat_names),
+            );
+            scan.and_then(|()| w.finish_timed())
+        };
+        pin_meta_slot = None;
+        let rows = match streamed {
+            Ok((rows, encode)) => {
+                timings.handoff_encode_ms = encode.as_millis();
+                rows
+            }
+            Err(e) => {
+                paths.discard();
+                return Err(e);
+            }
+        };
+        if let Err(e) = refuse_row_disagreement("the streamed handoff", rows as usize, n) {
+            paths.discard();
+            return Err(e);
+        }
+        info!(
+            path = %paths.handoff,
+            rows,
+            features = stream_feat_names.len(),
+            dropped_constant = dropped_const.len(),
+            elapsed_ms = t_features.elapsed().as_millis() as u64,
+            encode_ms = timings.handoff_encode_ms as u64,
+            "rescore: streamed the competed features into the sidecar handoff \
+             (no engine-side feature matrix)"
+        );
+        prewritten = Some(paths);
+    } else if stream_entrapment {
+        let paths = EntrapmentPaths::new(&p);
+        check_sidecar_space(
+            p.work_dir,
+            n,
+            feat_names.len(),
+            HandoffFormat::Parquet,
+            false,
+        )?;
+        let streamed = {
+            let cid_ref = entrapment_cid
+                .as_deref()
+                .expect("cid loaded for entrapment");
+            let base_ref = base_slot.as_deref().expect("base live");
+            let is_decoy_ref = is_decoy_slot.as_deref().expect("is_decoy live");
+            let (ent_ref, _) = entrapment_flags
+                .as_ref()
+                .expect("entrapment flags computed in Pass 1b");
+            let mut w = EntrapmentHandoffWriter::new(
+                &paths,
+                &feat_names,
+                cid_ref,
+                base_ref,
+                ent_ref,
+                is_decoy_ref,
+            )?;
+            let scan = for_each_feature_batch_open_with_extra(
+                &tables,
                 &disk_feat_names,
-                keep_mask.as_deref(),
+                keep_mask.as_ref().map(MaskRef::Bits),
                 extra_slices.as_deref(),
                 |b| {
-                    // The row-at-a-time scan stopped at the first row that either held a
-                    // non-finite feature or was the offending scalar row, and
-                    // `bail_non_finite` chose between the two on the row index. A batch that
-                    // holds the first bad feature, or reaches the scalar row, is where that
-                    // row lies; the same call makes the same choice with the same message.
                     let bad_feature = b.first_non_finite();
                     if bad_feature.is_some()
                         || bad_scalar.is_some_and(|scalar_row| scalar_row < b.first_row + b.rows)
@@ -789,59 +1246,60 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
                     w.push_batch(b)
                 },
             );
-            // `finish` consumes the writer, and the `Err` arm drops it, so the file is
-            // closed either way before the cleanup below.
-            scan.and_then(|()| w.finish_timed())
+            scan.and_then(|()| w.finish())
         };
         let rows = match streamed {
-            Ok((rows, encode)) => {
-                timings.handoff_encode_ms = encode.as_millis();
-                rows
-            }
+            Ok(rows) => rows,
             Err(e) => {
-                // A parquet handoff is written through `AtomicPath` and never appears at
-                // its final name, but the PIN and the raw matrix are written to their final
-                // paths directly, so an aborted stream would leave a truncated file for the
-                // next reader to find. Take the rubble with us.
                 paths.discard();
                 return Err(e);
             }
         };
-        // The metadata and the feature values come from two separate passes over the same
-        // files. Nothing should be able to make them disagree, and if anything does, the
-        // handoff is row-misaligned with every metadata column: refuse rather than train
-        // on it.
-        if let Err(e) = refuse_row_disagreement("the streamed handoff", rows as usize, n) {
-            // Complete, but never handed to a worker: it would stay in the work directory.
+        if let Err(e) = refuse_row_disagreement("the entrapment handoff", rows as usize, n) {
             paths.discard();
             return Err(e);
         }
         info!(
-            path = %paths.handoff,
+            path = %paths.inp,
             rows,
             features = feat_names.len(),
             elapsed_ms = t_features.elapsed().as_millis() as u64,
-            encode_ms = timings.handoff_encode_ms as u64,
-            "rescore: streamed the competed features into the sidecar handoff \
+            "rescore: streamed the competed features into the entrapment handoff \
              (no engine-side feature matrix)"
         );
-        prewritten = Some(paths);
-    } else {
-        let extra_slices: Option<Vec<&[f32]>> = ctx_feats.as_ref().map(|cf| cf.all_slices());
-        let feats = load_feature_matrix_with_extra(
-            p.competed,
+        prewritten_entrapment = Some(paths);
+    } else if few_decoys || n == 0 {
+        let mut rows_seen = 0usize;
+        for_each_feature_batch_open_with_extra(
+            &tables,
             &disk_feat_names,
-            total_rows,
-            keep_mask.as_deref(),
+            keep_mask.as_ref().map(MaskRef::Bits),
             extra_slices.as_deref(),
+            |b| {
+                let bad_feature = b.first_non_finite();
+                if bad_feature.is_some()
+                    || bad_scalar.is_some_and(|scalar_row| scalar_row < b.first_row + b.rows)
+                {
+                    bail_non_finite(bad_feature, bad_scalar, &feat_names)?;
+                }
+                rows_seen += b.rows;
+                Ok(())
+            },
         )?;
-        // Same guard as the streamed path's: the feature pass and the metadata pass are
-        // separate reads of the same files and only this comparison ties them together.
+        refuse_row_disagreement("the feature stream", rows_seen, n)?;
+        bail_non_finite(None, bad_scalar, &feat_names)?;
+    } else {
+        let feats = load_feature_matrix_validated_open_extra(
+            &tables,
+            &disk_feat_names,
+            &feat_names,
+            total_rows,
+            keep_mask.as_ref().map(MaskRef::Bits),
+            extra_slices.as_deref(),
+            bad_scalar,
+        )?;
         refuse_row_disagreement("the feature matrix", feats.rows(), n)?;
-        let bad_feature = feats
-            .find_non_finite()
-            .map(|(row, col)| (row, col, feats.row(row)[col]));
-        bail_non_finite(bad_feature, bad_scalar, &feat_names)?;
+        bail_non_finite(None, bad_scalar, &feat_names)?;
         feats_slot = Some(feats);
     }
     timings.features_ms = t_features.elapsed().as_millis();
@@ -852,7 +1310,16 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
             ("feats", feats_slot.as_ref().map_or(0, |f| f.bytes())),
             (
                 "metadata_columns",
-                meta_bytes(&cid, &is_decoy, &pform, &protein),
+                live_meta_bytes(
+                    &is_decoy_slot,
+                    &base_slot,
+                    &prelim_slot,
+                    &pin_meta_slot,
+                    &entrapment_protein,
+                    &entrapment_cid,
+                    &entrapment_flags,
+                    &keep_mask,
+                ) as usize,
             ),
         ],
     );
@@ -863,12 +1330,9 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         "rescore: loaded competed PSMs"
     );
 
-    // Track the path actually taken so the report reflects reality rather than a
-    // hardcoded label, and pick the null the q-values are computed against.
     let mut classifier_used = "native_tda";
     let mut model_identity = "native-percolator-lite-v1".to_string();
     let mut qmode = QMode::Decoy;
-    // The `MUMDIA_NN_*` knobs the NN worker inherited, when it ran (see `inherited_nn_env`).
     let mut nn_env: Option<std::collections::BTreeMap<String, String>> = None;
 
     let mut scores = if n == 0 {
@@ -884,20 +1348,74 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         );
         classifier_used = "prelim_score_few_decoys";
         model_identity = "prelim-score".to_string();
-        prelim.clone()
+        prelim_slot
+            .as_ref()
+            .expect("prelim kept for few_decoys")
+            .clone()
     } else {
+        let fallback_native = |feats_slot: &mut Option<FeatureMatrix>,
+                               is_decoy_slot: &Option<Vec<bool>>,
+                               base_slot: &Option<Vec<u32>>,
+                               prelim_slot: &Option<Vec<f64>>,
+                               pin_meta_slot: &Option<PinHandoffMeta>,
+                               entrapment_protein: &Option<InternedStr>,
+                               entrapment_cid: &Option<Vec<u32>>,
+                               entrapment_flags: &Option<(Vec<bool>, Vec<bool>)>|
+         -> Result<Vec<f64>> {
+            if feats_slot.is_none() {
+                let meta_now = live_meta_bytes(
+                    is_decoy_slot,
+                    base_slot,
+                    prelim_slot,
+                    pin_meta_slot,
+                    entrapment_protein,
+                    entrapment_cid,
+                    entrapment_flags,
+                    &keep_mask,
+                );
+                check_feature_matrix_ceiling(
+                    total_rows,
+                    feat_names.len(),
+                    p.cfg,
+                    native_tda_peak_multiplier(p.cfg.folds),
+                    RescorerKind::NativeTda,
+                    meta_now,
+                )?;
+                let feats = load_feature_matrix_validated_open_extra(
+                    &tables,
+                    &disk_feat_names,
+                    &feat_names,
+                    total_rows,
+                    keep_mask.as_ref().map(MaskRef::Bits),
+                    extra_slices.as_deref(),
+                    bad_scalar,
+                )?;
+                refuse_row_disagreement("the feature matrix", feats.rows(), n)?;
+                bail_non_finite(None, bad_scalar, &feat_names)?;
+                *feats_slot = Some(feats);
+            }
+            Ok(native_scores(
+                &p,
+                kept_matrix(feats_slot),
+                is_decoy_slot
+                    .as_deref()
+                    .expect("is_decoy retained on !strict"),
+                base_slot.as_deref().expect("base retained on !strict"),
+                prelim_slot.as_deref().expect("prelim retained on !strict"),
+            ))
+        };
         match p.cfg.classifier {
             RescorerKind::Mokapot => match run_pin_sidecar(
                 &p,
                 "mokapot_worker.py",
                 &feat_names,
-                &cid,
-                &is_decoy,
-                &pform,
-                &protein,
-                &mz,
+                n,
+                &mut is_decoy_slot,
+                &mut base_slot,
+                &mut prelim_slot,
+                &mut pin_meta_slot,
                 &mut feats_slot,
-                &base,
+                stream_to_handoff,
                 prewritten.take(),
             ) {
                 Ok(s) => {
@@ -914,20 +1432,29 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
                         &format!("Mokapot sidecar failed ({e})"),
                         "falling back to native_tda",
                     )?;
-                    native_scores(&p, kept_matrix(&feats_slot), &is_decoy, &base, &prelim)
+                    fallback_native(
+                        &mut feats_slot,
+                        &is_decoy_slot,
+                        &base_slot,
+                        &prelim_slot,
+                        &pin_meta_slot,
+                        &entrapment_protein,
+                        &entrapment_cid,
+                        &entrapment_flags,
+                    )?
                 }
             },
             RescorerKind::NnTorch => match run_pin_sidecar(
                 &p,
                 "nn_rescore_worker.py",
                 &feat_names,
-                &cid,
-                &is_decoy,
-                &pform,
-                &protein,
-                &mz,
+                n,
+                &mut is_decoy_slot,
+                &mut base_slot,
+                &mut prelim_slot,
+                &mut pin_meta_slot,
                 &mut feats_slot,
-                &base,
+                stream_to_handoff,
                 prewritten.take(),
             ) {
                 Ok(s) => {
@@ -953,7 +1480,10 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
                     );
                     classifier_used = "prelim_score_no_training_signal";
                     model_identity = "prelim-score".to_string();
-                    prelim.clone()
+                    match prelim_slot.as_ref() {
+                        Some(pl) => pl.clone(),
+                        None => load_kept_prelim_open(&tables, uncut_rows, n, keep_mask.as_ref())?,
+                    }
                 }
                 Err(e) => {
                     strict_or_warn(
@@ -961,14 +1491,33 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
                         &format!("NnTorch sidecar failed ({e})"),
                         "falling back to native_tda",
                     )?;
-                    native_scores(&p, kept_matrix(&feats_slot), &is_decoy, &base, &prelim)
+                    fallback_native(
+                        &mut feats_slot,
+                        &is_decoy_slot,
+                        &base_slot,
+                        &prelim_slot,
+                        &pin_meta_slot,
+                        &entrapment_protein,
+                        &entrapment_cid,
+                        &entrapment_flags,
+                    )?
                 }
             },
-            RescorerKind::NativeTda => {
-                native_scores(&p, kept_matrix(&feats_slot), &is_decoy, &base, &prelim)
-            }
+            RescorerKind::NativeTda => native_scores(
+                &p,
+                kept_matrix(&feats_slot),
+                is_decoy_slot.as_deref().expect("is_decoy live"),
+                base_slot.as_deref().expect("base live"),
+                prelim_slot.as_deref().expect("prelim live"),
+            ),
             RescorerKind::Entrapment => {
-                let n_ent = is_entrapment.iter().filter(|&&b| b).count();
+                let n_ent = entrapment_flags
+                    .as_ref()
+                    .expect("entrapment flags computed in Pass 1b")
+                    .0
+                    .iter()
+                    .filter(|&&b| b)
+                    .count();
                 if p.cfg.entrapment_marker.is_none() || n_ent == 0 {
                     strict_or_warn(
                         p.cfg.strict,
@@ -980,16 +1529,27 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
                         ),
                         "falling back to native_tda",
                     )?;
-                    native_scores(&p, kept_matrix(&feats_slot), &is_decoy, &base, &prelim)
+                    native_scores(
+                        &p,
+                        kept_matrix(&feats_slot),
+                        is_decoy_slot.as_deref().expect("is_decoy live"),
+                        base_slot.as_deref().expect("base live"),
+                        prelim_slot.as_deref().expect("prelim live"),
+                    )
                 } else if p.cfg.python.is_some() {
                     match run_entrapment_gbm(
                         &p,
                         &feat_names,
-                        &cid,
-                        &base,
-                        &is_entrapment,
-                        &is_decoy,
-                        kept_matrix(&feats_slot),
+                        n,
+                        &mut entrapment_cid,
+                        &mut base_slot,
+                        &mut is_decoy_slot,
+                        &mut prelim_slot,
+                        &mut entrapment_protein,
+                        &mut entrapment_flags,
+                        &mut feats_slot,
+                        stream_entrapment,
+                        prewritten_entrapment.take(),
                     ) {
                         Ok(s) => {
                             info!(
@@ -1009,19 +1569,18 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
                                 "using native linear entrapment fallback",
                             )?;
                             classifier_used = "entrapment_native";
-                            // `is_decoy`, not `is_entrapment`: the negative class for
-                            // TRAINING is the in-silico decoy population, exactly as on
-                            // every other classifier path. Entrapment is the evaluation
-                            // null and must stay held out -- training on it makes the
-                            // leak estimate a measure of the fit rather than of the FDR.
-                            // Passing `is_entrapment` here also inverted the semantics of
-                            // `percolator_lite`'s positive set, which selects on
-                            // `is_decoy == false`: every entrapment row with a low
-                            // internal q was recruited as a POSITIVE training example and
-                            // counted as a target inside the loop's own q estimate.
                             model_identity = "native-percolator-lite-entrapment-v1".to_string();
                             qmode = QMode::Entrapment;
-                            native_scores(&p, kept_matrix(&feats_slot), &is_decoy, &base, &prelim)
+                            fallback_native(
+                                &mut feats_slot,
+                                &is_decoy_slot,
+                                &base_slot,
+                                &prelim_slot,
+                                &pin_meta_slot,
+                                &entrapment_protein,
+                                &entrapment_cid,
+                                &entrapment_flags,
+                            )?
                         }
                     }
                 } else {
@@ -1032,11 +1591,19 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
                     classifier_used = "entrapment_native";
                     model_identity = "native-percolator-lite-entrapment-v1".to_string();
                     qmode = QMode::Entrapment;
-                    native_scores(&p, kept_matrix(&feats_slot), &is_decoy, &base, &prelim)
+                    native_scores(
+                        &p,
+                        kept_matrix(&feats_slot),
+                        is_decoy_slot.as_deref().expect("is_decoy live"),
+                        base_slot.as_deref().expect("base live"),
+                        prelim_slot.as_deref().expect("prelim live"),
+                    )
                 }
             }
         }
     };
+    drop(feats_slot);
+    drop(pin_meta_slot);
     if let Some((row, score)) = scores
         .iter()
         .enumerate()
@@ -1045,87 +1612,89 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         anyhow::bail!("rescore produced non-finite score at flat row {row}: {score}");
     }
     timings.classifier_ms = t_classifier.elapsed().as_millis();
-    let t_collapse = Instant::now();
 
-    // Top-K per-candidate collapse (#7): keep only the best-scoring peak per
-    // (source, candidate_id), so the rescorer (not the up-front apex pick) selects
-    // the peak and the terminal q-null is exactly one row per candidate. Promoting K
-    // peaks therefore does not K-inflate the decoy null. Guarded: at
-    // promote_top_peaks = 1 every candidate has a single peak, `best.len() == n`, and
-    // the whole block is a no-op (byte-identical). Decoys collapse by the identical
-    // rule, so target/decoy exchangeability is preserved. Tie-break: lower peak_rank
-    // then lower row index (deterministic).
-    //
-    // The no-op is now detected before the map is built (`every_candidate_is_unique`):
-    // the map was `with_capacity(n)` over every row, ~9 GB transient at the 258.75M-row
-    // immunopeptidomics pool, to find that no key repeats.
-    if n > 0 && !every_candidate_is_unique(&source, &cid) {
-        let mut best: HashMap<(u32, u32), usize> = HashMap::with_capacity(n);
-        for i in 0..n {
-            let key = (source[i], cid[i]);
-            match best.get(&key) {
-                Some(&j) => {
-                    let better = scores[i] > scores[j]
-                        || (scores[i] == scores[j] && (peak_rank[i], i) < (peak_rank[j], j));
-                    if better {
-                        best.insert(key, i);
-                    }
-                }
-                None => {
-                    best.insert(key, i);
-                }
+    // Phase 3: load deferred post-classifier metadata for kept rows only (Python and the
+    // feature matrix are both gone). `precursor_mz` is loaded only when shadow demotion runs.
+    let need_mz = p.cfg.shadow_min_shared > 0 && p.shadow.is_some();
+    let need_label_base_prelim =
+        is_decoy_slot.is_none() || base_slot.is_none() || prelim_slot.is_none();
+    let t_post_meta = Instant::now();
+    let post = load_post_meta_open(
+        &tables,
+        uncut_rows,
+        n,
+        keep_mask.as_ref(),
+        PostMetaNeed {
+            cid: entrapment_cid.is_none(),
+            protein: entrapment_protein.is_none(),
+            label_base_prelim: need_label_base_prelim,
+            mz: need_mz,
+        },
+    )?;
+    if let Some(l) = post.bad_label {
+        anyhow::bail!("unknown PSM label {l:?}; expected \"target\" or \"decoy\"");
+    }
+    info!(
+        post_meta_ms = t_post_meta.elapsed().as_millis() as u64,
+        kept = n,
+        "rescore: loaded post-classifier metadata"
+    );
+    let mut cid = entrapment_cid.unwrap_or_else(|| post.cid.expect("requested cid"));
+    let mut charge = post.charge;
+    let mut peak_rank = post.peak_rank;
+    let mut apex_rt = post.apex_rt;
+    let mut pform = post.pform;
+    let mut protein =
+        entrapment_protein.unwrap_or_else(|| post.protein.expect("requested protein"));
+    let mut is_decoy = is_decoy_slot.unwrap_or_else(|| post.is_decoy.expect("requested is_decoy"));
+    let mut base = base_slot.unwrap_or_else(|| post.base.expect("requested base"));
+    let mut prelim = prelim_slot.unwrap_or_else(|| post.prelim.expect("requested prelim"));
+    let mut mz = post.mz;
+    let mut source = SourceRuns::from_files(&file_rows, source_of, keep_mask.as_ref());
+
+    let t_collapse = Instant::now();
+    let mut final_mask: Option<KeepMask> = keep_mask;
+    if n > 0 && !every_candidate_is_unique_runs(&source, &cid) {
+        if let Some(keep) = collapse_best_peaks(&source, &cid, &scores, &peak_rank) {
+            pform.compact_in_place(&keep);
+            protein.compact_in_place(&keep);
+            charge.compact_in_place(&keep);
+            peak_rank.compact_in_place(&keep);
+            source = source.gather_u32(&keep);
+            compact_by_u32(&mut cid, &keep);
+            compact_by_u32(&mut base, &keep);
+            compact_by_u32(&mut prelim, &keep);
+            compact_by_u32(&mut apex_rt, &keep);
+            compact_by_u32(&mut scores, &keep);
+            compact_by_u32(&mut is_decoy, &keep);
+            if let Some((ref mut ent, ref mut real)) = entrapment_flags {
+                compact_by_u32(ent, &keep);
+                compact_by_u32(real, &keep);
             }
-        }
-        if best.len() < n {
-            let mut keep: Vec<usize> = best.into_values().collect();
-            keep.sort_unstable();
-            macro_rules! keep_rows {
-                ($($v:ident),+ $(,)?) => {$(
-                    { let tmp: Vec<_> = keep.iter().map(|&i| $v[i].clone()).collect(); $v = tmp; }
-                )+};
+            if let Some(ref mut mzv) = mz {
+                compact_by_u32(mzv, &keep);
             }
-            // The flat string columns gather their own text rather than cloning one
-            // `String` per kept row.
-            pform = pform.gather(&keep);
-            protein = protein.gather(&keep);
-            keep_rows!(
-                cid,
-                base,
-                charge,
-                prelim,
-                apex_rt,
-                elution_lo,
-                elution_hi,
-                mz,
-                source,
-                scores,
-                peak_rank,
-                is_decoy,
-                is_entrapment,
-                is_real_target
-            );
+            final_mask = Some(match &final_mask {
+                Some(prev) => prev.compose_kept_u32(&keep),
+                None => KeepMask::from_kept_u32(uncut_rows, &keep),
+            });
             n = keep.len();
             info!(kept = n, "rescore: top-K per-candidate best-peak collapse");
         }
     }
     timings.collapse_ms = t_collapse.elapsed().as_millis();
 
-    // Precursor ids: peptidoform + charge interned to dense u32 in first-seen order, like
-    // the protein path. The shadow demotion's first pass and `precursor_q` both group on
-    // them, and nothing but the scores changes in between.
-    let precursor_id: Vec<u32> = {
-        let mut interner: HashMap<(&str, i32), u32> = HashMap::new();
-        let mut ids = Vec::with_capacity(pform.len());
-        for (pf, &z) in pform.iter().zip(charge.iter()) {
-            let next = interner.len() as u32;
-            ids.push(*interner.entry((pf, z)).or_insert(next));
+    let (is_entrapment, is_real_target) = if qmode == QMode::Entrapment {
+        match entrapment_flags {
+            Some(flags) => flags,
+            None => classify_entrapment_interned(p.cfg, &protein, &is_decoy),
         }
-        ids
+    } else {
+        drop(entrapment_flags);
+        (Vec::new(), Vec::new())
     };
 
-    // Shadow demotion (`rescore.shadow_min_shared`, `shadow_demote`), before the q-values
-    // below are computed. Default-on since 2026-10-08, so a standalone rescore without the
-    // library fragments skips it with a warning rather than failing.
+    let mut precursor_id: Option<Vec<u32>> = None;
     if p.cfg.shadow_min_shared > 0 && p.shadow.is_none() {
         tracing::warn!(
             "rescore: shadow demotion skipped: this rescore has no library fragments or \
@@ -1134,15 +1703,18 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         );
     }
     if let (true, Some(inputs)) = (p.cfg.shadow_min_shared > 0, p.shadow.as_ref()) {
+        let prec = build_precursor_id(&pform, &charge);
+        let source_vec = source.to_vec();
+        let peak_rank_vec = peak_rank.to_i32_vec();
         shadow_demote(
             &mut scores,
-            &source,
-            &precursor_id,
+            &source_vec,
+            &prec,
             &cid,
             &base,
             &apex_rt,
-            &mz,
-            &peak_rank,
+            mz.as_deref().expect("mz loaded when shadow active"),
+            &peak_rank_vec,
             &is_decoy,
             &is_entrapment,
             &is_real_target,
@@ -1150,12 +1722,13 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
             p.cfg,
             inputs,
         )?;
+        drop(source_vec);
+        drop(peak_rank_vec);
+        precursor_id = Some(prec);
     }
+    drop(mz);
     let t_q = Instant::now();
 
-    // PSM-level q-values against the selected null. The split form reads the two columns
-    // in place: the pair form made the stage copy them into an `n * 16` byte buffer first,
-    // 4.1 GB at the 258.75M-row immunopeptidomics pool, for one walk into the kernel.
     let psm_q = match qmode {
         QMode::Decoy => target_decoy_q_split(&scores, &is_decoy),
         QMode::Entrapment => entrapment_q(
@@ -1165,12 +1738,6 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
             p.cfg.entrapment_ratio,
         ),
     };
-
-    // Peptide-level q: reduce to best PSM per base peptide, q on that set, map
-    // back. Protein-group q: same over the protein-accession-set string (the MVP
-    // grouping; decoys carry a DECOY_ prefix). Full parsimony/razor is a later
-    // option (docs/12_quant_lfq_align_mbr_report_audit.md). Group score = best
-    // member PSM score.
     let peptide_q = grouped_q(
         &base,
         &scores,
@@ -1180,25 +1747,9 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         qmode,
         p.cfg.entrapment_ratio,
     );
-    // Intern the protein-accession-set strings to dense u32 ids once (first-seen
-    // order) so protein-group grouping runs over integers exactly like the peptide
-    // path, avoiding hashing/cloning ~574k strings per grouped_q lookup. The map is
-    // bijective, so grouping and the resulting per-PSM q-values are unchanged.
-    //
-    // The interner grows with the DISTINCT keys and is not presized: `with_capacity(n)`
-    // would size it by rows, 17.7 GB at the immunopeptidomics pool, for a key set that
-    // is a small fraction of them (69,958 proteins over 879,027 rows on HYE).
-    let protein_id: Vec<u32> = {
-        let mut interner: HashMap<&str, u32> = HashMap::new();
-        let mut ids = Vec::with_capacity(protein.len());
-        for s in protein.iter() {
-            let next = interner.len() as u32;
-            ids.push(*interner.entry(s).or_insert(next));
-        }
-        ids
-    };
+    // `protein` is already dictionary-interned with dense first-appearance `u32` ids.
     let pg_q = grouped_q(
-        &protein_id,
+        protein.ids(),
         &scores,
         &is_decoy,
         &is_entrapment,
@@ -1206,16 +1757,7 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         qmode,
         p.cfg.entrapment_ratio,
     );
-    // Multi-context q-values (docs/11_compete_rescore_fdr.md). The pooled per-PSM q
-    // is `experiment_psm_q`; `run_psm_q` re-runs TDA within each source (run) so a
-    // per-run quant/report gets a real per-run FDR rather than the pooled value;
-    // `precursor_q` groups on peptidoform+charge. `global_q_value` and
-    // `experiment_psm_q` are kept as byte-identical aliases of the pooled q for
-    // backward-compat, and are written from the SAME Arrow array below rather than from
-    // two more copies of the column (see `write_scored_table`).
-    // Per-run PSM q: TDA within each source separately (`per_source_q`). Single-run
-    // (source all-zero) => equals `q_value`. No floats are summed.
-    let run_psm_q = per_source_q(
+    let run_psm_q = per_source_q_runs(
         &source,
         &scores,
         &is_decoy,
@@ -1225,8 +1767,7 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         p.cfg.entrapment_ratio,
         &psm_q,
     );
-    // Precursor-level q: group on peptidoform+charge (`precursor_id`) and run TDA over the
-    // best PSM per precursor.
+    let precursor_id = precursor_id.unwrap_or_else(|| build_precursor_id(&pform, &charge));
     let precursor_q = grouped_q(
         &precursor_id,
         &scores,
@@ -1236,29 +1777,26 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         qmode,
         p.cfg.entrapment_ratio,
     );
+    drop(precursor_id);
 
-    // Reported IDs: real targets in entrapment mode (spike-in excluded), else all
-    // non-decoy targets.
-    let is_reported: Vec<bool> = match qmode {
-        QMode::Decoy => is_decoy.iter().map(|d| !d).collect(),
-        QMode::Entrapment => is_real_target.clone(),
-    };
-
-    let n_psm_1 = (0..n)
-        .filter(|&i| is_reported[i] && psm_q[i] <= 0.01)
-        .count();
-    let n_pep_1 = count_distinct(&base, |i| is_reported[i] && peptide_q[i] <= 0.01);
-    let n_pg_1 = count_distinct(&protein_id, |i| is_reported[i] && pg_q[i] <= 0.01);
-    let n_prec_1 = count_distinct(&precursor_id, |i| is_reported[i] && precursor_q[i] <= 0.01);
-    // Entrapment leak: spike-in peptides passing the 1% gate. A running check on
-    // FDR validity (should track the reported q if the null is well-modelled).
-    let n_entrap_1 = count_distinct(&base, |i| is_entrapment[i] && peptide_q[i] <= 0.01);
+    let (n_psm_1, n_pep_1, n_pg_1, n_prec_1, n_entrap_1) = fused_1pct_counts(
+        qmode,
+        &is_decoy,
+        &is_entrapment,
+        &is_real_target,
+        &psm_q,
+        &peptide_q,
+        &pg_q,
+        &precursor_q,
+    );
+    drop(is_entrapment);
+    drop(is_real_target);
     timings.q_ms = t_q.elapsed().as_millis();
     let t_write = Instant::now();
 
     let (rows, scored_hash) = write_scored(
         p.out,
-        true,
+        hash_outputs,
         ScoredColumns {
             cid,
             pform,
@@ -1267,8 +1805,11 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
             protein,
             base,
             apex_rt,
-            elution_lo,
-            elution_hi,
+            elution: ElutionSource::StreamedOpen {
+                tables: &tables,
+                uncut_rows,
+                mask: final_mask.as_ref(),
+            },
             scores,
             psm_q,
             peptide_q,
@@ -1335,6 +1876,9 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
     if let Some(sources) = p.sources {
         params["competed_sources"] = json!(sources);
     }
+    if dropped_total > 0 {
+        params["competed_dropped_candidates"] = json!(dropped_total);
+    }
     if let Some(env) = &nn_env {
         params["nn_env"] = json!(env);
     }
@@ -1348,8 +1892,12 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         schema_version: artifact::PSMS_SCORED.1,
         stage: "rescore".to_string(),
         rows,
-        // Computed while the table was written.
-        content_hash: scored_hash.expect("write_scored hashes when asked"),
+        // Computed while the table was written (empty when unhashed bootstrap scratch).
+        content_hash: if hash_outputs {
+            scored_hash.expect("write_scored hashes when asked")
+        } else {
+            String::new()
+        },
         params,
         stats,
         model_identity: Some(model_identity),
@@ -1366,6 +1914,319 @@ pub fn run_hashed(p: RescoreParams) -> Result<Written> {
         "rescore: done"
     );
     Ok(report.written())
+}
+
+/// Per-run top-K best-peak collapse over contiguous non-decreasing `source` runs.
+/// Returns `Some(keep)` (strictly ascending `u32` row indices) only when at least one row drops.
+fn collapse_best_peaks(
+    source: &SourceRuns,
+    cid: &[u32],
+    scores: &[f64],
+    peak_rank: &PeakRankCol,
+) -> Option<Vec<u32>> {
+    use std::collections::hash_map::Entry;
+    let n = scores.len();
+    assert!(
+        n < u32::MAX as usize,
+        "collapse_best_peaks: {n} rows exceeds the u32 row index"
+    );
+    assert!(
+        source.runs_are_non_decreasing(),
+        "collapse_best_peaks: source runs must be non-decreasing"
+    );
+    let mut keep: Vec<u32> = Vec::new();
+    let mut direct: Vec<u32> = Vec::new();
+    let mut touched: Vec<u32> = Vec::new();
+    let mut map: FastMap<u32, u32> = FastMap::default();
+    let is_better = |i: usize, j: usize| -> bool {
+        scores[i] > scores[j]
+            || (scores[i] == scores[j] && (peak_rank.get(i), i) < (peak_rank.get(j), j))
+    };
+    for (_s, lo, hi) in source.iter_runs() {
+        let run_len = hi - lo;
+        if run_len == 0 {
+            continue;
+        }
+        let run_start_in_keep = keep.len();
+        let max_cid = cid[lo..hi].iter().copied().max().unwrap_or(0) as usize;
+        if max_cid < run_len.saturating_mul(4).max(1024) && max_cid < (1 << 28) {
+            if direct.len() <= max_cid {
+                direct.resize(max_cid + 1, u32::MAX);
+            }
+            for (i, &c_val) in cid.iter().enumerate().take(hi).skip(lo) {
+                let c = c_val as usize;
+                let slot = &mut direct[c];
+                if *slot == u32::MAX {
+                    *slot = i as u32;
+                    touched.push(c_val);
+                } else if is_better(i, *slot as usize) {
+                    *slot = i as u32;
+                }
+            }
+            keep.reserve(touched.len());
+            for c in touched.drain(..) {
+                let idx = c as usize;
+                keep.push(direct[idx]);
+                direct[idx] = u32::MAX;
+            }
+        } else {
+            map.clear();
+            let want = (run_len / 2).max(16);
+            if map.capacity() < want {
+                map.reserve(want - map.capacity());
+            }
+            for (i, &c_val) in cid.iter().enumerate().take(hi).skip(lo) {
+                match map.entry(c_val) {
+                    Entry::Vacant(v) => {
+                        v.insert(i as u32);
+                    }
+                    Entry::Occupied(mut o) => {
+                        if is_better(i, *o.get() as usize) {
+                            o.insert(i as u32);
+                        }
+                    }
+                }
+            }
+            keep.extend(map.drain().map(|(_, row)| row));
+        }
+        keep[run_start_in_keep..].sort_unstable();
+    }
+    (keep.len() < n).then_some(keep)
+}
+
+/// Intern `(peptidoform, charge)` pairs into dense `u32` precursor ids using [`FastMap`].
+fn build_precursor_id(pform: &StrCol, charge: &ChargeCol) -> Vec<u32> {
+    match pform {
+        StrCol::Interned(ip) => {
+            let mut interner: FastMap<u64, u32> =
+                FastMap::with_capacity_and_hasher(ip.values().len(), Default::default());
+            let mut ids = Vec::with_capacity(ip.len());
+            for (i, &pid) in ip.ids().iter().enumerate() {
+                let key = (u64::from(pid) << 32) | u64::from(charge.get(i) as u32);
+                let next = interner.len() as u32;
+                ids.push(*interner.entry(key).or_insert(next));
+            }
+            ids
+        }
+        StrCol::Flat(fp) => {
+            let mut interner: FastMap<(&str, i32), u32> =
+                FastMap::with_capacity_and_hasher(fp.len(), Default::default());
+            let mut ids = Vec::with_capacity(fp.len());
+            for i in 0..fp.len() {
+                let next = interner.len() as u32;
+                ids.push(*interner.entry((fp.get(i), charge.get(i))).or_insert(next));
+            }
+            ids
+        }
+    }
+}
+
+/// Single fused parallel pass counting 1% identifications; `grouped_q` assigns `q <= 0.01` to
+/// at most one winning row per distinct key, so no deduplication sets are needed.
+#[allow(clippy::too_many_arguments)]
+fn fused_1pct_counts(
+    qmode: QMode,
+    is_decoy: &[bool],
+    is_entrapment: &[bool],
+    is_real_target: &[bool],
+    psm_q: &[f64],
+    peptide_q: &[f64],
+    pg_q: &[f64],
+    precursor_q: &[f64],
+) -> (usize, usize, usize, usize, usize) {
+    (0..psm_q.len())
+        .into_par_iter()
+        .fold(
+            || (0usize, 0usize, 0usize, 0usize, 0usize),
+            |mut acc, i| {
+                let rep = match qmode {
+                    QMode::Decoy => !is_decoy[i],
+                    QMode::Entrapment => is_real_target[i],
+                };
+                if rep {
+                    acc.0 += usize::from(psm_q[i] <= 0.01);
+                    acc.1 += usize::from(peptide_q[i] <= 0.01);
+                    acc.2 += usize::from(pg_q[i] <= 0.01);
+                    acc.3 += usize::from(precursor_q[i] <= 0.01);
+                }
+                if qmode == QMode::Entrapment && is_entrapment[i] && peptide_q[i] <= 0.01 {
+                    acc.4 += 1;
+                }
+                acc
+            },
+        )
+        .reduce(
+            || (0, 0, 0, 0, 0),
+            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4),
+        )
+}
+
+/// First-pass per-run precursor q-values for [`shadow_demote`].
+/// Uses a direct `target_decoy_q_split` / `entrapment_q` fast path when every
+/// `(source, precursor_id)` pair is unique, and per-run integer numbering or [`FastMap`]
+/// when duplicates exist.
+#[allow(clippy::too_many_arguments)]
+fn shadow_first_pass_q(
+    source: &[u32],
+    precursor_id: &[u32],
+    scores: &[f64],
+    is_decoy: &[bool],
+    is_entrapment: &[bool],
+    is_real_target: &[bool],
+    qmode: QMode,
+    ratio: f64,
+) -> Vec<f64> {
+    let n = scores.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let max_prec = precursor_id.iter().copied().max().unwrap_or(0) as usize;
+    let non_decreasing = source.windows(2).all(|w| w[0] <= w[1]);
+    let bounded =
+        non_decreasing && max_prec < n.saturating_mul(2).max(1024) && max_prec < (1 << 28);
+    let mut has_dups = false;
+    let mut run_precursor: Option<Vec<u32>> = None;
+    if bounded {
+        let mut seen_epoch = vec![0u32; max_prec + 1];
+        let mut lo = 0usize;
+        let mut epoch = 0u32;
+        while lo < n {
+            let s = source[lo];
+            let mut hi = lo + 1;
+            while hi < n && source[hi] == s {
+                hi += 1;
+            }
+            epoch += 1;
+            for &pid in &precursor_id[lo..hi] {
+                let slot = &mut seen_epoch[pid as usize];
+                if *slot == epoch {
+                    has_dups = true;
+                    break;
+                }
+                *slot = epoch;
+            }
+            if has_dups {
+                break;
+            }
+            lo = hi;
+        }
+        if has_dups {
+            seen_epoch.fill(0);
+            let mut seen_id = vec![0u32; max_prec + 1];
+            let mut out = Vec::with_capacity(n);
+            let mut next_id = 0u32;
+            let mut lo = 0usize;
+            let mut epoch = 0u32;
+            while lo < n {
+                let s = source[lo];
+                let mut hi = lo + 1;
+                while hi < n && source[hi] == s {
+                    hi += 1;
+                }
+                epoch += 1;
+                for &pid in &precursor_id[lo..hi] {
+                    let idx = pid as usize;
+                    if seen_epoch[idx] != epoch {
+                        seen_epoch[idx] = epoch;
+                        seen_id[idx] = next_id;
+                        next_id += 1;
+                    }
+                    out.push(seen_id[idx]);
+                }
+                lo = hi;
+            }
+            drop(seen_id);
+            run_precursor = Some(out);
+        }
+        drop(seen_epoch);
+    } else if non_decreasing {
+        let mut seen: FastSet<u32> = FastSet::default();
+        let mut lo = 0usize;
+        while lo < n {
+            let s = source[lo];
+            let mut hi = lo + 1;
+            while hi < n && source[hi] == s {
+                hi += 1;
+            }
+            seen.clear();
+            for &pid in &precursor_id[lo..hi] {
+                if !seen.insert(pid) {
+                    has_dups = true;
+                    break;
+                }
+            }
+            if has_dups {
+                break;
+            }
+            lo = hi;
+        }
+        drop(seen);
+        if has_dups {
+            let mut map: FastMap<u32, u32> = FastMap::default();
+            let mut out = Vec::with_capacity(n);
+            let mut next_id = 0u32;
+            let mut lo = 0usize;
+            while lo < n {
+                let s = source[lo];
+                let mut hi = lo + 1;
+                while hi < n && source[hi] == s {
+                    hi += 1;
+                }
+                map.clear();
+                for &pid in &precursor_id[lo..hi] {
+                    let id = *map.entry(pid).or_insert_with(|| {
+                        let assigned = next_id;
+                        next_id += 1;
+                        assigned
+                    });
+                    out.push(id);
+                }
+                lo = hi;
+            }
+            run_precursor = Some(out);
+        }
+    } else {
+        let mut seen: FastSet<(u32, u32)> =
+            FastSet::with_capacity_and_hasher(n, Default::default());
+        for (&s, &pid) in source.iter().zip(precursor_id) {
+            if !seen.insert((s, pid)) {
+                has_dups = true;
+                break;
+            }
+        }
+        drop(seen);
+        if has_dups {
+            let mut map: FastMap<(u32, u32), u32> =
+                FastMap::with_capacity_and_hasher(n, Default::default());
+            let out: Vec<u32> = source
+                .iter()
+                .zip(precursor_id)
+                .map(|(&s, &pid)| {
+                    let next = map.len() as u32;
+                    *map.entry((s, pid)).or_insert(next)
+                })
+                .collect();
+            run_precursor = Some(out);
+        }
+    }
+    if let Some(rp) = run_precursor {
+        let pq1 = grouped_q(
+            &rp,
+            scores,
+            is_decoy,
+            is_entrapment,
+            is_real_target,
+            qmode,
+            ratio,
+        );
+        drop(rp);
+        pq1
+    } else {
+        match qmode {
+            QMode::Decoy => target_decoy_q_split(scores, is_decoy),
+            QMode::Entrapment => entrapment_q(scores, is_entrapment, is_real_target, ratio),
+        }
+    }
 }
 
 /// Shadow demotion (`rescore.shadow_min_shared`, `stages::shadow`): a first-pass precursor q
@@ -1395,19 +2256,9 @@ fn shadow_demote(
 ) -> Result<()> {
     let t_sh = Instant::now();
     let n = scores.len();
-    let run_precursor: Vec<u32> = {
-        let mut interner: HashMap<(u32, u32), u32> = HashMap::new();
-        source
-            .iter()
-            .zip(precursor_id)
-            .map(|(&s, &k)| {
-                let next = interner.len() as u32;
-                *interner.entry((s, k)).or_insert(next)
-            })
-            .collect()
-    };
-    let pq1 = grouped_q(
-        &run_precursor,
+    let pq1 = shadow_first_pass_q(
+        source,
+        precursor_id,
         scores,
         is_decoy,
         is_entrapment,
@@ -1416,6 +2267,7 @@ fn shadow_demote(
         cfg.entrapment_ratio,
     );
     let accepted: Vec<bool> = (0..n).map(|i| !is_decoy[i] && pq1[i] <= 0.01).collect();
+    drop(pq1);
     let demote = super::shadow::flag(
         &super::shadow::ShadowRows {
             source,
@@ -1465,28 +2317,27 @@ fn shadow_demote(
 }
 
 /// The `psms_scored` columns, in schema order.
-struct ScoredColumns {
+struct ScoredColumns<'a> {
     cid: Vec<u32>,
-    pform: FlatStr,
-    charge: Vec<i32>,
+    pform: StrCol,
+    charge: ChargeCol,
     /// `label`, as the bit every read of it in this stage takes. `validate_labels` (the
     /// check reproduced in `run`) guarantees the column is exactly {"target", "decoy"},
     /// so writing `if decoy {"decoy"} else {"target"}` reproduces the input bytes.
     is_decoy: Vec<bool>,
-    protein: FlatStr,
+    protein: InternedStr,
     base: Vec<u32>,
     apex_rt: Vec<f64>,
-    elution_lo: Vec<f64>,
-    elution_hi: Vec<f64>,
+    elution: ElutionSource<'a>,
     scores: Vec<f64>,
     psm_q: Vec<f64>,
     peptide_q: Vec<f64>,
     pg_q: Vec<f64>,
     prelim: Vec<f64>,
-    source: Vec<u32>,
+    source: SourceRuns,
     run_psm_q: Vec<f64>,
     precursor_q: Vec<f64>,
-    peak_rank: Vec<i32>,
+    peak_rank: PeakRankCol,
 }
 
 /// Write `psms_scored`, sharing the Arrow array behind every column that repeats.
@@ -1558,21 +2409,19 @@ const SCORED_CHUNK_ROWS: usize = 1 << 16;
 
 /// [`write_scored`] without the digest; the tests compare its bytes across constructions.
 #[cfg(test)]
-fn write_scored_table(path: &str, c: ScoredColumns) -> Result<u64> {
+fn write_scored_table(path: &str, c: ScoredColumns<'_>) -> Result<u64> {
     Ok(write_scored(path, false, c)?.0)
 }
 
 /// [`write_scored_table`], hashing the table while it is written when `hash` is set; the
 /// bytes are the same either way.
-fn write_scored(path: &str, hash: bool, c: ScoredColumns) -> Result<(u64, Option<String>)> {
+fn write_scored(path: &str, hash: bool, c: ScoredColumns<'_>) -> Result<(u64, Option<String>)> {
     use arrow::array::{ArrayRef, Int32Array, StringArray, UInt32Array};
     use arrow::record_batch::RecordBatch;
     use std::sync::Arc;
 
     let schema = scored_schema();
     let nrows = c.cid.len();
-    // Every column is sliced at the same `lo..hi` below, so a column that a row gather of
-    // `run` left behind would be written misaligned rather than fail.
     for (name, len) in [
         ("peptidoform", c.pform.len()),
         ("charge", c.charge.len()),
@@ -1580,8 +2429,6 @@ fn write_scored(path: &str, hash: bool, c: ScoredColumns) -> Result<(u64, Option
         ("protein", c.protein.len()),
         ("base_peptide_id", c.base.len()),
         ("apex_rt", c.apex_rt.len()),
-        ("elution_lo", c.elution_lo.len()),
-        ("elution_hi", c.elution_hi.len()),
         ("score", c.scores.len()),
         ("q_value", c.psm_q.len()),
         ("peptide_q_value", c.peptide_q.len()),
@@ -1597,6 +2444,7 @@ fn write_scored(path: &str, hash: bool, c: ScoredColumns) -> Result<(u64, Option
             "rescore: the scored column '{name}' has {len} rows, not {nrows}"
         );
     }
+    let mut elution = ElutionReader::open(c.elution);
     let mut opts = mumdia_io::table::WriteOptions::new();
     if hash {
         opts = opts.content_hash();
@@ -1606,11 +2454,8 @@ fn write_scored(path: &str, hash: bool, c: ScoredColumns) -> Result<(u64, Option
     let mut lo = 0usize;
     loop {
         let hi = (lo + SCORED_CHUNK_ROWS).min(nrows);
-        // `StringArray::from(Vec<String>)` IS `StringArray::from_iter_values` in arrow 59
-        // (`string_array.rs`), so building the same values from the flat columns and from
-        // the label bits produces the identical offsets+values buffers, and therefore the
-        // identical parquet. `the_flat_metadata_columns_write_the_same_scored_parquet`
-        // pins that against the previous `Vec<String>` construction.
+        let (elo_chunk, ehi_chunk) = elution.next_chunk(hi - lo)?;
+        let src_chunk = c.source.fill_range(lo, hi);
         let protein: ArrayRef = Arc::new(StringArray::from_iter_values(c.protein.range(lo, hi)));
         let f = |v: &[f64]| -> ArrayRef {
             Arc::new(Float64Array::from_iter_values(v[lo..hi].iter().copied()))
@@ -1620,7 +2465,7 @@ fn write_scored(path: &str, hash: bool, c: ScoredColumns) -> Result<(u64, Option
             Arc::new(UInt32Array::from_iter_values(c.cid[lo..hi].iter().copied())),
             Arc::new(StringArray::from_iter_values(c.pform.range(lo, hi))),
             Arc::new(Int32Array::from_iter_values(
-                c.charge[lo..hi].iter().copied(),
+                (lo..hi).map(|i| c.charge.get(i)),
             )),
             Arc::new(StringArray::from_iter_values(
                 c.is_decoy[lo..hi]
@@ -1632,8 +2477,8 @@ fn write_scored(path: &str, hash: bool, c: ScoredColumns) -> Result<(u64, Option
                 c.base[lo..hi].iter().copied(),
             )),
             f(&c.apex_rt),
-            f(&c.elution_lo),
-            f(&c.elution_hi),
+            Arc::new(Float64Array::from(elo_chunk)),
+            Arc::new(Float64Array::from(ehi_chunk)),
             f(&c.scores),
             q.clone(),
             f(&c.peptide_q),
@@ -1641,14 +2486,12 @@ fn write_scored(path: &str, hash: bool, c: ScoredColumns) -> Result<(u64, Option
             f(&c.pg_q),
             q.clone(),
             f(&c.prelim),
-            Arc::new(UInt32Array::from_iter_values(
-                c.source[lo..hi].iter().copied(),
-            )),
+            Arc::new(UInt32Array::from(src_chunk)),
             f(&c.run_psm_q),
             q,
             f(&c.precursor_q),
             Arc::new(Int32Array::from_iter_values(
-                c.peak_rank[lo..hi].iter().copied(),
+                (lo..hi).map(|i| c.peak_rank.get(i)),
             )),
         ];
         let batch = RecordBatch::try_new(schema.clone(), arrays)
@@ -1659,6 +2502,7 @@ fn write_scored(path: &str, hash: bool, c: ScoredColumns) -> Result<(u64, Option
             break;
         }
     }
+    elution.finish()?;
     w.close_with_digest()
 }
 
@@ -1677,6 +2521,39 @@ fn preset_names(preset: FeaturePreset) -> Option<Vec<String>> {
     match preset {
         FeaturePreset::All => None,
         FeaturePreset::Compact => Some(parse_feature_list(COMPACT_FEATURES)),
+    }
+}
+
+/// Feature columns for the lightweight `rt_bootstrap` `nn_torch` pass: the 114-column
+/// compact set plus ion-mobility, Q1 families, and the two dominant init-scan columns
+/// (`seed_identified`, `frag_ref_corr_mean_full`), intersected with `available` in schema
+/// order. Returns `None` when the schema is already at or below this subset.
+pub(crate) fn bootstrap_compact_features(available: &[String]) -> Option<Vec<String>> {
+    let mut keep: std::collections::HashSet<String> =
+        parse_feature_list(COMPACT_FEATURES).into_iter().collect();
+    keep.insert("seed_identified".to_string());
+    keep.insert("frag_ref_corr_mean_full".to_string());
+    for &n in super::features::im::NAMES
+        .iter()
+        .chain(super::features::Q1F_FEATURES)
+        .chain(super::features::Q1P_FEATURES)
+        .chain(super::features::Q1D_FEATURES)
+        .chain(super::features::Q1C_FEATURES)
+    {
+        keep.insert(n.to_string());
+    }
+    for n in super::features::q1m_features(true) {
+        keep.insert(n.to_string());
+    }
+    let cols: Vec<String> = available
+        .iter()
+        .filter(|a| keep.contains(a.as_str()))
+        .cloned()
+        .collect();
+    if cols.is_empty() || cols.len() >= available.len() {
+        None
+    } else {
+        Some(cols)
     }
 }
 
@@ -1821,55 +2698,9 @@ fn native_scores(
     })
 }
 
-/// Per-PSM entrapment classification from the protein-accession string. A target
-/// is entrapment when its protein contains `entrapment_marker`, does not contain
-/// `entrapment_exclude` (if set), and does not match any
-/// `entrapment_contaminant_markers` (genuine contaminants inside the spike-in
-/// proteome, e.g. keratins, which are real and so must not be used as negatives).
-/// Everything else non-decoy is a real target. Decoys are neither. Returns
-/// `(is_entrapment, is_real_target)`.
-fn classify_entrapment(
-    cfg: &RescoreConfig,
-    protein: &FlatStr,
-    is_decoy: &[bool],
-) -> (Vec<bool>, Vec<bool>) {
-    let marker = cfg.entrapment_marker.as_deref();
-    let exclude = cfg.entrapment_exclude.as_deref();
-    let contaminants = &cfg.entrapment_contaminant_markers;
-    let n = protein.len();
-    let mut ent = vec![false; n];
-    let mut real = vec![false; n];
-    for i in 0..n {
-        if is_decoy[i] {
-            continue;
-        }
-        let acc = protein.get(i);
-        let is_ent = match marker {
-            Some(m) => {
-                acc.contains(m)
-                    && exclude.is_none_or(|e| !acc.contains(e))
-                    && !contaminants.iter().any(|c| acc.contains(c.as_str()))
-            }
-            None => false,
-        };
-        ent[i] = is_ent;
-        real[i] = !is_ent;
-    }
-    (ent, real)
-}
-
 /// The per-source PSM q column: the pooled kernel (`qmode`) re-run within each source,
 /// scattered back to the rows.
-///
-/// The rows of one source are one contiguous run whenever `source` does not decrease,
-/// which is how the stage concatenates its inputs, so each source's rows are a slice and
-/// the kernel reads them in place. The previous form collected one row-index vector per
-/// source (8 bytes per row, all alive at once) and copied the scores and labels out
-/// through them; the slice holds the same rows in the same order, so the kernel sees the
-/// same input and returns the same q. With a single source the input IS the pooled one,
-/// and `pooled` (the kernel's output on it) is returned as is. `run` refuses input sources
-/// that decrease and both of its row gathers keep the row order, so a `source` that
-/// decreases here is a bug, and it panics rather than return a wrong per-run q.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn per_source_q(
     source: &[u32],
@@ -1919,88 +2750,32 @@ fn per_source_q(
 /// the map the collapse builds takes ~35 bytes per row. `false` whenever that cannot
 /// decide: a source that decreases, or a repeated pair, sends the caller to the map, which
 /// is exact in every case.
+#[cfg(test)]
 fn every_candidate_is_unique(source: &[u32], cid: &[u32]) -> bool {
-    if source.windows(2).any(|w| w[1] < w[0]) {
-        return false;
-    }
-    let Some(&max) = cid.iter().max() else {
-        return true;
-    };
-    let mut current = source.first().copied();
-    if max > UNIQUE_BITSET_MAX_ID {
-        // Ids far above any library (one row with id `u32::MAX` asked for 512 MiB of
-        // bitset): a set of the ids seen, which is bounded by the rows instead.
-        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        for (&s, &c) in source.iter().zip(cid) {
-            if Some(s) != current {
-                seen.clear();
-                current = Some(s);
-            }
-            if !seen.insert(c) {
-                return false;
-            }
-        }
-        return true;
-    }
-    let mut seen = vec![0u64; max as usize / 64 + 1];
-    for (&s, &c) in source.iter().zip(cid) {
-        if Some(s) != current {
-            seen.fill(0);
-            current = Some(s);
-        }
-        let (word, bit) = (c as usize / 64, 1u64 << (c % 64));
-        if seen[word] & bit != 0 {
-            return false;
-        }
-        seen[word] |= bit;
-    }
-    true
+    every_candidate_is_unique_runs(&SourceRuns::from_slice(source), cid)
 }
 
-/// Largest candidate id [`every_candidate_is_unique`] spends a bit on: 2^28 ids are 32 MiB,
+/// Largest candidate id [`every_candidate_is_unique_runs`] spends a bit on: 2^28 ids are 32 MiB,
 /// above the largest library searched (203M precursors).
 const UNIQUE_BITSET_MAX_ID: u32 = (1 << 28) - 1;
-
-/// A group's winning row: its score, the three label bits it carries into the q kernel,
-/// and the flat row index the q is written back to.
-type GroupBest = (f64, bool, bool, bool, usize);
 
 /// Group ids as a dense `0..span` range, so the reduction below can index an array
 /// instead of hashing.
 ///
-/// `protein_id` and `precursor_id` arrive dense already (both were interned in `run`
-/// immediately before the call), so their span IS their group count and they always take
-/// the direct arm. `base_peptide_id` is dense over the LIBRARY, not over the competed
-/// rows: at 203M precursors an array indexed by it would be gigabytes for a few million
-/// rows. So index directly while the span is no larger than the row count, and otherwise
-/// intern, which costs one hash per row but bounds the array by the number of groups. The
-/// interning is a permutation of the group labels, and the reduction's result does not
-/// depend on which integer names a group, so the two arms agree row for row
-/// (`grouped_q_is_the_same_on_a_dense_and_a_sparse_key_space`).
-///
-/// The gate is `span <= n`, not a multiple of it, because the array is 24 bytes per SLOT
-/// and the alternative is not free but is bounded by the ROW count. At n rows the direct
-/// arm costs `24 * span`; the interning arm costs `4n` for the ids plus `24k` for the k
-/// distinct groups (k <= n), with its own `HashMap<u32, u32>` (9 bytes per bucket over
-/// next_pow2(8n/7) buckets, about 18n) live only while it runs -- so at most about 28n
-/// bytes, and at the six-run Astral pool (n = 3,133,636) 76 MB against the direct arm's
-/// 24 * span. The two cross at span ~ 1.2n. An earlier `4n` gate admitted span up to
-/// 12.5M there, i.e. 301 MB, which is worse than both the interning arm AND the
-/// `HashMap<u32, GroupBest>` this rewrite replaced (4,194,304 buckets x 33 bytes = 138 MB)
-/// -- and `base_peptide_id` against a 6-12M base-peptide library lands precisely in that
-/// band. Under `span <= n` the direct arm is at most 24n, which is inside the interning
-/// arm's own bound and saves it one hash per row.
+/// With 4-byte `u32` slots in [`grouped_q`], direct indexing costs `4 * span` bytes while the
+/// sparse [`FastMap`] interning arm costs `4n` plus the map itself (~`22n`). The `span <= 4n`
+/// gate keeps the direct array below the interning cost (and `.max(1024)` avoids hashing
+/// tiny key spaces).
 fn dense_group_ids(keys: &[u32]) -> (std::borrow::Cow<'_, [u32]>, usize) {
     let Some(&max) = keys.iter().max() else {
         return (std::borrow::Cow::Borrowed(keys), 0);
     };
     let span = max as usize + 1;
-    // `.max(1024)` so a handful of rows with a scattered key space does not build a hash
-    // table to save 24 KB.
-    if span <= keys.len().max(1024) {
+    if span <= keys.len().saturating_mul(4).max(1024) {
         return (std::borrow::Cow::Borrowed(keys), span);
     }
-    let mut interner: HashMap<u32, u32> = HashMap::with_capacity(keys.len().min(span));
+    let mut interner: FastMap<u32, u32> =
+        FastMap::with_capacity_and_hasher(keys.len().min(span), Default::default());
     let ids: Vec<u32> = keys
         .iter()
         .map(|&k| {
@@ -2016,11 +2791,9 @@ fn dense_group_ids(keys: &[u32]) -> (std::borrow::Cow<'_, [u32]>, usize) {
 /// the selected null, and map back to a per-PSM vector. Mirrors the PSM-level
 /// logic for peptide- and protein-group-level q.
 ///
-/// The reduction indexes a `Vec<Option<GroupBest>>` rather than hashing, because two of
-/// the three calls have a group count close to the row count and were building the
-/// largest hash table in the stage to reproduce their own input: measured on
-/// out_hye/psms_competed.parquet, 746,772 distinct `base_peptide_id` and 879,018 distinct
-/// (peptidoform, charge) over 879,027 rows, against 69,958 distinct proteins.
+/// Stores a compact 4-byte winning row index (`u32::MAX` sentinel) per dense group slot,
+/// drops `ids` before compacting `best_row` in place, and never indexes `is_entrapment` or
+/// `is_real` under [`QMode::Decoy`].
 pub(crate) fn grouped_q(
     keys: &[u32],
     scores: &[f64],
@@ -2031,188 +2804,432 @@ pub(crate) fn grouped_q(
     ratio: f64,
 ) -> Vec<f64> {
     let n = scores.len();
+    assert!(
+        n < u32::MAX as usize,
+        "grouped_q: {n} rows exceeds the u32 row index"
+    );
     let (ids, span) = dense_group_ids(keys);
-    // Keep the winning row index with each picked group. Exact target/null score
-    // ties go to the active null (decoy or entrapment) so input row order cannot
-    // make the accepted set anti-conservative.
-    let mut best: Vec<Option<GroupBest>> = vec![None; span];
-    // Counted here rather than recovered from the collect below, so `picked` can be sized
-    // exactly: see the comment on its allocation.
-    let mut n_groups = 0usize;
+    let mut best_row: Vec<u32> = vec![u32::MAX; span];
     for i in 0..n {
-        // In entrapment mode the in-silico decoys are not the null, so they must not
-        // compete for the group. A target and its paired decoy SHARE `base_peptide_id`
-        // by construction (`make_reverse_decoys.py` and the native `peptidoforms.rs`
-        // both copy it), so a decoy that outscored its target
-        // won the group -- and its tuple is `is_entrapment = false, is_real = false`, so
-        // it counted toward neither the entrapment nor the real population and the group
-        // vanished from the analysis entirely, while the real target was assigned 1.0.
-        // Both `target_peptides_at_1pct` and the entrapment leak metric are computed
-        // from this q, so the FDR-validity instrument was measured on a population that
-        // decoys had partially deleted, and the leak count was under-reported.
-        // Skipped rows keep the default 1.0 below, which is right: a decoy has no
-        // meaningful entrapment-calibrated group q.
         if matches!(qmode, QMode::Entrapment) && is_decoy[i] {
             continue;
         }
-        // `get_or_insert` is `HashMap::entry(..).or_insert(..)`: the placeholder score is
-        // NEG_INFINITY, so the comparison below promotes the first row of a group unless
-        // its own score is NEG_INFINITY or NaN, in which case the tuple already holds
-        // that row's flags and index and is left alone. Same arithmetic, same outcome.
-        let slot = &mut best[ids[i] as usize];
-        n_groups += usize::from(slot.is_none());
-        let e = slot.get_or_insert((
-            f64::NEG_INFINITY,
-            is_decoy[i],
-            is_entrapment[i],
-            is_real[i],
-            i,
-        ));
-        let incoming_null = match qmode {
-            QMode::Decoy => is_decoy[i],
-            QMode::Entrapment => is_entrapment[i],
-        };
-        let current_null = match qmode {
-            QMode::Decoy => e.1,
-            QMode::Entrapment => e.2,
-        };
-        if scores[i] > e.0 || (scores[i] == e.0 && incoming_null && !current_null) {
-            *e = (scores[i], is_decoy[i], is_entrapment[i], is_real[i], i);
+        let slot = &mut best_row[ids[i] as usize];
+        if *slot == u32::MAX {
+            *slot = i as u32;
+        } else {
+            let prev = *slot as usize;
+            // Exact bit-for-bit match to the old `(NEG_INFINITY, ...)` placeholder:
+            // when the first row had NaN, `e.0` remained `NEG_INFINITY`.
+            let prev_s = if scores[prev].is_nan() {
+                f64::NEG_INFINITY
+            } else {
+                scores[prev]
+            };
+            let s = scores[i];
+            let incoming_null = match qmode {
+                QMode::Decoy => is_decoy[i],
+                QMode::Entrapment => is_entrapment[i],
+            };
+            let current_null = match qmode {
+                QMode::Decoy => is_decoy[prev],
+                QMode::Entrapment => is_entrapment[prev],
+            };
+            if s > prev_s || (s == prev_s && incoming_null && !current_null) {
+                *slot = i as u32;
+            }
         }
     }
-    // The picked groups, in ascending key order. The hash version read them out of
-    // `HashMap::keys()` and then probed the map four more times per group; this walk is
-    // one pass, and it also removes a dependency on `HashMap` iteration order, which the
-    // project bans even where it is harmless (it was harmless: a group's q depends only
-    // on the multiset of (score, is_null), because every member of a tied block is
-    // assigned the same qmin and the totals are order-free).
-    //
-    // `with_capacity(n_groups)` + `extend`, NOT `collect`. `Flatten`'s `size_hint` lower
-    // bound is 0 -- `Option<T>` is not a `ConstSizeIntoIterator`, only arrays are -- so
-    // `collect` grows from nothing by doubling and lands on next_pow2(n_groups) slots:
-    // verified with rustc -O, `len = 3,133,636` gave `capacity = 4,194,304`, 100.7 MB of
-    // allocation for 75.2 MB of groups, and the final doubling holds the 50.3 MB
-    // predecessor as well while `best` is still owned by the `IntoIter`. That made the
-    // COLLECT the peak of this function (226 MB at the Astral pool, 882 MB at 11.6M rows)
-    // rather than the kernel call below. Sized exactly it is 75.2 + 75.2 = 150 MB there,
-    // and the peak moves back to the kernel.
-    let mut picked: Vec<GroupBest> = Vec::with_capacity(n_groups);
-    picked.extend(best.into_iter().flatten());
-    debug_assert_eq!(picked.len(), n_groups);
+    drop(ids);
+    best_row.retain(|&r| r != u32::MAX);
+    best_row.shrink_to_fit();
     let qv = match qmode {
-        // Read in place, not through an `n_groups * 16` byte pair buffer.
-        QMode::Decoy => target_decoy_q_by(picked.len(), |k| (picked[k].0, picked[k].1)),
-        QMode::Entrapment => {
-            let sc: Vec<f64> = picked.iter().map(|g| g.0).collect();
-            let e: Vec<bool> = picked.iter().map(|g| g.2).collect();
-            let r: Vec<bool> = picked.iter().map(|g| g.3).collect();
-            entrapment_q(&sc, &e, &r, ratio)
-        }
+        QMode::Decoy => target_decoy_q_by(best_row.len(), |k| {
+            let r = best_row[k] as usize;
+            (scores[r], is_decoy[r])
+        }),
+        QMode::Entrapment => entrapment_q_by(best_row.len(), ratio, |k| {
+            let r = best_row[k] as usize;
+            (scores[r], is_entrapment[r], is_real[r])
+        }),
     };
-    // Assign the group q ONLY to the picked winning row of each group. A
-    // losing sibling (a lower-scoring charge/mod variant, which may itself be a
-    // false target) must not inherit the winner's low q; it gets 1.0. The
-    // report/counts dedup by key on the winner, so peptide/PG counts are
-    // unchanged, but per-PSM peptide_q/pg_q no longer propagate to losers.
     let mut out = vec![1.0f64; n];
-    for (g, q) in picked.iter().zip(qv) {
-        out[g.4] = q;
+    for (&r, q) in best_row.iter().zip(qv) {
+        out[r as usize] = q;
     }
     out
 }
 
-/// Run the entrapment GBM sidecar: write a Parquet of features + meta columns,
-/// invoke `entrapment_worker.py`, read back candidate_id + score. Positives are
-/// real targets, negatives are spike-in (entrapment) targets; the worker fits a
-/// gradient-boosted classifier out-of-fold by base peptide (the positional-CLI
-/// file contract in docs/13_sidecars.md, as for the MS2PIP/DeepLC/Mokapot
-/// sidecars).
-#[allow(clippy::too_many_arguments)]
-fn run_entrapment_gbm(
-    p: &RescoreParams,
-    feat_names: &[String],
+/// Chunk size for streaming or chunked entrapment Parquet handoff batches (`65_536` rows).
+const ENTRAPMENT_BATCH_ROWS: usize = SCORED_CHUNK_ROWS;
+
+struct EntrapmentPaths {
+    inp: String,
+    outp: String,
+}
+
+impl EntrapmentPaths {
+    fn new(p: &RescoreParams) -> EntrapmentPaths {
+        std::fs::create_dir_all(p.work_dir).ok();
+        let named = |tag: &str| EntrapmentPaths {
+            inp: format!("{}/entrapment_in_{tag}.parquet", p.work_dir),
+            outp: format!("{}/entrapment_out_{tag}.parquet", p.work_dir),
+        };
+        let taken = |paths: &EntrapmentPaths| {
+            std::path::Path::new(&paths.inp).exists() || std::path::Path::new(&paths.outp).exists()
+        };
+        let mut paths = named(&invocation_tag(p.out));
+        for _ in 0..8 {
+            if !taken(&paths) {
+                break;
+            }
+            paths = named(&invocation_tag(p.out));
+        }
+        paths
+    }
+
+    fn discard(&self) {
+        for f in [&self.inp, &self.outp] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+/// Removes entrapment handoff files on drop until [`EntrapmentGuard::keep`] (after spawn).
+struct EntrapmentGuard<'a> {
+    paths: &'a EntrapmentPaths,
+    armed: bool,
+}
+
+impl<'a> EntrapmentGuard<'a> {
+    fn new(paths: &'a EntrapmentPaths) -> EntrapmentGuard<'a> {
+        EntrapmentGuard { paths, armed: true }
+    }
+
+    fn keep(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for EntrapmentGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && !keep_handoff() {
+            self.paths.discard();
+        }
+    }
+}
+
+fn entrapment_schema(feat_names: &[String]) -> std::sync::Arc<arrow::datatypes::Schema> {
+    use arrow::datatypes::{DataType, Field, Schema};
+    use std::sync::Arc;
+    let mut fields = Vec::with_capacity(5 + feat_names.len());
+    fields.push(Field::new("row_id", DataType::UInt32, false));
+    fields.push(Field::new("candidate_id", DataType::UInt32, false));
+    fields.push(Field::new("base_peptide_id", DataType::UInt32, false));
+    fields.push(Field::new("is_entrapment", DataType::Int32, false));
+    fields.push(Field::new("is_decoy", DataType::Int32, false));
+    for name in feat_names {
+        fields.push(Field::new(name, DataType::Float32, false));
+    }
+    Arc::new(Schema::new(fields))
+}
+
+fn entrapment_meta_arrays(
+    start: usize,
+    end: usize,
     cid: &[u32],
     base: &[u32],
     is_entrapment: &[bool],
     is_decoy: &[bool],
-    feats: &FeatureMatrix,
+) -> [arrow::array::ArrayRef; 5] {
+    use arrow::array::{ArrayRef, Int32Array, UInt32Array};
+    use std::sync::Arc;
+    let row_id: ArrayRef = Arc::new(UInt32Array::from_iter_values(
+        (start..end).map(|i| i as u32),
+    ));
+    let cid_arr: ArrayRef = Arc::new(UInt32Array::from_iter_values(
+        cid[start..end].iter().copied(),
+    ));
+    let base_arr: ArrayRef = Arc::new(UInt32Array::from_iter_values(
+        base[start..end].iter().copied(),
+    ));
+    let ent_arr: ArrayRef = Arc::new(Int32Array::from_iter_values(
+        is_entrapment[start..end].iter().map(|&b| i32::from(b)),
+    ));
+    let dec_arr: ArrayRef = Arc::new(Int32Array::from_iter_values(
+        is_decoy[start..end].iter().map(|&b| i32::from(b)),
+    ));
+    [row_id, cid_arr, base_arr, ent_arr, dec_arr]
+}
+
+/// Streaming Parquet writer for `entrapment_worker.py` (`RS-05`).
+/// Exact wire schema: `row_id`, `candidate_id`, `base_peptide_id`, `is_entrapment`, `is_decoy`,
+/// then `feat_names[0..nf]` as `Float32`, with `HANDOFF_ROW_GROUP_ROWS` row groups.
+struct EntrapmentHandoffWriter<'a> {
+    schema: std::sync::Arc<arrow::datatypes::Schema>,
+    writer: mumdia_io::table::BatchWriter,
+    cols: Vec<Vec<f32>>,
+    col_rows: usize,
+    block_start: usize,
+    rows: u64,
+    wrote_any: bool,
+    cid: &'a [u32],
+    base: &'a [u32],
+    is_entrapment: &'a [bool],
+    is_decoy: &'a [bool],
+}
+
+impl<'a> EntrapmentHandoffWriter<'a> {
+    fn new(
+        paths: &EntrapmentPaths,
+        feat_names: &[String],
+        cid: &'a [u32],
+        base: &'a [u32],
+        is_entrapment: &'a [bool],
+        is_decoy: &'a [bool],
+    ) -> Result<EntrapmentHandoffWriter<'a>> {
+        let schema = entrapment_schema(feat_names);
+        let writer = mumdia_io::table::BatchWriter::with_row_group_rows(
+            &paths.inp,
+            schema.clone(),
+            HANDOFF_ROW_GROUP_ROWS,
+        )?;
+        Ok(EntrapmentHandoffWriter {
+            schema,
+            writer,
+            cols: vec![Vec::new(); feat_names.len()],
+            col_rows: 0,
+            block_start: 0,
+            rows: 0,
+            wrote_any: false,
+            cid,
+            base,
+            is_entrapment,
+            is_decoy,
+        })
+    }
+
+    fn push_batch(&mut self, b: &FeatureBatch<'_>) -> Result<()> {
+        let mut lo = 0usize;
+        while lo < b.rows {
+            let take = (ENTRAPMENT_BATCH_ROWS - self.col_rows).min(b.rows - lo);
+            let hi = lo + take;
+            self.cols.par_iter_mut().enumerate().for_each(|(j, col)| {
+                if col.capacity() == 0 {
+                    col.reserve_exact(ENTRAPMENT_BATCH_ROWS);
+                }
+                b.extend_column(j, lo, hi, col);
+            });
+            self.col_rows += take;
+            self.rows += take as u64;
+            lo = hi;
+            if self.col_rows >= ENTRAPMENT_BATCH_ROWS {
+                self.flush_block()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_block(&mut self) -> Result<()> {
+        use arrow::array::ArrayRef;
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+        if self.col_rows == 0 && self.wrote_any {
+            return Ok(());
+        }
+        let start = self.block_start;
+        let end = start + self.col_rows;
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(5 + self.cols.len());
+        arrays.extend(entrapment_meta_arrays(
+            start,
+            end,
+            self.cid,
+            self.base,
+            self.is_entrapment,
+            self.is_decoy,
+        ));
+        for col in self.cols.iter_mut().map(std::mem::take) {
+            arrays.push(Arc::new(Float32Array::from(col)));
+        }
+        self.writer
+            .write(&RecordBatch::try_new(self.schema.clone(), arrays)?)?;
+        self.col_rows = 0;
+        self.block_start = end;
+        self.wrote_any = true;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<u64> {
+        self.flush_block()?;
+        self.writer.close()
+    }
+
+    fn write_from_matrix(
+        paths: &EntrapmentPaths,
+        feat_names: &[String],
+        cid: &[u32],
+        base: &[u32],
+        is_entrapment: &[bool],
+        is_decoy: &[bool],
+        matrix: &FeatureMatrix,
+    ) -> Result<u64> {
+        use arrow::array::ArrayRef;
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+        let schema = entrapment_schema(feat_names);
+        let mut writer = mumdia_io::table::BatchWriter::with_row_group_rows(
+            &paths.inp,
+            schema.clone(),
+            HANDOFF_ROW_GROUP_ROWS,
+        )?;
+        let n = cid.len();
+        let nf = feat_names.len();
+        let mut start = 0usize;
+        loop {
+            let end = (start + ENTRAPMENT_BATCH_ROWS).min(n);
+            let k = end - start;
+            let cols = transpose_block(matrix.row_slice(start, end), nf, k);
+            let mut arrays: Vec<ArrayRef> = Vec::with_capacity(5 + nf);
+            arrays.extend(entrapment_meta_arrays(
+                start,
+                end,
+                cid,
+                base,
+                is_entrapment,
+                is_decoy,
+            ));
+            for col in cols {
+                arrays.push(Arc::new(Float32Array::from(col)));
+            }
+            writer.write(&RecordBatch::try_new(schema.clone(), arrays)?)?;
+            start = end;
+            if start >= n {
+                break;
+            }
+        }
+        writer.close()
+    }
+}
+
+/// Run the entrapment GBM sidecar: stream or chunk-write a Parquet of meta + `Float32`
+/// features, release `feats` (and Pass 1 metadata when `release_meta_before_spawn`) before
+/// spawning `entrapment_worker.py`, and read back aligned `score`s.
+#[allow(clippy::too_many_arguments)]
+fn run_entrapment_gbm(
+    p: &RescoreParams,
+    feat_names: &[String],
+    n_rows: usize,
+    cid_slot: &mut Option<Vec<u32>>,
+    base_slot: &mut Option<Vec<u32>>,
+    is_decoy_slot: &mut Option<Vec<bool>>,
+    prelim_slot: &mut Option<Vec<f64>>,
+    protein_slot: &mut Option<InternedStr>,
+    flags_slot: &mut Option<(Vec<bool>, Vec<bool>)>,
+    feats: &mut Option<FeatureMatrix>,
+    release_meta_before_spawn: bool,
+    prewritten: Option<EntrapmentPaths>,
 ) -> Result<Vec<f64>> {
     let python = p
         .cfg
         .python
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("classifier=entrapment GBM requires rescore.python"))?;
-    std::fs::create_dir_all(p.work_dir).ok();
-    // Per-invocation names (`invocation_tag`, which a shared MUMDIA_SIDECAR_DIR needs);
-    // see also the note in `sidecar::run_ms2pip`.
-    let tag = invocation_tag(p.out);
-    let inp = format!("{}/entrapment_in_{tag}.parquet", p.work_dir);
-    let outp = format!("{}/entrapment_out_{tag}.parquet", p.work_dir);
+    let paths = match prewritten {
+        Some(paths) => paths,
+        None => {
+            let paths = EntrapmentPaths::new(p);
+            check_sidecar_space(
+                p.work_dir,
+                n_rows,
+                feat_names.len(),
+                HandoffFormat::Parquet,
+                false,
+            )?;
+            let written = (|| {
+                let cid = cid_slot.as_deref().ok_or_else(|| {
+                    anyhow!("rescore: candidate_id released before entrapment handoff")
+                })?;
+                let base = base_slot.as_deref().ok_or_else(|| {
+                    anyhow!("rescore: base_peptide_id released before entrapment handoff")
+                })?;
+                let is_decoy = is_decoy_slot
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("rescore: labels released before entrapment handoff"))?;
+                let (is_entrapment, _) = flags_slot.as_ref().ok_or_else(|| {
+                    anyhow!("rescore: entrapment flags released before entrapment handoff")
+                })?;
+                let matrix = feats.as_ref().ok_or_else(|| {
+                    anyhow!("rescore: feature matrix released before entrapment handoff")
+                })?;
+                EntrapmentHandoffWriter::write_from_matrix(
+                    &paths,
+                    feat_names,
+                    cid,
+                    base,
+                    is_entrapment,
+                    is_decoy,
+                    matrix,
+                )
+            })();
+            if let Err(e) = written {
+                paths.discard();
+                return Err(e);
+            }
+            paths
+        }
+    };
+    let mut unread = EntrapmentGuard::new(&paths);
 
-    let mut cols = vec![
-        // Unique per-row id for score readback: candidate_id repeats across
-        // competed runs, so mapping scores back by candidate_id collides (later
-        // runs overwrite earlier). Map by this flat row index instead.
-        Col::U32("row_id".into(), (0..cid.len()).map(|i| i as u32).collect()),
-        Col::U32("candidate_id".into(), cid.to_vec()),
-        Col::U32("base_peptide_id".into(), base.to_vec()),
-        Col::I32(
-            "is_entrapment".into(),
-            is_entrapment.iter().map(|&b| b as i32).collect(),
-        ),
-        Col::I32(
-            "is_decoy".into(),
-            is_decoy.iter().map(|&b| b as i32).collect(),
-        ),
-    ];
-    // f32, as the matrix holds them: the worker widens every column to f64 on read, so its
-    // input is the same either way, and the f64 table was twice the size.
-    for (fi, name) in feat_names.iter().enumerate() {
-        cols.push(Col::F32(
-            name.clone(),
-            (0..cid.len()).map(|i| feats.row(i)[fi]).collect(),
-        ));
+    // Release the feature matrix (and under `strict=true`, Pass 1 metadata reloaded in
+    // Phase 3) before spawning Python so live Rust heap stays minimal across training.
+    if let Some(bytes) = feats.as_ref().map(|m| m.bytes()) {
+        *feats = None;
+        tracing::info!(
+            released = %human_bytes(bytes as f64),
+            "rescore: released the engine's feature matrix for the entrapment sidecar run"
+        );
     }
-    check_sidecar_space(
-        p.work_dir,
-        cid.len(),
-        feat_names.len(),
-        HandoffFormat::Parquet,
-        false,
-    )?;
-    write_table(&inp, cols)?;
+    if release_meta_before_spawn {
+        *is_decoy_slot = None;
+        *base_slot = None;
+        *prelim_slot = None;
+        *cid_slot = None;
+        *protein_slot = None;
+        *flags_slot = None;
+    }
 
     let script = crate::sidecar::resolve_script(p.script_dir, "entrapment_worker.py");
     let status = std::process::Command::new(python)
         .arg(&script)
-        .arg(&inp)
-        .arg(&outp)
+        .arg(&paths.inp)
+        .arg(&paths.outp)
         .arg(p.cfg.folds.to_string())
         .env("PYTHONUTF8", "1")
         .status()?;
+    unread.keep();
     if !status.success() {
         anyhow::bail!("entrapment worker exited with {status}");
     }
 
-    let t = TableFile::open(&outp)?;
+    let t = TableFile::open(&paths.outp)?;
     let orid = t.u32("row_id")?;
     let osc = t.f64("score")?;
-    let aligned = align_sidecar_scores(&orid, &osc, cid.len(), "entrapment_worker")?;
+    let aligned = align_sidecar_scores(&orid, &osc, n_rows, "entrapment_worker")?;
     drop(t);
-    remove_sidecar_files(&[&inp, &outp], keep_handoff());
+    remove_sidecar_files(&[&paths.inp, &paths.outp], keep_handoff());
     Ok(aligned)
 }
 
 /// The feature matrix, for the paths that read it.
 ///
-/// It is absent in exactly two situations, both of them `rescore.strict` with a PIN
-/// sidecar: it was streamed past (never built) or released once the worker had its own copy
-/// on disk. Strict has no native fallback, so neither situation leaves a reader; every
-/// caller of this function is on a non-strict or native path, where the matrix was built.
+/// It is absent when features were streamed directly into a sidecar handoff (`strict` with
+/// a PIN sidecar), on empty or `few_decoys` pools (validated in a zero-alloc stream), or
+/// after `run_pin_sidecar` released it prior to spawning the worker. Every caller here is
+/// on a native/entrapment path or a `!strict` fallback that reloads on demand first.
 fn kept_matrix(slot: &Option<FeatureMatrix>) -> &FeatureMatrix {
     slot.as_ref().expect(
-        "the feature matrix is absent only under rescore.strict with a sidecar classifier, \
-         which has no native fallback",
+        "the feature matrix must be loaded (or reloaded on non-strict fallback) before calling \
+         kept_matrix",
     )
 }
 
@@ -2290,11 +3307,17 @@ enum HandoffSink {
     Raw(Box<RawHandoff>),
 }
 
-/// The raw handoff's state (`rescore.handoff = raw`): the `.npy` matrix being written, and
-/// the per-feature range the worker's constant-column drop reads instead of a parquet
-/// footer. The metadata parquet and the description are written by `finish`.
+/// Rows buffered by [`RawHandoff::push_row`] before submitting a batch to the writer thread.
+const RAW_PUSH_ROW_BATCH: usize = 4096;
+
+/// The raw handoff's state (`rescore.handoff = raw`): double-buffered `.npy` writer thread
+/// plus per-feature range tracking for the worker's constant-column drop.
+/// `Drop` closes `tx_work` and joins the writer thread so the OS file handle is closed before
+/// any caller calls `remove_file` (required on Windows to avoid sharing violations).
 struct RawHandoff {
-    matrix: std::io::BufWriter<std::fs::File>,
+    tx_work: Option<std::sync::mpsc::SyncSender<(Vec<f32>, usize)>>,
+    rx_free: std::sync::mpsc::Receiver<Vec<f32>>,
+    writer: Option<std::thread::JoinHandle<Result<std::io::BufWriter<std::fs::File>>>>,
     matrix_path: String,
     meta_path: String,
     desc_path: String,
@@ -2307,15 +3330,54 @@ struct RawHandoff {
     /// features before any reaches a handoff, so none should arrive.
     min: Vec<f32>,
     max: Vec<f32>,
-    /// A decoded batch, row-major, and its little-endian bytes; reused.
+    /// Active row-major staging buffer (buffer A); recycled with buffer B via channels.
     block: Vec<f32>,
-    bytes: Vec<u8>,
+    /// Rows currently appended into `block` by `push_row`.
+    row_buf_len: usize,
+}
+
+impl Drop for RawHandoff {
+    fn drop(&mut self) {
+        drop(self.tx_work.take());
+        if let Some(h) = self.writer.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn write_f32_le(
+    matrix: &mut std::io::BufWriter<std::fs::File>,
+    vals: &[f32],
+    be_scratch: &mut Vec<u8>,
+) -> Result<()> {
+    use std::io::Write as _;
+    if vals.is_empty() {
+        return Ok(());
+    }
+    if cfg!(target_endian = "little") {
+        use arrow::datatypes::ToByteSlice as _;
+        matrix.write_all(vals.to_byte_slice())?;
+        return Ok(());
+    }
+    const VALUES: usize = 1 << 14;
+    be_scratch.clear();
+    be_scratch.resize(vals.len() * 4, 0);
+    be_scratch
+        .par_chunks_mut(VALUES * 4)
+        .zip(vals.par_chunks(VALUES))
+        .for_each(|(out, chunk)| {
+            for (o, v) in out.chunks_exact_mut(4).zip(chunk) {
+                o.copy_from_slice(&v.to_le_bytes());
+            }
+        });
+    matrix.write_all(be_scratch)?;
+    Ok(())
 }
 
 /// The format tag and version of a raw handoff's description; the worker refuses any
 /// other.
 const RAW_HANDOFF_FORMAT: &str = "mumdia-raw-f32";
-const RAW_HANDOFF_VERSION: u32 = 1;
+const RAW_HANDOFF_VERSION: u32 = 2;
 
 /// The `.npy` version 1.0 header of a C-order little-endian f32 matrix, padded with spaces
 /// to a multiple of 64 bytes as numpy writes it.
@@ -2364,8 +3426,26 @@ impl RawHandoff {
                 .with_context(|| format!("creating the raw handoff matrix {matrix_path}"))?,
         );
         matrix.write_all(&npy_header(rows, nf))?;
+        let (tx_work, rx_work) = std::sync::mpsc::sync_channel::<(Vec<f32>, usize)>(1);
+        let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<Vec<f32>>(1);
+        let _ = tx_free.send(Vec::new());
+        let writer = std::thread::Builder::new()
+            .name("mumdia-raw-handoff".to_string())
+            .spawn(move || -> Result<std::io::BufWriter<std::fs::File>> {
+                let mut be_scratch = Vec::new();
+                while let Ok((buf, need)) = rx_work.recv() {
+                    write_f32_le(&mut matrix, &buf[..need], &mut be_scratch)?;
+                    if tx_free.send(buf).is_err() {
+                        break;
+                    }
+                }
+                Ok(matrix)
+            })
+            .context("spawning raw handoff writer thread")?;
         Ok(RawHandoff {
-            matrix,
+            tx_work: Some(tx_work),
+            rx_free,
+            writer: Some(writer),
             matrix_path,
             meta_path,
             desc_path: paths.handoff.clone(),
@@ -2374,106 +3454,156 @@ impl RawHandoff {
             min: vec![f32::INFINITY; nf],
             max: vec![f32::NEG_INFINITY; nf],
             block: Vec::new(),
-            bytes: Vec::new(),
+            row_buf_len: 0,
         })
     }
 
-    fn push_row(&mut self, values: &[f32]) -> Result<()> {
-        use std::io::Write as _;
-        for (j, &v) in values[..self.nf].iter().enumerate() {
-            self.min[j] = total_min(self.min[j], v);
-            self.max[j] = total_max(self.max[j], v);
-            self.matrix.write_all(&v.to_le_bytes())?;
+    fn join_writer_err(&mut self) -> anyhow::Error {
+        drop(self.tx_work.take());
+        match self.writer.take() {
+            Some(h) => match h.join() {
+                Ok(Err(e)) => e,
+                Ok(Ok(_)) => anyhow!("raw handoff writer thread closed unexpectedly"),
+                Err(_) => anyhow!("raw handoff writer thread panicked"),
+            },
+            None => anyhow!("raw handoff writer thread already stopped"),
+        }
+    }
+
+    fn submit_block(&mut self, need: usize) -> Result<()> {
+        if need == 0 {
+            return Ok(());
+        }
+        let next_buf = match self.rx_free.recv() {
+            Ok(buf) => buf,
+            Err(_) => return Err(self.join_writer_err()),
+        };
+        let full = std::mem::replace(&mut self.block, next_buf);
+        if self
+            .tx_work
+            .as_ref()
+            .expect("writer channel active")
+            .send((full, need))
+            .is_err()
+        {
+            return Err(self.join_writer_err());
         }
         Ok(())
     }
 
-    /// A decoded batch: its rows row-major into the reused block (in parallel over row
-    /// chunks), each feature's range from its own column (in parallel over features),
-    /// and the block's little-endian bytes into the file: the block itself on a
-    /// little-endian target, a converted copy (in parallel) on any other.
-    fn push_batch(&mut self, b: &FeatureBatch<'_>) -> Result<()> {
-        use std::io::Write as _;
-        let (nf, k) = (self.nf, b.rows);
-        if k == 0 || nf == 0 {
+    fn push_row(&mut self, values: &[f32]) -> Result<()> {
+        if self.nf == 0 {
             return Ok(());
         }
-        self.block.clear();
-        self.block.resize(k * nf, 0.0);
-        b.rows_into(0, &mut self.block);
-        let ranges: Vec<(f32, f32)> = (0..nf)
-            .into_par_iter()
-            .map(|j| {
-                (0..k).fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), r| {
-                    let v = b.value(j, r);
-                    (total_min(lo, v), total_max(hi, v))
-                })
-            })
-            .collect();
+        if self.row_buf_len == 0 {
+            self.block.clear();
+        }
+        let row = &values[..self.nf];
+        for (j, &v) in row.iter().enumerate() {
+            self.min[j] = total_min(self.min[j], v);
+            self.max[j] = total_max(self.max[j], v);
+        }
+        self.block.extend_from_slice(row);
+        self.row_buf_len += 1;
+        if self.row_buf_len >= RAW_PUSH_ROW_BATCH {
+            let need = self.row_buf_len * self.nf;
+            self.row_buf_len = 0;
+            self.submit_block(need)?;
+        }
+        Ok(())
+    }
+
+    /// Single fused parallel pass over a decoded batch: 64x16 cache-tiled transpose,
+    /// `total_min`/`total_max`, and optional early `first_non_finite` validation before
+    /// updating ranges or handing the buffer to the background writer thread.
+    fn push_batch_inner(
+        &mut self,
+        b: &FeatureBatch<'_>,
+        validate: Option<(Option<usize>, &[String])>,
+    ) -> Result<()> {
+        debug_assert_eq!(self.row_buf_len, 0, "do not mix push_row and push_batch");
+        let (nf, k) = (self.nf, b.rows);
+        if k == 0 || nf == 0 {
+            if let Some((bad_scalar, feat_names)) = validate {
+                if bad_scalar.is_some_and(|sr| sr < b.first_row + b.rows) {
+                    bail_non_finite(None, bad_scalar, feat_names)?;
+                }
+            }
+            return Ok(());
+        }
+        let need = k * nf;
+        if self.block.len() < need {
+            self.block.resize(need, 0.0);
+        }
+        let (bad_feature, ranges) =
+            b.transpose_tiled_into(&mut self.block[..need], true, validate.is_some());
+        if let Some((bad_scalar, feat_names)) = validate {
+            if bad_feature.is_some()
+                || bad_scalar.is_some_and(|scalar_row| scalar_row < b.first_row + b.rows)
+            {
+                bail_non_finite(bad_feature, bad_scalar, feat_names)?;
+            }
+        }
         for (j, (lo, hi)) in ranges.into_iter().enumerate() {
             self.min[j] = total_min(self.min[j], lo);
             self.max[j] = total_max(self.max[j], hi);
         }
-        if cfg!(target_endian = "little") {
-            // The block's memory is the file's bytes already.
-            use arrow::datatypes::ToByteSlice as _;
-            self.matrix
-                .write_all(self.block.as_slice().to_byte_slice())?;
-            return Ok(());
-        }
-        const VALUES: usize = 1 << 14;
-        self.bytes.clear();
-        self.bytes.resize(k * nf * 4, 0);
-        self.bytes
-            .par_chunks_mut(VALUES * 4)
-            .zip(self.block.par_chunks(VALUES))
-            .for_each(|(out, vals)| {
-                for (o, v) in out.chunks_exact_mut(4).zip(vals) {
-                    o.copy_from_slice(&v.to_le_bytes());
-                }
-            });
-        self.matrix.write_all(&self.bytes)?;
-        Ok(())
+        self.submit_block(need)
     }
 
-    /// Close the matrix, write the metadata parquet, then the description: the file the
-    /// worker is given is the last one written, so its presence says the others are whole.
-    #[allow(clippy::too_many_arguments)]
+    /// Close the matrix, write the minimal 2-column v2 metadata parquet (`Label: Int8`,
+    /// `fold_key: UInt32`), then the description: the file the worker is given is the last
+    /// one written, so its presence says the others are whole.
     fn finish(
-        self,
+        mut self,
         rows: u64,
         feat_names: &[String],
         is_decoy: &[bool],
-        pform: &FlatStr,
-        protein: &FlatStr,
-        mz: &[f64],
+        fold_key: &[u32],
+        dropped_constant_cols: &[String],
     ) -> Result<u64> {
+        use arrow::array::{ArrayRef, Int8Array, UInt32Array};
+        use arrow::datatypes::{DataType, Field, Schema};
         use arrow::record_batch::RecordBatch;
         use std::io::Write as _;
-        let RawHandoff {
-            mut matrix,
-            matrix_path,
-            meta_path,
-            desc_path,
-            rows_expected,
-            min,
-            max,
-            ..
-        } = self;
+        use std::sync::Arc;
+        if self.row_buf_len > 0 {
+            let need = self.row_buf_len * self.nf;
+            self.row_buf_len = 0;
+            self.submit_block(need)?;
+        }
+        drop(self.tx_work.take());
+        let mut matrix = match self.writer.take() {
+            Some(h) => h
+                .join()
+                .map_err(|_| anyhow!("raw handoff writer thread panicked"))??,
+            None => anyhow::bail!("raw handoff writer thread already closed"),
+        };
         matrix.flush()?;
         drop(matrix);
+        let matrix_path = &self.matrix_path;
+        let meta_path = &self.meta_path;
+        let desc_path = &self.desc_path;
+        let rows_expected = self.rows_expected;
+        let min = &self.min;
+        let max = &self.max;
         if rows as usize != rows_expected {
             anyhow::bail!(
                 "the raw handoff {matrix_path} declares {rows_expected} rows and {rows} were \
                  written"
             );
         }
-        let (head, tail) = handoff_meta_fields();
-        let schema = std::sync::Arc::new(arrow::datatypes::Schema::new(
-            head.into_iter().chain(tail).collect::<Vec<_>>(),
-        ));
+        anyhow::ensure!(
+            fold_key.len() == rows_expected,
+            "the raw handoff {matrix_path} has {} fold keys for {rows_expected} rows",
+            fold_key.len()
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("Label", DataType::Int8, false),
+            Field::new("fold_key", DataType::UInt32, false),
+        ]));
         let mut w = mumdia_io::table::BatchWriter::with_row_group_rows(
-            &meta_path,
+            meta_path,
             schema.clone(),
             HANDOFF_ROW_GROUP_ROWS,
         )?;
@@ -2481,9 +3611,15 @@ impl RawHandoff {
         let mut start = 0usize;
         while start < n {
             let end = (start + HANDOFF_BATCH_ROWS).min(n);
-            let mut arrays = handoff_meta_head(start, end, is_decoy, mz)?;
-            arrays.extend(handoff_meta_tail(start, end, pform, protein)?);
-            w.write(&RecordBatch::try_new(schema.clone(), arrays)?)?;
+            let label: ArrayRef = Arc::new(Int8Array::from_iter_values(
+                is_decoy[start..end]
+                    .iter()
+                    .map(|&d| if d { -1i8 } else { 1i8 }),
+            ));
+            let fk: ArrayRef = Arc::new(UInt32Array::from_iter_values(
+                fold_key[start..end].iter().copied(),
+            ));
+            w.write(&RecordBatch::try_new(schema.clone(), vec![label, fk])?)?;
             start = end;
         }
         w.close()?;
@@ -2495,20 +3631,21 @@ impl RawHandoff {
         };
         let bounds = |v: &[f32]| -> Vec<f64> { v.iter().map(|&x| f64::from(x)).collect() };
         mumdia_io::json::write_json(
-            &desc_path,
+            desc_path,
             &json!({
                 "format": RAW_HANDOFF_FORMAT,
                 "version": RAW_HANDOFF_VERSION,
                 "rows": n,
                 "features": feat_names,
-                "features_file": file_name(&matrix_path),
-                "metadata_file": file_name(&meta_path),
+                "dropped_constant_cols": dropped_constant_cols,
+                "features_file": file_name(matrix_path),
+                "metadata_file": file_name(meta_path),
                 "row_group_rows": HANDOFF_ROW_GROUP_ROWS,
                 // Nothing reads the matrix after the worker unless the files are kept, so
                 // the worker may standardise it where it lies instead of copying it.
                 "in_place": !keep_handoff(),
-                "min": bounds(&min),
-                "max": bounds(&max),
+                "min": bounds(min),
+                "max": bounds(max),
             }),
         )?;
         Ok(rows)
@@ -2571,8 +3708,8 @@ fn handoff_meta_head(
 fn handoff_meta_tail(
     start: usize,
     end: usize,
-    pform: &FlatStr,
-    protein: &FlatStr,
+    pform: &StrCol,
+    protein: &StrCol,
 ) -> Result<Vec<arrow::array::ArrayRef>> {
     use arrow::array::ArrayRef;
     use std::sync::Arc;
@@ -2582,29 +3719,29 @@ fn handoff_meta_tail(
         s.push_str(pform.get(start + r));
         s.push_str(".-");
     })?);
-    // `StringArray::from(Vec<String>)` is `from_iter_values`, so the same bytes.
-    let proteins: ArrayRef = Arc::new(arrow::array::StringArray::from_iter_values(
-        (start..end).map(|i| protein.get(i)),
-    ));
+    let proteins: ArrayRef = Arc::new(string_column(k, 24, |r, s| {
+        s.push_str(protein.get(start + r));
+    })?);
     Ok(vec![peptide, proteins])
 }
 
-/// The sidecar handoff file, written one row at a time.
-///
-/// Same logical contract in both encodings - `SpecId`, `Label`, `ScanNr`, `ExpMass`,
-/// `CalcMass`, the feature columns, `Peptide`, `Proteins` - so the worker reads either
-/// format from the same column names. Parquet applies to `nn_torch` only; `mokapot_worker`
-/// goes through `mokapot.read_pin()`, which requires the tab-separated form.
-///
-/// Features are `f32` in the parquet: the TSV writes `{:.6}` and the worker casts to
-/// float32 anyway, so f32 matches what is actually used, halves the file, and does not
-/// silently increase precision relative to the validated TSV reference.
-///
-/// Row-at-a-time, rather than a function over a resident matrix, because the source is
-/// either that matrix or the competed parquet itself (`for_each_feature_row`) and neither
-/// caller should hold a second copy. The parquet blocks are the same
-/// `HANDOFF_BATCH_ROWS`-row blocks written before, with the same values in the same order,
-/// so the file is unchanged.
+/// Metadata supplied to [`HandoffWriter`]: PIN/Parquet carry full PIN columns, while Raw
+/// v2 carries only `Label` (`is_decoy`), `fold_key`, and pre-pruned constant column names.
+enum HandoffMeta<'a> {
+    Pin {
+        is_decoy: &'a [bool],
+        pform: &'a StrCol,
+        protein: &'a StrCol,
+        mz: &'a [f64],
+    },
+    Raw {
+        is_decoy: &'a [bool],
+        fold_key: &'a [u32],
+        dropped_constant_cols: &'a [String],
+    },
+}
+
+/// The sidecar handoff file, written one row or batch at a time.
 struct HandoffWriter<'a> {
     sink: HandoffSink,
     /// Rows per parquet batch. `HANDOFF_BATCH_ROWS` outside tests.
@@ -2615,33 +3752,33 @@ struct HandoffWriter<'a> {
     /// Time spent in `flush_block` (transpose, batch build, encode), for the phase log.
     encode: std::time::Duration,
     feat_names: &'a [String],
-    /// `label`, reduced to the bit the PIN's `Label` column and the parquet's need.
-    is_decoy: &'a [bool],
-    pform: &'a FlatStr,
-    protein: &'a FlatStr,
-    mz: &'a [f64],
+    meta: HandoffMeta<'a>,
 }
 
 impl<'a> HandoffWriter<'a> {
     fn new(
         paths: &SidecarPaths,
         feat_names: &'a [String],
-        is_decoy: &'a [bool],
-        pform: &'a FlatStr,
-        protein: &'a FlatStr,
-        mz: &'a [f64],
+        meta: HandoffMeta<'a>,
     ) -> Result<HandoffWriter<'a>> {
         use arrow::datatypes::{DataType, Field, Schema};
         use std::io::Write as _;
         use std::sync::Arc;
 
         let sink = if paths.kind == HandoffKind::Raw {
+            let HandoffMeta::Raw { is_decoy, .. } = meta else {
+                anyhow::bail!("rescore: raw handoff requires HandoffMeta::Raw");
+            };
             HandoffSink::Raw(Box::new(RawHandoff::create(
                 paths,
                 feat_names.len(),
                 is_decoy.len(),
             )?))
         } else if paths.kind == HandoffKind::Parquet {
+            anyhow::ensure!(
+                matches!(meta, HandoffMeta::Pin { .. }),
+                "rescore: parquet handoff requires HandoffMeta::Pin"
+            );
             let (head, tail) = handoff_meta_fields();
             let mut fields: Vec<Field> = head;
             for n in feat_names {
@@ -2657,17 +3794,16 @@ impl<'a> HandoffWriter<'a> {
             HandoffSink::Parquet(Box::new(ParquetHandoff {
                 schema,
                 writer,
-                // Reserved lazily, by whichever of `push_row` and `push_batch` stages the
-                // first block, so the path that is not used allocates nothing.
                 stage: Vec::new(),
                 cols: vec![Vec::new(); feat_names.len()],
                 col_rows: 0,
                 block_start: 0,
             }))
         } else {
-            // Streamed through a BufWriter. It was previously accumulated in ONE
-            // un-reserved String: at ~1M rows x 387 features that is a >5 GB allocation
-            // (plus realloc churn) held entirely in RAM before the first byte reaches disk.
+            anyhow::ensure!(
+                matches!(meta, HandoffMeta::Pin { .. }),
+                "rescore: PIN handoff requires HandoffMeta::Pin"
+            );
             let mut w =
                 std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&paths.handoff)?);
             w.write_all(b"SpecId\tLabel\tScanNr\tExpMass\tCalcMass\t")?;
@@ -2681,29 +3817,16 @@ impl<'a> HandoffWriter<'a> {
             rows: 0,
             encode: std::time::Duration::ZERO,
             feat_names,
-            is_decoy,
-            pform,
-            protein,
-            mz,
+            meta,
         })
     }
 
-    /// Shrink the parquet batch so a test can exercise several blocks. Production always
-    /// uses `HANDOFF_BATCH_ROWS`.
-    ///
-    /// Call it before the first row: the staging buffers are reserved at the block size in
-    /// force when the first block is staged, so a writer at N allocates what a build with
-    /// `HANDOFF_BATCH_ROWS = N` would, which is what the benchmark arms need.
     #[cfg(test)]
     fn with_block_rows(mut self, rows: usize) -> Self {
         self.block_rows = rows.max(1);
         self
     }
 
-    /// Append flat row `i`. Callers push rows in ascending order from 0.
-    ///
-    /// SpecId / ScanNr key on the row index, NOT candidate_id: candidate_id is the library
-    /// index and repeats across runs, so an experiment-wide table would collide.
     fn push_row(&mut self, i: usize, values: &[f32]) -> Result<()> {
         use std::io::Write as _;
         let nf = self.feat_names.len();
@@ -2728,42 +3851,57 @@ impl<'a> HandoffWriter<'a> {
                 Ok(())
             }
             HandoffSink::Pin(w) => {
-                let lab = if self.is_decoy[i] { -1 } else { 1 };
-                write!(
-                    w,
-                    "psm_{}\t{}\t{}\t{:.5}\t{:.5}\t",
-                    i, lab, i, self.mz[i], self.mz[i]
-                )?;
+                let HandoffMeta::Pin {
+                    is_decoy,
+                    pform,
+                    protein,
+                    mz,
+                } = self.meta
+                else {
+                    unreachable!("checked in HandoffWriter::new");
+                };
+                let lab = if is_decoy[i] { -1 } else { 1 };
+                write!(w, "psm_{}\t{}\t{}\t{:.5}\t{:.5}\t", i, lab, i, mz[i], mz[i])?;
                 for v in values.iter().take(nf) {
                     write!(w, "{:.6}\t", v)?;
                 }
-                // A tab or a line break in either (a FASTA header can carry them into the
-                // protein) would shift every later column of the row.
                 writeln!(
                     w,
                     "-.{}.-\t{}",
-                    crate::protein_annotations::tsv_safe(self.pform.get(i)),
-                    crate::protein_annotations::tsv_safe(self.protein.get(i))
+                    crate::protein_annotations::tsv_safe(pform.get(i)),
+                    crate::protein_annotations::tsv_safe(protein.get(i))
                 )?;
                 Ok(())
             }
         }
     }
 
-    /// Append a decoded batch of the feature stream, whose first row is the next flat row.
-    ///
-    /// The parquet encoding stages it column by column: each feature's values are narrowed
-    /// straight out of the decoded Arrow column into that feature's block vector, in
-    /// parallel over features, and the block is handed to the writer without the row-major
-    /// round trip `push_row` makes (decoded columns to rows, rows back to columns on
-    /// flush). Blocks still hold `block_rows` rows and are flushed at the same rows, so the
-    /// writer receives the same record batches and the file is byte-identical
-    /// (`the_streamed_handoff_is_byte_identical_to_the_handoff_from_the_matrix`). The PIN is
-    /// written a row at a time, as before.
+    fn push_batch_validated(
+        &mut self,
+        b: &FeatureBatch<'_>,
+        bad_scalar: Option<usize>,
+        feat_names: &[String],
+    ) -> Result<()> {
+        if let HandoffSink::Raw(raw) = &mut self.sink {
+            let t = std::time::Instant::now();
+            raw.push_batch_inner(b, Some((bad_scalar, feat_names)))?;
+            self.rows += b.rows as u64;
+            self.encode += t.elapsed();
+            return Ok(());
+        }
+        let bad_feature = b.first_non_finite();
+        if bad_feature.is_some()
+            || bad_scalar.is_some_and(|scalar_row| scalar_row < b.first_row + b.rows)
+        {
+            bail_non_finite(bad_feature, bad_scalar, feat_names)?;
+        }
+        self.push_batch(b)
+    }
+
     fn push_batch(&mut self, b: &FeatureBatch<'_>) -> Result<()> {
         if let HandoffSink::Raw(raw) = &mut self.sink {
             let t = std::time::Instant::now();
-            raw.push_batch(b)?;
+            raw.push_batch_inner(b, None)?;
             self.rows += b.rows as u64;
             self.encode += t.elapsed();
             return Ok(());
@@ -2804,21 +3942,27 @@ impl<'a> HandoffWriter<'a> {
         Ok(())
     }
 
-    /// Write the staged block as one record batch: the columns staged by `push_batch` are
-    /// moved in as they are, rows staged by `push_row` are transposed first.
     fn flush_block(&mut self) -> Result<()> {
         use arrow::array::{ArrayRef, Float32Array};
         use arrow::record_batch::RecordBatch;
         use std::sync::Arc;
 
         let nf = self.feat_names.len();
-        let (is_decoy, pform, protein, mz) = (self.is_decoy, self.pform, self.protein, self.mz);
         let HandoffSink::Parquet(pq) = &mut self.sink else {
             return Ok(());
         };
         if pq.stage.is_empty() && pq.col_rows == 0 {
             return Ok(());
         }
+        let HandoffMeta::Pin {
+            is_decoy,
+            pform,
+            protein,
+            mz,
+        } = self.meta
+        else {
+            unreachable!("checked in HandoffWriter::new");
+        };
         let t = std::time::Instant::now();
         let start = pq.block_start;
         let k = if pq.col_rows > 0 {
@@ -2828,7 +3972,6 @@ impl<'a> HandoffWriter<'a> {
         };
         let end = start + k;
         let features: Vec<Vec<f32>> = if pq.col_rows > 0 {
-            // Moved out, and re-reserved lazily by the next block.
             pq.cols.iter_mut().map(std::mem::take).collect()
         } else {
             transpose_block(&pq.stage, nf, k)
@@ -2848,13 +3991,11 @@ impl<'a> HandoffWriter<'a> {
         Ok(())
     }
 
-    /// Finish the file and return the rows written.
+    #[cfg(test)]
     fn finish(self) -> Result<u64> {
         Ok(self.finish_timed()?.0)
     }
 
-    /// [`HandoffWriter::finish`], also returning the time spent transposing and encoding
-    /// the parquet blocks, footer included.
     fn finish_timed(mut self) -> Result<(u64, std::time::Duration)> {
         use std::io::Write as _;
         self.flush_block()?;
@@ -2865,17 +4006,184 @@ impl<'a> HandoffWriter<'a> {
                 w.flush()?;
                 self.rows
             }
-            HandoffSink::Raw(raw) => raw.finish(
-                self.rows,
-                self.feat_names,
-                self.is_decoy,
-                self.pform,
-                self.protein,
-                self.mz,
-            )?,
+            HandoffSink::Raw(raw) => {
+                let HandoffMeta::Raw {
+                    is_decoy,
+                    fold_key,
+                    dropped_constant_cols,
+                } = self.meta
+                else {
+                    unreachable!("checked in HandoffWriter::new");
+                };
+                raw.finish(
+                    self.rows,
+                    self.feat_names,
+                    is_decoy,
+                    fold_key,
+                    dropped_constant_cols,
+                )?
+            }
         };
         Ok((rows, self.encode + t.elapsed()))
     }
+}
+
+/// Write `fold_key` in `HANDOFF_BATCH_ROWS` chunks without cloning the whole `base` slice.
+fn write_foldkeys_chunked(path: &str, base: &[u32]) -> Result<u64> {
+    use arrow::array::{ArrayRef, UInt32Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use std::sync::Arc;
+
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "fold_key",
+        DataType::UInt32,
+        false,
+    )]));
+    let mut w = mumdia_io::table::BatchWriter::new(path, schema.clone())?;
+    let mut start = 0usize;
+    loop {
+        let end = (start + HANDOFF_BATCH_ROWS).min(base.len());
+        let arr: ArrayRef = Arc::new(UInt32Array::from_iter_values(
+            base[start..end].iter().copied(),
+        ));
+        w.write(&RecordBatch::try_new(schema.clone(), vec![arr])?)?;
+        start = end;
+        if start >= base.len() {
+            break;
+        }
+    }
+    w.close()
+}
+
+/// Whether `RS-09` footer constant-column pre-pruning is active for raw handoffs.
+/// Kept outside `run_pin_sidecar` so the engine env-list test remains exact.
+fn raw_drop_constant_enabled(var: impl Fn(&str) -> Option<String>) -> bool {
+    if var("MUMDIA_NN_FEATURES").is_some_and(|v| !v.trim().is_empty()) {
+        return false;
+    }
+    match var("MUMDIA_NN_DROP_CONSTANT") {
+        None => true,
+        Some(v) if v.trim().is_empty() => true,
+        Some(v) => v.trim().parse::<i64>().is_ok_and(|x| x != 0),
+    }
+}
+
+/// Return `(kept_in_schema_order, dropped_in_schema_order)` after NaN-safe, null-safe
+/// Parquet footer constant-column pruning (`RS-09`), decoding zero data pages.
+fn footer_constant_columns(
+    competed: &[String],
+    feat_names: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::file::statistics::Statistics;
+
+    #[derive(Clone, Copy)]
+    enum ConstState {
+        Unseen,
+        Const(f32),
+        NotConst,
+    }
+
+    if feat_names.is_empty() || competed.is_empty() {
+        return Ok((feat_names.to_vec(), Vec::new()));
+    }
+    let mut states = vec![ConstState::Unseen; feat_names.len()];
+    for path in competed {
+        let file = std::fs::File::open(path).with_context(|| format!("opening {path}"))?;
+        let reader = SerializedFileReader::new(file)
+            .with_context(|| format!("reading parquet footer {path}"))?;
+        let md = reader.metadata();
+        let descr = md.file_metadata().schema_descr();
+        let mut col_idx = vec![None; feat_names.len()];
+        for (fi, name) in feat_names.iter().enumerate() {
+            if matches!(states[fi], ConstState::NotConst) {
+                continue;
+            }
+            col_idx[fi] = (0..descr.num_columns()).find(|&j| descr.column(j).name() == name);
+            if col_idx[fi].is_none() {
+                states[fi] = ConstState::NotConst;
+            }
+        }
+        for g in 0..md.num_row_groups() {
+            let rg = md.row_group(g);
+            if rg.num_rows() <= 0 {
+                continue;
+            }
+            for (fi, state) in states.iter_mut().enumerate() {
+                if matches!(state, ConstState::NotConst) {
+                    continue;
+                }
+                let Some(ci) = col_idx[fi] else {
+                    *state = ConstState::NotConst;
+                    continue;
+                };
+                let col = rg.column(ci);
+                let Some(st) = col.statistics() else {
+                    *state = ConstState::NotConst;
+                    continue;
+                };
+                if st.null_count_opt() != Some(0) || st.nan_count_opt() != Some(0) {
+                    *state = ConstState::NotConst;
+                    continue;
+                }
+                let range = match st {
+                    Statistics::Float(s) => s.min_opt().zip(s.max_opt()).map(|(&a, &b)| (a, b)),
+                    Statistics::Double(s) => s
+                        .min_opt()
+                        .zip(s.max_opt())
+                        .map(|(&a, &b)| (a as f32, b as f32)),
+                    _ => None,
+                };
+                let Some((a, b)) = range else {
+                    *state = ConstState::NotConst;
+                    continue;
+                };
+                if !a.is_finite() || !b.is_finite() || a != b {
+                    *state = ConstState::NotConst;
+                    continue;
+                }
+                *state = match *state {
+                    ConstState::Unseen => ConstState::Const(a),
+                    ConstState::Const(prev) if prev == a => ConstState::Const(prev),
+                    _ => ConstState::NotConst,
+                };
+            }
+        }
+    }
+    let mut kept = Vec::with_capacity(feat_names.len());
+    let mut dropped = Vec::new();
+    for (name, st) in feat_names.iter().zip(states) {
+        if matches!(st, ConstState::Const(_)) {
+            dropped.push(name.clone());
+        } else {
+            kept.push(name.clone());
+        }
+    }
+    if dropped.len() == feat_names.len() {
+        return Ok((feat_names.to_vec(), Vec::new()));
+    }
+    Ok((kept, dropped))
+}
+
+fn raw_handoff_features(
+    competed: &[String],
+    feat_names: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    if !raw_drop_constant_enabled(|k| std::env::var(k).ok()) {
+        return Ok((feat_names.to_vec(), Vec::new()));
+    }
+    let (kept, dropped) = footer_constant_columns(competed, feat_names)?;
+    if !dropped.is_empty() {
+        info!(
+            dropped = dropped.len(),
+            kept = kept.len(),
+            first = ?dropped.iter().take(6).collect::<Vec<_>>(),
+            "rescore: pre-pruned constant feature column(s) from parquet footers before \
+             writing raw handoff"
+        );
+    }
+    Ok((kept, dropped))
 }
 
 /// The `k` rows of a row-major block of `nf` features as one vector per feature.
@@ -3012,14 +4320,6 @@ impl FeatureCol<'_> {
             FeatureCol::Slice(s) => s[k],
         }
     }
-
-    fn null_count(self) -> usize {
-        match self {
-            FeatureCol::F64(c) => c.null_count(),
-            FeatureCol::F32(c) => c.null_count(),
-            FeatureCol::Slice(_) => 0,
-        }
-    }
 }
 
 /// One decoded batch of the feature stream: the selected feature columns, in selection
@@ -3033,70 +4333,289 @@ struct FeatureBatch<'a> {
     first_row: usize,
     rows: usize,
     cols: Vec<FeatureCol<'a>>,
+    /// When `Some`, batch-local row `k` reads physical Arrow index `keep_idx[k] as usize`.
+    /// Contextual `FeatureCol::Slice` columns are already compacted and always index by `k`.
+    keep_idx: Option<&'a [u32]>,
 }
 
 impl FeatureBatch<'_> {
     /// Value `k` (batch-local row) of selected column `j`, narrowed.
     #[inline]
     fn value(&self, j: usize, k: usize) -> f32 {
-        self.cols[j].value(k)
+        match self.cols[j] {
+            FeatureCol::Slice(s) => s[k],
+            col => {
+                let phys = match self.keep_idx {
+                    Some(idx) => idx[k] as usize,
+                    None => k,
+                };
+                col.value(phys)
+            }
+        }
     }
 
     /// Batch-local row `k` into `row` (one value per selected column).
     fn row_into(&self, k: usize, row: &mut [f32]) {
+        let phys = match self.keep_idx {
+            Some(idx) => idx[k] as usize,
+            None => k,
+        };
         for (j, slot) in row.iter_mut().enumerate() {
-            *slot = self.value(j, k);
+            *slot = match self.cols[j] {
+                FeatureCol::Slice(s) => s[k],
+                col => col.value(phys),
+            };
         }
-    }
-
-    /// Batch-local rows `lo..lo + dst.len() / nf` into `dst`, row-major, in parallel over
-    /// row chunks. The values are the ones `row_into` produces; only the order in which
-    /// they are written differs, and each lands in its own slot.
-    fn rows_into(&self, lo: usize, dst: &mut [f32]) {
-        let nf = self.cols.len();
-        if nf == 0 {
-            return;
-        }
-        const CHUNK_ROWS: usize = 1024;
-        dst.par_chunks_mut(CHUNK_ROWS * nf)
-            .enumerate()
-            .for_each(|(c, chunk)| {
-                let r0 = lo + c * CHUNK_ROWS;
-                for (r, row) in chunk.chunks_exact_mut(nf).enumerate() {
-                    self.row_into(r0 + r, row);
-                }
-            });
     }
 
     /// Batch-local rows `lo..hi` of column `j`, narrowed, appended to `out`.
+    /// Hoists dtype, null-count, and mask indirection outside the inner loop.
     fn extend_column(&self, j: usize, lo: usize, hi: usize, out: &mut Vec<f32>) {
         let c = self.cols[j];
-        if c.null_count() > 0 {
-            out.extend((lo..hi).map(|k| c.value(k)));
-            return;
-        }
-        match c {
-            FeatureCol::F64(a) => out.extend(a.values()[lo..hi].iter().map(|&v| v as f32)),
-            FeatureCol::F32(a) => out.extend_from_slice(&a.values()[lo..hi]),
-            FeatureCol::Slice(s) => out.extend_from_slice(&s[lo..hi]),
+        out.reserve(hi - lo);
+        match (c, self.keep_idx) {
+            (FeatureCol::Slice(s), _) => {
+                out.extend_from_slice(&s[lo..hi]);
+            }
+            (FeatureCol::F32(a), None) if a.null_count() == 0 => {
+                out.extend_from_slice(&a.values()[lo..hi]);
+            }
+            (FeatureCol::F64(a), None) if a.null_count() == 0 => {
+                out.extend(a.values()[lo..hi].iter().map(|&v| v as f32));
+            }
+            (FeatureCol::F32(a), Some(idx)) if a.null_count() == 0 => {
+                let vals = a.values();
+                out.extend(idx[lo..hi].iter().map(|&r| vals[r as usize]));
+            }
+            (FeatureCol::F64(a), Some(idx)) if a.null_count() == 0 => {
+                let vals = a.values();
+                out.extend(idx[lo..hi].iter().map(|&r| vals[r as usize] as f32));
+            }
+            (_, None) => {
+                out.extend((lo..hi).map(|k| c.value(k)));
+            }
+            (_, Some(idx)) => {
+                out.extend(idx[lo..hi].iter().map(|&r| c.value(r as usize)));
+            }
         }
     }
 
     /// `(flat row, column, value)` of the first non-finite narrowed value in row-major order:
-    /// the lowest row, and in it the lowest column, which is what the row-at-a-time scan
-    /// found with `values.iter().position(..)` on the first offending row. Columns are
-    /// searched in parallel; the minimum over `(row, column)` does not depend on which
-    /// worker finds what.
+    /// the lowest row, and in it the lowest column. Hoists dtype, null-count, and mask
+    /// indirection outside the inner loop.
     fn first_non_finite(&self) -> Option<(usize, usize, f32)> {
         (0..self.cols.len())
             .into_par_iter()
             .filter_map(|j| {
-                (0..self.rows)
-                    .find(|&k| !self.value(j, k).is_finite())
-                    .map(|k| (k, j))
+                let c = self.cols[j];
+                let found = match (c, self.keep_idx) {
+                    (FeatureCol::Slice(s), _) => {
+                        let vals = &s[..self.rows];
+                        vals.iter()
+                            .position(|v| !v.is_finite())
+                            .map(|k| (k, vals[k]))
+                    }
+                    (FeatureCol::F32(a), None) if a.null_count() == 0 => {
+                        let vals = &a.values()[..self.rows];
+                        vals.iter()
+                            .position(|v| !v.is_finite())
+                            .map(|k| (k, vals[k]))
+                    }
+                    (FeatureCol::F64(a), None) if a.null_count() == 0 => {
+                        let vals = &a.values()[..self.rows];
+                        vals.iter()
+                            .position(|&v| !(v as f32).is_finite())
+                            .map(|k| (k, vals[k] as f32))
+                    }
+                    (FeatureCol::F32(a), Some(idx)) if a.null_count() == 0 => {
+                        let vals = a.values();
+                        idx.iter()
+                            .position(|&r| !vals[r as usize].is_finite())
+                            .map(|k| (k, vals[idx[k] as usize]))
+                    }
+                    (FeatureCol::F64(a), Some(idx)) if a.null_count() == 0 => {
+                        let vals = a.values();
+                        idx.iter()
+                            .position(|&r| !(vals[r as usize] as f32).is_finite())
+                            .map(|k| (k, vals[idx[k] as usize] as f32))
+                    }
+                    (_, None) => (0..self.rows).find_map(|k| {
+                        let v = c.value(k);
+                        (!v.is_finite()).then_some((k, v))
+                    }),
+                    (_, Some(idx)) => idx.iter().enumerate().find_map(|(k, &r)| {
+                        let v = c.value(r as usize);
+                        (!v.is_finite()).then_some((k, v))
+                    }),
+                };
+                found.map(|(k, v)| (k, j, v))
             })
-            .min()
-            .map(|(k, j)| (self.first_row + k, j, self.value(j, k)))
+            .min_by_key(|&(k, j, _)| (k, j))
+            .map(|(k, j, v)| (self.first_row + k, j, v))
+    }
+
+    /// 64x16 L1d-resident cache-tiled parallel transpose into row-major `dst`, fused with
+    /// optional `total_min`/`total_max` range tracking and earliest `(flat_row, col, value)`
+    /// non-finite detection. Deterministic across 1/2/4/8 threads.
+    #[allow(clippy::type_complexity)]
+    fn transpose_tiled_into(
+        &self,
+        dst: &mut [f32],
+        track_minmax: bool,
+        track_non_finite: bool,
+    ) -> (Option<(usize, usize, f32)>, Vec<(f32, f32)>) {
+        let nf = self.cols.len();
+        if self.rows == 0 || nf == 0 {
+            let ranges = if track_minmax {
+                vec![(f32::INFINITY, f32::NEG_INFINITY); nf]
+            } else {
+                Vec::new()
+            };
+            return (None, ranges);
+        }
+        debug_assert_eq!(dst.len(), self.rows * nf);
+        const ROW_CHUNK: usize = 512;
+        const ROW_TILE: usize = 64;
+        const COL_TILE: usize = 16;
+
+        #[allow(clippy::type_complexity)]
+        let chunk_results: Vec<(Option<(usize, usize, f32)>, Vec<(f32, f32)>)> = dst
+            .par_chunks_mut(ROW_CHUNK * nf)
+            .enumerate()
+            .map(|(ci, out_chunk)| {
+                let r_lo = ci * ROW_CHUNK;
+                let r_hi = r_lo + out_chunk.len() / nf;
+                let mut chunk_bad: Option<(usize, usize, f32)> = None;
+                let mut chunk_ranges = if track_minmax {
+                    vec![(f32::INFINITY, f32::NEG_INFINITY); nf]
+                } else {
+                    Vec::new()
+                };
+                let mut tile = [[0.0f32; COL_TILE]; ROW_TILE];
+                for c0 in (0..nf).step_by(COL_TILE) {
+                    let w = COL_TILE.min(nf - c0);
+                    for rt0 in (r_lo..r_hi).step_by(ROW_TILE) {
+                        let h = ROW_TILE.min(r_hi - rt0);
+                        for dc in 0..w {
+                            let j = c0 + dc;
+                            let c = self.cols[j];
+                            let (mut lo, mut hi) = if track_minmax {
+                                chunk_ranges[j]
+                            } else {
+                                (f32::INFINITY, f32::NEG_INFINITY)
+                            };
+                            let mut col_bad: Option<(usize, f32)> = None;
+                            let update = |dr: usize,
+                                          v: f32,
+                                          lo: &mut f32,
+                                          hi: &mut f32,
+                                          col_bad: &mut Option<(usize, f32)>| {
+                                if track_minmax {
+                                    *lo = total_min(*lo, v);
+                                    *hi = total_max(*hi, v);
+                                }
+                                if track_non_finite && col_bad.is_none() && !v.is_finite() {
+                                    *col_bad = Some((rt0 + dr, v));
+                                }
+                            };
+                            match (c, self.keep_idx) {
+                                (FeatureCol::Slice(s), _) => {
+                                    let src = &s[rt0..rt0 + h];
+                                    for (dr, &v) in src.iter().enumerate() {
+                                        tile[dr][dc] = v;
+                                        update(dr, v, &mut lo, &mut hi, &mut col_bad);
+                                    }
+                                }
+                                (FeatureCol::F32(a), None) if a.null_count() == 0 => {
+                                    let src = &a.values()[rt0..rt0 + h];
+                                    for (dr, &v) in src.iter().enumerate() {
+                                        tile[dr][dc] = v;
+                                        update(dr, v, &mut lo, &mut hi, &mut col_bad);
+                                    }
+                                }
+                                (FeatureCol::F64(a), None) if a.null_count() == 0 => {
+                                    let src = &a.values()[rt0..rt0 + h];
+                                    for (dr, &raw) in src.iter().enumerate() {
+                                        let v = raw as f32;
+                                        tile[dr][dc] = v;
+                                        update(dr, v, &mut lo, &mut hi, &mut col_bad);
+                                    }
+                                }
+                                (FeatureCol::F32(a), Some(idx)) if a.null_count() == 0 => {
+                                    let vals = a.values();
+                                    for (dr, &phys) in idx[rt0..rt0 + h].iter().enumerate() {
+                                        let v = vals[phys as usize];
+                                        tile[dr][dc] = v;
+                                        update(dr, v, &mut lo, &mut hi, &mut col_bad);
+                                    }
+                                }
+                                (FeatureCol::F64(a), Some(idx)) if a.null_count() == 0 => {
+                                    let vals = a.values();
+                                    for (dr, &phys) in idx[rt0..rt0 + h].iter().enumerate() {
+                                        let v = vals[phys as usize] as f32;
+                                        tile[dr][dc] = v;
+                                        update(dr, v, &mut lo, &mut hi, &mut col_bad);
+                                    }
+                                }
+                                (_, None) => {
+                                    for (dr, t_row) in tile.iter_mut().enumerate().take(h) {
+                                        let v = c.value(rt0 + dr);
+                                        t_row[dc] = v;
+                                        update(dr, v, &mut lo, &mut hi, &mut col_bad);
+                                    }
+                                }
+                                (_, Some(idx)) => {
+                                    for (dr, &phys) in idx[rt0..rt0 + h].iter().enumerate() {
+                                        let v = c.value(phys as usize);
+                                        tile[dr][dc] = v;
+                                        update(dr, v, &mut lo, &mut hi, &mut col_bad);
+                                    }
+                                }
+                            }
+                            if track_minmax {
+                                chunk_ranges[j] = (lo, hi);
+                            }
+                            if let Some((r, v)) = col_bad {
+                                let cand = (r, j, v);
+                                if chunk_bad.is_none_or(|prev| (cand.0, cand.1) < (prev.0, prev.1))
+                                {
+                                    chunk_bad = Some(cand);
+                                }
+                            }
+                        }
+                        for (dr, t_row) in tile.iter().enumerate().take(h) {
+                            let off = (rt0 - r_lo + dr) * nf + c0;
+                            out_chunk[off..off + w].copy_from_slice(&t_row[..w]);
+                        }
+                    }
+                }
+                (chunk_bad, chunk_ranges)
+            })
+            .collect();
+
+        let mut first_bad: Option<(usize, usize, f32)> = None;
+        let mut ranges = if track_minmax {
+            vec![(f32::INFINITY, f32::NEG_INFINITY); nf]
+        } else {
+            Vec::new()
+        };
+        for (cb, cr) in chunk_results {
+            if let Some(cand) = cb {
+                if first_bad.is_none_or(|prev| (cand.0, cand.1) < (prev.0, prev.1)) {
+                    first_bad = Some(cand);
+                }
+            }
+            if track_minmax {
+                for (dst_r, (lo, hi)) in ranges.iter_mut().zip(cr) {
+                    dst_r.0 = total_min(dst_r.0, lo);
+                    dst_r.1 = total_max(dst_r.1, hi);
+                }
+            }
+        }
+        (
+            first_bad.map(|(r, j, v)| (self.first_row + r, j, v)),
+            ranges,
+        )
     }
 }
 
@@ -3111,18 +4630,47 @@ fn for_each_feature_batch(
     keep: Option<&[bool]>,
     f: impl FnMut(&FeatureBatch<'_>) -> Result<()>,
 ) -> Result<()> {
-    for_each_feature_batch_with_extra(competed, feat_names, keep, None, f)
+    let tables: Vec<TableFile> = competed
+        .iter()
+        .map(|path| TableFile::open(path))
+        .collect::<Result<_>>()?;
+    for_each_feature_batch_open_with_impl(
+        &tables,
+        feat_names,
+        &mumdia_io::table::ScanOptions::default(),
+        |_| FEATURE_BATCH_ROWS,
+        keep.map(MaskRef::Bools),
+        None,
+        f,
+    )
 }
 
-fn for_each_feature_batch_with_extra(
-    competed: &[String],
+fn for_each_feature_batch_open(
+    tables: &[TableFile],
     feat_names: &[String],
-    keep: Option<&[bool]>,
+    keep: Option<MaskRef<'_>>,
+    f: impl FnMut(&FeatureBatch<'_>) -> Result<()>,
+) -> Result<()> {
+    for_each_feature_batch_open_with_impl(
+        tables,
+        feat_names,
+        &mumdia_io::table::ScanOptions::default(),
+        |_| FEATURE_BATCH_ROWS,
+        keep,
+        None,
+        f,
+    )
+}
+
+fn for_each_feature_batch_open_with_extra(
+    tables: &[TableFile],
+    feat_names: &[String],
+    keep: Option<MaskRef<'_>>,
     extra_cols: Option<&[&[f32]]>,
     f: impl FnMut(&FeatureBatch<'_>) -> Result<()>,
 ) -> Result<()> {
-    for_each_feature_batch_with_impl(
-        competed,
+    for_each_feature_batch_open_with_impl(
+        tables,
         feat_names,
         &mumdia_io::table::ScanOptions::default(),
         |_| FEATURE_BATCH_ROWS,
@@ -3141,90 +4689,162 @@ fn for_each_feature_batch_with(
     keep: Option<&[bool]>,
     f: impl FnMut(&FeatureBatch<'_>) -> Result<()>,
 ) -> Result<()> {
-    for_each_feature_batch_with_impl(competed, feat_names, scan, batch_rows, keep, None, f)
+    let tables: Vec<TableFile> = competed
+        .iter()
+        .map(|path| TableFile::open(path))
+        .collect::<Result<_>>()?;
+    for_each_feature_batch_open_with_impl(
+        &tables,
+        feat_names,
+        scan,
+        batch_rows,
+        keep.map(MaskRef::Bools),
+        None,
+        f,
+    )
 }
 
-fn for_each_feature_batch_with_impl(
-    competed: &[String],
+#[cfg(test)]
+fn for_each_feature_batch_open_with(
+    tables: &[TableFile],
     feat_names: &[String],
     scan: &mumdia_io::table::ScanOptions,
     batch_rows: impl Fn(&TableFile) -> usize,
-    keep: Option<&[bool]>,
+    keep: Option<MaskRef<'_>>,
+    f: impl FnMut(&FeatureBatch<'_>) -> Result<()>,
+) -> Result<()> {
+    for_each_feature_batch_open_with_impl(tables, feat_names, scan, batch_rows, keep, None, f)
+}
+
+fn for_each_feature_batch_open_with_impl(
+    tables: &[TableFile],
+    feat_names: &[String],
+    scan: &mumdia_io::table::ScanOptions,
+    batch_rows: impl Fn(&TableFile) -> usize,
+    keep: Option<MaskRef<'_>>,
     extra_cols: Option<&[&[f32]]>,
     mut f: impl FnMut(&FeatureBatch<'_>) -> Result<()>,
 ) -> Result<()> {
     let names: Vec<&str> = feat_names.iter().map(String::as_str).collect();
-    // `flat` numbers the rows handed out (the kept ones under a `keep` mask, every one
-    // without); `read` numbers the rows read, which the mask is indexed by.
     let mut flat = 0usize;
     let mut read = 0usize;
-    for path in competed {
-        let t = TableFile::open(path)?;
-        let reader = t.scan(Some(&names), batch_rows(&t), scan)?;
-        let sch = reader.schema();
-        let order: Vec<usize> = feat_names
-            .iter()
-            .map(|n| {
-                sch.index_of(n)
-                    .map_err(|_| anyhow!("competed table {path} has no feature column '{n}'"))
-            })
-            .collect::<Result<_>>()?;
-        for b in reader {
-            let b = b?;
-            let n_read = b.num_rows();
-            let b = match keep {
-                Some(mask) => {
-                    let m = mask.get(read..read + n_read).ok_or_else(|| {
-                        anyhow!("rescore: the prefilter mask is shorter than the competed rows")
-                    })?;
-                    read += n_read;
-                    if m.iter().all(|&k| k) {
-                        b
-                    } else {
-                        arrow::compute::filter_record_batch(
-                            &b,
-                            &arrow::array::BooleanArray::from(m.to_vec()),
-                        )?
-                    }
-                }
-                None => b,
+    let mut keep_idx: Vec<u32> = Vec::new();
+    for t in tables {
+        let path = t.path();
+        let file_start = read;
+        let file_end = file_start + t.nrows;
+        let spans: Vec<(usize, usize)> = if let Some(mask) = keep {
+            if file_end > mask.len() {
+                return Err(anyhow!(
+                    "rescore: the prefilter mask is shorter than the competed rows"
+                ));
+            }
+            if t.nrows == 0 || mask.all_false_in(file_start, file_end) {
+                read = file_end;
+                continue;
+            }
+            let sp = active_rg_spans(t, file_start, mask);
+            if sp.is_empty() {
+                read = file_end;
+                continue;
+            }
+            sp
+        } else {
+            vec![(0, t.nrows)]
+        };
+        let whole_file = spans.len() == 1 && spans[0] == (0, t.nrows);
+        for (sp_off, sp_len) in spans {
+            let span_handle = if whole_file {
+                None
+            } else {
+                Some(t.span(sp_off, sp_len)?)
             };
-            let n_out = b.num_rows();
-            let mut cols: Vec<FeatureCol<'_>> = order
+            let handle = span_handle.as_ref().unwrap_or(t);
+            let reader = handle.scan(Some(&names), batch_rows(t), scan)?;
+            let sch = reader.schema();
+            let order: Vec<usize> = feat_names
                 .iter()
-                .map(|&i| {
-                    let a = b.column(i).as_any();
-                    if let Some(c) = a.downcast_ref::<Float32Array>() {
-                        Ok(FeatureCol::F32(c))
-                    } else if let Some(c) = a.downcast_ref::<Float64Array>() {
-                        Ok(FeatureCol::F64(c))
-                    } else {
-                        Err(anyhow!(
-                            "feature column '{}' is not f32 or f64",
-                            sch.field(i).name()
-                        ))
-                    }
+                .map(|n| {
+                    sch.index_of(n)
+                        .map_err(|_| anyhow!("competed table {path} has no feature column '{n}'"))
                 })
                 .collect::<Result<_>>()?;
-            if let Some(extra) = extra_cols {
-                for &ec in extra {
-                    let slice = ec.get(flat..flat + n_out).ok_or_else(|| {
-                        anyhow!(
-                            "rescore: contextual feature column shorter than batch ({} < {})",
-                            ec.len(),
-                            flat + n_out
-                        )
-                    })?;
-                    cols.push(FeatureCol::Slice(slice));
+            let mut cur = file_start + sp_off;
+            for b in reader {
+                let b = b?;
+                let n_read = b.num_rows();
+                let (batch_keep, logical_rows) = match keep {
+                    Some(mask) => {
+                        let end = cur + n_read;
+                        if end > mask.len() {
+                            return Err(anyhow!(
+                                "rescore: the prefilter mask is shorter than the competed rows"
+                            ));
+                        }
+                        if mask.all_false_in(cur, end) {
+                            cur = end;
+                            continue;
+                        }
+                        if mask.all_true_in(cur, end) {
+                            cur = end;
+                            (None, n_read)
+                        } else {
+                            mask.push_kept_indices(cur, end, &mut keep_idx);
+                            cur = end;
+                            if keep_idx.is_empty() {
+                                continue;
+                            }
+                            (Some(keep_idx.as_slice()), keep_idx.len())
+                        }
+                    }
+                    None => {
+                        cur += n_read;
+                        (None, n_read)
+                    }
+                };
+                let mut cols: Vec<FeatureCol<'_>> = order
+                    .iter()
+                    .map(|&i| {
+                        let a = b.column(i).as_any();
+                        if let Some(c) = a.downcast_ref::<Float32Array>() {
+                            Ok(FeatureCol::F32(c))
+                        } else if let Some(c) = a.downcast_ref::<Float64Array>() {
+                            Ok(FeatureCol::F64(c))
+                        } else {
+                            Err(anyhow!(
+                                "feature column '{}' is not f32 or f64",
+                                sch.field(i).name()
+                            ))
+                        }
+                    })
+                    .collect::<Result<_>>()?;
+                if let Some(extra) = extra_cols {
+                    for &ec in extra {
+                        let slice = ec.get(flat..flat + logical_rows).ok_or_else(|| {
+                            anyhow!(
+                                "rescore: contextual feature column shorter than batch ({} < {})",
+                                ec.len(),
+                                flat + logical_rows
+                            )
+                        })?;
+                        cols.push(FeatureCol::Slice(slice));
+                    }
                 }
+                let batch = FeatureBatch {
+                    first_row: flat,
+                    rows: logical_rows,
+                    cols,
+                    keep_idx: batch_keep,
+                };
+                f(&batch)?;
+                flat += batch.rows;
             }
-            let batch = FeatureBatch {
-                first_row: flat,
-                rows: n_out,
-                cols,
-            };
-            f(&batch)?;
-            flat += batch.rows;
+            if keep.is_none() {
+                read = cur;
+            }
+        }
+        if keep.is_some() {
+            read = file_end;
         }
     }
     Ok(())
@@ -3299,21 +4919,173 @@ fn prefilter_columns(cfg: &RescoreConfig, available: &[String]) -> Vec<String> {
     }
 }
 
-/// The rows `rescore.prefilter_keep_decoys` keeps, or `None` when the prefilter cannot run (no
-/// prefilter column in the table, a non-finite value, which the full validation reports, or
-/// too few confident targets to fit on); the rescore then keeps every PSM and says why.
-fn prefilter_mask(
+/// Lazy loader for the metadata columns needed only when Phase 5 contextual features are on.
+/// Skips rows dropped by `mask` (overlap deduplication) before returning.
+#[allow(clippy::type_complexity)]
+fn load_context_meta_open(
+    tables: &[TableFile],
+    source_of: impl Fn(usize) -> u32,
+    uncut_rows: usize,
+    kept_rows: usize,
+    mask: Option<&KeepMask>,
+) -> Result<(FlatStr, Vec<i32>, Vec<f64>, Vec<f64>, Vec<u32>)> {
+    use mumdia_io::table::{require_no_nulls, StrBatch};
+    let mut pform = FlatStr::default();
+    pform.reserve_rows(kept_rows);
+    let mut charge = Vec::with_capacity(kept_rows);
+    let mut mz = Vec::with_capacity(kept_rows);
+    let mut apex_rt = Vec::with_capacity(kept_rows);
+    let mut source = Vec::with_capacity(kept_rows);
+    let mut read_rows = 0usize;
+    let mut kept_seen = 0usize;
+    for (file_idx, t) in tables.iter().enumerate() {
+        let src = source_of(file_idx);
+        let path = t.path();
+        let reader = t.batches_dict(
+            Some(&["peptidoform", "charge", "precursor_mz", "apex_rt"]),
+            SCORED_CHUNK_ROWS,
+            &["peptidoform"],
+        )?;
+        let sch = reader.schema();
+        let pf_i = sch.index_of("peptidoform")?;
+        let ch_i = sch.index_of("charge")?;
+        let mz_i = sch.index_of("precursor_mz")?;
+        let rt_i = sch.index_of("apex_rt")?;
+        for b in reader {
+            let b = b?;
+            let n_read = b.num_rows();
+            let start = read_rows;
+            let end = start + n_read;
+            let pf_col = b.column(pf_i);
+            require_no_nulls(pf_col.as_ref(), "peptidoform", path, start)?;
+            if mask.is_some_and(|m| end > m.len()) {
+                return Err(anyhow!(
+                    "rescore: the overlap mask is shorter than the competed rows"
+                ));
+            }
+            read_rows = end;
+            if mask.is_some_and(|m| m.all_false_in(start, end)) {
+                continue;
+            }
+            let pf_view =
+                StrBatch::of(pf_col).ok_or_else(|| anyhow!("column 'peptidoform' is not utf8"))?;
+            let ch_col = b.column(ch_i);
+            let ch_any = ch_col.as_any();
+            let ch_i32 = ch_any.downcast_ref::<arrow::array::Int32Array>();
+            let ch_i64 = ch_any.downcast_ref::<arrow::array::Int64Array>();
+            let ch_u32 = ch_any.downcast_ref::<arrow::array::UInt32Array>();
+            let ch_f64 = ch_any.downcast_ref::<Float64Array>();
+            let ch_f32 = ch_any.downcast_ref::<Float32Array>();
+            if ch_i32.is_none()
+                && ch_i64.is_none()
+                && ch_u32.is_none()
+                && ch_f64.is_none()
+                && ch_f32.is_none()
+            {
+                return Err(anyhow!(
+                    "column 'charge' has unsupported integer/float type"
+                ));
+            }
+            let mz_arr = b
+                .column(mz_i)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| anyhow!("column 'precursor_mz' is not f64"))?;
+            let rt_arr = b
+                .column(rt_i)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| anyhow!("column 'apex_rt' is not f64"))?;
+            for k in 0..n_read {
+                if mask.is_some_and(|m| !m.get(start + k)) {
+                    continue;
+                }
+                let s = match &pf_view {
+                    StrBatch::Plain(a) => {
+                        if a.is_null(k) {
+                            return Err(anyhow!(
+                                "column 'peptidoform' has a NULL at row {}",
+                                start + k
+                            ));
+                        }
+                        a.value(k)
+                    }
+                    StrBatch::Dict {
+                        keys,
+                        key_nulls,
+                        values,
+                    } => {
+                        if key_nulls.is_some_and(|n| n.is_null(k)) {
+                            return Err(anyhow!(
+                                "column 'peptidoform' has a NULL at row {}",
+                                start + k
+                            ));
+                        }
+                        let key = usize::try_from(keys[k])
+                            .ok()
+                            .filter(|&i| i < values.len())
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "column 'peptidoform' has an invalid dictionary key at row {}",
+                                    start + k
+                                )
+                            })?;
+                        if values.is_null(key) {
+                            return Err(anyhow!(
+                                "column 'peptidoform' has a NULL at row {}",
+                                start + k
+                            ));
+                        }
+                        values.value(key)
+                    }
+                };
+                pform.push(s);
+                let z = if let Some(a) = ch_i32 {
+                    a.value(k)
+                } else if let Some(a) = ch_i64 {
+                    a.value(k) as i32
+                } else if let Some(a) = ch_u32 {
+                    a.value(k) as i32
+                } else if let Some(a) = ch_f64 {
+                    a.value(k) as i32
+                } else {
+                    ch_f32.expect("checked above").value(k) as i32
+                };
+                charge.push(z);
+                mz.push(if mz_arr.is_null(k) {
+                    f64::NAN
+                } else {
+                    mz_arr.value(k)
+                });
+                apex_rt.push(if rt_arr.is_null(k) {
+                    f64::NAN
+                } else {
+                    rt_arr.value(k)
+                });
+                source.push(src);
+                kept_seen += 1;
+            }
+        }
+    }
+    refuse_row_disagreement("the contextual metadata", read_rows, uncut_rows)?;
+    refuse_row_disagreement("the kept contextual metadata", kept_seen, kept_rows)?;
+    Ok((pform, charge, mz, apex_rt, source))
+}
+
+/// Context-aware prefilter fallback used only when Phase 5 contextual features are enabled,
+/// keeping `rescore/prefilter.rs`'s 2-pass streaming path unchanged for the default case.
+#[allow(clippy::too_many_arguments)]
+fn prefilter_mask_with_ctx(
+    tables: &[TableFile],
     p: &RescoreParams,
     available: &[String],
     is_decoy: &[bool],
     base: &[u32],
     prelim: &[f64],
     total_rows: usize,
-    ctx_feats: Option<&context_features::ContextFeatures>,
-) -> Result<Option<Vec<bool>>> {
-    // A speed and memory lever for large pools: on a small one it saves seconds and can cost
-    // identifications (the 27,376-PSM AIF entrapment run lost 1.3% of its real precursors for 2 s
-    // of a 10 s rescore), so a pool below `rescore.prefilter_min_psms` goes through whole.
+    base_keep: Option<MaskRef<'_>>,
+    ctx_feats: &context_features::ContextFeatures,
+) -> Result<Option<KeepMask>> {
     if total_rows < p.cfg.prefilter_min_psms {
         info!(
             psms = total_rows,
@@ -3339,10 +5111,6 @@ fn prefilter_mask(
         warn!("rescore: prefilter not applied ({why}); every PSM goes to the classifier");
         Ok(None)
     };
-    // A cut by decoy share on a pool with few decoys removes targets the q values need: one
-    // decoy in 316 PSMs put the cut at that decoy, kept 96 targets and raised the q floor
-    // 1/T above 1%, so nothing passed. The classifier's own minimum applies to the decoys
-    // the cut keeps, and 100 at least: fewer would rank the pool by prelim_score.
     let n_dec = is_decoy.iter().filter(|&&d| d).count();
     if prefilter_decoys_kept(n_dec, p.cfg.prefilter_keep_decoys)
         < p.cfg.min_train_decoys.max(PREFILTER_MIN_DECOYS)
@@ -3358,23 +5126,31 @@ fn prefilter_mask(
         return skip("a non-finite prelim_score");
     }
     let t = Instant::now();
-    let pf_extra: Vec<&[f32]> = ctx_feats
-        .map(|cf| cf.prefilter_slices())
-        .unwrap_or_default();
+    let pf_extra: Vec<&[f32]> = ctx_feats.prefilter_slices();
     let pf_extra_opt = (!pf_extra.is_empty()).then_some(pf_extra.as_slice());
-    let m = load_feature_matrix_with_extra(p.competed, &cols, total_rows, None, pf_extra_opt)?;
-    // The model indexes the labels, the fold keys and the scores by the matrix's rows.
+    let (m, bad_m) = load_feature_matrix_with_open_extra(
+        tables,
+        &cols,
+        total_rows,
+        base_keep,
+        pf_extra_opt,
+        LoadNonFinite::Record,
+    )?;
     refuse_row_disagreement("the prefilter matrix", m.rows(), is_decoy.len())?;
-    if m.find_non_finite().is_some() {
+    if bad_m.is_some() || m.find_non_finite().is_some() {
         return skip("a non-finite value in its feature columns");
     }
-    // The second start of a fold whose stride sample cannot be fitted: on a single-cell plate
-    // the seed score is the one column with confident targets (234 at q 0.01 on eight cells,
-    // where `prelim_score` and every prefilter column had none). Read whether used or not.
     let seed_col = [PREFILTER_SEED_COLUMN.to_string()];
     let seed: Option<Vec<f64>> = if available.contains(&seed_col[0]) {
-        let s = load_feature_matrix(p.competed, &seed_col, total_rows, None)?;
-        (s.rows() == m.rows() && s.find_non_finite().is_none())
+        let (s, bad_s) = load_feature_matrix_with_open_extra(
+            tables,
+            &seed_col,
+            total_rows,
+            base_keep,
+            None,
+            LoadNonFinite::Record,
+        )?;
+        (s.rows() == m.rows() && bad_s.is_none() && s.find_non_finite().is_none())
             .then(|| (0..s.rows()).map(|i| s.row(i)[0] as f64).collect())
     } else {
         None
@@ -3392,51 +5168,163 @@ fn prefilter_mask(
     }) else {
         return skip("too few confident targets in a fold to fit on");
     };
-    // One finite score per PSM, or no cut: a score that is not a number has no place in
-    // the ranking the cut is made on.
     if scores.len() != is_decoy.len() || scores.iter().any(|s| !s.is_finite()) {
         return skip("the prefilter model gave a score that is not a finite number");
     }
     let mask = prefilter_decoy_cut_mask(&scores, is_decoy, p.cfg.prefilter_keep_decoys);
+    let km = KeepMask::from_predicate_par(mask.len(), |i| mask[i]);
     info!(
         features = cols.len(),
         elapsed_ms = t.elapsed().as_millis() as u64,
         "rescore: prefilter model fitted out of fold"
     );
-    Ok(Some(mask))
+    Ok(Some(km))
 }
 
-/// The engine's own copy of the feature values: one contiguous f32 buffer.
+/// How [`load_feature_matrix_with_open_extra`] reacts to a non-finite feature (or reaching a
+/// known non-finite scalar row) while streaming decoded batches into the matrix.
+#[derive(Clone, Copy)]
+enum LoadNonFinite<'a> {
+    /// Record the row-major-first `(flat_row, col, value)` while each batch is in cache
+    /// and keep loading every row.
+    Record,
+    /// Abort immediately on the first offending batch via [`bail_non_finite`] before
+    /// copying that batch into the matrix or reading any further batches.
+    Bail {
+        bad_scalar: Option<usize>,
+        /// Full feature-name list including any appended contextual slices.
+        report_names: &'a [String],
+    },
+}
+
+type LoadedFeatureMatrix = (FeatureMatrix, Option<(usize, usize, f32)>);
+
+#[cfg(test)]
+fn load_feature_matrix_with_open(
+    tables: &[TableFile],
+    feat_names: &[String],
+    total_rows: usize,
+    keep: Option<MaskRef<'_>>,
+    policy: LoadNonFinite<'_>,
+) -> Result<LoadedFeatureMatrix> {
+    load_feature_matrix_with_open_extra(tables, feat_names, total_rows, keep, None, policy)
+}
+
+fn load_feature_matrix_with_open_extra(
+    tables: &[TableFile],
+    feat_names: &[String],
+    total_rows: usize,
+    keep: Option<MaskRef<'_>>,
+    extra_cols: Option<&[&[f32]]>,
+    policy: LoadNonFinite<'_>,
+) -> Result<LoadedFeatureMatrix> {
+    let nf = feat_names.len() + extra_cols.map_or(0, |e| e.len());
+    let mut m = FeatureMatrix::with_capacity(total_rows, nf);
+    let mut block: Vec<f32> = Vec::new();
+    let mut first_bad: Option<(usize, usize, f32)> = None;
+    for_each_feature_batch_open_with_extra(tables, feat_names, keep, extra_cols, |b| {
+        if b.rows > 0 && nf > 0 {
+            let need = b.rows * nf;
+            if block.len() < need {
+                block.resize(need, 0.0);
+            }
+            let track_nf = matches!(policy, LoadNonFinite::Bail { .. }) || first_bad.is_none();
+            let (bad_feature, _) = b.transpose_tiled_into(&mut block[..need], false, track_nf);
+            match policy {
+                LoadNonFinite::Bail {
+                    bad_scalar,
+                    report_names,
+                } => {
+                    if bad_feature.is_some()
+                        || bad_scalar.is_some_and(|scalar_row| scalar_row < b.first_row + b.rows)
+                    {
+                        bail_non_finite(bad_feature, bad_scalar, report_names)?;
+                    }
+                }
+                LoadNonFinite::Record => {
+                    if first_bad.is_none() {
+                        first_bad = bad_feature;
+                    }
+                }
+            }
+            m.push_row(&block[..need]);
+        } else {
+            match policy {
+                LoadNonFinite::Bail {
+                    bad_scalar,
+                    report_names,
+                } => {
+                    if bad_scalar.is_some_and(|scalar_row| scalar_row < b.first_row + b.rows) {
+                        bail_non_finite(None, bad_scalar, report_names)?;
+                    }
+                }
+                LoadNonFinite::Record => {}
+            }
+        }
+        Ok(())
+    })?;
+    Ok((m.finish()?, first_bad))
+}
+
+/// The engine's own copy of the feature values: one contiguous f32 buffer, along with the
+/// row-major-first non-finite `(flat_row, col, value)` spotted inline while each decoded
+/// batch was still in cache.
 fn load_feature_matrix(
     competed: &[String],
     feat_names: &[String],
     total_rows: usize,
     keep: Option<&[bool]>,
-) -> Result<FeatureMatrix> {
-    load_feature_matrix_with_extra(competed, feat_names, total_rows, keep, None)
+) -> Result<LoadedFeatureMatrix> {
+    let tables: Vec<TableFile> = competed
+        .iter()
+        .map(|path| TableFile::open(path))
+        .collect::<Result<_>>()?;
+    load_feature_matrix_with_open_extra(
+        &tables,
+        feat_names,
+        total_rows,
+        keep.map(MaskRef::Bools),
+        None,
+        LoadNonFinite::Record,
+    )
 }
 
-fn load_feature_matrix_with_extra(
-    competed: &[String],
+/// [`load_feature_matrix_with_open`] with immediate early abort via [`bail_non_finite`] on
+/// the first offending batch (feature or scalar), matching the streamed handoff's validation.
+#[cfg(test)]
+fn load_feature_matrix_validated_open(
+    tables: &[TableFile],
     feat_names: &[String],
     total_rows: usize,
-    keep: Option<&[bool]>,
-    extra_cols: Option<&[&[f32]]>,
+    keep: Option<MaskRef<'_>>,
+    bad_scalar: Option<usize>,
 ) -> Result<FeatureMatrix> {
-    let nf = feat_names.len() + extra_cols.map_or(0, |e| e.len());
-    let mut m = FeatureMatrix::with_capacity(total_rows, nf);
-    // One row-major block per batch, filled in parallel and appended. The block is reused,
-    // so after the first batch it costs no allocation; the values are the ones
-    // `for_each_feature_row` hands out, in the same rows.
-    let mut block: Vec<f32> = Vec::new();
-    for_each_feature_batch_with_extra(competed, feat_names, keep, extra_cols, |b| {
-        block.clear();
-        block.resize(b.rows * nf, 0.0);
-        b.rows_into(0, &mut block);
-        m.push_row(&block);
-        Ok(())
-    })?;
-    m.finish()
+    load_feature_matrix_validated_open_extra(
+        tables, feat_names, feat_names, total_rows, keep, None, bad_scalar,
+    )
+}
+
+fn load_feature_matrix_validated_open_extra(
+    tables: &[TableFile],
+    feat_names: &[String],
+    report_names: &[String],
+    total_rows: usize,
+    keep: Option<MaskRef<'_>>,
+    extra_cols: Option<&[&[f32]]>,
+    bad_scalar: Option<usize>,
+) -> Result<FeatureMatrix> {
+    let (m, _) = load_feature_matrix_with_open_extra(
+        tables,
+        feat_names,
+        total_rows,
+        keep,
+        extra_cols,
+        LoadNonFinite::Bail {
+            bad_scalar,
+            report_names,
+        },
+    )?;
+    Ok(m)
 }
 
 /// Report the first non-finite input value, whichever kind of column it is in.
@@ -3589,8 +5477,12 @@ fn handoff_space(rows: u64, nf: u64, format: HandoffFormat, memmap: u64) -> Spac
             cells.saturating_mul(4),
         ),
     };
-    // SpecId, Label, ScanNr, ExpMass, CalcMass, Peptide, Proteins; then keys and output.
-    let per_row = rows.saturating_mul(48 + 4 + 20);
+    let per_row = match format {
+        // Raw handoff v2: 1 B Label (Int8) + 4 B fold_key (UInt32) + ~20 B output.
+        HandoffFormat::Raw => rows.saturating_mul(1 + 4 + 20),
+        // SpecId, Label, ScanNr, ExpMass, CalcMass, Peptide, Proteins; then keys and output.
+        HandoffFormat::Pin | HandoffFormat::Parquet => rows.saturating_mul(48 + 4 + 20),
+    };
     SpaceNeed {
         floor,
         estimate: estimate.saturating_add(per_row).saturating_add(memmap),
@@ -3854,6 +5746,16 @@ fn invocation_tag(out: &str) -> String {
 /// rescore failed with `OSError: [Errno 22]` on a path it did not own. The names are
 /// `rescore_<output stem>_<PID>_<nonce>` ([`invocation_tag`]), and a tag whose files, or
 /// the NN worker's memmap beside its output, already exist is drawn again.
+fn resolve_handoff_kind(cfg: &RescoreConfig, script_name: &str) -> HandoffKind {
+    use mumdia_core::config::Handoff;
+    let nn = script_name.contains("nn_rescore");
+    match (cfg.handoff, nn) {
+        (Handoff::Parquet, true) => HandoffKind::Parquet,
+        (Handoff::Raw, true) => HandoffKind::Raw,
+        (Handoff::Tsv, _) | (_, false) => HandoffKind::Pin,
+    }
+}
+
 fn sidecar_paths(p: &RescoreParams, script_name: &str) -> SidecarPaths {
     std::fs::create_dir_all(p.work_dir).ok();
     let stem = std::path::Path::new(p.out)
@@ -3865,21 +5767,16 @@ fn sidecar_paths(p: &RescoreParams, script_name: &str) -> SidecarPaths {
     // warning beats failing a configured run.
     use mumdia_core::config::Handoff;
     let nn = script_name.contains("nn_rescore");
-    let kind = match (p.cfg.handoff, nn) {
-        (Handoff::Parquet, true) => HandoffKind::Parquet,
-        (Handoff::Raw, true) => HandoffKind::Raw,
-        (Handoff::Tsv, _) => HandoffKind::Pin,
-        (other, false) => {
-            tracing::warn!(
-                script = script_name,
-                handoff = ?other,
-                "rescore.handoff={} is supported only by the nn_torch sidecar (mokapot reads \
-                 a PIN through mokapot.read_pin); writing the tab-separated PIN instead",
-                if other == Handoff::Raw { "raw" } else { "parquet" }
-            );
-            HandoffKind::Pin
-        }
-    };
+    if !nn && p.cfg.handoff != Handoff::Tsv {
+        tracing::warn!(
+            script = script_name,
+            handoff = ?p.cfg.handoff,
+            "rescore.handoff={} is supported only by the nn_torch sidecar (mokapot reads \
+             a PIN through mokapot.read_pin); writing the tab-separated PIN instead",
+            if p.cfg.handoff == Handoff::Raw { "raw" } else { "parquet" }
+        );
+    }
+    let kind = resolve_handoff_kind(p.cfg, script_name);
     let named = |tag: &str| {
         let handoff = match kind {
             HandoffKind::Parquet => format!("{}/rescore_{tag}.features.parquet", p.work_dir),
@@ -3982,19 +5879,19 @@ impl std::error::Error for NoTrainingSignal {}
 /// `prewritten` is `Some` when the handoff was already streamed straight from the competed
 /// parquet, which is what happens under `rescore.strict` (see `run`); then there is no
 /// engine-side matrix and `feats` is `None`. Otherwise the handoff is written here, from
-/// the matrix, and released afterwards if strict allows it.
+/// the matrix, and released before spawning the worker.
 #[allow(clippy::too_many_arguments)]
 fn run_pin_sidecar(
     p: &RescoreParams,
     script_name: &str,
     feat_names: &[String],
-    cid: &[u32],
-    is_decoy: &[bool],
-    pform: &FlatStr,
-    protein: &FlatStr,
-    mz: &[f64],
+    n_rows: usize,
+    is_decoy_slot: &mut Option<Vec<bool>>,
+    base_slot: &mut Option<Vec<u32>>,
+    prelim_slot: &mut Option<Vec<f64>>,
+    pin_meta_slot: &mut Option<PinHandoffMeta>,
     feats: &mut Option<FeatureMatrix>,
-    base: &[u32],
+    release_meta_before_spawn: bool,
     prewritten: Option<SidecarPaths>,
 ) -> Result<Vec<f64>> {
     let python = p.cfg.python.as_deref().ok_or_else(|| {
@@ -4005,10 +5902,21 @@ fn run_pin_sidecar(
         Some(paths) => paths,
         None => {
             let paths = sidecar_paths(p, script_name);
+            let is_decoy = is_decoy_slot.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("rescore: labels were released before the {script_name} handoff")
+            })?;
+            let base = base_slot.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("rescore: fold keys were released before the {script_name} handoff")
+            })?;
+            let (write_feat_names, dropped_const) = if paths.kind == HandoffKind::Raw {
+                raw_handoff_features(p.competed, feat_names)?
+            } else {
+                (feat_names.to_vec(), Vec::new())
+            };
             check_sidecar_space(
                 &paths.dir(),
-                cid.len(),
-                feat_names.len(),
+                n_rows,
+                write_feat_names.len(),
                 paths.format(),
                 script_name.contains("nn_rescore"),
             )?;
@@ -4017,20 +5925,54 @@ fn run_pin_sidecar(
                     "rescore: the feature matrix was released before the {script_name} handoff"
                 )
             })?;
-            // Key the handoff on the unique row index i (SpecId=psm_i, ScanNr=i), NOT
-            // candidate_id: candidate_id is the library index and repeats across runs, so
-            // an experiment-wide (multi-file) PIN would collide on ScanNr and mokapot's
-            // per-spectrum competition would collapse the runs. The row index is unique
-            // across the whole concatenation. Single-run behaviour is unchanged (the
-            // mapping is bijective and mokapot does not use SpecId/ScanNr as features).
+            let keep_idx: Option<Vec<usize>> = if dropped_const.is_empty() {
+                None
+            } else {
+                let kept_set: std::collections::HashSet<&str> =
+                    write_feat_names.iter().map(String::as_str).collect();
+                Some(
+                    feat_names
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, name)| kept_set.contains(name.as_str()).then_some(j))
+                        .collect(),
+                )
+            };
             let written = (|| {
-                let mut w = HandoffWriter::new(&paths, feat_names, is_decoy, pform, protein, mz)?;
-                for i in 0..cid.len() {
-                    w.push_row(i, matrix.row(i))?;
+                let meta = if paths.kind == HandoffKind::Raw {
+                    HandoffMeta::Raw {
+                        is_decoy,
+                        fold_key: base,
+                        dropped_constant_cols: &dropped_const,
+                    }
+                } else {
+                    let pm = pin_meta_slot.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("rescore: missing PIN handoff metadata for {script_name}")
+                    })?;
+                    HandoffMeta::Pin {
+                        is_decoy,
+                        pform: &pm.pform,
+                        protein: &pm.protein,
+                        mz: &pm.mz,
+                    }
+                };
+                let mut w = HandoffWriter::new(&paths, &write_feat_names, meta)?;
+                if let Some(ref cols) = keep_idx {
+                    let mut proj = vec![0.0f32; cols.len()];
+                    for i in 0..n_rows {
+                        let row = matrix.row(i);
+                        for (dst, &src) in proj.iter_mut().zip(cols.iter()) {
+                            *dst = row[src];
+                        }
+                        w.push_row(i, &proj)?;
+                    }
+                } else {
+                    for i in 0..n_rows {
+                        w.push_row(i, matrix.row(i))?;
+                    }
                 }
-                w.finish()
+                w.finish_timed().map(|(rows, _)| rows)
             })();
-            // As on the streamed path: a failed write leaves no truncated file behind.
             let rows = match written {
                 Ok(rows) => rows,
                 Err(e) => {
@@ -4041,7 +5983,8 @@ fn run_pin_sidecar(
             tracing::info!(
                 path = %paths.handoff,
                 rows,
-                features = feat_names.len(),
+                features = write_feat_names.len(),
+                dropped_constant = dropped_const.len(),
                 handoff = ?paths.kind,
                 "rescore: wrote the sidecar feature table"
             );
@@ -4051,68 +5994,49 @@ fn run_pin_sidecar(
     let (pin, outp) = (&paths.handoff, &paths.out);
     let mut unread = HandoffGuard::new(&paths);
 
-    // Cross-validation fold keys, row-aligned to the PIN.
-    //
-    // The NN worker derived its fold from `md5(strip_pep(Peptide))`, and `strip_pep`
-    // removes bracketed mods and flanking residues but not the `DECOY_` marker, so a
-    // target and its paired decoy landed in DIFFERENT folds -- while `percolator_lite`
-    // keys on `base_peptide_id` and pairs them, and docs/11 claimed the two used "the
-    // same CV-fold scheme". Stripping the prefix would only fix the shift-decoy library:
-    // a reverse decoy's peptidoform is the reversed sequence, so no string derived from
-    // it can reach its target. `base_peptide_id` is the pairing both builders preserve
-    // (`dprec = tprec.copy()`), so pass it explicitly.
-    //
-    // By environment variable rather than argv: the sidecar contract is positional and
-    // shared with `mokapot_worker.py`, and the NN hyperparameters already travel this way.
-    // A worker that does not read it simply keeps its previous behaviour.
-    let foldkeys = &paths.foldkeys;
-    if let Err(e) = write_table(foldkeys, vec![Col::U32("fold_key".into(), base.to_vec())]) {
-        // The handoff is complete, but no worker is started without its fold keys, so it
-        // would only hold the space that the failed write most likely ran out of.
-        paths.discard();
-        return Err(e);
-    }
+    // Raw handoff v2 embeds `fold_key` inside `meta.parquet`, so skip the separate
+    // `.foldkeys.parquet` file there; Parquet/PIN keep chunked `foldkeys.parquet`.
+    let foldkeys_env = if paths.kind == HandoffKind::Raw {
+        ""
+    } else {
+        let base = base_slot.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "rescore: fold keys were released before writing {script_name} fold keys"
+            )
+        })?;
+        if let Err(e) = write_foldkeys_chunked(&paths.foldkeys, base) {
+            paths.discard();
+            return Err(e);
+        }
+        paths.foldkeys.as_str()
+    };
     let handoff_ms = t_handoff.elapsed().as_millis();
 
-    // Everything the worker reads is on disk now. Under `strict` a sidecar failure is an
-    // error rather than a fall back to native_tda, so nothing downstream reads the engine's
-    // copy of the matrix again: release it before the child starts instead of holding it
-    // idle beside the worker's own for the whole training run. Measured on the six-run
-    // Astral pool (3.13M x 387): the engine sat at 5.3 GB of a 17.9 GB process-tree peak.
-    // Under strict the matrix is usually never built at all (the handoff was streamed),
-    // and then there is nothing to release.
-    if p.cfg.strict {
-        if let Some(bytes) = feats.as_ref().map(|m| m.bytes()) {
-            *feats = None;
-            tracing::info!(
-                released = %human_bytes(bytes as f64),
-                "rescore: released the engine's feature matrix for the sidecar run"
-            );
-        }
+    // Release the feature matrix, temporary PIN metadata, and (under `stream_to_handoff`)
+    // Pass 1a vectors before spawning Python so live Rust heap stays minimal across training.
+    if let Some(bytes) = feats.as_ref().map(|m| m.bytes()) {
+        *feats = None;
+        tracing::info!(
+            released = %human_bytes(bytes as f64),
+            "rescore: released the engine's feature matrix for the sidecar run"
+        );
+    }
+    *pin_meta_slot = None;
+    if release_meta_before_spawn {
+        *is_decoy_slot = None;
+        *base_slot = None;
+        *prelim_slot = None;
     }
 
     let script = crate::sidecar::resolve_script(p.script_dir, script_name);
-    // A killed `mumdia` runs no destructor, so nothing here can stop this worker: Ctrl-C
-    // reaches it through the terminal's process group, and the desktop stops a run's whole
-    // process tree. An orphan cannot break a later rescore, whose files are named apart
-    // (`sidecar_paths`).
     let mut child = std::process::Command::new(python)
         .arg(&script)
         .arg(pin)
         .arg(outp)
         .env("PYTHONUTF8", "1")
-        // Pass the configured NN hyperparameters so the worker uses them instead
-        // of its own defaults, and so the folds/num_iter/train_fdr recorded in the
-        // report reflect the values actually used
-        // (docs/18_findings_and_decisions.md). mokapot_worker.py, which shares this PIN
-        // contract, reads the folds and the training FDR; its iterations are
-        // MUMDIA_BREW_ITERS (`mokapot_brew_iters`). `NN_ENV_SET_BY_ENGINE` lists these names.
         .env("MUMDIA_NN_FOLDS", p.cfg.folds.to_string())
         .env("MUMDIA_NN_ITERS", p.cfg.num_iter.to_string())
         .env("MUMDIA_NN_TRAIN_FDR", p.cfg.train_fdr.to_string())
-        // Training-set reduction. Passed unconditionally so the report and the worker
-        // agree on what ran; the defaults (0 / random) are the worker's own, so an
-        // unconfigured run behaves exactly as before.
         .env("MUMDIA_NN_NEG_RATIO", p.cfg.train_neg_ratio.to_string())
         .env(
             "MUMDIA_NN_NEG_SELECT",
@@ -4134,17 +6058,11 @@ fn run_pin_sidecar(
         .env("MUMDIA_NN_WARM_EPOCHS", p.cfg.train_warm_epochs.to_string())
         .env("MUMDIA_NN_MARGIN_FRAC", p.cfg.train_margin_frac.to_string())
         .env("MUMDIA_NN_SEEDS", p.cfg.seeds.max(1).to_string())
-        .env("MUMDIA_NN_FOLD_KEYS", foldkeys)
+        .env("MUMDIA_NN_FOLD_KEYS", foldkeys_env)
         .spawn()
-        .map_err(|e| {
-            // A bare `.spawn()?` reported only "No such file or directory (os error 2)" with
-            // no indication of WHICH path was missing - the usual failure when a config moves
-            // between machines.
-            anyhow::anyhow!("spawning sidecar failed: {python} {script}: {e}")
-        })?;
+        .map_err(|e| anyhow::anyhow!("spawning sidecar failed: {python} {script}: {e}"))?;
     let t_worker = Instant::now();
     let status = child.wait()?;
-    // The worker has run and exited: from here its result decides what happens to the files.
     unread.keep();
     let remove_files = || {
         let files = paths.files();
@@ -4154,7 +6072,6 @@ fn run_pin_sidecar(
         )
     };
     if script_name.contains("nn_rescore") && status.code() == Some(NO_TRAINING_SIGNAL_EXIT) {
-        // The stage succeeds on prelim_score, so nothing reads these files again.
         remove_files();
         return Err(anyhow::Error::new(NoTrainingSignal {
             script: script_name.to_string(),
@@ -4169,14 +6086,10 @@ fn run_pin_sidecar(
     let worker_ms = t_worker.elapsed().as_millis();
     let t_read = Instant::now();
 
-    // The worker echoes the PIN's SpecId tail as `candidate_id`, which here is the
-    // flat row index. Exact, unique, finite coverage is part of the classifier
-    // contract: silently assigning a worst score to missing rows changes the
-    // trained population and can invalidate sensitivity/FDR comparisons.
     let t = TableFile::open(outp)?;
     let orow = t.u32("candidate_id")?;
     let osc = t.f64("score")?;
-    let aligned = align_sidecar_scores(&orow, &osc, cid.len(), script_name)?;
+    let aligned = align_sidecar_scores(&orow, &osc, n_rows, script_name)?;
     drop(t);
     info!(
         script = script_name,
@@ -4185,7 +6098,6 @@ fn run_pin_sidecar(
         read_scores_ms = t_read.elapsed().as_millis() as u64,
         "rescore: sidecar timings"
     );
-    // The scores are in memory and validated; the files are not read again.
     remove_files();
     Ok(aligned)
 }

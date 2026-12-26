@@ -232,7 +232,7 @@ fn status_phrase(gap: &RtCalibrationGap) -> &'static str {
         "no retention-time calibration: every candidate is extracted over the whole gradient"
     } else if gap.calibration_status == FALLBACK_LIBRARY_STATUS {
         "no retention-time calibration: candidates are extracted in the library-range fallback \
-         window (rt_im_train.fallback_windows = library, which auto is on spectra with 1/K0)"
+         window (rt_im_train.fallback_windows = library, which auto resolves to on both 3D and 4D runs)"
     } else {
         "too few anchors for a calibrated window: candidates are extracted in the broad \
          fallback window (rt_im_train.fallback_rt_window_s)"
@@ -346,42 +346,526 @@ pub fn warn_summary(gaps: &[RtCalibrationGap], n_runs: usize, n: &NativePredicti
 /// judge a library by.
 const MIN_MODFORM_GROUPS: u64 = 20;
 
+/// FNV-1a 64-bit followed by a SplitMix64 avalanche finalizer so single-residue
+/// modification-site isomers (e.g. `PEPS[Phospho]TK` vs `PEPST[Phospho]K`) disperse evenly
+/// across all 61 kept hash bits.
+#[inline]
+fn hash_pform(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+#[derive(Default)]
+struct U32FxHasher(u64);
+
+impl std::hash::Hasher for U32FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FxMap<V> = std::collections::HashMap<u32, V, std::hash::BuildHasherDefault<U32FxHasher>>;
+
+trait GroupState: Copy + Default {
+    type Bits: Copy;
+    fn update(&mut self, form_hash: u64, irt_bits: Self::Bits);
+    fn is_multi(self) -> bool;
+    fn is_collapsed(self) -> bool;
+}
+
+const FLAG32_SEEN: u32 = 1;
+const FLAG32_MULTI_FORM: u32 = 2;
+const FLAG32_DIFF_IRT: u32 = 4;
+
+/// Packed 12-byte per-base-peptide state for `Float32` `predicted_irt` (align 4, zero padding).
+/// All-zero `default()` represents an unseen base peptide.
+#[derive(Clone, Copy, Default)]
+struct GroupState32 {
+    form_lo: u32,
+    /// Bits 0..3: SEEN (1), MULTI_FORM (2), DIFF_IRT (4); bits 3..32: upper 29 bits of hash.
+    form_hi_flags: u32,
+    irt_bits: u32,
+}
+
+impl GroupState for GroupState32 {
+    type Bits = u32;
+
+    #[inline]
+    fn update(&mut self, form_hash: u64, irt_bits: u32) {
+        let lo = form_hash as u32;
+        let hi = ((form_hash >> 32) as u32) & !0x7;
+        if self.form_hi_flags & FLAG32_SEEN == 0 {
+            self.form_lo = lo;
+            self.form_hi_flags = hi | FLAG32_SEEN;
+            self.irt_bits = irt_bits;
+        } else {
+            let mut flags = self.form_hi_flags & 0x7;
+            if self.form_lo != lo || (self.form_hi_flags & !0x7) != hi {
+                flags |= FLAG32_MULTI_FORM;
+            }
+            if self.irt_bits != irt_bits {
+                flags |= FLAG32_DIFF_IRT;
+            }
+            self.form_hi_flags = (self.form_hi_flags & !0x7) | flags;
+        }
+    }
+
+    #[inline]
+    fn is_multi(self) -> bool {
+        self.form_hi_flags & FLAG32_MULTI_FORM != 0
+    }
+
+    #[inline]
+    fn is_collapsed(self) -> bool {
+        (self.form_hi_flags & (FLAG32_MULTI_FORM | FLAG32_DIFF_IRT)) == FLAG32_MULTI_FORM
+    }
+}
+
+const FLAG64_SEEN: u64 = 1;
+const FLAG64_MULTI_FORM: u64 = 2;
+const FLAG64_DIFF_IRT: u64 = 4;
+
+/// Packed 16-byte per-base-peptide state for `Float64` (or other numeric) `predicted_irt`.
+#[derive(Clone, Copy, Default)]
+struct GroupState64 {
+    /// Bits 0..3: SEEN (1), MULTI_FORM (2), DIFF_IRT (4); bits 3..64: upper 61 bits of hash.
+    form_and_flags: u64,
+    irt_bits: u64,
+}
+
+impl GroupState for GroupState64 {
+    type Bits = u64;
+
+    #[inline]
+    fn update(&mut self, form_hash: u64, irt_bits: u64) {
+        let kept = form_hash & !0x7;
+        if self.form_and_flags & FLAG64_SEEN == 0 {
+            self.form_and_flags = kept | FLAG64_SEEN;
+            self.irt_bits = irt_bits;
+        } else {
+            let mut flags = self.form_and_flags & 0x7;
+            if (self.form_and_flags & !0x7) != kept {
+                flags |= FLAG64_MULTI_FORM;
+            }
+            if self.irt_bits != irt_bits {
+                flags |= FLAG64_DIFF_IRT;
+            }
+            self.form_and_flags = (self.form_and_flags & !0x7) | flags;
+        }
+    }
+
+    #[inline]
+    fn is_multi(self) -> bool {
+        self.form_and_flags & FLAG64_MULTI_FORM != 0
+    }
+
+    #[inline]
+    fn is_collapsed(self) -> bool {
+        (self.form_and_flags & (FLAG64_MULTI_FORM | FLAG64_DIFF_IRT)) == FLAG64_MULTI_FORM
+    }
+}
+
+trait IrtFeed<S: GroupState> {
+    fn feed(
+        b: &arrow::record_batch::RecordBatch,
+        lib_precursors: &str,
+        on_row: impl FnMut(u32, u64, S::Bits),
+    ) -> Result<()>;
+}
+
+struct F32Feed;
+
+impl IrtFeed<GroupState32> for F32Feed {
+    fn feed(
+        b: &arrow::record_batch::RecordBatch,
+        lib_precursors: &str,
+        mut on_row: impl FnMut(u32, u64, u32),
+    ) -> Result<()> {
+        use crate::stages::second_pass::{str_col, u32_col};
+        use arrow::array::{Array, Float32Array, StringArray, UInt32Array};
+        use mumdia_io::table::StrBatch;
+
+        let schema = b.schema();
+        let i_base = schema.index_of("base_peptide_id")?;
+        let i_pform = schema.index_of("peptidoform")?;
+        let i_irt = schema.index_of("predicted_irt")?;
+        let i_label = schema.index_of("label")?;
+
+        let base_fallback;
+        let base = match b.column(i_base).as_any().downcast_ref::<UInt32Array>() {
+            Some(a) => a,
+            None => {
+                base_fallback = u32_col(b, "base_peptide_id", lib_precursors)?;
+                &base_fallback
+            }
+        };
+        let pform_fallback;
+        let pform = match b.column(i_pform).as_any().downcast_ref::<StringArray>() {
+            Some(a) => a,
+            None => {
+                pform_fallback = str_col(b, "peptidoform", lib_precursors)?;
+                &pform_fallback
+            }
+        };
+        let irt = b
+            .column(i_irt)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .ok_or_else(|| {
+                anyhow::anyhow!("column 'predicted_irt' in {lib_precursors} is not f32")
+            })?;
+        let irt_nulls = irt.null_count() > 0;
+        let irt_vals = irt.values();
+        let base_vals = base.values();
+        let n = b.num_rows();
+
+        match StrBatch::of(b.column(i_label)) {
+            Some(StrBatch::Dict {
+                keys,
+                key_nulls,
+                values,
+            }) => {
+                let decoy_key: Option<i32> = (0..values.len())
+                    .find(|&k| !values.is_null(k) && values.value(k) == "decoy")
+                    .map(|k| k as i32);
+                for (i, &bid) in base_vals.iter().enumerate().take(n) {
+                    if let Some(dk) = decoy_key {
+                        if key_nulls.is_none_or(|nl| !nl.is_null(i)) && keys[i] == dk {
+                            continue;
+                        }
+                    }
+                    let bits = if irt_nulls && irt.is_null(i) {
+                        f32::NAN.to_bits()
+                    } else {
+                        irt_vals[i].to_bits()
+                    };
+                    on_row(bid, hash_pform(pform.value(i)), bits);
+                }
+            }
+            Some(StrBatch::Plain(a)) => {
+                let label_nulls = a.null_count() > 0;
+                for (i, &bid) in base_vals.iter().enumerate().take(n) {
+                    if (!label_nulls || !a.is_null(i)) && a.value(i) == "decoy" {
+                        continue;
+                    }
+                    let bits = if irt_nulls && irt.is_null(i) {
+                        f32::NAN.to_bits()
+                    } else {
+                        irt_vals[i].to_bits()
+                    };
+                    on_row(bid, hash_pform(pform.value(i)), bits);
+                }
+            }
+            None => {
+                let label = str_col(b, "label", lib_precursors)?;
+                let label_nulls = label.null_count() > 0;
+                for (i, &bid) in base_vals.iter().enumerate().take(n) {
+                    if (!label_nulls || !label.is_null(i)) && label.value(i) == "decoy" {
+                        continue;
+                    }
+                    let bits = if irt_nulls && irt.is_null(i) {
+                        f32::NAN.to_bits()
+                    } else {
+                        irt_vals[i].to_bits()
+                    };
+                    on_row(bid, hash_pform(pform.value(i)), bits);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct F64Feed;
+
+impl IrtFeed<GroupState64> for F64Feed {
+    fn feed(
+        b: &arrow::record_batch::RecordBatch,
+        lib_precursors: &str,
+        mut on_row: impl FnMut(u32, u64, u64),
+    ) -> Result<()> {
+        use crate::stages::second_pass::{f64_col, str_col, u32_col};
+        use arrow::array::{Array, Float64Array, StringArray, UInt32Array};
+        use mumdia_io::table::StrBatch;
+
+        let schema = b.schema();
+        let i_base = schema.index_of("base_peptide_id")?;
+        let i_pform = schema.index_of("peptidoform")?;
+        let i_irt = schema.index_of("predicted_irt")?;
+        let i_label = schema.index_of("label")?;
+
+        let base_fallback;
+        let base = match b.column(i_base).as_any().downcast_ref::<UInt32Array>() {
+            Some(a) => a,
+            None => {
+                base_fallback = u32_col(b, "base_peptide_id", lib_precursors)?;
+                &base_fallback
+            }
+        };
+        let pform_fallback;
+        let pform = match b.column(i_pform).as_any().downcast_ref::<StringArray>() {
+            Some(a) => a,
+            None => {
+                pform_fallback = str_col(b, "peptidoform", lib_precursors)?;
+                &pform_fallback
+            }
+        };
+        let irt_fallback;
+        let irt = match b.column(i_irt).as_any().downcast_ref::<Float64Array>() {
+            Some(a) => a,
+            None => {
+                irt_fallback = f64_col(b, "predicted_irt", lib_precursors)?;
+                &irt_fallback
+            }
+        };
+        let irt_nulls = irt.null_count() > 0;
+        let irt_vals = irt.values();
+        let base_vals = base.values();
+        let n = b.num_rows();
+
+        match StrBatch::of(b.column(i_label)) {
+            Some(StrBatch::Dict {
+                keys,
+                key_nulls,
+                values,
+            }) => {
+                let decoy_key: Option<i32> = (0..values.len())
+                    .find(|&k| !values.is_null(k) && values.value(k) == "decoy")
+                    .map(|k| k as i32);
+                for (i, &bid) in base_vals.iter().enumerate().take(n) {
+                    if let Some(dk) = decoy_key {
+                        if key_nulls.is_none_or(|nl| !nl.is_null(i)) && keys[i] == dk {
+                            continue;
+                        }
+                    }
+                    let bits = if irt_nulls && irt.is_null(i) {
+                        f64::NAN.to_bits()
+                    } else {
+                        irt_vals[i].to_bits()
+                    };
+                    on_row(bid, hash_pform(pform.value(i)), bits);
+                }
+            }
+            Some(StrBatch::Plain(a)) => {
+                let label_nulls = a.null_count() > 0;
+                for (i, &bid) in base_vals.iter().enumerate().take(n) {
+                    if (!label_nulls || !a.is_null(i)) && a.value(i) == "decoy" {
+                        continue;
+                    }
+                    let bits = if irt_nulls && irt.is_null(i) {
+                        f64::NAN.to_bits()
+                    } else {
+                        irt_vals[i].to_bits()
+                    };
+                    on_row(bid, hash_pform(pform.value(i)), bits);
+                }
+            }
+            None => {
+                let label = str_col(b, "label", lib_precursors)?;
+                let label_nulls = label.null_count() > 0;
+                for (i, &bid) in base_vals.iter().enumerate().take(n) {
+                    if (!label_nulls || !label.is_null(i)) && label.value(i) == "decoy" {
+                        continue;
+                    }
+                    let bits = if irt_nulls && irt.is_null(i) {
+                        f64::NAN.to_bits()
+                    } else {
+                        irt_vals[i].to_bits()
+                    };
+                    on_row(bid, hash_pform(pform.value(i)), bits);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn scan_modform_groups<S: GroupState, F: IrtFeed<S>>(
+    t: &mumdia_io::table::TableFile,
+    lib_precursors: &str,
+    rg_sorted: bool,
+    all_have_stats: bool,
+    max_base: u64,
+    suffix_min: &[u32],
+) -> Result<(u64, u64)> {
+    let cols = ["base_peptide_id", "peptidoform", "predicted_irt", "label"];
+    if rg_sorted {
+        // Tier 1 (O(1) memory): row groups are ordered by base_peptide_id, so entries below
+        // suffix_min[g + 1] can never appear again and are flushed after each row group.
+        let mut active: FxMap<S> = FxMap::default();
+        let mut several = 0u64;
+        let mut collapsed = 0u64;
+        let parts = t.row_group_parts()?;
+        for (g, part) in parts.iter().enumerate() {
+            for b in part.batches_dict(Some(&cols), 1 << 16, &["label"])? {
+                let b = b?;
+                F::feed(&b, lib_precursors, |id, h, bits| {
+                    active.entry(id).or_default().update(h, bits);
+                })?;
+            }
+            if g + 1 < suffix_min.len() {
+                let next_min = suffix_min[g + 1];
+                active.retain(|&id, st| {
+                    if id < next_min {
+                        if st.is_multi() {
+                            several += 1;
+                            if st.is_collapsed() {
+                                collapsed += 1;
+                            }
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        for st in active.values() {
+            if st.is_multi() {
+                several += 1;
+                if st.is_collapsed() {
+                    collapsed += 1;
+                }
+            }
+        }
+        Ok((several, collapsed))
+    } else if all_have_stats && max_base <= t.nrows as u64 {
+        // Tier 2 (dense Vec, zero hashing on base_peptide_id).
+        let mut dense = vec![S::default(); (max_base as usize) + 1];
+        let mut overflow: FxMap<S> = FxMap::default();
+        for b in t.batches_dict(Some(&cols), 1 << 16, &["label"])? {
+            let b = b?;
+            F::feed(&b, lib_precursors, |id, h, bits| {
+                if let Some(slot) = dense.get_mut(id as usize) {
+                    slot.update(h, bits);
+                } else {
+                    overflow.entry(id).or_default().update(h, bits);
+                }
+            })?;
+        }
+        let mut several = 0u64;
+        let mut collapsed = 0u64;
+        for st in dense.iter().chain(overflow.values()) {
+            if st.is_multi() {
+                several += 1;
+                if st.is_collapsed() {
+                    collapsed += 1;
+                }
+            }
+        }
+        Ok((several, collapsed))
+    } else {
+        // Tier 3 (pre-sized FxMap fallback for missing stats or sparse ids).
+        let mut groups: FxMap<S> =
+            FxMap::with_capacity_and_hasher(t.nrows.min(1 << 18), Default::default());
+        for b in t.batches_dict(Some(&cols), 1 << 16, &["label"])? {
+            let b = b?;
+            F::feed(&b, lib_precursors, |id, h, bits| {
+                groups.entry(id).or_default().update(h, bits);
+            })?;
+        }
+        let mut several = 0u64;
+        let mut collapsed = 0u64;
+        for st in groups.values() {
+            if st.is_multi() {
+                several += 1;
+                if st.is_collapsed() {
+                    collapsed += 1;
+                }
+            }
+        }
+        Ok((several, collapsed))
+    }
+}
+
 /// Of the target stripped peptides (`base_peptide_id`) of a library that carry two or more
 /// modforms (distinct peptidoforms), how many there are and how many carry one
 /// `predicted_irt` on every one of them. Decoys are left out: an imported library's decoy
 /// shares its target's base peptide and copies its retention time.
 pub(crate) fn modform_irt_groups(lib_precursors: &str) -> Result<(u64, u64)> {
-    use crate::stages::second_pass::{f64_col, str_col, u32_col};
-    use std::hash::{Hash, Hasher};
     let t = mumdia_io::table::TableFile::open(lib_precursors)?;
-    let cols = ["base_peptide_id", "peptidoform", "predicted_irt", "label"];
-    // Per base peptide: its first modform (hashed) and that row's iRT, whether another
-    // modform was seen, and whether any row's iRT differed. Counted, never summed, so the
-    // map's order does not matter.
-    let mut groups: std::collections::HashMap<u32, (u64, u64, bool, bool)> = Default::default();
-    for b in t.batches(Some(&cols), 1 << 16)? {
-        let b = b?;
-        let base = u32_col(&b, "base_peptide_id", lib_precursors)?;
-        let pform = str_col(&b, "peptidoform", lib_precursors)?;
-        let irt = f64_col(&b, "predicted_irt", lib_precursors)?;
-        let label = str_col(&b, "label", lib_precursors)?;
-        for i in 0..b.num_rows() {
-            if label.value(i) == "decoy" {
-                continue;
+    if t.nrows == 0 {
+        return Ok((0, 0));
+    }
+    let non_empty_stats: Vec<mumdia_io::table::RowGroupStats> = t
+        .row_group_stats("base_peptide_id")?
+        .into_iter()
+        .filter(|s| s.rows > 0)
+        .collect();
+    let mut all_have_stats = !non_empty_stats.is_empty();
+    let mut max_base: u64 = 0;
+    for s in &non_empty_stats {
+        match (s.min, s.max) {
+            (Some(lo), Some(hi))
+                if lo.is_finite()
+                    && hi.is_finite()
+                    && lo >= 0.0
+                    && hi <= u32::MAX as f64
+                    && lo <= hi =>
+            {
+                max_base = max_base.max(hi.ceil() as u64);
             }
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            pform.value(i).hash(&mut h);
-            let (form, bits) = (h.finish(), irt.value(i).to_bits());
-            let g = groups
-                .entry(base.value(i))
-                .or_insert((form, bits, false, false));
-            g.2 |= form != g.0;
-            g.3 |= bits != g.1;
+            _ => {
+                all_have_stats = false;
+                break;
+            }
         }
     }
-    let several = groups.values().filter(|g| g.2).count() as u64;
-    let collapsed = groups.values().filter(|g| g.2 && !g.3).count() as u64;
-    Ok((several, collapsed))
+    let mut suffix_min: Vec<u32> = Vec::new();
+    let mut rg_sorted = false;
+    if all_have_stats && non_empty_stats.len() > 1 {
+        suffix_min = vec![u32::MAX; non_empty_stats.len()];
+        let mut cur = u32::MAX;
+        for g in (0..non_empty_stats.len()).rev() {
+            let mn = non_empty_stats[g].min.unwrap().floor() as u32;
+            cur = cur.min(mn);
+            suffix_min[g] = cur;
+        }
+        rg_sorted = (0..non_empty_stats.len() - 1).all(|g| {
+            let mx = non_empty_stats[g].max.unwrap().ceil() as u32;
+            mx <= suffix_min[g + 1]
+        });
+    }
+    let is_f32 = t.schema.field_with_name("predicted_irt")?.data_type()
+        == &arrow::datatypes::DataType::Float32;
+    if is_f32 {
+        scan_modform_groups::<GroupState32, F32Feed>(
+            &t,
+            lib_precursors,
+            rg_sorted,
+            all_have_stats,
+            max_base,
+            &suffix_min,
+        )
+    } else {
+        scan_modform_groups::<GroupState64, F64Feed>(
+            &t,
+            lib_precursors,
+            rg_sorted,
+            all_have_stats,
+            max_base,
+            &suffix_min,
+        )
+    }
 }
 
 /// Warn when the modforms of most peptides of an imported library share one retention time:
@@ -481,6 +965,184 @@ mod tests {
         // a library that is not there is no error for the caller, and no warning
         warn_collapsed_modform_irt(&d.join("absent.parquet").to_string_lossy());
         assert!(modform_irt_groups(&d.join("absent.parquet").to_string_lossy()).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn modform_irt_groups_matches_across_sorted_dense_sparse_and_f64_paths() {
+        use mumdia_io::table::{Col, TableWriter};
+        assert_eq!(std::mem::size_of::<GroupState32>(), 12);
+        assert_eq!(std::mem::align_of::<GroupState32>(), 4);
+
+        let d = scratch("modform-irt-tiers");
+        let write_rgs = |path: &str, rg_rows: usize, cols: Vec<Col>| {
+            let nrows = cols.first().map_or(0, Col::len);
+            let mut w = TableWriter::new(path).with_row_group_rows(rg_rows);
+            let slice_col = |c: &Col, s: usize, e: usize| -> Col {
+                match c {
+                    Col::U32(n, v) => Col::U32(n.clone(), v[s..e].to_vec()),
+                    Col::F32(n, v) => Col::F32(n.clone(), v[s..e].to_vec()),
+                    Col::F64(n, v) => Col::F64(n.clone(), v[s..e].to_vec()),
+                    Col::Str(n, v) => Col::Str(n.clone(), v[s..e].to_vec()),
+                    _ => panic!("unexpected col variant"),
+                }
+            };
+            let mut s = 0usize;
+            while s < nrows {
+                let e = (s + rg_rows).min(nrows);
+                w.write_cols(cols.iter().map(|c| slice_col(c, s, e)).collect())
+                    .unwrap();
+                s = e;
+            }
+            w.close().unwrap();
+        };
+
+        // 4 logical base peptides:
+        //  b0: two phospho site isomers + unmodified, all iRT 30.0 -> collapsed
+        //  b1: two modforms, distinct iRT (40.0 vs 35.5) -> not collapsed
+        //  b2: one modform at two charges -> not multi-form
+        //  b3: one target modform + decoy with same base_peptide_id & iRT -> not multi-form
+        //  b4: spans RG boundary (b4 modform A in RG 0, b4 modform B in RG 1) -> collapsed
+        let sorted_rows: Vec<(u32, &str, f32, &str)> = vec![
+            (0, "PEPS[Phospho]TK", 30.0, "target"),
+            (0, "PEPST[Phospho]K", 30.0, "target"),
+            (0, "PEPSTK", 30.0, "target"),
+            (1, "MAGICK", 40.0, "target"),
+            (1, "M[Oxidation]AGICK", 35.5, "target"),
+            (2, "LATEK", 20.0, "target"),
+            (2, "LATEK", 20.0, "target"),
+            (3, "SILENTK", 50.0, "target"),
+            (3, "DECOY_TNELISK", 50.0, "decoy"),
+            (4, "ALPHA[Phospho]K", 12.0, "target"),
+            // RG boundary between row 9 and row 10: id 4 touches both RGs!
+            (4, "ALPH[Phospho]AK", 12.0, "target"),
+            (5, "BETA[Oxidation]K", 15.0, "target"),
+            (5, "BETAK", 18.0, "target"),
+        ];
+        let want = (4, 2); // multi: 0, 1, 4, 5; collapsed: 0, 4
+
+        // (a) Tier 1: multi-RG sorted with boundary-spanning base_peptide_id = 4.
+        let p_sorted = d.join("sorted.parquet").to_string_lossy().into_owned();
+        write_rgs(
+            &p_sorted,
+            10,
+            vec![
+                Col::U32(
+                    "base_peptide_id".into(),
+                    sorted_rows.iter().map(|r| r.0).collect(),
+                ),
+                Col::Str(
+                    "peptidoform".into(),
+                    sorted_rows.iter().map(|r| r.1.to_string()).collect(),
+                ),
+                Col::F32(
+                    "predicted_irt".into(),
+                    sorted_rows.iter().map(|r| r.2).collect(),
+                ),
+                Col::Str(
+                    "label".into(),
+                    sorted_rows.iter().map(|r| r.3.to_string()).collect(),
+                ),
+            ],
+        );
+        assert_eq!(modform_irt_groups(&p_sorted).unwrap(), want);
+
+        // (b) Tier 2: unsorted multi-RG with dense IDs max_base <= nrows.
+        let mut unsorted = sorted_rows.clone();
+        unsorted.reverse();
+        let p_dense = d.join("dense.parquet").to_string_lossy().into_owned();
+        write_rgs(
+            &p_dense,
+            5,
+            vec![
+                Col::U32(
+                    "base_peptide_id".into(),
+                    unsorted.iter().map(|r| r.0).collect(),
+                ),
+                Col::Str(
+                    "peptidoform".into(),
+                    unsorted.iter().map(|r| r.1.to_string()).collect(),
+                ),
+                Col::F32(
+                    "predicted_irt".into(),
+                    unsorted.iter().map(|r| r.2).collect(),
+                ),
+                Col::Str(
+                    "label".into(),
+                    unsorted.iter().map(|r| r.3.to_string()).collect(),
+                ),
+            ],
+        );
+        assert_eq!(modform_irt_groups(&p_dense).unwrap(), want);
+
+        // (c) Tier 3: sparse IDs (> 1_000_000) forcing FxMap fallback (unsorted).
+        let sparse: Vec<(u32, &str, f32, &str)> = unsorted
+            .iter()
+            .map(|&(id, pf, irt, lb)| (id + 1_000_000, pf, irt, lb))
+            .collect();
+        let p_sparse = d.join("sparse.parquet").to_string_lossy().into_owned();
+        write_rgs(
+            &p_sparse,
+            5,
+            vec![
+                Col::U32(
+                    "base_peptide_id".into(),
+                    sparse.iter().map(|r| r.0).collect(),
+                ),
+                Col::Str(
+                    "peptidoform".into(),
+                    sparse.iter().map(|r| r.1.to_string()).collect(),
+                ),
+                Col::F32("predicted_irt".into(), sparse.iter().map(|r| r.2).collect()),
+                Col::Str(
+                    "label".into(),
+                    sparse.iter().map(|r| r.3.to_string()).collect(),
+                ),
+            ],
+        );
+        assert_eq!(modform_irt_groups(&p_sparse).unwrap(), want);
+
+        // (d) Float64 predicted_irt + plain UTF-8 label via ArrowWriter (no dict encoding).
+        let p_f64 = d.join("f64.parquet").to_string_lossy().into_owned();
+        {
+            use arrow::array::{Float64Array, StringArray, UInt32Array};
+            use arrow::datatypes::{DataType, Field, Schema};
+            use arrow::record_batch::RecordBatch;
+            use std::sync::Arc;
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("base_peptide_id", DataType::UInt32, false),
+                Field::new("peptidoform", DataType::Utf8, false),
+                Field::new("predicted_irt", DataType::Float64, false),
+                Field::new("label", DataType::Utf8, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(UInt32Array::from(
+                        unsorted.iter().map(|r| r.0).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        unsorted.iter().map(|r| r.1).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Float64Array::from(
+                        unsorted.iter().map(|r| r.2 as f64).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        unsorted.iter().map(|r| r.3).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .unwrap();
+            let file = std::fs::File::create(&p_f64).unwrap();
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .build();
+            let mut w = parquet::arrow::ArrowWriter::try_new(file, schema, Some(props)).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+        }
+        assert_eq!(modform_irt_groups(&p_f64).unwrap(), want);
+
         let _ = std::fs::remove_dir_all(&d);
     }
 

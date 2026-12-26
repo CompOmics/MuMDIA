@@ -34,6 +34,187 @@ pub struct PeakGroup {
     pub rank: usize,
 }
 
+/// Reusable scratch buffers for [`enumerate_peaks_into`] so repeated calls in the
+/// extraction hot loop perform zero heap allocations once warmed up.
+#[derive(Clone, Debug, Default)]
+pub struct PeakScratch {
+    maxima: Vec<usize>,
+    peaks: Vec<PeakGroup>,
+}
+
+/// Reusable result cache for [`enumerate_peaks_into`] (retains `Vec<PeakGroup>` capacity
+/// across candidates when cleared).
+#[derive(Clone, Debug, Default)]
+pub struct PeakCache {
+    /// Requested `k` for which `peaks` holds the exact prefix; `None` when empty/invalidated.
+    k: Option<usize>,
+    /// Cached peaks (empty when invalidated or when the profile had no qualifying maxima).
+    peaks: Vec<PeakGroup>,
+}
+
+impl PeakCache {
+    /// Invalidate the cached result while preserving its heap allocation.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.k = None;
+        self.peaks.clear();
+    }
+
+    #[inline]
+    pub fn k(&self) -> Option<usize> {
+        self.k
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[PeakGroup] {
+        &self.peaks
+    }
+
+    /// Recompute up to `k` peaks from `profile` into this cache using `scratch` and record `k`.
+    pub fn refill(
+        &mut self,
+        profile: &[f32],
+        k: usize,
+        bound_fraction: f32,
+        min_prominence_frac: f32,
+        scratch: &mut PeakScratch,
+    ) {
+        enumerate_peaks_into(
+            profile,
+            k,
+            bound_fraction,
+            min_prominence_frac,
+            scratch,
+            &mut self.peaks,
+        );
+        self.k = Some(k);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.peaks.capacity()
+    }
+}
+
+/// Enumerate up to `k` peak groups from `profile` into `out`, reusing `scratch` and `out`
+/// allocations. Identical semantics and bit-exact output to [`enumerate_peaks`].
+pub fn enumerate_peaks_into(
+    profile: &[f32],
+    k: usize,
+    bound_fraction: f32,
+    min_prominence_frac: f32,
+    scratch: &mut PeakScratch,
+    out: &mut Vec<PeakGroup>,
+) {
+    out.clear();
+    if k == 0 || profile.is_empty() {
+        return;
+    }
+    let n = profile.len();
+    // A non-finite value is never a maximum, never inside a peak, and sets no scale.
+    let global_max = profile
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0f32, f32::max);
+    if global_max <= 0.0 {
+        return;
+    }
+    let prom_floor = min_prominence_frac.max(0.0) * global_max;
+
+    // 1) Local maxima, one per flat run `i..=r` of equal values, at its left edge `i`: the
+    //    run is a maximum only when the profile is strictly lower on BOTH sides of it (an
+    //    edge of the profile counts as lower). A step on a rising or falling flank
+    //    (`[0, 1, 1, 6]`) is flat but not a maximum; taking it as one filled the top-K
+    //    slots of an integer count profile with flank steps.
+    let lower = |j: usize, v: f32| profile[j].is_nan() || profile[j] < v;
+    scratch.maxima.clear();
+    let mut i = 0;
+    while i < n {
+        let v = profile[i];
+        let mut r = i;
+        while r + 1 < n && profile[r + 1] == v {
+            r += 1;
+        }
+        if v.is_finite()
+            && v > 0.0
+            && v >= prom_floor
+            && (i == 0 || lower(i - 1, v))
+            && (r + 1 == n || lower(r + 1, v))
+        {
+            scratch.maxima.push(i);
+        }
+        i = r + 1;
+    }
+    if scratch.maxima.is_empty() {
+        return;
+    }
+
+    // 2) Boundaries for each maximum by the fractional-height descent walk.
+    let bound_frac = bound_fraction.max(0.0);
+    scratch.peaks.clear();
+    scratch.peaks.reserve(scratch.maxima.len());
+    for &apex in &scratch.maxima {
+        let apex_v = profile[apex];
+        let thr = bound_frac * apex_v;
+        // walk left: stop below threshold, at a non-finite value, or when the profile
+        // turns upward
+        let mut start = apex;
+        while start > 0 {
+            let prev = profile[start - 1];
+            if !prev.is_finite() || prev < thr || prev > profile[start] {
+                break;
+            }
+            start -= 1;
+        }
+        // walk right
+        let mut end = apex;
+        while end + 1 < n {
+            let next = profile[end + 1];
+            if !next.is_finite() || next < thr || next > profile[end] {
+                break;
+            }
+            end += 1;
+        }
+        let area: f32 = profile[start..=end].iter().sum();
+        scratch.peaks.push(PeakGroup {
+            apex_idx: apex,
+            start_idx: start,
+            end_idx: end,
+            apex_intensity: apex_v,
+            area,
+            rank: 0,
+        });
+    }
+
+    // 3) Deduplicate maxima that fall inside another (stronger) peak's envelope.
+    //    Strict total order: every `apex_idx` in `scratch.maxima` is strictly unique, so
+    //    `sort_unstable_by` produces the identical permutation as `sort_by` with zero
+    //    auxiliary allocation.
+    scratch.peaks.sort_unstable_by(|a, b| {
+        crate::stats::cmp_desc_nan_last_f32(a.area, b.area)
+            .then(crate::stats::cmp_desc_nan_last_f32(
+                a.apex_intensity,
+                b.apex_intensity,
+            ))
+            .then(a.apex_idx.cmp(&b.apex_idx))
+    });
+    out.reserve(k.min(scratch.peaks.len()));
+    for p in scratch.peaks.iter() {
+        let overlaps = out
+            .iter()
+            .any(|q| p.apex_idx >= q.start_idx && p.apex_idx <= q.end_idx);
+        if !overlaps {
+            let mut kept = p.clone();
+            kept.rank = out.len();
+            out.push(kept);
+            if out.len() == k {
+                break;
+            }
+        }
+    }
+}
+
 /// Enumerate up to `k` peak groups from a chromatographic `profile`.
 ///
 /// * `profile` — non-negative intensities per scan group along a monotonic RT axis.
@@ -55,112 +236,17 @@ pub fn enumerate_peaks(
     bound_fraction: f32,
     min_prominence_frac: f32,
 ) -> Vec<PeakGroup> {
-    if k == 0 || profile.is_empty() {
-        return Vec::new();
-    }
-    let n = profile.len();
-    // A non-finite value is never a maximum, never inside a peak, and sets no scale.
-    let global_max = profile
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .fold(0.0f32, f32::max);
-    if global_max <= 0.0 {
-        return Vec::new();
-    }
-    let prom_floor = min_prominence_frac.max(0.0) * global_max;
-
-    // 1) Local maxima, one per flat run `i..=r` of equal values, at its left edge `i`: the
-    //    run is a maximum only when the profile is strictly lower on BOTH sides of it (an
-    //    edge of the profile counts as lower). A step on a rising or falling flank
-    //    (`[0, 1, 1, 6]`) is flat but not a maximum; taking it as one filled the top-K
-    //    slots of an integer count profile with flank steps.
-    let lower = |j: usize, v: f32| profile[j].is_nan() || profile[j] < v;
-    let mut maxima: Vec<usize> = Vec::new();
-    let mut i = 0;
-    while i < n {
-        let v = profile[i];
-        let mut r = i;
-        while r + 1 < n && profile[r + 1] == v {
-            r += 1;
-        }
-        if v.is_finite()
-            && v > 0.0
-            && v >= prom_floor
-            && (i == 0 || lower(i - 1, v))
-            && (r + 1 == n || lower(r + 1, v))
-        {
-            maxima.push(i);
-        }
-        i = r + 1;
-    }
-    if maxima.is_empty() {
-        return Vec::new();
-    }
-
-    // 2) Boundaries for each maximum by the fractional-height descent walk.
-    let mut peaks: Vec<PeakGroup> = maxima
-        .iter()
-        .map(|&apex| {
-            let apex_v = profile[apex];
-            let thr = bound_fraction.max(0.0) * apex_v;
-            // walk left: stop below threshold, at a non-finite value, or when the profile
-            // turns upward
-            let mut start = apex;
-            while start > 0 {
-                let prev = profile[start - 1];
-                if !prev.is_finite() || prev < thr || prev > profile[start] {
-                    break;
-                }
-                start -= 1;
-            }
-            // walk right
-            let mut end = apex;
-            while end + 1 < n {
-                let next = profile[end + 1];
-                if !next.is_finite() || next < thr || next > profile[end] {
-                    break;
-                }
-                end += 1;
-            }
-            let area: f32 = profile[start..=end].iter().sum();
-            PeakGroup {
-                apex_idx: apex,
-                start_idx: start,
-                end_idx: end,
-                apex_intensity: apex_v,
-                area,
-                rank: 0,
-            }
-        })
-        .collect();
-
-    // 3) Deduplicate maxima that fall inside another (stronger) peak's envelope.
-    //    Sort strongest-first by area, then apex intensity, then earliest apex.
-    peaks.sort_by(|a, b| {
-        crate::stats::cmp_desc_nan_last_f32(a.area, b.area)
-            .then(crate::stats::cmp_desc_nan_last_f32(
-                a.apex_intensity,
-                b.apex_intensity,
-            ))
-            .then(a.apex_idx.cmp(&b.apex_idx))
-    });
-    let mut kept: Vec<PeakGroup> = Vec::new();
-    for p in peaks {
-        let overlaps = kept
-            .iter()
-            .any(|q| p.apex_idx >= q.start_idx && p.apex_idx <= q.end_idx);
-        if !overlaps {
-            kept.push(p);
-        }
-        if kept.len() == k {
-            break;
-        }
-    }
-    for (r, p) in kept.iter_mut().enumerate() {
-        p.rank = r;
-    }
-    kept
+    let mut scratch = PeakScratch::default();
+    let mut out = Vec::new();
+    enumerate_peaks_into(
+        profile,
+        k,
+        bound_fraction,
+        min_prominence_frac,
+        &mut scratch,
+        &mut out,
+    );
+    out
 }
 
 #[cfg(test)]
@@ -324,5 +410,56 @@ mod tests {
         let b = enumerate_peaks(&p, 5, FR, 0.1);
         assert_eq!(a, b);
         assert_eq!(a[0].apex_idx, 1);
+    }
+
+    #[test]
+    fn enumerate_peaks_into_reuses_buffers_and_matches_ties_and_non_finite() {
+        let nan = f32::NAN;
+        let inf = f32::INFINITY;
+        let mut big = vec![0.0f32; 257];
+        for p in (5..250).step_by(12) {
+            big[p - 1] = 3.0;
+            big[p] = 7.0 + (p % 3) as f32;
+            big[p + 1] = 3.0;
+        }
+        let profiles: &[&[f32]] = &[
+            &big,
+            &[],
+            &[0.0, 0.0, 0.0],
+            &[0.0, 5.0, 5.0, 0.0, 5.0, 5.0, 0.0, 5.0, 5.0, 0.0],
+            &[0.0, 4.0, 6.0, 4.0, 0.0, 4.0, 6.0, 4.0, 0.0, 14.0, 0.0],
+            &[0.0, 4.0, nan, 9.0, 4.0, 0.0, inf, 0.0, 9.0, 0.0],
+            &[nan, f32::NEG_INFINITY, nan],
+            &[2.0, 2.0, 7.0, 3.0, 2.0, 2.0, 0.0, 7.0, 0.0],
+        ];
+        let mut scratch = PeakScratch::default();
+        let mut cache = PeakCache::default();
+        let mut max_cap = 0usize;
+        for (pi, prof) in profiles.iter().enumerate() {
+            for &k in &[0usize, 1, 3, 5, 10] {
+                cache.clear();
+                assert_eq!(cache.k(), None);
+                assert_eq!(cache.capacity(), max_cap, "clear() must retain capacity");
+                cache.refill(prof, k, FR, 0.1, &mut scratch);
+                assert_eq!(cache.k(), Some(k));
+                max_cap = max_cap.max(cache.capacity());
+                let got = cache.as_slice();
+                let want = enumerate_peaks(prof, k, FR, 0.1);
+                assert_eq!(got.len(), want.len(), "profile={pi} k={k}");
+                for (a, b) in got.iter().zip(&want) {
+                    assert_eq!(a.apex_idx, b.apex_idx, "profile={pi} k={k}");
+                    assert_eq!(a.start_idx, b.start_idx, "profile={pi} k={k}");
+                    assert_eq!(a.end_idx, b.end_idx, "profile={pi} k={k}");
+                    assert_eq!(
+                        a.apex_intensity.to_bits(),
+                        b.apex_intensity.to_bits(),
+                        "profile={pi} k={k}"
+                    );
+                    assert_eq!(a.area.to_bits(), b.area.to_bits(), "profile={pi} k={k}");
+                    assert_eq!(a.rank, b.rank, "profile={pi} k={k}");
+                }
+            }
+        }
+        assert!(max_cap > 0);
     }
 }

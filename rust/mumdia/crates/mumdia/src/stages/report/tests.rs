@@ -1059,7 +1059,7 @@ fn experiment_level_cells_and_sites() {
         fasta: Some(&fasta),
         out_sites: &sites,
     };
-    let cells = l.lookup(true).unwrap();
+    let cells = l.lookup(true, None).unwrap();
     assert!(cells.header().ends_with(
         "\texperiment_site_probability\texperiment_localised\texperiment_best_site_peptidoform"
     ));
@@ -1211,7 +1211,7 @@ fn a_modification_written_as_a_mass_is_localised_on_its_sites() {
         fasta: None,
         out_sites: "",
     }
-    .lookup(false)
+    .lookup(false, None)
     .unwrap();
     assert_eq!(cells.cells(0, pf, 2), "\t0.9500\ttrue\tPEPS[Phospho]TIDEK");
     // the other isomer of the peak is not the best placement; a probability that is not
@@ -1261,7 +1261,7 @@ fn a_precursor_in_two_tables_keeps_its_best_row() {
             fasta: None,
             out_sites: "",
         }
-        .lookup(false)
+        .lookup(false, None)
         .unwrap();
         assert_eq!(
             cells.cells(0, "PEPS[Phospho]TIDEK", 2),
@@ -2847,10 +2847,2163 @@ fn long_report_sanitizes_non_finite_bounds_and_interleaved_fragments() {
     let r1: Vec<&str> = lines[2].split('\t').collect();
     // No NaN or inf strings anywhere; interleaved fragments stay in candidate order.
     assert!(!tsv.contains("NaN") && !tsv.contains("inf"));
-    assert_eq!(r0[21], "y3;y5");
-    assert_eq!(r0[22], "20.0;");
-    assert_eq!(r0[23], "5.0;");
-    assert_eq!(r1[21], "b2;y7");
-    assert_eq!(r1[22], ";30.0");
-    assert_eq!(r1[23], ";8.0");
+    assert_eq!(r0[22], "y3;y5");
+    assert_eq!(r0[23], "20.0;");
+    assert_eq!(r0[24], "5.0;");
+    assert_eq!(r1[22], "b2;y7");
+    assert_eq!(r1[23], ";30.0");
+    assert_eq!(r1[24], ";8.0");
+}
+
+#[test]
+fn report_writes_quant_confidence_in_precursors_tsv_and_long_report() {
+    let scored = tmp("conf_scored.parquet");
+    write_table(
+        &scored,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 2, 1, 3]),
+            Col::U32("source".into(), vec![0, 0, 1, 1]),
+            Col::U32("base_peptide_id".into(), vec![10, 10, 10, 20]),
+            Col::Str("label".into(), vec!["target".into(); 4]),
+            Col::Str(
+                "peptidoform".into(),
+                ["AAA", "AAA", "AAA", "BBB"].map(String::from).to_vec(),
+            ),
+            Col::I32("charge".into(), vec![2; 4]),
+            Col::Str("protein".into(), vec!["P1".into(); 4]),
+            Col::Str("protein_group".into(), vec!["P1".into(); 4]),
+            Col::F64("score".into(), vec![10.0, 9.0, 8.0, 7.0]),
+            Col::F64("run_psm_q".into(), vec![0.001, 0.002, 0.003, 0.004]),
+            Col::F64("precursor_q".into(), vec![0.001, 1.0, 1.0, 0.002]),
+            Col::F64("peptide_q_value".into(), vec![0.001, 1.0, 1.0, 0.002]),
+            Col::F64("pg_q_value".into(), vec![0.001, 1.0, 1.0, 1.0]),
+            Col::F64("apex_rt".into(), vec![100.0, 101.0, 102.0, 200.0]),
+        ],
+    )
+    .unwrap();
+    // Run 0 has duplicate candidates 1 & 2 for AAA/2: candidate 1 has the larger quantity,
+    // so both `quantity_r0` and `quant_confidence_r0` must come from candidate 1 (0.80).
+    let q0 = tmp("conf_q0.parquet");
+    write_table(
+        &q0,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 2]),
+            Col::Str("peptidoform".into(), vec!["AAA".into(), "AAA".into()]),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::OptF64("quantity".into(), vec![Some(500.0), Some(100.0)]),
+            Col::I32("n_fragments_used".into(), vec![6, 3]),
+            Col::Str("quant_status".into(), vec!["quantified".into(); 2]),
+            Col::OptF64(
+                crate::stages::quant::QUANT_CONFIDENCE.into(),
+                vec![Some(0.80), Some(0.20)],
+            ),
+        ],
+    )
+    .unwrap();
+    let q1 = tmp("conf_q1.parquet");
+    write_table(
+        &q1,
+        vec![
+            Col::U32("candidate_id".into(), vec![1, 3]),
+            Col::Str("peptidoform".into(), vec!["AAA".into(), "BBB".into()]),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::OptF64("quantity".into(), vec![Some(400.0), None]),
+            Col::I32("n_fragments_used".into(), vec![6, 0]),
+            Col::Str(
+                "quant_status".into(),
+                vec!["quantified".into(), "no_signal".into()],
+            ),
+            Col::OptF64(
+                crate::stages::quant::QUANT_CONFIDENCE.into(),
+                vec![Some(0.50), None],
+            ),
+        ],
+    )
+    .unwrap();
+
+    let out_pep = tmp("conf_peptides.tsv");
+    let out_prot = tmp("conf_proteins.tsv");
+    let out_prec = tmp("conf_precursors.tsv");
+    let quants = [q0.clone(), q1.clone()];
+    let p = ExperimentReportParams {
+        scored: &scored,
+        run_names: &["r0".into(), "r1".into()],
+        peptide_quants: &quants,
+        protein_lfq: None,
+        precursor_lfq: None,
+        peptide_quants_normalised: &[],
+        out_peptides: &out_pep,
+        out_proteins: &out_prot,
+        out_precursors: Some(&out_prec),
+        q_threshold: 0.01,
+        protein_annotations: None,
+    };
+    run_experiment(p, None).unwrap();
+
+    let prec_tsv = std::fs::read_to_string(&out_prec).unwrap();
+    let lines: Vec<&str> = prec_tsv.lines().collect();
+    let hdr: Vec<&str> = lines[0].split('\t').collect();
+    let idx = |name: &str| hdr.iter().position(|&h| h == name).unwrap();
+    let c_agg = idx("precursor_quant_confidence");
+    let c_r0 = idx("quant_confidence_r0");
+    let c_r1 = idx("quant_confidence_r1");
+    assert_eq!(c_r0, c_agg + 1);
+    assert_eq!(c_r1, c_agg + 2);
+    // Row 1 is AAA/2 (best precursor_q 0.001): confs [0.80, 0.50] -> botH_gmean = min = 0.5000.
+    let r_aaa: Vec<&str> = lines[1].split('\t').collect();
+    assert_eq!(r_aaa[0], "AAA");
+    assert_eq!(r_aaa[c_agg], "0.5000");
+    assert_eq!(r_aaa[c_r0], "0.8000");
+    assert_eq!(r_aaa[c_r1], "0.5000");
+    // Row 2 is BBB/2: unquantified -> empty confidence cells.
+    let r_bbb: Vec<&str> = lines[2].split('\t').collect();
+    assert_eq!(r_bbb[0], "BBB");
+    assert_eq!(r_bbb[c_agg], "");
+    assert_eq!(r_bbb[c_r0], "");
+    assert_eq!(r_bbb[c_r1], "");
+    // peptides.tsv stays untouched (no confidence columns added).
+    let pep_hdr = std::fs::read_to_string(&out_pep)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(!pep_hdr.contains("quant_confidence"));
+
+    // Long report carries `quant_confidence` with winning-row values.
+    let out_long = tmp("conf_long.parquet");
+    write_long_precursors(
+        &ExperimentReportParams {
+            scored: &scored,
+            run_names: &["r0".into(), "r1".into()],
+            peptide_quants: &quants,
+            protein_lfq: None,
+            precursor_lfq: None,
+            peptide_quants_normalised: &[],
+            out_peptides: &out_pep,
+            out_proteins: &out_prot,
+            out_precursors: None,
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        &[LongRunInputs::default(), LongRunInputs::default()],
+        false,
+        Some(&out_long),
+        None,
+    )
+    .unwrap();
+    let lt = TableFile::open(&out_long).unwrap();
+    assert_eq!(
+        lt.opt_f64("quant_confidence").unwrap(),
+        [Some(0.80), Some(0.50), None]
+    );
+
+    // Single-run precursors.tsv emits `quant_confidence` when present in `peptide_quant`.
+    let sr_prec = tmp("conf_sr_precursors.tsv");
+    run(
+        ReportParams {
+            scored: &scored,
+            peptide_quant: Some(&q0),
+            protein_quant: None,
+            out_peptides: &tmp("conf_sr_pep.tsv"),
+            out_proteins: &tmp("conf_sr_prot.tsv"),
+            out_precursors: Some(&sr_prec),
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap();
+    let sr_txt = std::fs::read_to_string(&sr_prec).unwrap();
+    let sr_lines: Vec<&str> = sr_txt.lines().collect();
+    let sr_hdr: Vec<&str> = sr_lines[0].split('\t').collect();
+    let sr_ci = sr_hdr
+        .iter()
+        .position(|&h| h == "quant_confidence")
+        .unwrap();
+    let sr_aaa: Vec<&str> = sr_lines[1].split('\t').collect();
+    assert_eq!(sr_aaa[0], "AAA");
+    assert_eq!(sr_aaa[sr_ci], "0.8000");
+}
+
+#[test]
+fn run_bitsets_handles_multi_word_runs_above_64() {
+    for n_runs in [0usize, 1, 64, 65, 130] {
+        let mut bs = RunBitsets::new(3, n_runs);
+        match n_runs {
+            0 => {
+                bs.set(0, 0);
+                assert_eq!(bs.count(0), 0);
+                assert_eq!(bs.count(1), 0);
+            }
+            1 => {
+                bs.set(0, 0);
+                bs.set(0, 0);
+                assert_eq!(bs.count(0), 1);
+                assert_eq!(bs.count(1), 0);
+            }
+            64 => {
+                bs.set(0, 0);
+                bs.set(0, 63);
+                bs.set(0, 63);
+                bs.set(1, 63);
+                assert_eq!((bs.count(0), bs.count(1), bs.count(2)), (2, 1, 0));
+            }
+            65 => {
+                bs.set(0, 0);
+                bs.set(0, 63);
+                bs.set(0, 64);
+                bs.set(2, 64);
+                assert_eq!((bs.count(0), bs.count(1), bs.count(2)), (3, 0, 1));
+            }
+            130 => {
+                for run in [0usize, 63, 64, 65, 127, 128, 129] {
+                    bs.set(1, run);
+                }
+                for run in [0usize, 63, 64, 65, 127, 128, 129] {
+                    bs.set(1, run);
+                }
+                assert_eq!((bs.count(0), bs.count(1), bs.count(2)), (0, 7, 0));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let n_runs = 70usize;
+    let names: Vec<String> = (0..n_runs).map(|i| format!("r{i}")).collect();
+    let scored = tmp("bitsets_70_scored.parquet");
+    // Target PEPTIDEK/2 (PG1) accepted on run_psm_q in runs {0, 63, 64, 69} (64 duplicated),
+    // plus a decoy at run 65 that must not be counted.
+    write_table(
+        &scored,
+        vec![
+            Col::Str("peptidoform".into(), vec!["PEPTIDEK".into(); 6]),
+            Col::I32("charge".into(), vec![2; 6]),
+            Col::Str("protein".into(), vec!["P1".into(); 6]),
+            Col::Str(
+                "label".into(),
+                vec![
+                    "target".into(),
+                    "target".into(),
+                    "target".into(),
+                    "target".into(),
+                    "target".into(),
+                    "decoy".into(),
+                ],
+            ),
+            Col::F64(
+                "peptide_q_value".into(),
+                vec![0.001, 1.0, 1.0, 1.0, 1.0, 1.0],
+            ),
+            Col::Str("protein_group".into(), vec!["PG1".into(); 6]),
+            Col::F64("pg_q_value".into(), vec![0.001, 1.0, 1.0, 1.0, 1.0, 1.0]),
+            Col::F64("precursor_q".into(), vec![0.001, 1.0, 1.0, 1.0, 1.0, 1.0]),
+            Col::U32("base_peptide_id".into(), vec![0; 6]),
+            Col::F64("score".into(), vec![10.0, 5.0, 5.0, 5.0, 5.0, 9.0]),
+            Col::U32("source".into(), vec![0, 63, 64, 64, 69, 65]),
+            Col::F64(
+                "run_psm_q".into(),
+                vec![0.001, 0.005, 0.005, 0.005, 0.005, 0.001],
+            ),
+        ],
+    )
+    .unwrap();
+    let prot_lfq = tmp("bitsets_70_prot_lfq.parquet");
+    write_table(
+        &prot_lfq,
+        vec![
+            Col::Str("protein_group".into(), vec!["PG1".into(); 4]),
+            Col::I32("run".into(), vec![0, 63, 64, 69]),
+            Col::F64("quantity".into(), vec![10.0, 20.0, 30.0, 40.0]),
+        ],
+    )
+    .unwrap();
+    let prec_lfq = tmp("bitsets_70_prec_lfq.parquet");
+    write_table(
+        &prec_lfq,
+        vec![
+            Col::Str("group".into(), vec!["PEPTIDEK".into(); 4]),
+            Col::I32("charge".into(), vec![2; 4]),
+            Col::I32("run".into(), vec![0, 63, 64, 69]),
+            Col::F64("quantity".into(), vec![100.0, 200.0, 300.0, 400.0]),
+        ],
+    )
+    .unwrap();
+    let out_pep = tmp("bitsets_70_peptides.tsv");
+    let out_prot = tmp("bitsets_70_proteins.tsv");
+    let out_prec = tmp("bitsets_70_precursors.tsv");
+    run_experiment(
+        ExperimentReportParams {
+            scored: &scored,
+            run_names: &names,
+            peptide_quants: &[],
+            protein_lfq: Some(&prot_lfq),
+            precursor_lfq: Some(&prec_lfq),
+            peptide_quants_normalised: &[],
+            out_peptides: &out_pep,
+            out_proteins: &out_prot,
+            out_precursors: Some(&out_prec),
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    let pep_text = std::fs::read_to_string(&out_pep).unwrap();
+    let pep_cols: Vec<&str> = pep_text.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(pep_cols[6], "4");
+
+    let prot_text = std::fs::read_to_string(&out_prot).unwrap();
+    let prot_cols: Vec<&str> = prot_text.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(prot_cols[2], "4");
+    for run in 0..n_runs {
+        let want = match run {
+            0 => "10.0",
+            63 => "20.0",
+            64 => "30.0",
+            69 => "40.0",
+            _ => "",
+        };
+        assert_eq!(prot_cols[3 + run], want, "lfq_r{run}");
+    }
+
+    let prec_text = std::fs::read_to_string(&out_prec).unwrap();
+    let prec_cols: Vec<&str> = prec_text.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(prec_cols[10], "4");
+    for run in 0..n_runs {
+        let want = match run {
+            0 => "100.0",
+            63 => "200.0",
+            64 => "300.0",
+            69 => "400.0",
+            _ => "",
+        };
+        assert_eq!(prec_cols[11 + run], want, "normalised_r{run}");
+    }
+}
+
+#[test]
+fn streaming_n_runs_excludes_non_printable_run_psm_q_rows_and_validates_source_bounds() {
+    let n_runs = 3usize;
+    let names: Vec<String> = (0..n_runs).map(|i| format!("r{i}")).collect();
+    let scored = tmp("stream_n_runs_scored.parquet");
+    let mut pf = Vec::new();
+    let mut ch = Vec::new();
+    let mut prot = Vec::new();
+    let mut lab = Vec::new();
+    let mut pq = Vec::new();
+    let mut pg = Vec::new();
+    let mut pgq = Vec::new();
+    let mut prq = Vec::new();
+    let mut bp = Vec::new();
+    let mut sc = Vec::new();
+    let mut src = Vec::new();
+    let mut rq = Vec::new();
+    let mut tr = Vec::new();
+    let mut tq = Vec::new();
+
+    // Row 0: printable winner in run 0.
+    pf.push("PEPTIDEK".into());
+    ch.push(2);
+    prot.push("P1".into());
+    lab.push("target".into());
+    pq.push(0.002);
+    pg.push("PG1".into());
+    pgq.push(0.002);
+    prq.push(0.002);
+    bp.push(0u32);
+    sc.push(12.0);
+    src.push(0u32);
+    rq.push(0.002);
+    tr.push(false);
+    tq.push(f64::NAN);
+
+    // Rows 1..=20: non-printable target rows accepted only on run_psm_q in run 1.
+    for _ in 0..20 {
+        pf.push("PEPTIDEK".into());
+        ch.push(2);
+        prot.push("P1".into());
+        lab.push("target".into());
+        pq.push(1.0);
+        pg.push("PG1".into());
+        pgq.push(1.0);
+        prq.push(1.0);
+        bp.push(0u32);
+        sc.push(5.0);
+        src.push(1u32);
+        rq.push(0.005);
+        tr.push(false);
+        tq.push(f64::NAN);
+    }
+
+    // Row 21: non-printable precursor accepted only on run_psm_q in run 2.
+    pf.push("OTHERK".into());
+    ch.push(2);
+    prot.push("P2".into());
+    lab.push("target".into());
+    pq.push(1.0);
+    pg.push("PG2".into());
+    pgq.push(1.0);
+    prq.push(1.0);
+    bp.push(1u32);
+    sc.push(6.0);
+    src.push(2u32);
+    rq.push(0.001);
+    tr.push(false);
+    tq.push(f64::NAN);
+
+    // Row 22: MBR-transferred copy of PEPTIDEK/2 in run 2 with run_psm_q = NaN.
+    pf.push("PEPTIDEK".into());
+    ch.push(2);
+    prot.push("P1".into());
+    lab.push("target".into());
+    pq.push(1.0);
+    pg.push("PG1".into());
+    pgq.push(1.0);
+    prq.push(1.0);
+    bp.push(0u32);
+    sc.push(4.0);
+    src.push(2u32);
+    rq.push(f64::NAN);
+    tr.push(true);
+    tq.push(0.004);
+
+    write_table(
+        &scored,
+        vec![
+            Col::Str("peptidoform".into(), pf),
+            Col::I32("charge".into(), ch),
+            Col::Str("protein".into(), prot),
+            Col::Str("label".into(), lab),
+            Col::F64("peptide_q_value".into(), pq),
+            Col::Str("protein_group".into(), pg),
+            Col::F64("pg_q_value".into(), pgq),
+            Col::F64("precursor_q".into(), prq),
+            Col::U32("base_peptide_id".into(), bp),
+            Col::F64("score".into(), sc),
+            Col::U32("source".into(), src),
+            Col::F64("run_psm_q".into(), rq),
+            Col::Bool("is_transferred".into(), tr),
+            Col::F64("transfer_q".into(), tq),
+        ],
+    )
+    .unwrap();
+
+    let t = TableFile::open(&scored).unwrap();
+    let (rows, _) =
+        printable_rows(&t, &["peptide_q_value", "pg_q_value", "precursor_q"], 0.01).unwrap();
+    assert_eq!(
+        rows,
+        vec![0, 22],
+        "run_psm_q-only rows must not inflate rows"
+    );
+
+    let dir = tmp("stream_n_runs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = |n: &str| format!("{dir}/{n}");
+    run_experiment(
+        ExperimentReportParams {
+            scored: &scored,
+            run_names: &names,
+            peptide_quants: &[],
+            protein_lfq: None,
+            precursor_lfq: None,
+            peptide_quants_normalised: &[],
+            out_peptides: &f("pe.tsv"),
+            out_proteins: &f("ge.tsv"),
+            out_precursors: Some(&f("ce.tsv")),
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap();
+    legacy_run_experiment(ExperimentReportParams {
+        scored: &scored,
+        run_names: &names,
+        peptide_quants: &[],
+        protein_lfq: None,
+        precursor_lfq: None,
+        peptide_quants_normalised: &[],
+        out_peptides: &f("pe_old.tsv"),
+        out_proteins: &f("ge_old.tsv"),
+        out_precursors: None,
+        q_threshold: 0.01,
+        protein_annotations: None,
+    })
+    .unwrap();
+    for (a, b) in [("pe.tsv", "pe_old.tsv"), ("ge.tsv", "ge_old.tsv")] {
+        let x = std::fs::read_to_string(f(a)).unwrap();
+        let y: String = std::fs::read_to_string(f(b))
+            .unwrap()
+            .lines()
+            .enumerate()
+            .map(|(k, l)| match k {
+                0 => format!("{l}{}\n", crate::protein_annotations::TSV_HEADER),
+                _ => format!("{l}\t\t\t\n"),
+            })
+            .collect();
+        assert_eq!(x, y, "{a} must match legacy_run_experiment byte-for-byte");
+    }
+    let pe_text = std::fs::read_to_string(f("pe.tsv")).unwrap();
+    let pe_cols: Vec<&str> = pe_text.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(pe_cols[6], "3");
+
+    // Out-of-range source on a non-printable run_psm_q-accepted target row must still fail
+    // with the exact row-index error of legacy_run_experiment; a decoy before it is ignored.
+    let bad = tmp("stream_n_runs_bad_source.parquet");
+    write_table(
+        &bad,
+        vec![
+            Col::Str(
+                "peptidoform".into(),
+                vec!["PEPTIDEK".into(), "DECOYK".into(), "UNPRINTEDK".into()],
+            ),
+            Col::I32("charge".into(), vec![2, 2, 2]),
+            Col::Str(
+                "protein".into(),
+                vec!["P1".into(), "P1".into(), "P2".into()],
+            ),
+            Col::Str(
+                "label".into(),
+                vec!["target".into(), "decoy".into(), "target".into()],
+            ),
+            Col::F64("peptide_q_value".into(), vec![0.001, 1.0, 1.0]),
+            Col::Str(
+                "protein_group".into(),
+                vec!["PG1".into(), "PG1".into(), "PG2".into()],
+            ),
+            Col::F64("pg_q_value".into(), vec![0.001, 1.0, 1.0]),
+            Col::F64("score".into(), vec![10.0, 5.0, 4.0]),
+            Col::U32("source".into(), vec![0, 99, 5]),
+            Col::F64("run_psm_q".into(), vec![0.001, 0.001, 0.001]),
+        ],
+    )
+    .unwrap();
+    let e_new = run_experiment(
+        ExperimentReportParams {
+            scored: &bad,
+            run_names: &names,
+            peptide_quants: &[],
+            protein_lfq: None,
+            precursor_lfq: None,
+            peptide_quants_normalised: &[],
+            out_peptides: &f("bad_pe.tsv"),
+            out_proteins: &f("bad_ge.tsv"),
+            out_precursors: None,
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    let e_old = legacy_run_experiment(ExperimentReportParams {
+        scored: &bad,
+        run_names: &names,
+        peptide_quants: &[],
+        protein_lfq: None,
+        precursor_lfq: None,
+        peptide_quants_normalised: &[],
+        out_peptides: &f("bad_pe_old.tsv"),
+        out_proteins: &f("bad_ge_old.tsv"),
+        out_precursors: None,
+        q_threshold: 0.01,
+        protein_annotations: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert_eq!(e_new, e_old);
+    assert!(e_new.contains("row 2"), "{e_new}");
+}
+
+#[test]
+fn streaming_lfq_filters_to_printable_keys_and_matches_full_read_across_batches() {
+    let n_runs = 3usize;
+    let names: Vec<String> = (0..n_runs).map(|i| format!("r{i}")).collect();
+    let prot_lfq = tmp("stream_prot_lfq.parquet");
+    let prec_lfq = tmp("stream_prec_lfq.parquet");
+
+    // Non-canonical column order: (quantity, run, [charge,] key), 3 chunks * 35 rows with
+    // row_group_rows = 32 so reads cross multiple row groups.
+    let mut pw = mumdia_io::table::TableWriter::new(&prot_lfq).with_row_group_rows(32);
+    let mut qw = mumdia_io::table::TableWriter::new(&prec_lfq).with_row_group_rows(32);
+    let prot_chunks: Vec<Vec<(&str, i32, Option<f64>)>> = vec![
+        {
+            let mut v = vec![
+                ("PG1", 0, Some(10.0)),
+                ("PG1", 0, Some(25.5)), // last-write-wins overwrite
+                ("PG1", 1, Some(0.0)),
+                ("PG1", 2, Some(-3.0)),
+                ("PG1", -1, Some(999.0)),
+                ("PG1", 3, Some(888.0)),
+                ("UNPRINTED_PG_A", 0, Some(100.0)),
+                ("UNPRINTED_PG_A", 1, Some(200.0)),
+                ("UNPRINTED_PG_A", 2, Some(300.0)),
+                ("PG2", 0, Some(50.0)),
+            ];
+            for i in 0..25i32 {
+                v.push(("UNPRINTED_PG_B", i % 3, Some(i as f64 + 1.0)));
+            }
+            v
+        },
+        {
+            let mut v = vec![
+                ("PG2", 0, Some(f64::NAN)), // trailing NaN overwrites 50.0
+                ("PG2", 1, Some(77.2)),
+                ("PG2", 2, Some(12.3)),
+                ("PG2", 2, None), // trailing null overwrites 12.3
+            ];
+            for i in 0..31i32 {
+                v.push(("UNPRINTED_PG_C", i % 3, Some(i as f64)));
+            }
+            v
+        },
+        {
+            let mut v = vec![
+                ("PG1", 1, Some(0.0)),
+                ("PG1", 1, Some(14.4)), // positive overwrites 0.0
+                ("PG2", 1, Some(77.2)),
+            ];
+            for i in 0..32i32 {
+                v.push(("UNPRINTED_PG_D", i % 3, None));
+            }
+            v
+        },
+    ];
+    for chunk in &prot_chunks {
+        pw.write_cols(vec![
+            Col::OptF64("quantity".into(), chunk.iter().map(|r| r.2).collect()),
+            Col::I32("run".into(), chunk.iter().map(|r| r.1).collect()),
+            Col::Str(
+                "protein_group".into(),
+                chunk.iter().map(|r| r.0.to_string()).collect(),
+            ),
+        ])
+        .unwrap();
+    }
+    pw.close().unwrap();
+
+    type PrecLfqRow<'a> = (&'a str, i32, i32, Option<f64>);
+    let prec_chunks: Vec<Vec<PrecLfqRow<'_>>> = vec![
+        {
+            let mut v = vec![
+                ("PEPTIDEK", 2, 0, Some(11.0)),
+                ("PEPTIDEK", 2, 0, Some(33.3)), // last-write-wins
+                ("PEPTIDEK", 2, 1, Some(0.0)),
+                ("PEPTIDEK", 2, 2, Some(-1.0)),
+                ("PEPTIDEK", 2, -1, Some(500.0)),
+                ("PEPTIDEK", 2, 3, Some(600.0)),
+                ("PEPTIDEK", 3, 0, Some(44.4)),
+                ("PEPTIDEK", 3, 1, Some(55.5)),
+                ("SECONDK", 2, 0, Some(66.6)),
+                ("SECONDK", 2, 1, None),
+            ];
+            for i in 0..25i32 {
+                v.push(("UNPRINTED_PF_A", 2, i % 3, Some(i as f64 + 1.0)));
+            }
+            v
+        },
+        {
+            let mut v = vec![
+                ("SECONDK", 2, 0, Some(f64::NAN)), // trailing NaN overwrites 66.6
+                ("SECONDK", 2, 2, Some(88.8)),
+                ("SECONDK", 2, 2, None), // trailing null overwrites 88.8
+                ("PEPTIDEK", 3, 2, Some(99.9)),
+            ];
+            for i in 0..31i32 {
+                v.push(("UNPRINTED_PF_B", 3, i % 3, Some(i as f64)));
+            }
+            v
+        },
+        {
+            let mut v = vec![
+                ("PEPTIDEK", 2, 1, Some(19.1)), // positive overwrites 0.0
+                ("PEPTIDEK", 3, 1, Some(55.5)),
+                ("UNPRINTED_PF_C", 2, 0, Some(123.0)),
+            ];
+            for i in 0..32i32 {
+                v.push(("UNPRINTED_PF_C", 2, i % 3, None));
+            }
+            v
+        },
+    ];
+    for chunk in &prec_chunks {
+        qw.write_cols(vec![
+            Col::OptF64("quantity".into(), chunk.iter().map(|r| r.3).collect()),
+            Col::I32("run".into(), chunk.iter().map(|r| r.2).collect()),
+            Col::I32("charge".into(), chunk.iter().map(|r| r.1).collect()),
+            Col::Str(
+                "group".into(),
+                chunk.iter().map(|r| r.0.to_string()).collect(),
+            ),
+        ])
+        .unwrap();
+    }
+    qw.close().unwrap();
+
+    // Direct comparison against naive full-table read.
+    let mut pg_idx = HashMap::new();
+    pg_idx.insert("PG1", 0usize);
+    pg_idx.insert("PG2", 1usize);
+    let got_prot = load_prot_lfq(&prot_lfq, &pg_idx, n_runs).unwrap();
+    let mut want_prot = vec![f64::NAN; pg_idx.len() * n_runs];
+    let pt = TableFile::open(&prot_lfq).unwrap();
+    let (lg, lr, lq) = (
+        pt.str("protein_group").unwrap(),
+        pt.i32("run").unwrap(),
+        pt.f64("quantity").unwrap(),
+    );
+    for i in 0..pt.nrows {
+        if lr[i] >= 0 && (lr[i] as usize) < n_runs {
+            if let Some(&id) = pg_idx.get(lg[i].as_str()) {
+                want_prot[id * n_runs + lr[i] as usize] = lq[i];
+            }
+        }
+    }
+    for (g, w) in got_prot.iter().zip(&want_prot) {
+        if w.is_nan() {
+            assert!(g.is_nan(), "expected NaN, got {g}");
+        } else {
+            assert_eq!(g.to_bits(), w.to_bits());
+        }
+    }
+
+    let mut prec_idx: HashMap<&str, ChargeSlots> = HashMap::new();
+    let mut next_id = 0usize;
+    for (pf, z) in [("PEPTIDEK", 2), ("PEPTIDEK", 3), ("SECONDK", 2)] {
+        match prec_idx.entry(pf) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(ChargeSlots::One(z, next_id));
+                next_id += 1;
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.get_mut().get_or_insert(z, &mut next_id);
+            }
+        }
+    }
+    let got_prec = load_prec_lfq(&prec_lfq, &prec_idx, next_id, n_runs).unwrap();
+    let mut want_prec = vec![f64::NAN; next_id * n_runs];
+    let qt = TableFile::open(&prec_lfq).unwrap();
+    let (qg, qz, qr, qq) = (
+        qt.str("group").unwrap(),
+        qt.i32("charge").unwrap(),
+        qt.i32("run").unwrap(),
+        qt.f64("quantity").unwrap(),
+    );
+    for i in 0..qt.nrows {
+        if qr[i] >= 0 && (qr[i] as usize) < n_runs {
+            if let Some(pos) = prec_idx.get(qg[i].as_str()).and_then(|s| s.get(qz[i])) {
+                want_prec[pos * n_runs + qr[i] as usize] = qq[i];
+            }
+        }
+    }
+    for (g, w) in got_prec.iter().zip(&want_prec) {
+        if w.is_nan() {
+            assert!(g.is_nan(), "expected NaN, got {g}");
+        } else {
+            assert_eq!(g.to_bits(), w.to_bits());
+        }
+    }
+
+    // End-to-end run_experiment check of proteins.tsv and precursors.tsv cells.
+    let scored = tmp("stream_lfq_scored.parquet");
+    write_table(
+        &scored,
+        vec![
+            Col::Str(
+                "peptidoform".into(),
+                vec!["PEPTIDEK".into(), "PEPTIDEK".into(), "SECONDK".into()],
+            ),
+            Col::I32("charge".into(), vec![2, 3, 2]),
+            Col::Str(
+                "protein".into(),
+                vec!["P1".into(), "P1".into(), "P2".into()],
+            ),
+            Col::Str("label".into(), vec!["target".into(); 3]),
+            Col::F64("peptide_q_value".into(), vec![0.001, 1.0, 0.002]),
+            Col::Str(
+                "protein_group".into(),
+                vec!["PG1".into(), "PG1".into(), "PG2".into()],
+            ),
+            Col::F64("pg_q_value".into(), vec![0.001, 1.0, 0.002]),
+            Col::F64("precursor_q".into(), vec![0.001, 0.002, 0.003]),
+            Col::U32("base_peptide_id".into(), vec![0, 0, 1]),
+            Col::F64("score".into(), vec![10.0, 9.0, 8.0]),
+            Col::U32("source".into(), vec![0, 1, 2]),
+            Col::F64("run_psm_q".into(), vec![0.001, 0.002, 0.003]),
+        ],
+    )
+    .unwrap();
+    let out_pep = tmp("stream_lfq_peptides.tsv");
+    let out_prot = tmp("stream_lfq_proteins.tsv");
+    let out_prec = tmp("stream_lfq_precursors.tsv");
+    run_experiment(
+        ExperimentReportParams {
+            scored: &scored,
+            run_names: &names,
+            peptide_quants: &[],
+            protein_lfq: Some(&prot_lfq),
+            precursor_lfq: Some(&prec_lfq),
+            peptide_quants_normalised: &[],
+            out_peptides: &out_pep,
+            out_proteins: &out_prot,
+            out_precursors: Some(&out_prec),
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    let prot_text = std::fs::read_to_string(&out_prot).unwrap();
+    let prot_rows: Vec<Vec<&str>> = prot_text
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').collect())
+        .collect();
+    assert_eq!(prot_rows.len(), 2);
+    assert_eq!(
+        (prot_rows[0][0], &prot_rows[0][3..6]),
+        ("PG1", &["25.5", "14.4", ""][..])
+    );
+    assert_eq!(
+        (prot_rows[1][0], &prot_rows[1][3..6]),
+        ("PG2", &["", "77.2", ""][..])
+    );
+
+    let prec_text = std::fs::read_to_string(&out_prec).unwrap();
+    let prec_rows: Vec<Vec<&str>> = prec_text
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').collect())
+        .collect();
+    assert_eq!(prec_rows.len(), 3);
+    assert_eq!(
+        (prec_rows[0][0], prec_rows[0][2], &prec_rows[0][11..14]),
+        ("PEPTIDEK", "2", &["33.3", "19.1", ""][..])
+    );
+    assert_eq!(
+        (prec_rows[1][0], prec_rows[1][2], &prec_rows[1][11..14]),
+        ("PEPTIDEK", "3", &["44.4", "55.5", "99.9"][..])
+    );
+    assert_eq!(
+        (prec_rows[2][0], prec_rows[2][2], &prec_rows[2][11..14]),
+        ("SECONDK", "2", &["", "", ""][..])
+    );
+}
+
+#[test]
+fn localisation_lookup_and_experiment_peaks_prefilter_to_wanted_keys() {
+    let loc = tmp("prefilter_loc.parquet");
+    let xp = tmp("prefilter_loc_exp.parquet");
+
+    let mut lw = mumdia_io::table::TableWriter::new(&loc).with_row_group_rows(32);
+    type LocTestRow<'a> = (
+        u32,
+        String,
+        i32,
+        String,
+        Option<i32>,
+        bool,
+        bool,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<f64>,
+    );
+    let mut chunk0: Vec<LocTestRow<'_>> = vec![
+        // Losing row before winner (peak 9 must be overwritten by peak 0).
+        (
+            0,
+            "PEPS[Phospho]TIDEK".into(),
+            2,
+            "P1".into(),
+            Some(9),
+            false,
+            false,
+            Some("PEPS[Phospho]TIDEK"),
+            Some("S4:0.4000;T5:0.6000"),
+            Some(0.40),
+        ),
+        // Winning row (peak 0).
+        (
+            0,
+            "PEPS[Phospho]TIDEK".into(),
+            2,
+            "P1".into(),
+            Some(0),
+            true,
+            true,
+            Some("PEPS[Phospho]TIDEK"),
+            Some("S4:0.9500;T5:0.0500"),
+            Some(0.95),
+        ),
+        // Equal-rank tie after winner (strict `>` keeps peak 0, localised = true).
+        (
+            0,
+            "PEPS[Phospho]TIDEK".into(),
+            2,
+            "P1".into(),
+            Some(8),
+            false,
+            false,
+            Some("PEPS[Phospho]TIDEK"),
+            Some("S4:0.9500;T5:0.0500"),
+            Some(0.95),
+        ),
+        // precursor_q-only printable precursor (peak 0).
+        (
+            0,
+            "PEPST[Phospho]IDEK".into(),
+            2,
+            "P1".into(),
+            Some(0),
+            false,
+            true,
+            Some("PEPS[Phospho]TIDEK"),
+            Some("S4:0.9500;T5:0.0500"),
+            Some(0.05),
+        ),
+        // Non-printable target peak representative (must be filtered out of lookup, kept in sites.tsv).
+        (
+            0,
+            "AAS[Phospho]AADEK".into(),
+            2,
+            "P2".into(),
+            Some(7),
+            true,
+            true,
+            Some("AAS[Phospho]AADEK"),
+            Some("S3:0.9800"),
+            Some(0.98),
+        ),
+        // Null best_site_peptidoform row (skipped).
+        (
+            0,
+            "AAAS[Phospho]DEK".into(),
+            2,
+            "P3".into(),
+            Some(6),
+            false,
+            false,
+            None,
+            None,
+            None,
+        ),
+    ];
+    for i in 0..29usize {
+        chunk0.push((
+            0,
+            format!(
+                "{}S[Phospho]{}K",
+                "A".repeat(1 + (i % 4)),
+                "D".repeat(1 + (i / 4))
+            ),
+            2,
+            "P9".into(),
+            Some(100 + i as i32),
+            false,
+            false,
+            Some("AS[Phospho]DK"),
+            Some("S2:0.5000"),
+            Some(0.50),
+        ));
+    }
+    let mut chunk1 = Vec::new();
+    for i in 29..64usize {
+        chunk1.push((
+            0u32,
+            format!(
+                "{}S[Phospho]{}K",
+                "A".repeat(1 + (i % 4)),
+                "D".repeat(1 + (i / 9))
+            ),
+            2i32,
+            "P9".to_string(),
+            Some(100 + i as i32),
+            false,
+            false,
+            Some("AS[Phospho]DK"),
+            Some("S2:0.5000"),
+            Some(0.50),
+        ));
+    }
+    for chunk in [&chunk0, &chunk1] {
+        let n = chunk.len();
+        lw.write_cols(vec![
+            Col::U32("source".into(), chunk.iter().map(|r| r.0).collect()),
+            Col::Str(
+                "peptidoform".into(),
+                chunk.iter().map(|r| r.1.clone()).collect(),
+            ),
+            Col::I32("charge".into(), chunk.iter().map(|r| r.2).collect()),
+            Col::Str("label".into(), vec!["target".into(); n]),
+            Col::Str(
+                "protein".into(),
+                chunk.iter().map(|r| r.3.clone()).collect(),
+            ),
+            Col::OptI32("isomer_peak_id".into(), chunk.iter().map(|r| r.4).collect()),
+            Col::Bool(
+                "is_peak_representative".into(),
+                chunk.iter().map(|r| r.5).collect(),
+            ),
+            Col::Bool("localised".into(), chunk.iter().map(|r| r.6).collect()),
+            Col::Str("localised_mod".into(), vec!["Phospho".into(); n]),
+            Col::OptStr(
+                "best_site_peptidoform".into(),
+                chunk.iter().map(|r| r.7.map(str::to_string)).collect(),
+            ),
+            Col::OptStr(
+                "site_probabilities".into(),
+                chunk.iter().map(|r| r.8.map(str::to_string)).collect(),
+            ),
+            Col::OptF64("own_site_prob".into(), chunk.iter().map(|r| r.9).collect()),
+            Col::OptF64("site_flr_model".into(), vec![Some(0.05); n]),
+            Col::OptF64("site_flr_decoy".into(), vec![Some(0.04); n]),
+        ])
+        .unwrap();
+    }
+    lw.close().unwrap();
+
+    let mut xw = mumdia_io::table::TableWriter::new(&xp).with_row_group_rows(32);
+    let mut xrows: Vec<(String, bool, Option<&str>, Option<&str>)> = vec![
+        (
+            "0:0;1:3".into(),
+            true,
+            Some("PEPST[Phospho]IDEK"),
+            Some("S4:0.1000;T5:0.9000"),
+        ),
+        (
+            "0:7".into(),
+            true,
+            Some("AAS[Phospho]AADEK"),
+            Some("S3:0.9900"),
+        ),
+        (
+            "0:8".into(),
+            false,
+            Some("PEPS[Phospho]TIDEK"),
+            Some("S4:0.5000;T5:0.5000"),
+        ),
+        (
+            "0:9".into(),
+            false,
+            Some("PEPS[Phospho]TIDEK"),
+            Some("S4:0.4000;T5:0.6000"),
+        ),
+    ];
+    for i in 0..40usize {
+        xrows.push((
+            format!("0:{}", 100 + i),
+            false,
+            Some("AS[Phospho]DK"),
+            Some("S2:0.5000"),
+        ));
+    }
+    for chunk in xrows.chunks(35) {
+        let n = chunk.len();
+        xw.write_cols(vec![
+            Col::Str("runs".into(), chunk.iter().map(|r| r.0.clone()).collect()),
+            Col::Str("peptidoform".into(), vec!["PEPST[Phospho]IDEK".into(); n]),
+            Col::I32("charge".into(), vec![2; n]),
+            Col::Str("label".into(), vec!["target".into(); n]),
+            Col::Str("protein".into(), vec!["P1".into(); n]),
+            Col::Bool("localised".into(), chunk.iter().map(|r| r.1).collect()),
+            Col::Str("localised_mod".into(), vec!["Phospho".into(); n]),
+            Col::OptStr(
+                "best_site_peptidoform".into(),
+                chunk.iter().map(|r| r.2.map(str::to_string)).collect(),
+            ),
+            Col::OptStr(
+                "site_probabilities".into(),
+                chunk.iter().map(|r| r.3.map(str::to_string)).collect(),
+            ),
+            Col::OptF64("site_flr_model".into(), vec![Some(0.02); n]),
+            Col::OptF64("site_flr_decoy".into(), vec![Some(0.03); n]),
+            Col::U32("n_runs".into(), vec![2; n]),
+        ])
+        .unwrap();
+    }
+    xw.close().unwrap();
+
+    let fasta = tmp("prefilter.fasta");
+    std::fs::write(&fasta, ">P1\nAAPEPSTIDEKAA\n>P2\nAASAADEK\n").unwrap();
+    let sites_path = tmp("prefilter_sites.tsv");
+    let tables = vec![loc];
+    let l = Localisation {
+        tables: &tables,
+        experiment: Some(&xp),
+        fasta: Some(&fasta),
+        out_sites: &sites_path,
+    };
+
+    // (a) SiteFilter keeps only wanted keys and matches unfiltered lookup on them.
+    let mut wanted = SiteFilter::new();
+    wanted.insert(0, "PEPS[Phospho]TIDEK", 2);
+    wanted.insert(0, "PEPST[Phospho]IDEK", 2);
+    let filtered = l.lookup(true, Some(&wanted)).unwrap();
+    let full = l.lookup(true, None).unwrap();
+    assert_eq!(filtered.index.len(), 2);
+    for pf in ["PEPS[Phospho]TIDEK", "PEPST[Phospho]IDEK"] {
+        assert!(filtered.index.contains_key(&(0, pf.to_string(), 2)));
+        assert_eq!(filtered.cells(0, pf, 2), full.cells(0, pf, 2));
+    }
+    assert_eq!(filtered.cells(0, "AAS[Phospho]AADEK", 2), "\t\t\t\t\t\t");
+    assert_eq!(
+        filtered.cells(0, "PEPS[Phospho]TIDEK", 2),
+        "\t0.9500\ttrue\tPEPS[Phospho]TIDEK\t0.1000\tfalse\tPEPST[Phospho]IDEK"
+    );
+    assert_eq!(
+        filtered.cells(0, "PEPST[Phospho]IDEK", 2),
+        "\t0.0500\tfalse\tPEPS[Phospho]TIDEK\t0.9000\ttrue\tPEPST[Phospho]IDEK"
+    );
+
+    // (b) experiment_peaks filters to wanted_peaks and handles empty wanted_peaks.
+    let only_zero: HashSet<(u32, i32)> = [(0, 0)].into_iter().collect();
+    let peaks = experiment_peaks(&xp, Some(&only_zero)).unwrap();
+    assert_eq!(peaks.len(), 1);
+    assert!(peaks.contains_key(&(0, 0)));
+    let empty_peaks = experiment_peaks(&xp, Some(&HashSet::new())).unwrap();
+    assert!(empty_peaks.is_empty());
+
+    // (c) End-to-end run and run_experiment preserve precursor_q-only cells and all sites.
+    let scored = tmp("prefilter_scored.parquet");
+    write_table(
+        &scored,
+        vec![
+            Col::Str(
+                "peptidoform".into(),
+                vec!["PEPS[Phospho]TIDEK".into(), "PEPST[Phospho]IDEK".into()],
+            ),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::Str("protein".into(), vec!["P1".into(), "P1".into()]),
+            Col::Str("label".into(), vec!["target".into(); 2]),
+            Col::F64("peptide_q_value".into(), vec![0.001, 1.0]),
+            Col::Str("protein_group".into(), vec!["PG1".into(), "PG1".into()]),
+            Col::F64("pg_q_value".into(), vec![0.001, 1.0]),
+            Col::F64("precursor_q".into(), vec![0.001, 0.002]),
+            Col::U32("base_peptide_id".into(), vec![0, 0]),
+            Col::F64("score".into(), vec![10.0, 9.0]),
+            Col::U32("source".into(), vec![0, 0]),
+            Col::F64("run_psm_q".into(), vec![0.001, 0.002]),
+        ],
+    )
+    .unwrap();
+
+    let dir = tmp("prefilter_e2e");
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = |n: &str| format!("{dir}/{n}");
+    run(
+        ReportParams {
+            scored: &scored,
+            peptide_quant: None,
+            protein_quant: None,
+            out_peptides: &f("r_pep.tsv"),
+            out_proteins: &f("r_prot.tsv"),
+            out_precursors: Some(&f("r_prec.tsv")),
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        Some(&Localisation {
+            tables: &tables,
+            experiment: Some(&xp),
+            fasta: Some(&fasta),
+            out_sites: &f("r_sites.tsv"),
+        }),
+    )
+    .unwrap();
+    let names = vec!["r0".to_string()];
+    run_experiment(
+        ExperimentReportParams {
+            scored: &scored,
+            run_names: &names,
+            peptide_quants: &[],
+            protein_lfq: None,
+            precursor_lfq: None,
+            peptide_quants_normalised: &[],
+            out_peptides: &f("e_pep.tsv"),
+            out_proteins: &f("e_prot.tsv"),
+            out_precursors: Some(&f("e_prec.tsv")),
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        Some(&Localisation {
+            tables: &tables,
+            experiment: Some(&xp),
+            fasta: Some(&fasta),
+            out_sites: &f("e_sites.tsv"),
+        }),
+    )
+    .unwrap();
+
+    for (prec_file, sites_file) in [("r_prec.tsv", "r_sites.tsv"), ("e_prec.tsv", "e_sites.tsv")] {
+        let prec_text = std::fs::read_to_string(f(prec_file)).unwrap();
+        let isomer_line = prec_text
+            .lines()
+            .find(|l| l.starts_with("PEPST[Phospho]IDEK\t"))
+            .unwrap();
+        assert!(
+            isomer_line.contains(
+                "\t0.0500\tfalse\tPEPS[Phospho]TIDEK\t0.9000\ttrue\tPEPST[Phospho]IDEK\t"
+            ),
+            "{prec_file}: {isomer_line}"
+        );
+        let sites_text = std::fs::read_to_string(f(sites_file)).unwrap();
+        assert!(
+            sites_text
+                .lines()
+                .any(|l| l.starts_with("P1\t6\tS\tPhospho\t")),
+            "{sites_file}: {sites_text}"
+        );
+        assert!(
+            sites_text
+                .lines()
+                .any(|l| l.starts_with("P2\t3\tS\tPhospho\t")),
+            "{sites_file}: non-printable precursor site must stay in sites.tsv: {sites_text}"
+        );
+    }
+}
+
+#[test]
+fn flat_quant_first_pass_and_recipe_matrices_match_legacy_and_cover_edge_cases() {
+    // 1. FirstPassGrid across byte and u64 boundaries: all 3 states and all 6 OR transitions.
+    for &n_runs in &[0usize, 1, 4, 5, 64, 65, 70] {
+        let mut g = FirstPassGrid::new(3, n_runs);
+        for key in 0..3 {
+            for r in 0..n_runs {
+                assert_eq!(g.get(key, r), None);
+            }
+        }
+        if n_runs > 0 {
+            let mut test_runs: Vec<usize> = [0, 1, 3, 4, 63, 64, n_runs - 1]
+                .into_iter()
+                .filter(|&r| r < n_runs)
+                .collect();
+            test_runs.sort_unstable();
+            test_runs.dedup();
+            for &r in &test_runs {
+                // None -> false -> false -> true -> false -> true
+                g.record(0, r, false);
+                assert_eq!(g.get(0, r), Some(false), "n_runs={n_runs} r={r}");
+                g.record(0, r, false);
+                assert_eq!(g.get(0, r), Some(false), "n_runs={n_runs} r={r}");
+                g.record(0, r, true);
+                assert_eq!(g.get(0, r), Some(true), "n_runs={n_runs} r={r}");
+                g.record(0, r, false);
+                assert_eq!(g.get(0, r), Some(true), "n_runs={n_runs} r={r}");
+                g.record(0, r, true);
+                assert_eq!(g.get(0, r), Some(true), "n_runs={n_runs} r={r}");
+                // None -> true directly; key 2 stays None untouched.
+                g.record(1, r, true);
+                assert_eq!(g.get(1, r), Some(true), "n_runs={n_runs} r={r}");
+                assert_eq!(g.get(2, r), None, "n_runs={n_runs} r={r}");
+            }
+        }
+    }
+
+    // 2. update_largest_quantity matches largest_quantities bit-for-bit on every edge sequence.
+    let seqs: &[&[f64]] = &[
+        &[5000.0, f64::NAN],
+        &[f64::NAN, 20.0, 70.0, 30.0],
+        &[0.0],
+        &[f64::NAN],
+        &[f64::NAN, 0.0],
+        &[8.0, f64::INFINITY],
+        &[10.0, 20.0],
+        &[0.0, f64::NAN],
+        &[-0.0],
+        &[f64::NAN, -5.0],
+        &[0.0, -0.0],
+    ];
+    for seq in seqs {
+        let map = largest_quantities(seq.iter().map(|&v| (0u32, v)));
+        let want = map.get(&0).copied().unwrap_or(f64::NAN);
+        let mut got = f64::NAN;
+        for &v in *seq {
+            update_largest_quantity(&mut got, v);
+        }
+        if got.is_nan() && want.is_nan() {
+            continue;
+        }
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "seq={seq:?}: got={got:?} want={want:?}"
+        );
+    }
+
+    // 3. End-to-end run_experiment with multi-row-group non-canonical columns, duplicates,
+    //    first_pass_id, peptide_quant_normalised, protein_lfq, precursor_lfq, and a
+    //    non-printable target site precursor quantified in peptide_quant.parquet.
+    let scored = tmp("r2_scored.parquet");
+    write_table(
+        &scored,
+        vec![
+            Col::Str(
+                "peptidoform".into(),
+                vec![
+                    "PEPTIDEK".into(),
+                    "PEPTIDEK".into(),
+                    "AAMS[Phospho]TIDEK".into(),
+                    "AANS[Phospho]ADEK".into(),
+                ],
+            ),
+            Col::I32("charge".into(), vec![2, 2, 2, 2]),
+            Col::Str(
+                "protein".into(),
+                vec!["P1".into(), "P1".into(), "P1".into(), "P2".into()],
+            ),
+            Col::Str("label".into(), vec!["target".into(); 4]),
+            Col::F64("peptide_q_value".into(), vec![0.001, 1.0, 0.5, 0.8]),
+            Col::Str(
+                "protein_group".into(),
+                vec!["PG1".into(), "PG1".into(), "PG1".into(), "PG2".into()],
+            ),
+            Col::F64("pg_q_value".into(), vec![0.002, 1.0, 0.5, 0.8]),
+            Col::F64("precursor_q".into(), vec![0.001, 1.0, 0.003, 0.8]),
+            Col::U32("base_peptide_id".into(), vec![0, 0, 1, 2]),
+            Col::F64("score".into(), vec![5.0, 4.0, 3.0, 2.0]),
+            Col::U32("source".into(), vec![0, 1, 1, 0]),
+            Col::F64("run_psm_q".into(), vec![0.001, 0.004, 0.003, 0.8]),
+        ],
+    )
+    .unwrap();
+
+    // Multi-row-group peptide_quant with non-canonical column order (quantity, first_pass_id,
+    // charge, peptidoform) and duplicate rows.
+    let write_pq = |path: &str, rows: &[(&str, i32, Option<f64>, bool)]| {
+        let mut w = mumdia_io::table::TableWriter::new(path).with_row_group_rows(2);
+        for chunk in rows.chunks(2) {
+            w.write_cols(vec![
+                Col::OptF64("quantity".into(), chunk.iter().map(|r| r.2).collect()),
+                Col::Bool("first_pass_id".into(), chunk.iter().map(|r| r.3).collect()),
+                Col::I32("charge".into(), chunk.iter().map(|r| r.1).collect()),
+                Col::Str(
+                    "peptidoform".into(),
+                    chunk.iter().map(|r| r.0.to_string()).collect(),
+                ),
+            ])
+            .unwrap();
+        }
+        w.close().unwrap();
+    };
+    let qa = tmp("r2_qa.parquet");
+    write_pq(
+        &qa,
+        &[
+            ("PEPTIDEK", 2, Some(100.0), false),
+            ("PEPTIDEK", 2, Some(f64::NAN), true), // keeps 100.0, ORs first_pass -> true
+            ("PEPTIDEK", 2, Some(250.0), false),   // upgrades qty -> 250.0, stays true
+            ("AANS[Phospho]ADEK", 2, Some(777.0), false), // non-printable site precursor
+            ("UNRELATEDK", 2, Some(999.0), true),
+        ],
+    );
+    let qb = tmp("r2_qb.parquet");
+    write_pq(
+        &qb,
+        &[
+            ("PEPTIDEK", 2, Some(0.0), false),
+            ("AAMS[Phospho]TIDEK", 2, Some(333.0), false),
+            ("AANS[Phospho]ADEK", 2, Some(888.0), true),
+        ],
+    );
+
+    let write_norm = |path: &str, rows: &[(&str, i32, Option<f64>)]| {
+        let mut w = mumdia_io::table::TableWriter::new(path).with_row_group_rows(2);
+        for chunk in rows.chunks(2) {
+            w.write_cols(vec![
+                Col::OptF64(
+                    "quantity_normalised".into(),
+                    chunk.iter().map(|r| r.2).collect(),
+                ),
+                Col::Str(
+                    "peptidoform".into(),
+                    chunk.iter().map(|r| r.0.to_string()).collect(),
+                ),
+                Col::I32("charge".into(), chunk.iter().map(|r| r.1).collect()),
+            ])
+            .unwrap();
+        }
+        w.close().unwrap();
+    };
+    let na = tmp("r2_na.parquet");
+    write_norm(
+        &na,
+        &[
+            ("PEPTIDEK", 2, Some(240.0)),
+            ("PEPTIDEK", 2, None), // trailing null must not clobber 240.0
+            ("AAMS[Phospho]TIDEK", 2, Some(0.0)),
+        ],
+    );
+    let nb = tmp("r2_nb.parquet");
+    write_norm(
+        &nb,
+        &[
+            ("PEPTIDEK", 2, Some(-1.0)),
+            ("AAMS[Phospho]TIDEK", 2, Some(320.0)),
+        ],
+    );
+
+    let prot_lfq = tmp("r2_prot_lfq.parquet");
+    write_table(
+        &prot_lfq,
+        vec![
+            Col::Str("protein_group".into(), vec!["PG1".into(), "PG1".into()]),
+            Col::I32("run".into(), vec![0, 1]),
+            Col::F64("quantity".into(), vec![500.0, 600.0]),
+        ],
+    )
+    .unwrap();
+    let prec_lfq = tmp("r2_prec_lfq.parquet");
+    write_table(
+        &prec_lfq,
+        vec![
+            Col::Str(
+                "group".into(),
+                vec![
+                    "PEPTIDEK".into(),
+                    "PEPTIDEK".into(),
+                    "AAMS[Phospho]TIDEK".into(),
+                ],
+            ),
+            Col::I32("charge".into(), vec![2, 2, 2]),
+            Col::I32("run".into(), vec![0, 1, 1]),
+            Col::F64("quantity".into(), vec![250.0, 0.0, 333.0]),
+        ],
+    )
+    .unwrap();
+
+    let loc_tab = tmp("r2_loc.parquet");
+    write_table(
+        &loc_tab,
+        vec![
+            Col::U32("source".into(), vec![0]),
+            Col::Str("peptidoform".into(), vec!["AANS[Phospho]ADEK".into()]),
+            Col::I32("charge".into(), vec![2]),
+            Col::Str("label".into(), vec!["target".into()]),
+            Col::Str("protein".into(), vec!["P2".into()]),
+            Col::Bool("is_peak_representative".into(), vec![true]),
+            Col::Bool("localised".into(), vec![true]),
+            Col::Str("localised_mod".into(), vec!["Phospho".into()]),
+            Col::OptStr(
+                "best_site_peptidoform".into(),
+                vec![Some("AANS[Phospho]ADEK".into())],
+            ),
+            Col::OptStr("site_probabilities".into(), vec![Some("S4:0.9800".into())]),
+            Col::OptF64("own_site_prob".into(), vec![Some(0.98)]),
+            Col::OptF64("site_flr_model".into(), vec![Some(0.01)]),
+            Col::OptF64("site_flr_decoy".into(), vec![Some(0.01)]),
+        ],
+    )
+    .unwrap();
+    let fasta = tmp("r2.fasta");
+    std::fs::write(&fasta, ">P2\nGGAANSADEKGG\n").unwrap();
+
+    let names = vec!["a".to_string(), "b".to_string()];
+    let quants = [qa.clone(), qb.clone()];
+    let norms = [na.clone(), nb.clone()];
+    let loc_tables = vec![loc_tab];
+    let dir = tmp("r2_out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = |n: &str| format!("{dir}/{n}");
+
+    run_experiment(
+        ExperimentReportParams {
+            scored: &scored,
+            run_names: &names,
+            peptide_quants: &quants,
+            protein_lfq: Some(&prot_lfq),
+            precursor_lfq: Some(&prec_lfq),
+            peptide_quants_normalised: &norms,
+            out_peptides: &f("pep.tsv"),
+            out_proteins: &f("prot.tsv"),
+            out_precursors: Some(&f("prec.tsv")),
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        Some(&Localisation {
+            tables: &loc_tables,
+            experiment: None,
+            fasta: Some(&fasta),
+            out_sites: &f("sites.tsv"),
+        }),
+    )
+    .unwrap();
+
+    let pep_text = std::fs::read_to_string(f("pep.tsv")).unwrap();
+    let pep_lines: Vec<&str> = pep_text.lines().collect();
+    assert_eq!(pep_lines.len(), 2, "{pep_text}");
+    assert!(
+        pep_lines[0].contains("\tquantity_a\tquantity_b\tfirst_pass_a\tfirst_pass_b\t"),
+        "{pep_text}"
+    );
+    let p0: Vec<&str> = pep_lines[1].split('\t').collect();
+    assert_eq!(
+        (p0[0], p0[6], p0[7], p0[8], p0[9], p0[10]),
+        ("PEPTIDEK", "2", "250.0", "0.0", "true", "false"),
+        "{pep_text}"
+    );
+
+    let prec_text = std::fs::read_to_string(f("prec.tsv")).unwrap();
+    let prec_lines: Vec<&str> = prec_text.lines().collect();
+    assert_eq!(prec_lines.len(), 3, "{prec_text}");
+    assert!(
+        prec_lines[0].contains(
+            "\tquantity_a\tquantity_b\tnormalised_a\tnormalised_b\trecipe_a\trecipe_b\tfirst_pass_a\tfirst_pass_b\t"
+        ),
+        "{prec_text}"
+    );
+    assert!(
+        prec_lines[1].contains("\t250.0\t0.0\t250.0\t\t240.0\t\ttrue\tfalse\t"),
+        "{prec_text}"
+    );
+    assert!(
+        prec_lines[2].contains("\t\t333.0\t\t333.0\t\t320.0\t\tfalse\t"),
+        "{prec_text}"
+    );
+
+    // Non-printable target site precursor MUST receive its exact per-run quantities in sites.tsv.
+    let sites_text = std::fs::read_to_string(f("sites.tsv")).unwrap();
+    let site_line = sites_text
+        .lines()
+        .find(|l| l.starts_with("P2\t6\tS\tPhospho\t"))
+        .unwrap_or_else(|| panic!("missing non-printable site row:\n{sites_text}"));
+    assert!(
+        site_line.ends_with("\tAANS[Phospho]ADEK\t2\t777.0\t888.0"),
+        "site row lost per-run quantities: {site_line}"
+    );
+
+    // 4. Empty-pass (q_threshold = 0.0, n_pep_keys == 0) still emits all column headers.
+    run_experiment(
+        ExperimentReportParams {
+            scored: &scored,
+            run_names: &names,
+            peptide_quants: &quants,
+            protein_lfq: Some(&prot_lfq),
+            precursor_lfq: Some(&prec_lfq),
+            peptide_quants_normalised: &norms,
+            out_peptides: &f("empty_pep.tsv"),
+            out_proteins: &f("empty_prot.tsv"),
+            out_precursors: Some(&f("empty_prec.tsv")),
+            q_threshold: 0.0,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap();
+    let empty_pep = std::fs::read_to_string(f("empty_pep.tsv")).unwrap();
+    assert!(
+        empty_pep
+            .lines()
+            .next()
+            .unwrap()
+            .contains("\tquantity_a\tquantity_b\tfirst_pass_a\tfirst_pass_b\t"),
+        "{empty_pep}"
+    );
+    let empty_prec = std::fs::read_to_string(f("empty_prec.tsv")).unwrap();
+    assert!(
+        empty_prec.lines().next().unwrap().contains(
+            "\tquantity_a\tquantity_b\tnormalised_a\tnormalised_b\trecipe_a\trecipe_b\tfirst_pass_a\tfirst_pass_b\t"
+        ),
+        "{empty_prec}"
+    );
+
+    // 5a. Malformed first_pass_id (Int32) fails loudly naming `first_pass_id`.
+    let bad_q = tmp("r2_bad_fp.parquet");
+    write_table(
+        &bad_q,
+        vec![
+            Col::Str("peptidoform".into(), vec!["PEPTIDEK".into()]),
+            Col::I32("charge".into(), vec![2]),
+            Col::F64("quantity".into(), vec![100.0]),
+            Col::I32("first_pass_id".into(), vec![1]),
+        ],
+    )
+    .unwrap();
+    let bad_err = run_experiment(
+        ExperimentReportParams {
+            scored: &scored,
+            run_names: &names,
+            peptide_quants: &[bad_q.clone(), bad_q],
+            protein_lfq: None,
+            precursor_lfq: None,
+            peptide_quants_normalised: &[],
+            out_peptides: &f("bad_pep.tsv"),
+            out_proteins: &f("bad_prot.tsv"),
+            out_precursors: None,
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        bad_err.contains("first_pass_id"),
+        "expected error naming first_pass_id, got: {bad_err}"
+    );
+
+    // 5b. Mixed presence (run 0 flagged, run 1 unflagged) omits first_pass_<run> columns cleanly.
+    let unflagged_b = tmp("r2_unflagged_b.parquet");
+    write_table(
+        &unflagged_b,
+        vec![
+            Col::Str("peptidoform".into(), vec!["PEPTIDEK".into()]),
+            Col::I32("charge".into(), vec![2]),
+            Col::F64("quantity".into(), vec![120.0]),
+        ],
+    )
+    .unwrap();
+    run_experiment(
+        ExperimentReportParams {
+            scored: &scored,
+            run_names: &names,
+            peptide_quants: &[qa, unflagged_b],
+            protein_lfq: None,
+            precursor_lfq: None,
+            peptide_quants_normalised: &[],
+            out_peptides: &f("mixed_pep.tsv"),
+            out_proteins: &f("mixed_prot.tsv"),
+            out_precursors: None,
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap();
+    let mixed_pep = std::fs::read_to_string(f("mixed_pep.tsv")).unwrap();
+    assert!(
+        !mixed_pep.lines().next().unwrap().contains("first_pass_"),
+        "{mixed_pep}"
+    );
+}
+
+#[test]
+fn consolidated_passes_match_legacy_bytes_and_preserve_errors() {
+    use arrow::array::{DictionaryArray, Int32Array};
+    use arrow::datatypes::Int32Type;
+    use std::sync::Arc;
+
+    // 1. Parity across `run` and `run_experiment` (with/without precursors, MBR, apex_rt, q_threshold).
+    let scored = tmp("r5_scored.parquet");
+    let rows_n = 12usize;
+    let mut labels = Vec::with_capacity(rows_n);
+    let mut pfs = Vec::with_capacity(rows_n);
+    let mut chs = Vec::with_capacity(rows_n);
+    let mut prots = Vec::with_capacity(rows_n);
+    let mut pgs = Vec::with_capacity(rows_n);
+    let mut pep_qs = Vec::with_capacity(rows_n);
+    let mut pg_qs = Vec::with_capacity(rows_n);
+    let mut prec_qs = Vec::with_capacity(rows_n);
+    let mut run_qs = Vec::with_capacity(rows_n);
+    let mut scores = Vec::with_capacity(rows_n);
+    let mut sources = Vec::with_capacity(rows_n);
+    let mut bases = Vec::with_capacity(rows_n);
+    let mut tr = Vec::with_capacity(rows_n);
+    let mut tr_q = Vec::with_capacity(rows_n);
+    let mut apex_rt = Vec::with_capacity(rows_n);
+    for i in 0..rows_n {
+        labels.push(if i == 11 { "decoy" } else { "target" }.to_string());
+        pfs.push(format!("PEP{i}K"));
+        chs.push(2 + (i % 2) as i32);
+        prots.push(format!("P{i}"));
+        pgs.push(if i == 9 {
+            String::new()
+        } else {
+            format!("PG{}", i % 4)
+        });
+        // Non-printable winning row (i == 5) contributes GroupQ for printable precursor i == 6.
+        pep_qs.push(match i {
+            0 => 0.005,
+            5 => 0.002,
+            8 => f64::NAN,
+            _ => 1.0,
+        });
+        pg_qs.push(match i {
+            0 => 0.004,
+            5 => 0.003,
+            8 => f64::NAN,
+            _ => 1.0,
+        });
+        prec_qs.push(match i {
+            0 | 6 => 0.006,
+            _ => 0.5,
+        });
+        run_qs.push(if i % 3 == 0 { 0.005 } else { 0.2 });
+        scores.push(10.0 + i as f64);
+        sources.push((i % 2) as u32);
+        bases.push(if i == 5 || i == 6 { 42 } else { i as u32 });
+        tr.push(i == 2);
+        tr_q.push(if i == 2 { None } else { Some(0.02) });
+        apex_rt.push(if i == 6 { None } else { Some(100.0 + i as f64) });
+    }
+    write_table(
+        &scored,
+        vec![
+            Col::Str("label".into(), labels),
+            Col::Str("peptidoform".into(), pfs),
+            Col::I32("charge".into(), chs),
+            Col::Str("protein".into(), prots),
+            Col::Str("protein_group".into(), pgs),
+            Col::F64("peptide_q_value".into(), pep_qs),
+            Col::F64("pg_q_value".into(), pg_qs),
+            Col::F64("precursor_q".into(), prec_qs),
+            Col::F64("run_psm_q".into(), run_qs),
+            Col::F64("score".into(), scores),
+            Col::U32("source".into(), sources),
+            Col::U32("base_peptide_id".into(), bases),
+            Col::Bool("is_transferred".into(), tr),
+            Col::OptF64("transfer_q".into(), tr_q),
+            Col::OptF64("apex_rt".into(), apex_rt),
+        ],
+    )
+    .unwrap();
+    for q_thr in [0.0, 0.01, 1.0] {
+        let lp = tmp("r5_leg_p.tsv");
+        let lg = tmp("r5_leg_g.tsv");
+        let np = tmp("r5_new_p.tsv");
+        let ng = tmp("r5_new_g.tsv");
+        let npr = tmp("r5_new_prec.tsv");
+        let (lc_p, lc_g) = legacy_run(ReportParams {
+            scored: &scored,
+            peptide_quant: None,
+            protein_quant: None,
+            out_peptides: &lp,
+            out_proteins: &lg,
+            out_precursors: None,
+            q_threshold: q_thr,
+            protein_annotations: None,
+        })
+        .unwrap();
+        let rc = run(
+            ReportParams {
+                scored: &scored,
+                peptide_quant: None,
+                protein_quant: None,
+                out_peptides: &np,
+                out_proteins: &ng,
+                out_precursors: Some(&npr),
+                q_threshold: q_thr,
+                protein_annotations: None,
+            },
+            None,
+        )
+        .unwrap();
+        let with_empty_ann = |p: &str| -> String {
+            let text = std::fs::read_to_string(p).unwrap();
+            let mut out = String::with_capacity(text.len() + 64);
+            for (i, line) in text.lines().enumerate() {
+                out.push_str(line);
+                out.push_str(if i == 0 {
+                    crate::protein_annotations::TSV_HEADER
+                } else {
+                    "\t\t\t"
+                });
+                out.push('\n');
+            }
+            out
+        };
+        assert_eq!((rc.peptide_rows, rc.protein_groups), (lc_p, lc_g));
+        assert_eq!(std::fs::read_to_string(&np).unwrap(), with_empty_ann(&lp));
+        assert_eq!(std::fs::read_to_string(&ng).unwrap(), with_empty_ann(&lg));
+        let prec_tsv = std::fs::read_to_string(&npr).unwrap();
+        if q_thr >= 0.01 {
+            // Row 6 (base 42) must inherit winning peptide_q 0.002 from row 5, and NULL apex_rt -> "".
+            let line6 = prec_tsv
+                .lines()
+                .find(|l| l.starts_with("PEP6K\t"))
+                .expect("PEP6K row");
+            let fields: Vec<&str> = line6.split('\t').collect();
+            assert_eq!(fields[7], "0.002000");
+            assert_eq!(fields[10], "");
+        }
+
+        let rnames = vec!["r0".to_string(), "r1".to_string()];
+        let elp = tmp("r5_exp_leg_p.tsv");
+        let elg = tmp("r5_exp_leg_g.tsv");
+        let enp = tmp("r5_exp_new_p.tsv");
+        let eng = tmp("r5_exp_new_g.tsv");
+        let enpr = tmp("r5_exp_new_prec.tsv");
+        let (elc_p, elc_g) = legacy_run_experiment(ExperimentReportParams {
+            scored: &scored,
+            run_names: &rnames,
+            peptide_quants: &[],
+            protein_lfq: None,
+            precursor_lfq: None,
+            peptide_quants_normalised: &[],
+            out_peptides: &elp,
+            out_proteins: &elg,
+            out_precursors: None,
+            q_threshold: q_thr,
+            protein_annotations: None,
+        })
+        .unwrap();
+        let erc = run_experiment(
+            ExperimentReportParams {
+                scored: &scored,
+                run_names: &rnames,
+                peptide_quants: &[],
+                protein_lfq: None,
+                precursor_lfq: None,
+                peptide_quants_normalised: &[],
+                out_peptides: &enp,
+                out_proteins: &eng,
+                out_precursors: Some(&enpr),
+                q_threshold: q_thr,
+                protein_annotations: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!((erc.peptide_rows, erc.protein_groups), (elc_p, elc_g));
+        assert_eq!(std::fs::read_to_string(&enp).unwrap(), with_empty_ann(&elp));
+        assert_eq!(std::fs::read_to_string(&eng).unwrap(), with_empty_ann(&elg));
+    }
+
+    // 2. Zero-row table with malformed `is_transferred` and `transfer_q` still fails with exact context.
+    let bad_tr = tmp("r5_bad_tr.parquet");
+    write_table(
+        &bad_tr,
+        vec![
+            Col::Str("label".into(), vec![]),
+            Col::Str("peptidoform".into(), vec![]),
+            Col::I32("charge".into(), vec![]),
+            Col::Str("protein".into(), vec![]),
+            Col::Str("protein_group".into(), vec![]),
+            Col::F64("peptide_q_value".into(), vec![]),
+            Col::F64("pg_q_value".into(), vec![]),
+            Col::F64("score".into(), vec![]),
+            Col::I32("is_transferred".into(), vec![]),
+        ],
+    )
+    .unwrap();
+    let e = run(
+        ReportParams {
+            scored: &bad_tr,
+            peptide_quant: None,
+            protein_quant: None,
+            out_peptides: &tmp("x1.tsv"),
+            out_proteins: &tmp("x2.tsv"),
+            out_precursors: None,
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("`is_transferred` is present but not a boolean column"),
+        "{e:#}"
+    );
+
+    let bad_tq = tmp("r5_bad_tq.parquet");
+    write_table(
+        &bad_tq,
+        vec![
+            Col::Str("label".into(), vec![]),
+            Col::Str("peptidoform".into(), vec![]),
+            Col::I32("charge".into(), vec![]),
+            Col::Str("protein".into(), vec![]),
+            Col::Str("protein_group".into(), vec![]),
+            Col::F64("peptide_q_value".into(), vec![]),
+            Col::F64("pg_q_value".into(), vec![]),
+            Col::F64("score".into(), vec![]),
+            Col::Str("transfer_q".into(), vec![]),
+        ],
+    )
+    .unwrap();
+    let e = run(
+        ReportParams {
+            scored: &bad_tq,
+            peptide_quant: None,
+            protein_quant: None,
+            out_peptides: &tmp("x3.tsv"),
+            out_proteins: &tmp("x4.tsv"),
+            out_precursors: None,
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("`transfer_q` is present but not a float column"),
+        "{e:#}"
+    );
+
+    // 3. Nullable required column with NULL on a NON-printable row must fall back and reject NULL.
+    let null_unprinted = tmp("r5_null_unprinted.parquet");
+    write_table(
+        &null_unprinted,
+        vec![
+            Col::Str("label".into(), vec!["target".into(), "target".into()]),
+            Col::OptStr("peptidoform".into(), vec![Some("OKK".into()), None]),
+            Col::I32("charge".into(), vec![2, 2]),
+            Col::Str("protein".into(), vec!["P1".into(), "P2".into()]),
+            Col::Str("protein_group".into(), vec!["PG1".into(), "PG2".into()]),
+            Col::F64("peptide_q_value".into(), vec![0.001, 0.9]),
+            Col::F64("pg_q_value".into(), vec![0.001, 0.9]),
+            Col::F64("score".into(), vec![5.0, 1.0]),
+        ],
+    )
+    .unwrap();
+    let e = run(
+        ReportParams {
+            scored: &null_unprinted,
+            peptide_quant: None,
+            protein_quant: None,
+            out_peptides: &tmp("x5.tsv"),
+            out_proteins: &tmp("x6.tsv"),
+            out_precursors: None,
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("peptidoform") && msg.contains("row 1"),
+        "{msg}"
+    );
+
+    // 4. `source >= n_runs` on accepted target row still errors with exact message and row offset.
+    let e = run_experiment(
+        ExperimentReportParams {
+            scored: &scored,
+            run_names: &["only_one".to_string()],
+            peptide_quants: &[],
+            protein_lfq: None,
+            precursor_lfq: None,
+            peptide_quants_normalised: &[],
+            out_peptides: &tmp("x7.tsv"),
+            out_proteins: &tmp("x8.tsv"),
+            out_precursors: None,
+            q_threshold: 0.01,
+            protein_annotations: None,
+        },
+        None,
+    )
+    .unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("has source 1 but only 1 run names were given"),
+        "{msg}"
+    );
+
+    // 5. `resolve_str_eq_batch` rejects both null dictionary keys and null dictionary values.
+    let mut out = Vec::new();
+    let mut memo = Vec::new();
+    let null_key_dict: arrow::array::ArrayRef = Arc::new(
+        DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), None]),
+            Arc::new(StringArray::from(vec!["target"])),
+        )
+        .unwrap(),
+    );
+    let e = resolve_str_eq_batch(
+        &null_key_dict,
+        "target",
+        "label",
+        "f.parquet",
+        10,
+        &mut out,
+        &mut memo,
+    )
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("row 11"), "{e:#}");
+
+    let null_val_dict: arrow::array::ArrayRef = Arc::new(
+        DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), Some(1)]),
+            Arc::new(StringArray::from(vec![Some("decoy"), None])),
+        )
+        .unwrap(),
+    );
+    let e = resolve_str_eq_batch(
+        &null_val_dict,
+        "target",
+        "label",
+        "f.parquet",
+        20,
+        &mut out,
+        &mut memo,
+    )
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("row 21"), "{e:#}");
+}
+
+#[test]
+fn report_memoized_annotations_match_direct_with_large_shared_groups() {
+    let ann_path = tmp("pa_memo.parquet");
+    let mut prots = Vec::new();
+    let mut ids = Vec::new();
+    let mut names = Vec::new();
+    let mut genes = Vec::new();
+    for i in 0..50 {
+        prots.push(format!("P{i:02}"));
+        ids.push(format!("ACC{i:02}"));
+        names.push(format!("NM{i:02}"));
+        genes.push(format!("GN{i:02}"));
+    }
+    write_table(
+        &ann_path,
+        vec![
+            Col::Str("protein".into(), prots),
+            Col::Str("protein_ids".into(), ids),
+            Col::Str("protein_names".into(), names),
+            Col::Str("genes".into(), genes),
+        ],
+    )
+    .unwrap();
+    let shared_group = (0..50)
+        .map(|i| format!("P{i:02}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let scored = tmp("pa_memo_scored.parquet");
+    write_table(
+        &scored,
+        vec![
+            Col::Str("label".into(), vec!["target".into(); 4]),
+            Col::Str(
+                "peptidoform".into(),
+                vec!["AAK".into(), "BBK".into(), "CCK".into(), "DDK".into()],
+            ),
+            Col::I32("charge".into(), vec![2, 2, 2, 2]),
+            Col::Str("protein".into(), vec![shared_group.clone(); 4]),
+            Col::Str("protein_group".into(), vec![shared_group.clone(); 4]),
+            Col::F64("peptide_q_value".into(), vec![0.001, 0.002, 0.003, 0.004]),
+            Col::F64("pg_q_value".into(), vec![0.001, 1.0, 1.0, 1.0]),
+            Col::F64("precursor_q".into(), vec![0.001, 0.002, 0.003, 0.004]),
+            Col::F64("run_psm_q".into(), vec![0.001; 4]),
+            Col::F64("score".into(), vec![10.0; 4]),
+            Col::U32("source".into(), vec![0, 0, 1, 1]),
+            Col::U32("base_peptide_id".into(), vec![0, 1, 2, 3]),
+        ],
+    )
+    .unwrap();
+    let ann = ProteinAnnotations::load(&ann_path).unwrap();
+    let want_tail = ann.cells(&shared_group);
+    let op = tmp("pa_p.tsv");
+    let og = tmp("pa_g.tsv");
+    let opr = tmp("pa_pr.tsv");
+    run_experiment(
+        ExperimentReportParams {
+            scored: &scored,
+            run_names: &["r0".to_string(), "r1".to_string()],
+            peptide_quants: &[],
+            protein_lfq: None,
+            precursor_lfq: None,
+            peptide_quants_normalised: &[],
+            out_peptides: &op,
+            out_proteins: &og,
+            out_precursors: Some(&opr),
+            q_threshold: 0.01,
+            protein_annotations: Some(&ann_path),
+        },
+        None,
+    )
+    .unwrap();
+    for path in [&op, &og, &opr] {
+        let text = std::fs::read_to_string(path).unwrap();
+        for line in text.lines().skip(1) {
+            assert!(line.ends_with(&want_tail), "{path}: {line}");
+        }
+    }
+}
+
+#[test]
+fn collect_sites_streaming_matches_reference_for_repeats_missed_cleavage_ties_and_fasta_edges() {
+    // 1. Duplicate slot label: last value wins, matching HashMap::from_iter.
+    let mut slot_buf = Vec::new();
+    slot_probabilities_into("S2:0.3;S2:0.9", 5, &mut slot_buf);
+    assert_eq!(slot_prob_get(&slot_buf, 1), Some(0.9));
+
+    // 2. Missed-cleavage collapse with equal prob: earlier row wins and sources union.
+    let loc0 = tmp("r6_loc0.parquet");
+    let loc1 = tmp("r6_loc1.parquet");
+    write_table(
+        &loc0,
+        vec![
+            Col::U32("source".into(), vec![0]),
+            Col::Str("peptidoform".into(), vec!["KPEPTIDES[Phospho]R".into()]),
+            Col::I32("charge".into(), vec![2]),
+            Col::Str("label".into(), vec!["target".into()]),
+            Col::Str("protein".into(), vec!["P1".into()]),
+            Col::Bool("is_peak_representative".into(), vec![true]),
+            Col::Bool("localised".into(), vec![true]),
+            Col::Str("localised_mod".into(), vec!["Phospho".into()]),
+            Col::OptStr(
+                "best_site_peptidoform".into(),
+                vec![Some("KPEPTIDES[Phospho]R".into())],
+            ),
+            Col::OptStr("site_probabilities".into(), vec![Some("S9:0.95".into())]),
+            Col::OptF64("site_flr_model".into(), vec![None]),
+            Col::OptF64("site_flr_decoy".into(), vec![Some(f64::NAN)]),
+        ],
+    )
+    .unwrap();
+    write_table(
+        &loc1,
+        vec![
+            Col::U32("source".into(), vec![1]),
+            Col::Str("peptidoform".into(), vec!["PEPTIDES[Phospho]R".into()]),
+            Col::I32("charge".into(), vec![2]),
+            Col::Str("label".into(), vec!["target".into()]),
+            Col::Str("protein".into(), vec!["P1".into()]),
+            Col::Bool("is_peak_representative".into(), vec![true]),
+            Col::Bool("localised".into(), vec![true]),
+            Col::Str("localised_mod".into(), vec!["Phospho".into()]),
+            Col::OptStr(
+                "best_site_peptidoform".into(),
+                vec![Some("PEPTIDES[Phospho]R".into())],
+            ),
+            Col::OptStr("site_probabilities".into(), vec![Some("S8:0.95".into())]),
+            Col::OptF64("site_flr_model".into(), vec![Some(0.01)]),
+            Col::OptF64("site_flr_decoy".into(), vec![Some(0.02)]),
+        ],
+    )
+    .unwrap();
+    let fasta = tmp("r6_bom.fasta");
+    // Leading BOM, headerless text, CRLF, duplicate P1 (last wins), lowercase sequence.
+    std::fs::write(
+        &fasta,
+        "\u{feff}headerless note\r\n>P1 first\r\nAAAA\r\n>P1 second\r\nmkpeptidesr\r\n",
+    )
+    .unwrap();
+    let out_sites = tmp("r6_sites.tsv");
+    let loc = Localisation {
+        tables: &[loc0, loc1],
+        experiment: None,
+        fasta: Some(&fasta),
+        out_sites: &out_sites,
+    };
+    loc.write_sites(&[]).unwrap();
+    let sites_tsv = std::fs::read_to_string(&out_sites).unwrap();
+    let data_line = sites_tsv.lines().nth(1).expect("one site row");
+    let cols: Vec<&str> = data_line.split('\t').collect();
+    assert_eq!(cols[0], "P1");
+    assert_eq!(cols[1], "10"); // M(1)K(2)P(3)E(4)P(5)T(6)I(7)D(8)E(9)S(10)R(11)
+    assert_eq!(cols[6], "0.9500");
+    assert_eq!(cols[7], ""); // None -> ""
+    assert_eq!(cols[8], "NaN"); // Some(NaN) -> "NaN"
+    assert_eq!(cols[9], "KPEPTIDES[Phospho]R"); // Earlier row wins tie
+    assert_eq!(cols[10], "2"); // Sources {0, 1}
+
+    // 3. `read_fasta_needed`: empty `>` header on unneeded protein still errors; empty needed on missing file still errors.
+    let bad_fasta = tmp("r6_bad.fasta");
+    std::fs::write(&bad_fasta, ">P1\nACDE\n>   \nFGHI\n").unwrap();
+    let needed: HashSet<&str> = ["P1"].into();
+    assert!(read_fasta_needed(&bad_fasta, &needed).is_err());
+    let empty_needed: HashSet<&str> = HashSet::new();
+    assert!(read_fasta_needed(&tmp("does_not_exist.fasta"), &empty_needed).is_err());
+
+    // 4. `write_qcell` matches `qcell` for NaN and finite values.
+    let mut b = Vec::new();
+    write_qcell(&mut b, f64::NAN).unwrap();
+    assert_eq!(String::from_utf8(b).unwrap(), qcell(f64::NAN));
+    let mut b2 = Vec::new();
+    write_qcell(&mut b2, 123.45).unwrap();
+    assert_eq!(String::from_utf8(b2).unwrap(), qcell(123.45));
 }

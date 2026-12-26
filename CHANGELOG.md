@@ -274,6 +274,230 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-24
+
+A minor release that changes the second pass and the quantification of multi-run experiments.
+The second pass now calibrates retention time more finely and, on timsTOF diaPASEF, calibrates
+ion mobility from the first pass's identifications as well; it uses both calibrations to choose
+between candidate peaks, and its rescore keeps the whole pool on small and medium experiments
+and trains on a looser positive set. The pattern-fit quantification learns how the instrument
+departs from the library's fragment intensities from each experiment's own data, and its fit
+constants change. Neither change targets a single-run search. The configuration hash of a
+multi-run search changes. Each entry names the keys that restore its previous behaviour where
+one exists.
+
+### Added
+
+- **Global fragment transfer calibration for the pattern fit (`quant.pattern_frag_cal`,
+  default `true`) (#480).** The pattern rules fitted observed fragment areas to the library's
+  predicted intensities as they were, so an instrument whose response departs from the
+  predictor's (a different power-law slope, an m/z trend, a y-ion or charge-2 offset) carried
+  that mismatch into every pattern. The quant stage now fits one label-free transfer curve per
+  experiment over the first pass's cross-run fragment tables, `ln(area) ~ gamma * ln(pred) +
+  b_mz * m + b_mz2 * m^2 + b_y * is_y + b_z2 * is_z2` with `m` the fragment m/z clamped to
+  200-1350, centred within candidate, outlier-trimmed and ridge-stabilised, with `gamma` bounded
+  to `[0.75, 1.35]` and the other terms to `[-1, 1]`, and fits the patterns to the calibrated
+  intensities. It reads no condition, species or sequence identity. With fewer than 100
+  candidates or 500 fragments it stands aside and the raw predicted intensities are used. The
+  learned `gamma` ranged from 0.82 (timsTOF diaPASEF) to 1.11 (Q Exactive HF). Measured against
+  the 0.21.0 main on ProteoBench modules (one seed), shared-precursor mean absolute error Low
+  Input 0.411 -> 0.399, Astral 0.325 -> 0.305, diaPASEF 0.207 -> 0.198, with lower human SD
+  and replicate CV on each. A configuration whose fragment rule is not a pattern rule gets
+  `false`; asking for `true` there is refused. `false` restores the 0.21.0 patterns.
+- **Second-pass rescore settings of their own (`mbr.second_pass_prefilter_min_psms`, default
+  `5_000_000`; `mbr.second_pass_train_fdr`, default `0.02`; `mbr.second_pass_seeds`, default
+  unset) (#481).** The second-pass rescore inherited the first pass's prefilter threshold of
+  1,000,000 PSMs, so pools of 0.5-2 M PSMs on the compact empirical library were prefiltered and
+  lost real recoveries. It now prefilters only above 5,000,000 PSMs, which keeps the memory
+  guard on cohorts of hundreds of runs, and selects its training positives at 2% instead of 1%;
+  reported q-values are unchanged in meaning. `second_pass_seeds` sets the NN seed count of the
+  second pass alone. Measured with #480 against the 0.21.0 main, mean precursors per run at
+  `run_psm_q` 1% (one seed): ProteoBench Low Input 44,854 -> 44,963, Astral 133,755 -> 134,641,
+  diaPASEF 112,526 -> 114,741; on a Q Exactive HF yeast-in-HeLa dilution set the foreign-species
+  share went 0.70% -> 0.72% in the runs without yeast and 1.85% -> 1.87% in the pure-yeast runs. `second_pass_prefilter_min_psms: null` and
+  `second_pass_train_fdr: null` restore the inherited values.
+
+### Changed
+
+- **Second-pass retention-time and 1/K0 calibration (#481).** Under
+  `mbr.second_pass_empirical_rt` the monotone `consensus_irt -> run_rt` curve now takes its bin
+  count from the anchor count (80 to 400 bins instead of a fixed 80) and the consensus
+  retention times are refined in two iterations. On spectra with 1/K0 the second pass also fits
+  each run's `consensus_im -> run_im` offset and a retention-time-dependent drift curve (5 to
+  30 bins by anchor count) on the first pass's confident targets, and sizes the 1/K0 window
+  from their residuals (`max(0.015, min(p99.5, 3.5 * p95))`). Peak enumeration with
+  `extract.retain_top_peaks > 1` and `retrace.repick` in the second pass weight their
+  candidates by retention-time and 1/K0 priors around those calibrations, floored at 0.25 and
+  0.20 so that a distant real peak is not eliminated. The first pass and a manual
+  `extract.apex_rt_prior_s` are unaffected. Process-tree peak on the ProteoBench diaPASEF
+  module 94.6 -> 70.0 GiB. `mbr.second_pass_empirical_rt = false` returns to the seed-anchored
+  calibration of 0.20.0, not to 0.21.0's; there is no key for the 0.21.0 curve.
+- **Pattern-fit constants (#480).** The pattern fit uses the 12 fragments with the largest
+  library intensity instead of 10, a Huber threshold of 1.25 SD instead of 1.0, and a flat-top
+  elution kernel of 0.35 instead of 0.50. 1.25 was chosen over 1.5 because 1.5 compressed
+  diluted ratios (1:4 E. coli, low-amount yeast). There are no keys for these.
+- **NN multi-seed ensembling (#481).** With `rescore.seeds > 1` (or `mbr.second_pass_seeds`)
+  `scripts/nn_rescore_worker.py` averages the z-scored out-of-fold logits of the seeds instead
+  of their ranks. One seed scores as before.
+
+## [0.21.0] - 2026-12-21
+
+A minor release that changes identification in multi-run experiments and the quantification
+of every multi-run search. Two second-pass and rescoring features that let a precursor
+identified in other runs be accepted in a run where it is absent are off by default, and the
+second pass now takes each run's retention-time calibration from the first pass's confident
+identifications instead of re-fitting it on the seed. Per-run counts in multi-run experiments
+fall, most where a precursor is weak or absent in some runs (blank wells, dilution series,
+single cells, low input); neither identification change acts on a single-run search.
+Quantification gains new pattern-fit defaults and a per-cell quantification confidence
+column. The configuration hash of every search changes. Each entry names the keys that restore
+its previous behaviour.
+
+### Added
+
+- **Empirical second-pass retention-time calibration (`mbr.second_pass_empirical_rt`, default
+  `true`, with `mbr.second_pass_rt_window_min_s`, `mbr.second_pass_apex_rt_prior_sigma` and
+  `mbr.second_pass_apex_count_tol`) (#477).** The second pass re-calibrated each run's
+  retention times on its seed anchors, with the composition correction and the widen-only local
+  window, and a few false seed anchors in one retention-time slice widened that slice's window
+  to 120 s. It now fits each run's `consensus_irt -> run_rt` curve (80-bin monotone binned
+  median) on the first pass's confident targets (`run_psm_q <= q_anchor`, precursors seen in at
+  least two runs when 200 such exist), sets the extraction half-width to
+  `max(second_pass_rt_window_min_s, min(p99.5, 3.5 * p95))` of their residuals (6 s floor), and
+  gives extraction a Gaussian apex prior of `max(0.5, 2.0 * sigma_mad)` with
+  `extract.apex_count_tol` 3. Targets and decoys share the windows and the prior. A run with
+  fewer than 200 first-pass anchors falls back to `rt-im-train`; 1/K0 calibration is unchanged.
+  Measured in the PR against #476 alone (one seed): ProteoBench Astral 131,094 -> 133,622
+  precursors per run, ProteoBench low input 43,159 -> 44,854, with the blank-run false
+  identification rate of a dilution series unchanged. `false` restores the seed-based
+  calibration; the other three keys are omitted from the canonical configuration at their
+  defaults (docs/24).
+- **A wider fragment tolerance for quantification only (`quant.trace_tol_scale`, opt-in) (#466).**
+  The learned fragment tolerance is sized on intense calibrant peaks, and a weak fragment
+  misses it in single scans and single runs. Above 1, quant reads the run's spectra once more
+  and gives every trace sample extraction left at zero the nearest peak within that multiple
+  of the tolerance; samples extraction matched are kept, and no identification table is
+  touched. On three known-ratio sets (quant-only sweep, one seed) the replicate CV fell and
+  the ratio compression rose on every set, and the species-weighted ratio error at 1.4 moved
+  0.277 -> 0.282 (ProteoBench Astral), 0.275 -> 0.262 (AIF) and 0.287 -> 0.301 (Astral low
+  input): worse on two of the three, so it stays off by default and is not a candidate
+  default. Four narrower fill rules were measured and none was non-negative on all three
+  (docs/12). 3D spectra only: refused on diaPASEF input, with the Q1
+  keys of the ZT Scan analysis, with grouped runs and with `search_seed.mass_cal_loess`.
+  `mumdia quant` takes the spectra as `--spectra-ms2`. 1 (the default) is absent from the
+  canonical configuration (docs/12, "Trace tolerance").
+- **The signal-to-noise rule of the pattern fit (`quant.trace_tol_min_snr`, opt-in) (#466).** Per
+  precursor, the median over the runs of `log2(quantity / phi)` decides: below the key the
+  precursor keeps the learned tolerance and its pattern fit takes a quarter of the constant
+  term of the noise variance; the others take `quant.trace_tol_scale`. The wider tolerance
+  compressed the ratios of weak precursors. Quant-only sweep on four known-ratio searches (one
+  seed), species-weighted ratio error at 4 with `trace_tol_scale` 1.4: ProteoBench Astral
+  0.277 -> 0.269, AIF 0.275 -> 0.264, Astral low input 0.287 -> 0.278; diaPASEF with the floor
+  alone 0.217 -> 0.216. Needs the cross-run step of a pattern rule; 0 (the default) is off and
+  absent from the canonical configuration (docs/12, "The signal-to-noise rule").
+- **Two-sided Huber in the pattern fit (`quant.huber_two_sided`) (#468).** Both levels of the
+  pattern fit down-weight a sample or a fragment area below the model as one above it, so a
+  fragment that lost signal in one run no longer pulls that run's quantity down at full weight;
+  the winsorising stays one-sided. `false` restores the previous rule and is absent from the
+  canonical configuration (docs/12, "Two-sided Huber").
+- **Scale-invariant profile window centering (`quant.profile_centre_scaled`, default `true`) (#470).**
+  Under `quant.window_centre = profile`, candidate shifts accumulate `sqrt(pred) * inten^0.25`
+  instead of raw intensity across the top six predicted fragments, preventing a single interfered
+  fragment from pulling the window centre onto a neighbouring peak while staying scale-invariant
+  across passes. Quant-only rerun on four public known-ratio searches (one seed, identifications
+  and ratio counts unchanged): ProteoBench Astral 0.2686 -> 0.2684, AIF 0.2671 -> 0.2659,
+  Astral low input 0.2785 -> 0.2776, diaPASEF 0.2181 -> 0.2180, with lower replicate CV on all
+  four sets. `false` restores the unweighted sum and stays out of canonical JSON (docs/12,
+  "Scale-invariant profile window centering").
+- **Fixed cross-run co-elution fragment weights (`quant.pattern_coelution_weight`, default
+  `true`) (#471).** Pass 1 computes a scale-free Level-1 elution summary and pools per-fragment weighted
+  Pearson correlations across runs with `sqrt(area)` weights; pass 2 modulates Level-2 fragment
+  weights by `0.35 + 0.65 * clamp(pc_bar, 0, 1)`, constant across runs per candidate and
+  fragment. Quant-only rerun stacked on `profile_centre_scaled` (one seed, ratio counts
+  unchanged): ProteoBench Astral 0.2684 -> 0.2635, AIF 0.2659 -> 0.2664 (CV 15.2% -> 15.1%),
+  Astral low input 0.2776 -> 0.2754, diaPASEF 0.2180 -> 0.2117. `false` restores unit weights
+  and stays out of canonical JSON (docs/12, "Cross-run co-elution fragment weights").
+- **Nyquist-safe flat-top cross-run elution kernel (`quant.pattern_elution_kernel`, default
+  `flat_top`) (#472).** Pass 1 exports its scale-free elution profile and area; `fit_pattern` pools
+  `gbar` across runs with `sqrt(area)` weights; pass 2 symmetrises `gbar` around the window
+  centre, clamps the 3-sample core (`mid-1..=mid+1`) to `1.0` to prevent discrete sampling-phase
+  aliasing on narrow peaks, and integrates winsorised traces with unit-scaled
+  `(g_ft + 0.05)^0.50` weights. Quant-only rerun stacked on `profile_centre_scaled` and
+  `pattern_coelution_weight` (one seed, ratio counts unchanged): ProteoBench Astral
+  0.2635 -> 0.2617, AIF 0.2664 -> 0.2621, Astral low input 0.2754 -> 0.2720, diaPASEF
+  0.2117 -> 0.2030. `off` restores uniform trapezoid integration and stays out of canonical JSON
+  (docs/12, "Flat-top cross-run elution kernel").
+- **Two-sided edge-baseline subtraction (`quant.pattern_edge_baseline`, default `true`) (#473).**
+  Before integrating each winsorised pass-2 fragment trace, subtracts
+  `0.30 * max(0, min(row[0], row[nt-1]) - g_sym[0] * max(row))`, removing constant two-sided
+  matrix background without OLS variance blowup and without clipping wide peaks. Cumulative
+  quant-only rerun across all four new defaults against PR #468 (one seed, identifications and
+  ratio counts unchanged): ProteoBench Astral 0.2686 -> 0.2616 (-2.6%), AIF 0.2671 -> 0.2602
+  (-2.6%), Astral low input 0.2785 -> 0.2713 (-2.6%), diaPASEF 0.2181 -> 0.2032 (-6.8%).
+  Setting `{"profile_centre_scaled": false, "pattern_coelution_weight": false,
+  "pattern_elution_kernel": "off", "pattern_edge_baseline": false}` restores PR #468 byte for
+  byte (docs/12, "Two-sided edge-baseline subtraction").
+- **Per-cell quantification confidence with Bayesian MBR gating (`quant.quant_confidence`,
+  default `true`) (#475).** Computes a strictly condition-blind per-cell quantification confidence
+  score in `(0, 1]` (`quant_confidence` in `peptide_quant` v5, carried through
+  `peptide_quant_normalised` v2, `precursors_long`, and experiment-wide `precursors.tsv` with
+  per-run `quant_confidence_<run>` and condition-blind worst-half geometric mean
+  `precursor_quant_confidence`). Combines 10 pure-quantification diagnostics (identification
+  q-value, fragment co-elution, leave-one-out empirical-template two-sided Huber sandwich RSE,
+  co-elution-weighted square-root spectral cosine, LOO elution-profile cosine, peak prominence,
+  flank contamination, co-elution drop, HWHM deviation, and effective fragment count) into a
+  weighted geometric mean, then applies a Bayesian first-pass/MBR power gate (`c^1.60` for
+  second-pass-only cells without a first-pass identification in that run). Requires zero extra
+  pass-1 export columns, zero MS1/`features.parquet` dependency, and leaves all quantities,
+  q-values, and protein rollups bit-for-bit identical. Offline ProteoBench `0.19.1` trade-off
+  on `precursor_quant_confidence` at 80% precursor retention (species-weighted median absolute
+  log2 ratio error): AIF 0.2600 -> 0.1847 (85,109 ions), Astral 2 Th 0.2619 -> 0.2152 (118,817
+  ions), diaPASEF 0.2032 -> 0.1528 (91,913 ions), Astral low-input 0.2675 -> 0.2252 (21,001
+  ions). Setting `quant.quant_confidence = false` omits the column and restores v2/v3/v4 bytes
+  (docs/12, "Quantification confidence").
+
+### Changed
+
+- **The signal-to-noise rule and two-sided Huber are the quantification defaults (#468).**
+  `quant.trace_tol_min_snr` defaults to 4, `quant.huber_two_sided` to `true`, and
+  `quant.trace_tol_scale` to `"auto"`: 1.4 in a `run-experiment` on 3D spectra under the rule
+  and a pattern rule, 1 for a single `run`, diaPASEF input, the ZT Scan analysis, grouped runs and
+  `search_seed.mass_cal_loess`, resolved before the configuration is hashed. Quantities of every
+  multi-run search change; identifications, q-values and every identification table do not, and
+  no precursor loses its quantity. Quant-only rerun of four public known-ratio searches (one
+  seed), species-weighted ratio error: ProteoBench Astral 0.277 -> 0.269, AIF 0.275 -> 0.267,
+  Astral low input 0.287 -> 0.279, diaPASEF 0.217 -> 0.218. The configuration hash of every
+  search changes; `{"trace_tol_min_snr": 0, "trace_tol_scale": 1, "huber_two_sided": false}`
+  restores the quantities and the hash of 0.20.1. A configuration on a fragment rule other than
+  a pattern rule gets both keys off unless it sets them (docs/12, "Default quantification
+  recipe").
+- **Cross-run presence features and empirical second-pass spectra are off by default
+  (`rescore.context_cross_run = false`, `mbr.second_pass_empirical_spectra = off`) (#476).**
+  The cross-run presence features (`xr_n_other_runs`, `xr_frac_runs`) let a target identified in
+  other runs of a multi-condition or dilution cohort be accepted in a run where it is absent, and
+  the empirical second-pass spectra (the cross-run median of uncleaned first-pass apex traces)
+  carried persistent background peaks into the second-pass library. 0.20.0 and 0.20.1 shipped
+  `context_cross_run = true` although the 0.20.0 notes described it as off. Measured in the PR
+  on a public 12-run dilution series with blank conditions (one seed): the false-identification
+  share in the blank condition 13.3% -> 0.67% and in the pure condition 36.0% -> 1.8%. The
+  other cross-run context families (cross-charge, cross-modification, local crowding) stay on.
+  `{"rescore": {"context_cross_run": true}, "mbr": {"second_pass_empirical_spectra": "shrink"}}`
+  restores the previous settings; under `shrink`, `quant.pattern_source` (#464) again decides
+  which intensities quantification reads (docs/24).
+- **What #476 and #477 change together, against 0.20.1 (fleet campaign of 196 searches, one NN
+  seed, precursors per run at `run_psm_q` 1%; identifications of 0.20.1 are those of 0.20.0).**
+  Median -5.1% over 119 scored searches, higher on 11. ProteoBench Astral 140,518 -> 133,338,
+  ProteoBench Astral entrapment 95,772 -> 93,101, ProteoBench low input 48,563 -> 44,828,
+  ProteoBench plasma 15,658 -> 15,871. The losses are largest on single cells and the smallest
+  low-input groups, where the removed precursors were weak or absent in most runs. Quantification
+  against 0.20.0 on the 23 known-ratio searches: the species-weighted median absolute log2 ratio
+  error fell on 22 (median -0.096), and on the (run, precursor) cells both versions quantify on
+  20 (median -0.022, ProteoBench Astral 0.231 -> 0.219), where the median replicate CV rose by
+  about 0.9 points. Most of the error reduction over each version's own precursors is therefore
+  the weak precursors that are no longer reported. Open: the campaign scored an entrapment FDP
+  on one search only, so whether the removed precursors were false is measured on blank and
+  pure conditions, not on entrapment; seeds.
+
 ## [0.20.1] - 2026-12-18
 
 A patch release for quantification accuracy. After a second pass, quantification read the

@@ -20,8 +20,82 @@
 use std::collections::BTreeMap;
 
 use anyhow::{bail, Context, Result};
+use mumdia_core::config::{Config, ZtScanInputs, WINDOW_GROUPS_AUTO};
 use mumdia_io::table::RowGroupStats;
 use serde_json::{json, Value};
+use tracing::{info, warn};
+
+/// Resolve `groups.window_groups = "auto"` (stored as [`WINDOW_GROUPS_AUTO`]) before the
+/// configuration is hashed, or warn when an explicit `window_groups = 1` faces a large 3D
+/// library whose precursor count would benefit from automatic window grouping.
+pub fn resolve_window_groups(
+    cfg: &mut Config,
+    paths: &[String],
+    lib_precursors: Option<&str>,
+    fasta: Option<&str>,
+    caller: &str,
+) -> Result<()> {
+    let any_im = paths.iter().any(|p| crate::instrument::input_has_im(p));
+    let avail = crate::sched::memory_reading().map(|m| m.available.saturating_add(m.resident));
+    if cfg.groups.window_groups != WINDOW_GROUPS_AUTO {
+        if cfg.groups.window_groups == 1 && !any_im {
+            if let Some(lib) = lib_precursors {
+                if let Ok(n) = mumdia_io::table::nrows(lib) {
+                    if n > 30_000_000 && Config::auto_window_groups_count(n, avail) > 1 {
+                        warn!(
+                            rows = n,
+                            suggested_groups = Config::auto_window_groups_count(n, avail),
+                            "{caller}: library holds {n} precursors (>30000000) with \
+                             groups.window_groups = 1; consider setting \
+                             \"groups\": {{\"window_groups\": \"auto\"}} to bound memory"
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    let any_ztscan = !matches!(
+        crate::ztscan::detect(paths, cfg.convert.isolation_half_width.is_some())?.inputs,
+        ZtScanInputs::None
+    );
+    if let Some(reason) = cfg.window_groups_auto_blocked_reason(any_im, any_ztscan) {
+        cfg.groups.window_groups = 1;
+        info!(
+            reason,
+            "{caller}: groups.window_groups = \"auto\" resolved to 1 ({reason})"
+        );
+        return Ok(());
+    }
+    let n_precursors = match (lib_precursors, fasta) {
+        (Some(lib), _) => mumdia_io::table::nrows(lib).unwrap_or(0),
+        (None, Some(f)) => crate::stages::digest::estimate_fasta_precursors(f, cfg, None)?,
+        (None, None) => 0,
+    };
+    let g = Config::auto_window_groups_count(n_precursors, avail);
+    cfg.groups.window_groups = g;
+    if g > 1 {
+        for note in cfg.resolve_quant_recipe() {
+            warn!("{caller}: {note}");
+        }
+        info!(
+            window_groups = g,
+            n_precursors,
+            avail_gb = avail.map(|b| b as f64 / 1e9),
+            "{caller}: groups.window_groups = \"auto\" resolved to {g} \
+             (estimated {n_precursors} precursors)"
+        );
+    } else {
+        info!(
+            window_groups = g,
+            n_precursors,
+            avail_gb = avail.map(|b| b as f64 / 1e9),
+            "{caller}: groups.window_groups = \"auto\" resolved to 1 \
+             (estimated {n_precursors} precursors)"
+        );
+    }
+    Ok(())
+}
 
 /// One window group and the library band it selects from.
 #[derive(Clone, Debug, PartialEq)]
@@ -530,13 +604,26 @@ where
 /// sidecars rewrite and every stage of the group loads (`Library::load_for_stage`
 /// with `first_row` as the fragment offset). Streams batch by batch. Returns `n`.
 pub fn write_band_slice(precursors: &str, first_row: usize, n: usize, out: &str) -> Result<u64> {
+    let t = mumdia_io::table::TableFile::open(precursors)?;
+    write_band_slice_from(&t, first_row, n, out)
+}
+
+/// [`write_band_slice`] reusing an already-open precursor [`mumdia_io::table::TableFile`]
+/// handle so a grouped run parses the precursor footer once across all bands (`LPL-28`).
+pub fn write_band_slice_from(
+    t: &mumdia_io::table::TableFile,
+    first_row: usize,
+    n: usize,
+    out: &str,
+) -> Result<u64> {
     use arrow::array::{Array, UInt32Array};
     use arrow::record_batch::RecordBatch;
-    use mumdia_io::table::{BatchWriter, TableFile};
+    use mumdia_io::table::BatchWriter;
     use std::sync::Arc;
 
-    let t = TableFile::open_rows(precursors, first_row, n)?;
-    let reader = t.batches(None, 1 << 16)?;
+    let precursors = t.path();
+    let span = t.span(first_row, n)?;
+    let reader = span.batches(None, 1 << 16)?;
     let schema = reader.schema();
     let cid_ix = schema
         .index_of("candidate_id")

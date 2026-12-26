@@ -144,7 +144,7 @@ fn fwhm(axis: &[f64], trace: &[f64]) -> f64 {
     }
 }
 
-pub fn values(e: &Evidence) -> Vec<f64> {
+pub(super) fn values_into(e: &Evidence, scratch: &mut super::FamilyScratch, out: &mut [f64]) {
     let i0 = e.ms1_mono.unwrap_or(0.0).max(0.0);
     let i1 = e.ms1_iso1.unwrap_or(0.0).max(0.0);
     let i2 = e.ms1_iso2.unwrap_or(0.0).max(0.0);
@@ -172,9 +172,6 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let iso_manh = fin(1.0 - 0.5 * l1);
 
     // --- apex isotope ratios and deviations ---
-    // Isotope intensity ratios are physically ~0-5 (averagine T1/T0 = lambda,
-    // T2/T0 = lambda^2/2, both < 5 up to ~5 kDa). Bound them to catch the
-    // absent-mono (i0 = 0) degenerate case; RATIO_CAP is well above any real ratio.
     const RATIO_CAP: f64 = 10.0;
     let r10 = ratio(i1, i0, RATIO_CAP);
     let r20 = ratio(i2, i0, RATIO_CAP);
@@ -195,7 +192,7 @@ pub fn values(e: &Evidence) -> Vec<f64> {
     let ent4 = entropy(&[im1, i0, i1, i2]);
     let m1_ent_contrib = fin(ent4 - ent3);
 
-    // --- MS1 XIC co-elution / shape features (0.0 until ms1_xic persisted) ---
+    // --- MS1 XIC co-elution / shape features ---
     let (
         ms2_time_corr,
         env_time_corr,
@@ -207,18 +204,21 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         iso_corr_xic,
         env_over_time_corr,
         xic_shape_consistency,
-    ) = xic_features(e);
+    ) = xic_features_into(
+        e,
+        &mut scratch.f0,
+        &mut scratch.f1,
+        &mut scratch.f2,
+        &mut scratch.pts_0,
+    );
 
-    // apex-isotope precursor feature (opt-in). Pearson of the observed apex isotope
-    // heights against the averagine model. Overlaps `ms1_isotope_cosine_apex` (cosine
-    // vs Pearson of the same 3-vector), so it is gated off by default and returns 0.0.
     let height_corr = if e.ms1_precursor_features {
         fin(pearson(&obs3, &t))
     } else {
         0.0
     };
 
-    vec![
+    let vals = [
         iso_cos,
         iso_sa,
         iso_chi2,
@@ -245,12 +245,18 @@ pub fn values(e: &Evidence) -> Vec<f64> {
         env_over_time_corr,
         xic_shape_consistency,
         height_corr,
-    ]
+    ];
+    out[..NAMES.len()].copy_from_slice(&vals);
 }
 
-/// Compute the ten MS1-XIC-dependent features. Returns all zeros when the MS1
-/// isotope XIC evidence is absent (no MS1 provided) or too short (< 3 scans).
-fn xic_features(e: &Evidence) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) {
+/// Compute the ten MS1-XIC-dependent features, reusing scratch buffers.
+fn xic_features_into(
+    e: &Evidence,
+    env_b0: &mut Vec<f64>,
+    g_b1: &mut Vec<f64>,
+    b2: &mut Vec<f64>,
+    rs: &mut Vec<(f64, f64)>,
+) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) {
     let zeros = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     if e.ms1_xic.len() < 3 {
         return zeros;
@@ -270,20 +276,17 @@ fn xic_features(e: &Evidence) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f
     let p2s = &p2[..t_peak];
 
     // envelope trace (mono + +1 + +2)
-    let env: Vec<f64> = (0..t_peak).map(|i| mono[i] + p1s[i] + p2s[i]).collect();
+    env_b0.clear();
+    env_b0.extend((0..t_peak).map(|i| mono[i] + p1s[i] + p2s[i]));
 
-    // ms1_ms2_time_corr: pearson(mono, R)
     let ms2_time_corr = fin(pearson(mono, r));
-    // ms1_ms2_envelope_time_corr: pearson(envelope, R)
-    let env_time_corr = fin(pearson(&env, r));
+    let env_time_corr = fin(pearson(env_b0, r));
 
-    // ms1_iso_coelution: mean pairwise pearson among mono/+1/+2
     let c01 = pearson(mono, p1s);
     let c02 = pearson(mono, p2s);
     let c12 = pearson(p1s, p2s);
     let iso_coel = fin((c01 + c02 + c12) / 3.0);
 
-    // ms1_ms2_apex_rt_delta: |argmaxRT(mono) - argmaxRT(R)| / (base_width+eps)
     let apex_rt_delta = {
         let n = axis.len();
         if n >= 2 {
@@ -296,21 +299,18 @@ fn xic_features(e: &Evidence) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f
             };
             let base_width = fwhm(axis, r);
             let d = (axis[am_mono] - axis[am_r]).abs();
-            // Bounded to [0,1): d/(d+width) instead of d/width, so a degenerate
-            // (~0) reference width can't send the feature to ~1e9.
             fin(d / (d + base_width + EPS))
         } else {
             0.0
         }
     };
 
-    // ms1_iso_ratio_stability: mono-weighted std of (+1/mono) across scans with mono>0.1*max
     let ratio_stability = {
         let mmax = mono.iter().cloned().fold(0.0_f64, f64::max);
         if mmax > 0.0 {
             let thr = 0.1 * mmax;
             let (mut wsum, mut wr) = (0.0, 0.0);
-            let mut rs: Vec<(f64, f64)> = Vec::new(); // (weight, ratio)
+            rs.clear();
             for i in 0..t_peak {
                 if mono[i] > thr {
                     let ratio = p1s[i] / (mono[i] + EPS);
@@ -322,7 +322,7 @@ fn xic_features(e: &Evidence) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f
             if wsum > 0.0 && rs.len() >= 2 {
                 let rbar = wr / wsum;
                 let mut var = 0.0;
-                for &(w, ratio) in &rs {
+                for &(w, ratio) in rs.iter() {
                     let d = ratio - rbar;
                     var += w * d * d;
                 }
@@ -336,12 +336,10 @@ fn xic_features(e: &Evidence) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f
         }
     };
 
-    // ms1_mono_gaussianity: R^2 (pearson^2) of mono XIC vs a moment-fit Gaussian
     let mono_gauss = {
         let wsum: f64 = mono.iter().sum();
         let na = axis.len().min(t_peak);
         if wsum > 0.0 && na >= 2 {
-            // intensity-weighted mean and variance over axis
             let mut mu = 0.0;
             for i in 0..na {
                 mu += axis[i] * mono[i];
@@ -354,13 +352,12 @@ fn xic_features(e: &Evidence) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f
             }
             var /= wsum;
             if var > 0.0 {
-                let g: Vec<f64> = (0..na)
-                    .map(|i| {
-                        let d = axis[i] - mu;
-                        (-(d * d) / (2.0 * var)).exp()
-                    })
-                    .collect();
-                let c = pearson(&mono[..na], &g);
+                g_b1.clear();
+                g_b1.extend((0..na).map(|i| {
+                    let d = axis[i] - mu;
+                    (-(d * d) / (2.0 * var)).exp()
+                }));
+                let c = pearson(&mono[..na], g_b1);
                 fin((c * c).clamp(0.0, 1.0))
             } else {
                 0.0
@@ -370,17 +367,11 @@ fn xic_features(e: &Evidence) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f
         }
     };
 
-    // ms1_ms2_fwhm_ratio: FWHM(mono)/FWHM(R). Bounded: a degenerate (~0) reference
-    // width otherwise sends this to ~1e10 (the same failure the apex_rt_delta
-    // feature above already guards against). A width ratio above WIDTH_CAP is
-    // non-physical and clamped.
     const WIDTH_CAP: f64 = 20.0;
     let fwhm_ratio = ratio(fwhm(axis, mono), fwhm(axis, r), WIDTH_CAP);
 
-    // averagine for XIC-integrated agreement
     let t = averagine3(neutral_mass(e));
 
-    // ms1_isotope_corr_xic: pearson(window-integrated [A0,A1,A2], averagine)
     let iso_corr_xic = {
         let a0: f64 = mono.iter().sum();
         let a1: f64 = p1s.iter().sum();
@@ -388,7 +379,6 @@ fn xic_features(e: &Evidence) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f
         fin(pearson(&[a0, a1, a2], &t))
     };
 
-    // ms1_envelope_over_time_corr: mono-weighted mean of per-scan pearson([mono,+1,+2], averagine)
     let env_over_time_corr = {
         let (mut wsum, mut wc) = (0.0, 0.0);
         for i in 0..t_peak {
@@ -406,19 +396,20 @@ fn xic_features(e: &Evidence) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f
         }
     };
 
-    // ms1_isotope_xic_shape_consistency: mean pairwise pearson among baseline-subtracted XICs
+    // Reuse `env_b0` as b0 and `g_b1` as b1.
     let xic_shape_consistency = {
-        let base = |v: &[f64]| -> Vec<f64> {
+        let fill_base = |v: &[f64], out: &mut Vec<f64>| {
             let mn = v.iter().cloned().fold(f64::INFINITY, f64::min);
             let mn = if mn.is_finite() { mn } else { 0.0 };
-            v.iter().map(|&x| (x - mn).max(0.0)).collect()
+            out.clear();
+            out.extend(v.iter().map(|&x| (x - mn).max(0.0)));
         };
-        let b0 = base(mono);
-        let b1 = base(p1s);
-        let b2 = base(p2s);
-        let s01 = pearson(&b0, &b1);
-        let s02 = pearson(&b0, &b2);
-        let s12 = pearson(&b1, &b2);
+        fill_base(mono, env_b0);
+        fill_base(p1s, g_b1);
+        fill_base(p2s, b2);
+        let s01 = pearson(env_b0, g_b1);
+        let s02 = pearson(env_b0, b2);
+        let s12 = pearson(g_b1, b2);
         fin((s01 + s02 + s12) / 3.0)
     };
 
@@ -434,4 +425,77 @@ fn xic_features(e: &Evidence) -> (f64, f64, f64, f64, f64, f64, f64, f64, f64, f
         env_over_time_corr,
         xic_shape_consistency,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ms1_values_into_matches_and_reuses_scratch() {
+        let e = Evidence {
+            axis: vec![0.0, 1.0, 2.0, 3.0, 4.0],
+            traces: vec![],
+            axis_full: vec![],
+            traces_full: vec![],
+            pred: vec![],
+            obs_apex: vec![],
+            is_b: vec![],
+            ordinal: vec![],
+            frag_charge: vec![],
+            frag_mz: vec![],
+            frag_obs_mz: vec![],
+            mass_err_ppm: vec![],
+            apex_idx: 2,
+            ref_profile: vec![1.0, 3.0, 8.0, 3.0, 1.0],
+            ref_profile_full: vec![],
+            pair_stats: None,
+            apex_rt: 2.0,
+            rt_pred_cal: 2.0,
+            rt_lo: f64::NAN,
+            rt_hi: f64::NAN,
+            rt_w_global: f64::NAN,
+            rt_err: 0.0,
+            gradient: 1.0,
+            precursor_mz: 500.0,
+            charge: 2,
+            seq_len: 8,
+            n_matched: 0,
+            n_predicted: 0,
+            seed_score: 0.0,
+            seed_identified: 0.0,
+            apex_intensity: 0.0,
+            ms1_mono: Some(100.0),
+            ms1_iso1: Some(50.0),
+            ms1_iso2: Some(15.0),
+            ms1_isom1: Some(2.0),
+            ms1_xic: vec![
+                vec![10.0, 30.0, 100.0, 30.0, 10.0],
+                vec![5.0, 15.0, 50.0, 15.0, 5.0],
+                vec![1.5, 4.5, 15.0, 4.5, 1.5],
+            ],
+            ms1_precursor_features: true,
+            deconv_explained: 0.0,
+            deconv_active: 0.0,
+            deconv_share: 0.0,
+            deconv_max_collin: 0.0,
+            deconv_shadow: 0.0,
+            apex_im: None,
+            apex_im_mad: None,
+            ms1_apex_im: None,
+            im_pred_cal: None,
+            im_traces: Vec::new(),
+            frag_tol_ppm: 20.0,
+        };
+        let mut scratch = super::super::FamilyScratch::default();
+        let mut a = vec![99.0; NAMES.len()];
+        let mut b = vec![-1.0; NAMES.len()];
+        values_into(&e, &mut scratch, &mut a);
+        values_into(&e, &mut scratch, &mut b);
+        assert_eq!(
+            a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        assert!(a.iter().all(|x| x.is_finite()));
+    }
 }

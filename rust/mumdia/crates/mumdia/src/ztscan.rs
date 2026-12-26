@@ -18,7 +18,6 @@
 
 use anyhow::Result;
 use mumdia_core::config::{Config, ModPosition, ZtScanInputs};
-use rayon::prelude::*;
 use tracing::{debug, info, warn};
 
 use crate::stages::convert::{self, IsolationCensus};
@@ -31,6 +30,10 @@ pub const PROBE_SPECTRA: usize = 10_000;
 /// MS2 spectra that settle a file whose MS2 spectra state their windows (or isolate nothing):
 /// when none of the first this many names a target alone, the file is not a ZT Scan run.
 const PLAIN_MS2: usize = 64;
+
+/// Ceiling on concurrent startup probes in [`detect`] (`ZTS-09`).
+/// Bounds peak startup Q1-sampling memory to `8 * 96 MB = 768 MB` on wide runs.
+const MAX_DETECT_THREADS: usize = 8;
 
 /// What one input is, for the ZT Scan analysis.
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +92,10 @@ impl Probe {
 /// search only converted to mzML. A file that cannot be read is [`InputKind::Other`]: the
 /// search's own checks report it.
 pub fn probe(path: &str) -> Probe {
+    probe_inner(path, false)
+}
+
+fn probe_inner(path: &str, keep_census: bool) -> Probe {
     let other = |census, unmeasured| Probe {
         path: path.to_string(),
         kind: InputKind::Other,
@@ -115,12 +122,17 @@ pub fn probe(path: &str) -> Probe {
             },
         );
     let Some(kind) = refused_kind(&d) else {
-        return other(Some(census), unmeasured);
+        return other(keep_census.then_some(census), unmeasured);
+    };
+    let census = if keep_census || kind == InputKind::TargetOnly {
+        Some(census)
+    } else {
+        None
     };
     Probe {
         path: path.to_string(),
         kind,
-        census: Some(census),
+        census,
         unmeasured,
     }
 }
@@ -176,7 +188,8 @@ impl Detection {
 /// refused here, as `convert` would refuse it, and ZT Scan inputs whose censuses suggest
 /// different half-widths are refused, because one configuration reads them all.
 pub fn detect(paths: &[String], half_width_set: bool) -> Result<Detection> {
-    let mut probes: Vec<Probe> = paths.par_iter().map(|p| probe(p)).collect();
+    let limit = rayon::current_num_threads().clamp(1, MAX_DETECT_THREADS);
+    let mut probes: Vec<Probe> = crate::sched::map_bounded(paths, limit, |p| Ok(probe(p)))?;
     adopt_measured_sweeps(&mut probes);
     if !half_width_set {
         if let Some(p) = probes.iter().find(|p| p.kind == InputKind::TargetOnly) {
@@ -533,7 +546,7 @@ mod tests {
                 continue;
             }
             let t = std::time::Instant::now();
-            let p = probe(path);
+            let p = probe_inner(path, true);
             let j = p.census.as_ref().map(IsolationCensus::to_json);
             let g = |k: &str| j.as_ref().map(|j| j[k].to_string()).unwrap_or_default();
             let (kind, half) = match &p.kind {
@@ -550,5 +563,132 @@ mod tests {
                 t.elapsed().as_secs_f64()
             );
         }
+    }
+
+    #[test]
+    fn probe_drops_census_for_non_target_only_inputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "mumdia_ztscan_probe_census_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_mzml = |name: &str, targets: &[f64], offset: Option<f64>| -> String {
+            let mut s = String::from(concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                "\n",
+                r#"<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0" id="t">"#,
+                r#"<cvList count="2">"#,
+                r#"<cv id="MS" fullName="PSI-MS" URI="https://example.invalid/psi-ms.obo"/>"#,
+                r#"<cv id="UO" fullName="UO" URI="https://example.invalid/unit.obo"/>"#,
+                "</cvList>",
+                "<fileDescription><fileContent>",
+                r#"<cvParam cvRef="MS" accession="MS:1000579" name="MS1 spectrum" value=""/>"#,
+                "</fileContent></fileDescription>",
+                r#"<softwareList count="1"><software id="sw" version="1">"#,
+                r#"<cvParam cvRef="MS" accession="MS:1000799" name="custom unreleased software tool" value="t"/>"#,
+                "</software></softwareList>",
+                r#"<instrumentConfigurationList count="1"><instrumentConfiguration id="IC1">"#,
+                r#"<cvParam cvRef="MS" accession="MS:1000031" name="instrument model" value="synthetic"/>"#,
+                "</instrumentConfiguration></instrumentConfigurationList>",
+                r#"<dataProcessingList count="1"><dataProcessing id="DP1">"#,
+                r#"<processingMethod order="1" softwareRef="sw">"#,
+                r#"<cvParam cvRef="MS" accession="MS:1000544" name="Conversion to mzML" value=""/>"#,
+                "</processingMethod></dataProcessing></dataProcessingList>",
+                r#"<run id="r" defaultInstrumentConfigurationRef="IC1">"#,
+            ));
+            s.push_str(&format!(
+                r#"<spectrumList count="{}" defaultDataProcessingRef="DP1">"#,
+                targets.len()
+            ));
+            for (i, &t) in targets.iter().enumerate() {
+                let off_xml = match offset {
+                    Some(h) => format!(
+                        r#"<cvParam cvRef="MS" accession="MS:1000828" name="isolation window lower offset" value="{h:.4}"/><cvParam cvRef="MS" accession="MS:1000829" name="isolation window upper offset" value="{h:.4}"/>"#
+                    ),
+                    None => String::new(),
+                };
+                s.push_str(&format!(
+                    concat!(
+                        r#"<spectrum index="{i}" id="scan={scan}" defaultArrayLength="0">"#,
+                        r#"<cvParam cvRef="MS" accession="MS:1000580" name="MSn spectrum" value=""/>"#,
+                        r#"<cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="2"/>"#,
+                        r#"<cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/>"#,
+                        r#"<scanList count="1"><cvParam cvRef="MS" accession="MS:1000795" name="no combination" value=""/><scan><cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="{rt}" unitCvRef="UO" unitAccession="UO:0000031" unitName="minute"/></scan></scanList>"#,
+                        r#"<precursorList count="1"><precursor><isolationWindow>"#,
+                        r#"<cvParam cvRef="MS" accession="MS:1000827" name="isolation window target m/z" value="{t:.6}"/>"#,
+                        r#"{off_xml}</isolationWindow><activation><cvParam cvRef="MS" accession="MS:1000133" name="collision-induced dissociation" value=""/></activation></precursor></precursorList>"#,
+                        r#"<binaryDataArrayList count="0"></binaryDataArrayList></spectrum>"#,
+                    ),
+                    i = i,
+                    scan = i + 1,
+                    rt = 0.01 * i as f64,
+                    t = t,
+                    off_xml = off_xml,
+                ));
+            }
+            s.push_str("</spectrumList></run></mzML>\n");
+            let p = dir.join(name);
+            std::fs::write(&p, s).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+
+        // 3 cycles x 60 fine steps without offsets => ZtScan (census dropped).
+        let zt_targets: Vec<f64> = (0..3)
+            .flat_map(|_| (0..60).map(|b| 400.0 + 0.7614 * b as f64))
+            .collect();
+        let zt_path = make_mzml("zt.mzML", &zt_targets, None);
+        // Same sweep with wide offsets => Other (census dropped).
+        let other_path = make_mzml("other.mzML", &zt_targets, Some(5.0));
+        // 3 cycles x 12 wide targets without offsets => TargetOnly (census retained).
+        let fixed_targets: Vec<f64> = (0..3)
+            .flat_map(|_| (0..12).map(|w| 412.5 + 25.0 * w as f64))
+            .collect();
+        let target_only_path = make_mzml("target_only.mzML", &fixed_targets, None);
+
+        let p_zt = probe(&zt_path);
+        assert!(matches!(p_zt.kind, InputKind::ZtScan(_)));
+        assert!(p_zt.census.is_none());
+
+        let p_other = probe(&other_path);
+        assert_eq!(p_other.kind, InputKind::Other);
+        assert!(p_other.census.is_none());
+
+        let p_to = probe(&target_only_path);
+        assert_eq!(p_to.kind, InputKind::TargetOnly);
+        assert!(p_to.census.is_some());
+
+        // detect() with > MAX_DETECT_THREADS (10) paths preserves exact input order.
+        let mut paths = Vec::new();
+        for i in 0..10 {
+            if i % 2 == 0 {
+                paths.push(zt_path.clone());
+            } else {
+                paths.push(other_path.clone());
+            }
+        }
+        let d = detect(&paths, false).unwrap();
+        assert_eq!(d.probes.len(), 10);
+        for (i, pr) in d.probes.iter().enumerate() {
+            assert_eq!(pr.path, paths[i]);
+            assert!(pr.census.is_none());
+            if i % 2 == 0 {
+                assert!(matches!(pr.kind, InputKind::ZtScan(_)));
+            } else {
+                assert_eq!(pr.kind, InputKind::Other);
+            }
+        }
+        assert_eq!(
+            d.inputs,
+            ZtScanInputs::Mixed {
+                half_width: 1.9,
+                zt: 5,
+                total: 10
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

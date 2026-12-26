@@ -59,14 +59,17 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
+use arrow::array::{Array, Float32Array, Float64Array, UInt32Array};
 use mumdia_core::config::interp_held;
 use mumdia_core::constants::ISOTOPE_SPACING;
-use mumdia_io::table::TableFile;
+use mumdia_core::types::{Ms2Scan, Peak};
+use mumdia_io::table::{ScanOptions, StrBatch, TableFile};
 use rayon::prelude::*;
 use serde_json::json;
 use tracing::{info, warn};
 
 use crate::calibrate::{percentile, Loess, MAD_TO_SIGMA};
+use crate::spectra::{Ms2Run, Ms2View, ScanPeaks};
 use crate::stages::extract::{Q1_MIN_OVERLAP, Q1_MIN_WINDOWS};
 use crate::stages::q1dec;
 use crate::stages::q1frag;
@@ -98,6 +101,145 @@ const TERM_GAIN: f64 = 0.02;
 const LOESS_PROFILES: usize = 20_000;
 /// Most anchors the fragment-decision tolerances are learned from (every k-th above it).
 const LEARN_ANCHORS: usize = 20_000;
+/// Most concurrent Parquet part decoders per process (matches `spectra::DECODE_PARTS_MAX`).
+const DECODE_PARTS_MAX: usize = 8;
+/// Total Arrow RecordBatch budget across concurrent MS2 decoders (64 MiB), capped at 8 MiB
+/// per individual decoder.
+const TOTAL_BATCH_BUDGET_BYTES: usize = 64 << 20;
+const MAX_PART_BATCH_BYTES: usize = 8 << 20;
+const MIN_SCAN_BATCH_ROWS: usize = 16;
+const MAX_SCAN_BATCH_ROWS: usize = 1024;
+/// Total live `Vec<Peak>` budget for cycle-streamed deconvolution across concurrent parts
+/// (divided across `sched::chains_in_flight()`).
+const DECONV_PEAK_BUDGET_BYTES: usize = 256 << 20;
+/// Streaming batch size for `read_all_fragments`.
+const FRAG_BATCH_ROWS: usize = 65_536;
+/// Request chunk size for parallel lent-MS2 matching.
+const LENT_REQ_CHUNK: usize = 4096;
+
+/// Most Parquet part decoders allowed for `threads` Rayon workers and `chains` in flight.
+fn decode_parts_for(threads: usize, chains: usize) -> usize {
+    let per_chain = (DECODE_PARTS_MAX / chains.max(1)).max(1);
+    threads.min(per_chain).max(1)
+}
+
+fn decode_parts() -> usize {
+    decode_parts_for(
+        rayon::current_num_threads(),
+        crate::sched::chains_in_flight(),
+    )
+}
+
+/// Arrow RecordBatch row count keeping concurrent MS2 decoders within the batch budget.
+fn dynamic_batch_rows(bytes_per_row: usize, n_parts: usize, chains: usize) -> usize {
+    if bytes_per_row == 0 {
+        return MAX_SCAN_BATCH_ROWS;
+    }
+    let per_part_budget = (TOTAL_BATCH_BUDGET_BYTES / (n_parts.max(1) * chains.max(1)))
+        .clamp(1 << 20, MAX_PART_BATCH_BYTES);
+    (per_part_budget / bytes_per_row).clamp(MIN_SCAN_BATCH_ROWS, MAX_SCAN_BATCH_ROWS)
+}
+
+/// Cap concurrent MS2 decoders during cycle-streamed deconvolution so live `Vec<Peak>`
+/// buffers stay within `DECONV_PEAK_BUDGET_BYTES / chains`.
+fn deconv_max_parts(
+    base_parts: usize,
+    chains: usize,
+    max_wanted_in_cycle: usize,
+    avg_peak_bytes_per_row: usize,
+) -> usize {
+    if max_wanted_in_cycle == 0 || avg_peak_bytes_per_row == 0 {
+        return base_parts.max(1);
+    }
+    // Factor of 2 accounts for up to 1 active interior cycle + 2 boundary half-cycles per part.
+    let per_part_peak_bytes = max_wanted_in_cycle
+        .saturating_mul(avg_peak_bytes_per_row)
+        .saturating_mul(2);
+    if per_part_peak_bytes == 0 {
+        return base_parts.max(1);
+    }
+    let budget = (DECONV_PEAK_BUDGET_BYTES / chains.max(1)).max(64 << 20);
+    base_parts.min((budget / per_part_peak_bytes).max(1)).max(1)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Ms2RowBytes {
+    /// Max per-row-group uncompressed `mz + intensity` + list-offset bytes per scan
+    /// (for `dynamic_batch_rows` so the densest LC gradient window stays within budget).
+    max_rg_bytes_per_row: usize,
+    /// Run-average `Peak` payload + `Vec<Peak>` header bytes per scan
+    /// (for `deconv_max_parts` cycle-streaming memory budgeting).
+    avg_peak_bytes_per_row: usize,
+}
+
+/// Estimate decoded MS2 payload bytes per row from the Parquet footer alone (zero data pages
+/// decoded).
+fn ms2_peak_bytes_estimate(path: &str) -> Result<Ms2RowBytes> {
+    use parquet::file::metadata::ParquetMetaDataReader;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {path}"))?;
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&file)
+        .with_context(|| format!("reading parquet footer {path}"))?;
+    let descr = meta.file_metadata().schema_descr();
+    let fields = descr.root_schema().get_fields();
+    let mut mz_col = None;
+    let mut in_col = None;
+    for c in 0..descr.num_columns() {
+        let name = fields[descr.get_column_root_idx(c)].name();
+        if name == "mz" {
+            mz_col = Some(c);
+        } else if name == "intensity" {
+            in_col = Some(c);
+        }
+    }
+    let (Some(mz_col), Some(in_col)) = (mz_col, in_col) else {
+        return Ok(Ms2RowBytes::default());
+    };
+    let non_null_values = |rg: &parquet::file::metadata::RowGroupMetaData, col: usize| -> u64 {
+        let cc = rg.column(col);
+        let total = cc.num_values().max(0) as u64;
+        let nulls = cc
+            .statistics()
+            .and_then(|s| s.null_count_opt())
+            .unwrap_or(0)
+            .min(total);
+        total.saturating_sub(nulls)
+    };
+    let mut max_rg_bytes_per_row = 0usize;
+    let mut total_rows = 0u64;
+    let mut total_peak_bytes = 0u64;
+    let vec_hdr = std::mem::size_of::<Vec<Peak>>() as u64;
+    for g in 0..meta.num_row_groups() {
+        let rg = meta.row_group(g);
+        let rows = rg.num_rows().max(0) as u64;
+        if rows == 0 {
+            continue;
+        }
+        let mz_vals = non_null_values(rg, mz_col);
+        let in_vals = non_null_values(rg, in_col);
+        let rg_arrow_bytes = mz_vals
+            .saturating_mul(4)
+            .saturating_add(in_vals.saturating_mul(4))
+            .saturating_add(rows.saturating_mul(16));
+        let rg_peak_bytes = mz_vals
+            .min(in_vals)
+            .saturating_mul(std::mem::size_of::<Peak>() as u64)
+            .saturating_add(rows.saturating_mul(vec_hdr));
+        let per_row = usize::try_from(rg_arrow_bytes / rows).unwrap_or(usize::MAX);
+        max_rg_bytes_per_row = max_rg_bytes_per_row.max(per_row);
+        total_rows = total_rows.saturating_add(rows);
+        total_peak_bytes = total_peak_bytes.saturating_add(rg_peak_bytes);
+    }
+    if total_rows == 0 {
+        return Ok(Ms2RowBytes::default());
+    }
+    let avg_peak_bytes_per_row =
+        usize::try_from(total_peak_bytes / total_rows).unwrap_or(usize::MAX);
+    Ok(Ms2RowBytes {
+        max_rg_bytes_per_row,
+        avg_peak_bytes_per_row,
+    })
+}
 
 /// The inputs of [`run`].
 pub struct Q1CalParams<'a> {
@@ -221,7 +363,10 @@ fn read_sweep(ms2: &str) -> Result<Sweep> {
         percentile(&steps, 0.5)
     };
     let widths: Vec<f64> = lo.iter().zip(&hi).map(|(a, b)| b - a).collect();
+    drop(lo);
+    drop(hi);
     let width = percentile(&widths, 0.5);
+    drop(widths);
     if d.len() < Q1_MIN_WINDOWS || step_mz <= 0.0 || width < Q1_MIN_OVERLAP * step_mz {
         anyhow::bail!(
             "rt_im_train.q1_calibrate calibrates a scanning quadrupole (SCIEX ZT Scan DIA read \
@@ -248,6 +393,77 @@ fn read_sweep(ms2: &str) -> Result<Sweep> {
         step_target: d,
         row_step,
     })
+}
+
+/// Lent in-memory MS2 scans indexed by Parquet file row via `row_to_scan`.
+#[derive(Clone, Copy)]
+struct LentMs2<'a> {
+    scans: Ms2View<'a>,
+    /// For each file row `r` of `Sweep`, the index in `scans` of the matching scan.
+    row_to_scan: &'a [u32],
+}
+
+impl<'a> LentMs2<'a> {
+    #[inline]
+    fn peaks(&self, row: u32) -> ScanPeaks<'a> {
+        self.scans.peaks(self.row_to_scan[row as usize] as usize)
+    }
+}
+
+/// Map each Parquet file row of `sweep` to its matching scan index in `scans` strictly by
+/// `scan_index`, validating count, duplicates, missing scans, `window.target_mz` bits, and
+/// absence of 1/K0.
+fn map_lent_rows(sweep: &Sweep, scans: Ms2View<'_>, ms2_path: &str) -> Result<Vec<u32>> {
+    let n = sweep.scan_index.len();
+    if scans.len() != n {
+        anyhow::bail!(
+            "q1-calibrate: lent MS2 scan count ({}) does not match {ms2_path} ({n})",
+            scans.len()
+        );
+    }
+    if scans.has_im() {
+        anyhow::bail!(
+            "rt_im_train.q1_calibrate calibrates a scanning quadrupole, and lent MS2 for \
+             {ms2_path} carries 1/K0 (diaPASEF); unset it for these spectra"
+        );
+    }
+    // Fast path: already in file order with identical scan_index and window target bits.
+    let identity = (0..n).all(|row| {
+        scans.scan_index(row) == sweep.scan_index[row]
+            && scans.window(row).target_mz.to_bits() == sweep.target[row].to_bits()
+    });
+    if identity {
+        return Ok((0..n as u32).collect());
+    }
+    // General path: `scans` is RT-sorted (or otherwise permuted relative to file order).
+    let mut by_idx: Vec<(u32, u32)> = (0..n).map(|si| (scans.scan_index(si), si as u32)).collect();
+    by_idx.sort_unstable_by_key(|&(scan_index, _)| scan_index);
+    if let Some(w) = by_idx.windows(2).find(|w| w[0].0 == w[1].0) {
+        anyhow::bail!(
+            "q1-calibrate: lent MS2 for {ms2_path} contains duplicate scan_index {}",
+            w[0].0
+        );
+    }
+    let mut row_to_scan = Vec::with_capacity(n);
+    for (row, &sidx) in sweep.scan_index.iter().enumerate() {
+        let Ok(pos) = by_idx.binary_search_by_key(&sidx, |&(k, _)| k) else {
+            anyhow::bail!(
+                "q1-calibrate: scan_index {sidx} at row {row} of {ms2_path} is missing from lent MS2"
+            );
+        };
+        let si = by_idx[pos].1;
+        let target_mz = scans.window(si as usize).target_mz;
+        if target_mz.to_bits() != sweep.target[row].to_bits() {
+            anyhow::bail!(
+                "q1-calibrate: scan_index {sidx} at row {row} of {ms2_path} has window_target \
+                 {} in file vs {} in lent MS2",
+                sweep.target[row],
+                target_mz
+            );
+        }
+        row_to_scan.push(si);
+    }
+    Ok(row_to_scan)
 }
 
 /// One anchor: its candidate, precursor m/z, charge, retention time and seed scan's cycle.
@@ -401,6 +617,7 @@ struct Profile {
 fn read_profiles(
     ms2: &str,
     sweep: &Sweep,
+    lent: Option<LentMs2<'_>>,
     anchors: &[Anchor],
     frags: &[Vec<Frag>],
     factor: &dyn Fn(f64) -> f64,
@@ -433,7 +650,15 @@ fn read_profiles(
         .iter()
         .map(|fs| fs.iter().map(|f| f.mz * factor(f.mz)).collect())
         .collect();
-    let (all, _) = gather(ms2, &requests, &targets, tol_ppm, &[])?;
+    let (all, _) = match lent {
+        Some(lent) => (
+            gather_matches_lent(lent, &requests, &targets, tol_ppm),
+            None,
+        ),
+        None => gather_disk(ms2, &requests, &targets, tol_ppm, None)?,
+    };
+    drop(requests);
+    drop(targets);
     let step_t: Vec<Vec<f64>> = step_keys
         .iter()
         .map(|v| v.iter().map(|&(_, t)| t).collect())
@@ -683,6 +908,9 @@ impl Data<'_> {
                 })
                 .collect(),
         };
+        let n_terms = off.terms.len();
+        let passes = if n_terms > 1 { 2 } else { 1 };
+        let mut ys_buf = Vec::new();
         for _ in 0..2 {
             // The subsample, in profile order: its variables and the target offset. Only its
             // residuals are computed.
@@ -703,9 +931,10 @@ impl Data<'_> {
                     off.at(a, p) - v
                 })
                 .collect();
-            for _ in 0..2 {
-                for ti in 0..off.terms.len() {
-                    let t = off.terms[ti].0;
+            let prepped: Vec<PreppedTerm> = off
+                .terms
+                .iter()
+                .map(|&(t, _, _)| {
                     let xs: Vec<f64> = rows
                         .iter()
                         .map(|&(i, _)| {
@@ -713,10 +942,31 @@ impl Data<'_> {
                             var(t, a, p)
                         })
                         .collect();
-                    let ys: Vec<f64> = rows
+                    let mut idx: Vec<usize> = (0..xs.len()).collect();
+                    idx.sort_by(|&a, &b| xs[a].total_cmp(&xs[b]));
+                    let sx: Vec<f64> = idx.iter().map(|&i| xs[i]).collect();
+                    let (lo, hi) = xs
                         .iter()
-                        .zip(&target)
-                        .map(|(&(i, _), &y)| {
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| {
+                            (a.min(x), b.max(x))
+                        });
+                    PreppedTerm {
+                        xs,
+                        idx,
+                        sx,
+                        lo,
+                        hi,
+                    }
+                })
+                .collect();
+            for _ in 0..passes {
+                for (ti, pt) in prepped.iter().enumerate() {
+                    let t = off.terms[ti].0;
+                    let ys: &[f64] = if n_terms == 1 {
+                        &target
+                    } else {
+                        ys_buf.clear();
+                        ys_buf.extend(rows.iter().zip(&target).map(|(&(i, _), &y)| {
                             let (a, p) = at(i);
                             let others: f64 = off
                                 .terms
@@ -726,12 +976,13 @@ impl Data<'_> {
                                 .map(|(_, (tt, g, v))| interp_held(g, v, var(*tt, a, p)))
                                 .sum();
                             y - others
-                        })
-                        .collect();
-                    let (g, mut v) = smooth(&xs, &ys);
+                        }));
+                        &ys_buf
+                    };
+                    let (g, mut v) = smooth_presorted(&pt.xs, ys, &pt.idx, &pt.sx, pt.lo, pt.hi);
                     if ti > 0 {
-                        let mean = xs.iter().map(|&x| interp_held(&g, &v, x)).sum::<f64>()
-                            / xs.len().max(1) as f64;
+                        let mean = pt.xs.iter().map(|&x| interp_held(&g, &v, x)).sum::<f64>()
+                            / pt.xs.len().max(1) as f64;
                         for x in v.iter_mut() {
                             *x -= mean;
                         }
@@ -802,8 +1053,34 @@ impl Data<'_> {
     }
 }
 
+/// Pre-sorted independent variable buffers reused across backfitting passes of one outer round.
+struct PreppedTerm {
+    xs: Vec<f64>,
+    idx: Vec<usize>,
+    sx: Vec<f64>,
+    lo: f64,
+    hi: f64,
+}
+
+/// [`smooth`] reusing precomputed `idx`, `sx`, and `(lo, hi)`.
+fn smooth_presorted(
+    xs: &[f64],
+    ys: &[f64],
+    idx: &[usize],
+    sx: &[f64],
+    lo: f64,
+    hi: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    if xs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let f = Loess::fit_robust_presorted(xs, ys, idx, sx, SPAN, 200, ROBUST_ITERS);
+    sample(&f, lo, hi)
+}
+
 /// A robust LOESS of `ys` on `xs`, sampled on a grid over their range; an empty grid (an
 /// offset of 0 everywhere) without points, which have no range to sample.
+#[cfg(test)]
 fn smooth(xs: &[f64], ys: &[f64]) -> (Vec<f64>, Vec<f64>) {
     if xs.is_empty() {
         return (Vec::new(), Vec::new());
@@ -959,43 +1236,368 @@ fn fit(sweep: &Sweep, d: &Data) -> serde_json::Value {
 /// charge (from the name, as extract reads it).
 type DecisionFrag = (f64, f64, i32);
 
-/// Every library fragment of the candidates `cids`, per candidate in the file's order (the
-/// library's order, which extract's decision lists keep); the charge from the fragment name
-/// (`y7^2`), 1 without one. One scan for every list the calibration reads fragments for.
-fn read_all_fragments(path: &str, cids: &[u32]) -> Result<Vec<Vec<DecisionFrag>>> {
-    let max_cid = cids.iter().copied().max().unwrap_or(0) as usize;
-    let mut slot = vec![u32::MAX; max_cid + 1];
-    // A candidate listed twice is read into its first place and copied to the others.
-    let mut again: Vec<(usize, u32)> = Vec::new();
-    for (i, &c) in cids.iter().enumerate() {
-        match slot[c as usize] {
-            u32::MAX => slot[c as usize] = i as u32,
-            first => again.push((i, first)),
+/// Zero-allocation view over an Arrow `Float64Array` or `Float32Array` matching
+/// `TableFile::f64_widening` (null reads as `f64::NAN`).
+enum F64View<'a> {
+    F64(&'a Float64Array),
+    F32(&'a Float32Array),
+}
+
+impl<'a> F64View<'a> {
+    fn of(col: &'a arrow::array::ArrayRef, name: &str, path: &str) -> Result<Self> {
+        if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+            Ok(Self::F32(a))
+        } else if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
+            Ok(Self::F64(a))
+        } else {
+            anyhow::bail!("column '{name}' is not f64 or f32 in {path}");
         }
     }
+
+    #[inline]
+    fn get(&self, i: usize) -> f64 {
+        match *self {
+            Self::F64(a) => {
+                if a.null_count() == 0 || !a.is_null(i) {
+                    a.value(i)
+                } else {
+                    f64::NAN
+                }
+            }
+            Self::F32(a) => {
+                if a.null_count() == 0 || !a.is_null(i) {
+                    f64::from(a.value(i))
+                } else {
+                    f64::NAN
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn any_in_range(sorted: &[u32], lo: f64, hi: f64) -> bool {
+    let at = sorted.partition_point(|&c| f64::from(c) < lo);
+    at < sorted.len() && f64::from(sorted[at]) <= hi
+}
+
+#[inline]
+fn mix_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^ (x >> 16)
+}
+
+/// Compact open-addressed `candidate_id -> first slot` map (~1 MiB for 53k candidates vs
+/// 60-812 MB dense array), plus `[min_cid, max_cid]` bounds and deduplicated sorted IDs
+/// for footer `row_group_stats` pruning.
+///
+/// Empty slot sentinel is `slot == u32::MAX` (so `candidate_id == u32::MAX` is valid).
+struct CidSlotMap {
+    table: Vec<(u32, u32)>, // (cid, slot)
+    mask: usize,
+    min_cid: u32,
+    max_cid: u32,
+    sorted_cids: Vec<u32>,
+}
+
+impl CidSlotMap {
+    fn build(cids: &[u32]) -> Result<(Self, Vec<(usize, u32)>)> {
+        anyhow::ensure!(
+            cids.len() < u32::MAX as usize,
+            "q1-calibrate: too many candidates ({}) for u32 slot map",
+            cids.len()
+        );
+        let mut sorted_cids = cids.to_vec();
+        sorted_cids.sort_unstable();
+        sorted_cids.dedup();
+        let min_cid = sorted_cids[0];
+        let max_cid = sorted_cids[sorted_cids.len() - 1];
+        let cap = (sorted_cids.len().saturating_mul(2))
+            .next_power_of_two()
+            .max(16);
+        let mask = cap - 1;
+        let mut table = vec![(0u32, u32::MAX); cap];
+        let mut again = Vec::new();
+        for (i, &c) in cids.iter().enumerate() {
+            let mut pos = (mix_u32(c) as usize) & mask;
+            loop {
+                let entry = table[pos];
+                if entry.1 == u32::MAX {
+                    table[pos] = (c, i as u32);
+                    break;
+                }
+                if entry.0 == c {
+                    again.push((i, entry.1));
+                    break;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+        Ok((
+            Self {
+                table,
+                mask,
+                min_cid,
+                max_cid,
+                sorted_cids,
+            },
+            again,
+        ))
+    }
+
+    #[inline]
+    fn get(&self, cid: u32) -> u32 {
+        if cid < self.min_cid || cid > self.max_cid {
+            return u32::MAX;
+        }
+        let mut pos = (mix_u32(cid) as usize) & self.mask;
+        loop {
+            let entry = self.table[pos];
+            if entry.1 == u32::MAX {
+                return u32::MAX;
+            }
+            if entry.0 == cid {
+                return entry.1;
+            }
+            pos = (pos + 1) & self.mask;
+        }
+    }
+}
+
+/// Every library fragment of the candidates `cids`, per candidate in the file's order (the
+/// library's order, which extract's decision lists keep); the charge from the fragment name
+/// (`y7^2`), 1 without one. Prunes row groups via footer `row_group_stats("candidate_id")`,
+/// scans `candidate_id` first to skip non-matching row groups without decoding `mz`,
+/// `predicted_intensity`, or `name`, and reads `name` through [`StrBatch`] with per-dict-key
+/// memoized `frag_charge_of`.
+fn read_all_fragments(path: &str, cids: &[u32]) -> Result<Vec<Vec<DecisionFrag>>> {
     let t = TableFile::open(path).with_context(|| format!("q1-calibrate: reading {path}"))?;
+    if cids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (cid_map, again) = CidSlotMap::build(cids)?;
+    let rg_stats = t.row_group_stats("candidate_id")?;
+    if !t.has_column("mz") {
+        anyhow::bail!("column 'mz' not found in {path}");
+    }
+    if !t.has_column("predicted_intensity") {
+        anyhow::bail!("column 'predicted_intensity' not found in {path}");
+    }
+    let mut kept_rgs: Vec<(usize, usize)> = Vec::with_capacity(rg_stats.len());
+    let mut row_cursor = 0usize;
+    for s in &rg_stats {
+        let start = row_cursor;
+        row_cursor += s.rows;
+        if s.rows == 0 {
+            continue;
+        }
+        if let (Some(gmin), Some(gmax)) = (s.min, s.max) {
+            if gmin.is_finite()
+                && gmax.is_finite()
+                && !any_in_range(&cid_map.sorted_cids, gmin, gmax)
+            {
+                continue;
+            }
+        }
+        kept_rgs.push((start, s.rows));
+    }
+    let mut per: Vec<Vec<DecisionFrag>> = vec![Vec::new(); cids.len()];
+    if kept_rgs.is_empty() {
+        return Ok(per);
+    }
     let has_name = t.has_column("name");
-    let parts = t.row_group_parts()?;
-    let found: Vec<Result<Vec<(u32, DecisionFrag)>>> = parts
-        .par_iter()
-        .map(|p| {
-            let cid = p.u32("candidate_id")?;
-            let mz = p.f64_widening("mz")?;
-            let pi = p.f64_widening("predicted_intensity")?;
-            let names = if has_name {
-                p.str("name")?
-            } else {
-                vec![String::new(); cid.len()]
-            };
-            Ok((0..cid.len())
-                .filter_map(|i| {
-                    let s = *slot.get(cid[i] as usize)?;
-                    (s != u32::MAX).then(|| (s, (mz[i], pi[i], q1frag::frag_charge_of(&names[i]))))
-                })
-                .collect())
+    let val_proj: &[&str] = if has_name {
+        &["mz", "predicted_intensity", "name"]
+    } else {
+        &["mz", "predicted_intensity"]
+    };
+    let dict_cols: &[&str] = if has_name { &["name"] } else { &[] };
+    let n_parts = decode_parts().min(kept_rgs.len()).max(1);
+    let chains = crate::sched::chains_in_flight();
+    let scan_opts = if n_parts > 1 || chains > 1 {
+        ScanOptions::default().with_decode_threads(1)
+    } else {
+        ScanOptions::default()
+    };
+    let chunk_len = kept_rgs.len().div_ceil(n_parts);
+    let found: Vec<Result<Vec<(u32, DecisionFrag)>>> = kept_rgs
+        .par_chunks(chunk_len)
+        .map(|chunk| {
+            let mut out = Vec::new();
+            let mut matched: Vec<(usize, u32)> = Vec::new();
+            let mut dict_charges: Vec<i32> = Vec::new();
+            let (mut last_cid, mut last_slot) = (u64::MAX, u32::MAX);
+            for &(start, rows) in chunk {
+                let rg_span = t.span(start, rows)?;
+                // Pass 1: decode only `candidate_id`; skip payload columns when no row matches.
+                matched.clear();
+                let cid_reader =
+                    rg_span.scan(Some(&["candidate_id"]), FRAG_BATCH_ROWS, &scan_opts)?;
+                let cid_idx = cid_reader
+                    .schema()
+                    .index_of("candidate_id")
+                    .map_err(|_| anyhow::anyhow!("column 'candidate_id' not found in {path}"))?;
+                let mut local_row = 0usize;
+                for batch_res in cid_reader {
+                    let batch = batch_res?;
+                    let cid_arr = batch
+                        .column(cid_idx)
+                        .as_any()
+                        .downcast_ref::<UInt32Array>()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("column 'candidate_id' is not u32 in {path}")
+                        })?;
+                    mumdia_io::table::require_no_nulls(
+                        cid_arr,
+                        "candidate_id",
+                        path,
+                        start + local_row,
+                    )?;
+                    let cid_vals = cid_arr.values();
+                    for (i, &c) in cid_vals.iter().enumerate() {
+                        let cu = u64::from(c);
+                        let slot = if cu == last_cid {
+                            last_slot
+                        } else {
+                            let s = cid_map.get(c);
+                            last_cid = cu;
+                            last_slot = s;
+                            s
+                        };
+                        if slot != u32::MAX {
+                            matched.push((local_row + i, slot));
+                        }
+                    }
+                    local_row += batch.num_rows();
+                }
+                if matched.is_empty() {
+                    continue;
+                }
+                // Pass 2: decode `mz`, `predicted_intensity`, and optional dict-decoded `name`.
+                let reader =
+                    rg_span.scan_dict(Some(val_proj), FRAG_BATCH_ROWS, dict_cols, &scan_opts)?;
+                let rschema = reader.schema();
+                let mz_idx = rschema
+                    .index_of("mz")
+                    .map_err(|_| anyhow::anyhow!("column 'mz' not found in {path}"))?;
+                let pi_idx = rschema.index_of("predicted_intensity").map_err(|_| {
+                    anyhow::anyhow!("column 'predicted_intensity' not found in {path}")
+                })?;
+                let name_idx = if has_name {
+                    Some(
+                        rschema
+                            .index_of("name")
+                            .map_err(|_| anyhow::anyhow!("column 'name' not found in {path}"))?,
+                    )
+                } else {
+                    None
+                };
+                let mut m_idx = 0usize;
+                let mut local_row = 0usize;
+                for batch_res in reader {
+                    let batch = batch_res?;
+                    let nrows = batch.num_rows();
+                    if m_idx >= matched.len() {
+                        break;
+                    }
+                    if matched[m_idx].0 >= local_row + nrows {
+                        local_row += nrows;
+                        continue;
+                    }
+                    let mz_view = F64View::of(batch.column(mz_idx), "mz", path)?;
+                    let pi_view =
+                        F64View::of(batch.column(pi_idx), "predicted_intensity", path)?;
+                    let name_batch = match name_idx {
+                        Some(idx) => Some(StrBatch::of(batch.column(idx)).ok_or_else(|| {
+                            anyhow::anyhow!("column 'name' is not utf8 in {path}")
+                        })?),
+                        None => None,
+                    };
+                    match name_batch {
+                        Some(StrBatch::Dict {
+                            keys,
+                            key_nulls,
+                            values,
+                        }) => {
+                            dict_charges.clear();
+                            dict_charges.resize(values.len(), 0);
+                            while m_idx < matched.len() && matched[m_idx].0 < local_row + nrows {
+                                let (match_row, slot) = matched[m_idx];
+                                let row_in_batch = match_row - local_row;
+                                if key_nulls.is_some_and(|n| n.is_null(row_in_batch)) {
+                                    anyhow::bail!(
+                                        "column 'name' has a null value at row {} in {path}",
+                                        start + match_row
+                                    );
+                                }
+                                let k = usize::try_from(keys[row_in_batch])
+                                    .ok()
+                                    .filter(|&k| k < values.len())
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                            "column 'name' has out-of-range dictionary key at row {} in {path}",
+                                            start + match_row
+                                        )
+                                    })?;
+                                if dict_charges[k] == 0 {
+                                    if values.is_null(k) {
+                                        anyhow::bail!(
+                                            "column 'name' has a null value at row {} in {path}",
+                                            start + match_row
+                                        );
+                                    }
+                                    dict_charges[k] = q1frag::frag_charge_of(values.value(k));
+                                }
+                                out.push((
+                                    slot,
+                                    (
+                                        mz_view.get(row_in_batch),
+                                        pi_view.get(row_in_batch),
+                                        dict_charges[k],
+                                    ),
+                                ));
+                                m_idx += 1;
+                            }
+                        }
+                        Some(StrBatch::Plain(a)) => {
+                            mumdia_io::table::require_no_nulls(
+                                a,
+                                "name",
+                                path,
+                                start + local_row,
+                            )?;
+                            while m_idx < matched.len() && matched[m_idx].0 < local_row + nrows {
+                                let (match_row, slot) = matched[m_idx];
+                                let row_in_batch = match_row - local_row;
+                                let z = q1frag::frag_charge_of(a.value(row_in_batch));
+                                out.push((
+                                    slot,
+                                    (mz_view.get(row_in_batch), pi_view.get(row_in_batch), z),
+                                ));
+                                m_idx += 1;
+                            }
+                        }
+                        None => {
+                            while m_idx < matched.len() && matched[m_idx].0 < local_row + nrows {
+                                let (match_row, slot) = matched[m_idx];
+                                let row_in_batch = match_row - local_row;
+                                out.push((
+                                    slot,
+                                    (mz_view.get(row_in_batch), pi_view.get(row_in_batch), 1),
+                                ));
+                                m_idx += 1;
+                            }
+                        }
+                    }
+                    local_row += nrows;
+                }
+            }
+            Ok(out)
         })
         .collect();
-    let mut per: Vec<Vec<DecisionFrag>> = vec![Vec::new(); cids.len()];
     for f in found {
         for (s, fr) in f? {
             per[s as usize].push(fr);
@@ -1030,8 +1632,8 @@ struct DecisionSpec {
 type DecisionPlan = (Vec<DecisionSpec>, Vec<(u32, u32)>, Vec<Vec<f64>>);
 
 /// What [`learn_decision`] reads from the spectra: per anchor its patch, and the (row,
-/// anchor) requests of [`gather`] with the anchors' fragment targets. At most
-/// [`LEARN_ANCHORS`] anchors (every k-th), `frags` their library fragments.
+/// anchor) requests of [`gather_disk`] / [`gather_matches_lent`] with the anchors' fragment
+/// targets. At most [`LEARN_ANCHORS`] anchors (every k-th), `frags` their library fragments.
 fn decision_plan(
     sweep: &Sweep,
     cell: &[u32],
@@ -1140,13 +1742,13 @@ fn learn_decision(
     out
 }
 
-/// The PSMs one [`deconvolution_offsets`] reads (at most [`q1dec::LEARN_ANCHORS`] of `psms`,
-/// every k-th, with their library fragments) and each one's steps: those of its seed-scan
-/// cycle within the calibrated window's reach plus [`q1dec::LEARN_MARGIN_STEPS`] of its
-/// expected centre. The spectrum rows of those steps are added to `rows`.
+/// The PSMs one deconvolution pass reads (at most [`q1dec::LEARN_ANCHORS`] of `psms`, every
+/// k-th, with their library fragments) and each one's steps: those of its seed-scan cycle
+/// within the calibrated window's reach plus [`q1dec::LEARN_MARGIN_STEPS`] of its expected
+/// centre. When `rows` is `Some`, the spectrum rows of those steps are added to it.
 struct DeconvPlan<'a> {
     psms: Vec<Anchor>,
-    frags: Vec<&'a Vec<DecisionFrag>>,
+    frags: Vec<&'a [DecisionFrag]>,
     specs: Vec<(usize, usize)>,
 }
 
@@ -1156,7 +1758,7 @@ fn deconvolution_plan<'a>(
     psms: &[Anchor],
     frags: &'a [Vec<DecisionFrag>],
     model: &mumdia_core::config::Q1FragModel,
-    rows: &mut Vec<u32>,
+    rows: Option<&mut Vec<u32>>,
 ) -> DeconvPlan<'a> {
     let k = psms.len().div_ceil(q1dec::LEARN_ANCHORS).max(1);
     let n_steps = sweep.step_target.len();
@@ -1171,96 +1773,344 @@ fn deconvolution_plan<'a>(
             (s0, s1)
         })
         .collect();
-    for (a, &(s0, s1)) in psms.iter().zip(&specs) {
-        for s in s0..s1 {
-            let r = cell[a.c0 as usize * n_steps + s];
-            if r != u32::MAX {
-                rows.push(r);
+    if let Some(rows) = rows {
+        for (a, &(s0, s1)) in psms.iter().zip(&specs) {
+            for s in s0..s1 {
+                let r = cell[a.c0 as usize * n_steps + s];
+                if r != u32::MAX {
+                    rows.push(r);
+                }
             }
         }
     }
     DeconvPlan {
         psms,
-        frags: frags.iter().step_by(k).collect(),
+        frags: frags.iter().step_by(k).map(Vec::as_slice).collect(),
         specs,
     }
 }
 
-/// The centroid offsets (steps) of the Q1-deconvolved evidence for the PSMs of `plan`: over
-/// each one's steps, every peak's trace centroid ([`q1dec::annotate_run`]); for each library
-/// fragment, the nearest peak within the tolerance in each step whose window as read covers
-/// the precursor, its centroid against the fragment's calibrated expected centre
-/// ([`q1dec::fragment_centre`]), which is what extract compares. `peaks` are the peak lists
-/// of the spectrum rows `rows` (ascending, distinct), which hold every row of the plan.
+/// Reusable `'static` buffers for cycle-streamed deconvolution (`DeconvJob::eval_cycle`).
+#[derive(Default)]
+struct DeconvWorkBufs {
+    trace: q1dec::Q1DecScratch,
+    cf: Vec<f64>,
+    targets: Vec<f64>,
+}
+
+impl DeconvWorkBufs {
+    fn new_small() -> Self {
+        Self {
+            trace: q1dec::Q1DecScratch::new_small(),
+            cf: Vec::new(),
+            targets: Vec::new(),
+        }
+    }
+}
+
+/// Reusable per-worker scratch bundle for [`eval_deconv_psm`] and [`deconvolution_offsets_lent`].
+#[derive(Default)]
+struct DeconvPsmBufs<'a> {
+    work: DeconvWorkBufs,
+    pk: Vec<ScanPeaks<'a>>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn deconvolution_offsets(
+fn eval_deconv_psm_into<'a>(
     sweep: &Sweep,
     cell: &[u32],
-    plan: &DeconvPlan,
-    rows: &[u32],
-    peaks: &[Vec<mumdia_core::types::Peak>],
+    n_steps: usize,
+    step: f64,
+    a: &Anchor,
+    (s0, s1): (usize, usize),
+    fs: &[DecisionFrag],
+    mut peaks_of: impl FnMut(u32) -> ScanPeaks<'a>,
+    factor: &(dyn Fn(f64) -> f64 + Sync),
+    tol_ppm: f64,
+    model: &mumdia_core::config::Q1FragModel,
+    pk: &mut Vec<ScanPeaks<'a>>,
+    work: &mut DeconvWorkBufs,
+) -> Vec<f64> {
+    pk.clear();
+    pk.extend((s0..s1).map(|s| {
+        let r = cell[a.c0 as usize * n_steps + s];
+        if r == u32::MAX {
+            ScanPeaks::AoS(&[])
+        } else {
+            peaks_of(r)
+        }
+    }));
+    let t = &sweep.step_target[s0..s1];
+    // Trace strictly within this PSM's own steps (`0..pk.len()`), matching
+    // `q1dec::annotate_run_views(&pk, t, step, tol_ppm)` bit-for-bit: a trace is cut at the
+    // window ends, so walking the whole cycle would move the centroids.
+    work.trace.clear_cache();
+    work.cf.clear();
+    work.cf.extend(
+        fs.iter()
+            .map(|f| q1dec::fragment_centre(model, a.pm, a.z, f.0, f.2, a.rt)),
+    );
+    work.targets.clear();
+    work.targets.extend(fs.iter().map(|f| f.0 * factor(f.0)));
+    let mut d = Vec::new();
+    for (si, &pks) in pk.iter().enumerate() {
+        if pks.is_empty() || (t[si] - a.pm).abs() > sweep.half_width {
+            continue;
+        }
+        for (&tg, &c) in work.targets.iter().zip(&work.cf) {
+            if let Some(j) = pks.nearest_peak(tg, tol_ppm) {
+                let o =
+                    q1dec::peak_offset_in_run_views(pk, t, step, tol_ppm, si, j, &mut work.trace);
+                let cen = t[si] + o as f64 / q1dec::UNITS_PER_STEP * step;
+                d.push((cen - c) / step);
+            }
+        }
+    }
+    d
+}
+
+/// The centroid offsets (steps) of the Q1-deconvolved evidence for one PSM: over its steps,
+/// traces each matched peak's centroid strictly within `s0..s1`
+/// ([`q1dec::peak_offset_in_run_views`]), matching `q1dec::annotate_run_views` bit-for-bit;
+/// for each library fragment, the nearest peak within the tolerance in each step whose window
+/// as read covers the precursor, its centroid against the fragment's calibrated expected
+/// centre ([`q1dec::fragment_centre`]), which is what extract compares.
+#[allow(clippy::too_many_arguments)]
+fn eval_deconv_psm<'a>(
+    sweep: &Sweep,
+    cell: &[u32],
+    n_steps: usize,
+    step: f64,
+    a: &Anchor,
+    spec: (usize, usize),
+    fs: &[DecisionFrag],
+    peaks_of: impl FnMut(u32) -> ScanPeaks<'a>,
+    factor: &(dyn Fn(f64) -> f64 + Sync),
+    tol_ppm: f64,
+    model: &mumdia_core::config::Q1FragModel,
+    bufs: &mut DeconvPsmBufs<'a>,
+) -> Vec<f64> {
+    eval_deconv_psm_into(
+        sweep,
+        cell,
+        n_steps,
+        step,
+        a,
+        spec,
+        fs,
+        peaks_of,
+        factor,
+        tol_ppm,
+        model,
+        &mut bufs.pk,
+        &mut bufs.work,
+    )
+}
+
+/// Evaluate `plan` directly over lent in-memory MS2 scans (zero peak clones, zero Parquet I/O).
+fn deconvolution_offsets_lent(
+    sweep: &Sweep,
+    cell: &[u32],
+    plan: &DeconvPlan<'_>,
+    lent: LentMs2<'_>,
     factor: &(dyn Fn(f64) -> f64 + Sync),
     tol_ppm: f64,
     model: &mumdia_core::config::Q1FragModel,
 ) -> (usize, Vec<f64>) {
     let n_steps = sweep.step_target.len();
     let step = q1dec::grid_step(&sweep.step_target);
-    let empty: Vec<mumdia_core::types::Peak> = Vec::new();
-    let peaks_of = |r: u32| -> &[mumdia_core::types::Peak] {
-        match rows.binary_search(&r) {
-            Ok(i) => &peaks[i],
-            Err(_) => &empty,
-        }
-    };
     let per: Vec<Vec<f64>> = plan
         .psms
         .par_iter()
         .zip(plan.specs.par_iter())
         .zip(plan.frags.par_iter())
-        .map(|((a, &(s0, s1)), fs)| {
-            let rr: Vec<u32> = (s0..s1)
-                .map(|s| cell[a.c0 as usize * n_steps + s])
-                .collect();
-            let pk: Vec<&[mumdia_core::types::Peak]> = rr
-                .iter()
-                .map(|&r| {
-                    if r == u32::MAX {
-                        &empty[..]
-                    } else {
-                        peaks_of(r)
-                    }
-                })
-                .collect();
-            let t = &sweep.step_target[s0..s1];
-            // Annotated over this PSM's own steps, as documented: a trace is cut at their
-            // ends, so one annotation of the whole cycle would move the centroids.
-            let off = q1dec::annotate_run(&pk, t, step, tol_ppm);
-            let cf: Vec<f64> = fs
-                .iter()
-                .map(|f| q1dec::fragment_centre(model, a.pm, a.z, f.0, f.2, a.rt))
-                .collect();
-            let mut d = Vec::new();
-            for (si, &r) in rr.iter().enumerate() {
-                if r == u32::MAX || (t[si] - a.pm).abs() > sweep.half_width {
-                    continue;
-                }
-                for (f, c) in fs.iter().zip(&cf) {
-                    let target = f.0 * factor(f.0);
-                    if let Some(j) = crate::spectra::nearest_peak(pk[si], target, tol_ppm) {
-                        let cen = t[si] + off[si][j] as f64 / q1dec::UNITS_PER_STEP * step;
-                        d.push((cen - c) / step);
-                    }
-                }
-            }
-            d
+        .map_init(DeconvPsmBufs::default, |bufs, ((a, &spec), &fs)| {
+            eval_deconv_psm(
+                sweep,
+                cell,
+                n_steps,
+                step,
+                a,
+                spec,
+                fs,
+                |r| lent.peaks(r),
+                factor,
+                tol_ppm,
+                model,
+                bufs,
+            )
         })
         .collect();
     (plan.psms.len(), per.into_iter().flatten().collect())
 }
 
+/// Cycle-grouped deconvolution job evaluated inline inside [`gather_disk_with`] so interior
+/// cycles free their `Vec<Peak>` buffers immediately after evaluation.
+struct DeconvJob<'a> {
+    sweep: &'a Sweep,
+    cell: &'a [u32],
+    anchor_plan: &'a DeconvPlan<'a>,
+    decoy_plan: &'a DeconvPlan<'a>,
+    /// Sorted, deduplicated file rows needed by `anchor_plan ∪ decoy_plan`.
+    rows: &'a [u32],
+    /// CSR offsets (len `n_cycles + 1`) into `cycle_entries`.
+    cycle_offsets: Vec<usize>,
+    /// `(is_decoy, plan_idx)` entries grouped by cycle `a.c0`.
+    cycle_entries: Vec<(bool, u32)>,
+    factor: &'a (dyn Fn(f64) -> f64 + Sync),
+    tol_ppm: f64,
+    model: &'a mumdia_core::config::Q1FragModel,
+    step: f64,
+}
+
+impl<'a> DeconvJob<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        sweep: &'a Sweep,
+        cell: &'a [u32],
+        anchor_plan: &'a DeconvPlan<'a>,
+        decoy_plan: &'a DeconvPlan<'a>,
+        rows: &'a [u32],
+        factor: &'a (dyn Fn(f64) -> f64 + Sync),
+        tol_ppm: f64,
+        model: &'a mumdia_core::config::Q1FragModel,
+    ) -> Self {
+        let n_cycles = sweep.n_cycles();
+        let mut counts = vec![0usize; n_cycles];
+        for a in &anchor_plan.psms {
+            counts[a.c0 as usize] += 1;
+        }
+        for a in &decoy_plan.psms {
+            counts[a.c0 as usize] += 1;
+        }
+        let mut cycle_offsets = Vec::with_capacity(n_cycles + 1);
+        cycle_offsets.push(0);
+        let mut total = 0usize;
+        for c in counts {
+            total += c;
+            cycle_offsets.push(total);
+        }
+        let mut cursor = cycle_offsets[..n_cycles].to_vec();
+        let mut cycle_entries = vec![(false, 0u32); total];
+        for (i, a) in anchor_plan.psms.iter().enumerate() {
+            let pos = &mut cursor[a.c0 as usize];
+            cycle_entries[*pos] = (false, i as u32);
+            *pos += 1;
+        }
+        for (i, a) in decoy_plan.psms.iter().enumerate() {
+            let pos = &mut cursor[a.c0 as usize];
+            cycle_entries[*pos] = (true, i as u32);
+            *pos += 1;
+        }
+        let step = q1dec::grid_step(&sweep.step_target);
+        Self {
+            sweep,
+            cell,
+            anchor_plan,
+            decoy_plan,
+            rows,
+            cycle_offsets,
+            cycle_entries,
+            factor,
+            tol_ppm,
+            model,
+            step,
+        }
+    }
+
+    fn max_wanted_in_cycle(&self) -> usize {
+        let n_cycles = self.sweep.n_cycles();
+        let mut max_w = 0usize;
+        for c in 0..n_cycles {
+            if self.cycle_offsets[c] == self.cycle_offsets[c + 1] {
+                continue;
+            }
+            let c_start = self.sweep.cycle_start[c];
+            let c_end = self.sweep.cycle_start[c + 1];
+            let ra = self.rows.partition_point(|&r| (r as usize) < c_start);
+            let rb = self.rows.partition_point(|&r| (r as usize) < c_end);
+            max_w = max_w.max(rb - ra);
+        }
+        max_w
+    }
+
+    fn eval_cycle<'p>(
+        &self,
+        c: usize,
+        peaks: &'p [(u32, Vec<Peak>)],
+        seq_work: &mut DeconvWorkBufs,
+    ) -> Vec<(bool, u32, Vec<f64>)> {
+        let entries = &self.cycle_entries[self.cycle_offsets[c]..self.cycle_offsets[c + 1]];
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let n_steps = self.sweep.step_target.len();
+        let eval_one = |work: &mut DeconvWorkBufs,
+                        pk: &mut Vec<ScanPeaks<'p>>,
+                        &(is_decoy, pi): &(bool, u32)| {
+            let plan = if is_decoy {
+                self.decoy_plan
+            } else {
+                self.anchor_plan
+            };
+            let idx = pi as usize;
+            let peaks_of = |r: u32| match peaks.binary_search_by_key(&r, |&(row, _)| row) {
+                Ok(i) => ScanPeaks::AoS(peaks[i].1.as_slice()),
+                Err(_) => ScanPeaks::AoS(&[]),
+            };
+            let d = eval_deconv_psm_into(
+                self.sweep,
+                self.cell,
+                n_steps,
+                self.step,
+                &plan.psms[idx],
+                plan.specs[idx],
+                plan.frags[idx],
+                peaks_of,
+                self.factor,
+                self.tol_ppm,
+                self.model,
+                pk,
+                work,
+            );
+            (is_decoy, pi, d)
+        };
+        if entries.len() > 1 {
+            entries
+                .par_iter()
+                .map_init(
+                    || (DeconvWorkBufs::new_small(), Vec::<ScanPeaks<'p>>::new()),
+                    |(work, pk), entry| eval_one(work, pk, entry),
+                )
+                .collect()
+        } else {
+            let mut pk = Vec::new();
+            vec![eval_one(seq_work, &mut pk, &entries[0])]
+        }
+    }
+}
+
+struct DeconvOffsets {
+    anchors: (usize, Vec<f64>),
+    decoys: (usize, Vec<f64>),
+}
+
+struct PartGather {
+    matches: Vec<PatchMatch>,
+    deconv: Vec<(bool, u32, Vec<f64>)>,
+    boundary_peaks: Vec<(u32, Vec<Peak>)>,
+}
+
+struct GatherResult {
+    matches: Vec<PatchMatch>,
+    deconv: Option<DeconvOffsets>,
+    #[cfg(test)]
+    boundary_cycles: usize,
+}
+
 /// The `deconvolution` block (`features.q1_deconvolved`): the centroid offsets of the
-/// anchors' fragment peaks and of decoy seed PSMs' ([`deconvolution_offsets`]), and the
-/// tolerance [`q1dec::learn_tolerance`] separates them at.
+/// anchors' fragment peaks and of decoy seed PSMs', and the tolerance
+/// [`q1dec::learn_tolerance`] separates them at.
 fn learn_deconvolution(
     (na, da): (usize, Vec<f64>),
     (nd, dd): (usize, Vec<f64>),
@@ -1280,13 +2130,14 @@ fn learn_deconvolution(
 }
 
 /// The `deconvolution` and `fragment_decision` blocks of a fitted `block`, each when asked
-/// for, from one pass over the spectra: the rows the deconvolution reads whole (the anchors'
-/// and the decoys') and the decision's fragment matches are gathered together.
+/// for. On lent MS2 scans no Parquet files are opened; on disk the deconvolution runs cycle by
+/// cycle inside [`gather_disk`] so no full peak buffer survives the scan.
 /// `frags` holds the library fragments of the anchors, then of the decoys.
 #[allow(clippy::too_many_arguments)]
 fn learn_from_spectra(
     p: &Q1CalParams,
     sweep: &Sweep,
+    lent: Option<LentMs2<'_>>,
     anchors: &[Anchor],
     decoys: &[Anchor],
     frags: &[Vec<DecisionFrag>],
@@ -1297,11 +2148,40 @@ fn learn_from_spectra(
     let model = q1frag::model_from_calibration(block, false)?;
     let cell = cells(sweep);
     let (anchor_frags, decoy_frags) = frags.split_at(anchors.len());
+    if let Some(lent) = lent {
+        let deconv = if p.deconvolution {
+            let a_plan = deconvolution_plan(sweep, &cell, anchors, anchor_frags, &model, None);
+            let d_plan = deconvolution_plan(sweep, &cell, decoys, decoy_frags, &model, None);
+            let da =
+                deconvolution_offsets_lent(sweep, &cell, &a_plan, lent, factor, tol_ppm, &model);
+            let dd =
+                deconvolution_offsets_lent(sweep, &cell, &d_plan, lent, factor, tol_ppm, &model);
+            drop(a_plan);
+            drop(d_plan);
+            Some(learn_deconvolution(da, dd))
+        } else {
+            None
+        };
+        let decision = if p.fragment_decision {
+            let (specs, requests, targets) =
+                decision_plan(sweep, &cell, anchors, anchor_frags, factor, &model);
+            let matches = gather_matches_lent(lent, &requests, &targets, tol_ppm);
+            drop(requests);
+            drop(targets);
+            drop(cell);
+            Some(learn_decision(sweep, specs, matches, &model))
+        } else {
+            drop(cell);
+            None
+        };
+        return Ok((deconv, decision));
+    }
+
     let mut rows: Vec<u32> = Vec::new();
-    let deconv = p.deconvolution.then(|| {
+    let deconv_plans = p.deconvolution.then(|| {
         (
-            deconvolution_plan(sweep, &cell, anchors, anchor_frags, &model, &mut rows),
-            deconvolution_plan(sweep, &cell, decoys, decoy_frags, &model, &mut rows),
+            deconvolution_plan(sweep, &cell, anchors, anchor_frags, &model, Some(&mut rows)),
+            deconvolution_plan(sweep, &cell, decoys, decoy_frags, &model, Some(&mut rows)),
         )
     });
     rows.sort_unstable();
@@ -1313,14 +2193,21 @@ fn learn_from_spectra(
         Some((_, r, t)) => (r, t),
         None => (&[], &[]),
     };
-    let (matches, peaks) = gather(p.ms2, requests, targets, tol_ppm, &rows)?;
-    let deconv = deconv.map(|(a, d)| {
-        let of = |plan: &DeconvPlan| {
-            deconvolution_offsets(sweep, &cell, plan, &rows, &peaks, factor, tol_ppm, &model)
-        };
-        learn_deconvolution(of(&a), of(&d))
+    let job = deconv_plans
+        .as_ref()
+        .map(|(a, d)| DeconvJob::new(sweep, &cell, a, d, &rows, factor, tol_ppm, &model));
+    let (matches, deconv_offsets) = gather_disk(p.ms2, requests, targets, tol_ppm, job.as_ref())?;
+    drop(job);
+    drop(deconv_plans);
+    drop(rows);
+    drop(cell);
+    let specs = decision.map(|(specs, requests, targets)| {
+        drop(requests);
+        drop(targets);
+        specs
     });
-    let decision = decision.map(|(specs, _, _)| learn_decision(sweep, specs, matches, &model));
+    let deconv = deconv_offsets.map(|off| learn_deconvolution(off.anchors, off.decoys));
+    let decision = specs.map(|s| learn_decision(sweep, s, matches, &model));
     Ok((deconv, decision))
 }
 
@@ -1328,28 +2215,119 @@ fn learn_from_spectra(
 type PatchMatch = (u32, u16, u32, f64);
 
 /// Every (anchor, fragment, row, intensity) match of `requests` (rows ascending, each with
-/// its anchor) against the anchors' fragment `targets`: the nearest peak of the row within
-/// `tol_ppm`. Sorted by anchor, fragment and row. And, from the same pass, the full peak
-/// lists of the rows `rows` (ascending, distinct), in that order. A row group with neither
-/// is not decoded.
-fn gather(
+/// its anchor) against the anchors' fragment `targets`, read directly from lent in-memory MS2
+/// scans. Sorted by `(ai, fi, row)` where `row` is the Parquet file row.
+fn gather_matches_lent(
+    lent: LentMs2<'_>,
+    requests: &[(u32, u32)],
+    targets: &[Vec<f64>],
+    tol_ppm: f64,
+) -> Vec<PatchMatch> {
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    let chunks: Vec<Vec<PatchMatch>> = requests
+        .par_chunks(LENT_REQ_CHUNK)
+        .map(|chunk| {
+            let mut out = Vec::new();
+            for &(row, ai) in chunk {
+                let peaks = lent.peaks(row);
+                for (fi, &tg) in targets[ai as usize].iter().enumerate() {
+                    if let Some(j) = peaks.nearest_peak(tg, tol_ppm) {
+                        out.push((ai, fi as u16, row, peaks.intensity(j) as f64));
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut all = Vec::with_capacity(total);
+    for c in chunks {
+        all.extend(c);
+    }
+    all.sort_by_key(|x| (x.0, x.1, x.2));
+    all
+}
+
+/// Streaming disk pass with footer-driven part cap and batch size.
+fn gather_disk(
     ms2: &str,
     requests: &[(u32, u32)],
     targets: &[Vec<f64>],
     tol_ppm: f64,
-    rows: &[u32],
-) -> Result<(Vec<PatchMatch>, Vec<Vec<mumdia_core::types::Peak>>)> {
-    type Part = (Vec<PatchMatch>, Vec<Vec<mumdia_core::types::Peak>>);
+    job: Option<&DeconvJob<'_>>,
+) -> Result<(Vec<PatchMatch>, Option<DeconvOffsets>)> {
+    let chains = crate::sched::chains_in_flight();
+    let base_parts = decode_parts();
+    let est = ms2_peak_bytes_estimate(ms2)?;
+    let max_parts = match job {
+        Some(j) => deconv_max_parts(
+            base_parts,
+            chains,
+            j.max_wanted_in_cycle(),
+            est.avg_peak_bytes_per_row,
+        ),
+        None => base_parts,
+    };
+    let batch_rows = dynamic_batch_rows(est.max_rg_bytes_per_row, max_parts, chains);
+    let res = gather_disk_with(ms2, requests, targets, tol_ppm, job, max_parts, batch_rows)?;
+    Ok((res.matches, res.deconv))
+}
+
+/// Every (anchor, fragment, row, intensity) match of `requests` (rows ascending, each with
+/// its anchor) against `targets`, plus cycle-streamed Q1 deconvolution when `job` is `Some`.
+/// Parts with neither requested nor wanted rows are skipped without decoding. Interior cycles
+/// are evaluated and cleared immediately; cycles straddling any number of part boundaries are
+/// spilled into `boundary_peaks`, resolved once after the parallel scan, and dropped before
+/// returning.
+fn gather_disk_with(
+    ms2: &str,
+    requests: &[(u32, u32)],
+    targets: &[Vec<f64>],
+    tol_ppm: f64,
+    job: Option<&DeconvJob<'_>>,
+    max_parts: usize,
+    batch_rows: usize,
+) -> Result<GatherResult> {
     let t = TableFile::open(ms2)?;
     crate::spectra::refuse_thinned(&t)?;
-    let parts = t.row_group_parts()?;
+    let chains = crate::sched::chains_in_flight();
+    let parts = t.row_parts(max_parts.max(1))?;
+    let scan_opts = if parts.len() > 1 || chains > 1 {
+        ScanOptions::default().with_decode_threads(1)
+    } else {
+        ScanOptions::default()
+    };
+    let batch_rows = batch_rows.max(1);
     let mut first = Vec::with_capacity(parts.len());
     let mut acc = 0usize;
     for p in &parts {
         first.push(acc);
         acc += p.nrows;
     }
-    let hits: Vec<Result<Part>> = parts
+    let rows: &[u32] = match job {
+        Some(j) => j.rows,
+        None => &[],
+    };
+    let n_cycles = job.map_or(0, |j| j.sweep.n_cycles());
+    let mut is_boundary = vec![false; n_cycles];
+    let mut boundary_cycles = Vec::new();
+    if let Some(j) = job {
+        for (c, boundary_flag) in is_boundary.iter_mut().enumerate() {
+            if j.cycle_offsets[c] == j.cycle_offsets[c + 1] {
+                continue;
+            }
+            let c_start = j.sweep.cycle_start[c];
+            let c_end = j.sweep.cycle_start[c + 1];
+            let p_idx = first.partition_point(|&f0| f0 <= c_start).saturating_sub(1);
+            if c_end > first[p_idx] + parts[p_idx].nrows {
+                *boundary_flag = true;
+                boundary_cycles.push(c as u32);
+            }
+        }
+    }
+    let hits: Vec<Result<PartGather>> = parts
         .par_iter()
         .zip(first.par_iter())
         .map(|(p, &f0)| {
@@ -1357,17 +2335,39 @@ fn gather(
             let b = requests.partition_point(|q| (q.0 as usize) < f0 + p.nrows);
             let ra = rows.partition_point(|&r| (r as usize) < f0);
             let rb = rows.partition_point(|&r| (r as usize) < f0 + p.nrows);
-            let mut out = Vec::new();
-            let mut whole = Vec::with_capacity(rb - ra);
+            let mut out_matches = Vec::new();
+            let mut out_deconv = Vec::new();
+            let mut boundary_peaks = Vec::new();
             if a == b && ra == rb {
-                return Ok((out, whole));
+                return Ok(PartGather {
+                    matches: out_matches,
+                    deconv: out_deconv,
+                    boundary_peaks,
+                });
             }
+            let mut cur_cycle: Option<u32> = None;
+            let mut cur_peaks: Vec<(u32, Vec<Peak>)> = Vec::new();
+            let mut seq_work = DeconvWorkBufs::default();
+            let flush_cycle = |c: u32,
+                               cur_peaks: &mut Vec<(u32, Vec<Peak>)>,
+                               out_deconv: &mut Vec<(bool, u32, Vec<f64>)>,
+                               boundary_peaks: &mut Vec<(u32, Vec<Peak>)>,
+                               seq_work: &mut DeconvWorkBufs| {
+                if is_boundary[c as usize] {
+                    boundary_peaks.append(cur_peaks);
+                } else if let Some(j) = job {
+                    out_deconv.extend(j.eval_cycle(c as usize, cur_peaks, seq_work));
+                    cur_peaks.clear();
+                }
+            };
             let mut k = a;
             let mut rk = ra;
             let mut row = f0;
-            p.for_each_batch(Some(&["mz", "intensity"]), 1024, |batch| {
-                let mza = crate::spectra::list_col(batch, "mz")?;
-                let ina = crate::spectra::list_col(batch, "intensity")?;
+            let reader = p.scan(Some(&["mz", "intensity"]), batch_rows, &scan_opts)?;
+            for batch_res in reader {
+                let batch = batch_res?;
+                let mza = crate::spectra::list_col(&batch, "mz")?;
+                let ina = crate::spectra::list_col(&batch, "intensity")?;
                 for i in 0..mza.len() {
                     let wanted = rk < rb && rows[rk] as usize == row;
                     if wanted || (k < b && requests[k].0 as usize == row) {
@@ -1377,41 +2377,133 @@ fn gather(
                             let ai = requests[k].1;
                             for (fi, &tg) in targets[ai as usize].iter().enumerate() {
                                 if let Some(j) = crate::spectra::nearest_mz(&mz[..n], tg, tol_ppm) {
-                                    out.push((ai, fi as u16, row as u32, inten[j] as f64));
+                                    out_matches.push((ai, fi as u16, row as u32, inten[j] as f64));
                                 }
                             }
                             k += 1;
                         }
                         if wanted {
-                            whole.push(
-                                mz[..n]
-                                    .iter()
-                                    .zip(&inten[..n])
-                                    .map(|(&mz, &intensity)| mumdia_core::types::Peak {
-                                        mz,
-                                        intensity,
-                                    })
-                                    .collect(),
-                            );
+                            if let Some(j) = job {
+                                let c = j.sweep.row_cycle[row];
+                                if let Some(prev) = cur_cycle {
+                                    if prev != c {
+                                        flush_cycle(
+                                            prev,
+                                            &mut cur_peaks,
+                                            &mut out_deconv,
+                                            &mut boundary_peaks,
+                                            &mut seq_work,
+                                        );
+                                    }
+                                }
+                                cur_cycle = Some(c);
+                                cur_peaks.push((
+                                    row as u32,
+                                    mz[..n]
+                                        .iter()
+                                        .zip(&inten[..n])
+                                        .map(|(&mz, &intensity)| Peak { mz, intensity })
+                                        .collect(),
+                                ));
+                            }
                             rk += 1;
                         }
                     }
                     row += 1;
                 }
-                Ok(())
-            })?;
-            Ok((out, whole))
+                if let (Some(j), Some(prev)) = (job, cur_cycle) {
+                    if row >= j.sweep.cycle_start[prev as usize + 1] {
+                        flush_cycle(
+                            prev,
+                            &mut cur_peaks,
+                            &mut out_deconv,
+                            &mut boundary_peaks,
+                            &mut seq_work,
+                        );
+                        cur_cycle = None;
+                    }
+                }
+            }
+            if let Some(prev) = cur_cycle {
+                flush_cycle(
+                    prev,
+                    &mut cur_peaks,
+                    &mut out_deconv,
+                    &mut boundary_peaks,
+                    &mut seq_work,
+                );
+            }
+            Ok(PartGather {
+                matches: out_matches,
+                deconv: out_deconv,
+                boundary_peaks,
+            })
         })
         .collect();
-    let mut all = Vec::new();
-    let mut whole = Vec::with_capacity(rows.len());
+    let mut all_matches = Vec::new();
+    let mut anchor_per: Vec<Vec<f64>> =
+        vec![Vec::new(); job.map_or(0, |j| j.anchor_plan.psms.len())];
+    let mut decoy_per: Vec<Vec<f64>> = vec![Vec::new(); job.map_or(0, |j| j.decoy_plan.psms.len())];
+    let mut all_boundary_peaks: Vec<(u32, Vec<Peak>)> = Vec::new();
     for h in hits {
-        let (m, w) = h?;
-        all.extend(m);
-        whole.extend(w);
+        let part = h?;
+        all_matches.extend(part.matches);
+        for (is_decoy, pi, d) in part.deconv {
+            if is_decoy {
+                decoy_per[pi as usize] = d;
+            } else {
+                anchor_per[pi as usize] = d;
+            }
+        }
+        all_boundary_peaks.extend(part.boundary_peaks);
     }
-    all.sort_by_key(|x| (x.0, x.1, x.2));
-    Ok((all, whole))
+    all_matches.sort_by_key(|x| (x.0, x.1, x.2));
+    #[cfg(test)]
+    let boundary_cycles_evaluated = boundary_cycles.len();
+    let deconv = match job {
+        Some(j) => {
+            if !boundary_cycles.is_empty() {
+                let resolved: Vec<Vec<(bool, u32, Vec<f64>)>> = boundary_cycles
+                    .par_iter()
+                    .map_init(DeconvWorkBufs::default, |seq_work, &c| {
+                        j.eval_cycle(c as usize, &all_boundary_peaks, seq_work)
+                    })
+                    .collect();
+                drop(all_boundary_peaks);
+                for batch in resolved {
+                    for (is_decoy, pi, d) in batch {
+                        if is_decoy {
+                            decoy_per[pi as usize] = d;
+                        } else {
+                            anchor_per[pi as usize] = d;
+                        }
+                    }
+                }
+            } else {
+                drop(all_boundary_peaks);
+            }
+            Some(DeconvOffsets {
+                anchors: (
+                    j.anchor_plan.psms.len(),
+                    anchor_per.into_iter().flatten().collect(),
+                ),
+                decoys: (
+                    j.decoy_plan.psms.len(),
+                    decoy_per.into_iter().flatten().collect(),
+                ),
+            })
+        }
+        None => {
+            drop(all_boundary_peaks);
+            None
+        }
+    };
+    Ok(GatherResult {
+        matches: all_matches,
+        deconv,
+        #[cfg(test)]
+        boundary_cycles: boundary_cycles_evaluated,
+    })
 }
 
 /// The block of a run with too few profiles to fit (a blank, a failed injection): the
@@ -1450,8 +2542,36 @@ fn nominal(sweep: &Sweep, anchors: usize, profiles: usize, p: &Q1CalParams) -> s
 /// Run the Q1 calibration and add `q1_calibration` to `cal.json`. A run with too few
 /// profiles gets the nominal window (`status: "nominal"`) and a warning.
 pub fn run(p: Q1CalParams) -> Result<()> {
+    run_with_lent_ms2(p, None)
+}
+
+/// Run the Q1 calibration, reading MS2 peaks from `lent_ms2` when provided (zero Parquet
+/// peak-list I/O) or streaming from `p.ms2` when `None`, and add `q1_calibration` to
+/// `p.out_cal`.
+pub fn run_with_lent_ms2(p: Q1CalParams, lent_ms2: Option<&[Ms2Scan]>) -> Result<()> {
+    run_with_lent_ms2_view(p, lent_ms2.map(Ms2View::Scans))
+}
+
+/// Run the Q1 calibration, reading MS2 peaks from a flat SoA `Ms2Run` when provided (zero
+/// Parquet peak-list I/O) or streaming from `p.ms2` when `None`, and add `q1_calibration` to
+/// `p.out_cal`.
+pub fn run_with_lent_ms2_run(p: Q1CalParams, lent_ms2: Option<&Ms2Run>) -> Result<()> {
+    run_with_lent_ms2_view(p, lent_ms2.map(Ms2View::Run))
+}
+
+fn run_with_lent_ms2_view(p: Q1CalParams, lent_ms2: Option<Ms2View<'_>>) -> Result<()> {
     let t0 = std::time::Instant::now();
     let sweep = read_sweep(p.ms2)?;
+    let row_to_scan = lent_ms2
+        .map(|scans| map_lent_rows(&sweep, scans, p.ms2))
+        .transpose()?;
+    let lent = match (lent_ms2, row_to_scan.as_deref()) {
+        (Some(scans), Some(map)) => Some(LentMs2 {
+            scans,
+            row_to_scan: map,
+        }),
+        _ => None,
+    };
     let seed = read_seed(p.seed_psms)?;
     let anchors = read_anchors(&seed, &sweep, p.q_max);
     // The decoys of the deconvolution tolerance are read with the anchors, so that the
@@ -1464,10 +2584,12 @@ pub fn run(p: Q1CalParams) -> Result<()> {
     drop(seed);
     let cids: Vec<u32> = anchors.iter().chain(&decoys).map(|a| a.cid).collect();
     let all_frags = read_all_fragments(p.library_fragments, &cids)?;
+    drop(cids);
     let frags = strongest_fragments(&all_frags[..anchors.len()]);
     let (mass_off, tol) = crate::masscal::read_mass_cal(p.mass_cal, p.frag_tol_fallback_ppm)?;
     let factor = |mz: f64| mass_off.factor_at(mz);
-    let (step_t, profiles) = read_profiles(p.ms2, &sweep, &anchors, &frags, &factor, tol)?;
+    let (step_t, profiles) = read_profiles(p.ms2, &sweep, lent, &anchors, &frags, &factor, tol)?;
+    drop(frags);
     let mut block = if profiles.len() < MIN_PROFILES {
         warn!(
             anchors = anchors.len(),
@@ -1488,9 +2610,11 @@ pub fn run(p: Q1CalParams) -> Result<()> {
             },
         )
     };
+    drop(profiles);
+    drop(step_t);
     if (p.deconvolution || p.fragment_decision) && block["status"] == "fitted" {
         let (deconvolution, decision) = learn_from_spectra(
-            &p, &sweep, &anchors, &decoys, &all_frags, &factor, tol, &block,
+            &p, &sweep, lent, &anchors, &decoys, &all_frags, &factor, tol, &block,
         )?;
         if let Some(obj) = block.as_object_mut() {
             if let Some(d) = deconvolution {
@@ -1982,7 +3106,7 @@ mod tests {
         let frags = strongest_fragments(&all);
         let factor = |_: f64| 1.0;
         let (step_t, profiles) =
-            read_profiles(&fx.ms2, &sweep, &anchors, &frags, &factor, 10.0).unwrap();
+            read_profiles(&fx.ms2, &sweep, None, &anchors, &frags, &factor, 10.0).unwrap();
         let d = Data {
             anchors: &anchors,
             step_t: &step_t,
@@ -2010,19 +3134,68 @@ mod tests {
             assert_eq!(sse.to_bits(), direct.to_bits(), "every {k}th");
         }
 
-        let rows = [0u32, 5, 700, (N_STEPS * N_CYCLES - 1) as u32];
+        let block = fit(&sweep, &d);
+        let model = q1frag::model_from_calibration(&block, false).unwrap();
+        let cell = cells(&sweep);
+        let mut rows = vec![0u32, 5, 700, (N_STEPS * N_CYCLES - 1) as u32];
+        let a_plan = deconvolution_plan(
+            &sweep,
+            &cell,
+            &anchors[..4],
+            &all[..4],
+            &model,
+            Some(&mut rows),
+        );
+        let d_plan = deconvolution_plan(&sweep, &cell, &[], &[], &model, Some(&mut rows));
+        rows.sort_unstable();
+        rows.dedup();
+        let job = DeconvJob::new(
+            &sweep, &cell, &a_plan, &d_plan, &rows, &factor, 10.0, &model,
+        );
         let requests = [(5u32, 0u32), (6, 1), (700, 0)];
         let targets: Vec<Vec<f64>> = all[..2]
             .iter()
             .map(|f| f.iter().map(|x| x.0).collect())
             .collect();
-        let (alone, none) = gather(&fx.ms2, &requests, &targets, 10.0, &[]).unwrap();
-        let (with, whole) = gather(&fx.ms2, &requests, &targets, 10.0, &rows).unwrap();
-        assert!(none.is_empty());
+        let (alone, none) = gather_disk(&fx.ms2, &requests, &targets, 10.0, None).unwrap();
+        let (with, some) = gather_disk(&fx.ms2, &requests, &targets, 10.0, Some(&job)).unwrap();
+        assert!(none.is_none());
         assert_eq!(with, alone);
+        let deconv = some.unwrap();
+        assert_eq!(deconv.anchors.0, 4);
+        assert_eq!(deconv.decoys.0, 0);
         let read = crate::spectra::read_ms2_rows(&fx.ms2, &rows).unwrap();
         assert!(read.iter().any(|r| !r.is_empty()));
-        assert_eq!(whole, read);
+        let step = q1dec::grid_step(&sweep.step_target);
+        let n_steps = sweep.step_target.len();
+        let mut ref_bufs = DeconvPsmBufs::default();
+        let ref_anchors: Vec<f64> = a_plan
+            .psms
+            .iter()
+            .zip(&a_plan.specs)
+            .zip(&a_plan.frags)
+            .flat_map(|((a, &spec), &fs)| {
+                eval_deconv_psm(
+                    &sweep,
+                    &cell,
+                    n_steps,
+                    step,
+                    a,
+                    spec,
+                    fs,
+                    |r| {
+                        let idx = rows.binary_search(&r).unwrap();
+                        ScanPeaks::AoS(read[idx].as_slice())
+                    },
+                    &factor,
+                    10.0,
+                    &model,
+                    &mut ref_bufs,
+                )
+            })
+            .collect();
+        assert!(!ref_anchors.is_empty());
+        assert_vec_bits_eq(&deconv.anchors.1, &ref_anchors, "streamed anchors vs ref");
     }
 
     /// A run whose seed has no confident PSM (a blank) gets the nominal window, which extract
@@ -2192,5 +3365,1476 @@ mod tests {
             .unwrap();
         assert!(e.to_string().contains("times as wide as the step"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_vec_bits_eq(got: &[f64], want: &[f64], ctx: &str) {
+        assert_eq!(got.len(), want.len(), "{ctx}: length mismatch");
+        for (i, (a, b)) in got.iter().zip(want).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{ctx}: index {i}: {a} vs {b}");
+        }
+    }
+
+    fn write_fresh_cal(path: &str) {
+        mumdia_io::json::write_json(path, &json!({"method": "loess"})).unwrap();
+    }
+
+    /// Copy `fx.seed` and `fx.frags` and append 20 decoy seed PSMs whose fragments match real
+    /// peaks inside cycle 6 so `q1dec::learn_tolerance` takes the `"anchor_minus_decoy"` branch.
+    fn write_seed_and_frags_with_decoys(fx: &Fixture, tag: &str) -> (String, String) {
+        use mumdia_io::table::{write_table, Col};
+        let st = TableFile::open(&fx.seed).unwrap();
+        let mut scid = st.u32("candidate_id").unwrap();
+        let mut slabel = st.str("label").unwrap();
+        let mut sq = st.f64("spectrum_q").unwrap();
+        let mut spm = st.f64("precursor_mz").unwrap();
+        let mut sz = st.i32("charge").unwrap();
+        let mut srt = st.f64("observed_rt").unwrap();
+        let mut sscan = st.u32("scan_index").unwrap();
+        let mut sscore = st.f64("score").unwrap();
+
+        let ft = TableFile::open(&fx.frags).unwrap();
+        let mut fcid = ft.u32("candidate_id").unwrap();
+        let mut fmz = ft.f64("mz").unwrap();
+        let mut fpi = ft.f32("predicted_intensity").unwrap();
+        let mut fname = ft.str("name").unwrap();
+
+        for i in 0..20usize {
+            let y3_pos = (0..fcid.len())
+                .find(|&r| fcid[r] == i as u32 && fname[r] == "y3")
+                .unwrap();
+            let decoy_cid = (2 * N_PREC + i) as u32;
+            let pm_d = (spm[i] + 1.4).clamp(405.0, 485.0);
+            let k = (((pm_d - 400.0) / STEP).round() as usize).min(N_STEPS - 1);
+            scid.push(decoy_cid);
+            slabel.push("decoy".to_string());
+            sq.push(0.2);
+            spm.push(pm_d);
+            sz.push(2);
+            srt.push(6.0);
+            sscan.push((6 * N_STEPS + k) as u32);
+            sscore.push(0.5);
+
+            fcid.push(decoy_cid);
+            fmz.push(fmz[y3_pos]);
+            fpi.push(1.0);
+            fname.push("y3".to_string());
+        }
+
+        let seed_path = fx.path(&format!("seed_{tag}.parquet"));
+        let frags_path = fx.path(&format!("frags_{tag}.parquet"));
+        write_table(
+            &seed_path,
+            vec![
+                Col::U32("candidate_id".into(), scid),
+                Col::Str("label".into(), slabel),
+                Col::F64("spectrum_q".into(), sq),
+                Col::F64("precursor_mz".into(), spm),
+                Col::I32("charge".into(), sz),
+                Col::F64("observed_rt".into(), srt),
+                Col::U32("scan_index".into(), sscan),
+                Col::F64("score".into(), sscore),
+            ],
+        )
+        .unwrap();
+        write_table(
+            &frags_path,
+            vec![
+                Col::U32("candidate_id".into(), fcid),
+                Col::F64("mz".into(), fmz),
+                Col::F32("predicted_intensity".into(), fpi),
+                Col::Str("name".into(), fname),
+            ],
+        )
+        .unwrap();
+        (seed_path, frags_path)
+    }
+
+    #[test]
+    fn run_with_lent_ms2_matches_disk_bit_for_bit() {
+        for (tag, for_extract) in [("v1", false), ("v3", true)] {
+            let fx = Fixture::write(&format!("lent_{tag}"), 0.001, for_extract);
+            let (seed, frags) = write_seed_and_frags_with_decoys(&fx, tag);
+            let scans = crate::spectra::load_ms2(&fx.ms2).unwrap();
+            let cal_disk = fx.path(&format!("cal_disk_{tag}.json"));
+            let cal_lent = fx.path(&format!("cal_lent_{tag}.json"));
+            write_fresh_cal(&cal_disk);
+            write_fresh_cal(&cal_lent);
+            run_with_lent_ms2(
+                Q1CalParams {
+                    seed_psms: &seed,
+                    ms2: &fx.ms2,
+                    library_fragments: &frags,
+                    mass_cal: None,
+                    q_max: 0.01,
+                    frag_tol_fallback_ppm: 10.0,
+                    out_cal: &cal_disk,
+                    fragment_decision: true,
+                    deconvolution: true,
+                },
+                None,
+            )
+            .unwrap();
+            run_with_lent_ms2(
+                Q1CalParams {
+                    seed_psms: &seed,
+                    ms2: &fx.ms2,
+                    library_fragments: &frags,
+                    mass_cal: None,
+                    q_max: 0.01,
+                    frag_tol_fallback_ppm: 10.0,
+                    out_cal: &cal_lent,
+                    fragment_decision: true,
+                    deconvolution: true,
+                },
+                Some(&scans),
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(&cal_disk).unwrap(),
+                std::fs::read(&cal_lent).unwrap(),
+                "{tag}: cal.json bytes differ between disk and lent MS2"
+            );
+            let cal: serde_json::Value = mumdia_io::json::read_json(&cal_disk).unwrap();
+            let q = &cal["q1_calibration"];
+            assert_eq!(q["status"], "fitted", "{tag}: {q}");
+            assert_eq!(
+                q["deconvolution"]["rule"], "anchor_minus_decoy",
+                "{tag}: {q}"
+            );
+            assert!(
+                q["fragment_decision"]["tolerances"].is_object(),
+                "{tag}: {q}"
+            );
+        }
+
+        let fx = Fixture::write("lent_blank", 0.5, false);
+        let scans = crate::spectra::load_ms2(&fx.ms2).unwrap();
+        let cal_disk = fx.path("cal_blank_disk.json");
+        let cal_lent = fx.path("cal_blank_lent.json");
+        write_fresh_cal(&cal_disk);
+        write_fresh_cal(&cal_lent);
+        run_with_lent_ms2(
+            Q1CalParams {
+                seed_psms: &fx.seed,
+                ms2: &fx.ms2,
+                library_fragments: &fx.frags,
+                mass_cal: None,
+                q_max: 0.01,
+                frag_tol_fallback_ppm: 10.0,
+                out_cal: &cal_disk,
+                fragment_decision: true,
+                deconvolution: true,
+            },
+            None,
+        )
+        .unwrap();
+        run_with_lent_ms2(
+            Q1CalParams {
+                seed_psms: &fx.seed,
+                ms2: &fx.ms2,
+                library_fragments: &fx.frags,
+                mass_cal: None,
+                q_max: 0.01,
+                frag_tol_fallback_ppm: 10.0,
+                out_cal: &cal_lent,
+                fragment_decision: true,
+                deconvolution: true,
+            },
+            Some(&scans),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&cal_disk).unwrap(),
+            std::fs::read(&cal_lent).unwrap(),
+            "blank run: cal.json bytes differ between disk and lent MS2"
+        );
+        let cal: serde_json::Value = mumdia_io::json::read_json(&cal_disk).unwrap();
+        assert_eq!(cal["q1_calibration"]["status"], "nominal");
+    }
+
+    #[test]
+    fn lent_ms2_rt_reordered_and_gapped_scans_match_disk_bit_for_bit() {
+        use mumdia_io::table::{write_table, Col};
+        let fx = Fixture::write("lent_gap", 0.001, true);
+        let (seed_src, frags) = write_seed_and_frags_with_decoys(&fx, "gap");
+
+        let mt = TableFile::open(&fx.ms2).unwrap();
+        let wt = mt.f64("window_target").unwrap();
+        let wl = mt.f64("window_lower").unwrap();
+        let wu = mt.f64("window_upper").unwrap();
+        let mzs = mt.list_f32("mz").unwrap();
+        let ints = mt.list_f32("intensity").unwrap();
+        let qc = mt.u32("q1_cycle").unwrap();
+        let qs = mt.u32("q1_step").unwrap();
+        let nrows = wt.len();
+        let gapped_si: Vec<u32> = (0..nrows as u32).map(|r| 10 + 2 * r).collect();
+        let rt: Vec<f64> = (0..nrows)
+            .map(|r| {
+                let c = qc[r] as usize;
+                let k = qs[r] as usize;
+                (((N_CYCLES - 1 - c) / 2) * 2) as f64 + 0.001 * (N_STEPS - 1 - k) as f64
+            })
+            .collect();
+        let ms2_gap = fx.path("ms2_gap.parquet");
+        write_table(
+            &ms2_gap,
+            vec![
+                Col::U32("scan_index".into(), gapped_si),
+                Col::F64("rt_seconds".into(), rt),
+                Col::F64("window_target".into(), wt),
+                Col::F64("window_lower".into(), wl),
+                Col::F64("window_upper".into(), wu),
+                Col::LargeListF32("mz".into(), mzs),
+                Col::LargeListF32("intensity".into(), ints),
+                Col::U32("q1_cycle".into(), qc),
+                Col::U32("q1_step".into(), qs),
+            ],
+        )
+        .unwrap();
+
+        let st = TableFile::open(&seed_src).unwrap();
+        let orig_scan = st.u32("scan_index").unwrap();
+        let seed_gap = fx.path("seed_gap.parquet");
+        write_table(
+            &seed_gap,
+            vec![
+                Col::U32("candidate_id".into(), st.u32("candidate_id").unwrap()),
+                Col::Str("label".into(), st.str("label").unwrap()),
+                Col::F64("spectrum_q".into(), st.f64("spectrum_q").unwrap()),
+                Col::F64("precursor_mz".into(), st.f64("precursor_mz").unwrap()),
+                Col::I32("charge".into(), st.i32("charge").unwrap()),
+                Col::F64("observed_rt".into(), st.f64("observed_rt").unwrap()),
+                Col::U32(
+                    "scan_index".into(),
+                    orig_scan.into_iter().map(|r| 10 + 2 * r).collect(),
+                ),
+                Col::F64("score".into(), st.f64("score").unwrap()),
+            ],
+        )
+        .unwrap();
+
+        let sweep = read_sweep(&ms2_gap).unwrap();
+        let scans = crate::spectra::load_ms2(&ms2_gap).unwrap();
+        assert!(
+            scans
+                .iter()
+                .enumerate()
+                .any(|(i, s)| s.scan_index != sweep.scan_index[i]),
+            "expected RT-sorted load_ms2 to differ from Parquet file order"
+        );
+        let rev_scans: Vec<Ms2Scan> = scans.iter().rev().cloned().collect();
+
+        let cal_disk = fx.path("cal_gap_disk.json");
+        let cal_rt = fx.path("cal_gap_rt.json");
+        let cal_rev = fx.path("cal_gap_rev.json");
+        for p in [&cal_disk, &cal_rt, &cal_rev] {
+            write_fresh_cal(p);
+        }
+        run_with_lent_ms2(
+            Q1CalParams {
+                seed_psms: &seed_gap,
+                ms2: &ms2_gap,
+                library_fragments: &frags,
+                mass_cal: None,
+                q_max: 0.01,
+                frag_tol_fallback_ppm: 10.0,
+                out_cal: &cal_disk,
+                fragment_decision: true,
+                deconvolution: true,
+            },
+            None,
+        )
+        .unwrap();
+        run_with_lent_ms2(
+            Q1CalParams {
+                seed_psms: &seed_gap,
+                ms2: &ms2_gap,
+                library_fragments: &frags,
+                mass_cal: None,
+                q_max: 0.01,
+                frag_tol_fallback_ppm: 10.0,
+                out_cal: &cal_rt,
+                fragment_decision: true,
+                deconvolution: true,
+            },
+            Some(&scans),
+        )
+        .unwrap();
+        run_with_lent_ms2(
+            Q1CalParams {
+                seed_psms: &seed_gap,
+                ms2: &ms2_gap,
+                library_fragments: &frags,
+                mass_cal: None,
+                q_max: 0.01,
+                frag_tol_fallback_ppm: 10.0,
+                out_cal: &cal_rev,
+                fragment_decision: true,
+                deconvolution: true,
+            },
+            Some(&rev_scans),
+        )
+        .unwrap();
+        let disk_bytes = std::fs::read(&cal_disk).unwrap();
+        assert_eq!(disk_bytes, std::fs::read(&cal_rt).unwrap());
+        assert_eq!(disk_bytes, std::fs::read(&cal_rev).unwrap());
+
+        assert!(
+            map_lent_rows(&sweep, Ms2View::Scans(&scans[..scans.len() - 1]), &ms2_gap).is_err()
+        );
+        let mut missing = scans.clone();
+        missing[0].scan_index = 999_999;
+        assert!(map_lent_rows(&sweep, Ms2View::Scans(&missing), &ms2_gap).is_err());
+        let mut dup = scans.clone();
+        dup[1].scan_index = dup[0].scan_index;
+        assert!(map_lent_rows(&sweep, Ms2View::Scans(&dup), &ms2_gap).is_err());
+        let mut bad_target = scans.clone();
+        bad_target[0].window.target_mz += 1.0;
+        assert!(map_lent_rows(&sweep, Ms2View::Scans(&bad_target), &ms2_gap).is_err());
+        let mut with_im = scans.clone();
+        with_im[0].im = Some(vec![0.8; with_im[0].peaks.len()]);
+        assert!(map_lent_rows(&sweep, Ms2View::Scans(&with_im), &ms2_gap).is_err());
+    }
+
+    #[test]
+    fn streamed_deconvolution_spans_multi_row_group_and_part_boundaries() {
+        use mumdia_io::table::{Col, TableWriter};
+        let fx = Fixture::write("stream_bound", 0.001, true);
+        let mt = TableFile::open(&fx.ms2).unwrap();
+        let si_all = mt.u32("scan_index").unwrap();
+        let rt_all = mt.f64("rt_seconds").unwrap();
+        let wt_all = mt.f64("window_target").unwrap();
+        let wl_all = mt.f64("window_lower").unwrap();
+        let wu_all = mt.f64("window_upper").unwrap();
+        let mzs_all = mt.list_f32("mz").unwrap();
+        let ints_all = mt.list_f32("intensity").unwrap();
+        let qc_all = mt.u32("q1_cycle").unwrap();
+        let qs_all = mt.u32("q1_step").unwrap();
+
+        // Omit one step inside active cycle 6 so `cell == u32::MAX` is exercised.
+        let keep: Vec<usize> = (0..si_all.len())
+            .filter(|&r| !(qc_all[r] == 6 && qs_all[r] == 30))
+            .collect();
+        let ms2_rg = fx.path("ms2_rg50.parquet");
+        let mut w = TableWriter::new(&ms2_rg).with_row_group_rows(50);
+        for chunk in keep.chunks(50) {
+            w.write_cols(vec![
+                Col::U32(
+                    "scan_index".into(),
+                    chunk.iter().map(|&r| si_all[r]).collect(),
+                ),
+                Col::F64(
+                    "rt_seconds".into(),
+                    chunk.iter().map(|&r| rt_all[r]).collect(),
+                ),
+                Col::F64(
+                    "window_target".into(),
+                    chunk.iter().map(|&r| wt_all[r]).collect(),
+                ),
+                Col::F64(
+                    "window_lower".into(),
+                    chunk.iter().map(|&r| wl_all[r]).collect(),
+                ),
+                Col::F64(
+                    "window_upper".into(),
+                    chunk.iter().map(|&r| wu_all[r]).collect(),
+                ),
+                Col::LargeListF32(
+                    "mz".into(),
+                    chunk.iter().map(|&r| mzs_all[r].clone()).collect(),
+                ),
+                Col::LargeListF32(
+                    "intensity".into(),
+                    chunk.iter().map(|&r| ints_all[r].clone()).collect(),
+                ),
+                Col::U32(
+                    "q1_cycle".into(),
+                    chunk.iter().map(|&r| qc_all[r]).collect(),
+                ),
+                Col::U32("q1_step".into(), chunk.iter().map(|&r| qs_all[r]).collect()),
+            ])
+            .unwrap();
+        }
+        w.close().unwrap();
+
+        let sweep = read_sweep(&ms2_rg).unwrap();
+        let cell = cells(&sweep);
+        assert_eq!(cell[6 * N_STEPS + 30], u32::MAX);
+
+        let st = TableFile::open(&fx.seed).unwrap();
+        let orig_pm = st.f64("precursor_mz").unwrap();
+        let cids: Vec<u32> = (0..120u32).collect();
+        let all_frags = read_all_fragments(&fx.frags, &cids).unwrap();
+        let anchors: Vec<Anchor> = (0..120usize)
+            .map(|i| {
+                let pm = orig_pm[i];
+                let c0 = if (421.0..425.0).contains(&pm) {
+                    6
+                } else {
+                    (i % N_CYCLES) as u32
+                };
+                Anchor {
+                    cid: i as u32,
+                    pm,
+                    z: 2,
+                    rt: 6.0,
+                    c0,
+                }
+            })
+            .collect();
+        let decoys: Vec<Anchor> = (0..36usize)
+            .map(|i| Anchor {
+                cid: i as u32,
+                pm: orig_pm[i] + 1.0,
+                z: 2,
+                rt: 6.0,
+                c0: (i % N_CYCLES) as u32,
+            })
+            .collect();
+        let params = Q1CalParams {
+            seed_psms: &fx.seed,
+            ms2: &ms2_rg,
+            library_fragments: &fx.frags,
+            mass_cal: None,
+            q_max: 0.01,
+            frag_tol_fallback_ppm: 10.0,
+            out_cal: &fx.cal,
+            fragment_decision: false,
+            deconvolution: false,
+        };
+        let nom = nominal(&sweep, anchors.len(), 0, &params);
+        let model = q1frag::model_from_calibration(&nom, false).unwrap();
+        let factor = |_: f64| 1.0;
+
+        let mut rows = Vec::new();
+        let a_plan =
+            deconvolution_plan(&sweep, &cell, &anchors, &all_frags, &model, Some(&mut rows));
+        let d_plan = deconvolution_plan(
+            &sweep,
+            &cell,
+            &decoys,
+            &all_frags[..decoys.len()],
+            &model,
+            Some(&mut rows),
+        );
+        assert!(
+            a_plan
+                .psms
+                .iter()
+                .zip(&a_plan.specs)
+                .any(|(a, &(s0, s1))| a.c0 == 6 && (s0..s1).contains(&30)),
+            "expected at least one cycle-6 anchor to span the missing step 30"
+        );
+        rows.sort_unstable();
+        rows.dedup();
+        let (_, requests, targets) = decision_plan(
+            &sweep,
+            &cell,
+            &anchors[..20],
+            &all_frags[..20],
+            &factor,
+            &model,
+        );
+        let job = DeconvJob::new(
+            &sweep, &cell, &a_plan, &d_plan, &rows, &factor, 10.0, &model,
+        );
+
+        let ref_peaks = crate::spectra::read_ms2_rows(&ms2_rg, &rows).unwrap();
+        let step = q1dec::grid_step(&sweep.step_target);
+        let n_steps = sweep.step_target.len();
+        let eval_ref = |plan: &DeconvPlan<'_>| -> Vec<f64> {
+            let mut bufs = DeconvPsmBufs::default();
+            plan.psms
+                .iter()
+                .zip(&plan.specs)
+                .zip(&plan.frags)
+                .flat_map(|((a, &spec), &fs)| {
+                    eval_deconv_psm(
+                        &sweep,
+                        &cell,
+                        n_steps,
+                        step,
+                        a,
+                        spec,
+                        fs,
+                        |r| {
+                            let idx = rows.binary_search(&r).unwrap();
+                            ScanPeaks::AoS(ref_peaks[idx].as_slice())
+                        },
+                        &factor,
+                        10.0,
+                        &model,
+                        &mut bufs,
+                    )
+                })
+                .collect()
+        };
+        let ref_a = eval_ref(&a_plan);
+        let ref_d = eval_ref(&d_plan);
+        assert!(!ref_a.is_empty() && !ref_d.is_empty());
+
+        let scans = crate::spectra::load_ms2(&ms2_rg).unwrap();
+        let row_to_scan = map_lent_rows(&sweep, Ms2View::Scans(&scans), &ms2_rg).unwrap();
+        let lent = LentMs2 {
+            scans: Ms2View::Scans(&scans),
+            row_to_scan: &row_to_scan,
+        };
+        let lent_matches = gather_matches_lent(lent, &requests, &targets, 10.0);
+        let lent_a =
+            deconvolution_offsets_lent(&sweep, &cell, &a_plan, lent, &factor, 10.0, &model);
+        let lent_d =
+            deconvolution_offsets_lent(&sweep, &cell, &d_plan, lent, &factor, 10.0, &model);
+        assert_vec_bits_eq(&lent_a.1, &ref_a, "lent anchors vs ref");
+        assert_vec_bits_eq(&lent_d.1, &ref_d, "lent decoys vs ref");
+
+        for (max_parts, batch_rows) in [(1usize, 1024usize), (4, 17), (8, 13)] {
+            let res = gather_disk_with(
+                &ms2_rg,
+                &requests,
+                &targets,
+                10.0,
+                Some(&job),
+                max_parts,
+                batch_rows,
+            )
+            .unwrap();
+            assert_eq!(
+                res.matches, lent_matches,
+                "parts={max_parts} batch={batch_rows}"
+            );
+            let off = res.deconv.unwrap();
+            assert_eq!(off.anchors.0, a_plan.psms.len());
+            assert_eq!(off.decoys.0, d_plan.psms.len());
+            assert_vec_bits_eq(
+                &off.anchors.1,
+                &ref_a,
+                &format!("anchors parts={max_parts} batch={batch_rows}"),
+            );
+            assert_vec_bits_eq(
+                &off.decoys.1,
+                &ref_d,
+                &format!("decoys parts={max_parts} batch={batch_rows}"),
+            );
+            if max_parts > 1 {
+                assert!(
+                    res.boundary_cycles > 0,
+                    "expected boundary cycles for max_parts={max_parts}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decoder_caps_dynamic_batch_rows_and_peak_budget_stay_bounded() {
+        for ((threads, chains), want) in [
+            ((1usize, 1usize), 1usize),
+            ((4, 1), 4),
+            ((64, 1), 8),
+            ((128, 1), 8),
+            ((16, 4), 2),
+            ((16, 8), 1),
+            ((16, 16), 1),
+        ] {
+            let got = decode_parts_for(threads, chains);
+            assert_eq!(got, want, "threads={threads} chains={chains}");
+            assert!(
+                (1..=(DECODE_PARTS_MAX / chains).max(1)).contains(&got),
+                "got={got} chains={chains}"
+            );
+        }
+
+        assert_eq!(dynamic_batch_rows(400, 8, 1), 1024);
+        assert_eq!(dynamic_batch_rows(28_000, 8, 1), 299);
+        let ultra = dynamic_batch_rows(400_000, 8, 1);
+        assert!((16..=20).contains(&ultra), "ultra={ultra}");
+        assert_eq!(dynamic_batch_rows(1_000_000, 8, 1), 16);
+        assert_eq!(dynamic_batch_rows(0, 8, 1), 1024);
+        assert_eq!(dynamic_batch_rows(28_000, 8, 2), 149);
+
+        assert_eq!(deconv_max_parts(8, 1, 200, 40_000), 8);
+        assert_eq!(deconv_max_parts(8, 1, 0, 40_000), 8);
+        assert_eq!(deconv_max_parts(8, 1, 200, 0), 8);
+        for chains in [1usize, 2, 4] {
+            let budget = (DECONV_PEAK_BUDGET_BYTES / chains).max(64 << 20);
+            for (max_wanted, bpr) in [(500usize, 100_000usize), (1000, 200_000), (200, 40_000)] {
+                let parts = deconv_max_parts(8, chains, max_wanted, bpr);
+                assert!((1..=8).contains(&parts));
+                if parts > 1 {
+                    assert!(
+                        2 * max_wanted * bpr * parts <= budget,
+                        "chains={chains} wanted={max_wanted} bpr={bpr} parts={parts} budget={budget}"
+                    );
+                }
+            }
+        }
+        assert_eq!(deconv_max_parts(8, 1, 500, 100_000), 2);
+
+        let fx = Fixture::write("footer_est", 0.001, true);
+        let est = ms2_peak_bytes_estimate(&fx.ms2).unwrap();
+        assert!(est.max_rg_bytes_per_row > 16, "{est:?}");
+        assert!(
+            est.avg_peak_bytes_per_row > std::mem::size_of::<Vec<Peak>>(),
+            "{est:?}"
+        );
+        let scans = crate::spectra::load_ms2(&fx.ms2).unwrap();
+        let total_peaks: usize = scans.iter().map(|s| s.peaks.len()).sum();
+        let exact_avg = total_peaks * std::mem::size_of::<Peak>() / scans.len()
+            + std::mem::size_of::<Vec<Peak>>();
+        assert!(
+            est.avg_peak_bytes_per_row >= exact_avg,
+            "est={est:?} exact_avg={exact_avg}"
+        );
+    }
+
+    #[test]
+    fn single_flag_and_empty_plan_modes_match_lent_vs_disk() {
+        use mumdia_io::table::{write_table, Col};
+        let fx = Fixture::write("flags", 0.001, true);
+        let scans = crate::spectra::load_ms2(&fx.ms2).unwrap();
+        assert!(read_all_fragments(&fx.frags, &[]).unwrap().is_empty());
+
+        for (fd, dec) in [(false, false), (true, false), (false, true), (true, true)] {
+            let cal_disk = fx.path(&format!("cal_d_{fd}_{dec}.json"));
+            let cal_lent = fx.path(&format!("cal_l_{fd}_{dec}.json"));
+            write_fresh_cal(&cal_disk);
+            write_fresh_cal(&cal_lent);
+            run_with_lent_ms2(
+                Q1CalParams {
+                    seed_psms: &fx.seed,
+                    ms2: &fx.ms2,
+                    library_fragments: &fx.frags,
+                    mass_cal: None,
+                    q_max: 0.01,
+                    frag_tol_fallback_ppm: 10.0,
+                    out_cal: &cal_disk,
+                    fragment_decision: fd,
+                    deconvolution: dec,
+                },
+                None,
+            )
+            .unwrap();
+            run_with_lent_ms2(
+                Q1CalParams {
+                    seed_psms: &fx.seed,
+                    ms2: &fx.ms2,
+                    library_fragments: &fx.frags,
+                    mass_cal: None,
+                    q_max: 0.01,
+                    frag_tol_fallback_ppm: 10.0,
+                    out_cal: &cal_lent,
+                    fragment_decision: fd,
+                    deconvolution: dec,
+                },
+                Some(&scans),
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(&cal_disk).unwrap(),
+                std::fs::read(&cal_lent).unwrap(),
+                "flags ({fd}, {dec}): cal.json mismatch"
+            );
+        }
+
+        // Anchor with 0 library fragments + 0 decoys.
+        let st = TableFile::open(&fx.seed).unwrap();
+        let mut scid = st.u32("candidate_id").unwrap();
+        let mut slabel = st.str("label").unwrap();
+        let mut sq = st.f64("spectrum_q").unwrap();
+        let mut spm = st.f64("precursor_mz").unwrap();
+        let mut sz = st.i32("charge").unwrap();
+        let mut srt = st.f64("observed_rt").unwrap();
+        let mut sscan = st.u32("scan_index").unwrap();
+        let mut sscore = st.f64("score").unwrap();
+        scid.push((2 * N_PREC + 99) as u32);
+        slabel.push("target".to_string());
+        sq.push(0.001);
+        spm.push(440.0);
+        sz.push(2);
+        srt.push(6.0);
+        sscan.push((6 * N_STEPS + 52) as u32);
+        sscore.push(1.0);
+        let seed_empty_frag = fx.path("seed_empty_frag.parquet");
+        write_table(
+            &seed_empty_frag,
+            vec![
+                Col::U32("candidate_id".into(), scid),
+                Col::Str("label".into(), slabel),
+                Col::F64("spectrum_q".into(), sq),
+                Col::F64("precursor_mz".into(), spm),
+                Col::I32("charge".into(), sz),
+                Col::F64("observed_rt".into(), srt),
+                Col::U32("scan_index".into(), sscan),
+                Col::F64("score".into(), sscore),
+            ],
+        )
+        .unwrap();
+        let cal_disk = fx.path("cal_empty_d.json");
+        let cal_lent = fx.path("cal_empty_l.json");
+        write_fresh_cal(&cal_disk);
+        write_fresh_cal(&cal_lent);
+        run_with_lent_ms2(
+            Q1CalParams {
+                seed_psms: &seed_empty_frag,
+                ms2: &fx.ms2,
+                library_fragments: &fx.frags,
+                mass_cal: None,
+                q_max: 0.01,
+                frag_tol_fallback_ppm: 10.0,
+                out_cal: &cal_disk,
+                fragment_decision: true,
+                deconvolution: true,
+            },
+            None,
+        )
+        .unwrap();
+        run_with_lent_ms2(
+            Q1CalParams {
+                seed_psms: &seed_empty_frag,
+                ms2: &fx.ms2,
+                library_fragments: &fx.frags,
+                mass_cal: None,
+                q_max: 0.01,
+                frag_tol_fallback_ppm: 10.0,
+                out_cal: &cal_lent,
+                fragment_decision: true,
+                deconvolution: true,
+            },
+            Some(&scans),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&cal_disk).unwrap(),
+            std::fs::read(&cal_lent).unwrap(),
+            "empty-fragment anchor + zero decoys: cal.json mismatch"
+        );
+    }
+
+    #[test]
+    fn run_with_lent_ms2_run_matches_lent_scans_and_disk_bit_for_bit() {
+        use mumdia_io::table::{write_table, Col};
+
+        fn assert_matches(
+            tag: &str,
+            fx: &Fixture,
+            seed: &str,
+            ms2: &str,
+            frags: &str,
+            scans: &[Ms2Scan],
+            ms2_run: &Ms2Run,
+        ) {
+            let cal_disk = fx.path(&format!("cal_{tag}_disk.json"));
+            let cal_scans = fx.path(&format!("cal_{tag}_scans.json"));
+            let cal_run = fx.path(&format!("cal_{tag}_run.json"));
+            for p in [&cal_disk, &cal_scans, &cal_run] {
+                write_fresh_cal(p);
+            }
+            run(Q1CalParams {
+                seed_psms: seed,
+                ms2,
+                library_fragments: frags,
+                mass_cal: None,
+                q_max: 0.01,
+                frag_tol_fallback_ppm: 10.0,
+                out_cal: &cal_disk,
+                fragment_decision: true,
+                deconvolution: true,
+            })
+            .unwrap();
+            run_with_lent_ms2(
+                Q1CalParams {
+                    seed_psms: seed,
+                    ms2,
+                    library_fragments: frags,
+                    mass_cal: None,
+                    q_max: 0.01,
+                    frag_tol_fallback_ppm: 10.0,
+                    out_cal: &cal_scans,
+                    fragment_decision: true,
+                    deconvolution: true,
+                },
+                Some(scans),
+            )
+            .unwrap();
+            run_with_lent_ms2_run(
+                Q1CalParams {
+                    seed_psms: seed,
+                    ms2,
+                    library_fragments: frags,
+                    mass_cal: None,
+                    q_max: 0.01,
+                    frag_tol_fallback_ppm: 10.0,
+                    out_cal: &cal_run,
+                    fragment_decision: true,
+                    deconvolution: true,
+                },
+                Some(ms2_run),
+            )
+            .unwrap();
+            let disk_bytes = std::fs::read(&cal_disk).unwrap();
+            let scans_bytes = std::fs::read(&cal_scans).unwrap();
+            let run_bytes = std::fs::read(&cal_run).unwrap();
+            assert_eq!(
+                disk_bytes, scans_bytes,
+                "{tag}: cal.json differs between disk and lent Ms2Scan slice"
+            );
+            assert_eq!(
+                disk_bytes, run_bytes,
+                "{tag}: cal.json differs between disk and lent Ms2Run"
+            );
+            assert_eq!(
+                scans_bytes, run_bytes,
+                "{tag}: cal.json differs between lent Ms2Scan slice and lent Ms2Run"
+            );
+            let cal: serde_json::Value = mumdia_io::json::read_json(&cal_run).unwrap();
+            let q = &cal["q1_calibration"];
+            assert_eq!(q["status"], "fitted", "{tag}: {q}");
+            assert_eq!(
+                q["deconvolution"]["rule"], "anchor_minus_decoy",
+                "{tag}: {q}"
+            );
+            assert!(
+                q["fragment_decision"]["tolerances"].is_object(),
+                "{tag}: {q}"
+            );
+        }
+
+        // File-order run (exercises `map_lent_rows` fast path).
+        let fx = Fixture::write("lent_run", 0.001, true);
+        let (seed, frags) = write_seed_and_frags_with_decoys(&fx, "run");
+        let sweep = read_sweep(&fx.ms2).unwrap();
+        let scans = crate::spectra::load_ms2(&fx.ms2).unwrap();
+        assert!(
+            scans
+                .iter()
+                .zip(&sweep.scan_index)
+                .all(|(s, &idx)| s.scan_index == idx),
+            "expected file-order fixture to stay in Parquet row order"
+        );
+        let ms2_run = Ms2Run::from_scans(&scans);
+        assert_matches("file", &fx, &seed, &fx.ms2, &frags, &scans, &ms2_run);
+
+        // RT-permuted and gapped run (exercises `map_lent_rows` general path).
+        let mt = TableFile::open(&fx.ms2).unwrap();
+        let wt = mt.f64("window_target").unwrap();
+        let wl = mt.f64("window_lower").unwrap();
+        let wu = mt.f64("window_upper").unwrap();
+        let mzs = mt.list_f32("mz").unwrap();
+        let ints = mt.list_f32("intensity").unwrap();
+        let qc = mt.u32("q1_cycle").unwrap();
+        let qs = mt.u32("q1_step").unwrap();
+        let nrows = wt.len();
+        let gapped_si: Vec<u32> = (0..nrows as u32).map(|r| 10 + 2 * r).collect();
+        let rt: Vec<f64> = (0..nrows)
+            .map(|r| {
+                let c = qc[r] as usize;
+                let k = qs[r] as usize;
+                (((N_CYCLES - 1 - c) / 2) * 2) as f64 + 0.001 * (N_STEPS - 1 - k) as f64
+            })
+            .collect();
+        let ms2_gap = fx.path("ms2_run_gap.parquet");
+        write_table(
+            &ms2_gap,
+            vec![
+                Col::U32("scan_index".into(), gapped_si),
+                Col::F64("rt_seconds".into(), rt),
+                Col::F64("window_target".into(), wt),
+                Col::F64("window_lower".into(), wl),
+                Col::F64("window_upper".into(), wu),
+                Col::LargeListF32("mz".into(), mzs),
+                Col::LargeListF32("intensity".into(), ints),
+                Col::U32("q1_cycle".into(), qc),
+                Col::U32("q1_step".into(), qs),
+            ],
+        )
+        .unwrap();
+
+        let st = TableFile::open(&seed).unwrap();
+        let orig_scan = st.u32("scan_index").unwrap();
+        let seed_gap = fx.path("seed_run_gap.parquet");
+        write_table(
+            &seed_gap,
+            vec![
+                Col::U32("candidate_id".into(), st.u32("candidate_id").unwrap()),
+                Col::Str("label".into(), st.str("label").unwrap()),
+                Col::F64("spectrum_q".into(), st.f64("spectrum_q").unwrap()),
+                Col::F64("precursor_mz".into(), st.f64("precursor_mz").unwrap()),
+                Col::I32("charge".into(), st.i32("charge").unwrap()),
+                Col::F64("observed_rt".into(), st.f64("observed_rt").unwrap()),
+                Col::U32(
+                    "scan_index".into(),
+                    orig_scan.into_iter().map(|r| 10 + 2 * r).collect(),
+                ),
+                Col::F64("score".into(), st.f64("score").unwrap()),
+            ],
+        )
+        .unwrap();
+
+        let sweep_gap = read_sweep(&ms2_gap).unwrap();
+        let scans_gap = crate::spectra::load_ms2(&ms2_gap).unwrap();
+        assert!(
+            scans_gap
+                .iter()
+                .zip(&sweep_gap.scan_index)
+                .any(|(s, &idx)| s.scan_index != idx),
+            "expected RT-sorted load_ms2 to differ from Parquet file order"
+        );
+        let run_gap = Ms2Run::from_scans(&scans_gap);
+        assert_matches(
+            "perm", &fx, &seed_gap, &ms2_gap, &frags, &scans_gap, &run_gap,
+        );
+
+        let short_run = Ms2Run::from_scans(&scans_gap[..scans_gap.len() - 1]);
+        assert!(map_lent_rows(&sweep_gap, Ms2View::Run(&short_run), &ms2_gap).is_err());
+        let mut with_im = scans_gap.clone();
+        with_im[0].im = Some(vec![0.8; with_im[0].peaks.len()]);
+        let run_with_im = Ms2Run::from_scans(&with_im);
+        assert!(map_lent_rows(&sweep_gap, Ms2View::Run(&run_with_im), &ms2_gap).is_err());
+    }
+
+    #[test]
+    fn read_all_fragments_prunes_rgs_handles_sparse_u32_max_dict_and_plain() {
+        use mumdia_io::table::{Col, TableWriter};
+        let fx = Fixture::write("frag_prune", 0.001, false);
+
+        // Verify CidSlotMap against a naive linear lookup on duplicate, 0, boundary, and u32::MAX keys.
+        let sample_cids = vec![150u32, 0, 150, u32::MAX, 42, u32::MAX - 1, 0, 42];
+        let (slot_map, again) = CidSlotMap::build(&sample_cids).unwrap();
+        let mut expected_again = Vec::new();
+        for (i, &c) in sample_cids.iter().enumerate() {
+            let first = sample_cids.iter().position(|&x| x == c).unwrap();
+            if first != i {
+                expected_again.push((i, first as u32));
+            }
+        }
+        assert_eq!(again, expected_again);
+        for probe in [
+            0u32,
+            1,
+            41,
+            42,
+            150,
+            151,
+            u32::MAX - 2,
+            u32::MAX - 1,
+            u32::MAX,
+        ] {
+            let want = sample_cids
+                .iter()
+                .position(|&x| x == probe)
+                .map_or(u32::MAX, |p| p as u32);
+            assert_eq!(slot_map.get(probe), want, "probe={probe}");
+        }
+
+        // 4 row groups x 20 rows:
+        // RG 0: unwanted 10..19 (pruned by footer row_group_stats).
+        // RG 1: [100, 200] brackets wanted 150 with zero actual rows (skipped by candidate_id-first).
+        // RG 2: matches for 150 and u32::MAX plus unwanted 500.
+        // RG 3: matches for 0 and u32::MAX (verifies multi-RG ordering and cid == 0).
+        let lib_path = fx.path("lib_rgs.parquet");
+        let mut w = TableWriter::new(&lib_path).with_row_group_rows(20);
+        // RG 0
+        w.write_cols(vec![
+            Col::U32("candidate_id".into(), (10..30).collect()),
+            Col::F64("mz".into(), (0..20).map(|i| 100.0 + i as f64).collect()),
+            Col::F64("predicted_intensity".into(), vec![0.5; 20]),
+            Col::Str("name".into(), vec!["y1".to_string(); 20]),
+        ])
+        .unwrap();
+        // RG 1
+        let rg1_cids: Vec<u32> = (0..20).map(|i| if i < 10 { 100 } else { 200 }).collect();
+        w.write_cols(vec![
+            Col::U32("candidate_id".into(), rg1_cids),
+            Col::F64("mz".into(), vec![200.0; 20]),
+            Col::F64("predicted_intensity".into(), vec![0.2; 20]),
+            Col::Str("name".into(), vec!["y2".to_string(); 20]),
+        ])
+        .unwrap();
+        // RG 2
+        let mut rg2_cids = vec![500u32; 20];
+        let mut rg2_mz = vec![999.0f64; 20];
+        let mut rg2_pi = vec![0.01f64; 20];
+        let mut rg2_name = vec!["b1".to_string(); 20];
+        let rg2_entries = [
+            (2usize, 150u32, 301.0f64, 0.9f64, "y7^2"),
+            (5, 150, 302.0, 0.8, "b3^3"),
+            (8, 150, 303.0, 0.7, "y4"),
+            (11, 150, 304.0, 0.6, "y5^0"),
+            (14, u32::MAX, 401.0, 0.5, "y6^2"),
+            (17, u32::MAX, 402.0, 0.4, "b2"),
+        ];
+        for (pos, cid, mz, pi, name) in rg2_entries {
+            rg2_cids[pos] = cid;
+            rg2_mz[pos] = mz;
+            rg2_pi[pos] = pi;
+            rg2_name[pos] = name.to_string();
+        }
+        w.write_cols(vec![
+            Col::U32("candidate_id".into(), rg2_cids),
+            Col::F64("mz".into(), rg2_mz),
+            Col::F64("predicted_intensity".into(), rg2_pi),
+            Col::Str("name".into(), rg2_name),
+        ])
+        .unwrap();
+        // RG 3
+        let mut rg3_cids = vec![700u32; 20];
+        let mut rg3_mz = vec![888.0f64; 20];
+        let mut rg3_pi = vec![0.05f64; 20];
+        let mut rg3_name = vec!["y3".to_string(); 20];
+        rg3_cids[3] = 0;
+        rg3_mz[3] = 501.0;
+        rg3_pi[3] = 0.3;
+        rg3_name[3] = "b4^2".to_string();
+        rg3_cids[12] = u32::MAX;
+        rg3_mz[12] = 403.0;
+        rg3_pi[12] = 0.25;
+        rg3_name[12] = "y8".to_string();
+        w.write_cols(vec![
+            Col::U32("candidate_id".into(), rg3_cids),
+            Col::F64("mz".into(), rg3_mz),
+            Col::F64("predicted_intensity".into(), rg3_pi),
+            Col::Str("name".into(), rg3_name),
+        ])
+        .unwrap();
+        w.close().unwrap();
+
+        let got = read_all_fragments(&lib_path, &[150, 0, 150, u32::MAX, 9999]).unwrap();
+        assert_eq!(got.len(), 5);
+        assert_eq!(
+            got[0],
+            vec![
+                (301.0, 0.9, 2),
+                (302.0, 0.8, 3),
+                (303.0, 0.7, 1),
+                (304.0, 0.6, 1),
+            ]
+        );
+        assert_eq!(got[1], vec![(501.0, 0.3, 2)]);
+        assert_eq!(got[2], got[0]);
+        assert_eq!(
+            got[3],
+            vec![(401.0, 0.5, 2), (402.0, 0.4, 1), (403.0, 0.25, 1)]
+        );
+        assert!(got[4].is_empty());
+
+        // f32 mz/predicted_intensity with nulls (-> NaN) and missing `name` column (-> z = 1).
+        let f32_path = fx.path("lib_f32_noname.parquet");
+        let mut wf = TableWriter::new(&f32_path).with_row_group_rows(4);
+        wf.write_cols(vec![
+            Col::U32("candidate_id".into(), vec![5, 5, 6, 6]),
+            Col::OptF32(
+                "mz".into(),
+                vec![Some(100.5), None, Some(200.0), Some(201.0)],
+            ),
+            Col::OptF32(
+                "predicted_intensity".into(),
+                vec![Some(0.75), Some(0.25), None, Some(0.5)],
+            ),
+        ])
+        .unwrap();
+        wf.close().unwrap();
+        let gf = read_all_fragments(&f32_path, &[5, 6]).unwrap();
+        assert_eq!(gf[0].len(), 2);
+        assert_eq!(gf[0][0], (100.5, 0.75, 1));
+        assert!(gf[0][1].0.is_nan());
+        assert_eq!(gf[0][1].1, 0.25);
+        assert_eq!(gf[0][1].2, 1);
+        assert_eq!(gf[1][0].0, 200.0);
+        assert!(gf[1][0].1.is_nan());
+
+        // Null `name` on a matching row must error; null `name` only on non-matching row is skipped.
+        let null_name_path = fx.path("lib_null_name.parquet");
+        let mut wn = TableWriter::new(&null_name_path).with_row_group_rows(4);
+        wn.write_cols(vec![
+            Col::U32("candidate_id".into(), vec![7, 8, 8, 9]),
+            Col::F64("mz".into(), vec![100.0, 200.0, 201.0, 300.0]),
+            Col::F64("predicted_intensity".into(), vec![0.5, 0.5, 0.5, 0.5]),
+            Col::OptStr(
+                "name".into(),
+                vec![
+                    Some("y1".into()),
+                    None,
+                    Some("y2^2".into()),
+                    Some("y3".into()),
+                ],
+            ),
+        ])
+        .unwrap();
+        wn.close().unwrap();
+        assert!(read_all_fragments(&null_name_path, &[8]).is_err());
+        let ok_nonmatch = read_all_fragments(&null_name_path, &[7, 9]).unwrap();
+        assert_eq!(
+            ok_nonmatch,
+            vec![vec![(100.0, 0.5, 1)], vec![(300.0, 0.5, 1)]]
+        );
+    }
+
+    /// Reference `Data::fit_offset` matching the pre-`ZTS-19` 2-pass `Loess::fit_robust` loop.
+    fn fit_offset_legacy_ref(d: &Data, terms: &[Term], start: &Offset, h: f64, e: f64) -> Offset {
+        let k = d.profiles.len().div_ceil(LOESS_PROFILES).max(1);
+        let mut off = Offset {
+            terms: terms
+                .iter()
+                .map(|&t| {
+                    start.terms.iter().find(|x| x.0 == t).cloned().unwrap_or((
+                        t,
+                        Vec::new(),
+                        Vec::new(),
+                    ))
+                })
+                .collect(),
+        };
+        for _ in 0..2 {
+            let r = d.residuals_every(&|a, p| off.at(a, p), h, e, k);
+            let rows: Vec<(usize, f64)> = r
+                .iter()
+                .enumerate()
+                .filter_map(|(j, x)| x.map(|v| (j * k, v)))
+                .collect();
+            let at = |i: usize| -> (&Anchor, &Profile) {
+                let p = &d.profiles[i];
+                (&d.anchors[p.anchor as usize], p)
+            };
+            let target: Vec<f64> = rows
+                .iter()
+                .map(|&(i, v)| {
+                    let (a, p) = at(i);
+                    off.at(a, p) - v
+                })
+                .collect();
+            for _ in 0..2 {
+                for ti in 0..off.terms.len() {
+                    let t = off.terms[ti].0;
+                    let xs: Vec<f64> = rows
+                        .iter()
+                        .map(|&(i, _)| {
+                            let (a, p) = at(i);
+                            var(t, a, p)
+                        })
+                        .collect();
+                    let ys: Vec<f64> = rows
+                        .iter()
+                        .zip(&target)
+                        .map(|(&(i, _), &y)| {
+                            let (a, p) = at(i);
+                            let others: f64 = off
+                                .terms
+                                .iter()
+                                .enumerate()
+                                .filter(|(j, _)| *j != ti)
+                                .map(|(_, (tt, g, v))| interp_held(g, v, var(*tt, a, p)))
+                                .sum();
+                            y - others
+                        })
+                        .collect();
+                    let (g, mut v) = smooth(&xs, &ys);
+                    if ti > 0 {
+                        let mean = xs.iter().map(|&x| interp_held(&g, &v, x)).sum::<f64>()
+                            / xs.len().max(1) as f64;
+                        for x in v.iter_mut() {
+                            *x -= mean;
+                        }
+                    }
+                    off.terms[ti] = (t, g, v);
+                }
+            }
+        }
+        off
+    }
+
+    #[test]
+    fn fit_offset_single_term_skip_and_presorted_match_legacy_bits() {
+        let fx = Fixture::write("fit_off_bits", 0.001, false);
+        let sweep = read_sweep(&fx.ms2).unwrap();
+        let anchors = read_anchors(&read_seed(&fx.seed).unwrap(), &sweep, 0.01);
+        let cids: Vec<u32> = anchors.iter().map(|a| a.cid).collect();
+        let all = read_all_fragments(&fx.frags, &cids).unwrap();
+        let frags = strongest_fragments(&all);
+        let factor = |_: f64| 1.0;
+        let (step_t, profiles) =
+            read_profiles(&fx.ms2, &sweep, None, &anchors, &frags, &factor, 10.0).unwrap();
+        let d = Data {
+            anchors: &anchors,
+            step_t: &step_t,
+            profiles: &profiles,
+        };
+        let empty = Data {
+            anchors: &[],
+            step_t: &[],
+            profiles: &[],
+        };
+        let term_sets: &[&[Term]] = &[
+            &[Term::PrecursorMz],
+            &[Term::PrecursorMz, Term::FragmentMz],
+            &[Term::PrecursorMz, Term::FragmentMz, Term::Rt],
+        ];
+        for (name, data) in [("fixture", &d), ("empty", &empty)] {
+            let mut prev_got = Offset::default();
+            let mut prev_want = Offset::default();
+            for &terms in term_sets {
+                let got = data.fit_offset(terms, &prev_got, HW, STEP);
+                let want = fit_offset_legacy_ref(data, terms, &prev_want, HW, STEP);
+                assert_eq!(got.terms.len(), want.terms.len(), "{name} {terms:?}");
+                for ((gt, gg, gv), (wt, wg, wv)) in got.terms.iter().zip(&want.terms) {
+                    assert_eq!(gt, wt, "{name} {terms:?}");
+                    assert_vec_bits_eq(gg, wg, &format!("{name} {terms:?} grid {gt:?}"));
+                    assert_vec_bits_eq(gv, wv, &format!("{name} {terms:?} offset {gt:?}"));
+                }
+                let sd_got = data.spread(&got, HW, STEP);
+                let sd_want = data.spread(&want, HW, STEP);
+                assert_eq!(sd_got.to_bits(), sd_want.to_bits(), "{name} {terms:?} sd");
+                prev_got = got;
+                prev_want = want;
+            }
+        }
+    }
+
+    /// Reference `eval_deconv_psm` using `q1dec::annotate_run_views` directly.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_deconv_psm_ref<'a>(
+        sweep: &Sweep,
+        cell: &[u32],
+        n_steps: usize,
+        step: f64,
+        a: &Anchor,
+        (s0, s1): (usize, usize),
+        fs: &[DecisionFrag],
+        mut peaks_of: impl FnMut(u32) -> ScanPeaks<'a>,
+        factor: &(dyn Fn(f64) -> f64 + Sync),
+        tol_ppm: f64,
+        model: &mumdia_core::config::Q1FragModel,
+    ) -> Vec<f64> {
+        let rr: Vec<u32> = (s0..s1)
+            .map(|s| cell[a.c0 as usize * n_steps + s])
+            .collect();
+        let pk: Vec<ScanPeaks<'a>> = rr
+            .iter()
+            .map(|&r| {
+                if r == u32::MAX {
+                    ScanPeaks::AoS(&[])
+                } else {
+                    peaks_of(r)
+                }
+            })
+            .collect();
+        let t = &sweep.step_target[s0..s1];
+        let off = q1dec::annotate_run_views(&pk, t, step, tol_ppm);
+        let cf: Vec<f64> = fs
+            .iter()
+            .map(|f| q1dec::fragment_centre(model, a.pm, a.z, f.0, f.2, a.rt))
+            .collect();
+        let mut d = Vec::new();
+        for (si, &r) in rr.iter().enumerate() {
+            if r == u32::MAX || (t[si] - a.pm).abs() > sweep.half_width {
+                continue;
+            }
+            for (f, c) in fs.iter().zip(&cf) {
+                let target = f.0 * factor(f.0);
+                if let Some(j) = pk[si].nearest_peak(target, tol_ppm) {
+                    let cen = t[si] + off[si][j] as f64 / q1dec::UNITS_PER_STEP * step;
+                    d.push((cen - c) / step);
+                }
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn eval_deconv_psm_on_demand_matches_annotate_run_views_ref_bits() {
+        let fx = Fixture::write("deconv_ref_bits", 0.001, true);
+        let (seed, frags_path) = write_seed_and_frags_with_decoys(&fx, "ref");
+        let sweep = read_sweep(&fx.ms2).unwrap();
+        let cell = cells(&sweep);
+        let scans = crate::spectra::load_ms2(&fx.ms2).unwrap();
+        let row_to_scan = map_lent_rows(&sweep, Ms2View::Scans(&scans), &fx.ms2).unwrap();
+        let lent = LentMs2 {
+            scans: Ms2View::Scans(&scans),
+            row_to_scan: &row_to_scan,
+        };
+        let seed_data = read_seed(&seed).unwrap();
+        let anchors = read_anchors(&seed_data, &sweep, 0.01);
+        let decoys = read_decoys(&seed_data, &sweep, q1dec::LEARN_ANCHORS);
+        let mut cids: Vec<u32> = anchors.iter().map(|a| a.cid).collect();
+        cids.extend(decoys.iter().map(|a| a.cid));
+        let all_frags = read_all_fragments(&frags_path, &cids).unwrap();
+        let (a_frags, d_frags) = all_frags.split_at(anchors.len());
+        let nom = nominal(&sweep, anchors.len(), 0, &fx.params());
+        let model = q1frag::model_from_calibration(&nom, false).unwrap();
+        let factor = |mz: f64| 1.0 + 1e-6 * (mz - 500.0);
+        let mut rows = Vec::new();
+        let a_plan = deconvolution_plan(&sweep, &cell, &anchors, a_frags, &model, Some(&mut rows));
+        let d_plan = deconvolution_plan(&sweep, &cell, &decoys, d_frags, &model, Some(&mut rows));
+        rows.sort_unstable();
+        rows.dedup();
+        let n_steps = sweep.step_target.len();
+        let step = q1dec::grid_step(&sweep.step_target);
+
+        let eval_ref_lent = |plan: &DeconvPlan<'_>| -> Vec<f64> {
+            plan.psms
+                .iter()
+                .zip(&plan.specs)
+                .zip(&plan.frags)
+                .flat_map(|((a, &spec), &fs)| {
+                    eval_deconv_psm_ref(
+                        &sweep,
+                        &cell,
+                        n_steps,
+                        step,
+                        a,
+                        spec,
+                        fs,
+                        |r| lent.peaks(r),
+                        &factor,
+                        10.0,
+                        &model,
+                    )
+                })
+                .collect()
+        };
+        let ref_a = eval_ref_lent(&a_plan);
+        let ref_d = eval_ref_lent(&d_plan);
+        let lent_a =
+            deconvolution_offsets_lent(&sweep, &cell, &a_plan, lent, &factor, 10.0, &model);
+        let lent_d =
+            deconvolution_offsets_lent(&sweep, &cell, &d_plan, lent, &factor, 10.0, &model);
+        assert_vec_bits_eq(&lent_a.1, &ref_a, "lent anchors vs annotate_run_views ref");
+        assert_vec_bits_eq(&lent_d.1, &ref_d, "lent decoys vs annotate_run_views ref");
+
+        // Also assert the disk `DeconvJob` path matches `eval_deconv_psm_ref` bit-for-bit.
+        let job = DeconvJob::new(
+            &sweep, &cell, &a_plan, &d_plan, &rows, &factor, 10.0, &model,
+        );
+        let disk_res = gather_disk_with(&fx.ms2, &[], &[], 10.0, Some(&job), 4, 17).unwrap();
+        let disk_off = disk_res.deconv.unwrap();
+        assert_vec_bits_eq(
+            &disk_off.anchors.1,
+            &ref_a,
+            "disk anchors vs annotate_run_views ref",
+        );
+        assert_vec_bits_eq(
+            &disk_off.decoys.1,
+            &ref_d,
+            "disk decoys vs annotate_run_views ref",
+        );
+
+        // Halo-truncation case: peak at s0 - 1 outside window [1..6) must NOT leak into centroids.
+        let halo_step = 0.76;
+        let prof = [100.0f32, 7.0, 4.0, 20.0, 30.0, 50.0];
+        let step_target: Vec<f64> = (0..prof.len())
+            .map(|s| 500.0 + s as f64 * halo_step)
+            .collect();
+        let halo_sweep = Sweep {
+            scan_index: (0..prof.len() as u32).collect(),
+            target: step_target.clone(),
+            cycle_start: vec![0, prof.len()],
+            row_cycle: vec![0; prof.len()],
+            step_mz: halo_step,
+            half_width: 2.5,
+            recorded: true,
+            step_target,
+            row_step: (0..prof.len() as u32).collect(),
+        };
+        let halo_cell: Vec<u32> = (0..prof.len() as u32).collect();
+        let halo_peaks: Vec<Vec<Peak>> = prof
+            .iter()
+            .map(|&inten| {
+                vec![Peak {
+                    mz: 450.0,
+                    intensity: inten,
+                }]
+            })
+            .collect();
+        let halo_anchor = Anchor {
+            cid: 0,
+            pm: 502.5,
+            z: 2,
+            rt: 1.0,
+            c0: 0,
+        };
+        let halo_frags: &[DecisionFrag] = &[(450.0, 1.0, 1)];
+        let halo_model = mumdia_core::config::Q1FragModel {
+            step_mz: halo_step,
+            half_width_mz: 2.5,
+            edge_width_mz: halo_step,
+            offset_terms: Vec::new(),
+            tolerances: Default::default(),
+        };
+        let mut bufs = DeconvPsmBufs::default();
+        let unit = |_: f64| 1.0;
+        let got_halo = eval_deconv_psm(
+            &halo_sweep,
+            &halo_cell,
+            prof.len(),
+            halo_step,
+            &halo_anchor,
+            (1, prof.len()),
+            halo_frags,
+            |r| ScanPeaks::AoS(halo_peaks[r as usize].as_slice()),
+            &unit,
+            20.0,
+            &halo_model,
+            &mut bufs,
+        );
+        let want_halo = eval_deconv_psm_ref(
+            &halo_sweep,
+            &halo_cell,
+            prof.len(),
+            halo_step,
+            &halo_anchor,
+            (1, prof.len()),
+            halo_frags,
+            |r| ScanPeaks::AoS(halo_peaks[r as usize].as_slice()),
+            &unit,
+            20.0,
+            &halo_model,
+        );
+        assert!(!want_halo.is_empty());
+        assert_vec_bits_eq(&got_halo, &want_halo, "halo truncated window vs ref");
+
+        // Empty-fragment, empty-window, and 0-match PSMs.
+        assert!(eval_deconv_psm(
+            &halo_sweep,
+            &halo_cell,
+            prof.len(),
+            halo_step,
+            &halo_anchor,
+            (1, prof.len()),
+            &[],
+            |r| ScanPeaks::AoS(halo_peaks[r as usize].as_slice()),
+            &unit,
+            20.0,
+            &halo_model,
+            &mut bufs,
+        )
+        .is_empty());
+        assert!(eval_deconv_psm(
+            &halo_sweep,
+            &halo_cell,
+            prof.len(),
+            halo_step,
+            &halo_anchor,
+            (2, 2),
+            halo_frags,
+            |r| ScanPeaks::AoS(halo_peaks[r as usize].as_slice()),
+            &unit,
+            20.0,
+            &halo_model,
+            &mut bufs,
+        )
+        .is_empty());
+        assert!(eval_deconv_psm(
+            &halo_sweep,
+            &halo_cell,
+            prof.len(),
+            halo_step,
+            &halo_anchor,
+            (1, prof.len()),
+            &[(999.0, 1.0, 1)],
+            |r| ScanPeaks::AoS(halo_peaks[r as usize].as_slice()),
+            &unit,
+            20.0,
+            &halo_model,
+            &mut bufs,
+        )
+        .is_empty());
     }
 }

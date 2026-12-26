@@ -29,20 +29,24 @@
 //!    localisation rates over the consensus peaks.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::time::Instant;
 
 use anyhow::{bail, Result};
+use arrow::array::{Array, Float64Array, UInt32Array};
 use mumdia_core::config::LocaliseConfig;
 use mumdia_core::schema::artifact;
 use mumdia_io::report::{ArtifactReport, Written};
-use mumdia_io::table::{write_table_hashed, Col, TableFile};
+use mumdia_io::table::{
+    require_no_nulls, write_table_chunked_hashed, Col, StrBatch, TableFile, WRITE_TABLE_CHUNK_ROWS,
+};
 use serde_json::json;
 use tracing::info;
 
 use super::{
-    analyse, calibrate, call_status, finish, flr_of, hypotheses, im_apart, model, placement_ratio,
-    rates_at, share, site_string, status, write, LocaliseParams, LocaliseSummary, RunAnalysis,
-    Temperature,
+    analyse, calibrate, call_status, finish, flr_of, hypotheses, hypothesis_text_flat, im_apart,
+    model, placement_ratio, rates_at, share, site_string_u16, status, str_batch_value, write,
+    write_deferred, CombineRun, DeferredRun, LocaliseParams, LocaliseSummary, Temperature,
 };
 
 /// Inputs of [`run_experiment`].
@@ -94,28 +98,181 @@ pub fn run_experiment(p: ExperimentLocaliseParams) -> Result<ExperimentLocaliseS
         bail!("localise: an experiment needs at least one run");
     };
     let cfg = first.cfg;
-    let mut analyses: Vec<RunAnalysis> = Vec::with_capacity(p.runs.len());
-    let mut proteins = None;
-    for r in &p.runs {
-        info!(scored = r.scored, "localise: reading the evidence of a run");
-        analyses.push(analyse(r, &mut proteins)?);
-    }
-    let temp = match cfg.fixed_temperature() {
-        Some(t) => Temperature::fixed(t),
-        None => {
-            let refs: Vec<&RunAnalysis> = analyses.iter().collect();
-            calibrate::fit_runs(&refs, 1.0)
-        }
-    };
-    let mut runs = Vec::with_capacity(analyses.len());
-    for (a, r) in analyses.iter_mut().zip(&p.runs) {
-        finish(a, cfg, temp.value);
+    let need_combine = p.out.is_some() && cfg.combine_runs && p.runs.len() > 1;
+
+    // Fast Path A1: single run (never re-reads scored.parquet, never combines).
+    if p.runs.len() == 1 {
+        let mut a = analyse(&p.runs[0], &std::sync::Mutex::new(None))?;
+        let temp = match cfg.fixed_temperature() {
+            Some(t) => Temperature::fixed(t),
+            None => calibrate::fit_runs(&[&a], 1.0),
+        };
+        finish(&mut a, cfg, temp.value);
         let ms = a.analyse_ms;
-        runs.push(write(a, r, &temp, ms)?);
+        let summary = write(&a, &p.runs[0], &temp, ms)?;
+        return Ok(ExperimentLocaliseSummary {
+            runs: vec![summary],
+            temperature: temp.value,
+            combined: None,
+        });
     }
+
+    let threads = rayon::current_num_threads().max(1);
+    let base_plan = crate::sched::resolve_for_host(0, p.runs.len(), threads);
+
+    let (temp, runs, combine_runs) = if let Some(t) = cfg.fixed_temperature() {
+        // Fast Path A2: fixed temperature (stream runs bounded by measured peak, never re-reads
+        // scored.parquet). Note: if run 0 is RT-sorted and a later run is unsorted (rare
+        // fallback to `load_ms2`), `run_first_alone` could underestimate that run's peak.
+        let temp = Temperature::fixed(t);
+        let proteins = std::sync::Mutex::new(None);
+        let run_one = |r: &LocaliseParams| -> Result<(LocaliseSummary, Option<CombineRun>)> {
+            info!(scored = r.scored, "localise: reading the evidence of a run");
+            let mut a = analyse(r, &proteins)?;
+            finish(&mut a, cfg, temp.value);
+            let ms = a.analyse_ms;
+            let summary = write(&a, r, &temp, ms)?;
+            let comb = need_combine.then(|| a.into_combine_run());
+            Ok((summary, comb))
+        };
+        let pairs = crate::sched::run_first_alone(
+            base_plan,
+            threads,
+            "localise",
+            "localise",
+            &p.runs,
+            run_one,
+            |plan, rest| plan.map_pooled(rest, run_one),
+        )?;
+        drop(proteins);
+        let mut runs = Vec::with_capacity(pairs.len());
+        let mut combine_runs = if need_combine {
+            Vec::with_capacity(pairs.len())
+        } else {
+            Vec::new()
+        };
+        for (summary, comb) in pairs {
+            runs.push(summary);
+            if let Some(c) = comb {
+                combine_runs.push(c);
+            }
+        }
+        (temp, runs, combine_runs)
+    } else {
+        // Streaming Auto-Temperature Path B: compact per-run sidecars during calibration, then
+        // re-stream each run's scored.parquet once to write localisation.parquet.
+        let proteins = std::sync::Mutex::new(None);
+        let multi_mod = cfg.mods.len() > 1;
+        let analyse_one = |r: &LocaliseParams| -> Result<DeferredRun> {
+            info!(scored = r.scored, "localise: reading the evidence of a run");
+            let a = analyse(r, &proteins)?;
+            a.into_deferred(multi_mod)
+        };
+        let mut loop1_plan = base_plan;
+        let deferred = crate::sched::run_first_alone(
+            base_plan,
+            threads,
+            "localise",
+            "localise",
+            &p.runs,
+            analyse_one,
+            |plan, rest| {
+                loop1_plan = plan;
+                plan.map_pooled(rest, analyse_one)
+            },
+        )?;
+        drop(proteins);
+
+        // Pooled run temperature calibration matching `calibrate::fit_runs`, directly over
+        // flat `hyp_sites` with zero `Vec<Vec<usize>>` inflation.
+        let mut elig: Vec<(usize, usize, f64)> = Vec::new();
+        for (ri, def) in deferred.iter().enumerate() {
+            for (pi, pk) in def.combine.peaks.iter().enumerate() {
+                if !pk.decoy && def.calls[pi].status == status::SCORED && pk.n_real >= 2 {
+                    let sdi_share = f64::from(pk.n_sdi_observed) / f64::from(pk.n_sdi.max(1));
+                    elig.push((ri, pi, sdi_share));
+                }
+            }
+        }
+        let mut shares: Vec<f64> = elig.iter().map(|&(_, _, s)| s).collect();
+        let cut = if shares.is_empty() {
+            0.0
+        } else {
+            let k = ((shares.len() as f64 * calibrate::SUBSET_SHARE).ceil() as usize)
+                .clamp(1, shares.len());
+            let (_, &mut val, _) = shares
+                .select_nth_unstable_by(k - 1, |a, b| crate::stats::cmp_desc_nan_last_f64(*a, *b));
+            val
+        };
+        drop(shares);
+        let cal: Vec<calibrate::CalPeak> = elig
+            .iter()
+            .map(|&(ri, pi, sdi_share)| {
+                let pk = &deferred[ri].combine.peaks[pi];
+                let (wrong_real, wrong_decoy) = pk.error_shares();
+                let max_ll = if sdi_share >= cut {
+                    calibrate::max_ll_of(&pk.ll)
+                } else {
+                    f64::NEG_INFINITY
+                };
+                calibrate::CalPeak {
+                    ll: &pk.ll,
+                    max_ll,
+                    hyps_flat: &pk.hyp_sites,
+                    k: pk.n_sites,
+                    on_decoy: &pk.on_decoy,
+                    n_slots: pk.split.n_slots(),
+                    wrong_real,
+                    wrong_decoy,
+                    sdi_share,
+                    scale: 1.0,
+                }
+            })
+            .collect();
+        let f = calibrate::fit(&cal, 1.0);
+        drop(cal);
+        drop(elig);
+        let temp = Temperature {
+            value: f.temperature,
+            fit: Some(f),
+        };
+
+        let slots: Vec<std::sync::Mutex<Option<DeferredRun>>> = deferred
+            .into_iter()
+            .map(|d| std::sync::Mutex::new(Some(d)))
+            .collect();
+        let indices: Vec<usize> = (0..p.runs.len()).collect();
+        let finish_one = |&i: &usize| -> Result<(LocaliseSummary, Option<CombineRun>)> {
+            let mut def = slots[i]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("each run index processed once");
+            def.finish(cfg, temp.value);
+            let summary = write_deferred(&def, &p.runs[i], &temp)?;
+            let comb = need_combine.then(|| def.into_combine_run());
+            Ok((summary, comb))
+        };
+        let pairs = loop1_plan.map_pooled(&indices, finish_one)?;
+        drop(slots);
+        let mut runs = Vec::with_capacity(pairs.len());
+        let mut combine_runs = if need_combine {
+            Vec::with_capacity(pairs.len())
+        } else {
+            Vec::new()
+        };
+        for (summary, comb) in pairs {
+            runs.push(summary);
+            if let Some(c) = comb {
+                combine_runs.push(c);
+            }
+        }
+        (temp, runs, combine_runs)
+    };
+
     let combined = match p.out {
-        Some(out) if cfg.combine_runs && analyses.len() > 1 => Some(combine(
-            &analyses,
+        Some(out) if need_combine => Some(combine(
+            &combine_runs,
             &p.runs,
             out,
             cfg,
@@ -172,29 +329,89 @@ struct Consensus {
 /// The confident target apexes `(source, candidate_id, apex_rt)` of a run's scored table.
 fn confident_apexes(p: &LocaliseParams, source: u32) -> Result<Vec<(u32, u32, f64)>> {
     let t = TableFile::open(p.scored)?;
-    let cid = t.u32("candidate_id")?;
-    let label = t.str("label")?;
-    let apex = t.f64("apex_rt")?;
-    let q = if t.has_column("run_psm_q") {
-        t.f64("run_psm_q")?
+    let q_col = if t.has_column("run_psm_q") {
+        "run_psm_q"
     } else {
-        t.f64("q_value")?
+        "q_value"
     };
-    let src = if t.has_column("source") {
-        t.u32("source")?
-    } else {
-        vec![source; t.nrows]
-    };
-    Ok((0..t.nrows)
-        .filter(|&i| src[i] == source && label[i] == "target" && q[i] <= 0.01)
-        .filter(|&i| apex[i].is_finite())
-        .map(|i| (source, cid[i], apex[i]))
-        .collect())
+    let has_source = t.has_column("source");
+    let mut cols = vec!["candidate_id", "label", "apex_rt", q_col];
+    if has_source {
+        cols.push("source");
+    }
+    let reader = t.batches_dict(Some(&cols), WRITE_TABLE_CHUNK_ROWS, &["label"])?;
+    let schema = reader.schema();
+    let cid_i = schema.index_of("candidate_id")?;
+    let label_i = schema.index_of("label")?;
+    let apex_i = schema.index_of("apex_rt")?;
+    let q_i = schema.index_of(q_col)?;
+    let src_i = has_source.then(|| schema.index_of("source")).transpose()?;
+    let mut out = Vec::new();
+    let mut row_offset = 0usize;
+    for batch in reader {
+        let batch = batch?;
+        let cid_col = batch.column(cid_i);
+        let label_col = batch.column(label_i);
+        let apex_col = batch.column(apex_i);
+        let q_col_arr = batch.column(q_i);
+        require_no_nulls(cid_col.as_ref(), "candidate_id", p.scored, row_offset)?;
+        require_no_nulls(label_col.as_ref(), "label", p.scored, row_offset)?;
+        let cid_arr = cid_col
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| anyhow::anyhow!("column 'candidate_id' is not u32 in {}", p.scored))?;
+        let label_view = StrBatch::of(label_col)
+            .ok_or_else(|| anyhow::anyhow!("column 'label' is not utf8 in {}", p.scored))?;
+        let apex_arr = apex_col
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| anyhow::anyhow!("column 'apex_rt' is not f64 in {}", p.scored))?;
+        let q_arr = q_col_arr
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .ok_or_else(|| anyhow::anyhow!("column '{q_col}' is not f64 in {}", p.scored))?;
+        let src_arr =
+            match src_i {
+                Some(i) => {
+                    let col = batch.column(i);
+                    require_no_nulls(col.as_ref(), "source", p.scored, row_offset)?;
+                    Some(col.as_any().downcast_ref::<UInt32Array>().ok_or_else(|| {
+                        anyhow::anyhow!("column 'source' is not u32 in {}", p.scored)
+                    })?)
+                }
+                None => None,
+            };
+        for k in 0..batch.num_rows() {
+            let row_src = src_arr.map_or(source, |a| a.value(k));
+            if row_src != source {
+                continue;
+            }
+            let lbl = str_batch_value(&label_view, k, "label", p.scored, row_offset)?;
+            if lbl != "target" {
+                continue;
+            }
+            let q = if q_arr.is_null(k) {
+                f64::NAN
+            } else {
+                q_arr.value(k)
+            };
+            let rt = if apex_arr.is_null(k) {
+                f64::NAN
+            } else {
+                apex_arr.value(k)
+            };
+            if q <= 0.01 && rt.is_finite() {
+                out.push((source, cid_arr.value(k), rt));
+            }
+        }
+        row_offset += batch.num_rows();
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn combine(
-    analyses: &[RunAnalysis],
+    runs: &[CombineRun],
     params: &[LocaliseParams],
     out: &str,
     cfg: &LocaliseConfig,
@@ -204,8 +421,8 @@ fn combine(
 ) -> Result<CombineSummary> {
     // --- every run on the reference run's retention-time scale ---
     let mut obs: Vec<(u32, u32, f64)> = Vec::new();
-    for (a, p) in analyses.iter().zip(params) {
-        obs.extend(confident_apexes(p, a.source)?);
+    for (run, p) in runs.iter().zip(params) {
+        obs.extend(confident_apexes(p, run.source)?);
     }
     let (reference, curves) = crate::stages::second_pass::alignment(&obs);
     let to_ref = |source: u32, x: f64| curves.get(&source).map_or(x, |c| c.map(x));
@@ -213,19 +430,12 @@ fn combine(
     // --- the peaks of each precursor, across runs ---
     type Key = (usize, String, usize, bool, i32);
     let mut by_key: BTreeMap<Key, Vec<Observation>> = BTreeMap::new();
-    for (ri, a) in analyses.iter().enumerate() {
-        for (pi, pk) in a.peaks.iter().enumerate() {
-            let rep = &a.rows[pk.rep];
-            let key = (
-                rep.modi,
-                rep.base.clone(),
-                rep.split.sites.len(),
-                rep.decoy,
-                rep.charge,
-            );
-            let apex = to_ref(a.source, rep.apex_rt);
+    for (ri, run) in runs.iter().enumerate() {
+        for (pi, pk) in run.peaks.iter().enumerate() {
+            let key = (pk.modi, pk.base.clone(), pk.n_sites, pk.decoy, pk.charge);
+            let apex = to_ref(run.source, pk.apex_rt);
             let (lo, hi) = match pk.bounds {
-                Some((l, h)) => (to_ref(a.source, l), to_ref(a.source, h)),
+                Some((l, h)) => (to_ref(run.source, l), to_ref(run.source, h)),
                 None => (apex - cfg.peak_rt_tol_s, apex + cfg.peak_rt_tol_s),
             };
             by_key.entry(key).or_default().push(Observation {
@@ -234,7 +444,7 @@ fn combine(
                 apex,
                 lo: lo.min(apex),
                 hi: hi.max(apex),
-                score: rep.score,
+                score: pk.score,
                 im: pk.im,
             });
         }
@@ -268,7 +478,7 @@ fn combine(
             members.sort_unstable();
             let anchor = (an.run, an.peak);
             // the hypotheses the sum is over: the anchor's, else the first scored member's
-            let scored = |&(r, p): &(usize, usize)| !analyses[r].results[p].ll.is_empty();
+            let scored = |&(r, p): &(usize, usize)| !runs[r].peaks[p].ll.is_empty();
             let hyps_of = if scored(&anchor) {
                 Some(anchor)
             } else {
@@ -278,19 +488,22 @@ fn combine(
             let mut summed: Vec<usize> = Vec::new();
             let mut sdi = (0u32, 0u32);
             if let Some((hr, hp)) = hyps_of {
-                let hyps = &analyses[hr].results[hp].hyps;
-                ll = vec![0.0; hyps.len()];
+                let ref_pk = &runs[hr].peaks[hp];
+                ll = vec![0.0; ref_pk.n_hyps()];
                 for &(r, p) in &members {
-                    let res = &analyses[r].results[p];
-                    if res.ll.is_empty() || res.hyps != *hyps {
+                    let pk = &runs[r].peaks[p];
+                    if pk.ll.is_empty()
+                        || pk.n_sites != ref_pk.n_sites
+                        || pk.hyp_sites != ref_pk.hyp_sites
+                    {
                         continue;
                     }
-                    for (v, x) in ll.iter_mut().zip(&res.ll) {
+                    for (v, x) in ll.iter_mut().zip(&pk.ll) {
                         *v += x;
                     }
                     summed.push(r);
-                    sdi.0 += res.n_sdi;
-                    sdi.1 += res.n_sdi_observed;
+                    sdi.0 += pk.n_sdi;
+                    sdi.1 += pk.n_sdi_observed;
                 }
             }
             cons.push(Consensus {
@@ -312,13 +525,9 @@ fn combine(
             });
         }
     }
-    let result_of = |c: &Consensus| {
+    let peak_of = |c: &Consensus| {
         let (r, p) = c.hyps_of.unwrap_or(c.anchor);
-        &analyses[r].results[p]
-    };
-    let rep_of = |c: &Consensus| {
-        let (r, p) = c.hyps_of.unwrap_or(c.anchor);
-        &analyses[r].rows[analyses[r].peaks[p].rep]
+        &runs[r].peaks[p]
     };
 
     // --- the experiment temperature ---
@@ -333,16 +542,34 @@ fn combine(
     let xtemp = match fixed {
         Some(t) => Temperature::fixed(t),
         None => {
-            let cal: Vec<calibrate::CalPeak> = cons
+            let elig: Vec<&Consensus> = cons
                 .iter()
-                .filter(|c| !c.ll.is_empty() && !rep_of(c).decoy)
-                .filter(|c| result_of(c).n_real >= 2)
+                .filter(|c| {
+                    let pk = peak_of(c);
+                    !c.ll.is_empty() && !pk.decoy && pk.n_real >= 2
+                })
+                .collect();
+            let cal: Vec<calibrate::CalPeak> = elig
+                .iter()
                 .map(|c| {
-                    let n_slots = rep_of(c).split.n_slots();
-                    calibrate::CalPeak::new(&c.ll, result_of(c), n_slots, c.sdi, factor(c))
+                    let pk = peak_of(c);
+                    let (wrong_real, wrong_decoy) = pk.error_shares();
+                    calibrate::CalPeak {
+                        ll: &c.ll,
+                        max_ll: calibrate::max_ll_of(&c.ll),
+                        hyps_flat: &pk.hyp_sites,
+                        k: pk.n_sites,
+                        on_decoy: &pk.on_decoy,
+                        n_slots: pk.split.n_slots(),
+                        wrong_real,
+                        wrong_decoy,
+                        sdi_share: f64::from(c.sdi.1) / f64::from(c.sdi.0.max(1)),
+                        scale: factor(c),
+                    }
                 })
                 .collect();
             let f = calibrate::fit(&cal, temp.value);
+            drop(cal);
             Temperature {
                 value: f.temperature,
                 fit: Some(f),
@@ -354,22 +581,28 @@ fn combine(
     let factors: Vec<f64> = cons.iter().map(factor).collect();
     for (c, factor) in cons.iter_mut().zip(factors) {
         let (r, p) = c.hyps_of.unwrap_or(c.anchor);
-        let res = &analyses[r].results[p];
+        let pk = &runs[r].peaks[p];
         if c.ll.is_empty() {
             // nothing scored: the anchor's own outcome (fixed by the sequence, too many
             // placements, or no spectra)
-            let a = &analyses[c.anchor.0].results[c.anchor.1];
-            c.status = a.status;
-            c.best = a.best;
-            c.min_site_prob = a.min_site_prob;
-            c.post = a.post.clone();
-            c.site_prob = a.site_prob.clone();
+            if let Some(a) = &runs[c.anchor.0].peaks[c.anchor.1].unscored {
+                c.status = a.status;
+                c.best = a.best;
+                c.min_site_prob = a.min_site_prob;
+                c.post = a.post.clone();
+                c.site_prob = a.site_prob.clone();
+            }
             continue;
         }
-        let n_slots = analyses[r].rows[analyses[r].peaks[p].rep].split.n_slots();
-        let call = model::call(&c.ll, &res.hyps, n_slots, xtemp.value * factor);
+        let call = model::call_flat(
+            &c.ll,
+            &pk.hyp_sites,
+            pk.n_sites,
+            pk.split.n_slots(),
+            xtemp.value * factor,
+        );
         c.delta_loglik = Some(model::delta_loglik(&c.ll, call.best));
-        c.status = call_status(res.on_decoy[call.best], call.min_site_prob, cfg.threshold);
+        c.status = call_status(pk.on_decoy[call.best], call.min_site_prob, cfg.threshold);
         c.best = Some(call.best);
         c.min_site_prob = Some(call.min_site_prob);
         c.post = call.post;
@@ -379,10 +612,11 @@ fn combine(
     let flr_idx: Vec<usize> = (0..cons.len())
         .filter(|&i| {
             let c = &cons[i];
-            !c.ll.is_empty() && !rep_of(c).decoy && result_of(c).n_real >= 2
+            let pk = peak_of(c);
+            !c.ll.is_empty() && !pk.decoy && pk.n_real >= 2
         })
         .collect();
-    let ratio = placement_ratio(flr_idx.iter().map(|&i| result_of(&cons[i]).error_shares()));
+    let ratio = placement_ratio(flr_idx.iter().map(|&i| peak_of(&cons[i]).error_shares()));
     let flr = flr_of(
         flr_idx.iter().map(|&i| {
             let c = &cons[i];
@@ -396,87 +630,103 @@ fn combine(
         cons[i].flr_decoy = flr[k].1;
     }
 
-    // --- the table ---
+    // --- the table (chunked) ---
     let n = cons.len();
-    let mut c_mod = Vec::with_capacity(n);
-    let mut c_pf = Vec::with_capacity(n);
-    let mut c_charge = Vec::with_capacity(n);
-    let mut c_label = Vec::with_capacity(n);
-    let mut c_protein = Vec::with_capacity(n);
-    let mut c_rt = Vec::with_capacity(n);
-    let mut c_nruns = Vec::with_capacity(n);
-    let mut c_nobs = Vec::with_capacity(n);
-    let mut c_runs = Vec::with_capacity(n);
-    let mut c_nhyp = Vec::with_capacity(n);
-    let mut c_best = Vec::with_capacity(n);
-    let mut c_sites = Vec::with_capacity(n);
-    let mut c_min = Vec::with_capacity(n);
-    let mut c_loc = Vec::with_capacity(n);
-    let mut c_ondecoy = Vec::with_capacity(n);
-    let mut c_dll = Vec::with_capacity(n);
-    let mut c_flrm = Vec::with_capacity(n);
-    let mut c_flrd = Vec::with_capacity(n);
-    let mut c_status = Vec::with_capacity(n);
-    let mut c_hyps = Vec::with_capacity(n);
-    let mut c_ll = Vec::with_capacity(n);
-    for c in &cons {
-        let (ar, ap) = c.anchor;
-        let anchor_rep = &analyses[ar].rows[analyses[ar].peaks[ap].rep];
-        let rep = rep_of(c);
-        let res = result_of(c);
-        let name = &cfg.mods[rep.modi];
-        c_mod.push(name.clone());
-        c_pf.push(anchor_rep.pform.clone());
-        c_charge.push(anchor_rep.charge);
-        c_label.push(if anchor_rep.decoy { "decoy" } else { "target" }.to_string());
-        c_protein.push(anchor_rep.protein.clone());
-        c_rt.push(c.rt);
-        c_nruns.push(c.summed.len() as u32);
-        c_nobs.push(c.members.len() as u32);
-        c_runs.push(
-            c.members
-                .iter()
-                .map(|&(r, p)| format!("{}:{p}", analyses[r].source))
-                .collect::<Vec<_>>()
-                .join(";"),
-        );
-        c_nhyp.push(res.hyps.len() as u32);
-        c_min.push(c.min_site_prob);
-        c_dll.push(c.delta_loglik);
-        c_flrm.push(c.flr_model);
-        c_flrd.push(c.flr_decoy);
-        c_status.push(c.status.to_string());
-        match c.best {
-            Some(b) if !c.post.is_empty() => {
-                c_best.push(Some(hypotheses::render(
-                    &rep.pform,
-                    &rep.split,
-                    name,
-                    &res.hyps[b],
+    let mut best_sites_buf: Vec<usize> = Vec::new();
+    let written = write_table_chunked_hashed(out, n, |range| {
+        let cap = range.len();
+        let mut c_mod = Vec::with_capacity(cap);
+        let mut c_pf = Vec::with_capacity(cap);
+        let mut c_charge = Vec::with_capacity(cap);
+        let mut c_label = Vec::with_capacity(cap);
+        let mut c_protein = Vec::with_capacity(cap);
+        let mut c_rt = Vec::with_capacity(cap);
+        let mut c_nruns = Vec::with_capacity(cap);
+        let mut c_nobs = Vec::with_capacity(cap);
+        let mut c_runs = Vec::with_capacity(cap);
+        let mut c_nhyp = Vec::with_capacity(cap);
+        let mut c_best = Vec::with_capacity(cap);
+        let mut c_sites = Vec::with_capacity(cap);
+        let mut c_min = Vec::with_capacity(cap);
+        let mut c_loc = Vec::with_capacity(cap);
+        let mut c_ondecoy = Vec::with_capacity(cap);
+        let mut c_dll = Vec::with_capacity(cap);
+        let mut c_flrm = Vec::with_capacity(cap);
+        let mut c_flrd = Vec::with_capacity(cap);
+        let mut c_status = Vec::with_capacity(cap);
+        let mut c_hyps = Vec::with_capacity(cap);
+        let mut c_ll = Vec::with_capacity(cap);
+        let start = range.start;
+        let end = range.end;
+        for c in &cons[start..end] {
+            let (ar, ap) = c.anchor;
+            let anchor_pk = &runs[ar].peaks[ap];
+            let pk = peak_of(c);
+            let name = &cfg.mods[pk.modi];
+            c_mod.push(name.clone());
+            c_pf.push(anchor_pk.pform.clone());
+            c_charge.push(anchor_pk.charge);
+            c_label.push(if anchor_pk.decoy { "decoy" } else { "target" }.to_string());
+            c_protein.push(anchor_pk.protein.clone());
+            c_rt.push(c.rt);
+            c_nruns.push(c.summed.len() as u32);
+            c_nobs.push(c.members.len() as u32);
+            let mut runs_str = String::with_capacity(c.members.len() * 8);
+            for (k, &(r, p)) in c.members.iter().enumerate() {
+                if k > 0 {
+                    runs_str.push(';');
+                }
+                let _ = write!(runs_str, "{}:{p}", runs[r].source);
+            }
+            c_runs.push(runs_str);
+            c_nhyp.push(pk.n_hyps() as u32);
+            c_min.push(c.min_site_prob);
+            c_dll.push(c.delta_loglik);
+            c_flrm.push(c.flr_model);
+            c_flrd.push(c.flr_decoy);
+            c_status.push(c.status.to_string());
+            match c.best {
+                Some(b) if !c.post.is_empty() => {
+                    best_sites_buf.clear();
+                    best_sites_buf.extend(pk.hyp_slice(b).iter().map(|&s| s as usize));
+                    c_best.push(Some(hypotheses::render(
+                        &pk.pform,
+                        &pk.split,
+                        name,
+                        &best_sites_buf,
+                    )));
+                    c_sites.push(Some(site_string_u16(
+                        &pk.split,
+                        &pk.positions,
+                        &c.site_prob,
+                    )));
+                    c_loc.push(matches!(c.status, status::LOCALISED | status::UNAMBIGUOUS));
+                    c_ondecoy.push(pk.on_decoy[b]);
+                }
+                _ => {
+                    c_best.push(None);
+                    c_sites.push(None);
+                    c_loc.push(false);
+                    c_ondecoy.push(false);
+                }
+            }
+            if c.ll.is_empty() {
+                c_hyps.push(None);
+                c_ll.push(Vec::new());
+            } else {
+                c_hyps.push(Some(hypothesis_text_flat(
+                    &pk.split,
+                    &pk.hyp_sites,
+                    pk.n_sites,
                 )));
-                c_sites.push(Some(site_string(&rep.split, &res.positions, &c.site_prob)));
-                c_loc.push(matches!(c.status, status::LOCALISED | status::UNAMBIGUOUS));
-                c_ondecoy.push(res.on_decoy[b]);
-            }
-            _ => {
-                c_best.push(None);
-                c_sites.push(None);
-                c_loc.push(false);
-                c_ondecoy.push(false);
+                c_ll.push(c.ll.clone());
             }
         }
-        if c.ll.is_empty() {
-            c_hyps.push(None);
-            c_ll.push(Vec::new());
-        } else {
-            c_hyps.push(Some(super::hypothesis_text(&rep.split, &res.hyps)));
-            c_ll.push(c.ll.clone());
-        }
-    }
-    let written = write_table_hashed(
-        out,
-        vec![
-            Col::U32("consensus_peak_id".into(), (0..n as u32).collect()),
+        Ok(vec![
+            Col::U32(
+                "consensus_peak_id".into(),
+                (start as u32..end as u32).collect(),
+            ),
             Col::Str("localised_mod".into(), c_mod),
             Col::Str("peptidoform".into(), c_pf),
             Col::I32("charge".into(), c_charge),
@@ -498,8 +748,8 @@ fn combine(
             Col::Str("status".into(), c_status),
             Col::OptStr("hypothesis_sites".into(), c_hyps),
             Col::ListF64("hypothesis_loglik".into(), c_ll),
-        ],
-    )?;
+        ])
+    })?;
     let with_a_choice = flr_idx.len() as u64;
     let localised = flr_idx
         .iter()
@@ -519,7 +769,7 @@ fn combine(
             .count()
     };
     let mut by_runs = BTreeMap::new();
-    for k in 1..=analyses.len() {
+    for k in 1..=runs.len() {
         let v = runs_summed(k);
         if v > 0 {
             by_runs.insert(k.to_string(), v);
@@ -529,7 +779,7 @@ fn combine(
     stats.insert("consensus_peaks".into(), json!(n));
     stats.insert(
         "target_consensus_peaks".into(),
-        json!(cons.iter().filter(|c| !rep_of(c).decoy).count()),
+        json!(cons.iter().filter(|c| !peak_of(c).decoy).count()),
     );
     stats.insert("with_a_choice".into(), json!(with_a_choice));
     stats.insert("localised".into(), json!(localised));

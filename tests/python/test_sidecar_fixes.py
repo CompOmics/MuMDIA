@@ -50,7 +50,8 @@ def test_atomic_output_publishes_on_success_and_leaves_nothing_on_failure(tmp_pa
 
 def test_ms2pip_worker_writes_a_non_finite_prediction_as_absent():
     """`np.clip` passes a NaN through, and 2**x overflows float32 above 128: neither may
-    reach the fragment table as an intensity."""
+    reach the fragment table as an intensity. Exact zeros are dropped after clipping and
+    non-finite replacement (PS-24)."""
     module = _load("ms2pip_worker.py")
 
     class _Psm:
@@ -65,12 +66,11 @@ def test_ms2pip_worker_writes_a_non_finite_prediction_as_absent():
 
     module.NONFINITE[0] = 0
     ids, _ions, ords, _chgs, ints = module.fragment_rows([_Result()])
-    assert ids.tolist() == [7] * 6 and ords.tolist() == [1, 2, 3, 1, 2, 3]
+    assert ids.tolist() == [7, 7] and ords.tolist() == [1, 1]
     assert np.isfinite(ints).all() and ints.dtype == np.float32
     want = np.float32(np.clip(2.0 ** np.array([-1.0, -2.0]) - 0.001, 0.0, None))
-    assert ints[0] == want[0] and ints[3] == want[1]
-    # NaN, the float32 overflow and +inf are absent; 2**-inf - 0.001 clips to 0 by itself.
-    assert ints[[1, 2, 4, 5]].tolist() == [0.0] * 4
+    assert ints[0] == want[0] and ints[1] == want[1]
+    # NaN, the float32 overflow, +inf (counted) and -inf (clips to 0) are all dropped.
     assert module.NONFINITE[0] == 3
 
 
@@ -86,7 +86,6 @@ def test_peptdeep_worker_refuses_a_mass_delta_at_either_terminus():
 
 def test_the_sharded_merge_writes_an_empty_library(tmp_path, monkeypatch):
     """A library without a row group left the writer unopened and `merge` closed None."""
-    pytest.importorskip("pandas")
     if int(pa.__version__.split(".")[0]) < 13:
         pytest.skip("merge reads its shards with ChunkedArray.to_numpy(zero_copy_only=)")
     monkeypatch.setattr(sys, "argv", ["mh_shard_predict.py", "merge"])

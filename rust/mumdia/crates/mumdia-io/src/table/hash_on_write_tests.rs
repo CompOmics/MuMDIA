@@ -211,3 +211,30 @@ fn close_hashed_refuses_a_writer_that_was_not_asked_to_hash() {
     assert!(e.contains("content_hash"), "{e}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn sink_always_buffers_writes_whether_hashing_is_on_or_off() {
+    use std::io::Write;
+    let d = dir("sink_buf");
+    let p_off = d.join("off.bin");
+    let p_on = d.join("on.bin");
+
+    let mut s_off = Sink::create(&p_off, false).unwrap();
+    let mut s_on = Sink::create(&p_on, true).unwrap();
+    assert_eq!(s_off.0.capacity(), SINK_BUFFER_BYTES);
+    assert_eq!(s_on.0.capacity(), SINK_BUFFER_BYTES);
+
+    let chunk = [0x5au8; 17];
+    for _ in 0..2_000 {
+        s_off.write_all(&chunk).unwrap();
+        s_on.write_all(&chunk).unwrap();
+    }
+    assert!(s_off.finish().unwrap().is_none());
+    let digest = s_on.finish().unwrap().unwrap();
+    assert_eq!(digest, blake3_file(p_on.to_str().unwrap()).unwrap());
+    assert_eq!(
+        std::fs::read(&p_off).unwrap(),
+        std::fs::read(&p_on).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

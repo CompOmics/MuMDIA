@@ -143,8 +143,8 @@ fn parallel_decode_yields_the_single_readers_batches() {
         crate::codec::codec_threads()
     );
     assert_eq!(automatic_decode_groups(|| 1), 1);
-    // From inside a rayon pool the groups are decoded in turn, with the same batches,
-    // and automatic mode stays on the single reader.
+    // From an external rayon pool decode dispatches via `Claim::run` and automatic mode
+    // stays parallel; from inside the codec pool itself it stays on the single reader.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
         .build()
@@ -156,6 +156,20 @@ fn parallel_decode_yields_the_single_readers_batches() {
         &ScanOptions::default().with_decode_threads(1),
     );
     pool.install(|| {
+        let got = collect(
+            &whole,
+            None,
+            700,
+            &ScanOptions::default().with_decode_threads(3),
+        );
+        assert!(got == want);
+        assert_eq!(
+            automatic_decode_groups(|| 1 << 40),
+            crate::codec::codec_threads()
+        );
+    });
+    let codec = crate::codec::CodecPool::new(2).unwrap();
+    codec.pool.install(|| {
         let got = collect(
             &whole,
             None,
@@ -311,6 +325,16 @@ fn slice_cols(cols: Vec<Col>, a: usize, b: usize) -> Vec<Col> {
             Col::ListF32(nm, v) => Col::ListF32(nm, v[a..b].to_vec()),
             Col::ListF64(nm, v) => Col::ListF64(nm, v[a..b].to_vec()),
             Col::LargeListF32(nm, v) => Col::LargeListF32(nm, v[a..b].to_vec()),
+            Col::LargeListF32Flat(nm, offsets, values) => {
+                let base = offsets[a];
+                let v_start = base as usize;
+                let v_end = offsets[b] as usize;
+                Col::LargeListF32Flat(
+                    nm,
+                    offsets[a..=b].iter().map(|&o| o - base).collect(),
+                    values[v_start..v_end].to_vec(),
+                )
+            }
         })
         .collect()
 }
@@ -605,4 +629,574 @@ fn require_no_nulls_names_the_column_and_the_absolute_row() {
     assert!(msg.contains("'mz'") && msg.contains("row 1001"), "{msg}");
     let ok = arrow::array::Float64Array::from(vec![Some(1.0), Some(2.0)]);
     assert!(require_no_nulls(&ok, "mz", "lib.parquet", 0).is_ok());
+}
+
+#[test]
+fn scan_dict_with_decode_threads_one_keeps_single_decode_group() {
+    let p = tmp("scan_dict_threads.parquet");
+    let n = 6_000;
+    let mut w = TableWriter::new(&p).with_row_group_rows(2_000);
+    w.write_cols(mixed_cols(n)).unwrap();
+    w.close().unwrap();
+
+    let f = TableFile::open(&p).unwrap();
+    let want = f.str("name").unwrap();
+
+    let read_names = |r: BatchReader| -> Vec<String> {
+        let mut got = Vec::with_capacity(n);
+        for b in r {
+            let b = b.unwrap();
+            let name_idx = b.schema().index_of("name").unwrap();
+            match StrBatch::of(b.column(name_idx)).unwrap() {
+                StrBatch::Plain(a) => {
+                    for k in 0..a.len() {
+                        got.push(a.value(k).to_string());
+                    }
+                }
+                StrBatch::Dict {
+                    keys,
+                    key_nulls,
+                    values,
+                } => {
+                    assert!(key_nulls.is_none());
+                    for &key in keys {
+                        got.push(values.value(key as usize).to_string());
+                    }
+                }
+            }
+        }
+        got
+    };
+
+    let one = ScanOptions::default().with_decode_threads(1);
+    let r1 = f
+        .scan_dict(Some(&["id", "mz", "name"]), 1_500, &["name"], &one)
+        .unwrap();
+    assert_eq!(r1.decode_groups(), 1);
+    assert_eq!(
+        r1.schema().field_with_name("name").unwrap().data_type(),
+        &dict_utf8_type()
+    );
+    assert_eq!(read_names(r1), want);
+
+    let two = ScanOptions::default().with_decode_threads(2);
+    let r2 = f
+        .scan_dict(Some(&["id", "mz", "name"]), 1_500, &["name"], &two)
+        .unwrap();
+    assert_eq!(r2.decode_groups(), 2);
+    assert_eq!(
+        r2.schema().field_with_name("name").unwrap().data_type(),
+        &dict_utf8_type()
+    );
+    assert_eq!(read_names(r2), want);
+
+    std::fs::remove_file(&p).ok();
+}
+
+#[test]
+fn utf8_uncompressed_bytes_hint_covers_whole_span_plain_and_dict() {
+    let p = tmp("utf8_hint.parquet");
+    let n = 2_000usize;
+    let plain_vals: Vec<String> = (0..n).map(|i| format!("row_{i:06}_payload")).collect();
+    let dict_vals: Vec<String> = (0..n)
+        .map(|i| if i % 2 == 0 { "alpha_val" } else { "beta_val" }.to_string())
+        .collect();
+    let mut w = TableWriter::new(&p)
+        .with_row_group_rows(1_000)
+        .with_plain_column("plain_s");
+    w.write_cols(vec![
+        Col::Str("plain_s".into(), plain_vals.clone()),
+        Col::Str("dict_s".into(), dict_vals.clone()),
+        Col::U32("id".into(), (0..n as u32).collect()),
+    ])
+    .unwrap();
+    w.close().unwrap();
+
+    let f = TableFile::open(&p).unwrap();
+    let meta = f.meta.metadata();
+    assert_eq!(meta.num_row_groups(), 2);
+    assert!(meta
+        .row_group(0)
+        .column(0)
+        .dictionary_page_offset()
+        .is_none());
+    assert!(meta
+        .row_group(1)
+        .column(0)
+        .dictionary_page_offset()
+        .is_none());
+    assert!(meta
+        .row_group(0)
+        .column(1)
+        .dictionary_page_offset()
+        .is_some());
+    assert!(meta
+        .row_group(1)
+        .column(1)
+        .dictionary_page_offset()
+        .is_some());
+
+    let plain_expected: usize = (0..meta.num_row_groups())
+        .map(|g| {
+            let rg = meta.row_group(g);
+            let raw = rg.column(0).uncompressed_size().max(0) as u64;
+            let rg_rows = rg.num_rows().max(0) as u64;
+            raw.saturating_sub(rg_rows * 4) as usize
+        })
+        .sum();
+    let plain_hint = f.utf8_uncompressed_bytes_hint("plain_s").unwrap();
+    assert_eq!(plain_hint, plain_expected);
+    let total_plain_bytes: usize = plain_vals.iter().map(String::len).sum();
+    assert!(
+        plain_hint >= total_plain_bytes && plain_hint < total_plain_bytes + 1_024,
+        "hint {plain_hint} vs actual {total_plain_bytes}"
+    );
+
+    let dict_expected: usize = (0..meta.num_row_groups())
+        .map(|g| meta.row_group(g).column(1).uncompressed_size().max(0) as usize)
+        .sum();
+    let dict_hint = f.utf8_uncompressed_bytes_hint("dict_s").unwrap();
+    assert_eq!(dict_hint, dict_expected);
+    assert!(dict_hint > 0);
+
+    let rg0_raw = meta.row_group(0).column(0).uncompressed_size().max(0) as u64;
+    let rg0_plain = rg0_raw.saturating_sub(1_000 * 4);
+    assert_eq!(
+        f.span(0, 1_000)
+            .unwrap()
+            .utf8_uncompressed_bytes_hint("plain_s")
+            .unwrap(),
+        rg0_plain as usize
+    );
+    assert_eq!(
+        f.span(100, 500)
+            .unwrap()
+            .utf8_uncompressed_bytes_hint("plain_s")
+            .unwrap(),
+        ((u128::from(rg0_plain) * 500) / 1_000) as usize
+    );
+    assert_eq!(
+        f.span(500, 1_000)
+            .unwrap()
+            .utf8_uncompressed_bytes_hint("plain_s")
+            .unwrap(),
+        ((plain_expected as u128 * 1_000) / 2_000) as usize
+    );
+    assert_eq!(
+        f.span(50, 0)
+            .unwrap()
+            .utf8_uncompressed_bytes_hint("plain_s")
+            .unwrap(),
+        0
+    );
+    assert_eq!(f.utf8_uncompressed_bytes_hint("id").unwrap(), 0);
+    assert!(f.utf8_uncompressed_bytes_hint("nope").is_err());
+
+    let (po, pd) = f.str_flat("plain_s").unwrap();
+    assert_eq!(po.len(), n + 1);
+    assert_eq!(&pd[po[0]..po[1]], &plain_vals[0]);
+    assert_eq!(&pd[po[n - 1]..po[n]], &plain_vals[n - 1]);
+    let (d_off, d_data) = f.str_flat("dict_s").unwrap();
+    assert_eq!(d_off.len(), n + 1);
+    assert_eq!(&d_data[d_off[0]..d_off[1]], &dict_vals[0]);
+    assert_eq!(&d_data[d_off[n - 1]..d_off[n]], &dict_vals[n - 1]);
+
+    std::fs::remove_file(&p).ok();
+}
+
+#[test]
+fn column_proven_non_null_checks_required_and_rg_null_stats() {
+    let p = tmp("non_null_stats.parquet");
+    let n = 300usize;
+    let mut w = TableWriter::new(&p).with_row_group_rows(100);
+    w.write_cols(vec![
+        Col::Str("req".into(), (0..n).map(|i| format!("r{i}")).collect()),
+        Col::OptStr(
+            "opt_clean".into(),
+            (0..n).map(|i| Some(format!("c{i}"))).collect(),
+        ),
+        Col::OptStr(
+            "opt_mixed".into(),
+            (0..n)
+                .map(|i| {
+                    if i == 150 {
+                        None
+                    } else {
+                        Some(format!("m{i}"))
+                    }
+                })
+                .collect(),
+        ),
+    ])
+    .unwrap();
+    w.close().unwrap();
+
+    let f = TableFile::open(&p).unwrap();
+    assert!(f.column_proven_non_null("req").unwrap());
+    assert!(f.column_proven_non_null("opt_clean").unwrap());
+    assert!(!f.column_proven_non_null("opt_mixed").unwrap());
+    assert!(!f.column_proven_non_null("absent").unwrap());
+
+    // Row groups 0 and 2 have null_count == 0; row group 1 has null_count == 1.
+    assert!(f
+        .span(0, 100)
+        .unwrap()
+        .column_proven_non_null("opt_mixed")
+        .unwrap());
+    assert!(f
+        .span(200, 100)
+        .unwrap()
+        .column_proven_non_null("opt_mixed")
+        .unwrap());
+    assert!(!f
+        .span(100, 10)
+        .unwrap()
+        .column_proven_non_null("opt_mixed")
+        .unwrap());
+    assert!(!f
+        .span(50, 100)
+        .unwrap()
+        .column_proven_non_null("opt_mixed")
+        .unwrap());
+    assert!(f
+        .span(0, 0)
+        .unwrap()
+        .column_proven_non_null("opt_mixed")
+        .unwrap());
+    assert!(!f
+        .span(0, 0)
+        .unwrap()
+        .column_proven_non_null("absent")
+        .unwrap());
+
+    // Empty table: existing columns are non-null, absent columns return false.
+    let e = tmp("non_null_empty.parquet");
+    write_table(
+        &e,
+        vec![
+            Col::Str("req".into(), vec![]),
+            Col::OptStr("opt".into(), vec![]),
+        ],
+    )
+    .unwrap();
+    let fe = TableFile::open(&e).unwrap();
+    assert!(fe.column_proven_non_null("req").unwrap());
+    assert!(fe.column_proven_non_null("opt").unwrap());
+    assert!(!fe.column_proven_non_null("absent").unwrap());
+
+    // Without statistics, only schema-REQUIRED columns (max_def_level == 0) are proven non-null.
+    let ns = tmp("non_null_no_stats.parquet");
+    let (schema, batch) = cols_to_batch(
+        &ns,
+        vec![
+            Col::Str("req".into(), vec!["a".into(), "b".into()]),
+            Col::OptStr("opt_clean".into(), vec![Some("a".into()), Some("b".into())]),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None)
+        .build();
+    let mut aw =
+        ArrowWriter::try_new(std::fs::File::create(&ns).unwrap(), schema, Some(props)).unwrap();
+    aw.write(&batch).unwrap();
+    aw.close().unwrap();
+    let fns = TableFile::open(&ns).unwrap();
+    assert!(fns.column_proven_non_null("req").unwrap());
+    assert!(!fns.column_proven_non_null("opt_clean").unwrap());
+
+    std::fs::remove_file(&p).ok();
+    std::fs::remove_file(&e).ok();
+    std::fs::remove_file(&ns).ok();
+}
+
+#[test]
+fn str_flat_dict_and_plain_match_str_and_respect_shrink_gate() {
+    let p = tmp("str_flat_dict_plain_shrink.parquet");
+    let n = 2_000usize;
+    let plain_vals: Vec<String> = (0..n)
+        .map(|i| {
+            if i % 17 == 0 {
+                String::new()
+            } else {
+                format!("PEPTIDE_é_µ_{i:05}")
+            }
+        })
+        .collect();
+    let dict_pool = ["alpha_val", "beta_val", "γ_mod", ""];
+    let dict_vals: Vec<String> = (0..n)
+        .map(|i| dict_pool[i % dict_pool.len()].to_string())
+        .collect();
+    let skew_vals: Vec<String> = (0..n)
+        .map(|i| {
+            if i < 1_000 {
+                "a".to_string()
+            } else {
+                "Z".repeat(50)
+            }
+        })
+        .collect();
+    let mut w = TableWriter::new(&p)
+        .with_row_group_rows(1_000)
+        .with_plain_column("plain_s");
+    w.write_cols(vec![
+        Col::Str("plain_s".into(), plain_vals),
+        Col::Str("dict_s".into(), dict_vals),
+        Col::Str("skew_s".into(), skew_vals),
+    ])
+    .unwrap();
+    w.close().unwrap();
+
+    let f = TableFile::open(&p).unwrap();
+    let check_handle = |h: &TableFile| {
+        for col in ["plain_s", "dict_s", "skew_s"] {
+            let want = h.str(col).unwrap();
+            let (off, data) = h.str_flat(col).unwrap();
+            assert_eq!(off.len(), want.len() + 1, "{col}");
+            for &o in &off {
+                assert!(data.is_char_boundary(o), "{col} offset {o}");
+            }
+            let got: Vec<&str> = (0..want.len()).map(|i| &data[off[i]..off[i + 1]]).collect();
+            let want_refs: Vec<&str> = want.iter().map(String::as_str).collect();
+            assert_eq!(got, want_refs, "{col}");
+        }
+    };
+    check_handle(&f);
+    check_handle(&f.span(0, 1_000).unwrap());
+    check_handle(&f.span(1_000, 1_000).unwrap());
+    check_handle(&f.span(250, 1_100).unwrap());
+    check_handle(&f.span(50, 0).unwrap());
+
+    let mib = 1usize << 20;
+    assert!(!should_shrink_flat(0, 0));
+    assert!(!should_shrink_flat(0, mib));
+    assert!(should_shrink_flat(0, mib + 1));
+    assert!(!should_shrink_flat(31 * mib, 32 * mib));
+    assert!(!should_shrink_flat(30 * mib, 32 * mib));
+    assert!(should_shrink_flat(29 * mib, 32 * mib));
+    assert!(!should_shrink_flat(100, 50));
+
+    std::fs::remove_file(&p).ok();
+}
+
+#[test]
+fn list_f32_values_hint_and_flat_fast_path_match_row_decode() {
+    use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+
+    let p = tmp("list_f32_hint_and_flat.parquet");
+    let n = 200usize;
+    let rows: Vec<Option<Vec<f32>>> = (0..n)
+        .map(|i| match i % 7 {
+            0 => None,
+            1 => Some(vec![]),
+            _ => Some(vec![
+                if i % 3 == 0 { -0.0f32 } else { i as f32 * 0.25 },
+                f32::MIN_POSITIVE,
+                1.25f32,
+            ]),
+        })
+        .collect();
+    let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+    let mut small_offs = Vec::with_capacity(n + 1);
+    let mut large_offs = Vec::with_capacity(n + 1);
+    let mut vals = Vec::new();
+    let mut valid = Vec::with_capacity(n);
+    small_offs.push(0i32);
+    large_offs.push(0i64);
+    for r in &rows {
+        match r {
+            Some(v) => {
+                vals.extend_from_slice(v);
+                valid.push(true);
+            }
+            None => valid.push(false),
+        }
+        small_offs.push(vals.len() as i32);
+        large_offs.push(vals.len() as i64);
+    }
+    let val_arr: ArrayRef = Arc::new(Float32Array::from(vals));
+    let nulls = NullBuffer::from(valid);
+    let small_arr: ArrayRef = Arc::new(ListArray::new(
+        item_field.clone(),
+        OffsetBuffer::new(ScalarBuffer::from(small_offs)),
+        val_arr.clone(),
+        Some(nulls.clone()),
+    ));
+    let large_arr: ArrayRef = Arc::new(LargeListArray::new(
+        item_field,
+        OffsetBuffer::new(ScalarBuffer::from(large_offs)),
+        val_arr,
+        Some(nulls),
+    ));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "small_l",
+            DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
+            true,
+        ),
+        Field::new(
+            "large_l",
+            DataType::LargeList(Arc::new(Field::new("item", DataType::Float32, true))),
+            true,
+        ),
+        Field::new("id", DataType::UInt32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            small_arr,
+            large_arr,
+            Arc::new(UInt32Array::from((0..n as u32).collect::<Vec<_>>())),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(100))
+        .build();
+    let mut aw =
+        ArrowWriter::try_new(std::fs::File::create(&p).unwrap(), schema, Some(props)).unwrap();
+    aw.write(&batch).unwrap();
+    aw.close().unwrap();
+
+    let count_elems = |range: std::ops::Range<usize>| -> usize {
+        rows[range]
+            .iter()
+            .filter_map(|r| r.as_ref())
+            .map(Vec::len)
+            .sum()
+    };
+    let f = TableFile::open(&p).unwrap();
+    assert_eq!(f.meta.metadata().num_row_groups(), 2);
+    for col in ["small_l", "large_l"] {
+        assert_eq!(
+            f.list_f32_values_hint(col).unwrap(),
+            count_elems(0..n),
+            "{col}"
+        );
+        assert_eq!(
+            f.span(0, 100).unwrap().list_f32_values_hint(col).unwrap(),
+            count_elems(0..100),
+            "{col} rg0"
+        );
+        assert_eq!(
+            f.span(100, 100).unwrap().list_f32_values_hint(col).unwrap(),
+            count_elems(100..200),
+            "{col} rg1"
+        );
+        assert_eq!(
+            f.span(50, 0).unwrap().list_f32_values_hint(col).unwrap(),
+            0,
+            "{col} empty span"
+        );
+        for h in [
+            f.span(0, n).unwrap(),
+            f.span(0, 100).unwrap(),
+            f.span(40, 120).unwrap(),
+            f.span(50, 0).unwrap(),
+        ] {
+            let want = h.list_f32(col).unwrap();
+            let (off, flat) = h.list_f32_flat(col).unwrap();
+            assert_eq!(off.len(), want.len() + 1, "{col}");
+            for (i, w) in want.iter().enumerate() {
+                let got_bits: Vec<u32> = flat[off[i]..off[i + 1]]
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect();
+                let want_bits: Vec<u32> = w.iter().map(|x| x.to_bits()).collect();
+                assert_eq!(got_bits, want_bits, "{col} row {i}");
+            }
+        }
+    }
+    assert_eq!(f.list_f32_values_hint("id").unwrap(), 0);
+    assert!(f.list_f32_values_hint("missing").is_err());
+
+    // Sliced non-null List and LargeList (first_lo > 0) plus outer-null fallback with a
+    // non-empty physical slot hidden behind the null row.
+    let f32_field = Arc::new(Field::new("item", DataType::Float32, true));
+    let sliced_small: ArrayRef = Arc::new(
+        ListArray::new(
+            f32_field.clone(),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2, 3, 5, 5, 6])),
+            Arc::new(Float32Array::from(vec![
+                10.0f32, 11.0, 20.0, 30.0, 31.0, 40.0,
+            ])),
+            None,
+        )
+        .slice(1, 3),
+    );
+    let mut off = Vec::new();
+    let mut out = Vec::new();
+    push_list_f32_flat(&mut off, &mut out, &sliced_small, "s").unwrap();
+    assert_eq!(off, vec![0, 1, 3, 3]);
+    assert_eq!(out, vec![20.0f32, 30.0, 31.0]);
+
+    let sliced_large: ArrayRef = Arc::new(
+        LargeListArray::new(
+            f32_field.clone(),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i64, 1, 3, 4])),
+            Arc::new(Float32Array::from(vec![1.0f32, 2.0, 3.0, 4.0])),
+            None,
+        )
+        .slice(1, 2),
+    );
+    let mut loff = Vec::new();
+    let mut lout = Vec::new();
+    push_list_f32_flat(&mut loff, &mut lout, &sliced_large, "l").unwrap();
+    assert_eq!(loff, vec![0, 2, 3]);
+    assert_eq!(lout, vec![2.0f32, 3.0, 4.0]);
+
+    let null_with_payload: ArrayRef = Arc::new(ListArray::new(
+        f32_field,
+        OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2, 3, 5])),
+        Arc::new(Float32Array::from(vec![1.0f32, 2.0, 99.0, 3.0, 4.0])),
+        Some(NullBuffer::from(vec![true, false, true])),
+    ));
+    let mut noff = Vec::new();
+    let mut nout = Vec::new();
+    push_list_f32_flat(&mut noff, &mut nout, &null_with_payload, "n").unwrap();
+    assert_eq!(noff, vec![0, 2, 2, 4]);
+    assert_eq!(nout, vec![1.0f32, 2.0, 3.0, 4.0]);
+
+    let not_list: ArrayRef = Arc::new(UInt32Array::from(vec![1u32, 2]));
+    let err = push_list_f32_flat(&mut Vec::new(), &mut Vec::new(), &not_list, "bad")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is not a list"), "{err}");
+
+    let i32_list: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(Field::new("item", DataType::Int32, true)),
+        OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2])),
+        Arc::new(Int32Array::from(vec![1i32, 2])),
+        None,
+    ));
+    let err = push_list_f32_flat(&mut Vec::new(), &mut Vec::new(), &i32_list, "bad_inner")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("inner is not f32"), "{err}");
+
+    std::fs::remove_file(&p).ok();
+}
+
+#[test]
+fn push_str_flat_handles_sliced_and_null_batches() {
+    let base: ArrayRef = Arc::new(StringArray::from(vec![
+        "skip_me", "héllo", "", "αβ", "tail",
+    ]));
+    let sliced = base.slice(1, 3);
+    let mut offsets = vec![0usize, 3];
+    let mut data = String::from("pre");
+    push_str_flat(&mut offsets, &mut data, &sliced, "col").unwrap();
+    let want = ["pre", "héllo", "", "αβ"];
+    assert_eq!(offsets.len(), want.len() + 1);
+    for (i, w) in want.iter().enumerate() {
+        assert_eq!(&data[offsets[i]..offsets[i + 1]], *w);
+    }
+
+    let with_null: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("c")]));
+    let mut o2 = vec![0usize, 1, 2];
+    let mut d2 = String::from("xy");
+    let err = push_str_flat(&mut o2, &mut d2, &with_null, "col")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, reject_null("col", 3).to_string());
 }

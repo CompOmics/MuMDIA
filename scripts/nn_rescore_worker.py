@@ -218,8 +218,9 @@ run, so the defaults below are those of the worker run by hand:
                                      per process. The epoch shuffle is keyed per (seed,
                                      fold, iteration, epoch) rather than drawn from one
                                      stream per seed, so the scores do not depend on the
-                                     process count (1 runs the same keyed tasks one after
-                                     another in one child). auto = as many processes as the
+                                     process count (1 runs the same keyed tasks in-process,
+                                     skipping the memmap copy and child spawn). auto = as many
+                                     processes as the
                                      tasks, the cores and the memory allow
                                      (`auto_parallel_processes`); N > 0 = N processes;
                                      0 = the serial loop, the scores before 2026-09-27.
@@ -269,6 +270,7 @@ def env_i(name, default):
 
 def strip_pep(p):
     # The dash of a terminal group goes with its bracket: `[Acetyl]-PEPK` is PEPK.
+    # Keep regex calls inline so standalone AST extraction (test_terminal_mods.py) works.
     s = re.sub(r"-?\[[^\]]*\]-?", "", str(p))
     s = re.sub(r"^[A-Z-]\.", "", s)
     s = re.sub(r"\.[A-Z-]$", "", s)
@@ -286,13 +288,110 @@ def peptide_fold(peptide, folds):
     return int(hashlib.md5(strip_pep(peptide).encode()).hexdigest(), 16) % folds
 
 
-def mix_fold_keys(keys):
+def _folds_arrow_peptides(pep_arr, folds):
+    """Fold index per row for an Arrow peptide array, hashing unique strings via dictionary encode."""
+    if len(pep_arr) == 0:
+        return np.empty(0, np.int16)
+    enc = pc.dictionary_encode(pep_arr)
+    if enc.indices.null_count:
+        return np.array([peptide_fold(p, folds) for p in pep_arr.to_pylist()], np.int16)
+    uniq = enc.dictionary.to_pylist()
+    uniq_folds = np.fromiter(
+        (peptide_fold(p, folds) for p in uniq), dtype=np.int16, count=len(uniq)
+    )
+    return uniq_folds[enc.indices.to_numpy(zero_copy_only=False)]
+
+
+def mix_fold_keys(keys, chunk=1_000_000):
     """The splitmix64 finaliser of each key (uint64, wrapping): a bijection that spreads
     keys sharing a factor. The same mix as `rescoring::mix_fold_key` in the engine."""
-    z = keys.astype(np.uint64) + np.uint64(0x9E3779B97F4A7C15)
-    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
-    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
-    return z ^ (z >> np.uint64(31))
+    arr = np.asarray(keys)
+    n = len(arr)
+    out = np.empty(n, dtype=np.uint64)
+    if n == 0:
+        return out
+    step = max(1, min(int(chunk), n))
+    tmp = np.empty(step, dtype=np.uint64)
+    c1 = np.uint64(0x9E3779B97F4A7C15)
+    c2 = np.uint64(0xBF58476D1CE4E5B9)
+    c3 = np.uint64(0x94D049BB133111EB)
+    s30, s27, s31 = np.uint64(30), np.uint64(27), np.uint64(31)
+    with np.errstate(over="ignore"):
+        for i0 in range(0, n, step):
+            k = min(step, n - i0)
+            z = out[i0:i0 + k]
+            t = tmp[:k]
+            np.copyto(z, arr[i0:i0 + k], casting="unsafe")
+            z += c1
+            np.right_shift(z, s30, out=t)
+            z ^= t
+            z *= c2
+            np.right_shift(z, s27, out=t)
+            z ^= t
+            z *= c3
+            np.right_shift(z, s31, out=t)
+            z ^= t
+    return out
+
+
+def _fold_keys_to_folds(fold_keys, folds, chunk=1_000_000):
+    """Compute per-row `int16` fold indices directly from `fold_keys` in bounded memory.
+
+    Matches `(fold_keys_for(fold_keys, folds) % folds).astype(np.int16)` exactly while
+    keeping transient memory to one chunk instead of full `uint32`/`int64`/`uint64` copies.
+    """
+    arr = np.asarray(fold_keys)
+    n = len(arr)
+    if n == 0:
+        return np.empty(0, dtype=np.int16)
+    folds_i = int(folds)
+    if folds_i < 2:
+        return np.zeros(n, dtype=np.int16)
+    step = max(1, min(int(chunk), n))
+    rem = np.empty(n, dtype=np.int16)
+    counts = np.zeros(folds_i, dtype=np.int64)
+    if arr.dtype.kind == "u" and folds_i < (1 << (arr.dtype.itemsize * 8)):
+        folds_val = arr.dtype.type(folds_i)
+    else:
+        folds_val = folds_i
+    for i0 in range(0, n, step):
+        k = min(step, n - i0)
+        r = arr[i0:i0 + k] % folds_val
+        rv = rem[i0:i0 + k]
+        rv[:] = r
+        counts += np.bincount(rv, minlength=folds_i)
+    if int(counts.min()) * 2 * folds_i >= n:
+        return rem
+    print(
+        "nn_rescore_worker: the fold keys modulo %d leave a fold under half its share "
+        "(%s); folding on a mix of the keys instead" % (folds_i, counts.tolist()),
+        flush=True,
+    )
+    zbuf = np.empty(step, dtype=np.uint64)
+    tbuf = np.empty(step, dtype=np.uint64)
+    c1 = np.uint64(0x9E3779B97F4A7C15)
+    c2 = np.uint64(0xBF58476D1CE4E5B9)
+    c3 = np.uint64(0x94D049BB133111EB)
+    s30, s27, s31 = np.uint64(30), np.uint64(27), np.uint64(31)
+    ufolds = np.uint64(folds_i)
+    with np.errstate(over="ignore"):
+        for i0 in range(0, n, step):
+            k = min(step, n - i0)
+            z = zbuf[:k]
+            t = tbuf[:k]
+            np.copyto(z, arr[i0:i0 + k], casting="unsafe")
+            z += c1
+            np.right_shift(z, s30, out=t)
+            z ^= t
+            z *= c2
+            np.right_shift(z, s27, out=t)
+            z ^= t
+            z *= c3
+            np.right_shift(z, s31, out=t)
+            z ^= t
+            z %= ufolds
+            rem[i0:i0 + k] = z
+    return rem
 
 
 def fold_keys_for(fold_keys, folds):
@@ -429,10 +528,23 @@ def physical_cores():
     return _torch_threads.physical_cores()[0]
 
 
-# What one child process holds beside its gathered training rows: the torch runtime and
-# its allocator, the per-row arrays and a scoring batch. A round figure, not a measurement
-# of any one pool; it only keeps the memory bound from admitting a child on nothing.
+# What one child process holds beside its gathered training rows and per-row arrays: the
+# torch runtime and its allocator, OpenMP/MKL buffers, and a scoring batch. A round figure,
+# not a measurement of any one pool; it only keeps the memory bound from admitting a child
+# on nothing.
 _CHILD_BASE_BYTES = 1 << 30
+
+# Per-row index, label, score, mask and permutation arrays held by each child process
+# (`y` f32, `fold` i16, `tr_idx`/`te_idx` i64, `ytr`/`score_tr` f32, boolean selection
+# masks, `sel`/`pos_i`/`neg_i` i64, epoch `order`/`perm_t` i64): ~48 B per total row.
+_CHILD_PER_ROW_BYTES = 48
+
+# Maximum bytes one init-feature scan block may materialise at a time (512 MiB). The
+# default 300,000 x 387 float32 sample is ~443 MiB and gathers in one shot; when the
+# escalation ladder widens the sample to millions of rows, `scan_init_features` slices
+# contiguous column blocks so peak RAM stays <= 512 MiB (or one column if a single column
+# exceeds it).
+_INIT_SCAN_CAP_BYTES = 512 << 20
 
 
 def auto_parallel_processes(n_tasks, threads, n_rows, n_cols, folds, pregather_gb, device):
@@ -443,10 +555,12 @@ def auto_parallel_processes(n_tasks, threads, n_rows, n_cols, folds, pregather_g
     the performance cores on a hybrid CPU, where a thread on an efficiency core sets the
     pace of every OpenMP-parallel op (`torch_thread_cap`), else the physical cores, else
     the logical CPUs. Then bounded by memory: the matrix is shared through the page cache,
-    and each child holds its own fold's gathered training rows (at most `pregather_gb`) and
-    `_CHILD_BASE_BYTES`, so no more children start than the available memory holds beside
-    the matrix. Never fewer than one: the keyed tasks then run one after another in one
-    child, with the same scores.
+    and each child holds its own working matrix block (the larger of its pre-gathered
+    training tensor, capped at `pregather_gb`, and its column-blocked init-scan block,
+    capped at `_INIT_SCAN_CAP_BYTES`), its per-row arrays (`_CHILD_PER_ROW_BYTES` per row)
+    and `_CHILD_BASE_BYTES`, so no more children start than the available memory holds
+    beside the matrix. Never fewer than one: when one process is chosen, the keyed tasks
+    run in-process with the same scores.
     """
     if device == "cuda":
         return 1, "one process on a GPU"
@@ -463,14 +577,72 @@ def auto_parallel_processes(n_tasks, threads, n_rows, n_cols, folds, pregather_g
     if avail and k > 1:
         matrix = int(n_rows) * int(n_cols) * 4
         train_rows = int(n_rows) * max(1, int(folds) - 1) // max(1, int(folds))
-        per_child = min(train_rows * int(n_cols) * 4, int(pregather_gb * 1024 ** 3))
-        per_child += _CHILD_BASE_BYTES
+        train_bytes = train_rows * int(n_cols) * 4
+        pg = float(pregather_gb)
+        if not np.isfinite(pg):
+            pregather_cap = train_bytes if pg > 0 else 0
+        else:
+            pregather_cap = max(0, int(pg * 1024 ** 3))
+        # Working matrix peak per child: `Xt` (up to `min(train_bytes, pregather_cap)`)
+        # and the column-blocked init-scan sample (`min(train_bytes, _INIT_SCAN_CAP_BYTES)`)
+        # are disjoint in time because the init sample is freed before training starts.
+        work_bytes = max(
+            min(train_bytes, pregather_cap),
+            min(train_bytes, _INIT_SCAN_CAP_BYTES),
+        )
+        per_child = _CHILD_BASE_BYTES + int(n_rows) * _CHILD_PER_ROW_BYTES + work_bytes
         fit = max(1, int(max(0, avail - matrix) // per_child))
         if fit < k:
             k = fit
             why += ", bounded by the %.1f GiB available beside the %.1f GiB matrix" % (
                 avail / 1024 ** 3, matrix / 1024 ** 3)
     return k, why
+
+
+def resolve_parallel_threads(default_threads):
+    """Resolve `MUMDIA_NN_PARALLEL_THREADS`: unset, empty or `auto` -> `default_threads`.
+
+    Honours the documented `auto` default (fixing `int(float('auto'))` crashing with
+    ValueError) and rejects non-numeric or non-finite values cleanly.
+    """
+    raw = os.environ.get("MUMDIA_NN_PARALLEL_THREADS", "auto").strip()
+    if raw.lower() in ("", "auto"):
+        return max(1, int(default_threads))
+    try:
+        val = float(raw)
+        if not np.isfinite(val):
+            raise ValueError
+        return max(1, int(val))
+    except (ValueError, OverflowError):
+        raise ValueError(
+            "MUMDIA_NN_PARALLEL_THREADS must be auto or a positive thread count (got %r)"
+            % raw
+        ) from None
+
+
+def resolve_parallel_plan(parallel, n_tasks, default_threads, n_rows, n_cols, folds,
+                          pregather_gb, device):
+    """Resolve `(workers, threads, sizing)` for `MUMDIA_NN_PARALLEL`.
+
+    - `parallel == 0`: `(0, 0, None)` (legacy serial loop, one numpy stream per seed).
+    - `parallel < 0` (`auto`): size `workers` with `auto_parallel_processes`.
+    - `parallel > 0`: `workers = max(1, min(parallel, n_tasks))`.
+
+    Resolved before allocating the feature matrix so `workers == 1` skips `.feat.mm`
+    (on the in-memory backend), skips `.par.*.npy`, and trains in-process with
+    `keyed_shuffle=True` and `threads` torch threads, producing byte-identical scores.
+    """
+    if int(parallel) == 0:
+        return 0, 0, None
+    threads = resolve_parallel_threads(default_threads)
+    if int(parallel) < 0:
+        workers, why = auto_parallel_processes(
+            n_tasks, threads, n_rows, n_cols, folds, pregather_gb, device)
+        sizing = "MUMDIA_NN_PARALLEL=auto: %s" % why
+    else:
+        workers = max(1, min(int(parallel), int(n_tasks)))
+        sizing = "MUMDIA_NN_PARALLEL=%d" % int(parallel)
+    return workers, threads, sizing
 
 
 def constant_columns(pin_path, cols):
@@ -581,6 +753,12 @@ def _accumulate_moments(blk, s1, s2, rows=32768):
 # time, in this partition, so any loader that reproduces the partition reproduces the sums.
 _MOMENT_ROWS = 32768
 
+# Columns per float64 moment tile (L3-resident: 32,768 x 16 x 8 B = 4.0 MiB/thread).
+_MOMENT_TILE = 16
+
+# Target L2 row-strip tile size for fill and standardisation loops (256 KiB).
+_L2_TILE_BYTES = 256 << 10
+
 
 def moment_blocks(rows, chunk, sub=_MOMENT_ROWS):
     """(start, stop) rows of one row group's moment sub-blocks, in accumulation order.
@@ -608,7 +786,7 @@ def moments_to_mean_std(s1, s2, n):
 def _column_to_numpy(col):
     """A decoded column as numpy, nulls as NaN (older pyarrow lacks the keyword)."""
     try:
-        return col.to_numpy(zero_copy_only=False)
+        return (col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col).to_numpy(zero_copy_only=False)
     except TypeError:
         return col.to_numpy()
 
@@ -633,37 +811,60 @@ def _fill_block(arrays, dst, r0, r1):
     first (the cast the original `blk[:, j] = column` assignment made), then its non-finite
     cells are set to 0.0 on that narrowed column, which is what `np.nan_to_num` did to the
     block: a finite float64 beyond float32 range becomes inf in the cast and 0.0 here, as
-    before. The moments are the original sub-block's: the rows cast to a C-contiguous
-    float64 block of the same shape, summed, squared in place and summed again. The float64
-    block is a per-thread buffer, reused across calls.
+    before. Rows are written in L2-resident strips across all columns so `dst` stays hot,
+    then `_block_moments` computes the exact full-block float64 column sums.
     """
-    for j, a in enumerate(arrays):
-        src = a[r0:r1]
-        if src.dtype != np.float32:
-            src = src.astype(np.float32)
-        finite = np.isfinite(src)
-        if not finite.all():
-            src = np.where(finite, src, np.float32(0.0))
-        dst[:, j] = src
+    k, nf = dst.shape
+    strip = max(1, min(k, _L2_TILE_BYTES // max(1, nf * 4)))
+    for s0 in range(0, k, strip):
+        s1 = min(k, s0 + strip)
+        dv = dst[s0:s1]
+        a0, a1 = r0 + s0, r0 + s1
+        for j, a in enumerate(arrays):
+            src = a[a0:a1]
+            if src.dtype != np.float32:
+                src = src.astype(np.float32)
+            finite = np.isfinite(src)
+            if not finite.all():
+                src = np.where(finite, src, np.float32(0.0))
+            dv[:, j] = src
     return _block_moments(dst)
 
 
 def _block_moments(dst):
     """The float64 column sums and sums of squares of one filled moment sub-block.
 
-    The rows cast to a C-contiguous float64 block of the same shape, summed, squared in
-    place and summed again, in a per-thread buffer reused across calls: the arithmetic of
-    the original loop's sub-block, shared by the parquet and the raw load.
+    The rows cast to a C-contiguous float64 buffer in `_MOMENT_TILE`-column tiles
+    (L3-resident, byte-identical per-column `axis=0` sums), summed, squared in place and
+    summed again, in a per-thread buffer reused across calls: the arithmetic of the
+    original loop's sub-block, shared by the parquet and the raw load.
     """
     k, nf = dst.shape
+    if k == 0 or nf == 0:
+        return np.zeros(nf, np.float64), np.zeros(nf, np.float64)
+    tw = min(_MOMENT_TILE, nf)
     buf = getattr(_TLS, "moments", None)
-    if buf is None or buf.shape[1] != nf or buf.shape[0] < k:
-        buf = _TLS.moments = np.empty((max(k, _MOMENT_ROWS), nf), np.float64)
+    if buf is None or buf.shape[1] != tw or buf.shape[0] < k:
+        buf = _TLS.moments = np.empty((max(k, _MOMENT_ROWS), tw), np.float64)
     sub = buf[:k]
-    np.copyto(sub, dst)
-    p1 = sub.sum(axis=0)
-    np.square(sub, out=sub)
-    p2 = sub.sum(axis=0)
+    p1 = np.empty(nf, np.float64)
+    p2 = np.empty(nf, np.float64)
+    for j0 in range(0, nf, tw):
+        j1 = min(nf, j0 + tw)
+        w = j1 - j0
+        if w == 1 and tw >= 2:
+            sv = sub[:, :2]
+            np.copyto(sv[:, :1], dst[:, j0:j1])
+            sv[:, 1] = 0.0
+            p1[j0] = sv.sum(axis=0)[0]
+            np.square(sv, out=sv)
+            p2[j0] = sv.sum(axis=0)[0]
+        else:
+            sv = sub if w == tw else sub[:, :w]
+            np.copyto(sv, dst[:, j0:j1])
+            p1[j0:j1] = sv.sum(axis=0)
+            np.square(sv, out=sv)
+            p2[j0:j1] = sv.sum(axis=0)
     return p1, p2
 
 
@@ -772,7 +973,7 @@ def _fill_parquet_matrix_legacy(pin_path, feat_cols, n, chunk, out):
             k = _b.num_rows
             blk = np.empty((k, nf), np.float32)
             for j in range(nf):
-                blk[:, j] = _b.column(j).to_numpy(zero_copy_only=False)
+                blk[:, j] = _b.column(j).combine_chunks().to_numpy(zero_copy_only=False)
             np.nan_to_num(blk, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
             out[off:off + k] = blk
             _accumulate_moments(blk, s1, s2)
@@ -788,7 +989,8 @@ def _fill_parquet_matrix_legacy(pin_path, feat_cols, n, chunk, out):
 
 
 RAW_HANDOFF_FORMAT = "mumdia-raw-f32"
-RAW_HANDOFF_VERSION = 1
+RAW_HANDOFF_VERSION = 2
+RAW_HANDOFF_VERSIONS = (1, 2)
 
 
 def is_raw_handoff(path):
@@ -796,14 +998,68 @@ def is_raw_handoff(path):
     return str(path).lower().endswith(".raw.json")
 
 
-def read_raw_handoff(path):
-    """Read and check a raw handoff's description; return it with the matrix memory-mapped.
+try:
+    _PAGE_SIZE = int(os.sysconf("SC_PAGE_SIZE")) if hasattr(os, "sysconf") else 4096
+    if _PAGE_SIZE <= 0:
+        _PAGE_SIZE = 4096
+except (ValueError, OSError):
+    _PAGE_SIZE = 4096
+
+
+def _fadvise_dontneed(fd, offset, length):
+    """Advise Linux to evict completed clean file pages from the page cache (best effort)."""
+    if (length <= 0 or not hasattr(os, "posix_fadvise")
+            or not hasattr(os, "POSIX_FADV_DONTNEED")):
+        return
+    try:
+        os.posix_fadvise(fd, int(offset), int(length), os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+
+
+def _fadvise_sequential(fd, offset, length):
+    """Advise Linux of sequential read access on `[offset, offset + length)` (best effort)."""
+    if (length <= 0 or not hasattr(os, "posix_fadvise")
+            or not hasattr(os, "POSIX_FADV_SEQUENTIAL")):
+        return
+    try:
+        os.posix_fadvise(fd, int(offset), int(length), os.POSIX_FADV_SEQUENTIAL)
+    except OSError:
+        pass
+
+
+def read_raw_npy_header(path):
+    """Parse a `.npy` v1.0/v2.0 header without mapping the file.
+
+    Returns `(shape, dtype, fortran_order, data_offset, file_size)`.
+    """
+    with open(path, "rb") as fh:
+        major, minor = np.lib.format.read_magic(fh)
+        if (major, minor) == (1, 0):
+            shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(fh)
+        elif (major, minor) == (2, 0):
+            shape, fortran_order, dtype = np.lib.format.read_array_header_2_0(fh)
+        else:
+            raise ValueError(
+                "%s: unsupported .npy format version %d.%d (expected 1.0 or 2.0)"
+                % (path, major, minor)
+            )
+        data_offset = fh.tell()
+        file_size = os.fstat(fh.fileno()).st_size
+    return shape, np.dtype(dtype), bool(fortran_order), int(data_offset), int(file_size)
+
+
+def read_raw_handoff(path, map_matrix=True):
+    """Read and check a raw handoff's description; optionally memory-map the matrix.
 
     Keys: `rows`, `features` (names, in matrix column order), `features_file` and
     `metadata_file` (resolved against the description's directory), `row_group_rows` (the
     equivalent parquet handoff's row-group size, which the float64 moments are partitioned
-    by), `min`/`max` (per feature), and `matrix` (read-only memmap, rows x features,
-    little-endian float32). A description of another format or version is refused rather
+    by), `min`/`max` (per feature), `data_offset` (byte offset of the matrix payload inside
+    the `.npy` file), and `matrix` (read-only memmap when `map_matrix=True`, rows x
+    features, little-endian float32). Accepts both v1 (7-column PIN-equivalent metadata) and
+    v2 (2-column `[Label: Int8, fold_key: UInt32]` metadata plus optional
+    `dropped_constant_cols`). A description of another format or version is refused rather
     than read: it would be read wrong, not merely slower. `in_place` (optional, absent =
     false) is the engine saying that nothing reads the matrix file after this worker, so
     the worker may overwrite it (`open_raw_in_place`).
@@ -815,27 +1071,38 @@ def read_raw_handoff(path):
     if info.get("format") != RAW_HANDOFF_FORMAT:
         raise ValueError("%s is not a raw rescore handoff (format %r, expected %r)"
                          % (path, info.get("format"), RAW_HANDOFF_FORMAT))
-    if info.get("version") != RAW_HANDOFF_VERSION:
-        raise ValueError("%s is raw handoff version %r; this worker reads version %d"
-                         % (path, info.get("version"), RAW_HANDOFF_VERSION))
+    if info.get("version") not in RAW_HANDOFF_VERSIONS:
+        raise ValueError("%s is raw handoff version %r; this worker reads versions %s"
+                         % (path, info.get("version"), RAW_HANDOFF_VERSIONS))
     base = os.path.dirname(os.path.abspath(path))
     for key in ("features_file", "metadata_file"):
         info[key] = os.path.join(base, info[key])
     rows = int(info["rows"])
     feats = list(info["features"])
-    mm = np.load(info["features_file"], mmap_mode="r")
-    if (mm.ndim != 2 or mm.shape != (rows, len(feats)) or mm.dtype != np.dtype("<f4")
-            or not mm.flags.c_contiguous):
+    shape, dtype, fortran_order, data_offset, file_size = read_raw_npy_header(
+        info["features_file"]
+    )
+    want_bytes = rows * len(feats) * 4
+    if (len(shape) != 2 or tuple(shape) != (rows, len(feats)) or dtype != np.dtype("<f4")
+            or fortran_order or file_size < data_offset + want_bytes):
         raise ValueError(
             "%s: expected a C-order little-endian float32 matrix of %d x %d, found %s %s"
-            % (info["features_file"], rows, len(feats), mm.dtype.str, mm.shape))
+            % (info["features_file"], rows, len(feats), dtype.str, shape))
     meta_rows = int(pq.read_metadata(info["metadata_file"]).num_rows)
     if meta_rows != rows:
         raise RuntimeError("raw handoff row mismatch: %d metadata rows, %d feature rows"
                            % (meta_rows, rows))
+    if int(info["version"]) == 2:
+        meta_names = pq.read_schema(info["metadata_file"]).names
+        if "Label" not in meta_names or "fold_key" not in meta_names:
+            raise ValueError(
+                "%s: raw handoff v2 metadata must contain 'Label' and 'fold_key', found %s"
+                % (info["metadata_file"], meta_names))
     if int(info["row_group_rows"]) < 1:
         raise ValueError("%s: row_group_rows must be positive" % path)
-    info["matrix"] = mm
+    info["data_offset"] = data_offset
+    if map_matrix:
+        info["matrix"] = np.load(info["features_file"], mmap_mode="r")
     return info
 
 
@@ -878,9 +1145,11 @@ def _fill_raw_block(src, col_idx, dst):
 
 def _zero_nonfinite_moments(dst):
     """Set the non-finite cells of a filled block to 0.0; return its moments."""
+    p1, p2 = _block_moments(dst)
+    if np.isfinite(p2).all():
+        return p1, p2
     finite = np.isfinite(dst)
-    if not finite.all():
-        np.copyto(dst, np.float32(0.0), where=~finite)
+    np.copyto(dst, np.float32(0.0), where=~finite)
     return _block_moments(dst)
 
 
@@ -902,8 +1171,31 @@ def open_raw_in_place(info, nf):
     return source, out
 
 
+def truncate_raw_in_place(path, data_offset, n, nf):
+    """Drop trailing unused bytes of an in-place raw matrix after closing all mappings."""
+    import gc
+
+    gc.collect()
+    target = int(data_offset) + int(n) * int(nf) * 4
+    try:
+        fd = os.open(path, os.O_RDWR)
+        try:
+            cur = os.fstat(fd).st_size
+            if cur > target:
+                os.ftruncate(fd, target)
+                print(
+                    f"nn_rescore_worker: truncated in-place matrix {path} "
+                    f"({cur / 1024 ** 3:.2f} -> {target / 1024 ** 3:.2f} GiB)",
+                    flush=True,
+                )
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        print(f"nn_rescore_worker: could not truncate {path}: {exc}", flush=True)
+
+
 def fill_raw_in_place(matrix, col_idx, n, chunk, out, group_rows, threads=1,
-                      initializer=None):
+                      initializer=None, path=None, data_offset=0, stream=False):
     """`fill_raw_matrix` when `out` maps the file `matrix` maps (`open_raw_in_place`).
 
     The same values and the same float64 sums, group by group. With every feature
@@ -916,12 +1208,22 @@ def fill_raw_in_place(matrix, col_idx, n, chunk, out, group_rows, threads=1,
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    nf = out.shape[1]
+    all_nf = int(matrix.shape[1])
+    nf = int(out.shape[1])
     s1 = np.zeros(nf, np.float64)
     s2 = np.zeros(nf, np.float64)
+    _madvise_memmap(matrix, "sequential")
     buf = None if col_idx is None else np.empty((min(group_rows, n), nf), np.float32)
     pool = (ThreadPoolExecutor(max_workers=int(threads), initializer=initializer)
             if threads > 1 else None)
+    adv_fd = None
+    if (stream and path is not None and col_idx is not None
+            and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+        try:
+            adv_fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            adv_fd = None
+    base_off = int(data_offset)
 
     def block(g0, a, b):
         if buf is None:
@@ -940,11 +1242,25 @@ def fill_raw_in_place(matrix, col_idx, n, chunk, out, group_rows, threads=1,
                 parts = [block(g0, a, b) for a, b in spans]
             if buf is not None:
                 out[g0:g0 + rows] = buf[:rows]
+            if adv_fd is not None:
+                src_start = base_off + g0 * all_nf * 4
+                src_end = base_off + (g0 + rows) * all_nf * 4
+                dst_end = base_off + (g0 + rows) * nf * 4
+                dead_start = max(src_start, dst_end)
+                d_lo = ((dead_start + _PAGE_SIZE - 1) // _PAGE_SIZE) * _PAGE_SIZE
+                d_hi = (src_end // _PAGE_SIZE) * _PAGE_SIZE
+                if d_hi > d_lo:
+                    _fadvise_dontneed(adv_fd, d_lo, d_hi - d_lo)
             for p1, p2 in parts:
                 s1 += p1
                 s2 += p2
             _detail("load: fill + moments", time.time() - tf)
     finally:
+        if adv_fd is not None:
+            try:
+                os.close(adv_fd)
+            except OSError:
+                pass
         if pool is not None:
             pool.shutdown(wait=True)
         vars(_TLS).pop("moments", None)
@@ -981,6 +1297,27 @@ def release_rows(matrix, r0, r1):
         pass
 
 
+def _madvise_memmap(matrix, advice):
+    """Advise the OS kernel about upcoming access order on a memory-mapped matrix.
+
+    `advice` is `"sequential"` or `"random"`. Safe no-op on Windows, macOS, plain
+    `ndarray`s, or platforms without `madvise` flags.
+    """
+    import mmap
+
+    mm = getattr(matrix, "_mmap", None)
+    if mm is None or not hasattr(mm, "madvise"):
+        return
+    flag_name = "MADV_SEQUENTIAL" if advice == "sequential" else "MADV_RANDOM"
+    flag = getattr(mmap, flag_name, None)
+    if flag is None:
+        return
+    try:
+        mm.madvise(flag)
+    except (OSError, ValueError, BufferError):
+        pass
+
+
 def fill_raw_matrix(matrix, col_idx, n, chunk, out, group_rows, threads=1, initializer=None):
     """Fill `out` (n x nf float32) from a raw handoff's matrix; return (s1, s2).
 
@@ -997,6 +1334,7 @@ def fill_raw_matrix(matrix, col_idx, n, chunk, out, group_rows, threads=1, initi
     nf = out.shape[1]
     s1 = np.zeros(nf, np.float64)
     s2 = np.zeros(nf, np.float64)
+    _madvise_memmap(matrix, "sequential")
     pool = (ThreadPoolExecutor(max_workers=int(threads), initializer=initializer)
             if threads > 1 else None)
     try:
@@ -1023,11 +1361,310 @@ def fill_raw_matrix(matrix, col_idx, n, chunk, out, group_rows, threads=1, initi
     return s1, s2
 
 
+_RAW_READ_BUF_BYTES = 256 << 20
+
+
+def _read_exact(fh, target_mv):
+    """Fill `target_mv` completely from `fh`, looping over short reads."""
+    got = 0
+    want = len(target_mv)
+    while got < want:
+        r = fh.readinto(target_mv[got:])
+        if not r:
+            raise RuntimeError(
+                f"unexpected EOF reading raw feature matrix (got {got} of {want} bytes)"
+            )
+        got += r
+
+
+def _batch_raw_spans(spans, max_rows):
+    """Group consecutive `(a, b)` moment spans into batches spanning at most `max_rows` rows."""
+    batches = []
+    cur = []
+    b0 = 0
+    for a, b in spans:
+        if cur and (b - b0) > max_rows:
+            batches.append((b0, cur[-1][1], cur))
+            cur = []
+        if not cur:
+            b0 = a
+        cur.append((a, b))
+    if cur:
+        batches.append((b0, cur[-1][1], cur))
+    return batches
+
+
+def fill_raw_matrix_file(path, data_offset, n, all_nf, col_idx, chunk, out, group_rows,
+                         threads=1, initializer=None, max_buf_bytes=_RAW_READ_BUF_BYTES):
+    """Sequentially read a raw `.npy` matrix into `out` without mapping the source file.
+
+    Preserves the exact `group_rows` / `moment_blocks` partition and float64 column sums of
+    `fill_raw_matrix`, reads through a single reusable buffer (`<= max_buf_bytes`, grown only
+    if a single moment span exceeds it), and advises `POSIX_FADV_SEQUENTIAL` + completed-page
+    `POSIX_FADV_DONTNEED` on Linux so the kernel never retains a second copy in page cache.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    nf = int(out.shape[1])
+    s1 = np.zeros(nf, np.float64)
+    s2 = np.zeros(nf, np.float64)
+    if n == 0 or nf == 0:
+        return s1, s2
+    all_nf_i = int(all_nf)
+    row_bytes = all_nf_i * 4
+    data_start = int(data_offset)
+    data_end = data_start + int(n) * row_bytes
+    buf_rows = min(min(int(group_rows), int(n)), max(1, int(max_buf_bytes) // max(1, row_bytes)))
+    byte_buf = np.empty(buf_rows * row_bytes, np.uint8)
+    read_buf = byte_buf.view(np.float32).reshape(buf_rows, all_nf_i)
+    read_mv = memoryview(byte_buf)
+    pool = (ThreadPoolExecutor(max_workers=int(threads), initializer=initializer)
+            if threads > 1 else None)
+    adv_cursor = (data_start // _PAGE_SIZE) * _PAGE_SIZE
+    try:
+        with open(path, "rb") as fh:
+            fd = fh.fileno()
+            _fadvise_sequential(fd, data_start, data_end - data_start)
+            fh.seek(data_start)
+            for g0 in range(0, n, group_rows):
+                tf = time.time()
+                rows = min(group_rows, n - g0)
+                spans = moment_blocks(rows, chunk)
+                for b0, b1, b_spans in _batch_raw_spans(spans, buf_rows):
+                    batch_rows = b1 - b0
+                    if batch_rows > buf_rows:
+                        read_mv = read_buf = byte_buf = None
+                        buf_rows = batch_rows
+                        byte_buf = np.empty(buf_rows * row_bytes, np.uint8)
+                        read_buf = byte_buf.view(np.float32).reshape(buf_rows, all_nf_i)
+                        read_mv = memoryview(byte_buf)
+                    nbytes = batch_rows * row_bytes
+                    file_pos = data_start + (g0 + b0) * row_bytes
+                    _read_exact(fh, read_mv[:nbytes])
+                    if sys.byteorder != "little":
+                        read_buf[:batch_rows].byteswap(inplace=True)
+                    if pool is not None:
+                        futs = [
+                            pool.submit(
+                                _fill_raw_block,
+                                read_buf[a - b0:b - b0],
+                                col_idx,
+                                out[g0 + a:g0 + b],
+                            )
+                            for a, b in b_spans
+                        ]
+                        parts = [fu.result() for fu in futs]
+                    else:
+                        parts = [
+                            _fill_raw_block(
+                                read_buf[a - b0:b - b0], col_idx, out[g0 + a:g0 + b]
+                            )
+                            for a, b in b_spans
+                        ]
+                    for p1, p2 in parts:
+                        s1 += p1
+                        s2 += p2
+                    adv_end = ((file_pos + nbytes) // _PAGE_SIZE) * _PAGE_SIZE
+                    if adv_end > adv_cursor:
+                        _fadvise_dontneed(fd, adv_cursor, adv_end - adv_cursor)
+                        adv_cursor = adv_end
+                _detail("load: fill + moments", time.time() - tf)
+            if data_end > adv_cursor:
+                _fadvise_dontneed(fd, adv_cursor, data_end - adv_cursor)
+    finally:
+        read_mv = read_buf = byte_buf = None
+        if pool is not None:
+            pool.shutdown(wait=True)
+        vars(_TLS).pop("moments", None)
+    return s1, s2
+
+
+def fill_and_standardise_raw_matrix_file(
+    path, data_offset, n, all_nf, col_idx, chunk, out, group_rows,
+    threads=1, initializer=None, avail_bytes=None, max_buf_bytes=_RAW_READ_BUF_BYTES,
+):
+    """Fused 2-pass sequential raw-file loader + standardiser for `.feat.mm` exceeding RAM.
+
+    Pass 1 reads the source `.npy` sequentially (dropping clean pages on Linux only when
+    the file exceeds `avail_bytes`), projects `col_idx` (if any) into a reusable buffer,
+    zeroes non-finite cells, and accumulates exact `s1, s2` without writing `out`. Pass 2
+    re-reads sequentially (unconditionally dropping clean pages on Linux), projects, zeroes
+    non-finite cells where Pass 1 saw any, standardises in RAM with L2-tiled
+    `_standardise_rows`, and writes each standardised batch to `out` once.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    nf = int(out.shape[1])
+    s1 = np.zeros(nf, np.float64)
+    s2 = np.zeros(nf, np.float64)
+    if n == 0 or nf == 0:
+        return s1, s2
+    all_nf_i = int(all_nf)
+    row_bytes = all_nf_i * 4
+    file_bytes = int(n) * row_bytes
+    data_start = int(data_offset)
+    data_end = data_start + file_bytes
+    drop_pass1 = (not avail_bytes) or (file_bytes > int(avail_bytes))
+    buf_rows = min(min(int(group_rows), int(n)), max(1, int(max_buf_bytes) // max(1, row_bytes)))
+    byte_buf = np.empty(buf_rows * row_bytes, np.uint8)
+    read_buf = byte_buf.view(np.float32).reshape(buf_rows, all_nf_i)
+    read_mv = memoryview(byte_buf)
+    work_buf = None if col_idx is None else np.empty((buf_rows, nf), np.float32)
+    pool = (ThreadPoolExecutor(max_workers=int(threads), initializer=initializer)
+            if threads > 1 else None)
+    nonfinite_flags = []
+
+    def pass1_block(src_view, dst_view):
+        if col_idx is None:
+            target = src_view
+        else:
+            np.take(src_view, col_idx, axis=1, out=dst_view, mode="clip")
+            target = dst_view
+        p1, p2 = _block_moments(target)
+        if np.isfinite(p2).all():
+            return p1, p2, False
+        finite = np.isfinite(target)
+        np.copyto(target, np.float32(0.0), where=~finite)
+        p1, p2 = _block_moments(target)
+        return p1, p2, True
+
+    def pass2_block(src_view, dst_view, has_bad, mean, std):
+        if col_idx is None:
+            target = src_view
+        else:
+            np.take(src_view, col_idx, axis=1, out=dst_view, mode="clip")
+            target = dst_view
+        if has_bad:
+            finite = np.isfinite(target)
+            if not finite.all():
+                np.copyto(target, np.float32(0.0), where=~finite)
+        _standardise_rows(target, mean, std, 0, target.shape[0])
+
+    try:
+        with open(path, "rb") as fh:
+            fd = fh.fileno()
+            _fadvise_sequential(fd, data_start, data_end - data_start)
+            fh.seek(data_start)
+            adv_cursor = (data_start // _PAGE_SIZE) * _PAGE_SIZE
+            for g0 in range(0, n, group_rows):
+                tf = time.time()
+                rows = min(group_rows, n - g0)
+                spans = moment_blocks(rows, chunk)
+                for b0, b1, b_spans in _batch_raw_spans(spans, buf_rows):
+                    batch_rows = b1 - b0
+                    if batch_rows > buf_rows:
+                        read_mv = read_buf = byte_buf = work_buf = None
+                        buf_rows = batch_rows
+                        byte_buf = np.empty(buf_rows * row_bytes, np.uint8)
+                        read_buf = byte_buf.view(np.float32).reshape(buf_rows, all_nf_i)
+                        read_mv = memoryview(byte_buf)
+                        if col_idx is not None:
+                            work_buf = np.empty((buf_rows, nf), np.float32)
+                    nbytes = batch_rows * row_bytes
+                    file_pos = data_start + (g0 + b0) * row_bytes
+                    _read_exact(fh, read_mv[:nbytes])
+                    if sys.byteorder != "little":
+                        read_buf[:batch_rows].byteswap(inplace=True)
+                    if pool is not None:
+                        futs = [
+                            pool.submit(
+                                pass1_block,
+                                read_buf[a - b0:b - b0],
+                                None if work_buf is None else work_buf[a - b0:b - b0],
+                            )
+                            for a, b in b_spans
+                        ]
+                        parts = [fu.result() for fu in futs]
+                    else:
+                        parts = [
+                            pass1_block(
+                                read_buf[a - b0:b - b0],
+                                None if work_buf is None else work_buf[a - b0:b - b0],
+                            )
+                            for a, b in b_spans
+                        ]
+                    for p1, p2, bad in parts:
+                        s1 += p1
+                        s2 += p2
+                        nonfinite_flags.append(bad)
+                    if drop_pass1:
+                        adv_end = ((file_pos + nbytes) // _PAGE_SIZE) * _PAGE_SIZE
+                        if adv_end > adv_cursor:
+                            _fadvise_dontneed(fd, adv_cursor, adv_end - adv_cursor)
+                            adv_cursor = adv_end
+                _detail("load: fill + moments", time.time() - tf)
+            if drop_pass1 and data_end > adv_cursor:
+                _fadvise_dontneed(fd, adv_cursor, data_end - adv_cursor)
+
+            mean, std = moments_to_mean_std(s1, s2, n)
+            _fadvise_sequential(fd, data_start, data_end - data_start)
+            fh.seek(data_start)
+            adv_cursor = (data_start // _PAGE_SIZE) * _PAGE_SIZE
+            span_i = 0
+            for g0 in range(0, n, group_rows):
+                ts = time.time()
+                rows = min(group_rows, n - g0)
+                spans = moment_blocks(rows, chunk)
+                for b0, b1, b_spans in _batch_raw_spans(spans, buf_rows):
+                    batch_rows = b1 - b0
+                    nbytes = batch_rows * row_bytes
+                    file_pos = data_start + (g0 + b0) * row_bytes
+                    _read_exact(fh, read_mv[:nbytes])
+                    if sys.byteorder != "little":
+                        read_buf[:batch_rows].byteswap(inplace=True)
+                    flags = nonfinite_flags[span_i:span_i + len(b_spans)]
+                    span_i += len(b_spans)
+                    if pool is not None:
+                        futs = [
+                            pool.submit(
+                                pass2_block,
+                                read_buf[a - b0:b - b0],
+                                None if work_buf is None else work_buf[a - b0:b - b0],
+                                bad,
+                                mean,
+                                std,
+                            )
+                            for (a, b), bad in zip(b_spans, flags)
+                        ]
+                        for fu in futs:
+                            fu.result()
+                    else:
+                        for (a, b), bad in zip(b_spans, flags):
+                            pass2_block(
+                                read_buf[a - b0:b - b0],
+                                None if work_buf is None else work_buf[a - b0:b - b0],
+                                bad,
+                                mean,
+                                std,
+                            )
+                    src_out = read_buf if work_buf is None else work_buf
+                    out[g0 + b0:g0 + b1] = src_out[:batch_rows]
+                    adv_end = ((file_pos + nbytes) // _PAGE_SIZE) * _PAGE_SIZE
+                    if adv_end > adv_cursor:
+                        _fadvise_dontneed(fd, adv_cursor, adv_end - adv_cursor)
+                        adv_cursor = adv_end
+                _detail("load: standardise", time.time() - ts)
+            if data_end > adv_cursor:
+                _fadvise_dontneed(fd, adv_cursor, data_end - adv_cursor)
+    finally:
+        read_mv = read_buf = byte_buf = work_buf = None
+        if pool is not None:
+            pool.shutdown(wait=True)
+        vars(_TLS).pop("moments", None)
+    return s1, s2
+
+
 def _standardise_rows(X, mean, std, i0, i1):
-    view = X[i0:i1]
-    np.subtract(view, mean, out=view)
-    np.divide(view, std, out=view)
-    np.clip(view, -8, 8, out=view)
+    end = min(X.shape[0], i1)
+    if end <= i0:
+        return
+    nf = X.shape[1]
+    strip = max(1, min(end - i0, _L2_TILE_BYTES // max(1, nf * 4)))
+    for s0 in range(i0, end, strip):
+        view = X[s0:min(end, s0 + strip)]
+        np.subtract(view, mean, out=view)
+        np.divide(view, std, out=view)
+        np.clip(view, -8, 8, out=view)
 
 
 def standardise_matrix(X, mean, std, chunk, threads=1, initializer=None, block=65536):
@@ -1038,6 +1675,7 @@ def standardise_matrix(X, mean, std, chunk, threads=1, initializer=None, block=6
     is the original serial loop over `chunk`-row views.
     """
     n = X.shape[0]
+    _madvise_memmap(X, "sequential")
     if threads <= 1:
         # In place on each chunk: `(Xs[i:j] - mean) / std` made two chunk-sized copies.
         for i in range(0, n, chunk):
@@ -1052,9 +1690,9 @@ def standardise_matrix(X, mean, std, chunk, threads=1, initializer=None, block=6
 
 
 def _row_ids(spec_ids):
-    """`<prefix>_<flat row>` -> int64 flat rows, without a Python string per row."""
+    """`<prefix>_<flat row>` -> uint32 flat rows, without a Python string per row."""
     tail = pc.replace_substring_regex(spec_ids, pattern="^.*_", replacement="")
-    return pc.cast(tail, pa.int64()).to_numpy()
+    return pc.cast(tail, pa.uint32()).to_numpy()
 
 
 def _release_allocator_slack():
@@ -1131,14 +1769,22 @@ def _print_timers():
 
 def tda_q(scores, is_target):
     """Target-decoy q-values. scores desc; FDR=(decoys+1)/max(1,targets), q=running min."""
-    order = np.argsort(-scores, kind="stable")
-    t = is_target[order].astype(float)
-    ct = np.cumsum(t)
-    cd = np.cumsum(1 - t)
-    fdr = (cd + 1) / np.maximum(ct, 1)
-    q = np.minimum.accumulate(fdr[::-1])[::-1]
-    out = np.empty_like(q)
-    out[order] = q
+    n = len(scores)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    order = desc_order(scores)                       # 8 B/row
+    t = np.asarray(is_target)[order] == 1            # 1 B/row (bool)
+    ct = np.cumsum(t, dtype=np.int64)                # 8 B/row (peak: 17 B)
+    np.logical_not(t, out=t)                         # flip in place (no temp!)
+    fdr = np.cumsum(t, dtype=np.float64)             # 8 B/row (peak: 25 B)
+    del t                                            # 24 B/row
+    fdr += 1.0
+    np.maximum(ct, 1, out=ct)
+    np.divide(fdr, ct, out=fdr)                      # exact f64/i64->f64
+    del ct                                           # 16 B/row
+    np.minimum.accumulate(fdr[::-1], out=fdr[::-1])  # reverse running min in place
+    out = np.empty(n, dtype=np.float64)              # 8 B/row (peak: 24 B)
+    out[order] = fdr
     return out
 
 
@@ -1172,11 +1818,12 @@ def desc_order(scores):
     b = v.view(np.uint32)
     sign = np.uint32(0x80000000)
     key = np.where((b & sign) != 0, ~b, b | sign).astype(np.uint64)
+    del v, b, nan
     key <<= np.uint64(32)
     key |= np.arange(n, dtype=np.uint64)
     key.sort()
     key &= np.uint64(0xFFFFFFFF)
-    return key.astype(np.int64)
+    return key.view(np.int64)
 
 
 def select_positives(scores, is_target, thr, max_frac=0.5):
@@ -1210,7 +1857,8 @@ def select_positives(scores, is_target, thr, max_frac=0.5):
     if need > n_d or np.isnan(s).any():
         return None
     dec = s[~tgt]
-    cut = np.partition(dec, n_d - need)[n_d - need]
+    dec.partition(n_d - need)
+    cut = dec[n_d - need]
     del dec
     win = np.flatnonzero(s >= cut)
     if win.shape[0] > max_frac * n:
@@ -1255,7 +1903,7 @@ def _count_at_fdr_sorted(t_sorted, fdr):
     return int(ct[last]), last
 
 
-def n_targets_at_col(col, tgt, fdr, topk=0):
+def n_targets_at_col(col, tgt, fdr, topk=0, n_t=None):
     """`n_targets_at(col, tgt, fdr)` for one column, without sorting all of it.
 
     With topk > 0, only the top-k scores are sorted (argpartition is O(n)), falling back to
@@ -1267,6 +1915,10 @@ def n_targets_at_col(col, tgt, fdr, topk=0):
     was unchanged. 7.2x faster (17.0s -> 2.3s). Off by default for that reason - it only
     chooses the INITIALISATION feature, which the model then retrains away from, so the
     deviation is defensible, but it should be measured end to end before being turned on.
+
+    With topk == 0, uses a certified top window matching `_count_at_fdr_sorted`'s exact
+    inequality `(cd + 1) <= fdr * np.maximum(ct, 1)`, falling back to `desc_order` when the
+    window cannot be certified or exceeds half the rows. Never mutates `col`.
     """
     n = col.shape[0]
     if topk and topk < n:
@@ -1275,7 +1927,29 @@ def n_targets_at_col(col, tgt, fdr, topk=0):
         cnt, last = _count_at_fdr_sorted(tgt[idx], fdr)
         if last < topk - 1:            # boundary resolved inside the window
             return cnt
-    order = np.argsort(-col, kind="stable")
+    n_t = int(np.count_nonzero(tgt)) if n_t is None else int(n_t)
+    n_d = n - n_t
+    if n == 0 or n_t == 0:
+        return 0
+    if np.isfinite(fdr) and fdr >= 0.0:
+        need = int(fdr * n_t) + 1
+        if need <= n_d and not np.isnan(col).any():
+            dec = col[~tgt]
+            dec.partition(n_d - need)
+            cut = dec[n_d - need]
+            del dec
+            win = np.flatnonzero(col >= cut)
+            if win.shape[0] <= 0.5 * n:
+                order = win[desc_order(col[win])]
+                t = tgt[order]
+                ct = np.cumsum(t, dtype=np.int64)
+                cd = np.cumsum(~t, dtype=np.int64)
+                if float(cd[-1]) + 1.0 > fdr * float(n_t):
+                    ok = (cd + 1) <= fdr * np.maximum(ct, 1)
+                    if not ok.any():
+                        return 0
+                    return int(ct[int(np.flatnonzero(ok)[-1])])
+    order = desc_order(col)
     return _count_at_fdr_sorted(tgt[order], fdr)[0]
 
 
@@ -1317,35 +1991,116 @@ def n_targets_at_many(X, is_target, fdr, topk=0, workers=1, initializer=None):
     Ties resolve toward the lowest column index and sign +1, matching the original nested
     loop, which scanned j ascending with sign +1 before -1 and used a strict `>`.
 
-    With `workers > 1` the columns are counted on a thread pool (numpy's argsort, cumsum and
-    fancy indexing release the GIL), one task per column evaluating both signs from the same
-    column read. Every count is computed exactly as in the serial loop, and the winner is
-    then reduced over (j, sign) in the serial loop's order with the same strict `>`, so the
-    result does not depend on the thread count or on task completion order. `initializer`
-    runs once per pool thread; the worker passes its flush-to-zero setting there, because a
-    new thread does not inherit the main thread's floating-point control state on Windows.
+    Reads `X` in cache-line tiled column strips (up to 16 columns, capped at 256 MiB)
+    transposed in L2-resident row strips, negates each owned contiguous column in place for
+    the second sign, and reuses one `ThreadPoolExecutor` across tiles when `workers > 1`.
+    The winner is reduced in ascending `(j, sign=(1, -1))` order with strict `>`.
     """
     tgt = np.asarray(is_target).astype(bool)
-
-    def both_signs(j):
-        col = np.ascontiguousarray(X[:, j])
-        return (n_targets_at_col(col, tgt, fdr, topk=topk),
-                n_targets_at_col(-col, tgt, fdr, topk=topk))
-
-    ncol = X.shape[1]
+    n_rows, ncol = X.shape
+    if ncol == 0:
+        return 0, 1, -1
+    n_t = int(np.count_nonzero(tgt))
+    itemsize = int(getattr(X, "dtype", np.dtype(np.float32)).itemsize) or 4
+    tile_w = max(1, min(16, ncol, (256 << 20) // max(1, n_rows * itemsize)))
+    strip = 4096
+    best_j, best_sign, best_n = 0, 1, -1
+    pool = None
     if workers > 1 and ncol > 1:
         from concurrent.futures import ThreadPoolExecutor
 
-        with ThreadPoolExecutor(max_workers=min(int(workers), ncol),
-                                initializer=initializer) as ex:
-            counts = list(ex.map(both_signs, range(ncol)))
-    else:
-        counts = [both_signs(j) for j in range(ncol)]
+        pool = ThreadPoolExecutor(
+            max_workers=min(int(workers), ncol), initializer=initializer
+        )
+    try:
+        for j0 in range(0, ncol, tile_w):
+            j1 = min(ncol, j0 + tile_w)
+            w = j1 - j0
+            if w == 1:
+                tile = np.array(X[:, j0], copy=True).reshape(1, n_rows)
+            else:
+                tile = np.empty((w, n_rows), dtype=X.dtype)
+                for r0 in range(0, n_rows, strip):
+                    r1 = min(n_rows, r0 + strip)
+                    np.copyto(tile[:, r0:r1], X[r0:r1, j0:j1].T)
+
+            def both_signs(k, _tile=tile):
+                col = _tile[k]
+                c_pos = n_targets_at_col(col, tgt, fdr, topk=topk, n_t=n_t)
+                np.negative(col, out=col)
+                c_neg = n_targets_at_col(col, tgt, fdr, topk=topk, n_t=n_t)
+                return c_pos, c_neg
+
+            if pool is not None and w > 1:
+                counts = list(pool.map(both_signs, range(w)))
+            else:
+                counts = [both_signs(k) for k in range(w)]
+            del both_signs, tile
+            for k, pair in enumerate(counts):
+                j = j0 + k
+                for sign, c in zip((1, -1), pair):
+                    if c > best_n:
+                        best_n, best_j, best_sign = c, j, sign
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
+    return best_j, best_sign, best_n
+
+
+def scan_init_features(X, row_idx, ysamp, fdr, topk=0, workers=1, initializer=None,
+                       max_bytes=_INIT_SCAN_CAP_BYTES, return_best_col=False):
+    """Best `(column, sign, count)` over `X[row_idx]`, column-blocked to <= `max_bytes`.
+
+    When `(len(row_idx), ncol)` fits within `max_bytes` (the default 300,000 x 387 sample
+    is ~443 MiB <= 512 MiB), gathers in one shot and runs `n_targets_at_many`. When it
+    exceeds `max_bytes` (e.g. after the init-scan escalation ladder widens to millions of
+    rows), gathers contiguous column slices `X[row_idx, j0:j1]` of at most
+    `max(1, max_bytes // (len(row_idx) * itemsize))` columns and deletes each block before
+    gathering the next, capping peak RAM at <= `max_bytes` (or one column if a single
+    column exceeds `max_bytes`). Tie-breaking is identical to `n_targets_at_many` on the
+    full sample: lowest column index, sign +1 before -1, strict `>`.
+
+    When `return_best_col=True`, returns `(best_j, best_sign, best_n, best_col)` with an
+    owned contiguous float32 copy of the winning column so the caller does not re-gather it.
+    """
+    idx = np.asarray(row_idx)
+    n_rows = len(idx)
+    ncol = X.shape[1]
+    itemsize = int(getattr(X, "dtype", np.dtype(np.float32)).itemsize) or 4
+    row_bytes = max(1, n_rows * itemsize)
+    if max_bytes <= 0 or n_rows * ncol * itemsize <= max_bytes:
+        Xsamp = np.ascontiguousarray(X[idx])
+        best_col = None
+        try:
+            bj, bs, bn = n_targets_at_many(
+                Xsamp, ysamp, fdr, topk=topk, workers=workers, initializer=initializer,
+            )
+            if return_best_col:
+                best_col = np.array(Xsamp[:, bj], dtype=np.float32, copy=True)
+        finally:
+            del Xsamp
+        if return_best_col:
+            return bj, bs, bn, best_col
+        return bj, bs, bn
+    block_cols = max(1, int(max_bytes) // row_bytes)
     best_j, best_sign, best_n = 0, 1, -1
-    for j, pair in enumerate(counts):
-        for sign, c in zip((1, -1), pair):
-            if c > best_n:
-                best_n, best_j, best_sign = c, j, sign
+    best_col = None
+    for j0 in range(0, ncol, block_cols):
+        j1 = min(ncol, j0 + block_cols)
+        blk = np.ascontiguousarray(X[idx, j0:j1])
+        try:
+            bj, bs, bn = n_targets_at_many(
+                blk, ysamp, fdr, topk=topk, workers=workers, initializer=initializer,
+            )
+            if bn > best_n:
+                best_n, best_j, best_sign = bn, j0 + bj, bs
+                if return_best_col:
+                    best_col = None
+                    best_col = np.array(blk[:, bj], dtype=np.float32, copy=True)
+        finally:
+            del blk
+    if return_best_col:
+        return best_j, best_sign, best_n, best_col
     return best_j, best_sign, best_n
 
 
@@ -1366,14 +2121,15 @@ def n_targets_at_many(X, is_target, fdr, topk=0, workers=1, initializer=None):
 _FREE_MULTIPLIER = 2.0
 
 
-def available_ram_bytes():
-    """Physical memory currently available, or None when it cannot be determined.
+def available_memory_bytes():
+    """`(avail_phys, avail_swap, avail_commit)` in bytes, with unknown entries as None.
 
     No new dependency: `psutil` is not in the rescore environment and adding it to reach
-    one number is not worth the resolver risk. Windows goes through
-    `GlobalMemoryStatusEx`, Linux reads `MemAvailable` (which accounts for reclaimable
-    cache, unlike MemFree), and anything else returns None so the caller keeps the fixed
-    default rather than guessing.
+    one number is not worth the resolver risk. Windows goes through `GlobalMemoryStatusEx`
+    (`ullAvailPhys`, `None`, `ullAvailPageFile` -- remaining commit limit = free RAM + free
+    pagefile), Linux reads `MemAvailable` and `SwapFree` from `/proc/meminfo` (setting
+    `swap = 0` when `MemAvailable` is present and `SwapFree` is absent), and anything else
+    returns `(None, None, None)` so the caller keeps the fixed default rather than guessing.
     """
     try:
         if sys.platform == "win32":
@@ -1395,15 +2151,26 @@ def available_ram_bytes():
             m = _MemStatus()
             m.dwLength = ctypes.sizeof(_MemStatus)
             if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
-                return None
-            return int(m.ullAvailPhys)
+                return (None, None, None)
+            return (int(m.ullAvailPhys), None, int(m.ullAvailPageFile))
+        avail_phys = None
+        avail_swap = None
         with open("/proc/meminfo", encoding="utf-8") as fh:
             for line in fh:
                 if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
+                    avail_phys = int(line.split()[1]) * 1024
+                elif line.startswith("SwapFree:"):
+                    avail_swap = int(line.split()[1]) * 1024
+        if avail_phys is not None and avail_swap is None:
+            avail_swap = 0
+        return (avail_phys, avail_swap, None)
     except Exception:  # noqa: BLE001 - any failure means "cannot tell", never fatal
-        return None
-    return None
+        return (None, None, None)
+
+
+def available_ram_bytes():
+    """Physical memory currently available, or None when it cannot be determined."""
+    return available_memory_bytes()[0]
 
 
 def auto_stream_threshold_gb(default_gb):
@@ -1414,22 +2181,42 @@ def auto_stream_threshold_gb(default_gb):
     13% and took the memmap path instead of the roughly 20 minutes it needed in RAM.
 
     The memmap is treated as a last resort rather than a safety margin, so the threshold
-    is `_FREE_MULTIPLIER` times free memory -- above it, not under it. Between 1x and 2x
-    the operating system pages, which for this access pattern is much cheaper than the
-    memmap; beyond that the paging thrashes and the memmap is the better of two bad
-    options. Never returns less than `default_gb`, so a machine too small to benefit
-    keeps exactly today's behaviour.
+    is `_FREE_MULTIPLIER` times free memory -- capped by available swap on Linux or
+    remaining commit limit on Windows so a swapless or low-pagefile host streams before
+    OOM. Never returns less than `default_gb`, so a machine too small to benefit keeps
+    today's behaviour.
 
     Returns `(threshold_gb, why)` so the caller can say where the number came from.
     """
-    free = available_ram_bytes()
+    free, swap_free, avail_commit = available_memory_bytes()
     if not free:
         return default_gb, "default (available memory could not be determined)"
     free_gb = free / 1024 ** 3
-    derived = free_gb * _FREE_MULTIPLIER
+    base = free_gb * _FREE_MULTIPLIER
+    why = f"{_FREE_MULTIPLIER:g}x the {free_gb:.1f} GiB free"
+    derived = base
+    if swap_free is not None:
+        if swap_free == 0:
+            cap = free_gb * 0.80
+            cap_why = f"capped at 0.80x {free_gb:.1f} GiB free (no free swap)"
+        else:
+            swap_gb = swap_free / 1024 ** 3
+            cap = free_gb * 0.85 + swap_gb * 0.50
+            cap_why = (
+                f"capped at 0.85x {free_gb:.1f} GiB free + 0.50x {swap_gb:.1f} GiB free swap"
+            )
+        if cap < base:
+            derived = cap
+            why = cap_why
+    elif avail_commit is not None:
+        commit_gb = avail_commit / 1024 ** 3
+        cap = commit_gb * 0.85
+        if cap < base:
+            derived = cap
+            why = f"capped at 0.85x {commit_gb:.1f} GiB available commit"
     if derived <= default_gb:
         return default_gb, f"default ({free_gb:.1f} GiB free is not enough to raise it)"
-    return derived, f"{_FREE_MULTIPLIER:g}x the {free_gb:.1f} GiB free"
+    return derived, why
 
 # Whether this process flushes subnormals to zero; `_fp_thread_init` copies it to a thread.
 _FLUSH = {"on": False}
@@ -1459,6 +2246,40 @@ class _TrainConfig:
 def _keyed_rng(key):
     """A numpy Generator seeded from a tuple of non-negative integers."""
     return np.random.default_rng([int(k) % (2 ** 63) for k in key])
+
+
+_SUPERBATCH_CAP_BYTES = 2 << 30
+
+
+def _pregather_budget_bytes(pregather_gb, device, cuda_mem_info=None):
+    """Byte budget for full training-set pregather, capped by free VRAM on CUDA."""
+    import math
+
+    pg = float(pregather_gb)
+    if math.isnan(pg) or pg <= 0:
+        return 0
+    cpu_budget = (1 << 60) if math.isinf(pg) else int(pg * 1024 ** 3)
+    if device == "cuda" and cuda_mem_info is not None:
+        free_vram, _ = cuda_mem_info()
+        return min(cpu_budget, max(0, int(free_vram * 0.65)))
+    return cpu_budget
+
+
+def _superbatch_rows(n_use, nf, batch, pregather_gb, cap_bytes=_SUPERBATCH_CAP_BYTES):
+    """Rows per sorted super-batch: an exact multiple of `batch` when `< n_use`."""
+    import math
+
+    pg = float(pregather_gb)
+    if math.isinf(pg) and pg > 0:
+        budget = int(cap_bytes)
+    elif not math.isfinite(pg) or pg <= 0:
+        budget = 0
+    else:
+        budget = min(int(cap_bytes), int((pg * 1024 ** 3) // 4))
+    batch_i = int(batch)
+    max_rows = max(batch_i, budget // max(1, int(nf) * 4))
+    sb_rows = (max_rows // batch_i) * batch_i
+    return min(int(n_use), max(batch_i, sb_rows))
 
 
 def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=False):
@@ -1505,10 +2326,11 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
     else:
         get = lambda idx: X[idx]
         get_col = lambda idx, j: np.asarray(X[idx, j])
-    # A torch view of the in-memory matrix (shared memory, no copy) for `score_idx`. A
-    # read-only memmap (a parallel child's) makes torch warn that writes would be
-    # undefined; nothing here writes to it.
-    if not stream and GATHER == "torch":
+    # A torch view of the matrix or memmap (shared memory, no copy) for `score_idx` and
+    # `train_model`. A read-only memmap makes torch warn that writes would be undefined;
+    # nothing here writes to it. Guarded with `isinstance(X, np.ndarray)` (`np.memmap` is
+    # a subclass) so spy objects in unit tests cleanly take the numpy accessor path.
+    if GATHER == "torch" and isinstance(X, np.ndarray):
         import warnings
 
         with warnings.catch_warnings():
@@ -1517,6 +2339,7 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
     else:
         X_t = None
     _score_buf = [None]
+    _init_cache = {}
 
     class MLP(nn.Module):
         def __init__(self, d_in, hidden, p):
@@ -1534,13 +2357,12 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
     def train_model(train_idx, pos_weight, seed, warm=None, epochs=None, shuffle_key=None):
         """Minibatch train the MLP on `train_idx`.
 
-        The training row set is FIXED for all EPOCHS, so its features are gathered ONCE
-        into a contiguous tensor and each minibatch is then a cheap index into that
-        tensor. The previous code fancy-indexed the full feature matrix
-        (`Xs[idx]` / `mm[idx]`) once per minibatch, which measured ~25% of total runtime
-        at production scale. Falls back to the per-batch path when the gathered block
-        would exceed MUMDIA_NN_PREGATHER_GB, so the streaming backend keeps its low-RAM
-        guarantee on very large pools.
+        When `ntr * nf * 4` fits inside `_pregather_budget_bytes(...)`, gather the fixed
+        training row set ONCE into a contiguous tensor and index each minibatch out of it
+        with reused `xb_buf` and `yb_buf`. Otherwise use sorted super-batch gathering
+        (bounded by `min(2 GiB, PREGATHER_GB / 4)`, rounded down to a multiple of `BATCH`)
+        with ascending row reads into a single staging buffer and exact `perm` minibatch
+        order, double-buffered with pinned memory and CUDA events on GPU.
         """
         torch.manual_seed(seed)
         if warm is None:
@@ -1555,57 +2377,125 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
         lossf = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight, device=DEVICE))
         idx = np.asarray(train_idx)
         ntr = len(idx)
-        pregather = (ntr * nf * 4) <= PREGATHER_GB * 1024 ** 3
+        # A trailing minibatch of exactly one row makes BatchNorm1d raise "Expected more
+        # than 1 value per channel when training" (it cannot compute a batch variance
+        # from one sample). Drop that single row for this epoch; the permutation is
+        # reshuffled next epoch, so no row is systematically excluded from training.
+        n_use = ntr - 1 if (ntr % BATCH) == 1 and ntr > BATCH else ntr
+        pg_budget = _pregather_budget_bytes(
+            PREGATHER_GB,
+            DEVICE,
+            torch.cuda.mem_get_info if DEVICE == "cuda" else None,
+        )
+        pregather = (ntr * nf * 4) <= pg_budget
         if pregather:
-            Xt = torch.from_numpy(np.ascontiguousarray(get(idx))).to(DEVICE)
-            yt = torch.from_numpy(np.ascontiguousarray(y[idx])).to(DEVICE)
-            # One minibatch buffer for the whole call. `Xt[b]` allocated a fresh
-            # BATCH x nf tensor per step (6.3 MB at 4096 x 387, some 160k steps a run);
-            # `index_select` writes the same rows into this one. Allocated by torch, as
-            # `Xt[b]` was, so the model's input keeps the same alignment.
-            xb_buf = torch.empty((min(BATCH, ntr), nf), dtype=Xt.dtype, device=DEVICE)
-        for ep_i in range(n_ep):
-            m.train()
-            # numpy RNG drives the shuffle in both paths, so the training trajectory
-            # stays tied to the existing np.random.seed(seed) stream. Under
-            # MUMDIA_NN_PARALLEL the stream is keyed per (seed, fold, iteration, epoch)
-            # instead, so a fold's trajectory does not depend on the folds before it.
-            if shuffle_key is None:
-                order = np.random.permutation(ntr)
+            _madvise_memmap(X, "sequential")
+            if X_t is not None:
+                Xt = torch.index_select(
+                    X_t, 0, torch.from_numpy(np.ascontiguousarray(idx, dtype=np.int64))
+                ).to(DEVICE)
             else:
-                order = _keyed_rng(shuffle_key + (ep_i,)).permutation(ntr)
-            # A trailing minibatch of exactly one row makes BatchNorm1d raise "Expected more
-            # than 1 value per channel when training" (it cannot compute a batch variance
-            # from one sample). ntr changes with the selected positive set every iteration, so
-            # this is otherwise a lurking crash that could land in the final experiment-wide
-            # rescore, after every run's compute has been spent. Drop that single row for this
-            # epoch; the permutation is reshuffled next epoch, so no row is systematically
-            # excluded from training.
-            n_use = ntr - 1 if (ntr % BATCH) == 1 and ntr > BATCH else ntr
-            if pregather:
+                Xt = torch.from_numpy(np.ascontiguousarray(get(idx))).to(DEVICE)
+            yt = torch.from_numpy(np.ascontiguousarray(y[idx], dtype=np.float32)).to(DEVICE)
+            # Reused minibatch buffers for the whole call (eliminates per-step `Xt[b]`
+            # and `yt[b]` allocations while preserving torch allocator alignment).
+            xb_buf = torch.empty((min(BATCH, ntr), nf), dtype=Xt.dtype, device=DEVICE)
+            yb_buf = torch.empty(min(BATCH, ntr), dtype=yt.dtype, device=DEVICE)
+            for ep_i in range(n_ep):
+                m.train()
+                if shuffle_key is None:
+                    order = np.random.permutation(ntr)
+                else:
+                    order = _keyed_rng(shuffle_key + (ep_i,)).permutation(ntr)
                 perm_t = torch.from_numpy(order).to(DEVICE)
                 for i in range(0, n_use, BATCH):
                     b = perm_t[i:i + BATCH]
-                    xb = xb_buf[:len(b)]
+                    mb = len(b)
+                    xb = xb_buf[:mb]
+                    yb = yb_buf[:mb]
                     torch.index_select(Xt, 0, b, out=xb)
+                    torch.index_select(yt, 0, b, out=yb)
                     opt.zero_grad(set_to_none=True)
-                    lossf(m(xb), yt[b]).backward()
+                    lossf(m(xb), yb).backward()
                     opt.step()
-            else:
-                perm = idx[order]
-                for i in range(0, n_use, BATCH):
-                    b = perm[i:i + BATCH]
-                    Xb = torch.from_numpy(get(b)).to(DEVICE)
-                    yb = torch.from_numpy(y[b]).to(DEVICE)
-                    opt.zero_grad(set_to_none=True)
-                    lossf(m(Xb), yb).backward()
-                    opt.step()
-            _clamp_tiny(m, CLAMP_TINY, opt)
+                _clamp_tiny(m, CLAMP_TINY, opt)
+            return m, opt
+
+        _madvise_memmap(X, "random")
+        sb_rows = _superbatch_rows(n_use, nf, BATCH, PREGATHER_GB)
+        sb_buf = torch.empty((sb_rows, nf), dtype=torch.float32)
+        sb_buf_np = sb_buf.numpy() if X_t is None else None
+        mb_cap = min(BATCH, n_use)
+        is_cuda = DEVICE == "cuda"
+        if is_cuda:
+            xb_bufs = [
+                torch.empty((mb_cap, nf), dtype=torch.float32, pin_memory=True)
+                for _ in range(2)
+            ]
+            yb_bufs = [
+                torch.empty(mb_cap, dtype=torch.float32, pin_memory=True)
+                for _ in range(2)
+            ]
+            h2d_events = [torch.cuda.Event() for _ in range(2)]
+            slot_used = [False, False]
+            slot = 0
+        else:
+            xb_buf = torch.empty((mb_cap, nf), dtype=torch.float32)
+        try:
+            for ep_i in range(n_ep):
+                m.train()
+                if shuffle_key is None:
+                    order = np.random.permutation(ntr)
+                else:
+                    order = _keyed_rng(shuffle_key + (ep_i,)).permutation(ntr)
+                perm = idx[order[:n_use]]
+                for s0 in range(0, n_use, sb_rows):
+                    sb_perm = perm[s0:min(n_use, s0 + sb_rows)]
+                    k = len(sb_perm)
+                    sort_ord = np.argsort(sb_perm)
+                    sorted_rows = np.ascontiguousarray(sb_perm[sort_ord], dtype=np.int64)
+                    inv_ord = np.empty(k, dtype=np.int64)
+                    inv_ord[sort_ord] = np.arange(k, dtype=np.int64)
+                    if X_t is not None:
+                        torch.index_select(
+                            X_t, 0, torch.from_numpy(sorted_rows), out=sb_buf[:k]
+                        )
+                    else:
+                        sb_buf_np[:k] = get(sorted_rows)
+                    sb_y = torch.from_numpy(np.ascontiguousarray(y[sb_perm], dtype=np.float32))
+                    inv_ord_t = torch.from_numpy(inv_ord)
+                    for j in range(0, k, BATCH):
+                        loc = inv_ord_t[j:j + BATCH]
+                        mb = len(loc)
+                        if is_cuda:
+                            if slot_used[slot]:
+                                h2d_events[slot].synchronize()
+                            torch.index_select(sb_buf, 0, loc, out=xb_bufs[slot][:mb])
+                            yb_bufs[slot][:mb].copy_(sb_y[j:j + mb])
+                            xb = xb_bufs[slot][:mb].to(DEVICE, non_blocking=True)
+                            yb = yb_bufs[slot][:mb].to(DEVICE, non_blocking=True)
+                            h2d_events[slot].record()
+                            slot_used[slot] = True
+                            slot ^= 1
+                        else:
+                            xb = xb_buf[:mb]
+                            torch.index_select(sb_buf, 0, loc, out=xb)
+                            yb = sb_y[j:j + mb]
+                        opt.zero_grad(set_to_none=True)
+                        lossf(m(xb), yb).backward()
+                        opt.step()
+                _clamp_tiny(m, CLAMP_TINY, opt)
+        finally:
+            if is_cuda:
+                for si in range(2):
+                    if slot_used[si]:
+                        h2d_events[si].synchronize()
         return m, opt
 
     @torch.no_grad()
     def score_idx(m, idx):
         m.eval()
+        _madvise_memmap(X, "sequential")
         idx = np.asarray(idx)
         # The scores stay on the model's device until the end: `.cpu().numpy()` per batch
         # was a device synchronisation per batch on CUDA. On the CPU it is the same memory.
@@ -1616,15 +2506,36 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
                 b = idx[i:i + step]
                 out[i:i + len(b)] = m(torch.from_numpy(get(b)).to(DEVICE))
             return out.cpu().numpy()
-        # In-memory backend: gather each scoring batch with `torch.index_select` into one
-        # buffer that lives for the whole run. `Xs[b]` was a single-threaded numpy fancy
-        # index plus a fresh 25 MB allocation per batch (16,384 x 387 float32); the torch
-        # gather runs on the intra-op threads and writes the same values into the same
-        # shape. The buffer is allocated by numpy, as `Xs[b]` was, and wrapped without a
-        # copy, so the model's input keeps the old allocator's alignment rather than
-        # torch's 64-byte one: a BLAS kernel may pick its code path by input alignment.
-        # The streaming backend keeps the numpy path above, which reads the memmap.
         idx_t = torch.from_numpy(np.ascontiguousarray(idx, dtype=np.int64))
+        if DEVICE == "cuda":
+            state = _score_buf[0]
+            if state is None:
+                bufs = [
+                    torch.empty((step, nf), dtype=torch.float32, pin_memory=True)
+                    for _ in range(2)
+                ]
+                events = [torch.cuda.Event() for _ in range(2)]
+                state = _score_buf[0] = (bufs, events, [False, False])
+            bufs, events, used = state
+            slot = 0
+            try:
+                for i in range(0, len(idx), step):
+                    k = min(step, len(idx) - i)
+                    if used[slot]:
+                        events[slot].synchronize()
+                    xb = bufs[slot][:k]
+                    torch.index_select(X_t, 0, idx_t[i:i + k], out=xb)
+                    out[i:i + k] = m(xb.to(DEVICE, non_blocking=True))
+                    events[slot].record()
+                    used[slot] = True
+                    slot ^= 1
+            finally:
+                for si in range(2):
+                    if used[si]:
+                        events[si].synchronize()
+                        used[si] = False
+            return out.cpu().numpy()
+        # CPU path: numpy-allocated buffer preserves allocator alignment for BLAS kernels.
         buf = _score_buf[0]
         if buf is None:
             buf = _score_buf[0] = torch.from_numpy(np.empty((step, nf), np.float32))
@@ -1635,7 +2546,7 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
             out[i:i + k] = m(xb.to(DEVICE))
         return out.cpu().numpy()
 
-    def run_fold(seed, f):
+    def run_fold(seed, f, init_override=None):
         """Train fold `f` under seed `seed`; return (held-out rows, their scores).
 
         The fold body of the original per-seed loop, unchanged. Every fold's work is
@@ -1647,6 +2558,8 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
         te_idx = np.where(fold == f)[0]
         ytr = y[tr_idx]
         tgt_tr = ytr == 1
+        neg = ~tgt_tr
+        neg_count = int(np.count_nonzero(neg))
         if len(tr_idx) == 0 or len(te_idx) == 0:
             raise RuntimeError(
                 f"fold {f} is empty in training or holdout; reduce MUMDIA_NN_FOLDS"
@@ -1659,39 +2572,69 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
         # only. The old global selection inspected held-out labels and made
         # the nominal OOF scores optimistic. For very large folds, sample
         # evenly across the deterministic training order rather than taking
-        # only the file head.
+        # only the file head. Cache the winning metadata per fold across seeds.
         _t = time.time()
-        sample_n = min(len(tr_idx), init_sample_limit)
-        while True:
-            if sample_n >= len(tr_idx):
-                sample_n, init_idx = len(tr_idx), tr_idx
-            else:
-                positions = np.linspace(0, len(tr_idx) - 1, sample_n, dtype=np.int64)
-                init_idx = tr_idx[positions]
-            Xsamp, ysamp = get(init_idx), y[init_idx]
-            # One column at a time, both signs from the SAME column read, vectorised
-            # over feature blocks (see n_targets_at_many): same counts and tie-breaking
-            # as the per-feature scan, ~387x fewer Python-level argsort calls.
-            scan_n = scan_workers(SCAN_THREADS, len(init_idx), Xsamp.shape[1],
-                                  SCAN_ROWS_PER_THREAD, SCAN_MEM_BYTES)
-            best_j, best_sign, best_n = n_targets_at_many(
-                Xsamp, ysamp, TRAIN_FDR, topk=env_i("MUMDIA_NN_INIT_TOPK", 0),
-                workers=scan_n, initializer=_fp_thread_init,
-            )
-            if best_n > 0 or sample_n >= len(tr_idx):
-                break
-            # Nothing passes on this sample. That is a property of the sample size
-            # relative to the pool's true fraction, not of the features: a pool that
-            # is overwhelmingly false (35M candidates screened, 8M PSMs accepted, a
-            # few thousand true) puts too few true rows into a fixed 300k sample for
-            # any column to accumulate 100 targets before its first decoy. Rescan on
-            # 4x the rows rather than rank the fold by an arbitrary column.
-            next_n = min(len(tr_idx), sample_n * 4)
-            print(f"  seed {seed} fold {f}: no feature reaches {TRAIN_FDR:.0%} on a "
-                  f"{sample_n}-row init sample; rescanning on {next_n} rows", flush=True)
-            del Xsamp, ysamp
-            sample_n = next_n
-        score_tr = (best_sign * get_col(tr_idx, best_j)).astype(np.float32)
+        cached_init = init_override if init_override is not None else _init_cache.get(f)
+        best_col = None
+        if cached_init is not None:
+            best_j, best_sign, best_n, sample_n, scan_n = cached_init
+            _init_cache[f] = cached_init
+        else:
+            sample_n = min(len(tr_idx), init_sample_limit)
+            init_topk = env_i("MUMDIA_NN_INIT_TOPK", 0)
+            while True:
+                use_full = sample_n >= len(tr_idx)
+                if use_full:
+                    sample_n, init_idx = len(tr_idx), tr_idx
+                else:
+                    init_idx = tr_idx[np.linspace(0, len(tr_idx) - 1, sample_n, dtype=np.int64)]
+                ysamp = y[init_idx]
+                # One column at a time, both signs from the SAME column read, vectorised
+                # over feature blocks (see scan_init_features / n_targets_at_many): same
+                # counts and tie-breaking as the per-feature scan, column-blocked to <= 512 MiB
+                # when escalated so peak RAM stays bounded.
+                scan_n = scan_workers(SCAN_THREADS, len(init_idx), nf,
+                                      SCAN_ROWS_PER_THREAD, SCAN_MEM_BYTES)
+                if use_full:
+                    best_j, best_sign, best_n, best_col = scan_init_features(
+                        X, init_idx, ysamp, TRAIN_FDR, topk=init_topk,
+                        workers=scan_n, initializer=_fp_thread_init,
+                        max_bytes=_INIT_SCAN_CAP_BYTES, return_best_col=True,
+                    )
+                else:
+                    best_j, best_sign, best_n = scan_init_features(
+                        X, init_idx, ysamp, TRAIN_FDR, topk=init_topk,
+                        workers=scan_n, initializer=_fp_thread_init,
+                        max_bytes=_INIT_SCAN_CAP_BYTES,
+                    )
+                if best_n > 0 or use_full:
+                    break
+                # Nothing passes on this sample. That is a property of the sample size
+                # relative to the pool's true fraction, not of the features: a pool that
+                # is overwhelmingly false (35M candidates screened, 8M PSMs accepted, a
+                # few thousand true) puts too few true rows into a fixed 300k sample for
+                # any column to accumulate 100 targets before its first decoy. Rescan on
+                # 4x the rows rather than rank the fold by an arbitrary column.
+                next_n = min(len(tr_idx), sample_n * 4)
+                print(f"  seed {seed} fold {f}: no feature reaches {TRAIN_FDR:.0%} on a "
+                      f"{sample_n}-row init sample; rescanning on {next_n} rows", flush=True)
+                del ysamp, init_idx
+                sample_n = next_n
+            del ysamp, init_idx
+            _init_cache[f] = (best_j, best_sign, best_n, sample_n, scan_n)
+        if best_col is not None:
+            score_tr = best_col
+            del best_col
+        else:
+            del best_col
+            n_tr = len(tr_idx)
+            score_tr = np.empty(n_tr, dtype=np.float32)
+            col_step = 262144
+            for c0 in range(0, n_tr, col_step):
+                c1 = min(n_tr, c0 + col_step)
+                score_tr[c0:c1] = get_col(tr_idx[c0:c1], best_j)
+        if best_sign < 0:
+            np.negative(score_tr, out=score_tr)
         _t = _tick("2_init_feature_scan", _t)
         print(f"  seed {seed} fold {f}: init={feat_cols[best_j]} "
               f"sign{best_sign:+d} ({best_n}@{TRAIN_FDR:.0%} "
@@ -1701,6 +2644,8 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
         prev_pos = None
         used_iters = 0
         score_tr_current = True
+        stopped_early = False
+        pos_count = 0
         for it in range(ITERS):
             _tsel = time.time()
             pos = (select_positives(score_tr, tgt_tr, TRAIN_FDR)
@@ -1712,25 +2657,26 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
                 # (the bootstrap ladder below needs every q-value).
                 SELECT_COUNTS["full"] = SELECT_COUNTS.get("full", 0) + 1
                 q = tda_q(score_tr, ytr)
-                pos = (q <= TRAIN_FDR) & (ytr == 1)
-            if model is None and not np.any(pos) and INIT_FDR_MAX > 0:
-                # Bootstrap only. The init feature ranks the whole fold here, and on a
-                # pool that is overwhelmingly false no single column may reach the
-                # training FDR although the model trained on a looser first selection
-                # will. Loosen this one selection in steps up to INIT_FDR_MAX; the next
-                # iteration re-selects at TRAIN_FDR on the model's scores as always.
-                for fdr in (0.02, 0.05, 0.1):
-                    if fdr > INIT_FDR_MAX + 1e-12:
-                        break
-                    pos = (q <= fdr) & (ytr == 1)
-                    if np.any(pos):
-                        print(f"  seed {seed} fold {f}: init feature has no target at "
-                              f"{TRAIN_FDR:.0%}; bootstrap positives selected at {fdr:.0%} "
-                              f"({int(pos.sum())} rows), later iterations use {TRAIN_FDR:.0%}",
-                              flush=True)
-                        break
-            neg = ytr == 0
-            if not np.any(pos):
+                pos = (q <= TRAIN_FDR) & tgt_tr
+                if model is None and not np.any(pos) and INIT_FDR_MAX > 0:
+                    # Bootstrap only. The init feature ranks the whole fold here, and on a
+                    # pool that is overwhelmingly false no single column may reach the
+                    # training FDR although the model trained on a looser first selection
+                    # will. Loosen this one selection in steps up to INIT_FDR_MAX; the next
+                    # iteration re-selects at TRAIN_FDR on the model's scores as always.
+                    for fdr in (0.02, 0.05, 0.1):
+                        if fdr > INIT_FDR_MAX + 1e-12:
+                            break
+                        pos = (q <= fdr) & tgt_tr
+                        if np.any(pos):
+                            print(f"  seed {seed} fold {f}: init feature has no target at "
+                                  f"{TRAIN_FDR:.0%}; bootstrap positives selected at {fdr:.0%} "
+                                  f"({int(np.count_nonzero(pos))} rows), later iterations use {TRAIN_FDR:.0%}",
+                                  flush=True)
+                            break
+                del q
+            pos_count = int(np.count_nonzero(pos))
+            if pos_count == 0:
                 raise RuntimeError(
                     f"fold {f} selected no positive targets at training FDR "
                     f"{TRAIN_FDR}; use a larger PSM pool or review the feature contract"
@@ -1745,96 +2691,105 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
             # MUMDIA_NN_EARLY_STOP_TOL=0 restores exact-equality; EARLY_STOP=0 disables.
             if model is not None and prev_pos is not None:
                 churn = int(np.count_nonzero(pos != prev_pos))
-                frac = churn / max(1, int(pos.sum()))
+                frac = churn / max(1, pos_count)
                 print(f"  seed {seed} fold {f}: iter {used_iters} positive-set churn "
-                      f"{churn} ({frac:.3%} of {int(pos.sum())})", flush=True)
+                      f"{churn} ({frac:.3%} of {pos_count})", flush=True)
                 if EARLY_STOP and frac <= EARLY_STOP_TOL:
                     print(f"  seed {seed} fold {f}: converged after {used_iters} "
                           f"iteration(s) (churn {frac:.3%} <= tol "
                           f"{EARLY_STOP_TOL:.3%}); skipping "
                           f"{ITERS - used_iters} remaining", flush=True)
+                    stopped_early = True
                     _detail("selection", time.time() - _tsel)
                     break
             prev_pos = pos
-            sel = tr_idx[pos | neg]
-            sel_pos, sel_neg = int(pos.sum()), int(neg.sum())
-            pos_i = tr_idx[pos]
-            neg_i = tr_idx[neg]
-            if NEG_RATIO > 0 and len(neg_i) > NEG_RATIO * len(pos_i):
-                # Cap negatives at NEG_RATIO x the positives selected THIS iteration.
-                # Training on every decoy in the fold is ~15-19:1 in practice, so most
-                # gradient steps are spent on negatives. `pos_weight` below is recomputed
-                # from the capped set, so the loss stays balanced for what is actually
-                # trained on.
-                #
-                # This does NOT touch the FDR: decoys are thinned for TRAINING only, while
-                # scoring, target/decoy competition and q-values still use the full pool.
-                # It can move the learned boundary, hence a knob rather than a default.
-                #
-                # NEG_SELECT decides WHICH decoys survive. `random` keeps the shape of the
-                # decoy distribution. `margin` keeps the highest-scoring ones, i.e. the
-                # only part of that distribution still competing with accepted targets,
-                # at the cost of never showing the model the easy bulk. `hybrid` splits
-                # the budget between the two.
-                keep_n = max(1, int(round(NEG_RATIO * len(pos_i))))
-                rs_n = np.random.RandomState(
-                    (int(seed) * 7919 + int(f) * 104729 + used_iters * 31) % (2 ** 32)
-                )
-                if NEG_SELECT == "random":
-                    neg_i = rs_n.choice(neg_i, size=min(keep_n, len(neg_i)), replace=False)
-                else:
-                    s_neg = score_tr[neg]
-                    order = (desc_order(s_neg) if SELECT == "window"
-                             else np.argsort(-s_neg, kind="stable"))
-                    if NEG_SELECT == "margin":
-                        take = order[:keep_n]
+            sel_pos, sel_neg = pos_count, neg_count
+            need_split = (NEG_RATIO > 0) or (TRAIN_SUB > 0)
+            if need_split:
+                pos_i = tr_idx[pos]
+                neg_i = tr_idx[neg]
+                sel = None
+                if NEG_RATIO > 0 and len(neg_i) > NEG_RATIO * len(pos_i):
+                    # Cap negatives at NEG_RATIO x the positives selected THIS iteration.
+                    # Training on every decoy in the fold is ~15-19:1 in practice, so most
+                    # gradient steps are spent on negatives. `pos_weight` below is recomputed
+                    # from the capped set, so the loss stays balanced for what is actually
+                    # trained on.
+                    #
+                    # This does NOT touch the FDR: decoys are thinned for TRAINING only, while
+                    # scoring, target/decoy competition and q-values still use the full pool.
+                    # It can move the learned boundary, hence a knob rather than a default.
+                    #
+                    # NEG_SELECT decides WHICH decoys survive. `random` keeps the shape of the
+                    # decoy distribution. `margin` keeps the highest-scoring ones, i.e. the
+                    # only part of that distribution still competing with accepted targets,
+                    # at the cost of never showing the model the easy bulk. `hybrid` splits
+                    # the budget between the two.
+                    keep_n = max(1, int(round(NEG_RATIO * len(pos_i))))
+                    rs_n = np.random.RandomState(
+                        (int(seed) * 7919 + int(f) * 104729 + used_iters * 31) % (2 ** 32)
+                    )
+                    if NEG_SELECT == "random":
+                        neg_i = rs_n.choice(neg_i, size=min(keep_n, len(neg_i)), replace=False)
                     else:
-                        k_hard = max(1, int(round(MARGIN_FRAC * keep_n)))
-                        hard, rest = order[:k_hard], order[k_hard:]
-                        k_rand = min(max(0, keep_n - k_hard), len(rest))
-                        rand = (
-                            rs_n.choice(rest, size=k_rand, replace=False)
-                            if k_rand
-                            else np.empty(0, np.int64)
-                        )
-                        take = np.concatenate([hard, rand]).astype(np.int64)
-                    neg_i = neg_i[np.sort(take)]
-                sel = np.sort(np.concatenate([pos_i, neg_i]))
-                sel_pos, sel_neg = len(pos_i), len(neg_i)
-                print(
-                    "  seed %s fold %s: negative cap %.2fx (%s) -> %d neg for %d pos"
-                    % (seed, f, NEG_RATIO, NEG_SELECT, sel_neg, sel_pos),
-                    flush=True,
-                )
-            if TRAIN_SUB > 0:
-                # Stratified subsample of the training rows for THIS iteration.
-                # Positives and negatives are thinned by the same factor, so the class
-                # balance -- and therefore pos_weight below -- is unchanged and only the
-                # number of gradient steps falls. Seeded per (seed, fold, iteration) so a
-                # rerun reproduces. Positive SELECTION still runs over the FULL fold, so
-                # this trades gradient steps for wall time without narrowing what can be
-                # discovered.
-                # thin whatever survived the negative cap above
-                frac = (
-                    TRAIN_SUB
-                    if TRAIN_SUB <= 1.0
-                    else min(1.0, TRAIN_SUB / max(1, len(sel)))
-                )
-                rs = np.random.RandomState(
-                    (int(seed) * 1000003 + int(f) * 1009 + used_iters) % (2 ** 32)
-                )
-                kp = max(1, int(round(len(pos_i) * frac)))
-                kn = max(1, int(round(len(neg_i) * frac)))
-                pos_i = rs.choice(pos_i, size=min(kp, len(pos_i)), replace=False)
-                neg_i = rs.choice(neg_i, size=min(kn, len(neg_i)), replace=False)
-                sel = np.sort(np.concatenate([pos_i, neg_i]))
-                sel_pos, sel_neg = len(pos_i), len(neg_i)
-                print(
-                    "  seed %s fold %s: train subsample frac=%.4f -> %d rows "
-                    "(%d pos / %d neg)"
-                    % (seed, f, frac, len(sel), sel_pos, sel_neg),
-                    flush=True,
-                )
+                        s_neg = score_tr[neg]
+                        order = (desc_order(s_neg) if SELECT == "window"
+                                 else np.argsort(-s_neg, kind="stable"))
+                        if NEG_SELECT == "margin":
+                            take = order[:keep_n]
+                        else:
+                            k_hard = max(1, int(round(MARGIN_FRAC * keep_n)))
+                            hard, rest = order[:k_hard], order[k_hard:]
+                            k_rand = min(max(0, keep_n - k_hard), len(rest))
+                            rand = (
+                                rs_n.choice(rest, size=k_rand, replace=False)
+                                if k_rand
+                                else np.empty(0, np.int64)
+                            )
+                            take = np.concatenate([hard, rand]).astype(np.int64)
+                        neg_i = neg_i[np.sort(take)]
+                    sel = np.sort(np.concatenate([pos_i, neg_i]))
+                    sel_pos, sel_neg = len(pos_i), len(neg_i)
+                    print(
+                        "  seed %s fold %s: negative cap %.2fx (%s) -> %d neg for %d pos"
+                        % (seed, f, NEG_RATIO, NEG_SELECT, sel_neg, sel_pos),
+                        flush=True,
+                    )
+                if TRAIN_SUB > 0:
+                    # Stratified subsample of the training rows for THIS iteration.
+                    # Positives and negatives are thinned by the same factor, so the class
+                    # balance -- and therefore pos_weight below -- is unchanged and only the
+                    # number of gradient steps falls. Seeded per (seed, fold, iteration) so a
+                    # rerun reproduces. Positive SELECTION still runs over the FULL fold, so
+                    # this trades gradient steps for wall time without narrowing what can be
+                    # discovered.
+                    # thin whatever survived the negative cap above
+                    sel_len = len(pos_i) + len(neg_i) if sel is None else len(sel)
+                    frac = (
+                        TRAIN_SUB
+                        if TRAIN_SUB <= 1.0
+                        else min(1.0, TRAIN_SUB / max(1, sel_len))
+                    )
+                    rs = np.random.RandomState(
+                        (int(seed) * 1000003 + int(f) * 1009 + used_iters) % (2 ** 32)
+                    )
+                    kp = max(1, int(round(len(pos_i) * frac)))
+                    kn = max(1, int(round(len(neg_i) * frac)))
+                    pos_i = rs.choice(pos_i, size=min(kp, len(pos_i)), replace=False)
+                    neg_i = rs.choice(neg_i, size=min(kn, len(neg_i)), replace=False)
+                    sel = np.sort(np.concatenate([pos_i, neg_i]))
+                    sel_pos, sel_neg = len(pos_i), len(neg_i)
+                    print(
+                        "  seed %s fold %s: train subsample frac=%.4f -> %d rows "
+                        "(%d pos / %d neg)"
+                        % (seed, f, frac, len(sel), sel_pos, sel_neg),
+                        flush=True,
+                    )
+                if sel is None:
+                    sel = tr_idx[pos | neg]
+                del pos_i, neg_i
+            else:
+                sel = tr_idx[pos | neg]
             pw = float(sel_neg) / max(1.0, float(sel_pos))
             _detail("selection", time.time() - _tsel)
             _t = time.time()
@@ -1850,6 +2805,7 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
                 sel, pw, seed, warm=warm_in, epochs=ep,
                 shuffle_key=(seed, f, used_iters) if KEYED_SHUFFLE else None,
             )
+            del sel
             _t = _tick("3_train", _t)
             if DEBUG_DENORMALS:
                 model.eval()
@@ -1872,14 +2828,18 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
         _t = time.time()
         te_scores = score_idx(model, te_idx)
         _t = _tick("5_score_holdout", _t)
-        if score_tr_current:
+        if stopped_early:
             print(f"  seed {seed} fold {f}: train targets@{TRAIN_FDR:.0%} = "
-                  f"{n_targets_at(score_tr, ytr, TRAIN_FDR)}", flush=True)
+                  f"{pos_count}", flush=True)
+        elif score_tr_current:
+            print(f"  seed {seed} fold {f}: train targets@{TRAIN_FDR:.0%} = "
+                  f"{n_targets_at_windowed(score_tr, ytr, TRAIN_FDR)}", flush=True)
         else:
             print(f"  seed {seed} fold {f}: held-out targets@{TRAIN_FDR:.0%} = "
                   f"{n_targets_at_windowed(te_scores, y[te_idx], TRAIN_FDR)}",
                   flush=True)
         return te_idx, te_scores
+    run_fold.init_cache = _init_cache
     return run_fold
 
 
@@ -1940,8 +2900,11 @@ def _parallel_child_init(spec):
     fold = np.load(spec["fold_path"])
     cfg = spec["cfg"]
     # The init scan's thread pool shares this process's budget; its result does not depend
-    # on the thread count.
+    # on the thread count. Divide the transient scan memory budget across concurrent workers.
     cfg.SCAN_THREADS = max(1, min(int(cfg.SCAN_THREADS), int(spec["threads"])))
+    cfg.SCAN_MEM_BYTES = max(
+        0, int(cfg.SCAN_MEM_BYTES) // max(1, int(spec.get("workers", 1)))
+    )
     _CHILD["run_fold"] = _build_trainer(torch, cfg, X, spec["stream"], y, fold,
                                         spec["feat_cols"], keyed_shuffle=True)
     parent = multiprocessing.parent_process()
@@ -1949,8 +2912,8 @@ def _parallel_child_init(spec):
         threading.Thread(target=_exit_with_parent, args=(parent,), daemon=True).start()
 
 
-def _parallel_child_task(seed, f):
-    """Train one (seed, fold) in a child; return its held-out scores, timers and log text."""
+def _parallel_child_task(seed, f, init_override=None):
+    """Train one (seed, fold) in a child; return its held-out scores, timers, log and init."""
     import contextlib
     import io
 
@@ -1961,7 +2924,8 @@ def _parallel_child_task(seed, f):
     t0 = time.time()
     try:
         with contextlib.redirect_stdout(log):
-            _te_idx, te_scores = _CHILD["run_fold"](seed, f)
+            _te_idx, te_scores = _CHILD["run_fold"](seed, f, init_override=init_override)
+        init_info = getattr(_CHILD["run_fold"], "init_cache", {}).get(f)
     except Exception as exc:
         # Only the exception crosses the process boundary, so carry the task's log in it:
         # the init feature, rescan, bootstrap and churn lines are what explain a failed
@@ -1973,45 +2937,54 @@ def _parallel_child_task(seed, f):
                "\n--- log of that task ---\n" + text if text else "")
         ) from exc
     return (seed, f, te_scores, dict(PHASE), dict(DETAIL), dict(SELECT_COUNTS),
-            log.getvalue(), time.time() - t0, os.getpid())
+            log.getvalue(), time.time() - t0, os.getpid(), init_info)
 
 
 def _run_parallel(spec, seeds, folds, workers, fold):
     """Train every (seed, fold) in `workers` spawned processes; return {(seed, fold): scores}.
 
     Tasks are independent under the keyed shuffle, so which process runs which task, and in
-    what order, cannot change a score. Each child's log is printed in one block when its task
-    ends; the results are assembled afterwards in (seed, fold) order.
+    what order, cannot change a score. When `len(seeds) > 1`, dispatches in two waves per
+    fold: Wave 1 runs `(seeds[0], f)` and captures its deterministic init-scan tuple; as
+    each finishes, Wave 2 submits `(sd, f, init_info)` for `seeds[1:]` into the same pool
+    so every fold scans its init feature only once across all seeds and aborts before later
+    seeds if Wave 1 fails.
     """
     import multiprocessing
-    from concurrent.futures import ProcessPoolExecutor, as_completed
+    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 
-    tasks = [(sd, f) for sd in seeds for f in range(folds)]
     ctx = multiprocessing.get_context("spawn")
     ex = ProcessPoolExecutor(max_workers=workers, mp_context=ctx,
                              initializer=_parallel_child_init, initargs=(spec,))
     results = {}
-    futs = []
+    pending = set()
     try:
-        futs = [ex.submit(_parallel_child_task, sd, f) for sd, f in tasks]
-        for fu in as_completed(futs):
-            sd, f, scores, ph, de, sc, log, wall, pid = fu.result()
-            want = int(np.count_nonzero(fold == f))
-            if len(scores) != want:
-                raise RuntimeError(
-                    f"parallel task seed {sd} fold {f} returned {len(scores)} scores for "
-                    f"{want} held-out rows")
-            results[(sd, f)] = scores
-            for k, v in ph.items():
-                CHILD_PHASE[k] = CHILD_PHASE.get(k, 0.0) + v
-            for k, v in de.items():
-                CHILD_DETAIL[k] = CHILD_DETAIL.get(k, 0.0) + v
-            for k, v in sc.items():
-                SELECT_COUNTS[k] = SELECT_COUNTS.get(k, 0) + v
-            sys.stdout.write(log)
-            print(f"  seed {sd} fold {f}: trained in child {pid} ({wall:.1f} s)", flush=True)
+        for f in range(folds):
+            pending.add(ex.submit(_parallel_child_task, seeds[0], f, None))
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for fu in done:
+                sd, f, scores, ph, de, sc, log, wall, pid, init_info = fu.result()
+                want = int(np.count_nonzero(fold == f))
+                if len(scores) != want:
+                    raise RuntimeError(
+                        f"parallel task seed {sd} fold {f} returned {len(scores)} scores for "
+                        f"{want} held-out rows")
+                results[(sd, f)] = scores
+                for k, v in ph.items():
+                    CHILD_PHASE[k] = CHILD_PHASE.get(k, 0.0) + v
+                for k, v in de.items():
+                    CHILD_DETAIL[k] = CHILD_DETAIL.get(k, 0.0) + v
+                for k, v in sc.items():
+                    SELECT_COUNTS[k] = SELECT_COUNTS.get(k, 0) + v
+                sys.stdout.write(log)
+                print(f"  seed {sd} fold {f}: trained in child {pid} ({wall:.1f} s)",
+                      flush=True)
+                if sd == seeds[0] and len(seeds) > 1:
+                    for sd2 in seeds[1:]:
+                        pending.add(ex.submit(_parallel_child_task, sd2, f, init_info))
     except BaseException:
-        for fu in futs:
+        for fu in pending:
             fu.cancel()
         for proc in list(getattr(ex, "_processes", {}).values()):
             try:
@@ -2024,38 +2997,16 @@ def _run_parallel(spec, seeds, folds, workers, fold):
     return results
 
 
-def _train_in_processes(cfg, X, mm_path, out_path, stream, y, fold, feat_cols, seeds, folds,
-                        parallel, side_paths, flush, torch):
-    """MUMDIA_NN_PARALLEL: write the per-row arrays next to the memmap and run the tasks."""
-    if not isinstance(X, np.memmap) or not mm_path:
-        raise RuntimeError("MUMDIA_NN_PARALLEL needs the matrix in a memmap file")
-    X.flush()
-    n_rows, n_cols = int(X.shape[0]), int(X.shape[1])
-    # Where the matrix starts in its file: 0 for a `.feat.mm`, the `.npy` header's length
-    # for a raw handoff standardised in place.
-    mm_offset = int(X.offset)
-    del X
-    base = os.path.abspath(out_path)
-    y_path, fold_path = base + ".par.y.npy", base + ".par.fold.npy"
-    side_paths += [y_path, fold_path]
-    np.save(y_path, y)
-    np.save(fold_path, fold)
-    raw = os.environ.get("MUMDIA_NN_PARALLEL_THREADS", "").strip()
-    threads = max(1, int(float(raw))) if raw else max(1, torch.get_num_threads())
-    n_tasks = len(seeds) * folds
-    if int(parallel) < 0:
-        workers, why = auto_parallel_processes(
-            n_tasks, threads, n_rows, n_cols, folds, cfg.PREGATHER_GB, cfg.DEVICE)
-        sizing = "MUMDIA_NN_PARALLEL=auto: %s" % why
-    else:
-        workers = max(1, min(int(parallel), n_tasks))
-        sizing = "MUMDIA_NN_PARALLEL=%d" % int(parallel)
+def _log_parallel_plan(workers, threads, n_seeds, folds, sizing, in_process=False):
+    """Log the resolved keyed-training plan and warn when it oversubscribes visible CPUs."""
+    n_tasks = n_seeds * folds
+    mode = " (in-process)" if in_process else ""
     print(
         "nn_rescore_worker: parallel training: %d process(es) x %d torch thread(s) for "
-        "%d task(s) (%d seed(s) x %d fold(s)); %s. The epoch shuffle is keyed per (seed, "
+        "%d task(s) (%d seed(s) x %d fold(s)); %s%s. The epoch shuffle is keyed per (seed, "
         "fold, iteration, epoch), so the scores do not depend on the process count, and "
         "differ from the serial loop (MUMDIA_NN_PARALLEL=0) as a seed change would"
-        % (workers, threads, n_tasks, len(seeds), folds, sizing),
+        % (workers, threads, n_tasks, n_seeds, folds, sizing, mode),
         flush=True,
     )
     cpus = os.cpu_count() or 0
@@ -2065,12 +3016,77 @@ def _train_in_processes(cfg, X, mm_path, out_path, stream, y, fold, feat_cols, s
             "lower MUMDIA_NN_PARALLEL_THREADS" % (workers, threads, cpus),
             flush=True,
         )
+
+
+def _train_in_processes(cfg, mm_path, mm_offset, n_rows, n_cols, out_path, stream, y, fold,
+                        feat_cols, seeds, folds, workers, threads, sizing, side_paths, flush):
+    """MUMDIA_NN_PARALLEL (>1 worker): write the per-row arrays beside the memmap and run.
+
+    The caller has already resolved `(workers, threads, sizing)` before allocating the
+    matrix and unmapped its own memmap view (`Xs = X = None`) without a synchronous
+    `X.flush()`: temporary memmaps share the OS unified page cache with spawned children.
+    """
+    if not mm_path:
+        raise RuntimeError("MUMDIA_NN_PARALLEL needs the matrix in a memmap file")
+    base = os.path.abspath(out_path)
+    y_path, fold_path = base + ".par.y.npy", base + ".par.fold.npy"
+    side_paths += [y_path, fold_path]
+    np.save(y_path, y)
+    np.save(fold_path, fold)
+    _log_parallel_plan(workers, threads, len(seeds), folds, sizing, in_process=False)
     spec = {
-        "cfg": cfg, "mm_path": mm_path, "offset": mm_offset, "n": n_rows, "nf": n_cols,
-        "stream": bool(stream), "y_path": y_path, "fold_path": fold_path,
-        "feat_cols": list(feat_cols), "threads": threads, "flush": bool(flush),
+        "cfg": cfg, "mm_path": mm_path, "offset": int(mm_offset), "n": int(n_rows),
+        "nf": int(n_cols), "stream": bool(stream), "y_path": y_path, "fold_path": fold_path,
+        "feat_cols": list(feat_cols), "threads": int(threads), "flush": bool(flush),
+        "workers": int(workers),
     }
-    return _run_parallel(spec, seeds, folds, workers, fold)
+    return _run_parallel(spec, seeds, folds, int(workers), fold)
+
+
+def _rank_average_norm_into(scores, acc, chunk=1_000_000):
+    """Add `pd.Series(scores).rank(method="average") / len(scores)` into `acc` in place.
+
+    Uses `desc_order` (one uint64 sort for float32) and walks ascending in `chunk`-row
+    slices carrying only the open tie run across chunk boundaries. Falls back to pandas
+    only when NaN is present (O(1) check on `order[-1]`).
+    """
+    s = np.asarray(scores)
+    n = s.shape[0]
+    if n == 0:
+        return
+    order = desc_order(s)
+    if np.isnan(s[order[-1]]):
+        acc += pd.Series(s).rank(method="average").to_numpy() / n
+        return
+    asc = order[::-1]
+    fn = float(n)
+    step = max(1, int(chunk))
+    run_start = 0
+    run_val = s[asc[0]]
+    for c0 in range(0, n, step):
+        c1 = min(n, c0 + step)
+        idx = asc[c0:c1]
+        vals = s[idx]
+        if c0 > 0 and vals[0] != run_val:
+            acc[asc[run_start:c0]] += (0.5 * (run_start + 1 + c0)) / fn
+            run_start = c0
+            run_val = vals[0]
+        if len(vals) <= 1:
+            continue
+        starts_local = np.flatnonzero(vals[1:] != vals[:-1]) + 1
+        if len(starts_local) == 0:
+            continue
+        first_end = c0 + int(starts_local[0])
+        acc[asc[run_start:first_end]] += (0.5 * (run_start + 1 + first_end)) / fn
+        if len(starts_local) > 1:
+            g_s = c0 + starts_local[:-1]
+            g_e = c0 + starts_local[1:]
+            ranks = (0.5 * (g_s + 1 + g_e)) / fn
+            acc[idx[starts_local[0]:starts_local[-1]]] += np.repeat(ranks, g_e - g_s)
+        last_s = int(starts_local[-1])
+        run_start = c0 + last_s
+        run_val = vals[last_s]
+    acc[asc[run_start:n]] += (0.5 * (run_start + 1 + n)) / fn
 
 
 def main():
@@ -2115,10 +3131,13 @@ def main():
         PARALLEL = -1
     else:
         try:
-            PARALLEL = max(0, int(float(_par)))
-        except ValueError:
+            _par_f = float(_par)
+            if not np.isfinite(_par_f):
+                raise ValueError
+            PARALLEL = max(0, int(_par_f))
+        except (ValueError, OverflowError):
             raise ValueError(
-                "MUMDIA_NN_PARALLEL must be auto, 0 or a process count (got %r)" % _par)
+                "MUMDIA_NN_PARALLEL must be auto, 0 or a process count (got %r)" % _par) from None
     SELECT = os.environ.get("MUMDIA_NN_SELECT", "window").strip().lower()
     if SELECT not in ("window", "full"):
         raise ValueError("MUMDIA_NN_SELECT must be window or full (got %r)" % SELECT)
@@ -2226,7 +3245,7 @@ def main():
 
     stream_env = os.environ.get("MUMDIA_NN_STREAM", "auto").lower()
     IS_RAW = is_raw_handoff(pin_path)
-    RAW = read_raw_handoff(pin_path) if IS_RAW else None
+    RAW = read_raw_handoff(pin_path, map_matrix=False) if IS_RAW else None
     filesize = os.path.getsize(pin_path)
     if IS_RAW:
         # The decoded matrix, as for parquet: rows x features x 4 bytes.
@@ -2289,13 +3308,27 @@ def main():
     # is deliberately NOT computed here: the caller chooses the subset, so an experiment can
     # sweep any selection criterion without the worker taking a position on importance.
     _all_feats = list(feat_cols)
+    _pre_dropped = list(RAW.get("dropped_constant_cols") or []) if IS_RAW else []
+    _pre_dropped_set = set(_pre_dropped)
+    _drop_const_on = env_i("MUMDIA_NN_DROP_CONSTANT", 1) != 0
+    keepset = None
     want = os.environ.get("MUMDIA_NN_FEATURES", "").strip()
     if want:
         if os.path.exists(want):
             names = [ln.strip() for ln in open(want, encoding="utf-8") if ln.strip()]
         else:
             names = [x.strip() for x in want.split(",") if x.strip()]
-        missing = [x for x in names if x not in _all_feats]
+        if _pre_dropped and not _drop_const_on:
+            pre_req = [x for x in names if x in _pre_dropped_set]
+            if pre_req:
+                raise ValueError(
+                    "MUMDIA_NN_DROP_CONSTANT=0 but the raw handoff pre-dropped constant "
+                    "column(s): %s" % pre_req[:5]
+                )
+        missing = [
+            x for x in names
+            if x not in _all_feats and not (_drop_const_on and x in _pre_dropped_set)
+        ]
         if missing:
             raise ValueError(
                 "MUMDIA_NN_FEATURES lists %d column(s) absent from the PIN, first few: %s"
@@ -2318,15 +3351,23 @@ def main():
     # assist on Intel cores, ~100x a normal one, which made a desktop rescore 6x slower than
     # the same pool on an EPYC. Dropping them here removes the source without touching the
     # arithmetic of anything else; the parquet footer identifies them, so nothing is read.
-    if (IS_PQ or IS_RAW) and env_i("MUMDIA_NN_DROP_CONSTANT", 1) != 0:
+    if (IS_PQ or IS_RAW) and _drop_const_on:
         _const = (raw_constant_columns(RAW, feat_cols) if IS_RAW
                   else constant_columns(pin_path, feat_cols))
         if _const and len(_const) < len(feat_cols):
             _drop = set(_const)
             feat_cols = [c for c in feat_cols if c not in _drop]
+        else:
+            _const = []
+        _all_dropped = (
+            (_pre_dropped if keepset is None else [c for c in _pre_dropped if c in keepset])
+            + _const
+        )
+        if _all_dropped:
             print(
                 "nn_rescore_worker: dropped %d constant feature column(s): %s%s"
-                % (len(_const), ", ".join(_const[:6]), ", ..." if len(_const) > 6 else ""),
+                % (len(_all_dropped), ", ".join(_all_dropped[:6]),
+                   ", ..." if len(_all_dropped) > 6 else ""),
                 flush=True,
             )
     nf = len(feat_cols)
@@ -2335,16 +3376,10 @@ def main():
     # Cross-validation fold assignment.
     #
     # The engine writes a fold key per PIN row (`base_peptide_id`) and names the file in
-    # MUMDIA_NN_FOLD_KEYS. Use it when present: a target and its paired decoy share
-    # base_peptide_id, so they land in the same fold, which is what `percolator_lite` does
-    # and what docs/11 claims this worker does.
-    #
-    # The fallback hashes the mod-stripped peptidoform, which does NOT pair them: the
-    # DECOY_ marker survives `strip_pep`, so `DECOY_PEPTIDE` and `PEPTIDE` hash apart, and
-    # for a reverse-decoy library the decoy peptidoform is the reversed sequence and no
-    # string derived from it can reach its target at all. Cross-fold memorisation of a
-    # peptide then depresses its own pair, which is conservative but costs sensitivity and
-    # makes the fold split depend on the decoy recipe.
+    # MUMDIA_NN_FOLD_KEYS (for RawHandoff v2, `fold_key` is already stored in `meta.parquet`
+    # and MUMDIA_NN_FOLD_KEYS is empty unless explicitly overridden). Use it when present:
+    # a target and its paired decoy share base_peptide_id, so they land in the same fold.
+    _is_raw_v2 = IS_RAW and int(RAW["version"]) == 2
     fold_keys = None
     _fk_path = os.environ.get("MUMDIA_NN_FOLD_KEYS", "")
     if _fk_path and os.path.exists(_fk_path):
@@ -2358,15 +3393,17 @@ def main():
                 flush=True,
             )
             fold_keys = None
-    if fold_keys is None:
+    if fold_keys is None and not _is_raw_v2:
         print(
             "nn_rescore_worker: no fold-key file; folding on the peptidoform hash, which "
             "does not place a target and its paired decoy in the same fold",
             flush=True,
         )
 
-    fold_keys = fold_keys_for(fold_keys, FOLDS)
-    _folds = lambda peptides, off=0: folds_for(peptides, fold_keys, FOLDS, off)
+    _folds = None
+    if not (IS_PQ or IS_RAW):
+        fold_keys = fold_keys_for(fold_keys, FOLDS)
+        _folds = lambda peptides, off=0: folds_for(peptides, fold_keys, FOLDS, off)
 
     mm_path = None
     # A raw handoff's metadata columns are the parquet beside its matrix, and the selected
@@ -2379,88 +3416,154 @@ def main():
         if _idx != list(range(len(RAW["features"]))):
             raw_idx = np.asarray(_idx, dtype=np.intp)
     if IS_PQ or IS_RAW:
-        # ---- Parquet or raw handoff: one float32 matrix, standardised in place ----
-        # Metadata columns first; they are small as long as they stay Arrow. The previous
-        # `to_pylist()` round trips made a Python string per row out of SpecId and Peptide
-        # (~0.7 GB on a 3M-row pool) that then sat in the allocator's high-water mark for
-        # the whole run. Peptide is only needed when there is no fold-key table to fold on.
-        _cols = ["SpecId", "Label"] + ([] if fold_keys is not None else ["Peptide"])
-        if not stream:
-            _tb = pq.read_table(meta_path, columns=_cols)
-            y = (_tb.column("Label").to_numpy() == 1).astype(np.float32)
-            n = len(y)
-            cids = _row_ids(_tb.column("SpecId"))
-            if fold_keys is not None:
-                fold = _folds(range(n))
+        # ---- Parquet or raw handoff: always-batched metadata, compact uint8 y / uint32 cids ----
+        _pf = pq.ParquetFile(meta_path)
+        n = int(_pf.metadata.num_rows)
+        if fold_keys is not None:
+            if len(fold_keys) < n:
+                raise SystemExit(
+                    "MUMDIA_NN_FOLD_KEYS has %d rows but the PIN needs at least %d "
+                    "(rows %d..%d); the companion table does not belong to this PIN, and "
+                    "folding on a truncated one would leave the tail unscored."
+                    % (len(fold_keys), n, 0, n)
+                )
+            if len(fold_keys) > n:
+                _fk_all = fold_keys_for(fold_keys, FOLDS)
+                fold = (_fk_all[:n] % FOLDS).astype(np.int16)
+                del _fk_all
             else:
-                fold = _folds(_tb.column("Peptide").to_pylist())
-            del _tb
+                fold = _fold_keys_to_folds(fold_keys, FOLDS)
+        y = np.empty(n, np.uint8)
+        _b = None
+        off = 0
+        if _is_raw_v2:
+            # RawHandoff v2: implicit candidate_id 0..n-1 and embedded `[Label, fold_key]`.
+            cids = None
+            if fold_keys is None:
+                _fk = np.empty(n, np.uint32)
+                for _b in _pf.iter_batches(batch_size=CHUNK, columns=["Label", "fold_key"]):
+                    k = _b.num_rows
+                    y[off:off + k] = _b.column("Label").to_numpy() == 1
+                    _fk[off:off + k] = _b.column("fold_key").to_numpy()
+                    off += k
+                if off != n:
+                    raise RuntimeError(f"metadata row mismatch: expected {n}, read {off}")
+                del _b, _pf
+                fold = _fold_keys_to_folds(_fk, FOLDS)
+                del _fk
+            else:
+                for _b in _pf.iter_batches(batch_size=CHUNK, columns=["Label"]):
+                    k = _b.num_rows
+                    y[off:off + k] = _b.column("Label").to_numpy() == 1
+                    off += k
+                if off != n:
+                    raise RuntimeError(f"metadata row mismatch: expected {n}, read {off}")
+                del _b, _pf
         else:
-            # The streaming backend reads the metadata in CHUNK-row batches as well, so no
-            # whole column is held.
-            n = int(pq.read_metadata(meta_path).num_rows)
-            y = np.empty(n, np.float32)
-            cids = np.empty(n, np.int64)
-            fold = np.empty(n, np.int16)
-            off = 0
-            for _b in pq.ParquetFile(meta_path).iter_batches(batch_size=CHUNK, columns=_cols):
+            # Metadata columns first; they are small as long as they stay Arrow and stream
+            # in CHUNK-row batches. Peptide is only needed when there is no fold-key table.
+            _cols = ["SpecId", "Label"] + ([] if fold_keys is not None else ["Peptide"])
+            cids = np.empty(n, np.uint32)
+            if fold_keys is None:
+                fold = np.empty(n, np.int16)
+            for _b in _pf.iter_batches(batch_size=CHUNK, columns=_cols):
                 k = _b.num_rows
                 y[off:off + k] = _b.column("Label").to_numpy() == 1
                 cids[off:off + k] = _row_ids(_b.column("SpecId"))
-                fold[off:off + k] = _folds(range(k) if fold_keys is not None
-                                           else _b.column("Peptide").to_pylist(), off)
+                if fold_keys is None:
+                    fold[off:off + k] = _folds_arrow_peptides(_b.column("Peptide"), FOLDS)
                 off += k
+            if off != n:
+                raise RuntimeError(f"metadata row mismatch: expected {n}, read {off}")
+            del _b, _pf
+        fold_keys = _folds = None
+        _release_allocator_slack()
+        workers, par_threads, par_sizing = resolve_parallel_plan(
+            PARALLEL, N_SEEDS * FOLDS, torch.get_num_threads(),
+            n, nf, FOLDS, PREGATHER_GB, DEVICE,
+        )
+        use_processes = workers > 1
         # A raw matrix the engine will not read again becomes the training matrix where it
         # lies, instead of being copied into a `.feat.mm` of the same size: half the disk
         # and one full write pass less. The engine deletes it, so it is not a leftover.
         in_place = (IS_RAW and RAW.get("in_place") is True and sys.byteorder == "little"
-                    and (stream or PARALLEL != 0))
+                    and (stream or use_processes))
+        data_offset = 0
+        all_nf = nf
         if in_place:
             RAW["matrix"], Xs = open_raw_in_place(RAW, nf)
             mm_path = os.path.abspath(RAW["features_file"])
+            data_offset = int(Xs.offset)
+            all_nf = int(RAW["matrix"].shape[1])
             print("nn_rescore_worker: standardising the raw matrix in place (%s); no "
                   ".feat.mm copy" % mm_path, flush=True)
-        elif stream or PARALLEL != 0:
-            # On disk: the streaming backend's memmap, and under parallel training the file
-            # the children map read-only instead of each copying the matrix. Resolved
-            # absolutely, so a rescore launched from another directory can create it.
+        elif stream or use_processes:
+            # On disk: the streaming backend's memmap, and under multi-process parallel
+            # training the file the children map read-only instead of each copying the
+            # matrix. Resolved absolutely, so a rescore launched from another directory
+            # can create it.
             mm_path = os.path.abspath(out_path + ".feat.mm")
             _LEFTOVERS.append(mm_path)
             Xs = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(n, nf))
         else:
             Xs = np.empty((n, nf), np.float32)
+        _did_standardise = False
         if in_place:
             s1, s2 = fill_raw_in_place(
                 RAW["matrix"], raw_idx, n, CHUNK, Xs, int(RAW["row_group_rows"]),
                 threads=LOAD_THREADS, initializer=_fp_thread_init,
+                path=mm_path, data_offset=data_offset, stream=stream,
             )
             RAW.pop("matrix", None)
+            if nf < all_nf:
+                Xs = None
+                truncate_raw_in_place(mm_path, data_offset, n, nf)
+                Xs = np.memmap(mm_path, dtype=np.float32, mode="r+",
+                               offset=data_offset, shape=(n, nf))
         elif IS_RAW:
-            s1, s2 = fill_raw_matrix(
-                RAW["matrix"], raw_idx, n, CHUNK, Xs, int(RAW["row_group_rows"]),
-                threads=LOAD_THREADS, initializer=_fp_thread_init,
+            _avail = available_ram_bytes()
+            _fused_raw = (
+                isinstance(Xs, np.memmap)
+                and (not _avail or int(n) * int(nf) * 4 > int(_avail))
             )
-            # Copied into `Xs`: the mapping is not read again.
+            if _fused_raw:
+                s1, s2 = fill_and_standardise_raw_matrix_file(
+                    RAW["features_file"], RAW["data_offset"], n, len(RAW["features"]),
+                    raw_idx, CHUNK, Xs, int(RAW["row_group_rows"]),
+                    threads=LOAD_THREADS, initializer=_fp_thread_init,
+                    avail_bytes=_avail,
+                )
+                _did_standardise = True
+            else:
+                s1, s2 = fill_raw_matrix_file(
+                    RAW["features_file"], RAW["data_offset"], n, len(RAW["features"]),
+                    raw_idx, CHUNK, Xs, int(RAW["row_group_rows"]),
+                    threads=LOAD_THREADS, initializer=_fp_thread_init,
+                )
             RAW.pop("matrix", None)
+        elif LOAD_THREADS == 0:
+            s1, s2 = _fill_parquet_matrix_legacy(pin_path, feat_cols, n, CHUNK, Xs)
         else:
             s1, s2 = fill_parquet_matrix(
                 pin_path, feat_cols, n, CHUNK, Xs, threads=LOAD_THREADS,
+                read_ahead=READ_AHEAD, pre_buffer=PRE_BUFFER,
                 initializer=_fp_thread_init,
             )
         # The decoded Arrow buffers are garbage now; hand them back before training
         # starts, or they stay in RSS for the whole run.
         _release_allocator_slack()
-        _ts = time.time()
-        mean, std = moments_to_mean_std(s1, s2, n)
-        standardise_matrix(Xs, mean, std, CHUNK, threads=LOAD_THREADS,
-                           initializer=_fp_thread_init)
-        _detail("load: standardise", time.time() - _ts)
+        if not _did_standardise:
+            _ts = time.time()
+            mean, std = moments_to_mean_std(s1, s2, n)
+            standardise_matrix(Xs, mean, std, CHUNK, threads=LOAD_THREADS,
+                               initializer=_fp_thread_init)
+            _detail("load: standardise", time.time() - _ts)
     elif not stream:
         # ---- the tab-separated PIN, in memory ----
         pin = pd.read_csv(pin_path, sep=chr(9))
-        y = (pin["Label"].to_numpy() == 1).astype(np.float32)
+        y = (pin["Label"].to_numpy() == 1).astype(np.uint8)
         cids = np.array(
-            [int(s.rsplit("_", 1)[-1]) for s in pin["SpecId"].astype(str)], np.int64
+            [int(s.rsplit("_", 1)[-1]) for s in pin["SpecId"].astype(str)], np.uint32
         )
         fold = _folds(pin["Peptide"].tolist())
         X = np.nan_to_num(
@@ -2481,7 +3584,12 @@ def main():
         Xs = np.clip((X - mean) / std, -8, 8).astype(np.float32)
         del X
         n = len(y)
-        if PARALLEL != 0:
+        workers, par_threads, par_sizing = resolve_parallel_plan(
+            PARALLEL, N_SEEDS * FOLDS, torch.get_num_threads(),
+            n, nf, FOLDS, PREGATHER_GB, DEVICE,
+        )
+        use_processes = workers > 1
+        if use_processes:
             mm_path = os.path.abspath(out_path + ".feat.mm")
             _LEFTOVERS.append(mm_path)
             _mm = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=Xs.shape)
@@ -2492,11 +3600,16 @@ def main():
         # ---- the tab-separated PIN, streamed into a memmap (mean/std, one text pass) ----
         with open(pin_path, "rb") as fh:
             n = sum(1 for _ in fh) - 1
+        workers, par_threads, par_sizing = resolve_parallel_plan(
+            PARALLEL, N_SEEDS * FOLDS, torch.get_num_threads(),
+            n, nf, FOLDS, PREGATHER_GB, DEVICE,
+        )
+        use_processes = workers > 1
         mm_path = os.path.abspath(out_path + ".feat.mm")
         _LEFTOVERS.append(mm_path)
         Xs = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(n, nf))
-        y = np.empty(n, np.float32)
-        cids = np.empty(n, np.int64)
+        y = np.empty(n, np.uint8)
+        cids = np.empty(n, np.uint32)
         fold = np.empty(n, np.int16)
         s1 = np.zeros(nf, np.float64)
         s2 = np.zeros(nf, np.float64)
@@ -2509,7 +3622,7 @@ def main():
                                neginf=0.0)
             Xs[off:off + k] = xf
             _accumulate_moments(xf, s1, s2)
-            y[off:off + k] = (chunk["Label"].to_numpy() == 1).astype(np.float32)
+            y[off:off + k] = (chunk["Label"].to_numpy() == 1).astype(np.uint8)
             cids[off:off + k] = [int(s.rsplit("_", 1)[-1]) for s in chunk["SpecId"].astype(str)]
             fold[off:off + k] = _folds(chunk["Peptide"].tolist(), off)
             off += k
@@ -2517,8 +3630,10 @@ def main():
         # standardise the memmap in place, chunked (binary, sequential, low RAM)
         for i in range(0, n, CHUNK):
             Xs[i:i + CHUNK] = np.clip((Xs[i:i + CHUNK] - mean) / std, -8, 8)
-        Xs.flush()
+        # Skip synchronous Xs.flush() (msync/FlushViewOfFile): `.feat.mm` is a temp memmap
+        # deleted on exit, and in-process / spawned-child readers share the OS page cache.
     _t = _tick("1_pin_read_standardise", _t)
+    fold_keys = _folds = None
     init_sample_limit = env_i("MUMDIA_NN_INIT_SAMPLE", 300000)
     print(f"nn_rescore_worker: device={DEVICE} backend={'stream' if stream else 'in-memory'} "
           f"pool={n} feats={nf}", flush=True)
@@ -2537,40 +3652,106 @@ def main():
     X = Xs
     side_paths = _LEFTOVERS
     run_fold = None
+    by_task = None
     try:
         seeds = list(range(BASE_SEED, BASE_SEED + N_SEEDS))
-        if PARALLEL != 0:
+        if use_processes:
+            if not isinstance(X, np.memmap) or not mm_path:
+                raise RuntimeError("MUMDIA_NN_PARALLEL needs the matrix in a memmap file")
+            n_rows, n_cols = int(X.shape[0]), int(X.shape[1])
+            # Where the matrix starts in its file: 0 for a `.feat.mm`, the `.npy` header's
+            # length for a raw handoff standardised in place.
+            mm_offset = int(X.offset)
+            # Unmap in the parent BEFORE spawning children (skipping synchronous X.flush()
+            # on the temp memmap: children read from the OS unified page cache). Dropping
+            # both `Xs` and `X` releases the parent's mapping and RSS before children start.
+            Xs = X = None
+            _release_allocator_slack()
             _t = time.time()
             by_task = _train_in_processes(
-                cfg, X, mm_path, out_path, stream, y, fold, feat_cols, seeds, FOLDS,
-                PARALLEL, side_paths, FLUSH_DENORMAL, torch,
+                cfg, mm_path, mm_offset, n_rows, n_cols, out_path, stream, y, fold,
+                feat_cols, seeds, FOLDS, workers, par_threads, par_sizing, side_paths,
+                FLUSH_DENORMAL,
             )
+            del y
             _t = _tick("6_parallel_folds_wall", _t)
+        elif workers == 1:
+            _log_parallel_plan(workers, par_threads, len(seeds), FOLDS, par_sizing,
+                               in_process=True)
+            # Match `_parallel_child_init` verbatim so workers==1 in-process produces
+            # byte-identical scores to workers>1 even when MUMDIA_NN_PARALLEL_THREADS
+            # differs from MUMDIA_NN_THREADS.
+            if par_threads > 0:
+                torch.set_num_threads(par_threads)
+            cfg.SCAN_THREADS = max(1, min(int(cfg.SCAN_THREADS), par_threads))
+            run_fold = _build_trainer(
+                torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=True,
+            )
         else:
             run_fold = _build_trainer(torch, cfg, X, stream, y, fold, feat_cols)
 
-        # seed ensemble: average rank-normalised out-of-fold scores across seeds
+        # Seed ensemble: for a single seed keep rank-normalised scores (bit-identical to
+        # historical runs); for multi-seed ensembles average z-scored OOF logits so tail
+        # separation is preserved rather than compressed to uniform ranks.
         acc = np.zeros(n, np.float64)
+        last_seed = seeds[-1]
         for s in seeds:
             oof = np.zeros(n, np.float32)
-            if PARALLEL != 0:
+            if use_processes:
                 for f in range(FOLDS):
-                    oof[np.where(fold == f)[0]] = by_task[(s, f)]
+                    oof[fold == f] = by_task.pop((s, f))
+                if s == last_seed:
+                    del fold, by_task
+                    _release_allocator_slack()
             else:
-                np.random.seed(s)
-                torch.manual_seed(s)
+                if workers == 0:
+                    np.random.seed(s)
+                    torch.manual_seed(s)
                 for f in range(FOLDS):
                     te_idx, te_scores = run_fold(s, f)
                     oof[te_idx] = te_scores
-            acc += pd.Series(oof).rank(method="average").to_numpy() / n
-        final = acc / N_SEEDS
+                if s == last_seed:
+                    Xs = X = run_fold = None
+                    del y, fold
+                    _release_allocator_slack()
+            if N_SEEDS > 1:
+                mu = float(np.mean(oof))
+                sd = max(float(np.std(oof)), 1e-6)
+                acc += (oof.astype(np.float64) - mu) / sd
+            else:
+                _rank_average_norm_into(oof, acc)
+            del oof
+        if N_SEEDS > 1:
+            acc /= N_SEEDS
 
-        out = pa.table({
-            "candidate_id": pa.array(cids.astype(np.uint32), pa.uint32()),
-            "score": pa.array(final.astype(np.float64), pa.float64()),
-            "q_value": pa.array(np.zeros(n, np.float64), pa.float64()),
-        })
-        pq.write_table(out, out_path)
+        out_schema = pa.schema([
+            ("candidate_id", pa.uint32()),
+            ("score", pa.float64()),
+            ("q_value", pa.float64()),
+        ])
+        out_step = max(1, min(int(CHUNK), 1_000_000))
+        zeros_buf = np.zeros(min(out_step, max(1, n)), dtype=np.float64)
+        if cids is not None and cids.dtype != np.uint32:
+            cids = cids.astype(np.uint32, copy=False)
+        with pq.ParquetWriter(out_path, out_schema) as writer:
+            for i0 in range(0, n, out_step):
+                i1 = min(n, i0 + out_step)
+                k = i1 - i0
+                cid_chunk = (
+                    np.arange(i0, i1, dtype=np.uint32)
+                    if cids is None
+                    else cids[i0:i1]
+                )
+                batch = pa.table(
+                    {
+                        "candidate_id": pa.array(cid_chunk, type=pa.uint32()),
+                        "score": pa.array(acc[i0:i1], type=pa.float64()),
+                        "q_value": pa.array(zeros_buf[:k], type=pa.float64()),
+                    },
+                    schema=out_schema,
+                )
+                writer.write_table(batch)
+        del zeros_buf, acc, cids
     finally:
         # Drop every reference to the memmap (the trainer's torch view included) before
         # removing its file: Windows refuses to delete a file that is still mapped. On an

@@ -156,6 +156,12 @@ pub mod artifact {
     /// only under `quant.q1_fragments`; every other quant writes v2 or v3, byte for byte.
     /// Readers select columns by name.
     pub const PEPTIDE_QUANT_V4: (&str, u32) = ("peptide_quant", 4);
+    /// v5: v2 (or v3/v4 with `first_pass_id` and/or `q1_quant`) plus `quant_confidence`
+    /// (nullable Float64 in `(0, 1]`), appended last: per-cell quantification confidence
+    /// (`quant.quant_confidence`, null when the row was not quantified). Written when
+    /// `quant.quant_confidence` is enabled and a pattern rule quantified the run; with the
+    /// key off, every table keeps v2/v3/v4 bytes. Readers select columns by name.
+    pub const PEPTIDE_QUANT_V5: (&str, u32) = ("peptide_quant", 5);
     pub const PROTEIN_GROUP_QUANT: (&str, u32) = ("protein_group_quant", 2);
     pub const FRAGMENT_QUANT: (&str, u32) = ("fragment_quant", 1);
     /// v5, the cross-run export (`quant --export-cross-run`, or the first pass of the
@@ -192,13 +198,14 @@ pub mod artifact {
     /// `quantity_normalised` and the log2 shift between them. Written only by
     /// `run-experiment` with the normalisation on and by `quant-normalise`.
     pub const PEPTIDE_QUANT_NORMALISED: (&str, u32) = ("peptide_quant_normalised", 1);
-    /// v2: v1 plus, appended last, the keys of the `peptide_quant` it normalises that v1
-    /// left out, each when that table has it: `candidate_id` and `base_peptide_id` (UInt32),
-    /// `first_pass_id` (Boolean, `peptide_quant` v3) and `q1_quant` (Utf8, v4). They join a
-    /// normalised row back to the scored table and the protein rollup without relying on
-    /// the row order. Every `peptide_quant` since its v2 has the two ids, so every
-    /// normalised table of a current quant is v2; one from a table without any of the four
-    /// is v1, byte for byte. Readers select columns by name.
+    /// v2: v1 plus, appended last, the keys and metadata of the `peptide_quant` it
+    /// normalises that v1 left out, each when that table has it: `candidate_id` and
+    /// `base_peptide_id` (UInt32), `first_pass_id` (Boolean, `peptide_quant` v3), `q1_quant`
+    /// (Utf8, v4), and `quant_confidence` (nullable Float64, v5). They join a normalised row
+    /// back to the scored table and the protein rollup without relying on the row order. Every
+    /// `peptide_quant` since its v2 has the two ids, so every normalised table of a current
+    /// quant is v2; one from a table without any of the extra columns is v1, byte for byte.
+    /// Readers select columns by name.
     pub const PEPTIDE_QUANT_NORMALISED_V2: (&str, u32) = ("peptide_quant_normalised", 2);
     /// The per-run, per-retention-time-bin shifts of the cross-run normalisation. Written
     /// next to the [`PEPTIDE_QUANT_NORMALISED`] tables.
@@ -340,6 +347,20 @@ pub mod artifact {
             PEPTIDE_QUANT_V4
         } else {
             peptide_quant(first_pass_flag)
+        }
+    }
+
+    /// [`peptide_quant_q1`], or [`PEPTIDE_QUANT_V5`] when the table carries
+    /// `quant_confidence` (`quant.quant_confidence`).
+    pub fn peptide_quant_v(
+        first_pass_flag: bool,
+        q1: bool,
+        confidence: bool,
+    ) -> (&'static str, u32) {
+        if confidence {
+            PEPTIDE_QUANT_V5
+        } else {
+            peptide_quant_q1(first_pass_flag, q1)
         }
     }
 
@@ -579,5 +600,10 @@ mod tests {
         assert_eq!(peptide_quant_q1(true, false), ("peptide_quant", 3));
         assert_eq!(peptide_quant_q1(false, true), ("peptide_quant", 4));
         assert_eq!(peptide_quant_q1(true, true), ("peptide_quant", 4));
+        assert_eq!(peptide_quant_v(false, false, false), ("peptide_quant", 2));
+        assert_eq!(peptide_quant_v(true, false, false), ("peptide_quant", 3));
+        assert_eq!(peptide_quant_v(false, true, false), ("peptide_quant", 4));
+        assert_eq!(peptide_quant_v(false, false, true), ("peptide_quant", 5));
+        assert_eq!(peptide_quant_v(true, true, true), ("peptide_quant", 5));
     }
 }

@@ -5,16 +5,16 @@
   "metadata": {
     "component": {
       "type": "application",
-      "bom-ref": "pkg:cargo/mumdia@0.20.1",
+      "bom-ref": "pkg:cargo/mumdia@0.22.0",
       "name": "mumdia",
-      "version": "0.20.1",
+      "version": "0.22.0",
       "description": "Clean-room Rust DIA proteomics search engine",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/mumdia@0.20.1"
+      "purl": "pkg:cargo/mumdia@0.22.0"
     },
     "tools": [
       {
@@ -2191,25 +2191,6 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/memmap2@0.9.11",
-      "name": "memmap2",
-      "version": "0.9.11",
-      "purl": "pkg:cargo/memmap2@0.9.11",
-      "description": "Cross-platform Rust API for memory-mapped file IO",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/RazrFalcon/memmap2-rs"
-        }
-      ]
-    },
-    {
-      "type": "library",
       "bom-ref": "pkg:cargo/mimalloc@0.1.52",
       "name": "mimalloc",
       "version": "0.1.52",
@@ -2248,10 +2229,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mumdia-core@0.20.1",
+      "bom-ref": "pkg:cargo/mumdia-core@0.22.0",
       "name": "mumdia-core",
-      "version": "0.20.1",
-      "purl": "pkg:cargo/mumdia-core@0.20.1",
+      "version": "0.22.0",
+      "purl": "pkg:cargo/mumdia-core@0.22.0",
       "description": "Typed configuration, mass model, artifact schemas, and run manifest for MuMDIA",
       "licenses": [
         {
@@ -2267,10 +2248,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mumdia-io@0.20.1",
+      "bom-ref": "pkg:cargo/mumdia-io@0.22.0",
       "name": "mumdia-io",
-      "version": "0.20.1",
-      "purl": "pkg:cargo/mumdia-io@0.20.1",
+      "version": "0.22.0",
+      "purl": "pkg:cargo/mumdia-io@0.22.0",
       "description": "Parquet/JSON artifact layer, content hashing, and logging for MuMDIA",
       "licenses": [
         {
@@ -2286,10 +2267,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/mumdia-prozor@0.20.1",
+      "bom-ref": "pkg:cargo/mumdia-prozor@0.22.0",
       "name": "mumdia-prozor",
-      "version": "0.20.1",
-      "purl": "pkg:cargo/mumdia-prozor@0.20.1",
+      "version": "0.22.0",
+      "purl": "pkg:cargo/mumdia-prozor@0.22.0",
       "description": "Deterministic Prozor greedy parsimony for peptide to protein inference",
       "licenses": [
         {
@@ -3640,7 +3621,7 @@
             ]
           }
         ],
-        "notes": "Vendored copy of timsrust 0.4.2 from crates.io (upstream commit 50d5c5ce); MuMDIA changed only its Cargo.toml, raising rusqlite from 0.32 to 0.41 (with fallible_uint) so the bundled SQLite is fixed for RUSTSEC-2026-0459, and zstd from 0.13 to 0.14.3 for RUSTSEC-2026-0391 and -0395 to -0406. The Rust sources are unmodified."
+        "notes": "Vendored copy of timsrust 0.4.2 from crates.io (upstream commit 50d5c5ce); MuMDIA updated Cargo.toml (rusqlite 0.32 -> 0.41 with fallible_uint for RUSTSEC-2026-0459, zstd 0.13 -> 0.14.3 for RUSTSEC-2026-0391 and -0395 to -0406, dropped memmap2, added unsafe_code = forbid) and modified src/io/readers/file_readers/tdf_blob_reader.rs to replace unsafe whole-file Mmap::map with safe positional File reads (read_exact_at on Unix, seek_read loop on Windows). All other Rust sources are unmodified."
       }
     },
     {
@@ -4232,6 +4213,25 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/winsafe@0.0.29",
+      "name": "winsafe",
+      "version": "0.0.29",
+      "purl": "pkg:cargo/winsafe@0.0.29",
+      "description": "Windows API and GUI in safe, idiomatic Rust.",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rodrigocfd/winsafe"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/wit-bindgen@0.57.1",
       "name": "wit-bindgen",
       "version": "0.57.1",
@@ -4673,7 +4673,8 @@
         "pkg:cargo/cc@1.2.65",
         "pkg:cargo/cfg-if@1.0.4",
         "pkg:cargo/constant_time_eq@0.4.2",
-        "pkg:cargo/cpufeatures@0.3.0"
+        "pkg:cargo/cpufeatures@0.3.0",
+        "pkg:cargo/rayon-core@1.13.0"
       ]
     },
     {
@@ -5157,12 +5158,6 @@
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/memmap2@0.9.11",
-      "dependsOn": [
-        "pkg:cargo/libc@0.2.186"
-      ]
-    },
-    {
       "ref": "pkg:cargo/mimalloc@0.1.52",
       "dependsOn": [
         "pkg:cargo/libmimalloc-sys@0.1.49"
@@ -5176,7 +5171,7 @@
       ]
     },
     {
-      "ref": "pkg:cargo/mumdia-core@0.20.1",
+      "ref": "pkg:cargo/mumdia-core@0.22.0",
       "dependsOn": [
         "pkg:cargo/serde@1.0.230",
         "pkg:cargo/serde_json@1.0.157",
@@ -5185,12 +5180,12 @@
       ]
     },
     {
-      "ref": "pkg:cargo/mumdia-io@0.20.1",
+      "ref": "pkg:cargo/mumdia-io@0.22.0",
       "dependsOn": [
         "pkg:cargo/anyhow@1.0.105",
         "pkg:cargo/arrow@60.2.0",
         "pkg:cargo/blake3@1.8.7",
-        "pkg:cargo/mumdia-core@0.20.1",
+        "pkg:cargo/mumdia-core@0.22.0",
         "pkg:cargo/parquet@60.2.0",
         "pkg:cargo/rayon@1.12.0",
         "pkg:cargo/serde@1.0.230",
@@ -5200,19 +5195,19 @@
       ]
     },
     {
-      "ref": "pkg:cargo/mumdia-prozor@0.20.1",
+      "ref": "pkg:cargo/mumdia-prozor@0.22.0",
       "dependsOn": []
     },
     {
-      "ref": "pkg:cargo/mumdia@0.20.1",
+      "ref": "pkg:cargo/mumdia@0.22.0",
       "dependsOn": [
         "pkg:cargo/anyhow@1.0.105",
         "pkg:cargo/arrow@60.2.0",
         "pkg:cargo/blake3@1.8.7",
         "pkg:cargo/clap@4.6.10",
         "pkg:cargo/mimalloc@0.1.52",
-        "pkg:cargo/mumdia-core@0.20.1",
-        "pkg:cargo/mumdia-io@0.20.1",
+        "pkg:cargo/mumdia-core@0.22.0",
+        "pkg:cargo/mumdia-io@0.22.0",
         "pkg:cargo/mzdata-bindata@0.69.1",
         "pkg:cargo/mzdata@0.69.1",
         "pkg:cargo/parquet@60.2.0",
@@ -5223,7 +5218,8 @@
         "pkg:cargo/thiserror@2.0.21",
         "pkg:cargo/timsrust@0.4.2",
         "pkg:cargo/tracing-subscriber@0.3.23",
-        "pkg:cargo/tracing@0.1.44"
+        "pkg:cargo/tracing@0.1.44",
+        "pkg:cargo/winsafe@0.0.29"
       ]
     },
     {
@@ -5656,7 +5652,6 @@
       "dependsOn": [
         "pkg:cargo/bytemuck@1.25.0",
         "pkg:cargo/linreg@0.2.0",
-        "pkg:cargo/memmap2@0.9.11",
         "pkg:cargo/rayon@1.12.0",
         "pkg:cargo/rusqlite@0.41.1",
         "pkg:cargo/thiserror@1.0.69",
@@ -5845,6 +5840,10 @@
       "dependsOn": [
         "pkg:cargo/windows-link@0.2.1"
       ]
+    },
+    {
+      "ref": "pkg:cargo/winsafe@0.0.29",
+      "dependsOn": []
     },
     {
       "ref": "pkg:cargo/wit-bindgen@0.57.1",

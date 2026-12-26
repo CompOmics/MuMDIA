@@ -2,7 +2,86 @@
 //! estimator `q = (n_decoys + 1) / max(1, n_targets)`, monotonized, with tied
 //! scores collapsed to a single block q. Shared by search-seed and rescore.
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
 use rayon::prelude::*;
+
+const PAR_Q_THRESHOLD: usize = 65_536;
+const TAG_OTHER: u8 = 0;
+const TAG_NULL: u8 = 1;
+const TAG_COUNTED: u8 = 2;
+
+/// 16-byte ranking record (8 + 4 + 1 + 3 pad = 16 B).
+#[derive(Clone, Copy)]
+struct RankEntry {
+    /// Descending order-preserving `u64` key from `desc_rank_key(score)` during sort;
+    /// overwritten with `qmin.to_bits()` sequentially during the backward walk.
+    key_or_qbits: u64,
+    row: u32,
+    /// `TAG_NULL` (1) takes precedence over `TAG_COUNTED` (2); `TAG_OTHER` (0) is neither.
+    tag: u8,
+}
+
+impl RankEntry {
+    const ZERO: Self = Self {
+        key_or_qbits: 0,
+        row: 0,
+        tag: TAG_OTHER,
+    };
+}
+
+/// Reusable ranked buffer for [`target_decoy_q_into`] so iterative loops avoid repeated
+/// `16n`-byte allocation and page-fault churn.
+#[derive(Default)]
+pub struct QScratch {
+    ranked: Vec<RankEntry>,
+}
+
+/// Map `x` to an ascending `u64` sort key matching `rank_key(x)` descending, normalizing
+/// `-0.0 -> +0.0` so IEEE-equal tied blocks remain identical.
+#[inline]
+fn desc_rank_key(x: f64) -> u64 {
+    let key = if x.is_finite() {
+        if x == 0.0 {
+            0.0
+        } else {
+            x
+        }
+    } else {
+        f64::NEG_INFINITY
+    };
+    let b = key.to_bits();
+    if (b >> 63) != 0 {
+        b
+    } else {
+        (!b) & !(1u64 << 63)
+    }
+}
+
+#[inline]
+fn pack_entry(
+    i: usize,
+    s: f64,
+    null: bool,
+    counted: bool,
+    nn: &mut usize,
+    nc: &mut usize,
+) -> RankEntry {
+    let tag = if null {
+        *nn += 1;
+        TAG_NULL
+    } else if counted {
+        *nc += 1;
+        TAG_COUNTED
+    } else {
+        TAG_OTHER
+    };
+    RankEntry {
+        key_or_qbits: desc_rank_key(s),
+        row: i as u32,
+        tag,
+    }
+}
 
 /// Rank key for the q-value kernels: finite scores pass through, non-finite ones
 /// (NaN, +/-inf) become the worst possible key.
@@ -18,6 +97,7 @@ use rayon::prelude::*;
 /// `total_cmp` is a genuine total order, which also removes the `sort_by`
 /// "comparison function does not correctly implement a total order" panic hazard that
 /// `unwrap_or(Equal)` on NaN created.
+#[cfg(test)]
 #[inline]
 fn rank_key(x: f64) -> f64 {
     if x.is_finite() {
@@ -87,11 +167,126 @@ pub fn target_decoy_q_split(scores: &[f64], is_decoy: &[bool]) -> Vec<f64> {
 /// Identical kernel, identical output; for a caller whose rows are fields of something
 /// else (rescore's picked groups), which would otherwise copy them into an `n * 16` byte
 /// pair buffer only to have it walked once into the kernel's own records.
-pub fn target_decoy_q_by(n: usize, row: impl Fn(usize) -> (f64, bool)) -> Vec<f64> {
+pub fn target_decoy_q_by(n: usize, row: impl Fn(usize) -> (f64, bool) + Sync) -> Vec<f64> {
     q_core(n, 1.0, |i| {
         let (s, d) = row(i);
         (s, d, !d)
     })
+}
+
+/// [`target_decoy_q_split`] reusing `scratch`'s ranked buffer across repeated calls
+/// (such as `rescoring::percolator_lite`'s fold/iteration loop).
+pub fn target_decoy_q_into(scores: &[f64], is_decoy: &[bool], scratch: &mut QScratch) -> Vec<f64> {
+    assert_eq!(
+        scores.len(),
+        is_decoy.len(),
+        "target_decoy_q_into: {} scores against {} labels",
+        scores.len(),
+        is_decoy.len()
+    );
+    q_core_into(scores.len(), 1.0, scratch, |i| {
+        let d = is_decoy[i];
+        (scores[i], d, !d)
+    })
+}
+
+struct CountFlusher<'a> {
+    nn: usize,
+    nc: usize,
+    g_nn: &'a AtomicUsize,
+    g_nc: &'a AtomicUsize,
+}
+
+impl Drop for CountFlusher<'_> {
+    fn drop(&mut self) {
+        if self.nn != 0 {
+            self.g_nn.fetch_add(self.nn, Ordering::Relaxed);
+        }
+        if self.nc != 0 {
+            self.g_nc.fetch_add(self.nc, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Sort `ranked` by descending score key (`desc_rank_key` ascending) and run the backward
+/// tied-block walk, overwriting each entry's `key_or_qbits` with `qmin.to_bits()`.
+fn walk_ranked(ranked: &mut [RankEntry], total_null: usize, total_counted: usize, ratio: f64) {
+    let n = ranked.len();
+    if n >= PAR_Q_THRESHOLD {
+        ranked.par_sort_unstable_by_key(|r| r.key_or_qbits);
+    } else {
+        ranked.sort_unstable_by_key(|r| r.key_or_qbits);
+    }
+    let (mut below_null, mut below_counted) = (0usize, 0usize);
+    let mut qmin = 1.0f64;
+    let mut end = n;
+    while end > 0 {
+        let s = ranked[end - 1].key_or_qbits;
+        let mut start = end;
+        let (mut block_null, mut block_counted) = (0usize, 0usize);
+        while start > 0 && ranked[start - 1].key_or_qbits == s {
+            start -= 1;
+            match ranked[start].tag {
+                TAG_NULL => block_null += 1,
+                TAG_COUNTED => block_counted += 1,
+                _ => {}
+            }
+        }
+        let nn = total_null - below_null;
+        let nc = total_counted - below_counted;
+        let f = (ratio * nn as f64 + 1.0) / (nc.max(1) as f64);
+        qmin = qmin.min(f);
+        let qb = qmin.to_bits();
+        for r in &mut ranked[start..end] {
+            r.key_or_qbits = qb;
+        }
+        below_null += block_null;
+        below_counted += block_counted;
+        end = start;
+    }
+}
+
+/// Scatter finalized `q` bits from an owned `ranked` buffer, dropping `ranked` before
+/// allocating the returned `Vec<f64>` so peak RAM stays `24n`.
+fn scatter_owned(ranked: Vec<RankEntry>) -> Vec<f64> {
+    let n = ranked.len();
+    if n < PAR_Q_THRESHOLD {
+        let mut q = vec![0.0f64; n];
+        for r in &ranked {
+            q[r.row as usize] = f64::from_bits(r.key_or_qbits);
+        }
+        return q;
+    }
+    let q_atomic: Vec<AtomicU64> = (0..n).into_par_iter().map(|_| AtomicU64::new(0)).collect();
+    ranked.par_iter().for_each(|r| {
+        q_atomic[r.row as usize].store(r.key_or_qbits, Ordering::Relaxed);
+    });
+    // Drop `ranked` BEFORE allocating `q`, so peak is max(16n + 8n, 8n + 8n) = 24n.
+    drop(ranked);
+    q_atomic
+        .into_par_iter()
+        .map(|a| f64::from_bits(a.into_inner()))
+        .collect()
+}
+
+/// Scatter finalized `q` bits from a borrowed scratch `ranked` slice.
+fn scatter_borrowed(ranked: &[RankEntry]) -> Vec<f64> {
+    let n = ranked.len();
+    if n < PAR_Q_THRESHOLD {
+        let mut q = vec![0.0f64; n];
+        for r in ranked {
+            q[r.row as usize] = f64::from_bits(r.key_or_qbits);
+        }
+        return q;
+    }
+    let q_atomic: Vec<AtomicU64> = (0..n).into_par_iter().map(|_| AtomicU64::new(0)).collect();
+    ranked.par_iter().for_each(|r| {
+        q_atomic[r.row as usize].store(r.key_or_qbits, Ordering::Relaxed);
+    });
+    q_atomic
+        .into_par_iter()
+        .map(|a| f64::from_bits(a.into_inner()))
+        .collect()
 }
 
 /// The one walk behind every q kernel here: everything below depends on the input only
@@ -100,70 +295,90 @@ pub fn target_decoy_q_by(n: usize, row: impl Fn(usize) -> (f64, bool)) -> Vec<f6
 /// `null = is_decoy`, `counted = !is_decoy`, `ratio = 1`, and `1.0 * x` is exact, so it
 /// returns what its own copy of the walk did, bit for bit
 /// (`q_is_bit_identical_to_the_previous_kernel`).
-fn q_core(n: usize, ratio: f64, row: impl Fn(usize) -> (f64, bool, bool)) -> Vec<f64> {
+fn q_core(n: usize, ratio: f64, row: impl Fn(usize) -> (f64, bool, bool) + Sync) -> Vec<f64> {
     if n == 0 {
         return Vec::new();
     }
-    // A u32 row index halves the sort record. 2^32 PSMs is not a scale this engine can
-    // reach (the feature matrix alone would be 6.6 TB), but an assert is still better
-    // than a silent truncation that would scatter q onto the wrong rows.
     assert!(
         n <= u32::MAX as usize,
         "q kernel: {n} rows exceeds the u32 row index"
     );
-    // Keyed on `rank_key` so a non-finite score cannot hang the tied-block walk below.
-    // Sorting `(key desc, row asc)` orders ties by row index, as the stable sort over an
-    // ascending index vector did, and no two records compare equal, so the unstable
-    // parallel sort is deterministic.
-    let mut ranked: Vec<(f64, u32, bool, bool)> = (0..n)
-        .map(|i| {
+    let (mut ranked, total_null, total_counted) = if n >= PAR_Q_THRESHOLD {
+        let g_nn = AtomicUsize::new(0);
+        let g_nc = AtomicUsize::new(0);
+        let ranked: Vec<RankEntry> = (0..n)
+            .into_par_iter()
+            .map_init(
+                || CountFlusher {
+                    nn: 0,
+                    nc: 0,
+                    g_nn: &g_nn,
+                    g_nc: &g_nc,
+                },
+                |c, i| {
+                    let (s, null, counted) = row(i);
+                    pack_entry(i, s, null, counted, &mut c.nn, &mut c.nc)
+                },
+            )
+            .collect();
+        (ranked, g_nn.into_inner(), g_nc.into_inner())
+    } else {
+        let (mut nn, mut nc) = (0usize, 0usize);
+        let mut ranked = Vec::with_capacity(n);
+        for i in 0..n {
             let (s, null, counted) = row(i);
-            (rank_key(s), i as u32, null, counted)
-        })
-        .collect();
-    ranked.par_sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    // Integer counts over the whole population. A row that claims both is null, which is
-    // the precedence the forward walk had.
-    let total_null = ranked.iter().filter(|r| r.2).count();
-    let total_counted = ranked.iter().filter(|r| !r.2 && r.3).count();
-    // Process tied-score blocks together so every row in a block gets the same FDR
-    // regardless of its arbitrary within-tie order (determinism,
-    // docs/14_build_test_deploy_gotchas.md). Numerator uses `n_null + 1` (the standard
-    // conservative estimate); the bare ratio is optimistic in the low-count regime.
-    //
-    // Walked from the WORST-scoring end so the monotonization (q non-increasing with
-    // score) happens in the same pass: the counts at or above a block are the totals minus
-    // what is strictly below it, which is exactly what the forward walk accumulated, and
-    // `qmin` over the blocks already visited is exactly what the separate backward pass
-    // over `fdr_at` used to compute.
-    let mut q = vec![1.0f64; n];
-    let (mut below_null, mut below_counted) = (0usize, 0usize);
-    let mut qmin = 1.0f64;
-    let mut end = n;
-    while end > 0 {
-        let s = ranked[end - 1].0;
-        let mut start = end;
-        let (mut block_null, mut block_counted) = (0usize, 0usize);
-        while start > 0 && ranked[start - 1].0 == s {
-            start -= 1;
-            if ranked[start].2 {
-                block_null += 1;
-            } else if ranked[start].3 {
-                block_counted += 1;
-            }
+            ranked.push(pack_entry(i, s, null, counted, &mut nn, &mut nc));
         }
-        let nn = total_null - below_null;
-        let nc = total_counted - below_counted;
-        let f = (ratio * nn as f64 + 1.0) / (nc.max(1) as f64);
-        qmin = qmin.min(f);
-        for r in &ranked[start..end] {
-            q[r.1 as usize] = qmin;
-        }
-        below_null += block_null;
-        below_counted += block_counted;
-        end = start;
+        (ranked, nn, nc)
+    };
+    walk_ranked(&mut ranked, total_null, total_counted, ratio);
+    scatter_owned(ranked)
+}
+
+fn q_core_into(
+    n: usize,
+    ratio: f64,
+    scratch: &mut QScratch,
+    row: impl Fn(usize) -> (f64, bool, bool) + Sync,
+) -> Vec<f64> {
+    if n == 0 {
+        return Vec::new();
     }
-    q
+    assert!(
+        n <= u32::MAX as usize,
+        "q kernel: {n} rows exceeds the u32 row index"
+    );
+    let ranked = &mut scratch.ranked;
+    if ranked.len() < n {
+        ranked.resize(n, RankEntry::ZERO);
+    } else {
+        ranked.truncate(n);
+    }
+    let (total_null, total_counted) = if n >= PAR_Q_THRESHOLD {
+        ranked
+            .par_chunks_mut(PAR_Q_THRESHOLD)
+            .enumerate()
+            .map(|(ci, chunk)| {
+                let base = ci * PAR_Q_THRESHOLD;
+                let (mut nn, mut nc) = (0usize, 0usize);
+                for (off, dst) in chunk.iter_mut().enumerate() {
+                    let i = base + off;
+                    let (s, null, counted) = row(i);
+                    *dst = pack_entry(i, s, null, counted, &mut nn, &mut nc);
+                }
+                (nn, nc)
+            })
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    } else {
+        let (mut nn, mut nc) = (0usize, 0usize);
+        for (i, dst) in ranked.iter_mut().enumerate() {
+            let (s, null, counted) = row(i);
+            *dst = pack_entry(i, s, null, counted, &mut nn, &mut nc);
+        }
+        (nn, nc)
+    };
+    walk_ranked(ranked, total_null, total_counted, ratio);
+    scatter_borrowed(ranked)
 }
 
 /// Entrapment-calibrated q-values. Higher score is better. `is_entrapment`
@@ -216,6 +431,21 @@ pub fn entrapment_q(
     q_core(scores.len(), ratio, |i| {
         (scores[i], is_entrapment[i], is_real[i])
     })
+}
+
+/// [`entrapment_q`] over `n` rows whose `(score, is_entrapment, is_real)` triple `row(i)`
+/// returns (avoids staging separate `scores` / `is_entrapment` / `is_real` vectors for
+/// gathered group representatives).
+pub fn entrapment_q_by(
+    n: usize,
+    ratio: f64,
+    row: impl Fn(usize) -> (f64, bool, bool) + Sync,
+) -> Vec<f64> {
+    assert!(
+        ratio.is_finite() && ratio > 0.0,
+        "entrapment_q: the real-to-entrapment ratio must be finite and > 0, not {ratio}"
+    );
+    q_core(n, ratio, row)
 }
 
 /// Number of targets at or below the given q threshold.
@@ -618,5 +848,135 @@ mod tests {
             q.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0),
             "{q:?}"
         );
+    }
+
+    #[test]
+    fn q_parallel_path_is_bit_identical_above_threshold() {
+        let n = 70_000usize;
+        assert!(n > PAR_Q_THRESHOLD);
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut td_pairs = Vec::with_capacity(n);
+        let mut scores = Vec::with_capacity(n);
+        let mut is_entrap = Vec::with_capacity(n);
+        let mut is_real = Vec::with_capacity(n);
+        for _ in 0..n {
+            let r = next();
+            let s = match r % 13 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => f64::NAN,
+                3 => f64::INFINITY,
+                4 => f64::NEG_INFINITY,
+                _ => ((r >> 8) % 61) as f64 * 0.25 - 7.5,
+            };
+            td_pairs.push((s, r % 3 == 0));
+            scores.push(s);
+            let cls = (r >> 32) % 4;
+            is_entrap.push(cls == 0 || cls == 3);
+            is_real.push(cls == 1 || cls == 3);
+        }
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&target_decoy_q(&td_pairs)),
+            bits(&target_decoy_q_reference(&td_pairs))
+        );
+        assert_eq!(
+            bits(&entrapment_q(&scores, &is_entrap, &is_real, 1.35)),
+            bits(&entrapment_q_reference(&scores, &is_entrap, &is_real, 1.35))
+        );
+        // All-target and all-decoy above PAR_Q_THRESHOLD.
+        for flag in [false, true] {
+            let uniform: Vec<(f64, bool)> = (0..n).map(|i| ((i % 7) as f64, flag)).collect();
+            assert_eq!(
+                bits(&target_decoy_q(&uniform)),
+                bits(&target_decoy_q_reference(&uniform))
+            );
+        }
+    }
+
+    #[test]
+    fn target_decoy_q_into_reuses_scratch_across_growing_shrinking_and_empty_calls() {
+        let mut state = 0x517C_C1B7_2722_0A95u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut scratch = QScratch::default();
+        let mut peak_cap = 0usize;
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for n in [0usize, 1, 70_000, 128, 0, 65_536, 70_001] {
+            let mut scores = Vec::with_capacity(n);
+            let mut decoy = Vec::with_capacity(n);
+            for _ in 0..n {
+                let r = next();
+                scores.push(match r % 11 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => f64::NAN,
+                    3 => f64::NEG_INFINITY,
+                    _ => ((r >> 8) % 53) as f64 * 0.5 - 12.0,
+                });
+                decoy.push(r % 4 == 0);
+            }
+            let got = target_decoy_q_into(&scores, &decoy, &mut scratch);
+            let want = target_decoy_q_split(&scores, &decoy);
+            assert_eq!(bits(&got), bits(&want), "n = {n}");
+            if n == 70_000 {
+                peak_cap = scratch.ranked.capacity();
+                assert!(peak_cap >= 70_000);
+            } else if n < 70_000 && peak_cap > 0 {
+                assert_eq!(scratch.ranked.capacity(), peak_cap);
+            } else if n == 70_001 {
+                assert!(scratch.ranked.capacity() >= 70_001);
+            }
+        }
+    }
+
+    #[test]
+    fn entrapment_q_by_matches_entrapment_q_and_validates_ratio() {
+        let mut state = 0xBF58_476D_1CE4_E5B9u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for n in [0usize, 1, 4096, 70_000] {
+            let mut scores = Vec::with_capacity(n);
+            let mut is_entrap = Vec::with_capacity(n);
+            let mut is_real = Vec::with_capacity(n);
+            for _ in 0..n {
+                let r = next();
+                scores.push(match r % 11 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => f64::NAN,
+                    3 => f64::INFINITY,
+                    _ => ((r >> 8) % 37) as f64 * 0.25 - 4.0,
+                });
+                let cls = (r >> 32) % 4;
+                is_entrap.push(cls == 0 || cls == 3);
+                is_real.push(cls == 1 || cls == 3);
+            }
+            for ratio in [0.37f64, 1.0, 2.5] {
+                let got = entrapment_q_by(n, ratio, |i| (scores[i], is_entrap[i], is_real[i]));
+                let want = entrapment_q(&scores, &is_entrap, &is_real, ratio);
+                assert_eq!(bits(&got), bits(&want), "n = {n}, ratio = {ratio}");
+            }
+        }
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let r =
+                std::panic::catch_unwind(move || entrapment_q_by(2, bad, |_| (1.0, false, true)));
+            assert!(r.is_err(), "ratio {bad} must be refused");
+        }
     }
 }

@@ -286,7 +286,13 @@ PYEOF
 # The same configuration through `build-library` (the shared FASTA build of `run`,
 # `run-experiment` and `build-library`): peptides v2 with the flag, the acetylated forms,
 # and the library `run --fasta` built above, byte for byte.
-"$BIN" build-library --fasta test_data/fixture_nterm.fasta --out-dir "$nt/buildlib"     --config "$nt/cfg.json" --threads 2 > "$nt/buildlib.log" 2>&1     || { tail -20 "$nt/buildlib.log"; echo "build-library with a protein N-terminal rule failed"; exit 1; }
+"$PY" - "$nt/cfg.json" "$nt/cfg_buildlib.json" <<'PYEOF'
+import json, sys
+c = json.load(open(sys.argv[1]))
+c["output"] = {"retain": "all"}
+json.dump(c, open(sys.argv[2], "w"), indent=2)
+PYEOF
+"$BIN" build-library --fasta test_data/fixture_nterm.fasta --out-dir "$nt/buildlib"     --config "$nt/cfg_buildlib.json" --threads 2 > "$nt/buildlib.log" 2>&1     || { tail -20 "$nt/buildlib.log"; echo "build-library with a protein N-terminal rule failed"; exit 1; }
 for f in fragment_library_precursors.parquet fragment_library_fragments.parquet; do
     cmp -s "$nt/out/$f" "$nt/buildlib/$f"         || { echo "build-library built a different $f than run --fasta (protein N-terminal rule)"; exit 1; }
 done
@@ -644,14 +650,16 @@ done
 
 # The run's spectra are decoded ONCE PER PHASE, not once per band. Before the buffers were
 # shared each band's search-seed and each band's extract opened the artifact itself, which
-# on three bands was six MS2 decodes and three MS1 decodes; the counts below are what
-# regresses if a band is ever handed its own copy again.
+# on three bands was six MS2 decodes and three MS1 decodes. When no DeepLC sidecar runs
+# between seeding and extraction (`rt_predictor: Native`), `run_groups` retains the single
+# decoded `Ms2Run` across both phases (`LPL-30`), so three bands perform one MS2 decode and
+# one MS1 decode (vs two MS2 decodes when DeepLC adapts the bands).
 # No `$` anchor: the engine's log lines end CRLF on a Windows runner, so an
 # end-of-line anchor after the stage name matches nothing there. Both names are
 # unique substrings in the log as it is.
 n_ms2=$(grep -c 'stage=load-ms2' "$work/grouped.log" || true)
 n_ms1=$(grep -c 'stage=load-ms1' "$work/grouped.log" || true)
-[ "$n_ms2" = "2" ] || { echo "expected 2 MS2 decodes for 3 bands, saw $n_ms2"; exit 1; }
+[ "$n_ms2" = "1" ] || { echo "expected 1 MS2 decode for 3 bands, saw $n_ms2"; exit 1; }
 [ "$n_ms1" = "1" ] || { echo "expected 1 MS1 decode for 3 bands, saw $n_ms1"; exit 1; }
 
 # The grouped path identifies peptides, and does so reproducibly. Not compared against the
@@ -671,8 +679,9 @@ echo "    ok: 3 bands, $n_ms2 MS2 + $n_ms1 MS1 decodes, $n_grouped peptides, rep
 #     Without `groups.allow_unbounded_rt` a grouped run stops before a band extracts with
 #     unbounded RT windows (docs/33 section 4c). The seeds are counted right after
 #     `seed-pool`, so the refusal comes before any band slice, DeepLC sidecar or retention-
-#     time fit, and before the spectra are decoded for extraction: the MS2 is decoded once
-#     (the seeding phase) instead of twice. A `q_train` below the pooled seed's `1/T` floor
+#     time fit, and before the spectra are read for extraction: the refusal stops before
+#     `stage=load-ms1` and extraction while MS2 stays at 1 decode (since native grouped runs
+#     retain the single `Ms2Run` across both phases). A `q_train` below the pooled seed's `1/T` floor
 #     leaves the pooled seed without anchors; the same search with the key set must
 #     extract, with the warning, which is the allowed branch.
 echo "=== smoke: a grouped run refuses unbounded RT windows"
@@ -724,9 +733,17 @@ grep -q '"allow_unbounded_rt": true' "$work/grouped_allowed_global.json" \
     || { tail -30 "$work/grouped_allowed_global.log"; echo "the allowed global grouped run failed"; exit 1; }
 grep -q 'because groups.allow_unbounded_rt = true' "$work/grouped_allowed_global.log" \
     || { echo "the allowed global run extracted with unbounded windows without the warning"; exit 1; }
+# Without DeepLC (`rt_predictor: Native`), `run_groups` retains the single decoded `Ms2Run`
+# across seeding and extraction (`LPL-30`), so the extraction phase proves itself via
+# `stage=load-ms1` and non-empty band `psms_extracted.parquet` while MS2 stays at 1 decode.
 n_ms2=$(grep -c 'stage=load-ms2' "$work/grouped_allowed_global.log" || true)
-[ "$n_ms2" = "2" ] \
-    || { echo "the allowed global run did not reach the extraction decode ($n_ms2 MS2 decodes)"; exit 1; }
+n_ms1=$(grep -c 'stage=load-ms1' "$work/grouped_allowed_global.log" || true)
+[ "$n_ms2" = "1" ] \
+    || { echo "the allowed global run expected 1 MS2 decode, saw $n_ms2"; exit 1; }
+[ "$n_ms1" = "1" ] \
+    || { echo "the allowed global run did not reach the extraction phase ($n_ms1 MS1 decodes)"; exit 1; }
+test -s "$work/out_grouped_allowed_global/groups/g00/psms_competed.parquet" \
+    || { echo "the allowed global run produced no band psms_competed.parquet"; exit 1; }
 echo "    ok: a run without anchors stops after the seed; allowed, it extracts"
 
 # The default grouped run above left the competed rows and the chromatograms per band
@@ -1135,14 +1152,16 @@ for tier in ("viewer", "evidence", "results"):
     assert "first_pass/scored_combined.parquet" in removed, removed
     gone(d, ["first_pass/scored_combined.parquet"])
     kept(d, ["first_pass/scored_combined.parquet.report.json", "a/cal.json",
-             "a/seed_psms.parquet.masscal.json", "a/run_windows.parquet.report.json"])
+             "a/seed_psms.parquet.masscal.json"])
     if tier == "viewer":
-        kept(d, [f"{run}/{t}" for run in "ab" for t in ev] + ["a/spectra/spectra_ms2.parquet"])
+        kept(d, [f"{run}/{t}" for run in "ab" for t in ev]
+             + ["a/spectra/spectra_ms2.parquet", "a/run_windows.parquet.report.json"])
     elif tier == "evidence":
         # `viewer` without the MS1 peak table, which the manifest records under its own class,
         # and with the MS2 peak table thinned in place, which it records under `thinned`
         kept(d, [f"{run}/{t}" for run in "ab" for t in ev]
-             + ["a/spectra/isolation_windows.parquet", "a/spectra/spectra_ms2.parquet.report.json"])
+             + ["a/spectra/isolation_windows.parquet", "a/spectra/spectra_ms2.parquet.report.json",
+                "a/run_windows.parquet.report.json"])
         gone(d, [f"{run}/spectra/spectra_ms1.parquet" for run in "ab"])
         peaks = {f["path"] for f in r["removed"] if f["class"] == "spectra"}
         assert peaks == {f"{run}/spectra/spectra_ms1.parquet" for run in "ab"}, peaks
@@ -1171,7 +1190,9 @@ for tier in ("viewer", "evidence", "results"):
         assert {f["path"] for f in pruned["thinned"]} == set(thinned), pruned["thinned"]
     else:
         gone(d, [f"{run}/{t}" for run in "ab" for t in ev] + ["a/spectra/spectra_ms2.parquet"])
-        assert {f"a/{t}" for t in ev} <= removed, removed
+        # Under `run-experiment --retain results`, `chain.rs` elides `run_windows.parquet` up front
+        # rather than writing and immediately deleting it (`DIAPASEF-19`).
+        assert {f"a/{t}" for t in ev if t != "run_windows.parquet"} <= removed, removed
         kept(d, ["a/spectra/spectra_ms2.parquet.report.json"])
     assert tier == "evidence" or "thinned" not in r, r["thinned"]
     assert m["config_hash"] == json.load(open(f"{w}/exp/experiment_manifest.json"))["config_hash"]
@@ -1376,6 +1397,7 @@ assert basic.column_names == [
     "is_transferred", "transfer_q", "quantity",
     "quantity_normalised", "normalisation_log2_shift", "integration_lo_rt",
     "integration_apex_rt", "integration_hi_rt", "n_fragments_used", "quant_status",
+    "quant_confidence",
 ]
 # `mumdia mbr` was removed in 0.15.0, so a table this engine writes carries no transfer.
 assert not any(basic["is_transferred"].to_pylist())
@@ -1876,8 +1898,10 @@ arm("overlap", rt_im_train={"multihead_calibration": 2, "multihead_anchors": "se
 arm("boot", rt_im_train={"multihead_calibration": 2, "multihead_anchors": "search"},
     experiment={"parallel_runs": 1, "overlap_front_threads": 1})
 # `auto` (the default): the fixture's seed is far below multihead_search_below, so the first
-# run takes the bootstrap, sequentially and overlapped (auto keeps the overlap and runs the
-# bootstrap on the adaptation's threads); with a threshold of 0 it keeps the seed anchors.
+# run takes the bootstrap, sequentially and overlapped (when `auto` chooses a bootstrap search
+# on run 1, `auto_overlap` runs that adaptation alone on full threads before converting/seeding
+# runs 2..N to avoid thread/RAM contention with overlapped fronts); with a threshold of 0 it
+# keeps the seed anchors.
 arm("auto", rt_im_train={"multihead_calibration": 2},
     experiment={"parallel_runs": 1, "overlap_front_threads": 0})
 arm("auto_overlap", rt_im_train={"multihead_calibration": 2},
@@ -1964,8 +1988,8 @@ for a in auto auto_overlap; do
     grep -q "rt-bootstrap: refitting the multi-head calibration on" "$stub/$a.log" \
         || { echo "the $a arm did not refit on search anchors"; exit 1; }
 done
-grep -q "converting and seeding the other runs while the first adapts" "$stub/auto_overlap.log" \
-    || { echo "the auto_overlap arm did not keep the overlap"; exit 1; }
+grep -q "running its retention-time adaptation alone on full threads before converting and seeding the other runs" "$stub/auto_overlap.log" \
+    || { echo "the auto_overlap arm did not isolate its bootstrap adaptation"; exit 1; }
 grep -q "multihead_anchors = auto kept the seed anchors" "$stub/auto_seed.log" \
     || { tail -20 "$stub/auto_seed.log"; echo "the auto_seed arm did not keep the seed anchors"; exit 1; }
 # A near-blank first run (one planted precursor, far below min_seed_for_calibration).

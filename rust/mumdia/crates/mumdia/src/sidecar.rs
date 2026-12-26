@@ -4,18 +4,490 @@
 //! native implementation without changing callers.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::process::Command;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use mumdia_io::table::{write_table, Col, TableFile};
+use arrow::array::{
+    Array, ArrayRef, Float32Array, Float64Array, Int32Array, StringBuilder, UInt32Array,
+};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+use mumdia_io::table::{
+    require_no_nulls, BatchWriter, StrBatch, TableFile, WRITE_TABLE_CHUNK_ROWS,
+};
+use rayon::prelude::*;
 use tracing::{info, warn};
 
 use crate::stages::rescore::{keep_handoff, remove_sidecar_files};
 
-/// Per candidate row: `(ion byte, ordinal, fragment charge)` -> linear predicted intensity.
-/// The charge is 1 for every series a single-charge MS2PIP model emits and 2 for the
-/// `b2`/`y2` series of the `*ch2` models.
-pub type FragmentIntensityMap = HashMap<u32, HashMap<(u8, u16, u8), f32>>;
+/// Packed `(ion_type, ordinal, frag_charge)` key in 4 bytes:
+/// - bit 24: ion flag (`0` = `'b'`, `1` = `'y'`)
+/// - bits 8..24: `ordinal` (`u16`, 0..=65535)
+/// - bits 0..8: `frag_charge` (`u8`, 1..=255)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackedFragKey(pub u32);
+
+impl PackedFragKey {
+    #[inline]
+    pub const fn new(ion_byte: u8, ordinal: u16, charge: u8) -> Self {
+        let ion_bit: u32 = if ion_byte == b'y' { 1 } else { 0 };
+        Self((ion_bit << 24) | ((ordinal as u32) << 8) | (charge as u32))
+    }
+
+    #[inline]
+    pub const fn ion_byte(self) -> u8 {
+        if (self.0 >> 24) != 0 {
+            b'y'
+        } else {
+            b'b'
+        }
+    }
+
+    #[inline]
+    pub const fn ion_str(self) -> &'static str {
+        if (self.0 >> 24) != 0 {
+            "y"
+        } else {
+            "b"
+        }
+    }
+
+    #[inline]
+    pub const fn ordinal(self) -> u16 {
+        ((self.0 >> 8) & 0xFFFF) as u16
+    }
+
+    #[inline]
+    pub const fn charge(self) -> u8 {
+        (self.0 & 0xFF) as u8
+    }
+}
+
+/// One predicted fragment entry (8 bytes, no padding).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FragPred {
+    pub key: PackedFragKey,
+    pub intensity: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<FragPred>() == 8);
+
+/// Compact flat CSR fragment-intensity table (zero per-candidate HashMaps).
+/// Each covered candidate `id` owns a `key`-sorted slice `&[FragPred]` inside `entries`.
+#[derive(Debug)]
+pub struct FragmentIntensityCsr {
+    lookup: RequestedIds,
+    /// Per dense slot: `(start, len)` in `entries`; `len == 0` means absent.
+    spans: Vec<(usize, u32)>,
+    entries: Vec<FragPred>,
+    covered: usize,
+}
+
+/// Alias preserved for caller readability.
+pub type FragmentIntensityMap = FragmentIntensityCsr;
+
+impl FragmentIntensityCsr {
+    pub fn len(&self) -> usize {
+        self.covered
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.covered == 0
+    }
+
+    /// Key-sorted predicted fragments for `id`, or `None` if absent.
+    #[inline]
+    pub fn get(&self, id: u32) -> Option<&[FragPred]> {
+        let slot = self.lookup.slot(id)?;
+        let (start, len) = self.spans[slot];
+        (len > 0).then(|| &self.entries[start..start + len as usize])
+    }
+
+    /// Linear predicted intensity for `(id, ion_byte, ordinal, charge)`.
+    #[inline]
+    pub fn get_intensity(&self, id: u32, ion_byte: u8, ordinal: u16, charge: u8) -> Option<f32> {
+        let slice = self.get(id)?;
+        let key = PackedFragKey::new(ion_byte, ordinal, charge);
+        slice
+            .binary_search_by_key(&key, |p| p.key)
+            .ok()
+            .map(|i| slice[i].intensity)
+    }
+}
+
+#[derive(Debug)]
+enum RequestedIds {
+    /// `ids` was `0..n` (true for every `predict-frag` call): 0 bytes allocated, O(1) check.
+    Dense(u32),
+    /// General fallback for arbitrary/non-contiguous `ids`: maps id -> dense slot `0..slots`.
+    Sparse {
+        map: HashMap<u32, u32>,
+        requested_len: usize,
+    },
+}
+
+impl RequestedIds {
+    fn from_slice(ids: &[u32]) -> Self {
+        if ids.len() <= u32::MAX as usize && ids.iter().enumerate().all(|(i, &id)| id as usize == i)
+        {
+            Self::Dense(ids.len() as u32)
+        } else {
+            let mut map = HashMap::with_capacity(ids.len());
+            for &id in ids {
+                let next = map.len() as u32;
+                map.entry(id).or_insert(next);
+            }
+            Self::Sparse {
+                map,
+                requested_len: ids.len(),
+            }
+        }
+    }
+
+    fn dense(n: usize) -> Self {
+        debug_assert!(n <= u32::MAX as usize);
+        Self::Dense(n as u32)
+    }
+
+    #[inline]
+    fn slot(&self, id: u32) -> Option<usize> {
+        match self {
+            Self::Dense(n) => (id < *n).then_some(id as usize),
+            Self::Sparse { map, .. } => map.get(&id).map(|&s| s as usize),
+        }
+    }
+
+    #[inline]
+    fn num_slots(&self) -> usize {
+        match self {
+            Self::Dense(n) => *n as usize,
+            Self::Sparse { map, .. } => map.len(),
+        }
+    }
+
+    #[inline]
+    fn requested_len(&self) -> usize {
+        match self {
+            Self::Dense(n) => *n as usize,
+            Self::Sparse { requested_len, .. } => *requested_len,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BitSet(Vec<u64>);
+
+impl BitSet {
+    fn new(bits: usize) -> Self {
+        Self(vec![0u64; bits.div_ceil(64)])
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> bool {
+        (self.0[i >> 6] & (1u64 << (i & 63))) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize) {
+        self.0[i >> 6] |= 1u64 << (i & 63);
+    }
+}
+
+/// 16M buffered rows x 12 B = 192 MB hard memory ceiling.
+/// MS2PIP chunks (~4-5M rows) and AlphaPeptDeep chunks (~4-8M rows) flush well below this.
+const STREAM_FRAG_MAX_BUF_ROWS: usize = 16_000_000;
+const STREAM_FRAG_BATCH_ROWS: usize = 65_536;
+
+#[derive(Clone, Copy)]
+struct RawFragRow {
+    id: u32,
+    key: PackedFragKey,
+    intensity: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<RawFragRow>() == 12);
+
+/// Cap MS2PIP worker processes to 20 (physical cores & RAM allowing).
+/// Crucially, `scripts/ms2pip_worker.py` sets `chunk = max(100_000, 5_000 * procs)`:
+/// keeping `procs <= 20` also keeps the worker's parent chunk at its 100k floor (~8-9 GiB)
+/// instead of scaling linearly to 640k (56 GiB) on 128-vCPU HPC nodes.
+const MS2PIP_MAX_PROCESSES: usize = 20;
+/// Conservative per-worker RAM budget for MS2PIP (~1.5 GiB/worker including parent chunk share).
+const MS2PIP_PER_WORKER_BYTES: u64 = 1_536 << 20;
+
+/// Cap AlphaPeptDeep CPU multiprocessing pool to 16 workers (each PyTorch worker holds
+/// model weights + inference buffers, ~2.5-3 GiB/worker; 32-64 workers hit 94-212 GiB).
+const PEPTDEEP_MAX_PROCESSES: usize = 16;
+const PEPTDEEP_PER_WORKER_BYTES: u64 = 3 << 30;
+
+/// Pure worker-pool sizing logic:
+/// - Never exceeds `requested` (`rayon::current_num_threads().max(1)`).
+/// - Never exceeds physical cores (`crate::sched::physical_cores()`) when readable on Linux.
+/// - Never exceeds `hard_cap` (`MS2PIP_MAX_PROCESSES` / `PEPTDEEP_MAX_PROCESSES`).
+/// - Reserves 25% headroom from `available_bytes` (cgroup-aware `crate::sched::memory_reading()`)
+///   and caps workers to `(available_bytes * 3 / 4) / per_worker_bytes`, floor 1.
+/// - `env_override == Some(0)` bypasses `physical_cores`/`hard_cap`/`available_bytes` (returns `requested.max(1)`).
+/// - `env_override == Some(k)` caps `requested.max(1)` at `k`.
+fn bounded_worker_processes(
+    requested: usize,
+    physical_cores: Option<usize>,
+    available_bytes: Option<u64>,
+    per_worker_bytes: u64,
+    hard_cap: usize,
+    env_override: Option<usize>,
+) -> usize {
+    let req = requested.max(1);
+    if let Some(ov) = env_override {
+        return if ov == 0 { req } else { req.min(ov) };
+    }
+    let mut cap = req.min(hard_cap.max(1));
+    if let Some(phys) = physical_cores {
+        cap = cap.min(phys.max(1));
+    }
+    if let Some(avail) = available_bytes {
+        let usable = (avail / 4).saturating_mul(3);
+        let ram_cap = (usable / per_worker_bytes.max(1)) as usize;
+        cap = cap.min(ram_cap.max(1));
+    }
+    cap.max(1)
+}
+
+fn resolve_worker_processes(per_worker_bytes: u64, hard_cap: usize) -> usize {
+    let requested = rayon::current_num_threads().max(1);
+    let phys = crate::sched::physical_cores();
+    let avail = crate::sched::memory_reading().map(|m| m.available);
+    bounded_worker_processes(requested, phys, avail, per_worker_bytes, hard_cap, None)
+}
+
+/// On-disk output of a fragment-intensity worker (`ms2pip_worker.py` / `peptdeep_worker.py`).
+/// Streamed directly into `predict_frag` via [`Self::stream_intensities`] without
+/// materializing the full table, then cleaned up via [`Self::cleanup`] on success
+/// (intentionally retained on error so the user can reproduce failed commands).
+pub struct FragmentWorkerOutput {
+    inp: String,
+    outp: String,
+    who: &'static str,
+    n_requested: usize,
+}
+
+impl FragmentWorkerOutput {
+    pub fn stream_intensities(
+        &self,
+        on_chunk: impl FnMut(&[(u32, Range<usize>)], &[FragPred]) -> Result<()>,
+    ) -> Result<usize> {
+        stream_fragment_intensities_impl(
+            &self.outp,
+            &RequestedIds::dense(self.n_requested),
+            self.who,
+            on_chunk,
+        )
+    }
+
+    pub fn cleanup(self) {
+        remove_sidecar_files(&[&self.inp, &self.outp], keep_handoff());
+    }
+}
+
+enum FragWorkerKind {
+    Ms2pip {
+        model: String,
+    },
+    Peptdeep {
+        model: String,
+        nce: f64,
+        instrument: String,
+    },
+}
+
+/// A fragment-intensity sidecar call whose chunked request Parquet is already on disk,
+/// ready to execute on the current thread or a scoped worker thread without borrowing
+/// caller buffers.
+pub struct PreparedFragCall {
+    kind: FragWorkerKind,
+    python: String,
+    script: String,
+    inp: String,
+    outp: String,
+    n_requested: usize,
+}
+
+impl PreparedFragCall {
+    pub fn exec(self) -> Result<FragmentWorkerOutput> {
+        let who = match &self.kind {
+            FragWorkerKind::Ms2pip { model } => {
+                exec_ms2pip_to_file(
+                    &self.python,
+                    &self.script,
+                    &self.inp,
+                    &self.outp,
+                    model,
+                    self.n_requested,
+                )?;
+                "MS2PIP"
+            }
+            FragWorkerKind::Peptdeep {
+                model,
+                nce,
+                instrument,
+            } => {
+                exec_peptdeep_to_file(
+                    &self.python,
+                    &self.script,
+                    &self.inp,
+                    &self.outp,
+                    model,
+                    *nce,
+                    instrument,
+                    self.n_requested,
+                )?;
+                "AlphaPeptDeep"
+            }
+        };
+        Ok(FragmentWorkerOutput {
+            inp: self.inp,
+            outp: self.outp,
+            who,
+            n_requested: self.n_requested,
+        })
+    }
+}
+
+/// Write an MS2PIP request table in `WRITE_TABLE_CHUNK_ROWS` chunks without cloning all
+/// peptidoforms into one contiguous `Vec<String>`.
+pub fn prepare_ms2pip_call<'a>(
+    python: &str,
+    script: &str,
+    workdir: &str,
+    nrows: usize,
+    pep_at: impl FnMut(usize) -> &'a str,
+    charge_at: impl FnMut(usize) -> i32,
+    model: &str,
+) -> Result<PreparedFragCall> {
+    let (inp, outp) = write_fragment_request_chunked(
+        workdir,
+        "ms2pip",
+        nrows,
+        |i| i as u32,
+        pep_at,
+        charge_at,
+        None,
+    )?;
+    Ok(PreparedFragCall {
+        kind: FragWorkerKind::Ms2pip {
+            model: model.to_string(),
+        },
+        python: python.to_string(),
+        script: script.to_string(),
+        inp,
+        outp,
+        n_requested: nrows,
+    })
+}
+
+/// Write an AlphaPeptDeep request table in `WRITE_TABLE_CHUNK_ROWS` chunks without cloning
+/// all peptidoforms into one contiguous `Vec<String>`.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_peptdeep_call<'a>(
+    python: &str,
+    script: &str,
+    workdir: &str,
+    nrows: usize,
+    pep_at: impl FnMut(usize) -> &'a str,
+    charge_at: impl FnMut(usize) -> i32,
+    model: &str,
+    nce: f64,
+    instrument: &str,
+) -> Result<PreparedFragCall> {
+    let (inp, outp) = write_fragment_request_chunked(
+        workdir,
+        "peptdeep",
+        nrows,
+        |i| i as u32,
+        pep_at,
+        charge_at,
+        None,
+    )?;
+    Ok(PreparedFragCall {
+        kind: FragWorkerKind::Peptdeep {
+            model: model.to_string(),
+            nce,
+            instrument: instrument.to_string(),
+        },
+        python: python.to_string(),
+        script: script.to_string(),
+        inp,
+        outp,
+        n_requested: nrows,
+    })
+}
+
+fn exec_ms2pip_to_file(
+    python: &str,
+    script: &str,
+    inp: &str,
+    outp: &str,
+    model: &str,
+    n_requested: usize,
+) -> Result<()> {
+    let requested_threads = rayon::current_num_threads().max(1);
+    let procs = resolve_worker_processes(MS2PIP_PER_WORKER_BYTES, MS2PIP_MAX_PROCESSES);
+    let processes = procs.to_string();
+    info!(
+        n = n_requested,
+        model,
+        requested_threads,
+        processes = procs,
+        "sidecar: running MS2PIP"
+    );
+    run_worker(
+        python,
+        script,
+        &[inp, outp, model, &processes],
+        WorkerThreadEnv::PinnedSingle,
+    )
+    .context("MS2PIP worker failed")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_peptdeep_to_file(
+    python: &str,
+    script: &str,
+    inp: &str,
+    outp: &str,
+    model: &str,
+    nce: f64,
+    instrument: &str,
+    n_requested: usize,
+) -> Result<()> {
+    let nce_s = nce.to_string();
+    let requested_threads = rayon::current_num_threads().max(1);
+    let procs = resolve_worker_processes(PEPTDEEP_PER_WORKER_BYTES, PEPTDEEP_MAX_PROCESSES);
+    let processes = procs.to_string();
+    let threading = if procs > 1 {
+        WorkerThreadEnv::PinnedSingle
+    } else {
+        let torch_t = requested_threads.min(crate::sched::physical_cores().unwrap_or(usize::MAX));
+        WorkerThreadEnv::SingleProcessTorch(torch_t)
+    };
+    info!(
+        n = n_requested,
+        model,
+        nce,
+        instrument,
+        requested_threads,
+        processes = procs,
+        "sidecar: running AlphaPeptDeep"
+    );
+    run_worker(
+        python,
+        script,
+        &[inp, outp, model, &nce_s, instrument, &processes],
+        threading,
+    )
+    .context("AlphaPeptDeep worker failed")
+}
 
 /// Resolve a sidecar worker script path so a deployed binary finds its workers
 /// regardless of the working directory: try the configured dir relative to the
@@ -59,7 +531,7 @@ fn resolve_script_in(dir: &str, worker: &str, exe_dir: Option<&std::path::Path>)
 }
 
 /// MS2PIP: predict singly-charged b/y intensities per (peptidoform, charge).
-/// Returns `candidate_id -> (ion_byte b'b'/b'y', ordinal) -> linear intensity`.
+/// Returns compact CSR predictions keyed by `(id, PackedFragKey)`.
 pub fn run_ms2pip(
     python: &str,
     script: &str,
@@ -70,17 +542,94 @@ pub fn run_ms2pip(
     model: &str,
 ) -> Result<FragmentIntensityMap> {
     let (inp, outp) = fragment_request(workdir, "ms2pip", ids, peptidoforms, charges, None)?;
-    // The worker sizes its MS2PIP process pool from this. Left to itself it capped the
-    // pool at min(8, cpu_count), which on the 9.8M-peptidoform HYE library left 24 of
-    // the 32 requested cores idle for the whole prediction.
-    let processes = rayon::current_num_threads().max(1).to_string();
-    info!(n = ids.len(), model, processes = %processes, "sidecar: running MS2PIP");
-    run_worker(python, script, &[&inp, &outp, model, &processes])
-        .context("MS2PIP worker failed")?;
-
+    exec_ms2pip_to_file(python, script, &inp, &outp, model, ids.len())?;
     let map = read_fragment_intensities(&outp, ids, "MS2PIP")?;
     remove_sidecar_files(&[&inp, &outp], keep_handoff());
     Ok(map)
+}
+
+#[inline]
+fn push_pep_checked(
+    builder: &mut StringBuilder,
+    utf8_bytes: &mut usize,
+    s: &str,
+    path: &str,
+) -> Result<()> {
+    let next = utf8_bytes
+        .checked_add(s.len())
+        .filter(|&n| n <= i32::MAX as usize)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "write_table: column 'peptidoform' exceeds 2 GiB of text in one chunk of {path}; \
+                 write it in smaller chunks"
+            )
+        })?;
+    *utf8_bytes = next;
+    builder.append_value(s);
+    Ok(())
+}
+
+/// Stream the `id, peptidoform, charge` request (optionally plus one `Float64` column)
+/// in `WRITE_TABLE_CHUNK_ROWS` chunks. Always writes at least one chunk so an empty
+/// request still records its schema.
+fn write_fragment_request_chunked<'a>(
+    workdir: &str,
+    tag: &str,
+    nrows: usize,
+    mut id_at: impl FnMut(usize) -> u32,
+    mut pep_at: impl FnMut(usize) -> &'a str,
+    mut charge_at: impl FnMut(usize) -> i32,
+    mut extra: Option<(&str, &mut dyn FnMut(usize) -> f64)>,
+) -> Result<(String, String)> {
+    std::fs::create_dir_all(workdir).ok();
+    let call = request_tag();
+    let inp = format!("{workdir}/{tag}_in_{call}.parquet");
+    let outp = format!("{workdir}/{tag}_out_{call}.parquet");
+    let mut fields = vec![
+        Field::new("id", DataType::UInt32, false),
+        Field::new("peptidoform", DataType::Utf8, false),
+        Field::new("charge", DataType::Int32, false),
+    ];
+    if let Some((name, _)) = extra.as_ref() {
+        fields.push(Field::new(*name, DataType::Float64, false));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let mut w = BatchWriter::new(&inp, schema.clone())?;
+    let mut written = 0usize;
+    loop {
+        let k = (nrows - written).min(WRITE_TABLE_CHUNK_ROWS);
+        let end = written + k;
+        let mut ids_c = Vec::with_capacity(k);
+        let mut pep_builder = StringBuilder::with_capacity(k, k.saturating_mul(24));
+        let mut chg_c = Vec::with_capacity(k);
+        let mut utf8_bytes = 0usize;
+        for i in written..end {
+            ids_c.push(id_at(i));
+            push_pep_checked(&mut pep_builder, &mut utf8_bytes, pep_at(i), &inp)?;
+            chg_c.push(charge_at(i));
+        }
+        let mut arrays: Vec<ArrayRef> = vec![
+            Arc::new(UInt32Array::from(ids_c)),
+            Arc::new(pep_builder.finish()),
+            Arc::new(Int32Array::from(chg_c)),
+        ];
+        if let Some((_, ref mut val_at)) = extra {
+            let mut vals_c = Vec::with_capacity(k);
+            for i in written..end {
+                vals_c.push(val_at(i));
+            }
+            arrays.push(Arc::new(Float64Array::from(vals_c)));
+        }
+        let batch = RecordBatch::try_new(schema.clone(), arrays)
+            .with_context(|| format!("building request batch for {inp}"))?;
+        w.write(&batch)?;
+        written = end;
+        if written >= nrows {
+            break;
+        }
+    }
+    w.close()?;
+    Ok((inp, outp))
 }
 
 /// Write the `id, peptidoform, charge` request the fragment-intensity workers and the
@@ -102,20 +651,23 @@ fn fragment_request(
     charges: &[i32],
     extra: Option<(&str, &[f64])>,
 ) -> Result<(String, String)> {
-    std::fs::create_dir_all(workdir).ok();
-    let call = request_tag();
-    let inp = format!("{workdir}/{tag}_in_{call}.parquet");
-    let outp = format!("{workdir}/{tag}_out_{call}.parquet");
-    let mut cols = vec![
-        Col::U32("id".into(), ids.to_vec()),
-        Col::Str("peptidoform".into(), peptidoforms.to_vec()),
-        Col::I32("charge".into(), charges.to_vec()),
-    ];
-    if let Some((name, values)) = extra {
-        cols.push(Col::F64(name.into(), values.to_vec()));
-    }
-    write_table(&inp, cols)?;
-    Ok((inp, outp))
+    let mut extra_fn;
+    let extra_arg = match extra {
+        Some((name, values)) => {
+            extra_fn = |i: usize| values[i];
+            Some((name, &mut extra_fn as &mut dyn FnMut(usize) -> f64))
+        }
+        None => None,
+    };
+    write_fragment_request_chunked(
+        workdir,
+        tag,
+        ids.len(),
+        |i| ids[i],
+        |i| peptidoforms[i].as_str(),
+        |i| charges[i],
+        extra_arg,
+    )
 }
 
 /// The part of a request's file names that no other request shares: the process id and a
@@ -131,6 +683,176 @@ fn request_tag() -> String {
     )
 }
 
+/// Dense scalar readback for `0..n` requests (4.125 B/unique for `f32`, 8.125 B/unique
+/// for `f64`, zero HashMaps).
+#[derive(Debug)]
+pub struct DenseScalars<T> {
+    values: Vec<T>,
+    present: BitSet,
+}
+
+impl<T: Copy> DenseScalars<T> {
+    #[inline]
+    pub fn get(&self, id: u32) -> Option<T> {
+        let idx = id as usize;
+        (idx < self.values.len() && self.present.get(idx)).then(|| self.values[idx])
+    }
+}
+
+trait ArrowScalar: Copy + Default + Into<f64> + std::fmt::Display {
+    fn arrow_type_name() -> &'static str;
+    fn read_col<F>(col: &ArrayRef, name: &str, path: &str, f: F) -> Result<()>
+    where
+        F: FnMut(usize, Self) -> Result<()>;
+}
+
+impl ArrowScalar for f32 {
+    fn arrow_type_name() -> &'static str {
+        "f32"
+    }
+
+    fn read_col<F>(col: &ArrayRef, name: &str, path: &str, mut f: F) -> Result<()>
+    where
+        F: FnMut(usize, Self) -> Result<()>,
+    {
+        let a = col.as_any().downcast_ref::<Float32Array>().ok_or_else(|| {
+            anyhow::anyhow!(
+                "column '{name}' in {path} is not {}",
+                Self::arrow_type_name()
+            )
+        })?;
+        let vals = a.values();
+        let has_nulls = a.null_count() > 0;
+        for (k, &v) in vals.iter().enumerate() {
+            let val = if has_nulls && a.is_null(k) {
+                f32::NAN
+            } else {
+                v
+            };
+            f(k, val)?;
+        }
+        Ok(())
+    }
+}
+
+impl ArrowScalar for f64 {
+    fn arrow_type_name() -> &'static str {
+        "f64"
+    }
+
+    fn read_col<F>(col: &ArrayRef, name: &str, path: &str, mut f: F) -> Result<()>
+    where
+        F: FnMut(usize, Self) -> Result<()>,
+    {
+        let a = col.as_any().downcast_ref::<Float64Array>().ok_or_else(|| {
+            anyhow::anyhow!(
+                "column '{name}' in {path} is not {}",
+                Self::arrow_type_name()
+            )
+        })?;
+        let vals = a.values();
+        let has_nulls = a.null_count() > 0;
+        for (k, &v) in vals.iter().enumerate() {
+            let val = if has_nulls && a.is_null(k) {
+                f64::NAN
+            } else {
+                v
+            };
+            f(k, val)?;
+        }
+        Ok(())
+    }
+}
+
+fn stream_id_scalars<T: ArrowScalar>(
+    out_path: &str,
+    req: &RequestedIds,
+    who: &str,
+    noun: &str,
+    column: &str,
+    finite_positive: bool,
+    mut on_row: impl FnMut(u32, usize, T) -> Result<()>,
+) -> Result<()> {
+    let t = TableFile::open(out_path)?;
+    let cols = ["id", column];
+    let reader = t.batches(Some(&cols), STREAM_FRAG_BATCH_ROWS)?;
+    let mut row_offset = 0usize;
+    for batch in reader {
+        let batch = batch?;
+        let schema = batch.schema();
+        let i_id = schema
+            .index_of("id")
+            .with_context(|| format!("missing column 'id' in {out_path}"))?;
+        let i_val = schema
+            .index_of(column)
+            .with_context(|| format!("missing column '{column}' in {out_path}"))?;
+        let c_id = batch
+            .column(i_id)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .ok_or_else(|| anyhow::anyhow!("column 'id' in {out_path} is not u32"))?;
+        require_no_nulls(c_id, "id", out_path, row_offset)?;
+        let ids_slice = c_id.values();
+        T::read_col(batch.column(i_val), column, out_path, |k, value| {
+            let id = ids_slice[k];
+            let Some(slot) = req.slot(id) else {
+                bail!(
+                    "{who} worker returned id {id}, which was not among the {} {noun} requested",
+                    req.requested_len()
+                );
+            };
+            let v: f64 = value.into();
+            if !v.is_finite() {
+                bail!(
+                    "{who} worker returned a {column} of {value} for id {id}; it must be a finite number"
+                );
+            }
+            if finite_positive && v <= 0.0 {
+                bail!(
+                    "{who} worker returned a {column} of {value} for id {id}; it must be finite and positive"
+                );
+            }
+            on_row(id, slot, value)
+        })?;
+        row_offset += batch.num_rows();
+    }
+    Ok(())
+}
+
+fn read_id_scalars_dense<T: ArrowScalar>(
+    out_path: &str,
+    n_requested: usize,
+    who: &str,
+    noun: &str,
+    column: &str,
+    finite_positive: bool,
+) -> Result<DenseScalars<T>> {
+    anyhow::ensure!(
+        n_requested <= u32::MAX as usize,
+        "{who} request has {n_requested} {noun}; exceeds u32::MAX"
+    );
+    let req = RequestedIds::dense(n_requested);
+    let mut values = vec![T::default(); n_requested];
+    let mut present = BitSet::new(n_requested);
+    stream_id_scalars(
+        out_path,
+        &req,
+        who,
+        noun,
+        column,
+        finite_positive,
+        |id, slot, value| {
+            if present.get(slot) {
+                bail!("{who} worker returned id {id} more than once");
+            }
+            present.set(slot);
+            values[slot] = value;
+            Ok(())
+        },
+    )?;
+    Ok(DenseScalars { values, present })
+}
+
 /// Read a worker's `id -> value` table: one scalar per requested id, such as DeepLC's
 /// `predicted_rt` or IM2Deep's `predicted_im`.
 ///
@@ -143,42 +865,471 @@ fn request_tag() -> String {
 /// at or below zero, for a quantity that cannot be anything else (1/K0); a retention time
 /// can be negative on a model's scale, so DeepLC's readback leaves that part off. `who`
 /// names the worker and `noun` what was requested, in the errors.
-fn read_id_scalars<T: Copy + Into<f64> + std::fmt::Display>(
+fn read_id_scalars<T: ArrowScalar>(
     out_path: &str,
     ids: &[u32],
     who: &str,
     noun: &str,
     column: &str,
-    read: fn(&TableFile, &str) -> Result<Vec<T>>,
     finite_positive: bool,
 ) -> Result<HashMap<u32, T>> {
-    let t = TableFile::open(out_path)?;
-    let oid = t.u32("id")?;
-    let values = read(&t, column)?;
-    let requested: std::collections::HashSet<u32> = ids.iter().copied().collect();
-    let mut map: HashMap<u32, T> = HashMap::with_capacity(oid.len());
-    for (id, value) in oid.into_iter().zip(values) {
-        if !requested.contains(&id) {
-            bail!(
-                "{who} worker returned id {id}, which was not among the {} {noun} requested",
-                ids.len()
-            );
-        }
-        let v: f64 = value.into();
-        if !v.is_finite() {
-            bail!("{who} worker returned a {column} of {value} for id {id}; it must be a finite number");
-        }
-        if finite_positive && v <= 0.0 {
-            bail!("{who} worker returned a {column} of {value} for id {id}; it must be finite and positive");
-        }
-        if map.insert(id, value).is_some() {
-            bail!("{who} worker returned id {id} more than once");
-        }
-    }
+    let req = RequestedIds::from_slice(ids);
+    let mut seen = BitSet::new(req.num_slots());
+    let mut map: HashMap<u32, T> = HashMap::new();
+    stream_id_scalars(
+        out_path,
+        &req,
+        who,
+        noun,
+        column,
+        finite_positive,
+        |id, slot, value| {
+            if seen.get(slot) {
+                bail!("{who} worker returned id {id} more than once");
+            }
+            seen.set(slot);
+            map.insert(id, value);
+            Ok(())
+        },
+    )?;
     Ok(map)
 }
 
-/// Read the five-column fragment-intensity table both workers write.
+fn stat_u32(v: Option<f64>) -> Option<u32> {
+    let x = v?;
+    if x.is_finite() && x >= 0.0 && x <= f64::from(u32::MAX) && x.fract() == 0.0 {
+        Some(x as u32)
+    } else {
+        None
+    }
+}
+
+fn parse_ion_type(s: &str, who: &str) -> Result<u8> {
+    match s {
+        "b" => Ok(b'b'),
+        "y" => Ok(b'y'),
+        other => bail!("{who} worker returned ion type '{other}'; the contract is 'b' or 'y'"),
+    }
+}
+
+struct StreamFragState {
+    buf: Vec<RawFragRow>,
+    carry: Vec<RawFragRow>,
+    preds: Vec<FragPred>,
+    groups: Vec<(u32, Range<usize>)>,
+    dispatched: BitSet,
+    covered: usize,
+    dict_ion: Vec<u8>,
+}
+
+impl StreamFragState {
+    fn new(num_slots: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            carry: Vec::new(),
+            preds: Vec::new(),
+            groups: Vec::new(),
+            dispatched: BitSet::new(num_slots),
+            covered: 0,
+            dict_ion: Vec::new(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_frag_batch(
+    batch: &arrow::array::RecordBatch,
+    out_path: &str,
+    has_fch: bool,
+    row_offset: usize,
+    req: &RequestedIds,
+    who: &str,
+    active_range: &Range<usize>,
+    state: &mut StreamFragState,
+) -> Result<()> {
+    let schema = batch.schema();
+    let i_id = schema
+        .index_of("id")
+        .with_context(|| format!("missing column 'id' in {out_path}"))?;
+    let i_ion = schema
+        .index_of("ion_type")
+        .with_context(|| format!("missing column 'ion_type' in {out_path}"))?;
+    let i_ord = schema
+        .index_of("ordinal")
+        .with_context(|| format!("missing column 'ordinal' in {out_path}"))?;
+    let i_int = schema
+        .index_of("intensity")
+        .with_context(|| format!("missing column 'intensity' in {out_path}"))?;
+    let i_fch = if has_fch {
+        Some(
+            schema
+                .index_of("frag_charge")
+                .with_context(|| format!("missing column 'frag_charge' in {out_path}"))?,
+        )
+    } else {
+        None
+    };
+
+    let c_id = batch
+        .column(i_id)
+        .as_any()
+        .downcast_ref::<UInt32Array>()
+        .ok_or_else(|| anyhow::anyhow!("column 'id' in {out_path} is not u32"))?;
+    let c_ion = StrBatch::of(batch.column(i_ion))
+        .ok_or_else(|| anyhow::anyhow!("column 'ion_type' in {out_path} is not utf8"))?;
+    let c_ord = batch
+        .column(i_ord)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| anyhow::anyhow!("column 'ordinal' in {out_path} is not i32"))?;
+    let c_int = batch
+        .column(i_int)
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .ok_or_else(|| anyhow::anyhow!("column 'intensity' in {out_path} is not f32"))?;
+    let c_fch = match i_fch {
+        Some(idx) => Some(
+            batch
+                .column(idx)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| anyhow::anyhow!("column 'frag_charge' in {out_path} is not i32"))?,
+        ),
+        None => None,
+    };
+
+    require_no_nulls(c_id, "id", out_path, row_offset)?;
+    require_no_nulls(c_ord, "ordinal", out_path, row_offset)?;
+    if let Some(fch) = c_fch {
+        require_no_nulls(fch, "frag_charge", out_path, row_offset)?;
+    }
+    if let StrBatch::Plain(a) = c_ion {
+        require_no_nulls(a, "ion_type", out_path, row_offset)?;
+    } else if let StrBatch::Dict { values, .. } = c_ion {
+        state.dict_ion.clear();
+        state.dict_ion.resize(values.len(), 0u8);
+    }
+
+    let ids_slice = c_id.values();
+    let ords_slice = c_ord.values();
+    let ints_slice = c_int.values();
+    let int_has_nulls = c_int.null_count() > 0;
+    let fch_slice = c_fch.map(|a| a.values());
+
+    let nrows = batch.num_rows();
+    for k in 0..nrows {
+        let id = ids_slice[k];
+        let Some(slot) = req.slot(id) else {
+            bail!(
+                "{who} worker returned id {id}, which was not among the {} peptidoforms requested",
+                req.requested_len()
+            );
+        };
+        let ib = match c_ion {
+            StrBatch::Plain(a) => parse_ion_type(a.value(k), who)?,
+            StrBatch::Dict {
+                keys,
+                key_nulls,
+                values,
+            } => {
+                if key_nulls.is_some_and(|n| n.is_null(k)) {
+                    bail!(
+                        "column 'ion_type' has a NULL at row {} in {out_path}",
+                        row_offset + k
+                    );
+                }
+                let dk = usize::try_from(keys[k])
+                    .ok()
+                    .filter(|&idx| idx < values.len())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "column 'ion_type' has invalid dictionary key {} at row {} in {out_path}",
+                            keys[k],
+                            row_offset + k
+                        )
+                    })?;
+                match state.dict_ion[dk] {
+                    0 => {
+                        if values.is_null(dk) {
+                            bail!(
+                                "column 'ion_type' has a NULL at row {} in {out_path}",
+                                row_offset + k
+                            );
+                        }
+                        let parsed = parse_ion_type(values.value(dk), who)?;
+                        state.dict_ion[dk] = parsed;
+                        parsed
+                    }
+                    cached => cached,
+                }
+            }
+        };
+        let ordinal = u16::try_from(ords_slice[k]).map_err(|_| {
+            anyhow::anyhow!(
+                "{who} worker returned ordinal {} for a fragment of id {id}; it must be \
+                 between 0 and {}",
+                ords_slice[k],
+                u16::MAX
+            )
+        })?;
+        let z = fch_slice.map_or(1u8, |c| c[k].clamp(1, 255) as u8);
+        let intensity = if int_has_nulls && c_int.is_null(k) {
+            f32::NAN
+        } else {
+            ints_slice[k]
+        };
+        if slot >= active_range.start && slot < active_range.end {
+            if state.dispatched.get(slot) {
+                bail!(
+                    "{who} worker output {out_path} has inconsistent row-group id statistics \
+                     (id {id} appeared after earlier watermark)"
+                );
+            }
+            state.buf.push(RawFragRow {
+                id,
+                key: PackedFragKey::new(ib, ordinal, z),
+                intensity,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn flush_ready_rows(
+    watermark: u64,
+    req: &RequestedIds,
+    who: &str,
+    state: &mut StreamFragState,
+    on_chunk: &mut impl FnMut(&[(u32, Range<usize>)], &[FragPred]) -> Result<()>,
+) -> Result<()> {
+    debug_assert!(state.carry.is_empty());
+    if state.buf.is_empty() {
+        return Ok(());
+    }
+    let all_ready = state.buf.iter().all(|r| u64::from(r.id) < watermark);
+    if !all_ready {
+        state.carry.clear();
+        let mut write = 0usize;
+        for read in 0..state.buf.len() {
+            let row = state.buf[read];
+            if u64::from(row.id) < watermark {
+                state.buf[write] = row;
+                write += 1;
+            } else {
+                state.carry.push(row);
+            }
+        }
+        state.buf.truncate(write);
+        if state.buf.is_empty() {
+            std::mem::swap(&mut state.buf, &mut state.carry);
+            return Ok(());
+        }
+    }
+
+    state.buf.par_sort_unstable_by_key(|r| (r.id, r.key));
+    state.preds.clear();
+    state.preds.reserve(state.buf.len());
+    state.groups.clear();
+    let mut i = 0usize;
+    while i < state.buf.len() {
+        let id = state.buf[i].id;
+        let start = state.preds.len();
+        let mut prev_key: Option<PackedFragKey> = None;
+        while i < state.buf.len() && state.buf[i].id == id {
+            let r = state.buf[i];
+            if prev_key == Some(r.key) {
+                bail!(
+                    "{who} worker returned fragment {}{} charge {} of id {} more than once",
+                    r.key.ion_str(),
+                    r.key.ordinal(),
+                    r.key.charge(),
+                    r.id
+                );
+            }
+            prev_key = Some(r.key);
+            state.preds.push(FragPred {
+                key: r.key,
+                intensity: r.intensity,
+            });
+            i += 1;
+        }
+        let slot = req.slot(id).expect("validated id");
+        state.dispatched.set(slot);
+        state.covered += 1;
+        state.groups.push((id, start..state.preds.len()));
+    }
+    on_chunk(&state.groups, &state.preds)?;
+    state.preds.clear();
+    state.groups.clear();
+    state.buf.clear();
+    if !all_ready {
+        std::mem::swap(&mut state.buf, &mut state.carry);
+    }
+    Ok(())
+}
+
+fn stream_fragment_intensities_with_limit(
+    out_path: &str,
+    req: &RequestedIds,
+    who: &str,
+    max_buf_rows: usize,
+    mut on_chunk: impl FnMut(&[(u32, Range<usize>)], &[FragPred]) -> Result<()>,
+) -> Result<usize> {
+    let t = TableFile::open(out_path)?;
+    let has_fch = t.has_column("frag_charge");
+    let cols: &[&str] = if has_fch {
+        &["id", "ion_type", "ordinal", "intensity", "frag_charge"]
+    } else {
+        &["id", "ion_type", "ordinal", "intensity"]
+    };
+    if t.nrows == 0 {
+        let reader = t.batches_dict(Some(cols), STREAM_FRAG_BATCH_ROWS, &["ion_type"])?;
+        for b in reader {
+            let _ = b?;
+        }
+        return Ok(0);
+    }
+
+    let rg_stats = t.row_group_stats("id")?;
+    let rg_parts = t.row_group_parts()?;
+    let num_rgs = rg_parts.len();
+    let max_buf = max_buf_rows.max(1);
+
+    let mut suffix_min = vec![0u64; num_rgs + 1];
+    suffix_min[num_rgs] = u64::from(u32::MAX) + 1;
+    for g in (0..num_rgs).rev() {
+        suffix_min[g] = stat_u32(rg_stats.get(g).and_then(|s| s.min))
+            .map_or(0, |m| suffix_min[g + 1].min(u64::from(m)));
+    }
+
+    let watermark_viable = if rg_parts.is_empty() {
+        false
+    } else if t.nrows <= max_buf {
+        true
+    } else if rg_parts.len() != rg_stats.len() {
+        false
+    } else {
+        let mut viable = true;
+        let mut sim_rows = 0usize;
+        for (g, stat) in rg_stats.iter().enumerate() {
+            sim_rows = sim_rows.saturating_add(stat.rows);
+            if sim_rows > max_buf {
+                viable = false;
+                break;
+            }
+            let flush_clear = g + 1 == num_rgs
+                || stat_u32(stat.max)
+                    .map(u64::from)
+                    .is_some_and(|cm| cm < suffix_min[g + 1]);
+            if flush_clear {
+                sim_rows = 0;
+            }
+        }
+        viable
+    };
+
+    let n_slots = req.num_slots();
+    let mut state = StreamFragState::new(n_slots);
+
+    if watermark_viable {
+        let active_range = 0..n_slots;
+        let mut row_offset = 0usize;
+        for (g, part) in rg_parts.iter().enumerate() {
+            let reader = part.batches_dict(Some(cols), STREAM_FRAG_BATCH_ROWS, &["ion_type"])?;
+            for b in reader {
+                let batch = b?;
+                decode_frag_batch(
+                    &batch,
+                    out_path,
+                    has_fch,
+                    row_offset,
+                    req,
+                    who,
+                    &active_range,
+                    &mut state,
+                )?;
+                row_offset += batch.num_rows();
+            }
+            let next_min = suffix_min[g + 1];
+            let cur_max = rg_stats.get(g).and_then(|s| stat_u32(s.max)).map(u64::from);
+            if g + 1 == num_rgs {
+                flush_ready_rows(u64::from(u32::MAX) + 1, req, who, &mut state, &mut on_chunk)?;
+            } else if next_min > 0 && cur_max.is_some_and(|cm| cm <= next_min) {
+                flush_ready_rows(next_min, req, who, &mut state, &mut on_chunk)?;
+            }
+        }
+    } else {
+        // Bounded multi-pass slot-range partition fallback for globally shuffled or stats-less
+        // Parquet files exceeding `max_buf_rows`.
+        let n_passes = if n_slots == 0 {
+            1
+        } else {
+            t.nrows.div_ceil(max_buf).max(2).min(n_slots)
+        };
+        let is_dense = matches!(req, RequestedIds::Dense(_));
+        for pass in 0..n_passes {
+            let pass_start = if n_slots == 0 {
+                0
+            } else {
+                pass * n_slots / n_passes
+            };
+            let pass_end = if n_slots == 0 {
+                0
+            } else {
+                (pass + 1) * n_slots / n_passes
+            };
+            if pass > 0 && pass_start >= pass_end {
+                continue;
+            }
+            let active_range = pass_start..pass_end;
+            let mut row_offset = 0usize;
+            for (g, part) in rg_parts.iter().enumerate() {
+                let rg_rows = rg_stats.get(g).map_or(0, |s| s.rows);
+                if pass > 0 && is_dense {
+                    if let (Some(lo), Some(hi)) = (
+                        rg_stats.get(g).and_then(|s| stat_u32(s.min)).map(u64::from),
+                        rg_stats.get(g).and_then(|s| stat_u32(s.max)).map(u64::from),
+                    ) {
+                        if hi < pass_start as u64 || lo >= pass_end as u64 {
+                            row_offset += rg_rows;
+                            continue;
+                        }
+                    }
+                }
+                let reader =
+                    part.batches_dict(Some(cols), STREAM_FRAG_BATCH_ROWS, &["ion_type"])?;
+                for b in reader {
+                    let batch = b?;
+                    decode_frag_batch(
+                        &batch,
+                        out_path,
+                        has_fch,
+                        row_offset,
+                        req,
+                        who,
+                        &active_range,
+                        &mut state,
+                    )?;
+                    row_offset += batch.num_rows();
+                }
+            }
+            flush_ready_rows(u64::from(u32::MAX) + 1, req, who, &mut state, &mut on_chunk)?;
+        }
+    }
+
+    Ok(state.covered)
+}
+
+fn stream_fragment_intensities_impl(
+    out_path: &str,
+    req: &RequestedIds,
+    who: &str,
+    on_chunk: impl FnMut(&[(u32, Range<usize>)], &[FragPred]) -> Result<()>,
+) -> Result<usize> {
+    stream_fragment_intensities_with_limit(out_path, req, who, STREAM_FRAG_MAX_BUF_ROWS, on_chunk)
+}
+
+/// Read the five-column fragment-intensity table both workers write into a compact CSR.
 ///
 /// Shared rather than copied, so a predictor added later cannot arrive with its own
 /// slightly different idea of the contract. `who` names the worker in the errors.
@@ -186,72 +1337,31 @@ fn read_fragment_intensities(
     out_path: &str,
     ids: &[u32],
     who: &str,
-) -> Result<FragmentIntensityMap> {
-    let t = TableFile::open(out_path)?;
-    let oid = t.u32("id")?;
-    // Interned, not one `String` per row: MS2PIP returns every ordinal of four series, about
-    // 500 million rows for a 10-million-precursor library, over a handful of values.
-    let (ion_id, ion_vals) = t.str_interned("ion_type")?;
-    // `b` or `y`, the whole value (docs/13). Reading the first byte alone filed `b-H2O`,
-    // `bx` and `B` under b or beside it, and an empty value under `?`.
-    let ion_byte: Vec<u8> = ion_vals
-        .iter()
-        .map(|s| match s.as_str() {
-            "b" => Ok(b'b'),
-            "y" => Ok(b'y'),
-            other => Err(anyhow::anyhow!(
-                "{who} worker returned ion type '{other}'; the contract is 'b' or 'y'"
-            )),
-        })
-        .collect::<Result<_>>()?;
-    let ord = t.i32("ordinal")?;
-    let inten = t.f32("intensity")?;
-    // Older workers wrote no `frag_charge`: every row was a singly charged fragment.
-    let fch = if t.has_column("frag_charge") {
-        Some(t.i32("frag_charge")?)
-    } else {
-        None
-    };
-    // Returned ids must be requested ones and each (ion, ordinal, charge) may appear once
-    // per id; coverage of the requested set is the caller's decision (docs/29 #17).
-    let requested: std::collections::HashSet<u32> = ids.iter().copied().collect();
-    let mut map: FragmentIntensityMap = HashMap::new();
-    for i in 0..t.nrows {
-        if !requested.contains(&oid[i]) {
-            bail!(
-                "{who} worker returned id {}, which was not among the {} peptidoforms \
-                 requested",
-                oid[i],
-                ids.len()
-            );
+) -> Result<FragmentIntensityCsr> {
+    let req = RequestedIds::from_slice(ids);
+    let mut spans = vec![(0usize, 0u32); req.num_slots()];
+    let mut entries: Vec<FragPred> = Vec::new();
+    let covered = stream_fragment_intensities_impl(out_path, &req, who, |groups, preds| {
+        for &(id, ref range) in groups {
+            let slot = req.slot(id).expect("validated id");
+            let start = entries.len();
+            let len = u32::try_from(range.len()).map_err(|_| {
+                anyhow::anyhow!(
+                    "{who} worker returned {} fragments for id {id}; exceeds u32::MAX",
+                    range.len()
+                )
+            })?;
+            entries.extend_from_slice(&preds[range.clone()]);
+            spans[slot] = (start, len);
         }
-        let ib = ion_byte[ion_id[i] as usize];
-        let z = fch.as_ref().map(|c| c[i].clamp(1, 255) as u8).unwrap_or(1);
-        // An ordinal outside u16 wrapped into another fragment's key.
-        let ordinal = u16::try_from(ord[i]).map_err(|_| {
-            anyhow::anyhow!(
-                "{who} worker returned ordinal {} for a fragment of id {}; it must be \
-                 between 0 and {}",
-                ord[i],
-                oid[i],
-                u16::MAX
-            )
-        })?;
-        if map
-            .entry(oid[i])
-            .or_default()
-            .insert((ib, ordinal, z), inten[i])
-            .is_some()
-        {
-            bail!(
-                "{who} worker returned fragment {}{} charge {z} of id {} more than once",
-                ion_vals[ion_id[i] as usize],
-                ord[i],
-                oid[i]
-            );
-        }
-    }
-    Ok(map)
+        Ok(())
+    })?;
+    Ok(FragmentIntensityCsr {
+        lookup: req,
+        spans,
+        entries,
+        covered,
+    })
 }
 
 /// AlphaPeptDeep fragment intensities: the same contract as [`run_ms2pip`], a different
@@ -276,22 +1386,16 @@ pub fn run_peptdeep(
     instrument: &str,
 ) -> Result<FragmentIntensityMap> {
     let (inp, outp) = fragment_request(workdir, "peptdeep", ids, peptidoforms, charges, None)?;
-    let nce_s = nce.to_string();
-    let processes = rayon::current_num_threads().max(1).to_string();
-    info!(
-        n = ids.len(),
+    exec_peptdeep_to_file(
+        python,
+        script,
+        &inp,
+        &outp,
         model,
         nce,
         instrument,
-        processes = %processes,
-        "sidecar: running AlphaPeptDeep"
-    );
-    run_worker(
-        python,
-        script,
-        &[&inp, &outp, model, &nce_s, instrument, &processes],
-    )
-    .context("AlphaPeptDeep worker failed")?;
+        ids.len(),
+    )?;
     let map = read_fragment_intensities(&outp, ids, "AlphaPeptDeep")?;
     remove_sidecar_files(&[&inp, &outp], keep_handoff());
     Ok(map)
@@ -406,6 +1510,122 @@ pub fn require_every_row_repredicted(lib_out: &str) -> Result<()> {
     Ok(())
 }
 
+/// A DeepLC sidecar call whose chunked request Parquet is already on disk.
+pub struct PreparedDeeplcCall {
+    python: String,
+    script: String,
+    inp: String,
+    outp: String,
+    n_requested: usize,
+}
+
+impl PreparedDeeplcCall {
+    pub fn exec(self) -> Result<DenseScalars<f32>> {
+        exec_deeplc_to_file(
+            &self.python,
+            &self.script,
+            &self.inp,
+            &self.outp,
+            self.n_requested,
+        )?;
+        let out = read_id_scalars_dense::<f32>(
+            &self.outp,
+            self.n_requested,
+            "DeepLC",
+            "peptidoforms",
+            "predicted_rt",
+            false,
+        )?;
+        remove_sidecar_files(&[&self.inp, &self.outp], keep_handoff());
+        Ok(out)
+    }
+}
+
+fn write_deeplc_request_chunked<'a>(
+    workdir: &str,
+    nrows: usize,
+    mut id_at: impl FnMut(usize) -> u32,
+    mut pep_at: impl FnMut(usize) -> &'a str,
+) -> Result<(String, String)> {
+    std::fs::create_dir_all(workdir).ok();
+    let call = request_tag();
+    let inp = format!("{workdir}/deeplc_in_{call}.parquet");
+    let outp = format!("{workdir}/deeplc_out_{call}.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt32, false),
+        Field::new("peptidoform", DataType::Utf8, false),
+    ]));
+    let mut w = BatchWriter::new(&inp, schema.clone())?;
+    let mut written = 0usize;
+    loop {
+        let k = (nrows - written).min(WRITE_TABLE_CHUNK_ROWS);
+        let end = written + k;
+        let mut ids_c = Vec::with_capacity(k);
+        let mut pep_builder = StringBuilder::with_capacity(k, k.saturating_mul(24));
+        let mut utf8_bytes = 0usize;
+        for i in written..end {
+            ids_c.push(id_at(i));
+            push_pep_checked(&mut pep_builder, &mut utf8_bytes, pep_at(i), &inp)?;
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt32Array::from(ids_c)),
+                Arc::new(pep_builder.finish()),
+            ],
+        )
+        .with_context(|| format!("building request batch for {inp}"))?;
+        w.write(&batch)?;
+        written = end;
+        if written >= nrows {
+            break;
+        }
+    }
+    w.close()?;
+    Ok((inp, outp))
+}
+
+/// Write a DeepLC request table in `WRITE_TABLE_CHUNK_ROWS` chunks without cloning all
+/// peptidoforms into one contiguous `Vec<String>`.
+pub fn prepare_deeplc_call<'a>(
+    python: &str,
+    script: &str,
+    workdir: &str,
+    nrows: usize,
+    pep_at: impl FnMut(usize) -> &'a str,
+) -> Result<PreparedDeeplcCall> {
+    require_deeplc_version(python)?;
+    let (inp, outp) = write_deeplc_request_chunked(workdir, nrows, |i| i as u32, pep_at)?;
+    Ok(PreparedDeeplcCall {
+        python: python.to_string(),
+        script: script.to_string(),
+        inp,
+        outp,
+        n_requested: nrows,
+    })
+}
+
+fn exec_deeplc_to_file(
+    python: &str,
+    script: &str,
+    inp: &str,
+    outp: &str,
+    n_requested: usize,
+) -> Result<()> {
+    // The worker sizes torch's CPU pool from this, capped at the physical cores available
+    // to it (`MUMDIA_DEEPLC_THREAD_CAP`). Without it torch took its own default, which
+    // ignored the engine's `--threads` (docs/13, "DeepLC thread cap").
+    let threads = rayon::current_num_threads().max(1).to_string();
+    info!(n = n_requested, threads = %threads, "sidecar: running DeepLC");
+    run_worker(
+        python,
+        script,
+        &[inp, outp, &threads],
+        WorkerThreadEnv::PinnedSingle,
+    )
+    .context("DeepLC worker failed")
+}
+
 /// DeepLC: predict retention time per peptidoform. Returns `id -> predicted_rt`.
 pub fn run_deeplc(
     python: &str,
@@ -415,35 +1635,97 @@ pub fn run_deeplc(
     peptidoforms: &[String],
 ) -> Result<HashMap<u32, f32>> {
     require_deeplc_version(python)?;
-    std::fs::create_dir_all(workdir).ok();
-    // Per-invocation names; see the note in the MS2PIP helper above.
-    let call = request_tag();
-    let inp = format!("{workdir}/deeplc_in_{call}.parquet");
-    let outp = format!("{workdir}/deeplc_out_{call}.parquet");
-    write_table(
-        &inp,
-        vec![
-            Col::U32("id".into(), ids.to_vec()),
-            Col::Str("peptidoform".into(), peptidoforms.to_vec()),
-        ],
-    )?;
-    // The worker sizes torch's CPU pool from this, capped at the physical cores available
-    // to it (`MUMDIA_DEEPLC_THREAD_CAP`). Without it torch took its own default, which
-    // ignored the engine's `--threads` (docs/13, "DeepLC thread cap").
-    let threads = rayon::current_num_threads().max(1).to_string();
-    info!(n = ids.len(), threads = %threads, "sidecar: running DeepLC");
-    run_worker(python, script, &[&inp, &outp, &threads]).context("DeepLC worker failed")?;
-    let map = read_id_scalars(
-        &outp,
-        ids,
-        "DeepLC",
-        "peptidoforms",
-        "predicted_rt",
-        TableFile::f32,
-        false,
-    )?;
+    let (inp, outp) =
+        write_deeplc_request_chunked(workdir, ids.len(), |i| ids[i], |i| peptidoforms[i].as_str())?;
+    exec_deeplc_to_file(python, script, &inp, &outp, ids.len())?;
+    let map = read_id_scalars(&outp, ids, "DeepLC", "peptidoforms", "predicted_rt", false)?;
     remove_sidecar_files(&[&inp, &outp], keep_handoff());
     Ok(map)
+}
+
+/// An IM2Deep sidecar call whose chunked request Parquet is already on disk.
+pub struct PreparedIm2deepCall {
+    python: String,
+    script: String,
+    inp: String,
+    outp: String,
+    n_requested: usize,
+}
+
+impl PreparedIm2deepCall {
+    pub fn exec(self) -> Result<DenseScalars<f64>> {
+        exec_im2deep_to_file(
+            &self.python,
+            &self.script,
+            &self.inp,
+            &self.outp,
+            self.n_requested,
+        )?;
+        let out = read_id_scalars_dense::<f64>(
+            &self.outp,
+            self.n_requested,
+            "IM2Deep",
+            "precursors",
+            "predicted_im",
+            true,
+        )?;
+        remove_sidecar_files(&[&self.inp, &self.outp], keep_handoff());
+        Ok(out)
+    }
+}
+
+/// Write an IM2Deep request table in `WRITE_TABLE_CHUNK_ROWS` chunks without cloning all
+/// peptidoforms into one contiguous `Vec<String>`.
+pub fn prepare_im2deep_call<'a>(
+    python: &str,
+    script: &str,
+    workdir: &str,
+    nrows: usize,
+    pep_at: impl FnMut(usize) -> &'a str,
+    charge_at: impl FnMut(usize) -> i32,
+    mut mz_at: impl FnMut(usize) -> f64,
+) -> Result<PreparedIm2deepCall> {
+    require_version(
+        python,
+        "im2deep",
+        mumdia_core::constants::MIN_IM2DEEP_VERSION,
+    )?;
+    let (inp, outp) = write_fragment_request_chunked(
+        workdir,
+        "im2deep",
+        nrows,
+        |i| i as u32,
+        pep_at,
+        charge_at,
+        Some(("precursor_mz", &mut mz_at)),
+    )?;
+    Ok(PreparedIm2deepCall {
+        python: python.to_string(),
+        script: script.to_string(),
+        inp,
+        outp,
+        n_requested: nrows,
+    })
+}
+
+fn exec_im2deep_to_file(
+    python: &str,
+    script: &str,
+    inp: &str,
+    outp: &str,
+    n_requested: usize,
+) -> Result<()> {
+    // The worker caps torch's CPU pool at the physical cores available to it
+    // (`MUMDIA_IM2DEEP_THREAD_CAP`), as the DeepLC workers do.
+    let threads = rayon::current_num_threads().max(1).to_string();
+    info!(n = n_requested, threads = %threads, "sidecar: running IM2Deep");
+    run_worker(
+        python,
+        script,
+        &[inp, outp, &threads],
+        WorkerThreadEnv::PinnedSingle,
+    )
+    .context("IM2Deep worker failed")
 }
 
 /// IM2Deep: one predicted 1/K0 (V s cm^-2) per (peptidoform, charge), from the worker's
@@ -472,20 +1754,8 @@ pub fn run_im2deep(
         charges,
         Some(("precursor_mz", precursor_mz)),
     )?;
-    // The worker caps torch's CPU pool at the physical cores available to it
-    // (`MUMDIA_IM2DEEP_THREAD_CAP`), as the DeepLC workers do.
-    let threads = rayon::current_num_threads().max(1).to_string();
-    info!(n = ids.len(), threads = %threads, "sidecar: running IM2Deep");
-    run_worker(python, script, &[&inp, &outp, &threads]).context("IM2Deep worker failed")?;
-    let map = read_id_scalars(
-        &outp,
-        ids,
-        "IM2Deep",
-        "precursors",
-        "predicted_im",
-        TableFile::f64,
-        true,
-    )?;
+    exec_im2deep_to_file(python, script, &inp, &outp, ids.len())?;
+    let map = read_id_scalars(&outp, ids, "IM2Deep", "precursors", "predicted_im", true)?;
     remove_sidecar_files(&[&inp, &outp], keep_handoff());
     Ok(map)
 }
@@ -566,7 +1836,8 @@ pub fn run_deeplc_finetune(
     ];
     let sh = shards.to_string();
     push_shards(&mut args, shards, &sh);
-    run_worker(python, script, &args).context("DeepLC fine-tune failed")?;
+    run_worker(python, script, &args, WorkerThreadEnv::PinnedSingle)
+        .context("DeepLC fine-tune failed")?;
     warn_on_retained_imported(lib_out);
     Ok(())
 }
@@ -629,7 +1900,8 @@ pub fn run_deeplc_multihead(
     let sh = shards.to_string();
     push_shards(&mut args, shards, &sh);
     push_projection_cache(&mut args, projection_cache);
-    run_worker(python, script, &args).context("DeepLC multi-head calibration failed")?;
+    run_worker(python, script, &args, WorkerThreadEnv::PinnedSingle)
+        .context("DeepLC multi-head calibration failed")?;
     warn_on_retained_imported(lib_out);
     Ok(())
 }
@@ -674,7 +1946,8 @@ pub fn run_deeplc_repredict(
     let sh = shards.to_string();
     push_shards(&mut args, shards, &sh);
     push_projection_cache(&mut args, projection_cache);
-    run_worker(python, script, &args).context("DeepLC library re-prediction failed")?;
+    run_worker(python, script, &args, WorkerThreadEnv::PinnedSingle)
+        .context("DeepLC library re-prediction failed")?;
     warn_on_retained_imported(lib_out);
     Ok(())
 }
@@ -775,7 +2048,8 @@ pub fn run_deeplc_bands(
     args.extend_from_slice(&["--threads", &th, "--predict-threads", &th]);
     push_shards(&mut args, shards, &sh);
     push_projection_cache(&mut args, projection_cache);
-    run_worker(python, script, &args).context("DeepLC band adaptation failed")?;
+    run_worker(python, script, &args, WorkerThreadEnv::PinnedSingle)
+        .context("DeepLC band adaptation failed")?;
     for (_, lib_out) in pairs {
         if !std::path::Path::new(lib_out).exists() {
             bail!("the DeepLC band worker exited 0 but wrote no {lib_out}");
@@ -820,17 +2094,57 @@ fn push_shards<'a>(args: &mut Vec<&'a str>, shards: usize, rendered: &'a str) {
     }
 }
 
-/// Invoke a Python worker: `python script arg...`, with UTF-8 I/O for every worker. On
-/// Windows a worker whose output is piped (the desktop) writes the ANSI code page otherwise,
-/// and fails on a printed path that code page cannot encode; DeepLC/Keras crashed on the
-/// cp1252 console the same way.
-fn run_worker(python: &str, script: &str, args: &[&str]) -> Result<()> {
+/// BLAS / OpenMP thread-pool environment policy injected into every spawned Python worker,
+/// overriding any `OMP_NUM_THREADS=N` exported by `main.rs::apply_threads` so multi-process
+/// pools never multiply `P * N` threads and OpenBLAS GNU-OpenMP never collides with PyTorch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerThreadEnv {
+    /// Pin OMP, MKL, OpenBLAS, vecLib and NumExpr all to 1 thread.
+    /// Used for:
+    /// - Multi-process pools (`ms2pip_worker.py`, `peptdeep_worker.py` with `procs > 1`)
+    /// - Workers that explicitly size PyTorch via `torch.set_num_threads(cli_arg)` after
+    ///   importing numpy/torch (`deeplc_worker.py`, `im2deep_worker.py`, `deeplc_finetune.py`,
+    ///   matching `deeplc_finetune.py:48-51`).
+    PinnedSingle,
+    /// Single-process PyTorch worker that also receives OMP/MKL env vars for CPU intra-op
+    /// threads (`peptdeep_worker.py` when `procs == 1`, alongside its own
+    /// `_configure_torch_threads` / `torch.set_num_threads` call), while keeping
+    /// OpenBLAS/vecLib/NumExpr pinned to 1.
+    SingleProcessTorch(usize),
+}
+
+fn apply_worker_env(cmd: &mut Command, threading: WorkerThreadEnv) {
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    match threading {
+        WorkerThreadEnv::PinnedSingle => {
+            cmd.env("OMP_NUM_THREADS", "1")
+                .env("MKL_NUM_THREADS", "1")
+                .env("OPENBLAS_NUM_THREADS", "1")
+                .env("VECLIB_MAXIMUM_THREADS", "1")
+                .env("NUMEXPR_NUM_THREADS", "1");
+        }
+        WorkerThreadEnv::SingleProcessTorch(threads) => {
+            let t = threads.max(1).to_string();
+            cmd.env("OMP_NUM_THREADS", &t)
+                .env("MKL_NUM_THREADS", &t)
+                .env("OPENBLAS_NUM_THREADS", "1")
+                .env("VECLIB_MAXIMUM_THREADS", "1")
+                .env("NUMEXPR_NUM_THREADS", "1");
+        }
+    }
+}
+
+/// Invoke a Python worker: `python script arg...`, with UTF-8 I/O and explicit
+/// BLAS/OpenMP thread-pool caps for every worker. On Windows a worker whose output is
+/// piped (the desktop) writes the ANSI code page otherwise, and fails on a printed path
+/// that code page cannot encode; DeepLC/Keras crashed on the cp1252 console the same way.
+fn run_worker(python: &str, script: &str, args: &[&str], threading: WorkerThreadEnv) -> Result<()> {
     let mut cmd = Command::new(python);
     cmd.arg(script);
     for a in args {
         cmd.arg(a);
     }
-    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    apply_worker_env(&mut cmd, threading);
     // No worker reads its input, and one that tried (a library asking a question, a
     // debugger prompt) would wait on the terminal of a run nobody is watching.
     cmd.stdin(std::process::Stdio::null());
@@ -1016,8 +2330,15 @@ mod placeholder_tests {
 
 #[cfg(test)]
 mod scalar_reader_tests {
-    use super::{fragment_request, read_fragment_intensities, read_id_scalars};
-    use mumdia_io::table::{write_table, Col, TableFile};
+    use super::{
+        apply_worker_env, bounded_worker_processes, fragment_request, push_pep_checked,
+        read_fragment_intensities, read_id_scalars, read_id_scalars_dense,
+        stream_fragment_intensities_with_limit, write_deeplc_request_chunked,
+        write_fragment_request_chunked, RequestedIds, WorkerThreadEnv, MS2PIP_MAX_PROCESSES,
+        MS2PIP_PER_WORKER_BYTES, PEPTDEEP_MAX_PROCESSES, PEPTDEEP_PER_WORKER_BYTES,
+    };
+    use arrow::array::{ArrayBuilder, StringBuilder};
+    use mumdia_io::table::{write_table, Col, TableFile, TableWriter, WRITE_TABLE_CHUNK_ROWS};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("mumdia_scalars_{}_{name}", std::process::id()));
@@ -1043,15 +2364,35 @@ mod scalar_reader_tests {
     }
 
     fn im(path: &str, ids: &[u32]) -> anyhow::Result<std::collections::HashMap<u32, f64>> {
-        read_id_scalars(
-            path,
-            ids,
-            "IM2Deep",
-            "precursors",
-            "predicted_im",
-            TableFile::f64,
-            true,
-        )
+        read_id_scalars(path, ids, "IM2Deep", "precursors", "predicted_im", true)
+    }
+
+    fn write_frag_rgs(
+        dir: &std::path::Path,
+        name: &str,
+        rg_rows: usize,
+        rows: &[(u32, &str, i32, f32, i32)],
+    ) -> String {
+        let p = dir
+            .join(format!("{name}.parquet"))
+            .to_string_lossy()
+            .into_owned();
+        let mut w = TableWriter::new(&p).with_row_group_rows(rg_rows);
+        for chunk in rows.chunks(rg_rows) {
+            w.write_cols(vec![
+                Col::U32("id".into(), chunk.iter().map(|r| r.0).collect()),
+                Col::Str(
+                    "ion_type".into(),
+                    chunk.iter().map(|r| r.1.to_string()).collect(),
+                ),
+                Col::I32("ordinal".into(), chunk.iter().map(|r| r.2).collect()),
+                Col::F32("intensity".into(), chunk.iter().map(|r| r.3).collect()),
+                Col::I32("frag_charge".into(), chunk.iter().map(|r| r.4).collect()),
+            ])
+            .unwrap();
+        }
+        w.close().unwrap();
+        p
     }
 
     #[test]
@@ -1083,7 +2424,7 @@ mod scalar_reader_tests {
             // With the sign check off, as DeepLC's readback runs, zero and a negative
             // value pass (a retention time on a model's scale) and a value that is not a
             // finite number still does not.
-            let off = read_id_scalars(&p, &[0], "x", "y", "predicted_im", TableFile::f64, false);
+            let off = read_id_scalars::<f64>(&p, &[0], "x", "y", "predicted_im", false);
             assert_eq!(off.is_ok(), bad.is_finite(), "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1105,15 +2446,7 @@ mod scalar_reader_tests {
         )
         .unwrap();
         let read = |ids: &[u32]| {
-            read_id_scalars(
-                &p,
-                ids,
-                "DeepLC",
-                "peptidoforms",
-                "predicted_rt",
-                TableFile::f32,
-                false,
-            )
+            read_id_scalars::<f32>(&p, ids, "DeepLC", "peptidoforms", "predicted_rt", false)
         };
         let m = read(&[0, 1, 2]).unwrap();
         for (i, v) in rt.iter().enumerate() {
@@ -1124,6 +2457,92 @@ mod scalar_reader_tests {
             e,
             "DeepLC worker returned id 2, which was not among the 2 peptidoforms requested"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dense_scalars_streaming_matches_read_id_scalars_and_errors() {
+        let dir = scratch("dense_scalars");
+        let ok_f64 = table_f64(&dir, "ok_f64", vec![0, 2], vec![0.8, 1.1]);
+        let hm = im(&ok_f64, &[0, 1, 2]).unwrap();
+        let dense =
+            read_id_scalars_dense::<f64>(&ok_f64, 3, "IM2Deep", "precursors", "predicted_im", true)
+                .unwrap();
+        assert_eq!(dense.get(0), Some(hm[&0]));
+        assert_eq!(dense.get(1), None);
+        assert_eq!(dense.get(2), Some(hm[&2]));
+        assert_eq!(dense.get(99), None);
+
+        let rt_path = dir.join("rt.parquet").to_string_lossy().into_owned();
+        let rt_vals = vec![-2.5f32, 0.0, 42.25];
+        write_table(
+            &rt_path,
+            vec![
+                Col::U32("id".into(), vec![0, 2, 1]),
+                Col::F32("predicted_rt".into(), rt_vals.clone()),
+            ],
+        )
+        .unwrap();
+        let hm_rt = read_id_scalars::<f32>(
+            &rt_path,
+            &[0, 1, 2],
+            "DeepLC",
+            "peptidoforms",
+            "predicted_rt",
+            false,
+        )
+        .unwrap();
+        let dense_rt = read_id_scalars_dense::<f32>(
+            &rt_path,
+            3,
+            "DeepLC",
+            "peptidoforms",
+            "predicted_rt",
+            false,
+        )
+        .unwrap();
+        for id in 0..3u32 {
+            assert_eq!(dense_rt.get(id).unwrap().to_bits(), hm_rt[&id].to_bits());
+        }
+
+        let stray = table_f64(&dir, "stray", vec![0, 3], vec![0.8, 1.1]);
+        assert!(read_id_scalars_dense::<f64>(
+            &stray,
+            3,
+            "IM2Deep",
+            "precursors",
+            "predicted_im",
+            true,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("id 3"));
+
+        let dup = table_f64(&dir, "dup", vec![1, 1], vec![0.8, 0.9]);
+        assert!(read_id_scalars_dense::<f64>(
+            &dup,
+            3,
+            "IM2Deep",
+            "precursors",
+            "predicted_im",
+            true,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("more than once"));
+
+        for (name, bad) in [("nan", f64::NAN), ("inf", f64::INFINITY), ("zero", 0.0)] {
+            let p = table_f64(&dir, name, vec![0], vec![bad]);
+            assert!(read_id_scalars_dense::<f64>(
+                &p,
+                1,
+                "IM2Deep",
+                "precursors",
+                "predicted_im",
+                true,
+            )
+            .is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1160,8 +2579,8 @@ mod scalar_reader_tests {
             p
         };
         let ok = read_fragment_intensities(&table("ok", "y", 3), &[0], "MS2PIP").unwrap();
-        assert_eq!(ok[&0][&(b'y', 3, 1)], 0.25);
-        assert_eq!(ok[&0][&(b'b', 1, 1)], 0.5);
+        assert_eq!(ok.get_intensity(0, b'y', 3, 1), Some(0.25));
+        assert_eq!(ok.get_intensity(0, b'b', 1, 1), Some(0.5));
         // The whole value names the series: these were all read by their first byte.
         for ion in ["b-H2O", "bx", "B", "", "a"] {
             let e = read_fragment_intensities(&table("ion", ion, 3), &[0], "MS2PIP")
@@ -1177,6 +2596,444 @@ mod scalar_reader_tests {
             assert!(e.contains(&format!("ordinal {ordinal}")), "{e}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_fragment_reader_handles_ms2pip_contiguous_and_peptdeep_interleaved_chunks() {
+        let dir = scratch("stream_layouts");
+        // MS2PIP layout: contiguous per id, with boundary-touching id 1 split across RG 0 and RG 1.
+        let ms2pip_rows = vec![
+            (0, "b", 2, 0.1, 1),
+            (0, "y", 3, 0.2, 1),
+            (1, "b", 2, 0.3, 1),
+            (1, "y", 3, 0.4, 1),
+            (1, "b", 3, 0.5, 2),
+            (2, "b", 2, 0.6, 1),
+            (2, "y", 3, f32::NAN, 1),
+            (3, "y", 4, 0.7, 2),
+            (3, "b", 2, 0.8, 1),
+            (4, "b", 2, 0.9, 1),
+            (4, "y", 3, 1.0, 1),
+            (4, "y", 4, 0.25, 1),
+        ];
+        let mp = write_frag_rgs(&dir, "ms2pip", 4, &ms2pip_rows);
+        assert_eq!(
+            TableFile::open(&mp)
+                .unwrap()
+                .row_group_stats("id")
+                .unwrap()
+                .len(),
+            3
+        );
+        let csr = read_fragment_intensities(&mp, &[0, 1, 2, 3, 4], "MS2PIP").unwrap();
+        assert_eq!(csr.len(), 5);
+        assert!(!csr.is_empty());
+        assert_eq!(csr.get_intensity(1, b'b', 2, 1), Some(0.3));
+        assert_eq!(csr.get_intensity(1, b'y', 3, 1), Some(0.4));
+        assert_eq!(csr.get_intensity(1, b'b', 3, 2), Some(0.5));
+        assert!(csr.get_intensity(2, b'y', 3, 1).unwrap().is_nan());
+        assert_eq!(csr.get_intensity(4, b'y', 4, 1), Some(0.25));
+
+        // Duplicate split across boundary-touching row groups must be rejected.
+        let mut ms2pip_dup = ms2pip_rows.clone();
+        ms2pip_dup[4] = (1, "b", 2, 0.99, 1);
+        let mp_dup = write_frag_rgs(&dir, "ms2pip_dup", 4, &ms2pip_dup);
+        assert!(
+            read_fragment_intensities(&mp_dup, &[0, 1, 2, 3, 4], "MS2PIP")
+                .unwrap_err()
+                .to_string()
+                .contains("more than once")
+        );
+
+        // Unrequested id must be rejected.
+        assert!(read_fragment_intensities(&mp, &[0, 1, 2, 3], "MS2PIP")
+            .unwrap_err()
+            .to_string()
+            .contains("id 4"));
+
+        // AlphaPeptDeep layout: chunk 0 covers ids 0..=2 across 2 overlapping RGs (series interleaved
+        // + zero_z2 sentinel); chunk 1 covers disjoint ids 3..=4.
+        let peptdeep_rows = vec![
+            // RG 0 (chunk 0: b_z1 then b_z2)
+            (0, "b", 2, 0.11, 1),
+            (1, "b", 2, 0.12, 1),
+            (2, "b", 2, 0.13, 1),
+            (0, "b", 2, 0.21, 2),
+            (1, "b", 2, 0.22, 2),
+            (2, "b", 2, 0.23, 2),
+            // RG 1 (chunk 0: y_z1 then zero_z2 sentinel)
+            (0, "y", 3, 0.31, 1),
+            (1, "y", 3, 0.32, 1),
+            (2, "y", 3, 0.33, 1),
+            (0, "b", 1, 0.0, 2),
+            (1, "b", 1, 0.0, 2),
+            (2, "b", 1, 0.0, 2),
+            // RG 2 (chunk 1: disjoint ids 3..=4)
+            (3, "b", 2, 0.41, 1),
+            (4, "b", 2, 0.42, 1),
+            (3, "y", 3, 0.51, 1),
+            (4, "y", 3, 0.52, 1),
+            (3, "b", 1, 0.0, 2),
+            (4, "b", 1, 0.0, 2),
+        ];
+        let pd = write_frag_rgs(&dir, "peptdeep", 6, &peptdeep_rows);
+        let req = RequestedIds::dense(5);
+        let mut seen_chunks = 0usize;
+        let mut got = std::collections::BTreeMap::new();
+        let covered = stream_fragment_intensities_with_limit(
+            &pd,
+            &req,
+            "AlphaPeptDeep",
+            12,
+            |groups, preds| {
+                seen_chunks += 1;
+                for &(id, ref range) in groups {
+                    let entries: Vec<_> = preds[range.clone()]
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.key.ion_byte(),
+                                p.key.ordinal(),
+                                p.key.charge(),
+                                p.intensity.to_bits(),
+                            )
+                        })
+                        .collect();
+                    got.insert(id, entries);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(covered, 5);
+        assert_eq!(seen_chunks, 2);
+        assert_eq!(got[&1].len(), 4);
+        assert_eq!(got[&3].len(), 3);
+
+        // Duplicate split across interleaved series / RGs inside one chunk must fail.
+        let mut pd_dup = peptdeep_rows.clone();
+        pd_dup[7] = (1, "b", 2, 0.99, 1);
+        let pd_dup_path = write_frag_rgs(&dir, "peptdeep_dup", 6, &pd_dup);
+        assert!(stream_fragment_intensities_with_limit(
+            &pd_dup_path,
+            &req,
+            "AlphaPeptDeep",
+            12,
+            |_, _| Ok(()),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("more than once"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_fragment_reader_multipass_fallback_matches_single_pass() {
+        let dir = scratch("multipass");
+        let rows = vec![
+            // RG 0
+            (0, "b", 2, 0.1, 1),
+            (2, "y", 3, 0.2, 1),
+            (4, "b", 2, 0.3, 2),
+            (1, "y", 4, 0.4, 1),
+            // RG 1
+            (3, "b", 2, 0.5, 1),
+            (0, "y", 3, 0.6, 2),
+            (2, "b", 2, 0.7, 1),
+            (4, "y", 3, 0.8, 1),
+            // RG 2
+            (1, "b", 2, 0.9, 1),
+            (3, "y", 3, 1.0, 2),
+            (0, "b", 3, 0.15, 1),
+            (2, "y", 4, 0.25, 2),
+        ];
+        let p = write_frag_rgs(&dir, "shuffled", 4, &rows);
+        let req = RequestedIds::dense(5);
+        let collect = |limit: usize| {
+            let mut out = std::collections::BTreeMap::new();
+            let covered = stream_fragment_intensities_with_limit(
+                &p,
+                &req,
+                "MS2PIP",
+                limit,
+                |groups, preds| {
+                    for &(id, ref range) in groups {
+                        let entries: Vec<_> = preds[range.clone()]
+                            .iter()
+                            .map(|fp| {
+                                (
+                                    fp.key.ion_byte(),
+                                    fp.key.ordinal(),
+                                    fp.key.charge(),
+                                    fp.intensity.to_bits(),
+                                )
+                            })
+                            .collect();
+                        assert!(out.insert(id, entries).is_none());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            (covered, out)
+        };
+        let (cov_single, map_single) = collect(100);
+        let (cov_multi, map_multi) = collect(4);
+        assert_eq!(cov_single, 5);
+        assert_eq!(cov_multi, 5);
+        assert_eq!(map_multi, map_single);
+
+        // Duplicate split across RG 0 and RG 2 must still be caught in multi-pass mode.
+        let mut dup_rows = rows.clone();
+        dup_rows[10] = (0, "b", 2, 0.99, 1);
+        let dup_path = write_frag_rgs(&dir, "shuffled_dup", 4, &dup_rows);
+        assert!(stream_fragment_intensities_with_limit(
+            &dup_path,
+            &req,
+            "MS2PIP",
+            4,
+            |_, _| Ok(())
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("more than once"));
+
+        // Unrequested id in RG 2 must be caught during pass 0 even outside pass 0's slot range.
+        let req_small = RequestedIds::dense(4);
+        assert!(
+            stream_fragment_intensities_with_limit(&p, &req_small, "MS2PIP", 4, |_, _| Ok(()))
+                .unwrap_err()
+                .to_string()
+                .contains("id 4")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_worker_processes_caps_by_ram_physical_cores_and_hard_cap() {
+        let gib = 1u64 << 30;
+        // 16 GB laptop (10 GiB avail, 8 cores).
+        assert_eq!(
+            bounded_worker_processes(
+                8,
+                Some(8),
+                Some(10 * gib),
+                MS2PIP_PER_WORKER_BYTES,
+                MS2PIP_MAX_PROCESSES,
+                None
+            ),
+            5
+        );
+        assert_eq!(
+            bounded_worker_processes(
+                8,
+                Some(8),
+                Some(10 * gib),
+                PEPTDEEP_PER_WORKER_BYTES,
+                PEPTDEEP_MAX_PROCESSES,
+                None
+            ),
+            2
+        );
+        // 64 GB node (56 GiB avail, 32 physical / 64 logical).
+        assert_eq!(
+            bounded_worker_processes(
+                64,
+                Some(32),
+                Some(56 * gib),
+                MS2PIP_PER_WORKER_BYTES,
+                MS2PIP_MAX_PROCESSES,
+                None
+            ),
+            20
+        );
+        assert_eq!(
+            bounded_worker_processes(
+                64,
+                Some(32),
+                Some(56 * gib),
+                PEPTDEEP_PER_WORKER_BYTES,
+                PEPTDEEP_MAX_PROCESSES,
+                None
+            ),
+            14
+        );
+        // 128 GB / 64-core / 128-vCPU HPC node.
+        assert_eq!(
+            bounded_worker_processes(
+                128,
+                Some(64),
+                Some(112 * gib),
+                MS2PIP_PER_WORKER_BYTES,
+                MS2PIP_MAX_PROCESSES,
+                None
+            ),
+            20
+        );
+        assert_eq!(
+            bounded_worker_processes(
+                128,
+                Some(64),
+                Some(112 * gib),
+                PEPTDEEP_PER_WORKER_BYTES,
+                PEPTDEEP_MAX_PROCESSES,
+                None
+            ),
+            16
+        );
+        // Tight 8 GiB cgroup on 128-core host.
+        assert_eq!(
+            bounded_worker_processes(
+                128,
+                Some(128),
+                Some(8 * gib),
+                MS2PIP_PER_WORKER_BYTES,
+                MS2PIP_MAX_PROCESSES,
+                None
+            ),
+            4
+        );
+        assert_eq!(
+            bounded_worker_processes(
+                128,
+                Some(128),
+                Some(8 * gib),
+                PEPTDEEP_PER_WORKER_BYTES,
+                PEPTDEEP_MAX_PROCESSES,
+                None
+            ),
+            2
+        );
+        // Requested = 1 and very low RAM both floor at 1.
+        assert_eq!(
+            bounded_worker_processes(
+                1,
+                Some(32),
+                Some(64 * gib),
+                MS2PIP_PER_WORKER_BYTES,
+                MS2PIP_MAX_PROCESSES,
+                None
+            ),
+            1
+        );
+        assert_eq!(
+            bounded_worker_processes(
+                16,
+                Some(16),
+                Some(gib),
+                PEPTDEEP_PER_WORKER_BYTES,
+                PEPTDEEP_MAX_PROCESSES,
+                None
+            ),
+            1
+        );
+        // Missing host readings still apply hard_cap.
+        assert_eq!(
+            bounded_worker_processes(
+                64,
+                None,
+                None,
+                MS2PIP_PER_WORKER_BYTES,
+                MS2PIP_MAX_PROCESSES,
+                None
+            ),
+            20
+        );
+        // Override parameterization retained for unit tests.
+        assert_eq!(
+            bounded_worker_processes(
+                32,
+                Some(8),
+                Some(2 * gib),
+                PEPTDEEP_PER_WORKER_BYTES,
+                PEPTDEEP_MAX_PROCESSES,
+                Some(0)
+            ),
+            32
+        );
+        assert_eq!(
+            bounded_worker_processes(
+                32,
+                Some(8),
+                Some(2 * gib),
+                PEPTDEEP_PER_WORKER_BYTES,
+                PEPTDEEP_MAX_PROCESSES,
+                Some(4)
+            ),
+            4
+        );
+    }
+
+    #[test]
+    fn apply_worker_env_overrides_inherited_omp_and_sets_blas_caps() {
+        let envs_of = |threading: WorkerThreadEnv| {
+            let mut cmd = std::process::Command::new("python");
+            cmd.env("OMP_NUM_THREADS", "64")
+                .env("OPENBLAS_NUM_THREADS", "64");
+            apply_worker_env(&mut cmd, threading);
+            cmd.get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+
+        let single = envs_of(WorkerThreadEnv::PinnedSingle);
+        for key in [
+            "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "VECLIB_MAXIMUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+        ] {
+            assert_eq!(
+                single.get(key).and_then(|v| v.as_deref()),
+                Some("1"),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            single.get("PYTHONUTF8").and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        assert_eq!(
+            single.get("PYTHONIOENCODING").and_then(|v| v.as_deref()),
+            Some("utf-8")
+        );
+
+        let torch = envs_of(WorkerThreadEnv::SingleProcessTorch(8));
+        assert_eq!(
+            torch.get("OMP_NUM_THREADS").and_then(|v| v.as_deref()),
+            Some("8")
+        );
+        assert_eq!(
+            torch.get("MKL_NUM_THREADS").and_then(|v| v.as_deref()),
+            Some("8")
+        );
+        for key in [
+            "OPENBLAS_NUM_THREADS",
+            "VECLIB_MAXIMUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+        ] {
+            assert_eq!(
+                torch.get(key).and_then(|v| v.as_deref()),
+                Some("1"),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            torch.get("PYTHONUTF8").and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        assert_eq!(
+            torch.get("PYTHONIOENCODING").and_then(|v| v.as_deref()),
+            Some("utf-8")
+        );
     }
 
     #[test]
@@ -1202,6 +3059,201 @@ mod scalar_reader_tests {
         assert_eq!(t.f64("precursor_mz").unwrap(), vec![450.5, 401.2]);
         assert_eq!(t.i32("charge").unwrap(), vec![2, 3]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunked_request_writers_match_table_writer_byte_for_byte() {
+        let dir = scratch("chunked_parity");
+        let w = dir.to_string_lossy().into_owned();
+        let pool = ["PEPTIDEK", "A[UNIMOD:4]CDEFGR", "SAMPLER", "γK"];
+
+        for nrows in [0usize, 10, WRITE_TABLE_CHUNK_ROWS + 3] {
+            // 1. DeepLC request: [id, peptidoform]
+            let (got_dl, _) =
+                write_deeplc_request_chunked(&w, nrows, |i| i as u32 * 2, |i| pool[i % pool.len()])
+                    .unwrap();
+            let ref_dl = dir
+                .join(format!("ref_dl_{nrows}.parquet"))
+                .to_string_lossy()
+                .into_owned();
+            let mut tw = TableWriter::new(&ref_dl);
+            let mut written = 0usize;
+            loop {
+                let k = (nrows - written).min(WRITE_TABLE_CHUNK_ROWS);
+                let end = written + k;
+                tw.write_cols(vec![
+                    Col::U32("id".into(), (written..end).map(|i| i as u32 * 2).collect()),
+                    Col::Str(
+                        "peptidoform".into(),
+                        (written..end)
+                            .map(|i| pool[i % pool.len()].to_string())
+                            .collect(),
+                    ),
+                ])
+                .unwrap();
+                written = end;
+                if written >= nrows {
+                    break;
+                }
+            }
+            tw.close().unwrap();
+            assert_eq!(
+                std::fs::read(&got_dl).unwrap(),
+                std::fs::read(&ref_dl).unwrap(),
+                "deeplc nrows={nrows}"
+            );
+            let gt = TableFile::open(&got_dl).unwrap();
+            let rt = TableFile::open(&ref_dl).unwrap();
+            assert_eq!(gt.schema, rt.schema, "deeplc schema nrows={nrows}");
+            assert!(gt.schema.fields().iter().all(|f| !f.is_nullable()));
+
+            // 2. Fragment request (no extra): [id, peptidoform, charge]
+            let (got_fr, _) = write_fragment_request_chunked(
+                &w,
+                "frag",
+                nrows,
+                |i| i as u32 + 1,
+                |i| pool[i % pool.len()],
+                |i| 2 + (i % 3) as i32,
+                None,
+            )
+            .unwrap();
+            let ref_fr = dir
+                .join(format!("ref_fr_{nrows}.parquet"))
+                .to_string_lossy()
+                .into_owned();
+            let mut tw = TableWriter::new(&ref_fr);
+            let mut written = 0usize;
+            loop {
+                let k = (nrows - written).min(WRITE_TABLE_CHUNK_ROWS);
+                let end = written + k;
+                tw.write_cols(vec![
+                    Col::U32("id".into(), (written..end).map(|i| i as u32 + 1).collect()),
+                    Col::Str(
+                        "peptidoform".into(),
+                        (written..end)
+                            .map(|i| pool[i % pool.len()].to_string())
+                            .collect(),
+                    ),
+                    Col::I32(
+                        "charge".into(),
+                        (written..end).map(|i| 2 + (i % 3) as i32).collect(),
+                    ),
+                ])
+                .unwrap();
+                written = end;
+                if written >= nrows {
+                    break;
+                }
+            }
+            tw.close().unwrap();
+            assert_eq!(
+                std::fs::read(&got_fr).unwrap(),
+                std::fs::read(&ref_fr).unwrap(),
+                "frag nrows={nrows}"
+            );
+            let gt = TableFile::open(&got_fr).unwrap();
+            let rt = TableFile::open(&ref_fr).unwrap();
+            assert_eq!(gt.schema, rt.schema, "frag schema nrows={nrows}");
+            assert!(gt.schema.fields().iter().all(|f| !f.is_nullable()));
+
+            // 3. IM2Deep request (with extra): [id, peptidoform, charge, precursor_mz]
+            let mut mz_fn = |i: usize| 400.0 + i as f64 * 0.125;
+            let (got_im, _) = write_fragment_request_chunked(
+                &w,
+                "im",
+                nrows,
+                |i| i as u32,
+                |i| pool[i % pool.len()],
+                |i| 2 + (i % 3) as i32,
+                Some(("precursor_mz", &mut mz_fn)),
+            )
+            .unwrap();
+            let ref_im = dir
+                .join(format!("ref_im_{nrows}.parquet"))
+                .to_string_lossy()
+                .into_owned();
+            let mut tw = TableWriter::new(&ref_im);
+            let mut written = 0usize;
+            loop {
+                let k = (nrows - written).min(WRITE_TABLE_CHUNK_ROWS);
+                let end = written + k;
+                tw.write_cols(vec![
+                    Col::U32("id".into(), (written..end).map(|i| i as u32).collect()),
+                    Col::Str(
+                        "peptidoform".into(),
+                        (written..end)
+                            .map(|i| pool[i % pool.len()].to_string())
+                            .collect(),
+                    ),
+                    Col::I32(
+                        "charge".into(),
+                        (written..end).map(|i| 2 + (i % 3) as i32).collect(),
+                    ),
+                    Col::F64(
+                        "precursor_mz".into(),
+                        (written..end).map(|i| 400.0 + i as f64 * 0.125).collect(),
+                    ),
+                ])
+                .unwrap();
+                written = end;
+                if written >= nrows {
+                    break;
+                }
+            }
+            tw.close().unwrap();
+            assert_eq!(
+                std::fs::read(&got_im).unwrap(),
+                std::fs::read(&ref_im).unwrap(),
+                "im nrows={nrows}"
+            );
+            let gt = TableFile::open(&got_im).unwrap();
+            let rt = TableFile::open(&ref_im).unwrap();
+            assert_eq!(gt.schema, rt.schema, "im schema nrows={nrows}");
+            assert!(gt.schema.fields().iter().all(|f| !f.is_nullable()));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_pep_checked_and_dense_u32_limit_guard_against_overflow() {
+        let mut builder = StringBuilder::with_capacity(2, 16);
+        let mut utf8_bytes = 0usize;
+        push_pep_checked(&mut builder, &mut utf8_bytes, "PEPTIDEK", "req.parquet").unwrap();
+        assert_eq!(utf8_bytes, 8);
+        assert_eq!(builder.len(), 1);
+
+        let mut near_i32 = i32::MAX as usize - 2;
+        let err = push_pep_checked(&mut builder, &mut near_i32, "ABC", "req.parquet")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds 2 GiB"), "{err}");
+        assert_eq!(near_i32, i32::MAX as usize - 2);
+        assert_eq!(builder.len(), 1);
+
+        let mut near_usize = usize::MAX - 1;
+        let err = push_pep_checked(&mut builder, &mut near_usize, "AB", "req.parquet")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds 2 GiB"), "{err}");
+        assert_eq!(near_usize, usize::MAX - 1);
+        assert_eq!(builder.len(), 1);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let err = read_id_scalars_dense::<f32>(
+                "unused.parquet",
+                (u32::MAX as usize) + 1,
+                "DeepLC",
+                "peptidoforms",
+                "predicted_rt",
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("exceeds u32::MAX"), "{err}");
+        }
     }
 }
 

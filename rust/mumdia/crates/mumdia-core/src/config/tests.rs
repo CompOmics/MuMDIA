@@ -296,45 +296,88 @@ fn cross_run_normalisation_defaults_stay_out_of_the_canonical_json() {
     }
 }
 
-/// `mbr.second_pass_prefilter_keep_decoys` unset leaves the canonical configuration as it
-/// was and gives the second pass `rescore` itself; set, it replaces only the prefilter of
-/// the second-pass rescore, and it is validated like `rescore.prefilter_keep_decoys`.
+/// `mbr.second_pass_prefilter_keep_decoys`, `mbr.second_pass_prefilter_min_psms`,
+/// `mbr.second_pass_train_fdr`, and `mbr.second_pass_seeds` override only the second-pass
+/// rescore, stay absent from the canonical configuration when unset (`null`), and are
+/// validated like their `rescore.*` counterparts.
 #[test]
 fn second_pass_prefilter_overrides_only_the_second_pass_and_is_absent_when_unset() {
     let c = Config::default();
     assert_eq!(c.mbr.second_pass_prefilter_keep_decoys, None);
-    assert!(!c.canonical_json().contains("second_pass_prefilter"));
+    assert_eq!(c.mbr.second_pass_prefilter_min_psms, Some(5_000_000));
+    assert_eq!(c.mbr.second_pass_train_fdr, Some(0.02));
+    assert_eq!(c.mbr.second_pass_seeds, None);
+    let canon = c.canonical_json();
+    assert!(!canon.contains("second_pass_prefilter_keep_decoys"));
+    assert!(canon.contains(r#""second_pass_prefilter_min_psms":5000000"#));
+    assert!(canon.contains(r#""second_pass_train_fdr":0.02"#));
+    assert!(!canon.contains("second_pass_seeds"));
+    let p2 = c.second_pass_rescore();
+    assert_eq!(p2.prefilter_keep_decoys, c.rescore.prefilter_keep_decoys);
+    assert_eq!(p2.prefilter_min_psms, 5_000_000);
+    assert_eq!(p2.train_fdr, 0.02);
+    assert_eq!(p2.seeds, c.rescore.seeds);
+    assert_eq!(c.rescore.prefilter_keep_decoys, 0.35);
+    assert_eq!(c.rescore.prefilter_min_psms, 1_000_000);
+    assert_eq!(c.rescore.train_fdr, 0.01);
+    assert_eq!(p2.folds, c.rescore.folds);
+
+    // Explicit `null` opts out to inherit `rescore.*` and omits the keys from canonical JSON.
+    let inherit = Config::from_json(
+        r#"{"mbr":{"second_pass_prefilter_keep_decoys":null,"second_pass_prefilter_min_psms":null,"second_pass_train_fdr":null,"second_pass_seeds":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(inherit.mbr.second_pass_prefilter_keep_decoys, None);
+    assert_eq!(inherit.mbr.second_pass_prefilter_min_psms, None);
+    assert_eq!(inherit.mbr.second_pass_train_fdr, None);
+    assert_eq!(inherit.mbr.second_pass_seeds, None);
+    let ic = inherit.canonical_json();
+    assert!(!ic.contains("second_pass_prefilter"));
+    assert!(!ic.contains("second_pass_train_fdr"));
+    assert!(!ic.contains("second_pass_seeds"));
     assert!(matches!(
-        c.second_pass_rescore(),
+        inherit.second_pass_rescore(),
         std::borrow::Cow::Borrowed(_)
     ));
 
-    let mut off = Config::default();
-    off.mbr.second_pass_prefilter_keep_decoys = Some(0.0);
-    assert!(off.validate().is_ok());
-    assert!(off
-        .canonical_json()
-        .contains(r#""second_pass_prefilter_keep_decoys":0.0"#));
-    let p2 = off.second_pass_rescore();
-    assert_eq!(p2.prefilter_keep_decoys, 0.0);
-    assert_eq!(off.rescore.prefilter_keep_decoys, 0.35);
-    assert_eq!(p2.folds, off.rescore.folds);
-
     let mut same = Config::default();
     same.mbr.second_pass_prefilter_keep_decoys = Some(same.rescore.prefilter_keep_decoys);
+    same.mbr.second_pass_prefilter_min_psms = Some(same.rescore.prefilter_min_psms);
+    same.mbr.second_pass_train_fdr = Some(same.rescore.train_fdr);
+    same.mbr.second_pass_seeds = Some(same.rescore.seeds);
     assert!(matches!(
         same.second_pass_rescore(),
         std::borrow::Cow::Borrowed(_)
     ));
+
+    let seeded = Config::from_json(r#"{"mbr":{"second_pass_seeds":2}}"#).unwrap();
+    assert_eq!(seeded.mbr.second_pass_seeds, Some(2));
+    assert!(seeded.canonical_json().contains(r#""second_pass_seeds":2"#));
+    assert_eq!(seeded.second_pass_rescore().seeds, 2);
+    assert_eq!(seeded.rescore.seeds, 1);
 
     for bad in [1.0, -0.1, f64::NAN] {
         let mut c = Config::default();
         c.mbr.second_pass_prefilter_keep_decoys = Some(bad);
         assert!(c.validate().is_err(), "{bad} accepted");
     }
-    let parsed: MbrConfig =
-        serde_json::from_str(r#"{"second_pass_prefilter_keep_decoys": 0.5}"#).unwrap();
+    for bad in [0.0, -0.05, 1.1, f64::NAN, f64::INFINITY] {
+        let mut c = Config::default();
+        c.mbr.second_pass_train_fdr = Some(bad);
+        assert!(c.validate().is_err(), "{bad} accepted");
+    }
+    let mut bad_seeds = Config::default();
+    bad_seeds.mbr.second_pass_seeds = Some(0);
+    assert!(bad_seeds.validate().is_err());
+
+    let parsed: MbrConfig = serde_json::from_str(
+        r#"{"second_pass_prefilter_keep_decoys": 0.5, "second_pass_prefilter_min_psms": 2000000, "second_pass_train_fdr": 0.03, "second_pass_seeds": 3}"#,
+    )
+    .unwrap();
     assert_eq!(parsed.second_pass_prefilter_keep_decoys, Some(0.5));
+    assert_eq!(parsed.second_pass_prefilter_min_psms, Some(2_000_000));
+    assert_eq!(parsed.second_pass_train_fdr, Some(0.03));
+    assert_eq!(parsed.second_pass_seeds, Some(3));
 }
 
 /// `mbr.second_pass_gate_support_min` unset leaves the canonical configuration and the
@@ -2024,6 +2067,281 @@ fn pattern_source_is_predicted_by_default_and_extracted_is_out_of_the_canonical_
     assert!(Config::from_json(r#"{"quant":{"pattern_source":"empirical"}}"#).is_err());
 }
 
+/// `quant.trace_tol_scale` is `"auto"` by default (stored as 0, read as off until resolved)
+/// and absent from the canonical configuration at `"auto"` and at 1, written above 1, bounded
+/// to [1, 3], and refused with the keys whose traces it cannot re-read.
+#[test]
+fn trace_tol_scale_is_auto_and_out_of_the_canonical_json_by_default() {
+    let d = Config::default();
+    assert_eq!(d.quant.trace_tol_scale, TRACE_TOL_SCALE_UNRESOLVED);
+    assert!(!d.quant.widens_trace_tol());
+    let canon = d.canonical_json();
+    assert!(!canon.contains("trace_tol_scale"), "{canon}");
+    for v in ["1.0", r#""auto""#, r#""AUTO""#] {
+        let c = Config::from_json(&format!(r#"{{"quant":{{"trace_tol_scale":{v}}}}}"#)).unwrap();
+        assert_eq!(c.canonical_json(), canon, "{v}");
+    }
+    let on = Config::from_json(r#"{"quant":{"trace_tol_scale":1.4}}"#).unwrap();
+    assert!(on.validate().is_ok());
+    assert!(on.quant.widens_trace_tol());
+    assert!(on.canonical_json().contains(r#""trace_tol_scale":1.4"#));
+    for bad in ["0.9", "3.5", "-1.0", r#""wide""#] {
+        let c = Config::from_json(&format!(r#"{{"quant":{{"trace_tol_scale":{bad}}}}}"#));
+        assert!(c.is_err(), "{bad}");
+    }
+    for other in [
+        r#""search_seed":{"mass_cal_loess":true}"#,
+        r#""quant":{"trace_tol_scale":1.4,"q1_cycle_halfwidth":4}"#,
+    ] {
+        let json = if other.starts_with(r#""quant""#) {
+            format!("{{{other}}}")
+        } else {
+            format!(r#"{{"quant":{{"trace_tol_scale":1.4}},{other}}}"#)
+        };
+        let err = Config::from_json(&json).unwrap_err();
+        assert!(err.to_string().contains("quant.trace_tol_scale"), "{err}");
+    }
+}
+
+/// `quant.trace_tol_scale = "auto"` resolves to 1.4 for a 3D experiment under the
+/// signal-to-noise rule and the pattern fit, and to 1 for a single run, spectra with 1/K0,
+/// grouped runs, the scanning-quadrupole analysis, `mass_cal_loess`, the rule off or another
+/// fragment rule; an explicit number is left alone. The refusals then never see the default.
+#[test]
+fn trace_tol_scale_auto_resolves_on_the_search() {
+    let resolve = |json: &str, experiment: bool, has_im: bool| {
+        let mut c = Config::from_json(json).unwrap();
+        c.resolve_trace_tol_scale(experiment, has_im);
+        assert!(c.validate().is_ok(), "{json}");
+        c.quant.trace_tol_scale
+    };
+    assert_eq!(resolve("{}", true, false), TRACE_TOL_SCALE_AUTO);
+    assert_eq!(resolve("{}", false, false), 1.0);
+    assert_eq!(resolve("{}", true, true), 1.0);
+    for json in [
+        r#"{"groups":{"window_groups":2}}"#,
+        r#"{"search_seed":{"mass_cal_loess":true}}"#,
+        r#"{"quant":{"q1_cycle_halfwidth":4}}"#,
+        r#"{"quant":{"trace_tol_min_snr":0}}"#,
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+        r#"{"experiment":{"rt_library_scope":"per_run"}}"#,
+    ] {
+        assert_eq!(resolve(json, true, false), 1.0, "{json}");
+    }
+    assert_eq!(
+        resolve(r#"{"quant":{"trace_tol_scale":1.2}}"#, false, false),
+        1.2
+    );
+    assert_eq!(
+        resolve(r#"{"quant":{"trace_tol_scale":1}}"#, true, false),
+        1.0
+    );
+    // Resolved to 1.4 it is written; resolved to 1 the canonical configuration is the default's.
+    let mut on = Config::default();
+    on.resolve_trace_tol_scale(true, false);
+    assert!(on.canonical_json().contains(r#""trace_tol_scale":1.4"#));
+    let mut off = Config::default();
+    off.resolve_trace_tol_scale(false, false);
+    assert_eq!(off.canonical_json(), Config::default().canonical_json());
+}
+
+/// `quant.trace_tol_min_snr` is 4 by default and written, 0 is off and absent from the canonical
+/// configuration, bounded to [0, 20], refused without a pattern rule when set, and turned off
+/// silently when another fragment rule is chosen and the key is not set.
+#[test]
+fn trace_tol_min_snr_is_four_by_default() {
+    let d = Config::default();
+    assert!(d.quant.snr_rule());
+    assert_eq!(d.quant.trace_tol_min_snr, 4.0);
+    assert!(d.canonical_json().contains(r#""trace_tol_min_snr":4.0"#));
+    let zero = Config::from_json(r#"{"quant":{"trace_tol_min_snr":0.0}}"#).unwrap();
+    assert!(!zero.canonical_json().contains("trace_tol_min_snr"));
+    for bad in ["-1.0", "21.0"] {
+        let c = Config::from_json(&format!(r#"{{"quant":{{"trace_tol_min_snr":{bad}}}}}"#));
+        assert!(c.is_err(), "{bad}");
+    }
+    let err = Config::from_json(
+        r#"{"quant":{"trace_tol_min_snr":4.0,"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("quant.trace_tol_min_snr"), "{err}");
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert!(!other.quant.snr_rule());
+    assert!(other.quant.resolved.is_empty());
+}
+
+/// `quant.huber_two_sided` is on by default and written, `false` is absent from the canonical
+/// configuration, refused without a pattern rule when set, and turned off silently when another
+/// fragment rule is chosen and the key is not set.
+#[test]
+fn huber_two_sided_is_on_by_default() {
+    let d = Config::default();
+    assert!(d.quant.huber_two_sided);
+    assert!(d.canonical_json().contains(r#""huber_two_sided":true"#));
+    let off = Config::from_json(r#"{"quant":{"huber_two_sided":false}}"#).unwrap();
+    assert!(!off.canonical_json().contains("huber_two_sided"));
+    let err = Config::from_json(
+        r#"{"quant":{"huber_two_sided":true,"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("quant.huber_two_sided"), "{err}");
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert!(!other.quant.huber_two_sided);
+}
+
+#[test]
+fn profile_centre_scaled_is_on_by_default() {
+    let d = Config::default();
+    assert!(d.quant.profile_centre_scaled);
+    assert!(d
+        .canonical_json()
+        .contains(r#""profile_centre_scaled":true"#));
+    let off = Config::from_json(r#"{"quant":{"profile_centre_scaled":false}}"#).unwrap();
+    assert!(!off.canonical_json().contains("profile_centre_scaled"));
+    let err =
+        Config::from_json(r#"{"quant":{"profile_centre_scaled":true,"window_centre":"apex"}}"#)
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("quant.profile_centre_scaled"),
+        "{err}"
+    );
+    let apex = Config::from_json(r#"{"quant":{"window_centre":"apex"}}"#).unwrap();
+    assert!(!apex.quant.profile_centre_scaled);
+    assert!(!apex.canonical_json().contains("profile_centre_scaled"));
+}
+
+#[test]
+fn pattern_coelution_weight_is_on_by_default() {
+    let d = Config::default();
+    assert!(d.quant.pattern_coelution_weight);
+    assert!(d
+        .canonical_json()
+        .contains(r#""pattern_coelution_weight":true"#));
+    let off = Config::from_json(r#"{"quant":{"pattern_coelution_weight":false}}"#).unwrap();
+    assert!(!off.canonical_json().contains("pattern_coelution_weight"));
+    let err = Config::from_json(
+        r#"{"quant":{"pattern_coelution_weight":true,"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("quant.pattern_coelution_weight"),
+        "{err}"
+    );
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert!(!other.quant.pattern_coelution_weight);
+}
+
+#[test]
+fn pattern_elution_kernel_defaults_to_flat_top_and_validates() {
+    let d = Config::default();
+    assert_eq!(
+        d.quant.pattern_elution_kernel,
+        PatternElutionKernel::FlatTop
+    );
+    assert!(d.quant.uses_elution_kernel());
+    assert!(d
+        .canonical_json()
+        .contains(r#""pattern_elution_kernel":"flat_top""#));
+    let off = Config::from_json(r#"{"quant":{"pattern_elution_kernel":"off"}}"#).unwrap();
+    assert_eq!(off.quant.pattern_elution_kernel, PatternElutionKernel::Off);
+    assert!(!off.canonical_json().contains("pattern_elution_kernel"));
+    let err = Config::from_json(
+        r#"{"quant":{"pattern_elution_kernel":"flat_top","fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("quant.pattern_elution_kernel"),
+        "{err}"
+    );
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        other.quant.pattern_elution_kernel,
+        PatternElutionKernel::Off
+    );
+}
+
+#[test]
+fn pattern_edge_baseline_is_on_by_default() {
+    let d = Config::default();
+    assert!(d.quant.pattern_edge_baseline);
+    assert!(d
+        .canonical_json()
+        .contains(r#""pattern_edge_baseline":true"#));
+    let off = Config::from_json(r#"{"quant":{"pattern_edge_baseline":false}}"#).unwrap();
+    assert!(!off.canonical_json().contains("pattern_edge_baseline"));
+    let err = Config::from_json(
+        r#"{"quant":{"pattern_edge_baseline":true,"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("quant.pattern_edge_baseline"),
+        "{err}"
+    );
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert!(!other.quant.pattern_edge_baseline);
+}
+
+#[test]
+fn quant_confidence_is_on_by_default() {
+    let d = Config::default();
+    assert!(d.quant.quant_confidence);
+    assert!(d.canonical_json().contains(r#""quant_confidence":true"#));
+    let off = Config::from_json(r#"{"quant":{"quant_confidence":false}}"#).unwrap();
+    assert!(!off.canonical_json().contains("quant_confidence"));
+    let err = Config::from_json(
+        r#"{"quant":{"quant_confidence":true,"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("quant.quant_confidence"), "{err}");
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert!(!other.quant.quant_confidence);
+    // Turning off other elution options keeps pass-1 elution export active for quant_confidence.
+    let conf_only = Config::from_json(
+        r#"{"quant":{"pattern_coelution_weight":false,"pattern_elution_kernel":"off","pattern_edge_baseline":false,"quant_confidence":true}}"#,
+    )
+    .unwrap();
+    assert!(conf_only.quant.needs_coelution_export());
+    assert!(conf_only.quant.needs_elution_profile());
+    assert!(conf_only.quant.needs_pass1_elution());
+}
+
+#[test]
+fn pattern_frag_cal_is_on_by_default() {
+    let d = Config::default();
+    assert!(d.quant.pattern_frag_cal);
+    assert!(d.canonical_json().contains(r#""pattern_frag_cal":true"#));
+    let off = Config::from_json(r#"{"quant":{"pattern_frag_cal":false}}"#).unwrap();
+    assert!(!off.canonical_json().contains("pattern_frag_cal"));
+    let err = Config::from_json(
+        r#"{"quant":{"pattern_frag_cal":true,"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("quant.pattern_frag_cal"), "{err}");
+    let other = Config::from_json(
+        r#"{"quant":{"fragment_selection":"observed_area","window_centre":"apex"}}"#,
+    )
+    .unwrap();
+    assert!(!other.quant.pattern_frag_cal);
+}
+
 /// The profile-centred window, the pattern rules and the stable-set normalisation parse,
 /// stay out of the canonical configuration at their defaults, and are refused where their
 /// window or their inputs do not exist.
@@ -3090,8 +3408,7 @@ fn allow_unbounded_rt_defaults_off_and_leaves_the_default_config_hash_alone() {
 /// `rt_im_train.fallback_windows` and its two widths are omitted from the canonical
 /// configuration at their defaults, so the config hash of every configuration that does not
 /// set them is unchanged; a set value is part of the identity, and bad widths are refused.
-/// The default `auto` is `library` on spectra with 1/K0 and `unbounded` without, so a 3D
-/// run keeps the behaviour (and the canonical configuration) it had before the key.
+/// The default `auto` resolves to `library` on both 3D and 4D runs.
 #[test]
 fn fallback_windows_default_auto_and_leave_the_default_config_hash_alone() {
     let d = Config::default();
@@ -3102,7 +3419,7 @@ fn fallback_windows_default_auto_and_leave_the_default_config_hash_alone() {
     );
     assert_eq!(
         d.rt_im_train.fallback_windows.resolve(false),
-        FallbackWindows::Unbounded
+        FallbackWindows::Library
     );
     for v in [
         FallbackWindows::Unbounded,
@@ -3318,11 +3635,11 @@ fn phase3_sensitivity_knobs_default_out_of_canonical_and_validate() {
     let d = Config::default();
     assert_eq!(
         d.mbr.second_pass_empirical_spectra,
-        crate::config::EmpiricalSpectra::Shrink
+        crate::config::EmpiricalSpectra::Off
     );
     let canon = d.canonical_json();
     assert!(
-        canon.contains(r#""second_pass_empirical_spectra":"shrink""#),
+        canon.contains(r#""second_pass_empirical_spectra":"off""#),
         "second_pass_empirical_spectra missing from default canonical JSON: {canon}"
     );
     assert!(
@@ -3341,17 +3658,17 @@ fn phase3_sensitivity_knobs_default_out_of_canonical_and_validate() {
         );
     }
 
-    let off = Config::from_json(
-        r#"{"mbr":{"second_pass_empirical_spectra":"off","second_pass_empirical_spectra_prior":2.5}}"#,
+    let shrink = Config::from_json(
+        r#"{"mbr":{"second_pass_empirical_spectra":"shrink","second_pass_empirical_spectra_prior":2.5}}"#,
     )
     .unwrap();
     assert_eq!(
-        off.mbr.second_pass_empirical_spectra,
-        crate::config::EmpiricalSpectra::Off
+        shrink.mbr.second_pass_empirical_spectra,
+        crate::config::EmpiricalSpectra::Shrink
     );
-    let c = off.canonical_json();
+    let c = shrink.canonical_json();
     assert!(
-        c.contains(r#""second_pass_empirical_spectra":"off""#),
+        c.contains(r#""second_pass_empirical_spectra":"shrink""#),
         "{c}"
     );
     assert!(
@@ -3405,20 +3722,24 @@ fn phase5_context_feature_knobs_default_on_and_round_trip() {
     assert!(d.rescore.context_cross_charge);
     assert!(d.rescore.context_cross_mod);
     assert!(d.rescore.context_local_crowding);
-    assert!(d.rescore.context_cross_run);
+    assert!(!d.rescore.context_cross_run);
     assert!(d.rescore.any_context_features());
     let canon = d.canonical_json();
     for key in [
         r#""context_cross_charge":true"#,
         r#""context_cross_mod":true"#,
         r#""context_local_crowding":true"#,
-        r#""context_cross_run":true"#,
+        r#""context_cross_run":false"#,
     ] {
         assert!(
             canon.contains(key),
             "missing {key} in default canonical JSON: {canon}"
         );
     }
+
+    let on = Config::from_json(r#"{"rescore":{"context_cross_run":true}}"#).unwrap();
+    assert!(on.rescore.context_cross_run);
+    assert!(on.canonical_json().contains(r#""context_cross_run":true"#));
 
     let off = Config::from_json(
         r#"{"rescore":{"context_cross_charge":false,"context_cross_mod":false,"context_local_crowding":false,"context_cross_run":false}}"#,
@@ -3434,4 +3755,179 @@ fn phase5_context_feature_knobs_default_on_and_round_trip() {
     ] {
         assert!(c.contains(key), "missing {key} in canonical JSON: {c}");
     }
+}
+
+#[test]
+fn second_pass_empirical_rt_defaults_and_validation() {
+    let d = Config::default();
+    assert!(d.mbr.second_pass_empirical_rt);
+    assert_eq!(d.mbr.second_pass_rt_window_min_s, 6.0);
+    assert_eq!(d.mbr.second_pass_apex_rt_prior_sigma, 2.0);
+    assert_eq!(d.mbr.second_pass_apex_count_tol, Some(3));
+    let canon = d.canonical_json();
+    assert!(
+        canon.contains(r#""second_pass_empirical_rt":true"#),
+        "second_pass_empirical_rt missing from default canonical JSON: {canon}"
+    );
+    for omitted in [
+        "second_pass_rt_window_min_s",
+        "second_pass_apex_rt_prior_sigma",
+        "second_pass_apex_count_tol",
+    ] {
+        assert!(
+            !canon.contains(omitted),
+            "{omitted} leaked into default canonical JSON: {canon}"
+        );
+    }
+
+    for bad in [
+        r#"{"mbr":{"second_pass_rt_window_min_s":0.0}}"#,
+        r#"{"mbr":{"second_pass_rt_window_min_s":-2.0}}"#,
+        r#"{"mbr":{"second_pass_apex_rt_prior_sigma":-0.5}}"#,
+    ] {
+        assert!(
+            Config::from_json(bad).is_err(),
+            "invalid second_pass_empirical_rt config must fail: {bad}"
+        );
+    }
+
+    let custom = Config::from_json(
+        r#"{"mbr":{"second_pass_empirical_rt":false,"second_pass_rt_window_min_s":4.0,"second_pass_apex_rt_prior_sigma":0.0,"second_pass_apex_count_tol":null}}"#,
+    )
+    .unwrap();
+    assert!(!custom.mbr.second_pass_empirical_rt);
+    assert_eq!(custom.mbr.second_pass_rt_window_min_s, 4.0);
+    assert_eq!(custom.mbr.second_pass_apex_rt_prior_sigma, 0.0);
+    assert_eq!(custom.mbr.second_pass_apex_count_tol, None);
+    let c = custom.canonical_json();
+    assert!(c.contains(r#""second_pass_empirical_rt":false"#), "{c}");
+    assert!(c.contains(r#""second_pass_rt_window_min_s":4.0"#), "{c}");
+    assert!(
+        c.contains(r#""second_pass_apex_rt_prior_sigma":0.0"#),
+        "{c}"
+    );
+    assert!(c.contains(r#""second_pass_apex_count_tol":null"#), "{c}");
+}
+
+#[test]
+fn window_groups_parses_auto_and_integers_backwards_compat() {
+    let d = Config::default();
+    assert_eq!(d.groups.window_groups, 1);
+
+    for (json, want) in [
+        (r#"{"groups":{"window_groups":"auto"}}"#, WINDOW_GROUPS_AUTO),
+        (
+            r#"{"groups":{"window_groups":" AUTO "}}"#,
+            WINDOW_GROUPS_AUTO,
+        ),
+        (r#"{"groups":{"window_groups":0}}"#, WINDOW_GROUPS_AUTO),
+        (r#"{"groups":{"window_groups":1}}"#, 1),
+        (r#"{"groups":{"window_groups":4}}"#, 4),
+        (r#"{"groups":{"window_groups":16}}"#, 16),
+    ] {
+        let c = Config::from_json(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+        assert_eq!(c.groups.window_groups, want, "{json}");
+    }
+    for bad in [
+        r#"{"groups":{"window_groups":"many"}}"#,
+        r#"{"groups":{"window_groups":-1}}"#,
+    ] {
+        assert!(Config::from_json(bad).is_err(), "{bad} must be rejected");
+    }
+
+    // auto_window_groups_count threshold and scaling.
+    assert_eq!(Config::auto_window_groups_count(0, Some(16_000_000_000)), 1);
+    assert_eq!(
+        Config::auto_window_groups_count(30_000_000, Some(16_000_000_000)),
+        1
+    );
+    assert_eq!(Config::auto_window_groups_count(30_000_000, None), 1);
+    // 40M with 200 GB available: budget = 130 GB, unbanded = 84 GB -> 1.
+    assert_eq!(
+        Config::auto_window_groups_count(40_000_000, Some(200_000_000_000)),
+        1
+    );
+    // 40M with 64 GB available: budget = 41.6 GB, unbanded = 84 GB -> ceil(80 / 37.6) = 3.
+    assert_eq!(
+        Config::auto_window_groups_count(40_000_000, Some(64_000_000_000)),
+        3
+    );
+    // Without memory reading: (n / 15M).max(2).min(64).
+    assert_eq!(Config::auto_window_groups_count(40_000_000, None), 2);
+    assert_eq!(Config::auto_window_groups_count(60_000_000, None), 4);
+    assert_eq!(Config::auto_window_groups_count(2_000_000_000, None), 64);
+
+    // window_groups_auto_blocked_reason.
+    let base = Config::default();
+    assert_eq!(base.window_groups_auto_blocked_reason(false, false), None);
+    assert!(base
+        .window_groups_auto_blocked_reason(true, false)
+        .is_some());
+    assert!(base
+        .window_groups_auto_blocked_reason(false, true)
+        .is_some());
+
+    let mut c = Config::default();
+    c.rt_im_train.q1_calibrate = ZtSwitch::On;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.retrace.enabled = true;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.prescreen.enabled = true;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.rt_im_train.finetune_deeplc = true;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.rt_im_train.multihead_anchors = MultiheadAnchors::Search;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.search_seed.rt_prior = SeedRtPrior::Soft;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let c = Config::from_json(r#"{"quant":{"fragment_selection":"pattern_fit"}}"#).unwrap();
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let c = Config::from_json(r#"{"quant":{"fragment_selection":"cross_run"}}"#).unwrap();
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let c =
+        Config::from_json(r#"{"quant":{"baseline_subtract":true,"baseline_source":"experiment"}}"#)
+            .unwrap();
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+
+    let mut c = Config::default();
+    c.quant.fixed_scan_halfwidth_scale = 1.5;
+    assert!(c.window_groups_auto_blocked_reason(false, false).is_some());
+}
+
+#[test]
+fn mbr_explicit_gate_min_score_and_diapasef_profile() {
+    let omitted = Config::from_json("{}").unwrap();
+    assert!(!omitted.mbr.explicit_gate_min_score);
+    assert_eq!(omitted.mbr.second_pass_gate_min_score, Some(0.0));
+    assert_eq!(omitted.mbr.second_pass_gate_support_min, None);
+
+    let explicit = Config::from_json(r#"{"mbr":{"second_pass_gate_min_score":0.0}}"#).unwrap();
+    assert!(explicit.mbr.explicit_gate_min_score);
+    assert_eq!(explicit.mbr.second_pass_gate_min_score, Some(0.0));
+
+    let mut p = Config::default();
+    p.apply_profile("diapasef").unwrap();
+    assert_eq!(p.features.set, FeatureSet::Extended);
+    assert_eq!(p.extract.apex_count_window, 0);
+    assert_eq!(p.extract.apex_rt_prior_s, 120.0);
+    assert_eq!(p.extract.im_gate, ImGate::Auto);
+    assert_eq!(p.features.im_features, ImFeatures::Auto);
+    assert_eq!(p.predict_frag.im_predictor, ImPredictorKind::Auto);
+    assert!(!p.convert.tdf_ms1_denoise);
+
+    let err = p.apply_profile("unknown").unwrap_err().to_string();
+    assert!(err.contains("dia, diapasef"), "{err}");
 }

@@ -83,6 +83,7 @@ struct Measurement {
     hi: Option<f64>,
     n: i32,
     status: u32,
+    confidence: Option<f64>,
     rule: Option<u32>,
     frag_start: usize,
     frag_len: u32,
@@ -218,6 +219,7 @@ fn load_run(
     let lo = optional_floats(&t, "integration_lo_rt")?;
     let apex = optional_floats(&t, "integration_apex_rt")?;
     let hi = optional_floats(&t, "integration_hi_rt")?;
+    let conf = optional_floats(&t, crate::stages::quant::QUANT_CONFIDENCE)?;
     let norm = if let Some(path) = &input.normalised {
         let table = TableFile::open(path)?;
         ensure!(
@@ -251,6 +253,7 @@ fn load_run(
         q.lo = lo[i].filter(|v| v.is_finite());
         q.apex = apex[i].filter(|v| v.is_finite());
         q.hi = hi[i].filter(|v| v.is_finite());
+        q.confidence = conf[i].filter(|v| v.is_finite());
         if let Some((values, shift)) = &norm {
             q.normalised = values[i].filter(|v| v.is_finite());
             q.shift = shift[i].is_finite().then_some(shift[i]);
@@ -609,6 +612,7 @@ fn record_batch(
             rows.iter().map(|r| pool.get(r.quant.status)),
         )),
     );
+    add("quant_confidence", true, floats(|r| r.quant.confidence));
     if include_fragments {
         let mut fragment = ListBuilder::new(StringBuilder::new());
         let mut areas = ListBuilder::new(Float64Builder::new());
@@ -703,13 +707,13 @@ mod tests {
         write_tsv_batch(&mut bytes, &batch).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         let fields: Vec<_> = text.trim_end_matches('\n').split('\t').collect();
-        assert_eq!(fields.len(), 26);
+        assert_eq!(fields.len(), 27);
         assert_eq!(fields[0], "run 1");
         assert_eq!(fields[4], "sp|P1|ONE;sp|P2|TWO");
         assert_eq!(fields[5], "");
-        assert_eq!(fields[21], "b2;y5;y6");
-        assert_eq!(fields[23], ";7.5;");
-        assert_eq!(fields[24], "true;true;false");
+        assert_eq!(fields[22], "b2;y5;y6");
+        assert_eq!(fields[24], ";7.5;");
+        assert_eq!(fields[25], "true;true;false");
     }
 
     #[test]
@@ -725,8 +729,8 @@ mod tests {
         let names = ["a".into(), "b".into()];
         let basic = record_batch(&rows, &names, &pool, &arena, None, false).unwrap();
         let full = record_batch(&rows, &names, &pool, &arena, None, true).unwrap();
-        assert_eq!((basic.num_columns(), full.num_columns()), (21, 26));
-        assert_eq!(basic.columns(), &full.columns()[..21]);
+        assert_eq!((basic.num_columns(), full.num_columns()), (22, 27));
+        assert_eq!(basic.columns(), &full.columns()[..22]);
         let list = |name| {
             full.column_by_name(name)
                 .unwrap()
@@ -778,7 +782,7 @@ mod tests {
         write_tsv_batch(&mut bytes, &batch).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         let fields: Vec<_> = text.trim_end_matches('\n').split('\t').collect();
-        assert_eq!(fields[22], "10.0;;");
-        assert_eq!(fields[23], ";12.5;");
+        assert_eq!(fields[23], "10.0;;");
+        assert_eq!(fields[24], ";12.5;");
     }
 }

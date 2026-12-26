@@ -309,6 +309,7 @@ fn a_file_whose_index_attributes_are_wrong_falls_back_to_the_sequential_decode()
                 isolation_half_width: None,
             },
             Some(4),
+            None,
         )
         .unwrap_or_else(|e| panic!("{tag}: {e:#}"));
         assert_eq!(took_parallel_path(), want_parallel, "{tag}");
@@ -362,6 +363,7 @@ fn a_b_decode_paths_on_a_real_mzml() {
                 isolation_half_width: None,
             },
             Some(threads),
+            None,
         )
         .unwrap();
         let ms = t0.elapsed().as_millis();
@@ -440,9 +442,9 @@ fn a_zlib_compressed_binary_array_decodes_to_the_right_peaks() {
 fn the_parallel_decode_is_byte_identical_to_the_sequential_one() {
     let base = tmpdir("par_eq");
     let mzml_path = base.join("run.mzML");
-    // 80 cycles x (1 + 5) scans of 400 peaks: about 3.6 MB of mzML, which is
-    // several 1 MiB chunks, so more than one worker gets work.
-    let spectra = synthetic_run(80, 5, 400);
+    // 80 cycles x (1 + 5) scans of 1100 peaks: about 8.9 MB of mzML, which is
+    // more than two 4 MiB chunks (3 chunks total), so multiple workers get work.
+    let spectra = synthetic_run(80, 5, 1100);
     std::fs::write(&mzml_path, mzml(spectra.len(), &spectra)).unwrap();
     assert!(std::fs::metadata(&mzml_path).unwrap().len() > 2 * CHUNK_TARGET_BYTES);
 
@@ -462,6 +464,7 @@ fn the_parallel_decode_is_byte_identical_to_the_sequential_one() {
                 isolation_half_width: None,
             },
             Some(threads),
+            None,
         )
         .unwrap_or_else(|e| panic!("{tag}: {e:#}"));
         // The arms are only a comparison if they really are different code.
@@ -524,6 +527,7 @@ fn the_two_decode_paths_agree_under_max_spectra() {
                 isolation_half_width: None,
             },
             Some(threads),
+            None,
         )
         .unwrap_or_else(|e| panic!("{tag}: {e:#}"));
         assert_eq!(
@@ -568,6 +572,7 @@ fn the_parallel_decode_also_survives_a_trailing_bad_rt() {
             isolation_half_width: None,
         },
         Some(4),
+        None,
     )
     .expect("a whole file with one unusable retention time must convert");
     assert!(took_parallel_path());
@@ -755,6 +760,7 @@ fn a_capped_conversion_keeps_the_most_intense_peaks() {
                 isolation_half_width: None,
             },
             Some(1),
+            None,
         )
         .unwrap()
     };
@@ -1853,4 +1859,806 @@ fn an_unmeasured_sweep_is_read_as_the_measured_input_with_the_same_sweep() {
         }
     ));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// MS1 scans flush and write parquet row groups at [`MS1_SPECTRA_CHUNK`] while MS2 keeps
+/// [`SPECTRA_CHUNK`], with sequential and parallel decodes producing identical bytes.
+#[test]
+fn ms1_streams_in_ms1_spectra_chunk_row_groups() {
+    let base = tmpdir("ms1_chunk");
+    let n_ms1 = MS1_SPECTRA_CHUNK + 17;
+    let spectra = synthetic_run(n_ms1, 1, 20);
+    let mzml_path = base.join("run.mzML");
+    std::fs::write(&mzml_path, mzml(spectra.len(), &spectra)).unwrap();
+
+    let run = |tag: &str, force_threads: usize| {
+        let d = base.join(tag);
+        std::fs::create_dir_all(&d).unwrap();
+        run_inner(
+            ConvertParams {
+                mzml: mzml_path.to_str().unwrap(),
+                out_dir: d.to_str().unwrap(),
+                max_spectra: 0,
+                top_peaks_ms2: 0,
+                top_peaks_ms1: 0,
+                config_hash: "test",
+                tdf: TdfParams::default(),
+                isolation_half_width: None,
+            },
+            Some(force_threads),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{tag}: {e:#}"))
+    };
+    let seq = run("seq", 1);
+    let par = run("par", 4);
+
+    assert_eq!(
+        mumdia_io::table::TableFile::open(&par.ms1)
+            .unwrap()
+            .row_group_rows(),
+        vec![MS1_SPECTRA_CHUNK, 17]
+    );
+    assert_eq!(
+        mumdia_io::table::TableFile::open(&par.ms2)
+            .unwrap()
+            .row_group_rows(),
+        vec![n_ms1]
+    );
+    assert_eq!(
+        std::fs::read(&seq.ms1).unwrap(),
+        std::fs::read(&par.ms1).unwrap()
+    );
+    assert_eq!(crate::spectra::load_ms1(&par.ms1).unwrap().len(), n_ms1);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn convert_multi_row_group_ms1_and_ms2_match_across_serial_parallel_and_rayon_callers() {
+    let base = tmpdir("multi_rg_callers");
+    let n_ms1 = MS1_SPECTRA_CHUNK + 13;
+    let n_ms2 = 2 * SPECTRA_CHUNK + 37;
+    let base_per_cycle = n_ms2 / n_ms1;
+    let rem = n_ms2 % n_ms1;
+    let mut spectra = Vec::with_capacity(n_ms1 + n_ms2);
+    let mut index = 0usize;
+    let ms1_mz: Vec<f64> = (0..8).map(|k| 350.0 + k as f64 * 1.5).collect();
+    let ms1_in: Vec<f32> = (0..8).map(|k| 100.0 + k as f32).collect();
+    for c in 0..n_ms1 {
+        let rt = format!("{:.6}", 0.01 * c as f64);
+        spectra.push(spectrum(index, 1, &rt, &ms1_mz, &ms1_in));
+        index += 1;
+        let ms2_count = base_per_cycle + usize::from(c < rem);
+        for w in 0..ms2_count {
+            let win = w % 5;
+            let mz: Vec<f64> = (0..8)
+                .map(|k| 150.0 + win as f64 * 2.0 + k as f64 * 0.8)
+                .collect();
+            let inten: Vec<f32> = (0..8).map(|k| 10.0 + ((k + c + w) % 19) as f32).collect();
+            let s = spectrum(index, 2, &rt, &mz, &inten).replace(
+                r#"name="isolation window target m/z" value="500.0""#,
+                &format!(
+                    r#"name="isolation window target m/z" value="{:.1}""#,
+                    400.0 + 20.0 * win as f64
+                ),
+            );
+            spectra.push(s);
+            index += 1;
+        }
+    }
+    let mzml_path = base.join("run.mzML");
+    std::fs::write(&mzml_path, mzml(spectra.len(), &spectra)).unwrap();
+
+    let run_case = |tag: &str, force_threads: usize| {
+        let d = base.join(tag);
+        std::fs::create_dir_all(&d).unwrap();
+        run_inner(
+            ConvertParams {
+                mzml: mzml_path.to_str().unwrap(),
+                out_dir: d.to_str().unwrap(),
+                max_spectra: 0,
+                top_peaks_ms2: 0,
+                top_peaks_ms1: 0,
+                config_hash: "test",
+                tdf: TdfParams::default(),
+                isolation_half_width: None,
+            },
+            Some(force_threads),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{tag}: {e:#}"))
+    };
+
+    let serial = run_case("serial", 1);
+    let plain_par = run_case("plain_par", 4);
+    let ext_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let rayon_par = ext_pool.install(|| run_case("rayon_par", 4));
+
+    assert_eq!(
+        mumdia_io::table::TableFile::open(&serial.ms1)
+            .unwrap()
+            .row_group_rows(),
+        vec![MS1_SPECTRA_CHUNK, 13]
+    );
+    assert_eq!(
+        mumdia_io::table::TableFile::open(&serial.ms2)
+            .unwrap()
+            .row_group_rows(),
+        vec![SPECTRA_CHUNK, SPECTRA_CHUNK, 37]
+    );
+
+    for (tag, other) in [("plain_par", &plain_par), ("rayon_par", &rayon_par)] {
+        assert_eq!(other.hashes.ms1, serial.hashes.ms1, "{tag} ms1 hash");
+        assert_eq!(other.hashes.ms2, serial.hashes.ms2, "{tag} ms2 hash");
+        assert_eq!(
+            other.hashes.isolation_windows, serial.hashes.isolation_windows,
+            "{tag} iw hash"
+        );
+        assert_eq!(
+            other.hashes.ms2_to_ms1, serial.hashes.ms2_to_ms1,
+            "{tag} ms2_to_ms1 hash"
+        );
+        for (a, b) in [
+            (&serial.ms1, &other.ms1),
+            (&serial.ms2, &other.ms2),
+            (&serial.isolation_windows, &other.isolation_windows),
+            (&serial.ms2_to_ms1, &other.ms2_to_ms1),
+        ] {
+            assert_eq!(
+                std::fs::read(a).unwrap(),
+                std::fs::read(b).unwrap(),
+                "{tag}: {a} differs"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn convert_aborted_after_flushing_chunks_leaves_no_published_or_tmp_files() {
+    let base = tmpdir("abort_after_flush");
+    let out_dir = base.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let n_ms2 = SPECTRA_CHUNK + 10;
+    let mut spectra = Vec::with_capacity(n_ms2 + 1);
+    spectra.push(spectrum(0, 1, "0.01", &[300.0, 400.0], &[10.0, 20.0]));
+    for i in 0..n_ms2 {
+        let rt = format!("{:.6}", 0.02 + 0.001 * i as f64);
+        spectra.push(spectrum(i + 1, 2, &rt, &[150.0, 250.0], &[5.0, 6.0]));
+    }
+    let mzml_path = base.join("truncated.mzML");
+    std::fs::write(&mzml_path, mzml(SPECTRA_CHUNK + 500, &spectra)).unwrap();
+
+    let err = run_inner(
+        ConvertParams {
+            mzml: mzml_path.to_str().unwrap(),
+            out_dir: out_dir.to_str().unwrap(),
+            max_spectra: 0,
+            top_peaks_ms2: 0,
+            top_peaks_ms1: 0,
+            config_hash: "test",
+            tdf: TdfParams::default(),
+            isolation_half_width: None,
+        },
+        Some(4),
+        None,
+    )
+    .err()
+    .expect("truncated mzML must fail");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("truncated or corrupt"), "{msg}");
+
+    let leftovers: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.ends_with(".parquet") || name.ends_with(".tmp") || name.contains(".tmp")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "aborted convert left files behind: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn large_search_space_catches_34m_to_100m_libraries_and_ptm_fastas() {
+    use mumdia_core::config::{Config, ModPosition, ResidueMod};
+    use mumdia_io::table::{write_table, Col};
+
+    let dir =
+        std::env::temp_dir().join(format!("mumdia_large_search_space_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Threshold itself is 30M (lowered from 100M).
+    assert_eq!(tdf::AUTO_LIBRARY_PRECURSORS, 30_000_000);
+
+    // Check small FASTA exact precursor count (no decoy, charges 2..=3, 1 variable M:Oxidation).
+    let small_fa = dir.join("small.fasta");
+    std::fs::write(&small_fa, ">P1\nMPEPTIDEKAAAMAAK\n").unwrap();
+    let mut cfg = Config::default();
+    cfg.digest.decoy.strategy = mumdia_core::config::DecoyStrategy::None;
+    cfg.digest.n_term_met_excision = false;
+    cfg.digest.missed_cleavages = 0;
+    cfg.digest.min_len = 5;
+    cfg.digest.max_len = 20;
+    cfg.peptidoforms.charge_min = 2;
+    cfg.peptidoforms.charge_max = 3;
+    cfg.peptidoforms.max_variable_mods = 1;
+    cfg.peptidoforms.variable_mods = vec![ResidueMod {
+        residue: 'M',
+        name: "Oxidation".to_string(),
+        position: ModPosition::Anywhere,
+    }];
+    // Peptides: MPEPTIDEK (1 M -> 2 forms) and AAAMAAK (1 M -> 2 forms); 2 charges each -> 8.
+    let small_est =
+        crate::stages::digest::estimate_fasta_precursors(small_fa.to_str().unwrap(), &cfg, None)
+            .unwrap();
+    assert_eq!(small_est, 8);
+    assert!(
+        large_search_space(&cfg, None, Some(small_fa.to_str().unwrap()))
+            .unwrap()
+            .is_none()
+    );
+
+    // High-mod Phospho FASTA triggers early exit above 30M.
+    // 100 distinct peptides each carrying 20 S residues with 2 variable mods and max_var=4:
+    // 87,441 forms/peptide * 2 charges * 2 (target+decoy) * 100 = 34,976,400 > 30M.
+    let ptm_fa = dir.join("ptm.fasta");
+    let tags = b"ACDEFGHILMNQTVWY";
+    let mut ptm_text = String::new();
+    for a in 0..10 {
+        for b in 0..10 {
+            ptm_text.push_str(&format!(
+                ">P_{a}_{b}\nSSSSSSSSSSSSSSSSSSSS{}{}K\n",
+                tags[a] as char, tags[b] as char
+            ));
+        }
+    }
+    std::fs::write(&ptm_fa, ptm_text).unwrap();
+    let mut ptm_cfg = Config::default();
+    ptm_cfg.digest.missed_cleavages = 0;
+    ptm_cfg.digest.min_len = 7;
+    ptm_cfg.digest.max_len = 50;
+    ptm_cfg.peptidoforms.max_variable_mods = 4;
+    ptm_cfg.peptidoforms.variable_mods = vec![
+        ResidueMod {
+            residue: 'S',
+            name: "Phospho".to_string(),
+            position: ModPosition::Anywhere,
+        },
+        ResidueMod {
+            residue: 'S',
+            name: "HexNAc".to_string(),
+            position: ModPosition::Anywhere,
+        },
+    ];
+    let ptm_est = crate::stages::digest::estimate_fasta_precursors(
+        ptm_fa.to_str().unwrap(),
+        &ptm_cfg,
+        Some(tdf::AUTO_LIBRARY_PRECURSORS),
+    )
+    .unwrap();
+    assert!(ptm_est > tdf::AUTO_LIBRARY_PRECURSORS, "ptm_est={ptm_est}");
+    assert!(
+        large_search_space(&ptm_cfg, None, Some(ptm_fa.to_str().unwrap()))
+            .unwrap()
+            .is_some()
+    );
+
+    // Small parquet library stays None.
+    let lib_small = dir.join("small.parquet");
+    write_table(
+        lib_small.to_str().unwrap(),
+        vec![Col::U32("id".into(), vec![0, 1, 2])],
+    )
+    .unwrap();
+    assert!(
+        large_search_space(&cfg, Some(lib_small.to_str().unwrap()), None)
+            .unwrap()
+            .is_none()
+    );
+
+    // Direct 30M+1 vs 15M boundary check via threshold constant.
+    const {
+        assert!(30_000_001u64 > tdf::AUTO_LIBRARY_PRECURSORS);
+        assert!(15_000_000u64 <= tdf::AUTO_LIBRARY_PRECURSORS);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn target_only_head_census_stops_at_eight_cycles() {
+    let d = tmpdir("zts09_to_8cyc");
+    let path = d.join("zt.mzML");
+    let spectra = scanning_run(12, 120, None);
+    std::fs::write(&path, mzml(spectra.len(), &spectra)).unwrap();
+    let head = census_of_head(path.to_str().unwrap(), 10_000, 64);
+    let dec = head.decision();
+    assert_eq!(dec.ms2_spectra, 8 * 120 + 1);
+    assert!(dec.convert_refuses && dec.scanning_quadrupole);
+    assert_eq!(dec.suggested_half_width, Some(1.9));
+    assert!(!head.q1.sampling());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn target_only_fixed_windows_head_census_stops_at_eight_cycles() {
+    let d = tmpdir("zts09_to_fixed_8cyc");
+    let path = d.join("fixed.mzML");
+    let mut spectra = Vec::new();
+    let mut index = 0usize;
+    for cyc in 0..12 {
+        let rt = format!("{:.6}", 0.05 * cyc as f64);
+        for w in 0..24 {
+            let t = 412.5 + 25.0 * w as f64;
+            let iso = format!(
+                r#"<cvParam cvRef="MS" accession="MS:1000827" name="isolation window target m/z" value="{t}"/>"#
+            );
+            spectra.push(
+                spectrum(index, 2, &rt, &[150.0, 300.0], &[5.0, 6.0])
+                    .replace(FIXED_ISOLATION, &iso),
+            );
+            index += 1;
+        }
+    }
+    std::fs::write(&path, mzml(spectra.len(), &spectra)).unwrap();
+    let head = census_of_head(path.to_str().unwrap(), 10_000, 64);
+    let j = head.to_json();
+    assert_eq!(j["ms2_spectra"], 8 * 24 + 1, "{j}");
+    assert_eq!(j["convert_refuses"], true);
+    assert_eq!(j["scanning_quadrupole"], false);
+    assert!(j["suggested_half_width"].is_null(), "{j}");
+    assert!(!head.q1.sampling());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn decision_and_to_json_agree_on_unfinalized_census() {
+    let d = tmpdir("zts09_dec_json");
+    for (name, offsets, width) in [("offset.mzML", Some(0.982), 5), ("bare.mzML", None, 5)] {
+        let path = d.join(name);
+        write_sweep(&path, &sweep_run(4, 120, 1.9638, offsets, width, true));
+        let reader = mzdata::MZReader::open_path(&path).unwrap();
+        let mut c = IsolationCensus::default();
+        for spec in reader {
+            c.record(&spec);
+            c.sample(&spec);
+        }
+        assert!(c.q1.sampling(), "{name}: census must remain unfinalized");
+        let dec = c.decision();
+        let j = c.to_json();
+        assert_eq!(j["ms2_spectra"], dec.ms2_spectra, "{name}");
+        assert_eq!(j["target_only"], dec.target_only, "{name}");
+        assert_eq!(j["convert_refuses"], dec.convert_refuses, "{name}");
+        assert_eq!(j["offset_bins"], dec.offset_bins, "{name}");
+        assert_eq!(j["scanning_quadrupole"], dec.scanning_quadrupole, "{name}");
+        assert_eq!(
+            j["suggested_half_width"].as_f64(),
+            dec.suggested_half_width,
+            "{name}"
+        );
+        assert_eq!(
+            j["unmeasured_sweep"],
+            dec.unmeasured_sweep.is_some(),
+            "{name}"
+        );
+        if dec.positions > 0 {
+            assert_eq!(j["layout"]["distinct_targets"], dec.positions, "{name}");
+            assert_eq!(j["layout"]["lowest_target"].as_f64(), dec.lowest_target);
+            assert_eq!(j["layout"]["highest_target"].as_f64(), dec.highest_target);
+            assert_eq!(j["layout"]["median_step"].as_f64(), dec.median_step);
+        } else {
+            assert!(j["layout"].is_null(), "{name}");
+        }
+        match dec.q1_profile {
+            Some(p) => {
+                assert_eq!(
+                    j["q1_profile"]["equivalent_width_steps"].as_f64(),
+                    Some(p.equivalent_width)
+                );
+                assert_eq!(j["q1_profile"]["fragment_peaks"], p.fragments);
+                assert_eq!(j["q1_profile"]["cycles"], p.cycles);
+            }
+            None => assert!(j["q1_profile"].is_null(), "{name}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn filter_cap_peaks_sorted_unsorted_tie_and_overflow_parity() {
+    let ref_filter = |mz: &[f64], inten: &[f32], top_n: usize| -> (Vec<u32>, Vec<u32>, usize) {
+        let (pairs, damaged) = usable_pairs(mz.to_vec(), inten.to_vec());
+        let pairs = cap_by_mz_before(pairs, top_n);
+        let m = pairs.iter().map(|&(x, _)| (x as f32).to_bits()).collect();
+        let i = pairs.iter().map(|&(_, y)| y.to_bits()).collect();
+        (m, i, damaged)
+    };
+    let bits = |v: (Vec<f32>, Vec<f32>, usize)| -> (Vec<u32>, Vec<u32>, usize) {
+        (
+            v.0.into_iter().map(f32::to_bits).collect(),
+            v.1.into_iter().map(f32::to_bits).collect(),
+            v.2,
+        )
+    };
+
+    // Sorted fast path (top_n == 0).
+    let mz_sorted = [100.0, 100.5, 200.0, 300.25, 400.0];
+    let in_sorted = [0.0f32, 5.0, -1.0, 9.0, 2.0];
+    assert_eq!(
+        bits(filter_cap_peaks(&mz_sorted, &in_sorted, 0)),
+        ref_filter(&mz_sorted, &in_sorted, 0)
+    );
+
+    // Unsorted distinct f64 m/z values that round to the exact same f32.
+    let mz_collide = [500.00001_f64, 500.00000_f64];
+    let in_collide = [10.0f32, 20.0f32];
+    assert_eq!(mz_collide[0] as f32, mz_collide[1] as f32);
+    let got_collide = filter_cap_peaks(&mz_collide, &in_collide, 0);
+    assert_eq!(got_collide.1, vec![20.0f32, 10.0f32]);
+    assert_eq!(bits(got_collide), ref_filter(&mz_collide, &in_collide, 0));
+
+    // Signed zero total order: +0.0 before -0.0 must sort to -0.0 before +0.0.
+    let mz_zero = [0.0_f64, -0.0_f64];
+    let in_zero = [1.0f32, 2.0f32];
+    let got_zero = filter_cap_peaks(&mz_zero, &in_zero, 0);
+    assert_eq!(
+        got_zero.0.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        vec![(-0.0f32).to_bits(), 0.0f32.to_bits()]
+    );
+    assert_eq!(got_zero.1, vec![2.0f32, 1.0f32]);
+    assert_eq!(bits(got_zero), ref_filter(&mz_zero, &in_zero, 0));
+
+    // Overflowing f64 (> f32::MAX), non-finite values, and negative m/z are rejected and counted.
+    let mz_bad = [f64::NAN, 1e300, f64::INFINITY, -5.0, 200.0, 300.0, 400.0];
+    let in_bad = [1.0f32, 1.0, 1.0, 1.0, f32::NAN, f32::INFINITY, 3.0];
+    let got_bad = filter_cap_peaks(&mz_bad, &in_bad, 0);
+    assert_eq!(got_bad.2, 6);
+    assert_eq!(bits(got_bad), ref_filter(&mz_bad, &in_bad, 0));
+
+    // Randomized top_n_by_intensity fuzz parity vs stable sort + truncate with heavy ties.
+    let mut state = 0x243f_6a88_85a3_08d3u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..300 {
+        let len = (next() % 80) as usize;
+        let inten: Vec<f32> = (0..len).map(|_| 1.0 + (next() % 6) as f32).collect();
+        for top in [0usize, 1, 2, 5, 10, 25, 50] {
+            let mut expected: Vec<usize> = (0..inten.len()).collect();
+            expected.sort_by(|&a, &b| inten[b].total_cmp(&inten[a]));
+            expected.truncate(top);
+            assert_eq!(
+                top_n_by_intensity(&inten, top),
+                expected,
+                "len={len} top={top}"
+            );
+        }
+    }
+}
+
+#[test]
+fn profile_spectrum_with_flat_or_short_arrays_decodes_identically() {
+    assert!(centroid(&[100.0, 101.0], &[1.0, 2.0]).is_none());
+    assert!(centroid(&[100.0, 101.0, 102.0, 103.0], &[1.0, 1.0, 1.0, 1.0]).is_none());
+    assert!(centroid(&[100.0, 101.0, 102.0, 103.0], &[1.0, 2.0]).is_none());
+    let (cm, ci) = centroid(&[100.0, 101.0, 102.0], &[1.0, 5.0, 1.0]).unwrap();
+    assert_eq!(cm, vec![101.0]);
+    assert_eq!(ci, vec![5.0]);
+
+    // End-to-end profile spectrum with flat intensities (centroid -> None keeps raw arrays).
+    let d = tmpdir("zts21_flat_profile");
+    let mzml_path = d.join("flat.mzML");
+    let mut ms2 = spectrum(
+        1,
+        2,
+        "0.11",
+        &[100.0, 101.0, 102.0, 103.0],
+        &[5.0, 5.0, 5.0, 5.0],
+    );
+    ms2 = ms2.replace(
+        r#"accession="MS:1000127" name="centroid spectrum""#,
+        r#"accession="MS:1000128" name="profile spectrum""#,
+    );
+    let spectra = vec![spectrum(0, 1, "0.10", &[300.0, 400.0], &[10.0, 20.0]), ms2];
+    std::fs::write(&mzml_path, mzml(2, &spectra)).unwrap();
+    let out = convert_with(&mzml_path, &d.join("out"), None).unwrap();
+    let scans = crate::spectra::load_ms2(&out.ms2).unwrap();
+    assert_eq!(scans.len(), 1);
+    assert_eq!(
+        scans[0].peaks.iter().map(|p| p.mz).collect::<Vec<_>>(),
+        vec![100.0f32, 101.0, 102.0, 103.0]
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn convert_threads_respects_declared_par_cap_and_env_override() {
+    assert_eq!(convert_threads_with(128, 1, None, None), 16);
+    assert_eq!(convert_threads_with(128, 8, None, None), 16);
+    assert_eq!(convert_threads_with(64, 4, None, None), 16);
+    assert_eq!(convert_threads_with(64, 1, Some(8), None), 8);
+    assert_eq!(convert_threads_with(128, 1, Some(18), None), 7);
+    // declared_par takes precedence over live to prevent double-division inside map_pooled.
+    assert_eq!(convert_threads_with(128, 8, Some(1), None), 16);
+    assert_eq!(convert_threads_with(4, 10, Some(10), None), 1);
+    // Explicit env override bypasses ceiling and declared_par verbatim.
+    assert_eq!(convert_threads_with(128, 8, Some(18), Some(32)), 32);
+    assert_eq!(convert_threads_with(128, 1, Some(1), Some(0)), 0);
+
+    let d = tmpdir("zts22_run_with_conc");
+    let mzml_path = d.join("run.mzML");
+    let spectra = synthetic_run(10, 4, 50);
+    std::fs::write(&mzml_path, mzml(spectra.len(), &spectra)).unwrap();
+    let a = run(ConvertParams {
+        mzml: mzml_path.to_str().unwrap(),
+        out_dir: d.join("a").to_str().unwrap(),
+        max_spectra: 0,
+        top_peaks_ms2: 0,
+        top_peaks_ms1: 0,
+        config_hash: "test",
+        tdf: TdfParams::default(),
+        isolation_half_width: None,
+    })
+    .unwrap();
+    let b = run_with_concurrency(
+        ConvertParams {
+            mzml: mzml_path.to_str().unwrap(),
+            out_dir: d.join("b").to_str().unwrap(),
+            max_spectra: 0,
+            top_peaks_ms2: 0,
+            top_peaks_ms1: 0,
+            config_hash: "test",
+            tdf: TdfParams::default(),
+            isolation_half_width: None,
+        },
+        4,
+    )
+    .unwrap();
+    for (pa, pb) in [
+        (&a.ms1, &b.ms1),
+        (&a.ms2, &b.ms2),
+        (&a.isolation_windows, &b.isolation_windows),
+        (&a.ms2_to_ms1, &b.ms2_to_ms1),
+    ] {
+        assert_eq!(
+            std::fs::read(pa).unwrap(),
+            std::fs::read(pb).unwrap(),
+            "{pa}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn plan_chunks_stops_before_crossing_target_and_handles_giant_spectrum() {
+    assert_eq!(
+        plan_chunks_with_target(&[], 0, 100),
+        Vec::<(usize, usize)>::new()
+    );
+    // Stops before crossing target (no chunk exceeds 100 bytes when avoidable).
+    let offsets = [0u64, 30, 60, 110, 140];
+    assert_eq!(
+        plan_chunks_with_target(&offsets, 5, 100),
+        vec![(0, 2), (2, 5)]
+    );
+    // Capped tail (`n < offsets.len()`): offsets[end + 1] still bounds spectrum n - 1.
+    let capped = [0u64, 30, 60, 110, 140, 200];
+    assert_eq!(
+        plan_chunks_with_target(&capped, 5, 100),
+        vec![(0, 2), (2, 4), (4, 5)]
+    );
+    // Single spectrum larger than target forms a 1-spectrum chunk.
+    let giant = [0u64, 500, 520, 540];
+    assert_eq!(
+        plan_chunks_with_target(&giant, 4, 100),
+        vec![(0, 1), (1, 4)]
+    );
+}
+
+#[test]
+fn chunk_window_file_exact_bounds_and_header_reuse() {
+    use std::io::{Read, Seek};
+    let d = tmpdir("zts23_window_file");
+    let raw_path = d.join("blob.bin");
+    let data: Vec<u8> = (0..200_000usize).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&raw_path, &data).unwrap();
+
+    let mut wf = ChunkWindowFile::open(raw_path.to_str().unwrap()).unwrap();
+    // Multi-refill read while window is None (> HEADER_FILL_BYTES = 64 KiB).
+    let mut header_all = vec![0u8; 150_000];
+    wf.read_exact(&mut header_all).unwrap();
+    assert_eq!(&header_all[..], &data[..150_000]);
+
+    // Window set does not reset file_pos; reading past win_end returns Ok(0).
+    let pos_before = wf.stream_position().unwrap();
+    assert_eq!(pos_before, 150_000);
+    wf.set_window(10_000, 150_000);
+    assert_eq!(wf.stream_position().unwrap(), 150_000);
+    let mut empty = [0u8; 16];
+    assert_eq!(wf.read(&mut empty).unwrap(), 0);
+
+    // Non-contiguous window, then contiguous window.
+    wf.set_window(100, 500);
+    wf.seek(SeekFrom::Start(100)).unwrap();
+    let mut slice = Vec::new();
+    wf.read_to_end(&mut slice).unwrap();
+    assert_eq!(&slice[..], &data[100..500]);
+
+    wf.set_window(500, 1_200);
+    let mut next = Vec::new();
+    wf.read_to_end(&mut next).unwrap();
+    assert_eq!(&next[..], &data[500..1_200]);
+
+    // Header reuse with MzMLReaderType where parse_metadata() buffers past offsets[0].
+    let mzml_path = d.join("small.mzML");
+    let spectra = synthetic_run(3, 2, 20);
+    let text = mzml(spectra.len(), &spectra);
+    let first_spec = text.find("<spectrum ").unwrap() as u64;
+    let second_spec = text[first_spec as usize + 1..]
+        .find("<spectrum ")
+        .map(|rel| first_spec + 1 + rel as u64)
+        .unwrap();
+    std::fs::write(&mzml_path, &text).unwrap();
+    let (mut reader, win) = open_decode_reader(mzml_path.to_str().unwrap()).unwrap();
+    assert!(
+        win.0.borrow().file_pos >= first_spec,
+        "ChunkWindowFile buffered past offsets[0] during parse_metadata()"
+    );
+    assert_eq!(
+        reader.stream_position().unwrap(),
+        first_spec,
+        "BufReader logical cursor sits at the first <spectrum>"
+    );
+    let p = ConvertParams {
+        mzml: mzml_path.to_str().unwrap(),
+        out_dir: d.to_str().unwrap(),
+        max_spectra: 0,
+        top_peaks_ms2: 0,
+        top_peaks_ms1: 0,
+        config_hash: "test",
+        tdf: TdfParams::default(),
+        isolation_half_width: None,
+    };
+    let out = produce_chunk(&mut reader, &win, &[first_spec, second_spec], (0, 1), &p).unwrap();
+    assert!(out.failed_at.is_none());
+    assert_eq!(out.rows.len(), 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn parallel_decode_multi_chunk_max_spectra_and_mid_stream_truncation_parity() {
+    let base = tmpdir("zts23_multi_chunk");
+    let mzml_path = base.join("run.mzML");
+    let spectra = synthetic_run(80, 5, 1100);
+    std::fs::write(&mzml_path, mzml(spectra.len(), &spectra)).unwrap();
+    assert!(std::fs::metadata(&mzml_path).unwrap().len() > 2 * CHUNK_TARGET_BYTES);
+
+    // 460 cuts inside chunk 2 (past chunks 0 and 1).
+    let mut outs = Vec::new();
+    for (tag, threads) in [("seq", 1usize), ("par", 4usize)] {
+        let d = base.join(tag);
+        std::fs::create_dir_all(&d).unwrap();
+        let o = run_inner(
+            ConvertParams {
+                mzml: mzml_path.to_str().unwrap(),
+                out_dir: d.to_str().unwrap(),
+                max_spectra: 460,
+                top_peaks_ms2: 0,
+                top_peaks_ms1: 0,
+                config_hash: "test",
+                tdf: TdfParams::default(),
+                isolation_half_width: None,
+            },
+            Some(threads),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{tag}: {e:#}"));
+        assert_eq!(took_parallel_path(), threads > 1, "{tag}");
+        outs.push([o.ms1, o.ms2, o.isolation_windows, o.ms2_to_ms1]);
+    }
+    for (a, b) in outs[0].iter().zip(outs[1].iter()) {
+        assert_eq!(std::fs::read(a).unwrap(), std::fs::read(b).unwrap(), "{a}");
+    }
+
+    // Mid-stream truncation past chunk 0 fails cleanly with zero leftover files.
+    let trunc_path = base.join("trunc.mzML");
+    let trunc_spectra = &spectra[..300];
+    std::fs::write(&trunc_path, mzml(spectra.len(), trunc_spectra)).unwrap();
+    let trunc_out = base.join("trunc_out");
+    std::fs::create_dir_all(&trunc_out).unwrap();
+    let err = run_inner(
+        ConvertParams {
+            mzml: trunc_path.to_str().unwrap(),
+            out_dir: trunc_out.to_str().unwrap(),
+            max_spectra: 0,
+            top_peaks_ms2: 0,
+            top_peaks_ms1: 0,
+            config_hash: "test",
+            tdf: TdfParams::default(),
+            isolation_half_width: None,
+        },
+        Some(4),
+        None,
+    )
+    .err()
+    .expect("truncated multi-chunk mzML must fail");
+    assert!(
+        format!("{err:#}").contains("truncated or corrupt"),
+        "{err:#}"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&trunc_out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".parquet") || name.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn parallel_decode_referenceable_param_group_ref() {
+    let base = tmpdir("zts23_rpg");
+    let mzml_path = base.join("rpg.mzML");
+    let ms2_inline = concat!(
+        r#"<cvParam cvRef="MS" accession="MS:1000580" name="MSn spectrum" value=""/>"#,
+        r#"<cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="2"/>"#,
+        r#"<cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/>"#,
+    );
+    let spectra: Vec<String> = synthetic_run(80, 5, 1100)
+        .into_iter()
+        .map(|s| s.replace(ms2_inline, r#"<referenceableParamGroupRef ref="rpg_ms2"/>"#))
+        .collect();
+    let rpg = concat!(
+        r#"<referenceableParamGroupList count="1">"#,
+        r#"<referenceableParamGroup id="rpg_ms2">"#,
+        r#"<cvParam cvRef="MS" accession="MS:1000580" name="MSn spectrum" value=""/>"#,
+        r#"<cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="2"/>"#,
+        r#"<cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/>"#,
+        r#"</referenceableParamGroup></referenceableParamGroupList>"#,
+    );
+    let text = mzml(spectra.len(), &spectra).replacen(
+        "<softwareList ",
+        &format!("{rpg}<softwareList "),
+        1,
+    );
+    std::fs::write(&mzml_path, text).unwrap();
+    assert!(std::fs::metadata(&mzml_path).unwrap().len() > 2 * CHUNK_TARGET_BYTES);
+
+    let mut outs = Vec::new();
+    for (tag, threads) in [("seq", 1usize), ("par", 4usize)] {
+        let d = base.join(tag);
+        std::fs::create_dir_all(&d).unwrap();
+        let o = run_inner(
+            ConvertParams {
+                mzml: mzml_path.to_str().unwrap(),
+                out_dir: d.to_str().unwrap(),
+                max_spectra: 0,
+                top_peaks_ms2: 0,
+                top_peaks_ms1: 0,
+                config_hash: "test",
+                tdf: TdfParams::default(),
+                isolation_half_width: None,
+            },
+            Some(threads),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{tag}: {e:#}"));
+        assert_eq!(took_parallel_path(), threads > 1, "{tag}");
+        outs.push([o.ms1, o.ms2, o.isolation_windows, o.ms2_to_ms1]);
+    }
+    for (a, b) in outs[0].iter().zip(outs[1].iter()) {
+        assert_eq!(std::fs::read(a).unwrap(), std::fs::read(b).unwrap(), "{a}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }
