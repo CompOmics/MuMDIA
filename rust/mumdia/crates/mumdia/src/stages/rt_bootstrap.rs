@@ -39,10 +39,6 @@ pub const DIR: &str = "rt_bootstrap";
 pub const ANCHORS: &str = "search_anchors.parquet";
 /// The multi-head library's file name, seed-anchored or refitted.
 pub const MULTIHEAD_LIBRARY: &str = "fragment_library_precursors_multihead.parquet";
-/// Maximum anchors retained for the multi-head refit after RT-stratified thinning.
-pub(crate) const MAX_REFIT_ANCHORS: usize = 20_000;
-/// Number of contiguous equal-count RT strata used by [`select_anchors_stratified`].
-const ANCHOR_RT_STRATA: usize = 200;
 /// Training subsample cap for the bootstrap `nn_torch` rescore.
 const BOOTSTRAP_NN_TRAIN_SUBSAMPLE: f64 = 32_000.0;
 /// Iteration cap for the bootstrap `nn_torch` rescore on bulk runs.
@@ -284,97 +280,6 @@ pub struct AnchorTable {
     pub base_peptides: usize,
 }
 
-/// Write the search anchors of a single-run scored table to `out`, in the seed's column
-/// shape so `deeplc_finetune.py` reads them exactly as it reads `seed_psms.parquet`.
-///
-/// Selected: targets with a finite `precursor_q <= q`, a finite `apex_rt` and a finite
-/// `score`. `precursor_q` is written to its group's winning row only, so this is already one
-/// row per precursor; a candidate that still has several rows keeps its best-scoring one
-/// (the first on a tie). Rows are written in ascending `candidate_id`, which makes the
-/// table, and the worker's reference built from it, independent of the scored table's row
-/// order.
-///
-/// Columns: `candidate_id` (u32), `peptidoform` (utf8), `charge` (i32), `base_peptide_id`
-/// (u32), `label` (utf8, always `target`), `score` (f64), `spectrum_q` (f64, the
-/// `precursor_q`), `observed_rt` (f64, the `apex_rt` in seconds).
-pub fn write_search_anchors(scored: &str, q: f64, out: &str) -> Result<AnchorTable> {
-    write_search_anchors_capped(scored, q, None, out).map(|(t, _)| t)
-}
-
-/// Thin candidate row indices down to at most `max_anchors` while preserving global RT
-/// endpoints and selecting the top-scoring rows from contiguous equal-count RT strata.
-/// Returned indices are ordered by ascending `candidate_id` (deterministic regardless of
-/// input order).
-pub(crate) fn select_anchors_stratified(
-    rows: &[usize],
-    cid: &[u32],
-    score: &[f64],
-    pq: &[f64],
-    apex: &[f64],
-    max_anchors: usize,
-) -> Vec<usize> {
-    if rows.len() <= max_anchors {
-        return rows.to_vec();
-    }
-    if max_anchors == 0 {
-        return Vec::new();
-    }
-    let cmp_best = |&i: &usize, &j: &usize| {
-        let a = (score[i], pq[i], apex[i]);
-        let b = (score[j], pq[j], apex[j]);
-        if beats(a, b) {
-            std::cmp::Ordering::Less
-        } else if beats(b, a) {
-            std::cmp::Ordering::Greater
-        } else {
-            cid[i].cmp(&cid[j])
-        }
-    };
-    let mut by_rt = rows.to_vec();
-    by_rt.sort_unstable_by(|&i, &j| apex[i].total_cmp(&apex[j]).then(cid[i].cmp(&cid[j])));
-    if max_anchors == 1 {
-        let best = by_rt
-            .iter()
-            .copied()
-            .min_by(|a, b| cmp_best(a, b))
-            .expect("rows is non-empty when rows.len() > max_anchors");
-        return vec![best];
-    }
-    let n = by_rt.len();
-    if max_anchors == 2 {
-        let mut picked = vec![by_rt[0], by_rt[n - 1]];
-        picked.sort_unstable_by_key(|&i| cid[i]);
-        return picked;
-    }
-    let mut picked = Vec::with_capacity(max_anchors);
-    picked.push(by_rt[0]);
-    picked.push(by_rt[n - 1]);
-    let inner = &by_rt[1..n - 1];
-    let inner_len = inner.len();
-    let budget = max_anchors - 2;
-    let strata = ANCHOR_RT_STRATA.min(budget);
-    let base = budget / strata;
-    let rem = budget % strata;
-    // Match the remainder distribution across strata so every stratum holds at least its
-    // quota whenever inner_len > budget.
-    let base_len = inner_len / strata;
-    let rem_len = inner_len % strata;
-    let mut pos = 0;
-    let mut scratch: Vec<usize> = Vec::new();
-    for s in 0..strata {
-        let len = base_len + usize::from(s < rem_len);
-        let quota = base + usize::from(s < rem);
-        debug_assert!(quota <= len);
-        scratch.clear();
-        scratch.extend_from_slice(&inner[pos..pos + len]);
-        pos += len;
-        scratch.sort_unstable_by(|a, b| cmp_best(a, b));
-        picked.extend(scratch.iter().copied().take(quota));
-    }
-    picked.sort_unstable_by_key(|&i| cid[i]);
-    picked
-}
-
 struct BestAnchor {
     peptidoform: String,
     charge: i32,
@@ -393,14 +298,20 @@ fn f64_or_nan(a: &Float64Array, has_nulls: bool, k: usize) -> f64 {
     }
 }
 
-/// Like [`write_search_anchors`], optionally capping the output via
-/// [`select_anchors_stratified`]. Returns `(table, total_before_cap)`.
-fn write_search_anchors_capped(
-    scored: &str,
-    q: f64,
-    max_anchors: Option<usize>,
-    out: &str,
-) -> Result<(AnchorTable, usize)> {
+/// Write the search anchors of a single-run scored table to `out`, in the seed's column
+/// shape so `deeplc_finetune.py` reads them exactly as it reads `seed_psms.parquet`.
+///
+/// Selected: targets with a finite `precursor_q <= q`, a finite `apex_rt` and a finite
+/// `score`. `precursor_q` is written to its group's winning row only, so this is already one
+/// row per precursor; a candidate that still has several rows keeps its best-scoring one
+/// (the first on a tie). Rows are written in ascending `candidate_id`, which makes the
+/// table, and the worker's reference built from it, independent of the scored table's row
+/// order.
+///
+/// Columns: `candidate_id` (u32), `peptidoform` (utf8), `charge` (i32), `base_peptide_id`
+/// (u32), `label` (utf8, always `target`), `score` (f64), `spectrum_q` (f64, the
+/// `precursor_q`), `observed_rt` (f64, the `apex_rt` in seconds).
+pub fn write_search_anchors(scored: &str, q: f64, out: &str) -> Result<AnchorTable> {
     let tf = TableFile::open(scored)
         .with_context(|| format!("reading the bootstrap scored table {scored}"))?;
     let cols = [
@@ -569,14 +480,14 @@ fn write_search_anchors_capped(
         row_offset += len;
     }
 
-    let total_before_cap = best.len();
-    let mut out_cid = Vec::with_capacity(total_before_cap);
-    let mut out_pform = Vec::with_capacity(total_before_cap);
-    let mut out_charge = Vec::with_capacity(total_before_cap);
-    let mut out_base = Vec::with_capacity(total_before_cap);
-    let mut out_score = Vec::with_capacity(total_before_cap);
-    let mut out_pq = Vec::with_capacity(total_before_cap);
-    let mut out_apex = Vec::with_capacity(total_before_cap);
+    let n = best.len();
+    let mut out_cid = Vec::with_capacity(n);
+    let mut out_pform = Vec::with_capacity(n);
+    let mut out_charge = Vec::with_capacity(n);
+    let mut out_base = Vec::with_capacity(n);
+    let mut out_score = Vec::with_capacity(n);
+    let mut out_pq = Vec::with_capacity(n);
+    let mut out_apex = Vec::with_capacity(n);
     for (c, a) in best {
         out_cid.push(c);
         out_pform.push(a.peptidoform);
@@ -586,33 +497,6 @@ fn write_search_anchors_capped(
         out_pq.push(a.precursor_q);
         out_apex.push(a.apex_rt);
     }
-    let (out_cid, out_pform, out_charge, out_base, out_score, out_pq, out_apex) =
-        if let Some(cap) = max_anchors.filter(|&cap| total_before_cap > cap) {
-            let all_idx: Vec<usize> = (0..total_before_cap).collect();
-            let picked =
-                select_anchors_stratified(&all_idx, &out_cid, &out_score, &out_pq, &out_apex, cap);
-            let mut p_cid = Vec::with_capacity(picked.len());
-            let mut p_pform = Vec::with_capacity(picked.len());
-            let mut p_charge = Vec::with_capacity(picked.len());
-            let mut p_base = Vec::with_capacity(picked.len());
-            let mut p_score = Vec::with_capacity(picked.len());
-            let mut p_pq = Vec::with_capacity(picked.len());
-            let mut p_apex = Vec::with_capacity(picked.len());
-            for i in picked {
-                p_cid.push(out_cid[i]);
-                p_pform.push(std::mem::take(&mut out_pform[i]));
-                p_charge.push(out_charge[i]);
-                p_base.push(out_base[i]);
-                p_score.push(out_score[i]);
-                p_pq.push(out_pq[i]);
-                p_apex.push(out_apex[i]);
-            }
-            (p_cid, p_pform, p_charge, p_base, p_score, p_pq, p_apex)
-        } else {
-            (
-                out_cid, out_pform, out_charge, out_base, out_score, out_pq, out_apex,
-            )
-        };
     let rows = out_cid.len();
     let mut bases = out_base.clone();
     bases.sort_unstable();
@@ -675,13 +559,10 @@ fn write_search_anchors_capped(
     writer
         .close()
         .with_context(|| format!("writing the search anchors {out}"))?;
-    Ok((
-        AnchorTable {
-            rows,
-            base_peptides,
-        },
-        total_before_cap,
-    ))
+    Ok(AnchorTable {
+        rows,
+        base_peptides,
+    })
 }
 
 /// The inputs of one run's bootstrap pass and refit.
@@ -733,7 +614,7 @@ pub fn refit(p: &Refit) -> Result<Outcome> {
 
 fn refit_with<F>(p: &Refit, run_pass: F) -> Result<Outcome>
 where
-    F: FnOnce(&Refit, &str, &str, &mut bool) -> Result<(AnchorTable, usize)> + Send,
+    F: FnOnce(&Refit, &str, &str, &mut bool) -> Result<AnchorTable> + Send,
 {
     let library = format!("{}/{MULTIHEAD_LIBRARY}", p.out);
     let anchors_path = format!("{}/{ANCHORS}", dir(p.out));
@@ -760,7 +641,7 @@ where
         }
     };
     let outcome = match result {
-        Ok((table, total_before_cap)) => {
+        Ok(table) => {
             record_anchor_source(
                 &library,
                 serde_json::json!({
@@ -770,7 +651,6 @@ where
                         "table": anchors_path,
                         "rows": table.rows,
                         "base_peptides": table.base_peptides,
-                        "total_confident_targets": total_before_cap,
                         "q_train": p.cfg.rt_im_train.q_train,
                         "seed_anchors": p.seed_anchors,
                         "seed_library": p.seed_library,
@@ -877,7 +757,7 @@ fn bootstrap_and_refit(
     library: &str,
     anchors_path: &str,
     search_completed: &mut bool,
-) -> Result<(AnchorTable, usize)> {
+) -> Result<AnchorTable> {
     let cfg = p.cfg;
     let bdir = dir(p.out);
     std::fs::create_dir_all(&bdir).with_context(|| format!("creating {bdir}"))?;
@@ -972,8 +852,7 @@ fn bootstrap_and_refit(
 
     let q = cfg.rt_im_train.q_train;
     let need = cfg.rt_im_train.min_seed_for_calibration.max(2);
-    let (table, total_before_cap) =
-        write_search_anchors_capped(&scored, q, Some(MAX_REFIT_ANCHORS.max(need)), anchors_path)?;
+    let table = write_search_anchors(&scored, q, anchors_path)?;
     if table.base_peptides < need {
         anyhow::bail!(
             "the bootstrap search found {} target base peptides at precursor_q <= {q} \
@@ -984,14 +863,13 @@ fn bootstrap_and_refit(
     info!(
         run = %p.out,
         search_anchors = table.rows,
-        total_confident_targets = total_before_cap,
         base_peptides = table.base_peptides,
         seed_anchors = p.seed_anchors,
         q_train = q,
         "rt-bootstrap: refitting the multi-head calibration on {} search anchors \
-         (of {} confident targets, observed RT = apex_rt) instead of {} seed anchors",
+         (confident targets of the bootstrap search, observed RT = apex_rt) instead of {} \
+         seed anchors",
         table.rows,
-        total_before_cap,
         p.seed_anchors
     );
     let python = cfg
@@ -1019,7 +897,7 @@ fn bootstrap_and_refit(
     if p.irt_placeholder {
         crate::sidecar::require_every_row_repredicted(library)?;
     }
-    Ok((table, total_before_cap))
+    Ok(table)
 }
 
 /// Move the seed-anchored library (and its summary) to the usual name.
@@ -1584,7 +1462,7 @@ mod tests {
             |_p, lib, _anchors, completed| {
                 *completed = true;
                 std::fs::write(lib, b"refitted library").unwrap();
-                Ok((table, table.rows))
+                Ok(table)
             },
         )
         .unwrap();
@@ -1705,125 +1583,6 @@ mod tests {
     }
 
     #[test]
-    fn select_anchors_stratified_preserves_rt_bounds_prefers_top_scores_and_is_deterministic() {
-        let mut cid = Vec::new();
-        let mut score = Vec::new();
-        let mut pq = Vec::new();
-        let mut apex = Vec::new();
-        // 12 rows spanning RT 10..=120; endpoints deliberately have the lowest score so we
-        // verify they are pinned unconditionally.
-        for k in 0..12usize {
-            cid.push((100 - k) as u32);
-            apex.push((k as f64 + 1.0) * 10.0);
-            let s = if k == 0 || k == 11 {
-                -5.0
-            } else if k % 2 == 1 {
-                20.0 + k as f64
-            } else {
-                1.0
-            };
-            score.push(s);
-            pq.push(0.001 + (k % 3) as f64 * 0.001);
-        }
-        let rows: Vec<usize> = (0..cid.len()).collect();
-        let mut rev_rows = rows.clone();
-        rev_rows.reverse();
-
-        // No-op when rows.len() <= max_anchors, and edge caps 0, 1, 2.
-        assert_eq!(
-            select_anchors_stratified(&rows, &cid, &score, &pq, &apex, 12),
-            rows
-        );
-        assert!(select_anchors_stratified(&rows, &cid, &score, &pq, &apex, 0).is_empty());
-        // Highest score is k = 9 (score 29.0).
-        assert_eq!(
-            select_anchors_stratified(&rows, &cid, &score, &pq, &apex, 1),
-            vec![9]
-        );
-        let two = select_anchors_stratified(&rows, &cid, &score, &pq, &apex, 2);
-        assert_eq!(two, vec![11, 0]); // sorted by ascending cid (89, 100)
-
-        // Cap = 6 forces multiple strata (inner=10, budget=4, strata=4, 1 per stratum).
-        let pick = select_anchors_stratified(&rows, &cid, &score, &pq, &apex, 6);
-        assert_eq!(pick.len(), 6);
-        assert!(pick.contains(&0), "global min-RT endpoint must be kept");
-        assert!(pick.contains(&11), "global max-RT endpoint must be kept");
-        assert!(pick.windows(2).all(|w| cid[w[0]] <= cid[w[1]]));
-        // Inside the inner strata, the high-scoring odd rows beat the low-scoring even rows.
-        let inner_picked: Vec<usize> = pick
-            .iter()
-            .copied()
-            .filter(|&i| i != 0 && i != 11)
-            .collect();
-        assert!(inner_picked.iter().all(|&i| i % 2 == 1));
-        assert_eq!(
-            pick,
-            select_anchors_stratified(&rev_rows, &cid, &score, &pq, &apex, 6),
-            "selection must be independent of input row order"
-        );
-
-        // Regression for uneven inner_len / strata (inner=5, budget=4, strata=3).
-        let small: Vec<usize> = (0..7).collect();
-        let small_pick = select_anchors_stratified(&small, &cid, &score, &pq, &apex, 6);
-        assert_eq!(small_pick.len(), 6);
-        assert!(small_pick.contains(&0));
-        assert!(small_pick.contains(&6));
-        assert!(small_pick.windows(2).all(|w| cid[w[0]] <= cid[w[1]]));
-    }
-
-    #[test]
-    fn write_search_anchors_capped_respects_min_seed_floor() {
-        let d = tmp("capped_floor");
-        let s = format!("{d}/scored.parquet");
-        let total = MAX_REFIT_ANCHORS + 50;
-        type ScoredRow<'a> = (u32, &'a str, i32, u32, &'a str, f64, f64, f64);
-        let rows: Vec<ScoredRow<'_>> = (0..total)
-            .map(|i| {
-                (
-                    i as u32,
-                    "PEPTIDEK",
-                    2,
-                    i as u32,
-                    "target",
-                    (i % 100) as f64,
-                    0.001,
-                    i as f64 * 0.1,
-                )
-            })
-            .collect();
-        scored(&s, &rows);
-
-        let out_cap = format!("{d}/anchors_cap.parquet");
-        let (t_cap, before_cap) =
-            write_search_anchors_capped(&s, 0.01, Some(MAX_REFIT_ANCHORS.max(500)), &out_cap)
-                .unwrap();
-        assert_eq!(t_cap.rows, MAX_REFIT_ANCHORS);
-        assert_eq!(t_cap.base_peptides, MAX_REFIT_ANCHORS);
-        assert_eq!(before_cap, total);
-
-        let out_cap2 = format!("{d}/anchors_cap2.parquet");
-        write_search_anchors_capped(&s, 0.01, Some(MAX_REFIT_ANCHORS.max(500)), &out_cap2).unwrap();
-        assert_eq!(
-            std::fs::read(&out_cap).unwrap(),
-            std::fs::read(&out_cap2).unwrap()
-        );
-
-        let need = MAX_REFIT_ANCHORS + 20;
-        let out_floor = format!("{d}/anchors_floor.parquet");
-        let (t_floor, before_floor) =
-            write_search_anchors_capped(&s, 0.01, Some(MAX_REFIT_ANCHORS.max(need)), &out_floor)
-                .unwrap();
-        assert_eq!(t_floor.rows, need);
-        assert_eq!(t_floor.base_peptides, need);
-        assert_eq!(before_floor, total);
-
-        let out_all = format!("{d}/anchors_all.parquet");
-        let t_all = write_search_anchors(&s, 0.01, &out_all).unwrap();
-        assert_eq!(t_all.rows, total);
-        std::fs::remove_dir_all(&d).ok();
-    }
-
-    #[test]
     fn write_search_anchors_streaming_multi_batch_matches_reference_byte_for_byte() {
         let d = tmp("stream_ref");
         let s_dict = format!("{d}/scored_dict.parquet");
@@ -1933,7 +1692,7 @@ mod tests {
         write_scored_fixture(&s_plain, false);
 
         // Reference implementation matching pre-streaming `Table::read_cols` behavior.
-        let ref_write = |scored: &str, q: f64, max_anchors: Option<usize>, out: &str| {
+        let ref_write = |scored: &str, q: f64, out: &str| {
             let t = Table::read_cols(
                 scored,
                 &[
@@ -1970,12 +1729,7 @@ mod tests {
                     }
                 }
             }
-            let all_rows: Vec<usize> = best.values().copied().collect();
-            let before = all_rows.len();
-            let rows = match max_anchors {
-                Some(cap) => select_anchors_stratified(&all_rows, &cid, &score, &pq, &apex, cap),
-                None => all_rows,
-            };
+            let rows: Vec<usize> = best.values().copied().collect();
             let pf = t.str("peptidoform").unwrap();
             let ch = t.i32("charge").unwrap();
             let bs = t.u32("base_peptide_id").unwrap();
@@ -2010,22 +1764,20 @@ mod tests {
                 ],
             )
             .unwrap();
-            (
-                AnchorTable {
-                    rows: rows.len(),
-                    base_peptides: distinct,
-                },
-                before,
-            )
+            AnchorTable {
+                rows: rows.len(),
+                base_peptides: distinct,
+            }
         };
 
-        for (tag, cap) in [("uncapped", None), ("capped", Some(500))] {
+        {
+            let tag = "uncapped";
             let ref_out = format!("{d}/ref_{tag}.parquet");
             let dict_out = format!("{d}/dict_{tag}.parquet");
             let plain_out = format!("{d}/plain_{tag}.parquet");
-            let want = ref_write(&s_dict, 0.01, cap, &ref_out);
-            let got_dict = write_search_anchors_capped(&s_dict, 0.01, cap, &dict_out).unwrap();
-            let got_plain = write_search_anchors_capped(&s_plain, 0.01, cap, &plain_out).unwrap();
+            let want = ref_write(&s_dict, 0.01, &ref_out);
+            let got_dict = write_search_anchors(&s_dict, 0.01, &dict_out).unwrap();
+            let got_plain = write_search_anchors(&s_plain, 0.01, &plain_out).unwrap();
             assert_eq!(got_dict, want, "{tag} dict summary");
             assert_eq!(got_plain, want, "{tag} plain summary");
             let ref_bytes = std::fs::read(&ref_out).unwrap();
