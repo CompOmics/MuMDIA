@@ -113,15 +113,20 @@ pub fn modifications() -> &'static [Modification] {
 pub fn unimod_mass(name: &str) -> Option<f64> {
     static BY_NAME: std::sync::OnceLock<std::collections::BTreeMap<&'static str, f64>> =
         std::sync::OnceLock::new();
-    BY_NAME
-        .get_or_init(|| {
-            modifications()
-                .iter()
-                .map(|m| (m.name.as_str(), m.mass))
-                .collect()
-        })
-        .get(name)
-        .copied()
+    let map = BY_NAME.get_or_init(|| {
+        modifications()
+            .iter()
+            .map(|m| (m.name.as_str(), m.mass))
+            .collect()
+    });
+    // Legacy spelling of UniMod:351 (`Trp->Kynurenin`), kept so libraries written before the
+    // PSI-MS rename still parse.
+    let key = if name == "Kynurenine" {
+        "Trp->Kynurenin"
+    } else {
+        name
+    };
+    map.get(key).copied()
 }
 
 /// Ion series MuMDIA scores in the MVP (b and y, docs/18_findings_and_decisions.md).
@@ -998,6 +1003,8 @@ mod tests {
             assert_eq!(unimod_mass(name), Some(mass), "{name}");
         }
         assert_eq!(unimod_mass("NotAModification"), None);
+        // Legacy spelling of UniMod:351 still resolves to Trp->Kynurenin (+3.994915).
+        assert_eq!(unimod_mass("Kynurenine"), unimod_mass("Trp->Kynurenin"));
     }
 
     #[test]
@@ -1044,6 +1051,7 @@ mod tests {
         const O: f64 = 15.994_914_63;
         const S: f64 = 31.972_070_7;
         const P: f64 = 30.973_762;
+        const I: f64 = 126.904_473;
         let comp = |c: f64, h: f64, n: f64, o: f64, s: f64, p: f64| {
             c * C + h * H + n * N + o * O + s * S + p * P
         };
@@ -1056,14 +1064,20 @@ mod tests {
             ("Oxidation", comp(0., 0., 0., 1., 0., 0.)),
             ("Dioxidation", comp(0., 0., 0., 2., 0., 0.)),
             ("Trioxidation", comp(0., 0., 0., 3., 0., 0.)),
-            ("Kynurenine", comp(-1., 0., 0., 1., 0., 0.)),
+            ("Trp->Kynurenin", comp(-1., 0., 0., 1., 0., 0.)),
             ("Deamidated", comp(0., -1., -1., 1., 0., 0.)),
+            ("Ammonia-loss", comp(0., -3., -1., 0., 0., 0.)),
+            ("Gln->pyro-Glu", comp(0., -3., -1., 0., 0., 0.)),
+            ("Deoxy", comp(0., 0., 0., -1., 0., 0.)),
+            ("Iodo", comp(0., -1., 0., 0., 0., 0.) + I),
+            ("methylol", comp(1., 2., 0., 1., 0., 0.)),
             ("Carbamyl", comp(1., 1., 1., 1., 0., 0.)),
             ("Nitro", comp(0., -1., 1., 2., 0., 0.)),
             ("Cysteinyl", comp(3., 5., 1., 2., 1., 0.)),
             ("HCysteinyl", comp(4., 7., 1., 2., 1., 0.)),
             ("Glutathione", comp(10., 15., 3., 6., 1., 0.)),
             ("Phospho", comp(0., 1., 0., 3., 0., 1.)),
+            ("pyrophospho", comp(0., 2., 0., 6., 0., 2.)),
             ("Sulfo", comp(0., 0., 0., 3., 1., 0.)),
             ("Acetyl", comp(2., 2., 0., 1., 0., 0.)),
             ("Formyl", comp(1., 0., 0., 1., 0., 0.)),
@@ -1075,6 +1089,7 @@ mod tests {
             ("HCysThiolactone", comp(4., 7., 1., 1., 1., 0.)),
             ("Methyl", comp(1., 2., 0., 0., 0., 0.)),
             ("Dimethyl", comp(2., 4., 0., 0., 0., 0.)),
+            ("Ethyl", comp(2., 4., 0., 0., 0., 0.)),
             ("Trimethyl", comp(3., 6., 0., 0., 0., 0.)),
             ("GlyGly", comp(4., 6., 2., 2., 0., 0.)),
             ("HexNAc", comp(8., 13., 1., 5., 0., 0.)),
@@ -1084,6 +1099,7 @@ mod tests {
             ("GeranylGeranyl", comp(20., 32., 0., 0., 0., 0.)),
             ("Hydroxyfarnesyl", comp(15., 24., 0., 1., 0., 0.)),
             ("Biotin", comp(10., 14., 2., 2., 1., 0.)),
+            ("BITC", comp(8., 7., 1., 0., 1., 0.)),
         ];
         let cat = modifications();
         assert_eq!(
