@@ -1145,10 +1145,9 @@ instead, before extract; under `run-experiment` that ends the experiment. Neithe
 a grouped run (`groups.window_groups > 1`), whose anchors are read from the seed with no
 library row: its unbounded windows are governed by `groups.allow_unbounded_rt`.
 
-The default is `auto`: `library` on a run whose spectra carry per-peak 1/K0 (its seed
-records `observed_im`), `unbounded` otherwise. A run without 1/K0 therefore writes every
-artifact byte for byte as before, and the key and its widths are omitted from the canonical
-configuration at their defaults. The explicit `unbounded`, `library` and `refuse` behave as
+The default is `auto`: `library` on every run since 0.23.0 (before, only on a run whose
+spectra carry per-peak 1/K0, and `unbounded` otherwise). The key and its widths are omitted
+from the canonical configuration at their defaults. The explicit `unbounded`, `library` and `refuse` behave as
 they did when the key was opt-in. `cal.json` `rt_fallback.fallback_windows` records the
 setting (`auto` or `library`) that resolved to the library window. `library` only changes runs
 that have no RT calibration or no 1/K0 calibration.
@@ -1730,7 +1729,7 @@ though the enum variant still exists.
 | `min_seed_for_calibration` | `50` | Minimum anchors to (a) use LOESS instead of linear (rt_im_train.rs:135) and (b) trust the residual window instead of the fixed fallback (via `min_anchors = max(this, 2)`, rt_im_train.rs:157). |
 | `loess_span` | `0.3` | LOESS local-fit fraction; passed as `span` to `Loess::fit` (rt_im_train.rs:137). Fraction of anchors in each local window. |
 | `fallback_rt_window_s` | `120.0` | Fixed half-window (seconds) when anchors are too few (`WindowPlan::Fixed`, rt_im_train.rs:168-175); also the upper clamp for adaptive bin widths (rt_im_train.rs:211). |
-| `fallback_windows` | `auto` | What a run without a calibration gets (section 4i). `auto`: `library` on spectra with 1/K0, `unbounded` otherwise. `unbounded`: fewer than two RT anchors search the whole gradient and a 4D run without an IM calibration has no 1/K0 window, as before. `library`: the library-range RT window (`calibration_status` `fallback_library`) and the library's 1/K0 plus or minus `fallback_im_window`. `refuse`: fewer than two RT anchors fail the run at `rt-im-train`. Not applied to grouped runs. Omitted from the canonical configuration at the default. |
+| `fallback_windows` | `auto` | What a run without a calibration gets (section 4i). `auto`: `library` (since 0.23.0 on every run; before, `unbounded` without 1/K0). `unbounded`: fewer than two RT anchors search the whole gradient and a 4D run without an IM calibration has no 1/K0 window, as before. `library`: the library-range RT window (`calibration_status` `fallback_library`) and the library's 1/K0 plus or minus `fallback_im_window`. `refuse`: fewer than two RT anchors fail the run at `rt-im-train`. Not applied to grouped runs. Omitted from the canonical configuration at the default. |
 | `fallback_rt_gradient_fraction` | `0.25` | Under `fallback_windows = library`: the RT half-width as a fraction of the seed's observed RT span (1st to 99th percentile). In (0, 1]. Omitted from the canonical configuration at the default. |
 | `fallback_im_window` | `0.07` | Under `fallback_windows = library`: the 1/K0 half-width around the library's `predicted_im`, V s cm^-2. Omitted from the canonical configuration at the default. |
 | `finetune_deeplc` | `false` | Enable the DeepLC multitask fine-tune pre-step in `run` (run.rs:265). Requires `predict_frag.deeplc_python` (preflight, run.rs:62-67). On one measured run it was not needed per file once the library iRT had been fine-tuned once: the per-run LOESS reached the same residuals for much less wall clock (see the fine-tune section for the scope of that measurement). |
