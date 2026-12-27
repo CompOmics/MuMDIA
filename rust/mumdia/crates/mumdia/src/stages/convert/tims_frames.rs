@@ -19,7 +19,6 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
-use rayon::prelude::*;
 use timsrust::{Frame, MSLevel, QuadrupoleSettings};
 
 use super::RawTdf;
@@ -1174,29 +1173,26 @@ pub(crate) fn raw_of_spectra(spectra: &str) -> Result<String> {
     }
 }
 
-/// The frame index of a `.d`, from the frame headers alone (RT, MS level, quad settings):
-/// the MS1 and MS2 frames in RT order, with their retention times.
-pub(crate) struct FrameIndex {
-    pub(crate) heads: Vec<Frame>,
+/// MS1 and MS2 frames in RT order. Headers are borrowed from the reader in physical frame order.
+pub(crate) struct FrameIndex<'a> {
+    pub(crate) heads: Vec<&'a Frame>,
     pub(crate) ms1: Vec<usize>,
     pub(crate) ms1_rt: Vec<f64>,
     pub(crate) ms2: Vec<usize>,
     pub(crate) ms2_rt: Vec<f64>,
 }
 
-impl FrameIndex {
+impl<'a> FrameIndex<'a> {
     /// Refused when the MS1 or the MS2 frames are missing or out of RT order.
-    pub(crate) fn read(raw: &RawTdf, path: &str) -> Result<FrameIndex> {
-        let heads: Vec<Frame> = (0..raw.reader.len())
-            .into_par_iter()
-            .map(|i| {
-                raw.reader
-                    .get_frame_without_coordinates(i)
-                    .map_err(|e| anyhow!("{path}: frame header {i}: {e}"))
-            })
-            .collect::<Result<_>>()?;
+    pub(crate) fn read(raw: &'a RawTdf, path: &str) -> Result<Self> {
+        let mut heads = Vec::with_capacity(raw.reader.len());
         let (mut ms1, mut ms1_rt, mut ms2, mut ms2_rt) = (vec![], vec![], vec![], vec![]);
-        for (i, f) in heads.iter().enumerate() {
+        for i in 0..raw.reader.len() {
+            let f = raw
+                .reader
+                .frame_header(i)
+                .map_err(|e| anyhow!("{path}: frame header {i}: {e}"))?;
+            heads.push(f);
             match f.ms_level {
                 MSLevel::MS1 => {
                     ms1.push(i);
@@ -1213,7 +1209,7 @@ impl FrameIndex {
         if ms1.is_empty() || ms2.is_empty() || !ascending(&ms1_rt) || !ascending(&ms2_rt) {
             bail!("{path}: frames are not in RT order, or MS1/MS2 frames are missing");
         }
-        Ok(FrameIndex {
+        Ok(Self {
             heads,
             ms1,
             ms1_rt,

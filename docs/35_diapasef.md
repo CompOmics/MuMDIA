@@ -457,6 +457,8 @@ its place in the diaPASEF work and its measurements.
 
 ### What it does
 
+Retrace and `mumdia mobilogram` build their MS1 and MS2 indexes in one pass over the physical frame headers. Both borrow the headers from the open reader, so indexing requires no header copies or peak decoding.
+
 - Every fragment trace point becomes the sum of the raw events in the grid point's frame, in
   the quad slots whose isolation window holds the precursor, within the learned fragment
   tolerance of the calibrated fragment m/z and inside `apex_im +/- retrace.im_half_width`
