@@ -274,6 +274,70 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-27
+
+A minor release about speed and memory. The engine, the Python workers and the desktop
+application were reworked to hold less in memory and to repeat less work, so most searches need
+less memory and less CPU time and find the same identifications, and the desktop application stays
+responsive while it probes files and follows a run. Three behaviours change: a run whose seed
+search finds no retention-time anchors is now searched in windows taken from the library on every
+instrument, not only on timsTOF; the timsTOF reader stores 1/K0 at 16-bit precision; and the
+retention-time bootstrap search trains its rescorer on fewer rows. Eight UniMod modifications are
+added to the catalogue. Outputs are not byte-identical to 0.22.0. Each entry names the key that
+restores its previous behaviour where one exists.
+
+### Changed
+
+- **Lower memory and CPU time across the pipeline (#484, #485, #486, #487, #488).** Streaming
+  Parquet reads and writes in place of whole-table loads; bounded buffers and pools shared between
+  stages; a 16-byte fragment record; parallel BLAKE3 hashing; positional reads of timsTOF `.tdf`
+  files in place of memory maps (the vendored `timsrust` now forbids `unsafe` code); bounded
+  prefiltering and handoff in rescore without a full unfiltered matrix, so `native_tda` peaks at
+  the size of the feature matrix whatever the number of folds; streaming library builders in
+  `scripts/` that sort through bounded external buckets. Measured over the benchmark suite (196
+  searches, each on the same host as its 0.22.0 search, one seed, on the merge of #488): median
+  process-tree peak -22% (10th percentile -33%, 90th 0%), median largest process -23%, total CPU
+  time -4.6% (median per search -10%), precursors per run at `run_psm_q` 1% median -0.1% over 187
+  searches, median species-weighted |log2 error| +0.001 over 46 searches, entrapment FDP unchanged.
+- **Library windows for a run without seed anchors on every instrument (#485).**
+  `rt_im_train.fallback_windows = "auto"` now resolves to `library` on spectra without 1/K0 as well,
+  so a run whose seed finds fewer than two retention-time anchors is searched in windows around the
+  library's retention times instead of over the whole gradient. It was not measured on its own.
+  `"unbounded"` restores the previous behaviour on such runs.
+- **1/K0 at 16-bit precision in the timsTOF reader (#487).** The native diaPASEF reader stores each
+  peak's 1/K0 quantised to 16 bits, within 2e-5 V·s/cm² of the full value.
+- **Lighter rescore in the retention-time bootstrap search (#488).** The bootstrap search's
+  `nn_torch` rescore trains on at most 32,000 rows with one seed, and on a bulk run (seed anchors at
+  or above `rt_im_train.multihead_search_below`) also on the compact feature list and at most six
+  iterations. The final rescore is unchanged.
+- **UniMod:351 carries its PSI-MS name `Trp->Kynurenin` (#467).** The catalogue called it
+  `Kynurenine`, which DeepLC and `psm_utils` resolved to a different mass. Libraries that write
+  `Kynurenine` still load.
+- **Desktop application (#484).** Polling stops at completion and backs off after repeated errors,
+  background probes are cached, coalesced and time-limited, blocking commands run off the interface
+  thread, free disk space is read natively on Windows, and ZT Scan detection probes the selected
+  files in one batch.
+
+### Added
+
+- **`groups.window_groups = "auto"` (#485).** Opt-in; the default stays `1`. `run` and
+  `run-experiment` pick a band count from the library size and the available memory, and fall back
+  to `1`, with the reason, for ion-mobility or ZT Scan input and for settings that need a single
+  band. A search without 1/K0 on an imported library of more than 30 million precursors at
+  `window_groups = 1` logs a warning that suggests `"auto"` when it would split the library.
+- **`--profile diapasef` (#485)**, next to `dia`.
+- **`mumdia peak-census --isolation-only` (#487).** Reads only the isolation census and accepts
+  several `--mzml`; the desktop application uses it to probe many files at once.
+- **Eight UniMod modifications (#467):** Ammonia-loss (UniMod:385), Gln->pyro-Glu (28), Deoxy
+  (447), Iodo (129), methylol (1875), pyrophospho (898), Ethyl (280) and BITC (978), in
+  `modifications.json` and `scripts/_unimod.py`.
+
+### Fixed
+
+- **Multi-head shard prediction no longer overflows on extreme extrapolations (#486).**
+  `scripts/mh_shard_predict.py` clamps predictions to the output range in float64 before casting
+  to float32.
+
 ## [0.22.0] - 2026-12-24
 
 A minor release that changes the second pass and the quantification of multi-run experiments.
