@@ -295,7 +295,7 @@ than a number. Both are recorded in every run's `manifest.json`.
   `memory_budget_gib = 0` still turns the bound off. Every table is the same byte for byte at
   any hit budget. A search whose batches pass the automatic budget now walks some windows' peaks
   more than once. Against a library of 309 million precursors the stage's peak memory fell from
-  450 to 82 GiB and its time by more than half; an ordinary diaPASEF run did not change.
+  428 to 82 GiB and its time from 17 to 9 minutes; an ordinary diaPASEF run did not change.
 - `search-seed` searches isolation windows of more than 524,288 candidates in blocks of
   candidates on every thread, instead of one window at a time over one index, and
   `run-experiment` then builds no whole-library index. Non-specific searches of hundreds of
