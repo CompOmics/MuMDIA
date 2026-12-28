@@ -164,7 +164,7 @@ impl SeedLibrary {
     ///
     /// `isolation_windows` are the `isolation_windows.parquet` tables of the runs this library
     /// is for. When the typical window of every run is wide enough to be searched in candidate
-    /// blocks ([`probe_wide_windows`]), no seed reads the whole-library index and it is
+    /// blocks (`probe_wide_windows`), no seed reads the whole-library index and it is
     /// not built. Empty (runs unknown) builds it.
     pub fn load(
         precursors: &str,
