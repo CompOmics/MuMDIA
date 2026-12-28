@@ -3038,6 +3038,20 @@ pub struct TableFile {
     /// whether or not the file carries one. Without this a file that has none looked like
     /// a footer still to be read, and every [`TableFile::batches_selected`] read it again.
     offset_index_tried: bool,
+    /// Shared lazy cache of this file's offset-indexed footer, cloned by `Arc` into every
+    /// span and part derived from the handle so [`TableFile::row_parts`] and
+    /// [`TableFile::batches_selected`] parse the offset index from disk at most once per
+    /// opened file instead of retaining one full footer copy per span.
+    offset_index_cache: Arc<std::sync::Mutex<OffsetIndexCache>>,
+}
+
+/// Shared lazy state of the offset-indexed footer for one opened file.
+#[derive(Default)]
+enum OffsetIndexCache {
+    #[default]
+    Unloaded,
+    Loaded(ArrowReaderMetadata),
+    Absent,
 }
 
 /// A contiguous row span of a parquet file: the row groups that cover it, in file order,
@@ -3140,6 +3154,7 @@ impl TableFile {
             meta,
             selection: None,
             offset_index_tried: false,
+            offset_index_cache: Arc::new(std::sync::Mutex::new(OffsetIndexCache::Unloaded)),
         })
     }
 
@@ -3240,6 +3255,7 @@ impl TableFile {
                 skip_after,
             }),
             offset_index_tried: indexed,
+            offset_index_cache: Arc::clone(&self.offset_index_cache),
         })
     }
 
@@ -3301,19 +3317,11 @@ impl TableFile {
             }
             start += rows;
         }
-        // The offset index is read only when some covered group is worth splitting.
+        // The offset index is read at most once per opened file (shared across spans via
+        // `offset_index_cache`), and only when some covered group is worth splitting.
         let needs_split = segs.iter().any(|&(_, s, e)| e - s > target);
         let indexed: Option<ArrowReaderMetadata> = if needs_split {
-            let file = std::fs::File::open(&self.path)
-                .with_context(|| format!("opening {}", self.path))?;
-            let m = load_meta(
-                &file,
-                ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional),
-            )
-            .with_context(|| format!("reading parquet offset index {}", self.path))?;
-            // Same options as `open` apart from the index, so the Arrow schema is the one
-            // this handle already has.
-            Some(m)
+            self.get_or_load_offset_index()?
         } else {
             None
         };
@@ -3672,16 +3680,9 @@ impl TableFile {
                 self.nrows
             );
         }
-        let indexed = self
-            .meta
-            .metadata()
-            .page_index()
-            .is_some_and(|p| p.has_offset_indexes());
-        let meta = if indexed || self.offset_index_tried {
-            self.meta.clone()
-        } else {
-            self.load_offset_index()?
-        };
+        let meta = self
+            .get_or_load_offset_index()?
+            .unwrap_or_else(|| self.meta.clone());
         let mut spec = self.read_spec(columns, batch_size)?;
         spec.meta = meta;
         spec.runs = Some(runs.to_vec());
@@ -3699,9 +3700,48 @@ impl TableFile {
         .with_context(|| format!("reading parquet offset index {}", self.path))
     }
 
+    /// Return this file's offset-indexed footer if present, loading it from disk at most once
+    /// across `self` and all spans/parts cloned from it. Returns `Ok(None)` when the file has
+    /// no offset index (without retaining a duplicate unindexed footer).
+    fn get_or_load_offset_index(&self) -> Result<Option<ArrowReaderMetadata>> {
+        if self
+            .meta
+            .metadata()
+            .page_index()
+            .is_some_and(|p| p.has_offset_indexes())
+        {
+            return Ok(Some(self.meta.clone()));
+        }
+        let mut guard = self
+            .offset_index_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            OffsetIndexCache::Loaded(m) => return Ok(Some(m.clone())),
+            OffsetIndexCache::Absent => return Ok(None),
+            OffsetIndexCache::Unloaded => {}
+        }
+        if self.offset_index_tried {
+            *guard = OffsetIndexCache::Absent;
+            return Ok(None);
+        }
+        let m = self.load_offset_index()?;
+        if m.metadata()
+            .page_index()
+            .is_some_and(|p| p.has_offset_indexes())
+        {
+            *guard = OffsetIndexCache::Loaded(m.clone());
+            Ok(Some(m))
+        } else {
+            *guard = OffsetIndexCache::Absent;
+            Ok(None)
+        }
+    }
+
     /// This whole-file handle with the footer's offset index loaded, read once: spans taken
-    /// from it share it, so [`TableFile::batches_selected`] on many spans does not read the
-    /// footer again for each. Reads the same rows and values as this handle.
+    /// from it share it, so [`TableFile::batches_selected`] and [`TableFile::row_parts`] on
+    /// many spans do not read the footer again for each. Reads the same rows and values as
+    /// this handle.
     pub fn with_offset_index(&self) -> Result<TableFile> {
         if self.selection.is_some() {
             anyhow::bail!(
@@ -3709,13 +3749,17 @@ impl TableFile {
                 self.path
             );
         }
+        let meta = self
+            .get_or_load_offset_index()?
+            .unwrap_or_else(|| self.meta.clone());
         Ok(TableFile {
             path: self.path.clone(),
             schema: self.schema.clone(),
             nrows: self.nrows,
-            meta: self.load_offset_index()?,
+            meta,
             selection: None,
             offset_index_tried: true,
+            offset_index_cache: Arc::clone(&self.offset_index_cache),
         })
     }
 

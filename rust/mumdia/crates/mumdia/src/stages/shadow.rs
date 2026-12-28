@@ -886,6 +886,46 @@ fn read_fragments(path: &str, need_cids: &[u32], need_bits: &CidBitset) -> Resul
     read_fragments_with_par_threshold(path, need_cids, need_bits, 1 << 20)
 }
 
+/// Pack ordered `parts` into at most `max_buckets` contiguous, order-preserving worker
+/// buckets balanced by row count. Keeps concurrent Parquet readers bounded even when
+/// row-group pruning yields thousands of disjoint small spans.
+fn pack_ordered_buckets(parts: Vec<TableFile>, max_buckets: usize) -> Vec<Vec<TableFile>> {
+    let max_buckets = max_buckets.max(1);
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    if max_buckets == 1 {
+        return vec![parts];
+    }
+    if parts.len() <= max_buckets {
+        return parts.into_iter().map(|p| vec![p]).collect();
+    }
+    let mut remaining_rows: usize = parts.iter().map(|p| p.nrows).sum();
+    let mut buckets: Vec<Vec<TableFile>> = Vec::with_capacity(max_buckets);
+    let mut cur: Vec<TableFile> = Vec::new();
+    let mut cur_rows = 0usize;
+    for part in parts {
+        let r = part.nrows;
+        let rem_buckets = max_buckets - buckets.len();
+        if !cur.is_empty() && rem_buckets > 1 {
+            let bucket_target = remaining_rows.div_ceil(rem_buckets).max(1);
+            if cur_rows >= bucket_target
+                || (cur_rows + r > bucket_target && cur_rows.saturating_mul(2) >= bucket_target)
+            {
+                buckets.push(std::mem::take(&mut cur));
+                remaining_rows = remaining_rows.saturating_sub(cur_rows);
+                cur_rows = 0;
+            }
+        }
+        cur_rows += r;
+        cur.push(part);
+    }
+    if !cur.is_empty() {
+        buckets.push(cur);
+    }
+    buckets
+}
+
 fn read_fragments_with_par_threshold(
     path: &str,
     need_cids: &[u32],
@@ -914,19 +954,26 @@ fn read_fragments_with_par_threshold(
     }
     let span_rows: usize = spans.iter().map(|&(_, r)| r).sum();
     let split = span_rows >= par_threshold && rayon::current_num_threads() > 1;
-    let max_parts = rayon::current_num_threads().clamp(1, 8);
+    let max_parts = if split {
+        rayon::current_num_threads().clamp(1, 8)
+    } else {
+        1
+    };
+    let target_rows = span_rows.div_ceil(max_parts).max(1);
     let mut parts: Vec<TableFile> = Vec::new();
     for &(first, nrows) in &spans {
         let sub = t.span(first, nrows)?;
-        if split {
-            parts.extend(sub.row_parts(max_parts)?);
+        if split && nrows > target_rows {
+            let k = nrows.div_ceil(target_rows).clamp(1, max_parts);
+            parts.extend(sub.row_parts(k)?);
         } else {
             parts.push(sub);
         }
     }
-    let decoded: Vec<PartFrags> = parts
+    let buckets = pack_ordered_buckets(parts, max_parts);
+    let decoded: Vec<PartFrags> = buckets
         .par_iter()
-        .map(|part| -> Result<PartFrags> {
+        .map(|bucket| -> Result<PartFrags> {
             let mut cids: Vec<u32> = Vec::new();
             let mut offs: Vec<usize> = vec![0];
             let mut mz = if is_f32 {
@@ -937,91 +984,93 @@ fn read_fragments_with_par_threshold(
             let mut monotonic = true;
             let mut prev_cid: Option<(u32, bool)> = None;
             let mut last_kept_cid: Option<u32> = None;
-            part.for_each_batch(Some(&["candidate_id", "mz"]), 1 << 20, |b| {
-                let ci = b.schema().index_of("candidate_id")?;
-                let mi = b.schema().index_of("mz")?;
-                let cid = b
-                    .column(ci)
-                    .as_any()
-                    .downcast_ref::<UInt32Array>()
-                    .context("shadow: lib_fragments.candidate_id is not u32")?;
-                let mzc = b.column(mi);
-                match &mut mz {
-                    FragMz::F32(dst) => {
-                        let a = mzc
-                            .as_any()
-                            .downcast_ref::<Float32Array>()
-                            .context("shadow: lib_fragments.mz is not f32")?;
-                        let vals = a.values();
-                        for (i, &c) in cid.values().iter().enumerate() {
-                            let keep = match prev_cid {
-                                Some((pc, pk)) if pc == c => pk,
-                                _ => {
-                                    let k = need_bits.contains(c);
-                                    prev_cid = Some((c, k));
-                                    k
-                                }
-                            };
-                            if !keep {
-                                continue;
-                            }
-                            match last_kept_cid {
-                                Some(lc) if lc == c => {}
-                                Some(lc) => {
-                                    if c < lc {
-                                        monotonic = false;
+            for part in bucket {
+                part.for_each_batch(Some(&["candidate_id", "mz"]), 1 << 20, |b| {
+                    let ci = b.schema().index_of("candidate_id")?;
+                    let mi = b.schema().index_of("mz")?;
+                    let cid = b
+                        .column(ci)
+                        .as_any()
+                        .downcast_ref::<UInt32Array>()
+                        .context("shadow: lib_fragments.candidate_id is not u32")?;
+                    let mzc = b.column(mi);
+                    match &mut mz {
+                        FragMz::F32(dst) => {
+                            let a = mzc
+                                .as_any()
+                                .downcast_ref::<Float32Array>()
+                                .context("shadow: lib_fragments.mz is not f32")?;
+                            let vals = a.values();
+                            for (i, &c) in cid.values().iter().enumerate() {
+                                let keep = match prev_cid {
+                                    Some((pc, pk)) if pc == c => pk,
+                                    _ => {
+                                        let k = need_bits.contains(c);
+                                        prev_cid = Some((c, k));
+                                        k
                                     }
-                                    offs.push(dst.len());
-                                    cids.push(c);
-                                    last_kept_cid = Some(c);
+                                };
+                                if !keep {
+                                    continue;
                                 }
-                                None => {
-                                    cids.push(c);
-                                    last_kept_cid = Some(c);
+                                match last_kept_cid {
+                                    Some(lc) if lc == c => {}
+                                    Some(lc) => {
+                                        if c < lc {
+                                            monotonic = false;
+                                        }
+                                        offs.push(dst.len());
+                                        cids.push(c);
+                                        last_kept_cid = Some(c);
+                                    }
+                                    None => {
+                                        cids.push(c);
+                                        last_kept_cid = Some(c);
+                                    }
                                 }
+                                dst.push(vals[i]);
                             }
-                            dst.push(vals[i]);
+                        }
+                        FragMz::F64(dst) => {
+                            let a = mzc
+                                .as_any()
+                                .downcast_ref::<Float64Array>()
+                                .context("shadow: lib_fragments.mz is not f64")?;
+                            let vals = a.values();
+                            for (i, &c) in cid.values().iter().enumerate() {
+                                let keep = match prev_cid {
+                                    Some((pc, pk)) if pc == c => pk,
+                                    _ => {
+                                        let k = need_bits.contains(c);
+                                        prev_cid = Some((c, k));
+                                        k
+                                    }
+                                };
+                                if !keep {
+                                    continue;
+                                }
+                                match last_kept_cid {
+                                    Some(lc) if lc == c => {}
+                                    Some(lc) => {
+                                        if c < lc {
+                                            monotonic = false;
+                                        }
+                                        offs.push(dst.len());
+                                        cids.push(c);
+                                        last_kept_cid = Some(c);
+                                    }
+                                    None => {
+                                        cids.push(c);
+                                        last_kept_cid = Some(c);
+                                    }
+                                }
+                                dst.push(vals[i]);
+                            }
                         }
                     }
-                    FragMz::F64(dst) => {
-                        let a = mzc
-                            .as_any()
-                            .downcast_ref::<Float64Array>()
-                            .context("shadow: lib_fragments.mz is not f64")?;
-                        let vals = a.values();
-                        for (i, &c) in cid.values().iter().enumerate() {
-                            let keep = match prev_cid {
-                                Some((pc, pk)) if pc == c => pk,
-                                _ => {
-                                    let k = need_bits.contains(c);
-                                    prev_cid = Some((c, k));
-                                    k
-                                }
-                            };
-                            if !keep {
-                                continue;
-                            }
-                            match last_kept_cid {
-                                Some(lc) if lc == c => {}
-                                Some(lc) => {
-                                    if c < lc {
-                                        monotonic = false;
-                                    }
-                                    offs.push(dst.len());
-                                    cids.push(c);
-                                    last_kept_cid = Some(c);
-                                }
-                                None => {
-                                    cids.push(c);
-                                    last_kept_cid = Some(c);
-                                }
-                            }
-                            dst.push(vals[i]);
-                        }
-                    }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                })?;
+            }
             if !cids.is_empty() {
                 offs.push(mz.len());
             }
@@ -3197,6 +3246,71 @@ mod tests {
         assert_eq!(collect(&s_wide, 1), vec![111.0]);
         assert_eq!(collect(&s_wide, (1u32 << 28) + 2), vec![333.0]);
         assert!(s_wide.get(2).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_fragments_many_disjoint_indexed_spans_bounds_buckets_and_preserves_order() {
+        use mumdia_io::table::{Col, TableWriter};
+        let dir = std::env::temp_dir().join(format!(
+            "mumdia_shadow_disjoint_spans_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 32 small row groups written with offset indexes (mirroring `sub-library` fragments);
+        // requesting every other row group yields 16 disjoint single-RG spans.
+        let n_groups = 32u32;
+        let rows_per_group = 4usize;
+        let mut cids = Vec::with_capacity(n_groups as usize * rows_per_group);
+        let mut mzs = Vec::with_capacity(n_groups as usize * rows_per_group);
+        for g in 0..n_groups {
+            for k in 0..rows_per_group {
+                cids.push(g * 10);
+                mzs.push(100.0 + f64::from(g) * 10.0 + k as f64 * 0.25);
+            }
+        }
+        let path = dir.join("frags_many_rgs.parquet").display().to_string();
+        let mut w = TableWriter::new(&path).with_row_group_rows(rows_per_group);
+        w.write_cols(vec![
+            Col::U32("candidate_id".into(), cids),
+            Col::F64("mz".into(), mzs),
+        ])
+        .unwrap();
+        w.close().unwrap();
+
+        let need: Vec<u32> = (0..n_groups).step_by(2).map(|g| g * 10).collect();
+        let bits = CidBitset::from_sorted(&need);
+        let tf = TableFile::open(&path).unwrap();
+        let spans = candidate_row_group_spans(&tf, &need);
+        assert_eq!(spans.len(), 16, "expected 16 disjoint spans: {spans:?}");
+
+        let span_handles: Vec<TableFile> = spans
+            .iter()
+            .map(|&(first, nrows)| tf.span(first, nrows).unwrap())
+            .collect();
+        let buckets = pack_ordered_buckets(span_handles, 4);
+        assert_eq!(buckets.len(), 4);
+        let total_rows: usize = buckets.iter().flat_map(|b| b.iter()).map(|p| p.nrows).sum();
+        assert_eq!(total_rows, 16 * rows_per_group);
+
+        let store = read_fragments_with_par_threshold(&path, &need, &bits, 8).unwrap();
+        for g in 0..n_groups {
+            let cid = g * 10;
+            if g % 2 == 0 {
+                let s = store.get(cid).expect("kept cid must be present");
+                let got: Vec<f64> = (0..s.len()).map(|i| s.get_f64(i)).collect();
+                let want: Vec<f64> = (0..rows_per_group)
+                    .map(|k| 100.0 + f64::from(g) * 10.0 + k as f64 * 0.25)
+                    .collect();
+                assert_eq!(got, want, "cid={cid}");
+            } else {
+                assert!(store.get(cid).is_none(), "skipped cid={cid} must be absent");
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
