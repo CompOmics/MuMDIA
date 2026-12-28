@@ -284,6 +284,12 @@ than a number. Both are recorded in every run's `manifest.json`.
   bit for bit. `rescore.context_cross_run` (off by default) still needs the metadata of the whole
   pool. Under `rescore.strict` with a sidecar classifier the columns are released once the handoff
   is written instead of staying in the engine while the worker trains.
+- **Faster `nn_torch` training on the CPU, with identical scores.** The worker draws the
+  dropout masks ahead of the training step on a helper thread (torch 2.7 and newer draw them
+  on one thread, about half of a step), and limits how long idle OpenMP threads busy-wait
+  (`GOMP_SPINCOUNT=2000`, unless `GOMP_SPINCOUNT` or `OMP_WAIT_POLICY` is set).
+  On a 3.5-million-row pool the worker used 57% less CPU time and its training took 32% less
+  time, with byte-identical scores.
 
 ### Fixed
 
