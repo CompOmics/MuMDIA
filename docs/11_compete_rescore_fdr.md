@@ -688,6 +688,21 @@ the base arm's measured entrapment FDP (100,394 against 99,718; seed ranges 100,
 99,341-99,999) and +0.6% precursors on the human library (102,077 against 101,446). The
 prefilter saw no other family; the rows it removes are where a new family's evidence is lost.
 
+### rescore: the contextual features
+
+The contextual families (`rescore.context_cross_charge`, `context_cross_mod`,
+`context_local_crowding`, `context_cross_run`; `rescore/context_features.rs`) are computed by
+rescore itself, over every competed row that survives the overlap drops of a grouped run and before
+the prefilter, and are appended to the disk columns for the prefilter and the classifier. The first
+three compare rows of one run only, so `compute` works run by run: the rows of a run are adjacent
+(sources never decrease), and a run in flight loads its own metadata, six helper columns and, for
+the local crowding family, a per-scan summary of its `spectra_ms2.parquet`. At most 8 runs are in
+flight, holding at most 16 million rows together (a larger run goes alone), so what the step holds
+for the whole pool is the output, 4 bytes per value (25 columns, 26 with 1/K0). Row order within a
+run is the pool's, so ties and floating-point sums do not depend on the split or on the thread
+count. `context_cross_run` compares runs and loads the metadata of the whole pool a second time.
+After the prefilter the columns are compacted in place to the kept rows.
+
 ### rescore: the multi-context q columns
 
 The q columns are computed without per-row staging copies: the pooled PSM q reads

@@ -18,7 +18,8 @@
 //!
 //! Every emitted value is strictly finite (`f32::is_finite()`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
@@ -29,8 +30,8 @@ use rayon::prelude::*;
 use tracing::{info, warn};
 
 use super::{
-    load_feature_matrix_with_open_extra, refuse_row_disagreement, FlatStr, KeepMask, LoadNonFinite,
-    MaskRef, RescoreParams,
+    compact_in_place, load_context_meta_open, load_feature_matrix_with_open_extra,
+    refuse_row_disagreement, FlatStr, KeepMask, LoadNonFinite, MaskRef, RescoreParams,
 };
 
 /// Bounded contextual columns also offered to the linear prefilter when their family is active.
@@ -43,6 +44,9 @@ const PREFILTER_CONTEXT_NAMES: &[&str] = &[
     "xr_cos_at_rt_agree",
 ];
 
+/// Feature names and their columns.
+type NamedCols = (Vec<String>, Vec<Vec<f32>>);
+
 /// Column-major finite `f32` contextual features computed over the rescore pool.
 pub(super) struct ContextFeatures {
     pub names: Vec<String>,
@@ -51,16 +55,10 @@ pub(super) struct ContextFeatures {
 
 impl ContextFeatures {
     /// Subset every column to the rows kept by the linear prefilter.
-    pub(super) fn gather(&self, keep: &[usize]) -> Self {
-        let cols: Vec<Vec<f32>> = self
-            .cols
-            .par_iter()
-            .map(|col| keep.iter().map(|&i| col[i]).collect())
-            .collect();
-        Self {
-            names: self.names.clone(),
-            cols,
-        }
+    pub(super) fn compact(&mut self, keep: &KeepMask) {
+        self.cols
+            .par_iter_mut()
+            .for_each(|col| compact_in_place(col, keep));
     }
 
     /// Column slices selected for the linear prefilter (only those already present).
@@ -156,38 +154,66 @@ fn load_helper_cols(
     })
 }
 
-/// Compute all enabled Phase 5 contextual feature families on the FULL UNFILTERED pool.
+/// Runs whose features are computed at the same time, and the rows they may hold together. A run
+/// in flight holds its metadata, helper columns, groups and spectra summary.
+const RUNS_IN_FLIGHT: usize = 8;
+const ROWS_IN_FLIGHT: usize = 16_000_000;
+
+/// The competed tables of one source, which are adjacent because sources never decrease.
+struct RunTables {
+    source: u32,
+    files: Range<usize>,
+    /// Rows of the tables as read, and the rows of the pool that are left of them.
+    uncut: Range<usize>,
+    kept: Range<usize>,
+}
+
+/// How many of the next runs to compute together: at least one.
+fn runs_in_flight(rest: &[RunTables]) -> usize {
+    let mut rows = 0usize;
+    rest.iter()
+        .take(RUNS_IN_FLIGHT)
+        .take_while(|r| {
+            rows += r.kept.len();
+            rows <= ROWS_IN_FLIGHT
+        })
+        .count()
+        .max(1)
+}
+
+/// The families that never look across runs (F1, F2, F3), for the rows of one run.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn compute(
+fn compute_run(
     p: &RescoreParams<'_>,
     tables: &[TableFile],
+    run: &RunTables,
     mask: Option<&KeepMask>,
     available: &[String],
     is_decoy: &[bool],
     base: &[u32],
-    pform: &FlatStr,
-    charge: &[i32],
     prelim: &[f64],
-    mz: &[f64],
-    apex_rt: &[f64],
-    source: &[u32],
-    total_rows: usize,
-) -> Result<Option<ContextFeatures>> {
-    if !p.cfg.any_context_features() || total_rows == 0 {
-        return Ok(None);
-    }
-    let t0 = Instant::now();
-    let helpers = load_helper_cols(tables, available, total_rows, mask)?;
+) -> Result<NamedCols> {
+    let tables = &tables[run.files.clone()];
+    let rows = run.kept.len();
+    let is_decoy = &is_decoy[run.kept.clone()];
+    let base = &base[run.kept.clone()];
+    let prelim = &prelim[run.kept.clone()];
+    let mask =
+        mask.map(|m| KeepMask::from_predicate_par(run.uncut.len(), |i| m.get(run.uncut.start + i)));
+    let mask = mask.as_ref();
+    let (pform, charge, mz, apex_rt, source) =
+        load_context_meta_open(tables, |_| run.source, run.uncut.len(), rows, mask)?;
+    let helpers = load_helper_cols(tables, available, rows, mask)?;
     let mut names: Vec<String> = Vec::new();
     let mut cols: Vec<Vec<f32>> = Vec::new();
 
     if p.cfg.context_cross_charge {
         let (n1, c1) = compute_f1_cross_charge(
-            source,
+            &source,
             is_decoy,
-            pform,
-            charge,
-            apex_rt,
+            &pform,
+            &charge,
+            &apex_rt,
             prelim,
             &helpers.frag_cosine,
             &helpers.log_apex_intensity,
@@ -199,11 +225,11 @@ pub(super) fn compute(
 
     if p.cfg.context_cross_mod {
         let (n2, c2) = compute_f2_cross_mod(
-            source,
+            &source,
             is_decoy,
             base,
-            pform,
-            charge,
+            &pform,
+            &charge,
             prelim,
             &helpers.frag_cosine,
             &helpers.frag_corr,
@@ -214,35 +240,105 @@ pub(super) fn compute(
     }
 
     if p.cfg.context_local_crowding {
-        let iso_paths: &[String] = p
-            .shadow
-            .as_ref()
-            .map(|s| s.isolation_windows)
-            .unwrap_or(&[]);
         let (n3, c3) = compute_f3_local_crowding(
-            source,
-            mz,
-            apex_rt,
+            &source,
+            &mz,
+            &apex_rt,
             prelim,
             &helpers.frag_cosine,
             &helpers.log_apex_intensity,
-            iso_paths,
+            p.shadow.as_ref().map_or(&[], |s| s.isolation_windows),
         )?;
         names.extend(n3);
         cols.extend(c3);
     }
+    Ok((names, cols))
+}
 
-    let n_runs = {
-        let uniq: HashSet<u32> = source.iter().copied().collect();
-        uniq.len()
-    };
+/// Compute all enabled Phase 5 contextual feature families on the FULL UNFILTERED pool.
+/// F1, F2 and F3 are computed run by run; only F4 needs the metadata of every run at once.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute(
+    p: &RescoreParams<'_>,
+    tables: &[TableFile],
+    source_of: impl Fn(usize) -> u32,
+    mask: Option<&KeepMask>,
+    available: &[String],
+    is_decoy: &[bool],
+    base: &[u32],
+    prelim: &[f64],
+    total_rows: usize,
+) -> Result<Option<ContextFeatures>> {
+    if !p.cfg.any_context_features() || total_rows == 0 {
+        return Ok(None);
+    }
+    let t0 = Instant::now();
+    let mut runs: Vec<RunTables> = Vec::new();
+    let mut uncut_rows = 0usize;
+    for (k, t) in tables.iter().enumerate() {
+        let source = source_of(k);
+        if runs.last().is_none_or(|r| r.source != source) {
+            runs.push(RunTables {
+                source,
+                files: k..k,
+                uncut: uncut_rows..uncut_rows,
+                kept: 0..0,
+            });
+        }
+        uncut_rows += t.nrows;
+        let run = runs.last_mut().expect("pushed above");
+        run.files.end = k + 1;
+        run.uncut.end = uncut_rows;
+    }
+    let mut kept_rows = 0usize;
+    for r in &mut runs {
+        let kept = mask.map_or(r.uncut.len(), |m| m.count_range(r.uncut.start, r.uncut.end));
+        r.kept = kept_rows..kept_rows + kept;
+        kept_rows += kept;
+    }
+    refuse_row_disagreement("the contextual pool", kept_rows, total_rows)?;
+    runs.retain(|r| !r.kept.is_empty());
+    let n_runs = runs.len();
+
+    let mut names: Vec<String> = Vec::new();
+    let mut cols: Vec<Vec<f32>> = Vec::new();
+    if p.cfg.context_cross_charge || p.cfg.context_cross_mod || p.cfg.context_local_crowding {
+        let of_run =
+            |r: &RunTables| compute_run(p, tables, r, mask, available, is_decoy, base, prelim);
+        if let [only] = runs.as_slice() {
+            (names, cols) = of_run(only)?;
+        } else {
+            let mut rest = runs.as_slice();
+            while !rest.is_empty() {
+                let (batch, next) = rest.split_at(runs_in_flight(rest));
+                rest = next;
+                let done: Vec<NamedCols> = batch.par_iter().map(&of_run).collect::<Result<_>>()?;
+                for (run_names, run_cols) in done {
+                    if names.is_empty() {
+                        cols = run_names
+                            .iter()
+                            .map(|_| Vec::with_capacity(total_rows))
+                            .collect();
+                        names = run_names;
+                    }
+                    cols.par_iter_mut()
+                        .zip(run_cols)
+                        .for_each(|(col, run_col)| col.extend_from_slice(&run_col));
+                }
+            }
+        }
+    }
+
     if p.cfg.context_cross_run && n_runs >= 2 {
+        let (pform, charge, _, apex_rt, source) =
+            load_context_meta_open(tables, source_of, uncut_rows, total_rows, mask)?;
+        let helpers = load_helper_cols(tables, available, total_rows, mask)?;
         let (n4, c4) = compute_f4_cross_run(
-            source,
+            &source,
             is_decoy,
-            pform,
-            charge,
-            apex_rt,
+            &pform,
+            &charge,
+            &apex_rt,
             prelim,
             &helpers.rt_error_signed,
             &helpers.rt_error_abs,
@@ -524,6 +620,10 @@ fn summarize_intensity_slice(vals: &[f32], scratch: &mut Vec<f32>) -> (f32, f32,
     )
 }
 
+/// Scans decoded at once: the row group `convert` writes, so a batch never gathers the peak
+/// lists of several.
+const SPECTRA_BATCH_ROWS: usize = 2_048;
+
 fn load_run_spectra_summary(iso_path: &str) -> Result<Option<RunSpectraSummary>> {
     if !Path::new(iso_path).exists() {
         return Ok(None);
@@ -555,7 +655,7 @@ fn load_run_spectra_summary(iso_path: &str) -> Result<Option<RunSpectraSummary>>
         .with_context(|| format!("F3 local_crowding: failed to open {ms2_str}"))?;
     let reader = ms2_t.scan(
         Some(&["window_id", "rt_seconds", "intensity"]),
-        16_384,
+        SPECTRA_BATCH_ROWS,
         &mumdia_io::table::ScanOptions::default(),
     )?;
 
@@ -1150,5 +1250,285 @@ mod tests {
         assert_eq!(cols[0][3], 1.0);
         assert!((cols[2][3] - 24.0).abs() < 1e-4);
         assert!(cols[3][3] < 1e-6);
+    }
+
+    /// The features as they were computed before the runs were split: every family over the
+    /// metadata of the whole pool.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_pooled(
+        p: &RescoreParams<'_>,
+        tables: &[TableFile],
+        sources: &[u32],
+        mask: Option<&KeepMask>,
+        available: &[String],
+        is_decoy: &[bool],
+        base: &[u32],
+        prelim: &[f64],
+    ) -> NamedCols {
+        let uncut = tables.iter().map(|t| t.nrows).sum();
+        let rows = is_decoy.len();
+        let (pform, charge, mz, rt, source) =
+            load_context_meta_open(tables, |k| sources[k], uncut, rows, mask).unwrap();
+        let h = load_helper_cols(tables, available, rows, mask).unwrap();
+        let n_runs = source
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let (cos, corr, lint) = (&h.frag_cosine, &h.frag_corr, &h.log_apex_intensity);
+        let mut all = compute_f1_cross_charge(
+            &source,
+            is_decoy,
+            &pform,
+            &charge,
+            &rt,
+            prelim,
+            cos,
+            lint,
+            h.im_error_abs.as_deref(),
+        );
+        let f2 = compute_f2_cross_mod(
+            &source, is_decoy, base, &pform, &charge, prelim, cos, corr, lint,
+        );
+        let iso = p.shadow.as_ref().unwrap().isolation_windows;
+        let f3 = compute_f3_local_crowding(&source, &mz, &rt, prelim, cos, lint, iso).unwrap();
+        let mut families = vec![f2, f3];
+        if p.cfg.context_cross_run && n_runs >= 2 {
+            families.push(compute_f4_cross_run(
+                &source,
+                is_decoy,
+                &pform,
+                &charge,
+                &rt,
+                prelim,
+                &h.rt_error_signed,
+                &h.rt_error_abs,
+                cos,
+                corr,
+                lint,
+                n_runs,
+            ));
+        }
+        for (names, cols) in families {
+            all.0.extend(names);
+            all.1.extend(cols);
+        }
+        all
+    }
+
+    fn rng(state: &mut u64) -> u64 {
+        *state ^= *state >> 12;
+        *state ^= *state << 25;
+        *state ^= *state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 16
+    }
+
+    #[test]
+    fn per_run_features_are_bit_identical_to_the_pooled_ones() {
+        use mumdia_io::table::{write_table, Col};
+        let dir = std::env::temp_dir().join(format!("mumdia_ctx_runs_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: String| dir.join(name).to_str().unwrap().to_string();
+        let helper_names = [
+            "frag_cosine",
+            "frag_corr",
+            "log_apex_intensity",
+            "rt_error_signed",
+            "rt_error_abs",
+            "im_error_abs",
+        ];
+        let mut st = 0x5EED_0381_u64;
+        for trial in 0..6 {
+            // More runs than are computed at once, one with two tables, one of them empty, a
+            // run of one row, and one whose rows are all dropped. The first trial has one run.
+            let sources: Vec<u32> = match trial {
+                0 => vec![0],
+                _ => vec![0, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            };
+            let masked = trial % 2 == 1;
+            let (mut paths, mut keep) = (Vec::new(), Vec::new());
+            let (mut is_decoy, mut base, mut prelim) = (Vec::new(), Vec::new(), Vec::new());
+            for (k, &s) in sources.iter().enumerate() {
+                let n = match k {
+                    2 => 0,
+                    4 => 1,
+                    _ => 150 + (rng(&mut st) % 200) as usize,
+                };
+                let mut pick = |m: u64| -> Vec<u64> { (0..n).map(|_| rng(&mut st) % m).collect() };
+                let pf = pick(40);
+                // Coarse values, so that ties occur; the sums F4 takes over a hash map are exact.
+                let rt = pick(120).into_iter().map(|v| match v {
+                    0 => f64::NAN,
+                    _ => v as f64 * 0.5,
+                });
+                let mut cols = vec![
+                    Col::Str(
+                        "peptidoform".into(),
+                        pf.iter().map(|v| format!("PEP{v}K")).collect(),
+                    ),
+                    Col::OptF64(
+                        "apex_rt".into(),
+                        rt.map(|v| (v != 7.0).then_some(v)).collect(),
+                    ),
+                    Col::I32(
+                        "charge".into(),
+                        pick(3).iter().map(|&v| v as i32 + 1).collect(),
+                    ),
+                    Col::F64(
+                        "precursor_mz".into(),
+                        pick(60).iter().map(|&v| 400.0 + v as f64 * 2.0).collect(),
+                    ),
+                ];
+                for h in helper_names {
+                    let v = pick(33).into_iter().map(|v| match v {
+                        0 => f32::NAN,
+                        _ => v as f32 / 32.0,
+                    });
+                    cols.push(Col::F32(h.into(), v.collect()));
+                }
+                for (i, v) in pick(1_000).into_iter().enumerate() {
+                    let kept = !masked || (s != 5 && !v.is_multiple_of(5));
+                    keep.push(kept);
+                    if kept {
+                        is_decoy.push(v % 3 == 0);
+                        base.push(pf[i] as u32 / 4);
+                        // Half of them inexact, so a sum in another row order shows.
+                        prelim.push(match v % 8 {
+                            0 => f64::NAN,
+                            1..4 => (v % 11) as f64,
+                            _ => v as f64 / 7.0,
+                        });
+                    }
+                }
+                paths.push(at(format!("competed_{trial}_{k}.parquet")));
+                write_table(&paths[k], cols).unwrap();
+            }
+            // Runs 0-6 have spectra, run 7 windows alone, run 8 a missing file, 9 and 10 no path.
+            let iso: Vec<String> = (0..9).map(|r| at(format!("r{r}/iso.parquet"))).collect();
+            for (r, path) in iso.iter().enumerate().take(8) {
+                std::fs::create_dir_all(at(format!("r{r}"))).unwrap();
+                let lower: Vec<f64> = (0..5).map(|w| 400.0 + w as f64 * 20.0).collect();
+                let windows = vec![
+                    Col::U32("window_id".into(), (0..5).collect()),
+                    Col::F64("upper".into(), lower.iter().map(|l| l + 21.0).collect()),
+                    Col::F64("lower".into(), lower),
+                ];
+                write_table(path, windows).unwrap();
+                if r == 7 {
+                    continue;
+                }
+                let scans = if r == 0 { SPECTRA_BATCH_ROWS + 50 } else { 90 };
+                let peaks = (0..scans).map(|_| {
+                    let n = rng(&mut st) % 9;
+                    (0..n).map(|_| (rng(&mut st) % 1_000) as f32).collect()
+                });
+                let spectra = vec![
+                    Col::LargeListF32("intensity".into(), peaks.collect()),
+                    Col::U32(
+                        "window_id".into(),
+                        (0..scans as u32).map(|i| i % 5).collect(),
+                    ),
+                    Col::F64(
+                        "rt_seconds".into(),
+                        (0..scans).map(|i| (i % 90) as f64 * 0.7).collect(),
+                    ),
+                ];
+                write_table(&at(format!("r{r}/spectra_ms2.parquet")), spectra).unwrap();
+            }
+
+            let tables: Vec<TableFile> =
+                paths.iter().map(|p| TableFile::open(p).unwrap()).collect();
+            let mask = masked.then(|| KeepMask::from_bools(&keep));
+            let available: Vec<String> = helper_names[..if trial % 3 == 0 { 5 } else { 6 }]
+                .iter()
+                .map(|n| n.to_string())
+                .collect();
+            let cfg = mumdia_core::config::RescoreConfig {
+                context_cross_charge: true,
+                context_cross_mod: true,
+                context_local_crowding: true,
+                context_cross_run: trial >= 3,
+                ..Default::default()
+            };
+            let p = RescoreParams {
+                competed: &paths,
+                sources: Some(&sources),
+                out: "",
+                work_dir: "",
+                script_dir: "",
+                cfg: &cfg,
+                config_hash: "",
+                shadow: Some(crate::stages::shadow::ShadowInputs::new("", &iso)),
+            };
+            let (names, cols) = compute_pooled(
+                &p,
+                &tables,
+                &sources,
+                mask.as_ref(),
+                &available,
+                &is_decoy,
+                &base,
+                &prelim,
+            );
+            let bits = |c: &[f32]| c.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            for threads in [1, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let mut got = pool
+                    .install(|| {
+                        compute(
+                            &p,
+                            &tables,
+                            |k| sources[k],
+                            mask.as_ref(),
+                            &available,
+                            &is_decoy,
+                            &base,
+                            &prelim,
+                            is_decoy.len(),
+                        )
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(got.names, names, "trial {trial}");
+                assert_eq!(got.cols.len(), names.len());
+                for (j, name) in names.iter().enumerate() {
+                    assert!(
+                        bits(&got.cols[j]) == bits(&cols[j]),
+                        "trial {trial}, {threads} threads: {name} differs"
+                    );
+                    // Every family has something to say in the pool, so the comparison is not
+                    // one of defaults.
+                    assert!(cols[j].iter().any(|v| *v != cols[j][0]), "{name}");
+                }
+                let cut = KeepMask::from_predicate_par(is_decoy.len(), |i| i % 3 != 1);
+                got.compact(&cut);
+                for (c, want) in got.cols.iter().zip(&cols) {
+                    let want: Vec<f32> = (0..want.len())
+                        .filter(|&i| cut.get(i))
+                        .map(|i| want[i])
+                        .collect();
+                    assert_eq!(bits(c), bits(&want));
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_runs_in_flight_are_bounded_in_number_and_rows() {
+        let run = |rows: usize| RunTables {
+            source: 0,
+            files: 0..1,
+            uncut: 0..rows,
+            kept: 0..rows,
+        };
+        let many: Vec<RunTables> = (0..20).map(|_| run(10)).collect();
+        assert_eq!(runs_in_flight(&many), RUNS_IN_FLIGHT);
+        assert_eq!(runs_in_flight(&many[17..]), 3);
+        let half = || run(ROWS_IN_FLIGHT / 2);
+        assert_eq!(runs_in_flight(&[half(), half(), run(1)]), 2);
+        assert_eq!(runs_in_flight(&[run(ROWS_IN_FLIGHT + 1), run(1)]), 1);
     }
 }

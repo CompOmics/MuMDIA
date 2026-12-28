@@ -274,6 +274,16 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Contextual rescoring features are computed run by run.** The cross-charge, cross-mod and local
+  crowding families only compare rows of one run, but rescore loaded the metadata, helper columns
+  and MS2 summaries of every run at once and grouped them on one thread. It now computes up to
+  eight runs at a time (16 million rows together, or one larger run), reads the MS2 intensities one
+  row group at a time, and cuts the columns to the prefiltered rows in place. Values are identical
+  bit for bit. `rescore.context_cross_run` (off by default) still needs the metadata of the whole
+  pool.
+
 ### Fixed
 
 - **Contextual rescoring features of grouped runs read the right rows.** With
