@@ -14,7 +14,7 @@
 //! window post-filter at probe time rather than a pre-partition (the documented
 //! fallback, docs/09_extract.md), which keeps the index run-independent.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use arrow::array::{
     Array, ArrayRef, Float32Array, Float64Array, Int32Array, StringArray, UInt32Array,
 };
@@ -504,7 +504,11 @@ impl WriterCursor {
                 .downcast_ref::<T>()
                 .cloned()
         }
-        let b = self.batches.next().ok_or_else(|| self.changed())??;
+        let b = self
+            .batches
+            .next()
+            .ok_or_else(|| self.changed())?
+            .with_context(|| self.changed())?;
         (|| {
             Some(WriterBatch {
                 base_peptide_id: typed(&b, "base_peptide_id")?,

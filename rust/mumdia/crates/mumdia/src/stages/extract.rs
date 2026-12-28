@@ -12796,6 +12796,8 @@ pub fn run_with_runs_and_hash(
         (load_indexed(), None)
     };
     let (lib, prebuilt_fidx, prebuilt_bins) = loaded?;
+    // Opened before the search, so a table that is gone fails here and not at the first rows.
+    let lib_cursor = lib.writer_cursor()?;
 
     let restrict: Option<CandMask> = match p.restrict_candidates {
         Some(path) => {
@@ -13567,6 +13569,7 @@ pub fn run_with_runs_and_hash(
     // rows resident (`EI-07`). `PsmStream` itself remains synchronous for `psms_stream_tests`.
     let stream_psms = !p.cfg.emit_demix_features;
     let mut psms = PsmStream::new(p.out_psms, false, lib.global_offset, has_im, hash_outputs);
+    psms.rows.lib_cursor = lib_cursor;
     let chrom_offset = lib.global_offset;
     let build_rt_scan = p.cfg.emit_demix_features || has_im;
 
