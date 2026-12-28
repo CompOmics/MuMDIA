@@ -276,6 +276,12 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
+- **Quantification no longer loads a run's MS2 peaks to re-read traces at the wider fragment
+  tolerance.** The step behind `quant.trace_tol_scale` (on by default in a 3D `run-experiment`)
+  held every MS2 peak of every run being quantified, which on dense runs set the peak memory of
+  the whole search. It now streams the spectra table and keeps only the intensities it finds.
+  Quantities are bit-identical at any thread count. The step no longer logs the MS2 decode
+  (`spectra: decoded MS2`, `mem: ms2 scans`).
 - **Extract's fragment-peak matches stay bounded on large-memory hosts.** Under the default
   `extract.memory_budget_gib = "auto"` the matches held at once were bounded by 0.7 of the
   machine's memory, which on a large host bound nothing: probing runs on every thread, the flush
