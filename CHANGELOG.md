@@ -278,8 +278,8 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 - `search-seed` searches isolation windows of more than 524,288 candidates in blocks of
   candidates on every thread, instead of one window at a time over one index, and
-  `run-experiment` then builds no whole-library index. Large non-specific and PTM searches
-  need less time and memory; the output is byte-identical (docs/07).
+  `run-experiment` then builds no whole-library index. Non-specific searches of hundreds of
+  millions of precursors need less time and memory; the output is byte-identical (docs/07).
 
 ## [0.23.0] - 2026-12-27
 

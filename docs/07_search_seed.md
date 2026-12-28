@@ -210,7 +210,10 @@ index via `page_search` and needs no separate build.
   scratch of at most 1 MiB and keeps each scan's `report_psms` best; the block lists are
   merged under the same total order (score, then candidate id), so the output is
   byte-identical at any block size and thread count. When the typical window of every run is
-  that wide, `run-experiment` does not build the whole-library index (`needs_global_index`).
+  that wide, `run-experiment` does not build the whole-library index (`needs_global_index`)
+  and searches every window in blocks. Windows that together cover the library more than four
+  times (a scanning quadrupole's) keep the index, and where an index exists a wide window
+  with fewer than 200 scans in the batch uses it.
 - *Count each fragment once* (`count_fragments_once`, default false, fragindex only). The
   default accumulation counts every matched posting, so two peaks inside the tolerance of
   one predicted fragment count as two matched fragments in `ln(matched!)`. On a diaPASEF

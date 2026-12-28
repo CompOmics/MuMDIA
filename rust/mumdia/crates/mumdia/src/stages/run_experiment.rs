@@ -2641,7 +2641,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             runs = n_runs,
             pinned_bytes = seed_lib_bytes,
             elapsed_ms = t_lib.elapsed().as_millis() as u64,
-            "run-experiment: one seed library and fragment index for every run's seed"
+            "run-experiment: one seed library for every run's seed"
         );
         let seed_one = |i: usize| {
             info!(run = %names[i], i = i + 1, n = n_runs, "run-experiment: seed");

@@ -164,8 +164,8 @@ impl SeedLibrary {
     ///
     /// `isolation_windows` are the `isolation_windows.parquet` tables of the runs this library
     /// is for. When the typical window of every run is wide enough to be searched in candidate
-    /// blocks (`probe_wide_windows`), no seed reads the whole-library index and it is
-    /// not built. Empty (runs unknown) builds it.
+    /// blocks (`probe_wide_windows`), the whole-library index is not built and every seed lent
+    /// this library searches all its windows in blocks. Empty (runs unknown) builds it.
     pub fn load(
         precursors: &str,
         fragments: &str,
@@ -195,6 +195,7 @@ impl SeedLibrary {
                 precursor_span,
             )?;
             let fidx = if !needs_global_index(&lib, isolation_windows, WIDE_WINDOW_CANDIDATES)? {
+                info!("search-seed: wide isolation windows, no whole-library fragment index");
                 None
             } else if fragment_ordinals {
                 Some(FragIndex::build_mz_only_with_ordinals(
@@ -234,8 +235,9 @@ impl SeedLibrary {
     }
 }
 
-/// Whether any run (its `isolation_windows.parquet`) has a typical window of at most
-/// `wide_window` candidates, which is searched over the whole-library index.
+/// Whether any run (its `isolation_windows.parquet`) is searched over the whole-library
+/// index: its typical window holds at most `wide_window` candidates, or its windows overlap so
+/// much that blocks would index the same candidates many times ([`BLOCK_MAX_COVERAGE`]).
 fn needs_global_index(
     lib: &Library,
     isolation_windows: &[String],
@@ -253,11 +255,22 @@ fn needs_global_index(
             .map(|(lo, hi)| lib.candidate_range(lo, hi))
             .collect();
         let survey = window_survey(&ranges);
-        if survey.widest.is_some() && survey.median <= wide_window {
+        if survey.widest.is_some()
+            && (survey.median <= wide_window || overlapping(&ranges, lib.n_candidates()))
+        {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether the windows cover the library more than [`BLOCK_MAX_COVERAGE`] times.
+fn overlapping(ranges: &[(u32, u32)], n_candidates: usize) -> bool {
+    let covered: usize = ranges
+        .iter()
+        .map(|r| r.1.saturating_sub(r.0) as usize)
+        .sum();
+    covered > BLOCK_MAX_COVERAGE.saturating_mul(n_candidates)
 }
 
 /// Selected-peak byte budget for a streamed super-batch when a shared library is lent (`EI-09`).
@@ -278,6 +291,12 @@ const WIDE_WINDOW_CANDIDATES: usize = 1 << 19;
 /// Fewest and most candidates per block: the most keeps the dense scratch at 1 MiB and the
 /// block's candidate ids `u16`; the fewest keeps a block's index build cheap beside its scans.
 const BLOCK_CANDIDATES: (usize, usize) = (1 << 13, 1 << 16);
+/// Fewest scans of a wide window in one batch that repay indexing its blocks when a
+/// whole-library index is there already.
+const BLOCK_MIN_SCANS: usize = 200;
+/// Windows that cover the library more often than this (a scanning quadrupole's) are searched
+/// over one whole-library index: blocks would index each candidate once per window.
+const BLOCK_MAX_COVERAGE: usize = 4;
 
 type SeedTask = (usize, usize, usize);
 type CalTuple = (u32, u32, f32, f32);
@@ -294,6 +313,10 @@ struct StreamTuning {
     local_wave_budget: usize,
     wide_window: usize,
     block_candidates: (usize, usize),
+    block_min_scans: usize,
+    /// Every window is searched in blocks and no whole-library index is ever built: the caller
+    /// lent a library it loaded without one, and its memory plan counts none.
+    blocks_only: bool,
 }
 
 impl StreamTuning {
@@ -305,6 +328,8 @@ impl StreamTuning {
         local_wave_budget: LOCAL_INDEX_WAVE_BUDGET_BYTES,
         wide_window: WIDE_WINDOW_CANDIDATES,
         block_candidates: BLOCK_CANDIDATES,
+        block_min_scans: BLOCK_MIN_SCANS,
+        blocks_only: false,
     };
 
     fn peak_budget(&self, has_shared_library: bool) -> usize {
@@ -741,6 +766,10 @@ fn run_impl(
     tuning: StreamTuning,
 ) -> Result<(Written, Option<Vec<Ms2Scan>>, Option<Ms2Run>)> {
     let t0 = Instant::now();
+    let tuning = StreamTuning {
+        blocks_only: p.library.is_some_and(|l| l.fidx.is_none()),
+        ..tuning
+    };
     // `--out` must not be one of this stage's own inputs: every input is read
     // before the output is published, so writing over one replaces it and exits 0
     // (docs/31 F6). The shared guard existed and was wired into two stages.
@@ -4103,21 +4132,42 @@ fn dispatch_fragindex_probe(
     opts: ProbeOpts,
     scratch_pool: &Mutex<Vec<WorkerGlobalScratch>>,
 ) -> BestMap {
-    let wide_window = opts.tuning.wide_window;
-    let is_wide = |&(lo, hi): &(u32, u32)| hi.saturating_sub(lo) as usize > wide_window;
+    let StreamTuning {
+        wide_window,
+        block_min_scans,
+        blocks_only,
+        ..
+    } = opts.tuning;
+    let has_index = shared_fidx.is_some() || owned_fidx.is_some();
+    let overlapping = overlapping(&plan.ranges, lib.n_candidates());
+    let in_blocks: Vec<bool> = plan
+        .ranges
+        .iter()
+        .zip(&plan.group_vec)
+        .map(|(&(lo, hi), ids)| {
+            let width = hi.saturating_sub(lo) as usize;
+            let pays = if has_index {
+                ids.len() >= block_min_scans
+            } else {
+                !overlapping
+            };
+            width > 0 && (blocks_only || (width > wide_window && pays))
+        })
+        .collect();
     // A few narrow windows beside wide ones do not justify a whole-library index.
     let mostly_wide = plan.survey.median > wide_window;
-    if plan.ranges.iter().any(is_wide) {
+    if in_blocks.contains(&true) {
         let groups: Vec<WideGroup> = plan
             .ranges
             .iter()
             .zip(&plan.group_vec)
-            .filter(|(range, _)| is_wide(range))
-            .map(|(&range, ids)| WideGroup { range, ids })
+            .zip(&in_blocks)
+            .filter(|(_, &b)| b)
+            .map(|((&range, ids), _)| WideGroup { range, ids })
             .collect();
         let wide_best = probe_wide_windows(lib, &groups, source, cfg, opts.tuning);
         drop(groups);
-        for range in plan.ranges.iter_mut().filter(|r| is_wide(r)) {
+        for (range, _) in plan.ranges.iter_mut().zip(&in_blocks).filter(|(_, &b)| b) {
             *range = (0, 0);
         }
         let narrow = build_batch_plan_from_groups(
@@ -8268,6 +8318,14 @@ mod streaming_and_local_tests {
                 search_streaming(&lib, Some(&kept), &ms2_path, &wide_cfg, make_opts(false))
                     .unwrap();
             assert_eq!(full_bits(&owned_wide_reuse), full_bits(&stream_want));
+
+            // A library lent without an index: narrow windows in many batches build none either.
+            let mut opts = make_opts(true);
+            opts.tuning.blocks_only = true;
+            let (blocks, _, kept) =
+                search_streaming_keep_fidx(&lib, None, &ms2_path, &wide_cfg, opts, true).unwrap();
+            assert!(kept.is_none());
+            assert_eq!(full_bits(&blocks), full_bits(&stream_want));
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -8285,6 +8343,7 @@ mod streaming_and_local_tests {
                         wide_window,
                         block_candidates,
                         peak_budget_shared,
+                        block_min_scans: 0,
                         ..StreamTuning::DEFAULT
                     });
                 }
@@ -8507,6 +8566,8 @@ mod streaming_and_local_tests {
         assert!(needs(&[&wide, &narrow], 20));
         assert!(needs(&[&wide], 60));
         assert!(needs(&[&wide], 100), "library below the threshold");
+        let scanning = table("s.parquet", &[(400.0, 480.0); 6]);
+        assert!(needs(&[&scanning], 20), "heavily overlapping windows");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
