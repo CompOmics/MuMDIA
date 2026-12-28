@@ -285,10 +285,11 @@ impl KeepMask {
     }
 }
 
-/// Borrowed view over either a bit-packed [`KeepMask`] or a plain `&[bool]` mask.
+/// Borrowed view over a bit-packed [`KeepMask`], or in tests over a plain `&[bool]` mask.
 #[derive(Clone, Copy)]
 pub(super) enum MaskRef<'a> {
     Bits(&'a KeepMask),
+    #[cfg(test)]
     Bools(&'a [bool]),
 }
 
@@ -296,6 +297,7 @@ impl MaskRef<'_> {
     pub(super) fn len(&self) -> usize {
         match self {
             MaskRef::Bits(m) => m.len(),
+            #[cfg(test)]
             MaskRef::Bools(b) => b.len(),
         }
     }
@@ -303,6 +305,7 @@ impl MaskRef<'_> {
     pub(super) fn all_true_in(&self, lo: usize, hi: usize) -> bool {
         match self {
             MaskRef::Bits(m) => m.all_true_in(lo, hi),
+            #[cfg(test)]
             MaskRef::Bools(b) => b[lo..hi].iter().all(|&k| k),
         }
     }
@@ -310,6 +313,7 @@ impl MaskRef<'_> {
     pub(super) fn all_false_in(&self, lo: usize, hi: usize) -> bool {
         match self {
             MaskRef::Bits(m) => m.all_false_in(lo, hi),
+            #[cfg(test)]
             MaskRef::Bools(b) => b[lo..hi].iter().all(|&k| !k),
         }
     }
@@ -317,6 +321,7 @@ impl MaskRef<'_> {
     pub(super) fn push_kept_indices(self, lo: usize, hi: usize, out: &mut Vec<u32>) {
         match self {
             MaskRef::Bits(m) => m.push_kept_indices(lo, hi, out),
+            #[cfg(test)]
             MaskRef::Bools(b) => {
                 out.clear();
                 for (k, &keep) in b[lo..hi].iter().enumerate() {

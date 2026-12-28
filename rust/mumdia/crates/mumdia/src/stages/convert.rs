@@ -10,6 +10,8 @@ mod q1_profile;
 mod tdf;
 pub(crate) mod tims_frames;
 pub use q1_profile::Q1Profile;
+#[cfg(test)]
+pub(crate) use tdf::tests as tdf_tests;
 pub(crate) use tdf::RawTdf;
 pub use tdf::{auto_min_points, load as tdf_load, MinPointsAuto, TdfLoad, TdfParams};
 

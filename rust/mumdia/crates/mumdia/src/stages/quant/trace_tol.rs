@@ -12,7 +12,6 @@ use super::{ChromStore, QuantParams, NO_AXIS};
 use anyhow::{anyhow, bail, Context as _, Result};
 use arrow::array::{Array, Float64Array, StringArray, UInt32Array};
 use mumdia_core::config::Config;
-use mumdia_core::types::{Ms2Scan, Peak};
 use mumdia_io::table::TableFile;
 use rayon::prelude::*;
 use serde_json::json;
@@ -53,11 +52,11 @@ impl Widened {
 /// The intensity a zero sample takes: that of the peak nearest `target` within `wide` ppm,
 /// unless a peak lies within `tol` ppm. Extraction saw that one and left the sample at zero
 /// (a peak claim, a gate), and its decision stands.
-fn wide_peak(peaks: &[Peak], target: f64, tol: f64, wide: f64) -> Option<f32> {
-    if crate::spectra::nearest_peak(peaks, target, tol).is_some() {
+fn wide_peak(mz: &[f32], intensity: &[f32], target: f64, tol: f64, wide: f64) -> Option<f32> {
+    if crate::spectra::nearest_mz(mz, target, tol).is_some() {
         return None;
     }
-    crate::spectra::nearest_peak(peaks, target, wide).map(|j| peaks[j].intensity)
+    crate::spectra::nearest_mz(mz, target, wide).map(|j| intensity[j])
 }
 
 /// The one scan of `rts` (ascending) an axis point `t` was sampled from: the only scan
@@ -73,26 +72,55 @@ fn locate(rts: &[f64], t: f32) -> Option<u32> {
     (hi - lo == 1).then_some(lo as u32)
 }
 
-/// `store` with every zero sample re-read in `scans` (ascending in retention time) at
+/// `items` grouped by their key below `n`, in order: group `g` is `vals[off[g]..off[g + 1]]`.
+fn group_by_key<T: Copy + Default>(
+    n: usize,
+    items: impl Iterator<Item = (usize, T)> + Clone,
+) -> (Vec<usize>, Vec<T>) {
+    let mut off = vec![0usize; n + 1];
+    for (g, _) in items.clone() {
+        off[g + 1] += 1;
+    }
+    for g in 0..n {
+        off[g + 1] += off[g];
+    }
+    let mut next = off.clone();
+    let mut vals = vec![T::default(); off[n]];
+    for (g, v) in items {
+        vals[next[g]] = v;
+        next[g] += 1;
+    }
+    (off, vals)
+}
+
+/// `store` with every zero sample re-read in the run's `spectra_ms2` table at
 /// `scale * tol_ppm`. `frag_mz[r]` is row `r`'s library m/z; `offset_ppm` shifts it onto the
 /// run's mass axis, as extraction did. A row without a trace takes its candidate's axis when
 /// the candidate's traces share one (extract's window grid) and a peak is found on it. The
 /// rows, their order and every sample extraction matched are kept. The rows of the candidates
 /// in `keep` are left as they are (`quant.trace_tol_min_snr`'s weak candidates).
+///
+/// The peaks are streamed: each scan's samples are looked up while the scan is decoded, and
+/// only the intensities found are held. The whole peak list of a dense run is gigabytes, and
+/// several runs are quantified at once.
 fn widen_store(
     store: &ChromStore,
     frag_mz: &[f64],
-    scans: &[Ms2Scan],
+    spectra: &TableFile,
     tol_ppm: f64,
     offset_ppm: f64,
     scale: f64,
     keep: &BTreeSet<u32>,
 ) -> Result<(ChromStore, Widened)> {
-    let rts: Vec<f64> = scans.iter().map(|s| s.rt_seconds).collect();
+    let rt = spectra.f64("rt_seconds")?;
+    let mut by_rt: Vec<u32> = (0..rt.len() as u32).collect();
+    by_rt.sort_by(|&a, &b| rt[a as usize].total_cmp(&rt[b as usize]));
+    let rts: Vec<f64> = by_rt.iter().map(|&i| rt[i as usize]).collect();
+    // The spectra row each axis point was sampled from.
     let scan_of: Vec<Option<u32>> = store
         .axis_vals
         .par_iter()
-        .map(|&t| locate(&rts, t))
+        .map(|&t| locate(&rts, t).map(|i| by_rt[i as usize]))
         .collect();
     // The axis a candidate's traces share, `None` when they are on more than one.
     let mut shared: BTreeMap<u32, Option<u32>> = BTreeMap::new();
@@ -110,72 +138,90 @@ fn widen_store(
         a => Some(a),
     };
     let (factor, wide) = (1.0 + offset_ppm * 1e-6, scale * tol_ppm);
-    // Per row: its new trace (`None`: unchanged), samples filled, samples unlocated.
-    let per: Vec<(Option<Vec<f32>>, u64, u64)> = (0..store.nrows())
+    let is_zero = |r: usize, k: usize| store.trace(r).get(k).is_none_or(|v| v == 0.0);
+    // The rows to look up, by axis.
+    let n_axes = store.axis_off.len() - 1;
+    let (row_off, rows) = group_by_key(
+        n_axes,
+        (0..store.nrows())
+            .filter(|&r| frag_mz[r].is_finite() && !keep.contains(&store.cid[r]))
+            .filter_map(|r| Some((axis_of(r)? as usize, r as u32))),
+    );
+    let rows_on = |a: usize| &rows[row_off[a]..row_off[a + 1]];
+    let points = |a: usize| scan_of[store.axis_off[a]..store.axis_off[a + 1]].iter();
+    let samples_unlocated: u64 = (0..n_axes)
         .into_par_iter()
-        .map(|r| {
-            let Some(a) =
-                axis_of(r).filter(|_| frag_mz[r].is_finite() && !keep.contains(&store.cid[r]))
-            else {
-                return (None, 0, 0);
+        .map(|a| {
+            let zeros = |k: usize| {
+                rows_on(a)
+                    .iter()
+                    .filter(|&&r| is_zero(r as usize, k))
+                    .count()
             };
-            let (lo, hi) = (store.axis_off[a as usize], store.axis_off[a as usize + 1]);
-            let tr = store.trace(r);
-            let target = frag_mz[r] * factor;
-            let (mut out, mut filled, mut unlocated) = (None::<Vec<f32>>, 0u64, 0u64);
-            for k in 0..hi - lo {
-                if tr.get(k).is_some_and(|v| v != 0.0) {
-                    continue;
-                }
-                let Some(s) = scan_of[lo + k] else {
-                    unlocated += 1;
-                    continue;
-                };
-                if let Some(v) = wide_peak(&scans[s as usize].peaks, target, tol_ppm, wide) {
-                    let o = out.get_or_insert_with(|| {
-                        let mut buf = vec![0.0f32; hi - lo];
-                        if tr.len > 0 {
-                            buf[tr.offset..tr.offset + tr.vals.len()].copy_from_slice(tr.vals);
-                        }
-                        buf
-                    });
-                    o[k] = v;
-                    filled += 1;
+            points(a)
+                .enumerate()
+                .filter(|(_, s)| s.is_none())
+                .map(|(k, _)| zeros(k) as u64)
+                .sum::<u64>()
+        })
+        .sum();
+    // The points `(axis, position)` sampled from each spectra row.
+    let (point_off, sampled) = group_by_key(
+        rt.len(),
+        (0..n_axes)
+            .filter(|&a| !rows_on(a).is_empty())
+            .flat_map(|a| {
+                points(a)
+                    .enumerate()
+                    .filter_map(move |(k, s)| Some(((*s)? as usize, (a as u32, k as u32))))
+            }),
+    );
+    // Every intensity found, as `(row, position, intensity)`. A key occurs once, so the sort
+    // gives one order whatever the decode's parts were.
+    let mut found: Vec<(u32, u32, f32)> =
+        crate::spectra::scan_ms2_peaks(spectra, |s, mz, intensity, out| {
+            for &(a, k) in &sampled[point_off[s]..point_off[s + 1]] {
+                for &r in rows_on(a as usize) {
+                    if !is_zero(r as usize, k as usize) {
+                        continue;
+                    }
+                    let target = frag_mz[r as usize] * factor;
+                    if let Some(v) = wide_peak(mz, intensity, target, tol_ppm, wide) {
+                        out.push((r, k, v));
+                    }
                 }
             }
-            (out, filled, unlocated)
-        })
-        .collect();
+        })?;
+    found.par_sort_unstable_by_key(|&(r, k, _)| (r, k));
     let mut w = Widened {
         scale,
         tol_ppm,
         offset_ppm,
+        samples_filled: found.len() as u64,
+        samples_unlocated,
         ..Default::default()
     };
     let mut out = ChromStore::new();
-    let mut dense_tmp: Vec<f32> = Vec::new();
-    for (r, (trace, filled, unlocated)) in per.iter().enumerate() {
-        w.samples_filled += filled;
-        w.samples_unlocated += unlocated;
-        match (trace, axis_of(r)) {
-            (Some(t), Some(a)) => {
-                w.rows_filled += 1;
-                w.rows_given_a_trace += u64::from(store.axis_id[r] == NO_AXIS);
-                out.push(store.cid[r], store.name(r), store.pred[r], store.axis(a), t)?;
-            }
-            _ => {
-                let rt = store.rt(r);
-                let tr = store.trace(r);
-                dense_tmp.clear();
-                if !rt.is_empty() {
-                    dense_tmp.resize(rt.len(), 0.0);
-                    if tr.len > 0 {
-                        dense_tmp[tr.offset..tr.offset + tr.vals.len()].copy_from_slice(tr.vals);
-                    }
-                }
-                out.push(store.cid[r], store.name(r), store.pred[r], rt, &dense_tmp)?;
-            }
+    let mut dense: Vec<f32> = Vec::new();
+    let mut rest = found.as_slice();
+    for r in 0..store.nrows() {
+        let hits;
+        (hits, rest) = rest.split_at(rest.iter().take_while(|h| h.0 as usize == r).count());
+        let axis = if hits.is_empty() {
+            store.rt(r)
+        } else {
+            w.rows_filled += 1;
+            w.rows_given_a_trace += u64::from(store.axis_id[r] == NO_AXIS);
+            store.axis(axis_of(r).expect("a filled row has an axis"))
+        };
+        let tr = store.trace(r);
+        dense.clear();
+        dense.resize(axis.len(), 0.0);
+        dense[tr.offset..tr.offset + tr.vals.len()].copy_from_slice(tr.vals);
+        for &(_, k, v) in hits {
+            dense[k as usize] = v;
         }
+        out.push(store.cid[r], store.name(r), store.pred[r], axis, &dense)?;
     }
     Ok((out, w))
 }
@@ -346,11 +392,11 @@ pub(super) fn widen(
     };
     let t0 = std::time::Instant::now();
     let frag_mz = fragment_mz(chrom, &store)?;
-    let scans = crate::spectra::load_ms2(spectra)?;
-    if scans.iter().any(|s| s.im.is_some()) {
+    let ms2 = TableFile::open(spectra).with_context(|| format!("streaming ms2 {spectra}"))?;
+    if ms2.nrows > 0 && ms2.has_column("im") {
         bail!("{key} is not supported on spectra with ion mobility, and {spectra} carries 1/K0");
     }
-    let (out, w) = widen_store(&store, &frag_mz, &scans, tol_ppm, offset_ppm, scale, keep)?;
+    let (out, w) = widen_store(&store, &frag_mz, &ms2, tol_ppm, offset_ppm, scale, keep)?;
     tracing::info!(
         scale,
         extraction_tol_ppm = tol_ppm,
@@ -369,7 +415,9 @@ pub(super) fn widen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mumdia_core::types::IsolationWindow;
+    use crate::spectra::nearest_peak;
+    use mumdia_core::types::{IsolationWindow, Ms2Scan, Peak};
+    use mumdia_io::table::{write_table, Col};
 
     fn scan(rt: f64, peaks: &[(f32, f32)]) -> Ms2Scan {
         Ms2Scan {
@@ -390,6 +438,267 @@ mod tests {
         }
     }
 
+    /// The step as it was when it loaded every peak of the run first: [`widen_store`]'s reference.
+    fn widen_store_loaded(
+        store: &ChromStore,
+        frag_mz: &[f64],
+        scans: &[Ms2Scan],
+        tol_ppm: f64,
+        offset_ppm: f64,
+        scale: f64,
+        keep: &BTreeSet<u32>,
+    ) -> Result<(ChromStore, Widened)> {
+        let rts: Vec<f64> = scans.iter().map(|s| s.rt_seconds).collect();
+        let scan_of: Vec<Option<u32>> = store
+            .axis_vals
+            .par_iter()
+            .map(|&t| locate(&rts, t))
+            .collect();
+        // The axis a candidate's traces share, `None` when they are on more than one.
+        let mut shared: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+        for r in 0..store.nrows() {
+            let a = store.axis_id[r];
+            if a != NO_AXIS {
+                shared
+                    .entry(store.cid[r])
+                    .and_modify(|s| *s = s.filter(|&b| b == a))
+                    .or_insert(Some(a));
+            }
+        }
+        let axis_of = |r: usize| match store.axis_id[r] {
+            NO_AXIS => shared.get(&store.cid[r]).copied().flatten(),
+            a => Some(a),
+        };
+        let (factor, wide) = (1.0 + offset_ppm * 1e-6, scale * tol_ppm);
+        // Per row: its new trace (`None`: unchanged), samples filled, samples unlocated.
+        let per: Vec<(Option<Vec<f32>>, u64, u64)> = (0..store.nrows())
+            .into_par_iter()
+            .map(|r| {
+                let Some(a) =
+                    axis_of(r).filter(|_| frag_mz[r].is_finite() && !keep.contains(&store.cid[r]))
+                else {
+                    return (None, 0, 0);
+                };
+                let (lo, hi) = (store.axis_off[a as usize], store.axis_off[a as usize + 1]);
+                let tr = store.trace(r);
+                let target = frag_mz[r] * factor;
+                let (mut out, mut filled, mut unlocated) = (None::<Vec<f32>>, 0u64, 0u64);
+                for k in 0..hi - lo {
+                    if tr.get(k).is_some_and(|v| v != 0.0) {
+                        continue;
+                    }
+                    let Some(s) = scan_of[lo + k] else {
+                        unlocated += 1;
+                        continue;
+                    };
+                    let peaks = &scans[s as usize].peaks;
+                    if let Some(v) = nearest_peak(peaks, target, tol_ppm)
+                        .is_none()
+                        .then(|| nearest_peak(peaks, target, wide).map(|j| peaks[j].intensity))
+                        .flatten()
+                    {
+                        let o = out.get_or_insert_with(|| {
+                            let mut buf = vec![0.0f32; hi - lo];
+                            if tr.len > 0 {
+                                buf[tr.offset..tr.offset + tr.vals.len()].copy_from_slice(tr.vals);
+                            }
+                            buf
+                        });
+                        o[k] = v;
+                        filled += 1;
+                    }
+                }
+                (out, filled, unlocated)
+            })
+            .collect();
+        let mut w = Widened {
+            scale,
+            tol_ppm,
+            offset_ppm,
+            ..Default::default()
+        };
+        let mut out = ChromStore::new();
+        let mut dense_tmp: Vec<f32> = Vec::new();
+        for (r, (trace, filled, unlocated)) in per.iter().enumerate() {
+            w.samples_filled += filled;
+            w.samples_unlocated += unlocated;
+            match (trace, axis_of(r)) {
+                (Some(t), Some(a)) => {
+                    w.rows_filled += 1;
+                    w.rows_given_a_trace += u64::from(store.axis_id[r] == NO_AXIS);
+                    out.push(store.cid[r], store.name(r), store.pred[r], store.axis(a), t)?;
+                }
+                _ => {
+                    let rt = store.rt(r);
+                    let tr = store.trace(r);
+                    dense_tmp.clear();
+                    if !rt.is_empty() {
+                        dense_tmp.resize(rt.len(), 0.0);
+                        if tr.len > 0 {
+                            dense_tmp[tr.offset..tr.offset + tr.vals.len()]
+                                .copy_from_slice(tr.vals);
+                        }
+                    }
+                    out.push(store.cid[r], store.name(r), store.pred[r], rt, &dense_tmp)?;
+                }
+            }
+        }
+        Ok((out, w))
+    }
+
+    /// Every field of a store, floats as bits.
+    fn bits(s: &ChromStore) -> impl PartialEq + std::fmt::Debug {
+        let f = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let names: Vec<String> = (0..s.nrows()).map(|r| s.name(r).to_string()).collect();
+        (
+            (names, s.cid.clone(), f(&s.pred), f(&s.mz), s.frag_mz.len()),
+            (s.axis_id.clone(), s.axis_off.clone(), f(&s.axis_vals)),
+            (s.axis_strict.clone(), s.rt_sorted),
+            (s.int_off.clone(), f(&s.int_vals)),
+            (s.trace_off.clone(), s.trace_len.clone()),
+        )
+    }
+
+    fn write_ms2(path: &str, scans: &[Ms2Scan]) {
+        let col = |g: fn(&Peak) -> f32| scans.iter().map(move |s| s.peaks.iter().map(g).collect());
+        write_table(
+            path,
+            vec![
+                Col::F64(
+                    "rt_seconds".into(),
+                    scans.iter().map(|s| s.rt_seconds).collect(),
+                ),
+                Col::LargeListF32("mz".into(), col(|p| p.mz).collect()),
+                Col::LargeListF32("intensity".into(), col(|p| p.intensity).collect()),
+            ],
+        )
+        .unwrap();
+    }
+
+    /// [`widen_store`] on a table of `scans` (any order), checked bit for bit against
+    /// [`widen_store_loaded`] at 1, 2 and 8 threads.
+    fn widened(
+        store: &ChromStore,
+        fmz: &[f64],
+        scans: &[Ms2Scan],
+        tol: f64,
+        offset: f64,
+        scale: f64,
+        keep: &BTreeSet<u32>,
+    ) -> (ChromStore, Widened) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("mumdia_widen_{}_{n}.parquet", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        write_ms2(&path, scans);
+        // As `load_ms2` orders them.
+        let mut sorted = scans.to_vec();
+        sorted.sort_by(|a, b| a.rt_seconds.total_cmp(&b.rt_seconds));
+        let (want, w) = widen_store_loaded(store, fmz, &sorted, tol, offset, scale, keep).unwrap();
+        for threads in [1, 2, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let t = TableFile::open(&path).unwrap();
+            let (got, g) = pool
+                .install(|| widen_store(store, fmz, &t, tol, offset, scale, keep))
+                .unwrap();
+            assert_eq!(bits(&got), bits(&want), "{threads} threads");
+            assert_eq!(g, w, "{threads} threads");
+        }
+        std::fs::remove_file(&path).ok();
+        (want, w)
+    }
+
+    #[test]
+    fn streaming_the_spectra_gives_the_store_loading_them_gave() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut seen = [0u64; 3];
+        for case in 0..200 {
+            // Scans out of order, some at one retention time, some empty; case 0 has none.
+            let n_scans = if case == 0 { 0 } else { 1 + below(70) as usize };
+            let scans: Vec<Ms2Scan> = (0..n_scans)
+                .map(|i| {
+                    let n = if below(6) == 0 { 0 } else { below(9) };
+                    // Around the three fragments below, on a grid coarse enough for equal m/z
+                    // and equal distances.
+                    let mut peaks: Vec<(f32, f32)> = (0..n)
+                        .map(|_| {
+                            let f = 500.0 + 100.0 * below(3) as f64;
+                            let ppm = below(41) as f64 - 20.0;
+                            ((f * (1.0 + ppm * 1e-6)) as f32, below(50) as f32)
+                        })
+                        .collect();
+                    peaks.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let rt = match below(40) {
+                        0 => f64::NAN,
+                        1..=4 => 10.0,
+                        _ => 10.0 + below(90) as f64 / 7.0 + i as f64 * 1e-3,
+                    };
+                    scan(rt, &peaks)
+                })
+                .collect();
+            let mut store = ChromStore::new();
+            let mut fmz = Vec::new();
+            for cid in 0..8u32 {
+                let mut axis = || {
+                    let mut a: Vec<f32> = (0..below(12))
+                        .map(|_| match below(8) {
+                            0 => 10.0 + below(90) as f32 / 9.0,
+                            v if n_scans > 0 => {
+                                let t = scans[below(n_scans as u64) as usize].rt_seconds as f32;
+                                let t = if t.is_nan() { 10.0 } else { t };
+                                if v == 1 {
+                                    t.next_up()
+                                } else {
+                                    t
+                                }
+                            }
+                            _ => 11.0,
+                        })
+                        .collect();
+                    a.sort_by(f32::total_cmp);
+                    a
+                };
+                let (one, other) = (axis(), axis());
+                for r in 0..1 + below(6) {
+                    let rt: &[f32] = match below(8) {
+                        0 | 1 => &[],
+                        2 if cid % 2 == 0 => &other,
+                        _ => &one,
+                    };
+                    let mut tr: Vec<f32> = rt.iter().map(|_| below(3) as f32).collect();
+                    if below(4) == 0 {
+                        tr.fill(0.0);
+                    }
+                    if below(20) == 0 && !tr.is_empty() {
+                        tr[0] = f32::NAN;
+                    }
+                    store.push(cid, &format!("y{r}"), 1.0, rt, &tr).unwrap();
+                    fmz.push(match below(15) {
+                        0 => f64::NAN,
+                        v => 500.0 + 100.0 * (v % 3) as f64,
+                    });
+                }
+            }
+            let keep = BTreeSet::from([3]);
+            let (_, w) = widened(&store, &fmz, &scans, 10.0, 1.0, 1.4, &keep);
+            seen[0] += w.samples_filled;
+            seen[1] += w.rows_given_a_trace;
+            seen[2] += w.samples_unlocated;
+        }
+        assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+    }
+
     /// 500 m/z shifted by `ppm`.
     fn at(ppm: f64) -> f32 {
         (500.0 * (1.0 + ppm * 1e-6)) as f32
@@ -397,22 +706,16 @@ mod tests {
 
     #[test]
     fn a_zero_sample_takes_the_nearest_peak_of_the_wide_tolerance_only() {
-        let pk = |ppm: f64, i: f32| Peak {
-            mz: at(ppm),
-            intensity: i,
+        let wide = |peaks: &[(f64, f32)], tol: f64, wide: f64| {
+            let (mz, i): (Vec<f32>, Vec<f32>) = peaks.iter().map(|&(p, i)| (at(p), i)).unzip();
+            wide_peak(&mz, &i, 500.0, tol, wide)
         };
         // Outside 10 ppm, inside 15: taken, the nearer of two.
-        assert_eq!(
-            wide_peak(&[pk(12.0, 7.0), pk(-14.0, 9.0)], 500.0, 10.0, 15.0),
-            Some(7.0)
-        );
+        assert_eq!(wide(&[(-14.0, 9.0), (12.0, 7.0)], 10.0, 15.0), Some(7.0));
         // Outside the wide tolerance: nothing.
-        assert_eq!(wide_peak(&[pk(16.0, 7.0)], 500.0, 10.0, 15.0), None);
+        assert_eq!(wide(&[(16.0, 7.0)], 10.0, 15.0), None);
         // A peak inside the extraction tolerance: the zero was extraction's decision.
-        assert_eq!(
-            wide_peak(&[pk(3.0, 5.0), pk(12.0, 7.0)], 500.0, 10.0, 15.0),
-            None
-        );
+        assert_eq!(wide(&[(3.0, 5.0), (12.0, 7.0)], 10.0, 15.0), None);
     }
 
     #[test]
@@ -443,8 +746,7 @@ mod tests {
             scan(12.0, &[(at(2.0 + 13.0), 99.0)]),
         ];
         let fmz = [500.0, 600.0, 500.0];
-        let (mut out, w) =
-            widen_store(&store, &fmz, &scans, 10.0, 2.0, 1.5, &BTreeSet::new()).unwrap();
+        let (mut out, w) = widened(&store, &fmz, &scans, 10.0, 2.0, 1.5, &BTreeSet::new());
         out.expand_trimmed_in_place();
         // y1: the zero at 11 s takes the +13 ppm peak; 5.0 and 6.0 stay.
         assert_eq!(out.inten(0), &[5.0, 8.0, 6.0]);
@@ -471,8 +773,7 @@ mod tests {
             }
         );
         // At the extraction tolerance nothing is found, and the store is rebuilt as it was.
-        let (same, w1) =
-            widen_store(&store, &fmz, &scans, 10.0, 2.0, 1.0, &BTreeSet::new()).unwrap();
+        let (same, w1) = widened(&store, &fmz, &scans, 10.0, 2.0, 1.0, &BTreeSet::new());
         assert_eq!(w1.samples_filled, 0);
         assert_eq!(same.axis_id, store.axis_id);
         assert_eq!(same.int_vals, store.int_vals);
@@ -547,7 +848,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let quant = |scale: f64| {
+        let quant = |scale: f64| -> Result<(f64, serde_json::Value)> {
             let pep = f(&format!("pep_{scale}.parquet"));
             let cfg = QuantConfig {
                 trace_tol_scale: scale,
@@ -572,24 +873,27 @@ mod tests {
                     psms_extracted: None,
                     spectra_ms2: &spectra,
                 }),
-            })
-            .unwrap();
+            })?;
             let rep: serde_json::Value = serde_json::from_str(
                 &std::fs::read_to_string(format!("{pep}.report.json")).unwrap(),
             )
             .unwrap();
             let q = Table::read(&pep).unwrap().opt_f64("quantity").unwrap()[0].unwrap();
-            (q, rep["params"]["trace_tol"].clone())
+            Ok((q, rep["params"]["trace_tol"].clone()))
         };
-        let (q1, r1) = quant(1.0);
-        let (q15, r15) = quant(1.5);
+        let (q1, r1) = quant(1.0).unwrap();
+        let (q15, r15) = quant(1.5).unwrap();
         // Trapezoids at 1 s spacing: y1 90, y2 30, and y2 70 with its two samples of 20.
         assert_eq!((q1, q15), (120.0, 160.0));
         assert!(r1.is_null(), "{r1}");
         assert_eq!(r15["samples_filled"], 2);
         assert_eq!(r15["tol_ppm"], 15.0);
         // 11 ppm is inside neither peak's distance: nothing is read.
-        assert_eq!(quant(1.1).0, 120.0);
+        assert_eq!(quant(1.1).unwrap().0, 120.0);
+        // A thinned table is refused, not read as empty scans.
+        crate::spectra::thin_ms2(&spectra, &BTreeSet::from([102f64.to_bits()])).unwrap();
+        let err = format!("{:#}", quant(1.5).unwrap_err());
+        assert!(err.contains("was thinned by output.retain"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -609,7 +913,7 @@ mod tests {
         store.push(2, "y4", 1.0, &[], &[]).unwrap();
         let scans = [scan(10.0, &[(at(13.0), 9.0)]), scan(11.0, &[])];
         let fmz = [500.0, 500.0, 500.0, 500.0, 700.0];
-        let (out, w) = widen_store(&store, &fmz, &scans, 10.0, 0.0, 1.5, &BTreeSet::new()).unwrap();
+        let (out, w) = widened(&store, &fmz, &scans, 10.0, 0.0, 1.5, &BTreeSet::new());
         assert_eq!(out.axis_id[2], NO_AXIS);
         assert_eq!(out.axis_id[4], NO_AXIS);
         assert_eq!((w.samples_filled, w.rows_given_a_trace), (0, 0));

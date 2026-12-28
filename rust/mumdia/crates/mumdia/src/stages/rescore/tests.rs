@@ -6145,7 +6145,7 @@ fn overlapping_band_competed_tables_with_drops_match_pooled_bytes() {
         }
     };
     let write_rows = |path: &str, rows: &[Row]| {
-        let schema = Arc::new(Schema::new(vec![
+        let mut fields = vec![
             Field::new("candidate_id", DataType::UInt32, false),
             Field::new("label", DataType::Utf8, false),
             Field::new("base_peptide_id", DataType::UInt32, false),
@@ -6160,8 +6160,20 @@ fn overlapping_band_competed_tables_with_drops_match_pooled_bytes() {
             Field::new("peak_rank", DataType::Int32, false),
             Field::new("feat_a", DataType::Float32, false),
             Field::new("feat_b", DataType::Float64, true),
-        ]));
-        let cols: Vec<ArrayRef> = vec![
+        ];
+        // The columns the contextual families read, so a drop that is not applied to them
+        // moves the scores.
+        let helpers = [
+            "frag_cosine",
+            "frag_corr",
+            "log_apex_intensity",
+            "rt_error_signed",
+            "rt_error_abs",
+            "im_error_abs",
+        ];
+        fields.extend(helpers.map(|h| Field::new(h, DataType::Float32, false)));
+        let schema = Arc::new(Schema::new(fields));
+        let mut cols: Vec<ArrayRef> = vec![
             Arc::new(UInt32Array::from_iter_values(rows.iter().map(|r| r.cid))),
             Arc::new(StringArray::from_iter_values(rows.iter().map(|r| {
                 if r.is_decoy {
@@ -6195,6 +6207,11 @@ fn overlapping_band_competed_tables_with_drops_match_pooled_bytes() {
             Arc::new(Float32Array::from_iter_values(rows.iter().map(|r| r.fa))),
             Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.fb))),
         ];
+        for h in 0..helpers.len() as u32 {
+            cols.push(Arc::new(Float32Array::from_iter_values(rows.iter().map(
+                |r| ((r.cid * (7 + h)) % 23) as f32 * 0.04 + r.peak_rank as f32 * 0.01,
+            ))));
+        }
         let mut bw =
             mumdia_io::table::BatchWriter::with_row_group_rows(path, schema.clone(), 64).unwrap();
         bw.write(&RecordBatch::try_new(schema, cols).unwrap())
@@ -6202,7 +6219,7 @@ fn overlapping_band_competed_tables_with_drops_match_pooled_bytes() {
         bw.close().unwrap();
         std::fs::write(
             format!("{path}.schema.json"),
-            r#"{"feature_columns":["feat_a","feat_b"],"schema_id":"t3d3-test"}"#,
+            r#"{"feature_columns":["feat_a","feat_b","frag_cosine","frag_corr","log_apex_intensity","rt_error_signed","rt_error_abs","im_error_abs"],"schema_id":"t3d3-test"}"#,
         )
         .unwrap();
     };

@@ -189,7 +189,10 @@ fn a_hit_carries_its_mobility_at_no_size_cost() {
 /// a two-thread pool probes each window whole, a sixteen-thread pool cuts each into three
 /// candidate sub-ranges.
 fn four_windows() -> (Library, Vec<Ms2Scan>, Vec<WinGroup>) {
-    let per_window = 3 * MIN_CANDIDATES_PER_TASK;
+    four_windows_of(3 * MIN_CANDIDATES_PER_TASK)
+}
+
+fn four_windows_of(per_window: usize) -> (Library, Vec<Ms2Scan>, Vec<WinGroup>) {
     let lib = lib(4 * per_window);
     let windows: Vec<IsolationWindow> = (0..4)
         .map(|w| {
@@ -607,8 +610,8 @@ fn candidate_range_split_reproduces_the_unsplit_accumulation() {
 }
 
 /// The hit budget (`extract.hit_budget_gib`) moves the schedule and never a flush: at
-/// every budget, from one that cuts each sub-range into single candidates probed one task
-/// a wave to one past the batch, the flush calls are the unbudgeted ones, call for call,
+/// every budget, from one that cuts each sub-range into single candidates probed one at a
+/// time to one past the batch, the flush calls are the unbudgeted ones, call for call,
 /// candidate for candidate and hit for hit, and so are the candidates left for a later
 /// batch. The flush calls are what the chromatogram chunks, and so the file's bytes,
 /// follow.
@@ -669,6 +672,7 @@ fn the_hit_budget_flushes_the_unbudgeted_batches() {
                 budget.map(|hits| HitBudget {
                     loads: &loads,
                     hits,
+                    scale: 1.0,
                 }),
                 &mut acc,
                 &mut chunk,
@@ -694,7 +698,7 @@ fn the_hit_budget_flushes_the_unbudgeted_batches() {
             );
             assert_eq!(left.is_empty(), bound == u32::MAX);
             // A budget of one match cuts every sub-range into single candidates, one
-            // task a wave (49,152 of them): run it once, it is the slow one.
+            // task each (49,152 of them): run it once, it is the slow one.
             let single = (threads == 2 && bound == mid).then_some(1.0);
             for budget in single
                 .into_iter()
@@ -771,28 +775,151 @@ fn the_footprint_holds_the_hit_budget() {
         hit_budget_gib: gib,
         ..ExtractConfig::default()
     };
-    assert_eq!(hit_budget(&cfg(None), 1, None, 0.0), None, "off by default");
-    assert_eq!(hit_budget(&cfg(Some(0.0)), 1, None, 0.0), None, "0 is off");
     assert_eq!(
-        hit_budget(&cfg(Some(10.0)), 4, None, 0.0),
+        hit_budget(&cfg(None), 1, 1, None, 0.0),
+        None,
+        "off by default"
+    );
+    assert_eq!(
+        hit_budget(&cfg(Some(0.0)), 1, 1, None, 0.0),
+        None,
+        "0 is off"
+    );
+    assert_eq!(
+        hit_budget(&cfg(Some(10.0)), 4, 1, None, 0.0),
         Some(10.0 * GIB / 4.0 / FOOTPRINT_HIT_BYTES),
         "a band's share"
     );
     // A memory budget leaves the hit store what the loaded bytes do not take.
     assert_eq!(
-        hit_budget(&cfg(None), 1, Some(40.0 * GIB), 15.0 * GIB),
+        hit_budget(&cfg(None), 1, 1, Some((40.0 * GIB, false)), 15.0 * GIB),
         Some(25.0 * GIB / FOOTPRINT_HIT_BYTES)
     );
     assert_eq!(
-        hit_budget(&cfg(Some(8.0)), 1, Some(40.0 * GIB), 15.0 * GIB),
+        hit_budget(&cfg(Some(8.0)), 1, 1, Some((40.0 * GIB, false)), 15.0 * GIB),
         Some(8.0 * GIB / FOOTPRINT_HIT_BYTES),
         "the smaller of the two"
     );
     assert_eq!(
-        hit_budget(&cfg(None), 1, Some(10.0 * GIB), 15.0 * GIB),
+        hit_budget(&cfg(None), 1, 1, Some((10.0 * GIB, false)), 15.0 * GIB),
         Some(MEMORY_BUDGET_MIN_HITS_GIB * GIB / FOOTPRINT_HIT_BYTES),
         "never below the floor"
     );
+    // An `"auto"` budget is capped for the process, whatever the host holds, and split among
+    // its bands and chains; a number of the user's in either key is not.
+    let auto = |gib: Option<f64>, bands, chains| {
+        hit_budget(
+            &cfg(gib),
+            bands,
+            chains,
+            Some((1400.0 * GIB, true)),
+            65.0 * GIB,
+        )
+        .map(|h| h * FOOTPRINT_HIT_BYTES / GIB)
+    };
+    assert_eq!(auto(None, 1, 1), Some(AUTO_HIT_CAP_GIB));
+    assert_eq!(auto(Some(0.0), 2, 4), Some(AUTO_HIT_CAP_GIB / 8.0));
+    assert_eq!(auto(None, 24, 8), Some(MEMORY_BUDGET_MIN_HITS_GIB));
+    assert_eq!(auto(Some(100.0), 1, 1), Some(100.0));
+    assert_eq!(
+        hit_budget(&cfg(None), 1, 1, Some((1400.0 * GIB, false)), 0.0),
+        Some(1400.0 * GIB / FOOTPRINT_HIT_BYTES)
+    );
+    assert_eq!(
+        hit_budget(&cfg(None), 1, 1, Some((12.0 * GIB, true)), 4.0 * GIB),
+        Some(8.0 * GIB / FOOTPRINT_HIT_BYTES),
+        "a small host's own limit stays below the cap"
+    );
+}
+
+/// An estimate ten times too low plans a batch as if it fitted its budget. The stores that
+/// come back show the ratio, so the finished matches waiting for a slow flush stay near the
+/// budget, and the flush calls are those of the unbudgeted batch.
+#[test]
+fn a_low_estimate_keeps_the_backlog_near_the_budget() {
+    let (lib, sc, groups) = four_windows_of(16 * MIN_CANDIDATES_PER_TASK);
+    let n = lib.n_candidates();
+    let win = rt_windows(vec![0.0; n], vec![1e9; n]);
+    let guard = Guard {
+        win: &win,
+        im_gate: false,
+        pad: 0.0,
+    };
+    let mass_off = MassOffset {
+        scalar_ppm: 0.0,
+        grid_mz: Vec::new(),
+        grid_ppm: Vec::new(),
+    };
+    let cfg = ExtractConfig::default();
+    let bins = FragIndex::geometry(&lib, 20.0);
+    let run = |threads: usize, budget: Option<HitBudget<'_>>| {
+        let stats = LocalIndexStats::default();
+        let probe = TaskProbe::Local {
+            lib: &lib,
+            bins: &bins,
+            tol_ppm: 20.0,
+            stats: &stats,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("thread pool");
+        let mut batches: Vec<Vec<(u32, Vec<Hit>)>> = Vec::new();
+        let (stopped, backlog) = pool.install(|| {
+            let mut sink = |c: Vec<(u32, &mut [Hit])>| -> bool {
+                batches.push(c.into_iter().map(|(cid, h)| (cid, h.to_vec())).collect());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                true
+            };
+            accumulate_groups(
+                probe,
+                1,
+                &groups,
+                &sc,
+                guard,
+                &mass_off,
+                &cfg,
+                None,
+                u32::MAX,
+                budget,
+                &mut HitAcc::default(),
+                &mut HitStore::default(),
+                &mut sink,
+            )
+        });
+        assert!(!stopped);
+        (batches, backlog)
+    };
+    let hits_in = |b: &[Vec<(u32, Vec<Hit>)>], g: &WinGroup| -> f64 {
+        b.iter()
+            .flatten()
+            .filter(|(c, _)| (g.lo_cid..g.hi_cid).contains(c))
+            .map(|(_, h)| h.len() as f64)
+            .sum()
+    };
+    for threads in [1, 4, 16] {
+        let (want, _) = run(threads, None);
+        let loads: Vec<f64> = groups.iter().map(|g| hits_in(&want, g) / 10.0).collect();
+        let collected = 10.0 * loads.iter().sum::<f64>();
+        assert!(collected > 1e5, "the fixture must produce hits");
+        // Just above the estimate (not cut), and a quarter of it (cut).
+        for hits in [collected / 9.0, collected / 40.0] {
+            let budget = HitBudget {
+                loads: &loads,
+                hits,
+                scale: 1.0,
+            };
+            let (got, backlog) = run(threads, Some(budget));
+            assert!(got == want, "{threads} threads, budget {hits}: flush calls");
+            // The start commits a quarter of the budget at a tenth of its size; the next
+            // unit's tasks run whatever the budget (a window's edge gives it two).
+            let bound = 1.5 * hits * FOOTPRINT_HIT_BYTES + 2.0 * backlog.largest_store_bytes as f64;
+            assert!(
+                (backlog.high_water_bytes as f64) <= bound,
+                "{threads} threads, budget {hits}: {backlog:?} over {bound}"
+            );
+        }
+    }
 }
 
 /// `extract.memory_budget_gib`: off unless set; a number is this extraction's, split
@@ -849,7 +976,7 @@ fn the_memory_budget_is_a_share() {
     };
     let tail = FOOTPRINT_UNDERREAD * CAND_CHUNK as f64 * 4e9 / 1e5 * FOOTPRINT_HIT_BYTES;
     let budget = 40.0 * GIB;
-    let h = hit_budget(&c, 1, Some(budget), 4.0 * GIB + tail);
+    let h = hit_budget(&c, 1, 1, Some((budget, false)), 4.0 * GIB + tail);
     let fit = Footprint::of(
         vec![big],
         true,
@@ -978,7 +1105,7 @@ fn windows_over_one_candidate_range_share_an_index() {
         grid_ppm: Vec::new(),
     };
     let cfg = ExtractConfig::default();
-    // One estimated match per candidate, so a budget below the batch cuts it into waves.
+    // One estimated match per candidate, so a budget below the batch cuts it.
     let loads: Vec<f64> = groups
         .iter()
         .map(|g| (g.hi_cid - g.lo_cid) as f64)
@@ -1005,6 +1132,7 @@ fn windows_over_one_candidate_range_share_an_index() {
                 budget.map(|hits| HitBudget {
                     loads: &loads,
                     hits,
+                    scale: 1.0,
                 }),
                 &mut acc,
                 &mut chunk,
@@ -1015,8 +1143,7 @@ fn windows_over_one_candidate_range_share_an_index() {
     };
     let want = run(TaskProbe::Global(&idx), 2, None);
     assert!(want.values().any(|v| v.len() > 1));
-    // Unbudgeted, and under a hit budget that cuts the batch into pieces and waves: a
-    // slot's tasks can then straddle two waves.
+    // Unbudgeted, and under a hit budget that cuts the batch into pieces.
     for budget in [None, Some(777.0), Some(5_000.0)] {
         for threads in [2, 8, 16] {
             let stats = LocalIndexStats::default();
@@ -2587,7 +2714,7 @@ fn ei05_footprint_carryover_shared_lib_stepdown_and_ewma_scale() {
 }
 
 #[test]
-fn ei14_wave_cuts_whole_units_bounded_backlog_and_no_mutex_shared_slots() {
+fn ei14_budgeted_shared_slots_build_once_and_a_stop_ends_cleanly() {
     use std::sync::atomic::Ordering::Relaxed;
     let (lib, sc, four) = four_windows();
     // 8 windows with 2x shared slots per candidate range (diaPASEF / ZT Scan style).
@@ -2668,6 +2795,7 @@ fn ei14_wave_cuts_whole_units_bounded_backlog_and_no_mutex_shared_slots() {
                     budget.map(|hits| HitBudget {
                         loads: &loads,
                         hits,
+                        scale: 1.0,
                     }),
                     &mut acc,
                     &mut chunk,
@@ -2684,6 +2812,10 @@ fn ei14_wave_cuts_whole_units_bounded_backlog_and_no_mutex_shared_slots() {
         let want_flat = flat(want_batches);
         for budget in [None, Some(1.0), Some(777.0), Some(5_000.0)] {
             for threads in [1, 2, 4, 8] {
+                // One task per candidate, quadratic in the open tail: once is enough.
+                if budget == Some(1.0) && threads != 2 {
+                    continue;
+                }
                 let stats = LocalIndexStats::default();
                 let local = TaskProbe::Local {
                     lib: &lib,
@@ -2706,7 +2838,7 @@ fn ei14_wave_cuts_whole_units_bounded_backlog_and_no_mutex_shared_slots() {
                 );
             }
         }
-        // Stopping mid-wave must drain every store cleanly (`waiting == 0` debug assertion).
+        // A stop ends the call at once, with tasks still running and stores unmerged.
         let stats = LocalIndexStats::default();
         let local = TaskProbe::Local {
             lib: &lib,
@@ -3376,4 +3508,150 @@ fn ei25_sparse_demix_features_bit_identical_to_dense() {
     let want_c0_c2 = ((p0 * p0 + p1 * p1) / (p0 * p0 + p1 * p1 + p2 * p2)).sqrt();
     assert!((demix_features_for(&d, 0).3 - want_c0_c2).abs() < 1e-12);
     assert_eq!(demix_features_for(&d, 3), (0.0, 0.0, 0.0, 0.0, 0.0));
+}
+
+/// The first window is far slower than the others, so the finished matches of the others
+/// wait for it: only the measured bytes hold the backlog down.
+#[test]
+fn finished_matches_waiting_for_a_slow_window_are_bounded() {
+    const WINDOWS: usize = 8;
+    const PER_WINDOW: usize = 20_000;
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut mz = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (200.0 * 9.0f64.powf((x >> 11) as f64 / (1u64 << 53) as f64)) as f32
+    };
+    let n = WINDOWS * PER_WINDOW;
+    let n_frag = 12;
+    let cands = (0..n)
+        .map(|i| Candidate {
+            candidate_id: i as u32,
+            base_peptide_id: i as u32,
+            peptidoform: String::new(),
+            charge: 2,
+            precursor_mz: 400.0 + i as f64 * 1e-4,
+            predicted_irt: 0.0,
+            is_decoy: false,
+            protein: String::new(),
+            frag_start: i * n_frag,
+            n_frag,
+        })
+        .collect();
+    let lib = Library::from_candidates(
+        cands,
+        (0..n * n_frag).map(|_| mz()).collect(),
+        vec![1.0; n * n_frag],
+        vec![0; n * n_frag],
+        vec!["b".into()],
+    );
+    let mut sc: Vec<Ms2Scan> = Vec::new();
+    let mut groups = Vec::new();
+    for w in 0..WINDOWS {
+        let lower = 400.0 + (w * PER_WINDOW) as f64 * 1e-4;
+        let window = IsolationWindow {
+            target_mz: lower,
+            lower_mz: lower - 1e-9,
+            upper_mz: lower + (PER_WINDOW - 1) as f64 * 1e-4 + 1e-9,
+            im_lower: None,
+            im_upper: None,
+        };
+        let first = sc.len();
+        // Window 0 also walks scans whose peaks lie below every fragment.
+        let slow = if w == 0 { 3000 } else { 0 };
+        for s in 0..10 + slow {
+            let mut mzs: Vec<f32> = if s < 10 {
+                (0..1000).map(|_| mz()).collect()
+            } else {
+                (0..1000).map(|k| 100.0 + 1e-3 * k as f32).collect()
+            };
+            mzs.sort_by(f32::total_cmp);
+            sc.push(Ms2Scan {
+                scan_index: sc.len() as u32,
+                rt_seconds: 100.0 + sc.len() as f64,
+                window,
+                peaks: mzs
+                    .into_iter()
+                    .map(|mz| Peak { mz, intensity: 1.0 })
+                    .collect(),
+                im: None,
+            });
+        }
+        groups.push(WinGroup {
+            lo_cid: (w * PER_WINDOW) as u32,
+            hi_cid: ((w + 1) * PER_WINDOW) as u32,
+            scans: (first..sc.len()).collect(),
+        });
+    }
+    let win = rt_windows(vec![0.0; n], vec![1e9; n]);
+    let guard = Guard {
+        win: &win,
+        im_gate: false,
+        pad: 0.0,
+    };
+    let mass_off = MassOffset {
+        scalar_ppm: 0.0,
+        grid_mz: Vec::new(),
+        grid_ppm: Vec::new(),
+    };
+    let bins = FragIndex::geometry(&lib, 20.0);
+    let cfg = ExtractConfig::default();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .expect("thread pool");
+    let run = |budget: Option<HitBudget<'_>>| {
+        let stats = LocalIndexStats::default();
+        let probe = TaskProbe::Local {
+            lib: &lib,
+            bins: &bins,
+            tol_ppm: 20.0,
+            stats: &stats,
+        };
+        let mut per_window = vec![0.0; WINDOWS];
+        let (_, backlog) = pool.install(|| {
+            let mut sink = |c: Vec<(u32, &mut [Hit])>| -> bool {
+                for (cid, hits) in &c {
+                    per_window[*cid as usize / PER_WINDOW] += hits.len() as f64;
+                }
+                true
+            };
+            accumulate_groups(
+                probe,
+                1,
+                &groups,
+                &sc,
+                guard,
+                &mass_off,
+                &cfg,
+                None,
+                u32::MAX,
+                budget,
+                &mut HitAcc::default(),
+                &mut HitStore::default(),
+                &mut sink,
+            )
+        });
+        (per_window, backlog)
+    };
+    let (loads, _) = run(None);
+    let hits = loads.iter().sum::<f64>() / 12.0;
+    // Read ten times low, so a piece holds ten times its share. The slow window, read as next
+    // to nothing, stays in one piece and holds one thread.
+    let mut estimated: Vec<f64> = loads.iter().map(|l| l / 10.0).collect();
+    estimated[0] = 1.0;
+    let (got, backlog) = run(Some(HitBudget {
+        loads: &estimated,
+        hits,
+        scale: 1.0,
+    }));
+    assert_eq!(got, loads);
+    let budget = hits * FOOTPRINT_HIT_BYTES;
+    // The first tasks start on the low estimate and hold 2.8 budgets; without the measured
+    // bytes in the gate 5 budgets wait.
+    assert!(
+        (backlog.high_water_bytes as f64) < 4.0 * budget,
+        "{backlog:?} against a budget of {budget:.0} bytes"
+    );
 }

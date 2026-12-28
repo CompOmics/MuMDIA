@@ -285,7 +285,10 @@ in both layouts, with and without the 1/K0 list). The number in flight is bounde
 the codec pool: never more than it has threads, none without a pool (`--threads 1`,
 `MUMDIA_PARQUET_THREADS` 0 or 1) or without a row-group cap, and a writer inside a
 rayon pool encodes each group on its own thread
-(`row_groups_in_flight_are_bounded_by_the_codec_pool`). A held group's rows stay
+(`row_groups_in_flight_are_bounded_by_the_codec_pool`). The groups being encoded or
+waiting to be appended are also bounded over the whole process, whatever the number of
+writers, at 128 MiB per codec thread and at most 1 GiB; a writer that finds the pool full
+encodes its group on its own thread. A held group's rows stay
 resident until it is encoded, tens of MB per chromatogram group. Only the 4D
 chromatogram writer uses it (`chromatograms::ROW_GROUPS_IN_FLIGHT`, 16;
 docs/09_extract.md section 6). The IM branch measured 4:37 to 1:23 for a HYE
