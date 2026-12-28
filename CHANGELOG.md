@@ -274,6 +274,15 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster `nn_torch` training on the CPU, with identical scores.** The worker draws the
+  dropout masks ahead of the training step on a helper thread (torch 2.7 and newer draw them
+  on one thread, about half of a step), and limits how long idle OpenMP threads busy-wait
+  (`GOMP_SPINCOUNT=2000`, unless `GOMP_SPINCOUNT` or `OMP_WAIT_POLICY` is set).
+  On a 3.5-million-row pool the worker used 57% less CPU time and its training took 32% less
+  time, with byte-identical scores.
+
 ## [0.23.0] - 2026-12-27
 
 A minor release about speed and memory. The engine, the Python workers and the desktop

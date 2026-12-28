@@ -245,6 +245,7 @@ Performance notes (measured on a 32-core CPU box, 1.3M-PSM rescore):
 
 import hashlib
 import os
+import queue
 import re
 import sys
 import threading
@@ -2282,6 +2283,55 @@ def _superbatch_rows(n_use, nf, batch, pregather_gb, cap_bytes=_SUPERBATCH_CAP_B
     return min(int(n_use), max(batch_i, sb_rows))
 
 
+def _draws_dropout_serially(torch):
+    """Whether this torch draws a CPU dropout mask on one thread.
+
+    torch 2.7 replaced the parallel MKL draw by a serial one, several milliseconds for a
+    4096 x 192 minibatch and over half of a training step at 16 threads. The older kernel
+    is fast, and would start a second OpenMP team if a helper thread called it.
+    """
+    m = re.match(r"(\d+)\.(\d+)", str(torch.__version__))
+    return m is not None and (int(m[1]), int(m[2])) >= (2, 7)
+
+
+def _dropout_draws(torch, batch_sizes, widths, keep):
+    """Yield the 0/1 dropout masks of a training call, drawn ahead by a helper thread.
+
+    One mask per (minibatch, hidden layer), in the order the forward passes ask for them, from
+    the global torch stream: the draws `nn.Dropout` would make, so the trained weights are
+    bit for bit the same. `bernoulli_` releases the GIL. Nothing else may draw from the
+    global stream until the generator is exhausted or closed.
+    """
+    ahead = queue.Queue(2 * len(widths))
+    stop = threading.Event()
+
+    def draw():
+        try:
+            for n in batch_sizes:
+                for w in widths:
+                    if stop.is_set():
+                        return
+                    ahead.put(torch.empty(n, w).bernoulli_(keep))
+            ahead.put(None)
+        except BaseException as e:  # noqa: BLE001 - re-raised in the training thread
+            ahead.put(e)
+
+    helper = threading.Thread(target=draw, name="dropout-masks", daemon=True)
+    helper.start()
+    try:
+        while (mask := ahead.get()) is not None:
+            if isinstance(mask, BaseException):
+                raise mask
+            yield mask
+    finally:
+        stop.set()
+        while helper.is_alive():
+            try:
+                ahead.get(timeout=0.01)
+            except queue.Empty:
+                pass
+
+
 def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=False):
     """The per-fold trainer over the standardised matrix `X`; returns `run_fold(seed, f)`.
 
@@ -2341,12 +2391,25 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
     _score_buf = [None]
     _init_cache = {}
 
+    class Dropout(nn.Dropout):
+        """`nn.Dropout` that takes its training masks from `draws` when set."""
+
+        draws = None
+
+        def forward(self, x):
+            if self.draws is None or not self.training:
+                return super().forward(x)
+            return x * next(self.draws).div_(1 - self.p)
+
+    draws_ahead = DEVICE == "cpu" and HIDDEN and 0.0 < DROPOUT < 1.0 \
+        and _draws_dropout_serially(torch)
+
     class MLP(nn.Module):
         def __init__(self, d_in, hidden, p):
             super().__init__()
             layers, d = [], d_in
             for h in hidden:
-                layers += [nn.Linear(d, h), nn.BatchNorm1d(h), nn.ReLU(), nn.Dropout(p)]
+                layers += [nn.Linear(d, h), nn.BatchNorm1d(h), nn.ReLU(), Dropout(p)]
                 d = h
             layers += [nn.Linear(d, 1)]
             self.net = nn.Sequential(*layers)
@@ -2382,6 +2445,15 @@ def _build_trainer(torch, cfg, X, stream, y, fold, feat_cols, keyed_shuffle=Fals
         # from one sample). Drop that single row for this epoch; the permutation is
         # reshuffled next epoch, so no row is systematically excluded from training.
         n_use = ntr - 1 if (ntr % BATCH) == 1 and ntr > BATCH else ntr
+        if draws_ahead:
+            # Both gathering paths cut an epoch into these minibatches.
+            sizes = [min(BATCH, n_use - i) for i in range(0, n_use, BATCH)]
+            draws = _dropout_draws(
+                torch, (n for _ in range(n_ep) for n in sizes), HIDDEN, 1 - DROPOUT
+            )
+            for mod in m.modules():
+                if isinstance(mod, Dropout):
+                    mod.draws = draws
         pg_budget = _pregather_budget_bytes(
             PREGATHER_GB,
             DEVICE,
@@ -3091,6 +3163,14 @@ def _rank_average_norm_into(scores, acc, chunk=1_000_000):
 
 def main():
     pin_path, out_path = sys.argv[1], sys.argv[2]
+
+    # Before torch loads its OpenMP runtime; the fold processes inherit it. GNU OpenMP threads
+    # busy-wait about 300,000 rounds at every barrier by default. A training step has dozens of
+    # barriers, so on a host that runs anything else the waiting threads hold the cores the
+    # last thread needs. 2,000 rounds bridge the gaps inside a step. The results do not depend
+    # on it. Runtimes other than libgomp ignore it.
+    if "OMP_WAIT_POLICY" not in os.environ:
+        os.environ.setdefault("GOMP_SPINCOUNT", "2000")
 
     import torch
 
