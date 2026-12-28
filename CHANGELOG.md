@@ -274,6 +274,13 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The fragment calibration of the pattern fit reads each fragment's m/z again.** With the
+  wider-tolerance re-read of the traces on (the default on spectra without 1/K0), the final
+  quantification pass had lost the fragment m/z, so `quant.pattern_frag_cal` corrected every
+  fragment as if it were at 600 m/z. Quantities change; identifications do not.
+
 ## [0.23.0] - 2026-12-27
 
 A minor release about speed and memory. The engine, the Python workers and the desktop
