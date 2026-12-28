@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use rayon::prelude::*;
+use timsrust::readers::DecodedFrame;
 use timsrust::{Frame, MSLevel, QuadrupoleSettings};
 
 use super::RawTdf;
@@ -56,10 +57,50 @@ const COMPACT_TOF_LO_MASK: u32 = (1u32 << COMPACT_TOF_SHIFT) - 1;
 /// Binary-search threshold inside one 64-TOF bucket.
 const LINEAR_SEARCH_CUTOFF: usize = 16;
 
-/// Serialized header length for [`TofFrame::encode_to`] / [`TofFrame::decode_from`]:
-/// `mode: u8`, `bucket_base: u32`, `n_lut: u32`, `n_ev: u32`, `n_ov: u32` (little-endian).
-const ENCODE_HEADER_LEN: usize = 17;
+/// The raw events of one frame, read scan by scan: an owned [`Frame`], or a
+/// [`DecodedFrame`], whose planes are unpacked on the fly without allocating a `Frame`.
+pub(crate) trait ScanEvents {
+    fn header(&self) -> &Frame;
+    fn n_scans(&self) -> usize;
+    /// Hand every scan in `a..b` to `f`, in scan order, as one or more
+    /// `(scan, TOF indices, intensities)` blocks.
+    fn visit(&self, a: usize, b: usize, f: impl FnMut(usize, &[u32], &[u32])) -> Result<()>;
+}
 
+impl ScanEvents for Frame {
+    fn header(&self) -> &Frame {
+        self
+    }
+
+    fn n_scans(&self) -> usize {
+        self.scan_offsets.len().saturating_sub(1)
+    }
+
+    fn visit(&self, a: usize, b: usize, mut f: impl FnMut(usize, &[u32], &[u32])) -> Result<()> {
+        for sc in a..b {
+            let r = self.scan_offsets[sc]..self.scan_offsets[sc + 1];
+            f(sc, &self.tof_indices[r.clone()], &self.intensities[r]);
+        }
+        Ok(())
+    }
+}
+
+impl ScanEvents for DecodedFrame<'_> {
+    fn header(&self) -> &Frame {
+        DecodedFrame::header(self)
+    }
+
+    fn n_scans(&self) -> usize {
+        self.scan_count()
+    }
+
+    fn visit(&self, a: usize, b: usize, mut f: impl FnMut(usize, &[u32], &[u32])) -> Result<()> {
+        self.visit_scan_range(a..b, |sc, tofs, intens| f(sc as usize, tofs, intens))
+            .map_err(anyhow::Error::from)
+    }
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Events {
     Compact {
         ev: Vec<u32>,
@@ -104,6 +145,7 @@ impl Scattered {
 
 /// A held frame: its quad settings and its raw events bucket-sorted by TOF, with a trimmed
 /// 64-TOF bucket lookup table (`lut[rel]` is the start index of bucket `bucket_base + rel`).
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct TofFrame {
     quad: Arc<QuadrupoleSettings>,
     events: Events,
@@ -168,14 +210,12 @@ fn normalize_scans(scans: &[(usize, usize)], n_scans: usize) -> Vec<(usize, usiz
 }
 
 fn scatter_events(
-    index: usize,
-    scan_offsets: &[usize],
-    tof_indices: &[u32],
-    intensities: &[u32],
+    src: &impl ScanEvents,
     ranges: &[(usize, usize)],
     tof_band: Option<(u32, u32)>,
     compact: bool,
 ) -> Result<Scattered> {
+    let index = src.header().index;
     let (base_b, span_b) = match tof_band {
         Some((lo, hi)) => {
             if lo > hi || lo > MAX_TOF {
@@ -190,17 +230,18 @@ fn scatter_events(
     let mut counts = vec![0u32; span_b];
     let (mut min_b, mut max_b) = (u32::MAX, 0u32);
     let mut total = 0usize;
+    let mut too_large = None;
     for &(s0, s1) in ranges {
-        for sc in s0..s1 {
-            let (a, b) = (scan_offsets[sc], scan_offsets[sc + 1]);
-            for &t in &tof_indices[a..b] {
+        src.visit(s0, s1, |_, tofs, _| {
+            for &t in tofs {
                 if let Some((lo, hi)) = tof_band {
                     if !(lo..=hi).contains(&t) {
                         continue;
                     }
                 }
                 if t > MAX_TOF {
-                    bail!("frame {index}: TOF index {t} does not fit the event packing");
+                    too_large = Some(t);
+                    continue;
                 }
                 let bk = t >> LUT_SHIFT;
                 counts[(bk - base_b) as usize] += 1;
@@ -208,7 +249,10 @@ fn scatter_events(
                 max_b = max_b.max(bk);
                 total += 1;
             }
-        }
+        })?;
+    }
+    if let Some(t) = too_large {
+        bail!("frame {index}: TOF index {t} does not fit the event packing");
     }
     if total == 0 {
         return Ok(Scattered::empty(compact));
@@ -234,10 +278,9 @@ fn scatter_events(
         let mut ev = vec![0u32; total];
         let mut overflow_tmp: Vec<(u32, u32, u32)> = Vec::new();
         for &(s0, s1) in ranges {
-            for sc in s0..s1 {
-                let (a, b) = (scan_offsets[sc], scan_offsets[sc + 1]);
+            src.visit(s0, s1, |sc, tofs, intens| {
                 let sc_bits = (sc as u32) << COMPACT_SCAN_SHIFT;
-                for (&t, &inten) in tof_indices[a..b].iter().zip(&intensities[a..b]) {
+                for (&t, &inten) in tofs.iter().zip(intens) {
                     if let Some((lo, hi)) = tof_band {
                         if !(lo..=hi).contains(&t) {
                             continue;
@@ -254,16 +297,15 @@ fn scatter_events(
                     ev[pos] = ((t & TOF_LO_MASK) << COMPACT_TOF_SHIFT) | sc_bits | inten_bits;
                     cursor[rel] += 1;
                 }
-            }
+            })?;
         }
         ScatteredEvents::Compact { ev, overflow_tmp }
     } else {
         let mut ev = vec![0u64; total];
         for &(s0, s1) in ranges {
-            for sc in s0..s1 {
-                let (a, b) = (scan_offsets[sc], scan_offsets[sc + 1]);
+            src.visit(s0, s1, |sc, tofs, intens| {
                 let sc_bits = (sc as u64) << SCAN_SHIFT;
-                for (&t, &inten) in tof_indices[a..b].iter().zip(&intensities[a..b]) {
+                for (&t, &inten) in tofs.iter().zip(intens) {
                     if let Some((lo, hi)) = tof_band {
                         if !(lo..=hi).contains(&t) {
                             continue;
@@ -274,7 +316,7 @@ fn scatter_events(
                     ev[pos] = ((t as u64) << TOF_SHIFT) | sc_bits | (inten as u64);
                     cursor[rel] += 1;
                 }
-            }
+            })?;
         }
         ScatteredEvents::Wide(ev)
     };
@@ -347,48 +389,24 @@ fn finish_scattered(quad: Arc<QuadrupoleSettings>, scattered: Scattered) -> TofF
 }
 
 fn build_filtered(
-    f: Frame,
+    src: &impl ScanEvents,
     scan_filter: Option<&[(usize, usize)]>,
     tof_band: Option<(u32, u32)>,
 ) -> Result<TofFrame> {
-    let Frame {
-        index,
-        scan_offsets,
-        tof_indices,
-        intensities,
-        quadrupole_settings: quad,
-        ..
-    } = f;
-    let n_scans = scan_offsets.len().saturating_sub(1);
+    let n_scans = src.n_scans();
     if n_scans >= MAX_SCANS {
-        bail!("frame {index}: {n_scans} scans do not fit the event packing");
+        bail!(
+            "frame {}: {n_scans} scans do not fit the event packing",
+            src.header().index
+        );
     }
+    let quad = src.header().quadrupole_settings.clone();
     let compact = n_scans <= COMPACT_MAX_SCANS;
-    let normalized;
-    let full = [(0usize, n_scans)];
-    let ranges: &[(usize, usize)] = match scan_filter {
-        Some(s) => {
-            normalized = normalize_scans(s, n_scans);
-            &normalized
-        }
-        None if n_scans > 0 => &full,
-        None => &[],
-    };
+    let ranges = normalize_scans(scan_filter.unwrap_or(&[(0, n_scans)]), n_scans);
     if ranges.is_empty() {
-        drop((scan_offsets, tof_indices, intensities));
         return Ok(TofFrame::empty(quad, compact));
     }
-    let scattered = scatter_events(
-        index,
-        &scan_offsets,
-        &tof_indices,
-        &intensities,
-        ranges,
-        tof_band,
-        compact,
-    )?;
-    // Release raw frame buffers before intra-bucket sorting to minimize peak RAM.
-    drop((scan_offsets, tof_indices, intensities));
+    let scattered = scatter_events(src, &ranges, tof_band, compact)?;
     Ok(finish_scattered(quad, scattered))
 }
 
@@ -499,17 +517,6 @@ fn compact_inten(e: u32, idx: usize, overflow: &[(u32, u32)]) -> f64 {
     overflow[i].1 as f64
 }
 
-fn read_u32_le(bytes: &[u8], off: &mut usize) -> Result<u32> {
-    let end = off
-        .checked_add(4)
-        .ok_or_else(|| anyhow!("tof frame decode offset overflow"))?;
-    let c = bytes
-        .get(*off..end)
-        .ok_or_else(|| anyhow!("tof frame encoding truncated"))?;
-    *off = end;
-    Ok(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-}
-
 impl TofFrame {
     fn empty(quad: Arc<QuadrupoleSettings>, compact: bool) -> TofFrame {
         TofFrame {
@@ -543,46 +550,35 @@ impl TofFrame {
         self.bucket_base + (self.lut.len() as u32 - 2)
     }
 
+    /// Heap bytes held by the events and their lookup table.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        let events = match &self.events {
+            Events::Compact { ev, overflow } => 4 * ev.len() + 8 * overflow.len(),
+            Events::Wide(ev) => 8 * ev.len(),
+        };
+        (events + 4 * self.lut.len()) as u64
+    }
+
     /// Pack and sort all events of a decoded frame.
     pub(crate) fn new(f: Frame) -> Result<TofFrame> {
-        build_filtered(f, None, None)
+        build_filtered(&f, None, None)
     }
 
     /// Pack and sort only the events whose TOF index lies in `[tof_lo, tof_hi]`.
-    pub(crate) fn new_tof_band(f: Frame, tof_lo: u32, tof_hi: u32) -> Result<TofFrame> {
-        build_filtered(f, None, Some((tof_lo, tof_hi)))
+    pub(crate) fn new_tof_band(
+        src: &impl ScanEvents,
+        tof_lo: u32,
+        tof_hi: u32,
+    ) -> Result<TofFrame> {
+        build_filtered(src, None, Some((tof_lo, tof_hi)))
     }
 
     /// Pack and sort only the events whose scan lies in `scans` (normalized internally).
-    pub(crate) fn new_for_scans(f: Frame, scans: &[(usize, usize)]) -> Result<TofFrame> {
-        build_filtered(f, Some(scans), None)
-    }
-
-    /// Pack and sort only the events of `f` whose scan lies in `scans`, borrowing `f` so
-    /// multiple disjoint slots can be extracted from a single decode before dropping `f`.
-    pub(crate) fn from_frame_scans_ref(f: &Frame, scans: &[(usize, usize)]) -> Result<TofFrame> {
-        let n_scans = f.scan_offsets.len().saturating_sub(1);
-        if n_scans >= MAX_SCANS {
-            bail!(
-                "frame {}: {n_scans} scans do not fit the event packing",
-                f.index
-            );
-        }
-        let compact = n_scans <= COMPACT_MAX_SCANS;
-        let ranges = normalize_scans(scans, n_scans);
-        if ranges.is_empty() {
-            return Ok(TofFrame::empty(f.quadrupole_settings.clone(), compact));
-        }
-        let scattered = scatter_events(
-            f.index,
-            &f.scan_offsets,
-            &f.tof_indices,
-            &f.intensities,
-            &ranges,
-            None,
-            compact,
-        )?;
-        Ok(finish_scattered(f.quadrupole_settings.clone(), scattered))
+    pub(crate) fn new_for_scans(
+        src: &impl ScanEvents,
+        scans: &[(usize, usize)],
+    ) -> Result<TofFrame> {
+        build_filtered(src, Some(scans), None)
     }
 
     /// Merge two `TofFrame`s built from disjoint scan ranges of the same frame in
@@ -723,138 +719,6 @@ impl TofFrame {
             bucket_base: new_base,
             lut,
         }
-    }
-
-    /// Encode this frame's event arrays (without `quad`) in little-endian format.
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
-        let (mode, n_ev, n_ov) = match &self.events {
-            Events::Compact { ev, overflow } => (0u8, ev.len(), overflow.len()),
-            Events::Wide(ev) => (1u8, ev.len(), 0usize),
-        };
-        let ev_bytes = if mode == 0 { n_ev * 4 } else { n_ev * 8 };
-        out.reserve(ENCODE_HEADER_LEN + self.lut.len() * 4 + ev_bytes + n_ov * 8);
-        out.push(mode);
-        out.extend_from_slice(&self.bucket_base.to_le_bytes());
-        out.extend_from_slice(&(self.lut.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(n_ev as u32).to_le_bytes());
-        out.extend_from_slice(&(n_ov as u32).to_le_bytes());
-        for &x in &self.lut {
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        match &self.events {
-            Events::Compact { ev, overflow } => {
-                for &e in ev {
-                    out.extend_from_slice(&e.to_le_bytes());
-                }
-                for &(idx, inten) in overflow {
-                    out.extend_from_slice(&idx.to_le_bytes());
-                    out.extend_from_slice(&inten.to_le_bytes());
-                }
-            }
-            Events::Wide(ev) => {
-                for &e in ev {
-                    out.extend_from_slice(&e.to_le_bytes());
-                }
-            }
-        }
-    }
-
-    /// Decode a frame encoded with [`TofFrame::encode_to`], re-attaching `quad`.
-    pub(crate) fn decode_from(
-        bytes: &[u8],
-        quad: Arc<QuadrupoleSettings>,
-    ) -> Result<(TofFrame, usize)> {
-        if bytes.len() < ENCODE_HEADER_LEN {
-            bail!("tof frame encoding shorter than header");
-        }
-        let mode = bytes[0];
-        if mode != 0 && mode != 1 {
-            bail!("tof frame encoding has invalid mode {mode}");
-        }
-        let mut off = 1usize;
-        let bucket_base = read_u32_le(bytes, &mut off)?;
-        let n_lut = read_u32_le(bytes, &mut off)? as usize;
-        let n_ev = read_u32_le(bytes, &mut off)? as usize;
-        let n_ov = read_u32_le(bytes, &mut off)? as usize;
-        if n_lut == 0 {
-            bail!("tof frame encoding has empty lut");
-        }
-        if n_lut > 1 && bucket_base.checked_add((n_lut - 2) as u32).is_none() {
-            bail!("tof frame encoding bucket range overflow");
-        }
-        if mode == 1 && n_ov != 0 {
-            bail!("wide tof frame encoding cannot have overflow entries");
-        }
-        let lut_bytes = n_lut
-            .checked_mul(4)
-            .ok_or_else(|| anyhow!("tof frame lut size overflow"))?;
-        let ev_stride = if mode == 0 { 4usize } else { 8usize };
-        let ev_bytes = n_ev
-            .checked_mul(ev_stride)
-            .ok_or_else(|| anyhow!("tof frame event size overflow"))?;
-        let ov_bytes = n_ov
-            .checked_mul(8)
-            .ok_or_else(|| anyhow!("tof frame overflow size overflow"))?;
-        let total = ENCODE_HEADER_LEN
-            .checked_add(lut_bytes)
-            .and_then(|x| x.checked_add(ev_bytes))
-            .and_then(|x| x.checked_add(ov_bytes))
-            .ok_or_else(|| anyhow!("tof frame total size overflow"))?;
-        if bytes.len() < total {
-            bail!("tof frame encoding truncated: {} < {total}", bytes.len());
-        }
-        let lut_slice = &bytes[off..off + lut_bytes];
-        off += lut_bytes;
-        let mut lut = Vec::with_capacity(n_lut);
-        for c in lut_slice.chunks_exact(4) {
-            lut.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-        }
-        if lut[0] != 0
-            || lut.last() != Some(&(n_ev as u32))
-            || !lut.windows(2).all(|w| w[0] <= w[1])
-        {
-            bail!("tof frame encoding has invalid lut bounds");
-        }
-        let ev_slice = &bytes[off..off + ev_bytes];
-        off += ev_bytes;
-        let events = if mode == 0 {
-            let mut ev = Vec::with_capacity(n_ev);
-            for c in ev_slice.chunks_exact(4) {
-                ev.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-            }
-            let ov_slice = &bytes[off..off + ov_bytes];
-            off += ov_bytes;
-            let mut overflow = Vec::with_capacity(n_ov);
-            let mut prev_idx: Option<u32> = None;
-            for c in ov_slice.chunks_exact(8) {
-                let idx = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                let inten = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-                if idx as usize >= n_ev || prev_idx.is_some_and(|p| idx <= p) {
-                    bail!("tof frame encoding has invalid overflow index {idx}");
-                }
-                prev_idx = Some(idx);
-                overflow.push((idx, inten));
-            }
-            Events::Compact { ev, overflow }
-        } else {
-            let mut ev = Vec::with_capacity(n_ev);
-            for c in ev_slice.chunks_exact(8) {
-                ev.push(u64::from_le_bytes([
-                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
-                ]));
-            }
-            Events::Wide(ev)
-        };
-        debug_assert_eq!(off, total);
-        Ok((
-            TofFrame {
-                quad,
-                events,
-                bucket_base,
-                lut,
-            },
-            total,
-        ))
     }
 
     /// The frame's quadrupole settings (its diaPASEF slots).
@@ -1707,7 +1571,7 @@ pub(crate) mod tests {
         }
         let scan_im: Vec<f64> = (0..16).map(|s| 1.5 - 0.05 * s as f64).collect();
         let full = TofFrame::new(build_synthetic_frame(16, &raw_ev)).unwrap();
-        let band = TofFrame::new_tof_band(build_synthetic_frame(16, &raw_ev), 64, 255).unwrap();
+        let band = TofFrame::new_tof_band(&build_synthetic_frame(16, &raw_ev), 64, 255).unwrap();
         assert_eq!(band.bucket_base, 1);
         assert!(band.lut.len() < full.lut.len());
         for (lo, hi) in [(64, 64), (64, 255), (150, 200), (199, 255)] {
@@ -1720,14 +1584,14 @@ pub(crate) mod tests {
                 sum_events(&full, &[(0, 16)], lo, hi, &scan_im)
             );
         }
-        let empty = TofFrame::new_tof_band(build_synthetic_frame(16, &raw_ev), 300, 100).unwrap();
+        let empty = TofFrame::new_tof_band(&build_synthetic_frame(16, &raw_ev), 300, 100).unwrap();
         assert!(empty.is_empty());
         assert_eq!(empty.bucket_base, 0);
         assert_eq!(empty.lut, vec![0]);
 
         // Unsorted, overlapping, and out-of-bounds scan ranges must never double-count.
         let scanned = TofFrame::new_for_scans(
-            build_synthetic_frame(16, &raw_ev),
+            &build_synthetic_frame(16, &raw_ev),
             &[(6, 12), (2, 8), (14, 99)],
         )
         .unwrap();
@@ -1738,7 +1602,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn merge_and_roundtrip_encode_decode_preserve_exact_events_and_overflows() {
+    fn merging_disjoint_slots_equals_the_frame_built_whole() {
         for n_scans in [16usize, 1025usize] {
             let mut raw_ev = Vec::new();
             let slots = [(0, 4), (4, 8), (8, n_scans)];
@@ -1757,20 +1621,16 @@ pub(crate) mod tests {
             // Add identical (tof, scan) overflowing entries split across disjoint scan ranges.
             let full_frame = build_synthetic_frame(n_scans, &raw_ev);
             let full = TofFrame::new(build_synthetic_frame(n_scans, &raw_ev)).unwrap();
-            let quad = full_frame.quadrupole_settings.clone();
             let mut merged: Option<TofFrame> = None;
             for &(a, b) in &slots {
-                let part = TofFrame::from_frame_scans_ref(&full_frame, &[(a, b)]).unwrap();
-                let mut buf = Vec::new();
-                part.encode_to(&mut buf);
-                let (decoded, consumed) = TofFrame::decode_from(&buf, quad.clone()).unwrap();
-                assert_eq!(consumed, buf.len());
+                let part = TofFrame::new_for_scans(&full_frame, &[(a, b)]).unwrap();
                 merged = Some(match merged {
-                    None => decoded,
-                    Some(prev) => TofFrame::merge(prev, decoded),
+                    None => part,
+                    Some(prev) => TofFrame::merge(prev, part),
                 });
             }
             let merged = merged.unwrap();
+            assert_eq!(merged, full);
             let scan_im: Vec<f64> = (0..n_scans).map(|s| 1.8 - 0.0005 * s as f64).collect();
             assert_eq!(
                 collect_events(&merged, &[(0, n_scans)], 0, 5000, n_scans),

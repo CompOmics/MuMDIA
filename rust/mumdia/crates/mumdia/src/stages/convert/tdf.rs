@@ -2094,7 +2094,7 @@ pub fn load(path: &str, p: &TdfParams) -> Result<TdfLoad> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const P: TdfParams = TdfParams {
@@ -2688,7 +2688,7 @@ mod tests {
 
     /// Encode one compression-type-2 `analysis.tdf_bin` frame blob. `peaks` must be sorted
     /// by `(scan, tof)` with `scan < n_scans`.
-    fn encode_tdf_frame_blob(n_scans: usize, peaks: &[(usize, u32, u32)]) -> Vec<u8> {
+    pub(crate) fn encode_tdf_frame_blob(n_scans: usize, peaks: &[(usize, u32, u32)]) -> Vec<u8> {
         assert!(n_scans > 0);
         let mut words = Vec::with_capacity(n_scans + 2 * peaks.len());
         words.push(n_scans as u32);
@@ -2782,7 +2782,10 @@ mod tests {
         d
     }
 
-    fn write_synthetic_d(tag: &str, frames: &[(i64, i64, usize, Vec<u8>)]) -> std::path::PathBuf {
+    pub(crate) fn write_synthetic_d(
+        tag: &str,
+        frames: &[(i64, i64, usize, Vec<u8>)],
+    ) -> std::path::PathBuf {
         let mut bin = Vec::new();
         let mut rows = Vec::with_capacity(frames.len());
         for (idx, (msms_type, num_peaks, num_scans, blob)) in frames.iter().enumerate() {
