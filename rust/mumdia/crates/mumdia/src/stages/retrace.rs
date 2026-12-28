@@ -38,7 +38,7 @@
 //!
 //! The chromatograms are streamed one row group at a time, holding the frames
 //! (`convert::tims_frames::TofFrame`) of the isolation windows the current rows need and,
-//! up to a budget, the other slots those frames were decoded with ([`SlotPark`]), so memory
+//! up to a budget, the other slots those frames were decoded with (`SlotPark`), so memory
 //! does not grow with the number of trace points.
 
 use std::collections::{BTreeMap, HashMap};
@@ -2077,7 +2077,7 @@ fn span_candidates(cid: &[u32], next_lo: usize) -> (usize, usize) {
 struct FrameBudgets {
     /// One TOF slab of the run's MS1 frames ([`Ms1SlabManager`]).
     ms1_slab: u64,
-    /// Decoded MS2 slots no current window wants ([`SlotPark`]).
+    /// Decoded MS2 slots no current window wants (`SlotPark`).
     park: u64,
 }
 
@@ -2653,7 +2653,7 @@ fn combined_win_scans(m: &Ms2FrameMeta, mask: u64) -> Vec<(usize, usize)> {
 }
 
 /// Hold the MS2 frames isolating any window in `want` (within `rt_min..=rt_max`). A frame
-/// decoded for one window parks the slots later windows will want ([`SlotPark`]), so a
+/// decoded for one window parks the slots later windows will want (`SlotPark`), so a
 /// frame with disjoint slots is decoded once while the budget lasts. `decode_slots` decodes
 /// a frame into one [`TofFrame`] per scan set. Returns the number of its calls.
 #[allow(clippy::too_many_arguments)]
