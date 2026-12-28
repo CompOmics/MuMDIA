@@ -2314,60 +2314,66 @@ fn decode_ms2(t: &TableFile, batch_rows: usize, single_decode: bool) -> Result<V
     Ok(out)
 }
 
-/// The full peak lists of the rows `rows` (file row positions, ascending, distinct) of the
-/// spectra table `ms2`, in that order. Cut and decoded in parallel as [`load_ms2`] cuts it;
-/// a part without one of the rows is not decoded.
-#[cfg(test)]
-pub(crate) fn read_ms2_rows(ms2: &str, rows: &[u32]) -> Result<Vec<Vec<Peak>>> {
-    let t = TableFile::open(ms2)?;
-    refuse_thinned(&t)?;
+/// Call `f(row, mz, intensity, out)` on the peaks of every row of the spectra table `t` (file
+/// row positions, the table cut and decoded in parallel as [`load_ms2`] cuts it) and return
+/// what the calls pushed, in row order. One batch per part is held at a time, never the run.
+pub(crate) fn scan_ms2_peaks<T: Send>(
+    t: &TableFile,
+    f: impl Fn(usize, &[f32], &[f32], &mut Vec<T>) + Sync,
+) -> Result<Vec<T>> {
+    refuse_thinned(t)?;
+    let batch_rows = table_batch_rows(t);
     let parts = t.row_parts(rayon::current_num_threads().min(DECODE_PARTS_MAX))?;
+    let opts = if parts.len() > 1 {
+        ScanOptions::default().with_decode_threads(1)
+    } else {
+        ScanOptions::default()
+    };
     let mut first = Vec::with_capacity(parts.len());
     let mut acc = 0usize;
     for p in &parts {
         first.push(acc);
         acc += p.nrows;
     }
-    let got: Vec<Result<Vec<Vec<Peak>>>> = parts
+    let got: Vec<Result<Vec<T>>> = parts
         .par_iter()
-        .zip(first.par_iter())
-        .map(|(p, &f0)| {
-            let a = rows.partition_point(|&r| (r as usize) < f0);
-            let b = rows.partition_point(|&r| (r as usize) < f0 + p.nrows);
-            let mut out = Vec::with_capacity(b - a);
-            if a == b {
-                return Ok(out);
-            }
-            let mut k = a;
-            let mut row = f0;
-            p.for_each_batch(Some(&["mz", "intensity"]), 1024, |batch| {
-                let mza = list_col(batch, "mz")?;
-                let ina = list_col(batch, "intensity")?;
-                for i in 0..mza.len() {
-                    if k < b && rows[k] as usize == row {
-                        let (mz, inten) = (mza.row_slice(i, "mz")?, ina.row_slice(i, "intensity")?);
-                        let n = mz.len().min(inten.len());
-                        out.push(
-                            mz[..n]
-                                .iter()
-                                .zip(&inten[..n])
-                                .map(|(&mz, &intensity)| Peak { mz, intensity })
-                                .collect(),
-                        );
-                        k += 1;
-                    }
+        .zip(first)
+        .map(|(p, mut row)| {
+            let mut out = Vec::new();
+            for batch in p.scan(Some(&["mz", "intensity"]), batch_rows, &opts)? {
+                let b = batch?;
+                let (mza, ina) = (list_col(&b, "mz")?, list_col(&b, "intensity")?);
+                for k in 0..mza.len() {
+                    let (mz, inten) = (mza.row_slice(k, "mz")?, ina.row_slice(k, "intensity")?);
+                    let n = mz.len().min(inten.len());
+                    f(row, &mz[..n], &inten[..n], &mut out);
                     row += 1;
                 }
-                Ok(())
-            })?;
+            }
             Ok(out)
         })
         .collect();
-    let mut all = Vec::with_capacity(rows.len());
+    let mut all = Vec::new();
     for g in got {
         all.extend(g?);
     }
     Ok(all)
+}
+
+/// The full peak lists of the rows `rows` (file row positions, ascending, distinct) of the
+/// spectra table `ms2`, in that order.
+#[cfg(test)]
+pub(crate) fn read_ms2_rows(ms2: &str, rows: &[u32]) -> Result<Vec<Vec<Peak>>> {
+    scan_ms2_peaks(&TableFile::open(ms2)?, |row, mz, inten, out| {
+        if rows.binary_search(&(row as u32)).is_ok() {
+            let peaks = mz.iter().zip(inten);
+            out.push(
+                peaks
+                    .map(|(&mz, &intensity)| Peak { mz, intensity })
+                    .collect(),
+            );
+        }
+    })
 }
 
 /// Index of the peak of `peaks` (m/z ascending) nearest `target` within `tol_ppm`, or `None`
@@ -5803,6 +5809,17 @@ mod tests {
                 let (got2, got1) = pool.install(|| (load_ms2(&p).unwrap(), load_ms1(&p).unwrap()));
                 assert_eq!(ms2_bits(&got2), want2, "{tag} ms2 @ {threads}");
                 assert_eq!(ms1_bits(&got1), want1, "{tag} ms1 @ {threads}");
+                // The streamed peaks are the same lists, in file order.
+                let t = TableFile::open(&p).unwrap();
+                let rows = pool.install(|| {
+                    scan_ms2_peaks(&t, |row, mz, x, out| {
+                        let bits = |(m, x): (&f32, &f32)| (m.to_bits(), x.to_bits());
+                        out.push((row as u32, mz.iter().zip(x).map(bits).collect::<Vec<_>>()));
+                    })
+                });
+                let mut in_file_order: Vec<_> = want2.iter().map(|s| (s.0, s.3.clone())).collect();
+                in_file_order.sort_by_key(|r| r.0);
+                assert_eq!(rows.unwrap(), in_file_order, "{tag} peaks @ {threads}");
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

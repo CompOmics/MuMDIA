@@ -157,12 +157,18 @@ fn load_range(p: &str, f: &str, lo: f64, hi: f64) -> Result<Library> {
     Library::load_for_stage(p, f, None, Some(span), 8, false)
 }
 
+fn name_ids(ids: &NameIds, r: std::ops::Range<usize>) -> Vec<u16> {
+    let mut out = Vec::new();
+    ids.slice(r).map_into(&mut out, |id| id);
+    out
+}
+
 fn frag_slice(lib: &Library, c: usize) -> (Vec<f32>, Vec<f32>, Vec<String>) {
     let r = lib.frag_range(c as u32);
     (
         lib.frag_mz[r.clone()].to_vec(),
         lib.frag_int[r.clone()].to_vec(),
-        lib.frag_name_id[r]
+        name_ids(&lib.frag_name_id, r)
             .iter()
             .map(|&id| lib.frag_name_dict[id as usize].clone())
             .collect(),
@@ -391,7 +397,7 @@ fn fragment_names_are_interned_in_first_appearance_order_over_in_range_rows() {
         "zz4", "a0", "y1", // 4
         "zz5", "zz5", "y9^2", // 5
     ];
-    let reference = |lo: u32, hi: u32| -> (Vec<String>, Vec<u16>) {
+    let reference = |lo: u32, hi: u32| -> (Vec<String>, NameIds) {
         let mut dict: Vec<String> = Vec::new();
         let mut map: std::collections::HashMap<&str, u16> = Default::default();
         let mut ids = Vec::new();
@@ -405,10 +411,10 @@ fn fragment_names_are_interned_in_first_appearance_order_over_in_range_rows() {
             });
             ids.push(id);
         }
-        (dict, ids)
+        (dict, ids.into())
     };
     // (full dictionary, full ids, range dictionary, range ids) of the first arm.
-    type NameArrays = (Vec<String>, Vec<u16>, Vec<String>, Vec<u16>);
+    type NameArrays = (Vec<String>, NameIds, Vec<String>, NameIds);
     let mut seen: Option<NameArrays> = None;
     for enc in ["dictionary", "plain", "fallback"] {
         for rg in [2usize, 1024] {
@@ -446,6 +452,78 @@ fn fragment_names_are_interned_in_first_appearance_order_over_in_range_rows() {
             match &seen {
                 None => seen = Some(got),
                 Some(s) => assert_eq!(s, &got, "{enc}/{rg} differs from the first encoding"),
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The ids are one byte each up to 256 names and two beyond, and either way they are the
+/// per-row first-appearance ids: through the merge of parts that are each small enough for a
+/// byte (`spread`) or not (`cycled`), through the scatter that overwrites those parts' ids on
+/// an unsorted table, on a band, at one thread and at several.
+#[test]
+fn name_ids_widen_past_256_names_on_every_load_path() {
+    let dir = unique_dir("name_width");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (p, _) = build_six_lib(&dir, "width", &[0, 1, 2, 3, 4, 5]);
+    // Past FRAG_BATCH_ROWS, so the parts start from the peeked dictionary; and below it.
+    for n in [3_000usize, FRAG_BATCH_ROWS + 600] {
+        for n_names in [255usize, 256, 257, 700] {
+            for (layout, cycled, sorted) in [
+                ("cycled", true, true),
+                ("spread", false, true),
+                ("unsorted", true, false),
+            ] {
+                let cid: Vec<u32> = (0..n)
+                    .map(|i| (i * 6 / n) as u32)
+                    .map(|c| if sorted { c } else { 5 - c })
+                    .collect();
+                let text: Vec<String> = (0..n)
+                    .map(|i| format!("n{}", if cycled { i % n_names } else { i * n_names / n }))
+                    .collect();
+                let names: Vec<&str> = text.iter().map(String::as_str).collect();
+                let f = dir
+                    .join(format!("{layout}_{n}_{n_names}.parquet"))
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                write_named_fragments(&f, &cid, &names, "dictionary", n / 7);
+                let reference = |lo: u32, hi: u32| {
+                    let mut dict: Vec<String> = Vec::new();
+                    let mut map: std::collections::HashMap<&str, u16> = Default::default();
+                    let mut rows: Vec<(u32, u16)> = Vec::new();
+                    for (&c, &s) in cid.iter().zip(&names) {
+                        if (lo..hi).contains(&c) {
+                            let id = *map.entry(s).or_insert_with(|| {
+                                dict.push(s.to_string());
+                                (dict.len() - 1) as u16
+                            });
+                            rows.push((c, id));
+                        }
+                    }
+                    rows.sort_by_key(|&(c, _)| c);
+                    (dict, rows.into_iter().map(|(_, id)| id).collect::<Vec<_>>())
+                };
+                for threads in [1usize, 6] {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .unwrap();
+                    let what = format!("{layout} n={n} names={n_names} threads={threads}");
+                    let (full, band) = pool.install(|| {
+                        (
+                            Library::load_for_stage(&p, &f, None, None, 8, false).unwrap(),
+                            load_range(&p, &f, 440.0, 530.0).unwrap(),
+                        )
+                    });
+                    for (lib, (dict, ids)) in [(&full, reference(0, 6)), (&band, reference(1, 4))] {
+                        assert_eq!(lib.frag_name_dict, dict, "{what}: dictionary");
+                        assert_eq!(name_ids(&lib.frag_name_id, 0..ids.len()), ids, "{what}");
+                        let width = if dict.len() <= 256 { 1 } else { 2 };
+                        assert_eq!(lib.frag_name_id.bytes(), width * ids.len(), "{what}");
+                    }
+                }
             }
         }
     }

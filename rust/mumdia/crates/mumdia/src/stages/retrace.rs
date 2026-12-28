@@ -36,13 +36,12 @@
 //! `ms1_apex_im` from the raw events at its new apex: extract's values describe the apex
 //! and the 1/K0 the re-pick left. The table keeps its schema version (v4).
 //!
-//! The frames inside the candidates' RT windows are decoded once and held
-//! (`convert::tims_frames::TofFrame`); the chromatograms are then streamed one row group at
-//! a time, so memory does not grow with the number of trace points.
+//! The chromatograms are streamed one row group at a time, holding the frames
+//! (`convert::tims_frames::TofFrame`) of the isolation windows the current rows need and,
+//! up to a budget, the other slots those frames were decoded with (`SlotPark`), so memory
+//! does not grow with the number of trace points.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -58,6 +57,7 @@ use mumdia_io::table::{
 };
 use rayon::prelude::*;
 use serde_json::json;
+use timsrust::readers::{DecodedFrame, FrameScratch};
 use timsrust::QuadrupoleSettings;
 use tracing::{info, warn};
 
@@ -97,9 +97,10 @@ const APEX_MZ_HALF_POINTS: usize = 2;
 const READER_EXTRAS: usize = 2;
 
 /// Extra readers of the process-wide pool not currently leased. Bounded at
-/// [`READER_EXTRAS`] (`2`): concurrent chains divide the three readers and the writer's
-/// in-flight row groups evenly via [`readers_for_chains`] and [`row_groups_in_flight_for`]
-/// so memory stays capped under `experiment.parallel_runs`.
+/// [`READER_EXTRAS`] (`2`): concurrent chains divide the three readers evenly via
+/// [`readers_for_chains`] so memory stays capped under `experiment.parallel_runs`. The
+/// writer's in-flight row groups are not divided: the codec pool admits at most its thread
+/// count of them, and 1 GiB, over the whole process.
 static READER_BUDGET: crate::sched::BudgetPool = crate::sched::BudgetPool::new(READER_EXTRAS);
 
 /// Readers a retrace call requests, dividing `1 + READER_EXTRAS` evenly across concurrent
@@ -107,12 +108,6 @@ static READER_BUDGET: crate::sched::BudgetPool = crate::sched::BudgetPool::new(R
 fn readers_for_chains(n_spans: usize, threads: usize, chains: usize) -> usize {
     let per_chain = ((1 + READER_EXTRAS) / chains.max(1)).max(1);
     n_spans.min(per_chain).min(threads).max(1)
-}
-
-/// Writer row groups kept in flight per retrace call, dividing
-/// [`chromatograms::ROW_GROUPS_IN_FLIGHT`] evenly across concurrent chains (at least one).
-fn row_groups_in_flight_for(chains: usize) -> usize {
-    (chromatograms::ROW_GROUPS_IN_FLIGHT / chains.max(1)).max(1)
 }
 
 /// Kept as a no-op so `run_experiment` compiles unchanged while [`READER_BUDGET`] stays
@@ -131,10 +126,12 @@ const REPICK_RT_HW_S: f64 = 1.5;
 
 const DEFAULT_MS1_SLAB_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MIN_MS1_SLAB_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+const MAX_MS1_SLAB_BYTES: u64 = 4 * DEFAULT_MS1_SLAB_BYTES;
+const MAX_PARK_BYTES: u64 = 2 * DEFAULT_MS1_SLAB_BYTES;
 const MAX_MS1_SLABS: usize = 16;
 const MS1_SAMPLE_FRAMES: usize = 16;
 const MAX_WINDOWS_PER_SUBSPAN: usize = 2;
-const SPILL_DECODE_CHUNK: usize = 256;
+const DECODE_CHUNK: usize = 256;
 const APEX_MZ_SLOTS: usize = 2 * APEX_MZ_HALF_POINTS + 1;
 
 pub struct RetraceParams<'a> {
@@ -2075,6 +2072,82 @@ fn span_candidates(cid: &[u32], next_lo: usize) -> (usize, usize) {
     (lo, hi)
 }
 
+/// What one retrace call may hold beyond the frames its current span needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameBudgets {
+    /// One TOF slab of the run's MS1 frames ([`Ms1SlabManager`]).
+    ms1_slab: u64,
+    /// Decoded MS2 slots no current window wants (`SlotPark`).
+    park: u64,
+}
+
+impl FrameBudgets {
+    fn for_this_chain() -> Self {
+        // Without a reading of the free memory, half of the installed memory is assumed free.
+        let available = crate::sched::memory_reading()
+            .map(|m| m.available)
+            .or_else(|| crate::memlog::total_memory().map(|t| t / 2));
+        Self::of(available, crate::sched::chains_in_flight() as u64)
+    }
+
+    /// Budgets of one of `chains` chains sharing `available` bytes. The slab passes 1 GiB only
+    /// above 16 GiB per chain, so a small machine is not asked for more by its larger maximum.
+    fn of(available: Option<u64>, chains: u64) -> Self {
+        match available.map(|b| b / chains) {
+            Some(b) => Self {
+                ms1_slab: (b / 4)
+                    .clamp(MIN_MS1_SLAB_BYTES, DEFAULT_MS1_SLAB_BYTES)
+                    .max((b / 16).min(MAX_MS1_SLAB_BYTES)),
+                park: (b / 8).min(MAX_PARK_BYTES),
+            },
+            None => Self {
+                ms1_slab: DEFAULT_MS1_SLAB_BYTES,
+                park: DEFAULT_MS1_SLAB_BYTES / chains,
+            },
+        }
+    }
+}
+
+/// Decodes frames of the `.d` into reused buffers, one set per concurrent caller.
+struct FrameDecoder<'a> {
+    raw: &'a RawTdf,
+    path: &'a str,
+    scratch: Mutex<Vec<FrameScratch>>,
+}
+
+impl<'a> FrameDecoder<'a> {
+    fn new(raw: &'a RawTdf, path: &'a str) -> Self {
+        Self {
+            raw,
+            path,
+            scratch: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn with<R>(&self, fi: usize, f: impl FnOnce(&DecodedFrame) -> Result<R>) -> Result<R> {
+        let pool = || self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scratch = pool().pop().unwrap_or_default();
+        let r = self
+            .raw
+            .decode_into(fi, &mut scratch)
+            .map_err(anyhow::Error::from)
+            .and_then(|d| f(&d))
+            .map_err(|e| anyhow!("{}: frame {fi}: {e}", self.path));
+        pool().push(scratch);
+        r
+    }
+
+    /// One [`TofFrame`] per scan set of `slots`, from a single decode of frame `fi`.
+    fn slots(&self, fi: usize, slots: &[Vec<(usize, usize)>]) -> Result<Vec<TofFrame>> {
+        self.with(fi, |d| {
+            slots
+                .iter()
+                .map(|scans| TofFrame::new_for_scans(d, scans))
+                .collect()
+        })
+    }
+}
+
 enum Ms1Mode {
     /// `retrace.ms1 == false` or no active MS1 frames in `rt_min..=rt_max`.
     Disabled,
@@ -2106,6 +2179,7 @@ impl Ms1SlabManager {
         ms1_denoise: Option<&Ms1Denoise>,
         (pmz_min, pmz_max): (f64, f64),
         n_scans: usize,
+        slab_budget: u64,
         raw: &RawTdf,
         path: &str,
     ) -> Result<(Self, usize)> {
@@ -2191,14 +2265,6 @@ impl Ms1SlabManager {
         let mean_events = total_sampled_events / sampled_count.max(1);
         let event_bytes = if n_scans <= 1024 { 4u64 } else { 8u64 };
         let est_ms1_bytes = active_ms1.len() as u64 * mean_events as u64 * event_bytes;
-        let slab_budget = match crate::sched::memory_reading() {
-            Some(m) => {
-                let chains = crate::sched::chains_in_flight().max(1) as u64;
-                let per_chain = m.available / chains;
-                (per_chain / 4).clamp(MIN_MS1_SLAB_BYTES, DEFAULT_MS1_SLAB_BYTES)
-            }
-            None => DEFAULT_MS1_SLAB_BYTES,
-        };
         let n_slabs = (est_ms1_bytes.div_ceil(slab_budget) as usize).clamp(1, MAX_MS1_SLABS);
         sample_tofs.sort_unstable();
         let mut slab_ends = Vec::with_capacity(n_slabs);
@@ -2227,8 +2293,7 @@ impl Ms1SlabManager {
         &mut self,
         frames: &mut [Option<TofFrame>],
         need: (u32, u32),
-        raw: &RawTdf,
-        path: &str,
+        dec: &FrameDecoder,
     ) -> Result<usize> {
         if need.0 > need.1 {
             return Ok(0);
@@ -2266,10 +2331,7 @@ impl Ms1SlabManager {
         let decoded: Vec<(usize, TofFrame)> = active_ms1
             .par_iter()
             .map(|&fi| -> Result<(usize, TofFrame)> {
-                let f = raw
-                    .frame(fi)
-                    .map_err(|e| anyhow!("{path}: frame {fi}: {e}"))?;
-                Ok((fi, TofFrame::new_tof_band(f, new_lo, new_hi)?))
+                dec.with(fi, |d| Ok((fi, TofFrame::new_tof_band(d, new_lo, new_hi)?)))
             })
             .collect::<Result<_>>()?;
         let n = decoded.len();
@@ -2418,11 +2480,9 @@ struct Ms2FrameMeta {
     /// Merged scan ranges for each window in `wins` (parallel to `wins`).
     win_scans: Vec<Vec<(usize, usize)>>,
     /// True iff `wins.len() <= 64` and distinct windows have pairwise disjoint scan ranges.
-    can_spill: bool,
+    can_park: bool,
     /// Structural index into `quad_table` returned by [`build_ms2_meta_from_quads`].
     quad_id: u32,
-    /// Cloned handle from the frame header so `SlotSpill` never serializes `QuadrupoleSettings`.
-    quad: Arc<QuadrupoleSettings>,
 }
 
 type WinBoundsAndMeta = (
@@ -2431,7 +2491,6 @@ type WinBoundsAndMeta = (
     Vec<Arc<QuadrupoleSettings>>,
 );
 type FallbackDecoded = (usize, usize, Vec<(usize, usize)>, TofFrame);
-type SpillReadJob = (usize, PathBuf, HashMap<u32, (usize, u8)>);
 
 fn build_ms2_meta_from_quads(
     quads: &[Arc<QuadrupoleSettings>],
@@ -2502,139 +2561,85 @@ fn build_ms2_meta_from_quads(
             *sr = merged;
         }
         intervals.sort_unstable();
-        let can_spill = wins.len() <= 64 && intervals.windows(2).all(|w| w[0].1 <= w[1].0);
+        let can_park = wins.len() <= 64 && intervals.windows(2).all(|w| w[0].1 <= w[1].0);
         meta.push(Ms2FrameMeta {
             wins,
             win_scans,
-            can_spill,
+            can_park,
             quad_id,
-            quad: q.clone(),
         });
     }
     Ok((win_bounds, meta, quad_table))
 }
 
-static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct SlotSpill {
-    dir: Option<PathBuf>,
-    base_dir: PathBuf,
-    writers: Vec<Option<BufWriter<std::fs::File>>>,
+/// Slots of decoded MS2 frames that no current window wants, kept so that a later window
+/// does not decode their frame again. A slot that does not fit the budget is dropped, and
+/// its frame is decoded again when the slot is wanted.
+struct SlotPark {
+    /// The parked slots of each MS2 frame, as bits over `Ms2FrameMeta::wins`.
+    mask: Vec<u64>,
+    slots: HashMap<(usize, usize), TofFrame>,
+    /// The isolation windows some candidate of the run needs; no other slot is parked.
+    needed: Vec<bool>,
+    bytes: u64,
+    budget: u64,
+    /// A slot was refused since one was last taken: building more would be wasted.
+    full: bool,
 }
 
-impl SlotSpill {
-    fn new(n_windows: usize, out_path: &str) -> Self {
-        let base_dir = Path::new(out_path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+impl SlotPark {
+    fn new(n_ms2: usize, budget: u64, needed: Vec<bool>) -> Self {
         Self {
-            dir: None,
-            base_dir,
-            writers: (0..n_windows).map(|_| None).collect(),
+            mask: vec![0; n_ms2],
+            slots: HashMap::new(),
+            needed,
+            bytes: 0,
+            budget,
+            full: budget == 0,
         }
     }
 
-    #[cfg(test)]
-    fn new_in(n_windows: usize, base_dir: PathBuf) -> Self {
-        Self {
-            dir: None,
-            base_dir,
-            writers: (0..n_windows).map(|_| None).collect(),
+    fn put(&mut self, j: usize, p: usize, tf: TofFrame) {
+        let bytes = tf.heap_bytes();
+        if self.bytes + bytes > self.budget {
+            self.full = true;
+            return;
         }
+        self.bytes += bytes;
+        self.mask[j] |= 1u64 << p;
+        self.slots.insert((j, p), tf);
     }
 
-    fn ensure_dir(&mut self) -> Result<&Path> {
-        if self.dir.is_none() {
-            let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let d = self.base_dir.join(format!(
-                ".mumdia_retrace_spill_{}_{}",
-                std::process::id(),
-                seq
-            ));
-            std::fs::create_dir_all(&d)
-                .with_context(|| format!("retrace: creating spill directory {}", d.display()))?;
-            self.dir = Some(d);
-        }
-        Ok(self.dir.as_deref().expect("created above"))
-    }
-
-    fn win_path(dir: &Path, w: usize) -> PathBuf {
-        dir.join(format!("win_{w}.bin"))
-    }
-
-    fn append(&mut self, w: usize, fi: u32, payload: &[u8]) -> Result<()> {
-        let dir = self.ensure_dir()?.to_path_buf();
-        if self.writers[w].is_none() {
-            let path = Self::win_path(&dir, w);
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .with_context(|| format!("retrace: opening spill file {}", path.display()))?;
-            self.writers[w] = Some(BufWriter::with_capacity(256 * 1024, file));
-        }
-        let bw = self.writers[w].as_mut().expect("opened above");
-        let len = u32::try_from(payload.len())
-            .map_err(|_| anyhow!("retrace: spilled frame {fi} exceeds 4 GiB"))?;
-        bw.write_all(&fi.to_le_bytes())?;
-        bw.write_all(&len.to_le_bytes())?;
-        bw.write_all(payload)?;
-        Ok(())
-    }
-
-    fn flush_window(&mut self, w: usize) -> Result<()> {
-        if let Some(bw) = self.writers[w].as_mut() {
-            bw.flush()?;
-        }
-        Ok(())
-    }
-
-    fn window_file_path(&self, w: usize) -> Option<PathBuf> {
-        self.dir.as_ref().map(|d| Self::win_path(d, w))
-    }
-}
-
-impl Drop for SlotSpill {
-    fn drop(&mut self) {
-        // Close all file handles before removing the directory (required on Windows).
-        self.writers.clear();
-        if let Some(dir) = self.dir.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+    fn take(&mut self, j: usize, p: usize) -> Option<TofFrame> {
+        let tf = self.slots.remove(&(j, p))?;
+        self.bytes -= tf.heap_bytes();
+        self.mask[j] &= !(1u64 << p);
+        self.full = false;
+        Some(tf)
     }
 }
 
 struct Ms2FrameState {
     loaded_mask: Vec<u64>,
-    spilled_mask: Vec<u64>,
     fallback_scans: HashMap<usize, Vec<(usize, usize)>>,
+    park: SlotPark,
 }
 
 impl Ms2FrameState {
-    fn new(n_ms2: usize) -> Self {
+    fn new(n_ms2: usize, park_budget: u64, needed: Vec<bool>) -> Self {
         Self {
             loaded_mask: vec![0; n_ms2],
-            spilled_mask: vec![0; n_ms2],
             fallback_scans: HashMap::new(),
+            park: SlotPark::new(n_ms2, park_budget, needed),
         }
     }
 }
 
 struct DecodedMs2 {
     j: usize,
-    fi: usize,
     need_mask: u64,
     active: TofFrame,
-    spills: Vec<(u16, u8, Vec<u8>)>,
-}
-
-struct SpilledLoad {
-    fi: usize,
-    j: usize,
-    p: u8,
-    tf: TofFrame,
+    parked: Vec<(usize, TofFrame)>,
 }
 
 fn combined_win_scans(m: &Ms2FrameMeta, mask: u64) -> Vec<(usize, usize)> {
@@ -2647,25 +2652,33 @@ fn combined_win_scans(m: &Ms2FrameMeta, mask: u64) -> Vec<(usize, usize)> {
     scans
 }
 
-/// Hold the MS2 frames isolating any window in `want` (within `rt_min..=rt_max`) using
-/// single-decode per-slot spilling so disjoint diaPASEF frames are decoded from `.d` once.
-/// Returns the number of actual `decode_frame` calls performed.
+/// Hold the MS2 frames isolating any window in `want` (within `rt_min..=rt_max`). A frame
+/// decoded for one window parks the slots later windows will want (`SlotPark`), so a
+/// frame with disjoint slots is decoded once while the budget lasts. `decode_slots` decodes
+/// a frame into one [`TofFrame`] per scan set. Returns the number of its calls.
 #[allow(clippy::too_many_arguments)]
-fn hold_window_frames_spilled_with(
+fn hold_window_frames(
     frames: &mut [Option<TofFrame>],
     want: &[bool],
+    win_bounds: &[(f64, f64)],
     meta: &[Ms2FrameMeta],
     state: &mut Ms2FrameState,
-    spill: &mut SlotSpill,
     ms2_fi: &[usize],
     ms2_rt: &[f64],
     (rt_min, rt_max): (f64, f64),
-    decode_frame: &(impl Fn(usize) -> Result<timsrust::Frame> + Sync),
+    decode_slots: &(impl Fn(usize, &[Vec<(usize, usize)>]) -> Result<Vec<TofFrame>> + Sync),
 ) -> Result<usize> {
+    // The candidates ascend in precursor m/z, so only windows above the lowest wanted one
+    // are still to come.
+    let floor = win_bounds
+        .iter()
+        .zip(want)
+        .filter(|(_, &w)| w)
+        .fold(f64::INFINITY, |m, (b, _)| m.min(b.0));
     let mut evicted: Vec<TofFrame> = Vec::new();
     let mut to_decode: Vec<(usize, u64)> = Vec::new();
     let mut to_decode_fallback: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-    let mut from_spill: Vec<(usize, u64)> = Vec::new();
+    let mut from_park: Vec<(usize, u64)> = Vec::new();
     for (j, m) in meta.iter().enumerate() {
         let fi = ms2_fi[j];
         let in_rt = (rt_min..=rt_max).contains(&ms2_rt[j]);
@@ -2677,7 +2690,7 @@ fn hold_window_frames_spilled_with(
             state.fallback_scans.remove(&j);
             continue;
         }
-        if m.can_spill {
+        if m.can_park {
             let mut need_mask = 0u64;
             for (p, &w) in m.wins.iter().enumerate() {
                 if want[w as usize] {
@@ -2698,21 +2711,24 @@ fn hold_window_frames_spilled_with(
                     0
                 };
                 let missing = need_mask & !resident;
-                if (state.spilled_mask[j] & missing) == missing {
-                    if resident != 0 && (resident & need_mask) == 0 {
+                if (state.park.mask[j] & missing) == missing {
+                    if (resident & need_mask) == 0 {
                         if let Some(old) = frames[fi].take() {
                             evicted.push(old);
                         }
                         state.loaded_mask[j] = 0;
-                        from_spill.push((j, need_mask));
-                    } else {
-                        from_spill.push((j, missing));
                     }
+                    from_park.push((j, missing));
                 } else {
                     if let Some(old) = frames[fi].take() {
                         evicted.push(old);
                     }
                     state.loaded_mask[j] = 0;
+                    for p in 0..m.wins.len() {
+                        if (need_mask & (1u64 << p)) != 0 {
+                            state.park.take(j, p);
+                        }
+                    }
                     to_decode.push((j, need_mask));
                 }
             }
@@ -2750,44 +2766,56 @@ fn hold_window_frames_spilled_with(
         evicted.into_par_iter().for_each(drop);
     }
 
+    // Before the decodes, so that what is taken makes room for what they park.
+    for (j, missing) in from_park {
+        let fi = ms2_fi[j];
+        for p in (0..meta[j].wins.len()).filter(|p| (missing & (1u64 << p)) != 0) {
+            if let Some(tf) = state.park.take(j, p) {
+                frames[fi] = Some(match frames[fi].take() {
+                    Some(existing) => TofFrame::merge(existing, tf),
+                    None => tf,
+                });
+                state.loaded_mask[j] |= 1u64 << p;
+            }
+        }
+    }
+
     let mut decoded_count = 0usize;
-    for chunk in to_decode.chunks(SPILL_DECODE_CHUNK) {
+    for chunk in to_decode.chunks(DECODE_CHUNK) {
+        let park = &state.park;
         let items: Vec<DecodedMs2> = chunk
             .par_iter()
             .map(|&(j, need_mask)| -> Result<DecodedMs2> {
-                let fi = ms2_fi[j];
                 let m = &meta[j];
-                let already_spilled = state.spilled_mask[j];
-                let f = decode_frame(fi)?;
-                let active_scans = combined_win_scans(m, need_mask);
-                let active = TofFrame::from_frame_scans_ref(&f, &active_scans)?;
-                let mut spills = Vec::new();
+                let mut slots = vec![combined_win_scans(m, need_mask)];
+                let mut extra = Vec::new();
                 for (p, &w) in m.wins.iter().enumerate() {
-                    let bit = 1u64 << p;
-                    if (need_mask & bit) == 0 && (already_spilled & bit) == 0 {
-                        let slot_tf = TofFrame::from_frame_scans_ref(&f, &m.win_scans[p])?;
-                        let mut buf = Vec::new();
-                        slot_tf.encode_to(&mut buf);
-                        spills.push((w, p as u8, buf));
+                    let held = need_mask | park.mask[j];
+                    let w = w as usize;
+                    let ahead = park.needed[w] && win_bounds[w].0 > floor;
+                    if !park.full && ahead && (held & (1u64 << p)) == 0 {
+                        extra.push(p);
+                        slots.push(m.win_scans[p].clone());
                     }
                 }
-                drop(f);
+                let mut built = decode_slots(ms2_fi[j], &slots)?.into_iter();
+                let active = built
+                    .next()
+                    .ok_or_else(|| anyhow!("retrace: a frame decode returned no slot"))?;
                 Ok(DecodedMs2 {
                     j,
-                    fi,
                     need_mask,
                     active,
-                    spills,
+                    parked: extra.into_iter().zip(built).collect(),
                 })
             })
             .collect::<Result<_>>()?;
         decoded_count += items.len();
         for item in items {
-            for (w, p, buf) in item.spills {
-                spill.append(w as usize, item.fi as u32, &buf)?;
-                state.spilled_mask[item.j] |= 1u64 << p;
+            for (p, tf) in item.parked {
+                state.park.put(item.j, p, tf);
             }
-            frames[item.fi] = Some(item.active);
+            frames[ms2_fi[item.j]] = Some(item.active);
             state.loaded_mask[item.j] = item.need_mask;
         }
     }
@@ -2797,8 +2825,9 @@ fn hold_window_frames_spilled_with(
             .into_par_iter()
             .map(|(j, merged)| -> Result<FallbackDecoded> {
                 let fi = ms2_fi[j];
-                let f = decode_frame(fi)?;
-                let tf = TofFrame::new_for_scans(f, &merged)?;
+                let tf = decode_slots(fi, std::slice::from_ref(&merged))?
+                    .pop()
+                    .ok_or_else(|| anyhow!("retrace: a frame decode returned no slot"))?;
                 Ok((j, fi, merged, tf))
             })
             .collect::<Result<_>>()?;
@@ -2809,116 +2838,7 @@ fn hold_window_frames_spilled_with(
         }
     }
 
-    if !from_spill.is_empty() {
-        let mut needed_wins: BTreeMap<usize, HashMap<u32, (usize, u8)>> = BTreeMap::new();
-        for (j, missing) in from_spill {
-            let fi = ms2_fi[j] as u32;
-            for (p, &w) in meta[j].wins.iter().enumerate() {
-                if (missing & (1u64 << p)) != 0 {
-                    needed_wins
-                        .entry(w as usize)
-                        .or_default()
-                        .insert(fi, (j, p as u8));
-                }
-            }
-        }
-        let mut read_jobs: Vec<SpillReadJob> = Vec::with_capacity(needed_wins.len());
-        for (w, wanted_map) in needed_wins {
-            spill.flush_window(w)?;
-            let path = spill
-                .window_file_path(w)
-                .ok_or_else(|| anyhow!("retrace: missing spill file for window {w}"))?;
-            read_jobs.push((w, path, wanted_map));
-        }
-        let loaded_batches: Vec<Vec<SpilledLoad>> = read_jobs
-            .into_par_iter()
-            .map(|(w, path, wanted_map)| -> Result<Vec<SpilledLoad>> {
-                let file = std::fs::File::open(&path)
-                    .with_context(|| format!("retrace: opening spill file {}", path.display()))?;
-                let mut br = BufReader::with_capacity(256 * 1024, file);
-                let mut hdr = [0u8; 8];
-                let mut buf = Vec::new();
-                let mut remaining = wanted_map.len();
-                let mut out = Vec::with_capacity(remaining);
-                while remaining > 0 {
-                    match br.read_exact(&mut hdr) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                        Err(e) => return Err(e.into()),
-                    }
-                    let fi = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-                    let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-                    if let Some(&(j, p)) = wanted_map.get(&fi) {
-                        buf.resize(len, 0);
-                        br.read_exact(&mut buf)?;
-                        let (tf, consumed) = TofFrame::decode_from(&buf, meta[j].quad.clone())?;
-                        if consumed != len {
-                            bail!(
-                                "retrace: spill record length mismatch for frame {fi}: {consumed} != {len}"
-                            );
-                        }
-                        out.push(SpilledLoad {
-                            fi: fi as usize,
-                            j,
-                            p,
-                            tf,
-                        });
-                        remaining -= 1;
-                    } else {
-                        br.seek_relative(len as i64)?;
-                    }
-                }
-                if remaining > 0 {
-                    bail!(
-                        "retrace: spill file {} missing {remaining} frames for window {w}",
-                        path.display()
-                    );
-                }
-                Ok(out)
-            })
-            .collect::<Result<_>>()?;
-        for batch in loaded_batches {
-            for item in batch {
-                let merged = match frames[item.fi].take() {
-                    Some(existing) => TofFrame::merge(existing, item.tf),
-                    None => item.tf,
-                };
-                frames[item.fi] = Some(merged);
-                state.loaded_mask[item.j] |= 1u64 << item.p;
-            }
-        }
-    }
-
     Ok(decoded_count)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn hold_window_frames_spilled(
-    frames: &mut [Option<TofFrame>],
-    want: &[bool],
-    meta: &[Ms2FrameMeta],
-    state: &mut Ms2FrameState,
-    spill: &mut SlotSpill,
-    ms2_fi: &[usize],
-    ms2_rt: &[f64],
-    rt_range: (f64, f64),
-    raw: &RawTdf,
-    path: &str,
-) -> Result<usize> {
-    hold_window_frames_spilled_with(
-        frames,
-        want,
-        meta,
-        state,
-        spill,
-        ms2_fi,
-        ms2_rt,
-        rt_range,
-        &|fi| {
-            raw.frame(fi)
-                .map_err(|e| anyhow!("{path}: frame {fi}: {e}"))
-        },
-    )
 }
 
 #[derive(Default)]
@@ -5130,6 +5050,11 @@ fn read_retrace_windows(
 /// Rebuild the chromatograms of one run from its raw events, and patch its
 /// `psms_extracted` (module docs). Returns both tables with their hashes.
 pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
+    run_budgeted(p, None)
+}
+
+/// [`run_hashed`] under `budgets`, or under this chain's share of the memory.
+fn run_budgeted(p: RetraceParams, budgets: Option<FrameBudgets>) -> Result<RetraceWritten> {
     let t0 = Instant::now();
     mumdia_io::refuse_output_over_input(
         p.out,
@@ -5154,7 +5079,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         ms2_rt,
     } = fx;
     // Per-MS2-frame isolation window metadata, structural `quad_id` table, and disjointness
-    // check for single-decode per-slot spilling (`SlotSpill`).
+    // check for parking the slots a frame is decoded with (`SlotPark`).
     let ms2_quads: Vec<Arc<QuadrupoleSettings>> = ms2_fi
         .iter()
         .map(|&i| heads[i].quadrupole_settings.clone())
@@ -5230,6 +5155,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
             }
         }
     }
+    let needed_wins = windows_for_cids(&win_bounds, &pmz, ex_cid.iter().copied());
     drop((ex_cid, ex_rank, ex_im, ex_rt));
 
     // Traces padded beyond the windows for quantification (`extract::TracePad`, recorded in
@@ -5301,6 +5227,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
     let mut frames_own: Vec<Option<TofFrame>> =
         std::iter::repeat_with(|| None).take(heads.len()).collect();
     drop(heads);
+    let budgets = budgets.unwrap_or_else(FrameBudgets::for_this_chain);
     let (mut ms1_slab_mgr, mut decoded) = Ms1SlabManager::init(
         &mut frames_own,
         &ms1_fi,
@@ -5310,6 +5237,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         ms1_denoise.as_ref(),
         (pmz_min, pmz_max),
         scan_im.len(),
+        budgets.ms1_slab,
         &raw,
         p.raw,
     )?;
@@ -5341,8 +5269,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
     let mut dumped: Vec<(u32, u32, f64, f64)> = Vec::new();
     let mut t_repick = 0u128;
     let mut t_windows = 0u128;
-    let mut ms2_state = Ms2FrameState::new(ms2_fi.len());
-    let mut spill = SlotSpill::new(win_bounds.len(), p.out);
+    let mut ms2_state = Ms2FrameState::new(ms2_fi.len(), budgets.park, needed_wins);
     let mut scratch = FrameMajorScratch::default();
     let (win_bounds, ms2_meta, ms2_quad_id, quad_table) =
         (&win_bounds, &ms2_meta, &ms2_quad_id, &quad_table);
@@ -5355,6 +5282,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
     let ftol = frag_tol * 1e-6;
     let (ms1_rt, ms1_fi, ms2_rt, ms2_fi) = (&ms1_rt, &ms1_fi, &ms2_rt, &ms2_fi);
     let (scan_im, raw, mass_off) = (&scan_im, &raw, &mass_off);
+    let dec = FrameDecoder::new(raw, p.raw);
     let pmz = &pmz;
     let pad_win = &pad_win;
 
@@ -5427,7 +5355,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         });
         let writer = sc.spawn(move || -> Result<Option<(Written, u128)>> {
             let mut w = chromatograms::writer(&writer_path, rg_rows, layout)
-                .with_row_groups_in_flight(row_groups_in_flight_for(chains))
+                .with_row_groups_in_flight(chromatograms::ROW_GROUPS_IN_FLIGHT)
                 .with_content_hash();
             let mut t_write = 0u128;
             loop {
@@ -5492,17 +5420,16 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                             sub_groups.iter().map(|&(g0, _)| part_span.cid[g0]),
                         );
                         let tw = Instant::now();
-                        decoded += hold_window_frames_spilled(
+                        decoded += hold_window_frames(
                             &mut frames_own,
                             &sub_want,
+                            win_bounds,
                             ms2_meta,
                             &mut ms2_state,
-                            &mut spill,
                             ms2_fi,
                             ms2_rt,
                             (rt_min, rt_max),
-                            raw,
-                            p.raw,
+                            &|fi, slots| dec.slots(fi, slots),
                         )?;
                         t_windows += tw.elapsed().as_millis();
                         if let Some(data) = &repick_data {
@@ -5553,8 +5480,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
                             p.cfg.ms1,
                         );
                         let tw_ms1 = Instant::now();
-                        decoded +=
-                            ms1_slab_mgr.ensure_range(&mut frames_own, ms1_need, raw, p.raw)?;
+                        decoded += ms1_slab_mgr.ensure_range(&mut frames_own, ms1_need, &dec)?;
                         t_windows += tw_ms1.elapsed().as_millis();
 
                         let tp = Instant::now();
@@ -5682,7 +5608,7 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         }
     })?;
     drop(lease);
-    drop(spill);
+    drop((ms2_state, dec));
     drop(frames_own);
     let ms1_slabs_loaded = ms1_slab_mgr.slabs_loaded();
     drop(ms1_slab_mgr);
@@ -5767,8 +5693,8 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
     stats.insert("raw_obs_mz_fragment_rows".to_string(), json!(n_obs_mz));
     stats.insert("rebuilt_ms1_rows".to_string(), json!(n_ms1));
     stats.insert("copied_rows".to_string(), json!(rows - n_frag - n_ms1));
-    // Frame decodes: the MS1 frames once, and each MS2 frame once per run of spans that
-    // needs one of its windows (a frame's slots isolate windows apart in m/z).
+    // Frame decodes: a sample of the MS1 frames, the MS1 frames once per TOF slab, and each
+    // MS2 frame once plus once per slot that did not fit the park. Follows the memory budgets.
     stats.insert("frames_decoded".to_string(), json!(decoded));
     stats.insert("readers".to_string(), json!(n_readers));
     stats.insert("ms_setup_and_decode".to_string(), json!(t_decoded));
@@ -5851,6 +5777,14 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
         ms1_rows = n_ms1,
         frames = decoded,
         ms1_slabs_loaded,
+        park_budget_bytes = budgets.park,
+        readers = n_readers,
+        ms_setup_and_decode = t_decoded as u64,
+        ms_window_frames = t_windows as u64,
+        ms_repick = t_repick as u64,
+        ms_read = t_read as u64,
+        ms_sum = t_sum as u64,
+        ms_write = t_write as u64,
         repicked = st.repicked,
         moved = st.moved,
         elapsed_ms = t0.elapsed().as_millis() as u64,
@@ -5866,7 +5800,6 @@ pub fn run_hashed(p: RetraceParams) -> Result<RetraceWritten> {
 mod tests {
     use super::*;
     use crate::stages::convert::tims_frames::tests::frame;
-    use std::sync::atomic::AtomicUsize;
     use timsrust::QuadrupoleSettings;
 
     #[test]
@@ -6595,187 +6528,181 @@ mod tests {
         );
     }
 
+    /// Whatever windows are asked for, in any order, and whatever the park may hold, the held
+    /// frames are the ones built directly from the raw frame.
     #[test]
-    fn slot_spill_single_decode_and_merge_matches_unfiltered_frames() {
-        let dir =
-            std::env::temp_dir().join(format!("mumdia_slot_spill_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let make_disjoint_frame = |index: usize| {
-            let mut f = timsrust::Frame {
-                index,
-                ..Default::default()
-            };
-            let mut off = vec![0usize];
-            for sc in 0..8usize {
-                for t in [100u32, 200, 300] {
-                    f.tof_indices.push(t);
-                    f.intensities.push(if t == 200 {
-                        70_000 + (index as u32) * 10 + sc as u32
-                    } else {
-                        (sc as u32 + 1) * (index as u32 + 1)
-                    });
+    fn held_frames_do_not_depend_on_the_park_budget() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // Window m/z centres of the slots of three window groups, and a group whose slots
+        // overlap in scans (never parked). The last group packs wide (more than 1024 scans).
+        type Group = (usize, &'static [(usize, usize, f64)]);
+        let groups: [Group; 4] = [
+            (40, &[(0, 10, 410.0), (10, 20, 430.0), (20, 30, 490.0)]),
+            (40, &[(0, 20, 450.0), (20, 40, 470.0)]),
+            (40, &[(0, 25, 410.0), (15, 40, 450.0)]),
+            (1100, &[(5, 500, 430.0), (600, 1090, 510.0)]),
+        ];
+        let raw: Vec<timsrust::Frame> = (0..24)
+            .map(|index| {
+                let (n_scans, slots) = groups[index % 4];
+                let mut f = timsrust::Frame {
+                    index,
+                    scan_offsets: vec![0],
+                    ..Default::default()
+                };
+                for _ in 0..n_scans {
+                    // Frames 0 to 3 are empty.
+                    for _ in 0..(if index < 4 { 0 } else { rnd(9) }) {
+                        f.tof_indices.push(100 + rnd(700) as u32);
+                        f.intensities
+                            .push([3, 65_535, 70_000 + rnd(5) as u32][rnd(3)]);
+                    }
+                    f.scan_offsets.push(f.tof_indices.len());
                 }
-                off.push(f.tof_indices.len());
-            }
-            f.scan_offsets = off;
-            f.quadrupole_settings = Arc::new(QuadrupoleSettings {
-                index,
-                scan_starts: vec![0, 2, 4, 6],
-                scan_ends: vec![2, 4, 6, 8],
-                isolation_mz: vec![410.0, 430.0, 450.0, 470.0],
-                isolation_width: vec![20.0, 20.0, 20.0, 20.0],
-                collision_energy: vec![0.0; 4],
-            });
-            f
-        };
-        let make_overlap_frame = |index: usize| {
-            let mut f = make_disjoint_frame(index);
-            f.quadrupole_settings = Arc::new(QuadrupoleSettings {
-                index,
-                scan_starts: vec![0, 1],
-                scan_ends: vec![5, 8],
-                isolation_mz: vec![410.0, 430.0],
-                isolation_width: vec![20.0, 20.0],
-                collision_energy: vec![0.0; 2],
-            });
-            f
-        };
-
-        let raw_frames = [
-            make_disjoint_frame(0),
-            make_disjoint_frame(1),
-            make_overlap_frame(2),
-        ];
-        let full: Vec<TofFrame> = raw_frames
-            .iter()
-            .map(|f| TofFrame::new_for_scans(make_disjoint_frame(f.index), &[(0, 8)]).unwrap())
-            .collect();
-        let quads: Vec<Arc<QuadrupoleSettings>> = raw_frames
-            .iter()
-            .map(|f| f.quadrupole_settings.clone())
-            .collect();
-        let (win_bounds, meta, _quad_table) = build_ms2_meta_from_quads(&quads, "test.d").unwrap();
-        assert!(meta[0].can_spill);
-        assert!(meta[1].can_spill);
-        assert!(!meta[2].can_spill);
-
-        let ms2_fi = [0usize, 1, 2];
-        let ms2_rt = [1.0, 2.0, 3.0];
-        let scan_im: Vec<f64> = (0..8).map(|s| 1.5 - 0.05 * s as f64).collect();
-        let mut frames: Vec<Option<TofFrame>> = vec![None, None, None];
-        let mut state = Ms2FrameState::new(3);
-        let decode_counts = [
-            AtomicUsize::new(0),
-            AtomicUsize::new(0),
-            AtomicUsize::new(0),
-        ];
-
-        let decode = |fi: usize| -> Result<timsrust::Frame> {
-            decode_counts[fi].fetch_add(1, Ordering::Relaxed);
-            Ok(if fi == 2 {
-                make_overlap_frame(fi)
-            } else {
-                make_disjoint_frame(fi)
+                f.quadrupole_settings = Arc::new(QuadrupoleSettings {
+                    index,
+                    scan_starts: slots.iter().map(|s| s.0).collect(),
+                    scan_ends: slots.iter().map(|s| s.1).collect(),
+                    isolation_mz: slots.iter().map(|s| s.2).collect(),
+                    isolation_width: vec![20.0; slots.len()],
+                    collision_energy: vec![0.0; slots.len()],
+                });
+                f
             })
-        };
+            .collect();
+        let quads: Vec<_> = raw.iter().map(|f| f.quadrupole_settings.clone()).collect();
+        let (win_bounds, meta, _) = build_ms2_meta_from_quads(&quads, "test.d").unwrap();
+        assert!(meta[0].can_park && meta[1].can_park && !meta[2].can_park && meta[3].can_park);
+        let ms2_fi: Vec<usize> = (0..raw.len()).collect();
+        let ms2_rt: Vec<f64> = ms2_fi.iter().map(|&i| i as f64).collect();
+        let n_win = win_bounds.len();
+        let mut by_mz: Vec<usize> = (0..n_win).collect();
+        by_mz.sort_by(|&a, &b| win_bounds[a].0.total_cmp(&win_bounds[b].0));
+        // The walk retrace makes (ascending, one or two windows), then random asks.
+        let mut asks: Vec<Vec<usize>> = Vec::new();
+        for k in 0..n_win {
+            asks.push(vec![by_mz[k]]);
+            asks.push(by_mz[k..(k + 2).min(n_win)].to_vec());
+        }
+        let n_ascending = asks.len();
+        for _ in 0..200 {
+            asks.push((0..rnd(4)).map(|_| rnd(n_win)).collect());
+        }
 
-        let spill_dir;
-        {
-            let mut spill = SlotSpill::new_in(win_bounds.len(), dir.clone());
-            // Walk w0 -> w1 -> w2 -> w3 -> boundary (w0, w1).
-            for w_set in [vec![0usize], vec![1], vec![2], vec![3], vec![0, 1]] {
-                let mut want = vec![false; win_bounds.len()];
-                for &w in &w_set {
-                    want[w] = true;
-                }
-                hold_window_frames_spilled_with(
+        let one_frame = TofFrame::new(raw[7].clone()).unwrap().heap_bytes();
+        let mut ascending_decodes = Vec::new();
+        // The last case has a window no candidate needs: its slots are never parked, and held
+        // correctly when asked for all the same.
+        let unneeded = by_mz[n_win - 1];
+        for (budget, skip) in [
+            (0, None),
+            (one_frame, None),
+            (u64::MAX, None),
+            (u64::MAX, Some(unneeded)),
+        ] {
+            let needed = (0..n_win).map(|w| Some(w) != skip).collect();
+            let mut frames: Vec<Option<TofFrame>> = raw.iter().map(|_| None).collect();
+            let mut state = Ms2FrameState::new(raw.len(), budget, needed);
+            let mut decodes = 0;
+            for (k, ask) in asks.iter().enumerate() {
+                let mut want = vec![false; n_win];
+                ask.iter().for_each(|&w| want[w] = true);
+                decodes += hold_window_frames(
                     &mut frames,
                     &want,
+                    &win_bounds,
                     &meta,
                     &mut state,
-                    &mut spill,
                     &ms2_fi,
                     &ms2_rt,
-                    (0.0, 10.0),
-                    &decode,
+                    (1.0, 22.0),
+                    &|fi, slots| {
+                        slots
+                            .iter()
+                            .map(|s| TofFrame::new_for_scans(&raw[fi], s))
+                            .collect()
+                    },
                 )
                 .unwrap();
-                for &w in &w_set {
-                    let pmz = win_bounds[w].0 + 10.0;
-                    for fi in 0..3usize {
-                        let sc = crate::stages::convert::tims_frames::slot_scans(
-                            &quads[fi],
-                            pmz,
-                            (0, 8),
-                        );
-                        if sc.is_empty() {
-                            continue;
-                        }
-                        let got = sum_events(frames[fi].as_ref().unwrap(), &sc, 100, 300, &scan_im);
-                        let want_sum = if fi == 2 {
-                            let ov_full = TofFrame::new(make_overlap_frame(fi)).unwrap();
-                            sum_events(&ov_full, &sc, 100, 300, &scan_im)
-                        } else {
-                            sum_events(&full[fi], &sc, 100, 300, &scan_im)
-                        };
-                        assert_eq!(got.inten.to_bits(), want_sum.inten.to_bits());
-                        assert_eq!(got.imw.to_bits(), want_sum.imw.to_bits());
-                        assert_eq!(got.tofw.to_bits(), want_sum.tofw.to_bits());
-                        assert_eq!(got.n, want_sum.n);
-                    }
+                if k + 1 == n_ascending {
+                    ascending_decodes.push(decodes);
                 }
+                for (j, m) in meta.iter().enumerate() {
+                    let need: Vec<usize> = (0..m.wins.len())
+                        .filter(|&p| want[m.wins[p] as usize] && (1..=22).contains(&j))
+                        .collect();
+                    let ctx = format!("budget {budget} ask {k} frame {j}");
+                    let Some(got) = &frames[j] else {
+                        assert!(need.is_empty(), "{ctx}");
+                        continue;
+                    };
+                    assert!(!need.is_empty(), "{ctx}");
+                    // A frame may still hold a slot of the previous ask beside the wanted ones.
+                    let scans = if m.can_park {
+                        let held = state.loaded_mask[j];
+                        assert!(need.iter().all(|&p| held & (1 << p) != 0), "{ctx}");
+                        combined_win_scans(m, held)
+                    } else {
+                        need.iter().flat_map(|&p| m.win_scans[p].clone()).collect()
+                    };
+                    let direct = TofFrame::new_for_scans(&raw[j], &scans).unwrap();
+                    assert!(*got == direct, "{ctx}");
+                }
+                let park = &state.park;
+                let bytes: u64 = park.slots.values().map(TofFrame::heap_bytes).sum();
+                assert!(park.bytes == bytes && bytes <= budget);
+                assert!((park.slots.keys()).all(|&(j, p)| Some(meta[j].wins[p] as usize) != skip));
+                let bits: u32 = park.mask.iter().map(|m| m.count_ones()).sum();
+                assert_eq!(bits as usize, park.slots.len());
             }
-            spill_dir = spill.dir.clone();
-            assert!(spill_dir.as_ref().is_some_and(|d| d.exists()));
-            // Disjoint frames were decoded at most once while walking w0..w3 (and only reloaded
-            // when non-monotonic w0 was requested after eviction).
-            assert_eq!(decode_counts[0].load(Ordering::Relaxed), 2);
-            assert_eq!(decode_counts[1].load(Ordering::Relaxed), 2);
         }
-        // `SlotSpill::drop` must delete its temp directory (including on Windows).
-        assert!(spill_dir.is_some_and(|d| !d.exists()));
+        // 16 frames with disjoint slots and 6 without inside the RT range. Unbounded, a
+        // frame with disjoint slots is decoded once over the ascending walk.
+        assert_eq!(
+            ascending_decodes[2],
+            16 + ascending_fallback_decodes(&meta, &asks[..n_ascending])
+        );
+        assert!(ascending_decodes[0] > ascending_decodes[2]);
+        assert!(ascending_decodes[1] <= ascending_decodes[0]);
+    }
 
-        // Monotonic w0 -> (w0, w1) -> w1 -> w2 -> w3 decodes each disjoint frame exactly once.
-        let dc2 = [
-            AtomicUsize::new(0),
-            AtomicUsize::new(0),
-            AtomicUsize::new(0),
-        ];
-        let decode2 = |fi: usize| -> Result<timsrust::Frame> {
-            dc2[fi].fetch_add(1, Ordering::Relaxed);
-            Ok(if fi == 2 {
-                make_overlap_frame(fi)
-            } else {
-                make_disjoint_frame(fi)
-            })
-        };
-        let mut frames2: Vec<Option<TofFrame>> = vec![None, None, None];
-        let mut state2 = Ms2FrameState::new(3);
-        let mut spill2 = SlotSpill::new_in(win_bounds.len(), dir.clone());
-        for w_set in [vec![0usize], vec![0, 1], vec![1], vec![2], vec![3]] {
-            let mut want = vec![false; win_bounds.len()];
-            for &w in &w_set {
-                want[w] = true;
+    /// Decodes of the frames that are never parked: one per change of their wanted scans.
+    fn ascending_fallback_decodes(meta: &[Ms2FrameMeta], asks: &[Vec<usize>]) -> usize {
+        let mut n = 0;
+        for m in meta[1..=22].iter().filter(|m| !m.can_park) {
+            let mut last = Vec::new();
+            for ask in asks {
+                let need: Vec<u16> = (m.wins.iter().copied())
+                    .filter(|&w| ask.contains(&(w as usize)))
+                    .collect();
+                n += usize::from(!need.is_empty() && need != last);
+                last = need;
             }
-            hold_window_frames_spilled_with(
-                &mut frames2,
-                &want,
-                &meta,
-                &mut state2,
-                &mut spill2,
-                &ms2_fi,
-                &ms2_rt,
-                (0.0, 10.0),
-                &decode2,
-            )
-            .unwrap();
         }
-        assert_eq!(dc2[0].load(Ordering::Relaxed), 1);
-        assert_eq!(dc2[1].load(Ordering::Relaxed), 1);
-        drop(spill2);
-        let _ = std::fs::remove_dir_all(&dir);
+        n
+    }
+
+    #[test]
+    fn frame_budgets_leave_a_small_machine_as_it_was() {
+        let of = |gib: u64| FrameBudgets::of(Some(gib << 30), 1);
+        for mib in [0u64, 100, 1 << 10, 3 << 10, 4 << 10, 16 << 10] {
+            let b = mib << 20;
+            assert_eq!(
+                FrameBudgets::of(Some(b), 1).ms1_slab,
+                (b / 4).clamp(MIN_MS1_SLAB_BYTES, DEFAULT_MS1_SLAB_BYTES)
+            );
+        }
+        assert_eq!((of(64).ms1_slab, of(500).ms1_slab), (4 << 30, 4 << 30));
+        assert_eq!((of(8).park, of(500).park), (1 << 30, 2 << 30));
+        assert_eq!(FrameBudgets::of(Some(64 << 30), 8), of(8));
+        assert_eq!(FrameBudgets::of(None, 4).ms1_slab, DEFAULT_MS1_SLAB_BYTES);
+        assert_eq!(FrameBudgets::of(None, 4).park, DEFAULT_MS1_SLAB_BYTES / 4);
     }
 
     #[test]
@@ -6825,11 +6752,11 @@ mod tests {
         // Frames 0..5: MS1 (frame 2 missing = None; frames 1 and 3 tie in intensity).
         // Frames 5..10: MS2 (frame 7 has 0-intensity events at TOF 300).
         let frames: Vec<Option<TofFrame>> = vec![
-            Some(TofFrame::new_tof_band(make_frame(0, false, 1, false), 90, 520).unwrap()),
-            Some(TofFrame::new_tof_band(make_frame(1, false, 3, false), 90, 520).unwrap()),
+            Some(TofFrame::new_tof_band(&make_frame(0, false, 1, false), 90, 520).unwrap()),
+            Some(TofFrame::new_tof_band(&make_frame(1, false, 3, false), 90, 520).unwrap()),
             None,
-            Some(TofFrame::new_tof_band(make_frame(3, false, 3, false), 90, 520).unwrap()),
-            Some(TofFrame::new_tof_band(make_frame(4, false, 2, false), 90, 520).unwrap()),
+            Some(TofFrame::new_tof_band(&make_frame(3, false, 3, false), 90, 520).unwrap()),
+            Some(TofFrame::new_tof_band(&make_frame(4, false, 2, false), 90, 520).unwrap()),
             Some(TofFrame::new(make_frame(5, true, 1, false)).unwrap()),
             Some(TofFrame::new(make_frame(6, true, 2, false)).unwrap()),
             Some(TofFrame::new(make_frame(7, true, 1, true)).unwrap()),
@@ -7419,7 +7346,7 @@ mod tests {
     }
 
     #[test]
-    fn readers_and_row_groups_in_flight_scale_inversely_with_chains() {
+    fn readers_scale_inversely_with_chains() {
         assert_eq!(
             [1, 2, 4, 8, 16].map(|c| readers_for_chains(64, 32, c)),
             [3, 1, 1, 1, 1]
@@ -7427,10 +7354,6 @@ mod tests {
         assert_eq!(readers_for_chains(2, 32, 1), 2);
         assert_eq!(readers_for_chains(64, 3, 1), 3);
         assert_eq!(readers_for_chains(0, 32, 1), 1);
-        assert_eq!(
-            [1, 2, 4, 8, 16].map(row_groups_in_flight_for),
-            [16, 8, 4, 2, 1]
-        );
         assert!(grow_readers_for_chains(8).is_none());
     }
 
@@ -8543,5 +8466,336 @@ mod tests {
         let w_near = repick_prior_weight(1.0, 2.0, Some(0.004), 0.008);
         let w_mid = repick_prior_weight(6.0, 2.0, Some(0.016), 0.008);
         assert!(w_near > w_mid && w_mid > w_both_far);
+    }
+
+    /// A synthetic diaPASEF run and the tables retrace reads for it. MS1 plus three window
+    /// groups of two slots each over 100 scans, 24 cycles; the slots of the third group
+    /// overlap in scans. Every candidate's rows are one row group.
+    struct SyntheticRun {
+        dir: std::path::PathBuf,
+        raw: std::path::PathBuf,
+    }
+
+    impl SyntheticRun {
+        /// `(precursor m/z, 1/K0 scan centre, window group)`, ascending in m/z.
+        const CANDS: [(f64, usize, usize); 10] = [
+            (498.0, 25, 0),
+            (505.0, 20, 0),
+            (512.5, 30, 0),
+            (530.0, 25, 1),
+            (555.0, 35, 2),
+            (690.0, 65, 0),
+            (705.0, 60, 0),
+            (725.0, 70, 1),
+            (750.0, 55, 2),
+            (755.0, 60, 2),
+        ];
+
+        fn path(&self, name: &str) -> String {
+            self.dir.join(name).to_str().unwrap().to_string()
+        }
+
+        fn new(tag: &str) -> Self {
+            use crate::stages::convert::tdf_tests::{encode_tdf_frame_blob, write_synthetic_d};
+            const N_SCANS: usize = 100;
+            let dir = std::env::temp_dir().join(format!("mumdia_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            // The m/z and 1/K0 scales come from the metadata alone, so an empty run gives them.
+            let blank = write_synthetic_d(
+                &format!("{tag}_blank"),
+                &[(9, 1, N_SCANS, encode_tdf_frame_blob(N_SCANS, &[(0, 1, 1)]))],
+            );
+            let cal = RawTdf::open(blank.to_str().unwrap()).unwrap();
+            let frag_mz = |c: usize, k: usize| 300.0 + 37.0 * c as f64 + 111.0 * k as f64;
+            let iso = mumdia_core::constants::ISOTOPE_SPACING / 2.0;
+
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+            let mut rnd = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let n_frames = 24 * 4;
+            let mut frames = Vec::new();
+            for fi in 0..n_frames {
+                let level = fi % 4;
+                let cycle = (fi / 4) as i64;
+                let mut peaks: Vec<(usize, u32, u32)> = (0..400)
+                    .map(|_| {
+                        let mz = 280.0 + rnd(900_000) as f64 / 1000.0;
+                        (
+                            rnd(N_SCANS as u64) as usize,
+                            cal.tof_of(mz) as u32,
+                            1 + rnd(60) as u32,
+                        )
+                    })
+                    .collect();
+                for (c, &(pmz, sc, g)) in Self::CANDS.iter().enumerate() {
+                    let mzs: Vec<f64> = if level == 0 {
+                        (-1..3).map(|i| pmz + iso * i as f64).collect()
+                    } else if level == g + 1 {
+                        (0..3).map(|k| frag_mz(c, k)).collect()
+                    } else {
+                        continue;
+                    };
+                    let apex = 6 + c as i64;
+                    let height = 90_000 / (1 + 3 * (cycle - apex).pow(2)) as u32;
+                    for (k, mz) in mzs.into_iter().enumerate() {
+                        for ds in 0..7usize {
+                            let x = height / (1 + k as u32) / (1 + ds.abs_diff(3) as u32);
+                            peaks.push((
+                                sc + ds - 3,
+                                (cal.tof_of(mz).round() as i64 + rnd(3) as i64 - 1) as u32,
+                                1 + x + rnd(20) as u32,
+                            ));
+                        }
+                    }
+                }
+                peaks.sort_unstable();
+                frames.push((
+                    if level == 0 { 0i64 } else { 9 },
+                    peaks.len() as i64,
+                    N_SCANS,
+                    encode_tdf_frame_blob(N_SCANS, &peaks),
+                ));
+            }
+            let scan_im = |s: usize| cal.im_of_scan(s as f64);
+            let raw = write_synthetic_d(tag, &frames);
+            rusqlite::Connection::open(raw.join("analysis.tdf"))
+                .unwrap()
+                .execute_batch(
+                    "DELETE FROM DiaFrameMsMsWindows;
+                     INSERT INTO DiaFrameMsMsWindows VALUES
+                       (1, 10, 40, 500.0, 26.0, 30.0), (1, 50, 80, 700.0, 26.0, 30.0),
+                       (2, 10, 40, 525.0, 26.0, 30.0), (2, 50, 80, 725.0, 26.0, 30.0),
+                       (3, 10, 60, 550.0, 26.0, 30.0), (3, 40, 80, 750.0, 26.0, 30.0);
+                     UPDATE DiaFrameMsMsInfo SET WindowGroup = (Frame - 1) % 4;",
+                )
+                .unwrap();
+            let s = SyntheticRun { dir, raw };
+
+            // `write_synthetic_d` puts frame `fi` at 1.0 + 0.1 * fi seconds.
+            let grid = |level: usize| -> Vec<f32> {
+                (0..24)
+                    .map(|c| 1.0 + 0.1 * (4 * c + level) as f32)
+                    .collect()
+            };
+            let n = Self::CANDS.len();
+            let mut rows = Rows::default();
+            for (c, &(pmz, _, g)) in Self::CANDS.iter().enumerate() {
+                for k in 0..6usize {
+                    let ms1 = k >= 3;
+                    rows.cid.push(c as u32);
+                    rows.name.push(match k {
+                        3 => "ms1_mono".into(),
+                        4 => "ms1_iso1".into(),
+                        5 => "ms1_iso2".into(),
+                        _ => format!("y{}", k + 3),
+                    });
+                    let mz = if ms1 {
+                        pmz + iso * (k - 3) as f64
+                    } else {
+                        frag_mz(c, k)
+                    };
+                    rows.frag_mz.push(mz);
+                    rows.frag_obs_mz.push(mz);
+                    rows.predicted_intensity
+                        .push(if ms1 { 0.0 } else { 1.0 / (1 + k) as f32 });
+                    let rt = grid(if ms1 { 0 } else { g + 1 });
+                    rows.intensity.push(vec![1.0; rt.len()]);
+                    rows.im.push(vec![1.0; rt.len()]);
+                    rows.rt.push(rt);
+                }
+            }
+            let mut enc = chromatograms::Encoder::new(6);
+            let rows = encode_rows(&mut enc, rows, Layout::V2).unwrap();
+            let opt = Optional {
+                im: true,
+                ..Optional::ALL
+            };
+            let mut w = chromatograms::writer(&s.path("centroid.parquet"), 6, Layout::V2);
+            w.write_cols(rows.into_cols(Layout::V2, opt)).unwrap();
+            w.close().unwrap();
+
+            let ids: Vec<u32> = (0..n as u32).collect();
+            let apex: Vec<f64> = (0..n).map(|c| 1.0 + 0.4 * (6 + c) as f64).collect();
+            let im: Vec<f64> = Self::CANDS.iter().map(|x| scan_im(x.1)).collect();
+            write_table(
+                &s.path("lib.parquet"),
+                vec![
+                    Col::U32("candidate_id".into(), ids.clone()),
+                    Col::F64(
+                        "precursor_mz".into(),
+                        Self::CANDS.iter().map(|x| x.0).collect(),
+                    ),
+                ],
+            )
+            .unwrap();
+            write_table(
+                &s.path("run_windows.parquet"),
+                vec![
+                    Col::U32("candidate_id".into(), ids.clone()),
+                    Col::F64("rt_lo".into(), vec![0.0; n]),
+                    Col::F64("rt_hi".into(), vec![20.0; n]),
+                    Col::F64("im_lo".into(), im.iter().map(|x| x - 0.1).collect()),
+                    Col::F64("im_hi".into(), im.iter().map(|x| x + 0.1).collect()),
+                    Col::F64("im_pred_cal".into(), im.clone()),
+                ],
+            )
+            .unwrap();
+            let some = |x: f64| vec![Some(x); n];
+            write_table(
+                &s.path("psms.parquet"),
+                vec![
+                    Col::U32("candidate_id".into(), ids.clone()),
+                    Col::I32("peak_rank".into(), vec![0; n]),
+                    Col::F64("apex_rt".into(), apex.clone()),
+                    Col::OptF64("apex_im".into(), im.iter().copied().map(Some).collect()),
+                    Col::F32("apex_intensity".into(), vec![1.0; n]),
+                    Col::I32("n_matched_fragments".into(), vec![3; n]),
+                    Col::OptF64("ms1_mono".into(), some(1.0)),
+                    Col::OptF64("ms1_iso1".into(), some(1.0)),
+                    Col::OptF64("ms1_iso2".into(), some(1.0)),
+                    Col::OptF64("ms1_isom1".into(), some(1.0)),
+                    Col::OptF64("apex_im_mad".into(), some(0.01)),
+                    Col::OptF64("ms1_apex_im".into(), some(1.0)),
+                ],
+            )
+            .unwrap();
+            write_table(
+                &s.path("psms.parquet.peaks.parquet"),
+                vec![
+                    Col::U32("candidate_id".into(), ids),
+                    Col::I32("peak_rank".into(), vec![1; n]),
+                    Col::F64("apex_rt".into(), apex.iter().map(|t| t + 0.8).collect()),
+                ],
+            )
+            .unwrap();
+            ArtifactReport {
+                logical_name: "psms_extracted".into(),
+                schema_name: "psms_extracted".into(),
+                schema_version: 4,
+                stage: "extract".into(),
+                rows: n as u64,
+                content_hash: String::new(),
+                params: json!({}),
+                stats: Default::default(),
+                model_identity: None,
+                elapsed_ms: 0,
+            }
+            .write_for(&s.path("psms.parquet"))
+            .unwrap();
+            drop(cal);
+            let _ = std::fs::remove_dir_all(blank);
+            s
+        }
+
+        /// The bytes of both output tables, and the frames decoded.
+        fn retrace(&self, budgets: FrameBudgets, threads: usize) -> (Vec<u8>, Vec<u8>, u64) {
+            let (out, out_psms) = (self.path("chrom.parquet"), self.path("psms_out.parquet"));
+            let cfg = RetraceConfig {
+                enabled: true,
+                repick: true,
+                ..Default::default()
+            };
+            let p = RetraceParams {
+                raw: self.raw.to_str().unwrap(),
+                chromatograms: &self.path("centroid.parquet"),
+                psms_extracted: &self.path("psms.parquet"),
+                out_psms: &out_psms,
+                run_windows: &self.path("run_windows.parquet"),
+                library_precursors: &self.path("lib.parquet"),
+                mass_cal: None,
+                extract: &ExtractConfig::default(),
+                out: &out,
+                cfg: &cfg,
+                config_hash: "",
+                ms1_denoise: false,
+                repick_rt_prior_sigma: 0.0,
+                repick_im_prior_sigma: 0.0,
+            };
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| run_budgeted(p, Some(budgets)))
+                .unwrap();
+            let report: ArtifactReport =
+                mumdia_io::json::read_json(&format!("{out}.report.json")).unwrap();
+            (
+                std::fs::read(&out).unwrap(),
+                std::fs::read(&out_psms).unwrap(),
+                report.stats["frames_decoded"].as_u64().unwrap(),
+            )
+        }
+    }
+
+    impl Drop for SyntheticRun {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = std::fs::remove_dir_all(&self.raw);
+        }
+    }
+
+    /// The whole stage over a run with real (encoded) frames: neither the budgets, which
+    /// decide what is decoded again, nor the thread count reach the output.
+    #[test]
+    fn a_synthetic_run_is_byte_identical_at_any_budget_and_thread_count() {
+        let run = SyntheticRun::new("retrace_e2e");
+        let budgets = |ms1_slab, park| FrameBudgets { ms1_slab, park };
+        let (chrom, psms, all_parked) = run.retrace(budgets(u64::MAX, u64::MAX), 1);
+        let events = TableFile::open(&run.path("chrom.parquet"))
+            .unwrap()
+            .list_f32(Layout::V2.intensity_column())
+            .unwrap();
+        assert!(events.iter().all(|v| !v.is_empty()));
+        for threads in [1, 16] {
+            for (b, min_decoded) in [
+                (budgets(u64::MAX, u64::MAX), all_parked),
+                (budgets(u64::MAX, 40_000), all_parked + 1),
+                (budgets(u64::MAX, 0), all_parked + 48),
+                // Several MS1 slabs: 24 MS1 frames decoded for each one loaded.
+                (budgets(10_000, u64::MAX), all_parked + 24),
+            ] {
+                let got = run.retrace(b, threads);
+                assert!(got.2 >= min_decoded, "{b:?}: {} frames decoded", got.2);
+                assert!(
+                    got.0 == chrom,
+                    "{b:?} threads {threads}: chromatograms differ"
+                );
+                assert!(
+                    got.1 == psms,
+                    "{b:?} threads {threads}: psms_extracted differ"
+                );
+            }
+        }
+    }
+
+    /// The borrowed decode gives the frames the owned one gave.
+    #[test]
+    fn a_borrowed_decode_builds_the_owned_frames() {
+        let run = SyntheticRun::new("retrace_borrowed");
+        let raw = RawTdf::open(run.raw.to_str().unwrap()).unwrap();
+        let dec = FrameDecoder::new(&raw, "run.d");
+        for fi in 0..raw.reader.len() {
+            let f = raw.frame(fi).unwrap();
+            let sets = [
+                vec![(10, 40)],
+                vec![(50, 80), (0, 5)],
+                vec![],
+                vec![(90, 200)],
+            ];
+            let slots = dec.slots(fi, &sets).unwrap();
+            for (scans, got) in sets.iter().zip(slots) {
+                assert_eq!(got, TofFrame::new_for_scans(&f, scans).unwrap());
+            }
+            let band = dec
+                .with(fi, |d| TofFrame::new_tof_band(d, 90_000, 200_000))
+                .unwrap();
+            assert_eq!(band, TofFrame::new_tof_band(&f, 90_000, 200_000).unwrap());
+        }
+        assert!(dec.slots(raw.reader.len(), &[vec![]]).is_err());
     }
 }

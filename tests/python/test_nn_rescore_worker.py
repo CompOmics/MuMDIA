@@ -2596,3 +2596,69 @@ def test_early_stop_skips_redundant_tda_q_and_logs_exact_count(
             else:
                 # Exactly one tda_q per selection (0..stopped_iter inclusive); none after break.
                 assert len(events) == stopped_iter + 1, (stopped_iter, len(events), out_txt)
+
+
+@pytest.mark.parametrize("hidden", [[8], [16, 8]])
+@pytest.mark.parametrize("pregather_gb", [1.0, 0.0])
+def test_dropout_masks_drawn_ahead_train_the_same_model(
+    torch_available, monkeypatch, hidden, pregather_gb
+):
+    """The helper thread's masks give bit-identical scores to `nn.Dropout`'s own draws."""
+    import threading
+
+    import torch
+    import nn_rescore_worker as w
+
+    rng = np.random.default_rng(3)
+    n, nf = 1000, 10  # minibatches of 64 with a short last one
+    y = (np.arange(n) % 2).astype(np.float32)
+    X = rng.standard_normal((n, nf)).astype(np.float32)
+    X[:, 0] += y * 6.0
+    fold = ((np.arange(n) // 2) % 2).astype(np.int16)
+    cfg = w._TrainConfig(
+        FOLDS=2, TRAIN_SUB=0.0, WARM=True, WARM_EPOCHS=2,
+        NEG_RATIO=0.0, NEG_SELECT="random", MARGIN_FRAC=0.5, ITERS=3,
+        EPOCHS=4, HIDDEN=hidden, DROPOUT=0.3, LR=1e-2, WD=1e-4, BATCH=64,
+        TRAIN_FDR=0.05, INIT_FDR_MAX=0.05, EARLY_STOP=False,
+        EARLY_STOP_TOL=0.0, PREGATHER_GB=pregather_gb, CLAMP_TINY=1e-20,
+        FINAL_POOL_SCORE=False, SELECT="window", GATHER="torch", DEVICE="cpu",
+        DEBUG_DENORMALS=False, SCAN_THREADS=1,
+        SCAN_ROWS_PER_THREAD=20_000, SCAN_MEM_BYTES=1 << 20, INIT_SAMPLE=100,
+    )
+    calls = []
+    real = w._dropout_draws
+
+    def counted(*args):
+        calls.append(1)
+        return real(*args)
+
+    monkeypatch.setattr(w, "_dropout_draws", counted)
+    scores, states = [], []
+    for ahead in (False, True):
+        monkeypatch.setattr(w, "_draws_dropout_serially", lambda _torch, on=ahead: on)
+        run_fold = w._build_trainer(
+            torch, cfg, X, False, y, fold, [f"f{j}" for j in range(nf)], keyed_shuffle=True
+        )
+        scores.append(run_fold(0, 0)[1])
+        states.append(torch.get_rng_state())
+        assert bool(calls) == ahead
+    assert scores[0].std() > 0
+    assert np.array_equal(scores[0], scores[1])
+    assert torch.equal(states[0], states[1])
+    assert not [t for t in threading.enumerate() if t.name == "dropout-masks"]
+
+
+def test_dropout_draws_stop_early_and_report_errors(torch_available):
+    """Closing the generator ends its thread, and a failed draw raises in the consumer."""
+    import threading
+
+    import torch
+    import nn_rescore_worker as w
+
+    draws = w._dropout_draws(torch, iter([4] * 1000), [8, 2], 0.7)
+    assert next(draws).shape == (4, 8)
+    assert next(draws).shape == (4, 2)
+    draws.close()
+    assert not [t for t in threading.enumerate() if t.name == "dropout-masks"]
+    with pytest.raises(RuntimeError):
+        next(w._dropout_draws(torch, [4], [8], 7.0))  # not a probability

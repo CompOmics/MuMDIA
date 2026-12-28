@@ -2894,6 +2894,7 @@ fn a_lent_seed_library_gives_the_seed_it_would_have_loaded() {
             None,
             &cfg.search_seed,
             cfg.extract.bucket_size,
+            &[],
         )
         .unwrap();
         for k in 0..3 {
@@ -2919,6 +2920,7 @@ fn a_lent_seed_library_gives_the_seed_it_would_have_loaded() {
             None,
             &other.search_seed,
             cfg.extract.bucket_size,
+            &[],
         )
         .unwrap();
         let err = seed(&tmp("seed_lend_wrong.parquet"), Some(&wrong))

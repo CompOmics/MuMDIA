@@ -161,6 +161,11 @@ impl SeedLibrary {
     /// `fragment_offset` and `precursor_span` select the rows exactly as for
     /// [`Library::load_for_stage`]: the whole table, a band file, or a row span of the
     /// whole table.
+    ///
+    /// `isolation_windows` are the `isolation_windows.parquet` tables of the runs this library
+    /// is for. When the typical window of every run is wide enough to be searched in candidate
+    /// blocks (`probe_wide_windows`), the whole-library index is not built and every seed lent
+    /// this library searches all its windows in blocks. Empty (runs unknown) builds it.
     pub fn load(
         precursors: &str,
         fragments: &str,
@@ -168,6 +173,7 @@ impl SeedLibrary {
         precursor_span: Option<(usize, usize)>,
         cfg: &SearchSeedConfig,
         bucket_size: usize,
+        isolation_windows: &[String],
     ) -> Result<SeedLibrary> {
         let fragindex = matches!(cfg.matcher, MatcherKind::Fragindex);
         let fragment_ordinals = fragindex && cfg.count_fragments_once;
@@ -188,16 +194,18 @@ impl SeedLibrary {
                 fragment_offset,
                 precursor_span,
             )?;
-            let fidx = if fragment_ordinals {
-                FragIndex::build_mz_only_with_ordinals(&lib, cfg.fragment_tol_ppm)
+            let fidx = if !needs_global_index(&lib, isolation_windows, WIDE_WINDOW_CANDIDATES)? {
+                info!("search-seed: wide isolation windows, no whole-library fragment index");
+                None
+            } else if fragment_ordinals {
+                Some(FragIndex::build_mz_only_with_ordinals(
+                    &lib,
+                    cfg.fragment_tol_ppm,
+                ))
             } else {
-                FragIndex::build_mz_only(&lib, cfg.fragment_tol_ppm)
+                Some(FragIndex::build_mz_only(&lib, cfg.fragment_tol_ppm))
             };
-            return Ok(SeedLibrary {
-                lib,
-                fidx: Some(fidx),
-                key,
-            });
+            return Ok(SeedLibrary { lib, fidx, key });
         }
         let lib = Library::load_for_stage(
             precursors,
@@ -227,6 +235,49 @@ impl SeedLibrary {
     }
 }
 
+/// Whether any run (its `isolation_windows.parquet`) is searched over the whole-library
+/// index: its typical window holds at most `wide_window` candidates, or its windows overlap so
+/// much that blocks would index the same candidates many times ([`BLOCK_MAX_COVERAGE`]).
+fn needs_global_index(
+    lib: &Library,
+    isolation_windows: &[String],
+    wide_window: usize,
+) -> Result<bool> {
+    if isolation_windows.is_empty() || lib.n_candidates() <= wide_window {
+        return Ok(true);
+    }
+    for path in isolation_windows {
+        let t = mumdia_io::table::TableFile::open(path)?;
+        let ranges: Vec<(u32, u32)> = t
+            .f64("lower")?
+            .into_iter()
+            .zip(t.f64("upper")?)
+            .map(|(lo, hi)| lib.candidate_range(lo, hi))
+            .collect();
+        let survey = window_survey(&ranges);
+        if survey.widest.is_some()
+            && (survey.median <= wide_window
+                || overlapping(&ranges, lib.n_candidates(), BLOCK_MAX_COVERAGE))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the distinct windows (the 1/K0 slots of one m/z range count once) cover the library
+/// more than `max_coverage` times.
+fn overlapping(ranges: &[(u32, u32)], n_candidates: usize, max_coverage: usize) -> bool {
+    let mut distinct = ranges.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let covered: usize = distinct
+        .iter()
+        .map(|r| r.1.saturating_sub(r.0) as usize)
+        .sum();
+    covered > max_coverage.saturating_mul(n_candidates)
+}
+
 /// Selected-peak byte budget for a streamed super-batch when a shared library is lent (`EI-09`).
 const SEED_STREAM_PEAK_BUDGET_SHARED: usize = 128 * 1024 * 1024;
 /// Selected-peak byte budget for a streamed super-batch on a single run (`B = 1` on Orbitrap/Astral).
@@ -239,6 +290,18 @@ const CAL_SCAN_CHUNK: usize = 32_768;
 const CAL_PEAK_BUDGET: u64 = 128 * 1024 * 1024;
 /// Memory budget per `LocalIndex` wave (`EI-10`).
 const LOCAL_INDEX_WAVE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+/// A window with more candidates than this is searched in candidate blocks
+/// ([`probe_wide_windows`]). Tryptic libraries stay below it.
+const WIDE_WINDOW_CANDIDATES: usize = 1 << 19;
+/// Fewest and most candidates per block: the most keeps the dense scratch at 1 MiB and the
+/// block's candidate ids `u16`; the fewest keeps a block's index build cheap beside its scans.
+const BLOCK_CANDIDATES: (usize, usize) = (1 << 13, 1 << 16);
+/// Fewest scans of a wide window in one batch that repay indexing its blocks when a
+/// whole-library index is there already.
+const BLOCK_MIN_SCANS: usize = 200;
+/// Windows that cover the library more often than this (a scanning quadrupole's) are searched
+/// over one whole-library index: blocks would index each candidate once per window.
+const BLOCK_MAX_COVERAGE: usize = 4;
 
 type SeedTask = (usize, usize, usize);
 type CalTuple = (u32, u32, f32, f32);
@@ -253,6 +316,13 @@ struct StreamTuning {
     peak_budget_single: usize,
     cal_scan_chunk: usize,
     local_wave_budget: usize,
+    wide_window: usize,
+    block_candidates: (usize, usize),
+    block_min_scans: usize,
+    block_max_coverage: usize,
+    /// Every window is searched in blocks and no whole-library index is ever built: the caller
+    /// lent a library it loaded without one, and its memory plan counts none.
+    blocks_only: bool,
 }
 
 impl StreamTuning {
@@ -262,6 +332,11 @@ impl StreamTuning {
         peak_budget_single: SEED_STREAM_PEAK_BUDGET_SINGLE,
         cal_scan_chunk: CAL_SCAN_CHUNK,
         local_wave_budget: LOCAL_INDEX_WAVE_BUDGET_BYTES,
+        wide_window: WIDE_WINDOW_CANDIDATES,
+        block_candidates: BLOCK_CANDIDATES,
+        block_min_scans: BLOCK_MIN_SCANS,
+        block_max_coverage: BLOCK_MAX_COVERAGE,
+        blocks_only: false,
     };
 
     fn peak_budget(&self, has_shared_library: bool) -> usize {
@@ -307,7 +382,7 @@ struct StreamStats {
 #[derive(Clone, Copy)]
 struct ProbeOpts {
     is_multi_batch: bool,
-    wave_budget: usize,
+    tuning: StreamTuning,
 }
 
 /// Flat SoA super-batch holding only the `top_n_peaks`-selected `(mz, intensity)` pairs
@@ -479,6 +554,16 @@ impl Ms2Source<'_> {
             Self::Scans(s) => s[si].window.key(),
             Self::Run(r) => r.window(si).key(),
             Self::TopN(b) => b.windows[b.window_id[si] as usize].key(),
+        }
+    }
+
+    /// Stored peaks of scan `si`, before `top_n_peaks`.
+    #[inline]
+    fn n_peaks(&self, si: usize) -> usize {
+        match *self {
+            Self::Scans(s) => s[si].peaks.len(),
+            Self::Run(r) => r.mz(si).len().min(r.intensity(si).len()),
+            Self::TopN(b) => b.mz(si).len(),
         }
     }
 
@@ -688,6 +773,10 @@ fn run_impl(
     tuning: StreamTuning,
 ) -> Result<(Written, Option<Vec<Ms2Scan>>, Option<Ms2Run>)> {
     let t0 = Instant::now();
+    let tuning = StreamTuning {
+        blocks_only: p.library.is_some_and(|l| l.fidx.is_none()),
+        ..tuning
+    };
     // `--out` must not be one of this stage's own inputs: every input is read
     // before the output is published, so writing over one replaces it and exits 0
     // (docs/31 F6). The shared guard existed and was wired into two stages.
@@ -922,7 +1011,7 @@ fn run_impl(
             !p.emit_calibrants,
             prior,
             seed_irt,
-            tuning.local_wave_budget,
+            tuning,
         );
         (kept, wide_cfg, w, has_im)
     };
@@ -1653,12 +1742,12 @@ fn search_streaming_keep_fidx(
                     lib,
                     shared_fidx,
                     owned,
-                    &plan,
+                    plan,
                     Ms2Source::TopN(batch),
                     cfg,
                     ProbeOpts {
                         is_multi_batch: multi,
-                        wave_budget: opts.tuning.local_wave_budget,
+                        tuning: opts.tuning,
                     },
                     &scratch_pool,
                 )
@@ -1745,9 +1834,9 @@ fn search_best_in_memory(
     fragindex: bool,
     source: Ms2Source<'_>,
     cfg: &SearchSeedConfig,
-    wave_budget: usize,
+    tuning: StreamTuning,
 ) -> BestMap {
-    search_best_in_memory_keep_fidx(lib, shared_fidx, fragindex, source, cfg, wave_budget, false).0
+    search_best_in_memory_keep_fidx(lib, shared_fidx, fragindex, source, cfg, tuning, false).0
 }
 
 fn search_best_in_memory_keep_fidx(
@@ -1756,7 +1845,7 @@ fn search_best_in_memory_keep_fidx(
     fragindex: bool,
     source: Ms2Source<'_>,
     cfg: &SearchSeedConfig,
-    wave_budget: usize,
+    tuning: StreamTuning,
     keep_owned_fidx: bool,
 ) -> (BestMap, Option<FragIndex>) {
     if !fragindex {
@@ -1775,12 +1864,12 @@ fn search_best_in_memory_keep_fidx(
         lib,
         shared_fidx,
         &mut owned_fidx,
-        &plan,
+        plan,
         source,
         cfg,
         ProbeOpts {
             is_multi_batch: false,
-            wave_budget,
+            tuning,
         },
         &scratch_pool,
     );
@@ -2703,7 +2792,7 @@ fn search_with_widening(
         allow,
         prior,
         seed_irt,
-        LOCAL_INDEX_WAVE_BUDGET_BYTES,
+        StreamTuning::DEFAULT,
     );
     (eval.rows.into_iter().collect(), wide_cfg, w)
 }
@@ -2718,7 +2807,7 @@ fn search_in_memory_with_widening(
     allow: bool,
     prior: bool,
     seed_irt: Option<&SeedRowIrt>,
-    wave_budget: usize,
+    tuning: StreamTuning,
 ) -> (SeedEval, Option<SearchSeedConfig>, Option<Widening>) {
     let keep_owned = shared_fidx.is_none() && allow && cfg.widen_tol_below > 0 && fragindex;
     let (base_best, kept_owned) = search_best_in_memory_keep_fidx(
@@ -2727,7 +2816,7 @@ fn search_in_memory_with_widening(
         fragindex,
         source,
         cfg,
-        wave_budget,
+        tuning,
         keep_owned,
     );
     let res = finish_with_widening(base_best, lib, cfg, allow, prior, seed_irt, |wide_cfg| {
@@ -2737,7 +2826,7 @@ fn search_in_memory_with_widening(
             fragindex,
             source,
             wide_cfg,
-            wave_budget,
+            tuning,
         ))
     })
     .expect("in-memory seed search is infallible");
@@ -3462,6 +3551,37 @@ struct WorkerLocalScratch {
     folded: BestMap,
 }
 
+impl WorkerLocalScratch {
+    fn new(width: usize, min_matched_peaks: usize) -> Self {
+        Self {
+            scratch: SeedScratch::with_min_count(width, min_matched_peaks),
+            idx_buf: Vec::new(),
+            peaks_buf: Vec::new(),
+            scored_buf: Vec::new(),
+            task_local: BestMap::default(),
+            folded: BestMap::default(),
+        }
+    }
+
+    /// Score the scan in `peaks_buf` against `lidx`: its `report_psms` best in `scored_buf`.
+    #[inline]
+    fn score_scan(
+        &mut self,
+        lidx: &LocalIndex,
+        bins: &crate::matchers::binning::LogBins,
+        cfg: &SearchSeedConfig,
+        lut: &[f64; LN_FACTORIAL_LUT_LEN],
+    ) {
+        if cfg.count_fragments_once {
+            self.scratch
+                .accumulate_count_once_local_qualified(lidx, bins, &self.peaks_buf);
+        } else {
+            self.scratch.accumulate_local(lidx, bins, &self.peaks_buf);
+        }
+        score_qualified_into(&self.scratch, lut, &mut self.scored_buf, cfg.report_psms);
+    }
+}
+
 struct LocalFoldGuard<'a> {
     folded_out: &'a Mutex<Vec<BestMap>>,
     inner: WorkerLocalScratch,
@@ -3507,13 +3627,7 @@ fn probe_local_ids_into(
 ) {
     for &si in ids {
         source.fill_peaks(si, cfg.top_n_peaks, &mut ws.idx_buf, &mut ws.peaks_buf);
-        if cfg.count_fragments_once {
-            ws.scratch
-                .accumulate_count_once_local_qualified(lidx, bins, &ws.peaks_buf);
-        } else {
-            ws.scratch.accumulate_local(lidx, bins, &ws.peaks_buf);
-        }
-        score_qualified_into(&ws.scratch, lut, &mut ws.scored_buf, cfg.report_psms);
+        ws.score_scan(lidx, bins, cfg, lut);
         update_local_best(out, &ws.scored_buf, source.rt(si), source.scan_index(si));
     }
 }
@@ -3737,14 +3851,7 @@ fn probe_with_local_waves(
             .map_init(
                 || LocalFoldGuard {
                     folded_out: &folded_out,
-                    inner: WorkerLocalScratch {
-                        scratch: SeedScratch::with_min_count(scratch_width, cfg.min_matched_peaks),
-                        idx_buf: Vec::new(),
-                        peaks_buf: Vec::new(),
-                        scored_buf: Vec::new(),
-                        task_local: BestMap::default(),
-                        folded: BestMap::default(),
-                    },
+                    inner: WorkerLocalScratch::new(scratch_width, cfg.min_matched_peaks),
                 },
                 |guard, task| {
                     let ws = &mut guard.inner;
@@ -3839,8 +3946,271 @@ fn probe_with_local_waves(
     best
 }
 
+/// One wide isolation-window group: its candidate range and its scans in RT order.
+struct WideGroup<'a> {
+    range: (u32, u32),
+    ids: &'a [usize],
+}
+
+/// `(group, start, end)`: scans `ids[start..end]` of a [`WideGroup`].
+type WidePiece = (usize, usize, usize);
+/// The selected `(m/z, intensity)` peaks of one scan.
+type ScanPeaks = Box<[(f32, f32)]>;
+
+/// Search windows that hold many candidates in blocks of candidates.
+///
+/// Over a whole wide window every posting hit lands in a random slot of a dense scratch as wide
+/// as the window, and the window's scans wait for one serial index build. Here a task is one
+/// block of one window: it builds the block's own small index, probes every scan of the
+/// window with a scratch of at most 1 MiB, and keeps each scan's `report_psms` best.
+///
+/// Exact, not approximate: a candidate's match count, observed sum and qualification read only
+/// its own fragments, so they do not depend on the block; and the scan's best `report_psms`
+/// under a total order (score, then candidate id) are the best of the blocks' bests, in any
+/// merge order. The scans are then folded in RT order as on the other paths.
+///
+/// Memory: one block index and scratch per thread, plus the selected peaks of the scans in
+/// flight, which are bounded by the dense scratches a whole-window search would hold.
+fn probe_wide_windows(
+    lib: &Library,
+    groups: &[WideGroup<'_>],
+    source: Ms2Source<'_>,
+    cfg: &SearchSeedConfig,
+    tuning: StreamTuning,
+) -> BestMap {
+    let threads = rayon::current_num_threads();
+    let widths = || groups.iter().map(|g| (g.range.1 - g.range.0) as usize);
+    let (min_block, max_block) = tuning.block_candidates;
+    let block = widths()
+        .sum::<usize>()
+        .div_ceil(4 * threads)
+        .clamp(min_block, max_block);
+    let budget = tuning
+        .peak_budget_shared
+        .min(16 * threads * widths().max().unwrap_or(0));
+    info!(
+        windows = groups.len(),
+        candidates = widths().sum::<usize>(),
+        block_candidates = block,
+        "search-seed: searching wide isolation windows in candidate blocks"
+    );
+    let bins = FragIndex::geometry(lib, cfg.fragment_tol_ppm);
+    let mut partials: Vec<ChunkPartial> = Vec::new();
+    let mut flush = |pieces: &mut Vec<WidePiece>| {
+        partials.extend(probe_wide_pieces(
+            lib, &bins, groups, pieces, source, cfg, block,
+        ));
+        pieces.clear();
+    };
+    let mut pieces: Vec<WidePiece> = Vec::new();
+    let mut held = 0usize;
+    for (g, group) in groups.iter().enumerate() {
+        let mut a = 0usize;
+        for (k, &si) in group.ids.iter().enumerate() {
+            let n = source.n_peaks(si);
+            let n = if cfg.top_n_peaks == 0 {
+                n
+            } else {
+                n.min(cfg.top_n_peaks)
+            };
+            let bytes = n * std::mem::size_of::<(f32, f32)>();
+            if held > 0 && held + bytes > budget {
+                if k > a {
+                    pieces.push((g, a, k));
+                }
+                flush(&mut pieces);
+                a = k;
+                held = 0;
+            }
+            held += bytes;
+        }
+        if group.ids.len() > a {
+            pieces.push((g, a, group.ids.len()));
+        }
+    }
+    flush(&mut pieces);
+    merge_group_partials(partials)
+}
+
+/// [`probe_wide_windows`] over scans whose selected peaks are held at once.
+fn probe_wide_pieces(
+    lib: &Library,
+    bins: &crate::matchers::binning::LogBins,
+    groups: &[WideGroup<'_>],
+    pieces: &[WidePiece],
+    source: Ms2Source<'_>,
+    cfg: &SearchSeedConfig,
+    block: usize,
+) -> Vec<ChunkPartial> {
+    // Selected once per scan, not once per block.
+    let peaks: Vec<Vec<ScanPeaks>> = pieces
+        .iter()
+        .map(|&(g, a, b)| {
+            groups[g].ids[a..b]
+                .par_iter()
+                .map_init(
+                    || (Vec::new(), Vec::new()),
+                    |(idx_buf, peaks_buf), &si| {
+                        source.fill_peaks(si, cfg.top_n_peaks, idx_buf, peaks_buf);
+                        peaks_buf.iter().map(|&(mz, it)| (mz as f32, it)).collect()
+                    },
+                )
+                .collect()
+        })
+        .collect();
+    let tops: Vec<Mutex<Vec<Vec<ScoredCand>>>> = peaks
+        .iter()
+        .map(|scans| Mutex::new(vec![Vec::new(); scans.len()]))
+        .collect();
+    let tasks: Vec<(usize, u32, u32)> = pieces
+        .iter()
+        .enumerate()
+        .flat_map(|(p, &(g, _, _))| {
+            let (lo, hi) = groups[g].range;
+            (lo..hi)
+                .step_by(block)
+                .map(move |a| (p, a, a.saturating_add(block as u32).min(hi)))
+        })
+        .collect();
+    let ln_fact = ln_factorial_table();
+    tasks.par_iter().for_each_init(
+        || {
+            (
+                WorkerLocalScratch::new(block + 1, cfg.min_matched_peaks),
+                Vec::<ScoredCand>::new(),
+                Vec::<usize>::new(),
+            )
+        },
+        |(ws, found, ends), &(p, lo, hi)| {
+            let lidx = LocalIndex::build_seed(
+                lib,
+                bins,
+                cfg.fragment_tol_ppm,
+                lo,
+                hi,
+                cfg.count_fragments_once,
+            );
+            if lidx.is_empty() {
+                return;
+            }
+            found.clear();
+            ends.clear();
+            for scan in &peaks[p] {
+                ws.peaks_buf.clear();
+                ws.peaks_buf
+                    .extend(scan.iter().map(|&(mz, it)| (mz as f64, it)));
+                ws.score_scan(&lidx, bins, cfg, ln_fact);
+                found.extend_from_slice(&ws.scored_buf);
+                ends.push(found.len());
+            }
+            drop(lidx);
+            let mut tops = tops[p].lock().expect("wide window top lists poisoned");
+            let mut a = 0usize;
+            for (top, &b) in tops.iter_mut().zip(ends.iter()) {
+                top.extend_from_slice(&found[a..b]);
+                truncate_top_scored(top, cfg.report_psms);
+                a = b;
+            }
+        },
+    );
+    drop(peaks);
+    pieces
+        .par_iter()
+        .zip(tops)
+        .map(|(&(g, a, b), tops)| {
+            let tops = tops.into_inner().expect("wide window top lists poisoned");
+            let mut best = BestMap::default();
+            for (&si, top) in groups[g].ids[a..b].iter().zip(&tops) {
+                update_local_best(&mut best, top, source.rt(si), source.scan_index(si));
+            }
+            (g, best)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_fragindex_probe(
+    lib: &Library,
+    shared_fidx: Option<&FragIndex>,
+    owned_fidx: &mut Option<FragIndex>,
+    mut plan: BatchPlan,
+    source: Ms2Source<'_>,
+    cfg: &SearchSeedConfig,
+    opts: ProbeOpts,
+    scratch_pool: &Mutex<Vec<WorkerGlobalScratch>>,
+) -> BestMap {
+    let StreamTuning {
+        wide_window,
+        block_min_scans,
+        block_max_coverage,
+        blocks_only,
+        ..
+    } = opts.tuning;
+    let has_index = shared_fidx.is_some() || owned_fidx.is_some();
+    let overlapping = overlapping(&plan.ranges, lib.n_candidates(), block_max_coverage);
+    let in_blocks: Vec<bool> = plan
+        .ranges
+        .iter()
+        .zip(&plan.group_vec)
+        .map(|(&(lo, hi), ids)| {
+            let width = hi.saturating_sub(lo) as usize;
+            let pays = !overlapping && (!has_index || ids.len() >= block_min_scans);
+            width > 0 && (blocks_only || (width > wide_window && pays))
+        })
+        .collect();
+    // A few narrow windows beside wide ones do not justify a whole-library index.
+    let mostly_wide = plan.survey.median > wide_window;
+    if in_blocks.contains(&true) {
+        let groups: Vec<WideGroup> = plan
+            .ranges
+            .iter()
+            .zip(&plan.group_vec)
+            .zip(&in_blocks)
+            .filter(|(_, &b)| b)
+            .map(|((&range, ids), _)| WideGroup { range, ids })
+            .collect();
+        let wide_best = probe_wide_windows(lib, &groups, source, cfg, opts.tuning);
+        drop(groups);
+        for (range, _) in plan.ranges.iter_mut().zip(&in_blocks).filter(|(_, &b)| b) {
+            *range = (0, 0);
+        }
+        let narrow = build_batch_plan_from_groups(
+            plan.group_vec,
+            plan.group_windows,
+            plan.ranges,
+            rayon::current_num_threads(),
+            SEED_MIN_CHUNK_SCANS,
+        );
+        let narrow_best = probe_narrow_windows(
+            lib,
+            shared_fidx,
+            owned_fidx,
+            &narrow,
+            source,
+            cfg,
+            opts,
+            mostly_wide,
+            scratch_pool,
+        );
+        return merge_best_pair(wide_best, narrow_best);
+    }
+    probe_narrow_windows(
+        lib,
+        shared_fidx,
+        owned_fidx,
+        &plan,
+        source,
+        cfg,
+        opts,
+        false,
+        scratch_pool,
+    )
+}
+
+/// The windows of `plan` over the shared or a private whole-library index, or over one
+/// index per window (a single batch, or `prefer_local`).
+#[allow(clippy::too_many_arguments)]
+fn probe_narrow_windows(
     lib: &Library,
     shared_fidx: Option<&FragIndex>,
     owned_fidx: &mut Option<FragIndex>,
@@ -3848,6 +4218,7 @@ fn dispatch_fragindex_probe(
     source: Ms2Source<'_>,
     cfg: &SearchSeedConfig,
     opts: ProbeOpts,
+    prefer_local: bool,
     scratch_pool: &Mutex<Vec<WorkerGlobalScratch>>,
 ) -> BestMap {
     if plan.tasks.is_empty() {
@@ -3856,10 +4227,11 @@ fn dispatch_fragindex_probe(
     if let Some(idx) = shared_fidx {
         return probe_with_global_fragindex_pooled(idx, plan, source, cfg, scratch_pool);
     }
-    if owned_fidx.is_none() && !opts.is_multi_batch {
+    if owned_fidx.is_none() && (!opts.is_multi_batch || prefer_local) {
         let local_plan = LocalPlan::build(lib, &plan.ranges);
         if local_plan.eligible(lib) {
-            return probe_with_local_waves(lib, plan, &local_plan, source, cfg, opts.wave_budget);
+            let budget = opts.tuning.local_wave_budget;
+            return probe_with_local_waves(lib, plan, &local_plan, source, cfg, budget);
         }
     }
     let idx = owned_fidx.get_or_insert_with(|| {
@@ -5704,7 +6076,7 @@ mod streaming_and_local_tests {
         search_best_in_memory, search_in_memory_with_widening, search_streaming,
         search_streaming_keep_fidx, select_peaks, Best, BestMap, LocalPlan, Ms2Input, Ms2Source,
         ReturnMs2, SearchSeedParams, SeedLibrary, StreamSearchOpts, StreamTuning, Widening,
-        WorkerGlobalScratch, LOCAL_INDEX_WAVE_BUDGET_BYTES,
+        WorkerGlobalScratch,
     };
     use crate::index::{Candidate, Library};
     use crate::matchers::fragindex::{FragIndex, SeedScratch};
@@ -6537,7 +6909,7 @@ mod streaming_and_local_tests {
             ))
             .unwrap();
 
-            let shared = SeedLibrary::load(&prec, &frag, None, None, &cfg, 16).unwrap();
+            let shared = SeedLibrary::load(&prec, &frag, None, None, &cfg, 16, &[]).unwrap();
             assert!(shared.resident_bytes() > 0);
             let out_shared = dir
                 .join(format!("shared_{tag}.parquet"))
@@ -6654,6 +7026,7 @@ mod streaming_and_local_tests {
                     peak_budget_single: 128,
                     cal_scan_chunk: 5,
                     local_wave_budget: 64,
+                    ..StreamTuning::DEFAULT
                 },
             )
             .unwrap();
@@ -6676,6 +7049,7 @@ mod streaming_and_local_tests {
                     peak_budget_single: usize::MAX,
                     cal_scan_chunk: 3,
                     local_wave_budget: 1,
+                    ..StreamTuning::DEFAULT
                 },
             )
             .unwrap();
@@ -6786,6 +7160,7 @@ mod streaming_and_local_tests {
                 peak_budget_single: 128,
                 cal_scan_chunk: 7,
                 local_wave_budget: 64,
+                ..StreamTuning::DEFAULT
             },
         )
         .unwrap();
@@ -7090,6 +7465,7 @@ mod streaming_and_local_tests {
                     peak_budget_single: 128,
                     cal_scan_chunk: 5,
                     local_wave_budget: 64,
+                    ..StreamTuning::DEFAULT
                 },
             )
             .unwrap();
@@ -7176,7 +7552,7 @@ mod streaming_and_local_tests {
             } else {
                 FragIndex::build_mz_only(&lib, cfg.fragment_tol_ppm)
             };
-            let shared = SeedLibrary::load(&prec, &frag, None, None, &cfg, 16).unwrap();
+            let shared = SeedLibrary::load(&prec, &frag, None, None, &cfg, 16, &[]).unwrap();
 
             // Direct in-memory reference (Ms2Run with exact same footer Q16 codec).
             let out_run = dir
@@ -7248,6 +7624,7 @@ mod streaming_and_local_tests {
                     peak_budget_single: 128,
                     cal_scan_chunk: 5,
                     local_wave_budget: 64,
+                    ..StreamTuning::DEFAULT
                 },
             )
             .unwrap();
@@ -7865,6 +8242,7 @@ mod streaming_and_local_tests {
                 peak_budget_single: 128,
                 cal_scan_chunk: 7,
                 local_wave_budget: 64,
+                ..StreamTuning::DEFAULT
             },
             emit_warnings: false,
         };
@@ -7896,7 +8274,7 @@ mod streaming_and_local_tests {
                 true,
                 false,
                 None,
-                LOCAL_INDEX_WAVE_BUDGET_BYTES,
+                StreamTuning::DEFAULT,
             );
             let want_mem = search_best_in_memory(
                 &lib,
@@ -7904,7 +8282,7 @@ mod streaming_and_local_tests {
                 true,
                 Ms2Source::Scans(&scans),
                 &wide_cfg,
-                LOCAL_INDEX_WAVE_BUDGET_BYTES,
+                StreamTuning::DEFAULT,
             );
             let reuse_map: BestMap = eval_reuse.rows.into_iter().collect();
             assert!(!want_mem.is_empty());
@@ -7944,8 +8322,265 @@ mod streaming_and_local_tests {
                 search_streaming(&lib, Some(&kept), &ms2_path, &wide_cfg, make_opts(false))
                     .unwrap();
             assert_eq!(full_bits(&owned_wide_reuse), full_bits(&stream_want));
+
+            // A library lent without an index: narrow windows in many batches build none either.
+            let mut opts = make_opts(true);
+            opts.tuning.blocks_only = true;
+            let (blocks, _, kept) =
+                search_streaming_keep_fidx(&lib, None, &ms2_path, &wide_cfg, opts, true).unwrap();
+            assert!(kept.is_none());
+            assert_eq!(full_bits(&blocks), full_bits(&stream_want));
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Block tunings against [`StreamTuning::DEFAULT`], which searches every fixture window
+    /// whole: block sizes 1, 7 and the default, all windows or only the widest in blocks, and
+    /// the selected peaks held one scan at a time or all at once.
+    fn block_tunings(widest_only: usize) -> Vec<StreamTuning> {
+        let mut v = Vec::new();
+        // 12 scans a window: with an index, some batches go to blocks and some to the index.
+        for (block_candidates, block_min_scans) in
+            [((1, 1), 0), ((7, 7), 12), (super::BLOCK_CANDIDATES, 0)]
+        {
+            for wide_window in [0, widest_only] {
+                for peak_budget_shared in [1, usize::MAX] {
+                    v.push(StreamTuning {
+                        wide_window,
+                        block_candidates,
+                        peak_budget_shared,
+                        block_min_scans,
+                        block_max_coverage: usize::MAX,
+                        ..StreamTuning::DEFAULT
+                    });
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn candidate_blocks_match_the_whole_window_seed_with_ties_and_overlapping_windows() {
+        let mut lib = build_mem_library(120, |i| 400.0 + i as f64);
+        // Every eighth candidate has the same fragments, so 5 to 15 candidates of a window tie
+        // on score and the last kept rank is decided by candidate id across block edges.
+        for cid in 0..120usize {
+            for (k, mz) in frag_mzs(cid % 8).into_iter().enumerate() {
+                lib.frag_mz[cid * 6 + k] = mz as f32;
+            }
+        }
+        let mut scans = Vec::new();
+        for s in 0..240usize {
+            let (lo, hi, im) = [
+                (400.0, 519.0, None),
+                (400.0, 460.0, Some((0.75_f32, 0.95_f32))),
+                (400.0, 460.0, Some((0.90_f32, 1.15_f32))),
+                (440.0, 519.0, None),
+                (500.0, 504.0, None),
+                (900.0, 950.0, None),
+            ][s % 6];
+            let mut peaks: Vec<Peak> = Vec::new();
+            for t in [s % 8, (s / 6) % 8] {
+                for (j, mz) in frag_mzs(t).into_iter().enumerate() {
+                    let intensity = (100 + (s % 5) * 10 + j) as f32;
+                    peaks.push(Peak {
+                        mz: mz as f32,
+                        intensity,
+                    });
+                    if j < 2 {
+                        // A second peak on one fragment, for count_fragments_once.
+                        peaks.push(Peak {
+                            mz: (mz * (1.0 + 3e-6)) as f32,
+                            intensity: intensity * 0.7,
+                        });
+                    }
+                }
+            }
+            scans.push(Ms2Scan {
+                scan_index: s as u32,
+                rt_seconds: (s / 12) as f64,
+                window: IsolationWindow {
+                    target_mz: (lo + hi) * 0.5,
+                    lower_mz: lo,
+                    upper_mz: hi,
+                    im_lower: im.map(|w| w.0),
+                    im_upper: im.map(|w| w.1),
+                },
+                peaks,
+                im: None,
+            });
+        }
+        let source = Ms2Source::Scans(&scans);
+        let pools = [1usize, 8].map(|n| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap()
+        });
+        for count_fragments_once in [false, true] {
+            for (report_psms, min_matched_peaks) in [(5, 3), (1, 1), (20, 3), (0, 3)] {
+                let cfg = SearchSeedConfig {
+                    count_fragments_once,
+                    report_psms,
+                    min_matched_peaks,
+                    ..Default::default()
+                };
+                let idx = if count_fragments_once {
+                    FragIndex::build_mz_only_with_ordinals(&lib, cfg.fragment_tol_ppm)
+                } else {
+                    FragIndex::build_mz_only(&lib, cfg.fragment_tol_ppm)
+                };
+                let want = best_bits(&legacy_seed_global(&idx, &scans, &cfg));
+                assert_eq!(want.is_empty(), report_psms == 0);
+                let today =
+                    search_best_in_memory(&lib, None, true, source, &cfg, StreamTuning::DEFAULT);
+                assert_eq!(best_bits(&today), want);
+                for tuning in block_tunings(70) {
+                    for pool in &pools {
+                        for shared in [None, Some(&idx)] {
+                            let got = pool.install(|| {
+                                search_best_in_memory(&lib, shared, true, source, &cfg, tuning)
+                            });
+                            assert_eq!(
+                                best_bits(&got),
+                                want,
+                                "count_once={count_fragments_once} report_psms={report_psms} \
+                                 shared={} threads={} {tuning:?}",
+                                shared.is_some(),
+                                pool.current_num_threads()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_blocks_write_byte_identical_artifacts_on_every_input_path_and_the_wide_retry() {
+        let dir = temp_dir("blocks");
+        let path = |name: String| dir.join(name).to_string_lossy().to_string();
+        let lib = build_mem_library(300, |i| 395.0 + i as f64 * 0.5);
+        let (prec, frag) = write_library_parquet(&dir, &lib);
+        // Targets only, 30 ppm off: the 20 ppm search finds nothing and the retry is kept.
+        let mut off = make_specs(300, 400, false, 30.0);
+        off.retain(|s| {
+            let c0 = (s.scan_index as usize * 7) % 300;
+            !c0.is_multiple_of(3) && s.mz.is_some()
+        });
+        for s in &mut off {
+            s.window.lower_mz = 390.0;
+            s.window.upper_mz = 560.0;
+        }
+        for (tag, with_im, specs, widen) in [
+            ("3d", false, make_specs(300, 160, false, 1.5), false),
+            ("4d", true, make_specs(300, 160, true, 1.5), false),
+            ("widen", false, off, true),
+        ] {
+            let ms2 = path(format!("ms2_{tag}.parquet"));
+            write_ms2_parquet(&ms2, &specs, with_im, 24);
+            for count_fragments_once in [false, true] {
+                let cfg = SearchSeedConfig {
+                    count_fragments_once,
+                    widen_tol_below: if widen { 50 } else { 0 },
+                    ..Default::default()
+                };
+                let run = |out: &str, input, ret, library, tuning| {
+                    run_impl(
+                        params(&ms2, &prec, &frag, out, &cfg, None, !widen, None, library),
+                        input,
+                        false,
+                        ret,
+                        tuning,
+                    )
+                    .unwrap()
+                    .2
+                };
+                let want = path(format!("want_{tag}_{count_fragments_once}.parquet"));
+                let ms2_run = run(
+                    &want,
+                    Ms2Input::Stream(&ms2),
+                    ReturnMs2::Run,
+                    None,
+                    StreamTuning::DEFAULT,
+                )
+                .unwrap();
+                let report = read_report_without_elapsed(&want);
+                assert!(report["rows"].as_u64().unwrap() > 0, "{report}");
+                assert_eq!(report["params"]["widen_tol"]["adopted"] == true, widen);
+                // What `SeedLibrary::load` returns for runs of wide windows: no index.
+                let mut shared =
+                    SeedLibrary::load(&prec, &frag, None, None, &cfg, 16, &[]).unwrap();
+                shared.fidx = None;
+                let out = path(format!("got_{tag}_{count_fragments_once}.parquet"));
+                for mut tuning in block_tunings(100) {
+                    run(
+                        &out,
+                        Ms2Input::LentRun(&ms2_run),
+                        ReturnMs2::None,
+                        None,
+                        tuning,
+                    );
+                    assert_artifacts_identical(&want, &out, !widen);
+                    run(&out, Ms2Input::Stream(&ms2), ReturnMs2::None, None, tuning);
+                    assert_artifacts_identical(&want, &out, !widen);
+                    // Many small super-batches.
+                    tuning.raw_peak_budget = 512;
+                    tuning.peak_budget_shared = tuning.peak_budget_shared.min(2048);
+                    run(
+                        &out,
+                        Ms2Input::Stream(&ms2),
+                        ReturnMs2::None,
+                        Some(&shared),
+                        tuning,
+                    );
+                    assert_artifacts_identical(&want, &out, !widen);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_global_index_is_built_only_for_a_run_of_narrow_windows() {
+        let dir = temp_dir("needs_index");
+        let lib = build_mem_library(100, |i| 400.0 + i as f64);
+        let table = |name: &str, windows: &[(f64, f64)]| {
+            let path = dir.join(name).to_string_lossy().to_string();
+            write_table_hashed(
+                &path,
+                vec![
+                    Col::F64("lower".into(), windows.iter().map(|w| w.0).collect()),
+                    Col::F64("upper".into(), windows.iter().map(|w| w.1).collect()),
+                ],
+            )
+            .unwrap();
+            path
+        };
+        // One narrow window among wide ones, and one stray full-range window among narrow ones.
+        let wide = table(
+            "w.parquet",
+            &[(400.0, 450.0), (450.0, 499.0), (499.0, 520.0)],
+        );
+        let narrow = table("n.parquet", &[(400.0, 405.0), (405.0, 410.0), (0.0, 1e6)]);
+        let outside = table("o.parquet", &[(900.0, 950.0)]);
+        let needs = |runs: &[&String], wide_window| {
+            let runs: Vec<String> = runs.iter().map(|r| r.to_string()).collect();
+            super::needs_global_index(&lib, &runs, wide_window).unwrap()
+        };
+        assert!(needs(&[], 20), "unknown runs");
+        assert!(!needs(&[&wide, &outside], 20));
+        assert!(needs(&[&wide, &narrow], 20));
+        assert!(needs(&[&wide], 60));
+        assert!(needs(&[&wide], 100), "library below the threshold");
+        let scans: Vec<(f64, f64)> = (0..6)
+            .map(|i| (400.0 + i as f64, 490.0 + i as f64))
+            .collect();
+        let scanning = table("s.parquet", &scans);
+        assert!(needs(&[&scanning], 20), "heavily overlapping windows");
+        let slots = table("i.parquet", &[(400.0, 480.0); 6]);
+        assert!(!needs(&[&slots], 20), "one window in six 1/K0 slots");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

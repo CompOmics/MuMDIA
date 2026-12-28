@@ -14,12 +14,14 @@
 //! window post-filter at probe time rather than a pre-partition (the documented
 //! fallback, docs/09_extract.md), which keeps the index run-independent.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use arrow::array::{
     Array, ArrayRef, Float32Array, Float64Array, Int32Array, StringArray, UInt32Array,
 };
 use mumdia_core::constants::ppm_bounds;
-use mumdia_io::table::{require_no_nulls, ScanOptions, StrBatch, StrInterner, TableFile};
+use mumdia_io::table::{
+    require_no_nulls, BatchReader, ScanOptions, StrBatch, StrInterner, TableFile,
+};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -36,6 +38,17 @@ const LOAD_PARTS_MAX: usize = 16;
 /// Precursor rows per decoded batch for the two columns that are validated in a streaming
 /// pass and never kept (`label`, `candidate_id`).
 const PREC_BATCH_ROWS: usize = 1 << 16;
+
+/// Most precursors for which extract's library holds the columns only its accepted rows are
+/// written from (peptidoform, protein, `base_peptide_id`, `predicted_irt`: 12 bytes a
+/// precursor plus the text). Past it they are dropped once validated and read again, for the
+/// accepted rows, as the rows are written ([`WriterCursor`]). The second read decodes the four
+/// columns once more per extract, on the thread that hands the rows to the writer, so a
+/// library whose text is a few GB at most is spared it.
+const WRITER_COLS_RESIDENT_MAX: usize = 50_000_000;
+
+/// Group an empty protein is read as.
+const UNASSIGNED: &str = "UNASSIGNED";
 
 /// Maximum rows peeked from part 0's `name` column to seed per-part fragment interners.
 const DICT_SEED_ROWS: usize = 16_384;
@@ -197,6 +210,116 @@ impl PartialEq<Vec<bool>> for DecoyBits {
     }
 }
 
+/// Interned fragment-name ids, one byte per fragment while the library has at most 256 names
+/// (`hi` is then empty) and two beyond.
+///
+/// Two byte planes rather than a `u8` and a `u16` array: the loader knows the dictionary's
+/// size only when the pass ends, and a zeroed `hi` that no id reached is never touched, so it
+/// costs address space and no memory, and is dropped. Widening therefore neither copies the
+/// ids nor decodes the table again, and the load peak never exceeds two bytes per fragment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NameIds {
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+}
+
+/// Names whose ids fit the low byte plane of [`NameIds`].
+const BYTE_NAMES: usize = 256;
+
+impl NameIds {
+    /// `n` zero ids, both planes allocated.
+    fn zeroed(n: usize) -> NameIds {
+        NameIds {
+            lo: vec![0; n],
+            hi: vec![0; n],
+        }
+    }
+
+    /// Drop the high plane when `n_names` ids do not need it.
+    fn trimmed(mut self, n_names: usize) -> NameIds {
+        if n_names <= BYTE_NAMES {
+            self.hi = Vec::new();
+        }
+        self
+    }
+
+    fn as_mut(&mut self) -> NameIdsMut<'_> {
+        NameIdsMut {
+            lo: &mut self.lo,
+            hi: &mut self.hi,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lo.is_empty()
+    }
+
+    fn slice(&self, r: std::ops::Range<usize>) -> NameIdSlice<'_> {
+        NameIdSlice {
+            lo: &self.lo[r.clone()],
+            hi: if self.hi.is_empty() { &[] } else { &self.hi[r] },
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        crate::memlog::bytes_of(&self.lo) + crate::memlog::bytes_of(&self.hi)
+    }
+}
+
+impl From<Vec<u16>> for NameIds {
+    fn from(ids: Vec<u16>) -> NameIds {
+        let n_names = ids.iter().max().map_or(0, |&m| m as usize + 1);
+        NameIds {
+            lo: ids.iter().map(|&id| id as u8).collect(),
+            hi: ids.iter().map(|&id| (id >> 8) as u8).collect(),
+        }
+        .trimmed(n_names)
+    }
+}
+
+/// One candidate's name ids ([`Library::cand_frags`]).
+#[derive(Clone, Copy, Debug)]
+pub struct NameIdSlice<'a> {
+    lo: &'a [u8],
+    hi: &'a [u8],
+}
+
+impl NameIdSlice<'_> {
+    /// Replace `out` with `f` of every id; the id width is matched once, not per fragment.
+    pub fn map_into<T>(self, out: &mut Vec<T>, f: impl Fn(u16) -> T) {
+        out.clear();
+        if self.hi.is_empty() {
+            out.extend(self.lo.iter().map(|&l| f(l as u16)));
+        } else {
+            let ids = self.lo.iter().zip(self.hi);
+            out.extend(ids.map(|(&l, &h)| f(u16::from_le_bytes([l, h]))));
+        }
+    }
+}
+
+/// The loader's view of (a part of) a [`NameIds`] with both planes allocated.
+struct NameIdsMut<'a> {
+    lo: &'a mut [u8],
+    hi: &'a mut [u8],
+}
+
+impl NameIdsMut<'_> {
+    #[inline]
+    fn set(&mut self, j: usize, id: u16) {
+        put_name_id(&mut self.lo[j], &mut self.hi[j], id);
+    }
+}
+
+/// Write an id into zeroed planes. The high byte is left alone when it is 0: writing it would
+/// make the pages of a plane that is about to be dropped resident.
+#[inline]
+fn put_name_id(lo: &mut u8, hi: &mut u8, id: u16) {
+    *lo = id as u8;
+    if id as usize >= BYTE_NAMES {
+        *hi = (id >> 8) as u8;
+    }
+}
+
 /// One candidate as an owned record: the input of [`Library::from_candidates`], which is how
 /// tests and benchmarks build a library in memory. A loaded library does not hold these; it
 /// holds the same fields as columns (see [`Library`]), and [`Library::cand`] reads one back
@@ -213,6 +336,13 @@ pub struct Candidate {
     pub protein: String,
     pub frag_start: usize,
     pub n_frag: usize,
+}
+
+/// The precursor fields a library holds whatever its size ([`Library::ion`]).
+#[derive(Clone, Copy, Debug)]
+pub struct IonInfo {
+    pub charge: i32,
+    pub precursor_mz: f64,
 }
 
 /// One candidate's precursor fields, borrowed from the library's columns.
@@ -236,9 +366,14 @@ pub struct CandInfo<'a> {
 /// 96 bytes of struct plus two allocations per precursor, ~180 bytes in all, against about
 /// 60 here. `peptidoform` is one arena ([`Library::peptidoform`]), `protein` is interned
 /// ([`Library::protein`]; a library has far fewer protein groups than precursors), the
-/// fragment bounds are one CSR array (`u32`, `u64` only past 2^32 - 1 rows;
+/// fragment bounds are one CSR array (`u32` per entry whatever the row count;
 /// [`Library::frag_offsets`]), and `prec_mz` is
 /// shared with the fragment index instead of copied into it.
+///
+/// Extract's load of a very large library ([`Library::load_for_extract`]) leaves
+/// `base_peptide_id`, `predicted_irt`, the peptidoforms and the proteins empty;
+/// [`Library::cand`], [`Library::peptidoform`] and [`Library::protein`] then panic, and a
+/// [`WriterCursor`] reads them from the file.
 pub struct Library {
     pub base_peptide_id: Vec<u32>,
     pub charge: ChargeCol,
@@ -267,7 +402,7 @@ pub struct Library {
     /// (`b1`, `y7`, `y12^2`, ...) that repeats across every candidate, while a
     /// `Vec<String>` costs ~24 bytes of `String` struct per fragment before any text --
     /// about 16 GB per copy at 657M fragments. Resolve with [`Library::frag_name_str`].
-    pub frag_name_id: Vec<u16>,
+    pub frag_name_id: NameIds,
     /// Distinct fragment names, indexed by [`Library::frag_name_id`].
     pub frag_name_dict: Vec<String>,
     /// Flat inverted index sorted by fragment m/z, bucketed.
@@ -284,18 +419,123 @@ pub struct Library {
     /// library hands out and every artifact a stage writes from it is local; a pooling step
     /// that combines groups adds this back to obtain the library-wide id.
     pub global_offset: u32,
+    /// The precursor rows this library was loaded from, when the columns a [`WriterCursor`]
+    /// reads are not resident.
+    writer_rows: Option<TableFile>,
 }
 
-#[inline]
-fn offsets_forced_wide() -> bool {
-    #[cfg(test)]
-    {
-        crate::offsets::Offsets::from_values(Vec::new()).is_wide()
+/// Reads the columns a library loaded with [`Library::load_for_extract`] did not keep, one
+/// ascending pass over the precursor table with one decoded batch resident.
+pub struct WriterCursor {
+    batches: BatchReader,
+    batch: Option<WriterBatch>,
+    /// Local candidate id of the batch's first row.
+    first: usize,
+    path: String,
+}
+
+struct WriterBatch {
+    base_peptide_id: UInt32Array,
+    peptidoform: StringArray,
+    protein: ArrayRef,
+    predicted_irt: Float32Array,
+}
+
+impl WriterCursor {
+    fn open(rows: &TableFile) -> Result<WriterCursor> {
+        let cols = ["base_peptide_id", "peptidoform", "protein", "predicted_irt"];
+        Ok(WriterCursor {
+            batches: rows.batches_dict(Some(&cols), PREC_BATCH_ROWS, &["protein"])?,
+            batch: None,
+            first: 0,
+            path: rows.path().to_string(),
+        })
     }
-    #[cfg(not(test))]
-    {
-        false
+
+    /// Candidate `cid`'s fields. `cid` may repeat the last one asked for, not precede it.
+    pub fn cand(&mut self, lib: &Library, cid: u32) -> Result<CandInfo<'_>> {
+        let row = cid as usize;
+        if row < self.first {
+            anyhow::bail!(
+                "candidate {cid} was asked of {} after a batch starting at candidate {}; \
+                 extract writes its rows in ascending candidate order",
+                self.path,
+                self.first
+            );
+        }
+        loop {
+            let held = self.batch.as_ref().map_or(0, |b| b.base_peptide_id.len());
+            if row < self.first + held {
+                break;
+            }
+            self.first += held;
+            self.batch = Some(self.next_batch()?);
+        }
+        let b = self.batch.as_ref().expect("the loop stops on a batch");
+        let k = row - self.first;
+        let protein = match StrBatch::of(&b.protein) {
+            Some(StrBatch::Plain(a)) => a.value(k),
+            Some(StrBatch::Dict { keys, values, .. }) => values.value(keys[k] as usize),
+            None => return Err(self.changed()),
+        };
+        let ion = lib.ion(cid);
+        Ok(CandInfo {
+            base_peptide_id: b.base_peptide_id.value(k),
+            peptidoform: b.peptidoform.value(k),
+            charge: ion.charge,
+            precursor_mz: ion.precursor_mz,
+            predicted_irt: b.predicted_irt.value(k),
+            is_decoy: lib.is_decoy(cid),
+            protein: if protein.trim().is_empty() {
+                UNASSIGNED
+            } else {
+                protein
+            },
+        })
     }
+
+    fn next_batch(&mut self) -> Result<WriterBatch> {
+        fn typed<T: Array + Clone + 'static>(
+            b: &arrow::record_batch::RecordBatch,
+            name: &str,
+        ) -> Option<T> {
+            b.column_by_name(name)?
+                .as_any()
+                .downcast_ref::<T>()
+                .cloned()
+        }
+        let b = self
+            .batches
+            .next()
+            .ok_or_else(|| self.changed())?
+            .with_context(|| self.changed())?;
+        (|| {
+            Some(WriterBatch {
+                base_peptide_id: typed(&b, "base_peptide_id")?,
+                peptidoform: typed(&b, "peptidoform")?,
+                protein: b.column_by_name("protein")?.clone(),
+                predicted_irt: typed(&b, "predicted_irt")?,
+            })
+        })()
+        .ok_or_else(|| self.changed())
+    }
+
+    fn changed(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "precursor table {} could not be read a second time, or changed after it was loaded",
+            self.path
+        )
+    }
+}
+
+/// What [`Library::load_impl`] keeps resident of the columns it validates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    All,
+    /// No fragment intensities or names ([`Library::load_mz_only_for_stage`]).
+    NoPayload,
+    /// Not the columns a [`WriterCursor`] reads, past this many precursors.
+    WriterColsUpTo(usize),
 }
 
 /// An interned fragment-name id as the `u16` the library stores. The first name past
@@ -414,30 +654,16 @@ fn read_is_decoy(pt: &TableFile, path: &str) -> Result<DecoyBits> {
     Ok(out)
 }
 
-/// Stream `peptidoform` directly into narrow CSR offsets (promoting to `u64` only past
-/// `u32::MAX` bytes, or under `force_wide` in tests) with a footer-informed initial
-/// capacity and inline empty-string detection.
+/// Stream `peptidoform` directly into CSR offsets with a footer-informed initial capacity
+/// and inline empty-string detection.
 fn read_peptidoforms(
     pt: &TableFile,
     path: &str,
 ) -> Result<(crate::offsets::Offsets, String, Option<usize>)> {
     let hint = pt.utf8_uncompressed_bytes_hint("peptidoform").unwrap_or(0);
     let mut data = String::with_capacity(hint);
-    let mut wide = offsets_forced_wide();
-    let mut off_narrow: Vec<u32> = if wide {
-        Vec::new()
-    } else {
-        let mut v = Vec::with_capacity(pt.nrows + 1);
-        v.push(0u32);
-        v
-    };
-    let mut off_wide: Vec<u64> = if wide {
-        let mut v = Vec::with_capacity(pt.nrows + 1);
-        v.push(0u64);
-        v
-    } else {
-        Vec::new()
-    };
+    let mut offsets = crate::offsets::Builder::with_capacity(pt.nrows + 1);
+    offsets.push(0);
     let mut row_base = 0usize;
     let mut first_empty: Option<usize> = None;
     for b in pt.batches(Some(&["peptidoform"]), PREC_BATCH_ROWS)? {
@@ -453,27 +679,12 @@ fn read_peptidoforms(
             if first_empty.is_none() && s.trim().is_empty() {
                 first_empty = Some(row_base + k);
             }
-            if !wide && data.len().saturating_add(s.len()) > u32::MAX as usize {
-                off_wide = off_narrow.iter().map(|&v| v as u64).collect();
-                off_wide.reserve(pt.nrows.saturating_sub(row_base + k));
-                off_narrow = Vec::new();
-                wide = true;
-            }
             data.push_str(s);
-            if wide {
-                off_wide.push(data.len() as u64);
-            } else {
-                off_narrow.push(data.len() as u32);
-            }
+            offsets.push(data.len() as u64);
         }
         row_base += a.len();
     }
-    let offsets = if wide {
-        crate::offsets::Offsets::Wide(off_wide)
-    } else {
-        crate::offsets::Offsets::Narrow(off_narrow)
-    };
-    Ok((offsets, data, first_empty))
+    Ok((offsets.finish(), data, first_empty))
 }
 
 /// Stream `charge` into compact [`ChargeCol`] (`U8` while values lie in `0..=255`,
@@ -653,8 +864,9 @@ fn check_u32_column(pt: &TableFile, name: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// The per-candidate columns of a precursor table, validated.
+/// The per-candidate columns of a precursor table, validated, and its handle.
 struct PrecursorColumns {
+    rows: TableFile,
     base_peptide_id: Vec<u32>,
     charge: ChargeCol,
     precursor_mz: Vec<f64>,
@@ -786,12 +998,13 @@ fn load_precursors(
         );
         for (v, &b) in protein_dict.iter_mut().zip(&blank) {
             if b {
-                *v = "UNASSIGNED".to_string();
+                *v = UNASSIGNED.to_string();
             }
         }
     }
     r_ids.expect(taken)?;
     Ok(PrecursorColumns {
+        rows: pt,
         base_peptide_id,
         charge,
         precursor_mz,
@@ -811,7 +1024,7 @@ struct FragmentColumns {
     frag_offsets: crate::offsets::Offsets,
     frag_mz: Vec<f32>,
     frag_int: Vec<f32>,
-    frag_name_id: Vec<u16>,
+    frag_name_id: NameIds,
     frag_name_dict: Vec<String>,
 }
 
@@ -925,15 +1138,11 @@ fn load_fragments(
     } else {
         Vec::new()
     };
-    let mut frag_name_id: Vec<u16> = if payload {
-        vec![0; n_frag_rows]
-    } else {
-        Vec::new()
-    };
+    let mut frag_name_id = NameIds::zeroed(if payload { n_frag_rows } else { 0 });
     let out = FragOut {
         mz: &mut frag_mz,
         int: payload.then_some(&mut frag_int[..]),
-        name_id: payload.then_some(&mut frag_name_id[..]),
+        name_id: payload.then(|| frag_name_id.as_mut()),
     };
     let frag_name_dict = if parts.len() > 1 && ascending_across(&infos) {
         place_sorted_parts(&parts, &part_row0, &infos, &range, use_serial, out)?
@@ -944,7 +1153,7 @@ fn load_fragments(
         frag_offsets,
         frag_mz,
         frag_int,
-        frag_name_id,
+        frag_name_id: frag_name_id.trimmed(frag_name_dict.len()),
         frag_name_dict,
     })
 }
@@ -967,11 +1176,7 @@ fn load_fragments_full(
     } else {
         Vec::new()
     };
-    let mut frag_name_id: Vec<u16> = if payload {
-        vec![0; n_frag_rows]
-    } else {
-        Vec::new()
-    };
+    let mut frag_name_id = NameIds::zeroed(if payload { n_frag_rows } else { 0 });
     let seed_dict = if payload && parts.len() > 1 && ft.nrows >= FRAG_BATCH_ROWS {
         peek_seed_dict(&parts[0], DICT_SEED_ROWS)
     } else {
@@ -989,7 +1194,7 @@ fn load_fragments_full(
         let counts: Vec<AtomicU32> = (0..=ncand).map(|_| AtomicU32::new(0)).collect();
         let mz_slices = split_lens(&mut frag_mz, &lens);
         let int_slices = split_opt(payload.then_some(&mut frag_int[..]), &lens);
-        let id_slices = split_opt(payload.then_some(&mut frag_name_id[..]), &lens);
+        let id_slices = split_ids(payload.then(|| frag_name_id.as_mut()), &lens);
         let jobs: Vec<_> = parts
             .iter()
             .zip(part_row0)
@@ -1022,7 +1227,7 @@ fn load_fragments_full(
         let out = FragOut {
             mz: &mut frag_mz,
             int: payload.then_some(&mut frag_int[..]),
-            name_id: payload.then_some(&mut frag_name_id[..]),
+            name_id: payload.then(|| frag_name_id.as_mut()),
         };
         let (info, dict, ids) = place_part_full(&parts[0], 0, &ctx, out, |c, n| {
             counts[c + 1] += n;
@@ -1034,11 +1239,20 @@ fn load_fragments_full(
     let frag_name_dict = if ascending_across(&infos) {
         merge_local_dicts(placed_opt.unwrap_or_default(), payload)?
     } else {
+        // The parts' local ids are overwritten row by row, but `put_name_id` leaves a high
+        // byte alone when the new one is 0.
+        let wide = placed_opt
+            .iter()
+            .flatten()
+            .any(|(dict, _)| dict.len() > BYTE_NAMES);
         drop(placed_opt);
+        if wide {
+            frag_name_id.hi.fill(0);
+        }
         let out = FragOut {
             mz: &mut frag_mz,
             int: payload.then_some(&mut frag_int[..]),
-            name_id: payload.then_some(&mut frag_name_id[..]),
+            name_id: payload.then(|| frag_name_id.as_mut()),
         };
         scatter_serial(ft, range, &frag_offsets, out)?
     };
@@ -1046,7 +1260,7 @@ fn load_fragments_full(
         frag_offsets,
         frag_mz,
         frag_int,
-        frag_name_id,
+        frag_name_id: frag_name_id.trimmed(frag_name_dict.len()),
         frag_name_dict,
     })
 }
@@ -1136,11 +1350,11 @@ fn intern_cold(names: &mut StrInterner, s: &str) -> Result<u32> {
 /// Merge per-part local dictionaries in part order (first appearance in file order),
 /// skipping the remap pass for parts whose local mapping is already the identity.
 fn merge_local_dicts(
-    placed: Vec<(Vec<String>, Option<&mut [u16]>)>,
+    placed: Vec<(Vec<String>, Option<NameIdsMut<'_>>)>,
     payload: bool,
 ) -> Result<Vec<String>> {
     let mut names = StrInterner::new();
-    let mut remap: Vec<(Vec<u16>, &mut [u16])> = Vec::with_capacity(placed.len());
+    let mut remap: Vec<(Vec<u16>, NameIdsMut<'_>)> = Vec::with_capacity(placed.len());
     for (local, ids) in placed {
         let map = local
             .iter()
@@ -1156,15 +1370,24 @@ fn merge_local_dicts(
     if !payload {
         return Ok(Vec::new());
     }
+    // Every local dictionary is a subset of the merged one, so a merged one that fits a byte
+    // means no part wrote a high byte either.
+    let bytes = names.len() <= BYTE_NAMES;
     remap.into_par_iter().for_each(|(map, ids)| {
-        for id in ids.iter_mut() {
-            *id = map[*id as usize];
+        if bytes {
+            for l in ids.lo.iter_mut() {
+                *l = map[*l as usize] as u8;
+            }
+        } else {
+            for (l, h) in ids.lo.iter_mut().zip(ids.hi.iter_mut()) {
+                [*l, *h] = map[u16::from_le_bytes([*l, *h]) as usize].to_le_bytes();
+            }
         }
     });
     Ok(names.into_values())
 }
 
-type FullPartPlaced<'a> = (PartInfo, Vec<String>, Option<&'a mut [u16]>);
+type FullPartPlaced<'a> = (PartInfo, Vec<String>, Option<NameIdsMut<'a>>);
 
 /// Single fused pass over one part of a full (`!partial`) fragment table.
 fn place_part_full<'a>(
@@ -1243,16 +1466,16 @@ fn place_part_full<'a>(
                 StrBatch::Dict { keys, values, .. } => {
                     memo.clear();
                     memo.resize(values.len(), u32::MAX);
-                    if let Some(id_out) = out.name_id.as_deref_mut() {
-                        let dst = &mut id_out[j..j + n];
-                        for (d, &raw_key) in dst.iter_mut().zip(keys.iter()) {
+                    if let Some(ids) = out.name_id.as_mut() {
+                        let (lo, hi) = (&mut ids.lo[j..j + n], &mut ids.hi[j..j + n]);
+                        for ((l, h), &raw_key) in lo.iter_mut().zip(hi).zip(keys.iter()) {
                             let key = raw_key as usize;
                             let mut id = memo[key];
                             if id == u32::MAX {
                                 id = intern_cold(&mut names, values.value(key))?;
                                 memo[key] = id;
                             }
-                            *d = id as u16;
+                            put_name_id(l, h, id as u16);
                         }
                     } else {
                         for &raw_key in keys {
@@ -1265,11 +1488,10 @@ fn place_part_full<'a>(
                     }
                 }
                 StrBatch::Plain(a) => {
-                    if let Some(id_out) = out.name_id.as_deref_mut() {
-                        let dst = &mut id_out[j..j + n];
-                        for (k, d) in dst.iter_mut().enumerate() {
+                    if let Some(ids) = out.name_id.as_mut() {
+                        for k in 0..n {
                             let id = names.intern(a.value(k));
-                            *d = frag_name_id_u16(id)?;
+                            ids.set(j + k, frag_name_id_u16(id)?);
                         }
                     } else {
                         for k in 0..n {
@@ -1297,7 +1519,7 @@ const PASS2_COLUMNS: &[&str] = &["candidate_id", "mz", "predicted_intensity", "n
 struct FragOut<'a> {
     mz: &'a mut [f32],
     int: Option<&'a mut [f32]>,
-    name_id: Option<&'a mut [u16]>,
+    name_id: Option<NameIdsMut<'a>>,
 }
 
 /// Which candidates a fragment load keeps, and how it names its input.
@@ -1468,6 +1690,16 @@ fn split_opt<'a, T>(v: Option<&'a mut [T]>, lens: &[usize]) -> Vec<Option<&'a mu
     }
 }
 
+/// `split_opt` of the name ids: both planes cut at the same rows.
+fn split_ids<'a>(v: Option<NameIdsMut<'a>>, lens: &[usize]) -> Vec<Option<NameIdsMut<'a>>> {
+    let (lo, hi) = v.map(|v| (v.lo, v.hi)).unzip();
+    split_opt(lo, lens)
+        .into_iter()
+        .zip(split_opt(hi, lens))
+        .map(|(lo, hi)| Some(NameIdsMut { lo: lo?, hi: hi? }))
+        .collect()
+}
+
 /// Pass 2 on an ascending table: every part fills its own slice, in parallel.
 fn place_sorted_parts(
     parts: &[TableFile],
@@ -1485,10 +1717,10 @@ fn place_sorted_parts(
         .zip(part_row0)
         .zip(split_lens(mz, &lens))
         .zip(split_opt(int, &lens))
-        .zip(split_opt(name_id, &lens))
+        .zip(split_ids(name_id, &lens))
         .map(|((((part, &row0), mz), int), name_id)| (part, row0, FragOut { mz, int, name_id }))
         .collect();
-    let placed: Vec<(Vec<String>, Option<&mut [u16]>)> = crate::colread::first_err(
+    let placed: Vec<(Vec<String>, Option<NameIdsMut<'_>>)> = crate::colread::first_err(
         jobs.into_par_iter()
             .map(|(part, row0, out)| place_part(part, row0, range, use_serial, out))
             .collect(),
@@ -1504,7 +1736,7 @@ fn place_part<'a>(
     range: &FragRange,
     use_serial: bool,
     mut out: FragOut<'a>,
-) -> Result<(Vec<String>, Option<&'a mut [u16]>)> {
+) -> Result<(Vec<String>, Option<NameIdsMut<'a>>)> {
     let mut names = StrInterner::new();
     let mut memo: Vec<u32> = Vec::new();
     let mut j = 0usize;
@@ -1531,8 +1763,8 @@ fn place_part<'a>(
                 int_out[j] = batch.int.value(k);
             }
             let id = intern_row_memo(&batch.name, k, &mut memo, &mut names)?;
-            if let Some(id_out) = out.name_id.as_deref_mut() {
-                id_out[j] = id;
+            if let Some(ids) = out.name_id.as_mut() {
+                ids.set(j, id);
             }
             j += 1;
         }
@@ -1612,8 +1844,8 @@ fn scatter_serial(
                     frag_int[pos] = batch.int.value(k);
                 }
                 let id = intern_row_memo(&batch.name, k, &mut memo, &mut names)?;
-                if let Some(frag_name_id) = name_id.as_deref_mut() {
-                    frag_name_id[pos] = id;
+                if let Some(ids) = name_id.as_mut() {
+                    ids.set(pos, id);
                 }
             }
             Ok(())
@@ -1792,6 +2024,29 @@ impl<'a> FragBatch<'a> {
     }
 }
 
+fn writer_cols_resident_max() -> usize {
+    #[cfg(test)]
+    if DROP_WRITER_COLS.with(|f| f.get()) {
+        return 0;
+    }
+    WRITER_COLS_RESIDENT_MAX
+}
+
+#[cfg(test)]
+thread_local! {
+    static DROP_WRITER_COLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with every [`Library::load_for_extract`] on this thread treated as past
+/// [`WRITER_COLS_RESIDENT_MAX`].
+#[cfg(test)]
+pub fn drop_writer_cols<T>(f: impl FnOnce() -> T) -> T {
+    DROP_WRITER_COLS.with(|w| w.set(true));
+    let out = f();
+    DROP_WRITER_COLS.with(|w| w.set(false));
+    out
+}
+
 /// `(span, frag_offset)` as [`Library::load_impl`] takes them.
 type StageRows = (Option<(usize, usize)>, Option<usize>);
 
@@ -1825,8 +2080,42 @@ impl Library {
             build_bucketed,
             span,
             frag_offset,
-            true,
+            Keep::All,
         )
+    }
+
+    /// [`Library::load_for_stage`] for extract, which reads the peptidoform, protein,
+    /// `base_peptide_id` and `predicted_irt` of its accepted rows only: past
+    /// 50 million precursors they are validated as in every load, then
+    /// dropped before the fragments are read. Read them through
+    /// [`Library::writer_cursor`], or [`Library::cand`] when that is `None`.
+    pub fn load_for_extract(
+        precursors: &str,
+        fragments: &str,
+        fragment_offset: Option<u32>,
+        precursor_span: Option<(usize, usize)>,
+        bucket_size: usize,
+        build_bucketed: bool,
+    ) -> Result<Library> {
+        let (span, frag_offset) = Self::stage_rows(precursors, fragment_offset, precursor_span)?;
+        Self::load_impl(
+            precursors,
+            fragments,
+            bucket_size,
+            build_bucketed,
+            span,
+            frag_offset,
+            Keep::WriterColsUpTo(writer_cols_resident_max()),
+        )
+    }
+
+    /// A reader of the columns [`Library::load_for_extract`] dropped, `None` when they are
+    /// resident.
+    pub fn writer_cursor(&self) -> Result<Option<WriterCursor>> {
+        self.writer_rows
+            .as_ref()
+            .map(WriterCursor::open)
+            .transpose()
     }
 
     /// The seed's library, for any load [`Library::load_for_stage`] accepts: the precursor
@@ -1855,7 +2144,15 @@ impl Library {
         precursor_span: Option<(usize, usize)>,
     ) -> Result<Library> {
         let (span, frag_offset) = Self::stage_rows(precursors, fragment_offset, precursor_span)?;
-        Self::load_impl(precursors, fragments, 1, false, span, frag_offset, false)
+        Self::load_impl(
+            precursors,
+            fragments,
+            1,
+            false,
+            span,
+            frag_offset,
+            Keep::NoPayload,
+        )
     }
 
     /// The `(span, frag_offset)` of [`Library::load_impl`] for a stage's load: the whole
@@ -2086,8 +2383,9 @@ impl Library {
         build_bucketed: bool,
         span: Option<(usize, usize)>,
         frag_offset: Option<usize>,
-        payload: bool,
+        keep: Keep,
     ) -> Result<Library> {
+        let payload = keep != Keep::NoPayload;
         // The bucketed index is built from the predicted intensities.
         assert!(
             payload || !build_bucketed,
@@ -2101,8 +2399,17 @@ impl Library {
         let partial = span.is_some() || frag_offset.is_some();
         let frag_offset = frag_offset.unwrap_or(0);
         let offset = span.map(|(first, _)| first).unwrap_or(0);
-        let pc = load_precursors(precursors, span, offset)?;
+        let mut pc = load_precursors(precursors, span, offset)?;
         let ncand = pc.charge.len();
+        let drop_writer_cols = matches!(keep, Keep::WriterColsUpTo(max) if ncand > max);
+        if drop_writer_cols {
+            pc.base_peptide_id = Vec::new();
+            pc.predicted_irt = Vec::new();
+            pc.pform_offsets = Default::default();
+            pc.pform_data = String::new();
+            pc.protein_id = Vec::new();
+            pc.protein_dict = Vec::new();
+        }
         let precursor_ms = t_load.elapsed().as_millis() as u64;
 
         let fc = load_fragments(
@@ -2214,12 +2521,14 @@ impl Library {
             // fragment offset of a band file (its precursor rows are already local).
             global_offset: u32::try_from(if span.is_some() { offset } else { frag_offset })
                 .map_err(|_| anyhow::anyhow!("candidate offset does not fit u32"))?,
+            writer_rows: drop_writer_cols.then_some(pc.rows),
         };
         crate::memlog::report("library steady state", &lib.resident_parts());
         tracing::info!(
             library = precursors,
             candidates = ncand,
             fragments = n_frag_rows,
+            writer_columns_resident = lib.writer_rows.is_none(),
             precursor_ms,
             fragment_ms,
             elapsed_ms = t_load.elapsed().as_millis() as u64,
@@ -2309,7 +2618,7 @@ impl Library {
             frag_offsets: crate::offsets::Offsets::from_values(frag_offsets),
             frag_mz,
             frag_int,
-            frag_name_id,
+            frag_name_id: frag_name_id.into(),
             frag_name_dict,
             idx_mz: Vec::new(),
             idx_cid: Vec::new(),
@@ -2318,6 +2627,7 @@ impl Library {
             bucket_size: 1,
             prec_mz: Arc::from(prec_mz),
             global_offset: 0,
+            writer_rows: None,
         }
     }
 
@@ -2354,6 +2664,15 @@ impl Library {
         self.frag_offsets.range(c)
     }
 
+    /// Candidate `cid`'s charge and m/z.
+    #[inline]
+    pub fn ion(&self, cid: u32) -> IonInfo {
+        IonInfo {
+            charge: self.charge(cid),
+            precursor_mz: self.prec_mz[cid as usize],
+        }
+    }
+
     /// Candidate `cid`'s precursor fields, borrowed.
     #[inline]
     pub fn cand(&self, cid: u32) -> CandInfo<'_> {
@@ -2374,7 +2693,7 @@ impl Library {
         [
             ("frag_mz", crate::memlog::bytes_of(&self.frag_mz)),
             ("frag_int", crate::memlog::bytes_of(&self.frag_int)),
-            ("frag_name_id", crate::memlog::bytes_of(&self.frag_name_id)),
+            ("frag_name_id", self.frag_name_id.bytes()),
             ("idx_mz", crate::memlog::bytes_of(&self.idx_mz)),
             ("idx_cid", crate::memlog::bytes_of(&self.idx_cid)),
             ("idx_int", crate::memlog::bytes_of(&self.idx_int)),
@@ -2416,7 +2735,7 @@ impl Library {
 
     /// Per-candidate fragment m/z, predicted intensity, and INTERNED name ids (resolve
     /// with [`Library::frag_name_str`]).
-    pub fn cand_frags(&self, cid: u32) -> (&[f32], &[f32], &[u16]) {
+    pub fn cand_frags(&self, cid: u32) -> (&[f32], &[f32], NameIdSlice<'_>) {
         assert!(
             !self.fragment_payload_released(),
             "the library was loaded without its fragment payload \
@@ -2426,7 +2745,7 @@ impl Library {
         (
             &self.frag_mz[r.clone()],
             &self.frag_int[r.clone()],
-            &self.frag_name_id[r],
+            self.frag_name_id.slice(r),
         )
     }
 
