@@ -280,6 +280,10 @@ than a number. Both are recorded in every run's `manifest.json`.
   distinct fragment names stores each fragment's name id in one byte instead of two; a library
   with more keeps two. The load never needs more memory than before to find out which it is, and
   every output is byte-identical.
+- **Offsets of a library past 2^32 fragment rows cost 4 bytes instead of 8.** The per-candidate
+  fragment and peptidoform offsets of such a library, and the seed index's bin offsets, keep
+  their low 32 bits and the few places where the high word steps up. A smaller library's
+  offsets, and every output, are unchanged.
 
 ## [0.23.0] - 2026-12-27
 

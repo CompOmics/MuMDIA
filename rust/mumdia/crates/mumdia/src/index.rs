@@ -346,7 +346,7 @@ pub struct CandInfo<'a> {
 /// 96 bytes of struct plus two allocations per precursor, ~180 bytes in all, against about
 /// 60 here. `peptidoform` is one arena ([`Library::peptidoform`]), `protein` is interned
 /// ([`Library::protein`]; a library has far fewer protein groups than precursors), the
-/// fragment bounds are one CSR array (`u32`, `u64` only past 2^32 - 1 rows;
+/// fragment bounds are one CSR array (`u32` per entry whatever the row count;
 /// [`Library::frag_offsets`]), and `prec_mz` is
 /// shared with the fragment index instead of copied into it.
 pub struct Library {
@@ -394,18 +394,6 @@ pub struct Library {
     /// library hands out and every artifact a stage writes from it is local; a pooling step
     /// that combines groups adds this back to obtain the library-wide id.
     pub global_offset: u32,
-}
-
-#[inline]
-fn offsets_forced_wide() -> bool {
-    #[cfg(test)]
-    {
-        crate::offsets::Offsets::from_values(Vec::new()).is_wide()
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
 }
 
 /// An interned fragment-name id as the `u16` the library stores. The first name past
@@ -524,30 +512,16 @@ fn read_is_decoy(pt: &TableFile, path: &str) -> Result<DecoyBits> {
     Ok(out)
 }
 
-/// Stream `peptidoform` directly into narrow CSR offsets (promoting to `u64` only past
-/// `u32::MAX` bytes, or under `force_wide` in tests) with a footer-informed initial
-/// capacity and inline empty-string detection.
+/// Stream `peptidoform` directly into CSR offsets with a footer-informed initial capacity
+/// and inline empty-string detection.
 fn read_peptidoforms(
     pt: &TableFile,
     path: &str,
 ) -> Result<(crate::offsets::Offsets, String, Option<usize>)> {
     let hint = pt.utf8_uncompressed_bytes_hint("peptidoform").unwrap_or(0);
     let mut data = String::with_capacity(hint);
-    let mut wide = offsets_forced_wide();
-    let mut off_narrow: Vec<u32> = if wide {
-        Vec::new()
-    } else {
-        let mut v = Vec::with_capacity(pt.nrows + 1);
-        v.push(0u32);
-        v
-    };
-    let mut off_wide: Vec<u64> = if wide {
-        let mut v = Vec::with_capacity(pt.nrows + 1);
-        v.push(0u64);
-        v
-    } else {
-        Vec::new()
-    };
+    let mut offsets = crate::offsets::Builder::with_capacity(pt.nrows + 1);
+    offsets.push(0);
     let mut row_base = 0usize;
     let mut first_empty: Option<usize> = None;
     for b in pt.batches(Some(&["peptidoform"]), PREC_BATCH_ROWS)? {
@@ -563,27 +537,12 @@ fn read_peptidoforms(
             if first_empty.is_none() && s.trim().is_empty() {
                 first_empty = Some(row_base + k);
             }
-            if !wide && data.len().saturating_add(s.len()) > u32::MAX as usize {
-                off_wide = off_narrow.iter().map(|&v| v as u64).collect();
-                off_wide.reserve(pt.nrows.saturating_sub(row_base + k));
-                off_narrow = Vec::new();
-                wide = true;
-            }
             data.push_str(s);
-            if wide {
-                off_wide.push(data.len() as u64);
-            } else {
-                off_narrow.push(data.len() as u32);
-            }
+            offsets.push(data.len() as u64);
         }
         row_base += a.len();
     }
-    let offsets = if wide {
-        crate::offsets::Offsets::Wide(off_wide)
-    } else {
-        crate::offsets::Offsets::Narrow(off_narrow)
-    };
-    Ok((offsets, data, first_empty))
+    Ok((offsets.finish(), data, first_empty))
 }
 
 /// Stream `charge` into compact [`ChargeCol`] (`U8` while values lie in `0..=255`,

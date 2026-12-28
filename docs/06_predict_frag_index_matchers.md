@@ -454,8 +454,9 @@ The library is structure-of-arrays, indexed by local candidate id: one column pe
 precursor field (`peptidoform_id`, `base_peptide_id`, `charge`, `predicted_irt`,
 `is_decoy`), the peptidoform text as one arena (`peptidoform(cid)`), the protein
 interned (`protein(cid)`; an empty value reads as `UNASSIGNED`), the fragment slice
-bounds as one CSR array (`frag_offsets`, `frag_range(cid)`; `u32` while the library
-has at most 2^32 - 1 fragment rows, `u64` beyond, `mumdia::offsets`), and `prec_mz`
+bounds as one CSR array (`frag_offsets`, `frag_range(cid)`; `u32` per entry, with the few
+indices where the high word steps kept apart past 2^32 - 1 fragment rows,
+`mumdia::offsets`), and `prec_mz`
 as an `Arc<[f64]>` that every `FragIndex` built from the library shares instead of
 copying. `cand(cid)` returns the fields of one candidate as a borrowed `CandInfo`.
 The struct-per-candidate layout it replaced held two owned `String`s, a duplicate
@@ -722,7 +723,7 @@ m/z (`Library::local_frag_index`, `index.rs:325`).
 | `run_worker` | `sidecar.rs:217` | shared launcher; bails on non-zero exit; `utf8` sets `PYTHONUTF8`/`PYTHONIOENCODING` |
 | `Candidate` | `index.rs:43` | one candidate as an owned record; only the input of `Library::from_candidates` (tests, benchmarks). A loaded library holds the same fields as columns |
 | `CandInfo` / `Library::cand` | `index.rs:59` / `index.rs:1506` | one candidate's precursor fields, borrowed from the library's columns |
-| `Library` | `index.rs:81` | columnar library indexed by local candidate id: per-field precursor columns, a peptidoform arena, interned proteins, CSR `frag_offsets` (`u32`, or `u64` past 2^32 - 1 fragment rows), the fragment m/z, intensity and interned-name arrays, `prec_mz` as an `Arc<[f64]>` shared with `FragIndex`, plus the optional bucketed inverted index |
+| `Library` | `index.rs:81` | columnar library indexed by local candidate id: per-field precursor columns, a peptidoform arena, interned proteins, CSR `frag_offsets` (`u32`, split past 2^32 - 1 fragment rows), the fragment m/z, intensity and interned-name arrays, `prec_mz` as an `Arc<[f64]>` shared with `FragIndex`, plus the optional bucketed inverted index |
 | `Library::load_for_stage` | `index.rs` | read Parquet, validate labels, group fragments, enforce preconditions; parallel (concurrent precursor columns, parted fragment passes) and bit-identical to the serial load; the whole table, a band file against the library-wide fragment table, or a row span of the whole table (isolation-window groups); can skip the bucketed index |
 | `Library::load_mz_only_for_stage` | `index.rs` | the seed's library: precursor columns and fragment m/z; the payload columns are decoded and checked as the full load checks them, then discarded |
 | `Library::from_candidates` | `index.rs:1405` | build a library in memory from `Candidate` records and fragment arrays (tests, benchmarks) |
@@ -916,9 +917,10 @@ Matcher selection (both stages default to `Fragindex`):
   than `"target"`/`"decoy"` is rejected up front by `fdr::validate_labels`
   (`index.rs:89`, `fdr.rs:127`).
 - **No total fragment limit; a per-bin one.** `frag_offsets` and the index's
-  `bin_start` are `u32` while the library has at most 2^32 - 1 fragment rows and
-  `u64` beyond (`mumdia::offsets::Offsets`), so a library that fits keeps the 4-byte
-  layout. What stays `u32` is per bin and per window: `FragIndex::build` asserts that
+  `bin_start` are plain `u32` while the library has at most 2^32 - 1 fragment rows;
+  beyond, the `u32`s are the low words and the indices at which the high word steps
+  up, one per 2^32 rows, are kept apart (`mumdia::offsets::Offsets`), so an entry costs
+  4 bytes at any size. What stays `u32` is per bin and per window: `FragIndex::build` asserts that
   no bin holds 2^32 postings, a `WindowNarrow` caches its ranges relative to the bin
   start on a wide index, and a `LocalIndex` asserts its window's postings fit `u32`.
   The candidate id stays `u32`.
