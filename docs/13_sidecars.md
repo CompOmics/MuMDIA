@@ -1128,6 +1128,15 @@ model as `mokapot-<MUMDIA_RESCORE_MODEL or logreg>`.
   the pooled Astral rescore 118 minutes against 74 at 8, before the subnormal fix below. The
   worker prints `torch cpu threads=N (asked A from ...; cap C: why)` at startup;
   `MUMDIA_NN_THREAD_CAP` overrides the cap, `0` removes it.
+- **Dropout masks are drawn by a helper thread** on the CPU with torch 2.7 or newer.
+  Those versions draw a mask on one thread, which took 41-57% of a training step at 16
+  threads per fold. The helper draws the same numbers from the same random stream in the
+  same order, a few minibatches ahead, so the trained weights are bit for bit the same.
+- **OpenMP threads wait briefly, then sleep.** The worker sets `GOMP_SPINCOUNT=2000`
+  before it loads torch, unless `GOMP_SPINCOUNT` or `OMP_WAIT_POLICY` is set. GNU
+  OpenMP otherwise busy-waits about 300,000 rounds at every barrier, and on a host that
+  runs other work the waiting threads keep the last thread off its core. The variable
+  does not change the scores, and OpenMP runtimes other than GNU's ignore it.
 - **The worker ends with a phase breakdown and a sub-timer block.** The phases
   (`pin_read_standardise`, `init_feature_scan`, `train`, `score_pool_per_iter`,
   `score_holdout`) are disjoint wall intervals, and `MEASURED TOTAL` is their sum. The

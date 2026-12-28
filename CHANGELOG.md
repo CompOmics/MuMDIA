@@ -280,6 +280,29 @@ than a number. Both are recorded in every run's `manifest.json`.
   candidates on every thread, instead of one window at a time over one index, and
   `run-experiment` then builds no whole-library index. Non-specific searches of hundreds of
   millions of precursors need less time and memory; the output is byte-identical (docs/07).
+- **Contextual rescoring features are computed run by run.** The cross-charge, cross-mod and local
+  crowding families only compare rows of one run, but rescore loaded the metadata, helper columns
+  and MS2 summaries of every run at once and grouped them on one thread. It now computes up to
+  eight runs at a time (16 million rows together, or one larger run), reads the MS2 intensities one
+  row group at a time, and cuts the columns to the prefiltered rows in place. Values are identical
+  bit for bit. `rescore.context_cross_run` (off by default) still needs the metadata of the whole
+  pool. Under `rescore.strict` with a sidecar classifier the columns are released once the handoff
+  is written instead of staying in the engine while the worker trains.
+- **Faster `nn_torch` training on the CPU, with identical scores.** The worker draws the
+  dropout masks ahead of the training step on a helper thread (torch 2.7 and newer draw them
+  on one thread, about half of a step), and limits how long idle OpenMP threads busy-wait
+  (`GOMP_SPINCOUNT=2000`, unless `GOMP_SPINCOUNT` or `OMP_WAIT_POLICY` is set).
+  On a 3.5-million-row pool the worker used 57% less CPU time and its training took 32% less
+  time, with byte-identical scores.
+
+### Fixed
+
+- **Contextual rescoring features of grouped runs read the right rows.** With
+  `groups.window_groups > 1` and overlapping windows, rescore drops the losing duplicate of a
+  candidate that two bands hold. The columns the contextual feature families read (`frag_cosine`,
+  `log_apex_intensity` and four more) were loaded without those drops, so every row after the first
+  dropped one got its values from another row. Searches without window groups, or whose bands drop
+  nothing, are unchanged.
 
 ## [0.23.0] - 2026-12-27
 
