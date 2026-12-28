@@ -28,7 +28,10 @@ use mumdia_io::table::TableFile;
 use rayon::prelude::*;
 use tracing::{info, warn};
 
-use super::{load_feature_matrix, FlatStr, RescoreParams};
+use super::{
+    load_feature_matrix_with_open_extra, refuse_row_disagreement, FlatStr, KeepMask, LoadNonFinite,
+    MaskRef, RescoreParams,
+};
 
 /// Bounded contextual columns also offered to the linear prefilter when their family is active.
 const PREFILTER_CONTEXT_NAMES: &[&str] = &[
@@ -85,7 +88,7 @@ fn finite_or(v: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Helper scalar columns read once from `p.competed` over the full unfiltered pool.
+/// Helper scalar columns of the competed tables, over the rows `mask` keeps.
 struct HelperCols {
     frag_cosine: Vec<f32>,
     frag_corr: Vec<f32>,
@@ -96,9 +99,10 @@ struct HelperCols {
 }
 
 fn load_helper_cols(
-    competed: &[String],
+    tables: &[TableFile],
     available: &[String],
     total_rows: usize,
+    mask: Option<&KeepMask>,
 ) -> Result<HelperCols> {
     let want_names = [
         "frag_cosine",
@@ -115,8 +119,16 @@ fn load_helper_cols(
         .collect();
     let mut map: HashMap<String, Vec<f32>> = HashMap::new();
     if !present.is_empty() && total_rows > 0 {
-        let (m, _) = load_feature_matrix(competed, &present, total_rows, None)?;
+        let (m, _) = load_feature_matrix_with_open_extra(
+            tables,
+            &present,
+            total_rows,
+            mask.map(MaskRef::Bits),
+            None,
+            LoadNonFinite::Record,
+        )?;
         let nrows = m.rows();
+        refuse_row_disagreement("the contextual helper columns", nrows, total_rows)?;
         for (j, name) in present.iter().enumerate() {
             let mut v = Vec::with_capacity(nrows);
             for r in 0..nrows {
@@ -148,6 +160,8 @@ fn load_helper_cols(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute(
     p: &RescoreParams<'_>,
+    tables: &[TableFile],
+    mask: Option<&KeepMask>,
     available: &[String],
     is_decoy: &[bool],
     base: &[u32],
@@ -163,7 +177,7 @@ pub(super) fn compute(
         return Ok(None);
     }
     let t0 = Instant::now();
-    let helpers = load_helper_cols(p.competed, available, total_rows)?;
+    let helpers = load_helper_cols(tables, available, total_rows, mask)?;
     let mut names: Vec<String> = Vec::new();
     let mut cols: Vec<Vec<f32>> = Vec::new();
 

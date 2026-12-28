@@ -274,6 +274,15 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Contextual rescoring features of grouped runs read the right rows.** With
+  `groups.window_groups > 1` and overlapping windows, rescore drops the losing duplicate of a
+  candidate that two bands hold. The columns the contextual feature families read (`frag_cosine`,
+  `log_apex_intensity` and four more) were loaded without those drops, so every row after the first
+  dropped one got its values from another row. Searches without window groups, or whose bands drop
+  nothing, are unchanged.
+
 ## [0.23.0] - 2026-12-27
 
 A minor release about speed and memory. The engine, the Python workers and the desktop

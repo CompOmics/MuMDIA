@@ -892,6 +892,8 @@ pub(crate) fn run_with_hash_and_drops(
         )?;
         context_features::compute(
             &p,
+            &tables,
+            overlap_mask.as_ref(),
             &expected_schema.feature_columns,
             &is_decoy,
             &base,
@@ -5269,6 +5271,7 @@ fn load_feature_matrix_with_open_extra(
 /// The engine's own copy of the feature values: one contiguous f32 buffer, along with the
 /// row-major-first non-finite `(flat_row, col, value)` spotted inline while each decoded
 /// batch was still in cache.
+#[cfg(test)]
 fn load_feature_matrix(
     competed: &[String],
     feat_names: &[String],
