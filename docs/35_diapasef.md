@@ -1457,8 +1457,9 @@ now the phase of six concurrent extracts.
   every identification and quantity bit-identical, which leaves the load of the pooled
   rescore (95 GB) as the experiment's highest point.
 - **Parked slots and MS1 slabs.** A frame decoded for one window keeps its other slots in
-  memory for the windows still to come, up to an eighth of the memory available per run chain
-  and at most 2 GiB. A slot that does not fit is dropped and its frame decoded again, for that
+  memory for the windows still to come that a candidate needs, up to an eighth of the memory
+  available per run chain and at most 2 GiB. Where the free memory cannot be read (macOS), half
+  of the installed memory counts as available. A slot that does not fit is dropped and its frame decoded again, for that
   slot alone, when its window is reached; retrace writes no temporary files. The MS1 frames
   are held one TOF slab at a time: a quarter of the memory per chain, from 256 MiB to 1 GiB,
   and above 16 GiB per chain a sixteenth of it, up to 4 GiB. Neither budget reaches the

@@ -2083,14 +2083,17 @@ struct FrameBudgets {
 
 impl FrameBudgets {
     fn for_this_chain() -> Self {
-        let chains = crate::sched::chains_in_flight() as u64;
-        Self::of(crate::sched::memory_reading().map(|m| m.available / chains))
+        // Without a reading of the free memory, half of the installed memory is assumed free.
+        let available = crate::sched::memory_reading()
+            .map(|m| m.available)
+            .or_else(|| crate::memlog::total_memory().map(|t| t / 2));
+        Self::of(available, crate::sched::chains_in_flight() as u64)
     }
 
-    /// Budgets from the memory one chain can count on. The slab passes 1 GiB only above
-    /// 16 GiB per chain, so a small machine is not asked for more by its larger maximum.
-    fn of(per_chain: Option<u64>) -> Self {
-        match per_chain {
+    /// Budgets of one of `chains` chains sharing `available` bytes. The slab passes 1 GiB only
+    /// above 16 GiB per chain, so a small machine is not asked for more by its larger maximum.
+    fn of(available: Option<u64>, chains: u64) -> Self {
+        match available.map(|b| b / chains) {
             Some(b) => Self {
                 ms1_slab: (b / 4)
                     .clamp(MIN_MS1_SLAB_BYTES, DEFAULT_MS1_SLAB_BYTES)
@@ -2099,7 +2102,7 @@ impl FrameBudgets {
             },
             None => Self {
                 ms1_slab: DEFAULT_MS1_SLAB_BYTES,
-                park: DEFAULT_MS1_SLAB_BYTES,
+                park: DEFAULT_MS1_SLAB_BYTES / chains,
             },
         }
     }
@@ -2576,6 +2579,8 @@ struct SlotPark {
     /// The parked slots of each MS2 frame, as bits over `Ms2FrameMeta::wins`.
     mask: Vec<u64>,
     slots: HashMap<(usize, usize), TofFrame>,
+    /// The isolation windows some candidate of the run needs; no other slot is parked.
+    needed: Vec<bool>,
     bytes: u64,
     budget: u64,
     /// A slot was refused since one was last taken: building more would be wasted.
@@ -2583,10 +2588,11 @@ struct SlotPark {
 }
 
 impl SlotPark {
-    fn new(n_ms2: usize, budget: u64) -> Self {
+    fn new(n_ms2: usize, budget: u64, needed: Vec<bool>) -> Self {
         Self {
             mask: vec![0; n_ms2],
             slots: HashMap::new(),
+            needed,
             bytes: 0,
             budget,
             full: budget == 0,
@@ -2620,11 +2626,11 @@ struct Ms2FrameState {
 }
 
 impl Ms2FrameState {
-    fn new(n_ms2: usize, park_budget: u64) -> Self {
+    fn new(n_ms2: usize, park_budget: u64, needed: Vec<bool>) -> Self {
         Self {
             loaded_mask: vec![0; n_ms2],
             fallback_scans: HashMap::new(),
-            park: SlotPark::new(n_ms2, park_budget),
+            park: SlotPark::new(n_ms2, park_budget, needed),
         }
     }
 }
@@ -2785,7 +2791,9 @@ fn hold_window_frames(
                 let mut extra = Vec::new();
                 for (p, &w) in m.wins.iter().enumerate() {
                     let held = need_mask | park.mask[j];
-                    if !park.full && (held & (1u64 << p)) == 0 && win_bounds[w as usize].0 > floor {
+                    let w = w as usize;
+                    let ahead = park.needed[w] && win_bounds[w].0 > floor;
+                    if !park.full && ahead && (held & (1u64 << p)) == 0 {
                         extra.push(p);
                         slots.push(m.win_scans[p].clone());
                     }
@@ -5147,6 +5155,7 @@ fn run_budgeted(p: RetraceParams, budgets: Option<FrameBudgets>) -> Result<Retra
             }
         }
     }
+    let needed_wins = windows_for_cids(&win_bounds, &pmz, ex_cid.iter().copied());
     drop((ex_cid, ex_rank, ex_im, ex_rt));
 
     // Traces padded beyond the windows for quantification (`extract::TracePad`, recorded in
@@ -5260,7 +5269,7 @@ fn run_budgeted(p: RetraceParams, budgets: Option<FrameBudgets>) -> Result<Retra
     let mut dumped: Vec<(u32, u32, f64, f64)> = Vec::new();
     let mut t_repick = 0u128;
     let mut t_windows = 0u128;
-    let mut ms2_state = Ms2FrameState::new(ms2_fi.len(), budgets.park);
+    let mut ms2_state = Ms2FrameState::new(ms2_fi.len(), budgets.park, needed_wins);
     let mut scratch = FrameMajorScratch::default();
     let (win_bounds, ms2_meta, ms2_quad_id, quad_table) =
         (&win_bounds, &ms2_meta, &ms2_quad_id, &quad_table);
@@ -6588,9 +6597,18 @@ mod tests {
 
         let one_frame = TofFrame::new(raw[7].clone()).unwrap().heap_bytes();
         let mut ascending_decodes = Vec::new();
-        for budget in [0, one_frame, u64::MAX] {
+        // The last case has a window no candidate needs: its slots are never parked, and held
+        // correctly when asked for all the same.
+        let unneeded = by_mz[n_win - 1];
+        for (budget, skip) in [
+            (0, None),
+            (one_frame, None),
+            (u64::MAX, None),
+            (u64::MAX, Some(unneeded)),
+        ] {
+            let needed = (0..n_win).map(|w| Some(w) != skip).collect();
             let mut frames: Vec<Option<TofFrame>> = raw.iter().map(|_| None).collect();
-            let mut state = Ms2FrameState::new(raw.len(), budget);
+            let mut state = Ms2FrameState::new(raw.len(), budget, needed);
             let mut decodes = 0;
             for (k, ask) in asks.iter().enumerate() {
                 let mut want = vec![false; n_win];
@@ -6639,6 +6657,7 @@ mod tests {
                 let park = &state.park;
                 let bytes: u64 = park.slots.values().map(TofFrame::heap_bytes).sum();
                 assert!(park.bytes == bytes && bytes <= budget);
+                assert!((park.slots.keys()).all(|&(j, p)| Some(meta[j].wins[p] as usize) != skip));
                 let bits: u32 = park.mask.iter().map(|m| m.count_ones()).sum();
                 assert_eq!(bits as usize, park.slots.len());
             }
@@ -6671,17 +6690,19 @@ mod tests {
 
     #[test]
     fn frame_budgets_leave_a_small_machine_as_it_was() {
-        let of = |gib: u64| FrameBudgets::of(Some(gib << 30));
+        let of = |gib: u64| FrameBudgets::of(Some(gib << 30), 1);
         for mib in [0u64, 100, 1 << 10, 3 << 10, 4 << 10, 16 << 10] {
             let b = mib << 20;
             assert_eq!(
-                FrameBudgets::of(Some(b)).ms1_slab,
+                FrameBudgets::of(Some(b), 1).ms1_slab,
                 (b / 4).clamp(MIN_MS1_SLAB_BYTES, DEFAULT_MS1_SLAB_BYTES)
             );
         }
         assert_eq!((of(64).ms1_slab, of(500).ms1_slab), (4 << 30, 4 << 30));
         assert_eq!((of(8).park, of(500).park), (1 << 30, 2 << 30));
-        assert_eq!(FrameBudgets::of(None).ms1_slab, DEFAULT_MS1_SLAB_BYTES);
+        assert_eq!(FrameBudgets::of(Some(64 << 30), 8), of(8));
+        assert_eq!(FrameBudgets::of(None, 4).ms1_slab, DEFAULT_MS1_SLAB_BYTES);
+        assert_eq!(FrameBudgets::of(None, 4).park, DEFAULT_MS1_SLAB_BYTES / 4);
     }
 
     #[test]
