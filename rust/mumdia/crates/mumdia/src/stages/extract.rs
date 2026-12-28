@@ -10272,6 +10272,7 @@ struct CandScratch {
     enum_peaks: crate::peaks::PeakCache,
     im_pts: Vec<(f64, f64)>,
     wsum: FragWSum,
+    name_ids: Vec<u16>,
     // EI-12: MS1 XIC workspace
     ms1_js: Vec<usize>,
     ms1_xic_bufs: [Vec<f32>; 3],
@@ -10289,6 +10290,7 @@ struct FinishScratch<'s> {
     count_prof: &'s mut Vec<f32>,
     peak_scratch: &'s mut crate::peaks::PeakScratch,
     im_pts: &'s mut Vec<(f64, f64)>,
+    name_ids: &'s mut Vec<u16>,
     ms1_js: &'s mut Vec<usize>,
     ms1_xic_bufs: &'s mut [Vec<f32>; 3],
     ms1_memo: &'s mut Vec<Option<[f32; 3]>>,
@@ -11040,7 +11042,9 @@ fn eval_finish_from<S: Ms2Source + ?Sized>(
             0.0
         }
     };
-    let (fmzs, fints, fnames) = lib.cand_frags(cid);
+    let (fmzs, fints, name_ids) = lib.cand_frags(cid);
+    name_ids.map_into(fs.name_ids, |n| n);
+    let fnames = &fs.name_ids[..];
     let skel_centre = match im0.apex_im.filter(|v| v.is_finite()) {
         Some(v) => v,
         None => im0.im_pred_cal.unwrap_or(f64::NAN),
@@ -11428,11 +11432,9 @@ fn eval_finish_from<S: Ms2Source + ?Sized>(
             };
             let cw_owned: q1frag::CandQ1;
             let cw: &q1frag::CandQ1 = if !ctx.frag_dict_has_over_u8 {
-                qc.frag_z.clear();
-                qc.frag_z.extend(
-                    fnm.iter()
-                        .map(|&n| ctx.frag_dict_charge.get(n as usize).copied().unwrap_or(1)),
-                );
+                fnm.map_into(qc.frag_z, |n| {
+                    ctx.frag_dict_charge.get(n as usize).copied().unwrap_or(1)
+                });
                 qc.cand_q1t.fill_from_charges(
                     qc.x.model,
                     c.precursor_mz,
@@ -11447,10 +11449,8 @@ fn eval_finish_from<S: Ms2Source + ?Sized>(
             } else {
                 let mzs: Vec<f64> = fm.iter().map(|&v| v as f64).collect();
                 let preds: Vec<f64> = fi.iter().map(|&v| v as f64).collect();
-                let zs: Vec<i32> = fnm
-                    .iter()
-                    .map(|&n| q1frag::frag_charge_of(lib.frag_name_str(n)))
-                    .collect();
+                let mut zs: Vec<i32> = Vec::new();
+                fnm.map_into(&mut zs, |n| q1frag::frag_charge_of(lib.frag_name_str(n)));
                 cw_owned = q1frag::CandQ1::new(
                     qc.x.model,
                     c.precursor_mz,
@@ -11840,6 +11840,7 @@ fn eval_candidate_into<S: Ms2Source + ?Sized>(
         count_prof: &mut sc.count_prof,
         peak_scratch: &mut sc.peak_scratch,
         im_pts: &mut sc.im_pts,
+        name_ids: &mut sc.name_ids,
         ms1_js: &mut sc.ms1_js,
         ms1_xic_bufs: &mut sc.ms1_xic_bufs,
         ms1_memo: &mut sc.ms1_memo,
@@ -11877,11 +11878,9 @@ fn prepare_q1_item<'h>(
     let c = lib.cand(meta.cid);
     let (fm, fi, fnm) = lib.cand_frags(meta.cid);
     let q1f_cand = if !ctx.frag_dict_has_over_u8 {
-        ws.frag_z.clear();
-        ws.frag_z.extend(
-            fnm.iter()
-                .map(|&n| ctx.frag_dict_charge.get(n as usize).copied().unwrap_or(1)),
-        );
+        fnm.map_into(&mut ws.frag_z, |n| {
+            ctx.frag_dict_charge.get(n as usize).copied().unwrap_or(1)
+        });
         q1frag::CandQ1::new_from_charges(
             x.model,
             c.precursor_mz,
@@ -11895,10 +11894,8 @@ fn prepare_q1_item<'h>(
     } else {
         let mzs: Vec<f64> = fm.iter().map(|&v| v as f64).collect();
         let preds: Vec<f64> = fi.iter().map(|&v| v as f64).collect();
-        let zs: Vec<i32> = fnm
-            .iter()
-            .map(|&n| q1frag::frag_charge_of(lib.frag_name_str(n)))
-            .collect();
+        let mut zs: Vec<i32> = Vec::new();
+        fnm.map_into(&mut zs, |n| q1frag::frag_charge_of(lib.frag_name_str(n)));
         q1frag::CandQ1::new(
             x.model,
             c.precursor_mz,
@@ -12294,6 +12291,7 @@ fn flush_q1_microbatch<'h, S: Ms2Source + ?Sized>(
             count_prof: &mut ws.cand.count_prof,
             peak_scratch: &mut ws.cand.peak_scratch,
             im_pts: &mut ws.cand.im_pts,
+            name_ids: &mut ws.cand.name_ids,
             ms1_js: &mut ws.cand.ms1_js,
             ms1_xic_bufs: &mut ws.cand.ms1_xic_bufs,
             ms1_memo: &mut ws.cand.ms1_memo,

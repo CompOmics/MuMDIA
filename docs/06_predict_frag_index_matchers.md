@@ -397,7 +397,8 @@ the label column (only `"target"`/`"decoy"` allowed, via `fdr::validate_labels`,
 counting sort into flat contiguous arrays (`load_fragments`, `index.rs:457`), so
 `cand_frags(cid)` returns three parallel slices for one candidate
 (`index.rs:1549-1561`): m/z, predicted intensity, and INTERNED fragment-name ids
-(`u16` into `frag_name_dict`, resolved with `frag_name_str`).
+(indices into `frag_name_dict`, resolved with `frag_name_str`; `index::NameIds`, one byte
+per fragment while the library has at most 256 names and two beyond).
 Names are interned rather than stored as `String` because they come from a tiny
 repeating vocabulary and a per-fragment `String` costs about 24 bytes of struct
 before any text. The `name` column is read through its parquet dictionary
@@ -447,7 +448,7 @@ fragment m/z: `frag_int`, `frag_name_id` and the name dictionary stay empty, so
 `fragment_payload_released()` is true, `cand_frags` panics and `cand_frag_mz`
 (`index.rs:1566`) is the fragment accessor it serves. A library the full load would
 refuse is therefore refused at the seed with the same message; what the seed saves
-is the 6 bytes per fragment those two arrays hold, not their decode.
+is the 5 or 6 bytes per fragment those two arrays hold, not their decode.
 
 The library is structure-of-arrays, indexed by local candidate id: one column per
 precursor field (`peptidoform_id`, `base_peptide_id`, `charge`, `predicted_irt`,

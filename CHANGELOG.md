@@ -274,6 +274,13 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- **The in-memory library holds one byte per fragment name.** A library with at most 256
+  distinct fragment names stores each fragment's name id in one byte instead of two; a library
+  with more keeps two. The load never needs more memory than before to find out which it is, and
+  every output is byte-identical.
+
 ## [0.23.0] - 2026-12-27
 
 A minor release about speed and memory. The engine, the Python workers and the desktop

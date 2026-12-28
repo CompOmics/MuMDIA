@@ -203,7 +203,7 @@ vector) to avoid bloating the list column (`extract.rs:2098`). `rt`/`intensity`
 are `LargeList` (64-bit offsets) because the total list-value count can exceed
 the ~2.1B 32-bit `ListArray` offset ceiling when gates are opened wide
 (`extract.rs:2534`). `frag_name` is written as a string but the library stores
-fragment names as interned u16 dictionary ids, resolved back through
+fragment names as interned dictionary ids, resolved back through
 `Library::frag_name_str` (`extract.rs:2137`).
 
 The table is written in 65,536-row groups (`CHROM_ROW_GROUP_ROWS`) with the

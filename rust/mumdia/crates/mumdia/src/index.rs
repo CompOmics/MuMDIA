@@ -197,6 +197,116 @@ impl PartialEq<Vec<bool>> for DecoyBits {
     }
 }
 
+/// Interned fragment-name ids, one byte per fragment while the library has at most 256 names
+/// (`hi` is then empty) and two beyond.
+///
+/// Two byte planes rather than a `u8` and a `u16` array: the loader knows the dictionary's
+/// size only when the pass ends, and a zeroed `hi` that no id reached is never touched, so it
+/// costs address space and no memory, and is dropped. Widening therefore neither copies the
+/// ids nor decodes the table again, and the load peak never exceeds two bytes per fragment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NameIds {
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+}
+
+/// Names whose ids fit the low byte plane of [`NameIds`].
+const BYTE_NAMES: usize = 256;
+
+impl NameIds {
+    /// `n` zero ids, both planes allocated.
+    fn zeroed(n: usize) -> NameIds {
+        NameIds {
+            lo: vec![0; n],
+            hi: vec![0; n],
+        }
+    }
+
+    /// Drop the high plane when `n_names` ids do not need it.
+    fn trimmed(mut self, n_names: usize) -> NameIds {
+        if n_names <= BYTE_NAMES {
+            self.hi = Vec::new();
+        }
+        self
+    }
+
+    fn as_mut(&mut self) -> NameIdsMut<'_> {
+        NameIdsMut {
+            lo: &mut self.lo,
+            hi: &mut self.hi,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lo.is_empty()
+    }
+
+    fn slice(&self, r: std::ops::Range<usize>) -> NameIdSlice<'_> {
+        NameIdSlice {
+            lo: &self.lo[r.clone()],
+            hi: if self.hi.is_empty() { &[] } else { &self.hi[r] },
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        crate::memlog::bytes_of(&self.lo) + crate::memlog::bytes_of(&self.hi)
+    }
+}
+
+impl From<Vec<u16>> for NameIds {
+    fn from(ids: Vec<u16>) -> NameIds {
+        let n_names = ids.iter().max().map_or(0, |&m| m as usize + 1);
+        NameIds {
+            lo: ids.iter().map(|&id| id as u8).collect(),
+            hi: ids.iter().map(|&id| (id >> 8) as u8).collect(),
+        }
+        .trimmed(n_names)
+    }
+}
+
+/// One candidate's name ids ([`Library::cand_frags`]).
+#[derive(Clone, Copy, Debug)]
+pub struct NameIdSlice<'a> {
+    lo: &'a [u8],
+    hi: &'a [u8],
+}
+
+impl NameIdSlice<'_> {
+    /// Replace `out` with `f` of every id; the id width is matched once, not per fragment.
+    pub fn map_into<T>(self, out: &mut Vec<T>, f: impl Fn(u16) -> T) {
+        out.clear();
+        if self.hi.is_empty() {
+            out.extend(self.lo.iter().map(|&l| f(l as u16)));
+        } else {
+            let ids = self.lo.iter().zip(self.hi);
+            out.extend(ids.map(|(&l, &h)| f(u16::from_le_bytes([l, h]))));
+        }
+    }
+}
+
+/// The loader's view of (a part of) a [`NameIds`] with both planes allocated.
+struct NameIdsMut<'a> {
+    lo: &'a mut [u8],
+    hi: &'a mut [u8],
+}
+
+impl NameIdsMut<'_> {
+    #[inline]
+    fn set(&mut self, j: usize, id: u16) {
+        put_name_id(&mut self.lo[j], &mut self.hi[j], id);
+    }
+}
+
+/// Write an id into zeroed planes. The high byte is left alone when it is 0: writing it would
+/// make the pages of a plane that is about to be dropped resident.
+#[inline]
+fn put_name_id(lo: &mut u8, hi: &mut u8, id: u16) {
+    *lo = id as u8;
+    if id as usize >= BYTE_NAMES {
+        *hi = (id >> 8) as u8;
+    }
+}
+
 /// One candidate as an owned record: the input of [`Library::from_candidates`], which is how
 /// tests and benchmarks build a library in memory. A loaded library does not hold these; it
 /// holds the same fields as columns (see [`Library`]), and [`Library::cand`] reads one back
@@ -267,7 +377,7 @@ pub struct Library {
     /// (`b1`, `y7`, `y12^2`, ...) that repeats across every candidate, while a
     /// `Vec<String>` costs ~24 bytes of `String` struct per fragment before any text --
     /// about 16 GB per copy at 657M fragments. Resolve with [`Library::frag_name_str`].
-    pub frag_name_id: Vec<u16>,
+    pub frag_name_id: NameIds,
     /// Distinct fragment names, indexed by [`Library::frag_name_id`].
     pub frag_name_dict: Vec<String>,
     /// Flat inverted index sorted by fragment m/z, bucketed.
@@ -811,7 +921,7 @@ struct FragmentColumns {
     frag_offsets: crate::offsets::Offsets,
     frag_mz: Vec<f32>,
     frag_int: Vec<f32>,
-    frag_name_id: Vec<u16>,
+    frag_name_id: NameIds,
     frag_name_dict: Vec<String>,
 }
 
@@ -925,15 +1035,11 @@ fn load_fragments(
     } else {
         Vec::new()
     };
-    let mut frag_name_id: Vec<u16> = if payload {
-        vec![0; n_frag_rows]
-    } else {
-        Vec::new()
-    };
+    let mut frag_name_id = NameIds::zeroed(if payload { n_frag_rows } else { 0 });
     let out = FragOut {
         mz: &mut frag_mz,
         int: payload.then_some(&mut frag_int[..]),
-        name_id: payload.then_some(&mut frag_name_id[..]),
+        name_id: payload.then(|| frag_name_id.as_mut()),
     };
     let frag_name_dict = if parts.len() > 1 && ascending_across(&infos) {
         place_sorted_parts(&parts, &part_row0, &infos, &range, use_serial, out)?
@@ -944,7 +1050,7 @@ fn load_fragments(
         frag_offsets,
         frag_mz,
         frag_int,
-        frag_name_id,
+        frag_name_id: frag_name_id.trimmed(frag_name_dict.len()),
         frag_name_dict,
     })
 }
@@ -967,11 +1073,7 @@ fn load_fragments_full(
     } else {
         Vec::new()
     };
-    let mut frag_name_id: Vec<u16> = if payload {
-        vec![0; n_frag_rows]
-    } else {
-        Vec::new()
-    };
+    let mut frag_name_id = NameIds::zeroed(if payload { n_frag_rows } else { 0 });
     let seed_dict = if payload && parts.len() > 1 && ft.nrows >= FRAG_BATCH_ROWS {
         peek_seed_dict(&parts[0], DICT_SEED_ROWS)
     } else {
@@ -989,7 +1091,7 @@ fn load_fragments_full(
         let counts: Vec<AtomicU32> = (0..=ncand).map(|_| AtomicU32::new(0)).collect();
         let mz_slices = split_lens(&mut frag_mz, &lens);
         let int_slices = split_opt(payload.then_some(&mut frag_int[..]), &lens);
-        let id_slices = split_opt(payload.then_some(&mut frag_name_id[..]), &lens);
+        let id_slices = split_ids(payload.then(|| frag_name_id.as_mut()), &lens);
         let jobs: Vec<_> = parts
             .iter()
             .zip(part_row0)
@@ -1022,7 +1124,7 @@ fn load_fragments_full(
         let out = FragOut {
             mz: &mut frag_mz,
             int: payload.then_some(&mut frag_int[..]),
-            name_id: payload.then_some(&mut frag_name_id[..]),
+            name_id: payload.then(|| frag_name_id.as_mut()),
         };
         let (info, dict, ids) = place_part_full(&parts[0], 0, &ctx, out, |c, n| {
             counts[c + 1] += n;
@@ -1034,11 +1136,20 @@ fn load_fragments_full(
     let frag_name_dict = if ascending_across(&infos) {
         merge_local_dicts(placed_opt.unwrap_or_default(), payload)?
     } else {
+        // The parts' local ids are overwritten row by row, but `put_name_id` leaves a high
+        // byte alone when the new one is 0.
+        let wide = placed_opt
+            .iter()
+            .flatten()
+            .any(|(dict, _)| dict.len() > BYTE_NAMES);
         drop(placed_opt);
+        if wide {
+            frag_name_id.hi.fill(0);
+        }
         let out = FragOut {
             mz: &mut frag_mz,
             int: payload.then_some(&mut frag_int[..]),
-            name_id: payload.then_some(&mut frag_name_id[..]),
+            name_id: payload.then(|| frag_name_id.as_mut()),
         };
         scatter_serial(ft, range, &frag_offsets, out)?
     };
@@ -1046,7 +1157,7 @@ fn load_fragments_full(
         frag_offsets,
         frag_mz,
         frag_int,
-        frag_name_id,
+        frag_name_id: frag_name_id.trimmed(frag_name_dict.len()),
         frag_name_dict,
     })
 }
@@ -1136,11 +1247,11 @@ fn intern_cold(names: &mut StrInterner, s: &str) -> Result<u32> {
 /// Merge per-part local dictionaries in part order (first appearance in file order),
 /// skipping the remap pass for parts whose local mapping is already the identity.
 fn merge_local_dicts(
-    placed: Vec<(Vec<String>, Option<&mut [u16]>)>,
+    placed: Vec<(Vec<String>, Option<NameIdsMut<'_>>)>,
     payload: bool,
 ) -> Result<Vec<String>> {
     let mut names = StrInterner::new();
-    let mut remap: Vec<(Vec<u16>, &mut [u16])> = Vec::with_capacity(placed.len());
+    let mut remap: Vec<(Vec<u16>, NameIdsMut<'_>)> = Vec::with_capacity(placed.len());
     for (local, ids) in placed {
         let map = local
             .iter()
@@ -1156,15 +1267,24 @@ fn merge_local_dicts(
     if !payload {
         return Ok(Vec::new());
     }
+    // Every local dictionary is a subset of the merged one, so a merged one that fits a byte
+    // means no part wrote a high byte either.
+    let bytes = names.len() <= BYTE_NAMES;
     remap.into_par_iter().for_each(|(map, ids)| {
-        for id in ids.iter_mut() {
-            *id = map[*id as usize];
+        if bytes {
+            for l in ids.lo.iter_mut() {
+                *l = map[*l as usize] as u8;
+            }
+        } else {
+            for (l, h) in ids.lo.iter_mut().zip(ids.hi.iter_mut()) {
+                [*l, *h] = map[u16::from_le_bytes([*l, *h]) as usize].to_le_bytes();
+            }
         }
     });
     Ok(names.into_values())
 }
 
-type FullPartPlaced<'a> = (PartInfo, Vec<String>, Option<&'a mut [u16]>);
+type FullPartPlaced<'a> = (PartInfo, Vec<String>, Option<NameIdsMut<'a>>);
 
 /// Single fused pass over one part of a full (`!partial`) fragment table.
 fn place_part_full<'a>(
@@ -1243,16 +1363,16 @@ fn place_part_full<'a>(
                 StrBatch::Dict { keys, values, .. } => {
                     memo.clear();
                     memo.resize(values.len(), u32::MAX);
-                    if let Some(id_out) = out.name_id.as_deref_mut() {
-                        let dst = &mut id_out[j..j + n];
-                        for (d, &raw_key) in dst.iter_mut().zip(keys.iter()) {
+                    if let Some(ids) = out.name_id.as_mut() {
+                        let (lo, hi) = (&mut ids.lo[j..j + n], &mut ids.hi[j..j + n]);
+                        for ((l, h), &raw_key) in lo.iter_mut().zip(hi).zip(keys.iter()) {
                             let key = raw_key as usize;
                             let mut id = memo[key];
                             if id == u32::MAX {
                                 id = intern_cold(&mut names, values.value(key))?;
                                 memo[key] = id;
                             }
-                            *d = id as u16;
+                            put_name_id(l, h, id as u16);
                         }
                     } else {
                         for &raw_key in keys {
@@ -1265,11 +1385,10 @@ fn place_part_full<'a>(
                     }
                 }
                 StrBatch::Plain(a) => {
-                    if let Some(id_out) = out.name_id.as_deref_mut() {
-                        let dst = &mut id_out[j..j + n];
-                        for (k, d) in dst.iter_mut().enumerate() {
+                    if let Some(ids) = out.name_id.as_mut() {
+                        for k in 0..n {
                             let id = names.intern(a.value(k));
-                            *d = frag_name_id_u16(id)?;
+                            ids.set(j + k, frag_name_id_u16(id)?);
                         }
                     } else {
                         for k in 0..n {
@@ -1297,7 +1416,7 @@ const PASS2_COLUMNS: &[&str] = &["candidate_id", "mz", "predicted_intensity", "n
 struct FragOut<'a> {
     mz: &'a mut [f32],
     int: Option<&'a mut [f32]>,
-    name_id: Option<&'a mut [u16]>,
+    name_id: Option<NameIdsMut<'a>>,
 }
 
 /// Which candidates a fragment load keeps, and how it names its input.
@@ -1468,6 +1587,16 @@ fn split_opt<'a, T>(v: Option<&'a mut [T]>, lens: &[usize]) -> Vec<Option<&'a mu
     }
 }
 
+/// `split_opt` of the name ids: both planes cut at the same rows.
+fn split_ids<'a>(v: Option<NameIdsMut<'a>>, lens: &[usize]) -> Vec<Option<NameIdsMut<'a>>> {
+    let (lo, hi) = v.map(|v| (v.lo, v.hi)).unzip();
+    split_opt(lo, lens)
+        .into_iter()
+        .zip(split_opt(hi, lens))
+        .map(|(lo, hi)| Some(NameIdsMut { lo: lo?, hi: hi? }))
+        .collect()
+}
+
 /// Pass 2 on an ascending table: every part fills its own slice, in parallel.
 fn place_sorted_parts(
     parts: &[TableFile],
@@ -1485,10 +1614,10 @@ fn place_sorted_parts(
         .zip(part_row0)
         .zip(split_lens(mz, &lens))
         .zip(split_opt(int, &lens))
-        .zip(split_opt(name_id, &lens))
+        .zip(split_ids(name_id, &lens))
         .map(|((((part, &row0), mz), int), name_id)| (part, row0, FragOut { mz, int, name_id }))
         .collect();
-    let placed: Vec<(Vec<String>, Option<&mut [u16]>)> = crate::colread::first_err(
+    let placed: Vec<(Vec<String>, Option<NameIdsMut<'_>>)> = crate::colread::first_err(
         jobs.into_par_iter()
             .map(|(part, row0, out)| place_part(part, row0, range, use_serial, out))
             .collect(),
@@ -1504,7 +1633,7 @@ fn place_part<'a>(
     range: &FragRange,
     use_serial: bool,
     mut out: FragOut<'a>,
-) -> Result<(Vec<String>, Option<&'a mut [u16]>)> {
+) -> Result<(Vec<String>, Option<NameIdsMut<'a>>)> {
     let mut names = StrInterner::new();
     let mut memo: Vec<u32> = Vec::new();
     let mut j = 0usize;
@@ -1531,8 +1660,8 @@ fn place_part<'a>(
                 int_out[j] = batch.int.value(k);
             }
             let id = intern_row_memo(&batch.name, k, &mut memo, &mut names)?;
-            if let Some(id_out) = out.name_id.as_deref_mut() {
-                id_out[j] = id;
+            if let Some(ids) = out.name_id.as_mut() {
+                ids.set(j, id);
             }
             j += 1;
         }
@@ -1612,8 +1741,8 @@ fn scatter_serial(
                     frag_int[pos] = batch.int.value(k);
                 }
                 let id = intern_row_memo(&batch.name, k, &mut memo, &mut names)?;
-                if let Some(frag_name_id) = name_id.as_deref_mut() {
-                    frag_name_id[pos] = id;
+                if let Some(ids) = name_id.as_mut() {
+                    ids.set(pos, id);
                 }
             }
             Ok(())
@@ -2309,7 +2438,7 @@ impl Library {
             frag_offsets: crate::offsets::Offsets::from_values(frag_offsets),
             frag_mz,
             frag_int,
-            frag_name_id,
+            frag_name_id: frag_name_id.into(),
             frag_name_dict,
             idx_mz: Vec::new(),
             idx_cid: Vec::new(),
@@ -2374,7 +2503,7 @@ impl Library {
         [
             ("frag_mz", crate::memlog::bytes_of(&self.frag_mz)),
             ("frag_int", crate::memlog::bytes_of(&self.frag_int)),
-            ("frag_name_id", crate::memlog::bytes_of(&self.frag_name_id)),
+            ("frag_name_id", self.frag_name_id.bytes()),
             ("idx_mz", crate::memlog::bytes_of(&self.idx_mz)),
             ("idx_cid", crate::memlog::bytes_of(&self.idx_cid)),
             ("idx_int", crate::memlog::bytes_of(&self.idx_int)),
@@ -2416,7 +2545,7 @@ impl Library {
 
     /// Per-candidate fragment m/z, predicted intensity, and INTERNED name ids (resolve
     /// with [`Library::frag_name_str`]).
-    pub fn cand_frags(&self, cid: u32) -> (&[f32], &[f32], &[u16]) {
+    pub fn cand_frags(&self, cid: u32) -> (&[f32], &[f32], NameIdSlice<'_>) {
         assert!(
             !self.fragment_payload_released(),
             "the library was loaded without its fragment payload \
@@ -2426,7 +2555,7 @@ impl Library {
         (
             &self.frag_mz[r.clone()],
             &self.frag_int[r.clone()],
-            &self.frag_name_id[r],
+            self.frag_name_id.slice(r),
         )
     }
 

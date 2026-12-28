@@ -4537,7 +4537,7 @@ mod tests {
 
     fn release_payload(mut lib: Library) -> Library {
         lib.frag_int.clear();
-        lib.frag_name_id.clear();
+        lib.frag_name_id = Default::default();
         lib.frag_name_dict.clear();
         assert!(lib.fragment_payload_released());
         lib
