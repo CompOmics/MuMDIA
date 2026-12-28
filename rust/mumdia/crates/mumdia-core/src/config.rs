@@ -2570,8 +2570,8 @@ pub struct ExtractConfig {
     /// Bound the fragment-peak matches the streamed extraction holds at once to about this
     /// many GiB (docs/09_extract.md, "Bounded hit memory"). When a batch of
     /// `windows_in_flight` is estimated (as for `max_footprint_gib`) to hold more, its
-    /// candidate sub-ranges are cut into smaller pieces and probed in waves that fit the
-    /// budget, each finished before the next starts. Every table is the same byte for byte at
+    /// candidate sub-ranges are cut into smaller pieces; in every batch a probing task starts
+    /// only while the matches waiting and expected fit the budget. Every table is the same byte for byte at
     /// any budget: the candidates are written in the same batches, so only the memory and
     /// the wall clock change. Unset (the default) or `0`: no bound of its own, only the one
     /// `memory_budget_gib` derives. Under `groups.parallel` each band in flight gets its
@@ -2590,7 +2590,8 @@ pub struct ExtractConfig {
     /// the memory and the wall clock change. The budget is the process's extractions
     /// together: each takes its share of the run-experiment chains and the `groups.parallel`
     /// bands in flight. `"auto"`: 0.7 of the memory the process can count on (what it holds
-    /// plus what the system or its cgroup still has). A corrected estimate past an `auto`
+    /// plus what the system or its cgroup still has), of which the matches get at most 16 GiB
+    /// for the process unless `hit_budget_gib` is set. A corrected estimate past an `auto`
     /// budget is a warning, past a number a refusal. Unset is `"auto"` (the default since
     /// 0.16.0; off before, when an oversized extraction ran until the system killed it);
     /// `0` or `null`: off. Without a memory reading `"auto"` is off. Not part of the
