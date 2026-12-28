@@ -274,6 +274,19 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Retrace writes no temporary files.** The slots of a timsTOF frame that later isolation windows
+  need were written to a `.mumdia_retrace_spill_*` directory beside the output and read back. They
+  now stay in memory up to a budget (an eighth of the memory available per run chain, at most
+  2 GiB), and beyond it the frame is decoded again from the `.d`, for the slot needed only. The
+  chromatogram writer no longer divides its row groups in flight by the number of run chains, since
+  the codec pool already bounds them over the process, and the MS1 frames are held in slabs of up to
+  4 GiB instead of 1 GiB where more than 16 GiB of memory is available per chain. Outputs are
+  byte-identical; retrace may hold up to 5 GiB more per chain on a large machine.
+- **The `retrace: done` log line gives the milliseconds of each phase**, the readers and the memory
+  budget of the parked slots.
+
 ## [0.23.0] - 2026-12-27
 
 A minor release about speed and memory. The engine, the Python workers and the desktop
