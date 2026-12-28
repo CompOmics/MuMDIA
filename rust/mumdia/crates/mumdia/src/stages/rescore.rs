@@ -881,26 +881,18 @@ pub(crate) fn run_with_hash_and_drops(
     // Phase 5 contextual features (F1 cross-charge, F2 cross-mod, F3 local MS2 crowding,
     // F4 cross-run consistency), computed on the FULL UNFILTERED overlap-surviving competed
     // pool before the linear prefilter so target and decoy distributions stay strictly
-    // symmetric. Their metadata columns are loaded lazily only when a context family is on.
+    // symmetric. Their metadata columns are loaded only when a context family is on, for the
+    // runs in flight.
     let mut ctx_feats = if p.cfg.any_context_features() && overlap_kept > 0 {
-        let (ctx_pform, ctx_charge, ctx_mz, ctx_apex_rt, ctx_source) = load_context_meta_open(
-            &tables,
-            source_of,
-            uncut_rows,
-            overlap_kept,
-            overlap_mask.as_ref(),
-        )?;
         context_features::compute(
             &p,
+            &tables,
+            source_of,
+            overlap_mask.as_ref(),
             &expected_schema.feature_columns,
             &is_decoy,
             &base,
-            &ctx_pform,
-            &ctx_charge,
             &prelim,
-            &ctx_mz,
-            &ctx_apex_rt,
-            &ctx_source,
             overlap_kept,
         )?
     } else {
@@ -943,8 +935,7 @@ pub(crate) fn run_with_hash_and_drops(
     if let Some(ref pf_km) = pf_mask {
         let n_dec_all = is_decoy.iter().filter(|&&d| d).count();
         if let Some(cf) = &mut ctx_feats {
-            let keep: Vec<usize> = (0..overlap_kept).filter(|&i| pf_km.get(i)).collect();
-            *cf = cf.gather(&keep);
+            cf.compact(pf_km);
         }
         compact_in_place(&mut is_decoy, pf_km);
         compact_in_place(&mut base, pf_km);
@@ -1302,12 +1293,18 @@ pub(crate) fn run_with_hash_and_drops(
         bail_non_finite(None, bad_scalar, &feat_names)?;
         feats_slot = Some(feats);
     }
+    // A strict streamed handoff has no native fallback, the only later reader of these columns,
+    // so they do not stay resident while the worker trains.
+    if stream_to_handoff || stream_entrapment {
+        ctx_feats = None;
+    }
     timings.features_ms = t_features.elapsed().as_millis();
     let t_classifier = Instant::now();
     crate::memlog::report(
         "rescore feature matrix",
         &[
             ("feats", feats_slot.as_ref().map_or(0, |f| f.bytes())),
+            ("contextual", ctx_feats.as_ref().map_or(0, |cf| cf.bytes())),
             (
                 "metadata_columns",
                 live_meta_bytes(
@@ -1387,7 +1384,7 @@ pub(crate) fn run_with_hash_and_drops(
                     &feat_names,
                     total_rows,
                     keep_mask.as_ref().map(MaskRef::Bits),
-                    extra_slices.as_deref(),
+                    ctx_feats.as_ref().map(|cf| cf.all_slices()).as_deref(),
                     bad_scalar,
                 )?;
                 refuse_row_disagreement("the feature matrix", feats.rows(), n)?;
@@ -5269,6 +5266,7 @@ fn load_feature_matrix_with_open_extra(
 /// The engine's own copy of the feature values: one contiguous f32 buffer, along with the
 /// row-major-first non-finite `(flat_row, col, value)` spotted inline while each decoded
 /// batch was still in cache.
+#[cfg(test)]
 fn load_feature_matrix(
     competed: &[String],
     feat_names: &[String],
