@@ -597,6 +597,10 @@ fn search_second_pass(
     let cfg2 = &cfg2;
     let t_lib = Instant::now();
     let rss0 = crate::sched::memory_reading().map(|m| m.resident);
+    let windows: Vec<String> = run_dirs
+        .iter()
+        .map(|d| format!("{d}/spectra/isolation_windows.parquet"))
+        .collect();
     let seed_lib = search_seed::SeedLibrary::load(
         &library.precursors,
         &library.fragments,
@@ -604,6 +608,7 @@ fn search_second_pass(
         None,
         &cfg.search_seed,
         cfg.extract.bucket_size,
+        &windows,
     )?;
     let rss1 = crate::sched::memory_reading().map(|m| m.resident);
     let seed_lib_logical = seed_lib.resident_bytes() as u64;
@@ -2611,6 +2616,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         };
         let t_lib = Instant::now();
         let rss0 = crate::sched::memory_reading().map(|m| m.resident);
+        let windows: Vec<String> = conv.iter().map(|c| c.isolation_windows.clone()).collect();
         let seed_lib = search_seed::SeedLibrary::load(
             &lib_p_base,
             &lib_f,
@@ -2618,6 +2624,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             None,
             &cfg.search_seed,
             cfg.extract.bucket_size,
+            &windows,
         )?;
         let rss1 = crate::sched::memory_reading().map(|m| m.resident);
         let seed_lib_logical = seed_lib.resident_bytes() as u64;
@@ -2823,6 +2830,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
             if cancel.load(Ordering::SeqCst) {
                 return Err(cancelled());
             }
+            let windows: Vec<String> = conv.iter().map(|c| c.isolation_windows.clone()).collect();
             let seed_lib = search_seed::SeedLibrary::load(
                 &lib_p_base,
                 &lib_f,
@@ -2830,6 +2838,7 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
                 None,
                 &cfg.search_seed,
                 cfg.extract.bucket_size,
+                &windows,
             )?;
             let mut seeds: Vec<String> = Vec::with_capacity(n_runs - 1);
             for (co, i) in conv.iter().zip(1..n_runs) {

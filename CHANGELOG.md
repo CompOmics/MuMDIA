@@ -274,6 +274,13 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- `search-seed` searches isolation windows of more than 524,288 candidates in blocks of
+  candidates on every thread, instead of one window at a time over one index, and
+  `run-experiment` then builds no whole-library index. Large non-specific and PTM searches
+  need less time and memory; the output is byte-identical (docs/07).
+
 ## [0.23.0] - 2026-12-27
 
 A minor release about speed and memory. The engine, the Python workers and the desktop
