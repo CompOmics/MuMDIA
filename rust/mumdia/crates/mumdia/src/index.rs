@@ -2083,7 +2083,7 @@ impl Library {
 
     /// [`Library::load_for_stage`] for extract, which reads the peptidoform, protein,
     /// `base_peptide_id` and `predicted_irt` of its accepted rows only: past
-    /// [`WRITER_COLS_RESIDENT_MAX`] precursors they are validated as in every load, then
+    /// 50 million precursors they are validated as in every load, then
     /// dropped before the fragments are read. Read them through
     /// [`Library::writer_cursor`], or [`Library::cand`] when that is `None`.
     pub fn load_for_extract(
