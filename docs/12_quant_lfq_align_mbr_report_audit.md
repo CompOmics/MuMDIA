@@ -1144,7 +1144,10 @@ After the chromatogram table is loaded, and before anything reads a trace:
 A sample `extract` matched is never changed, and nothing is written back: the chromatogram
 table, the features, the scored tables and every q-value are those of the same search at 1.
 Only the quantities, the quant tables and the quant reports differ; the report records the
-two tolerances and the counts (`params.trace_tol`). `run` and `run-experiment` pass the
+two tolerances and the counts (`params.trace_tol`). The spectra are streamed
+(`spectra::scan_ms2_peaks`): a scan's samples are looked up while the scan is decoded, in at
+most eight parts of the table at a time, and only the intensities found are held, so the
+step's memory does not grow with the run's peak count. `run` and `run-experiment` pass the
 spectra to every quant pass; `mumdia quant` takes `--spectra-ms2` (the table as `convert`
 wrote it, so before the default retention tier thins it). 1 is off and absent from the
 canonical configuration.
