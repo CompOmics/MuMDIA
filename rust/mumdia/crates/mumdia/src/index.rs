@@ -521,7 +521,10 @@ impl WriterCursor {
     }
 
     fn changed(&self) -> anyhow::Error {
-        anyhow::anyhow!("precursor table {} changed after it was loaded", self.path)
+        anyhow::anyhow!(
+            "precursor table {} could not be read a second time, or changed after it was loaded",
+            self.path
+        )
     }
 }
 
