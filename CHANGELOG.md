@@ -284,6 +284,11 @@ than a number. Both are recorded in every run's `manifest.json`.
   fragment and peptidoform offsets of such a library, and the seed index's bin offsets, keep
   their low 32 bits and the few places where the high word steps up. A smaller library's
   offsets, and every output, are unchanged.
+- **Extract no longer holds the text of a very large library.** Past 50 million precursors, the
+  peptidoforms, proteins, base peptide ids and predicted retention times are validated at load
+  and then read again for the accepted rows as `psms_extracted` is written. This costs a second
+  decode of those four columns per extract; the memory freed goes to the automatic hit budget.
+  Smaller libraries are loaded as before, and every output is byte-identical.
 
 ## [0.23.0] - 2026-12-27
 

@@ -19,7 +19,9 @@ use arrow::array::{
     Array, ArrayRef, Float32Array, Float64Array, Int32Array, StringArray, UInt32Array,
 };
 use mumdia_core::constants::ppm_bounds;
-use mumdia_io::table::{require_no_nulls, ScanOptions, StrBatch, StrInterner, TableFile};
+use mumdia_io::table::{
+    require_no_nulls, BatchReader, ScanOptions, StrBatch, StrInterner, TableFile,
+};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -36,6 +38,17 @@ const LOAD_PARTS_MAX: usize = 16;
 /// Precursor rows per decoded batch for the two columns that are validated in a streaming
 /// pass and never kept (`label`, `candidate_id`).
 const PREC_BATCH_ROWS: usize = 1 << 16;
+
+/// Most precursors for which extract's library holds the columns only its accepted rows are
+/// written from (peptidoform, protein, `base_peptide_id`, `predicted_irt`: 12 bytes a
+/// precursor plus the text). Past it they are dropped once validated and read again, for the
+/// accepted rows, as the rows are written ([`WriterCursor`]). The second read decodes the four
+/// columns once more per extract, on the thread that hands the rows to the writer, so a
+/// library whose text is a few GB at most is spared it.
+const WRITER_COLS_RESIDENT_MAX: usize = 50_000_000;
+
+/// Group an empty protein is read as.
+const UNASSIGNED: &str = "UNASSIGNED";
 
 /// Maximum rows peeked from part 0's `name` column to seed per-part fragment interners.
 const DICT_SEED_ROWS: usize = 16_384;
@@ -325,6 +338,13 @@ pub struct Candidate {
     pub n_frag: usize,
 }
 
+/// The precursor fields a library holds whatever its size ([`Library::ion`]).
+#[derive(Clone, Copy, Debug)]
+pub struct IonInfo {
+    pub charge: i32,
+    pub precursor_mz: f64,
+}
+
 /// One candidate's precursor fields, borrowed from the library's columns.
 #[derive(Clone, Copy, Debug)]
 pub struct CandInfo<'a> {
@@ -349,6 +369,11 @@ pub struct CandInfo<'a> {
 /// fragment bounds are one CSR array (`u32` per entry whatever the row count;
 /// [`Library::frag_offsets`]), and `prec_mz` is
 /// shared with the fragment index instead of copied into it.
+///
+/// Extract's load of a very large library ([`Library::load_for_extract`]) leaves
+/// `base_peptide_id`, `predicted_irt`, the peptidoforms and the proteins empty;
+/// [`Library::cand`], [`Library::peptidoform`] and [`Library::protein`] then panic, and a
+/// [`WriterCursor`] reads them from the file.
 pub struct Library {
     pub base_peptide_id: Vec<u32>,
     pub charge: ChargeCol,
@@ -394,6 +419,116 @@ pub struct Library {
     /// library hands out and every artifact a stage writes from it is local; a pooling step
     /// that combines groups adds this back to obtain the library-wide id.
     pub global_offset: u32,
+    /// The precursor rows this library was loaded from, when the columns a [`WriterCursor`]
+    /// reads are not resident.
+    writer_rows: Option<TableFile>,
+}
+
+/// Reads the columns a library loaded with [`Library::load_for_extract`] did not keep, one
+/// ascending pass over the precursor table with one decoded batch resident.
+pub struct WriterCursor {
+    batches: BatchReader,
+    batch: Option<WriterBatch>,
+    /// Local candidate id of the batch's first row.
+    first: usize,
+    path: String,
+}
+
+struct WriterBatch {
+    base_peptide_id: UInt32Array,
+    peptidoform: StringArray,
+    protein: ArrayRef,
+    predicted_irt: Float32Array,
+}
+
+impl WriterCursor {
+    fn open(rows: &TableFile) -> Result<WriterCursor> {
+        let cols = ["base_peptide_id", "peptidoform", "protein", "predicted_irt"];
+        Ok(WriterCursor {
+            batches: rows.batches_dict(Some(&cols), PREC_BATCH_ROWS, &["protein"])?,
+            batch: None,
+            first: 0,
+            path: rows.path().to_string(),
+        })
+    }
+
+    /// Candidate `cid`'s fields. `cid` may repeat the last one asked for, not precede it.
+    pub fn cand(&mut self, lib: &Library, cid: u32) -> Result<CandInfo<'_>> {
+        let row = cid as usize;
+        if row < self.first {
+            anyhow::bail!(
+                "candidate {cid} was asked of {} after a batch starting at candidate {}; \
+                 extract writes its rows in ascending candidate order",
+                self.path,
+                self.first
+            );
+        }
+        loop {
+            let held = self.batch.as_ref().map_or(0, |b| b.base_peptide_id.len());
+            if row < self.first + held {
+                break;
+            }
+            self.first += held;
+            self.batch = Some(self.next_batch()?);
+        }
+        let b = self.batch.as_ref().expect("the loop stops on a batch");
+        let k = row - self.first;
+        let protein = match StrBatch::of(&b.protein) {
+            Some(StrBatch::Plain(a)) => a.value(k),
+            Some(StrBatch::Dict { keys, values, .. }) => values.value(keys[k] as usize),
+            None => return Err(self.changed()),
+        };
+        let ion = lib.ion(cid);
+        Ok(CandInfo {
+            base_peptide_id: b.base_peptide_id.value(k),
+            peptidoform: b.peptidoform.value(k),
+            charge: ion.charge,
+            precursor_mz: ion.precursor_mz,
+            predicted_irt: b.predicted_irt.value(k),
+            is_decoy: lib.is_decoy(cid),
+            protein: if protein.trim().is_empty() {
+                UNASSIGNED
+            } else {
+                protein
+            },
+        })
+    }
+
+    fn next_batch(&mut self) -> Result<WriterBatch> {
+        fn typed<T: Array + Clone + 'static>(
+            b: &arrow::record_batch::RecordBatch,
+            name: &str,
+        ) -> Option<T> {
+            b.column_by_name(name)?
+                .as_any()
+                .downcast_ref::<T>()
+                .cloned()
+        }
+        let b = self.batches.next().ok_or_else(|| self.changed())??;
+        (|| {
+            Some(WriterBatch {
+                base_peptide_id: typed(&b, "base_peptide_id")?,
+                peptidoform: typed(&b, "peptidoform")?,
+                protein: b.column_by_name("protein")?.clone(),
+                predicted_irt: typed(&b, "predicted_irt")?,
+            })
+        })()
+        .ok_or_else(|| self.changed())
+    }
+
+    fn changed(&self) -> anyhow::Error {
+        anyhow::anyhow!("precursor table {} changed after it was loaded", self.path)
+    }
+}
+
+/// What [`Library::load_impl`] keeps resident of the columns it validates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    All,
+    /// No fragment intensities or names ([`Library::load_mz_only_for_stage`]).
+    NoPayload,
+    /// Not the columns a [`WriterCursor`] reads, past this many precursors.
+    WriterColsUpTo(usize),
 }
 
 /// An interned fragment-name id as the `u16` the library stores. The first name past
@@ -722,8 +857,9 @@ fn check_u32_column(pt: &TableFile, name: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// The per-candidate columns of a precursor table, validated.
+/// The per-candidate columns of a precursor table, validated, and its handle.
 struct PrecursorColumns {
+    rows: TableFile,
     base_peptide_id: Vec<u32>,
     charge: ChargeCol,
     precursor_mz: Vec<f64>,
@@ -855,12 +991,13 @@ fn load_precursors(
         );
         for (v, &b) in protein_dict.iter_mut().zip(&blank) {
             if b {
-                *v = "UNASSIGNED".to_string();
+                *v = UNASSIGNED.to_string();
             }
         }
     }
     r_ids.expect(taken)?;
     Ok(PrecursorColumns {
+        rows: pt,
         base_peptide_id,
         charge,
         precursor_mz,
@@ -1880,6 +2017,29 @@ impl<'a> FragBatch<'a> {
     }
 }
 
+fn writer_cols_resident_max() -> usize {
+    #[cfg(test)]
+    if DROP_WRITER_COLS.with(|f| f.get()) {
+        return 0;
+    }
+    WRITER_COLS_RESIDENT_MAX
+}
+
+#[cfg(test)]
+thread_local! {
+    static DROP_WRITER_COLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with every [`Library::load_for_extract`] on this thread treated as past
+/// [`WRITER_COLS_RESIDENT_MAX`].
+#[cfg(test)]
+pub fn drop_writer_cols<T>(f: impl FnOnce() -> T) -> T {
+    DROP_WRITER_COLS.with(|w| w.set(true));
+    let out = f();
+    DROP_WRITER_COLS.with(|w| w.set(false));
+    out
+}
+
 /// `(span, frag_offset)` as [`Library::load_impl`] takes them.
 type StageRows = (Option<(usize, usize)>, Option<usize>);
 
@@ -1913,8 +2073,42 @@ impl Library {
             build_bucketed,
             span,
             frag_offset,
-            true,
+            Keep::All,
         )
+    }
+
+    /// [`Library::load_for_stage`] for extract, which reads the peptidoform, protein,
+    /// `base_peptide_id` and `predicted_irt` of its accepted rows only: past
+    /// [`WRITER_COLS_RESIDENT_MAX`] precursors they are validated as in every load, then
+    /// dropped before the fragments are read. Read them through
+    /// [`Library::writer_cursor`], or [`Library::cand`] when that is `None`.
+    pub fn load_for_extract(
+        precursors: &str,
+        fragments: &str,
+        fragment_offset: Option<u32>,
+        precursor_span: Option<(usize, usize)>,
+        bucket_size: usize,
+        build_bucketed: bool,
+    ) -> Result<Library> {
+        let (span, frag_offset) = Self::stage_rows(precursors, fragment_offset, precursor_span)?;
+        Self::load_impl(
+            precursors,
+            fragments,
+            bucket_size,
+            build_bucketed,
+            span,
+            frag_offset,
+            Keep::WriterColsUpTo(writer_cols_resident_max()),
+        )
+    }
+
+    /// A reader of the columns [`Library::load_for_extract`] dropped, `None` when they are
+    /// resident.
+    pub fn writer_cursor(&self) -> Result<Option<WriterCursor>> {
+        self.writer_rows
+            .as_ref()
+            .map(WriterCursor::open)
+            .transpose()
     }
 
     /// The seed's library, for any load [`Library::load_for_stage`] accepts: the precursor
@@ -1943,7 +2137,15 @@ impl Library {
         precursor_span: Option<(usize, usize)>,
     ) -> Result<Library> {
         let (span, frag_offset) = Self::stage_rows(precursors, fragment_offset, precursor_span)?;
-        Self::load_impl(precursors, fragments, 1, false, span, frag_offset, false)
+        Self::load_impl(
+            precursors,
+            fragments,
+            1,
+            false,
+            span,
+            frag_offset,
+            Keep::NoPayload,
+        )
     }
 
     /// The `(span, frag_offset)` of [`Library::load_impl`] for a stage's load: the whole
@@ -2174,8 +2376,9 @@ impl Library {
         build_bucketed: bool,
         span: Option<(usize, usize)>,
         frag_offset: Option<usize>,
-        payload: bool,
+        keep: Keep,
     ) -> Result<Library> {
+        let payload = keep != Keep::NoPayload;
         // The bucketed index is built from the predicted intensities.
         assert!(
             payload || !build_bucketed,
@@ -2189,8 +2392,17 @@ impl Library {
         let partial = span.is_some() || frag_offset.is_some();
         let frag_offset = frag_offset.unwrap_or(0);
         let offset = span.map(|(first, _)| first).unwrap_or(0);
-        let pc = load_precursors(precursors, span, offset)?;
+        let mut pc = load_precursors(precursors, span, offset)?;
         let ncand = pc.charge.len();
+        let drop_writer_cols = matches!(keep, Keep::WriterColsUpTo(max) if ncand > max);
+        if drop_writer_cols {
+            pc.base_peptide_id = Vec::new();
+            pc.predicted_irt = Vec::new();
+            pc.pform_offsets = Default::default();
+            pc.pform_data = String::new();
+            pc.protein_id = Vec::new();
+            pc.protein_dict = Vec::new();
+        }
         let precursor_ms = t_load.elapsed().as_millis() as u64;
 
         let fc = load_fragments(
@@ -2302,12 +2514,14 @@ impl Library {
             // fragment offset of a band file (its precursor rows are already local).
             global_offset: u32::try_from(if span.is_some() { offset } else { frag_offset })
                 .map_err(|_| anyhow::anyhow!("candidate offset does not fit u32"))?,
+            writer_rows: drop_writer_cols.then_some(pc.rows),
         };
         crate::memlog::report("library steady state", &lib.resident_parts());
         tracing::info!(
             library = precursors,
             candidates = ncand,
             fragments = n_frag_rows,
+            writer_columns_resident = lib.writer_rows.is_none(),
             precursor_ms,
             fragment_ms,
             elapsed_ms = t_load.elapsed().as_millis() as u64,
@@ -2406,6 +2620,7 @@ impl Library {
             bucket_size: 1,
             prec_mz: Arc::from(prec_mz),
             global_offset: 0,
+            writer_rows: None,
         }
     }
 
@@ -2440,6 +2655,15 @@ impl Library {
     pub fn frag_range(&self, cid: u32) -> std::ops::Range<usize> {
         let c = cid as usize;
         self.frag_offsets.range(c)
+    }
+
+    /// Candidate `cid`'s charge and m/z.
+    #[inline]
+    pub fn ion(&self, cid: u32) -> IonInfo {
+        IonInfo {
+            charge: self.charge(cid),
+            precursor_mz: self.prec_mz[cid as usize],
+        }
     }
 
     /// Candidate `cid`'s precursor fields, borrowed.

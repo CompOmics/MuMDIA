@@ -459,6 +459,12 @@ indices where the high word steps kept apart past 2^32 - 1 fragment rows,
 `mumdia::offsets`), and `prec_mz`
 as an `Arc<[f64]>` that every `FragIndex` built from the library shares instead of
 copying. `cand(cid)` returns the fields of one candidate as a borrowed `CandInfo`.
+Extract loads through `Library::load_for_extract`: past `WRITER_COLS_RESIDENT_MAX`
+(50 million) precursors, the peptidoform text, the proteins, `base_peptide_id` and
+`predicted_irt` are validated as in any load and then dropped, before the fragments
+are read, because extract uses them only for the rows it writes. A `WriterCursor`
+reads them again from the precursor table as those rows, which ascend by candidate,
+are written (`docs/09_extract.md`).
 The struct-per-candidate layout it replaced held two owned `String`s, a duplicate
 `precursor_mz`, its own position as `candidate_id` and two `usize` bounds, about
 180 bytes per precursor against about 60 now (measured on the AIF library,

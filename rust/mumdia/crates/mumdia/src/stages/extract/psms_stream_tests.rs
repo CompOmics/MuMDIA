@@ -993,3 +993,143 @@ fn ei26_cached_enumerate_peaks_matches_independent_calls() {
     }
     assert!(max_cap > 0);
 }
+
+/// A library past the resident limit writes the table a resident one writes: the whole
+/// library, a band by row span and a band by its own file, streamed over several chunks and
+/// not, with empty proteins and with an id repeated for its promoted peaks.
+#[test]
+fn library_columns_read_again_write_the_resident_library_s_table() {
+    use crate::index::{drop_writer_cols, Library};
+    use mumdia_io::table::TableWriter;
+
+    let n = 150_000usize;
+    let write = |path: &str, rows: std::ops::Range<usize>, bad: Option<usize>| {
+        let mut w = TableWriter::new(path).with_row_group_rows(40_000);
+        let s = |f: &dyn Fn(usize) -> String| rows.clone().map(f).collect::<Vec<_>>();
+        w.write_cols(vec![
+            Col::U32("candidate_id".into(), (0..rows.len() as u32).collect()),
+            Col::U32("peptidoform_id".into(), (0..rows.len() as u32).collect()),
+            Col::U32(
+                "base_peptide_id".into(),
+                rows.clone().map(|i| i as u32 / 2).collect(),
+            ),
+            Col::Str(
+                "peptidoform".into(),
+                s(&|i| match bad {
+                    Some(b) if b == i => " ".into(),
+                    _ => format!("PEP{i}TIDEK"),
+                }),
+            ),
+            Col::I32(
+                "charge".into(),
+                rows.clone().map(|i| 2 + i as i32 % 2).collect(),
+            ),
+            Col::F64(
+                "precursor_mz".into(),
+                rows.clone().map(|i| 400.0 + i as f64 * 1e-3).collect(),
+            ),
+            Col::F32(
+                "predicted_irt".into(),
+                rows.clone().map(|i| i as f32 * 0.1).collect(),
+            ),
+            Col::Str(
+                "label".into(),
+                s(&|i| if i % 2 == 0 { "target" } else { "decoy" }.into()),
+            ),
+            Col::Str(
+                "protein".into(),
+                s(&|i| match i % 35 {
+                    0 | 5 => String::new(),
+                    7 => "  ".into(),
+                    _ => format!("P{}", i % 1000),
+                }),
+            ),
+        ])
+        .unwrap();
+        w.close().unwrap();
+    };
+    let (first, len) = (50_001usize, 70_000usize);
+    let (prec, band, bad, frag) = (
+        scratch("reread_prec.parquet"),
+        scratch("reread_band.parquet"),
+        scratch("reread_bad.parquet"),
+        scratch("reread_frag.parquet"),
+    );
+    write(&prec, 0..n, None);
+    write(&band, first..first + len, None);
+    write(&bad, 0..n, Some(77_777));
+    write_table(
+        &frag,
+        vec![
+            Col::U32("candidate_id".into(), (0..n as u32).collect()),
+            Col::F64("mz".into(), vec![200.0; n]),
+            Col::F32("predicted_intensity".into(), vec![1.0; n]),
+            Col::Str("name".into(), vec!["y1".into(); n]),
+        ],
+    )
+    .unwrap();
+
+    let cfg = ExtractConfig::default();
+    for (arm, prec, offset, span, len) in [
+        ("whole", &prec, None, None, n),
+        ("span", &prec, None, Some((first, len)), len),
+        ("band", &band, Some(first as u32), None, len),
+    ] {
+        let load = || Library::load_for_extract(prec, &frag, offset, span, 1, false).unwrap();
+        let (kept, dropped) = (load(), drop_writer_cols(load));
+        assert!(kept.writer_cursor().unwrap().is_none(), "{arm}");
+        assert!(
+            dropped.resident_bytes() + 12 * len < kept.resident_bytes(),
+            "{arm}: the reported size counts columns that are not held"
+        );
+        let cids: Vec<u32> = (0..len as u32)
+            .filter(|c| c % 3 != 1 || *c == len as u32 - 1)
+            .flat_map(|c| std::iter::repeat_n(c, 1 + usize::from(c % 9 == 0)))
+            .collect();
+        for streamed in [true, false] {
+            let write_psms = |lib: &Library, tag: &str| {
+                let out = scratch(&format!("reread_{arm}_{streamed}_{tag}.parquet"));
+                let mut s = PsmStream::new(&out, streamed, lib.global_offset, false, true);
+                for (i, &cid) in cids.iter().enumerate() {
+                    s.push(CandOut { cid, ..row(i) }, lib, &cfg).unwrap();
+                }
+                s.finish(lib, &cfg).unwrap();
+                out
+            };
+            let (a, b) = (write_psms(&kept, "kept"), write_psms(&dropped, "dropped"));
+            assert!(
+                std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap(),
+                "{arm} streamed={streamed}"
+            );
+            let proteins = TableFile::open(&b).unwrap().str("protein").unwrap();
+            let empty = cids
+                .iter()
+                .filter(|&&c| {
+                    matches!(
+                        (c as usize + if len == n { 0 } else { first }) % 35,
+                        0 | 5 | 7
+                    )
+                })
+                .count();
+            assert_eq!(
+                proteins.iter().filter(|p| *p == "UNASSIGNED").count(),
+                empty,
+                "{arm}"
+            );
+        }
+        let mut cursor = dropped.writer_cursor().unwrap().unwrap();
+        cursor.cand(&dropped, len as u32 - 1).unwrap();
+        let back = cursor.cand(&dropped, 3).unwrap_err().to_string();
+        assert!(back.contains("ascending"), "{back}");
+        assert!(cursor.cand(&dropped, len as u32 + 1).is_err(), "{arm}");
+    }
+
+    let refused = || {
+        Library::load_for_extract(&bad, &frag, None, None, 1, false)
+            .err()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(refused(), drop_writer_cols(refused));
+    assert!(refused().contains("row 77777"), "{}", refused());
+}

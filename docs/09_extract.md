@@ -463,6 +463,20 @@ the batches into 6 to 17 waves. End to end, the same run through `mumdia run` (N
 process peak of 11.9 GB against 16.9 GB. The CI smoke (`ci/smoke.sh`, where the budget is inert) wrote
 the same 2,330 parquet and TSV files with both builds, three runs each.
 
+### Library columns of a very large search space
+
+`psms_extracted` copies the peptidoform, protein, `base_peptide_id` and `predicted_irt` of
+each accepted candidate from the library, and nothing else in the stage reads them. Up to
+`WRITER_COLS_RESIDENT_MAX` (50 million, `index.rs`) precursors in the loaded table or band
+they stay in memory. Past it the load validates them and drops them, and the table writer
+reads them a second time from the precursor table, in one pass over ascending candidate ids
+with one decoded batch resident (`index::WriterCursor`). The table is byte-identical. The
+second read costs one more decode of four columns per extract, so runs that share one library
+each pay it; the threshold spares ordinary libraries, whose text is a few GB at most, and is
+not a measured optimum. The precursor table must therefore stay in place until extract ends.
+`library: loaded` logs `writer_columns_resident`, and `library steady state` and the memory
+budget count only what is held.
+
 ### Memory budget
 
 **What the estimate left out.** The footprint estimate is the hit store alone, and the
