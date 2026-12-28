@@ -2578,6 +2578,27 @@ mod tests {
         d
     }
 
+    #[test]
+    fn frame_index_borrows_reader_headers_without_decoding_peaks() {
+        use crate::stages::convert::tims_frames::FrameIndex;
+
+        // The MS2 frame declares peaks but has no payload. Only its header is readable.
+        let d = headers_only_d("frame_index", 3);
+        let path = d.to_str().unwrap();
+        let raw = RawTdf::open(path).unwrap();
+        let index = FrameIndex::read(&raw, path).unwrap();
+        assert_eq!(index.ms1, [0]);
+        assert_eq!(index.ms1_rt, [1.0]);
+        assert_eq!(index.ms2, [1]);
+        assert_eq!(index.ms2_rt, [1.1]);
+        assert_eq!(index.heads.len(), 2);
+        for (i, &header) in index.heads.iter().enumerate() {
+            assert!(std::ptr::eq(header, raw.reader.frame_header(i).unwrap()));
+        }
+        drop(raw);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     /// A frame recorded without peaks has no payload to decompress. It becomes empty
     /// spectra in frame order (one MS1, one per MS2 slot), with and without the MS1 filter,
     /// whose scan count is read from the first frame.
