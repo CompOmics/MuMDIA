@@ -701,7 +701,10 @@ flight, holding at most 16 million rows together (a larger run goes alone), so w
 for the whole pool is the output, 4 bytes per value (25 columns, 26 with 1/K0). Row order within a
 run is the pool's, so ties and floating-point sums do not depend on the split or on the thread
 count. `context_cross_run` compares runs and loads the metadata of the whole pool a second time.
-After the prefilter the columns are compacted in place to the kept rows.
+After the prefilter the columns are compacted in place to the kept rows. A strict streamed handoff
+releases them before the worker starts, because only the native fallback would read them again.
+`mem: rescore contextual features` logs their size and the process RSS once they are computed, and
+the `contextual` part of `mem: rescore feature matrix` what is still held when the classifier starts.
 
 ### rescore: the multi-context q columns
 

@@ -1293,12 +1293,18 @@ pub(crate) fn run_with_hash_and_drops(
         bail_non_finite(None, bad_scalar, &feat_names)?;
         feats_slot = Some(feats);
     }
+    // A strict streamed handoff has no native fallback, the only later reader of these columns,
+    // so they do not stay resident while the worker trains.
+    if stream_to_handoff || stream_entrapment {
+        ctx_feats = None;
+    }
     timings.features_ms = t_features.elapsed().as_millis();
     let t_classifier = Instant::now();
     crate::memlog::report(
         "rescore feature matrix",
         &[
             ("feats", feats_slot.as_ref().map_or(0, |f| f.bytes())),
+            ("contextual", ctx_feats.as_ref().map_or(0, |cf| cf.bytes())),
             (
                 "metadata_columns",
                 live_meta_bytes(
@@ -1378,7 +1384,7 @@ pub(crate) fn run_with_hash_and_drops(
                     &feat_names,
                     total_rows,
                     keep_mask.as_ref().map(MaskRef::Bits),
-                    extra_slices.as_deref(),
+                    ctx_feats.as_ref().map(|cf| cf.all_slices()).as_deref(),
                     bad_scalar,
                 )?;
                 refuse_row_disagreement("the feature matrix", feats.rows(), n)?;

@@ -71,6 +71,11 @@ impl ContextFeatures {
             .collect()
     }
 
+    /// Allocated bytes, for `memlog`.
+    pub(super) fn bytes(&self) -> usize {
+        crate::memlog::bytes_of_nested_cap(&self.cols)
+    }
+
     /// Borrow all columns as slices for `for_each_feature_batch` / `load_feature_matrix`.
     pub(super) fn all_slices(&self) -> Vec<&[f32]> {
         self.cols.iter().map(Vec::as_slice).collect()
@@ -367,7 +372,12 @@ pub(super) fn compute(
         "rescore: computed Phase 5 contextual features"
     );
 
-    Ok(Some(ContextFeatures { names, cols }))
+    let features = ContextFeatures { names, cols };
+    crate::memlog::report(
+        "rescore contextual features",
+        &[("columns", features.bytes())],
+    );
+    Ok(Some(features))
 }
 
 /// F1: Cross-charge RT co-elution (+ sibling IM error when present).

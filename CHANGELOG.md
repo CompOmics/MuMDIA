@@ -282,7 +282,8 @@ than a number. Both are recorded in every run's `manifest.json`.
   eight runs at a time (16 million rows together, or one larger run), reads the MS2 intensities one
   row group at a time, and cuts the columns to the prefiltered rows in place. Values are identical
   bit for bit. `rescore.context_cross_run` (off by default) still needs the metadata of the whole
-  pool.
+  pool. Under `rescore.strict` with a sidecar classifier the columns are released once the handoff
+  is written instead of staying in the engine while the worker trains.
 
 ### Fixed
 
