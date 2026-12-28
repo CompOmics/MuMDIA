@@ -274,6 +274,20 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The fragment calibration of the pattern fit reads each fragment's m/z again.** With the
+  wider-tolerance re-read of the traces on (the default on spectra without 1/K0), the final
+  quantification pass had lost the fragment m/z, so `quant.pattern_frag_cal` corrected every
+  fragment as if it were at 600 m/z; with an explicit `trace_tol_scale` and
+  `trace_tol_min_snr = 0` it was not applied at all. Quantities change; identifications do not.
+- **Contextual rescoring features of grouped runs read the right rows.** With
+  `groups.window_groups > 1` and overlapping windows, rescore drops the losing duplicate of a
+  candidate that two bands hold. The columns the contextual feature families read (`frag_cosine`,
+  `log_apex_intensity` and four more) were loaded without those drops, so every row after the first
+  dropped one got its values from another row. Searches without window groups, or whose bands drop
+  nothing, are unchanged.
+
 ### Changed
 
 - **The in-memory library holds one byte per fragment name.** A library with at most 256
@@ -337,15 +351,6 @@ than a number. Both are recorded in every run's `manifest.json`.
   (`GOMP_SPINCOUNT=2000`, unless `GOMP_SPINCOUNT` or `OMP_WAIT_POLICY` is set).
   On a 3.5-million-row pool the worker used 57% less CPU time and its training took 32% less
   time, with byte-identical scores.
-
-### Fixed
-
-- **Contextual rescoring features of grouped runs read the right rows.** With
-  `groups.window_groups > 1` and overlapping windows, rescore drops the losing duplicate of a
-  candidate that two bands hold. The columns the contextual feature families read (`frag_cosine`,
-  `log_apex_intensity` and four more) were loaded without those drops, so every row after the first
-  dropped one got its values from another row. Searches without window groups, or whose bands drop
-  nothing, are unchanged.
 
 ## [0.23.0] - 2026-12-27
 

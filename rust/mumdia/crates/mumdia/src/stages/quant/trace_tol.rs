@@ -221,7 +221,15 @@ fn widen_store(
         for &(_, k, v) in hits {
             dense[k as usize] = v;
         }
-        out.push(store.cid[r], store.name(r), store.pred[r], axis, &dense)?;
+        out.push_with_mz(
+            store.cid[r],
+            store.name(r),
+            store.pred[r],
+            store.mz.get(r).copied(),
+            store.frag_mz.get(r).copied(),
+            axis,
+            &dense,
+        )?;
     }
     Ok((out, w))
 }
@@ -517,6 +525,17 @@ mod tests {
             offset_ppm,
             ..Default::default()
         };
+        let push = |out: &mut ChromStore, r: usize, axis: &[f32], trace: &[f32]| {
+            out.push_with_mz(
+                store.cid[r],
+                store.name(r),
+                store.pred[r],
+                store.mz.get(r).copied(),
+                store.frag_mz.get(r).copied(),
+                axis,
+                trace,
+            )
+        };
         let mut out = ChromStore::new();
         let mut dense_tmp: Vec<f32> = Vec::new();
         for (r, (trace, filled, unlocated)) in per.iter().enumerate() {
@@ -526,7 +545,7 @@ mod tests {
                 (Some(t), Some(a)) => {
                     w.rows_filled += 1;
                     w.rows_given_a_trace += u64::from(store.axis_id[r] == NO_AXIS);
-                    out.push(store.cid[r], store.name(r), store.pred[r], store.axis(a), t)?;
+                    push(&mut out, r, store.axis(a), t)?;
                 }
                 _ => {
                     let rt = store.rt(r);
@@ -539,7 +558,7 @@ mod tests {
                                 .copy_from_slice(tr.vals);
                         }
                     }
-                    out.push(store.cid[r], store.name(r), store.pred[r], rt, &dense_tmp)?;
+                    push(&mut out, r, rt, &dense_tmp)?;
                 }
             }
         }
@@ -550,8 +569,9 @@ mod tests {
     fn bits(s: &ChromStore) -> impl PartialEq + std::fmt::Debug {
         let f = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         let names: Vec<String> = (0..s.nrows()).map(|r| s.name(r).to_string()).collect();
+        let frag_mz: Vec<_> = s.frag_mz.iter().map(|x| x.to_bits()).collect();
         (
-            (names, s.cid.clone(), f(&s.pred), f(&s.mz), s.frag_mz.len()),
+            (names, s.cid.clone(), f(&s.pred), f(&s.mz), frag_mz),
             (s.axis_id.clone(), s.axis_off.clone(), f(&s.axis_vals)),
             (s.axis_strict.clone(), s.rt_sorted),
             (s.int_off.clone(), f(&s.int_vals)),
@@ -735,9 +755,17 @@ mod tests {
         let axis = [10.0f32, 11.0, 12.0];
         let mut store = ChromStore::new();
         // Candidate 7: y1 matched at 10 and 12 s, y2 never matched. Candidate 9: b1 whole.
-        store.push(7, "y1", 1.0, &axis, &[5.0, 0.0, 6.0]).unwrap();
-        store.push(7, "y2", 0.5, &[], &[]).unwrap();
-        store.push(9, "b1", 1.0, &axis, &[1.0, 2.0, 3.0]).unwrap();
+        #[allow(clippy::type_complexity)]
+        let rows: [(u32, &str, f32, f64, &[f32], &[f32]); 3] = [
+            (7, "y1", 1.0, 500.0, &axis, &[5.0, 0.0, 6.0]),
+            (7, "y2", 0.5, 600.0, &[], &[]),
+            (9, "b1", 1.0, 500.0, &axis, &[1.0, 2.0, 3.0]),
+        ];
+        for (c, name, pred, mz, rt, x) in rows {
+            store
+                .push_with_mz(c, name, pred, Some(mz as f32), Some(mz), rt, x)
+                .unwrap();
+        }
         // The run's mass axis is +2 ppm off: y1 (500) sits at +2 ppm, y2 (600) likewise.
         let y2 = |ppm: f64| (600.0 * (1.0 + (2.0 + ppm) * 1e-6)) as f32;
         let scans = [
@@ -760,6 +788,11 @@ mod tests {
             (store.cid.clone(), store.pred.clone())
         );
         assert_eq!((out.name(0), out.name(1), out.name(2)), ("y1", "y2", "b1"));
+        // `quant.pattern_frag_cal` reads the fragment m/z from the rebuilt store.
+        assert_eq!(
+            (&out.mz, &out.frag_mz),
+            (&vec![500.0, 600.0, 500.0], &fmz.to_vec())
+        );
         assert_eq!(
             w,
             Widened {
