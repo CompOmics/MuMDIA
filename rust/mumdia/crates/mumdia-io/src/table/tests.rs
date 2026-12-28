@@ -460,6 +460,61 @@ fn row_parts_partition_the_rows_in_order_and_split_only_where_pages_can_be_skipp
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Calling `row_parts` across many disjoint spans of an indexed file must parse and retain
+/// at most one offset-indexed footer shared by `Arc`, never one copy per span (the OOM
+/// mechanism triggered when `shadow::read_fragments` split thousands of `sub-library` spans).
+#[test]
+fn row_parts_shares_cached_offset_index_across_many_spans() {
+    let dir = std::env::temp_dir().join(format!(
+        "mumdia_row_parts_cache_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Indexed multi-RG file: each single-RG span is larger than `target`, triggering a split.
+    let rg_rows = 2_000usize;
+    let n_rgs = 12usize;
+    let indexed_path = dir.join("indexed.parquet").to_str().unwrap().to_string();
+    write_parts_fixture(&indexed_path, rg_rows * n_rgs, rg_rows, true);
+    let t = TableFile::open(&indexed_path).unwrap();
+    let mut all_parts = Vec::new();
+    for g in (0..n_rgs).step_by(2) {
+        let sp = t.span(g * rg_rows, rg_rows).unwrap();
+        let parts = sp.row_parts(4).unwrap();
+        assert_eq!(parts.len(), 4, "indexed row group {g} should split into 4");
+        all_parts.extend(parts);
+    }
+    let shared_meta = all_parts[0].meta.metadata();
+    for (i, p) in all_parts.iter().enumerate() {
+        assert!(
+            Arc::ptr_eq(p.meta.metadata(), shared_meta),
+            "part {i} allocated a distinct ParquetMetaData instead of sharing the cached offset index"
+        );
+    }
+    let with_idx = t.with_offset_index().unwrap();
+    assert!(
+        Arc::ptr_eq(with_idx.meta.metadata(), shared_meta),
+        "with_offset_index should reuse the already-cached offset-indexed footer"
+    );
+
+    // Unindexed file: probing once caches `Absent` and keeps the original footer `Arc`.
+    let flat_path = dir.join("flat.parquet").to_str().unwrap().to_string();
+    write_parts_fixture(&flat_path, rg_rows * 4, rg_rows, false);
+    let tf = TableFile::open(&flat_path).unwrap();
+    for g in (0..4).step_by(2) {
+        let sp = tf.span(g * rg_rows, rg_rows).unwrap();
+        let parts = sp.row_parts(4).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!(Arc::ptr_eq(parts[0].meta.metadata(), tf.meta.metadata()));
+    }
+    let tf_idx = tf.with_offset_index().unwrap();
+    assert!(Arc::ptr_eq(tf_idx.meta.metadata(), tf.meta.metadata()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn open_rows_reads_exactly_the_span_and_stats_describe_the_groups() {
     let dir = std::env::temp_dir().join(format!("mumdia_table_rows_{}", std::process::id()));
