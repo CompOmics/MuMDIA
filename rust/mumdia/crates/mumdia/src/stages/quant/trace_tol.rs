@@ -448,6 +448,7 @@ mod tests {
         let axis = [10.0f32, 11.0, 12.0];
         let mut store = ChromStore::new();
         // Candidate 7: y1 matched at 10 and 12 s, y2 never matched. Candidate 9: b1 whole.
+        #[allow(clippy::type_complexity)]
         let rows: [(u32, &str, f32, f64, &[f32], &[f32]); 3] = [
             (7, "y1", 1.0, 500.0, &axis, &[5.0, 0.0, 6.0]),
             (7, "y2", 0.5, 600.0, &[], &[]),
