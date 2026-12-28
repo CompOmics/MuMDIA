@@ -276,6 +276,10 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
+- `search-seed` searches isolation windows of more than 524,288 candidates in blocks of
+  candidates on every thread, instead of one window at a time over one index, and
+  `run-experiment` then builds no whole-library index. Non-specific searches of hundreds of
+  millions of precursors need less time and memory; the output is byte-identical (docs/07).
 - **Contextual rescoring features are computed run by run.** The cross-charge, cross-mod and local
   crowding families only compare rows of one run, but rescore loaded the metadata, helper columns
   and MS2 summaries of every run at once and grouped them on one thread. It now computes up to
