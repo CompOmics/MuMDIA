@@ -395,26 +395,42 @@ which the seed found no anchors gives every candidate an RT window of the whole 
 per-candidate pass, on a candidate's complete hits, and decide what is written, not what is
 held.
 
-**The bound.** `extract.hit_budget_gib` caps the matches a batch holds at once. When a
-batch is estimated past it (the footprint estimate, per window, read as spread evenly over
-the window's candidates), `accumulate_groups` cuts every sub-range into pieces of about
-`budget / (2T)` estimated matches (at least one candidate; a per-peak `peak_claim` keeps a
-window whole, as it always has) and probes the tasks in waves: consecutive tasks whose
-estimates fit the budget, at least one each, every wave finished and flushed before the next
-starts. Then
+**The bound.** `extract.hit_budget_gib` caps the matches a batch holds at once, in two steps.
+
+*Cutting.* When a batch is estimated past the budget (the footprint estimate, per window, read
+as spread evenly over the window's candidates), `accumulate_groups` cuts every sub-range into
+pieces of about `budget / (2T)` estimated matches (at least one candidate; a per-peak
+`peak_claim` keeps a window whole, as it always has).
+
+*Releasing.* In every batch, cut or not, a task starts only while
 
 ```text
-resident  ~ min(batch, budget)                     (waves)
+bytes of the finished stores waiting for their flush              (measured)
++ 28 bytes * ratio * estimated matches of the tasks running and of this one   <= budget
+ratio = max(est_scale, matches collected / matches estimated, over the batch's finished tasks)
+```
+
+(`HitGate`; 28 bytes is what a match costs while its task runs). A batch whose estimate reads
+low is therefore held back as soon as its first stores show it, whatever the plan said. Until
+the first store is back the ratio is unknown and a batch commits a quarter of its budget, which
+a batch estimated within half its budget does not notice: every thread gets its task at once.
+Two kinds of task start whatever the budget, so a batch always advances: those of the next unit
+to be flushed, which the flush is waiting for, and one task when nothing runs. The bound is soft
+by them and by how far the first tasks' estimates are off. Up to 0.23 the cut batches ran in
+waves with a barrier between them, and a batch estimated within the budget was not bounded at
+all. Then
+
+```text
+resident  ~ min(batch, budget)                     (released tasks and waiting stores)
           + CAND_CHUNK * max_g (load_g / candidates_g)   (the tail a piece leaves)
           [ + the widest window under a per-peak claim, when wider than the budget ]
 ```
 
 which is what the footprint estimate now reports for a batch past the budget (`Footprint::of`).
-A batch within the budget is planned exactly as before: one wave, no pieces. The budget is
-compared with estimates, and the estimate reads low on dense spectra, so from the second
-batch on the driver divides it by the most matches collected per estimated match in any batch
-so far (`est_scale`): the bound then holds in matches actually collected, not only in
-estimated ones. The first batch is planned on the estimate alone.
+A batch within the budget is planned exactly as without one: no pieces. The estimate reads low
+on dense spectra, so the plan multiplies it by `est_scale`, a moving average of the matches
+collected per estimated match in the batches so far (`ScaleTracker`; before the first, 2 under
+`extract.memory_budget_gib` and 1 without).
 
 **Byte identity.** The tables follow the flush calls, not only the candidates: each call to
 the flush is one chromatogram chunk, and the parquet writer cuts its pages on the chunks
@@ -426,8 +442,9 @@ closes it flushes the tail. The calls are the uncut sub-range's call for call, c
 candidate and hit for hit, at every budget, so every table is the same file, and the budget,
 like `max_footprint_gib`, is not part of the canonical configuration.
 `the_hit_budget_flushes_the_unbudgeted_batches` holds this for budgets from one match (every
-sub-range cut into single candidates, one task a wave) to one past the batch, at two pool
-sizes, with and without candidates left for a later batch.
+sub-range cut into single candidates) to one past the batch, at two pool sizes, with and
+without candidates left for a later batch; `a_low_estimate_keeps_the_backlog_near_the_budget`
+holds it, and the bound, for estimates ten times too low at 1, 4 and 16 threads.
 
 Between pieces the accumulator compacts its runs. The merge copied the open candidates into
 one store; with pieces that copied the tail at every piece, quadratic in small pieces, so
@@ -435,11 +452,10 @@ runs that share no candidate, with nothing gathered yet out of any but the first
 chained part by part instead (`HitAcc::compact`), which reads the same.
 
 **Default.** Unset (or `0`) is off: the key binds only where it is set, or where
-`extract.memory_budget_gib` derives it ("Memory budget" below). A batch within the budget is
-planned as before, not even the schedule changes. A batch cut to the budget logs
-`extract: batch cut to the hit budget` with the pieces and waves.
+`extract.memory_budget_gib` derives it ("Memory budget" below), which it does by default. A
+batch cut to the budget logs `extract: batch cut to the hit budget` with the pieces.
 
-**Measured** (2026-11-26, standalone `mumdia extract` at 48 threads on a shared 256-CPU
+**Measured** (with the waves the release rule replaced; 2026-11-26, standalone `mumdia extract` at 48 threads on a shared 256-CPU
 host, two repetitions each, one timsTOF Ultra 2 diaPASEF 5-min 50 ng HYE run read with
 `convert.tdf_min_points` 1 and `extract.gate_support_min` 0, on the inputs the run's own
 search wrote: 24 windows, 4 in flight, largest batch 377 million matches against an estimate
@@ -492,8 +508,12 @@ logged on every run beside the old one (`extract: estimated hit store`, `loaded_
 **The budget.** `extract.memory_budget_gib` sets what the extraction may hold. Once the
 loaded bytes are known, the rest of the budget becomes the hit budget (the smaller of the two
 when `hit_budget_gib` is set too; never below 0.5 GiB), and the driver reads the estimate two
-times higher until a batch has measured the ratio, then at the most matches per estimated
-match any batch has collected (never below 1). The budget bounds the matches, so the tables are
+times higher until a batch has measured the ratio (never below 1). Under `"auto"` the hit
+budget is also at most 16 GiB for the process (`AUTO_HIT_CAP_GIB`), split among its chains and
+bands: 0.7 of a large host's memory never bound anything, probing runs in parallel and the
+flush from one driver, and so the finished stores of nearly a whole batch queued in front of
+it. An explicit `memory_budget_gib` or `hit_budget_gib` is not capped. The budget bounds the
+matches, so the tables are
 those of the unbudgeted run byte for byte ("Bounded hit memory"). It does not lower
 `windows_in_flight`, which would be the obvious lever: the chromatogram row groups follow the
 flush batches, and a batch of fewer windows moves them (docs/24 on `windows_in_flight`).
@@ -1722,8 +1742,8 @@ declutter" commit: `extract.scan_window_mode` (and the `ScanWindowMode` enum),
 | Field | Default | Effect |
 |---|---|---|
 | `max_footprint_gib` | unset (`auto`) | Refuse an extraction whose estimated hit store passes this many GiB; `auto` is the machine's memory, `0` is off. See "The footprint guard" |
-| `hit_budget_gib` | unset (off) | Probe a batch estimated past this many GiB of matches in pieces and waves that fit it, with byte-identical tables. See "Bounded hit memory" |
-| `memory_budget_gib` | `"auto"` (since 2026-12-06; `0` is off, the default before) | Bound the whole extraction (loaded bytes plus matches) to this many GiB, or `"auto"` (0.7 of the memory the process can count on; off without a memory reading), shared among the chains and bands in flight; byte-identical tables. See "Memory budget" |
+| `hit_budget_gib` | unset (off) | Hold at most about this many GiB of matches at once: batches estimated past it are cut into pieces, and a task starts only while it fits, with byte-identical tables. See "Bounded hit memory" |
+| `memory_budget_gib` | `"auto"` (since 2026-12-06; `0` is off, the default before) | Bound the whole extraction (loaded bytes plus matches) to this many GiB, or `"auto"` (0.7 of the memory the process can count on, of which the matches get at most 16 GiB unless `hit_budget_gib` is set; off without a memory reading), shared among the chains and bands in flight; byte-identical tables. See "Memory budget" |
 | `fixed_scan_window` | 2 (3 before 2026-10-08) | Minimum co-elution run length (`scan_window` floor); `.max(1)` at `extract.rs:1591` |
 | `frag_tol_ppm` | 20.0 | Fragment match tolerance (overridden by `mass_cal`) |
 | `prec_tol_ppm` | unset: 3.0, and 10.0 on spectra with per-peak 1/K0 (20.0 before 2026-10-08; 3.0 on 1/K0 spectra until 0.15.1) | MS1 isotope integration tolerance, centred on the offset `ms1_calibrate` learns from the seed |

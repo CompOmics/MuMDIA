@@ -274,6 +274,22 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Extract's fragment-peak matches stay bounded on large-memory hosts.** Under the default
+  `extract.memory_budget_gib = "auto"` the matches held at once were bounded by 0.7 of the
+  machine's memory, which on a large host bound nothing: probing runs on every thread, the flush
+  on one driver, and the finished matches of nearly a whole batch of windows waited for it. The
+  automatic budget now leaves them at most 16 GiB for the process, split among the chains and
+  bands in flight. The budget is also enforced on what is measured: in every batch a probing
+  task starts only while the finished matches waiting for the flush and the expected matches of
+  the tasks running, at the ratio the batch has shown so far, fit it. That replaces the waves of
+  a batch estimated past its budget, and covers the batch whose estimate read low, which was not
+  bounded. An explicit `hit_budget_gib` or `memory_budget_gib` keeps its value;
+  `memory_budget_gib = 0` still turns the bound off. Every table is the same byte for byte at
+  any budget. A search whose batches pass the automatic budget now walks some windows' peaks
+  more than once; the effect on whole searches is not measured yet.
+
 ## [0.23.0] - 2026-12-27
 
 A minor release about speed and memory. The engine, the Python workers and the desktop
