@@ -5512,7 +5512,8 @@ const MEMORY_BUDGET_MIN_HITS_GIB: f64 = 0.5;
 
 /// The most an `"auto"` memory budget leaves the hit stores of the whole process, in GiB,
 /// split among its chains and bands. Matches past it only queue in front of the one driver
-/// that flushes them, so a larger store buys no speed on a host that could hold it.
+/// that flushes them. A batch with many matches per candidate is cut finer under it, so it
+/// walks its peaks more often.
 const AUTO_HIT_CAP_GIB: f64 = 16.0;
 
 /// The share of the memory this process can count on that an `"auto"` memory budget takes,
@@ -6719,7 +6720,9 @@ fn accumulate_groups<S: Ms2Source + ?Sized>(
                 let raw_pieces = ((sub_est / ph).ceil() as u64).clamp(1, span);
                 let max_by_chunk = span.div_ceil(CAND_CHUNK as u64).max(1);
                 let chunk_est = sub_est / max_by_chunk as f64;
-                if chunk_est <= h {
+                // Whole chunks spare re-walking the peaks, but only while a budget of them
+                // still keeps every thread busy.
+                if chunk_est <= h / threads as f64 {
                     raw_pieces.min(max_by_chunk)
                 } else {
                     raw_pieces

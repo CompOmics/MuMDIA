@@ -287,7 +287,7 @@ than a number. Both are recorded in every run's `manifest.json`.
   a batch estimated past its budget, and covers the batch whose estimate read low, which was not
   bounded. An explicit `hit_budget_gib` or `memory_budget_gib` keeps its value;
   `memory_budget_gib = 0` still turns the bound off. Every table is the same byte for byte at
-  any budget. A search whose batches pass the automatic budget now walks some windows' peaks
+  any hit budget. A search whose batches pass the automatic budget now walks some windows' peaks
   more than once; the effect on whole searches is not measured yet.
 
 ## [0.23.0] - 2026-12-27

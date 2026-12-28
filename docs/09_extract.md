@@ -514,9 +514,10 @@ bands: 0.7 of a large host's memory never bound anything, probing runs in parall
 flush from one driver, and so the finished stores of nearly a whole batch queued in front of
 it. An explicit `memory_budget_gib` or `hit_budget_gib` is not capped. The budget bounds the
 matches, so the tables are
-those of the unbudgeted run byte for byte ("Bounded hit memory"). It does not lower
-`windows_in_flight`, which would be the obvious lever: the chromatogram row groups follow the
-flush batches, and a batch of fewer windows moves them (docs/24 on `windows_in_flight`).
+those of the unbudgeted run byte for byte ("Bounded hit memory"), with one exception: a budget
+too tight for one batch of `windows_in_flight` steps an unset `windows_in_flight` down
+(16, 8, 4, 2, 1), and a batch of fewer windows moves the chromatogram row groups (docs/24 on
+`windows_in_flight`).
 
 The budget is the process's extractions together. A number is split among the run-experiment
 chains in flight (`parallel_runs`, explicit or `"auto"`, `sched::ChainsInFlight`) and the

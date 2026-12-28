@@ -3447,3 +3447,149 @@ fn ei25_sparse_demix_features_bit_identical_to_dense() {
     assert!((demix_features_for(&d, 0).3 - want_c0_c2).abs() < 1e-12);
     assert_eq!(demix_features_for(&d, 3), (0.0, 0.0, 0.0, 0.0, 0.0));
 }
+
+/// The first window is far slower than the others, so the finished matches of the others
+/// wait for it: only the measured bytes hold the backlog down.
+#[test]
+fn finished_matches_waiting_for_a_slow_window_are_bounded() {
+    const WINDOWS: usize = 8;
+    const PER_WINDOW: usize = 20_000;
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut mz = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (200.0 * 9.0f64.powf((x >> 11) as f64 / (1u64 << 53) as f64)) as f32
+    };
+    let n = WINDOWS * PER_WINDOW;
+    let n_frag = 12;
+    let cands = (0..n)
+        .map(|i| Candidate {
+            candidate_id: i as u32,
+            base_peptide_id: i as u32,
+            peptidoform: String::new(),
+            charge: 2,
+            precursor_mz: 400.0 + i as f64 * 1e-4,
+            predicted_irt: 0.0,
+            is_decoy: false,
+            protein: String::new(),
+            frag_start: i * n_frag,
+            n_frag,
+        })
+        .collect();
+    let lib = Library::from_candidates(
+        cands,
+        (0..n * n_frag).map(|_| mz()).collect(),
+        vec![1.0; n * n_frag],
+        vec![0; n * n_frag],
+        vec!["b".into()],
+    );
+    let mut sc: Vec<Ms2Scan> = Vec::new();
+    let mut groups = Vec::new();
+    for w in 0..WINDOWS {
+        let lower = 400.0 + (w * PER_WINDOW) as f64 * 1e-4;
+        let window = IsolationWindow {
+            target_mz: lower,
+            lower_mz: lower - 1e-9,
+            upper_mz: lower + (PER_WINDOW - 1) as f64 * 1e-4 + 1e-9,
+            im_lower: None,
+            im_upper: None,
+        };
+        let first = sc.len();
+        // Window 0 also walks scans whose peaks lie below every fragment.
+        let slow = if w == 0 { 3000 } else { 0 };
+        for s in 0..10 + slow {
+            let mut mzs: Vec<f32> = if s < 10 {
+                (0..1000).map(|_| mz()).collect()
+            } else {
+                (0..1000).map(|k| 100.0 + 1e-3 * k as f32).collect()
+            };
+            mzs.sort_by(f32::total_cmp);
+            sc.push(Ms2Scan {
+                scan_index: sc.len() as u32,
+                rt_seconds: 100.0 + sc.len() as f64,
+                window,
+                peaks: mzs
+                    .into_iter()
+                    .map(|mz| Peak { mz, intensity: 1.0 })
+                    .collect(),
+                im: None,
+            });
+        }
+        groups.push(WinGroup {
+            lo_cid: (w * PER_WINDOW) as u32,
+            hi_cid: ((w + 1) * PER_WINDOW) as u32,
+            scans: (first..sc.len()).collect(),
+        });
+    }
+    let win = rt_windows(vec![0.0; n], vec![1e9; n]);
+    let guard = Guard {
+        win: &win,
+        im_gate: false,
+        pad: 0.0,
+    };
+    let mass_off = MassOffset {
+        scalar_ppm: 0.0,
+        grid_mz: Vec::new(),
+        grid_ppm: Vec::new(),
+    };
+    let bins = FragIndex::geometry(&lib, 20.0);
+    let cfg = ExtractConfig::default();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .expect("thread pool");
+    let run = |budget: Option<HitBudget<'_>>| {
+        let stats = LocalIndexStats::default();
+        let probe = TaskProbe::Local {
+            lib: &lib,
+            bins: &bins,
+            tol_ppm: 20.0,
+            stats: &stats,
+        };
+        let mut per_window = vec![0.0; WINDOWS];
+        let (_, backlog) = pool.install(|| {
+            let mut sink = |c: Vec<(u32, &mut [Hit])>| -> bool {
+                for (cid, hits) in &c {
+                    per_window[*cid as usize / PER_WINDOW] += hits.len() as f64;
+                }
+                true
+            };
+            accumulate_groups(
+                probe,
+                1,
+                &groups,
+                &sc,
+                guard,
+                &mass_off,
+                &cfg,
+                None,
+                u32::MAX,
+                budget,
+                &mut HitAcc::default(),
+                &mut HitStore::default(),
+                &mut sink,
+            )
+        });
+        (per_window, backlog)
+    };
+    let (loads, _) = run(None);
+    let hits = loads.iter().sum::<f64>() / 12.0;
+    // Read ten times low, so a piece holds ten times its share. The slow window, read as next
+    // to nothing, stays in one piece and holds one thread.
+    let mut estimated: Vec<f64> = loads.iter().map(|l| l / 10.0).collect();
+    estimated[0] = 1.0;
+    let (got, backlog) = run(Some(HitBudget {
+        loads: &estimated,
+        hits,
+        scale: 1.0,
+    }));
+    assert_eq!(got, loads);
+    let budget = hits * FOOTPRINT_HIT_BYTES;
+    // The first tasks start on the low estimate and hold 2.8 budgets; without the measured
+    // bytes in the gate 5 budgets wait.
+    assert!(
+        (backlog.high_water_bytes as f64) < 4.0 * budget,
+        "{backlog:?} against a budget of {budget:.0} bytes"
+    );
+}
