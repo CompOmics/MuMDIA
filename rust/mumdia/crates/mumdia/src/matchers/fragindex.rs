@@ -274,7 +274,7 @@ fn atomic_u32_zeroed(n: usize) -> Vec<AtomicU32> {
 /// `fragment_tol_ppm`, extract at the learned masscal tolerance).
 pub struct FragIndex {
     bins: LogBins,
-    /// CSR row offsets, length `n_bins + 1`; `u64` only when the postings exceed u32
+    /// CSR row offsets, length `n_bins + 1`; split only when the postings exceed u32
     /// (`crate::offsets::Offsets`).
     bin_start: crate::offsets::Offsets,
     /// Owning candidate id per posting (== dense candidate index, precondition).
@@ -310,7 +310,7 @@ impl FragIndex {
     ///   one bin histogram per chunk, concurrently;
     /// - chunk `j`'s slots in bin `b` start at `bin_start[b]` plus the counts of chunks
     ///   `0..j` in that bin (the cursor holds the second term, so it stays `u32` when
-    ///   `bin_start` is `u64`). Every chunk therefore owns disjoint slots, and within a bin
+    ///   `bin_start` is split). Every chunk therefore owns disjoint slots, and within a bin
     ///   the chunks follow each other in candidate order, so `post_cand` is ascending
     ///   within every bin exactly as the serial candidate-order scatter leaves it;
     /// - pass 2 scatters every chunk concurrently. Safe Rust: the posting arrays are
@@ -1448,8 +1448,9 @@ impl FragIndex {
             crate::offsets::Offsets::Narrow(_) => {
                 self.visit_win_bins(nw, lo_bin, hi_bin, |_| 0, &mut on_range);
             }
-            crate::offsets::Offsets::Wide(v) => {
-                self.visit_win_bins(nw, lo_bin, hi_bin, |nb| v[nb] as usize, &mut on_range);
+            crate::offsets::Offsets::Split { .. } => {
+                let base = |nb| self.bin_start.get(nb);
+                self.visit_win_bins(nw, lo_bin, hi_bin, base, &mut on_range);
             }
         }
     }
@@ -1500,7 +1501,7 @@ impl FragIndex {
     fn cache_base(&self, nb: usize) -> usize {
         match &self.bin_start {
             crate::offsets::Offsets::Narrow(_) => 0,
-            crate::offsets::Offsets::Wide(v) => v[nb] as usize,
+            crate::offsets::Offsets::Split { .. } => self.bin_start.get(nb),
         }
     }
 
@@ -3752,7 +3753,7 @@ mod tests {
     }
 
     /// Above 2^32 - 1 fragments the library's offsets and the index's bin offsets are
-    /// `u64` (`crate::offsets`). Forced wide on a small library, the index must hold the
+    /// split (`crate::offsets`). Forced wide on a small library, the index must hold the
     /// same postings at the same offsets and every probe, plain and windowed, must find
     /// the same matches as the narrow one.
     #[test]
@@ -4537,7 +4538,7 @@ mod tests {
 
     fn release_payload(mut lib: Library) -> Library {
         lib.frag_int.clear();
-        lib.frag_name_id.clear();
+        lib.frag_name_id = Default::default();
         lib.frag_name_dict.clear();
         assert!(lib.fragment_payload_released());
         lib

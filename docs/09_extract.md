@@ -203,7 +203,7 @@ vector) to avoid bloating the list column (`extract.rs:2098`). `rt`/`intensity`
 are `LargeList` (64-bit offsets) because the total list-value count can exceed
 the ~2.1B 32-bit `ListArray` offset ceiling when gates are opened wide
 (`extract.rs:2534`). `frag_name` is written as a string but the library stores
-fragment names as interned u16 dictionary ids, resolved back through
+fragment names as interned dictionary ids, resolved back through
 `Library::frag_name_str` (`extract.rs:2137`).
 
 The table is written in 65,536-row groups (`CHROM_ROW_GROUP_ROWS`) with the
@@ -478,6 +478,20 @@ the batches into 6 to 17 waves. End to end, the same run through `mumdia run` (N
 `psms_scored`, quant tables and TSV reports as main (32,510 peptides, 35,590 precursors), at a
 process peak of 11.9 GB against 16.9 GB. The CI smoke (`ci/smoke.sh`, where the budget is inert) wrote
 the same 2,330 parquet and TSV files with both builds, three runs each.
+
+### Library columns of a very large search space
+
+`psms_extracted` copies the peptidoform, protein, `base_peptide_id` and `predicted_irt` of
+each accepted candidate from the library, and nothing else in the stage reads them. Up to
+`WRITER_COLS_RESIDENT_MAX` (50 million, `index.rs`) precursors in the loaded table or band
+they stay in memory. Past it the load validates them and drops them, and the table writer
+reads them a second time from the precursor table, in one pass over ascending candidate ids
+with one decoded batch resident (`index::WriterCursor`). The table is byte-identical. The
+second read costs one more decode of four columns per extract, so runs that share one library
+each pay it; the threshold spares ordinary libraries, whose text is a few GB at most, and is
+not a measured optimum. The precursor table must therefore stay in place until extract ends.
+`library: loaded` logs `writer_columns_resident`, and `library steady state` and the memory
+budget count only what is held.
 
 ### Memory budget
 

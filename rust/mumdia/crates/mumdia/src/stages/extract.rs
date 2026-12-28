@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use arrow::array::{
-    Array, ArrayRef, Float32Array, Float64Array, Int32Array, ListArray, StringArray, UInt32Array,
+    Array, ArrayRef, Float32Array, Float64Array, Int32Array, ListArray, StringBuilder, UInt32Array,
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -41,7 +41,7 @@ use tracing::{debug, info, warn};
 
 use mumdia_core::constants::{ppm_bounds, ISOTOPE_SPACING};
 
-use crate::index::Library;
+use crate::index::{Library, WriterCursor};
 use crate::masscal::MassOffset;
 use crate::matchers::binning::LogBins;
 #[cfg(test)]
@@ -218,7 +218,7 @@ impl SharedLibrary {
     /// Load `precursors` and `fragments` as an ungrouped extract under `cfg` does.
     pub fn load(precursors: &str, fragments: &str, cfg: &ExtractConfig) -> Result<Self> {
         let build_bucketed = !matches!(cfg.matcher, MatcherKind::Fragindex);
-        let lib = Library::load_for_stage(
+        let lib = Library::load_for_extract(
             precursors,
             fragments,
             None,
@@ -2690,7 +2690,7 @@ fn claim_cue_multiplier<M: Ms1View + ?Sized>(
         // envelope at the nearest MS1 scan. Absent mono precursor -> down-weight; a
         // present mono with an implausible +1/mono ratio -> mild down-weight. A decoy's
         // precursor m/z is well-defined but has no real co-eluting MS1 signal.
-        let cand = lib.cand(cid);
+        let cand = lib.ion(cid);
         let j = nearest_index(ms1_rts, rt);
         let z = (cand.charge.max(1)) as f64;
         let sp = ISOTOPE_SPACING / z;
@@ -8658,6 +8658,8 @@ struct PsmRows {
     has_im: bool,
     /// Capacity reserved lazily on the first push of a chunk (0 when unstreamed).
     next_cap: usize,
+    /// Reads the library columns the library does not hold ([`Library::load_for_extract`]).
+    lib_cursor: Option<WriterCursor>,
     im_apex: Vec<Option<f64>>,
     im_mad: Vec<Option<f64>>,
     im_ms1: Vec<Option<f64>>,
@@ -8896,45 +8898,51 @@ impl PsmRows {
         }
     }
 
-    fn build_lib_cols(cid_local: &[u32], lib: &Library) -> Result<[ArrayRef; 7]> {
+    /// The columns of `cid_local`'s rows that come from the library. `cursor` is this table's,
+    /// carried from batch to batch: opened on the first one, and `None` while the library
+    /// holds the columns.
+    fn build_lib_cols(
+        cid_local: &[u32],
+        lib: &Library,
+        cursor: &mut Option<WriterCursor>,
+    ) -> Result<[ArrayRef; 7]> {
+        if cursor.is_none() {
+            *cursor = lib.writer_cursor()?;
+        }
         let n = cid_local.len();
         let mut prec_mz = Vec::with_capacity(n);
         let mut charge = Vec::with_capacity(n);
         let mut base = Vec::with_capacity(n);
         let mut irt = Vec::with_capacity(n);
-        let mut label_bytes = 0usize;
-        let mut pform_bytes = 0usize;
-        let mut prot_bytes = 0usize;
+        let mut label = StringBuilder::with_capacity(n, 6 * n);
+        let mut pform = StringBuilder::with_capacity(n, 0);
+        let mut prot = StringBuilder::with_capacity(n, 0);
+        let append = |col: &mut StringBuilder, name: &str, v: &str| -> Result<()> {
+            check_utf8_len(name, col.values_slice().len() + v.len())?;
+            col.append_value(v);
+            Ok(())
+        };
         for &c in cid_local {
-            let cand = lib.cand(c);
+            let cand = match cursor {
+                Some(w) => w.cand(lib, c)?,
+                None => lib.cand(c),
+            };
             prec_mz.push(cand.precursor_mz);
             charge.push(cand.charge);
             base.push(cand.base_peptide_id);
             irt.push(cand.predicted_irt);
-            label_bytes += if cand.is_decoy { 5 } else { 6 };
-            pform_bytes += cand.peptidoform.len();
-            prot_bytes += cand.protein.len();
+            let class = if cand.is_decoy { "decoy" } else { "target" };
+            append(&mut label, "label", class)?;
+            append(&mut pform, "peptidoform", cand.peptidoform)?;
+            append(&mut prot, "protein", cand.protein)?;
         }
-        check_utf8_len("label", label_bytes)?;
-        check_utf8_len("peptidoform", pform_bytes)?;
-        check_utf8_len("protein", prot_bytes)?;
-        let label = StringArray::from_iter_values(cid_local.iter().map(|&c| {
-            if lib.cand(c).is_decoy {
-                "decoy"
-            } else {
-                "target"
-            }
-        }));
-        let pform =
-            StringArray::from_iter_values(cid_local.iter().map(|&c| lib.cand(c).peptidoform));
-        let prot = StringArray::from_iter_values(cid_local.iter().map(|&c| lib.cand(c).protein));
         Ok([
             Arc::new(Float64Array::from(prec_mz)),
             Arc::new(Int32Array::from(charge)),
-            Arc::new(label),
+            Arc::new(label.finish()),
             Arc::new(UInt32Array::from(base)),
-            Arc::new(pform),
-            Arc::new(prot),
+            Arc::new(pform.finish()),
+            Arc::new(prot.finish()),
             Arc::new(Float32Array::from(irt)),
         ])
     }
@@ -8956,7 +8964,7 @@ impl PsmRows {
         let n = self.len();
         let mut cid = std::mem::replace(&mut self.cid, Vec::with_capacity(next_cap));
         let [prec_mz_arr, charge_arr, label_arr, base_arr, pform_arr, prot_arr, irt_arr] =
-            Self::build_lib_cols(&cid, lib)?;
+            Self::build_lib_cols(&cid, lib, &mut self.lib_cursor)?;
         if offset != 0 {
             for c in &mut cid {
                 *c += offset;
@@ -9294,7 +9302,7 @@ impl PsmRows {
     /// Build an Arrow `RecordBatch` for rows `range` without consuming `self` (used by the
     /// unstreamed `emit_demix_features` finish path in `WRITE_TABLE_CHUNK_ROWS` chunks).
     fn slice_batch(
-        &self,
+        &mut self,
         range: std::ops::Range<usize>,
         offset: u32,
         lib: &Library,
@@ -9308,7 +9316,7 @@ impl PsmRows {
         let n = range.len();
         let cid_local = &self.cid[range.clone()];
         let [prec_mz_arr, charge_arr, label_arr, base_arr, pform_arr, prot_arr, irt_arr] =
-            Self::build_lib_cols(cid_local, lib)?;
+            Self::build_lib_cols(cid_local, lib, &mut self.lib_cursor)?;
         let cid: Vec<u32> = cid_local.iter().map(|&c| c + offset).collect();
 
         let mut fields: Vec<Field> = Vec::with_capacity(48);
@@ -10294,6 +10302,7 @@ struct CandScratch {
     enum_peaks: crate::peaks::PeakCache,
     im_pts: Vec<(f64, f64)>,
     wsum: FragWSum,
+    name_ids: Vec<u16>,
     // EI-12: MS1 XIC workspace
     ms1_js: Vec<usize>,
     ms1_xic_bufs: [Vec<f32>; 3],
@@ -10311,6 +10320,7 @@ struct FinishScratch<'s> {
     count_prof: &'s mut Vec<f32>,
     peak_scratch: &'s mut crate::peaks::PeakScratch,
     im_pts: &'s mut Vec<(f64, f64)>,
+    name_ids: &'s mut Vec<u16>,
     ms1_js: &'s mut Vec<usize>,
     ms1_xic_bufs: &'s mut [Vec<f32>; 3],
     ms1_memo: &'s mut Vec<Option<[f32; 3]>>,
@@ -10586,7 +10596,7 @@ fn eval_pre_q1_into<S: Ms2Source + ?Sized>(
     {
         return None;
     }
-    let c = lib.cand(cid);
+    let c = lib.ion(cid);
     let ms1_at = |rt: f64| ms1_at_for(ctx, c.precursor_mz, c.charge, rt);
     let need_pred_stats = (cfg.gate_min_score > 0.0
         && matches!(
@@ -11036,7 +11046,7 @@ fn eval_finish_from<S: Ms2Source + ?Sized>(
         is_padded,
         ..
     } = meta;
-    let c = lib.cand(cid);
+    let c = lib.ion(cid);
     let cst = ctx.contested.get(&cid).copied().unwrap_or_default();
     let contested_val = {
         let t = cst.won + cst.lost;
@@ -11062,7 +11072,9 @@ fn eval_finish_from<S: Ms2Source + ?Sized>(
             0.0
         }
     };
-    let (fmzs, fints, fnames) = lib.cand_frags(cid);
+    let (fmzs, fints, name_ids) = lib.cand_frags(cid);
+    name_ids.map_into(fs.name_ids, |n| n);
+    let fnames = &fs.name_ids[..];
     let skel_centre = match im0.apex_im.filter(|v| v.is_finite()) {
         Some(v) => v,
         None => im0.im_pred_cal.unwrap_or(f64::NAN),
@@ -11450,11 +11462,9 @@ fn eval_finish_from<S: Ms2Source + ?Sized>(
             };
             let cw_owned: q1frag::CandQ1;
             let cw: &q1frag::CandQ1 = if !ctx.frag_dict_has_over_u8 {
-                qc.frag_z.clear();
-                qc.frag_z.extend(
-                    fnm.iter()
-                        .map(|&n| ctx.frag_dict_charge.get(n as usize).copied().unwrap_or(1)),
-                );
+                fnm.map_into(qc.frag_z, |n| {
+                    ctx.frag_dict_charge.get(n as usize).copied().unwrap_or(1)
+                });
                 qc.cand_q1t.fill_from_charges(
                     qc.x.model,
                     c.precursor_mz,
@@ -11469,10 +11479,8 @@ fn eval_finish_from<S: Ms2Source + ?Sized>(
             } else {
                 let mzs: Vec<f64> = fm.iter().map(|&v| v as f64).collect();
                 let preds: Vec<f64> = fi.iter().map(|&v| v as f64).collect();
-                let zs: Vec<i32> = fnm
-                    .iter()
-                    .map(|&n| q1frag::frag_charge_of(lib.frag_name_str(n)))
-                    .collect();
+                let mut zs: Vec<i32> = Vec::new();
+                fnm.map_into(&mut zs, |n| q1frag::frag_charge_of(lib.frag_name_str(n)));
                 cw_owned = q1frag::CandQ1::new(
                     qc.x.model,
                     c.precursor_mz,
@@ -11862,6 +11870,7 @@ fn eval_candidate_into<S: Ms2Source + ?Sized>(
         count_prof: &mut sc.count_prof,
         peak_scratch: &mut sc.peak_scratch,
         im_pts: &mut sc.im_pts,
+        name_ids: &mut sc.name_ids,
         ms1_js: &mut sc.ms1_js,
         ms1_xic_bufs: &mut sc.ms1_xic_bufs,
         ms1_memo: &mut sc.ms1_memo,
@@ -11896,14 +11905,12 @@ fn prepare_q1_item<'h>(
 ) -> Q1BatchItem<'h> {
     let cfg = ctx.cfg;
     let lib = ctx.lib;
-    let c = lib.cand(meta.cid);
+    let c = lib.ion(meta.cid);
     let (fm, fi, fnm) = lib.cand_frags(meta.cid);
     let q1f_cand = if !ctx.frag_dict_has_over_u8 {
-        ws.frag_z.clear();
-        ws.frag_z.extend(
-            fnm.iter()
-                .map(|&n| ctx.frag_dict_charge.get(n as usize).copied().unwrap_or(1)),
-        );
+        fnm.map_into(&mut ws.frag_z, |n| {
+            ctx.frag_dict_charge.get(n as usize).copied().unwrap_or(1)
+        });
         q1frag::CandQ1::new_from_charges(
             x.model,
             c.precursor_mz,
@@ -11917,10 +11924,8 @@ fn prepare_q1_item<'h>(
     } else {
         let mzs: Vec<f64> = fm.iter().map(|&v| v as f64).collect();
         let preds: Vec<f64> = fi.iter().map(|&v| v as f64).collect();
-        let zs: Vec<i32> = fnm
-            .iter()
-            .map(|&n| q1frag::frag_charge_of(lib.frag_name_str(n)))
-            .collect();
+        let mut zs: Vec<i32> = Vec::new();
+        fnm.map_into(&mut zs, |n| q1frag::frag_charge_of(lib.frag_name_str(n)));
         q1frag::CandQ1::new(
             x.model,
             c.precursor_mz,
@@ -12089,7 +12094,7 @@ fn build_q1f_row(
                         x.model,
                         cand,
                         pm,
-                        ctx.lib.cand(cid).charge,
+                        ctx.lib.ion(cid).charge,
                         ctx.win.rt_cal[cid as usize],
                         fm,
                         dctx.step_mz,
@@ -12190,7 +12195,7 @@ fn flush_q1_microbatch<'h, S: Ms2Source + ?Sized>(
                 .is_some(),
             None => false,
         };
-        let c = ctx.lib.cand(it.meta.cid);
+        let c = ctx.lib.ion(it.meta.cid);
         let (mut row_apex_rt, mut row_apex_sum, mut row_ms1) =
             (it.meta.apex_rt, it.meta.apex_sum, it.meta.o_ms1);
         let mut moved_s = 0.0f64;
@@ -12316,6 +12321,7 @@ fn flush_q1_microbatch<'h, S: Ms2Source + ?Sized>(
             count_prof: &mut ws.cand.count_prof,
             peak_scratch: &mut ws.cand.peak_scratch,
             im_pts: &mut ws.cand.im_pts,
+            name_ids: &mut ws.cand.name_ids,
             ms1_js: &mut ws.cand.ms1_js,
             ms1_xic_bufs: &mut ws.cand.ms1_xic_bufs,
             ms1_memo: &mut ws.cand.ms1_memo,
@@ -12785,7 +12791,7 @@ pub fn run_with_runs_and_hash(
                     info!("extract: searching the library the orchestrator loaded for its runs");
                     lib
                 }
-                None => std::sync::Arc::new(Library::load_for_stage(
+                None => std::sync::Arc::new(Library::load_for_extract(
                     p.library_precursors,
                     p.library_fragments,
                     p.fragment_offset,
@@ -12812,6 +12818,8 @@ pub fn run_with_runs_and_hash(
         (load_indexed(), None)
     };
     let (lib, prebuilt_fidx, prebuilt_bins) = loaded?;
+    // Opened before the search, so a table that is gone fails here and not at the first rows.
+    let lib_cursor = lib.writer_cursor()?;
 
     let restrict: Option<CandMask> = match p.restrict_candidates {
         Some(path) => {
@@ -13584,6 +13592,7 @@ pub fn run_with_runs_and_hash(
     // rows resident (`EI-07`). `PsmStream` itself remains synchronous for `psms_stream_tests`.
     let stream_psms = !p.cfg.emit_demix_features;
     let mut psms = PsmStream::new(p.out_psms, false, lib.global_offset, has_im, hash_outputs);
+    psms.rows.lib_cursor = lib_cursor;
     let chrom_offset = lib.global_offset;
     let build_rt_scan = p.cfg.emit_demix_features || has_im;
 
@@ -14471,7 +14480,7 @@ pub fn run_with_runs_and_hash(
                     scans,
                     &rt_scan,
                     psms.rows.apex_rt[i],
-                    lib.cand(cid).precursor_mz,
+                    lib.ion(cid).precursor_mz,
                 ) {
                     by_scan.entry(si).or_default().push(cid);
                 }

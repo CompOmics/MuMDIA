@@ -2073,6 +2073,68 @@ fn zts01_ei02_catalog_stream_matches_full_ms2_run_bit_for_bit() {
         }
     }
 
+    // A library past the resident limit writes the same two tables, streamed, two-pass and demix.
+    let cfg = ExtractConfig {
+        gate_min_score: 0.0,
+        presence_min_coelution: 1,
+        presence_min_matched: 1,
+        min_matched_fraction: 0.0,
+        ..cfg
+    };
+    for (tag, cfg) in [
+        ("streamed", cfg.clone()),
+        (
+            "two_pass",
+            ExtractConfig {
+                peak_claim: PeakClaim::CoelutionWinner,
+                ..cfg.clone()
+            },
+        ),
+        (
+            "demix",
+            ExtractConfig {
+                emit_demix_features: true,
+                ..cfg.clone()
+            },
+        ),
+    ] {
+        let load = || SharedLibrary::load(&prec_path, &frag_path, &cfg).unwrap();
+        let (kept, dropped) = (load(), crate::index::drop_writer_cols(load));
+        assert!(dropped.lib.writer_cursor().unwrap().is_some());
+        let run = |library: &SharedLibrary, arm: &str| {
+            let (out_psms, out_chrom) = make_params(&format!("{tag}_{arm}"));
+            let (wp, _) = run_hashed_with_runs(
+                ExtractParams {
+                    ms2: &ms2_3d_path,
+                    library_precursors: &prec_path,
+                    library_fragments: &frag_path,
+                    run_windows: &win_3d_path,
+                    ms1: Some(&ms1_path),
+                    mass_cal: None,
+                    out_psms: &out_psms,
+                    out_chrom: &out_chrom,
+                    restrict_candidates: None,
+                    cfg: &cfg,
+                    config_hash: "test",
+                    fragment_offset: None,
+                    precursor_span: None,
+                    sibling_bands: 1,
+                    scans: None,
+                    rt_windows: None,
+                    chrom_im: false,
+                    trace_pad: None,
+                    retrace_skeleton: None,
+                    library: Some(library),
+                },
+                SharedRuns::default(),
+            )
+            .unwrap();
+            assert!(wp.rows > 0, "{tag}");
+            [out_psms, out_chrom].map(|p| std::fs::read(p).unwrap())
+        };
+        assert!(run(&kept, "kept") == run(&dropped, "dropped"), "{tag}");
+    }
+
     // Passing both ExtractParams::scans and SharedRuns must be refused.
     let (cp, cc) = make_params("conflict");
     let err = run_hashed_with_runs(

@@ -274,8 +274,35 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The fragment calibration of the pattern fit reads each fragment's m/z again.** With the
+  wider-tolerance re-read of the traces on (the default on spectra without 1/K0), the final
+  quantification pass had lost the fragment m/z, so `quant.pattern_frag_cal` corrected every
+  fragment as if it were at 600 m/z; with an explicit `trace_tol_scale` and
+  `trace_tol_min_snr = 0` it was not applied at all. Quantities change; identifications do not.
+- **Contextual rescoring features of grouped runs read the right rows.** With
+  `groups.window_groups > 1` and overlapping windows, rescore drops the losing duplicate of a
+  candidate that two bands hold. The columns the contextual feature families read (`frag_cosine`,
+  `log_apex_intensity` and four more) were loaded without those drops, so every row after the first
+  dropped one got its values from another row. Searches without window groups, or whose bands drop
+  nothing, are unchanged.
+
 ### Changed
 
+- **The in-memory library holds one byte per fragment name.** A library with at most 256
+  distinct fragment names stores each fragment's name id in one byte instead of two; a library
+  with more keeps two. The load never needs more memory than before to find out which it is, and
+  every output is byte-identical.
+- **Offsets of a library past 2^32 fragment rows cost 4 bytes instead of 8.** The per-candidate
+  fragment and peptidoform offsets of such a library, and the seed index's bin offsets, keep
+  their low 32 bits and the few places where the high word steps up. A smaller library's
+  offsets, and every output, are unchanged.
+- **Extract no longer holds the text of a very large library.** Past 50 million precursors, the
+  peptidoforms, proteins, base peptide ids and predicted retention times are validated at load
+  and then read again for the accepted rows as `psms_extracted` is written. This costs a second
+  decode of those four columns per extract; the memory freed goes to the automatic hit budget.
+  Smaller libraries are loaded as before, and every output is byte-identical.
 - **Retrace writes no temporary files.** The slots of a timsTOF frame that later isolation windows
   need were written to a `.mumdia_retrace_spill_*` directory beside the output and read back. They
   now stay in memory up to a budget (an eighth of the memory available per run chain, at most
@@ -324,15 +351,6 @@ than a number. Both are recorded in every run's `manifest.json`.
   (`GOMP_SPINCOUNT=2000`, unless `GOMP_SPINCOUNT` or `OMP_WAIT_POLICY` is set).
   On a 3.5-million-row pool the worker used 57% less CPU time and its training took 32% less
   time, with byte-identical scores.
-
-### Fixed
-
-- **Contextual rescoring features of grouped runs read the right rows.** With
-  `groups.window_groups > 1` and overlapping windows, rescore drops the losing duplicate of a
-  candidate that two bands hold. The columns the contextual feature families read (`frag_cosine`,
-  `log_apex_intensity` and four more) were loaded without those drops, so every row after the first
-  dropped one got its values from another row. Searches without window groups, or whose bands drop
-  nothing, are unchanged.
 
 ## [0.23.0] - 2026-12-27
 
