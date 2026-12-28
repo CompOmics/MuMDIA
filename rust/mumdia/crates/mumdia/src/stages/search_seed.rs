@@ -256,7 +256,8 @@ fn needs_global_index(
             .collect();
         let survey = window_survey(&ranges);
         if survey.widest.is_some()
-            && (survey.median <= wide_window || overlapping(&ranges, lib.n_candidates()))
+            && (survey.median <= wide_window
+                || overlapping(&ranges, lib.n_candidates(), BLOCK_MAX_COVERAGE))
         {
             return Ok(true);
         }
@@ -264,13 +265,17 @@ fn needs_global_index(
     Ok(false)
 }
 
-/// Whether the windows cover the library more than [`BLOCK_MAX_COVERAGE`] times.
-fn overlapping(ranges: &[(u32, u32)], n_candidates: usize) -> bool {
-    let covered: usize = ranges
+/// Whether the distinct windows (the 1/K0 slots of one m/z range count once) cover the library
+/// more than `max_coverage` times.
+fn overlapping(ranges: &[(u32, u32)], n_candidates: usize, max_coverage: usize) -> bool {
+    let mut distinct = ranges.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let covered: usize = distinct
         .iter()
         .map(|r| r.1.saturating_sub(r.0) as usize)
         .sum();
-    covered > BLOCK_MAX_COVERAGE.saturating_mul(n_candidates)
+    covered > max_coverage.saturating_mul(n_candidates)
 }
 
 /// Selected-peak byte budget for a streamed super-batch when a shared library is lent (`EI-09`).
@@ -314,6 +319,7 @@ struct StreamTuning {
     wide_window: usize,
     block_candidates: (usize, usize),
     block_min_scans: usize,
+    block_max_coverage: usize,
     /// Every window is searched in blocks and no whole-library index is ever built: the caller
     /// lent a library it loaded without one, and its memory plan counts none.
     blocks_only: bool,
@@ -329,6 +335,7 @@ impl StreamTuning {
         wide_window: WIDE_WINDOW_CANDIDATES,
         block_candidates: BLOCK_CANDIDATES,
         block_min_scans: BLOCK_MIN_SCANS,
+        block_max_coverage: BLOCK_MAX_COVERAGE,
         blocks_only: false,
     };
 
@@ -4135,22 +4142,19 @@ fn dispatch_fragindex_probe(
     let StreamTuning {
         wide_window,
         block_min_scans,
+        block_max_coverage,
         blocks_only,
         ..
     } = opts.tuning;
     let has_index = shared_fidx.is_some() || owned_fidx.is_some();
-    let overlapping = overlapping(&plan.ranges, lib.n_candidates());
+    let overlapping = overlapping(&plan.ranges, lib.n_candidates(), block_max_coverage);
     let in_blocks: Vec<bool> = plan
         .ranges
         .iter()
         .zip(&plan.group_vec)
         .map(|(&(lo, hi), ids)| {
             let width = hi.saturating_sub(lo) as usize;
-            let pays = if has_index {
-                ids.len() >= block_min_scans
-            } else {
-                !overlapping
-            };
+            let pays = !overlapping && (!has_index || ids.len() >= block_min_scans);
             width > 0 && (blocks_only || (width > wide_window && pays))
         })
         .collect();
@@ -8336,14 +8340,18 @@ mod streaming_and_local_tests {
     /// the selected peaks held one scan at a time or all at once.
     fn block_tunings(widest_only: usize) -> Vec<StreamTuning> {
         let mut v = Vec::new();
-        for block_candidates in [(1, 1), (7, 7), super::BLOCK_CANDIDATES] {
+        // 12 scans a window: with an index, some batches go to blocks and some to the index.
+        for (block_candidates, block_min_scans) in
+            [((1, 1), 0), ((7, 7), 12), (super::BLOCK_CANDIDATES, 0)]
+        {
             for wide_window in [0, widest_only] {
                 for peak_budget_shared in [1, usize::MAX] {
                     v.push(StreamTuning {
                         wide_window,
                         block_candidates,
                         peak_budget_shared,
-                        block_min_scans: 0,
+                        block_min_scans,
+                        block_max_coverage: usize::MAX,
                         ..StreamTuning::DEFAULT
                     });
                 }
@@ -8566,8 +8574,13 @@ mod streaming_and_local_tests {
         assert!(needs(&[&wide, &narrow], 20));
         assert!(needs(&[&wide], 60));
         assert!(needs(&[&wide], 100), "library below the threshold");
-        let scanning = table("s.parquet", &[(400.0, 480.0); 6]);
+        let scans: Vec<(f64, f64)> = (0..6)
+            .map(|i| (400.0 + i as f64, 490.0 + i as f64))
+            .collect();
+        let scanning = table("s.parquet", &scans);
         assert!(needs(&[&scanning], 20), "heavily overlapping windows");
+        let slots = table("i.parquet", &[(400.0, 480.0); 6]);
+        assert!(!needs(&[&slots], 20), "one window in six 1/K0 slots");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
