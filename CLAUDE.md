@@ -84,8 +84,8 @@ imported library ---------------------------------+       |
 mzML or vendor file -> convert -------------------+       v
         (optional: prescan, per-run tag pruning    |
          of modform hypotheses for a PTM search)   |
-                                    library iRT re-prediction (DeepLC >= 4.6.0
-                                    base model, default; 4.6.0 in env spec) or optional fine-tune
+                                    library iRT re-prediction (DeepLC >= 4.6.1
+                                    base model, default; 4.6.1 in env spec) or optional fine-tune
                                                            |
                                                            v
                                       rt-im-train -> extract -> features
@@ -378,9 +378,9 @@ section 16). It was off in 0.15.0 (+26% precursors at 200 pg and +19% at 1 ng wi
 is restored for memory in the first pass, now with `convert.tdf_min_points = "auto"`; the second pass
 runs without it on diaPASEF. See "The diaPASEF default" under "diaPASEF (timsTOF)".
 
-DeepLC 4.6.0 or newer is required wherever DeepLC runs (`predict-frag` in FASTA mode, the
-optional fine-tune, the per-run calibration; 4.6.0 since 2026-12-29, for
-`LatentIRLSCalibration` and the retrained 4.6.0 base model): `mumdia doctor` fails on an
+DeepLC 4.6.1 or newer is required wherever DeepLC runs (`predict-frag` in FASTA mode, the
+optional fine-tune, the per-run calibration; 4.6.1 since 2026-12-29, for
+`LatentIRLSCalibration` and the 4.5.x default model that 4.6.1 restored): `mumdia doctor` fails on an
 older one, `sidecar::require_deeplc_version` refuses to launch either worker, and both
 worker scripts repeat the check (`mumdia_core::constants::MIN_DEEPLC_VERSION` is the single
 Rust constant). The default retention-time workflow is prediction plus per-run LOESS
@@ -388,14 +388,15 @@ calibration with `finetune_deeplc = false`, and that default is only sound on a 
 that does not memorise its anchors (4.0.0a2 did).
 
 `rt_im_train.multihead_calibration` (default: automatic) is the fourth RT lever, the
-reason the floor reached 4.4.0 (now 4.6.0), and since 2026-09-11 the default. `deeplc.predict` returns ONE of the base model's 6,543
+reason the floor reached 4.4.0 (now 4.6.1), and since 2026-09-11 the default. `deeplc.predict` returns ONE of the base model's 6,543
 LC-setup heads, the one its `DEFAULT_TASK_NAME` names, on that setup's own gradient. The
 per-run LOESS then maps that column onto observed RT, and a smooth increasing curve can
 stretch and bend the axis but cannot reorder two peptides, so that setup's elution order
 survives into the result. Different chromatography reorders peptides, which is what the
 multitask model exists to represent. When enabled, the worker fits DeepLC 4.6.0's
 `LatentIRLSCalibration` over the shared 64-dimensional trunk projection against this run's
-confident seed PSMs instead of fine-tuning, adapting the ordering directly in latent space.
+confident seed PSMs instead of fine-tuning, adapting the ordering directly in latent space,
+or `MultiHeadRidgeCalibration` over 80 heads when the anchors come from a bootstrap search.
 
 Left unset it is AUTOMATIC, and the scope matters: 80 heads when a DeepLC interpreter is
 available and the run's retention times are DeepLC's already (imported library under
