@@ -641,7 +641,7 @@ def _deeplc_version():
     return raw, tuple(parts + [0] * (3 - len(parts)))
 
 
-def _deeplc_or_skip(minimum=(4, 6, 0)):
+def _deeplc_or_skip(minimum=(4, 6, 1)):
     """Skip unless DeepLC >= `minimum` is installed for this interpreter."""
     raw, version = _deeplc_version()
     if version < minimum:
@@ -649,9 +649,9 @@ def _deeplc_or_skip(minimum=(4, 6, 0)):
 
 
 # The projection cache reads DeepLC's factored prediction matrix (`deeplc._factored`,
-# `_model_ops.supports_factored`), which DeepLC added in 4.5.0; 4.6.0 is the engine's floor
+# `_model_ops.supports_factored`), which DeepLC added in 4.5.0; 4.6.1 is the engine's floor
 # since 2026-12-29 (for `LatentIRLSCalibration`) and the version CI pins.
-PROJECTION_CACHE_DEEPLC = (4, 6, 0)
+PROJECTION_CACHE_DEEPLC = (4, 6, 1)
 
 
 def _write_shard_fixture(work, n_base=260):
@@ -962,14 +962,14 @@ def test_a_damaged_projection_cache_entry_falls_back_and_is_set_aside(tmp_path):
 
 
 def test_a_deeplc_below_the_floor_is_refused_before_anything_runs(tmp_path):
-    """4.6.0 is the engine's floor since 2026-12-29 (`MIN_DEEPLC_VERSION`), and both
+    """4.6.1 is the engine's floor since 2026-12-29 (`MIN_DEEPLC_VERSION`), and both
     workers repeat it: an older DeepLC exits non-zero naming the floor, before any output
     is written. This runs where an older DeepLC is installed (the 4.5.x and earlier
-    environments that predate the floor); CI pins 4.6.0 and skips it. The projection
+    environments that predate the floor); CI pins 4.6.1 and skips it. The projection
     cache's own fallback, for a later DeepLC that moves the private API it reads, is no
     longer reachable with a released version and so has no test of its own."""
     raw, version = _deeplc_version()
-    if version >= (4, 6, 0):
+    if version >= (4, 6, 1):
         pytest.skip("DeepLC {} meets the floor".format(raw))
     if version < (4, 1, 1):
         pytest.skip("DeepLC {} does not import the workers' dependencies".format(raw))
@@ -979,7 +979,7 @@ def test_a_deeplc_below_the_floor_is_refused_before_anything_runs(tmp_path):
                                     str(out), "--no-finetune", "--threads", "1",
                                     env={"MUMDIA_DEEPLC_THREAD_CAP": "0"}, timeout=600)
     assert rc != 0, stdout
-    assert "older than the required 4.6.0" in (stdout + stderr), stdout + stderr
+    assert "older than the required 4.6.1" in (stdout + stderr), stdout + stderr
     assert not out.exists()
 
 
@@ -1610,7 +1610,7 @@ def test_damaged_projection_cache_and_inprocess_hit_without_deeplc(
 
     fake_deeplc = types.ModuleType("deeplc")
     fake_deeplc.__path__ = []
-    fake_deeplc.__version__ = "4.6.0-fake"
+    fake_deeplc.__version__ = "4.6.1-fake"
     fake_deeplc.predict = _fake_predict
     fake_model_ops = types.ModuleType("deeplc._model_ops")
     fake_model_ops.supports_factored = lambda model: True
@@ -2341,7 +2341,7 @@ def test_deeplc_worker_pins_env_and_interop_on_fake_deeplc(tmp_path, monkeypatch
     )
     fake_deeplc = types.ModuleType("deeplc")
     fake_deeplc.__path__ = []
-    fake_deeplc.__version__ = "4.6.0"
+    fake_deeplc.__version__ = "4.6.1"
     fake_deeplc.predict = lambda seqs, model=None: np.array(
         [[1.0, 3.0], [2.0, 6.0]][:len(seqs)], dtype=np.float64
     )
@@ -2409,7 +2409,7 @@ def test_fit_multihead_fits_the_requested_calibration_and_records_it(monkeypatch
 
     fake_deeplc = types.ModuleType("deeplc")
     fake_deeplc.__path__ = []
-    fake_deeplc.__version__ = "4.6.0"
+    fake_deeplc.__version__ = "4.6.1"
     fake_deeplc.calibrate = _fake_calibrate
     fake_cal_mod = types.ModuleType("deeplc.calibration")
     fake_cal_mod.LatentIRLSCalibration = LatentIRLSCalibration

@@ -1,4 +1,4 @@
-"""Transfer-learn (fine-tune) multitask DeepLC (4.6.0 or newer) on this run's confident seed
+"""Transfer-learn (fine-tune) multitask DeepLC (4.6.1 or newer) on this run's confident seed
 PSMs, then predict RT for all target peptidoforms. Unlike predict_and_calibrate
 (a post-hoc calibration curve), finetune adapts the model weights to this run's
 chromatography.

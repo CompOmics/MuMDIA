@@ -276,13 +276,15 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ### Changed
 
-- **DeepLC 4.6.0 is pinned across all shipped environments and becomes the engine floor
-  (`MIN_DEEPLC_VERSION = (4, 6, 0)`), and per-run base-model RT calibration now uses
+- **DeepLC 4.6.1 is pinned across all shipped environments and becomes the engine floor
+  (`MIN_DEEPLC_VERSION = (4, 6, 1)`), and per-run base-model RT calibration now uses
   DeepLC 4.6.0's `LatentIRLSCalibration` (`scripts/deeplc_finetune.py`,
   `env/console-requirements.txt`, `env/docker-deeplc.yml`, `env/mumdia-deeplc.yml`).**
   `LatentIRLSCalibration` anchors on the best-correlating pretrained setup and fits an
   L1-reweighted (IRLS) ridge residual directly in the shared 64-dimensional trunk
-  projection, paired with DeepLC 4.6.0's retrained default model. Any positive
+  projection. DeepLC 4.6.0 is refused: its retrained default model had a 3 to 36 % higher
+  median retention-time error than the one of 4.5.x on 17 datasets under the same
+  calibration, and 4.6.1 has the 4.5.x model as its default again. Any positive
   `rt_im_train.multihead_calibration` switches the calibration on.
 - **On the anchors of a bootstrap search (`rt_im_train.multihead_anchors`) the calibration
   stays `MultiHeadRidgeCalibration`,** over the number of heads

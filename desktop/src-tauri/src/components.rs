@@ -64,7 +64,7 @@ pub struct Status {
     /// Packages this application pins exactly whose installed version differs, as
     /// `name installed -> pinned`, and packages pinned to a source URL (`name @ url`) that
     /// were installed from another one, as `name <installed commit> -> <pinned commit>`. Non-empty means the environment is not `complete`:
-    /// the engine refuses a DeepLC below its floor (4.6.0 since 2026-12-29), so an
+    /// the engine refuses a DeepLC below its floor (4.6.1 since 2026-12-29), so an
     /// environment installed by an older release would import cleanly and then fail
     /// every search that needs DeepLC. Installing again upgrades it in place.
     pub outdated: Vec<String>,

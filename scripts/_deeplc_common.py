@@ -22,8 +22,9 @@ import sys
 # `mumdia doctor` cannot see a version that changes under its feet. The base-model
 # calibration is only sound from 4.1.1 on (4.0.0a2 memorised anchors: in-sample 15.9 s
 # against held-out 195 s residuals), the projection cache needs the factored prediction
-# matrix of 4.5.0, and the per-run calibration uses `LatentIRLSCalibration` added in 4.6.0.
-MIN_DEEPLC = (4, 6, 0)
+# matrix of 4.5.0, and the per-run calibration uses `LatentIRLSCalibration` added in 4.6.0,
+# whose own default model was less accurate than the one 4.5.x and 4.6.1 have.
+MIN_DEEPLC = (4, 6, 1)
 
 # A bracketed modification, and the dash of a terminal group with it: `[Acetyl]-PEPK` strips
 # to `PEPK`. Without the dash the stripped base was `-PEPK`, which is not a standard

@@ -108,14 +108,14 @@ identification count is not evidence for the other two
 Outside Docker, the sidecars need a conda environment, then a check:
 
 ```bash
-conda env create -f env/mumdia-deeplc.yml     # DeepLC (>= 4.6.0), IM2Deep, MS2PIP, and nn_torch
+conda env create -f env/mumdia-deeplc.yml     # DeepLC (>= 4.6.1), IM2Deep, MS2PIP, and nn_torch
 conda env create -f env/mumdia-peptdeep.yml   # AlphaPeptDeep (recommended for diaPASEF)
 conda env create -f env/mumdia-rescore.yml    # optional: mokapot rescorer
 mumdia doctor --config configs/examples/diann-library.json
 ```
 
 `doctor` resolves every interpreter as a run would, reports the versions it found and exits
-non-zero if the configuration cannot run. DeepLC 4.6.0 or newer is required.
+non-zero if the configuration cannot run. DeepLC 4.6.1 or newer is required.
 
 ## Quickstart
 

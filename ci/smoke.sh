@@ -1797,7 +1797,7 @@ PYEOF
 #     The stub stands in for `deeplc_finetune.py` under the same positional contract: it
 #     copies each `lib_in` to its `lib_out` (so every retention time is the library's own),
 #     writes the `<lib_out>.summary.json` the engine reads, and appends one JSON line per call
-#     to `MUMDIA_STUB_DEEPLC_LOG`. A `deeplc-4.6.0.dist-info` on `PYTHONPATH` answers the
+#     to `MUMDIA_STUB_DEEPLC_LOG`. A `deeplc-4.6.1.dist-info` on `PYTHONPATH` answers the
 #     engine's version check. What is asserted is the calls and the files, not retention
 #     times.
 echo "=== smoke: DeepLC branch selection with a stub worker"
@@ -1809,12 +1809,12 @@ mkdir -p "$stub"
 stub_env=$("$PY" - "$stub" <<'PYEOF'
 import json, os, sys
 root = os.path.abspath(sys.argv[1])
-site = os.path.join(root, "site", "deeplc-4.6.0.dist-info")
+site = os.path.join(root, "site", "deeplc-4.6.1.dist-info")
 scripts = os.path.join(root, "scripts")
 os.makedirs(site)
 os.makedirs(scripts)
 with open(os.path.join(site, "METADATA"), "w", encoding="utf-8") as fh:
-    fh.write("Metadata-Version: 2.1\nName: deeplc\nVersion: 4.6.0\n")
+    fh.write("Metadata-Version: 2.1\nName: deeplc\nVersion: 4.6.1\n")
 STUB = r'''"""Stand-in for deeplc_finetune.py in ci/smoke.sh (arm 5c). No DeepLC, no torch."""
 import json, os, shutil, sys
 import pyarrow.parquet as pq

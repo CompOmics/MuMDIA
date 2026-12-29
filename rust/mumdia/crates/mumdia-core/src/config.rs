@@ -2319,7 +2319,7 @@ pub struct RtImTrainConfig {
     /// Base model only: a fine-tune has no factored head and ignores it.
     ///
     /// Needs DeepLC 4.5.0 or newer, which added the factored prediction matrix it reads (the
-    /// engine's floor is 4.6.0 since 2026-12-29). A later release that moves that private
+    /// engine's floor is 4.6.1 since 2026-12-29). A later release that moves that private
     /// API makes the worker record why in the summary, write nothing and predict exactly as
     /// without it; it warns only when the directory was named explicitly, since `"auto"`
     /// asks for the cache wherever it is available.
