@@ -887,6 +887,7 @@ fn bootstrap_and_refit(
         anchors_path,
         library,
         p.mh_heads,
+        true,
         q,
         cfg.rt_im_train.window_holdout_frac,
         p.threads,

@@ -2383,8 +2383,8 @@ def test_deeplc_worker_pins_env_and_interop_on_fake_deeplc(tmp_path, monkeypatch
     assert calls["interop"] == 2
 
 
-def test_fit_multihead_uses_latent_irls_calibration_and_records_it(monkeypatch):
-    """`fit_multihead` instantiates DeepLC 4.6.0's `LatentIRLSCalibration` and records it."""
+def test_fit_multihead_fits_the_requested_calibration_and_records_it(monkeypatch):
+    """`fit_multihead` fits `LatentIRLSCalibration`, or the ridge under `--calibration ridge`."""
     import contextlib
     import types
 
@@ -2396,6 +2396,10 @@ def test_fit_multihead_uses_latent_irls_calibration_and_records_it(monkeypatch):
             self._head_idx = [1692]
             self.n_distinct = 1234
             self.is_fitted = True
+
+    class MultiHeadRidgeCalibration:
+        def __init__(self, n_heads, min_distinct):
+            self.n_heads, self.min_distinct = n_heads, min_distinct
 
     def _fake_calibrate(psm_list_reference=None, calibration=None, model=None):
         seen["ref"] = psm_list_reference
@@ -2409,6 +2413,7 @@ def test_fit_multihead_uses_latent_irls_calibration_and_records_it(monkeypatch):
     fake_deeplc.calibrate = _fake_calibrate
     fake_cal_mod = types.ModuleType("deeplc.calibration")
     fake_cal_mod.LatentIRLSCalibration = LatentIRLSCalibration
+    fake_cal_mod.MultiHeadRidgeCalibration = MultiHeadRidgeCalibration
     monkeypatch.setitem(sys.modules, "deeplc", fake_deeplc)
     monkeypatch.setitem(sys.modules, "deeplc.calibration", fake_cal_mod)
 
@@ -2420,7 +2425,7 @@ def test_fit_multihead_uses_latent_irls_calibration_and_records_it(monkeypatch):
     exec(compile(_module_source(["fit_multihead", "multihead_record"]),
                  "deeplc_finetune.py", "exec"), ns)  # noqa: S102
 
-    args = types.SimpleNamespace(multihead=80)
+    args = types.SimpleNamespace(multihead=80, calibration="latent")
     cal = ns["fit_multihead"](args, ["a", "b", "c"], model="fake-model")
     assert isinstance(cal, LatentIRLSCalibration)
     assert seen["calibration"] is cal
@@ -2435,6 +2440,12 @@ def test_fit_multihead_uses_latent_irls_calibration_and_records_it(monkeypatch):
     assert rec["ridge_alpha"] is None
     assert rec["heads_requested"] == 80
     assert rec["anchors"] == 3
+
+    args.calibration = "ridge"
+    cal = ns["fit_multihead"](args, ["a", "b", "c"], model="fake-model")
+    assert isinstance(cal, MultiHeadRidgeCalibration)
+    assert (cal.n_heads, cal.min_distinct) == (80, 10)
+    assert ns["multihead_record"](cal, 80, 3)["calibration"] == "MultiHeadRidgeCalibration"
 
 
 def test_forward_timer_keeps_one_start_time_per_thread():

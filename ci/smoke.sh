@@ -1821,7 +1821,7 @@ import pyarrow.parquet as pq
 
 VALUED = {"--multihead", "--q-train", "--window-holdout-frac", "--threads",
           "--predict-threads", "--shards", "--projection-cache", "--bands", "--epochs",
-          "--patience", "--batch", "--seed"}
+          "--patience", "--batch", "--seed", "--calibration"}
 pos, opts, argv, i = [], {}, sys.argv[1:], 0
 while i < len(argv):
     a = argv[i]
@@ -1844,6 +1844,7 @@ mode = ("multihead" if "--multihead" in opts else
         "repredict" if "--no-finetune" in opts else "finetune")
 with open(os.environ["MUMDIA_STUB_DEEPLC_LOG"], "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"mode": mode, "bands": "--bands" in opts, "seed": seed,
+                         "calibration": opts.get("--calibration", "latent"),
                          "pairs": pairs,
                          "projection_cache": opts.get("--projection-cache"),
                          "projection_default": "--projection-cache-default" in opts}) + "\n")
@@ -2140,6 +2141,9 @@ for name, out in (("boot", stub / "boot/a"), ("boot_run", stub / "boot_run"),
         fail("%s: the seed-anchored fit wrote %r" % (name, c[0]["pairs"][0][1]))
     if not same(c[1]["seed"], out / "rt_bootstrap/search_anchors.parquet"):
         fail("%s: the refit read %r, not the search anchors" % (name, c[1]["seed"]))
+    if [x["calibration"] for x in c] != ["latent", "ridge"]:
+        fail("%s: calibrations %r, not latent on the seed and ridge on the search anchors"
+             % (name, [x["calibration"] for x in c]))
     if not same(c[1]["pairs"][0][0], c[0]["pairs"][0][0]):
         fail("%s: the refit re-predicted %r, not the base library" % (name, c[1]["pairs"][0][0]))
     if not same(c[1]["pairs"][0][1], out / LIB):

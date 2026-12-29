@@ -386,7 +386,7 @@ def build_reference(args):
 
 
 def fit_multihead(args, ref_psms, model=None):
-    """Fit DeepLC's `LatentIRLSCalibration` of the base model against this run.
+    """Fit DeepLC's calibration of the base model against this run.
 
     `deeplc.predict` returns ONE of the model's 6,543 LC-setup heads, the one named by
     `DEFAULT_TASK_NAME`, on that setup's own gradient. Calibrating it with a smooth
@@ -401,17 +401,29 @@ def fit_multihead(args, ref_psms, model=None):
     It stays close to the pretrained setup unless the reference supports moving away from it,
     resists misidentified anchor outliers, and falls back to the stage-1 line only below 15
     distinct reference peptidoforms (the engine never calibrates on fewer than 50).
-    """
-    from deeplc.calibration import LatentIRLSCalibration
 
-    cal = LatentIRLSCalibration()
-    print(f"latent-IRLS calibration: fitting against {len(ref_psms)} anchors", flush=True)
+    `--calibration ridge` fits `MultiHeadRidgeCalibration` over the `--multihead` best heads
+    instead. The engine asks for it on the anchors of a bootstrap search, which hold few
+    misidentifications: there it gave the lower held-out 95th percentile error, which is what
+    the RT window is sized from, on 10 of 11 datasets (docs/08_rt_im_train.md section 4d).
+    `min_distinct` keeps the head combination on a small reference, where DeepLC's default
+    of 200 would fall back to a straight line on one head.
+    """
+    from deeplc.calibration import LatentIRLSCalibration, MultiHeadRidgeCalibration
+
+    if args.calibration == "ridge":
+        name = "multi-head ridge"
+        cal = MultiHeadRidgeCalibration(n_heads=args.multihead, min_distinct=10)
+    else:
+        name = "latent-IRLS"
+        cal = LatentIRLSCalibration()
+    print(f"{name} calibration: fitting against {len(ref_psms)} anchors", flush=True)
     t0 = time.time()
     with quiet_deeplc_progress():
         cal = deeplc.calibrate(psm_list_reference=ref_psms, calibration=cal, model=model)
     n_distinct = getattr(cal, "n_distinct", None)
     detail = f", {n_distinct} distinct" if n_distinct is not None else ""
-    print(f"latent-IRLS calibration: best head {getattr(cal, 'selected_model_head', '?')}"
+    print(f"{name} calibration: best head {getattr(cal, 'selected_model_head', '?')}"
           f"{detail}, {time.time() - t0:.1f}s", flush=True)
     return cal
 
@@ -486,13 +498,17 @@ def main():
                          "(the rule is duplicated in rt_im_train.rs is_holdout; keep in sync)")
     ap.add_argument("--multihead", type=int, default=0, metavar="N",
                     help="instead of fine-tuning, calibrate the base model against the run's "
-                         "confident seed PSMs with DeepLC's LatentIRLSCalibration "
-                         "(DeepLC >= 4.6.0). 0 (default) is off; any positive N enables "
-                         "calibration (kept as an integer for compatibility with "
-                         "rt_im_train.multihead_calibration). The engine's LOESS cannot "
+                         "confident anchors (see --calibration). 0 (default) is off; any "
+                         "positive N enables it, and N is the number of heads --calibration "
+                         "ridge combines. The engine's LOESS cannot "
                          "reorder peptides, so a single head fixes the gradient but keeps "
                          "that setup's elution order; this adapts the ordering in the "
                          "shared latent projection.")
+    ap.add_argument("--calibration", choices=("latent", "ridge"), default="latent",
+                    help="with --multihead: latent (default) fits LatentIRLSCalibration, "
+                         "which tolerates misidentified anchors; ridge fits "
+                         "MultiHeadRidgeCalibration, which the engine uses on the anchors of "
+                         "a bootstrap search")
     ap.add_argument("--no-finetune", action="store_true",
                     help="skip the transfer learning and predict every peptidoform with the "
                          "DeepLC base model; seed_psms is ignored (pass '-'). The engine uses "

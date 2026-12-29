@@ -1847,7 +1847,9 @@ pub fn run_deeplc_finetune(
 /// The fine-tune worker in its third mode: same positional contract, same reference
 /// (the confident seed PSMs), but instead of transfer-learning it fits DeepLC 4.6.0's
 /// `LatentIRLSCalibration` over the base model's shared trunk projection and writes the
-/// calibrated retention times into the library. See
+/// calibrated retention times into the library. `search_anchors` says that `seed` holds the
+/// anchors of a bootstrap search: those have few misidentifications, and the worker then
+/// fits `MultiHeadRidgeCalibration` over `n_heads` heads (`--calibration ridge`). See
 /// `RtImTrainConfig::multihead_calibration` for why one head plus a monotone curve is not
 /// the same thing. Positional contract:
 /// `deeplc_finetune.py <lib_in> <seed> <lib_out> --multihead <n_heads>`. `threads` sizes
@@ -1861,6 +1863,7 @@ pub fn run_deeplc_multihead(
     seed: &str,
     lib_out: &str,
     n_heads: usize,
+    search_anchors: bool,
     q_train: f64,
     window_holdout_frac: f64,
     threads: usize,
@@ -1873,6 +1876,7 @@ pub fn run_deeplc_multihead(
         seed,
         lib_out,
         n_heads,
+        search_anchors,
         q_train,
         threads,
         shards,
@@ -1897,6 +1901,9 @@ pub fn run_deeplc_multihead(
         "--predict-threads",
         &th,
     ];
+    if search_anchors {
+        args.extend_from_slice(&["--calibration", "ridge"]);
+    }
     let sh = shards.to_string();
     push_shards(&mut args, shards, &sh);
     push_projection_cache(&mut args, projection_cache);

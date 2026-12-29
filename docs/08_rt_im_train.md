@@ -578,6 +578,32 @@ orchestrators and the `library_irt` predicate cannot disagree about whether it r
 `model_identities.rt_predictor` records what actually happened (`multihead-80` against
 `deeplc-4.4.0-base`).
 
+#### Which calibration: latent on seed anchors, ridge on search anchors (2026-12-29)
+
+The worker has two calibrations of the same base model (`--calibration`):
+`LatentIRLSCalibration`, fitted under an absolute-error loss, and
+`MultiHeadRidgeCalibration` over the best 80 heads. The engine uses the first on the seed's
+anchors and the second on the anchors of a bootstrap search (section 4f), because the two
+anchor sets differ in how many misidentifications they hold. Held-out error in seconds,
+median / 95th percentile, on the same anchors and the DeepLC 4.5 weights, the ridge run in
+DeepLC 4.5.0 and the latent calibration in 4.6.0 (six datasets fitted on both kinds of anchors):
+
+| dataset | seed anchors, ridge | seed anchors, latent | search anchors, ridge | search anchors, latent |
+|---|---|---|---|---|
+| Astral single-cell HeLa | 1.64 / 5.34 | **0.95 / 3.40** | **0.73 / 2.74** | 0.87 / 3.20 |
+| Astral 250 pg yeast, 5 min | 1.68 / 5.58 | **1.31 / 4.52** | **1.17 / 3.96** | 1.17 / 4.16 |
+| Astral 250 pg HeLa | 3.31 / 16.95 | **2.37 / 13.97** | **1.57 / 7.09** | 1.96 / 9.61 |
+| Astral 50 ng, 15 min | 2.48 / 17.70 | **1.75 / 13.64** | 1.75 / **8.20** | **1.65** / 11.44 |
+| Astral phosphopeptides, 2 Th | 4.17 / 15.38 | **2.70 / 10.57** | **2.40 / 9.02** | 2.58 / 10.33 |
+| Astral 50 ng, 5 min | 1.20 / 12.67 | **0.89 / 10.28** | 0.89 / **3.97** | **0.83** / 7.95 |
+
+Seed anchors are scored on a second run's peptides that the fit did not see, since some of
+the run's own anchors are wrong; search anchors by 5-fold cross-validation split on the
+stripped sequence. Over all datasets tried, the latent calibration had the lower median and
+95th percentile on seed anchors in 12 of 12, and the ridge the lower 95th percentile, which
+is what the RT window is sized from, on search anchors in 10 of 11. This measures
+retention-time error of one fit per dataset, not identifications.
+
 #### Sharing the adapted library across an experiment (2026-09-14)
 
 `experiment.rt_library_scope` governs multi-head as well as the fine-tune since

@@ -283,8 +283,13 @@ than a number. Both are recorded in every run's `manifest.json`.
   `LatentIRLSCalibration` anchors on the best-correlating pretrained setup and fits an
   L1-reweighted (IRLS) ridge residual directly in the shared 64-dimensional trunk
   projection, paired with DeepLC 4.6.0's retrained default model. Any positive
-  `rt_im_train.multihead_calibration` switches the calibration on; the number no longer sets
-  a head count.
+  `rt_im_train.multihead_calibration` switches the calibration on.
+- **On the anchors of a bootstrap search (`rt_im_train.multihead_anchors`) the calibration
+  stays `MultiHeadRidgeCalibration`,** over the number of heads
+  `rt_im_train.multihead_calibration` gives. Those anchors hold few misidentifications, and
+  the ridge had the lower held-out 95th percentile error on 10 of 11 datasets; on seed
+  anchors `LatentIRLSCalibration` had it on 12 of 12 (docs/08 section 4d). The
+  `calibration` field of the library's `.summary.json` names the one that ran.
 
 ## [0.24.0] - 2026-12-29
 
