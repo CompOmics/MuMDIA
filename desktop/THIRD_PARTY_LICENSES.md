@@ -147,7 +147,7 @@ Licence identifiers by crate count:
 | `fallible-streaming-iterator` | 0.1.9 | MIT/Apache-2.0 | `Apache-2.0` | [https://github.com/sfackler/fallible-streaming-iterator](https://github.com/sfackler/fallible-streaming-iterator) |
 | `fastrand` | 2.5.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/smol-rs/fastrand](https://github.com/smol-rs/fastrand) |
 | `fdeflate` | 0.3.7 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/image-rs/fdeflate](https://github.com/image-rs/fdeflate) |
-| `field-offset` | 0.3.6 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/Diggsey/rust-field-offset](https://github.com/Diggsey/rust-field-offset) |
+| `field-offset` | 0.3.8 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/Diggsey/rust-field-offset](https://github.com/Diggsey/rust-field-offset) |
 | `find-msvc-tools` | 0.1.11 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/cc-rs](https://github.com/rust-lang/cc-rs) |
 | `flate2` | 1.1.10 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/flate2-rs](https://github.com/rust-lang/flate2-rs) |
 | `fnv` | 1.0.7 | Apache-2.0 / MIT | `Apache-2.0` | [https://github.com/servo/rust-fnv](https://github.com/servo/rust-fnv) |
@@ -862,7 +862,7 @@ Notices recovered for 315 of 445 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2016 The fallible-streaming-iterator Developers
 
-**field-offset 0.3.6**
+**field-offset 0.3.8**
 
 - Copyright (c) 2016-2021 Diggory Blake, and other contributors.
 
