@@ -128,7 +128,9 @@ class PredictTimers:
       (`deeplc._model_ops._length_buckets`) and batch encoding
       (`DeepLCDataset.encode_batch`). Only the outermost of nested calls is timed.
     - forward: the model's forward calls, from a forward pre-hook and a forward hook on
-      the module, synchronised first when the output is on a GPU.
+      the module, synchronised first when the output is on a GPU. DeepLC 4.6.0 runs CPU
+      batches in several threads at once, so each thread keeps its own start time and the
+      total is the sum over threads, which can exceed the wall time.
 
     The wrappers call the original functions with the same arguments and the hooks return
     nothing, so the numbers they time are unchanged. These are private DeepLC names
@@ -142,7 +144,8 @@ class PredictTimers:
         self.have_featurisation = False
         self.have_forward = False
         self._depth = 0
-        self._t_forward = None
+        self._local = threading.local()
+        self._lock = threading.Lock()
 
     def _timed(self, func):
         timers = self
@@ -161,15 +164,17 @@ class PredictTimers:
         return wrapped
 
     def _pre_forward(self, module, args):
-        self._t_forward = time.perf_counter()
+        self._local.t_forward = time.perf_counter()
 
     def _post_forward(self, module, args, output):
-        if self._t_forward is None:
+        t0 = getattr(self._local, "t_forward", None)
+        if t0 is None:
             return
         if getattr(output, "is_cuda", False):
             torch.cuda.synchronize()
-        self.forward += time.perf_counter() - self._t_forward
-        self._t_forward = None
+        self._local.t_forward = None
+        with self._lock:
+            self.forward += time.perf_counter() - t0
 
     @contextlib.contextmanager
     def install(self, model):

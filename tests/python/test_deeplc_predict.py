@@ -2435,3 +2435,38 @@ def test_fit_multihead_uses_latent_irls_calibration_and_records_it(monkeypatch):
     assert rec["ridge_alpha"] is None
     assert rec["heads_requested"] == 80
     assert rec["anchors"] == 3
+
+
+def test_forward_timer_keeps_one_start_time_per_thread():
+    """DeepLC 4.6.0 runs CPU batches in several threads at once. With one start time shared by
+    all of them, the first call to finish cleared it for the others, whose time was lost or
+    whose hook raised a TypeError that stopped the search."""
+    import contextlib
+    import threading
+    import time
+    import types
+
+    source = (SCRIPTS / "deeplc_finetune.py").read_text(encoding="utf-8")
+    node = next(n for n in ast.parse(source).body
+                if isinstance(n, ast.ClassDef) and n.name == "PredictTimers")
+    ns = {"contextlib": contextlib, "threading": threading, "time": time}
+    exec(ast.get_source_segment(source, node), ns)  # noqa: S102 - the worker's own source
+    timers = ns["PredictTimers"]()
+    overlap, errors = threading.Barrier(4), []
+
+    def forward():
+        try:
+            timers._pre_forward(None, ())
+            overlap.wait(timeout=30)   # every call has started before any ends
+            time.sleep(0.05)
+            timers._post_forward(None, (), types.SimpleNamespace())
+        except Exception as e:  # noqa: BLE001 - reported by the assertion below
+            errors.append(repr(e))
+
+    threads = [threading.Thread(target=forward) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert timers.forward >= 4 * 0.05
