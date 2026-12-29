@@ -274,36 +274,58 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-29
+
+A minor release about speed and memory that also corrects quantification. Training the
+neural-network rescorer on the CPU takes less time, and searches against very large libraries need
+much less memory. With the same settings, threads and hardware, identifications are
+the same as with 0.23.0, except in runs searched in overlapping window groups, whose rescoring
+features are corrected. Quantities of experiments with several runs on data without ion mobility
+change, because the correction of fragment intensities now uses each fragment's own m/z; the
+change is a bug fix and not a gain in accuracy, so do not mix quantities from 0.23.0 and 0.24.0 in
+one comparison. Quantities of single runs, diaPASEF and ZT Scan searches do not change. No
+configuration key is added or removed.
+
 ### Fixed
 
-- **The fragment calibration of the pattern fit reads each fragment's m/z again.** With the
+- **The fragment calibration of the pattern fit reads each fragment's m/z again (#496).** With the
   wider-tolerance re-read of the traces on (the default on spectra without 1/K0), the final
   quantification pass had lost the fragment m/z, so `quant.pattern_frag_cal` corrected every
   fragment as if it were at 600 m/z; with an explicit `trace_tol_scale` and
-  `trace_tol_min_snr = 0` it was not applied at all. Quantities change; identifications do not.
-- **Contextual rescoring features of grouped runs read the right rows.** With
+  `trace_tol_min_snr = 0` it was not applied at all. Quantities of a multi-run search on spectra
+  without 1/K0 change; identifications do not. The fix does not make quantities more accurate: on
+  four known-ratio sets (one seed) the median absolute log2 error moved by at most 0.2% in either
+  direction, and its mean over the species rose by 0.4% on all four, for a reason not yet known.
+- **Contextual rescoring features of grouped runs read the right rows (#495).** With
   `groups.window_groups > 1` and overlapping windows, rescore drops the losing duplicate of a
   candidate that two bands hold. The columns the contextual feature families read (`frag_cosine`,
   `log_apex_intensity` and four more) were loaded without those drops, so every row after the first
   dropped one got its values from another row. Searches without window groups, or whose bands drop
   nothing, are unchanged.
+- **Shadow demotion no longer runs out of memory on a very large library table (#493).** A Parquet
+  table with an offset index was given a newly parsed footer for every span read from it, so a
+  fragment table of thousands of row groups, as `mumdia sub-library` writes for a large library,
+  held thousands of copies. The footer is now parsed once per file and shared, and the fragments
+  are read by at most eight readers. Outputs are byte-identical.
+- **The desktop application no longer depends on a withdrawn crate.** `field-offset` 0.3.6, which the
+  Linux toolkit of the desktop application uses, was withdrawn by its author and is updated to 0.3.8.
 
 ### Changed
 
-- **The in-memory library holds one byte per fragment name.** A library with at most 256
+- **The in-memory library holds one byte per fragment name (#500).** A library with at most 256
   distinct fragment names stores each fragment's name id in one byte instead of two; a library
   with more keeps two. The load never needs more memory than before to find out which it is, and
   every output is byte-identical.
-- **Offsets of a library past 2^32 fragment rows cost 4 bytes instead of 8.** The per-candidate
+- **Offsets of a library past 2^32 fragment rows cost 4 bytes instead of 8 (#500).** The per-candidate
   fragment and peptidoform offsets of such a library, and the seed index's bin offsets, keep
   their low 32 bits and the few places where the high word steps up. A smaller library's
   offsets, and every output, are unchanged.
-- **Extract no longer holds the text of a very large library.** Past 50 million precursors, the
+- **Extract no longer holds the text of a very large library (#500).** Past 50 million precursors, the
   peptidoforms, proteins, base peptide ids and predicted retention times are validated at load
   and then read again for the accepted rows as `psms_extracted` is written. This costs a second
   decode of those four columns per extract; the memory freed goes to the automatic hit budget.
   Smaller libraries are loaded as before, and every output is byte-identical.
-- **Retrace writes no temporary files.** The slots of a timsTOF frame that later isolation windows
+- **Retrace writes no temporary files (#497).** The slots of a timsTOF frame that later isolation windows
   need were written to a `.mumdia_retrace_spill_*` directory beside the output and read back. They
   now stay in memory up to a budget (an eighth of the memory available per run chain, at most
   2 GiB), and beyond it the frame is decoded again from the `.d`, for the slot needed only. The
@@ -311,15 +333,15 @@ than a number. Both are recorded in every run's `manifest.json`.
   the codec pool already bounds them over the process, and the MS1 frames are held in slabs of up to
   4 GiB instead of 1 GiB where more than 16 GiB of memory is available per chain. Outputs are
   byte-identical; retrace may hold up to 5 GiB more per chain on a large machine.
-- **The `retrace: done` log line gives the milliseconds of each phase**, the readers and the memory
+- **The `retrace: done` log line gives the milliseconds of each phase (#497)**, the readers and the memory
   budget of the parked slots.
 - **Quantification no longer loads a run's MS2 peaks to re-read traces at the wider fragment
-  tolerance.** The step behind `quant.trace_tol_scale` (on by default in a 3D `run-experiment`)
+  tolerance (#498).** The step behind `quant.trace_tol_scale` (on by default in a 3D `run-experiment`)
   held every MS2 peak of every run being quantified, which on dense runs set the peak memory of
   the whole search. It now streams the spectra table and keeps only the intensities it finds.
   Quantities are bit-identical at any thread count. The step no longer logs the MS2 decode
   (`spectra: decoded MS2`, `mem: ms2 scans`).
-- **Extract's fragment-peak matches stay bounded on large-memory hosts.** Under the default
+- **Extract's fragment-peak matches stay bounded on large-memory hosts (#501).** Under the default
   `extract.memory_budget_gib = "auto"` the matches held at once were bounded by 0.7 of the
   machine's memory, which on a large host bound nothing: probing runs on every thread, the flush
   on one driver, and the finished matches of nearly a whole batch of windows waited for it. The
@@ -333,11 +355,12 @@ than a number. Both are recorded in every run's `manifest.json`.
   any hit budget. A search whose batches pass the automatic budget now walks some windows' peaks
   more than once. Against a library of 309 million precursors the stage's peak memory fell from
   428 to 82 GiB and its time from 17 to 9 minutes; an ordinary diaPASEF run did not change.
-- `search-seed` searches isolation windows of more than 524,288 candidates in blocks of
-  candidates on every thread, instead of one window at a time over one index, and
+- **Wide isolation windows are searched in blocks of candidates (#499).** `search-seed` searches
+  windows of more than 524,288 candidates in blocks on every thread, instead of one window at a
+  time over one index, and
   `run-experiment` then builds no whole-library index. Non-specific searches of hundreds of
   millions of precursors need less time and memory; the output is byte-identical (docs/07).
-- **Contextual rescoring features are computed run by run.** The cross-charge, cross-mod and local
+- **Contextual rescoring features are computed run by run (#495).** The cross-charge, cross-mod and local
   crowding families only compare rows of one run, but rescore loaded the metadata, helper columns
   and MS2 summaries of every run at once and grouped them on one thread. It now computes up to
   eight runs at a time (16 million rows together, or one larger run), reads the MS2 intensities one
@@ -345,12 +368,14 @@ than a number. Both are recorded in every run's `manifest.json`.
   bit for bit. `rescore.context_cross_run` (off by default) still needs the metadata of the whole
   pool. Under `rescore.strict` with a sidecar classifier the columns are released once the handoff
   is written instead of staying in the engine while the worker trains.
-- **Faster `nn_torch` training on the CPU, with identical scores.** The worker draws the
+- **Faster `nn_torch` training on the CPU, with identical scores (#494).** The worker draws the
   dropout masks ahead of the training step on a helper thread (torch 2.7 and newer draw them
   on one thread, about half of a step), and limits how long idle OpenMP threads busy-wait
   (`GOMP_SPINCOUNT=2000`, unless `GOMP_SPINCOUNT` or `OMP_WAIT_POLICY` is set).
   On a 3.5-million-row pool the worker used 57% less CPU time and its training took 32% less
-  time, with byte-identical scores.
+  time, with byte-identical scores. With every change of this release together, five whole
+  searches (four diaPASEF, one Orbitrap Astral; each alone on its host, one run per version) used
+  16-32% less CPU time and 9-16% less wall time than 0.23.0, with byte-identical scored tables.
 
 ## [0.23.0] - 2026-12-27
 

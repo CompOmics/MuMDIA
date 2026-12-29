@@ -423,9 +423,8 @@ What scales with cost: pooled rescoring measured 0.834 ms/PSM on the streaming
 backend, linear in PSM count. Two matrices with two widths -- the Python worker's
 is `n_psms * n_features * 4` bytes (f32), while the Rust `feats` the stage builds
 is a flat f32 `FeatureMatrix`, so the same `n_psms * n_features * 4`, and
-`native_tda` holds one standardised training copy on top of it, peaking at
-`1 + (folds - 1) / folds` -- 1.67x at the default 3 folds, and never above 2x
-however many folds are configured. The stage logs the figure before allocating, and
+`native_tda` fits its folds on that matrix without a standardised training copy, so
+it peaks at the matrix itself whatever the folds (since 0.23.0; 1.67x at 3 folds before). The stage logs the figure before allocating, and
 `rescore.max_feature_matrix_gib` makes exceeding a ceiling an error at startup. Unset it is
 `"auto"` (since 2026-12-06): the ceiling is the memory the process can count on, so only a
 matrix that cannot fit by itself is refused, and nothing is refused without a memory

@@ -497,7 +497,7 @@ fine-tuning also is not guaranteed deterministic.
   least 0.5; 2 below it and for a library of more than 100 M precursors or a non-specific digest,
   i.e. immunopeptidomics; resolved before hashing, and a search that resolves to 1 keeps the
   hash of 1; 2 in 0.14.0 and 0.15.1) with the support gate kept in the first pass;
-  `rt_im_train.fallback_windows = auto` (`library` on 1/K0, `unbounded` without), with half the
+  `rt_im_train.fallback_windows = auto` (`library`, on every instrument since 0.23.0), with half the
   default windows in flight on such a run; `mbr.second_pass_gate_support_min` unset = 0 (no
   support gate in the second pass); `convert.tdf_ms1_denoise` false; `extract.prec_tol_ppm`
   unset = 10 ppm (3 without 1/K0; resolved before hashing when every input is a diaPASEF `.d`,
@@ -662,16 +662,16 @@ fine-tuning also is not guaranteed deterministic.
   backend. Two feature matrices, one width: the Python worker's is
   `n_psms x n_features x 4` bytes (f32), and the Rust `FeatureMatrix` that
   `rescore` builds (`rescoring.rs`) is flat f32 as well, so the same
-  `n_psms x n_features x 4`. `native_tda` fits its folds one at a time and holds
-  one standardised copy of the training slice, so its peak is
-  `1 + (folds - 1) / folds` times the matrix: 1.67x at the default 3 folds, 1.80x
-  at 5, and never above 2x. `rescore.max_feature_matrix_gib` and
+  `n_psms x n_features x 4`. `native_tda` fits its folds on the feature matrix
+  without a standardised training copy, so its peak is the matrix itself whatever
+  the folds (since 0.23.0; 1.67x at 3 folds before). `rescore.max_feature_matrix_gib` and
   `extract.memory_budget_gib` both default to `"auto"` since 0.16.0 (`0` or
   `null` disables): rescore's ceiling is checked against that layout from the
   parquet footers and the selected feature count before allocation (docs/29 #11),
   refusing a matrix larger than the memory the process can count on rather than
   taking an OS kill hours in (and serialising as `0.0` in the canonical config
-  so hashes do not move); extract's `"auto"` budgets 0.7 of countable memory
+  so hashes do not move); extract's `"auto"` budgets 0.7 of countable memory,
+  of which the matches get at most 16 GiB per process since 0.24.0
   (warning only; an explicit number refuses). Without a readable host memory
   figure, `"auto"` is off.
 - `experiment.parallel_runs = "auto"` is memory-sized on Linux and (since
