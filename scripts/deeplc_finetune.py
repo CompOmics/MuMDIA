@@ -1,4 +1,4 @@
-"""Transfer-learn (fine-tune) multitask DeepLC (4.5.0 or newer) on this run's confident seed
+"""Transfer-learn (fine-tune) multitask DeepLC (4.6.0 or newer) on this run's confident seed
 PSMs, then predict RT for all target peptidoforms. Unlike predict_and_calibrate
 (a post-hoc calibration curve), finetune adapts the model weights to this run's
 chromatography.
@@ -381,40 +381,33 @@ def build_reference(args):
 
 
 def fit_multihead(args, ref_psms, model=None):
-    """Fit a multi-head ridge calibration of the base model against this run.
+    """Fit DeepLC's `LatentIRLSCalibration` of the base model against this run.
 
     `deeplc.predict` returns ONE of the model's 6,543 LC-setup heads, the one named by
     `DEFAULT_TASK_NAME`, on that setup's own gradient. Calibrating it with a smooth
     increasing curve, which is what the engine's LOESS does, can stretch and bend the axis
     but cannot reorder two peptides, and different chromatography reorders peptides. So the
     ordering of one arbitrary setup survives into the result no matter how good the curve
-    is. `MultiHeadRidgeCalibration` ranks every head against this run's own anchors,
-    spline-calibrates the best ones and ridge-combines them, so the ordering is assembled
-    from the setups that actually resemble the run. It never fits more head weights than
-    half the reference, so a small anchor set degrades to fewer heads rather than
-    overfitting.
+    is.
 
-    DeepLC 4.5.1 replaces the combination with a straight line on the best head below
-    `min_distinct` (default 200) distinct reference peptidoforms. On held-out anchors of a bulk
-    seed that line was 2.5-4x worse in median error than the combination at every size from 15
-    to 199, so the combination is kept down to 10; the engine never calibrates on fewer than 50.
+    DeepLC 4.6.0's `LatentIRLSCalibration` maps the best-correlating pretrained setup onto
+    observed retention times and regresses the residual directly on the shared 64-dimensional
+    trunk projection under an absolute-error (IRLS) loss with a GCV-selected ridge penalty.
+    It stays close to the pretrained setup unless the reference supports moving away from it,
+    resists misidentified anchor outliers, and falls back to the stage-1 line only below 15
+    distinct reference peptidoforms (the engine never calibrates on fewer than 50).
     """
-    import inspect
+    from deeplc.calibration import LatentIRLSCalibration
 
-    from deeplc.calibration import MultiHeadRidgeCalibration
-
-    kw = ({"min_distinct": 10}
-          if "min_distinct" in inspect.signature(MultiHeadRidgeCalibration).parameters else {})
-    cal = MultiHeadRidgeCalibration(n_heads=args.multihead, **kw)
-    print(f"multi-head calibration: fitting up to {args.multihead} heads against "
-          f"{len(ref_psms)} anchors", flush=True)
+    cal = LatentIRLSCalibration()
+    print(f"latent-IRLS calibration: fitting against {len(ref_psms)} anchors", flush=True)
     t0 = time.time()
     with quiet_deeplc_progress():
         cal = deeplc.calibrate(psm_list_reference=ref_psms, calibration=cal, model=model)
-    idx = getattr(cal, "_head_idx", None)
-    n_fitted = 0 if idx is None else len(idx)
-    print(f"multi-head calibration: {n_fitted} heads combined, best head "
-          f"{getattr(cal, 'selected_model_head', '?')}, {time.time() - t0:.1f}s", flush=True)
+    n_distinct = getattr(cal, "n_distinct", None)
+    detail = f", {n_distinct} distinct" if n_distinct is not None else ""
+    print(f"latent-IRLS calibration: best head {getattr(cal, 'selected_model_head', '?')}"
+          f"{detail}, {time.time() - t0:.1f}s", flush=True)
     return cal
 
 
@@ -488,11 +481,13 @@ def main():
                          "(the rule is duplicated in rt_im_train.rs is_holdout; keep in sync)")
     ap.add_argument("--multihead", type=int, default=0, metavar="N",
                     help="instead of fine-tuning, calibrate the base model against the run's "
-                         "confident seed PSMs with MultiHeadRidgeCalibration over its N "
-                         "best-correlating LC-setup heads (DeepLC >= 4.5.0). 0 (default) is "
-                         "off. The engine's LOESS cannot reorder peptides, so a single head "
-                         "fixes the gradient but keeps that setup's elution order; this "
-                         "assembles the order from the setups that resemble the run.")
+                         "confident seed PSMs with DeepLC's LatentIRLSCalibration "
+                         "(DeepLC >= 4.6.0). 0 (default) is off; any positive N enables "
+                         "calibration (kept as an integer for compatibility with "
+                         "rt_im_train.multihead_calibration). The engine's LOESS cannot "
+                         "reorder peptides, so a single head fixes the gradient but keeps "
+                         "that setup's elution order; this adapts the ordering in the "
+                         "shared latent projection.")
     ap.add_argument("--no-finetune", action="store_true",
                     help="skip the transfer learning and predict every peptidoform with the "
                          "DeepLC base model; seed_psms is ignored (pass '-'). The engine uses "
@@ -707,7 +702,7 @@ def main():
         args.shards, predict_threads, n_uniq, chunk, predict_device == "cuda",
         ram_bytes=ram_bytes)
     which = (
-        f"the base model calibrated over {args.multihead} heads"
+        f"the base model calibrated with {type(calibration).__name__}"
         if calibration is not None
         else "the DeepLC base model"
         if ft_model is None
@@ -883,21 +878,23 @@ def main():
 
 
 def multihead_record(calibration, requested, anchors, output_range=None):
-    """What the multi-head fit chose, so two runs can be compared head for head.
+    """What the base-model calibration chose, so two runs can be compared.
 
     A thread-count or version change moves the reference predictions in the last bits, and
-    the survey's validation asks whether the selected heads stayed the same. The ridge alpha
-    and the output-range guard's record (`guard_output_range`: how many predictions were
-    clamped and their fraction) show an unstable fit, which the alpha alone does not. None of
-    these are read back by the engine.
+    the survey's validation asks whether the selected head stayed the same. The output-range
+    guard's record (`guard_output_range`: how many predictions were clamped and their
+    fraction) shows an unstable fit. None of these are read back by the engine.
     """
     idx = getattr(calibration, "_head_idx", None)
     ridge = getattr(calibration, "_ridge", None)
     alpha = getattr(ridge, "alpha_", None)
     best = getattr(calibration, "selected_model_head", None)
+    n_distinct = getattr(calibration, "n_distinct", None)
     return {
+        "calibration": type(calibration).__name__,
         "heads_requested": int(requested),
         "anchors": int(anchors),
+        "n_distinct": None if n_distinct is None else int(n_distinct),
         "heads": None if idx is None else [int(h) for h in idx],
         "best_head": None if best is None else int(best),
         "ridge_alpha": None if alpha is None else float(alpha),

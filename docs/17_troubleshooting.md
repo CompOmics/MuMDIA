@@ -205,10 +205,10 @@ config when the machine has several candidate environments.
 **Symptom.** `doctor` is green but a DeepLC run's retention-time windows look
 wrong.
 
-**Cause and fix.** Check the DeepLC version `doctor` prints. Below 4.5.0 it fails,
+**Cause and fix.** Check the DeepLC version `doctor` prints. Below 4.6.0 it fails,
 because the 4.0.0a2 multitask preview overfits per-run fine-tuning badly enough to
-invert RT-model rankings (see the retention-time section below), and 4.4.x lacks what
-the default projection cache reads. That is a different result, not a slower one.
+invert RT-model rankings (see the retention-time section below), 4.4.x lacks what
+the default projection cache reads, and 4.5.x lacks `LatentIRLSCalibration`. That is a different result, not a slower one.
 
 ## No fallback outside rescore
 

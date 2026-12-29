@@ -43,7 +43,7 @@ block, as before.
 | `rust/mumdia/crates/mumdia/src/stages/rt_bootstrap.rs` | `rt_im_train.multihead_anchors` (section 4f): the `auto` decision on the seed anchor count, the bootstrap search of the adapting run, the search-anchor table writer, and the refit of the multi-head calibration with its fallback. |
 | `rust/mumdia/crates/mumdia/src/stages/q1cal.rs` | `rt_im_train.q1_calibrate` (section 4h): the Q1 sweep, the seed fragments' Q1 profiles, the isotope-envelope transmission model, its fit and the `q1_calibration` block of `cal.json`. |
 | `rust/mumdia/crates/mumdia/src/sidecar.rs` | `run_deeplc_finetune` (sidecar.rs:110-155): the file-contract client that invokes the fine-tune worker. |
-| `scripts/deeplc_finetune.py` | The fine-tune worker: transfer-learns DeepLC (4.5.0 or newer; older versions are refused) on the seed and writes a new library parquet with replaced `predicted_irt`. |
+| `scripts/deeplc_finetune.py` | The DeepLC calibration / fine-tune worker (DeepLC 4.6.0 or newer; older versions are refused): calibrates the base model with `LatentIRLSCalibration` (default) or transfer-learns on the seed and writes a new library parquet with replaced `predicted_irt`. |
 | `rust/mumdia/crates/mumdia-core/src/config.rs` | `RtImTrainConfig` (config.rs:447-512), `CalibrationMethod` enum (config.rs:56-61), and the load-time validation that rejects `calibration_method=none` (config.rs:1336-1342). |
 | `rust/mumdia/crates/mumdia-core/src/schema.rs` | `artifact::RUN_WINDOWS = ("run_windows", 1)` (schema.rs:16). |
 
@@ -401,7 +401,7 @@ worker is `deeplc_finetune.py --no-finetune` (docs/13), so every row is predicte
 decoy gets its own) and rows with non-standard residues keep the imported value, exactly as
 under a fine-tune. Both label populations must move to the new scale together: a table whose
 targets carry DeepLC values and whose decoys keep the imported iRT is not exchangeable and
-its decoy-based q is invalid. This is the reason the engine has a DeepLC floor (4.5.0 today): the default path calibrates
+its decoy-based q is invalid. This is the reason the engine has a DeepLC floor (4.6.0 today): the default path calibrates
 base-model predictions and 4.0.0a2's base model memorised anchors.
 
 HYE B01 (`LFQ_Orbitrap_AIF_Condition_B_Sample_Alpha_01`, 10.9M-row imported library, fast

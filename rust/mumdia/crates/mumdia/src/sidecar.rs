@@ -1845,9 +1845,9 @@ pub fn run_deeplc_finetune(
 /// Multi-head calibration of the library's `predicted_irt` against this run's anchors.
 ///
 /// The fine-tune worker in its third mode: same positional contract, same reference
-/// (the confident seed PSMs), but instead of transfer-learning it fits
-/// `MultiHeadRidgeCalibration` over the base model's best-correlating LC-setup heads and
-/// writes the calibrated retention times into the library. See
+/// (the confident seed PSMs), but instead of transfer-learning it fits DeepLC 4.6.0's
+/// `LatentIRLSCalibration` over the base model's shared trunk projection and writes the
+/// calibrated retention times into the library. See
 /// `RtImTrainConfig::multihead_calibration` for why one head plus a monotone curve is not
 /// the same thing. Positional contract:
 /// `deeplc_finetune.py <lib_in> <seed> <lib_out> --multihead <n_heads>`. `threads` sizes

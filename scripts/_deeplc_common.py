@@ -21,9 +21,9 @@ import sys
 # The engine's floor (`mumdia_core::constants::MIN_DEEPLC_VERSION`), repeated here because
 # `mumdia doctor` cannot see a version that changes under its feet. The base-model
 # calibration is only sound from 4.1.1 on (4.0.0a2 memorised anchors: in-sample 15.9 s
-# against held-out 195 s residuals), the multi-head calibration needs 4.4.0, and the
-# projection cache, on by default, the factored prediction matrix of 4.5.0.
-MIN_DEEPLC = (4, 5, 0)
+# against held-out 195 s residuals), the projection cache needs the factored prediction
+# matrix of 4.5.0, and the per-run calibration uses `LatentIRLSCalibration` added in 4.6.0.
+MIN_DEEPLC = (4, 6, 0)
 
 # A bracketed modification, and the dash of a terminal group with it: `[Acetyl]-PEPK` strips
 # to `PEPK`. Without the dash the stripped base was `-PEPK`, which is not a standard

@@ -34,7 +34,10 @@ pub fn strip_decoy_prefix(s: &str) -> &str {
 /// by default since then, which reads the factored prediction matrix (`deeplc._factored`)
 /// that 4.5.0 added; on 4.4.x the default cache did nothing. Measured before the floor
 /// moved in docs/08 section 4e.
-pub const MIN_DEEPLC_VERSION: (u32, u32, u32) = (4, 5, 0);
+///
+/// Raised from 4.5.0 to 4.6.0 on 2026-12-29 for `deeplc.calibration.LatentIRLSCalibration`
+/// (the default low-rank calibration added in 4.6.0) and the retrained 4.6.0 base model.
+pub const MIN_DEEPLC_VERSION: (u32, u32, u32) = (4, 6, 0);
 
 /// Oldest IM2Deep the engine accepts, as (major, minor, patch). 2.x provides the
 /// `im2deep.predict` and `im2deep.ccs2im` calls `scripts/im2deep_worker.py` makes; 1.x had a
@@ -291,8 +294,10 @@ mod version_tests {
         assert!(parse_version3("4.1.1").unwrap() < MIN_DEEPLC_VERSION);
         assert!(parse_version3("4.3.0").unwrap() < MIN_DEEPLC_VERSION);
         assert!(parse_version3("4.4.0").unwrap() < MIN_DEEPLC_VERSION);
-        assert!(parse_version3("4.5.0").unwrap() >= MIN_DEEPLC_VERSION);
-        assert!(parse_version3("4.5.1").unwrap() >= MIN_DEEPLC_VERSION);
+        assert!(parse_version3("4.5.0").unwrap() < MIN_DEEPLC_VERSION);
+        assert!(parse_version3("4.5.1").unwrap() < MIN_DEEPLC_VERSION);
+        assert!(parse_version3("4.6.0").unwrap() >= MIN_DEEPLC_VERSION);
+        assert!(parse_version3("4.6.1").unwrap() >= MIN_DEEPLC_VERSION);
         assert!(parse_version3("1.1.0").unwrap() < MIN_IM2DEEP_VERSION);
         assert!(parse_version3("2.0.0").unwrap() >= MIN_IM2DEEP_VERSION);
         assert!(parse_version3("2.0.2").unwrap() >= MIN_IM2DEEP_VERSION);

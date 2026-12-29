@@ -274,6 +274,18 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- **DeepLC 4.6.0 is pinned across all shipped environments and becomes the engine floor
+  (`MIN_DEEPLC_VERSION = (4, 6, 0)`), and per-run base-model RT calibration now uses
+  DeepLC 4.6.0's `LatentIRLSCalibration` (`scripts/deeplc_finetune.py`,
+  `env/console-requirements.txt`, `env/docker-deeplc.yml`, `env/mumdia-deeplc.yml`).**
+  `LatentIRLSCalibration` anchors on the best-correlating pretrained setup and fits an
+  L1-reweighted (IRLS) ridge residual directly in the shared 64-dimensional trunk
+  projection, paired with DeepLC 4.6.0's retrained default model. Any positive
+  `rt_im_train.multihead_calibration` switches the calibration on; the number no longer sets
+  a head count.
+
 ## [0.24.0] - 2026-12-29
 
 A minor release about speed and memory that also corrects quantification. Training the

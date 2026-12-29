@@ -913,14 +913,22 @@ mod tests {
 
     #[test]
     fn a_version_floor_is_judged_the_same_way_everywhere() {
-        let floor = (4, 5, 0);
+        let floor = (4, 6, 0);
+        assert_eq!(
+            judge_version(Some("4.6.1".into()), floor),
+            FloorCheck::Met("4.6.1".into())
+        );
+        assert_eq!(
+            judge_version(Some("4.6.0".into()), floor),
+            FloorCheck::Met("4.6.0".into())
+        );
         assert_eq!(
             judge_version(Some("4.5.1".into()), floor),
-            FloorCheck::Met("4.5.1".into())
+            FloorCheck::TooOld("4.5.1".into())
         );
         assert_eq!(
             judge_version(Some("4.5.0".into()), floor),
-            FloorCheck::Met("4.5.0".into())
+            FloorCheck::TooOld("4.5.0".into())
         );
         assert_eq!(
             judge_version(Some("4.4.0".into()), floor),
@@ -931,7 +939,7 @@ mod tests {
             FloorCheck::TooOld("4.0.0a2".into())
         );
         assert_eq!(judge_version(None, floor), FloorCheck::Unknown);
-        assert_eq!(fmt_version(floor), "4.5.0");
+        assert_eq!(fmt_version(floor), "4.6.0");
         // DeepLC and IM2Deep have a floor; every other role reports none.
         for role in ALL_ROLES {
             match (role, role.version_floor()) {
