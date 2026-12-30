@@ -286,11 +286,14 @@ than a number. Both are recorded in every run's `manifest.json`.
   median retention-time error than the one of 4.5.x on 17 datasets under the same
   calibration, and 4.6.1 has the 4.5.x model as its default again. Any positive
   `rt_im_train.multihead_calibration` switches the calibration on.
-- **On the anchors of a bootstrap search (`rt_im_train.multihead_anchors`) the calibration
+- **On a run with a bootstrap search (`rt_im_train.multihead_anchors`) the calibration
   stays `MultiHeadRidgeCalibration`,** over the number of heads
-  `rt_im_train.multihead_calibration` gives. Those anchors hold few misidentifications, and
+  `rt_im_train.multihead_calibration` gives, both for the library that is searched and for the
+  refit on the anchors of that search. Those anchors hold few misidentifications, and
   the ridge had the lower held-out 95th percentile error on 10 of 11 datasets; on seed
-  anchors `LatentIRLSCalibration` had it on 12 of 12 (docs/08 section 4d). The
+  anchors `LatentIRLSCalibration` had it on 12 of 12 (docs/08 section 4d). The first
+  fit is a ridge as well because, on runs with 65 to 83 seed anchors, the search on the latent
+  calibration found no peptide at 1 % and the refit never ran. The
   `calibration` field of the library's `.summary.json` names the one that ran.
 
 ## [0.24.0] - 2026-12-29

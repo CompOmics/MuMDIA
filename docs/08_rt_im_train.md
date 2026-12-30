@@ -578,13 +578,13 @@ orchestrators and the `library_irt` predicate cannot disagree about whether it r
 `model_identities.rt_predictor` records what actually happened (`multihead-80` against
 `deeplc-4.4.0-base`).
 
-#### Which calibration: latent on seed anchors, ridge on search anchors (2026-12-29)
+#### Which calibration: latent without a bootstrap search, ridge with one (2026-12-30)
 
 The worker has two calibrations of the same base model (`--calibration`):
 `LatentIRLSCalibration`, fitted under an absolute-error loss, and
-`MultiHeadRidgeCalibration` over the best 80 heads. The engine uses the first on the seed's
-anchors and the second on the anchors of a bootstrap search (section 4f), because the two
-anchor sets differ in how many misidentifications they hold. Held-out error in seconds,
+`MultiHeadRidgeCalibration` over the best 80 heads. The engine uses the first on a run
+calibrated on its seed anchors alone and the second on a run with a bootstrap search
+(section 4f), because the two anchor sets differ in how many misidentifications they hold. Held-out error in seconds,
 median / 95th percentile, on the same anchors and the DeepLC 4.5 weights, the ridge run in
 DeepLC 4.5.0 and the latent calibration in 4.6.0 (six datasets fitted on both kinds of anchors):
 
@@ -603,6 +603,13 @@ stripped sequence. Over all datasets tried, the latent calibration had the lower
 95th percentile on seed anchors in 12 of 12, and the ridge the lower 95th percentile, which
 is what the RT window is sized from, on search anchors in 10 of 11. This measures
 retention-time error of one fit per dataset, not identifications.
+
+A run with a bootstrap search uses the ridge for its first fit too, the one on seed anchors
+that the bootstrap search runs on, although the table favours the latent calibration there.
+On four low-input and single-cell searches with 65 to 83 seed anchors, the bootstrap search
+on the latent calibration found no peptide at 1%, so the run kept that first calibration;
+on the ridge it found 233 to 3,177 peptides and the refit ran. Those four searches lost 2.8 to
+9.5% of their precursors per run with the latent first fit (one seed each).
 
 #### Sharing the adapted library across an experiment (2026-09-14)
 

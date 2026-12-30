@@ -436,7 +436,9 @@ pub fn adapt_rt_library(p: AdaptParams) -> Result<Adapted> {
             seed,
             &seed_lib,
             mh_heads,
-            false,
+            // Ridge when a bootstrap search follows: on 65 to 83 seed anchors the search on
+            // the latent calibration found no peptide at 1% and the refit never ran.
+            search,
             plan.q_train,
             cfg.rt_im_train.window_holdout_frac,
             threads,
