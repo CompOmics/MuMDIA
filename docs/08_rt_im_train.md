@@ -607,9 +607,13 @@ retention-time error of one fit per dataset, not identifications.
 A run with a bootstrap search uses the ridge for its first fit too, the one on seed anchors
 that the bootstrap search runs on, although the table favours the latent calibration there.
 On four low-input and single-cell searches with 65 to 83 seed anchors, the bootstrap search
-on the latent calibration found no peptide at 1%, so the run kept that first calibration;
-on the ridge it found 233 to 3,177 peptides and the refit ran. Those four searches lost 2.8 to
-9.5% of their precursors per run with the latent first fit (one seed each).
+on the latent calibration found no peptide at 1%, so the run kept that first calibration and
+lost 2.8 to 9.5% of its precursors per run against v0.24.0 (one seed each), where the search
+on the ridge of DeepLC 4.5.0 found 233 to 3,177 peptides. The ridge alone does not guarantee
+the refit: on one of the four, the search on the ridge of DeepLC 4.6.1, whose splines place
+their knots at quantiles, found none either. The rescorer needs a feature that separates
+targets from decoys at 1% in every fold, and on so few identifications a small change of the
+retention times decides whether one does.
 
 #### Sharing the adapted library across an experiment (2026-09-14)
 

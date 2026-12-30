@@ -291,9 +291,7 @@ than a number. Both are recorded in every run's `manifest.json`.
   `rt_im_train.multihead_calibration` gives, both for the library that is searched and for the
   refit on the anchors of that search. Those anchors hold few misidentifications, and
   the ridge had the lower held-out 95th percentile error on 10 of 11 datasets; on seed
-  anchors `LatentIRLSCalibration` had it on 12 of 12 (docs/08 section 4d). The first
-  fit is a ridge as well because, on runs with 65 to 83 seed anchors, the search on the latent
-  calibration found no peptide at 1 % and the refit never ran. The
+  anchors `LatentIRLSCalibration` had it on 12 of 12 (docs/08 section 4d). The
   `calibration` field of the library's `.summary.json` names the one that ran.
 
 ## [0.24.0] - 2026-12-29
