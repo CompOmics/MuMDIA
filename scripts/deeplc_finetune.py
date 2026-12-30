@@ -403,10 +403,9 @@ def fit_multihead(args, ref_psms, model=None):
     distinct reference peptidoforms (the engine never calibrates on fewer than 50).
 
     `--calibration ridge` fits `MultiHeadRidgeCalibration` over the `--multihead` best heads
-    instead. The engine asks for it on a run with a bootstrap search, for the library that is
-    searched and for the refit on the anchors found, which hold few misidentifications: there
-    it gave the lower held-out 95th percentile error, which is what the RT window is sized
-    from, on 10 of 11 datasets (docs/08_rt_im_train.md section 4d).
+    instead. The engine asks for it on the anchors of a bootstrap search, which hold few
+    misidentifications: there it gave the lower held-out 95th percentile error, which is what
+    the RT window is sized from, on 10 of 11 datasets (docs/08_rt_im_train.md section 4d).
     `min_distinct` keeps the head combination on a small reference, where DeepLC's default
     of 200 would fall back to a straight line on one head.
     """
@@ -508,7 +507,7 @@ def main():
     ap.add_argument("--calibration", choices=("latent", "ridge"), default="latent",
                     help="with --multihead: latent (default) fits LatentIRLSCalibration, "
                          "which tolerates misidentified anchors; ridge fits "
-                         "MultiHeadRidgeCalibration, which the engine uses on a run with "
+                         "MultiHeadRidgeCalibration, which the engine uses on the anchors of "
                          "a bootstrap search")
     ap.add_argument("--no-finetune", action="store_true",
                     help="skip the transfer learning and predict every peptidoform with the "

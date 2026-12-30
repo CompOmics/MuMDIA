@@ -2033,13 +2033,13 @@ pub struct RtImTrainConfig {
     /// axis but cannot reorder two peptides: whatever elution order that one setup
     /// produces survives into the calibrated result. Different chromatography reorders
     /// peptides, which is what the multitask model exists to represent, so the ordering is
-    /// the part the curve cannot repair. On a run without a bootstrap search the worker fits DeepLC 4.6.0's
+    /// the part the curve cannot repair. On seed anchors the worker fits DeepLC 4.6.0's
     /// `LatentIRLSCalibration` directly over the shared 64-dimensional trunk projection
     /// anchored on the best-correlating pretrained setup under an absolute-error (IRLS)
     /// loss with a GCV-selected ridge penalty, which tolerates misidentified anchors; any
-    /// positive `N` enables it. On a run with a bootstrap search (`multihead_anchors`) it
-    /// fits `MultiHeadRidgeCalibration` over `N` spline-calibrated heads, both for the
-    /// library that is searched and for the refit on the anchors of that search.
+    /// positive `N` enables it. On the anchors of a bootstrap search
+    /// (`multihead_anchors`), which hold few misidentifications, it fits
+    /// `MultiHeadRidgeCalibration` over `N` spline-calibrated heads.
     ///
     /// Measured on two acquisitions, six pooled runs each, at an unchanged empirical decoy
     /// fraction of 0.0100 in every arm (`docs/08_rt_im_train.md` section 4d): AIF +4.8%

@@ -2141,8 +2141,8 @@ for name, out in (("boot", stub / "boot/a"), ("boot_run", stub / "boot_run"),
         fail("%s: the seed-anchored fit wrote %r" % (name, c[0]["pairs"][0][1]))
     if not same(c[1]["seed"], out / "rt_bootstrap/search_anchors.parquet"):
         fail("%s: the refit read %r, not the search anchors" % (name, c[1]["seed"]))
-    if [x["calibration"] for x in c] != ["ridge", "ridge"]:
-        fail("%s: calibrations %r, not ridge for both fits"
+    if [x["calibration"] for x in c] != ["latent", "ridge"]:
+        fail("%s: calibrations %r, not latent on the seed and ridge on the search anchors"
              % (name, [x["calibration"] for x in c]))
     if not same(c[1]["pairs"][0][0], c[0]["pairs"][0][0]):
         fail("%s: the refit re-predicted %r, not the base library" % (name, c[1]["pairs"][0][0]))
