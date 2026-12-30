@@ -980,8 +980,9 @@ cores); `MUMDIA_MOKAPOT_WORKERS` (3, thread-based CV-fold parallelism).
 `MUMDIA_NN_STREAM_GB` (4), `MUMDIA_NN_CHUNK` (250000), `MUMDIA_NN_INIT_SAMPLE`
 (300000; when no feature reaches the training FDR on that sample the init scan is
 repeated on 4x the rows up to the whole fold), `MUMDIA_NN_INIT_FDR_MAX` (0.05; ceiling
-of the first-iteration bootstrap ladder 0.02/0.05/0.1 used only when the init feature
-selects no positive at the training FDR over the whole fold, 0 = hard error as before),
+of the first-iteration bootstrap ladder 0.02/0.05/0.1 used only when no feature
+selects a positive at the training FDR over the whole fold: the init feature is then the best
+one at the first step that finds any, 0 = hard error as before),
 `MUMDIA_NN_PARALLEL` (`auto`, the default since 2026-09-27; keyed fold training in child
 processes, see "Invariants" below) and
 `MUMDIA_NN_PARALLEL_THREADS`, the two caps on the init-scan threads

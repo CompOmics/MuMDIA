@@ -1173,6 +1173,45 @@ def test_failed_run_removes_its_memmap(torch_available, tmp_path):
     assert not [p.name for p in tmp_path.iterdir() if p.name.startswith("failing.parquet.")]
 
 
+def test_start_uses_the_best_feature_when_none_reaches_the_training_fdr(torch_available, tmp_path):
+    """No feature reaches 1% in any fold, the first column is noise, and eight others reach a
+    looser cut-off: the fold starts from one of those and the trained model finds the targets.
+    The scan used to hand over column 0, on which the looser cut-offs found nothing."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    n, rng = 6000, np.random.default_rng(5)
+    labels = np.where(np.arange(n) % 2 == 0, 1, -1).astype(np.int32)
+    true = np.zeros(n, bool)
+    true[rng.choice(np.flatnonzero(labels == 1), 300, replace=False)] = True
+    x = rng.normal(0.0, 1.0, (n, 9)).astype(np.float32)
+    x[true, 1:] += 2.6
+    cols = {"SpecId": pa.array(["psm_%d" % i for i in range(n)], pa.string()),
+            "Label": pa.array(labels, pa.int32()),
+            "ScanNr": pa.array(np.arange(n, dtype=np.int32), pa.int32()),
+            "ExpMass": pa.array(np.full(n, 500.0), pa.float64()),
+            "CalcMass": pa.array(np.full(n, 500.0), pa.float64())}
+    cols.update({"f%d" % j: pa.array(x[:, j], pa.float32()) for j in range(9)})
+    cols["Peptide"] = pa.array(["-.PEP%dK.-" % i for i in range(n)], pa.string())
+    cols["Proteins"] = pa.array(["P"] * n, pa.string())
+    features, keys = tmp_path / "weak.features.parquet", tmp_path / "weak.foldkeys.parquet"
+    pq.write_table(pa.table(cols), str(features))
+    pq.write_table(pa.table({"fold_key": pa.array(np.arange(n, dtype=np.uint32))}), str(keys))
+    env = dict(IDENTITY_ENV, MUMDIA_NN_FOLD_KEYS=str(keys), MUMDIA_NN_STREAM="0",
+               MUMDIA_NN_TRAIN_FDR="0.01", MUMDIA_NN_EPOCHS="25")
+
+    rc, log, err = run_worker("nn_rescore_worker.py", features, tmp_path / "off.parquet",
+                            env=dict(env, MUMDIA_NN_INIT_FDR_MAX="0"))
+    assert rc == 3, log + err
+    out = tmp_path / "on.parquet"
+    stdout, _ = run_worker_ok("nn_rescore_worker.py", features, out, env=env)
+    assert "starting from the best one at" in stdout
+    assert "init=f0 " not in stdout
+    cid, score = _scores_by_row(out)
+    top = cid[np.argsort(-score)[:200]]
+    assert true[top].mean() > 0.95
+
+
 def _mark_in_place(raw):
     """The description the engine writes when nothing reads the matrix after the worker."""
     import json

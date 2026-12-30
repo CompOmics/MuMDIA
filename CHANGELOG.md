@@ -293,6 +293,17 @@ than a number. Both are recorded in every run's `manifest.json`.
   anchors `LatentIRLSCalibration` had it on 12 of 12 (docs/08 section 4d). The
   `calibration` field of the library's `.summary.json` names the one that ran.
 
+### Fixed
+
+- **The neural-network rescorer picks a useful starting feature when none reaches 1 % FDR
+  (`scripts/nn_rescore_worker.py`).** The scan over the features returned the first column of
+  the table (`rt_error_abs`, ranked the wrong way round) when no feature found a target at the
+  training FDR in a whole fold. Loosening the cut-off on that column found nothing either, and
+  the pool was ranked by the untrained `prelim_score`, usually without identifications. The
+  scan is now repeated at the looser cut-offs, up to `MUMDIA_NN_INIT_FDR_MAX`. This happened in
+  the bootstrap search of low-input runs, which then kept the calibration on their few seed
+  anchors. Folds in which a feature reaches 1 % are scored as before.
+
 ## [0.24.0] - 2026-12-29
 
 A minor release about speed and memory that also corrects quantification. Training the
