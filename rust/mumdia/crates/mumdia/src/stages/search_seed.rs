@@ -31,6 +31,7 @@ use crate::spectra::{
     ScanIm, TopNWaveSpan, STREAM_RAW_PEAK_BUDGET,
 };
 use crate::stages::quant_pattern::FastMap;
+use crate::stages::seed_rescore;
 use mumdia_core::types::{IsolationWindow, Ms2Scan, Peak, WindowKey};
 use rayon::prelude::*;
 
@@ -1024,10 +1025,10 @@ fn run_impl(
     let SeedEval {
         rows,
         is_dec,
-        q: q_c,
+        q: mut q_c,
         prior_score,
         mut prior_report,
-        confident: n_at_1pct,
+        confident: mut n_at_1pct,
     } = eval;
     if let Some(why) = prior_skip {
         prior_report =
@@ -1066,6 +1067,65 @@ fn run_impl(
             );
         }
     }
+
+    // Everything below reads the seed's confidence from `q_c`; `score` stays the seed's own.
+    let rescore_report = if p.cfg.rescore {
+        let r = if p.emit_calibrants || p.fragment_offset.is_some() || p.precursor_span.is_some() {
+            json!({ "skipped": "a band of a grouped run: seed-pool re-estimates q over the bands" })
+        } else {
+            let score: Vec<f64> = (0..rows.len())
+                .map(|i| prior_score.as_ref().map_or(rows[i].1.score, |s| s[i]))
+                .collect();
+            let col = |f: fn(&Best) -> u32| rows.iter().map(|(_, b)| f(b)).collect::<Vec<u32>>();
+            let cid: Vec<u32> = rows.iter().map(|&(c, _)| c).collect();
+            let owned_run = mem_scans.map(Ms2Run::from_scans);
+            let catalog = stream_path.map(Ms2Catalog::open).transpose()?;
+            let scans = match (owned_run.as_ref().or(mem_run), &catalog) {
+                (Some(r), _) => seed_rescore::Scans::Run(r),
+                (None, Some(c)) => seed_rescore::Scans::Catalog(c),
+                (None, None) => unreachable!("the spectra are in memory or streamed"),
+            };
+            let out = seed_rescore::rescore(
+                p.library_precursors,
+                p.library_fragments,
+                scans,
+                &seed_rescore::SeedRows {
+                    scan_index: &col(|b| b.scan_index),
+                    matched: &col(|b| b.matched),
+                    charge: &cid.iter().map(|&c| lib.charge(c)).collect::<Vec<_>>(),
+                    base_peptide_id: &cid
+                        .iter()
+                        .map(|&c| lib.base_peptide_id[c as usize])
+                        .collect::<Vec<_>>(),
+                    cid: &cid,
+                    score: &score,
+                    is_decoy: &is_dec,
+                    q: &q_c,
+                },
+                cfg.fragment_tol_ppm,
+                p.cfg.fdr_seed,
+                CAL_PEAK_BUDGET / 10,
+            )?;
+            if let Some(q) = out.q {
+                n_at_1pct = count_targets_at_q(&q, &is_dec, p.cfg.fdr_seed);
+                q_c = q;
+            }
+            out.report
+        };
+        match r.get("skipped") {
+            Some(why) => warn!(reason = %why, "search-seed: search_seed.rescore is a no-op"),
+            None => info!(
+                targets_before = %r["targets_before"],
+                targets_after = %r["targets_after"],
+                adopted = %r["adopted"],
+                ion_mobility = %r["ion_mobility"],
+                "search-seed: re-scored the seed's PSMs (search_seed.rescore)"
+            ),
+        }
+        Some(r)
+    } else {
+        None
+    };
 
     // Defer output column string materialization (`pform_c`, `prot_c`, etc.) until AFTER
     // Pass 2 completes so Pass 2's MS2 chunk decode never overlaps them in memory (`T1.5`).
@@ -1312,6 +1372,9 @@ fn run_impl(
             }
             if let Some(r) = &prior_report {
                 v["rt_prior"] = r.clone();
+            }
+            if let Some(r) = &rescore_report {
+                v["rescore"] = r.clone();
             }
             if let Some(w) = &widening {
                 v["widen_tol"] = json!({
@@ -6411,6 +6474,86 @@ mod streaming_and_local_tests {
             });
         }
         specs
+    }
+
+    /// Every candidate matches all its fragments at the same summed intensity, so the
+    /// hyperscore cannot tell targets from decoys; only the targets' intensities follow the
+    /// prediction. `search_seed.rescore` finds them, streamed and in memory alike, leaves
+    /// `score` unchanged, and is absent from the report when off.
+    #[test]
+    fn rescoring_the_seed_separates_what_the_hyperscore_ties() {
+        let dir = temp_dir("rescore");
+        let lib = build_mem_library(600, |i| 500.0 + i as f64 * 0.01);
+        let (prec, frag) = write_library_parquet(&dir, &lib);
+        let window = IsolationWindow {
+            lower_mz: 495.0,
+            upper_mz: 510.0,
+            target_mz: 502.5,
+            im_lower: None,
+            im_upper: None,
+        };
+        let specs: Vec<RawScanSpec> = (0..600)
+            .map(|c| {
+                let shape: Vec<f32> = (0..6)
+                    .map(|k| match lib.is_decoy[c] {
+                        false => 1.0 + k as f32 * 0.1,
+                        true if k == c % 6 => 5.0,
+                        true => 0.5,
+                    })
+                    .collect();
+                let total: f32 = shape.iter().sum();
+                RawScanSpec {
+                    scan_index: c as u32,
+                    rt_seconds: c as f64,
+                    window,
+                    mz: Some(frag_mzs(c).iter().map(|&m| m as f32).collect()),
+                    intensity: Some(shape.iter().map(|v| v / total * 1000.0).collect()),
+                    im: None,
+                }
+            })
+            .collect();
+        let ms2 = dir.join("ms2.parquet").to_string_lossy().to_string();
+        write_ms2_parquet(&ms2, &specs, false, 64);
+        let scans = crate::spectra::load_ms2(&ms2).unwrap();
+        let off = SearchSeedConfig {
+            widen_tol_below: 0,
+            ..Default::default()
+        };
+        let on = SearchSeedConfig {
+            rescore: true,
+            ..off.clone()
+        };
+        let go = |tag: &str, cfg: &SearchSeedConfig, lent: Option<&[Ms2Scan]>| {
+            let out = dir
+                .join(format!("{tag}.parquet"))
+                .to_string_lossy()
+                .to_string();
+            super::run(params(
+                &ms2, &prec, &frag, &out, cfg, lent, false, None, None,
+            ))
+            .unwrap();
+            out
+        };
+        let (plain, streamed, lent) = (
+            go("off", &off, None),
+            go("stream", &on, None),
+            go("lent", &on, Some(&scans)),
+        );
+        assert_artifacts_identical(&streamed, &lent, false);
+        assert!(read_report_without_elapsed(&plain)["params"]
+            .get("rescore")
+            .is_none());
+        let r = &read_report_without_elapsed(&streamed)["params"]["rescore"];
+        assert_eq!(r["adopted"], true, "{r}");
+        assert_eq!(r["ion_mobility"], false, "{r}");
+        assert!(r["targets_before"].as_u64().unwrap() < 50, "{r}");
+        assert!(r["targets_after"].as_u64().unwrap() > 350, "{r}");
+        let score = |p: &str| {
+            let t = mumdia_io::table::TableFile::open(p).unwrap();
+            t.f64("score").unwrap()
+        };
+        assert_eq!(score(&plain), score(&streamed));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn read_report_without_elapsed(out: &str) -> serde_json::Value {

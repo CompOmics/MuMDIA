@@ -38,6 +38,7 @@ DeepLC fine-tune (`run.rs:237-280`).
 | path | role |
 |---|---|
 | `rust/mumdia/crates/mumdia/src/stages/search_seed.rs` | the stage: scoring loop, best-per-candidate merge, mass recalibration, output writers |
+| `rust/mumdia/crates/mumdia/src/stages/seed_rescore.rs` | `search_seed.rescore`: features and q of the seed's PSMs from predicted intensities, neighbouring scans and 1/K0 |
 | `rust/mumdia/crates/mumdia/src/fdr.rs` | `target_decoy_q`, `count_targets_at_q`, `ln_factorial` (shared with `rescore`) |
 | `rust/mumdia/crates/mumdia/src/matchers/fragindex.rs` | `FragIndex` (CSR inverted fragment index) + `SeedScratch` epoch accumulator |
 | `rust/mumdia/crates/mumdia/src/index.rs` | `Library::load_mz_only_for_stage` / `load_for_stage`, `candidate_range`, `page_search` (bucketed backend), `cand_frags` |
@@ -609,6 +610,46 @@ used 150 quantiles, and fit sets above 3,000 rows are thinned by a fixed stride 
 both); `soft` changes the `seed_score` feature the rescorer sees (end-to-end
 outcomes are recorded in the table above).
 
+### Re-scoring the seed (`rescore`, off by default)
+
+The hyperscore reads which fragments match and how intense the matching peaks are. It does not
+read the predicted intensities, and on diaPASEF it does not read the 1/K0. Over a very large search
+space, such as the hundreds of millions of candidates of a non-specific digest, the best of the
+wrong candidates then scores as well as the right one, no target passes `fdr_seed`, and the run
+has no anchors.
+
+`search_seed.rescore = true` takes the PSMs the seed reported and scores them again
+(`stages/seed_rescore.rs`). It runs after the tolerance retry and the retention-time prior, and
+before anything reads the seed's q:
+
+1. For every row it reads the candidate's fragments and predicted intensities (and
+   `predicted_im`) from the library tables, which the seed's own m/z-only library does not hold.
+2. It matches them at the seed's fragment tolerance in the row's scan and in the previous and the
+   next scan of the same isolation window, taking the most intense peak per fragment. Where the
+   spectra and the library both carry 1/K0, a peak must lie within 0.06 of the predicted 1/K0.
+3. The features are the seed score and its matched peaks; the matched fragments, the square-root
+   cosine to the predicted intensities and the log summed intensity, each in the row's scan and
+   over the three scans; the share of the predicted intensity that was seen; the hits over the
+   three scans; and with 1/K0, the intensity-weighted deviation from the predicted 1/K0 and its
+   spread. The deviation is first corrected by a per-charge offset, the median of the 2% of rows
+   with the best three-scan cosine, labels unseen.
+4. The rescore prefilter's fit (`rescoring::prefilter_scores_with`), at a weaker penalty, trains
+   an out-of-fold logistic regression (3 folds by `base_peptide_id`, targets at q 5% against
+   decoys, 6 rounds). About one row in a hundred is a positive here, and at the prefilter's own
+   penalty the weights shrink until the ranking is lost. Each fold's scores are put on
+   its decoys' mean and standard deviation, and q is estimated over all rows.
+
+The new q replaces `spectrum_q` only when it passes more targets at `fdr_seed`. `score` stays the
+seed's own, so the features the rescorer reads from the seed keep their meaning. Everything that
+reads `spectrum_q` follows: the mass calibration, the observed 1/K0, and the retention-time
+and 1/K0 anchors. The report gains `params.rescore` with the confident targets before and after,
+whether the new q was adopted, and whether 1/K0 was used, or the reason it did nothing. It can
+only re-rank what the seed reported: a peptide outside `report_psms` in every scan stays out.
+
+With the key off the stage writes the bytes it wrote before the key existed. It is refused with
+`groups.window_groups > 1`, whose bands `seed-pool` pools. It is not validated by entrapment or on
+a second acquisition, so it is off by default.
+
 ### How the outputs are consumed
 
 `run` writes the seed to `seed_psms.parquet` (`run.rs:218-235`) and passes
@@ -675,6 +716,7 @@ on load.
 | `frag_tol_mad_k` | `0.0` | `> 0`: the learned tolerance is `frag_tol_mad_k * 1.4826 * MAD` instead of `1.5 * P95`, and the second pass refits the offset only (step 6); omitted from the canonical configuration at the default; benchmark-gated |
 | `widen_tol_below` | `50` | fewer confident targets than this at `fragment_tol_ppm`: search once more at `fragment_tol_ppm * widen_tol_factor` and keep the wider search when it finds more ("Tolerance retry" above); not applied to the bands of a grouped run; `0` = off; omitted from the canonical configuration at the default |
 | `widen_tol_factor` | `2.0` | the retry's tolerance factor, `> 1`; omitted from the canonical configuration at the default |
+| `rescore` | `false` | re-estimate `spectrum_q` from the predicted intensities, the neighbouring scans and 1/K0 ("Re-scoring the seed" above); omitted from the canonical configuration at the default; benchmark-gated |
 | `rt_prior` | `auto` | `soft` when every input of `run` / `run-experiment` is a diaPASEF `.d`, `off` otherwise and in a standalone `search-seed`; `soft` (the recommended mode) or `filter` set explicitly: re-rank the seed by distance from a self-calibrated iRT-to-RT curve before anything reads its q ("Retention-time prior" above); refused with `groups.window_groups > 1`; omitted from the canonical configuration when `off` or `auto`, as are the five keys below at their defaults |
 | `rt_prior_lambda` | `0.5` | `soft`: penalty per median absolute residual beyond `rt_prior_c`, in robust SDs of the decoy scores, `>= 0` |
 | `rt_prior_c` | `2.0` | `soft`: residuals up to this many median absolute residuals carry no penalty, `>= 0` |

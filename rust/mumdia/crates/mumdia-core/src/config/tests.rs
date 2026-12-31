@@ -527,6 +527,20 @@ fn the_seed_tolerance_retry_defaults_stay_out_of_the_canonical_json() {
     assert!(off.canonical_json().contains(r#""widen_tol_below":0"#));
 }
 
+/// `search_seed.rescore` is off and absent from the canonical configuration by default, enters
+/// it when set, and is refused on a grouped run.
+#[test]
+fn the_seed_rescore_is_opt_in_and_out_of_the_canonical_json_by_default() {
+    let c = Config::default();
+    assert!(!c.search_seed.rescore);
+    assert!(!c.canonical_json().contains(r#""rescore":true"#));
+    let mut on = Config::from_json(r#"{"search_seed":{"rescore":true}}"#).unwrap();
+    assert!(on.validate().is_ok());
+    assert_ne!(on.canonical_json(), c.canonical_json());
+    on.groups.window_groups = 4;
+    assert!(on.validate().is_err());
+}
+
 /// `search_seed.rt_prior` and its keys stay out of the canonical configuration at their
 /// defaults, enter it when set, are range-checked, and are refused on a grouped run.
 #[test]

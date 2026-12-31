@@ -12,7 +12,8 @@ use tracing::{info, warn};
 
 use crate::rescoring::{
     desc_nan_last_key, fit_prefilter_fold_by, fold_assignment, prefilter_confident_targets,
-    prefilter_decoy_cut_threshold, prefilter_decoys_kept, FeatureMatrix, FoldModel, LbfgsWorkspace,
+    prefilter_decoy_cut_threshold, prefilter_decoys_kept, FeatureMatrix, FoldModel, LbfgsConfig,
+    LbfgsWorkspace,
 };
 
 use super::meta::{KeepMask, MaskRef};
@@ -316,6 +317,7 @@ pub(super) fn stream_prefilter_scores_open(
             |k| init_score[sample_rows[train_local[k] as usize] as usize],
             train_fdr,
             num_iter,
+            &LbfgsConfig::PREFILTER,
             &mut ws,
         );
         match fit {
@@ -439,6 +441,7 @@ pub(super) fn stream_prefilter_scores_open(
                 |k| init[enriched[k] as usize],
                 train_fdr,
                 num_iter,
+                &LbfgsConfig::PREFILTER,
                 &mut ws,
             );
             let Some(m) = fit else {

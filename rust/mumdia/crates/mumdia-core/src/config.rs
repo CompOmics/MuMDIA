@@ -1549,6 +1549,20 @@ pub struct SearchSeedConfig {
     /// Omitted from the canonical configuration at its default.
     #[serde(skip_serializing_if = "is_default_widen_tol_factor")]
     pub widen_tol_factor: f64,
+    /// Re-estimate the seed's q-values from more evidence than its hyperscore reads: how well
+    /// each PSM's fragment intensities agree with the predicted ones, in its own scan and
+    /// summed with the previous and next scan of its isolation window, and, on spectra that
+    /// carry 1/K0, its deviation from the predicted 1/K0. An out-of-fold linear classifier
+    /// (targets against decoys, folds by base peptide) scores the PSMs the seed reported; the
+    /// new `spectrum_q` replaces the seed's when it passes more targets at `fdr_seed`, and
+    /// `score` is not changed. Meant for very large search spaces such as a non-specific
+    /// digest, where the hyperscore alone can leave a run without retention-time anchors.
+    /// Reads the predicted intensities and 1/K0 of the seed's candidates from the library.
+    /// Refused with `groups.window_groups > 1`. Default false, opt-in and benchmark-gated
+    /// (docs/07_search_seed.md, "Re-scoring the seed"). Omitted from the canonical
+    /// configuration at its default.
+    #[serde(skip_serializing_if = "is_false")]
+    pub rescore: bool,
     /// Retention-time prior on the seed's ranking (docs/07_search_seed.md, "Retention-time
     /// prior"). After the search, fit a robust LOESS of observed RT on the library's
     /// predicted iRT over the `rt_prior_n_start` best-scoring rows (labels unseen), with `s`
@@ -1675,6 +1689,7 @@ impl Default for SearchSeedConfig {
             frag_tol_mad_k: 0.0,
             widen_tol_below: DEFAULT_WIDEN_TOL_BELOW,
             widen_tol_factor: DEFAULT_WIDEN_TOL_FACTOR,
+            rescore: false,
             rt_prior: SeedRtPrior::Auto,
             rt_prior_k: DEFAULT_RT_PRIOR_K,
             rt_prior_lambda: DEFAULT_RT_PRIOR_LAMBDA,
@@ -6449,6 +6464,9 @@ impl Config {
         if !self.search_seed.rt_prior.is_off() && self.search_seed.rt_prior != SeedRtPrior::Auto {
             return Some("explicit search_seed.rt_prior requires window_groups = 1");
         }
+        if self.search_seed.rescore {
+            return Some("search_seed.rescore requires window_groups = 1");
+        }
         if (self.quant.explicit.fragment_selection
             && self.quant.fragment_selection.uses_pattern_fit())
             || self.quant.fragment_selection.uses_cross_run_weights()
@@ -7868,6 +7886,14 @@ impl Config {
                 "search_seed.rt_prior is not supported with groups.window_groups > 1: \
                  seed-pool re-estimates the bands' q over their union. Use window_groups = 1 \
                  or rt_prior = off."
+                    .into(),
+            ));
+        }
+        if s.rescore && self.groups.window_groups > 1 {
+            return Err(Invalid(
+                "search_seed.rescore is not supported with groups.window_groups > 1: seed-pool \
+                 re-estimates the bands' q over their union. Use window_groups = 1 or \
+                 rescore = false."
                     .into(),
             ));
         }

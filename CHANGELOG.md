@@ -274,6 +274,18 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Added
+
+- **`search_seed.rescore`, off by default: anchors for searches against very large libraries.** The
+  seed search ranks candidates by their matching peaks alone. Against the hundreds of millions of
+  candidates of a non-specific digest that can leave a run without a single confident target, and
+  so without a retention-time, 1/K0 or mass calibration. With the key on, the seed's PSMs are
+  scored again on how well their fragment intensities agree with the predicted ones, in their own
+  scan and the neighbouring scans of the same isolation window, and on their 1/K0 where the
+  spectra carry it. The new q-values are used when more targets pass `search_seed.fdr_seed`. With
+  the key off, every output and configuration hash is unchanged. Not available with
+  `groups.window_groups > 1`.
+
 ## [0.24.0] - 2026-12-29
 
 A minor release about speed and memory that also corrects quantification. Training the

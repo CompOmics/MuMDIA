@@ -40,6 +40,7 @@ pub mod run_groups;
 pub mod search_seed;
 pub mod second_pass;
 pub mod seed_pool;
+pub(crate) mod seed_rescore;
 pub mod shadow;
 pub mod sub_library;
 
