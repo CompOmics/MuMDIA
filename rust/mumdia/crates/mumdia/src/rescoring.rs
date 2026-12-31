@@ -420,6 +420,15 @@ impl LbfgsConfig {
         max_ls: 20,
     };
 
+    /// `search_seed.rescore`: about one positive per hundred decoys, a few features. The
+    /// prefilter's penalty is relative to the mean loss, and at that imbalance it shrinks the
+    /// weights until the ranking is lost.
+    pub(crate) const SEED_RESCORE: LbfgsConfig = LbfgsConfig {
+        l2: 1e-5,
+        max_iters: 100,
+        ..LbfgsConfig::PREFILTER
+    };
+
     pub(crate) const PREFILTER: LbfgsConfig = LbfgsConfig {
         l2: 1e-3,
         m: 8,
@@ -1169,6 +1178,11 @@ pub struct PrefilterInput<'a> {
 /// targets to fit on even at a q of 0.1, or when every PSM is in one fold and none is left
 /// outside it to fit on, so there is no model to cut by.
 pub fn prefilter_scores(inp: PrefilterInput) -> Option<Vec<f64>> {
+    prefilter_scores_with(inp, &LbfgsConfig::PREFILTER)
+}
+
+/// [`prefilter_scores`] under another optimiser configuration (`search_seed.rescore`).
+pub(crate) fn prefilter_scores_with(inp: PrefilterInput, lbfgs: &LbfgsConfig) -> Option<Vec<f64>> {
     let n = inp.features.rows();
     if n == 0 {
         return Some(Vec::new());
@@ -1228,6 +1242,7 @@ pub fn prefilter_scores(inp: PrefilterInput) -> Option<Vec<f64>> {
                 |k| inp.init_score[train_idx[k] as usize],
                 inp.train_fdr,
                 inp.num_iter,
+                lbfgs,
                 &mut ws,
             )
         };
@@ -1258,6 +1273,7 @@ pub fn prefilter_scores(inp: PrefilterInput) -> Option<Vec<f64>> {
                     |k| init[enriched[k] as usize],
                     inp.train_fdr,
                     inp.num_iter,
+                    lbfgs,
                     &mut ws,
                 )?
             }
@@ -1294,6 +1310,7 @@ pub(crate) fn fit_prefilter_fold_by<'a>(
     init_at: impl Fn(usize) -> f64,
     train_fdr: f64,
     num_iter: usize,
+    lbfgs: &LbfgsConfig,
     ws: &mut LbfgsWorkspace,
 ) -> Option<FoldModel> {
     debug_assert!(train_len <= u32::MAX as usize);
@@ -1333,15 +1350,7 @@ pub(crate) fn fit_prefilter_fold_by<'a>(
             }
         }
         drop(q);
-        logreg_fit_lbfgs_by(
-            &mut w,
-            &stdz,
-            &sel_idx,
-            &sel_y,
-            row_at,
-            &LbfgsConfig::PREFILTER,
-            ws,
-        );
+        logreg_fit_lbfgs_by(&mut w, &stdz, &sel_idx, &sel_y, row_at, lbfgs, ws);
         let model = FoldModel::from_std(&w, &stdz);
         if iter + 1 < n_iter {
             scores
@@ -2172,6 +2181,7 @@ mod tests {
             |k| prelim[sample[k] as usize],
             0.01,
             3,
+            &LbfgsConfig::PREFILTER,
             &mut ws,
         )
         .is_none());
@@ -2183,6 +2193,7 @@ mod tests {
             |k| seed[sample[k] as usize],
             0.01,
             3,
+            &LbfgsConfig::PREFILTER,
             &mut ws,
         )
         .is_none());
