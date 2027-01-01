@@ -9,7 +9,7 @@ accompanies it in every release archive and in the container image.
 
 ## Obligations
 
-213 third-party crates. Every one declares an SPDX expression; none is
+214 third-party crates. Every one declares an SPDX expression; none is
 unspecified.
 
 The following copyleft identifiers appear, in each case as one arm of a
@@ -24,8 +24,8 @@ Licence identifiers by crate count:
 
 | SPDX identifier | crates |
 |---|---|
-| `MIT` | 180 |
-| `Apache-2.0` | 164 |
+| `MIT` | 179 |
+| `Apache-2.0` | 165 |
 | `Unlicense` | 9 |
 | `BSD-3-Clause` | 5 |
 | `Apache-2.0 WITH LLVM-exception` | 4 |
@@ -53,21 +53,22 @@ Licence identifiers by crate count:
 | `anstyle-wincon` | 3.0.11 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-cli/anstyle.git](https://github.com/rust-cli/anstyle.git) |
 | `anyhow` | 1.0.105 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/anyhow](https://github.com/dtolnay/anyhow) |
 | `arrayvec` | 0.7.7 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/bluss/arrayvec](https://github.com/bluss/arrayvec) |
-| `arrow` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-arith` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-array` | 60.2.0 | Apache-2.0 AND MIT | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-buffer` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-cast` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-cmp` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-csv` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-data` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-ipc` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-json` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-ord` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-row` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-schema` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-select` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
-| `arrow-string` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-arith` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-array` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-bit-utils` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-buffer` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-cast` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-cmp` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-csv` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-data` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-ipc` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-json` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-ord` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-row` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-schema` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-select` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `arrow-string` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
 | `atoi` | 3.1.1 | MIT | - | [https://github.com/pacman82/atoi-rs](https://github.com/pacman82/atoi-rs) |
 | `autocfg` | 1.5.1 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/cuviper/autocfg](https://github.com/cuviper/autocfg) |
 | `base64` | 0.23.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/marshallpierce/rust-base64](https://github.com/marshallpierce/rust-base64) |
@@ -110,7 +111,7 @@ Licence identifiers by crate count:
 | `fallible-streaming-iterator` | 0.1.9 | MIT/Apache-2.0 | `Apache-2.0` | [https://github.com/sfackler/fallible-streaming-iterator](https://github.com/sfackler/fallible-streaming-iterator) |
 | `fastrand` | 2.5.0 | Apache-2.0 OR MIT | `Apache-2.0` | [https://github.com/smol-rs/fastrand](https://github.com/smol-rs/fastrand) |
 | `find-msvc-tools` | 0.1.9 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/cc-rs](https://github.com/rust-lang/cc-rs) |
-| `flatbuffers` | 25.12.19 | Apache-2.0 | - | [https://github.com/google/flatbuffers](https://github.com/google/flatbuffers) |
+| `flatbuffers` | 26.12.11 | Apache-2.0 | - | [https://github.com/google/flatbuffers](https://github.com/google/flatbuffers) |
 | `flate2` | 1.1.9 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/flate2-rs](https://github.com/rust-lang/flate2-rs) |
 | `foldhash` | 0.2.0 | Zlib | - | [https://github.com/orlp/foldhash](https://github.com/orlp/foldhash) |
 | `futures-core` | 0.3.32 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/futures-rs](https://github.com/rust-lang/futures-rs) |
@@ -147,19 +148,19 @@ Licence identifiers by crate count:
 | `lexical-write-integer` | 1.0.6 | MIT/Apache-2.0 | `Apache-2.0` | [https://github.com/Alexhuszagh/rust-lexical](https://github.com/Alexhuszagh/rust-lexical) |
 | `libc` | 0.2.186 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/libc](https://github.com/rust-lang/libc) |
 | `libm` | 0.2.16 | MIT | - | [https://github.com/rust-lang/compiler-builtins](https://github.com/rust-lang/compiler-builtins) |
-| `libmimalloc-sys` | 0.1.49 | MIT | - | [https://github.com/purpleprotocol/mimalloc_rust/tree/master/libmimalloc-sys](https://github.com/purpleprotocol/mimalloc_rust/tree/master/libmimalloc-sys) |
+| `libmimalloc-sys` | 3.7.3 | MIT | - | [https://github.com/microsoft/mimalloc](https://github.com/microsoft/mimalloc) |
 | `libsqlite3-sys` | 0.39.1 | MIT | - | [https://github.com/rusqlite/rusqlite](https://github.com/rusqlite/rusqlite) |
 | `linreg` | 0.2.0 | MIT | - | [https://github.com/49nord/linreg-rs.git](https://github.com/49nord/linreg-rs.git) |
 | `log` | 0.4.33 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-lang/log](https://github.com/rust-lang/log) |
 | `matchers` | 0.2.0 | MIT | - | [https://github.com/hawkw/matchers](https://github.com/hawkw/matchers) |
 | `memchr` | 2.8.2 | Unlicense OR MIT | `MIT` | [https://github.com/BurntSushi/memchr](https://github.com/BurntSushi/memchr) |
-| `mimalloc` | 0.1.52 | MIT | - | [https://github.com/purpleprotocol/mimalloc_rust](https://github.com/purpleprotocol/mimalloc_rust) |
+| `mimalloc` | 3.7.3 | MIT | - | [https://github.com/microsoft/mimalloc](https://github.com/microsoft/mimalloc) |
 | `miniz_oxide` | 0.8.9 | MIT OR Zlib OR Apache-2.0 | `Apache-2.0` | [https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) |
-| `mzdata` | 0.69.1 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
-| `mzdata-bindata` | 0.69.1 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
-| `mzdata-meta` | 0.69.1 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
-| `mzdata-param` | 0.69.1 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
-| `mzdata-spectrum` | 0.69.1 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
+| `mzdata` | 0.72.0 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
+| `mzdata-bindata` | 0.72.0 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
+| `mzdata-meta` | 0.72.0 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
+| `mzdata-param` | 0.72.0 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
+| `mzdata-spectrum` | 0.72.0 | Apache-2.0 | - | [https://github.com/mobiusklein/mzdata](https://github.com/mobiusklein/mzdata) |
 | `mzpeaks` | 1.0.9 | Apache-2.0 | - | [https://github.com/mobiusklein/mzpeaks](https://github.com/mobiusklein/mzpeaks) |
 | `nu-ansi-term` | 0.50.3 | MIT | - | [https://github.com/nushell/nu-ansi-term](https://github.com/nushell/nu-ansi-term) |
 | `num-bigint` | 0.5.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/rust-num/num-bigint](https://github.com/rust-num/num-bigint) |
@@ -169,7 +170,7 @@ Licence identifiers by crate count:
 | `once_cell` | 1.21.4 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/matklad/once_cell](https://github.com/matklad/once_cell) |
 | `once_cell_polyfill` | 1.70.2 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/polyfill-rs/once_cell_polyfill](https://github.com/polyfill-rs/once_cell_polyfill) |
 | `outref` | 0.5.2 | MIT | - | [https://github.com/Nugine/outref](https://github.com/Nugine/outref) |
-| `parquet` | 60.2.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
+| `parquet` | 60.3.0 | Apache-2.0 | - | [https://github.com/apache/arrow-rs](https://github.com/apache/arrow-rs) |
 | `phf` | 0.14.0 | MIT | - | [https://github.com/rust-phf/rust-phf](https://github.com/rust-phf/rust-phf) |
 | `phf_generator` | 0.14.0 | MIT | - | [https://github.com/rust-phf/rust-phf](https://github.com/rust-phf/rust-phf) |
 | `phf_macros` | 0.14.0 | MIT | - | [https://github.com/rust-phf/rust-phf](https://github.com/rust-phf/rust-phf) |
@@ -212,17 +213,17 @@ Licence identifiers by crate count:
 | `syn` | 2.0.118 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/syn](https://github.com/dtolnay/syn) |
 | `syn` | 3.0.10 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/syn](https://github.com/dtolnay/syn) |
 | `thiserror` | 1.0.69 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/thiserror](https://github.com/dtolnay/thiserror) |
-| `thiserror` | 2.0.21 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/thiserror](https://github.com/dtolnay/thiserror) |
+| `thiserror` | 2.0.30 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/thiserror](https://github.com/dtolnay/thiserror) |
 | `thiserror-impl` | 1.0.69 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/thiserror](https://github.com/dtolnay/thiserror) |
-| `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/thiserror](https://github.com/dtolnay/thiserror) |
+| `thiserror-impl` | 2.0.30 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/dtolnay/thiserror](https://github.com/dtolnay/thiserror) |
 | `thread_local` | 1.1.9 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/Amanieu/thread_local-rs](https://github.com/Amanieu/thread_local-rs) |
 | `timsrust` | 0.4.2 | Apache-2.0 | - | [https://github.com/mannlabs/timsrust](https://github.com/mannlabs/timsrust), patched copy in `rust/mumdia/vendor/timsrust` |
 | `tiny-keccak` | 2.0.2 | CC0-1.0 | - | - |
-| `tracing` | 0.1.44 | MIT | - | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
-| `tracing-attributes` | 0.1.31 | MIT | - | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
+| `tracing` | 0.1.45 | MIT | - | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
+| `tracing-attributes` | 0.1.32 | MIT | - | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
 | `tracing-core` | 0.1.36 | MIT | - | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
 | `tracing-log` | 0.2.0 | MIT | - | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
-| `tracing-subscriber` | 0.3.23 | MIT | - | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
+| `tracing-subscriber` | 0.3.24 | MIT | - | [https://github.com/tokio-rs/tracing](https://github.com/tokio-rs/tracing) |
 | `twox-hash` | 2.1.2 | MIT | - | [https://github.com/shepmaster/twox-hash](https://github.com/shepmaster/twox-hash) |
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 | `Apache-2.0` | [https://github.com/paholg/typenum](https://github.com/paholg/typenum) |
 | `unicode-ident` | 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | `Apache-2.0` | [https://github.com/dtolnay/unicode-ident](https://github.com/dtolnay/unicode-ident) |
@@ -375,7 +376,7 @@ licence text alone does not discharge the obligation: MIT requires the copyright
 notice in all copies, BSD requires it retained, and Apache-2.0 section 4(d)
 requires the contents of a NOTICE file to be propagated.
 
-Notices recovered for 152 of 213 crates (the remainder ship no copyright line in a licence file; see their repositories, linked above).
+Notices recovered for 149 of 214 crates (the remainder ship no copyright line in a licence file; see their repositories, linked above).
 
 **adler2 2.0.1**
 
@@ -417,10 +418,6 @@ Notices recovered for 152 of 213 crates (the remainder ship no copyright line in
 **arrayvec 0.7.7**
 
 - Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
-
-**arrow-array 60.2.0**
-
-- Copyright (c) 2020-2022 Oliver Margetts
 
 **atoi 3.1.1**
 
@@ -730,10 +727,6 @@ Notices recovered for 152 of 213 crates (the remainder ship no copyright line in
 - Copyright © 2008 Stephen L. Moshier or
 - Copyright © 2017-2018 Arm Limited
 
-**libmimalloc-sys 0.1.49**
-
-- Copyright 2019 Octavian Oncescu
-
 **libsqlite3-sys 0.39.1**
 
 - Copyright (c) 2014 The rusqlite developers
@@ -753,10 +746,6 @@ Notices recovered for 152 of 213 crates (the remainder ship no copyright line in
 **memchr 2.8.2**
 
 - Copyright (c) 2015 Andrew Gallant
-
-**mimalloc 0.1.52**
-
-- Copyright 2019 Octavian Oncescu
 
 **miniz_oxide 0.8.9**
 
@@ -910,11 +899,11 @@ Notices recovered for 152 of 213 crates (the remainder ship no copyright line in
 
 - Copyright 2023 []
 
-**tracing 0.1.44**
+**tracing 0.1.45**
 
 - Copyright (c) 2019 Tokio Contributors
 
-**tracing-attributes 0.1.31**
+**tracing-attributes 0.1.32**
 
 - Copyright (c) 2019 Tokio Contributors
 
@@ -926,7 +915,7 @@ Notices recovered for 152 of 213 crates (the remainder ship no copyright line in
 
 - Copyright (c) 2019 Tokio Contributors
 
-**tracing-subscriber 0.3.23**
+**tracing-subscriber 0.3.24**
 
 - Copyright (c) 2019 Tokio Contributors
 
@@ -1039,9 +1028,9 @@ Notices recovered for 152 of 213 crates (the remainder ship no copyright line in
 
 Apache-2.0 section 4(d) requires these to travel with the distribution.
 
-#### arrow 60.2.0, and 15 more
+#### arrow 60.3.0, and 16 more
 
-Shared by: `arrow 60.2.0`, `arrow-arith 60.2.0`, `arrow-array 60.2.0`, `arrow-buffer 60.2.0`, `arrow-cast 60.2.0`, `arrow-cmp 60.2.0`, `arrow-csv 60.2.0`, `arrow-data 60.2.0`, `arrow-ipc 60.2.0`, `arrow-json 60.2.0`, `arrow-ord 60.2.0`, `arrow-row 60.2.0`, `arrow-schema 60.2.0`, `arrow-select 60.2.0`, `arrow-string 60.2.0`, `parquet 60.2.0`.
+Shared by: `arrow 60.3.0`, `arrow-arith 60.3.0`, `arrow-array 60.3.0`, `arrow-bit-utils 60.3.0`, `arrow-buffer 60.3.0`, `arrow-cast 60.3.0`, `arrow-cmp 60.3.0`, `arrow-csv 60.3.0`, `arrow-data 60.3.0`, `arrow-ipc 60.3.0`, `arrow-json 60.3.0`, `arrow-ord 60.3.0`, `arrow-row 60.3.0`, `arrow-schema 60.3.0`, `arrow-select 60.3.0`, `arrow-string 60.3.0`, `parquet 60.3.0`.
 
 ```text
 Apache Arrow
@@ -1049,10 +1038,6 @@ Copyright 2016-2026 The Apache Software Foundation
 
 This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
-
-This product includes software from the chronoutil crate (MIT)
- * Copyright (c) 2020-2022 Oliver Margetts
- * https://github.com/olliemath/chronoutil
 
 This product includes software from the compact-thrift project (Apache 2.0)
  * Copyright Jörn Horstmann
