@@ -274,6 +274,13 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Dependency updates (#515).** mimalloc 3.7.3, arrow and parquet 60.3.0, mzdata 0.72,
+  thiserror, tracing and tracing-subscriber in the engine; rusqlite 0.44, windows-sys 0.101,
+  tauri 2.13.1, ureq and zip in the desktop application. The licence notices and the SBOM are
+  regenerated. Supersedes Dependabot #506 to #512.
+
 ## [0.24.0] - 2026-12-29
 
 A minor release about speed and memory that also corrects quantification. Training the
