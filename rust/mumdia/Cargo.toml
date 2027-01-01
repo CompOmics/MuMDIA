@@ -64,7 +64,7 @@ mzdata-bindata = { version = "0.69", default-features = false, features = ["zlib
 # scaled ~1.07x across cores under the Windows system allocator's shared heap lock;
 # mimalloc builds its C source through `cc` (libmimalloc-sys; no cmake) and removes that
 # serialisation. No behaviour change.
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 # Native Bruker timsTOF reader for diaPASEF `.d` input (`stages::convert::tdf`), so ion
 # mobility survives conversion. 0.4 with only `tdf`, not 0.6: timsrust-core 0.6 depends on
 # `filemanager` with default features, which pulls object_store, tokio and a second
