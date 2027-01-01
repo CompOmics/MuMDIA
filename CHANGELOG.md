@@ -274,6 +274,21 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Changed
+
+- **`extract.grid_slots` defaults to `auto`: 1/K0-matched slots for the window grid of a
+  timsTOF method that isolates each m/z range in two 1/K0 slots (docs/35_diapasef.md, section
+  3).** On such a method the previous grid took the scans of both slots, so a precursor that
+  one slot isolates looked absent at every other point, could not reach `fixed_scan_window`
+  consecutive scans, and about 30% of the precursors accepted in the first pass were lost in
+  the second. `auto` uses `im_point` when at least half of the covered m/z range lies in two or
+  more isolation windows and `all`, the previous default, otherwise; 3D runs and one-slot
+  diaPASEF methods are unchanged. Two public two-slot acquisitions, four runs each, one seed,
+  precursors per run at `run_psm_q` 1%: 72,788 -> 118,316 and 53,947 -> 87,848; combined
+  entrapment FDP 0.99% -> 0.90%. Configuration hashes do not move, except for a configuration
+  that writes `extract.grid_slots = "all"`, which now records it. `"all"` restores the previous
+  behaviour.
+
 ## [0.24.0] - 2026-12-29
 
 A minor release about speed and memory that also corrects quantification. Training the

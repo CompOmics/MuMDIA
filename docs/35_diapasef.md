@@ -245,12 +245,22 @@ HLA-I method that acquires every 25-m/z range twice, in two 1/K0 slots of differ
 one, and on it a precursor that only one slot isolates is absent at every other grid
 point and never reaches `fixed_scan_window` consecutive scans.
 
-`extract.grid_slots` (opt-in, default `all`) puts the slots' 1/K0 bounds in the coverage test:
-`im_window` keeps the covering slots whose 1/K0 range overlaps the candidate's 1/K0 window,
-`im_point` those that contain its calibrated 1/K0, and both keep the nearest slots when none
-does. It is inert on 3D data and for a candidate without a 1/K0 window. Benchmark-gated: a
-search on such a method, entrapment and a second acquisition are owed before it can be a
-default.
+`extract.grid_slots` puts the slots' 1/K0 bounds in the coverage test: `im_window` keeps the
+covering slots whose 1/K0 range overlaps the candidate's 1/K0 window, `im_point` those that
+contain its calibrated 1/K0, and both keep the nearest slots when none does; `all` is the test on
+m/z alone. The default, `auto`, decides per run from the isolation windows: `im_point` when at
+least half of the m/z range they cover lies in two or more of them, `all` otherwise. The public
+methods measured lie far from that threshold, at 1.0 with two slots per m/z range and at most 0.06 with
+one, so a one-slot method keeps the grid it had. The key is inert on 3D data and for a candidate
+without a 1/K0 window, and extract's report carries `grid_slots` when matched slots were used.
+
+Measured on two public two-slot timsTOF acquisitions, four runs each, one seed, `all` against
+`im_point`, precursors per run at `run_psm_q` 1%: human cell lines 72,788 -> 118,316, mouse and
+yeast 53,947 -> 87,848, at a decoy fraction of 1.00% in every arm and the same wall time and
+memory. With `all`, 28-34% of the precursors the first pass accepted were not scored in the
+second pass; with `im_point`, 2-3%. The human runs searched against a human, yeast and E. coli
+library gave 282,508 -> 461,318 human precursors over the four runs at a combined entrapment FDP
+of 0.99% -> 0.90%. Owed: more seeds, and entrapment on a second two-slot acquisition.
 
 Isolation-window groups (`groups.rs`, `run_groups.rs`) keep their costs on the m/z pair, because
 bands are cut in m/z.
