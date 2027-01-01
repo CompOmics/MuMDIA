@@ -54,7 +54,7 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 # `GetVolumeNameForVolumeMountPointW` for native free-space and volume grouping in
 # `preflight`. Already in the lockfile through Tauri, so this adds features, not a crate.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
