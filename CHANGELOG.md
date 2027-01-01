@@ -274,6 +274,17 @@ than a number. Both are recorded in every run's `manifest.json`.
 
 ## [Unreleased]
 
+### Added
+
+- **`compete.single_site_per_peak`: one placement of a peptide's modifications per
+  chromatographic peak (opt-in, default `false`; docs/11_compete_rescore_fdr.md).** The default
+  competition keeps every placement of a modification as its own precursor, so one
+  phosphopeptide peak is usually reported several times with different sites. With the key on,
+  compete keeps the placement with the highest `prelim_score` among the rows of one peptide,
+  modification composition, charge and label that share an elution peak, targets and decoys
+  alike; placements that elute apart both stay. At its default the key is omitted from the
+  canonical configuration and every artifact is unchanged.
+
 ## [0.24.0] - 2026-12-29
 
 A minor release about speed and memory that also corrects quantification. Training the

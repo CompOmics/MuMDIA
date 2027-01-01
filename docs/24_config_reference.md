@@ -65,7 +65,7 @@ undocumented on purpose; those fields are counted under "Coverage".
 | [`extract`](#extract) | `ExtractConfig` | 54 | [docs/09_extract.md](09_extract.md) |
 | [`extract.claim_cues`](#extractclaim_cues) | `ClaimCues` | 7 | [docs/09_extract.md](09_extract.md) |
 | [`features`](#features) | `FeaturesConfig` | 16 | [docs/10_features.md](10_features.md) |
-| [`compete`](#compete) | `CompeteConfig` | 6 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
+| [`compete`](#compete) | `CompeteConfig` | 7 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
 | [`rescore`](#rescore) | `RescoreConfig` | 35 | [docs/11_compete_rescore_fdr.md](11_compete_rescore_fdr.md) |
 | [`quant`](#quant) | `QuantConfig` | 39 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
 | [`mbr`](#mbr) | `MbrConfig` | 21 | [docs/12_quant_lfq_align_mbr_report_audit.md](12_quant_lfq_align_mbr_report_audit.md) |
@@ -438,6 +438,7 @@ Composable per-claimant weight cues for `PeakClaim::CoelutionMultiCue` (the modu
 | `margin` | `f64` | `0.0` | gated | Score margin (in `prelim_score` units) required to remove a loser under `margin_gated`. A loser closer than this to the winner is kept. |
 | `unique_evidence_min_fragments` | `usize` | `2` |  | Minimum unique-fragment evidence a loser must have to survive under `unique_evidence`: its `n_matched_fragments` x (1 - `peak_contested_frac`), which is the matched-fragment count itself unless `extract.emit_contested_features` is on. |
 | `emit_competition_audit` | `bool` | `false` | diagnostic | Diagnostic: when true, write `<out>.compete_audit.parquet` recording every removed candidate with its group, winner, scores, and removal reason. |
+| `single_site_per_peak` | `bool` | `false` | benchmark-gated | Keep one placement of a peptide's modifications per chromatographic peak: of the rows with the same residues, modification composition, charge and label, one whose apex lies inside the elution bounds of a higher `prelim_score` row, or whose own bounds hold that row's apex, is removed before rescoring. Placements that elute apart stay. Applied after `group_by`/`mode`, to targets and decoys alike. Benchmark-gated (docs/11_compete_rescore_fdr.md): it changes the population that is rescored and counted. Omitted from the canonical configuration at its default. |
 
 ## rescore
 
@@ -1486,6 +1487,6 @@ instead of looking like an absent field.
 
 ## Coverage
 
-24 structs and 382 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 52 enumerations, 2 named profile(s), 105 environment variables read and 29 set.
+24 structs and 383 fields emitted from `rust/mumdia/crates/mumdia-core/src/config.rs`, plus 52 enumerations, 2 named profile(s), 105 environment variables read and 29 set.
 
-32 field(s) carry a gating marker in their doc comment. 48 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.
+33 field(s) carry a gating marker in their doc comment. 48 field(s) carry no doc comment at all, so their description is empty above. 8 default(s) could not be resolved and 2 have none by design.

@@ -3204,6 +3204,21 @@
       "source_struct": "CompeteConfig"
     },
     {
+      "path": "compete.single_site_per_peak",
+      "name": "single_site_per_peak",
+      "section": "compete",
+      "rust_type": "bool",
+      "kind": "bool",
+      "optional": false,
+      "default": false,
+      "default_text": "false",
+      "help": "Keep one placement of a peptide's modifications per chromatographic peak: of the rows with the same residues, modification composition, charge and label, one whose apex lies inside the elution bounds of a higher `prelim_score` row, or whose own bounds hold that row's apex, is removed before rescoring. Placements that elute apart stay. Applied after `group_by`/`mode`, to targets and decoys alike. Benchmark-gated (docs/11_compete_rescore_fdr.md): it changes the population that is rescored and counted. Omitted from the canonical configuration at its default.",
+      "gates": [
+        "benchmark-gated"
+      ],
+      "source_struct": "CompeteConfig"
+    },
+    {
       "path": "rescore.classifier",
       "name": "classifier",
       "section": "rescore",

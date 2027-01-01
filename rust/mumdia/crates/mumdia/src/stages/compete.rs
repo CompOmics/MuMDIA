@@ -293,6 +293,25 @@ impl KeptRows {
         }
     }
 
+    /// These rows less the first member of every pair in `losers`.
+    fn without(self, losers: &[(usize, usize)]) -> Self {
+        if losers.is_empty() {
+            return self;
+        }
+        let n = match &self {
+            Self::All(n) | Self::Bits { n, .. } => *n,
+        };
+        let mut lost = Self::new_empty(n);
+        for &(r, _) in losers {
+            lost.mark_keep(r);
+        }
+        let mut out = Self::new_empty(n);
+        for r in (0..n).filter(|&r| self.is_kept(r) && !lost.is_kept(r)) {
+            out.mark_keep(r);
+        }
+        out
+    }
+
     #[inline]
     fn is_kept(&self, r: usize) -> bool {
         match self {
@@ -689,6 +708,28 @@ pub(crate) fn run_with_hash(p: CompeteParams, hash_outputs: bool) -> Result<Writ
             prelim,
         )
     };
+    let (keep, removed, removed_count, prelim, site_removed) = if p.cfg.single_site_per_peak {
+        let (keep, mut removed) = (keep, removed);
+        let losers = placement_losers(&t, &keep)?;
+        let site_removed = losers.len();
+        let keep = keep.without(&losers);
+        if audit {
+            removed.extend(losers);
+        }
+        let prelim = match prelim {
+            None if audit && site_removed > 0 => Some(t.f64("prelim_score")?),
+            loaded => loaded,
+        };
+        (
+            keep,
+            removed,
+            removed_count + site_removed,
+            prelim,
+            site_removed,
+        )
+    } else {
+        (keep, removed, removed_count, prelim, 0)
+    };
     let t_write = Instant::now();
 
     let (rows, published, streamed_hash) = publish_competed(
@@ -793,6 +834,9 @@ pub(crate) fn run_with_hash(p: CompeteParams, hash_outputs: bool) -> Result<Writ
     stats.insert("kept".to_string(), json!(rows));
     stats.insert("removed".to_string(), json!(removed_count));
     stats.insert("publish".to_string(), json!(published.as_str()));
+    if p.cfg.single_site_per_peak {
+        stats.insert("removed_same_peak_sites".to_string(), json!(site_removed));
+    }
     let report = ArtifactReport {
         logical_name: artifact::PSMS_COMPETED.0.to_string(),
         schema_name: artifact::PSMS_COMPETED.0.to_string(),
@@ -828,6 +872,142 @@ pub(crate) fn run_with_hash(p: CompeteParams, hash_outputs: bool) -> Result<Writ
         "compete: done"
     );
     Ok(report.written())
+}
+
+/// Fill `key` with what the placements of one peptide's modifications share: the residues,
+/// then the sorted modification names, terminal ones included. False, and nothing to compare,
+/// for a peptidoform without a modification.
+fn placement_key(pform: &str, key: &mut String) -> bool {
+    key.clear();
+    let mut mods: Vec<&str> = Vec::new();
+    for part in mumdia_core::constants::strip_decoy_prefix(pform).split('[') {
+        let residues = match part.split_once(']') {
+            Some((name, rest)) => {
+                mods.push(name);
+                rest
+            }
+            None => part,
+        };
+        key.extend(residues.chars().filter(|c| *c != '-'));
+    }
+    mods.sort_unstable();
+    for m in &mods {
+        key.push('|');
+        key.push_str(m);
+    }
+    !mods.is_empty()
+}
+
+/// One kept row with a modification, for [`placement_losers`].
+struct Placement {
+    key: u32,
+    label: u8,
+    charge: i64,
+    pform: u32,
+    prelim: f64,
+    apex: f64,
+    lo: f64,
+    hi: f64,
+    row: u32,
+}
+
+impl Placement {
+    /// Whether the apex of either row lies inside the other's elution bounds.
+    fn shares_peak(&self, o: &Placement) -> bool {
+        (o.lo <= self.apex && self.apex <= o.hi) || (self.lo <= o.apex && o.apex <= self.hi)
+    }
+}
+
+/// `compete.single_site_per_peak`: the `(loser, winner)` rows of `keep` that place the same
+/// modifications on other residues of the same peptide, charge and label as a row with a
+/// higher `prelim_score` on the same peak. Ties go to the earlier row. The peaks of one
+/// peptidoform never remove each other.
+fn placement_losers(t: &TableFile, keep: &KeptRows) -> Result<Vec<(usize, usize)>> {
+    const F64S: [&str; 5] = [
+        "charge",
+        "prelim_score",
+        "apex_rt",
+        "elution_lo",
+        "elution_hi",
+    ];
+    let mut keys = PformInterner::for_rows(0);
+    let mut pforms = PformInterner::for_rows(0);
+    let mut rows: Vec<Placement> = Vec::new();
+    let mut key = String::new();
+    let mut offset = 0usize;
+    let proj: Vec<&str> = ["label", "peptidoform"].into_iter().chain(F64S).collect();
+    t.for_each_batch(Some(&proj), KEY_BATCH_ROWS, |b| {
+        let schema = b.schema();
+        let text = |name: &str| -> Result<&StringArray> {
+            let a = b
+                .column(schema.index_of(name)?)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| anyhow!("compete: column '{name}' is not utf8"))?;
+            require_no_nulls(a, name, t.path(), offset)?;
+            Ok(a)
+        };
+        let (label, pform) = (text("label")?, text("peptidoform")?);
+        let mut nums: Vec<Float64Array> = Vec::with_capacity(F64S.len());
+        for name in F64S {
+            let a = arrow::compute::cast(b.column(schema.index_of(name)?), &DataType::Float64)?;
+            nums.push(arrow::array::AsArray::as_primitive(&a).clone());
+        }
+        let num = |c: usize, k: usize| {
+            if nums[c].is_null(k) {
+                f64::NAN
+            } else {
+                nums[c].value(k)
+            }
+        };
+        for k in (0..b.num_rows()).filter(|&k| keep.is_kept(offset + k)) {
+            if !placement_key(pform.value(k), &mut key) {
+                continue;
+            }
+            let prelim = num(1, k);
+            rows.push(Placement {
+                key: keys.intern(key.as_bytes())?,
+                label: match label.value(k) {
+                    "target" => 0,
+                    "decoy" => 1,
+                    _ => 2,
+                },
+                charge: num(0, k).round() as i64,
+                pform: pforms.intern(pform.value(k).as_bytes())?,
+                prelim: if prelim.is_nan() {
+                    f64::NEG_INFINITY
+                } else {
+                    prelim
+                },
+                apex: num(2, k),
+                lo: num(3, k),
+                hi: num(4, k),
+                row: (offset + k) as u32,
+            });
+        }
+        offset += b.num_rows();
+        Ok(())
+    })?;
+    rayon::slice::ParallelSliceMut::par_sort_unstable_by(&mut rows[..], |a, b| {
+        (a.key, a.label, a.charge)
+            .cmp(&(b.key, b.label, b.charge))
+            .then(b.prelim.total_cmp(&a.prelim))
+            .then(a.row.cmp(&b.row))
+    });
+    let mut losers = Vec::new();
+    for group in rows.chunk_by(|a, b| (a.key, a.label, a.charge) == (b.key, b.label, b.charge)) {
+        let mut winners: Vec<&Placement> = Vec::new();
+        for r in group {
+            match winners
+                .iter()
+                .find(|w| w.pform != r.pform && w.shares_peak(r))
+            {
+                Some(w) => losers.push((r.row as usize, w.row as usize)),
+                None => winners.push(r),
+            }
+        }
+    }
+    Ok(losers)
 }
 
 /// The label column as one code per row: `target` -> 0, `decoy` -> 1, anything else -> 2,
@@ -1884,6 +2064,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn placement_key_ignores_where_a_modification_sits() {
+        let key = |p: &str| {
+            let mut k = String::new();
+            placement_key(p, &mut k).then_some(k)
+        };
+        let k = key("AS[Phospho]TM[Oxidation]K").unwrap();
+        assert_eq!(key("AST[Phospho]M[Oxidation]K").unwrap(), k);
+        assert_eq!(key("DECOY_AST[Phospho]M[Oxidation]K").unwrap(), k);
+        assert_ne!(key("AS[Phospho]T[Phospho]MK").unwrap(), k);
+        assert_ne!(key("SAT[Phospho]M[Oxidation]K").unwrap(), k);
+        assert_eq!(key("[Acetyl]-PEPK"), key("PEPK[Acetyl]"));
+        assert_eq!(key("PEPK"), None);
+    }
+
+    #[test]
+    fn single_site_per_peak_keeps_the_best_placement_of_each_peak() {
+        let dir = tmp_dir("single_site");
+        let (features, out) = (dir.join("f.parquet"), dir.join("c.parquet"));
+        let (features, out) = (features.to_str().unwrap(), out.to_str().unwrap());
+        // (peptidoform, label, charge, apex, prelim); every row elutes over apex +- 2 s.
+        let rows = [
+            ("AS[Phospho]TK", "target", 2.0, 100.0, 0.5), // loses to row 1
+            ("AST[Phospho]K", "target", 2.0, 101.0, 0.9),
+            ("AS[Phospho]TK", "decoy", 2.0, 100.0, 0.4), // other label
+            ("AS[Phospho]TK", "target", 3.0, 100.0, 0.4), // other charge
+            ("AS[Phospho]T[Phospho]K", "target", 2.0, 100.0, 0.4), // other composition
+            ("ASTK", "target", 2.0, 100.0, 0.1),         // unmodified
+            ("GS[Phospho]TK", "target", 2.0, 100.0, 0.7), // tie: the earlier row wins
+            ("GST[Phospho]K", "target", 2.0, 100.0, 0.7), // loses to row 6
+            ("CS[Phospho]TK", "target", 2.0, 100.0, 0.7), // elutes apart from row 9
+            ("CST[Phospho]K", "target", 2.0, 110.0, 0.8),
+        ];
+        let n = rows.len();
+        let f = |g: &dyn Fn(usize) -> f64| (0..n).map(g).collect::<Vec<f64>>();
+        mumdia_io::table::write_table(
+            features,
+            vec![
+                IoCol::U32("candidate_id".into(), (0..n as u32).collect()),
+                IoCol::I32("peak_rank".into(), vec![0; n]),
+                IoCol::Str("label".into(), rows.iter().map(|r| r.1.into()).collect()),
+                IoCol::U32("base_peptide_id".into(), vec![0; n]),
+                IoCol::Str(
+                    "peptidoform".into(),
+                    rows.iter().map(|r| r.0.into()).collect(),
+                ),
+                IoCol::Str("protein".into(), vec!["P".into(); n]),
+                IoCol::F64("apex_rt".into(), f(&|i| rows[i].3)),
+                IoCol::F64("elution_lo".into(), f(&|i| rows[i].3 - 2.0)),
+                IoCol::F64("elution_hi".into(), f(&|i| rows[i].3 + 2.0)),
+                IoCol::F64("precursor_mz".into(), vec![400.0; n]),
+                IoCol::F64("prelim_score".into(), f(&|i| rows[i].4)),
+                IoCol::F64("charge".into(), f(&|i| rows[i].2)),
+            ],
+        )
+        .unwrap();
+        mumdia_io::json::write_json(
+            &format!("{features}.schema.json"),
+            &FeatureSchema {
+                feature_columns: vec!["charge".to_string()],
+                schema_id: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let kept = |single_site_per_peak: bool| {
+            let cfg = CompeteConfig {
+                single_site_per_peak,
+                emit_competition_audit: true,
+                ..Default::default()
+            };
+            let (_, rep) = compete_with(features, out, &cfg, None);
+            let t = TableFile::open(out).unwrap();
+            (t.u32("candidate_id").unwrap(), rep)
+        };
+        let (all, rep) = kept(false);
+        assert_eq!(all.len(), n);
+        assert!(!rep.stats.contains_key("removed_same_peak_sites"));
+        let (one, rep) = kept(true);
+        assert_eq!(one, vec![1, 2, 3, 4, 5, 6, 8, 9]);
+        assert_eq!(rep.stats["removed_same_peak_sites"], json!(2));
+        assert_eq!(rep.stats["removed"], json!(2));
+        let audit = TableFile::open(&format!("{out}.compete_audit.parquet")).unwrap();
+        let mut pairs: Vec<(u32, u32)> = audit
+            .u32("candidate_id")
+            .unwrap()
+            .into_iter()
+            .zip(audit.u32("winner_candidate_id").unwrap())
+            .collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, vec![(0, 1), (7, 6)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
