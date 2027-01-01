@@ -886,6 +886,34 @@ fn im_matched_slots_into(
     );
 }
 
+/// The share of the m/z range covered by the grid windows that lies in two or more of them:
+/// 1 on a method that acquires every m/z range in two 1/K0 slots, a few percent where
+/// neighbouring windows only overlap at their edges.
+fn two_slot_share(windows: &[GridWindow]) -> f64 {
+    let mut edges: Vec<(f64, i32)> = windows.iter().flat_map(|w| [(w.0, 1), (w.1, -1)]).collect();
+    edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut depth, mut any, mut two) = (0i32, 0.0f64, 0.0f64);
+    for pair in edges.windows(2) {
+        depth += pair[0].1;
+        let width = pair[1].0 - pair[0].0;
+        if depth >= 1 {
+            any += width;
+        }
+        if depth >= 2 {
+            two += width;
+        }
+    }
+    if any > 0.0 {
+        two / any
+    } else {
+        0.0
+    }
+}
+
+/// `extract.grid_slots = auto` takes the 1/K0-matched slots from this [`two_slot_share`] on.
+/// The public methods measured lie at 1.0 (two slots per m/z range) or at most 0.06 (one).
+const TWO_SLOT_MIN_SHARE: f64 = 0.5;
+
 #[cfg(test)]
 fn im_matched_slots(
     cover: &[usize],
@@ -13018,12 +13046,23 @@ pub fn run_with_runs_and_hash(
     } else {
         (Vec::new(), Vec::new())
     };
-    let grid_slots = p.cfg.grid_slots;
-    let grid_slots_on =
-        !grid_slots.is_all() && has_im && win.has_im() && window_im.iter().any(|w| w.is_some());
-    if !grid_slots.is_all() {
+    let slots_have_im = has_im && win.has_im() && window_im.iter().any(|w| w.is_some());
+    let grid_slots = match p.cfg.grid_slots {
+        GridSlots::Auto if slots_have_im && two_slot_share(&windows) >= TWO_SLOT_MIN_SHARE => {
+            GridSlots::ImPoint
+        }
+        GridSlots::Auto => GridSlots::All,
+        explicit => explicit,
+    };
+    let grid_slots_on = grid_slots != GridSlots::All && slots_have_im;
+    if grid_slots != GridSlots::All {
         if grid_slots_on {
-            info!(grid_slots = ?grid_slots, "extract: window grid from the 1/K0-matched slots");
+            info!(
+                grid_slots = ?grid_slots,
+                configured = ?p.cfg.grid_slots,
+                two_slot_share = two_slot_share(&windows),
+                "extract: window grid from the 1/K0-matched slots"
+            );
         } else {
             warn!(
                 grid_slots = ?grid_slots,
@@ -14574,6 +14613,9 @@ pub fn run_with_runs_and_hash(
     let mut stats = std::collections::BTreeMap::new();
     stats.insert("accepted".to_string(), json!(n_accepted));
     stats.insert("scan_window".to_string(), json!(scan_window));
+    if grid_slots_on {
+        stats.insert("grid_slots".to_string(), json!(grid_slots));
+    }
     if let (Some(b), true) = (hit_backlog, has_im) {
         stats.insert(
             "hit_backlog".to_string(),
