@@ -1408,6 +1408,7 @@ the best q (`report.rs:90,105-108`). Targets only, filtered on
 | `is_transferred` | `is_transferred` of a scored table written before 0.15.0, `false` otherwise | `true` when the row was admitted as a match-between-runs transfer (removed in 0.15.0) rather than on its q |
 | `transfer_q` | `transfer_q` of such a table | the transfer q the row was accepted at, six decimals; empty on every other row |
 | `protein_ids`, `protein_names`, `genes` | `protein_annotations` joined on `protein` | after every other column (the localisation columns included); empty without annotations |
+| `n_isobars`, `isobars` | the library precursor table | only with `output.isobars` or `report --isobar-library`, the last two columns: how many near-isobars the library has for the row, and up to ten of them, `;`-separated (docs/12, "Isobar columns"); empty when the row is not in that table |
 
 The row unit and the filter column deliberately disagree, and this is the single
 most common misreading of MuMDIA output: rows are precursors
@@ -1452,7 +1453,8 @@ peptides (docs/11), so the file then has about as many rows as `peptides.tsv`.
 | `is_transferred`, `transfer_q` | as in `peptides.tsv` | the acceptance basis |
 
 The localisation columns of `peptides.tsv` follow when the `localise` stage ran, and the
-three protein annotation columns, joined on `protein`, last.
+three protein annotation columns, joined on `protein`, after them. With `output.isobars` the
+isobar columns of `peptides.tsv` are the last two.
 `run-experiment` records the file as `experiment.report.precursors` and its row count as
 `experiment.report.n_precursor_rows` in `experiment_manifest.json`;
 `experiment.report.n_precursors` is the row count of `peptides.tsv` (precursor-shaped rows

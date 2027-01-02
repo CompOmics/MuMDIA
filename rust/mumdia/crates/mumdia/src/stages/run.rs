@@ -1057,6 +1057,9 @@ pub fn run(p: RunParams) -> Result<()> {
         },
         loc.as_ref(),
     )?;
+    if cfg.output.isobars {
+        report::add_isobar_columns(&pep_tsv, Some(&prec_tsv), &lib_p)?;
+    }
     let (n_pep, n_prot) = (counts.peptide_rows, counts.protein_groups);
     println!(
         "MuMDIA: {n_pep} precursor rows, {n_prot} protein groups at peptide/PG q <= {} (rescorer used: {})\n  {}\n  {}",

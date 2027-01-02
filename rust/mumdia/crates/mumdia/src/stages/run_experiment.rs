@@ -4257,6 +4257,13 @@ pub fn run(p: RunExperimentParams) -> Result<()> {
         },
         loc.as_ref(),
     )?;
+    if cfg.output.isobars {
+        report::add_isobar_columns(
+            &pep_tsv,
+            Some(&prec_tsv),
+            shared_extract_lib.unwrap_or(&lib_p_base),
+        )?;
+    }
     let (n_rep_pep, n_rep_prot) = (rep_counts.peptide_rows, rep_counts.protein_groups);
 
     // Runs without a retention-time calibration, per pass: each run's own seed (the first

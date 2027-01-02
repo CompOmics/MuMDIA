@@ -914,6 +914,10 @@ enum Cmd {
         /// warning.
         #[arg(long)]
         protein_annotations: Option<String>,
+        /// The searched library's precursor table: adds the `n_isobars` and `isobars` columns
+        /// of `output.isobars` to peptides.tsv and precursors.tsv.
+        #[arg(long)]
+        isobar_library: Option<String>,
         /// Reported q threshold. Defaults to `quant.q_threshold` from `--config`
         /// when that is given, otherwise 0.01. An explicit value always wins.
         #[arg(long)]
@@ -3429,6 +3433,7 @@ fn real_main() -> Result<()> {
             localisation,
             fasta,
             protein_annotations,
+            isobar_library,
             q,
             config,
         } => {
@@ -3576,6 +3581,13 @@ fn real_main() -> Result<()> {
                     }
                 }
                 let counts = stages::report::run_experiment(params, loc.as_ref())?;
+                if let Some(lib) = &isobar_library {
+                    stages::report::add_isobar_columns(
+                        &pep,
+                        counts.precursor_rows.map(|_| prec.as_str()),
+                        lib,
+                    )?;
+                }
                 let (n_pep, n_prot) = (counts.peptide_rows, counts.protein_groups);
                 println!(
                     "MuMDIA: {n_pep} precursors, {n_prot} protein groups at experiment-wide \
@@ -3629,6 +3641,13 @@ fn real_main() -> Result<()> {
                     },
                     loc.as_ref(),
                 )?;
+                if let Some(lib) = &isobar_library {
+                    stages::report::add_isobar_columns(
+                        &pep,
+                        counts.precursor_rows.map(|_| prec.as_str()),
+                        lib,
+                    )?;
+                }
                 let (n_pep, n_prot) = (counts.peptide_rows, counts.protein_groups);
                 println!(
                     "MuMDIA: {n_pep} peptides, {n_prot} protein groups at q <= {q}\n  {pep}\n  {prot}"

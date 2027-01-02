@@ -1051,6 +1051,9 @@ Options:
       --protein-annotations <PROTEIN_ANNOTATIONS>
           The protein annotations that fill the `protein_ids`, `protein_names` and `genes` columns of the three TSVs: a protein annotation table (`protein_annotations.parquet`), or a library precursor table that carries those columns. Default: the table the experiment manifest names, else the one beside --psms-scored or in --experiment-dir; without one the columns are empty, with a warning
 
+      --isobar-library <ISOBAR_LIBRARY>
+          The searched library's precursor table: adds the `n_isobars` and `isobars` columns of `output.isobars` to peptides.tsv and precursors.tsv
+
       --q <Q>
           Reported q threshold. Defaults to `quant.q_threshold` from `--config` when that is given, otherwise 0.01. An explicit value always wins
 
