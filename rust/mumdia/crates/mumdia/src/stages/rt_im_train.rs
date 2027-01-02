@@ -195,7 +195,7 @@ fn ord_u32_to_f32(k: u32) -> f32 {
 /// streamed via two 16-bit radix-histogram passes (~1.5 MB peak regardless of `lib.nrows`):
 /// bit-identical to collecting finite values as `f64`, sorting by `f64::total_cmp`, and
 /// indexing `round(p * (m - 1))`.
-fn p01_p99_f32_stream(lib: &TableFile) -> Result<Option<(f64, f64)>> {
+pub(crate) fn p01_p99_f32_stream(lib: &TableFile) -> Result<Option<(f64, f64)>> {
     let mut hi_counts = vec![0u64; 1 << 16];
     let mut total = 0u64;
     for batch in lib.batches(Some(&["predicted_irt"]), WRITE_TABLE_CHUNK_ROWS)? {

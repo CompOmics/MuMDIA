@@ -6361,11 +6361,22 @@ pub struct OutputConfig {
     /// the bytes of every kept artifact are the same under every tier, except the MS2 peak
     /// table `evidence` thins and its report.
     pub retain: Retain,
+    /// Add two last columns to `peptides.tsv` and `precursors.tsv` that list a reported
+    /// precursor's near-isobars: target peptidoforms of the searched library with the same
+    /// charge, a mass within 10 ppm, a predicted retention time within 5% of the library's range
+    /// and at least half of the fragment masses in common (I/L, residues in another order, a
+    /// modification on another residue, GG for N). `n_isobars` counts them and `isobars` names
+    /// the ten that share most. The spectra hardly tell such peptides apart, so read a row with
+    /// isobars as one of several possible peptides. Nothing else changes: no score, q-value,
+    /// quantity or row, and, as the rest of this section, not the configuration hash. Default
+    /// false. `mumdia report --isobar-library` adds the columns to a finished search.
+    pub isobars: bool,
 }
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
             retain: Retain::Evidence,
+            isobars: false,
         }
     }
 }

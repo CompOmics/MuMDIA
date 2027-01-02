@@ -271,10 +271,25 @@ before `precursor_q` existed is reported without the file, with a warning.
 `experiment.report.precursors` and `experiment.report.n_precursor_rows`; the older
 `experiment.report.n_precursors` keeps its meaning, the row count of `peptides.tsv`.
 
+**Isobar columns** (`output.isobars`, default off; `stages/report/isobars.rs`). Two last
+columns of `peptides.tsv` and `precursors.tsv` list the near-isobars a reported precursor has in
+the searched library: target peptidoforms of the same charge, with a precursor m/z within
+10 ppm, a predicted iRT within 5% of the library's 1st to 99th percentile range, and at least
+half of the row's bonds at the same prefix mass, which is where two peptides of one mass have the
+same b and y fragments. That covers I/L, residues in another order, equal-mass residues (GG and
+N), a modification on another residue, and a modification that equals a residue difference.
+`n_isobars` counts them and `isobars` names up to ten, those that share most bonds first. Both are empty for
+a row that is not in the library table. The columns say which other peptides the evidence
+could belong to, not which of them is right, and not that the other one was observed. They are
+written after the q-values and the classifier never sees them: the number of isobars describes
+the library and not the signal, and a feature that differs between targets and decoys would
+bias the error estimate. `mumdia report --isobar-library <library precursor table>` adds them to a
+finished search.
+
 Protein accessions, entry names and gene names come from the protein annotations
 (docs/15, "protein_annotations"): each of the three files ends with `protein_ids`,
 `protein_names` and `genes`, joined on the row's `protein` (on `protein_group` in
-`proteins.tsv`), after every other column. The `protein` and `protein_group` cells, the
+`proteins.tsv`), after every other column but the isobar columns. The `protein` and `protein_group` cells, the
 grouping and every q value and quantity are the same with and without them, and the columns
 are there either way: without annotations their cells are empty and the search warns, at the
 start and at the report, and records `protein_annotations_missing` in its manifest (#299).

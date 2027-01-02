@@ -27,7 +27,9 @@ use crate::protein_annotations::{tsv_safe, AnnotationCache, ProteinAnnotations};
 use crate::quant_lfq::base_sequence;
 use crate::stages::localise::hypotheses;
 
+mod isobars;
 mod precursor_long;
+pub use isobars::add_isobar_columns;
 pub use precursor_long::{write_long_precursors, LongRunInputs};
 
 pub struct ReportParams<'a> {

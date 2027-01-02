@@ -400,14 +400,32 @@ else
     [ -z "$(ls -A "$ro")" ] || { echo "the read-only cache root was written to"; exit 1; }
 fi
 chmod 755 "$ro"
+# This run also sets `output.isobars`, which may add its two columns and change nothing else.
+"$PY" - "$cfg" "$work/isobars.json" <<'PYEOF'
+import json, sys
+c = json.load(open(sys.argv[1]))
+c.setdefault("output", {})["isobars"] = True
+json.dump(c, open(sys.argv[2], "w"), indent=2)
+PYEOF
 "$BIN" --temp-dir "$work/temp_arm" run --fasta test_data/fixture.fasta --mzml "$work/fixture.mzML" \
-    --out-dir "$work/out_temp_dir" --config "$cfg" --threads 2 \
+    --out-dir "$work/out_temp_dir" --config "$work/isobars.json" --threads 2 \
     > "$work/temp_dir.log" 2>&1 || { tail -20 "$work/temp_dir.log"; echo "--temp-dir failed the run"; exit 1; }
 [ -d "$work/temp_arm" ] || { echo "--temp-dir did not create its directory"; exit 1; }
-for f in peptides.tsv precursors.tsv proteins.tsv; do
-    cmp -s "$work/out/$f" "$work/out_temp_dir/$f" \
-        || { echo "--temp-dir changed $f"; exit 1; }
-done
+cmp -s "$work/out/proteins.tsv" "$work/out_temp_dir/proteins.tsv" \
+    || { echo "--temp-dir changed proteins.tsv"; exit 1; }
+"$PY" - "$work/out" "$work/out_temp_dir" <<'PYEOF'
+import json, sys
+a, b = sys.argv[1:]
+for f in ("peptides.tsv", "precursors.tsv"):
+    want = open(f"{a}/{f}", encoding="utf-8").read().splitlines()
+    got = [r.rsplit("\t", 2) for r in open(f"{b}/{f}", encoding="utf-8").read().splitlines()]
+    assert [r[0] for r in got] == want, f"--temp-dir or output.isobars changed {f}"
+    assert got[0][1:] == ["n_isobars", "isobars"], got[0]
+    assert len(got) > 1 and all(r[1].isdigit() for r in got[1:]), f"{f}: a row has no n_isobars"
+h = [json.load(open(f"{d}/manifest.json"))["config_hash"] for d in (a, b)]
+assert h[0] == h[1], "output.isobars moved the configuration hash"
+print("output.isobars adds its two columns and nothing else")
+PYEOF
 # Below a file, so no directory can be created there. A path relative to the repository
 # root, which the engine and this shell both resolve the same way; on the Windows runner a
 # `/tmp/...` argument reaches the engine unconverted and names another directory.
@@ -983,6 +1001,7 @@ import json, sys
 c = json.load(open(sys.argv[1]))
 c.setdefault("experiment", {}).update(parallel_runs=1, overlap_front_threads=0)
 c["mbr"] = {"strategy": "none"}
+c.setdefault("output", {})["isobars"] = True
 json.dump(c, open(sys.argv[2], "w"), indent=2)
 PYEOF
 "$BIN" run-experiment --fasta test_data/fixture.fasta \
@@ -993,6 +1012,8 @@ PYEOF
 [ ! -e "$work/exp_none/second_pass" ] || { echo "mbr.strategy = none ran a second pass"; exit 1; }
 cmp -s "$work/exp/scored_combined.parquet" "$work/exp_none/scored_combined.parquet" \
     || { echo "the second pass's fallback is not the first pass"; exit 1; }
+head -n 1 "$work/exp_none/precursors.tsv" | grep -q "n_isobars.isobars$" \
+    || { echo "run-experiment with output.isobars wrote no isobar columns"; exit 1; }
 "$PY" - "$work/exp" <<'PYEOF'
 import json, sys
 m = json.load(open(sys.argv[1] + "/experiment_manifest.json"))
