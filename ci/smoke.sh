@@ -268,18 +268,24 @@ bad = [pf for pf in ac["target"] if not starts_a_protein(residues(pf))]
 assert not bad, bad
 assert any(residues(pf) == "GLTDEWQYNSAPVEK" for pf in ac["target"])
 
-# The search: planted acetylated precursors found, none accepted elsewhere.
+# The search: planted acetylated peptides found, none accepted elsewhere. The fixture plants
+# both placements of an oxidation on one peak, and `compete.single_site_per_peak` keeps one
+# of them, so a peptide counts by its residues and modifications, not by the site.
+def composition(pf):
+    return residues(pf), tuple(sorted(re.findall(r"\[([^\]]*)\]", pf)))
+
 planted = {p["peptidoform"] for p in json.load(open(os.path.join(nt, "planted.json")))["planted"]
            if p["peptidoform"].startswith("[Acetyl]-")}
 s = pq.read_table(os.path.join(nt, "out", "psms_scored.parquet"),
                   columns=["peptidoform", "label", "q_value"]).to_pydict()
 accepted = {pf for pf, l, q in zip(s["peptidoform"], s["label"], s["q_value"])
             if l == "target" and q <= 0.01}
-found = planted & accepted
+want = {composition(pf) for pf in planted}
+found = want & {composition(pf) for pf in accepted}
 print(f"N-terminal acetyl: {len(ac['target'])} target and {len(ac['decoy'])} decoy library "
-      f"forms; {len(found)}/{len(planted)} planted acetylated precursors identified")
-assert len(planted) >= 10, len(planted)
-assert len(found) >= 0.8 * len(planted), (len(found), len(planted))
+      f"forms; {len(found)}/{len(want)} planted acetylated peptides identified")
+assert len(want) >= 10, len(want)
+assert len(found) >= 0.8 * len(want), (len(found), len(want))
 wrong = [pf for pf in accepted if pf.startswith("[Acetyl]-") and not starts_a_protein(residues(pf))]
 assert not wrong, wrong
 PYEOF
